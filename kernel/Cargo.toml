@@ -9,6 +9,10 @@ description = "FerrumOS monolithic x86_64 kernel"
 name = "ferrum-kernel"
 path = "src/main.rs"
 
+[dependencies]
+# In-tree path wrapper around ffs2/core/src (no crates.io dependency).
+ffs2_core = { path = "ffs2_core", package = "ferrum-ffs2-core" }
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

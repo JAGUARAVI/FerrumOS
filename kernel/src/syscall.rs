@@ -1126,6 +1126,7 @@ unsafe fn sys_mounts(ptr: u64, max: usize) -> i64 {
             crate::mount::FsKind::Mem => 0,
             crate::mount::FsKind::FerrumFs => 1,
             crate::mount::FsKind::Fat32 => 2,
+            crate::mount::FsKind::FerrumFs2 => 3,
         };
         out[n].rw = s.rw as u8;
         out[n].refs = s.refs;

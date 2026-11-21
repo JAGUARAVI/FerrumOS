@@ -149,7 +149,8 @@ sync
 | Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
 | SMP (start APs) | no — BSP only |
 | Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
-| NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; not mounted as `/disk` |
+| FerrumFS2 read-only mount | working — host mkfs/write images on ATA/AHCI/NVMe; no kernel write path ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
+| NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, sockets 33–38 |
 | USB HID | working — xHCI + HID keyboard/mouse/tablet on root ports; no hubs/hotplug/storage |
 | Native Firefox / Zen | no — see [docs/LINUX_ABI.md](docs/LINUX_ABI.md) |
@@ -396,7 +397,10 @@ These are real and verified against the code; do not assume otherwise.
   consistency. The initrd remains read-only; `/tmp` is still in memory.
   The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
   checksummed COW metadata, extents, inline files, snapshots/reflink,
-  permissions and TRIM. It is a design, not implemented or shipped.
+  permissions and TRIM. The kernel can mount host-generated FFS2 images
+  **read-only** through the A14 block/mount layer (ATA/AHCI/NVMe); there is
+  no kernel FFS2 write, COW, snapshot, permission or fsck/repair path yet.
+  See [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
 * **No native userland shell or PTY yet.** Static `dash`/BusyBox execute
   non-interactive POSIX scripts through the Linux ABI, but pipelines and
   external commands need `pipe2`, fork-like `clone`, `execve`, `wait4` and

@@ -21,6 +21,7 @@ mod diskfs;
 mod elf;
 mod fat32;
 mod ferrumfs;
+mod ffs2;
 mod font;
 mod gdt;
 mod heap;

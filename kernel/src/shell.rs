@@ -202,6 +202,7 @@ fn execute(text: &str) {
             crate::kprintln!("  ps | top             processes / CPU usage");
             crate::kprintln!("  ls [path]            list files");
             crate::kprintln!("  cat <path>           show a file");
+            crate::kprintln!("  stat <path>          inode/type/mode/size/blocks/mtime");
             crate::kprintln!("  write <path> <text>  write a file");
             crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
             crate::kprintln!("  gui | desktop        start the graphical desktop");
@@ -225,7 +226,7 @@ fn execute(text: &str) {
             crate::kprintln!("  dls|dcat|dwrite|dmkdir|drm  manipulate /disk");
             crate::kprintln!("  blk                  block devices and MBR volumes");
             crate::kprintln!("  mount                list mounts (also: mounts)");
-            crate::kprintln!("  mount <src> <dir> [ro] [-t fat32|ferrumfs]");
+            crate::kprintln!("  mount [<type>] <src> <dir> [ro] [-t fat32|ferrumfs|ffs2]");
             crate::kprintln!("  umount <dir>         unmount (EBUSY when open/non-empty)");
             crate::kprintln!("  clear | history      terminal helpers");
             crate::kprintln!("  reboot | shutdown    power management");
@@ -275,13 +276,20 @@ fn execute(text: &str) {
                 crate::kprintln!("cat: missing path");
             }
         }
+        "stat" => {
+            if n > 1 {
+                stat_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: stat <path>");
+            }
+        }
         "write" => command_write(text, n, &args),
         "touch" => {
             if n > 1 {
                 unsafe {
-                    match vfs::create_file_p(args[1]) {
+                    match vfs::create_file_result(args[1]) {
                         Ok(_) => crate::kprintln!("touch: created {}", args[1]),
-                        Err(e) => crate::kprintln!("touch: {}", e),
+                        Err(e) => crate::kprintln!("touch: {:?}", e),
                     }
                 }
             } else {
@@ -291,9 +299,9 @@ fn execute(text: &str) {
         "mkdir" => {
             if n > 1 {
                 unsafe {
-                    match vfs::mkdir_p(args[1]) {
+                    match vfs::mkdir_result(args[1]) {
                         Ok(_) => crate::kprintln!("mkdir: created {}", args[1]),
-                        Err(e) => crate::kprintln!("mkdir: {}", e),
+                        Err(e) => crate::kprintln!("mkdir: {:?}", e),
                     }
                 }
             } else {
@@ -303,9 +311,9 @@ fn execute(text: &str) {
         "rm" => {
             if n > 1 {
                 unsafe {
-                    match vfs::unlink(args[1]) {
+                    match vfs::unlink_result(args[1]) {
                         Ok(_) => crate::kprintln!("rm: removed {}", args[1]),
-                        Err(e) => crate::kprintln!("rm: {}", e),
+                        Err(e) => crate::kprintln!("rm: {:?}", e),
                     }
                 }
             } else {
@@ -376,10 +384,19 @@ fn execute(text: &str) {
         "mount" => {
             if n == 1 {
                 print_mounts();
+            } else if n >= 4 && fs_kind_from_name(args[1]).is_some() {
+                mount_cmd_with(
+                    fs_kind_from_name(args[1]),
+                    args[2],
+                    args[3],
+                    &args[4..n],
+                );
             } else if n >= 3 {
                 mount_cmd(args[1], args[2], &args[3..n]);
             } else {
-                crate::kprintln!("usage: mount <source> <mountpoint> [ro] [-t fat32|ferrumfs]");
+                crate::kprintln!(
+                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ferrumfs|ffs2]"
+                );
             }
         }
         "mounts" => print_mounts(),
@@ -576,9 +593,27 @@ fn disk_info() {
     }
 }
 
+fn fs_kind_from_name(name: &str) -> Option<crate::mount::FsKind> {
+    match name {
+        "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
+        "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
+        "ferrumfs2" | "ffs2" => Some(crate::mount::FsKind::FerrumFs2),
+        _ => None,
+    }
+}
+
 fn mount_cmd(source: &str, target: &str, opts: &[&str]) {
+    mount_cmd_with(None, source, target, opts);
+}
+
+fn mount_cmd_with(
+    initial_kind: Option<crate::mount::FsKind>,
+    source: &str,
+    target: &str,
+    opts: &[&str],
+) {
     let mut rw = true;
-    let mut kind: Option<crate::mount::FsKind> = None;
+    let mut kind = initial_kind;
     let mut i = 0usize;
     while i < opts.len() {
         match opts[i] {
@@ -600,26 +635,25 @@ fn mount_cmd(source: &str, target: &str, opts: &[&str]) {
             "-t" => {
                 i += 1;
                 if i < opts.len() {
-                    kind = match opts[i] {
-                        "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
-                        "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
-                        "auto" => None,
-                        other => {
-                            crate::kprintln!("mount: unknown filesystem '{}'", other);
-                            return;
-                        }
-                    };
+                    if opts[i] == "auto" {
+                        kind = None;
+                    } else if let Some(k) = fs_kind_from_name(opts[i]) {
+                        kind = Some(k);
+                    } else {
+                        crate::kprintln!("mount: unknown filesystem '{}'", opts[i]);
+                        return;
+                    }
                 }
             }
             other if other.starts_with("-t") => {
-                kind = match &other[2..] {
-                    "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
-                    "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
-                    _ => {
-                        crate::kprintln!("mount: unknown filesystem '{}'", &other[2..]);
-                        return;
-                    }
-                };
+                if &other[2..] == "auto" {
+                    kind = None;
+                } else if let Some(k) = fs_kind_from_name(&other[2..]) {
+                    kind = Some(k);
+                } else {
+                    crate::kprintln!("mount: unknown filesystem '{}'", &other[2..]);
+                    return;
+                }
             }
             other => {
                 crate::kprintln!("mount: unknown option '{}'", other);
@@ -641,15 +675,15 @@ fn mount_cmd(source: &str, target: &str, opts: &[&str]) {
     };
     match unsafe { crate::vfs::mount_volume(volume, target, kind, rw) } {
         Ok(m) => {
-            let kind = crate::mount::summary(m)
-                .map(|s| s.kind.name())
-                .unwrap_or("?");
+            let s = crate::mount::summary(m);
+            let kind = s.map(|s| s.kind.name()).unwrap_or("?");
+            let ro = s.map(|s| !s.rw).unwrap_or(!rw);
             crate::kprintln!(
                 "mount: {} on {} ({}{})",
                 source,
                 target,
                 kind,
-                if rw { ", rw" } else { ", ro" }
+                if ro { ", ro" } else { ", rw" }
             );
         }
         Err(crate::mount::Error::NoSpace) => crate::kprintln!("mount: no free mount slots"),
@@ -1024,6 +1058,29 @@ fn print_entry(idx: u16) {
     }
 }
 
+fn stat_cmd(path: &str) {
+    unsafe {
+        let Some(idx) = vfs::lookup(path) else {
+            crate::kprintln!("stat: {}: no such file or directory", path);
+            return;
+        };
+        let Some(st) = vfs::stat_info(idx) else {
+            crate::kprintln!("stat: {}: cannot read metadata", path);
+            return;
+        };
+        crate::kprintln!(
+            "stat: {} ino={} type={} mode={:#o} size={} blocks={} mtime={}",
+            path,
+            st.id,
+            if st.is_dir { "dir" } else { "file" },
+            st.mode,
+            st.size,
+            st.blocks,
+            st.mtime
+        );
+    }
+}
+
 fn cat(path: &str) {
     unsafe {
         let Some(idx) = vfs::lookup(path) else {
@@ -1082,10 +1139,10 @@ fn command_write(text: &str, n: usize, args: &[&str; 16]) {
     content[pos] = b'\n';
     pos += 1;
     unsafe {
-        let idx = match vfs::create_file_p(path) {
+        let idx = match vfs::create_file_result(path) {
             Ok(i) => i,
             Err(e) => {
-                crate::kprintln!("write: {}", e);
+                crate::kprintln!("write: {:?}", e);
                 return;
             }
         };

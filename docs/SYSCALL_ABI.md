@@ -165,7 +165,7 @@ struct InputEvent {             // 12 bytes
 };
 struct MountInfo {              // 112 bytes
     char point[64]; char source[24];
-    u8 kind;                    // 0 memfs, 1 FerrumFS, 2 FAT32
+    u8 kind;                    // 0 memfs, 1 FerrumFS, 2 FAT32, 3 FerrumFS2
     u8 rw; u8 _pad[2]; u32 refs;
     u64 free_bytes, total_bytes;
 };

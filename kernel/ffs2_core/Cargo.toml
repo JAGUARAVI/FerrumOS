@@ -1,0 +1,14 @@
+[package]
+name = "ferrum-ffs2-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Thin no_std wrapper that compiles the in-tree FerrumFS2 format core into the kernel"
+
+[lib]
+name = "ffs2_core"
+path = "src/lib.rs"
+
+# Standalone workspace: this wrapper is a kernel dependency, not a member of
+# the host-tools workspace at ffs2/.
+[workspace]

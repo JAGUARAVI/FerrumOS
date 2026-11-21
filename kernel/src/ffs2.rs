@@ -1,0 +1,712 @@
+//! FerrumFS2 (FFS2) read-only integration over the A14 block layer.
+//!
+//! The on-disk format lives in `ffs2/core/src` and is compiled into the kernel
+//! through `kernel/ffs2_core` (path modules, `no_std`, no crates.io
+//! dependency).  This file is the only kernel glue:
+//!
+//! * [`Ffs2Dev`] adapts a [`VolumeDevice`] (512-byte sectors) to the core's
+//!   4096-byte [`ffs2_core::BlockDevice`] trait, eight sectors per block.
+//! * [`Fs2`] keeps the validated superblock/root descriptors and implements
+//!   `stat`, `lookup`, `readdir` and extent/inline reads for the mount table.
+//! * Mount performs a bounded structural scan of the six required trees.  It
+//!   validates node CRCs, keys, inode records, extent ranges, free ranges and
+//!   checksum/refcount ranges, so a malformed image is rejected with EIO
+//!   instead of being cached and failing later.  This is **not** fsck: it does
+//!   not cross-check every directory entry/refcount/inode reference.
+//!
+//! Write support, COW, snapshots, permissions and mmap are deliberately out of
+//! scope.  The block adapter can write, but every FFS2 mount is read-only and
+//! all mount-table write entry points return `EROFS`.
+
+use crate::block::VolumeDevice;
+use crate::mount::Error;
+use alloc::vec::Vec;
+use ffs2_core::block::{Block, BlockDevice, BLOCK_SIZE};
+use ffs2_core::btree;
+use ffs2_core::checksum::ChecksumItem;
+use ffs2_core::crc::crc32c_seeded;
+use ffs2_core::directory::{self, DirEntry};
+pub use ffs2_core::directory::DT_DIR;
+use ffs2_core::error::{Error as FfsError, IoError};
+use ffs2_core::extent::{Extent, EXTENT_SIZE, EXTENT_UNWRITTEN};
+use ffs2_core::free_space::FreeExtent;
+use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
+use ffs2_core::key::{
+    decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
+    decode_refcount_key, decode_root_key, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE,
+    TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+};
+use ffs2_core::refcount::Refcount;
+use ffs2_core::superblock::{
+    Superblock, BACKUP_RESERVE_BLOCKS, FLAG_ERROR, FLAG_READ_ONLY, LOW_RESERVED_BLOCKS,
+};
+use ffs2_core::volume::{SlotScan, TreeRoots, Volume};
+
+/// The format-defined root inode.  There is no root pointer in the superblock.
+pub const ROOT_INO: u64 = 1;
+
+/// Map a format error to the mount/VFS error domain.  Malformed metadata and
+/// unsupported on-disk features are reported as `Corrupt` (EIO) at mount time;
+/// argument mistakes and non-4K volumes use `Invalid` (EINVAL).
+pub fn map_error(e: FfsError) -> Error {
+    match e {
+        FfsError::Io(_) => Error::Io,
+        FfsError::NotFound => Error::NotFound,
+        FfsError::NoSpace => Error::NoSpace,
+        FfsError::ReadOnly => Error::ReadOnly,
+        FfsError::InvalidArgument(_) => Error::Invalid,
+        FfsError::UnsupportedIncompat(_) | FfsError::Unsupported(_) => Error::Corrupt,
+        FfsError::PermissionDenied | FfsError::QuotaExceeded(_) => Error::Unsupported,
+        FfsError::BadMagic { .. }
+        | FfsError::BadVersion(_)
+        | FfsError::BadCrc { .. }
+        | FfsError::OutOfRange { .. }
+        | FfsError::Corrupt(_)
+        | FfsError::DuplicateKey
+        | FfsError::TreeTooDeep => Error::Corrupt,
+    }
+}
+
+fn blk_code(e: crate::block::BlockError) -> i32 {
+    match e {
+        crate::block::BlockError::Io => 5,
+        crate::block::BlockError::OutOfRange => 34,
+        crate::block::BlockError::ReadOnly => 30,
+        crate::block::BlockError::Unsupported => 95,
+        crate::block::BlockError::NoDevice => 19,
+    }
+}
+
+/// 4 KiB block adapter over one pinned A14 volume.
+#[derive(Clone, Copy)]
+pub struct Ffs2Dev {
+    vol: VolumeDevice,
+}
+
+impl Ffs2Dev {
+    pub fn new(vol: VolumeDevice) -> Self {
+        Self { vol }
+    }
+
+    pub fn sector_count(&self) -> u64 {
+        self.vol.sector_count()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.vol.is_read_only()
+    }
+}
+
+impl BlockDevice for Ffs2Dev {
+    fn block_count(&self) -> u64 {
+        self.vol.sector_count() / 8
+    }
+
+    fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), IoError> {
+        if lba >= self.block_count() {
+            return Err(IoError::new("read", lba, 34));
+        }
+        self.vol
+            .read_sectors(lba * 8, 8, &mut buf[..])
+            .map_err(|e| IoError::new("read", lba, blk_code(e)))
+    }
+
+    fn write_block(&mut self, lba: u64, buf: &Block) -> Result<(), IoError> {
+        if self.vol.is_read_only() {
+            return Err(IoError::new("write", lba, 30));
+        }
+        if lba >= self.block_count() {
+            return Err(IoError::new("write", lba, 34));
+        }
+        self.vol
+            .write_sectors(lba * 8, 8, &buf[..])
+            .map_err(|e| IoError::new("write", lba, blk_code(e)))
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        self.vol
+            .flush()
+            .map_err(|e| IoError::new("flush", 0, blk_code(e)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Stat {
+    pub ino: u64,
+    pub mode: u32,
+    pub size: u64,
+    pub blocks: u64,
+    pub mtime_ns: i64,
+    pub is_dir: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub ino: u64,
+    pub file_type: u8,
+    pub size: u64,
+    pub mtime_ns: i64,
+}
+
+impl Entry {
+    pub fn is_dir(&self) -> bool {
+        self.file_type == DT_DIR
+    }
+}
+
+struct Cache {
+    ino: u64,
+    extents: Vec<(u64, Extent)>,
+    /// `(physical block, CRC32C)` for data blocks covered by this file's
+    /// written extents.  Sorted by physical block.
+    checksums: Vec<(u64, u32)>,
+}
+
+impl Cache {
+    fn crc_for(&self, physical: u64) -> Option<u32> {
+        self.checksums
+            .binary_search_by_key(&physical, |&(p, _)| p)
+            .ok()
+            .map(|i| self.checksums[i].1)
+    }
+
+    fn extent_at(&self, logical: u64) -> Option<(u64, Extent)> {
+        let i = self.extents.partition_point(|&(start, _)| start <= logical);
+        if i == 0 {
+            return None;
+        }
+        let (start, ext) = self.extents[i - 1];
+        if logical < start.saturating_add(ext.length as u64) {
+            Some((start, ext))
+        } else {
+            None
+        }
+    }
+}
+
+pub struct Fs2 {
+    dev: Ffs2Dev,
+    sb: Superblock,
+    scan: SlotScan,
+    roots: TreeRoots,
+    root: ffs2_core::btree::TreeRoot,
+    free_blocks: u64,
+    cache: Option<Cache>,
+}
+
+impl Fs2 {
+    /// Open and structurally validate a FerrumFS2 volume.  The input volume
+    /// must be a multiple of eight 512-byte sectors (the 4 KiB format block).
+    pub fn mount(vol: VolumeDevice) -> Result<Fs2, Error> {
+        if vol.sector_count() % 8 != 0 {
+            return Err(Error::Invalid);
+        }
+        let mut dev = Ffs2Dev::new(vol);
+        let (sb, scan, roots, root) = {
+            let mut volume = Volume::open(&mut dev).map_err(map_error)?;
+            (volume.sb, volume.scan, volume.roots, volume.root)
+        };
+        let mut fs = Fs2 {
+            dev,
+            sb,
+            scan,
+            roots,
+            root,
+            free_blocks: 0,
+            cache: None,
+        };
+        // A superblock with the error flag set is still readable (read-only
+        // mount is the recovery path); only unsupported/unknown state is
+        // refused above by Volume::open.
+        let root_inode = fs.get_inode(ROOT_INO)?;
+        if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
+            return Err(Error::Corrupt);
+        }
+        fs.free_blocks = fs.validate_trees()?;
+        Ok(fs)
+    }
+
+    pub fn total_blocks(&self) -> u64 {
+        self.sb.total_blocks
+    }
+
+    pub fn free_blocks(&self) -> u64 {
+        self.free_blocks
+    }
+
+    pub fn block_size(&self) -> u64 {
+        BLOCK_SIZE as u64
+    }
+
+    pub fn root_ino(&self) -> u64 {
+        ROOT_INO
+    }
+
+    pub fn label(&self) -> &[u8] {
+        &self.sb.label
+    }
+
+    /// True when the selected superblock has the error flag or the format
+    /// asked for a read-only view.  Mount is read-only either way.
+    pub fn dirty_or_ro_hint(&self) -> bool {
+        self.sb.flags & (FLAG_ERROR | FLAG_READ_ONLY) != 0 || self.sb.requires_unknown_ro()
+    }
+
+    fn volume(&mut self) -> Volume<'_, Ffs2Dev> {
+        Volume {
+            dev: &mut self.dev,
+            sb: self.sb,
+            scan: self.scan,
+            roots: self.roots,
+            root: self.root,
+        }
+    }
+
+    fn get_inode(&mut self, ino: u64) -> Result<Inode, Error> {
+        if ino == 0 {
+            return Err(Error::Corrupt);
+        }
+        let mut inode = Inode::empty();
+        let found = self.volume().get_inode(ino, &mut inode).map_err(map_error)?;
+        if !found {
+            return Err(Error::NotFound);
+        }
+        inode.validate_local().map_err(map_error)?;
+        Ok(inode)
+    }
+
+    fn data_limit(&self) -> Result<u64, Error> {
+        self.sb
+            .total_blocks
+            .checked_sub(BACKUP_RESERVE_BLOCKS)
+            .ok_or(Error::Corrupt)
+    }
+
+    /// Walk every live tree once.  The core B-tree walker verifies node
+    /// headers, CRCs, key/value sizes, ordering and cycle freedom.  This adds
+    /// the semantic range checks the codecs intentionally leave to callers.
+    /// Returns the total free-block count.
+    fn validate_trees(&mut self) -> Result<u64, Error> {
+        let seed = self.sb.checksum_seed;
+        let limit = self.data_limit()?;
+
+        {
+            let root = self.roots.inode;
+            let mut count = 0u64;
+            btree::iterate(&mut self.dev, TREE_INODE, &root, seed, &mut |key, value| {
+                let ino = decode_inode_key(key)?;
+                if ino == 0 {
+                    return Err(FfsError::Corrupt("inode key 0"));
+                }
+                if value.len() != INODE_RECORD_SIZE {
+                    return Err(FfsError::Corrupt("inode value size"));
+                }
+                let mut arr = [0u8; INODE_RECORD_SIZE];
+                arr.copy_from_slice(value);
+                let inode = Inode::decode(&arr, seed)?;
+                inode.validate_local()?;
+                count = count.saturating_add(1);
+                Ok(())
+            })
+            .map_err(map_error)?;
+            if count == 0 {
+                return Err(Error::Corrupt);
+            }
+        }
+
+        {
+            let root = self.roots.extent;
+            btree::iterate(&mut self.dev, TREE_EXTENT, &root, seed, &mut |key, value| {
+                let (ino, logical) = decode_extent_key(key)?;
+                if ino == 0 {
+                    return Err(FfsError::Corrupt("extent key inode 0"));
+                }
+                if value.len() != EXTENT_SIZE {
+                    return Err(FfsError::Corrupt("extent value size"));
+                }
+                let mut arr = [0u8; EXTENT_SIZE];
+                arr.copy_from_slice(value);
+                let ext = Extent::decode(&arr)?;
+                if ext.physical < LOW_RESERVED_BLOCKS || ext.end()? > limit {
+                    return Err(FfsError::OutOfRange {
+                        what: "extent physical range",
+                        value: ext.physical,
+                        limit,
+                    });
+                }
+                Extent::logical_end(logical, ext.length)?;
+                Ok(())
+            })
+            .map_err(map_error)?;
+        }
+
+        {
+            let root = self.roots.directory;
+            btree::iterate(&mut self.dev, TREE_DIRECTORY, &root, seed, &mut |key, value| {
+                let (dir, _hash, _name) = decode_directory_key(key)?;
+                if dir == 0 {
+                    return Err(FfsError::Corrupt("directory key inode 0"));
+                }
+                if value.len() != directory::DIRENT_SIZE {
+                    return Err(FfsError::Corrupt("directory value size"));
+                }
+                let mut arr = [0u8; directory::DIRENT_SIZE];
+                arr.copy_from_slice(value);
+                let ent = DirEntry::decode(&arr)?;
+                if ent.ino == 0 {
+                    return Err(FfsError::Corrupt("directory entry inode 0"));
+                }
+                Ok(())
+            })
+            .map_err(map_error)?;
+        }
+
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let mut free_blocks = 0u64;
+        {
+            let root = self.roots.free;
+            btree::iterate(&mut self.dev, TREE_FREE, &root, seed, &mut |key, value| {
+                let fe = FreeExtent::decode(key, value)?;
+                let end = fe.end()?;
+                if fe.start < LOW_RESERVED_BLOCKS || end > limit {
+                    return Err(FfsError::OutOfRange {
+                        what: "free extent",
+                        value: fe.start,
+                        limit,
+                    });
+                }
+                if fe.group != FreeExtent::group_of(fe.start) || fe.crosses_group() {
+                    return Err(FfsError::Corrupt("free extent crosses a group boundary"));
+                }
+                ranges.push((fe.start, end));
+                free_blocks = free_blocks
+                    .checked_add(fe.length as u64)
+                    .ok_or(FfsError::Corrupt("free-block count overflows"))?;
+                Ok(())
+            })
+            .map_err(map_error)?;
+        }
+        ranges.sort_unstable_by_key(|r| r.0);
+        let mut prev_end = 0u64;
+        for (start, end) in ranges {
+            if start < prev_end {
+                return Err(Error::Corrupt);
+            }
+            prev_end = end;
+        }
+        if free_blocks > self.sb.total_blocks {
+            return Err(Error::Corrupt);
+        }
+
+        {
+            let root = self.roots.checksum;
+            btree::iterate(
+                &mut self.dev,
+                TREE_CHECKSUM,
+                &root,
+                seed,
+                &mut |key, value| {
+                    let item = ChecksumItem::decode(key, value)?;
+                    for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
+                        if item.bitmap & (1 << i) != 0 {
+                            let physical = item.physical + i as u64;
+                            if physical < LOW_RESERVED_BLOCKS || physical >= limit {
+                                return Err(FfsError::OutOfRange {
+                                    what: "checksum data block",
+                                    value: physical,
+                                    limit,
+                                });
+                            }
+                        }
+                    }
+                    let _ = decode_checksum_key(key)?;
+                    Ok(())
+                },
+            )
+            .map_err(map_error)?;
+        }
+
+        {
+            let root = self.roots.refcount;
+            btree::iterate(
+                &mut self.dev,
+                TREE_REFCOUNT,
+                &root,
+                seed,
+                &mut |key, value| {
+                    let rc = Refcount::decode(key, value)?;
+                    if rc.physical < LOW_RESERVED_BLOCKS || rc.end()? > limit {
+                        return Err(FfsError::OutOfRange {
+                            what: "refcount range",
+                            value: rc.physical,
+                            limit,
+                        });
+                    }
+                    let _ = decode_refcount_key(key)?;
+                    Ok(())
+                },
+            )
+            .map_err(map_error)?;
+        }
+
+        // The root tree itself was walked by Volume::open; re-check its key
+        // shape here so a future core change cannot silently accept extras.
+        {
+            let root = self.root;
+            btree::iterate(&mut self.dev, TREE_ROOT, &root, seed, &mut |key, value| {
+                let id = decode_root_key(key)?;
+                if id == 0 || id > 10 || value.len() != 16 {
+                    return Err(FfsError::Corrupt("root tree entry"));
+                }
+                Ok(())
+            })
+            .map_err(map_error)?;
+        }
+
+        Ok(free_blocks)
+    }
+
+    pub fn stat(&mut self, ino: u64) -> Result<Stat, Error> {
+        let inode = self.get_inode(ino)?;
+        if !inode.is_dir() && !inode.is_file() {
+            return Err(Error::Unsupported);
+        }
+        Ok(Stat {
+            ino,
+            mode: inode.mode,
+            size: inode.size,
+            blocks: inode.blocks,
+            mtime_ns: inode.mtime_ns,
+            is_dir: inode.is_dir(),
+        })
+    }
+
+    pub fn lookup(&mut self, dir: u64, name: &[u8]) -> Result<Option<Entry>, Error> {
+        if name.is_empty()
+            || name.len() > ffs2_core::key::MAX_NAME_LEN
+            || name.contains(&0)
+            || name.contains(&b'/')
+        {
+            return Err(Error::InvalidName);
+        }
+        let parent = self.get_inode(dir)?;
+        if !parent.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let ent = self.volume().lookup(dir, name).map_err(map_error)?;
+        let Some(ent) = ent else { return Ok(None) };
+        if ent.ino == 0 {
+            return Err(Error::Corrupt);
+        }
+        let target = self.get_inode(ent.ino)?;
+        if !target.is_dir() && !target.is_file() {
+            return Err(Error::Unsupported);
+        }
+        if let Some(kind) = directory::file_type_from_inode(&target) {
+            if kind != ent.file_type {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(Some(Entry {
+            ino: ent.ino,
+            file_type: ent.file_type,
+            size: target.size,
+            mtime_ns: target.mtime_ns,
+        }))
+    }
+
+    /// Iterate a directory in hash order.  `.`/`..` are synthesized by callers
+    /// and never appear here.
+    pub fn readdir<F>(&mut self, dir: u64, cb: &mut F) -> Result<usize, Error>
+    where
+        F: FnMut(u64, &[u8], u8),
+    {
+        let inode = self.get_inode(dir)?;
+        if !inode.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let mut volume = self.volume();
+        let n = volume
+            .readdir_from(dir, None, &mut |_hash, name, ent| {
+                if ent.ino == 0 {
+                    return Err(FfsError::Corrupt("directory entry inode 0"));
+                }
+                cb(ent.ino, name, ent.file_type);
+                Ok(())
+            })
+            .map_err(map_error)?;
+        Ok(n)
+    }
+
+    pub fn dir_is_empty(&mut self, dir: u64) -> Result<bool, Error> {
+        let inode = self.get_inode(dir)?;
+        if !inode.is_dir() {
+            return Err(Error::NotDirectory);
+        }
+        let mut any = false;
+        let mut volume = self.volume();
+        volume
+            .readdir_from(dir, None, &mut |_hash, _name, _ent| {
+                any = true;
+                Ok(())
+            })
+            .map_err(map_error)?;
+        Ok(!any)
+    }
+
+    pub fn read_at(&mut self, ino: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+        let inode = self.get_inode(ino)?;
+        if inode.is_dir() {
+            return Err(Error::IsDirectory);
+        }
+        if !inode.is_file() {
+            return Err(Error::Unsupported);
+        }
+        if offset >= inode.size || out.is_empty() {
+            return Ok(0);
+        }
+        let n = core::cmp::min(out.len() as u64, inode.size - offset) as usize;
+
+        if inode.inline_len > 0 {
+            let start = offset as usize;
+            let len = inode.inline_len as usize;
+            if start >= len {
+                return Err(Error::Corrupt);
+            }
+            let take = n.min(len - start);
+            out[..take].copy_from_slice(&inode.inline_data[start..start + take]);
+            if take < n {
+                out[take..n].fill(0);
+            }
+            return Ok(n);
+        }
+
+        let mut cache = self.cache.take();
+        if cache.as_ref().map_or(true, |c| c.ino != ino) {
+            cache = Some(self.build_cache(ino, &inode)?);
+        }
+        let cache = cache.unwrap();
+        let result = self.read_cached(&inode, &cache, offset, &mut out[..n]);
+        self.cache = Some(cache);
+        result?;
+        Ok(n)
+    }
+
+    fn build_cache(&mut self, ino: u64, inode: &Inode) -> Result<Cache, Error> {
+        let seed = self.sb.checksum_seed;
+        let limit = self.data_limit()?;
+        let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+        let mut extents: Vec<(u64, Extent)> = Vec::new();
+        {
+            let root = self.roots.extent;
+            btree::iterate(&mut self.dev, TREE_EXTENT, &root, seed, &mut |key, value| {
+                let (key_ino, logical) = decode_extent_key(key)?;
+                if key_ino != ino {
+                    return Ok(());
+                }
+                if value.len() != EXTENT_SIZE {
+                    return Err(FfsError::Corrupt("extent value size"));
+                }
+                let mut arr = [0u8; EXTENT_SIZE];
+                arr.copy_from_slice(value);
+                let ext = Extent::decode(&arr)?;
+                if ext.physical < LOW_RESERVED_BLOCKS || ext.end()? > limit {
+                    return Err(FfsError::OutOfRange {
+                        what: "extent physical range",
+                        value: ext.physical,
+                        limit,
+                    });
+                }
+                if logical >= nblocks || Extent::logical_end(logical, ext.length)? > nblocks {
+                    return Err(FfsError::Corrupt("extent beyond file size"));
+                }
+                if let Some((prev_start, prev)) = extents.last() {
+                    let prev_end = prev_start.saturating_add(prev.length as u64);
+                    if logical < prev_end {
+                        return Err(FfsError::DuplicateKey);
+                    }
+                }
+                extents.push((logical, ext));
+                Ok(())
+            })
+            .map_err(map_error)?;
+        }
+
+        let mut checksums: Vec<(u64, u32)> = Vec::new();
+        if !extents.is_empty() {
+            let mut ranges: Vec<(u64, u64)> = extents
+                .iter()
+                .map(|(_, ext)| (ext.physical, ext.physical + ext.length as u64))
+                .collect();
+            ranges.sort_unstable_by_key(|r| r.0);
+            let covers = |physical: u64| -> bool {
+                let i = ranges.partition_point(|r| r.0 <= physical);
+                i > 0 && physical < ranges[i - 1].1
+            };
+            let root = self.roots.checksum;
+            btree::iterate(
+                &mut self.dev,
+                TREE_CHECKSUM,
+                &root,
+                seed,
+                &mut |key, value| {
+                    let item = ChecksumItem::decode(key, value)?;
+                    for i in 0..ffs2_core::checksum::CHECKSUM_BLOCKS {
+                        if item.bitmap & (1 << i) != 0 {
+                            let physical = item.physical + i as u64;
+                            if covers(physical) {
+                                checksums.push((physical, item.crcs[i]));
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(map_error)?;
+            checksums.sort_unstable_by_key(|x| x.0);
+        }
+        Ok(Cache {
+            ino,
+            extents,
+            checksums,
+        })
+    }
+
+    fn read_cached(
+        &mut self,
+        _inode: &Inode,
+        cache: &Cache,
+        offset: u64,
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let seed = self.sb.checksum_seed;
+        let n = out.len();
+        let mut done = 0usize;
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        while done < n {
+            let pos = offset + done as u64;
+            let logical = pos / BLOCK_SIZE as u64;
+            let within = (pos % BLOCK_SIZE as u64) as usize;
+            let take = core::cmp::min(BLOCK_SIZE - within, n - done);
+            block.fill(0);
+            if let Some((start, ext)) = cache.extent_at(logical) {
+                if ext.flags & EXTENT_UNWRITTEN == 0 {
+                    let physical = ext.physical + (logical - start);
+                    ffs2_core::block::read_block(&mut self.dev, physical, &mut block)
+                        .map_err(map_error)?;
+                    let computed = crc32c_seeded(seed, &block);
+                    match cache.crc_for(physical) {
+                        Some(stored) if stored == computed => {}
+                        Some(_) | None => return Err(Error::Corrupt),
+                    }
+                    if ext.length == 1 && ext.checksum != 0 && ext.checksum != computed {
+                        return Err(Error::Corrupt);
+                    }
+                }
+            }
+            out[done..done + take].copy_from_slice(&block[within..within + take]);
+            done += take;
+        }
+        Ok(())
+    }
+}

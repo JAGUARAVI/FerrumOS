@@ -56,7 +56,9 @@ USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
 KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
                $(wildcard $(KERNEL_DIR)/src/linux_abi/*) \
                $(KERNEL_DIR)/Cargo.toml $(KERNEL_DIR)/Cargo.lock \
-               $(KERNEL_DIR)/linker.ld $(KERNEL_DIR)/.cargo/config.toml
+               $(KERNEL_DIR)/linker.ld $(KERNEL_DIR)/.cargo/config.toml \
+               $(wildcard ffs2/core/src/*.rs) \
+               $(wildcard kernel/ffs2_core/src/*.rs) kernel/ffs2_core/Cargo.toml
 LINUX_FIXTURE := compat/artifacts/linux-hello
 BOOT_SRCS   := boot/stage1.S boot/stage2.S tools/build_boot.sh
 UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
@@ -64,7 +66,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-net test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
         test-nativejs test-dom gui screenshot verify clean distclean help
 
@@ -340,7 +342,7 @@ test-usb: $(BIOS_IMG)
 	    --log $(BUILD)/usb-bios.log \
 	    --screenshot $(BUILD)/usb-bios.ppm
 
-test-fs: $(BIOS_IMG) hostfs
+test-fs: $(BIOS_IMG) hostfs ffs2-tools
 	@echo "== FerrumFS large-file persistence test (pc/IDE)"
 	@set -eu; python3 tests/fs/hostfs_large_test.py
 	@set -eu; python3 tests/fs/persistence_test.py
@@ -348,8 +350,18 @@ test-fs: $(BIOS_IMG) hostfs
 	@set -eu; python3 tests/fs/mount_fat_test.py
 	@echo "== AHCI/NVMe scratch mount test (q35)"
 	@set -eu; python3 tests/fs/ahci_nvme_mount_test.py
+	@echo "== FerrumFS2 read-only mount test (ATA + AHCI + NVMe)"
+	@set -eu; python3 tests/fs/ffs2_mount_test.py
 	@echo "== negative FAT32 validation tests (q35)"
 	@set -eu; python3 tests/fs/fat_negative_test.py
+
+ffs2-tools:
+	@echo "== FerrumFS2 host tools"
+	@set -eu; cd . && cargo build --release --manifest-path ffs2/Cargo.toml
+
+test-ffs2: $(BIOS_IMG) ffs2-tools
+	@echo "== FerrumFS2 read-only kernel mount test (ATA + AHCI + NVMe)"
+	@set -eu; python3 tests/fs/ffs2_mount_test.py
 
 test-fs-ahci: $(BIOS_IMG) hostfs
 	@echo "== AHCI/NVMe scratch mount test (q35)"
@@ -452,7 +464,8 @@ help:
 	@echo "  make test-uefi     UEFI suite only   (build/test-uefi.log)"
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
-	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + AHCI/NVMe tests"
+	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
+	@echo "  make test-ffs2     FerrumFS2 read-only kernel mount (ATA + AHCI + NVMe)"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
