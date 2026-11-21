@@ -143,6 +143,7 @@ sync
 | PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
 | RTC (CMOS), ACPI S5 poweroff, reset | working |
 | Shell with history, redraw, `^C`/`^L` | working |
+| Shell scripts (static dash/BusyBox via Linux ABI) | partial — variables/`if`/`for`/functions; no pipelines or fork yet ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
 | Graphical desktop (window manager, terminal, files, monitor, about) | working — `gui` command, `make gui` |
 | Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
@@ -396,6 +397,11 @@ These are real and verified against the code; do not assume otherwise.
   The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
   checksummed COW metadata, extents, inline files, snapshots/reflink,
   permissions and TRIM. It is a design, not implemented or shipped.
+* **No native userland shell or PTY yet.** Static `dash`/BusyBox execute
+  non-interactive POSIX scripts through the Linux ABI, but pipelines and
+  external commands need `pipe2`, fork-like `clone`, `execve`, `wait4` and
+  signals. The process/file API v2 plan is
+  [docs/PROCESS_FILE_API.md](docs/PROCESS_FILE_API.md).
 * **Networking is IPv4-only and static.** The e1000 driver is polled (no PCI
   IRQ) and uses QEMU user-net's fixed 10.0.2.15/24, gateway 10.0.2.2, DNS
   10.0.2.3. There is no DHCP, IPv6, NAT traversal, or TCP congestion control;
