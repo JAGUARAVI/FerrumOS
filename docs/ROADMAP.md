@@ -38,9 +38,9 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 3. **Merge A25** (dynamic fd table, 1024 soft/65536 hard, refcounted
    `OpenFile`). A22/A21 still use the 16-fd model; integrate them on the new
    table, not by reverting it.
-4. **Merge A26** (kernel relocation above 16 MiB, 64 MiB kernel+stack bound)
-   after the A17/A19/A22/A25 VMM changes. Reconcile PML4, loaders and Linux
-   identity mapping.
+4. **A26 is merged** (kernel relocation above 16 MiB, 64 MiB kernel+stack
+   bound; BIOS/UEFI 12/12 and Linux/threads/native-JS pass). Keep loaders,
+   mkdisk header and Linux PML4 mapping in sync on future base changes.
 5. **Fix A19’s Linux high-memory bug:** `linux::build_low_pml4` identity-maps
    only 0..8 GiB; a Linux PML4 page allocated above 8 GiB causes `#PF` in
    `linux::user_pa`. Extend the mapping to 64 GiB or constrain Linux-related
@@ -85,9 +85,10 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
 1. **FFS2 kernel read-only mount**: use A16 `ffs2_core`, superblock/root
    validation, extent/inode/directory decode, mount at `/disk2`, malformed
    image rejection. Host mkfs images first.
-2. **FFS2 write/COW/crash** (A27): allocation, metadata reserve, packed
-   checksums, refcounts, COW B-tree commits, superblock ring, deterministic
-   `CrashBlockDevice`, old-block release. Host crash matrix before kernel.
+2. **FFS2 write/COW/crash** (A27) is **merged host-only**: allocation,
+   metadata reserve, packed checksums, refcounts, COW B-tree commits,
+   superblock ring, deterministic `CrashBlockDevice`, old-block release,
+   229 crash images old-or-new clean. Kernel mount/write integration remains.
 3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
    snapshot mount, resumable delete; refcount tree tests.
 4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28): mode/uid/gid,

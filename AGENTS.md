@@ -1,9 +1,9 @@
 # AGENTS.md
 
 FerrumOS is a from-scratch monolithic x86_64 OS: a `no_std` Rust kernel
-(currently linked at `0x100000`, relocation above the Linux window is an
-active workstream), freestanding Rust userland, BIOS+UEFI loaders, and 512 MiB
-sparse hybrid disk images. It is not a Linux kernel and does not use a Linux
+linked at physical `0x01000000` (16 MiB, immediately above the Linux low user
+window) with a 64 MiB image+stack growth bound, freestanding Rust userland,
+BIOS+UEFI loaders, and 512 MiB sparse hybrid disk images. It is not a Linux kernel and does not use a Linux
 VM. QEMU is only the test machine for FerrumOS itself.
 
 ## User direction (do not dilute)
@@ -96,19 +96,23 @@ The user's explicit steering for this repository:
 - Boot init order is load-bearing: `vmm` -> `pmm` -> `heap` ->
   `gdt/idt/linux::init` -> drivers/VFS -> `sched`. PMM/page tables need the
   identity map, Linux spawn needs the heap, and SYSCALL MSRs need the GDT.
-- The kernel is loaded non-relocatably at physical `0x100000`; both loaders
-  jump there and the Linux low window depends on it. Do not move it.
-- Kernel image + 512 KiB boot stack must end below 4 MiB; `kernel/linker.ld`
-  has `ASSERT(__stack_top <= 0x400000)`. Current `__stack_top` is ~0x391000.
-  Do not add large static arrays; use the heap.
-- Kernel `.text` must stay below 2 MiB (current end ~0x13a000). Linux PML4
-  maps 2..4 MiB NX, so text that grows past 2 MiB faults on syscall/interrupt.
-- PMM manages 8 GiB and reserves physical `4..16 MiB` for the Linux low
-  window plus `1..9 MiB` for the loader/kernel. Kernel objects must never be
-  placed there. Memory above 8 GiB is ignored. The kernel identity map is
-  8 PDs x 512 2 MiB pages (8 GiB) with `phys_to_virt(pa)==pa`; Linux task
-  PML4s are separate and use 1 GiB pages for 1..8 GiB. `pmm::free_pages` does
-  not re-check reservations; never free a reserved PA.
+- The kernel is loaded non-relocatably at physical `0x01000000` (16 MiB); both
+  loaders jump there and the Linux low `4..16 MiB` user window depends on it.
+  `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
+  (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
+  ~0x1198000. Do not move the base without updating both loaders,
+  `tools/mkdisk.py`, and the Linux PML4 kernel mapping.
+- The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
+  range into supervisor 4 KiB pages, text RX, rodata R+NX, data/BSS/stack
+  RW+NX. Never mark kernel pages USER. Keep large tables on the heap.
+- PMM manages all usable RAM up to a 64 GiB design ceiling (12 GiB tested),
+  with a dynamically placed bitmap. It reserves physical `4..16 MiB` for the
+  Linux low window and the 16..80 MiB kernel window. Kernel objects must never
+  be placed in the Linux window. The kernel identity map is 0..8 GiB with
+  2 MiB pages plus 8..64 GiB with 1 GiB pages (2 MiB fallback) and
+  `phys_to_virt(pa)==pa`; Linux task PML4s are separate and currently map only
+  0..8 GiB supervisor (extend before high allocations for Linux tasks).
+  `pmm::free_pages` does not re-check reservations; never free a reserved PA.
 - Single BSP only: no AP bring-up/SMP. The scheduler and drivers assume one
   CPU.
 - Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
@@ -197,10 +201,9 @@ The user's explicit steering for this repository:
   mapped uncached at `0xFFFF_C100_0000_0000`.
 - The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~967 KiB
-  and `__stack_top ~0x2d7000`, leaving ~1.16 MiB below the current 4 MiB
-  assertion. The architectural 4 MiB link-base limit is being removed by
-  relocating the kernel above the Linux window; check `nm` after drivers and
-  keep large tables on the heap.
+  and the kernel is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  ~0x1198000 in the 16 MiB-relocated build). Check `nm` after drivers and keep
+  large tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
   allocations (`read_cstr`, `sys_read_file`, small `sys_write`,

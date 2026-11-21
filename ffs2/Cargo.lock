@@ -7,6 +7,13 @@ name = "ffs2-core"
 version = "0.1.0"
 
 [[package]]
+name = "ffs2-crashdev"
+version = "0.1.0"
+dependencies = [
+ "ffs2-core",
+]
+
+[[package]]
 name = "ffs2-fsck"
 version = "0.1.0"
 dependencies = [
@@ -25,4 +32,14 @@ name = "ffs2-reader"
 version = "0.1.0"
 dependencies = [
  "ffs2-core",
+]
+
+[[package]]
+name = "ffs2-writer"
+version = "0.1.0"
+dependencies = [
+ "ffs2-core",
+ "ffs2-crashdev",
+ "ffs2-fsck",
+ "ffs2-mkfs",
 ]

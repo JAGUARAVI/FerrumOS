@@ -1,0 +1,22 @@
+[package]
+name = "ffs2-writer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerrumFS2 host write path: allocation, COW transactions, directories"
+
+[lib]
+name = "ffs2_writer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ffs2-write"
+path = "src/main.rs"
+
+[dependencies]
+ffs2-core = { path = "../core", features = ["std"] }
+
+[dev-dependencies]
+ffs2-crashdev = { path = "../crashdev" }
+ffs2-mkfs = { path = "../mkfs" }
+ffs2-fsck = { path = "../fsck" }

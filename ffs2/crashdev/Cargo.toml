@@ -1,0 +1,13 @@
+[package]
+name = "ffs2-crashdev"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic crash-injecting block device and replay engine"
+
+[lib]
+name = "ffs2_crashdev"
+path = "src/lib.rs"
+
+[dependencies]
+ffs2-core = { path = "../core", features = ["std"] }

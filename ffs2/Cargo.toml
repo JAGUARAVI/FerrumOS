@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "mkfs", "reader", "fsck"]
+members = ["core", "mkfs", "reader", "fsck", "writer", "crashdev"]
 
 [workspace.package]
 version = "0.1.0"

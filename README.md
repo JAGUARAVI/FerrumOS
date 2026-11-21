@@ -35,7 +35,7 @@ program drawing straight into the linear framebuffer. A BIOS-mode shot is in
 ## What it does today
 
 * Boots on **BIOS** (MBR → stage2) and **UEFI** (PE32+ `BOOTX64.EFI`) firmware,
-  from the *same* 128 MiB hybrid disk image.
+  from the *same* 512 MiB sparse hybrid disk image.
 * Runs a **single-core** preemptive kernel: 8 GiB identity map, NX/SMEP/SMAP,
   bitmap physical allocator, slab heap, GDT/IDT/TSS, 8259 PIC + PIT at 1000 Hz.
 * Runs **ring-3 ELF programs** loaded from an embedded initrd, with system
@@ -172,7 +172,7 @@ sync
                       │                                  │
                       └──────────┬───────────────────────┘
                                  ▼
-                    kernel at physical 0x100000, RDI = BootInfo*
+                    kernel at physical 0x1000000, RDI = BootInfo*
                                  │
         ┌────────────────────────┴────────────────────────┐
         │                   kernel (ring 0)               │
@@ -202,7 +202,7 @@ boot/                 BIOS stage1 (MBR) and stage2; UEFI loader in boot/uefi/
   stage2.S            A20, E820, kernel load, VBE, RSDP, page tables, long mode
   uefi/loader.c       freestanding PE32+ UEFI application
   uefi/efi.h          minimal UEFI protocol definitions
-kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000)
+kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x1000000)
   src/main.rs         boot sequence, subsystem init order
   src/vmm.rs pmm.rs heap.rs    memory
   src/sched.rs        tasks, queues, context switch
@@ -215,7 +215,7 @@ kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000
   src/console.rs font.rs serial.rs keyboard.rs mouse.rs input.rs
   src/acpi.rs pit.rs pic.rs rtc.rs gdt.rs idt.rs cpu.rs
   src/shell.rs bench.rs
-  linker.ld           0x100000, 128 KiB boot stack
+  linker.ld           0x1000000, 512 KiB boot stack, 64 MiB bound
 user/                 freestanding Rust userland
   userlib.rs          syscall wrappers, print macros, process entry
   programs/*.rs       hello, bench, spin, crash, files, apitest, inputtest, desktop
@@ -239,7 +239,7 @@ Makefile              everything above, wired together
 ## Building
 
 `make` runs, in order: userland → initrd → kernel → BIOS stage1/stage2 → UEFI
-loader → 64 MiB FAT32 ESP → two 128 MiB disk images.
+loader → 64 MiB FAT32 ESP → two 512 MiB sparse disk images.
 
 | Artifact | Path |
 |----------|------|
@@ -248,7 +248,7 @@ loader → 64 MiB FAT32 ESP → two 128 MiB disk images.
 | kernel flat binary | `build/kernel.bin` |
 | loaders | `build/stage1.bin`, `build/stage2.bin`, `boot/uefi/BOOTX64.EFI` |
 | ESP | `build/efi-fat.img` (64 MiB FAT32) |
-| disk images | `build/ferrum-bios.img`, `build/ferrum-uefi.img` (128 MiB) |
+| disk images | `build/ferrum-bios.img`, `build/ferrum-uefi.img` (512 MiB sparse) |
 
 ```sh
 make help         # target list
@@ -416,7 +416,7 @@ These are real and verified against the code; do not assume otherwise.
   the cap regardless of installed RAM. Physical 4–16 MiB is reserved so Linux
   low images can own that virtual range.
 * **64 MiB user address window.** Each process gets `USER_BASE=1 TiB` plus
-  64 MiB: image at +4 MiB, `brk` up to just under +16 MiB, `mmap` from +32 MiB
+  64 MiB: image at +4 MiB, 2 MiB stack ending at +30 MiB, `mmap` from +32 MiB
   to +56 MiB, and a 64 KiB stack ending at +16 MiB. A program cannot ask for
   more.
 * **Native userland has no dynamic linker.** Only static `ET_EXEC` ELF64 is

@@ -32,6 +32,24 @@ impl FileDevice {
         })
     }
 
+    /// Open an existing image read-write. The image length must be a multiple
+    /// of 4096 bytes; the file is not truncated or extended.
+    pub fn open_rw(path: impl AsRef<Path>) -> io::Result<FileDevice> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let meta = file.metadata()?;
+        if meta.len() % BLOCK_SIZE as u64 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "image size is not a multiple of 4096 bytes",
+            ));
+        }
+        Ok(FileDevice {
+            file,
+            blocks: meta.len() / BLOCK_SIZE as u64,
+            length: meta.len(),
+        })
+    }
+
     pub fn create(path: impl AsRef<Path>, blocks: u64) -> io::Result<FileDevice> {
         let file = OpenOptions::new()
             .create(true)

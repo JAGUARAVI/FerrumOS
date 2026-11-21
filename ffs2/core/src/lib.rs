@@ -49,6 +49,8 @@ pub mod xattr;
 
 #[cfg(feature = "std")]
 pub mod host;
+#[cfg(feature = "std")]
+pub mod mem;
 
 pub use block::{Block, BlockDevice, BLOCK_SIZE};
 pub use error::{Error, IoError, Result};

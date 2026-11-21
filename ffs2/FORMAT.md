@@ -1,11 +1,15 @@
-# FerrumFS2 on-disk format (version 2, first host increment)
+# FerrumFS2 on-disk format (version 2, host write increment)
 
-**Status: host-only prototype.** This document is the byte-level contract for
-the format implemented by `ffs2/core`, `mkfs.ffs2`, `ffs2-read` and
-`fsck.ffs2`. There is no kernel mount, no write transaction and no repair in
-this increment. Implemented metadata is COW-shaped but mkfs/insert currently
-write nodes in place on the host; the crash/commit protocol below is the
-required target, not a tested runtime feature.
+**Status: host-only, implemented and crash-tested.** This document is the
+byte-level contract for the format implemented by `ffs2/core`, `mkfs.ffs2`,
+`ffs2-read`, `fsck.ffs2` and the host write path in `ffs2-writer`. The
+allocation, COW transaction, refcount, directory mutation and deterministic
+crash-replay layer is described in `WRITE.md`. There is still **no kernel
+mount, no VFS glue and no block-layer integration**; all write evidence is
+host-only. The format fields and deterministic mkfs fixture are unchanged from
+the first increment; the only semantic extension is that a writer may list
+unreachable blocks in the low metadata area (8..15) as free, as described in
+section 9.
 
 The format is little-endian unless a field explicitly says otherwise. Every
 block is 4096 bytes. All multi-byte integers are little-endian; B-tree key
@@ -72,11 +76,16 @@ then filled with the result; no other byte changes.
 | `total_blocks - 256 .. total_blocks` | final 1 MiB reserved for the backup ring and future DUP metadata |
 | `total_blocks - 4 .. total_blocks` | four backup superblock slots |
 
-The free tree never lists blocks below 16 or at/above `total_blocks - 256` in
-the reference image. A general implementation must at least reserve the four
-primary slots, the final 1 MiB and the backup ring. The mkfs reference image
-uses blocks 8..14 for the seven tree roots and block 15 for its one data block
-(section 12).
+The free tree never lists blocks below 8 or at/above `total_blocks - 256`. In
+the deterministic mkfs reference image it starts at 16, because blocks 8..15
+are used by the fixture's seven tree roots and one data block. A write
+implementation may free old tree nodes in 8..15 once they are unreachable from
+the selected generation; such blocks are then ordinary metadata-reserved free
+blocks. They are not superblock slots (0..3), low reserved blocks (4..7) or
+backup-ring blocks. fsck accepts a free extent starting in 8..15 only if it
+does not overlap a live tree or data block; a free extent starting below 8 is
+always an error. Blocks at/above `total_blocks - 256` are the backup reserve
+and are never free.
 
 An allocation group never contains a free extent that crosses its boundary.
 Group `g` covers `[g*32768, (g+1)*32768)`.
@@ -129,25 +138,37 @@ with `UnsupportedIncompat`. Bits 2..4 are format-reserved and refused.
 unknown compatible bits are ignored, unknown read-only bits mean the caller
 must treat the volume as read-only.
 
-Commit protocol (target; not exercised by this increment):
+Commit protocol (implemented by `ffs2-writer`, crash-tested by
+`ffs2-crashdev`; see `WRITE.md`):
 
-1. Write the **next** slot, never overwriting the only valid fallback.
-2. Flush.
-3. Publish the new roots/generation in memory.
-4. Refresh the backup copy and keep all four primary and four backup slots
-   independently CRC-valid.
+1. Write the **next** slot (`sequence % 4`), never overwriting the only valid
+   fallback, and write its backup copy in the same flush epoch.
+2. Flush all data and metadata before the superblock write; flush the
+   superblock epoch before publishing the new roots.
+3. Publish the new roots/generation in memory only after that flush.
+4. Keep all four primary and four backup slots independently CRC-valid on every
+   commit. Every commit writes both copies of its slot, and each primary slot
+   must stay byte-identical to its backup. Strict fsck and a writable mount
+   enforce the mirror; a valid-but-stale backup is treated as an interrupted
+   commit and repaired explicitly, not silently accepted.
 
-A torn 4 KiB write is detected by CRC. The previous slot remains valid.
-Selection is the valid slot with the highest `sequence`; equal sequences must
-agree on `uuid`, `total_blocks`, `root_tree` and `generation`. There is no
-fallback to an arbitrary old generation if the latest is corrupt: a reader may
-select an older valid slot for inspection, while fsck must report the corrupt
-slot. A valid slot must not be reused while any retained generation could still
-reference blocks; `oldest_live_gen` plus a generation-pinned allocator enforce
-that in a future write implementation.
+A torn 4 KiB write is detected by CRC. The previous generation's slot remains
+valid. Selection is the valid slot with the highest `sequence`; equal sequences
+must agree on `uuid`, `total_blocks`, `root_tree` and `generation`. A writable
+mount requires all eight slots valid and refuses a torn newest slot rather than
+silently falling back. `ffs2-write --repair-ring` is the explicit recovery: it
+selects the highest valid generation, copies it into invalid slots, flushes and
+re-checks 8/8. `fsck --recover` is the read-only crash analogue. There is no
+fallback to an arbitrary old generation: the writer reuses blocks freed by
+generation N only after N's commit is durable, so N-1 remains intact if the
+newest slot is lost. `oldest_live_gen` is reserved for generation pinning: the
+current writer sets it to the commit generation because no snapshots are
+retained. A future snapshot implementation must not reuse blocks younger than
+it.
 
 `mkfs.ffs2` writes generation 4, sequences 0,1,2,3, identical content except
-`sequence`/CRC, and byte-identical backup copies.
+`sequence`/CRC, and byte-identical backup copies. The first writer commit uses
+sequence 4 in slot 0 and generation 5.
 
 ## 4. B-tree keys
 
@@ -258,8 +279,11 @@ Split on insert (implemented and tested in `ffs2_core::btree`):
   right. Keys are unique, so separators remain strictly increasing.
 * A root split allocates a new root at `level+1` with two entries:
   `(first key of old root, old root block)` and `(separator, right block)`.
-* Splits allocate blocks through a caller-provided allocator; this increment
-  writes nodes in place (no COW transaction). Delete/merge is not implemented.
+* Splits allocate blocks through a caller-provided allocator. The read-only
+  core's `btree::insert` rewrites nodes in place; the write path uses its own
+  path-copying update in `ffs2-writer`, which allocates a new block for every
+  node on a changed path and reuses untouched subtrees. Empty leaves are
+  removed from their parent; underfull nodes are not merged in this increment.
 
 Node generations must not be newer than the superblock generation; children
 must not be newer than their parent. Live-tree owner is 0. A global fsck walk
@@ -387,7 +411,10 @@ version).
   derived, not stored elsewhere in this version.
 
 mkfs reserves blocks 0..15 and the final 1 MiB, then describes the remaining
-runs, split per group.
+runs, split per group. A writer may free the fixture's old tree nodes in 8..15
+once they are unreachable; those blocks become ordinary free extents (section
+2). The mkfs reference image itself still starts its free tree at 16, so its
+bytes are unchanged.
 
 ## 10. Refcount tree
 
@@ -397,8 +424,17 @@ Key: `(physical u64, length u32)`; value: `refcount u32` (nonzero).
 * One refcount per allocated block in the reference image; ranges may be
   coalesced when contiguous and the refcount is equal.
 * Refcount ranges do not overlap.
-* Refcount insert/split/free rules and reflink/snapshots are not implemented;
-  this increment writes 1 for each allocated block and fsck verifies coverage.
+* The count is authoritative: for every block,
+  `refcount == number of extents referencing it + 1 if it is a tree block`.
+  A shared data block has one refcount per referencing extent. The advisory
+  `shared` extent flag does not change the count; the refcount tree does.
+* Writer rules: allocate -> count 1; reflink -> increment each shared block;
+  COW/truncate/unlink -> decrement, and only a zero count returns the block to
+  the free tree and removes its checksum. Metadata tree blocks are not shared
+  in this increment.
+* Snapshots are format-reserved. `oldest_live_gen` is the hook a future
+  generation-pinned allocator uses; the current writer sets it to the commit
+  generation because no snapshot retains older roots.
 
 ## 11. Packed checksum tree
 
@@ -460,21 +496,33 @@ Root entries: `hello.txt`, `data.bin`, `sub/`. `data.bin` bytes are
 `fsck.ffs2 --check` is strict on a current image: all eight superblock slots
 must be individually valid, CRC-correct and agree on volume identity. It then:
 
-1. Walks the root tree and every required tree, validating node CRC/magic/
-   tree id/level/owner/generation, separator keys, key order, duplicate keys,
-   cycles and cross-links.
+1. Requires each primary superblock slot to be byte-identical to its backup
+   (strict mode), then walks the root tree and every required tree, validating
+   node CRC/magic/tree id/level/owner/generation, separator keys, key order,
+   duplicate keys, cycles and cross-links.
 2. Validates inode CRCs, local invariants, `parent_ino`, inline rules and that
    `blocks` equals extent coverage.
-3. Validates extent ranges, non-overlap with metadata and each other, logical
-   bounds, flags and single-block checksum fields.
+3. Validates extent ranges, non-overlap with metadata, logical bounds, flags,
+   single-block checksum fields, and consistent written/unwritten state for a
+   physical block referenced by multiple (shared) extents.
 4. Recomputes every directory hash, checks target inode existence and type,
    link counts and parent membership, and rejects unreachable inodes and
    directory cycles.
 5. Parses free/refcount/checksum trees, checks block accounting
    (`reserved + backup + allocated + free == total_blocks`), overlapping
-   ranges, missing/extra refcounts and data CRCs.
+   ranges, and the exact refcount for every allocated block. A duplicate extent
+   without a matching refcount bump is a refcount mismatch. It also checks
+   data CRCs.
 6. Reports the first failure with tree/block/inode context and exits 1.
-   Exit 0 means the checks above passed. There is no repair pass.
+   Exit 0 means the checks above passed. There is no general repair pass;
+   `ffs2-write --repair-ring` repairs the superblock ring and
+   `ffs2-write` script command `repair-refcounts` rebuilds the refcount tree
+   from the roots.
+
+`fsck.ffs2 --check --recover` is the crash-replay mode: CRC-invalid
+(torn/uncommitted) superblock slots are reported and ignored, the highest valid
+generation is selected, and that generation is validated completely. Strict
+mode never falls back.
 
 The reader is lenient about superblock slots: it selects the highest valid
 `sequence`; unknown incompatible features still refuse the volume.
@@ -482,10 +530,16 @@ The reader is lenient about superblock slots: it selects the highest valid
 ## 15. Deliberately not implemented
 
 * Kernel mount, VFS glue, block-layer integration.
-* Write transactions, COW commits, crash simulation and fsync semantics.
-* B-tree delete/merge, directory insertion/removal, rename, orphan cleanup.
-* Snapshots, reflink, shared refcounts beyond decode/validation.
+* Snapshots: records, generation-pinned GC, rollback and snapshot mount are
+  format-reserved and refused. Reflink of data extents is implemented.
+* B-tree node merging/rebalancing: empty nodes are removed, underfull nodes are
+  not merged.
 * Compression, encryption, casefold, ACLs/quotas, xattrs (format-reserved).
-* Repair, lost+found, scrub, TRIM/discard.
-* Checksums for multi-block extent windows beyond the packed 16-block items;
-  this increment only emits 1-block extents.
+* General repair/lost+found/scrub; only the superblock ring and refcount tree
+  have explicit repair paths. TRIM/discard is a logged hint in the crash
+  simulator; the host `FileDevice` default is a no-op.
+* Checksums for multi-block extent windows beyond the packed 16-block items.
+  The writer emits multi-block extents and packs every written block into the
+  checksum tree.
+* POSIX permissions enforcement, open-file/orphan cleanup, mmap and page cache;
+  this is a host tool policy layer, not a kernel VFS.

@@ -8,13 +8,32 @@ pub const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 pub const CRC32C_SEED: u32 = 0xFFFF_FFFF;
 
 /// Raw update with an explicit initial register (no final XOR).
-pub fn crc32c_update_raw(mut crc: u32, data: &[u8]) -> u32 {
-    for &byte in data {
-        crc ^= byte as u32;
-        for _ in 0..8 {
+///
+/// A 256-entry reflected lookup table keeps the host 64 MiB workloads and fsck
+/// from being dominated by the bit loop. It is a `const fn` table, so the core
+/// remains `no_std` and dependency-free.
+const fn make_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
             let mask = 0u32.wrapping_sub(crc & 1);
             crc = (crc >> 1) ^ (CRC32C_POLY_REFLECTED & mask);
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
+static CRC_TABLE: [u32; 256] = make_table();
+
+pub fn crc32c_update_raw(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC_TABLE[((crc ^ byte as u32) & 0xff) as usize];
     }
     crc
 }

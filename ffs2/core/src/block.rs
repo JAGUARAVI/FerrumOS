@@ -13,6 +13,13 @@ pub trait BlockDevice {
     fn read_block(&mut self, lba: u64, buf: &mut Block) -> core::result::Result<(), IoError>;
     fn write_block(&mut self, lba: u64, buf: &Block) -> core::result::Result<(), IoError>;
     fn flush(&mut self) -> core::result::Result<(), IoError>;
+
+    /// Hint that `[lba, lba+count)` is no longer live. Devices may implement
+    /// TRIM/unmap; the default is a no-op. Callers must only discard blocks
+    /// whose freeing transaction is already durable and whose refcount is 0.
+    fn discard(&mut self, _lba: u64, _count: u64) -> core::result::Result<(), IoError> {
+        Ok(())
+    }
 }
 
 /// Bounds-checked read with a format-level error.

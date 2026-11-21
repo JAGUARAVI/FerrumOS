@@ -34,8 +34,8 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A23 | Firefox headless | running | — | — |
 | A24 | Process/file API v2 design | merged (design) | 2,500 lines: dynamic fdtable, spawn_ex, io_uring-like rings, page cache, Linux mapping | Found current fd bugs; implementation A25 |
 | A25 | Dynamic fd table | **isolated** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; Linux 7/7 | No fork/exec/SCM_RIGHTS; A22/A21 must integrate |
-| A26 | Kernel relocation >16 MiB | running | — | — |
-| A27 | FFS2 COW writes/crash | running | — | — |
+| A26 | Kernel relocation >16 MiB | merged | kernel @0x1000000, 64 MiB bound; BIOS/UEFI 12/12, Linux/threads/browser/FS/nativeJS/DOM PASS | OVMF staging path exercised; direct claim path not observed; stale docs outside scope |
+| A27 | FFS2 COW writes/crash | merged (host) | 17/17 write checks; 229 crash images old-or-new clean; refcounts, ring, ENOSPC/corruption; 69 MiB/s host write | No kernel/VFS integration; snapshots refused; no permissions; no full fsck repair |
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
 | A29 | Merge A14 VFS/FAT32 | running | — | Conflict in vfs/diskfs/ahci/nvme/main/shell/syscall; preserve A20/A17/A19/K fixes |
 | A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
