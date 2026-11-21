@@ -59,13 +59,11 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 ## P1 — Firefox / Zen (the browser target)
 
-Blockers still open:
-
-- fork-like `clone`, `execve`, `wait4`, process groups (A21).
-- signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, SIGCHLD/INT/
-  PIPE/TERM, `tgkill` (A21).
-- `pipe2`, `dup2/dup3`, `close_range` (A21/A25).
-- `epoll`, `eventfd`, `timerfd`, blocking `poll` (A21).
+A21 has implemented fork-like `clone`, `execve`, `wait4`, process groups,
+signals, `pipe2`/`dup2`/`sendfile`, `epoll`/`eventfd`/`timerfd` and blocking
+`poll`; real PIE dash pipelines/external commands pass in its isolated tree.
+It is rebasing onto the dynamic fd table/16 MiB main before merge. Remaining
+after that: COW fork, job control/termios, rusage, edge-triggered epoll.
 - Unix sockets + `SCM_RIGHTS`, `memfd`, `MAP_SHARED`, PTY/termios (A22).
 - Real Firefox bundle test: 331 MiB, 90 libs, PIE, libxul 181.6 MiB; 2 GiB
   image/1.5 GiB FS, headless first (A23).
