@@ -41,6 +41,9 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
 | A31 | Security review remediation | running | — | K-01/K-02 local fixes under test; remaining review findings |
 | A32 | Kernel FFS2 read-only mount | running | — | Integrate ffs2_core with A14 block/mount; real ATA/AHCI/NVMe image; no write claim |
+| A33 | Lazy FPU + PCID | running | — | FPU save only when used; PCID TLB preservation; measured switch/TLB loops |
+| A34 | Console glyph cache/blit | running | — | glyph cache/row blit, dirty scrolling; dmesg 16 KiB benchmark |
+| A36 | Huge-page heap | running | — | 2 MiB pages for large heap allocations; 4 MiB benchmark; 4 KiB fallback |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
 
 ## Cross-cutting findings from reports
