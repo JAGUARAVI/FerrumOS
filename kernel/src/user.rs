@@ -9,10 +9,10 @@ use core::ptr;
 
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000; // 1 TiB, PML4 index 2
 pub const USER_LIMIT: u64 = USER_BASE + 64 * 1024 * 1024;
-pub const USER_STACK_TOP: u64 = USER_BASE + 0x0100_0000;
-pub const USER_STACK_SIZE: u64 = 0x1_0000;
+pub const USER_STACK_TOP: u64 = USER_BASE + 0x01E0_0000; // 30 MiB
+pub const USER_STACK_SIZE: u64 = 0x20_0000; // 2 MiB (Boa parser/VM recursion)
 pub const USER_HEAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_SIZE - 0x1000;
-pub const USER_MMAP_BASE: u64 = USER_BASE + 0x0180_0000; // 24 MiB
+pub const USER_MMAP_BASE: u64 = USER_BASE + 0x0200_0000; // 32 MiB
 pub const USER_MMAP_LIMIT: u64 = USER_LIMIT; // up to 64 MiB
 pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
 

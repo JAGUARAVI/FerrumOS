@@ -1,0 +1,15 @@
+[package]
+name = "ffs2-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FerrumFS2 on-disk format core (no_std, no allocation)"
+
+[lib]
+name = "ffs2_core"
+
+[features]
+default = []
+# Host-only block device bound to std::fs::File. The format logic remains
+# no_std and allocation-free; only this module needs std.
+std = []

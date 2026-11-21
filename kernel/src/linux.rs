@@ -49,6 +49,7 @@ const EAGAIN: i32 = -11;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
 const ENAMETOOLONG: i32 = -36;
+const EMFILE: i32 = -24;
 const ENOTTY: i32 = -25;
 const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
@@ -1102,7 +1103,7 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
         let mut node = None;
         let mut file_size = 0u64;
         if !anon {
-            if fd < 3 || fd >= 8 {
+            if fd < 3 || fd >= 16 {
                 return EBADF as i64;
             }
             let f = &(*t).fds[fd as usize];
@@ -1264,7 +1265,7 @@ unsafe fn do_open(pml4: u64, path_ptr: u64, flags: u64) -> i64 {
         let _ = crate::vfs::write_node(idx, &[]);
     }
     let t = &mut *group_task();
-    for i in 3..8 {
+    for i in 3..16 {
         if !t.fds[i].used {
             t.fds[i].kind = crate::pipe::FD_FILE;
             t.fds[i].used = true;
@@ -1287,12 +1288,51 @@ fn sys_open(r: &LinuxRegs) -> i64 {
     unsafe { do_open(pml4, r.rdi, r.rsi) }
 }
 
+fn sys_fcntl(r: &LinuxRegs) -> i64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+
+    let fd = r.rdi as i32;
+    let cmd = r.rsi;
+    let arg = r.rdx as i32;
+    unsafe {
+        let t = &mut *group_task();
+        if fd < 0 || fd >= 16 || (fd >= 3 && !t.fds[fd as usize].used) {
+            return EBADF as i64;
+        }
+        match cmd {
+            F_DUPFD | F_DUPFD_CLOEXEC => {
+                let start = arg.max(3) as usize;
+                for i in start..16 {
+                    if !t.fds[i].used {
+                        let f = t.fds[fd as usize];
+                        t.fds[i] = f;
+                        match f.kind {
+                            crate::pipe::FD_PIPE_READ => crate::pipe::open_read(f.pipe),
+                            crate::pipe::FD_PIPE_WRITE => crate::pipe::open_write(f.pipe),
+                            _ => {}
+                        }
+                        return i as i64;
+                    }
+                }
+                EMFILE as i64
+            }
+            F_GETFD | F_SETFD | F_GETFL | F_SETFL => 0,
+            _ => EINVAL as i64,
+        }
+    }
+}
+
 fn sys_close(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     if fd < 3 {
         return 0;
     }
-    if fd >= 8 {
+    if fd >= 16 {
         return EBADF as i64;
     }
     let t = unsafe { &mut *group_task() };
@@ -1319,7 +1359,7 @@ fn stack_buf(raw: &mut [core::mem::MaybeUninit<u8>], len: usize) -> &mut [u8] {
 
 fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
     let fd = r.rdi as i32;
-    if fd < 3 || fd >= 8 {
+    if fd < 3 || fd >= 16 {
         return EBADF as i64;
     }
     let len = r.rdx as usize;
@@ -1478,7 +1518,7 @@ fn sys_access(r: &LinuxRegs) -> i64 {
 
 fn sys_lseek(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
-    if fd < 3 || fd >= 8 {
+    if fd < 3 || fd >= 16 {
         return EBADF as i64;
     }
     let t = unsafe { &mut *group_task() };
@@ -1552,7 +1592,7 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
         let events = u16::from_le_bytes([pfd[4], pfd[5]]);
         let valid = if (0..=2).contains(&fd) {
             true
-        } else if (3..8).contains(&fd) {
+        } else if (3..16).contains(&fd) {
             unsafe { (*group_task()).fds[fd as usize].used }
         } else {
             false
@@ -2169,6 +2209,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         13 | 14 => 0,
         16 => sys_ioctl(regs),
         17 => sys_pread64(regs),
+        72 => sys_fcntl(regs),
         20 => sys_writev(regs),
         21 => sys_access(regs),
         24 => {

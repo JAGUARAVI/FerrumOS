@@ -20,12 +20,9 @@ fn hex64(mut v: u64, out: &mut [u8; 16]) {
 #[no_mangle]
 pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     let path: &[u8] = b"/disk/persist/large.bin";
-    // The kernel's SYS_OPEN dispatch reads the path from rsi/rdx (the userlib
-    // `open()` wrapper puts it in rdi/rsi).  Call the raw syscall with the
-    // dispatch's actual argument order; the rest of the ABI is unaffected.
-    let fd = unsafe {
-        syscall3(SYS_OPEN, 0, path.as_ptr() as usize, path.len())
-    };
+    // SYS_OPEN takes the path in rdi and its length in rsi (the dispatcher
+    // was fixed to match docs/SYSCALL_ABI.md).
+    let fd = unsafe { syscall2(SYS_OPEN, path.as_ptr() as usize, path.len()) };
     if fd < 0 {
         println!("LARGE-READ open-failed");
         return 1;

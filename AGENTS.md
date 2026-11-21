@@ -1,9 +1,44 @@
 # AGENTS.md
 
-FerrumOS is a from-scratch monolithic x86_64 OS: a `no_std` Rust kernel at
-`0x100000`, freestanding Rust userland, BIOS+UEFI loaders, and 128 MiB hybrid
-disk images. It is not a Linux kernel and does not use a Linux VM. QEMU is only
-the test machine for FerrumOS itself.
+FerrumOS is a from-scratch monolithic x86_64 OS: a `no_std` Rust kernel
+(currently linked at `0x100000`, relocation above the Linux window is an
+active workstream), freestanding Rust userland, BIOS+UEFI loaders, and 512 MiB
+sparse hybrid disk images. It is not a Linux kernel and does not use a Linux
+VM. QEMU is only the test machine for FerrumOS itself.
+
+## User direction (do not dilute)
+
+The user's explicit steering for this repository:
+
+- Build a **mature general-purpose OS intended to replace Linux**, not a demo
+  or a toy. Completing a checklist is not permission to stop refining.
+- **Target real x86_64 hardware.** QEMU is the test bench, never a substitute
+  for hardware-oriented design. Do not hide behind QEMU-only shortcuts.
+- The browser target is **native Firefox/Zen** with modern JavaScript. The
+  in-tree browser, ES5 subset, QuickJS and Boa are interim steps; never present
+  them as Firefox parity.
+- Desktop environments must be taken seriously: native desktop work is real,
+  but Hyprland/GNOME/KDE require Wayland/X11, libinput/evdev, DRM/GBM/EGL,
+  D-Bus and a PTY. State the gap; do not call the native desktop Wayland.
+- Filesystems must be mature: mount multiple filesystems, add real on-disk
+  formats, and design FerrumFS2 (checksummed COW metadata, extents, snapshots,
+  permissions, crash consistency) without overclaiming. POSIX claims require
+  POSIX tests.
+- The **native ABI must beat the Linux ABI** on measured workloads. Use
+  benchmarks, vDSO/process/file API improvements and before/after evidence;
+  never claim "faster" without the same workload and a baseline.
+- The process/file API should improve on Linux, not merely copy it: dynamic
+  fd tables, refcounted open-file descriptions, process handles, batched
+  io_uring-like completion rings, page cache and zero-copy where honest.
+- Work in **parallel subagents with isolated copies** (`/tmp/ferrum-aN`),
+  give each an exclusive file scope, and merge only tested, owned files.
+  Never let two agents edit the same live tree concurrently.
+- **No unverified claims and no cut corners.** If a milestone fails, report
+  the exact blocker, command/log and smallest next step. A test that was not
+  run is not evidence.
+- **Maintain git.** Commit coherent, tested milestones; keep build outputs,
+  vendored targets, fetched tarballs and scratch images ignored. The repo is
+  the source of truth, not a temporary workspace.
 
 ## Build and test
 
@@ -21,9 +56,13 @@ the test machine for FerrumOS itself.
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
   `make test-fs`, `make test-net`, `make test-linux`, `make test-threads`,
-  `make test-browser`.
-  `make test` does NOT cover FS, networking, Linux ABI, browser or desktop;
-  run the matching target for the subsystem you changed.
+  `make test-browser`, `make test-usb`, `make test-nativejs`, `make test-dom`.
+  `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
+  Boa or DOM; run the matching target for the subsystem you changed.
+- `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
+  and inject the 3.05 MiB `/disk/bin/js` runtime into FerrumFS; they are not
+  part of the embedded initrd. The engine build needs the Rust `rust-src`
+  component and the vendored crates under `third_party/boa/vendor`.
 - `user/programs/*.rs` is auto-discovered by `user/build.sh`, but
   `user/browser/*.rs` and `kernel/src/font.rs` are not in `USER_SRCS`. After
   editing them run `./user/build.sh`, then `rm -f build/initrd.img
@@ -118,12 +157,23 @@ the test machine for FerrumOS itself.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
-  `ArrayBuffer` via high mmap, all exit 0. It is **not** embedded in the
-  in-tree browser; `ioctl`, `gettimeofday` and shell argv forwarding were
-  added for it. Boa 0.21.1 (static glibc, 3.93 MiB) likewise runs an ES2024
-  probe via `python3 tests/javascript/boa_test.py`; Boa has no `no_std`
-  support, so neither engine is linked into the in-tree browser.
-  Engine comparison: `docs/BROWSER_ENGINES.md`.
+  `ArrayBuffer` via high mmap, all exit 0. Boa 0.21.1 (static glibc, 3.93 MiB)
+  likewise runs an ES2024 probe via `python3 tests/javascript/boa_test.py`.
+  Neither is linked into the in-tree browser as a Linux binary.
+- **Native Boa** is a separate no-ABI runtime: `third_party/boa/vendor` plus
+  a `std` shim shadows sysroot std, `user/js/` provides a 3.05 MiB
+  `/disk/bin/js`, and `make test-nativejs` / `make test-dom` prove ES2024
+  language, timers/fetch/storage, DOM/events and Boa-DOM → browser paint. It
+  uses `int 0x80` only. M4 live Boa page-script execution in the browser is
+  still partial (file-based DOM bridge); do not call it Firefox parity.
+  Engine comparison: `docs/BROWSER_ENGINES.md`; porting notes:
+  `third_party/boa/PORTING.md`.
+- The kernel shell now tokenizes quotes; static **dash** and BusyBox `sh`
+  scripts with variables/`if`/`for`/functions run through the Linux ABI after
+  `fcntl` + a 16-fd table. Pipelines fail at `pipe2` and external commands at
+  fork-like `clone` until the process/IPC agents land. The 16-fd cap is a
+  temporary `Task.fds` inline-array shortcut, not a design limit; a dynamic
+  refcounted fd table is in progress. Shell research: `docs/SHELLS.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows
@@ -145,15 +195,31 @@ the test machine for FerrumOS itself.
   mouse and tablet on root ports (`make test-usb`). No EHCI/UHCI, hubs,
   hotplug, isochronous endpoints or USB storage. Polled from the PIT; BAR0 is
   mapped uncached at `0xFFFF_C100_0000_0000`.
-- The merged kernel is close to the 4 MiB limit (`__stack_top ~0x3ed000`,
-  ~76 KiB free); check `nm` after adding drivers and keep large tables on the
-  heap. Moving userland assets out of the embedded initrd is the next large
-  space win.
+- The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
+  boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~967 KiB
+  and `__stack_top ~0x2d7000`, leaving ~1.16 MiB below the current 4 MiB
+  assertion. The architectural 4 MiB link-base limit is being removed by
+  relocating the kernel above the Linux window; check `nm` after drivers and
+  keep large tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
   allocations (`read_cstr`, `sys_read_file`, small `sys_write`,
   clock/ioctl/prlimit). Native `SYS_OPEN`/`SYS_UNAME` now read `rdi`/`rsi`
   as documented.
+
+## Filesystem maturity
+
+- FerrumFS1 is the current on-disk format; the VFS mount table + FAT32 and
+  block-device layer are an active workstream. FAT32 is the ESP/interchange
+  format; `/disk` remains FerrumFS1 until the mount layer lands.
+- `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
+  deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
+  superblock ring, variable-key B-tree, extents, and a 21-check corruption
+  suite. `docs/FERRUMFS2_DESIGN.md` is the v2 design (checksummed COW metadata,
+  refcounts, snapshots, permissions). Kernel FFS2 mount/write is **not**
+  implemented; it is blocked on the VFS/block layer. Do not claim it works.
+- Host FFS2 tests: `tests/ffs2/run.sh`. No kernel mount, write path, snapshot
+  or crash-consistency claim until the COW/crash workstream lands.
 
 ## Filesystem and network quirks
 

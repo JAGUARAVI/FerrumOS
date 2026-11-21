@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["std", "boa/boa_ast", "boa/boa_engine", "boa/boa_gc", "boa/boa_interner", "boa/boa_macros", "boa/boa_parser", "boa/boa_string"]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+overflow-checks = false
+
+[profile.dev]
+panic = "abort"

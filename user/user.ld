@@ -21,13 +21,16 @@ SECTIONS
     .text : {
         *(.text.start)
         *(.text .text.*)
+        *(.ltext .ltext.*)
         *(.rodata .rodata.*)
+        *(.lrodata .lrodata.*)
         *(.data.rel.ro .data.rel.ro.*)
         *(.gcc_except_table .gcc_except_table.*)
     } :image
 
     .data : ALIGN(16) {
         *(.data .data.*)
+        *(.ldata .ldata.*)
         *(.got .got.*)
     } :image
 
@@ -36,6 +39,7 @@ SECTIONS
      * p_memsz; there is no separate anonymous segment to create. */
     .bss : ALIGN(16) {
         *(.bss .bss.*)
+        *(.lbss .lbss.*)
         *(COMMON)
     } :image
 

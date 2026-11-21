@@ -1,0 +1,13 @@
+[package]
+name = "ffs2-mkfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic FerrumFS2 image builder"
+
+[[bin]]
+name = "ffs2-mkfs"
+path = "src/main.rs"
+
+[dependencies]
+ffs2-core = { path = "../core", features = ["std"] }

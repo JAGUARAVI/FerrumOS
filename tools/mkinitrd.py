@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Pack FerrumOS user programs into an initrd image.
 
-Format: docs/INITRD_FORMAT.md (initrd v1), little-endian.
+The archive itself is format v1 (docs/INITRD_FORMAT.md); by default it is
+wrapped in the v2 compressed container so the embedded copy costs the kernel
+far less .rodata.  Little-endian throughout.
+
+Archive v1::
 
     struct Header {
         u64 magic;    // 0x54494E4952524546 "FERRINIT"
@@ -17,13 +21,27 @@ Format: docs/INITRD_FORMAT.md (initrd v1), little-endian.
         u32 reserved;
     };
 
+Container v2 (this file's default output)::
+
+    struct Container {
+        u64 magic;      // 0x32445254494E4946 "FINITRD2"
+        u32 version;    // 2
+        u32 flags;      // 0 = LZ4 block (raw_size, enc_size, crc32c)
+        u64 raw_size;   // decompressed archive bytes
+        u64 enc_size;   // compressed payload bytes (exactly the file tail)
+        u32 crc32c;     // CRC-32C of the decompressed archive
+        u32 reserved;   // 0
+    };
+    u8 payload[enc_size];   // LZ4 block
+
 Data starts after the entry table, aligned to 8.  Names are ASCII, <= 63
 bytes; at most 128 entries.  Output is deterministic: entries are sorted
-bytewise by name and no timestamps or randomness enter the image.
+bytewise by name, the LZ4 matcher is deterministic, and no timestamps or
+randomness enter the image.
 
 Usage:
     tools/mkinitrd.py [-o build/initrd.img] [--user-dir build/user]
-                      [--motd FILE] [--version FILE]
+                      [--motd FILE] [--version FILE] [--no-compress]
     tools/mkinitrd.py --self-test
 """
 
@@ -34,6 +52,7 @@ import hashlib
 import os
 import struct
 import sys
+from collections import deque
 from dataclasses import dataclass
 
 MAGIC = 0x54494E4952524546  # "FERRINIT" little-endian
@@ -46,6 +65,22 @@ HEADER = struct.Struct("<QIIQ")  # 24 bytes
 ENTRY = struct.Struct("<64sQQII")  # 88 bytes
 assert HEADER.size == 24
 assert ENTRY.size == 88
+
+# ---- v2 compressed container --------------------------------------------
+COMP_MAGIC = 0x32445254494E4946  # "FINITRD2" little-endian
+COMP_VERSION = 2
+COMP_FLAG_LZ4 = 0
+CONTAINER = struct.Struct("<QIIQQII")  # 40 bytes
+assert CONTAINER.size == 40
+MAX_RAW = 16 * 1024 * 1024  # matches kernel/src/initrd.rs (alloc_contig cap)
+# LZ4 worst case is n + n/255 + 16; leave a little slack for the token.
+MAX_ENCODED = MAX_RAW + MAX_RAW // 255 + 64
+
+LZ4_MIN_MATCH = 4
+LZ4_MAX_OFFSET = 65535
+LZ4_HASH_DEPTH = 64  # candidates examined per position
+LZ4_CHAIN_MAX = 64   # per-hash history length
+LZ4_GOOD_MATCH = 96  # stop searching once this long
 
 MODE_FILE = 0
 MODE_DIR = 1
@@ -104,7 +139,7 @@ def validate_name(name: str) -> None:
 
 
 def build_image(items: list[Item]) -> tuple[bytes, list[EntryInfo]]:
-    """Serialise items into (image bytes, entry table)."""
+    """Serialise items into (archive bytes, entry table)."""
     if len(items) > MAX_ENTRIES:
         raise ValueError(f"too many entries: {len(items)} > {MAX_ENTRIES}")
 
@@ -155,7 +190,7 @@ def build_image(items: list[Item]) -> tuple[bytes, list[EntryInfo]]:
 
 
 def parse_image(blob: bytes) -> tuple[dict, list[EntryInfo]]:
-    """Strictly parse and validate an initrd image."""
+    """Strictly parse and validate an archive image (v1, no container)."""
     if len(blob) < HEADER.size:
         raise ValueError("image shorter than header")
     magic, version, count, reserved = HEADER.unpack_from(blob, 0)
@@ -217,6 +252,255 @@ def parse_image(blob: bytes) -> tuple[dict, list[EntryInfo]]:
     )
 
 
+# ---- CRC-32C -------------------------------------------------------------
+def _crc32c_table() -> tuple[int, ...]:
+    table = []
+    for byte in range(256):
+        crc = byte
+        for _ in range(8):
+            if crc & 1:
+                crc = (crc >> 1) ^ 0x82F63B78
+            else:
+                crc >>= 1
+        table.append(crc)
+    return tuple(table)
+
+
+CRC32C_TABLE = _crc32c_table()
+
+
+def crc32c(data: bytes | bytearray | memoryview) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = CRC32C_TABLE[(crc ^ byte) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+# ---- LZ4 block compressor / decompressor --------------------------------
+def lz4_compress(src: bytes, depth: int = LZ4_HASH_DEPTH) -> bytes:
+    """Deterministic greedy LZ4 block encoder (4-byte minimum match).
+
+    The history is a hash map from the next four bytes to recent positions.
+    Candidates are searched newest-first and limited to the 64 KiB LZ4 offset
+    window.  This is not the fastest possible encoder, but it is compact,
+    deterministic, and plenty fast for a ~1.4 MiB initrd.
+    """
+    n = len(src)
+    out = bytearray()
+    chains: dict[bytes, deque[int]] = {}
+    anchor = 0
+    i = 0
+
+    while i + LZ4_MIN_MATCH <= n:
+        key = src[i : i + LZ4_MIN_MATCH]
+        chain = chains.get(key)
+        best_len = 0
+        best_off = 0
+        if chain is not None:
+            for cand in reversed(chain):
+                off = i - cand
+                if off > LZ4_MAX_OFFSET:
+                    break  # older entries are even farther away
+                limit = n - i
+                length = LZ4_MIN_MATCH
+                while length < limit and src[cand + length] == src[i + length]:
+                    length += 1
+                if length > best_len:
+                    best_len = length
+                    best_off = off
+                    if length >= LZ4_GOOD_MATCH:
+                        break
+
+        if best_len >= LZ4_MIN_MATCH:
+            literals = src[anchor:i]
+            lit_len = len(literals)
+            match_len = best_len - LZ4_MIN_MATCH
+            token = (min(lit_len, 15) << 4) | min(match_len, 15)
+            out.append(token)
+            if lit_len >= 15:
+                extra = lit_len - 15
+                while extra >= 255:
+                    out.append(255)
+                    extra -= 255
+                out.append(extra)
+            out += literals
+            out += struct.pack("<H", best_off)
+            if match_len >= 15:
+                extra = match_len - 15
+                while extra >= 255:
+                    out.append(255)
+                    extra -= 255
+                out.append(extra)
+
+            end = i + best_len
+            stop = min(end, n - (LZ4_MIN_MATCH - 1))
+            for pos in range(i, stop):
+                k = src[pos : pos + LZ4_MIN_MATCH]
+                slot = chains.get(k)
+                if slot is None:
+                    chains[k] = deque([pos], maxlen=LZ4_CHAIN_MAX)
+                else:
+                    slot.append(pos)
+            i = end
+            anchor = i
+        else:
+            slot = chains.get(key)
+            if slot is None:
+                chains[key] = deque([i], maxlen=LZ4_CHAIN_MAX)
+            else:
+                slot.append(i)
+            i += 1
+
+    literals = src[anchor:]
+    lit_len = len(literals)
+    out.append(min(lit_len, 15) << 4)
+    if lit_len >= 15:
+        extra = lit_len - 15
+        while extra >= 255:
+            out.append(255)
+            extra -= 255
+        out.append(extra)
+    out += literals
+    return bytes(out)
+
+
+def _read_len(src: bytes, ip: int, base: int, limit: int) -> tuple[int, int]:
+    """Read an LZ4 255-continued length extension."""
+    length = base
+    while True:
+        if ip >= len(src):
+            raise ValueError("lz4: truncated length extension")
+        byte = src[ip]
+        ip += 1
+        length += byte
+        if length > limit:
+            raise ValueError("lz4: length exceeds output size")
+        if byte != 255:
+            return length, ip
+
+
+def lz4_decompress(src: bytes, raw_size: int) -> bytes:
+    """Decode an LZ4 block, bounded by raw_size.  Raises ValueError only."""
+    if raw_size < 0 or raw_size > MAX_RAW:
+        raise ValueError(f"lz4: raw size out of range: {raw_size}")
+    dst = bytearray()
+    ip = 0
+    while True:
+        if ip >= len(src):
+            raise ValueError("lz4: truncated token")
+        token = src[ip]
+        ip += 1
+
+        lit_len = token >> 4
+        if lit_len == 15:
+            lit_len, ip = _read_len(src, ip, lit_len, raw_size)
+        if ip + lit_len > len(src):
+            raise ValueError("lz4: literal runs past compressed input")
+        if len(dst) + lit_len > raw_size:
+            raise ValueError("lz4: literals exceed output size")
+        dst += src[ip : ip + lit_len]
+        ip += lit_len
+
+        if ip == len(src):
+            break  # a block always ends after its final literal sequence
+
+        if ip + 2 > len(src):
+            raise ValueError("lz4: truncated offset")
+        off = src[ip] | (src[ip + 1] << 8)
+        ip += 2
+        if off == 0:
+            raise ValueError("lz4: zero match offset")
+        if off > len(dst):
+            raise ValueError("lz4: match offset before output start")
+
+        match_len = token & 0x0F
+        if match_len == 15:
+            match_len, ip = _read_len(src, ip, match_len, raw_size)
+        match_len += LZ4_MIN_MATCH
+        if len(dst) + match_len > raw_size:
+            raise ValueError("lz4: match exceeds output size")
+        start = len(dst) - off
+        if match_len <= off:
+            dst += dst[start : start + match_len]
+        else:
+            pattern = bytes(dst[start:])
+            repeat, tail = divmod(match_len, off)
+            dst += pattern * repeat + pattern[:tail]
+
+    if len(dst) != raw_size:
+        raise ValueError(f"lz4: output size {len(dst)} != expected {raw_size}")
+    return bytes(dst)
+
+
+# ---- container -----------------------------------------------------------
+def compress_image(raw: bytes) -> bytes:
+    """Wrap a v1 archive in the v2 LZ4 container."""
+    if len(raw) > MAX_RAW:
+        raise ValueError(f"archive too large to embed: {len(raw)} > {MAX_RAW}")
+    payload = lz4_compress(raw)
+    if len(payload) > MAX_ENCODED:
+        raise ValueError(f"compressed payload too large: {len(payload)}")
+    header = CONTAINER.pack(
+        COMP_MAGIC,
+        COMP_VERSION,
+        COMP_FLAG_LZ4,
+        len(raw),
+        len(payload),
+        crc32c(raw),
+        0,
+    )
+    return header + payload
+
+
+def parse_container(blob: bytes) -> dict:
+    """Validate the v2 header and return its fields; payload is blob[40:]."""
+    if len(blob) < CONTAINER.size:
+        raise ValueError("container shorter than header")
+    magic, version, flags, raw_size, enc_size, crc, reserved = CONTAINER.unpack_from(
+        blob, 0
+    )
+    if magic != COMP_MAGIC:
+        raise ValueError(f"bad container magic: 0x{magic:016x}")
+    if version != COMP_VERSION:
+        raise ValueError(f"unsupported container version: {version}")
+    if flags != COMP_FLAG_LZ4:
+        raise ValueError(f"unsupported container flags: {flags}")
+    if reserved != 0:
+        raise ValueError("container reserved field is not zero")
+    if raw_size == 0 or raw_size > MAX_RAW:
+        raise ValueError(f"container raw size out of range: {raw_size}")
+    if enc_size > MAX_ENCODED:
+        raise ValueError(f"container encoded size out of range: {enc_size}")
+    tail = len(blob) - CONTAINER.size
+    if enc_size != tail:
+        raise ValueError(
+            f"container encoded size {enc_size} != payload length {tail}"
+        )
+    return {
+        "magic": magic,
+        "version": version,
+        "flags": flags,
+        "raw_size": raw_size,
+        "enc_size": enc_size,
+        "crc32c": crc,
+        "reserved": reserved,
+    }
+
+
+def decompress_image(blob: bytes) -> bytes:
+    """Validate a v2 container, decompress it, and verify CRC-32C."""
+    header = parse_container(blob)
+    raw = lz4_decompress(blob[CONTAINER.size :], header["raw_size"])
+    if crc32c(raw) != header["crc32c"]:
+        raise ValueError("container crc32c mismatch")
+    return raw
+
+
+def is_compressed(blob: bytes) -> bool:
+    return len(blob) >= 8 and struct.unpack_from("<Q", blob, 0)[0] == COMP_MAGIC
+
+
+# ---- filesystem helpers --------------------------------------------------
 def read_file(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
@@ -285,23 +569,29 @@ def write_image(path: str, blob: bytes) -> None:
 
 
 def self_test(user_dir: str, out_path: str) -> int:
-    print("mkinitrd self-test: building image")
+    print("mkinitrd self-test: building archive")
     items = collect_items(user_dir, None, None)
     blob, built = build_image(items)
-    write_image(out_path, blob)
+    compressed = compress_image(blob)
+    write_image(out_path, compressed)
 
-    print(f"  wrote {out_path} ({len(blob)} bytes)")
-    print("  first 64 bytes:", blob[:64].hex(" "))
-    print("  parsed entry table:")
+    print(f"  archive {len(blob)} bytes -> {out_path} ({len(compressed)} bytes)")
+    print("  first 64 bytes:", compressed[:64].hex(" "))
 
     with open(out_path, "rb") as fh:
         reread = fh.read()
-    if reread != blob:
+    if reread != compressed:
         print("FAIL: file on disk differs from in-memory image", file=sys.stderr)
         return 1
 
-    header, parsed = parse_image(reread)
-    print_table(parsed, reread)
+    raw = decompress_image(reread)
+    if raw != blob:
+        print("FAIL: decompressed image differs from source", file=sys.stderr)
+        return 1
+
+    print("  parsed entry table:")
+    header, parsed = parse_image(raw)
+    print_table(parsed, raw)
 
     failures: list[str] = []
 
@@ -311,6 +601,8 @@ def self_test(user_dir: str, out_path: str) -> int:
         failures.append("magic mismatch")
     if len(built) != len(parsed):
         failures.append("entry table length mismatch")
+    if crc32c(raw) == 0:
+        failures.append("crc32c unexpectedly zero")
 
     by_name = {e.name: e for e in built}
     if [e.name for e in built] != [e.name for e in parsed]:
@@ -328,6 +620,8 @@ def self_test(user_dir: str, out_path: str) -> int:
     again, _ = build_image(items)
     if again != blob:
         failures.append("rebuild is not deterministic")
+    if compress_image(again) != compressed:
+        failures.append("compression is not deterministic")
 
     for item in items:
         pe = next((e for e in parsed if e.name == item.name), None)
@@ -338,13 +632,28 @@ def self_test(user_dir: str, out_path: str) -> int:
             if pe.mode != MODE_DIR or pe.size != 0:
                 failures.append(f"directory entry wrong for {item.name}")
             continue
-        payload = reread[pe.offset : pe.offset + pe.size]
+        payload = raw[pe.offset : pe.offset + pe.size]
         if payload != item.data:
             failures.append(f"payload mismatch for {item.name}")
         if hashlib.sha256(payload).digest() != hashlib.sha256(item.data).digest():
             failures.append(f"sha256 mismatch for {item.name}")
 
-    # Negative tests: the parser must reject corrupt images.
+    # LZ4 unit cases: literal-only, runs, overlaps, length extensions.
+    patterns = [
+        b"",
+        b"a",
+        b"abc",
+        b"abcd" * 100,
+        bytes(4096),
+        bytes(range(256)) * 33,
+        (b"the quick brown fox jumps over the lazy dog\n" * 97),
+    ]
+    for pattern in patterns:
+        packed = lz4_compress(pattern)
+        if lz4_decompress(packed, len(pattern)) != pattern:
+            failures.append(f"lz4 round-trip failed for {len(pattern)} bytes")
+
+    # Negative tests: the archive parser must reject corrupt images.
     bad = bytearray(blob)
     bad[0] ^= 0xFF
     try:
@@ -410,6 +719,58 @@ def self_test(user_dir: str, out_path: str) -> int:
     except ValueError:
         pass
 
+    # Negative tests: the container must reject corrupt input.
+    def expect_reject(name: str, value: bytes) -> None:
+        try:
+            decompress_image(value)
+        except ValueError:
+            return
+        failures.append(f"decompress accepted {name}")
+
+    expect_reject("truncated header", compressed[: CONTAINER.size - 1])
+    expect_reject("truncated payload", compressed[:-1])
+    bad = bytearray(compressed)
+    bad[0] ^= 0xFF
+    expect_reject("bad magic", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<I", bad, 8, 99)
+    expect_reject("bad version", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<I", bad, 12, 7)
+    expect_reject("bad flags", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<I", bad, 36, 1)
+    expect_reject("bad reserved", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<Q", bad, 16, MAX_RAW + 1)
+    expect_reject("oversized raw size", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<Q", bad, 16, len(blob) + 1)
+    expect_reject("raw size mismatch", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<Q", bad, 24, len(compressed))
+    expect_reject("encoded size mismatch", bytes(bad))
+    bad = bytearray(compressed)
+    struct.pack_into("<I", bad, 32, crc32c(blob) ^ 1)
+    expect_reject("bad crc", bytes(bad))
+    bad = bytearray(compressed)
+    bad[CONTAINER.size] = 0xFF  # huge literal run
+    expect_reject("literal overrun", bytes(bad))
+
+    malformed = [
+        ("zero offset", bytes([0x00, 0x00, 0x00])),
+        ("offset before output", bytes([0x10, 0x41, 0x00, 0x00])),
+        ("match without final literal", bytes([0x10, 0x41, 0x01, 0x00, 0x00])),
+        ("missing literal extension", bytes([0xF0])),
+        ("truncated offset", bytes([0x00, 0x01])),
+    ]
+    for label, payload in malformed:
+        try:
+            lz4_decompress(payload, 64)
+            failures.append(f"decompress accepted malformed block: {label}")
+        except ValueError:
+            pass
+
     if failures:
         print("SELF-TEST FAIL", file=sys.stderr)
         for f in failures:
@@ -420,7 +781,13 @@ def self_test(user_dir: str, out_path: str) -> int:
     print(
         f"  {len(parsed)} entries ({sum(1 for e in parsed if e.mode == MODE_FILE)} files, "
         f"{sum(1 for e in parsed if e.mode == MODE_DIR)} dirs), {total} data bytes, "
-        f"sha256 {hashlib.sha256(reread).hexdigest()}"
+        f"sha256 {hashlib.sha256(raw).hexdigest()}"
+    )
+    print(
+        f"  compressed {len(blob)} -> {len(compressed)} bytes "
+        f"({len(blob) - len(compressed)} saved, "
+        f"{100 * len(compressed) / len(blob):.1f}%), "
+        f"crc32c 0x{crc32c(blob):08x}"
     )
     print("PASS")
     return 0
@@ -433,6 +800,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--motd", default=None, help="override /etc/motd with a file")
     ap.add_argument("--version", dest="version_file", default=None,
                     help="override /etc/version with a file")
+    ap.add_argument("--no-compress", action="store_true",
+                    help="write the plain v1 archive (debug/fallback)")
     ap.add_argument("--self-test", action="store_true",
                     help="build, re-parse, compare, and report PASS")
     ap.add_argument("--list", action="store_true", help="print the entry table only")
@@ -443,14 +812,22 @@ def main(argv: list[str]) -> int:
 
     items = collect_items(args.user_dir, args.motd, args.version_file)
     blob, entries = build_image(items)
-    write_image(args.output, blob)
+    output = blob if args.no_compress else compress_image(blob)
+    write_image(args.output, output)
 
     if args.list:
         print_table(entries, blob)
-    print(
-        f"mkinitrd: {args.output} ({len(blob)} bytes, {len(entries)} entries, "
-        f"sha256 {hashlib.sha256(blob).hexdigest()})"
-    )
+    if args.no_compress:
+        print(
+            f"mkinitrd: {args.output} ({len(output)} bytes, uncompressed v1, "
+            f"{len(entries)} entries, sha256 {hashlib.sha256(output).hexdigest()})"
+        )
+    else:
+        print(
+            f"mkinitrd: {args.output} ({len(output)} bytes, archive {len(blob)}, "
+            f"saved {len(blob) - len(output)}, crc32c 0x{crc32c(blob):08x}, "
+            f"{len(entries)} entries, sha256 {hashlib.sha256(output).hexdigest()})"
+        )
     return 0
 
 

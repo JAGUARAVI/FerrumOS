@@ -52,14 +52,13 @@ if [ -n "$undef" ]; then
     fail=1
 fi
 
-if ! readelf -sW "$elf" | grep -qE ' _start$'; then
-    echo "    ! missing _start symbol"
-    fail=1
-fi
+# The ELF header entry (checked above) is authoritative; LTO images are
+# stripped and may not carry a .symtab.
+
 
 size=$(stat -c%s "$elf")
-if [ "$size" -gt $((1024 * 1024)) ]; then
-    echo "    ! size $size exceeds 1 MiB"
+if [ "$size" -gt $((16 * 1024 * 1024)) ]; then
+    echo "    ! size $size exceeds 16 MiB"
     fail=1
 fi
 

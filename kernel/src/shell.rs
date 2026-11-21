@@ -145,21 +145,49 @@ fn history_add(text: &str) {
     }
 }
 
-fn split<'a>(text: &'a str, out: &mut [&'a str; 16]) -> usize {
-    let mut n = 0;
-    for part in text.split_ascii_whitespace() {
-        if n == out.len() {
-            break;
-        }
-        out[n] = part;
-        n += 1;
-    }
-    n
-}
-
 fn execute(text: &str) {
+    // Quote-aware tokenisation: `js -e 'a + b'` and `write /f "hello world"`
+    // work without a host shell.  The cleaned bytes live on the stack.
+    let mut cleaned = [0u8; MAX_LINE];
+    let mut len = 0usize;
+    let mut quote = 0u8;
+    for &b in text.as_bytes() {
+        match b {
+            b'\'' | b'"' if quote == 0 => quote = b,
+            b'\'' | b'"' if quote == b => quote = 0,
+            b' ' | b'\t' if quote == 0 => {
+                if len > 0 && cleaned[len - 1] != 0 {
+                    if len < MAX_LINE - 1 {
+                        cleaned[len] = 0;
+                        len += 1;
+                    }
+                }
+            }
+            _ => {
+                if len < MAX_LINE - 1 {
+                    cleaned[len] = b;
+                    len += 1;
+                }
+            }
+        }
+    }
+    if len < MAX_LINE {
+        cleaned[len] = 0;
+    }
     let mut args = [""; 16];
-    let n = split(text, &mut args);
+    let mut n = 0usize;
+    let mut start = 0usize;
+    for i in 0..=len {
+        if cleaned[i] == 0 {
+            if i > start && n < args.len() {
+                if let Ok(s) = core::str::from_utf8(&cleaned[start..i]) {
+                    args[n] = s;
+                    n += 1;
+                }
+            }
+            start = i + 1;
+        }
+    }
     if n == 0 {
         return;
     }

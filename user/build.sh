@@ -13,7 +13,7 @@ LD="$ROOT/user/user.ld"
 TARGET="x86_64-unknown-linux-gnu"
 RUSTC="${RUSTC:-rustc}"
 
-mkdir -p "$OUT"
+mkdir -p "$OUT" "$ROOT/build/diskbin"
 
 if [ ! -f "$LD" ]; then
     echo "error: missing linker script $LD" >&2
@@ -61,8 +61,29 @@ status=0
 for name in "${programs[@]}"; do
     src="$PROG_DIR/$name.rs"
     elf="$OUT/$name.elf"
+    extra=()
+    if [ "$name" = "js" ]; then
+        # The JS runtime is too large for the embedded initrd, so it lives on
+        # FerrumFS at /disk/bin/js.  It links the vendored no_std Boa engine.
+        boa="$ROOT/build/boa"
+        if [ ! -f "$boa/libboa_engine.rlib" ] || [ ! -f "$boa/std.rlib" ]; then
+            echo "BUILD FAILED: build/boa missing (run third_party/boa/build.sh)" >&2
+            status=1
+            continue
+        fi
+        mkdir -p "$ROOT/build/diskbin"
+        elf="$ROOT/build/diskbin/js"
+        extra=(
+            --extern boa_engine="$boa/libboa_engine.rlib"
+            --extern std="$(cat "$boa/std.rlib")"
+            -L dependency="$boa/deps"
+            -C opt-level=z
+            -C lto=fat
+            -C strip=symbols
+        )
+    fi
     printf '  %-8s ' "$name"
-    if ! "$RUSTC" "${COMMON[@]}" -o "$elf" "$src" 2>"$OUT/$name.build.log"; then
+    if ! "$RUSTC" "${COMMON[@]}" "${extra[@]}" -o "$elf" "$src" 2>"$OUT/$name.build.log"; then
         echo "BUILD FAILED"
         sed 's/^/    /' "$OUT/$name.build.log" >&2
         status=1

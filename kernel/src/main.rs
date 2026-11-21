@@ -23,6 +23,7 @@ mod font;
 mod gdt;
 mod heap;
 mod idt;
+mod initrd;
 mod input;
 mod io;
 mod keyboard;
@@ -191,6 +192,18 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
             vfs::count_nodes()
         ),
         Err(e) => kprintln!("  vfs: init failed: {}", e),
+    }
+    if let Some(ir) = initrd::stats() {
+        if ir.compressed {
+            kprintln!(
+                "  initrd: {} bytes from {} embedded (LZ4, crc32c {:#010x})",
+                ir.raw_len,
+                ir.stored_len,
+                ir.crc32c
+            );
+        } else {
+            kprintln!("  initrd: {} bytes (uncompressed v1)", ir.raw_len);
+        }
     }
 
     unsafe { acpi::init(bi.rsdp) };

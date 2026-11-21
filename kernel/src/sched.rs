@@ -11,6 +11,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const MAX_TASKS: usize = 128;
+pub const MAX_FDS: usize = 16;
 
 /// Linux x86_64 IA32_FS_BASE.
 const MSR_FS_BASE: u32 = 0xC000_0100;
@@ -117,7 +118,7 @@ pub struct Task {
     pub mm_held: u8,
     pub name: [u8; 32],
     pub next: *mut Task,
-    pub fds: [Fd; 8],
+    pub fds: [Fd; MAX_FDS],
     pub fpu: FpuState,
 }
 
@@ -159,7 +160,7 @@ impl Task {
             mm_held: 0,
             name: [0; 32],
             next: ptr::null_mut(),
-            fds: [Fd::new(); 8],
+            fds: [Fd::new(); MAX_FDS],
             fpu: FpuState::new(),
         }
     }
@@ -581,7 +582,7 @@ unsafe fn init_task(
     (*t).entry_fn = 0;
     (*t).abi = 0;
     (*t).next = ptr::null_mut();
-    (*t).fds = [Fd::new(); 8];
+    (*t).fds = [Fd::new(); MAX_FDS];
     (*t).fpu = FpuState::new();
     (*t).name = [0; 32];
     for (i, b) in name.as_bytes().iter().take(31).enumerate() {

@@ -36,13 +36,22 @@ OVMF_VARS := /usr/share/edk2/x64/OVMF_VARS.4m.fd
 # The desktop is a first-class user program; `make gui` boots it.
 DESKTOP_ELF := $(BUILD)/user/desktop.elf
 
+# Native Boa JS runtime.  It is far too large for the embedded initrd, so it
+# is injected into the FerrumFS partition as /bin/js and spawned by path.
+BOA_STAMP   := $(BUILD)/boa/libboa_engine.rlib
+BOA_SRCS    := $(shell find third_party/boa/boa third_party/boa/std -type f \( -name '*.rs' -o -name 'Cargo.toml' \) | LC_ALL=C sort)
+JS_ELF      := $(BUILD)/diskbin/js
+USER_STAMP  := $(BUILD)/.user-stamp
+HOSTFS_BIN  := hostfs/target/release/hostfs
+
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
 KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 
 # Source sets that drive each build step.
 USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
-               $(wildcard user/userlib.rs) \
+               $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
+               $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
                user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
 KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
                $(wildcard $(KERNEL_DIR)/src/linux_abi/*) \
@@ -56,7 +65,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-net test-linux \
-        test-threads test-gui test-gui-uefi test-browser test-usb gui screenshot verify clean distclean help
+        test-threads test-gui test-gui-uefi test-browser test-usb \
+        test-nativejs test-dom gui screenshot verify clean distclean help
 
 # ---- primary targets -----------------------------------------------------
 
@@ -75,9 +85,15 @@ image: $(BIOS_IMG) $(UEFI_IMG)
 # mkinitrd.py then packs them plus /etc/motd and /etc/version.  The archive is
 # embedded in the kernel with include_bytes!, so it must exist before cargo.
 
-$(INITRD): $(USER_SRCS)
+$(BOA_STAMP): $(BOA_SRCS) third_party/boa/Cargo.toml third_party/boa/Cargo.lock \
+              third_party/boa/build.sh third_party/boa/.cargo/config.toml
 	@mkdir -p $(BUILD)
-	@echo "[1-2/7] userland + initrd"
+	@echo "[1/2] vendored Boa (no_std, LTO)"
+	@./third_party/boa/build.sh
+
+$(USER_STAMP): $(USER_SRCS) $(BOA_STAMP)
+	@mkdir -p $(BUILD)
+	@echo "[1-2/7] userland"
 	@set -eu; \
 	log=$(BUILD)/user-build.log; \
 	if ./user/build.sh >$$log 2>&1; then \
@@ -87,7 +103,14 @@ $(INITRD): $(USER_SRCS)
 	    echo "error: userland build failed (see $$log)" >&2; \
 	    exit 1; \
 	fi
-	@set -eu; python3 tools/mkinitrd.py -o $@
+	@touch $@
+
+$(JS_ELF): $(USER_STAMP)
+	@test -f $@
+
+$(INITRD): $(USER_STAMP) tools/mkinitrd.py
+	@mkdir -p $(BUILD)
+	@python3 tools/mkinitrd.py -o $@
 # ---- kernel --------------------------------------------------------------
 # kernel/.cargo/config.toml pins x86_64-unknown-none, a static link at
 # 0x100000 and linker.ld.  The ELF is converted to the flat binary both
@@ -137,10 +160,11 @@ uefi: $(UEFI_LOADER)
 # ESP and the 512 MiB hybrid image leave room for it.  mkdisk copies payloads
 # sparsely, so the images stay small on disk.
 
-$(FS_IMG): tools/mkfs.py
+$(FS_IMG): tools/mkfs.py $(HOSTFS_BIN) $(JS_ELF)
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS image ($(FS_MB) MiB)"
+	@echo "[5b/7] FerrumFS image ($(FS_MB) MiB) + /disk/bin/js"
 	@python3 tools/mkfs.py $@ --size-mb $(FS_MB)
+	@$(HOSTFS_BIN) --image $@ --put $(JS_ELF) /bin/js
 
 fs: $(FS_IMG)
 	@python3 tools/mkfs.py $(FS_IMG) --size-mb $(FS_MB) --self-test
@@ -274,8 +298,21 @@ test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"
 	@set -eu; python3 tests/linux/threads_test.py
 
-hostfs: hostfs/src/main.rs $(KERNEL_DIR)/src/ferrumfs.rs
+hostfs: $(HOSTFS_BIN)
+
+$(HOSTFS_BIN): hostfs/src/main.rs hostfs/Cargo.toml $(KERNEL_DIR)/src/ferrumfs.rs
 	@set -eu; cd hostfs && cargo build --release
+
+# Native Boa runtime: M0 language, M1 CLI/file/promises, M2 timers/fetch/storage.
+# The runtime lives on FerrumFS (/disk/bin/js), so this boots i440fx + ATA.
+test-nativejs: $(BIOS_IMG) $(HOSTFS_BIN)
+	@echo "== native Boa JS (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/nativejs/run_tests.py
+
+# Boa DOM -> HTML dump -> in-tree browser layout/paint + screenshot.
+test-dom: $(BIOS_IMG) $(HOSTFS_BIN)
+	@echo "== Boa DOM + browser render (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/dom/dom_test.py
 
 test-net: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, e1000, TCG)"
@@ -404,6 +441,8 @@ help:
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
+	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
+	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
 	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"

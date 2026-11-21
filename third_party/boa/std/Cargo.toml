@@ -1,0 +1,12 @@
+[package]
+name = "std"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal no_std `std` compatibility layer for FerrumOS (shadows sysroot std)"
+
+[dependencies]
+hashbrown = { version = "0.16.1", default-features = false, features = ["default-hasher"] }
+libm = { version = "0.2.16", default-features = false }
+
+[features]
+default = []

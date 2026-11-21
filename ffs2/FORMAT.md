@@ -1,0 +1,491 @@
+# FerrumFS2 on-disk format (version 2, first host increment)
+
+**Status: host-only prototype.** This document is the byte-level contract for
+the format implemented by `ffs2/core`, `mkfs.ffs2`, `ffs2-read` and
+`fsck.ffs2`. There is no kernel mount, no write transaction and no repair in
+this increment. Implemented metadata is COW-shaped but mkfs/insert currently
+write nodes in place on the host; the crash/commit protocol below is the
+required target, not a tested runtime feature.
+
+The format is little-endian unless a field explicitly says otherwise. Every
+block is 4096 bytes. All multi-byte integers are little-endian; B-tree key
+comparison uses numeric field order (section 4), not raw byte comparison.
+
+## 1. Conventions
+
+| Item | Value |
+|---|---|
+| Block size | 4096 bytes |
+| Volume block count | `total_blocks`, fixed at mkfs time |
+| Minimum volume | 2048 blocks (8 MiB) |
+| Allocation group | 32768 blocks (128 MiB) |
+| Superblock slots | 4 primary + 4 backup |
+| Superblock backup region | final 1 MiB (256 blocks) of the volume |
+| Metadata checksum | CRC32C, reflected polynomial `0x82F63B78` |
+| CRC final XOR | `0xFFFFFFFF` for every checksum |
+| Incompatible features required | refcount tree + checksum tree (`0x3`) |
+
+All reserved fields and padding bytes are zero and are covered by the enclosing
+checksum. Readers reject nonzero reserved fields where stated. Strings in the
+label and directory names are UTF-8; directory names are at most 255 bytes and
+contain no NUL or `/`.
+
+### 1.1 CRC32C
+
+CRC32C uses the reflected Castagnoli polynomial `0x82F63B78` (normal form
+`0x1EDC6F41`). Both variants below use the same bit loop and final XOR:
+
+```
+bootstrap_crc32c(data):
+    reg = 0xFFFFFFFF
+    for byte in data:
+        reg ^= byte
+        repeat 8:
+            reg = (reg >> 1) ^ 0x82F63B78 if reg & 1 else reg >> 1
+    return reg ^ 0xFFFFFFFF
+
+seeded_crc32c(seed, data):
+    reg = seed
+    ... same loop ...
+    return reg ^ 0xFFFFFFFF
+```
+
+`bootstrap_crc32c(b"123456789") == 0xE3069283`.
+
+* **Superblock slots** always use `bootstrap_crc32c` (fixed seed
+  `0xFFFFFFFF`). The volume seed is not involved.
+* **Every other checksummed object** (B-tree node, inode record, file data
+  block) uses `seeded_crc32c(checksum_seed, bytes)`.
+* `checksum_seed` is a stored `u32` register seed, not a byte prefix. mkfs sets
+  it to `LE32(uuid[0..4])`; any value is legal if `checksum_seed` says so.
+
+The checksum field itself is zeroed while the CRC is computed. The field is
+then filled with the result; no other byte changes.
+
+## 2. Volume layout and reserved regions
+
+| Blocks | Purpose |
+|---|---|
+| `0 .. 3` | four primary superblock slots |
+| `4 .. 7` | low reserved; zero in this increment |
+| `8 ..` | allocator-managed metadata/data; mkfs starts at 8 |
+| `total_blocks - 256 .. total_blocks` | final 1 MiB reserved for the backup ring and future DUP metadata |
+| `total_blocks - 4 .. total_blocks` | four backup superblock slots |
+
+The free tree never lists blocks below 16 or at/above `total_blocks - 256` in
+the reference image. A general implementation must at least reserve the four
+primary slots, the final 1 MiB and the backup ring. The mkfs reference image
+uses blocks 8..14 for the seven tree roots and block 15 for its one data block
+(section 12).
+
+An allocation group never contains a free extent that crosses its boundary.
+Group `g` covers `[g*32768, (g+1)*32768)`.
+
+## 3. Superblock ring
+
+Four primary slots are 4096-byte blocks 0..3. Four backup slots are the same
+bytes mirrored at `backup_lba .. backup_lba+3`, where
+
+```
+backup_lba = total_blocks - 4
+```
+
+Each slot has this layout:
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 8 | `magic` | exactly `46 46 53 32 0D 0A 00 00` (`"FFS2\r\n\0\0"`) |
+| 8 | 4 | `version` | 2 |
+| 12 | 4 | `block_size` | 4096 |
+| 16 | 8 | `total_blocks` | volume size in 4096-byte blocks |
+| 24 | 16 | `uuid` | raw RFC 4122 byte order |
+| 40 | 64 | `label` | UTF-8, NUL-padded; zero after first NUL |
+| 104 | 8 | `features_compat` | unknown bits ignored |
+| 112 | 8 | `features_ro` | unknown bits force read-only |
+| 120 | 8 | `features_incompat` | unknown bits refuse the volume |
+| 128 | 8 | `generation` | commit generation, nonzero |
+| 136 | 8 | `sequence` | monotonically increasing slot sequence |
+| 144 | 8 | `oldest_live_gen` | blocks younger than this may still be referenced |
+| 152 | 8 | `root_tree` | block of the root tree |
+| 160 | 8 | `backup_lba` | must equal `total_blocks - 4` |
+| 168 | 4 | `checksum_seed` | seed for non-superblock CRC32C |
+| 172 | 4 | `flags` | bit 0 clean, bit 1 error, bit 2 read-only |
+| 176 | 4 | `checksum` | CRC of the 4096-byte slot with this field zeroed |
+| 180 | 3916 | reserved | zero |
+
+Feature bits:
+
+| Set | Bit | Meaning |
+|---|---|---|
+| `features_incompat` | 0 | refcount tree present (authoritative) |
+| `features_incompat` | 1 | packed checksum tree present |
+| `features_incompat` | 2 | casefold — unsupported, refuses |
+| `features_incompat` | 3 | compression — unsupported, refuses |
+| `features_incompat` | 4 | encryption — unsupported, refuses |
+
+Bits 0 and 1 are required. A mount/reader refuses unknown incompatible bits
+with `UnsupportedIncompat`. Bits 2..4 are format-reserved and refused.
+`features_compat` and `features_ro` have no defined bits in this increment;
+unknown compatible bits are ignored, unknown read-only bits mean the caller
+must treat the volume as read-only.
+
+Commit protocol (target; not exercised by this increment):
+
+1. Write the **next** slot, never overwriting the only valid fallback.
+2. Flush.
+3. Publish the new roots/generation in memory.
+4. Refresh the backup copy and keep all four primary and four backup slots
+   independently CRC-valid.
+
+A torn 4 KiB write is detected by CRC. The previous slot remains valid.
+Selection is the valid slot with the highest `sequence`; equal sequences must
+agree on `uuid`, `total_blocks`, `root_tree` and `generation`. There is no
+fallback to an arbitrary old generation if the latest is corrupt: a reader may
+select an older valid slot for inspection, while fsck must report the corrupt
+slot. A valid slot must not be reused while any retained generation could still
+reference blocks; `oldest_live_gen` plus a generation-pinned allocator enforce
+that in a future write implementation.
+
+`mkfs.ffs2` writes generation 4, sequences 0,1,2,3, identical content except
+`sequence`/CRC, and byte-identical backup copies.
+
+## 4. B-tree keys
+
+Every key starts with:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 2 | `key_len`, total key bytes including this 4-byte prefix |
+| 2 | 1 | `key_type` |
+| 3 | 1 | `tree_id` |
+| 4 | ... | type-specific payload |
+
+`key_type == tree_id`; a mismatch is corruption. `key_len` must equal the
+actual item key length. Maximum key length is 277 bytes (a directory key with a
+255-byte name).
+
+| ID | Tree | Key payload | Key length | Value |
+|---|---|---|---|---|
+| 1 | inode | `ino u64` | 12 | 256-byte inode |
+| 2 | extent | `ino u64, logical u64` | 20 | 24-byte extent |
+| 3 | directory | `dir_ino u64, hash64 u64, name_len u16, name bytes` | 22+n | 16-byte dirent |
+| 4 | xattr | `ino u64, namespace u8, name_len u16, name` | 15+n | format-reserved |
+| 5 | free | `group u32, length u32, start u64` | 20 | flags u32 |
+| 6 | checksum | `physical u64, count u16, bitmap u16` | 16 | packed CRCs |
+| 7 | refcount | `physical u64, length u32` | 16 | refcount u32 |
+| 8 | snapshot | `snapshot_id u64` | 12 | format-reserved |
+| 9 | orphan | `ino u64` | 12 | format-reserved |
+| 10 | quota | `type u8, id u64` | 13 | format-reserved |
+| 11 | root | `tree_id u8` | 5 | root block + generation |
+
+The root tree uses ID 11. It stores roots for trees 1,2,3,5,6,7. IDs 4 and 8..10
+are format-reserved and refused by this increment. The inode does **not** carry
+`extent_root` or `xattr_root`.
+
+### 4.1 Key order
+
+Keys are ordered field-by-field numerically, not by `memcmp` of little-endian
+bytes:
+
+| Tree | Order |
+|---|---|
+| inode/snapshot/orphan | `ino` |
+| extent | `(ino, logical)` |
+| directory | `(dir_ino, hash64, name bytes lexicographic)` |
+| xattr | `(ino, namespace, name bytes)` |
+| free | `(group, length, start)` |
+| checksum | `(physical, count, bitmap)` |
+| refcount | `(physical, length)` |
+| quota | `(type, id)` |
+| root | `tree_id` |
+
+Duplicate keys are rejected, never overwritten. Directory names `.` and `..`
+are never stored. Name hashing uses SipHash-1-3 with this per-volume key:
+
+```
+k0 = LE64(uuid[0..8]) ^ checksum_seed
+k1 = LE64(uuid[8..16]) ^ 0xD6E8FEB86659FD93
+hash = SipHash-1-3(k0, k1, name_utf8)
+```
+
+SipHash-1-3 is the standard SipHash initialization constants, 8-byte
+little-endian message words, one compression round per word, length byte in the
+top byte of the final word, `v2 ^= 0xff`, then three finalization rounds.
+Collisions compare the full name in the key. The hash is not a substitute for
+the name.
+
+## 5. B-tree nodes
+
+All tree blocks are 4096 bytes. Node header:
+
+| Offset | Size | Field | Notes |
+|---|---|---|---|
+| 0 | 4 | `magic` | `0x32544646` = bytes `46 46 54 32` (`"FFT2"`) |
+| 4 | 1 | `tree_id` | must match the traversal tree |
+| 5 | 1 | `level` | 0 leaf, max 8 |
+| 6 | 2 | `flags` | zero |
+| 8 | 8 | `generation` | node creation generation, nonzero |
+| 16 | 8 | `owner` | 0 for live trees; snapshot id otherwise |
+| 24 | 2 | `nritems` | max 504 |
+| 26 | 2 | `data_start` | exactly `64 + 8*nritems` |
+| 28 | 2 | `data_end` | end of packed payload area |
+| 30 | 2 | reserved | zero |
+| 32 | 4 | `checksum` | seeded CRC over the block with this field zeroed |
+| 36 | 28 | reserved | zero |
+| 64 | 8*n | item table | `key_off u16, key_len u16, val_off u16, val_len u16` |
+
+Payloads are packed consecutively from `data_start`: item 0 key, item 0 value,
+item 1 key, item 1 value, and so on, with no gaps. `data_end` is exactly the end
+of the last value. Item table entries are in key order. A node parser must
+reject: bad magic/tree id/CRC, nonzero flags/reserved, level > 8, item count >
+504, `data_start` mismatch, overlapping/unpacked payloads, an item crossing
+`data_end`, an invalid key, a wrong value size, and keys that are not strictly
+increasing (equal = duplicate key).
+
+Leaf values are type-specific (section 4). Internal values are exactly 8 bytes:
+the child block number. In an internal node, `key[i]` is the smallest key in
+child `i`. Lookup descends to the greatest separator `<= target`, or child 0 if
+none. The first key of a child must equal its separator key exactly.
+
+Split on insert (implemented and tested in `ffs2_core::btree`):
+
+* A leaf that would overflow splits into left (first `m` entries) and right
+  (remaining entries). The separator promoted to the parent is the first key of
+  the right node. The right node keeps that key.
+* An internal node splits the same way: left keeps entries `0..m`, right keeps
+  `m..n`; the promoted separator is the first key of the right node and is
+  removed from the parent-visible sequence by becoming the parent entry for
+  right. Keys are unique, so separators remain strictly increasing.
+* A root split allocates a new root at `level+1` with two entries:
+  `(first key of old root, old root block)` and `(separator, right block)`.
+* Splits allocate blocks through a caller-provided allocator; this increment
+  writes nodes in place (no COW transaction). Delete/merge is not implemented.
+
+Node generations must not be newer than the superblock generation; children
+must not be newer than their parent. Live-tree owner is 0. A global fsck walk
+records every referenced tree block, so a block referenced twice is a cycle,
+cross-link or stale-tree reuse.
+
+## 6. Inodes
+
+Inode records are 256 bytes, values of tree 1 keyed by `ino u64`.
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `mode` (POSIX type + permission bits) |
+| 4 | 4 | `uid` |
+| 8 | 4 | `gid` |
+| 12 | 4 | `nlink` |
+| 16 | 4 | `project_id` |
+| 20 | 4 | `flags` |
+| 24 | 8 | `size` bytes |
+| 32 | 8 | `blocks` (allocated 4 KiB data blocks) |
+| 40 | 8 | `generation` (inode reuse/version counter) |
+| 48 | 8 | `parent_ino` |
+| 56 | 8 | `rdev` |
+| 64 | 8 | `atime_ns` i64 |
+| 72 | 8 | `mtime_ns` i64 |
+| 80 | 8 | `ctime_ns` i64 |
+| 88 | 8 | `btime_ns` i64 |
+| 96 | 2 | `inline_len` (0..80) |
+| 98 | 80 | `inline_data` |
+| 178 | 74 | reserved (zero) |
+| 252 | 4 | `checksum` (seeded CRC of the record with this field zeroed) |
+
+There are no `extent_root`/`xattr_root` fields. Mode types used by this
+increment: `S_IFREG=0100000`, `S_IFDIR=0040000`, `S_IFLNK=0120000`. Other POSIX
+types are format-recognized but fsck refuses them as unsupported.
+
+Inode flags: bit 0 immutable, bit 1 append-only, bit 2 casefold, bit 3
+compressed, bit 4 encrypted. Casefold/compressed/encrypted are refused unless a
+future incompat feature implements them; mkfs writes 0. Mount policy for
+immutable/append-only is not implemented.
+
+Inline rules:
+
+* `inline_len <= 80` and `inline_len == size` for inline files.
+* Inline inodes have `blocks == 0` and no extents.
+* Directories never carry inline data; directory `size` is 0.
+* Files above 80 bytes use one or more extents. A directory has no extents.
+
+`blocks` equals the sum of extent lengths for the inode. `nlink` for a regular
+file/symlink is the number of stored directory entries pointing to it. For a
+directory it is `2 + number of child directories` (`.`, `..`, and one per
+subdirectory). Directory `parent_ino` is the containing directory; root's
+`parent_ino` is 1.
+
+All timestamps are signed nanoseconds since the Unix epoch. mkfs sets all
+timestamps to 0 so images are deterministic.
+
+## 7. Extents
+
+Extent tree values are 24 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | `physical` block |
+| 8 | 4 | `length_blocks` |
+| 12 | 2 | `flags` |
+| 14 | 2 | reserved (zero) |
+| 16 | 4 | `checksum` (single-block CRC) |
+| 20 | 4 | reserved (zero) |
+
+Key: `(ino u64, logical_block u64)`; value: the extent above. Flags: bit 0
+unwritten, bit 1 shared (advisory), bit 2 compressed, bit 3 encrypted.
+Compressed/encrypted are refused. The refcount tree is authoritative for
+sharing, not the shared bit.
+
+Checksum rules:
+
+* `length == 1`, written: `checksum` is `seeded_crc32c(checksum_seed, data
+  block)`. It must equal the packed checksum tree entry for that block.
+* `length == 1`, unwritten: `checksum == 0`; no data checksum is required.
+* `length > 1`: `checksum == 0`; every written block's CRC lives in the packed
+  checksum tree.
+* Holes are the absence of an extent and read as zeros. Extents may not
+  overlap, may not exceed `ceil(size / 4096)` logical blocks, and may not
+  overlap tree blocks, the superblock slots, low reserved blocks, or the final
+  1 MiB.
+
+This increment's mkfs emits one 1-block extent for `data.bin`; multi-block
+extent decode/consistency is implemented but not exercised by mkfs.
+
+## 8. Directories
+
+Directory values are 16 bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 8 | target `ino` |
+| 8 | 1 | file type |
+| 9 | 7 | reserved (zero) |
+
+File types: 0 unknown (not stored), 1 regular, 2 directory, 3 symlink,
+4 char device, 5 block device, 6 FIFO, 7 socket. The type must match the target
+inode's mode.
+
+Keys are `(dir_ino, hash64, name_len, name)` as in section 4. Directory order
+is by `(hash64, name)`; a readdir cursor is `(hash64, name)` and resumes after
+that exact entry. `.` and `..` are synthesized from the directory inode and
+`parent_ino`; they are never stored and are rejected if found in the tree.
+Names are UTF-8, 1..255 bytes, no NUL or `/`, not `.` or `..`.
+
+The directory hash is SipHash-1-3 described in section 4.1. fsck recomputes it
+for every entry.
+
+## 9. Free-space tree
+
+Key: `(group u32, length u32, start u64)`; value: `flags u32` (zero in this
+version).
+
+* `length > 0`; `start + length` does not overflow.
+* `group == start / 32768`; the extent does not cross a 128 MiB group boundary.
+* Free extents do not overlap; adjacent free extents within one group are
+  coalesced (an implementation must not leave two adjacent entries in one
+  group). Cross-group boundaries appear as separate entries.
+* The free tree is the allocator's source of truth. Group free counts are
+  derived, not stored elsewhere in this version.
+
+mkfs reserves blocks 0..15 and the final 1 MiB, then describes the remaining
+runs, split per group.
+
+## 10. Refcount tree
+
+Key: `(physical u64, length u32)`; value: `refcount u32` (nonzero).
+
+* Covers every allocated data extent block and every metadata tree block.
+* One refcount per allocated block in the reference image; ranges may be
+  coalesced when contiguous and the refcount is equal.
+* Refcount ranges do not overlap.
+* Refcount insert/split/free rules and reflink/snapshots are not implemented;
+  this increment writes 1 for each allocated block and fsck verifies coverage.
+
+## 11. Packed checksum tree
+
+Key: `(physical u64, count u16, bitmap u16)`; value: `count` little-endian
+CRC32C values in ascending bit order.
+
+* `bitmap != 0`; `count == popcount(bitmap) == 1..16`.
+* Bit `i` means block `physical + i` has a stored CRC. The window always spans
+  16 logical positions, but only set bits consume a value.
+* The value length is exactly `4 * count`.
+* Data-block CRCs use `seeded_crc32c(checksum_seed, full 4096-byte data block)`.
+* Checksum items cover data blocks only. Metadata nodes, inode records and
+  superblock slots have their own CRC fields; a checksum-tree entry for a
+  metadata block is an error.
+* Every written data block of every extent must have exactly one checksum
+  entry. Unwritten extent blocks have none (a checksum tree entry for one is
+  accepted but not required by this implementation).
+* A 16-block window must lie within the data region (`physical >= 8`,
+  `physical + 16 <= total_blocks - 256`) in the reference image.
+
+## 12. Root tree
+
+Key: `tree_id u8`; value: `root u64, generation u64` (16 bytes).
+
+The root tree is itself located by `superblock.root_tree`; it has no entry for
+tree 11. Every required tree (1,2,3,5,6,7) has exactly one root entry. The root
+node's tree id and generation must match the entry; live nodes have owner 0.
+Root entries for unsupported tree ids are refused. A future tree is added by
+adding a root entry, not by changing the superblock layout.
+
+## 13. Reference mkfs image (32 MiB example)
+
+`mkfs.ffs2 --size-mb 32 --label probe --uuid
+00112233-4455-6677-8899-aabbccddeeff` produces 8192 blocks:
+
+| Block(s) | Content |
+|---|---|
+| 0..3 | primary superblock slots, sequences 0..3, generation 4 |
+| 4..7 | reserved, zero |
+| 8 | root tree leaf (tree 11) |
+| 9 | inode tree leaf (4 inodes) |
+| 10 | extent tree leaf (one extent) |
+| 11 | directory tree leaf (3 root entries) |
+| 12 | free tree leaf (one run `[16, 7936)`) |
+| 13 | refcount tree leaf (blocks 8..15, count 1) |
+| 14 | checksum tree leaf (block 15, one CRC) |
+| 15 | `data.bin` data block |
+| 16..7935 | free |
+| 7936..8191 | final 1 MiB reserve, including backup slots 8188..8191 |
+
+Inodes: 1 root directory (nlink 3), 2 `hello.txt` (inline 18 bytes), 3
+`data.bin` (4096 bytes, one extent), 4 `sub/` (empty directory, nlink 2).
+Root entries: `hello.txt`, `data.bin`, `sub/`. `data.bin` bytes are
+`byte[i] = (i*31 + 7) & 0xff`; its SHA-256 is recorded in
+`tests/ffs2/test_ffs2.py`.
+
+## 14. fsck expectations
+
+`fsck.ffs2 --check` is strict on a current image: all eight superblock slots
+must be individually valid, CRC-correct and agree on volume identity. It then:
+
+1. Walks the root tree and every required tree, validating node CRC/magic/
+   tree id/level/owner/generation, separator keys, key order, duplicate keys,
+   cycles and cross-links.
+2. Validates inode CRCs, local invariants, `parent_ino`, inline rules and that
+   `blocks` equals extent coverage.
+3. Validates extent ranges, non-overlap with metadata and each other, logical
+   bounds, flags and single-block checksum fields.
+4. Recomputes every directory hash, checks target inode existence and type,
+   link counts and parent membership, and rejects unreachable inodes and
+   directory cycles.
+5. Parses free/refcount/checksum trees, checks block accounting
+   (`reserved + backup + allocated + free == total_blocks`), overlapping
+   ranges, missing/extra refcounts and data CRCs.
+6. Reports the first failure with tree/block/inode context and exits 1.
+   Exit 0 means the checks above passed. There is no repair pass.
+
+The reader is lenient about superblock slots: it selects the highest valid
+`sequence`; unknown incompatible features still refuse the volume.
+
+## 15. Deliberately not implemented
+
+* Kernel mount, VFS glue, block-layer integration.
+* Write transactions, COW commits, crash simulation and fsync semantics.
+* B-tree delete/merge, directory insertion/removal, rename, orphan cleanup.
+* Snapshots, reflink, shared refcounts beyond decode/validation.
+* Compression, encryption, casefold, ACLs/quotas, xattrs (format-reserved).
+* Repair, lost+found, scrub, TRIM/discard.
+* Checksums for multi-block extent windows beyond the packed 16-block items;
+  this increment only emits 1-block extents.

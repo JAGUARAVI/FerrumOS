@@ -9,8 +9,6 @@ pub const NAME_MAX: usize = 64;
 const NO_NODE: u16 = u16::MAX;
 const INITRD_MAGIC: u64 = 0x54494E4952524546;
 
-static INITRD: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../build/initrd.img"));
-
 #[repr(C)]
 pub struct Node {
     pub used: bool,
@@ -63,37 +61,41 @@ pub unsafe fn init() -> Result<(), &'static str> {
     NODES[0].parent = NO_NODE;
     DISK_ROOT = NO_NODE;
 
-    if INITRD.len() < 24 {
+    // v2 containers are decompressed once (PMM-backed, retained for the
+    // kernel lifetime); plain v1 archives are returned in place.
+    let initrd = crate::initrd::image()?;
+
+    if initrd.len() < 24 {
         return Err("initrd too small");
     }
-    let magic = u64::from_le_bytes(INITRD[0..8].try_into().unwrap());
+    let magic = u64::from_le_bytes(initrd[0..8].try_into().unwrap());
     if magic != INITRD_MAGIC {
         return Err("bad initrd magic");
     }
-    let version = u32::from_le_bytes(INITRD[8..12].try_into().unwrap());
+    let version = u32::from_le_bytes(initrd[8..12].try_into().unwrap());
     if version != 1 {
         return Err("bad initrd version");
     }
-    let count = u32::from_le_bytes(INITRD[12..16].try_into().unwrap()) as usize;
+    let count = u32::from_le_bytes(initrd[12..16].try_into().unwrap()) as usize;
     if count > 128 {
         return Err("initrd entry count");
     }
     let table = 24usize;
-    if INITRD.len() < table + count * 88 {
+    if initrd.len() < table + count * 88 {
         return Err("initrd truncated");
     }
     for i in 0..count {
         let off = table + i * 88;
-        let name_bytes = &INITRD[off..off + 64];
+        let name_bytes = &initrd[off..off + 64];
         let name_len = name_bytes.iter().position(|&b| b == 0).unwrap_or(64);
         if name_len == 0 || name_bytes[0] != b'/' {
             return Err("bad initrd path");
         }
         let name = core::str::from_utf8(&name_bytes[..name_len]).map_err(|_| "non-utf8 path")?;
-        let data_off = u64::from_le_bytes(INITRD[off + 64..off + 72].try_into().unwrap()) as usize;
-        let size = u64::from_le_bytes(INITRD[off + 72..off + 80].try_into().unwrap()) as usize;
-        let mode = u32::from_le_bytes(INITRD[off + 80..off + 84].try_into().unwrap());
-        if data_off > INITRD.len() || size > INITRD.len() - data_off {
+        let data_off = u64::from_le_bytes(initrd[off + 64..off + 72].try_into().unwrap()) as usize;
+        let size = u64::from_le_bytes(initrd[off + 72..off + 80].try_into().unwrap()) as usize;
+        let mode = u32::from_le_bytes(initrd[off + 80..off + 84].try_into().unwrap());
+        if data_off > initrd.len() || size > initrd.len() - data_off {
             return Err("initrd data out of range");
         }
         if mode == 1 {
@@ -101,7 +103,7 @@ pub unsafe fn init() -> Result<(), &'static str> {
         } else {
             let idx = create_file_p(name)?;
             let n = &mut NODES[idx as usize];
-            n.data = INITRD.as_ptr().add(data_off) as *mut u8;
+            n.data = initrd.as_ptr().add(data_off) as *mut u8;
             n.size = size as u32;
             n.cap = size as u32;
             n.writable = false;

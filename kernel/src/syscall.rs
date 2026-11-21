@@ -350,7 +350,7 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
         }
         return n as i64;
     }
-    if fd < 3 || fd >= 8 {
+    if fd < 3 || fd >= 16 {
         return EBADF;
     }
     let t = &mut *sched::current();
@@ -425,7 +425,7 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
         return EINVAL;
     }
     let t = &mut *sched::current();
-    for i in 3..8 {
+    for i in 3..16 {
         if !t.fds[i].used {
             t.fds[i].kind = crate::pipe::FD_FILE;
             t.fds[i].node = idx;
@@ -438,7 +438,7 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn sys_close(fd: i32) -> i64 {
-    if fd < 0 || fd >= 8 {
+    if fd < 0 || fd >= 16 {
         return EBADF;
     }
     let t = &mut *sched::current();
@@ -521,7 +521,7 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
         Ok(p) => p,
         Err(e) => return e as i64,
     };
-    if stdout_fd >= 0 && stdout_fd < 8 {
+    if stdout_fd >= 0 && stdout_fd < 16 {
         let parent_task = &*sched::current();
         let f = parent_task.fds[stdout_fd as usize];
         if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
@@ -740,7 +740,7 @@ unsafe fn sys_pipe(fds_ptr: u64) -> i64 {
     let t = &mut *sched::current();
     let mut rf = None;
     let mut wf = None;
-    for i in 3..8 {
+    for i in 3..16 {
         if !t.fds[i].used {
             if rf.is_none() {
                 rf = Some(i);
@@ -894,7 +894,7 @@ unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len
 
 /// Socket table index for an fd whose kind is `FD_SOCKET`.
 fn fd_socket_id(fd: i32) -> Option<u8> {
-    if fd < 3 || fd >= 8 {
+    if fd < 3 || fd >= 16 {
         return None;
     }
     let t = unsafe { &*sched::current() };
@@ -925,7 +925,7 @@ unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
         return if crate::net::ready() { ENOMEM } else { EAGAIN };
     };
     let t = &mut *sched::current();
-    for i in 3..8 {
+    for i in 3..16 {
         if !t.fds[i].used {
             t.fds[i] = crate::sched::Fd::new();
             t.fds[i].kind = crate::net::FD_SOCKET;
