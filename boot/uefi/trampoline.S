@@ -3,7 +3,8 @@
  * The blob must be position independent: it executes from 0x30000 both
  * physically and virtually, so every reference here is an immediate or a
  * register move.  It switches CR3 to the identity page tables this loader
- * built, loads a stack below 4 GiB, and jumps to the flat kernel image.
+ * built, loads a stack below 4 GiB, and jumps to the flat kernel image at
+ * 16 MiB (immediately above the 4..16 MiB Linux low user window).
  *
  * Assembled standalone and converted to a raw binary; loader.c copies the
  * bytes.  See trampoline_blob.S and tools/build_uefi.sh.
@@ -29,6 +30,6 @@ trampoline_start:
     mov     rax, 0x40000        /* PML4 of the identity map we built       */
     mov     cr3, rax            /* 0..4 GiB identity mapped with 2M pages  */
 
-    mov     rax, 0x100000       /* flat kernel entry, physical == virtual  */
+    mov     rax, 0x1000000      /* flat kernel entry, physical == virtual  */
     jmp     rax
 trampoline_end:

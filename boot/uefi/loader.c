@@ -2,20 +2,21 @@
  *
  * Chain of events:
  *   1. find the ESP via LoadedImage->DeviceHandle + SimpleFileSystem
- *   2. read \kernel.bin into exactly 8 MiB of EfiLoaderData at 0x100000
+ *   2. read \kernel.bin into exactly 64 MiB of EfiLoaderData at 0x1000000
+ *      (the kernel sits above the 4..16 MiB Linux low user window)
  *   3. claim the fixed low-memory handoff structures
  *   4. build identity page tables (0..4 GiB, 2 MiB pages) at 0x40000
  *   5. describe everything in BootInfo at 0x7000
  *   6. ExitBootServices with a fresh map key
- *   7. execute the trampoline at 0x30000, which loads CR3 and jumps to 0x100000
+ *   7. execute the trampoline at 0x30000, which loads CR3 and jumps to 0x1000000
  *
  * Build with tools/build_uefi.sh.  See docs/BOOT_ABI.md for the contract.
  */
 #include "efi.h"
 #include "bootinfo.h"
 
-#define KERNEL_PHYS        0x100000ULL
-#define KERNEL_RESERVE     0x800000ULL /* 8 MiB: image + BSS + boot stack */
+#define KERNEL_PHYS        0x1000000ULL
+#define KERNEL_RESERVE     0x4000000ULL /* 64 MiB: image + BSS + boot stack */
 #define TRAMPOLINE_PHYS    0x30000ULL
 #define PAGE_TABLES_PHYS   0x40000ULL
 #define PAGE_TABLES_PAGES  8
@@ -202,14 +203,14 @@ static void build_page_tables(UINT64 fb_addr, UINT64 fb_size)
 /* File loading                                                       */
 /* ------------------------------------------------------------------ */
 /* Runs of physical memory the loader actually claimed for the kernel window.
- * On firmware that leaves a hole inside 0x100000..0x900000 (OVMF places ACPI
- * NVS at 0x800000 on q35) we claim the free runs and never touch the hole. */
+ * On firmware that leaves a hole inside 0x1000000..0x5000000 (OVMF often owns
+ * ACPI NVS in low memory) we claim the free runs and never touch the hole. */
 typedef struct {
     UINT64 base;
     UINT64 len;
 } PhysRun;
 
-#define MAX_RUNS 16
+#define MAX_RUNS 64
 static PhysRun g_runs[MAX_RUNS];
 static UINT32 g_run_count;
 
@@ -254,46 +255,51 @@ static UINT32 page_abi_kind(const EFI_MEMORY_DESCRIPTOR *map, UINTN count, UINTN
     return 0xFF; /* not described: treat as unavailable */
 }
 
-/* Claim the kernel window at 0x100000.
+/* Claim the kernel window at 0x1000000.
  *
- * A single 8 MiB AllocateAddress is what the ABI wants, and it is used when
- * firmware leaves the window free.  OVMF on q35 owns 32 KiB of ACPI NVS at
- * 0x800000, so the fallback claims every free page and additionally treats
+ * A single 64 MiB AllocateAddress is what the ABI wants, and it is used when
+ * firmware leaves the window free.  OVMF may own ACPI NVS/reclaim pages inside
+ * the window, so the fallback claims every free page and additionally treats
  * ACPI NVS/ACPI-reclaim pages inside the window as borrowed scratch: the ABI
- * already reserves 0x100000..0x900000 for the kernel, so firmware data there
+ * already reserves 0x1000000..0x5000000 for the kernel, so firmware data there
  * yields to the kernel image.  Borrowed pages are never zeroed (ACPI tables
  * may live in reclaim memory); only memory we actually allocated is.
  */
 static UINT8 *g_stage;      /* temporary image when the window is obstructed */
 static UINT64 g_stage_size;
 
-/* Try the ideal case: one contiguous 8 MiB AllocateAddress at 0x100000. */
+/* Try the ideal case: one contiguous 64 MiB AllocateAddress at 0x1000000. */
 static int claim_contiguous(void)
 {
     EFI_PHYSICAL_ADDRESS p = KERNEL_PHYS;
     EFI_STATUS s = g_st->BootServices->AllocatePages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA,
                                                      (UINTN)(KERNEL_RESERVE / PAGE_SIZE), &p);
-    if (EFI_ERROR(s) || p != KERNEL_PHYS)
+    if (EFI_ERROR(s))
         return 0;
+    if (p != KERNEL_PHYS) {
+        /* Firmware moved the allocation; give it back before falling back. */
+        g_st->BootServices->FreePages(p, (UINTN)(KERNEL_RESERVE / PAGE_SIZE));
+        return 0;
+    }
     g_runs[0].base = KERNEL_PHYS;
     g_runs[0].len = KERNEL_RESERVE;
     g_run_count = 1;
     return 1;
 }
 
-/* Claim the kernel window at 0x100000.
+/* Claim the kernel window at 0x1000000.
  *
  * Preference order:
- *   1. one contiguous 8 MiB AllocateAddress  -> read the image straight in;
+ *   1. one contiguous 64 MiB AllocateAddress  -> read the image straight in;
  *   2. claim every conventional-memory run in the window.  If every page the
  *      image touches is conventional (i.e. ours), read straight in;
- *   3. otherwise firmware owns pages inside the span (OVMF/q35 keeps ACPI NVS
- *      and a runtime page at 0x800000).  Those must not be overwritten while
+ *   3. otherwise firmware owns pages inside the span (OVMF keeps ACPI NVS
+ *      and runtime pages in low memory).  Those must not be overwritten while
  *      boot services are alive, so the image is staged in memory below 4 GiB
- *      and copied down after ExitBootServices.
+ *      and copied up after ExitBootServices.
  *
- * The ABI's 0x100000..0x900000 reserve is honoured in all three cases: the
- * kernel always ends up flat at 0x100000 with 8 MiB of headroom.
+ * The ABI's 0x1000000..0x5000000 reserve is honoured in all three cases: the
+ * kernel always ends up flat at 0x1000000 with 64 MiB of headroom.
  */
 static int claim_kernel_window(UINT64 need_bytes)
 {
@@ -308,11 +314,11 @@ static int claim_kernel_window(UINT64 need_bytes)
     g_stage_size = 0;
 
     if (claim_contiguous()) {
-        con_puts("FERRUM-UEFI: claimed kernel window 0x100000 (8 MiB)\r\n");
+        con_puts("FERRUM-UEFI: claimed kernel window 0x1000000 (64 MiB)\r\n");
         return 1;
     }
 
-    con_puts("FERRUM-UEFI: 8 MiB window busy, claiming free runs\r\n");
+    con_puts("FERRUM-UEFI: 64 MiB window busy, claiming free runs\r\n");
     if (EFI_ERROR(map_snapshot(&map, &count, &ds, &key)))
         fatal("cannot read memory map for kernel window", 0);
 
@@ -320,14 +326,19 @@ static int claim_kernel_window(UINT64 need_bytes)
     for (page = KERNEL_PHYS; page < KERNEL_PHYS + KERNEL_RESERVE; page += PAGE_SIZE) {
         UINT32 kind = page_abi_kind(map, count, ds, page);
         if (kind == EFI_CONVENTIONAL_MEMORY) {
-            if (in_run) {
+            if (in_run && g_run_count > 0) {
                 g_runs[g_run_count - 1].len += PAGE_SIZE;
             } else if (g_run_count < MAX_RUNS) {
                 g_runs[g_run_count].base = page;
                 g_runs[g_run_count].len = PAGE_SIZE;
                 g_run_count++;
+                in_run = 1;
+            } else {
+                /* Cannot describe the whole window; stage safely instead of
+                 * pretending a partial set of runs covers it. */
+                in_run = 0;
+                span_is_ours = 0;
             }
-            in_run = 1;
         } else {
             in_run = 0;
             if (page < KERNEL_PHYS + span_pages * PAGE_SIZE)
@@ -341,6 +352,8 @@ static int claim_kernel_window(UINT64 need_bytes)
         EFI_STATUS s = g_st->BootServices->AllocatePages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA,
                                                          (UINTN)(g_runs[i].len / PAGE_SIZE), &p);
         if (EFI_ERROR(s) || p != g_runs[i].base) {
+            if (!EFI_ERROR(s) && p != g_runs[i].base)
+                g_st->BootServices->FreePages(p, (UINTN)(g_runs[i].len / PAGE_SIZE));
             con_puts("FERRUM-UEFI: run ");
             con_hex(g_runs[i].base);
             con_puts(" claim failed, dropping\r\n");
@@ -363,7 +376,7 @@ static int claim_kernel_window(UINT64 need_bytes)
             fatal("cannot stage the kernel image below 4 GiB", s);
         g_stage = (UINT8 *)(UINTN)p;
         g_stage_size = (need_bytes + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
-        con_puts("FERRUM-UEFI: firmware owns part of 0x100000..0x900000, staging at ");
+        con_puts("FERRUM-UEFI: firmware owns part of 0x1000000..0x5000000, staging at ");
         con_hex(p);
         con_puts("\r\n");
         return 0;
@@ -413,7 +426,7 @@ static UINT64 load_kernel(EFI_HANDLE image_handle)
     if (file_size == 0)
         fatal("kernel.bin is empty", 0);
     if (file_size > KERNEL_RESERVE)
-        fatal("kernel.bin larger than the 8 MiB reserved window", 0);
+        fatal("kernel.bin larger than the 64 MiB reserved window", 0);
 
     direct = claim_kernel_window(file_size);
 

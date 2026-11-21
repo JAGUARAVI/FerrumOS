@@ -3,7 +3,7 @@
 `boot/uefi/BOOTX64.EFI` is a freestanding 64-bit UEFI application. It loads
 `\kernel.bin` from the same FAT ESP it was booted from, builds the
 `docs/BOOT_ABI.md` handoff state, leaves boot services, and jumps to the flat
-kernel image at physical `0x100000`.
+kernel image at physical `0x1000000` (16 MiB, above the Linux low user window).
 
 No external dependencies: plain C11 with the Microsoft x64 calling convention,
 hand-written UEFI protocol structs, built by `clang` + `lld-link`.
@@ -52,9 +52,9 @@ Serial log tail (stub):
 ```
 FERRUM-UEFI: FerrumOS UEFI loader
 FERRUM-UEFI: kernel.bin size 4155 bytes
-FERRUM-UEFI: 8 MiB window busy, claiming free runs
+FERRUM-UEFI: 64 MiB window busy, claiming free runs
 FERRUM-UEFI: kernel span is all ours, loading in place
-FERRUM-UEFI: loaded kernel at 0x0000000000100000
+FERRUM-UEFI: loaded kernel at 0x0000000001000000
 FERRUM-UEFI: GOP 1280x800 pitch 5120 fb 0x0000000080000000
 FERRUM-UEFI: trampoline 49 bytes at 0x0000000000030000
 FERRUM-UEFI: rsdp 0x000000001fe6b014
@@ -107,8 +107,9 @@ than trusting it. It checks:
    → `OpenVolume` → `\kernel.bin` (note: loader's own path is ignored, so the
    kernel always comes from the ESP the image was loaded from).
 2. **Kernel image.** Size from `EFI_FILE_INFO`, contents read into the window at
-   `0x100000`. Exactly 8 MiB (`0x800000`) is reserved: image + BSS + boot stack.
-   The tail beyond the image is zeroed, but only in memory the loader owns.
+   `0x1000000`. Exactly 64 MiB (`0x4000000`) is reserved: image + BSS + boot
+   stack.  The tail beyond the image is zeroed, but only in memory the loader
+   owns.
 3. **Fixed structures** (all `AllocateAddress` + `EfiLoaderData`, failure is
    fatal and loudly reported):
 
@@ -147,8 +148,9 @@ than trusting it. It checks:
 
    is silent and allocation-free. A stale key (`EFI_INVALID_PARAMETER`) retries
    the silent section up to 8 times. On success nothing calls firmware again;
-   if a staged copy is pending it is copied down, then the trampoline runs.
-9. **Trampoline** (49 bytes at `0x30000`):
+   if a staged copy is pending it is copied up to `0x1000000`, then the
+   trampoline runs.
+9. **Trampoline** (position-independent blob at `0x30000`):
 
    ```
    cli; cld
@@ -156,7 +158,7 @@ than trusting it. It checks:
    mov rsp, 0x90000
    btr cr4, 7            ; drop PGE so the CR3 load flushes
    mov cr3, 0x40000
-   jmp 0x100000
+   jmp 0x1000000
    ```
 
    UEFI's own flat 64-bit GDT/CS/DS/SS are kept — no segment reloads. The blob
@@ -164,15 +166,14 @@ than trusting it. It checks:
 
 ## Firmware quirks handled
 
-* **`0x800000` is not free under OVMF/q35.** OVMF owns 32 KiB of ACPI NVS there
-  (and a runtime-services page at `0x812000`). A single 8 MiB `AllocateAddress`
-  therefore fails. The loader falls back to claiming every conventional run in
-  the window; if the pages the image spans are all conventional it reads the
-  image straight in, otherwise (firmware-owned pages inside the span) it stages
-  the image in memory below 4 GiB and copies it down after `ExitBootServices`,
-  when firmware no longer owns those pages. The ABI's 8 MiB reserve at
-  `0x100000` is honoured either way. This was validated with a 7.5 MiB kernel
-  that crosses the hole.
+* **Low memory is not free under OVMF/q35.** OVMF owns ACPI NVS/runtime pages
+  in low memory (the old 8 MiB kernel window hit a hole at `0x800000`). A
+  single 64 MiB `AllocateAddress` at `0x1000000` therefore may fail. The loader
+  falls back to claiming every conventional run in the window; if the pages the
+  image spans are all conventional it reads the image straight in, otherwise
+  (firmware-owned pages inside the span) it stages the image in memory below
+  4 GiB and copies it up after `ExitBootServices`, when firmware no longer owns
+  those pages. The ABI's 64 MiB reserve at `0x1000000` is honoured either way.
 * **Memory-map key churn.** Handled by the single-allocation, silent critical
   section described above; a naive retry loop spins forever because printing
   the retry message itself invalidates the key.
@@ -186,6 +187,6 @@ than trusting it. It checks:
 
 Every fatal path prints `FERRUM-UEFI: FATAL: <reason> (status 0x…)` on ConOut and
 halts with `cli; hlt` — it never returns to firmware. Covered cases include a
-missing/unreadable `\kernel.bin`, an empty or >8 MiB kernel, unavailable fixed
+missing/unreadable `\kernel.bin`, an empty or >64 MiB kernel, unavailable fixed
 allocations, no contiguous memory for the kernel, an oversized memory map, and
 `ExitBootServices` never accepting a key.

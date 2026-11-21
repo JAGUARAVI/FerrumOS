@@ -3,6 +3,14 @@
 
 pub const BOOT_MAGIC: u64 = 0x534F_4D55_5252_4546; // "FERRUMOS"
 
+/// Physical load address of the flat kernel image.  It sits immediately above
+/// the 4..16 MiB Linux low user window; both loaders jump here after entering
+/// long mode.
+pub const KERNEL_PHYS_BASE: u64 = 0x0100_0000;
+/// Physical bytes reserved for the kernel image, BSS and 512 KiB boot stack.
+/// The linker permits up to 64 MiB of growth from `KERNEL_PHYS_BASE`.
+pub const KERNEL_RESERVE: u64 = 0x0400_0000;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BootInfo {
@@ -60,8 +68,14 @@ impl BootInfo {
         if self.memmap_ptr == 0 {
             return Err("null memory map");
         }
-        if self.kernel_phys != 0x10_0000 || self.kernel_size < 0x10_0000 {
+        if self.kernel_phys != KERNEL_PHYS_BASE {
             return Err("bad kernel placement");
+        }
+        if self.kernel_size < 0x10_0000 {
+            return Err("bad kernel size");
+        }
+        if self.kernel_phys.saturating_add(self.kernel_size) <= self.kernel_phys {
+            return Err("kernel size overflows physical memory");
         }
         Ok(())
     }

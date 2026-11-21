@@ -12,7 +12,7 @@
 #     (with mtools available: /EFI/BOOT/BOOTX64.EFI and /kernel.bin exist,
 #      and their sizes match the supplied files when given)
 #   * the stage2 header at image offset 512+0x1F00 declares "KERN", load
-#     address 0x100000, and a kernel extent inside the image
+#     address 0x1000000, and a kernel extent inside the image
 #   * the kernel bytes at the declared LBA match kernel.bin (when given)
 #
 # Exit status: 0 all checks pass, 1 a check failed, 2 usage error.
@@ -104,10 +104,10 @@ if [ "$magic" = "4b45524e" ]; then
 else
     bad "stage2 header magic is $magic, expected 4b45524e"
 fi
-if [ "$load" -eq 1048576 ]; then
-    ok "stage2 load address 0x100000"
+if [ "$load" -eq 16777216 ]; then
+    ok "stage2 load address 0x1000000"
 else
-    bad "stage2 load address is 0x$(printf '%x' "$load"), expected 0x100000"
+    bad "stage2 load address is 0x$(printf '%x' "$load"), expected 0x1000000"
 fi
 if [ "$klba" -ge 128 ] && [ $((klba + ksec)) -le $((lba)) ]; then
     ok "kernel extent LBA $klba +$ksec sectors, before the ESP"

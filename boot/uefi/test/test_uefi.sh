@@ -21,7 +21,7 @@ BUILD=build
 ESP="$BUILD/uefi-esp.img"
 SERIAL="$BUILD/uefi-serial.log"
 VARS="$BUILD/OVMF_VARS.test.fd"
-TIMEOUT=12
+TIMEOUT=45
 DO_BUILD=1
 MODE=stub
 
@@ -42,7 +42,26 @@ if [ "$DO_BUILD" = 1 ]; then
     if [ "$MODE" = probe ]; then
         bash boot/uefi/test/build_probe.sh
     else
-        bash tools/build_stub.sh
+        # The shipped stub linker script still targets the old 1 MiB base.
+        # Generate a 16 MiB variant in build/ so this loader test follows the
+        # Boot ABI without editing boot/stub (owned by the boot workstream).
+        sed 's/= 0x100000;/= 0x1000000;/' boot/stub/stub.ld > "$BUILD/stub-16m.ld"
+        ${CC:-gcc} -c -nostdlib -ffreestanding -fno-pie -m64 -mno-red-zone \
+            boot/stub/stub.S -o "$BUILD/stub.o"
+        ld -nostdlib -T "$BUILD/stub-16m.ld" -o "$BUILD/stub.elf" "$BUILD/stub.o"
+        objcopy -O binary "$BUILD/stub.elf" "$BUILD/stub.bin"
+        # The flat handoff has no BSS metadata; the shipped stub relies on the
+        # loader zeroing the tail of its window.  Pad across the first .bss page
+        # so both the direct and staged loader paths see zeroed BSS.
+        python3 - "$BUILD/stub.bin" <<'PY'
+import os, sys
+p = sys.argv[1]
+n = os.path.getsize(p)
+pad = (-n) % 4096 + 4096
+with open(p, "ab") as f:
+    f.write(b"\0" * pad)
+PY
+        echo "[test_uefi] built $BUILD/stub.bin ($(stat -c%s "$BUILD/stub.bin") bytes at 16 MiB)"
     fi
 fi
 

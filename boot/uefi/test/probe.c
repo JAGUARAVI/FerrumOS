@@ -1,6 +1,6 @@
 /* Verification kernel for the UEFI loader (test-only, not shipped).
  *
- * The stub kernel only proves control reached 0x100000 and RDI held the right
+ * The stub kernel only proves control reached 0x1000000 and RDI held the right
  * magic.  This probe additionally validates every BootInfo field, that CR3
  * really points at the loader's tables, and that identity mapping resolves the
  * low handoff structures and the framebuffer to themselves.
@@ -176,8 +176,8 @@ __attribute__((noreturn)) void probe_main(BootInfo *bi)
     CHECK(bi->magic == FERRUM_BOOTINFO_MAGIC, "magic 0x534F4D5552524546");
     CHECK(bi->boot_type == 2, "boot_type == 2 (UEFI)");
     CHECK(bi->version == 1, "version == 1");
-    CHECK(bi->kernel_phys == 0x100000, "kernel_phys == 0x100000");
-    CHECK(bi->kernel_size == 0x800000, "kernel_size == 8 MiB");
+    CHECK(bi->kernel_phys == 0x1000000, "kernel_phys == 0x1000000");
+    CHECK(bi->kernel_size == 0x4000000, "kernel_size == 64 MiB");
     CHECK(bi->memmap_ptr == 0x8000, "memmap_ptr == 0x8000");
     CHECK(bi->memmap_stride == 24, "memmap_stride == 24");
     CHECK(bi->memmap_count >= 1 && bi->memmap_count <= 128, "memmap_count in 1..128");
@@ -222,7 +222,8 @@ __attribute__((noreturn)) void probe_main(BootInfo *bi)
         static const u64 probes[] = {
             0x0, 0x7000, 0x8000, 0x30000, 0x40000, 0x90000,
             0x100000, 0x1FFFFF, 0x800000, 0x801000, 0x8FFFFF, 0x900000,
-            0x12345678ULL, 0xFEE00000ULL, 0xFFFFFFFFULL
+            0x1000000, 0x1100000, 0x1FFFFF0, 0x12345678ULL, 0xFEE00000ULL,
+            0xFFFFFFFFULL
         };
         int ident_ok = 1;
         for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
@@ -255,7 +256,7 @@ __attribute__((noreturn)) void probe_main(BootInfo *bi)
                 sane = 0;
             if (mm[i].len == 0)
                 sane = 0;
-            if (mm[i].base < 0x100000 + 0x800000 && mm[i].base + mm[i].len > 0x100000) {
+            if (mm[i].base < 0x1000000 + 0x4000000 && mm[i].base + mm[i].len > 0x1000000) {
                 /* The kernel window must not be advertised as usable. */
                 if (mm[i].type == 1)
                     kernel_covered = -1;

@@ -79,13 +79,13 @@ def main() -> int:
         raise SystemExit(f"stage2 too large: {len(stage2)}")
     if len(kernel) == 0:
         raise SystemExit("kernel is empty")
-    if len(kernel) > 8 * 1024 * 1024:
-        raise SystemExit("kernel exceeds 8 MiB reservation")
+    if len(kernel) > 64 * 1024 * 1024:
+        raise SystemExit("kernel exceeds 64 MiB reservation")
     if len(stage2) < HDR_OFF:
         stage2.extend(b"\0" * (HDR_OFF - len(stage2)))
 
     ksectors = (len(kernel) + SECTOR - 1) // SECTOR
-    hdr = struct.pack("<8I", 0x4E52454B, KERNEL_LBA, ksectors, 0x00100000, 0, 0, 0, 0)
+    hdr = struct.pack("<8I", 0x4E52454B, KERNEL_LBA, ksectors, 0x01000000, 0, 0, 0, 0)
     stage2[HDR_OFF:HDR_OFF + len(hdr)] = hdr
 
     total_sectors = a.size_mb * 1024 * 1024 // SECTOR

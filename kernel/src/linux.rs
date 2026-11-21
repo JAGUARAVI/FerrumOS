@@ -78,6 +78,20 @@ pub static mut CURRENT_ABI: u8 = 0;
 #[no_mangle]
 static mut LINUX_ENTRY_RSP: u64 = 0;
 
+extern "C" {
+    /* Kernel layout symbols from kernel/linker.ld (physical == virtual). */
+    static __kernel_start: u8;
+    static __text_end: u8;
+    static __rodata_start: u8;
+    static __rodata_end: u8;
+    static __stack_top: u8;
+}
+
+#[inline]
+fn ksym(sym: *const u8) -> u64 {
+    sym as u64
+}
+
 #[repr(C)]
 pub struct LinuxRegs {
     pub nr: u64,
@@ -190,6 +204,16 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
     let pml4 = alloc_table()?;
     let pdpt = alloc_table()?;
     let pd = alloc_table()?;
+    /* Kernel image and boot stack, 16 MiB upward.  The image starts exactly
+       above the 4..16 MiB user window, so text is executable supervisor pages,
+       rodata is read-only, and data/BSS/stack are writable but NX. */
+    let kstart = ksym(core::ptr::addr_of!(__kernel_start));
+    let ktext_end = ksym(core::ptr::addr_of!(__text_end));
+    let kro_start = ksym(core::ptr::addr_of!(__rodata_start));
+    let kro_end = ksym(core::ptr::addr_of!(__rodata_end));
+    let kstack_top = ksym(core::ptr::addr_of!(__stack_top));
+    let kfirst = (kstart >> 21) as usize;
+    let klast = ((kstack_top + 0x1f_ffff) >> 21) as usize;
     {
         let p4 = table(pml4);
         let pp = table(pdpt);
@@ -200,9 +224,9 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
         p4.entries[0] = pdpt | vmm::PRESENT | vmm::WRITE | vmm::USER;
         pp.entries[0] = pd | vmm::PRESENT | vmm::WRITE | vmm::USER;
 
-        // 0..4 MiB: kernel text/data/BSS/boot stack, supervisor.  PD[0] must
-        // stay executable because the kernel text starts at 1 MiB.
-        pdl.entries[0] = vmm::PRESENT | vmm::WRITE | vmm::HUGE;
+        // 0..4 MiB: low firmware/boot data and VGA, supervisor.  The kernel
+        // text moved to 16 MiB, so nothing below 4 MiB needs to be executable.
+        pdl.entries[0] = vmm::PRESENT | vmm::WRITE | vmm::HUGE | vmm::NX;
         pdl.entries[1] = 0x0020_0000 | vmm::PRESENT | vmm::WRITE | vmm::HUGE | vmm::NX;
 
         // 4..16 MiB: six private 4 KiB page tables for the Linux low window.
@@ -211,13 +235,42 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
             pdl.entries[2 + i] = pt | vmm::PRESENT | vmm::WRITE | vmm::USER;
         }
 
-        // 16 MiB..1 GiB: supervisor identity, NX.
+        // 16 MiB..1 GiB: supervisor identity map.  The 2 MiB blocks that hold
+        // the kernel image and boot stack are split into 4 KiB pages so text is
+        // executable and everything else is NX; the rest stays huge and NX.
         for i in 8..512 {
+            if i >= kfirst && i < klast {
+                continue;
+            }
             pdl.entries[i] = ((i as u64) << 21)
                 | vmm::PRESENT
                 | vmm::WRITE
                 | vmm::HUGE
                 | vmm::NX;
+        }
+        for i in kfirst..klast {
+            let pt = alloc_table()?;
+            /* Supervisor page table: no USER bit, so no kernel page is ever
+               reachable from ring 3. */
+            pdl.entries[i] = pt | vmm::PRESENT | vmm::WRITE;
+            let ptbl = table(pt);
+            let base = (i as u64) << 21;
+            for (j, entry) in ptbl.entries.iter_mut().enumerate() {
+                let va = base + (j as u64) * vmm::PAGE_SIZE;
+                let mut flags = vmm::PRESENT;
+                if va >= kstart && va < kstack_top {
+                    if va < ktext_end {
+                        /* executable text: no NX, no WRITE */
+                    } else if va >= kro_start && va < kro_end {
+                        flags |= vmm::NX; /* read-only rodata */
+                    } else {
+                        flags |= vmm::WRITE | vmm::NX; /* data/BSS/stack */
+                    }
+                } else {
+                    flags |= vmm::WRITE | vmm::NX;
+                }
+                *entry = va | flags;
+            }
         }
 
         // 1..8 GiB: supervisor 1 GiB identity pages, NX.

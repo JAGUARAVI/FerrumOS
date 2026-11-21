@@ -7,6 +7,16 @@ _start:
     cli
     cld
     mov     r15, rdi                 /* BootInfo from the loader             */
+
+    /* The loader's flat-binary handoff does not zero NOLOAD .bss (the real
+       kernel entry does this itself), so the probe must do it before using
+       g_fail and the stack. */
+    lea     rdi, [rip + __bss_start]
+    lea     rcx, [rip + __bss_end]
+    sub     rcx, rdi
+    xor     eax, eax
+    rep     stosb
+
     movabs  rsp, offset probe_stack_top
     xor     rbp, rbp
     mov     rdi, r15

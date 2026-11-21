@@ -4,16 +4,20 @@
  *   - serial console for diagnostics
  *   - A20 enable
  *   - E820 memory map -> 0x6800
- *   - load flat kernel (header at 0x9F00) to 0x100000 using protected-mode copies
+ *   - load flat kernel (header at 0x9F00) to 0x1000000 (16 MiB) using
+ *     protected-mode copies
  *   - VBE linear framebuffer setup (32bpp), fallback VGA text
  *   - ACPI RSDP discovery
  *   - BootInfo at 0x6000
  *   - identity page tables (0..4 GiB, 2 MiB pages), enter long mode
- *   - jump to 0x100000 with RDI=0x6000
+ *   - jump to 0x1000000 with RDI=0x6000
+ *
+ * The kernel sits immediately above the 4..16 MiB physical window that Linux
+ * tasks use for low user ELF images; stage2 never writes into that window.
  *
  * The kernel header (patched at stage2 offset 0x1F00 i.e. 0x9F00):
  *   u32 magic 'KERN', u32 kernel_lba, u32 kernel_sectors,
- *   u32 load_addr=0x100000, u32 reserved[4]
+ *   u32 load_addr=0x1000000, u32 reserved[4]
  */
 .code16
 .intel_syntax noprefix
@@ -317,9 +321,15 @@ load_kernel:
     mov [k_lba], eax
     mov eax, [0x9f08]
     mov [k_left], eax
-    mov dword ptr [k_dest], 0x00100000
+    /* Load address is part of the header so mkdisk/fix_layout and the loader
+       agree; fall back to the fixed 16 MiB base if it is not patched. */
+    mov eax, [0x9f0c]
     test eax, eax
-    jnz 2f
+    jnz 9f
+    mov eax, 0x01000000
+9:  mov [k_dest], eax
+    cmp dword ptr [k_left], 0
+    jne 2f
     mov si, offset msg_nokern
     call puts
     cli
@@ -602,9 +612,9 @@ build_bootinfo:
     mov dword ptr [0x6004], 0x534f4d55
     mov dword ptr [0x6008], 1          /* boot_type BIOS */
     mov dword ptr [0x600c], 1
-    mov dword ptr [0x6010], 0x00100000
+    mov dword ptr [0x6010], 0x01000000
     mov dword ptr [0x6014], 0
-    mov dword ptr [0x6018], 0x00800000
+    mov dword ptr [0x6018], 0x04000000
     mov dword ptr [0x601c], 0
     mov dword ptr [0x6020], 0x6800
     mov dword ptr [0x6024], 0
@@ -711,7 +721,7 @@ long_entry:
     mov gs, ax
     mov rsp, 0x90000
     mov edi, 0x6000
-    mov rax, 0x100000
+    mov rax, 0x01000000
     jmp rax
 .code16
 
