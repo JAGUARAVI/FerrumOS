@@ -1,0 +1,890 @@
+//! Shared, refcounted file-descriptor tables.
+//!
+//! This module replaces the fixed `[Fd; 16]` array that used to live inside
+//! `sched::Task`.  The live objects are:
+//!
+//! * [`OpenFile`] - the shared *open file description* (kind, pipe/socket id,
+//!   VFS node, file offset, file-status flags, reference count).  `dup` and
+//!   `F_DUPFD` only take another reference on this object; they never allocate.
+//! * [`FdEntry`] - one slot in a descriptor table: a pointer to the
+//!   description, a generation tag and the per-descriptor flags (`CLOEXEC`).
+//! * [`FdTable`] - a sparse two-level array of descriptor entries.  Entries are
+//!   grouped in 64-slot chunks that are allocated on demand, so a process that
+//!   uses a dozen descriptors pays for one chunk.  Lookup is one directory
+//!   index, one chunk index and one array index; no list walk, no allocation.
+//!
+//! Tables are reference counted because `CLONE_FILES` threads share one table.
+//! Every task owns one reference; the table closes its remaining descriptions
+//! when the last reference is dropped.
+//!
+//! Locking: each table has an IRQ-safe spinlock.  The lock is only held for
+//! descriptor-table bookkeeping (a handful of loads/stores, or a chunk
+//! allocation) and is *never* held across blocking I/O.  A syscall first takes
+//! a temporary reference on the open file description, drops the table lock,
+//! performs the I/O and finally drops the reference.  Descriptions are
+//! refcounted with atomics because two tables may share them (fd inheritance).
+
+use crate::heap;
+use crate::net;
+use crate::pipe;
+use crate::sync::IrqSpinLock;
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+/// Default `RLIMIT_NOFILE` soft limit (highest usable descriptor + 1).
+pub const FD_SOFT_DEFAULT: u32 = 1024;
+/// Hard cap.  Descriptor numbers are 32-bit, but the chunk directory makes a
+/// larger table pointless without an fd bitmap of comparable size.
+pub const FD_HARD_MAX: u32 = 65536;
+
+pub const FD_CHUNK_BITS: u32 = 6;
+pub const FD_CHUNK_SIZE: usize = 1 << FD_CHUNK_BITS;
+pub const FD_MAX_CHUNKS: usize = FD_HARD_MAX as usize / FD_CHUNK_SIZE;
+
+/// New descriptors start at 3 so stdio keeps its historical meaning even if a
+/// program closes fd 0/1/2.  This is the one deliberate POSIX deviation of the
+/// table: the lowest-free rule applies from 3 upwards.
+pub const FD_MIN_ALLOC: u32 = 3;
+
+/// Per-descriptor `FD_CLOEXEC` flag (`fcntl` F_GETFD/F_SETFD).  Kept separate
+/// from the shared file-status flags in `OpenFile::flags`.
+pub const FD_CLOEXEC: u32 = 0x1;
+
+/// Linux file-status flags we model.  The access mode lives in the low bits.
+pub const O_ACCMODE: u32 = 0o3;
+pub const O_WRONLY: u32 = 0o1;
+pub const O_APPEND: u32 = 0o2000;
+pub const O_NONBLOCK: u32 = 0o4000;
+pub const O_CLOEXEC: u32 = 0o2000000;
+
+/// Console pseudo-descriptions.  They make `dup(1)` and `dup2(fd, 1)` work
+/// even though the console is not a VFS node.
+pub const FD_CONSOLE_IN: u8 = 5;
+pub const FD_CONSOLE_OUT: u8 = 6;
+
+const TABLE_MAGIC: u32 = 0x4644_5442; // "FDTB"
+const OPEN_MAGIC: u32 = 0x4F50_454E; // "OPEN"
+
+/// One open file description.  All fields except `refs` are protected by the
+/// owning table lock for structural changes; `offset` is intentionally a plain
+/// u64 because POSIX does not promise atomicity for concurrent read/write on a
+/// shared description, and the single-BSP kernel never runs two copies of the
+/// same syscall at once.
+#[repr(C)]
+pub struct OpenFile {
+    pub magic: u32,
+    pub gen: u32,
+    pub refs: AtomicU32,
+    pub kind: u8,
+    pub pipe: u8,
+    pub _pad: u16,
+    pub node: u16,
+    pub _pad2: u16,
+    /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
+    pub flags: u32,
+    pub offset: u64,
+}
+
+/// One descriptor slot.  16 bytes keeps a 64-entry chunk at exactly 1 KiB.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FdEntry {
+    pub open: *mut OpenFile,
+    pub gen: u32,
+    pub flags: u32,
+}
+
+impl FdEntry {
+    pub const fn empty() -> Self {
+        FdEntry {
+            open: ptr::null_mut(),
+            gen: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[repr(C)]
+struct FdChunk {
+    entries: [FdEntry; FD_CHUNK_SIZE],
+    used: u64,
+    _pad: u64,
+}
+
+/// A sparse descriptor table.  `chunks` has `FD_MAX_CHUNKS` pointers so a
+/// descriptor below the hard limit always has a stable O(1) home; the chunks
+/// themselves are allocated only when a descriptor in that range is used.
+#[repr(C)]
+pub struct FdTable {
+    magic: u32,
+    refs: AtomicU32,
+    soft_limit: u32,
+    hard_limit: u32,
+    used_count: u32,
+    high_water: u32,
+    hint: u32,
+    _pad: u32,
+    chunks: *mut *mut FdChunk,
+    lock: IrqSpinLock,
+}
+
+/// Errors returned by table operations; each ABI maps them to its own errno
+/// numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdError {
+    BadF,
+    MFile,
+    NoMem,
+    Inval,
+}
+
+pub type FdResult<T> = Result<T, FdError>;
+
+static NEXT_GEN: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+fn chunk_index(fd: u32) -> usize {
+    (fd >> FD_CHUNK_BITS) as usize
+}
+
+#[inline]
+fn chunk_slot(fd: u32) -> usize {
+    (fd & (FD_CHUNK_SIZE as u32 - 1)) as usize
+}
+
+#[inline]
+fn next_generation() -> u32 {
+    let mut g = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    if g == 0 {
+        g = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    }
+    g
+}
+
+// ---------------------------------------------------------------------------
+// Open file descriptions
+// ---------------------------------------------------------------------------
+
+/// Allocate a new open file description with one reference.  `kind` is one of
+/// the `pipe::FD_*` constants, `net::FD_SOCKET`, or a console kind above.
+pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut OpenFile {
+    let p = heap::kzalloc(core::mem::size_of::<OpenFile>()) as *mut OpenFile;
+    if p.is_null() {
+        return ptr::null_mut();
+    }
+    ptr::write(
+        p,
+        OpenFile {
+            magic: OPEN_MAGIC,
+            gen: next_generation(),
+            refs: AtomicU32::new(1),
+            kind,
+            pipe: pipe_id,
+            _pad: 0,
+            node,
+            _pad2: 0,
+            flags,
+            offset: 0,
+        },
+    );
+    p
+}
+
+/// Take another reference on a description.
+#[inline]
+pub unsafe fn open_ref(open: *mut OpenFile) {
+    if !open.is_null() {
+        (*open).refs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Drop a reference; the description (and its pipe/socket side effects) is
+/// released when the last reference goes away.
+pub unsafe fn open_put(open: *mut OpenFile) {
+    if open.is_null() {
+        return;
+    }
+    if (*open).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        (*open).magic = 0;
+        match kind {
+            pipe::FD_PIPE_READ => pipe::close_read(id),
+            pipe::FD_PIPE_WRITE => pipe::close_write(id),
+            net::FD_SOCKET => net::socket_close(id),
+            _ => {}
+        }
+        heap::kfree(open as *mut u8);
+    }
+}
+
+#[inline]
+pub unsafe fn open_refs(open: *mut OpenFile) -> u32 {
+    if open.is_null() {
+        0
+    } else {
+        (*open).refs.load(Ordering::Relaxed)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Table lifecycle
+// ---------------------------------------------------------------------------
+
+unsafe fn alloc_chunk() -> *mut FdChunk {
+    let p = heap::kzalloc(core::mem::size_of::<FdChunk>()) as *mut FdChunk;
+    if !p.is_null() {
+        ptr::write(
+            p,
+            FdChunk {
+                entries: [FdEntry::empty(); FD_CHUNK_SIZE],
+                used: 0,
+                _pad: 0,
+            },
+        );
+    }
+    p
+}
+
+unsafe fn create_empty() -> Option<*mut FdTable> {
+    let t = heap::kzalloc(core::mem::size_of::<FdTable>()) as *mut FdTable;
+    if t.is_null() {
+        return None;
+    }
+    let dir_bytes = FD_MAX_CHUNKS * core::mem::size_of::<*mut FdChunk>();
+    let dir = heap::kzalloc(dir_bytes) as *mut *mut FdChunk;
+    if dir.is_null() {
+        heap::kfree(t as *mut u8);
+        return None;
+    }
+    ptr::write(
+        t,
+        FdTable {
+            magic: TABLE_MAGIC,
+            refs: AtomicU32::new(1),
+            soft_limit: FD_SOFT_DEFAULT,
+            hard_limit: FD_HARD_MAX,
+            used_count: 0,
+            high_water: 0,
+            hint: FD_MIN_ALLOC,
+            _pad: 0,
+            chunks: dir,
+            lock: IrqSpinLock::new(),
+        },
+    );
+    Some(t)
+}
+
+/// Create a table with console descriptions at fd 0, 1 and 2.
+pub unsafe fn create() -> Option<*mut FdTable> {
+    let t = create_empty()?;
+    let stdio = [
+        (0i32, FD_CONSOLE_IN, 0u32),
+        (1, FD_CONSOLE_OUT, O_WRONLY),
+        (2, FD_CONSOLE_OUT, O_WRONLY),
+    ];
+    for (fd, kind, flags) in stdio {
+        let open = open_new(kind, 0, 0, flags);
+        if open.is_null() {
+            put(t);
+            return None;
+        }
+        if install(t, fd, open, 0).is_err() {
+            open_put(open);
+            put(t);
+            return None;
+        }
+    }
+    Some(t)
+}
+
+/// Take a table reference (`CLONE_FILES`, fd inheritance).
+pub unsafe fn retain(t: *mut FdTable) {
+    if !t.is_null() {
+        (*t).refs.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Drop a table reference.  When it reaches zero every remaining description is
+/// closed and all chunks are freed.
+pub unsafe fn put(t: *mut FdTable) {
+    if t.is_null() {
+        return;
+    }
+    if (*t).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        destroy(t);
+    }
+}
+
+unsafe fn destroy(t: *mut FdTable) {
+    let dir = (*t).chunks;
+    if !dir.is_null() {
+        for i in 0..FD_MAX_CHUNKS {
+            let ch = *dir.add(i);
+            if ch.is_null() {
+                continue;
+            }
+            for e in (*ch).entries.iter_mut() {
+                if !e.open.is_null() {
+                    let open = e.open;
+                    e.open = ptr::null_mut();
+                    e.gen = 0;
+                    e.flags = 0;
+                    open_put(open);
+                }
+            }
+            heap::kfree(ch as *mut u8);
+            *dir.add(i) = ptr::null_mut();
+        }
+        heap::kfree(dir as *mut u8);
+    }
+    (*t).magic = 0;
+    heap::kfree(t as *mut u8);
+}
+
+#[inline]
+pub unsafe fn refs(t: *mut FdTable) -> u32 {
+    if t.is_null() {
+        0
+    } else {
+        (*t).refs.load(Ordering::Relaxed)
+    }
+}
+
+/// (soft, hard, used, high_water) for diagnostics.
+pub unsafe fn limits(t: *mut FdTable) -> (u32, u32, u32, u32) {
+    if t.is_null() {
+        return (0, 0, 0, 0);
+    }
+    let _g = (*t).lock.lock();
+    ((*t).soft_limit, (*t).hard_limit, (*t).used_count, (*t).high_water)
+}
+
+/// Update `RLIMIT_NOFILE`.  The hard cap is fixed at [`FD_HARD_MAX`]; callers
+/// validate `soft <= hard <= FD_HARD_MAX`.
+pub unsafe fn set_limits(t: *mut FdTable, soft: u32, hard: u32) -> FdResult<()> {
+    if t.is_null() {
+        return Err(FdError::NoMem);
+    }
+    if soft > hard || hard == 0 || hard > FD_HARD_MAX {
+        return Err(FdError::Inval);
+    }
+    let _g = (*t).lock.lock();
+    (*t).soft_limit = soft;
+    (*t).hard_limit = hard;
+    if (*t).hint >= soft {
+        (*t).hint = FD_MIN_ALLOC;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Lookup / allocation internals
+// ---------------------------------------------------------------------------
+
+/// Ensure the chunk containing `fd` exists.  Caller holds the table lock.
+unsafe fn ensure_chunk(t: *mut FdTable, fd: u32) -> *mut FdChunk {
+    let ci = chunk_index(fd);
+    let dir = (*t).chunks;
+    let mut ch = *dir.add(ci);
+    if ch.is_null() {
+        ch = alloc_chunk();
+        if ch.is_null() {
+            return ptr::null_mut();
+        }
+        *dir.add(ci) = ch;
+    }
+    ch
+}
+
+/// Lowest free descriptor at or above `min`, bounded by the soft limit.
+/// Caller holds the table lock.  The cached `hint` makes the common
+/// append/close/reopen pattern O(1) while still returning the lowest free fd.
+unsafe fn find_free(t: *mut FdTable, min: u32) -> Option<u32> {
+    let soft = (*t).soft_limit.min((*t).hard_limit).min(FD_HARD_MAX);
+    let mut fd = min.max(FD_MIN_ALLOC);
+    if fd >= soft {
+        return None;
+    }
+    if fd <= (*t).hint {
+        fd = (*t).hint.max(FD_MIN_ALLOC);
+        if fd >= soft {
+            fd = FD_MIN_ALLOC;
+        }
+    }
+    loop {
+        if fd >= soft {
+            return None;
+        }
+        let ci = chunk_index(fd);
+        let ch = *(*t).chunks.add(ci);
+        if ch.is_null() {
+            // No chunk has been allocated here, so every slot from `fd` to the
+            // end of this 64-slot group is free.
+            return Some(fd);
+        }
+        let in_chunk = fd & (FD_CHUNK_SIZE as u32 - 1);
+        let base = (ci as u32) * (FD_CHUNK_SIZE as u32);
+        let valid = if soft - base >= FD_CHUNK_SIZE as u32 {
+            u64::MAX
+        } else {
+            (1u64 << (soft - base)) - 1
+        };
+        let avail = !((*ch).used | !valid) & (u64::MAX << in_chunk);
+        if avail != 0 {
+            return Some(base + avail.trailing_zeros());
+        }
+        fd = ((ci as u32) + 1) * (FD_CHUNK_SIZE as u32);
+    }
+}
+
+/// Store `open` at `fd` without taking a reference.  Caller holds the lock.
+/// Returns the description that was displaced, to be put after unlocking.
+unsafe fn store_locked(
+    t: *mut FdTable,
+    fd: u32,
+    open: *mut OpenFile,
+    flags: u32,
+) -> FdResult<*mut OpenFile> {
+    let ch = ensure_chunk(t, fd);
+    if ch.is_null() {
+        return Err(FdError::NoMem);
+    }
+    let slot = chunk_slot(fd);
+    let e = &mut (*ch).entries[slot];
+    let old = e.open;
+    let was_used = (*ch).used & (1u64 << slot) != 0;
+    e.open = open;
+    e.gen = (*open).gen;
+    e.flags = flags;
+    (*ch).used |= 1u64 << slot;
+    if !was_used {
+        (*t).used_count += 1;
+    }
+    if fd >= (*t).high_water {
+        (*t).high_water = fd.saturating_add(1);
+    }
+    Ok(old)
+}
+
+unsafe fn insert_new_locked(
+    t: *mut FdTable,
+    min: u32,
+    open: *mut OpenFile,
+    flags: u32,
+) -> FdResult<i32> {
+    let Some(fd) = find_free(t, min) else {
+        return Err(FdError::MFile);
+    };
+    store_locked(t, fd, open, flags)?;
+    if min <= (*t).hint {
+        (*t).hint = if fd + 1 >= (*t).soft_limit {
+            (*t).soft_limit
+        } else {
+            fd + 1
+        };
+    }
+    Ok(fd as i32)
+}
+
+#[inline]
+unsafe fn entry_locked(t: *mut FdTable, fd: u32) -> *mut FdEntry {
+    let ci = chunk_index(fd);
+    let ch = *(*t).chunks.add(ci);
+    if ch.is_null() {
+        return ptr::null_mut();
+    }
+    &mut (*ch).entries[chunk_slot(fd)] as *mut FdEntry
+}
+
+#[inline]
+unsafe fn entry_valid(e: *mut FdEntry) -> bool {
+    if e.is_null() || (*e).open.is_null() {
+        return false;
+    }
+    let open = (*e).open;
+    (*open).magic == OPEN_MAGIC && (*open).gen == (*e).gen
+}
+
+// ---------------------------------------------------------------------------
+// Public descriptor operations
+// ---------------------------------------------------------------------------
+
+/// Allocate the lowest free descriptor >= `min` and install `open` (ownership
+/// of the caller's reference is transferred).  Used by `open`, `pipe`, `socket`.
+pub unsafe fn alloc(t: *mut FdTable, open: *mut OpenFile, flags: u32, min: u32) -> FdResult<i32> {
+    if t.is_null() || open.is_null() {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    insert_new_locked(t, min, open, flags)
+}
+
+/// Install `open` at exactly `fd`, replacing any existing entry.  Ownership of
+/// the caller's reference is transferred.  Used for spawn-time redirection.
+pub unsafe fn install(
+    t: *mut FdTable,
+    fd: i32,
+    open: *mut OpenFile,
+    flags: u32,
+) -> FdResult<()> {
+    if t.is_null() || open.is_null() || fd < 0 {
+        return Err(FdError::BadF);
+    }
+    let fdu = fd as u32;
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    if fdu >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let old = store_locked(t, fdu, open, flags)?;
+    drop(_g);
+    if !old.is_null() {
+        open_put(old);
+    }
+    Ok(())
+}
+
+/// Take a temporary reference on the description at `fd`.  The caller must
+/// release it with [`open_put`] after dropping the table lock (the lock is
+/// already dropped when this returns).  Returns null for an invalid descriptor.
+#[inline]
+pub unsafe fn acquire(t: *mut FdTable, fd: i32) -> *mut OpenFile {
+    if t.is_null() || fd < 0 {
+        return ptr::null_mut();
+    }
+    let fdu = fd as u32;
+    if fdu >= FD_HARD_MAX {
+        return ptr::null_mut();
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return ptr::null_mut();
+    }
+    let e = entry_locked(t, fdu);
+    if !entry_valid(e) {
+        return ptr::null_mut();
+    }
+    let open = (*e).open;
+    (*open).refs.fetch_add(1, Ordering::Relaxed);
+    open
+}
+
+/// True when `fd` names a live description.  Does not take a reference.
+pub unsafe fn is_valid(t: *mut FdTable, fd: i32) -> bool {
+    if t.is_null() || fd < 0 {
+        return false;
+    }
+    let fdu = fd as u32;
+    if fdu >= FD_HARD_MAX {
+        return false;
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return false;
+    }
+    entry_valid(entry_locked(t, fdu))
+}
+
+/// Close one descriptor.  `close(2)` is not idempotent: an unused slot is
+/// `EBADF`, matching Linux.
+pub unsafe fn close(t: *mut FdTable, fd: i32) -> FdResult<()> {
+    if t.is_null() || fd < 0 {
+        return Err(FdError::BadF);
+    }
+    let fdu = fd as u32;
+    if fdu >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let open;
+    {
+        let _g = (*t).lock.lock();
+        if (*t).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        let e = entry_locked(t, fdu);
+        if !entry_valid(e) {
+            return Err(FdError::BadF);
+        }
+        open = (*e).open;
+        (*e).open = ptr::null_mut();
+        (*e).gen = 0;
+        (*e).flags = 0;
+        let ci = chunk_index(fdu);
+        let ch = *(*t).chunks.add(ci);
+        (*ch).used &= !(1u64 << chunk_slot(fdu));
+        (*t).used_count -= 1;
+        if fdu < (*t).hint {
+            (*t).hint = fdu;
+        }
+    }
+    open_put(open);
+    Ok(())
+}
+
+/// `dup`/`F_DUPFD`: duplicate `oldfd` into the lowest free descriptor at or
+/// above `min`.  Takes a reference on the shared description, no allocation.
+pub unsafe fn dup_from(
+    t: *mut FdTable,
+    oldfd: i32,
+    min: u32,
+    cloexec: bool,
+) -> FdResult<i32> {
+    if t.is_null() || oldfd < 0 || oldfd as u32 >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    let e = entry_locked(t, oldfd as u32);
+    if !entry_valid(e) {
+        return Err(FdError::BadF);
+    }
+    if min >= (*t).soft_limit {
+        return Err(if min == FD_MIN_ALLOC {
+            FdError::MFile
+        } else {
+            FdError::Inval
+        });
+    }
+    let Some(fd) = find_free(t, min) else {
+        return Err(FdError::MFile);
+    };
+    let open = (*e).open;
+    (*open).refs.fetch_add(1, Ordering::Relaxed);
+    let flags = if cloexec { FD_CLOEXEC } else { 0 };
+    if let Err(err) = store_locked(t, fd, open, flags) {
+        (*open).refs.fetch_sub(1, Ordering::AcqRel);
+        return Err(err);
+    }
+    if min <= (*t).hint {
+        (*t).hint = if fd + 1 >= (*t).soft_limit {
+            (*t).soft_limit
+        } else {
+            fd + 1
+        };
+    }
+    Ok(fd as i32)
+}
+
+/// `dup2`/`dup3`: duplicate `oldfd` to exactly `newfd`, atomically closing the
+/// previous occupant.  If `oldfd == newfd` only the close-on-exec flag changes.
+pub unsafe fn dup_to(
+    t: *mut FdTable,
+    oldfd: i32,
+    newfd: i32,
+    cloexec: bool,
+    same_is_error: bool,
+) -> FdResult<i32> {
+    if t.is_null() || oldfd < 0 || newfd < 0 {
+        return Err(FdError::BadF);
+    }
+    let (oldu, newu) = (oldfd as u32, newfd as u32);
+    if oldu >= FD_HARD_MAX || newu >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    if oldu == newu {
+        let _g = (*t).lock.lock();
+        if (*t).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        let e = entry_locked(t, oldu);
+        if !entry_valid(e) {
+            return Err(FdError::BadF);
+        }
+        if same_is_error {
+            return Err(FdError::Inval);
+        }
+        // `dup2(fd, fd)` is a no-op on Linux; in particular it must not clear
+        // an existing FD_CLOEXEC flag.
+        return Ok(newfd);
+    }
+    let displaced;
+    {
+        let _g = (*t).lock.lock();
+        if (*t).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        if newu >= (*t).soft_limit || newu >= (*t).hard_limit {
+            return Err(FdError::BadF);
+        }
+        let e = entry_locked(t, oldu);
+        if !entry_valid(e) {
+            return Err(FdError::BadF);
+        }
+        let old_open = (*e).open;
+        (*old_open).refs.fetch_add(1, Ordering::Relaxed);
+        let flags = if cloexec { FD_CLOEXEC } else { 0 };
+        match store_locked(t, newu, old_open, flags) {
+            Ok(old) => displaced = old,
+            Err(err) => {
+                (*old_open).refs.fetch_sub(1, Ordering::AcqRel);
+                return Err(err);
+            }
+        }
+    }
+    if !displaced.is_null() {
+        open_put(displaced);
+    }
+    Ok(newfd)
+}
+
+/// Replace a descriptor's flags (`F_SETFD`).  Only `FD_CLOEXEC` is stored.
+pub unsafe fn set_fd_flags(t: *mut FdTable, fd: i32, flags: u32) -> FdResult<()> {
+    if t.is_null() || fd < 0 || fd as u32 >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    let e = entry_locked(t, fd as u32);
+    if !entry_valid(e) {
+        return Err(FdError::BadF);
+    }
+    (*e).flags = flags & FD_CLOEXEC;
+    Ok(())
+}
+
+pub unsafe fn get_fd_flags(t: *mut FdTable, fd: i32) -> FdResult<u32> {
+    if t.is_null() || fd < 0 || fd as u32 >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let _g = (*t).lock.lock();
+    if (*t).magic != TABLE_MAGIC {
+        return Err(FdError::BadF);
+    }
+    let e = entry_locked(t, fd as u32);
+    if !entry_valid(e) {
+        return Err(FdError::BadF);
+    }
+    Ok((*e).flags & FD_CLOEXEC)
+}
+
+/// `F_GETFL`: shared file-status flags of the description behind `fd`.
+pub unsafe fn get_status(t: *mut FdTable, fd: i32) -> FdResult<u32> {
+    let open = acquire(t, fd);
+    if open.is_null() {
+        return Err(FdError::BadF);
+    }
+    let flags = (*open).flags;
+    open_put(open);
+    Ok(flags)
+}
+
+/// `F_SETFL`: only `O_APPEND` and `O_NONBLOCK` are mutable, as on Linux.
+pub unsafe fn set_status(t: *mut FdTable, fd: i32, flags: u32) -> FdResult<()> {
+    let open = acquire(t, fd);
+    if open.is_null() {
+        return Err(FdError::BadF);
+    }
+    let keep = O_APPEND | O_NONBLOCK;
+    (*open).flags = ((*open).flags & !keep) | (flags & keep);
+    open_put(open);
+    Ok(())
+}
+
+/// `close_range(2)`: close (or mark `CLOEXEC`) every descriptor in
+/// `[first, last]`.  Returns the number of descriptors affected.
+pub unsafe fn close_range(
+    t: *mut FdTable,
+    first: u32,
+    last: u32,
+    cloexec: bool,
+) -> FdResult<u32> {
+    if t.is_null() || first > last {
+        return Err(FdError::Inval);
+    }
+    let high_water;
+    {
+        let _g = (*t).lock.lock();
+        if (*t).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        high_water = (*t).high_water;
+    }
+    let mut end = last;
+    if end >= FD_HARD_MAX || end >= high_water {
+        end = high_water.saturating_sub(1);
+    }
+    if first > end {
+        return Ok(0);
+    }
+    let mut n = 0u32;
+    let mut fd = first;
+    while fd <= end {
+        if cloexec {
+            if set_fd_flags(t, fd as i32, FD_CLOEXEC).is_ok() {
+                n += 1;
+            }
+        } else if close(t, fd as i32).is_ok() {
+            n += 1;
+        }
+        fd += 1;
+    }
+    Ok(n)
+}
+
+/// Copy the non-`CLOEXEC` descriptors and both limits into a newly allocated
+/// table.  This is the spawn/exec inheritance hook; `CLOEXEC` entries are
+/// deliberately skipped.
+pub unsafe fn copy_for_spawn(src: *mut FdTable) -> Option<*mut FdTable> {
+    let dst = create_empty()?;
+    if src.is_null() {
+        // Caller should normally call `create`, but keep this safe.
+        return Some(dst);
+    }
+    let _g = (*src).lock.lock();
+    if (*src).magic != TABLE_MAGIC {
+        drop(_g);
+        put(dst);
+        return None;
+    }
+    let soft = (*src).soft_limit;
+    let hard = (*src).hard_limit;
+    let limit = FD_HARD_MAX.min((*src).high_water);
+    for fd in 0..limit {
+        let e = entry_locked(src, fd);
+        if !entry_valid(e) || ((*e).flags & FD_CLOEXEC) != 0 {
+            continue;
+        }
+        let open = (*e).open;
+        (*open).refs.fetch_add(1, Ordering::Relaxed);
+        // `dst` is private here, so no dst lock is needed.
+        let ch = ensure_chunk(dst, fd);
+        if ch.is_null() {
+            (*open).refs.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let slot = chunk_slot(fd);
+        (*ch).entries[slot].open = open;
+        (*ch).entries[slot].gen = (*open).gen;
+        (*ch).entries[slot].flags = 0;
+        (*ch).used |= 1u64 << slot;
+        (*dst).used_count += 1;
+        if fd >= (*dst).high_water {
+            (*dst).high_water = fd + 1;
+        }
+    }
+    (*dst).soft_limit = soft;
+    (*dst).hard_limit = hard;
+    drop(_g);
+    Some(dst)
+}
+
+/// Debug: highest descriptor that has ever been used (for `close_range` and
+/// diagnostics).
+pub unsafe fn high_water(t: *mut FdTable) -> u32 {
+    if t.is_null() {
+        0
+    } else {
+        let _g = (*t).lock.lock();
+        (*t).high_water
+    }
+}

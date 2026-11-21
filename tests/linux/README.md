@@ -1,7 +1,9 @@
 > **Status (current tree):** L0, L1 and the dynamic ET_EXEC/PIE path have
 > passed on FerrumOS via `make test-linux` (freestanding fixture, static glibc,
-> non-PIE dynamic glibc, default-PIE glibc through the in-tree ld.so). The
-> "Pending" markers below are the original gate plan and are kept for the
+> non-PIE dynamic glibc, default-PIE glibc through the in-tree ld.so). The same
+> target now also runs `tests/linux/fdtable.c` (200 fds, dup/dup2/dup3,
+> close_range, CLOEXEC, EMFILE, pthread fd sharing); see `docs/FDTABLE.md`.
+> The "Pending" markers below are the original gate plan and are kept for the
 > remaining work. Firefox/Zen still do not run; see `docs/LINUX_ABI.md`.
 
 # Linux ABI integration test plan

@@ -11,7 +11,12 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const MAX_TASKS: usize = 128;
-pub const MAX_FDS: usize = 16;
+
+// The descriptor table lives in its own file but is declared here so the
+// scheduler owns the task-side lifecycle helpers (`task_fdtable`,
+// `share_fd_table`, `inherit_fd_table`, `close_task_fds`).
+#[path = "fdtable.rs"]
+pub mod fdtable;
 
 /// Linux x86_64 IA32_FS_BASE.
 const MSR_FS_BASE: u32 = 0xC000_0100;
@@ -46,30 +51,6 @@ impl FpuState {
         s[24] = 0x80;
         s[25] = 0x1f; // MXCSR
         FpuState(s)
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct Fd {
-    pub kind: u8,
-    pub used: bool,
-    pub pipe: u8,
-    pub _pad: u8,
-    pub node: u16,
-    pub offset: u32,
-}
-
-impl Fd {
-    pub const fn new() -> Self {
-        Fd {
-            kind: crate::pipe::FD_NONE,
-            used: false,
-            pipe: 0,
-            _pad: 0,
-            node: 0,
-            offset: 0,
-        }
     }
 }
 
@@ -118,7 +99,8 @@ pub struct Task {
     pub mm_held: u8,
     pub name: [u8; 32],
     pub next: *mut Task,
-    pub fds: [Fd; MAX_FDS],
+    /// Shared, refcounted descriptor table; null until the first fd operation.
+    pub fdtable: *mut fdtable::FdTable,
     pub fpu: FpuState,
 }
 
@@ -160,7 +142,7 @@ impl Task {
             mm_held: 0,
             name: [0; 32],
             next: ptr::null_mut(),
-            fds: [Fd::new(); MAX_FDS],
+            fdtable: ptr::null_mut(),
             fpu: FpuState::new(),
         }
     }
@@ -205,27 +187,76 @@ pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
     }
 }
 
-/// Close all file descriptors owned by a task. Idempotent.
-///
-/// The scan starts at 0: console fds are implicit (`used == false`), while
-/// `spawn` may install a pipe writer in fds 1 and 2 for stdout redirection.
-/// Skipping them leaked a writer and made a parent's read never reach EOF.
+/// Drop this task's reference on its descriptor table.  When the last
+/// `CLONE_FILES` thread (or the sole process) exits, the table closes every
+/// remaining open file description.  Idempotent: the pointer is cleared first.
 pub unsafe fn close_task_fds(t: *mut Task) {
-    for i in 0..MAX_FDS {
-        let f = &mut (*t).fds[i];
-        if f.used {
-            match f.kind {
-                crate::pipe::FD_PIPE_READ => crate::pipe::close_read(f.pipe),
-                crate::pipe::FD_PIPE_WRITE => crate::pipe::close_write(f.pipe),
-                crate::net::FD_SOCKET => crate::net::socket_close(f.pipe),
-                _ => {}
-            }
-            f.kind = crate::pipe::FD_NONE;
-            f.used = false;
-            f.pipe = 0;
-            f.node = 0;
-            f.offset = 0;
+    if t.is_null() {
+        return;
+    }
+    let table = (*t).fdtable;
+    (*t).fdtable = ptr::null_mut();
+    if !table.is_null() {
+        fdtable::put(table);
+    }
+}
+
+/// Return the task's descriptor table, creating the stdio table lazily on the
+/// first descriptor operation.  Returns null only when the heap is exhausted.
+pub unsafe fn task_fdtable(t: *mut Task) -> *mut fdtable::FdTable {
+    if t.is_null() {
+        return ptr::null_mut();
+    }
+    if (*t).fdtable.is_null() {
+        if let Some(table) = fdtable::create() {
+            (*t).fdtable = table;
         }
+    }
+    (*t).fdtable
+}
+
+/// Non-allocating peek used by hot syscall paths.
+#[inline]
+pub unsafe fn peek_fdtable(t: *mut Task) -> *mut fdtable::FdTable {
+    if t.is_null() {
+        ptr::null_mut()
+    } else {
+        (*t).fdtable
+    }
+}
+
+/// `CLONE_FILES`: make `dst` share `src`'s table (one extra table reference).
+pub unsafe fn share_fd_table(src: *mut Task, dst: *mut Task) -> bool {
+    if src.is_null() || dst.is_null() {
+        return false;
+    }
+    let table = task_fdtable(src);
+    if table.is_null() {
+        return false;
+    }
+    fdtable::retain(table);
+    (*dst).fdtable = table;
+    true
+}
+
+/// Spawn/exec inheritance: copy the parent's non-`CLOEXEC` descriptors into a
+/// fresh table for `dst`.  A parent without a table still gives the child the
+/// standard console descriptors.
+pub unsafe fn inherit_fd_table(src: *mut Task, dst: *mut Task) -> bool {
+    if dst.is_null() {
+        return false;
+    }
+    let table = if src.is_null() || (*src).fdtable.is_null() {
+        fdtable::create()
+    } else {
+        fdtable::copy_for_spawn((*src).fdtable)
+    };
+    match table {
+        Some(t) => {
+            (*dst).fdtable = t;
+            true
+        }
+        None => false,
     }
 }
 
@@ -586,7 +617,7 @@ unsafe fn init_task(
     (*t).entry_fn = 0;
     (*t).abi = 0;
     (*t).next = ptr::null_mut();
-    (*t).fds = [Fd::new(); MAX_FDS];
+    (*t).fdtable = ptr::null_mut();
     (*t).fpu = FpuState::new();
     (*t).name = [0; 32];
     for (i, b) in name.as_bytes().iter().take(31).enumerate() {
@@ -803,11 +834,11 @@ pub extern "C" fn kthread_bootstrap() -> ! {
 
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = CURRENT;
-    // The fd table is shared by a CLONE_FILES thread group; only the group
-    // leader (or a non-threaded process) may close it.
-    if (*t).thread == 0 {
-        close_task_fds(t);
-    } else {
+    // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
+    // only drops its reference; the table and its open files survive until the
+    // last thread of the group exits (or is reaped after kill_group).
+    close_task_fds(t);
+    if (*t).thread != 0 {
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
     (*t).state = TASK_ZOMBIE;
@@ -911,9 +942,9 @@ pub fn reap(pid: u32) -> bool {
         }
         remove_from_queues(t);
         crate::linux::futex_forget_task((*t).id);
-        if (*t).thread == 0 {
-            close_task_fds(t);
-        }
+        // `task_exit` already dropped the table reference; kill_group victims
+        // reach reap with it still live, and this is the idempotent fallback.
+        close_task_fds(t);
         if (*t).user != 0 && (*t).pml4 != 0 {
             if (*t).abi == crate::linux::ABI_LINUX {
                 // Threads share one PML4; only the last reference frees it.

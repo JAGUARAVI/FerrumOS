@@ -41,7 +41,6 @@ int main(void) {
 }
 """
 
-
 class Qemu:
     def __init__(self, image: str):
         self.dir = tempfile.mkdtemp(prefix="ferrum-linux-")
@@ -146,6 +145,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "high_mmap.c"), "-o", high],
             check=True,
         )
+        fdprobe = os.path.join(work, "fdtable")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "fdtable.c"), "-o", fdprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -155,6 +160,7 @@ def main() -> int:
             (dyn, "/bin/hello-dyn"),
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
+            (fdprobe, "/bin/fdtable"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -236,6 +242,34 @@ def main() -> int:
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out5):
                 failures.append("high mmap probe did not exit 0")
 
+            q.send("linux /disk/bin/fdtable")
+            out6 = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out6)
+            if b"FD-OPEN-OK 200" not in out6:
+                failures.append("fd table: 200 simultaneous opens failed")
+            if b"FD-FD10-OK" not in out6:
+                failures.append("fd table: dash-style fd 10 duplicate failed")
+            if b"FD-OPEN-CLOEXEC-OK" not in out6:
+                failures.append("fd table: open(O_CLOEXEC) flag failed")
+            if b"FD-DUP-OK" not in out6:
+                failures.append("fd table: dup/dup2/dup3/F_DUPFD failed")
+            if b"FD-CLOSE-RANGE-OK" not in out6:
+                failures.append("fd table: close_range failed")
+            if b"FD-CLOEXEC-RANGE-OK" not in out6:
+                failures.append("fd table: close_range(CLOEXEC) failed")
+            if b"FD-EMFILE-OK" not in out6:
+                failures.append("fd table: soft-limit EMFILE failed")
+            if b"FD-RLIMIT-OK soft=1024 hard=65536" not in out6:
+                failures.append("fd table: RLIMIT_NOFILE get/set failed")
+            if b"FD-THREAD-OK" not in out6:
+                failures.append("fd table: CLONE_FILES thread sharing failed")
+            if b"FD-BENCH" not in out6:
+                failures.append("fd table: microbenchmark missing")
+            if b"FD-TABLE-OK" not in out6:
+                failures.append("fd table probe did not print FD-TABLE-OK")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out6):
+                failures.append("fd table probe did not exit 0")
+
             q.send("shutdown")
             time.sleep(1)
         finally:
@@ -261,6 +295,7 @@ def main() -> int:
     print("  PASS default-PIE glibc through in-tree ld.so")
     print("  PASS high anonymous mmap above 4 GiB")
     print("  PASS high file-backed mmap above 4 GiB")
+    print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

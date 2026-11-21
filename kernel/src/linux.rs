@@ -8,16 +8,19 @@
 //! user space and whose remaining low memory is a supervisor identity map.
 //!
 //! Threads: `clone(CLONE_VM|CLONE_THREAD|CLONE_SETTLS|...)` creates a task
-//! that shares the PML4 and fd table (owned by the group leader), with its own
-//! kernel stack, TID and FS base.  `futex` wait/wake uses a bounded queue keyed
-//! by (PML4, user address); `exit` ends one thread, `exit_group` ends the
-//! group, and CLONE_CHILD_CLEARTID writes 0 and wakes joiners.  The PML4 is
-//! reference counted and freed only when the last thread is reaped.
+//! that shares the PML4, with its own kernel stack, TID and FS base.  The
+//! descriptor table is a separate refcounted object shared by every
+//! `CLONE_FILES` sibling (see `sched::fdtable` and `docs/FDTABLE.md`), so it
+//! outlives a group leader that exits first.  `futex` wait/wake uses a bounded
+//! queue keyed by (PML4, user address); `exit` ends one thread, `exit_group`
+//! ends the group, and CLONE_CHILD_CLEARTID writes 0 and wakes joiners.  The
+//! PML4 is reference counted and freed only when the last thread is reaped.
 
 use crate::cpu;
 use crate::linux_abi::elf::{self, LoadPolicy, LoadSegment, PF_W, PF_X};
 use crate::pmm;
 use crate::sched;
+use crate::sched::fdtable;
 use crate::vmm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -49,9 +52,34 @@ const EAGAIN: i32 = -11;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
 const ENAMETOOLONG: i32 = -36;
+const EMFILE: i32 = -24;
 const ENOTTY: i32 = -25;
+const ESPIPE: i32 = -29;
 const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
+
+const RLIMIT_NOFILE: u64 = 7;
+
+fn fd_err(err: fdtable::FdError) -> i64 {
+    use fdtable::FdError;
+    match err {
+        FdError::BadF => EBADF as i64,
+        FdError::MFile => EMFILE as i64,
+        FdError::NoMem => ENOMEM as i64,
+        FdError::Inval => EINVAL as i64,
+    }
+}
+
+/// Allocate (lazily) the current task's descriptor table.
+unsafe fn fd_table() -> *mut fdtable::FdTable {
+    sched::task_fdtable(sched::current())
+}
+
+/// Hot-path peek that never allocates.
+#[inline]
+unsafe fn fd_table_peek() -> *mut fdtable::FdTable {
+    sched::peek_fdtable(sched::current())
+}
 
 const MSR_EFER: u32 = 0xC000_0080;
 const MSR_STAR: u32 = 0xC000_0081;
@@ -686,6 +714,9 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         // TLS blocks fit comfortably there.
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
+        // Exec-style inheritance: keep non-CLOEXEC descriptors.
+        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
+        sched::inherit_fd_table(src, t);
     }
     cpu::restore_flags(flags);
     Ok(pid)
@@ -819,6 +850,8 @@ pub unsafe fn spawn_dynamic(
     if let Some(t) = sched::task_mut(pid) {
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
+        let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
+        sched::inherit_fd_table(src, t);
     }
     cpu::restore_flags(flags);
     Ok(pid)
@@ -1025,8 +1058,10 @@ pub unsafe fn flush_pending_mm() {
     cpu::restore_flags(flags);
 }
 
-/// The Linux fd table, brk and mmap cursor live in the thread-group leader.
-/// A CLONE_THREAD sibling borrows them (CLONE_FILES semantics).
+/// The Linux brk and mmap cursor live in the thread-group leader.  A
+/// CLONE_THREAD sibling borrows them.  Descriptor tables are independent of
+/// this helper: every thread owns a reference on the shared `FdTable`, so the
+/// table survives a leader that exits before its workers.
 unsafe fn group_task() -> *mut sched::Task {
     let t = sched::current();
     if t.is_null() {
@@ -1046,59 +1081,19 @@ unsafe fn group_task() -> *mut sched::Task {
 // System calls
 // ---------------------------------------------------------------------------
 
-fn sys_write(r: &LinuxRegs) -> i64 {
-    let fd = r.rdi as i32;
-    if fd >= 3 && fd < 8 {
-        let t = unsafe { &mut *group_task() };
-        if !t.fds[fd as usize].used || t.fds[fd as usize].kind != crate::pipe::FD_FILE {
-            return EBADF as i64;
-        }
-        let node = t.fds[fd as usize].node;
-        let len = r.rdx as usize;
-        if len > 8 * 1024 * 1024 {
-            return EINVAL as i64;
-        }
-        // Small (stdio-sized) writes use a stack buffer.  `write_node` takes
-        // the whole buffer in one call, so chunking is not an option here:
-        // larger writes keep the old heap path.
-        let pml4 = t.pml4;
-        if len <= 4096 {
-            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
-            let data = stack_buf(&mut raw, len);
-            if unsafe { copy_from_user(pml4, r.rsi, data) }.is_err() {
-                return EFAULT as i64;
-            }
-            return match unsafe { crate::vfs::write_node(node, data) } {
-                Ok(()) => len as i64,
-                Err(_) => EIO as i64,
-            };
-        }
-        let mut data = alloc::vec![0u8; len];
-        if unsafe { copy_from_user(pml4, r.rsi, &mut data) }.is_err() {
-            return EFAULT as i64;
-        }
-        return match unsafe { crate::vfs::write_node(node, &data) } {
-            Ok(()) => len as i64,
-            Err(_) => EIO as i64,
-        };
-    }
-    if fd != 1 && fd != 2 {
-        return EBADF as i64;
-    }
-    let len = r.rdx as usize;
+unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
     if len > 1024 * 1024 {
         return EINVAL as i64;
     }
-    let pml4 = unsafe { (*sched::current()).pml4 };
     let mut remaining = len;
-    let mut va = r.rsi;
+    let mut va = ptr;
     let mut buf = [0u8; 1024];
     while remaining > 0 {
         let n = remaining.min(buf.len());
-        if unsafe { copy_from_user(pml4, va, &mut buf[..n]) }.is_err() {
+        if copy_from_user(pml4, va, &mut buf[..n]).is_err() {
             return EFAULT as i64;
         }
         crate::console::write_bytes(&buf[..n]);
@@ -1108,14 +1103,141 @@ fn sys_write(r: &LinuxRegs) -> i64 {
     len as i64
 }
 
+unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    if len > 1024 * 1024 {
+        return EINVAL as i64;
+    }
+    let mut buf = [0u8; 512];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        if copy_from_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+            return EFAULT as i64;
+        }
+        let mut off = 0;
+        while off < n {
+            if !crate::pipe::writable(id) {
+                sched::sleep_ms(1);
+                continue;
+            }
+            let w = crate::pipe::write(id, &buf[off..n]);
+            if w == 0 {
+                sched::sleep_ms(1);
+            }
+            off += w;
+        }
+        done += n;
+    }
+    done as i64
+}
+
+unsafe fn write_file_open(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let node = (*open).node;
+    if len > 8 * 1024 * 1024 {
+        return EINVAL as i64;
+    }
+    // Small (stdio-sized) writes use a stack buffer.  `write_node` takes the
+    // whole buffer in one call, so chunking is not an option here: larger
+    // writes keep the old heap path.
+    if len <= 4096 {
+        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let data = stack_buf(&mut raw, len);
+        if copy_from_user(pml4, ptr, data).is_err() {
+            return EFAULT as i64;
+        }
+        return match crate::vfs::write_node(node, data) {
+            Ok(()) => {
+                (*open).offset = len as u64;
+                len as i64
+            }
+            Err(_) => EIO as i64,
+        };
+    }
+    let mut data = alloc::vec![0u8; len];
+    if copy_from_user(pml4, ptr, &mut data).is_err() {
+        return EFAULT as i64;
+    }
+    match crate::vfs::write_node(node, &data) {
+        Ok(()) => {
+            (*open).offset = len as u64;
+            len as i64
+        }
+        Err(_) => EIO as i64,
+    }
+}
+
+unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let open = fdtable::acquire(fd_table_peek(), fd);
+    if !open.is_null() {
+        let ret = match (*open).kind {
+            crate::pipe::FD_FILE => write_file_open(open, pml4, ptr, len),
+            crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
+            fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
+            _ => EBADF as i64,
+        };
+        fdtable::open_put(open);
+        return ret;
+    }
+    // Before the first descriptor-table allocation, fd 1/2 means the console.
+    if fd_table_peek().is_null() && (fd == 1 || fd == 2) {
+        return console_write(pml4, ptr, len);
+    }
+    EBADF as i64
+}
+
+fn sys_write(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe { write_fd(r.rdi as i32, pml4, r.rsi, r.rdx as usize) }
+}
+
+unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 4096];
+    let want = len.min(buf.len());
+    loop {
+        match crate::pipe::read(id, &mut buf[..want]) {
+            Some(0) => return 0,
+            Some(n) => {
+                if write_user(pml4, ptr, &buf[..n]).is_err() {
+                    return EFAULT as i64;
+                }
+                return n as i64;
+            }
+            None => sched::sleep_ms(2),
+        }
+    }
+}
+
 fn sys_read(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
-    if fd == 0 {
+    if r.rdx == 0 {
+        return 0;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let table = unsafe { fd_table_peek() };
+    let open = unsafe { fdtable::acquire(table, fd) };
+    if !open.is_null() {
+        let ret = unsafe {
+            match (*open).kind {
+                crate::pipe::FD_FILE => {
+                    read_file_open(open, pml4, r.rsi, r.rdx as usize, None)
+                }
+                crate::pipe::FD_PIPE_READ => pipe_read((*open).pipe, pml4, r.rsi, r.rdx as usize),
+                fdtable::FD_CONSOLE_IN => 0,
+                _ => EBADF as i64,
+            }
+        };
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    if table.is_null() && fd == 0 {
         // Console input is delivered to the native keyboard/serial queues.
         // A blocking Linux tty is a later stage; report end-of-file for now.
         return 0;
     }
-    sys_read_file(r, None)
+    EBADF as i64
 }
 
 fn sys_pread64(r: &LinuxRegs) -> i64 {
@@ -1196,15 +1318,16 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
         let mut node = None;
         let mut file_size = 0u64;
         if !anon {
-            if fd < 3 || fd >= 8 {
+            let open = fdtable::acquire(fd_table_peek(), fd);
+            if open.is_null() || (*open).kind != crate::pipe::FD_FILE {
+                if !open.is_null() {
+                    fdtable::open_put(open);
+                }
                 return EBADF as i64;
             }
-            let f = &(*t).fds[fd as usize];
-            if !f.used || f.kind != crate::pipe::FD_FILE {
-                return EBADF as i64;
-            }
-            node = Some(f.node);
-            file_size = crate::vfs::size(f.node) as u64;
+            node = Some((*open).node);
+            file_size = crate::vfs::size((*open).node) as u64;
+            fdtable::open_put(open);
         }
         let writable = prot & 2 != 0 || prot == 0;
         let exec = prot & 4 != 0;
@@ -1331,7 +1454,10 @@ fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64) {
 
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
+const O_APPEND: u64 = 0x400;
+const O_NONBLOCK: u64 = 0x800;
 const O_DIRECTORY: u64 = 0x10000;
+const O_CLOEXEC: u64 = 0x80000;
 
 unsafe fn do_open(pml4: u64, path_ptr: u64, flags: u64) -> i64 {
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -1357,18 +1483,27 @@ unsafe fn do_open(pml4: u64, path_ptr: u64, flags: u64) -> i64 {
     if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
         let _ = crate::vfs::write_node(idx, &[]);
     }
-    let t = &mut *group_task();
-    for i in 3..8 {
-        if !t.fds[i].used {
-            t.fds[i].kind = crate::pipe::FD_FILE;
-            t.fds[i].used = true;
-            t.fds[i].pipe = 0;
-            t.fds[i].node = idx;
-            t.fds[i].offset = 0;
-            return i as i64;
+    let table = fd_table();
+    if table.is_null() {
+        return ENOMEM as i64;
+    }
+    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let open = fdtable::open_new(crate::pipe::FD_FILE, 0, idx, status);
+    if open.is_null() {
+        return ENOMEM as i64;
+    }
+    let fd_flags = if flags & O_CLOEXEC != 0 {
+        fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    match fdtable::alloc(table, open, fd_flags, fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => {
+            fdtable::open_put(open);
+            fd_err(e)
         }
     }
-    ENOMEM as i64
 }
 
 fn sys_openat(r: &LinuxRegs) -> i64 {
@@ -1381,20 +1516,137 @@ fn sys_open(r: &LinuxRegs) -> i64 {
     unsafe { do_open(pml4, r.rdi, r.rsi) }
 }
 
-fn sys_close(r: &LinuxRegs) -> i64 {
+fn sys_fcntl(r: &LinuxRegs) -> i64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+
     let fd = r.rdi as i32;
-    if fd < 3 {
+    let cmd = r.rsi;
+    let arg = r.rdx as i32;
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
+        return EBADF as i64;
+    }
+    match cmd {
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            if arg < 0 {
+                return EINVAL as i64;
+            }
+            let cloexec = cmd == F_DUPFD_CLOEXEC;
+            match unsafe { fdtable::dup_from(table, fd, arg as u32, cloexec) } {
+                Ok(n) => n as i64,
+                Err(e) => fd_err(e),
+            }
+        }
+        F_GETFD => match unsafe { fdtable::get_fd_flags(table, fd) } {
+            Ok(flags) => flags as i64,
+            Err(e) => fd_err(e),
+        },
+        F_SETFD => match unsafe { fdtable::set_fd_flags(table, fd, r.rdx as u32) } {
+            Ok(()) => 0,
+            Err(e) => fd_err(e),
+        },
+        F_GETFL => match unsafe { fdtable::get_status(table, fd) } {
+            Ok(flags) => flags as i64,
+            Err(e) => fd_err(e),
+        },
+        F_SETFL => match unsafe { fdtable::set_status(table, fd, r.rdx as u32) } {
+            Ok(()) => 0,
+            Err(e) => fd_err(e),
+        },
+        _ => EINVAL as i64,
+    }
+}
+
+fn sys_dup(r: &LinuxRegs) -> i64 {
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
+        return EBADF as i64;
+    }
+    match unsafe {
+        fdtable::dup_from(table, r.rdi as i32, fdtable::FD_MIN_ALLOC, false)
+    } {
+        Ok(fd) => fd as i64,
+        Err(e) => fd_err(e),
+    }
+}
+
+fn sys_dup2(r: &LinuxRegs) -> i64 {
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
+        return EBADF as i64;
+    }
+    match unsafe { fdtable::dup_to(table, r.rdi as i32, r.rsi as i32, false, false) } {
+        Ok(fd) => fd as i64,
+        Err(e) => fd_err(e),
+    }
+}
+
+fn sys_dup3(r: &LinuxRegs) -> i64 {
+    if r.rdx != 0 && r.rdx != O_CLOEXEC {
+        return EINVAL as i64;
+    }
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
+        return EBADF as i64;
+    }
+    match unsafe {
+        fdtable::dup_to(
+            table,
+            r.rdi as i32,
+            r.rsi as i32,
+            r.rdx & O_CLOEXEC != 0,
+            true,
+        )
+    } {
+        Ok(fd) => fd as i64,
+        Err(e) => fd_err(e),
+    }
+}
+
+fn sys_close_range(r: &LinuxRegs) -> i64 {
+    const CLOSE_RANGE_UNSHARE: u32 = 2;
+    const CLOSE_RANGE_CLOEXEC: u32 = 4;
+    let flags = r.rdx as u32;
+    if flags & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
+        return EINVAL as i64;
+    }
+    // UNSHARE would copy the table; the kernel has no fork yet, so there is no
+    // private copy to make.  Linux callers that pass it expect the same result
+    // as close_range without the flag on a single-threaded process.
+    let first = r.rdi as u32;
+    let last = r.rsi as u32;
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
         return 0;
     }
-    if fd >= 8 {
-        return EBADF as i64;
+    match unsafe {
+        fdtable::close_range(
+            table,
+            first,
+            last,
+            flags & CLOSE_RANGE_CLOEXEC != 0,
+        )
+    } {
+        Ok(_) => 0,
+        Err(e) => fd_err(e),
     }
-    let t = unsafe { &mut *group_task() };
-    if !t.fds[fd as usize].used {
-        return EBADF as i64;
+}
+
+fn sys_close(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let table = unsafe { fd_table_peek() };
+    if table.is_null() {
+        return if (0..=2).contains(&fd) { 0 } else { EBADF as i64 };
     }
-    t.fds[fd as usize] = crate::sched::Fd::new();
-    0
+    match unsafe { fdtable::close(table, fd) } {
+        Ok(()) => 0,
+        Err(e) => fd_err(e),
+    }
 }
 
 /// Initialise only the first `len` bytes of a stack scratch array and return
@@ -1411,28 +1663,24 @@ fn stack_buf(raw: &mut [core::mem::MaybeUninit<u8>], len: usize) -> &mut [u8] {
     unsafe { &mut *(init as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) }
 }
 
-fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
-    let fd = r.rdi as i32;
-    if fd < 3 || fd >= 8 {
-        return EBADF as i64;
-    }
-    let len = r.rdx as usize;
+unsafe fn read_file_open(
+    open: *mut fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+    explicit_offset: Option<u64>,
+) -> i64 {
     if len == 0 {
         return 0;
     }
-    let t = unsafe { &mut *group_task() };
-    if !t.fds[fd as usize].used || t.fds[fd as usize].kind != crate::pipe::FD_FILE {
-        return EBADF as i64;
-    }
-    let node = t.fds[fd as usize].node;
-    let off = explicit_offset.unwrap_or(t.fds[fd as usize].offset as u64);
+    let node = (*open).node;
+    let off = explicit_offset.unwrap_or((*open).offset);
     if off > u32::MAX as u64 {
         return EINVAL as i64;
     }
-    let pml4 = t.pml4;
-    // Read/write in 4 KiB chunks through a stack buffer.  The old path
-    // allocated an `alloc::vec![0u8; len.min(65536)]` for every read (including
-    // one-byte stdio reads); the heap is now only touched by the VFS itself.
+    // Read in 4 KiB chunks through a stack buffer.  The old path allocated an
+    // `alloc::vec![0u8; len.min(65536)]` for every read (including one-byte
+    // stdio reads); the heap is now only touched by the VFS itself.
     let want = len.min(65536);
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
     let mut total = 0usize;
@@ -1445,17 +1693,17 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
             break;
         }
         let buf = stack_buf(&mut raw, chunk);
-        let n = match unsafe { crate::vfs::read_at(node, cur as u32, buf) } {
+        let n = match crate::vfs::read_at(node, cur as u32, buf) {
             Ok(n) => n,
             Err(_) => return EIO as i64,
         };
         if n == 0 {
             break;
         }
-        let Some(dst) = r.rsi.checked_add(total as u64) else {
+        let Some(dst) = ptr.checked_add(total as u64) else {
             return EFAULT as i64;
         };
-        if unsafe { write_user(pml4, dst, &buf[..n]) }.is_err() {
+        if write_user(pml4, dst, &buf[..n]).is_err() {
             return EFAULT as i64;
         }
         total += n;
@@ -1464,9 +1712,25 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
         }
     }
     if explicit_offset.is_none() {
-        t.fds[fd as usize].offset = off as u32 + total as u32;
+        (*open).offset = off + total as u64;
     }
     total as i64
+}
+
+fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
+    let fd = r.rdi as i32;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    if unsafe { (*open).kind } != crate::pipe::FD_FILE {
+        unsafe { fdtable::open_put(open) };
+        return EBADF as i64;
+    }
+    let ret = unsafe { read_file_open(open, pml4, r.rsi, r.rdx as usize, explicit_offset) };
+    unsafe { fdtable::open_put(open) };
+    ret
 }
 
 fn sys_stat_path(r: &LinuxRegs) -> i64 {
@@ -1510,18 +1774,30 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let mut st = [0u8; 144];
     let pml4 = unsafe { (*sched::current()).pml4 };
-    if fd >= 3 && fd < 8 {
-        let t = unsafe { &mut *group_task() };
-        if t.fds[fd as usize].used && t.fds[fd as usize].kind == crate::pipe::FD_FILE {
-            let node = t.fds[fd as usize].node;
-            let size = crate::vfs::size(node) as u64;
-            let mode = if crate::vfs::is_dir(node) { 0o040755 } else { 0o100644 };
-            fill_stat(&mut st, mode, size, node as u64);
-            if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
-                return EFAULT as i64;
+    let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
+    if !open.is_null() {
+        let (mode, size, ino) = unsafe {
+            if (*open).kind == crate::pipe::FD_FILE {
+                let node = (*open).node;
+                let mode = if crate::vfs::is_dir(node) { 0o040755 } else { 0o100644 };
+                (mode, crate::vfs::size(node) as u64, node as u64)
+            } else if (*open).kind == fdtable::FD_CONSOLE_IN
+                || (*open).kind == fdtable::FD_CONSOLE_OUT
+            {
+                (0o020666, 0, 0)
+            } else {
+                (0o010600, 0, 0)
             }
-            return 0;
+        };
+        unsafe { fdtable::open_put(open) };
+        fill_stat(&mut st, mode, size, ino);
+        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+            return EFAULT as i64;
         }
+        return 0;
+    }
+    if fd < 0 || fd > 2 {
+        return EBADF as i64;
     }
     fill_stat(&mut st, 0o020666, 0, 0);
     if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
@@ -1572,27 +1848,35 @@ fn sys_access(r: &LinuxRegs) -> i64 {
 
 fn sys_lseek(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
-    if fd < 3 || fd >= 8 {
+    let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
+    if open.is_null() {
         return EBADF as i64;
     }
-    let t = unsafe { &mut *group_task() };
-    if !t.fds[fd as usize].used || t.fds[fd as usize].kind != crate::pipe::FD_FILE {
-        return EBADF as i64;
+    if unsafe { (*open).kind } != crate::pipe::FD_FILE {
+        unsafe { fdtable::open_put(open) };
+        return ESPIPE as i64;
     }
-    let node = t.fds[fd as usize].node;
-    let cur = t.fds[fd as usize].offset as i64;
+    let node = unsafe { (*open).node };
+    let cur = unsafe { (*open).offset as i64 };
     let off = r.rsi as i64;
     let base = match r.rdx {
         0 => 0,
         1 => cur,
         2 => crate::vfs::size(node) as i64,
-        _ => return EINVAL as i64,
+        _ => {
+            unsafe { fdtable::open_put(open) };
+            return EINVAL as i64;
+        }
     };
     let next = base.saturating_add(off);
     if next < 0 || next > u32::MAX as i64 {
+        unsafe { fdtable::open_put(open) };
         return EINVAL as i64;
     }
-    t.fds[fd as usize].offset = next as u32;
+    unsafe {
+        (*open).offset = next as u64;
+        fdtable::open_put(open);
+    }
     next
 }
 
@@ -1644,12 +1928,11 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
         }
         let fd = i32::from_le_bytes([pfd[0], pfd[1], pfd[2], pfd[3]]);
         let events = u16::from_le_bytes([pfd[4], pfd[5]]);
-        let valid = if (0..=2).contains(&fd) {
-            true
-        } else if (3..8).contains(&fd) {
-            unsafe { (*group_task()).fds[fd as usize].used }
+        let table = unsafe { fd_table_peek() };
+        let valid = if table.is_null() {
+            (0..=2).contains(&fd)
         } else {
-            false
+            unsafe { fdtable::is_valid(table, fd) }
         };
         let revents = if !valid { POLLNVAL } else { events & POLLOUT };
         let bytes = revents.to_le_bytes();
@@ -1665,16 +1948,12 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
 
 fn sys_writev(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
-    if fd != 1 && fd != 2 {
-        return EBADF as i64;
-    }
     let cnt = r.rdx as usize;
     if cnt > 16 {
         return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut total = 0i64;
-    let mut buf = [0u8; 1024];
     for i in 0..cnt {
         let mut iv = [0u8; 16];
         if unsafe { copy_from_user(pml4, r.rsi + (i as u64) * 16, &mut iv) }.is_err() {
@@ -1687,14 +1966,17 @@ fn sys_writev(r: &LinuxRegs) -> i64 {
         }
         let mut done = 0u64;
         while done < len {
-            let n = ((len - done) as usize).min(buf.len());
-            if unsafe { copy_from_user(pml4, base + done, &mut buf[..n]) }.is_err() {
-                return EFAULT as i64;
+            let n = ((len - done) as usize).min(4096);
+            let w = unsafe { write_fd(fd, pml4, base + done, n) };
+            if w < 0 {
+                return if total > 0 { total } else { w };
             }
-            crate::console::write_bytes(&buf[..n]);
-            done += n as u64;
+            done += w as u64;
+            total += w;
+            if w == 0 {
+                break;
+            }
         }
-        total += len as i64;
     }
     total
 }
@@ -1781,18 +2063,124 @@ fn sys_getrandom(r: &LinuxRegs) -> i64 {
     len as i64
 }
 
+const ESRCH: i32 = -3;
+
+unsafe fn write_rlimit(pml4: u64, addr: u64, soft: u64, hard: u64) -> Result<(), i32> {
+    if addr == 0 {
+        return Ok(());
+    }
+    let mut lim = [0u8; 16];
+    lim[0..8].copy_from_slice(&soft.to_le_bytes());
+    lim[8..16].copy_from_slice(&hard.to_le_bytes());
+    write_user(pml4, addr, &lim)
+}
+
+unsafe fn read_rlimit(pml4: u64, addr: u64) -> Result<(u64, u64), i32> {
+    let mut lim = [0u8; 16];
+    copy_from_user(pml4, addr, &mut lim)?;
+    Ok((
+        u64::from_le_bytes(lim[0..8].try_into().unwrap()),
+        u64::from_le_bytes(lim[8..16].try_into().unwrap()),
+    ))
+}
+
+/// RLIMIT_STACK is fixed at 8 MiB.  RLIMIT_NOFILE reports the live fd table.
+unsafe fn get_limit(resource: u64, table: *mut fdtable::FdTable) -> Option<(u64, u64)> {
+    match resource {
+        3 => Some((8 * 1024 * 1024, 8 * 1024 * 1024)),
+        RLIMIT_NOFILE => {
+            if table.is_null() {
+                Some((fdtable::FD_SOFT_DEFAULT as u64, fdtable::FD_HARD_MAX as u64))
+            } else {
+                let (soft, hard, _, _) = fdtable::limits(table);
+                Some((soft as u64, hard as u64))
+            }
+        }
+        _ => None,
+    }
+}
+
+unsafe fn set_nofile_limit(
+    table: *mut fdtable::FdTable,
+    soft: u64,
+    hard: u64,
+) -> Result<(), i32> {
+    if soft > hard || hard == 0 || hard > fdtable::FD_HARD_MAX as u64 {
+        return Err(EINVAL);
+    }
+    fdtable::set_limits(table, soft as u32, hard as u32).map_err(|e| fd_err(e) as i32)
+}
+
 fn sys_prlimit64(r: &LinuxRegs) -> i64 {
-    // old_limit is in r10; report an 8 MiB stack for RLIMIT_STACK.
-    if r.rdi == 0 && r.rsi == 3 && r.r10 != 0 {
-        let mut lim = [0u8; 16];
-        lim[0..8].copy_from_slice(&8u64.to_le_bytes());
-        lim[8..16].copy_from_slice(&8u64.to_le_bytes());
-        let pml4 = unsafe { (*sched::current()).pml4 };
-        if unsafe { write_user(pml4, r.r10, &lim) }.is_err() {
-            return EFAULT as i64;
+    let pid = r.rdi as i32;
+    if pid < 0
+        || (pid != 0
+            && pid as u32 != sched::current_tgid()
+            && pid as u32 != sched::current_pid())
+    {
+        return ESRCH as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let table = unsafe { fd_table() };
+    if table.is_null() {
+        return ENOMEM as i64;
+    }
+    let old = match unsafe { get_limit(r.rsi, table) } {
+        Some(l) => l,
+        None => return EINVAL as i64,
+    };
+    if r.rdx != 0 {
+        if r.rsi == RLIMIT_NOFILE {
+            let (soft, hard) = match unsafe { read_rlimit(pml4, r.rdx) } {
+                Ok(v) => v,
+                Err(e) => return e as i64,
+            };
+            if let Err(e) = unsafe { set_nofile_limit(table, soft, hard) } {
+                return e as i64;
+            }
+        } else if r.rsi != 3 {
+            return EINVAL as i64;
         }
     }
+    if unsafe { write_rlimit(pml4, r.r10, old.0, old.1) }.is_err() {
+        return EFAULT as i64;
+    }
     0
+}
+
+fn sys_getrlimit(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let table = unsafe { fd_table() };
+    if table.is_null() {
+        return ENOMEM as i64;
+    }
+    let old = match unsafe { get_limit(r.rdi, table) } {
+        Some(l) => l,
+        None => return EINVAL as i64,
+    };
+    if unsafe { write_rlimit(pml4, r.rsi, old.0, old.1) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_setrlimit(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let table = unsafe { fd_table() };
+    if table.is_null() {
+        return ENOMEM as i64;
+    }
+    if r.rdi != RLIMIT_NOFILE {
+        return if r.rdi == 3 { 0 } else { EINVAL as i64 };
+    }
+    let (soft, hard) = match unsafe { read_rlimit(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    match unsafe { set_nofile_limit(table, soft, hard) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
 }
 
 fn sys_arch_prctl(r: &LinuxRegs) -> i64 {
@@ -1945,6 +2333,12 @@ fn sys_clone(r: &LinuxRegs) -> i64 {
         sched::set_fs_base(pid, child_fs);
         sched::set_clear_tid(pid, clear_tid);
         if let Some(child) = sched::task_mut(pid) {
+            // CLONE_FILES: both tasks hold a reference on the same descriptor
+            // table.  The table outlives whichever thread exits first.
+            if !sched::share_fd_table(cur, child) {
+                sched::kill(pid, ENOMEM);
+                return ENOMEM as i64;
+            }
             (*child).brk_start = (*group).brk_start;
             (*child).mmap_next = (*group).mmap_next;
             // A clone child inherits the caller's FPU state.
@@ -2273,6 +2667,13 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         17 => sys_pread64(regs),
         20 => sys_writev(regs),
         21 => sys_access(regs),
+        32 => sys_dup(regs),
+        33 => sys_dup2(regs),
+        72 => sys_fcntl(regs),
+        97 => sys_getrlimit(regs),
+        160 => sys_setrlimit(regs),
+        436 => sys_close_range(regs),
+        292 => sys_dup3(regs),
         24 => {
             sched::yield_now();
             0

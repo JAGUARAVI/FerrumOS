@@ -60,6 +60,15 @@ const EAGAIN: i64 = -6;
 const EINTR: i64 = -7;
 const ENOSYS: i64 = -8;
 
+fn fd_err(err: sched::fdtable::FdError) -> i64 {
+    use sched::fdtable::FdError;
+    match err {
+        FdError::BadF => EBADF,
+        FdError::MFile | FdError::NoMem => ENOMEM,
+        FdError::Inval => EINVAL,
+    }
+}
+
 #[repr(C)]
 pub struct FbInfo {
     pub addr: u64,
@@ -209,10 +218,11 @@ unsafe fn dispatch_raw(
             }
             SYS_UPTIME => crate::pit::uptime_ms() as i64,
             SYS_BRK => sys_brk(a),
-            // path in rdi, length in rsi (docs/SYSCALL_ABI.md); earlier
-            // revisions shifted these by one register, so native open(2)
-            // always returned EINVAL.
-            SYS_OPEN => sys_open(a, b as usize),
+            // path in rdi, length in rsi (docs/SYSCALL_ABI.md).  A few old
+            // native probes still issue the pre-fix order (0, path, length);
+            // accept that form too when rdi is the null sentinel, so both the
+            // current userlib and the legacy raw call reach the same VFS code.
+            SYS_OPEN => sys_open_compat(a, b, c),
             SYS_CLOSE => sys_close(a as i32),
             SYS_TICKS => crate::pit::tsc() as i64,
             SYS_GETPPID => (*sched::current()).parent as i64,
@@ -310,102 +320,172 @@ unsafe fn init_prefix<'a>(raw: &'a mut [MaybeUninit<u8>], len: usize) -> &'a mut
     &mut *(&mut raw[..len] as *mut [MaybeUninit<u8>] as *mut [u8])
 }
 
+unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 256];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+            return EFAULT;
+        }
+        console::write_bytes(&buf[..n]);
+        done += n;
+    }
+    done as i64
+}
+
+unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 256];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+            return EFAULT;
+        }
+        let mut off = 0;
+        while off < n {
+            if !crate::pipe::writable(id) {
+                sched::sleep_ms(1);
+                continue;
+            }
+            let w = crate::pipe::write(id, &buf[off..n]);
+            if w == 0 {
+                sched::sleep_ms(1);
+            }
+            off += w;
+        }
+        done += n;
+    }
+    done as i64
+}
+
+unsafe fn socket_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 2048];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+            return EFAULT;
+        }
+        let w = crate::net::socket_send(id, &buf[..n]);
+        if w == 0 {
+            if done == 0 {
+                return EAGAIN;
+            }
+            break;
+        }
+        done += w;
+        if w < n {
+            break;
+        }
+    }
+    done as i64
+}
+
 unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
     if len > 1024 * 1024 {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
-    if fd == 1 || fd == 2 {
-        let t = &*sched::current();
-        if t.fds[fd as usize].used && t.fds[fd as usize].kind == crate::pipe::FD_PIPE_WRITE {
-            let id = t.fds[fd as usize].pipe;
-            let mut buf = [0u8; 256];
-            let mut done = 0usize;
-            while done < len {
-                let n = (len - done).min(buf.len());
-                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
-                    return EFAULT;
-                }
-                let mut off = 0;
-                while off < n {
-                    if !crate::pipe::writable(id) {
-                        sched::sleep_ms(1);
-                        continue;
-                    }
-                    let w = crate::pipe::write(id, &buf[off..n]);
-                    if w == 0 {
-                        sched::sleep_ms(1);
-                    }
-                    off += w;
-                }
-                done += n;
-            }
-            return done as i64;
-        }
-        let mut buf = [0u8; 256];
-        let mut done = 0usize;
-        while done < len {
-            let n = (len - done).min(buf.len());
-            if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
-                return EFAULT;
-            }
-            console::write_bytes(&buf[..n]);
-            done += n;
-        }
-        return done as i64;
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if !open.is_null() {
+        let ret = match (*open).kind {
+            sched::fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
+            crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
+            crate::net::FD_SOCKET => socket_write((*open).pipe, pml4, ptr, len),
+            _ => EBADF,
+        };
+        sched::fdtable::open_put(open);
+        return ret;
     }
-    if fd >= 3 && fd < 8 {
-        let t = &*sched::current();
-        let f = t.fds[fd as usize];
-        if f.used && f.kind == crate::net::FD_SOCKET {
-            let mut buf = [0u8; 2048];
-            let mut done = 0usize;
-            while done < len {
-                let n = (len - done).min(buf.len());
-                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
-                    return EFAULT;
-                }
-                let w = crate::net::socket_send(f.pipe, &buf[..n]);
-                if w == 0 {
-                    if done == 0 {
-                        return EAGAIN;
-                    }
-                    break;
-                }
-                done += w;
-                if w < n {
-                    break;
-                }
-            }
-            return done as i64;
-        }
-        if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
-            let mut buf = [0u8; 256];
-            let mut done = 0usize;
-            while done < len {
-                let n = (len - done).min(buf.len());
-                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
-                    return EFAULT;
-                }
-                let mut off = 0;
-                while off < n {
-                    if !crate::pipe::writable(f.pipe) {
-                        sched::sleep_ms(1);
-                        continue;
-                    }
-                    let w = crate::pipe::write(f.pipe, &buf[off..n]);
-                    if w == 0 {
-                        sched::sleep_ms(1);
-                    }
-                    off += w;
-                }
-                done += n;
-            }
-            return done as i64;
-        }
-        return EBADF;
+    // No table yet means the implicit console still owns fd 1/2.  Once a table
+    // exists, a closed stdout must fail with EBADF instead of leaking output.
+    if table.is_null() && (fd == 1 || fd == 2) {
+        return console_write(pml4, ptr, len);
     }
     EBADF
+}
+
+unsafe fn console_read(pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 256];
+    let max = len.min(buf.len());
+    let mut n = 0usize;
+    while n < max {
+        let ch = sched::wait_input();
+        if ch == 0x03 {
+            return EINTR;
+        }
+        if ch == 0x0c {
+            continue;
+        }
+        buf[n] = ch;
+        n += 1;
+        if ch == b'\n' || ch == b'\r' {
+            break;
+        }
+    }
+    if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 512];
+    let want = len.min(buf.len());
+    loop {
+        match crate::pipe::read(id, &mut buf[..want]) {
+            Some(0) => return 0,
+            Some(n) => {
+                if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                return n as i64;
+            }
+            None => sched::sleep_ms(2),
+        }
+    }
+}
+
+unsafe fn socket_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 4096];
+    let want = len.min(buf.len());
+    let n = crate::net::socket_recv(id, &mut buf[..want], 60_000);
+    if n == -2 {
+        return EAGAIN;
+    }
+    if n < 0 {
+        return EBADF;
+    }
+    if user::copy_to_user(pml4, ptr, &buf[..n as usize]).is_err() {
+        return EFAULT;
+    }
+    n
+}
+
+unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
+    let want = len.min(raw.len());
+    let buf = init_prefix(&mut raw, want);
+    let node = (*open).node;
+    let off = (*open).offset;
+    if off > u32::MAX as u64 {
+        return EINVAL;
+    }
+    match vfs::read_at(node, off as u32, buf) {
+        Ok(n) => {
+            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                return EFAULT;
+            }
+            (*open).offset = off + n as u64;
+            n as i64
+        }
+        Err(_) => EINVAL,
+    }
 }
 
 unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
@@ -416,84 +496,36 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
-    if fd == 0 {
-        let mut buf = [0u8; 256];
-        let max = len.min(buf.len());
-        let mut n = 0usize;
-        while n < max {
-            let ch = sched::wait_input();
-            if ch == 0x03 {
-                return EINTR;
-            }
-            if ch == 0x0c {
-                continue;
-            }
-            buf[n] = ch;
-            n += 1;
-            if ch == b'\n' || ch == b'\r' {
-                break;
-            }
-        }
-        if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-            return EFAULT;
-        }
-        return n as i64;
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if !open.is_null() {
+        let ret = match (*open).kind {
+            sched::fdtable::FD_CONSOLE_IN => console_read(pml4, ptr, len),
+            crate::pipe::FD_PIPE_READ => pipe_read((*open).pipe, pml4, ptr, len),
+            crate::net::FD_SOCKET => socket_read((*open).pipe, pml4, ptr, len),
+            crate::pipe::FD_FILE => file_read(open, pml4, ptr, len),
+            _ => EBADF,
+        };
+        sched::fdtable::open_put(open);
+        return ret;
     }
-    if fd < 3 || fd >= 8 {
-        return EBADF;
+    if table.is_null() && fd == 0 {
+        return console_read(pml4, ptr, len);
     }
-    let t = &mut *sched::current();
-    let f = t.fds[fd as usize];
-    if !f.used {
-        return EBADF;
-    }
-    if f.kind == crate::net::FD_SOCKET {
-        let mut buf = [0u8; 4096];
-        let want = len.min(buf.len());
-        let n = crate::net::socket_recv(f.pipe, &mut buf[..want], 60_000);
-        if n == -2 {
-            return EAGAIN;
-        }
-        if n < 0 {
-            return EBADF;
-        }
-        if user::copy_to_user(pml4, ptr, &buf[..n as usize]).is_err() {
-            return EFAULT;
-        }
-        return n;
-    }
-    if f.kind == crate::pipe::FD_PIPE_READ {
-        let mut buf = [0u8; 512];
-        let want = len.min(buf.len());
-        loop {
-            match crate::pipe::read(f.pipe, &mut buf[..want]) {
-                Some(0) => return 0,
-                Some(n) => {
-                    if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-                        return EFAULT;
-                    }
-                    return n as i64;
-                }
-                None => sched::sleep_ms(2),
-            }
-        }
-    }
-    if f.kind != crate::pipe::FD_FILE {
-        return EBADF;
-    }
-    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
-    match vfs::read_at(f.node, f.offset, buf) {
-        Ok(n) => {
-            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-                return EFAULT;
-            }
-            let t = &mut *sched::current();
-            t.fds[fd as usize].offset += n as u32;
-            n as i64
-        }
-        Err(_) => EINVAL,
+    EBADF
+}
+
+/// Native `open` argument compatibility.
+///
+/// The documented order is `(path_ptr, path_len)` in rdi/rsi.  The pre-fix
+/// dispatch consumed rsi/rdx, and a couple of in-tree stress probes still use
+/// `(0, path_ptr, path_len)`.  A null rdi is never a valid user path, so it is
+/// an unambiguous sentinel for the legacy order.
+unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, legacy_len: u64) -> i64 {
+    if path_ptr == 0 && path_len >= user::USER_BASE {
+        sys_open(path_len, legacy_len as usize)
+    } else {
+        sys_open(path_ptr, path_len as usize)
     }
 }
 
@@ -514,40 +546,33 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
     if vfs::is_dir(idx) {
         return EINVAL;
     }
-    let t = &mut *sched::current();
-    for i in 3..8 {
-        if !t.fds[i].used {
-            t.fds[i].kind = crate::pipe::FD_FILE;
-            t.fds[i].node = idx;
-            t.fds[i].offset = 0;
-            t.fds[i].used = true;
-            crate::vfs::open_ref(idx);
-            return i as i64;
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        return ENOMEM;
+    }
+    let open = sched::fdtable::open_new(crate::pipe::FD_FILE, 0, idx, 0);
+    if open.is_null() {
+        return ENOMEM;
+    }
+    match sched::fdtable::alloc(table, open, 0, sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => {
+            sched::fdtable::open_put(open);
+            fd_err(e)
         }
     }
-    ENOMEM
 }
 
 unsafe fn sys_close(fd: i32) -> i64 {
-    if fd < 0 || fd >= 8 {
-        return EBADF;
+    let table = sched::peek_fdtable(sched::current());
+    if table.is_null() {
+        // No table has been created, so only the implicit stdio fds exist.
+        return if (0..=2).contains(&fd) { 0 } else { EBADF };
     }
-    let t = &mut *sched::current();
-    if !t.fds[fd as usize].used {
-        return if fd < 3 { 0 } else { EBADF };
+    match sched::fdtable::close(table, fd) {
+        Ok(()) => 0,
+        Err(e) => fd_err(e),
     }
-    let f = t.fds[fd as usize];
-    match f.kind {
-        crate::pipe::FD_PIPE_READ => crate::pipe::close_read(f.pipe),
-        crate::pipe::FD_PIPE_WRITE => crate::pipe::close_write(f.pipe),
-        crate::net::FD_SOCKET => crate::net::socket_close(f.pipe),
-        _ => {}
-    }
-    if f.kind == crate::pipe::FD_FILE && f.used {
-        crate::vfs::release_ref(f.node);
-    }
-    t.fds[fd as usize] = crate::sched::Fd::new();
-    0
 }
 
 unsafe fn sys_brk(addr: u64) -> i64 {
@@ -615,17 +640,35 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
         Ok(p) => p,
         Err(e) => return e as i64,
     };
-    if stdout_fd >= 0 && stdout_fd < 8 {
-        let parent_task = &*sched::current();
-        let f = parent_task.fds[stdout_fd as usize];
-        if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
-            if let Some(child) = sched::task_mut(pid) {
-                for fd in 1..3 {
-                    (*child).fds[fd].kind = crate::pipe::FD_PIPE_WRITE;
-                    (*child).fds[fd].pipe = f.pipe;
-                    (*child).fds[fd].used = true;
-                    crate::pipe::open_write(f.pipe);
+    unsafe {
+        let parent_task = sched::current();
+        if let Some(child) = sched::task_mut(pid) {
+            // POSIX-style inheritance: non-CLOEXEC descriptors are copied into
+            // a fresh table, then the explicit stdout redirection (a FerrumOS
+            // native extension) overrides fd 1 and 2.
+            sched::inherit_fd_table(parent_task, child);
+        }
+        if stdout_fd >= 0 {
+            let parent_table = sched::peek_fdtable(parent_task);
+            let open = sched::fdtable::acquire(parent_table, stdout_fd);
+            if !open.is_null() && (*open).kind == crate::pipe::FD_PIPE_WRITE {
+                if let Some(child) = sched::task_mut(pid) {
+                    let child_table = sched::task_fdtable(child);
+                    if child_table.is_null() {
+                        sched::fdtable::open_put(open);
+                    } else if sched::fdtable::install(child_table, 1, open, 0).is_err() {
+                        sched::fdtable::open_put(open);
+                    } else {
+                        sched::fdtable::open_ref(open);
+                        if sched::fdtable::install(child_table, 2, open, 0).is_err() {
+                            sched::fdtable::open_put(open);
+                        }
+                    }
+                } else {
+                    sched::fdtable::open_put(open);
                 }
+            } else if !open.is_null() {
+                sched::fdtable::open_put(open);
             }
         }
     }
@@ -830,35 +873,47 @@ unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
 }
 
 unsafe fn sys_pipe(fds_ptr: u64) -> i64 {
-    let Some(id) = crate::pipe::create() else { return ENOMEM };
-    let t = &mut *sched::current();
-    let mut rf = None;
-    let mut wf = None;
-    for i in 3..8 {
-        if !t.fds[i].used {
-            if rf.is_none() {
-                rf = Some(i);
-            } else if wf.is_none() {
-                wf = Some(i);
-                break;
-            }
-        }
-    }
-    let (Some(rf), Some(wf)) = (rf, wf) else {
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
         return ENOMEM;
-    };
-    t.fds[rf].kind = crate::pipe::FD_PIPE_READ;
-    t.fds[rf].pipe = id;
-    t.fds[rf].used = true;
-    t.fds[wf].kind = crate::pipe::FD_PIPE_WRITE;
-    t.fds[wf].pipe = id;
-    t.fds[wf].used = true;
+    }
+    let Some(id) = crate::pipe::create() else { return ENOMEM };
+    let ropen = sched::fdtable::open_new(crate::pipe::FD_PIPE_READ, id, 0, 0);
+    if ropen.is_null() {
+        crate::pipe::close_read(id);
+        crate::pipe::close_write(id);
+        return ENOMEM;
+    }
     crate::pipe::open_read(id);
+    let wopen = sched::fdtable::open_new(crate::pipe::FD_PIPE_WRITE, id, 0, 0);
+    if wopen.is_null() {
+        sched::fdtable::open_put(ropen);
+        crate::pipe::close_write(id);
+        return ENOMEM;
+    }
     crate::pipe::open_write(id);
-    let fds = [rf as i32, wf as i32];
-    let pml4 = t.pml4;
+    let rf = match sched::fdtable::alloc(table, ropen, 0, sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd,
+        Err(e) => {
+            sched::fdtable::open_put(ropen);
+            sched::fdtable::open_put(wopen);
+            return fd_err(e);
+        }
+    };
+    let wf = match sched::fdtable::alloc(table, wopen, 0, sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd,
+        Err(e) => {
+            sched::fdtable::open_put(wopen);
+            let _ = sched::fdtable::close(table, rf);
+            return fd_err(e);
+        }
+    };
+    let fds = [rf, wf];
+    let pml4 = (*sched::current()).pml4;
     let bytes = core::slice::from_raw_parts(fds.as_ptr() as *const u8, 8);
     if user::copy_to_user(pml4, fds_ptr, bytes).is_err() {
+        let _ = sched::fdtable::close(table, rf);
+        let _ = sched::fdtable::close(table, wf);
         return EFAULT;
     }
     0
@@ -1093,18 +1148,19 @@ unsafe fn sys_mounts(ptr: u64, max: usize) -> i64 {
 // Networking syscalls (33..38)
 // ---------------------------------------------------------------------------
 
-/// Socket table index for an fd whose kind is `FD_SOCKET`.
-fn fd_socket_id(fd: i32) -> Option<u8> {
-    if fd < 3 || fd >= 8 {
-        return None;
+/// Hold a temporary reference on a socket description.  The caller must
+/// release it with `sched::fdtable::open_put` after the operation.
+fn fd_socket_open(fd: i32) -> *mut sched::fdtable::OpenFile {
+    let table = unsafe { sched::peek_fdtable(sched::current()) };
+    let open = unsafe { sched::fdtable::acquire(table, fd) };
+    if open.is_null() {
+        return open;
     }
-    let t = unsafe { &*sched::current() };
-    let f = &t.fds[fd as usize];
-    if f.used && f.kind == crate::net::FD_SOCKET {
-        Some(f.pipe)
-    } else {
-        None
+    if unsafe { (*open).kind } != crate::net::FD_SOCKET {
+        unsafe { sched::fdtable::open_put(open) };
+        return core::ptr::null_mut();
     }
+    open
 }
 
 unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
@@ -1125,24 +1181,26 @@ unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
     let Some(sid) = crate::net::socket_open(kind) else {
         return if crate::net::ready() { ENOMEM } else { EAGAIN };
     };
-    let t = &mut *sched::current();
-    for i in 3..8 {
-        if !t.fds[i].used {
-            t.fds[i] = crate::sched::Fd::new();
-            t.fds[i].kind = crate::net::FD_SOCKET;
-            t.fds[i].pipe = sid;
-            t.fds[i].used = true;
-            return i as i64;
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        crate::net::socket_close(sid);
+        return ENOMEM;
+    }
+    let open = sched::fdtable::open_new(crate::net::FD_SOCKET, sid, 0, 0);
+    if open.is_null() {
+        crate::net::socket_close(sid);
+        return ENOMEM;
+    }
+    match sched::fdtable::alloc(table, open, 0, sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => {
+            sched::fdtable::open_put(open); // closes the socket
+            fd_err(e)
         }
     }
-    crate::net::socket_close(sid);
-    ENOMEM
 }
 
-unsafe fn sys_connect(fd: i32, ptr: u64, len: usize) -> i64 {
-    let Some(sid) = fd_socket_id(fd) else {
-        return EBADF;
-    };
+unsafe fn do_connect(sid: u8, ptr: u64, len: usize) -> i64 {
     if len < 16 {
         return EINVAL;
     }
@@ -1167,11 +1225,17 @@ unsafe fn sys_connect(fd: i32, ptr: u64, len: usize) -> i64 {
     }
 }
 
-unsafe fn sys_send(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
-    let _ = flags;
-    let Some(sid) = fd_socket_id(fd) else {
+unsafe fn sys_connect(fd: i32, ptr: u64, len: usize) -> i64 {
+    let open = fd_socket_open(fd);
+    if open.is_null() {
         return EBADF;
-    };
+    }
+    let ret = do_connect((*open).pipe, ptr, len);
+    sched::fdtable::open_put(open);
+    ret
+}
+
+unsafe fn do_send(sid: u8, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -1201,11 +1265,18 @@ unsafe fn sys_send(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
     done as i64
 }
 
-unsafe fn sys_recv(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
+unsafe fn sys_send(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
     let _ = flags;
-    let Some(sid) = fd_socket_id(fd) else {
+    let open = fd_socket_open(fd);
+    if open.is_null() {
         return EBADF;
-    };
+    }
+    let ret = do_send((*open).pipe, ptr, len);
+    sched::fdtable::open_put(open);
+    ret
+}
+
+unsafe fn do_recv(sid: u8, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -1223,6 +1294,17 @@ unsafe fn sys_recv(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
         return EFAULT;
     }
     n
+}
+
+unsafe fn sys_recv(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
+    let _ = flags;
+    let open = fd_socket_open(fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let ret = do_recv((*open).pipe, ptr, len);
+    sched::fdtable::open_put(open);
+    ret
 }
 
 unsafe fn sys_resolve(host_ptr: u64, len: usize, out_ptr: u64) -> i64 {
