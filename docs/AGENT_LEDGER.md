@@ -40,6 +40,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A29 | Merge A14 VFS/FAT32 | merged | A14 stack cherry-picked onto 16 MiB main; 12/12 BIOS/UEFI, FS/mount/AHCI/NVMe, Linux, threads, browser, nativeJS/DOM all PASS | No remaining merge blocker |
 | A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
 | A31 | Security review remediation | running | — | K-01/K-02 local fixes under test; remaining review findings |
+| A32 | Kernel FFS2 read-only mount | running | — | Integrate ffs2_core with A14 block/mount; real ATA/AHCI/NVMe image; no write claim |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
 
 ## Cross-cutting findings from reports

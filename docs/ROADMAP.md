@@ -81,9 +81,10 @@ no VM, no reimplementation, no compatibility claim before that.
 **Kernel mount/real-device integration is no longer blocked:** A14 now has a
 mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
 
-1. **FFS2 kernel read-only mount**: use A16 `ffs2_core`, superblock/root
-   validation, extent/inode/directory decode, mount at `/disk2`, malformed
-   image rejection. Host mkfs images first.
+1. **FFS2 kernel read-only mount (A32, running)**: use `ffs2_core`,
+   superblock/root validation, extent/inode/directory decode, mount at
+   `/mnt/ffs2`, malformed image rejection, real ATA/AHCI/NVMe scratch image.
+   Host mkfs/write images first; no kernel write claim.
 2. **FFS2 write/COW/crash** (A27) is **merged host-only**: allocation,
    metadata reserve, packed checksums, refcounts, COW B-tree commits,
    superblock ring, deterministic `CrashBlockDevice`, old-block release,
