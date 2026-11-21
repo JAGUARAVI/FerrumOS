@@ -31,7 +31,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A20 | Compressed initrd | merged | initrd 1.38 MiB→277 KiB; kernel 2.13→0.97 MiB; 12/12, browser/GUI | Raw initrd 16 MiB cap; harnesses reading v1 must decompress |
 | A21 | fork/exec/signals/epoll | **rebase running** | Isolated: fork clone, execve (static/PIE/ld.so/#!), wait4/pgroups, pipe2/dup/sendfile, signals, epoll/eventfd/timerfd; real PIE dash pipelines+external PASS; BIOS/UEFI 12/12 | Rebasing from 1 MiB/fd16 onto 16 MiB/A14/A30 dynamic fd table; no COW, job control/termios, rusage; epoll level-triggered |
 | A22 | Unix sockets/memfd/PTY | **isolated** | 129 IPC checks; SCM_RIGHTS; shared memfd; PTY/termios; poll readiness; 12/12 + Linux/threads | No fork/exec/signals/epoll/eventfd; 16 fds; no filesystem socket inode; fd offsets not shared |
-| A23 | Firefox headless | running | — | — |
+| A23 | Firefox headless | running on latest tree | Refreshed to 16 MiB/A14/A30/A32 at /tmp/ferrum-a23-latest; existing 709 MiB bundle+stage symlinked; harness adapted next | A21 fork/exec/signals/epoll still unmerged; no Firefox run claim |
 | A24 | Process/file API v2 design | merged (design) | 2,500 lines: dynamic fdtable, spawn_ex, io_uring-like rings, page cache, Linux mapping | Found current fd bugs; implementation A25 |
 | A25 | Dynamic fd table | **isolated** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; Linux 7/7 | No fork/exec/SCM_RIGHTS; A22/A21 must integrate |
 | A26 | Kernel relocation >16 MiB | merged | kernel @0x1000000, 64 MiB bound; BIOS/UEFI 12/12, Linux/threads/browser/FS/nativeJS/DOM PASS | OVMF staging path exercised; direct claim path not observed; stale docs outside scope |
