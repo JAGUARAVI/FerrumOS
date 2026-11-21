@@ -25,6 +25,10 @@ const MSR_FS_BASE: u32 = 0xC000_0100;
 /// freshly allocated TID can never collide with a task slot reused as a pid.
 static NEXT_TID: AtomicU32 = AtomicU32::new(1024);
 
+/// Monotonic generation for Linux thread groups.  Assigned when a task slot
+/// is initialised as a new group; clone siblings inherit the leader's value.
+static NEXT_GROUP_GEN: AtomicU32 = AtomicU32::new(1);
+
 /// Set when a CLONE_THREAD sibling becomes a zombie; drained by `schedule`.
 static DEAD_THREADS: AtomicBool = AtomicBool::new(false);
 pub const PRIO_LEVELS: usize = 32;
@@ -97,6 +101,10 @@ pub struct Task {
     pub thread: u8,
     /// 1 while this task holds a reference on its Linux address space.
     pub mm_held: u8,
+    /// Generation of the Linux thread group.  A task slot can be reused after
+    /// a leader is reaped; comparing this value prevents a stale sibling from
+    /// addressing the replacement group.
+    pub group_gen: u32,
     pub name: [u8; 32],
     pub next: *mut Task,
     /// Shared, refcounted descriptor table; null until the first fd operation.
@@ -140,6 +148,7 @@ impl Task {
             clear_tid: 0,
             thread: 0,
             mm_held: 0,
+            group_gen: 0,
             name: [0; 32],
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
@@ -261,8 +270,19 @@ pub unsafe fn inherit_fd_table(src: *mut Task, dst: *mut Task) -> bool {
 }
 
 /// Block until a child exits, then return its exit code. Does not reap.
-pub fn wait_pid(pid: u32) -> i64 {
+/// `parent` is the caller's pid: only the process that created the child may
+/// wait for it.  Threads are not waitable (their group leader is).
+pub fn wait_pid(pid: u32, parent: u32) -> i64 {
     loop {
+        unsafe {
+            if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
+                return -3;
+            }
+            let t = &TASKS[pid as usize];
+            if t.parent != parent || t.thread != 0 {
+                return -3;
+            }
+        }
         match state_of(pid) {
             None => return -3,
             Some(TASK_ZOMBIE) => {
@@ -599,6 +619,7 @@ unsafe fn init_task(
     (*t).clear_tid = 0;
     (*t).thread = 0;
     (*t).mm_held = 0;
+    (*t).group_gen = NEXT_GROUP_GEN.fetch_add(1, Ordering::Relaxed);
     (*t).parent = parent;
     (*t).kill = 0;
     (*t).used = 1;
@@ -640,6 +661,25 @@ pub unsafe fn set_linux_ids(pid: u32, tgid: u32, tid: u32) {
         (*t).tgid = tgid;
         (*t).tid = tid;
     }
+}
+
+/// Copy the leader's thread-group generation to a CLONE_THREAD sibling.
+pub unsafe fn set_group_gen(pid: u32, gen: u32) {
+    if let Some(t) = task_mut(pid) {
+        (*t).group_gen = gen;
+    }
+}
+
+/// True while any CLONE_THREAD sibling of `tgid` still occupies a slot.  A
+/// leader slot is kept until these are gone so `tgid` cannot be reused while
+/// a stale sibling still refers to it.
+unsafe fn group_has_threads(tgid: u32) -> bool {
+    for t in TASKS.iter() {
+        if t.used != 0 && t.thread != 0 && t.tgid == tgid {
+            return true;
+        }
+    }
+    false
 }
 
 pub unsafe fn set_fs_base(pid: u32, base: u64) {
@@ -852,14 +892,17 @@ pub unsafe fn task_exit(code: i32) -> ! {
 
 /// Terminate every other thread in a Linux thread group (exit_group).
 /// The victims are not waitable, so `schedule` reaps their slots later.
-pub unsafe fn kill_group(tgid: u32, code: i32) -> usize {
+pub unsafe fn kill_group(tgid: u32, gen: u32, code: i32) -> usize {
     let mut n = 0;
     for i in 0..MAX_TASKS {
         let t = &mut TASKS[i] as *mut Task;
         if (*t).used == 0 || t == CURRENT || (*t).state == TASK_ZOMBIE {
             continue;
         }
-        if (*t).tgid != tgid || (*t).abi != crate::linux::ABI_LINUX {
+        if (*t).tgid != tgid
+            || (*t).group_gen != gen
+            || (*t).abi != crate::linux::ABI_LINUX
+        {
             continue;
         }
         remove_from_queues(t);
@@ -891,7 +934,20 @@ unsafe fn reap_dead_threads() {
             pending = true;
             continue;
         }
+        let tgid = (*t).tgid;
         reap(i as u32);
+        // Once the last sibling is gone the held-back leader can be released.
+        if (tgid as usize) < MAX_TASKS {
+            let l = &mut TASKS[tgid as usize] as *mut Task;
+            if (*l).used != 0
+                && (*l).state == TASK_ZOMBIE
+                && (*l).thread == 0
+                && l != CURRENT
+                && !group_has_threads(tgid)
+            {
+                finalize_reap(tgid);
+            }
+        }
     }
     if pending {
         DEAD_THREADS.store(true, Ordering::Relaxed);
@@ -936,6 +992,26 @@ pub fn reap(pid: u32) -> bool {
         if pid as usize >= MAX_TASKS {
             return false;
         }
+        let t = &mut TASKS[pid as usize] as *mut Task;
+        if (*t).used == 0 || (*t).state != TASK_ZOMBIE || t == CURRENT {
+            return false;
+        }
+        // A Linux group leader is not released while a CLONE_THREAD sibling
+        // still occupies a slot: that would let tgid (a slot index) be reused
+        // under a live sibling.  `reap_dead_threads` finalises it later.
+        if (*t).abi == crate::linux::ABI_LINUX
+            && (*t).thread == 0
+            && (*t).tgid == (*t).id
+            && group_has_threads((*t).tgid)
+        {
+            return false;
+        }
+        finalize_reap(pid)
+    }
+}
+
+unsafe fn finalize_reap(pid: u32) -> bool {
+    {
         let t = &mut TASKS[pid as usize] as *mut Task;
         if (*t).used == 0 || (*t).state != TASK_ZOMBIE || t == CURRENT {
             return false;

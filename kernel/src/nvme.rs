@@ -280,6 +280,7 @@ struct Nvme {
     mmio: *mut u8,
     mapped: bool,
     bar: u64,
+    bar_size: u64,
     dstrd: u32,
     timeout_ms: u32,
     cfs: bool,
@@ -315,6 +316,7 @@ impl Nvme {
             mmio: core::ptr::null_mut(),
             mapped: false,
             bar: 0,
+            bar_size: 0,
             dstrd: 0,
             timeout_ms: 5000,
             cfs: false,
@@ -410,14 +412,27 @@ impl Nvme {
             return Err(NvmeError::NoBar);
         }
         self.bar = bar;
-        if bar.saturating_add(bar_size) > vmm::PHYS_MAX {
+        let Some(bar_end) = bar.checked_add(bar_size) else {
+            return Err(NvmeError::NoBar);
+        };
+        if bar_end > (1u64 << 52) {
+            return Err(NvmeError::NoBar);
+        }
+        self.bar_size = bar_size;
+        if bar_end > vmm::PHYS_MAX {
             let pages = (bar_size + PAGE - 1) / PAGE;
             let mut page = 0;
             while page < pages {
+                let Some(pa) = (bar & !0xFFF).checked_add(page * PAGE) else {
+                    return Err(NvmeError::MapFailed);
+                };
+                if pa >= (1u64 << 52) {
+                    return Err(NvmeError::MapFailed);
+                }
                 if !vmm::map_page(
                     vmm::kernel_pml4_phys(),
                     DEVICE_WINDOW + page * PAGE,
-                    (bar & !0xFFF) + page * PAGE,
+                    pa,
                     vmm::PRESENT | vmm::WRITE | vmm::PCD | vmm::NX,
                     || pmm::alloc_zeroed_page(),
                 ) {
@@ -439,6 +454,17 @@ impl Nvme {
         let cqr = (cap >> 16) & 0x1;
         let to = ((cap >> 24) & 0xFF) as u32;
         self.dstrd = ((cap >> 32) & 0xF) as u32;
+        // The doorbell window is device-configured (CAP.DSTRD) and can be
+        // larger than the mapped BAR.  Reject a configuration whose queue
+        // doorbells would fall outside the mapping.
+        let stride = 4u64 << self.dstrd;
+        if self.dstrd > 4
+            || (DOORBELL_BASE as u64)
+                .checked_add(5 * stride + 4)
+                .map_or(true, |end| end > bar_size)
+        {
+            return Err(NvmeError::NoBar);
+        }
         // CAP.CQR only says whether the controller requires physically
         // contiguous queues; this driver always sets PC=1, so both values are
         // usable. Keep the bit decoded for diagnostics.

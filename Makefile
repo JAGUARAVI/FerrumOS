@@ -68,7 +68,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-nativejs test-dom gui screenshot verify clean distclean help
+        test-nativejs test-dom test-security gui screenshot verify clean distclean help
 
 # ---- primary targets -----------------------------------------------------
 
@@ -204,18 +204,18 @@ esp: $(ESP_IMG)
 $(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
 	@echo "[7/7] BIOS disk image"
 	@set -eu; python3 tools/mkdisk.py \
-	    --stage1 $(STAGE1) --stage2 $(STAGE2) --kernel $(KERNEL_BIN) \
-	    --efi $(ESP_IMG) --fs $(FS_IMG) --out $@ --size-mb $(DISK_MB)
+	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
+	    --efi "$(ESP_IMG)" --fs "$(FS_IMG)" --out "$@" --size-mb "$(DISK_MB)"
 	@set -eu; python3 tests/net/fix_layout.py \
-	    --image $@ --kernel $(KERNEL_BIN) --esp $(ESP_IMG) --size-mb $(DISK_MB)
+	    --image "$@" --kernel "$(KERNEL_BIN)" --esp "$(ESP_IMG)" --size-mb "$(DISK_MB)"
 
 $(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
 	@echo "[7/7] UEFI disk image"
 	@set -eu; python3 tools/mkdisk.py \
-	    --stage1 $(STAGE1) --stage2 $(STAGE2) --kernel $(KERNEL_BIN) \
-	    --efi $(ESP_IMG) --fs $(FS_IMG) --out $@ --size-mb $(DISK_MB)
+	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
+	    --efi "$(ESP_IMG)" --fs "$(FS_IMG)" --out "$@" --size-mb "$(DISK_MB)"
 	@set -eu; python3 tests/net/fix_layout.py \
-	    --image $@ --kernel $(KERNEL_BIN) --esp $(ESP_IMG) --size-mb $(DISK_MB)
+	    --image "$@" --kernel "$(KERNEL_BIN)" --esp "$(ESP_IMG)" --size-mb "$(DISK_MB)"
 
 # ---- run -----------------------------------------------------------------
 # `-serial stdio` gives a text console in the terminal as well as the
@@ -301,6 +301,10 @@ test-linux: $(BIOS_IMG)
 test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"
 	@set -eu; python3 tests/linux/threads_test.py
+
+test-security: $(BIOS_IMG) $(HOSTFS_BIN)
+	@echo "== security regression (K-01..K-04, BIOS, TCG)"
+	@set -eu; python3 tests/security/security_test.py
 
 hostfs: $(HOSTFS_BIN)
 
@@ -436,15 +440,15 @@ screenshot: $(BIOS_IMG)
 
 clean:
 	@set -eu; \
-	rm -f $(KERNEL_BIN) $(INITRD) $(STAGE1) $(STAGE2) $(ESP_IMG) \
-	      $(BIOS_IMG) $(UEFI_IMG) $(BOOT_STAMP) $(BUILD)/*.tmp; \
-	rm -rf $(BUILD)/user boot/uefi/obj; \
-	rm -f $(UEFI_LOADER); \
+	rm -f "$(KERNEL_BIN)" "$(INITRD)" "$(STAGE1)" "$(STAGE2)" "$(ESP_IMG)" \
+	      "$(BIOS_IMG)" "$(UEFI_IMG)" "$(BOOT_STAMP)" "$(BUILD)/"*.tmp; \
+	rm -rf "$(BUILD)/user" boot/uefi/obj; \
+	rm -f "$(UEFI_LOADER)"; \
 	echo "clean: removed generated binaries and images"
 
 distclean: clean
 	@set -eu; \
-	rm -rf $(KERNEL_DIR)/target $(BUILD); \
+	rm -rf "$(KERNEL_DIR)/target" "$(BUILD)"; \
 	echo "distclean: removed kernel/target and build/"
 
 # ---- help ----------------------------------------------------------------
@@ -469,6 +473,7 @@ help:
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
+	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"

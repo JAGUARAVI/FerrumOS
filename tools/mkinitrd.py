@@ -50,8 +50,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import os
+import stat
 import struct
 import sys
+import tempfile
 from collections import deque
 from dataclasses import dataclass
 
@@ -73,6 +75,11 @@ COMP_FLAG_LZ4 = 0
 CONTAINER = struct.Struct("<QIIQQII")  # 40 bytes
 assert CONTAINER.size == 40
 MAX_RAW = 16 * 1024 * 1024  # matches kernel/src/initrd.rs (alloc_contig cap)
+# User images are validated by user/validate.sh and must stay under 1 MiB.
+MAX_USER_ELF = 1024 * 1024
+MAX_MOTD = 1024 * 1024
+USER_BASE = 0x10000400000
+USER_LIMIT = USER_BASE + 64 * 1024 * 1024
 # LZ4 worst case is n + n/255 + 16; leave a little slack for the token.
 MAX_ENCODED = MAX_RAW + MAX_RAW // 255 + 64
 
@@ -136,6 +143,11 @@ def validate_name(name: str) -> None:
         raise ValueError(f"entry name must not end with '/': {name!r}")
     if "//" in name:
         raise ValueError(f"entry name contains '//': {name!r}")
+    # `.` and `..` components are not valid VFS names here; a packed
+    # `/bin/..` makes vfs::init fail at boot.
+    for part in name.split("/"):
+        if part in (".", ".."):
+            raise ValueError(f"entry name has a dot component: {name!r}")
 
 
 def build_image(items: list[Item]) -> tuple[bytes, list[EntryInfo]]:
@@ -501,9 +513,86 @@ def is_compressed(blob: bytes) -> bool:
 
 
 # ---- filesystem helpers --------------------------------------------------
-def read_file(path: str) -> bytes:
-    with open(path, "rb") as fh:
-        return fh.read()
+def read_file(path: str, max_size: int = MAX_MOTD) -> bytes:
+    """Read a regular file without following a final symlink."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise SystemExit(f"error: cannot open {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"error: not a regular file: {path}")
+        if st.st_size > max_size:
+            raise SystemExit(
+                f"error: {path} is {st.st_size} bytes (limit {max_size})"
+            )
+        chunks = []
+        remaining = max_size + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(65536, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+    finally:
+        os.close(fd)
+    if len(data) > max_size:
+        raise SystemExit(f"error: {path} exceeds {max_size} bytes")
+    return data
+
+
+def validate_user_elf(name: str, data: bytes) -> None:
+    """Reject an ELF that user/validate.sh (or a stale build) did not bless."""
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise SystemExit(f"error: {name}: not an ELF")
+    if data[4] != 2 or data[5] != 1 or data[6] != 1:
+        raise SystemExit(f"error: {name}: not ELF64 little-endian")
+    e_type, e_machine, e_version = struct.unpack_from("<HHI", data, 16)
+    e_entry, e_phoff, _e_shoff = struct.unpack_from("<QQQ", data, 24)
+    _e_flags = struct.unpack_from("<I", data, 48)[0]
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_type != 2 or e_machine != 62 or e_version != 1:
+        raise SystemExit(f"error: {name}: not a static ET_EXEC x86-64 image")
+    if e_entry != USER_BASE:
+        raise SystemExit(f"error: {name}: entry {e_entry:#x} != {USER_BASE:#x}")
+    if e_phentsize < 56 or e_phnum == 0 or e_phnum > 8:
+        raise SystemExit(f"error: {name}: bad program-header count")
+    if e_phoff > len(data) or e_phnum * e_phentsize > len(data) - e_phoff:
+        raise SystemExit(f"error: {name}: program headers out of bounds")
+    loads = []
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type, p_flags, p_offset, p_vaddr, _pa, p_filesz, p_memsz, p_align = (
+            struct.unpack_from("<IIQQQQQQ", data, off)
+        )
+        if p_type == 3:  # PT_INTERP
+            raise SystemExit(f"error: {name}: dynamic interpreter is not supported")
+        if p_type == 2:  # PT_DYNAMIC
+            raise SystemExit(f"error: {name}: dynamic segment is not supported")
+        if p_type != 1:
+            continue
+        if p_memsz < p_filesz:
+            raise SystemExit(f"error: {name}: p_memsz < p_filesz")
+        if p_offset > len(data) or p_filesz > len(data) - p_offset:
+            raise SystemExit(f"error: {name}: LOAD file range out of bounds")
+        if p_vaddr < USER_BASE or p_vaddr + p_memsz > USER_LIMIT:
+            raise SystemExit(f"error: {name}: LOAD outside the user window")
+        if p_align > 1 and p_vaddr % p_align != p_offset % p_align:
+            raise SystemExit(f"error: {name}: LOAD alignment mismatch")
+        if (p_flags & 2) and (p_flags & 1):
+            raise SystemExit(f"error: {name}: W+X LOAD segment")
+        loads.append((p_vaddr, p_memsz, p_flags))
+    if not loads:
+        raise SystemExit(f"error: {name}: no LOAD segment")
+    if loads[0][0] != USER_BASE:
+        raise SystemExit(f"error: {name}: first LOAD is not at the link address")
+    if not any(va <= e_entry < va + sz and fl & 1 for va, sz, fl in loads):
+        raise SystemExit(f"error: {name}: entry is not in an executable segment")
 
 
 def collect_items(
@@ -517,12 +606,12 @@ def collect_items(
     if motd_path is None:
         items.append(Item("/etc/motd", DEFAULT_MOTD.encode("ascii")))
     else:
-        items.append(Item("/etc/motd", read_file(motd_path)))
+        items.append(Item("/etc/motd", read_file(motd_path, MAX_MOTD)))
 
     if version_path is None:
         items.append(Item("/etc/version", DEFAULT_VERSION.encode("ascii")))
     else:
-        items.append(Item("/etc/version", read_file(version_path)))
+        items.append(Item("/etc/version", read_file(version_path, MAX_MOTD)))
 
     if not os.path.isdir(user_dir):
         raise SystemExit(f"error: user build dir not found: {user_dir}")
@@ -533,10 +622,22 @@ def collect_items(
     if not names:
         raise SystemExit(f"error: no *.elf programs in {user_dir}")
     for filename in names:
+        path = os.path.join(user_dir, filename)
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            raise SystemExit(f"error: refusing to follow symlink: {path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f"error: not a regular file: {path}")
+        if st.st_size > MAX_USER_ELF:
+            raise SystemExit(
+                f"error: {path} is {st.st_size} bytes (limit {MAX_USER_ELF})"
+            )
         stem = filename[: -len(".elf")]
-        if not stem or "/" in stem:
+        if not stem or "/" in stem or stem in (".", ".."):
             raise SystemExit(f"error: bad program file name: {filename}")
-        items.append(Item(f"/bin/{stem}", read_file(os.path.join(user_dir, filename))))
+        data = read_file(path, MAX_USER_ELF)
+        validate_user_elf(filename, data)
+        items.append(Item(f"/bin/{stem}", data))
 
     return items
 
@@ -560,12 +661,21 @@ def write_image(path: str, blob: bytes) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(blob)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, path)
+    # mkstemp creates the file with O_EXCL in the target directory; replacing
+    # a fixed `path + ".tmp"` closes the symlink/clobber race.
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", dir=parent or ".")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(blob)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def self_test(user_dir: str, out_path: str) -> int:

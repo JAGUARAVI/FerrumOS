@@ -108,7 +108,10 @@ unsafe fn insert_free(ptr: *mut u8, size: usize) {
 }
 
 unsafe fn grow(min: usize) -> bool {
-    let mut len = CHUNK.max(min + ALLOC_HDR + PAGE);
+    let Some(need) = min.checked_add(ALLOC_HDR + PAGE) else {
+        return false;
+    };
+    let mut len = CHUNK.max(need);
     len = align_up(len, PAGE);
     let p = rt::mmap(len, 1);
     if p <= 0 {
@@ -133,22 +136,22 @@ unsafe fn alloc_impl(size: usize, align: usize) -> *mut u8 {
             let base = cur as usize;
             let block_size = unsafe { (*cur).size };
             let data = align_up(base + ALLOC_HDR, align);
-            if data + size <= base + block_size {
-                let mut total_start = data - ALLOC_HDR;
+            let Some(data_end) = data.checked_add(size) else {
+                return core::ptr::null_mut();
+            };
+            if data_end <= base + block_size {
+                // The header is ALWAYS immediately before the returned data
+                // pointer.  dealloc_impl has no other way to find it; the old
+                // code stored it at `total_start`, which differed whenever
+                // the alignment prefix was absorbed, so deallocation read a
+                // shifted window and either leaked or inserted a bogus block.
+                let hdr_addr = data - ALLOC_HDR;
+                let keep_prefix = hdr_addr - base >= MIN_SPLIT;
+                let total_start = if keep_prefix { hdr_addr } else { base };
 
-                // If the alignment prefix is large enough, keep it as a free
-                // block.  Otherwise absorb it into this allocation.
-                if total_start - base >= MIN_SPLIT {
-                    // prefix stays free
-                } else {
-                    total_start = base;
-                }
-
-                let mut total_end = data + size;
+                let mut total_end = data_end;
                 let suffix = base + block_size - total_end;
-                if suffix >= MIN_SPLIT {
-                    // suffix stays free
-                } else {
+                if suffix < MIN_SPLIT {
                     total_end = base + block_size;
                 }
 
@@ -163,15 +166,16 @@ unsafe fn alloc_impl(size: usize, align: usize) -> *mut u8 {
                     }
                 }
 
-                // Reinsert prefix/suffix.
-                if total_start > base {
-                    unsafe { insert_free(base as *mut u8, total_start - base) };
+                // Reinsert the alignment prefix only when it stays free; the
+                // rest of [base, hdr_addr) belongs to this allocation.
+                if keep_prefix {
+                    unsafe { insert_free(base as *mut u8, hdr_addr - base) };
                 }
                 if total_end < base + block_size {
                     unsafe { insert_free(total_end as *mut u8, base + block_size - total_end) };
                 }
 
-                let hdr = total_start as *mut AllocHeader;
+                let hdr = hdr_addr as *mut AllocHeader;
                 unsafe {
                     (*hdr).size = size;
                     (*hdr).total = total;
@@ -184,7 +188,7 @@ unsafe fn alloc_impl(size: usize, align: usize) -> *mut u8 {
             cur = unsafe { (*cur).next };
         }
 
-        if !unsafe { grow(size + align + ALLOC_HDR) } {
+        if !unsafe { grow(size.saturating_add(align).saturating_add(ALLOC_HDR)) } {
             return core::ptr::null_mut();
         }
     }

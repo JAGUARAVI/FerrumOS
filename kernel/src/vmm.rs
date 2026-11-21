@@ -113,6 +113,7 @@ pub fn init(_bi: &BootInfo) {
         }
         if features.smap {
             cr4 |= 1 << 21; // SMAP (kernel copies user data via the identity map)
+            unsafe { crate::cpu::SMAP_ACTIVE = 1 };
         }
         cpu::write_cr4(cr4);
 

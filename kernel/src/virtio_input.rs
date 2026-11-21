@@ -13,6 +13,7 @@
 use crate::input::InputEvent;
 use crate::pci::{self, PciDevice};
 use crate::pmm;
+use crate::vmm;
 use core::ptr;
 use core::sync::atomic::{fence, Ordering};
 
@@ -169,10 +170,18 @@ unsafe fn cap_base(dev: &PciDevice, cap: Cap) -> Option<u64> {
         return None;
     }
     let bar = dev.bar[cap.bar as usize];
-    if bar == 0 || dev.bar_size[cap.bar as usize] < cap.offset + cap.length {
+    if bar == 0 {
         return None;
     }
-    Some(bar + cap.offset as u64)
+    let end = (cap.offset as u64).checked_add(cap.length as u64)?;
+    if (dev.bar_size[cap.bar as usize] as u64) < end {
+        return None;
+    }
+    let addr = bar.checked_add(cap.offset as u64)?;
+    if addr.checked_add(cap.length as u64)? > vmm::PHYS_MAX {
+        return None;
+    }
+    Some(addr)
 }
 
 unsafe fn setup(dev: &PciDevice) -> bool {
@@ -266,6 +275,15 @@ unsafe fn setup(dev: &PciDevice) -> bool {
     wr16(common + 0x1C, 1); // queue_enable
 
     let noff = rd16(common + 0x1E) as u64;
+    // Queue notification offset is device-supplied: require the 16-bit write
+    // at `notify + noff*4` to stay inside the notify capability.
+    if noff
+        .checked_mul(4)
+        .and_then(|o| o.checked_add(2))
+        .map_or(true, |end| end > nc.length as u64)
+    {
+        return false;
+    }
     wr8(common + 0x14, 3 | 8 | 4); // DRIVER_OK
     fence(Ordering::SeqCst);
     wr16(notify + noff * 4, 0);
@@ -322,6 +340,13 @@ pub fn poll() {
         if last == used_idx {
             return;
         }
+        // A malicious device can jump used.idx arbitrarily; walking every
+        // increment would spin for up to 65k iterations per poll and write a
+        // notification each time.  Resynchronise instead.
+        if used_idx.wrapping_sub(last) > QSIZE {
+            LAST_USED = used_idx;
+            return;
+        }
         while last != used_idx {
             let slot = (last as usize) % (QSIZE as usize);
             let elem = ptr::read_volatile(ptr::addr_of!((*used).ring[slot]));
@@ -329,8 +354,6 @@ pub fn poll() {
             last = LAST_USED;
 
             if elem.id as usize >= QSIZE as usize {
-                LAST_USED = last.wrapping_add(1);
-                last = LAST_USED;
                 continue;
             }
             let ev = ptr::read_volatile(

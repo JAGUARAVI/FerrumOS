@@ -4,14 +4,19 @@
  * inside the high user window (USER_BASE + 4 MiB) so absolute references in
  * the static ET_EXEC image remain valid without relocation.
  *
- * Everything (text, rodata, data, bss) is emitted as ONE PT_LOAD segment.  A single segment keeps the
- * smallest possible loader contract: one copy from file, zero up to memsz.
+ * Since the security remediation the image is split into an R+X text/rodata
+ * segment and an RW data/bss segment.  The kernel loader already applies
+ * per-page NX/WRITE flags, so a stray write to code or a jump into data is
+ * stopped by the page tables instead of relying on programmer discipline.
+ * The segment boundary is page aligned so no page is both writable and
+ * executable.
  */
 ENTRY(_start)
 
 PHDRS
 {
-    image PT_LOAD FLAGS(7);   /* R+X+W: one flat image, no split segments */
+    text PT_LOAD FLAGS(5);   /* R+X */
+    data PT_LOAD FLAGS(6);   /* R+W */
 }
 
 SECTIONS
@@ -22,17 +27,20 @@ SECTIONS
         *(.text.start)
         *(.text .text.*)
         *(.ltext .ltext.*)
+    } :text
+
+    .rodata : {
         *(.rodata .rodata.*)
         *(.lrodata .lrodata.*)
         *(.data.rel.ro .data.rel.ro.*)
         *(.gcc_except_table .gcc_except_table.*)
-    } :image
+    } :text
 
-    .data : ALIGN(16) {
+    .data : ALIGN(0x1000) {
         *(.data .data.*)
         *(.ldata .ldata.*)
         *(.got .got.*)
-    } :image
+    } :data
 
     /* .bss follows .data directly.  It stays inside the same PT_LOAD so the
      * loader only ever needs to copy p_filesz bytes and then zero-fill to
@@ -41,7 +49,7 @@ SECTIONS
         *(.bss .bss.*)
         *(.lbss .lbss.*)
         *(COMMON)
-    } :image
+    } :data
 
     /DISCARD/ : {
         *(.eh_frame .eh_frame.*)

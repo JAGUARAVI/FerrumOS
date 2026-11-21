@@ -59,6 +59,28 @@ static mut CONSOLE: Console = Console::new();
 static mut READY: bool = false;
 static mut FB_DATA: (u64, u32, u32, u32, u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
 
+/// Validate firmware-supplied framebuffer dimensions.  Kept separate from
+/// the address/memmap checks so the kernel self-test can exercise it with
+/// hostile values without constructing a BootInfo.
+pub fn fb_dimensions_ok(width: u32, height: u32, pitch: u32, bpp: u32) -> bool {
+    if bpp != 32 || width == 0 || height == 0 || pitch == 0 {
+        return false;
+    }
+    if width > 16384 || height > 16384 {
+        return false;
+    }
+    let Some(row) = width.checked_mul(4) else {
+        return false;
+    };
+    if pitch < row || pitch > 65536 {
+        return false;
+    }
+    let Some(size) = (pitch as u64).checked_mul(height as u64) else {
+        return false;
+    };
+    size > 0 && size <= 256 * 1024 * 1024
+}
+
 impl Console {
     pub const fn new() -> Self {
         Console {
@@ -89,6 +111,43 @@ impl Console {
     }
 
     fn init_fb(&mut self, bi: &BootInfo) {
+        // Treat BootInfo as untrusted firmware input.  A framebuffer that
+        // overlaps usable RAM (for example fb_addr = 0x100000) would let the
+        // boot console overwrite the kernel; absurd geometry can overflow the
+        // address arithmetic or exhaust the PMM while mapping.
+        if !fb_dimensions_ok(bi.fb_width, bi.fb_height, bi.fb_pitch, bi.fb_bpp) {
+            self.fb_mode = false;
+            return;
+        }
+        let Some(size) = (bi.fb_pitch as u64).checked_mul(bi.fb_height as u64) else {
+            self.fb_mode = false;
+            return;
+        };
+        let Some(end) = bi.fb_addr.checked_add(size) else {
+            self.fb_mode = false;
+            return;
+        };
+        // Physical addresses are 52-bit; also require the framebuffer not to
+        // alias the low 4 KiB or the kernel image window.
+        if bi.fb_addr < 0x10_0000 || end > (1u64 << 52) || end <= bi.fb_addr {
+            self.fb_mode = false;
+            return;
+        }
+        unsafe {
+            for e in bi.memmap() {
+                if e.kind != crate::bootinfo::MEM_USABLE {
+                    continue;
+                }
+                let Some(ee) = e.base.checked_add(e.len) else {
+                    self.fb_mode = false;
+                    return;
+                };
+                if bi.fb_addr < ee && end > e.base {
+                    self.fb_mode = false;
+                    return;
+                }
+            }
+        }
         self.fb = bi.fb_addr;
         self.width = bi.fb_width;
         self.height = bi.fb_height;
@@ -96,19 +155,15 @@ impl Console {
         self.red_mask = bi.fb_red_mask;
         self.green_mask = bi.fb_green_mask;
         self.blue_mask = bi.fb_blue_mask;
-        if self.width == 0 || self.height == 0 || self.pitch == 0 || bi.fb_bpp != 32 {
-            self.fb_mode = false;
-            return;
-        }
-        if self.fb == 0 {
-            self.fb_mode = false;
-            return;
-        }
         // Map the framebuffer if it is above the 8 GiB identity window.
-        let end = self.fb + (self.pitch as u64 * self.height as u64);
         if end > vmm::PHYS_MAX {
             let mut pa = self.fb & !0xfff;
+            let mut pages = 0u32;
             while pa < end {
+                if pages >= 65_536 {
+                    self.fb_mode = false;
+                    return;
+                }
                 let mapped = unsafe {
                     vmm::map_page(
                         vmm::kernel_pml4_phys(),
@@ -123,6 +178,7 @@ impl Console {
                     return;
                 }
                 pa += 4096;
+                pages += 1;
             }
             unsafe { vmm::flush_tlb() };
         }

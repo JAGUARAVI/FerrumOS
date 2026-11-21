@@ -1360,6 +1360,19 @@ fn self_test() {
     let ok = unsafe { crate::heap::stress(32) };
     report("heap allocator stress", ok, &mut pass, &mut fail);
 
+    // Security validation helpers: hostile-input decisions stay testable.
+    let ok = console::fb_dimensions_ok(1024, 768, 4096, 32)
+        && !console::fb_dimensions_ok(0, 768, 4096, 32)
+        && !console::fb_dimensions_ok(1024, 768, 1024, 32)
+        && !console::fb_dimensions_ok(100_000, 768, 4096, 32)
+        && !console::fb_dimensions_ok(1024, 768, 4096, 16);
+    report("framebuffer geometry validation", ok, &mut pass, &mut fail);
+
+    let ok = crate::acpi::extent_ok(0x1000, 16)
+        && !crate::acpi::extent_ok(crate::vmm::PHYS_MAX - 8, 16)
+        && !crate::acpi::extent_ok(0, 16);
+    report("ACPI table extent validation", ok, &mut pass, &mut fail);
+
     let ok = unsafe { vfs::self_test() };
     report("vfs write/read/unlink", ok, &mut pass, &mut fail);
 

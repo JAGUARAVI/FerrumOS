@@ -1,6 +1,16 @@
 .intel_syntax noprefix
 .section .text, "ax"
 
+/* Clear AC only when the CPU implements SMAP: CLAC is #UD on CPUs without
+ * it.  SMAP_ACTIVE is set once in vmm::init after CPUID/CR4 setup, so the
+ * check is safe on every boot path before that point (it reads 0). */
+.macro CLAC_IF_SMAP
+    cmp byte ptr [rip + SMAP_ACTIVE], 0
+    je 9f
+    clac
+9:
+.endm
+
 .macro ISR_NOERR n
 .global isr\n
 .type isr\n, @function
@@ -89,6 +99,7 @@ ISR_NOERR 47
 .global isr128
 .type isr128, @function
 isr128:
+    CLAC_IF_SMAP
     push r11
     push r10
     push r9
@@ -137,6 +148,7 @@ isr_default:
     jmp isr_common
 
 isr_common:
+    CLAC_IF_SMAP
     push r15
     push r14
     push r13

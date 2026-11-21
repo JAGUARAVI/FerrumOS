@@ -284,6 +284,11 @@ pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> 
     if size == 0 || size > 16 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
+    // A user can spawn a large image while the PMM is nearly exhausted;
+    // surface ENOMEM instead of letting the infallible allocator panic.
+    if file.try_reserve_exact(size).is_err() {
+        return Err(ENOMEM);
+    }
     file.resize(size, 0);
     let mut got = 0usize;
     while got < size {

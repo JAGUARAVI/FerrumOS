@@ -22,13 +22,21 @@ fn checksum(bytes: &[u8]) -> bool {
     sum == 0
 }
 
+pub(crate) fn extent_ok(addr: u64, len: usize) -> bool {
+    addr != 0
+        && len > 0
+        && addr
+            .checked_add(len as u64)
+            .map_or(false, |end| end <= vmm::PHYS_MAX)
+}
+
 unsafe fn table_at(addr: u64) -> Option<(&'static [u8], u32)> {
-    if addr == 0 || addr >= vmm::PHYS_MAX {
+    if addr == 0 || addr.checked_add(8).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
     }
     let p = vmm::phys_to_virt(addr) as *const u8;
     let len = core::ptr::read_unaligned((p.add(4)) as *const u32) as usize;
-    if len < 36 || len > 16 * 1024 * 1024 {
+    if len < 36 || len > 16 * 1024 * 1024 || !extent_ok(addr, len) {
         return None;
     }
     let slice = core::slice::from_raw_parts(p, len);
@@ -39,7 +47,7 @@ unsafe fn table_at(addr: u64) -> Option<(&'static [u8], u32)> {
 }
 
 unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
-    if rsdp == 0 || rsdp >= vmm::PHYS_MAX {
+    if rsdp == 0 || rsdp.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
     }
     let p = vmm::phys_to_virt(rsdp) as *const u8;
@@ -54,7 +62,7 @@ unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     let revision = *p.add(15);
     let (xsdt, use_xsdt) = if revision >= 2 {
         let len = core::ptr::read_unaligned(p.add(20) as *const u32) as usize;
-        if len < 36 || len > 4096 {
+        if len < 36 || len > 4096 || !extent_ok(rsdp, len) {
             return None;
         }
         let full = core::slice::from_raw_parts(p, len);
@@ -68,12 +76,12 @@ unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     } else {
         (core::ptr::read_unaligned(p.add(16) as *const u32) as u64, false)
     };
-    if xsdt == 0 || xsdt >= vmm::PHYS_MAX {
+    if xsdt == 0 || xsdt.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
     }
     let header = vmm::phys_to_virt(xsdt) as *const u8;
     let length = core::ptr::read_unaligned(header.add(4) as *const u32) as usize;
-    if length < 36 || length > 1024 * 1024 {
+    if length < 36 || length > 1024 * 1024 || !extent_ok(xsdt, length) {
         return None;
     }
     let table = core::slice::from_raw_parts(header, length);
@@ -104,7 +112,7 @@ unsafe fn parse_madt(rsdp: u64) {
     };
     let p = vmm::phys_to_virt(madt) as *const u8;
     let len = core::ptr::read_unaligned(p.add(4) as *const u32) as usize;
-    if len < 44 || len > 1024 * 1024 {
+    if len < 44 || len > 1024 * 1024 || !extent_ok(madt, len) {
         return;
     }
     let mut off = 44;
@@ -149,9 +157,17 @@ unsafe fn parse_s5(dsdt: u64) {
             let mut j = i + 4;
             if j < len as usize && data[j] == 0x12 {
                 j += 1;
+                if j >= len as usize {
+                    i += 1;
+                    continue;
+                }
                 // PkgLength encoding
                 let lead = data[j];
                 let extra = (lead >> 6) as usize;
+                if j + extra >= len as usize {
+                    i += 1;
+                    continue;
+                }
                 j += 1 + extra;
                 // element count
                 if j < len as usize {
@@ -227,14 +243,20 @@ pub unsafe fn init(rsdp: u64) {
     };
     let p = vmm::phys_to_virt(fadt) as *const u8;
     let len = core::ptr::read_unaligned(p.add(4) as *const u32) as usize;
-    if len < 64 {
+    if len < 64 || !extent_ok(fadt, len) {
         return;
     }
-    PM1A_CNT = core::ptr::read_unaligned(p.add(0x40) as *const u32);
-    PM1B_CNT = core::ptr::read_unaligned(p.add(0x44) as *const u32);
-    let pm_len = *p.add(0x4a);
-    if pm_len >= 2 && pm_len <= 4 {
-        PM1_CNT_LEN = pm_len;
+    // PM1A/PM1B_CNT are at 0x40/0x44 and PM1_CNT_LEN at 0x4a.  A short FADT
+    // must not be read past its validated length.
+    if len >= 0x48 {
+        PM1A_CNT = core::ptr::read_unaligned(p.add(0x40) as *const u32);
+        PM1B_CNT = core::ptr::read_unaligned(p.add(0x44) as *const u32);
+    }
+    if len >= 0x4b {
+        let pm_len = *p.add(0x4a);
+        if pm_len >= 2 && pm_len <= 4 {
+            PM1_CNT_LEN = pm_len;
+        }
     }
     let mut dsdt = core::ptr::read_unaligned(p.add(0x28) as *const u32) as u64;
     if len >= 0x90 {

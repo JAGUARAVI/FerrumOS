@@ -504,6 +504,7 @@ pub struct Controller {
     pub func: u8,
     pub bar: u64,
     pub mapped: bool,
+    pub bar_size: u64,
     pub version: u32,
     pub cap: u32,
     pub pi: u32,
@@ -523,6 +524,7 @@ impl Controller {
             func: dev.func,
             bar,
             mapped,
+            bar_size: 0,
             version: 0,
             cap: 0,
             pi: 0,
@@ -583,7 +585,14 @@ impl Controller {
             if self.pi & (1 << index) == 0 {
                 continue;
             }
-            let mmio = self.mmio + PORT_BASE as u64 + index as u64 * PORT_STRIDE as u64;
+            // Px registers run 0x80 bytes from PORT_BASE.  A controller can
+            // advertise many ports in a BAR too small to contain them; do not
+            // dereference past the mapped window.
+            let port_off = PORT_BASE as u64 + index as u64 * PORT_STRIDE as u64;
+            if port_off + 0x80 > self.bar_size {
+                continue;
+            }
+            let mmio = self.mmio + port_off;
             match Port::setup(mmio, index, self.s64) {
                 Ok(Some(p)) => self.ports[index] = Some(p),
                 Ok(None) | Err(_) => {}
@@ -814,16 +823,28 @@ impl Controller {
         };
         let offset = bar & 0xFFF;
         let pages = ((offset + bar_size + 4095) / 4096).max(1);
-        let (mmio, mapped) = if bar + bar_size <= vmm::PHYS_MAX {
+        let Some(bar_end) = bar.checked_add(bar_size) else {
+            return Err(AhciError::NoController);
+        };
+        if bar_end > (1u64 << 52) || offset + bar_size > (1u64 << 52) {
+            return Err(AhciError::NoController);
+        }
+        let (mmio, mapped) = if bar_end <= vmm::PHYS_MAX {
             (bar, false)
         } else {
             let mut p = 0u64;
             while p < pages {
+                let Some(pa) = (bar & !0xFFF).checked_add(p * 4096) else {
+                    return Err(AhciError::MapFailed);
+                };
+                if pa >= (1u64 << 52) {
+                    return Err(AhciError::MapFailed);
+                }
                 if !unsafe {
                     vmm::map_page(
                         vmm::kernel_pml4_phys(),
                         DEVICE_WINDOW + p * 4096,
-                        (bar & !0xFFF) + p * 4096,
+                        pa,
                         vmm::PRESENT | vmm::WRITE | vmm::PCD | vmm::NX,
                         || pmm::alloc_zeroed_page(),
                     )
@@ -837,6 +858,7 @@ impl Controller {
         };
 
         let mut ctrl = Controller::new(dev, mmio, bar, mapped);
+        ctrl.bar_size = offset + bar_size;
         ctrl.reset()?;
         ctrl.cap = ctrl.rd(CAP);
         ctrl.version = ctrl.rd(VS);

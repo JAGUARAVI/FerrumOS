@@ -224,7 +224,16 @@ impl E1000 {
         } else {
             0x2_0000
         };
-        self.mmio = if bar + bar_size <= vmm::PHYS_MAX {
+        if bar_size == 0 || bar_size > 64 * 1024 * 1024 {
+            return Err(NetError::NoDevice);
+        }
+        let Some(bar_end) = bar.checked_add(bar_size) else {
+            return Err(NetError::NoDevice);
+        };
+        if bar_end > (1u64 << 52) {
+            return Err(NetError::NoDevice);
+        }
+        self.mmio = if bar_end <= vmm::PHYS_MAX {
             bar as *mut u8
         } else {
             // BAR above the identity map: map it uncached in the kernel
@@ -232,10 +241,16 @@ impl E1000 {
             let pages = ((bar_size + 4095) / 4096).max(1);
             let mut p = 0;
             while p < pages {
+                let Some(pa) = (bar & !0xfff).checked_add(p * 4096) else {
+                    return Err(NetError::NoDevice);
+                };
+                if pa >= (1u64 << 52) {
+                    return Err(NetError::NoDevice);
+                }
                 if !vmm::map_page(
                     vmm::kernel_pml4_phys(),
                     DEVICE_WINDOW + p * 4096,
-                    (bar & !0xfff) + p * 4096,
+                    pa,
                     vmm::PRESENT | vmm::WRITE | vmm::PCD | vmm::NX,
                     || pmm::alloc_zeroed_page(),
                 ) {
@@ -420,7 +435,7 @@ impl E1000 {
                 break;
             }
             let len = unsafe { (*d).length } as usize;
-            if found.is_none() && status & RX_STATUS_EOP != 0 && len <= out.len() && len > 0 {
+            if found.is_none() && status & RX_STATUS_EOP != 0 && len <= out.len() && len <= BUFFER_SIZE && len > 0 {
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         self.rx_buffer(self.rx_cur) as *const u8,
@@ -482,7 +497,7 @@ impl E1000 {
             if status & TX_STATUS_DD != 0 {
                 break;
             }
-            if tsc_elapsed_ms(start) > 200 {
+            if tsc_elapsed_ms(start) > 10 {
                 self.stats.tx_errors += 1;
                 // Reclaim the descriptor so a stuck ring can be reused.
                 unsafe {

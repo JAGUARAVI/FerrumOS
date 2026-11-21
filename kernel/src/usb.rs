@@ -1634,13 +1634,28 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
     } else {
         0x1_0000
     };
-    let pages = ((size + 4095) / 4096).max(1).min(256);
+    if size == 0 || size > 16 * 1024 * 1024 {
+        return Err(("BAR0 size", UsbError::NoDevice));
+    }
+    let Some(bar_end) = bar.checked_add(size) else {
+        return Err(("BAR0 range", UsbError::NoDevice));
+    };
+    if bar_end > (1u64 << 52) {
+        return Err(("BAR0 range", UsbError::NoDevice));
+    }
+    let pages = ((size + 4095) / 4096).max(1).min(4096);
     let mut p = 0;
     while p < pages {
+        let Some(pa) = (bar & !0xfff).checked_add(p * 4096) else {
+            return Err(("BAR mapping", UsbError::MapFailed));
+        };
+        if pa >= (1u64 << 52) {
+            return Err(("BAR mapping", UsbError::MapFailed));
+        }
         if !vmm::map_page(
             vmm::kernel_pml4_phys(),
             DEVICE_WINDOW + p * 4096,
-            (bar & !0xfff) + p * 4096,
+            pa,
             vmm::PRESENT | vmm::WRITE | vmm::PCD | vmm::NX,
             || pmm::alloc_zeroed_page(),
         ) {
@@ -1665,6 +1680,11 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
     let max_ports = ((hcs1 >> 24) & 0xff) as u8;
     if caplen < 0x40 || caplen as u32 > 0x100 || version < 0x0090 {
         return Err(("capability registers", UsbError::BadDescriptor));
+    }
+    // Register offsets come from the device.  Reject any that fall outside
+    // the BAR we just mapped instead of dereferencing an adjacent window.
+    if caplen as u64 > size || rtoff as u64 >= size || dboff as u64 + 8 > size {
+        return Err(("register offsets", UsbError::BadDescriptor));
     }
     if max_slots == 0 || max_ports == 0 {
         return Err(("capability registers", UsbError::BadDescriptor));

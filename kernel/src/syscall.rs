@@ -235,7 +235,8 @@ unsafe fn dispatch_raw(
                 }
             }
             SYS_WAIT => {
-                let code = sched::wait_pid(a as u32);
+                let parent = sched::current_pid();
+                let code = sched::wait_pid(a as u32, parent);
                 if code >= 0 {
                     sched::reap(a as u32);
                 }

@@ -166,24 +166,44 @@ fn read_bars(dev: &mut PciDevice) {
             i += 1;
             continue;
         }
+        // BAR bit 0 selects I/O space.  The old `(raw >> 1) & 3` classifier
+        // treated an I/O BAR as a 32-bit memory BAR and stored a port number
+        // in `bar[]`; MMIO drivers then wrote registers to low memory.
+        if raw & 1 != 0 {
+            dev.bar[i] = 0;
+            dev.bar_size[i] = 0;
+            i += 1;
+            continue;
+        }
         let kind = (raw >> 1) & 3;
         if kind == 0 {
             // 32-bit memory BAR
-            dev.bar[i] = (raw & 0xFFFF_FFF0) as u64;
-            dev.bar_size[i] = bar_size(dev.bus, dev.dev, dev.func, i);
+            let addr = (raw & 0xFFFF_FFF0) as u64;
+            if addr == 0 || addr == 0xFFFF_FFF0 {
+                dev.bar[i] = 0;
+                dev.bar_size[i] = 0;
+            } else {
+                dev.bar[i] = addr;
+                dev.bar_size[i] = bar_size(dev.bus, dev.dev, dev.func, i);
+            }
             i += 1;
         } else if kind == 2 && i < 5 {
             // 64-bit memory BAR: address in this and the next slot.
             let upper = dev.read32(offset + 4);
-            dev.bar[i] = ((raw & 0xFFFF_FFF0) as u64) | ((upper as u64) << 32);
-            let size = bar_size(dev.bus, dev.dev, dev.func, i);
-            dev.bar_size[i] = size;
+            let addr = ((raw & 0xFFFF_FFF0) as u64) | ((upper as u64) << 32);
+            if addr == 0 || addr >= (1u64 << 52) {
+                dev.bar[i] = 0;
+                dev.bar_size[i] = 0;
+            } else {
+                dev.bar[i] = addr;
+                dev.bar_size[i] = bar_size(dev.bus, dev.dev, dev.func, i);
+            }
             dev.bar[i + 1] = 0;
             dev.bar_size[i + 1] = 0;
             i += 2;
         } else {
-            // I/O BAR (kind 1) or reserved (kind 3): not used by this driver.
-            dev.bar[i] = (raw & 0xFFFF_FFFC) as u64;
+            // Reserved (kind 3) or a truncated 64-bit BAR: not usable.
+            dev.bar[i] = 0;
             dev.bar_size[i] = 0;
             i += 1;
         }

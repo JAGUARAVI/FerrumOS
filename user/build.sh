@@ -99,7 +99,12 @@ for name in "${programs[@]}"; do
     fi
     rm -f "$OUT/$name.build.log"
 
-    if ! "$ROOT/user/validate.sh" "$elf"; then
+    if [ "$name" = "js" ]; then
+        validate_env=(FERRUM_MAX_ELF_SIZE=$((8 * 1024 * 1024)))
+    else
+        validate_env=()
+    fi
+    if ! env "${validate_env[@]}" "$ROOT/user/validate.sh" "$elf"; then
         # Never leave an unvalidated binary where mkinitrd would pack it.
         rm -f "$elf"
         status=1

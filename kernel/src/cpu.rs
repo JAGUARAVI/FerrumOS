@@ -123,6 +123,25 @@ pub unsafe fn pause() {
     asm!("pause", options(nomem, nostack));
 }
 
+/// Hardware random word when RDRAND is available.  Returns `None` on CPUs
+/// without the feature or on a transient RDRAND failure, so callers can mix
+/// in TSC/event entropy instead of assuming success.
+pub unsafe fn rdrand64() -> Option<u64> {
+    if !features().rdrand {
+        return None;
+    }
+    let mut v: u64;
+    let mut ok: u8;
+    asm!(
+        "rdrand {v}",
+        "setc {ok}",
+        v = out(reg) v,
+        ok = out(reg_byte) ok,
+        options(nomem, nostack)
+    );
+    if ok != 0 { Some(v) } else { None }
+}
+
 pub fn cpu_vendor() -> [u8; 12] {
     let r = unsafe { __cpuid(0) };
     let mut out = [0u8; 12];
@@ -164,6 +183,12 @@ pub fn cpu_brand() -> [u8; 48] {
     out
 }
 
+/// Set once CR4.SMAP has been enabled (CPUID-gated).  Assembly entry paths
+/// execute `clac` only when this is nonzero, because CLAC is #UD on CPUs
+/// without SMAP.
+#[no_mangle]
+pub static mut SMAP_ACTIVE: u8 = 0;
+
 #[derive(Clone, Copy, Default)]
 pub struct Features {
     pub nx: bool,
@@ -179,6 +204,7 @@ pub struct Features {
     pub sse2: bool,
     pub avx: bool,
     pub rdtscp: bool,
+    pub rdrand: bool,
 }
 
 pub fn features() -> Features {
@@ -199,6 +225,7 @@ pub fn features() -> Features {
     f.sse2 = r1.edx & (1 << 26) != 0;
     f.pcid = r1.ecx & (1 << 17) != 0;
     f.x2apic = r1.ecx & (1 << 21) != 0;
+    f.rdrand = r1.ecx & (1 << 30) != 0;
     if r1.ecx & (1 << 27) != 0 {
         // XSAVE / OSXSAVE: AVX needs XCR0 setup; leave AVX disabled for now.
         f.avx = false;

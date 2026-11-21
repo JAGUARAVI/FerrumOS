@@ -179,6 +179,42 @@ impl NetState {
 }
 
 static NET_LOCK: IrqSpinLock = IrqSpinLock::new();
+
+/// Per-boot entropy for ephemeral ports, DNS IDs and TCP ISNs.  RDRAND is
+/// preferred when the CPU implements it; TSC/PIT/event mixing is the
+/// fallback.  This is not a cryptographic RNG and is not used for secrets.
+static NET_ENTROPY: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+fn entropy64() -> u64 {
+    use core::sync::atomic::Ordering;
+    let mut x = NET_ENTROPY.load(Ordering::Relaxed);
+    if x == 0 {
+        x = crate::pit::tsc()
+            ^ (crate::pit::ticks() << 32)
+            ^ crate::pit::tsc().rotate_left(23)
+            ^ 0x9e37_79b9_7f4a_7c15;
+    }
+    if let Some(r) = unsafe { crate::cpu::rdrand64() } {
+        x ^= r;
+    }
+    x ^= crate::pit::tsc().rotate_left(17);
+    x ^= (now_ms() as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    NET_ENTROPY.store(x.max(1), Ordering::Relaxed);
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+fn entropy32() -> u32 {
+    (entropy64() >> 16) as u32
+}
+
+fn entropy16_nonzero() -> u16 {
+    let v = entropy32() as u16;
+    if v == 0 { 1 } else { v }
+}
 static mut NET: NetState = NetState::empty();
 
 fn with_net<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
@@ -680,14 +716,17 @@ fn socket_index_for_port(n: &NetState, port: u16, proto: u8) -> Option<usize> {
     None
 }
 
-fn push_rx(s: &mut Socket, data: &[u8]) {
+fn push_rx(s: &mut Socket, data: &[u8]) -> usize {
+    let mut accepted = 0usize;
     for &b in data {
         if (s.rx_count as usize) < SOCK_RX {
             s.rx[s.rx_head as usize] = b;
             s.rx_head = ((s.rx_head as usize + 1) % SOCK_RX) as u16;
             s.rx_count += 1;
+            accepted += 1;
         }
     }
+    accepted
 }
 
 fn pop_rx(s: &mut Socket, out: &mut [u8]) -> usize {
@@ -842,12 +881,29 @@ fn handle_tcp(n: &mut NetState, src: u32, data: &[u8]) {
         }
     }
     if flags & TCP_RST != 0 {
-        n.sockets[i].state = SOCK_CLOSED;
+        // A forged RST from the right (ip, port) must not tear down a
+        // connection.  SYN_SENT requires ACK of our SYN; established
+        // connections require the RST sequence to match the next byte.
+        let s = &n.sockets[i];
+        let acceptable = if s.state == SOCK_SYN_SENT {
+            flags & TCP_ACK != 0 && ackno == s.seq.wrapping_add(1)
+        } else {
+            let d = seq.wrapping_sub(s.ack);
+            d < 1024
+        };
+        if acceptable {
+            n.sockets[i].state = SOCK_CLOSED;
+        }
         return;
     }
     if flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK)
         && n.sockets[i].state == SOCK_SYN_SENT
     {
+        // The ACK must acknowledge the SYN we sent.  Previously any SYN|ACK
+        // from the expected peer established the connection.
+        if ackno != n.sockets[i].seq.wrapping_add(1) {
+            return;
+        }
         {
             let s = &mut n.sockets[i];
             s.ack = seq.wrapping_add(1);
@@ -874,11 +930,15 @@ fn handle_tcp(n: &mut NetState, src: u32, data: &[u8]) {
     if !payload.is_empty() {
         let expected = n.sockets[i].ack;
         if seq == expected {
-            {
+            let _accepted = {
                 let s = &mut n.sockets[i];
-                push_rx(s, payload);
-                s.ack = seq.wrapping_add(payload.len() as u32);
-            }
+                let n_accepted = push_rx(s, payload);
+                // Only acknowledge bytes that actually entered the receive
+                // buffer.  The old code ACKed the full payload even when
+                // push_rx dropped it, permanently desynchronising the peer.
+                s.ack = seq.wrapping_add(n_accepted as u32);
+                n_accepted
+            };
             let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
         } else {
             // Duplicate or out-of-order data: ACK what we have so the peer
@@ -1029,20 +1089,16 @@ pub fn resolve(host: &str) -> Result<u32, &'static str> {
         return Err("invalid hostname");
     }
     let dns = with_net(|n| n.dns);
-    let port = with_net(|n| {
-        n.next_port = n.next_port.wrapping_add(1).max(49152);
-        n.next_port
-    });
+    let port = with_net(|n| alloc_ephemeral_port(n))
+        .ok_or("no free ephemeral port for DNS")?;
     if ensure_mac(dns, 1500).is_err() {
         return Err("no ARP reply from DNS server 10.0.2.3");
     }
 
     let id = with_net(|n| {
-        n.dns_id = n.dns_id.wrapping_add(1);
-        if n.dns_id == 0 {
-            n.dns_id = 1;
-        }
-        n.dns_id
+        let id = entropy16_nonzero();
+        n.dns_id = id;
+        id
     });
     let mut query = [0u8; 256];
     wr16(&mut query, 0, id);
@@ -1084,6 +1140,18 @@ pub fn resolve(host: &str) -> Result<u32, &'static str> {
                 let resp = with_net(|n| {
                     if n.dns_rx_len >= 12 && rd16(&n.dns_rx, 0) == id {
                         let len = n.dns_rx_len as usize;
+                        let flags = n.dns_rx[2];
+                        let is_response = flags & 0x80 != 0;
+                        let opcode = (flags >> 3) & 0x0f;
+                        let qdcount = rd16(&n.dns_rx, 4);
+                        if !is_response || opcode != 0 || qdcount == 0 {
+                            // Wrong packet for this query: keep waiting
+                            // instead of accepting a spoofed/odd response.
+                            return None;
+                        }
+                        if !dns_question_matches(&n.dns_rx[..len], host) {
+                            return None;
+                        }
                         if n.dns_rx[3] & 0x0f != 0 {
                             Some(Err("DNS server returned an error (host DNS unavailable)"))
                         } else if let Some(ip) = parse_dns_a(&n.dns_rx[..len]) {
@@ -1114,6 +1182,33 @@ pub fn resolve(host: &str) -> Result<u32, &'static str> {
         n.dns_rx_len = 0;
     });
     result
+}
+
+fn dns_question_matches(pkt: &[u8], host: &str) -> bool {
+    if pkt.len() < 12 {
+        return false;
+    }
+    let mut pos = 12usize;
+    for label in host.split('.') {
+        if label.is_empty() || pos >= pkt.len() {
+            return false;
+        }
+        let n = pkt[pos] as usize;
+        if n != label.len() || pos + 1 + n > pkt.len() {
+            return false;
+        }
+        for (a, b) in pkt[pos + 1..pos + 1 + n].iter().zip(label.as_bytes()) {
+            if a.to_ascii_lowercase() != b.to_ascii_lowercase() {
+                return false;
+            }
+        }
+        pos += 1 + n;
+    }
+    if pos >= pkt.len() || pkt[pos] != 0 {
+        return false;
+    }
+    // QTYPE + QCLASS follow the terminating root label.
+    pos + 5 <= pkt.len()
 }
 
 fn skip_dns_name(pkt: &[u8], pos: &mut usize) -> bool {
@@ -1225,14 +1320,46 @@ pub fn ip_to_string(ip: u32, out: &mut [u8]) -> usize {
 // Sockets
 // ---------------------------------------------------------------------------
 
+fn local_port_in_use(n: &NetState, port: u16) -> bool {
+    if port == 0 || n.dns_port == port {
+        return true;
+    }
+    n.sockets
+        .iter()
+        .any(|s| s.used && s.local_port == port)
+}
+
+/// Pick an unused ephemeral port.  The old code just incremented a counter,
+/// so two sockets could share a port and the (proto, local_port) dispatcher
+/// delivered packets to the wrong one.
+fn alloc_ephemeral_port(n: &mut NetState) -> Option<u16> {
+    for _ in 0..64 {
+        let p = (entropy32() as u16).max(49152);
+        if !local_port_in_use(n, p) {
+            return Some(p);
+        }
+    }
+    // Deterministic fallback scan guarantees progress if the random probes
+    // collide with the small socket table.
+    let start = n.next_port.wrapping_add(1).max(49152);
+    for i in 0..16384u32 {
+        let p = start.wrapping_add(i as u16);
+        if p >= 49152 && !local_port_in_use(n, p) {
+            n.next_port = p;
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn alloc_socket(n: &mut NetState, proto: u8) -> Option<usize> {
     for i in 0..MAX_SOCKETS {
         if !n.sockets[i].used {
+            let port = alloc_ephemeral_port(n)?;
             n.sockets[i] = Socket::empty();
             n.sockets[i].used = true;
             n.sockets[i].proto = proto;
-            n.next_port = n.next_port.wrapping_add(1).max(49152);
-            n.sockets[i].local_port = n.next_port;
+            n.sockets[i].local_port = port;
             return Some(i);
         }
     }
@@ -1277,6 +1404,9 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
     if !ready() || (id as usize) >= MAX_SOCKETS || ip == 0 || port == 0 {
         return false;
     }
+    if !with_net(|n| n.sockets[id as usize].used) {
+        return false;
+    }
     let proto = with_net(|n| n.sockets[id as usize].proto);
     if proto == SOCK_UDP {
         if ensure_mac(ip, timeout_ms.min(2000)).is_err() {
@@ -1301,10 +1431,7 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
         }
         s.remote_ip = ip;
         s.remote_port = port;
-        s.seq = (crate::pit::tsc() as u32)
-            .wrapping_mul(0x9e37_79b9)
-            .wrapping_add(id as u32)
-            .wrapping_add(now_ms());
+        s.seq = entropy32();
         s.ack = 0;
         s.state = SOCK_SYN_SENT;
         s.unacked_valid = false;
@@ -1345,6 +1472,9 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
 /// the link/ARP failed). UDP datagrams are split at 1400-byte boundaries.
 pub fn socket_send(id: u8, data: &[u8]) -> usize {
     if !present() || (id as usize) >= MAX_SOCKETS || data.is_empty() {
+        return 0;
+    }
+    if !with_net(|n| n.sockets[id as usize].used) {
         return 0;
     }
     let (proto, remote_ip) = with_net(|n| {
@@ -1441,7 +1571,9 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
 pub fn socket_is_eof(id: u8) -> bool {
     with_net(|n| {
         (id as usize) < MAX_SOCKETS
-            && n.sockets[id as usize].state == SOCK_CLOSE_WAIT
+            && n.sockets[id as usize].used
+            && (n.sockets[id as usize].state == SOCK_CLOSE_WAIT
+                || n.sockets[id as usize].state == SOCK_CLOSED)
             && n.sockets[id as usize].rx_count == 0
     })
 }

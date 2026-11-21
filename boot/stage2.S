@@ -328,9 +328,24 @@ load_kernel:
     jnz 9f
     mov eax, 0x01000000
 9:  mov [k_dest], eax
+    /* The header is image-supplied: keep the whole copy inside the
+       kernel's 16..80 MiB reservation and cap the sector count. */
+    cmp eax, 0x01000000
+    jb 10f
+    mov edx, eax
+    add edx, 0x04000000
+    jc 10f
+    mov [k_limit], edx
+    cmp dword ptr [k_left], 131072
+    ja 10f
     cmp dword ptr [k_left], 0
     jne 2f
     mov si, offset msg_nokern
+    call puts
+    cli
+    hlt
+10:
+    mov si, offset msg_kbound
     call puts
     cli
     hlt
@@ -360,11 +375,22 @@ load_kernel:
     shr edx, 9
     add [k_lba], edx
     sub [k_left], edx
+    /* Reject a chunk whose destination would leave the reserved window. */
+    mov eax, [k_dest]
+    add eax, [pm_count]
+    jc 11f
+    cmp eax, [k_limit]
+    ja 11f
     call pm_copy
 
     cmp dword ptr [k_left], 0
     jne 2b
     ret
+11:
+    mov si, offset msg_kbound
+    call puts
+    cli
+    hlt
 8:
     mov si, offset msg_read
     call puts
@@ -753,6 +779,7 @@ fb_bmask:   .long 0
 fb_present: .word 0
 k_lba:      .long 0
 k_left:     .long 0
+k_limit:    .long 0
 k_dest:     .long 0
 pm_count:   .long 0
 mode_off:   .word 0
@@ -772,6 +799,7 @@ msg_vgafail:.asciz "  vbe: VGA text fallback\n"
 msg_lm:     .asciz "  entering long mode\n"
 msg_nohdr:  .asciz "bad kernel header\n"
 msg_nokern: .asciz "zero kernel size\n"
+msg_kbound: .asciz "kernel load exceeds reserved window\n"
 msg_read:   .asciz "disk read error\n"
 
 .align 4

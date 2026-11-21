@@ -24,6 +24,24 @@ use crate::sched::fdtable;
 use crate::vmm;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Fallible replacement for `vec![0u8; len]`.  A user can request large
+/// buffers; under PMM pressure the infallible macro calls the alloc error
+/// handler, which panics and takes the kernel down.  Syscall paths must
+/// return ENOMEM instead.
+fn try_zeroed_vec(len: usize) -> Result<alloc::vec::Vec<u8>, i32> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+    v.resize(len, 0);
+    Ok(v)
+}
+
+/// Fallible `Vec` with a known small capacity, used for stack strings.
+fn try_vec_capacity(cap: usize) -> Result<alloc::vec::Vec<u8>, i32> {
+    let mut v = alloc::vec::Vec::new();
+    v.try_reserve_exact(cap).map_err(|_| ENOMEM)?;
+    Ok(v)
+}
+
 pub const ABI_LINUX: u8 = 1;
 
 pub const LOW_START: u64 = 0x0040_0000;
@@ -237,10 +255,17 @@ core::arch::global_asm!(
     r#"
 .intel_syntax noprefix
 .section .text, "ax"
+.macro CLAC_IF_SMAP_LSTAR
+    cmp byte ptr [rip + SMAP_ACTIVE], 0
+    je 9f
+    clac
+9:
+.endm
 .global linux_syscall_entry
 .type linux_syscall_entry, @function
 linux_syscall_entry:
     cli
+    CLAC_IF_SMAP_LSTAR
     mov [rip + LINUX_ENTRY_RSP], rsp
     mov rsp, [rip + LINUX_KERNEL_STACK_TOP]
     sub rsp, 80
@@ -529,50 +554,52 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
 // User memory helpers (SMAP-safe: copy through the supervisor identity map)
 // ---------------------------------------------------------------------------
 
-unsafe fn user_pa(pml4: u64, va: u64) -> Option<u64> {
+unsafe fn user_pa_checked(pml4: u64, va: u64, want_write: bool) -> Option<u64> {
     // Canonical user limit: never let the kernel copy path resolve the
     // supervisor identity map, kernel stacks or a non-canonical address.
     const TASK_SIZE_MAX: u64 = 0x0000_8000_0000_0000;
     if va >= TASK_SIZE_MAX {
         return None;
     }
+    let ok = |e: u64| {
+        e & (vmm::PRESENT | vmm::USER) == (vmm::PRESENT | vmm::USER)
+            && (!want_write || e & vmm::WRITE != 0)
+    };
     let p4 = table(pml4);
     let e4 = p4.entries[vmm::pml4_index(va)];
-    if e4 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
+    if !ok(e4) {
         return None;
     }
     let pp = table(e4 & 0x000F_FFFF_FFFF_F000);
     let e3 = pp.entries[vmm::pdpt_index(va)];
-    if e3 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
+    if !ok(e3) {
         return None;
     }
     if e3 & vmm::HUGE != 0 {
         // 1 GiB pages must be user pages too.  A supervisor huge page here
         // would otherwise expose all of kernel RAM to copy_from_user.
-        if e3 & vmm::USER == 0 {
-            return None;
-        }
         return Some((e3 & 0x000F_FFFF_C000_0000) + (va & 0x3FFF_FFFF));
     }
     let pdl = table(e3 & 0x000F_FFFF_FFFF_F000);
     let e2 = pdl.entries[vmm::pd_index(va)];
-    if e2 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
+    if !ok(e2) {
         return None;
     }
     if e2 & vmm::HUGE != 0 {
         // 2 MiB pages must carry USER; the Linux PML4 maps 16 MiB..1 GiB
         // supervisor 2 MiB pages with U/S=0.
-        if e2 & vmm::USER == 0 {
-            return None;
-        }
         return Some((e2 & 0x000F_FFFF_FFE0_0000) + (va & 0x1F_FFFF));
     }
     let pt = table(e2 & 0x000F_FFFF_FFFF_F000);
     let e1 = pt.entries[vmm::pt_index(va)];
-    if e1 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
+    if !ok(e1) {
         return None;
     }
     Some(e1 & 0x000F_FFFF_FFFF_F000)
+}
+
+unsafe fn user_pa(pml4: u64, va: u64) -> Option<u64> {
+    user_pa_checked(pml4, va, false)
 }
 
 /// Copy from a user virtual address into a raw destination pointer.  Used by
@@ -607,8 +634,8 @@ pub unsafe fn copy_from_user(pml4: u64, va: u64, out: &mut [u8]) -> Result<(), i
 pub(crate) unsafe fn write_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i32> {
     let mut done = 0usize;
     while done < data.len() {
-        let cur = va + done as u64;
-        let pa = user_pa(pml4, cur).ok_or(EFAULT)?;
+        let cur = va.checked_add(done as u64).ok_or(EFAULT)?;
+        let pa = user_pa_checked(pml4, cur, true).ok_or(EFAULT)?;
         let off = (cur & 0xfff) as usize;
         let n = (4096 - off).min(data.len() - done);
         core::ptr::copy_nonoverlapping(
@@ -669,19 +696,19 @@ unsafe fn build_stack(
 
     // Strings live above the pointer arrays; order among them is free.
     for i in (0..envc).rev() {
-        let mut s = alloc::vec::Vec::with_capacity(envp[i].len() + 1);
+        let mut s = try_vec_capacity(envp[i].len() + 1)?;
         s.extend_from_slice(envp[i]);
         s.push(0);
         env_ptrs[i] = push_bytes(pml4, &mut sp, &s)?;
     }
     for i in (0..argc).rev() {
-        let mut s = alloc::vec::Vec::with_capacity(argv[i].len() + 1);
+        let mut s = try_vec_capacity(argv[i].len() + 1)?;
         s.extend_from_slice(argv[i]);
         s.push(0);
         argv_ptrs[i] = push_bytes(pml4, &mut sp, &s)?;
     }
     let exec_name = argv.first().copied().unwrap_or(b"/init");
-    let mut exec_buf = alloc::vec::Vec::with_capacity(exec_name.len() + 1);
+    let mut exec_buf = try_vec_capacity(exec_name.len() + 1)?;
     exec_buf.extend_from_slice(exec_name);
     exec_buf.push(0);
     let execfn = push_bytes(pml4, &mut sp, &exec_buf)?;
@@ -1171,10 +1198,20 @@ unsafe fn group_task() -> *mut sched::Task {
     }
     if (*t).thread != 0 {
         if let Some(l) = sched::task_mut((*t).tgid) {
-            if (*l).used != 0 {
+            // A slot index alone is not an identity: the leader may have been
+            // reaped and the slot reused by another process.  Require the
+            // same ABI, a leader, and the same group generation.
+            if (*l).used != 0
+                && (*l).thread == 0
+                && (*l).abi == ABI_LINUX
+                && (*l).id == (*t).tgid
+                && (*l).tgid == (*t).tgid
+                && (*l).group_gen == (*t).group_gen
+            {
                 return l;
             }
         }
+        // Orphaned sibling: never reinterpret another process's state.
     }
     t
 }
@@ -1265,7 +1302,10 @@ unsafe fn write_file_open(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len
             Err(_) => EIO as i64,
         };
     }
-    let mut data = alloc::vec![0u8; len];
+    let mut data = match try_zeroed_vec(len) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
     if copy_from_user(pml4, ptr, &mut data).is_err() {
         return EFAULT as i64;
     }
@@ -1787,7 +1827,7 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     if size == 0 || size > 8 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
-    let mut buf = alloc::vec![0u8; size];
+    let mut buf = try_zeroed_vec(size)?;
     let mut got = 0usize;
     while got < size {
         match crate::vfs::read_at(idx, got as u32, &mut buf[got..]) {
@@ -3989,6 +4029,7 @@ fn sys_clone(r: &LinuxRegs) -> i64 {
         };
         sched::set_abi(pid, ABI_LINUX);
         sched::set_linux_ids(pid, tgid, new_tid);
+        sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
         sched::set_fs_base(pid, child_fs);
         sched::set_clear_tid(pid, clear_tid);
@@ -4034,7 +4075,7 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
         }
     }
     if group {
-        sched::kill_group((*t).tgid, code);
+        sched::kill_group((*t).tgid, (*t).group_gen, code);
     }
     sched::task_exit(code)
 }
