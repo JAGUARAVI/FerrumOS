@@ -47,6 +47,9 @@ const SYS_SEND: u64 = 35;
 const SYS_RECV: u64 = 36;
 const SYS_RESOLVE: u64 = 37;
 const SYS_NETINFO: u64 = 38;
+const SYS_MOUNT: u64 = 39;
+const SYS_UMOUNT: u64 = 40;
+const SYS_MOUNTS: u64 = 41;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -105,6 +108,18 @@ pub struct Stat {
 }
 
 #[repr(C)]
+pub struct MountInfo {
+    pub point: [u8; 64],
+    pub source: [u8; 24],
+    pub kind: u8,
+    pub rw: u8,
+    pub _pad: [u8; 2],
+    pub refs: u32,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[repr(C)]
 pub struct PsEntry {
     pub pid: u32,
     pub ppid: u32,
@@ -132,7 +147,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
     }
     let ret = unsafe {
-        dispatch_raw(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, 0, 0)
+        dispatch_raw(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, 0)
     };
     frame.rax = ret as u64;
     sched::preempt_point();
@@ -173,7 +188,7 @@ unsafe fn dispatch_raw(
     b: u64,
     c: u64,
     d: u64,
-    _e: u64,
+    e: u64,
     _f: u64,
 ) -> i64 {
     {
@@ -249,6 +264,9 @@ unsafe fn dispatch_raw(
             SYS_RECV => sys_recv(a as i32, b, c as usize, d),
             SYS_RESOLVE => sys_resolve(a, b as usize, c),
             SYS_NETINFO => sys_netinfo(a),
+            SYS_MOUNT => sys_mount(a, b as usize, c, d as usize, e),
+            SYS_UMOUNT => sys_umount(a, b as usize),
+            SYS_MOUNTS => sys_mounts(a, b as usize),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -503,6 +521,7 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
             t.fds[i].node = idx;
             t.fds[i].offset = 0;
             t.fds[i].used = true;
+            crate::vfs::open_ref(idx);
             return i as i64;
         }
     }
@@ -523,6 +542,9 @@ unsafe fn sys_close(fd: i32) -> i64 {
         crate::pipe::FD_PIPE_WRITE => crate::pipe::close_write(f.pipe),
         crate::net::FD_SOCKET => crate::net::socket_close(f.pipe),
         _ => {}
+    }
+    if f.kind == crate::pipe::FD_FILE && f.used {
+        crate::vfs::release_ref(f.node);
     }
     t.fds[fd as usize] = crate::sched::Fd::new();
     0
@@ -911,9 +933,9 @@ unsafe fn sys_mkdir(path_ptr: u64, path_len: usize) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    match vfs::mkdir_p(path) {
+    match unsafe { vfs::mkdir_result(path) } {
         Ok(_) => 0,
-        Err(_) => EINVAL,
+        Err(e) => crate::mount::errno(e),
     }
 }
 
@@ -927,9 +949,9 @@ unsafe fn sys_unlink(path_ptr: u64, path_len: usize) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    match vfs::unlink(path) {
+    match unsafe { vfs::unlink_result(path) } {
         Ok(_) => 0,
-        Err(_) => ENOENT,
+        Err(e) => crate::mount::errno(e),
     }
 }
 
@@ -951,14 +973,120 @@ unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len
     if user::read_user(pml4, data_ptr, buf).is_err() {
         return EFAULT;
     }
-    let idx = match vfs::create_file_p(path) {
+    let idx = match unsafe { vfs::create_file_result(path) } {
         Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    match unsafe { vfs::write_node_result(idx, buf) } {
+        Ok(_) => data_len as i64,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mount syscalls (39..41)
+// ---------------------------------------------------------------------------
+
+unsafe fn sys_mount(
+    source_ptr: u64,
+    source_len: usize,
+    target_ptr: u64,
+    target_len: usize,
+    flags: u64,
+) -> i64 {
+    if flags & !1 != 0 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let src = match user::read_user_path(pml4, source_ptr, source_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let dst = match user::read_user_path(pml4, target_ptr, target_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let source = match core::str::from_utf8(&src[..source_len]) {
+        Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    match vfs::write_node(idx, buf) {
-        Ok(_) => data_len as i64,
-        Err(_) => ENOMEM,
+    let target = match core::str::from_utf8(&dst[..target_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let volume = match crate::block::source_volume(source) {
+        Ok(v) => v,
+        Err(crate::block::BlockError::NoDevice) => return -19, // ENODEV
+        Err(_) => return ENOENT,
+    };
+    match crate::vfs::mount_volume(volume, target, None, flags & 1 == 0) {
+        Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
     }
+}
+
+unsafe fn sys_umount(target_ptr: u64, target_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let buf = match user::read_user_path(pml4, target_ptr, target_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let target = match core::str::from_utf8(&buf[..target_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match crate::vfs::umount(target) {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_mounts(ptr: u64, max: usize) -> i64 {
+    let max = max.min(16);
+    let mut out: [MountInfo; 16] = [const {
+        MountInfo {
+            point: [0; 64],
+            source: [0; 24],
+            kind: 0,
+            rw: 0,
+            _pad: [0; 2],
+            refs: 0,
+            free_bytes: 0,
+            total_bytes: 0,
+        }
+    }; 16];
+    let mut n = 0usize;
+    for i in 0..crate::mount::MAX_MOUNTS {
+        if n >= max {
+            break;
+        }
+        let Some(s) = crate::mount::summary(i as u8) else { continue };
+        let point = s.point_str().as_bytes();
+        let src = s.source_str().as_bytes();
+        let pl = point.len().min(63);
+        let sl = src.len().min(23);
+        out[n].point[..pl].copy_from_slice(&point[..pl]);
+        out[n].source[..sl].copy_from_slice(&src[..sl]);
+        out[n].kind = match s.kind {
+            crate::mount::FsKind::Mem => 0,
+            crate::mount::FsKind::FerrumFs => 1,
+            crate::mount::FsKind::Fat32 => 2,
+        };
+        out[n].rw = s.rw as u8;
+        out[n].refs = s.refs;
+        out[n].free_bytes = s.free_bytes;
+        out[n].total_bytes = s.total_bytes;
+        n += 1;
+    }
+    let bytes = core::slice::from_raw_parts(
+        out.as_ptr() as *const u8,
+        n * core::mem::size_of::<MountInfo>(),
+    );
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ptr, bytes).is_err() {
+        return EFAULT;
+    }
+    n as i64
 }
 
 // ---------------------------------------------------------------------------

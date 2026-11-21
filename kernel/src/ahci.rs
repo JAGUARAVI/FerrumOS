@@ -359,6 +359,24 @@ impl Port {
         }
     }
 
+    /// Read one sector into a caller buffer (block-layer adapter).
+    pub fn read_sector_into(&self, lba: u64, out: &mut [u8]) -> Result<(), AhciError> {
+        let bytes = self.sector_size as usize;
+        if out.len() < bytes {
+            return Err(AhciError::BadRequest);
+        }
+        self.read_lba(lba)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.dma_pa as *const u8, out.as_mut_ptr(), bytes);
+        }
+        Ok(())
+    }
+
+    /// Write one sector from a caller buffer (block-layer adapter).
+    pub fn write_sector_from(&self, lba: u64, data: &[u8]) -> Result<(), AhciError> {
+        self.write_lba(lba, data)
+    }
+
     fn write_lba(&self, lba: u64, data: &[u8]) -> Result<(), AhciError> {
         // LBA 0 is never written, even if a caller asks for it.
         if lba == 0 || lba >= self.sectors {
@@ -919,6 +937,47 @@ fn snapshot() -> Option<Controller> {
 
 pub fn present() -> bool {
     snapshot().is_some()
+}
+
+/// Enumerate the AHCI ports that have a usable ATA disk.  `index` is the
+/// ordinal among disks, not the port number.  Returns
+/// `(port, sector_count, sector_size)`.
+pub fn disk_at(index: usize) -> Option<(u8, u64, u16)> {
+    let c = snapshot()?;
+    let mut n = 0usize;
+    for i in 0..MAX_PORTS {
+        if let Some(p) = c.ports[i] {
+            if n == index {
+                return Some((p.index, p.sectors, p.sector_size as u16));
+            }
+            n += 1;
+        }
+    }
+    None
+}
+
+pub fn disk_count() -> usize {
+    let Some(c) = snapshot() else { return 0 };
+    let mut n = 0usize;
+    for i in 0..MAX_PORTS {
+        if c.ports[i].is_some() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// One sector through the AHCI DMA path.  `port` is the Px port number.
+pub fn read_port_sector(port: usize, lba: u64, out: &mut [u8]) -> Result<(), AhciError> {
+    let c = snapshot().ok_or(AhciError::NoController)?;
+    let p = c.port(port).ok_or(AhciError::NoDisk)?;
+    p.read_sector_into(lba, out)
+}
+
+pub fn write_port_sector(port: usize, lba: u64, data: &[u8]) -> Result<(), AhciError> {
+    let c = snapshot().ok_or(AhciError::NoController)?;
+    let p = c.port(port).ok_or(AhciError::NoDisk)?;
+    p.write_sector_from(lba, data)
 }
 
 /// `ahci info`: controller and per-port disk identity.

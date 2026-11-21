@@ -223,6 +223,10 @@ fn execute(text: &str) {
             crate::kprintln!("  linux-dyn [path]     run a dynamic Linux ELF through the in-tree ld.so");
             crate::kprintln!("  disk                 persistent filesystem status");
             crate::kprintln!("  dls|dcat|dwrite|dmkdir|drm  manipulate /disk");
+            crate::kprintln!("  blk                  block devices and MBR volumes");
+            crate::kprintln!("  mount                list mounts (also: mounts)");
+            crate::kprintln!("  mount <src> <dir> [ro] [-t fat32|ferrumfs]");
+            crate::kprintln!("  umount <dir>         unmount (EBUSY when open/non-empty)");
             crate::kprintln!("  clear | history      terminal helpers");
             crate::kprintln!("  reboot | shutdown    power management");
         }
@@ -368,6 +372,30 @@ fn execute(text: &str) {
         "linux" => linux_run(n, &args),
         "linux-dyn" => linux_run_dynamic(n, &args),
         "disk" => disk_info(),
+        "blk" => crate::diskfs::print_blocks(),
+        "mount" => {
+            if n == 1 {
+                print_mounts();
+            } else if n >= 3 {
+                mount_cmd(args[1], args[2], &args[3..n]);
+            } else {
+                crate::kprintln!("usage: mount <source> <mountpoint> [ro] [-t fat32|ferrumfs]");
+            }
+        }
+        "mounts" => print_mounts(),
+        "umount" | "unmount" => {
+            if n > 1 {
+                match unsafe { crate::vfs::umount(args[1]) } {
+                    Ok(()) => crate::kprintln!("umount: {} detached", args[1]),
+                    Err(crate::mount::Error::Busy) => {
+                        crate::kprintln!("umount: {}: device busy (EBUSY)", args[1])
+                    }
+                    Err(e) => crate::kprintln!("umount: {}: {:?}", args[1], e),
+                }
+            } else {
+                crate::kprintln!("usage: umount <mountpoint>");
+            }
+        }
         "dls" => disk_ls(if n > 1 { args[1] } else { "/" }),
         "dcat" => {
             if n > 1 { disk_cat(args[1]) } else { crate::kprintln!("usage: dcat <path>") }
@@ -546,6 +574,127 @@ fn disk_info() {
             total_i
         );
     }
+}
+
+fn mount_cmd(source: &str, target: &str, opts: &[&str]) {
+    let mut rw = true;
+    let mut kind: Option<crate::mount::FsKind> = None;
+    let mut i = 0usize;
+    while i < opts.len() {
+        match opts[i] {
+            "ro" | "-ro" => rw = false,
+            "rw" | "-rw" => rw = true,
+            "-o" => {
+                i += 1;
+                if i < opts.len() {
+                    if opts[i] == "ro" {
+                        rw = false;
+                    } else if opts[i] == "rw" {
+                        rw = true;
+                    } else {
+                        crate::kprintln!("mount: unknown -o option '{}'", opts[i]);
+                        return;
+                    }
+                }
+            }
+            "-t" => {
+                i += 1;
+                if i < opts.len() {
+                    kind = match opts[i] {
+                        "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
+                        "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
+                        "auto" => None,
+                        other => {
+                            crate::kprintln!("mount: unknown filesystem '{}'", other);
+                            return;
+                        }
+                    };
+                }
+            }
+            other if other.starts_with("-t") => {
+                kind = match &other[2..] {
+                    "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
+                    "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
+                    _ => {
+                        crate::kprintln!("mount: unknown filesystem '{}'", &other[2..]);
+                        return;
+                    }
+                };
+            }
+            other => {
+                crate::kprintln!("mount: unknown option '{}'", other);
+                return;
+            }
+        }
+        i += 1;
+    }
+    let volume = match crate::block::source_volume(source) {
+        Ok(v) => v,
+        Err(crate::block::BlockError::NoDevice) => {
+            crate::kprintln!("mount: no such block device '{}'", source);
+            return;
+        }
+        Err(_) => {
+            crate::kprintln!("mount: '{}' has no matching partition", source);
+            return;
+        }
+    };
+    match unsafe { crate::vfs::mount_volume(volume, target, kind, rw) } {
+        Ok(m) => {
+            let kind = crate::mount::summary(m)
+                .map(|s| s.kind.name())
+                .unwrap_or("?");
+            crate::kprintln!(
+                "mount: {} on {} ({}{})",
+                source,
+                target,
+                kind,
+                if rw { ", rw" } else { ", ro" }
+            );
+        }
+        Err(crate::mount::Error::NoSpace) => crate::kprintln!("mount: no free mount slots"),
+        Err(crate::mount::Error::Exists) => {
+            crate::kprintln!("mount: {} already has a filesystem", target)
+        }
+        Err(crate::mount::Error::Busy) => {
+            crate::kprintln!("mount: {}: volume already mounted or directory not empty", target)
+        }
+        Err(e) => crate::kprintln!("mount: {}: {:?}", target, e),
+    }
+}
+
+fn print_mounts() {
+    crate::kprintln!("MOUNT            SOURCE       TYPE       MODE REFS   FREE/TOTAL");
+    for i in 0..crate::mount::MAX_MOUNTS {
+        let Some(s) = crate::mount::summary(i as u8) else { continue };
+        if s.total_bytes == 0 {
+            crate::kprintln!(
+                "{:<16} {:<12} {:<10} {:<4} {:<6} -",
+                s.point_str(),
+                s.source_str(),
+                s.kind.name(),
+                if s.rw { "rw" } else { "ro" },
+                s.refs
+            );
+        } else {
+            crate::kprintln!(
+                "{:<16} {:<12} {:<10} {:<4} {:<6} {}M/{}M",
+                s.point_str(),
+                s.source_str(),
+                s.kind.name(),
+                if s.rw { "rw" } else { "ro" },
+                s.refs,
+                s.free_bytes / 1024 / 1024,
+                s.total_bytes / 1024 / 1024
+            );
+        }
+    }
+    crate::kprintln!(
+        "{} mount(s), {} block device(s), {} volume(s)",
+        crate::vfs::mount_count(),
+        crate::block::device_count(),
+        crate::block::volume_count()
+    );
 }
 
 fn disk_ls(path: &str) {

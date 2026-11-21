@@ -1,202 +1,145 @@
-//! Kernel-side mount of the persistent FerrumFS partition (MBR type 0x99)
-//! over the Rust ATA PIO driver.
+//! Compatibility facade for the persistent FerrumFS mount at `/disk`.
+//!
+//! The real mount table lives in [`crate::mount`] and the namespace in
+//! [`crate::vfs`].  This module keeps the historical `dls`/`dcat`/`dwrite`
+//! shell commands working while routing every operation through the generic
+//! VFS, so behaviour and error codes match `ls`/`cat`/`write`.
 
-use crate::ata::{Ata, PARTITION_TYPE_FERRUMFS};
-use crate::ferrumfs::{BlockDevice, BlockError, DirEntry, Fs, FsError, Stat, BLOCK_SIZE};
-use crate::sync::IrqSpinLock;
+use crate::block;
+use crate::mount::{self, Error};
+use crate::vfs;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub struct OwnedBlock {
-    ata: Ata,
-    start_lba: u32,
-    blocks: u32,
-}
+static READY: AtomicBool = AtomicBool::new(false);
 
-impl OwnedBlock {
-    fn new(ata: Ata, start_lba: u32, sectors: u32) -> Option<Self> {
-        if sectors < 8 {
-            return None;
-        }
-        let blocks = sectors / 8;
-        Some(OwnedBlock {
-            ata,
-            start_lba,
-            blocks,
-        })
-    }
-}
-
-impl BlockDevice for OwnedBlock {
-    fn block_count(&mut self) -> u64 {
-        self.blocks as u64
-    }
-
-    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.blocks as u64 {
-            return Err(BlockError::OutOfRange);
-        }
-        let start = self
-            .start_lba
-            .checked_add((lba as u32).checked_mul(8).ok_or(BlockError::OutOfRange)?)
-            .ok_or(BlockError::OutOfRange)?;
-        self.ata
-            .read_sectors(start, 8, &mut buf[..])
-            .map_err(|_| BlockError::Io)
-    }
-
-    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.blocks as u64 {
-            return Err(BlockError::OutOfRange);
-        }
-        let start = self
-            .start_lba
-            .checked_add((lba as u32).checked_mul(8).ok_or(BlockError::OutOfRange)?)
-            .ok_or(BlockError::OutOfRange)?;
-        self.ata
-            .write_sectors(start, 8, &buf[..])
-            .map_err(|_| BlockError::Io)
-    }
-
-    fn flush(&mut self) -> Result<(), BlockError> {
-        self.ata.flush().map_err(|_| BlockError::Io)
-    }
-}
-
-static DISK_LOCK: IrqSpinLock = IrqSpinLock::new();
-static MOUNTED: AtomicBool = AtomicBool::new(false);
-static mut FS: Option<Fs<OwnedBlock>> = None;
-
+/// Probe block devices and auto-mount the FerrumFS partition at `/disk` plus
+/// the FAT32 ESP read-only at `/esp`.
 pub fn init() -> bool {
-    let Some(ata) = Ata::init() else {
-        crate::kprintln!("  disk: no ATA drive; persistent filesystem disabled");
-        return false;
-    };
-    let Some((start, sectors)) = ata.find_partition(PARTITION_TYPE_FERRUMFS) else {
-        crate::kprintln!("  disk: ATA present, no FerrumFS partition (type 0x99)");
-        return false;
-    };
-    let Some(dev) = OwnedBlock::new(ata, start, sectors) else {
-        crate::kprintln!("  disk: invalid FerrumFS partition");
-        return false;
-    };
-    let mut fs = match Fs::mount(dev) {
-        Ok(fs) => fs,
-        Err(e) => {
-            crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e);
-            return false;
-        }
-    };
-    fs.set_time(0);
-    let free_blocks = fs.free_blocks();
-    let free_inodes = fs.free_inodes();
-    let _g = DISK_LOCK.lock();
-    unsafe {
-        FS = Some(fs);
-    }
-    MOUNTED.store(true, Ordering::SeqCst);
-    crate::kprintln!(
-        "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
-        (sectors as u64 * 512) / 1024 / 1024,
-        free_blocks,
-        free_inodes
-    );
-    true
+    let ok = unsafe { vfs::mount_boot() };
+    READY.store(mount::find("/disk").is_some(), Ordering::SeqCst);
+    let _ = ok;
+    mounted()
 }
 
 pub fn mounted() -> bool {
-    MOUNTED.load(Ordering::SeqCst)
+    mount::find("/disk").is_some()
 }
 
-fn with_fs<R>(f: impl FnOnce(&mut Fs<OwnedBlock>) -> R) -> Option<R> {
-    if !mounted() {
-        return None;
+fn abs_path<'a>(path: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+    let p = path.trim_matches('/');
+    let mut pos = 0usize;
+    for &b in b"/disk" {
+        buf[pos] = b;
+        pos += 1;
     }
-    let _g = DISK_LOCK.lock();
-    unsafe {
-        let fs = (*core::ptr::addr_of_mut!(FS)).as_mut()?;
-        Some(f(fs))
+    if !p.is_empty() {
+        if pos + 1 + p.len() >= buf.len() {
+            return None;
+        }
+        buf[pos] = b'/';
+        pos += 1;
+        buf[pos..pos + p.len()].copy_from_slice(p.as_bytes());
+        pos += p.len();
     }
+    core::str::from_utf8(&buf[..pos]).ok()
 }
 
-pub fn stat_ino(ino: u32) -> Option<Stat> {
-    with_fs(|fs| fs.stat(ino).ok())?
-}
-
-pub fn read_ino(ino: u32, offset: u32, out: &mut [u8]) -> Result<usize, FsError> {
-    with_fs(|fs| fs.read_at(ino, offset, out)).unwrap_or(Err(FsError::Io))
-}
-
-pub fn lookup(path: &str) -> Option<Stat> {
-    with_fs(|fs| fs.lookup(path).ok().and_then(|ino| fs.stat(ino).ok()))?
-}
-
-pub fn read(path: &str, out: &mut [u8]) -> Result<usize, FsError> {
-    with_fs(|fs| {
-        let ino = fs.lookup(path)?;
-        let st = fs.stat(ino)?;
-        if st.mode & crate::ferrumfs::S_IFMT == crate::ferrumfs::S_IFDIR {
-            return Err(FsError::NotDirectory);
-        }
-        let mut total = 0usize;
-        while total < out.len() {
-            let n = fs.read_at(ino, total as u32, &mut out[total..])?;
-            if n == 0 {
-                break;
-            }
-            total += n;
-        }
-        Ok(total)
-    })
-    .unwrap_or(Err(FsError::Io))
-}
-
-pub fn write(path: &str, data: &[u8]) -> Result<(), FsError> {
-    with_fs(|fs| {
-        let ino = match fs.lookup(path) {
-            Ok(i) => i,
-            Err(FsError::NotFound) => {
-                let (parent, name) = fs.parent_of(path)?;
-                fs.create_file(parent, name)?
-            }
+pub fn read(path: &str, out: &mut [u8]) -> Result<usize, Error> {
+    let mut buf = [0u8; 256];
+    let abs = abs_path(path, &mut buf).ok_or(Error::NameTooLong)?;
+    let idx = unsafe { vfs::lookup_result(abs) }?;
+    let mut total = 0usize;
+    while total < out.len() {
+        match unsafe { vfs::read_at_result(idx, total as u32, &mut out[total..]) } {
+            Ok(0) => break,
+            Ok(n) => total += n,
             Err(e) => return Err(e),
-        };
-        fs.write_file(ino, data)?;
-        fs.sync()
-    })
-    .unwrap_or(Err(FsError::Io))
+        }
+    }
+    Ok(total)
 }
 
-pub fn create_dir(path: &str) -> Result<(), FsError> {
-    with_fs(|fs| fs.mkdir_p(path).map(|_| ())).unwrap_or(Err(FsError::Io))
+pub fn write(path: &str, data: &[u8]) -> Result<(), Error> {
+    let mut buf = [0u8; 256];
+    let abs = abs_path(path, &mut buf).ok_or(Error::NameTooLong)?;
+    let idx = unsafe { vfs::create_file_result(abs) }?;
+    unsafe { vfs::write_node_result(idx, data) }
 }
 
-pub fn unlink(path: &str) -> Result<(), FsError> {
-    with_fs(|fs| {
-        let (parent, name) = fs.parent_of(path)?;
-        fs.unlink(parent, name)
-    })
-    .unwrap_or(Err(FsError::Io))
+pub fn create_dir(path: &str) -> Result<(), Error> {
+    let mut buf = [0u8; 256];
+    let abs = abs_path(path, &mut buf).ok_or(Error::NameTooLong)?;
+    unsafe { vfs::mkdir_result(abs).map(|_| ()) }
 }
 
-pub fn list<F: FnMut(&str, u32, bool)>(path: &str, mut callback: F) -> Result<(), FsError> {
-    with_fs(|fs| {
-        let dir = fs.lookup(path)?;
-        fs.list(dir, |e: DirEntry<'_>| {
-            if let Ok(name) = core::str::from_utf8(e.name) {
-                callback(name, e.ino, e.file_type == crate::ferrumfs::FT_DIR);
-            }
-        })
-    })
-    .unwrap_or(Err(FsError::Io))
+pub fn unlink(path: &str) -> Result<(), Error> {
+    let mut buf = [0u8; 256];
+    let abs = abs_path(path, &mut buf).ok_or(Error::NameTooLong)?;
+    unsafe { vfs::unlink_result(abs) }
+}
+
+pub fn list<F: FnMut(&str, u32, bool)>(path: &str, mut callback: F) -> Result<(), Error> {
+    let mut buf = [0u8; 256];
+    let abs = abs_path(path, &mut buf).ok_or(Error::NameTooLong)?;
+    let dir = unsafe { vfs::lookup_result(abs) }?;
+    if !vfs::is_dir(dir) {
+        return Err(Error::NotDirectory);
+    }
+    let mut cur = vfs::first_child(dir);
+    while cur != u16::MAX {
+        let name = vfs::node_name(cur);
+        if let Ok(s) = core::str::from_utf8(name) {
+            callback(s, cur as u32, vfs::is_dir(cur));
+        }
+        cur = vfs::next_sibling(cur);
+    }
+    Ok(())
 }
 
 pub fn info() -> Option<(u32, u32, u32, u32)> {
-    with_fs(|fs| {
-        (
-            fs.free_blocks(),
-            fs.free_inodes(),
-            fs.total_blocks(),
-            fs.inode_count(),
-        )
-    })
+    let m = mount::find("/disk")?;
+    let s = mount::summary(m)?;
+    let blocks = ferrumfs_blocks(&s);
+    let (free_i, total_i) = mount::free_inodes(m).unwrap_or((0, 0));
+    Some((blocks.0, free_i, blocks.1, total_i))
+}
+
+fn ferrumfs_blocks(s: &mount::Summary) -> (u32, u32) {
+    let bs = crate::ferrumfs::BLOCK_SIZE as u64;
+    (
+        (s.free_bytes / bs) as u32,
+        (s.total_bytes / bs) as u32,
+    )
+}
+
+/// Human-readable block-layer inventory for the `blk` shell command.
+pub fn print_blocks() {
+    crate::kprintln!("block devices:");
+    for i in 0..block::device_count() {
+        if let Some(d) = block::device(i) {
+            crate::kprintln!(
+                "  {:<6} {} sectors x {} B{}",
+                d.name_str(),
+                d.sectors,
+                d.sector_size,
+                if d.read_only { " (ro)" } else { "" }
+            );
+        }
+    }
+    crate::kprintln!("volumes:");
+    for i in 0..block::volume_count() {
+        if let Some(v) = block::volume(i) {
+            if let Some(d) = block::device(v.dev as usize) {
+                crate::kprintln!(
+                    "  {}:{}  start={} sectors={} type={:#04x}{}",
+                    d.name_str(),
+                    v.part,
+                    v.start_lba,
+                    v.sectors,
+                    v.ty,
+                    if v.part == 0 { " (whole disk)" } else { "" }
+                );
+            }
+        }
+    }
 }

@@ -1,0 +1,1476 @@
+//! FAT32: read/write driver with VFAT long names.
+//!
+//! Supported: mount/validate, directory listing, case-insensitive lookup,
+//! 8.3 and VFAT LFN entries, file read, create/truncate/write, mkdir, unlink,
+//! cluster allocation, both FAT copies and FSInfo updates.
+//!
+//! Deliberately unsupported: FAT12/FAT16, sectors other than 512 bytes,
+//! non-ASCII long names (decoded as `?`), fragmented directory-entry spans
+//! for a single long name (the SFN+LFN run must fit one cluster), rename,
+//! chkdsk, and any journal.  Every on-disk offset is bounds-checked; corrupt
+//! images produce an error, never a panic.
+
+use crate::block::{BlockError, VolumeDevice};
+use core::cmp;
+
+pub const ATTR_READ_ONLY: u8 = 0x01;
+pub const ATTR_HIDDEN: u8 = 0x02;
+pub const ATTR_SYSTEM: u8 = 0x04;
+pub const ATTR_VOLUME_ID: u8 = 0x08;
+pub const ATTR_DIRECTORY: u8 = 0x10;
+pub const ATTR_ARCHIVE: u8 = 0x20;
+pub const ATTR_LFN: u8 = 0x0F;
+
+const FAT_EOC: u32 = 0x0FFF_FFFF;
+const FAT_BAD: u32 = 0x0FFF_FFF7;
+const FAT_MASK: u32 = 0x0FFF_FFFF;
+const MIN_FAT32_CLUSTERS: u32 = 65_525;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FatError {
+    Io,
+    BadBpb,
+    Unsupported,
+    Corrupt,
+    NotFound,
+    Exists,
+    NotDirectory,
+    IsDirectory,
+    NoSpace,
+    ReadOnly,
+    InvalidName,
+    NameTooLong,
+    NotEmpty,
+    TooLarge,
+}
+
+impl From<BlockError> for FatError {
+    fn from(e: BlockError) -> Self {
+        match e {
+            BlockError::ReadOnly => FatError::ReadOnly,
+            _ => FatError::Io,
+        }
+    }
+}
+
+/// Location of a directory entry.  `dir` is the first cluster of the parent
+/// directory; `index` is the 32-byte slot index inside that directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    pub dir: u32,
+    pub index: u32,
+}
+
+pub const ROOT_ID: FileId = FileId { dir: 0, index: 0 };
+
+#[derive(Clone, Copy)]
+pub struct FatEntry {
+    pub id: FileId,
+    pub name: [u8; 255],
+    pub name_len: usize,
+    pub attr: u8,
+    pub first_cluster: u32,
+    pub size: u32,
+    /// First slot of the LFN run (equals `id.index` when there is no LFN).
+    pub slot_start: u32,
+    pub sfn: [u8; 11],
+}
+
+impl FatEntry {
+    pub fn is_dir(&self) -> bool {
+        self.attr & ATTR_DIRECTORY != 0
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+}
+
+pub struct Fat32 {
+    dev: VolumeDevice,
+    bytes_per_sector: u16,
+    sectors_per_cluster: u8,
+    reserved: u16,
+    num_fats: u8,
+    fat_size: u32,
+    root_cluster: u32,
+    total_sectors: u32,
+    first_data_sector: u32,
+    cluster_count: u32,
+    fsinfo_sector: u16,
+    fsinfo_valid: bool,
+    backup_boot: u16,
+    free_clusters: u32,
+    next_free: u32,
+    wtime: u16,
+    wdate: u16,
+    dirty: bool,
+}
+
+impl Fat32 {
+    pub fn mount(dev: VolumeDevice) -> Result<Self, FatError> {
+        let mut b = [0u8; 512];
+        dev.read_sectors(0, 1, &mut b)?;
+        if dev.sector_size() != 512 {
+            return Err(FatError::Unsupported);
+        }
+        if b[510] != 0x55 || b[511] != 0xAA {
+            return Err(FatError::BadBpb);
+        }
+        let bps = u16::from_le_bytes([b[0x0B], b[0x0C]]);
+        let spc = b[0x0D];
+        let reserved = u16::from_le_bytes([b[0x0E], b[0x0F]]);
+        let num_fats = b[0x10];
+        let root_entries = u16::from_le_bytes([b[0x11], b[0x12]]);
+        let total16 = u16::from_le_bytes([b[0x13], b[0x14]]) as u32;
+        let media = b[0x15];
+        let total32 = u32::from_le_bytes([b[0x20], b[0x21], b[0x22], b[0x23]]);
+        let fat_size = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
+        let root_cluster = u32::from_le_bytes([b[0x2C], b[0x2D], b[0x2E], b[0x2F]]);
+        let fsinfo_sector = u16::from_le_bytes([b[0x30], b[0x31]]);
+        let backup_boot = u16::from_le_bytes([b[0x32], b[0x33]]);
+        let fs_type = &b[0x52..0x5A];
+
+        if bps != 512 || spc == 0 || spc & (spc - 1) != 0 {
+            return Err(FatError::Unsupported);
+        }
+        if reserved == 0 || num_fats == 0 || num_fats > 4 || fat_size == 0 {
+            return Err(FatError::BadBpb);
+        }
+        if media < 0xF0 || root_entries != 0 {
+            return Err(FatError::BadBpb);
+        }
+        if fs_type != b"FAT32   " && fs_type != b"FAT32 \0\0\0" {
+            // Some formatters use the field loosely; the geometry below is
+            // authoritative, but a FAT16 label is a hard rejection.
+            if fs_type.starts_with(b"FAT12") || fs_type.starts_with(b"FAT16") {
+                return Err(FatError::Unsupported);
+            }
+        }
+        let total_sectors = if total16 != 0 { total16 } else { total32 };
+        if total_sectors == 0 {
+            return Err(FatError::BadBpb);
+        }
+        let root_dir_sectors = 0u32; // FAT32 root is a cluster chain.
+        let first_data = reserved as u32
+            + (num_fats as u32)
+                .checked_mul(fat_size)
+                .ok_or(FatError::BadBpb)?
+                + root_dir_sectors;
+        if first_data >= total_sectors {
+            return Err(FatError::BadBpb);
+        }
+        let data_sectors = total_sectors - first_data;
+        let cluster_count = data_sectors / spc as u32;
+        if cluster_count < MIN_FAT32_CLUSTERS {
+            return Err(FatError::Unsupported);
+        }
+        if root_cluster < 2 || root_cluster >= cluster_count + 2 {
+            return Err(FatError::BadBpb);
+        }
+        let fat_entries = (fat_size as u64) * 512 / 4;
+        if fat_entries < cluster_count as u64 + 2 {
+            return Err(FatError::BadBpb);
+        }
+        let dev_sectors = dev.sector_count();
+        if total_sectors as u64 > dev_sectors {
+            return Err(FatError::BadBpb);
+        }
+
+        let mut fs = Fat32 {
+            dev,
+            bytes_per_sector: 512,
+            sectors_per_cluster: spc,
+            reserved,
+            num_fats,
+            fat_size,
+            root_cluster,
+            total_sectors,
+            first_data_sector: first_data,
+            cluster_count,
+            fsinfo_sector,
+            fsinfo_valid: false,
+            backup_boot,
+            free_clusters: 0,
+            next_free: 2,
+            wtime: 0,
+            wdate: (2020u16 - 1980) << 9 | (1 << 5) | 1,
+            dirty: false,
+        };
+        fs.load_fsinfo()?;
+        fs.validate_root()?;
+        Ok(fs)
+    }
+
+    /// Walk the root directory once at mount time.  This rejects cyclic
+    /// chains, out-of-range start clusters, and nonsense zero-cluster files
+    /// before any caller can see a partially usable volume.
+    fn validate_root(&mut self) -> Result<(), FatError> {
+        let max_cluster = self.cluster_count + 2;
+        // Follow the whole root chain first: a directory scan may stop at the
+        // first 0x00 entry and never notice a cyclic chain beyond it.
+        let mut c = self.root_cluster;
+        let mut prev = 0u32;
+        let mut guard = 0u32;
+        loop {
+            let next = self.fat_get(c)?;
+            if next >= 0x0FFF_FFF8 {
+                break;
+            }
+            if next == 0 || next == FAT_BAD || next < 2 || next >= max_cluster {
+                return Err(FatError::Corrupt);
+            }
+            if next == c || next == prev {
+                return Err(FatError::Corrupt);
+            }
+            prev = c;
+            c = next;
+            guard += 1;
+            if guard > self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
+        }
+        let mut bad = false;
+        self.scan_dir(self.root_cluster, |e| {
+            if e.first_cluster != 0
+                && (e.first_cluster < 2 || e.first_cluster >= max_cluster)
+            {
+                bad = true;
+                return false;
+            }
+            if !e.is_dir() && e.size > 0 && e.first_cluster == 0 {
+                bad = true;
+                return false;
+            }
+            if e.name_len == 0 || e.name_len > 255 {
+                bad = true;
+                return false;
+            }
+            true
+        })?;
+        if bad {
+            return Err(FatError::Corrupt);
+        }
+        Ok(())
+    }
+
+    pub fn root_id(&self) -> FileId {
+        ROOT_ID
+    }
+
+    pub fn cluster_count(&self) -> u32 {
+        self.cluster_count
+    }
+
+    pub fn free_clusters(&self) -> u32 {
+        self.free_clusters
+    }
+
+    pub fn sectors_per_cluster(&self) -> u8 {
+        self.sectors_per_cluster
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.dev.is_read_only()
+    }
+
+    /// Stamp created/written entries with the RTC date/time.
+    pub fn set_datetime(&mut self, year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) {
+        let y = year.clamp(1980, 2107) - 1980;
+        let m = month.clamp(1, 12) as u16;
+        let d = day.clamp(1, 31) as u16;
+        self.wdate = (y << 9) | (m << 5) | d;
+        let h = hour.min(23) as u16;
+        let mi = minute.min(59) as u16;
+        let s = (second.min(59) / 2) as u16;
+        self.wtime = (h << 11) | (mi << 5) | s;
+    }
+
+    // -- raw I/O ------------------------------------------------------------
+
+    fn cluster_bytes(&self) -> u32 {
+        self.sectors_per_cluster as u32 * 512
+    }
+
+    fn entries_per_cluster(&self) -> u32 {
+        self.cluster_bytes() / 32
+    }
+
+    fn valid_cluster(&self, c: u32) -> bool {
+        c >= 2 && c < self.cluster_count + 2
+    }
+
+    fn cluster_sector(&self, c: u32) -> u64 {
+        self.first_data_sector as u64
+            + (c as u64 - 2) * self.sectors_per_cluster as u64
+    }
+
+    fn read_sector(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<(), FatError> {
+        if lba >= self.total_sectors as u64 {
+            return Err(FatError::Corrupt);
+        }
+        self.dev.read_sectors(lba, 1, &mut out[..]).map_err(FatError::from)
+    }
+
+    fn write_sector(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if lba >= self.total_sectors as u64 {
+            return Err(FatError::Corrupt);
+        }
+        self.dev
+            .write_sectors(lba, 1, &data[..])
+            .map_err(FatError::from)
+    }
+
+    // -- FAT chain ----------------------------------------------------------
+
+    fn fat_sector(&self, cluster: u32) -> (u64, usize) {
+        let entry = cluster as u64 * 4;
+        let sector = entry / 512;
+        let off = (entry % 512) as usize;
+        (self.reserved as u64 + sector, off)
+    }
+
+    fn fat_get(&mut self, cluster: u32) -> Result<u32, FatError> {
+        if cluster >= self.cluster_count + 2 {
+            return Err(FatError::Corrupt);
+        }
+        let (sector, off) = self.fat_sector(cluster);
+        let mut buf = [0u8; 512];
+        self.read_sector(sector, &mut buf)?;
+        let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        Ok(v & FAT_MASK)
+    }
+
+    fn fat_set(&mut self, cluster: u32, value: u32) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if cluster >= self.cluster_count + 2 {
+            return Err(FatError::Corrupt);
+        }
+        let (sector, off) = self.fat_sector(cluster);
+        let mut buf = [0u8; 512];
+        // Update every FAT copy; this is the safe interoperable choice even
+        // when BPB.ext_flags says mirroring is disabled.
+        for copy in 0..self.num_fats as u32 {
+            let at = sector + copy as u64 * self.fat_size as u64;
+            self.read_sector(at, &mut buf)?;
+            let old = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+            let merged = (old & 0xF000_0000) | (value & FAT_MASK);
+            buf[off..off + 4].copy_from_slice(&merged.to_le_bytes());
+            self.write_sector(at, &buf)?;
+        }
+        Ok(())
+    }
+
+    fn next_cluster(&mut self, cluster: u32) -> Result<Option<u32>, FatError> {
+        let v = self.fat_get(cluster)?;
+        if v >= 0x0FFF_FFF8 {
+            return Ok(None);
+        }
+        if v == 0 || v == FAT_BAD || v < 2 || v >= self.cluster_count + 2 {
+            return Err(FatError::Corrupt);
+        }
+        if v == cluster {
+            return Err(FatError::Corrupt);
+        }
+        Ok(Some(v))
+    }
+
+    fn walk_chain(&mut self, first: u32, steps: u32) -> Result<u32, FatError> {
+        if !self.valid_cluster(first) || steps > self.cluster_count {
+            return Err(FatError::Corrupt);
+        }
+        let mut c = first;
+        let mut prev = 0u32;
+        for _ in 0..steps {
+            let n = self.next_cluster(c)?.ok_or(FatError::Corrupt)?;
+            if n == prev {
+                return Err(FatError::Corrupt);
+            }
+            prev = c;
+            c = n;
+        }
+        Ok(c)
+    }
+
+    fn alloc_cluster(&mut self) -> Result<u32, FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if self.free_clusters == 0 {
+            return Err(FatError::NoSpace);
+        }
+        let start = if self.next_free >= 2 && self.next_free < self.cluster_count + 2 {
+            self.next_free
+        } else {
+            2
+        };
+        for pass in 0..2 {
+            let (lo, hi) = if pass == 0 {
+                (start, self.cluster_count + 2)
+            } else {
+                (2, start)
+            };
+            for c in lo..hi {
+                if self.fat_get(c)? == 0 {
+                    self.fat_set(c, FAT_EOC)?;
+                    self.free_clusters = self.free_clusters.saturating_sub(1);
+                    self.next_free = if c + 1 < self.cluster_count + 2 {
+                        c + 1
+                    } else {
+                        2
+                    };
+                    self.dirty = true;
+                    return Ok(c);
+                }
+            }
+        }
+        self.free_clusters = 0;
+        Err(FatError::NoSpace)
+    }
+
+    fn free_chain(&mut self, first: u32) -> Result<(), FatError> {
+        if first == 0 {
+            return Ok(());
+        }
+        if !self.valid_cluster(first) {
+            return Err(FatError::Corrupt);
+        }
+        let mut c = first;
+        let mut prev = 0u32;
+        let mut guard = 0u32;
+        loop {
+            if guard > self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
+            guard += 1;
+            let next = self.fat_get(c)?;
+            if next >= 2 && next == prev {
+                return Err(FatError::Corrupt);
+            }
+            prev = c;
+            self.fat_set(c, 0)?;
+            self.free_clusters = cmp::min(self.free_clusters.saturating_add(1), self.cluster_count);
+            self.dirty = true;
+            if next >= 0x0FFF_FFF8 {
+                return Ok(());
+            }
+            if next == 0 || next == FAT_BAD || !self.valid_cluster(next) {
+                return Err(FatError::Corrupt);
+            }
+            c = next;
+        }
+    }
+
+    fn zero_cluster(&mut self, cluster: u32) -> Result<(), FatError> {
+        let zero = [0u8; 512];
+        let base = self.cluster_sector(cluster);
+        for s in 0..self.sectors_per_cluster as u64 {
+            self.write_sector(base + s, &zero)?;
+        }
+        Ok(())
+    }
+
+    // -- FSInfo -------------------------------------------------------------
+
+    fn load_fsinfo(&mut self) -> Result<(), FatError> {
+        self.fsinfo_valid = false;
+        if self.fsinfo_sector == 0 || self.fsinfo_sector as u32 >= self.reserved as u32 {
+            return Ok(());
+        }
+        let mut b = [0u8; 512];
+        self.read_sector(self.fsinfo_sector as u64, &mut b)?;
+        let a = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let c = u32::from_le_bytes([b[0x1E4], b[0x1E5], b[0x1E6], b[0x1E7]]);
+        let d = u32::from_le_bytes([b[0x1FC], b[0x1FD], b[0x1FE], b[0x1FF]]);
+        if a != 0x4161_5252 || c != 0x6141_7272 || d != 0xAA55_0000 {
+            self.free_clusters = self.count_free()?;
+            return Ok(());
+        }
+        let free = u32::from_le_bytes([b[0x1E8], b[0x1E9], b[0x1EA], b[0x1EB]]);
+        let next = u32::from_le_bytes([b[0x1EC], b[0x1ED], b[0x1EE], b[0x1EF]]);
+        self.fsinfo_valid = true;
+        if free != 0xFFFF_FFFF && free <= self.cluster_count {
+            self.free_clusters = free;
+        } else {
+            self.free_clusters = self.count_free()?;
+        }
+        if next >= 2 && next < self.cluster_count + 2 {
+            self.next_free = next;
+        }
+        Ok(())
+    }
+
+    fn count_free(&mut self) -> Result<u32, FatError> {
+        let mut free = 0u32;
+        let entries_per_sector = 128u32;
+        let sectors = (self.cluster_count + 2).div_ceil(entries_per_sector);
+        let mut buf = [0u8; 512];
+        for s in 0..sectors {
+            let lba = self.reserved as u64 + s as u64;
+            self.read_sector(lba, &mut buf)?;
+            for i in 0..entries_per_sector {
+                let c = s * entries_per_sector + i;
+                if c < 2 || c >= self.cluster_count + 2 {
+                    continue;
+                }
+                let off = i as usize * 4;
+                let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+                    & FAT_MASK;
+                if v == 0 {
+                    free += 1;
+                }
+            }
+        }
+        Ok(free)
+    }
+
+    fn write_fsinfo(&mut self) -> Result<(), FatError> {
+        if !self.fsinfo_valid || self.dev.is_read_only() {
+            return Ok(());
+        }
+        let mut b = [0u8; 512];
+        let sec = self.fsinfo_sector as u64;
+        self.read_sector(sec, &mut b)?;
+        b[0x1E8..0x1EC].copy_from_slice(&self.free_clusters.to_le_bytes());
+        b[0x1EC..0x1F0].copy_from_slice(&self.next_free.to_le_bytes());
+        self.write_sector(sec, &b)?;
+        // Keep the backup FSInfo (backup boot sector + fsinfo offset) in sync.
+        if self.backup_boot != 0
+            && self.backup_boot != 0xFFFF
+            && (self.backup_boot as u32) + (self.fsinfo_sector as u32)
+                < (self.reserved as u32)
+        {
+            let backup = self.backup_boot as u64 + self.fsinfo_sector as u64;
+            self.write_sector(backup, &b)?;
+        }
+        Ok(())
+    }
+
+    pub fn sync(&mut self) -> Result<(), FatError> {
+        if self.dirty {
+            self.write_fsinfo()?;
+            self.dev.flush()?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    // -- directory entries --------------------------------------------------
+
+    fn dir_cluster_of(&mut self, id: FileId) -> Result<u32, FatError> {
+        if id == ROOT_ID {
+            return Ok(self.root_cluster);
+        }
+        let e = self.entry_at(id)?;
+        if !e.is_dir() {
+            return Err(FatError::NotDirectory);
+        }
+        if !self.valid_cluster(e.first_cluster) {
+            return Err(FatError::Corrupt);
+        }
+        Ok(e.first_cluster)
+    }
+
+    fn scan_dir<F>(&mut self, first_cluster: u32, mut cb: F) -> Result<(), FatError>
+    where
+        F: FnMut(&FatEntry) -> bool,
+    {
+        if !self.valid_cluster(first_cluster) {
+            return Err(FatError::Corrupt);
+        }
+        let epc = self.entries_per_cluster();
+        let mut cluster = first_cluster;
+        let mut prev = 0u32;
+        let mut ordinal = 0u32;
+        let mut guard = 0u32;
+        let mut lfn = LfnState::new();
+        loop {
+            if guard > self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
+            guard += 1;
+            let base = self.cluster_sector(cluster);
+            for s in 0..self.sectors_per_cluster as u64 {
+                let mut sec = [0u8; 512];
+                self.read_sector(base + s, &mut sec)?;
+                for i in 0..16usize {
+                    let off = i * 32;
+                    let slot = ordinal * epc + s as u32 * 16 + i as u32;
+                    let first = sec[off];
+                    if first == 0x00 {
+                        return Ok(());
+                    }
+                    if first == 0xE5 {
+                        lfn.active = false;
+                        continue;
+                    }
+                    let attr = sec[off + 0x0B];
+                    if attr == ATTR_LFN {
+                        lfn.feed(&sec[off..off + 32], slot);
+                        continue;
+                    }
+                    if attr & ATTR_VOLUME_ID != 0 {
+                        lfn.active = false;
+                        continue;
+                    }
+                    let mut sfn = [0u8; 11];
+                    sfn.copy_from_slice(&sec[off..off + 11]);
+                    let hi = u16::from_le_bytes([sec[off + 0x14], sec[off + 0x15]]) as u32;
+                    let lo = u16::from_le_bytes([sec[off + 0x1A], sec[off + 0x1B]]) as u32;
+                    let mut entry = FatEntry {
+                        id: FileId {
+                            dir: first_cluster,
+                            index: slot,
+                        },
+                        name: [0u8; 255],
+                        name_len: 0,
+                        attr,
+                        first_cluster: (hi << 16) | lo,
+                        size: u32::from_le_bytes([
+                            sec[off + 0x1C],
+                            sec[off + 0x1D],
+                            sec[off + 0x1E],
+                            sec[off + 0x1F],
+                        ]),
+                        slot_start: slot,
+                        sfn,
+                    };
+                    let is_dot = sfn[0] == b'.' && (sfn[1] == b' ' || sfn[1] == b'.');
+                    if !is_dot && lfn.active && lfn.next == 0 && lfn.columns > 0 {
+                        entry.name = lfn.name;
+                        entry.name_len = lfn.len;
+                        entry.slot_start = lfn.start;
+                    } else {
+                        let (name, len) = sfn_name(&sfn, sec[off + 0x0C]);
+                        entry.name[..len].copy_from_slice(&name[..len]);
+                        entry.name_len = len;
+                    }
+                    if entry.name_len == 0 {
+                        lfn.active = false;
+                        continue;
+                    }
+                    let cont = cb(&entry);
+                    lfn.active = false;
+                    if !cont {
+                        return Ok(());
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(n) => {
+                    if n == prev {
+                        return Err(FatError::Corrupt);
+                    }
+                    prev = cluster;
+                    cluster = n;
+                    ordinal += 1;
+                }
+                None => return Ok(()),
+            }
+        }
+    }
+
+    fn entry_at(&mut self, id: FileId) -> Result<FatEntry, FatError> {
+        if id == ROOT_ID {
+            return Err(FatError::NotDirectory);
+        }
+        let mut found: Option<FatEntry> = None;
+        let want = id.index;
+        self.scan_dir(id.dir, |e| {
+            if e.id.index == want {
+                found = Some(*e);
+                false
+            } else {
+                true
+            }
+        })?;
+        found.ok_or(FatError::NotFound)
+    }
+
+    pub fn lookup(&mut self, parent: FileId, name: &[u8]) -> Result<FatEntry, FatError> {
+        if name.is_empty() || name.len() > 255 || name == b"." || name == b".." {
+            return Err(FatError::InvalidName);
+        }
+        let cluster = self.dir_cluster_of(parent)?;
+        let mut found: Option<FatEntry> = None;
+        self.scan_dir(cluster, |e| {
+            let mut hit = name_eq(e.name_bytes(), name);
+            if !hit && e.slot_start != e.id.index {
+                // A file with an LFN is still reachable through its 8.3 alias.
+                let (alt, n) = sfn_name(&e.sfn, 0);
+                hit = name_eq(&alt[..n], name);
+            }
+            if hit {
+                found = Some(*e);
+                false
+            } else {
+                true
+            }
+        })?;
+        found.ok_or(FatError::NotFound)
+    }
+
+    pub fn stat(&mut self, id: FileId) -> Result<FatEntry, FatError> {
+        if id == ROOT_ID {
+            let mut e = FatEntry {
+                id: ROOT_ID,
+                name: [0u8; 255],
+                name_len: 1,
+                attr: ATTR_DIRECTORY,
+                first_cluster: self.root_cluster,
+                size: 0,
+                slot_start: 0,
+                sfn: [b' '; 11],
+            };
+            e.name[0] = b'/';
+            return Ok(e);
+        }
+        self.entry_at(id)
+    }
+
+    pub fn list<F>(&mut self, dir: FileId, mut cb: F) -> Result<(), FatError>
+    where
+        F: FnMut(&FatEntry),
+    {
+        let cluster = self.dir_cluster_of(dir)?;
+        self.scan_dir(cluster, |e| {
+            cb(e);
+            true
+        })
+    }
+
+    pub fn dir_is_empty(&mut self, dir: FileId) -> Result<bool, FatError> {
+        let cluster = self.dir_cluster_of(dir)?;
+        let mut empty = true;
+        self.scan_dir(cluster, |e| {
+            let n = e.name_bytes();
+            if n != b"." && n != b".." {
+                empty = false;
+                return false;
+            }
+            true
+        })?;
+        Ok(empty)
+    }
+
+    // -- entry encoding -----------------------------------------------------
+
+    fn read_slot(&mut self, first_cluster: u32, index: u32) -> Result<([u8; 32], u64), FatError> {
+        let epc = self.entries_per_cluster();
+        let ordinal = index / epc;
+        let within = index % epc;
+        let cluster = self.walk_chain(first_cluster, ordinal)?;
+        let sector = self.cluster_sector(cluster) + (within / 16) as u64;
+        let off = (within % 16) as usize * 32;
+        let mut sec = [0u8; 512];
+        self.read_sector(sector, &mut sec)?;
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&sec[off..off + 32]);
+        Ok((out, sector))
+    }
+
+    fn write_slot(
+        &mut self,
+        first_cluster: u32,
+        index: u32,
+        entry: &[u8; 32],
+    ) -> Result<(), FatError> {
+        let epc = self.entries_per_cluster();
+        let ordinal = index / epc;
+        let within = index % epc;
+        let cluster = self.walk_chain(first_cluster, ordinal)?;
+        let sector = self.cluster_sector(cluster) + (within / 16) as u64;
+        let off = (within % 16) as usize * 32;
+        let mut sec = [0u8; 512];
+        self.read_sector(sector, &mut sec)?;
+        sec[off..off + 32].copy_from_slice(entry);
+        self.write_sector(sector, &sec)
+    }
+
+    fn mark_free_slots(&mut self, dir_cluster: u32, start: u32, count: u32) -> Result<(), FatError> {
+        for i in 0..count {
+            let mut e = [0u8; 32];
+            e[0] = 0xE5;
+            self.write_slot(dir_cluster, start + i, &e)?;
+        }
+        Ok(())
+    }
+
+    fn find_free_run(&mut self, dir_cluster: u32, needed: u32) -> Result<u32, FatError> {
+        let epc = self.entries_per_cluster();
+        if needed == 0 || needed > epc {
+            return Err(FatError::NameTooLong);
+        }
+        let mut cluster = dir_cluster;
+        let mut prev = 0u32;
+        let mut ordinal = 0u32;
+        let mut guard = 0u32;
+        loop {
+            if guard > self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
+            guard += 1;
+            let base = self.cluster_sector(cluster);
+            let mut run = 0u32;
+            let mut run_start = 0u32;
+            for s in 0..self.sectors_per_cluster as u64 {
+                let mut sec = [0u8; 512];
+                self.read_sector(base + s, &mut sec)?;
+                for i in 0..16usize {
+                    let first = sec[i * 32];
+                    if first == 0x00 || first == 0xE5 {
+                        if run == 0 {
+                            run_start = ordinal * epc + s as u32 * 16 + i as u32;
+                        }
+                        run += 1;
+                        if run >= needed {
+                            return Ok(run_start);
+                        }
+                    } else {
+                        run = 0;
+                    }
+                }
+            }
+            match self.next_cluster(cluster)? {
+                Some(n) => {
+                    if n == prev {
+                        return Err(FatError::Corrupt);
+                    }
+                    prev = cluster;
+                    cluster = n;
+                    ordinal += 1;
+                }
+                None => {
+                    // Add one zeroed cluster; its whole slot range is free.
+                    let newc = self.alloc_cluster()?;
+                    self.zero_cluster(newc)?;
+                    if let Err(e) = self.fat_set(cluster, newc) {
+                        let _ = self.free_chain(newc);
+                        return Err(e);
+                    }
+                    if let Err(e) = self.fat_set(newc, FAT_EOC) {
+                        let _ = self.free_chain(newc);
+                        return Err(e);
+                    }
+                    self.dirty = true;
+                    return Ok((ordinal + 1) * epc);
+                }
+            }
+        }
+    }
+
+    fn write_lfn(name: &[u8], count: u32, idx: u32, checksum: u8) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        let order = (count - idx) as u8;
+        e[0] = order | if idx == 0 { 0x40 } else { 0 };
+        e[0x0B] = ATTR_LFN;
+        e[0x0D] = checksum;
+        let pos = (order as usize - 1) * 13;
+        for i in 0..13usize {
+            let at = pos + i;
+            let ch: u16 = if at < name.len() {
+                name[at] as u16
+            } else if at == name.len() {
+                0
+            } else {
+                0xFFFF
+            };
+            let o = match i {
+                0..=4 => 1 + i * 2,
+                5..=10 => 14 + (i - 5) * 2,
+                _ => 28 + (i - 11) * 2,
+            };
+            e[o..o + 2].copy_from_slice(&ch.to_le_bytes());
+        }
+        e
+    }
+
+    fn encode_sfn(
+        sfn: &[u8; 11],
+        attr: u8,
+        cluster: u32,
+        size: u32,
+        time: u16,
+        date: u16,
+    ) -> [u8; 32] {
+        let mut e = [0u8; 32];
+        e[..11].copy_from_slice(sfn);
+        e[0x0B] = attr;
+        e[0x0C] = 0;
+        e[0x0E..0x10].copy_from_slice(&time.to_le_bytes());
+        e[0x10..0x12].copy_from_slice(&date.to_le_bytes());
+        e[0x12..0x14].copy_from_slice(&date.to_le_bytes());
+        e[0x14..0x16].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+        e[0x16..0x18].copy_from_slice(&time.to_le_bytes());
+        e[0x18..0x1A].copy_from_slice(&date.to_le_bytes());
+        e[0x1A..0x1C].copy_from_slice(&(cluster as u16).to_le_bytes());
+        e[0x1C..0x20].copy_from_slice(&size.to_le_bytes());
+        e
+    }
+
+    fn create(
+        &mut self,
+        parent: FileId,
+        name: &[u8],
+        is_dir: bool,
+    ) -> Result<FileId, FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if name.is_empty() || name.len() > 255 || name == b"." || name == b".." {
+            return Err(FatError::InvalidName);
+        }
+        if self.lookup(parent, name).is_ok() {
+            return Err(FatError::Exists);
+        }
+        let parent_cluster = self.dir_cluster_of(parent)?;
+        let plan = self.name_plan(parent_cluster, name)?;
+        let needed = plan.lfn_count + 1;
+        if needed > self.entries_per_cluster() {
+            return Err(FatError::NameTooLong);
+        }
+        let start = self.find_free_run(parent_cluster, needed)?;
+        let mut dir_cluster = 0u32;
+        if is_dir {
+            let c = self.alloc_cluster()?;
+            if let Err(e) = self.zero_cluster(c) {
+                let _ = self.free_chain(c);
+                return Err(e);
+            }
+            dir_cluster = c;
+            // "." and ".." are required by real FAT readers.
+            let dot = Fat32::encode_sfn(
+                &*b".          ",
+                ATTR_DIRECTORY,
+                c,
+                0,
+                self.wtime,
+                self.wdate,
+            );
+            let dotdot_cluster = if parent_cluster == self.root_cluster {
+                0
+            } else {
+                parent_cluster
+            };
+            let dotdot = Fat32::encode_sfn(
+                &*b"..         ",
+                ATTR_DIRECTORY,
+                dotdot_cluster,
+                0,
+                self.wtime,
+                self.wdate,
+            );
+            if let Err(e) = self.write_slot(c, 0, &dot) {
+                let _ = self.free_chain(c);
+                return Err(e);
+            }
+            if let Err(e) = self.write_slot(c, 1, &dotdot) {
+                let _ = self.free_chain(c);
+                return Err(e);
+            }
+        }
+        let mut written = 0u32;
+        for i in 0..plan.lfn_count {
+            let e = Fat32::write_lfn(name, plan.lfn_count, i, plan.checksum);
+            if let Err(err) = self.write_slot(parent_cluster, start + i, &e) {
+                let _ = self.mark_free_slots(parent_cluster, start, written);
+                if is_dir {
+                    let _ = self.free_chain(dir_cluster);
+                }
+                return Err(err);
+            }
+            written += 1;
+        }
+        let sfn_entry = Fat32::encode_sfn(
+            &plan.sfn,
+            if is_dir { ATTR_DIRECTORY } else { ATTR_ARCHIVE },
+            dir_cluster,
+            0,
+            self.wtime,
+            self.wdate,
+        );
+        if let Err(err) = self.write_slot(parent_cluster, start + plan.lfn_count, &sfn_entry) {
+            let _ = self.mark_free_slots(parent_cluster, start, written);
+            if is_dir {
+                let _ = self.free_chain(dir_cluster);
+            }
+            return Err(err);
+        }
+        self.dirty = true;
+        Ok(FileId {
+            dir: parent_cluster,
+            index: start + plan.lfn_count,
+        })
+    }
+
+    pub fn create_file(&mut self, parent: FileId, name: &[u8]) -> Result<FileId, FatError> {
+        self.create(parent, name, false)
+    }
+
+    pub fn create_dir(&mut self, parent: FileId, name: &[u8]) -> Result<FileId, FatError> {
+        self.create(parent, name, true)
+    }
+
+    pub fn read_at(
+        &mut self,
+        id: FileId,
+        offset: u32,
+        out: &mut [u8],
+    ) -> Result<usize, FatError> {
+        let e = self.entry_at(id)?;
+        if e.is_dir() {
+            return Err(FatError::IsDirectory);
+        }
+        if offset >= e.size || out.is_empty() {
+            return Ok(0);
+        }
+        let avail = (e.size - offset) as usize;
+        let n = cmp::min(out.len(), avail);
+        if e.first_cluster == 0 {
+            return Err(FatError::Corrupt);
+        }
+        let cbytes = self.cluster_bytes();
+        let mut cluster = e.first_cluster;
+        let mut skip = offset / cbytes;
+        if skip > self.cluster_count {
+            return Err(FatError::Corrupt);
+        }
+        while skip > 0 {
+            cluster = self.next_cluster(cluster)?.ok_or(FatError::Corrupt)?;
+            skip -= 1;
+        }
+        let mut done = 0usize;
+        let mut pos_in_cluster = offset % cbytes;
+        let mut prev = 0u32;
+        // A valid chain needs at most ceil(bytes-left / cluster_bytes)+1
+        // clusters.  Anything longer is a cycle or over-allocation; stop
+        // before a self-loop can spin through the whole FAT.
+        let mut hops = ((n as u32 + cbytes - 1) / cbytes) + 2;
+        while done < n {
+            let sector_off = pos_in_cluster / 512;
+            let within = (pos_in_cluster % 512) as usize;
+            let sector = self.cluster_sector(cluster) + sector_off as u64;
+            let mut sec = [0u8; 512];
+            self.read_sector(sector, &mut sec)?;
+            let chunk = cmp::min(512 - within, n - done);
+            out[done..done + chunk].copy_from_slice(&sec[within..within + chunk]);
+            done += chunk;
+            pos_in_cluster += chunk as u32;
+            if pos_in_cluster >= cbytes && done < n {
+                pos_in_cluster = 0;
+                if hops == 0 {
+                    return Err(FatError::Corrupt);
+                }
+                hops -= 1;
+                let nxt = self.next_cluster(cluster)?.ok_or(FatError::Corrupt)?;
+                if nxt == prev {
+                    return Err(FatError::Corrupt);
+                }
+                prev = cluster;
+                cluster = nxt;
+            }
+        }
+        Ok(n)
+    }
+
+    pub fn write_file(&mut self, id: FileId, data: &[u8]) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if data.len() > u32::MAX as usize {
+            return Err(FatError::TooLarge);
+        }
+        let old = self.entry_at(id)?;
+        if old.is_dir() {
+            return Err(FatError::IsDirectory);
+        }
+        let mut first = 0u32;
+        let mut prev = 0u32;
+        let mut done = 0usize;
+        let cbytes = self.cluster_bytes() as usize;
+        while done < data.len() {
+            let c = match self.alloc_cluster() {
+                Ok(c) => c,
+                Err(e) => {
+                    if first != 0 {
+                        let _ = self.free_chain(first);
+                    }
+                    return Err(e);
+                }
+            };
+            if first == 0 {
+                first = c;
+            } else if let Err(e) = self.fat_set(prev, c) {
+                let _ = self.free_chain(first);
+                return Err(e);
+            }
+            if let Err(e) = self.fat_set(c, FAT_EOC) {
+                let _ = self.free_chain(first);
+                return Err(e);
+            }
+            let base = self.cluster_sector(c);
+            for s in 0..self.sectors_per_cluster as usize {
+                let off = done + s * 512;
+                if off >= data.len() {
+                    break;
+                }
+                let mut sec = [0u8; 512];
+                let n = cmp::min(512, data.len() - off);
+                sec[..n].copy_from_slice(&data[off..off + n]);
+                if let Err(e) = self.write_sector(base + s as u64, &sec) {
+                    let _ = self.free_chain(first);
+                    return Err(e);
+                }
+            }
+            prev = c;
+            done += cbytes;
+        }
+        // Point the directory entry at the new chain, then release the old one.
+        let (mut raw, _) = self.read_slot(id.dir, id.index)?;
+        raw[0x14..0x16].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        raw[0x1A..0x1C].copy_from_slice(&(first as u16).to_le_bytes());
+        raw[0x1C..0x20].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        raw[0x16..0x18].copy_from_slice(&self.wtime.to_le_bytes());
+        raw[0x18..0x1A].copy_from_slice(&self.wdate.to_le_bytes());
+        if let Err(e) = self.write_slot(id.dir, id.index, &raw) {
+            if first != 0 {
+                let _ = self.free_chain(first);
+            }
+            return Err(e);
+        }
+        if old.first_cluster != 0 && old.first_cluster != first {
+            if let Err(e) = self.free_chain(old.first_cluster) {
+                self.dirty = true;
+                return Err(e);
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, id: FileId) -> Result<(), FatError> {
+        self.write_file(id, &[])
+    }
+
+    pub fn unlink(&mut self, parent: FileId, name: &[u8]) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        let e = self.lookup(parent, name)?;
+        if e.is_dir() {
+            if !self.dir_is_empty(e.id)? {
+                return Err(FatError::NotEmpty);
+            }
+        }
+        let parent_cluster = self.dir_cluster_of(parent)?;
+        if e.first_cluster != 0 {
+            self.free_chain(e.first_cluster)?;
+        }
+        let slots = e.id.index - e.slot_start + 1;
+        self.mark_free_slots(parent_cluster, e.slot_start, slots)?;
+        self.dirty = true;
+        Ok(())
+    }
+
+    pub fn free_bytes(&self) -> u64 {
+        self.free_clusters as u64 * self.cluster_bytes() as u64
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.cluster_count as u64 * self.cluster_bytes() as u64
+    }
+
+    // -- name planning ------------------------------------------------------
+
+    fn name_plan(&mut self, dir_cluster: u32, name: &[u8]) -> Result<NamePlan, FatError> {
+        let mut plan = NamePlan {
+            sfn: [b' '; 11],
+            lfn_count: 0,
+            checksum: 0,
+        };
+        let mut fits = false;
+        if name.len() <= 12 {
+            if let Some((base, ext)) = split_83(name) {
+                if !base.is_empty() && base.len() <= 8 && ext.len() <= 3 {
+                    let mut ok = true;
+                    for &b in base.iter().chain(ext.iter()) {
+                        if !valid_sfn_char(b) {
+                            ok = false;
+                        }
+                    }
+                    if ok {
+                        for i in 0..8 {
+                            plan.sfn[i] = *base.get(i).unwrap_or(&b' ');
+                        }
+                        for i in 0..3 {
+                            plan.sfn[8 + i] = *ext.get(i).unwrap_or(&b' ');
+                        }
+                        fits = true;
+                    }
+                }
+            }
+        }
+        if !fits {
+            plan.sfn = self.generate_sfn(dir_cluster, name)?;
+        }
+        // Always keep the original case/length through LFN entries unless the
+        // caller supplied canonical 8.3 uppercase text.
+        let canonical = fits && name.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || sfn_punct(b));
+        if !canonical {
+            plan.lfn_count = ((name.len() + 12) / 13) as u32;
+            plan.checksum = sfn_checksum(&plan.sfn);
+        } else {
+            plan.lfn_count = 0;
+            plan.checksum = 0;
+        }
+        Ok(plan)
+    }
+
+    fn generate_sfn(&mut self, dir_cluster: u32, name: &[u8]) -> Result<[u8; 11], FatError> {
+        let (base_in, ext_in) = match name.iter().rposition(|&b| b == b'.') {
+            Some(i) if i > 0 => (&name[..i], &name[i + 1..]),
+            _ => (name, &b""[..]),
+        };
+        let mut base = [0u8; 8];
+        let mut ext = [b' '; 3];
+        let mut bn = 0usize;
+        for &b in base_in {
+            if bn >= 8 {
+                break;
+            }
+            base[bn] = sanitize(b);
+            bn += 1;
+        }
+        if bn == 0 {
+            base[0] = b'_';
+            bn = 1;
+        }
+        for i in 0..3 {
+            if let Some(&b) = ext_in.get(i) {
+                ext[i] = sanitize(b);
+            }
+        }
+        for n in 1..1_000_000u32 {
+            let digits = if n < 10 { 1 } else if n < 100 { 2 } else if n < 1000 { 3 } else if n < 10_000 { 4 } else if n < 100_000 { 5 } else { 6 };
+            let keep = 8usize.saturating_sub(1 + digits);
+            let mut sfn = [b' '; 11];
+            for i in 0..keep {
+                sfn[i] = if i < bn { base[i] } else { b'_' };
+            }
+            if keep == 0 {
+                continue;
+            }
+            sfn[keep] = b'~';
+            let mut at = keep + 1;
+            let mut d = digits as u32;
+            while d > 0 {
+                let div = 10u32.pow(d - 1);
+                sfn[at] = b'0' + ((n / div) % 10) as u8;
+                at += 1;
+                d -= 1;
+            }
+            sfn[8..11].copy_from_slice(&ext);
+            if !self.sfn_exists(dir_cluster, &sfn)? {
+                return Ok(sfn);
+            }
+        }
+        Err(FatError::Exists)
+    }
+
+    fn sfn_exists(&mut self, dir_cluster: u32, want: &[u8; 11]) -> Result<bool, FatError> {
+        let mut exists = false;
+        self.scan_dir(dir_cluster, |e| {
+            if ascii_eq_upper(&e.sfn, want) {
+                exists = true;
+                false
+            } else {
+                true
+            }
+        })?;
+        Ok(exists)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+struct NamePlan {
+    sfn: [u8; 11],
+    lfn_count: u32,
+    checksum: u8,
+}
+
+struct LfnState {
+    active: bool,
+    next: u8,
+    checksum: u8,
+    start: u32,
+    name: [u8; 255],
+    len: usize,
+    columns: u32,
+}
+
+impl LfnState {
+    fn new() -> Self {
+        LfnState {
+            active: false,
+            next: 0,
+            checksum: 0,
+            start: 0,
+            name: [0u8; 255],
+            len: 0,
+            columns: 0,
+        }
+    }
+
+    fn feed(&mut self, e: &[u8], slot: u32) {
+        let order = e[0] & 0x3F;
+        if e[0] & 0x40 != 0 {
+            self.active = true;
+            self.next = order;
+            self.checksum = e[0x0D];
+            self.start = slot;
+            self.name = [0u8; 255];
+            self.len = 0;
+            self.columns = 0;
+        } else if !self.active || order != self.next || e[0x0D] != self.checksum {
+            self.active = false;
+            return;
+        }
+        if order == 0 || order > 20 {
+            self.active = false;
+            return;
+        }
+        let pos = (order as usize - 1) * 13;
+        for i in 0..13usize {
+            let o = match i {
+                0..=4 => 1 + i * 2,
+                5..=10 => 14 + (i - 5) * 2,
+                _ => 28 + (i - 11) * 2,
+            };
+            let ch = u16::from_le_bytes([e[o], e[o + 1]]);
+            if ch == 0 {
+                self.columns = self.columns.max((pos + i) as u32);
+                break;
+            }
+            if ch == 0xFFFF {
+                continue;
+            }
+            let at = pos + i;
+            if at < 255 {
+                self.name[at] = if ch < 0x80 { ch as u8 } else { b'?' };
+                self.len = self.len.max(at + 1);
+                self.columns = self.columns.max((at + 1) as u32);
+            }
+        }
+        self.next = order.saturating_sub(1);
+    }
+}
+
+fn sfn_name(sfn: &[u8; 11], ntres: u8) -> ([u8; 255], usize) {
+    let mut out = [0u8; 255];
+    let mut n = 0usize;
+    let mut base_len = 8usize;
+    while base_len > 0 && sfn[base_len - 1] == b' ' {
+        base_len -= 1;
+    }
+    for i in 0..base_len {
+        let mut b = sfn[i];
+        if i == 0 && b == 0x05 {
+            b = 0xE5;
+        }
+        if ntres & 0x08 != 0 {
+            b = b.to_ascii_lowercase();
+        }
+        out[n] = b;
+        n += 1;
+    }
+    let mut ext_len = 3usize;
+    while ext_len > 0 && sfn[8 + ext_len - 1] == b' ' {
+        ext_len -= 1;
+    }
+    if ext_len > 0 && n + 1 + ext_len <= 255 {
+        out[n] = b'.';
+        n += 1;
+        for i in 0..ext_len {
+            let mut b = sfn[8 + i];
+            if ntres & 0x10 != 0 {
+                b = b.to_ascii_lowercase();
+            }
+            out[n] = b;
+            n += 1;
+        }
+    }
+    (out, n)
+}
+
+fn name_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a[i].to_ascii_lowercase() != b[i].to_ascii_lowercase() {
+            return false;
+        }
+    }
+    true
+}
+
+fn ascii_eq_upper(a: &[u8; 11], b: &[u8; 11]) -> bool {
+    for i in 0..11 {
+        if a[i].to_ascii_uppercase() != b[i].to_ascii_uppercase() {
+            return false;
+        }
+    }
+    true
+}
+
+fn sfn_checksum(sfn: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in sfn {
+        sum = ((sum & 1) << 7).wrapping_add(sum >> 1).wrapping_add(b);
+    }
+    sum
+}
+
+fn sfn_punct(b: u8) -> bool {
+    matches!(
+        b,
+        b'$' | b'%' | b'\'' | b'-' | b'_' | b'@' | b'~' | b'`' | b'!' | b'(' | b')' | b'{' | b'}' | b'^' | b'#' | b'&'
+    )
+}
+
+fn valid_sfn_char(b: u8) -> bool {
+    b.is_ascii_uppercase() || b.is_ascii_digit() || sfn_punct(b)
+}
+
+fn sanitize(b: u8) -> u8 {
+    let u = b.to_ascii_uppercase();
+    if valid_sfn_char(u) {
+        u
+    } else {
+        b'_'
+    }
+}
+
+fn split_83(name: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut dot = None;
+    for (i, &b) in name.iter().enumerate() {
+        if b == b'.' {
+            if dot.is_some() {
+                return None;
+            }
+            dot = Some(i);
+        }
+    }
+    Some(match dot {
+        Some(i) => (&name[..i], &name[i + 1..]),
+        None => (name, &b""[..]),
+    })
+}

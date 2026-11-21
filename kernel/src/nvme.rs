@@ -1085,6 +1085,30 @@ fn with_dev<R>(f: impl FnOnce(&mut Nvme) -> R) -> Option<R> {
     }
 }
 
+/// Namespace sector size in bytes (0 when no namespace is usable).
+pub fn sector_size() -> u32 {
+    with_dev(|d| if d.ns_present { d.lba_size } else { 0 }).unwrap_or(0)
+}
+
+/// Namespace capacity in logical blocks.
+pub fn sector_count() -> u64 {
+    with_dev(|d| if d.ns_present { d.nsze } else { 0 }).unwrap_or(0)
+}
+
+/// Read one namespace block through the polled I/O queue.
+pub fn read_sector(lba: u64, out: &mut [u8]) -> Result<(), NvmeError> {
+    with_dev(|d| unsafe { d.read(lba, 1, out) }).unwrap_or(Err(NvmeError::NoDevice))
+}
+
+/// Write one namespace block and flush the controller cache.
+pub fn write_sector(lba: u64, data: &[u8]) -> Result<(), NvmeError> {
+    with_dev(|d| unsafe { d.write(lba, 1, data) }).unwrap_or(Err(NvmeError::NoDevice))
+}
+
+pub fn flush() -> Result<(), NvmeError> {
+    with_dev(|d| unsafe { d.flush() }).unwrap_or(Err(NvmeError::NoDevice))
+}
+
 fn print_info() {
     let Some(info) = info() else {
         crate::kprintln!("nvme: no NVMe controller");

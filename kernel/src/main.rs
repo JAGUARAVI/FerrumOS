@@ -12,12 +12,14 @@ mod serial;
 mod acpi;
 mod ata;
 mod bench;
+mod block;
 mod bootinfo;
 mod console;
 mod cpu;
 mod e1000;
 mod diskfs;
 mod elf;
+mod fat32;
 mod ferrumfs;
 mod font;
 mod gdt;
@@ -27,6 +29,7 @@ mod initrd;
 mod input;
 mod io;
 mod keyboard;
+mod mount;
 mod mouse;
 mod net;
 mod nvme;
@@ -259,6 +262,11 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     net::init();
     nvme::init();
     ahci::init();
+    // The block layer enumerates the legacy IDE positions, the AHCI ports and
+    // NVMe namespace 1, then auto-mounts FerrumFS `/disk` and the FAT32 ESP
+    // `/esp`.  `diskfs::init` is the compatibility entry point that drives
+    // `vfs::mount_boot`; the historical `vfs::mount_disk` shim remains for
+    // code that only needs the boolean.
     if diskfs::init() {
         if vfs::mount_disk() {
             kprintln!("  vfs: persistent FerrumFS attached at /disk");

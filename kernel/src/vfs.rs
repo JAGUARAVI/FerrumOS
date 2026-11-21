@@ -1,11 +1,24 @@
-//! In-memory VFS: initrd files (read-only) plus a writable tmpfs-like tree.
+//! VFS: initrd files (read-only), a writable tmpfs-like tree, and mounted
+//! filesystem instances.
+//!
+//! Nodes are cached handles.  Memory nodes have `mount_id == 0`; nodes that
+//! live on a mounted filesystem carry both the mount index and that
+//! filesystem's own object id (`file_id`).  The cache key is therefore
+//! `(mount_id, file_id)`, so inode 7 on /disk and inode 7 on /mnt/fs2 are
+//! distinct nodes even though their on-disk numbers collide.
+//!
+//! Path lookup normalizes `.`/`..` once at the VFS boundary and rejects a path
+//! that escapes above `/`.  Filesystem drivers only ever see component names,
+//! never `..`, so a mounted filesystem cannot be walked above its own root.
 
 use crate::heap;
+use crate::mount::{self, Error, FsKind};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const MAX_NODES: usize = 1024;
 pub const NAME_MAX: usize = 64;
+pub const PATH_MAX: usize = 512;
 const NO_NODE: u16 = u16::MAX;
 const INITRD_MAGIC: u64 = 0x54494E4952524546;
 
@@ -17,14 +30,17 @@ pub struct Node {
     pub parent: u16,
     pub first_child: u16,
     pub next_sibling: u16,
+    pub open_refs: u16,
     pub name: [u8; NAME_MAX],
     pub data: *mut u8,
     pub size: u32,
     pub cap: u32,
-    /// 0 = memory/initrd node, 1 = FerrumFS-backed node.
-    pub backend: u8,
+    /// 0 = in-memory/initrd node, otherwise a mount-table index (1-based).
+    pub mount_id: u8,
     pub _pad: u8,
-    pub disk_ino: u32,
+    pub _pad2: u16,
+    /// Filesystem-specific object id (FerrumFS inode, FAT directory-entry id).
+    pub file_id: u64,
 }
 
 impl Node {
@@ -36,30 +52,58 @@ impl Node {
             parent: NO_NODE,
             first_child: NO_NODE,
             next_sibling: NO_NODE,
+            open_refs: 0,
             name: [0; NAME_MAX],
             data: ptr::null_mut(),
             size: 0,
             cap: 0,
-            backend: 0,
+            mount_id: 0,
             _pad: 0,
-            disk_ino: 0,
+            _pad2: 0,
+            file_id: 0,
         }
     }
 }
 
-static mut NODES: [Node; MAX_NODES] = [const { Node::new() }; MAX_NODES];
+/// The node cache lives on the heap: 1024 `Node`s would otherwise consume
+/// ~112 KiB of the kernel's tightly limited `.bss` below the 4 MiB ceiling.
+/// `nodes_at!` is a place expression, so `nodes_at![i].field = ...` and
+/// `&mut nodes_at![i]` keep working like the old array.
+static mut NODES_PTR: *mut Node = core::ptr::null_mut();
 static mut INITIALIZED: bool = false;
-static mut DISK_ROOT: u16 = NO_NODE;
+
+macro_rules! nodes_at {
+    ($i:expr) => {
+        (*NODES_PTR.add($i))
+    };
+}
 
 pub unsafe fn init() -> Result<(), &'static str> {
-    for n in NODES.iter_mut() {
-        *n = Node::new();
+    mount::init();
+    if !mount::initialized() {
+        return Err("mount table allocation failed");
     }
-    NODES[0].used = true;
-    NODES[0].is_dir = true;
-    NODES[0].name[0] = b'/';
-    NODES[0].parent = NO_NODE;
-    DISK_ROOT = NO_NODE;
+    if NODES_PTR.is_null() {
+        let bytes = MAX_NODES
+            .checked_mul(core::mem::size_of::<Node>())
+            .ok_or("node cache too large")?;
+        let p = heap::kmalloc(bytes) as *mut Node;
+        if p.is_null() {
+            return Err("out of memory for node cache");
+        }
+        for i in 0..MAX_NODES {
+            p.add(i).write(Node::new());
+        }
+        NODES_PTR = p;
+    } else {
+        for i in 0..MAX_NODES {
+            *NODES_PTR.add(i) = Node::new();
+        }
+    }
+    nodes_at![0].used = true;
+    nodes_at![0].is_dir = true;
+    nodes_at![0].name[0] = b'/';
+    nodes_at![0].parent = NO_NODE;
 
     // v2 containers are decompressed once (PMM-backed, retained for the
     // kernel lifetime); plain v1 archives are returned in place.
@@ -102,13 +146,13 @@ pub unsafe fn init() -> Result<(), &'static str> {
             let _ = mkdir_p(name)?;
         } else {
             let idx = create_file_p(name)?;
-            let n = &mut NODES[idx as usize];
+            let n = &mut nodes_at![idx as usize];
             n.data = initrd.as_ptr().add(data_off) as *mut u8;
             n.size = size as u32;
             n.cap = size as u32;
             n.writable = false;
             if n.parent != NO_NODE {
-                NODES[n.parent as usize].writable = true;
+                nodes_at![n.parent as usize].writable = true;
             }
         }
     }
@@ -118,36 +162,13 @@ pub unsafe fn init() -> Result<(), &'static str> {
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {
         // Ensure a default message exists even if the initrd was minimal.
-        if NODES[idx as usize].size == 0 {
+        if nodes_at![idx as usize].size == 0 {
             let msg = b"Welcome to FerrumOS, a monolithic Rust kernel.\n";
-            write_node(idx, msg);
+            let _ = write_node(idx, msg);
         }
     }
     INITIALIZED = true;
     Ok(())
-}
-
-/// Attach the persistent FerrumFS tree at `/disk`.  Must be called after
-/// both `vfs::init()` and `diskfs::init()` (the latter needs the ATA driver).
-pub fn mount_disk() -> bool {
-    unsafe {
-        if !crate::diskfs::mounted() {
-            return false;
-        }
-        if DISK_ROOT != NO_NODE {
-            return true;
-        }
-        match create_node(0, b"disk", true) {
-            Some(idx) => {
-                NODES[idx as usize].backend = 1;
-                NODES[idx as usize].disk_ino = 1;
-                NODES[idx as usize].writable = true;
-                DISK_ROOT = idx;
-                true
-            }
-            None => false,
-        }
-    }
 }
 
 pub fn initialized() -> bool {
@@ -161,9 +182,9 @@ fn name_of(n: &Node) -> &[u8] {
 
 unsafe fn alloc_node() -> Option<u16> {
     for i in 0..MAX_NODES {
-        if !NODES[i].used {
-            NODES[i] = Node::new();
-            NODES[i].used = true;
+        if !nodes_at![i].used {
+            nodes_at![i] = Node::new();
+            nodes_at![i].used = true;
             return Some(i as u16);
         }
     }
@@ -174,9 +195,9 @@ unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
     if parent as usize >= MAX_NODES {
         return None;
     }
-    let mut cur = NODES[parent as usize].first_child;
+    let mut cur = nodes_at![parent as usize].first_child;
     while cur != NO_NODE {
-        let n = &NODES[cur as usize];
+        let n = &nodes_at![cur as usize];
         if name_of(n) == name {
             return Some(cur);
         }
@@ -185,15 +206,28 @@ unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
     None
 }
 
+unsafe fn cache_find(mount_id: u8, file_id: u64) -> Option<u16> {
+    if mount_id == 0 {
+        return None;
+    }
+    for i in 0..MAX_NODES {
+        let n = &nodes_at![i];
+        if n.used && n.mount_id == mount_id && n.file_id == file_id {
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
 unsafe fn link_child(parent: u16, child: u16) {
-    let c = &mut NODES[child as usize];
+    let c = &mut nodes_at![child as usize];
     c.parent = parent;
-    c.next_sibling = NODES[parent as usize].first_child;
-    NODES[parent as usize].first_child = child;
+    c.next_sibling = nodes_at![parent as usize].first_child;
+    nodes_at![parent as usize].first_child = child;
 }
 
 pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16> {
-    if name.is_empty() || name.len() >= NAME_MAX {
+    if name.is_empty() || name.len() >= NAME_MAX || parent as usize >= MAX_NODES {
         return None;
     }
     if find_child(parent, name).is_some() {
@@ -201,7 +235,7 @@ pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16>
     }
     let idx = alloc_node()?;
     {
-        let n = &mut NODES[idx as usize];
+        let n = &mut nodes_at![idx as usize];
         n.is_dir = is_dir;
         n.writable = !is_dir;
         n.name[..name.len()].copy_from_slice(name);
@@ -210,191 +244,637 @@ pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16>
     Some(idx)
 }
 
-unsafe fn lookup_parent(path: &str) -> Option<(u16, &str)> {
-    let trimmed = path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        return Some((0, ""));
-    }
-    let (parent_path, name) = match trimmed.rfind('/') {
-        Some(pos) => (&trimmed[..pos], &trimmed[pos + 1..]),
-        None => ("", trimmed),
-    };
-    let parent = if parent_path.is_empty() {
-        0
-    } else {
-        lookup(parent_path)?
-    };
-    if !NODES[parent as usize].is_dir || name.is_empty() {
+unsafe fn create_fs_node(
+    parent: u16,
+    mount_id: u8,
+    file_id: u64,
+    name: &[u8],
+    is_dir: bool,
+    size: u32,
+    writable: bool,
+) -> Option<u16> {
+    if name.is_empty() {
         return None;
     }
-    Some((parent, name))
+    if let Some(idx) = cache_find(mount_id, file_id) {
+        let n = &mut nodes_at![idx as usize];
+        n.is_dir = is_dir;
+        n.size = size;
+        n.writable = writable;
+        if n.parent != parent && n.parent == NO_NODE {
+            link_child(parent, idx);
+        }
+        return Some(idx);
+    }
+    let idx = alloc_node()?;
+    let n = &mut nodes_at![idx as usize];
+    n.is_dir = is_dir;
+    n.writable = writable;
+    n.mount_id = mount_id;
+    n.file_id = file_id;
+    n.size = size;
+    let nlen = name.len().min(NAME_MAX - 1);
+    n.name[..nlen].copy_from_slice(&name[..nlen]);
+    link_child(parent, idx);
+    Some(idx)
+}
+
+unsafe fn detach_node(idx: u16) {
+    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used || idx == 0 {
+        return;
+    }
+    let parent = nodes_at![idx as usize].parent;
+    if parent != NO_NODE && (parent as usize) < MAX_NODES {
+        let mut prev = NO_NODE;
+        let mut cur = nodes_at![parent as usize].first_child;
+        while cur != NO_NODE {
+            if cur == idx {
+                if prev == NO_NODE {
+                    nodes_at![parent as usize].first_child = nodes_at![cur as usize].next_sibling;
+                } else {
+                    nodes_at![prev as usize].next_sibling = nodes_at![cur as usize].next_sibling;
+                }
+                break;
+            }
+            prev = cur;
+            cur = nodes_at![cur as usize].next_sibling;
+        }
+    }
+    if nodes_at![idx as usize].mount_id == 0
+        && nodes_at![idx as usize].writable
+        && !nodes_at![idx as usize].data.is_null()
+    {
+        heap::kfree(nodes_at![idx as usize].data);
+    }
+    nodes_at![idx as usize] = Node::new();
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization and mount lookup
+// ---------------------------------------------------------------------------
+
+/// Normalize an absolute path into `out` (no trailing slash, no `.`/`..`).
+/// A `..` at `/` is rejected instead of silently clamping: callers get
+/// `Error::Invalid` rather than reading a file outside the requested tree.
+fn normalize_into(path: &str, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
+    if path.len() > PATH_MAX - 2 {
+        return Err(Error::NameTooLong);
+    }
+    if path.as_bytes().contains(&0) {
+        return Err(Error::InvalidName);
+    }
+    let mut len = 0usize;
+    out[0] = b'/';
+    len += 1;
+    let mut depth = 0u32;
+    for comp in path.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if depth == 0 {
+                return Err(Error::Invalid);
+            }
+            // Drop the last component, leaving its leading slash removed.
+            while len > 1 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 1 {
+                len -= 1;
+            }
+            depth -= 1;
+            continue;
+        }
+        if comp.len() > 255 {
+            return Err(Error::NameTooLong);
+        }
+        if depth >= 63 {
+            return Err(Error::Invalid);
+        }
+        if len > 1 {
+            if len >= out.len() {
+                return Err(Error::NameTooLong);
+            }
+            out[len] = b'/';
+            len += 1;
+        }
+        let b = comp.as_bytes();
+        if len + b.len() >= out.len() {
+            return Err(Error::NameTooLong);
+        }
+        out[len..len + b.len()].copy_from_slice(b);
+        len += b.len();
+        depth += 1;
+    }
+    Ok(len)
+}
+
+unsafe fn step_component(cur: u16, comp: &[u8]) -> Result<u16, Error> {
+    if cur as usize >= MAX_NODES || !nodes_at![cur as usize].used {
+        return Err(Error::NotFound);
+    }
+    if !nodes_at![cur as usize].is_dir {
+        return Err(Error::NotDirectory);
+    }
+    let m = nodes_at![cur as usize].mount_id;
+    if m != 0 {
+        let parent_id = nodes_at![cur as usize].file_id;
+        let info = mount::lookup(m, parent_id, comp)?;
+        let ro = mount::is_read_only(m);
+        return create_fs_node(
+            cur,
+            m,
+            info.id,
+            info.name_bytes(),
+            info.is_dir,
+            info.size,
+            !ro,
+        )
+        .ok_or(Error::NoSpace);
+    }
+    find_child(cur, comp).ok_or(Error::NotFound)
+}
+
+fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
+    let (m, rel) = mount::match_path(norm);
+    unsafe {
+        let mut cur = if m == 0 {
+            0
+        } else {
+            mount::root_node(m).ok_or(Error::NotMounted)?
+        };
+        if m != 0 && rel >= norm.len() {
+            return Ok(cur);
+        }
+        if m == 0 && rel >= norm.len() {
+            return Ok(0);
+        }
+        for comp in norm[rel..].split(|&b| b == b'/') {
+            if comp.is_empty() {
+                continue;
+            }
+            cur = step_component(cur, comp)?;
+        }
+        Ok(cur)
+    }
+}
+
+pub fn lookup_result(path: &str) -> Result<u16, Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    lookup_norm(&buf[..n])
+}
+
+pub unsafe fn lookup(path: &str) -> Option<u16> {
+    lookup_result(path).ok()
+}
+
+unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u16, &[u8]), Error> {
+    let pos = match norm.iter().rposition(|&b| b == b'/') {
+        Some(p) => p,
+        None => return Err(Error::Invalid),
+    };
+    let name = &norm[pos + 1..];
+    if name.is_empty() {
+        return Err(Error::Invalid);
+    }
+    if name.len() > 255 {
+        return Err(Error::NameTooLong);
+    }
+    let parent_path = if pos == 0 { &norm[..1] } else { &norm[..pos] };
+    let parent = lookup_norm(parent_path)?;
+    if !is_dir(parent) {
+        return Err(Error::NotDirectory);
+    }
+    Ok((parent, name))
+}
+
+// ---------------------------------------------------------------------------
+// Creation / mutation
+// ---------------------------------------------------------------------------
+
+unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
+    if cur as usize >= MAX_NODES || !nodes_at![cur as usize].used {
+        return Err(Error::NotFound);
+    }
+    if !nodes_at![cur as usize].is_dir {
+        return Err(Error::NotDirectory);
+    }
+    let m = nodes_at![cur as usize].mount_id;
+    if m != 0 {
+        let parent_id = nodes_at![cur as usize].file_id;
+        match mount::lookup(m, parent_id, comp) {
+            Ok(info) => {
+                if !info.is_dir {
+                    return Err(Error::NotDirectory);
+                }
+                let ro = mount::is_read_only(m);
+                create_fs_node(
+                    cur,
+                    m,
+                    info.id,
+                    info.name_bytes(),
+                    true,
+                    info.size,
+                    !ro,
+                )
+                .ok_or(Error::NoSpace)
+            }
+            Err(Error::NotFound) => {
+                let id = mount::create_entry(m, parent_id, comp, true)?;
+                let ro = mount::is_read_only(m);
+                create_fs_node(cur, m, id, comp, true, 0, !ro).ok_or(Error::NoSpace)
+            }
+            Err(e) => Err(e),
+        }
+    } else if let Some(idx) = find_child(cur, comp) {
+        if !nodes_at![idx as usize].is_dir {
+            return Err(Error::NotDirectory);
+        }
+        Ok(idx)
+    } else {
+        create_node(cur, comp, true).ok_or(Error::NoSpace)
+    }
 }
 
 pub unsafe fn mkdir_p(path: &str) -> Result<u16, &'static str> {
-    if let Some(rest) = path.strip_prefix("/disk/") {
-        if crate::diskfs::mounted() {
-            crate::diskfs::create_dir(rest).map_err(|_| "disk mkdir failed")?;
-            return lookup(path).ok_or("disk mkdir failed");
-        }
-    }
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf).map_err(|_| "bad path")?;
     let mut cur = 0u16;
-    for comp in path.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        if let Some(idx) = find_child(cur, comp.as_bytes()) {
-            if !NODES[idx as usize].is_dir {
-                return Err("not a directory");
-            }
-            cur = idx;
-        } else {
-            let idx = create_node(cur, comp.as_bytes(), true).ok_or("no inodes")?;
-            cur = idx;
+    for comp in buf[1..n].split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
         }
+        cur = mkdir_step(cur, comp).map_err(|_| "mkdir failed")?;
+    }
+    Ok(cur)
+}
+
+/// Error-preserving directory creation for syscalls.
+pub unsafe fn mkdir_result(path: &str) -> Result<u16, Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let mut cur = 0u16;
+    for comp in buf[1..n].split(|&b| b == b'/') {
+        if comp.is_empty() {
+            continue;
+        }
+        cur = mkdir_step(cur, comp)?;
     }
     Ok(cur)
 }
 
 pub unsafe fn create_file_p(path: &str) -> Result<u16, &'static str> {
-    if let Some(idx) = lookup(path) {
-        if NODES[idx as usize].is_dir {
-            return Err("is a directory");
+    create_file_result(path).map_err(|_| "create failed")
+}
+
+pub unsafe fn create_file_result(path: &str) -> Result<u16, Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    if let Ok(idx) = lookup_norm(&buf[..n]) {
+        if is_dir(idx) {
+            return Err(Error::IsDirectory);
         }
         return Ok(idx);
     }
-    if let Some(rest) = path.strip_prefix("/disk/") {
-        if crate::diskfs::mounted() {
-            crate::diskfs::write(rest, &[]).map_err(|_| "disk create failed")?;
-            return lookup(path).ok_or("disk create failed");
+    let (parent, name) = lookup_parent_norm(&buf[..n])?;
+    let m = nodes_at![parent as usize].mount_id;
+    if m != 0 {
+        let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false)?;
+        let ro = mount::is_read_only(m);
+        create_fs_node(parent, m, id, name, false, 0, !ro).ok_or(Error::NoSpace)
+    } else {
+        create_node(parent, name, false).ok_or(Error::NoSpace)
+    }
+}
+
+pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
+    write_node_result(idx, data).map_err(|_| "write failed")
+}
+
+pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
+    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    {
+        let n = &nodes_at![idx as usize];
+        if n.is_dir {
+            return Err(Error::IsDirectory);
+        }
+        if n.mount_id != 0 {
+            let m = n.mount_id;
+            mount::write_file(m, n.file_id, data)?;
+            nodes_at![idx as usize].size = data.len().min(u32::MAX as usize) as u32;
+            return Ok(());
         }
     }
-    let (parent, name) = lookup_parent(path).ok_or("bad path")?;
-    create_node(parent, name.as_bytes(), false).ok_or("no inodes")
+    let old_size = nodes_at![idx as usize].size as usize;
+    let old_cap = nodes_at![idx as usize].cap as usize;
+    if data.len() > old_cap || !nodes_at![idx as usize].writable {
+        // Copy-on-write for initrd files, reallocation for writable files.
+        let mut new_cap = data.len().max(256);
+        new_cap = new_cap.next_power_of_two();
+        let new_buf = heap::kmalloc(new_cap);
+        if new_buf.is_null() {
+            return Err(Error::NoSpace);
+        }
+        if !nodes_at![idx as usize].data.is_null() && old_size > 0 {
+            ptr::copy_nonoverlapping(nodes_at![idx as usize].data, new_buf, old_size.min(data.len()));
+        }
+        if nodes_at![idx as usize].writable && !nodes_at![idx as usize].data.is_null() {
+            heap::kfree(nodes_at![idx as usize].data);
+        }
+        nodes_at![idx as usize].data = new_buf;
+        nodes_at![idx as usize].cap = new_cap as u32;
+        nodes_at![idx as usize].writable = true;
+    }
+    if !data.is_empty() {
+        ptr::copy_nonoverlapping(data.as_ptr(), nodes_at![idx as usize].data, data.len());
+    }
+    nodes_at![idx as usize].size = data.len() as u32;
+    Ok(())
 }
 
-fn is_disk(idx: u16) -> bool {
-    unsafe {
-        (idx as usize) < MAX_NODES && NODES[idx as usize].used && NODES[idx as usize].backend == 1
-    }
+pub unsafe fn unlink(path: &str) -> Result<(), &'static str> {
+    unlink_result(path).map_err(|_| "unlink failed")
 }
 
-/// Path of a node expressed relative to the FerrumFS root (the VFS mount
-/// prefix `/disk` is stripped): `/disk` -> `/`, `/disk/docs` -> `/docs`.
-unsafe fn disk_path(idx: u16, out: &mut [u8; 160]) -> Option<usize> {
-    let n = path_string(idx, out);
-    if n == 0 {
-        return None;
+pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let idx = lookup_norm(&buf[..n])?;
+    if idx == 0 {
+        return Err(Error::Busy);
     }
-    const PREFIX: &[u8] = b"/disk";
-    if n == PREFIX.len() {
-        out[0] = b'/';
-        Some(1)
-    } else if n > PREFIX.len() && out[..PREFIX.len()] == *PREFIX && out[PREFIX.len()] == b'/' {
-        let rel = n - PREFIX.len();
-        out.copy_within(PREFIX.len()..n, 0);
-        Some(rel)
+    let m = nodes_at![idx as usize].mount_id;
+    if m != 0 {
+        if mount::root_node(m) == Some(idx) {
+            return Err(Error::Busy);
+        }
+        let (parent, name) = lookup_parent_norm(&buf[..n])?;
+        let pm = nodes_at![parent as usize].mount_id;
+        if pm != m {
+            return Err(Error::Invalid);
+        }
+        mount::remove_entry(m, nodes_at![parent as usize].file_id, name)?;
+        detach_node(idx);
+        return Ok(());
+    }
+    if nodes_at![idx as usize].is_dir && nodes_at![idx as usize].first_child != NO_NODE {
+        return Err(Error::NotEmpty);
+    }
+    let parent = nodes_at![idx as usize].parent;
+    if parent == NO_NODE {
+        return Err(Error::Invalid);
+    }
+    detach_node(idx);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Mount / umount API used by the shell and syscalls
+// ---------------------------------------------------------------------------
+
+fn point_str<'a>(path: &str, buf: &'a mut [u8; PATH_MAX]) -> Result<&'a str, Error> {
+    let n = normalize_into(path, buf)?;
+    core::str::from_utf8(&buf[..n]).map_err(|_| Error::InvalidName)
+}
+
+/// Mount `source` on an existing (or auto-created) empty directory.
+pub unsafe fn mount_volume(
+    volume: usize,
+    point: &str,
+    kind: Option<FsKind>,
+    rw: bool,
+) -> Result<u8, Error> {
+    let mut pbuf = [0u8; PATH_MAX];
+    let point = point_str(point, &mut pbuf)?;
+    if point == "/" {
+        return Err(Error::Invalid);
+    }
+    if mount::find(point).is_some() {
+        return Err(Error::Exists);
+    }
+    let mut created = false;
+    let idx = match lookup_result(point) {
+        Ok(i) => i,
+        Err(Error::NotFound) => {
+            let i = mkdir_result(point)?;
+            created = true;
+            i
+        }
+        Err(e) => return Err(e),
+    };
+    let result = mount_here(idx, volume, point, kind, rw);
+    if result.is_err() && created {
+        let _ = unlink_result(point);
+    }
+    result
+}
+
+unsafe fn mount_here(
+    idx: u16,
+    volume: usize,
+    point: &str,
+    kind: Option<FsKind>,
+    rw: bool,
+) -> Result<u8, Error> {
+    if !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    if !nodes_at![idx as usize].is_dir {
+        return Err(Error::NotDirectory);
+    }
+    let host_mount = nodes_at![idx as usize].mount_id;
+    if host_mount != 0 {
+        for m in 1..mount::MAX_MOUNTS {
+            if mount::root_node(m as u8) == Some(idx) {
+                return Err(Error::Exists);
+            }
+        }
+    }
+    if host_mount == 0 {
+        if nodes_at![idx as usize].first_child != NO_NODE {
+            return Err(Error::Busy);
+        }
     } else {
-        None
+        if !mount::dir_is_empty(host_mount, nodes_at![idx as usize].file_id)? {
+            return Err(Error::Busy);
+        }
     }
-}
-
-unsafe fn update_disk_node(parent: u16, comp: &str, st: crate::ferrumfs::Stat) -> u16 {
-    let name = comp.as_bytes();
-    let idx = if let Some(i) = find_child(parent, name) {
-        i
-    } else {
-        match create_node(parent, name, st.mode & crate::ferrumfs::S_IFMT == crate::ferrumfs::S_IFDIR) {
-            Some(i) => i,
-            None => return NO_NODE,
+    let mut sbuf = [0u8; 24];
+    let source = block_source(volume, &mut sbuf)?;
+    let host_file = nodes_at![idx as usize].file_id;
+    let (m, root_id) = mount::create(point, &source, kind, rw, host_mount, host_file)?;
+    let st = match mount::stat(m, root_id) {
+        Ok(st) => st,
+        Err(e) => {
+            let _ = mount::remove(m);
+            return Err(e);
         }
     };
-    let n = &mut NODES[idx as usize];
-    n.backend = 1;
-    n.disk_ino = st.ino;
-    n.is_dir = st.mode & crate::ferrumfs::S_IFMT == crate::ferrumfs::S_IFDIR;
-    n.size = st.size;
-    n.writable = true;
-    idx
+    nodes_at![idx as usize].mount_id = m;
+    nodes_at![idx as usize].file_id = root_id;
+    nodes_at![idx as usize].is_dir = true;
+    nodes_at![idx as usize].writable = rw;
+    nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+    nodes_at![idx as usize].first_child = NO_NODE;
+    mount::set_root_node(m, idx);
+    Ok(m)
 }
 
-unsafe fn lookup_disk(rest: &str) -> Option<u16> {
-    let root = DISK_ROOT;
-    if root == NO_NODE || !crate::diskfs::mounted() {
-        return None;
+fn block_source<'a>(volume: usize, out: &'a mut [u8; 24]) -> Result<&'a str, Error> {
+    let v = crate::block::volume(volume).ok_or(Error::NoDevice)?;
+    let d = crate::block::device(v.dev as usize).ok_or(Error::NoDevice)?;
+    let name = d.name_str().as_bytes();
+    if name.len() + 4 >= out.len() {
+        return Err(Error::NameTooLong);
     }
-    if rest.is_empty() {
-        return Some(root);
+    let mut pos = 0usize;
+    out[..name.len()].copy_from_slice(name);
+    pos += name.len();
+    if v.part != 0 {
+        out[pos] = b':';
+        pos += 1;
+        if v.part >= 10 {
+            out[pos] = b'0' + v.part / 10;
+            pos += 1;
+        }
+        out[pos] = b'0' + v.part % 10;
+        pos += 1;
     }
-    let mut cur = root;
-    let mut path = [0u8; 160];
-    let mut plen = 0usize;
-    for comp in rest.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        if comp == ".." {
-            let p = NODES[cur as usize].parent;
-            if p != NO_NODE && p != 0 {
-                cur = p;
-            } else {
-                cur = root;
-            }
-            continue;
-        }
-        if plen + 1 + comp.len() >= path.len() {
-            return None;
-        }
-        path[plen] = b'/';
-        plen += 1;
-        path[plen..plen + comp.len()].copy_from_slice(comp.as_bytes());
-        plen += comp.len();
-        let full = core::str::from_utf8(&path[..plen]).ok()?;
-        let st = crate::diskfs::lookup(full)?;
-        cur = update_disk_node(cur, comp, st);
-        if cur == NO_NODE {
-            return None;
-        }
-    }
-    Some(cur)
+    core::str::from_utf8(&out[..pos]).map_err(|_| Error::InvalidName)
 }
 
-pub unsafe fn lookup(path: &str) -> Option<u16> {
-    if path == "/" || path.is_empty() {
-        return Some(0);
+/// Unmount by path.  Busy when any file is open, a child mount exists, or the
+/// root directory still has entries.
+pub unsafe fn umount(point: &str) -> Result<(), Error> {
+    let mut pbuf = [0u8; PATH_MAX];
+    let point = point_str(point, &mut pbuf)?;
+    let m = mount::find(point).ok_or(Error::NotMounted)?;
+    if m == 0 {
+        return Err(Error::Busy);
     }
-    if path == "/disk" {
-        return if DISK_ROOT != NO_NODE { Some(DISK_ROOT) } else { None };
+    let idx = mount::root_node(m).ok_or(Error::Corrupt)?;
+    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        return Err(Error::Corrupt);
     }
-    if let Some(rest) = path.strip_prefix("/disk/") {
-        return lookup_disk(rest);
+    if nodes_at![idx as usize].open_refs != 0 || mount::refs(m) != 0 {
+        return Err(Error::Busy);
     }
-    let mut cur = 0u16;
-    for comp in path.split('/').filter(|s| !s.is_empty()) {
-        if comp == "." {
+    if mount::child_mounts(m) {
+        return Err(Error::Busy);
+    }
+    let root_id = mount::root_id(m).ok_or(Error::Corrupt)?;
+    if !mount::dir_is_empty(m, root_id)? {
+        return Err(Error::Busy);
+    }
+    let (host_mount, host_file) = mount::host_info(m).ok_or(Error::Corrupt)?;
+    mount::remove(m)?;
+    nodes_at![idx as usize].mount_id = host_mount;
+    nodes_at![idx as usize].file_id = host_file;
+    nodes_at![idx as usize].first_child = NO_NODE;
+    nodes_at![idx as usize].is_dir = true;
+    nodes_at![idx as usize].writable = host_mount == 0 || !mount::is_read_only(host_mount);
+    if host_mount != 0 {
+        if let Ok(st) = mount::stat(host_mount, host_file) {
+            nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+        }
+    } else {
+        nodes_at![idx as usize].size = 0;
+    }
+    for i in 0..MAX_NODES {
+        if i as u16 == idx {
             continue;
         }
-        if comp == ".." {
-            let p = NODES[cur as usize].parent;
-            if p != NO_NODE {
-                cur = p;
-            }
-            continue;
+        if nodes_at![i].used && nodes_at![i].mount_id == m {
+            nodes_at![i] = Node::new();
         }
-        cur = find_child(cur, comp.as_bytes())?;
     }
-    Some(cur)
+    Ok(())
 }
+
+/// Boot-time mounts: FerrumFS at `/disk` and the FAT32 ESP read-only at
+/// `/esp` when those partitions exist.  Returns true when at least one mount
+/// succeeded.
+pub unsafe fn mount_boot() -> bool {
+    crate::block::init();
+    let mut any = false;
+    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUMFS) {
+        match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true) {
+            Ok(m) => {
+                any = true;
+                let s = mount::summary(m);
+                let (free_i, _) = mount::free_inodes(m).unwrap_or((0, 0));
+                if let Some(s) = s {
+                    crate::kprintln!(
+                        "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
+                        s.total_bytes / 1024 / 1024,
+                        s.free_bytes / crate::ferrumfs::BLOCK_SIZE as u64,
+                        free_i
+                    );
+                } else {
+                    crate::kprintln!("  disk: FerrumFS mounted at /disk");
+                }
+            }
+            Err(e) => crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e),
+        }
+    } else {
+        crate::kprintln!("  disk: no FerrumFS partition (type 0x99)");
+    }
+    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FAT) {
+        if mount::probe_kind(vol) != Some(FsKind::Fat32) {
+            crate::kprintln!("  esp: type 0xEF partition is not a valid FAT32 volume; skipped");
+            return any;
+        }
+        match mount_volume(vol, "/esp", Some(FsKind::Fat32), false) {
+            Ok(_) => {
+                any = true;
+                if let Some(s) = mount::summary(mount::find("/esp").unwrap_or(0)) {
+                    crate::kprintln!(
+                        "  esp: FAT32 mounted read-only at /esp ({} MiB, {} MiB free)",
+                        s.total_bytes / 1024 / 1024,
+                        s.free_bytes / 1024 / 1024
+                    );
+                }
+            }
+            Err(e) => crate::kprintln!("  esp: FAT32 mount failed ({:?})", e),
+        }
+    }
+    any
+}
+
+/// Compatibility shim for the old `/disk` singleton boot path.
+pub fn mount_disk() -> bool {
+    mount::find("/disk").is_some()
+}
+
+pub fn mount_count() -> usize {
+    (0..mount::MAX_MOUNTS)
+        .filter(|&i| mount::summary(i as u8).is_some())
+        .count()
+}
+
+// ---------------------------------------------------------------------------
+// Node queries
+// ---------------------------------------------------------------------------
 
 pub fn node(idx: u16) -> Option<&'static Node> {
     unsafe {
-        if idx as usize >= MAX_NODES || !NODES[idx as usize].used {
+        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
             None
         } else {
-            Some(&NODES[idx as usize])
+            Some(&nodes_at![idx as usize])
         }
     }
 }
 
 pub fn node_mut(idx: u16) -> Option<&'static mut Node> {
     unsafe {
-        if idx as usize >= MAX_NODES || !NODES[idx as usize].used {
+        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
             None
         } else {
-            Some(&mut NODES[idx as usize])
+            Some(&mut nodes_at![idx as usize])
         }
     }
 }
@@ -404,33 +884,33 @@ pub fn node_name(idx: u16) -> &'static [u8] {
 }
 
 pub fn first_child(dir: u16) -> u16 {
-    if is_disk(dir) && is_dir(dir) {
-        unsafe {
-            let mut path = [0u8; 160];
-            if let Some(n) = disk_path(dir, &mut path) {
-                if let Ok(s) = core::str::from_utf8(&path[..n]) {
-                    let _ = crate::diskfs::list(s, |name, ino, isdir| {
-                        if name == "." || name == ".." || name.is_empty() {
-                            return;
-                        }
-                        let idx = if let Some(i) = find_child(dir, name.as_bytes()) {
-                            i
-                        } else {
-                            match create_node(dir, name.as_bytes(), isdir) {
-                                Some(i) => i,
-                                None => return,
-                            }
-                        };
-                        NODES[idx as usize].backend = 1;
-                        NODES[idx as usize].disk_ino = ino;
-                        NODES[idx as usize].is_dir = isdir;
-                        NODES[idx as usize].writable = true;
-                    });
-                }
-            }
+    unsafe {
+        let Some(n) = node(dir) else { return NO_NODE };
+        if !n.is_dir {
+            return NO_NODE;
         }
+        if n.mount_id != 0 {
+            let m = n.mount_id;
+            let id = n.file_id;
+            let ro = mount::is_read_only(m);
+            // The callback only touches the node cache; it must not call back
+            // into the mount table while the filesystem holds its lock.
+            let _ = mount::list(m, id, |info| {
+                let _ = unsafe {
+                    create_fs_node(
+                        dir,
+                        m,
+                        info.id,
+                        info.name_bytes(),
+                        info.is_dir,
+                        info.size,
+                        !ro,
+                    )
+                };
+            });
+        }
+        nodes_at![dir as usize].first_child
     }
-    node(dir).map(|n| n.first_child).unwrap_or(NO_NODE)
 }
 
 pub fn next_sibling(idx: u16) -> u16 {
@@ -442,19 +922,33 @@ pub fn is_dir(idx: u16) -> bool {
 }
 
 pub fn size(idx: u16) -> usize {
-    if is_disk(idx) {
-        unsafe {
-            let mut path = [0u8; 160];
-            if let Some(n) = disk_path(idx, &mut path) {
-                if let Ok(s) = core::str::from_utf8(&path[..n]) {
-                    if let Some(st) = crate::diskfs::lookup(s) {
-                        return st.size as usize;
-                    }
+    unsafe {
+        if let Some(n) = node(idx) {
+            if n.mount_id != 0 && !n.is_dir {
+                if let Ok(st) = mount::stat(n.mount_id, n.file_id) {
+                    nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+                    return st.size as usize;
                 }
             }
+            return n.size as usize;
         }
     }
-    node(idx).map(|n| n.size as usize).unwrap_or(0)
+    0
+}
+
+pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
+    let n = node(idx)?;
+    if n.mount_id != 0 {
+        return mount::stat(n.mount_id, n.file_id).ok();
+    }
+    Some(mount::StatInfo {
+        id: idx as u64,
+        is_dir: n.is_dir,
+        size: n.size as u64,
+        mtime: 0,
+        mode: if n.is_dir { 0o040755 } else { 0o100644 },
+        blocks: 0,
+    })
 }
 
 pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
@@ -462,99 +956,17 @@ pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
     unsafe { Some(core::slice::from_raw_parts(n.data, n.size as usize)) }
 }
 
-pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
-    if idx as usize >= MAX_NODES || !NODES[idx as usize].used {
-        return Err("no such file");
-    }
-    {
-        let n = &NODES[idx as usize];
-        if n.is_dir {
-            return Err("is a directory");
-        }
-        if n.backend == 1 {
-            let mut path = [0u8; 160];
-            let Some(len) = disk_path(idx, &mut path) else { return Err("bad disk path") };
-            let Ok(s) = core::str::from_utf8(&path[..len]) else { return Err("bad disk path") };
-            if crate::diskfs::write(s, data).is_err() {
-                return Err("disk write failed");
-            }
-            NODES[idx as usize].size = data.len() as u32;
-            return Ok(());
-        }
-    }
-    let old_size = NODES[idx as usize].size as usize;
-    let old_cap = NODES[idx as usize].cap as usize;
-    if data.len() > old_cap || !NODES[idx as usize].writable {
-        // Copy-on-write for initrd files, reallocation for writable files.
-        let mut new_cap = data.len().max(256);
-        new_cap = new_cap.next_power_of_two();
-        let new_buf = heap::kmalloc(new_cap);
-        if new_buf.is_null() {
-            return Err("out of memory");
-        }
-        if !NODES[idx as usize].data.is_null() && old_size > 0 {
-            ptr::copy_nonoverlapping(NODES[idx as usize].data, new_buf, old_size.min(data.len()));
-        }
-        if NODES[idx as usize].writable && !NODES[idx as usize].data.is_null() {
-            heap::kfree(NODES[idx as usize].data);
-        }
-        NODES[idx as usize].data = new_buf;
-        NODES[idx as usize].cap = new_cap as u32;
-        NODES[idx as usize].writable = true;
-    }
-    if !data.is_empty() {
-        ptr::copy_nonoverlapping(data.as_ptr(), NODES[idx as usize].data, data.len());
-    }
-    NODES[idx as usize].size = data.len() as u32;
-    Ok(())
-}
-
-pub unsafe fn unlink(path: &str) -> Result<(), &'static str> {
-    let idx = lookup(path).ok_or("no such file")?;
-    if is_disk(idx) {
-        let mut p = [0u8; 160];
-        let Some(n) = disk_path(idx, &mut p) else { return Err("bad disk path") };
-        let Ok(s) = core::str::from_utf8(&p[..n]) else { return Err("bad disk path") };
-        crate::diskfs::unlink(s).map_err(|_| "disk unlink failed")?;
-    }
-    if idx == 0 {
-        return Err("cannot remove /");
-    }
-    if NODES[idx as usize].is_dir && NODES[idx as usize].first_child != NO_NODE {
-        return Err("directory not empty");
-    }
-    let parent = NODES[idx as usize].parent;
-    if parent == NO_NODE {
-        return Err("bad node");
-    }
-    let mut prev = NO_NODE;
-    let mut cur = NODES[parent as usize].first_child;
-    while cur != NO_NODE {
-        if cur == idx {
-            if prev == NO_NODE {
-                NODES[parent as usize].first_child = NODES[cur as usize].next_sibling;
-            } else {
-                NODES[prev as usize].next_sibling = NODES[cur as usize].next_sibling;
-            }
-            if NODES[idx as usize].writable && !NODES[idx as usize].data.is_null() {
-                heap::kfree(NODES[idx as usize].data);
-            }
-            NODES[idx as usize] = Node::new();
-            return Ok(());
-        }
-        prev = cur;
-        cur = NODES[cur as usize].next_sibling;
-    }
-    Err("not found")
-}
-
 pub unsafe fn read_at(idx: u16, offset: u32, out: &mut [u8]) -> Result<usize, &'static str> {
-    let n = node(idx).ok_or("no such file")?;
+    read_at_result(idx, offset, out).map_err(|_| "read failed")
+}
+
+pub unsafe fn read_at_result(idx: u16, offset: u32, out: &mut [u8]) -> Result<usize, Error> {
+    let n = node(idx).ok_or(Error::NotFound)?;
     if n.is_dir {
-        return Err("is a directory");
+        return Err(Error::IsDirectory);
     }
-    if n.backend == 1 {
-        return crate::diskfs::read_ino(n.disk_ino, offset, out).map_err(|_| "disk read failed");
+    if n.mount_id != 0 {
+        return mount::read_at(n.mount_id, n.file_id, offset, out);
     }
     let off = offset as usize;
     if off >= n.size as usize {
@@ -571,9 +983,9 @@ pub fn path_string(idx: u16, out: &mut [u8]) -> usize {
         let mut n = 0;
         let mut cur = idx;
         while cur != NO_NODE && cur != 0 && n < 16 {
-            parts[n] = name_of(&NODES[cur as usize]);
+            parts[n] = name_of(&nodes_at![cur as usize]);
             n += 1;
-            cur = NODES[cur as usize].parent;
+            cur = nodes_at![cur as usize].parent;
         }
         let mut pos = 0;
         if pos < out.len() {
@@ -596,20 +1008,52 @@ pub fn path_string(idx: u16, out: &mut [u8]) -> usize {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Open-file references (used to make umount report EBUSY)
+// ---------------------------------------------------------------------------
+
+pub fn open_ref(idx: u16) {
+    unsafe {
+        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+            return;
+        }
+        nodes_at![idx as usize].open_refs = nodes_at![idx as usize].open_refs.saturating_add(1);
+        let m = nodes_at![idx as usize].mount_id;
+        if m != 0 {
+            mount::add_ref(m);
+        }
+    }
+}
+
+pub fn release_ref(idx: u16) {
+    unsafe {
+        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+            return;
+        }
+        nodes_at![idx as usize].open_refs = nodes_at![idx as usize].open_refs.saturating_sub(1);
+        let m = nodes_at![idx as usize].mount_id;
+        if m != 0 {
+            mount::release_ref(m);
+        }
+    }
+}
+
 /// Create a fresh, empty tree (used by the selftest to avoid polluting /).
 pub unsafe fn reset_tmp() {
     let tmp = mkdir_p("/tmp").unwrap_or(0);
-    // Remove all children of /tmp.
-    let mut cur = NODES[tmp as usize].first_child;
+    // Remove all memory children of /tmp.  Mount points are left alone.
+    let mut cur = nodes_at![tmp as usize].first_child;
     while cur != NO_NODE {
-        let next = NODES[cur as usize].next_sibling;
-        if NODES[cur as usize].writable && !NODES[cur as usize].data.is_null() {
-            heap::kfree(NODES[cur as usize].data);
+        let next = nodes_at![cur as usize].next_sibling;
+        if nodes_at![cur as usize].mount_id == 0 {
+            if nodes_at![cur as usize].writable && !nodes_at![cur as usize].data.is_null() {
+                heap::kfree(nodes_at![cur as usize].data);
+            }
+            nodes_at![cur as usize] = Node::new();
         }
-        NODES[cur as usize] = Node::new();
         cur = next;
     }
-    NODES[tmp as usize].first_child = NO_NODE;
+    nodes_at![tmp as usize].first_child = NO_NODE;
 }
 
 static SELFTEST_OK: AtomicBool = AtomicBool::new(false);
@@ -660,5 +1104,13 @@ pub fn selftest_ok() -> bool {
 }
 
 pub fn count_nodes() -> usize {
-    unsafe { NODES.iter().filter(|n| n.used).count() }
+    unsafe {
+        let mut n = 0usize;
+        for i in 0..MAX_NODES {
+            if nodes_at![i].used {
+                n += 1;
+            }
+        }
+        n
+    }
 }

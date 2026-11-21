@@ -18,7 +18,11 @@ use core::arch::asm;
 pub const SECTOR_SIZE: usize = 512;
 pub const PRIMARY_IO: u16 = 0x1F0;
 pub const PRIMARY_CTRL: u16 = 0x3F6;
+pub const SECONDARY_IO: u16 = 0x170;
+pub const SECONDARY_CTRL: u16 = 0x376;
 pub const PARTITION_TYPE_FERRUMFS: u8 = 0x99;
+pub const PARTITION_TYPE_FAT: u8 = 0xEF;
+pub const PARTITION_TYPE_LINUX: u8 = 0x83;
 pub const LBA28_MAX: u32 = 0x0FFF_FFFF;
 
 const REG_DATA: u16 = 0;
@@ -42,7 +46,6 @@ const CMD_WRITE_PIO: u8 = 0x30;
 const CMD_FLUSH: u8 = 0xE7;
 const CMD_IDENTIFY: u8 = 0xEC;
 
-const DRIVE_MASTER: u8 = 0xE0; // LBA28 mode + master
 const POLL_LIMIT: u32 = 4_000_000;
 
 #[inline(always)]
@@ -114,7 +117,8 @@ pub struct Partition {
     pub sectors: u32,
 }
 
-/// Primary-master ATA PIO drive.
+/// Primary-master ATA PIO drive (also used for the other three legacy IDE
+/// positions when the block layer probes them).
 pub struct Ata {
     lock: IrqSpinLock,
     present: bool,
@@ -122,6 +126,10 @@ pub struct Ata {
     lba48: bool,
     model: [u8; 41],
     serial: [u8; 21],
+    io_base: u16,
+    ctrl_base: u16,
+    channel: u8,
+    drive: u8,
 }
 
 // After `init` every field except the lock is immutable; the lock serialises
@@ -132,6 +140,22 @@ impl Ata {
     /// Probe the primary master.  Returns `None` when there is no (P)ATA
     /// device, the bus floats, or IDENTIFY fails.  Never panics.
     pub fn init() -> Option<Ata> {
+        Self::probe(0, 0)
+    }
+
+    /// Probe one legacy IDE position.  `channel` is 0 for the primary
+    /// (0x1F0/0x3F6) and 1 for the secondary (0x170/0x376) bus; `drive` is 0
+    /// for master and 1 for slave.  All waits are bounded and a floating bus
+    /// or an ATAPI/signature mismatch simply returns `None`.
+    pub fn probe(channel: u8, drive: u8) -> Option<Ata> {
+        if channel > 1 || drive > 1 {
+            return None;
+        }
+        let (io_base, ctrl_base) = if channel == 0 {
+            (PRIMARY_IO, PRIMARY_CTRL)
+        } else {
+            (SECONDARY_IO, SECONDARY_CTRL)
+        };
         let ata = Ata {
             lock: IrqSpinLock::new(),
             present: false,
@@ -139,9 +163,15 @@ impl Ata {
             lba48: false,
             model: [0; 41],
             serial: [0; 21],
+            io_base,
+            ctrl_base,
+            channel,
+            drive,
         };
 
         // Floating bus reads all ones; an absent drive commonly reads zero.
+        // Real slave-less channels may still report the master's status, so
+        // the IDENTIFY signature below is the authoritative presence test.
         let status = ata.status();
         if status == 0x00 || status == 0xFF {
             return None;
@@ -149,7 +179,7 @@ impl Ata {
         if ata.wait_not_busy().is_err() {
             return None;
         }
-        ata.select(DRIVE_MASTER);
+        ata.select(if drive == 0 { 0xA0 } else { 0xB0 });
         ata.delay_400ns();
         if ata.wait_not_busy().is_err() {
             return None;
@@ -180,7 +210,7 @@ impl Ata {
 
         let mut id = [0u16; 256];
         for word in id.iter_mut() {
-            *word = unsafe { inw(PRIMARY_IO + REG_DATA) };
+            *word = unsafe { inw(io_base + REG_DATA) };
         }
 
         let lba_supported = id[49] & (1 << 9) != 0;
@@ -211,6 +241,16 @@ impl Ata {
     #[inline]
     pub fn is_present(&self) -> bool {
         self.present
+    }
+
+    #[inline]
+    pub fn channel(&self) -> u8 {
+        self.channel
+    }
+
+    #[inline]
+    pub fn drive(&self) -> u8 {
+        self.drive
     }
 
     #[inline]
@@ -265,7 +305,7 @@ impl Ata {
             for _ in 0..chunk {
                 self.wait_drq()?;
                 for _ in 0..(SECTOR_SIZE / 2) {
-                    let word = unsafe { inw(PRIMARY_IO + REG_DATA) };
+                    let word = unsafe { inw(self.io_base + REG_DATA) };
                     let le = word.to_le_bytes();
                     out[pos] = le[0];
                     out[pos + 1] = le[1];
@@ -306,7 +346,7 @@ impl Ata {
                 self.wait_drq()?;
                 for _ in 0..(SECTOR_SIZE / 2) {
                     let word = (data[pos] as u16) | ((data[pos + 1] as u16) << 8);
-                    unsafe { outw(PRIMARY_IO + REG_DATA, word) };
+                    unsafe { outw(self.io_base + REG_DATA, word) };
                     pos += 2;
                 }
                 self.delay_400ns();
@@ -328,6 +368,7 @@ impl Ata {
     }
 
     fn flush_locked(&self) -> Result<(), AtaError> {
+        self.select(if self.drive == 0 { 0xA0 } else { 0xB0 });
         self.wait_not_busy()?;
         self.write_command(CMD_FLUSH);
         self.wait_not_busy()?;
@@ -391,28 +432,28 @@ impl Ata {
 
     #[inline]
     fn status(&self) -> u8 {
-        unsafe { inb(PRIMARY_IO + REG_STATUS) }
+        unsafe { inb(self.io_base + REG_STATUS) }
     }
 
     #[inline]
     fn read_reg(&self, reg: u16) -> u8 {
-        unsafe { inb(PRIMARY_IO + reg) }
+        unsafe { inb(self.io_base + reg) }
     }
 
     #[inline]
     fn write_reg(&self, reg: u16, value: u8) {
-        unsafe { outb(PRIMARY_IO + reg, value) }
+        unsafe { outb(self.io_base + reg, value) }
     }
 
     #[inline]
     fn write_command(&self, command: u8) {
-        unsafe { outb(PRIMARY_IO + REG_COMMAND, command) }
+        unsafe { outb(self.io_base + REG_COMMAND, command) }
     }
 
     /// 400 ns bus-settle delay: four reads of the alternate status register.
     fn delay_400ns(&self) {
         for _ in 0..4 {
-            let _ = unsafe { inb(PRIMARY_CTRL) };
+            let _ = unsafe { inb(self.ctrl_base) };
         }
     }
 
@@ -471,14 +512,21 @@ impl Ata {
         self.delay_400ns();
     }
 
-    /// Program the task file and issue a read/write command.  The drive is
-    /// already selected as master.
+    #[inline]
+    fn drive_head(&self, lba: u32) -> u8 {
+        0xE0 | ((self.drive & 1) << 4) | ((lba >> 24) as u8 & 0x0F)
+    }
+
+    /// Program the task file and issue a read/write command.
     fn issue(&self, lba: u32, count: u8, command: u8) -> Result<(), AtaError> {
         if lba > LBA28_MAX || count == 0 {
             return Err(AtaError::BadRequest);
         }
+        // Select the drive *before* polling: a previous probe may have left
+        // the other position on this channel selected, and an absent slave
+        // then reports status 0x00/0xFF.
+        self.select(self.drive_head(lba));
         self.wait_not_busy()?;
-        self.select(DRIVE_MASTER | ((lba >> 24) as u8 & 0x0F));
         self.write_reg(REG_FEATURES, 0);
         self.write_reg(REG_SECTOR_COUNT, count);
         self.write_reg(REG_LBA0, lba as u8);

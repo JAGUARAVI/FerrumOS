@@ -22,7 +22,10 @@ below, Linux tasks (`abi = 1`) use the Linux table in `kernel/src/linux.rs`.
 The entries never mix tables.
 
 Errnos: `-1 EINVAL`, `-2 ENOMEM`, `-3 ENOENT`, `-4 EBADF`, `-5 EFAULT`,
-`-6 EAGAIN`, `-7 EINTR`, `-8 ENOSYS`.
+`-6 EAGAIN`, `-7 EINTR`, `-8 ENOSYS`.  Filesystem mount operations (29-31,
+39-41) use Linux numbering instead: `-5 EIO`, `-16 EBUSY`, `-17 EEXIST`,
+`-19 ENODEV`, `-20 ENOTDIR`, `-21 EISDIR`, `-28 ENOSPC`, `-30 EROFS`,
+`-36 ENAMETOOLONG`, `-39 ENOTEMPTY`, `-95 EOPNOTSUPP`.
 
 ## User address space
 
@@ -33,16 +36,15 @@ User programs are static ET_EXEC images linked at `USER_BASE + 4 MiB`, where
 | range | use |
 |-------|-----|
 | `USER_BASE + 4 MiB` | ELF image (`p_vaddr` is absolute) |
-| `USER_BASE + 64 MiB - 4 KiB - 64 KiB .. +16 MiB` | initial stack (16 pages, guard below) |
-| after the image .. `USER_BASE + 64 MiB - 4 KiB - 64 KiB - 4 KiB` | `brk` heap |
-| `USER_BASE + 64 MiB - 4 KiB .. +16 MiB + 4 KiB` | read-only native vDSO page |
-| `USER_BASE + 24 MiB .. +64 MiB` | anonymous `mmap` region (40 MiB) |
+| `USER_BASE + 28 MiB .. +30 MiB` | initial stack (512 pages, guard below) |
+| after the image .. `USER_BASE + 28 MiB - 4 KiB` | `brk` heap |
+| `USER_BASE + 64 MiB - 4 KiB .. +64 MiB` | read-only native vDSO page |
+| `USER_BASE + 32 MiB .. +64 MiB - 4 KiB` | anonymous `mmap` region |
 | `0x2000_0000_0000` (2 TiB) | framebuffer mapping (`fb_map`) |
 | `USER_BASE + 64 MiB` | hard user VA limit |
 
-The vDSO page is inside no `brk` or `mmap` range: `brk` stops at
-`USER_BASE + 64 MiB - 4 KiB - 64 KiB - 4 KiB`, and anonymous mappings start at
-`USER_BASE + 24 MiB`. `munmap` also rejects addresses below the mmap base, so
+The vDSO page is inside no `brk` or `mmap` range: `brk` stops below the
+stack guard, and anonymous mappings stop below the vDSO page. `munmap` also rejects addresses below the mmap base, so
 the page cannot be unmapped through the native ABI.
 
 Entry state: `RDI`=argc, `RSI`=&argv[0], `RSP` 16-byte aligned pointing at
@@ -128,6 +130,9 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 36 | recv | fd, buf, len, flags (0) | bytes / 0 at EOF |
 | 37 | resolve | host, len, out4 | 0 |
 | 38 | netinfo | out (`NetInfo`, 64 bytes) | 0 |
+| 39 | mount | source ptr/len, target ptr/len, flags | 0 / negative errno |
+| 40 | umount | target ptr/len | 0 / negative errno |
+| 41 | mounts | `MountInfo` array ptr, max entries | entry count |
 
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe
@@ -157,6 +162,12 @@ struct PsEntry {                // 64 bytes
 struct InputEvent {             // 12 bytes
     u8 kind; u8 code; u8 scancode; u8 pressed;
     u8 buttons; u8 _pad; i16 dx; i16 dy;
+};
+struct MountInfo {              // 112 bytes
+    char point[64]; char source[24];
+    u8 kind;                    // 0 memfs, 1 FerrumFS, 2 FAT32
+    u8 rw; u8 _pad[2]; u32 refs;
+    u64 free_bytes, total_bytes;
 };
 ```
 
@@ -192,5 +203,11 @@ graphical path.
 * Native `write` (nr 1) serves fds 0/1/2, pipes and sockets; regular files use
   path-based `write_file` (nr 31) or Linux-style fd writes under the Linux
   ABI.
+* `mount` source syntax is `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahciN` or
+  `nvme0`, optionally with `:N` for MBR partition N (`:0` = whole disk).
+  `flags & 1` selects read-only; other bits are rejected with `EINVAL`.  The
+  mount point is auto-created only when its parent exists, and a failed mount
+  removes the directory it created.  `umount` returns `EBUSY` for open files,
+  child mounts or a non-empty root directory.  See `docs/FILESYSTEM.md`.
 * The ABI is stable within FerrumOS 0.3; the canonical definitions live in
   `user/userlib.rs` and `kernel/src/syscall.rs`.

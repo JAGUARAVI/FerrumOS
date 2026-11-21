@@ -1593,6 +1593,24 @@ impl<D: BlockDevice> Fs<D> {
         Ok(cur)
     }
 
+    /// Look up one name inside a directory inode.  Added for the generic VFS
+    /// mount layer, which resolves one component at a time.
+    pub fn lookup_child(&mut self, dir: u32, name: &[u8]) -> Result<u32, FsError> {
+        if name.is_empty() || name.len() > NAME_MAX {
+            return Err(FsError::InvalidName);
+        }
+        let inode = self.read_inode(dir)?;
+        if !inode.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+        self.dir_find(dir, name)?.ok_or(FsError::NotFound)
+    }
+
+    /// True when a directory has no entries other than "." and "..".
+    pub fn is_empty_dir(&mut self, dir: u32) -> Result<bool, FsError> {
+        self.dir_is_empty(dir)
+    }
+
     /// Split `path` into (parent inode, final component).
     pub fn parent_of<'a>(&mut self, path: &'a str) -> Result<(u32, &'a str), FsError> {
         let mut p = path;

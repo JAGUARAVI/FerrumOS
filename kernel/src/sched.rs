@@ -206,6 +206,10 @@ pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
 }
 
 /// Close all file descriptors owned by a task. Idempotent.
+///
+/// The scan starts at 0: console fds are implicit (`used == false`), while
+/// `spawn` may install a pipe writer in fds 1 and 2 for stdout redirection.
+/// Skipping them leaked a writer and made a parent's read never reach EOF.
 pub unsafe fn close_task_fds(t: *mut Task) {
     for i in 0..MAX_FDS {
         let f = &mut (*t).fds[i];

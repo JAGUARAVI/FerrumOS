@@ -45,8 +45,8 @@ pub const EEXIST: isize = -9;
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 
 /// Read-only native vDSO page (see docs/SYSCALL_ABI.md).  Mapped by the
-/// kernel at `USER_BASE + 16 MiB` in every native task, between the initial
-/// stack and the anonymous mmap window.
+/// kernel at `USER_BASE + 64 MiB - 4 KiB` in every native task, above the
+/// anonymous mmap window and below the hard user limit.
 pub const USER_VDSO_BASE: usize = USER_BASE as usize + 0x03FF_F000;
 pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0001_4653_5246; // "FRSF", v1
 
@@ -1210,4 +1210,70 @@ pub fn resolve_ipv4(host: &[u8]) -> Result<[u8; 4], isize> {
 
 pub fn netinfo(out: &mut NetInfo) -> isize {
     unsafe { syscall1(SYS_NETINFO, out as *mut NetInfo as usize) }
+}
+
+// ---------------------------------------------------------------------------
+// Mount API (native syscalls 39..41)
+// ---------------------------------------------------------------------------
+
+pub const SYS_MOUNT: usize = 39;
+pub const SYS_UMOUNT: usize = 40;
+pub const SYS_MOUNTS: usize = 41;
+
+pub const EBUSY: isize = -16;
+pub const ENODEV: isize = -19;
+pub const ENOTDIR: isize = -20;
+pub const EISDIR: isize = -21;
+pub const ENOSPC: isize = -28;
+pub const EROFS: isize = -30;
+pub const ENAMETOOLONG: isize = -36;
+pub const ENOTEMPTY: isize = -39;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MountInfo {
+    pub point: [u8; 64],
+    pub source: [u8; 24],
+    pub kind: u8,
+    pub rw: u8,
+    pub _pad: [u8; 2],
+    pub refs: u32,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl MountInfo {
+    pub fn point_str(&self) -> &[u8] {
+        let n = self.point.iter().position(|&b| b == 0).unwrap_or(64);
+        &self.point[..n]
+    }
+
+    pub fn source_str(&self) -> &[u8] {
+        let n = self.source.iter().position(|&b| b == 0).unwrap_or(24);
+        &self.source[..n]
+    }
+}
+
+/// Mount `source` (`ata1m`, `ata1m:1`, `ahci0`, `nvme0`, ...) on `target`.
+/// `flags` bit 0 selects read-only.
+pub fn mount(source: &[u8], target: &[u8], flags: usize) -> isize {
+    unsafe {
+        syscall5(
+            SYS_MOUNT,
+            source.as_ptr() as usize,
+            source.len(),
+            target.as_ptr() as usize,
+            target.len(),
+            flags,
+        )
+    }
+}
+
+pub fn umount(target: &[u8]) -> isize {
+    unsafe { syscall2(SYS_UMOUNT, target.as_ptr() as usize, target.len()) }
+}
+
+/// Fill `out` with the current mount table.  Returns the number of entries.
+pub fn mounts(out: &mut [MountInfo]) -> isize {
+    unsafe { syscall2(SYS_MOUNTS, out.as_mut_ptr() as usize, out.len()) }
 }

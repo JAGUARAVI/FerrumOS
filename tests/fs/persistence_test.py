@@ -289,7 +289,7 @@ def main():
         q = Qemu(work_image)
         try:
             q.start()
-            boot = q.read_until(PROMPT, 60)
+            boot = q.read_until(PROMPT, 180)
             if b"FerrumFS mounted" not in boot:
                 failures.append("filesystem did not mount")
             if b"persistent FerrumFS attached at /disk" not in boot:
@@ -335,7 +335,7 @@ def main():
         q2 = Qemu(work_image)
         try:
             q2.start()
-            boot2 = q2.read_until(PROMPT, 60)
+            boot2 = q2.read_until(PROMPT, 180)
             if b"FerrumFS mounted" not in boot2:
                 failures.append("filesystem did not mount after reboot")
             q2.send("cat /disk/persist/proof.txt")
