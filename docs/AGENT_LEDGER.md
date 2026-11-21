@@ -22,7 +22,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A11 | Boa on Linux ABI | merged | ES2024 14 checks, 3.93 MiB static | Boa needs std; not no_std |
 | A12 | Native Boa + DOM | merged | 3.05 MiB `/disk/bin/js` no ABI; M0–M3; `test-nativejs`/`test-dom` | M4 live page scripts partial (file DOM bridge); no Intl/Temporal/TLS |
 | A13 | ABI vs native perf | merged | Linux open −45%, write1 −38%, read −27%, clock −37%; native SYS_OPEN bug fixed | Native still slower than Linux raw syscalls; A17 follows |
-| A14 | VFS mount + FAT32 + block layer | **isolated** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash, no GPT/rename/LFN create, ext2 unsupported; kernel size 132 KiB before compression merge |
+| A14 | VFS mount + FAT32 + block layer | **merged** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash, no GPT/rename/LFN create, ext2 unsupported |
 | A15 | FerrumFS2 design review | merged (design) | 35 findings; v2 design corrected | None; doc only |
 | A16 | FFS2 host core | merged | mkfs/reader/fsck, CRC/B-tree/extents, 21 corruption checks | No kernel mount, write/COW/crash, snapshots, permissions |
 | A17 | Native fast syscalls + vDSO | merged | vDSO getpid 17–58× cheaper; raw v2 ≈ Linux; `int 0x80` still 2.7–5.1× slower | ABI v2 wrappers; vDSO page layout; raw int cannot beat syscall |
@@ -37,7 +37,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A26 | Kernel relocation >16 MiB | merged | kernel @0x1000000, 64 MiB bound; BIOS/UEFI 12/12, Linux/threads/browser/FS/nativeJS/DOM PASS | OVMF staging path exercised; direct claim path not observed; stale docs outside scope |
 | A27 | FFS2 COW writes/crash | merged (host) | 17/17 write checks; 229 crash images old-or-new clean; refcounts, ring, ENOSPC/corruption; 69 MiB/s host write | No kernel/VFS integration; snapshots refused; no permissions; no full fsck repair |
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
-| A29 | Merge A14 VFS/FAT32 | running | — | Conflict in vfs/diskfs/ahci/nvme/main/shell/syscall; preserve A20/A17/A19/K fixes |
+| A29 | Merge A14 VFS/FAT32 | merged | A14 stack cherry-picked onto 16 MiB main; 12/12 BIOS/UEFI, FS/mount/AHCI/NVMe, Linux, threads, browser, nativeJS/DOM all PASS | No remaining merge blocker |
 | A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
 | A31 | Security review remediation | running | — | K-01/K-02 local fixes under test; remaining review findings |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |

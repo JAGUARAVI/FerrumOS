@@ -29,10 +29,9 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 ## P0 — stabilize and integrate (do first)
 
-1. **Merge A14** (VFS mount table, FAT32, block layer, ATA/AHCI/NVMe mounts).
-   It touches `vfs.rs`, `diskfs.rs`, `ferrumfs.rs`, `ata.rs`, `ahci.rs`,
-   `nvme.rs`, `main.rs`, `shell.rs`, `syscall.rs`, `userlib.rs`, Makefile and
-   tests. A20 changed `vfs.rs` for compressed initrd; preserve both.
+1. **A14 is merged**: VFS mount table, FAT32 read/write/LFN, block layer and
+   ATA/AHCI/NVMe mounts; BIOS/UEFI, FS, Linux, threads, browser, nativeJS/DOM
+   pass on the 16 MiB kernel. `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat` work.
 2. **Merge A22** (AF_UNIX, SCM_RIGHTS, memfd/MAP_SHARED, PTY/termios, poll).
    Preserve A21/A25 fd/process work; adapt to the dynamic fd table.
 3. **Merge A25** (dynamic fd table, 1024 soft/65536 hard, refcounted
