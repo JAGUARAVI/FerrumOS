@@ -293,6 +293,8 @@ test-uefi: $(UEFI_IMG)
 test-linux: $(BIOS_IMG)
 	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
 	@set -eu; python3 tests/linux/abi_test.py
+	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
+	@set -eu; python3 tests/linux/ipc_test.py
 
 test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"

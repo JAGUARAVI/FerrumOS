@@ -108,28 +108,75 @@ linux: pid 2 exited (0)
 * Linux threads use `clone` with `CLONE_VM|CLONE_FILES|CLONE_THREAD|
   CLONE_SETTLS` (plus `CLONE_SIGHAND`/`CLONE_SYSVSEM`): each thread has a TID
   distinct from the process TGID, a per-task `fs_base` restored on every
-  context switch, and shared fd/brk/mmap state through the group leader. An
-  address-space refcount frees the PML4 only when the last thread exits.
+  context switch, and shared brk/mmap state through the group leader. The
+  descriptor table is a separate refcounted object shared directly by every
+  `CLONE_FILES` sibling (not borrowed from the leader), so it survives a
+  leader that exits before its workers. An address-space refcount frees the
+  PML4 only when the last thread exits.
   `futex` implements WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with relative
   and absolute timeouts; `exit` ends one thread and `exit_group` the group.
 
+### File-descriptor tables
+
+The fixed 16-entry per-task `[Fd; 16]` array has been replaced by a heap
+allocated, shared, refcounted table (`kernel/src/fdtable.rs`, documented in
+`docs/FDTABLE.md`). Defaults are **1024 soft / 65536 hard descriptors**:
+64-entry chunks are allocated on demand from a 1024-pointer chunk directory,
+lookup is a single array index + generation check, and `dup` only increments
+an `OpenFile` reference (no allocation). Descriptor flags (`CLOEXEC`) are per
+entry; offset and file-status flags live in the shared open-file description.
+Pipes, sockets, console, VFS files, memfds, PTYs and AF_UNIX endpoints all use
+this layer. `dup`/`dup2`/`dup3`, `fcntl`, `close_range`, `RLIMIT_NOFILE`
+(`getrlimit`/`setrlimit`/`prlimit64`) and `CLONE_FILES` thread sharing are
+implemented and covered by `tests/linux/fdtable.c`.
+
 ### Implemented Linux system calls
 
-`read` (file fds; fd 0 returns EOF), `write`, `writev`, `open`, `openat`,
-`close`, `stat`/`lstat`/`newfstatat`, `fstat`, `lseek`, `pread64`, `access`,
-`getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous and
-file-backed, 256 MiB per map), `munmap`,
+`read`, `write`, `readv`, `writev`, `open`, `openat`, `close`,
+`dup`, `dup2`, `dup3`, `close_range`, `fcntl`
+(F_DUPFD/F_DUPFD_CLOEXEC/F_GETFD/F_SETFD/F_GETFL/F_SETFL plus memfd seals),
+`stat`/`lstat`/`newfstatat`, `fstat`, `lseek`, `pread64`, `pwrite64`,
+`ftruncate`, `access`, `chmod`/`fchmod`/`fchmodat`,
+`getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous,
+file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
 `mprotect`, `brk`, `clone` (thread flags), `futex` (WAIT/WAKE/REQUEUE/
 WAIT_BITSET/WAKE_BITSET with timeouts), `sched_yield`, `sched_getaffinity`,
 `getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`,
 `uname`, `arch_prctl` (`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
-`clock_gettime`, `gettimeofday`, `ioctl` (stdio `TIOCGWINSZ`, `TCGETS`/
-`TCSETS` -> `ENOTTY`), `poll` (minimal non-blocking readiness for
-Boa/glibc startup), `set_tid_address` (clear-tid + futex wake),
-`set_robust_list`, `prlimit64`, `getrandom`, `exit` (thread) / `exit_group`
-(process). Unknown numbers return `-ENOSYS`. The `linux` shell command now
-forwards its words as `argv`, so interpreters can receive a script path or
-`-e EXPR`.
+`clock_gettime`, `gettimeofday`, `ioctl` (termios/winsize/pgrp/FIONREAD for
+PTYs; console `TIOCGWINSZ`; `TCGETS` on a non-tty is `ENOTTY`), `poll` (real
+readiness for files, pipes, AF_UNIX, memfds and PTYs, with a bounded blocking
+timeout), `set_tid_address` (clear-tid + futex wake),
+`set_robust_list`, `prlimit64`, `getrlimit`, `setrlimit`,
+`getrandom`, `exit` (thread) / `exit_group` (process).
+
+IPC additions: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept`,
+`accept4`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`,
+`getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `pipe2`,
+`memfd_create` and `msync`. `SCM_RIGHTS` descriptors are received into the
+current `CLONE_FILES` table at its lowest free slot; `epoll` is still absent.
+Unknown numbers return `-ENOSYS`. The `linux` shell command now forwards its
+words as `argv`, so interpreters can receive a script path or `-e EXPR`.
+
+## Proven: IPC and terminal primitives
+
+`python3 tests/linux/ipc_test.py` runs a static glibc process that exercises
+the IPC layer end to end:
+
+* AF_UNIX `SOCK_STREAM`, `SOCK_DGRAM` and `SOCK_SEQPACKET`, both on a
+  `/tmp` filesystem path and in the abstract namespace, plus `socketpair`;
+* `SCM_RIGHTS` fd passing (a memfd is passed to a pthread, mapped with
+  `MAP_SHARED`, and the sender observes the receiver's write);
+* `SO_PEERCRED` and `SO_PASSCRED`/`SCM_CREDENTIALS`;
+* `memfd_create`, `ftruncate`, two shared views, seals and `msync`;
+* `/dev/ptmx` + `/dev/pts/N`, `TCGETS`/`TCSETS`, `TIOCGWINSZ`,
+  canonical line input, echo and `isatty`;
+* `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup.
+
+See [`IPC_ABI.md`](IPC_ABI.md) for the exact limits and gaps.  In particular
+`epoll` is still absent (the readiness interface is `poll`) and there is no
+fork/exec or signal delivery in this copy, so an interactive `dash` on the PTY
+is not yet possible; the PTY is tested as a raw device.
 
 ## Not proven: Firefox, Zen and general Linux userspace
 
@@ -152,9 +199,10 @@ change that. The measured dependency and syscall evidence in
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
   images plus a 256 MiB high mmap arena, but there is no demand paging:
   every mapped page is backed eagerly by physical memory, `munmap` does not
-  release pages, and `MAP_SHARED` is not implemented. Threads and real futex
+  release pages, and `MAP_SHARED` is limited to memfds and a 64-page
+  read-modify-write file cache. Threads, real futex and descriptor passing
   now work, but signals are still stubs, and there is no epoll/eventfd/
-  timerfd, no `execve`/`fork`, and an 8-slot fd table.
+  timerfd, no `execve`/`fork`, and no file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (demand-paged high mmap for libxul, threads and real futex, signals,

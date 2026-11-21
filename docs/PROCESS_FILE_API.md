@@ -1,8 +1,10 @@
 # FerrumOS Process and File API v2
 
-**Status: design only. No kernel or userland code is changed by this
-document.** It is a target design for the native ABI, the Linux compatibility
-layer, and the VFS/page-cache work needed to support both.
+**Status: historical design; the descriptor layer is implemented.** A25 landed
+`Task.fdtable` + refcounted `OpenFile` (`kernel/src/fdtable.rs`,
+`docs/FDTABLE.md`) and A30 ported A22's IPC onto it. The rest of this document
+(process handles, completion rings, page-cache APIs) remains a target design.
+No kernel or userland code is changed by the document itself.
 
 | Item | Value |
 |---|---|

@@ -1,0 +1,526 @@
+//! `memfd_create(2)` and shared page mappings.
+//!
+//! A memfd is a heap object owning an array of physical pages.  Pages are
+//! allocated lazily on `ftruncate`/write/mmap and are deliberately mapped with
+//! the software `vmm::SHARED` bit so that address-space teardown does not free
+//! them: they belong to the memfd, not to the mapping process.
+//!
+//! The same module also hosts a tiny shared page cache for regular files so
+//! `mmap(MAP_SHARED)` of a VFS file has one physical page per (node, page).
+//! Because the VFS writes whole files, `msync` copies a dirty cached page back
+//! through `vfs::write_node` (read-modify-write).  Cache entries live for the
+//! boot; the table is bounded to `MAX_FILEMAP` pages (256 KiB of RAM).
+//!
+//! Limits are intentionally small: 16 MiB per memfd and 16 memfds.  They are
+//! enough for Wayland/D-Bus/GTK buffer tests and keep the heap bounded.  No
+//! seals are enforced for `F_SEAL_FUTURE_WRITE` beyond the write seal.
+
+use crate::pmm;
+use crate::sync::IrqSpinLock;
+use crate::vmm;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
+pub const MAX_MEMFDS: usize = 16;
+pub const MAX_SIZE: u64 = 16 * 1024 * 1024;
+pub const MAX_FILEMAP: usize = 64;
+/// Bytes copied back per `msync` file write.  Larger files are not written
+/// back (the mapping still shares pages between processes).
+pub const MAX_SYNC_FILE: usize = 2 * 1024 * 1024;
+
+pub const MFD_CLOEXEC: u32 = 0x0001;
+pub const MFD_ALLOW_SEALING: u32 = 0x0002;
+
+pub const F_SEAL_SEAL: u32 = 0x0001;
+pub const F_SEAL_SHRINK: u32 = 0x0002;
+pub const F_SEAL_GROW: u32 = 0x0004;
+pub const F_SEAL_WRITE: u32 = 0x0008;
+pub const F_SEAL_FUTURE_WRITE: u32 = 0x0010;
+const F_SEAL_ALL: u32 = F_SEAL_SEAL
+    | F_SEAL_SHRINK
+    | F_SEAL_GROW
+    | F_SEAL_WRITE
+    | F_SEAL_FUTURE_WRITE;
+
+struct MemFd {
+    used: bool,
+    refs: u32,
+    /// Live mappings registered by `sys_mmap`; never decremented below zero.
+    maps: u32,
+    size: u64,
+    seals: u32,
+    /// Physical page per file page; 0 = hole (reads as zero).
+    pages: Vec<u64>,
+}
+
+static MEMFD_LOCK: IrqSpinLock = IrqSpinLock::new();
+static mut MEMFDS: [Option<Box<MemFd>>; MAX_MEMFDS] = [const { None }; MAX_MEMFDS];
+
+/// A mapping registered for lifetime accounting.  Freed only when the
+/// address space is destroyed.
+struct MapRef {
+    pml4: u64,
+    id: u8,
+    pages: u32,
+}
+
+static mut MAPREFS: [Option<Box<MapRef>>; 32] = [const { None }; 32];
+
+pub fn create(_flags: u32, allow_sealing: bool) -> Option<u8> {
+    let _g = MEMFD_LOCK.lock();
+    for i in 0..MAX_MEMFDS {
+        let free = match unsafe { &MEMFDS[i] } {
+            None => true,
+            Some(m) => m.refs == 0 && m.maps == 0,
+        };
+        if free {
+            unsafe {
+                MEMFDS[i] = Some(Box::new(MemFd {
+                    used: true,
+                    refs: 1,
+                    maps: 0,
+                    size: 0,
+                    seals: if allow_sealing { 0 } else { F_SEAL_SEAL },
+                    pages: Vec::new(),
+                }));
+            }
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+pub fn retain(id: u8) {
+    let _g = MEMFD_LOCK.lock();
+    if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
+        if m.used {
+            m.refs = m.refs.saturating_add(1);
+        }
+    }
+}
+
+pub fn release(id: u8) {
+    let mut pages: Vec<u64> = Vec::new();
+    let mut free_slot = false;
+    {
+        let _g = MEMFD_LOCK.lock();
+        if let Some(slot) = unsafe { MEMFDS.get_mut(id as usize) } {
+            if let Some(m) = slot {
+                if m.used {
+                    m.refs = m.refs.saturating_sub(1);
+                    if m.refs == 0 && m.maps == 0 {
+                        m.used = false;
+                        pages = core::mem::take(&mut m.pages);
+                        free_slot = true;
+                    }
+                }
+            }
+            if free_slot {
+                *slot = None;
+            }
+        }
+    }
+    for pa in pages {
+        if pa != 0 {
+            pmm::free_page(pa);
+        }
+    }
+}
+
+/// `mmap` registered a shared view.  The count is released when the address
+/// space dies (`unmap_space`), not on `munmap` (there is no page-level unmap
+/// accounting yet).
+pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
+    let _g = MEMFD_LOCK.lock();
+    if let Some(Some(m)) = unsafe { MEMFDS.get_mut(id as usize) } {
+        if m.used {
+            m.maps = m.maps.saturating_add(pages);
+        }
+    }
+    unsafe {
+        for slot in MAPREFS.iter_mut() {
+            if slot.is_none() {
+                *slot = Some(Box::new(MapRef { pml4, id, pages }));
+                return;
+            }
+        }
+    }
+}
+
+/// Drop mapping references owned by a dying Linux address space.
+pub unsafe fn unmap_space(pml4: u64) {
+    let mut released: Vec<(u8, u32)> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        for slot in MAPREFS.iter_mut() {
+            let Some(m) = slot else { continue };
+            if m.pml4 != pml4 {
+                continue;
+            }
+            released.push((m.id, m.pages));
+            *slot = None;
+        }
+        for (id, pages) in released.iter() {
+            if let Some(Some(m)) = MEMFDS.get_mut(*id as usize) {
+                if m.used {
+                    m.maps = m.maps.saturating_sub(*pages);
+                }
+            }
+        }
+    }
+    // Objects whose last mapping disappeared and whose fd is already closed
+    // can now be reclaimed.
+    for (id, _) in released {
+        let free = {
+            let _g = MEMFD_LOCK.lock();
+            match unsafe { MEMFDS.get_mut(id as usize) } {
+                Some(Some(m)) => m.used && m.refs == 0 && m.maps == 0,
+                _ => false,
+            }
+        };
+        if free {
+            release_zero(id);
+        }
+    }
+}
+
+fn release_zero(id: u8) {
+    let mut pages: Vec<u64> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        if let Some(slot) = unsafe { MEMFDS.get_mut(id as usize) } {
+            if let Some(m) = slot {
+                if m.refs == 0 && m.maps == 0 {
+                    pages = core::mem::take(&mut m.pages);
+                    *slot = None;
+                }
+            }
+        }
+    }
+    for pa in pages {
+        if pa != 0 {
+            pmm::free_page(pa);
+        }
+    }
+}
+
+pub fn size(id: u8) -> u64 {
+    let _g = MEMFD_LOCK.lock();
+    match unsafe { MEMFDS.get(id as usize) } {
+        Some(Some(m)) if m.used => m.size,
+        _ => 0,
+    }
+}
+
+pub fn get_seals(id: u8) -> Option<u32> {
+    let _g = MEMFD_LOCK.lock();
+    match unsafe { MEMFDS.get(id as usize) } {
+        Some(Some(m)) if m.used => Some(m.seals),
+        _ => None,
+    }
+}
+
+pub fn add_seals(id: u8, seals: u32) -> Result<(), i32> {
+    const EPERM: i32 = -1;
+    const EINVAL: i32 = -22;
+    if seals & !F_SEAL_ALL != 0 {
+        return Err(EINVAL);
+    }
+    let _g = MEMFD_LOCK.lock();
+    match unsafe { MEMFDS.get_mut(id as usize) } {
+        Some(Some(m)) if m.used => {
+            if m.seals & F_SEAL_SEAL != 0 {
+                return Err(EPERM);
+            }
+            if seals & F_SEAL_WRITE != 0 && m.maps != 0 {
+                // A writable mapping exists; Linux returns EBUSY (16).
+                return Err(-16);
+            }
+            m.seals |= seals;
+            Ok(())
+        }
+        _ => Err(-9),
+    }
+}
+
+/// Resize.  `ftruncate` on a memfd grows with zero pages and shrinks by
+/// freeing the pages beyond the new end.
+pub fn truncate(id: u8, len: u64) -> Result<(), i32> {
+    const EINVAL: i32 = -22;
+    const EPERM: i32 = -1;
+    const EFBIG: i32 = -27;
+    if len > MAX_SIZE {
+        return Err(EFBIG);
+    }
+    let mut freed: Vec<u64> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        let m = match unsafe { MEMFDS.get_mut(id as usize) } {
+            Some(Some(m)) if m.used => m,
+            _ => return Err(EINVAL),
+        };
+        if len > m.size && m.seals & F_SEAL_GROW != 0 {
+            return Err(EPERM);
+        }
+        if len < m.size && m.seals & F_SEAL_SHRINK != 0 {
+            return Err(EPERM);
+        }
+        let want = ((len + 4095) / 4096) as usize;
+        while m.pages.len() > want {
+            let pa = m.pages.pop().unwrap_or(0);
+            if pa != 0 {
+                freed.push(pa);
+            }
+        }
+        m.pages.resize(want, 0);
+        m.size = len;
+    }
+    for pa in freed {
+        pmm::free_page(pa);
+    }
+    Ok(())
+}
+
+/// Physical page for `index`, allocating a zero page on demand.
+fn page_for_locked(m: &mut MemFd, index: usize) -> Option<u64> {
+    if index >= m.pages.len() {
+        return None;
+    }
+    if m.pages[index] == 0 {
+        let pa = pmm::alloc_zeroed_page()?;
+        m.pages[index] = pa;
+    }
+    Some(m.pages[index])
+}
+
+pub fn page_for(id: u8, index: usize) -> Option<u64> {
+    let _g = MEMFD_LOCK.lock();
+    let m = match unsafe { MEMFDS.get_mut(id as usize) } {
+        Some(Some(m)) if m.used => m,
+        _ => return None,
+    };
+    page_for_locked(m, index)
+}
+
+pub fn read(id: u8, offset: u64, out: &mut [u8]) -> Result<usize, i32> {
+    const EINVAL: i32 = -22;
+    let _g = MEMFD_LOCK.lock();
+    let m = match unsafe { MEMFDS.get_mut(id as usize) } {
+        Some(Some(m)) if m.used => m,
+        _ => return Err(EINVAL),
+    };
+    if offset >= m.size {
+        return Ok(0);
+    }
+    let n = out.len().min((m.size - offset) as usize);
+    let mut done = 0usize;
+    while done < n {
+        let cur = offset as usize + done;
+        let idx = cur / 4096;
+        let off = cur % 4096;
+        let chunk = (4096 - off).min(n - done);
+        let pa = m.pages.get(idx).copied().unwrap_or(0);
+        if pa == 0 {
+            for b in out[done..done + chunk].iter_mut() {
+                *b = 0;
+            }
+        } else {
+            let src = unsafe { core::slice::from_raw_parts((vmm::phys_to_virt(pa) as *const u8).add(off), chunk) };
+            out[done..done + chunk].copy_from_slice(src);
+        }
+        done += chunk;
+    }
+    Ok(n)
+}
+
+pub fn write(id: u8, offset: u64, data: &[u8]) -> Result<usize, i32> {
+    const EINVAL: i32 = -22;
+    const EPERM: i32 = -1;
+    const ENOSPC: i32 = -28;
+    checks_seals(id, offset, data.len())?;
+    let _g = MEMFD_LOCK.lock();
+    let m = match unsafe { MEMFDS.get_mut(id as usize) } {
+        Some(Some(m)) if m.used => m,
+        _ => return Err(EINVAL),
+    };
+    if m.seals & F_SEAL_WRITE != 0 {
+        return Err(EPERM);
+    }
+    let end = offset.saturating_add(data.len() as u64);
+    if end > MAX_SIZE {
+        return Err(ENOSPC);
+    }
+    if end > m.size && m.seals & F_SEAL_GROW != 0 {
+        return Err(EPERM);
+    }
+    let want = ((end + 4095) / 4096) as usize;
+    if m.pages.len() < want {
+        m.pages.resize(want, 0);
+    }
+    let mut done = 0usize;
+    while done < data.len() {
+        let cur = offset as usize + done;
+        let idx = cur / 4096;
+        let off = cur % 4096;
+        let chunk = (4096 - off).min(data.len() - done);
+        let Some(pa) = page_for_locked(m, idx) else {
+            return Err(ENOSPC);
+        };
+        let dst = unsafe { core::slice::from_raw_parts_mut((vmm::phys_to_virt(pa) as *mut u8).add(off), chunk) };
+        dst.copy_from_slice(&data[done..done + chunk]);
+        done += chunk;
+    }
+    if end > m.size {
+        m.size = end;
+    }
+    Ok(data.len())
+}
+
+/// Seal check done before taking the lock in `write` (which then repeats the
+/// mutable checks).  Kept separate so `add_seals` and `write` cannot deadlock.
+fn checks_seals(id: u8, _offset: u64, _len: usize) -> Result<(), i32> {
+    let _g = MEMFD_LOCK.lock();
+    match unsafe { MEMFDS.get(id as usize) } {
+        Some(Some(m)) if m.used => {
+            if m.seals & F_SEAL_WRITE != 0 {
+                Err(-1)
+            } else {
+                Ok(())
+            }
+        }
+        _ => Err(-22),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regular-file MAP_SHARED page cache
+// ---------------------------------------------------------------------------
+
+struct FilePage {
+    node: u16,
+    pidx: u32,
+    pa: u64,
+}
+
+static mut FILEMAP: [Option<Box<FilePage>>; MAX_FILEMAP] = [const { None }; MAX_FILEMAP];
+
+/// Return the shared physical page for `node` page `pidx`, reading it from the
+/// VFS on first use.  The VFS is called without the cache lock held.
+pub unsafe fn file_page(node: u16, pidx: u32) -> Option<u64> {
+    {
+        let _g = MEMFD_LOCK.lock();
+        for slot in FILEMAP.iter() {
+            if let Some(fp) = slot {
+                if fp.node == node && fp.pidx == pidx {
+                    return Some(fp.pa);
+                }
+            }
+        }
+    }
+    let pa = pmm::alloc_zeroed_page()?;
+    let off = pidx.saturating_mul(4096);
+    if off <= u32::MAX {
+        let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, 4096);
+        let _ = crate::vfs::read_at(node, off, dst);
+    }
+    let _g = MEMFD_LOCK.lock();
+    // Another task may have installed the page while we read; prefer its copy.
+    for slot in FILEMAP.iter() {
+        if let Some(fp) = slot {
+            if fp.node == node && fp.pidx == pidx {
+                let existing = fp.pa;
+                drop(_g);
+                pmm::free_page(pa);
+                return Some(existing);
+            }
+        }
+    }
+    for slot in FILEMAP.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(Box::new(FilePage { node, pidx, pa }));
+            return Some(pa);
+        }
+    }
+    drop(_g);
+    pmm::free_page(pa);
+    None
+}
+
+/// Look up a cached file page by physical address (used by `msync`).
+fn file_page_by_pa(pa: u64) -> Option<(u16, u32)> {
+    let _g = MEMFD_LOCK.lock();
+    for slot in unsafe { FILEMAP.iter() } {
+        if let Some(fp) = slot {
+            if fp.pa == pa {
+                return Some((fp.node, fp.pidx));
+            }
+        }
+    }
+    None
+}
+
+/// Write one cached page back through the whole-file VFS API.  Called without
+/// the cache lock held.  Files above `MAX_SYNC_FILE` are skipped: the shared
+/// mapping remains coherent between processes, only the on-disk copy is stale.
+unsafe fn writeback_page(node: u16, pidx: u32, page: &[u8]) -> Result<(), i32> {
+    const EIO: i32 = -5;
+    let size = crate::vfs::size(node);
+    if size > MAX_SYNC_FILE {
+        return Ok(());
+    }
+    let off = pidx as usize * 4096;
+    let mut buf = alloc::vec![0u8; size.max(off + page.len().min(4096))];
+    if size > 0 {
+        let mut got = 0usize;
+        while got < size {
+            match crate::vfs::read_at(node, got as u32, &mut buf[got..size]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+    }
+    let n = page.len().min(buf.len().saturating_sub(off));
+    if n == 0 {
+        return Ok(());
+    }
+    if buf[off..off + n] == *page {
+        return Ok(());
+    }
+    buf[off..off + n].copy_from_slice(&page[..n]);
+    crate::vfs::write_node(node, &buf).map_err(|_| EIO)
+}
+
+/// `msync(addr, len)`: for each present page in the range that belongs to the
+/// shared file cache, copy it back to its VFS node.  Memfd pages need no action
+/// because both mappings already share the same physical page.
+pub unsafe fn sync_range(pml4: u64, addr: u64, len: usize) -> Result<(), i32> {
+    const EINVAL: i32 = -22;
+    if len == 0 {
+        return Ok(());
+    }
+    let start = addr & !0xfff;
+    let end = match addr.checked_add(len as u64) {
+        Some(e) => (e + 0xfff) & !0xfff,
+        None => return Err(EINVAL),
+    };
+    if end <= start || end - start > MAX_SIZE * 4 {
+        return Err(EINVAL);
+    }
+    let mut items: Vec<(u16, u32, [u8; 4096])> = Vec::new();
+    let mut va = start;
+    while va < end {
+        if let Some(pa) = vmm::translate(pml4, va) {
+            if let Some((node, pidx)) = file_page_by_pa(pa & !0xfff) {
+                let src = core::slice::from_raw_parts(vmm::phys_to_virt(pa & !0xfff) as *const u8, 4096);
+                let mut copy = [0u8; 4096];
+                copy.copy_from_slice(src);
+                items.push((node, pidx, copy));
+            }
+        }
+        va += 4096;
+    }
+    for (node, pidx, page) in items {
+        writeback_page(node, pidx, &page)?;
+    }
+    Ok(())
+}

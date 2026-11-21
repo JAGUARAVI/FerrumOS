@@ -1,0 +1,676 @@
+// FerrumOS Linux ABI IPC end-to-end test.
+//
+// Everything here is one static glibc process: the kernel has no fork/exec in
+// this build, so "parent"/"child" are CLONE_VM|CLONE_FILES pthreads.  Threads
+// share the fd table, exactly like a real Linux process, so SCM_RIGHTS installs
+// descriptors into that shared table.
+//
+// Covered: memfd_create/ftruncate/two shared mmap views/seals/msync, AF_UNIX
+// stream sockets on a /tmp path and in the abstract namespace, SO_PEERCRED,
+// SO_PASSCRED, SOCK_STREAM/SOCK_DGRAM/SOCK_SEQPACKET socketpairs, SCM_RIGHTS
+// fd passing, shutdown/EOF, PTY master/slave with termios and winsize ioctls,
+// pipe2/fcntl(O_NONBLOCK), and poll readiness/timeout.
+
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/un.h>
+#include <termios.h>
+#include <unistd.h>
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL 0x0001
+#define F_SEAL_SHRINK 0x0002
+#define F_SEAL_GROW 0x0004
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef TIOCGPTN
+#define TIOCGPTN 0x80045430
+#endif
+#ifndef TIOCSPTLCK
+#define TIOCSPTLCK 0x40045431
+#endif
+#ifndef SYS_memfd_create
+#define SYS_memfd_create 319
+#endif
+#ifndef SYS_pipe2
+#define SYS_pipe2 293
+#endif
+
+static int failures;
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+
+static void check(int ok, const char *name) {
+    if (ok) {
+        printf("IPC-OK %s\n", name);
+    } else {
+        printf("IPC-FAIL %s (errno=%d %s)\n", name, errno, strerror(errno));
+        failures++;
+    }
+}
+
+static void wait_flag(int *flag) {
+    pthread_mutex_lock(&lock);
+    while (!*flag)
+        pthread_cond_wait(&cond, &lock);
+    pthread_mutex_unlock(&lock);
+}
+
+static void set_flag(int *flag) {
+    pthread_mutex_lock(&lock);
+    *flag = 1;
+    pthread_cond_broadcast(&cond);
+    pthread_mutex_unlock(&lock);
+}
+
+// ---------------------------------------------------------------------------
+// memfd + shared mappings
+// ---------------------------------------------------------------------------
+static void test_memfd(void) {
+    int fd = (int)syscall(SYS_memfd_create, "ipc-shm",
+                          MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    check(fd >= 0, "MEMFD-CREATE");
+    if (fd < 0)
+        return;
+    check(ftruncate(fd, 8192) == 0, "MEMFD-FTRUNCATE");
+
+    char *a = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *b = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(a != MAP_FAILED && b != MAP_FAILED, "MEMFD-MMAP-SHARED");
+    if (a == MAP_FAILED || b == MAP_FAILED)
+        return;
+
+    strcpy(a, "parent-page");
+    check(strcmp(b, "parent-page") == 0, "MEMFD-VIEW-A-TO-B");
+    strcpy(b + 4096, "second-page");
+    check(strcmp(a + 4096, "second-page") == 0, "MEMFD-VIEW-B-TO-A");
+    check(msync(a, 8192, MS_SYNC) == 0, "MEMFD-MSYNC");
+
+    // write(2) through the fd must land in the same pages.
+    check(pwrite(fd, "fd-write", 8, 16) == 8, "MEMFD-PWRITE");
+    check(strcmp(a + 16, "fd-write") == 0, "MEMFD-FD-TO-MAP");
+
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0, "MEMFD-ADD-SEAL");
+    int seals = fcntl(fd, F_GET_SEALS);
+    check((seals & F_SEAL_SHRINK) != 0, "MEMFD-GET-SEAL");
+    check(ftruncate(fd, 4096) != 0 && errno == EPERM, "MEMFD-SEAL-ENFORCED");
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) == 0, "MEMFD-SEAL-SEAL");
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) != 0 && errno == EPERM,
+          "MEMFD-SEAL-LOCKED");
+
+    munmap(a, 8192);
+    munmap(b, 8192);
+    close(fd);
+}
+
+// ---------------------------------------------------------------------------
+// Regular-file MAP_SHARED (page cache + msync writeback)
+// ---------------------------------------------------------------------------
+static void test_file_shared_mmap(void) {
+    const char *fn = "/tmp/ferrum-shared-file";
+    int fd = open(fn, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    check(fd >= 0, "FILEMAP-OPEN");
+    if (fd < 0)
+        return;
+    char page[4096];
+    memset(page, 'A', sizeof page);
+    check(write(fd, page, sizeof page) == (ssize_t)sizeof page, "FILEMAP-WRITE");
+    char *a = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    char *b = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(a != MAP_FAILED && b != MAP_FAILED, "FILEMAP-MMAP-SHARED");
+    if (a == MAP_FAILED || b == MAP_FAILED)
+        return;
+    check(a[0] == 'A' && b[4095] == 'A', "FILEMAP-READBACK");
+    strcpy(a, "file-shared");
+    check(strcmp(b, "file-shared") == 0, "FILEMAP-TWO-VIEWS");
+    check(msync(a, 4096, MS_SYNC) == 0, "FILEMAP-MSYNC");
+    char back[16] = {0};
+    check(pread(fd, back, 11, 0) == 11 && memcmp(back, "file-shared", 11) == 0,
+          "FILEMAP-WRITEBACK");
+    munmap(a, 4096);
+    munmap(b, 4096);
+    close(fd);
+    unlink(fn);
+}
+
+// ---------------------------------------------------------------------------
+// SCM_RIGHTS
+// ---------------------------------------------------------------------------
+static int scm_sv[2];
+static int scm_memfd;
+static int scm_received;
+
+static void *scm_thread(void *arg) {
+    (void)arg;
+    char data[8] = {0};
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct iovec iov = {.iov_base = data, .iov_len = sizeof data};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    ssize_t n = recvmsg(scm_sv[1], &msg, 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (n != 2 || !c || c->cmsg_level != SOL_SOCKET ||
+        c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(sizeof(int))) {
+        check(0, "SCM-RIGHTS-RECV");
+        return NULL;
+    }
+    int fd = -1;
+    memcpy(&fd, CMSG_DATA(c), sizeof fd);
+    check(fd >= 0, "SCM-RIGHTS-FD");
+    scm_received = fd;
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) {
+        check(0, "SCM-RIGHTS-MMAP");
+        return NULL;
+    }
+    check(strcmp(p, "memfd-page") == 0, "SCM-RIGHTS-CONTENT");
+    strcpy(p, "child-write");
+    munmap(p, 4096);
+    return NULL;
+}
+
+static void test_scm_rights(void) {
+    scm_memfd = (int)syscall(SYS_memfd_create, "scm-shm", MFD_CLOEXEC);
+    check(scm_memfd >= 0, "SCM-MEMFD");
+    check(ftruncate(scm_memfd, 4096) == 0, "SCM-FTRUNCATE");
+    char *p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, scm_memfd, 0);
+    check(p != MAP_FAILED, "SCM-MMAP");
+    if (p == MAP_FAILED)
+        return;
+    strcpy(p, "memfd-page");
+
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, scm_sv) == 0, "SCM-SOCKETPAIR");
+    pthread_t th;
+    check(pthread_create(&th, NULL, scm_thread, NULL) == 0, "SCM-THREAD");
+    if (failures)
+        return;
+
+    char data[2] = {'F', 'D'};
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct iovec iov = {.iov_base = data, .iov_len = sizeof data};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &scm_memfd, sizeof(int));
+    ssize_t n = sendmsg(scm_sv[0], &msg, 0);
+    check(n == 2, "SCM-RIGHTS-SEND");
+    pthread_join(th, NULL);
+
+    check(scm_received >= 0, "SCM-RIGHTS-INSTALLED");
+    check(strcmp(p, "child-write") == 0, "SCM-RIGHTS-SHARED-PAGE");
+    close(scm_sv[0]);
+    close(scm_sv[1]);
+    if (scm_received > 0)
+        close(scm_received);
+    munmap(p, 4096);
+    close(scm_memfd);
+}
+
+// ---------------------------------------------------------------------------
+// AF_UNIX stream: filesystem path
+// ---------------------------------------------------------------------------
+static const char *path_name = "/tmp/ferrum-ipc.sock";
+static int path_ready;
+static pid_t path_peer_pid;
+
+static void *path_server(void *arg) {
+    (void)arg;
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (l < 0) {
+        check(0, "PATH-SOCKET");
+        set_flag(&path_ready);
+        return NULL;
+    }
+    unlink(path_name);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, path_name, sizeof(sa.sun_path) - 1);
+    if (bind(l, (struct sockaddr *)&sa, sizeof sa) != 0)
+        check(0, "PATH-BIND");
+    if (listen(l, 4) != 0)
+        check(0, "PATH-LISTEN");
+    struct sockaddr_un got;
+    socklen_t gl = sizeof got;
+    check(getsockname(l, (struct sockaddr *)&got, &gl) == 0 &&
+              strcmp(got.sun_path, path_name) == 0,
+          "PATH-GETSOCKNAME");
+    set_flag(&path_ready);
+
+    int c = accept(l, NULL, NULL);
+    check(c >= 0, "PATH-ACCEPT");
+    if (c >= 0) {
+        struct ucred cr;
+        socklen_t cl = sizeof cr;
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0)
+            path_peer_pid = cr.pid;
+        char buf[16] = {0};
+        ssize_t n = read(c, buf, sizeof buf);
+        check(n == 4 && memcmp(buf, "ping", 4) == 0, "PATH-SERVER-READ");
+        check(write(c, "pong", 4) == 4, "PATH-SERVER-WRITE");
+        close(c);
+    }
+    close(l);
+    unlink(path_name);
+    return NULL;
+}
+
+static void test_path_stream(void) {
+    pthread_t th;
+    check(pthread_create(&th, NULL, path_server, NULL) == 0, "PATH-THREAD");
+    wait_flag(&path_ready);
+
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    check(c >= 0, "PATH-CLIENT-SOCKET");
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    strncpy(sa.sun_path, path_name, sizeof(sa.sun_path) - 1);
+    check(connect(c, (struct sockaddr *)&sa, sizeof sa) == 0, "PATH-CONNECT");
+    check(write(c, "ping", 4) == 4, "PATH-CLIENT-WRITE");
+    char buf[16] = {0};
+    ssize_t n = read(c, buf, sizeof buf);
+    check(n == 4 && memcmp(buf, "pong", 4) == 0, "PATH-CLIENT-READ");
+    close(c);
+    pthread_join(th, NULL);
+    check(path_peer_pid == getpid(), "PATH-PEERCRED-PID");
+}
+
+// ---------------------------------------------------------------------------
+// AF_UNIX stream: abstract namespace
+// ---------------------------------------------------------------------------
+static int abs_ready;
+static const char abs_name[] = "\0ferrum-ipc-abstract";
+
+static void *abs_server(void *arg) {
+    (void)arg;
+    int l = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, abs_name, sizeof abs_name);
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                sizeof abs_name);
+    check(bind(l, (struct sockaddr *)&sa, len) == 0, "ABS-BIND");
+    check(listen(l, 4) == 0, "ABS-LISTEN");
+    set_flag(&abs_ready);
+    int c = accept(l, NULL, NULL);
+    check(c >= 0, "ABS-ACCEPT");
+    if (c >= 0) {
+        char buf[16] = {0};
+        ssize_t n = read(c, buf, sizeof buf);
+        check(n == 8 && memcmp(buf, "abstract", 8) == 0, "ABS-READ");
+        check(write(c, "ok", 2) == 2, "ABS-WRITE");
+        // After the peer shuts down its write side read must report EOF.
+        n = read(c, buf, sizeof buf);
+        check(n == 0, "ABS-EOF");
+        close(c);
+    }
+    close(l);
+    return NULL;
+}
+
+static void test_abstract(void) {
+    pthread_t th;
+    check(pthread_create(&th, NULL, abs_server, NULL) == 0, "ABS-THREAD");
+    wait_flag(&abs_ready);
+    int c = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, abs_name, sizeof abs_name);
+    socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                sizeof abs_name);
+    check(connect(c, (struct sockaddr *)&sa, len) == 0, "ABS-CONNECT");
+    check(write(c, "abstract", 8) == 8, "ABS-CLIENT-WRITE");
+    char buf[16] = {0};
+    ssize_t n = read(c, buf, sizeof buf);
+    check(n == 2 && memcmp(buf, "ok", 2) == 0, "ABS-CLIENT-READ");
+    check(shutdown(c, SHUT_WR) == 0, "ABS-SHUTDOWN");
+    close(c);
+    pthread_join(th, NULL);
+}
+
+// ---------------------------------------------------------------------------
+// SOCK_DGRAM / SOCK_SEQPACKET socketpairs and shutdown
+// ---------------------------------------------------------------------------
+static void test_dgram_connected(void) {
+    static const char a_name[] = "\0ferrum-dgram-a";
+    static const char b_name[] = "\0ferrum-dgram-b";
+    int a = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int b = socket(AF_UNIX, SOCK_DGRAM, 0);
+    check(a >= 0 && b >= 0, "DGRAM-CONN-SOCKETS");
+    if (a < 0 || b < 0)
+        return;
+    struct sockaddr_un sa;
+    socklen_t alen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) +
+                                 sizeof a_name);
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, a_name, sizeof a_name);
+    check(bind(a, (struct sockaddr *)&sa, alen) == 0, "DGRAM-CONN-BIND-A");
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, b_name, sizeof b_name);
+    check(bind(b, (struct sockaddr *)&sa, alen) == 0, "DGRAM-CONN-BIND-B");
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, b_name, sizeof b_name);
+    check(connect(a, (struct sockaddr *)&sa, alen) == 0, "DGRAM-CONN-A-B");
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, a_name, sizeof a_name);
+    check(connect(b, (struct sockaddr *)&sa, alen) == 0, "DGRAM-CONN-B-A");
+    struct sockaddr_un peer;
+    socklen_t pl = sizeof peer;
+    check(getpeername(a, (struct sockaddr *)&peer, &pl) == 0 &&
+              memcmp(peer.sun_path, b_name, sizeof b_name) == 0,
+          "DGRAM-CONN-GETPEERNAME");
+    struct ucred cr;
+    socklen_t cl = sizeof cr;
+    check(getsockopt(a, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+              cr.pid == getpid(),
+          "DGRAM-CONN-PEERCRED");
+    check(send(a, "dg", 2, 0) == 2, "DGRAM-CONN-SEND");
+    struct pollfd pf = {.fd = b, .events = POLLIN, .revents = 0};
+    check(poll(&pf, 1, 1000) == 1 && (pf.revents & POLLIN),
+          "DGRAM-CONN-POLL");
+    char buf[8] = {0};
+    check(recv(b, buf, sizeof buf, 0) == 2 && memcmp(buf, "dg", 2) == 0,
+          "DGRAM-CONN-RECV");
+    close(a);
+    close(b);
+}
+
+static void test_dgram_seqpacket(void) {
+    int sv[2];
+    check(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0, "DGRAM-PAIR");
+    check(send(sv[0], "one", 3, 0) == 3, "DGRAM-SEND-1");
+    check(send(sv[0], "two", 3, 0) == 3, "DGRAM-SEND-2");
+    char buf[16] = {0};
+    check(recv(sv[1], buf, sizeof buf, 0) == 3 && memcmp(buf, "one", 3) == 0,
+          "DGRAM-BOUNDARY-1");
+    check(recv(sv[1], buf, sizeof buf, 0) == 3 && memcmp(buf, "two", 3) == 0,
+          "DGRAM-BOUNDARY-2");
+    close(sv[0]);
+    close(sv[1]);
+
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sv) == 0, "SEQPACKET-PAIR");
+    check(send(sv[0], "alpha", 5, 0) == 5, "SEQPACKET-SEND");
+    memset(buf, 0, sizeof buf);
+    check(recv(sv[1], buf, sizeof buf, 0) == 5 && memcmp(buf, "alpha", 5) == 0,
+          "SEQPACKET-RECV");
+    check(shutdown(sv[0], SHUT_WR) == 0, "SEQPACKET-SHUTDOWN");
+    check(read(sv[1], buf, sizeof buf) == 0, "SEQPACKET-EOF");
+    close(sv[0]);
+    close(sv[1]);
+
+    check(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) == 0,
+          "NONBLOCK-PAIR");
+    char nb;
+    errno = 0;
+    check(read(sv[0], &nb, 1) < 0 && errno == EAGAIN, "NONBLOCK-EAGAIN");
+    check(write(sv[1], "n", 1) == 1, "NONBLOCK-WRITE");
+    check(read(sv[0], &nb, 1) == 1 && nb == 'n', "NONBLOCK-READ");
+    close(sv[0]);
+    close(sv[1]);
+
+    check(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0, "STREAM-PAIR");
+    struct ucred cr;
+    socklen_t cl = sizeof cr;
+    check(getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+              cr.pid == getpid(),
+          "SO-PEERCRED-PAIR");
+    check(shutdown(sv[0], SHUT_WR) == 0, "STREAM-SHUTDOWN");
+    check(read(sv[1], buf, sizeof buf) == 0, "STREAM-EOF");
+    close(sv[0]);
+    close(sv[1]);
+}
+
+// ---------------------------------------------------------------------------
+// SO_PASSCRED
+// ---------------------------------------------------------------------------
+static void test_passcred(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+        check(0, "PASSCRED-PAIR");
+        return;
+    }
+    int one = 1;
+    check(setsockopt(sv[1], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) == 0,
+          "PASSCRED-SET");
+    check(send(sv[0], "cred", 4, 0) == 4, "PASSCRED-SEND");
+    char data[8] = {0};
+    char cbuf[CMSG_SPACE(sizeof(struct ucred))];
+    memset(cbuf, 0, sizeof cbuf);
+    struct iovec iov = {.iov_base = data, .iov_len = sizeof data};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof cbuf;
+    ssize_t n = recvmsg(sv[1], &msg, 0);
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    int found = 0;
+    if (n == 4 && c && c->cmsg_level == SOL_SOCKET &&
+        c->cmsg_type == SCM_CREDENTIALS) {
+        struct ucred cr;
+        memcpy(&cr, CMSG_DATA(c), sizeof cr);
+        found = cr.pid == getpid();
+    }
+    check(found, "PASSCRED-CREDENTIALS");
+    close(sv[0]);
+    close(sv[1]);
+}
+
+// ---------------------------------------------------------------------------
+// PTY + termios
+// ---------------------------------------------------------------------------
+static void test_openpty_glibc(void) {
+    int m = posix_openpt(O_RDWR | O_NOCTTY);
+    check(m >= 0, "OPENPTY-POSIX");
+    if (m < 0)
+        return;
+    check(grantpt(m) == 0, "OPENPTY-GRANTPT");
+    check(unlockpt(m) == 0, "OPENPTY-UNLOCKPT");
+    char *name = ptsname(m);
+    check(name != NULL, "OPENPTY-PTSNAME");
+    if (name) {
+        int s = open(name, O_RDWR | O_NOCTTY);
+        check(s >= 0, "OPENPTY-SLAVE");
+        if (s >= 0) {
+            check(isatty(s) == 1, "OPENPTY-ISATTY");
+            close(s);
+        }
+    }
+    close(m);
+}
+
+static void test_pty(void) {
+    test_openpty_glibc();
+    int m = open("/dev/ptmx", O_RDWR | O_NOCTTY);
+    check(m >= 0, "PTY-OPEN-MASTER");
+    if (m < 0)
+        return;
+    unsigned int n = 0;
+    check(ioctl(m, TIOCGPTN, &n) == 0, "PTY-GET-NUMBER");
+    int unlock = 0;
+    check(ioctl(m, TIOCSPTLCK, &unlock) == 0, "PTY-UNLOCK");
+    char path[64];
+    snprintf(path, sizeof path, "/dev/pts/%u", n);
+    int s = open(path, O_RDWR | O_NOCTTY);
+    check(s >= 0, "PTY-OPEN-SLAVE");
+    if (s < 0) {
+        close(m);
+        return;
+    }
+    check(isatty(s) == 1, "PTY-ISATTY");
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0) {
+        check(isatty(pair[0]) == 0, "SOCKET-NOT-TTY");
+        close(pair[0]);
+        close(pair[1]);
+    }
+
+    struct winsize ws;
+    memset(&ws, 0, sizeof ws);
+    ws.ws_row = 40;
+    ws.ws_col = 100;
+    ws.ws_xpixel = 800;
+    ws.ws_ypixel = 600;
+    check(ioctl(s, TIOCSWINSZ, &ws) == 0, "PTY-SET-WINSIZE");
+    struct winsize ws2;
+    memset(&ws2, 0, sizeof ws2);
+    check(ioctl(m, TIOCGWINSZ, &ws2) == 0 && ws2.ws_row == 40 &&
+              ws2.ws_col == 100,
+          "PTY-GET-WINSIZE");
+
+    struct termios t;
+    memset(&t, 0, sizeof t);
+    check(tcgetattr(s, &t) == 0, "PTY-TCGETS");
+    check((t.c_lflag & (ICANON | ECHO)) == (ICANON | ECHO), "PTY-DEFAULT-FLAGS");
+    int pgrp = 0;
+    check(ioctl(s, TIOCSPGRP, &pgrp) == 0, "PTY-SET-PGRP");
+    check(ioctl(m, TIOCGPGRP, &pgrp) == 0, "PTY-GET-PGRP");
+
+    check(write(m, "hello\n", 6) == 6, "PTY-MASTER-WRITE");
+    char buf[64];
+    memset(buf, 0, sizeof buf);
+    ssize_t r = read(s, buf, sizeof buf);
+    check(r == 6 && memcmp(buf, "hello\n", 6) == 0, "PTY-CANON-READ");
+    memset(buf, 0, sizeof buf);
+    r = read(m, buf, sizeof buf);
+    check(r >= 5 && memcmp(buf, "hello", 5) == 0, "PTY-ECHO");
+
+    // Echo off: master input must not appear on the master read side.
+    t.c_lflag &= ~ECHO;
+    check(tcsetattr(s, TCSANOW, &t) == 0, "PTY-TCSETS");
+    check(write(m, "quiet\n", 6) == 6, "PTY-ECHO-OFF-WRITE");
+    memset(buf, 0, sizeof buf);
+    check(read(s, buf, sizeof buf) == 6, "PTY-ECHO-OFF-READ");
+    struct pollfd pf = {.fd = m, .events = POLLIN, .revents = 0};
+    check(poll(&pf, 1, 0) == 0, "PTY-ECHO-OFF-NO-ECHO");
+
+    // Non-canonical mode: one byte is readable immediately.
+    t.c_lflag &= ~ICANON;
+    check(tcsetattr(s, TCSANOW, &t) == 0, "PTY-RAW-TCSETS");
+    check(write(m, "x", 1) == 1, "PTY-RAW-WRITE");
+    memset(buf, 0, sizeof buf);
+    check(read(s, buf, sizeof buf) == 1 && buf[0] == 'x', "PTY-RAW-READ");
+
+    close(s);
+    close(m);
+}
+
+// ---------------------------------------------------------------------------
+// pipe2 / fcntl / poll
+// ---------------------------------------------------------------------------
+static void *poll_waiter(void *arg) {
+    int fd = *(int *)arg;
+    struct pollfd pf = {.fd = fd, .events = POLLIN, .revents = 0};
+    int r = poll(&pf, 1, 2000);
+    *(int *)arg = (r == 1 && (pf.revents & POLLIN)) ? 1 : 0;
+    return NULL;
+}
+
+static void test_poll(void) {
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+        check(0, "POLL-PAIR");
+        return;
+    }
+    struct pollfd pf = {.fd = sv[0], .events = POLLIN, .revents = 0};
+    check(poll(&pf, 1, 0) == 0 && pf.revents == 0, "POLL-EMPTY");
+    check(write(sv[1], "z", 1) == 1, "POLL-WRITE");
+    pf.revents = 0;
+    check(poll(&pf, 1, 1000) == 1 && (pf.revents & POLLIN), "POLL-READABLE");
+    char c;
+    check(read(sv[0], &c, 1) == 1 && c == 'z', "POLL-READ");
+    pf.revents = 0;
+    pf.events = POLLOUT;
+    check(poll(&pf, 1, 0) == 1 && (pf.revents & POLLOUT), "POLL-WRITABLE");
+
+    pf.revents = 0;
+    pf.events = POLLIN;
+    check(poll(&pf, 1, 100) == 0, "POLL-TIMEOUT");
+
+    int slot = sv[0];
+    pthread_t th;
+    check(pthread_create(&th, NULL, poll_waiter, &slot) == 0, "POLL-THREAD");
+    check(write(sv[1], "w", 1) == 1, "POLL-WAKE-WRITE");
+    pthread_join(th, NULL);
+    check(slot == 1, "POLL-BLOCKING-WAKE");
+    check(read(sv[0], &c, 1) == 1 && c == 'w', "POLL-WAKE-READ");
+    close(sv[0]);
+    close(sv[1]);
+
+    int p[2];
+    check(syscall(SYS_pipe2, p, O_NONBLOCK) == 0, "PIPE2");
+    struct pollfd pp = {.fd = p[0], .events = POLLIN, .revents = 0};
+    check(poll(&pp, 1, 0) == 0, "PIPE-POLL-EMPTY");
+    check(write(p[1], "pipe", 4) == 4, "PIPE-WRITE");
+    pp.revents = 0;
+    check(poll(&pp, 1, 1000) == 1 && (pp.revents & POLLIN), "PIPE-POLL-READ");
+    char buf[8];
+    check(read(p[0], buf, sizeof buf) == 4 && memcmp(buf, "pipe", 4) == 0,
+          "PIPE-READ");
+    check(read(p[0], buf, sizeof buf) < 0 && errno == EAGAIN, "PIPE-NONBLOCK");
+    int fl = fcntl(p[0], F_GETFL);
+    check((fl & O_NONBLOCK) != 0, "PIPE-F_GETFL");
+    check(fcntl(p[0], F_SETFL, fl & ~O_NONBLOCK) == 0, "PIPE-F_SETFL");
+    close(p[1]);
+    check(read(p[0], buf, sizeof buf) == 0, "PIPE-EOF");
+    close(p[0]);
+}
+
+int main(void) {
+    setvbuf(stdout, NULL, _IONBF, 0);
+    printf("IPC-GATE start pid=%d\n", (int)getpid());
+    test_memfd();
+    test_file_shared_mmap();
+    test_scm_rights();
+    test_path_stream();
+    test_abstract();
+    test_dgram_connected();
+    test_dgram_seqpacket();
+    test_passcred();
+    test_pty();
+    test_poll();
+    printf("IPC-RESULT failures=%d\n", failures);
+    return failures == 0 ? 0 : 1;
+}

@@ -5,8 +5,22 @@ Status: **implemented** in `kernel/src/fdtable.rs` (declared as
 
 This document describes the descriptor layer itself. It is deliberately not
 called a POSIX fd layer yet: `fork`/`execve` are still absent (clone is
-thread-only), there are no `SCM_RIGHTS`, no file locks and no `AF_UNIX`
-sockets. Section [Remaining gaps](#remaining-gaps) lists the rest.
+thread-only), there are no file locks, and `/proc/self/fd` is not provided.
+The IPC objects built on the table (AF_UNIX, SCM_RIGHTS, memfd, PTY) are
+documented in `docs/IPC_ABI.md`. Section [Remaining gaps](#remaining-gaps)
+lists the rest.
+
+## Object kinds
+
+`OpenFile::kind` is one of `pipe::FD_FILE`, `FD_PIPE_READ`,
+`FD_PIPE_WRITE`, `net::FD_SOCKET`, `FD_UNIX`, `FD_MEMFD`,
+`FD_PTY_MASTER`, `FD_PTY_SLAVE`, or the console pseudo-kinds
+`FD_CONSOLE_IN`/`FD_CONSOLE_OUT`. `OpenFile::pipe` carries the pipe, socket,
+memfd, unix-endpoint or PTY table id; `node` carries the VFS node for files.
+`open_put` releases the object reference through `release_kind`, which is
+also the failure path for partially created IPC descriptors. Console kinds
+are `0x10`/`0x11`, above every real IPC kind, so an uninitialised descriptor
+cannot alias stdio.
 
 ## Objects
 
@@ -29,7 +43,7 @@ FdEntry                         (16 bytes)
 └── flags: u32                  (FD_CLOEXEC; per descriptor)
 
 OpenFile                        (shared open file description, heap)
-├── kind: u8                    (file / pipe read / pipe write / socket / console)
+├── kind: u8                    (file / pipe / socket / unix / memfd / pty / console)
 ├── pipe: u8                    (pipe or socket table id)
 ├── node: u16                   (VFS node)
 ├── flags: u32                  (O_ACCMODE, O_APPEND, O_NONBLOCK)
@@ -237,19 +251,22 @@ stdout).
   (`CLONE_VM|CLONE_FILES|CLONE_THREAD|CLONE_SIGHAND`). Inheritance exists as a
   spawn-time copy (`copy_for_spawn`), which skips `CLOEXEC` entries and is
   exercised by native `spawn`; it is not an `exec` implementation.
-* **No `SCM_RIGHTS`/AF_UNIX**: no way to pass a descriptor to another process.
 * **No file locks** (`F_SETLK`, `F_GETLK`, `flock`), no `O_PATH`, no
   `F_DUPFD_QUERY`, no `close_range` sharing/unshare semantics.
 * **`fcntl(F_GETFL)` reports only the modelled flags**; `O_DIRECT`, `O_SYNC`,
   `O_CLOEXEC` in `F_GETFL` and access modes are not fully round-tripped.
 * **`write_node` replaces whole-file contents** and ignores the shared offset;
   the fd layer tracks offsets, but FerrumOS VFS still has no partial-write API.
-* **Per-subsystem caps remain**: `pipe::MAX_PIPES = 16`, `net::MAX_SOCKETS = 8`
-  and the VFS 1024-node limit. The fd table itself reaches 65536.
-* **No `epoll`/`poll` readiness objects**, no `eventfd`/`timerfd`, no
-  `signalfd`; `poll` reports `POLLOUT` for regular files and valid descriptors
-  only.
+* **Per-subsystem caps remain**: `pipe::MAX_PIPES = 16`,
+  `unix_socket::MAX_ENDPOINTS = 24`, `memfd::MAX_MEMFDS = 16`,
+  `pty::MAX_PTYS = 8`, `net::MAX_SOCKETS = 8` and the VFS 1024-node limit.
+  The fd table itself reaches 65536.
+* **No `epoll`/`eventfd`/`timerfd`/`signalfd`**; `poll` has real readiness for
+  files, pipes, AF_UNIX, memfds and PTYs but rescans and sleeps on scheduler
+  ticks (bounded 60 s).
 * **`RLIMIT_NOFILE` is the only live rlimit**; the other resources report
   zeros (stack reports a fixed 8 MiB in `prlimit64`).
-* **stdio is console-only**, not a tty: no termios, no controlling terminal,
-  no `TIOCSPGRP`, no pty layer.
+* **stdin/stdout/stderr are console-only**, not a tty: no controlling
+  terminal and no `TIOCSPGRP`. The separate `/dev/ptmx` + `/dev/pts/N` PTY
+  layer does implement termios, winsize, pgrp, echo and canonical mode; it is
+  not wired to fd 0/1/2.

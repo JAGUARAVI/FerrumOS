@@ -16,6 +16,9 @@ pub const ACCESSED: u64 = 1 << 5;
 pub const DIRTY: u64 = 1 << 6;
 pub const HUGE: u64 = 1 << 7;
 pub const GLOBAL: u64 = 1 << 8;
+/// Software bit: the page is owned by a shared object (memfd or the file page
+/// cache), so address-space teardown must not free it.
+pub const SHARED: u64 = 1 << 9;
 pub const NX: u64 = 1 << 63;
 
 /// Design ceiling for the identity map and the PMM: 64 GiB.

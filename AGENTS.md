@@ -173,11 +173,11 @@ The user's explicit steering for this repository:
   Engine comparison: `docs/BROWSER_ENGINES.md`; porting notes:
   `third_party/boa/PORTING.md`.
 - The kernel shell now tokenizes quotes; static **dash** and BusyBox `sh`
-  scripts with variables/`if`/`for`/functions run through the Linux ABI after
-  `fcntl` + a 16-fd table. Pipelines fail at `pipe2` and external commands at
-  fork-like `clone` until the process/IPC agents land. The 16-fd cap is a
-  temporary `Task.fds` inline-array shortcut, not a design limit; a dynamic
-  refcounted fd table is in progress. Shell research: `docs/SHELLS.md`.
+  scripts with variables/`if`/`for`/functions run through the Linux ABI on the
+  dynamic 1024/65536-descriptor table (`docs/FDTABLE.md`). `pipe2`, `dup2`,
+  `fcntl` and AF_UNIX/SCM_RIGHTS/PTY exist; pipelines and external commands
+  still fail at the missing fork-like process copy and `execve`. Shell
+  research: `docs/SHELLS.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows

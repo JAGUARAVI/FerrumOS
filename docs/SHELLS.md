@@ -13,7 +13,7 @@ blocked on `pipe2` and fork-like `clone`.
 | Kernel shell (`kernel/src/shell.rs`) | command REPL, history, quote-aware tokenizer, no scripting/pipelines/jobs |
 | GUI terminal (`user/gui/terminal.rs`) | built-in `help`/`ls`/`cat`/`run`/`mem`/`ps`, no general shell |
 | Native userland | no `/bin/sh`; `SYS_SPAWN(path, stdout_fd)` only, no argv/stdin/cwd/env |
-| Linux ABI | glibc/PIE/threads/futex/high mmap; 16 fds; `fcntl`; no fork/exec/wait4/pipe2/dup2/signals/PTY |
+| Linux ABI | glibc/PIE/threads/futex/high mmap; dynamic 1024/65536 fd table; `fcntl`; AF_UNIX/memfd/PTY/pipe2/poll; no fork/exec/wait4/signals/epoll |
 | Static `dash` | starts; scripts with variables/`if`/`for`/functions work; pipelines fail `Pipe call failed`; external commands fail `Cannot fork` |
 | BusyBox `sh` | same boundary: scripts work; pipe `Function not implemented`; external `Invalid argument` (fork) |
 
@@ -42,8 +42,10 @@ linux /disk/bin/dash /disk/test6.sh
 ```
 
 BusyBox `sh` prints `can't create pipe: Function not implemented` and
-`can't fork: Invalid argument` for the same cases. `fcntl(F_DUPFD,10)` and a
-16-fd table were required just to open a script; that cap is temporary.
+`can't fork: Invalid argument` for the same cases on the old 16-fd build.
+`fcntl(F_DUPFD,10)` and a 16-fd table were required just to open a script;
+that cap is gone (the table now scales to 1024 soft / 65536 hard), but the
+transcript above predates the dynamic table and is kept as history.
 
 ## 2. Candidate comparison
 
@@ -66,8 +68,9 @@ indicative, not a promise. `dash` static stripped is **908,112 bytes**.
 
 The current Linux ABI is a long way from a POSIX shell: `dash` on the host
 needs `clone`, `wait4`, `pipe2`, `dup2`, `fcntl`, `rt_sigaction`, and usually a
-controlling terminal. FerrumOS has `fcntl` and 16 fds now; the rest is the
-process/IPC workstream (A21/A22).
+controlling terminal. FerrumOS now has `fcntl`, `dup2`, `pipe2`, AF_UNIX,
+memfd, PTY/termios and a dynamic 1024/65536 fd table; the remaining gap is the
+process layer (`fork`-like clone, `execve`, `wait4`, signals).
 
 ## 3. Required features by layer
 

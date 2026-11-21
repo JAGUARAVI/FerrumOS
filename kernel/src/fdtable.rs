@@ -58,9 +58,10 @@ pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 
 /// Console pseudo-descriptions.  They make `dup(1)` and `dup2(fd, 1)` work
-/// even though the console is not a VFS node.
-pub const FD_CONSOLE_IN: u8 = 5;
-pub const FD_CONSOLE_OUT: u8 = 6;
+/// even though the console is not a VFS node.  Values are above the
+/// `pipe::FD_*` IPC kinds so a corrupted/fd kind can never alias them.
+pub const FD_CONSOLE_IN: u8 = 0x10;
+pub const FD_CONSOLE_OUT: u8 = 0x11;
 
 const TABLE_MAGIC: u32 = 0x4644_5442; // "FDTB"
 const OPEN_MAGIC: u32 = 0x4F50_454E; // "OPEN"
@@ -198,6 +199,21 @@ pub unsafe fn open_ref(open: *mut OpenFile) {
     }
 }
 
+/// Release one object reference of a given descriptor kind.  Shared by
+/// `open_put` and by IPC setup paths that fail before an `OpenFile` exists.
+pub unsafe fn release_kind(kind: u8, id: u8) {
+    match kind {
+        pipe::FD_PIPE_READ => pipe::close_read(id),
+        pipe::FD_PIPE_WRITE => pipe::close_write(id),
+        pipe::FD_UNIX => crate::unix_socket::release(id),
+        pipe::FD_MEMFD => crate::memfd::release(id),
+        pipe::FD_PTY_MASTER => crate::pty::release(id, true),
+        pipe::FD_PTY_SLAVE => crate::pty::release(id, false),
+        net::FD_SOCKET => net::socket_close(id),
+        _ => {}
+    }
+}
+
 /// Drop a reference; the description (and its pipe/socket side effects) is
 /// released when the last reference goes away.
 pub unsafe fn open_put(open: *mut OpenFile) {
@@ -208,12 +224,7 @@ pub unsafe fn open_put(open: *mut OpenFile) {
         let kind = (*open).kind;
         let id = (*open).pipe;
         (*open).magic = 0;
-        match kind {
-            pipe::FD_PIPE_READ => pipe::close_read(id),
-            pipe::FD_PIPE_WRITE => pipe::close_write(id),
-            net::FD_SOCKET => net::socket_close(id),
-            _ => {}
-        }
+        release_kind(kind, id);
         heap::kfree(open as *mut u8);
     }
 }
