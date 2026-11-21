@@ -1,0 +1,11 @@
+# QEMU 11.1.2, -M q35, -smp 1, 1024 MiB, KVM (-cpu host)
+# command: run /bin/bench   (user/programs/bench.rs)
+
+run /bin/bench
+run: pid 2 started
+bench: pid=2
+bench: getpid 200000 calls, 59593240 cycles total, 297.96 cycles/call, 13333333 calls/sec (15 ms, chk=400000)
+bench: brk ok base=0x10000402000 size=8 MiB
+bench: memory 8 MiB write+read, 7387440 cycles, 923430 cycles/MiB (sum=0x52800000)
+BENCH OK
+run: pid 2 exited (0)

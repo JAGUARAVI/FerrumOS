@@ -1,0 +1,125 @@
+######## 1. no_std compile for x86_64-unknown-none ########
+== rustc --target x86_64-unknown-none ==
+no_std compile: OK (/home/ubuntu/my_own_os/compat/artifacts/liblinux_abi_check.rlib)
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+
+######## 2. host unit tests ########
+== rustc ==
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+== build ==
+== run ==
+
+running 28 tests
+test abi_wire_sizes_match_x86_64_linux ... ok
+linux_abi host tests: 379 syscall numbers, 137 validated specs, 34 proc paths, 14 dev nodes
+test auxv_builder_has_required_keys_and_null_terminator ... ok
+test cli_summary ... ok
+test dispatcher_rejects_bad_pointers_before_handler ... ok
+test dispatcher_does_not_require_mmap_hints_or_mprotect_ranges_to_be_mapped ... ok
+test dispatcher_rejects_width_invalid_fd_and_zero_len_null ... ok
+test dispatcher_unknown_syscall_returns_enosys ... ok
+test elf_accepts_et_dyn_and_pt_interp ... ok
+real fixture: 4856 bytes, entry=0x4000b0, load=[0x400000,0x401070), phdr=0x400040
+test elf_accepts_low_static_fixture_and_derives_at_phdr ... ok
+test dispatcher_argument_kinds_cover_mmap_and_clone3 ... ok
+test elf_load_segments_helper_counts_loads ... ok
+test elf_parses_real_linked_fixture_if_present ... ok
+test elf_rejects_bad_segment_alignment_and_range ... ok
+test errno_negates_exactly_once ... ok
+test fd_table_close_range_and_standard_streams ... ok
+test elf_rejects_malformed_headers ... ok
+test initial_stack_has_argc_argv_envp_auxv_and_alignment ... ok
+test low_pml4_plan_and_user_vm_plan_are_consistent ... ok
+test pmm_bitmap_shrink_makes_the_low_window_feasible ... ok
+test proc_sys_dev_classification_uses_components ... ok
+test signal_validation_matches_linux_rules ... ok
+test syscall_entry_contract_is_correct_for_ferrum_gdt ... ok
+test fd_table_lowest_free_dup_and_cloexec ... ok
+test syscall_specs_are_sorted_and_reference_real_numbers ... ok
+test syscall_table_is_sorted_unique_and_covers_core_numbers ... ok
+test syscall_table_matches_linux_6_13_names ... ok
+test user_range_and_canonical_checks ... ok
+real Firefox: firefox-bin 655016 bytes, 4 loads; libxul 189717568 bytes, span 181.6 MiB
+test elf_validator_accepts_real_firefox_binaries_if_available ... ok
+
+test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+
+######## 3. static Linux ELF fixture ########
+== assembling ==
+== linking at 0x400000 ==
+== file ==
+/home/ubuntu/my_own_os/compat/artifacts/linux-hello: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped
+== ELF header ==
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Version:                           0x1
+  Entry point address:               0x4000b0
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          4472 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         2
+  Size of section headers:           64 (bytes)
+  Number of section headers:         6
+  Section header string table index: 5
+== program headers ==
+
+Elf file type is EXEC (Executable file)
+Entry point 0x4000b0
+There are 2 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x001070 0x001070 R E 0x1000
+  LOAD           0x001070 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x1000
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .text .rodata 
+   01     
+== symbols ==
+000000000000002a a msg2_len
+0000000000000046 a msg_len
+00000000004000b0 T _start
+0000000000401000 r msg
+0000000000401046 r msg2
+== dynamic section (must be absent) ==
+no dynamic section: OK
+== host execution (validity check, not FerrumOS) ==
+FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000
+fixture: write/exit syscall path complete
+host exit status: 0
+== load ranges ==
+LOAD off=0x000000 vaddr=0x0000000000400000 filesz=0x001070 memsz=0x001070 flags=R
+LOAD off=0x001070 vaddr=0x0000000000000000 filesz=0x000000 memsz=0x000000 flags=RW
+fixture build: OK (/home/ubuntu/my_own_os/compat/artifacts/linux-hello)
+
+######## 4. kernel low-memory layout ########
+FerrumOS low-memory layout check
+  kernel ELF:                   /home/ubuntu/my_own_os/kernel/target/x86_64-unknown-none/release/ferrum-kernel
+  PMM MAX_PHYS:                 8 GiB (8 * 1024 * 1024 * 1024)
+  BITMAP:                       256 KiB at 0x2b3268
+  current __bss_end:            0x312000  (4 MiB - +0xee000)
+  current __stack_top:          0x392000
+  current fits below 4 MiB:     True
+  projected 16 GiB __bss_end:   0x312000
+  projected 16 GiB stack top:   0x392000
+  applied layout fits:          True  (stack 0x392000, spare 440 KiB)
+  vmm PDS:                      32 KiB (8 GiB identity map)
+  16 GiB bitmap + 16 GiB PDS:   True  (stack 0x392000, spare 440 KiB)
+  8 GiB bitmap fits:            True  (stack 0x392000, spare 440 KiB)
+  8 GiB bitmap + 8 GiB PDS:     True  (stack 0x392000, spare 440 KiB)
+  4..16 MiB reserved in pmm.rs: True
+  JSON:                         /home/ubuntu/my_own_os/compat/artifacts/kernel-layout.json
+
+######## 5. Firefox dependency evidence (host tarball) ########
+wrote /home/ubuntu/my_own_os/compat/artifacts/firefox-deps.json

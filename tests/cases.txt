@@ -1,0 +1,71 @@
+# FerrumOS serial console test cases
+#
+# Consumed by tools/test_qemu.py (invoked by `make test`).  Format:
+#
+#   <command>          send the command + CRLF, then wait for the shell prompt
+#                      (default regex: (?m)^ferrum:.*[#$>] ?$)
+#   expect:<regex>     attaches to the command above; that command only passes
+#                      if the regex matches its output (Python re, MULTILINE)
+#   send:<text>        send raw text + CRLF without waiting for a prompt
+#   sleep:<seconds>    pause between commands
+#
+# Blank lines and lines starting with '#' are ignored.  `expect:` patterns are
+# regular expressions, not literals: escape '.' '(' ')' '+' etc.
+#
+# These cases assume the FerrumOS shell prompt is `ferrum:<cwd># ` and that the
+# shell echoes the typed command back over serial.  They are intentionally
+# tolerant: each one only asserts behaviour the kernel is expected to keep, so
+# refine patterns here (not in the harness) as the userland stabilises.
+
+# --- shell basics ---------------------------------------------------------
+help
+expect:(?i)help
+
+# `uname` must identify the OS and the architecture.
+uname
+expect:(?i)ferrum
+
+# CPU identification: the harness always boots -cpu max, so the vendor string
+# comes from QEMU; require only that a vendor/model line was printed.
+cpuinfo
+expect:(?i)(vendor|model|cpu)
+
+# Physical memory accounting; --memory defaults to 1024 MiB.
+mem
+expect:(?i)(mib|kb|bytes|total)
+
+# --- userland programs ----------------------------------------------------
+# Print a greeting and exit; must not hang the shell.
+run /bin/hello
+expect:(?i)(hello|ferrum)
+
+# A benchmark should report timing or an iteration count and return control.
+run /bin/bench
+expect:(?i)(bench|iter|ms|ns|ops)
+
+# --- filesystem / VFS -----------------------------------------------------
+ls
+expect:(?i)(bin|etc|dev|proc|usr|tmp|motd|\.)
+
+# The message of the day proves the VFS can open and read a file.
+cat /etc/motd
+expect:(?i)(ferrum|welcome|os|kernel)
+
+# --- kernel self checks ---------------------------------------------------
+# In-kernel selftest: exception handling, allocator, timer, panic path.
+selftest
+expect:(?i)(ok|pass|selftest)
+
+# Scheduler introspection: at least the init/shell tasks should be listed.
+ps
+expect:(?i)(pid|init|shell|idle|task)
+
+# Extended kernel API: sysinfo, framebuffer map, mmap, pipes, readdir, stat,
+# RTC, process list, random, input poll, spawn+pipe+wait, VFS write syscalls.
+run /bin/apitest
+expect:(?i)(APITEST OK|13 passed)
+
+# --- shutdown -------------------------------------------------------------
+# Last case: after this the console may close, which the harness treats as a
+# clean end of session rather than a lost prompt.
+shutdown

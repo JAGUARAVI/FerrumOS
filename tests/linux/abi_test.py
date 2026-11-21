@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""End-to-end Linux x86_64 ABI test on FerrumOS.
+
+Three real Linux ELFs are executed natively (no VM, no emulator in the guest):
+
+1. the freestanding fixture at 0x400000 (write/exit), built by
+   compat/build-fixture.sh and embedded in the kernel;
+2. a static glibc hello world loaded from the persistent FerrumFS at
+   /disk/bin/hello-glibc;
+3. a non-PIE dynamic glibc hello and a default-PIE glibc hello, both loaded
+   through the in-tree ld.so at /disk/lib64/ld-linux-x86-64.so.2 with libc at
+   /disk/lib/libc.so.6.
+
+QEMU TCG runs the FerrumOS kernel itself; there is no Linux kernel involved.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+BIOS = os.path.join(BUILD, "ferrum-bios.img")
+FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+LOG = os.path.join(BUILD, "linux-abi.log")
+
+SOURCE = r"""
+#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    puts("FerrumOS: hello from a static glibc Linux binary");
+    printf("pid=%d uid=%d\n", getpid(), getuid());
+    return 0;
+}
+"""
+
+
+class Qemu:
+    def __init__(self, image: str):
+        self.dir = tempfile.mkdtemp(prefix="ferrum-linux-")
+        self.sock = os.path.join(self.dir, "serial.sock")
+        self.image = image
+        self.proc = None
+        self.ser = None
+
+    def start(self):
+        self.proc = subprocess.Popen(
+            [
+                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1024",
+                "-drive", f"file={self.image},format=raw,if=ide",
+                "-nic", "none", "-display", "none", "-no-reboot",
+                "-serial", f"unix:{self.sock},server=on,wait=on",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            try:
+                s = socket.socket(socket.AF_UNIX)
+                s.connect(self.sock)
+                s.settimeout(0.05)
+                self.ser = s
+                return
+            except OSError:
+                time.sleep(0.05)
+        raise RuntimeError("QEMU serial socket did not appear")
+
+    def read_until(self, pattern, timeout=30.0):
+        buf = b""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                d = self.ser.recv(65536)
+                if d:
+                    buf += d
+            except socket.timeout:
+                pass
+            if re.search(pattern, buf):
+                return buf
+        return buf
+
+    def send(self, text):
+        self.ser.sendall(text.encode() + b"\n")
+
+    def stop(self):
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(3)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        finally:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def build_hostfs() -> str:
+    exe = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+    if os.path.exists(exe):
+        return exe
+    env = dict(os.environ)
+    env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+    subprocess.run(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "hostfs"),
+                   check=True, env=env, stdout=subprocess.DEVNULL)
+    return exe
+
+
+def main() -> int:
+    for path in (BIOS, FS_BASE, KERNEL):
+        if not os.path.exists(path):
+            print(f"missing {path}; run make all")
+            return 2
+    if shutil.which("gcc") is None:
+        print("linux-abi: gcc not found; cannot build the glibc probes")
+        return 2
+    ld_so = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
+    libc = "/lib/x86_64-linux-gnu/libc.so.6"
+    if not os.path.exists(ld_so) or not os.path.exists(libc):
+        print("linux-abi: host ld-linux/libc.so.6 not found (need glibc dev/runtime)")
+        return 2
+
+    work = tempfile.mkdtemp(prefix="ferrum-linux-work-")
+    transcript = []
+    failures = []
+    try:
+        src = os.path.join(work, "hello.c")
+        exe = os.path.join(work, "hello-glibc")
+        with open(src, "w") as f:
+            f.write(SOURCE)
+        subprocess.run(["gcc", "-static", "-O2", "-no-pie", src, "-o", exe], check=True)
+        dyn = os.path.join(work, "hello-dyn")
+        subprocess.run(["gcc", "-O2", "-no-pie", src, "-o", dyn], check=True)
+        pie = os.path.join(work, "hello-pie")
+        subprocess.run(["gcc", "-O2", src, "-o", pie], check=True)
+        high = os.path.join(work, "high-mmap")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "high_mmap.c"), "-o", high],
+            check=True,
+        )
+
+        fs = os.path.join(work, "ferrumfs.img")
+        shutil.copyfile(FS_BASE, fs)
+        hostfs = build_hostfs()
+        for host, guest in (
+            (exe, "/bin/hello-glibc"),
+            (dyn, "/bin/hello-dyn"),
+            (pie, "/bin/hello-pie"),
+            (high, "/bin/high-mmap"),
+            (ld_so, "/lib64/ld-linux-x86-64.so.2"),
+            (libc, "/lib/libc.so.6"),
+        ):
+            subprocess.run([hostfs, "--image", fs, "--put", host, guest],
+                           check=True, stdout=subprocess.DEVNULL)
+
+        disk = os.path.join(work, "disk.img")
+        subprocess.run(
+            [
+                sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+                "--stage1", os.path.join(BUILD, "stage1.bin"),
+                "--stage2", os.path.join(BUILD, "stage2.bin"),
+                "--kernel", KERNEL, "--fs", fs, "--out", disk,
+            ],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+
+        q = Qemu(disk)
+        try:
+            q.start()
+            boot = q.read_until(rb"ferrum:/# ", 30)
+            transcript.append(boot)
+            if b"FerrumOS" not in boot:
+                failures.append("kernel did not boot")
+
+            q.send("linux")
+            out = q.read_until(rb"ferrum:/# ", 30)
+            transcript.append(out)
+            if b"FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000" not in out:
+                failures.append("fixture banner missing")
+            if b"fixture: write/exit syscall path complete" not in out:
+                failures.append("fixture second write missing")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out):
+                failures.append("fixture did not exit 0")
+
+            q.send("linux /disk/bin/hello-glibc")
+            out2 = q.read_until(rb"ferrum:/# ", 40)
+            transcript.append(out2)
+            if b"FerrumOS: hello from a static glibc Linux binary" not in out2:
+                failures.append("glibc banner missing")
+            if b"pid=" not in out2 or b"uid=0" not in out2:
+                failures.append("glibc printf output missing")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out2):
+                failures.append("glibc binary did not exit 0")
+
+            q.send("linux-dyn /disk/bin/hello-dyn")
+            out3 = q.read_until(rb"ferrum:/# ", 45)
+            transcript.append(out3)
+            if b"FerrumOS" not in out3:
+                failures.append("dynamic glibc banner missing")
+            if b"pid=" not in out3 or b"uid=0" not in out3:
+                failures.append("dynamic glibc printf output missing")
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out3):
+                failures.append("dynamic glibc binary did not exit 0")
+
+            q.send("linux-dyn /disk/bin/hello-pie")
+            out4 = q.read_until(rb"ferrum:/# ", 45)
+            transcript.append(out4)
+            if b"FerrumOS" not in out4:
+                failures.append("PIE glibc banner missing")
+            if b"pid=" not in out4 or b"uid=0" not in out4:
+                failures.append("PIE glibc printf output missing")
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out4):
+                failures.append("PIE glibc binary did not exit 0")
+
+            q.send("linux-dyn /disk/bin/high-mmap")
+            out5 = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out5)
+            anon = re.search(rb"HIGH-ANON-OK (0x[0-9a-fA-F]+) (\d+)", out5)
+            if anon is None:
+                failures.append("high anonymous mmap above 4 GiB (no HIGH-ANON-OK)")
+            elif int(anon.group(1), 16) <= 0xFFFFFFFF:
+                failures.append("high anonymous mmap above 4 GiB")
+            fmap = re.search(rb"HIGH-FILE-OK (0x[0-9a-fA-F]+) (\d+)", out5)
+            if fmap is None:
+                failures.append("high file-backed mmap above 4 GiB (no HIGH-FILE-OK)")
+            elif int(fmap.group(1), 16) <= 0xFFFFFFFF:
+                failures.append("high file-backed mmap above 4 GiB")
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out5):
+                failures.append("high mmap probe did not exit 0")
+
+            q.send("shutdown")
+            time.sleep(1)
+        finally:
+            q.stop()
+    finally:
+        with open(LOG, "wb") as f:
+            f.write(b"\n--- step ---\n".join(transcript))
+        shutil.rmtree(work, ignore_errors=True)
+
+    for t in transcript:
+        sys.stdout.write(t.decode("utf-8", "replace"))
+    print()
+    print("Linux ABI test")
+    if failures:
+        for f in failures:
+            print("  FAIL", f)
+        print("  RESULT: FAIL")
+        print(f"  log: {LOG}")
+        return 1
+    print("  PASS static fixture at 0x400000 (write/exit)")
+    print("  PASS static glibc binary from FerrumFS (printf/getpid/getuid)")
+    print("  PASS dynamic glibc through in-tree ld.so (printf/getpid/getuid)")
+    print("  PASS default-PIE glibc through in-tree ld.so")
+    print("  PASS high anonymous mmap above 4 GiB")
+    print("  PASS high file-backed mmap above 4 GiB")
+    print("  RESULT: PASS")
+    print(f"  log: {LOG}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

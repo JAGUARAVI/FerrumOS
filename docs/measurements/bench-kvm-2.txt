@@ -1,0 +1,64 @@
+ bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4277040 cycles total, 1073811 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 175001 ns (22857 MiB/s)
+  copy 348446 ns (11479 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1279896 context switches, 12798960 switches/s
+bench: done
+
+ferrum:/# 
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4271520 cycles total, 1072425 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 83493 ns (47908 MiB/s)
+  copy 211114 ns (18947 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1270578 context switches, 12705780 switches/s
+bench: done
+
+ferrum:/# 
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4242000 cycles total, 1065013 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 372097 ns (10749 MiB/s)
+  copy 482253 ns (8294 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1281769 context switches, 12817690 switches/s
+bench: done
+
+ferrum:/# 
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4198720 cycles total, 1054147 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 312464 ns (12801 MiB/s)
+  copy 109253 ns (36612 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1272801 context switches, 12728010 switches/s
+bench: done
+
+ferrum:/# 
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4191120 cycles total, 1052239 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 82138 ns (48698 MiB/s)
+  copy 153842 ns (26000 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1269971 context switches, 12699710 switches/s
+bench: done
+
+ferrum:/# 
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  4229200 cycles total, 1061800 ns total, 10 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 123352 ns (32427 MiB/s)
+  copy 118452 ns (33768 MiB/s)
+bench: scheduler (100 ms yield loop)
+  1254143 context switches, 12541430 switches/s
+bench: done

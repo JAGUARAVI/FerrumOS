@@ -1,0 +1,30 @@
+# Build outputs (images, initrd, screenshots, logs)
+/build/
+
+# Rust build directories
+target/
+**/target/
+
+# Fetched/compiled third-party sources
+/compat/quickjs/qjs-src/
+/compat/quickjs/build/
+/compat/quickjs/download/
+
+# Generated compatibility-check binaries
+/compat/artifacts/hosttest
+/compat/artifacts/liblinux_abi_check.rlib
+
+# Python/test scratch
+__pycache__/
+*.py[cod]
+*.orig
+*.rej
+
+# UEFI probe objects
+/boot/uefi/test/obj/
+
+# Editor/OS noise
+*.swp
+.DS_Store
+.vscode/
+.idea/

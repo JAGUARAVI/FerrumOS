@@ -1,0 +1,483 @@
+# FerrumOS
+
+A monolithic x86_64 operating system kernel written from scratch in Rust, with
+a from-scratch BIOS bootloader, a from-scratch UEFI loader, its own system-call
+ABI, a persistent FerrumFS filesystem, its own e1000/TCP/IP stack, a graphical
+desktop and browser, and a Linux x86_64 ABI layer that runs real static Linux
+ELFs natively. No Linux kernel, no GRUB, no `gnu-efi`, no libc in the kernel,
+no third-party crates.
+
+![FerrumOS shell after boot](docs/screenshot.png)
+
+
+*Real QEMU screenshot taken from this tree (BIOS path, 1024x768 linear
+framebuffer). The banner, memory accounting, heap, timer, VFS, ACPI and
+scheduler lines are printed by the kernel during boot; reproduce it with
+`make screenshot`.*
+
+![FerrumOS browser rendering an HTTP page](docs/screenshot-browser.png)
+
+*The ring-3 browser after a real `GET / HTTP/1.1` through the e1000/TCP stack:
+CSS cards, 2x headings, links, status bar (`HTTP 200 OK`) and the page title
+`BROWSER-HTTP-OK`. Reproduce with `make test-net` and
+`run /bin/browser http://10.0.2.2:8000/`.*
+
+![FerrumOS desktop](docs/screenshot-gui.png)
+
+*The graphical desktop under UEFI at 1280x800. This exact frame is
+`build/gui-03-run-hello-uefi.png`, captured by the automated desktop test
+after typing `help` and `run /bin/hello` into the terminal: top bar with live
+RAM/CPU/clock, dock, terminal with the captured child output, file browser
+showing real VFS entries, and the mouse cursor. The desktop is a ring-3
+program drawing straight into the linear framebuffer. A BIOS-mode shot is in
+[docs/screenshot-gui-bios.png](docs/screenshot-gui-bios.png).*
+
+## What it does today
+
+* Boots on **BIOS** (MBR → stage2) and **UEFI** (PE32+ `BOOTX64.EFI`) firmware,
+  from the *same* 128 MiB hybrid disk image.
+* Runs a **single-core** preemptive kernel: 8 GiB identity map, NX/SMEP/SMAP,
+  bitmap physical allocator, slab heap, GDT/IDT/TSS, 8259 PIC + PIT at 1000 Hz.
+* Runs **ring-3 ELF programs** loaded from an embedded initrd, with system
+  calls over `int 0x80`, a per-process address space, `brk`/`mmap` and pipes.
+* Mounts a **persistent FerrumFS** over ATA PIO at `/disk`; files written there
+  survive reboot (`make test-fs`). ATA, PCI, e1000, PS/2 and the framebuffer
+  drivers are all Rust.
+* Has a working **IPv4 stack**: ARP, ICMP, UDP, DNS A, TCP client and socket
+  syscalls; `make test-net` proves ping, HTTP and DNS end-to-end.
+* Runs **native Linux binaries**: a real `ET_EXEC` at `0x400000`, a static
+  glibc program, a **dynamically linked glibc program**, and a **default-PIE
+  glibc program** through the in-tree ld.so all run and exit 0, including
+  64 MiB anonymous and file-backed **high mmap** above 4 GiB, and **glibc
+  pthreads** with clone/futex/TLS run four threads (`make test-linux`,
+  `make test-threads`, [docs/LINUX_ABI.md](docs/LINUX_ABI.md)).
+* Runs a real **ES2020 JavaScript engine**: a static 2.17 MiB QuickJS binary
+  evaluates classes, BigInt, generators, typed arrays and promise microtasks
+  through the Linux ABI (`python3 tests/javascript/qjs_test.py`). It is not
+  embedded in the in-tree browser yet.
+* Ships a **graphical browser** in ring 3 that renders local and HTTP pages
+  with its own HTML tokenizer, CSS cascade and layout engine, and executes page
+  `<script>` with a compact no-alloc **ES5-subset JavaScript interpreter**
+  (arrays, functions, control flow, `document.write`, `document.title`, and
+  `getElementById` text setters). It is not SpiderMonkey: no event loop,
+  closures, prototypes, or external scripts.
+* Runs a **graphical desktop** (`gui` at the shell): a window manager with a
+  terminal, file browser, monitor and about box, drawn directly into the
+  framebuffer and driven by PS/2 or virtio-tablet absolute pointer and
+  keyboard events ([docs/INPUT.md](docs/INPUT.md)). It is covered by its own
+  end-to-end test (`make test-gui`, `make test-gui-uefi`).
+* Has a **shell** with history, a **serial console** and a **framebuffer
+  console** (built-in 8x16 font), PS/2 keyboard and mouse, RTC, and ACPI
+  poweroff/reset.
+* Carries **microbenchmarks** and a `selftest` that exercises exceptions,
+  the allocator, the VFS, the timer, ring-3 loading and task kill/reap.
+
+It is a learning/demo OS, not a general-purpose one: see
+[Limitations](#limitations) for the honest list.
+
+## Quick start
+
+```sh
+# 1. build everything (userland, initrd, kernel, loaders, two disk images)
+make
+
+# 2. boot it
+make run          # BIOS, QEMU, KVM when available, 1 GiB RAM
+make run-uefi     # UEFI, QEMU + OVMF, 1 GiB RAM
+
+# 3. run the serial test suites
+make test
+```
+
+You land in the kernel shell over serial and the graphical console:
+
+```
+ferrum:/# help
+ferrum:/# run /bin/hello
+ferrum:/# bench
+ferrum:/# selftest
+```
+
+Prerequisites and troubleshooting are in [docs/BUILDING.md](docs/BUILDING.md).
+
+### Writing the image to a USB stick
+
+The image is a plain raw disk image with a valid MBR *and* a FAT32 EFI System
+Partition, so one stick boots BIOS and UEFI machines:
+
+```sh
+# DESTROY THE RIGHT DEVICE. Check it twice with lsblk.
+# /dev/sdX must be the whole stick, not a partition (/dev/sdX1 is wrong).
+sudo dd if=build/ferrum-bios.img of=/dev/sdX bs=4M status=progress conv=fsync
+sync
+```
+
+* **Disable Secure Boot** in the firmware setup. The loaders are unsigned; a
+  machine with Secure Boot enforced will refuse to run them.
+* Most machines need the **UEFI boot entry** ("UEFI: <stick>") rather than the
+  legacy/CSM entry. Both work; the UEFI path is the better-tested one on
+  modern laptops.
+* Full instructions, safety notes and what to expect on real hardware:
+  [docs/HARDWARE.md](docs/HARDWARE.md).
+
+## Feature matrix
+
+| Area | State |
+|------|-------|
+| BIOS boot (MBR + stage2 → long mode) | working |
+| UEFI boot (BOOTX64.EFI, GOP, RSDP, EBS) | working |
+| 8 GiB identity map (2 MiB pages), high-half kernel stacks | working |
+| NX, SMEP, SMAP, WP | working |
+| Physical memory: bitmap PMM, 8 GiB cap, 4–16 MiB Linux window reserved | working |
+| Kernel heap: 8 slab caches + contiguous large allocations | working |
+| GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
+| Preemptive scheduler, 32 priorities, O(1) selection | working |
+| Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
+| Native syscalls (`int 0x80`), numbers 0–38 | working (see ABI doc; 33–38 are sockets/DNS/netinfo) |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static, dynamic ET_EXEC, PIE, high mmap, in-tree ld.so; not Firefox |
+| Native ELF64 static loader (`ET_EXEC` only) | working |
+| VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
+| Anonymous pipes, fd plumbing to children | working |
+| Framebuffer console with ANSI subset + 8x16 font | working |
+| Serial console (COM1), serial input | working |
+| PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
+| RTC (CMOS), ACPI S5 poweroff, reset | working |
+| Shell with history, redraw, `^C`/`^L` | working |
+| Benchmarks, `selftest`, `dmesg`, `ps` | working |
+| Graphical desktop (window manager, terminal, files, monitor, about) | working — `gui` command, `make gui` |
+| Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
+| SMP (start APs) | no — BSP only |
+| Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
+| NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; not mounted as `/disk` |
+| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, sockets 33–38 |
+| USB HID | working — xHCI + HID keyboard/mouse/tablet on root ports; no hubs/hotplug/storage |
+| Native Firefox / Zen | no — see [docs/LINUX_ABI.md](docs/LINUX_ABI.md) |
+| Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
+| Threads/futex (glibc pthreads) | working — `make test-threads` |
+| JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
+| Signals, epoll, X11/Wayland | no |
+| ASLR, KPTI, swap | no |
+| Secure Boot signed images | no |
+
+## Architecture at a glance
+
+```
+                 BIOS firmware                     UEFI firmware
+                      │                                  │
+              MBR (LBA 0, stage1)               \EFI\BOOT\BOOTX64.EFI
+                      │                                  │
+            stage2 (LBA 1..64)                  loads \kernel.bin from ESP
+      E820 · A20 · VBE · RSDP · paging          GOP · RSDP · memmap · EBS
+                      │                                  │
+                      └──────────┬───────────────────────┘
+                                 ▼
+                    kernel at physical 0x100000, RDI = BootInfo*
+                                 │
+        ┌────────────────────────┴────────────────────────┐
+        │                   kernel (ring 0)               │
+        │                                                 │
+        │  serial → vmm(8 GiB) → pmm → console → heap     │
+        │  GDT/IDT/TSS → PIC/PIT → kbd/serial/mouse       │
+        │  VFS (initrd+/disk) → ACPI → net → scheduler    │
+        │  Linux low-window loader → shell                │
+        │  ┌──────────────┐   int 0x80   ┌─────────────┐  │
+        │  │ shell / ksh  │◄────────────►│ user tasks  │  │
+        │  │ kernel task  │   pipes/fds  │ (ring 3 ELF)│  │
+        │  └──────────────┘              └─────────────┘  │
+        └─────────────────────────────────────────────────┘
+                                 │
+                    framebuffer + COM1 (mirrored text)
+```
+
+Deeper detail — boot handoff structure, page-table layout, scheduler states,
+syscall path, VFS, invariants — is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Repository layout
+
+```
+boot/                 BIOS stage1 (MBR) and stage2; UEFI loader in boot/uefi/
+  stage1.S            512-byte MBR: LBA 1..64 → 0x8000, then jump
+  stage2.S            A20, E820, kernel load, VBE, RSDP, page tables, long mode
+  uefi/loader.c       freestanding PE32+ UEFI application
+  uefi/efi.h          minimal UEFI protocol definitions
+kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000)
+  src/main.rs         boot sequence, subsystem init order
+  src/vmm.rs pmm.rs heap.rs    memory
+  src/sched.rs        tasks, queues, context switch
+  src/syscall.rs      the syscall table
+  src/elf.rs user.rs  address spaces and ELF loading
+  src/vfs.rs pipe.rs  filesystem and IPC
+  src/ferrumfs.rs ata.rs diskfs.rs   persistent filesystem
+  src/e1000.rs net.rs pci.rs         networking
+  src/linux.rs linux_abi/            native Linux ABI layer
+  src/console.rs font.rs serial.rs keyboard.rs mouse.rs input.rs
+  src/acpi.rs pit.rs pic.rs rtc.rs gdt.rs idt.rs cpu.rs
+  src/shell.rs bench.rs
+  linker.ld           0x100000, 128 KiB boot stack
+user/                 freestanding Rust userland
+  userlib.rs          syscall wrappers, print macros, process entry
+  programs/*.rs       hello, bench, spin, crash, files, apitest, inputtest, desktop
+  gui/*.rs            desktop: window manager, apps, icons, theme, terminal
+  build.sh            rustc per program + ELF validation
+  user.ld             one PT_LOAD at USER_BASE + 4 MiB
+  validate.sh         static ET_EXEC checks
+tools/                build and test tooling (Python 3 + shell)
+  build_boot.sh       stage1/stage2
+  build_uefi.sh       BOOTX64.EFI
+  mkinitrd.py         pack build/user into build/initrd.img
+  mkdisk.py           hybrid MBR + ESP image
+  test_qemu.py        serial test harness (BIOS/UEFI, screenshots)
+  verify_image.sh     static image-layout checker
+  font2rs.py          generate kernel/src/font.rs from a PSF font
+tests/cases.txt       serial test cases consumed by tools/test_qemu.py
+docs/                 ABI and design documents (this set)
+Makefile              everything above, wired together
+```
+
+## Building
+
+`make` runs, in order: userland → initrd → kernel → BIOS stage1/stage2 → UEFI
+loader → 64 MiB FAT32 ESP → two 128 MiB disk images.
+
+| Artifact | Path |
+|----------|------|
+| user programs | `build/user/*.elf` |
+| initrd | `build/initrd.img` (embedded in the kernel with `include_bytes!`) |
+| kernel flat binary | `build/kernel.bin` |
+| loaders | `build/stage1.bin`, `build/stage2.bin`, `boot/uefi/BOOTX64.EFI` |
+| ESP | `build/efi-fat.img` (64 MiB FAT32) |
+| disk images | `build/ferrum-bios.img`, `build/ferrum-uefi.img` (128 MiB) |
+
+```sh
+make help         # target list
+make clean        # remove generated binaries and images
+make distclean    # also remove kernel/target and build/
+make verify       # static check: MBR, partition, kernel placement, ESP contents
+```
+
+Exact package names per distribution: [docs/BUILDING.md](docs/BUILDING.md).
+
+## Testing
+
+```sh
+make test              # harness selftest + BIOS + UEFI
+make test-selftest     # harness only, mock guest, no QEMU
+make test-bios         # build/test-bios.log + build/test-bios.ppm
+make test-uefi         # build/test-uefi.log + build/test-uefi.ppm
+make test-fs           # FerrumFS write -> reboot -> read (BIOS/IDE)
+make test-net          # e1000 + ping + HTTP + DNS over a serial socket (TCG)
+make test-linux        # fixture + static/dynamic/PIE glibc + ld.so (TCG)
+make test-threads      # glibc pthreads: clone/futex/TLS/condvar
+python3 tests/javascript/qjs_test.py  # real QuickJS ES2020 via Linux ABI
+python3 tests/javascript/boa_test.py  # real Boa ES2024 via Linux ABI
+make test-usb          # xHCI + HID keyboard/mouse, no-USB boot
+python3 tests/nvme/nvme_test.py --mode bios --lba64  # NVMe read/write/64-bit LBA
+python3 tests/ahci/ahci_test.py  # AHCI SATA read/write + host verification
+
+```
+
+`make test-linux` additionally needs `gcc` with static and dynamic libc
+development files; it builds the glibc probes on the host and injects them,
+`ld-linux-x86-64.so.2` and `libc.so.6` into a temporary FerrumFS image. The
+freestanding fixture is built by the kernel target itself.
+
+
+`tools/test_qemu.py` boots the image, connects to a unix-socket serial port
+(`wait=on`, so no boot output is lost), waits for the `ferrum:/#` prompt, sends
+each command from `tests/cases.txt`, asserts the attached `expect:` regexes,
+fails on any kernel panic marker, and finally asks the QEMU monitor for a
+screendump which it validates (P6, exact raster size, not blank). Each run
+takes roughly 10–60 s under TCG.
+
+Last recorded run in this tree (QEMU TCG, `-M pc`/`q35`, `-cpu max`; the VM
+host has no `/dev/kvm`):
+
+| Suite | Result |
+|-------|--------|
+| BIOS (`ferrum-bios.img`) | 12 passed, 0 failed, 0 skipped — RESULT: PASS |
+| UEFI (`ferrum-uefi.img`, OVMF) | 12 passed, 0 failed, 0 skipped — RESULT: PASS |
+| FerrumFS persistence (`make test-fs`) | PASS 8 MiB double-indirect file, reboot, hostfs sha256 |
+| NVMe (`tests/nvme/nvme_test.py`) | PASS info/selftest/write, 64-bit LBA, no-device boot |
+| AHCI SATA (`tests/ahci/ahci_test.py`) | PASS IDENTIFY/read/write, host-side LBA 2 verification |
+| Network (`make test-net`) | PASS ping, HTTP `FERUM-NET-OK`, DNS A |
+| Linux ABI (`make test-linux`) | PASS fixture + static glibc + dynamic ET_EXEC + PIE + high mmap, all exit 0 |
+| Linux threads (`make test-threads`) | PASS 4 pthreads × 10,000 increments + TLS + condvar + timedwait, exit 0 |
+
+The cases cover `help`, `uname`, `cpuinfo`, `mem`, `run /bin/hello`,
+`run /bin/bench`, `ls`, `cat /etc/motd`, `selftest`, `ps`,
+`run /bin/apitest` (sysinfo, framebuffer map, mmap, pipes, readdir, stat, RTC,
+`ps`, random, input poll, spawn+pipe+wait, VFS write syscalls — **13/13 checks
+pass**, ending in `APITEST OK`) and `shutdown`. Raw transcripts: `docs/measurements/selftest.txt` and the
+`build/test-*.log` files from your own run.
+
+The desktop has its own end-to-end test, separate from the serial suite
+because it is interactive and owns the screen:
+
+```sh
+make test-gui        # BIOS  (1024x768, needs a VGA device; KVM if available)
+make test-gui-uefi   # UEFI  (1280x800, needs OVMF)
+```
+
+`user/gui/test_gui.py` boots the image, drives the desktop through the QEMU
+monitor with synthetic PS/2 mouse and keyboard input, and asserts on both
+pixels and text. The browser test uses the virtio-tablet absolute path
+instead (QMP `input-send-event`); see [docs/INPUT.md](docs/INPUT.md). It checks that the desktop is richly coloured with the amber
+theme and a gradient wallpaper, that the mouse cursor moves, that `help`
+appears in the terminal, that `run /bin/hello` runs in a child process whose
+piped output is captured (and mirrors it to serial with `dump`), that the
+Files window takes focus, that Monitor and About open, that Escape dismisses
+a window, and that `Ctrl+Q` exits the desktop with status 0. Screenshots land
+in `build/gui-0N-<step>-{bios,uefi}.png`. Both variants passed under KVM before
+the migration to this TCG-only host; the BIOS run produced
+[docs/screenshot-gui-bios.png](docs/screenshot-gui-bios.png) and the UEFI run
+the image above. Under TCG the desktop pixel checks still pass, but the
+harness's burst serial input can deliver only the first character; typing one
+character at a time works (`build/gui-slow-serial-typing.png`). The browser
+test below drives input event-by-event and passes under TCG, so use it as the
+current interactive GUI regression.
+
+`make gui` is the lighter interactive check: it boots, runs `gui`, sleeps
+3 seconds and saves `build/gui.ppm` / `build/gui.png`.
+
+There is also a ptrace-based host harness for userland binaries,
+`user/tests/smoke.sh` (needs `build/initrd.img`), which checks each program's
+exit code and output against an emulated syscall ABI.
+
+## Performance
+
+Measured, not estimated. Sample numbers from this machine (AMD Ryzen 9 8945HS,
+QEMU 11.1.2, `-M q35`, 1 vCPU (`-smp 1`), KVM). Re-run `make run` → `bench`
+to reproduce; performance is unchanged by a larger `-smp` because only the
+BSP schedules.
+
+| Kernel benchmark | KVM (median of 17 runs) | TCG (`-cpu max`) |
+|------------------|------------------------|------------------|
+| `kmalloc`/`kfree` round trip | ~10 ns/op (4.2M cycles / 100k ops) | ~79 ns/op |
+| 4 MiB fill (`rep stosb`) | 3.6 – 48.7 GiB/s, ~21 GiB/s median | ~0.9 GiB/s |
+| 4 MiB copy (`rep movsb`) | 4.2 – 36.6 GiB/s, ~11.5 GiB/s median | ~0.6 GiB/s |
+| Context switch (yield loop, 2 tasks) | ~12.8 M switches/s | ~4.0 M switches/s |
+| Kernel-side boot | ~50 ms | ~50 ms (mostly the fixed 50 ms TSC calibration) |
+
+Userland measurements (`run /bin/bench`, KVM): `getpid` round trip **~298
+cycles/call** (~13.3 M calls/s), `brk` granted 8 MiB in one call, and an 8 MiB
+write+read pass at **~923k cycles/MiB**.
+
+Native-vs-Linux ABIs are measured separately with matched `rdtsc` loops:
+`tests/perf/run_bench.py`, results in `tests/perf/results/`, analysis in
+[docs/ABI_PERFORMANCE.md](docs/ABI_PERFORMANCE.md). On TCG the Linux path was
+optimized by removing per-call heap allocation: open/close **−45%**, 1-byte
+write **−38%**, 64-byte write **−23%**, read **−27%**, `clock_gettime`
+**−37%**, with native controls flat. These are TCG guest cycles, not hardware
+latency; the doc states that explicitly. The same work fixed the native
+`SYS_OPEN`/`SYS_UNAME` argument-register bug that made `open(2)` return
+`EINVAL`.
+
+The memory numbers swing by an order of magnitude because the benchmark uses
+freshly mapped pages: the first pass faults in and zeroes them, later passes
+run from cache. Treat the range as honest and the median as the fair summary.
+Methodology, cycle accounting and what each number includes:
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+
+## Limitations
+
+These are real and verified against the code; do not assume otherwise.
+
+* **Single core.** Only the BSP runs. Other CPUs are counted from the ACPI
+  MADT and printed by `cpuinfo` (for example `cpus: 8 (ACPI MADT), scheduler
+  online: 1 BSP` under QEMU `-smp 8`), but no INIT/SIPI sequence starts them.
+  There are no per-CPU structures and the scheduler is not SMP-safe.
+* **Persistence is one 384 MiB FerrumFS partition.** The Rust ATA PIO driver
+  reads the type-0x99 MBR partition and mounts it at `/disk`. Direct +
+  indirect + double-indirect blocks allow a single file up to 256 MiB; there
+  are 4096 inodes and the VFS holds 1024 nodes. FerrumFS is not POSIX: no
+  permissions/ownership/symlinks/hard links, and no journal or crash
+  consistency. The initrd remains read-only; `/tmp` is still in memory.
+  The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
+  checksummed COW metadata, extents, inline files, snapshots/reflink,
+  permissions and TRIM. It is a design, not implemented or shipped.
+* **Networking is IPv4-only and static.** The e1000 driver is polled (no PCI
+  IRQ) and uses QEMU user-net's fixed 10.0.2.15/24, gateway 10.0.2.2, DNS
+  10.0.2.3. There is no DHCP, IPv6, NAT traversal, or TCP congestion control;
+  TCP accepts in-order segments only and retransmits one outstanding segment.
+  DNS is A-record only. Without an e1000 the boot log and shell commands say
+  networking is disabled instead of failing.
+* **No USB.** Input is PS/2 only (8042 controller). A laptop whose touchpad is
+  I²C/HID-over-I²C will have no pointing device; an external USB mouse or
+  keyboard will not work either.
+* **8 GiB physical cap.** The identity map and PMM bitmap cover 0–8 GiB.
+  Memory above that is ignored, and the bitmap (256 KiB of `.bss`) is sized for
+  the cap regardless of installed RAM. Physical 4–16 MiB is reserved so Linux
+  low images can own that virtual range.
+* **64 MiB user address window.** Each process gets `USER_BASE=1 TiB` plus
+  64 MiB: image at +4 MiB, `brk` up to just under +16 MiB, `mmap` from +32 MiB
+  to +56 MiB, and a 64 KiB stack ending at +16 MiB. A program cannot ask for
+  more.
+* **Native userland has no dynamic linker.** Only static `ET_EXEC` ELF64 is
+  loaded for `/bin/*`; there is no `PT_INTERP`, no shared objects, no
+  relocation processing beyond what the linker baked in. `user/validate.sh`
+  enforces this for the shipped programs.
+* **Linux ABI supports dynamic ET_EXEC, PIE and high mmap, but not Firefox.**
+  The in-tree loader maps `ld-linux-x86-64.so.2` and libc, and runs non-PIE
+  and PIE glibc programs. `mmap` has a 256 MiB high arena above 4 GiB, with
+  eager page backing and no demand paging. Glibc pthreads (clone/futex/TLS)
+  work, but signals are stubs and there is no epoll, execve/fork, or
+  `MAP_SHARED`; libxul's 181.6 MiB PT_LOAD span still needs the remaining ABI
+  and storage work.
+* **Firefox/Zen do not run.** The static and dynamic glibc proofs are real,
+  but the measured Firefox bundle is 331 MiB with 90 shared libraries, a
+  PIE `libxul.so`, demand-paged high mmap, threads/futex, GTK and
+  an X11/Wayland display server; headless startup issues 100 distinct Linux
+  syscalls. None of that stack exists. See
+  [docs/LINUX_ABI.md](docs/LINUX_ABI.md) and
+  [compat/docs/FIREFOX_FEASIBILITY.md](compat/docs/FIREFOX_FEASIBILITY.md).
+* **Static image address.** User programs are linked at `USER_BASE + 4 MiB`
+  and must have their first `PT_LOAD` there.
+* **No KPTI.** Kernel and user share the page tables (user pages are
+  `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
+  SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
+  walks with range and permission checks.
+* **No ASLR, no swap, no demand paging.** Every mapping is eager and anonymous.
+* **Secure Boot must be off.** The images are unsigned.
+* **The desktop has no window resize, maximise or clipboard.** Windows are
+  moved, focused and closed; the layout is fixed at startup per application.
+  `Ctrl+Q` exits the desktop. Text is ASCII only (the 8x16 font has no
+  non-Latin glyphs).
+* **BIOS path falls back to VGA text** if VBE mode setting fails; screenshots
+  still work but colours and font come from the VGA text mode.
+* **No real hardware testing claims beyond the BIOS/UEFI boot paths.** See
+  [docs/HARDWARE.md](docs/HARDWARE.md) for what has and has not been tried.
+
+## License and third-party notices
+
+Project text, build tooling and the UEFI loader are MIT-licensed; see
+[LICENSE](LICENSE).
+
+**The kernel and the desktop link a GPL-2.0-or-later console font.**
+`kernel/src/font.rs` is generated by `tools/font2rs.py` from
+`default8x16.psfu`, the default 8x16 VGA console font shipped with `kbd`,
+which is distributed under **GPL-2.0-or-later**. Because that data is compiled
+into the kernel binary — and the desktop embeds the same file — **the combined
+kernel binary and `/bin/desktop` are distributed under GPL-2.0-or-later**, not
+MIT. The MIT grant covers the original FerrumOS source; it cannot relicense
+the font data. If you need permissively licensed binaries, replace the font
+source and regenerate `kernel/src/font.rs`.
+
+The UEFI loader (`boot/uefi/`) contains no third-party code: the protocol
+definitions in `efi.h` were written for this project from the UEFI
+specification. No EDK2, no gnu-efi, no libc.
+
+Docs index:
+
+| Document | Contents |
+|----------|----------|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | boot flow, memory, scheduler, syscalls, VFS, invariants |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | how the numbers were taken, what they mean |
+| [docs/BUILDING.md](docs/BUILDING.md) | prerequisites, exact commands, troubleshooting |
+| [docs/HARDWARE.md](docs/HARDWARE.md) | USB install, firmware setup, laptop caveats |
+| [docs/BOOT_ABI.md](docs/BOOT_ABI.md) | BootInfo and loader contract |
+| [docs/SYSCALL_ABI.md](docs/SYSCALL_ABI.md) | native system call numbers and structures |
+| [docs/LINUX_ABI.md](docs/LINUX_ABI.md) | native Linux ELF support, evidence and Firefox/Zen blockers |
+| [docs/INITRD_FORMAT.md](docs/INITRD_FORMAT.md) | initrd archive layout |
+| [tests/README.md](tests/README.md) | harness behaviour and options |
+| [boot/uefi/README.md](boot/uefi/README.md) | UEFI loader internals and quirks |

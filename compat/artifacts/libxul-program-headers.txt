@@ -1,0 +1,32 @@
+
+Elf file type is DYN (Shared object file)
+Entry point 0x0
+There are 11 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  PHDR           0x000040 0x0000000000000040 0x0000000000000040 0x000268 0x000268 R   0x8
+  LOAD           0x000000 0x0000000000000000 0x0000000000000000 0x33a7c1c 0x33a7c1c R   0x1000
+  LOAD           0x33a7c1c 0x00000000033a8c1c 0x00000000033a8c1c 0x7aec294 0x7aec294 R E 0x1000
+  LOAD           0xae93ec0 0x000000000ae95ec0 0x000000000ae95ec0 0x56def8 0x56e140 RW  0x1000
+  LOAD           0xb401db8 0x000000000b404db8 0x000000000b404db8 0x0eb3a0 0x1908c8 RW  0x1000
+  TLS            0xae93ec0 0x000000000ae95ec0 0x000000000ae95ec0 0x0010c8 0x001678 R   0x20
+  DYNAMIC        0xb3faa90 0x000000000b3fca90 0x000000000b3fca90 0x0004f0 0x0004f0 RW  0x8
+  GNU_RELRO      0xae93ec0 0x000000000ae95ec0 0x000000000ae95ec0 0x56def8 0x56e140 R   0x1
+  GNU_EH_FRAME   0x23dcbe4 0x00000000023dcbe4 0x00000000023dcbe4 0x2278ec 0x2278ec R   0x4
+  GNU_STACK      0x000000 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0
+  NOTE           0x0002a8 0x00000000000002a8 0x00000000000002a8 0x000074 0x000074 R   0x4
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     
+   01     .note.moz.toolkit-build-id .note.moz.annotation .note.gnu.build-id .dynsym .gnu.version .gnu.version_d .gnu.version_r .gnu.hash .dynstr .rela.dyn .relr.dyn .rela.plt .rodata .gcc_except_table .eh_frame_hdr .eh_frame 
+   02     .init .fini .text malloc_hook .plt 
+   03     .tdata .fini_array .init_array .data.rel.ro .dynamic .got .got.plt .relro_padding 
+   04     .tm_clone_table .data pb_defaults .bss 
+   05     .tdata .tbss 
+   06     .dynamic 
+   07     .tdata .fini_array .init_array .data.rel.ro .dynamic .got .got.plt .relro_padding 
+   08     .eh_frame_hdr 
+   09     
+   10     .note.moz.toolkit-build-id .note.moz.annotation .note.gnu.build-id 

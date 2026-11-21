@@ -1,0 +1,1029 @@
+// FerrumOS userland runtime and syscall wrappers.
+//
+// This file is included verbatim (`include!("../userlib.rs");`) by every
+// program, so it must not contain crate-level inner attributes.  Each program
+// supplies `#![no_std] #![no_main]` and its own `user_main`.
+//
+// ABI: docs/SYSCALL_ABI.md (int 0x80, nr in rax, args rdi/rsi/rdx/r10/r8/r9,
+// result rax, negative errno).  The kernel preserves every register except
+// rax, so the wrappers below only ever model rax as written.
+
+use core::arch::{asm, naked_asm};
+use core::fmt;
+
+// ---------------------------------------------------------------------------
+// syscall numbers
+// ---------------------------------------------------------------------------
+
+pub const SYS_EXIT: usize = 0;
+pub const SYS_WRITE: usize = 1;
+pub const SYS_READ: usize = 2;
+pub const SYS_GETPID: usize = 3;
+pub const SYS_YIELD: usize = 4;
+pub const SYS_SLEEP: usize = 5;
+pub const SYS_UPTIME: usize = 6;
+pub const SYS_BRK: usize = 7;
+pub const SYS_OPEN: usize = 8;
+pub const SYS_CLOSE: usize = 9;
+pub const SYS_TICKS: usize = 10;
+pub const SYS_GETPPID: usize = 11;
+pub const SYS_UNAME: usize = 12;
+
+// errno values (negative returns)
+pub const EINVAL: isize = -1;
+pub const ENOMEM: isize = -2;
+pub const ENOENT: isize = -3;
+pub const EBADF: isize = -4;
+pub const EFAULT: isize = -5;
+pub const EAGAIN: isize = -6;
+pub const EINTR: isize = -7;
+pub const ENOSYS: isize = -8;
+pub const EEXIST: isize = -9;
+
+pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
+
+pub const O_RDONLY: usize = 0;
+
+// ---------------------------------------------------------------------------
+// raw syscalls
+// ---------------------------------------------------------------------------
+//
+// Every wrapper is `unsafe` and clobbers only rax.  `options(nostack)` is
+// valid because int 0x80 traps without touching the user stack (the kernel
+// switches to its own stack); it also keeps the compiler's red zone intact.
+
+#[inline(always)]
+pub unsafe fn syscall0(nr: usize) -> isize {
+    let ret: usize;
+    asm!("int 0x80", inlateout("rax") nr => ret, options(nostack));
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall1(nr: usize, a1: usize) -> isize {
+    let ret: usize;
+    asm!("int 0x80", inlateout("rax") nr => ret, in("rdi") a1, options(nostack));
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        options(nostack)
+    );
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        options(nostack)
+    );
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        options(nostack)
+    );
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall5(
+    nr: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        options(nostack)
+    );
+    ret as isize
+}
+
+// ---------------------------------------------------------------------------
+// typed wrappers
+// ---------------------------------------------------------------------------
+
+pub fn write(fd: usize, buf: &[u8]) -> isize {
+    unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) }
+}
+
+/// Write the whole buffer, retrying on EINTR and short writes.
+/// Returns the number of bytes accepted by the kernel.
+pub fn write_all(fd: usize, mut buf: &[u8]) -> usize {
+    let mut total = 0usize;
+    while !buf.is_empty() {
+        let n = write(fd, buf);
+        if n == EINTR {
+            continue;
+        }
+        if n <= 0 {
+            break;
+        }
+        let n = n as usize;
+        total += n;
+        if n >= buf.len() {
+            break;
+        }
+        buf = &buf[n..];
+    }
+    total
+}
+
+pub fn read(fd: usize, buf: &mut [u8]) -> isize {
+    unsafe { syscall3(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len()) }
+}
+
+pub fn exit(code: usize) -> ! {
+    unsafe {
+        syscall1(SYS_EXIT, code);
+    }
+    // The kernel never returns from exit; park forever if it somehow does.
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn getpid() -> isize {
+    unsafe { syscall0(SYS_GETPID) }
+}
+
+pub fn getppid() -> isize {
+    unsafe { syscall0(SYS_GETPPID) }
+}
+
+/// Cooperative yield.  Named `sched_yield` because `yield` is a Rust keyword;
+/// `r#yield` is provided as an alias matching the syscall name.
+pub fn sched_yield() -> isize {
+    unsafe { syscall0(SYS_YIELD) }
+}
+
+/// Alias so call sites can spell the syscall exactly as documented.
+#[allow(non_snake_case)]
+pub fn r#yield() -> isize {
+    sched_yield()
+}
+
+pub fn sleep(ms: u64) -> isize {
+    unsafe { syscall1(SYS_SLEEP, ms as usize) }
+}
+
+pub fn uptime() -> u64 {
+    let v = unsafe { syscall0(SYS_UPTIME) };
+    if v < 0 {
+        0
+    } else {
+        v as u64
+    }
+}
+
+pub fn ticks() -> u64 {
+    let v = unsafe { syscall0(SYS_TICKS) };
+    v as u64
+}
+
+/// brk(0) queries, brk(new) requests.  Returns the kernel's answer (negative
+/// errno on failure).
+pub fn brk(new_break: usize) -> isize {
+    unsafe { syscall1(SYS_BRK, new_break) }
+}
+
+pub fn open(path: &[u8], flags: usize) -> isize {
+    unsafe { syscall3(SYS_OPEN, path.as_ptr() as usize, path.len(), flags) }
+}
+
+pub fn close(fd: usize) -> isize {
+    unsafe { syscall1(SYS_CLOSE, fd) }
+}
+
+pub fn uname(buf: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_UNAME, buf.as_mut_ptr() as usize, buf.len()) }
+}
+
+/// Read an argv entry as a byte slice.  Defensive: never trusts argc/argv,
+/// scans at most 4096 bytes for the terminator.
+pub unsafe fn argv_get(argc: usize, argv: *const *const u8, i: usize) -> Option<&'static [u8]> {
+    if argv.is_null() || i >= argc {
+        return None;
+    }
+    let p = core::ptr::read_volatile(argv.add(i));
+    if p.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 4096 {
+        if core::ptr::read_volatile(p.add(len)) == 0 {
+            break;
+        }
+        len += 1;
+    }
+    Some(core::slice::from_raw_parts(p, len))
+}
+
+// ---------------------------------------------------------------------------
+// freestanding memory primitives
+// ---------------------------------------------------------------------------
+//
+// core/compiler_builtins may emit calls to these.  They are implemented with
+// string instructions so LLVM cannot turn them into recursive libcalls.
+
+#[no_mangle]
+pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    asm!(
+        "rep movsb",
+        inout("rcx") n => _,
+        inout("rdi") dst => _,
+        inout("rsi") src => _,
+        options(nostack, preserves_flags)
+    );
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
+    if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize).wrapping_add(n) {
+        return memcpy(dst, src, n);
+    }
+    let mut i = n;
+    while i > 0 {
+        i -= 1;
+        core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+    }
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
+    asm!(
+        "rep stosb",
+        inout("rcx") n => _,
+        inout("rdi") dst => _,
+        in("al") c as u8,
+        options(nostack, preserves_flags)
+    );
+    dst
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    let mut i = 0usize;
+    while i < n {
+        let x = core::ptr::read_volatile(a.add(i));
+        let y = core::ptr::read_volatile(b.add(i));
+        if x != y {
+            return x as i32 - y as i32;
+        }
+        i += 1;
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
+    memcmp(a, b, n)
+}
+
+// The precompiled `core` in the host sysroot is built with unwinding support,
+// so fmt/panic paths reference the personality routine even when the final
+// crate is panic=abort.  Both are unreachable here but must resolve.
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
+
+#[no_mangle]
+pub extern "C" fn _Unwind_Resume() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// output: print!/println! over fd 1, no allocation
+// ---------------------------------------------------------------------------
+
+pub struct FdWriter {
+    pub fd: usize,
+}
+
+impl fmt::Write for FdWriter {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        write_all(self.fd, s.as_bytes());
+        Ok(())
+    }
+}
+
+pub fn _print(args: fmt::Arguments<'_>) {
+    let mut w = FdWriter { fd: 1 };
+    let _ = fmt::Write::write_fmt(&mut w, args);
+}
+
+pub fn _eprint(args: fmt::Arguments<'_>) {
+    let mut w = FdWriter { fd: 2 };
+    let _ = fmt::Write::write_fmt(&mut w, args);
+}
+
+#[macro_export]
+macro_rules! print {
+    ($($arg:tt)*) => {{
+        $crate::_print(::core::format_args!($($arg)*));
+    }};
+}
+
+#[macro_export]
+macro_rules! println {
+    () => {{
+        $crate::_print(::core::format_args!("\n"));
+    }};
+    ($($arg:tt)*) => {{
+        $crate::_print(::core::format_args!("{}\n", ::core::format_args!($($arg)*)));
+    }};
+}
+
+#[macro_export]
+macro_rules! eprint {
+    ($($arg:tt)*) => {{
+        $crate::_eprint(::core::format_args!($($arg)*));
+    }};
+}
+
+#[macro_export]
+macro_rules! eprintln {
+    () => {{
+        $crate::_eprint(::core::format_args!("\n"));
+    }};
+    ($($arg:tt)*) => {{
+        $crate::_eprint(::core::format_args!("{}\n", ::core::format_args!($($arg)*)));
+    }};
+}
+
+/// Decimal wrapper: `{:?}` is not used; `{}` prints the signed value.
+pub struct Dec(pub i64);
+
+impl fmt::Display for Dec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 24];
+        let mut i = buf.len();
+        let neg = self.0 < 0;
+        let mut v = if neg {
+            (self.0 as i128).unsigned_abs() as u128
+        } else {
+            self.0 as u128
+        };
+        if v == 0 {
+            i -= 1;
+            buf[i] = b'0';
+        }
+        while v != 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        if neg {
+            i -= 1;
+            buf[i] = b'-';
+        }
+        f.write_str(unsafe { core::str::from_utf8_unchecked(&buf[i..]) })
+    }
+}
+
+/// Lowercase hexadecimal wrapper: `Hex(0x1234_abcd)` prints `0x1234abcd`.
+pub struct Hex(pub u64);
+
+impl fmt::Display for Hex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 18];
+        let mut i = buf.len();
+        let mut v = self.0;
+        loop {
+            i -= 1;
+            let d = (v & 0xf) as u8;
+            buf[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+            v >>= 4;
+            if v == 0 {
+                break;
+            }
+        }
+        i -= 2;
+        buf[i] = b'0';
+        buf[i + 1] = b'x';
+        f.write_str(unsafe { core::str::from_utf8_unchecked(&buf[i..]) })
+    }
+}
+
+/// Fixed-width zero-padded hexadecimal (16 digits), handy for dumps.
+pub struct Hex16(pub u64);
+
+impl fmt::Display for Hex16 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 16];
+        let mut v = self.0;
+        let mut i = 16;
+        while i > 0 {
+            i -= 1;
+            let d = (v & 0xf) as u8;
+            buf[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+            v >>= 4;
+        }
+        f.write_str(unsafe { core::str::from_utf8_unchecked(&buf[..]) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process entry
+// ---------------------------------------------------------------------------
+
+mod entry {
+    extern "C" {
+        // Provided by each program in the crate root.
+        pub fn user_main(argc: usize, argv: *const *const u8) -> i32;
+    }
+}
+
+/// Naked entry point.  The kernel enters with RDI=argc, RSI=argv, RSP -> argc.
+/// We pass the untouched stack pointer in RDX so the runtime can validate the
+/// documented layout, then align the stack for the SysV call.
+#[unsafe(naked)]
+#[no_mangle]
+#[link_section = ".text.start"]
+pub extern "C" fn _start() -> ! {
+    naked_asm!(
+        "mov rdx, rsp",
+        "xor ebp, ebp",
+        "and rsp, -16",
+        "call {enter}",
+        "ud2",
+        enter = sym user_enter,
+    )
+}
+
+extern "C" fn user_enter(reg_argc: usize, reg_argv: *const *const u8, sp: *const usize) -> ! {
+    let mut argc = reg_argc;
+    let mut argv = reg_argv;
+
+    // Validate the stack layout described in docs/SYSCALL_ABI.md:
+    //   [argc][argv0..argvN-1][NULL][envp NULL]
+    // The stack copy is authoritative.  Registers are used unless they are
+    // implausible, and argc is clamped at the first NULL slot so a bogus
+    // count can never walk off the mapped stack.
+    if !sp.is_null() {
+        let stack_argc = unsafe { core::ptr::read_volatile(sp) };
+        if stack_argc <= 4096 {
+            argc = stack_argc;
+            argv = unsafe { sp.add(1) as *const *const u8 };
+        }
+    }
+    if argv.is_null() {
+        argc = 0;
+    }
+    if argc > 4096 {
+        argc = 4096;
+    }
+    if argc > 0 && !argv.is_null() {
+        let mut n = 0usize;
+        while n < argc {
+            if unsafe { core::ptr::read_volatile(argv.add(n)) }.is_null() {
+                break;
+            }
+            n += 1;
+        }
+        argc = n;
+    }
+
+    let code = unsafe { entry::user_main(argc, argv) };
+    exit(code as usize)
+}
+
+// ---------------------------------------------------------------------------
+// panic
+// ---------------------------------------------------------------------------
+
+#[panic_handler]
+fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
+    const MSG: &[u8] = b"panic\n";
+    unsafe {
+        syscall3(SYS_WRITE, 2, MSG.as_ptr() as usize, MSG.len());
+        syscall1(SYS_EXIT, 101);
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Extended kernel API (v0.2)
+// ---------------------------------------------------------------------------
+
+pub const SYS_KILL: usize = 13;
+pub const SYS_WAIT: usize = 14;
+pub const SYS_SPAWN: usize = 15;
+pub const SYS_READDIR: usize = 16;
+pub const SYS_STAT: usize = 17;
+pub const SYS_TIME: usize = 18;
+pub const SYS_INFO: usize = 19;
+pub const SYS_FB_INFO: usize = 20;
+pub const SYS_FB_MAP: usize = 21;
+pub const SYS_INPUT: usize = 22;
+pub const SYS_MMAP: usize = 23;
+pub const SYS_MUNMAP: usize = 24;
+pub const SYS_PIPE: usize = 25;
+pub const SYS_RANDOM: usize = 26;
+pub const SYS_GUI: usize = 27;
+pub const SYS_PS: usize = 28;
+pub const SYS_MKDIR: usize = 29;
+pub const SYS_UNLINK: usize = 30;
+pub const SYS_WRITE_FILE: usize = 31;
+pub const SYS_SHUTDOWN: usize = 32;
+pub const SYS_SOCKET: usize = 33;
+pub const SYS_CONNECT: usize = 34;
+pub const SYS_SEND: usize = 35;
+pub const SYS_RECV: usize = 36;
+pub const SYS_RESOLVE: usize = 37;
+pub const SYS_NETINFO: usize = 38;
+
+// Socket domains/types (the kernel only implements AF_INET + TCP/UDP).
+pub const AF_INET: u16 = 2;
+pub const SOCK_STREAM: usize = 1;
+pub const SOCK_DGRAM: usize = 2;
+
+pub const USER_FB_BASE: usize = 0x0000_0200_0000_0000;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FbInfo {
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    pub red_mask: u32,
+    pub green_mask: u32,
+    pub blue_mask: u32,
+    pub present: u32,
+    pub _pad: u64,
+}
+
+impl FbInfo {
+    pub const fn zeroed() -> Self {
+        FbInfo {
+            addr: 0,
+            width: 0,
+            height: 0,
+            pitch: 0,
+            bpp: 0,
+            red_mask: 0,
+            green_mask: 0,
+            blue_mask: 0,
+            present: 0,
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SysInfo {
+    pub uptime_ms: u64,
+    pub total_mem: u64,
+    pub free_mem: u64,
+    pub used_mem: u64,
+    pub tsc_hz: u64,
+    pub cpu_count: u32,
+    pub tasks: u32,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub gui: u32,
+    pub _pad: u32,
+}
+
+impl SysInfo {
+    pub const fn zeroed() -> Self {
+        SysInfo {
+            uptime_ms: 0,
+            total_mem: 0,
+            free_mem: 0,
+            used_mem: 0,
+            tsc_hz: 0,
+            cpu_count: 0,
+            tasks: 0,
+            fb_width: 0,
+            fb_height: 0,
+            fb_pitch: 0,
+            fb_bpp: 0,
+            gui: 0,
+            _pad: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dirent {
+    pub name: [u8; 64],
+    pub kind: u8,
+    pub _pad: [u8; 3],
+    pub size: u32,
+    pub _pad2: u32,
+}
+
+impl Dirent {
+    pub const fn zeroed() -> Self {
+        Dirent {
+            name: [0; 64],
+            kind: 0,
+            _pad: [0; 3],
+            size: 0,
+            _pad2: 0,
+        }
+    }
+    pub fn name_bytes(&self) -> &[u8] {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(64);
+        &self.name[..n]
+    }
+    pub fn is_dir(&self) -> bool {
+        self.kind == 1
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FsStat {
+    pub size: u64,
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PsEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub cpu_ticks: u64,
+    pub state: u8,
+    pub user: u8,
+    pub prio: u8,
+    pub _pad: u8,
+    pub name: [u8; 32],
+    pub _pad2: [u8; 8],
+}
+
+impl PsEntry {
+    pub const fn zeroed() -> Self {
+        PsEntry {
+            pid: 0,
+            ppid: 0,
+            cpu_ticks: 0,
+            state: 0,
+            user: 0,
+            prio: 0,
+            _pad: 0,
+            name: [0; 32],
+            _pad2: [0; 8],
+        }
+    }
+    pub fn name_bytes(&self) -> &[u8] {
+        let n = self.name.iter().position(|&b| b == 0).unwrap_or(32);
+        &self.name[..n]
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputEvent {
+    pub kind: u8,
+    pub code: u8,
+    pub scancode: u8,
+    pub pressed: u8,
+    pub buttons: u8,
+    pub _pad: u8,
+    pub dx: i16,
+    pub dy: i16,
+}
+
+pub const EV_KEY: u8 = 1;
+pub const EV_MOUSE: u8 = 2;
+pub const EV_MOUSE_ABS: u8 = 3;
+pub const KEY_UP: u8 = 0x80;
+pub const KEY_DOWN: u8 = 0x81;
+pub const KEY_LEFT: u8 = 0x82;
+pub const KEY_RIGHT: u8 = 0x83;
+
+pub fn kill(pid: u32, code: i32) -> isize {
+    unsafe { syscall2(SYS_KILL, pid as usize, code as usize) }
+}
+
+pub fn wait(pid: u32) -> isize {
+    unsafe { syscall1(SYS_WAIT, pid as usize) }
+}
+
+pub fn spawn(path: &[u8], stdout_fd: isize) -> isize {
+    unsafe {
+        syscall3(
+            SYS_SPAWN,
+            path.as_ptr() as usize,
+            path.len(),
+            stdout_fd as usize,
+        )
+    }
+}
+
+pub fn readdir(path: &[u8], out: &mut [Dirent]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_READDIR,
+            path.as_ptr() as usize,
+            path.len(),
+            out.as_mut_ptr() as usize,
+            out.len(),
+        )
+    }
+}
+
+pub fn stat(path: &[u8]) -> isize {
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    let r = unsafe {
+        syscall3(
+            SYS_STAT,
+            path.as_ptr() as usize,
+            path.len(),
+            &mut st as *mut FsStat as usize,
+        )
+    };
+    if r >= 0 {
+        st.size as isize
+    } else {
+        r
+    }
+}
+
+pub fn stat_ex(path: &[u8], out: &mut FsStat) -> isize {
+    unsafe {
+        syscall3(
+            SYS_STAT,
+            path.as_ptr() as usize,
+            path.len(),
+            out as *mut FsStat as usize,
+        )
+    }
+}
+
+pub fn time(buf: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_TIME, buf.as_mut_ptr() as usize, buf.len()) }
+}
+
+pub fn info(out: &mut SysInfo) -> isize {
+    unsafe { syscall2(SYS_INFO, out as *mut SysInfo as usize, core::mem::size_of::<SysInfo>()) }
+}
+
+pub fn fb_info(out: &mut FbInfo) -> isize {
+    unsafe { syscall2(SYS_FB_INFO, out as *mut FbInfo as usize, core::mem::size_of::<FbInfo>()) }
+}
+
+pub fn fb_map() -> isize {
+    unsafe { syscall0(SYS_FB_MAP) }
+}
+
+pub fn input(events: &mut [InputEvent], timeout_ms: u64) -> isize {
+    unsafe {
+        syscall3(
+            SYS_INPUT,
+            events.as_mut_ptr() as usize,
+            events.len(),
+            timeout_ms as usize,
+        )
+    }
+}
+
+pub fn mmap(len: usize, prot: u32) -> isize {
+    unsafe { syscall2(SYS_MMAP, len, prot as usize) }
+}
+
+pub fn munmap(addr: usize, len: usize) -> isize {
+    unsafe { syscall2(SYS_MUNMAP, addr, len) }
+}
+
+pub fn pipe(fds: &mut [i32; 2]) -> isize {
+    unsafe { syscall1(SYS_PIPE, fds.as_mut_ptr() as usize) }
+}
+
+pub fn random(buf: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_RANDOM, buf.as_mut_ptr() as usize, buf.len()) }
+}
+
+pub fn gui(enable: bool) -> isize {
+    unsafe { syscall1(SYS_GUI, enable as usize) }
+}
+
+pub fn ps(out: &mut [PsEntry]) -> isize {
+    unsafe { syscall2(SYS_PS, out.as_mut_ptr() as usize, out.len()) }
+}
+
+pub fn mkdir(path: &[u8]) -> isize {
+    unsafe { syscall2(SYS_MKDIR, path.as_ptr() as usize, path.len()) }
+}
+
+pub fn unlink(path: &[u8]) -> isize {
+    unsafe { syscall2(SYS_UNLINK, path.as_ptr() as usize, path.len()) }
+}
+
+pub fn write_file(path: &[u8], data: &[u8]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_WRITE_FILE,
+            path.as_ptr() as usize,
+            path.len(),
+            data.as_ptr() as usize,
+            data.len(),
+        )
+    }
+}
+
+pub fn shutdown(mode: usize) -> ! {
+    unsafe { syscall1(SYS_SHUTDOWN, mode) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Networking (ABI v0.3, syscalls 33..38)
+// ---------------------------------------------------------------------------
+//
+// sockaddr_in layout (16 bytes, exactly what `int 0x80` expects):
+//   u16 sin_family = 2        (native little endian in memory: 02 00)
+//   u16 sin_port              (network byte order in memory)
+//   u32 sin_addr              (network byte order in memory: 10.0.2.2 is
+//                              0A 00 02 02, so build it with `SockAddrIn::new`)
+//   u8  sin_zero[8] = 0
+//
+// NetInfo is the same 64-byte repr(C) structure as the kernel. The `ip`,
+// `mask`, `gw` and `dns` fields hold the network-order value (10.0.2.15 is
+// 0x0a00020f); use `to_be_bytes()` / the `*_octets` helpers to print them.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrIn {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: u32,
+    pub sin_zero: [u8; 8],
+}
+
+impl SockAddrIn {
+    pub fn new(ip: [u8; 4], port: u16) -> Self {
+        SockAddrIn {
+            sin_family: AF_INET,
+            sin_port: port.to_be(),
+            // Keep the four address bytes in network order in memory.
+            sin_addr: u32::from_ne_bytes(ip),
+            sin_zero: [0; 8],
+        }
+    }
+
+    pub fn octets(&self) -> [u8; 4] {
+        self.sin_addr.to_ne_bytes()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SockAddrIn>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetInfo {
+    pub mac: [u8; 6],
+    pub link: u8,
+    pub pad: u16,
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+impl NetInfo {
+    pub const fn zeroed() -> Self {
+        NetInfo {
+            mac: [0; 6],
+            link: 0,
+            pad: 0,
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+        }
+    }
+
+    pub fn ip_octets(&self) -> [u8; 4] {
+        self.ip.to_be_bytes()
+    }
+    pub fn mask_octets(&self) -> [u8; 4] {
+        self.mask.to_be_bytes()
+    }
+    pub fn gw_octets(&self) -> [u8; 4] {
+        self.gw.to_be_bytes()
+    }
+    pub fn dns_octets(&self) -> [u8; 4] {
+        self.dns.to_be_bytes()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<NetInfo>() == 64);
+
+/// socket(domain, type, proto): domain must be AF_INET, type SOCK_STREAM
+/// (TCP) or SOCK_DGRAM (UDP), proto 0/6/17. Returns fd >= 3 or -errno.
+pub fn socket(domain: u16, ty: usize, proto: usize) -> isize {
+    unsafe { syscall3(SYS_SOCKET, domain as usize, ty, proto) }
+}
+
+pub fn connect(fd: usize, addr: &SockAddrIn) -> isize {
+    unsafe {
+        syscall3(
+            SYS_CONNECT,
+            fd,
+            addr as *const SockAddrIn as usize,
+            core::mem::size_of::<SockAddrIn>(),
+        )
+    }
+}
+
+pub fn send(fd: usize, buf: &[u8], flags: usize) -> isize {
+    unsafe { syscall4(SYS_SEND, fd, buf.as_ptr() as usize, buf.len(), flags) }
+}
+
+/// Blocking receive. Returns >0 bytes, 0 at EOF, or a negative errno
+/// (EAGAIN after the kernel's 60 s safety timeout).
+pub fn recv(fd: usize, buf: &mut [u8], flags: usize) -> isize {
+    unsafe { syscall4(SYS_RECV, fd, buf.as_mut_ptr() as usize, buf.len(), flags) }
+}
+
+/// Raw DNS A lookup: the four address bytes are written (network order) to
+/// `out`; the syscall returns 0 or -errno.
+pub fn resolve(host: &[u8], out: &mut u32) -> isize {
+    unsafe {
+        syscall3(
+            SYS_RESOLVE,
+            host.as_ptr() as usize,
+            host.len(),
+            out as *mut u32 as usize,
+        )
+    }
+}
+
+/// Convenience form of `resolve` returning address octets, e.g.
+/// `Ok([93, 184, 216, 34])`.
+pub fn resolve_ipv4(host: &[u8]) -> Result<[u8; 4], isize> {
+    let mut raw = 0u32;
+    let r = resolve(host, &mut raw);
+    if r < 0 {
+        Err(r)
+    } else {
+        // `raw` aliases the four network-order bytes in memory.
+        Ok(raw.to_ne_bytes())
+    }
+}
+
+pub fn netinfo(out: &mut NetInfo) -> isize {
+    unsafe { syscall1(SYS_NETINFO, out as *mut NetInfo as usize) }
+}

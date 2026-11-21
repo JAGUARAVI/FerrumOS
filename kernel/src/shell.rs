@@ -1,0 +1,1052 @@
+//! FerrumOS kernel shell (runs as the "ksh" kernel task).
+
+use crate::console;
+use crate::input::{self, KEY_DOWN, KEY_UP};
+use crate::sched::{self, TaskInfo, TASK_ZOMBIE};
+use crate::vfs;
+
+const MAX_LINE: usize = 192;
+const HIST_MAX: usize = 8;
+
+static mut HIST: [[u8; MAX_LINE]; HIST_MAX] = [[0; MAX_LINE]; HIST_MAX];
+static mut HIST_LEN: [usize; HIST_MAX] = [0; HIST_MAX];
+static mut HIST_COUNT: usize = 0;
+static mut HIST_NEXT: usize = 0;
+static mut DMESG_BUF: [u8; 16 * 1024] = [0; 16 * 1024];
+
+const PROMPT: &str = "\x1b[1;36mferrum\x1b[0m:\x1b[1;34m/\x1b[0m# ";
+
+extern "C" fn _unused() {}
+
+pub extern "C" fn run() -> ! {
+    crate::kprintln!();
+    crate::kprintln!("\x1b[1;37mWelcome to the FerrumOS shell.\x1b[0m");
+    crate::kprintln!("Try \x1b[1;33mhelp\x1b[0m, \x1b[1;33mrun /bin/hello\x1b[0m, \x1b[1;33mbench\x1b[0m, or \x1b[1;33mselftest\x1b[0m.");
+    crate::kprintln!();
+
+    let mut line = [0u8; MAX_LINE];
+    loop {
+        sched::reap_zombies(sched::current_pid());
+        crate::kprint!("{}", PROMPT);
+        let n = read_line(&mut line);
+        if n == 0 {
+            continue;
+        }
+        let text = match core::str::from_utf8(&line[..n]) {
+            Ok(s) => s.trim(),
+            Err(_) => continue,
+        };
+        if text.is_empty() {
+            continue;
+        }
+        history_add(text);
+        execute(text);
+    }
+}
+
+fn read_line(buf: &mut [u8; MAX_LINE]) -> usize {
+    let mut len = 0usize;
+    let mut view: Option<usize> = None;
+    loop {
+        let ch = input::read_char();
+        match ch {
+            b'\n' | b'\r' => {
+                crate::kprintln!();
+                return len;
+            }
+            0x08 | 0x7f => {
+                if len > 0 {
+                    len -= 1;
+                    crate::kprint!("\x08 \x08");
+                }
+            }
+            0x03 => {
+                crate::kprintln!("^C");
+                return 0;
+            }
+            0x0c => {
+                console::clear();
+                crate::kprint!("{}", PROMPT);
+                if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+                    crate::kprint!("{}", s);
+                }
+            }
+            KEY_UP => {
+                unsafe {
+                    if HIST_COUNT > 0 {
+                        let next = match view {
+                            None => HIST_COUNT - 1,
+                            Some(v) if v > 0 => v - 1,
+                            Some(v) => v,
+                        };
+                        view = Some(next);
+                        let idx = (HIST_NEXT + HIST_MAX - HIST_COUNT + next) % HIST_MAX;
+                        let l = HIST_LEN[idx];
+                        buf[..l].copy_from_slice(&HIST[idx][..l]);
+                        len = l;
+                        redraw(buf, len);
+                    }
+                }
+            }
+            KEY_DOWN => unsafe {
+                if let Some(v) = view {
+                    if v + 1 < HIST_COUNT {
+                        let next = v + 1;
+                        view = Some(next);
+                        let idx = (HIST_NEXT + HIST_MAX - HIST_COUNT + next) % HIST_MAX;
+                        let l = HIST_LEN[idx];
+                        buf[..l].copy_from_slice(&HIST[idx][..l]);
+                        len = l;
+                        redraw(buf, len);
+                    } else {
+                        view = None;
+                        len = 0;
+                        redraw(buf, 0);
+                    }
+                }
+            },
+            b'\t' => {
+                while len < buf.len() && len % 8 != 0 {
+                    buf[len] = b' ';
+                    len += 1;
+                    crate::kprint!(" ");
+                }
+            }
+            0x20..=0x7e => {
+                if len < MAX_LINE - 1 {
+                    buf[len] = ch;
+                    len += 1;
+                    crate::kprint!("{}", ch as char);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn redraw(buf: &[u8], len: usize) {
+    crate::kprint!("\r\x1b[K{}", PROMPT);
+    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+        crate::kprint!("{}", s);
+    }
+}
+
+fn history_add(text: &str) {
+    unsafe {
+        let idx = HIST_NEXT;
+        let n = text.len().min(MAX_LINE - 1);
+        let bytes = text.as_bytes();
+        HIST[idx][..n].copy_from_slice(&bytes[..n]);
+        HIST_LEN[idx] = n;
+        HIST_NEXT = (HIST_NEXT + 1) % HIST_MAX;
+        if HIST_COUNT < HIST_MAX {
+            HIST_COUNT += 1;
+        }
+    }
+}
+
+fn split<'a>(text: &'a str, out: &mut [&'a str; 16]) -> usize {
+    let mut n = 0;
+    for part in text.split_ascii_whitespace() {
+        if n == out.len() {
+            break;
+        }
+        out[n] = part;
+        n += 1;
+    }
+    n
+}
+
+fn execute(text: &str) {
+    let mut args = [""; 16];
+    let n = split(text, &mut args);
+    if n == 0 {
+        return;
+    }
+    match args[0] {
+        "help" => {
+            crate::kprintln!("FerrumOS commands:");
+            crate::kprintln!("  help                 this text");
+            crate::kprintln!("  uname | about        system identity");
+            crate::kprintln!("  cpuinfo              CPU features and topology");
+            crate::kprintln!("  mem | free           physical and heap memory");
+            crate::kprintln!("  ps | top             processes / CPU usage");
+            crate::kprintln!("  ls [path]            list files");
+            crate::kprintln!("  cat <path>           show a file");
+            crate::kprintln!("  write <path> <text>  write a file");
+            crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
+            crate::kprintln!("  gui | desktop        start the graphical desktop");
+            crate::kprintln!("  run <path> [args]    run an ELF in ring 3 and wait");
+            crate::kprintln!("  spawn <path> [args]  run in the background");
+            crate::kprintln!("  kill <pid>           terminate a process");
+            crate::kprintln!("  bench                allocator/memory/scheduler benchmarks");
+            crate::kprintln!("  selftest             run the built-in test suite");
+            crate::kprintln!("  net                  MAC, link, IPv4, gateway, DNS and counters");
+            crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
+            crate::kprintln!("  usb                  xHCI controller, ports and HID devices");
+            crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
+            crate::kprintln!("  ping <ip>            send 3 ICMP echo requests");
+            crate::kprintln!("  resolve <host>       DNS A record lookup");
+            crate::kprintln!("  http <url>           HTTP GET and print the body");
+            crate::kprintln!("  dmesg | date         boot log / RTC time");
+            crate::kprintln!("  sleep <ms> | yield   wait / relinquish CPU");
+            crate::kprintln!("  linux [path]         run a static Linux ELF (low 0x400000 window)");
+            crate::kprintln!("  linux-dyn [path]     run a dynamic Linux ELF through the in-tree ld.so");
+            crate::kprintln!("  disk                 persistent filesystem status");
+            crate::kprintln!("  dls|dcat|dwrite|dmkdir|drm  manipulate /disk");
+            crate::kprintln!("  clear | history      terminal helpers");
+            crate::kprintln!("  reboot | shutdown    power management");
+        }
+        "uname" | "about" => {
+            crate::kprintln!("FerrumOS 0.1 x86_64  (monolithic Rust kernel)");
+            crate::kprintln!("kernel: ferrum 0.1.0  |  boot: {}", if crate::acpi::valid() { "ACPI" } else { "legacy" });
+        }
+        "cpuinfo" => cpuinfo(),
+        "mem" => meminfo(),
+        "free" => {
+            let s = crate::pmm::stats();
+            crate::kprintln!("              total      used      free");
+            crate::kprintln!(
+                "Mem:   {:>10} MiB {:>6} MiB {:>6} MiB",
+                s.total / 1024 / 1024,
+                s.used / 1024 / 1024,
+                s.free / 1024 / 1024
+            );
+        }
+        "ps" => ps(),
+        "top" => top(),
+        "ls" => {
+            let path = if n > 1 { args[1] } else { "/" };
+            ls(path);
+        }
+        "cat" => {
+            if n > 1 {
+                cat(args[1]);
+            } else {
+                crate::kprintln!("cat: missing path");
+            }
+        }
+        "write" => command_write(text, n, &args),
+        "touch" => {
+            if n > 1 {
+                unsafe {
+                    match vfs::create_file_p(args[1]) {
+                        Ok(_) => crate::kprintln!("touch: created {}", args[1]),
+                        Err(e) => crate::kprintln!("touch: {}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("touch: missing path");
+            }
+        }
+        "mkdir" => {
+            if n > 1 {
+                unsafe {
+                    match vfs::mkdir_p(args[1]) {
+                        Ok(_) => crate::kprintln!("mkdir: created {}", args[1]),
+                        Err(e) => crate::kprintln!("mkdir: {}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("mkdir: missing path");
+            }
+        }
+        "rm" => {
+            if n > 1 {
+                unsafe {
+                    match vfs::unlink(args[1]) {
+                        Ok(_) => crate::kprintln!("rm: removed {}", args[1]),
+                        Err(e) => crate::kprintln!("rm: {}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("rm: missing path");
+            }
+        }
+        "run" => {
+            if n > 1 {
+                let args_in = &args[1..n];
+                let parent = sched::current_pid();
+                unsafe {
+                    match crate::user::spawn(args[1], args_in, parent) {
+                        Ok(pid) => {
+                            crate::kprintln!("run: pid {} started", pid);
+                            let code = wait_child(pid);
+                            crate::kprintln!("run: pid {} exited ({})", pid, code);
+                        }
+                        Err(e) => crate::kprintln!("run: error {}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("usage: run <path> [args...]");
+            }
+        }
+        "spawn" => {
+            if n > 1 {
+                let args_in = &args[1..n];
+                let parent = sched::current_pid();
+                unsafe {
+                    match crate::user::spawn(args[1], args_in, parent) {
+                        Ok(pid) => crate::kprintln!("spawn: pid {}", pid),
+                        Err(e) => crate::kprintln!("spawn: error {}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("usage: spawn <path> [args...]");
+            }
+        }
+        "kill" => {
+            if n > 1 {
+                if let Ok(pid) = args[1].parse::<u32>() {
+                    if sched::kill(pid, 130) {
+                        crate::kprintln!("kill: signaled {}", pid);
+                    } else {
+                        crate::kprintln!("kill: no such process");
+                    }
+                } else {
+                    crate::kprintln!("kill: bad pid");
+                }
+            } else {
+                crate::kprintln!("usage: kill <pid>");
+            }
+        }
+        "sleep" => {
+            let ms = if n > 1 { args[1].parse::<u64>().unwrap_or(0) } else { 0 };
+            crate::kprintln!("sleeping {} ms", ms);
+            sched::sleep_ms(ms);
+        }
+        "yield" => {
+            crate::kprintln!("yielding");
+            sched::yield_now();
+        }
+        "gui" | "desktop" | "startx" => start_gui(),
+        "linux" => linux_run(n, &args),
+        "linux-dyn" => linux_run_dynamic(n, &args),
+        "disk" => disk_info(),
+        "dls" => disk_ls(if n > 1 { args[1] } else { "/" }),
+        "dcat" => {
+            if n > 1 { disk_cat(args[1]) } else { crate::kprintln!("usage: dcat <path>") }
+        }
+        "dwrite" => disk_write(text, n, &args),
+        "dmkdir" => {
+            if n > 1 {
+                match crate::diskfs::create_dir(args[1]) {
+                    Ok(_) => crate::kprintln!("dmkdir: ok"),
+                    Err(e) => crate::kprintln!("dmkdir: {:?}", e),
+                }
+            } else { crate::kprintln!("usage: dmkdir <path>") }
+        }
+        "drm" => {
+            if n > 1 {
+                match crate::diskfs::unlink(args[1]) {
+                    Ok(_) => crate::kprintln!("drm: ok"),
+                    Err(e) => crate::kprintln!("drm: {:?}", e),
+                }
+            } else { crate::kprintln!("usage: drm <path>") }
+        }
+        "bench" => crate::bench::run_all(),
+        "selftest" => self_test(),
+        "net" => net_info(),
+        "nvme" => crate::nvme::command(&args[1..n]),
+        "usb" => crate::usb::shell_info(),
+        "ahci" => crate::ahci::shell(&args[..n]),
+        "ping" => {
+            if n > 1 {
+                ping_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: ping <ipv4-address>");
+            }
+        }
+        "resolve" => {
+            if n > 1 {
+                resolve_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: resolve <hostname>");
+            }
+        }
+        "http" => {
+            if n > 1 {
+                http_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: http <http://host[:port]/path>");
+            }
+        }
+        "dmesg" => dmesg(),
+        "date" => {
+            let mut buf = [0u8; 64];
+            let n = crate::rtc::format(&mut buf);
+            console::write_bytes(&buf[..n]);
+        }
+        "uptime" => {
+            let ms = crate::pit::uptime_ms();
+            crate::kprintln!("up {} s ({} ms)", ms / 1000, ms % 1000);
+        }
+        "clear" => console::clear(),
+        "history" => unsafe {
+            for i in 0..HIST_COUNT {
+                let idx = (HIST_NEXT + HIST_MAX - HIST_COUNT + i) % HIST_MAX;
+                let s = core::str::from_utf8(&HIST[idx][..HIST_LEN[idx]]).unwrap_or("?");
+                crate::kprintln!("{:>3}  {}", i + 1, s);
+            }
+        },
+        "echo" => {
+            let mut s = [0u8; 512];
+            let mut pos = 0;
+            for i in 1..n {
+                let b = args[i].as_bytes();
+                if pos + b.len() + 1 >= s.len() {
+                    break;
+                }
+                if i > 1 {
+                    s[pos] = b' ';
+                    pos += 1;
+                }
+                s[pos..pos + b.len()].copy_from_slice(b);
+                pos += b.len();
+            }
+            console::write_bytes(&s[..pos]);
+            crate::kprintln!();
+        }
+        "shutdown" | "poweroff" => {
+            crate::kprintln!("powering off...");
+            crate::acpi::poweroff();
+        }
+        "reboot" => {
+            crate::kprintln!("rebooting...");
+            crate::acpi::reboot();
+        }
+        other => {
+            crate::kprintln!("unknown command: {} (try 'help')", other);
+        }
+    }
+}
+
+fn linux_run(n: usize, args: &[&str; 16]) {
+    let parent = sched::current_pid();
+    let (data, owned): (&[u8], Option<alloc::vec::Vec<u8>>) = if n > 1 {
+        let path = args[1];
+        let Some(idx) = (unsafe { crate::vfs::lookup(path) }) else {
+            crate::kprintln!("linux: {}: no such file", path);
+            return;
+        };
+        let size = crate::vfs::size(idx);
+        let mut buf = alloc::vec![0u8; size];
+        let mut got = 0usize;
+        while got < size {
+            match unsafe { crate::vfs::read_at(idx, got as u32, &mut buf[got..]) } {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) => {
+                    crate::kprintln!("linux: read: {}", e);
+                    return;
+                }
+            }
+        }
+        if got != size {
+            crate::kprintln!("linux: short read");
+            return;
+        }
+        (unsafe { core::slice::from_raw_parts(buf.as_ptr(), buf.len()) }, Some(buf))
+    } else {
+        (crate::linux::fixture(), None)
+    };
+    let name = if n > 1 { args[1] } else { "linux-hello" };
+    let argv: &[&str] = if n > 1 { &args[1..n] } else { &[] };
+    match unsafe { crate::linux::spawn(data, name, argv, parent) } {
+        Ok(pid) => {
+            crate::kprintln!("linux: pid {} started ({})", pid, name);
+            let code = wait_child(pid);
+            crate::kprintln!("linux: pid {} exited ({})", pid, code);
+            unsafe { sched::reap(pid) };
+        }
+        Err(e) => crate::kprintln!("linux: spawn error {}", e),
+    }
+    drop(owned);
+}
+
+fn linux_run_dynamic(n: usize, args: &[&str; 16]) {
+    let parent = sched::current_pid();
+    let path = if n > 1 { args[1] } else { "/disk/bin/hello-dyn" };
+    let data = match unsafe { crate::linux::read_vfs_file(path) } {
+        Ok(v) => v,
+        Err(e) => {
+            crate::kprintln!("linux-dyn: {}: error {}", path, e);
+            return;
+        }
+    };
+    match unsafe {
+        crate::linux::spawn_dynamic(&data, path, "/disk/lib64/ld-linux-x86-64.so.2", parent)
+    } {
+        Ok(pid) => {
+            crate::kprintln!("linux-dyn: pid {} started ({})", pid, path);
+            let code = wait_child(pid);
+            crate::kprintln!("linux-dyn: pid {} exited ({})", pid, code);
+            unsafe { sched::reap(pid) };
+        }
+        Err(e) => crate::kprintln!("linux-dyn: spawn error {}", e),
+    }
+}
+
+fn disk_info() {
+    if !crate::diskfs::mounted() {
+        crate::kprintln!("disk: not mounted (no ATA FerrumFS partition)");
+        return;
+    }
+    if let Some((free_b, free_i, total_b, total_i)) = crate::diskfs::info() {
+        crate::kprintln!(
+            "disk: /disk FerrumFS, {}/{} blocks free, {}/{} inodes free",
+            free_b,
+            total_b,
+            free_i,
+            total_i
+        );
+    }
+}
+
+fn disk_ls(path: &str) {
+    let mut any = false;
+    let r = crate::diskfs::list(path, |name, ino, dir| {
+        any = true;
+        if dir {
+            crate::kprintln!("  {:<40} <dir> ino={}", name, ino);
+        } else {
+            crate::kprintln!("  {:<40} ino={}", name, ino);
+        }
+    });
+    if r.is_err() {
+        crate::kprintln!("dls: no such directory");
+    } else if !any {
+        crate::kprintln!("dls: empty");
+    }
+}
+
+fn disk_cat(path: &str) {
+    let mut buf = [0u8; 4096];
+    match crate::diskfs::read(path, &mut buf) {
+        Ok(n) => {
+            console::write_bytes(&buf[..n]);
+            if n == 0 || buf[n - 1] != b'\n' {
+                crate::kprintln!();
+            }
+        }
+        Err(e) => crate::kprintln!("dcat: {:?}", e),
+    }
+}
+
+fn disk_write(text: &str, n: usize, args: &[&str; 16]) {
+    if n < 3 {
+        crate::kprintln!("usage: dwrite <path> <text>");
+        return;
+    }
+    let path = args[1];
+    let start = text.find(path).map(|p| p + path.len()).unwrap_or(text.len());
+    let mut content = [0u8; 1024];
+    let rest = text[start..].trim_start().as_bytes();
+    let take = rest.len().min(content.len() - 1);
+    content[..take].copy_from_slice(&rest[..take]);
+    content[take] = b'\n';
+    match crate::diskfs::write(path, &content[..take + 1]) {
+        Ok(_) => crate::kprintln!("dwrite: {} bytes to {}", take + 1, path),
+        Err(e) => crate::kprintln!("dwrite: {:?}", e),
+    }
+}
+
+fn cpuinfo() {
+    let f = crate::cpu::features();
+    let vendor = crate::cpu::cpu_vendor();
+    let brand = crate::cpu::cpu_brand();
+    crate::kprintln!(
+        "vendor: {}",
+        core::str::from_utf8(&vendor).unwrap_or("?").trim()
+    );
+    crate::kprintln!(
+        "model:  {}",
+        core::str::from_utf8(&brand).unwrap_or("?").trim()
+    );
+    crate::kprintln!(
+        "features: nx={} smep={} smap={} apic={} pcid={} rdtscp={} invtsc={}",
+        f.nx,
+        f.smep,
+        f.smap,
+        f.apic,
+        f.pcid,
+        f.rdtscp,
+        f.invariant_tsc
+    );
+    crate::kprintln!(
+        "cpus: {} (ACPI MADT), scheduler online: 1 BSP",
+        crate::acpi::cpu_count()
+    );
+    crate::kprintln!(
+        "tsc: {}.{:03} GHz",
+        crate::pit::tsc_hz() / 1_000_000_000,
+        (crate::pit::tsc_hz() / 1_000_000) % 1000
+    );
+}
+
+fn meminfo() {
+    let s = crate::pmm::stats();
+    let h = crate::heap::stats();
+    crate::kprintln!(
+        "pmm: total {} MiB, used {} MiB, free {} MiB, reserved {} KiB",
+        s.total / 1024 / 1024,
+        s.used / 1024 / 1024,
+        s.free / 1024 / 1024,
+        s.reserved / 1024
+    );
+    crate::kprintln!(
+        "heap: allocs {} frees {} objects {}/{} in_use {} KiB",
+        h.allocs,
+        h.frees,
+        h.total_objs - h.free_objs,
+        h.total_objs,
+        h.bytes_in_use / 1024
+    );
+    crate::kprintln!(" caches:  size  objects  free  allocs");
+    let caches = unsafe { crate::heap::cache_stats() };
+    for (size, total, free, allocs) in caches {
+        if total > 0 {
+            crate::kprintln!(
+                "          {:>5}  {:>7}  {:>4}  {:>6}",
+                size,
+                total,
+                free,
+                allocs
+            );
+        }
+    }
+}
+
+fn ps() {
+    let mut tasks = [TaskInfo::empty(); 128];
+    let n = sched::get_tasks(&mut tasks);
+    crate::kprintln!("  PID  PPID  STATE     PRI  CPU%   NAME");
+    let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
+    for t in &tasks[..n] {
+        let name = core::str::from_utf8(&t.name)
+            .unwrap_or("?")
+            .trim_end_matches('\0');
+        let pct = if total > 0 {
+            t.cpu_ticks * 100 / total
+        } else {
+            0
+        };
+        crate::kprintln!(
+            "  {:>3}  {:>4}  {:<8}  {:>3}  {:>3}%   {}{}",
+            t.pid,
+            t.ppid,
+            sched::state_name(t.state),
+            t.priority,
+            pct,
+            name,
+            if t.user { " [user]" } else { "" }
+        );
+    }
+}
+
+fn top() {
+    let mut tasks = [TaskInfo::empty(); 128];
+    let n = sched::get_tasks(&mut tasks);
+    let total: u64 = tasks[..n].iter().map(|t| t.cpu_ticks).sum();
+    crate::kprintln!("FerrumOS top - uptime {} ms", crate::pit::uptime_ms());
+    crate::kprintln!("  PID  STATE     PRI  CPU%   NAME");
+    for t in &tasks[..n] {
+        let name = core::str::from_utf8(&t.name)
+            .unwrap_or("?")
+            .trim_end_matches('\0');
+        let pct = if total > 0 {
+            t.cpu_ticks * 100 / total
+        } else {
+            0
+        };
+        crate::kprintln!(
+            "  {:>3}  {:<8}  {:>3}  {:>3}%   {}",
+            t.pid,
+            sched::state_name(t.state),
+            t.priority,
+            pct,
+            name
+        );
+    }
+}
+
+fn ls(path: &str) {
+    unsafe {
+        let Some(dir) = vfs::lookup(path) else {
+            crate::kprintln!("ls: {}: no such file or directory", path);
+            return;
+        };
+        if !vfs::is_dir(dir) {
+            print_entry(dir);
+            return;
+        }
+        let mut cur = vfs::first_child(dir);
+        while cur != u16::MAX {
+            print_entry(cur);
+            cur = vfs::next_sibling(cur);
+        }
+    }
+}
+
+fn print_entry(idx: u16) {
+    let name = core::str::from_utf8(vfs::node_name(idx)).unwrap_or("?");
+    if vfs::is_dir(idx) {
+        crate::kprintln!("\x1b[1;34m{}/\x1b[0m", name);
+    } else {
+        crate::kprintln!("{:<24} {:>8} bytes", name, vfs::size(idx));
+    }
+}
+
+fn cat(path: &str) {
+    unsafe {
+        let Some(idx) = vfs::lookup(path) else {
+            crate::kprintln!("cat: {}: no such file", path);
+            return;
+        };
+        if vfs::is_dir(idx) {
+            crate::kprintln!("cat: {}: is a directory", path);
+            return;
+        }
+        let size = vfs::size(idx);
+        if size == 0 {
+            crate::kprintln!();
+            return;
+        }
+        let mut buf = [0u8; 512];
+        let mut off = 0u32;
+        let mut last = 0u8;
+        loop {
+            match vfs::read_at(idx, off, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    console::write_bytes(&buf[..n]);
+                    last = buf[n - 1];
+                    off += n as u32;
+                    if off as usize >= size {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    crate::kprintln!("cat: {}", e);
+                    return;
+                }
+            }
+        }
+        if last != b'\n' {
+            crate::kprintln!();
+        }
+    }
+}
+
+fn command_write(text: &str, n: usize, args: &[&str; 16]) {
+    if n < 3 {
+        crate::kprintln!("usage: write <path> <text>");
+        return;
+    }
+    let path = args[1];
+    let rest_start = text.find(path).map(|p| p + path.len()).unwrap_or(text.len());
+    let mut content = [0u8; 1024];
+    let mut pos = 0;
+    let rest = text[rest_start..].trim_start();
+    let b = rest.as_bytes();
+    let take = b.len().min(content.len() - 1);
+    content[..take].copy_from_slice(&b[..take]);
+    pos += take;
+    content[pos] = b'\n';
+    pos += 1;
+    unsafe {
+        let idx = match vfs::create_file_p(path) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::kprintln!("write: {}", e);
+                return;
+            }
+        };
+        match vfs::write_node(idx, &content[..pos]) {
+            Ok(_) => crate::kprintln!("write: {} bytes to {}", pos, path),
+            Err(e) => crate::kprintln!("write: {}", e),
+        }
+    }
+}
+
+fn print_ip(label: &str, ip: u32) {
+    let mut buf = [0u8; 16];
+    let n = crate::net::ip_to_string(ip, &mut buf);
+    let text = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+    crate::kprintln!("  {:<4} {}", label, text);
+}
+
+fn net_info() {
+    let info = crate::net::netinfo();
+    if !crate::net::present() {
+        crate::kprintln!("net: no e1000 NIC - networking disabled");
+        crate::kprintln!("     boot QEMU with: -nic user,model=e1000");
+        return;
+    }
+    crate::kprintln!(
+        "net: e1000, link {}",
+        if info.link != 0 { "up" } else { "down" }
+    );
+    crate::kprintln!(
+        "  mac  {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        info.mac[0],
+        info.mac[1],
+        info.mac[2],
+        info.mac[3],
+        info.mac[4],
+        info.mac[5]
+    );
+    print_ip("ip", info.ip);
+    print_ip("mask", info.mask);
+    print_ip("gw", info.gw);
+    print_ip("dns", info.dns);
+    crate::kprintln!(
+        "  rx   {} packets, {} bytes",
+        info.rx_packets,
+        info.rx_bytes
+    );
+    crate::kprintln!(
+        "  tx   {} packets, {} bytes",
+        info.tx_packets,
+        info.tx_bytes
+    );
+}
+
+fn ping_cmd(arg: &str) {
+    let Some(ip) = crate::net::parse_ipv4(arg) else {
+        crate::kprintln!("ping: usage: ping <ipv4-address>");
+        return;
+    };
+    if !crate::net::present() {
+        crate::kprintln!("ping: networking disabled (no e1000 NIC)");
+        return;
+    }
+    let mut buf = [0u8; 16];
+    let n = crate::net::ip_to_string(ip, &mut buf);
+    let host = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+    crate::kprintln!("PING {}: 32 data bytes", host);
+    let mut received = 0u32;
+    for seq in 1..=3u16 {
+        match crate::net::ping_echo(ip, seq, 1000) {
+            Ok(ms) => {
+                received += 1;
+                crate::kprintln!(
+                    "32 bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                    host,
+                    seq,
+                    ms
+                );
+            }
+            Err(e) => crate::kprintln!("ping: icmp_seq={}: {}", seq, e.as_str()),
+        }
+    }
+    crate::kprintln!("--- {} ping statistics ---", host);
+    crate::kprintln!(
+        "3 packets transmitted, {} received, {}% packet loss",
+        received,
+        (3 - received) * 100 / 3
+    );
+}
+
+fn resolve_cmd(host: &str) {
+    if !crate::net::present() {
+        crate::kprintln!("resolve: networking disabled (no e1000 NIC)");
+        return;
+    }
+    match crate::net::resolve(host) {
+        Ok(ip) => {
+            let mut buf = [0u8; 16];
+            let n = crate::net::ip_to_string(ip, &mut buf);
+            crate::kprintln!(
+                "{} resolved to {}",
+                host,
+                core::str::from_utf8(&buf[..n]).unwrap_or("?")
+            );
+        }
+        Err(e) => crate::kprintln!("resolve: {}: {}", host, e),
+    }
+}
+
+fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    (0..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+fn http_cmd(url: &str) {
+    if !crate::net::present() {
+        crate::kprintln!("http: networking disabled (no e1000 NIC)");
+        return;
+    }
+    match crate::net::http_get(url) {
+        Ok(resp) => {
+            let data = &resp.data[..resp.len];
+            let line_end = find_bytes(data, b"\r\n")
+                .or_else(|| find_bytes(data, b"\n"))
+                .unwrap_or(data.len().min(120));
+            let status = core::str::from_utf8(&data[..line_end])
+                .unwrap_or("HTTP response")
+                .trim();
+            crate::kprintln!("http: {} ({} bytes)", status, resp.len);
+            let body_start = find_bytes(data, b"\r\n\r\n")
+                .map(|i| i + 4)
+                .or_else(|| find_bytes(data, b"\n\n").map(|i| i + 2))
+                .unwrap_or(data.len());
+            if body_start < data.len() {
+                let body = &data[body_start..];
+                let take = body.len().min(1024);
+                console::write_bytes(&body[..take]);
+                if take > 0 && body[take - 1] != b'\n' {
+                    crate::kprintln!();
+                }
+                if body.len() > take {
+                    crate::kprintln!(
+                        "http: body truncated ({} of {} bytes shown)",
+                        take,
+                        body.len()
+                    );
+                }
+            }
+        }
+        Err(e) => crate::kprintln!("http: {}", e),
+    }
+}
+
+fn dmesg() {    unsafe {
+        let n = console::log_copy(&mut DMESG_BUF);
+        console::write_bytes(&DMESG_BUF[..n]);
+        if n > 0 && DMESG_BUF[n - 1] != b'\n' {
+            crate::kprintln!();
+        }
+    }
+}
+
+fn wait_child(pid: u32) -> i32 {
+    loop {
+        match sched::state_of(pid) {
+            None => return -1,
+            Some(TASK_ZOMBIE) => break,
+            _ => {}
+        }
+        if !sched::gui_active() && input::has_data() {
+            if let Some(b) = input::try_pop() {
+                if b == 0x03 {
+                    crate::kprintln!("^C");
+                    sched::kill(pid, 130);
+                } else {
+                    input::push(b);
+                }
+            }
+        }
+        sched::sleep_ms(10);
+    }
+    let code = sched::exit_code_of(pid).unwrap_or(0);
+    sched::reap(pid);
+    code
+}
+
+fn start_gui() {
+    let parent = sched::current_pid();
+    unsafe {
+        match crate::user::spawn("/bin/desktop", &[], parent) {
+            Ok(pid) => {
+                sched::set_gui(true);
+                input::clear_chars();
+                input::clear_events();
+                console::clear();
+                crate::kprintln!("desktop: pid {} (Ctrl+Q in a window exits)", pid);
+                let code = wait_child(pid);
+                sched::set_gui(false);
+                input::clear_chars();
+                input::clear_events();
+                console::clear();
+                crate::kprintln!("desktop exited ({})", code);
+            }
+            Err(e) => crate::kprintln!("gui: cannot start /bin/desktop: {}", e),
+        }
+    }
+}
+
+fn self_test() {
+    crate::kprintln!("selftest: starting");
+    let mut pass = 0u32;
+    let mut fail = 0u32;
+
+    let ok = unsafe { crate::heap::stress(32) };
+    report("heap allocator stress", ok, &mut pass, &mut fail);
+
+    let ok = unsafe { vfs::self_test() };
+    report("vfs write/read/unlink", ok, &mut pass, &mut fail);
+
+    let t0 = crate::pit::ticks();
+    sched::sleep_ms(50);
+    let dt = crate::pit::ticks() - t0;
+    report("timer sleep 50ms", (40..=500).contains(&dt), &mut pass, &mut fail);
+
+    let ok = unsafe { test_spawn("/bin/hello", &["hello", "selftest"], 0) };
+    report("ring3 ELF hello", ok, &mut pass, &mut fail);
+
+    let ok = unsafe { test_spawn("/bin/apitest", &["apitest"], 0) };
+    report("extended kernel API", ok, &mut pass, &mut fail);
+
+    let code = unsafe { test_spawn_code("/bin/crash", &["crash"]) };
+    report("page fault kills user task", code.map_or(false, |c| c != 0), &mut pass, &mut fail);
+
+    let ok = unsafe { test_spin() };
+    report("spawn/kill background task", ok, &mut pass, &mut fail);
+
+    crate::kprintln!();
+    if fail == 0 {
+        crate::kprintln!("\x1b[1;32mselftest: PASS\x1b[0m ({} checks)", pass);
+    } else {
+        crate::kprintln!(
+            "\x1b[1;31mselftest: FAIL\x1b[0m ({} passed, {} failed)",
+            pass,
+            fail
+        );
+    }
+}
+
+fn report(name: &str, ok: bool, pass: &mut u32, fail: &mut u32) {
+    if ok {
+        *pass += 1;
+        crate::kprintln!("  [\x1b[1;32mPASS\x1b[0m] {}", name);
+    } else {
+        *fail += 1;
+        crate::kprintln!("  [\x1b[1;31mFAIL\x1b[0m] {}", name);
+    }
+}
+
+unsafe fn test_spawn(path: &str, args: &[&str], expected: i32) -> bool {
+    let parent = sched::current_pid();
+    match crate::user::spawn(path, args, parent) {
+        Ok(pid) => {
+            let code = wait_child(pid);
+            code == expected
+        }
+        Err(_) => false,
+    }
+}
+
+unsafe fn test_spawn_code(path: &str, args: &[&str]) -> Option<i32> {
+    let parent = sched::current_pid();
+    match crate::user::spawn(path, args, parent) {
+        Ok(pid) => Some(wait_child(pid)),
+        Err(_) => None,
+    }
+}
+
+unsafe fn test_spin() -> bool {
+    let parent = sched::current_pid();
+    let pid = match crate::user::spawn("/bin/spin", &["spin"], parent) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    sched::sleep_ms(100);
+    let alive = sched::state_of(pid).map_or(false, |s| s != TASK_ZOMBIE);
+    sched::kill(pid, 130);
+    sched::sleep_ms(20);
+    sched::reap(pid);
+    alive
+}

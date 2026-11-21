@@ -1,0 +1,15 @@
+# Keep the static, non-PIE link flags in the project so `cargo build` and
+# `cargo build -Z build-std=...` use the same ABI.  FerrumOS's Linux loader
+# maps ET_EXEC segments in the 4..16 MiB low window, so the image base must be
+# 0x400000 (Rust/LLD otherwise default to 0x200000) and the result must not be
+# static-PIE (ET_DYN).
+[target.x86_64-unknown-linux-gnu]
+rustflags = [
+    "-C", "target-feature=+crt-static",
+    "-C", "relocation-model=static",
+    "-C", "linker=clang",
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,--image-base=0x400000",
+    "-C", "link-arg=-Wl,--icf=all",
+    "-C", "link-arg=-Wl,-z,noseparate-code",
+]

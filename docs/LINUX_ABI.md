@@ -1,0 +1,243 @@
+# Linux x86_64 ABI and browser status
+
+This document separates what is **proven on FerrumOS** from what is still an
+engineering blocker. No Linux kernel, VM or virtualization layer is used to
+run any of it. QEMU TCG executes the FerrumOS kernel itself; the "guest" Linux
+binaries are ELF files loaded by FerrumOS.
+
+## Proven: native static, dynamic ET_EXEC and PIE Linux binaries
+
+`make test-linux` boots the BIOS image and runs six real Linux ELF64 files:
+
+1. `compat/artifacts/linux-hello`, a freestanding ET_EXEC linked at
+   `0x400000` that uses only `write` and `exit`.
+2. A static glibc hello world (`gcc -static -no-pie`) loaded from the
+   persistent FerrumFS at `/disk/bin/hello-glibc`. It calls glibc startup,
+   TLS setup (`arch_prctl`), `brk`, `mmap`, `fstat`, `writev`, `getpid`,
+   `getuid`, `printf`, and `exit_group`.
+3. A non-PIE dynamic glibc hello (`gcc -no-pie`) at `/disk/bin/hello-dyn`
+   and a default-PIE (`ET_DYN`) glibc hello at `/disk/bin/hello-pie`. Both
+   load through the in-tree ld.so at `/disk/lib64/ld-linux-x86-64.so.2` with
+   libc at `/disk/lib/libc.so.6`. ld.so opens/reads/maps libc through the
+   Linux file syscalls and file-backed mmap, applies relocations, and
+   transfers control to the main image.
+4. `tests/linux/high_mmap.c`, a static glibc probe that maps 64 MiB of
+   anonymous memory and 2 MiB of `/disk/lib/libc.so.6` above 4 GiB, touches
+   every anonymous page, checks the ELF magic, and exits 0.
+5. `tests/linux/pthreads.c` (separate `make test-threads`), a static glibc
+   pthread program: four threads each perform 10,000 atomic increments, use
+   a mutex/condvar and `pthread_cond_timedwait`, verify distinct TIDs and
+   per-thread TLS, join, and exit 0.
+
+Recorded output (`build/linux-abi.log`):
+
+```
+ferrum:/# linux
+linux: pid 2 started (linux-hello)
+FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000
+fixture: write/exit syscall path complete
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/hello-glibc
+linux: pid 2 started (/disk/bin/hello-glibc)
+FerrumOS: hello from a static glibc Linux binary
+pid=2 uid=0
+linux: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/hello-dyn
+linux-dyn: pid 2 started (/disk/bin/hello-dyn)
+FerrumOS: hello from a static glibc Linux binary
+pid=2 uid=0
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/hello-pie
+linux-dyn: pid 2 started (/disk/bin/hello-pie)
+FerrumOS: hello from a static glibc Linux binary
+pid=2 uid=0
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux-dyn /disk/bin/high-mmap
+linux-dyn: pid 2 started (/disk/bin/high-mmap)
+HIGH-ANON-OK 0x7efffbde9000 2088960
+HIGH-FILE-OK 0x7efffbbe9000 213085058
+linux-dyn: pid 2 exited (0)
+ferrum:/# linux /disk/bin/pthreads
+linux: pid 2 started (/disk/bin/pthreads)
+THREADS-GATE 4
+TID-OK pid=2 tids=1024,1025,1026,1027
+THREADS-OK 40000
+TLS-OK
+CONDVAR-OK 4
+TIMEDWAIT-OK
+linux: pid 2 exited (0)
+```
+
+### Kernel integration
+
+* The kernel image and boot stack end below `0x400000`; the linker asserts
+  `__stack_top <= 0x400000`.
+* The PMM manages 8 GiB and physically reserves `4..16 MiB`, so no kernel
+  object can live in the Linux low window.
+* Each Linux task gets a private PML4:
+  * `0..4 MiB` supervisor identity (kernel text/data/BSS/stack),
+  * `4..16 MiB` private user 4 KiB pages for low ET_EXEC images,
+  * `16 MiB..8 GiB` supervisor identity (heap, page tables, MMIO),
+  * PML4[256] shared for kernel stacks,
+  * PML4[255] user stack with real 4 KiB pages,
+  * global TLB entries are flushed on every address-space switch.
+* `SYSCALL`/`SYSRET` use `STAR`, `LSTAR`, `FMASK` and `EFER.SCE`; the entry
+  path switches from the user stack to the task's kernel stack before touching
+  kernel memory.
+* The initial stack has `argc`, `argv`, **two** NULL terminators (argv and
+  envp), then an ordered auxv ending in `AT_NULL`, with `AT_PHDR` pointing at
+  the mapped program headers.
+* Kernel registers are cleared before the first `iretq`; leaking the kernel's
+  `CR4` value into user `RAX` previously corrupted glibc's exit-handler
+  pointer guard.
+* Dynamic support maps the interpreter at `0x600000`. Non-PIE `ET_EXEC`
+  main images stay at `0x400000`; PIE (`ET_DYN`) main images load at
+  `0x400000` with `AT_PHDR`/`AT_ENTRY` biased by that base. `AT_BASE` is the
+  interpreter base, and execution starts at the interpreter's entry.
+* Linux `mmap` has two arenas: the original low `4..16 MiB` window used by
+  the in-tree loader, and a high arena from `0x4000_0000_0000` to
+  `0x7f00_0000_0000` that grows downward. Non-`MAP_FIXED` mappings use the
+  high arena; `MAP_FIXED` is accepted in either arena because glibc's ld.so
+  reserves a high range and then remaps pieces of it. Per-map limit is
+  256 MiB. Pages are allocated eagerly (no demand paging yet); file-backed
+  reads stop at EOF.
+* `destroy_low_address_space` frees the low window, the high arena, the stack,
+  and their page tables when a Linux task is reaped. It only frees
+  Present+User entries, so the supervisor identity map and the shared kernel
+  PML4 entries are never touched.
+* Linux threads use `clone` with `CLONE_VM|CLONE_FILES|CLONE_THREAD|
+  CLONE_SETTLS` (plus `CLONE_SIGHAND`/`CLONE_SYSVSEM`): each thread has a TID
+  distinct from the process TGID, a per-task `fs_base` restored on every
+  context switch, and shared fd/brk/mmap state through the group leader. An
+  address-space refcount frees the PML4 only when the last thread exits.
+  `futex` implements WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with relative
+  and absolute timeouts; `exit` ends one thread and `exit_group` the group.
+
+### Implemented Linux system calls
+
+`read` (file fds; fd 0 returns EOF), `write`, `writev`, `open`, `openat`,
+`close`, `stat`/`lstat`/`newfstatat`, `fstat`, `lseek`, `pread64`, `access`,
+`getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous and
+file-backed, 256 MiB per map), `munmap`,
+`mprotect`, `brk`, `clone` (thread flags), `futex` (WAIT/WAKE/REQUEUE/
+WAIT_BITSET/WAKE_BITSET with timeouts), `sched_yield`, `sched_getaffinity`,
+`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`,
+`uname`, `arch_prctl` (`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
+`clock_gettime`, `gettimeofday`, `ioctl` (stdio `TIOCGWINSZ`, `TCGETS`/
+`TCSETS` -> `ENOTTY`), `poll` (minimal non-blocking readiness for
+Boa/glibc startup), `set_tid_address` (clear-tid + futex wake),
+`set_robust_list`, `prlimit64`, `getrandom`, `exit` (thread) / `exit_group`
+(process). Unknown numbers return `-ENOSYS`. The `linux` shell command now
+forwards its words as `argv`, so interpreters can receive a script path or
+`-e EXPR`.
+
+## Not proven: Firefox, Zen and general Linux userspace
+
+Firefox and Zen **do not run on FerrumOS**. The static glibc proof does not
+change that. The measured dependency and syscall evidence in
+`compat/docs/FIREFOX_FEASIBILITY.md` and `compat/artifacts/` shows:
+
+* Firefox 160.0.1 bundle: **331 MiB extracted**, `firefox-bin` is PIE with
+  `PT_INTERP=/lib64/ld-linux-x86-64.so.2`, and `libxul.so` is **181.6 MiB**
+  of PT_LOAD span with **49 direct DT_NEEDED** entries.
+* `ldd libxul.so` closes over **90 shared libraries** (47.5 MiB of system
+  libraries on the measurement host).
+* A headless host startup uses **100 unique Linux syscalls**, dominated by
+  `futex` (4,427), `mmap` (2,237), `mprotect` (1,810), `poll` (2,167),
+  `openat` (1,588), `recvmsg`, `epoll_wait`, `clone3`, `execve`, `socket`,
+  `sendto` and `statx`.
+* GTK needs a display server (X11 or Wayland), fontconfig, D-Bus, NSS, a
+  writable profile, certificates, locale/timezone data, and a sandbox
+  (seccomp/namespaces). FerrumOS has none of these.
+* The current Linux layer supports static, dynamic ET_EXEC and PIE main
+  images plus a 256 MiB high mmap arena, but there is no demand paging:
+  every mapped page is backed eagerly by physical memory, `munmap` does not
+  release pages, and `MAP_SHARED` is not implemented. Threads and real futex
+  now work, but signals are still stubs, and there is no epoll/eventfd/
+  timerfd, no `execve`/`fork`, and an 8-slot fd table.
+
+Running the real Firefox binary therefore requires a much wider syscall/VM
+layer (demand-paged high mmap for libxul, threads and real futex, signals,
+epoll, execve), a display server and GTK stack, then packaging the browser
+bundle into a filesystem large enough. FerrumFS is now 384 MiB with a 256 MiB
+per-file cap; the 331 MiB Firefox bundle plus ~47.5 MiB of system libraries
+is still at the edge, so storage sizing remains a real constraint. None of
+that is claimed here.
+
+## Browser that does run
+
+The from-scratch ring-3 browser is the working graphical browser:
+
+```sh
+run /bin/browser about:ferrum
+run /bin/browser http://10.0.2.2:8000/
+```
+
+It parses HTML, applies the in-tree CSS cascade, renders tables/lists/cards,
+follows links, renders `file://` pages and fetches `http://` pages through the
+e1000/TCP stack. Page `<script>` runs in a compact no-alloc ES5-subset
+interpreter (arrays, functions, control flow, `document.write`,
+`document.title`, and `getElementById` text setters); it is not a full
+JavaScript engine. Evidence screenshots: `build/browser-about.png`,
+`build/browser-http.png` (HTTP 200, title `BROWSER-HTTP-OK`),
+`build/browser-file.png`, `build/browser-tls.png` (TLS explicitly unsupported),
+`build/browser-js.png` (`JS-OK 42353`, `JS-COUNT 42`, `JS-SUM 55`), and
+`build/browser-scroll-{before,after}.png`.
+
+## Real JavaScript engine: QuickJS through the Linux ABI
+
+The in-tree browser's ES5 subset is not a modern engine. A real **ES2020**
+engine is proven separately: QuickJS 2024-01-13 is built as a **2,272,856-byte
+static glibc** `qjs` and executed by the Linux ABI from FerrumFS:
+
+```text
+ferrum:/# linux /disk/bin/qjs /disk/modern.js
+linux: pid 2 started (/disk/bin/qjs)
+ES2020 class 42
+ES2020 arrow 42
+ES2020 template hello FerrumOS 42
+ES2020 destructuring 1 2 3 10 [3,4,5]
+ES2020 spread 1,2,3,4
+ES2020 map 3 a,b,c
+ES2020 set 3 1,2,3
+ES2020 typedarray 16777216 7 9
+ES2020 bigint 18446744073709551616 9007199254740993 18446744073709551617
+ES2020 regexp abc 123 true
+ES2020 json {"a":1,"b":[2,3]} 3
+ES2020 optional null 7
+ES2020 nullish 0 5
+ES2020 generator 1,2,4
+ES2020 promise microtask 42
+QJS-ES2020-OK
+linux: pid 2 exited (0)
+ferrum:/# linux /disk/bin/qjs -e print(1+2)
+linux: pid 2 started (/disk/bin/qjs)
+3
+linux: pid 2 exited (0)
+```
+
+`tests/javascript/qjs_test.py` builds the pinned static binary, injects it and
+`tests/javascript/modern.js` into a temp FerrumFS image, and asserts every line
+above plus both zero exit codes. The 16 MiB `ArrayBuffer` also exercises the
+high mmap arena. QuickJS is **not** embedded in the in-tree browser: doing that
+needs a userland heap, libc/math/time shims, a larger on-disk browser, and
+DOM/event-loop bindings (see `docs/BROWSER_ENGINES.md`).
+
+A second engine is proven the same way: **Boa 0.21.1** (static glibc,
+3.93 MiB) prints `BOA-ES2024-OK` for a 14-feature ES2024 probe through
+`linux /disk/bin/boa-js`; `python3 tests/javascript/boa_test.py` is the
+regression. Boa is larger but has broader language coverage; QuickJS is the
+smaller embedding candidate. Neither is embedded in the in-tree browser yet.
+
+## Reproduce
+
+```sh
+make test-linux     # fixture + static/dynamic/PIE glibc + ld.so, BIOS, TCG
+make test-threads   # glibc pthreads: clone/futex/TLS/condvar
+make test-net       # e1000, ARP, ICMP, DNS, TCP, HTTP
+make test-fs        # FerrumFS persistence across reboot
+make test-browser   # HTML/CSS, HTTP, links, scrolling, screenshots
+python3 tests/browser/js_test.py  # ES5-subset document.write/title evidence
+python3 tests/javascript/qjs_test.py  # real QuickJS ES2020 via Linux ABI
+make test           # BIOS + UEFI serial suites
+```

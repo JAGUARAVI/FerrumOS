@@ -1,0 +1,88 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false
+  paging: identity map up to 8 GiB, pml4=0x358000
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 1007 MiB free, 15996 KiB reserved
+  paging: 8 GiB identity map, NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.532 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 18 nodes, /tmp writable
+  acpi: 1 logical CPUs detected, S5 poweroff 5/5
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97717 blocks free, 4091 inodes free)
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) bitmap queues, preemptive user tasks
+boot complete in 52 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /bin/abibench quick
+run: pid 2 started
+NATIVE-BENCH start mode=quick
+NATIVE getpid n=10000 total=49883756 cpo100=498837
+NATIVE getppid n=10000 total=44636346 cpo100=446363
+NATIVE open_close_tmp n=200 total=5764848 cpo100=2882424
+NATIVE open_close_disk n=200 total=4552889548 cpo100=2276444774
+NATIVE write1_tmp n=1000 total=73775500 cpo100=7377550
+NATIVE write64_tmp n=1000 total=74756608 cpo100=7475660
+NATIVE write1_disk n=10 total=939252446 cpo100=9392524460
+NATIVE write64_disk n=10 total=484697830 cpo100=4846978300
+NATIVE read64_disk n=100 total=877844402 cpo100=877844402
+NATIVE read1_tmp n=400 total=6101880 cpo100=1525470
+NATIVE mmap4k n=200 total=16308452 cpo100=8154226
+NATIVE mmap32 n=1 total=511982708 cpo100=51198270800
+NATIVE touch32 n=8192 total=13133746 cpo100=160324
+NATIVE yield n=1000 total=5425512 cpo100=542551
+NATIVE-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux quick
+linux: pid 2 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=quick
+LINUX getpid n=10000 total=10243280 cpo100=102432
+LINUX getppid n=10000 total=9530974 cpo100=95309
+LINUX open_close_tmp n=200 total=2061236 cpo100=1030618
+LINUX open_close_disk n=200 total=3612216850 cpo100=1806108425
+LINUX write1_tmp n=1000 total=2489966 cpo100=248996
+LINUX write64_tmp n=1000 total=5119514 cpo100=511951
+LINUX write1_disk n=10 total=986392608 cpo100=9863926080
+LINUX write64_disk n=10 total=578601074 cpo100=5786010740
+LINUX read64_disk n=100 total=2324432342 cpo100=2324432342
+LINUX read1_tmp n=400 total=1458754 cpo100=364688
+LINUX mmap4k n=200 total=15784710 cpo100=7892355
+LINUX mmap32 n=1 total=508574434 cpo100=50857443400
+LINUX touch32 n=8192 total=12679880 cpo100=154783
+LINUX mmap64_linuxonly n=1 total=1067136422 cpo100=106713642200
+LINUX touch64_linuxonly n=16384 total=26093426 cpo100=159261
+LINUX yield n=1000 total=2090574 cpo100=209057
+LINUX futex_wake_linuxonly n=1000 total=3742372 cpo100=374237
+LINUX futex_eagain_linuxonly n=1000 total=3639932 cpo100=363993
+LINUX clock_gettime_linuxonly n=1000 total=2790542 cpo100=279054
+LINUX-BENCH done
+linux: pid 2 exited (0)
+ferrum:/# 

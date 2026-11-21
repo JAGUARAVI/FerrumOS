@@ -1,0 +1,274 @@
+// CSS-ish computed style for the Ferrum browser.
+//
+// A Style is a small POD record.  During cascade resolution some fields are
+// "unset" (sentinel values below); after the cascade `finalize()` fills in the
+// defaults and the layout engine can treat every field as authoritative.
+
+pub const I_UNSET: i16 = -1;
+
+#[derive(Clone, Copy)]
+pub struct Style {
+    pub color: u32,
+    pub color_set: bool,
+    pub bg: u32,
+    pub bg_set: bool,
+    pub border_color: u32,
+    pub border_color_set: bool,
+    pub scale: u8,     // 0 unset, 1 = 8x16, 2 = 16x32
+    pub bold: u8,      // 0 unset, 1 on, 2 off
+    pub italic: u8,    // 0 unset, 1 on, 2 off
+    pub underline: u8, // 0 unset, 1 on, 2 off
+    pub align: u8,     // 0 unset, 1 left, 2 center, 3 right
+    pub display: u8,   // 0 unset, 1 none, 2 block, 3 inline, 4 inline-block
+    pub mt: i16,
+    pub mb: i16,
+    pub ml: i16,
+    pub mr: i16,
+    pub pt: i16,
+    pub pb: i16,
+    pub pl: i16,
+    pub pr: i16,
+    pub border: i16,   // uniform border width, 0 = none
+    pub border_left: i16,
+    pub radius: i16,
+    pub w_px: i16,
+    pub w_pct: i16,
+    pub h_px: i16,
+    pub h_pct: i16,
+    pub line_h: i16,
+}
+
+pub const DISPLAY_NONE: u8 = 1;
+pub const DISPLAY_BLOCK: u8 = 2;
+pub const DISPLAY_INLINE: u8 = 3;
+pub const DISPLAY_INLINE_BLOCK: u8 = 4;
+
+impl Style {
+    pub const fn blank() -> Self {
+        Style {
+            color: 0,
+            color_set: false,
+            bg: 0,
+            bg_set: false,
+            border_color: 0,
+            border_color_set: false,
+            scale: 0,
+            bold: 0,
+            italic: 0,
+            underline: 0,
+            align: 0,
+            display: 0,
+            mt: I_UNSET,
+            mb: I_UNSET,
+            ml: I_UNSET,
+            mr: I_UNSET,
+            pt: I_UNSET,
+            pb: I_UNSET,
+            pl: I_UNSET,
+            pr: I_UNSET,
+            border: I_UNSET,
+            border_left: I_UNSET,
+            radius: I_UNSET,
+            w_px: I_UNSET,
+            w_pct: I_UNSET,
+            h_px: I_UNSET,
+            h_pct: I_UNSET,
+            line_h: I_UNSET,
+        }
+    }
+
+    /// Start a child style: inherited text properties are copied, box
+    /// properties are reset so the tag defaults / rules can set them.
+    pub fn inherit(&self) -> Style {
+        let mut s = Style::blank();
+        s.color = self.color;
+        s.color_set = self.color_set;
+        s.scale = self.scale;
+        s.bold = self.bold;
+        s.italic = self.italic;
+        s.underline = self.underline;
+        s.align = self.align;
+        s.line_h = self.line_h;
+        s
+    }
+
+    /// Merge a partial style (rule / inline declaration) over this one.
+    pub fn apply(&mut self, o: &Style) {
+        if o.color_set {
+            self.color = o.color;
+            self.color_set = true;
+        }
+        if o.bg_set {
+            self.bg = o.bg;
+            self.bg_set = true;
+        }
+        if o.border_color_set {
+            self.border_color = o.border_color;
+            self.border_color_set = true;
+        }
+        if o.scale != 0 {
+            self.scale = o.scale;
+        }
+        if o.bold != 0 {
+            self.bold = o.bold;
+        }
+        if o.italic != 0 {
+            self.italic = o.italic;
+        }
+        if o.underline != 0 {
+            self.underline = o.underline;
+        }
+        if o.align != 0 {
+            self.align = o.align;
+        }
+        if o.display != 0 {
+            self.display = o.display;
+        }
+        if o.mt >= 0 {
+            self.mt = o.mt;
+        }
+        if o.mb >= 0 {
+            self.mb = o.mb;
+        }
+        if o.ml >= 0 {
+            self.ml = o.ml;
+        }
+        if o.mr >= 0 {
+            self.mr = o.mr;
+        }
+        if o.pt >= 0 {
+            self.pt = o.pt;
+        }
+        if o.pb >= 0 {
+            self.pb = o.pb;
+        }
+        if o.pl >= 0 {
+            self.pl = o.pl;
+        }
+        if o.pr >= 0 {
+            self.pr = o.pr;
+        }
+        if o.border >= 0 {
+            self.border = o.border;
+        }
+        if o.border_left >= 0 {
+            self.border_left = o.border_left;
+        }
+        if o.radius >= 0 {
+            self.radius = o.radius;
+        }
+        if o.w_px >= 0 {
+            self.w_px = o.w_px;
+        }
+        if o.w_pct >= 0 {
+            self.w_pct = o.w_pct;
+        }
+        if o.h_px >= 0 {
+            self.h_px = o.h_px;
+        }
+        if o.h_pct >= 0 {
+            self.h_pct = o.h_pct;
+        }
+        if o.line_h >= 0 {
+            self.line_h = o.line_h;
+        }
+    }
+
+    pub fn finalize(&mut self) {
+        if !self.color_set {
+            self.color = 0xdbe4f0;
+            self.color_set = true;
+        }
+        if self.scale == 0 {
+            self.scale = 1;
+        }
+        if self.bold == 0 {
+            self.bold = 2;
+        }
+        if self.italic == 0 {
+            self.italic = 2;
+        }
+        if self.underline == 0 {
+            self.underline = 2;
+        }
+        if self.align == 0 {
+            self.align = 1;
+        }
+        if self.display == 0 {
+            self.display = DISPLAY_BLOCK;
+        }
+        if self.mt < 0 {
+            self.mt = 0;
+        }
+        if self.mb < 0 {
+            self.mb = 0;
+        }
+        if self.ml < 0 {
+            self.ml = 0;
+        }
+        if self.mr < 0 {
+            self.mr = 0;
+        }
+        if self.pt < 0 {
+            self.pt = 0;
+        }
+        if self.pb < 0 {
+            self.pb = 0;
+        }
+        if self.pl < 0 {
+            self.pl = 0;
+        }
+        if self.pr < 0 {
+            self.pr = 0;
+        }
+        if self.border < 0 {
+            self.border = 0;
+        }
+        if self.border_left < 0 {
+            self.border_left = 0;
+        }
+        if self.radius < 0 {
+            self.radius = 0;
+        }
+        if self.w_px < 0 {
+            self.w_px = 0;
+        }
+        if self.w_pct < 0 {
+            self.w_pct = 0;
+        }
+        if self.h_px < 0 {
+            self.h_px = 0;
+        }
+        if self.h_pct < 0 {
+            self.h_pct = 0;
+        }
+        if self.line_h < 0 {
+            self.line_h = 0;
+        }
+    }
+
+    #[inline]
+    pub fn is_bold(&self) -> bool {
+        self.bold == 1
+    }
+
+    #[inline]
+    pub fn is_italic(&self) -> bool {
+        self.italic == 1
+    }
+
+    #[inline]
+    pub fn is_underline(&self) -> bool {
+        self.underline == 1
+    }
+
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        self.display == DISPLAY_NONE
+    }
+
+    #[inline]
+    pub fn is_inline(&self) -> bool {
+        self.display == DISPLAY_INLINE || self.display == DISPLAY_INLINE_BLOCK
+    }
+}

@@ -1,0 +1,544 @@
+{
+  "bundle": "/tmp/opencode/firefox/firefox",
+  "bundle_bytes": 345977131,
+  "binaries": {
+    "firefox-bin": {
+      "path": "/tmp/opencode/firefox/firefox/firefox-bin",
+      "bytes": 655016,
+      "header": {
+        "type": "DYN",
+        "machine": "Advanced Micro Devices X86-64",
+        "entry": "0x62e3f",
+        "phnum": 12
+      },
+      "program_headers": {
+        "loads": [
+          {
+            "offset": "0x000000",
+            "vaddr": 0,
+            "filesz": 152476,
+            "memsz": 152476,
+            "flags": "R"
+          },
+          {
+            "offset": "0x0253a0",
+            "vaddr": 156576,
+            "filesz": 491488,
+            "memsz": 491488,
+            "flags": "R E"
+          },
+          {
+            "offset": "0x09d380",
+            "vaddr": 652160,
+            "filesz": 6072,
+            "memsz": 7296,
+            "flags": "RW"
+          },
+          {
+            "offset": "0x09eb38",
+            "vaddr": 662328,
+            "filesz": 2592,
+            "memsz": 11864,
+            "flags": "RW"
+          }
+        ],
+        "load_count": 4,
+        "span": 674192,
+        "interp": "/lib64/ld-linux-x86-64.so.2",
+        "gnu_stack": "RW"
+      },
+      "direct_needed": [
+        "libdl.so.2",
+        "libstdc++.so.6",
+        "libm.so.6",
+        "libgcc_s.so.1",
+        "libpthread.so.0",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ],
+      "versions": {
+        "CXXABI": "1.3",
+        "GLIBC": "2.17",
+        "GLIBCXX": "3.4.19"
+      }
+    },
+    "libxul.so": {
+      "path": "/tmp/opencode/firefox/firefox/libxul.so",
+      "bytes": 189717568,
+      "header": {
+        "type": "DYN",
+        "machine": "Advanced Micro Devices X86-64",
+        "entry": "0x0",
+        "phnum": 11
+      },
+      "program_headers": {
+        "loads": [
+          {
+            "offset": "0x000000",
+            "vaddr": 0,
+            "filesz": 54164508,
+            "memsz": 54164508,
+            "flags": "R"
+          },
+          {
+            "offset": "0x33a7c1c",
+            "vaddr": 54168604,
+            "filesz": 128893588,
+            "memsz": 128893588,
+            "flags": "R E"
+          },
+          {
+            "offset": "0xae93ec0",
+            "vaddr": 183066304,
+            "filesz": 5693176,
+            "memsz": 5693760,
+            "flags": "RW"
+          },
+          {
+            "offset": "0xb401db8",
+            "vaddr": 188763576,
+            "filesz": 963488,
+            "memsz": 1640648,
+            "flags": "RW"
+          }
+        ],
+        "load_count": 4,
+        "span": 190404224,
+        "interp": null,
+        "gnu_stack": "RW"
+      },
+      "direct_needed": [
+        "libmozsandbox.so",
+        "libnspr4.so",
+        "libplc4.so",
+        "libplds4.so",
+        "libgkcodecs.so",
+        "liblgpllibs.so",
+        "libnss3.so",
+        "libnssutil3.so",
+        "libsmime3.so",
+        "libmozsqlite3.so",
+        "libssl3.so",
+        "libmozgtk.so",
+        "libmozwayland.so",
+        "libresolv.so.2",
+        "libdl.so.2",
+        "libX11.so.6",
+        "libXcomposite.so.1",
+        "libXdamage.so.1",
+        "libXext.so.6",
+        "libXfixes.so.3",
+        "libXrandr.so.2",
+        "libXrender.so.1",
+        "libasound.so.2",
+        "libpthread.so.0",
+        "libc.so.6",
+        "ld-linux-x86-64.so.2",
+        "libm.so.6",
+        "libfreetype.so.6",
+        "libfontconfig.so.1",
+        "libgtk-3.so.0",
+        "libgdk-3.so.0",
+        "libpangocairo-1.0.so.0",
+        "libpango-1.0.so.0",
+        "libatk-1.0.so.0",
+        "libcairo-gobject.so.2",
+        "libcairo.so.2",
+        "libgdk_pixbuf-2.0.so.0",
+        "libgio-2.0.so.0",
+        "libgobject-2.0.so.0",
+        "libglib-2.0.so.0",
+        "librt.so.1",
+        "libdbus-1.so.3",
+        "libxcb-shm.so.0",
+        "libX11-xcb.so.1",
+        "libXcursor.so.1",
+        "libXi.so.6",
+        "libxcb.so.1",
+        "libstdc++.so.6",
+        "libgcc_s.so.1"
+      ],
+      "versions": {
+        "CXXABI": "1.3.7",
+        "GLIBC": "2.17",
+        "GLIBCXX": "3.4.19"
+      }
+    }
+  },
+  "bundled_needed": {
+    "libclearkey.so": [
+      "libnss3.so",
+      "libnssutil3.so",
+      "libsmime3.so",
+      "libmozsqlite3.so",
+      "libssl3.so",
+      "libstdc++.so.6",
+      "libm.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libfreeblpriv3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libgkcodecs.so": [
+      "libm.so.6",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "liblgpllibs.so": [
+      "libm.so.6",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6",
+      "ld-linux-x86-64.so.2"
+    ],
+    "libmozavcodec.so": [
+      "libgkcodecs.so",
+      "libmozavutil.so",
+      "libdl.so.2",
+      "libm.so.6",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libmozavutil.so": [
+      "libgkcodecs.so",
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libdl.so.2",
+      "libm.so.6",
+      "libstdc++.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libmozgtk.so": [
+      "libgtk-3.so.0",
+      "libgdk-3.so.0",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libmozinference.so": [
+      "libdl.so.2",
+      "libstdc++.so.6",
+      "libm.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6",
+      "ld-linux-x86-64.so.2"
+    ],
+    "libmozsandbox.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libdl.so.2",
+      "librt.so.1",
+      "libstdc++.so.6",
+      "libm.so.6",
+      "libgcc_s.so.1",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libmozsqlite3.so": [
+      "libdl.so.2",
+      "libm.so.6",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libmozwayland.so": [
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libnspr4.so": [
+      "libdl.so.2",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libnss3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libnssutil3.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libnssutil3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libonnxruntime.so": [
+      "libdl.so.2",
+      "librt.so.1",
+      "libpthread.so.0",
+      "libm.so.6",
+      "libgcc_s.so.1",
+      "libc.so.6",
+      "ld-linux-x86-64.so.2"
+    ],
+    "libplc4.so": [
+      "libnspr4.so",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libplds4.so": [
+      "libnspr4.so",
+      "libpthread.so.0",
+      "libc.so.6"
+    ],
+    "libsmime3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libnss3.so",
+      "libnssutil3.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libsoftokn3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libnssutil3.so",
+      "libmozsqlite3.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libssl3.so": [
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libnss3.so",
+      "libnssutil3.so",
+      "libpthread.so.0",
+      "libdl.so.2",
+      "libc.so.6"
+    ],
+    "libxul.so": [
+      "libmozsandbox.so",
+      "libnspr4.so",
+      "libplc4.so",
+      "libplds4.so",
+      "libgkcodecs.so",
+      "liblgpllibs.so",
+      "libnss3.so",
+      "libnssutil3.so",
+      "libsmime3.so",
+      "libmozsqlite3.so",
+      "libssl3.so",
+      "libmozgtk.so",
+      "libmozwayland.so",
+      "libresolv.so.2",
+      "libdl.so.2",
+      "libX11.so.6",
+      "libXcomposite.so.1",
+      "libXdamage.so.1",
+      "libXext.so.6",
+      "libXfixes.so.3",
+      "libXrandr.so.2",
+      "libXrender.so.1",
+      "libasound.so.2",
+      "libpthread.so.0",
+      "libc.so.6",
+      "ld-linux-x86-64.so.2",
+      "libm.so.6",
+      "libfreetype.so.6",
+      "libfontconfig.so.1",
+      "libgtk-3.so.0",
+      "libgdk-3.so.0",
+      "libpangocairo-1.0.so.0",
+      "libpango-1.0.so.0",
+      "libatk-1.0.so.0",
+      "libcairo-gobject.so.2",
+      "libcairo.so.2",
+      "libgdk_pixbuf-2.0.so.0",
+      "libgio-2.0.so.0",
+      "libgobject-2.0.so.0",
+      "libglib-2.0.so.0",
+      "librt.so.1",
+      "libdbus-1.so.3",
+      "libxcb-shm.so.0",
+      "libX11-xcb.so.1",
+      "libXcursor.so.1",
+      "libXi.so.6",
+      "libxcb.so.1",
+      "libstdc++.so.6",
+      "libgcc_s.so.1"
+    ]
+  },
+  "closure": {
+    "count": 90,
+    "libraries": {
+      "linux-vdso.so.1": "linux-vdso.so.1",
+      "libmozsandbox.so": "/tmp/opencode/firefox/firefox/libmozsandbox.so",
+      "libnspr4.so": "/tmp/opencode/firefox/firefox/libnspr4.so",
+      "libplc4.so": "/tmp/opencode/firefox/firefox/libplc4.so",
+      "libplds4.so": "/tmp/opencode/firefox/firefox/libplds4.so",
+      "libgkcodecs.so": "/tmp/opencode/firefox/firefox/libgkcodecs.so",
+      "liblgpllibs.so": "/tmp/opencode/firefox/firefox/liblgpllibs.so",
+      "libnss3.so": "/tmp/opencode/firefox/firefox/libnss3.so",
+      "libnssutil3.so": "/tmp/opencode/firefox/firefox/libnssutil3.so",
+      "libsmime3.so": "/tmp/opencode/firefox/firefox/libsmime3.so",
+      "libmozsqlite3.so": "/tmp/opencode/firefox/firefox/libmozsqlite3.so",
+      "libssl3.so": "/tmp/opencode/firefox/firefox/libssl3.so",
+      "libmozgtk.so": "/tmp/opencode/firefox/firefox/libmozgtk.so",
+      "libmozwayland.so": "/tmp/opencode/firefox/firefox/libmozwayland.so",
+      "libresolv.so.2": "/lib/x86_64-linux-gnu/libresolv.so.2",
+      "libdl.so.2": "/lib/x86_64-linux-gnu/libdl.so.2",
+      "libX11.so.6": "/lib/x86_64-linux-gnu/libX11.so.6",
+      "libXcomposite.so.1": "/lib/x86_64-linux-gnu/libXcomposite.so.1",
+      "libXdamage.so.1": "/lib/x86_64-linux-gnu/libXdamage.so.1",
+      "libXext.so.6": "/lib/x86_64-linux-gnu/libXext.so.6",
+      "libXfixes.so.3": "/lib/x86_64-linux-gnu/libXfixes.so.3",
+      "libXrandr.so.2": "/lib/x86_64-linux-gnu/libXrandr.so.2",
+      "libXrender.so.1": "/lib/x86_64-linux-gnu/libXrender.so.1",
+      "libasound.so.2": "/lib/x86_64-linux-gnu/libasound.so.2",
+      "libpthread.so.0": "/lib/x86_64-linux-gnu/libpthread.so.0",
+      "libc.so.6": "/lib/x86_64-linux-gnu/libc.so.6",
+      "/lib64/ld-linux-x86-64.so.2": "/lib64/ld-linux-x86-64.so.2",
+      "libm.so.6": "/lib/x86_64-linux-gnu/libm.so.6",
+      "libfreetype.so.6": "/lib/x86_64-linux-gnu/libfreetype.so.6",
+      "libfontconfig.so.1": "/lib/x86_64-linux-gnu/libfontconfig.so.1",
+      "libgtk-3.so.0": "/lib/x86_64-linux-gnu/libgtk-3.so.0",
+      "libgdk-3.so.0": "/lib/x86_64-linux-gnu/libgdk-3.so.0",
+      "libpangocairo-1.0.so.0": "/lib/x86_64-linux-gnu/libpangocairo-1.0.so.0",
+      "libpango-1.0.so.0": "/lib/x86_64-linux-gnu/libpango-1.0.so.0",
+      "libatk-1.0.so.0": "/lib/x86_64-linux-gnu/libatk-1.0.so.0",
+      "libcairo-gobject.so.2": "/lib/x86_64-linux-gnu/libcairo-gobject.so.2",
+      "libcairo.so.2": "/lib/x86_64-linux-gnu/libcairo.so.2",
+      "libgdk_pixbuf-2.0.so.0": "/lib/x86_64-linux-gnu/libgdk_pixbuf-2.0.so.0",
+      "libgio-2.0.so.0": "/lib/x86_64-linux-gnu/libgio-2.0.so.0",
+      "libgobject-2.0.so.0": "/lib/x86_64-linux-gnu/libgobject-2.0.so.0",
+      "libglib-2.0.so.0": "/lib/x86_64-linux-gnu/libglib-2.0.so.0",
+      "librt.so.1": "/lib/x86_64-linux-gnu/librt.so.1",
+      "libdbus-1.so.3": "/lib/x86_64-linux-gnu/libdbus-1.so.3",
+      "libxcb-shm.so.0": "/lib/x86_64-linux-gnu/libxcb-shm.so.0",
+      "libX11-xcb.so.1": "/lib/x86_64-linux-gnu/libX11-xcb.so.1",
+      "libXcursor.so.1": "/lib/x86_64-linux-gnu/libXcursor.so.1",
+      "libXi.so.6": "/lib/x86_64-linux-gnu/libXi.so.6",
+      "libxcb.so.1": "/lib/x86_64-linux-gnu/libxcb.so.1",
+      "libstdc++.so.6": "/lib/x86_64-linux-gnu/libstdc++.so.6",
+      "libgcc_s.so.1": "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "libz.so.1": "/lib/x86_64-linux-gnu/libz.so.1",
+      "libbz2.so.1.0": "/lib/x86_64-linux-gnu/libbz2.so.1.0",
+      "libpng16.so.16": "/lib/x86_64-linux-gnu/libpng16.so.16",
+      "libbrotlidec.so.1": "/lib/x86_64-linux-gnu/libbrotlidec.so.1",
+      "libexpat.so.1": "/lib/x86_64-linux-gnu/libexpat.so.1",
+      "libgmodule-2.0.so.0": "/lib/x86_64-linux-gnu/libgmodule-2.0.so.0",
+      "libharfbuzz.so.0": "/lib/x86_64-linux-gnu/libharfbuzz.so.0",
+      "libpangoft2-1.0.so.0": "/lib/x86_64-linux-gnu/libpangoft2-1.0.so.0",
+      "libfribidi.so.0": "/lib/x86_64-linux-gnu/libfribidi.so.0",
+      "libepoxy.so.0": "/lib/x86_64-linux-gnu/libepoxy.so.0",
+      "libatk-bridge-2.0.so.0": "/lib/x86_64-linux-gnu/libatk-bridge-2.0.so.0",
+      "libxkbcommon.so.0": "/lib/x86_64-linux-gnu/libxkbcommon.so.0",
+      "libwayland-client.so.0": "/lib/x86_64-linux-gnu/libwayland-client.so.0",
+      "libwayland-cursor.so.0": "/lib/x86_64-linux-gnu/libwayland-cursor.so.0",
+      "libwayland-egl.so.1": "/lib/x86_64-linux-gnu/libwayland-egl.so.1",
+      "libXinerama.so.1": "/lib/x86_64-linux-gnu/libXinerama.so.1",
+      "libthai.so.0": "/lib/x86_64-linux-gnu/libthai.so.0",
+      "libxcb-render.so.0": "/lib/x86_64-linux-gnu/libxcb-render.so.0",
+      "libpixman-1.so.0": "/lib/x86_64-linux-gnu/libpixman-1.so.0",
+      "libjpeg.so.8": "/lib/x86_64-linux-gnu/libjpeg.so.8",
+      "libmount.so.1": "/lib/x86_64-linux-gnu/libmount.so.1",
+      "libselinux.so.1": "/lib/x86_64-linux-gnu/libselinux.so.1",
+      "libffi.so.8": "/lib/x86_64-linux-gnu/libffi.so.8",
+      "libpcre2-8.so.0": "/lib/x86_64-linux-gnu/libpcre2-8.so.0",
+      "libsystemd.so.0": "/lib/x86_64-linux-gnu/libsystemd.so.0",
+      "libXau.so.6": "/lib/x86_64-linux-gnu/libXau.so.6",
+      "libXdmcp.so.6": "/lib/x86_64-linux-gnu/libXdmcp.so.6",
+      "libbrotlicommon.so.1": "/lib/x86_64-linux-gnu/libbrotlicommon.so.1",
+      "libgraphite2.so.3": "/lib/x86_64-linux-gnu/libgraphite2.so.3",
+      "libatspi.so.0": "/lib/x86_64-linux-gnu/libatspi.so.0",
+      "libdatrie.so.1": "/lib/x86_64-linux-gnu/libdatrie.so.1",
+      "libblkid.so.1": "/lib/x86_64-linux-gnu/libblkid.so.1",
+      "libcap.so.2": "/lib/x86_64-linux-gnu/libcap.so.2",
+      "libgcrypt.so.20": "/lib/x86_64-linux-gnu/libgcrypt.so.20",
+      "liblz4.so.1": "/lib/x86_64-linux-gnu/liblz4.so.1",
+      "liblzma.so.5": "/lib/x86_64-linux-gnu/liblzma.so.5",
+      "libzstd.so.1": "/lib/x86_64-linux-gnu/libzstd.so.1",
+      "libbsd.so.0": "/lib/x86_64-linux-gnu/libbsd.so.0",
+      "libgpg-error.so.0": "/lib/x86_64-linux-gnu/libgpg-error.so.0",
+      "libmd.so.0": "/lib/x86_64-linux-gnu/libmd.so.0"
+    },
+    "missing": []
+  },
+  "largest": [
+    {
+      "bytes": 189717568,
+      "path": "libxul.so"
+    },
+    {
+      "bytes": 59154729,
+      "path": "browser/omni.ja"
+    },
+    {
+      "bytes": 48500692,
+      "path": "omni.ja"
+    },
+    {
+      "bytes": 14458896,
+      "path": "libonnxruntime.so"
+    },
+    {
+      "bytes": 9360168,
+      "path": "libgkcodecs.so"
+    },
+    {
+      "bytes": 4456392,
+      "path": "crashreporter"
+    },
+    {
+      "bytes": 3937760,
+      "path": "libmozavcodec.so"
+    },
+    {
+      "bytes": 3447720,
+      "path": "crashhelper"
+    },
+    {
+      "bytes": 3109800,
+      "path": "libmozinference.so"
+    },
+    {
+      "bytes": 1559808,
+      "path": "libmozsqlite3.so"
+    },
+    {
+      "bytes": 1506304,
+      "path": "libfreeblpriv3.so"
+    },
+    {
+      "bytes": 1474284,
+      "path": "fonts/TwemojiMozilla.ttf"
+    },
+    {
+      "bytes": 830560,
+      "path": "libnss3.so"
+    },
+    {
+      "bytes": 698224,
+      "path": "pingsender"
+    },
+    {
+      "bytes": 686992,
+      "path": "libmozavutil.so"
+    }
+  ]
+}

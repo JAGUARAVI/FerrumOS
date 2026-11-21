@@ -1,0 +1,215 @@
+//! Interrupt descriptor table and vector dispatch.
+
+use crate::cpu;
+use crate::gdt;
+use crate::sync::IrqSpinLock;
+use core::arch::asm;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IdtEntry {
+    offset_low: u16,
+    selector: u16,
+    ist: u8,
+    type_attr: u8,
+    offset_mid: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl IdtEntry {
+    const fn empty() -> Self {
+        IdtEntry {
+            offset_low: 0,
+            selector: 0,
+            ist: 0,
+            type_attr: 0,
+            offset_mid: 0,
+            offset_high: 0,
+            reserved: 0,
+        }
+    }
+
+    fn set(&mut self, handler: u64, selector: u16, dpl: u8, ist: u8, interrupt_gate: bool) {
+        self.offset_low = handler as u16;
+        self.offset_mid = (handler >> 16) as u16;
+        self.offset_high = (handler >> 32) as u32;
+        self.selector = selector;
+        self.ist = ist & 7;
+        let gate = if interrupt_gate { 0x8e } else { 0x8f };
+        self.type_attr = gate | (dpl << 5);
+        self.reserved = 0;
+    }
+}
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    base: u64,
+}
+
+static mut IDT: [IdtEntry; 256] = [IdtEntry::empty(); 256];
+static mut IDTR: IdtPointer = IdtPointer { limit: 0, base: 0 };
+static IRQ_LOCK: IrqSpinLock = IrqSpinLock::new();
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TrapFrame {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub vector: u64,
+    pub error: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+impl TrapFrame {
+    pub fn is_user(&self) -> bool {
+        self.cs & 3 == 3
+    }
+}
+
+extern "C" {
+    static isr_table: [u64; 48];
+    fn isr_default();
+    fn isr128();
+}
+
+core::arch::global_asm!(include_str!("isr.s"));
+
+pub unsafe fn init() {
+    let idt = &mut *core::ptr::addr_of_mut!(IDT);
+    for e in idt.iter_mut() {
+        *e = IdtEntry::empty();
+    }
+    let table = &*core::ptr::addr_of!(isr_table);
+    for i in 0..48 {
+        let dpl = if i == 3 { 3 } else { 0 };
+        idt[i].set(table[i], gdt::KERNEL_CS, dpl, 0, true);
+    }
+    idt[0x80].set(isr128 as u64, gdt::KERNEL_CS, 3, 0, true);
+    idt[255].set(isr_default as u64, gdt::KERNEL_CS, 0, 0, true);
+
+    let idtr = &mut *core::ptr::addr_of_mut!(IDTR);
+    idtr.limit = (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16;
+    idtr.base = idt.as_ptr() as u64;
+    asm!("lidt [{}]", in(reg) idtr as *const IdtPointer, options(nomem, nostack));
+}
+
+#[no_mangle]
+pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
+    let f = unsafe { &mut *frame };
+    let vector = f.vector;
+    if vector < 32 {
+        exception(vector, f);
+    } else if (32..48).contains(&vector) {
+        irq(vector as u8 - 32, f);
+    } else if vector == 0x80 {
+        crate::syscall::dispatch(f);
+    } else {
+        kernel_panic(f, "unexpected interrupt vector");
+    }
+}
+
+fn exception(vector: u64, f: &mut TrapFrame) {
+    let name = match vector {
+        0 => "#DE divide error",
+        1 => "#DB debug",
+        2 => "#NMI",
+        3 => "#BP breakpoint",
+        4 => "#OF overflow",
+        5 => "#BR bound",
+        6 => "#UD invalid opcode",
+        7 => "#NM device not available",
+        8 => "#DF double fault",
+        10 => "#TS invalid TSS",
+        11 => "#NP segment not present",
+        12 => "#SS stack fault",
+        13 => "#GP general protection",
+        14 => "#PF page fault",
+        16 => "#MF x87 FPU",
+        17 => "#AC alignment check",
+        18 => "#MC machine check",
+        19 => "#XM SIMD exception",
+        20 => "#VE virtualization",
+        21 => "#CP control protection",
+        _ => "exception",
+    };
+    let cr2 = if vector == 14 {
+        unsafe { cpu::read_cr2() }
+    } else {
+        0
+    };
+    if f.is_user() {
+        crate::console::_print(format_args!(
+            "\n[user fault] {} error={:#x} rip={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x}\n",
+            name, f.error, f.rip, cr2,
+            unsafe { crate::cpu::read_cr3() },
+            unsafe { crate::cpu::read_cr4() },
+            unsafe { crate::cpu::rdmsr(0xC000_0080) },
+            f.cs
+        ));
+        let _g = IRQ_LOCK.lock();
+        crate::sched::kill_current(0x80 | vector as i32);
+        return;
+    }
+    crate::console::_print(format_args!(
+        "\n[kernel {}] vector={} error={:#x} rip={:#x} cr2={:#x} rsp={:#x}\n",
+        name, vector, f.error, f.rip, cr2, f.rsp
+    ));
+    kernel_panic(f, name);
+}
+
+fn kernel_panic(f: &TrapFrame, msg: &str) -> ! {
+    unsafe { cpu::cli() };
+    crate::serial::write_str("\n*** KERNEL EXCEPTION ***\n");
+    crate::sprintln!("{} vector={} err={:#x} rip={:#x} rsp={:#x}", msg, f.vector, f.error, f.rip, f.rsp);
+    crate::sprintln!("rax={:#x} rbx={:#x} rcx={:#x} rdx={:#x}", f.rax, f.rbx, f.rcx, f.rdx);
+    crate::sprintln!("rdi={:#x} rsi={:#x} rbp={:#x}", f.rdi, f.rsi, f.rbp);
+    crate::sprintln!("cs={:#x} rflags={:#x} ss={:#x}", f.cs, f.rflags, f.ss);
+    loop {
+        unsafe { cpu::halt() };
+    }
+}
+
+fn irq(irq: u8, f: &mut TrapFrame) {
+    if irq == 7 || irq == 15 {
+        if crate::pic::spurious(irq) {
+            return;
+        }
+    }
+    crate::pic::eoi(irq);
+    match irq {
+        0 => crate::pit::on_irq(f),
+        1 => crate::keyboard::on_irq(),
+        4 => crate::serial_input::on_irq(),
+        12 => crate::mouse::on_irq(),
+        _ => {}
+    }
+}
+
+pub fn enable_irq(irq: u8) {
+    let _g = IRQ_LOCK.lock();
+    crate::pic::unmask(irq);
+}
+
+pub fn disable_irq(irq: u8) {
+    let _g = IRQ_LOCK.lock();
+    crate::pic::mask(irq);
+}

@@ -1,0 +1,12 @@
+# Host-side fixture facts (not a FerrumOS run)
+file: ELF 64-bit LSB executable, x86-64, statically linked
+type: ET_EXEC
+entry: 0x4000b0
+phdr: 2 program headers at offset 64; first PT_LOAD includes FILEHDR PHDRS
+PT_LOAD: off=0x000000 vaddr=0x400000 filesz=0x001070 memsz=0x001070 R E
+AT_PHDR = 0x400040 (mapped inside the first PT_LOAD)
+dynamic section: none
+host stdout:
+  FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000
+  fixture: write/exit syscall path complete
+host exit status: 0

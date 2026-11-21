@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+<head>
+<title>BROWSER-HTTP-OK</title>
+<style>
+body { background-color:#0d1a14; color:#dcefe4; margin:0; padding:0; }
+.bar { background-color:#2fbf71; height:10px; margin:0 0 6px 0; }
+.hero { background-color:#143526; border:1px solid #2fbf71; border-radius:12px; padding:22px; margin:14px 0 12px 0; }
+.kicker { color:#7ef0ad; font-weight:bold; margin:0 0 4px 0; }
+h1 { color:#b9ffd6; margin:4px 0 8px 0; }
+.lead { color:#a9cbb9; margin:0 0 12px 0; }
+h2 { color:#87e6b0; margin:16px 0 7px 0; }
+.card { background-color:#11271d; border:1px solid #2b5a42; border-radius:10px; padding:13px; margin:0; }
+.muted { color:#7f9d8d; }
+.small { color:#6b8878; font-size:12px; }
+a { color:#76d7ff; }
+.btn { background-color:#1d4937; border:1px solid #3b8a63; border-radius:6px; padding:6px 10px; color:#d9ffe9; font-weight:bold; }
+pre { background-color:#0a1611; border:1px solid #2b5a42; border-radius:8px; padding:12px; color:#bdf0cf; }
+code { background-color:#163425; color:#ffe08a; }
+blockquote { border-left:3px solid #2fbf71; color:#9fc4b1; padding-left:12px; margin:10px 0; }
+table { width:100%; border:0; margin:4px 0 10px 0; }
+td { border:0; padding:6px; }
+ul { margin:6px 0 8px 0; }
+li { margin:3px 0; }
+hr { margin:14px 0; }
+</style>
+</head>
+<body>
+<div class="bar"></div>
+<div class="hero">
+<p class="kicker">HTTP 200 OK &middot; E1000 &middot; TCP</p>
+<h1>BROWSER-HTTP-OK</h1>
+<p class="lead">This styled page travelled through the FerrumOS e1000 driver, ARP, IPv4, TCP and the socket syscalls, was parsed by the in-browser HTML tokenizer and drawn into a 32bpp backbuffer.</p>
+<p><a class="btn" href="/second.html">Next</a> <a class="btn" href="/redir">Redirect</a> <a class="btn" href="about:ferrum">Home</a></p>
+</div>
+
+<h2>Network path evidenced by this page</h2>
+<table><tr>
+<td class="card"><h3>Transport</h3><p>DNS resolve, TCP connect, <code>GET / HTTP/1.1</code>, then <code>recv</code> until close. Status line and headers were parsed before the body.</p></td>
+<td class="card"><h3>Rendering</h3><p>CSS classes, 2x headings, rounded cards, table columns, inline code chips, <strong>bold</strong> and <em>italic</em> text, links and a green accent bar.</p></td>
+</tr></table>
+
+<h2>Test markers</h2>
+<ul>
+<li>Page title: <strong>BROWSER-HTTP-OK</strong></li>
+<li>Server: Python <code>http.server</code> on the host at <code>10.0.2.2:8000</code></li>
+<li>Browser status: <strong>HTTP 200 OK</strong></li>
+</ul>
+
+<pre>GET / HTTP/1.1
+Host: 10.0.2.2:8000
+Connection: close
+
+recv -> 200 OK -> text/html -> render</pre>
+
+<blockquote>The green bar at the top and the card border are exact pixel evidence that this is the served page, not the built-in about:ferrum demo.</blockquote>
+
+<table>
+<tr><th>Check</th><th>Value</th></tr>
+<tr><td>HTTP status</td><td><strong>200</strong></td></tr>
+<tr><td>Content type</td><td>text/html</td></tr>
+<tr><td>Body limit</td><td>1 MiB</td></tr>
+<tr><td>TLS</td><td class="muted">not attempted</td></tr>
+</table>
+
+<p class="small">FerrumOS browser HTTP fixture. &copy; 2026. <a href="https://example.com/">TLS link</a></p>
+</body>
+</html>

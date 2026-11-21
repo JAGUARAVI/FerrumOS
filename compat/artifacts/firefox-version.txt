@@ -1,0 +1,2 @@
+[923990] Sandbox: CanCreateUserNamespace() unshare(CLONE_NEWPID): EPERM
+Mozilla Firefox 160.0.1

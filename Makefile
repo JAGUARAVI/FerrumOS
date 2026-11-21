@@ -1,0 +1,416 @@
+# FerrumOS top-level build.
+#
+#   make            build everything (userland, initrd, kernel, loaders, disk images)
+#   make run        boot the BIOS image in QEMU (KVM when available)
+#   make run-uefi   boot the UEFI image with OVMF
+#   make test       BIOS + UEFI serial test suite (logs in build/)
+#   make help       list targets
+#
+# Artifacts land in build/ except the loaders (boot/uefi/BOOTX64.EFI and
+# boot/uefi/obj/) and cargo's own kernel/target/.  No sudo, no root, no network.
+
+SHELL := /bin/bash
+
+# ---- configuration -------------------------------------------------------
+BUILD        := build
+KERNEL_DIR   := kernel
+KERNEL_ELF   := $(KERNEL_DIR)/target/x86_64-unknown-none/release/ferrum-kernel
+KERNEL_BIN   := $(BUILD)/kernel.bin
+INITRD       := $(BUILD)/initrd.img
+STAGE1       := $(BUILD)/stage1.bin
+STAGE2       := $(BUILD)/stage2.bin
+UEFI_LOADER  := boot/uefi/BOOTX64.EFI
+ESP_IMG      := $(BUILD)/efi-fat.img
+FS_IMG       := $(BUILD)/ferrumfs.img
+BIOS_IMG     := $(BUILD)/ferrum-bios.img
+UEFI_IMG     := $(BUILD)/ferrum-uefi.img
+BOOT_STAMP   := $(BUILD)/.boot-stamp
+ESP_MB       := 64
+FS_MB        := 384
+DISK_MB      := 512
+QEMU         := qemu-system-x86_64
+
+OVMF_CODE := /usr/share/edk2/x64/OVMF_CODE.4m.fd
+OVMF_VARS := /usr/share/edk2/x64/OVMF_VARS.4m.fd
+
+# The desktop is a first-class user program; `make gui` boots it.
+DESKTOP_ELF := $(BUILD)/user/desktop.elf
+
+# Use KVM only when the device node is actually usable.  `-cpu host` is
+# required for KVM; TCG falls back to `-cpu max` for reproducible runs.
+KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
+
+# Source sets that drive each build step.
+USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
+               $(wildcard user/userlib.rs) \
+               user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
+KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
+               $(wildcard $(KERNEL_DIR)/src/linux_abi/*) \
+               $(KERNEL_DIR)/Cargo.toml $(KERNEL_DIR)/Cargo.lock \
+               $(KERNEL_DIR)/linker.ld $(KERNEL_DIR)/.cargo/config.toml
+LINUX_FIXTURE := compat/artifacts/linux-hello
+BOOT_SRCS   := boot/stage1.S boot/stage2.S tools/build_boot.sh
+UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
+               boot/uefi/trampoline.S boot/uefi/trampoline_blob.S \
+               boot/uefi/uefi.ld tools/build_uefi.sh
+
+.PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
+        test test-bios test-uefi test-selftest test-fs test-net test-linux \
+        test-threads test-gui test-gui-uefi test-browser test-usb gui screenshot verify clean distclean help
+
+# ---- primary targets -----------------------------------------------------
+
+all: image
+	@echo
+	@echo "FerrumOS images:"
+	@ls -lh $(BIOS_IMG) $(UEFI_IMG)
+	@echo "  boot: make run        (BIOS)"
+	@echo "        make run-uefi   (UEFI)"
+
+image: $(BIOS_IMG) $(UEFI_IMG)
+
+# ---- userland and initrd -------------------------------------------------
+# user/build.sh compiles user/programs/*.rs into build/user/*.elf and validates
+# each ELF (static ET_EXEC @ USER_BASE+4 MiB, no PT_INTERP, <=1 MiB).
+# mkinitrd.py then packs them plus /etc/motd and /etc/version.  The archive is
+# embedded in the kernel with include_bytes!, so it must exist before cargo.
+
+$(INITRD): $(USER_SRCS)
+	@mkdir -p $(BUILD)
+	@echo "[1-2/7] userland + initrd"
+	@set -eu; \
+	log=$(BUILD)/user-build.log; \
+	if ./user/build.sh >$$log 2>&1; then \
+	    cat $$log; \
+	else \
+	    cat $$log >&2; \
+	    echo "error: userland build failed (see $$log)" >&2; \
+	    exit 1; \
+	fi
+	@set -eu; python3 tools/mkinitrd.py -o $@
+# ---- kernel --------------------------------------------------------------
+# kernel/.cargo/config.toml pins x86_64-unknown-none, a static link at
+# 0x100000 and linker.ld.  The ELF is converted to the flat binary both
+# loaders expect.
+
+$(LINUX_FIXTURE): compat/linux_hello.S compat/linux_hello.ld compat/build-fixture.sh
+	@mkdir -p compat/artifacts
+	@sh compat/build-fixture.sh >/dev/null
+
+$(KERNEL_BIN): $(INITRD) $(KERNEL_SRCS) $(LINUX_FIXTURE)
+	@mkdir -p $(BUILD)
+	@echo "[3/7] kernel"
+	@set -eu; cd $(KERNEL_DIR) && cargo build --release
+	@set -eu; objcopy -O binary $(KERNEL_ELF) $@
+	@printf '      %s %s bytes\n' "$@" "$$(stat -c%s $@)"
+
+kernel: $(KERNEL_BIN)
+
+# ---- boot loaders --------------------------------------------------------
+# BIOS: 512-byte MBR + 64-sector stage2, built with gcc/ld/objcopy (32-bit).
+
+$(BOOT_STAMP): $(BOOT_SRCS)
+	@mkdir -p $(BUILD)
+	@echo "[4/7] BIOS stage1+stage2"
+	@set -eu; ./tools/build_boot.sh
+	@touch $@
+
+bios: $(BOOT_STAMP)
+
+# The stamp exists so the loaders are built once per source change; the two
+# binaries are real prerequisites of the disk images, so rebuild them if a
+# previous `make clean` or manual delete removed them.
+$(STAGE1) $(STAGE2): $(BOOT_STAMP)
+	@set -eu; [ -f $(STAGE1) ] && [ -f $(STAGE2) ] || ./tools/build_boot.sh
+
+# UEFI: freestanding PE32+ application built with clang + lld-link.
+$(UEFI_LOADER): $(UEFI_SRCS)
+	@echo "[5/7] UEFI loader"
+	@set -eu; bash tools/build_uefi.sh >/dev/null
+	@printf '      %s %s bytes\n' "$@" "$$(stat -c%s $@)"
+
+uefi: $(UEFI_LOADER)
+
+# ---- FerrumFS data partition ---------------------------------------------
+# A deterministic 384 MiB FerrumFS image is placed in MBR partition 2 (type
+# 0x99) by tools/mkdisk.py. It is written at LBA 135168 (66 MiB); the 64 MiB
+# ESP and the 512 MiB hybrid image leave room for it.  mkdisk copies payloads
+# sparsely, so the images stay small on disk.
+
+$(FS_IMG): tools/mkfs.py
+	@mkdir -p $(BUILD)
+	@echo "[5b/7] FerrumFS image ($(FS_MB) MiB)"
+	@python3 tools/mkfs.py $@ --size-mb $(FS_MB)
+
+fs: $(FS_IMG)
+	@python3 tools/mkfs.py $(FS_IMG) --size-mb $(FS_MB) --self-test
+
+# ---- FAT32 ESP -----------------------------------------------------------
+# 64 MiB FAT32 image with the UEFI loader and the kernel.  The same ESP is
+# embedded in both disk images, so one USB stick boots BIOS and UEFI machines.
+# An existing ESP is refreshed in place with mtools; otherwise it is created.
+
+$(ESP_IMG): $(KERNEL_BIN) $(UEFI_LOADER)
+	@mkdir -p $(BUILD)
+	@echo "[6/7] FAT32 ESP ($(ESP_MB) MiB)"
+	@set -eu; \
+	if [ ! -f $@ ] || ! mdir -i $@ ::/ >/dev/null 2>&1; then \
+	    rm -f $@; \
+	    truncate -s $(ESP_MB)M $@; \
+	    mkfs.vfat -F 32 -n FERRUMESP $@ >/dev/null; \
+	    mmd -i $@ ::/EFI; \
+	    mmd -i $@ ::/EFI/BOOT; \
+	else \
+	    mmd -i $@ ::/EFI 2>/dev/null || true; \
+	    mmd -i $@ ::/EFI/BOOT 2>/dev/null || true; \
+	fi; \
+	mcopy -o -i $@ $(UEFI_LOADER) ::/EFI/BOOT/BOOTX64.EFI; \
+	mcopy -o -i $@ $(KERNEL_BIN) ::/kernel.bin; \
+	printf '      ESP: '; mdir -i $@ ::/ | sed -n 's/^ *\([0-9][0-9]* files.*\)/\1/p'
+
+esp: $(ESP_IMG)
+
+# ---- disk images ---------------------------------------------------------
+# Hybrid 512 MiB images: LBA 0 MBR, LBA 1..64 stage2, LBA 128 kernel,
+# LBA 2048 FAT32 ESP (type 0xEF, bootable), LBA 135168 FerrumFS (type 0x99).
+# Both carry the ESP so either one boots on BIOS and UEFI firmware.
+
+$(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
+	@echo "[7/7] BIOS disk image"
+	@set -eu; python3 tools/mkdisk.py \
+	    --stage1 $(STAGE1) --stage2 $(STAGE2) --kernel $(KERNEL_BIN) \
+	    --efi $(ESP_IMG) --fs $(FS_IMG) --out $@ --size-mb $(DISK_MB)
+	@set -eu; python3 tests/net/fix_layout.py \
+	    --image $@ --kernel $(KERNEL_BIN) --esp $(ESP_IMG) --size-mb $(DISK_MB)
+
+$(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
+	@echo "[7/7] UEFI disk image"
+	@set -eu; python3 tools/mkdisk.py \
+	    --stage1 $(STAGE1) --stage2 $(STAGE2) --kernel $(KERNEL_BIN) \
+	    --efi $(ESP_IMG) --fs $(FS_IMG) --out $@ --size-mb $(DISK_MB)
+	@set -eu; python3 tests/net/fix_layout.py \
+	    --image $@ --kernel $(KERNEL_BIN) --esp $(ESP_IMG) --size-mb $(DISK_MB)
+
+# ---- run -----------------------------------------------------------------
+# `-serial stdio` gives a text console in the terminal as well as the
+# graphical window; the kernel drives both from the same input queue.
+
+run: $(BIOS_IMG)
+	@set -eu; \
+	if [ "$(KVM_OK)" = yes ]; then \
+	    echo "qemu: BIOS + KVM (-cpu host), 1 GiB"; \
+	    set -- -enable-kvm -cpu host; \
+	else \
+	    echo "qemu: BIOS + TCG (-cpu max), 1 GiB (enable KVM for speed)"; \
+	    set -- -cpu max; \
+	fi; \
+	exec $(QEMU) -M q35 "$$@" -m 1024 -smp 1 \
+	    -nic user,model=e1000 \
+	    -device virtio-tablet-pci \
+	    -drive file=$(BIOS_IMG),format=raw,if=ide \
+	    -serial stdio -no-reboot
+
+# UEFI boot with OVMF.  The VARS template is copied fresh every run, so the
+# system firmware image is never written to and Secure Boot stays off.
+
+run-uefi: $(UEFI_IMG)
+	@set -eu; \
+	if [ ! -f $(OVMF_CODE) ] || [ ! -f $(OVMF_VARS) ]; then \
+	    echo "error: OVMF not found at $(OVMF_CODE)" >&2; \
+	    echo "       install the 'ovmf' (Debian) or 'edk2-ovmf' (Arch) package" >&2; \
+	    exit 1; \
+	fi; \
+	cp -f $(OVMF_VARS) $(BUILD)/OVMF_VARS.run.fd; \
+	if [ "$(KVM_OK)" = yes ]; then \
+	    echo "qemu: UEFI + KVM (-cpu host), 1 GiB"; \
+	    set -- -enable-kvm -cpu host; \
+	else \
+	    echo "qemu: UEFI + TCG (-cpu max), 1 GiB"; \
+	    set -- -cpu max; \
+	fi; \
+	exec $(QEMU) -M q35 "$$@" -m 1024 -smp 1 \
+	    -nic user,model=e1000 \
+	    -device virtio-tablet-pci \
+	    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	    -drive if=pflash,format=raw,file=$(BUILD)/OVMF_VARS.run.fd \
+	    -drive file=$(UEFI_IMG),format=raw,if=ide \
+	    -serial stdio -no-reboot
+
+# ---- tests ---------------------------------------------------------------
+# The serial harness boots the image, drives the shell, checks every case in
+# tests/cases.txt, rejects panic markers, and saves a validated screenshot.
+# Both firmware paths are exercised; logs stay in build/ for inspection.
+
+test: test-selftest test-bios test-uefi
+	@echo
+	@echo "all test suites passed"
+
+test-selftest:
+	@echo "== harness selftest (mock guest, no QEMU)"
+	@set -eu; python3 tools/test_qemu.py --selftest
+
+test-bios: $(BIOS_IMG)
+	@echo "== BIOS serial test"
+	@set -eu; python3 tools/test_qemu.py \
+	    --image $(BIOS_IMG) --mode bios \
+	    --log $(BUILD)/test-bios.log \
+	    --screenshot $(BUILD)/test-bios.ppm
+
+test-uefi: $(UEFI_IMG)
+	@echo "== UEFI serial test"
+	@set -eu; python3 tools/test_qemu.py \
+	    --image $(UEFI_IMG) --mode uefi \
+	    --log $(BUILD)/test-uefi.log \
+	    --screenshot $(BUILD)/test-uefi.ppm
+
+# Networking end-to-end: boots with an emulated e1000 on QEMU user networking,
+# starts a host HTTP server, and checks net/ping/http/resolve over the serial
+# console. TCG is fine; this target never needs KVM.
+test-linux: $(BIOS_IMG)
+	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
+	@set -eu; python3 tests/linux/abi_test.py
+
+test-threads: $(BIOS_IMG)
+	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"
+	@set -eu; python3 tests/linux/threads_test.py
+
+hostfs: hostfs/src/main.rs $(KERNEL_DIR)/src/ferrumfs.rs
+	@set -eu; cd hostfs && cargo build --release
+
+test-net: $(BIOS_IMG)
+	@echo "== network end-to-end test (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/net_test.py \
+	    --image $(BIOS_IMG) --mode bios \
+	    --log $(BUILD)/net-bios.log \
+	    --screenshot $(BUILD)/net-bios.ppm
+
+# Desktop end-to-end test: boots, drives the GUI with synthetic mouse and
+# keyboard input through the QEMU monitor, and asserts on screenshots plus a
+# serial `dump` of the terminal scrollback.  It needs a graphical device
+# (`-vga std` for BIOS) and is much slower than the serial suite, so it is not
+# part of `make test`; run it explicitly.  KVM is used when available.
+# Screenshots: build/gui-*-bios.png, build/gui-*-uefi.png
+test-browser: $(BIOS_IMG)
+	@echo "== browser end-to-end test (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/browser/browser_test.py
+
+test-usb: $(BIOS_IMG)
+	@echo "== USB xHCI/HID test (BIOS, qemu-xhci, TCG)"
+	@set -eu; python3 tests/usb/usb_test.py \
+	    --image $(BIOS_IMG) --mode bios \
+	    --log $(BUILD)/usb-bios.log \
+	    --screenshot $(BUILD)/usb-bios.ppm
+
+test-fs: $(BIOS_IMG) hostfs
+	@echo "== FerrumFS large-file persistence test (pc/IDE)"
+	@set -eu; python3 tests/fs/hostfs_large_test.py
+	@set -eu; python3 tests/fs/persistence_test.py
+
+test-gui: $(BIOS_IMG)
+	@echo "== desktop test (BIOS)"
+	@set -eu; python3 user/gui/test_gui.py \
+	    --image $(BIOS_IMG) --mode bios
+
+test-gui-uefi: $(UEFI_IMG)
+	@echo "== desktop test (UEFI)"
+	@set -eu; \
+	if [ ! -f $(OVMF_CODE) ] || [ ! -f $(OVMF_VARS) ]; then \
+	    echo "error: OVMF not found at $(OVMF_CODE)" >&2; \
+	    echo "       install 'ovmf' (Debian) or 'edk2-ovmf' (Arch)" >&2; \
+	    exit 1; \
+	fi; \
+	python3 user/gui/test_gui.py \
+	    --image $(UEFI_IMG) --mode uefi
+
+# Structural check of a built image: MBR, partition table, kernel placement
+# and ESP contents.  One line per check, non-zero exit on any failure.
+verify: $(BIOS_IMG) $(UEFI_IMG)
+	@set -eu; ./tools/verify_image.sh $(BIOS_IMG) $(KERNEL_BIN) $(ESP_IMG)
+
+# ---- GUI helpers ---------------------------------------------------------
+# `make gui` boots /bin/desktop and saves a validated framebuffer screenshot.
+
+gui: $(BIOS_IMG) $(INITRD)
+	@set -eu; \
+	if [ ! -f $(DESKTOP_ELF) ]; then \
+	    echo "error: $(DESKTOP_ELF) is missing (it ships in user/programs/desktop.rs);" >&2; \
+	    echo "       see $(BUILD)/user-build.log" >&2; \
+	    exit 1; \
+	fi; \
+	printf 'send:gui\nsleep:3\n' > $(BUILD)/gui-cases.txt; \
+	python3 tools/test_qemu.py --image $(BIOS_IMG) \
+	    --commands $(BUILD)/gui-cases.txt \
+	    --log $(BUILD)/gui.log --screenshot $(BUILD)/gui.ppm; \
+	if command -v convert >/dev/null 2>&1; then \
+	    convert $(BUILD)/gui.ppm $(BUILD)/gui.png && echo "wrote $(BUILD)/gui.png"; \
+	elif command -v ffmpeg >/dev/null 2>&1; then \
+	    ffmpeg -loglevel error -y -i $(BUILD)/gui.ppm $(BUILD)/gui.png \
+	        && echo "wrote $(BUILD)/gui.png"; \
+	else \
+	    echo "wrote $(BUILD)/gui.ppm (install ImageMagick or ffmpeg for PNG)"; \
+	fi
+
+# Post-boot screenshot of the shell (works with or without a desktop).
+screenshot: $(BIOS_IMG)
+	@set -eu; \
+	printf 'uname\nexpect:(?i)ferrum\n' > $(BUILD)/screenshot-cases.txt; \
+	python3 tools/test_qemu.py --image $(BIOS_IMG) \
+	    --commands $(BUILD)/screenshot-cases.txt \
+	    --log $(BUILD)/screenshot.log --screenshot $(BUILD)/screenshot.ppm; \
+	if command -v convert >/dev/null 2>&1; then \
+	    convert $(BUILD)/screenshot.ppm $(BUILD)/screenshot.png \
+	        && echo "wrote $(BUILD)/screenshot.png"; \
+	elif command -v ffmpeg >/dev/null 2>&1; then \
+	    ffmpeg -loglevel error -y -i $(BUILD)/screenshot.ppm $(BUILD)/screenshot.png \
+	        && echo "wrote $(BUILD)/screenshot.png"; \
+	else \
+	    echo "wrote $(BUILD)/screenshot.ppm"; \
+	fi
+
+# ---- housekeeping --------------------------------------------------------
+# clean keeps sources, docs and logs but removes generated binaries/images.
+# distclean additionally drops cargo's target directory and all of build/.
+
+clean:
+	@set -eu; \
+	rm -f $(KERNEL_BIN) $(INITRD) $(STAGE1) $(STAGE2) $(ESP_IMG) \
+	      $(BIOS_IMG) $(UEFI_IMG) $(BOOT_STAMP) $(BUILD)/*.tmp; \
+	rm -rf $(BUILD)/user boot/uefi/obj; \
+	rm -f $(UEFI_LOADER); \
+	echo "clean: removed generated binaries and images"
+
+distclean: clean
+	@set -eu; \
+	rm -rf $(KERNEL_DIR)/target $(BUILD); \
+	echo "distclean: removed kernel/target and build/"
+
+# ---- help ----------------------------------------------------------------
+help:
+	@echo "FerrumOS build targets"
+	@echo
+	@echo "  make all           build userland, initrd, kernel, loaders, 2 disk images"
+	@echo "  make image         just the disk images (implies the rest)"
+	@echo "  make kernel        cargo build + objcopy -> build/kernel.bin"
+	@echo "  make bios          gcc/ld stage1+stage2"
+	@echo "  make uefi          clang/lld-link BOOTX64.EFI"
+	@echo "  make esp           64 MiB FAT32 ESP with BOOTX64.EFI + kernel.bin"
+	@echo "  make run           boot build/ferrum-bios.img (KVM if usable)"
+	@echo "  make run-uefi      boot build/ferrum-uefi.img with OVMF"
+	@echo "  make test          harness selftest + BIOS + UEFI serial suites"
+	@echo "  make test-bios     BIOS suite only   (build/test-bios.log)"
+	@echo "  make test-uefi     UEFI suite only   (build/test-uefi.log)"
+	@echo "  make test-selftest harness selftest against a mock guest"
+	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
+	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
+	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
+	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
+	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"
+	@echo "  make verify        check image layout and ESP contents"
+	@echo "  make screenshot    boot BIOS image, save build/screenshot.ppm"
+	@echo "  make gui           boot + start the desktop, save build/gui.png"
+	@echo "  make clean         remove generated binaries and images"
+	@echo "  make distclean     also remove kernel/target and build/"
+	@echo
+	@echo "Variables: QEMU=$(QEMU)  DISK_MB=$(DISK_MB)  ESP_MB=$(ESP_MB)  FS_MB=$(FS_MB)"

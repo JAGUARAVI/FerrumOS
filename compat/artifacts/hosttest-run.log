@@ -1,0 +1,36 @@
+== rustc ==
+rustc 1.100.0 (0ef1bc386 2026-11-09)
+== build ==
+== run ==
+
+running 25 tests
+test abi_wire_sizes_match_x86_64_linux ... ok
+linux_abi host tests: 378 syscall numbers, 137 validated specs, 34 proc paths, 14 dev nodes
+test auxv_builder_has_required_keys_and_null_terminator ... ok
+test dispatcher_argument_kinds_cover_mmap_and_clone3 ... ok
+test cli_summary ... ok
+test dispatcher_rejects_bad_pointers_before_handler ... ok
+test dispatcher_rejects_width_invalid_fd_and_zero_len_null ... ok
+test dispatcher_unknown_syscall_returns_enosys ... ok
+test elf_accepts_et_dyn_and_pt_interp ... ok
+test elf_accepts_low_static_fixture_and_derives_at_phdr ... ok
+real fixture: 4856 bytes, entry=0x4000b0, load=[0x400000,0x401070), phdr=0x400040
+test elf_load_segments_helper_counts_loads ... ok
+test elf_parses_real_linked_fixture_if_present ... ok
+test elf_rejects_bad_segment_alignment_and_range ... ok
+test elf_rejects_malformed_headers ... ok
+test errno_negates_exactly_once ... ok
+test fd_table_close_range_and_standard_streams ... ok
+test fd_table_lowest_free_dup_and_cloexec ... ok
+test low_pml4_plan_and_user_vm_plan_are_consistent ... ok
+test pmm_bitmap_shrink_makes_the_low_window_feasible ... ok
+test proc_sys_dev_classification_uses_components ... ok
+test initial_stack_has_argc_argv_envp_auxv_and_alignment ... ok
+test signal_validation_matches_linux_rules ... ok
+test syscall_entry_contract_is_correct_for_ferrum_gdt ... ok
+test syscall_table_is_sorted_unique_and_covers_core_numbers ... ok
+test syscall_specs_are_sorted_and_reference_real_numbers ... ok
+test user_range_and_canonical_checks ... ok
+
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

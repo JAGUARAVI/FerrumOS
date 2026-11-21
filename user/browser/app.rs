@@ -1,0 +1,1654 @@
+// The browser application: state, navigation, chrome, input and rendering.
+
+use crate::gfx;
+use crate::html::{self, Node, NONE};
+use crate::js;
+use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD, F_ITALIC, F_UNDERLINE};
+use crate::page;
+use crate::util::{eq_ci, starts_with, trim, Buf};
+
+const HTML_CAP: usize = 1_200_000;
+const TEXT_CAP: usize = 300_000;
+const NODE_CAP: usize = 900;
+const HISTORY_MAX: usize = 24;
+
+static mut HTML_BUF: [u8; HTML_CAP] = [0; HTML_CAP];
+static mut TEXT_BUF: [u8; TEXT_CAP] = [0; TEXT_CAP];
+static mut NODES: [Node; NODE_CAP] = [Node::empty(); NODE_CAP];
+
+fn bulk() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(HTML_BUF) }
+}
+fn texts() -> &'static [u8] {
+    unsafe { &*core::ptr::addr_of!(TEXT_BUF) }
+}
+fn texts_mut() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(TEXT_BUF) }
+}
+fn nodes_mut() -> &'static mut [Node; NODE_CAP] {
+    unsafe { &mut *core::ptr::addr_of_mut!(NODES) }
+}
+fn nodes_ref() -> &'static [Node; NODE_CAP] {
+    unsafe { &*core::ptr::addr_of!(NODES) }
+}
+
+pub const TOOLBAR_H: i32 = 46;
+pub const PAGEBAR_H: i32 = 26;
+pub const STATUS_H: i32 = 26;
+
+const C_BG: u32 = 0x0a0d13;
+const C_TOOL_TOP: u32 = 0x171e2a;
+const C_TOOL_BOT: u32 = 0x10151e;
+const C_LINE: u32 = 0x252e3d;
+const C_PAGEBAR: u32 = 0x0b1019;
+const C_INK: u32 = 0xdbe4f0;
+const C_MUTED: u32 = 0x8b98ad;
+const C_FAINT: u32 = 0x626f84;
+const C_AMBER: u32 = 0xe8a33d;
+const C_AMBER_HI: u32 = 0xf7c46b;
+const C_BLUE: u32 = 0x5aa9e6;
+const C_GREEN: u32 = 0x7ec699;
+const C_RED: u32 = 0xe0685f;
+const C_FIELD: u32 = 0x0b0f16;
+const C_FIELD_FOCUS: u32 = 0x0e141e;
+const C_HOVER: u32 = 0x202a3a;
+
+#[derive(Clone, Copy)]
+struct Hist {
+    url: [u8; 512],
+    len: u16,
+    scroll: i32,
+}
+
+impl Hist {
+    const fn new() -> Self {
+        Hist {
+            url: [0; 512],
+            len: 0,
+            scroll: 0,
+        }
+    }
+}
+
+pub struct Browser {
+    cx: i32,
+    cy: i32,
+    last_buttons: u8,
+    dragging_scroll: bool,
+    drag_off: i32,
+
+    url: [u8; 512],
+    url_len: usize,
+    url_caret: usize,
+    url_focus: bool,
+    url_selected: bool,
+
+    current: [u8; 512],
+    current_len: usize,
+    title: [u8; 128],
+    title_len: usize,
+    status: [u8; 200],
+    status_len: usize,
+
+    hist: [Hist; HISTORY_MAX],
+    hist_n: usize,
+    hist_pos: usize,
+
+    scroll: i32,
+    max_scroll: i32,
+    page_h: i32,
+    page_nodes: usize,
+    page_body: u16,
+    page_bytes: usize,
+    page_kind: u8, // 0 about, 1 file, 2 http, 3 error
+    http_status: u16,
+    error: bool,
+    tls: bool,
+    load_ms: u64,
+    js_scripts: usize,
+    js_writes: usize,
+    js_mutations: usize,
+    js_errors: usize,
+
+    hover_btn: u8,
+    hover_link: u16,
+    clock: [u8; 12],
+    clock_len: usize,
+    last_clock: u64,
+    last_blink: u64,
+
+    dirty: bool,
+    pub quit: bool,
+}
+
+impl Browser {
+    pub const fn new() -> Self {
+        Browser {
+            cx: 0,
+            cy: 0,
+            last_buttons: 0,
+            dragging_scroll: false,
+            drag_off: 0,
+            url: [0; 512],
+            url_len: 0,
+            url_caret: 0,
+            url_focus: false,
+            url_selected: false,
+            current: [0; 512],
+            current_len: 0,
+            title: [0; 128],
+            title_len: 0,
+            status: [0; 200],
+            status_len: 0,
+            hist: [Hist::new(); HISTORY_MAX],
+            hist_n: 0,
+            hist_pos: 0,
+            scroll: 0,
+            max_scroll: 0,
+            page_h: 0,
+            page_nodes: 0,
+            page_body: 0,
+            page_bytes: 0,
+            page_kind: 0,
+            http_status: 0,
+            error: false,
+            tls: false,
+            load_ms: 0,
+            js_scripts: 0,
+            js_writes: 0,
+            js_mutations: 0,
+            js_errors: 0,
+            hover_btn: 0,
+            hover_link: 0,
+            clock: [0; 12],
+            clock_len: 0,
+            last_clock: 0,
+            last_blink: 0,
+            dirty: true,
+            quit: false,
+        }
+    }
+
+    pub fn start(&mut self, initial: &[u8]) {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        self.cx = sw / 2;
+        self.cy = sh / 2;
+        self.tick_clock(true);
+        let url: &[u8] = if initial.is_empty() { b"about:ferrum" } else { initial };
+        self.navigate(url, true);
+        self.log_geometry();
+        self.dirty = true;
+    }
+
+    pub fn run(&mut self) -> i32 {
+        let mut events = [crate::InputEvent {
+            kind: 0,
+            code: 0,
+            scancode: 0,
+            pressed: 0,
+            buttons: 0,
+            _pad: 0,
+            dx: 0,
+            dy: 0,
+        }; 48];
+        loop {
+            let n = crate::input(&mut events, 40);
+            if n > 0 {
+                for ev in events.iter().take(n as usize) {
+                    self.handle(ev);
+                }
+            }
+            if self.quit {
+                return 0;
+            }
+            let ticked = self.tick_clock(false);
+            if self.dirty || ticked {
+                self.draw();
+                self.dirty = false;
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // navigation
+    // -----------------------------------------------------------------------
+
+    fn navigate(&mut self, input: &[u8], push: bool) {
+        let mut norm = Buf::<512>::new();
+        if !normalize_url(input, &mut norm) {
+            self.page_kind = 3;
+            self.error = true;
+            self.set_status(b"URL is too long or empty");
+            self.set_url_display(b"about:ferrum");
+            self.dirty = true;
+            return;
+        }
+        if push {
+            if self.hist_n > 0 {
+                self.hist[self.hist_pos].scroll = self.scroll;
+            }
+            if self.hist_n == 0 {
+                self.hist_pos = 0;
+                self.hist_n = 1;
+            } else if self.hist_pos + 1 < HISTORY_MAX {
+                self.hist_pos += 1;
+                self.hist_n = self.hist_pos + 1;
+            } else {
+                let mut i = 1;
+                while i < HISTORY_MAX {
+                    self.hist[i - 1] = self.hist[i];
+                    i += 1;
+                }
+                self.hist_pos = HISTORY_MAX - 1;
+                self.hist_n = HISTORY_MAX;
+            }
+            let h = &mut self.hist[self.hist_pos];
+            h.len = norm.n.min(511) as u16;
+            h.url[..h.len as usize].copy_from_slice(&norm.d[..h.len as usize]);
+            h.scroll = 0;
+        }
+        self.set_url_display(norm.as_bytes());
+        self.url_focus = false;
+        self.url_selected = false;
+        self.load(norm.as_bytes());
+    }
+
+    fn go_back(&mut self) {
+        if self.hist_pos == 0 || self.hist_n == 0 {
+            return;
+        }
+        self.hist[self.hist_pos].scroll = self.scroll;
+        self.hist_pos -= 1;
+        let h = self.hist[self.hist_pos];
+        let mut url = [0u8; 512];
+        let n = h.len as usize;
+        url[..n].copy_from_slice(&h.url[..n]);
+        self.set_url_display(&url[..n]);
+        self.load(&url[..n]);
+        self.scroll = h.scroll.clamp(0, self.max_scroll);
+        self.dirty = true;
+    }
+
+    fn go_forward(&mut self) {
+        if self.hist_n == 0 || self.hist_pos + 1 >= self.hist_n {
+            return;
+        }
+        self.hist[self.hist_pos].scroll = self.scroll;
+        self.hist_pos += 1;
+        let h = self.hist[self.hist_pos];
+        let mut url = [0u8; 512];
+        let n = h.len as usize;
+        url[..n].copy_from_slice(&h.url[..n]);
+        self.set_url_display(&url[..n]);
+        self.load(&url[..n]);
+        self.scroll = h.scroll.clamp(0, self.max_scroll);
+        self.dirty = true;
+    }
+
+    fn reload(&mut self) {
+        let mut url = [0u8; 512];
+        let n = self.current_len;
+        url[..n].copy_from_slice(&self.current[..n]);
+        let keep = self.scroll;
+        self.load(&url[..n]);
+        self.scroll = keep.clamp(0, self.max_scroll);
+        self.dirty = true;
+    }
+
+    fn load(&mut self, url: &[u8]) {
+        let start = crate::uptime();
+        let mut status = Buf::<192>::new();
+        let mut kind = 0u8;
+        let mut err = false;
+        let mut tls = false;
+        let mut http = 0u16;
+        let mut final_url = [0u8; 512];
+        let mut final_len = 0usize;
+        let len: usize;
+
+        if prefix_ci(url, b"https://") {
+            tls = true;
+            err = true;
+            kind = 3;
+            status.push_str("TLS unsupported");
+            len = {
+                let d = bulk();
+                page::put_error(
+                    d,
+                    b"TLS is not supported",
+                    b"TLS is not supported",
+                    b"Ferrum Browser speaks plain HTTP/1.1 only. It has no TLS library and no certificate store, so an https:// address is refused immediately instead of hanging on a handshake. Page scripts run in a compact in-tree ES5-subset engine.",
+                    b"Try an http:// address, file:///etc/motd, or the built-in about:ferrum page.",
+                    url,
+                )
+            };
+        } else if prefix_ci(url, b"file://") {
+            let mut path = Buf::<512>::new();
+            file_path(url, &mut path);
+            let n = {
+                let d = bulk();
+                crate::fs::read_file(path.as_bytes(), d)
+            };
+            if n < 0 {
+                err = true;
+                kind = 3;
+                status.push_str("file error");
+                len = {
+                    let d = bulk();
+                    page::put_error(
+                        d,
+                        b"File not found",
+                        b"Could not open that file",
+                        vfs_error(n),
+                        b"Check the path. The read-only initrd contains /etc/motd, /etc/version and /bin. Use file:///etc/motd for a demo.",
+                        path.as_bytes(),
+                    )
+                };
+            } else {
+                let n = n as usize;
+                kind = 1;
+                let is_html = {
+                    let d = bulk();
+                    looks_html(&d[..n])
+                };
+                len = if is_html {
+                    n
+                } else {
+                    let mut title = Buf::<96>::new();
+                    title_from_path(path.as_bytes(), &mut title);
+                    let d = bulk();
+                    page::wrap_plain(d, n, title.as_bytes(), n)
+                };
+                status.push_str("file");
+            }
+        } else if prefix_ci(url, b"http://") {
+            let res = {
+                let d = bulk();
+                crate::net::http_get(url, d)
+            };
+            if res.err != 0 || (!res.ok && res.body_len == 0) {
+                err = true;
+                kind = 3;
+                tls = res.err == crate::net::E_TLS;
+                http = res.status;
+                if tls {
+                    status.push_str("TLS unsupported");
+                } else if res.err == crate::net::E_NET
+                    || res.err == crate::net::E_RESOLVE
+                    || res.err == crate::net::E_CONNECT
+                {
+                    status.push_str("network error");
+                } else {
+                    status.push_str("http error");
+                }
+                len = {
+                    let d = bulk();
+                    if tls {
+                        page::put_error(
+                            d,
+                            b"TLS is not supported",
+                            b"TLS is not supported",
+                            b"The server redirected to https://, which this browser cannot speak. No TLS handshake is attempted; the page fails cleanly.",
+                            b"Try an http:// mirror or a local file.",
+                            url,
+                        )
+                    } else {
+                        page::put_error(
+                            d,
+                            b"Network error",
+                            b"Could not load the page",
+                            crate::net::err_str(res.err),
+                            b"HTTP needs an e1000 NIC and the FerrumOS socket syscalls. The built-in about:ferrum page and file:// URLs work offline.",
+                            url,
+                        )
+                    }
+                };
+            } else {
+                kind = 2;
+                http = res.status;
+                err = res.status >= 400;
+                final_len = res.final_len;
+                if final_len > 0 {
+                    final_url[..final_len].copy_from_slice(&res.final_url[..final_len]);
+                }
+                let ct = res.content_type();
+                let plain = crate::util::find_ci(ct, b"text/plain").is_some();
+                let mut n = res.body_len;
+                let is_html = if plain {
+                    false
+                } else {
+                    let d = bulk();
+                    looks_html(&d[..n])
+                };
+                if !is_html && n > 0 {
+                    let mut title = Buf::<96>::new();
+                    if final_len > 0 {
+                        title_from_url(&final_url[..final_len], &mut title);
+                    } else {
+                        title_from_url(url, &mut title);
+                    }
+                    let d = bulk();
+                    n = page::wrap_plain(d, n, title.as_bytes(), n);
+                }
+                len = n;
+                status.push_str("HTTP ");
+                status.u64(res.status as u64);
+                if res.reason_len > 0 {
+                    status.push(b' ');
+                    status.push_bytes(&res.reason[..res.reason_len]);
+                }
+                if res.truncated {
+                    status.push_str(" (truncated)");
+                }
+            }
+        } else if prefix_ci(url, b"about:") {
+            if eq_ci(url, b"about:ferrum") || eq_ci(url, b"about:home") || eq_ci(url, b"about:") {
+                kind = 0;
+                status.push_str("about");
+                let d = bulk();
+                len = page::put_about(d);
+            } else if eq_ci(url, b"about:blank") {
+                kind = 0;
+                status.push_str("about");
+                let d = bulk();
+                len = page::put_error(
+                    d,
+                    b"about:blank",
+                    b"about:blank",
+                    b"This page is intentionally empty.",
+                    b"Navigate with Ctrl+L, or return to about:ferrum.",
+                    b"about:blank",
+                );
+            } else {
+                kind = 3;
+                err = true;
+                status.push_str("unknown about URL");
+                let d = bulk();
+                len = page::put_error(
+                    d,
+                    b"Unknown about page",
+                    b"No such built-in page",
+                    b"Only about:ferrum and about:blank exist in this browser.",
+                    b"Use the Home card on about:ferrum.",
+                    url,
+                );
+            }
+        } else {
+            kind = 3;
+            err = true;
+            status.push_str("unsupported scheme");
+            len = {
+                let d = bulk();
+                page::put_error(
+                    d,
+                    b"Unsupported URL scheme",
+                    b"Only http, file and about are supported",
+                    b"HTTPS is refused with an explicit TLS error. Other schemes (ftp, gopher, mailto) are not implemented.",
+                    b"Type an http:// or file:// address.",
+                    url,
+                )
+            };
+        }
+
+        self.page_kind = kind;
+        self.error = err;
+        self.tls = tls;
+        self.http_status = http;
+        self.page_bytes = len;
+
+        if final_len > 0 && final_len <= 512 {
+            self.current[..final_len].copy_from_slice(&final_url[..final_len]);
+            self.current_len = final_len;
+            if self.hist_n > 0 {
+                let h = &mut self.hist[self.hist_pos];
+                h.len = final_len.min(511) as u16;
+                h.url[..h.len as usize].copy_from_slice(&final_url[..h.len as usize]);
+            }
+            self.set_url_display(&final_url[..final_len]);
+        }
+
+        self.scroll = 0;
+        self.render_page(len);
+        self.set_status(status.as_bytes());
+        self.load_ms = crate::uptime().saturating_sub(start);
+        self.dirty = true;
+        self.log_load();
+    }
+
+    fn render_page(&mut self, len: usize) {
+        let mut len = len.min(HTML_CAP);
+        // First parse: gives scripts a DOM to query (getElementById) and gives
+        // the HTML parser its usual title/style bookkeeping.
+        let mut res = {
+            let d = bulk();
+            let src = &d[..len];
+            html::parse(src, nodes_mut(), texts_mut())
+        };
+        let stats = {
+            let d = bulk();
+            js::run(&d[..len], nodes_ref(), res.count)
+        };
+        // document.write(): splice each script's output after its own
+        // </script> tag, then reparse so the injected markup is laid out.
+        if js::has_writes() {
+            let new_len = {
+                let d = bulk();
+                js::rewrite_in_place(d, len)
+            };
+            if new_len != len && new_len <= HTML_CAP {
+                len = new_len;
+                res = {
+                    let d = bulk();
+                    let src = &d[..len];
+                    html::parse(src, nodes_mut(), texts_mut())
+                };
+            }
+        }
+        {
+            let d = bulk();
+            let src = &d[..len];
+            crate::css::reset_rules();
+            crate::css::parse_style_blocks(src);
+            let nodes = nodes_mut();
+            crate::css::resolve(&mut nodes[..res.count], src);
+        }
+        // element.textContent / innerHTML setters land as one text node per
+        // target element; resolve styles again so it inherits correctly.
+        let dom_changed = {
+            let d = bulk();
+            js::apply_dom(nodes_mut(), &mut res.count, texts_mut(), &d[..len])
+        };
+        if dom_changed {
+            let d = bulk();
+            let src = &d[..len];
+            let nodes = nodes_mut();
+            crate::css::resolve(&mut nodes[..res.count], src);
+        }
+        self.page_nodes = res.count;
+        self.page_body = res.body;
+        self.js_scripts = stats.scripts;
+        self.js_writes = stats.writes;
+        self.js_mutations = stats.mutations;
+        self.js_errors = stats.errors;
+        let mut title = Buf::<128>::new();
+        if !js::title().is_empty() {
+            title.push_bytes(js::title());
+        } else {
+            title.push_bytes(html::title());
+            if title.n == 0 {
+                title_from_url(&self.current[..self.current_len], &mut title);
+            }
+        }
+        if title.n == 0 {
+            title.push_str("FerrumOS Browser");
+        }
+        self.title_len = title.n.min(127);
+        self.title[..self.title_len].copy_from_slice(&title.d[..self.title_len]);
+
+        let (_, _, _, vh, left, cw) = self.geometry();
+        let h = {
+            let d = bulk();
+            let src = &d[..len];
+            let nodes = nodes_ref();
+            let text = texts();
+            layout::run(
+                &nodes[..res.count],
+                text,
+                src,
+                res.body,
+                left,
+                cw,
+            )
+        };
+        self.page_h = h;
+        self.max_scroll = (h - vh).max(0);
+        self.scroll = self.scroll.clamp(0, self.max_scroll);
+        self.log_links();
+    }
+
+    fn set_url_display(&mut self, url: &[u8]) {
+        let n = url.len().min(511);
+        self.url[..n].copy_from_slice(&url[..n]);
+        self.url_len = n;
+        self.url_caret = n;
+        // `current` follows the URL that is actually loaded; load() updates it
+        // again if an HTTP redirect supplied a final URL.
+        self.current[..n].copy_from_slice(&url[..n]);
+        self.current_len = n;
+    }
+
+    fn set_status(&mut self, s: &[u8]) {
+        let n = s.len().min(199);
+        self.status[..n].copy_from_slice(&s[..n]);
+        self.status_len = n;
+    }
+
+    // -----------------------------------------------------------------------
+    // serial diagnostics (used by tests/ and humans on the serial console)
+    // -----------------------------------------------------------------------
+
+    fn log_geometry(&self) {
+        let (_, vy, vw, vh, _, _) = self.geometry();
+        let (ux, uy, uw, uh) = self.url_rect(gfx::width());
+        let mut b = Buf::<256>::new();
+        b.push_str("[browsergeom] ");
+        b.u64(gfx::width() as u64);
+        b.push(b'x');
+        b.u64(gfx::height() as u64);
+        b.push_str(" viewport@0,");
+        b.u64(vy as u64);
+        b.push(b',');
+        b.u64(vw as u64);
+        b.push(b',');
+        b.u64(vh as u64);
+        b.push_str(" url@");
+        b.u64(ux as u64);
+        b.push(b',');
+        b.u64(uy as u64);
+        b.push(b',');
+        b.u64(uw as u64);
+        b.push(b',');
+        b.u64(uh as u64);
+        b.push_str(" toolbar_h=46 status_h=26\n");
+        crate::write_all(1, b.as_bytes());
+    }
+
+    fn log_load(&self) {
+        let mut b = Buf::<900>::new();
+        b.push_str("[browser] url=");
+        b.push_bytes(&self.url[..self.url_len]);
+        b.push_str(" status=");
+        match self.page_kind {
+            0 => b.push_str("about"),
+            1 => b.push_str("file"),
+            2 => b.u64(self.http_status as u64),
+            _ => {
+                if self.tls {
+                    b.push_str("tls")
+                } else {
+                    b.push_str("error")
+                }
+            }
+        }
+        b.push_str(" bytes=");
+        b.u64(self.page_bytes as u64);
+        b.push_str(" title=");
+        b.push_bytes(&self.title[..self.title_len]);
+        b.push_str(" ms=");
+        b.u64(self.load_ms);
+        b.push_str(" js=");
+        b.u64(self.js_scripts as u64);
+        b.push(b'/');
+        b.u64(self.js_writes as u64);
+        b.push(b'/');
+        b.u64(self.js_mutations as u64);
+        b.push(b'/');
+        b.u64(self.js_errors as u64);
+        if self.error {
+            b.push_str(" error");
+        }
+        b.push(b'\n');
+        crate::write_all(1, b.as_bytes());
+
+        let mut j = Buf::<256>::new();
+        j.push_str("[browserjs] scripts=");
+        j.u64(self.js_scripts as u64);
+        j.push_str(" writes=");
+        j.u64(self.js_writes as u64);
+        j.push_str(" mutations=");
+        j.u64(self.js_mutations as u64);
+        j.push_str(" errors=");
+        j.u64(self.js_errors as u64);
+        j.push_str(" title_override=");
+        if js::title().is_empty() {
+            j.push_str("no");
+        } else {
+            j.push_str("yes");
+        }
+        j.push(b'\n');
+        crate::write_all(1, j.as_bytes());
+    }
+
+    fn log_links(&self) {
+        let cmds = layout::cmds();
+        let nodes = nodes_ref();
+        let d = bulk();
+        let mut shown = 0usize;
+        let mut id = 0usize;
+        while id < self.page_nodes && shown < 8 {
+            let n = &nodes[id];
+            if n.kind == html::KIND_ELEM && n.tag == html::T_A && n.href_len > 0 {
+                let mut found: Option<&Cmd> = None;
+                for c in cmds {
+                    if c.link as usize == id && c.kind == C_TEXT {
+                        found = Some(c);
+                        break;
+                    }
+                }
+                if let Some(c) = found {
+                    let mut b = Buf::<360>::new();
+                    b.push_str("[browserlink] ");
+                    b.u64(id as u64);
+                    b.push(b' ');
+                    b.u64(c.x as u64);
+                    b.push(b' ');
+                    b.u64(c.y as u64);
+                    b.push(b' ');
+                    b.u64(c.w as u64);
+                    b.push(b' ');
+                    b.u64(c.h as u64);
+                    b.push_str(" href=");
+                    b.push_bytes(&d[n.href_off as usize..n.href_off as usize + n.href_len as usize]);
+                    b.push(b'\n');
+                    crate::write_all(1, b.as_bytes());
+                    shown += 1;
+                }
+            }
+            id += 1;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // layout / chrome geometry
+    // -----------------------------------------------------------------------
+
+    fn geometry(&self) -> (i32, i32, i32, i32, i32, i32) {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        let vy = TOOLBAR_H + PAGEBAR_H;
+        let vh = (sh - vy - STATUS_H).max(120);
+        let cw = (sw - 64).clamp(320, 1060);
+        let left = (sw - cw) / 2;
+        (0, vy, sw, vh, left, cw)
+    }
+
+    fn btn_rect(&self, i: u8) -> (i32, i32, i32, i32) {
+        let x = 46 + (i as i32 - 1) * 34;
+        (x, 8, 30, 30)
+    }
+
+    fn url_rect(&self, sw: i32) -> (i32, i32, i32, i32) {
+        (152, 8, (sw - 152 - 74 - 12).max(80), 30)
+    }
+
+    fn mode_rect(&self, sw: i32) -> (i32, i32, i32, i32) {
+        (sw - 74, 13, 60, 21)
+    }
+
+    fn scrollbar_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.max_scroll <= 0 || self.page_h <= 0 {
+            return None;
+        }
+        let (_, vy, vw, vh, _, _) = self.geometry();
+        let track_h = vh;
+        let thumb_h = (vh * vh / self.page_h).max(36).min(vh);
+        let travel = (track_h - thumb_h).max(1);
+        let ty = vy + (self.scroll * travel / self.max_scroll.max(1)).clamp(0, travel);
+        Some((vw - 9, ty, 7, thumb_h))
+    }
+
+    fn point_in(&self, x: i32, y: i32, r: (i32, i32, i32, i32)) -> bool {
+        x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+    }
+
+    fn link_at(&self, mx: i32, my: i32) -> u16 {
+        let (_, vy, vw, vh, _, _) = self.geometry();
+        if mx < 0 || mx >= vw || my < vy || my >= vy + vh {
+            return 0;
+        }
+        let cmds = layout::cmds();
+        let mut i = cmds.len();
+        while i > 0 {
+            i -= 1;
+            let c = &cmds[i];
+            if c.link == 0 || c.kind != C_TEXT {
+                continue;
+            }
+            let sy = vy + c.y - self.scroll;
+            if mx >= c.x && mx < c.x + c.w.max(2) && my >= sy && my < sy + c.h.max(8) {
+                return c.link;
+            }
+        }
+        0
+    }
+
+    // -----------------------------------------------------------------------
+    // input
+    // -----------------------------------------------------------------------
+
+    fn handle(&mut self, ev: &crate::InputEvent) {
+        if ev.kind == crate::EV_MOUSE || ev.kind == crate::EV_MOUSE_ABS {
+            let sw = gfx::width();
+            let sh = gfx::height();
+            if ev.kind == crate::EV_MOUSE {
+                self.cx = (self.cx + ev.dx as i32).clamp(0, sw - 1);
+                self.cy = (self.cy - ev.dy as i32).clamp(0, sh - 1);
+            } else {
+                self.cx = (ev.dx as i32).clamp(0, sw - 1);
+                self.cy = (ev.dy as i32).clamp(0, sh - 1);
+            }
+            let left = ev.buttons & 1 != 0;
+            let was = self.last_buttons & 1 != 0;
+            if left && !was {
+                self.press();
+            } else if left && was {
+                if self.dragging_scroll {
+                    self.drag_scroll_to(self.cy);
+                }
+            } else if !left && was {
+                self.dragging_scroll = false;
+            }
+            self.last_buttons = ev.buttons;
+            self.update_hover();
+            self.dirty = true;
+        } else if ev.kind == crate::EV_KEY && ev.pressed != 0 {
+            self.key(ev.code, ev.scancode);
+        }
+    }
+
+    fn update_hover(&mut self) {
+        let sw = gfx::width();
+        let old_btn = self.hover_btn;
+        let old_link = self.hover_link;
+        self.hover_btn = 0;
+        if self.cy < TOOLBAR_H {
+            if self.point_in(self.cx, self.cy, self.btn_rect(1)) {
+                self.hover_btn = 1;
+            } else if self.point_in(self.cx, self.cy, self.btn_rect(2)) {
+                self.hover_btn = 2;
+            } else if self.point_in(self.cx, self.cy, self.btn_rect(3)) {
+                self.hover_btn = 3;
+            } else if self.point_in(self.cx, self.cy, self.url_rect(sw)) {
+                self.hover_btn = 4;
+            }
+        }
+        self.hover_link = if self.dragging_scroll {
+            0
+        } else {
+            self.link_at(self.cx, self.cy)
+        };
+        if old_btn != self.hover_btn || old_link != self.hover_link {
+            self.dirty = true;
+        }
+    }
+
+    fn press(&mut self) {
+        let sw = gfx::width();
+        if self.point_in(self.cx, self.cy, self.btn_rect(1)) {
+            self.go_back();
+            return;
+        }
+        if self.point_in(self.cx, self.cy, self.btn_rect(2)) {
+            self.go_forward();
+            return;
+        }
+        if self.point_in(self.cx, self.cy, self.btn_rect(3)) {
+            self.reload();
+            return;
+        }
+        if self.point_in(self.cx, self.cy, self.url_rect(sw)) {
+            self.focus_url();
+            return;
+        }
+        let (_, vy, vw, vh, _, _) = self.geometry();
+        if self.cx >= vw - 11 && self.cy >= vy && self.cy < vy + vh && self.max_scroll > 0 {
+            if let Some((_, ty, _, th)) = self.scrollbar_rect() {
+                if self.cy >= ty && self.cy < ty + th {
+                    self.drag_off = self.cy - ty;
+                } else {
+                    self.drag_off = th / 2;
+                }
+                self.dragging_scroll = true;
+                self.drag_scroll_to(self.cy);
+            }
+            return;
+        }
+        if self.cy >= vy && self.cy < vy + vh {
+            let link = self.link_at(self.cx, self.cy);
+            if link != 0 {
+                self.click_link(link);
+            } else {
+                self.url_focus = false;
+                self.url_selected = false;
+            }
+        } else {
+            self.url_focus = false;
+            self.url_selected = false;
+        }
+        self.dirty = true;
+    }
+
+    fn drag_scroll_to(&mut self, y: i32) {
+        let (_, vy, _, vh, _, _) = self.geometry();
+        let thumb_h = (vh * vh / self.page_h.max(1)).max(36).min(vh);
+        let travel = (vh - thumb_h).max(1);
+        let yy = (y - vy - self.drag_off).clamp(0, travel);
+        self.scroll = (yy * self.max_scroll / travel).clamp(0, self.max_scroll);
+        self.dirty = true;
+    }
+
+    fn click_link(&mut self, id: u16) {
+        if id as usize >= self.page_nodes {
+            return;
+        }
+        let node = nodes_ref()[id as usize];
+        if node.href_len == 0 {
+            return;
+        }
+        let d = bulk();
+        let href = &d[node.href_off as usize..node.href_off as usize + node.href_len as usize];
+        let mut target = Buf::<512>::new();
+        if !self.resolve_href(href, &mut target) {
+            return;
+        }
+        let mut url = [0u8; 512];
+        let n = target.n.min(511);
+        url[..n].copy_from_slice(&target.d[..n]);
+        self.navigate(&url[..n], true);
+    }
+
+    fn resolve_href(&self, href: &[u8], out: &mut Buf<512>) -> bool {
+        let href = trim(href);
+        if href.is_empty() || href[0] == b'#' {
+            return false;
+        }
+        if href.len() >= 2 && &href[..2] == b"//" {
+            out.push_str("http:");
+            out.push_bytes(href);
+            return out.n < 511;
+        }
+        if prefix_ci(href, b"http://")
+            || prefix_ci(href, b"https://")
+            || prefix_ci(href, b"file://")
+            || prefix_ci(href, b"about:")
+        {
+            out.push_bytes(href);
+            return out.n < 511;
+        }
+        if prefix_ci(&self.current[..self.current_len], b"file://") {
+            if href[0] == b'/' {
+                out.push_str("file://");
+                out.push_bytes(href);
+                return true;
+            }
+            let base = &self.current[..self.current_len];
+            let cut = base.iter().rposition(|&b| b == b'/').map(|i| i + 1).unwrap_or(base.len());
+            out.push_bytes(&base[..cut]);
+            out.push_bytes(href);
+            return out.n < 511;
+        }
+        if prefix_ci(&self.current[..self.current_len], b"http://") {
+            let base = &self.current[..self.current_len];
+            if href[0] == b'/' {
+                let host_end = base[7..].iter().position(|&b| b == b'/').map(|i| i + 7).unwrap_or(base.len());
+                out.push_bytes(&base[..host_end]);
+                out.push_bytes(href);
+                return out.n < 511;
+            }
+            let cut = base.iter().rposition(|&b| b == b'/').map(|i| i + 1).unwrap_or(base.len());
+            out.push_bytes(&base[..cut]);
+            out.push_bytes(href);
+            return out.n < 511;
+        }
+        out.push_bytes(href);
+        true
+    }
+
+    fn focus_url(&mut self) {
+        self.url_focus = true;
+        self.url_selected = true;
+        self.url_caret = self.url_len;
+        self.dirty = true;
+    }
+
+    fn key(&mut self, code: u8, scancode: u8) {
+        if code == 0x11 {
+            // Ctrl+Q (the PS/2 layer maps ctrl+q to 0x11)
+            self.quit = true;
+            return;
+        }
+        if code == 0x0c {
+            self.focus_url();
+            return;
+        }
+        if code == 0x12 {
+            self.reload();
+            return;
+        }
+        if self.url_focus {
+            self.url_key(code, scancode);
+            return;
+        }
+        if code == 0x1b {
+            return;
+        }
+        match scancode {
+            0x49 => self.scroll_by(-(self.geometry().3 as i32) * 4 / 5),
+            0x51 => self.scroll_by(self.geometry().3 as i32 * 4 / 5),
+            0x47 => self.scroll_to(0),
+            0x4f => self.scroll_to(self.max_scroll),
+            _ => {}
+        }
+        match code {
+            crate::KEY_UP => self.scroll_by(-56),
+            crate::KEY_DOWN => self.scroll_by(56),
+            b' ' => self.scroll_by(self.geometry().3 as i32 * 4 / 5),
+            b'/' => self.focus_url(),
+            0x09 => self.focus_url(),
+            _ => {}
+        }
+    }
+
+    fn url_key(&mut self, code: u8, scancode: u8) {
+        match code {
+            0x0d | 0x0a => {
+                let mut url = [0u8; 512];
+                let n = self.url_len;
+                url[..n].copy_from_slice(&self.url[..n]);
+                self.url_focus = false;
+                self.url_selected = false;
+                if n == 0 {
+                    self.set_status(b"empty address");
+                } else {
+                    self.navigate(&url[..n], true);
+                }
+            }
+            0x1b => {
+                self.url_focus = false;
+                self.url_selected = false;
+            }
+            0x09 => {
+                self.url_focus = false;
+                self.url_selected = false;
+            }
+            0x08 => {
+                if self.url_selected {
+                    self.url_len = 0;
+                    self.url_caret = 0;
+                    self.url_selected = false;
+                } else if self.url_caret > 0 {
+                    let mut i = self.url_caret - 1;
+                    while i + 1 < self.url_len {
+                        self.url[i] = self.url[i + 1];
+                        i += 1;
+                    }
+                    self.url_len -= 1;
+                    self.url_caret -= 1;
+                }
+            }
+            0x7f => {
+                if self.url_selected {
+                    self.url_len = 0;
+                    self.url_caret = 0;
+                    self.url_selected = false;
+                } else if self.url_caret < self.url_len {
+                    let mut i = self.url_caret;
+                    while i + 1 < self.url_len {
+                        self.url[i] = self.url[i + 1];
+                        i += 1;
+                    }
+                    self.url_len -= 1;
+                }
+            }
+            0x01 => {
+                self.url_selected = true;
+            }
+            0x15 => {
+                self.url_len = 0;
+                self.url_caret = 0;
+                self.url_selected = false;
+            }
+            0x82 => {
+                self.url_selected = false;
+                if self.url_caret > 0 {
+                    self.url_caret -= 1;
+                }
+            }
+            0x83 => {
+                self.url_selected = false;
+                if self.url_caret < self.url_len {
+                    self.url_caret += 1;
+                }
+            }
+            b if (0x20..=0x7e).contains(&b) => {
+                if self.url_selected {
+                    self.url_len = 0;
+                    self.url_caret = 0;
+                    self.url_selected = false;
+                }
+                if self.url_len < 511 {
+                    let mut i = self.url_len;
+                    while i > self.url_caret {
+                        self.url[i] = self.url[i - 1];
+                        i -= 1;
+                    }
+                    self.url[self.url_caret] = b;
+                    self.url_len += 1;
+                    self.url_caret += 1;
+                }
+            }
+            _ => {}
+        }
+        match scancode {
+            0x47 => {
+                self.url_caret = 0;
+                self.url_selected = false;
+            }
+            0x4f => {
+                self.url_caret = self.url_len;
+                self.url_selected = false;
+            }
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
+    fn scroll_by(&mut self, d: i32) {
+        self.scroll_to(self.scroll + d);
+    }
+
+    fn scroll_to(&mut self, v: i32) {
+        self.scroll = v.clamp(0, self.max_scroll);
+        self.dirty = true;
+    }
+
+    fn tick_clock(&mut self, force: bool) -> bool {
+        let now = crate::uptime();
+        let mut changed = false;
+        if force || now.saturating_sub(self.last_clock) >= 500 {
+            self.last_clock = now;
+            let mut buf = [0u8; 64];
+            let n = crate::time(&mut buf);
+            if n > 0 {
+                let n = n as usize;
+                let end = buf[..n].iter().position(|&b| b == b'\n').unwrap_or(n);
+                if end >= 8 {
+                    let s = end - 8;
+                    self.clock[..8].copy_from_slice(&buf[s..end]);
+                    self.clock_len = 8;
+                } else {
+                    self.clock[..n.min(12)].copy_from_slice(&buf[..n.min(12)]);
+                    self.clock_len = n.min(12);
+                }
+                changed = true;
+            }
+        }
+        let phase = (now / 500) & 1;
+        if phase != self.last_blink {
+            self.last_blink = phase;
+            if self.url_focus {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    // -----------------------------------------------------------------------
+    // drawing
+    // -----------------------------------------------------------------------
+
+    fn draw(&self) {
+        if !gfx::ready() {
+            return;
+        }
+        let (_, vy, vw, vh, left, cw) = self.geometry();
+        gfx::fill_rect(0, 0, gfx::width(), gfx::height(), gfx::c(C_BG));
+
+        // page colour (body background when the page declares one)
+        let mut page_bg = gfx::c(0x0d1117);
+        if self.page_nodes > 0 && (self.page_body as usize) < self.page_nodes {
+            let st = nodes_ref()[self.page_body as usize].style;
+            if st.bg_set {
+                page_bg = gfx::c(st.bg);
+            }
+        }
+        gfx::fill_rect(0, vy, vw, vh, page_bg);
+        gfx::set_clip(0, vy, vw, vh);
+        let cmds = layout::cmds();
+        let text = texts();
+        let d = bulk();
+        for cmd in cmds {
+            let sy = vy + cmd.y - self.scroll;
+            if sy + cmd.h < vy || sy > vy + vh {
+                continue;
+            }
+            self.draw_cmd(cmd, cmd.x, sy, text, d);
+        }
+        gfx::reset_clip();
+        let _ = (left, cw);
+
+        self.draw_scrollbar();
+        self.draw_toolbar();
+        self.draw_pagebar();
+        self.draw_status();
+        gfx::cursor(self.cx, self.cy);
+        gfx::blit();
+    }
+
+    fn draw_cmd(&self, cmd: &Cmd, x: i32, y: i32, text: &[u8], d: &[u8]) {
+        match cmd.kind {
+            layout::C_FILL => {
+                gfx::fill_rect(x, y, cmd.w, cmd.h, gfx::c(cmd.color));
+            }
+            layout::C_ROUND => {
+                gfx::fill_round(x, y, cmd.w, cmd.h, cmd.radius as i32, gfx::c(cmd.color));
+            }
+            C_OUTLINE | C_ROUND_OUTLINE => {
+                let t = (cmd.flags as i32).max(1);
+                let mut k = 0;
+                while k < t {
+                    if cmd.kind == C_ROUND_OUTLINE {
+                        gfx::round_outline(
+                            x + k,
+                            y + k,
+                            cmd.w - 2 * k,
+                            cmd.h - 2 * k,
+                            (cmd.radius as i32 - k).max(0),
+                            gfx::c(cmd.color),
+                        );
+                    } else {
+                        gfx::rect_outline(
+                            x + k,
+                            y + k,
+                            cmd.w - 2 * k,
+                            cmd.h - 2 * k,
+                            gfx::c(cmd.color),
+                        );
+                    }
+                    k += 1;
+                }
+            }
+            C_TEXT => {
+                let off = cmd.off as usize;
+                let len = cmd.len as usize;
+                if off >= text.len() {
+                    return;
+                }
+                let end = (off + len).min(text.len());
+                let s = &text[off..end];
+                let hovered = cmd.link != 0 && cmd.link == self.hover_link;
+                let color = if hovered {
+                    gfx::c(C_AMBER_HI)
+                } else {
+                    gfx::c(cmd.color)
+                };
+                let bold = cmd.flags & F_BOLD != 0;
+                let italic = cmd.flags & F_ITALIC != 0;
+                gfx::text_styled(x, y, s, color, cmd.scale as i32, bold, italic);
+                if cmd.flags & F_UNDERLINE != 0 {
+                    let uy = y + 16 * cmd.scale as i32 + 1;
+                    gfx::fill_rect(x, uy, cmd.w, 1, color);
+                    if hovered {
+                        gfx::fill_rect(x, uy + 1, cmd.w, 1, color);
+                    }
+                }
+            }
+            C_IMG => {
+                let off = cmd.off as usize;
+                let len = cmd.len as usize;
+                let alt = if off < d.len() {
+                    &d[off..(off + len).min(d.len())]
+                } else {
+                    b""
+                };
+                draw_image_placeholder(x, y, cmd.w, cmd.h, cmd.radius as i32, alt);
+            }
+            _ => {}
+        }
+    }
+
+    fn draw_scrollbar(&self) {
+        let (_, vy, vw, vh, _, _) = self.geometry();
+        if self.max_scroll <= 0 {
+            return;
+        }
+        gfx::fill_rect(vw - 10, vy, 10, vh, gfx::c(0x0a0e15));
+        gfx::vline(vw - 10, vy, vh, gfx::c(0x1b2230));
+        if let Some((x, y, w, h)) = self.scrollbar_rect() {
+            let col = if self.dragging_scroll { C_AMBER_HI } else { 0x39455a };
+            gfx::fill_round(x, y, w, h, 3, gfx::c(col));
+        }
+    }
+
+    fn draw_toolbar(&self) {
+        let sw = gfx::width();
+        gfx::grad_v(0, 0, sw, TOOLBAR_H, gfx::c(C_TOOL_TOP), gfx::c(C_TOOL_BOT));
+        gfx::hline(0, TOOLBAR_H - 1, sw, gfx::c(C_LINE));
+
+        // brand mark
+        gfx::fill_round(13, 11, 24, 24, 7, gfx::c(0x2a2012));
+        gfx::logo_diamond(25, 23, 9, gfx::c(C_AMBER_HI), gfx::c(0xb37521));
+
+        let back_ok = self.hist_pos > 0;
+        let fwd_ok = self.hist_n > 0 && self.hist_pos + 1 < self.hist_n;
+        self.draw_nav_btn(1, back_ok, |x, y, c| gfx::icon_back(x, y, c));
+        self.draw_nav_btn(2, fwd_ok, |x, y, c| gfx::icon_forward(x, y, c));
+        self.draw_nav_btn(3, true, |x, y, c| gfx::icon_reload(x + 7, y + 7, c));
+
+        let (ux, uy, uw, uh) = self.url_rect(sw);
+        let border = if self.url_focus {
+            gfx::c(C_AMBER)
+        } else if self.hover_btn == 4 {
+            gfx::c(0x3a4b65)
+        } else {
+            gfx::c(0x2b3547)
+        };
+        gfx::fill_round(ux, uy, uw, uh, 7, border);
+        let fill = if self.url_focus {
+            gfx::c(C_FIELD_FOCUS)
+        } else {
+            gfx::c(C_FIELD)
+        };
+        gfx::fill_round(ux + 1, uy + 1, uw - 2, uh - 2, 6, fill);
+        if self.url_focus {
+            gfx::hline(ux + 8, uy + uh - 2, uw - 16, gfx::c(0x5a3a16));
+        }
+        gfx::icon_globe(ux + 14, uy + 15, gfx::c(if self.url_focus { C_AMBER } else { C_FAINT }));
+
+        let tx = ux + 28;
+        let max_chars = ((uw - 40) / 8).max(1) as usize;
+        let mut start = 0usize;
+        if self.url_caret >= max_chars {
+            start = self.url_caret + 1 - max_chars;
+        }
+        let show_end = (start + max_chars).min(self.url_len);
+        if self.url_selected && self.url_focus {
+            let vis = (show_end - start) as i32;
+            gfx::fill_rect(tx - 2, uy + 5, vis * 8 + 4, uh - 10, gfx::c(0x233a57));
+        }
+        let col = if self.url_focus { C_INK } else { 0xaeb9cb };
+        gfx::text(tx, uy + 7, &self.url[start..show_end], gfx::c(col), 1);
+        if self.url_focus && !self.url_selected {
+            if (crate::uptime() / 500) & 1 == 0 {
+                let caret_x = tx + ((self.url_caret - start) as i32) * 8;
+                gfx::fill_rect(caret_x, uy + 6, 2, uh - 12, gfx::c(C_AMBER_HI));
+            }
+        }
+
+        // mode chip
+        let (mx, my, mw, mh) = self.mode_rect(sw);
+        let (label, dot) = match self.page_kind {
+            2 => (b"HTTP".as_slice(), C_GREEN),
+            1 => (b"FILE".as_slice(), C_BLUE),
+            3 => {
+                if self.tls {
+                    (b"TLS".as_slice(), C_RED)
+                } else {
+                    (b"ERR".as_slice(), C_RED)
+                }
+            }
+            _ => (b"ABOUT".as_slice(), C_AMBER),
+        };
+        gfx::fill_round(mx, my, mw, mh, 9, gfx::c(0x2a1f16));
+        gfx::circle(mx + 10, my + mh / 2, 3, gfx::c(dot));
+        gfx::text(mx + 18, my + 3, label, gfx::c(0xc9d2e2), 1);
+    }
+
+    fn draw_nav_btn<F: Fn(i32, i32, u32)>(&self, i: u8, enabled: bool, draw_icon: F) {
+        let (x, y, w, h) = self.btn_rect(i);
+        if self.hover_btn == i && enabled {
+            gfx::fill_round(x, y, w, h, 6, gfx::c(C_HOVER));
+        }
+        let col = if enabled { C_INK } else { 0x4a5467 };
+        draw_icon(x + 10, y + 8, gfx::c(col));
+    }
+
+    fn draw_pagebar(&self) {
+        let sw = gfx::width();
+        let y = TOOLBAR_H;
+        gfx::fill_rect(0, y, sw, PAGEBAR_H, gfx::c(C_PAGEBAR));
+        gfx::hline(0, y + PAGEBAR_H - 1, sw, gfx::c(0x1a2230));
+        gfx::fill_rect(10, y + 7, 2, 12, gfx::c(C_AMBER));
+        gfx::text_clip(18, y + 5, &self.title[..self.title_len], gfx::c(0xd3dbe8), (sw / 2 - 28).max(120), 1);
+        // right side: load status
+        let status = &self.status[..self.status_len];
+        let maxw = ((sw / 2).max(180)) as usize;
+        let mut n = status.len();
+        if n * 8 > maxw {
+            n = (maxw / 8).max(0);
+        }
+        let sx = (sw - 14 - n as i32 * 8).max(sw / 2);
+        let col = if self.error {
+            C_RED
+        } else if self.page_kind == 2 {
+            C_GREEN
+        } else {
+            C_MUTED
+        };
+        gfx::text(sx, y + 5, &status[..n], gfx::c(col), 1);
+    }
+
+    fn draw_status(&self) {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        let y = sh - STATUS_H;
+        gfx::fill_rect(0, y, sw, STATUS_H, gfx::c(C_PAGEBAR));
+        gfx::hline(0, y, sw, gfx::c(0x1a2230));
+        let dot = if self.error {
+            C_RED
+        } else if self.page_kind == 2 {
+            C_GREEN
+        } else {
+            C_AMBER
+        };
+        gfx::circle(14, y + 13, 3, gfx::c(dot));
+        gfx::text(24, y + 5, b"Ferrum Browser", gfx::c(C_AMBER_HI), 1);
+        let mode: &[u8] = match self.page_kind {
+            0 => b"| built-in demo",
+            1 => b"| local file",
+            2 => b"| network",
+            _ => b"| error page",
+        };
+        gfx::text(24 + 14 * 8, y + 5, mode, gfx::c(C_MUTED), 1);
+        let mut mid = Buf::<64>::new();
+        mid.u64(self.page_bytes as u64);
+        mid.push_str(" B");
+        if self.page_h > 0 {
+            mid.push_str(" | ");
+            mid.u64(self.page_h as u64);
+            mid.push_str(" px page");
+        }
+        gfx::text(sw / 2 - 24, y + 5, mid.as_bytes(), gfx::c(C_FAINT), 1);
+        if self.clock_len > 0 {
+            gfx::text(sw - 14 - self.clock_len as i32 * 8, y + 5, &self.clock[..self.clock_len], gfx::c(C_INK), 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+fn prefix_ci(s: &[u8], p: &[u8]) -> bool {
+    s.len() >= p.len() && eq_ci(&s[..p.len()], p)
+}
+
+fn normalize_url(input: &[u8], out: &mut Buf<512>) -> bool {
+    let s = trim(input);
+    if s.is_empty() {
+        out.push_str("about:ferrum");
+        return true;
+    }
+    if s.len() >= 512 {
+        return false;
+    }
+    if prefix_ci(s, b"about:") || prefix_ci(s, b"http://") || prefix_ci(s, b"https://") || prefix_ci(s, b"file://") {
+        out.push_bytes(s);
+        return true;
+    }
+    if s.len() >= 2 && &s[..2] == b"//" {
+        out.push_str("http:");
+        out.push_bytes(s);
+        return out.n < 511;
+    }
+    if s[0] == b'/' {
+        out.push_str("file://");
+        out.push_bytes(s);
+        return out.n < 511;
+    }
+    let mut colon = None;
+    let mut i = 0usize;
+    while i < s.len() {
+        if s[i] == b'/' {
+            break;
+        }
+        if s[i] == b':' {
+            colon = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    if let Some(c) = colon {
+        if c > 0 && c + 1 < s.len() && s[c + 1] == b'/' {
+            out.push_bytes(s);
+            return out.n < 511;
+        }
+    }
+    out.push_str("http://");
+    out.push_bytes(s);
+    out.n < 511
+}
+
+fn file_path(url: &[u8], out: &mut Buf<512>) -> usize {
+    let mut rest = if prefix_ci(url, b"file://") { &url[7..] } else { url };
+    if rest.starts_with(b"//") {
+        // file://host/path: this kernel has no remote file hosts; treat the
+        // rest as a local path.
+        rest = &rest[1..];
+    }
+    if rest.is_empty() {
+        out.push(b'/');
+        return 1;
+    }
+    if rest[0] != b'/' {
+        out.push(b'/');
+    }
+    out.push_bytes(rest);
+    out.n
+}
+
+fn looks_html(d: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < d.len() && matches!(d[i], b' ' | b'\t' | b'\r' | b'\n' | 0xef | 0xbb | 0xbf) {
+        i += 1;
+    }
+    if i >= d.len() || d[i] != b'<' || i + 1 >= d.len() {
+        return false;
+    }
+    let b = d[i + 1];
+    b.is_ascii_alphabetic() || b == b'!' || b == b'/' || b == b'?'
+}
+
+fn title_from_path<const N: usize>(path: &[u8], out: &mut Buf<N>) {
+    let p = trim(path);
+    let mut end = p.len();
+    while end > 0 && p[end - 1] == b'/' {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && p[start - 1] != b'/' {
+        start -= 1;
+    }
+    if end > start {
+        out.push_bytes(&p[start..end]);
+    } else {
+        out.push_str("FerrumOS file");
+    }
+}
+
+fn title_from_url<const N: usize>(url: &[u8], out: &mut Buf<N>) {
+    if prefix_ci(url, b"about:") {
+        out.push_str("FerrumOS Browser");
+        return;
+    }
+    let mut start = 0usize;
+    if let Some(p) = crate::util::find_ci(url, b"://") {
+        start = p + 3;
+    }
+    let rest = &url[start..];
+    // host[:port]/path
+    let mut path_start = 0usize;
+    while path_start < rest.len() && rest[path_start] != b'/' {
+        path_start += 1;
+    }
+    if path_start >= rest.len() {
+        let host = &rest[..path_start];
+        out.push_bytes(host);
+        return;
+    }
+    title_from_path(&rest[path_start..], out);
+    if out.n == 0 {
+        out.push_str("FerrumOS Browser");
+    }
+}
+
+fn vfs_error(n: isize) -> &'static [u8] {
+    match n {
+        -3 => b"file not found (ENOENT)",
+        -4 => b"invalid file descriptor (EBADF)",
+        -1 => b"invalid path (EINVAL)",
+        -2 => b"out of memory (ENOMEM)",
+        _ => b"the VFS could not read this file",
+    }
+}
+
+fn draw_image_placeholder(x: i32, y: i32, w: i32, h: i32, radius: i32, alt: &[u8]) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    gfx::fill_round(x, y, w, h, radius.max(2), gfx::c(0x0b1119));
+    gfx::round_outline(x, y, w, h, radius.max(2), gfx::c(0x2c3a50));
+    // subtle grid
+    let mut gx = x + 24;
+    while gx < x + w - 8 {
+        gfx::vline(gx, y + 10, (h - 20).max(1), gfx::c(0x111926));
+        gx += 48;
+    }
+    // sun
+    gfx::circle(x + w - 30, y + 24, 7, gfx::c(0xe8a33d));
+    // mountains
+    let base = y + h - 26;
+    gfx::triangle_up(x + w / 4, base, (h / 3).clamp(8, 26), gfx::c(0x2d4762));
+    gfx::triangle_up(x + w / 2, base, (h / 2).clamp(10, 34), gfx::c(0x35566f));
+    gfx::fill_rect(x + 14, base + 1, w - 28, 2, gfx::c(0x223348));
+    gfx::text(x + 14, y + h - 18, b"IMG", gfx::c(C_AMBER), 1);
+    if !alt.is_empty() {
+        gfx::text_clip(x + 46, y + h - 18, alt, gfx::c(C_MUTED), w - 60, 1);
+    }
+}
+
+/// Size formatting used by the page bar/status messages.
+#[allow(dead_code)]
+fn size_str(v: u64) -> Buf<24> {
+    let mut b = Buf::new();
+    if v < 1024 {
+        b.u64(v);
+        b.push_str(" B");
+    } else if v < 1024 * 1024 {
+        let x = v * 10 / 1024;
+        b.u64(x / 10);
+        b.push(b'.');
+        b.u64(x % 10);
+        b.push_str(" KiB");
+    } else {
+        let x = v * 10 / (1024 * 1024);
+        b.u64(x / 10);
+        b.push(b'.');
+        b.u64(x % 10);
+        b.push_str(" MiB");
+    }
+    b
+}
+
+// Keep the compiler aware that NONE is part of the HTML contract even though
+// traversal uses it implicitly through node fields.
+#[allow(dead_code)]
+const _NONE: u16 = NONE;
+
+// `starts_with` is used by readers of this module as a utility; reference it
+// once so the import stays intentional.
+#[allow(dead_code)]
+fn _starts(a: &[u8], b: &[u8]) -> bool {
+    starts_with(a, b)
+}

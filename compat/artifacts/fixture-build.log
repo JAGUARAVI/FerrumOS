@@ -1,0 +1,56 @@
+== assembling ==
+== linking at 0x400000 ==
+== file ==
+/home/ubuntu/my_own_os/compat/artifacts/linux-hello: ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, not stripped
+== ELF header ==
+ELF Header:
+  Magic:   7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00 
+  Class:                             ELF64
+  Data:                              2's complement, little endian
+  Version:                           1 (current)
+  OS/ABI:                            UNIX - System V
+  ABI Version:                       0
+  Type:                              EXEC (Executable file)
+  Machine:                           Advanced Micro Devices X86-64
+  Version:                           0x1
+  Entry point address:               0x4000b0
+  Start of program headers:          64 (bytes into file)
+  Start of section headers:          4472 (bytes into file)
+  Flags:                             0x0
+  Size of this header:               64 (bytes)
+  Size of program headers:           56 (bytes)
+  Number of program headers:         2
+  Size of section headers:           64 (bytes)
+  Number of section headers:         6
+  Section header string table index: 5
+== program headers ==
+
+Elf file type is EXEC (Executable file)
+Entry point 0x4000b0
+There are 2 program headers, starting at offset 64
+
+Program Headers:
+  Type           Offset   VirtAddr           PhysAddr           FileSiz  MemSiz   Flg Align
+  LOAD           0x000000 0x0000000000400000 0x0000000000400000 0x001070 0x001070 R E 0x1000
+  LOAD           0x001070 0x0000000000000000 0x0000000000000000 0x000000 0x000000 RW  0x1000
+
+ Section to Segment mapping:
+  Segment Sections...
+   00     .text .rodata 
+   01     
+== symbols ==
+000000000000002a a msg2_len
+0000000000000046 a msg_len
+00000000004000b0 T _start
+0000000000401000 r msg
+0000000000401046 r msg2
+== dynamic section (must be absent) ==
+no dynamic section: OK
+== host execution (validity check, not FerrumOS) ==
+FerrumOS linux ABI fixture: hello from a static Linux ELF at 0x400000
+fixture: write/exit syscall path complete
+host exit status: 0
+== load ranges ==
+LOAD off=0x000000 vaddr=0x0000000000400000 filesz=0x001070 memsz=0x001070 flags=R
+LOAD off=0x001070 vaddr=0x0000000000000000 filesz=0x000000 memsz=0x000000 flags=RW
+fixture build: OK (/home/ubuntu/my_own_os/compat/artifacts/linux-hello)

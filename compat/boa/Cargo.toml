@@ -1,0 +1,21 @@
+cargo-features = ["panic-immediate-abort"]
+
+[package]
+name = "boa-js"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal Boa JavaScript runtime for FerrumOS Linux ABI testing"
+
+[[bin]]
+name = "boa-js"
+path = "src/main.rs"
+
+[dependencies]
+boa_engine = { version = "0.21", default-features = false, features = ["annex-b"] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "immediate-abort"

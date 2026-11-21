@@ -1,0 +1,319 @@
+--- a/kernel/src/linux.rs
++++ b/kernel/src/linux.rs
+@@ -355,16 +355,24 @@
+     Some(e1 & 0x000F_FFFF_FFFF_F000)
+ }
+ 
+-pub unsafe fn copy_from_user(pml4: u64, va: u64, out: &mut [u8]) -> Result<(), i32> {
++/// Copy from a user virtual address into a raw destination pointer.  Used by
++/// the path reader so it does not have to zero a large stack buffer before
++/// copying; caller and validation rules are identical to `copy_from_user`.
++unsafe fn copy_from_user_raw(
++    pml4: u64,
++    va: u64,
++    dst: *mut u8,
++    len: usize,
++) -> Result<(), i32> {
+     let mut done = 0usize;
+-    while done < out.len() {
++    while done < len {
+         let cur = va.checked_add(done as u64).ok_or(EFAULT)?;
+         let pa = user_pa(pml4, cur).ok_or(EFAULT)?;
+         let off = (cur & 0xfff) as usize;
+-        let n = (4096 - off).min(out.len() - done);
++        let n = (4096 - off).min(len - done);
+         core::ptr::copy_nonoverlapping(
+             (vmm::phys_to_virt(pa) as *const u8).add(off),
+-            out.as_mut_ptr().add(done),
++            dst.add(done),
+             n,
+         );
+         done += n;
+@@ -372,6 +380,10 @@
+     Ok(())
+ }
+ 
++pub unsafe fn copy_from_user(pml4: u64, va: u64, out: &mut [u8]) -> Result<(), i32> {
++    copy_from_user_raw(pml4, va, out.as_mut_ptr(), out.len())
++}
++
+ unsafe fn write_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i32> {
+     let mut done = 0usize;
+     while done < data.len() {
+@@ -953,6 +965,20 @@
+             return EINVAL as i64;
+         }
+         let pml4 = t.pml4;
++        // Small (stdio-sized) writes use a stack buffer.  `write_node` takes
++        // the whole buffer in one call, so chunking is not an option here:
++        // larger writes keep the old heap path.
++        if len <= 4096 {
++            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
++            let data = stack_buf(&mut raw, len);
++            if unsafe { copy_from_user(pml4, r.rsi, data) }.is_err() {
++                return EFAULT as i64;
++            }
++            return match unsafe { crate::vfs::write_node(node, data) } {
++                Ok(()) => len as i64,
++                Err(_) => EIO as i64,
++            };
++        }
+         let mut data = alloc::vec![0u8; len];
+         if unsafe { copy_from_user(pml4, r.rsi, &mut data) }.is_err() {
+             return EFAULT as i64;
+@@ -1128,20 +1154,52 @@
+     }
+ }
+ 
+-unsafe fn read_cstr(pml4: u64, ptr: u64, max: usize) -> Result<alloc::vec::Vec<u8>, i32> {
+-    let mut out = alloc::vec::Vec::with_capacity(max.min(256));
+-    for i in 0..max {
+-        let va = ptr.checked_add(i as u64).ok_or(EFAULT)?;
+-        let mut b = [0u8; 1];
+-        copy_from_user(pml4, va, &mut b)?;
+-        if b[0] == 0 {
+-            return Ok(out);
++/// Copy a NUL-terminated user string into `out` and return its length.
++///
++/// Copies are chunked at 64 bytes and at page boundaries: a valid string never
++/// causes a read into an unmapped page (the bytes after the terminator may be
++/// copied, but only inside a page already containing mapped string bytes), and
++/// a short path copies only one 64-byte chunk.  The destination is written
++/// through a raw pointer, so the caller's buffer is not pre-zeroed.  This
++/// replaces the old one-`copy_from_user`-per-character path and its heap
++/// `Vec`: one page-table walk per 64 bytes instead of one per byte.
++unsafe fn read_cstr(
++    pml4: u64,
++    ptr: u64,
++    out: &mut [core::mem::MaybeUninit<u8>],
++) -> Result<usize, i32> {
++    let max = out.len();
++    if max == 0 {
++        return Err(ENAMETOOLONG);
++    }
++    let dst = out.as_mut_ptr() as *mut u8;
++    let mut done = 0usize;
++    while done < max {
++        let cur = ptr.checked_add(done as u64).ok_or(EFAULT)?;
++        let off = (cur & 0xfff) as usize;
++        let chunk = (4096 - off).min(max - done).min(64);
++        let p = dst.add(done);
++        copy_from_user_raw(pml4, cur, p, chunk)?;
++        let bytes = core::slice::from_raw_parts(p, chunk);
++        if let Some(pos) = bytes.iter().position(|&b| b == 0) {
++            return Ok(done + pos);
+         }
+-        out.push(b[0]);
++        done += chunk;
+     }
+     Err(ENAMETOOLONG)
+ }
+ 
++/// View the initialized prefix of a path buffer.  `n` bytes were written by
++/// `read_cstr`; the rest of the `MaybeUninit` array must not be read.
++unsafe fn path_str(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> &[u8] {
++    core::slice::from_raw_parts(raw.as_ptr() as *const u8, n)
++}
++
++/// Fixed-size stack buffer used for Linux path arguments.  Linux's PATH_MAX
++/// is 4096 but the VFS here rejects longer paths anyway; 512 matches the old
++/// `read_cstr(.., 512)` cap.
++const LINUX_PATH_MAX: usize = 512;
++
+ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
+     let idx = crate::vfs::lookup(path).ok_or(ENOENT)?;
+     if crate::vfs::is_dir(idx) {
+@@ -1182,11 +1240,12 @@
+ const O_DIRECTORY: u64 = 0x10000;
+ 
+ unsafe fn do_open(pml4: u64, path_ptr: u64, flags: u64) -> i64 {
+-    let raw = match read_cstr(pml4, path_ptr, 512) {
+-        Ok(p) => p,
++    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
++    let n = match read_cstr(pml4, path_ptr, &mut raw) {
++        Ok(n) => n,
+         Err(e) => return e as i64,
+     };
+-    let path = match core::str::from_utf8(&raw) {
++    let path = match core::str::from_utf8(path_str(&raw, n)) {
+         Ok(p) => p,
+         Err(_) => return EINVAL as i64,
+     };
+@@ -1244,6 +1303,20 @@
+     0
+ }
+ 
++/// Initialise only the first `len` bytes of a stack scratch array and return
++/// them as a `&mut [u8]`.  A plain `[0u8; 4096]` local makes the compiler
++/// memset the whole 4 KiB on every syscall; under TCG that alone cost more
++/// than the syscall (a one-byte read regressed from ~4k to ~56k cycles/op).
++fn stack_buf(raw: &mut [core::mem::MaybeUninit<u8>], len: usize) -> &mut [u8] {
++    let init = &mut raw[..len];
++    for b in init.iter_mut() {
++        b.write(0);
++    }
++    // Every element has just been written, so the MaybeUninit array is fully
++    // initialised and the cast to [u8] is sound.
++    unsafe { &mut *(init as *mut [core::mem::MaybeUninit<u8>] as *mut [u8]) }
++}
++
+ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
+     let fd = r.rdi as i32;
+     if fd < 3 || fd >= 8 {
+@@ -1262,28 +1335,54 @@
+     if off > u32::MAX as u64 {
+         return EINVAL as i64;
+     }
+-    let mut buf = alloc::vec![0u8; len.min(65536)];
+-    let n = match unsafe { crate::vfs::read_at(node, off as u32, &mut buf) } {
+-        Ok(n) => n,
+-        Err(_) => return EIO as i64,
+-    };
+-    if explicit_offset.is_none() {
+-        t.fds[fd as usize].offset = off as u32 + n as u32;
+-    }
+     let pml4 = t.pml4;
+-    if unsafe { write_user(pml4, r.rsi, &buf[..n]) }.is_err() {
+-        return EFAULT as i64;
++    // Read/write in 4 KiB chunks through a stack buffer.  The old path
++    // allocated an `alloc::vec![0u8; len.min(65536)]` for every read (including
++    // one-byte stdio reads); the heap is now only touched by the VFS itself.
++    let want = len.min(65536);
++    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
++    let mut total = 0usize;
++    while total < want {
++        let chunk = (want - total).min(raw.len());
++        let Some(cur) = off.checked_add(total as u64) else {
++            return EINVAL as i64;
++        };
++        if cur > u32::MAX as u64 {
++            break;
++        }
++        let buf = stack_buf(&mut raw, chunk);
++        let n = match unsafe { crate::vfs::read_at(node, cur as u32, buf) } {
++            Ok(n) => n,
++            Err(_) => return EIO as i64,
++        };
++        if n == 0 {
++            break;
++        }
++        let Some(dst) = r.rsi.checked_add(total as u64) else {
++            return EFAULT as i64;
++        };
++        if unsafe { write_user(pml4, dst, &buf[..n]) }.is_err() {
++            return EFAULT as i64;
++        }
++        total += n;
++        if n < chunk {
++            break;
++        }
+     }
+-    n as i64
++    if explicit_offset.is_none() {
++        t.fds[fd as usize].offset = off as u32 + total as u32;
++    }
++    total as i64
+ }
+ 
+ fn sys_stat_path(r: &LinuxRegs) -> i64 {
+     let pml4 = unsafe { (*sched::current()).pml4 };
+-    let raw = match unsafe { read_cstr(pml4, r.rdi, 512) } {
+-        Ok(p) => p,
++    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
++    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
++        Ok(n) => n,
+         Err(e) => return e as i64,
+     };
+-    let Ok(path) = core::str::from_utf8(&raw) else {
++    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
+         return EINVAL as i64;
+     };
+     let Some(idx) = (unsafe { crate::vfs::lookup(path) }) else {
+@@ -1339,11 +1438,12 @@
+ 
+ fn sys_fstatat(r: &LinuxRegs) -> i64 {
+     let pml4 = unsafe { (*sched::current()).pml4 };
+-    let raw = match unsafe { read_cstr(pml4, r.rsi, 512) } {
+-        Ok(p) => p,
++    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
++    let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
++        Ok(n) => n,
+         Err(e) => return e as i64,
+     };
+-    let Ok(path) = core::str::from_utf8(&raw) else {
++    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
+         return EINVAL as i64;
+     };
+     let Some(idx) = (unsafe { crate::vfs::lookup(path) }) else {
+@@ -1361,11 +1461,12 @@
+ 
+ fn sys_access(r: &LinuxRegs) -> i64 {
+     let pml4 = unsafe { (*sched::current()).pml4 };
+-    let raw = match unsafe { read_cstr(pml4, r.rdi, 512) } {
+-        Ok(p) => p,
++    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
++    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
++        Ok(n) => n,
+         Err(e) => return e as i64,
+     };
+-    let Ok(path) = core::str::from_utf8(&raw) else {
++    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
+         return EINVAL as i64;
+     };
+     if unsafe { crate::vfs::lookup(path) }.is_some() {
+@@ -1459,7 +1560,11 @@
+ 
+ fn sys_clock_gettime(r: &LinuxRegs) -> i64 {
+     let ms = crate::pit::uptime_ms();
+-    let ts = [((ms / 1000) as u64).to_le_bytes(), (((ms % 1000) * 1_000_000) as u64).to_le_bytes()].concat();
++    // 16-byte timespec on the stack: the previous `.to_le_bytes().concat()`
++    // allocated twice per call, and clock_gettime is a glibc hot path.
++    let mut ts = [0u8; 16];
++    ts[0..8].copy_from_slice(&(ms / 1000).to_le_bytes());
++    ts[8..16].copy_from_slice(&(((ms % 1000) * 1_000_000) as u64).to_le_bytes());
+     let pml4 = unsafe { (*sched::current()).pml4 };
+     if unsafe { write_user(pml4, r.rsi, &ts) }.is_err() {
+         return EFAULT as i64;
+@@ -1474,11 +1579,9 @@
+     let ms = crate::pit::uptime_ms();
+     let pml4 = unsafe { (*sched::current()).pml4 };
+     if r.rdi != 0 {
+-        let tv = [
+-            (ms / 1000).to_le_bytes(),
+-            ((ms % 1000) * 1000).to_le_bytes(),
+-        ]
+-        .concat();
++        let mut tv = [0u8; 16];
++        tv[0..8].copy_from_slice(&(ms / 1000).to_le_bytes());
++        tv[8..16].copy_from_slice(&(((ms % 1000) * 1000) as u64).to_le_bytes());
+         if unsafe { write_user(pml4, r.rdi, &tv) }.is_err() {
+             return EFAULT as i64;
+         }
+@@ -1502,13 +1605,9 @@
+         0x5401..=0x5407 => ENOTTY as i64,
+         0x5413 => {
+             if r.rdx != 0 {
+-                let ws = [
+-                    80u16.to_le_bytes(),
+-                    25u16.to_le_bytes(),
+-                    0u16.to_le_bytes(),
+-                    0u16.to_le_bytes(),
+-                ]
+-                .concat();
++                let mut ws = [0u8; 8];
++                ws[0..2].copy_from_slice(&80u16.to_le_bytes());
++                ws[2..4].copy_from_slice(&25u16.to_le_bytes());
+                 let pml4 = unsafe { (*sched::current()).pml4 };
+                 if unsafe { write_user(pml4, r.rdx, &ws) }.is_err() {
+                     return EFAULT as i64;
+@@ -1544,7 +1643,9 @@
+ fn sys_prlimit64(r: &LinuxRegs) -> i64 {
+     // old_limit is in r10; report an 8 MiB stack for RLIMIT_STACK.
+     if r.rdi == 0 && r.rsi == 3 && r.r10 != 0 {
+-        let lim = [8u64.to_le_bytes(), 8u64.to_le_bytes()].concat();
++        let mut lim = [0u8; 16];
++        lim[0..8].copy_from_slice(&8u64.to_le_bytes());
++        lim[8..16].copy_from_slice(&8u64.to_le_bytes());
+         let pml4 = unsafe { (*sched::current()).pml4 };
+         if unsafe { write_user(pml4, r.r10, &lim) }.is_err() {
+             return EFAULT as i64;

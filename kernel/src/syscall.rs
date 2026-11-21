@@ -1,0 +1,1060 @@
+//! System call dispatch (int 0x80). See docs/SYSCALL_ABI.md.
+
+use crate::console;
+use crate::idt::TrapFrame;
+use crate::sched;
+use crate::user;
+use crate::vfs;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+const SYS_EXIT: u64 = 0;
+const SYS_WRITE: u64 = 1;
+const SYS_READ: u64 = 2;
+const SYS_GETPID: u64 = 3;
+const SYS_YIELD: u64 = 4;
+const SYS_SLEEP: u64 = 5;
+const SYS_UPTIME: u64 = 6;
+const SYS_BRK: u64 = 7;
+const SYS_OPEN: u64 = 8;
+const SYS_CLOSE: u64 = 9;
+const SYS_TICKS: u64 = 10;
+const SYS_GETPPID: u64 = 11;
+const SYS_UNAME: u64 = 12;
+const SYS_KILL: u64 = 13;
+const SYS_WAIT: u64 = 14;
+const SYS_SPAWN: u64 = 15;
+const SYS_READDIR: u64 = 16;
+const SYS_STAT: u64 = 17;
+const SYS_TIME: u64 = 18;
+const SYS_INFO: u64 = 19;
+const SYS_FB_INFO: u64 = 20;
+const SYS_FB_MAP: u64 = 21;
+const SYS_INPUT: u64 = 22;
+const SYS_MMAP: u64 = 23;
+const SYS_MUNMAP: u64 = 24;
+const SYS_PIPE: u64 = 25;
+const SYS_RANDOM: u64 = 26;
+const SYS_GUI: u64 = 27;
+const SYS_PS: u64 = 28;
+const SYS_MKDIR: u64 = 29;
+const SYS_UNLINK: u64 = 30;
+const SYS_WRITE_FILE: u64 = 31;
+const SYS_SHUTDOWN: u64 = 32;
+const SYS_SOCKET: u64 = 33;
+const SYS_CONNECT: u64 = 34;
+const SYS_SEND: u64 = 35;
+const SYS_RECV: u64 = 36;
+const SYS_RESOLVE: u64 = 37;
+const SYS_NETINFO: u64 = 38;
+
+const EINVAL: i64 = -1;
+const ENOMEM: i64 = -2;
+const ENOENT: i64 = -3;
+const EBADF: i64 = -4;
+const EFAULT: i64 = -5;
+const EAGAIN: i64 = -6;
+const EINTR: i64 = -7;
+const ENOSYS: i64 = -8;
+
+#[repr(C)]
+pub struct FbInfo {
+    pub addr: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+    pub red_mask: u32,
+    pub green_mask: u32,
+    pub blue_mask: u32,
+    pub present: u32,
+    pub _pad: u64,
+}
+
+#[repr(C)]
+pub struct SysInfo {
+    pub uptime_ms: u64,
+    pub total_mem: u64,
+    pub free_mem: u64,
+    pub used_mem: u64,
+    pub tsc_hz: u64,
+    pub cpu_count: u32,
+    pub tasks: u32,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub fb_pitch: u32,
+    pub fb_bpp: u32,
+    pub gui: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+pub struct Dirent {
+    pub name: [u8; 64],
+    pub kind: u8,
+    pub _pad: [u8; 3],
+    pub size: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+pub struct Stat {
+    pub size: u64,
+    pub kind: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+pub struct PsEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub cpu_ticks: u64,
+    pub state: u8,
+    pub user: u8,
+    pub prio: u8,
+    pub _pad: u8,
+    pub name: [u8; 32],
+    pub _pad2: [u8; 8],
+}
+
+static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+pub fn dispatch(frame: &mut TrapFrame) {
+    if !frame.is_user() {
+        frame.rax = ENOSYS as u64;
+        return;
+    }
+    let nr = frame.rax;
+    let a = frame.rdi;
+    let b = frame.rsi;
+    let c = frame.rdx;
+    let d = frame.r10;
+    let ret: i64 = unsafe {
+        match nr {
+            SYS_EXIT => {
+                sched::task_exit(a as i32);
+            }
+            SYS_WRITE => sys_write(a as i32, b, c as usize),
+            SYS_READ => sys_read(a as i32, b, c as usize),
+            SYS_GETPID => sched::current_pid() as i64,
+            SYS_YIELD => {
+                sched::yield_now();
+                0
+            }
+            SYS_SLEEP => {
+                sched::sleep_ms(a);
+                0
+            }
+            SYS_UPTIME => crate::pit::uptime_ms() as i64,
+            SYS_BRK => sys_brk(a),
+            // path in rdi, length in rsi (docs/SYSCALL_ABI.md); earlier
+            // revisions shifted these by one register, so native open(2)
+            // always returned EINVAL.
+            SYS_OPEN => sys_open(a, b as usize),
+            SYS_CLOSE => sys_close(a as i32),
+            SYS_TICKS => crate::pit::tsc() as i64,
+            SYS_GETPPID => (*sched::current()).parent as i64,
+            SYS_UNAME => sys_uname(a, b as usize),
+            SYS_KILL => {
+                if sched::kill(a as u32, b as i32) {
+                    0
+                } else {
+                    ENOENT
+                }
+            }
+            SYS_WAIT => {
+                let code = sched::wait_pid(a as u32);
+                if code >= 0 {
+                    sched::reap(a as u32);
+                }
+                code
+            }
+            SYS_SPAWN => sys_spawn(a, b as usize, c as i32),
+            SYS_READDIR => sys_readdir(a, b as usize, c, d as usize),
+            SYS_STAT => sys_stat(a, b as usize, c),
+            SYS_TIME => sys_time(a, b as usize),
+            SYS_INFO => sys_info(a),
+            SYS_FB_INFO => sys_fb_info(a),
+            SYS_FB_MAP => sys_fb_map(),
+            SYS_INPUT => sys_input(a, b as usize, c),
+            SYS_MMAP => sys_mmap(a as usize, b as u32),
+            SYS_MUNMAP => sys_munmap(a, b as usize),
+            SYS_PIPE => sys_pipe(a),
+            SYS_RANDOM => sys_random(a, b as usize),
+            SYS_GUI => {
+                if a != 0 && !sched::gui_active() {
+                    // Drop serial bytes that were still queued while the shell
+                    // launched the GUI program (the `run /bin/browser ...`
+                    // command must not type itself into the browser URL bar).
+                    crate::input::clear_chars();
+                    crate::input::clear_events();
+                }
+                sched::set_gui(a != 0);
+                0
+            }
+            SYS_PS => sys_ps(a, b as usize),
+            SYS_MKDIR => sys_mkdir(a, b as usize),
+            SYS_UNLINK => sys_unlink(a, b as usize),
+            SYS_WRITE_FILE => sys_write_file(a, b as usize, c, d as usize),
+            SYS_SOCKET => sys_socket(a, b, c),
+            SYS_CONNECT => sys_connect(a as i32, b, c as usize),
+            SYS_SEND => sys_send(a as i32, b, c as usize, d),
+            SYS_RECV => sys_recv(a as i32, b, c as usize, d),
+            SYS_RESOLVE => sys_resolve(a, b as usize, c),
+            SYS_NETINFO => sys_netinfo(a),
+            SYS_SHUTDOWN => {
+                if a == 0 {
+                    crate::acpi::poweroff();
+                } else {
+                    crate::acpi::reboot();
+                }
+            }
+            _ => ENOSYS,
+        }
+    };
+    frame.rax = ret as u64;
+    sched::preempt_point();
+}
+
+unsafe fn copy_struct<T>(ptr: u64, value: &T) -> Result<(), i32> {
+    let pml4 = (*sched::current()).pml4;
+    let bytes = core::slice::from_raw_parts(value as *const T as *const u8, core::mem::size_of::<T>());
+    user::copy_to_user(pml4, ptr, bytes)
+}
+
+unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
+    if len > 1024 * 1024 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    if fd == 1 || fd == 2 {
+        let t = &*sched::current();
+        if t.fds[fd as usize].used && t.fds[fd as usize].kind == crate::pipe::FD_PIPE_WRITE {
+            let id = t.fds[fd as usize].pipe;
+            let mut buf = [0u8; 256];
+            let mut done = 0usize;
+            while done < len {
+                let n = (len - done).min(buf.len());
+                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                let mut off = 0;
+                while off < n {
+                    if !crate::pipe::writable(id) {
+                        sched::sleep_ms(1);
+                        continue;
+                    }
+                    let w = crate::pipe::write(id, &buf[off..n]);
+                    if w == 0 {
+                        sched::sleep_ms(1);
+                    }
+                    off += w;
+                }
+                done += n;
+            }
+            return done as i64;
+        }
+        let mut buf = [0u8; 256];
+        let mut done = 0usize;
+        while done < len {
+            let n = (len - done).min(buf.len());
+            if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+                return EFAULT;
+            }
+            console::write_bytes(&buf[..n]);
+            done += n;
+        }
+        return done as i64;
+    }
+    if fd >= 3 && fd < 8 {
+        let t = &*sched::current();
+        let f = t.fds[fd as usize];
+        if f.used && f.kind == crate::net::FD_SOCKET {
+            let mut buf = [0u8; 2048];
+            let mut done = 0usize;
+            while done < len {
+                let n = (len - done).min(buf.len());
+                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                let w = crate::net::socket_send(f.pipe, &buf[..n]);
+                if w == 0 {
+                    if done == 0 {
+                        return EAGAIN;
+                    }
+                    break;
+                }
+                done += w;
+                if w < n {
+                    break;
+                }
+            }
+            return done as i64;
+        }
+        if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
+            let mut buf = [0u8; 256];
+            let mut done = 0usize;
+            while done < len {
+                let n = (len - done).min(buf.len());
+                if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                let mut off = 0;
+                while off < n {
+                    if !crate::pipe::writable(f.pipe) {
+                        sched::sleep_ms(1);
+                        continue;
+                    }
+                    let w = crate::pipe::write(f.pipe, &buf[off..n]);
+                    if w == 0 {
+                        sched::sleep_ms(1);
+                    }
+                    off += w;
+                }
+                done += n;
+            }
+            return done as i64;
+        }
+        return EBADF;
+    }
+    EBADF
+}
+
+unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if len > 1024 * 1024 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    if fd == 0 {
+        let mut buf = [0u8; 256];
+        let max = len.min(buf.len());
+        let mut n = 0usize;
+        while n < max {
+            let ch = sched::wait_input();
+            if ch == 0x03 {
+                return EINTR;
+            }
+            if ch == 0x0c {
+                continue;
+            }
+            buf[n] = ch;
+            n += 1;
+            if ch == b'\n' || ch == b'\r' {
+                break;
+            }
+        }
+        if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+            return EFAULT;
+        }
+        return n as i64;
+    }
+    if fd < 3 || fd >= 8 {
+        return EBADF;
+    }
+    let t = &mut *sched::current();
+    let f = t.fds[fd as usize];
+    if !f.used {
+        return EBADF;
+    }
+    if f.kind == crate::net::FD_SOCKET {
+        let mut buf = [0u8; 4096];
+        let want = len.min(buf.len());
+        let n = crate::net::socket_recv(f.pipe, &mut buf[..want], 60_000);
+        if n == -2 {
+            return EAGAIN;
+        }
+        if n < 0 {
+            return EBADF;
+        }
+        if user::copy_to_user(pml4, ptr, &buf[..n as usize]).is_err() {
+            return EFAULT;
+        }
+        return n;
+    }
+    if f.kind == crate::pipe::FD_PIPE_READ {
+        let mut buf = [0u8; 512];
+        let want = len.min(buf.len());
+        loop {
+            match crate::pipe::read(f.pipe, &mut buf[..want]) {
+                Some(0) => return 0,
+                Some(n) => {
+                    if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                        return EFAULT;
+                    }
+                    return n as i64;
+                }
+                None => sched::sleep_ms(2),
+            }
+        }
+    }
+    if f.kind != crate::pipe::FD_FILE {
+        return EBADF;
+    }
+    let mut buf = [0u8; 512];
+    let want = len.min(buf.len());
+    match vfs::read_at(f.node, f.offset, &mut buf[..want]) {
+        Ok(n) => {
+            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+                return EFAULT;
+            }
+            let t = &mut *sched::current();
+            t.fds[fd as usize].offset += n as u32;
+            n as i64
+        }
+        Err(_) => EINVAL,
+    }
+}
+
+unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, ptr, len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let idx = match vfs::lookup(path) {
+        Some(i) => i,
+        None => return ENOENT,
+    };
+    if vfs::is_dir(idx) {
+        return EINVAL;
+    }
+    let t = &mut *sched::current();
+    for i in 3..8 {
+        if !t.fds[i].used {
+            t.fds[i].kind = crate::pipe::FD_FILE;
+            t.fds[i].node = idx;
+            t.fds[i].offset = 0;
+            t.fds[i].used = true;
+            return i as i64;
+        }
+    }
+    ENOMEM
+}
+
+unsafe fn sys_close(fd: i32) -> i64 {
+    if fd < 0 || fd >= 8 {
+        return EBADF;
+    }
+    let t = &mut *sched::current();
+    if !t.fds[fd as usize].used {
+        return if fd < 3 { 0 } else { EBADF };
+    }
+    let f = t.fds[fd as usize];
+    match f.kind {
+        crate::pipe::FD_PIPE_READ => crate::pipe::close_read(f.pipe),
+        crate::pipe::FD_PIPE_WRITE => crate::pipe::close_write(f.pipe),
+        crate::net::FD_SOCKET => crate::net::socket_close(f.pipe),
+        _ => {}
+    }
+    t.fds[fd as usize] = crate::sched::Fd::new();
+    0
+}
+
+unsafe fn sys_brk(addr: u64) -> i64 {
+    let t = &mut *sched::current();
+    let old = t.brk;
+    if addr == 0 {
+        return old as i64;
+    }
+    if addr < t.brk_start {
+        return EINVAL;
+    }
+    if addr > user::USER_HEAP_LIMIT {
+        return ENOMEM;
+    }
+    if addr > old {
+        let start = (old + 4095) & !4095;
+        let end = (addr + 4095) & !4095;
+        if end > start {
+            if user::map_range(t.pml4, start, end - start, true, false).is_err() {
+                return ENOMEM;
+            }
+        }
+        t.brk = addr;
+        return addr as i64;
+    }
+    if addr < old {
+        let start = (addr + 4095) & !4095;
+        let end = (old + 4095) & !4095;
+        let mut p = start;
+        while p < end {
+            if let Some(pa) = crate::vmm::unmap_page(t.pml4, p) {
+                crate::pmm::free_page(pa);
+                crate::vmm::flush_page(p);
+            }
+            p += 4096;
+        }
+        t.brk = addr;
+        return addr as i64;
+    }
+    old as i64
+}
+
+unsafe fn sys_uname(ptr: u64, len: usize) -> i64 {
+    let text = b"FerrumOS 0.1 x86_64\n";
+    let n = len.min(text.len());
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ptr, &text[..n]).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let parent = sched::current_pid();
+    let pid = match user::spawn(path, &[], parent) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    if stdout_fd >= 0 && stdout_fd < 8 {
+        let parent_task = &*sched::current();
+        let f = parent_task.fds[stdout_fd as usize];
+        if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
+            if let Some(child) = sched::task_mut(pid) {
+                for fd in 1..3 {
+                    (*child).fds[fd].kind = crate::pipe::FD_PIPE_WRITE;
+                    (*child).fds[fd].pipe = f.pipe;
+                    (*child).fds[fd].used = true;
+                    crate::pipe::open_write(f.pipe);
+                }
+            }
+        }
+    }
+    pid as i64
+}
+
+unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let Some(dir) = vfs::lookup(path) else { return ENOENT };
+    if !vfs::is_dir(dir) {
+        return EINVAL;
+    }
+    let max = max.min(32);
+    let mut entries: [Dirent; 32] = [const {
+        Dirent {
+            name: [0; 64],
+            kind: 0,
+            _pad: [0; 3],
+            size: 0,
+            _pad2: 0,
+        }
+    }; 32];
+    let mut n = 0usize;
+    let mut cur = vfs::first_child(dir);
+    while cur != u16::MAX && n < max {
+        let name = vfs::node_name(cur);
+        let len = name.len().min(63);
+        entries[n].name[..len].copy_from_slice(&name[..len]);
+        entries[n].kind = if vfs::is_dir(cur) { 1 } else { 0 };
+        entries[n].size = vfs::size(cur) as u32;
+        n += 1;
+        cur = vfs::next_sibling(cur);
+    }
+    let bytes = core::slice::from_raw_parts(entries.as_ptr() as *const u8, n * core::mem::size_of::<Dirent>());
+    if user::copy_to_user(pml4, buf, bytes).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let Some(idx) = vfs::lookup(path) else { return ENOENT };
+    let st = Stat {
+        size: vfs::size(idx) as u64,
+        kind: if vfs::is_dir(idx) { 1 } else { 0 },
+        _pad: 0,
+    };
+    if copy_struct(out, &st).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_time(ptr: u64, len: usize) -> i64 {
+    let mut buf = [0u8; 64];
+    let n = crate::rtc::format(&mut buf);
+    let n = n.min(len);
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn sys_info(ptr: u64) -> i64 {
+    let ps = crate::pmm::stats();
+    let mut tasks = [sched::TaskInfo::empty(); 128];
+    let count = sched::get_tasks(&mut tasks);
+    let (_, w, h, pitch, bpp, _, _, _, _present) = console::fb_geometry();
+    let info = SysInfo {
+        uptime_ms: crate::pit::uptime_ms(),
+        total_mem: ps.total,
+        free_mem: ps.free,
+        used_mem: ps.used,
+        tsc_hz: crate::pit::tsc_hz(),
+        cpu_count: crate::acpi::cpu_count(),
+        tasks: count as u32,
+        fb_width: w,
+        fb_height: h,
+        fb_pitch: pitch,
+        fb_bpp: bpp,
+        gui: sched::gui_active() as u32,
+        _pad: 0,
+    };
+    if copy_struct(ptr, &info).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_fb_info(ptr: u64) -> i64 {
+    let (addr, w, h, pitch, bpp, rm, gm, bm, present) = console::fb_geometry();
+    let info = FbInfo {
+        addr,
+        width: w,
+        height: h,
+        pitch,
+        bpp,
+        red_mask: rm,
+        green_mask: gm,
+        blue_mask: bm,
+        present,
+        _pad: 0,
+    };
+    if copy_struct(ptr, &info).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_fb_map() -> i64 {
+    let t = &mut *sched::current();
+    if t.fb_mapped {
+        return user::USER_FB_BASE as i64;
+    }
+    let (addr, _, h, pitch, _, _, _, _, present) = console::fb_geometry();
+    if present == 0 || addr == 0 || pitch == 0 || h == 0 {
+        return EINVAL;
+    }
+    let size = pitch as u64 * h as u64;
+    if user::map_phys_range(t.pml4, user::USER_FB_BASE, addr, size).is_err() {
+        return ENOMEM;
+    }
+    t.fb_mapped = true;
+    user::USER_FB_BASE as i64
+}
+
+unsafe fn sys_input(ptr: u64, max: usize, timeout_ms: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let max = max.min(64);
+    let start = crate::pit::uptime_ms();
+    let mut n = 0usize;
+    loop {
+        while n < max {
+            let Some(ev) = crate::input::pop_event() else { break };
+            let bytes = core::slice::from_raw_parts(
+                &ev as *const crate::input::InputEvent as *const u8,
+                core::mem::size_of::<crate::input::InputEvent>(),
+            );
+            let stride = core::mem::size_of::<crate::input::InputEvent>();
+            if user::copy_to_user(pml4, ptr + (n * stride) as u64, bytes).is_err() {
+                return EFAULT;
+            }
+            n += 1;
+        }
+        if n > 0 || timeout_ms == 0 || crate::pit::uptime_ms() - start >= timeout_ms {
+            return n as i64;
+        }
+        sched::sleep_ms(2);
+    }
+}
+
+unsafe fn sys_mmap(len: usize, prot: u32) -> i64 {
+    if len == 0 {
+        return EINVAL;
+    }
+    let len = (len + 4095) & !4095;
+    let t = &mut *sched::current();
+    let addr = t.mmap_next;
+    if addr + len as u64 > user::USER_MMAP_LIMIT {
+        return ENOMEM;
+    }
+    if user::map_range(t.pml4, addr, len as u64, prot & 1 != 0 || prot == 0, prot & 2 != 0).is_err() {
+        return ENOMEM;
+    }
+    t.mmap_next = addr + len as u64;
+    addr as i64
+}
+
+unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
+    if addr < user::USER_MMAP_BASE || addr >= user::USER_MMAP_LIMIT || len == 0 {
+        return EINVAL;
+    }
+    let t = &mut *sched::current();
+    let end = (addr + len as u64 + 4095) & !4095;
+    let mut p = addr & !4095;
+    while p < end && p < user::USER_MMAP_LIMIT {
+        if let Some(pa) = crate::vmm::unmap_page(t.pml4, p) {
+            crate::pmm::free_page(pa);
+            crate::vmm::flush_page(p);
+        }
+        p += 4096;
+    }
+    0
+}
+
+unsafe fn sys_pipe(fds_ptr: u64) -> i64 {
+    let Some(id) = crate::pipe::create() else { return ENOMEM };
+    let t = &mut *sched::current();
+    let mut rf = None;
+    let mut wf = None;
+    for i in 3..8 {
+        if !t.fds[i].used {
+            if rf.is_none() {
+                rf = Some(i);
+            } else if wf.is_none() {
+                wf = Some(i);
+                break;
+            }
+        }
+    }
+    let (Some(rf), Some(wf)) = (rf, wf) else {
+        return ENOMEM;
+    };
+    t.fds[rf].kind = crate::pipe::FD_PIPE_READ;
+    t.fds[rf].pipe = id;
+    t.fds[rf].used = true;
+    t.fds[wf].kind = crate::pipe::FD_PIPE_WRITE;
+    t.fds[wf].pipe = id;
+    t.fds[wf].used = true;
+    crate::pipe::open_read(id);
+    crate::pipe::open_write(id);
+    let fds = [rf as i32, wf as i32];
+    let pml4 = t.pml4;
+    let bytes = core::slice::from_raw_parts(fds.as_ptr() as *const u8, 8);
+    if user::copy_to_user(pml4, fds_ptr, bytes).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_random(ptr: u64, len: usize) -> i64 {
+    if len > 4096 {
+        return EINVAL;
+    }
+    let mut buf = [0u8; 256];
+    let pml4 = (*sched::current()).pml4;
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        for b in buf[..n].iter_mut() {
+            let mut x = RNG_STATE.load(Ordering::Relaxed);
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            RNG_STATE.store(x, Ordering::Relaxed);
+            *b = x as u8;
+        }
+        if user::copy_to_user(pml4, ptr + done as u64, &buf[..n]).is_err() {
+            return EFAULT;
+        }
+        done += n;
+    }
+    len as i64
+}
+
+unsafe fn sys_ps(ptr: u64, max: usize) -> i64 {
+    let max = max.min(64);
+    let mut tasks = [sched::TaskInfo::empty(); 64];
+    let n = sched::get_tasks(&mut tasks[..max]);
+    let mut out: [PsEntry; 64] = [const {
+        PsEntry {
+            pid: 0,
+            ppid: 0,
+            cpu_ticks: 0,
+            state: 0,
+            user: 0,
+            prio: 0,
+            _pad: 0,
+            name: [0; 32],
+            _pad2: [0; 8],
+        }
+    }; 64];
+    for i in 0..n {
+        out[i].pid = tasks[i].pid;
+        out[i].ppid = tasks[i].ppid;
+        out[i].cpu_ticks = tasks[i].cpu_ticks;
+        out[i].state = tasks[i].state;
+        out[i].user = tasks[i].user as u8;
+        out[i].prio = tasks[i].priority;
+        out[i].name = tasks[i].name;
+    }
+    let bytes = core::slice::from_raw_parts(out.as_ptr() as *const u8, n * core::mem::size_of::<PsEntry>());
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ptr, bytes).is_err() {
+        return EFAULT;
+    }
+    n as i64
+}
+
+unsafe fn sys_mkdir(path_ptr: u64, path_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::mkdir_p(path) {
+        Ok(_) => 0,
+        Err(_) => EINVAL,
+    }
+}
+
+unsafe fn sys_unlink(path_ptr: u64, path_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::unlink(path) {
+        Ok(_) => 0,
+        Err(_) => ENOENT,
+    }
+}
+
+unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len: usize) -> i64 {
+    if data_len > 4096 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let mut buf = [0u8; 4096];
+    if user::read_user(pml4, data_ptr, &mut buf[..data_len]).is_err() {
+        return EFAULT;
+    }
+    let idx = match vfs::create_file_p(path) {
+        Ok(i) => i,
+        Err(_) => return EINVAL,
+    };
+    match vfs::write_node(idx, &buf[..data_len]) {
+        Ok(_) => data_len as i64,
+        Err(_) => ENOMEM,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Networking syscalls (33..38)
+// ---------------------------------------------------------------------------
+
+/// Socket table index for an fd whose kind is `FD_SOCKET`.
+fn fd_socket_id(fd: i32) -> Option<u8> {
+    if fd < 3 || fd >= 8 {
+        return None;
+    }
+    let t = unsafe { &*sched::current() };
+    let f = &t.fds[fd as usize];
+    if f.used && f.kind == crate::net::FD_SOCKET {
+        Some(f.pipe)
+    } else {
+        None
+    }
+}
+
+unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
+    if domain != 2 {
+        return EINVAL; // only AF_INET
+    }
+    let (kind, ip_proto) = match ty {
+        1 => (crate::net::SOCK_TCP, 6),
+        2 => (crate::net::SOCK_UDP, 17),
+        _ => return EINVAL,
+    };
+    if proto != 0 && proto != ip_proto {
+        return EINVAL;
+    }
+    if !crate::net::present() {
+        return ENOSYS;
+    }
+    let Some(sid) = crate::net::socket_open(kind) else {
+        return if crate::net::ready() { ENOMEM } else { EAGAIN };
+    };
+    let t = &mut *sched::current();
+    for i in 3..8 {
+        if !t.fds[i].used {
+            t.fds[i] = crate::sched::Fd::new();
+            t.fds[i].kind = crate::net::FD_SOCKET;
+            t.fds[i].pipe = sid;
+            t.fds[i].used = true;
+            return i as i64;
+        }
+    }
+    crate::net::socket_close(sid);
+    ENOMEM
+}
+
+unsafe fn sys_connect(fd: i32, ptr: u64, len: usize) -> i64 {
+    let Some(sid) = fd_socket_id(fd) else {
+        return EBADF;
+    };
+    if len < 16 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut sa = [0u8; 16];
+    if user::read_user(pml4, ptr, &mut sa).is_err() {
+        return EFAULT;
+    }
+    let family = u16::from_ne_bytes([sa[0], sa[1]]);
+    if family != 2 && u16::from_be_bytes([sa[0], sa[1]]) != 2 {
+        return EINVAL;
+    }
+    let port = u16::from_be_bytes([sa[2], sa[3]]);
+    let ip = u32::from_be_bytes([sa[4], sa[5], sa[6], sa[7]]);
+    if port == 0 || ip == 0 {
+        return EINVAL;
+    }
+    if crate::net::socket_connect(sid, ip, port, 5000) {
+        0
+    } else {
+        EAGAIN
+    }
+}
+
+unsafe fn sys_send(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
+    let _ = flags;
+    let Some(sid) = fd_socket_id(fd) else {
+        return EBADF;
+    };
+    if len == 0 {
+        return 0;
+    }
+    if len > 1024 * 1024 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut buf = [0u8; 2048];
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
+            return EFAULT;
+        }
+        let w = crate::net::socket_send(sid, &buf[..n]);
+        if w == 0 {
+            if done == 0 {
+                return EAGAIN;
+            }
+            break;
+        }
+        done += w;
+        if w < n {
+            break;
+        }
+    }
+    done as i64
+}
+
+unsafe fn sys_recv(fd: i32, ptr: u64, len: usize, flags: u64) -> i64 {
+    let _ = flags;
+    let Some(sid) = fd_socket_id(fd) else {
+        return EBADF;
+    };
+    if len == 0 {
+        return 0;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let want = len.min(8192);
+    let mut buf = [0u8; 8192];
+    let n = crate::net::socket_recv(sid, &mut buf[..want], 60_000);
+    if n == -2 {
+        return EAGAIN;
+    }
+    if n < 0 {
+        return EBADF;
+    }
+    if user::copy_to_user(pml4, ptr, &buf[..n as usize]).is_err() {
+        return EFAULT;
+    }
+    n
+}
+
+unsafe fn sys_resolve(host_ptr: u64, len: usize, out_ptr: u64) -> i64 {
+    if !crate::net::present() {
+        return ENOSYS;
+    }
+    if len == 0 || len >= 256 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut buf = [0u8; 256];
+    if user::read_user(pml4, host_ptr, &mut buf[..len]).is_err() {
+        return EFAULT;
+    }
+    let host = match core::str::from_utf8(&buf[..len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let ip = match crate::net::resolve(host) {
+        Ok(ip) => ip,
+        Err(_) => return ENOENT,
+    };
+    // Memory receives the address in network byte order.
+    if user::copy_to_user(pml4, out_ptr, &ip.to_be_bytes()).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+unsafe fn sys_netinfo(ptr: u64) -> i64 {
+    let info = crate::net::netinfo();
+    if copy_struct(ptr, &info).is_err() {
+        return EFAULT;
+    }
+    0
+}

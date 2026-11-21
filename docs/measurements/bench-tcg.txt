@@ -1,0 +1,12 @@
+# QEMU 11.1.2, -M q35, -smp 1, 1024 MiB, TCG (-cpu max, no KVM)
+# command: bench   (kernel/src/bench.rs, kernel shell)
+
+bench
+bench: allocator (100k mixed kmalloc/kfree)
+  31755720 cycles total, 7986288 ns total, 79 ns/op
+bench: memory (4 MiB fill + copy)
+  fill 4553331 ns (878 MiB/s)
+  copy 6707123 ns (596 MiB/s)
+bench: scheduler (100 ms yield loop)
+  404074 context switches, 4040740 switches/s
+bench: done

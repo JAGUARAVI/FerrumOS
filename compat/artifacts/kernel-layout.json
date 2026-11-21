@@ -1,0 +1,55 @@
+{
+  "kernel": "/home/ubuntu/my_own_os/kernel/target/x86_64-unknown-none/release/ferrum-kernel",
+  "pmm_max_phys_expr": "8 * 1024 * 1024 * 1024",
+  "pmm_max_phys": 8589934592,
+  "bitmap_symbol": "_RNvNtCseAgqTcrxP29_13ferrum_kernel3pmm6BITMAP",
+  "bitmap_addr": 2830952,
+  "bitmap_size": 262144,
+  "bitmap_16g_size": 524288,
+  "bitmap_savings": 0,
+  "current": {
+    "kernel_start": 1048576,
+    "bss_end": 3219456,
+    "kernel_end": 3219456,
+    "stack_top": 3743744,
+    "fits_below_4m": true
+  },
+  "projected_16g": {
+    "bss_end": 3219456,
+    "kernel_end": 3219456,
+    "stack_top": 3743744,
+    "fits_below_4m": true,
+    "spare_below_4m": 450560
+  },
+  "pds_symbol": "_RNvNtCseAgqTcrxP29_13ferrum_kernel3vmm3PDS",
+  "pds_size": 32768,
+  "projected_16g_shrunk_pds": {
+    "pds_16g_size": 65536,
+    "pds_savings": 0,
+    "bss_end": 3219456,
+    "kernel_end": 3219456,
+    "stack_top": 3743744,
+    "fits_below_4m": true,
+    "spare_below_4m": 450560
+  },
+  "projected_8g": {
+    "bitmap_size": 262144,
+    "bss_end": 3219456,
+    "kernel_end": 3219456,
+    "stack_top": 3743744,
+    "fits_below_4m": true,
+    "spare_below_4m": 450560
+  },
+  "projected_8g_shrunk_pds": {
+    "pds_8g_size": 32768,
+    "pds_savings": 0,
+    "bss_end": 3219456,
+    "kernel_end": 3219456,
+    "stack_top": 3743744,
+    "fits_below_4m": true,
+    "spare_below_4m": 450560
+  },
+  "physical_hole_4_16m_reserved_in_pmm": true,
+  "four_mib": 4194304,
+  "window_end": 16777216
+}

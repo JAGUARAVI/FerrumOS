@@ -1,0 +1,246 @@
+#![no_std]
+#![no_main]
+#![allow(static_mut_refs, improper_ctypes, dead_code, unused_unsafe, unused_variables, unused_mut)]
+
+use core::panic::PanicInfo;
+
+#[macro_use]
+extern crate alloc;
+
+mod serial;
+
+mod acpi;
+mod ata;
+mod bench;
+mod bootinfo;
+mod console;
+mod cpu;
+mod e1000;
+mod diskfs;
+mod elf;
+mod ferrumfs;
+mod font;
+mod gdt;
+mod heap;
+mod idt;
+mod input;
+mod io;
+mod keyboard;
+mod mouse;
+mod net;
+mod nvme;
+mod ahci;
+mod pci;
+mod pic;
+mod pit;
+mod libc;
+mod linux_abi;
+mod linux;
+mod pipe;
+mod pmm;
+mod rtc;
+mod sched;
+mod serial_input;
+mod shell;
+mod sync;
+mod syscall;
+mod user;
+mod vfs;
+mod vmm;
+mod virtio_input;
+mod usb;
+mod usb_hid;
+
+use bootinfo::{BootInfo, BOOT_MAGIC};
+
+core::arch::global_asm!(include_str!("entry.s"));
+
+#[no_mangle]
+pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
+    serial::init();
+    sprintln!();
+    sprintln!("FerrumOS kernel 0.1 (monolithic Rust)");
+    sprintln!(
+        "handoff @ {:p}  loader={}  fb={}x{}x{} @ {:#x}  rsdp={:#x}",
+        bi,
+        if bi.boot_type == 1 { "BIOS" } else { "UEFI" },
+        bi.fb_width,
+        bi.fb_height,
+        bi.fb_bpp,
+        bi.fb_addr,
+        bi.rsdp
+    );
+    if bi.magic != BOOT_MAGIC {
+        sprintln!("FATAL: bad boot magic");
+        halt();
+    }
+    if let Err(e) = bi.validate() {
+        sprintln!("FATAL: {}", e);
+        halt();
+    }
+    let mut usable = 0u64;
+    let mut entries = 0u32;
+    unsafe {
+        let map = bi.memmap();
+        for e in map {
+            entries += 1;
+            if e.kind == bootinfo::MEM_USABLE {
+                usable += e.len;
+            }
+            sprintln!(
+                "  e820 base={:#012x} len={:#012x} type={}",
+                e.base,
+                e.len,
+                e.kind
+            );
+        }
+    }
+    sprintln!(
+        "  physical memory: {} MiB usable in {} entries",
+        usable / 1024 / 1024,
+        entries
+    );
+
+    let f = cpu::features();
+    let vendor = cpu::cpu_vendor();
+    let brand = cpu::brand_str();
+    sprintln!(
+        "  cpu: {} {}",
+        core::str::from_utf8(&vendor).unwrap_or("?").trim(),
+        brand
+    );
+    sprintln!(
+        "  features: nx={} smep={} smap={} apic={} invtsc={}",
+        f.nx,
+        f.smep,
+        f.smap,
+        f.apic,
+        f.invariant_tsc
+    );
+    vmm::init(bi);
+    sprintln!("  paging: identity map up to 8 GiB, pml4={:#x}", vmm::kernel_pml4_phys());
+
+    unsafe { pmm::init(bi) };
+    let ps = pmm::stats();
+    console::init(bi);
+    let fb_text = if bi.fb_present != 0 {
+        if bi.fb_width > 0 {
+            // The format machinery has no heap dependency.
+            "linear framebuffer"
+        } else {
+            "framebuffer"
+        }
+    } else {
+        "VGA text"
+    };
+    kprintln!(
+        "\x1b[1;36mFerrumOS 0.1\x1b[0m  monolithic x86_64 Rust kernel"
+    );
+    kprintln!(
+        "  boot: {}   display: {}   cpu: {}",
+        if bi.boot_type == 1 { "BIOS" } else { "UEFI" },
+        fb_text,
+        brand
+    );
+    kprintln!(
+        "  memory: {} MiB usable, {} MiB free, {} KiB reserved",
+        ps.total / 1024 / 1024,
+        ps.free / 1024 / 1024,
+        ps.reserved / 1024
+    );
+    kprintln!(
+        "  paging: 8 GiB identity map, NX={} SMEP={}",
+        f.nx,
+        f.smep
+    );
+    unsafe { heap::init() };
+    let stress_ok = unsafe { heap::stress(32) };
+    let hs = heap::stats();
+    kprintln!(
+        "  heap: bitmap pages + slab caches, stress={} ({} allocs, {} KiB live)",
+        stress_ok,
+        hs.allocs,
+        hs.bytes_in_use / 1024
+    );
+    unsafe {
+        gdt::init();
+        idt::init();
+        linux::init();
+    }
+    pic::init();
+    pit::init();
+    keyboard::init();
+    serial_input::init();
+    mouse::init();
+    virtio_input::init();
+    unsafe { cpu::sti() };
+    pit::calibrate_tsc();
+    kprintln!(
+        "  timer: {} Hz PIT, TSC {}.{:03} GHz",
+        pit::HZ,
+        pit::tsc_hz() / 1_000_000_000,
+        (pit::tsc_hz() / 1_000_000) % 1000
+    );
+
+    // xHCI/HID bring-up needs the calibrated TSC for command/event timeouts.
+    usb::init();
+
+    match unsafe { vfs::init() } {
+        Ok(()) => kprintln!(
+            "  vfs: initrd mounted, {} nodes, /tmp writable",
+            vfs::count_nodes()
+        ),
+        Err(e) => kprintln!("  vfs: init failed: {}", e),
+    }
+
+    unsafe { acpi::init(bi.rsdp) };
+    let (slpa, slpb) = acpi::slp_types();
+    kprintln!(
+        "  acpi: {} logical CPUs detected, S5 poweroff {}/{}",
+        acpi::cpu_count(),
+        slpa,
+        slpb
+    );
+
+    // Networking is polled (no PCI IRQ) and comes up before the scheduler so
+    // the boot log reports the NIC. A missing NIC is not fatal: the shell
+    // commands explain that networking is disabled.
+    net::init();
+    nvme::init();
+    ahci::init();
+    if diskfs::init() {
+        if vfs::mount_disk() {
+            kprintln!("  vfs: persistent FerrumFS attached at /disk");
+        }
+    }
+
+    unsafe { sched::init() };
+    kprintln!("  scheduler: O(1) bitmap queues, preemptive user tasks");
+    kprintln!(
+        "\x1b[1;32mboot complete\x1b[0m in {} ms",
+        pit::uptime_ms()
+    );
+    kprintln!();
+    sched::start();
+}
+
+fn halt() -> ! {
+    unsafe {
+        loop {
+            cpu::halt();
+        }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    unsafe {
+        cpu::cli();
+    }
+    serial::write_str("\n*** KERNEL PANIC ***\n");
+    if let Some(loc) = info.location() {
+        sprintln!("at {}:{}:{}", loc.file(), loc.line(), loc.column());
+    }
+    sprintln!("{}", info.message());
+    halt();
+}

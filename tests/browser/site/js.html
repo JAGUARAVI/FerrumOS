@@ -1,0 +1,68 @@
+<!doctype html>
+<html>
+<head>
+<title>JS-PENDING</title>
+<style>
+body { background-color:#0d1117; color:#dbe4f0; margin:0; padding:0; }
+.hero { background-color:#141c2a; border:1px solid #2b3a52; border-radius:12px; padding:22px; margin:16px 0 14px 0; }
+.kicker { color:#e8a33d; font-weight:bold; margin:0 0 4px 0; }
+h1 { color:#f6f8fc; margin:4px 0 8px 0; }
+h2 { color:#f2c879; margin:16px 0 7px 0; }
+.lead { color:#aab7ca; margin:0 0 12px 0; }
+.card { background-color:#131a26; border:1px solid #2a3648; border-radius:10px; padding:13px; margin:0 0 10px 0; }
+.ok { color:#9ef0b4; font-weight:bold; margin:4px 0; }
+.muted { color:#8b98ad; }
+.small { color:#75839a; font-size:12px; }
+code { background-color:#1a2432; color:#e5c07b; }
+</style>
+</head>
+<body>
+<div class="hero">
+<p class="kicker">ES5-SUBSET &middot; NO EXTERNAL ENGINE</p>
+<h1>FerrumOS JavaScript</h1>
+<p class="lead">This page was rendered by script output. The checks below are computed by the in-tree interpreter: literals, variables, arithmetic, comparisons, logic, string concatenation, <code>if</code>/<code>else</code>, <code>while</code>, <code>for</code>, functions, arrays and the small <code>document</code> API.</p>
+</div>
+
+<h2>document.write() output</h2>
+<div id="out" class="card"><p class="muted">JS did not run</p></div>
+<p id="status" class="muted">status pending</p>
+
+<script>
+var n = 40;
+let step = 2;
+const label = "JS-COUNT ";
+var ok = true;
+var bad = false;
+n = n + step;
+var sum = 0;
+for (var i = 1; i <= 10; i = i + 1) {
+  sum = sum + i;
+}
+var k = 0;
+while (k < 5) {
+  k = k + 1;
+}
+if (ok && !bad && n === 42 && sum === 55 && k === 5 && label === "JS-COUNT ") {
+  document.write("<p class=\"ok\">JS-COUNT " + n + "</p>");
+} else {
+  document.write("<p class=\"ok\">JS-FAIL</p>");
+}
+document.write("<p class=\"ok\">JS-SUM " + sum + "</p>");
+
+function checksum(a, b) {
+  return a * 1000 + b * 7 + 3;
+}
+
+var arr = [n, sum, k];
+var c = checksum(arr[0], arr[1] - arr[2]);
+document.write("<p class=\"ok\">JS-CHECK " + c + "</p>");
+
+document.getElementById("out").innerHTML = "DOM-TEXT " + label + c;
+document.getElementById("status").textContent = "JS accumulators ready";
+document.title = "JS-OK " + c;
+</script>
+
+<p class="muted">The card above is filled through <code>getElementById("out").innerHTML</code>; the title in the page bar comes from <code>document.title</code>.</p>
+<p class="small">Expected markers: JS-COUNT 42 &middot; JS-SUM 55 &middot; title JS-OK 42353.</p>
+</body>
+</html>

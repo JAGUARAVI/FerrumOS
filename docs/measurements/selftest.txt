@@ -1,0 +1,37 @@
+# python3 tools/test_qemu.py --selftest
+# (mock serial + mock monitor; no QEMU, no image)
+
+test_qemu selftest (mock serial + mock monitor)
+  PASS  ANSI/CRLF stripping
+  PASS  default prompt regex matches mock prompt
+  PASS  panic marker detected
+  PASS  lowercase 'panic handler' does not false-positive
+  PASS  cases parser handles comments/send/sleep/expect
+  PASS  expect: attaches to preceding command
+  PASS  boot banner + prompt over unix socket
+  ... [1/6] help
+  PASS help
+  ... [2/6] uname
+  PASS uname
+  ... [3/6] send:echo ping
+  PASS echo ping
+  ... [4/6] sleep:0.05
+  SKIP 0.05
+  ... [5/6] run /bin/hello
+  PASS run /bin/hello
+  ... [6/6] run /bin/missing
+  PASS run /bin/missing
+  PASS  all mock cases pass, sleep skipped (['PASS', 'PASS', 'PASS', 'SKIP', 'PASS', 'PASS'])
+  PASS  expected output captured in transcript
+  PASS  failure-path output still captured
+  PASS  screendump PPM validated (64x32)
+  PASS  screendump is non-uniform
+  PASS  all-black PPM rejected
+  PASS  non-P6 PPM rejected
+  PASS  monitor screendump reached mock QEMU
+  PASS  mock QEMU reported no errors
+  PASS  missing prompt yields FAIL with timeout note
+  PASS  panic in command output fails the case
+  PASS  console close (shutdown) counts as success
+------------------------------------------------------------
+SELFTEST PASS

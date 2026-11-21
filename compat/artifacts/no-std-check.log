@@ -1,0 +1,3 @@
+== rustc --target x86_64-unknown-none ==
+no_std compile: OK (/home/ubuntu/my_own_os/compat/artifacts/liblinux_abi_check.rlib)
+rustc 1.100.0 (0ef1bc386 2026-11-09)

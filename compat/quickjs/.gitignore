@@ -1,0 +1,5 @@
+# QuickJS source/build artifacts are fetched on demand by
+# build-qjs-static.sh and must not be committed.
+/qjs-src/
+/build/
+/download/

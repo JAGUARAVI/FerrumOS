@@ -1,0 +1,109 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false
+  paging: identity map up to 8 GiB, pml4=0x323000
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 1007 MiB free, 15996 KiB reserved
+  paging: 8 GiB identity map, NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.504 GHz
+  vfs: initrd mounted, 18 nodes, /tmp writable
+  acpi: 1 logical CPUs detected, S5 poweroff 5/5
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  disk: FerrumFS mounted at /disk (16 MiB, 3623 blocks free, 507 inodes free)
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) bitmap queues, preemptive user tasks
+boot complete in 51 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /bin/abibench all
+run: pid 2 started
+NATIVE-BENCH start mode=all
+NATIVE getpid n=100000 total=326620654 cpo100=326620
+NATIVE getppid n=100000 total=322298060 cpo100=322298
+NATIVE open_close_tmp n=2000 total=49143752 cpo100=2457187
+NATIVE open_close_disk n=20 total=164326046 cpo100=821630230
+NATIVE write1_tmp n=10000 total=703486046 cpo100=7034860
+NATIVE write64_tmp n=10000 total=691845654 cpo100=6918456
+NATIVE write1_disk n=20 total=884825972 cpo100=4424129860
+NATIVE write64_disk n=20 total=764285074 cpo100=3821425370
+NATIVE read64_disk n=100 total=424296384 cpo100=424296384
+NATIVE read1_tmp n=4000 total=45209776 cpo100=1130244
+NATIVE mmap4k n=2000 total=150269590 cpo100=7513479
+NATIVE mmap32 n=1 total=506216026 cpo100=50621602600
+NATIVE touch32 n=8192 total=12543252 cpo100=153115
+NATIVE yield n=10000 total=47549182 cpo100=475491
+NATIVE-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux all
+linux: pid 2 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=all
+LINUX getpid n=100000 total=74518444 cpo100=74518
+LINUX getppid n=100000 total=77180412 cpo100=77180
+LINUX open_close_tmp n=2000 total=13210364 cpo100=660518
+LINUX open_close_disk n=20 total=126574812 cpo100=632874060
+LINUX write1_tmp n=10000 total=16941440 cpo100=169414
+LINUX write64_tmp n=10000 total=42998260 cpo100=429982
+LINUX write1_disk n=20 total=745750210 cpo100=3728751050
+LINUX write64_disk n=20 total=733443234 cpo100=3667216170
+LINUX read64_disk n=100 total=431022904 cpo100=431022904
+LINUX read1_tmp n=4000 total=10493876 cpo100=262346
+LINUX mmap4k n=2000 total=116982972 cpo100=5849148
+LINUX mmap32 n=1 total=454489010 cpo100=45448901000
+LINUX touch32 n=8192 total=10288132 cpo100=125587
+LINUX mmap64_linuxonly n=1 total=904283892 cpo100=90428389200
+LINUX touch64_linuxonly n=16384 total=20971334 cpo100=127998
+LINUX yield n=10000 total=13408050 cpo100=134080
+LINUX futex_wake_linuxonly n=10000 total=24155780 cpo100=241557
+LINUX futex_eagain_linuxonly n=10000 total=19523186 cpo100=195231
+LINUX clock_gettime_linuxonly n=10000 total=14570010 cpo100=145700
+LINUX-BENCH done
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+spawn /bin/abibench spin
+spawn: pid 2
+ferrum:/# 
+--- step ---
+run /bin/abibench yield
+run: pid 3 started
+NATIVE-BENCH start mode=yield
+NATIVE yield2 n=100 total=2504401010 cpo100=2504401010
+NATIVE-BENCH done
+run: pid 3 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux yield
+linux: pid 3 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=yield
+LINUX yield2 n=100 total=2505017082 cpo100=2505017082
+LINUX-BENCH done
+linux: pid 3 exited (0)
+ferrum:/# 
+--- step ---
+kill 2
+kill: signaled 2
+ferrum:/# 

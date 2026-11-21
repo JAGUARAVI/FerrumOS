@@ -1,0 +1,211 @@
+//! Low-level CPU helpers and feature detection.
+
+use core::arch::{asm, x86_64::__cpuid};
+
+#[inline(always)]
+pub unsafe fn halt() {
+    asm!("hlt", options(nomem, nostack));
+}
+
+#[inline(always)]
+pub unsafe fn hlt() {
+    halt()
+}
+
+#[inline(always)]
+pub unsafe fn cli() {
+    asm!("cli", options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn sti() {
+    asm!("sti", options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub fn interrupts_enabled() -> bool {
+    let flags: u64;
+    unsafe { asm!("pushfq; pop {}", out(reg) flags, options(nomem, preserves_flags)) };
+    flags & (1 << 9) != 0
+}
+
+/// Save RFLAGS and disable interrupts. Pair with `restore_flags`.
+#[inline(always)]
+pub unsafe fn save_and_disable() -> u64 {
+    let flags: u64;
+    asm!("pushfq; pop {}; cli", out(reg) flags, options(nomem));
+    flags
+}
+
+#[inline(always)]
+pub unsafe fn restore_flags(flags: u64) {
+    if flags & (1 << 9) != 0 {
+        asm!("sti", options(nomem, nostack, preserves_flags));
+    } else {
+        asm!("cli", options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[inline(always)]
+pub unsafe fn read_cr0() -> u64 {
+    let v;
+    asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+pub unsafe fn write_cr0(v: u64) {
+    asm!("mov cr0, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn read_cr2() -> u64 {
+    let v;
+    asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+pub unsafe fn read_cr3() -> u64 {
+    let v;
+    asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+pub unsafe fn write_cr3(v: u64) {
+    asm!("mov cr3, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn read_cr4() -> u64 {
+    let v;
+    asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+pub unsafe fn write_cr4(v: u64) {
+    asm!("mov cr4, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack));
+    ((hi as u64) << 32) | lo as u64
+}
+
+#[inline(always)]
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    asm!(
+        "wrmsr",
+        in("ecx") msr,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nomem, nostack)
+    );
+}
+
+#[inline(always)]
+pub unsafe fn invlpg(addr: u64) {
+    asm!("invlpg [{}]", in(reg) addr, options(nomem, nostack));
+}
+
+#[inline(always)]
+pub unsafe fn read_tsc() -> u64 {
+    core::arch::x86_64::_rdtsc()
+}
+
+#[inline(always)]
+pub unsafe fn pause() {
+    asm!("pause", options(nomem, nostack));
+}
+
+pub fn cpu_vendor() -> [u8; 12] {
+    let r = unsafe { __cpuid(0) };
+    let mut out = [0u8; 12];
+    out[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+    out[4..8].copy_from_slice(&r.edx.to_le_bytes());
+    out[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+    out
+}
+
+pub fn brand_str() -> &'static str {
+    // The CPUID brand string is NUL padded; strip it.
+    static mut BUF: [u8; 48] = [0; 48];
+    unsafe {
+        BUF = cpu_brand();
+        let s = core::str::from_utf8(&BUF).unwrap_or("?");
+        s.split('\0').next().unwrap_or("?").trim()
+    }
+}
+
+pub fn cpu_brand() -> [u8; 48] {
+    let mut out = [0u8; 48];
+    unsafe {
+        let base = if __cpuid(0x8000_0000).eax >= 0x8000_0004 {
+            0x8000_0002
+        } else {
+            0
+        };
+        if base == 0 {
+            return out;
+        }
+        for i in 0..3usize {
+            let r = __cpuid(base + i as u32);
+            out[i * 16..i * 16 + 4].copy_from_slice(&r.eax.to_le_bytes());
+            out[i * 16 + 4..i * 16 + 8].copy_from_slice(&r.ebx.to_le_bytes());
+            out[i * 16 + 8..i * 16 + 12].copy_from_slice(&r.ecx.to_le_bytes());
+            out[i * 16 + 12..i * 16 + 16].copy_from_slice(&r.edx.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    pub nx: bool,
+    pub smep: bool,
+    pub smap: bool,
+    pub pcid: bool,
+    pub x2apic: bool,
+    pub tsc_deadline: bool,
+    pub invariant_tsc: bool,
+    pub apic: bool,
+    pub fxsr: bool,
+    pub sse: bool,
+    pub sse2: bool,
+    pub avx: bool,
+    pub rdtscp: bool,
+}
+
+pub fn features() -> Features {
+    let mut f = Features::default();
+    let ext = unsafe { __cpuid(0x8000_0000) }.eax;
+    if ext >= 0x8000_0001 {
+        let r = unsafe { __cpuid(0x8000_0001) };
+        f.nx = r.edx & (1 << 20) != 0;
+        f.rdtscp = r.edx & (1 << 27) != 0;
+    }
+    if ext >= 0x8000_0007 {
+        f.invariant_tsc = unsafe { __cpuid(0x8000_0007) }.edx & (1 << 8) != 0;
+    }
+    let r1 = unsafe { __cpuid(1) };
+    f.apic = r1.edx & (1 << 9) != 0;
+    f.fxsr = r1.edx & (1 << 24) != 0;
+    f.sse = r1.edx & (1 << 25) != 0;
+    f.sse2 = r1.edx & (1 << 26) != 0;
+    f.pcid = r1.ecx & (1 << 17) != 0;
+    f.x2apic = r1.ecx & (1 << 21) != 0;
+    if r1.ecx & (1 << 27) != 0 {
+        // XSAVE / OSXSAVE: AVX needs XCR0 setup; leave AVX disabled for now.
+        f.avx = false;
+    }
+    let r7 = unsafe { __cpuid(7) };
+    f.smep = r7.ebx & (1 << 7) != 0;
+    f.smap = r7.ebx & (1 << 20) != 0;
+    f.tsc_deadline = r7.ecx & (1 << 24) != 0;
+    f
+}

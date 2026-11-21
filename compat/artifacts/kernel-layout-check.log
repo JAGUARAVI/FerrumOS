@@ -1,0 +1,16 @@
+FerrumOS low-memory layout check
+  kernel ELF:                   /home/ubuntu/my_own_os/kernel/target/x86_64-unknown-none/release/ferrum-kernel
+  PMM MAX_PHYS:                 8 GiB (8 * 1024 * 1024 * 1024)
+  BITMAP:                       256 KiB at 0x2b3268
+  current __bss_end:            0x312000  (4 MiB - +0xee000)
+  current __stack_top:          0x392000
+  current fits below 4 MiB:     True
+  projected 16 GiB __bss_end:   0x312000
+  projected 16 GiB stack top:   0x392000
+  applied layout fits:          True  (stack 0x392000, spare 440 KiB)
+  vmm PDS:                      32 KiB (8 GiB identity map)
+  16 GiB bitmap + 16 GiB PDS:   True  (stack 0x392000, spare 440 KiB)
+  8 GiB bitmap fits:            True  (stack 0x392000, spare 440 KiB)
+  8 GiB bitmap + 8 GiB PDS:     True  (stack 0x392000, spare 440 KiB)
+  4..16 MiB reserved in pmm.rs: True
+  JSON:                         /home/ubuntu/my_own_os/compat/artifacts/kernel-layout.json

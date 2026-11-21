@@ -1,0 +1,199 @@
+# AGENTS.md
+
+FerrumOS is a from-scratch monolithic x86_64 OS: a `no_std` Rust kernel at
+`0x100000`, freestanding Rust userland, BIOS+UEFI loaders, and 128 MiB hybrid
+disk images. It is not a Linux kernel and does not use a Linux VM. QEMU is only
+the test machine for FerrumOS itself.
+
+## Build and test
+
+- Put the toolchain on PATH first: `export PATH=$HOME/.cargo/bin:$PATH`, and
+  keep `/usr/sbin` on PATH (`mkfs.vfat` lives there). Do not export
+  `CC`/`LD`/`RUSTFLAGS`; the build scripts use those variables and the defaults
+  are correct.
+- Full build: `make` (userland -> embedded initrd -> kernel -> loaders ->
+  `build/ferrum-bios.img`, `build/ferrum-uefi.img`). Use `make`, not raw
+  `cargo build`, when userland/initrd changed.
+- Focused: `make kernel`, `make image`, `make hostfs`, `make test-bios`,
+  `make test-uefi`. BIOS needs 32-bit `gcc`/`ld`/`objcopy`; ESP needs `mtools`
+  + `mkfs.vfat`; the kernel needs the `x86_64-unknown-none` target. UEFI needs
+  `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
+  `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
+- Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
+  `make test-fs`, `make test-net`, `make test-linux`, `make test-threads`,
+  `make test-browser`.
+  `make test` does NOT cover FS, networking, Linux ABI, browser or desktop;
+  run the matching target for the subsystem you changed.
+- `user/programs/*.rs` is auto-discovered by `user/build.sh`, but
+  `user/browser/*.rs` and `kernel/src/font.rs` are not in `USER_SRCS`. After
+  editing them run `./user/build.sh`, then `rm -f build/initrd.img
+  build/kernel.bin && make`; otherwise the embedded initrd/kernel stays stale.
+- `make test-linux` needs host `gcc` with static and dynamic libc; it builds
+  static and dynamic glibc probes and injects them, `ld-linux-x86-64.so.2` and
+  `libc.so.6`, into a temp FerrumFS image. `make test-browser` needs Pillow
+  (`PIL`) and `nc`. It drives the virtio-tablet through a second QMP socket
+  because QEMU 8.2 HMP has no `input-send-event`; PS/2
+  `mouse_move`/`mouse_button` is only the fallback when `info mice` has no
+  tablet. See `docs/INPUT.md`.
+- Serial expectations live in `tests/cases.txt`; the harness itself is
+  `tools/test_qemu.py` (supports `--selftest`, `--commands`, `--screenshot`).
+  For one focused case use `--commands FILE` from the repo root; keep
+  `shutdown` last inside a cases file (console EOF is the clean end).
+- On this workspace `/dev/kvm` is absent, so QEMU runs TCG and is slow. Serial
+  output can arrive after the harness has moved on; rerun a one-off
+  `run /bin/bench` failure before debugging the kernel.
+- `make test-gui` is opt-in/flaky under TCG (burst serial input delivers only
+  the first character). `make test-browser` is the reliable interactive GUI
+  regression.
+- `make verify` currently fails its hard-coded ESP-LBA-2048 check when
+  `tests/net/fix_layout.py` moves the ESP to LBA 4096. Use `make test` as the
+  truth until `tools/verify_image.sh` is fixed. `make verify` checks only the
+  BIOS image, not `ferrum-uefi.img`.
+- Disk-image targets do not track `tools/mkdisk.py` or
+  `tests/net/fix_layout.py`; delete `build/ferrum-*.img` after editing either.
+
+## Hard kernel invariants
+
+- Boot init order is load-bearing: `vmm` -> `pmm` -> `heap` ->
+  `gdt/idt/linux::init` -> drivers/VFS -> `sched`. PMM/page tables need the
+  identity map, Linux spawn needs the heap, and SYSCALL MSRs need the GDT.
+- The kernel is loaded non-relocatably at physical `0x100000`; both loaders
+  jump there and the Linux low window depends on it. Do not move it.
+- Kernel image + 512 KiB boot stack must end below 4 MiB; `kernel/linker.ld`
+  has `ASSERT(__stack_top <= 0x400000)`. Current `__stack_top` is ~0x391000.
+  Do not add large static arrays; use the heap.
+- Kernel `.text` must stay below 2 MiB (current end ~0x13a000). Linux PML4
+  maps 2..4 MiB NX, so text that grows past 2 MiB faults on syscall/interrupt.
+- PMM manages 8 GiB and reserves physical `4..16 MiB` for the Linux low
+  window plus `1..9 MiB` for the loader/kernel. Kernel objects must never be
+  placed there. Memory above 8 GiB is ignored. The kernel identity map is
+  8 PDs x 512 2 MiB pages (8 GiB) with `phys_to_virt(pa)==pa`; Linux task
+  PML4s are separate and use 1 GiB pages for 1..8 GiB. `pmm::free_pages` does
+  not re-check reservations; never free a reserved PA.
+- Single BSP only: no AP bring-up/SMP. The scheduler and drivers assume one
+  CPU.
+- Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
+  (numbers in `kernel/src/syscall.rs`, current 0-38); Linux tasks use
+  `syscall`/`sysret` (`kernel/src/linux_abi/numbers.rs`). Do not mix tables.
+- Native user ELFs are static ET_EXEC at `0x10000400000` (1 TiB + 4 MiB);
+  `user.ld` emits one R+W+X `PT_LOAD` and the build caps size at 1 MiB.
+  `user/validate.sh` checks entry/first-LOAD base and rejects
+  INTERP/DYNAMIC/NEEDED/undefined symbols, but not segment count/flags. Linux
+  tasks are marked with `Task.abi` and use `linux::spawn`, not `user::spawn`.
+- Linux low images live at `4..16 MiB`. Linux tasks get a private PML4 built
+  fresh; never copy kernel PML4[0] (its 4..16 MiB huge identity page would
+  shadow the user window). Switching CR3 must invalidate global TLB entries
+  (the scheduler toggles `CR4.PGE`) or the kernel identity map shadows user
+  pages.
+- Linux initial stack: two NULL terminators (argv and envp), auxv in memory
+  order ending in `AT_NULL`, `%rsp` 16-byte aligned. `task_start_user` clears
+  the general registers (RDI/RSI are set to argc/argv); a leaked kernel `RAX`
+  (observed as CR4) corrupts glibc exit handlers.
+- The initrd and `compat/artifacts/linux-hello` are compiled into the kernel
+  via `include_bytes!`; both must exist before `cargo build`. The Makefile
+  builds them; do not delete them by hand.
+
+## Linux / browser boundary
+
+- `make test-linux` proves a static ET_EXEC at `0x400000`, a static glibc
+  hello, dynamic ET_EXEC and PIE glibc hellos through the in-tree ld.so at
+  `0x600000`, and high mmap; `make test-threads` proves glibc pthreads
+  (clone/futex/TLS/condvar/timedwait) natively. Host-only ABI models live in
+  `kernel/src/linux_abi/`
+  (`dispatcher`, `fd`, `auxv`, `signal`, `proc`); only `linux_abi::elf`
+  validation is used by the live loader. The live syscall match is in
+  `kernel/src/linux.rs`. See `docs/LINUX_ABI.md`.
+- `Task.abi` only selects teardown (Linux vs native address space); it is not
+  a syscall gate. Linux tasks must use `syscall`, native tasks `int 0x80`.
+  Linux threads have per-task `fs_base`/TLS, shared fd/brk/mmap state via the
+  group leader, and an address-space refcount; futex wait can block. The
+  entry path still assumes one BSP and one syscall at a time per CPU.
+- Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
+  `mmap` and a 256 MiB high arena above 4 GiB (eager pages, no demand paging,
+  no `munmap` release). Glibc pthreads work (clone/futex/TLS), but signals
+  are stubs; epoll/eventfd/timerfd, execve/fork, MAP_SHARED, X11/Wayland/GTK
+  are **not** implemented. Firefox and Zen do **not** run; do not claim they
+  do. The measured blocker evidence is in
+  `compat/docs/FIREFOX_FEASIBILITY.md`.
+- QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
+  Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
+  classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
+  `ArrayBuffer` via high mmap, all exit 0. It is **not** embedded in the
+  in-tree browser; `ioctl`, `gettimeofday` and shell argv forwarding were
+  added for it. Boa 0.21.1 (static glibc, 3.93 MiB) likewise runs an ES2024
+  probe via `python3 tests/javascript/boa_test.py`; Boa has no `no_std`
+  support, so neither engine is linked into the in-tree browser.
+  Engine comparison: `docs/BROWSER_ENGINES.md`.
+- The working graphical browser is the in-tree ring-3 program:
+  `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
+  `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows
+  a TLS-unsupported page. Page `<script>` runs in a compact no-alloc ES5-subset
+  interpreter (`user/browser/js.rs`); `python3 tests/browser/js_test.py`
+  proves `document.write`, DOM text setters and `document.title`. It is not
+  SpiderMonkey: no event loop, closures, prototypes or external scripts.
+
+## Storage drivers and kernel budget
+
+- `kernel/src/nvme.rs` (PCI 0x010802) and `kernel/src/ahci.rs` (0x010601) are
+  polled, single-queue drivers exposed through `nvme`/`ahci` shell commands;
+  they are **not** mounted into the VFS, and `/disk` remains the ATA/FerrumFS
+  path. Tests: `tests/nvme/nvme_test.py`, `tests/ahci/ahci_test.py`.
+- Both handle 64-bit/48-bit LBA and DMA via physical addresses. They assume
+  firmware left the IOMMU off, use one I/O queue/command slot, and do not
+  support hotplug or MSI.
+- `kernel/src/usb.rs`/`usb_hid.rs` provide **xHCI + boot HID** keyboard,
+  mouse and tablet on root ports (`make test-usb`). No EHCI/UHCI, hubs,
+  hotplug, isochronous endpoints or USB storage. Polled from the PIT; BAR0 is
+  mapped uncached at `0xFFFF_C100_0000_0000`.
+- The merged kernel is close to the 4 MiB limit (`__stack_top ~0x3ed000`,
+  ~76 KiB free); check `nm` after adding drivers and keep large tables on the
+  heap. Moving userland assets out of the embedded initrd is the next large
+  space win.
+- ABI performance is measured by `tests/perf/run_bench.py`; see
+  `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
+  allocations (`read_cstr`, `sys_read_file`, small `sys_write`,
+  clock/ioctl/prlimit). Native `SYS_OPEN`/`SYS_UNAME` now read `rdi`/`rsi`
+  as documented.
+
+## Filesystem and network quirks
+
+- The default FerrumFS image is **384 MiB / 98304 blocks / 4096 inodes**
+  (`FS_MB=384` in a 512 MiB `DISK_MB` image). A file may use direct +
+  indirect + double-indirect blocks up to **256 MiB**; the new
+  `double_indirect` word is at inode offset `0x48` so old images (which have
+  zero there and an `mtime` at `0x3c`) remain mountable. No permissions,
+  symlinks, hard links, journal or crash consistency.
+- `/disk` is the FerrumFS mount; the initrd is read-only and `/tmp` is
+  heap-backed; the VFS itself is capped at **1024 nodes**. `make hostfs` then
+  `hostfs --image IMG --put HOST GUEST` or `--get GUEST HOST` edits/inspects
+  images. `hostfs` takes a raw FerrumFS image, not the partitioned disk image:
+  copy `build/ferrumfs.img` first. `make test-fs` uses `-M pc` because the ATA
+  PIO driver needs the i440fx primary IDE; the q35 `make run` path may not
+  expose a drive. `make clean` keeps `build/ferrumfs.img`; **delete
+  `build/ferrumfs.img` and the two `build/ferrum-*.img` files** after an FS
+  layout/format change or they stay at the old size. `make hostfs` builds
+  `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit before the
+  FerrumFS partition.
+- e1000 is polled, IPv4 only, static QEMU user-net: `10.0.2.15/24`, gateway
+  `10.0.2.2`, DNS `10.0.2.3`; no DHCP/IPv6. The network test uses host port
+  8000 and tries 8001..8019 if busy. The browser test binds `127.0.0.2:8000` and
+  uses slirp `guestfwd` so the guest URL stays `http://10.0.2.2:8000/`.
+
+## Documentation and known stale claims
+
+- Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
+  `kernel/src/` are authoritative.
+- Current: `docs/LINUX_ABI.md`.
+- Partial/stale: `README.md` (128 KiB stack, mmap range),
+  `docs/ARCHITECTURE.md` (128 KiB stack, LBA 2048, mmap range),
+  `docs/BUILDING.md` (old LBA 2048 / target list),
+  `docs/SYSCALL_ABI.md` (omits sockets 33-38), `tests/README.md` (stale
+  `MODE`/image/screenshot claims), `tests/linux/README.md` and
+  `compat/docs/*` (still say no Linux task; blocker data remains useful),
+  `kernel/src/linux_abi/mod.rs` header (says not integrated),
+  `kernel/src/linux_abi/layout.rs` (models 16/64 GiB and an 8 MiB stack; live
+  is 8 GiB / 2 MiB), `compat/check-no-std.sh` header, and
+  `tools/verify_image.sh` (hard-codes LBA 2048 / one partition).
+- Kernel has no third-party crates and no libc; userland is freestanding Rust
+  built with the host `rustc` but `-nostdlib`. Do not add kernel crates or
+  link libc into user programs.
