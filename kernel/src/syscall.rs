@@ -5,6 +5,7 @@ use crate::idt::TrapFrame;
 use crate::sched;
 use crate::user;
 use crate::vfs;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const SYS_EXIT: u64 = 0;
@@ -123,12 +124,59 @@ pub fn dispatch(frame: &mut TrapFrame) {
         frame.rax = ENOSYS as u64;
         return;
     }
-    let nr = frame.rax;
-    let a = frame.rdi;
-    let b = frame.rsi;
-    let c = frame.rdx;
-    let d = frame.r10;
-    let ret: i64 = unsafe {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() || (*t).abi != 0 {
+            frame.rax = ENOSYS as u64;
+            return;
+        }
+    }
+    let ret = unsafe {
+        dispatch_raw(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, 0, 0)
+    };
+    frame.rax = ret as u64;
+    sched::preempt_point();
+}
+
+/// Lean entry used by the dedicated `int 0x80` path in `isr.s`.  The trap
+/// entry has already saved every register the native ABI preserves; this
+/// function only has to return the value for `rax`.
+#[no_mangle]
+pub unsafe extern "C" fn dispatch_native(
+    nr: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    e: u64,
+) -> i64 {
+    // ABI gate for the shared syscall/sysret entry.
+    {
+        let t = sched::current();
+        if t.is_null() || (*t).abi != 0 {
+            return ENOSYS;
+        }
+    }
+    // No `preempt_point` here: the timer interrupt is the preemption source
+    // for user tasks, and Linux syscalls already return without one.  Keeping
+    // the paths identical makes the native/Linux comparison honest and saves
+    // an atomic swap on every fast syscall.
+    dispatch_raw(nr, a, b, c, d, e, 0)
+}
+
+/// Shared native syscall body (docs/SYSCALL_ABI.md).  `e`/`f` cover the
+/// `r8`/`r9` argument slots; no current native call uses more than four.
+#[inline(always)]
+unsafe fn dispatch_raw(
+    nr: u64,
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    _e: u64,
+    _f: u64,
+) -> i64 {
+    {
         match nr {
             SYS_EXIT => {
                 sched::task_exit(a as i32);
@@ -210,15 +258,38 @@ pub fn dispatch(frame: &mut TrapFrame) {
             }
             _ => ENOSYS,
         }
-    };
-    frame.rax = ret as u64;
-    sched::preempt_point();
+    }
 }
 
 unsafe fn copy_struct<T>(ptr: u64, value: &T) -> Result<(), i32> {
     let pml4 = (*sched::current()).pml4;
     let bytes = core::slice::from_raw_parts(value as *const T as *const u8, core::mem::size_of::<T>());
     user::copy_to_user(pml4, ptr, bytes)
+}
+
+/// Zero and view the first `len` bytes of a stack scratch buffer.
+///
+/// The native paths used to declare `[0u8; N]`, which made LLVM emit a
+/// memset of the whole buffer on every call (512 bytes for a one-byte read,
+/// 4096 for a one-byte write_file).  Only the prefix is used, so only the
+/// prefix has to be initialised before `vfs::read_at` / `read_user` fill it.
+#[inline(always)]
+unsafe fn init_prefix<'a>(raw: &'a mut [MaybeUninit<u8>], len: usize) -> &'a mut [u8] {
+    let init = &mut raw[..len];
+    if len <= 32 {
+        // Small stdio-sized requests dominate.  Volatile stores stop LLVM
+        // from emitting an out-of-line `memset` call, whose fixed `rep stosb`
+        // cost is large under TCG even for one byte.
+        for b in init.iter_mut() {
+            core::ptr::write_volatile(b.as_mut_ptr(), 0u8);
+        }
+    } else {
+        for b in init.iter_mut() {
+            b.write(0);
+        }
+    }
+    // Every element in the prefix was just written, so the cast is sound.
+    &mut *(&mut raw[..len] as *mut [MaybeUninit<u8>] as *mut [u8])
 }
 
 unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
@@ -350,7 +421,7 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
         }
         return n as i64;
     }
-    if fd < 3 || fd >= 16 {
+    if fd < 3 || fd >= 8 {
         return EBADF;
     }
     let t = &mut *sched::current();
@@ -392,9 +463,10 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     if f.kind != crate::pipe::FD_FILE {
         return EBADF;
     }
-    let mut buf = [0u8; 512];
-    let want = len.min(buf.len());
-    match vfs::read_at(f.node, f.offset, &mut buf[..want]) {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
+    let want = len.min(raw.len());
+    let buf = init_prefix(&mut raw, want);
+    match vfs::read_at(f.node, f.offset, buf) {
         Ok(n) => {
             if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
                 return EFAULT;
@@ -425,7 +497,7 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
         return EINVAL;
     }
     let t = &mut *sched::current();
-    for i in 3..16 {
+    for i in 3..8 {
         if !t.fds[i].used {
             t.fds[i].kind = crate::pipe::FD_FILE;
             t.fds[i].node = idx;
@@ -438,7 +510,7 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn sys_close(fd: i32) -> i64 {
-    if fd < 0 || fd >= 16 {
+    if fd < 0 || fd >= 8 {
         return EBADF;
     }
     let t = &mut *sched::current();
@@ -521,7 +593,7 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
         Ok(p) => p,
         Err(e) => return e as i64,
     };
-    if stdout_fd >= 0 && stdout_fd < 16 {
+    if stdout_fd >= 0 && stdout_fd < 8 {
         let parent_task = &*sched::current();
         let f = parent_task.fds[stdout_fd as usize];
         if f.used && f.kind == crate::pipe::FD_PIPE_WRITE {
@@ -740,7 +812,7 @@ unsafe fn sys_pipe(fds_ptr: u64) -> i64 {
     let t = &mut *sched::current();
     let mut rf = None;
     let mut wf = None;
-    for i in 3..16 {
+    for i in 3..8 {
         if !t.fds[i].used {
             if rf.is_none() {
                 rf = Some(i);
@@ -874,15 +946,16 @@ unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let mut buf = [0u8; 4096];
-    if user::read_user(pml4, data_ptr, &mut buf[..data_len]).is_err() {
+    let mut raw = [MaybeUninit::<u8>::uninit(); 4096];
+    let buf = init_prefix(&mut raw, data_len);
+    if user::read_user(pml4, data_ptr, buf).is_err() {
         return EFAULT;
     }
     let idx = match vfs::create_file_p(path) {
         Ok(i) => i,
         Err(_) => return EINVAL,
     };
-    match vfs::write_node(idx, &buf[..data_len]) {
+    match vfs::write_node(idx, buf) {
         Ok(_) => data_len as i64,
         Err(_) => ENOMEM,
     }
@@ -894,7 +967,7 @@ unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len
 
 /// Socket table index for an fd whose kind is `FD_SOCKET`.
 fn fd_socket_id(fd: i32) -> Option<u8> {
-    if fd < 3 || fd >= 16 {
+    if fd < 3 || fd >= 8 {
         return None;
     }
     let t = unsafe { &*sched::current() };
@@ -925,7 +998,7 @@ unsafe fn sys_socket(domain: u64, ty: u64, proto: u64) -> i64 {
         return if crate::net::ready() { ENOMEM } else { EAGAIN };
     };
     let t = &mut *sched::current();
-    for i in 3..16 {
+    for i in 3..8 {
         if !t.fds[i].used {
             t.fds[i] = crate::sched::Fd::new();
             t.fds[i].kind = crate::net::FD_SOCKET;

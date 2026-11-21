@@ -1,9 +1,12 @@
 //! Refcount tree codecs.
 //!
 //! Key: `(physical u64, length u32)`; value: `refcount u32`. The refcount tree
-//! is authoritative for data extents and metadata tree blocks. Sharing features
-//! are not implemented yet; this increment emits one refcount of 1 per allocated
-//! extent/block and validates the tree.
+//! is authoritative for data extents and metadata tree blocks. This module is
+//! the value codec only; mkfs emits one refcount of 1 per allocated
+//! extent/block and fsck validates coverage. Reflink/COW range sharing and
+//! coalescing are modeled by [`crate::refshare::RefcountMap`], and
+//! generation-pinned freeing by [`crate::gc`]. The COW write layer owns the
+//! real tree mutation.
 
 use crate::error::{Error, Result};
 use crate::key::{decode_refcount_key, make_refcount_key};

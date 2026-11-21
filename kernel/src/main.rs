@@ -119,10 +119,40 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         f.invariant_tsc
     );
     vmm::init(bi);
-    sprintln!("  paging: identity map up to 8 GiB, pml4={:#x}", vmm::kernel_pml4_phys());
+    sprintln!(
+        "  paging: low identity map 0..8 GiB, pml4={:#x}",
+        vmm::kernel_pml4_phys()
+    );
 
-    unsafe { pmm::init(bi) };
+    unsafe {
+        if let Err(e) = pmm::init(bi) {
+            sprintln!("FATAL: pmm: {}", e);
+            halt();
+        }
+    }
+    if let Err(e) = vmm::init_high() {
+        sprintln!("FATAL: vmm: {}", e);
+        halt();
+    }
     let ps = pmm::stats();
+    sprintln!(
+        "  paging: identity map up to {} GiB ({}), bitmap {} KiB @ {:#x}",
+        vmm::PHYS_MAX / 1024 / 1024 / 1024,
+        if vmm::uses_1g_pages() {
+            "1 GiB pages above 8 GiB"
+        } else {
+            "2 MiB pages above 8 GiB"
+        },
+        pmm::bitmap_bytes() / 1024,
+        pmm::bitmap_phys()
+    );
+    sprintln!(
+        "  pmm: {} MiB usable, {} MiB free ({} MiB above 8 GiB), cap {} MiB",
+        ps.total / 1024 / 1024,
+        ps.free / 1024 / 1024,
+        ps.free_high / 1024 / 1024,
+        ps.cap / 1024 / 1024
+    );
     console::init(bi);
     let fb_text = if bi.fb_present != 0 {
         if bi.fb_width > 0 {
@@ -144,13 +174,21 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         brand
     );
     kprintln!(
-        "  memory: {} MiB usable, {} MiB free, {} KiB reserved",
+        "  memory: {} MiB usable, {} MiB free ({} MiB >8 GiB), {} KiB reserved, cap {} MiB",
         ps.total / 1024 / 1024,
         ps.free / 1024 / 1024,
-        ps.reserved / 1024
+        ps.free_high / 1024 / 1024,
+        ps.reserved / 1024,
+        ps.cap / 1024 / 1024
     );
     kprintln!(
-        "  paging: 8 GiB identity map, NX={} SMEP={}",
+        "  paging: {} GiB identity map ({}), NX={} SMEP={}",
+        vmm::PHYS_MAX / 1024 / 1024 / 1024,
+        if vmm::uses_1g_pages() {
+            "1 GiB pages above 8 GiB"
+        } else {
+            "2 MiB pages above 8 GiB"
+        },
         f.nx,
         f.smep
     );

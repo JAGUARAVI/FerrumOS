@@ -1,7 +1,8 @@
 # ABI performance benchmarks
 
-Matched native (`int 0x80`) versus Linux (`syscall`) workloads. See
-`docs/ABI_PERFORMANCE.md` for methodology, results and caveats.
+Matched native (`int 0x80` / `syscall` + native vDSO) versus Linux
+(`syscall`) workloads. See `docs/ABI_PERFORMANCE.md` for methodology, results
+and caveats.
 
 ## Run
 
@@ -25,11 +26,40 @@ and `summary.md`/`summary.json` are written under `results/<tag>/`.
 `kernel.bin` to boot (used for the interleaved A/B runs), and
 `--summarize DIR` re-summarizes existing `runN.log` files.
 
+## Fast-path benchmark (`run_fast.py`)
+
+`run_fast.py` is the entry-point microbenchmark for ABI v2. It injects three
+binaries into a copy of the FerrumFS image:
+
+* `/bin/native-fast-bench` (`native_fast_bench.rs`) - the real v2 userland
+  wrappers (vDSO `getpid`/`getppid`/`uptime`/`ticks`), the raw `syscall`
+  entry, and the legacy lean `int 0x80` entry for the same syscalls;
+* `/bin/legacy-int80-bench` (`legacy_int80_bench.rs`) - a self-contained
+  int-0x80-only probe that also boots on a pre-A17 kernel, so the same binary
+  measures the generic timer-dispatch entry before the change and the lean
+  `isr128` entry after it;
+* `/disk/bin/fast-linux` (`fast_linux_bench.c`) - matched raw `syscall`
+  probes, including `clock_gettime` and a ring-3 `rdtsc` loop.
+
+```sh
+python3 tests/perf/run_fast.py --runs 2 --reps 3 --tag fast-opt
+# before/after probe for the dedicated trap entry:
+python3 tests/perf/run_fast.py --runs 1 --reps 3 --legacy-only \
+    --kernel /tmp/base/kernel.bin --tag fast-base
+```
+
+The host is shared and can slow a guest by 3x between boots. `run_fast.py`
+runs each binary `--reps` times per boot and keeps the **minimum** cycles/op,
+then takes the minimum across boots; the raw logs keep every sample.
+
 ## Files
 
-* `linux_abi_bench.c` - Linux side; raw `syscall` inline asm only inside
-  timed loops, static glibc for output between loops.
+* `linux_abi_bench.c` - Linux side of the standard suite; raw `syscall`
+  inline asm only inside timed loops, static glibc for output between loops.
+* `native_fast_bench.rs`, `legacy_int80_bench.rs`, `fast_linux_bench.c` -
+  fast-path microbenchmarks described above.
 * `run_bench.py` - build, inject, boot, drive, parse, aggregate.
+* `run_fast.py` - fast-path entry-point benchmark with min-of-reps sampling.
 * `compare.py` - pair-by-pair A/B ratios between two result directories.
 * `patches/linux_abi_opt.patch` - baseline-to-optimized `kernel/src/linux.rs`.
 * `results/` - committed raw logs used by `docs/ABI_PERFORMANCE.md`.

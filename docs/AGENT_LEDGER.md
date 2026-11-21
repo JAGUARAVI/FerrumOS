@@ -1,0 +1,70 @@
+# Agent ledger
+
+This tracks every subagent that returned a result, its evidence, its honest
+gaps, and whether it is merged. Update it when a new report arrives. The
+priority plan is [ROADMAP.md](ROADMAP.md).
+
+Status: `merged` = in the main git tree and tested; `isolated` = tested in a
+subagent copy but not merged; `running`; `design`; `superseded`.
+
+| # | Workstream | Status | Evidence | Main gaps / follow-up |
+|---|---|---|---|---|
+| A1 | Absolute input + browser regression | merged | 28/28 browser checks; cursor landed at 122,277 via virtio-tablet QMP; PS/2 fallback | QMP `input-send-event` required; test retries under slow TCG |
+| A2 | Linux high mmap | merged | 64 MiB anon + 2 MiB file map above 4 GiB; 6/6 Linux ABI | Eager pages; no demand paging/munmap release/MAP_SHARED |
+| A3 | FerrumFS large files/image | merged | 384 MiB FS, 256 MiB file cap, 8 MiB reboot + hostfs sha256, 12/12 BIOS/UEFI | No journal/permissions/timestamps; large in-guest write is host-side |
+| A4 | In-tree browser JS | merged | ES5 subset; `JS-OK 42353`; 760 KiB ELF; 28/28 browser | No event loop/closures/prototypes/external scripts |
+| A5 | Desktop upgrade | merged | 55 GUI checks, 27 screenshots: taskbar, workspaces, resize, controls, launcher | Native desktop, not Wayland; no PTY/clipboard/Unicode |
+| A6 | Linux pthreads | merged | `THREADS-OK 40000`, TLS/condvar/timedwait; 7/7 | Signals still stubs; futex bounded 64; no fork/exec |
+| A7 | xHCI USB HID | merged | BIOS+UEFI: kb/mouse/tablet HID; inputtest 35 keys/5 mouse; no-USB boot | Root ports only; no hubs/hotplug/EHCI/UHCI/storage |
+| A8 | NVMe | merged | info/selftest/read/write, 64-bit LBA, UEFI high-BAR; host verified | Shell-only, not VFS; one queue; no interrupts/hotplug |
+| A9 | AHCI SATA | merged | identify/read/write, host LBA verification; 12/12 | Shell-only, not VFS; no NCQ/hotplug/ATAPI |
+| A10 | QuickJS on Linux ABI | merged | ES2020 full probe, promises/typed array 16 MiB, 2.17 MiB static | Not browser-embedded; no Intl/HTTPS |
+| A11 | Boa on Linux ABI | merged | ES2024 14 checks, 3.93 MiB static | Boa needs std; not no_std |
+| A12 | Native Boa + DOM | merged | 3.05 MiB `/disk/bin/js` no ABI; M0–M3; `test-nativejs`/`test-dom` | M4 live page scripts partial (file DOM bridge); no Intl/Temporal/TLS |
+| A13 | ABI vs native perf | merged | Linux open −45%, write1 −38%, read −27%, clock −37%; native SYS_OPEN bug fixed | Native still slower than Linux raw syscalls; A17 follows |
+| A14 | VFS mount + FAT32 + block layer | **isolated** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash, no GPT/rename/LFN create, ext2 unsupported; kernel size 132 KiB before compression merge |
+| A15 | FerrumFS2 design review | merged (design) | 35 findings; v2 design corrected | None; doc only |
+| A16 | FFS2 host core | merged | mkfs/reader/fsck, CRC/B-tree/extents, 21 corruption checks | No kernel mount, write/COW/crash, snapshots, permissions |
+| A17 | Native fast syscalls + vDSO | merged | vDSO getpid 17–58× cheaper; raw v2 ≈ Linux; `int 0x80` still 2.7–5.1× slower | ABI v2 wrappers; vDSO page layout; raw int cannot beat syscall |
+| A18 | SMP/AP bring-up | running | — | — |
+| A19 | Memory >8 GiB | merged (tests pending final) | 12 GiB tested, 4 GiB high pages, 64 GiB cap, 1 GiB pages; BIOS/UEFI | Linux PML4 only maps 0–8 GiB (PF risk); 64 GiB untested; alloc_contig 16 MiB |
+| A20 | Compressed initrd | merged | initrd 1.38 MiB→277 KiB; kernel 2.13→0.97 MiB; 12/12, browser/GUI | Raw initrd 16 MiB cap; harnesses reading v1 must decompress |
+| A21 | fork/exec/signals/epoll | running | — | — |
+| A22 | Unix sockets/memfd/PTY | **isolated** | 129 IPC checks; SCM_RIGHTS; shared memfd; PTY/termios; poll readiness; 12/12 + Linux/threads | No fork/exec/signals/epoll/eventfd; 16 fds; no filesystem socket inode; fd offsets not shared |
+| A23 | Firefox headless | running | — | — |
+| A24 | Process/file API v2 design | merged (design) | 2,500 lines: dynamic fdtable, spawn_ex, io_uring-like rings, page cache, Linux mapping | Found current fd bugs; implementation A25 |
+| A25 | Dynamic fd table | **isolated** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; Linux 7/7 | No fork/exec/SCM_RIGHTS; A22/A21 must integrate |
+| A26 | Kernel relocation >16 MiB | running | — | — |
+| A27 | FFS2 COW writes/crash | running | — | — |
+| A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
+| A29 | Merge A14 VFS/FAT32 | running | — | Conflict in vfs/diskfs/ahci/nvme/main/shell/syscall; preserve A20/A17/A19/K fixes |
+| A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
+| A31 | Security review remediation | running | — | K-01/K-02 local fixes under test; remaining review findings |
+| S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
+
+## Cross-cutting findings from reports
+
+- **Kernel size:** A20 solved the immediate 4 MiB pressure (1.16 MiB free).
+  A14/A22/A25/A26 each add code; merge with `nm` checks. The permanent fix is
+  A26 relocation.
+- **Fd model:** A24 found `write`/`fstat` still capping at 8, `close_task_fds`
+  leaking 8–15, `dup` copying offsets, and thread-leader fd closure. A25 fixes
+  the model; A21/A22 must be rebased onto it.
+- **Linux high memory:** A19’s Linux PML4 maps only 0–8 GiB. A17/A14/A22 must
+  not trigger high allocations for Linux tasks until this is fixed.
+- **Filesystem:** A14 removes the kernel-mount blocker for FFS2. A27/A28 are
+  host-only and can merge independently; kernel FFS2 needs A14 + A16 core.
+- **Performance claims:** A13/A17 are TCG guest cycles, not silicon. Only
+  within-boot ratios and matched workloads count.
+- **Firefox:** no run yet. A23 is the real test; A21/A22 are prerequisites.
+- **Wayland:** A22’s Unix/memfd/PTY is the foundation; DRM/evdev/EGL/GTK and
+  a compositor are still missing.
+
+## Merge queue (next)
+
+1. A14 (mount/FAT32/block) — user-visible FS maturity.
+2. A22 (IPC/PTY) — adapt to A25 fd table during/after.
+3. A25 (dynamic fd table) — then A21/A22 rebase.
+4. A26 (kernel relocation) — reconcile VMM/PML4/loaders.
+5. A27/A28 (FFS2 host write/permissions/snapshots) as they return.
+6. A21/A23/A18 as they return.

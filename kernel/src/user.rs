@@ -13,8 +13,87 @@ pub const USER_STACK_TOP: u64 = USER_BASE + 0x01E0_0000; // 30 MiB
 pub const USER_STACK_SIZE: u64 = 0x20_0000; // 2 MiB (Boa parser/VM recursion)
 pub const USER_HEAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_SIZE - 0x1000;
 pub const USER_MMAP_BASE: u64 = USER_BASE + 0x0200_0000; // 32 MiB
-pub const USER_MMAP_LIMIT: u64 = USER_LIMIT; // up to 64 MiB
+pub const USER_MMAP_LIMIT: u64 = USER_VDSO_BASE; // reserve the vDSO page
 pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
+
+/// Read-only native vDSO page, mapped at `USER_BASE + 64 MiB - 4 KiB` in
+/// every native task.  The stack ends at 30 MiB and mmap grows from 32 MiB up
+/// to (but not including) this page, so neither `brk` nor `mmap` can return
+/// it.  The `syscall`/`int 0x80` fast wrappers in `user/userlib.rs`
+/// read pid/ppid/uptime from here without trapping.
+pub const USER_VDSO_BASE: u64 = USER_BASE + 0x03FF_F000;
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0001_4653_5246; // "FRSF", version 1
+
+/// Layout shared with `user/userlib.rs` (`NativeVdso`).  Keep the two
+/// definitions and `docs/SYSCALL_ABI.md` in sync.
+#[repr(C)]
+pub struct Vdso {
+    pub magic_version: u64,
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub uptime_ms: u64,
+    pub ticks: u64,
+    pub tsc_hz: u64,
+    pub tsc_at_update: u64,
+    pub _reserved: [u64; 8],
+}
+
+unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32) {
+    // `pa` is a physical page reached through the kernel identity map, so it
+    // is writable even though the user PTE is read-only (CR0.WP applies to
+    // the PTE actually used, and the user mapping is a different one).
+    let v = pa as *mut Vdso;
+    (*v).magic_version = VDSO_MAGIC_VERSION;
+    (*v).pid = pid;
+    (*v).ppid = ppid;
+    (*v).uid = 0;
+    (*v).gid = 0;
+    (*v).uptime_ms = crate::pit::uptime_ms();
+    (*v).ticks = crate::pit::ticks();
+    (*v).tsc_hz = crate::pit::tsc_hz();
+    (*v).tsc_at_update = crate::cpu::read_tsc();
+    for r in (*v)._reserved.iter_mut() {
+        *r = 0;
+    }
+}
+
+/// Refresh the current native task's vDSO fields.  Called from the context
+/// switch path and from the PIT tick so `uptime` and `ticks` never need a
+/// trap.  No-op for kernel and Linux tasks.
+///
+/// The physical page is resolved from the task's own page tables on every
+/// refresh instead of caching it in a per-pid array: a pid slot can be reused
+/// by a new process, and a cached address would then point at a freed page.
+pub fn vdso_refresh() {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
+            return;
+        }
+        if let Some(pa) = vmm::translate((*t).pml4, USER_VDSO_BASE) {
+            vdso_fill(pa & !0xfff, (*t).id, (*t).parent);
+        }
+    }
+}
+
+/// Reserve and map the vDSO page read-only; returns its physical address.
+unsafe fn map_vdso(pml4: u64) -> Result<u64, i32> {
+    map_range(pml4, USER_VDSO_BASE, 4096, false, false)?;
+    match vmm::translate(pml4, USER_VDSO_BASE) {
+        Some(pa) => Ok(pa & !0xfff),
+        None => Err(ENOMEM),
+    }
+}
+
+/// Fill the freshly mapped page before the new task is published.  If a
+/// preempting timer lets the child run first, its `magic_version` is still
+/// zero and the userlib wrappers fall back to the trap syscall until the
+/// next refresh writes the real values.
+unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
+    vdso_fill(pa, pid, ppid);
+}
 
 pub const EFAULT: i32 = -5;
 pub const ENOENT: i32 = -3;
@@ -230,6 +309,15 @@ pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> 
         destroy_address_space(pml4);
         return Err(e);
     }
+    // Read-only native vDSO page; the wrappers in user/userlib.rs read it
+    // without trapping.  Reserve it before the child can run.
+    let vdso_pa = match map_vdso(pml4) {
+        Ok(pa) => pa,
+        Err(e) => {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+    };
 
     let mut sp = USER_STACK_TOP - 0x200;
     let argc = args.len().min(8);
@@ -284,6 +372,7 @@ pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> 
             return Err(ENOMEM);
         }
     };
+    publish_vdso(pid, vdso_pa, parent);
     Ok(pid)
 }
 

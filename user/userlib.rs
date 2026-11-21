@@ -4,9 +4,11 @@
 // program, so it must not contain crate-level inner attributes.  Each program
 // supplies `#![no_std] #![no_main]` and its own `user_main`.
 //
-// ABI: docs/SYSCALL_ABI.md (int 0x80, nr in rax, args rdi/rsi/rdx/r10/r8/r9,
-// result rax, negative errno).  The kernel preserves every register except
-// rax, so the wrappers below only ever model rax as written.
+// ABI: docs/SYSCALL_ABI.md.  The wrappers below use ABI v2 (`syscall`:
+// nr in rax, args rdi/rsi/rdx/r10/r8/r9, result rax, negative errno; rcx and
+// r11 are architecturally clobbered).  The kernel still accepts the legacy
+// v1 `int 0x80` entry, which preserves every register except rax; the
+// `syscall*_int80` helpers expose it for old binaries and A/B tests.
 
 use core::arch::{asm, naked_asm};
 use core::fmt;
@@ -42,27 +44,93 @@ pub const EEXIST: isize = -9;
 
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 
+/// Read-only native vDSO page (see docs/SYSCALL_ABI.md).  Mapped by the
+/// kernel at `USER_BASE + 16 MiB` in every native task, between the initial
+/// stack and the anonymous mmap window.
+pub const USER_VDSO_BASE: usize = USER_BASE as usize + 0x03FF_F000;
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0001_4653_5246; // "FRSF", v1
+
+/// `repr(C)` mirror of `kernel/src/user.rs::Vdso`.
+#[repr(C)]
+pub struct NativeVdso {
+    pub magic_version: u64,
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub uptime_ms: u64,
+    pub ticks: u64,
+    pub tsc_hz: u64,
+    pub tsc_at_update: u64,
+    pub _reserved: [u64; 8],
+}
+
+#[inline(always)]
+fn vdso_ptr() -> *const NativeVdso {
+    USER_VDSO_BASE as *const NativeVdso
+}
+
+#[inline(always)]
+fn vdso_present() -> bool {
+    unsafe {
+        core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).magic_version))
+            == VDSO_MAGIC_VERSION
+    }
+}
+
+#[inline(always)]
+fn rdtsc_now() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi,
+             options(nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
 pub const O_RDONLY: usize = 0;
 
 // ---------------------------------------------------------------------------
 // raw syscalls
 // ---------------------------------------------------------------------------
 //
-// Every wrapper is `unsafe` and clobbers only rax.  `options(nostack)` is
-// valid because int 0x80 traps without touching the user stack (the kernel
-// switches to its own stack); it also keeps the compiler's red zone intact.
+// ABI v2 (`syscall`, preferred): nr in rax, args rdi/rsi/rdx/r10/r8/r9,
+// result rax, negative errno.  `syscall` clobbers rcx and r11 by
+// architecture, so wrappers model those two as clobbered; every other
+// register (including rbx/rbp/r12-r15 and the argument registers) is
+// preserved.  `options(nostack)` is valid because the CPU switches to the
+// kernel stack and this entry never touches the user stack, so the red zone
+// stays intact.
+//
+// ABI v1 (`int 0x80`, legacy) is still supported by the kernel and by the
+// `*_int80` helpers below for binaries built before the switch.  It preserves
+// every register except rax.
 
 #[inline(always)]
 pub unsafe fn syscall0(nr: usize) -> isize {
     let ret: usize;
-    asm!("int 0x80", inlateout("rax") nr => ret, options(nostack));
+    asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
     ret as isize
 }
 
 #[inline(always)]
 pub unsafe fn syscall1(nr: usize, a1: usize) -> isize {
     let ret: usize;
-    asm!("int 0x80", inlateout("rax") nr => ret, in("rdi") a1, options(nostack));
+    asm!(
+        "syscall",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
     ret as isize
 }
 
@@ -70,10 +138,12 @@ pub unsafe fn syscall1(nr: usize, a1: usize) -> isize {
 pub unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
     let ret: usize;
     asm!(
-        "int 0x80",
+        "syscall",
         inlateout("rax") nr => ret,
         in("rdi") a1,
         in("rsi") a2,
+        lateout("rcx") _,
+        lateout("r11") _,
         options(nostack)
     );
     ret as isize
@@ -83,11 +153,13 @@ pub unsafe fn syscall2(nr: usize, a1: usize, a2: usize) -> isize {
 pub unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
     let ret: usize;
     asm!(
-        "int 0x80",
+        "syscall",
         inlateout("rax") nr => ret,
         in("rdi") a1,
         in("rsi") a2,
         in("rdx") a3,
+        lateout("rcx") _,
+        lateout("r11") _,
         options(nostack)
     );
     ret as isize
@@ -97,12 +169,14 @@ pub unsafe fn syscall3(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
 pub unsafe fn syscall4(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
     let ret: usize;
     asm!(
-        "int 0x80",
+        "syscall",
         inlateout("rax") nr => ret,
         in("rdi") a1,
         in("rsi") a2,
         in("rdx") a3,
         in("r10") a4,
+        lateout("rcx") _,
+        lateout("r11") _,
         options(nostack)
     );
     ret as isize
@@ -119,13 +193,75 @@ pub unsafe fn syscall5(
 ) -> isize {
     let ret: usize;
     asm!(
-        "int 0x80",
+        "syscall",
         inlateout("rax") nr => ret,
         in("rdi") a1,
         in("rsi") a2,
         in("rdx") a3,
         in("r10") a4,
         in("r8") a5,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    ret as isize
+}
+
+// Legacy ABI v1 entry points.  The kernel keeps the lean `int 0x80` path for
+// pre-v2 binaries; these helpers let tests compare both entries in one
+// program.
+
+#[inline(always)]
+pub unsafe fn syscall0_int80(nr: usize) -> isize {
+    let ret: usize;
+    asm!("int 0x80", inlateout("rax") nr => ret, options(nostack));
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall1_int80(nr: usize, a1: usize) -> isize {
+    let ret: usize;
+    asm!("int 0x80", inlateout("rax") nr => ret, in("rdi") a1, options(nostack));
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall2_int80(nr: usize, a1: usize, a2: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        options(nostack)
+    );
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall3_int80(nr: usize, a1: usize, a2: usize, a3: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        options(nostack)
+    );
+    ret as isize
+}
+
+#[inline(always)]
+pub unsafe fn syscall4_int80(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> isize {
+    let ret: usize;
+    asm!(
+        "int 0x80",
+        inlateout("rax") nr => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
         options(nostack)
     );
     ret as isize
@@ -176,11 +312,44 @@ pub fn exit(code: usize) -> ! {
 }
 
 pub fn getpid() -> isize {
-    unsafe { syscall0(SYS_GETPID) }
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
+            == VDSO_MAGIC_VERSION
+        {
+            core::ptr::read_volatile(core::ptr::addr_of!((*p).pid)) as isize
+        } else {
+            syscall0(SYS_GETPID)
+        }
+    }
 }
 
 pub fn getppid() -> isize {
-    unsafe { syscall0(SYS_GETPPID) }
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
+            == VDSO_MAGIC_VERSION
+        {
+            core::ptr::read_volatile(core::ptr::addr_of!((*p).ppid)) as isize
+        } else {
+            syscall0(SYS_GETPPID)
+        }
+    }
+}
+
+/// Effective uid/gid as published in the native vDSO.  FerrumOS has no user
+/// database yet; both are 0, matching the native `ps` notion of user tasks.
+pub fn getuid() -> u32 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).uid)) }
+}
+
+pub fn getgid() -> u32 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).gid)) }
+}
+
+/// Raw TSC frequency published by the vDSO (0 before calibration).
+pub fn tsc_hz() -> u64 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).tsc_hz)) }
 }
 
 /// Cooperative yield.  Named `sched_yield` because `yield` is a Rust keyword;
@@ -200,17 +369,32 @@ pub fn sleep(ms: u64) -> isize {
 }
 
 pub fn uptime() -> u64 {
-    let v = unsafe { syscall0(SYS_UPTIME) };
-    if v < 0 {
-        0
-    } else {
-        v as u64
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
+            == VDSO_MAGIC_VERSION
+        {
+            core::ptr::read_volatile(core::ptr::addr_of!((*p).uptime_ms))
+        } else {
+            let v = syscall0(SYS_UPTIME);
+            if v < 0 {
+                0
+            } else {
+                v as u64
+            }
+        }
     }
 }
 
+/// Raw TSC, exactly the value `SYS_TICKS` returns, but read in ring 3: no
+/// trap is involved.  The vDSO is checked first so the page is authoritative
+/// for the ABI version; the TSC itself needs no kernel help.
 pub fn ticks() -> u64 {
-    let v = unsafe { syscall0(SYS_TICKS) };
-    v as u64
+    if vdso_present() {
+        rdtsc_now()
+    } else {
+        (unsafe { syscall0(SYS_TICKS) }) as u64
+    }
 }
 
 /// brk(0) queries, brk(new) requests.  Returns the kernel's answer (negative

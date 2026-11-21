@@ -44,6 +44,12 @@ pub enum Error {
     InvalidArgument(&'static str),
     TreeTooDeep,
     Unsupported(&'static str),
+    /// DAC/sticky/immutable policy denied an operation.
+    PermissionDenied,
+    /// A quota hard limit or an expired soft-limit grace period denied a charge.
+    QuotaExceeded(&'static str),
+    /// A metadata mutation was attempted on a read-only view.
+    ReadOnly,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -77,6 +83,9 @@ impl fmt::Display for Error {
             Error::InvalidArgument(what) => write!(f, "invalid argument: {what}"),
             Error::TreeTooDeep => write!(f, "tree depth exceeds the format limit"),
             Error::Unsupported(what) => write!(f, "unsupported: {what}"),
+            Error::PermissionDenied => write!(f, "permission denied"),
+            Error::QuotaExceeded(what) => write!(f, "quota exceeded: {what}"),
+            Error::ReadOnly => write!(f, "read-only view"),
         }
     }
 }

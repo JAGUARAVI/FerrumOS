@@ -165,7 +165,8 @@ fn exception(vector: u64, f: &mut TrapFrame) {
             unsafe { crate::cpu::rdmsr(0xC000_0080) },
             f.cs
         ));
-        let _g = IRQ_LOCK.lock();
+        // Do not hold IRQ_LOCK across kill_current(): it schedules away and
+        // would leak the guard, wedging the next user fault with IRQs off.
         crate::sched::kill_current(0x80 | vector as i32);
         return;
     }

@@ -143,6 +143,9 @@ impl Inode {
         if inline_len as usize > INLINE_DATA_SIZE {
             return Err(Error::Corrupt("inode inline_len exceeds 80"));
         }
+        if get_u32(buf, 20) & !INODE_FLAG_KNOWN != 0 {
+            return Err(Error::Corrupt("inode has unknown flag bits"));
+        }
         if buf[178..INODE_CHECKSUM_OFFSET].iter().any(|&b| b != 0) {
             return Err(Error::Corrupt("inode reserved bytes are not zero"));
         }
@@ -174,6 +177,9 @@ impl Inode {
 
     /// Consistency checks that do not need the directory or extent trees.
     pub fn validate_local(&self) -> Result<()> {
+        if self.flags & !INODE_FLAG_KNOWN != 0 {
+            return Err(Error::Corrupt("inode has unknown flag bits"));
+        }
         if self.flags & (INODE_FLAG_COMPRESSED | INODE_FLAG_ENCRYPTED | INODE_FLAG_CASEFOLD) != 0 {
             return Err(Error::Unsupported("compressed/encrypted/casefold inode flag"));
         }

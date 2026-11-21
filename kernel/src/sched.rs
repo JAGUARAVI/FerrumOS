@@ -207,7 +207,7 @@ pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
 
 /// Close all file descriptors owned by a task. Idempotent.
 pub unsafe fn close_task_fds(t: *mut Task) {
-    for i in 0..8 {
+    for i in 0..MAX_FDS {
         let f = &mut (*t).fds[i];
         if f.used {
             match f.kind {

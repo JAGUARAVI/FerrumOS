@@ -328,6 +328,11 @@ pub fn poll() {
             LAST_USED = last.wrapping_add(1);
             last = LAST_USED;
 
+            if elem.id as usize >= QSIZE as usize {
+                LAST_USED = last.wrapping_add(1);
+                last = LAST_USED;
+                continue;
+            }
             let ev = ptr::read_volatile(
                 (BUF_VA + (elem.id as u64) * 8) as *const InputEventWire
             );

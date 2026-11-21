@@ -14,6 +14,18 @@ pub const KEY_PREFIX: usize = 4;
 pub const MAX_KEY_LEN: usize = 22 + 255;
 pub const MAX_NAME_LEN: usize = 255;
 
+/// xattr namespace ids stored in the key. The on-disk name is the part after
+/// the Linux `namespace.` prefix; `system.posix_acl_access` is namespace
+/// [`XATTR_NS_SYSTEM`] with name `posix_acl_access`.
+pub const XATTR_NS_USER: u8 = 1;
+pub const XATTR_NS_TRUSTED: u8 = 2;
+pub const XATTR_NS_SYSTEM: u8 = 3;
+pub const XATTR_NS_SECURITY: u8 = 4;
+pub const XATTR_NS_MIN: u8 = XATTR_NS_USER;
+pub const XATTR_NS_MAX: u8 = XATTR_NS_SECURITY;
+pub const XATTR_NAME_MAX: usize = 255;
+pub const XATTR_KEY_PREFIX: usize = 15;
+
 pub const TREE_INODE: u8 = 1;
 pub const TREE_EXTENT: u8 = 2;
 pub const TREE_DIRECTORY: u8 = 3;
@@ -90,6 +102,58 @@ pub fn make_directory_key(dir_ino: u64, hash: u64, name: &[u8], out: &mut [u8]) 
     Ok(total)
 }
 
+/// xattr key: `(ino u64, namespace u8, name_len u16, name)`. `name` excludes
+/// the Linux namespace prefix. Names are non-empty byte strings without NUL.
+pub fn make_xattr_key(ino: u64, namespace: u8, name: &[u8], out: &mut [u8]) -> Result<usize> {
+    if namespace < XATTR_NS_MIN || namespace > XATTR_NS_MAX {
+        return Err(Error::InvalidArgument("xattr namespace"));
+    }
+    if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        return Err(Error::InvalidArgument("xattr name length"));
+    }
+    if name.contains(&0) {
+        return Err(Error::InvalidArgument("xattr name contains NUL"));
+    }
+    let total = XATTR_KEY_PREFIX + name.len();
+    init(out, total, TREE_XATTR)?;
+    put_u64(out, 4, ino);
+    out[12] = namespace;
+    put_u16(out, 13, name.len() as u16);
+    out[XATTR_KEY_PREFIX..total].copy_from_slice(name);
+    Ok(total)
+}
+
+/// Fixed key for the snapshot tree: `snapshot_id u64`.
+pub fn make_snapshot_key(snapshot_id: u64, out: &mut [u8]) -> Result<usize> {
+    if snapshot_id == 0 {
+        return Err(Error::InvalidArgument("snapshot id 0"));
+    }
+    init(out, 12, TREE_SNAPSHOT)?;
+    put_u64(out, 4, snapshot_id);
+    Ok(12)
+}
+
+/// Fixed key for the orphan tree: `ino u64`.
+pub fn make_orphan_key(ino: u64, out: &mut [u8]) -> Result<usize> {
+    if ino == 0 {
+        return Err(Error::InvalidArgument("orphan inode 0"));
+    }
+    init(out, 12, TREE_ORPHAN)?;
+    put_u64(out, 4, ino);
+    Ok(12)
+}
+
+/// Quota key: `(type u8, id u64)`. Type 0/1/2 is user/group/project.
+pub fn make_quota_key(quota_type: u8, id: u64, out: &mut [u8]) -> Result<usize> {
+    if quota_type > 2 {
+        return Err(Error::InvalidArgument("quota type"));
+    }
+    init(out, 13, TREE_QUOTA)?;
+    out[4] = quota_type;
+    put_u64(out, 5, id);
+    Ok(13)
+}
+
 pub fn make_free_key(group: u32, length: u32, start: u64, out: &mut [u8]) -> Result<usize> {
     init(out, 20, TREE_FREE)?;
     put_u32(out, 4, group);
@@ -140,6 +204,27 @@ pub fn decode_directory_key(key: &[u8]) -> Result<(u64, u64, &[u8])> {
     Ok((get_u64(key, 4), get_u64(key, 12), &key[22..22 + n]))
 }
 
+pub fn decode_xattr_key(key: &[u8]) -> Result<(u64, u8, &[u8])> {
+    validate_key(TREE_XATTR, key)?;
+    let n = get_u16(key, 13) as usize;
+    Ok((get_u64(key, 4), key[12], &key[XATTR_KEY_PREFIX..XATTR_KEY_PREFIX + n]))
+}
+
+pub fn decode_snapshot_key(key: &[u8]) -> Result<u64> {
+    validate_key(TREE_SNAPSHOT, key)?;
+    Ok(get_u64(key, 4))
+}
+
+pub fn decode_orphan_key(key: &[u8]) -> Result<u64> {
+    validate_key(TREE_ORPHAN, key)?;
+    Ok(get_u64(key, 4))
+}
+
+pub fn decode_quota_key(key: &[u8]) -> Result<(u8, u64)> {
+    validate_key(TREE_QUOTA, key)?;
+    Ok((key[4], get_u64(key, 5)))
+}
+
 pub fn decode_free_key(key: &[u8]) -> Result<(u32, u32, u64)> {
     validate_key(TREE_FREE, key)?;
     Ok((get_u32(key, 4), get_u32(key, 8), get_u64(key, 12)))
@@ -170,9 +255,25 @@ pub fn validate_key(tree_id: u8, key: &[u8]) -> Result<()> {
         return Err(Error::Corrupt("B-tree key type does not match its tree"));
     }
     match tree_id {
-        TREE_INODE | TREE_SNAPSHOT | TREE_ORPHAN => {
+        TREE_INODE => {
             if n != 12 {
                 return Err(Error::Corrupt("inode-key length is not 12"));
+            }
+        }
+        TREE_SNAPSHOT => {
+            if n != 12 {
+                return Err(Error::Corrupt("snapshot-key length is not 12"));
+            }
+            if get_u64(key, 4) == 0 {
+                return Err(Error::Corrupt("snapshot key has id 0"));
+            }
+        }
+        TREE_ORPHAN => {
+            if n != 12 {
+                return Err(Error::Corrupt("orphan-key length is not 12"));
+            }
+            if get_u64(key, 4) == 0 {
+                return Err(Error::Corrupt("orphan key has inode 0"));
             }
         }
         TREE_EXTENT => {
@@ -200,12 +301,19 @@ pub fn validate_key(tree_id: u8, key: &[u8]) -> Result<()> {
             }
         }
         TREE_XATTR => {
-            if n < 15 {
-                return Err(Error::Corrupt("xattr key too short"));
+            if n < XATTR_KEY_PREFIX + 1 {
+                return Err(Error::Corrupt("xattr key has no name"));
+            }
+            let namespace = key[12];
+            if namespace < XATTR_NS_MIN || namespace > XATTR_NS_MAX {
+                return Err(Error::Corrupt("xattr namespace id"));
             }
             let name_len = get_u16(key, 13) as usize;
-            if n != 15 + name_len {
+            if name_len == 0 || name_len > XATTR_NAME_MAX || n != XATTR_KEY_PREFIX + name_len {
                 return Err(Error::Corrupt("xattr key name length"));
+            }
+            if key[XATTR_KEY_PREFIX..n].contains(&0) {
+                return Err(Error::Corrupt("xattr name contains NUL"));
             }
         }
         TREE_FREE => {
@@ -240,6 +348,9 @@ pub fn validate_key(tree_id: u8, key: &[u8]) -> Result<()> {
         TREE_QUOTA => {
             if n != 13 {
                 return Err(Error::Corrupt("quota-key length is not 13"));
+            }
+            if key[4] > 2 {
+                return Err(Error::Corrupt("quota-key type is out of range"));
             }
         }
         TREE_ROOT => {

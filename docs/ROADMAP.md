@@ -1,0 +1,178 @@
+# FerrumOS roadmap and remaining work
+
+This is the living plan. It is based on the user's direction (a mature
+general-purpose OS intended to replace Linux, real hardware, Firefox/Zen,
+desktop environments, mature filesystems, native performance) and the reports
+from every completed subagent. The per-agent evidence is in
+[AGENT_LEDGER.md](AGENT_LEDGER.md).
+
+**Status labels:** `merged` = in the main git tree and tested; `isolated` =
+complete in a subagent tree, not yet integrated; `running` = subagent active;
+`design` = document only; `blocked` = waiting on a named prerequisite.
+
+## Current verified baseline
+
+- BIOS and UEFI boot; 12/12 serial suites.
+- Native userland; graphical desktop; in-tree browser with ES5-subset JS.
+- 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes.
+- Linux ABI: static/dynamic/PIE glibc, ld.so, high mmap, pthreads/futex/TLS,
+  QuickJS ES2020, Boa ES2024.
+- Native Boa: 3.05 MiB `/disk/bin/js`, ES2024 subset + DOM/events, no ABI.
+- Compressed initrd: kernel ~967 KiB; 4 MiB architectural relocation in
+  progress.
+- Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
+  measured TCG runs; raw native `syscall` at parity.
+- VFS mount table + FAT32 (A14) and dynamic fd table (A25) are complete but
+  not yet merged.
+- FFS2 host core: deterministic mkfs, reader, fsck, 21 checks; no kernel
+  mount/write yet.
+
+## P0 — stabilize and integrate (do first)
+
+1. **Merge A14** (VFS mount table, FAT32, block layer, ATA/AHCI/NVMe mounts).
+   It touches `vfs.rs`, `diskfs.rs`, `ferrumfs.rs`, `ata.rs`, `ahci.rs`,
+   `nvme.rs`, `main.rs`, `shell.rs`, `syscall.rs`, `userlib.rs`, Makefile and
+   tests. A20 changed `vfs.rs` for compressed initrd; preserve both.
+2. **Merge A22** (AF_UNIX, SCM_RIGHTS, memfd/MAP_SHARED, PTY/termios, poll).
+   Preserve A21/A25 fd/process work; adapt to the dynamic fd table.
+3. **Merge A25** (dynamic fd table, 1024 soft/65536 hard, refcounted
+   `OpenFile`). A22/A21 still use the 16-fd model; integrate them on the new
+   table, not by reverting it.
+4. **Merge A26** (kernel relocation above 16 MiB, 64 MiB kernel+stack bound)
+   after the A17/A19/A22/A25 VMM changes. Reconcile PML4, loaders and Linux
+   identity mapping.
+5. **Fix A19’s Linux high-memory bug:** `linux::build_low_pml4` identity-maps
+   only 0..8 GiB; a Linux PML4 page allocated above 8 GiB causes `#PF` in
+   `linux::user_pa`. Extend the mapping to 64 GiB or constrain Linux-related
+   allocations below 8 GiB.
+6. Re-run: `make test`, `test-linux`, `test-threads`, `test-fs`, `test-net`,
+   `test-browser`, `test-usb`, `test-nativejs`, `test-dom`, `test-gui`,
+   `test-fs-ahci`, mount/FAT32 scripts, `tests/ffs2/run.sh`, `tests/perf`.
+   Commit only after the combined tree is green.
+7. **Security P0** (`/home/ubuntu/FerrumOS-security-review-2026-11-21.md`):
+   K-01 user-copy huge-page USER/canonical check; K-02 user-fault IRQ_LOCK
+   leak; K-03 ABI gate; K-04 fd cleanup; K-05 thread identity; K-06
+   parent/ownership; K-07 socket refcount; K-08 OOM; K-09 AC/SMAP; drivers
+   K-11..K-16; network; U-01 build/userland. Do not expose the browser/JS or
+   untrusted code until K-01/K-02 are proven fixed with PoCs. Security agent
+   A31 owns remediation and `docs/SECURITY.md`; integration agents must
+   preserve the fixes.
+
+## P1 — Firefox / Zen (the browser target)
+
+Blockers still open:
+
+- fork-like `clone`, `execve`, `wait4`, process groups (A21).
+- signals: `rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, SIGCHLD/INT/
+  PIPE/TERM, `tgkill` (A21).
+- `pipe2`, `dup2/dup3`, `close_range` (A21/A25).
+- `epoll`, `eventfd`, `timerfd`, blocking `poll` (A21).
+- Unix sockets + `SCM_RIGHTS`, `memfd`, `MAP_SHARED`, PTY/termios (A22).
+- Real Firefox bundle test: 331 MiB, 90 libs, PIE, libxul 181.6 MiB; 2 GiB
+  image/1.5 GiB FS, headless first (A23).
+- Then GTK/Wayland/X11, fonts, D-Bus, NSS/certs, profile, sandbox.
+- High mmap is eager and 256 MiB/map; libxul needs demand paging and/or
+  larger arena, plus a page cache and `MAP_SHARED`.
+
+Exit criterion: a real Mozilla binary exits 0 and produces expected output;
+no VM, no reimplementation, no compatibility claim before that.
+
+## P2 — filesystem maturity / FFS2
+
+**Kernel mount/real-device integration is no longer blocked:** A14 now has a
+mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
+
+1. **FFS2 kernel read-only mount**: use A16 `ffs2_core`, superblock/root
+   validation, extent/inode/directory decode, mount at `/disk2`, malformed
+   image rejection. Host mkfs images first.
+2. **FFS2 write/COW/crash** (A27): allocation, metadata reserve, packed
+   checksums, refcounts, COW B-tree commits, superblock ring, deterministic
+   `CrashBlockDevice`, old-block release. Host crash matrix before kernel.
+3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
+   snapshot mount, resumable delete; refcount tree tests.
+4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28): mode/uid/gid,
+   nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding, project
+   IDs, quota tree and EDQUOT.
+5. **Real-device integration**: partition scan (MBR now, GPT later), mount
+   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe; do not assume QEMU. Add GPT, 4Kn,
+   hotplug/rescan later.
+6. **Maturity gaps**: journal vs COW decision is settled (COW metadata);
+   fsck host-only; no online repair; no RAID/multi-device; no encryption/dedup
+   in v1. FAT32 lacks rename/exFAT/FAT12/16 and non-ASCII LFN creation.
+
+## P3 — desktop environments / Wayland
+
+The native desktop is real but is not a Wayland compositor. Hyprland/GNOME/
+KDE require:
+
+- Wayland server/client, `wl_shm`, `xdg-shell`, shared memory (A22 memfd),
+  Unix sockets/SCM_RIGHTS (A22), epoll/eventfd (A21).
+- DRM/KMS (`/dev/dri/card0`), dumb buffers, page flip, GBM, EGL/GLES
+  (software/llvmpipe initially), and `/dev/input/eventN` evdev + udev
+  netlink.
+- libinput/libevdev, libxkbcommon + xkb-data, libseat/logind/D-Bus.
+- GTK3/Pango/Cairo/fontconfig/freetype for Firefox.
+- XWayland/X11 compatibility for legacy apps.
+
+Order: PTY/IPC → evdev/DRM → minimal `wl_shm` compositor → Weston/Sway
+headless → DRM backend → Hyprland → GTK/Firefox.
+
+## P4 — SMP and memory
+
+- **SMP (A18):** MADT LAPIC/IOAPIC, INIT-SIPI-SIPI trampoline, per-CPU
+  GDT/TSS/IDT/APIC timer/stacks, per-CPU scheduler and IPIs. Exit: `-smp 4`
+  shows 4 online CPUs and tasks execute on more than the BSP; 1-CPU suites
+  stay green.
+- **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
+  8 GiB (2 MiB fallback), 12 GiB tested. Fix Linux PML4 high mapping; extend
+  `alloc_contig` and remove the 16 MiB cap; add NUMA/hotplug later.
+- **4 MiB (A26):** relocate kernel above 16 MiB, 64 MiB bound, BIOS/UEFI
+  loaders, Linux PML4 executable mapping. Then kernel growth is no longer
+  wedged under the Linux window.
+
+## P5 — process/file API and performance
+
+- Dynamic fd table (A25) is the foundation; A22/A21 must use it.
+- Implement A24’s v2 API: `spawn_ex`, process handles, shared `OpenFile`,
+  `openat2`/`statx` rights, `io_ring_*` submission/completion rings,
+  multishot/cancellation, page cache, `mmap2`, `memfd`, `splice/sendfile`.
+- Keep Linux compatibility mapping for dash/glibc/Firefox.
+- Native vDSO and v2 `syscall` are merged; measure and extend to more calls.
+- Benchmarks: `tests/perf/run_bench.py`, `run_fast.py`; report TCG vs KVM,
+  queue depth, cache state and write amplification.
+
+## P6 — shells and userland maturity
+
+- Native `/bin/sh`: parser/AST, variables, quoting, redirection, pipelines,
+  `if/for/while/functions`, builtins, `spawn_ex`/wait, allocator. POSIX-subset
+  oracle tests; no full POSIX claim until covered.
+- Linux shell path: dash scripts already work; add pipe2/fork/exec/wait and
+  PTY for interactive dash, then mksh/BusyBox; bash/zsh/fish later.
+- Coreutils: native Rust programs or BusyBox/toybox via Linux ABI; no libc in
+  native userland.
+- Service manager/init, users/permissions, `/proc`-like introspection,
+  logging, package/asset management.
+
+## P7 — real hardware validation
+
+QEMU is not enough. Required: UEFI Secure Boot disabled, GOP framebuffer,
+NVMe/AHCI disks, xHCI HID, serial console, power/reset, then I²C HID,
+WiFi/Ethernet, GPU/DRM, audio, battery/thermal, SMP, suspend/resume.
+Every driver claim needs a physical-machine log, not only QEMU.
+
+## Non-goals / honest limits (current)
+
+- No Linux kernel/VM; no binary compatibility beyond the syscall ABI.
+- No SMP yet; no NAS/KVM on this host.
+- No Firefox/Zen run yet; no Wayland/Hyprland/GTK yet.
+- FFS2 has no kernel mount/write/snapshot/permissions yet.
+- No full POSIX permissions/journaling/crash consistency in FerrumFS1/FAT32.
+- No hardware-validated NVMe/AHCI/xHCI.
+- No GPU acceleration, WiFi, audio, thermal, suspend.
+
+## Working rules
+
+- Isolated copies per agent; merge only tested files; keep the main tree green.
+- Commit coherent milestones; build artifacts/targets ignored.
+- No claim without command output; if blocked, name the exact syscall/test.
+- Update this roadmap and AGENT_LEDGER.md whenever an agent returns.

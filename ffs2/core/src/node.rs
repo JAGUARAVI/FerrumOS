@@ -27,9 +27,11 @@ use crate::crc::crc32c_seeded;
 use crate::error::{Error, Result};
 use crate::key::{
     cmp_keys, key_len, validate_key, MAX_KEY_LEN, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
-    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    TREE_FREE, TREE_INODE, TREE_ORPHAN, TREE_QUOTA, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
+    TREE_XATTR,
 };
 use crate::le::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64};
+use crate::xattr::XATTR_VALUE_MAX;
 
 pub const NODE_MAGIC: u32 = 0x3254_4646; // little-endian bytes 'F','F','T','2'
 pub const NODE_HEADER_SIZE: usize = 64;
@@ -50,23 +52,51 @@ pub struct NodeHeader {
     pub data_end: u16,
 }
 
-/// Expected leaf value size for a tree, given its key. Internal values are
-/// always 8-byte child block numbers.
-pub fn expected_value_size(tree_id: u8, level: u8, key: &[u8]) -> Option<usize> {
+/// Leaf value-size rule for a tree. `Xattr` accepts 0..=XATTR_VALUE_MAX; all
+/// other supported trees have one fixed size. Internal values are always
+/// 8-byte child block numbers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueSize {
+    Exact(usize),
+    Xattr,
+}
+
+pub fn value_size_rule(tree_id: u8, level: u8, key: &[u8]) -> Option<ValueSize> {
     if level > 0 {
-        return Some(8);
+        return Some(ValueSize::Exact(8));
     }
     match tree_id {
-        TREE_INODE => Some(crate::inode::INODE_RECORD_SIZE),
-        TREE_EXTENT => Some(crate::extent::EXTENT_SIZE),
-        TREE_DIRECTORY => Some(crate::directory::DIRENT_SIZE),
-        TREE_FREE => Some(crate::free_space::FREE_VALUE_SIZE),
+        TREE_INODE => Some(ValueSize::Exact(crate::inode::INODE_RECORD_SIZE)),
+        TREE_EXTENT => Some(ValueSize::Exact(crate::extent::EXTENT_SIZE)),
+        TREE_DIRECTORY => Some(ValueSize::Exact(crate::directory::DIRENT_SIZE)),
+        TREE_FREE => Some(ValueSize::Exact(crate::free_space::FREE_VALUE_SIZE)),
         TREE_CHECKSUM => crate::key::decode_checksum_key(key)
             .ok()
-            .map(|(_, count, _)| count as usize * 4),
-        TREE_REFCOUNT => Some(crate::refcount::REFCOUNT_VALUE_SIZE),
-        TREE_ROOT => Some(crate::root::ROOT_VALUE_SIZE),
+            .map(|(_, count, _)| ValueSize::Exact(count as usize * 4)),
+        TREE_REFCOUNT => Some(ValueSize::Exact(crate::refcount::REFCOUNT_VALUE_SIZE)),
+        TREE_ROOT => Some(ValueSize::Exact(crate::root::ROOT_VALUE_SIZE)),
+        TREE_XATTR => Some(ValueSize::Xattr),
+        TREE_SNAPSHOT => Some(ValueSize::Exact(crate::snapshot::SNAPSHOT_RECORD_SIZE)),
+        TREE_ORPHAN => Some(ValueSize::Exact(crate::orphan::ORPHAN_VALUE_SIZE)),
+        TREE_QUOTA => Some(ValueSize::Exact(crate::quota::QUOTA_RECORD_SIZE)),
         _ => None,
+    }
+}
+
+/// Fixed leaf value size, or `None` for variable xattr values and unsupported
+/// trees. Kept for the existing six-tree callers/tests.
+pub fn expected_value_size(tree_id: u8, level: u8, key: &[u8]) -> Option<usize> {
+    match value_size_rule(tree_id, level, key)? {
+        ValueSize::Exact(n) => Some(n),
+        ValueSize::Xattr => None,
+    }
+}
+
+fn value_size_ok(tree_id: u8, level: u8, key: &[u8], len: usize) -> bool {
+    match value_size_rule(tree_id, level, key) {
+        Some(ValueSize::Exact(want)) => len == want,
+        Some(ValueSize::Xattr) => len <= XATTR_VALUE_MAX,
+        None => false,
     }
 }
 
@@ -174,12 +204,11 @@ impl<'a> NodeView<'a> {
             }
             let key = &buf[key_off..key_off + klen];
             validate_key(tree_id, key)?;
-            if let Some(want) = expected_value_size(tree_id, level, key) {
-                if vlen != want {
-                    return Err(Error::Corrupt("B-tree node value has the wrong size"));
-                }
-            } else {
+            if value_size_rule(tree_id, level, key).is_none() {
                 return Err(Error::Unsupported("B-tree tree id in this format version"));
+            }
+            if !value_size_ok(tree_id, level, key, vlen) {
+                return Err(Error::Corrupt("B-tree node value has the wrong size"));
             }
             if level > 0 && get_u64(buf, val_off) == 0 {
                 return Err(Error::Corrupt("B-tree internal child pointer is zero"));
@@ -383,12 +412,11 @@ impl<'a> NodeEncoder<'a> {
         if klen > MAX_KEY_LEN {
             return Err(Error::Corrupt("key too long"));
         }
-        if let Some(want) = expected_value_size(self.tree_id, self.level, key) {
-            if value.len() != want {
-                return Err(Error::InvalidArgument("B-tree value size"));
-            }
-        } else {
+        if value_size_rule(self.tree_id, self.level, key).is_none() {
             return Err(Error::Unsupported("B-tree tree id in this format version"));
+        }
+        if !value_size_ok(self.tree_id, self.level, key, value.len()) {
+            return Err(Error::InvalidArgument("B-tree value size"));
         }
         if self.has_last {
             match cmp_keys(self.tree_id, &self.last_key[..self.last_len], key) {

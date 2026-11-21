@@ -198,6 +198,7 @@ fn execute(text: &str) {
             crate::kprintln!("  uname | about        system identity");
             crate::kprintln!("  cpuinfo              CPU features and topology");
             crate::kprintln!("  mem | free           physical and heap memory");
+            crate::kprintln!("  memtest [MiB]        allocate/write/verify/free physical pages");
             crate::kprintln!("  ps | top             processes / CPU usage");
             crate::kprintln!("  ls [path]            list files");
             crate::kprintln!("  cat <path>           show a file");
@@ -231,14 +232,30 @@ fn execute(text: &str) {
         }
         "cpuinfo" => cpuinfo(),
         "mem" => meminfo(),
+        "memtest" => {
+            let mib = if n > 1 {
+                args[1].parse::<u64>().unwrap_or(0)
+            } else {
+                64
+            };
+            memtest(mib);
+        }
         "free" => {
             let s = crate::pmm::stats();
-            crate::kprintln!("              total      used      free");
+            crate::kprintln!("              total      used      free   free>8G");
             crate::kprintln!(
-                "Mem:   {:>10} MiB {:>6} MiB {:>6} MiB",
+                "Mem:   {:>10} MiB {:>6} MiB {:>6} MiB {:>6} MiB",
                 s.total / 1024 / 1024,
                 s.used / 1024 / 1024,
-                s.free / 1024 / 1024
+                s.free / 1024 / 1024,
+                s.free_high / 1024 / 1024
+            );
+            crate::kprintln!(
+                "pmm: managed {} MiB, design cap {} MiB, bitmap {} KiB @ {:#x}",
+                s.managed / 1024 / 1024,
+                s.cap / 1024 / 1024,
+                crate::pmm::bitmap_bytes() / 1024,
+                crate::pmm::bitmap_phys()
             );
         }
         "ps" => ps(),
@@ -616,11 +633,20 @@ fn meminfo() {
     let s = crate::pmm::stats();
     let h = crate::heap::stats();
     crate::kprintln!(
-        "pmm: total {} MiB, used {} MiB, free {} MiB, reserved {} KiB",
+        "pmm: total {} MiB, used {} MiB, free {} MiB ({} MiB above 8 GiB), reserved {} KiB",
         s.total / 1024 / 1024,
         s.used / 1024 / 1024,
         s.free / 1024 / 1024,
+        s.free_high / 1024 / 1024,
         s.reserved / 1024
+    );
+    crate::kprintln!(
+        "pmm: managed {} MiB, design cap {} MiB, bitmap {} KiB @ {:#x}, identity map {} GiB",
+        s.managed / 1024 / 1024,
+        s.cap / 1024 / 1024,
+        crate::pmm::bitmap_bytes() / 1024,
+        crate::pmm::bitmap_phys(),
+        crate::vmm::PHYS_MAX / 1024 / 1024 / 1024
     );
     crate::kprintln!(
         "heap: allocs {} frees {} objects {}/{} in_use {} KiB",
@@ -644,6 +670,130 @@ fn meminfo() {
         }
     }
 }
+
+fn memtest(mib: u64) {
+    const LINK_SLOT: usize = 511;
+    const HIGH_START: u64 = 8 * 1024 * 1024 * 1024;
+    if mib == 0 || mib > 16384 {
+        crate::kprintln!("usage: memtest <MiB>  (1..16384)");
+        return;
+    }
+    let pages = (mib * 1024 * 1024 / crate::pmm::PAGE) as usize;
+    let before = crate::pmm::stats();
+    crate::kprintln!(
+        "memtest: {} pages ({} MiB); free {} MiB, {} MiB above 8 GiB",
+        pages,
+        mib,
+        before.free / 1024 / 1024,
+        before.free_high / 1024 / 1024
+    );
+
+    let high_free = (before.free_high / crate::pmm::PAGE) as usize;
+    let high_target = pages.min(high_free);
+    let seed = 0x5A5A_1234_DEAD_BEEFu64;
+    let mut head = 0u64;
+    let mut allocated = 0usize;
+    let mut high_tried = 0usize;
+    for i in 0..pages {
+        let pa = if i < high_target {
+            high_tried += 1;
+            crate::pmm::alloc_page_above(HIGH_START)
+        } else {
+            None
+        };
+        let pa = match pa.or_else(crate::pmm::alloc_page) {
+            Some(p) => p,
+            None => break,
+        };
+        let pat = seed ^ pa.rotate_left(17);
+        unsafe {
+            let p = pa as *mut u64;
+            for k in 0..LINK_SLOT {
+                core::ptr::write_volatile(p.add(k), pat.wrapping_add(k as u64));
+            }
+            core::ptr::write_volatile(p.add(LINK_SLOT), head);
+        }
+        head = pa;
+        allocated += 1;
+    }
+
+    let mut high = 0u64;
+    let mut low = 0u64;
+    let mut first_high = 0u64;
+    let mut max_pa = 0u64;
+    let mut errors = 0u64;
+    let mut steps = 0usize;
+    let mut pa = head;
+    while pa != 0 {
+        if steps >= allocated {
+            errors += 1; // cycle: the allocator handed out a page twice
+            break;
+        }
+        unsafe {
+            let p = pa as *const u64;
+            let pat = seed ^ pa.rotate_left(17);
+            for k in 0..LINK_SLOT {
+                if core::ptr::read_volatile(p.add(k)) != pat.wrapping_add(k as u64) {
+                    errors += 1;
+                    break;
+                }
+            }
+            let next = core::ptr::read_volatile(p.add(LINK_SLOT));
+            if pa >= HIGH_START {
+                high += 1;
+                if first_high == 0 {
+                    first_high = pa;
+                }
+            } else {
+                low += 1;
+            }
+            if pa > max_pa {
+                max_pa = pa;
+            }
+            crate::pmm::free_page(pa);
+            pa = next;
+        }
+        steps += 1;
+    }
+    // Leave the allocator biased low again: the test intentionally allocated
+    // from the top, but normal callers should not inherit that hint.
+    crate::pmm::reset_hint();
+    let after = crate::pmm::stats();
+    let leaked_mib = (before.free.saturating_sub(after.free)) / 1024 / 1024;
+    crate::kprintln!(
+        "memtest: allocated {}/{} pages ({} MiB), high-target {}",
+        allocated,
+        pages,
+        allocated as u64 * crate::pmm::PAGE / 1024 / 1024,
+        high_tried
+    );
+    crate::kprintln!(
+        "memtest: low {} pages ({} MiB), high {} pages ({} MiB), first high {:#x}, max {:#x}",
+        low,
+        low as u64 * crate::pmm::PAGE / 1024 / 1024,
+        high,
+        high as u64 * crate::pmm::PAGE / 1024 / 1024,
+        first_high,
+        max_pa
+    );
+    crate::kprintln!(
+        "memtest: errors {}, freed {} pages, leaked {} MiB: {}",
+        errors,
+        steps,
+        leaked_mib,
+        if allocated == pages && errors == 0 {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+    );
+    if high == 0 {
+        crate::kprintln!(
+            "memtest: no page above 8 GiB was available (machine has <=8 GiB usable)"
+        );
+    }
+}
+
 
 fn ps() {
     let mut tasks = [TaskInfo::empty(); 128];

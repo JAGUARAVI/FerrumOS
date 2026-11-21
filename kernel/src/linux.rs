@@ -49,7 +49,6 @@ const EAGAIN: i32 = -11;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
 const ENAMETOOLONG: i32 = -36;
-const EMFILE: i32 = -24;
 const ENOTTY: i32 = -25;
 const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
@@ -65,6 +64,11 @@ const MSR_FS_BASE: u32 = 0xC000_0100;
 /// the user stack before touching kernel memory.
 #[no_mangle]
 pub static mut LINUX_KERNEL_STACK_TOP: u64 = 0;
+/// ABI of the task whose kernel stack is installed, cached for the
+/// `syscall` entry.  Updated with the stack top on every context switch, so
+/// the entry needs one compare instead of walking `sched::current()`.
+#[no_mangle]
+pub static mut CURRENT_ABI: u8 = 0;
 /// Scratch slot for the user %rsp between the `syscall` instruction and the
 /// switch to the task's kernel stack.  Interrupts are masked in that window
 /// and there is a single BSP, so one global is enough.  The authoritative
@@ -95,7 +99,12 @@ extern "C" {
 pub fn set_kernel_stack(top: u64) {
     unsafe {
         LINUX_KERNEL_STACK_TOP = top;
+        let cur = sched::current();
+        CURRENT_ABI = if cur.is_null() { 0 } else { (*cur).abi };
     }
+    // Refresh the native vDSO time fields for the task we are switching to.
+    // No-op unless CURRENT is a native user task with a mapped vDSO page.
+    crate::user::vdso_refresh();
 }
 
 core::arch::global_asm!(
@@ -120,8 +129,23 @@ linux_syscall_entry:
     mov [rsp + 56], rax
     mov [rsp + 64], rcx
     mov [rsp + 72], r11
+    /* Native tasks use the same entry but native syscall numbers; Linux
+       tasks keep the existing Linux dispatcher.  The ABI byte is refreshed
+       with TSS.rsp0 on every context switch, so this is one compare. */
+    cmp byte ptr [rip + CURRENT_ABI], 0
+    jne 1f
+    mov rdi, [rsp + 0]
+    mov rsi, [rsp + 8]
+    mov rdx, [rsp + 16]
+    mov rcx, [rsp + 24]
+    mov r8,  [rsp + 32]
+    mov r9,  [rsp + 40]
+    call dispatch_native
+    jmp 2f
+1:
     mov rdi, rsp
     call linux_syscall_dispatch
+2:
     mov rcx, [rsp + 64]
     mov r11, [rsp + 72]
     mov rdi, [rsp + 8]
@@ -145,7 +169,7 @@ pub fn init() {
         let star = (0x13u64 << 48) | (0x08u64 << 32);
         cpu::wrmsr(MSR_STAR, star);
         cpu::wrmsr(MSR_LSTAR, linux_syscall_entry as usize as u64);
-        cpu::wrmsr(MSR_FMASK, 0x700); // TF | IF | DF
+        cpu::wrmsr(MSR_FMASK, 0x700 | (1 << 18)); // TF | IF | DF | AC (SMAP)
     }
 }
 
@@ -327,30 +351,46 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
 // ---------------------------------------------------------------------------
 
 unsafe fn user_pa(pml4: u64, va: u64) -> Option<u64> {
+    // Canonical user limit: never let the kernel copy path resolve the
+    // supervisor identity map, kernel stacks or a non-canonical address.
+    const TASK_SIZE_MAX: u64 = 0x0000_8000_0000_0000;
+    if va >= TASK_SIZE_MAX {
+        return None;
+    }
     let p4 = table(pml4);
     let e4 = p4.entries[vmm::pml4_index(va)];
-    if e4 & vmm::PRESENT == 0 {
+    if e4 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
         return None;
     }
     let pp = table(e4 & 0x000F_FFFF_FFFF_F000);
     let e3 = pp.entries[vmm::pdpt_index(va)];
-    if e3 & vmm::PRESENT == 0 {
+    if e3 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
         return None;
     }
     if e3 & vmm::HUGE != 0 {
+        // 1 GiB pages must be user pages too.  A supervisor huge page here
+        // would otherwise expose all of kernel RAM to copy_from_user.
+        if e3 & vmm::USER == 0 {
+            return None;
+        }
         return Some((e3 & 0x000F_FFFF_C000_0000) + (va & 0x3FFF_FFFF));
     }
     let pdl = table(e3 & 0x000F_FFFF_FFFF_F000);
     let e2 = pdl.entries[vmm::pd_index(va)];
-    if e2 & vmm::PRESENT == 0 {
+    if e2 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
         return None;
     }
     if e2 & vmm::HUGE != 0 {
+        // 2 MiB pages must carry USER; the Linux PML4 maps 16 MiB..1 GiB
+        // supervisor 2 MiB pages with U/S=0.
+        if e2 & vmm::USER == 0 {
+            return None;
+        }
         return Some((e2 & 0x000F_FFFF_FFE0_0000) + (va & 0x1F_FFFF));
     }
     let pt = table(e2 & 0x000F_FFFF_FFFF_F000);
     let e1 = pt.entries[vmm::pt_index(va)];
-    if e1 & vmm::PRESENT == 0 || e1 & vmm::USER == 0 {
+    if e1 & (vmm::PRESENT | vmm::USER) != (vmm::PRESENT | vmm::USER) {
         return None;
     }
     Some(e1 & 0x000F_FFFF_FFFF_F000)
@@ -1103,7 +1143,7 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
         let mut node = None;
         let mut file_size = 0u64;
         if !anon {
-            if fd < 3 || fd >= 16 {
+            if fd < 3 || fd >= 8 {
                 return EBADF as i64;
             }
             let f = &(*t).fds[fd as usize];
@@ -1265,7 +1305,7 @@ unsafe fn do_open(pml4: u64, path_ptr: u64, flags: u64) -> i64 {
         let _ = crate::vfs::write_node(idx, &[]);
     }
     let t = &mut *group_task();
-    for i in 3..16 {
+    for i in 3..8 {
         if !t.fds[i].used {
             t.fds[i].kind = crate::pipe::FD_FILE;
             t.fds[i].used = true;
@@ -1288,51 +1328,12 @@ fn sys_open(r: &LinuxRegs) -> i64 {
     unsafe { do_open(pml4, r.rdi, r.rsi) }
 }
 
-fn sys_fcntl(r: &LinuxRegs) -> i64 {
-    const F_DUPFD: u64 = 0;
-    const F_GETFD: u64 = 1;
-    const F_SETFD: u64 = 2;
-    const F_GETFL: u64 = 3;
-    const F_SETFL: u64 = 4;
-    const F_DUPFD_CLOEXEC: u64 = 1030;
-
-    let fd = r.rdi as i32;
-    let cmd = r.rsi;
-    let arg = r.rdx as i32;
-    unsafe {
-        let t = &mut *group_task();
-        if fd < 0 || fd >= 16 || (fd >= 3 && !t.fds[fd as usize].used) {
-            return EBADF as i64;
-        }
-        match cmd {
-            F_DUPFD | F_DUPFD_CLOEXEC => {
-                let start = arg.max(3) as usize;
-                for i in start..16 {
-                    if !t.fds[i].used {
-                        let f = t.fds[fd as usize];
-                        t.fds[i] = f;
-                        match f.kind {
-                            crate::pipe::FD_PIPE_READ => crate::pipe::open_read(f.pipe),
-                            crate::pipe::FD_PIPE_WRITE => crate::pipe::open_write(f.pipe),
-                            _ => {}
-                        }
-                        return i as i64;
-                    }
-                }
-                EMFILE as i64
-            }
-            F_GETFD | F_SETFD | F_GETFL | F_SETFL => 0,
-            _ => EINVAL as i64,
-        }
-    }
-}
-
 fn sys_close(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     if fd < 3 {
         return 0;
     }
-    if fd >= 16 {
+    if fd >= 8 {
         return EBADF as i64;
     }
     let t = unsafe { &mut *group_task() };
@@ -1359,7 +1360,7 @@ fn stack_buf(raw: &mut [core::mem::MaybeUninit<u8>], len: usize) -> &mut [u8] {
 
 fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
     let fd = r.rdi as i32;
-    if fd < 3 || fd >= 16 {
+    if fd < 3 || fd >= 8 {
         return EBADF as i64;
     }
     let len = r.rdx as usize;
@@ -1518,7 +1519,7 @@ fn sys_access(r: &LinuxRegs) -> i64 {
 
 fn sys_lseek(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
-    if fd < 3 || fd >= 16 {
+    if fd < 3 || fd >= 8 {
         return EBADF as i64;
     }
     let t = unsafe { &mut *group_task() };
@@ -1592,7 +1593,7 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
         let events = u16::from_le_bytes([pfd[4], pfd[5]]);
         let valid = if (0..=2).contains(&fd) {
             true
-        } else if (3..16).contains(&fd) {
+        } else if (3..8).contains(&fd) {
             unsafe { (*group_task()).fds[fd as usize].used }
         } else {
             false
@@ -2195,6 +2196,14 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
+    // ABI gate: native tasks may not reach the Linux table, even though
+    // EFER.SCE/LSTAR are global and the instruction itself is available.
+    unsafe {
+        let t = sched::current();
+        if t.is_null() || (*t).abi != ABI_LINUX {
+            return (-ENOSYS as i64) as u64;
+        }
+    }
     let regs = unsafe { &mut *r };
     let ret: i64 = match regs.nr {
         0 => sys_read(regs),
@@ -2209,7 +2218,6 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         13 | 14 => 0,
         16 => sys_ioctl(regs),
         17 => sys_pread64(regs),
-        72 => sys_fcntl(regs),
         20 => sys_writev(regs),
         21 => sys_access(regs),
         24 => {

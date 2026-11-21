@@ -67,12 +67,67 @@ ISR_NOERR 45
 ISR_NOERR 46
 ISR_NOERR 47
 
+/* Native ABI trap entry (int 0x80).
+ *
+ * This does NOT go through isr_common/interrupt_dispatch: the native ABI
+ * promises that every register except rax survives a syscall, and SysV
+ * already makes the compiler preserve rbx/rbp/r12-r15 across the Rust call.
+ * Saving the nine caller-saved registers plus the hardware frame is enough.
+ *
+ * Stack layout after the pushes (rsp = T):
+ *   T+0  rax (syscall nr)      T+8  rcx
+ *   T+16 rdx                   T+24 rsi
+ *   T+32 rdi                   T+40 r8
+ *   T+48 r9                    T+56 r10
+ *   T+64 r11                   T+72 rip
+ *   T+80 cs                    T+88 rflags
+ *   T+96 rsp                   T+104 ss
+ *
+ * The kernel stack top (TSS.rsp0) is 16-byte aligned, the CPU pushes five
+ * qwords and we push nine: rsp is 16-byte aligned at the `call`, exactly what
+ * SysV requires. */
 .global isr128
 .type isr128, @function
 isr128:
-    push 0
-    push 128
-    jmp isr_common
+    push r11
+    push r10
+    push r9
+    push r8
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rax
+
+    /* int 0x80 from ring 0 (should not happen) still has to return safely;
+       the hardware frame has only three qwords in that case. */
+    test byte ptr [rsp + 80], 3
+    jz 1f
+
+    /* dispatch_native(nr, a, b, c, d, e) */
+    mov rdi, rax
+    mov rsi, [rsp + 32]
+    mov rdx, [rsp + 24]
+    mov rcx, [rsp + 16]
+    mov r8,  [rsp + 56]
+    mov r9,  [rsp + 40]
+    call dispatch_native
+    mov [rsp], rax
+    jmp 2f
+1:
+    mov qword ptr [rsp], -8
+2:
+    pop rax
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    iretq
+.size isr128, . - isr128
 
 .global isr_default
 .type isr_default, @function

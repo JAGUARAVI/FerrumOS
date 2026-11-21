@@ -1,12 +1,25 @@
-# FerrumOS Syscall ABI v0.2
+# FerrumOS Syscall ABI v0.3
 
-User code calls `int 0x80`. The kernel uses an interrupt gate, so `IF` is clear
-inside the kernel and restored by `iretq`.
+Native user code has two entries into the same syscall table:
 
-* `rax` = syscall number
-* args: `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`
-* return: `rax` (>=0 success, negative errno)
-* all other registers are preserved
+* **ABI v2 (`syscall`)** is what `user/userlib.rs` emits. It is the preferred
+  entry: the CPU switches to the kernel stack from `TSS.rsp0`, the kernel
+  masks `IF` via `MSR_FMASK`, and returns with `sysretq`.
+  * `rax` = syscall number
+  * args: `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`
+  * return: `rax` (>=0 success, negative errno)
+  * clobbers: `rcx`, `r11` (the architecture uses them for the return
+    `rip`/`rflags`); every other register, including the argument registers,
+    is preserved
+* **ABI v1 (`int 0x80`)** is retained unchanged for binaries built before v2.
+  The kernel uses a dedicated lean interrupt gate: `IF` is clear inside the
+  kernel and restored by `iretq`.
+  * same number/argument/return registers
+  * all other registers are preserved (only `rax` changes)
+
+Both entries dispatch by `Task.abi`: native tasks (`abi = 0`) use the numbers
+below, Linux tasks (`abi = 1`) use the Linux table in `kernel/src/linux.rs`.
+The entries never mix tables.
 
 Errnos: `-1 EINVAL`, `-2 ENOMEM`, `-3 ENOENT`, `-4 EBADF`, `-5 EFAULT`,
 `-6 EAGAIN`, `-7 EINTR`, `-8 ENOSYS`.
@@ -20,18 +33,61 @@ User programs are static ET_EXEC images linked at `USER_BASE + 4 MiB`, where
 | range | use |
 |-------|-----|
 | `USER_BASE + 4 MiB` | ELF image (`p_vaddr` is absolute) |
-| `USER_BASE + 16 MiB - 64 KiB .. +16 MiB` | initial stack (16 pages, guard below) |
-| after the image .. `USER_BASE + 15.9 MiB` | `brk` heap |
+| `USER_BASE + 64 MiB - 4 KiB - 64 KiB .. +16 MiB` | initial stack (16 pages, guard below) |
+| after the image .. `USER_BASE + 64 MiB - 4 KiB - 64 KiB - 4 KiB` | `brk` heap |
+| `USER_BASE + 64 MiB - 4 KiB .. +16 MiB + 4 KiB` | read-only native vDSO page |
 | `USER_BASE + 24 MiB .. +64 MiB` | anonymous `mmap` region (40 MiB) |
 | `0x2000_0000_0000` (2 TiB) | framebuffer mapping (`fb_map`) |
 | `USER_BASE + 64 MiB` | hard user VA limit |
 
+The vDSO page is inside no `brk` or `mmap` range: `brk` stops at
+`USER_BASE + 64 MiB - 4 KiB - 64 KiB - 4 KiB`, and anonymous mappings start at
+`USER_BASE + 24 MiB`. `munmap` also rejects addresses below the mmap base, so
+the page cannot be unmapped through the native ABI.
+
 Entry state: `RDI`=argc, `RSI`=&argv[0], `RSP` 16-byte aligned pointing at
 `argc`, then `argv[]`, NULL, envp NULL.
 
+## Native vDSO page
+
+Every native task (`user::spawn`, not `linux::spawn`) gets one read-only page
+at `USER_VDSO_BASE = USER_BASE + 64 MiB - 4 KiB`. The kernel maps it with
+`PRESENT|USER|NX` (no `WRITE`) and updates it through the identity map. A
+missing page is never a valid state: spawn fails with `ENOMEM` instead.
+
+```c
+struct NativeVdso {             // 120 bytes used of a 4096-byte page
+    u64 magic_version;          // 0x0000_0001_4653_5246 ("FRSF", version 1)
+    u32 pid;
+    u32 ppid;
+    u32 uid;                    // always 0 (no user database)
+    u32 gid;                    // always 0
+    u64 uptime_ms;              // PIT milliseconds since boot
+    u64 ticks;                  // PIT ticks since boot (HZ = 1000)
+    u64 tsc_hz;                 // calibrated TSC frequency
+    u64 tsc_at_update;          // TSC snapshot at the last refresh
+    u64 _reserved[8];
+};
+```
+
+Fields are written by `user::vdso_refresh()`:
+
+* at task creation (`user::spawn` -> `publish_vdso`),
+* on every context switch (`linux::set_kernel_stack`, which runs after
+  `sched::CURRENT` is updated), and
+* on every PIT tick (1000 Hz, `idt::irq` case 0).
+
+`getpid`, `getppid` and `uptime` in `user/userlib.rs` read this page and
+validate `magic_version` first; a page with an unknown magic falls back to
+the trap syscall. `getuid`/`getgid` read the always-zero fields directly and
+`tsc_hz` reads the calibration field. The `ticks()` wrapper returns a raw
+ring-3 `rdtsc` (exactly the value `SYS_TICKS` returns) and only reads the
+page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
+`tsc_hz` lets programs convert TSC deltas to time without `SYS_INFO`.
+
 ## Syscalls
 
-| nr | name | args (rdi, rsi, rdx, r10) | returns |
+| nr | name | args (rdi, rsi, rdx, r10, r8, r9) | returns |
 |---:|------|---------------------------|---------|
 | 0 | exit | code | does not return |
 | 1 | write | fd, buf, len | bytes written |
@@ -66,6 +122,12 @@ Entry state: `RDI`=argc, `RSI`=&argv[0], `RSP` 16-byte aligned pointing at
 | 30 | unlink | path, len | 0 |
 | 31 | write_file | path, len, data, data_len | bytes |
 | 32 | shutdown | mode (0=poweroff, 1=reboot) | does not return |
+| 33 | socket | domain (2=AF_INET), type (1=TCP, 2=UDP), proto | fd >= 3 |
+| 34 | connect | fd, sockaddr_in*, len (16) | 0 |
+| 35 | send | fd, buf, len, flags (0) | bytes |
+| 36 | recv | fd, buf, len, flags (0) | bytes / 0 at EOF |
+| 37 | resolve | host, len, out4 | 0 |
+| 38 | netinfo | out (`NetInfo`, 64 bytes) | 0 |
 
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe
@@ -124,7 +186,11 @@ graphical path.
   must lie inside the user window and be mapped; otherwise `EFAULT`.
 * User pages are NX except executable image pages; SMEP/SMAP/NX are enabled
   when the CPU supports them.
-* There is no `fork`, `execve`, `socket`, or demand paging; spawn is the
+* There is no `fork`, `execve`, or demand paging; spawn is the
   process-creation primitive and `brk`/`mmap` are the memory primitives.
-* The ABI is stable within FerrumOS 0.2; the canonical definitions live in
+  IPv4/TCP/UDP are available through syscalls 33-38.
+* Native `write` (nr 1) serves fds 0/1/2, pipes and sockets; regular files use
+  path-based `write_file` (nr 31) or Linux-style fd writes under the Linux
+  ABI.
+* The ABI is stable within FerrumOS 0.3; the canonical definitions live in
   `user/userlib.rs` and `kernel/src/syscall.rs`.

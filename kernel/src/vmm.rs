@@ -2,6 +2,8 @@
 
 use crate::bootinfo::BootInfo;
 use crate::cpu;
+use crate::pmm;
+use core::arch::x86_64::__cpuid;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -16,7 +18,10 @@ pub const HUGE: u64 = 1 << 7;
 pub const GLOBAL: u64 = 1 << 8;
 pub const NX: u64 = 1 << 63;
 
-pub const PHYS_MAX: u64 = 8 * 1024 * 1024 * 1024; // identity map / PMM cap
+/// Design ceiling for the identity map and the PMM: 64 GiB.
+pub const PHYS_MAX: u64 = 64 * 1024 * 1024 * 1024;
+/// Physical memory below this boundary is mapped with 2 MiB pages.
+pub const LOW_MAP_END: u64 = 8 * 1024 * 1024 * 1024;
 
 #[repr(C, align(4096))]
 pub struct PageTable {
@@ -26,6 +31,10 @@ pub struct PageTable {
 static mut PML4: PageTable = PageTable { entries: [0; 512] };
 static mut PDPT: PageTable = PageTable { entries: [0; 512] };
 static mut PDS: [PageTable; 8] = [const { PageTable { entries: [0; 512] } }; 8];
+
+/// True once `init_high` used 1 GiB pages for 8..64 GiB.  Otherwise 56
+/// dynamically allocated PDs provide 2 MiB pages for the same range.
+static USE_1G_PAGES: AtomicBool = AtomicBool::new(false);
 
 static mut KSTACK_PDPT: PageTable = PageTable { entries: [0; 512] };
 static mut KSTACK_PD: PageTable = PageTable { entries: [0; 512] };
@@ -50,7 +59,8 @@ fn zero_table(t: &mut PageTable) {
     }
 }
 
-/// Build an 8 GiB identity map using 2 MiB pages and switch to it.
+/// Build the low 8 GiB identity map using 2 MiB pages and switch to it.
+/// `init_high` (called after the PMM is ready) extends it to `PHYS_MAX`.
 pub fn init(_bi: &BootInfo) {
     let features = cpu::features();
     unsafe {
@@ -87,8 +97,13 @@ pub fn init(_bi: &BootInfo) {
             cpu::wrmsr(0xC000_0080, efer | (1 << 11));
         }
 
-        // Enable global pages and (optionally) SMEP.
+        // Enable page-size extensions (PSE is architecturally required for
+        // 2 MiB pages in PAE mode; long mode uses PS regardless, but setting
+        // it keeps the feature check honest) and global pages.
         let mut cr4 = cpu::read_cr4();
+        if unsafe { __cpuid(1) }.edx & (1 << 3) != 0 {
+            cr4 |= 1 << 4; // PSE
+        }
         cr4 |= 1 << 7; // PGE
         if features.smep {
             cr4 |= 1 << 20; // SMEP
@@ -105,6 +120,57 @@ pub fn init(_bi: &BootInfo) {
         VMM_READY.store(true, Ordering::SeqCst);
         let _ = pdpt;
     }
+}
+
+/// Extend the identity map from 8 GiB to `PHYS_MAX` (64 GiB) in the same
+/// low PDPT.  Uses 1 GiB pages when CPUID.80000001H:EDX.PDPE1GB and CR4.PSE
+/// are both available, otherwise allocates 56 page directories from the PMM
+/// and maps 2 MiB pages.  Must run after `pmm::init` (the slow path needs a
+/// page allocator) and before anything allocates memory above 8 GiB.
+pub fn init_high() -> Result<(), &'static str> {
+    if !VMM_READY.load(Ordering::Relaxed) {
+        return Err("vmm::init_high before vmm::init");
+    }
+    let ext_max = unsafe { __cpuid(0x8000_0000) }.eax;
+    let has_1g = ext_max >= 0x8000_0001
+        && unsafe { __cpuid(0x8000_0001) }.edx & (1 << 26) != 0;
+    let pse = unsafe { cpu::read_cr4() } & (1 << 4) != 0;
+    let use_1g = has_1g && pse;
+
+    unsafe {
+        let pdpt = &mut *core::ptr::addr_of_mut!(PDPT);
+        let first = (LOW_MAP_END / (1024 * 1024 * 1024)) as usize; // 8
+        let last = (PHYS_MAX / (1024 * 1024 * 1024)) as usize; // 64
+        if use_1g {
+            for i in first..last {
+                pdpt.entries[i] =
+                    ((i as u64) << 30) | PRESENT | WRITE | GLOBAL | HUGE;
+            }
+        } else {
+            for i in first..last {
+                let pd_pa = pmm::alloc_zeroed_page_below(LOW_MAP_END)
+                    .ok_or("no page for identity-map page directory")?;
+                let pd = &mut *(phys_to_virt(pd_pa) as *mut PageTable);
+                let gib = (i as u64) << 30;
+                for j in 0..512 {
+                    pd.entries[j] = (gib + (j as u64) * 2 * 1024 * 1024)
+                        | PRESENT
+                        | WRITE
+                        | GLOBAL
+                        | HUGE;
+                }
+                pdpt.entries[i] = pd_pa | PRESENT | WRITE;
+            }
+        }
+        USE_1G_PAGES.store(use_1g, Ordering::Relaxed);
+        flush_tlb();
+    }
+    Ok(())
+}
+
+/// True if the 8..64 GiB identity map uses 1 GiB pages.
+pub fn uses_1g_pages() -> bool {
+    USE_1G_PAGES.load(Ordering::Relaxed)
 }
 
 pub fn enabled() -> bool {
