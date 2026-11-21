@@ -34,9 +34,9 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
    pass on the 16 MiB kernel. `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat` work.
 2. **Merge A22** (AF_UNIX, SCM_RIGHTS, memfd/MAP_SHARED, PTY/termios, poll).
    Preserve A21/A25 fd/process work; adapt to the dynamic fd table.
-3. **Merge A25** (dynamic fd table, 1024 soft/65536 hard, refcounted
-   `OpenFile`). A22/A21 still use the 16-fd model; integrate them on the new
-   table, not by reverting it.
+3. **A25 is merged** via A30: dynamic 1024/65536 refcounted fd table,
+   AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED, PTY/termios and poll; 129 IPC + 7
+   fdtable checks pass. The 16-fd cap is gone.
 4. **A26 is merged** (kernel relocation above 16 MiB, 64 MiB kernel+stack
    bound; BIOS/UEFI 12/12 and Linux/threads/native-JS pass). Keep loaders,
    mkdisk header and Linux PML4 mapping in sync on future base changes.

@@ -38,8 +38,8 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A27 | FFS2 COW writes/crash | merged (host) | 17/17 write checks; 229 crash images old-or-new clean; refcounts, ring, ENOSPC/corruption; 69 MiB/s host write | No kernel/VFS integration; snapshots refused; no permissions; no full fsck repair |
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
 | A29 | Merge A14 VFS/FAT32 | merged | A14 stack cherry-picked onto 16 MiB main; 12/12 BIOS/UEFI, FS/mount/AHCI/NVMe, Linux, threads, browser, nativeJS/DOM all PASS | No remaining merge blocker |
-| A30 | Merge A22 IPC + A25 fdtable | running | — | Port AF_UNIX/memfd/PTY to dynamic OpenFile; preserve 129 IPC checks |
-| A31 | Security review remediation | running | — | K-01/K-02 local fixes under test; remaining review findings |
+| A30 | Merge A22 IPC + A25 fdtable | **merged** | 1024/65536 refcounted fd table, 7/7 fdtable + 129 IPC checks; AF_UNIX/SCM_RIGHTS/memfd/PTY/poll; BIOS/UEFI/FS/threads/browser/Boa PASS | No fork/exec/wait4/signals/epoll; PTY raw, no interactive dash |
+| A31 | Security review remediation | rebase running | Fixes verified on old base: K-01..K-04, K-09, K-11..K-16, K-17, U-01/U-11..U-15; 12/12, Linux/threads/net/browser/Boa PASS | Rebasing onto 16 MiB/A14/A30; K-08 quotas/K-10/K-18.. remaining |
 | A32 | Kernel FFS2 read-only mount | running | — | Integrate ffs2_core with A14 block/mount; real ATA/AHCI/NVMe image; no write claim |
 | A33 | Lazy FPU + PCID | running | — | FPU save only when used; PCID TLB preservation; measured switch/TLB loops |
 | A34 | Console glyph cache/blit | running | — | glyph cache/row blit, dirty scrolling; dmesg 16 KiB benchmark |
