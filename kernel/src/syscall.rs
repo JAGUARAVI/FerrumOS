@@ -3811,7 +3811,7 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
                     crate::vmm::phys_to_virt(p) as *mut u8,
                     n,
                 );
-                let _ = vfs::read_at(node, file_off as u32, dst);
+                let _ = vfs::read_at(node, file_off, dst);
             }
             p
         };
