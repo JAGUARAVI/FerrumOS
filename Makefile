@@ -76,7 +76,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job \
-        bench-pipe test-pipe test-drm test-nativeapi test-wayland
+        bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
 
 # ---- primary targets -----------------------------------------------------
 
@@ -337,6 +337,10 @@ test-drm: $(BIOS_IMG) hostfs
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
 	@set -eu; python3 tests/wayland/wayland_test.py
+
+test-libwayland: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
+	@echo "== real libwayland-client wl_shm test (G7 M1, q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/wayland/libwayland_test.py
 
 $(WAYLAND_STAMP): $(WAYLAND_SRCS)
 	@mkdir -p $(BUILD)
