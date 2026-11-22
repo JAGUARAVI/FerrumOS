@@ -45,7 +45,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A34 | Console glyph cache/blit | **merged** | 86× print 16 KiB, 250× 1000 lines, 201× scroll; scroll smear fixed (0/6144 mismatched cells); 12/12, browser PASS | `clear` no stable TCG win; text shadow <=256x96 cells |
 | A36 | Huge-page heap | **merged** | 2 MiB-aligned 4/64 MiB allocations, 256 MiB contig cap, 64-entry tracker; fragmentation/fallback/ENOMEM PASS; 12/12/FS/Linux/threads | TCG shows no bandwidth win; 64 MiB copy host-stall dominated; 4 KiB fallback kept |
 | A37 | Kernel FFS2 read-write | running | COW metadata, create/write/truncate/mkdir/unlink, crash matrix; host fsck/read-back | No snapshots/permissions/fsck repair/mmap; not merged yet |
-| A38 | USB mass storage | running | xHCI bulk + BOT/SCSI, `usb0` block/VFS integration; FAT32 read/write + host fsck | Hubs/hotplug/multi-LUN/4Kn not claimed yet |
+| A38 | USB mass storage | **merged** (`cef68420`) | xHCI bulk + BOT/SCSI, `usb0` block/VFS; FAT32 whole-disk/GPT, FerrumFS, FFS2 ro, 4Kn rejection, 2.25 TiB READ(16); `make test-usb-storage` PASS; HID/boot/FS/Linux/threads/browser/Boa PASS | Polled, root ports/one LUN/512-byte sectors only; no hubs/hotplug/UAS/MSI; QEMU-only |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
 
 ## Local milestones (main tree)
