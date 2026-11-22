@@ -29,6 +29,10 @@ find "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release" -name '*.rlib' \
     -exec cp -n {} "$OUT/deps/" \;
 find "$CARGO_TARGET_DIR" -path '*/build/*/out/*.so' \
     -exec cp -n {} "$OUT/deps/" \;
+# Proc-macro crates are host dylibs, not target rlibs; rustc needs them on
+# -L dependency when compiling the final freestanding JS runtime.
+cp -n "$CARGO_TARGET_DIR/release/deps/"*.so "$OUT/deps/" 2>/dev/null || true
+cp -n "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/deps/"*.so "$OUT/deps/" 2>/dev/null || true
 cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/libboa_engine.rlib" "$OUT/"
 ls "$OUT"/deps/libstd-*.rlib | head -1 > "$OUT/std.rlib"
 

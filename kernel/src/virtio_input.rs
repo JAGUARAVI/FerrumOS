@@ -98,6 +98,12 @@ static mut BUTTONS: u8 = 0;
 static mut REL_XVAL: i32 = 0;
 static mut REL_YVAL: i32 = 0;
 static mut HAVE_ABS: bool = false;
+/// High-BAR mappings live in PML4[392], which every Linux task copies from the
+/// kernel.  The virtio-gpu driver owns the first 16 MiB of this slot; the input
+/// BARs start at +16 MiB so a tablet and a GPU can coexist.
+const VIRTIO_INPUT_WINDOW: u64 = 0xFFFF_C400_0100_0000;
+const BAR_STRIDE: u64 = 0x0000_0010_0000;
+static mut BAR_VA: [u64; 6] = [0; 6];
 
 #[inline]
 unsafe fn rd8(a: u64) -> u8 {
@@ -165,23 +171,76 @@ unsafe fn parse_caps(dev: &PciDevice) -> Option<(Cap, Cap, Cap)> {
     Some((common, notify, isr))
 }
 
-unsafe fn cap_base(dev: &PciDevice, cap: Cap) -> Option<u64> {
-    if cap.bar as usize >= 6 {
+/// Resolve one BAR.  Low BARs stay in the identity map; a 64-bit BAR above
+/// `PHYS_MAX` is mapped lazily into a kernel-only uncached window.  QEMU's
+/// virtio-tablet puts its common/notify/ISR capabilities in BAR4 at about
+/// 14 TiB, outside the 8 GiB identity map and the 64 GiB RAM ceiling.
+unsafe fn bar_addr(dev: &PciDevice, index: usize) -> Option<u64> {
+    if index >= 6 {
         return None;
     }
-    let bar = dev.bar[cap.bar as usize];
-    if bar == 0 {
+    if BAR_VA[index] != 0 {
+        return Some(BAR_VA[index]);
+    }
+    let bar = dev.bar[index];
+    let size = dev.bar_size[index] as u64;
+    if bar == 0 || size == 0 || size > 16 * 1024 * 1024 {
+        return None;
+    }
+    let end = bar.checked_add(size)?;
+    if end <= vmm::PHYS_MAX {
+        BAR_VA[index] = bar;
+        return Some(bar);
+    }
+    let pages = size.div_ceil(4096);
+    let window = VIRTIO_INPUT_WINDOW.checked_add(index as u64 * BAR_STRIDE)?;
+    if window.checked_add(pages.checked_mul(4096)?)? > 0xFFFF_C480_0000_0000 {
+        return None;
+    }
+    let base = bar & !0xfff;
+    let mut mapped = 0u64;
+    while mapped < pages {
+        let Some(pa) = base.checked_add(mapped * 4096) else {
+            break;
+        };
+        if pa >= (1u64 << 52)
+            || !vmm::map_page(
+                vmm::kernel_pml4_phys(),
+                window + mapped * 4096,
+                pa,
+                vmm::PRESENT | vmm::WRITE | vmm::PCD | vmm::NX,
+                || pmm::alloc_zeroed_page(),
+            ) {
+            // Roll back a partial mapping; never leave a dangling PTE.
+            let mut q = 0;
+            while q < mapped {
+                if let Some(old) = vmm::unmap_page(
+                    vmm::kernel_pml4_phys(), window + q * 4096,
+                ) {
+                    pmm::free_page(old);
+                }
+                q += 1;
+            }
+            vmm::flush_tlb();
+            return None;
+        }
+        mapped += 1;
+    }
+    vmm::flush_tlb();
+    BAR_VA[index] = window + (bar & 0xfff);
+    Some(BAR_VA[index])
+}
+
+unsafe fn cap_base(dev: &PciDevice, cap: Cap) -> Option<u64> {
+    if cap.bar as usize >= 6 {
         return None;
     }
     let end = (cap.offset as u64).checked_add(cap.length as u64)?;
     if (dev.bar_size[cap.bar as usize] as u64) < end {
         return None;
     }
-    let addr = bar.checked_add(cap.offset as u64)?;
-    if addr.checked_add(cap.length as u64)? > vmm::PHYS_MAX {
-        return None;
-    }
-    Some(addr)
+    let base = bar_addr(dev, cap.bar as usize)?;
+    base.checked_add(cap.offset as u64)
 }
 
 unsafe fn setup(dev: &PciDevice) -> bool {

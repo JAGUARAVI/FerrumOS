@@ -78,7 +78,7 @@ for name in "${programs[@]}"; do
             --extern std="$(cat "$boa/std.rlib")"
             -L dependency="$boa/deps"
             -C opt-level=z
-            -C lto=fat
+            -C panic=abort
             -C strip=symbols
         )
     fi

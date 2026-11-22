@@ -200,6 +200,14 @@ Two details in `kernel/src/virtio_input.rs` matter when debugging this path:
    transitions without motion are also reported at the next SYN.  The
    browser therefore sees a complete position+button report even when QMP
    queues the whole `input-send-event` list in one virtqueue notification.
+3. **High 64-bit BARs.**  QEMU can place the virtio common/notify/ISR
+   capabilities in a 64-bit BAR4 around 14 TiB, outside the 8 GiB identity
+   map and the 64 GiB RAM ceiling.  `cap_base()` resolves every BAR through
+   `bar_addr()`, which lazily maps a high BAR into the kernel-only PCD/NX
+   window at `0xFFFF_C400_0100_0000` (PML4[392], after virtio-gpu's first
+   16 MiB), caches the BAR mapping and flushes the TLB.  Rejecting BARs above
+   `PHYS_MAX` made the tablet silently disappear and the desktop fall back to
+   the relative PS/2 mouse.
 
 The PIT poll loop also refills the available ring after each used element, so
 the tablet keeps working without interrupts.  There is no separate
