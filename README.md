@@ -152,7 +152,7 @@ sync
 | Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
-| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, sockets 33–38 |
+| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP client sockets |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
 | Native Firefox / Zen | Firefox 160.0.1 `--version` runs on BIOS+UEFI; headless rendering blocked at child IPC; Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |

@@ -323,6 +323,10 @@ test-dom: $(BIOS_IMG) $(HOSTFS_BIN)
 	@echo "== Boa DOM + browser render (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/dom/dom_test.py
 
+test-net-sockets: $(BIOS_IMG) hostfs
+	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
+	@set -eu; python3 tests/net/socket_poll_test.py
+
 test-net: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/net_test.py \
