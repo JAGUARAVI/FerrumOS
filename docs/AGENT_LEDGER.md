@@ -7,6 +7,11 @@ priority plan is [ROADMAP.md](ROADMAP.md).
 Status: `merged` = in the main git tree and tested; `isolated` = tested in a
 subagent copy but not merged; `running`; `design`; `superseded`.
 
+Active (not yet merged, no ledger row until a tested commit arrives): native
+PTY/termios/session/signal rebase (`ab3d93ff`), native AF_UNIX/SCM_RIGHTS/
+memfd/DRM/evdev/poll (`nativeabi`), POSIX timestamps and `utimensat` (`utime`),
+and browser PNG `<img>` rendering (`browser-img`).
+
 | # | Workstream | Status | Evidence | Main gaps / follow-up |
 |---|---|---|---|---|
 | A1 | Absolute input + browser regression | merged | 28/28 browser checks; cursor landed at 122,277 via virtio-tablet QMP; PS/2 fallback | QMP `input-send-event` required; test retries under slow TCG |

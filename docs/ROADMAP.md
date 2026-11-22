@@ -26,6 +26,14 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
   A38 USB storage are merged; `make verify` checks BIOS+UEFI (20 checks each).
 - Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
   measured TCG runs; raw native `syscall` at parity.
+- Native POSIX shell M1 (`53ea838c`) now has in-place `SYS_EXEC`/`exec`, and
+  external non-native ELFs fall back to `SYS_SPAWN_LINUX`; `make test-shell`
+  runs dynamic dash as a Linux child with matching status.  Bash 5.2
+  loadable builtins and zsh 5.9 modules are proven through the Linux ABI.
+- Linux memory API completion: real `munmap`/`mremap`/`mincore`/`mlock`/
+  `madvise`, plus pidfd handles with poll readiness and `waitid(P_PIDFD)`;
+  `make test-linux` covers both.  QEMU 82574L/e1000e is a separate NIC gate
+  (`make test-net-e1000e`).
 - VFS mount table + FAT32 (A14), dynamic fd table (A30), fork/exec/signals
   (A21), FFS2 read-only (A32) and read-write/COW/crash (A37), USB storage +
   USB 2.0 hubs/hotplug (A38) and SMP (A18) are merged.
@@ -165,6 +173,11 @@ yet; the native desktop is not a Wayland compositor.
 - **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
   8 GiB (2 MiB fallback), 12 GiB tested. Linux PML4 now maps 1..64 GiB. Extend
   `alloc_contig` (already 256 MiB) and add NUMA/hotplug later.
+- **Memory API:** `munmap` really unmaps/frees non-shared pages and splits
+  VMAs; `mremap` grows/moves/shrinks (and honours `MREMAP_FIXED`); `mincore`,
+  advisory `mlock`/`mlock2`, and `madvise(MADV_DONTNEED)` are wired.  Still
+  no demand paging/COW for anonymous memory, no anonymous VMA reclaim, and
+  shared-mapping `mremap` is rejected.
 - **4 MiB (A26):** relocate kernel above 16 MiB, 64 MiB bound, BIOS/UEFI
   loaders, Linux PML4 executable mapping. Then kernel growth is no longer
   wedged under the Linux window.
@@ -185,13 +198,15 @@ yet; the native desktop is not a Wayland compositor.
 - Native `/bin/sh` M1 is **merged** (`53ea838c`, A46): lexer/parser,
   expansion, globbing, pipelines, redirects/heredocs, functions, builtins,
   `SYS_SPAWN_EX`/`SYS_DUP2`; `make test-shell` compares builtins against a
-  dash oracle.  Still missing: in-place native `exec`, native→Linux spawn,
-  native controlling-terminal/job-control/signal ABI, line editing/history,
+  dash oracle.  In-place `SYS_EXEC`/`exec` (A49) and the native→Linux child
+  fallback (A52) are merged; dynamic dash runs from the native shell with
+  status propagation.  Still missing: native controlling-terminal/job-control/
+  signal ABI integration (native PTY agent active), line editing/history,
   arrays/`[[`/process substitution/traps.
 - Linux shell path: dash scripts, interactive dash PTY job control
-  (`test-dash-job`) and real GNU bash 5.2.21 with real `.so` loadable builtins
-  are merged (`62b8c039`, A47).  Next: zsh module ABI, BusyBox/mksh, then
-  fish.
+  (`test-dash-job`), real GNU bash 5.2.21 with real `.so` loadable builtins
+  (`62b8c039`, A47) and real zsh 5.9 modules (`823ff5f8`, A50) are merged.
+  Next: BusyBox/mksh, then fish.
 - Coreutils: native Rust programs or BusyBox/toybox via Linux ABI; no libc in
   native userland.
 - Service manager/init, users/permissions, `/proc`-like introspection,
