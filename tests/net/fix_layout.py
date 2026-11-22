@@ -155,7 +155,7 @@ def main() -> int:
                 )
             # Patch the stage2 kernel header (stage2 starts at LBA 1).
             hdr = struct.pack(
-                "<8I", 0x4E52454B, kernel_lba, ksec, 0x00100000, 0, 0, 0, 0
+                "<8I", 0x4E52454B, kernel_lba, ksec, 0x01000000, 0, 0, 0, 0
             )
             fh.seek(SECTOR + 0x1F00)
             fh.write(hdr)
