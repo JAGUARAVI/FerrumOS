@@ -150,7 +150,8 @@ sync
 | Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
 | SMP | working — xAPIC AP bring-up, per-CPU scheduler/IPIs, `-smp 1/2/4` tested |
 | Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
-| FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
+| Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
+| FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir/symlink/link with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP client sockets |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
@@ -394,19 +395,22 @@ These are real and verified against the code; do not assume otherwise.
 * **Persistence is one 384 MiB FerrumFS partition.** The Rust ATA PIO driver
   reads the type-0x99 MBR partition and mounts it at `/disk`. Direct +
   indirect + double-indirect blocks allow a single file up to 256 MiB; there
-  are 4096 inodes and the VFS holds 1024 nodes. FerrumFS is not POSIX: no
-  permissions/ownership/symlinks/hard links, and no journal or crash
-  consistency. The initrd remains read-only; `/tmp` is still in memory.
+  are 4096 inodes and the VFS holds 1024 nodes. FerrumFS is not POSIX but now
+  stores symlinks (`S_IFLNK`, type-3 entries) and hard links (the existing
+  inode `links` word); it still has no journal or crash consistency. The
+  initrd remains read-only; `/tmp` is still in memory.
   The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
   checksummed COW metadata, extents, inline files, snapshots/reflink,
   permissions and TRIM. The kernel mounts host-generated FFS2 images through
   the A14 block/mount layer (ATA/AHCI/NVMe), read-only or read-write. The M1
   write path does COW metadata commits, data writes at arbitrary offsets,
-  truncate, create, mkdir, rename, unlink and rmdir; persistent snapshots can
-  be created/listed/deleted and mounted read-only with generation pinning.
-  Permissions, mmap, hard links/symlinks, rollback/writable snapshots and
-  kernel fsck/repair are still absent.
-  See [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
+  truncate, create, mkdir, rename, unlink, rmdir, symlinks (inline or
+  extent-backed) and hard links with `nlink`; persistent snapshots can be
+  created/listed/deleted and mounted read-only with generation pinning.
+  Permissions, mmap, rollback/writable snapshots and kernel fsck/repair are
+  still absent. Link semantics and test coverage are in
+  [docs/LINKS.md](docs/LINKS.md); see also
+  [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
 * **No native userland shell or PTY yet.** Static `dash`/BusyBox execute
   non-interactive POSIX scripts through the Linux ABI, but pipelines and
   external commands need `pipe2`, fork-like `clone`, `execve`, `wait4` and

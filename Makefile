@@ -396,6 +396,8 @@ test-fs: $(BIOS_IMG) hostfs ffs2-tools
 	@echo "== FerrumFS large-file persistence test (pc/IDE)"
 	@set -eu; python3 tests/fs/hostfs_large_test.py
 	@set -eu; python3 tests/fs/persistence_test.py
+	@echo "== native symlink + hard-link test (memfs/FerrumFS1/FFS2)"
+	@set -eu; python3 tests/fs/links_test.py
 	@echo "== multi-filesystem mount + FAT32 test (pc/IDE)"
 	@set -eu; python3 tests/fs/mount_fat_test.py
 	@echo "== AHCI/NVMe scratch mount test (q35)"

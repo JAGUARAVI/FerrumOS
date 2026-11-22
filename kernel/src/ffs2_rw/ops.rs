@@ -10,9 +10,9 @@ use alloc::vec::Vec;
 
 use ffs2_core::block::{read_block, write_block, Block, BlockDevice, BLOCK_SIZE};
 use ffs2_core::crc::crc32c_seeded;
-use ffs2_core::directory::{dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_REG};
+use ffs2_core::directory::{dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_LNK, DT_REG};
 use ffs2_core::extent::{Extent, EXTENT_UNWRITTEN};
-use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFMT, S_IFREG};
+use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use ffs2_core::key::MAX_NAME_LEN;
 
 use super::state::{file_blocks, DirKey, Writer};
@@ -214,7 +214,7 @@ impl Writer {
     pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> WResult<()> {
         let now = now_ns();
         let inode = self.inodes.get_mut(&ino).ok_or(WError::NotFound)?;
-        if !inode.is_dir() && !inode.is_file() {
+        if !inode.is_dir() && !inode.is_file() && !inode.is_symlink() {
             return Err(WError::Unsupported);
         }
         inode.mode = (inode.mode & S_IFMT) | (mode & 0o7777);
@@ -222,6 +222,81 @@ impl Writer {
         inode.gid = gid;
         stamp(inode, now);
         self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Create a symlink inode.  Short targets live in the format's inline
+    /// area; longer ones are written to extents by the caller in the same COW
+    /// transaction (`Fs2::symlink_entry`).
+    pub fn symlink_meta(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        target: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> WResult<u64> {
+        self.require_meta_space(64)?;
+        if self.inodes.len() >= super::MAX_INODES || self.dirs.len() >= super::MAX_DIRENTS {
+            return Err(WError::NoSpace);
+        }
+        validate_name(name)?;
+        self.parent_dir(parent)?;
+        let hash = self.hash_name(name);
+        if self.lookup(parent, hash, name).is_some() {
+            return Err(WError::Exists);
+        }
+        let ino = self.alloc_ino()?;
+        let generation = self.commit_generation()?;
+        let now = now_ns();
+        let mut inode = new_inode_meta(S_IFLNK | (mode & 0o7777), parent, generation, now, uid, gid);
+        if target.len() <= MAX_INLINE {
+            set_inline(&mut inode, target)?;
+        } else {
+            inode.size = target.len() as u64;
+        }
+        self.inodes.insert(ino, inode);
+        self.touch_inode(ino);
+        let key = DirKey::new(parent, hash, name);
+        self.dirs.insert(key.clone(), DirEntry::new(ino, DT_LNK));
+        self.touch_dir(key);
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
+        Ok(ino)
+    }
+
+    /// Add a directory entry for an existing non-directory inode and raise its
+    /// link count.  FFS2 stores `nlink` in the inode record and `fsck.ffs2`
+    /// cross-checks it against the number of directory entries.
+    pub fn link_meta(&mut self, parent: u64, name: &[u8], ino: u64) -> WResult<()> {
+        self.require_meta_space(32)?;
+        validate_name(name)?;
+        self.parent_dir(parent)?;
+        let inode = *self.inodes.get(&ino).ok_or(WError::NotFound)?;
+        if inode.is_dir() {
+            return Err(WError::IsDirectory);
+        }
+        let hash = self.hash_name(name);
+        if self.lookup(parent, hash, name).is_some() {
+            return Err(WError::Exists);
+        }
+        let kind = file_type_from_inode(&inode).ok_or(WError::Invalid)?;
+        let now = now_ns();
+        let key = DirKey::new(parent, hash, name);
+        self.dirs.insert(key.clone(), DirEntry::new(ino, kind));
+        self.touch_dir(key);
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.nlink = inode.nlink.checked_add(1).ok_or(WError::Corrupt)?;
+            stamp(inode, now);
+        }
+        self.touch_inode(ino);
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
         Ok(())
     }
 
@@ -613,7 +688,7 @@ impl Writer {
         }
         let end = offset.checked_add(data.len() as u64).ok_or(WError::Invalid)?;
         let inode = self.inode(ino)?;
-        if !inode.is_file() {
+        if !inode.is_file() && !inode.is_symlink() {
             return Err(if inode.is_dir() {
                 WError::IsDirectory
             } else {
@@ -799,7 +874,7 @@ impl Writer {
         if inode.is_dir() {
             return Err(WError::IsDirectory);
         }
-        if !inode.is_file() {
+        if !inode.is_file() && !inode.is_symlink() {
             return Err(WError::Unsupported);
         }
         let old_size = inode.size;
@@ -874,7 +949,7 @@ impl Writer {
         if inode.is_dir() {
             return Err(WError::IsDirectory);
         }
-        if !inode.is_file() {
+        if !inode.is_file() && !inode.is_symlink() {
             return Err(WError::Unsupported);
         }
         let now = now_ns();

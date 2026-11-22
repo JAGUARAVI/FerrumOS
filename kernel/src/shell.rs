@@ -278,8 +278,12 @@ fn execute(text: &str) {
         "ps" => ps(),
         "top" => top(),
         "ls" => {
-            let path = if n > 1 { args[1] } else { "/" };
-            ls(path);
+            let (show_long, path) = if n > 1 && args[1] == "-l" {
+                (true, if n > 2 { args[2] } else { "/" })
+            } else {
+                (false, if n > 1 { args[1] } else { "/" })
+            };
+            ls(path, show_long);
         }
         "cat" => {
             if n > 1 {
@@ -332,6 +336,14 @@ fn execute(text: &str) {
                 }
             } else {
                 crate::kprintln!("rm: missing path");
+            }
+        }
+        "ln" => command_ln(n, &args),
+        "readlink" => {
+            if n > 1 {
+                readlink_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: readlink <path>");
             }
         }
         "mv" => {
@@ -1177,28 +1189,37 @@ fn top() {
     }
 }
 
-fn ls(path: &str) {
+fn ls(path: &str, show_long: bool) {
     unsafe {
         let Some(dir) = vfs::lookup(path) else {
             crate::kprintln!("ls: {}: no such file or directory", path);
             return;
         };
         if !vfs::is_dir(dir) {
-            print_entry(dir);
+            print_entry(dir, show_long);
             return;
         }
         let mut cur = vfs::first_child(dir);
         while cur != u16::MAX {
-            print_entry(cur);
+            print_entry(cur, show_long);
             cur = vfs::next_sibling(cur);
         }
     }
 }
 
-fn print_entry(idx: u16) {
+fn print_entry(idx: u16, show_long: bool) {
     let name = core::str::from_utf8(vfs::node_name(idx)).unwrap_or("?");
     if vfs::is_dir(idx) {
         crate::kprintln!("\x1b[1;34m{}/\x1b[0m", name);
+    } else if vfs::is_symlink(idx) {
+        let mut target = [0u8; vfs::PATH_MAX];
+        let n = vfs::readlink_result(idx, &mut target).unwrap_or(0);
+        let t = core::str::from_utf8(&target[..n]).unwrap_or("?");
+        if show_long {
+            crate::kprintln!("lrwxrwxrwx {:<16} -> {}", name, t);
+        } else {
+            crate::kprintln!("\x1b[1;36m{} -> {}\x1b[0m", name, t);
+        }
     } else {
         crate::kprintln!("{:<24} {:>8} bytes", name, vfs::size(idx));
     }
@@ -1215,12 +1236,19 @@ fn stat_cmd(path: &str) {
             return;
         };
         crate::kprintln!(
-            "stat: {} ino={} type={} mode={:#o} size={} blocks={} mtime={} uid={} gid={}",
+            "stat: {} ino={} type={} mode={:#o} size={} links={} blocks={} mtime={} uid={} gid={}",
             path,
             st.id,
-            if st.is_dir { "dir" } else { "file" },
+            if st.is_dir {
+                "dir"
+            } else if st.is_symlink() {
+                "symlink"
+            } else {
+                "file"
+            },
             st.mode,
             st.size,
+            st.nlink,
             st.blocks,
             st.mtime,
             st.uid,
@@ -1520,6 +1548,40 @@ fn ffs2_crash_cmd(n: usize, args: &[&str; 16]) {
     };
     crate::ffs2_rw::arm_crash_stage(stage);
     crate::kprintln!("ffs2crash: armed stage {}", stage);
+}
+
+fn command_ln(n: usize, args: &[&str; 16]) {
+    unsafe {
+        if n == 4 && args[1] == "-s" {
+            match vfs::symlink_result(args[2], args[3]) {
+                Ok(_) => crate::kprintln!("ln: {} -> {}", args[3], args[2]),
+                Err(e) => crate::kprintln!("ln: {:?}", e),
+            }
+        } else if n == 3 {
+            match vfs::hard_link_result(args[1], args[2], false) {
+                Ok(()) => crate::kprintln!("ln: {} => {}", args[2], args[1]),
+                Err(e) => crate::kprintln!("ln: {:?}", e),
+            }
+        } else {
+            crate::kprintln!("usage: ln [-s] <target> <path>");
+        }
+    }
+}
+
+fn readlink_cmd(path: &str) {
+    unsafe {
+        match vfs::lookup_nofollow_result(path) {
+            Ok(idx) if vfs::is_symlink(idx) => {
+                let mut target = [0u8; vfs::PATH_MAX];
+                match vfs::readlink_result(idx, &mut target) {
+                    Ok(n) => crate::kprintln!("{}", core::str::from_utf8(&target[..n]).unwrap_or("?")),
+                    Err(e) => crate::kprintln!("readlink: {:?}", e),
+                }
+            }
+            Ok(_) => crate::kprintln!("readlink: {}: not a symbolic link", path),
+            Err(e) => crate::kprintln!("readlink: {:?}", e),
+        }
+    }
 }
 
 fn command_write(text: &str, n: usize, args: &[&str; 16]) {

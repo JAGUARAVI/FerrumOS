@@ -224,6 +224,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "perm_probe.c"), "-o", permprobe],
             check=True,
         )
+        linkprobe = os.path.join(work, "linkprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "link_probe.c"), "-o", linkprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -245,6 +251,7 @@ def main() -> int:
             (cwdprobe, "/bin/cwdprobe"),
             (inotifyprobe, "/bin/inotifyprobe"),
             (permprobe, "/bin/permprobe"),
+            (linkprobe, "/bin/linkprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -449,6 +456,17 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_perm):
                 failures.append("permission probe did not exit 0")
 
+            q.send("linux /disk/bin/linkprobe")
+            out_link = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_link)
+            for marker in (b"LINK-DISK-OK", b"LINK-TMP-OK", b"LINK-PROBE-OK"):
+                if marker not in out_link:
+                    failures.append(
+                        "link probe: " + marker.decode() + " missing; got:\n"
+                        + out_link.decode("utf-8", "replace")[-1600:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_link):
+                failures.append("link probe did not exit 0")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -506,6 +524,7 @@ def main() -> int:
     print("  PASS statx/getcpu/membarrier/sched_setaffinity")
     print("  PASS select/pselect6 pipe readiness and EBADF")
     print("  PASS credentials/umask/chmod/chown/DAC + sticky /tmp")
+    print("  PASS symlink/readlink/stat-no-follow/O_NOFOLLOW/ELOOP + hard links")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

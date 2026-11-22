@@ -132,6 +132,12 @@ writable path never "repairs" on mount.
 
 * `create(parent, name, mode)`, `mkdir(parent, name)`, `remove(parent, name)`
   (unlink a file, rmdir an empty directory; non-empty returns `ENOTEMPTY`);
+* `symlink(parent, name, target, mode, uid, gid)` using the format's `S_IFLNK`
+  inode and `DT_LNK` directory entry.  Targets up to 80 bytes use the inline
+  area; longer targets (up to the VFS `PATH_MAX` of 512 bytes) are written as
+  extents in the same COW transaction.  `link(parent, name, ino)` adds a hard
+  link and increments the A28 `nlink`; `fsck.ffs2 --check` cross-checks the
+  count against the directory entries, and snapshots retain both link kinds.
 * `rename(src_parent, src_name, dst_parent, dst_name)` with POSIX type checks,
   same-inode no-op, empty-directory replacement, parent link counts and
   `parent_ino` updates;

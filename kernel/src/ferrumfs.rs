@@ -130,11 +130,16 @@ const SUPERBLOCK_COMPLEMENT: usize = 64; // checksummed prefix length
 pub const S_IFMT: u16 = 0xF000;
 pub const S_IFDIR: u16 = 0x4000;
 pub const S_IFREG: u16 = 0x8000;
+pub const S_IFLNK: u16 = 0xA000;
 pub const MODE_DIR: u16 = 0x41ED; // 040755
 pub const MODE_FILE: u16 = 0x81A4; // 0100644
+pub const MODE_SYMLINK: u16 = 0xA1FF; // 0120777
 
 pub const FT_REG: u8 = 1;
 pub const FT_DIR: u8 = 2;
+pub const FT_SYMLINK: u8 = 3;
+/// Symlink targets are bounded by the kernel VFS PATH_MAX (512 bytes).
+pub const SYMLINK_TARGET_MAX: usize = 512;
 
 const SB_MAGIC: usize = 0x00;
 const SB_VERSION: usize = 0x08;
@@ -296,6 +301,11 @@ impl Inode {
     #[inline]
     pub fn is_file(&self) -> bool {
         self.mode & S_IFMT == S_IFREG
+    }
+
+    #[inline]
+    pub fn is_symlink(&self) -> bool {
+        self.mode & S_IFMT == S_IFLNK
     }
 }
 
@@ -1077,7 +1087,7 @@ impl<D: BlockDevice> Fs<D> {
         if inode.mode == 0 {
             return Err(FsError::NotFound);
         }
-        if !inode.is_dir() && !inode.is_file() {
+        if !inode.is_dir() && !inode.is_file() && !inode.is_symlink() {
             return Err(FsError::Corrupt);
         }
         Ok(inode)
@@ -1418,7 +1428,7 @@ impl<D: BlockDevice> Fs<D> {
         parent: u32,
         name: &[u8],
         child: u32,
-        is_dir: bool,
+        ty: u8,
     ) -> Result<(), FsError> {
         let mut inode = self.read_inode(parent)?;
         if !inode.is_dir() {
@@ -1431,7 +1441,6 @@ impl<D: BlockDevice> Fs<D> {
         if need > BLOCK_SIZE {
             return Err(FsError::NameTooLong);
         }
-        let ty = if is_dir { FT_DIR } else { FT_REG };
         let mut buf = [0u8; BLOCK_SIZE];
         let blocks = inode.size / BLOCK_SIZE as u32;
         for lb in 0..blocks {
@@ -1704,7 +1713,8 @@ impl<D: BlockDevice> Fs<D> {
             let _ = self.free_inode_data(&new);
             return Err(e);
         }
-        if let Err(e) = self.dir_add(parent, name, ino, dir) {
+        let file_type = if dir { FT_DIR } else { FT_REG };
+        if let Err(e) = self.dir_add(parent, name, ino, file_type) {
             let _ = self.clear_inode(ino);
             let _ = self.free_inode_data(&new);
             return Err(e);
@@ -1726,6 +1736,89 @@ impl<D: BlockDevice> Fs<D> {
     #[inline]
     pub fn create_file(&mut self, parent: u32, name: &str) -> Result<u32, FsError> {
         self.create(parent, name, false)
+    }
+
+    /// Create a symbolic link whose target is stored in the inode's data
+    /// blocks.  The directory entry uses type 3; mode is S_IFLNK|0777, as on
+    /// Linux.  Existing readers that only understand regular files still see
+    /// a non-directory inode and never read it as a directory.
+    pub fn create_symlink(
+        &mut self,
+        parent: u32,
+        name: &str,
+        target: &str,
+    ) -> Result<u32, FsError> {
+        let name = validate_name(name)?;
+        if target.len() > MAX_FILE_SIZE as usize || target.len() >= SYMLINK_TARGET_MAX {
+            return Err(FsError::NameTooLong);
+        }
+        let pino = self.read_inode(parent)?;
+        if !pino.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+        if self.dir_find(parent, name)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let Some(ino) = self.alloc_inode()? else {
+            return Err(FsError::NoSpace);
+        };
+        let new = Inode {
+            mode: MODE_SYMLINK,
+            uid: 0,
+            gid: 0,
+            links: 1,
+            size: 0,
+            direct: [0; DIRECT_BLOCKS],
+            indirect: 0,
+            mtime: self.now,
+            double_indirect: 0,
+        };
+        if let Err(e) = self.write_inode(ino, &new) {
+            let _ = self.clear_inode(ino);
+            return Err(e);
+        }
+        if let Err(e) = self.write_file(ino, target.as_bytes()) {
+            let _ = self.clear_inode(ino);
+            let _ = self.free_inode_data(&new);
+            return Err(e);
+        }
+        if let Err(e) = self.dir_add(parent, name, ino, FT_SYMLINK) {
+            // write_file committed the target blocks; free the live inode's
+            // map before clearing the inode so a full directory cannot leak.
+            let live = self.read_inode(ino).unwrap_or(new);
+            let _ = self.clear_inode(ino);
+            let _ = self.free_inode_data(&live);
+            return Err(e);
+        }
+        Ok(ino)
+    }
+
+    /// Add a hard link to a non-directory inode.  The inode link count is the
+    /// existing on-disk `links` field, so old images remain readable and the
+    /// format version does not change.
+    pub fn link(&mut self, parent: u32, name: &str, child: u32) -> Result<(), FsError> {
+        let name = validate_name(name)?;
+        let pino = self.read_inode(parent)?;
+        if !pino.is_dir() {
+            return Err(FsError::NotDirectory);
+        }
+        if self.dir_find(parent, name)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let inode = self.read_inode(child)?;
+        if inode.is_dir() {
+            return Err(FsError::IsDirectory);
+        }
+        let ty = if inode.is_symlink() { FT_SYMLINK } else { FT_REG };
+        self.dir_add(parent, name, child, ty)?;
+        let mut inode = inode;
+        inode.links = inode.links.max(1).saturating_add(1);
+        inode.mtime = self.now;
+        if let Err(e) = self.write_inode(child, &inode) {
+            let _ = self.dir_remove(parent, name);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Read up to `out.len()` bytes at `offset`.  Holes read as zeros.
@@ -1873,7 +1966,7 @@ impl<D: BlockDevice> Fs<D> {
         if data.len() as u64 > MAX_FILE_SIZE as u64 {
             return Err(FsError::TooLarge);
         }
-        let old_was_file = old.is_file();
+        let old_was_file = !old.is_dir();
         let mut new = Inode {
             mode: old.mode,
             uid: old.uid,
@@ -1969,6 +2062,20 @@ impl<D: BlockDevice> Fs<D> {
         let removed = self.dir_remove(parent, name)?;
         if removed != child {
             return Err(FsError::Corrupt);
+        }
+        // A non-directory inode may have multiple names.  Decrement the
+        // existing on-disk link count and only release the inode and its
+        // blocks when the last name is gone.  `max(1)` keeps old images whose
+        // link word was never maintained usable.
+        if !inode.is_dir() {
+            let links = inode.links.max(1).saturating_sub(1);
+            if links > 0 {
+                let mut live = inode;
+                live.links = links;
+                live.mtime = self.now;
+                self.write_inode(child, &live)?;
+                return Ok(());
+            }
         }
         // Clear the inode first, then release its blocks.  A failure while
         // freeing leaks blocks but cannot leave a live inode pointing at
@@ -2117,7 +2224,14 @@ impl<D: BlockDevice> Fs<D> {
         if src_inode.is_dir() && self.reaches(dst_parent, src)? {
             return Err(FsError::InvalidName);
         }
-        self.dir_add(dst_parent, dname, src, src_inode.is_dir())?;
+        let ty = if src_inode.is_dir() {
+            FT_DIR
+        } else if src_inode.is_symlink() {
+            FT_SYMLINK
+        } else {
+            FT_REG
+        };
+        self.dir_add(dst_parent, dname, src, ty)?;
         if src_inode.is_dir() {
             self.dir_set_dotdot(src, dst_parent)?;
         }

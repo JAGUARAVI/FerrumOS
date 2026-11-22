@@ -75,6 +75,8 @@ const ENODEV: i32 = -19;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
 const ENAMETOOLONG: i32 = -36;
+const ELOOP: i32 = -40;
+const EEXIST: i32 = -17;
 const ERANGE: i32 = -34;
 const EMFILE: i32 = -24;
 const ENOTTY: i32 = -25;
@@ -2605,9 +2607,9 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     Ok(buf)
 }
 
-fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: u32) {
+fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: u32, nlink: u32) {
     st[8..16].copy_from_slice(&ino.to_le_bytes());
-    st[16..24].copy_from_slice(&1u64.to_le_bytes());
+    st[16..24].copy_from_slice(&(nlink.max(1) as u64).to_le_bytes());
     st[24..28].copy_from_slice(&mode.to_le_bytes());
     st[28..32].copy_from_slice(&uid.to_le_bytes());
     st[32..36].copy_from_slice(&gid.to_le_bytes());
@@ -2621,6 +2623,7 @@ const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
 const O_NONBLOCK: u64 = 0x800;
 const O_DIRECTORY: u64 = 0x10000;
+const O_NOFOLLOW: u64 = 0x20000;
 const O_CLOEXEC: u64 = 0x80000;
 
 unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> i64 {
@@ -2668,15 +2671,35 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         }
         return ENOENT as i64;
     }
-    let idx = match unsafe { crate::vfs::lookup_result(path) } {
-        Ok(i) => i,
-        Err(crate::mount::Error::NotFound) if flags & O_CREAT != 0 => {
-            match unsafe { crate::vfs::create_file_mode_result(path, mode as u16) } {
-                Ok(i) => i,
-                Err(e) => return crate::mount::errno(e),
+    let idx = if flags & O_NOFOLLOW != 0 {
+        match unsafe { crate::vfs::lookup_nofollow_result(path) } {
+            Ok(i) => {
+                if crate::vfs::is_symlink(i) {
+                    return ELOOP as i64;
+                }
+                i
             }
+            Err(crate::mount::Error::NotFound) if flags & O_CREAT != 0 => {
+                match unsafe { crate::vfs::create_file_mode_result(path, mode as u16) } {
+                    Ok(i) => i,
+                    Err(e) => return crate::mount::errno(e),
+                }
+            }
+            Err(e) => return crate::mount::errno(e),
         }
-        Err(e) => return crate::mount::errno(e),
+    } else {
+        match unsafe { crate::vfs::lookup_result(path) } {
+            Ok(i) => i,
+            Err(crate::mount::Error::NotFound) if flags & O_CREAT != 0 => {
+                // O_CREAT must not replace a dangling symlink with a regular
+                // file: create_file_mode_result follows it and reports ENOENT.
+                match unsafe { crate::vfs::create_file_mode_result(path, mode as u16) } {
+                    Ok(i) => i,
+                    Err(e) => return crate::mount::errno(e),
+                }
+            }
+            Err(e) => return crate::mount::errno(e),
+        }
     };
     // Synthetic devtmpfs nodes are character devices, never regular files.
     // They are rejected by the native ABI; the Linux ABI opens them through
@@ -3364,34 +3387,34 @@ unsafe fn open_proc_file(pml4: u64, path: &str, flags: u64) -> Option<i64> {
 }
 
 fn sys_readlink(r: &LinuxRegs) -> i64 {
-    readlink_common(r, r.rdi)
+    readlink_common(r, AT_FDCWD, r.rdi, r.rsi, r.rdx)
 }
 
 fn sys_readlinkat(r: &LinuxRegs) -> i64 {
-    readlink_common(r, r.rsi)
+    readlink_common(r, r.rdi as i32, r.rsi, r.rdx, r.r10)
 }
 
-fn readlink_common(r: &LinuxRegs, path_ptr: u64) -> i64 {
+fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size: u64) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-    let n = match unsafe { read_cstr(pml4, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
+    let n = match unsafe { read_at_path(pml4, dirfd, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else { return EINVAL as i64; };
     if path == "/proc/self/exe" {
         unsafe {
             let len = LINUX_EXE_PATH_LEN;
             if len == 0 { return ENOENT as i64; }
-            let copy = len.min(r.rdx as usize);
+            let copy = len.min(size as usize);
             if copy == 0 { return EINVAL as i64; }
             let data = core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, copy);
-            if write_user(pml4, r.rsi, data).is_err() { return EFAULT as i64; }
+            if write_user(pml4, buf_ptr, data).is_err() { return EFAULT as i64; }
             return copy as i64;
         }
     }
     if path == "/proc/self/cwd" || path == "/proc/self/root" {
         let target = b"/";
-        let copy = target.len().min(r.rdx as usize);
+        let copy = target.len().min(size as usize);
         if copy == 0 { return EINVAL as i64; }
-        if unsafe { write_user(pml4, r.rsi, &target[..copy]) }.is_err() { return EFAULT as i64; }
+        if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() { return EFAULT as i64; }
         return copy as i64;
     }
     if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
@@ -3403,26 +3426,37 @@ fn readlink_common(r: &LinuxRegs, path_ptr: u64) -> i64 {
             if kind == crate::pipe::FD_FILE {
                 let mut pb = [0u8; 256];
                 let n = unsafe { crate::vfs::path_string(node, &mut pb) };
-                let copy = n.min(r.rdx as usize);
+                let copy = n.min(size as usize);
                 if copy == 0 { return EINVAL as i64; }
-                if unsafe { write_user(pml4, r.rsi, &pb[..copy]) }.is_err() { return EFAULT as i64; }
+                if unsafe { write_user(pml4, buf_ptr, &pb[..copy]) }.is_err() { return EFAULT as i64; }
                 return copy as i64;
             }
             let target = b"anon_inode:[memfd]";
-            let copy = target.len().min(r.rdx as usize);
+            let copy = target.len().min(size as usize);
             if copy == 0 { return EINVAL as i64; }
-            if unsafe { write_user(pml4, r.rsi, &target[..copy]) }.is_err() { return EFAULT as i64; }
+            if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() { return EFAULT as i64; }
             return copy as i64;
         }
         return ENOENT as i64;
     }
-    // FerrumFS1 has no symlink inode type.  Regular files, directories and
-    // missing paths are not links: Linux returns EINVAL for the first two and
-    // ENOENT for the last.  Never expose file contents through readlink.
-    if unsafe { crate::vfs::lookup(path) }.is_some() {
-        return EINVAL as i64;
+    // Follow the path without expanding the final component, then read the
+    // link target.  Regular files and directories are EINVAL, missing paths
+    // ENOENT; file contents are never exposed through readlink.
+    let idx = match unsafe { crate::vfs::lookup_nofollow_result(path) } {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let mut target = [0u8; crate::vfs::PATH_MAX];
+    let len = match crate::vfs::readlink_result(idx, &mut target) {
+        Ok(n) => n,
+        Err(crate::mount::Error::Invalid) => return EINVAL as i64,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let copy = len.min(size as usize);
+    if copy > 0 && unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() {
+        return EFAULT as i64;
     }
-    ENOENT as i64
+    copy as i64
 }
 
 fn sys_fadvise(_r: &LinuxRegs) -> i64 { 0 }
@@ -3471,7 +3505,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     if path == "/proc/self/exe" {
         let mut st = [0u8; 144];
         let len = unsafe { LINUX_EXE_PATH_LEN };
-        fill_stat(&mut st, 0o120777, len as u64, 1, 0, 0);
+        fill_stat(&mut st, 0o120777, len as u64, 1, 0, 0, 1);
         if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
             return EFAULT as i64;
         }
@@ -3479,7 +3513,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     }
     if path == "/proc/self/cwd" || path == "/proc/self/root" {
         let mut st = [0u8; 144];
-        fill_stat(&mut st, 0o120777, 1, 2, 0, 0);
+        fill_stat(&mut st, 0o120777, 1, 2, 0, 0, 1);
         if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
             return EFAULT as i64;
         }
@@ -3487,7 +3521,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     }
     if path.starts_with("/proc/") {
         let mut st = [0u8; 144];
-        fill_stat(&mut st, 0o100644, 4096, 3, 0, 0);
+        fill_stat(&mut st, 0o100644, 4096, 3, 0, 0, 1);
         if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
             return EFAULT as i64;
         }
@@ -3499,7 +3533,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
             // /dev/ptmx and an allocated /dev/pts/N have no persistent VFS node.
             if let Some((mode, rdev, ino)) = crate::devfs::stat_path(path) {
                 let mut st = [0u8; 144];
-                fill_stat(&mut st, mode as u32, 0, ino, 0, 0);
+                fill_stat(&mut st, mode as u32, 0, ino, 0, 0, 1);
                 set_rdev(&mut st, rdev);
                 if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
                     return EFAULT as i64;
@@ -3512,7 +3546,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     };
     if let Some((mode, rdev, ino)) = crate::devfs::stat_node(idx) {
         let mut st = [0u8; 144];
-        fill_stat(&mut st, mode as u32, 0, ino, 0, 0);
+        fill_stat(&mut st, mode as u32, 0, ino, 0, 0, 1);
         if rdev != 0 {
             set_rdev(&mut st, rdev);
         }
@@ -3532,6 +3566,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
         info.id,
         info.uid,
         info.gid,
+        info.nlink,
     );
     if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
         return EFAULT as i64;
@@ -3584,27 +3619,28 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                         info.id,
                         info.uid,
                         info.gid,
+                        info.nlink,
                     );
                 }
                 crate::pipe::FD_MEMFD => {
-                    fill_stat(&mut st, 0o100755, crate::memfd::size(id), id as u64, 0, 0);
+                    fill_stat(&mut st, 0o100755, crate::memfd::size(id), id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_UNIX => {
-                    fill_stat(&mut st, 0o140777, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o140777, 0, id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_PIPE_READ | crate::pipe::FD_PIPE_WRITE => {
-                    fill_stat(&mut st, 0o010600, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o010600, 0, id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_INOTIFY => {
-                    fill_stat(&mut st, 0o010600, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o010600, 0, id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_PTY_MASTER => {
-                    fill_stat(&mut st, 0o020620, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o020620, 0, id as u64, 0, 0, 1);
                     // Legacy /dev/ptmx major/minor: glibc grantpt() checks it.
                     set_rdev(&mut st, 0x0502);
                 }
                 crate::pipe::FD_PTY_SLAVE => {
-                    fill_stat(&mut st, 0o020620, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o020620, 0, id as u64, 0, 0, 1);
                     set_rdev(&mut st, 0x8800 + id as u32);
                 }
                 crate::pipe::FD_DEV => {
@@ -3612,13 +3648,13 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                         fdtable::open_put(open);
                         return ENODEV as i64;
                     };
-                    fill_stat(&mut st, d.mode, 0, 0x2000 + id as u64, 0, 0);
+                    fill_stat(&mut st, d.mode, 0, 0x2000 + id as u64, 0, 0, 1);
                     set_rdev(&mut st, crate::devfs::encode_rdev(d.major, d.minor));
                 }
                 FD_EVENTFD | FD_TIMERFD | FD_EPOLL => {
-                    fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0);
+                    fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
                 }
-                _ => fill_stat(&mut st, 0o020666, 0, 0, 0, 0),
+                _ => fill_stat(&mut st, 0o020666, 0, 0, 0, 0, 1),
             }
             fdtable::open_put(open);
         }
@@ -3630,7 +3666,7 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
     if fd < 0 || fd > 2 {
         return EBADF as i64;
     }
-    fill_stat(&mut st, 0o020666, 0, 0, 0, 0);
+    fill_stat(&mut st, 0o020666, 0, 0, 0, 0, 1);
     if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
         return EFAULT as i64;
     }
@@ -3708,7 +3744,12 @@ fn sys_fchmodat(r: &LinuxRegs) -> i64 {
     if unsafe { path_is_pty(path) } {
         return 0;
     }
-    match unsafe { crate::vfs::chmod_path(path, r.rdx as u16) } {
+    let ret = if r.r10 & AT_SYMLINK_NOFOLLOW != 0 {
+        unsafe { crate::vfs::chmod_path_nofollow(path, r.rdx as u16) }
+    } else {
+        unsafe { crate::vfs::chmod_path(path, r.rdx as u16) }
+    };
+    match ret {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
@@ -3779,7 +3820,12 @@ fn sys_fchownat(r: &LinuxRegs) -> i64 {
     if unsafe { path_is_pty(path) } {
         return 0;
     }
-    match unsafe { crate::vfs::chown_path(path, opt_id(r.rdx), opt_id(r.r10)) } {
+    let ret = if r.r8 & AT_SYMLINK_NOFOLLOW != 0 {
+        unsafe { crate::vfs::chown_path_nofollow(path, opt_id(r.rdx), opt_id(r.r10)) }
+    } else {
+        unsafe { crate::vfs::chown_path(path, opt_id(r.rdx), opt_id(r.r10)) }
+    };
+    match ret {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
@@ -3957,12 +4003,19 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
         return EINVAL as i64;
     };
-    let idx = match unsafe { crate::vfs::lookup_result(path) } {
+    if r.r10 & !AT_SYMLINK_NOFOLLOW != 0 {
+        return EINVAL as i64;
+    }
+    let idx = match if r.r10 & AT_SYMLINK_NOFOLLOW != 0 {
+        unsafe { crate::vfs::lookup_nofollow_result(path) }
+    } else {
+        unsafe { crate::vfs::lookup_result(path) }
+    } {
         Ok(i) => i,
         Err(crate::mount::Error::NotFound) => {
             if let Some((mode, rdev, ino)) = crate::devfs::stat_path(path) {
                 let mut st = [0u8; 144];
-                fill_stat(&mut st, mode as u32, 0, ino, 0, 0);
+                fill_stat(&mut st, mode as u32, 0, ino, 0, 0, 1);
                 set_rdev(&mut st, rdev);
                 if unsafe { write_user(pml4, r.rdx, &st) }.is_err() {
                     return EFAULT as i64;
@@ -3975,7 +4028,7 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
     };
     if let Some((mode, rdev, ino)) = crate::devfs::stat_node(idx) {
         let mut st = [0u8; 144];
-        fill_stat(&mut st, mode as u32, 0, ino, 0, 0);
+        fill_stat(&mut st, mode as u32, 0, ino, 0, 0, 1);
         if rdev != 0 {
             set_rdev(&mut st, rdev);
         }
@@ -3995,6 +4048,7 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
         info.id,
         info.uid,
         info.gid,
+        info.nlink,
     );
     if unsafe { write_user(pml4, r.rdx, &st) }.is_err() {
         return EFAULT as i64;
@@ -6591,7 +6645,7 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         for e in ep.entries.iter() {
             if e.used && e.fd == target {
                 fdtable::open_put(open);
-                return -17; // EEXIST
+                return EEXIST as i64;
             }
         }
         for e in ep.entries.iter_mut() {
@@ -6715,6 +6769,8 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
 
 const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_SYMLINK_FOLLOW: u64 = 0x400;
 
 unsafe fn read_at_path(
     pml4: u64,
@@ -6836,12 +6892,118 @@ fn sys_rmdir(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    match unsafe { crate::vfs::lookup_result(path) } {
+    match unsafe { crate::vfs::lookup_nofollow_result(path) } {
         Ok(idx) if !crate::vfs::is_dir(idx) => ENOTDIR as i64,
         Ok(_) => match unsafe { crate::vfs::unlink_result(path) } {
             Ok(()) => 0,
             Err(e) => crate::mount::errno(e),
         },
+        Err(e) => crate::mount::errno(e),
+    }
+}
+fn sys_symlink(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut tgt = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let tn = match unsafe { read_cstr(pml4, r.rdi, &mut tgt) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let target = match core::str::from_utf8(unsafe { path_str(&tgt, tn) }) {
+        Ok(t) => t,
+        Err(_) => return EINVAL as i64,
+    };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let linkpath = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::symlink_result(target, linkpath) } {
+        Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_symlinkat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut tgt = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let tn = match unsafe { read_cstr(pml4, r.rdi, &mut tgt) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let target = match core::str::from_utf8(unsafe { path_str(&tgt, tn) }) {
+        Ok(t) => t,
+        Err(_) => return EINVAL as i64,
+    };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rsi as i32, r.rdx, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let linkpath = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::symlink_result(target, linkpath) } {
+        Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_link(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let on = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut old_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let nn = match unsafe { read_at_path(pml4, AT_FDCWD, r.rsi, &mut new_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old = match str_of(&old_raw, on) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new = match str_of(&new_raw, nn) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::hard_link_result(old, new, false) } {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_linkat(r: &LinuxRegs) -> i64 {
+    if r.r8 & !AT_SYMLINK_FOLLOW != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let nn = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut new_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old = match str_of(&old_raw, on) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new = match str_of(&new_raw, nn) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::hard_link_result(old, new, r.r8 & AT_SYMLINK_FOLLOW != 0) } {
+        Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
 }
@@ -6884,7 +7046,7 @@ fn sys_unlink(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    match unsafe { crate::vfs::lookup_result(path) } {
+    match unsafe { crate::vfs::lookup_nofollow_result(path) } {
         Ok(i) if crate::vfs::is_dir(i) => return EISDIR as i64,
         Ok(_) => {}
         Err(e) => return crate::mount::errno(e),
@@ -6913,13 +7075,13 @@ fn sys_unlinkat(r: &LinuxRegs) -> i64 {
     };
     if path.starts_with("/dev/shm/") { return 0; }
     if flags & AT_REMOVEDIR != 0 {
-        match unsafe { crate::vfs::lookup_result(path) } {
+        match unsafe { crate::vfs::lookup_nofollow_result(path) } {
             Ok(i) if crate::vfs::is_dir(i) => {}
             Ok(_) => return ENOTDIR as i64,
             Err(e) => return crate::mount::errno(e),
         }
     } else {
-        match unsafe { crate::vfs::lookup_result(path) } {
+        match unsafe { crate::vfs::lookup_nofollow_result(path) } {
             Ok(i) if crate::vfs::is_dir(i) => return EISDIR as i64,
             Ok(_) => {}
             Err(e) => return crate::mount::errno(e),
@@ -7088,7 +7250,14 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let idx = match unsafe { crate::vfs::lookup_result(path) } {
+    if r.rdx & !AT_SYMLINK_NOFOLLOW != 0 {
+        return EINVAL as i64;
+    }
+    let idx = match if r.rdx & AT_SYMLINK_NOFOLLOW != 0 {
+        unsafe { crate::vfs::lookup_nofollow_result(path) }
+    } else {
+        unsafe { crate::vfs::lookup_result(path) }
+    } {
         Ok(i) => i,
         Err(e) => return crate::mount::errno(e),
     };
@@ -7099,7 +7268,7 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
     // STATX_BASIC_STATS: TYPE|MODE|NLINK|UID|GID|ATIME|MTIME|CTIME|INO|SIZE|BLOCKS
     stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
     stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
-    stx[16..20].copy_from_slice(&1u32.to_le_bytes());
+    stx[16..20].copy_from_slice(&info.nlink.max(1).to_le_bytes());
     stx[20..24].copy_from_slice(&info.uid.to_le_bytes());
     stx[24..28].copy_from_slice(&info.gid.to_le_bytes());
     stx[28..30].copy_from_slice(&info.mode.to_le_bytes());
@@ -7187,11 +7356,17 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
         }
         let mut entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, u64, u8)> =
             alloc::vec::Vec::new();
-        let self_id = if node.mount_id != 0 { node.file_id } else { node_idx as u64 + 1 };
+        let self_id = if node.mount_id != 0 {
+            node.file_id
+        } else {
+            crate::vfs::stat_info(node_idx).map(|s| s.id).unwrap_or(node_idx as u64 + 1)
+        };
         let parent_id = if node.parent != u16::MAX {
             match crate::vfs::node(node.parent) {
                 Some(p) if p.mount_id != 0 => p.file_id,
-                Some(_) => node.parent as u64 + 1,
+                Some(_) => crate::vfs::stat_info(node.parent)
+                    .map(|s| s.id)
+                    .unwrap_or(node.parent as u64 + 1),
                 None => self_id,
             }
         } else {
@@ -7208,7 +7383,13 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
                     entries.push((
                         name.to_vec(),
                         e.id,
-                        if e.is_dir { 4 } else { 8 },
+                        if e.is_dir {
+                            4
+                        } else if e.mode & 0o170000 == 0o120000 {
+                            10
+                        } else {
+                            8
+                        },
                     ));
                 }
             }) {
@@ -7222,10 +7403,18 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
                     4
                 } else if crate::vfs::node_is_dev(cur) {
                     2 // DT_CHR
+                } else if crate::vfs::is_symlink(cur) {
+                    10 // DT_LNK
                 } else {
                     8
                 };
-                entries.push((name.to_vec(), cur as u64 + 1, dtype));
+                entries.push((
+                    name.to_vec(),
+                    crate::vfs::stat_info(cur)
+                        .map(|s| s.id)
+                        .unwrap_or(cur as u64 + 1),
+                    dtype,
+                ));
                 cur = crate::vfs::next_sibling(cur);
             }
         }
@@ -9652,13 +9841,19 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         82 => sys_rename(regs),
         83 => sys_mkdir(regs),
         84 => sys_rmdir(regs),
+        86 => sys_link(regs),
         87 => sys_unlink(regs),
+        88 => sys_symlink(regs),
+        89 => sys_readlink(regs),
         253 => sys_inotify_init(regs),
         254 => sys_inotify_add_watch(regs),
         255 => sys_inotify_rm_watch(regs),
         294 => sys_inotify_init1(regs),
         263 => sys_unlinkat(regs),
         264 => sys_renameat(regs),
+        265 => sys_linkat(regs),
+        266 => sys_symlinkat(regs),
+        267 => sys_readlinkat(regs),
         269 => sys_faccessat(regs),
         316 => sys_renameat2(regs),
         439 => sys_faccessat(regs),
@@ -9669,7 +9864,6 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         12 => sys_brk(regs),
         39 => sched::current_tgid() as i64, // getpid
         63 => sys_uname(regs),
-        89 => sys_readlink(regs),
         221 => sys_fadvise(regs),
         247 => sys_waitid(regs),
         285 => sys_fallocate(regs),
@@ -9703,10 +9897,6 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         257 => sys_openat(regs),
         260 => sys_fchownat(regs),
         262 => sys_fstatat(regs),
-        82 => sys_rename(regs),
-        83 => sys_mkdir(regs),
-        84 => sys_rmdir(regs),
-        267 => sys_readlinkat(regs),
         268 => sys_fchmodat(regs),
         288 => sys_accept4(regs),
         293 => sys_pipe2(regs),

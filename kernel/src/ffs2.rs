@@ -176,6 +176,7 @@ pub struct Stat {
     pub blocks: u64,
     pub mtime_ns: i64,
     pub is_dir: bool,
+    pub nlink: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -499,6 +500,50 @@ impl Fs2 {
         })
     }
 
+    /// Create a symlink.  Short targets use the inline area; longer targets
+    /// are written as extents in the same COW transaction.  The format caps a
+    /// target at the VFS PATH_MAX (512 bytes).
+    pub fn symlink_entry(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        target: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> Result<u64, Error> {
+        if target.len() >= crate::vfs::PATH_MAX {
+            return Err(Error::NameTooLong);
+        }
+        self.with_writer(|w, dev| {
+            let ino = w.symlink_meta(parent, name, target, mode, uid, gid)?;
+            if target.len() > ffs2_core::inode::MAX_INLINE {
+                w.write(dev, ino, 0, target)?;
+            }
+            Ok(ino)
+        })
+    }
+
+    /// Add a hard link to an existing non-directory inode.
+    pub fn link_entry(
+        &mut self,
+        src_parent: u64,
+        src_name: &[u8],
+        dst_parent: u64,
+        dst_name: &[u8],
+    ) -> Result<(), Error> {
+        self.with_writer(|w, _dev| {
+            let ent = w.lookup_name(src_parent, src_name)?.ok_or(WError::NotFound)?;
+            w.link_meta(dst_parent, dst_name, ent.ino)
+        })
+    }
+
+    /// Add a hard link by inode id (`linkat` with AT_SYMLINK_FOLLOW resolves
+    /// the source to an already-open inode before this call).
+    pub fn link_inode(&mut self, dst_parent: u64, dst_name: &[u8], ino: u64) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.link_meta(dst_parent, dst_name, ino))
+    }
+
     /// Change permission bits and ownership.  The writer rebuilds the inode
     /// record (which carries the A28 mode/uid/gid codec) in the next COW
     /// transaction, so snapshots retain the previous metadata.
@@ -816,7 +861,7 @@ impl Fs2 {
 
     pub fn stat(&mut self, ino: u64) -> Result<Stat, Error> {
         let inode = self.get_inode(ino)?;
-        if !inode.is_dir() && !inode.is_file() {
+        if !inode.is_dir() && !inode.is_file() && !inode.is_symlink() {
             return Err(Error::Unsupported);
         }
         Ok(Stat {
@@ -828,6 +873,7 @@ impl Fs2 {
             blocks: inode.blocks,
             mtime_ns: inode.mtime_ns,
             is_dir: inode.is_dir(),
+            nlink: inode.nlink,
         })
     }
 
@@ -849,7 +895,7 @@ impl Fs2 {
             return Err(Error::Corrupt);
         }
         let target = self.get_inode(ent.ino)?;
-        if !target.is_dir() && !target.is_file() {
+        if !target.is_dir() && !target.is_file() && !target.is_symlink() {
             return Err(Error::Unsupported);
         }
         if let Some(kind) = directory::file_type_from_inode(&target) {
@@ -912,7 +958,7 @@ impl Fs2 {
         if inode.is_dir() {
             return Err(Error::IsDirectory);
         }
-        if !inode.is_file() {
+        if !inode.is_file() && !inode.is_symlink() {
             return Err(Error::Unsupported);
         }
         if offset >= inode.size || out.is_empty() {

@@ -168,7 +168,10 @@ magic/block counts),
 `fsync`/`fdatasync`/`sync`/`syncfs` (COW filesystems flush synchronously),
 `select`/`pselect6` (three fd_sets, pipe/PTY readiness, EBADF),
 `getdents64`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`,
-`rename`/`renameat`/`renameat2`, `faccessat`
+`rename`/`renameat`/`renameat2`, `symlink`/`symlinkat`,
+`readlink`/`readlinkat`, `link`/`linkat`, `newfstatat`
+(`AT_SYMLINK_NOFOLLOW`), `statx` (`AT_SYMLINK_NOFOLLOW` and `stx_nlink`),
+`faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name/dumpable/no-new-privs queries),
 `getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,

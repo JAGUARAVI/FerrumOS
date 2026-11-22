@@ -64,6 +64,8 @@ pub enum Error {
     Access,
     /// Privileged operation denied (EPERM).
     Perm,
+    /// Too many symbolic links in path resolution (ELOOP).
+    Loop,
 }
 
 /// Linux-style negative errno values shared with the native syscall ABI.
@@ -89,6 +91,7 @@ pub fn errno(e: Error) -> i64 {
         Error::CrossDevice => -18,
         Error::Access => -13,
         Error::Perm => -1,
+        Error::Loop => -40,
     }
 }
 
@@ -145,6 +148,15 @@ pub struct StatInfo {
     pub uid: u32,
     pub gid: u32,
     pub blocks: u32,
+    /// Hard-link count (`st_nlink`); 0 from a driver means "one".
+    pub nlink: u32,
+}
+
+impl StatInfo {
+    #[inline]
+    pub fn is_symlink(&self) -> bool {
+        self.mode & 0o170000 == 0o120000
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -163,6 +175,17 @@ pub struct EntryInfo {
 impl EntryInfo {
     pub fn name_bytes(&self) -> &[u8] {
         &self.name[..self.name_len as usize]
+    }
+}
+
+/// Type-only mode for directory listings.  File types are shared by the
+/// FerrumFS1 and FFS2 directory codecs (1 = regular, 2 = directory,
+/// 3 = symlink); permissions are refreshed by `lookup`/`stat`.
+fn entry_type_mode(file_type: u8) -> u16 {
+    match file_type {
+        2 => 0o040755,
+        3 => 0o120777,
+        _ => 0o100644,
     }
 }
 
@@ -949,6 +972,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     uid: st.uid,
                     gid: st.gid,
                     blocks: st.blocks,
+                    nlink: st.links.max(1) as u32,
                 })
             }
             FsImpl::Fat(fs) => {
@@ -962,6 +986,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     uid: 0,
                     gid: 0,
                     blocks: 0,
+                    nlink: 1,
                 })
             }
             FsImpl::Ffs2(fs) => {
@@ -975,6 +1000,7 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     uid: st.uid,
                     gid: st.gid,
                     blocks: st.blocks.min(u32::MAX as u64) as u32,
+                    nlink: st.nlink.max(1),
                 })
             }
             FsImpl::None => Err(Error::NotMounted),
@@ -1045,6 +1071,36 @@ pub fn read_at(mount: u8, id: u64, offset: u32, out: &mut [u8]) -> Result<usize,
             FsImpl::Ferrum(fs) => fs.read_at(id as u32, offset, out).map_err(Error::from),
             FsImpl::Fat(fs) => fs.read_at(from_fat_id(id), offset, out).map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.read_at(id, offset as u64, out),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Read a symlink target from a mounted filesystem.  The inode must already
+/// have been identified as a symlink (FAT32 has none and returns EOPNOTSUPP).
+pub fn read_link(mount: u8, id: u64, out: &mut [u8]) -> Result<usize, Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => {
+                let st = fs.stat(id as u32).map_err(Error::from)?;
+                if st.mode & ferrumfs::S_IFMT != ferrumfs::S_IFLNK {
+                    return Err(Error::Invalid);
+                }
+                fs.read_at(id as u32, 0, out).map_err(Error::from)
+            }
+            FsImpl::Ffs2(fs) => {
+                let st = fs.stat(id)?;
+                if st.mode & 0o170000 != 0o120000 {
+                    return Err(Error::Invalid);
+                }
+                fs.read_at(id, 0, out)
+            }
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1239,6 +1295,73 @@ pub fn create_entry(
     }
 }
 
+/// Create a symbolic link on a mounted filesystem.  FAT32 has no symlink
+/// representation and returns `EOPNOTSUPP`; the caller's parent directory
+/// permissions and existence checks have already run in the VFS.
+pub fn create_symlink(
+    mount: u8,
+    parent: u64,
+    name: &[u8],
+    target: &[u8],
+    mode: u16,
+    uid: u32,
+    gid: u32,
+) -> Result<u64, Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => {
+                let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
+                let target = core::str::from_utf8(target).map_err(|_| Error::InvalidName)?;
+                let ino = fs.create_symlink(parent as u32, name, target).map_err(Error::from)?;
+                fs.set_meta(ino, mode, uid, gid).map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+                Ok(ino as u64)
+            }
+            FsImpl::Ffs2(fs) => fs.symlink_entry(parent, name, target, mode as u32, uid, gid),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Create a hard link to an existing non-directory inode.
+pub fn hard_link(
+    mount: u8,
+    src_id: u64,
+    dst_parent: u64,
+    dst_name: &[u8],
+) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => {
+                let d = core::str::from_utf8(dst_name).map_err(|_| Error::InvalidName)?;
+                fs.link(dst_parent as u32, d, src_id as u32).map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+                Ok(())
+            }
+            FsImpl::Ffs2(fs) => fs.link_inode(dst_parent, dst_name, src_id),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
 /// Change mode/ownership through the mounted filesystem.  `mode` is the full
 /// permission-bit field (07777); `uid`/`gid` are the resolved new owners.
 pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(), Error> {
@@ -1353,9 +1476,8 @@ where
                         is_dir: e.file_type == ferrumfs::FT_DIR,
                         size: 0,
                         mtime: 0,
-                        // Directory listing is not a metadata source; `lookup`
-                        // or `stat` refreshes the cached node.
-                        mode: 0,
+                        // A listing carries the entry type but no metadata.
+                        mode: entry_type_mode(e.file_type),
                         uid: 0,
                         gid: 0,
                     };
@@ -1388,7 +1510,7 @@ where
                         is_dir: file_type == crate::ffs2::DT_DIR,
                         size: 0,
                         mtime: 0,
-                        mode: 0,
+                        mode: entry_type_mode(file_type),
                         uid: 0,
                         gid: 0,
                     };

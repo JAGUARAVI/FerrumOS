@@ -27,6 +27,9 @@ pub struct Node {
     pub used: bool,
     pub is_dir: bool,
     pub writable: bool,
+    /// Symbolic link (target bytes are `data[..size]` for memfs, or the
+    /// filesystem's symlink payload for mounted nodes).
+    pub is_symlink: bool,
     pub parent: u16,
     pub first_child: u16,
     pub next_sibling: u16,
@@ -35,11 +38,18 @@ pub struct Node {
     pub data: *mut u8,
     pub size: u32,
     pub cap: u32,
-    /// Permission bits (07777), owner uid and gid.  Type comes from `is_dir`.
+    /// Permission bits (07777), owner uid and gid.  Type comes from
+    /// `is_dir`/`is_symlink`.
     pub mode: u16,
     pub _pad_mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// Memfs hard-link count (0/1 = one name).  Mounted filesystems report
+    /// their own count through `stat_info`.
+    pub nlink: u16,
+    /// Next VFS node used by another name for the same memfs inode; NO_NODE
+    /// for a single-link memfs node and for mounted nodes.
+    pub link_next: u16,
     /// 0 = in-memory/initrd node, otherwise a mount-table index (1-based).
     pub mount_id: u8,
     pub _pad: u8,
@@ -66,6 +76,7 @@ impl Node {
             used: false,
             is_dir: false,
             writable: false,
+            is_symlink: false,
             parent: NO_NODE,
             first_child: NO_NODE,
             next_sibling: NO_NODE,
@@ -78,6 +89,8 @@ impl Node {
             _pad_mode: 0,
             uid: 0,
             gid: 0,
+            nlink: 0,
+            link_next: NO_NODE,
             mount_id: 0,
             _pad: 0,
             _pad2: 0,
@@ -263,7 +276,14 @@ const S_ISVTX: u16 = 0o1000;
 
 /// Full `st_mode` value for a Node (type plus permission bits).
 pub fn node_stat_mode(n: &Node) -> u16 {
-    (if n.is_dir { 0o040000 } else { 0o100000 }) | (n.mode & 0o7777)
+    let ty = if n.is_dir {
+        0o040000
+    } else if n.is_symlink {
+        0o120000
+    } else {
+        0o100000
+    };
+    ty | (n.mode & 0o7777)
 }
 
 fn class_bits(n: &Node, c: &crate::cred::Cred) -> u16 {
@@ -345,9 +365,7 @@ fn sticky_allows(dir: u16, victim: u16, c: &crate::cred::Cred) -> bool {
 
 /// `access(2)` style check using fsuid/fsgid.  `F_OK` is an empty mask.
 pub fn check_path_access(path: &str, want: u8) -> Result<(), Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let idx = lookup_norm(&buf[..n])?;
+    let idx = lookup_result(path)?;
     if want == 0 {
         return Ok(());
     }
@@ -389,6 +407,7 @@ pub unsafe fn chmod_node(idx: u16, mode: u16) -> Result<(), Error> {
     let n = node(idx).ok_or(Error::NotFound)?;
     if n.mount_id == 0 {
         nodes_at![idx as usize].mode = new_mode;
+        mem_group_propagate(idx);
         return Ok(());
     }
     if crate::mount::is_read_only(n.mount_id) {
@@ -400,9 +419,17 @@ pub unsafe fn chmod_node(idx: u16, mode: u16) -> Result<(), Error> {
 }
 
 pub unsafe fn chmod_path(path: &str, mode: u16) -> Result<(), Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let idx = lookup_norm(&buf[..n])?;
+    let idx = lookup_result(path)?;
+    chmod_node(idx, mode)
+}
+
+/// `fchmodat(..., AT_SYMLINK_NOFOLLOW)`: Linux returns EOPNOTSUPP because a
+/// symlink's mode is not changeable.
+pub unsafe fn chmod_path_nofollow(path: &str, mode: u16) -> Result<(), Error> {
+    let idx = lookup_nofollow_result(path)?;
+    if is_symlink(idx) {
+        return Err(Error::Unsupported);
+    }
     chmod_node(idx, mode)
 }
 
@@ -434,6 +461,7 @@ pub unsafe fn chown_node(idx: u16, uid: Option<u32>, gid: Option<u32>) -> Result
         nodes_at![idx as usize].uid = new_uid;
         nodes_at![idx as usize].gid = new_gid;
         nodes_at![idx as usize].mode = new_mode;
+        mem_group_propagate(idx);
         return Ok(());
     }
     if crate::mount::is_read_only(n.mount_id) {
@@ -449,9 +477,18 @@ pub unsafe fn chown_path(
     uid: Option<u32>,
     gid: Option<u32>,
 ) -> Result<(), Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let idx = lookup_norm(&buf[..n])?;
+    let idx = lookup_result(path)?;
+    chown_node(idx, uid, gid)
+}
+
+/// `lchown` / `fchownat(..., AT_SYMLINK_NOFOLLOW)`: change the link's own
+/// ownership without touching its target.
+pub unsafe fn chown_path_nofollow(
+    path: &str,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<(), Error> {
+    let idx = lookup_nofollow_result(path)?;
     chown_node(idx, uid, gid)
 }
 
@@ -519,10 +556,14 @@ pub unsafe fn create_node_meta(
     {
         let n = &mut nodes_at![idx as usize];
         n.is_dir = is_dir;
+        n.is_symlink = false;
         n.writable = !is_dir;
         n.mode = mode & 0o7777;
         n.uid = uid;
         n.gid = gid;
+        n.nlink = 1;
+        // Stable identity for `st_ino`; memfs hard links copy this word.
+        n.file_id = idx as u64 + 1;
         n.name[..name.len()].copy_from_slice(name);
     }
     link_child(parent, idx);
@@ -601,25 +642,32 @@ unsafe fn create_fs_node(
         return None;
     }
     if let Some(idx) = cache_find(mount_id, file_id) {
-        let n = &mut nodes_at![idx as usize];
-        n.is_dir = is_dir;
-        n.size = size;
-        n.writable = writable;
-        // A directory listing does not carry metadata; only overwrite a
-        // cached value when this caller has a real mode.
-        if mode != 0 {
-            n.mode = mode & 0o7777;
-            n.uid = uid;
-            n.gid = gid;
+        // One VFS node represents one directory entry.  Hard links are
+        // distinct names for the same on-disk inode, so only reuse a cached
+        // node when this exact parent/name pair still points at it.
+        let same_name = nodes_at![idx as usize].parent == parent
+            && name_of(&nodes_at![idx as usize]) == name
+            && !nodes_at![idx as usize].deleted;
+        if same_name {
+            let n = &mut nodes_at![idx as usize];
+            n.is_dir = is_dir;
+            n.is_symlink = mode & 0o170000 == 0o120000;
+            n.size = size;
+            n.writable = writable;
+            // A directory listing does not carry metadata; only overwrite a
+            // cached value when this caller has a real mode.
+            if mode != 0 {
+                n.mode = mode & 0o7777;
+                n.uid = uid;
+                n.gid = gid;
+            }
+            return Some(idx);
         }
-        if n.parent != parent && n.parent == NO_NODE {
-            link_child(parent, idx);
-        }
-        return Some(idx);
     }
     let idx = alloc_node()?;
     let n = &mut nodes_at![idx as usize];
     n.is_dir = is_dir;
+    n.is_symlink = mode & 0o170000 == 0o120000;
     n.writable = writable;
     n.mount_id = mount_id;
     n.file_id = file_id;
@@ -627,6 +675,7 @@ unsafe fn create_fs_node(
     n.mode = mode & 0o7777;
     n.uid = uid;
     n.gid = gid;
+    n.nlink = 1;
     let nlen = name.len().min(NAME_MAX - 1);
     n.name[..nlen].copy_from_slice(&name[..nlen]);
     link_child(parent, idx);
@@ -680,13 +729,103 @@ unsafe fn detach_node(idx: u16) {
             cur = nodes_at![cur as usize].next_sibling;
         }
     }
-    if nodes_at![idx as usize].mount_id == 0
-        && nodes_at![idx as usize].writable
-        && !nodes_at![idx as usize].data.is_null()
-    {
-        heap::kfree(nodes_at![idx as usize].data);
+    if nodes_at![idx as usize].mount_id == 0 {
+        let grouped = nodes_at![idx as usize].link_next != NO_NODE;
+        if grouped {
+            mem_group_remove(idx);
+        } else if !nodes_at![idx as usize].is_dir
+            && nodes_at![idx as usize].writable
+            && !nodes_at![idx as usize].data.is_null()
+        {
+            heap::kfree(nodes_at![idx as usize].data);
+        }
     }
     nodes_at![idx as usize] = Node::new();
+}
+
+// ---------------------------------------------------------------------------
+// Memfs hard-link groups
+//
+// A memfs inode with N names has N VFS nodes.  `link_next` forms a circular
+// list and `nlink` is N.  Data, size, capacity and metadata are replicated so
+// every name continues to work through the existing node fields; mutations
+// propagate through `mem_group_propagate`.
+// ---------------------------------------------------------------------------
+
+unsafe fn mem_group_remove(idx: u16) {
+    let next = nodes_at![idx as usize].link_next;
+    if next == NO_NODE || next == idx {
+        nodes_at![idx as usize].link_next = NO_NODE;
+        return;
+    }
+    // Relink the ring without `idx` and decrement every survivor.
+    let mut cur = next;
+    let mut prev = NO_NODE;
+    let mut guard = 0u32;
+    loop {
+        if cur == idx || cur == NO_NODE || guard > MAX_NODES as u32 {
+            break;
+        }
+        prev = cur;
+        cur = nodes_at![cur as usize].link_next;
+        guard += 1;
+    }
+    if prev == NO_NODE || cur != idx {
+        // Corrupt ring: fall back to a single node rather than loop forever.
+        nodes_at![idx as usize].link_next = NO_NODE;
+        return;
+    }
+    nodes_at![prev as usize].link_next = next;
+    let survivors = nodes_at![idx as usize].nlink.max(2) - 1;
+    let mut cur = next;
+    for _ in 0..survivors {
+        if cur == idx || cur == NO_NODE {
+            break;
+        }
+        let n = nodes_at![cur as usize].nlink.saturating_sub(1);
+        nodes_at![cur as usize].nlink = n.max(1);
+        let following = nodes_at![cur as usize].link_next;
+        if n <= 1 {
+            nodes_at![cur as usize].link_next = NO_NODE;
+        }
+        cur = following;
+    }
+    nodes_at![idx as usize].link_next = NO_NODE;
+}
+
+/// Copy the mutable payload/metadata of `src` to every other name in its
+/// memfs link group.  The old shared buffer must already be accounted for by
+/// the caller: this only propagates pointers, never frees.
+unsafe fn mem_group_propagate(src: u16) {
+    let next = nodes_at![src as usize].link_next;
+    if next == NO_NODE || next == src {
+        return;
+    }
+    let data = nodes_at![src as usize].data;
+    let size = nodes_at![src as usize].size;
+    let cap = nodes_at![src as usize].cap;
+    let writable = nodes_at![src as usize].writable;
+    let mode = nodes_at![src as usize].mode;
+    let uid = nodes_at![src as usize].uid;
+    let gid = nodes_at![src as usize].gid;
+    let nlink = nodes_at![src as usize].nlink;
+    let is_symlink = nodes_at![src as usize].is_symlink;
+    let mut cur = next;
+    let mut guard = 0u32;
+    while cur != src && cur != NO_NODE && guard <= MAX_NODES as u32 {
+        let n = &mut nodes_at![cur as usize];
+        n.data = data;
+        n.size = size;
+        n.cap = cap;
+        n.writable = writable;
+        n.mode = mode;
+        n.uid = uid;
+        n.gid = gid;
+        n.nlink = nlink;
+        n.is_symlink = is_symlink;
+        cur = n.link_next;
+        guard += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -809,10 +948,195 @@ fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
     lookup_norm_cred(norm, &crate::cred::current())
 }
 
+// ---------------------------------------------------------------------------
+// Symlink-aware path resolution
+//
+// The original lookup normalized `.`/`..` textually before touching the
+// filesystem.  That is wrong once symlinks exist (`link/..` depends on the
+// link target), so public path operations walk one component at a time.
+// A symlink expands to its target plus the unconsumed suffix, relative
+// targets start at the link's parent directory, and 40 expansions is ELOOP.
+// ---------------------------------------------------------------------------
+
+const MAX_SYMLINK_DEPTH: u32 = 40;
+const WORK_PATH: usize = PATH_MAX * 2;
+
+fn parent_of_node(idx: u16) -> u16 {
+    if idx == 0 {
+        return 0;
+    }
+    match node(idx) {
+        Some(n) if n.parent != NO_NODE => n.parent,
+        _ => 0,
+    }
+}
+
+pub fn is_symlink(idx: u16) -> bool {
+    node(idx).map(|n| n.is_symlink).unwrap_or(false)
+}
+
+fn readlink_node(idx: u16, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if !n.is_symlink {
+        return Err(Error::Invalid);
+    }
+    if n.mount_id == 0 {
+        let len = n.size as usize;
+        if len > out.len() {
+            return Err(Error::NameTooLong);
+        }
+        if len > 0 {
+            unsafe {
+                ptr::copy_nonoverlapping(n.data, out.as_mut_ptr(), len);
+            }
+        }
+        return Ok(len);
+    }
+    crate::mount::read_link(n.mount_id, n.file_id, out)
+}
+
+/// Walk `path` (absolute) and either return the final node (`want_parent ==
+/// false`) or the directory that contains the final component plus its name
+/// (`want_parent == true`).  The final component is followed only when
+/// `follow_final` says so; intermediate symlinks are always followed.
+unsafe fn resolve_walk(
+    path: &str,
+    follow_final: bool,
+    want_parent: bool,
+    name_out: &mut [u8; NAME_MAX],
+) -> Result<(u16, usize), Error> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::NotFound);
+    }
+    if bytes[0] != b'/' {
+        return Err(Error::Invalid);
+    }
+    if bytes.len() >= WORK_PATH {
+        return Err(Error::NameTooLong);
+    }
+    let mut buf = [0u8; WORK_PATH];
+    let mut next = [0u8; WORK_PATH];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    let mut len = bytes.len();
+    let mut pos = 0usize;
+    let mut cur = 0u16;
+    let mut depth = 0u32;
+    let cred = crate::cred::current();
+    loop {
+        while pos < len && buf[pos] == b'/' {
+            pos += 1;
+        }
+        if pos >= len {
+            if want_parent {
+                return Err(Error::Invalid);
+            }
+            return Ok((cur, 0));
+        }
+        let start = pos;
+        while pos < len && buf[pos] != b'/' {
+            pos += 1;
+        }
+        let comp_start = start;
+        let comp_end = pos;
+        let mut q = pos;
+        while q < len && buf[q] == b'/' {
+            q += 1;
+        }
+        let final_comp = q >= len;
+        let comp = &buf[comp_start..comp_end];
+        if comp == b"." {
+            if final_comp && want_parent {
+                return Err(Error::Invalid);
+            }
+            continue;
+        }
+        if comp == b".." {
+            if final_comp && want_parent {
+                return Err(Error::Invalid);
+            }
+            cur = parent_of_node(cur);
+            continue;
+        }
+        if comp.len() > 255 {
+            return Err(Error::NameTooLong);
+        }
+        check_search(cur, &cred)?;
+        if want_parent && final_comp {
+            if comp.len() > NAME_MAX {
+                return Err(Error::NameTooLong);
+            }
+            name_out[..comp.len()].copy_from_slice(comp);
+            return Ok((cur, comp.len()));
+        }
+        let idx = match step_component(cur, comp) {
+            Ok(i) => i,
+            Err(Error::NotFound) => {
+                return Err(Error::NotFound);
+            }
+            Err(e) => return Err(e),
+        };
+        if is_symlink(idx) && (follow_final || !final_comp) {
+            depth += 1;
+            if depth > MAX_SYMLINK_DEPTH {
+                return Err(Error::Loop);
+            }
+            let mut target = [0u8; PATH_MAX];
+            let tlen = readlink_node(idx, &mut target)?;
+            if tlen == 0 {
+                return Err(Error::NotFound);
+            }
+            let rem_start = pos;
+            let rem_len = len - rem_start;
+            if tlen + rem_len + 1 > WORK_PATH {
+                return Err(Error::NameTooLong);
+            }
+            next[..tlen].copy_from_slice(&target[..tlen]);
+            let mut total = tlen;
+            if rem_len > 0 {
+                next[total] = b'/';
+                total += 1;
+                next[total..total + rem_len].copy_from_slice(&buf[rem_start..len]);
+                total += rem_len;
+            }
+            cur = if target[0] == b'/' { 0 } else { parent_of_node(idx) };
+            buf[..total].copy_from_slice(&next[..total]);
+            len = total;
+            pos = 0;
+            continue;
+        }
+        if final_comp {
+            return Ok((idx, 0));
+        }
+        cur = idx;
+    }
+}
+
+/// Resolve a path, following the final symlink (open/stat/execve/chdir).
 pub fn lookup_result(path: &str) -> Result<u16, Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    lookup_norm(&buf[..n])
+    let mut name = [0u8; NAME_MAX];
+    unsafe { resolve_walk(path, true, false, &mut name).map(|(idx, _)| idx) }
+}
+
+/// Resolve a path but return the final symlink itself when present
+/// (`lstat`, `readlink`, `unlink`, `rename` source).
+pub fn lookup_nofollow_result(path: &str) -> Result<u16, Error> {
+    let mut name = [0u8; NAME_MAX];
+    unsafe { resolve_walk(path, false, false, &mut name).map(|(idx, _)| idx) }
+}
+
+/// Resolve the parent directory of `path`, following symlinks in every
+/// intermediate component but never the final name.  The final component is
+/// copied into `name`.
+pub unsafe fn resolve_parent(
+    path: &str,
+    name: &mut [u8; NAME_MAX],
+) -> Result<(u16, usize), Error> {
+    let (parent, n) = resolve_walk(path, true, true, name)?;
+    if n == 0 {
+        return Err(Error::Invalid);
+    }
+    Ok((parent, n))
 }
 
 pub unsafe fn lookup(path: &str) -> Option<u16> {
@@ -951,25 +1275,74 @@ pub unsafe fn mkdir_result(path: &str) -> Result<u16, Error> {
 }
 
 /// `mkdir(2)` with the caller's requested mode.  Intermediate components of a
-/// multi-level path use the usual 0777 & ~umask default.
+/// multi-level path use the usual 0777 & ~umask default.  Creation walks the
+/// parent path recursively, so a symlink in an intermediate component is
+/// followed exactly as it would be for open.
 pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u16, Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let total = buf[1..n]
-        .split(|&b| b == b'/')
-        .filter(|c| !c.is_empty())
-        .count();
-    let mut cur = 0u16;
-    let mut index = 0usize;
-    for comp in buf[1..n].split(|&b| b == b'/') {
-        if comp.is_empty() {
-            continue;
-        }
-        let mode = if index + 1 == total { requested } else { 0o777 };
-        cur = mkdir_step_mode(cur, comp, mode)?;
-        index += 1;
+    let p = path.trim_end_matches('/');
+    if p.is_empty() || p == "/" {
+        return Ok(0);
     }
-    Ok(cur)
+    if let Ok(idx) = lookup_result(p) {
+        if is_dir(idx) {
+            return Ok(idx);
+        }
+        return Err(Error::NotDirectory);
+    }
+    let mut name = [0u8; NAME_MAX];
+    let (parent, name_len) = match resolve_parent(p, &mut name) {
+        Ok(v) => v,
+        Err(Error::NotFound) => {
+            // Parent path does not exist yet: create it first (mkdir -p is
+            // the documented shell/VFS behaviour) and resolve again.
+            let pos = p.rfind('/').ok_or(Error::Invalid)?;
+            let parent_path = if pos == 0 { "/" } else { &p[..pos] };
+            mkdir_result_mode(parent_path, 0o777)?;
+            resolve_parent(p, &mut name)?
+        }
+        Err(e) => return Err(e),
+    };
+    mkdir_one(parent, &name[..name_len], requested)
+}
+
+unsafe fn mkdir_one(parent: u16, name: &[u8], requested: u16) -> Result<u16, Error> {
+    if let Ok(idx) = step_component(parent, name) {
+        if is_dir(idx) {
+            return Ok(idx);
+        }
+        if is_symlink(idx) {
+            return Err(Error::Exists);
+        }
+        return Err(Error::NotDirectory);
+    }
+    let cred = crate::cred::current();
+    check_dir_mutate(parent, &cred)?;
+    let (mode, uid, gid) = new_child_meta_mode(parent, true, requested);
+    let m = nodes_at![parent as usize].mount_id;
+    if m != 0 {
+        let id = mount::create_entry(
+            m,
+            nodes_at![parent as usize].file_id,
+            name,
+            true,
+            mode,
+            uid,
+            gid,
+        )?;
+        let ro = mount::is_read_only(m);
+        create_fs_node(parent, m, id, name, true, 0, !ro, mode, uid, gid)
+            .ok_or(Error::NoSpace)
+    } else {
+        let created = create_node_meta(parent, name, true, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
+        crate::inotify::notify(
+            parent,
+            crate::inotify::IN_CREATE | crate::inotify::IN_ISDIR,
+            0,
+            name,
+        );
+        Ok(created)
+    }
 }
 
 pub unsafe fn create_file_p(path: &str) -> Result<u16, &'static str> {
@@ -982,19 +1355,28 @@ pub unsafe fn create_file_result(path: &str) -> Result<u16, Error> {
 
 /// `open(O_CREAT)` with the caller's requested mode, filtered by umask.
 pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16, Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    match lookup_norm(&buf[..n]) {
+    match lookup_nofollow_result(path) {
         Ok(idx) => {
             if is_dir(idx) {
                 return Err(Error::IsDirectory);
+            }
+            if is_symlink(idx) {
+                // Follow a live link to its target.  A dangling link is not
+                // replaced by O_CREAT here; open reports ENOENT.
+                let target = lookup_result(path)?;
+                if is_dir(target) {
+                    return Err(Error::IsDirectory);
+                }
+                return Ok(target);
             }
             return Ok(idx);
         }
         Err(Error::NotFound) => {}
         Err(e) => return Err(e),
     }
-    let (parent, name) = lookup_parent_norm(&buf[..n])?;
+    let mut name = [0u8; NAME_MAX];
+    let (parent, name_len) = resolve_parent(path, &mut name)?;
+    let name = &name[..name_len];
     let cred = crate::cred::current();
     check_dir_mutate(parent, &cred)?;
     let (mode, uid, gid) = new_child_meta_mode(parent, false, requested);
@@ -1003,25 +1385,201 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16,
     }
     let m = nodes_at![parent as usize].mount_id;
     if m != 0 {
-        let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false, mode, uid, gid)?;
+        let id = mount::create_entry(m, nodes_at![parent as usize].file_id, &name, false, mode, uid, gid)?;
         let ro = mount::is_read_only(m);
-        let node = create_fs_node(parent, m, id, name, false, 0, !ro, mode, uid, gid)
+        let node = create_fs_node(parent, m, id, &name, false, 0, !ro, mode, uid, gid)
             .ok_or(Error::NoSpace)?;
-        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
         Ok(node)
     } else {
-        let node = create_node_meta(parent, name, false, mode, uid, gid)
+        let node = create_node_meta(parent, &name, false, mode, uid, gid)
             .ok_or(Error::NoSpace)?;
-        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
         Ok(node)
     }
 }
 
-pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
-    write_node_result(idx, data).map_err(|_| "write failed")
+/// Create a symbolic link at `linkpath`.  `target` is stored verbatim and is
+/// resolved later; it may be relative or absolute and may dangle.
+pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error> {
+    let tb = target.as_bytes();
+    if tb.len() >= PATH_MAX {
+        return Err(Error::NameTooLong);
+    }
+    if tb.contains(&0) {
+        return Err(Error::InvalidName);
+    }
+    match lookup_nofollow_result(linkpath) {
+        Ok(_) => return Err(Error::Exists),
+        Err(Error::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    let mut name = [0u8; NAME_MAX];
+    let (parent, name_len) = resolve_parent(linkpath, &mut name)?;
+    let name = &name[..name_len];
+    let cred = crate::cred::current();
+    check_dir_mutate(parent, &cred)?;
+    // Linux symlink mode is 0777 and is not filtered by umask.  The owner and
+    // group still follow the caller and the parent setgid rule.
+    let (_, uid, gid) = new_child_meta_mode(parent, false, 0o777);
+    let mode = 0o777;
+    let m = nodes_at![parent as usize].mount_id;
+    let idx = if m != 0 {
+        let id = mount::create_symlink(
+            m,
+            nodes_at![parent as usize].file_id,
+            &name,
+            tb,
+            mode,
+            uid,
+            gid,
+        )?;
+        let ro = mount::is_read_only(m);
+        create_fs_node(parent, m, id, &name, false, tb.len() as u32, !ro, 0o120777, uid, gid)
+            .ok_or(Error::NoSpace)?
+    } else {
+        let idx = create_node_meta(parent, &name, false, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
+        let n = &mut nodes_at![idx as usize];
+        n.is_symlink = true;
+        n.writable = true;
+        n.mode = mode;
+        n.size = tb.len() as u32;
+        if !tb.is_empty() {
+            let buf = heap::kmalloc(tb.len());
+            if buf.is_null() {
+                detach_node(idx);
+                return Err(Error::NoSpace);
+            }
+            ptr::copy_nonoverlapping(tb.as_ptr(), buf, tb.len());
+            nodes_at![idx as usize].data = buf;
+            nodes_at![idx as usize].cap = tb.len() as u32;
+        }
+        idx
+    };
+    crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
+    Ok(idx)
 }
 
-unsafe fn notify_modify(idx: u16) {
+/// `link(2)`/`linkat(2)`.  `follow` mirrors AT_SYMLINK_FOLLOW: without it a
+/// link to a symlink takes the symlink inode itself, not its target.
+pub unsafe fn hard_link_result(
+    oldpath: &str,
+    newpath: &str,
+    follow: bool,
+) -> Result<(), Error> {
+    let src = if follow {
+        lookup_result(oldpath)?
+    } else {
+        lookup_nofollow_result(oldpath)?
+    };
+    if src == 0 {
+        return Err(Error::Busy);
+    }
+    if is_dir(src) {
+        return Err(Error::Perm);
+    }
+    match lookup_nofollow_result(newpath) {
+        Ok(_) => return Err(Error::Exists),
+        Err(Error::NotFound) => {}
+        Err(e) => return Err(e),
+    }
+    let mut name = [0u8; NAME_MAX];
+    let (parent, name_len) = resolve_parent(newpath, &mut name)?;
+    let name = &name[..name_len];
+    let cred = crate::cred::current();
+    check_dir_mutate(parent, &cred)?;
+    let sm = nodes_at![src as usize].mount_id;
+    let dm = nodes_at![parent as usize].mount_id;
+    if sm != dm {
+        return Err(Error::CrossDevice);
+    }
+    if sm != 0 {
+        mount::hard_link(sm, nodes_at![src as usize].file_id, nodes_at![parent as usize].file_id, &name)?;
+        let st = stat_info(src).ok_or(Error::NotFound)?;
+        let ro = mount::is_read_only(sm);
+        create_fs_node(
+            parent,
+            sm,
+            st.id,
+            &name,
+            false,
+            st.size.min(u32::MAX as u64) as u32,
+            !ro,
+            st.mode,
+            st.uid,
+            st.gid,
+        )
+        .ok_or(Error::NoSpace)?;
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
+        return Ok(());
+    }
+    if nodes_at![src as usize].deleted || !nodes_at![src as usize].used {
+        return Err(Error::NotFound);
+    }
+    let is_symlink = nodes_at![src as usize].is_symlink;
+    let mode = nodes_at![src as usize].mode;
+    let uid = nodes_at![src as usize].uid;
+    let gid = nodes_at![src as usize].gid;
+    let data = nodes_at![src as usize].data;
+    let size = nodes_at![src as usize].size;
+    let cap = nodes_at![src as usize].cap;
+    let writable = nodes_at![src as usize].writable;
+    let src_id = nodes_at![src as usize].file_id.max(src as u64 + 1);
+    let idx = create_node_meta(parent, &name, false, mode, uid, gid)
+        .ok_or(Error::NoSpace)?;
+    {
+        let n = &mut nodes_at![idx as usize];
+        n.is_symlink = is_symlink;
+        n.data = data;
+        n.size = size;
+        n.cap = cap;
+        n.writable = writable;
+        n.file_id = src_id;
+    }
+    let old_nlink = nodes_at![src as usize].nlink.max(1);
+    let new_nlink = old_nlink.saturating_add(1);
+    if nodes_at![src as usize].link_next == NO_NODE {
+        nodes_at![src as usize].link_next = idx;
+        nodes_at![idx as usize].link_next = src;
+        nodes_at![src as usize].nlink = new_nlink;
+        nodes_at![idx as usize].nlink = new_nlink;
+    } else {
+        // Insert after the source in the existing ring.
+        let next = nodes_at![src as usize].link_next;
+        nodes_at![idx as usize].link_next = next;
+        nodes_at![src as usize].link_next = idx;
+        let mut cur = src;
+        let mut guard = 0u32;
+        loop {
+            nodes_at![cur as usize].nlink = new_nlink;
+            cur = nodes_at![cur as usize].link_next;
+            guard += 1;
+            if cur == src || cur == NO_NODE || guard > MAX_NODES as u32 {
+                break;
+            }
+        }
+    }
+    crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
+    Ok(())
+}
+
+/// Read a symlink target.  `readlink(2)` returns the bytes without NUL and
+/// truncates to the caller's buffer rather than failing.
+pub fn readlink_result(idx: u16, out: &mut [u8]) -> Result<usize, Error> {
+    if !is_symlink(idx) {
+        return Err(Error::Invalid);
+    }
+    let mut target = [0u8; PATH_MAX];
+    let n = readlink_node(idx, &mut target)?;
+    let take = n.min(out.len());
+    out[..take].copy_from_slice(&target[..take]);
+    Ok(take)
+}
+
+pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
+    write_node_result(idx, data).map_err(|_| "write failed")
+}unsafe fn notify_modify(idx: u16) {
     crate::inotify::notify(idx, crate::inotify::IN_MODIFY, 0, b"");
     let parent = nodes_at![idx as usize].parent;
     if parent != NO_NODE && (parent as usize) < MAX_NODES {
@@ -1077,6 +1635,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
         ptr::copy_nonoverlapping(data.as_ptr(), nodes_at![idx as usize].data, data.len());
     }
     nodes_at![idx as usize].size = data.len() as u32;
+    mem_group_propagate(idx);
     notify_modify(idx);
     Ok(())
 }
@@ -1138,13 +1697,13 @@ pub unsafe fn unlink(path: &str) -> Result<(), &'static str> {
 }
 
 pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let idx = lookup_norm(&buf[..n])?;
+    let mut name = [0u8; NAME_MAX];
+    let (parent, name_len) = resolve_parent(path, &mut name)?;
+    let name = &name[..name_len];
+    let idx = step_component(parent, name)?;
     if idx == 0 {
         return Err(Error::Busy);
     }
-    let (parent, _name) = lookup_parent_norm(&buf[..n])?;
     let cred = crate::cred::current();
     check_dir_mutate(parent, &cred)?;
     if !sticky_allows(parent, idx, &cred) {
@@ -1162,12 +1721,12 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
         if pm != m {
             return Err(Error::Invalid);
         }
-        mount::remove_entry(m, nodes_at![parent as usize].file_id, _name)?;
+        mount::remove_entry(m, nodes_at![parent as usize].file_id, &name)?;
         let mut mask = crate::inotify::IN_DELETE;
         if nodes_at![idx as usize].is_dir {
             mask |= crate::inotify::IN_ISDIR;
         }
-        crate::inotify::notify(parent, mask, 0, _name);
+        crate::inotify::notify(parent, mask, 0, &name);
         crate::inotify::delete_node(idx);
         detach_node(idx);
         return Ok(());
@@ -1175,18 +1734,11 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if nodes_at![idx as usize].is_dir && nodes_at![idx as usize].first_child != NO_NODE {
         return Err(Error::NotEmpty);
     }
-    let parent = nodes_at![idx as usize].parent;
-    if parent == NO_NODE {
-        return Err(Error::Invalid);
-    }
-    let mut name = [0u8; NAME_MAX];
-    let name_len = name_of(&nodes_at![idx as usize]).len();
-    name[..name_len].copy_from_slice(&name_of(&nodes_at![idx as usize])[..name_len]);
     let mut mask = crate::inotify::IN_DELETE;
     if nodes_at![idx as usize].is_dir {
         mask |= crate::inotify::IN_ISDIR;
     }
-    crate::inotify::notify(parent, mask, 0, &name[..name_len]);
+    crate::inotify::notify(parent, mask, 0, &name);
     crate::inotify::delete_node(idx);
     detach_node(idx);
     Ok(())
@@ -1196,19 +1748,19 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
 /// destination are replaced; directories are not replaced.  The VFS node
 /// cache is updated so an open node remains valid across the rename.
 pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
-    let mut ob = [0u8; PATH_MAX];
-    let mut nb = [0u8; PATH_MAX];
-    let on = normalize_into(old, &mut ob)?;
-    let nn = normalize_into(new, &mut nb)?;
-    let idx = lookup_norm(&ob[..on])?;
+    let mut sname = [0u8; NAME_MAX];
+    let mut dname = [0u8; NAME_MAX];
+    let (sp, sname_len) = resolve_parent(old, &mut sname)?;
+    let (dp, dname_len) = resolve_parent(new, &mut dname)?;
+    let sname = &sname[..sname_len];
+    let dname = &dname[..dname_len];
+    let idx = step_component(sp, sname)?;
     if idx == 0 {
         return Err(Error::Busy);
     }
     if nodes_at![idx as usize].dev != 0 {
         return Err(Error::ReadOnly);
     }
-    let (sp, sname) = lookup_parent_norm(&ob[..on])?;
-    let (dp, dname) = lookup_parent_norm(&nb[..nn])?;
     if dname.len() >= NAME_MAX {
         return Err(Error::NameTooLong);
     }
@@ -1226,7 +1778,7 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     if !sticky_allows(sp, idx, &cred) {
         return Err(Error::Perm);
     }
-    if let Ok(dst) = lookup_norm(&nb[..nn]) {
+    if let Ok(dst) = step_component(dp, dname) {
         if dst != idx && !sticky_allows(dp, dst, &cred) {
             return Err(Error::Perm);
         }
@@ -1255,7 +1807,7 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     // POSIX rename replaces a non-directory destination.  The FAT/FerrumFS
     // entry is created first; if that fails the destination has already been
     // removed, which is the non-atomic edge of this implementation.
-    if let Ok(dst) = lookup_norm(&nb[..nn]) {
+    if let Ok(dst) = step_component(dp, dname) {
         if dst != idx {
             if is_dir(dst) {
                 return Err(Error::Exists);
@@ -1550,9 +2102,7 @@ pub fn statfs_node(idx: u16) -> Option<mount::StatFs> {
 /// statfs by path.  The lookup resolves symlinks/dot segments exactly like
 /// `open`, then reports the filesystem owning the resulting node.
 pub fn statfs_path(path: &str) -> Result<mount::StatFs, Error> {
-    let mut buf = [0u8; PATH_MAX];
-    let n = normalize_into(path, &mut buf)?;
-    let idx = lookup_norm(&buf[..n])?;
+    let idx = lookup_result(path)?;
     statfs_node(idx).ok_or(Error::NotMounted)
 }
 
@@ -1649,6 +2199,7 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
             uid: 0,
             gid: 0,
             blocks: 0,
+            nlink: 1,
         });
     }
     if n.mount_id != 0 {
@@ -1664,12 +2215,13 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
                 uid: n.uid,
                 gid: n.gid,
                 blocks: (n.size as u64).div_ceil(512) as u32,
+                nlink: n.nlink.max(1) as u32,
             });
         }
         return mount::stat(n.mount_id, n.file_id).ok();
     }
     Some(mount::StatInfo {
-        id: idx as u64,
+        id: if n.file_id != 0 { n.file_id } else { idx as u64 },
         is_dir: n.is_dir,
         size: n.size as u64,
         mtime: 0,
@@ -1677,6 +2229,7 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
         uid: n.uid,
         gid: n.gid,
         blocks: 0,
+        nlink: n.nlink.max(1) as u32,
     })
 }
 
@@ -1782,8 +2335,21 @@ pub unsafe fn reset_tmp() {
     while cur != NO_NODE {
         let next = nodes_at![cur as usize].next_sibling;
         if nodes_at![cur as usize].mount_id == 0 {
-            if nodes_at![cur as usize].writable && !nodes_at![cur as usize].data.is_null() {
-                heap::kfree(nodes_at![cur as usize].data);
+            let data = nodes_at![cur as usize].data;
+            if nodes_at![cur as usize].writable && !data.is_null() {
+                let mut shared = false;
+                for j in 0..MAX_NODES {
+                    if j as u16 != cur
+                        && nodes_at![j].used
+                        && nodes_at![j].data == data
+                    {
+                        shared = true;
+                        break;
+                    }
+                }
+                if !shared {
+                    heap::kfree(data);
+                }
             }
             nodes_at![cur as usize] = Node::new();
         }

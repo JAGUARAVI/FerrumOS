@@ -357,6 +357,13 @@ def main() -> int:
             cmd("cat /mnt/fat/SUBDIR/INNER.TXT", ["inner ok"])
             cmd("write /mnt/fat/NEW.TXT fat-new-file", ["write:"])
             cmd("cat /mnt/fat/NEW.TXT", ["fat-new-file"])
+            # FAT32 has no symlink/hard-link representation: both must be
+            # rejected without writing an unrecognised directory entry.
+            cmd("ln -s /mnt/fat/HELLO.TXT /mnt/fat/LINK.TXT", ["Unsupported"])
+            cmd("ln /mnt/fat/HELLO.TXT /mnt/fat/HARD.TXT", ["Unsupported"])
+            out = cmd("ls /mnt/fat", [])
+            if "LINK.TXT" in out or "HARD.TXT" in out:
+                raise RuntimeError("FAT32 link negative created an entry")
             cmd("write /mnt/fat/ThisIsAVeryLongFileName.txt lfn-created", ["write:"])
             cmd("cat /mnt/fat/ThisIsAVeryLongFileName.txt", ["lfn-created"])
             cmd("mkdir /mnt/fat/NEWDIR", ["mkdir:"])
