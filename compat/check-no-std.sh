@@ -1,7 +1,7 @@
 #!/bin/sh
 # Compile kernel/src/linux_abi/ for the real kernel target as a no_std library.
-# This is a compile-only check; it does not link a kernel or touch FerrumOS's
-# Cargo.toml (the module is intentionally not wired in yet).
+# This is a compile-only check for the host-side ABI models; the live Linux
+# dispatch is kernel/src/linux.rs and only linux_abi::elf is used by the loader.
 set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)

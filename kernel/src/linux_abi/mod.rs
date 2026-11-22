@@ -1,9 +1,9 @@
 //! Linux x86_64 ABI compatibility layer for FerrumOS.
 //!
-//! **Status: foundation, not integrated.**  `kernel/src/main.rs` does not
-//! declare this module yet, so the kernel build is unaffected.  The lead can
-//! add `mod linux_abi;` and wire a `LinuxSyscall` implementation into the
-//! dispatch path when the address-space and `syscall`-entry work lands.
+//! **Status: host-side ABI models plus the live ELF validator.**  The live
+//! Linux `syscall` dispatch is in `kernel/src/linux.rs`; only
+//! [`elf`] validation is called by the loader.  The other modules document and
+//! test wire formats and are not a second dispatch path.
 //!
 //! The module is `no_std`, allocation-free and has no architecture
 //! instructions.  It is compiled directly by `compat/hosttest.rs` as an

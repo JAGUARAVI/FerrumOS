@@ -5,9 +5,10 @@ console. `tools/test_qemu.py` is the runner; `make test` will call it once the
 kernel image exists.
 
 ```
-make test                                   # BIOS, defaults
-make test MODE=uefi                         # UEFI (OVMF)
-python3 tools/test_qemu.py --image build/ferrum.img --mode uefi \
+make test                                   # BIOS + UEFI, defaults
+make test-bios                              # BIOS only
+make test-uefi                              # UEFI only (OVMF)
+python3 tools/test_qemu.py --image build/ferrum-bios.img --mode uefi \
         --screenshot build/screenshot.ppm --log build/test.log
 ```
 

@@ -1,9 +1,10 @@
 //! Address-space layout and the low-memory plan for Linux tasks.
 //!
-//! The FerrumOS kernel is linked at physical `0x100000`.  Its current image
-//! ends at about `0x42b000` (`__bss_end`), and a stack follows.  A normal
-//! Linux `ET_EXEC` fixture linked at `0x400000` therefore overlaps the
-//! kernel's BSS and cannot be loaded into the kernel's own page tables.
+//! **Model note:** the live kernel is now linked at physical `0x1000000`
+//! (16 MiB) with a 64 MiB image+stack bound, so Linux low images at
+//! `0x400000..0x1000000` no longer overlap kernel memory.  The constants below
+//! are retained for the host-side layout tests; the live task PML4 is built by
+//! `linux::build_low_pml4` and maps 1..64 GiB supervisor.
 //!
 //! This module defines the concrete no-virtualization, no-relocation plan
 //! used by the design:
