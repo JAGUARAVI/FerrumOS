@@ -440,9 +440,8 @@ class Session:
         if a.kvm:
             cmd.append("-enable-kvm")
         if a.net:
-            # 127.0.0.1:8000 is occupied in this shared development VM, so
-            # the fixture listens on 127.0.0.2:8000.  slirp's guestfwd keeps
-            # the guest-visible URL exactly http://10.0.2.2:8000/.
+            # The fixture listens on 127.0.0.2 and the selected port; slirp's
+            # guestfwd maps that same guest-visible port to the host server.
             nc = shutil.which("nc") or "/usr/bin/nc"
             cmd += [
                 "-nic",
@@ -653,6 +652,25 @@ def run(args) -> int:
     shots = []
     failures = []
     server = None
+    if args.net:
+        # 127.0.0.1:8000 is often occupied on shared hosts; bind the fixture
+        # to 127.0.0.2 and fall forward through nearby ports.  Set the chosen
+        # port before constructing Session because it builds the QEMU
+        # guestfwd rule.
+        if args.http_port:
+            ports = [args.http_port] + [p for p in range(8000, 8020) if p != args.http_port]
+        else:
+            ports = list(range(8000, 8020))
+        for port in ports:
+            try:
+                server = start_http_server(port)
+                args.http_port = port
+                break
+            except OSError:
+                continue
+        if server is None:
+            print("browser-test: no free HTTP port on 127.0.0.2:8000..8019")
+            return 1
     sess = Session(args)
 
     def note(msg):
@@ -686,8 +704,7 @@ def run(args) -> int:
     try:
         if args.net:
             note(f"http fixture on 127.0.0.2:{args.http_port} (site {SITE})")
-            note("  (127.0.0.1:8000 is occupied; slirp guestfwd keeps guest URL http://10.0.2.2:8000/)")
-            server = start_http_server(args.http_port)
+            note(f"  slirp guestfwd keeps guest URL http://10.0.2.2:{args.http_port}/")
         note(f"booting {args.image} (BIOS, TCG, net={args.net})")
         sess.start()
         note(f"  serial: {sess.serial_path}")
@@ -813,7 +830,8 @@ def run(args) -> int:
         if args.net:
             sess.serial.type_text(b"\x0c", delay=0.15)
             time.sleep(0.2)
-            sess.serial.type_text(b"http://10.0.2.2:8000/\n", delay=0.80)
+            sess.serial.type_text(
+                f"http://10.0.2.2:{args.http_port}/\n".encode(), delay=0.80)
             load = read_line_after(b"[browser] ", timeout=120)
             note("browser log: " + load.decode("latin-1", "replace").strip())
             check(b"status=200" in load, "HTTP server answered 200")
@@ -884,7 +902,8 @@ def main() -> int:
     ap.add_argument("--image", default=os.path.join(BUILD, "ferrum-bios.img"))
     ap.add_argument("--qemu", default="qemu-system-x86_64")
     ap.add_argument("--timeout", type=float, default=180.0)
-    ap.add_argument("--http-port", type=int, default=8000)
+    ap.add_argument("--http-port", type=int, default=0,
+                    help="host fixture port (0 = auto-select from 8000..8019)")
     ap.add_argument("--no-net", action="store_true", help="offline run: boot with -nic none")
     ap.add_argument("--no-kvm", action="store_true")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir")
