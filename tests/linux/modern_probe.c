@@ -3,8 +3,8 @@
  *
  * Exercises the calls browsers/toolkits expect from a current kernel:
  *   signalfd4(289) / signalfd(282), openat2(437), clone3(435),
- *   pidfd_getfd(438), level-triggered epoll readiness and the explicit
- *   EPOLLET/EPOLLONESHOT refusal path.
+ *   pidfd_getfd(438), level-triggered epoll readiness, EPOLLET readiness
+ *   transitions, EPOLLONESHOT re-arm and the EPOLLEXCLUSIVE refusal path.
  *
  * The binary is intentionally static: the probe runs as a real Linux ELF
  * under FerrumOS with no Linux kernel or emulator in the guest.
@@ -506,13 +506,17 @@ static void test_pidfd_getfd(void) {
 }
 
 /* --------------------------------------------------------------------- */
-/* epoll level-triggered readiness + explicit refusal of edge flags      */
+/* epoll level readiness, edge transitions and one-shot re-arming        */
 /* --------------------------------------------------------------------- */
 static void test_epoll_level(void) {
     int p[2];
     CHECK(pipe(p) == 0, "epoll pipe");
     if (p[0] < 0) return;
+    char byte = 'a';
+    char got = 0;
 
+    /* Edge-triggered: one delivery per readiness transition, no repeat while
+       the pipe remains readable, and a new delivery after a drain. */
     int ep = epoll_create1(0);
     CHECK(ep >= 0, "epoll_create1");
     if (ep >= 0) {
@@ -520,11 +524,23 @@ static void test_epoll_level(void) {
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN | EPOLLET;
         ev.data.u64 = 0x1234;
-        /* The polling epoll cannot implement edge transitions that happen
-           between wait calls; the kernel must say so, not silently report
-           level readiness. */
-        CHECK_ERR(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev), EOPNOTSUPP,
-                  "EPOLLET unsupported");
+        CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, p[0], &ev) == 0,
+              "EPOLLET add");
+        byte = 'e';
+        CHECK(write(p[1], &byte, 1) == 1, "EPOLLET write");
+        int n = epoll_wait(ep, &ev, 1, 500);
+        CHECK(n == 1 && ev.data.u64 == 0x1234 && (ev.events & EPOLLIN),
+              "EPOLLET first readiness");
+        n = epoll_wait(ep, &ev, 1, 150);
+        CHECK(n == 0, "EPOLLET does not repeat while unread");
+        CHECK(read(p[0], &got, 1) == 1 && got == 'e', "EPOLLET drain");
+        n = epoll_wait(ep, &ev, 1, 100);
+        CHECK(n == 0, "EPOLLET observes not-ready");
+        byte = 'f';
+        CHECK(write(p[1], &byte, 1) == 1, "EPOLLET second write");
+        n = epoll_wait(ep, &ev, 1, 500);
+        CHECK(n == 1 && (ev.events & EPOLLIN), "EPOLLET second edge");
+        CHECK(read(p[0], &got, 1) == 1 && got == 'f', "EPOLLET second drain");
         close(ep);
     }
 
@@ -537,27 +553,52 @@ static void test_epoll_level(void) {
         ev.data.u64 = 0x5678;
         CHECK(epoll_ctl(ep2, EPOLL_CTL_ADD, p[0], &ev) == 0,
               "epoll_ctl ADD level");
-        char byte = 'c';
+        byte = 'c';
         CHECK(write(p[1], &byte, 1) == 1, "epoll level write");
         int n = epoll_wait(ep2, &ev, 1, 500);
         CHECK(n == 1 && ev.data.u64 == 0x5678 && (ev.events & EPOLLIN),
               "level first readiness");
         n = epoll_wait(ep2, &ev, 1, 500);
         CHECK(n == 1, "level repeats while unread");
-        char got;
         CHECK(read(p[0], &got, 1) == 1 && got == 'c', "epoll level drain");
         close(ep2);
     }
 
-    /* EPOLLONESHOT is refused, not silently treated as level-triggered. */
+    /* One-shot: one delivery, disabled until EPOLL_CTL_MOD re-arms it. */
     int ep3 = epoll_create1(0);
     if (ep3 >= 0) {
         struct epoll_event ev;
         memset(&ev, 0, sizeof(ev));
         ev.events = EPOLLIN | EPOLLONESHOT;
-        CHECK_ERR(epoll_ctl(ep3, EPOLL_CTL_ADD, p[0], &ev), EOPNOTSUPP,
-                  "EPOLLONESHOT unsupported");
+        ev.data.u64 = 0x9abc;
+        CHECK(epoll_ctl(ep3, EPOLL_CTL_ADD, p[0], &ev) == 0,
+              "EPOLLONESHOT add");
+        byte = 'o';
+        CHECK(write(p[1], &byte, 1) == 1, "EPOLLONESHOT write");
+        int n = epoll_wait(ep3, &ev, 1, 500);
+        CHECK(n == 1 && ev.data.u64 == 0x9abc && (ev.events & EPOLLIN),
+              "EPOLLONESHOT first readiness");
+        n = epoll_wait(ep3, &ev, 1, 150);
+        CHECK(n == 0, "EPOLLONESHOT disarmed");
+        CHECK(epoll_ctl(ep3, EPOLL_CTL_MOD, p[0], &ev) == 0,
+              "EPOLLONESHOT re-arm");
+        n = epoll_wait(ep3, &ev, 1, 500);
+        CHECK(n == 1 && (ev.events & EPOLLIN),
+              "EPOLLONESHOT re-armed readiness");
+        CHECK(read(p[0], &got, 1) == 1 && got == 'o', "EPOLLONESHOT drain");
         close(ep3);
+    }
+
+    /* EPOLLEXCLUSIVE requires cross-waiter wakeup semantics this single-BSP
+       polling epoll does not implement; the kernel must say so. */
+    int ep4 = epoll_create1(0);
+    if (ep4 >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN | EPOLLEXCLUSIVE;
+        CHECK_ERR(epoll_ctl(ep4, EPOLL_CTL_ADD, p[0], &ev), EOPNOTSUPP,
+                  "EPOLLEXCLUSIVE unsupported");
+        close(ep4);
     }
     close(p[0]);
     close(p[1]);

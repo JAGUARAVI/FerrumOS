@@ -125,8 +125,10 @@ New fd kinds `FD_EVENTFD=9`, `FD_TIMERFD=10`, `FD_EPOLL=11` live above
 A22's `FD_PTY_SLAVE=8`. Objects are bounded tables (8 eventfds, 8 timerfds,
 4 epoll sets × 16 entries); they are not refcounted after the last fd closes.
 
-epoll is level-triggered only; `EPOLLET`, `EPOLLONESHOT`, `EPOLLPRI` and nested
-epoll are ignored. Sockets appear through `poll`/`epoll` using A22's readiness.
+epoll supports level-triggered, `EPOLLET` and `EPOLLONESHOT` readiness with
+per-entry state; `EPOLLEXCLUSIVE`, `EPOLLPRI` and nested epoll remain
+unsupported/ignored. Sockets appear through `poll`/`epoll` using A22's
+readiness.
 
 ## Signals
 

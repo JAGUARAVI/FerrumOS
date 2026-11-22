@@ -656,7 +656,7 @@ def main() -> int:
                 failures.append("fd table probe did not exit 0")
 
             # Modern ABI: signalfd4/signalfd, openat2, clone3, pidfd_getfd,
-            # epoll level readiness plus explicit EPOLLET refusal.
+            # epoll level readiness, EPOLLET transitions and EPOLLONESHOT re-arm.
             q.send("linux /disk/bin/modernprobe")
             out_modern = q.read_until(rb"ferrum:/# ", 240)
             transcript.append(out_modern)
@@ -799,7 +799,7 @@ def main() -> int:
     print("  PASS openat2: open_how decode, O_CREAT relative dirfd, size/tail/resolve validation")
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
-    print("  PASS epoll: level-triggered readiness repeats, EPOLLET/EPOLLONESHOT refused with EOPNOTSUPP")
+    print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

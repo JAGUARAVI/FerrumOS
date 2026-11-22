@@ -406,17 +406,23 @@ seccomp or `no_new_privs` interaction. Proven for the self case: content is
 read back through the duplicate, the `FD_CLOEXEC` bit is set, and the error
 paths above are checked.
 
-### epoll and EPOLLET
+### epoll, EPOLLET and EPOLLONESHOT
 
 The epoll implementation is a bounded polling wait loop over registered
-descriptors. `epoll_ctl` now validates that the target descriptor is open
-(`EBADF`) and refuses `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` with
-`EOPNOTSUPP`. It does this instead of silently treating `EPOLLET` as
-level-triggered: polling cannot observe a ready -> not-ready -> ready
-transition that happens between two `epoll_wait` calls, so real edge
-semantics would be wrong. Level-triggered readiness, `EPOLLIN`/`EPOLLOUT`/
+descriptors with per-entry edge state. `epoll_ctl` validates that the target
+descriptor is open (`EBADF`). `EPOLLET` delivers one event per observed
+readiness transition: it does not repeat while the same readiness persists,
+resets when the source is observed not-ready, and reports a new edge after a
+drain. `EPOLLONESHOT` disables the entry after one delivery until
+`EPOLL_CTL_MOD` re-arms it. Level-triggered readiness, `EPOLLIN`/`EPOLLOUT`/
 `EPOLLHUP`, `epoll_wait`/`epoll_pwait` and `EPOLL_CTL_ADD/MOD/DEL` remain
-supported and are exercised by the probe and the IPC suite.
+supported. `EPOLLEXCLUSIVE` is refused with `EOPNOTSUPP`: cross-waiter
+exclusive wakeup distribution is not meaningful on this single-BSP polling
+implementation, and silently treating it as a normal registration would be
+wrong. A readiness transition that occurs entirely between two `epoll_wait`
+calls with no intervening wait observing the not-ready state is inherently
+invisible to polling; callers must drain and re-check. The modern probe covers
+ET no-repeat/new-edge, one-shot disarm/re-arm and the exclusive refusal.
 
 ### Assessed but not implemented
 
@@ -540,9 +546,9 @@ change that. The measured dependency and syscall evidence in
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
   wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd, timerfd,
   `signalfd`, `openat2`, `clone3` and `pidfd_getfd` now work. There is still
-  no tty job control or termios signal delivery, no real edge-triggered
-  epoll (`EPOLLET` is refused with `EOPNOTSUPP`), no rusage/waitid, and no
-  file locks.
+  no tty job control or termios signal delivery, no `EPOLLEXCLUSIVE` (the
+  polling core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter
+  exclusive wakeups), no rusage/waitid, and no file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (anonymous demand paging and COW fork now exist, but libxul needs

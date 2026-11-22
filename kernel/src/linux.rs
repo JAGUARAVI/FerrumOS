@@ -7725,11 +7725,17 @@ struct EpEntry {
     fd: i32,
     events: u32,
     data: u64,
+    /// Last readiness returned for an edge-triggered entry; 0 means the
+    /// source was observed not-ready (or has not been polled yet).
+    last_rev: u16,
+    /// False after an EPOLLONESHOT event until EPOLL_CTL_MOD re-arms it.
+    armed: bool,
 }
 
 impl EpEntry {
     const fn new() -> Self {
-        EpEntry { used: false, fd: -1, events: 0, data: 0 }
+        EpEntry { used: false, fd: -1, events: 0, data: 0,
+                  last_rev: 0, armed: true }
     }
 }
 
@@ -7975,12 +7981,12 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         }
         let events = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let data = u64::from_le_bytes(b[4..12].try_into().unwrap());
-        // This epoll is a polling wait loop.  EPOLLET needs readiness-change
-        // state from every event source, and EPOLLONESHOT/EPOLLEXCLUSIVE need
-        // per-entry arming this implementation does not have.  Refusing them
-        // is honest: silently treating EPOLLET as level-triggered would wake
-        // callers repeatedly and can livelock an edge-driven event loop.
-        if events & (EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE) != 0 {
+        // EPOLLEXCLUSIVE is a wakeup-distribution hint between multiple
+        // epoll waiters.  This kernel has one BSP and one blocked task at a
+        // time, so refuse it rather than pretend to implement the Linux
+        // exclusive-wakeup contract.  EPOLLET and EPOLLONESHOT have real
+        // per-entry state below.
+        if events & EPOLLEXCLUSIVE != 0 {
             fdtable::open_put(open);
             return EOPNOTSUPP as i64;
         }
@@ -7989,6 +7995,8 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                 if e.used && e.fd == target {
                     e.events = events;
                     e.data = data;
+                    e.last_rev = 0;
+                    e.armed = true;
                     fdtable::open_put(open);
                     return 0;
                 }
@@ -8004,7 +8012,8 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         }
         for e in ep.entries.iter_mut() {
             if !e.used {
-                *e = EpEntry { used: true, fd: target, events, data };
+                *e = EpEntry { used: true, fd: target, events, data,
+                               last_rev: 0, armed: true };
                 fdtable::open_put(open);
                 return 0;
             }
@@ -8040,12 +8049,23 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
         }
         let mut n = 0i32;
         unsafe {
-            for e in EPOLLS[id].entries.iter() {
+            for e in EPOLLS[id].entries.iter_mut() {
                 if !e.used {
+                    continue;
+                }
+                if e.events & EPOLLONESHOT != 0 && !e.armed {
                     continue;
                 }
                 let rev = poll_one(e.fd, e.events as u16);
                 if rev == 0 {
+                    // Readiness disappeared; the next transition is a new
+                    // edge.  This also re-arms edge state after a drain.
+                    e.last_rev = 0;
+                    continue;
+                }
+                if e.events & EPOLLET != 0 && rev == e.last_rev {
+                    // Same readiness as the previous delivery: the caller has
+                    // an edge it has not consumed/observed changing.
                     continue;
                 }
                 if n >= maxevents {
@@ -8059,6 +8079,10 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                     return EFAULT as i64;
                 }
                 n += 1;
+                e.last_rev = rev;
+                if e.events & EPOLLONESHOT != 0 {
+                    e.armed = false;
+                }
             }
             fdtable::open_put(open);
         }
