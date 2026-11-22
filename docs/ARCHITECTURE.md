@@ -35,8 +35,8 @@ Two independent loaders produce the same handoff. They share the ABI in
 ```
 LBA 0            stage1.S   512 bytes, MBR partition table, 0x55AA
 LBA 1 .. 64      stage2.S   32 KiB window, runs at physical 0x8000
-LBA 128 ..       kernel     flat binary, loaded to 0x100000
-LBA 2048 ..      FAT32 ESP  type 0xEF, also exists so UEFI can boot the image
+LBA 128 ..       kernel     flat binary, loaded to 0x1000000 (16 MiB)
+LBA 4096 ..      FAT32 ESP  type 0xEF, placed after the kernel by fix_layout
 ```
 
 1. **stage1** (16-bit real mode, loaded by the firmware at `0x7C00`) requires
@@ -90,7 +90,7 @@ little-endian). The full field table is in [BOOT_ABI.md](BOOT_ABI.md); the
 kernel's copy is `kernel/src/bootinfo.rs`. In summary it carries:
 
 * `boot_type` (1 BIOS, 2 UEFI) and `version`;
-* kernel physical base/size (`0x100000` / 8 MiB reservation);
+* kernel physical base/size (`0x1000000` / 64 MiB reservation);
 * a physical pointer to `MemMapEntry[]` with count and stride;
 * framebuffer address, geometry, pitch, bpp, channel masks and a `present`
   flag (0 means "use VGA text at `0xB8000`");
@@ -99,7 +99,7 @@ kernel's copy is `kernel/src/bootinfo.rs`. In summary it carries:
 
 `BootInfo::validate()` rejects a bad magic, a version other than 1, a stride
 that is not `size_of::<MemMapEntry>()`, a count outside `1..=256`, a null map
-pointer, and a kernel placement other than `0x100000` with a size below 1 MiB.
+pointer, and a kernel placement other than `0x1000000` with a size below 1 MiB.
 
 The memory map types are `1` usable, `2` reserved, `3` ACPI reclaim, `4` ACPI
 NVS, `5` bad. The UEFI loader maps `EfiConventionalMemory` to 1, ACPI reclaim
@@ -117,7 +117,7 @@ services memory, which the kernel never reclaims.
    `fninit`; load a sane `MXCSR` (`0x1F80`);
 3. zero `.bss` (this covers the static page tables, scheduler tables, PMM
    bitmap and every `static mut`);
-4. set `RSP` to `__stack_top` (the linker reserves a 128 KiB boot stack right
+4. set `RSP` to `__stack_top` (the linker reserves a 512 KiB boot stack right
    after `.bss`) and call `kernel_main(bi)`.
 
 `kernel_main` then runs subsystem init in a deliberate order, mirroring what
@@ -200,37 +200,36 @@ usage even when the CPU has it, so a CR3 switch flushes more than necessary.
 
 ## Physical memory
 
-`kernel/src/pmm.rs`. A **bitmap**, one bit per 4 KiB page, covering the whole
-8 GiB window:
-
-* `MAX_PAGES = 8 GiB / 4 KiB = 2,097,152` pages;
-* bitmap size = `2,097,152 / 64` u64 words = `32,768 * 8` bytes = **256 KiB**
-  of `.bss`, regardless of how much RAM is installed.
+`kernel/src/pmm.rs`. A **dynamic bitmap**, one bit per 4 KiB page, covering
+usable RAM up to a 64 GiB design ceiling (12 GiB tested). The bitmap is placed
+below 8 GiB while the high identity map is built, so its size depends on the
+machine rather than a fixed `.bss` reservation.
 
 Initialisation starts with every page marked used, then frees every page in
 each `MEM_USABLE` range, then re-reserves:
 
 * the first 1 MiB (BIOS data, EBDA, VGA, MBR, stage2, loader structures);
-* the kernel image window `kernel_phys .. kernel_phys + max(kernel_size, 8
-  MiB)` — the whole reserved 8 MiB, whether used or not;
+* the kernel window `kernel_phys .. kernel_phys + 64 MiB` — the whole reserved
+  image+stack bound at 16 MiB, whether used or not;
 * the `BootInfo` page and the memory-map pages;
 * the framebuffer range (`pitch × height`) when `fb_present != 0`;
 * physical `4..16 MiB`, the low virtual window reserved for Linux ELF images
-  (see [LINUX_ABI.md](LINUX_ABI.md)); the kernel image and boot stack are
-  asserted to end below 4 MiB.
+  (see [LINUX_ABI.md](LINUX_ABI.md)). The kernel image and boot stack live at
+  16 MiB and above; the linker asserts they stay below 16 MiB + 64 MiB.
 
 Allocation walks from a rotating **hint** word-at-a-time (`!BITMAP[w]`,
 `trailing_zeros`), wrapping once, so the common case is a single 64-bit test
 and one bit set: effectively **O(1)**, and it keeps allocations clustered.
 `alloc_contig(pages)` scans for a run of free bits (two passes, hint-wrapped)
-and is capped at 4096 pages (16 MiB); it does not align the run to its length.
-Freeing clears bits and pulls the hint back if the freed page is below it.
+and is capped at 65,536 pages (256 MiB); `alloc_contig_aligned` adds 2 MiB
+alignment for huge-page heap allocations. Freeing clears bits and pulls the
+hint back if the freed page is below it.
 
 Consequences worth knowing:
 
-* memory above 8 GiB is invisible;
+* all usable RAM up to 64 GiB is managed (1 GiB identity pages above 8 GiB);
 * with less than ~1 MiB of usable RAM the kernel cannot boot;
-* the 256 KiB bitmap is always resident, even on a 512 MiB machine;
+* the bitmap size follows the managed range (12 GiB tested);
 * there is no page refcount: freeing a page that is still mapped is a bug.
 
 ---
@@ -779,9 +778,8 @@ What is **not** there, and should not be implied:
   attacks against this kernel are not mitigated (SMEP/SMAP/NX do not help
   there). This is a deliberate simplicity trade-off.
 * **No ASLR**, no stack canaries in either kernel or userland.
-* **No W^X for user images**: `user/user.ld` emits a single
-  `R+X+W` `PT_LOAD` (the loader supports split permissions, the shipped link
-  script does not use them).
+* **W^X for user images**: `user/user.ld` emits a page-aligned R+X text/rodata
+  segment and an RW data/BSS segment; `validate.sh` rejects a W+X image.
 * **No hardened allocator**: the slab validates magic and alignment and guards
   double frees, but it is not a security boundary.
 * **No capability model, no uid/gid, no permissions on VFS nodes**: every task

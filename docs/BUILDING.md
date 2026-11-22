@@ -136,23 +136,25 @@ Overridable variables: `QEMU=/path/to/qemu-system-x86_64`, `DISK_MB=…`,
 
 ## Image layout
 
-Both output images are **128 MiB raw disks with the same content**; the only
-difference is which firmware entry point you use.
+Both output images are **512 MiB sparse hybrid disks with the same content**;
+the only difference is which firmware entry point you use.
 
 | LBA | Bytes | Content |
 |-----|-------|---------|
-| 0 | 512 | stage1 MBR: boot code, one partition entry (type `0xEF`, bootable, LBA 2048), `0x55AA` |
+| 0 | 512 | stage1 MBR: boot code, ESP entry (type `0xEF`, bootable) and FerrumFS entry (type `0x99`), `0x55AA` |
 | 1..64 | 32 KiB | stage2 (loaded to `0x8000`); kernel header patched at file offset `0x1F00` |
-| 65..127 | — | unused |
-| 128.. | ≤ 8 MiB | kernel flat binary (loaded to `0x100000`) |
-| 2048.. | remainder | FAT32 ESP: `/EFI/BOOT/BOOTX64.EFI`, `/kernel.bin` |
+| 128.. | ≤ 64 MiB | kernel flat binary (loaded to `0x1000000`, 16 MiB) |
+| 4096.. | 64 MiB | FAT32 ESP: `/EFI/BOOT/BOOTX64.EFI`, `/kernel.bin` (moved by `fix_layout.py` when the kernel grows) |
+| 135168.. | 384 MiB | FerrumFS1 data partition |
 
-The ESP starts at exactly 1 MiB, so `mdir -i image@@1048576 ::/` lists it and
-`mount -o loop,offset=1048576` works on Linux. Because the same ESP is inside
-both images, a single USB stick boots BIOS and UEFI machines.
+The ESP is discovered from the MBR (currently LBA 4096), so use
+`mdir -i image@@2097152 ::/` and `mount -o loop,offset=2097152` for this image;
+`tools/verify_image.sh` discovers the actual LBA. Because the same ESP is
+inside both images, a single USB stick boots BIOS and UEFI machines.
 
-`make verify` checks all of the above without booting (MBR signature,
-partition type/start/extent, `KERN` header, load address, kernel sector count
+`make verify` checks all of the above without booting both images (MBR
+signature, discovered ESP/FerrumFS extents, `KERN` header, load address,
+kernel sector count/non-overlap
 and bytes, FAT32 signature, `/EFI`, `BOOTX64.EFI`, `/kernel.bin`).
 
 ## Customising

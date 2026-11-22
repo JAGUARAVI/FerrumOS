@@ -36,8 +36,9 @@ program drawing straight into the linear framebuffer. A BIOS-mode shot is in
 
 * Boots on **BIOS** (MBR → stage2) and **UEFI** (PE32+ `BOOTX64.EFI`) firmware,
   from the *same* 512 MiB sparse hybrid disk image.
-* Runs a **single-core** preemptive kernel: 8 GiB identity map, NX/SMEP/SMAP,
-  bitmap physical allocator, slab heap, GDT/IDT/TSS, 8259 PIC + PIT at 1000 Hz.
+* Runs a **preemptive SMP kernel** (4 CPUs tested): 64 GiB identity map,
+  16 MiB kernel base, NX/SMEP/SMAP, bitmap physical allocator, slab heap,
+  GDT/IDT/TSS, LAPIC/APIC timers and IPIs in SMP mode, 8259 PIC + PIT on one CPU.
 * Runs **ring-3 ELF programs** loaded from an embedded initrd, with system
   calls over `int 0x80`, a per-process address space, `brk`/`mmap` and pipes.
 * Mounts a **persistent FerrumFS** over ATA PIO at `/disk`; files written there
@@ -133,8 +134,8 @@ sync
 | GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
 | Preemptive scheduler, 32 priorities, O(1) selection | working |
 | Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
-| Native syscalls (`int 0x80`), numbers 0–38 | working (see ABI doc; 33–38 are sockets/DNS/netinfo) |
-| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static, dynamic ET_EXEC, PIE, high mmap, in-tree ld.so; not Firefox |
+| Native syscalls (`int 0x80`), numbers 0–44 | working (sockets 33–38, mounts 39–41, rename 42, clipboard 43–44) |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals/epoll, high mmap, ld.so; real Firefox `--version` runs |
 | Native ELF64 static loader (`ET_EXEC` only) | working |
 | VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
 | Anonymous pipes, fd plumbing to children | working |
@@ -143,21 +144,21 @@ sync
 | PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
 | RTC (CMOS), ACPI S5 poweroff, reset | working |
 | Shell with history, redraw, `^C`/`^L` | working |
-| Shell scripts (static dash/BusyBox via Linux ABI) | partial — variables/`if`/`for`/functions; no pipelines or fork yet ([docs/SHELLS.md](docs/SHELLS.md)) |
+| Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; interactive job control missing ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
 | Graphical desktop (window manager, terminal, files, monitor, about) | working — `gui` command, `make gui` |
 | Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
-| SMP (start APs) | no — BSP only |
+| SMP | working — xAPIC AP bring-up, per-CPU scheduler/IPIs, `-smp 1/2/4` tested |
 | Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
-| FerrumFS2 read-only mount | working — host mkfs/write images on ATA/AHCI/NVMe; no kernel write path ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
+| FerrumFS2 read-only mount | working — kernel read-only mount on ATA/AHCI/NVMe; kernel RW/COW in progress ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, sockets 33–38 |
-| USB HID | working — xHCI + HID keyboard/mouse/tablet on root ports; no hubs/hotplug/storage |
-| Native Firefox / Zen | no — see [docs/LINUX_ABI.md](docs/LINUX_ABI.md) |
+| USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2); no hubs/hotplug/UAS |
+| Native Firefox / Zen | Firefox 160.0.1 `--version` runs on BIOS+UEFI; headless rendering blocked at child IPC; Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
-| Signals, epoll, X11/Wayland | no |
+| Signals/epoll / X11/Wayland | signals/epoll working; X11/Wayland no |
 | ASLR, KPTI, swap | no |
 | Secure Boot signed images | no |
 
@@ -222,7 +223,7 @@ user/                 freestanding Rust userland
   programs/*.rs       hello, bench, spin, crash, files, apitest, inputtest, desktop
   gui/*.rs            desktop: window manager, apps, icons, theme, terminal
   build.sh            rustc per program + ELF validation
-  user.ld             one PT_LOAD at USER_BASE + 4 MiB
+  user.ld             split R+X and RW PT_LOADs at USER_BASE + 4 MiB (W^X)
   validate.sh         static ET_EXEC checks
 tools/                build and test tooling (Python 3 + shell)
   build_boot.sh       stage1/stage2
@@ -412,13 +413,13 @@ These are real and verified against the code; do not assume otherwise.
   TCP accepts in-order segments only and retransmits one outstanding segment.
   DNS is A-record only. Without an e1000 the boot log and shell commands say
   networking is disabled instead of failing.
-* **No USB.** Input is PS/2 only (8042 controller). A laptop whose touchpad is
-  I²C/HID-over-I²C will have no pointing device; an external USB mouse or
-  keyboard will not work either.
-* **8 GiB physical cap.** The identity map and PMM bitmap cover 0–8 GiB.
-  Memory above that is ignored, and the bitmap (256 KiB of `.bss`) is sized for
-  the cap regardless of installed RAM. Physical 4–16 MiB is reserved so Linux
-  low images can own that virtual range.
+* **USB is root-port only.** xHCI HID and BOT mass storage work on root
+  ports; hubs, hotplug, UAS and multiple LUNs are not implemented. A laptop
+  whose touchpad is I²C/HID-over-I²C still has no pointing device.
+* **64 GiB physical ceiling.** The PMM manages usable RAM up to 64 GiB with a
+  dynamically placed bitmap (12 GiB tested); the kernel identity map uses 2 MiB
+  pages below 8 GiB and 1 GiB pages above. Physical 4–16 MiB stays reserved for
+  Linux low images. Linux task PML4s now map 1..64 GiB supervisor.
 * **64 MiB user address window.** Each process gets `USER_BASE=1 TiB` plus
   64 MiB: image at +4 MiB, 2 MiB stack ending at +30 MiB, `mmap` from +32 MiB
   to +56 MiB, and a 64 KiB stack ending at +16 MiB. A program cannot ask for
@@ -427,20 +428,18 @@ These are real and verified against the code; do not assume otherwise.
   loaded for `/bin/*`; there is no `PT_INTERP`, no shared objects, no
   relocation processing beyond what the linker baked in. `user/validate.sh`
   enforces this for the shipped programs.
-* **Linux ABI supports dynamic ET_EXEC, PIE and high mmap, but not Firefox.**
-  The in-tree loader maps `ld-linux-x86-64.so.2` and libc, and runs non-PIE
-  and PIE glibc programs. `mmap` has a 256 MiB high arena above 4 GiB, with
-  eager page backing and no demand paging. Glibc pthreads (clone/futex/TLS)
-  work, but signals are stubs and there is no epoll, execve/fork, or
-  `MAP_SHARED`; libxul's 181.6 MiB PT_LOAD span still needs the remaining ABI
-  and storage work.
-* **Firefox/Zen do not run.** The static and dynamic glibc proofs are real,
-  but the measured Firefox bundle is 331 MiB with 90 shared libraries, a
-  PIE `libxul.so`, demand-paged high mmap, threads/futex, GTK and
-  an X11/Wayland display server; headless startup issues 100 distinct Linux
-  syscalls. None of that stack exists. See
-  [docs/LINUX_ABI.md](docs/LINUX_ABI.md) and
-  [compat/docs/FIREFOX_FEASIBILITY.md](compat/docs/FIREFOX_FEASIBILITY.md).
+* **Linux ABI is broad but not Firefox-complete.** The in-tree loader runs
+  static/dynamic/PIE glibc, `fork`/`execve`/`wait4`/signals, epoll/eventfd/
+  timerfd, pthreads and high mmap. Real Firefox 160.0.1 starts and prints
+  `--version` on BIOS+UEFI, but headless rendering hangs at the glxtest/
+  content-process IPC, and demand paging/mprotect, fonts and GTK/Wayland
+  remain incomplete.
+* **Firefox/Zen.** The real Mozilla Firefox 160.0.1 `firefox-bin --version`
+  exits 0 on BIOS and UEFI. Headless startup reaches profile/NSS/GTK/
+  fontconfig/libxul/SpiderMonkey and then blocks on child-process IPC
+  (`ENOTCONN`), so no page or screenshot is claimed; Zen has not run. See
+  [docs/FIREFOX.md](docs/FIREFOX.md), [docs/LINUX_ABI.md](docs/LINUX_ABI.md)
+  and [compat/docs/FIREFOX_FEASIBILITY.md](compat/docs/FIREFOX_FEASIBILITY.md).
 * **Static image address.** User programs are linked at `USER_BASE + 4 MiB`
   and must have their first `PT_LOAD` there.
 * **No KPTI.** Kernel and user share the page tables (user pages are
