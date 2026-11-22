@@ -51,7 +51,14 @@ pub struct Node {
     pub generation: u32,
     /// Unlinked while open: removed from the namespace, freed on last close.
     pub deleted: bool,
+    /// 0 = ordinary file/directory, `DEVFS_DIR` = synthetic devtmpfs
+    /// directory, otherwise a 1-based devfs device id.
+    pub dev: u16,
 }
+
+/// Marker in [`Node::dev`] for a devtmpfs directory (`/dev`, `/dev/input`,
+/// `/dev/pts`).  Device ids are 1-based so 0 keeps meaning "not a device".
+pub const DEVFS_DIR: u16 = u16::MAX;
 
 impl Node {
     pub const fn new() -> Self {
@@ -77,6 +84,7 @@ impl Node {
             file_id: 0,
             generation: 0,
             deleted: false,
+            dev: 0,
         }
     }
 }
@@ -193,6 +201,7 @@ pub unsafe fn init() -> Result<(), &'static str> {
         nodes_at![idx as usize].mode = 0o1777;
     }
     let _ = mkdir_p("/dev");
+    crate::devfs::populate()?;
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {
         // Ensure a default message exists even if the initrd was minimal.
@@ -520,6 +529,62 @@ pub unsafe fn create_node_meta(
     Some(idx)
 }
 
+/// Mark an existing directory as the root of the synthetic devtmpfs.  Its
+/// children are device nodes and may not be created, renamed or unlinked
+/// through the ordinary VFS mutation paths.
+pub unsafe fn mark_dev_dir(idx: u16) {
+    if let Some(n) = node_mut(idx) {
+        n.dev = DEVFS_DIR;
+        n.writable = false;
+    }
+}
+
+/// Create a devtmpfs subdirectory without going through the ordinary
+/// `mkdir` path (which correctly rejects writes inside `/dev`).
+pub unsafe fn create_dev_dir(parent: u16, name: &[u8]) -> Option<u16> {
+    if node(parent).map(|n| n.dev == 0).unwrap_or(true) {
+        return None;
+    }
+    let idx = create_node(parent, name, true)?;
+    nodes_at![idx as usize].dev = DEVFS_DIR;
+    nodes_at![idx as usize].writable = false;
+    Some(idx)
+}
+
+/// Install one device node in a devtmpfs directory.  `id` is the devfs table
+/// index (0-based); `Node::dev` stores it 1-based.
+pub unsafe fn create_dev_node(parent: u16, name: &[u8], id: u8) -> Option<u16> {
+    if node(parent).map(|n| n.dev == 0).unwrap_or(true) || name.is_empty() {
+        return None;
+    }
+    let idx = create_node(parent, name, false)?;
+    nodes_at![idx as usize].dev = id as u16 + 1;
+    nodes_at![idx as usize].writable = false;
+    Some(idx)
+}
+
+/// Device table id for a device node, or `None` for files and devtmpfs
+/// directories.
+pub fn node_dev_id(idx: u16) -> Option<u8> {
+    let n = node(idx)?;
+    if n.dev == 0 || n.dev == DEVFS_DIR {
+        None
+    } else {
+        Some((n.dev - 1) as u8)
+    }
+}
+
+/// True for any node living in the synthetic devtmpfs (including its
+/// directories).  The Linux ABI uses this to refuse ordinary file I/O.
+pub fn node_is_dev(idx: u16) -> bool {
+    node(idx).map(|n| n.dev != 0).unwrap_or(false)
+}
+
+/// True for a devtmpfs directory.
+pub fn node_is_dev_dir(idx: u16) -> bool {
+    node(idx).map(|n| n.dev == DEVFS_DIR).unwrap_or(false)
+}
+
 unsafe fn create_fs_node(
     parent: u16,
     mount_id: u8,
@@ -813,6 +878,9 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
     }
     let cred = crate::cred::current();
     check_search(cur, &cred)?;
+    if nodes_at![cur as usize].dev != 0 {
+        return Err(Error::ReadOnly);
+    }
     let m = nodes_at![cur as usize].mount_id;
     if m != 0 {
         let parent_id = nodes_at![cur as usize].file_id;
@@ -930,6 +998,9 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16,
     let cred = crate::cred::current();
     check_dir_mutate(parent, &cred)?;
     let (mode, uid, gid) = new_child_meta_mode(parent, false, requested);
+    if nodes_at![parent as usize].dev != 0 {
+        return Err(Error::ReadOnly);
+    }
     let m = nodes_at![parent as usize].mount_id;
     if m != 0 {
         let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false, mode, uid, gid)?;
@@ -970,6 +1041,9 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
         let n = &nodes_at![idx as usize];
         if n.is_dir {
             return Err(Error::IsDirectory);
+        }
+        if n.dev != 0 {
+            return Err(Error::NoDevice);
         }
         if n.mount_id != 0 {
             let m = n.mount_id;
@@ -1020,6 +1094,9 @@ pub unsafe fn write_node_at_result(
     if n.is_dir {
         return Err(Error::IsDirectory);
     }
+    if n.dev != 0 {
+        return Err(Error::NoDevice);
+    }
     if n.mount_id == 0 {
         return Err(Error::Unsupported);
     }
@@ -1043,6 +1120,9 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
     let n = &nodes_at![idx as usize];
     if n.is_dir {
         return Err(Error::IsDirectory);
+    }
+    if n.dev != 0 {
+        return Err(Error::NoDevice);
     }
     if n.mount_id == 0 {
         return Err(Error::Unsupported);
@@ -1069,6 +1149,9 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     check_dir_mutate(parent, &cred)?;
     if !sticky_allows(parent, idx, &cred) {
         return Err(Error::Perm);
+    }
+    if nodes_at![idx as usize].dev != 0 {
+        return Err(Error::ReadOnly);
     }
     let m = nodes_at![idx as usize].mount_id;
     if m != 0 {
@@ -1121,10 +1204,16 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     if idx == 0 {
         return Err(Error::Busy);
     }
+    if nodes_at![idx as usize].dev != 0 {
+        return Err(Error::ReadOnly);
+    }
     let (sp, sname) = lookup_parent_norm(&ob[..on])?;
     let (dp, dname) = lookup_parent_norm(&nb[..nn])?;
     if dname.len() >= NAME_MAX {
         return Err(Error::NameTooLong);
+    }
+    if nodes_at![sp as usize].dev != 0 || nodes_at![dp as usize].dev != 0 {
+        return Err(Error::ReadOnly);
     }
     let sm = nodes_at![sp as usize].mount_id;
     let dm = nodes_at![dp as usize].mount_id;
@@ -1318,6 +1407,9 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
     let point = point_str(point, &mut pbuf)?;
     let m = mount::find(point).ok_or(Error::NotMounted)?;
     if m == 0 {
+        return Err(Error::Busy);
+    }
+    if mount::is_devtmpfs(m) {
         return Err(Error::Busy);
     }
     let idx = mount::root_node(m).ok_or(Error::Corrupt)?;
@@ -1546,6 +1638,19 @@ pub fn size(idx: u16) -> usize {
 
 pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
     let n = node(idx)?;
+    if n.dev != 0 {
+        let (mode, _, ino) = crate::devfs::stat_node(idx)?;
+        return Some(mount::StatInfo {
+            id: ino,
+            is_dir: n.is_dir,
+            size: 0,
+            mtime: 0,
+            mode: mode as u16,
+            uid: 0,
+            gid: 0,
+            blocks: 0,
+        });
+    }
     if n.mount_id != 0 {
         // A deleted-but-open node is no longer reachable in the filesystem;
         // report the cached metadata captured at unlink time.
@@ -1588,6 +1693,9 @@ pub unsafe fn read_at_result(idx: u16, offset: u32, out: &mut [u8]) -> Result<us
     let n = node(idx).ok_or(Error::NotFound)?;
     if n.is_dir {
         return Err(Error::IsDirectory);
+    }
+    if n.dev != 0 {
+        return Err(Error::NoDevice);
     }
     if n.mount_id != 0 {
         return mount::read_at(n.mount_id, n.file_id, offset, out);

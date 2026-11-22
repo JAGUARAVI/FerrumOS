@@ -99,6 +99,25 @@ pub fn on_irq() {
                 // drop them or the GUI will think the button is still held.
                 if dx != 0 || dy != 0 || buttons != LAST_BUTTONS {
                     crate::input::push_event(crate::input::InputEvent::mouse(dx, dy, buttons));
+                    // Linux evdev: relative X/Y use screen convention (Y grows
+                    // down), unlike FerrumOS's GUI dy which grows up.
+                    if dx != 0 {
+                        crate::evdev::push_rel(crate::evdev::DEV_PS2_MOUSE, crate::evdev::REL_X, dx as i32);
+                    }
+                    if dy != 0 {
+                        crate::evdev::push_rel(crate::evdev::DEV_PS2_MOUSE, crate::evdev::REL_Y, -(dy as i32));
+                    }
+                    let changed = buttons ^ LAST_BUTTONS;
+                    for bit in 0..3u8 {
+                        if changed & (1 << bit) != 0 {
+                            crate::evdev::push_key(
+                                crate::evdev::DEV_PS2_MOUSE,
+                                crate::evdev::BTN_LEFT + bit as u16,
+                                if buttons & (1 << bit) != 0 { 1 } else { 0 },
+                            );
+                        }
+                    }
+                    crate::evdev::push_syn(crate::evdev::DEV_PS2_MOUSE);
                     LAST_BUTTONS = buttons;
                 }
             }

@@ -130,6 +130,15 @@ fn handle_scancode(code: u8) {
         let mut event_code = 0u8;
         if EXTENDED {
             EXTENDED = false;
+            let key = crate::evdev::ps2_keycode(0xe000 | make as u16);
+            if key != 0 {
+                crate::evdev::push_key(
+                    crate::evdev::DEV_PS2_KEYBOARD,
+                    key,
+                    if released { 0 } else { 1 },
+                );
+                crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
+            }
             if !released {
                 match make {
                     0x48 => {
@@ -157,6 +166,17 @@ fn handle_scancode(code: u8) {
             }
             crate::input::push_event(crate::input::InputEvent::key(event_code, make, !released));
             return;
+        }
+        // Linux evdev sees every PS/2 make/break, including modifiers and keys
+        // that have no ASCII mapping.  The GUI queue above remains unchanged.
+        let key = crate::evdev::ps2_keycode(make as u16);
+        if key != 0 {
+            crate::evdev::push_key(
+                crate::evdev::DEV_PS2_KEYBOARD,
+                key,
+                if released { 0 } else { 1 },
+            );
+            crate::evdev::push_syn(crate::evdev::DEV_PS2_KEYBOARD);
         }
         match make {
             0x2A | 0x36 => {

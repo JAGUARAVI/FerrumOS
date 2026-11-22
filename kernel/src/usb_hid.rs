@@ -308,7 +308,7 @@ fn framebuffer_extent() -> (i32, i32) {
 }
 
 /// Decode one HID report using a parsed layout (absolute or relative).
-pub fn generic_report(layout: &HidLayout, report: &[u8], state: &mut HidState) {
+pub fn generic_report(layout: &HidLayout, report: &[u8], state: &mut HidState, evdev: u8) {
     if !layout.valid || report.is_empty() {
         return;
     }
@@ -325,6 +325,7 @@ pub fn generic_report(layout: &HidLayout, report: &[u8], state: &mut HidState) {
     } else {
         state.prev[0] & 0x07
     };
+    let old_buttons = state.prev[0] & 0x07;
     let x_size = read_bits(payload, layout.x_offset, layout.x_size);
     let y_size = read_bits(payload, layout.y_offset, layout.y_size);
     let x = if layout.x_signed {
@@ -337,6 +338,30 @@ pub fn generic_report(layout: &HidLayout, report: &[u8], state: &mut HidState) {
     } else {
         y_size as i32
     };
+
+    // Linux evdev consumers want the device's event stream, not framebuffer
+    // pixels: relative deltas pass through (HID and Linux both grow Y down)
+    // and absolute coordinates are normalised to the 0..32767 range reported
+    // by EVIOCGABS.
+    for bit in 0..3u8 {
+        if (buttons ^ old_buttons) & (1 << bit) != 0 {
+            crate::evdev::push_key(
+                evdev,
+                crate::evdev::hid_button(bit),
+                if buttons & (1 << bit) != 0 { 1 } else { 0 },
+            );
+        }
+    }
+    if layout.x_relative || layout.y_relative {
+        crate::evdev::push_rel(evdev, crate::evdev::REL_X, x.clamp(-32768, 32767));
+        crate::evdev::push_rel(evdev, crate::evdev::REL_Y, y.clamp(-32768, 32767));
+    } else {
+        let ax = abs_to_evdev(x, layout.x_log_min, layout.x_log_max);
+        let ay = abs_to_evdev(y, layout.y_log_min, layout.y_log_max);
+        crate::evdev::push_abs(evdev, crate::evdev::ABS_X, ax);
+        crate::evdev::push_abs(evdev, crate::evdev::ABS_Y, ay);
+    }
+    crate::evdev::push_syn(evdev);
 
     if layout.x_relative || layout.y_relative {
         // HID Y grows down; FerrumOS EV_MOUSE dy is positive up.
@@ -354,9 +379,16 @@ pub fn generic_report(layout: &HidLayout, report: &[u8], state: &mut HidState) {
     state.prev[0] = buttons;
 }
 
+/// Normalise an absolute HID value to the 0..32767 range evdev reports.
+fn abs_to_evdev(value: i32, min: i32, max: i32) -> i32 {
+    let span = (max as i64 - min as i64).max(1);
+    let rel = (value as i64 - min as i64).clamp(0, span);
+    (rel * 32767 / span) as i32
+}
+
 /// Decode the 8-byte boot keyboard report.  Emits press/release events and
 /// mirrors pressed printable/control characters into the shell byte queue.
-pub fn keyboard_report(state: &mut HidState, report: &[u8]) {
+pub fn keyboard_report(state: &mut HidState, report: &[u8], evdev: u8) {
     if report.len() < 8 {
         return;
     }
@@ -375,6 +407,19 @@ pub fn keyboard_report(state: &mut HidState, report: &[u8]) {
         n += 1;
     }
 
+    // Modifier state changes (edges in report[0]).
+    const MOD_KEYS: [u16; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
+    let old_mods = if state.have_prev { state.prev[0] } else { 0 };
+    for bit in 0..8u8 {
+        if (mods ^ old_mods) & (1 << bit) != 0 {
+            crate::evdev::push_key(
+                evdev,
+                MOD_KEYS[bit as usize],
+                if mods & (1 << bit) != 0 { 1 } else { 0 },
+            );
+        }
+    }
+
     // Releases first: any usage in the previous report that is gone now.
     if state.have_prev {
         for i in 2..8 {
@@ -384,6 +429,7 @@ pub fn keyboard_report(state: &mut HidState, report: &[u8]) {
             }
             let (code, _) = usage_char(old, shift);
             input::push_event(InputEvent::key(code, 0, false));
+            crate::evdev::push_key(evdev, crate::evdev::hid_keycode(old), 0);
         }
     }
 
@@ -397,25 +443,42 @@ pub fn keyboard_report(state: &mut HidState, report: &[u8]) {
             code = ch;
         }
         input::push_event(InputEvent::key(code, 0, true));
+        crate::evdev::push_key(evdev, crate::evdev::hid_keycode(u), 1);
         if ch != 0 {
             input::push(ch);
         }
     }
+    crate::evdev::push_syn(evdev);
 
     state.prev.copy_from_slice(&report[..8]);
     state.have_prev = true;
 }
 
 /// Decode the boot mouse report (buttons, dx, dy[, wheel]).
-pub fn boot_mouse_report(report: &[u8]) {
+pub fn boot_mouse_report(state: &mut HidState, report: &[u8], evdev: u8) {
     if report.len() < 3 {
         return;
     }
     let buttons = report[0] & 0x07;
+    let old_buttons = state.prev[0] & 0x07;
     let dx = report[1] as i8 as i16;
     let dy = report[2] as i8 as i16;
-    // HID Y grows down; FerrumOS EV_MOUSE dy is positive up.
+    // HID Y grows down; FerrumOS EV_MOUSE dy is positive up.  Linux evdev
+    // REL_Y also grows down, so it gets `dy` unchanged.
     input::push_event(InputEvent::mouse(dx, -dy, buttons));
+    crate::evdev::push_rel(evdev, crate::evdev::REL_X, dx as i32);
+    crate::evdev::push_rel(evdev, crate::evdev::REL_Y, dy as i32);
+    for bit in 0..3u8 {
+        if (buttons ^ old_buttons) & (1 << bit) != 0 {
+            crate::evdev::push_key(
+                evdev,
+                crate::evdev::hid_button(bit),
+                if buttons & (1 << bit) != 0 { 1 } else { 0 },
+            );
+        }
+    }
+    crate::evdev::push_syn(evdev);
+    state.prev[0] = buttons;
 }
 
 /// Translate a HID keyboard usage ID to (FerrumOS event code, ASCII).
@@ -467,14 +530,15 @@ fn usage_char(usage: u8, shift: bool) -> (u8, u8) {
         0x2F => (b'[', b'{'),
         0x30 => (b']', b'}'),
         0x31 => (b'\\', b'|'),
-        0x32 => (b';', b':'),
-        0x33 => (b'\'', b'"'),
-        0x34 => (b'`', b'~'),
-        0x35 => (b',', b'<'),
-        0x36 => (b'.', b'>'),
-        0x37 => (b'/', b'?'),
-        0x38 => (0, 0), // Caps Lock: state tracked by the host, no ASCII
-        0x39 => (b' ', b' '),
+        0x32 => (b'#', b'~'),
+        0x33 => (b';', b':'),
+        0x34 => (b'\'', b'"'),
+        0x35 => (b'`', b'~'),
+        0x36 => (b',', b'<'),
+        0x37 => (b'.', b'>'),
+        0x38 => (b'/', b'?'),
+        0x39 => (0, 0), // Caps Lock: state tracked by the host, no ASCII
+        0x64 => (b'\\', b'|'),
         _ => (0, 0),
     };
     let ch = if shift { shifted } else { base };

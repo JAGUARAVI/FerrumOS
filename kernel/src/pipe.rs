@@ -31,6 +31,8 @@ pub const FD_UNIX: u8 = 5;
 pub const FD_MEMFD: u8 = 6;
 pub const FD_PTY_MASTER: u8 = 7;
 pub const FD_PTY_SLAVE: u8 = 8;
+/// Synthetic devtmpfs character device; `pipe` holds the devfs table id.
+pub const FD_DEV: u8 = 13;
 pub const FD_INOTIFY: u8 = 12;
 
 /// Per-fd flags stored in `sched::Fd::flags`.

@@ -25,6 +25,7 @@ pub enum FsKind {
     FerrumFs,
     Fat32,
     FerrumFs2,
+    Devtmpfs,
 }
 
 impl FsKind {
@@ -34,6 +35,7 @@ impl FsKind {
             FsKind::FerrumFs => "ferrumfs",
             FsKind::Fat32 => "fat32",
             FsKind::FerrumFs2 => "ferrumfs2",
+            FsKind::Devtmpfs => "devtmpfs",
         }
     }
 }
@@ -187,6 +189,7 @@ impl FsKind {
             FsKind::FerrumFs => 0x4645_524d, // "FERM"
             FsKind::Fat32 => 0x0000_4d44,    // MSDOS_SUPER_MAGIC
             FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
+            FsKind::Devtmpfs => 0x6465_7674,  // "devt"
         }
     }
 }
@@ -453,7 +456,7 @@ pub fn create(
     }
     let fs_kind = match kind {
         Some(k) => {
-            if k == FsKind::Mem {
+            if k == FsKind::Mem || k == FsKind::Devtmpfs {
                 return Err(Error::Invalid);
             }
             k
@@ -548,7 +551,7 @@ pub fn create(
                 let root = fs.root_ino();
                 (FsImpl::Ffs2(fs), root)
             }
-            FsKind::Mem => return Err(Error::Invalid),
+            FsKind::Mem | FsKind::Devtmpfs => return Err(Error::Invalid),
         };
         let mut m = Mount::empty();
         m.used = true;
@@ -577,6 +580,53 @@ pub fn create(
         m.fs = fs;
         mnt_at![idx] = m;
         Ok((idx as u8, root_id))
+    }
+}
+
+/// Register a synthetic, block-device-free filesystem instance (devtmpfs).
+/// It appears in the mount table and `mount` output, but path matching skips
+/// it: the nodes themselves live in the in-memory VFS tree and are never
+/// dispatched through [`FsImpl`].
+pub fn add_synthetic(
+    point: &str,
+    source: &str,
+    kind: FsKind,
+    root_node: u16,
+) -> Result<u8, &'static str> {
+    if !point.starts_with('/') || point.len() > MOUNT_PATH_MAX - 1 {
+        return Err("bad mount point");
+    }
+    if kind != FsKind::Devtmpfs {
+        return Err("not a synthetic filesystem");
+    }
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        if MOUNTS_PTR.is_null() {
+            return Err("mount table not initialised");
+        }
+        for j in 0..MAX_MOUNTS {
+            let m = &*mnt_get(j).unwrap();
+            if m.used && m.point_str_eq(point) {
+                return Err("mount point in use");
+            }
+        }
+        let idx = (1..MAX_MOUNTS)
+            .find(|&i| !mnt_at![i].used)
+            .ok_or("no free mount slots")?;
+        let mut m = Mount::empty();
+        m.used = true;
+        m.kind = kind;
+        let pb = point.as_bytes();
+        m.point[..pb.len()].copy_from_slice(pb);
+        m.point_len = pb.len() as u8;
+        let sb = source.as_bytes();
+        let sl = sb.len().min(MOUNT_SOURCE_MAX);
+        m.source[..sl].copy_from_slice(&sb[..sl]);
+        m.source_len = sl as u8;
+        m.rw = true;
+        m.root_node = root_node;
+        mnt_at![idx] = m;
+        Ok(idx as u8)
     }
 }
 
@@ -623,6 +673,17 @@ pub fn is_read_only(mount: u8) -> bool {
             .filter(|m| m.used)
             .map(|m| !m.rw)
             .unwrap_or(true)
+    }
+}
+
+/// True for the synthetic `/dev` instance, which cannot be unmounted.
+pub fn is_devtmpfs(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .filter(|m| m.used)
+            .map(|m| m.kind == FsKind::Devtmpfs)
+            .unwrap_or(false)
     }
 }
 
@@ -696,7 +757,7 @@ pub fn match_path(path: &[u8]) -> (u8, usize) {
         let mut best_len = 1usize;
         for i in 1..MAX_MOUNTS {
             let m = &*mnt_get(i).unwrap();
-            if !m.used || m.kind == FsKind::Mem {
+            if !m.used || m.kind == FsKind::Mem || m.kind == FsKind::Devtmpfs {
                 continue;
             }
             let plen = m.point_len as usize;
@@ -748,6 +809,9 @@ pub fn remove(mount: u8) -> Result<(), Error> {
         }
         {
             let m = &mut mnt_at![mount as usize];
+            if m.kind == FsKind::Devtmpfs {
+                return Err(Error::Busy);
+            }
             if m.refs != 0 {
                 return Err(Error::Busy);
             }

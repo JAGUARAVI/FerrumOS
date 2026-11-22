@@ -1180,17 +1180,35 @@ impl Controller {
         let layout = d.layout;
         match kind {
             usb_hid::HID_KEYBOARD => {
-                usb_hid::keyboard_report(&mut self.devices[i].state, &report[..actual]);
+                usb_hid::keyboard_report(
+                    &mut self.devices[i].state,
+                    &report[..actual],
+                    crate::evdev::DEV_USB_KEYBOARD,
+                );
             }
             usb_hid::HID_MOUSE => {
                 if layout.valid {
-                    usb_hid::generic_report(&layout, &report[..actual], &mut self.devices[i].state);
+                    usb_hid::generic_report(
+                        &layout,
+                        &report[..actual],
+                        &mut self.devices[i].state,
+                        crate::evdev::DEV_USB_POINTER,
+                    );
                 } else {
-                    usb_hid::boot_mouse_report(&report[..actual]);
+                    usb_hid::boot_mouse_report(
+                        &mut self.devices[i].state,
+                        &report[..actual],
+                        crate::evdev::DEV_USB_POINTER,
+                    );
                 }
             }
             usb_hid::HID_TABLET => {
-                usb_hid::generic_report(&layout, &report[..actual], &mut self.devices[i].state);
+                usb_hid::generic_report(
+                    &layout,
+                    &report[..actual],
+                    &mut self.devices[i].state,
+                    crate::evdev::DEV_USB_TABLET,
+                );
             }
             _ => {}
         }
@@ -3500,6 +3518,22 @@ pub fn init() {
 
 pub fn present() -> bool {
     PRESENT.load(Ordering::Relaxed)
+}
+
+/// True while an enumerated HID interface of `kind` exists.  Used by the
+/// devtmpfs/evdev layer to decide whether `/dev/input/eventN` should appear;
+/// hotplug therefore changes future `open` results but not an existing node.
+pub fn hid_present(kind: u8) -> bool {
+    if !present() || kind == usb_hid::HID_NONE {
+        return false;
+    }
+    let c = unsafe { &*core::ptr::addr_of!(CTRL) };
+    for d in c.devices.iter() {
+        if d.used && d.kind == kind && !d.is_storage {
+            return true;
+        }
+    }
+    false
 }
 
 /// Drain the event ring.  Called from the PIT at 1 kHz; it never blocks and

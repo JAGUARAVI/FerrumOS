@@ -61,6 +61,7 @@ const EFAULT: i64 = -5;
 const EAGAIN: i64 = -6;
 const EINTR: i64 = -7;
 const ENOSYS: i64 = -8;
+const ENODEV: i64 = -19;
 
 fn fd_err(err: sched::fdtable::FdError) -> i64 {
     use sched::fdtable::FdError;
@@ -552,6 +553,11 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
     };
     if vfs::is_dir(idx) {
         return EINVAL;
+    }
+    if vfs::node_is_dev(idx) {
+        // Device nodes are Linux-ABI objects; the native ABI has no filp
+        // dispatch for them.  Return ENODEV rather than opening an empty file.
+        return ENODEV;
     }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
@@ -1197,6 +1203,7 @@ unsafe fn sys_mounts(ptr: u64, max: usize) -> i64 {
             crate::mount::FsKind::FerrumFs => 1,
             crate::mount::FsKind::Fat32 => 2,
             crate::mount::FsKind::FerrumFs2 => 3,
+            crate::mount::FsKind::Devtmpfs => 4,
         };
         out[n].rw = s.rw as u8;
         out[n].refs = s.refs;

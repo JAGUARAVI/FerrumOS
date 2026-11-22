@@ -21,6 +21,7 @@ mod cred;
 mod e1000;
 mod diskfs;
 mod elf;
+mod evdev;
 mod fat32;
 mod ferrumfs;
 mod ffs2;
@@ -66,6 +67,7 @@ mod vmm;
 mod virtio_input;
 mod usb;
 mod usb_hid;
+mod devfs;
 
 use bootinfo::{BootInfo, BOOT_MAGIC};
 

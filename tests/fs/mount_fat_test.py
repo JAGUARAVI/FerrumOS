@@ -364,7 +364,7 @@ def main() -> int:
             cmd("cat /mnt/fat/NEWDIR/INNER2.TXT", ["nested-fat"])
             cmd("umount /mnt/fat", ["device busy", "EBUSY"])
             cmd("umount /mnt/fs2", ["device busy", "EBUSY"])
-            out = cmd("mounts", ["/disk", "/esp", "/mnt/fs2", "/mnt/fat", "/mnt/fat2", "6 mount(s)"])
+            out = cmd("mounts", ["/dev", "/disk", "/esp", "/mnt/fs2", "/mnt/fat", "/mnt/fat2", "7 mount(s)"])
             notes.append("boot 1 mounts:\n" + "\n".join(
                 line for line in out.splitlines() if line.startswith(("/", "MOUNT", "5 mount"))
             ))
@@ -397,7 +397,7 @@ def main() -> int:
             cmd2("cat /mnt/fat/ThisIsAVeryLongFileName.txt", ["lfn-created"])
             cmd2("cat /mnt/fat/NEWDIR/INNER2.TXT", ["nested-fat"])
             out = cmd2("ls /mnt/fat", ["Long File Name 2026.txt", "NEWDIR/"])
-            cmd2("mounts", ["5 mount(s)"])
+            cmd2("mounts", ["6 mount(s)"])
             notes.append("boot 2: all FerrumFS and FAT32 files survived reboot")
             q.shutdown()
         finally:

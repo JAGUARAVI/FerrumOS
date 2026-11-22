@@ -536,7 +536,7 @@ def session_valid_ata(fx, bad, notes, failures):
         out = cmd("mount ffs2 ata1m /mnt/bad-magic")
         expect(failures, out, "Corrupt", "bad magic")
         out = cmd("mounts")
-        expect_re(failures, out, r"4 mount\(s\)", "mount count after rejections")
+        expect_re(failures, out, r"5 mount\(s\)", "mount count after rejections")
         out = cmd("ls /mnt")
         for badname in ("bad-crc", "bad-magic"):
             if badname in out:
@@ -565,7 +565,7 @@ def session_corrupt_trees(bad, notes, failures):
             if PANIC.search(out):
                 failures.append(f"{label}: panic marker")
         out = q.send("mounts")
-        expect_re(failures, out, r"3 mount\(s\)", "mount count after corrupt trees")
+        expect_re(failures, out, r"4 mount\(s\)", "mount count after corrupt trees")
         notes.append("bad version/features/cyclic B-tree rejected with no mount entry")
     finally:
         q.stop()

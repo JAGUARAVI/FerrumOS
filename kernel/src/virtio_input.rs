@@ -374,6 +374,30 @@ pub fn poll() {
 }
 
 unsafe fn handle_wire(ev: InputEventWire) {
+    // Mirror the wire event into the Linux evdev node before the FerrumOS
+    // GUI translation: evdev wants raw ABS 0..32767 and the device's own
+    // EV_SYN boundaries, while the GUI wants framebuffer pixels.
+    match ev.type_ {
+        EV_ABS => crate::evdev::push_abs(
+            crate::evdev::DEV_VIRTIO_TABLET,
+            ev.code,
+            ev.value as i32,
+        ),
+        EV_REL => crate::evdev::push_rel(
+            crate::evdev::DEV_VIRTIO_TABLET,
+            ev.code,
+            ev.value as i32,
+        ),
+        EV_KEY => crate::evdev::push_key(
+            crate::evdev::DEV_VIRTIO_TABLET,
+            ev.code,
+            ev.value as i32,
+        ),
+        EV_SYN if ev.code == SYN_REPORT => {
+            crate::evdev::push_syn(crate::evdev::DEV_VIRTIO_TABLET)
+        }
+        _ => {}
+    }
     match ev.type_ {
         EV_ABS => match ev.code {
             ABS_X => {
