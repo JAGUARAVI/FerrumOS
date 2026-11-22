@@ -164,6 +164,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "statx_probe.c"), "-o", statxprobe],
             check=True,
         )
+        selectprobe = os.path.join(work, "selectprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
+            check=True,
+        )
         fdprobe = os.path.join(work, "fdtable")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -182,6 +188,7 @@ def main() -> int:
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
             (statxprobe, "/bin/statxprobe"),
+            (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
@@ -306,6 +313,16 @@ def main() -> int:
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_statx):
                 failures.append("statx probe did not exit 0")
 
+            q.send("linux-dyn /disk/bin/selectprobe")
+            out_sel = q.read_until(rb"ferrum:/# ", 90)
+            transcript.append(out_sel)
+            if b"SELECT-OK" not in out_sel:
+                failures.append(
+                    "select probe: SELECT-OK missing; got:\n"
+                    + out_sel.decode("utf-8", "replace")[-700:])
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
+                failures.append("select probe did not exit 0")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -361,6 +378,7 @@ def main() -> int:
     print("  PASS CLOCK_REALTIME/gettimeofday/time wall clock and nanosleep")
     print("  PASS getdents64/*at/prctl/getrusage/sysinfo")
     print("  PASS statx/getcpu/membarrier/sched_setaffinity")
+    print("  PASS select/pselect6 pipe readiness and EBADF")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

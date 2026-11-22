@@ -2729,6 +2729,159 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
     }
 }
 
+
+const FD_SET_BYTES: usize = 128; // 1024 fds
+
+fn fdset_test(set: &[u8; FD_SET_BYTES], fd: usize) -> bool {
+    set[fd / 8] & (1 << (fd % 8)) != 0
+}
+
+fn fdset_set(set: &mut [u8; FD_SET_BYTES], fd: usize) {
+    set[fd / 8] |= 1 << (fd % 8);
+}
+
+unsafe fn copy_fdset(pml4: u64, ptr: u64, out: &mut [u8; FD_SET_BYTES]) -> Result<bool, i64> {
+    if ptr == 0 {
+        out.fill(0);
+        Ok(false)
+    } else {
+        copy_from_user(pml4, ptr, out).map_err(|e| e as i64)?;
+        Ok(true)
+    }
+}
+
+/// Common select/pselect loop.  `deadline` is absolute PIT ticks; `timeout_zero`
+/// makes it a non-blocking poll.  Sets are only written back once ready (or
+/// cleared on timeout/EINTR), matching Linux.
+unsafe fn select_common(
+    pml4: u64,
+    nfds: usize,
+    read_ptr: u64,
+    write_ptr: u64,
+    except_ptr: u64,
+    timeout_ms: u64,
+    timeout_zero: bool,
+) -> i64 {
+    if nfds > 1024 {
+        return EINVAL as i64;
+    }
+    let deadline = crate::pit::ticks().saturating_add(timeout_ms);
+    loop {
+        let mut rin = [0u8; FD_SET_BYTES];
+        let mut win = [0u8; FD_SET_BYTES];
+        let mut ein = [0u8; FD_SET_BYTES];
+        let had_r = match copy_fdset(pml4, read_ptr, &mut rin) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let had_w = match copy_fdset(pml4, write_ptr, &mut win) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let had_e = match copy_fdset(pml4, except_ptr, &mut ein) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut rout = [0u8; FD_SET_BYTES];
+        let mut wout = [0u8; FD_SET_BYTES];
+        let mut eout = [0u8; FD_SET_BYTES];
+        let mut count = 0i64;
+        for fd in 0..nfds {
+            let Some((r, w, hup)) = fd_readiness(fd as i32) else {
+                return EBADF as i64;
+            };
+            if had_r && fdset_test(&rin, fd) && (r || hup) {
+                fdset_set(&mut rout, fd);
+                count += 1;
+            }
+            if had_w && fdset_test(&win, fd) && w {
+                fdset_set(&mut wout, fd);
+                count += 1;
+            }
+            if had_e && fdset_test(&ein, fd) && hup {
+                fdset_set(&mut eout, fd);
+                count += 1;
+            }
+        }
+        if count > 0 {
+            if had_r && write_user(pml4, read_ptr, &rout).is_err() {
+                return EFAULT as i64;
+            }
+            if had_w && write_user(pml4, write_ptr, &wout).is_err() {
+                return EFAULT as i64;
+            }
+            if had_e && write_user(pml4, except_ptr, &eout).is_err() {
+                return EFAULT as i64;
+            }
+            return count;
+        }
+        if timeout_zero || crate::pit::ticks() >= deadline {
+            if had_r && write_user(pml4, read_ptr, &[0u8; FD_SET_BYTES]).is_err() {
+                return EFAULT as i64;
+            }
+            if had_w && write_user(pml4, write_ptr, &[0u8; FD_SET_BYTES]).is_err() {
+                return EFAULT as i64;
+            }
+            if had_e && write_user(pml4, except_ptr, &[0u8; FD_SET_BYTES]).is_err() {
+                return EFAULT as i64;
+            }
+            return 0;
+        }
+        if signal_pending() {
+            return EINTR as i64;
+        }
+        block_ticks(2);
+    }
+}
+
+/// select(2): timeval timeout and three fd_sets.
+fn sys_select(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let nfds = r.rdi as usize;
+    let mut timeout_ms = 60_000u64;
+    let mut zero = false;
+    if r.r8 != 0 {
+        let mut tv = [0u8; 16];
+        if unsafe { copy_from_user(pml4, r.r8, &mut tv) }.is_err() {
+            return EFAULT as i64;
+        }
+        let sec = i64::from_le_bytes(tv[0..8].try_into().unwrap());
+        let usec = i64::from_le_bytes(tv[8..16].try_into().unwrap());
+        if sec < 0 || usec < 0 || usec >= 1_000_000 {
+            return EINVAL as i64;
+        }
+        timeout_ms = (sec as u64).saturating_mul(1000).saturating_add((usec as u64) / 1000);
+        zero = sec == 0 && usec == 0;
+    }
+    unsafe {
+        select_common(pml4, nfds, r.rsi, r.rdx, r.r10, timeout_ms, zero)
+    }
+}
+
+/// pselect6(2): timespec timeout, three fd_sets, optional sigmask ignored.
+fn sys_pselect6(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let nfds = r.rdi as usize;
+    let mut timeout_ms = 60_000u64;
+    let mut zero = false;
+    if r.r8 != 0 {
+        let mut ts = [0u8; 16];
+        if unsafe { copy_from_user(pml4, r.r8, &mut ts) }.is_err() {
+            return EFAULT as i64;
+        }
+        let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap());
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL as i64;
+        }
+        timeout_ms = (sec as u64).saturating_mul(1000).saturating_add((nsec as u64) / 1_000_000);
+        zero = sec == 0 && nsec == 0;
+    }
+    unsafe {
+        select_common(pml4, nfds, r.rsi, r.rdx, r.r10, timeout_ms, zero)
+    }
+}
+
 /// ppoll(fds, nfds, timeout_timespec *, sigmask, sigsetsize).
 fn sys_ppoll(r: &LinuxRegs) -> i64 {
     const MAX_NFDS: usize = 1024;
@@ -6846,6 +6999,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         20 => sys_writev(regs),
         21 => sys_access(regs),
         40 => sys_sendfile(regs),
+        23 => sys_select(regs),
+        270 => sys_pselect6(regs),
         22 => {
             let saved = regs.rsi;
             regs.rsi = 0;

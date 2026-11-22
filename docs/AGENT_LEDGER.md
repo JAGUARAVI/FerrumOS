@@ -66,6 +66,7 @@ reports but are part of the verified baseline.
 | L9 | Desktop filesystem UX | `touch`/`mv`/`mkdir`/`rm` in the GUI terminal; Files `/etc` preview; Files `r` rename via `SYS_RENAME`; `user/gui/test_gui.py` **PASS** (GUI rename serial evidence) |
 | L10 | Native clipboard | `SYS_CLIPBOARD_SET`/`GET` (43/44), bounded 4 KiB, terminal `copy`/`paste`, apitest round-trip/oversize check |
 | L11 | DHCP lease/renew | Lease/server options parsed, `net` remaining lease, `dhcp renew` REQUEST/ACK; `tests/net/net_test.py` PASS |
+| L12 | Linux select/pselect6 | fd_set readiness over pipes/PTYs, zero timeout, EBADF invalid fd; glibc `select_probe` PASS |
 
 ## Cross-cutting findings from reports
 
