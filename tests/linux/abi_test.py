@@ -299,6 +299,13 @@ def main() -> int:
              "-o", passwdprobe],
             check=True,
         )
+        modernprobe = os.path.join(work, "modernprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "modern_probe.c"),
+             "-o", modernprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -328,6 +335,7 @@ def main() -> int:
             (utimeprobe, "/bin/utimeprobe"),
             (passwdprobe, "/bin/passwdprobe"),
             (nss_files, "/lib/libnss_files.so.2"),
+            (modernprobe, "/bin/modernprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -647,6 +655,24 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out6):
                 failures.append("fd table probe did not exit 0")
 
+            # Modern ABI: signalfd4/signalfd, openat2, clone3, pidfd_getfd,
+            # epoll level readiness plus explicit EPOLLET refusal.
+            q.send("linux /disk/bin/modernprobe")
+            out_modern = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_modern)
+            for marker in (b"SIGNALFD-OK", b"OPENAT2-OK", b"CLONE3-OK",
+                           b"PIDFD-GETFD-OK", b"EPOLL-OK", b"MODERN-OK"):
+                if marker not in out_modern:
+                    failures.append(
+                        "modern probe: " + marker.decode() + " missing; got:\n"
+                        + out_modern.decode("utf-8", "replace")[-1800:])
+            if b"MODERN-FAIL" in out_modern or b"MODERN-MISMATCH" in out_modern:
+                failures.append(
+                    "modern probe reported a failure; got:\n"
+                    + out_modern.decode("utf-8", "replace")[-1800:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_modern):
+                failures.append("modern probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -769,6 +795,11 @@ def main() -> int:
     print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
     print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
+    print("  PASS signalfd/signalfd4: SIGUSR1/SIGCHLD siginfo, mask update, poll/epoll, EAGAIN/EINVAL/EBADF")
+    print("  PASS openat2: open_how decode, O_CREAT relative dirfd, size/tail/resolve validation")
+    print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
+    print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
+    print("  PASS epoll: level-triggered readiness repeats, EPOLLET/EPOLLONESHOT refused with EOPNOTSUPP")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

@@ -233,6 +233,7 @@ pub unsafe fn release_kind(kind: u8, id: u8) {
         net::FD_SOCKET => net::socket_close(id),
         pipe::FD_INOTIFY => crate::inotify::release(id),
         pipe::FD_PIDFD => crate::pidfd::release(id),
+        pipe::FD_SIGNALFD => crate::linux::signalfd_release(id),
         _ => {}
     }
 }
@@ -722,6 +723,69 @@ pub unsafe fn dup_from(
         };
     }
     Ok(fd as i32)
+}
+
+/// Cross-table duplicate for `pidfd_getfd`: install `oldfd` from the source
+/// table into the destination table.  The source description is referenced
+/// under the source lock and the destination is locked separately, so no two
+/// table locks are ever held at once.  The caller is responsible for the
+/// source table's lifetime (pidfd_getfd holds a table reference).
+pub unsafe fn dup_between(
+    dst: *mut FdTable,
+    src: *mut FdTable,
+    oldfd: i32,
+    min: u32,
+    cloexec: bool,
+) -> FdResult<i32> {
+    if dst.is_null() || src.is_null() || oldfd < 0 || oldfd as u32 >= FD_HARD_MAX {
+        return Err(FdError::BadF);
+    }
+    let open = {
+        let _g = (*src).lock.lock();
+        if (*src).magic != TABLE_MAGIC {
+            return Err(FdError::BadF);
+        }
+        let e = entry_locked(src, oldfd as u32);
+        if !entry_valid(e) {
+            return Err(FdError::BadF);
+        }
+        let open = (*e).open;
+        (*open).refs.fetch_add(1, Ordering::Relaxed);
+        open
+    };
+    let result = {
+        let _g = (*dst).lock.lock();
+        if (*dst).magic != TABLE_MAGIC {
+            Err(FdError::BadF)
+        } else if min >= (*dst).soft_limit {
+            Err(if min == FD_MIN_ALLOC {
+                FdError::MFile
+            } else {
+                FdError::Inval
+            })
+        } else if let Some(fd) = find_free(dst, min) {
+            let flags = if cloexec { FD_CLOEXEC } else { 0 };
+            match store_locked(dst, fd, open, flags) {
+                Ok(_) => {
+                    if min <= (*dst).hint {
+                        (*dst).hint = if fd + 1 >= (*dst).soft_limit {
+                            (*dst).soft_limit
+                        } else {
+                            fd + 1
+                        };
+                    }
+                    Ok(fd as i32)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Err(FdError::MFile)
+        }
+    };
+    if result.is_err() {
+        (*open).refs.fetch_sub(1, Ordering::AcqRel);
+    }
+    result
 }
 
 /// `dup2`/`dup3`: duplicate `oldfd` to exactly `newfd`, atomically closing the

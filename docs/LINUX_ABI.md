@@ -132,9 +132,14 @@ linux: pid 2 exited (0)
 * `pidfd_open(pid, 0)` returns a CLOEXEC process handle; the bounded table
   records `(pid, tid)` so a reused pid does not retarget an old handle.
   `pidfd_send_signal` accepts a NULL siginfo and flags 0 and uses the normal
-  signal queue. The handle is readable through `poll`/`epoll` once the target
+  signal queue. `pidfd_getfd(pidfd, targetfd, 0)` duplicates a target
+  descriptor into the caller's table with `FD_CLOEXEC` set; permission is the
+  bounded rule "caller euid is root or equals the target euid" (there is no
+  yama/LSM/dumpable/`no_new_privs` model). A reaped or reused target is
+  `ESRCH`, a non-pidfd argument is `EINVAL`, and nonzero flags are `EINVAL`.
+  The handle is readable through `poll`/`epoll` once the target
   is a zombie or its slot is reused, and `waitid(P_PIDFD, ...)` reaps it.
-  `pidfd_getfd`, `CLONE_PIDFD`, pidfd ioctls and a non-NULL siginfo are not
+  `CLONE_PIDFD`, pidfd ioctls and a non-NULL siginfo are not
   implemented; `read` on a pidfd returns `EINVAL`.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
   the kernel-image page tables private to each Linux PML4, and their page
@@ -193,7 +198,8 @@ read-only initrd data.
 `getgroups`/`setgroups`,
 `getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous,
 file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
-`mprotect`, `brk`, `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`,
+`mprotect`, `brk`, `pidfd_open`, `pidfd_send_signal`, `pidfd_getfd`,
+`signalfd`/`signalfd4`, `openat2`, `clone3`, `waitid(P_PIDFD)`,
 `clone` (thread, fork-like deep copy and vfork forms),
 `fork`, `vfork`, `execve`/`execveat` (static, PIE, ld.so and `#!`), `wait4`,
 `exit`/`exit_group`, `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`,
@@ -248,6 +254,182 @@ interpreters can receive a script path or `-e EXPR`. Process, signal,
 descriptor and multiplexing semantics (fork/vfork, execve, wait4, signals,
 pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
 [`PROCESS_ABI.md`](PROCESS_ABI.md).
+
+## Modern ABI additions: signalfd4, openat2, clone3, pidfd_getfd
+
+These calls are implemented in `kernel/src/linux.rs` and exercised in the same
+`make test-linux` boot by `tests/linux/modern_probe.c`. The probe prints
+`SIGNALFD-OK`, `OPENAT2-OK`, `CLONE3-OK`, `PIDFD-GETFD-OK`, `EPOLL-OK` and
+`MODERN-OK`; the harness fails on `MODERN-FAIL`/`MODERN-MISMATCH`.
+
+### signalfd4 (289) and signalfd (282)
+
+* `signalfd4(fd, mask, sizemask, flags)` and the legacy 3-argument
+  `signalfd(fd, mask, sizemask)` create a signalfd when `fd == -1` and update
+  the mask of an existing signalfd otherwise. `sizemask` must be exactly 8
+  (`sizeof(sigset_t)` on x86_64); anything else is `EINVAL`.
+* Supported flags are `SFD_NONBLOCK` (`O_NONBLOCK`, `0x800`) and
+  `SFD_CLOEXEC` (`O_CLOEXEC`, `0x80000`). Other bits are `EINVAL`. On an
+  existing descriptor `SFD_NONBLOCK` is OR-ed into the open-file status and
+  `SFD_CLOEXEC` is set on the descriptor.
+* Bits for signal 0, `SIGKILL` and `SIGSTOP` are cleared from the mask, like
+  Linux. The mask is per open-file description (`kernel/src/pipe.rs`
+  `FD_SIGNALFD = 15`), so `dup`/`fork` share it and closing the last
+  description frees the slot.
+* `read(fd, buf, len)` requires `len >= 128` (`EINVAL` otherwise) and returns
+  exactly one **128-byte `struct signalfd_siginfo`** per call:
+  `ssi_signo` at offset 0, `ssi_errno` at 4, `ssi_code` at 8, `ssi_pid` at 12,
+  `ssi_uid` at 16, `ssi_status` at 40, `ssi_ptr` at 48, `ssi_utime` at 56,
+  `ssi_stime` at 64, `ssi_addr` at 72, `ssi_addr_lsb` at 80,
+  `ssi_syscall` at 84, `ssi_call_addr` at 88, `ssi_arch` at 96.
+  The **only per-signal detail the kernel retains is the pending bitmask**
+  (`SigState::pending`), so `ssi_signo` is exact while `ssi_errno = 0`,
+  `ssi_code = SI_USER (0)`, `ssi_pid = 0` and the payload fields are zero.
+  There is no siginfo/RT queue; `SIGCHLD` does not carry `CLD_EXITED` or the
+  child pid here. This is a deliberate, documented limitation.
+* Reading dequeues the lowest pending signal selected by the fd mask. A
+  nonblocking fd returns `EAGAIN` when none is pending; a blocking read sleeps
+  and returns `EINTR` when an unrelated unblocked signal is pending. A user
+  copy fault restores the pending bit and returns `EFAULT`.
+* `poll`/`select`/`epoll` report the fd readable when
+  `pending & fd_mask != 0`.
+* Interaction with `rt_sigprocmask`: signals must normally be blocked in the
+  process, otherwise `deliver_pending` may consume them before user space
+  reads the signalfd. The implementation does not silently block signals; the
+  caller does, as on Linux.
+* Negative paths proven: `read` with `len < 128` -> `EINVAL`, bad flags ->
+  `EINVAL`, a non-signalfd/closed fd -> `EBADF`, nonblocking empty read ->
+  `EAGAIN`.
+
+### openat2 (437)
+
+`struct open_how` is exactly 24 bytes:
+
+| offset | field | type |
+| --- | --- | --- |
+| 0 | `flags` | `u64` |
+| 8 | `mode` | `u64` |
+| 16 | `resolve` | `u64` |
+
+* `size < 24` -> `EINVAL`; `size > 24` is accepted only when every trailing
+  byte is zero, otherwise `E2BIG` (the zero scan is bounded to 4 KiB, after
+  which `E2BIG` is returned). An unreadable `open_how` -> `EFAULT`.
+* `mode` must be zero unless `O_CREAT` is present, and must fit `0o7777`;
+  otherwise `EINVAL`.
+* Supported `flags`: access mode, `O_CREAT`, `O_EXCL`, `O_NOCTTY`, `O_TRUNC`,
+  `O_APPEND`, `O_NONBLOCK`, `O_DSYNC`, `O_LARGEFILE`, `O_DIRECTORY`,
+  `O_NOFOLLOW`, `O_NOATIME`, `O_CLOEXEC` and `O_SYNC`. Unknown bits ->
+  `EINVAL`. Known but unimplemented `O_PATH`, `O_TMPFILE` and `O_DIRECT` ->
+  `EOPNOTSUPP`.
+* `resolve` accepts `RESOLVE_NO_SYMLINKS (0x04)`, `RESOLVE_BENEATH (0x08)`
+  and `RESOLVE_CACHED (0x20)`; `RESOLVE_CACHED` is a no-op performance hint.
+  Unknown bits -> `EINVAL`. `RESOLVE_NO_XDEV (0x01)`,
+  `RESOLVE_NO_MAGICLINKS (0x02)` and `RESOLVE_IN_ROOT (0x10)` need
+  per-component mount/magic-link tracking the VFS does not expose, so they
+  return `EOPNOTSUPP`.
+* `RESOLVE_NO_SYMLINKS` is a **bounded final-component check**: the joined
+  path is looked up with `lookup_nofollow_result` and a symlink final
+  component returns `ELOOP`; intermediate symlinks are not inspected.
+  `RESOLVE_BENEATH` rejects an absolute path or any `..` component with
+  `EXDEV`; it does not inspect symlink targets.
+* After validation the call funnels into the normal `openat` implementation,
+  so relative `dirfd`/`AT_FDCWD`, `O_CREAT`, DAC and pseudo-path handling are
+  identical. Proven: `O_CREAT` relative to a directory fd, absolute
+  `O_RDONLY`, a zero tail of a larger size, nonzero tail `E2BIG`, short size
+  `EINVAL`, unknown flag/resolve `EINVAL`, `O_PATH`/`RESOLVE_IN_ROOT`/
+  `RESOLVE_NO_XDEV` `EOPNOTSUPP`, `RESOLVE_BENEATH` absolute/`..` `EXDEV`,
+  symlink + `RESOLVE_NO_SYMLINKS` `ELOOP`, and following the same symlink
+  without the flag.
+
+### clone3 (435)
+
+`struct clone_args` version 0/1/2 is 88 bytes:
+
+| offset | field | offset | field |
+| --- | --- | --- | --- |
+| 0 | `flags` | 48 | `stack_size` |
+| 8 | `pidfd` | 56 | `tls` |
+| 16 | `child_tid` | 64 | `set_tid` |
+| 24 | `parent_tid` | 72 | `set_tid_size` |
+| 32 | `exit_signal` | 80 | `cgroup` |
+| 40 | `stack` | | |
+
+* `size < 64` -> `EINVAL`; fields beyond the supplied size are zero; a
+  `size > 88` must have zero trailing bytes (`E2BIG` otherwise, bounded scan).
+* `flags` bits 0..7 are reserved in clone3 and rejected with `EINVAL`; the
+  exit signal must be passed in `exit_signal`. Supported flags are
+  `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
+  `CLONE_SYSVSEM`, `CLONE_SETTLS`, `CLONE_PARENT_SETTID`,
+  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID` and `CLONE_VFORK`.
+* Known-but-missing flags (`CLONE_PIDFD`, `CLONE_PARENT`, `CLONE_PTRACE`,
+  namespace flags, `CLONE_IO`, `CLONE_CLEAR_SIGHAND`,
+  `CLONE_INTO_CGROUP`, ...) return `EOPNOTSUPP`; truly unknown bits return
+  `EINVAL`. A non-NULL `pidfd` field is ignored unless `CLONE_PIDFD` is set
+  (glibc fills it unconditionally for `pthread_create`). `set_tid`/
+  `set_tid_size` and `cgroup` are `EOPNOTSUPP` when used.
+* `exit_signal` must be 0 for `CLONE_THREAD`; fork-like clones accept 0 or
+  `SIGCHLD`. A different exit signal returns `EOPNOTSUPP` because the fork
+  path always reports `SIGCHLD`.
+* `stack`/`stack_size` must both be zero or both nonzero; a nonzero size must
+  be at least 128 and 16-byte aligned. The child stack pointer is
+  `stack + stack_size` (clone3 semantics, unlike clone's stack top). Overflow
+  is `EINVAL`. The decoded clone is handed to the existing clone/fork/vfork
+  path.
+* **Registers**: a `CLONE_THREAD` child resumes at the syscall return address
+  with the caller's general registers intact and `RAX = 0`, as Linux does.
+  This is required by glibc's clone3 wrapper, which keeps the start routine
+  in `RDX` and its argument in `R8` across `syscall`. The thread-spawn path
+  now uses `create_user_frame`/`fork_child_regs` instead of the
+  zeroed-register `create_user` path; legacy `clone` still works because
+  glibc's clone wrapper stores its start routine on the new stack.
+* Proven: a thread-like `CLONE_VM|CLONE_THREAD` child runs and sets a shared
+  flag; a fork-like clone with `exit_signal=SIGCHLD` exits 42 and `waitpid`
+  observes it; short size, CSIGNAL-in-flags, unknown flag, thread-with-exit-
+  signal and `set_tid`/`CLONE_PIDFD` return the documented errors.
+  `test-threads` and `tests/linux/fdtable.c` `pthread_create` exercise
+  glibc's real clone3 path.
+
+### pidfd_getfd (438)
+
+`pidfd_getfd(pidfd, targetfd, flags)` with `flags == 0` duplicates
+`targetfd` from the process captured by `pidfd` into the caller's descriptor
+table. The new descriptor has `FD_CLOEXEC` set. The source and destination
+tables are locked separately (`fdtable::dup_between`), so no cross-table lock
+nesting exists. A closed `targetfd` is `EBADF`; a non-pidfd first argument is
+`EINVAL`; a target that exited or whose pid slot was reused is `ESRCH`;
+nonzero flags are `EINVAL`.
+
+Permission is a **bounded subset of Linux's
+`PTRACE_MODE_ATTACH_REALCREDS`**: the caller must be root (`euid == 0`) or
+have the same effective uid as the target. There is no yama/LSM, `dumpable`,
+seccomp or `no_new_privs` interaction. Proven for the self case: content is
+read back through the duplicate, the `FD_CLOEXEC` bit is set, and the error
+paths above are checked.
+
+### epoll and EPOLLET
+
+The epoll implementation is a bounded polling wait loop over registered
+descriptors. `epoll_ctl` now validates that the target descriptor is open
+(`EBADF`) and refuses `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` with
+`EOPNOTSUPP`. It does this instead of silently treating `EPOLLET` as
+level-triggered: polling cannot observe a ready -> not-ready -> ready
+transition that happens between two `epoll_wait` calls, so real edge
+semantics would be wrong. Level-triggered readiness, `EPOLLIN`/`EPOLLOUT`/
+`EPOLLHUP`, `epoll_wait`/`epoll_pwait` and `EPOLL_CTL_ADD/MOD/DEL` remain
+supported and are exercised by the probe and the IPC suite.
+
+### Assessed but not implemented
+
+* `process_madvise (440)` remains `ENOSYS`: it needs iovec decoding plus a
+  pidfd permission model and per-process mm advice, and the merged pidfd /
+  memory ABI should not be destabilized for it.
+* Signalfd does not expose a real signal queue or `siginfo` payloads (above).
+* `pidfd_getfd` has no full ptrace credential/LSM model.
+* `openat2` `RESOLVE_NO_XDEV`/`RESOLVE_NO_MAGICLINKS`/`RESOLVE_IN_ROOT` and
+  intermediate-symlink tracking under `RESOLVE_NO_SYMLINKS` are not
+  implemented.
+* `CLONE_PIDFD`, clone3 `set_tid`, `cgroup` and non-`SIGCHLD` exit signals
+  are not implemented.
 
 ## File timestamps: stat/statx, utimensat and futimens
 
@@ -356,9 +538,11 @@ change that. The measured dependency and syscall evidence in
   pages with COW/REF accounting; shared-file cache pages and memfd mapping
   refcounts are released at address-space teardown. Threads, real futex,
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
-  wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd and timerfd
-  now work. There is still no tty job control or termios signal delivery, no
-  edge-triggered epoll, no rusage/waitid, and no file locks.
+  wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd, timerfd,
+  `signalfd`, `openat2`, `clone3` and `pidfd_getfd` now work. There is still
+  no tty job control or termios signal delivery, no real edge-triggered
+  epoll (`EPOLLET` is refused with `EOPNOTSUPP`), no rusage/waitid, and no
+  file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (anonymous demand paging and COW fork now exist, but libxul needs
@@ -437,8 +621,8 @@ smaller embedding candidate. Neither is embedded in the in-tree browser yet.
 ## Reproduce
 
 ```sh
-make test-linux     # fixture + static/dynamic/PIE glibc + ld.so, BIOS, TCG
-make test-threads   # glibc pthreads: clone/futex/TLS/condvar
+make test-linux     # fixture + static/dynamic/PIE glibc + ld.so + modern ABI probe, BIOS, TCG
+make test-threads   # glibc pthreads: clone3/clone/futex/TLS/condvar
 make test-net       # e1000, ARP, ICMP, DNS, TCP, HTTP
 make test-fs        # FerrumFS persistence across reboot
 make test-browser   # HTML/CSS, HTTP, links, scrolling, screenshots

@@ -35,6 +35,8 @@ pub const FD_PTY_SLAVE: u8 = 8;
 pub const FD_DEV: u8 = 13;
 /// Linux pidfd process handle; `pipe` is the pidfd table slot.
 pub const FD_PIDFD: u8 = 14;
+/// Linux signalfd; `pipe` is the signalfd table slot.
+pub const FD_SIGNALFD: u8 = 15;
 pub const FD_INOTIFY: u8 = 12;
 
 /// Per-fd flags stored in `sched::Fd::flags`.

@@ -68,12 +68,15 @@ const EFAULT: i32 = -14;
 const EINVAL: i32 = -22;
 const EBADF: i32 = -9;
 const ENOEXEC: i32 = -8;
+const E2BIG: i32 = -7;
 const EIO: i32 = -5;
 const EAGAIN: i32 = -11;
 const EINTR: i32 = -4;
 const ECHILD: i32 = -10;
 const ENXIO: i32 = -6;
 const EACCES: i32 = -13;
+const EPERM: i32 = -1;
+const EXDEV: i32 = -18;
 const ENODEV: i32 = -19;
 const ENOTDIR: i32 = -20;
 const EISDIR: i32 = -21;
@@ -87,7 +90,6 @@ const ESPIPE: i32 = -29;
 const ESTALE: i32 = -116;
 const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
-const EPERM: i32 = -1;
 const EBUSY: i32 = -16;
 const EFBIG: i32 = -27;
 const ENOSPC: i32 = -28;
@@ -2121,6 +2123,9 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             }
             FD_EPOLL => EINVAL as i64,
             crate::pipe::FD_PIDFD => EINVAL as i64,
+            crate::pipe::FD_SIGNALFD => {
+                read_signalfd((*open).pipe, open, pml4, ptr, len)
+            }
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -3657,6 +3662,155 @@ fn sys_openat(r: &LinuxRegs) -> i64 {
     unsafe { do_open(pml4, r.rdi as i32, r.rsi, r.rdx, r.r10) }
 }
 
+/// `openat2(2)`: decode `struct open_how { u64 flags; u64 mode; u64 resolve; }`
+/// (24 bytes) and hand the effective open to the existing `openat` path.
+///
+/// Honest bounds:
+/// * `RESOLVE_NO_SYMLINKS` checks the final resolved component only; the VFS
+///   lookup helper does not expose intermediate components.
+/// * `RESOLVE_BENEATH` rejects an absolute path and any `..` component; it
+///   does not inspect where a symlink points.
+/// * `RESOLVE_NO_XDEV`, `RESOLVE_NO_MAGICLINKS` and `RESOLVE_IN_ROOT` need
+///   per-component mount/magic-link tracking this VFS does not have, so they
+///   return EOPNOTSUPP instead of pretending.
+/// * `RESOLVE_CACHED` is a performance hint with no observable result here;
+///   it is accepted as a no-op.
+fn sys_openat2(r: &LinuxRegs) -> i64 {
+    const OPEN_HOW_SIZE: u64 = 24;
+    const O_EXCL: u64 = 0x80;
+    const O_DSYNC: u64 = 0x1000;
+    const O_LARGEFILE: u64 = 0x8000;
+    const O_NOATIME: u64 = 0x40000;
+    const O_SYNC: u64 = 0x101000;
+    const O_DIRECT: u64 = 0x4000;
+    const O_PATH: u64 = 0x200000;
+    const O_TMPFILE: u64 = 0x410000;
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_IN_ROOT: u64 = 0x10;
+    const RESOLVE_CACHED: u64 = 0x20;
+
+    if r.r10 < OPEN_HOW_SIZE {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut b = [0u8; OPEN_HOW_SIZE as usize];
+    if r.rdx == 0 || unsafe { copy_from_user(pml4, r.rdx, &mut b) }.is_err() {
+        return EFAULT as i64;
+    }
+    // A larger `size` is allowed only when the trailing bytes are zero, like
+    // Linux's copy_struct_from_user.  The scan is bounded so a hostile size
+    // cannot pin the single CPU in a user-memory loop.
+    if r.r10 > OPEN_HOW_SIZE {
+        let extra = r.r10 - OPEN_HOW_SIZE;
+        if extra > 4096 {
+            return E2BIG as i64;
+        }
+        let mut off = 0u64;
+        while off < extra {
+            let n = (extra - off).min(64) as usize;
+            let mut chunk = [0u8; 64];
+            if unsafe { copy_from_user(pml4, r.rdx + OPEN_HOW_SIZE + off, &mut chunk[..n]) }
+                .is_err()
+            {
+                return EFAULT as i64;
+            }
+            if chunk[..n].iter().any(|&x| x != 0) {
+                return E2BIG as i64;
+            }
+            off += n as u64;
+        }
+    }
+    let flags = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let mode = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let resolve = u64::from_le_bytes(b[16..24].try_into().unwrap());
+
+    let allowed = fdtable::O_ACCMODE as u64
+        | O_CREAT
+        | O_EXCL
+        | O_NOCTTY
+        | O_TRUNC
+        | O_APPEND
+        | O_NONBLOCK
+        | O_DSYNC
+        | O_LARGEFILE
+        | O_DIRECTORY
+        | O_NOFOLLOW
+        | O_NOATIME
+        | O_CLOEXEC
+        | O_SYNC;
+    let unsupported = flags & (O_PATH | O_TMPFILE | O_DIRECT);
+    let unknown = flags & !(allowed | O_PATH | O_TMPFILE | O_DIRECT);
+    if unknown != 0 {
+        return EINVAL as i64;
+    }
+    if unsupported != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    if mode & !0o7777 != 0 {
+        return EINVAL as i64;
+    }
+    if mode != 0 && flags & O_CREAT == 0 {
+        return EINVAL as i64;
+    }
+    if resolve & !(RESOLVE_NO_XDEV
+        | RESOLVE_NO_MAGICLINKS
+        | RESOLVE_NO_SYMLINKS
+        | RESOLVE_BENEATH
+        | RESOLVE_IN_ROOT
+        | RESOLVE_CACHED)
+        != 0
+    {
+        return EINVAL as i64;
+    }
+    if resolve & (RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_IN_ROOT) != 0 {
+        return EOPNOTSUPP as i64;
+    }
+
+    // Read the caller-visible path for the bounded resolve checks.  A relative
+    // path is interpreted against `dirfd`, so it is not "beneath" that fd when
+    // it is absolute; the joined absolute path is used for symlink checks.
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let user_path = unsafe { path_str(&raw, n) };
+    if user_path.is_empty() {
+        return ENOENT as i64;
+    }
+    if resolve & RESOLVE_BENEATH != 0 {
+        if user_path[0] == b'/' {
+            return EXDEV as i64;
+        }
+        if user_path.split(|&c| c == b'/').any(|c| c == b"..") {
+            return EXDEV as i64;
+        }
+    }
+    if resolve & RESOLVE_NO_SYMLINKS != 0 {
+        let mut araw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+        let an = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut araw) } {
+            Ok(n) => n,
+            Err(e) => return e,
+        };
+        let apath = unsafe { path_str(&araw, an) };
+        let Ok(apath) = core::str::from_utf8(apath) else {
+            return EINVAL as i64;
+        };
+        match unsafe { crate::vfs::lookup_nofollow_result(apath) } {
+            Ok(idx) if crate::vfs::is_symlink(idx) => return ELOOP as i64,
+            Ok(_) => {}
+            // A missing final component is fine for O_CREAT (and do_open will
+            // report ENOENT otherwise).
+            Err(crate::mount::Error::NotFound) => {}
+            Err(e) => return crate::mount::errno(e),
+        }
+    }
+    unsafe { do_open(pml4, r.rdi as i32, r.rsi, flags, mode) }
+}
+
 fn sys_open(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     unsafe { do_open(pml4, AT_FDCWD, r.rdi, r.rsi, r.rdx) }
@@ -4536,6 +4690,9 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                 FD_EVENTFD | FD_TIMERFD | FD_EPOLL => {
                     fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
                 }
+                crate::pipe::FD_SIGNALFD => {
+                    fill_stat(&mut st, 0o020600, 0, id as u64, 0, 0, 1);
+                }
                 _ => fill_stat(&mut st, 0o020666, 0, 0, 0, 0, 1),
             }
             fdtable::open_put(open);
@@ -5279,6 +5436,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
             crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
             crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
+            crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
             FD_EPOLL => Some((false, false, false)),
             _ => fdtable::open_readiness(open),
         }
@@ -7806,6 +7964,10 @@ fn sys_epoll_create1(r: &LinuxRegs) -> i64 {
     }
 }
 
+const EPOLLET: u32 = 0x8000_0000;
+const EPOLLONESHOT: u32 = 0x4000_0000;
+const EPOLLEXCLUSIVE: u32 = 0x1000_0000;
+
 fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
     let epfd = r.rdi as i32;
     let op = r.rsi as i32;
@@ -7841,6 +8003,14 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
             fdtable::open_put(open);
             return EINVAL as i64;
         }
+        // Linux rejects a target descriptor that is not open before storing
+        // the entry; without this check a closed fd would later poll as NVAL.
+        let target_open = fd_open(target);
+        if target_open.is_null() {
+            fdtable::open_put(open);
+            return EBADF as i64;
+        }
+        fdtable::open_put(target_open);
         let mut b = [0u8; 12];
         let pml4 = (*sched::current()).pml4;
         if evp == 0 || copy_from_user(pml4, evp, &mut b).is_err() {
@@ -7849,6 +8019,15 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         }
         let events = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let data = u64::from_le_bytes(b[4..12].try_into().unwrap());
+        // This epoll is a polling wait loop.  EPOLLET needs readiness-change
+        // state from every event source, and EPOLLONESHOT/EPOLLEXCLUSIVE need
+        // per-entry arming this implementation does not have.  Refusing them
+        // is honest: silently treating EPOLLET as level-triggered would wake
+        // callers repeatedly and can livelock an edge-driven event loop.
+        if events & (EPOLLET | EPOLLONESHOT | EPOLLEXCLUSIVE) != 0 {
+            fdtable::open_put(open);
+            return EOPNOTSUPP as i64;
+        }
         if op == 3 {
             for e in ep.entries.iter_mut() {
                 if e.used && e.fd == target {
@@ -9666,6 +9845,204 @@ fn sys_sigaltstack(_r: &LinuxRegs) -> i64 {
     0
 }
 
+// ---------------------------------------------------------------------------
+// signalfd
+// ---------------------------------------------------------------------------
+
+/// Upper bound on concurrently open signalfds.  Each entry is just a mask; the
+/// bound keeps the table in `.bss` without a heap allocation in the signal/fd
+/// teardown path.
+const SIGNALFD_MAX: usize = 32;
+
+#[derive(Clone, Copy)]
+struct SignalFd {
+    used: bool,
+    mask: u64,
+}
+
+static mut SIGNALFDS: [SignalFd; SIGNALFD_MAX] = [SignalFd {
+    used: false,
+    mask: 0,
+}; SIGNALFD_MAX];
+
+unsafe fn signalfd_create(mask: u64) -> Option<u8> {
+    for i in 0..SIGNALFD_MAX {
+        if !SIGNALFDS[i].used {
+            SIGNALFDS[i] = SignalFd { used: true, mask };
+            return Some(i as u8);
+        }
+    }
+    None
+}
+
+/// Called by `fdtable::release_kind` when the last description reference goes
+/// away (close/dup/fork teardown all funnel through it).
+pub(crate) unsafe fn signalfd_release(id: u8) {
+    let i = id as usize;
+    if i < SIGNALFD_MAX {
+        SIGNALFDS[i].used = false;
+        SIGNALFDS[i].mask = 0;
+    }
+}
+
+unsafe fn signalfd_mask(id: u8) -> Option<u64> {
+    let i = id as usize;
+    if i < SIGNALFD_MAX && SIGNALFDS[i].used {
+        Some(SIGNALFDS[i].mask)
+    } else {
+        None
+    }
+}
+
+/// Readiness for `poll`/`epoll`: a blocked pending signal selected by this
+/// signalfd.  Signals that are pending but not in the fd mask are ignored;
+/// signals that are not blocked are normally consumed by `deliver_pending`
+/// before user space runs.
+unsafe fn signalfd_ready(id: u8) -> bool {
+    let Some(mask) = signalfd_mask(id) else { return false };
+    match current_sig() {
+        Some(st) => st.pending & mask != 0,
+        None => false,
+    }
+}
+
+const SIGNALFD_SIGINFO_BYTES: usize = 128;
+
+/// `struct signalfd_siginfo` is 128 bytes on x86_64.  The kernel only keeps a
+/// per-process pending bitmask (no siginfo queue), so `ssi_signo` is exact
+/// while `ssi_code=SI_USER`, `ssi_pid=0` and the payload fields are zero.
+unsafe fn read_signalfd(
+    id: u8,
+    open: *mut fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    if len < SIGNALFD_SIGINFO_BYTES {
+        return EINVAL as i64;
+    }
+    let Some(mask) = signalfd_mask(id) else {
+        return EBADF as i64;
+    };
+    let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
+    loop {
+        if let Some(st) = current_sig() {
+            let ready = st.pending & mask;
+            if ready != 0 {
+                let sig = ready.trailing_zeros() as u64 + 1;
+                st.pending &= !sig_bit(sig);
+                let mut b = [0u8; SIGNALFD_SIGINFO_BYTES];
+                b[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
+                // ssi_errno = 0, ssi_code = SI_USER (0), ssi_pid = 0.
+                if write_user(pml4, ptr, &b).is_err() {
+                    st.pending |= sig_bit(sig);
+                    return EFAULT as i64;
+                }
+                return SIGNALFD_SIGINFO_BYTES as i64;
+            }
+        }
+        if nonblock {
+            return EAGAIN as i64;
+        }
+        if signal_pending() {
+            return EINTR as i64;
+        }
+        block_ticks(2);
+    }
+}
+
+/// Shared `signalfd(2)`/`signalfd4(2)` body.  `flags` is zero for the legacy
+/// syscall; `r.rsi` is the sigset pointer, `r.rdx` its size and `r.rdi` either
+/// an existing signalfd or -1.
+fn sys_signalfd_common(r: &LinuxRegs, flags: u64) -> i64 {
+    if r.rdx != 8 {
+        return EINVAL as i64;
+    }
+    const SFD_NONBLOCK: u64 = fdtable::O_NONBLOCK as u64;
+    const SFD_CLOEXEC: u64 = fdtable::O_CLOEXEC as u64;
+    if flags & !(SFD_NONBLOCK | SFD_CLOEXEC) != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut b = [0u8; 8];
+    if r.rsi == 0 || unsafe { copy_from_user(pml4, r.rsi, &mut b) }.is_err() {
+        return EFAULT as i64;
+    }
+    // Bits 0 (no such signal), SIGKILL and SIGSTOP can never be accepted by a
+    // signalfd; the kernel clears them from the mask instead of failing.
+    let mut mask = u64::from_le_bytes(b);
+    mask &= !(1u64 | sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+    let ufd = r.rdi as i32;
+    if ufd == -1 {
+        unsafe {
+            let Some(id) = signalfd_create(mask) else {
+                return EMFILE as i64;
+            };
+            let status = if flags & SFD_NONBLOCK != 0 {
+                fdtable::O_NONBLOCK
+            } else {
+                0
+            };
+            let fd = install_kind(
+                crate::pipe::FD_SIGNALFD,
+                id,
+                0,
+                status,
+                flags & SFD_CLOEXEC != 0,
+            );
+            if fd < 0 {
+                signalfd_release(id);
+            }
+            fd
+        }
+    } else {
+        let open = unsafe { fd_open(ufd) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let ret = unsafe {
+            if (*open).kind != crate::pipe::FD_SIGNALFD {
+                EINVAL as i64
+            } else {
+                let id = (*open).pipe;
+                match signalfd_mask(id) {
+                    None => EBADF as i64,
+                    Some(_) => {
+                        if id as usize >= SIGNALFD_MAX {
+                            EBADF as i64
+                        } else {
+                            SIGNALFDS[id as usize].mask = mask;
+                            if flags & SFD_NONBLOCK != 0 {
+                                (*open).flags |= fdtable::O_NONBLOCK;
+                            }
+                            if flags & SFD_CLOEXEC != 0 {
+                                let table = fd_table_peek();
+                                if !table.is_null() {
+                                    let _ = fdtable::set_fd_flags(
+                                        table, ufd, fdtable::FD_CLOEXEC,
+                                    );
+                                }
+                            }
+                            ufd as i64
+                        }
+                    }
+                }
+            }
+        };
+        unsafe { fdtable::open_put(open) };
+        ret
+    }
+}
+
+fn sys_signalfd4(r: &LinuxRegs) -> i64 {
+    sys_signalfd_common(r, r.r10)
+}
+
+fn sys_signalfd(r: &LinuxRegs) -> i64 {
+    sys_signalfd_common(r, 0)
+}
+
+
 /// Wake every thread of a thread group so blocked syscalls re-check their
 /// pending-signal condition.
 unsafe fn wake_thread_group(leader: *mut sched::Task) {
@@ -9808,6 +10185,68 @@ fn sys_pidfd_send_signal(r: &LinuxRegs) -> i64 {
     };
     unsafe { fdtable::open_put(open) };
     ret
+}
+
+/// `pidfd_getfd(pidfd, targetfd, flags)`: duplicate a descriptor from the
+/// process captured by `pidfd`.
+///
+/// Permission is a deliberately bounded subset of Linux's
+/// `PTRACE_MODE_ATTACH_REALCREDS`: the caller must be root or have the same
+/// effective uid as the target.  There is no yama/LSM, dumpable, seccomp or
+/// `no_new_privs` interaction.  The new descriptor is close-on-exec, like
+/// Linux.  A pidfd whose task was reaped or whose pid was reused is ESRCH.
+fn sys_pidfd_getfd(r: &LinuxRegs) -> i64 {
+    if r.rdx != 0 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    unsafe { fdtable::open_put(open) };
+    if kind != crate::pipe::FD_PIDFD {
+        return EINVAL as i64;
+    }
+    if unsafe { crate::pidfd::exited(id) } {
+        return ESRCH as i64;
+    }
+    let Some(pid) = crate::pidfd::pid(id) else { return EBADF as i64 };
+    unsafe {
+        let Some(target) = sched::task_mut(pid) else { return ESRCH as i64 };
+        if (*target).used == 0 || (*target).state == sched::TASK_ZOMBIE {
+            return ESRCH as i64;
+        }
+        let me = sched::current();
+        let mine = (*me).cred;
+        let theirs = (*target).cred;
+        if mine.euid != 0 && mine.euid != theirs.euid {
+            return EPERM as i64;
+        }
+        let src = sched::peek_fdtable(target);
+        if src.is_null() {
+            return EBADF as i64;
+        }
+        fdtable::retain(src);
+        let dst = fd_table();
+        if dst.is_null() {
+            fdtable::put(src);
+            return ENOMEM as i64;
+        }
+        let ret = match fdtable::dup_between(
+            dst,
+            src,
+            r.rsi as i32,
+            fdtable::FD_MIN_ALLOC,
+            true,
+        ) {
+            Ok(fd) => fd as i64,
+            Err(e) => fd_err(e),
+        };
+        fdtable::put(src);
+        ret
+    }
 }
 
 fn sys_kill(r: &LinuxRegs) -> i64 {
@@ -10796,12 +11235,21 @@ const USER_SPACE_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// clone(2): thread (`CLONE_VM|CLONE_THREAD`), fork (no `CLONE_VM`) and
 /// vfork (`CLONE_VM|CLONE_VFORK`) forms.
 fn sys_clone(r: &mut LinuxRegs) -> i64 {
-    let flags = r.rdi;
-    let child_stack = r.rsi;
-    let parent_tid = r.rdx;
-    let child_tid = r.r10;
-    let tls = r.r8;
+    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8)
+}
 
+/// Shared clone body.  `r` is the untouched syscall register image: the child
+/// frame for a CLONE_THREAD sibling must inherit the caller's GPRs exactly as
+/// Linux does (glibc's clone3 wrapper keeps its start routine in RDX and the
+/// argument in R8 across the syscall).
+fn sys_clone_common(
+    r: &mut LinuxRegs,
+    flags: u64,
+    child_stack: u64,
+    parent_tid: u64,
+    child_tid: u64,
+    tls: u64,
+) -> i64 {
     let sig = flags & 0xff;
     let f = flags & !0xff;
     const SUPPORTED: u64 = CLONE_VM
@@ -10847,7 +11295,6 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
         let group = group_task();
         let tgid = (*cur).tgid;
         let parent = (*cur).parent;
-        let user_rip = r.user_rip;
         let new_tid = sched::alloc_tid();
         let tid_bytes = new_tid.to_le_bytes();
 
@@ -10874,17 +11321,20 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
             (*cur).fs_base
         };
 
-        let Some(pid) = sched::create_user(
+        // Linux resumes a cloned child at the syscall return address with the
+        // caller's general registers intact (RAX=0).  glibc's clone3 wrapper
+        // keeps the start routine in RDX and its argument in R8 across the
+        // syscall; entering user mode through create_user's zeroed-register
+        // path would call address zero.  Use the full register-frame path.
+        let child_regs = fork_child_regs(r, child_stack);
+        let Some(pid) = sched::create_user_frame(
             "linux-thread",
             pml4,
-            user_rip,
-            child_stack,
+            &child_regs,
             (*group).brk,
             10,
             20,
             parent,
-            0,
-            0,
         ) else {
             return ENOMEM as i64;
         };
@@ -10919,6 +11369,156 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
         }
         new_tid as i64
     }
+}
+
+/// `clone3(2)` arguments, version 0/1/2.  Fields beyond the caller's `size`
+/// are treated as zero, matching the kernel's copy_struct_from_user.
+const CLONE3_ARGS_SIZE: u64 = 88;
+const CLONE3_ARGS_VER0: u64 = 64;
+const CLONE_PIDFD: u64 = 0x0000_1000;
+const CLONE_NEWUSER: u64 = 0x1000_0000;
+const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
+const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+
+/// Flags this kernel's clone path can actually honour.  Everything else is
+/// either rejected as unknown (EINVAL) or reported as a known missing feature
+/// (EOPNOTSUPP) instead of being silently dropped.
+const CLONE3_SUPPORTED: u64 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_SETTLS
+    | CLONE_PARENT_SETTID
+    | CLONE_CHILD_CLEARTID
+    | CLONE_CHILD_SETTID
+    | CLONE_VFORK;
+
+const CLONE3_KNOWN_UNSUPPORTED: u64 = CLONE_PIDFD
+    | 0x0000_2000 // CLONE_PTRACE
+    | 0x0000_8000 // CLONE_PARENT
+    | 0x0080_0000 // CLONE_UNTRACED
+    | 0x0002_0000 // CLONE_NEWNS
+    | 0x0200_0000 // CLONE_NEWCGROUP
+    | 0x0400_0000 // CLONE_NEWUTS
+    | 0x0800_0000 // CLONE_NEWIPC
+    | CLONE_NEWUSER
+    | 0x2000_0000 // CLONE_NEWPID
+    | 0x4000_0000 // CLONE_NEWNET
+    | 0x8000_0000 // CLONE_IO
+    | CLONE_CLEAR_SIGHAND
+    | CLONE_INTO_CGROUP;
+
+fn sys_clone3(r: &mut LinuxRegs) -> i64 {
+    let size = r.rsi;
+    // clone3 requires at least the version-0 64-byte structure.
+    if size < CLONE3_ARGS_VER0 || r.rdi == 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let copy = size.min(CLONE3_ARGS_SIZE) as usize;
+    let mut b = [0u8; CLONE3_ARGS_SIZE as usize];
+    if unsafe { copy_from_user(pml4, r.rdi, &mut b[..copy]) }.is_err() {
+        return EFAULT as i64;
+    }
+    if size > CLONE3_ARGS_SIZE {
+        let extra = size - CLONE3_ARGS_SIZE;
+        if extra > 4096 {
+            return E2BIG as i64;
+        }
+        let mut off = 0u64;
+        while off < extra {
+            let n = (extra - off).min(64) as usize;
+            let mut chunk = [0u8; 64];
+            if unsafe {
+                copy_from_user(pml4, r.rdi + CLONE3_ARGS_SIZE + off, &mut chunk[..n])
+            }
+            .is_err()
+            {
+                return EFAULT as i64;
+            }
+            if chunk[..n].iter().any(|&x| x != 0) {
+                return E2BIG as i64;
+            }
+            off += n as u64;
+        }
+    }
+    let rd = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+    let flags = rd(0);
+    let child_tid = rd(16);
+    let parent_tid = rd(24);
+    let exit_signal = rd(32);
+    let stack = rd(40);
+    let stack_size = rd(48);
+    let tls = rd(56);
+    let set_tid = rd(64);
+    let set_tid_size = rd(72);
+    let cgroup = rd(80);
+
+    // clone3 moves the exit signal out of the low flag bits.  Bits 0..7 in
+    // `flags` are therefore reserved (CLONE_DETACHED/CSIGNAL) and rejected.
+    if flags & 0xff != 0 {
+        return EINVAL as i64;
+    }
+    let unknown = flags & !(CLONE3_SUPPORTED | CLONE3_KNOWN_UNSUPPORTED);
+    if unknown != 0 {
+        return EINVAL as i64;
+    }
+    if flags & CLONE3_KNOWN_UNSUPPORTED != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    if exit_signal & !0xff != 0 {
+        return EINVAL as i64;
+    }
+    if flags & CLONE_THREAD != 0 && exit_signal != 0 {
+        return EINVAL as i64;
+    }
+    // The current fork path always reports SIGCHLD; a different exit signal
+    // would need per-child exit-signal state.
+    if flags & CLONE_THREAD == 0 && exit_signal != 0 && exit_signal != SIGCHLD {
+        return EOPNOTSUPP as i64;
+    }
+    if flags & CLONE_PIDFD != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    // Like Linux, ignore a non-NULL `pidfd` pointer unless CLONE_PIDFD was
+    // requested: glibc fills the field unconditionally for pthread_create.
+    if set_tid_size != 0 || set_tid != 0 {
+        if set_tid_size == 0 {
+            return EINVAL as i64;
+        }
+        return EOPNOTSUPP as i64;
+    }
+    if cgroup != 0 {
+        return EOPNOTSUPP as i64;
+    }
+    if (stack == 0) != (stack_size == 0) {
+        return EINVAL as i64;
+    }
+    if stack_size != 0 && (stack_size < 128 || stack_size & 15 != 0) {
+        return EINVAL as i64;
+    }
+    let child_stack = match stack.checked_add(stack_size) {
+        Some(v) => v,
+        None => return EINVAL as i64,
+    };
+    if child_stack == 0 && flags & CLONE_THREAD != 0 {
+        // A new thread without a stack cannot run; the fork path supplies the
+        // copied parent stack instead.
+        return EINVAL as i64;
+    }
+    // Hand the decoded fields to the existing clone path.  CSIGNAL is folded
+    // back into the low byte exactly as clone(2) expects it.  `r` itself stays
+    // untouched so the child inherits the real syscall-entry registers.
+    sys_clone_common(
+        r,
+        flags | (exit_signal & 0xff),
+        child_stack,
+        parent_tid,
+        child_tid,
+        tls,
+    )
 }
 
 fn sys_set_tid_address(r: &LinuxRegs) -> i64 {
@@ -11286,6 +11886,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         97 => sys_getrlimit(regs),
         160 => sys_setrlimit(regs),
         436 => sys_close_range(regs),
+        437 => sys_openat2(regs),
+        435 => sys_clone3(regs),
+        438 => sys_pidfd_getfd(regs),
         424 => sys_pidfd_send_signal(regs),
         434 => sys_pidfd_open(regs),
         292 => sys_dup3(regs),
@@ -11374,6 +11977,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         271 => sys_ppoll(regs),
         273 => 0, // set_robust_list
         281 => sys_epoll_pwait(regs),
+        282 => sys_signalfd(regs),
+        289 => sys_signalfd4(regs),
         283 => sys_timerfd_create(regs),
         286 => sys_timerfd_settime(regs),
         287 => sys_timerfd_gettime(regs),
