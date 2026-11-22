@@ -6577,10 +6577,16 @@ unsafe fn read_user_u32(pml4: u64, va: u64) -> Result<u32, i32> {
     Ok(u32::from_le_bytes(b))
 }
 
-/// Parse a `struct timespec` timeout.  Relative for FUTEX_WAIT, absolute for
-/// FUTEX_WAIT_BITSET (the kernel has no separate CLOCK_REALTIME, both use the
-/// monotonic tick clock).
-unsafe fn read_futex_timeout(pml4: u64, ptr: u64, absolute: bool) -> Result<Option<u64>, i32> {
+/// Parse a `struct timespec` timeout.  Relative for FUTEX_WAIT; absolute for
+/// FUTEX_WAIT_BITSET.  Absolute CLOCK_REALTIME deadlines are converted from
+/// epoch milliseconds to uptime ticks; otherwise glibc condvar timeouts would
+/// sleep until 2081 because the scheduler's wake_tick is PIT uptime.
+unsafe fn read_futex_timeout(
+    pml4: u64,
+    ptr: u64,
+    absolute: bool,
+    realtime: bool,
+) -> Result<Option<u64>, i32> {
     if ptr == 0 {
         return Ok(None);
     }
@@ -6595,7 +6601,19 @@ unsafe fn read_futex_timeout(pml4: u64, ptr: u64, absolute: bool) -> Result<Opti
         .saturating_mul(1000)
         .saturating_add((nsec as u64) / 1_000_000);
     if absolute {
-        Ok(Some(ms))
+        if realtime {
+            let now_ms = crate::rtc::unix_ms();
+            let now_ms = if now_ms == 0 {
+                crate::pit::uptime_ms()
+            } else {
+                now_ms
+            };
+            let delta = ms.saturating_sub(now_ms);
+            Ok(Some(crate::pit::ticks().saturating_add(delta)))
+        } else {
+            // Absolute CLOCK_MONOTONIC milliseconds; PIT ticks are 1 ms.
+            Ok(Some(ms))
+        }
     } else {
         Ok(Some(crate::pit::ticks().saturating_add(ms)))
     }
@@ -6743,11 +6761,13 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
         let addr = r.rdi;
         let op = r.rsi as u32;
         let cmd = op & FUTEX_CMD_MASK;
-        // FUTEX_PRIVATE_FLAG (0x80) and FUTEX_CLOCK_REALTIME (0x100) are
-        // accepted and ignored: there is one address space and one clock.
+        const FUTEX_CLOCK_REALTIME: u32 = 0x100;
+        // FUTEX_PRIVATE_FLAG is accepted/ignored; FUTEX_CLOCK_REALTIME changes
+        // how an absolute WAIT_BITSET deadline is converted to uptime ticks.
+        let realtime = op & FUTEX_CLOCK_REALTIME != 0;
         match cmd {
             FUTEX_WAIT => {
-                let deadline = match read_futex_timeout(pml4, r.r10, false) {
+                let deadline = match read_futex_timeout(pml4, r.r10, false, false) {
                     Ok(d) => d,
                     Err(e) => return e as i64,
                 };
@@ -6759,7 +6779,7 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
                 if bitset == 0 {
                     return EINVAL as i64;
                 }
-                let deadline = match read_futex_timeout(pml4, r.r10, true) {
+                let deadline = match read_futex_timeout(pml4, r.r10, true, realtime) {
                     Ok(d) => d,
                     Err(e) => return e as i64,
                 };
