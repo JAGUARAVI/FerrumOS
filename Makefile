@@ -99,7 +99,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -546,6 +546,13 @@ test-shell-edit: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native shell line editor + persistent history (PTY, BIOS + UEFI)"
 	@set -eu; python3 tests/shell/lineedit_test.py
 
+# Native service supervisor: spawned native + Linux-ABI services, respawn
+# backoff, bounded logs, AF_UNIX control CLI (LIST/STATUS/START/STOP/RESTART/
+# SHUTDOWN), zombie reaping and clean shutdown.
+test-svcd: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools
+	@echo "== native service supervisor + control CLI (BIOS + UEFI, TCG)"
+	@set -eu; python3 tests/svcd/svcd_test.py
+
 test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
@@ -925,6 +932,7 @@ help:
 	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-shell-edit native sh -i line editor + persistent history (BIOS+UEFI)"
+	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"

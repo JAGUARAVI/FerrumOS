@@ -50,6 +50,48 @@ display server.  A future desktop shell can use the bus for a session manager,
 notification service, settings service or portal-like broker, while the
 compositor keeps its own wl_surface/protocol path.
 
+## Service lifecycle (`svcd`, additive M1)
+
+`svcd`/`svc` provide the process-lifecycle layer that the D-Bus broker and
+desktop session can use alongside this IPC transport; they are **not** part of
+the bus and do not claim broker integration.  The supervisor is documented in
+`docs/SERVICE.md`.
+
+```
+desktop / D-Bus broker / admin CLI
+                |
+        AF_UNIX line protocol
+                |
+             /run/svcd.sock
+                |
+              svcd
+          /      |      \
+     service   service   service
+   (native)  (native)  (Linux ABI)
+```
+
+* Control: native AF_UNIX stream at `/run/svcd.sock` (fallback
+  `/tmp/svcd.sock`); one request line per connection.  `PING`, `LIST`,
+  `STATUS NAME`, `START NAME`, `STOP NAME`, `RESTART NAME`, `SHUTDOWN`.
+* The supervisor reads a bounded `/etc/svcd.conf` (or an explicit path at
+  startup), spawns each service with `SYS_SPAWN_EX`/`SYS_SPAWN_LINUX`,
+  redirects stdio to a capped `/tmp/svcd/NAME.log`, applies a bounded respawn
+  backoff, reaps children and prints `SVCD-EXIT ... zombies=0 live=0` on a
+  clean shutdown.
+* `START`/`STOP`/`RESTART` acknowledge asynchronously; a client must poll
+  `STATUS`.  `SHUTDOWN` responds after reaping.
+* Test: `make test-svcd` on BIOS and UEFI (native service, Linux-ABI service,
+  auto-start, LIST/STATUS, respawn, once exit, STOP cancellation,
+  START/RESTART, bounded logs, clean shutdown).
+
+This layer deliberately has no D-Bus name activation, no `SCM_RIGHTS` socket
+handoff, no readiness/name-ownership notification, no peer credentials, no
+dependency graph and no cgroups/namespaces/seccomp.  A future broker can use
+`STATUS` as a pre-flight process check, but it must still connect to the
+service's own D-Bus endpoint and implement activation itself.  See
+`docs/SERVICE.md` for the exact config grammar, line protocol, PASS evidence
+and the full gap list.
+
 ## Gaps before a Linux desktop stack runs unchanged
 
 1. **No libdbus/GDBus/GLib integration.**  Firefox/Zen, GTK, Qt, systemd,

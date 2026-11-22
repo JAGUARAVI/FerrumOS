@@ -199,9 +199,12 @@ def parse_cases(path: str) -> list[Case]:
 class SerialLink:
     """Byte stream from the guest serial port with prompt waiting."""
 
-    def __init__(self, sock: socket.socket, prompt: re.Pattern):
+    def __init__(self, sock: socket.socket, prompt: re.Pattern,
+                 settle_quiet: float = 0.10, settle_limit: float = 1.0):
         self.sock = sock
         self.prompt = prompt
+        self.settle_quiet = settle_quiet
+        self.settle_limit = settle_limit
         self.raw = bytearray()
         self.lock = threading.Lock()
         self.eof = False
@@ -211,9 +214,10 @@ class SerialLink:
 
     @classmethod
     def connect(cls, path: str, prompt: re.Pattern,
-                timeout: float = 10.0) -> "SerialLink":
+                timeout: float = 10.0, settle_quiet: float = 0.10,
+                settle_limit: float = 1.0) -> "SerialLink":
         sock = connect_unix(path, timeout)
-        return cls(sock, prompt)
+        return cls(sock, prompt, settle_quiet, settle_limit)
 
     def _read_loop(self) -> None:
         self.sock.settimeout(0.2)
@@ -233,6 +237,10 @@ class SerialLink:
     def mark(self) -> int:
         with self.lock:
             return len(self.raw)
+
+    def snapshot(self) -> bytes:
+        with self.lock:
+            return bytes(self.raw)
 
     def send(self, text: str, newline: bool = True) -> None:
         payload = text.encode("utf-8", "replace")
@@ -292,7 +300,7 @@ class SerialLink:
         with self.lock:
             return strip_ansi(bytes(self.raw[start:]))
 
-    def settle(self, quiet: float = 0.10, limit: float = 1.0) -> str:
+    def settle(self, quiet: float | None = None, limit: float | None = None) -> str:
         """Drain trailing output/prompt before sending the next command.
 
         TCG serial can deliver a prompt and the previous command's output in
@@ -300,6 +308,10 @@ class SerialLink:
         a stale prompt for its own completion.  Wait for a quiet window first;
         the per-case timeout/assertions are unchanged.
         """
+        if quiet is None:
+            quiet = self.settle_quiet
+        if limit is None:
+            limit = self.settle_limit
         mark = self.mark()
         return self.wait_quiet(quiet, start=mark, limit=limit)
 
@@ -545,7 +557,9 @@ class QemuSession:
         # Ordering matters: the serial chardev uses wait=on, so QEMU will not
         # start executing the guest until we connect.  Connect it first.
         self.serial = SerialLink.connect(
-            self.serial_sock, compile_prompt(self.args.prompt), timeout=15.0)
+            self.serial_sock, compile_prompt(self.args.prompt), timeout=15.0,
+            settle_quiet=getattr(self.args, "settle_quiet", 0.10),
+            settle_limit=getattr(self.args, "settle_limit", 1.0))
         self.monitor = Monitor.connect(self.monitor_sock, timeout=15.0)
 
     def alive(self) -> bool:
@@ -820,7 +834,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     finally:
         signal.signal(signal.SIGINT, old_handler)
         stderr_tail = session.qemu_stderr()
+        serial_snapshot = None
+        if session.serial is not None:
+            serial_snapshot = session.serial.snapshot()
         session.stop()
+        if args.serial_log and serial_snapshot is not None:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(args.serial_log)) or ".",
+                            exist_ok=True)
+                with open(args.serial_log, "w", encoding="utf-8") as fh:
+                    fh.write(strip_ansi(serial_snapshot))
+            except OSError as exc:
+                print(f"warning: cannot write serial log {args.serial_log}: {exc}",
+                      file=sys.stderr)
         if stderr_tail:
             log.append("\n### qemu stderr")
             log.append(stderr_tail)
@@ -1258,12 +1284,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
                    help="per-step timeout for boot prompt / each command "
                         "(default: 120)")
+    p.add_argument("--settle-quiet", type=float, default=0.10, metavar="SECONDS",
+                   help="quiet window before each command (default: 0.10)")
+    p.add_argument("--settle-limit", type=float, default=1.0, metavar="SECONDS",
+                   help="maximum settle wait before each command (default: 1.0)")
     p.add_argument("--boot-timeout", type=float, default=None, metavar="SECONDS",
                    help="optional separate boot-prompt timeout (defaults to "
                         "--timeout); command timeouts stay at --timeout")
     p.add_argument("--log", metavar="PATH",
                    help="write the full transcript here "
                         "(default: build/qemu-test.log)")
+    p.add_argument("--serial-log", metavar="PATH",
+                   help="write the complete raw serial trace (ANSI-stripped) "
+                        "to PATH")
     p.add_argument("--screenshot", metavar="PATH",
                    help="save the post-command framebuffer PPM here")
     p.add_argument("--commands", metavar="FILE", default=DEFAULT_CASES,
