@@ -1,0 +1,56 @@
+{
+  "args": {
+    "runs": 1,
+    "lat": 100,
+    "thr": 524288,
+    "quick": true,
+    "tag": "gate",
+    "out": null,
+    "smp": 1,
+    "no_build": true,
+    "keep_work": false
+  },
+  "rows": [
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 0,
+      "n": 100,
+      "median_us": 173,
+      "min_us": 146,
+      "max_us": 400,
+      "p90_us": 237,
+      "median_cyc": 513308,
+      "tsc_per_us": 2965.066
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 0,
+      "bytes": 524288,
+      "us": 67000,
+      "mb_s": 7.463
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 0,
+      "n": 100,
+      "median_us": 2013,
+      "min_us": 293,
+      "max_us": 4047,
+      "p90_us": 2107,
+      "median_cyc": 5004966,
+      "tsc_per_us": 2486.782
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 0,
+      "bytes": 524288,
+      "us": 260000,
+      "mb_s": 1.923
+    }
+  ],
+  "failures": []
+}

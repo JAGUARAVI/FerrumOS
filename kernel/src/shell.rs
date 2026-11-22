@@ -210,6 +210,7 @@ fn execute(text: &str) {
             crate::kprintln!("  spawn <path> [args]  run in the background");
             crate::kprintln!("  kill <pid>           terminate a process");
             crate::kprintln!("  bench                allocator/memory/scheduler benchmarks");
+            crate::kprintln!("  pipewait [legacy|waitq|stats]  pipe waiter path / diagnostics");
             crate::kprintln!("  selftest             run the built-in test suite");
             crate::kprintln!("  net                  MAC, link, IPv4, gateway, DNS and counters");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
@@ -474,6 +475,30 @@ fn execute(text: &str) {
             } else { crate::kprintln!("usage: drm <path>") }
         }
         "bench" => crate::bench::run_all(),
+        "pipewait" => {
+            if n > 1 {
+                match args[1] {
+                    "legacy" => crate::linux::set_pipe_waitq(false),
+                    "waitq" => crate::linux::set_pipe_waitq(true),
+                    "stats" => {}
+                    _ => crate::kprintln!("usage: pipewait [legacy|waitq|stats]"),
+                }
+            }
+            let (used, bytes) = crate::pipe::stats();
+            let (r, w) = crate::pipe::waiter_stats();
+            crate::kprintln!(
+                "pipewait: mode={} pipes={} bytes={} blocked={}r/{}w",
+                if crate::linux::pipe_waitq_enabled() {
+                    "waitq"
+                } else {
+                    "legacy"
+                },
+                used,
+                bytes,
+                r,
+                w
+            );
+        }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
         "dhcp" => dhcp_cmd(n, &args),

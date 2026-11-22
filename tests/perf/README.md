@@ -26,6 +26,16 @@ and `summary.md`/`summary.json` are written under `results/<tag>/`.
 `kernel.bin` to boot (used for the interleaved A/B runs), and
 `--summarize DIR` re-summarizes existing `runN.log` files.
 
+## Pipe wait queues (`pipe_waitq_bench.py`)
+
+`pipe_waitq_bench.py` boots one image and runs the same static glibc probe
+against `pipewait waitq` (per-pipe waiter queues) and `pipewait legacy`
+(the historical `block_ticks(2)` loop), alternating the order each round.  It
+reports 1-byte ping-pong median/min/p90/max and a 4 MiB throughput number,
+and runs multi-waiter/EOF/EPIPE/nonblock/poll gate checks first.  See
+`docs/PIPE_WAITQ.md`; `make test-pipe` is the quick gate, `make bench-pipe`
+the full 3x run.
+
 ## Fast-path benchmark (`run_fast.py`)
 
 `run_fast.py` is the entry-point microbenchmark for ABI v2. It injects three

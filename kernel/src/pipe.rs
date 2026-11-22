@@ -4,11 +4,22 @@
 //! on the heap when a pipe is created, which keeps the kernel image below the
 //! 4 MiB Linux low window while preserving the same bounded capacity.
 
+use crate::sched;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 
 pub const MAX_PIPES: usize = 16;
 pub const PIPE_SIZE: usize = 4096;
+/// Bounded number of blocked readers and of blocked writers per pipe.  The
+/// arrays live inside the heap-allocated `Pipe`, so a user cannot grow kernel
+/// memory by piling waiters on a pipe; a task beyond the bound falls back to
+/// the timed poll path instead of sleeping untracked.
+pub const MAX_WAITERS: usize = 8;
+
+/// Result of an atomic "check readiness and register waiter" operation.
+pub const WAIT_READY: u8 = 0;
+pub const WAIT_SLEEPING: u8 = 1;
+pub const WAIT_NOROOM: u8 = 2;
 
 pub const FD_NONE: u8 = 0;
 pub const FD_FILE: u8 = 1;
@@ -32,6 +43,11 @@ struct Pipe {
     count: u16,
     readers: u8,
     writers: u8,
+    /// Task slot + 1, 0 is empty.  A slot is only ever blocked in one syscall,
+    /// but the same task may legitimately wait on the read side of one pipe
+    /// and the write side of another.
+    read_waiters: [u32; MAX_WAITERS],
+    write_waiters: [u32; MAX_WAITERS],
     buf: [u8; PIPE_SIZE],
 }
 
@@ -44,8 +60,89 @@ impl Pipe {
             count: 0,
             readers: 0,
             writers: 0,
+            read_waiters: [0; MAX_WAITERS],
+            write_waiters: [0; MAX_WAITERS],
             buf: [0; PIPE_SIZE],
         })
+    }
+}
+
+/// Bounded set of task slots to wake after releasing `PIPE_LOCK`.  Waking a
+/// task takes the scheduler lock, while task teardown holds the scheduler lock
+/// and then closes descriptors (which takes `PIPE_LOCK`); collecting first and
+/// waking after the pipe lock is dropped keeps that order one-way.
+struct WakeList {
+    slots: [u32; 2 * MAX_WAITERS],
+    len: usize,
+}
+
+impl WakeList {
+    const fn new() -> Self {
+        WakeList {
+            slots: [0; 2 * MAX_WAITERS],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, slot: u32) {
+        if self.len < self.slots.len() {
+            self.slots[self.len] = slot;
+            self.len += 1;
+        }
+    }
+
+    /// Data-path wake: the caller does not hold the scheduler lock.
+    fn wake_now(&self) {
+        for &slot in &self.slots[..self.len] {
+            sched::wake_task_slot(slot);
+        }
+    }
+
+    /// Teardown wake: a close can run underneath the scheduler lock from
+    /// `kill`/`kill_threads`, so only mark the task and let the scheduler drain
+    /// the mark at its next safe point.
+    fn wake_deferred(&self) {
+        for &slot in &self.slots[..self.len] {
+            sched::defer_wake(slot);
+        }
+    }
+}
+
+fn waiter_add(waiters: &mut [u32; MAX_WAITERS], slot: u32) -> bool {
+    let tag = slot.wrapping_add(1);
+    if tag == 0 {
+        return false;
+    }
+    for w in waiters.iter() {
+        if *w == tag {
+            return true;
+        }
+    }
+    for w in waiters.iter_mut() {
+        if *w == 0 {
+            *w = tag;
+            return true;
+        }
+    }
+    false
+}
+
+fn waiter_remove(waiters: &mut [u32; MAX_WAITERS], slot: u32) {
+    let tag = slot.wrapping_add(1);
+    for w in waiters.iter_mut() {
+        if *w == tag {
+            *w = 0;
+            return;
+        }
+    }
+}
+
+fn take_waiters(waiters: &mut [u32; MAX_WAITERS], out: &mut WakeList) {
+    for w in waiters.iter_mut() {
+        if *w != 0 {
+            out.push(*w - 1);
+            *w = 0;
+        }
     }
 }
 
@@ -89,19 +186,37 @@ pub fn open_write(id: u8) {
 }
 
 fn close_common(id: u8, read: bool) {
-    let _g = PIPE_LOCK.lock();
-    if let Some(p) = get_mut(id) {
-        if read {
-            p.readers = p.readers.saturating_sub(1);
-        } else {
-            p.writers = p.writers.saturating_sub(1);
-        }
-        if p.readers == 0 && p.writers == 0 {
-            unsafe {
-                PIPES[id as usize] = None;
+    let mut wakes = WakeList::new();
+    {
+        let _g = PIPE_LOCK.lock();
+        if let Some(p) = get_mut(id) {
+            if read {
+                p.readers = p.readers.saturating_sub(1);
+                if p.readers == 0 {
+                    // Writers now see EPIPE/SIGPIPE, including ones already
+                    // asleep on a full ring.
+                    take_waiters(&mut p.write_waiters, &mut wakes);
+                }
+            } else {
+                p.writers = p.writers.saturating_sub(1);
+                if p.writers == 0 {
+                    // Readers now see EOF, including ones already asleep on
+                    // an empty ring.
+                    take_waiters(&mut p.read_waiters, &mut wakes);
+                }
+            }
+            if p.readers == 0 && p.writers == 0 {
+                // Destroying the pipe wakes both sides: nobody can make
+                // progress afterwards.
+                take_waiters(&mut p.read_waiters, &mut wakes);
+                take_waiters(&mut p.write_waiters, &mut wakes);
+                unsafe {
+                    PIPES[id as usize] = None;
+                }
             }
         }
     }
+    wakes.wake_deferred();
 }
 
 pub fn close_read(id: u8) {
@@ -113,33 +228,53 @@ pub fn close_write(id: u8) {
 }
 
 pub fn write(id: u8, data: &[u8]) -> usize {
-    let _g = PIPE_LOCK.lock();
-    let Some(p) = get_mut(id) else { return 0 };
-    let mut n = 0;
-    while n < data.len() && (p.count as usize) < PIPE_SIZE {
-        p.buf[p.head as usize] = data[n];
-        p.head = ((p.head as usize + 1) % PIPE_SIZE) as u16;
-        p.count += 1;
-        n += 1;
+    let mut wakes = WakeList::new();
+    let n;
+    {
+        let _g = PIPE_LOCK.lock();
+        let Some(p) = get_mut(id) else { return 0 };
+        n = {
+            let mut n = 0;
+            while n < data.len() && (p.count as usize) < PIPE_SIZE {
+                p.buf[p.head as usize] = data[n];
+                p.head = ((p.head as usize + 1) % PIPE_SIZE) as u16;
+                p.count += 1;
+                n += 1;
+            }
+            n
+        };
+        if n > 0 {
+            take_waiters(&mut p.read_waiters, &mut wakes);
+        }
     }
+    wakes.wake_now();
     n
 }
 
 /// Some(n) with n bytes, or Some(0) at EOF; None means "would block".
 pub fn read(id: u8, out: &mut [u8]) -> Option<usize> {
-    let _g = PIPE_LOCK.lock();
-    let Some(p) = get_mut(id) else { return Some(0) };
-    if p.count == 0 {
-        return if p.writers == 0 { Some(0) } else { None };
+    let mut wakes = WakeList::new();
+    let ret;
+    {
+        let _g = PIPE_LOCK.lock();
+        let Some(p) = get_mut(id) else { return Some(0) };
+        if p.count == 0 {
+            return if p.writers == 0 { Some(0) } else { None };
+        }
+        let mut n = 0;
+        while n < out.len() && p.count > 0 {
+            out[n] = p.buf[p.tail as usize];
+            p.tail = ((p.tail as usize + 1) % PIPE_SIZE) as u16;
+            p.count -= 1;
+            n += 1;
+        }
+        ret = Some(n);
+        if n > 0 {
+            take_waiters(&mut p.write_waiters, &mut wakes);
+        }
     }
-    let mut n = 0;
-    while n < out.len() && p.count > 0 {
-        out[n] = p.buf[p.tail as usize];
-        p.tail = ((p.tail as usize + 1) % PIPE_SIZE) as u16;
-        p.count -= 1;
-        n += 1;
-    }
-    Some(n)
+    wakes.wake_now();
+    ret
 }
 
 pub fn writable(id: u8) -> bool {
@@ -172,6 +307,85 @@ pub fn has_writers(id: u8) -> bool {
 pub fn has_readers(id: u8) -> bool {
     let _g = PIPE_LOCK.lock();
     get_mut(id).map(|p| p.readers > 0).unwrap_or(false)
+}
+
+/// Atomically test readiness and register `slot` as a waiter.  The caller
+/// must call this before sleeping; because the test and the registration
+/// happen under the same lock as `read`/`write`/`close`, a wakeup cannot be
+/// lost between "pipe is empty" and "task is on the queue".  On
+/// `WAIT_SLEEPING` the current task is already marked sleeping with `deadline`
+/// as its timeout, so the caller only has to call `schedule()`.
+///
+/// `WAIT_READY` means the condition is already satisfied (data, space, EOF or
+/// EPIPE) and the caller must retry without sleeping.  `WAIT_NOROOM` means the
+/// bounded queue is full; the caller must use a timed retry, never sleep
+/// untracked.
+pub fn prepare_wait(id: u8, read: bool, slot: u32, deadline: u64) -> u8 {
+    let _g = PIPE_LOCK.lock();
+    let Some(p) = get_mut(id) else {
+        // Missing pipe: read sees EOF, write sees EPIPE.
+        return WAIT_READY;
+    };
+    let ready = if read {
+        p.count > 0 || p.writers == 0
+    } else {
+        (p.count as usize) < PIPE_SIZE || p.readers == 0
+    };
+    if ready {
+        return WAIT_READY;
+    }
+    let waiters = if read {
+        &mut p.read_waiters
+    } else {
+        &mut p.write_waiters
+    };
+    if !waiter_add(waiters, slot) {
+        return WAIT_NOROOM;
+    }
+    // Publish the sleeping state while the pipe lock is still held.  A waker
+    // that observes the registration is therefore guaranteed to see SLEEPING
+    // and cannot lose the wakeup to a later state store.
+    unsafe { sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
+}
+
+/// Remove a waiter that timed out or was woken by a signal.  A normal data
+/// wake already removed the entry; this is a no-op then.
+pub fn cancel_wait(id: u8, read: bool, slot: u32) {
+    let _g = PIPE_LOCK.lock();
+    if let Some(p) = get_mut(id) {
+        if read {
+            waiter_remove(&mut p.read_waiters, slot);
+        } else {
+            waiter_remove(&mut p.write_waiters, slot);
+        }
+    }
+}
+
+/// Drop every waiter registration owned by a task that is exiting.  Called on
+/// every teardown path next to `linux::futex_forget_task`.
+pub fn forget_task(slot: u32) {
+    let _g = PIPE_LOCK.lock();
+    for i in 0..MAX_PIPES {
+        if let Some(p) = get_mut(i as u8) {
+            waiter_remove(&mut p.read_waiters, slot);
+            waiter_remove(&mut p.write_waiters, slot);
+        }
+    }
+}
+
+/// (blocked readers, blocked writers) across live pipes; diagnostics only.
+pub fn waiter_stats() -> (usize, usize) {
+    let _g = PIPE_LOCK.lock();
+    let mut r = 0;
+    let mut w = 0;
+    for i in 0..MAX_PIPES {
+        if let Some(p) = get_mut(i as u8) {
+            r += p.read_waiters.iter().filter(|&&x| x != 0).count();
+            w += p.write_waiters.iter().filter(|&&x| x != 0).count();
+        }
+    }
+    (r, w)
 }
 
 pub fn pending(id: u8) -> usize {

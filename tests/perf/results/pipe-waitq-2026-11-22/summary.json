@@ -1,0 +1,135 @@
+{
+  "args": {
+    "runs": 3,
+    "lat": 500,
+    "thr": 4194304,
+    "quick": false,
+    "tag": "2026-11-22",
+    "out": null,
+    "no_build": true,
+    "keep_work": false
+  },
+  "rows": [
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 0,
+      "n": 500,
+      "median_us": 140,
+      "min_us": 107,
+      "max_us": 1282,
+      "p90_us": 196,
+      "median_cyc": 333956,
+      "tsc_per_us": 2384.871
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 0,
+      "bytes": 4194304,
+      "us": 560000,
+      "mb_s": 7.143
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 0,
+      "n": 500,
+      "median_us": 1863,
+      "min_us": 325,
+      "max_us": 5818,
+      "p90_us": 1890,
+      "median_cyc": 4995776,
+      "tsc_per_us": 2681.907
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 0,
+      "bytes": 4194304,
+      "us": 2050000,
+      "mb_s": 1.951
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 1,
+      "n": 500,
+      "median_us": 2034,
+      "min_us": 291,
+      "max_us": 3090,
+      "p90_us": 2062,
+      "median_cyc": 4997088,
+      "tsc_per_us": 2457.067
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 1,
+      "bytes": 4194304,
+      "us": 2050000,
+      "mb_s": 1.951
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 1,
+      "n": 500,
+      "median_us": 113,
+      "min_us": 86,
+      "max_us": 239,
+      "p90_us": 150,
+      "median_cyc": 282262,
+      "tsc_per_us": 2501.281
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 1,
+      "bytes": 4194304,
+      "us": 423000,
+      "mb_s": 9.456
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 2,
+      "n": 500,
+      "median_us": 161,
+      "min_us": 122,
+      "max_us": 358,
+      "p90_us": 209,
+      "median_cyc": 401478,
+      "tsc_per_us": 2494.278
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 2,
+      "bytes": 4194304,
+      "us": 402000,
+      "mb_s": 9.95
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 2,
+      "n": 500,
+      "median_us": 2003,
+      "min_us": 1249,
+      "max_us": 2786,
+      "p90_us": 2042,
+      "median_cyc": 4996508,
+      "tsc_per_us": 2493.992
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 2,
+      "bytes": 4194304,
+      "us": 2051000,
+      "mb_s": 1.95
+    }
+  ],
+  "failures": []
+}

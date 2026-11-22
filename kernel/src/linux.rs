@@ -22,7 +22,7 @@ use crate::pmm;
 use crate::sched;
 use crate::sched::fdtable;
 use crate::vmm;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Fallible replacement for `vec![0u8; len]`.  A user can request large
 /// buffers; under PMM pressure the infallible macro calls the alloc error
@@ -187,6 +187,37 @@ pub(crate) fn block_ticks(ticks: u64) {
         (*t).state = sched::TASK_SLEEPING;
         sched::schedule();
         cpu::restore_flags(flags);
+    }
+}
+
+/// Pipe read/write wait-queue path.  Runtime switchable so the benchmark can
+/// compare this kernel against the historical `block_ticks(2)` polling loop in
+/// one boot and on one host; the default is the wait-queue path.
+static PIPE_WAITQ: AtomicBool = AtomicBool::new(true);
+
+pub fn pipe_waitq_enabled() -> bool {
+    PIPE_WAITQ.load(Ordering::Relaxed)
+}
+
+pub fn set_pipe_waitq(on: bool) {
+    PIPE_WAITQ.store(on, Ordering::Relaxed);
+}
+
+/// Sleep on a pipe until data/space/EOF/EPIPE or `deadline`.  The readiness
+/// test and waiter registration are atomic under `PIPE_LOCK`; the task is
+/// already marked sleeping when `prepare_wait` returns, so a waker can never
+/// run between "registered" and "asleep".  Returns the `pipe::WAIT_*`
+/// outcome: `WAIT_READY` means the caller must simply retry.
+fn pipe_block(id: u8, read: bool, slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = crate::pipe::prepare_wait(id, read, slot, deadline);
+        if r == crate::pipe::WAIT_SLEEPING {
+            sched::schedule();
+            crate::pipe::cancel_wait(id, read, slot);
+        }
+        cpu::restore_flags(flags);
+        r
     }
 }
 
@@ -1289,6 +1320,7 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
         return EINVAL as i64;
     }
     let deadline = crate::pit::ticks().saturating_add(60_000);
+    let slot = sched::current_pid();
     let mut buf = [0u8; 512];
     let mut done = 0usize;
     while done < len {
@@ -1313,12 +1345,27 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
                 if crate::pit::ticks() >= deadline {
                     return if done == 0 { EAGAIN as i64 } else { done as i64 };
                 }
-                block_ticks(2);
+                if pipe_waitq_enabled() {
+                    if pipe_block(id, false, slot, deadline) == crate::pipe::WAIT_NOROOM {
+                        block_ticks(1);
+                    }
+                } else {
+                    block_ticks(2);
+                }
                 continue;
             }
             let w = crate::pipe::write(id, &buf[off..n]);
             if w == 0 {
-                block_ticks(1);
+                // Another writer filled the ring between the check and the
+                // copy.  Register for space (or retry once when it is already
+                // available again) instead of sleeping blindly.
+                if pipe_waitq_enabled() {
+                    if pipe_block(id, false, slot, deadline) == crate::pipe::WAIT_NOROOM {
+                        block_ticks(1);
+                    }
+                } else {
+                    block_ticks(1);
+                }
             }
             off += w;
         }
@@ -1512,6 +1559,7 @@ fn sys_write(r: &LinuxRegs) -> i64 {
 
 unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
     let deadline = crate::pit::ticks().saturating_add(60_000);
+    let slot = sched::current_pid();
     let mut buf = [0u8; 4096];
     let want = len.min(buf.len());
     loop {
@@ -1533,7 +1581,14 @@ unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> 
                 if crate::pit::ticks() >= deadline {
                     return EAGAIN as i64;
                 }
-                block_ticks(2);
+                if pipe_waitq_enabled() {
+                    if pipe_block(id, true, slot, deadline) == crate::pipe::WAIT_NOROOM {
+                        // Bounded queue full: never spin untracked.
+                        block_ticks(1);
+                    }
+                } else {
+                    block_ticks(2);
+                }
             }
         }
     }
@@ -3161,6 +3216,8 @@ unsafe fn write_kernel_bytes(fd: i32, data: &[u8], pml4: u64) -> i64 {
             let id = (*open).pipe;
             let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
             let start = crate::pit::ticks();
+            let slot = sched::current_pid();
+            let deadline = start.saturating_add(600_000);
             let mut done = 0usize;
             while done < data.len() {
                 if !crate::pipe::writable(id) {
@@ -3168,15 +3225,27 @@ unsafe fn write_kernel_bytes(fd: i32, data: &[u8], pml4: u64) -> i64 {
                         fdtable::open_put(open);
                         return sigpipe_and_epipe();
                     }
-                    if nonblock || crate::pit::ticks().saturating_sub(start) > 600_000 {
+                    if nonblock || crate::pit::ticks() >= deadline {
                         break;
                     }
-                    block_ticks(2);
+                    if pipe_waitq_enabled() {
+                        if pipe_block(id, false, slot, deadline) == crate::pipe::WAIT_NOROOM {
+                            block_ticks(1);
+                        }
+                    } else {
+                        block_ticks(2);
+                    }
                     continue;
                 }
                 let w = crate::pipe::write(id, &data[done..]);
                 if w == 0 {
-                    block_ticks(1);
+                    if pipe_waitq_enabled() {
+                        if pipe_block(id, false, slot, deadline) == crate::pipe::WAIT_NOROOM {
+                            block_ticks(1);
+                        }
+                    } else {
+                        block_ticks(1);
+                    }
                 }
                 done += w;
             }

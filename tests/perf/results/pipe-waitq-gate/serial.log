@@ -1,0 +1,112 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1191000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.521 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 24 nodes, /tmp writable
+  initrd: 1364784 bytes from 262186 embedded (LZ4, crc32c 0x67a4743f)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   1 IOAPIC entry (not routed; PIC/PIT retained on the BSP)
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97189 blocks free, 4092 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 52 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+pipewait waitq
+pipewait: mode=waitq pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+linux /disk/bin/pipebench gate
+linux: pid 2 started (/disk/bin/pipebench)
+PIPEGATE EOF-OK
+PIPEGATE EPIPE-OK
+PIPEGATE MULTI-OK
+PIPEGATE MULTIW-OK
+PIPEGATE NONBLOCK-OK
+PIPEGATE POLL-OK
+PIPEGATE RESULT PASS failures=0
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+pipewait waitq
+pipewait: mode=waitq pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+pipewait legacy
+pipewait: mode=legacy pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+pipewait waitq
+pipewait: mode=waitq pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+linux /disk/bin/pipebench lat 100
+linux: pid 2 started (/disk/bin/pipebench)
+PIPEBENCH lat n=100 median_us=173 min_us=146 max_us=400 p90_us=237 median_cyc=513308 tsc_per_us=2965.066
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+pipewait waitq
+pipewait: mode=waitq pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+linux /disk/bin/pipebench thr 524288
+linux: pid 2 started (/disk/bin/pipebench)
+PIPEBENCH thr bytes=524288 us=67000 mb_s=7.463
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+pipewait legacy
+pipewait: mode=legacy pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+linux /disk/bin/pipebench lat 100
+linux: pid 2 started (/disk/bin/pipebench)
+PIPEBENCH lat n=100 median_us=2013 min_us=293 max_us=4047 p90_us=2107 median_cyc=5004966 tsc_per_us=2486.782
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+pipewait legacy
+pipewait: mode=legacy pipes=0 bytes=0 blocked=0r/0w
+ferrum:/# 
+--- step ---
+linux /disk/bin/pipebench thr 524288
+linux: pid 2 started (/disk/bin/pipebench)
+PIPEBENCH thr bytes=524288 us=260000 mb_s=1.923
+linux: pid 2 exited (0)
+ferrum:/# 

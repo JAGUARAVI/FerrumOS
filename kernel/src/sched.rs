@@ -44,6 +44,56 @@ pub const TASK_ZOMBIE: u8 = 5;
 pub const WAIT_NONE: u8 = 0;
 pub const WAIT_INPUT: u8 = 1;
 
+/// Deferred wake requests from contexts that already hold `SCHED_LOCK`
+/// (notably descriptor teardown under `kill`).  A wake cannot take the
+/// scheduler lock recursively, so it is recorded here and drained at the next
+/// scheduler safe point.  Data-path pipe wakes do not use this: they call
+/// `wake_task_slot` directly after dropping the pipe lock.
+static DEFERRED_WAKES: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+/// Cheap fast-path guard: most schedules have no deferred pipe wakes.
+static DEFERRED_WAKE_COUNT: AtomicU32 = AtomicU32::new(0);
+
+/// Record a wake for `slot`; safe under `SCHED_LOCK`.
+pub fn defer_wake(slot: u32) {
+    if (slot as usize) < MAX_TASKS && !DEFERRED_WAKES[slot as usize].swap(true, Ordering::AcqRel) {
+        DEFERRED_WAKE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Drain deferred wakes.  Must be called without `SCHED_LOCK` held.
+pub fn drain_deferred_wakes() {
+    if DEFERRED_WAKE_COUNT.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    for slot in 0..MAX_TASKS {
+        if DEFERRED_WAKES[slot].swap(false, Ordering::AcqRel) {
+            DEFERRED_WAKE_COUNT.fetch_sub(1, Ordering::Relaxed);
+            unsafe {
+                wake_task(slot as u32);
+            }
+        }
+    }
+}
+
+/// Wake a task by slot from a context that does not hold `SCHED_LOCK`.
+pub fn wake_task_slot(slot: u32) {
+    unsafe {
+        wake_task(slot);
+    }
+}
+
+/// Mark the current task sleeping with a deadline.  The caller holds its
+/// wait-queue lock (pipes) so a waker cannot observe the registration before
+/// this state store; call `schedule()` afterwards.
+pub unsafe fn prepare_sleep(deadline: u64) {
+    let t = current();
+    if t.is_null() {
+        return;
+    }
+    (*t).wake_tick = deadline;
+    (*t).state = TASK_SLEEPING;
+}
+
 #[repr(align(16))]
 #[derive(Clone, Copy)]
 pub struct FpuState(pub [u8; 512]);
@@ -724,6 +774,10 @@ pub extern "C" fn sched_publish_pending() {
 }
 
 pub unsafe fn schedule() {
+    // Teardown paths defer pipe wakeups while they hold the scheduler lock.
+    // Draining here (before taking it) keeps kills prompt even when no timer
+    // tick intervenes.  Callers must not hold SCHED_LOCK.
+    drain_deferred_wakes();
     let flags = cpu::save_and_disable();
     if !ready() {
         cpu::restore_flags(flags);
@@ -935,6 +989,7 @@ fn wake_sleepers() {
 }
 
 pub fn on_tick(frame: &mut TrapFrame) {
+    drain_deferred_wakes();
     wake_sleepers();
     if !ready() {
         return;
@@ -1487,6 +1542,7 @@ pub unsafe fn task_exit(code: i32) -> ! {
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
     // only drops its reference; the table survives until the last thread.
     close_task_fds(t);
+    crate::pipe::forget_task((*t).id);
     if (*t).thread != 0 {
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
@@ -1534,6 +1590,7 @@ pub unsafe fn kill_group(tgid: u32, gen: u32, code: i32) -> usize {
             (*t).wait_kind = WAIT_NONE;
             (*t).vfork_done = 1;
             crate::linux::futex_forget_task((*t).id);
+            crate::pipe::forget_task((*t).id);
             DEAD_THREADS.store(true, Ordering::Relaxed);
             n += 1;
         }
@@ -1673,6 +1730,7 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         }
         remove_from_queues_locked(t);
         crate::linux::futex_forget_task((*t).id);
+        crate::pipe::forget_task((*t).id);
         // `task_exit` already dropped the table reference; kill_group victims
         // reach reap with it still live, and this is the fallback.
         close_task_fds(t);
@@ -1860,6 +1918,7 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
             (*c).wait_kind = WAIT_NONE;
             (*c).vfork_done = 1;
             crate::linux::futex_forget_task((*c).id);
+            crate::pipe::forget_task((*c).id);
             if (*c).thread != 0 {
                 DEAD_THREADS.store(true, Ordering::Relaxed);
             }
@@ -1890,6 +1949,7 @@ pub unsafe fn kill_threads(tgid: u32, keep: u32) {
         (*t).exit_sig = 0;
         (*t).wait_kind = WAIT_NONE;
         crate::linux::futex_forget_task((*t).id);
+        crate::pipe::forget_task((*t).id);
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
 }

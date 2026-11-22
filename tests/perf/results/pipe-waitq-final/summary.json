@@ -1,0 +1,216 @@
+{
+  "args": {
+    "runs": 5,
+    "lat": 500,
+    "thr": 4194304,
+    "quick": false,
+    "tag": "final",
+    "out": null,
+    "smp": 1,
+    "no_build": true,
+    "keep_work": false
+  },
+  "rows": [
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 0,
+      "n": 500,
+      "median_us": 181,
+      "min_us": 87,
+      "max_us": 694,
+      "p90_us": 253,
+      "median_cyc": 446470,
+      "tsc_per_us": 2470.379
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 0,
+      "bytes": 4194304,
+      "us": 761000,
+      "mb_s": 5.256
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 0,
+      "n": 500,
+      "median_us": 2004,
+      "min_us": 314,
+      "max_us": 4967,
+      "p90_us": 2149,
+      "median_cyc": 5002046,
+      "tsc_per_us": 2495.898
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 0,
+      "bytes": 4194304,
+      "us": 2056000,
+      "mb_s": 1.946
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 1,
+      "n": 500,
+      "median_us": 2015,
+      "min_us": 1080,
+      "max_us": 4277,
+      "p90_us": 2115,
+      "median_cyc": 5000706,
+      "tsc_per_us": 2481.677
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 1,
+      "bytes": 4194304,
+      "us": 2173000,
+      "mb_s": 1.841
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 1,
+      "n": 500,
+      "median_us": 169,
+      "min_us": 141,
+      "max_us": 2485,
+      "p90_us": 238,
+      "median_cyc": 409716,
+      "tsc_per_us": 2422.565
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 1,
+      "bytes": 4194304,
+      "us": 660000,
+      "mb_s": 6.061
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 2,
+      "n": 500,
+      "median_us": 166,
+      "min_us": 126,
+      "max_us": 1711,
+      "p90_us": 324,
+      "median_cyc": 423744,
+      "tsc_per_us": 2550.794
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 2,
+      "bytes": 4194304,
+      "us": 432000,
+      "mb_s": 9.259
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 2,
+      "n": 500,
+      "median_us": 2003,
+      "min_us": 1207,
+      "max_us": 8011,
+      "p90_us": 2023,
+      "median_cyc": 4996714,
+      "tsc_per_us": 2494.771
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 2,
+      "bytes": 4194304,
+      "us": 2051000,
+      "mb_s": 1.95
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 3,
+      "n": 500,
+      "median_us": 2050,
+      "min_us": 533,
+      "max_us": 4440,
+      "p90_us": 2084,
+      "median_cyc": 4998644,
+      "tsc_per_us": 2438.035
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 3,
+      "bytes": 4194304,
+      "us": 2055000,
+      "mb_s": 1.946
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 3,
+      "n": 500,
+      "median_us": 174,
+      "min_us": 139,
+      "max_us": 3044,
+      "p90_us": 243,
+      "median_cyc": 419872,
+      "tsc_per_us": 2414.642
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 3,
+      "bytes": 4194304,
+      "us": 466000,
+      "mb_s": 8.584
+    },
+    {
+      "kind": "lat",
+      "mode": "waitq",
+      "run": 4,
+      "n": 500,
+      "median_us": 178,
+      "min_us": 151,
+      "max_us": 2967,
+      "p90_us": 836,
+      "median_cyc": 429314,
+      "tsc_per_us": 2415.595
+    },
+    {
+      "kind": "thr",
+      "mode": "waitq",
+      "run": 4,
+      "bytes": 4194304,
+      "us": 448000,
+      "mb_s": 8.929
+    },
+    {
+      "kind": "lat",
+      "mode": "legacy",
+      "run": 4,
+      "n": 500,
+      "median_us": 1885,
+      "min_us": 306,
+      "max_us": 3775,
+      "p90_us": 1964,
+      "median_cyc": 4993460,
+      "tsc_per_us": 2648.859
+    },
+    {
+      "kind": "thr",
+      "mode": "legacy",
+      "run": 4,
+      "bytes": 4194304,
+      "us": 2050000,
+      "mb_s": 1.951
+    }
+  ],
+  "failures": []
+}

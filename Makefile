@@ -69,7 +69,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-nativejs test-dom test-security gui screenshot verify clean distclean help
+        test-usb-storage test-usb-hub test-net-sockets test-nativejs test-dom test-security gui screenshot verify clean distclean help \
+        bench-pipe test-pipe
 
 # ---- primary targets -----------------------------------------------------
 
@@ -327,6 +328,17 @@ test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
 
+# P8/O5 pipe wait queues: gate plus matched legacy/waitq latency and
+# throughput in one QEMU/TCG boot.  Results under tests/perf/results/.
+test-pipe: $(BIOS_IMG)
+	@echo "== pipe wait-queue gate + legacy/waitq benchmark (BIOS, TCG)"
+	@set -eu; python3 tests/perf/pipe_waitq_bench.py --quick --no-build --tag gate
+
+bench-pipe: $(BIOS_IMG)
+	@echo "== pipe wait-queue benchmark, 3 alternating runs (BIOS, TCG)"
+	@set -eu; python3 tests/perf/pipe_waitq_bench.py --runs 3 --lat 500 \
+	    --thr 4194304 --no-build --tag latest
+
 test-net: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/net_test.py \
@@ -510,6 +522,8 @@ help:
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
+	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
+	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
