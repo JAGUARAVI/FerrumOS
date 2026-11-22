@@ -16,6 +16,20 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::{format, vec};
 use core::alloc::{GlobalAlloc, Layout};
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by the interactive SIGINT handler (which runs in signal context) and
+/// consumed by the line reader / prompt loop.  The handler does nothing else:
+/// native signal handlers must not allocate or print.
+static SIGINT_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn sh_sigint_handler(_sig: i32) {
+    SIGINT_FLAG.store(true, Ordering::Relaxed);
+}
+
+fn take_sigint() -> bool {
+    SIGINT_FLAG.swap(false, Ordering::Relaxed)
+}
 
 // ---------------------------------------------------------------------------
 // syscall surface (int 0x80, native table only)
@@ -1431,9 +1445,32 @@ struct Var {
     exported: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobState {
+    Running,
+    Stopped(usize),
+    Done(i32),
+}
+
+/// One pipeline/command started by the shell.  `pids` only holds processes
+/// that have not been reaped; `stopped` is the subset currently stopped.
+/// Job numbers are monotonic for the life of the shell (POSIX `%n`).
 #[derive(Clone)]
 struct Job {
+    num: u32,
     pids: Vec<u32>,
+    stopped: Vec<u32>,
+    /// Native process-group id, or 0 when the job contains images the native
+    /// signal/pgrp path cannot reach (Linux ABI children).
+    pgid: u32,
+    state: JobState,
+    last_pid: u32,
+    last_status: i32,
+    cmd: String,
+    linux: bool,
+    background: bool,
+    disowned: bool,
+    stop_notified: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1468,6 +1505,16 @@ struct Shell {
     hist_count: u64,
     source_depth: usize,
     cleanup: Vec<String>,
+    /// True when stdin is a PTY and the shell owns a foreground process group.
+    job_control: bool,
+    /// True when fd 0 answered TCGETS (a terminal, job control or not).
+    tty: bool,
+    shell_pgid: u32,
+    /// Foreground group found at startup (nested-shell restore target).
+    orig_fg: u32,
+    shell_termios: Termios,
+    termios_saved: bool,
+    job_seq: u32,
 }
 
 impl Shell {
@@ -1494,6 +1541,13 @@ impl Shell {
             hist_count: 0,
             source_depth: 0,
             cleanup: Vec::new(),
+            job_control: false,
+            tty: false,
+            shell_pgid: 0,
+            orig_fg: 0,
+            shell_termios: Termios::zeroed(),
+            termios_saved: false,
+            job_seq: 0,
         };
         let mut i = 0;
         while let Some(e) = env_get(i) {
@@ -3287,8 +3341,475 @@ impl Shell {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // interactive terminal / job control (native A55 surface)
+    // -----------------------------------------------------------------------
+
+    /// Acquire a controlling terminal and a foreground process group when
+    /// possible.  Called once for `-i`.  A shell that is not the session
+    /// leader only creates a new session when the PTY has no controlling
+    /// session yet; joining/stealing a parent shell's terminal would turn
+    /// this shell into a background reader with no way to hand the terminal
+    /// back (the native ABI has no fork).
+    fn init_job_control(&mut self) {
+        if !self.interactive {
+            return;
+        }
+        // POSIX interactive-shell dispositions.  SIGINT is caught so a
+        // Ctrl-C at the prompt abandons the line; the job-control signals
+        // must not stop the shell itself.
+        let _ = signal(SIGINT, sh_sigint_handler as *const () as usize);
+        let _ = signal(SIGQUIT, SIG_IGN);
+        let _ = signal(SIGTSTP, SIG_IGN);
+        let _ = signal(SIGTTIN, SIG_IGN);
+        let _ = signal(SIGTTOU, SIG_IGN);
+
+        let mut tio = Termios::zeroed();
+        if ioctl_ptr(0, TCGETS, &mut tio) < 0 {
+            return;
+        }
+        self.tty = true;
+        self.shell_termios = tio;
+        self.termios_saved = true;
+
+        let pid = getpid();
+        if pid <= 0 {
+            return;
+        }
+        let pid = pid as u32;
+        let mut fg = 0u32;
+        let has_tty_pgrp = ioctl_ptr(0, TIOCGPGRP, &mut fg) == 0;
+        if has_tty_pgrp {
+            self.orig_fg = fg;
+        }
+        let sid = getsid(0);
+        if sid == pid as isize {
+            // Already a session leader: (re)acquire this slave explicitly.
+            let _ = ioctl(0, TIOCSCTTY, 0);
+        } else if !has_tty_pgrp || fg == 0 {
+            // No session owns this PTY.  A fresh session is the correct
+            // login-shell setup, and TIOCSCTTY then sets the foreground
+            // group to our new pgrp.
+            if setsid() == pid as isize {
+                let _ = ioctl(0, TIOCSCTTY, 0);
+            }
+        }
+        // Otherwise a parent session owns the terminal.  Stay in that
+        // session and become a process group of our own; a nested shell can
+        // take the foreground with TIOCSPGRP and hand it back on exit.
+        let me = getpgrp();
+        if me != pid as isize {
+            let _ = setpgid(0, 0);
+        }
+        let pg = getpgrp();
+        if pg > 0 && pg == pid as isize {
+            let v = pg as u32;
+            if ioctl(0, TIOCSPGRP, &v as *const u32 as usize) == 0 {
+                self.job_control = true;
+                self.shell_pgid = v;
+            }
+        }
+    }
+
+    /// Give the terminal to a native job group after restoring the shell's
+    /// termios.  Ignored when job control was not acquired.
+    fn take_terminal(&mut self, pgid: u32) {
+        if !self.job_control {
+            return;
+        }
+        if self.termios_saved {
+            let _ = ioctl_ptr_const(0, TCSETS, &self.shell_termios);
+        }
+        let p = pgid;
+        let _ = ioctl(0, TIOCSPGRP, &p as *const u32 as usize);
+    }
+
+    /// Take the terminal back after a foreground job exits or stops, then
+    /// restore the shell's line discipline so a raw-mode child cannot leave
+    /// the prompt unusable.
+    fn reclaim_terminal(&mut self) {
+        if !self.job_control {
+            return;
+        }
+        let p = self.shell_pgid;
+        let _ = ioctl(0, TIOCSPGRP, &p as *const u32 as usize);
+        if self.termios_saved {
+            let _ = ioctl_ptr_const(0, TCSETS, &self.shell_termios);
+        }
+    }
+
+    /// Restore the pre-shell foreground group (nested shell) on exit.
+    fn restore_terminal_on_exit(&mut self) {
+        if !self.job_control {
+            return;
+        }
+        let target = if self.orig_fg != 0 {
+            self.orig_fg
+        } else {
+            self.shell_pgid
+        };
+        let p = target;
+        let _ = ioctl(0, TIOCSPGRP, &p as *const u32 as usize);
+        if self.termios_saved {
+            let _ = ioctl_ptr_const(0, TCSETS, &self.shell_termios);
+        }
+    }
+
+    fn add_job(&mut self, pids: Vec<u32>, pgid: u32, cmd: String, linux: bool, background: bool) -> usize {
+        self.job_seq += 1;
+        let num = self.job_seq;
+        let last_pid = pids.last().copied().unwrap_or(0);
+        let state = if pids.is_empty() {
+            JobState::Done(0)
+        } else {
+            JobState::Running
+        };
+        self.jobs.push(Job {
+            num,
+            pids,
+            stopped: Vec::new(),
+            pgid,
+            state,
+            last_pid,
+            last_status: 0,
+            cmd,
+            linux,
+            background,
+            disowned: false,
+            stop_notified: false,
+        });
+        self.jobs.len() - 1
+    }
+
+    fn job_marks(&self) -> (u32, u32) {
+        let mut last = 0u32;
+        let mut prev = 0u32;
+        for j in &self.jobs {
+            if j.disowned {
+                continue;
+            }
+            prev = last;
+            last = j.num;
+        }
+        (last, prev)
+    }
+
+    fn job_state_text(job: &Job) -> String {
+        match job.state {
+            JobState::Running => "Running".to_string(),
+            JobState::Stopped(sig) if sig == SIGTTIN => "Stopped (tty input)".to_string(),
+            JobState::Stopped(sig) if sig == SIGTTOU => "Stopped (tty output)".to_string(),
+            JobState::Stopped(_) => "Stopped".to_string(),
+            JobState::Done(code) => {
+                if code == 0 {
+                    "Done".to_string()
+                } else if code > 128 {
+                    sig_label((code - 128) as usize).to_string()
+                } else {
+                    format!("Done({})", code)
+                }
+            }
+        }
+    }
+
+    fn print_job_label(&self, idx: usize, fd: usize, label: &str, with_pids: bool) {
+        let (cur, prev) = self.job_marks();
+        let job = &self.jobs[idx];
+        let mark = if job.num == cur {
+            '+'
+        } else if job.num == prev {
+            '-'
+        } else {
+            ' '
+        };
+        let amp = if label == "Running" && job.background {
+            " &"
+        } else {
+            ""
+        };
+        let mut line = format!("[{}]{} {:<10} {}{}", job.num, mark, label, job.cmd, amp);
+        if with_pids {
+            for p in &job.pids {
+                line.push_str(&format!(" {}", p));
+            }
+        }
+        line.push('\n');
+        write_str(fd, &line);
+    }
+
+    fn print_job_line(&self, idx: usize, fd: usize, with_pids: bool) {
+        let label = Shell::job_state_text(&self.jobs[idx]);
+        self.print_job_label(idx, fd, &label, with_pids);
+    }
+
+    /// Find a job by `%n`, `%+`, `%-`, `%prefix`, a bare pid, or the default
+    /// current job (most recent stopped job, else most recent job).
+    fn find_job_spec(&self, spec: Option<&str>) -> Option<usize> {
+        if let Some(s) = spec {
+            if let Some(rest) = s.strip_prefix('%') {
+                if rest.is_empty() || rest == "+" || rest == "%" {
+                    return self.jobs.iter().rposition(|j| !j.disowned);
+                }
+                if rest == "-" {
+                    let mut seen = 0usize;
+                    for (i, j) in self.jobs.iter().enumerate().rev() {
+                        if j.disowned {
+                            continue;
+                        }
+                        if seen == 1 {
+                            return Some(i);
+                        }
+                        seen += 1;
+                    }
+                    return None;
+                }
+                if let Ok(n) = rest.parse::<u32>() {
+                    return self.jobs.iter().position(|j| !j.disowned && j.num == n);
+                }
+                let mut found = None;
+                for (i, j) in self.jobs.iter().enumerate() {
+                    if !j.disowned && j.cmd.starts_with(rest) {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(i);
+                    }
+                }
+                return found;
+            }
+            if let Ok(pid) = s.parse::<u32>() {
+                return self
+                    .jobs
+                    .iter()
+                    .position(|j| !j.disowned && j.pids.contains(&pid));
+            }
+            return None;
+        }
+        let mut last = None;
+        let mut stopped = None;
+        for (i, j) in self.jobs.iter().enumerate() {
+            if j.disowned {
+                continue;
+            }
+            last = Some(i);
+            if matches!(j.state, JobState::Stopped(_)) {
+                stopped = Some(i);
+            }
+        }
+        stopped.or(last)
+    }
+
+    /// Drain queued wait-status events for native children.  Exits are reaped;
+    /// stop/continue events are one-shot.  `notify` prints asynchronous
+    /// `[n]+ Stopped/Terminated ...` notices (background jobs only).
+    fn poll_job_events(&mut self, notify: bool) -> bool {
+        self.poll_job_events_keep(notify, false)
+    }
+
+    /// `keep_done` leaves a fully-exited job in the table with
+    /// `JobState::Done`; `wait_job` needs to observe and remove it itself.
+    fn poll_job_events_keep(&mut self, notify: bool, keep_done: bool) -> bool {
+        let mut any = false;
+        loop {
+            let mut st = 0u32;
+            let r = wait_status(
+                usize::MAX,
+                WNOHANG | WUNTRACED | WCONTINUED,
+                &mut st,
+            );
+            if r <= 0 {
+                break;
+            }
+            any = true;
+            self.apply_job_event(r as u32, st, notify, keep_done);
+        }
+        if !keep_done {
+            // A foreground `wait_job` may have consumed the exit event of an
+            // unrelated background job and left it in Done state (it must not
+            // remove a job another waiter is observing).  The prompt/jobs
+            // reaper reports and collects those here.
+            loop {
+                let Some(idx) = self
+                    .jobs
+                    .iter()
+                    .position(|j| matches!(j.state, JobState::Done(_)) && j.pids.is_empty())
+                else {
+                    break;
+                };
+                if notify && !self.jobs[idx].disowned {
+                    self.print_job_line(idx, 2, false);
+                }
+                self.jobs.remove(idx);
+            }
+        }
+        any
+    }
+
+    fn apply_job_event(&mut self, pid: u32, status: u32, notify: bool, keep_done: bool) {
+        let Some(idx) = self.jobs.iter().position(|j| j.pids.contains(&pid)) else {
+            return;
+        };
+        let mut done = false;
+        let mut stopped_now = false;
+        let mut continued_now = false;
+        {
+            let job = &mut self.jobs[idx];
+            // Order matters: 0xffff (continued) and `(sig<<8)|0x7f`
+            // (stopped) both satisfy the naive WIFSIGNALED test because their
+            // low seven bits are 0x7f.  The one-shot encodings are exact.
+            if wifcontinued(status) {
+                job.stopped.retain(|p| *p != pid);
+                continued_now = job.stop_notified;
+                if job.stopped.is_empty() {
+                    job.state = JobState::Running;
+                    job.stop_notified = false;
+                }
+            } else if wifstopped(status) {
+                let sig = wstopsig(status) as usize;
+                if !job.stopped.contains(&pid) {
+                    job.stopped.push(pid);
+                }
+                let was_stopped = matches!(job.state, JobState::Stopped(_));
+                job.state = JobState::Stopped(sig);
+                if pid == job.last_pid {
+                    job.last_status = 128 + sig as i32;
+                }
+                stopped_now = !was_stopped;
+            } else {
+                let code = if wifexited(status) {
+                    wexitstatus(status) as i32
+                } else if wifsignaled(status) {
+                    128 + wtermsig(status) as i32
+                } else {
+                    127
+                };
+                if pid == job.last_pid {
+                    job.last_status = code;
+                }
+                job.pids.retain(|p| *p != pid);
+                job.stopped.retain(|p| *p != pid);
+                if job.pids.is_empty() {
+                    job.state = JobState::Done(job.last_status);
+                    done = true;
+                }
+            }
+        }
+        if notify && !self.jobs[idx].disowned {
+            if stopped_now && !self.jobs[idx].stop_notified {
+                self.print_job_line(idx, 2, false);
+                self.jobs[idx].stop_notified = true;
+            }
+            if continued_now {
+                // Only report a continuation the user did not request via
+                // fg/bg (those clear stop_notified before SIGCONT).
+                self.print_job_label(idx, 2, "Continued", false);
+            }
+            if done {
+                self.print_job_line(idx, 2, false);
+            }
+        }
+        if done && !keep_done {
+            self.jobs.remove(idx);
+        }
+    }
+
+    /// Job-control `wait` must not let the prompt-time reaper remove a Done
+    /// job before it can read its status.
+    fn poll_job_events_wait(&mut self) -> bool {
+        self.poll_job_events_keep(false, true)
+    }
+
+    /// Wait for job `idx` to exit or (when every remaining process is
+    /// stopped) to stop.  Returns the shell status: exit code, `128+sig` for
+    /// a signal death or a stop.  The caller owns terminal hand-back.
+    fn wait_job(&mut self, idx: usize, foreground: bool) -> i32 {
+        let _ = foreground;
+        let num = self.jobs[idx].num;
+        loop {
+            self.poll_job_events_wait();
+            let Some(idx) = self.jobs.iter().position(|j| j.num == num) else {
+                return 127;
+            };
+            match self.jobs[idx].state {
+                JobState::Done(code) => {
+                    self.jobs.remove(idx);
+                    return code;
+                }
+                JobState::Stopped(sig) => {
+                    let all_stopped = !self.jobs[idx].pids.is_empty()
+                        && self.jobs[idx].stopped.len() == self.jobs[idx].pids.len();
+                    if all_stopped {
+                        if !self.jobs[idx].stop_notified && self.job_control {
+                            self.print_job_line(idx, 2, false);
+                            self.jobs[idx].stop_notified = true;
+                        }
+                        return 128 + sig as i32;
+                    }
+                }
+                JobState::Running => {}
+            }
+            sleep(10);
+        }
+    }
+
+    /// Move a native job to the foreground, resume it if stopped, print its
+    /// command and wait.  Returns the job status.
+    fn foreground_job(&mut self, idx: usize) -> i32 {
+        let num = self.jobs[idx].num;
+        let pgid = self.jobs[idx].pgid;
+        if pgid == 0 || self.jobs[idx].linux {
+            self.err("fg: job has Linux-ABI children (no native pgrp handling)");
+            return 1;
+        }
+        self.take_terminal(pgid);
+        write_str(1, &self.jobs[idx].cmd);
+        write_str(1, "\n");
+        if matches!(self.jobs[idx].state, JobState::Stopped(_)) {
+            let _ = kill_sig(-(pgid as i32), SIGCONT);
+            self.jobs[idx].state = JobState::Running;
+            self.jobs[idx].stopped.clear();
+            self.jobs[idx].stop_notified = false;
+        }
+        let status = self.wait_job_by_num(num);
+        self.reclaim_terminal();
+        status
+    }
+
+    fn wait_job_by_num(&mut self, num: u32) -> i32 {
+        match self.jobs.iter().position(|j| j.num == num) {
+            Some(idx) => self.wait_job(idx, true),
+            None => 127,
+        }
+    }
+
+    /// Literal-ish command text for `jobs`/`fg` notices.  Expansion is not
+    /// repeated (it can run command substitution or change state).
+    fn pipeline_display(p: &Pipeline) -> String {
+        let mut stages: Vec<String> = Vec::new();
+        for c in &p.commands {
+            if let CmdKind::Simple(s) = &c.kind {
+                let mut words: Vec<String> = Vec::new();
+                for w in &s.words {
+                    let mut t = String::new();
+                    for part in &w.parts {
+                        t.push_str(&part.text);
+                    }
+                    if t.is_empty() && w.present {
+                        t.push_str("''");
+                    }
+                    words.push(t);
+                }
+                stages.push(words.join(" "));
+            } else {
+                stages.push("(compound)".to_string());
+            }
+        }
+        stages.join(" | ")
+    }
+
     fn exec_external_pipeline(&mut self, p: &Pipeline, background: bool) -> Flow {
         let cleanup_mark = self.cleanup_mark();
+        let cmd_name = Shell::pipeline_display(p);
         let n = p.commands.len();
         let mut pipes: Vec<[i32; 2]> = Vec::new();
         for _ in 0..n.saturating_sub(1) {
@@ -3356,21 +3877,54 @@ impl Shell {
             sys_close(pp[0]);
             sys_close(pp[1]);
         }
+        // With job control, every native pipeline is one process group led by
+        // the first stage.  The kernel has no pgid argument on spawn_ex, so
+        // the parent installs the group immediately after each spawn; see the
+        // race note in docs/SHELL.md.
+        let job_pgid = if self.job_control {
+            if let Some(&leader) = pids.first() {
+                let _ = setpgid(leader as usize, leader as usize);
+                for &pid in pids.iter().skip(1) {
+                    let _ = setpgid(pid as usize, leader as usize);
+                }
+                leader
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if background {
             if let Some(&last) = pids.last() {
                 self.last_bg = last;
             }
-            self.jobs.push(Job { pids });
+            if !pids.is_empty() {
+                let idx = self.add_job(pids, job_pgid, cmd_name, false, true);
+                if self.job_control {
+                    let num = self.jobs[idx].num;
+                    write_str(2, &format!("[{}] {}\n", num, job_pgid));
+                }
+            }
             self.status = 0;
             // A background child may still hold the heredoc; unlink at exit.
             return Flow::Normal;
         }
-        let mut status = 0i32;
-        for pid in pids {
-            let r = sys_wait(pid);
-            status = if r < 0 { 127 } else { r as i32 };
+        if !pids.is_empty() && self.job_control {
+            let idx = self.add_job(pids, job_pgid, cmd_name, false, false);
+            if job_pgid != 0 {
+                self.take_terminal(job_pgid);
+            }
+            let status = self.wait_job(idx, true);
+            self.reclaim_terminal();
+            self.status = status;
+        } else {
+            let mut status = 0i32;
+            for pid in pids {
+                let r = sys_wait(pid);
+                status = if r < 0 { 127 } else { r as i32 };
+            }
+            self.status = status;
         }
-        self.status = status;
         self.cleanup_since(cleanup_mark);
         Flow::Normal
     }
@@ -4002,17 +4556,41 @@ impl Shell {
         }
         let mut args = vec![name.clone()];
         args.extend(argv.drain(1..));
+        // `(pid, linux_child)`; Linux-ABI images cannot join a native pgrp
+        // (spawn_linux gives them a fresh session), so they stay a plain
+        // synchronous child.
         let spawned = match self.spawn_native(&path, &args, &env, -1, -1, -1) {
-            Ok(pid) => Ok(pid),
+            Ok(pid) => Ok((pid, false)),
             Err(native_err) => match self.spawn_linux_child(&path, &args, &env, -1, -1, -1) {
-                Ok(pid) => Ok(pid),
+                Ok(pid) => Ok((pid, true)),
                 Err(linux_err) => Err(format!(
                     "{} (native: {}; linux: {})", name, native_err, linux_err
                 )),
             },
         };
         match spawned {
-            Ok(pid) => {
+            Ok((pid, false)) => {
+                if self.job_control {
+                    let _ = setpgid(pid as usize, pid as usize);
+                    let idx = self.add_job(
+                        vec![pid],
+                        pid,
+                        args.join(" "),
+                        false,
+                        false,
+                    );
+                    self.take_terminal(pid);
+                    let status = self.wait_job(idx, true);
+                    self.reclaim_terminal();
+                    self.status = status;
+                } else {
+                    let r = sys_wait(pid);
+                    self.status = if r < 0 { 127 } else { r as i32 };
+                }
+            }
+            Ok((pid, true)) => {
+                // No native pgrp/TIOCSPGRP for a foreign-ABI task; keep the
+                // shell's group in the foreground and wait synchronously.
                 let r = sys_wait(pid);
                 self.status = if r < 0 { 127 } else { r as i32 };
             }
@@ -4085,6 +4663,54 @@ struct ExtIo {
 // builtins
 // ---------------------------------------------------------------------------
 
+fn sig_label(sig: usize) -> &'static str {
+    match sig {
+        SIGHUP => "Hangup",
+        SIGINT => "Interrupt",
+        SIGQUIT => "Quit",
+        SIGKILL => "Killed",
+        SIGTERM => "Terminated",
+        SIGSTOP | SIGTSTP => "Stopped",
+        SIGCONT => "Continued",
+        SIGSEGV => "Segmentation fault",
+        _ => "Signaled",
+    }
+}
+
+fn parse_signal(s: &str) -> Option<usize> {
+    let t = s.trim();
+    let t = t.strip_prefix("SIG").unwrap_or(t);
+    if let Ok(n) = t.parse::<usize>() {
+        return if n <= 64 { Some(n) } else { None };
+    }
+    let up = t.to_ascii_uppercase();
+    let sig = match up.as_str() {
+        "HUP" => SIGHUP,
+        "INT" => SIGINT,
+        "QUIT" => SIGQUIT,
+        "ILL" => 4,
+        "TRAP" => 5,
+        "ABRT" | "IOT" => 6,
+        "BUS" => 7,
+        "FPE" => 8,
+        "KILL" => SIGKILL,
+        "USR1" => SIGUSR1,
+        "SEGV" => SIGSEGV,
+        "PIPE" => 13,
+        "ALRM" => 14,
+        "TERM" => SIGTERM,
+        "CHLD" | "CLD" => SIGCHLD,
+        "CONT" => SIGCONT,
+        "STOP" => SIGSTOP,
+        "TSTP" => SIGTSTP,
+        "TTIN" => SIGTTIN,
+        "TTOU" => SIGTTOU,
+        "WINCH" => SIGWINCH,
+        _ => return None,
+    };
+    Some(sig)
+}
+
 fn is_builtin_name(name: &str) -> bool {
     matches!(
         name,
@@ -4112,6 +4738,11 @@ fn is_builtin_name(name: &str) -> bool {
             | "wait"
             | "exec"
             | "history"
+            | "jobs"
+            | "fg"
+            | "bg"
+            | "kill"
+            | "disown"
             | "true"
             | "false"
     )
@@ -4269,6 +4900,26 @@ impl Shell {
             "command" => self.builtin_command(args),
             "wait" => {
                 self.builtin_wait(args);
+                Flow::Normal
+            }
+            "jobs" => {
+                self.builtin_jobs(args);
+                Flow::Normal
+            }
+            "fg" => {
+                self.builtin_fg(args);
+                Flow::Normal
+            }
+            "bg" => {
+                self.builtin_bg(args);
+                Flow::Normal
+            }
+            "kill" => {
+                self.builtin_kill(args);
+                Flow::Normal
+            }
+            "disown" => {
+                self.builtin_disown(args);
                 Flow::Normal
             }
             "." => self.builtin_source(args),
@@ -4794,7 +5445,269 @@ impl Shell {
         Flow::Normal
     }
 
+    fn builtin_jobs(&mut self, args: &[String]) {
+        let with_pids = args.iter().any(|a| a == "-l");
+        let mut filter: Option<u32> = None;
+        for a in args {
+            if a == "-l" || a == "--" {
+                continue;
+            }
+            match self.find_job_spec(Some(a)) {
+                Some(idx) => filter = Some(self.jobs[idx].num),
+                None => {
+                    self.err(&format!("jobs: {}: no such job", a));
+                    self.status = 1;
+                    return;
+                }
+            }
+        }
+        if self.job_control {
+            self.poll_job_events(true);
+        }
+        let idxs: Vec<usize> = (0..self.jobs.len())
+            .filter(|&i| {
+                !self.jobs[i].disowned && filter.map(|n| n == self.jobs[i].num).unwrap_or(true)
+            })
+            .collect();
+        for i in idxs {
+            self.print_job_line(i, 1, with_pids);
+        }
+        self.status = 0;
+    }
+
+    fn builtin_fg(&mut self, args: &[String]) {
+        if !self.job_control {
+            self.err("fg: job control is not active (stdin is not a controlling terminal)");
+            self.status = 1;
+            return;
+        }
+        if args.len() > 1 {
+            self.err("fg: usage: fg [%job]");
+            self.status = 2;
+            return;
+        }
+        let idx = match self.find_job_spec(args.first().map(|s| s.as_str())) {
+            Some(i) => i,
+            None => {
+                self.err("fg: no such job");
+                self.status = 1;
+                return;
+            }
+        };
+        self.status = self.foreground_job(idx);
+    }
+
+    fn builtin_bg(&mut self, args: &[String]) {
+        if !self.job_control {
+            self.err("bg: job control is not active (stdin is not a controlling terminal)");
+            self.status = 1;
+            return;
+        }
+        if args.len() > 1 {
+            self.err("bg: usage: bg [%job]");
+            self.status = 2;
+            return;
+        }
+        let idx = match self.find_job_spec(args.first().map(|s| s.as_str())) {
+            Some(i) => i,
+            None => {
+                self.err("bg: no such job");
+                self.status = 1;
+                return;
+            }
+        };
+        if self.jobs[idx].pgid == 0 || self.jobs[idx].linux {
+            self.err("bg: job has Linux-ABI children (no native pgrp handling)");
+            self.status = 1;
+            return;
+        }
+        let pgid = self.jobs[idx].pgid;
+        let num = self.jobs[idx].num;
+        let cmd = self.jobs[idx].cmd.clone();
+        if matches!(self.jobs[idx].state, JobState::Done(_)) {
+            self.err("bg: job has already terminated");
+            self.status = 1;
+            return;
+        }
+        let _ = kill_sig(-(pgid as i32), SIGCONT);
+        self.jobs[idx].state = JobState::Running;
+        self.jobs[idx].stopped.clear();
+        self.jobs[idx].background = true;
+        self.jobs[idx].stop_notified = false;
+        self.jobs[idx].last_status = 0;
+        write_str(1, &format!("[{}]+ {} &\n", num, cmd));
+        self.status = 0;
+    }
+
+    fn builtin_kill(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.err("kill: usage: kill [-s SIG|-SIG] pid|%job ...");
+            self.status = 2;
+            return;
+        }
+        if args[0] == "-l" {
+            // Bounded POSIX list; the native table has no RT signals.
+            write_str(
+                1,
+                "HUP INT QUIT ILL TRAP ABRT BUS FPE KILL USR1 SEGV PIPE ALRM TERM CHLD CONT STOP TSTP TTIN TTOU WINCH\n",
+            );
+            self.status = 0;
+            return;
+        }
+        let mut sig = SIGTERM;
+        let mut start = 0usize;
+        if args[0] == "-s" {
+            if args.len() < 2 {
+                self.err("kill: -s requires a signal");
+                self.status = 2;
+                return;
+            }
+            match parse_signal(&args[1]) {
+                Some(s) => sig = s,
+                None => {
+                    self.err(&format!("kill: {}: unknown signal", args[1]));
+                    self.status = 1;
+                    return;
+                }
+            }
+            start = 2;
+        } else if args[0].starts_with('-') && args[0].len() > 1 {
+            match parse_signal(&args[0][1..]) {
+                Some(s) => sig = s,
+                None => {
+                    self.err(&format!("kill: {}: unknown signal", args[0]));
+                    self.status = 1;
+                    return;
+                }
+            }
+            start = 1;
+        }
+        if start >= args.len() {
+            self.err("kill: no target");
+            self.status = 2;
+            return;
+        }
+        let mut status = 0;
+        for a in &args[start..] {
+            if a.starts_with('%') {
+                let Some(idx) = self.find_job_spec(Some(a)) else {
+                    self.err(&format!("kill: {}: no such job", a));
+                    status = 1;
+                    continue;
+                };
+                let pids = self.jobs[idx].pids.clone();
+                let pgid = self.jobs[idx].pgid;
+                let linux = self.jobs[idx].linux;
+                let r = if !linux && pgid != 0 {
+                    kill_sig(-(pgid as i32), sig)
+                } else {
+                    let mut rc = if pids.is_empty() { -3 } else { 0 };
+                    for pid in pids {
+                        if kill_sig(pid as i32, sig) < 0 {
+                            rc = -3;
+                        }
+                    }
+                    rc
+                };
+                if r < 0 {
+                    self.err(&format!("kill: {}: no such process", a));
+                    status = 1;
+                }
+            } else {
+                match a.parse::<i32>() {
+                    Ok(pid) if pid > 0 => {
+                        if kill_sig(pid, sig) < 0 {
+                            self.err(&format!("kill: {}: no such process", pid));
+                            status = 1;
+                        }
+                    }
+                    _ => {
+                        self.err(&format!("kill: {}: bad pid", a));
+                        status = 1;
+                    }
+                }
+            }
+        }
+        self.status = status;
+    }
+
+    fn builtin_disown(&mut self, args: &[String]) {
+        if args.is_empty() {
+            let Some(idx) = self.find_job_spec(None) else {
+                self.err("disown: no current job");
+                self.status = 1;
+                return;
+            };
+            self.jobs[idx].disowned = true;
+            self.status = 0;
+            return;
+        }
+        let mut status = 0;
+        for a in args {
+            if a == "-h" || a == "-a" {
+                continue;
+            }
+            match self.find_job_spec(Some(a)) {
+                Some(idx) => self.jobs[idx].disowned = true,
+                None => {
+                    self.err(&format!("disown: {}: no such job", a));
+                    status = 1;
+                }
+            }
+        }
+        self.status = status;
+    }
+
     fn builtin_wait(&mut self, args: &[String]) {
+        if self.job_control {
+            if args.is_empty() {
+                let nums: Vec<u32> = self
+                    .jobs
+                    .iter()
+                    .filter(|j| !j.disowned)
+                    .map(|j| j.num)
+                    .collect();
+                let mut status = 0;
+                for num in nums {
+                    if let Some(idx) = self.jobs.iter().position(|j| j.num == num) {
+                        status = self.wait_job(idx, false);
+                    }
+                }
+                self.status = status;
+                return;
+            }
+            let mut status = 0;
+            for a in args {
+                if a.starts_with('%') || !a.chars().all(|c| c.is_ascii_digit()) {
+                    match self.find_job_spec(Some(a)) {
+                        Some(idx) => {
+                            let num = self.jobs[idx].num;
+                            status = self.wait_job_by_num(num);
+                        }
+                        None => {
+                            self.err(&format!("wait: {}: no such job", a));
+                            status = 127;
+                        }
+                    }
+                } else {
+                    let pid = a.parse::<u32>().unwrap_or(0);
+                    if let Some(idx) = self.jobs.iter().position(|j| j.pids.contains(&pid)) {
+                        let num = self.jobs[idx].num;
+                        status = self.wait_job_by_num(num);
+                    } else {
+                        let r = sys_wait(pid);
+                        if r < 0 {
+                            self.err(&format!("wait: {}: not a child", pid));
+                            status = 127;
+                        } else {
+                            status = r as i32;
+                        }
+                    }
+                }
+            }
+            self.status = status;
+            return;
+        }
         if args.is_empty() {
             let jobs = core::mem::take(&mut self.jobs);
             let mut status = 0;
@@ -5669,19 +6582,38 @@ fn run_script_file(sh: &mut Shell, path: &str, args: &[String]) -> i32 {
 }
 
 fn run_stdin(sh: &mut Shell) -> i32 {
+    if sh.interactive {
+        sh.init_job_control();
+    }
     let mut line = String::new();
-    loop {
+    let result = loop {
         if sh.interactive {
+            if take_sigint() {
+                write_str(1, "\n");
+            }
+            if sh.job_control {
+                // Report jobs that finished/stopped while the shell was
+                // between commands.  A blocked read at the prompt cannot be
+                // woken by SIGCHLD (no handler), so this is the notification
+                // point POSIX shells also use.
+                sh.poll_job_events(true);
+            }
             let prompt = sh.expand_prompt();
             write_str(1, &prompt);
         }
         line.clear();
         let mut byte = [0u8; 1];
         let mut eof = false;
+        let mut interrupted = false;
         loop {
             let n = raw_read(0, &mut byte);
             if n < 0 {
                 if n == EINTR {
+                    if sh.interactive && take_sigint() {
+                        write_str(1, "\n");
+                        interrupted = true;
+                        break;
+                    }
                     continue;
                 }
                 eof = true;
@@ -5696,14 +6628,14 @@ fn run_stdin(sh: &mut Shell) -> i32 {
             }
             line.push(byte[0] as char);
         }
-        if !line.trim().is_empty() {
+        if !interrupted && !line.trim().is_empty() {
             if sh.interactive {
                 sh.add_history(&line);
             }
             let flow = sh.exec_script(&line);
             match flow {
-                Flow::Exit(n) => return n,
-                Flow::Return(n) => return n,
+                Flow::Exit(n) => break n,
+                Flow::Return(n) => break n,
                 Flow::Break(_) | Flow::Continue(_) => {
                     sh.err("break/continue outside a loop");
                 }
@@ -5711,10 +6643,13 @@ fn run_stdin(sh: &mut Shell) -> i32 {
             }
         }
         if eof {
-            break;
+            break sh.status;
         }
+    };
+    if sh.interactive {
+        sh.restore_terminal_on_exit();
     }
-    sh.status
+    result
 }
 
 #[no_mangle]

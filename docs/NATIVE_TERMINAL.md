@@ -5,10 +5,13 @@ counterpart of the Linux-ABI PTY milestone in `docs/LINUX_ABI.md` and the
 `ptyjob` test.  It lets a native Rust shell use the same PTY core
 (`kernel/src/pty.rs`) without issuing a single Linux `syscall`.
 
-What it is **not**: a finished interactive shell.  Line editing, history,
-`fg`/`bg`, `jobs`, Ctrl-Z key bindings in the shell, process substitution and
-terminal emulation remain shell-side work.  The native kernel exposes the
-primitive surface those features need; the probe exercises that surface.
+What it is **not**: terminal emulation, line editing or a complete POSIX
+shell.  The native kernel exposes the primitive surface and the shell uses it
+for real job control now: `jobs`, `fg`, `bg`, `kill %n`, `wait_status`,
+Ctrl-C/Ctrl-Z policy and termios/pgrp hand-off are in `docs/SHELL.md` and
+`make test-shelljobs`.  Line editing, completion, persistent history and
+multi-terminal sessions remain shell-side work; the probe still exercises the
+raw surface independently.
 
 ## Syscall numbers (native table)
 
@@ -230,9 +233,11 @@ collision.
 * The native shell's `kill` of a Linux child keeps the historical
   `SYS_KILL(pid, exit_code)` bridge semantics; `SYS_KILL` signals target
   native tasks only.  A cross-ABI signal syscall is not implemented.
-* The shell still needs line editing, job tables, `fg`/`bg`/`jobs`, Ctrl-Z
-  policy, terminal resize propagation and a prompt loop.  This milestone does
-  not claim those.
+* The shell now has a job table, `fg`/`bg`/`jobs`, Ctrl-Z/Ctrl-C policy and a
+  prompt loop (`make test-shelljobs`).  It still needs line editing,
+  terminal resize propagation, a `SIGCHLD` handler-driven prompt and a
+  background builtin mechanism (no native fork).  This kernel milestone does
+  not claim those shell features.
 * `TIOCSWINSZ` sends SIGWINCH to the foreground group; coalescing and
   delivery while a handler is already running are not modelled.
 

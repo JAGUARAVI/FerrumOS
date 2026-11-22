@@ -77,7 +77,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native
 
@@ -427,6 +427,12 @@ test-shell: $(BIOS_IMG) hostfs
 	@echo "== native POSIX shell core (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/shell/posix_core_test.py
 
+# Native `/bin/sh -i` on a real PTY: session/foreground pgrp setup, jobs,
+# fg/bg, Ctrl-Z/Ctrl-C, SIGCONT, kill %n, wait status, exit status.
+test-shelljobs: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native shell interactive job control (PTY, BIOS + UEFI)"
+	@set -eu; python3 tests/shelljobs/shelljobs_test.py
+
 test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
@@ -671,6 +677,7 @@ help:
 	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
 	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
+	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
