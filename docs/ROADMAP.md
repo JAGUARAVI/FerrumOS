@@ -91,8 +91,9 @@ signal delivery, rusage/waitid, edge-triggered epoll.
 - Real Firefox bundle test: 331 MiB, 90 libs, PIE, libxul 181.6 MiB; 2 GiB
   image/1.5 GiB FS, headless first (A23, now on latest2 with A21).
 - Then GTK/Wayland/X11, fonts, D-Bus, NSS/certs, profile, sandbox.
-- High mmap is eager and 256 MiB/map; libxul needs demand paging and/or
-  larger arena, plus a page cache and `MAP_SHARED`.
+- Anonymous mmap is demand-paged and COW `fork` is implemented (A66);
+  file-backed mmap is still eager and 256 MiB/map. libxul still needs a
+  larger arena, a page cache, `MAP_SHARED` and swap/reclaim.
 
 Exit criterion: a real Mozilla binary exits 0 and produces expected output;
 no VM, no reimplementation, no compatibility claim before that.
@@ -214,8 +215,9 @@ gates pass:
    roots, then HTTP/1.1 robustness and HTTP/2/3 where honest; Blitz-based
    DOM/CSS investigation.  Blockers: TLS/WebPKI security review, no async/
    QUIC stack, no SpiderMonkey/Gecko, no GTK/Wayland.
-2. **Memory:** Linux anonymous demand paging and COW fork for libxul, with
-   PMM evidence and no regression of the mm/mremap/munmap/pidfd probes.
+2. **Memory:** Linux anonymous demand paging and COW fork are merged (A66,
+   PMM-counted); next are page cache-backed file demand paging, swap/reclaim,
+   reverse mapping and a larger high arena for libxul.
 3. **Filesystem:** make FFS2 the default `/disk` and remove the 256 MiB
    per-file cap with a >256 MiB persisted-file proof.
 4. **Wayland:** port the minimal `wl_shm`/xdg-shell compositor to the native

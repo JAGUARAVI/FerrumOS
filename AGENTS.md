@@ -164,10 +164,11 @@ The user's explicit steering for this repository:
   group leader, and an address-space refcount; futex wait can block. The
   entry path still assumes one BSP and one syscall at a time per CPU.
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
-  `mmap` and a 256 MiB high arena above 4 GiB (eager pages, no demand paging,
-  no `munmap` release). Glibc pthreads work (clone/futex/TLS), but signals
-  are stubs; epoll/eventfd/timerfd, execve/fork, MAP_SHARED, X11/Wayland/GTK
-  are **not** implemented. Firefox and Zen do **not** run; do not claim they
+  `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
+  demand-paged with zero-fill faults and COW `fork` (A66,
+  `docs/DEMAND_PAGING.md`); file-backed maps stay eager. Glibc pthreads work
+  (clone/futex/TLS), but signals are stubs; epoll/eventfd/timerfd, `fork`,
+  MAP_SHARED, X11/Wayland/GTK are partial or absent. Firefox and Zen do **not** run; do not claim they
   do. The measured blocker evidence is in
   `compat/docs/FIREFOX_FEASIBILITY.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
