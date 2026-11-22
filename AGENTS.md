@@ -116,7 +116,7 @@ The user's explicit steering for this repository:
 - Single BSP only: no AP bring-up/SMP. The scheduler and drivers assume one
   CPU.
 - Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
-  (numbers in `kernel/src/syscall.rs`, current 0-42); Linux tasks use
+  (numbers in `kernel/src/syscall.rs`, current 0-44); Linux tasks use
   `syscall`/`sysret` (`kernel/src/linux_abi/numbers.rs`). Do not mix tables.
 - Native user ELFs are static ET_EXEC at `0x10000400000` (1 TiB + 4 MiB);
   `user.ld` emits one R+W+X `PT_LOAD` and the build caps size at 1 MiB.

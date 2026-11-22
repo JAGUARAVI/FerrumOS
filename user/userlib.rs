@@ -746,6 +746,8 @@ pub const SYS_PS: usize = 28;
 pub const SYS_MKDIR: usize = 29;
 pub const SYS_UNLINK: usize = 30;
 pub const SYS_RENAME: usize = 42;
+pub const SYS_CLIPBOARD_SET: usize = 43;
+pub const SYS_CLIPBOARD_GET: usize = 44;
 pub const SYS_WRITE_FILE: usize = 31;
 pub const SYS_SHUTDOWN: usize = 32;
 pub const SYS_SOCKET: usize = 33;
@@ -1056,6 +1058,14 @@ pub fn rename(old: &[u8], new: &[u8]) -> isize {
             new.len(),
         )
     }
+}
+
+pub fn clipboard_set(data: &[u8]) -> isize {
+    unsafe { syscall2(SYS_CLIPBOARD_SET, data.as_ptr() as usize, data.len()) }
+}
+
+pub fn clipboard_get(out: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_CLIPBOARD_GET, out.as_mut_ptr() as usize, out.len()) }
 }
 
 pub fn write_file(path: &[u8], data: &[u8]) -> isize {

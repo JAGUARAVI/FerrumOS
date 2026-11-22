@@ -177,6 +177,20 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         fail += 1;
     }
 
+    // Clipboard: set/get round trip and an over-limit request is rejected.
+    let clip = b"ferrum-clipboard";
+    let cr = clipboard_set(clip);
+    let mut cbuf = [0u8; 64];
+    let cn = clipboard_get(&mut cbuf);
+    let big = [0u8; 4097];
+    let over = clipboard_set(&big);
+    let ok = cr == clip.len() as isize
+        && cn == cr
+        && &cbuf[..cn as usize] == clip
+        && over < 0;
+    print_result("clipboard", ok);
+    if ok { pass += 1 } else { fail += 1 }
+
     println!("apitest: {} passed, {} failed", pass, fail);
     if fail == 0 {
         println!("APITEST OK");

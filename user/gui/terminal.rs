@@ -316,6 +316,8 @@ impl Term {
             self.write_line(b"  rm <path>         remove a file or empty directory", C_TEXT);
             self.write_line(b"  mkdir <path>      create a directory", C_TEXT);
             self.write_line(b"  touch <path>      create an empty file", C_TEXT);
+            self.write_line(b"  copy <text>       put text on the system clipboard", C_TEXT);
+            self.write_line(b"  paste             print the system clipboard", C_TEXT);
             self.write_line(b"  run <program>     run an ELF, capture its output", C_TEXT);
             self.write_line(b"  mem               memory + framebuffer stats", C_TEXT);
             self.write_line(b"  ps                process table", C_TEXT);
@@ -337,6 +339,28 @@ impl Term {
             self.cmd_mkdir(rest);
         } else if util::eq_ci(cmd, b"touch") {
             self.cmd_touch(rest);
+        } else if util::eq_ci(cmd, b"copy") {
+            let n = crate::clipboard_set(rest);
+            if n >= 0 {
+                self.line_fmt(C_OK, format_args!("copy: {} bytes", n));
+            } else {
+                self.write_line(b"copy: text too large (max 4096)", C_ERR);
+            }
+        } else if util::eq_ci(cmd, b"paste") {
+            let mut b = [0u8; 512];
+            let n = crate::clipboard_get(&mut b);
+            if n < 0 {
+                self.write_line(b"paste: clipboard unavailable", C_ERR);
+            } else {
+                let n = n as usize;
+                for byte in b[..n].iter_mut() {
+                    if *byte < 0x20 && *byte != b'\n' && *byte != b'\t' {
+                        *byte = b'.';
+                    }
+                }
+                self.write_bytes(&b[..n], C_TEXT);
+                self.newline();
+            }
         } else if util::eq_ci(cmd, b"run") || util::eq_ci(cmd, b"exec") {
             self.cmd_run(rest);
         } else if util::eq_ci(cmd, b"mem") || util::eq_ci(cmd, b"free") {

@@ -134,6 +134,8 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 40 | umount | target ptr/len | 0 / negative errno |
 | 41 | mounts | `MountInfo` array ptr, max entries | entry count |
 | 42 | rename | old ptr/len, new ptr/len | 0 / negative errno |
+| 43 | clipboard_set | data ptr/len (max 4096) | bytes / negative errno |
+| 44 | clipboard_get | buffer ptr/max | bytes copied |
 
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe

@@ -51,6 +51,8 @@ const SYS_MOUNT: u64 = 39;
 const SYS_UMOUNT: u64 = 40;
 const SYS_MOUNTS: u64 = 41;
 const SYS_RENAME: u64 = 42;
+const SYS_CLIPBOARD_SET: u64 = 43;
+const SYS_CLIPBOARD_GET: u64 = 44;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -280,6 +282,8 @@ unsafe fn dispatch_raw(
             SYS_UMOUNT => sys_umount(a, b as usize),
             SYS_MOUNTS => sys_mounts(a, b as usize),
             SYS_RENAME => sys_rename(a, b as usize, c, d as usize),
+            SYS_CLIPBOARD_SET => sys_clipboard_set(a, b as usize),
+            SYS_CLIPBOARD_GET => sys_clipboard_get(a, b as usize),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -1040,6 +1044,34 @@ unsafe fn sys_rename(
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
+}
+
+unsafe fn sys_clipboard_set(ptr: u64, len: usize) -> i64 {
+    const MAX: usize = crate::clipboard::MAX_CLIPBOARD;
+    if len > MAX {
+        return EINVAL;
+    }
+    let mut buf = [0u8; MAX];
+    let pml4 = (*sched::current()).pml4;
+    if user::read_user(pml4, ptr, &mut buf[..len]).is_err() {
+        return EFAULT;
+    }
+    match crate::clipboard::set(&buf[..len]) {
+        Some(n) => n as i64,
+        None => EINVAL,
+    }
+}
+
+unsafe fn sys_clipboard_get(ptr: u64, max: usize) -> i64 {
+    const MAX: usize = crate::clipboard::MAX_CLIPBOARD;
+    let want = max.min(MAX);
+    let mut buf = [0u8; MAX];
+    let n = crate::clipboard::get(&mut buf[..want]);
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
+        return EFAULT;
+    }
+    n as i64
 }
 
 unsafe fn sys_write_file(path_ptr: u64, path_len: usize, data_ptr: u64, data_len: usize) -> i64 {

@@ -48,6 +48,7 @@ mod pmm;
 mod pty;
 mod unix_socket;
 mod rtc;
+mod clipboard;
 mod sched;
 mod serial_input;
 mod shell;
