@@ -79,82 +79,90 @@ ISR_NOERR 47
 
 /* Native ABI trap entry (int 0x80).
  *
- * This does NOT go through isr_common/interrupt_dispatch: the native ABI
- * promises that every register except rax survives a syscall, and SysV
- * already makes the compiler preserve rbx/rbp/r12-r15 across the Rust call.
- * Saving the nine caller-saved registers plus the hardware frame is enough.
+ * The native ABI promises that every register except rax survives a syscall.
+ * The entry builds the same 144-byte `syscall::NativeRegs` used by the
+ * `syscall` MSR path, so SYS_SIGRETURN can restore an interrupted context
+ * from either entry:
  *
- * Stack layout after the pushes (rsp = T):
- *   T+0  rax (syscall nr)      T+8  rcx
- *   T+16 rdx                   T+24 rsi
- *   T+32 rdi                   T+40 r8
- *   T+48 r9                    T+56 r10
- *   T+64 r11                   T+72 rip
- *   T+80 cs                    T+88 rflags
- *   T+96 rsp                   T+104 ss
+ *   T+0   rax (syscall nr)   T+8   rdi
+ *   T+16  rsi                T+24  rdx
+ *   T+32  r10                T+40  r8
+ *   T+48  r9                 T+56  user rsp
+ *   T+64  user rip           T+72  rflags
+ *   T+80  rbx                T+88  rbp
+ *   T+96  r12                T+104 r13
+ *   T+112 r14                T+120 r15
+ *   T+128 rcx                T+136 r11
  *
- * The kernel stack top (TSS.rsp0) is 16-byte aligned, the CPU pushes five
- * qwords and we push nine: rsp is 16-byte aligned at the `call`, exactly what
- * SysV requires. */
+ * 152 bytes are subtracted (not 144) so rsp is 16-byte aligned at the call;
+ * the hardware frame starts at T+152: rip, cs, rflags, rsp, ss. */
 .global isr128
 .type isr128, @function
 isr128:
     CLAC_IF_SMAP
-    push r11
-    push r10
-    push r9
-    push r8
-    push rdi
-    push rsi
-    push rdx
-    push rcx
-    push rax
-
     /* int 0x80 from ring 0 (should not happen) still has to return safely;
        the hardware frame has only three qwords in that case. */
-    test byte ptr [rsp + 80], 3
-    jz 1f
-    swapgs
-
-    /* dispatch_native(nr, a, b, c, d, e, &rip, &rsp, &rflags)
-     *
-     * The three frame-slot pointers let SYS_EXEC rewrite the return target
-     * in place.  They are kernel stack addresses and survive the CR3 switch
-     * because the kernel stack is identity mapped in every address space.
-     * Three stack arguments keep rsp 16-byte aligned at the call. */
-    mov rdi, rax
-    mov rsi, [rsp + 32]
-    mov rdx, [rsp + 24]
-    mov rcx, [rsp + 16]
-    mov r8,  [rsp + 56]
-    mov r9,  [rsp + 40]
-    lea r10, [rsp + 72]
-    lea r11, [rsp + 96]
-    lea rax, [rsp + 88]
-    sub rsp, 32
-    mov [rsp], r10
-    mov [rsp + 8], r11
-    mov [rsp + 16], rax
-    call dispatch_native
-    add rsp, 32
-    mov [rsp], rax
-    jmp 2f
-1:
-    mov qword ptr [rsp], -8
-2:
-    pop rax
-    pop rcx
-    pop rdx
-    pop rsi
-    pop rdi
-    pop r8
-    pop r9
-    pop r10
-    pop r11
     test byte ptr [rsp + 8], 3
-    jz 3f
+    jz 0f
     swapgs
-3:
+    sub rsp, 152
+    mov [rsp + 0], rax
+    mov [rsp + 8], rdi
+    mov [rsp + 16], rsi
+    mov [rsp + 24], rdx
+    mov [rsp + 32], r10
+    mov [rsp + 40], r8
+    mov [rsp + 48], r9
+    mov rax, [rsp + 176]
+    mov [rsp + 56], rax
+    mov rax, [rsp + 152]
+    mov [rsp + 64], rax
+    mov rax, [rsp + 168]
+    mov [rsp + 72], rax
+    mov [rsp + 80], rbx
+    mov [rsp + 88], rbp
+    mov [rsp + 96], r12
+    mov [rsp + 104], r13
+    mov [rsp + 112], r14
+    mov [rsp + 120], r15
+    mov [rsp + 128], rcx
+    mov [rsp + 136], r11
+
+    mov rdi, rsp
+    call dispatch_native_frame
+    mov [rsp + 0], rax
+
+    mov rdi, [rsp + 8]
+    mov rsi, [rsp + 16]
+    mov rdx, [rsp + 24]
+    mov r10, [rsp + 32]
+    mov r8,  [rsp + 40]
+    mov r9,  [rsp + 48]
+    mov rbx, [rsp + 80]
+    mov rbp, [rsp + 88]
+    mov r12, [rsp + 96]
+    mov r13, [rsp + 104]
+    mov r14, [rsp + 112]
+    mov r15, [rsp + 120]
+    mov rcx, [rsp + 128]
+    mov r11, [rsp + 136]
+    mov rax, [rsp + 64]
+    mov [rsp + 152], rax
+    mov rax, [rsp + 56]
+    mov [rsp + 176], rax
+    mov rax, [rsp + 72]
+    mov [rsp + 168], rax
+    mov rax, [rsp + 0]
+    add rsp, 152
+    test byte ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
+    iretq
+0:
+    push rax
+    mov qword ptr [rsp], -8
+    pop rax
     iretq
 .size isr128, . - isr128
 

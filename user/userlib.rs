@@ -1671,3 +1671,259 @@ pub fn umount(target: &[u8]) -> isize {
 pub fn mounts(out: &mut [MountInfo]) -> isize {
     unsafe { syscall2(SYS_MOUNTS, out.as_mut_ptr() as usize, out.len()) }
 }
+
+// ---------------------------------------------------------------------------
+// Terminal / job control (native syscalls 58..67; dup2 lives at 54)
+// ---------------------------------------------------------------------------
+//
+// The kernel surface is documented in docs/NATIVE_TERMINAL.md.  The PTY and
+// ioctl paths deliberately use the Linux errno numbers for EIO (-5), ENXIO
+// (-6) and ENOTTY (-25); the native table already reuses Linux numbers for
+// file/mount errors.
+
+pub const SYS_IOCTL: usize = 58;
+pub const SYS_SETSID: usize = 59;
+pub const SYS_GETPGRP: usize = 60;
+pub const SYS_GETSID: usize = 61;
+pub const SYS_SIGACTION: usize = 62;
+pub const SYS_SIGRETURN: usize = 63;
+pub const SYS_SIGPROCMASK: usize = 64;
+pub const SYS_WAIT_STATUS: usize = 65;
+pub const SYS_SETPGID: usize = 67;
+
+pub const O_NOCTTY: usize = 0x100;
+pub const O_NONBLOCK: usize = 0x800;
+
+pub const EIO: isize = -5;
+pub const ENXIO: isize = -6;
+pub const ENOTTY: isize = -25;
+
+pub const SIGHUP: usize = 1;
+pub const SIGINT: usize = 2;
+pub const SIGQUIT: usize = 3;
+pub const SIGKILL: usize = 9;
+pub const SIGUSR1: usize = 10;
+pub const SIGSEGV: usize = 11;
+pub const SIGTERM: usize = 15;
+pub const SIGCHLD: usize = 17;
+pub const SIGCONT: usize = 18;
+pub const SIGSTOP: usize = 19;
+pub const SIGTSTP: usize = 20;
+pub const SIGTTIN: usize = 21;
+pub const SIGTTOU: usize = 22;
+pub const SIGWINCH: usize = 28;
+
+pub const SIG_DFL: usize = 0;
+pub const SIG_IGN: usize = 1;
+
+pub const SIG_BLOCK: usize = 0;
+pub const SIG_UNBLOCK: usize = 1;
+pub const SIG_SETMASK: usize = 2;
+
+pub const WNOHANG: usize = 1;
+pub const WUNTRACED: usize = 2;
+pub const WCONTINUED: usize = 8;
+
+pub const TCGETS: usize = 0x5401;
+pub const TCSETS: usize = 0x5402;
+pub const TCSETSW: usize = 0x5403;
+pub const TCSETSF: usize = 0x5404;
+pub const TCFLSH: usize = 0x540B;
+pub const TIOCSCTTY: usize = 0x540E;
+pub const TIOCGPGRP: usize = 0x540F;
+pub const TIOCSPGRP: usize = 0x5410;
+pub const TIOCGWINSZ: usize = 0x5413;
+pub const TIOCSWINSZ: usize = 0x5414;
+pub const FIONREAD: usize = 0x541B;
+pub const TIOCNOTTY: usize = 0x5422;
+pub const TIOCGPTN: usize = 0x8004_5430;
+pub const TIOCSPTLCK: usize = 0x4004_5431;
+
+pub const ICANON: u32 = 0x0002;
+pub const ISIG: u32 = 0x0001;
+pub const ECHO: u32 = 0x0008;
+pub const TOSTOP: u32 = 0x0100;
+
+/// Native kernel termios: 36 bytes, the same layout `kernel/src/pty.rs`
+/// stores.  `cc[0..19]` is the control-character array at offset 17.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Termios {
+    pub iflag: u32,
+    pub oflag: u32,
+    pub cflag: u32,
+    pub lflag: u32,
+    pub line: u8,
+    pub cc: [u8; 19],
+}
+
+impl Termios {
+    pub const fn zeroed() -> Self {
+        Termios {
+            iflag: 0,
+            oflag: 0,
+            cflag: 0,
+            lflag: 0,
+            line: 0,
+            cc: [0; 19],
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<Termios>() == 36);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Winsize {
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
+}
+
+impl Winsize {
+    pub const fn zeroed() -> Self {
+        Winsize {
+            ws_row: 0,
+            ws_col: 0,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        }
+    }
+}
+
+/// Native `struct ferrum_sigaction` (32 bytes).  `handler` is `SIG_DFL`,
+/// `SIG_IGN` or a user function address; `restorer` is written below the
+/// handler's stack frame and must execute `SYS_SIGRETURN` (the built-in
+/// `__ferrum_sigreturn` does).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SigAction {
+    pub handler: u64,
+    pub flags: u64,
+    pub restorer: u64,
+    pub mask: u64,
+}
+
+impl SigAction {
+    pub const fn zeroed() -> Self {
+        SigAction {
+            handler: 0,
+            flags: 0,
+            restorer: 0,
+            mask: 0,
+        }
+    }
+}
+
+/// Handler-return trampoline.  The kernel puts its address at the top of the
+/// signal frame; when the handler returns, `SYS_SIGRETURN` restores the
+/// interrupted context.
+#[unsafe(naked)]
+#[no_mangle]
+pub extern "C" fn __ferrum_sigreturn() -> ! {
+    naked_asm!("mov rax, 63", "syscall", "ud2")
+}
+
+pub fn ioctl(fd: usize, cmd: usize, arg: usize) -> isize {
+    unsafe { syscall3(SYS_IOCTL, fd, cmd, arg) }
+}
+
+pub fn ioctl_ptr<T>(fd: usize, cmd: usize, arg: &mut T) -> isize {
+    ioctl(fd, cmd, arg as *mut T as usize)
+}
+
+pub fn ioctl_ptr_const<T>(fd: usize, cmd: usize, arg: &T) -> isize {
+    ioctl(fd, cmd, arg as *const T as usize)
+}
+
+pub fn setsid() -> isize {
+    unsafe { syscall0(SYS_SETSID) }
+}
+
+pub fn getpgrp() -> isize {
+    unsafe { syscall0(SYS_GETPGRP) }
+}
+
+pub fn getsid(pid: usize) -> isize {
+    unsafe { syscall1(SYS_GETSID, pid) }
+}
+
+pub fn setpgid(pid: usize, pgid: usize) -> isize {
+    unsafe { syscall2(SYS_SETPGID, pid, pgid) }
+}
+
+pub fn sigaction(sig: usize, act: &SigAction) -> isize {
+    unsafe { syscall3(SYS_SIGACTION, sig, act as *const SigAction as usize, 0) }
+}
+
+pub fn sigaction_old(sig: usize, act: &SigAction, old: &mut SigAction) -> isize {
+    unsafe {
+        syscall3(
+            SYS_SIGACTION,
+            sig,
+            act as *const SigAction as usize,
+            old as *mut SigAction as usize,
+        )
+    }
+}
+
+/// Install `handler` (or SIG_DFL/SIG_IGN) with the built-in restorer.
+pub fn signal(sig: usize, handler: usize) -> isize {
+    let mut act = SigAction::zeroed();
+    act.handler = handler as u64;
+    act.restorer = __ferrum_sigreturn as usize as u64;
+    sigaction(sig, &act)
+}
+
+pub fn sigprocmask(how: usize, set: &u64, old: Option<&mut u64>) -> isize {
+    let oldp = match old {
+        Some(o) => o as *mut u64 as usize,
+        None => 0,
+    };
+    unsafe { syscall3(SYS_SIGPROCMASK, how, set as *const u64 as usize, oldp) }
+}
+
+pub fn sig_mask(sig: usize) -> u64 {
+    1u64 << (sig - 1)
+}
+
+/// `wait_status(pid, options, &mut status)`; returns the child pid, 0 for
+/// WNOHANG with no event, or a negative errno.
+pub fn wait_status(pid: usize, options: usize, status: &mut u32) -> isize {
+    unsafe { syscall3(SYS_WAIT_STATUS, pid, options, status as *mut u32 as usize) }
+}
+
+/// Signal form of `kill`.  `pid` > 0 targets one process, 0 the caller's
+/// process group and a negative value that process group.
+pub fn kill_sig(pid: i32, sig: usize) -> isize {
+    unsafe { syscall2(SYS_KILL, pid as usize, sig) }
+}
+
+pub fn wifexited(status: u32) -> bool {
+    status & 0x7f == 0
+}
+
+pub fn wexitstatus(status: u32) -> u32 {
+    (status >> 8) & 0xff
+}
+
+pub fn wifsignaled(status: u32) -> bool {
+    (((status & 0x7f) as i32 + 1) >> 1) > 0
+}
+
+pub fn wtermsig(status: u32) -> u32 {
+    status & 0x7f
+}
+
+pub fn wifstopped(status: u32) -> bool {
+    status & 0xff == 0x7f
+}
+
+pub fn wstopsig(status: u32) -> u32 {
+    (status >> 8) & 0xff
+}
+
+pub fn wifcontinued(status: u32) -> bool {
+    status == 0xffff
+}

@@ -44,10 +44,13 @@ On success the calling task's image is replaced in place:
   released, and the old native address space (including framebuffer page
   tables and the old vDSO page) is freed.
 
-The new user RIP/RSP/RFLAGS are written into the saved return frame of the
-entry path (`isr128` for `int 0x80`, the native branch of
-`linux_syscall_entry` for `syscall`).  The return instruction therefore enters
-the new `_start` without a scheduler round trip.
+The new user RIP/RSP/RFLAGS are written into the saved 144-byte
+`NativeRegs` return frame of the entry path (`isr128` for `int 0x80`, the
+native branch of `linux_syscall_entry` for `syscall`).  The return
+instruction therefore enters the new `_start` without a scheduler round trip.
+The same frame is used by native signal delivery; caught handlers revert to
+`SIG_DFL` (SIG_IGN stays ignored), pending signals are discarded and the
+blocked mask is preserved, per POSIX exec.
 
 **Failure is atomic.**  The whole new image, descriptor-table copy and PCID
 tag are allocated before any live state is changed.  On any failure the old

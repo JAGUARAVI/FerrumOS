@@ -254,6 +254,9 @@ pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
         crate::syscall::dispatch(f);
     } else if vector == crate::apic::VEC_TIMER as u64 {
         crate::apic::eoi();
+        // Native ring-3 tasks get signal delivery at timer preemption as well
+        // as at syscall return.  Linux keeps its syscall-return-only path.
+        crate::native_sig::deliver_trap(f);
         crate::sched::on_tick(f);
     } else if vector == crate::apic::VEC_RESCHED as u64 {
         crate::apic::eoi();

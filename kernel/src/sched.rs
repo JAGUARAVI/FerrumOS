@@ -1321,6 +1321,16 @@ pub unsafe fn create_user(
             return None;
         };
         let t = init_task(slot, name, priority, quantum, parent, true);
+        // Native children inherit their parent's process group and session.
+        // Linux spawn overrides these with a fresh session while interrupts
+        // are disabled; this branch is what makes `setsid` usable by a native
+        // shell child (a fresh slot is otherwise its own group leader).
+        if let Some(p) = task_mut(parent) {
+            if (*p).abi == 0 {
+                (*t).pgid = if (*p).pgid != 0 { (*p).pgid } else { slot as u32 };
+                (*t).session = (*p).session;
+            }
+        }
         (*t).kstack_slot = kslot as u16;
         (*t).kernel_stack_top = top;
         (*t).pml4 = pml4;
@@ -1586,12 +1596,11 @@ pub extern "C" fn kthread_bootstrap() -> ! {
 
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = current();
-    // A Linux session leader's controlling terminal is hung up before the
+    // A session leader's controlling terminal is hung up before the
     // descriptor table (and with it a PTY master) is torn down.  The deferred
-    // event is signalled by the scheduler's PTY drain.
-    if (*t).abi == crate::linux::ABI_LINUX {
-        crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
-    }
+    // event is signalled by the scheduler's PTY drain.  `on_task_exit` is a
+    // no-op for non-leaders and tasks without a session (native and Linux).
+    crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
     // POSIX record locks die with the thread group.  flock descriptions are
     // released by their final open_put below.
     crate::locks::release_task((*t).tgid);
@@ -1699,9 +1708,7 @@ unsafe fn reap_dead_threads() {
 pub fn kill_current(code: i32) -> ! {
     unsafe {
         let t = current();
-        if (*t).abi == crate::linux::ABI_LINUX {
-            crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
-        }
+        crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
         {
             let _g = SCHED_LOCK.lock();
             (*t).state = TASK_ZOMBIE;
@@ -1715,7 +1722,29 @@ pub fn kill_current(code: i32) -> ! {
     }
 }
 
+/// Terminate the current task because of a fatal signal.  `exit_sig` survives
+/// into the zombie so `SYS_WAIT_STATUS` can encode `WIFSIGNALED`; the legacy
+/// `SYS_WAIT` still observes the shell convention `128 + sig`.
+pub fn kill_current_sig(sig: u8) -> ! {
+    unsafe {
+        let t = current();
+        (*t).exit_sig = sig;
+    }
+    kill_current(128 + sig as i32)
+}
+
 pub fn kill(pid: u32, code: i32) -> bool {
+    kill_inner(pid, code, 0)
+}
+
+/// Terminate `pid` with a fatal signal.  `exit_sig` is what native
+/// `SYS_WAIT_STATUS` reports; `exit_code` keeps the `128 + sig` convention for
+/// the legacy `SYS_WAIT`.
+pub fn kill_sig(pid: u32, sig: u8) -> bool {
+    kill_inner(pid, 128 + sig as i32, sig)
+}
+
+fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
     unsafe {
         if pid as usize >= MAX_TASKS {
             return false;
@@ -1733,13 +1762,13 @@ pub fn kill(pid: u32, code: i32) -> bool {
             {
                 return false;
             }
-            if (*t).abi == crate::linux::ABI_LINUX {
+            if (*t).session != 0 {
                 hook = Some(((*t).tgid, (*t).session, (*t).thread));
             }
             remove_from_queues_locked(t);
             (*t).state = TASK_ZOMBIE;
             (*t).exit_code = code;
-            (*t).exit_sig = 0;
+            (*t).exit_sig = sig;
             (*t).vfork_done = 1;
             parent = (*t).parent;
         }
@@ -2113,6 +2142,80 @@ pub unsafe fn find_child_event(
                 && t.state != TASK_STOPPED
                 && t.state != TASK_ZOMBIE
                 && child_matches(t, parent, want_pid, want_pgid)
+            {
+                t.cont_unreported = 0;
+                return Some(ChildEvent {
+                    pid: t.id,
+                    code: 0,
+                    sig: 0,
+                    kind: WAIT_EVENT_CONTINUE,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn child_matches_native(t: &Task, parent: u32, want_pid: i32) -> bool {
+    t.used != 0
+        && t.user != 0
+        && t.abi == 0
+        && t.thread == 0
+        && t.parent == parent
+        && (want_pid <= 0 || t.id as i32 == want_pid)
+}
+
+/// Native `SYS_WAIT_STATUS` event lookup.  Deliberately matches only native
+/// children; the Linux wait4 path uses `find_child_event`.
+pub unsafe fn has_native_child(parent: u32, want_pid: i32) -> bool {
+    let _g = SCHED_LOCK.lock();
+    TASKS
+        .iter()
+        .any(|t| child_matches_native(t, parent, want_pid))
+}
+
+pub unsafe fn find_native_child_event(
+    parent: u32,
+    want_pid: i32,
+    want_stop: bool,
+    want_cont: bool,
+) -> Option<ChildEvent> {
+    let _g = SCHED_LOCK.lock();
+    for i in 0..MAX_TASKS {
+        let t = &TASKS[i];
+        if t.state == TASK_ZOMBIE && child_matches_native(t, parent, want_pid) {
+            return Some(ChildEvent {
+                pid: t.id,
+                code: t.exit_code,
+                sig: t.exit_sig,
+                kind: WAIT_EVENT_EXIT,
+            });
+        }
+    }
+    if want_stop {
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i];
+            if t.state == TASK_STOPPED
+                && t.stop_unreported != 0
+                && child_matches_native(t, parent, want_pid)
+            {
+                t.stop_unreported = 0;
+                return Some(ChildEvent {
+                    pid: t.id,
+                    code: 0,
+                    sig: t.stop_sig,
+                    kind: WAIT_EVENT_STOP,
+                });
+            }
+        }
+    }
+    if want_cont {
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i];
+            if t.cont_unreported != 0
+                && t.state != TASK_STOPPED
+                && t.state != TASK_ZOMBIE
+                && child_matches_native(t, parent, want_pid)
             {
                 t.cont_unreported = 0;
                 return Some(ChildEvent {

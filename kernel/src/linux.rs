@@ -328,7 +328,11 @@ linux_syscall_entry:
     CLAC_IF_SMAP_LSTAR
     mov [rip + LINUX_ENTRY_RSP], rsp
     mov rsp, [rip + LINUX_KERNEL_STACK_TOP]
-    sub rsp, 128
+    /* syscall::NativeRegs: nr, rdi, rsi, rdx, r10, r8, r9, user_rsp,
+       user_rip, rflags, rbx, rbp, r12..r15, rcx, r11 = 144 bytes.  Linux
+       uses the first 128 bytes as its LinuxRegs; native signal delivery
+       reuses the whole frame. */
+    sub rsp, 144
     mov [rsp + 0], rax
     mov [rsp + 8], rdi
     mov [rsp + 16], rsi
@@ -346,29 +350,15 @@ linux_syscall_entry:
     mov [rsp + 104], r13
     mov [rsp + 112], r14
     mov [rsp + 120], r15
+    mov qword ptr [rsp + 128], 0
+    mov qword ptr [rsp + 136], 0
     /* Native tasks use the same entry but native syscall numbers; Linux
        tasks keep the existing Linux dispatcher.  The ABI byte is refreshed
        with TSS.rsp0 on every context switch, so this is one compare. */
     cmp byte ptr [rip + CURRENT_ABI], 0
     jne 1f
-    mov rdi, [rsp + 0]
-    mov rsi, [rsp + 8]
-    mov rdx, [rsp + 16]
-    mov rcx, [rsp + 24]
-    mov r8,  [rsp + 32]
-    mov r9,  [rsp + 40]
-    /* SYS_EXEC frame slots: saved user RIP [rsp+64], RSP [rsp+56],
-       RFLAGS [rsp+72].  Three stack arguments plus padding keep the call
-       16-byte aligned. */
-    lea r10, [rsp + 64]
-    lea r11, [rsp + 56]
-    lea rax, [rsp + 72]
-    sub rsp, 32
-    mov [rsp], r10
-    mov [rsp + 8], r11
-    mov [rsp + 16], rax
-    call dispatch_native
-    add rsp, 32
+    mov rdi, rsp
+    call dispatch_native_frame
     jmp 2f
 1:
     mov rdi, rsp
@@ -8787,7 +8777,7 @@ fn sig_bit(sig: u64) -> u64 {
     1u64 << (sig - 1)
 }
 
-fn alloc_sig_state() -> u64 {
+pub(crate) fn alloc_sig_state() -> u64 {
     let p = crate::heap::kzalloc(core::mem::size_of::<SigState>()) as *mut SigState;
     if p.is_null() {
         0
@@ -8850,7 +8840,9 @@ fn sig_is_fatal_default(sig: u64) -> bool {
     !sig_default_ignored(sig)
 }
 
-/// Child-state change: queue SIGCHLD on the parent's process.
+/// Child-state change: queue SIGCHLD on the parent's process.  A native parent
+/// only receives SIGCHLD when it installed a handler; otherwise the default
+/// ignore must not leave a pending bit that spuriously interrupts reads.
 pub unsafe fn on_child_exit(parent: u32) {
     if let Some(t) = sched::task_mut(parent) {
         let leader = if (*t).thread != 0 {
@@ -8860,7 +8852,14 @@ pub unsafe fn on_child_exit(parent: u32) {
         };
         let p = (*leader).sig_state;
         if p != 0 {
-            (*(p as *mut SigState)).pending |= sig_bit(SIGCHLD);
+            let st = &mut *(p as *mut SigState);
+            if (*leader).abi != ABI_LINUX {
+                if st.actions[SIGCHLD as usize].handler > 1 {
+                    st.pending |= sig_bit(SIGCHLD);
+                }
+            } else {
+                st.pending |= sig_bit(SIGCHLD);
+            }
         }
     }
 }
@@ -8882,9 +8881,10 @@ fn job_stop_mask() -> u64 {
     sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU)
 }
 
-/// Send `sig` to every Linux process-group leader whose pgid is `pgid`.
-/// Used by the line discipline and the terminal hangup path.  `pgid == 0`
-/// is a no-op (a terminal with no foreground group).
+/// Send `sig` to every process-group leader whose pgid is `pgid`.  Linux and
+/// native tasks are dispatched through their own signal paths; the two tables
+/// never mix.  Used by the line discipline and the terminal hangup path.
+/// `pgid == 0` is a no-op (a terminal with no foreground group).
 pub fn signal_pgrp(pgid: u32, sig: u64) -> usize {
     if pgid == 0 || sig == 0 || sig >= SIG_MAX as u64 {
         return 0;
@@ -8894,13 +8894,17 @@ pub fn signal_pgrp(pgid: u32, sig: u64) -> usize {
         for i in 0..sched::MAX_TASKS {
             let Some(t) = sched::task_mut(i as u32) else { continue };
             if (*t).used == 0
-                || (*t).abi != ABI_LINUX
+                || (*t).user == 0
                 || (*t).thread != 0
                 || (*t).pgid != pgid
             {
                 continue;
             }
-            if queue_signal((*t).id, sig, false) >= 0 {
+            if (*t).abi == ABI_LINUX {
+                if queue_signal((*t).id, sig, false) >= 0 {
+                    n += 1;
+                }
+            } else if crate::native_sig::queue((*t).id, sig) >= 0 {
                 n += 1;
             }
         }
@@ -8950,6 +8954,9 @@ fn pty_background_gate(id: u8, is_write: bool) -> i64 {
 /// Consume deferred PTY hangups.  Called from `sched::schedule` and at the
 /// end of every Linux syscall, always without `SCHED_LOCK` or `PTY_LOCK`.
 pub fn drain_pty_events() {
+    if !crate::pty::hangup_pending() {
+        return;
+    }
     while let Some((pgrp, sid)) = crate::pty::drain_hangup() {
         let target = if pgrp != 0 { pgrp } else { sid };
         signal_pgrp(target, SIGHUP);

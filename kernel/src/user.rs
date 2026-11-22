@@ -568,6 +568,9 @@ pub unsafe fn exec_current(
     (*cur).stop_unreported = 0;
     (*cur).cont_unreported = 0;
     (*cur).vfork_done = 0;
+    // POSIX exec: caught signal handlers revert to SIG_DFL, SIG_IGN stays,
+    // pending signals are discarded, the blocked mask is preserved.
+    crate::native_sig::reset_on_exec();
     let name = basename(path).as_bytes();
     (*cur).name = [0u8; 32];
     let n = name.len().min(31);

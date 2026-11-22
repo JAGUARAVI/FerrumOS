@@ -69,6 +69,18 @@ const SYS_SPAWN_EX: u64 = 55;
 const SYS_EXEC: u64 = 56;
 /// Native parent -> Linux x86_64 child bridge.
 const SYS_SPAWN_LINUX: u64 = 57;
+// Terminal / job-control surface (native `int 0x80` / `syscall` table).
+// 54..=57 are the shell ABI, 58..=67 are the terminal block.  66 is retired
+// (it briefly held a duplicate dup2) and is not dispatched.
+const SYS_IOCTL: u64 = 58;
+const SYS_SETSID: u64 = 59;
+const SYS_GETPGRP: u64 = 60;
+const SYS_GETSID: u64 = 61;
+const SYS_SIGACTION: u64 = 62;
+const SYS_SIGRETURN: u64 = 63;
+const SYS_SIGPROCMASK: u64 = 64;
+const SYS_WAIT_STATUS: u64 = 65;
+const SYS_SETPGID: u64 = 67;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -82,8 +94,54 @@ const ENODEV: i64 = -19;
 const EACCES: i64 = -13;
 const ENOTDIR: i64 = -20;
 const EISDIR: i64 = -21;
+const ENOTTY: i64 = -25;
 const ESPIPE: i64 = -29;
 const ELOOP: i64 = -40;
+
+// `SYS_IOCTL` and the PTY data path return the Linux errno values for the
+// terminal subset (EIO -5, ENXIO -6, ENOTTY -25, EPERM -1), matching the
+// PTY/termios core in kernel/src/pty.rs.  `EIO` and `EFAULT` therefore share
+// the value -5 in the native table; see docs/NATIVE_TERMINAL.md.
+const EIO_NATIVE: i64 = -5;
+const ENXIO: i64 = -6;
+
+const WNOHANG: u32 = 1;
+const WUNTRACED: u32 = 2;
+const WCONTINUED: u32 = 8;
+
+const SIG_DFL: u64 = 0;
+const SIG_IGN: u64 = 1;
+
+/// Trap frame shared by the native `syscall` entry and the legacy `int 0x80`
+/// gate.  Field order is load-bearing: `linux::LinuxRegs` is the first 16
+/// fields, and both assembly entries write this exact layout (144 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativeRegs {
+    pub rax: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub r10: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub user_rsp: u64,
+    pub user_rip: u64,
+    pub rflags: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    /// Only meaningful for the `int 0x80` entry, where the native ABI
+    /// preserves every register.  `syscall` clobbers rcx/r11 architecturally.
+    pub rcx: u64,
+    pub r11: u64,
+}
+
+const NATIVE_FRAME_BYTES: usize = core::mem::size_of::<NativeRegs>();
+const _: () = assert!(NATIVE_FRAME_BYTES == 144);
 
 // Native open flags use the Linux numeric values so userland and the Linux
 // ABI describe the same intent.  The fd table stores its own compact
@@ -93,15 +151,19 @@ const O_WRONLY: usize = 0o1;
 const O_RDWR: usize = 0o2;
 const O_ACCMODE: usize = 0o3;
 const O_CREAT: usize = 0x40;
+const O_NOCTTY: usize = 0x100;
 const O_TRUNC: usize = 0x200;
 const O_APPEND: usize = 0x400;
+const O_NONBLOCK: usize = 0x800;
 const O_DIRECTORY: usize = 0x10000;
 const O_NOFOLLOW: usize = 0x20000;
 const O_CLOEXEC: usize = 0x80000;
 const O_VALID: usize = O_ACCMODE
     | O_CREAT
+    | O_NOCTTY
     | O_TRUNC
     | O_APPEND
+    | O_NONBLOCK
     | O_DIRECTORY
     | O_NOFOLLOW
     | O_CLOEXEC;
@@ -246,9 +308,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
     }
     let ret = unsafe {
         dispatch_raw(
-            frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, 0,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
+            frame.rax,
+            frame.rdi,
+            frame.rsi,
+            frame.rdx,
+            frame.r10,
+            frame.r8,
+            0,
             core::ptr::null_mut(),
         )
     };
@@ -256,24 +322,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
     sched::preempt_point();
 }
 
-/// Lean entry used by the dedicated `int 0x80` path in `isr.s` and by the
-/// native branch of the shared `syscall`/`sysretq` entry.  The last three
-/// arguments point at the saved user RIP, RSP and RFLAGS slots of the entry
-/// frame.  `SYS_EXEC` writes them so the return instruction enters the new
-/// image without a context switch; the pointers are zero for the legacy
-/// `interrupt_dispatch` path, which cannot exec.
+/// Lean entry used by the dedicated native `syscall` / `int 0x80` paths.
+/// `frame` is the 144-byte `NativeRegs` on this task's kernel stack.  On
+/// return `rax` is the syscall result and the frame may have been rewritten by
+/// signal delivery or `SYS_EXEC` (`SYS_SIGRETURN` restores the interrupted
+/// context).
 #[no_mangle]
-pub unsafe extern "C" fn dispatch_native(
-    nr: u64,
-    a: u64,
-    b: u64,
-    c: u64,
-    d: u64,
-    e: u64,
-    rip_slot: *mut u64,
-    rsp_slot: *mut u64,
-    flags_slot: *mut u64,
-) -> i64 {
+pub unsafe extern "C" fn dispatch_native_frame(frame: *mut NativeRegs) -> i64 {
+    if frame.is_null() {
+        return ENOSYS;
+    }
     // ABI gate for the shared syscall/sysret entry.
     {
         let t = sched::current();
@@ -281,11 +339,22 @@ pub unsafe extern "C" fn dispatch_native(
             return ENOSYS;
         }
     }
+    let f = &mut *frame;
+    let ret = if f.rax == SYS_SIGRETURN {
+        crate::native_sig::sigreturn(f)
+    } else {
+        dispatch_raw(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, 0, frame)
+    };
+    f.rax = ret as u64;
+    // A descriptor teardown may have queued a terminal hangup while it held
+    // the scheduler lock; deliver that before user-visible signal handling.
+    crate::linux::drain_pty_events();
+    crate::native_sig::deliver(f);
     // No `preempt_point` here: the timer interrupt is the preemption source
     // for user tasks, and Linux syscalls already return without one.  Keeping
     // the paths identical makes the native/Linux comparison honest and saves
     // an atomic swap on every fast syscall.
-    dispatch_raw(nr, a, b, c, d, e, 0, rip_slot, rsp_slot, flags_slot)
+    f.rax as i64
 }
 
 /// Shared native syscall body (docs/SYSCALL_ABI.md).  `e`/`f` cover the
@@ -299,9 +368,7 @@ unsafe fn dispatch_raw(
     d: u64,
     e: u64,
     _f: u64,
-    rip_slot: *mut u64,
-    rsp_slot: *mut u64,
-    flags_slot: *mut u64,
+    frame: *mut NativeRegs,
 ) -> i64 {
     {
         match nr {
@@ -331,7 +398,45 @@ unsafe fn dispatch_raw(
             SYS_GETPPID => (*sched::current()).parent as i64,
             SYS_UNAME => sys_uname(a, b as usize),
             SYS_KILL => {
-                if sched::kill(a as u32, b as i32) {
+                // A native signal number (0..=64) selects POSIX kill
+                // semantics; larger values keep the historical
+                // `kill(pid, exit_code)` behaviour of ABI v1/v2.
+                let pid = a as i32;
+                let arg = b as i32;
+                if (0..=64).contains(&arg) {
+                    let sig = arg as u64;
+                    if pid > 0 {
+                        // A native parent's Linux child is not reachable from
+                        // the native signal path; keep the historical
+                        // `kill(pid, exit_code)` bridge used by linuxspawn.
+                        let linux_target = match sched::task_mut(pid as u32) {
+                            Some(t) => (*t).abi != 0,
+                            None => false,
+                        };
+                        if linux_target {
+                            if sched::kill(pid as u32, arg) {
+                                0
+                            } else {
+                                ENOENT
+                            }
+                        } else {
+                            crate::native_sig::queue(pid as u32, sig)
+                        }
+                    } else if pid == 0 {
+                        let pg = sched::get_pgid(sched::current_pid());
+                        if crate::native_sig::queue_pgrp(pg, sig) > 0 {
+                            0
+                        } else {
+                            ENOENT
+                        }
+                    } else {
+                        if crate::native_sig::queue_pgrp((-pid) as u32, sig) > 0 {
+                            0
+                        } else {
+                            ENOENT
+                        }
+                    }
+                } else if sched::kill(a as u32, arg) {
                     0
                 } else {
                     ENOENT
@@ -344,6 +449,26 @@ unsafe fn dispatch_raw(
                     sched::reap(a as u32);
                 }
                 code
+            }
+            SYS_WAIT_STATUS => sys_wait_status(a as i32, b as u32, c),
+            SYS_IOCTL => sys_ioctl(a as i32, b as u32, c),
+            SYS_SETSID => sys_setsid(),
+            SYS_GETPGRP => sys_getpgrp(),
+            SYS_GETSID => sys_getsid(a as i32),
+            SYS_SETPGID => sys_setpgid(a as i32, b as i32),
+            SYS_SIGACTION => {
+                let pml4 = (*sched::current()).pml4;
+                crate::native_sig::sigaction(a, b, c, pml4)
+            }
+            SYS_SIGRETURN => {
+                // The current frame is not available in `dispatch_raw`.
+                // `dispatch_native_frame` handles sigreturn before calling
+                // this body so it can rewrite the trap frame in place.
+                ENOSYS
+            }
+            SYS_SIGPROCMASK => {
+                let pml4 = (*sched::current()).pml4;
+                crate::native_sig::sigprocmask(a, b, c, pml4)
             }
             SYS_SPAWN => sys_spawn(a, b as usize, c as i32),
             SYS_READDIR => sys_readdir(a, b as usize, c, d as usize),
@@ -395,7 +520,7 @@ unsafe fn dispatch_raw(
             SYS_READLINK => sys_readlink(a, b as usize, c, d as usize),
             SYS_DUP2 => sys_dup2(a as i32, b as i32),
             SYS_SPAWN_EX => sys_spawn_ex(a),
-            SYS_EXEC => sys_exec(a, rip_slot, rsp_slot, flags_slot),
+            SYS_EXEC => sys_exec(a, frame),
             SYS_SPAWN_LINUX => sys_spawn_linux(a),
             SYS_SHUTDOWN => {
                 if a == 0 {
@@ -518,6 +643,9 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
             crate::net::FD_SOCKET => socket_write((*open).pipe, pml4, ptr, len),
             crate::pipe::FD_FILE => file_write(open, pml4, ptr, len),
+            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
+                pty_write_native(open, pml4, ptr, len)
+            }
             _ => EBADF,
         };
         sched::fdtable::open_put(open);
@@ -653,6 +781,71 @@ unsafe fn file_write(
     done as i64
 }
 
+/// Translate the PTY core's Linux errno subset into the native table.  The
+/// PTY layer is shared with the Linux ABI, whose EINTR/EAGAIN/EFAULT values
+/// differ; EIO (-5) stays as documented for terminal hangup.
+fn map_pty_result(r: i64) -> i64 {
+    match r {
+        -4 => EINTR,       // Linux EINTR -> native EINTR (-7)
+        -11 => EAGAIN,     // Linux EAGAIN -> native EAGAIN (-6)
+        -14 => EFAULT,     // Linux EFAULT -> native EFAULT (-5)
+        other => other,
+    }
+}
+
+unsafe fn pty_read_native(
+    open: *mut sched::fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    let kind = (*open).kind;
+    let id = (*open).pipe;
+    if (*open).flags & sched::fdtable::O_ACCMODE == sched::fdtable::O_WRONLY {
+        return EBADF;
+    }
+    let master = kind == crate::pipe::FD_PTY_MASTER;
+    if !master {
+        let gate = crate::native_sig::background_gate(id, false);
+        if gate < 0 {
+            return gate;
+        }
+    }
+    let nonblock = (*open).flags & sched::fdtable::O_NONBLOCK != 0;
+    let mut buf = [0u8; 4096];
+    let n = len.min(buf.len());
+    map_pty_result(unsafe {
+        crate::pty::read(id, master, &mut buf[..n], pml4, ptr, nonblock)
+    })
+}
+
+unsafe fn pty_write_native(
+    open: *mut sched::fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    let kind = (*open).kind;
+    let id = (*open).pipe;
+    if (*open).flags & sched::fdtable::O_ACCMODE == 0 {
+        return EBADF;
+    }
+    let master = kind == crate::pipe::FD_PTY_MASTER;
+    if !master {
+        let gate = crate::native_sig::background_gate(id, true);
+        if gate < 0 {
+            return gate;
+        }
+    }
+    let nonblock = (*open).flags & sched::fdtable::O_NONBLOCK != 0;
+    let mut buf = [0u8; 4096];
+    let n = len.min(buf.len());
+    if user::read_user(pml4, ptr, &mut buf[..n]).is_err() {
+        return EFAULT;
+    }
+    map_pty_result(unsafe { crate::pty::write(id, master, &buf[..n], nonblock) })
+}
+
 unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -669,6 +862,9 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_PIPE_READ => pipe_read((*open).pipe, pml4, ptr, len),
             crate::net::FD_SOCKET => socket_read((*open).pipe, pml4, ptr, len),
             crate::pipe::FD_FILE => file_read(open, pml4, ptr, len),
+            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
+                pty_read_native(open, pml4, ptr, len)
+            }
             _ => EBADF,
         };
         sched::fdtable::open_put(open);
@@ -696,6 +892,104 @@ unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, third: u64) -> i64 {
     }
 }
 
+/// Install a PTY/device description as a native descriptor.  The caller
+/// already owns one PTY reference (master or slave); it is consumed here.
+unsafe fn install_pty_fd(kind: u8, id: u8, flags: usize) -> i64 {
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        sched::fdtable::release_kind(kind, id);
+        return ENOMEM;
+    }
+    let acc = (flags & O_ACCMODE) as u32;
+    let mut oflags = acc;
+    if flags & O_APPEND != 0 {
+        oflags |= sched::fdtable::O_APPEND;
+    }
+    if flags & O_NONBLOCK != 0 {
+        oflags |= sched::fdtable::O_NONBLOCK;
+    }
+    let open = sched::fdtable::open_new(kind, id, 0, oflags);
+    if open.is_null() {
+        sched::fdtable::release_kind(kind, id);
+        return ENOMEM;
+    }
+    let cloexec = if flags & O_CLOEXEC != 0 {
+        sched::fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    match sched::fdtable::alloc(table, open, cloexec, sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => {
+            sched::fdtable::open_put(open);
+            fd_err(e)
+        }
+    }
+}
+
+/// POSIX controlling-terminal acquisition for a native session leader that
+/// opens a tty without O_NOCTTY.  Mirrors `linux::maybe_acquire_ctty`.
+unsafe fn maybe_acquire_ctty_native(id: u8, flags: usize) {
+    if flags & O_NOCTTY != 0 {
+        return;
+    }
+    let pid = sched::current_pid();
+    let sid = sched::get_session(pid);
+    if sid == 0 || sid != pid {
+        return;
+    }
+    if crate::pty::session_ctty(sid).is_some() {
+        return;
+    }
+    let _ = crate::pty::set_ctty(id, sid, sched::get_pgid(pid));
+}
+
+/// `/dev/ptmx`, `/dev/pts/ptmx`, `/dev/pts/N` and `/dev/tty` are handled here
+/// before VFS lookup because the PTY slave names are dynamic.  `None` means
+/// the path is not a terminal path and the normal VFS open continues.
+unsafe fn native_open_pty(path: &str, flags: usize) -> Option<i64> {
+    let static_ptmx = path == "/dev/ptmx" || path == "/dev/pts/ptmx";
+    let slave_num = path
+        .strip_prefix("/dev/pts/")
+        .and_then(|rest| rest.parse::<u8>().ok());
+    let dev_tty = path == "/dev/tty";
+    if !static_ptmx && slave_num.is_none() && !dev_tty {
+        return None;
+    }
+    if flags & O_DIRECTORY != 0 {
+        return Some(ENOTDIR);
+    }
+    let acc = flags & O_ACCMODE;
+    if acc == O_ACCMODE {
+        return Some(EINVAL);
+    }
+    if static_ptmx {
+        let Some(id) = crate::pty::create_master() else {
+            return Some(ENOMEM);
+        };
+        if flags & O_NOCTTY == 0 {
+            maybe_acquire_ctty_native(id, flags);
+        }
+        return Some(install_pty_fd(crate::pipe::FD_PTY_MASTER, id, flags));
+    }
+    if let Some(n) = slave_num {
+        if !crate::pty::open_slave(n) {
+            return Some(ENOENT);
+        }
+        maybe_acquire_ctty_native(n, flags);
+        return Some(install_pty_fd(crate::pipe::FD_PTY_SLAVE, n, flags));
+    }
+    // /dev/tty: the session's controlling terminal, or ENXIO.
+    let sid = sched::get_session(sched::current_pid());
+    let Some((id, _fg)) = crate::pty::session_ctty(sid) else {
+        return Some(ENXIO);
+    };
+    if !crate::pty::open_slave(id) {
+        return Some(ENXIO);
+    }
+    Some(install_pty_fd(crate::pipe::FD_PTY_SLAVE, id, flags))
+}
+
 unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
     if flags & !O_VALID != 0 {
         return EINVAL;
@@ -713,6 +1007,9 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
+    if let Some(r) = native_open_pty(path, flags) {
+        return r;
+    }
     if flags & O_CREAT != 0 && flags & O_NOFOLLOW != 0 {
         if let Ok(link) = vfs::lookup_nofollow_result(path) {
             if vfs::is_symlink(link) {
@@ -1165,13 +1462,14 @@ unsafe fn read_exec_path(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Ve
 }
 
 /// `SYS_EXEC` (56): replace the calling native task's image in place.
-unsafe fn sys_exec(
-    req_ptr: u64,
-    rip_slot: *mut u64,
-    rsp_slot: *mut u64,
-    flags_slot: *mut u64,
-) -> i64 {
-    if rip_slot.is_null() || rsp_slot.is_null() || flags_slot.is_null() {
+///
+/// `frame` is the caller's `NativeRegs`; on success only its saved user
+/// RIP/RSP/RFLAGS are rewritten, so the `iretq`/`sysretq` return enters the
+/// new image.  Every validation and the address-space swap happen inside
+/// `user::exec_current`, which is failure-atomic: a failed exec leaves the
+/// caller's frame untouched.
+unsafe fn sys_exec(req_ptr: u64, frame: *mut NativeRegs) -> i64 {
+    if frame.is_null() {
         // The legacy interrupt_dispatch path has no saved user frame to
         // rewrite; native user code always reaches exec through syscall/int80.
         return EINVAL;
@@ -1213,11 +1511,13 @@ unsafe fn sys_exec(
     };
     match user::exec_current(path, &av, &ev) {
         Ok((entry, rsp)) => {
-            // The return instruction (iretq or sysretq) consumes these saved
-            // frame slots, so no scheduler round trip is involved.
-            *rip_slot = entry;
-            *rsp_slot = rsp;
-            *flags_slot = 0x202;
+            // The return instruction (iretq or sysretq) consumes this frame,
+            // so no scheduler round trip is involved.  Failures above never
+            // touch the caller's saved context.
+            let f = &mut *frame;
+            f.user_rip = entry;
+            f.user_rsp = rsp;
+            f.rflags = 0x202;
             0
         }
         Err(e) => e as i64,
@@ -1835,6 +2135,183 @@ unsafe fn sys_readlink(path_ptr: u64, path_len: usize, buf: u64, size: usize) ->
         return EFAULT;
     }
     take as i64
+}
+
+// ---------------------------------------------------------------------------
+// Terminal / job control (native syscalls 58..67)
+// ---------------------------------------------------------------------------
+
+/// `ioctl` on a native descriptor.  Only PTY master/slave descriptions have a
+/// handler; every other kind returns ENOTTY.  The command list and struct
+/// layouts are the shared PTY core's (`TCGETS`/`TCSETS*`, `TIOCSCTTY`,
+/// `TIOCNOTTY`, `TIOCGPGRP`/`TIOCSPGRP`, `TIOCGWINSZ`/`TIOCSWINSZ`,
+/// `TIOCGPTN`/`TIOCSPTLCK`, `TCFLSH`, `FIONREAD`).
+unsafe fn sys_ioctl(fd: i32, cmd: u32, arg: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let table = sched::peek_fdtable(sched::current());
+    if table.is_null() {
+        return if (0..=2).contains(&fd) { ENOTTY } else { EBADF };
+    }
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let kind = (*open).kind;
+    let id = (*open).pipe;
+    sched::fdtable::open_put(open);
+    match kind {
+        crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
+            let pid = sched::current_pid();
+            let sid = sched::get_session(pid);
+            let pgrp = sched::get_pgid(pid);
+            let caller = crate::pty::Caller {
+                sid,
+                pgrp,
+                leader: sid != 0 && sid == pid,
+            };
+            let master = kind == crate::pipe::FD_PTY_MASTER;
+            match crate::pty::ioctl(id, master, cmd, arg, pml4, caller) {
+                Ok(v) => v,
+                Err(e) => match e {
+                    -14 => EFAULT, // Linux EFAULT -> native EFAULT
+                    -22 => EINVAL, // Linux EINVAL -> native EINVAL
+                    other => other as i64,
+                },
+            }
+        }
+        _ => ENOTTY,
+    }
+}
+
+unsafe fn sys_setsid() -> i64 {
+    let pid = sched::current_pid();
+    let Some(t) = sched::task_mut(pid) else {
+        return ENOENT;
+    };
+    if (*t).abi != 0 || (*t).user == 0 || (*t).thread != 0 {
+        return ENOENT;
+    }
+    // POSIX: a process-group leader cannot create a new session.  The native
+    // table has no separate EPERM number; -1 (EINVAL) is documented.
+    if (*t).pgid == pid {
+        return EINVAL;
+    }
+    sched::set_pgid(pid, pid);
+    sched::set_session(pid, pid);
+    // A fresh session has no controlling terminal.
+    if let Some((id, _)) = crate::pty::session_ctty(pid) {
+        let _ = crate::pty::release_ctty(id, pid);
+    }
+    pid as i64
+}
+
+unsafe fn sys_getpgrp() -> i64 {
+    sched::get_pgid(sched::current_pid()) as i64
+}
+
+unsafe fn sys_getsid(pid: i32) -> i64 {
+    let target = if pid == 0 {
+        sched::current_pid()
+    } else if pid > 0 {
+        pid as u32
+    } else {
+        return ENOENT;
+    };
+    match sched::task_mut(target) {
+        Some(t) if (*t).abi == 0 && (*t).user != 0 => (*t).session as i64,
+        _ => ENOENT,
+    }
+}
+
+unsafe fn sys_setpgid(pid: i32, pgid: i32) -> i64 {
+    let me = sched::current_pid();
+    let target = if pid == 0 { me } else if pid > 0 { pid as u32 } else { return EINVAL };
+    let Some(t) = sched::task_mut(target) else {
+        return ENOENT;
+    };
+    if (*t).abi != 0 || (*t).user == 0 || (*t).thread != 0 {
+        return ENOENT;
+    }
+    // A parent may place a child in a group; only the caller itself otherwise.
+    if target != me && (*t).parent != me {
+        return EINVAL;
+    }
+    let want = if pgid <= 0 { target } else { pgid as u32 };
+    if want != target {
+        match sched::task_mut(want) {
+            Some(g) if (*g).abi == 0 && (*g).user != 0 => {}
+            _ => return ENOENT,
+        }
+    }
+    // A session leader cannot change groups, and a group in another session
+    // cannot be joined.
+    if (*t).session != 0 {
+        if target == (*t).session {
+            return EINVAL;
+        }
+        if want != target && sched::get_session(want) != (*t).session {
+            return EINVAL;
+        }
+    }
+    sched::set_pgid(target, want);
+    0
+}
+
+fn encode_wait_status(ev: &sched::ChildEvent) -> u32 {
+    match ev.kind {
+        sched::WAIT_EVENT_EXIT => {
+            if ev.sig != 0 {
+                ev.sig as u32
+            } else {
+                ((ev.code as u32) & 0xff) << 8
+            }
+        }
+        sched::WAIT_EVENT_STOP => ((ev.sig as u32) << 8) | 0x7f,
+        _ => 0xffff,
+    }
+}
+
+/// Native `wait` with stop/continue reporting.  Status uses the Linux wait
+/// encoding so shell code can share `WIFEXITED`/`WIFSTOPPED` helpers:
+/// exit `code << 8`, stopped `sig << 8 | 0x7f`, continued `0xffff`.
+unsafe fn sys_wait_status(pid: i32, options: u32, status_ptr: u64) -> i64 {
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
+        return EINVAL;
+    }
+    if pid == 0 || pid < -1 {
+        // Only "one child" and "any child" are supported in M1.
+        return EINVAL;
+    }
+    let parent = sched::current_pid();
+    let pml4 = (*sched::current()).pml4;
+    let want_stop = options & WUNTRACED != 0;
+    let want_cont = options & WCONTINUED != 0;
+    // Refuse a target that is not a native child instead of blocking forever
+    // (a Linux child is not visible to this call by design).
+    if !sched::has_native_child(parent, pid) {
+        return ENOENT;
+    }
+    loop {
+        if let Some(ev) = sched::find_native_child_event(parent, pid, want_stop, want_cont) {
+            let status = encode_wait_status(&ev);
+            if status_ptr != 0
+                && user::copy_to_user(pml4, status_ptr, &status.to_le_bytes()).is_err()
+            {
+                return EFAULT;
+            }
+            if ev.kind == sched::WAIT_EVENT_EXIT {
+                sched::reap(ev.pid);
+            }
+            return ev.pid as i64;
+        }
+        if options & WNOHANG != 0 {
+            return 0;
+        }
+        if crate::native_sig::pending() {
+            return EINTR;
+        }
+        sched::sleep_ms(5);
+    }
 }
 
 unsafe fn sys_rename(

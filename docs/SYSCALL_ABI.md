@@ -152,10 +152,21 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 55 | spawn_ex | `SpawnReq*` | pid / negative errno |
 | 56 | exec | `ExecReq*` | does not return on success / negative errno |
 | 57 | spawn_linux | `SpawnLinuxReq*` | Linux-ABI child pid / negative errno |
+| 58 | ioctl | fd, request, arg | 0 / negative errno (`ENOTTY` for non-tty) |
+| 59 | setsid | — | new session id / negative errno |
+| 60 | getpgrp | — | process group id |
+| 61 | getsid | pid (0=caller) | session id / negative errno |
+| 62 | sigaction | signal, `ferrum_sigaction*`, old* (0=none) | 0 / negative errno |
+| 63 | sigreturn | — (handler restorer only) | restores the interrupted context |
+| 64 | sigprocmask | how (0/1/2), `u64* set`, `u64* old` | 0 / negative errno |
+| 65 | wait_status | pid (>0 or -1), flags (WNOHANG/WUNTRACED/WCONTINUED), `u32*` | child pid / 0 / negative errno |
+| 66 | *(retired)* | — | was the duplicate native `dup2`; use 54 |
+| 67 | setpgid | pid (0=caller), pgid (0=pid) | 0 / negative errno |
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
-`O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400`,
-`O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`.
+`O_RDWR=2`, `O_CREAT=0x40`, `O_NOCTTY=0x100`, `O_TRUNC=0x200`,
+`O_APPEND=0x400`, `O_NONBLOCK=0x800`, `O_DIRECTORY=0x10000`,
+`O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`.
 `O_CREAT` uses mode 0666 filtered by umask; `O_TRUNC` requires write access;
 `O_NOFOLLOW` returns `ELOOP` for a symlink; `O_DIRECTORY` returns `ENOTDIR`
 for a non-directory and opening a directory without it returns `EISDIR`.
@@ -286,6 +297,16 @@ PS/2 axis), and `buttons` bit 0=left, 1=right, 2=middle.
 returns that VA. The mapping is device memory: do not unmap it; the kernel
 frees only the page tables when the process exits. 32bpp is required for the
 graphical path.
+
+## Terminals and job control
+
+`open` on `/dev/ptmx`, `/dev/pts/N`, `/dev/pts/ptmx` and `/dev/tty` returns a
+native PTY descriptor (`FD_PTY_MASTER`/`FD_PTY_SLAVE`) that `read`, `write`,
+`close`, `dup2` and `SYS_IOCTL` understand.  The terminal ABI, `struct
+ferrum_sigaction`, the 160-byte signal frame, wait-status encoding and the
+remaining gaps are documented in `docs/NATIVE_TERMINAL.md`.  `SYS_KILL`
+accepts a signal number in `0..=64`; larger values retain the historical
+`kill(pid, exit_code)` behaviour.
 
 ## Notes
 

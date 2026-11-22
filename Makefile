@@ -75,7 +75,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
-        test-ptyjob test-dash-job test-exec test-native-linux test-bash-plugins test-zsh-module \
+        test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
 
 # ---- primary targets -----------------------------------------------------
@@ -324,6 +324,12 @@ test-zsh-module: $(BIOS_IMG) $(UEFI_IMG) hostfs
 test-ptyjob: $(BIOS_IMG) hostfs
 	@echo "== Linux controlling-terminal / job-control probe (PTY, BIOS)"
 	@set -eu; python3 tests/linux/pty_job_test.py
+
+# Native controlling terminal + termios + job control (the native syscall
+# table's ioctl/setsid/sigaction/wait-status surface), BIOS and UEFI.
+test-nativepty: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native PTY / termios / job control (BIOS + UEFI)"
+	@set -eu; python3 tests/nativepty/nativepty_test.py
 
 # Interactive `dash -i` on a PTY: prompt, `sleep 30 &`, jobs, kill %1, exit.
 test-dash-job: $(BIOS_IMG) hostfs
@@ -626,6 +632,7 @@ help:
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-zsh-module real zsh 5.9 + zmodload ELF module (BIOS/UEFI)"
 	@echo "  make test-ptyjob   controlling terminal + job control (PTY, BIOS)"
+	@echo "  make test-nativepty native PTY/termios/job control (BIOS+UEFI)"
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"

@@ -28,6 +28,7 @@ use crate::sched;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const MAX_PTYS: usize = 8;
 pub const QUEUE: usize = 4096;
@@ -154,6 +155,9 @@ static PTY_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut PTYS: [Option<Box<Pty>>; MAX_PTYS] = [const { None }; MAX_PTYS];
 /// One deferred hangup per PTY slot; drained by `linux::drain_pty_events`.
 static mut HANGUPS: [Option<Hangup>; MAX_PTYS] = [const { None }; MAX_PTYS];
+/// Number of occupied `HANGUPS` slots.  Lets the syscall-return path skip the
+/// PTY lock entirely while no hangup is pending.
+static HANGUP_COUNT: AtomicU32 = AtomicU32::new(0);
 
 fn default_termios() -> [u8; 36] {
     let mut t = [0u8; 36];
@@ -210,7 +214,9 @@ pub fn create_master() -> Option<u8> {
         if free {
             unsafe {
                 PTYS[i] = Some(new_pty());
-                HANGUPS[i] = None;
+                if HANGUPS[i].take().is_some() {
+                    HANGUP_COUNT.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             return Some(i as u8);
         }
@@ -224,7 +230,9 @@ pub fn create_master() -> Option<u8> {
         if reusable {
             unsafe {
                 PTYS[i] = Some(new_pty());
-                HANGUPS[i] = None;
+                if HANGUPS[i].take().is_some() {
+                    HANGUP_COUNT.fetch_sub(1, Ordering::Relaxed);
+                }
             }
             return Some(i as u8);
         }
@@ -274,6 +282,9 @@ pub fn retain_slave(id: u8) {
 fn queue_hangup_locked(id: u8, pgrp: u32, sid: u32) {
     if (id as usize) < MAX_PTYS {
         unsafe {
+            if HANGUPS[id as usize].is_none() {
+                HANGUP_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
             HANGUPS[id as usize] = Some(Hangup { pgrp, sid });
         }
     }
@@ -286,19 +297,29 @@ fn clear_session_locked(p: &mut Pty) {
     p.fg_pgrp = 0;
 }
 
+/// True while at least one deferred hangup needs signalling.  Lock-free so
+/// the per-syscall drain is cheap when no terminal is closing.
+pub fn hangup_pending() -> bool {
+    HANGUP_COUNT.load(Ordering::Relaxed) != 0
+}
+
 /// Take one deferred hangup event.  Called by the Linux layer outside all
 /// spinlocks; the returned `(pgrp, sid)` identifies the foreground group and
 /// the session leader fallback.
 pub fn drain_hangup() -> Option<(u32, u32)> {
+    if !hangup_pending() {
+        return None;
+    }
     let _g = PTY_LOCK.lock();
     for i in 0..MAX_PTYS {
-        if let Some(h) = unsafe { HANGUPS[i] } {
-            unsafe {
-                HANGUPS[i] = None;
-            }
+        if let Some(h) = unsafe { HANGUPS[i].take() } {
+            HANGUP_COUNT.fetch_sub(1, Ordering::Relaxed);
             return Some((h.pgrp, h.sid));
         }
     }
+    // Defensive: the counter can only be ahead if an event was overwritten
+    // and later cleared; resynchronise rather than spinning forever.
+    HANGUP_COUNT.store(0, Ordering::Relaxed);
     None
 }
 

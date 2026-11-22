@@ -52,6 +52,7 @@ mod linux_abi;
 mod linux;
 mod locks;
 mod memfd;
+mod native_sig;
 mod pipe;
 mod pidfd;
 mod pmm;
