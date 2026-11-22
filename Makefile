@@ -79,7 +79,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-audio
+        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-audio \
+        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi
 
 # ---- primary targets -----------------------------------------------------
 
@@ -495,6 +496,26 @@ test-browser: $(BIOS_IMG)
 test-browser-img: $(BIOS_IMG) hostfs
 	@echo "== browser PNG image test (BIOS, i440fx/FerrumFS + e1000, TCG)"
 	@set -eu; python3 tests/browser/img_test.py
+
+# Experimental, not part of the OS image: a pinned upstream Blitz build that
+# parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and
+# paints with the CPU Vello backend.  The host target is a fast reference.
+# The guest target dlopens the 19 MB shared object through the Linux ABI,
+# renders tests/blitz/fixture.html inside FerrumOS, extracts the PPM and
+# requires it to be byte-identical to the host render.  See docs/BLITZ.md.
+test-blitz: test-blitz-guest
+
+test-blitz-host:
+	@echo "== Blitz host reference render (Stylo/Taffy/Parley/Vello CPU)"
+	@set -eu; python3 tests/blitz/host_test.py
+
+test-blitz-guest: test-blitz-host $(BIOS_IMG) hostfs
+	@echo "== Blitz Linux-ABI guest render (BIOS, dlopen .so, TCG)"
+	@set -eu; python3 tests/blitz/guest_test.py --mode bios
+
+test-blitz-uefi: $(UEFI_IMG) hostfs
+	@echo "== Blitz Linux-ABI guest render (UEFI, dlopen .so, TCG)"
+	@set -eu; python3 tests/blitz/guest_test.py --mode uefi
 
 test-usb: $(BIOS_IMG)
 	@echo "== USB xHCI/HID test (BIOS, qemu-xhci, TCG)"
