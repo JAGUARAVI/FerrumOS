@@ -222,6 +222,12 @@ gates pass:
    Ctrl-Z/SIGTSTP, `wait_status`) on the merged native PTY ABI.
 7. **Networking:** dual-stack IPv6 (`::1` ICMPv6/UDP/TCP first; NDP/SLAAC/
    DHCPv6/external IPv6 only with evidence).
+8. **Userland/services:** native `.fpkg` package install/list/remove with
+   CRC/path validation; `id`/`whoami` and `/etc/passwd`/`group` are merged.
+   Login/`su`/PAM/shadow, init/service supervision and a real package
+   repository remain next.
+9. **Audio:** Rust Intel HDA M1 with a QEMU WAV-capture proof; no ALSA/Pulse/
+   mixer/mic/hotplug claim.
 
 No item is claimed complete until its `make` gate, evidence and honest gaps
 are recorded in AGENT_LEDGER.md.
