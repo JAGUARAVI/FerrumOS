@@ -19,6 +19,11 @@ __pycache__/
 *.py[cod]
 *.orig
 *.rej
+# Vendored crates ship Cargo.toml.orig and a cc crate src/target directory;
+# these are source inputs required by cargo vendor checksums, not build noise.
+!third_party/tls/vendor/**/*.orig
+!third_party/tls/vendor/cc-*/src/target/
+!third_party/tls/vendor/cc-*/src/target/**
 
 # UEFI probe objects
 /boot/uefi/test/obj/
