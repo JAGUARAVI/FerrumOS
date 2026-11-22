@@ -188,7 +188,15 @@ pub struct Task {
     pub exit_sig: u8,
     /// Set when a CLONE_VFORK child has exec'd (the parent may resume).
     pub vfork_done: u8,
-    pub _pad5: [u8; 2],
+    /// 1 once PR_SET_NO_NEW_PRIVS has been applied; inherited by fork/clone
+    /// and preserved across exec.
+    pub nnp: u8,
+    /// Linux dumpable flag (PR_SET_DUMPABLE); inherited by fork/clone.
+    pub dumpable: u8,
+    /// 1 = seccomp strict mode; 0 = disabled.  Filter mode is refused until
+    /// a BPF verifier/interpreter exists.
+    pub seccomp: u8,
+    pub _pad5: [u8; 1],
     /// Linux current working directory as a VFS node (0 = root), plus the
     /// node generation so a stale cwd cannot alias a recycled slot.
     pub cwd: u16,
@@ -261,7 +269,10 @@ impl Task {
             cred: crate::cred::Cred::ROOT,
             exit_sig: 0,
             vfork_done: 0,
-            _pad5: [0; 2],
+            nnp: 0,
+            dumpable: 1,
+            seccomp: 0,
+            _pad5: [0; 1],
             cwd: 0,
             cwd_gen: 0,
             sig_state: 0,
@@ -1113,6 +1124,9 @@ unsafe fn init_task(
     (*t).cred = crate::cred::Cred::ROOT;
     (*t).exit_sig = 0;
     (*t).vfork_done = 0;
+    (*t).nnp = 0;
+    (*t).dumpable = 1;
+    (*t).seccomp = 0;
     (*t).sig_state = 0;
     (*t).parent = parent;
     (*t).kill = 0;

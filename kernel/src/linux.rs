@@ -8553,9 +8553,26 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let task = unsafe { sched::current() };
     match r.rdi {
-        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_CAPBSET_DROP | PR_SET_NO_NEW_PRIVS => 0,
+        PR_SET_PDEATHSIG | PR_CAPBSET_DROP => 0,
         PR_GET_PDEATHSIG | PR_CAPBSET_READ => 0,
-        PR_GET_DUMPABLE | PR_GET_NO_NEW_PRIVS => 1,
+        PR_SET_DUMPABLE => {
+            // Linux treats any nonzero value as dumpable; there is no
+            // /proc/<pid> exposure yet, but the real flag is tracked and
+            // inherited so pidfd/permission checks can use it.
+            unsafe { (*task).dumpable = (r.rsi != 0) as u8; }
+            0
+        }
+        PR_GET_DUMPABLE => unsafe { (*task).dumpable as i64 },
+        PR_SET_NO_NEW_PRIVS => {
+            // The kernel contract requires arg2 == 1 and the remaining
+            // arguments zero.  Once set the flag cannot be cleared.
+            if r.rsi != 1 || r.rdx != 0 || r.r10 != 0 || r.r8 != 0 {
+                return EINVAL as i64;
+            }
+            unsafe { (*task).nnp = 1; }
+            0
+        }
+        PR_GET_NO_NEW_PRIVS => unsafe { (*task).nnp as i64 },
         PR_SET_NAME => {
             let mut name = [0u8; 16];
             if unsafe { copy_from_user(pml4, r.rsi, &mut name) }.is_err() {
@@ -8583,6 +8600,47 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
                 return EFAULT as i64;
             }
             0
+        }
+        _ => EINVAL as i64,
+    }
+}
+
+/// Linux strict seccomp mode: only read, write, _exit and sigreturn are
+/// permitted.  Filter mode needs a BPF verifier/interpreter and is refused
+/// rather than approximated.
+fn sys_seccomp(r: &LinuxRegs) -> i64 {
+    const SECCOMP_SET_MODE_STRICT: u64 = 0;
+    const SECCOMP_SET_MODE_FILTER: u64 = 1;
+    const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+    let task = unsafe { sched::current() };
+    match r.rdi {
+        SECCOMP_SET_MODE_STRICT => {
+            if r.rsi != 0 || r.rdx != 0 {
+                return EINVAL as i64;
+            }
+            unsafe {
+                if (*task).seccomp != 0 {
+                    return EINVAL as i64;
+                }
+                (*task).seccomp = 1;
+            }
+            0
+        }
+        SECCOMP_SET_MODE_FILTER => EOPNOTSUPP as i64,
+        SECCOMP_GET_ACTION_AVAIL => {
+            // Return whether an action is supported.  Only the default
+            // KILL_PROCESS/ALLOW behavior of strict mode exists.
+            if r.rsi == 0 || r.rdx != 8 {
+                return EINVAL as i64;
+            }
+            let mut action = [0u8; 4];
+            if unsafe { copy_from_user((*task).pml4, r.rsi, &mut action) }.is_err() {
+                return EFAULT as i64;
+            }
+            let a = u32::from_le_bytes(action);
+            // SECCOMP_RET_KILL_PROCESS (0x80000000) and SECCOMP_RET_ALLOW
+            // (0x7fff0000) are the only actions this kernel can guarantee.
+            if a == 0x8000_0000 || a == 0x7fff_0000 { 1 } else { 0 }
         }
         _ => EINVAL as i64,
     }
@@ -10594,6 +10652,9 @@ unsafe fn do_fork(
         (*c).cwd = (*cur).cwd;
         (*c).cwd_gen = (*cur).cwd_gen;
         (*c).cred = (*cur).cred;
+        (*c).nnp = (*cur).nnp;
+        (*c).dumpable = (*cur).dumpable;
+        (*c).seccomp = (*cur).seccomp;
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
@@ -10663,6 +10724,9 @@ unsafe fn do_vfork(
         (*c).cwd = (*cur).cwd;
         (*c).cwd_gen = (*cur).cwd_gen;
         (*c).cred = (*cur).cred;
+        (*c).nnp = (*cur).nnp;
+        (*c).dumpable = (*cur).dumpable;
+        (*c).seccomp = (*cur).seccomp;
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
@@ -11339,6 +11403,9 @@ fn sys_clone_common(
             (*child).cwd = (*cur).cwd;
             (*child).cwd_gen = (*cur).cwd_gen;
             (*child).cred = (*cur).cred;
+            (*child).nnp = (*cur).nnp;
+            (*child).dumpable = (*cur).dumpable;
+            (*child).seccomp = (*cur).seccomp;
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);
@@ -11784,6 +11851,17 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         }
     }
     let regs = unsafe { &mut *r };
+    unsafe {
+        let t = sched::current();
+        if !t.is_null() && (*t).seccomp == 1
+            && !matches!(regs.nr, 0 | 1 | 15 | 60)
+        {
+            // seccomp strict mode kills the offending process.  Mark the
+            // leader as signaled so wait4 reports WIFSIGNALED/SIGKILL.
+            sched::kill_group((*t).tgid, (*t).group_gen, 128 + SIGKILL as i32);
+            sched::kill_current_sig(SIGKILL as u8);
+        }
+    }
     let mut ret: i64 = match regs.nr {
         0 => sys_read(regs),
         1 => sys_write(regs),
@@ -11837,6 +11915,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         73 => sys_flock(regs),
         74 | 75 => sys_fsync_common(regs),
         77 => sys_ftruncate(regs),
+        317 => sys_seccomp(regs),
         137 => sys_statfs(regs),
         138 => sys_fstatfs(regs),
         162 => sys_sync(regs),

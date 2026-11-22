@@ -306,6 +306,13 @@ def main() -> int:
              "-o", modernprobe],
             check=True,
         )
+        seccompprobe = os.path.join(work, "seccompprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "seccomp_probe.c"),
+             "-o", seccompprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -336,6 +343,7 @@ def main() -> int:
             (passwdprobe, "/bin/passwdprobe"),
             (nss_files, "/lib/libnss_files.so.2"),
             (modernprobe, "/bin/modernprobe"),
+            (seccompprobe, "/bin/seccompprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -673,6 +681,25 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_modern):
                 failures.append("modern probe did not exit 0")
 
+            # Sandbox: real no_new_privs/dumpable state and strict seccomp.
+            q.send("linux /disk/bin/seccompprobe")
+            out_sec = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_sec)
+            for marker in (b"SECCOMP-FLAGS-OK", b"SECCOMP-NNP-INHERIT-OK",
+                           b"SECCOMP-STRICT-KILL-OK",
+                           b"SECCOMP-STRICT-ALLOWED-OK",
+                           b"SECCOMP-FILTER-REFUSED-OK", b"SECCOMP-OK"):
+                if marker not in out_sec:
+                    failures.append(
+                        "seccomp probe: " + marker.decode() + " missing; got:\n"
+                        + out_sec.decode("utf-8", "replace")[-1800:])
+            if b"SECCOMP-FAIL" in out_sec:
+                failures.append(
+                    "seccomp probe reported a failure; got:\n"
+                    + out_sec.decode("utf-8", "replace")[-1800:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec):
+                failures.append("seccomp probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -800,6 +827,7 @@ def main() -> int:
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
+    print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, filter refusal")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

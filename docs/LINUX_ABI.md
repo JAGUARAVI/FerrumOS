@@ -135,7 +135,7 @@ linux: pid 2 exited (0)
   signal queue. `pidfd_getfd(pidfd, targetfd, 0)` duplicates a target
   descriptor into the caller's table with `FD_CLOEXEC` set; permission is the
   bounded rule "caller euid is root or equals the target euid" (there is no
-  yama/LSM/dumpable/`no_new_privs` model). A reaped or reused target is
+  yama/LSM; dumpable/no_new_privs are tracked but not consulted here). A reaped or reused target is
   `ESRCH`, a non-pidfd argument is `EINVAL`, and nonzero flags are `EINVAL`.
   The handle is readable through `poll`/`epoll` once the target
   is a zombie or its slot is reused, and `waitid(P_PIDFD, ...)` reaps it.
@@ -228,8 +228,8 @@ magic/block counts),
 `readlink`/`readlinkat`, `link`/`linkat`, `newfstatat`
 (`AT_SYMLINK_NOFOLLOW`), `statx` (`AT_SYMLINK_NOFOLLOW` and `stx_nlink`),
 `faccessat`
-(AT_FDCWD and absolute paths), `prctl` (name/dumpable/no-new-privs queries),
-`getrusage`, `sysinfo`,
+(AT_FDCWD and absolute paths), `prctl` (name, dumpable set/get,
+no_new_privs set/get), `seccomp` (strict mode only), `getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
@@ -401,10 +401,26 @@ nonzero flags are `EINVAL`.
 
 Permission is a **bounded subset of Linux's
 `PTRACE_MODE_ATTACH_REALCREDS`**: the caller must be root (`euid == 0`) or
-have the same effective uid as the target. There is no yama/LSM, `dumpable`,
-seccomp or `no_new_privs` interaction. Proven for the self case: content is
-read back through the duplicate, the `FD_CLOEXEC` bit is set, and the error
-paths above are checked.
+have the same effective uid as the target. There is no yama/LSM; dumpable and
+no_new_privs are tracked per task but are not yet consulted by this check.
+Proven for the self case: content is read back through the duplicate, the
+`FD_CLOEXEC` bit is set, and the error paths above are checked.
+
+### Sandbox flags and seccomp
+
+`prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` sets a real per-task flag that is
+inherited by fork/vfork/`clone` and preserved across exec; it cannot be
+cleared, and `PR_GET_NO_NEW_PRIVS` reports it. `PR_SET_DUMPABLE`/`GET_DUMPABLE`
+track the real flag. `seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)` enables Linux
+strict mode: only `read`, `write`, `_exit` and `rt_sigreturn` are dispatched;
+any other syscall kills the offending process with SIGKILL, which `wait4`
+reports as `WIFSIGNALED`. Strict mode is inherited and preserved across exec.
+`SECCOMP_SET_MODE_FILTER` returns `EOPNOTSUPP` because there is no BPF
+verifier/interpreter; a filter is never silently accepted.
+`SECCOMP_GET_ACTION_AVAIL` reports only `KILL_PROCESS` and `ALLOW`.
+`tests/linux/seccomp_probe.c` covers flags, fork inheritance, the SIGKILL
+violation, allowed `write`+`_exit`, and filter refusal. There is no seccomp
+filter, TSYNC, user notification, LSM, capability or namespace interaction.
 
 ### epoll, EPOLLET and EPOLLONESHOT
 
@@ -535,7 +551,8 @@ change that. The measured dependency and syscall evidence in
   `sendto` and `statx`.
 * GTK needs a display server (X11 or Wayland), fontconfig, D-Bus, NSS, a
   writable profile, certificates, locale/timezone data, and a sandbox
-  (seccomp/namespaces). FerrumOS has none of these.
+  (seccomp filters/namespaces). FerrumOS has strict seccomp only, but no
+  filter BPF, namespaces, LSM or capability model.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
   images plus a high mmap arena with anonymous demand paging and COW fork.
   `MAP_SHARED` is still limited to memfds and a 64-page read-modify-write
