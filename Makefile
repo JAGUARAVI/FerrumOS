@@ -72,7 +72,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -433,6 +433,13 @@ test-net: $(BIOS_IMG)
 	    --log $(BUILD)/net-bios.log \
 	    --screenshot $(BUILD)/net-bios.ppm
 
+test-net-e1000e: $(BIOS_IMG)
+	@echo "== network end-to-end test (BIOS, 82574L/e1000e, TCG)"
+	@set -eu; FERRUM_NIC_MODEL=e1000e python3 tests/net/net_test.py \
+	    --image $(BIOS_IMG) --mode bios \
+	    --log $(BUILD)/net-e1000e-bios.log \
+	    --screenshot $(BUILD)/net-e1000e-bios.ppm
+
 # Desktop end-to-end test: boots, drives the GUI with synthetic mouse and
 # keyboard input through the QEMU monitor, and asserts on screenshots plus a
 # serial `dump` of the terminal scrollback.  It needs a graphical device
@@ -607,6 +614,7 @@ help:
 	@echo "  make test-uefi     UEFI suite only   (build/test-uefi.log)"
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
+	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"

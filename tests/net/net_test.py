@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """FerrumOS end-to-end network test (QEMU TCG, e1000, serial socket).
 
-Boots a copy of the disk image with `-nic user,model=e1000`, connects to the
+Boots a copy of the disk image with `-nic user,model=$FERRUM_NIC_MODEL`
+(default e1000; set e1000e for the 82574L path), connects to the
 serial console, and drives the shell:
 
     net
@@ -235,7 +236,7 @@ def build_qemu_cmd(args, image: str, serial_path: str, monitor_path: str,
         "-smp", "1",
         "-display", "none",
         "-no-reboot",
-        "-nic", "user,model=e1000",
+        "-nic", "user,model=" + os.environ.get("FERRUM_NIC_MODEL", "e1000"),
         "-vga", "std",
         "-serial", f"unix:{serial_path},server=on,wait=on",
         "-monitor", f"unix:{monitor_path},server=on,wait=off",

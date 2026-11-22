@@ -2,7 +2,14 @@
 
 Status: implemented for IPv4 TCP listeners and bound UDP sockets through the
 native polled e1000 stack.  QEMU is the test bench; the same code paths run on
-hardware with an e1000-compatible NIC.  This is not a full TCP implementation
+hardware with an e1000-compatible NIC.
+
+NIC coverage: the shared driver matches the Intel 8254x family and the 82574L
+(`8086:10D3`, QEMU `e1000e`).  `make test-net-e1000e` boots
+`-nic user,model=e1000e` and proves DHCP, three ICMP replies, HTTP and DNS just
+like the default `make test-net` e1000 gate.  This is a QEMU model result, not
+physical 82574L validation; there is no MSI/MSI-X, advanced-descriptor,
+checksum-offload, VLAN or physical link-training work.  This is not a full TCP implementation
 and does not claim IPv6, raw sockets, TCP options negotiation, or
 high-performance accept scaling.
 
