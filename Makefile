@@ -75,7 +75,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -461,6 +461,12 @@ test-net: $(BIOS_IMG)
 	    --log $(BUILD)/net-bios.log \
 	    --screenshot $(BUILD)/net-bios.ppm
 
+# IPv6 M1: ping6 ::1, ICMPv6/UDP/TCP over loopback, malformed-packet rejection
+# and AF_INET6 sockets through the Linux ABI.  IPv4 is checked in the same boot.
+test-ipv6: $(BIOS_IMG) hostfs
+	@echo "== IPv6 M1: ::1 ICMPv6/UDP/TCP + AF_INET6 ABI (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/ipv6_test.py --mode bios
+
 test-net-e1000e: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, 82574L/e1000e, TCG)"
 	@set -eu; FERRUM_NIC_MODEL=e1000e python3 tests/net/net_test.py \
@@ -647,6 +653,7 @@ help:
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
 	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
+	@echo "  make test-ipv6     IPv6 ::1 ICMPv6/UDP/TCP + AF_INET6 sockets"
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"

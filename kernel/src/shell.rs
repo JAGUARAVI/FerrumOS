@@ -548,6 +548,25 @@ fn execute(text: &str) {
                 crate::kprintln!("usage: ping <ipv4-address>");
             }
         }
+        "ping6" => {
+            if n > 1 {
+                ping6_cmd(args[1]);
+            } else {
+                crate::kprintln!("usage: ping6 <ipv6-address> (only ::1 is configured)");
+            }
+        }
+        "ipv6selftest" => {
+            let failures = crate::net::ipv6_selftest();
+            let (rx, tx, drops, answered) = crate::net::ipv6_counters();
+            crate::kprintln!(
+                "ipv6: rx={} tx={} drops={} echo_requests_answered={}",
+                rx,
+                tx,
+                drops,
+                answered
+            );
+            crate::kprintln!("IPV6-SELFTEST-DONE failures={}", failures);
+        }
         "resolve" => {
             if n > 1 {
                 resolve_cmd(args[1]);
@@ -1845,6 +1864,42 @@ fn ping_cmd(arg: &str) {
         }
     }
     crate::kprintln!("--- {} ping statistics ---", host);
+    crate::kprintln!(
+        "3 packets transmitted, {} received, {}% packet loss",
+        received,
+        (3 - received) * 100 / 3
+    );
+}
+
+fn ping6_cmd(arg: &str) {
+    let Some(addr) = crate::net::parse_ipv6(arg) else {
+        crate::kprintln!("ping6: usage: ping6 <ipv6-address> (only ::1 is configured)");
+        return;
+    };
+    if !crate::net::present() {
+        crate::kprintln!("ping6: networking disabled (no e1000 NIC)");
+        return;
+    }
+    let mut buf = [0u8; 64];
+    let n = crate::net::ipv6_to_string(&addr, &mut buf);
+    let host = core::str::from_utf8(&buf[..n]).unwrap_or("?");
+    crate::kprintln!("PING6 {}: 32 data bytes", host);
+    let mut received = 0u32;
+    for seq in 1..=3u16 {
+        match crate::net::ping6_echo(&addr, seq, 1000) {
+            Ok(ms) => {
+                received += 1;
+                crate::kprintln!(
+                    "32 bytes from {}: icmp6_seq={} hlim=64 time={} ms",
+                    host,
+                    seq,
+                    ms
+                );
+            }
+            Err(e) => crate::kprintln!("ping6: icmp6_seq={}: {}", seq, e.as_str()),
+        }
+    }
+    crate::kprintln!("--- {} ping6 statistics ---", host);
     crate::kprintln!(
         "3 packets transmitted, {} received, {}% packet loss",
         received,

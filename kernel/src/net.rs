@@ -20,9 +20,35 @@ use crate::sync::IrqSpinLock;
 pub const MAC_BCAST: [u8; 6] = [0xff; 6];
 pub const ETH_ARP: u16 = 0x0806;
 pub const ETH_IP: u16 = 0x0800;
+pub const ETH_IPV6: u16 = 0x86dd;
 pub const IP_ICMP: u8 = 1;
 pub const IP_UDP: u8 = 17;
 pub const IP_TCP: u8 = 6;
+/// ICMPv6 is its own IP protocol number (58), not ICMP with a new header.
+pub const IP_ICMPV6: u8 = 58;
+
+/// Address families used by the socket table.  The native and Linux ABI both
+/// use the Linux numbers so `SO_DOMAIN` can echo the value back directly.
+pub const AF_INET: u8 = 2;
+pub const AF_INET6: u8 = 10;
+
+pub const IPV6_HDR: usize = 40;
+pub const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const IPV6_UNSPECIFIED: [u8; 16] = [0; 16];
+/// Extension headers we understand well enough to skip.  Fragment headers are
+/// rejected: this stack has no reassembly, and silently treating a fragment as
+/// a whole datagram would be wrong.
+const IP6_HOPOPTS: u8 = 0;
+const IP6_ROUTING: u8 = 43;
+const IP6_FRAGMENT: u8 = 44;
+const IP6_DSTOPTS: u8 = 60;
+const IP6_AH: u8 = 51;
+const IP6_ESP: u8 = 50;
+const IP6_MOBILITY: u8 = 135;
+const MAX_IP6_EXT: usize = 8;
+/// The IPv6 minimum link MTU is 1280; our payload cap is the Ethernet frame
+/// bound minus the Ethernet and IPv6 headers.
+const IPV6_MAX_PAYLOAD: usize = MAX_FRAME - 14 - IPV6_HDR;
 
 pub const SOCK_TCP: u8 = 1;
 pub const SOCK_UDP: u8 = 2;
@@ -115,12 +141,17 @@ impl ArpEntry {
 struct Socket {
     used: bool,
     proto: u8,
+    /// `AF_INET` or `AF_INET6`.  The two families share the table but never
+    /// match each other's packets, and the port spaces are checked separately.
+    family: u8,
     state: u8,
     bound: bool,
     local_port: u16,
     local_ip: u32,
+    local_ip6: [u8; 16],
     remote_port: u16,
     remote_ip: u32,
+    remote_ip6: [u8; 16],
     seq: u32,
     ack: u32,
     rx_head: u16,
@@ -138,6 +169,7 @@ struct Socket {
     q_count: u8,
     queue: [u8; MAX_BACKLOG],
     last_src_ip: u32,
+    last_src_ip6: [u8; 16],
     last_src_port: u16,
     syn_time: u32,
     shut_rd: bool,
@@ -162,12 +194,15 @@ impl Socket {
         Socket {
             used: false,
             proto: 0,
+            family: AF_INET,
             state: SOCK_CLOSED,
             bound: false,
             local_port: 0,
             local_ip: 0,
+            local_ip6: IPV6_UNSPECIFIED,
             remote_port: 0,
             remote_ip: 0,
+            remote_ip6: IPV6_UNSPECIFIED,
             seq: 0,
             ack: 0,
             rx_head: 0,
@@ -185,6 +220,7 @@ impl Socket {
             q_count: 0,
             queue: [0; MAX_BACKLOG],
             last_src_ip: 0,
+            last_src_ip6: IPV6_UNSPECIFIED,
             last_src_port: 0,
             syn_time: 0,
             shut_rd: false,
@@ -230,6 +266,19 @@ struct NetState {
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
+    /// ICMPv6 echo statistics.  `icmp6_requests` counts echo requests this
+    /// node answered, which the in-kernel malformed-packet self-test uses to
+    /// prove that a well-formed request reached the responder.
+    icmp6_replies: u64,
+    icmp6_requests: u64,
+    icmp6_seq: u16,
+    icmp6_last_ms: u32,
+    ipv6_rx: u64,
+    ipv6_tx: u64,
+    /// Every IPv6 packet dropped before dispatch: truncation, bad version,
+    /// impossible payload length, fragment/unsupported extension header, bad
+    /// checksum or a non-local destination.
+    ipv6_drops: u64,
     rx_packets: u64,
     tx_packets: u64,
     rx_bytes: u64,
@@ -265,6 +314,13 @@ impl NetState {
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
+            icmp6_replies: 0,
+            icmp6_requests: 0,
+            icmp6_seq: 0,
+            icmp6_last_ms: 0,
+            ipv6_rx: 0,
+            ipv6_tx: 0,
+            ipv6_drops: 0,
             rx_packets: 0,
             tx_packets: 0,
             rx_bytes: 0,
@@ -366,6 +422,214 @@ fn pseudo_checksum(src: u32, dst: u32, proto: u8, len: u16, payload: &[u8]) -> u
     }
     !(sum as u16)
 }
+
+/// IPv6 upper-layer checksum (RFC 8200 §8.1).  The pseudo-header is
+/// source(16) + destination(16) + 32-bit upper-layer length + zero(3) +
+/// next-header(1).  IPv6 makes the UDP checksum mandatory, so every UDP/TCP/
+/// ICMPv6 packet built here uses this function.
+fn pseudo_checksum6(
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    proto: u8,
+    len: u32,
+    payload: &[u8],
+) -> u16 {
+    let mut sum = 0u32;
+    for word in src.chunks_exact(2).chain(dst.chunks_exact(2)) {
+        sum += u16::from_be_bytes([word[0], word[1]]) as u32;
+    }
+    sum += (len >> 16) & 0xffff;
+    sum += len & 0xffff;
+    sum += proto as u32;
+    let mut i = 0;
+    while i + 1 < payload.len() {
+        sum += u16::from_be_bytes([payload[i], payload[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < payload.len() {
+        sum += (payload[i] as u32) << 8;
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+#[inline]
+pub fn ipv6_is_loopback(addr: &[u8; 16]) -> bool {
+    *addr == IPV6_LOOPBACK
+}
+
+#[inline]
+fn ipv6_is_unspecified(addr: &[u8; 16]) -> bool {
+    *addr == IPV6_UNSPECIFIED
+}
+
+/// Destination addresses delivered to this node.  M1 has only the mandatory
+/// loopback address; external IPv6 needs NDP/SLAAC/DHCPv6 (documented
+/// non-claims), so packets to anything else are dropped rather than faked.
+#[inline]
+fn ipv6_is_local(addr: &[u8; 16]) -> bool {
+    ipv6_is_loopback(addr)
+}
+
+fn parse_ipv6_group(s: &str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let mut v = 0u16;
+    for c in s.bytes() {
+        let d = match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => return None,
+        };
+        v = (v << 4) | d as u16;
+    }
+    Some(v)
+}
+
+fn parse_ipv6_list(part: &str, words: &mut [u16; 8], count: &mut usize) -> Option<()> {
+    if part.is_empty() {
+        return Some(());
+    }
+    let mut toks = part.split(':').peekable();
+    while let Some(tok) = toks.next() {
+        if tok.is_empty() {
+            return None;
+        }
+        if tok.contains('.') {
+            // An embedded IPv4 tail is legal only as the final component.
+            if toks.peek().is_some() || *count + 2 > 8 {
+                return None;
+            }
+            let v4 = parse_ipv4(tok)?;
+            words[*count] = (v4 >> 16) as u16;
+            words[*count + 1] = (v4 & 0xffff) as u16;
+            *count += 2;
+        } else {
+            if *count >= 8 {
+                return None;
+            }
+            words[*count] = parse_ipv6_group(tok)?;
+            *count += 1;
+        }
+    }
+    Some(())
+}
+
+/// Parse an IPv6 literal.  Scope IDs (`%eth0`) are rejected: no link-local
+/// addressing/NDP is implemented, so accepting the suffix would be misleading.
+pub fn parse_ipv6(s: &str) -> Option<[u8; 16]> {
+    if s.is_empty() || s.len() > 45 {
+        return None;
+    }
+    let mut words = [0u16; 8];
+    let mut count = 0usize;
+    if let Some(idx) = s.find("::") {
+        if s[idx + 2..].contains("::") {
+            return None;
+        }
+        let head = &s[..idx];
+        let tail = &s[idx + 2..];
+        parse_ipv6_list(head, &mut words, &mut count)?;
+        let head_count = count;
+        let mut tail_words = [0u16; 8];
+        let mut tail_count = 0usize;
+        parse_ipv6_list(tail, &mut tail_words, &mut tail_count)?;
+        // `::` must stand for at least one zero group.
+        if head_count + tail_count >= 8 {
+            return None;
+        }
+        for i in 0..tail_count {
+            words[8 - tail_count + i] = tail_words[i];
+        }
+    } else {
+        parse_ipv6_list(s, &mut words, &mut count)?;
+        if count != 8 {
+            return None;
+        }
+    }
+    let mut out = [0u8; 16];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 2..i * 2 + 2].copy_from_slice(&w.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn push_hex_group(out: &mut [u8], pos: &mut usize, v: u16) {
+    let mut started = false;
+    for shift in [12u32, 8, 4, 0] {
+        let d = ((v >> shift) & 0xf) as u8;
+        if d != 0 || started || shift == 0 {
+            if *pos < out.len() {
+                out[*pos] = if d < 10 { b'0' + d } else { b'a' + d - 10 };
+                *pos += 1;
+            }
+            started = true;
+        }
+    }
+}
+
+fn push_byte(out: &mut [u8], pos: &mut usize, b: u8) {
+    if *pos < out.len() {
+        out[*pos] = b;
+        *pos += 1;
+    }
+}
+
+/// Format an IPv6 address with `::` compression of the longest zero run.
+pub fn ipv6_to_string(addr: &[u8; 16], out: &mut [u8]) -> usize {
+    let mut words = [0u16; 8];
+    for i in 0..8 {
+        words[i] = u16::from_be_bytes([addr[i * 2], addr[i * 2 + 1]]);
+    }
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut i = 0usize;
+    while i < 8 {
+        if words[i] == 0 {
+            let start = i;
+            while i < 8 && words[i] == 0 {
+                i += 1;
+            }
+            if i - start > best_len {
+                best_start = start;
+                best_len = i - start;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut pos = 0usize;
+    if best_len >= 2 {
+        for j in 0..best_start {
+            if j != 0 {
+                push_byte(out, &mut pos, b':');
+            }
+            push_hex_group(out, &mut pos, words[j]);
+        }
+        push_byte(out, &mut pos, b':');
+        push_byte(out, &mut pos, b':');
+        let end = best_start + best_len;
+        for j in end..8 {
+            if j != end {
+                push_byte(out, &mut pos, b':');
+            }
+            push_hex_group(out, &mut pos, words[j]);
+        }
+    } else {
+        for (j, w) in words.iter().enumerate() {
+            if j != 0 {
+                push_byte(out, &mut pos, b':');
+            }
+            push_hex_group(out, &mut pos, *w);
+        }
+    }
+    pos
+}
+
 
 // ---------------------------------------------------------------------------
 // Bring-up / diagnostics
@@ -1187,6 +1451,7 @@ pub enum PingError {
     LinkDown,
     ArpTimeout,
     Timeout,
+    NoRoute,
 }
 
 impl PingError {
@@ -1196,6 +1461,7 @@ impl PingError {
             PingError::LinkDown => "network link is down",
             PingError::ArpTimeout => "no ARP reply from the destination",
             PingError::Timeout => "no ICMP echo reply",
+            PingError::NoRoute => "no IPv6 route (only ::1 is configured)",
         }
     }
 }
@@ -1262,6 +1528,213 @@ pub fn ping(ip: u32, count: u32) -> (u32, u32) {
 }
 
 // ---------------------------------------------------------------------------
+// IPv6 / ICMPv6
+// ---------------------------------------------------------------------------
+
+fn ipv6_header(buf: &mut [u8], src: &[u8; 16], dst: &[u8; 16], next: u8, payload_len: usize) -> usize {
+    buf[0] = 0x60; // version 6, traffic class 0
+    buf[1] = 0;
+    buf[2] = 0;
+    buf[3] = 0; // flow label
+    wr16(buf, 4, payload_len as u16);
+    buf[6] = next;
+    buf[7] = 64; // hop limit
+    buf[8..24].copy_from_slice(src);
+    buf[24..40].copy_from_slice(dst);
+    40
+}
+
+/// Transmit an IPv6 packet.  Only `::1` is a configured destination in M1, so
+/// non-loopback traffic is rejected with `NotReady` instead of being sent on a
+/// link with no NDP/SLAAC address and pretending to work.
+fn send_ipv6(
+    n: &mut NetState,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    next: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if payload.len() > IPV6_MAX_PAYLOAD || payload.len() > u16::MAX as usize {
+        return Err(NetError::FrameTooLarge);
+    }
+    if !ipv6_is_local(dst) {
+        return Err(NetError::NotReady);
+    }
+    if !ipv6_is_local(src) {
+        // A source address that the node does not own would be spoofing even
+        // on loopback.
+        return Err(NetError::NotReady);
+    }
+    let mut pkt = [0u8; MAX_FRAME - 14];
+    let hlen = ipv6_header(&mut pkt, src, dst, next, payload.len());
+    pkt[hlen..hlen + payload.len()].copy_from_slice(payload);
+    let total = hlen + payload.len();
+    n.ipv6_tx += 1;
+    handle_ipv6(n, &pkt[..total]);
+    Ok(())
+}
+
+/// Parse one IPv6 packet (header plus payloads, no Ethernet header).  Extension
+/// headers are walked with strict length checks; fragments and unsupported
+/// extension headers are dropped because there is no reassembly path.  Every
+/// malformed case returns without touching socket state.
+fn handle_ipv6(n: &mut NetState, packet: &[u8]) {
+    if packet.len() < IPV6_HDR || packet[0] >> 4 != 6 {
+        n.ipv6_drops += 1;
+        return;
+    }
+    let payload_len = rd16(packet, 4) as usize;
+    let Some(end) = IPV6_HDR.checked_add(payload_len) else {
+        n.ipv6_drops += 1;
+        return;
+    };
+    if end > packet.len() {
+        n.ipv6_drops += 1;
+        return;
+    }
+    let mut src = [0u8; 16];
+    let mut dst = [0u8; 16];
+    src.copy_from_slice(&packet[8..24]);
+    dst.copy_from_slice(&packet[24..40]);
+    let mut next = packet[6];
+    let mut off = IPV6_HDR;
+    let mut walked = 0usize;
+    while walked < MAX_IP6_EXT {
+        match next {
+            IP6_HOPOPTS | IP6_DSTOPTS | IP6_ROUTING => {
+                if off + 2 > end {
+                    n.ipv6_drops += 1;
+                    return;
+                }
+                let hlen = (packet[off + 1] as usize + 1) * 8;
+                if hlen < 8 || off + hlen > end {
+                    n.ipv6_drops += 1;
+                    return;
+                }
+                next = packet[off];
+                off += hlen;
+                walked += 1;
+            }
+            IP6_FRAGMENT => {
+                // No reassembly.  Even an atomic fragment ("offset 0, M=0")
+                // is rejected so the stack never has two ways to parse one
+                // datagram.
+                n.ipv6_drops += 1;
+                return;
+            }
+            IP6_AH | IP6_ESP | IP6_MOBILITY => {
+                // IPsec/authentication and mobility headers are not
+                // implemented; their payload cannot be parsed safely here.
+                n.ipv6_drops += 1;
+                return;
+            }
+            _ => break,
+        }
+    }
+    if walked >= MAX_IP6_EXT
+        && matches!(
+            next,
+            IP6_HOPOPTS | IP6_ROUTING | IP6_FRAGMENT | IP6_DSTOPTS | IP6_AH | IP6_ESP | IP6_MOBILITY
+        )
+    {
+        n.ipv6_drops += 1;
+        return;
+    }
+    if !ipv6_is_local(&dst) {
+        n.ipv6_drops += 1;
+        return;
+    }
+    n.ipv6_rx += 1;
+    let payload = &packet[off..end];
+    match next {
+        IP_ICMPV6 => handle_icmp6(n, &src, &dst, payload),
+        IP_UDP => handle_udp6(n, &src, &dst, payload),
+        IP_TCP => handle_tcp6(n, &src, &dst, payload),
+        _ => {}
+    }
+}
+
+fn handle_icmp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+    if data.len() < 8 || data.len() > 576 {
+        return;
+    }
+    if pseudo_checksum6(src, dst, IP_ICMPV6, data.len() as u32, data) != 0 {
+        n.ipv6_drops += 1;
+        return;
+    }
+    match data[0] {
+        128 => {
+            // Echo request -> echo reply.  The reply's pseudo-header source is
+            // the request's destination (our address).
+            let mut out = [0u8; 576];
+            let len = data.len();
+            out[..len].copy_from_slice(data);
+            out[0] = 129;
+            out[1] = 0;
+            out[2] = 0;
+            out[3] = 0;
+            let c = pseudo_checksum6(dst, src, IP_ICMPV6, len as u32, &out[..len]);
+            wr16(&mut out, 2, c);
+            if send_ipv6(n, dst, src, IP_ICMPV6, &out[..len]).is_ok() {
+                n.icmp6_requests += 1;
+            }
+        }
+        129 => {
+            n.icmp6_replies += 1;
+            n.icmp6_seq = rd16(data, 6);
+            n.icmp6_last_ms = now_ms();
+        }
+        _ => {}
+    }
+}
+
+/// Send one ICMPv6 echo request and wait for its reply.  M1 has no external
+/// IPv6 address, so any destination other than `::1` is an unreachable route.
+pub fn ping6_echo(addr: &[u8; 16], seq: u16, timeout_ms: u32) -> Result<u32, PingError> {
+    if !present() {
+        return Err(PingError::NotReady);
+    }
+    if !ipv6_is_loopback(addr) {
+        return Err(PingError::NoRoute);
+    }
+    let mut pkt = [0u8; 32];
+    pkt[0] = 128;
+    wr16(&mut pkt, 4, 0x1234);
+    wr16(&mut pkt, 6, seq);
+    pkt[8..16].copy_from_slice(b"FerrumOS");
+    let c = pseudo_checksum6(&IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_ICMPV6, pkt.len() as u32, &pkt);
+    wr16(&mut pkt, 2, c);
+    with_net(|n| {
+        n.icmp6_seq = 0;
+        let _ = send_ipv6(n, &IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_ICMPV6, &pkt);
+    });
+    let start = now_ms();
+    loop {
+        poll();
+        let hit = with_net(|n| {
+            if n.icmp6_seq == seq {
+                Some(n.icmp6_last_ms)
+            } else {
+                None
+            }
+        });
+        if let Some(t) = hit {
+            return Ok(t.wrapping_sub(start));
+        }
+        if now_ms().wrapping_sub(start) >= timeout_ms {
+            return Err(PingError::Timeout);
+        }
+        crate::sched::sleep_ms(2);
+    }
+}
+
+/// IPv6 diagnostics for the shell: `(rx, tx, drops, answered-echoes)`.
+pub fn ipv6_counters() -> (u64, u64, u64, u64) {
+    with_net(|n| (n.ipv6_rx, n.ipv6_tx, n.ipv6_drops, n.icmp6_requests))
+}
+
+
+// ---------------------------------------------------------------------------
 // TCP / UDP helpers
 // ---------------------------------------------------------------------------
 
@@ -1271,6 +1744,7 @@ pub fn ping(ip: u32, count: u32) -> (u32, u32) {
 fn find_udp(n: &NetState, dport: u16, dst: u32) -> Option<usize> {
     for (i, s) in n.sockets.iter().enumerate() {
         if s.used
+            && s.family == AF_INET
             && s.proto == SOCK_UDP
             && s.local_port == dport
             && (s.bound || s.remote_port != 0)
@@ -1288,6 +1762,7 @@ fn find_udp(n: &NetState, dport: u16, dst: u32) -> Option<usize> {
 fn find_tcp_conn(n: &NetState, dport: u16, src: u32, sport: u16) -> Option<usize> {
     for (i, s) in n.sockets.iter().enumerate() {
         if s.used
+            && s.family == AF_INET
             && s.proto == SOCK_TCP
             && s.state != SOCK_LISTEN
             && s.local_port == dport
@@ -1305,10 +1780,59 @@ fn find_tcp_conn(n: &NetState, dport: u16, src: u32, sport: u16) -> Option<usize
 fn find_listener(n: &NetState, dport: u16, dst: u32) -> Option<usize> {
     for (i, s) in n.sockets.iter().enumerate() {
         if s.used
+            && s.family == AF_INET
             && s.proto == SOCK_TCP
             && s.state == SOCK_LISTEN
             && s.local_port == dport
             && (s.local_ip == 0 || s.local_ip == dst)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// IPv6 counterparts.  They intentionally scan the same bounded table, but a
+/// v6 socket never matches a v4 packet and vice versa.
+fn find_udp6(n: &NetState, dport: u16, dst: &[u8; 16]) -> Option<usize> {
+    for (i, s) in n.sockets.iter().enumerate() {
+        if s.used
+            && s.family == AF_INET6
+            && s.proto == SOCK_UDP
+            && s.local_port == dport
+            && (s.bound || s.remote_port != 0)
+            && (ipv6_is_unspecified(&s.local_ip6) || s.local_ip6 == *dst)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_tcp_conn6(n: &NetState, dport: u16, src: &[u8; 16], sport: u16) -> Option<usize> {
+    for (i, s) in n.sockets.iter().enumerate() {
+        if s.used
+            && s.family == AF_INET6
+            && s.proto == SOCK_TCP
+            && s.state != SOCK_LISTEN
+            && s.local_port == dport
+            && s.remote_ip6 == *src
+            && s.remote_port == sport
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn find_listener6(n: &NetState, dport: u16, dst: &[u8; 16]) -> Option<usize> {
+    for (i, s) in n.sockets.iter().enumerate() {
+        if s.used
+            && s.family == AF_INET6
+            && s.proto == SOCK_TCP
+            && s.state == SOCK_LISTEN
+            && s.local_port == dport
+            && (ipv6_is_unspecified(&s.local_ip6) || s.local_ip6 == *dst)
         {
             return Some(i);
         }
@@ -1388,6 +1912,34 @@ fn send_udp(
     send_udp_from(n, n.ip, dst, sport, dport, payload)
 }
 
+/// Build and send one IPv6 UDP datagram.  The checksum is mandatory in IPv6;
+/// there is no "zero means no checksum" escape as in IPv4.
+fn send_udp6(
+    n: &mut NetState,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if payload.len() > 1400 {
+        return Err(NetError::FrameTooLarge);
+    }
+    let mut udp = [0u8; 1420];
+    wr16(&mut udp, 0, sport);
+    wr16(&mut udp, 2, dport);
+    wr16(&mut udp, 4, (8 + payload.len()) as u16);
+    wr16(&mut udp, 6, 0);
+    udp[8..8 + payload.len()].copy_from_slice(payload);
+    let len = 8 + payload.len();
+    let mut c = pseudo_checksum6(src, dst, IP_UDP, len as u32, &udp[..len]);
+    if c == 0 {
+        c = 0xffff; // IPv6 UDP: zero means "no checksum" and is illegal
+    }
+    wr16(&mut udp, 6, c);
+    send_ipv6(n, src, dst, IP_UDP, &udp[..len])
+}
+
 fn send_tcp_seg(
     n: &mut NetState,
     sock_idx: usize,
@@ -1437,6 +1989,104 @@ fn send_tcp_seg(
     send_ip_from(n, src_ip, remote_ip, IP_TCP, &tcp[..seg_len])
 }
 
+#[inline]
+fn socket_src_ip6(n: &NetState, s: &Socket, dst: &[u8; 16]) -> [u8; 16] {
+    if !ipv6_is_unspecified(&s.local_ip6) {
+        s.local_ip6
+    } else if ipv6_is_loopback(dst) {
+        IPV6_LOOPBACK
+    } else {
+        let _ = n;
+        IPV6_UNSPECIFIED
+    }
+}
+
+fn send_tcp_seg6(
+    n: &mut NetState,
+    sock_idx: usize,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if sock_idx >= MAX_SOCKETS || !n.sockets[sock_idx].used {
+        return Err(NetError::NotReady);
+    }
+    if n.sockets[sock_idx].family != AF_INET6 {
+        return Err(NetError::NotReady);
+    }
+    if payload.len() > TCP_MSS {
+        return Err(NetError::FrameTooLarge);
+    }
+    let (local_port, remote_port, remote_ip6, src_ip6) = {
+        let s = &n.sockets[sock_idx];
+        (
+            s.local_port,
+            s.remote_port,
+            s.remote_ip6,
+            socket_src_ip6(n, s, &s.remote_ip6),
+        )
+    };
+    let mut tcp = [0u8; 1500];
+    let hlen = 20 + if flags & TCP_SYN != 0 { 4 } else { 0 };
+    wr16(&mut tcp, 0, local_port);
+    wr16(&mut tcp, 2, remote_port);
+    wr32(&mut tcp, 4, seq);
+    wr32(&mut tcp, 8, ack);
+    tcp[12] = (hlen as u8 / 4) << 4;
+    tcp[13] = flags;
+    wr16(&mut tcp, 14, 8192);
+    wr16(&mut tcp, 16, 0);
+    wr16(&mut tcp, 18, 0);
+    if flags & TCP_SYN != 0 {
+        tcp[20] = 2;
+        tcp[21] = 4;
+        wr16(&mut tcp, 22, TCP_MSS as u16);
+    }
+    if !payload.is_empty() {
+        tcp[hlen..hlen + payload.len()].copy_from_slice(payload);
+    }
+    let seg_len = hlen + payload.len();
+    let c = pseudo_checksum6(&src_ip6, &remote_ip6, IP_TCP, seg_len as u32, &tcp[..seg_len]);
+    wr16(&mut tcp, 16, c);
+    send_ipv6(n, &src_ip6, &remote_ip6, IP_TCP, &tcp[..seg_len])
+}
+
+/// Send with the socket's current sequence/acknowledge numbers.
+fn send_socket_tcp_flags(
+    n: &mut NetState,
+    sock_idx: usize,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if sock_idx >= MAX_SOCKETS {
+        return Err(NetError::NotReady);
+    }
+    let (seq, ack) = (n.sockets[sock_idx].seq, n.sockets[sock_idx].ack);
+    send_socket_tcp_seg(n, sock_idx, seq, ack, flags, payload)
+}
+
+/// Dispatch a TCP segment for a socket by family.  Retransmission, FIN linger
+/// and listener teardown all use this so a v6 connection never falls back to
+/// the IPv4 sender.
+fn send_socket_tcp_seg(
+    n: &mut NetState,
+    sock_idx: usize,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if sock_idx >= MAX_SOCKETS {
+        return Err(NetError::NotReady);
+    }
+    if n.sockets[sock_idx].family == AF_INET6 {
+        send_tcp_seg6(n, sock_idx, seq, ack, flags, payload)
+    } else {
+        send_tcp_seg(n, sock_idx, seq, ack, flags, payload)
+    }
+}
+
 fn send_tcp_flags(
     n: &mut NetState,
     sock_idx: usize,
@@ -1477,7 +2127,7 @@ fn tcp_send_fin(n: &mut NetState, sock_idx: usize) {
         s.fin_retries = 0;
         s.fin_valid = true;
     }
-    let _ = send_tcp_seg(n, sock_idx, seq, ack, TCP_FIN | TCP_ACK, &[]);
+    let _ = send_socket_tcp_seg(n, sock_idx, seq, ack, TCP_FIN | TCP_ACK, &[]);
 }
 
 fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
@@ -1526,6 +2176,38 @@ fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     }
 }
 
+fn handle_udp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+    if data.len() < 8 {
+        return;
+    }
+    let sport = rd16(data, 0);
+    let dport = rd16(data, 2);
+    let len = rd16(data, 4) as usize;
+    if len < 8 || len > data.len() {
+        n.ipv6_drops += 1;
+        return;
+    }
+    // IPv6 UDP checksums are mandatory; a zero checksum is invalid, and a
+    // non-zero one must validate over the IPv6 pseudo-header.
+    if pseudo_checksum6(src, dst, IP_UDP, len as u32, &data[..len]) != 0 {
+        n.ipv6_drops += 1;
+        return;
+    }
+    let payload = &data[8..len];
+    if let Some(i) = find_udp6(n, dport, dst) {
+        let (remote_port, remote_ip6) = {
+            let s = &n.sockets[i];
+            (s.remote_port, s.remote_ip6)
+        };
+        if remote_port == 0 || (remote_port == sport && remote_ip6 == *src) {
+            let s = &mut n.sockets[i];
+            s.last_src_ip6 = *src;
+            s.last_src_port = sport;
+            push_rx(s, payload);
+        }
+    }
+}
+
 /// Send a reset for a segment that matches no socket.  The caller guarantees
 /// the packet was not itself a RST.
 fn send_tcp_reset(
@@ -1563,6 +2245,43 @@ fn send_tcp_reset(
     let c = pseudo_checksum(dst, src, IP_TCP, tcp.len() as u16, &tcp);
     wr16(&mut tcp, 16, c);
     let _ = send_ip_from(n, dst, src, IP_TCP, &tcp);
+}
+
+fn send_tcp_reset6(
+    n: &mut NetState,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ackno: u32,
+    flags: u8,
+    payload_len: usize,
+) {
+    let mut tcp = [0u8; 20];
+    wr16(&mut tcp, 0, dport);
+    wr16(&mut tcp, 2, sport);
+    let incoming_ack = flags & TCP_ACK != 0;
+    let (out_seq, out_ack, out_flags) = if incoming_ack {
+        (ackno, 0, TCP_RST)
+    } else {
+        let mut adv = seq.wrapping_add(payload_len as u32);
+        if flags & TCP_SYN != 0 {
+            adv = adv.wrapping_add(1);
+        }
+        if flags & TCP_FIN != 0 {
+            adv = adv.wrapping_add(1);
+        }
+        (0, adv, TCP_RST | TCP_ACK)
+    };
+    wr32(&mut tcp, 4, out_seq);
+    wr32(&mut tcp, 8, out_ack);
+    tcp[12] = 5 << 4;
+    tcp[13] = out_flags;
+    wr16(&mut tcp, 14, 0);
+    let c = pseudo_checksum6(dst, src, IP_TCP, tcp.len() as u32, &tcp);
+    wr16(&mut tcp, 16, c);
+    let _ = send_ipv6(n, dst, src, IP_TCP, &tcp);
 }
 
 /// Handle an incoming TCP segment.  Exact 4-tuple matches service existing
@@ -1790,10 +2509,218 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     }
 }
 
+/// IPv6 TCP input.  It mirrors `handle_tcp` deliberately: the connection state
+/// machine is shared in spirit but the address fields and pseudo-header are
+/// different, and keeping the v4 path untouched is the safest way to preserve
+/// its tested behaviour.
+fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+    if data.len() < 20 {
+        return;
+    }
+    let sport = rd16(data, 0);
+    let dport = rd16(data, 2);
+    let seq = rd32(data, 4);
+    let ackno = rd32(data, 8);
+    let doff = ((data[12] >> 4) as usize) * 4;
+    if doff < 20 || doff > data.len() {
+        n.ipv6_drops += 1;
+        return;
+    }
+    let flags = data[13];
+    if pseudo_checksum6(src, dst, IP_TCP, data.len() as u32, data) != 0 {
+        n.ipv6_drops += 1;
+        return;
+    }
+    let payload = &data[doff..];
+
+    let Some(i) = find_tcp_conn6(n, dport, src, sport) else {
+        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+            if let Some(l) = find_listener6(n, dport, dst) {
+                let capacity = {
+                    let s = &n.sockets[l];
+                    (s.backlog as usize).min(MAX_BACKLOG)
+                };
+                let Some(child) = find_free_socket(n) else { return };
+                if n.sockets[l].q_count as usize >= capacity {
+                    return;
+                }
+                let (local_ip6, local_port, parent) = {
+                    let ls = &n.sockets[l];
+                    let ip = if !ipv6_is_unspecified(&ls.local_ip6) {
+                        ls.local_ip6
+                    } else if ipv6_is_local(dst) {
+                        *dst
+                    } else {
+                        IPV6_UNSPECIFIED
+                    };
+                    (ip, ls.local_port, l)
+                };
+                let iss = entropy32();
+                {
+                    let s = &mut n.sockets[child];
+                    *s = Socket::empty();
+                    s.used = true;
+                    s.family = AF_INET6;
+                    s.proto = SOCK_TCP;
+                    s.state = SOCK_SYN_RCVD;
+                    s.bound = true;
+                    s.local_port = local_port;
+                    s.local_ip6 = local_ip6;
+                    s.remote_ip6 = *src;
+                    s.remote_port = sport;
+                    s.seq = iss;
+                    s.ack = seq.wrapping_add(1);
+                    s.parent = parent as u8;
+                    s.syn_time = now_ms();
+                }
+                let _ = send_tcp_seg6(
+                    n,
+                    child,
+                    iss,
+                    seq.wrapping_add(1),
+                    TCP_SYN | TCP_ACK,
+                    &[],
+                );
+                return;
+            }
+        }
+        if flags & TCP_RST == 0 && find_listener6(n, dport, dst).is_none() {
+            send_tcp_reset6(n, src, dst, sport, dport, seq, ackno, flags, payload.len());
+        }
+        return;
+    };
+
+    let state = n.sockets[i].state;
+
+    if flags & TCP_RST != 0 {
+        let acceptable = match state {
+            SOCK_SYN_SENT => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
+            SOCK_SYN_RCVD => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
+            _ => seq.wrapping_sub(n.sockets[i].ack) < 1024,
+        };
+        if acceptable {
+            let s = &mut n.sockets[i];
+            s.state = SOCK_CLOSED;
+            s.unacked_valid = false;
+            s.fin_valid = false;
+            s.shut_rd = true;
+            s.shut_wr = true;
+            if s.orphan {
+                s.used = false;
+                s.parent = NO_PARENT;
+                s.rx_count = 0;
+            }
+        }
+        return;
+    }
+
+    if state == SOCK_SYN_SENT {
+        if flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) {
+            if ackno != n.sockets[i].seq.wrapping_add(1) {
+                return;
+            }
+            {
+                let s = &mut n.sockets[i];
+                s.ack = seq.wrapping_add(1);
+                s.seq = s.seq.wrapping_add(1);
+                s.state = SOCK_ESTABLISHED;
+                s.unacked_valid = false;
+            }
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+        }
+        return;
+    }
+
+    if state == SOCK_SYN_RCVD {
+        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+            let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
+            let _ = send_tcp_seg6(n, i, sseq, sack, TCP_SYN | TCP_ACK, &[]);
+            return;
+        }
+        if flags & TCP_ACK == 0 || ackno != n.sockets[i].seq.wrapping_add(1) {
+            return;
+        }
+        {
+            let s = &mut n.sockets[i];
+            s.seq = s.seq.wrapping_add(1);
+            s.ack = seq;
+            s.state = SOCK_ESTABLISHED;
+            s.unacked_valid = false;
+        }
+        let parent = n.sockets[i].parent;
+        if parent != NO_PARENT && (parent as usize) < MAX_SOCKETS {
+            if !listener_enqueue(n, parent as usize, i) {
+                let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
+                let _ = send_tcp_seg6(n, i, sseq, sack, TCP_RST | TCP_ACK, &[]);
+                let s = &mut n.sockets[i];
+                s.used = false;
+                s.state = SOCK_CLOSED;
+                return;
+            }
+        }
+    }
+
+    let state = n.sockets[i].state;
+    if state != SOCK_ESTABLISHED && state != SOCK_FIN_WAIT && state != SOCK_CLOSE_WAIT {
+        return;
+    }
+    if flags & TCP_ACK != 0 {
+        let s = &mut n.sockets[i];
+        if s.unacked_valid && ackno.wrapping_sub(s.unacked_seq) >= s.unacked_len as u32 {
+            s.unacked_valid = false;
+        }
+        if s.fin_valid && ackno == s.fin_seq.wrapping_add(1) {
+            s.fin_valid = false;
+        }
+    }
+    if !payload.is_empty() {
+        let expected = n.sockets[i].ack;
+        if seq == expected && !n.sockets[i].shut_rd {
+            let accepted = {
+                let s = &mut n.sockets[i];
+                let accepted = push_rx(s, payload);
+                s.ack = seq.wrapping_add(accepted as u32);
+                accepted
+            };
+            let _ = accepted;
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+        } else {
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+        }
+    }
+    if flags & TCP_FIN != 0 {
+        let expected = n.sockets[i].ack;
+        if seq.wrapping_add(payload.len() as u32) == expected {
+            n.sockets[i].ack = expected.wrapping_add(1);
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+            if n.sockets[i].state == SOCK_FIN_WAIT && n.sockets[i].fin_valid {
+                // Keep retransmitting our FIN until it is acknowledged.
+            } else if n.sockets[i].state == SOCK_FIN_WAIT {
+                n.sockets[i].state = SOCK_CLOSED;
+            } else {
+                n.sockets[i].state = SOCK_CLOSE_WAIT;
+            }
+            n.sockets[i].shut_rd = true;
+        } else {
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
+        }
+    }
+    if n.sockets[i].orphan
+        && !n.sockets[i].fin_valid
+        && !n.sockets[i].unacked_valid
+        && n.sockets[i].state != SOCK_ESTABLISHED
+    {
+        let s = &mut n.sockets[i];
+        s.used = false;
+        s.state = SOCK_CLOSED;
+        s.rx_count = 0;
+        s.parent = NO_PARENT;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Frame dispatch / polling
 // ---------------------------------------------------------------------------
-
 fn handle_frame(n: &mut NetState, frame: &[u8]) {
     if frame.len() < 14 {
         return;
@@ -1801,6 +2728,12 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
     let ethertype = rd16(frame, 12);
     if ethertype == ETH_ARP {
         handle_arp(n, frame);
+        return;
+    }
+    if ethertype == ETH_IPV6 {
+        if frame.len() > 14 {
+            handle_ipv6(n, &frame[14..]);
+        }
         return;
     }
     if ethertype != ETH_IP || frame.len() < 34 {
@@ -1874,7 +2807,7 @@ fn maybe_retransmit(n: &mut NetState) {
                     let s = &n.sockets[i];
                     (s.seq, s.ack)
                 };
-                if send_tcp_seg(n, i, seq, ack, TCP_SYN | TCP_ACK, &[]).is_ok() {
+                if send_socket_tcp_seg(n, i, seq, ack, TCP_SYN | TCP_ACK, &[]).is_ok() {
                     let s = &mut n.sockets[i];
                     s.syn_time = now;
                     s.retransmits += 1;
@@ -1899,7 +2832,7 @@ fn maybe_retransmit(n: &mut NetState) {
             } else {
                 let mut tmp = [0u8; TCP_MSS];
                 tmp[..len].copy_from_slice(&n.sockets[i].unacked[..len]);
-                if send_tcp_seg(n, i, seq, ack, TCP_ACK | TCP_PSH, &tmp[..len]).is_ok() {
+                if send_socket_tcp_seg(n, i, seq, ack, TCP_ACK | TCP_PSH, &tmp[..len]).is_ok() {
                     let s = &mut n.sockets[i];
                     s.unacked_time = now;
                     s.retransmits += 1;
@@ -1936,7 +2869,7 @@ fn maybe_retransmit(n: &mut NetState) {
                 }
                 continue;
             }
-            if send_tcp_seg(n, i, fin_seq, ack, TCP_FIN | TCP_ACK, &[]).is_ok() {
+            if send_socket_tcp_seg(n, i, fin_seq, ack, TCP_FIN | TCP_ACK, &[]).is_ok() {
                 let s = &mut n.sockets[i];
                 s.fin_time = now;
                 s.fin_retries += 1;
@@ -2278,12 +3211,13 @@ fn alloc_ephemeral_port(n: &mut NetState) -> Option<u16> {
     None
 }
 
-fn alloc_socket(n: &mut NetState, proto: u8) -> Option<usize> {
+fn alloc_socket(n: &mut NetState, proto: u8, family: u8) -> Option<usize> {
     for i in 0..MAX_SOCKETS {
         if !n.sockets[i].used {
             let port = alloc_ephemeral_port(n)?;
             n.sockets[i] = Socket::empty();
             n.sockets[i].used = true;
+            n.sockets[i].family = family;
             n.sockets[i].proto = proto;
             n.sockets[i].local_port = port;
             return Some(i);
@@ -2292,11 +3226,32 @@ fn alloc_socket(n: &mut NetState, proto: u8) -> Option<usize> {
     None
 }
 
+/// Create an AF_INET socket.  Existing callers (native sockets, NTP, HTTP and
+/// DNS) keep using this entry point and therefore keep their IPv4 behaviour.
 pub fn socket_open(proto: u8) -> Option<u8> {
-    if !ready() || (proto != SOCK_TCP && proto != SOCK_UDP) {
+    socket_open_family(AF_INET, proto)
+}
+
+/// Create a socket in `family` (`AF_INET` or `AF_INET6`).
+pub fn socket_open_family(family: u8, proto: u8) -> Option<u8> {
+    if !ready()
+        || (proto != SOCK_TCP && proto != SOCK_UDP)
+        || (family != AF_INET && family != AF_INET6)
+    {
         return None;
     }
-    with_net(|n| alloc_socket(n, proto).map(|i| i as u8))
+    with_net(|n| alloc_socket(n, proto, family).map(|i| i as u8))
+}
+
+/// Address family of an allocated socket.
+pub fn socket_family(id: u8) -> Option<u8> {
+    if (id as usize) >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if s.used { Some(s.family) } else { None }
+    })
 }
 
 /// Bind a socket to a local address/port.  `ip` may be `0.0.0.0` (any), the
@@ -2308,6 +3263,7 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
     const EADDRNOTAVAIL: i32 = -99;
     const ENOTSOCK: i32 = -88;
     const ENETDOWN: i32 = -100;
+    const EAFNOSUPPORT: i32 = -97;
     if !ready() {
         return ENETDOWN;
     }
@@ -2318,6 +3274,9 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
         let idx = id as usize;
         if !n.sockets[idx].used {
             return ENOTSOCK;
+        }
+        if n.sockets[idx].family != AF_INET {
+            return EAFNOSUPPORT;
         }
         let (proto, state, bound, remote_port) = {
             let s = &n.sockets[idx];
@@ -2335,7 +3294,7 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
                 None => return EADDRINUSE,
             }
         } else {
-            if port_in_use_proto(n, port, proto, Some(idx)) {
+            if port_in_use_proto(n, port, proto, Some(idx), AF_INET) {
                 return EADDRINUSE;
             }
             port
@@ -2348,13 +3307,66 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
     })
 }
 
-/// True when another socket of the same protocol already owns `port`.
-fn port_in_use_proto(n: &NetState, port: u16, proto: u8, except: Option<usize>) -> bool {
+/// Bind an AF_INET6 socket.  Only `::` (any) and `::1` are local in M1;
+/// anything else is `EADDRNOTAVAIL` rather than being silently accepted for an
+/// address the interface does not own.
+pub fn socket_bind_v6(id: u8, addr: &[u8; 16], port: u16) -> i32 {
+    const EINVAL: i32 = -22;
+    const EADDRINUSE: i32 = -98;
+    const EADDRNOTAVAIL: i32 = -99;
+    const ENOTSOCK: i32 = -88;
+    const ENETDOWN: i32 = -100;
+    const EAFNOSUPPORT: i32 = -97;
+    if !ready() {
+        return ENETDOWN;
+    }
+    if (id as usize) >= MAX_SOCKETS {
+        return ENOTSOCK;
+    }
+    with_net(|n| {
+        let idx = id as usize;
+        if !n.sockets[idx].used {
+            return ENOTSOCK;
+        }
+        if n.sockets[idx].family != AF_INET6 {
+            return EAFNOSUPPORT;
+        }
+        let (proto, state, bound, remote_port) = {
+            let s = &n.sockets[idx];
+            (s.proto, s.state, s.bound, s.remote_port)
+        };
+        if bound || state != SOCK_CLOSED || remote_port != 0 {
+            return EINVAL;
+        }
+        if !ipv6_is_unspecified(addr) && !ipv6_is_loopback(addr) {
+            return EADDRNOTAVAIL;
+        }
+        let chosen = if port == 0 {
+            match alloc_ephemeral_port(n) {
+                Some(p) => p,
+                None => return EADDRINUSE,
+            }
+        } else {
+            if port_in_use_proto(n, port, proto, Some(idx), AF_INET6) {
+                return EADDRINUSE;
+            }
+            port
+        };
+        let s = &mut n.sockets[idx];
+        s.local_port = chosen;
+        s.local_ip6 = *addr;
+        s.bound = true;
+        0
+    })
+}
+
+/// True when another socket of the same protocol and family owns `port`.
+fn port_in_use_proto(n: &NetState, port: u16, proto: u8, except: Option<usize>, family: u8) -> bool {
     if port == 0 {
         return true;
     }
     n.sockets.iter().enumerate().any(|(i, s)| {
-        Some(i) != except && s.used && s.proto == proto && s.local_port == port
+        Some(i) != except && s.used && s.proto == proto && s.family == family && s.local_port == port
     })
 }
 
@@ -2527,7 +3539,7 @@ pub fn socket_close(id: u8) {
                     || st == SOCK_CLOSE_WAIT
                 {
                     let (seq, ack) = (n.sockets[j].seq, n.sockets[j].ack);
-                    let _ = send_tcp_seg(n, j, seq, ack, TCP_RST | TCP_ACK, &[]);
+                    let _ = send_socket_tcp_seg(n, j, seq, ack, TCP_RST | TCP_ACK, &[]);
                 }
                 let s = &mut n.sockets[j];
                 s.used = false;
@@ -2582,11 +3594,11 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
     if !ready() || (id as usize) >= MAX_SOCKETS || ip == 0 || port == 0 {
         return false;
     }
-    let (used, proto, state, local_ip, iface_ip) = with_net(|n| {
+    let (used, family, proto, state, local_ip, iface_ip) = with_net(|n| {
         let s = &n.sockets[id as usize];
-        (s.used, s.proto, s.state, s.local_ip, n.ip)
+        (s.used, s.family, s.proto, s.state, s.local_ip, n.ip)
     });
-    if !used || state == SOCK_LISTEN || state == SOCK_SYN_RCVD {
+    if !used || family != AF_INET || state == SOCK_LISTEN || state == SOCK_SYN_RCVD {
         return false;
     }
     let src_ip = if local_ip != 0 {
@@ -2664,10 +3676,121 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
     }
 }
 
+/// Connect an AF_INET6 socket.  Only `::1` has a route in M1; every other
+/// destination is `ENETUNREACH` (no NDP/SLAAC/default route), which is an
+/// honest failure rather than a fabricated link-local address.
+pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) -> i32 {
+    const EINVAL: i32 = -22;
+    const ENOTSOCK: i32 = -88;
+    const EAFNOSUPPORT: i32 = -97;
+    const ENETDOWN: i32 = -100;
+    const ENETUNREACH: i32 = -101;
+    const EISCONN: i32 = -106;
+    const ETIMEDOUT: i32 = -110;
+    const ECONNREFUSED: i32 = -111;
+    if !ready() {
+        return ENETDOWN;
+    }
+    if (id as usize) >= MAX_SOCKETS {
+        return ENOTSOCK;
+    }
+    if port == 0 || ipv6_is_unspecified(addr) {
+        return EINVAL;
+    }
+    let (used, family, proto, state) = with_net(|net| {
+        let s = &net.sockets[id as usize];
+        (s.used, s.family, s.proto, s.state)
+    });
+    if !used {
+        return ENOTSOCK;
+    }
+    if family != AF_INET6 {
+        return EAFNOSUPPORT;
+    }
+    if state == SOCK_ESTABLISHED {
+        return EISCONN;
+    }
+    if state == SOCK_LISTEN || state == SOCK_SYN_RCVD || state == SOCK_SYN_SENT {
+        return EINVAL;
+    }
+    if !ipv6_is_loopback(addr) {
+        return ENETUNREACH;
+    }
+    if proto == SOCK_UDP {
+        let ok = with_net(|net| {
+            let s = &mut net.sockets[id as usize];
+            if !s.used {
+                return false;
+            }
+            s.remote_ip6 = *addr;
+            s.remote_port = port;
+            if ipv6_is_unspecified(&s.local_ip6) {
+                s.local_ip6 = IPV6_LOOPBACK;
+            }
+            s.bound = true;
+            s.state = SOCK_ESTABLISHED;
+            true
+        });
+        return if ok { 0 } else { ENOTSOCK };
+    }
+
+    let started = with_net(|net| {
+        let s = &mut net.sockets[id as usize];
+        if !s.used || s.state != SOCK_CLOSED {
+            return false;
+        }
+        s.remote_ip6 = *addr;
+        s.remote_port = port;
+        if ipv6_is_unspecified(&s.local_ip6) {
+            s.local_ip6 = IPV6_LOOPBACK;
+        }
+        s.bound = true;
+        s.seq = entropy32();
+        s.ack = 0;
+        s.state = SOCK_SYN_SENT;
+        s.unacked_valid = false;
+        s.shut_rd = false;
+        s.shut_wr = false;
+        true
+    });
+    if !started {
+        return EINVAL;
+    }
+    let start = now_ms();
+    let mut syn_at = start.wrapping_sub(500);
+    loop {
+        let now = now_ms();
+        if now.wrapping_sub(start) >= timeout_ms {
+            with_net(|net| net.sockets[id as usize].state = SOCK_CLOSED);
+            return ETIMEDOUT;
+        }
+        if now.wrapping_sub(syn_at) >= 500 {
+            let _ = with_net(|net| send_socket_tcp_flags(net, id as usize, TCP_SYN, &[]));
+            syn_at = now;
+        }
+        poll();
+        let state = with_net(|net| net.sockets[id as usize].state);
+        if state == SOCK_ESTABLISHED {
+            return 0;
+        }
+        if state == SOCK_CLOSED {
+            return ECONNREFUSED;
+        }
+        crate::sched::sleep_ms(2);
+    }
+}
+
 /// Send bytes. Returns the number accepted (0 if the socket is not ready or
 /// the link/ARP failed). UDP datagrams are split at 1400-byte boundaries.
 pub fn socket_send(id: u8, data: &[u8]) -> usize {
     if !present() || (id as usize) >= MAX_SOCKETS || data.is_empty() {
+        return 0;
+    }
+    let family = with_net(|n| n.sockets[id as usize].family);
+    if family == AF_INET6 {
+        return socket_send6(id, data);
+    }
+    if family != AF_INET {
         return 0;
     }
     let (used, proto, remote_ip, remote_port, local_port, shut_wr, src_ip) = with_net(|n| {
@@ -2727,7 +3850,86 @@ pub fn socket_send(id: u8, data: &[u8]) -> usize {
             (s.seq, s.ack)
         });
         let ok = with_net(|net| {
-            send_tcp_seg(net, id as usize, seq, ack, TCP_ACK | TCP_PSH, &data[sent..sent + n])
+            send_socket_tcp_seg(net, id as usize, seq, ack, TCP_ACK | TCP_PSH, &data[sent..sent + n])
+                .is_ok()
+        });
+        if !ok {
+            break;
+        }
+        with_net(|net| {
+            let s = &mut net.sockets[id as usize];
+            s.seq = seq.wrapping_add(n as u32);
+            s.unacked_seq = seq;
+            s.unacked_len = n as u16;
+            s.unacked_flags = TCP_ACK | TCP_PSH;
+            s.unacked_time = now_ms();
+            s.unacked[..n].copy_from_slice(&data[sent..sent + n]);
+            s.unacked_valid = true;
+        });
+        sent += n;
+    }
+    sent
+}
+
+fn socket_send6(id: u8, data: &[u8]) -> usize {
+    let (used, proto, remote_ip6, remote_port, local_port, shut_wr, src_ip6) = with_net(|n| {
+        let s = &n.sockets[id as usize];
+        (
+            s.used,
+            s.proto,
+            s.remote_ip6,
+            s.remote_port,
+            s.local_port,
+            s.shut_wr,
+            socket_src_ip6(n, s, &s.remote_ip6),
+        )
+    });
+    if !used {
+        return 0;
+    }
+    if !ipv6_is_loopback(&remote_ip6) {
+        return 0;
+    }
+    if proto == SOCK_UDP {
+        if remote_port == 0 {
+            return 0;
+        }
+        with_net(|n| n.sockets[id as usize].bound = true);
+        let mut sent = 0;
+        while sent < data.len() {
+            let n = (data.len() - sent).min(1400);
+            let ok = with_net(|net| {
+                send_udp6(
+                    net,
+                    &src_ip6,
+                    &remote_ip6,
+                    local_port,
+                    remote_port,
+                    &data[sent..sent + n],
+                )
+                .is_ok()
+            });
+            if !ok {
+                break;
+            }
+            sent += n;
+        }
+        return sent;
+    }
+
+    let state = with_net(|n| n.sockets[id as usize].state);
+    if (state != SOCK_ESTABLISHED && state != SOCK_CLOSE_WAIT) || shut_wr {
+        return 0;
+    }
+    let mut sent = 0;
+    while sent < data.len() {
+        let n = (data.len() - sent).min(TCP_MSS);
+        let (seq, ack) = with_net(|net| {
+            let s = &net.sockets[id as usize];
+            (s.seq, s.ack)
+        });
+        let ok = with_net(|net| {
+            send_tcp_seg6(net, id as usize, seq, ack, TCP_ACK | TCP_PSH, &data[sent..sent + n])
                 .is_ok()
         });
         if !ok {
@@ -2757,11 +3959,15 @@ pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
     const EOPNOTSUPP: i32 = -95;
     const ENOTSOCK: i32 = -88;
     const ENETDOWN: i32 = -100;
+    const EAFNOSUPPORT: i32 = -97;
     if !ready() {
         return ENETDOWN as i64;
     }
     if (id as usize) >= MAX_SOCKETS {
         return ENOTSOCK as i64;
+    }
+    if with_net(|n| n.sockets[id as usize].family) != AF_INET {
+        return EAFNOSUPPORT as i64;
     }
     if ip == 0 || port == 0 {
         return EINVAL as i64;
@@ -2813,6 +4019,74 @@ pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
     sent as i64
 }
 
+/// `sendto` for an AF_INET6 datagram socket.  The peer is not changed; a bound
+/// echo server can answer many senders.  Only `::1` is reachable.
+pub fn socket_send_to_v6(id: u8, addr: &[u8; 16], port: u16, data: &[u8]) -> i64 {
+    const EDESTADDRREQ: i32 = -89;
+    const EINVAL: i32 = -22;
+    const EOPNOTSUPP: i32 = -95;
+    const ENOTSOCK: i32 = -88;
+    const ENETDOWN: i32 = -100;
+    const EAFNOSUPPORT: i32 = -97;
+    const ENETUNREACH: i32 = -101;
+    if !ready() {
+        return ENETDOWN as i64;
+    }
+    if (id as usize) >= MAX_SOCKETS {
+        return ENOTSOCK as i64;
+    }
+    if port == 0 || ipv6_is_unspecified(addr) {
+        return EINVAL as i64;
+    }
+    let (used, family, proto, local_port, src_ip6) = with_net(|n| {
+        let s = &n.sockets[id as usize];
+        let src = if !ipv6_is_unspecified(&s.local_ip6) {
+            s.local_ip6
+        } else if ipv6_is_loopback(addr) {
+            IPV6_LOOPBACK
+        } else {
+            IPV6_UNSPECIFIED
+        };
+        (s.used, s.family, s.proto, s.local_port, src)
+    });
+    if !used {
+        return ENOTSOCK as i64;
+    }
+    if family != AF_INET6 {
+        return EAFNOSUPPORT as i64;
+    }
+    if proto != SOCK_UDP {
+        return if proto == SOCK_TCP {
+            if with_net(|n| n.sockets[id as usize].remote_port != 0) {
+                EDESTADDRREQ as i64
+            } else {
+                EOPNOTSUPP as i64
+            }
+        } else {
+            ENOTSOCK as i64
+        };
+    }
+    if !ipv6_is_loopback(addr) {
+        return ENETUNREACH as i64;
+    }
+    if data.is_empty() {
+        return 0;
+    }
+    with_net(|n| n.sockets[id as usize].bound = true);
+    let mut sent = 0usize;
+    while sent < data.len() {
+        let n = (data.len() - sent).min(1400);
+        let ok = with_net(|net| {
+            send_udp6(net, &src_ip6, addr, local_port, port, &data[sent..sent + n]).is_ok()
+        });
+        if !ok {
+            break;
+        }
+        sent += n;
+    }
+    sent as i64
+}
+
 /// Last datagram sender for `recvfrom` on an unconnected UDP socket.
 pub fn socket_last_sender(id: u8) -> Option<(u32, u16)> {
     if (id as usize) >= MAX_SOCKETS {
@@ -2820,8 +4094,31 @@ pub fn socket_last_sender(id: u8) -> Option<(u32, u16)> {
     }
     with_net(|n| {
         let s = &n.sockets[id as usize];
-        if s.used && s.proto == SOCK_UDP && s.last_src_port != 0 {
+        if s.used
+            && s.family == AF_INET
+            && s.proto == SOCK_UDP
+            && s.last_src_port != 0
+        {
             Some((s.last_src_ip, s.last_src_port))
+        } else {
+            None
+        }
+    })
+}
+
+/// IPv6 `recvfrom` source address.
+pub fn socket_last_sender_v6(id: u8) -> Option<([u8; 16], u16)> {
+    if (id as usize) >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if s.used
+            && s.family == AF_INET6
+            && s.proto == SOCK_UDP
+            && s.last_src_port != 0
+        {
+            Some((s.last_src_ip6, s.last_src_port))
         } else {
             None
         }
@@ -2978,7 +4275,7 @@ pub fn socket_names(id: u8) -> Option<(u32, u16, u32, u16)> {
     }
     with_net(|n| {
         let s = &n.sockets[id as usize];
-        if !s.used {
+        if !s.used || s.family != AF_INET {
             return None;
         }
         let lp = if s.bound || s.remote_port != 0 || s.state != SOCK_CLOSED {
@@ -2987,6 +4284,27 @@ pub fn socket_names(id: u8) -> Option<(u32, u16, u32, u16)> {
             0
         };
         Some((s.local_ip, lp, s.remote_ip, s.remote_port))
+    })
+}
+
+/// IPv6 `(local, local_port, remote, remote_port)` for
+/// getsockname/getpeername.  The wildcard `::` is reported until a bind or
+/// connect selects a concrete address, matching the IPv4 helper.
+pub fn socket_names_v6(id: u8) -> Option<([u8; 16], u16, [u8; 16], u16)> {
+    if id as usize >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if !s.used || s.family != AF_INET6 {
+            return None;
+        }
+        let lp = if s.bound || s.remote_port != 0 || s.state != SOCK_CLOSED {
+            s.local_port
+        } else {
+            0
+        };
+        Some((s.local_ip6, lp, s.remote_ip6, s.remote_port))
     })
 }
 
@@ -2999,6 +4317,371 @@ pub fn socket_is_eof(id: u8) -> bool {
                 || n.sockets[id as usize].state == SOCK_CLOSED)
             && n.sockets[id as usize].rx_count == 0
     })
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 self-test (guest probe; driven by the shell `ipv6selftest` command)
+// ---------------------------------------------------------------------------
+
+fn st_eth_ipv6(frame: &mut [u8], next: u8, plen: usize) -> usize {
+    frame[0..6].copy_from_slice(&MAC_BCAST);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
+    wr16(frame, 12, ETH_IPV6);
+    ipv6_header(
+        &mut frame[14..],
+        &IPV6_LOOPBACK,
+        &IPV6_LOOPBACK,
+        next,
+        plen,
+    );
+    14 + IPV6_HDR
+}
+
+fn st_icmp6_packet(frame: &mut [u8], seq: u16, good_checksum: bool) -> usize {
+    let o = st_eth_ipv6(frame, IP_ICMPV6, 16);
+    frame[o] = 128;
+    wr16(frame, o + 4, 0x1234);
+    wr16(frame, o + 6, seq);
+    frame[o + 8..o + 16].copy_from_slice(b"FerrumOS");
+    let c = if good_checksum {
+        pseudo_checksum6(&IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_ICMPV6, 16, &frame[o..o + 16])
+    } else {
+        0xdead
+    };
+    wr16(frame, o + 2, c);
+    o + 16
+}
+
+fn st_udp6_packet(
+    frame: &mut [u8],
+    sport: u16,
+    dport: u16,
+    payload: &[u8],
+    good_checksum: bool,
+) -> usize {
+    let ulen = 8 + payload.len();
+    let o = st_eth_ipv6(frame, IP_UDP, ulen);
+    wr16(frame, o, sport);
+    wr16(frame, o + 2, dport);
+    wr16(frame, o + 4, ulen as u16);
+    wr16(frame, o + 6, 0);
+    frame[o + 8..o + ulen].copy_from_slice(payload);
+    let mut c = pseudo_checksum6(
+        &IPV6_LOOPBACK,
+        &IPV6_LOOPBACK,
+        IP_UDP,
+        ulen as u32,
+        &frame[o..o + ulen],
+    );
+    if c == 0 {
+        c = 0xffff;
+    }
+    wr16(frame, o + 6, if good_checksum { c } else { c ^ 0x5555 });
+    o + ulen
+}
+
+/// IPv6 packet with one Hop-by-Hop extension header followed by UDP.  The
+/// UDP checksum covers only the UDP datagram and uses next-header 17, so a
+/// successful delivery proves the extension header was skipped correctly.
+fn st_udp6_ext_packet(frame: &mut [u8], sport: u16, dport: u16, payload: &[u8]) -> usize {
+    let ulen = 8 + payload.len();
+    let o = st_eth_ipv6(frame, IP6_HOPOPTS, 8 + ulen);
+    frame[o] = IP_UDP;
+    frame[o + 1] = 0; // (0 + 1) * 8 = 8 bytes
+    wr16(frame, o + 2, 0x0100); // PadN option
+    wr16(frame, o + 4, 0);
+    wr16(frame, o + 6, 0);
+    let u = o + 8;
+    wr16(frame, u, sport);
+    wr16(frame, u + 2, dport);
+    wr16(frame, u + 4, ulen as u16);
+    wr16(frame, u + 6, 0);
+    frame[u + 8..u + ulen].copy_from_slice(payload);
+    let mut c = pseudo_checksum6(
+        &IPV6_LOOPBACK,
+        &IPV6_LOOPBACK,
+        IP_UDP,
+        ulen as u32,
+        &frame[u..u + ulen],
+    );
+    if c == 0 {
+        c = 0xffff;
+    }
+    wr16(frame, u + 6, c);
+    u + ulen
+}
+
+fn st_tcp6_syn_packet(frame: &mut [u8], sport: u16, dport: u16, seq: u32, good: bool) -> usize {
+    let o = st_eth_ipv6(frame, IP_TCP, 20);
+    wr16(frame, o, sport);
+    wr16(frame, o + 2, dport);
+    wr32(frame, o + 4, seq);
+    wr32(frame, o + 8, 0);
+    frame[o + 12] = 5 << 4;
+    frame[o + 13] = TCP_SYN;
+    wr16(frame, o + 14, 8192);
+    wr16(frame, o + 16, 0);
+    wr16(frame, o + 18, 0);
+    let mut c = pseudo_checksum6(&IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_TCP, 20, &frame[o..o + 20]);
+    if c == 0 {
+        c = 0xffff;
+    }
+    wr16(frame, o + 16, if good { c } else { c ^ 0x5555 });
+    o + 20
+}
+
+fn st_report(name: &str, ok: bool, fails: &mut u32) {
+    if ok {
+        crate::kprintln!("IPV6-SELFTEST-OK {}", name);
+    } else {
+        crate::kprintln!("IPV6-SELFTEST-FAIL {}", name);
+        *fails += 1;
+    }
+}
+
+fn st_socket_count() -> usize {
+    with_net(|n| n.sockets.iter().filter(|s| s.used).count())
+}
+
+/// Bounded, repeatable IPv6 self-test used by `make test-ipv6`.  It builds
+/// Ethernet/IPv6 frames in memory and feeds them through the same
+/// `handle_frame` path as the NIC, then drives real AF_INET6 sockets over
+/// loopback.  Malformed frames must increase only the drop counter and must
+/// not create sockets or deliver payload bytes.
+pub fn ipv6_selftest() -> u32 {
+    const UDP_A: u16 = 65400;
+    const UDP_B: u16 = 65401;
+    const TCP_L: u16 = 65402;
+    const TCP_BAD: u16 = 65403;
+    let mut fails = 0u32;
+
+    let loopback = parse_ipv6("::1");
+    st_report(
+        "parse-loopback",
+        loopback == Some(IPV6_LOOPBACK),
+        &mut fails,
+    );
+    let mut text = [0u8; 64];
+    let n = ipv6_to_string(&IPV6_LOOPBACK, &mut text);
+    st_report(
+        "format-loopback",
+        core::str::from_utf8(&text[..n]) == Ok("::1"),
+        &mut fails,
+    );
+    let doc = parse_ipv6("2001:db8::1");
+    let mut text2 = [0u8; 64];
+    let n2 = doc.map(|a| ipv6_to_string(&a, &mut text2));
+    st_report(
+        "parse-format-doc",
+        n2 == Some(11) && core::str::from_utf8(&text2[..11]) == Ok("2001:db8::1"),
+        &mut fails,
+    );
+    st_report(
+        "reject-bad-literals",
+        parse_ipv6(":::").is_none()
+            && parse_ipv6("1:2:3").is_none()
+            && parse_ipv6("gg::1").is_none()
+            && parse_ipv6("1.2.3.4").is_none()
+            && parse_ipv6("fe80::1%eth0").is_none(),
+        &mut fails,
+    );
+
+    let mut frame = [0u8; 128];
+    let c0 = ipv6_counters();
+    let len = st_icmp6_packet(&mut frame, 7, true);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    let c1 = ipv6_counters();
+    st_report(
+        "icmpv6-echo-request-answered",
+        c1.3 == c0.3 + 1 && c1.0 >= c0.0 + 2 && c1.1 == c0.1 + 1,
+        &mut fails,
+    );
+
+    let d0 = ipv6_counters().2;
+    // Truncated IPv6 header.
+    let mut short = [0u8; 14 + 32];
+    short[0..6].copy_from_slice(&MAC_BCAST);
+    short[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
+    wr16(&mut short, 12, ETH_IPV6);
+    short[14] = 0x60;
+    with_net(|net| handle_frame(net, &short));
+    st_report("reject-truncated-header", ipv6_counters().2 == d0 + 1, &mut fails);
+
+    // Wrong version nibble.
+    let len = st_icmp6_packet(&mut frame, 8, true);
+    frame[14] = 0x40;
+    with_net(|net| handle_frame(net, &frame[..len]));
+    st_report("reject-bad-version", ipv6_counters().2 == d0 + 2, &mut fails);
+
+    // Payload length larger than the frame.
+    let d = ipv6_counters().2;
+    let len = st_udp6_packet(&mut frame, 1, 2, b"x", true);
+    wr16(&mut frame, 14 + 4, 0x7fff);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    st_report("reject-oversized-payload", ipv6_counters().2 == d + 1, &mut fails);
+
+    // Fragment header: rejected, never delivered as a whole datagram.
+    let d = ipv6_counters().2;
+    let o = st_eth_ipv6(&mut frame, IP6_FRAGMENT, 8);
+    frame[o] = IP_UDP;
+    frame[o + 1] = 0;
+    wr16(&mut frame, o + 2, 0x0001);
+    wr32(&mut frame, o + 4, 0);
+    with_net(|net| handle_frame(net, &frame[..o + 8]));
+    st_report("reject-fragment-header", ipv6_counters().2 == d + 1, &mut fails);
+
+    // Hop-by-Hop extension header whose length runs past the packet.
+    let d = ipv6_counters().2;
+    let o = st_eth_ipv6(&mut frame, IP6_HOPOPTS, 8);
+    frame[o] = IP_UDP;
+    frame[o + 1] = 0xff;
+    with_net(|net| handle_frame(net, &frame[..o + 8]));
+    st_report("reject-bad-ext-length", ipv6_counters().2 == d + 1, &mut fails);
+
+    // ICMPv6 checksum corruption.
+    let d = ipv6_counters().2;
+    let len = st_icmp6_packet(&mut frame, 9, false);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    st_report("reject-icmpv6-bad-checksum", ipv6_counters().2 == d + 1, &mut fails);
+
+    // UDP checksum corruption must not deliver bytes.
+    let Some(ua) = socket_open_family(AF_INET6, SOCK_UDP) else {
+        st_report("open-udp6-socket", false, &mut fails);
+        return fails;
+    };
+    let Some(ub) = socket_open_family(AF_INET6, SOCK_UDP) else {
+        socket_close(ua);
+        st_report("open-udp6-socket-b", false, &mut fails);
+        return fails;
+    };
+    st_report(
+        "bind-udp6-sockets",
+        socket_bind_v6(ua, &IPV6_LOOPBACK, UDP_A) == 0
+            && socket_bind_v6(ub, &IPV6_LOOPBACK, UDP_B) == 0,
+        &mut fails,
+    );
+
+    let d = ipv6_counters().2;
+    let len = st_udp6_packet(&mut frame, UDP_A, UDP_B, b"bad", false);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    let mut rbuf = [0u8; 64];
+    st_report(
+        "reject-udp6-bad-checksum",
+        ipv6_counters().2 == d + 1 && socket_recv(ub, &mut rbuf, 0) == -2,
+        &mut fails,
+    );
+
+    // A valid packet with a Hop-by-Hop header must be delivered after the
+    // extension-header walk.
+    let len = st_udp6_ext_packet(&mut frame, UDP_A, UDP_B, b"ext6");
+    with_net(|net| handle_frame(net, &frame[..len]));
+    let got = socket_recv(ub, &mut rbuf, 0);
+    st_report(
+        "accept-hop-by-hop-udp6",
+        got == 4 && &rbuf[..4] == b"ext6",
+        &mut fails,
+    );
+    st_report(
+        "udp6-sendto-builder-checksum",
+        socket_send_to_v6(ua, &IPV6_LOOPBACK, UDP_B, b"built6") == 6,
+        &mut fails,
+    );
+    let got = socket_recv(ub, &mut rbuf, 0);
+    st_report(
+        "udp6-recvfrom-source",
+        got == 6
+            && &rbuf[..6] == b"built6"
+            && socket_last_sender_v6(ub) == Some((IPV6_LOOPBACK, UDP_A)),
+        &mut fails,
+    );
+    socket_close(ua);
+    socket_close(ub);
+
+    // TCP: a real client/server handshake and payload exchange over ::1.
+    let Some(listener) = socket_open_family(AF_INET6, SOCK_TCP) else {
+        st_report("open-tcp6-listener", false, &mut fails);
+        return fails;
+    };
+    st_report(
+        "bind-listen-tcp6",
+        socket_bind_v6(listener, &IPV6_LOOPBACK, TCP_L) == 0
+            && socket_listen(listener, 2) == 0,
+        &mut fails,
+    );
+    let Some(client) = socket_open_family(AF_INET6, SOCK_TCP) else {
+        socket_close(listener);
+        st_report("open-tcp6-client", false, &mut fails);
+        return fails;
+    };
+    st_report(
+        "connect-tcp6",
+        socket_connect_v6(client, &IPV6_LOOPBACK, TCP_L, 2000) == 0,
+        &mut fails,
+    );
+    let child = socket_accept_now(listener);
+    st_report("accept-tcp6", child.is_some(), &mut fails);
+    if let Some(child) = child {
+        st_report(
+            "send-tcp6",
+            socket_send(client, b"v6tcp") == 5,
+            &mut fails,
+        );
+        let got = socket_recv(child, &mut rbuf, 1000);
+        st_report(
+            "recv-tcp6",
+            got == 5 && &rbuf[..5] == b"v6tcp",
+            &mut fails,
+        );
+        st_report(
+            "reply-tcp6",
+            socket_send(child, b"pong6") == 5
+                && socket_recv(client, &mut rbuf, 1000) == 5
+                && &rbuf[..5] == b"pong6",
+            &mut fails,
+        );
+        socket_close(child);
+    } else {
+        st_report("send-tcp6", false, &mut fails);
+        st_report("recv-tcp6", false, &mut fails);
+        st_report("reply-tcp6", false, &mut fails);
+    }
+    socket_close(client);
+    socket_close(listener);
+
+    // TCP checksum corruption must not create a half-open child.
+    let Some(l2) = socket_open_family(AF_INET6, SOCK_TCP) else {
+        st_report("open-tcp6-checksum-listener", false, &mut fails);
+        return fails;
+    };
+    let bound = socket_bind_v6(l2, &IPV6_LOOPBACK, TCP_BAD) == 0 && socket_listen(l2, 2) == 0;
+    st_report("bind-tcp6-checksum-listener", bound, &mut fails);
+    let before = st_socket_count();
+    let len = st_tcp6_syn_packet(&mut frame, 40000, TCP_BAD, 0x1122_3344, false);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    st_report(
+        "reject-tcp6-bad-checksum-no-child",
+        st_socket_count() == before,
+        &mut fails,
+    );
+    let len = st_tcp6_syn_packet(&mut frame, 40001, TCP_BAD, 0x1122_3345, true);
+    with_net(|net| handle_frame(net, &frame[..len]));
+    st_report(
+        "accept-tcp6-good-syn-creates-child",
+        st_socket_count() == before + 1,
+        &mut fails,
+    );
+    socket_close(l2);
+
+    // Closed TCP slots may linger briefly as fd-less orphans until their FIN
+    // is acknowledged; one poll runs the bounded cleanup before the invariant
+    // check.
+    poll();
+    st_report(
+        "socket-count-restored",
+        st_socket_count() == 0,
+        &mut fails,
+    );
+    fails
 }
 
 // ---------------------------------------------------------------------------
