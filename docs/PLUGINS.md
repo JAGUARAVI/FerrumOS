@@ -1,7 +1,7 @@
 # Loadable shell plugins on FerrumOS
 
 Status: **real GNU bash 5.2.21 and real ELF loadable builtins work under the
-FerrumOS Linux ABI on BIOS and UEFI.**  A native Ferrum shell plugin ABI does
+FerrumOS Linux ABI on BIOS and UEFI** (merged `62b8c039`).  A native Ferrum shell plugin ABI does
 not exist, and zsh's module ABI is not claimed.
 
 This document records measured behaviour, not an intended design.  The

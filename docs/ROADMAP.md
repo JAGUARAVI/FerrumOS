@@ -182,11 +182,16 @@ yet; the native desktop is not a Wayland compositor.
 
 ## P6 — shells and userland maturity
 
-- Native `/bin/sh`: parser/AST, variables, quoting, redirection, pipelines,
-  `if/for/while/functions`, builtins, `spawn_ex`/wait, allocator. POSIX-subset
-  oracle tests; no full POSIX claim until covered.
-- Linux shell path: dash scripts already work; add pipe2/fork/exec/wait and
-  PTY for interactive dash, then mksh/BusyBox; bash/zsh/fish later.
+- Native `/bin/sh` M1 is **merged** (`53ea838c`, A46): lexer/parser,
+  expansion, globbing, pipelines, redirects/heredocs, functions, builtins,
+  `SYS_SPAWN_EX`/`SYS_DUP2`; `make test-shell` compares builtins against a
+  dash oracle.  Still missing: in-place native `exec`, native→Linux spawn,
+  native controlling-terminal/job-control/signal ABI, line editing/history,
+  arrays/`[[`/process substitution/traps.
+- Linux shell path: dash scripts, interactive dash PTY job control
+  (`test-dash-job`) and real GNU bash 5.2.21 with real `.so` loadable builtins
+  are merged (`62b8c039`, A47).  Next: zsh module ABI, BusyBox/mksh, then
+  fish.
 - Coreutils: native Rust programs or BusyBox/toybox via Linux ABI; no libc in
   native userland.
 - Service manager/init, users/permissions, `/proc`-like introspection,

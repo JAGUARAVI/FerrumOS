@@ -1,5 +1,9 @@
 # FerrumOS native POSIX shell core (M1)
 
+Status: **merged** (`53ea838c`; heap fix `42767a21`).  Real bash 5.2.21 and
+its loadable-builtin `.so` ABI are separately proven through the Linux ABI
+(`make test-bash-plugins`, see `docs/PLUGINS.md`), not by this native shell.
+
 `/bin/sh` is `user/programs/sh.rs`, a freestanding native FerrumOS ELF:
 
 * no libc, no `std`, no Linux ABI;
