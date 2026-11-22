@@ -85,10 +85,9 @@ The user's explicit steering for this repository:
 - `make test-gui` is opt-in/flaky under TCG (burst serial input delivers only
   the first character). `make test-browser` is the reliable interactive GUI
   regression.
-- `make verify` currently fails its hard-coded ESP-LBA-2048 check when
-  `tests/net/fix_layout.py` moves the ESP to LBA 4096. Use `make test` as the
-  truth until `tools/verify_image.sh` is fixed. `make verify` checks only the
-  BIOS image, not `ferrum-uefi.img`.
+- `make verify` now discovers the MBR ESP/FerrumFS extents, validates the
+  stage2 header, kernel non-overlap and FAT32 ESP contents, and checks both
+  `ferrum-bios.img` and `ferrum-uefi.img` (20 checks each).
 - Disk-image targets do not track `tools/mkdisk.py` or
   `tests/net/fix_layout.py`; delete `build/ferrum-*.img` after editing either.
 
@@ -284,7 +283,8 @@ The user's explicit steering for this repository:
   `kernel/src/linux_abi/mod.rs` header (says not integrated),
   `kernel/src/linux_abi/layout.rs` (models 16/64 GiB and an 8 MiB stack; live
   is 8 GiB / 2 MiB), `compat/check-no-std.sh` header, and
-  `tools/verify_image.sh` (hard-codes LBA 2048 / one partition).
+  (none currently for verify; `tools/verify_image.sh` now discovers the
+  partition table).
 - Kernel has no third-party crates and no libc; userland is freestanding Rust
   built with the host `rustc` but `-nostdlib`. Do not add kernel crates or
   link libc into user programs.

@@ -3,16 +3,15 @@
 #
 #   tools/verify_image.sh <image> [kernel.bin] [esp.img]
 #
-# Checks, in order:
+# Checks:
 #   * image size is a whole number of MiB, at least 8
 #   * MBR signature 0x55AA at offset 510
-#   * exactly one partition entry, type 0xEF, bootable, starting at LBA 2048
-#   * partition lies inside the image
-#   * the FAT32 ESP superblock is present at the partition start
-#     (with mtools available: /EFI/BOOT/BOOTX64.EFI and /kernel.bin exist,
-#      and their sizes match the supplied files when given)
-#   * the stage2 header at image offset 512+0x1F00 declares "KERN", load
-#     address 0x1000000, and a kernel extent inside the image
+#   * exactly one bootable ESP (type 0xEF) and optionally one FerrumFS
+#     partition (type 0x99), with in-image non-overlapping extents
+#   * the FAT32 ESP superblock at the discovered ESP LBA
+#     (with mtools: /EFI/BOOT/BOOTX64.EFI and /kernel.bin, sizes match)
+#   * the stage2 header declares "KERN", load address 0x1000000, and a
+#     kernel extent that fits and does not overlap ESP/FerrumFS
 #   * the kernel bytes at the declared LBA match kernel.bin (when given)
 #
 # Exit status: 0 all checks pass, 1 a check failed, 2 usage error.
@@ -20,7 +19,6 @@ set -u
 
 fail=0
 pass=0
-
 ok()  { pass=$((pass + 1)); printf '  ok    %s\n' "$*"; }
 bad() { fail=$((fail + 1)); printf '  FAIL  %s\n' "$*"; }
 
@@ -28,7 +26,6 @@ if [ $# -lt 1 ]; then
     echo "usage: $0 <image> [kernel.bin] [esp.img]" >&2
     exit 2
 fi
-
 img=$1
 kernel=${2:-}
 esp=${3:-}
@@ -37,12 +34,12 @@ if [ ! -f "$img" ]; then
     echo "error: image not found: $img" >&2
     exit 2
 fi
-
 echo "verify: $img"
 
 size=$(stat -c%s "$img")
 mib=$((size / 1024 / 1024))
-if [ "$size" -ge $((8 * 1024 * 1024)) ] && [ $((size % 1024 / 1024 * 1024 / 1024)) -eq 0 ]; then
+total_sectors=$((size / 512))
+if [ "$size" -ge $((8 * 1024 * 1024)) ] && [ $((size % (1024 * 1024))) -eq 0 ]; then
     ok "size ${mib} MiB"
 else
     bad "size $size bytes is not a >=8 MiB whole number of MiB"
@@ -56,34 +53,77 @@ else
     bad "MBR signature is $sig, expected 55aa"
 fi
 
-# Partition entry 0 at offset 446: status, CHS start, type, CHS end, LBA, len
-entry=$(od -An -tx1 -j446 -N16 "$img" | tr -s ' ' '\n' | sed '/^$/d')
-status=$(printf '%s\n' "$entry" | sed -n 1p)
-ptype=$(printf '%s\n' "$entry" | sed -n 5p)
-lba_hex=$(printf '%s\n' "$entry" | sed -n '9p;10p;11p;12p' | tac | tr -d '\n')
-len_hex=$(printf '%s\n' "$entry" | sed -n '13p;14p;15p;16p' | tac | tr -d '\n')
-lba=$((16#$lba_hex))
-plen=$((16#$len_hex))
+# Decode all four primary entries once.  mkdisk/fix_layout may place the
+# ESP at 2048 or a later 1 MiB boundary, and FerrumFS after it.
+parts=$(python3 - "$img" <<'PY'
+import struct, sys
+with open(sys.argv[1], "rb") as f:
+    f.seek(446)
+    table = f.read(64)
+for i in range(4):
+    e = table[i * 16:(i + 1) * 16]
+    ty, status = e[4], e[0]
+    lba, length = struct.unpack_from("<II", e, 8)
+    if ty == 0 and lba == 0 and length == 0:
+        continue
+    print(f"{i + 1} {status:02x} {ty:02x} {lba} {length}")
+PY
+)
+esp_count=0
+fs_count=0
+esp_status=""
+esp_lba=0
+esp_len=0
+fs_lba=0
+fs_len=0
+while read -r idx status ptype plba plen; do
+    [ -z "${idx:-}" ] && continue
+    if [ "$ptype" = "ef" ]; then
+        esp_count=$((esp_count + 1))
+        esp_status=$status
+        esp_lba=$plba
+        esp_len=$plen
+    elif [ "$ptype" = "99" ]; then
+        fs_count=$((fs_count + 1))
+        fs_lba=$plba
+        fs_len=$plen
+    elif [ "$plba" -ne 0 ] || [ "$plen" -ne 0 ]; then
+        bad "unexpected partition $idx type 0x$ptype at LBA $plba"
+    fi
+    if [ "$plba" -ne 0 ] && [ "$plen" -gt 0 ]; then
+        if [ $((plba + plen)) -le "$total_sectors" ]; then
+            ok "partition $idx (0x$ptype) LBA $plba +$plen fits"
+        else
+            bad "partition $idx LBA $plba +$plen exceeds $total_sectors sectors"
+        fi
+    fi
+done <<< "$parts"
 
-if [ "$ptype" = "ef" ]; then
-    ok "partition 1 type 0xEF (EFI System)"
+if [ "$esp_count" -eq 1 ]; then
+    ok "one EFI System Partition at LBA $esp_lba"
 else
-    bad "partition 1 type is 0x$ptype, expected ef"
+    bad "found $esp_count ESP partitions, expected exactly one"
 fi
-if [ "$status" = "80" ]; then
-    ok "partition 1 marked bootable"
+if [ "$esp_status" = "80" ]; then
+    ok "ESP marked bootable"
 else
-    bad "partition 1 status is 0x$status, expected 80"
+    bad "ESP status is 0x$esp_status, expected 80"
 fi
-if [ "$lba" -eq 2048 ]; then
-    ok "partition starts at LBA 2048"
+if [ "$esp_lba" -gt 0 ] && [ "$esp_len" -gt 0 ] \
+   && [ $((esp_lba + esp_len)) -le "$total_sectors" ]; then
+    ok "ESP extent $esp_lba +$esp_len fits the image"
 else
-    bad "partition starts at LBA $lba, expected 2048"
+    bad "ESP extent is invalid"
 fi
-if [ "$plen" -gt 0 ] && [ $((lba + plen)) -le $((size / 512)) ]; then
-    ok "partition extent $lba+$plen sectors fits the image"
-else
-    bad "partition extent $lba+$plen sectors exceeds $((size / 512)) sectors"
+if [ "$fs_count" -gt 1 ]; then
+    bad "found $fs_count FerrumFS partitions, expected at most one"
+elif [ "$fs_count" -eq 1 ]; then
+    if [ "$esp_lba" -lt $((fs_lba + fs_len)) ] \
+       && [ $((esp_lba + esp_len)) -gt "$fs_lba" ]; then
+        bad "ESP overlaps FerrumFS at LBA $fs_lba"
+    else
+        ok "FerrumFS at LBA $fs_lba +$fs_len does not overlap the ESP"
+    fi
 fi
 
 # --- kernel header in stage2 ----------------------------------------------
@@ -97,8 +137,6 @@ ksec=$((16#$(printf '%s' "$ksec_hex" | sed 's/\(..\)\(..\)\(..\)\(..\)/\4\3\2\1/
 load_hex=$(od -An -tx1 -j$((hdr_off + 12)) -N4 "$img" | sed -n '1{s/ //g;p}')
 load=$((16#$(printf '%s' "$load_hex" | sed 's/\(..\)\(..\)\(..\)\(..\)/\4\3\2\1/')))
 
-# od prints big-endian byte order; the fields are little-endian, so the sed
-# above reverses them.  "KERN" happens to be palindromic per byte pair check:
 if [ "$magic" = "4b45524e" ]; then
     ok "stage2 header magic 'KERN'"
 else
@@ -109,10 +147,23 @@ if [ "$load" -eq 16777216 ]; then
 else
     bad "stage2 load address is 0x$(printf '%x' "$load"), expected 0x1000000"
 fi
-if [ "$klba" -ge 128 ] && [ $((klba + ksec)) -le $((lba)) ]; then
-    ok "kernel extent LBA $klba +$ksec sectors, before the ESP"
+kend=$((klba + ksec))
+if [ "$klba" -ge 128 ] && [ "$ksec" -gt 0 ] && [ "$kend" -le "$total_sectors" ]; then
+    ok "kernel extent LBA $klba +$ksec sectors fits"
 else
-    bad "kernel extent LBA $klba +$ksec sectors overlaps metadata or the ESP"
+    bad "kernel extent LBA $klba +$ksec is invalid"
+fi
+if [ "$esp_lba" -gt 0 ] \
+   && [ "$klba" -lt $((esp_lba + esp_len)) ] && [ "$kend" -gt "$esp_lba" ]; then
+    bad "kernel overlaps the ESP"
+else
+    ok "kernel does not overlap the ESP"
+fi
+if [ "$fs_count" -eq 1 ] \
+   && [ "$klba" -lt $((fs_lba + fs_len)) ] && [ "$kend" -gt "$fs_lba" ]; then
+    bad "kernel overlaps FerrumFS"
+else
+    ok "kernel does not overlap FerrumFS"
 fi
 
 if [ -n "$kernel" ] && [ -f "$kernel" ]; then
@@ -132,49 +183,50 @@ if [ -n "$kernel" ] && [ -f "$kernel" ]; then
 fi
 
 # --- ESP -------------------------------------------------------------------
-esp_off=$((lba * 512))
-# Text fields are read as hex and decoded, never captured raw (binary-safe).
-hex_to_text() { printf '%s' "$1" | xxd -r -p | tr -d '\0'; }
-oem=$(hex_to_text "$(dd if="$img" bs=1 skip=$((esp_off + 3)) count=8 status=none | od -An -tx1 | tr -d ' \n')")
-fstype=$(hex_to_text "$(dd if="$img" bs=1 skip=$((esp_off + 82)) count=8 status=none | od -An -tx1 | tr -d ' \n')")
-sig2=$(dd if="$img" bs=1 skip=$((esp_off + 510)) count=2 status=none | od -An -tx1 | tr -d ' \n')
-if [ "$fstype" = "FAT32   " ] && [ "$sig2" = "55aa" ]; then
-    ok "FAT32 boot sector at LBA $lba (OEM '$oem')"
-else
-    bad "no FAT32 boot sector at LBA $lba (type '$fstype', sig $sig2)"
-fi
+if [ "$esp_lba" -gt 0 ] && [ "$esp_len" -gt 0 ]; then
+    esp_off=$((esp_lba * 512))
+    hex_to_text() { printf '%s' "$1" | xxd -r -p | tr -d '\0'; }
+    oem=$(hex_to_text "$(dd if="$img" bs=1 skip=$((esp_off + 3)) count=8 status=none | od -An -tx1 | tr -d ' \n')")
+    fstype=$(hex_to_text "$(dd if="$img" bs=1 skip=$((esp_off + 82)) count=8 status=none | od -An -tx1 | tr -d ' \n')")
+    sig2=$(dd if="$img" bs=1 skip=$((esp_off + 510)) count=2 status=none | od -An -tx1 | tr -d ' \n')
+    if [ "$fstype" = "FAT32   " ] && [ "$sig2" = "55aa" ]; then
+        ok "FAT32 boot sector at LBA $esp_lba (OEM '$oem')"
+    else
+        bad "no FAT32 boot sector at LBA $esp_lba (type '$fstype', sig $sig2)"
+    fi
 
-if command -v mdir >/dev/null 2>&1; then
-    listing=$(mdir -i "$img@@$esp_off" ::/ 2>/dev/null || true)
-    if printf '%s' "$listing" | grep -qi 'EFI'; then
-        ok "ESP contains /EFI"
-    else
-        bad "ESP has no /EFI directory"
-    fi
-    boot=$(mdir -i "$img@@$esp_off" ::/EFI/BOOT 2>/dev/null || true)
-    if printf '%s' "$boot" | grep -qi 'BOOTX64 *EFI'; then
-        ok "ESP contains /EFI/BOOT/BOOTX64.EFI"
-    else
-        bad "ESP has no /EFI/BOOT/BOOTX64.EFI"
-    fi
-    if printf '%s' "$listing" | grep -qi 'kernel *bin'; then
-        ok "ESP contains /kernel.bin"
-    else
-        bad "ESP has no /kernel.bin"
-    fi
-    if [ -n "$esp" ] && [ -f "$esp" ]; then
-        e_kernel=$(mdir -i "$img@@$esp_off" ::/kernel.bin 2>/dev/null \
-                   | sed -n 's/^kernel *bin *\([0-9][0-9]*\).*/\1/p')
-        want=$(mdir -i "$esp" ::/kernel.bin 2>/dev/null \
-               | sed -n 's/^kernel *bin *\([0-9][0-9]*\).*/\1/p')
-        if [ -n "$e_kernel" ] && [ "$e_kernel" = "$want" ]; then
-            ok "ESP kernel.bin matches $esp ($e_kernel bytes)"
+    if command -v mdir >/dev/null 2>&1; then
+        listing=$(mdir -i "$img@@$esp_off" ::/ 2>/dev/null || true)
+        if printf '%s' "$listing" | grep -qi 'EFI'; then
+            ok "ESP contains /EFI"
         else
-            bad "ESP kernel.bin size $e_kernel != $want from $esp"
+            bad "ESP has no /EFI directory"
         fi
+        boot=$(mdir -i "$img@@$esp_off" ::/EFI/BOOT 2>/dev/null || true)
+        if printf '%s' "$boot" | grep -qi 'BOOTX64 *EFI'; then
+            ok "ESP contains /EFI/BOOT/BOOTX64.EFI"
+        else
+            bad "ESP has no /EFI/BOOT/BOOTX64.EFI"
+        fi
+        if printf '%s' "$listing" | grep -qi 'kernel *bin'; then
+            ok "ESP contains /kernel.bin"
+        else
+            bad "ESP has no /kernel.bin"
+        fi
+        if [ -n "$esp" ] && [ -f "$esp" ]; then
+            e_kernel=$(mdir -i "$img@@$esp_off" ::/kernel.bin 2>/dev/null \
+                       | sed -n 's/^kernel *bin *\([0-9][0-9]*\).*/\1/p')
+            want=$(mdir -i "$esp" ::/kernel.bin 2>/dev/null \
+                   | sed -n 's/^kernel *bin *\([0-9][0-9]*\).*/\1/p')
+            if [ -n "$e_kernel" ] && [ "$e_kernel" = "$want" ]; then
+                ok "ESP kernel.bin matches $esp ($e_kernel bytes)"
+            else
+                bad "ESP kernel.bin size $e_kernel != $want from $esp"
+            fi
+        fi
+    else
+        echo "  skip  mtools not installed, not checking ESP directory entries"
     fi
-else
-    echo "  skip  mtools not installed, not checking ESP directory entries"
 fi
 
 echo "verify: $pass passed, $fail failed"

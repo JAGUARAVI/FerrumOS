@@ -398,6 +398,7 @@ test-gui-uefi: $(UEFI_IMG)
 # and ESP contents.  One line per check, non-zero exit on any failure.
 verify: $(BIOS_IMG) $(UEFI_IMG)
 	@set -eu; ./tools/verify_image.sh $(BIOS_IMG) $(KERNEL_BIN) $(ESP_IMG)
+	@set -eu; ./tools/verify_image.sh $(UEFI_IMG) $(KERNEL_BIN) $(ESP_IMG)
 
 # ---- GUI helpers ---------------------------------------------------------
 # `make gui` boots /bin/desktop and saves a validated framebuffer screenshot.
