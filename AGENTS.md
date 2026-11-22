@@ -69,8 +69,9 @@ The user's explicit steering for this repository:
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
   `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
-  `make test-audio`, `make test-pkg`, `make test-net-e1000e`,
-  `make test-browser-img`.
+  `make test-audio`, `make test-pkg`, `make test-largefile`,
+  `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
+  `make test-net-e1000e`, `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
@@ -265,15 +266,19 @@ The user's explicit steering for this repository:
 
 ## Filesystem maturity
 
-- FerrumFS1 is the current on-disk format; the VFS mount table + FAT32 and
-  block-device layer are an active workstream. The block layer scans MBR and
+- FFS2 is the default `/disk` format in the hybrid images (384 MiB, label
+  `FERRUM`, MBR type 0x99); FerrumFS1 remains the `build/ferrumfs.img` fixture
+  and explicit-test format.  The VFS mount table + FAT32 and block-device
+  layer are an active workstream. The block layer scans MBR and
   GPT (protective MBR, primary/backup header and entry CRC, type-GUID mapping);
   backup-header recovery works.  Logical sectors may be 512 or 4096 bytes:
   GPT/MBR LBAs are in device logical sectors, FAT32 requires a matching 4K BPB,
   FFS2 maps one 4K block per 4Kn LBA, and FerrumFS1 is refused on 4Kn (it is
   512-byte-only).  USB BOT remains 512-byte-only; hotplug is still limited to
-  USB.  FAT32 is the ESP/interchange format; `/disk` remains FerrumFS1 until
-  the mount layer lands.  See `docs/4KN.md` and `make test-4kn`.
+  USB.  FAT32 is the ESP/interchange format.  `/disk` is FFS2 by default;
+  files >256 MiB work on FFS2 (`make test-largefile`, A72) while FerrumFS1
+  keeps its 256 MiB format cap.  See `docs/4KN.md`, `docs/FFS2_DEFAULT.md`
+  and `make test-4kn`.
   FerrumFS1 inode bytes `0x4c`/`0x50` hold uid/gid (old images are zero =
   root), so chmod/chown persist without a format version change; hostfs
   preserves host file modes on `--put`.
@@ -294,12 +299,13 @@ The user's explicit steering for this repository:
 
 ## Filesystem and network quirks
 
-- The default FerrumFS image is **384 MiB / 98304 blocks / 4096 inodes**
-  (`FS_MB=384` in a 512 MiB `DISK_MB` image). A file may use direct +
-  indirect + double-indirect blocks up to **256 MiB**; the new
-  `double_indirect` word is at inode offset `0x48` so old images (which have
-  zero there and an `mtime` at `0x3c`) remain mountable. No permissions,
-  symlinks, hard links, journal or crash consistency.
+- The default `/disk` is a **384 MiB FFS2** partition (98,304 × 4 KiB
+  blocks) in the 512 MiB hybrid image. `build/ferrumfs.img` remains a
+  **384 MiB / 98304 blocks / 4096 inodes** FerrumFS1 fixture; a FerrumFS1
+  file may use direct + indirect + double-indirect blocks up to **256 MiB**
+  (the `double_indirect` word is at inode offset `0x48` so old images remain
+  mountable).  FFS2 supports >256 MiB files and COW snapshots; neither format
+  has a journal.
 - `/disk` is the FerrumFS mount; the initrd is read-only and `/tmp` is
   heap-backed; the VFS itself is capped at **1024 nodes**. `make hostfs` then
   `hostfs --image IMG --put HOST GUEST` or `--get GUEST HOST` edits/inspects
