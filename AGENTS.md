@@ -172,12 +172,12 @@ The user's explicit steering for this repository:
   still partial (file-based DOM bridge); do not call it Firefox parity.
   Engine comparison: `docs/BROWSER_ENGINES.md`; porting notes:
   `third_party/boa/PORTING.md`.
-- The kernel shell now tokenizes quotes; static **dash** and BusyBox `sh`
-  scripts with variables/`if`/`for`/functions run through the Linux ABI on the
-  dynamic 1024/65536-descriptor table (`docs/FDTABLE.md`). `pipe2`, `dup2`,
-  `fcntl` and AF_UNIX/SCM_RIGHTS/PTY exist; pipelines and external commands
-  still fail at the missing fork-like process copy and `execve`. Shell
-  research: `docs/SHELLS.md`.
+- The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
+  now run pipelines, redirection and external commands through the Linux ABI:
+  A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/
+  timerfd and `sendfile` on the dynamic fd table. Interactive job control and
+  PTY signal delivery (`VINTR`/`VSTOP`, SIGWINCH) remain missing. Shell
+  research: `docs/SHELLS.md`; process ABI: `docs/PROCESS_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows
