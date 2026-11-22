@@ -146,6 +146,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "high_mmap.c"), "-o", high],
             check=True,
         )
+        mmprobe = os.path.join(work, "mmprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "mm_probe.c"), "-o", mmprobe],
+            check=True,
+        )
         timeprobe = os.path.join(work, "timeprobe")
         subprocess.run(
             ["gcc", "-O2", "-no-pie",
@@ -239,6 +245,7 @@ def main() -> int:
             (dyn, "/bin/hello-dyn"),
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
+            (mmprobe, "/bin/mmprobe"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
             (statxprobe, "/bin/statxprobe"),
@@ -332,6 +339,22 @@ def main() -> int:
                 failures.append("high file-backed mmap above 4 GiB")
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out5):
                 failures.append("high mmap probe did not exit 0")
+
+            q.send("linux /disk/bin/mmprobe")
+            out_mm = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_mm)
+            for marker in (
+                b"MINCORE-OK", b"MLOCK-OK", b"MADV-OK", b"MREMAP-GROW-OK",
+                b"MREMAP-SHRINK-OK", b"MREMAP-MOVE-OK", b"FILE-MREMAP-OK",
+                b"MM-PROBE-OK",
+            ):
+                if marker not in out_mm:
+                    failures.append(
+                        "mm probe: missing " + marker.decode())
+            if b"MM-FAIL" in out_mm:
+                failures.append("mm probe: MM-FAIL reported")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_mm):
+                failures.append("mm probe did not exit 0")
 
             q.send("linux-dyn /disk/bin/timeprobe")
             out_time = q.read_until(rb"ferrum:/# ", 90)

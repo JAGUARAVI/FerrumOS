@@ -2572,6 +2572,367 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Linux memory management: munmap, mremap, mincore, mlock, madvise
+//
+// Pages are eagerly backed.  Anonymous mappings have no VMA entry (the VMA
+// table tracks file-backed private mappings so a fault can re-read the file),
+// so munmap frees anonymous pages directly and madvise(MADV_DONTNEED) zeroes
+// anonymous pages in place while dropping file-backed private pages so the
+// next fault re-reads them.  mremap copies/moves present pages and rejects
+// shared mappings rather than silently breaking a shared object.
+// ---------------------------------------------------------------------------
+
+const MREMAP_MAYMOVE: u64 = 1;
+const MREMAP_FIXED: u64 = 2;
+const MREMAP_DONTUNMAP: u64 = 4;
+
+/// Page-round a (addr, len) pair.  Linux requires a page-aligned address and
+/// a non-zero length; the end is rounded up.
+fn mm_page_range(addr: u64, len: u64) -> Option<(u64, u64)> {
+    if addr & 0xfff != 0 || len == 0 { return None; }
+    let end = addr.checked_add(len)?.checked_add(0xfff)? & !0xfff;
+    if end <= addr { return None; }
+    Some((addr, end))
+}
+
+/// User mappings live in the low image window, the high mmap arena, or the
+/// fixed initial-stack window.  Rejecting everything else keeps a stray
+/// munmap/mprotect-style call away from supervisor MMIO mappings.
+fn mm_user_window(start: u64, end: u64) -> bool {
+    let low = start >= LOW_START && end <= LOW_END;
+    let high = start >= HIGH_START && end <= HIGH_END;
+    let stack = start >= STACK_MAP_BASE && end <= STACK_MAP_BASE + STACK_SIZE;
+    low || high || stack
+}
+
+unsafe fn mm_unmap_pages(pml4: u64, start: u64, end: u64) {
+    let mut va = start;
+    while va < end {
+        if let Some(pte) = vmm::walk(pml4, va) {
+            let shared = pte & vmm::SHARED != 0;
+            if let Some(pa) = vmm::unmap_page(pml4, va) {
+                if !shared { pmm::free_page(pa); }
+            }
+        }
+        va += 4096;
+    }
+}
+
+unsafe fn mm_range_free(pml4: u64, start: u64, end: u64) -> bool {
+    let mut va = start;
+    while va < end {
+        if vmm::walk(pml4, va).is_some() || vma_find(pml4, va).is_some() {
+            return false;
+        }
+        va += 4096;
+    }
+    true
+}
+
+/// Allocate and map zero-filled pages for `[start, end)`.  The caller has
+/// already proved the range has no present PTE or VMA.
+unsafe fn mm_map_zero(
+    pml4: u64, start: u64, end: u64, writable: bool, exec: bool,
+) -> Result<(), i32> {
+    let mut pages: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    let mut va = start;
+    while va < end {
+        let Some(pa) = pmm::alloc_zeroed_page() else {
+            for (_, p) in pages.iter() { pmm::free_page(*p); }
+            return Err(ENOMEM);
+        };
+        pages.push((va, pa));
+        va += 4096;
+    }
+    for (i, (va, pa)) in pages.iter().enumerate() {
+        if !map_user_page(pml4, *va, *pa, writable, exec) {
+            if i > 0 { mm_unmap_pages(pml4, start, *va); }
+            for (_, p) in pages.iter().skip(i) { pmm::free_page(*p); }
+            return Err(ENOMEM);
+        }
+    }
+    Ok(())
+}
+
+fn sys_munmap(r: &LinuxRegs) -> i64 {
+    let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    if !mm_user_window(start, end) { return EINVAL as i64; }
+    unsafe {
+        let t = group_task();
+        let pml4 = (*t).pml4;
+        mm_unmap_pages(pml4, start, end);
+        vma_remove_range(pml4, start, end);
+    }
+    0
+}
+
+fn sys_mremap(r: &LinuxRegs) -> i64 {
+    let flags = r.r10;
+    if flags & MREMAP_DONTUNMAP != 0 { return EINVAL as i64; }
+    if flags & !(MREMAP_MAYMOVE | MREMAP_FIXED) != 0 { return EINVAL as i64; }
+    if flags & MREMAP_FIXED != 0 && flags & MREMAP_MAYMOVE == 0 {
+        return EINVAL as i64;
+    }
+    let Some((src_start, src_end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    let Some(new_len) = r.rdx.checked_add(0xfff).map(|n| n & !0xfff) else {
+        return EINVAL as i64;
+    };
+    if new_len == 0 { return EINVAL as i64; }
+    let old_len = src_end - src_start;
+    if !mm_user_window(src_start, src_end) { return EINVAL as i64; }
+    let fixed = flags & MREMAP_FIXED != 0;
+    unsafe {
+        let t = group_task();
+        let pml4 = (*t).pml4;
+        // A shared page is owned by an object; copying it or moving the VMA
+        // would silently break the other mapping.  Reject it instead.
+        let mut va = src_start;
+        while va < src_end {
+            if let Some(pte) = vmm::walk(pml4, va) {
+                if pte & vmm::SHARED != 0 { return EINVAL as i64; }
+            }
+            va += 4096;
+        }
+        // A plain shrink/stay-in-place request keeps the address.  With
+        // MREMAP_FIXED the caller explicitly asked for a move, so fall through
+        // even when the size is unchanged or smaller.
+        if !fixed && new_len <= old_len {
+            let keep_end = src_start + new_len;
+            mm_unmap_pages(pml4, keep_end, src_end);
+            vma_remove_range(pml4, keep_end, src_end);
+            return src_start as i64;
+        }
+        let Some(grow_end) = src_start.checked_add(new_len) else {
+            return ENOMEM as i64;
+        };
+        let vma_src = vma_find(pml4, src_start);
+        // A file-backed range that spans multiple VMAs (mprotect splits) has
+        // no single file_off for absent pages.  Reject the grow/move case
+        // instead of copying the wrong file offset; anonymous growth has no
+        // VMA and is unaffected.
+        if let Some(v) = vma_src {
+            if v.start != src_start || v.end != src_end {
+                return EINVAL as i64;
+            }
+        }
+        if !fixed && mm_user_window(src_start, grow_end)
+            && mm_range_free(pml4, src_end, grow_end)
+        {
+            if let Some(v) = vma_src {
+                if v.start == src_start && v.end == src_end {
+                    for i in 0..VMA_MAX {
+                        if VMAS[i].used && VMAS[i].pml4 == pml4
+                            && VMAS[i].start == src_start
+                        {
+                            VMAS[i].end = grow_end;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let pte = vmm::walk(pml4, src_start);
+                let writable = pte.map(|p| p & vmm::WRITE != 0).unwrap_or(true);
+                let exec = pte.map(|p| p & vmm::NX == 0).unwrap_or(false);
+                if let Err(e) = mm_map_zero(pml4, src_end, grow_end, writable, exec) {
+                    return e as i64;
+                }
+            }
+            return src_start as i64;
+        }
+        // Move the mapping.  Non-fixed destinations come from the same
+        // downward arena as mmap, so they cannot collide with a live mapping.
+        let dst = if fixed {
+            let d = r.r8 & !0xfff;
+            if d != r.r8 { return EINVAL as i64; }
+            let Some(de) = d.checked_add(new_len) else { return ENOMEM as i64; };
+            if !mm_user_window(d, de) { return EINVAL as i64; }
+            // Overlapping source/destination is not supported.
+            if d < src_end && de > src_start { return EINVAL as i64; }
+            mm_unmap_pages(pml4, d, de);
+            vma_remove_range(pml4, d, de);
+            d
+        } else {
+            let next = (*t).mmap_next;
+            let Some(d) = next.checked_sub(new_len) else { return ENOMEM as i64; };
+            let d = d & !0xfff;
+            if d < HIGH_START { return ENOMEM as i64; }
+            (*t).mmap_next = d;
+            d
+        };
+        let anon = vma_src.is_none();
+        let mut news: alloc::vec::Vec<(u64, u64, bool, bool)> = alloc::vec::Vec::new();
+        let mut ok = true;
+        let mut va = src_start;
+        let copy_end = src_start + old_len.min(new_len);
+        while va < copy_end {
+            let off = va - src_start;
+            if let Some(pte) = vmm::walk(pml4, va) {
+                let pa = pte & 0x000F_FFFF_FFFF_F000;
+                let Some(npa) = pmm::alloc_page() else { ok = false; break; };
+                core::ptr::copy_nonoverlapping(
+                    vmm::phys_to_virt(pa) as *const u8,
+                    vmm::phys_to_virt(npa) as *mut u8,
+                    4096,
+                );
+                news.push((dst + off, npa, pte & vmm::WRITE != 0, pte & vmm::NX == 0));
+            } else if anon {
+                let Some(npa) = pmm::alloc_zeroed_page() else { ok = false; break; };
+                news.push((dst + off, npa, true, false));
+            }
+            va += 4096;
+        }
+        if !ok {
+            for (_, pa, _, _) in news.iter() { pmm::free_page(*pa); }
+            return ENOMEM as i64;
+        }
+        // Map the copies before dropping the source: a failed map leaves the
+        // original mapping intact.
+        for (dva, pa, w, x) in news.iter() {
+            if !map_user_page(pml4, *dva, *pa, *w, *x) {
+                // Unmap each page that did get mapped, free every copy.  The
+                // VAs can have gaps for lazy file-backed ranges.
+                for (dva2, pa2, _, _) in news.iter() {
+                    let _ = vmm::unmap_page(pml4, *dva2);
+                    pmm::free_page(*pa2);
+                }
+                return ENOMEM as i64;
+            }
+        }
+        if anon && new_len > old_len {
+            let (w, x) = news.first().map(|n| (n.2, n.3)).unwrap_or((true, false));
+            if let Err(e) = mm_map_zero(pml4, dst + old_len, dst + new_len, w, x) {
+                mm_unmap_pages(pml4, dst, dst + new_len);
+                return e as i64;
+            }
+        }
+        mm_unmap_pages(pml4, src_start, src_end);
+        vma_remove_range(pml4, src_start, src_end);
+        if let Some(v) = vma_src {
+            vma_add(Vma {
+                used: true, writable: v.writable, exec: v.exec, pml4,
+                start: dst, end: dst + new_len,
+                file_off: v.file_off + (src_start - v.start),
+                size: v.size, node: v.node,
+            });
+        }
+        dst as i64
+    }
+}
+
+fn sys_mincore(r: &LinuxRegs) -> i64 {
+    let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    if !mm_user_window(start, end) { return ENOMEM as i64; }
+    let vec = r.rdx;
+    unsafe {
+        let t = group_task();
+        let pml4 = (*t).pml4;
+        let mut va = start;
+        let mut out = vec;
+        while va < end {
+            let present = if vmm::walk(pml4, va).is_some() { 1u8 } else { 0u8 };
+            if write_user(pml4, out, &[present]).is_err() { return EFAULT as i64; }
+            out += 1;
+            va += 4096;
+        }
+    }
+    0
+}
+
+fn sys_mlock(r: &LinuxRegs) -> i64 {
+    let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    if !mm_user_window(start, end) { return ENOMEM as i64; }
+    // Locking is advisory in this kernel: there is no page reclaim, so the
+    // pages are already resident.  Still require the range to be mapped.
+    unsafe {
+        let t = group_task();
+        let pml4 = (*t).pml4;
+        let mut va = start;
+        while va < end {
+            if vmm::walk(pml4, va).is_none() && vma_find(pml4, va).is_none() {
+                return ENOMEM as i64;
+            }
+            va += 4096;
+        }
+    }
+    0
+}
+
+fn sys_mlock2(r: &LinuxRegs) -> i64 {
+    const MLOCK_ONFAULT: u64 = 1;
+    if r.rdx & !MLOCK_ONFAULT != 0 { return EINVAL as i64; }
+    sys_mlock(r)
+}
+
+fn sys_munlock(r: &LinuxRegs) -> i64 {
+    let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    if !mm_user_window(start, end) { return ENOMEM as i64; }
+    0
+}
+
+fn sys_mlockall(r: &LinuxRegs) -> i64 {
+    // MCL_CURRENT|MCL_FUTURE|MCL_ONFAULT
+    if r.rdi & !0x7 != 0 { return EINVAL as i64; }
+    0
+}
+
+fn sys_madvise(r: &LinuxRegs) -> i64 {
+    let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
+        return EINVAL as i64;
+    };
+    if !mm_user_window(start, end) { return EINVAL as i64; }
+    let advice = r.rdx;
+    match advice {
+        // Known and harmless: NORMAL/RANDOM/SEQUENTIAL/WILLNEED, DONTFORK,
+        // DOFORK, MERGEABLE/UNMERGEABLE, HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP,
+        // WIPEONFORK/KEEPONFORK, COLD/PAGEOUT, POPULATE_READ/WRITE.
+        0 | 1 | 2 | 3 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
+        | 20 | 21 | 22 | 23 => 0,
+        4 | 8 => {
+            unsafe {
+                let t = group_task();
+                let pml4 = (*t).pml4;
+                let mut va = start;
+                while va < end {
+                    if let Some(pte) = vmm::walk(pml4, va) {
+                        if pte & vmm::SHARED == 0 {
+                            if vma_find(pml4, va).is_some() {
+                                // File-backed private page: drop it; the next
+                                // fault re-reads the file.
+                                if let Some(pa) = vmm::unmap_page(pml4, va) {
+                                    pmm::free_page(pa);
+                                }
+                            } else if let Some(pa) = vmm::translate(pml4, va) {
+                                // Anonymous page: zero it in place.  There is
+                                // no anonymous VMA, so unmapping would turn
+                                // the next access into a fatal fault.
+                                core::ptr::write_bytes(
+                                    vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
+                            }
+                        }
+                    }
+                    va += 4096;
+                }
+            }
+            0
+        }
+        // MADV_REMOVE would need to punch a hole in the backing file and make
+        // future accesses fault; that is not implemented honestly yet.
+        9 => EINVAL as i64,
+        _ => EINVAL as i64,
+    }
+}
+
 /// Copy a NUL-terminated user string into `out` and return its length.
 ///
 /// Copies are chunked at 64 bytes and at page boundaries: a valid string never
@@ -10150,7 +10511,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         5 => sys_fstat(regs),
         7 => sys_poll(regs),
         8 => sys_lseek(regs),
-        11 => 0,
+        11 => sys_munmap(regs),
         13 => sys_rt_sigaction(regs),
         14 => sys_rt_sigprocmask(regs),
         15 => sys_rt_sigreturn(regs),
@@ -10171,6 +10532,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             ret
         }
         26 => sys_msync(regs),
+        25 => sys_mremap(regs),
+        27 => sys_mincore(regs),
         32 => sys_dup(regs),
         33 => sys_dup2(regs),
         41 => sys_socket(regs),
@@ -10224,7 +10587,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             sched::yield_now();
             0
         }
-        28 => 0,
+        28 => sys_madvise(regs),
+        149 => sys_mlock(regs),
+        150 => sys_munlock(regs),
+        151 => sys_mlockall(regs),
+        152 => 0,
+        325 => sys_mlock2(regs),
         56 => sys_clone(regs),
         57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0) },
         58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0) },
