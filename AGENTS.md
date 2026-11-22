@@ -68,7 +68,8 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-net-e1000e`, `make test-browser-img`.
+  `make test-nativeabi`, `make test-shelljobs`, `make test-net-e1000e`,
+  `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine

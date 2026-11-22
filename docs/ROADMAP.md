@@ -245,9 +245,10 @@ are recorded in AGENT_LEDGER.md.
   dash oracle.  In-place `SYS_EXEC`/`exec` (A49) and the native→Linux child
   fallback (A52) are merged; dynamic dash runs from the native shell with
   status propagation.  The native PTY/termios/session/signal ABI (58–67,
-  A55) is merged; the shell still needs its job table, `fg`/`bg`/`jobs`,
-  Ctrl-Z policy, line editing/arrow-key history, arrays/`[[`/process
-  substitution/traps.
+  A55) and native interactive job control (`jobs`/`fg`/`bg`/`kill %n`,
+  Ctrl-Z/SIGTSTP, `wait_status`, A65) are merged; the shell still needs
+  line editing/arrow-key history, persistent history, arrays/`[[`/process
+  substitution and traps.
 - Linux shell path: dash scripts, interactive dash PTY job control
   (`test-dash-job`), real GNU bash 5.2.21 with real `.so` loadable builtins
   (`62b8c039`, A47) and real zsh 5.9 modules (`823ff5f8`, A50) are merged.
