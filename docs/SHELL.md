@@ -105,12 +105,11 @@ These are **not** faked and are not claimed as compatibility:
 * **Interactive line editing**: no readline/emacs/vi mode or arrow-key
   history, no tab completion, multiline `PS2` editing or persistent
   `HISTFILE`.  `PS1` expansion and in-memory history are implemented.
-* **Job control**: no job table with process groups, `fg`, `bg`, `jobs`,
-  `suspend`, `disown`, `Ctrl-Z`, `SIGTSTP`/`SIGCONT` delivery or terminal
-  foreground group control.  FerrumOS has no controlling terminal/PTY job
-  control: `/dev/tty` is `ENXIO`, there is no `tcsetpgrp`/`tcgetpgrp`, no
-  foreground process-group field and no `SIGTSTP` delivery to a stopped
-  process group.  `sh -i` is therefore a plain line reader.
+* **Shell job control**: the kernel now exposes native PTY/termios/ioctl,
+  session/pgrp calls, SIGINT/SIGTSTP/SIGCONT/SIGCHLD actions and
+  `wait_status` (A55), but the shell still has no job table, `fg`/`bg`/`jobs`
+  or `kill %n`, no Ctrl-Z policy and no prompt/terminal foreground-group
+  integration.  `sh -i` remains a plain line reader.
 * **Native in-place `exec`**: implemented through `SYS_EXEC` (56) for
   external native ELF files, with argv/envp and non-`FD_CLOEXEC` descriptor
   survival.  Builtin and function names cannot replace the shell (status 126),

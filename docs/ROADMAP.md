@@ -200,9 +200,10 @@ yet; the native desktop is not a Wayland compositor.
   `SYS_SPAWN_EX`/`SYS_DUP2`; `make test-shell` compares builtins against a
   dash oracle.  In-place `SYS_EXEC`/`exec` (A49) and the native→Linux child
   fallback (A52) are merged; dynamic dash runs from the native shell with
-  status propagation.  Still missing: native controlling-terminal/job-control/
-  signal ABI integration (native PTY agent active), line editing/history,
-  arrays/`[[`/process substitution/traps.
+  status propagation.  The native PTY/termios/session/signal ABI (58–67,
+  A55) is merged; the shell still needs its job table, `fg`/`bg`/`jobs`,
+  Ctrl-Z policy, line editing/arrow-key history, arrays/`[[`/process
+  substitution/traps.
 - Linux shell path: dash scripts, interactive dash PTY job control
   (`test-dash-job`), real GNU bash 5.2.21 with real `.so` loadable builtins
   (`62b8c039`, A47) and real zsh 5.9 modules (`823ff5f8`, A50) are merged.
