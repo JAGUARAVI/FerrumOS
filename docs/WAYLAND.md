@@ -177,11 +177,26 @@ Evidence is written to `build/wayland-client1.{ppm,png}`,
 `build/wayland-client2.{ppm,png}`, `build/wayland-client3.{ppm,png}`,
 `build/wayland-headless.ppm` and `build/wayland-test.log`.
 
+## G7 M1: real libwayland-client
+
+`make test-libwayland` builds `tests/wayland/libwayland_shm_client.c` against
+vendored libwayland 1.22 and generated xdg-shell client bindings, links the
+host `libwayland-client.so.0`, injects it plus libffi/libc/loader into a
+FerrumFS test image, and runs it against the G6 compositor.  A standard
+`wl_compositor`/`wl_shm`/`xdg_wm_base` client creates a memfd shm pool and a
+640x480 xdg toplevel; the compositor maps it at 16,16 and the test verifies
+the quadrants and centre through QMP pixels.  Evidence:
+`build/libwayland-client.{ppm,png}` and `build/libwayland-test.log`.
+
+This validates the G6 wire server with the real client library.  It is not
+Weston/Sway/GTK/Hyprland or arbitrary toolkit compatibility.
+
 ## Deliberate gaps (not implemented, not claimed)
 
-* No libwayland client/toolkit compatibility claim. Only the hand-written
-  wire client in `tests/wayland/wl_shm_client.c` is tested; a real
-  Wayland toolkits' generated stubs and protocol extensions are out of scope.
+* The hand-written wire client and a real `libwayland-client` `wl_shm`/
+  xdg-shell client are tested.  No libwayland **server** or toolkit
+  (Weston/Sway/GTK/Hyprland) compatibility claim; arbitrary generated
+  protocol stubs and toolkit clients are not tested.
 * No GBM, EGL, GLES, Vulkan, virgl, GPU acceleration or zero-copy.
 * No dmabuf, PRIME, explicit sync, fences, deadlines or page-flip events.
 * No subsurfaces, popups, layer-shell, xdg-decoration, fractional scale,

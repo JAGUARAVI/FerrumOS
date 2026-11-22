@@ -22,9 +22,10 @@ The user's explicit steering for this repository:
   D-Bus and a PTY. State the gap; do not call the native desktop Wayland.
   `user/wayland/` is a bounded **minimal `wl_shm` compositor core** over the
   Linux ABI (native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev ABI is absent), tested
-  by `make test-wayland`; it is not libwayland/Weston/Sway/Hyprland parity and
-  has no GBM/EGL, dmabuf, subsurfaces, data-device or real toolkit clients.
-  See `docs/WAYLAND.md`.
+  by `make test-wayland`; `make test-libwayland` additionally proves a real
+  `libwayland-client` `wl_shm`/xdg-shell client against it.  It is still not
+  Weston/Sway/GTK/Hyprland parity and has no GBM/EGL, dmabuf, subsurfaces,
+  data-device or toolkit clients.  See `docs/WAYLAND.md`.
 - Filesystems must be mature: mount multiple filesystems, add real on-disk
   formats, and design FerrumFS2 (checksummed COW metadata, extents, snapshots,
   permissions, crash consistency) without overclaiming. POSIX claims require
@@ -64,7 +65,8 @@ The user's explicit steering for this repository:
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
   `make test-irq`, `make test-nativejs`,
-  `make test-dom`, `make test-drm`, `make test-wayland`.
+  `make test-dom`, `make test-drm`, `make test-wayland`,
+  `make test-libwayland`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
