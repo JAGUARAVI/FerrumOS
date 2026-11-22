@@ -140,6 +140,14 @@ KDE require:
 Order: PTY/IPC → evdev/DRM → minimal `wl_shm` compositor → Weston/Sway
 headless → DRM backend → Hyprland → GTK/Firefox.
 
+Status (2026-11-22): G0–G3 (threads/futex, high mmap, AF_UNIX+memfd,
+epoll/eventfd/timerfd) are verified.  G4 evdev is implemented and tested in
+the `evdev` branch (merge gates running).  G5 DRM/KMS M1 (virtio-gpu
+`/dev/dri/card0`, dumb buffers, page flip) is in progress.  G6–G10 (wl_shm
+compositor, Weston/Sway, GTK, Hyprland, windowed Firefox) are not started.
+There is no Wayland, GBM, EGL, libinput, D-Bus/logind or Hyprland support on
+main yet; the native desktop is not a Wayland compositor.
+
 ## P4 — SMP and memory
 
 - **SMP (A18):** MADT LAPIC/IOAPIC, INIT-SIPI-SIPI trampoline, per-CPU
