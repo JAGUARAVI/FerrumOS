@@ -96,9 +96,9 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
    minimum correct subset; reflink/rename/link/symlink stay host-only.
 3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
    snapshot mount, resumable delete; refcount tree tests.
-4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28): mode/uid/gid,
-   nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding, project
-   IDs, quota tree and EDQUOT.
+4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28 host codecs): mode/
+   uid/gid, nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding,
+   project IDs, quota tree and EDQUOT; kernel/VFS enforcement remains.
 5. **Real-device integration**: MBR and GPT partition scan (protective MBR,
    primary GPT header/entry CRC, type-GUID mapping, 32-volume cap), mounting
    FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery is
