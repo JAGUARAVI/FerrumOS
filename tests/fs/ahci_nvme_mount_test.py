@@ -157,7 +157,7 @@ def main() -> int:
         try:
             boot = strip(q.read_until(PROMPT, 240))
             for marker in (
-                "FerrumFS mounted at /disk",
+                "FerrumFS2 mounted at /disk",
                 "FAT32 mounted read-only at /esp",
                 "ahci: port 0",
                 "ahci: port 1",

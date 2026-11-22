@@ -36,8 +36,10 @@ pub struct Node {
     pub open_refs: u16,
     pub name: [u8; NAME_MAX],
     pub data: *mut u8,
-    pub size: u32,
-    pub cap: u32,
+    /// File size in bytes (u64: FFS2 supports files beyond 4 GiB).
+    pub size: u64,
+    /// Allocated memfs capacity in bytes; 0 for mounted/initrd nodes.
+    pub cap: u64,
     /// Permission bits (07777), owner uid and gid.  Type comes from
     /// `is_dir`/`is_symlink`.
     pub mode: u16,
@@ -203,8 +205,8 @@ pub unsafe fn init() -> Result<(), &'static str> {
             let idx = create_file_p(name)?;
             let n = &mut nodes_at![idx as usize];
             n.data = initrd.as_ptr().add(data_off) as *mut u8;
-            n.size = size as u32;
-            n.cap = size as u32;
+            n.size = size as u64;
+            n.cap = size as u64;
             n.writable = false;
             n.uid = 0;
             n.gid = 0;
@@ -743,7 +745,7 @@ unsafe fn create_fs_node(
     file_id: u64,
     name: &[u8],
     is_dir: bool,
-    size: u32,
+    size: u64,
     writable: bool,
     mode: u16,
     uid: u32,
@@ -1556,7 +1558,7 @@ pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error>
             gid,
         )?;
         let ro = mount::is_read_only(m);
-        create_fs_node(parent, m, id, &name, false, tb.len() as u32, !ro, 0o120777, uid, gid)
+        create_fs_node(parent, m, id, &name, false, tb.len() as u64, !ro, 0o120777, uid, gid)
             .ok_or(Error::NoSpace)?
     } else {
         let idx = create_node_meta(parent, &name, false, mode, uid, gid)
@@ -1565,7 +1567,7 @@ pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error>
         n.is_symlink = true;
         n.writable = true;
         n.mode = mode;
-        n.size = tb.len() as u32;
+        n.size = tb.len() as u64;
         if !tb.is_empty() {
             let buf = heap::kmalloc(tb.len());
             if buf.is_null() {
@@ -1574,7 +1576,7 @@ pub unsafe fn symlink_result(target: &str, linkpath: &str) -> Result<u16, Error>
             }
             ptr::copy_nonoverlapping(tb.as_ptr(), buf, tb.len());
             nodes_at![idx as usize].data = buf;
-            nodes_at![idx as usize].cap = tb.len() as u32;
+            nodes_at![idx as usize].cap = tb.len() as u64;
         }
         idx
     };
@@ -1625,7 +1627,7 @@ pub unsafe fn hard_link_result(
             st.id,
             &name,
             false,
-            st.size.min(u32::MAX as u64) as u32,
+            st.size,
             !ro,
             st.mode,
             st.uid,
@@ -1736,7 +1738,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
         if n.mount_id != 0 {
             let m = n.mount_id;
             mount::write_file(m, n.file_id, data)?;
-            nodes_at![idx as usize].size = data.len().min(u32::MAX as usize) as u32;
+            nodes_at![idx as usize].size = data.len() as u64;
             notify_modify(idx);
             return Ok(());
         }
@@ -1758,13 +1760,13 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
             heap::kfree(nodes_at![idx as usize].data);
         }
         nodes_at![idx as usize].data = new_buf;
-        nodes_at![idx as usize].cap = new_cap as u32;
+        nodes_at![idx as usize].cap = new_cap as u64;
         nodes_at![idx as usize].writable = true;
     }
     if !data.is_empty() {
         ptr::copy_nonoverlapping(data.as_ptr(), nodes_at![idx as usize].data, data.len());
     }
-    nodes_at![idx as usize].size = data.len() as u32;
+    nodes_at![idx as usize].size = data.len() as u64;
     stamp_memfs_write(idx);
     notify_modify(idx);
     Ok(())
@@ -1809,7 +1811,7 @@ pub unsafe fn write_node_at_result(
         buf.resize(new_size, 0);
         let mut got = 0usize;
         while got < old_size {
-            match read_at_result(idx, got as u32, &mut buf[got..old_size]) {
+            match read_at_result(idx, got as u64, &mut buf[got..old_size]) {
                 Ok(0) => break,
                 Ok(k) => got += k,
                 Err(e) => return Err(e),
@@ -1827,10 +1829,10 @@ pub unsafe fn write_node_at_result(
     if mount_id == 0 {
         // Memfs/initrd: grow the heap buffer, preserve the prefix and
         // zero-fill a hole between the old end and the write offset.
-        let need = end.min(u32::MAX as u64) as usize;
-        if need > 64 * 1024 * 1024 {
+        if end > 64 * 1024 * 1024 {
             return Err(Error::TooLarge);
         }
+        let need = end as usize;
         let mut buf = data_ptr;
         let mut cap = old_cap;
         if need > cap || !writable {
@@ -1860,17 +1862,16 @@ pub unsafe fn write_node_at_result(
         }
         let n = &mut nodes_at![idx as usize];
         n.data = buf;
-        n.cap = cap as u32;
+        n.cap = cap as u64;
         n.writable = true;
-        n.size = core::cmp::max(old_size, need).min(u32::MAX as usize) as u32;
+        n.size = core::cmp::max(old_size, need) as u64;
         stamp_memfs_write(idx);
         notify_modify(idx);
         return Ok(());
     }
     let old_size = mount::stat(mount_id, file_id)?.size as u64;
     mount::write_file_at(mount_id, file_id, offset, data)?;
-    nodes_at![idx as usize].size =
-        core::cmp::max(old_size, end).min(u32::MAX as u64) as u32;
+    nodes_at![idx as usize].size = core::cmp::max(old_size, end);
     notify_modify(idx);
     Ok(())
 }
@@ -1892,10 +1893,10 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         return Err(Error::NoDevice);
     }
     if mount_id == 0 {
-        let new_size = size.min(u32::MAX as u64) as usize;
-        if new_size > 64 * 1024 * 1024 {
+        if size > 64 * 1024 * 1024 {
             return Err(Error::TooLarge);
         }
+        let new_size = size as usize;
         if new_size == old_size {
             return Ok(());
         }
@@ -1923,9 +1924,9 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         }
         let n = &mut nodes_at![idx as usize];
         n.data = buf;
-        n.cap = cap as u32;
+        n.cap = cap as u64;
         n.writable = true;
-        n.size = new_size as u32;
+        n.size = new_size as u64;
         stamp_memfs_write(idx);
         notify_modify(idx);
         return Ok(());
@@ -1944,7 +1945,7 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         let keep = core::cmp::min(old_size, new_size);
         let mut got = 0usize;
         while got < keep {
-            match read_at_result(idx, got as u32, &mut buf[got..keep]) {
+            match read_at_result(idx, got as u64, &mut buf[got..keep]) {
                 Ok(0) => break,
                 Ok(k) => got += k,
                 Err(e) => return Err(e),
@@ -1953,7 +1954,7 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         return write_node_result(idx, &buf);
     }
     mount::truncate_file(mount_id, file_id, size)?;
-    nodes_at![idx as usize].size = size.min(u32::MAX as u64) as u32;
+    nodes_at![idx as usize].size = size;
     notify_modify(idx);
     Ok(())
 }
@@ -2189,7 +2190,7 @@ unsafe fn mount_here(
     nodes_at![idx as usize].mode = st.mode & 0o7777;
     nodes_at![idx as usize].uid = st.uid;
     nodes_at![idx as usize].gid = st.gid;
-    nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+    nodes_at![idx as usize].size = st.size;
     nodes_at![idx as usize].first_child = NO_NODE;
     mount::set_root_node(m, idx);
     Ok(m)
@@ -2258,7 +2259,7 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
     nodes_at![idx as usize].writable = host_mount == 0 || !mount::is_read_only(host_mount);
     if host_mount != 0 {
         if let Ok(st) = mount::stat(host_mount, host_file) {
-            nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+            nodes_at![idx as usize].size = st.size;
             nodes_at![idx as usize].mode = st.mode & 0o7777;
             nodes_at![idx as usize].uid = st.uid;
             nodes_at![idx as usize].gid = st.gid;
@@ -2287,23 +2288,53 @@ pub unsafe fn mount_boot() -> bool {
     crate::block::init();
     let mut any = false;
     if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUMFS) {
-        match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true, None) {
-            Ok(m) => {
-                any = true;
-                let s = mount::summary(m);
-                let (free_i, _) = mount::free_inodes(m).unwrap_or((0, 0));
-                if let Some(s) = s {
-                    crate::kprintln!(
-                        "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
-                        s.total_bytes / 1024 / 1024,
-                        s.free_bytes / crate::ferrumfs::BLOCK_SIZE as u64,
-                        free_i
-                    );
-                } else {
-                    crate::kprintln!("  disk: FerrumFS mounted at /disk");
+        // Partition type 0x99 marks the data partition; the on-disk magic
+        // decides whether it is FerrumFS1 or FerrumFS2.  The normal build
+        // produces FFS2, while explicit FerrumFS1 images remain mountable.
+        let kind = mount::probe_kind(vol);
+        match kind {
+            Some(FsKind::FerrumFs) => {
+                match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true, None) {
+                    Ok(m) => {
+                        any = true;
+                        let s = mount::summary(m);
+                        let (free_i, _) = mount::free_inodes(m).unwrap_or((0, 0));
+                        if let Some(s) = s {
+                            crate::kprintln!(
+                                "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
+                                s.total_bytes / 1024 / 1024,
+                                s.free_bytes / crate::ferrumfs::BLOCK_SIZE as u64,
+                                free_i
+                            );
+                        } else {
+                            crate::kprintln!("  disk: FerrumFS mounted at /disk");
+                        }
+                    }
+                    Err(e) => crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e),
                 }
             }
-            Err(e) => crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e),
+            Some(FsKind::FerrumFs2) => {
+                match mount_volume(vol, "/disk", Some(FsKind::FerrumFs2), true, None) {
+                    Ok(m) => {
+                        any = true;
+                        if let Some(s) = mount::summary(m) {
+                            crate::kprintln!(
+                                "  disk: FerrumFS2 mounted at /disk ({} MiB, {} blocks free)",
+                                s.total_bytes / 1024 / 1024,
+                                s.free_bytes / 4096
+                            );
+                        } else {
+                            crate::kprintln!("  disk: FerrumFS2 mounted at /disk");
+                        }
+                    }
+                    Err(e) => crate::kprintln!("  disk: FerrumFS2 mount failed ({:?})", e),
+                }
+            }
+            Some(other) => crate::kprintln!(
+                "  disk: type 0x99 partition is {}; refusing to mount at /disk",
+                other.name()
+            ),
+            None => crate::kprintln!("  disk: type 0x99 partition has no recognised filesystem"),
         }
     } else {
         crate::kprintln!("  disk: no FerrumFS partition (type 0x99)");
@@ -2437,16 +2468,16 @@ pub fn is_dir(idx: u16) -> bool {
     node(idx).map(|n| n.is_dir).unwrap_or(false)
 }
 
-pub fn size(idx: u16) -> usize {
+pub fn size(idx: u16) -> u64 {
     unsafe {
         if let Some(n) = node(idx) {
             if n.mount_id != 0 && !n.is_dir {
                 if let Ok(st) = mount::stat(n.mount_id, n.file_id) {
-                    nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
-                    return st.size as usize;
+                    nodes_at![idx as usize].size = st.size;
+                    return st.size;
                 }
             }
-            return n.size as usize;
+            return n.size;
         }
     }
     0
@@ -2510,11 +2541,11 @@ pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
     unsafe { Some(core::slice::from_raw_parts(n.data, n.size as usize)) }
 }
 
-pub unsafe fn read_at(idx: u16, offset: u32, out: &mut [u8]) -> Result<usize, &'static str> {
+pub unsafe fn read_at(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, &'static str> {
     read_at_result(idx, offset, out).map_err(|_| "read failed")
 }
 
-pub unsafe fn read_at_result(idx: u16, offset: u32, out: &mut [u8]) -> Result<usize, Error> {
+pub unsafe fn read_at_result(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     let n = node(idx).ok_or(Error::NotFound)?;
     if n.is_dir {
         return Err(Error::IsDirectory);
@@ -2526,10 +2557,10 @@ pub unsafe fn read_at_result(idx: u16, offset: u32, out: &mut [u8]) -> Result<us
         return mount::read_at(n.mount_id, n.file_id, offset, out);
     }
     let off = offset as usize;
-    if off >= n.size as usize {
+    if offset >= n.size {
         return Ok(0);
     }
-    let nread = out.len().min(n.size as usize - off);
+    let nread = out.len().min((n.size - offset) as usize);
     ptr::copy_nonoverlapping(n.data.add(off), out.as_mut_ptr(), nread);
     Ok(nread)
 }

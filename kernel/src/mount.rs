@@ -198,7 +198,7 @@ pub struct EntryInfo {
     pub name: [u8; NAME_BUF],
     pub name_len: u16,
     pub is_dir: bool,
-    pub size: u32,
+    pub size: u64,
     pub mtime: u64,
     pub mode: u16,
     pub uid: u32,
@@ -458,7 +458,7 @@ fn fill_entry_fat(e: &fat32::FatEntry) -> EntryInfo {
         name: [0; NAME_BUF],
         name_len: e.name_len as u16,
         is_dir: e.is_dir(),
-        size: e.size,
+        size: e.size as u64,
         mtime: fat_datetime_secs(e.wdate, e.wtime),
         mode: if e.is_dir() { 0o040755 } else { 0o100644 },
         uid: 0,
@@ -1114,7 +1114,7 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                     name: [0; NAME_BUF],
                     name_len: name.len() as u16,
                     is_dir: st.mode & ferrumfs::S_IFMT == ferrumfs::S_IFDIR,
-                    size: st.size,
+                    size: st.size as u64,
                     mtime: st.mtime,
                     mode: st.mode,
                     uid: st.uid,
@@ -1135,7 +1135,7 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                     name: [0; NAME_BUF],
                     name_len: name.len() as u16,
                     is_dir: e.is_dir(),
-                    size: e.size.min(u32::MAX as u64) as u32,
+                    size: e.size,
                     mtime: fs2_mtime_secs(e.mtime_ns),
                     mode: e.mode as u16,
                     uid: e.uid,
@@ -1150,7 +1150,7 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
     }
 }
 
-pub fn read_at(mount: u8, id: u64, offset: u32, out: &mut [u8]) -> Result<usize, Error> {
+pub fn read_at(mount: u8, id: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
@@ -1158,9 +1158,19 @@ pub fn read_at(mount: u8, id: u64, offset: u32, out: &mut [u8]) -> Result<usize,
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => fs.read_at(id as u32, offset, out).map_err(Error::from),
-            FsImpl::Fat(fs) => fs.read_at(from_fat_id(id), offset, out).map_err(Error::from),
-            FsImpl::Ffs2(fs) => fs.read_at(id, offset as u64, out),
+            FsImpl::Ferrum(fs) => {
+                if offset > u32::MAX as u64 {
+                    return Ok(0);
+                }
+                fs.read_at(id as u32, offset as u32, out).map_err(Error::from)
+            }
+            FsImpl::Fat(fs) => {
+                if offset > u32::MAX as u64 {
+                    return Ok(0);
+                }
+                fs.read_at(from_fat_id(id), offset as u32, out).map_err(Error::from)
+            }
+            FsImpl::Ffs2(fs) => fs.read_at(id, offset, out),
             FsImpl::None => Err(Error::NotMounted),
         }
     }

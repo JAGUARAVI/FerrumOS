@@ -149,8 +149,8 @@ disk                                    FerrumFS status for /disk
 dls|dcat|dwrite|dmkdir|drm <path>       /disk-relative compatibility commands
 ```
 
-At boot `vfs::mount_boot` auto-mounts the FerrumFS partition (type `0x99`) at
-`/disk` read/write and the FAT32 ESP (type `0xEF`) at `/esp` read-only.  The
+At boot `vfs::mount_boot` probes the type-`0x99` data partition and
+auto-mounts FerrumFS2 (the normal build) or FerrumFS1 at `/disk` read/write and the FAT32 ESP (type `0xEF`) at `/esp` read-only.  The
 ESP is mounted through AHCI on q35 and through ATA PIO on i440fx (`-M pc`).
 
 ## FerrumFS
@@ -159,7 +159,18 @@ ESP is mounted through AHCI on q35 and through ATA PIO on i440fx (`-M pc`).
 generic `Fs<D>` over the 4096-byte block trait, direct + single-indirect +
 double-indirect maps (256 MiB per-file cap), 4096 inodes, and a directory
 entry format with `.`/`..`.  The mount layer instantiates it over a
-`VolumeDevice`; the old global `/disk` singleton is gone.
+`VolumeDevice`; the old global `/disk` singleton is gone.  FerrumFS1 remains
+available as an explicitly mounted format and as the `build/ferrumfs.img`
+fixture used by `hostfs`; it is no longer the default `/disk`.
+
+## FerrumFS2 (`kernel/src/ffs2.rs` + `ffs2_rw/`)
+
+FerrumFS2 is the default data filesystem: 4 KiB blocks, checksummed COW
+metadata, extents, inline files, `u64` inode sizes, directory B-trees,
+refcounts, packed data checksums and persistent snapshots.  The VFS uses
+`u64` sizes/offsets, so there is no 256 MiB per-file ceiling; the practical
+bound is free space plus the writable-mount metadata caps.  See
+[FFS2_DEFAULT.md](FFS2_DEFAULT.md) and [FFS2_KERNEL.md](FFS2_KERNEL.md).
 
 Not implemented: journaling, crash consistency, fsck, permissions beyond the
 stored mode word, hard links, symlinks, quotas, live resize.

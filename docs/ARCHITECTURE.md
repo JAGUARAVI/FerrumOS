@@ -562,8 +562,9 @@ the parent's `wait` returns it.
 
 `kernel/src/vfs.rs` is a fixed-size unified tree. At boot it parses the
 embedded initrd and, after the ATA driver probes, attaches the persistent
-FerrumFS partition at `/disk` (see [LINUX_ABI.md](LINUX_ABI.md) for the ABI
-work and the README for the filesystem limits). The in-memory half is still
+type-0x99 data partition at `/disk`.  The normal build puts FerrumFS2 there
+(see [FFS2_DEFAULT.md](FFS2_DEFAULT.md)); a FerrumFS1 image is still detected
+and mounted when placed in that partition.  The in-memory half is still
 deliberately small:
 
 * 1024 nodes (`MAX_NODES`), each with `used`, `is_dir`, `writable`, parent,
@@ -576,11 +577,13 @@ deliberately small:
   lazy copy-on-write) and flips `writable`, so `/etc/motd` can be edited
   without touching the original bytes;
 * `/tmp` and `/dev` are created at init and are heap-backed; `/disk` is the
-  FerrumFS mount and its nodes carry `backend = 1` plus the FerrumFS inode
-  number, so `read_at`/`write_node` go through the ATA block device;
+  mounted data filesystem and its nodes carry a mount index plus that
+  filesystem's object id, so `read_at`/`write_node` dispatch through the
+  mount table to FerrumFS1, FerrumFS2, FAT32 or a scratch block volume;
 * `lookup`, `mkdir_p`, `create_file_p`, `unlink`, `rename_result`, `read_at`
-  and `write_node` are the operations; there are no permissions, timestamps,
-  hard links or symlinks.
+  and `write_node` are the operations.  DAC mode/uid/gid, timestamps,
+  hard links and symlinks are implemented on the persistent filesystems;
+  memfs has no persisted metadata.  File sizes and offsets are `u64`.
 
 The initrd format is in [INITRD_FORMAT.md](INITRD_FORMAT.md): a 24-byte header
 (`"FERRINIT"`, version 1, entry count, reserved) followed by 88-byte entries
@@ -636,7 +639,7 @@ based; there are no wait queues per pipe.
 | PCI | `pci.rs` | config-space enumeration, BAR sizing, e1000 probe |
 | e1000 | `e1000.rs` | poll-mode legacy descriptors, EEPROM MAC, link |
 | IPv4/TCP | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client, socket table |
-| FerrumFS | `ferrumfs.rs` + `diskfs.rs` | persistent FS core and `/disk` mount |
+| FerrumFS1/2 | `ferrumfs.rs`, `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FS cores and the `/disk` mount (FFS2 by default) |
 
 The xAPIC, IOAPIC and PCI MSI/MSI-X paths are in `apic.rs`, `ioapic.rs` and
 `msi.rs` (see `docs/IRQ.md`); the PIT still enters through the legacy PIC and

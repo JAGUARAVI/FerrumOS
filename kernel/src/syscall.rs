@@ -239,9 +239,8 @@ pub struct SysInfo {
 pub struct Dirent {
     pub name: [u8; 64],
     pub kind: u8,
-    pub _pad: [u8; 3],
-    pub size: u32,
-    pub _pad2: u32,
+    pub _pad: [u8; 7],
+    pub size: u64,
 }
 
 #[repr(C)]
@@ -769,10 +768,7 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     let buf = init_prefix(&mut raw, want);
     let node = (*open).node;
     let off = (*open).offset;
-    if off > u32::MAX as u64 {
-        return EINVAL;
-    }
-    match vfs::read_at(node, off as u32, buf) {
+    match vfs::read_at(node, off, buf) {
         Ok(n) => {
             if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
                 return EFAULT;
@@ -799,10 +795,7 @@ unsafe fn file_write(
     }
     let node = (*open).node;
     let append = (*open).flags & sched::fdtable::O_APPEND != 0;
-    let mut off = if append { vfs::size(node) as u64 } else { (*open).offset };
-    if off > u32::MAX as u64 {
-        return EINVAL;
-    }
+    let mut off = if append { vfs::size(node) } else { (*open).offset };
     let mut done = 0usize;
     let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
     while done < len {
@@ -1875,9 +1868,8 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
         Dirent {
             name: [0; 64],
             kind: 0,
-            _pad: [0; 3],
+            _pad: [0; 7],
             size: 0,
-            _pad2: 0,
         }
     }; 32];
     let mut n = 0usize;
@@ -1887,7 +1879,7 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
         let len = name.len().min(63);
         entries[n].name[..len].copy_from_slice(&name[..len]);
         entries[n].kind = if vfs::is_dir(cur) { 1 } else { 0 };
-        entries[n].size = vfs::size(cur) as u32;
+        entries[n].size = vfs::size(cur);
         n += 1;
         cur = vfs::next_sibling(cur);
     }
@@ -2279,9 +2271,6 @@ unsafe fn sys_fstat(fd: i32, out: u64) -> i64 {
 }
 
 unsafe fn sys_ftruncate(fd: i32, len: u64) -> i64 {
-    if len > 256 * 1024 * 1024 {
-        return EINVAL;
-    }
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     if open.is_null() {

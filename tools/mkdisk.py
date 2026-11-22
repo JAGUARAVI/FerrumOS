@@ -2,10 +2,11 @@
 """Build the FerrumOS hybrid MBR disk image.
 
 Layout: LBA 0 MBR, LBA 1..64 stage2, LBA 128.. kernel flat binary,
-LBA 2048.. FAT32 ESP (type 0xEF, bootable), LBA 135168.. FerrumFS
-(type 0x99).  `tests/net/fix_layout.py` may move the ESP (and, only if it
-cannot fit, the kernel) after this tool runs; it discovers the FerrumFS
-partition from the MBR and never assumes these values.
+LBA 2048.. FAT32 ESP (type 0xEF, bootable), LBA 135168.. data partition
+(type 0x99, FerrumFS2 by default; any filesystem image is accepted).
+`tests/net/fix_layout.py` may move the ESP (and, only if it cannot fit, the
+kernel) after this tool runs; it discovers the data partition from the MBR
+and never assumes these values.
 
 Payloads are copied sparsely: long runs of zero bytes stay holes in the
 output file, so a 512 MiB image with a 384 MiB FerrumFS partition costs only
@@ -64,7 +65,7 @@ def main() -> int:
     ap.add_argument("--stage2", required=True)
     ap.add_argument("--kernel", required=True)
     ap.add_argument("--efi", default=None, help="FAT32 ESP image")
-    ap.add_argument("--fs", default=None, help="FerrumFS image for partition 2")
+    ap.add_argument("--fs", default=None, help="filesystem image for partition 2")
     ap.add_argument("--out", required=True)
     ap.add_argument("--size-mb", type=int, default=512)
     a = ap.parse_args()

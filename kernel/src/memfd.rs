@@ -463,11 +463,9 @@ pub unsafe fn file_page(node: u16, pidx: u32) -> Option<u64> {
         }
     }
     let pa = pmm::alloc_zeroed_page()?;
-    let off = pidx.saturating_mul(4096);
-    if off <= u32::MAX {
-        let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, 4096);
-        let _ = crate::vfs::read_at(node, off, dst);
-    }
+    let off = (pidx as u64).saturating_mul(4096);
+    let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, 4096);
+    let _ = crate::vfs::read_at(node, off, dst);
     let _g = MEMFD_LOCK.lock();
     // Another task may have installed the page while we read; prefer its copy.
     for slot in FILEMAP.iter() {
@@ -510,15 +508,17 @@ fn file_page_by_pa(pa: u64) -> Option<(u16, u32)> {
 unsafe fn writeback_page(node: u16, pidx: u32, page: &[u8]) -> Result<(), i32> {
     const EIO: i32 = -5;
     let size = crate::vfs::size(node);
-    if size > MAX_SYNC_FILE {
+    if size > MAX_SYNC_FILE as u64 {
         return Ok(());
     }
-    let off = pidx as usize * 4096;
-    let mut buf = alloc::vec![0u8; size.max(off + page.len().min(4096))];
+    let off = (pidx as usize).saturating_mul(4096);
+    let size = size as usize;
+    let need = size.max(off.saturating_add(page.len().min(4096)));
+    let mut buf = alloc::vec![0u8; need];
     if size > 0 {
         let mut got = 0usize;
         while got < size {
-            match crate::vfs::read_at(node, got as u32, &mut buf[got..size]) {
+            match crate::vfs::read_at(node, got as u64, &mut buf[got..size]) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => got += n,
             }

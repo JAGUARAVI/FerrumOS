@@ -12,6 +12,31 @@ pub trait BlockDevice {
     fn block_count(&self) -> u64;
     fn read_block(&mut self, lba: u64, buf: &mut Block) -> core::result::Result<(), IoError>;
     fn write_block(&mut self, lba: u64, buf: &Block) -> core::result::Result<(), IoError>;
+
+    /// Write a contiguous run of 4 KiB blocks.  The default implementation
+    /// loops over `write_block`; adapters that can issue a larger transfer
+    /// (ATA PIO, host `pwrite`) override it.  `data.len()` must be a multiple
+    /// of [`BLOCK_SIZE`].
+    fn write_block_range(
+        &mut self,
+        lba: u64,
+        data: &[u8],
+    ) -> core::result::Result<(), IoError> {
+        if data.len() % BLOCK_SIZE != 0 {
+            return Err(IoError::new("write", lba, 22));
+        }
+        let blocks = (data.len() / BLOCK_SIZE) as u64;
+        if lba.checked_add(blocks).map_or(true, |end| end > self.block_count()) {
+            return Err(IoError::new("write", lba, 34));
+        }
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        for (i, chunk) in data.chunks_exact(BLOCK_SIZE).enumerate() {
+            block.copy_from_slice(chunk);
+            self.write_block(lba + i as u64, &block)?;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> core::result::Result<(), IoError>;
 
     /// Hint that `[lba, lba+count)` is no longer live. Devices may implement

@@ -50,7 +50,7 @@ pub fn read(path: &str, out: &mut [u8]) -> Result<usize, Error> {
     let idx = unsafe { vfs::lookup_result(abs) }?;
     let mut total = 0usize;
     while total < out.len() {
-        match unsafe { vfs::read_at_result(idx, total as u32, &mut out[total..]) } {
+        match unsafe { vfs::read_at_result(idx, total as u64, &mut out[total..]) } {
             Ok(0) => break,
             Ok(n) => total += n,
             Err(e) => return Err(e),
@@ -98,18 +98,19 @@ pub fn list<F: FnMut(&str, u32, bool)>(path: &str, mut callback: F) -> Result<()
 
 pub fn info() -> Option<(u32, u32, u32, u32)> {
     let m = mount::find("/disk")?;
-    let s = mount::summary(m)?;
-    let blocks = ferrumfs_blocks(&s);
-    let (free_i, total_i) = mount::free_inodes(m).unwrap_or((0, 0));
-    Some((blocks.0, free_i, blocks.1, total_i))
+    let st = mount::statfs(m)?;
+    Some((
+        st.free_blocks.min(u32::MAX as u64) as u32,
+        st.free_files.min(u32::MAX as u64) as u32,
+        st.blocks.min(u32::MAX as u64) as u32,
+        st.files.min(u32::MAX as u64) as u32,
+    ))
 }
 
-fn ferrumfs_blocks(s: &mount::Summary) -> (u32, u32) {
-    let bs = crate::ferrumfs::BLOCK_SIZE as u64;
-    (
-        (s.free_bytes / bs) as u32,
-        (s.total_bytes / bs) as u32,
-    )
+/// Filesystem kind of the `/disk` mount, for the shell's `disk` command.
+pub fn kind() -> Option<mount::FsKind> {
+    let m = mount::find("/disk")?;
+    mount::summary(m).map(|s| s.kind)
 }
 
 /// Human-readable block-layer inventory for the `blk` shell command.

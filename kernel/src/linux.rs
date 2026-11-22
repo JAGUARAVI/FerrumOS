@@ -1655,9 +1655,10 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
     done as i64
 }
 
-/// Write at the description's offset, honouring O_APPEND.  The VFS exposes
-/// whole-file replacement, so a non-zero offset or an overwrite that must
-/// preserve a longer tail is read/spliced/written back (16 MiB cap).
+/// Write at the description's offset, honouring O_APPEND.  FFS2 has a native
+/// partial-write primitive, so large files stream through the VFS without a
+/// whole-file kernel buffer.  FerrumFS1/FAT32 still fall back to
+/// read-modify-replace inside the VFS (their own 256 MiB format cap applies).
 unsafe fn file_write_at(open: *mut fdtable::OpenFile, data: &[u8]) -> i64 {
     if !fdtable::file_node_valid(open) {
         return ESTALE as i64;
@@ -1666,44 +1667,19 @@ unsafe fn file_write_at(open: *mut fdtable::OpenFile, data: &[u8]) -> i64 {
         return EBADF as i64;
     }
     let node = (*open).node;
-    let size = crate::vfs::size(node) as u64;
+    let size = crate::vfs::size(node);
     let off = if (*open).flags & fdtable::O_APPEND != 0 {
         size
     } else {
         (*open).offset
     };
-    if off == 0 && data.len() as u64 >= size {
-        return match crate::vfs::write_node(node, data) {
-            Ok(()) => {
-                (*open).offset = data.len() as u64;
-                data.len() as i64
-            }
-            Err(_) => EIO as i64,
-        };
-    }
-    let new_len = size.max(off + data.len() as u64);
-    if new_len > 16 * 1024 * 1024 {
-        return EIO as i64;
-    }
-    let mut buf = alloc::vec![0u8; new_len as usize];
-    if size > 0 {
-        let mut got = 0usize;
-        while got < size as usize {
-            match crate::vfs::read_at(node, got as u32, &mut buf[got..size as usize]) {
-                Ok(0) => break,
-                Ok(k) => got += k,
-                Err(_) => return EIO as i64,
-            }
-        }
-    }
-    let start = off as usize;
-    buf[start..start + data.len()].copy_from_slice(data);
-    match crate::vfs::write_node(node, &buf) {
+    match crate::vfs::write_node_at_result(node, off, data) {
         Ok(()) => {
-            (*open).offset = off + data.len() as u64;
+            let end = off.saturating_add(data.len() as u64);
+            (*open).offset = end;
             data.len() as i64
         }
-        Err(_) => EIO as i64,
+        Err(e) => crate::mount::errno(e),
     }
 }
 
@@ -2283,7 +2259,7 @@ const VMA_MEMFD: u8 = 4;
 #[derive(Clone, Copy)]
 struct Vma {
     used: bool, readable: bool, writable: bool, exec: bool, kind: u8, pml4: u64,
-    start: u64, end: u64, file_off: u64, size: u32, node: u16,
+    start: u64, end: u64, file_off: u64, size: u64, node: u16,
 }
 const VMA_MAX: usize = 4096;
 static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, readable: false,
@@ -2392,13 +2368,13 @@ unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
         return true;
     }
     let Some(off) = v.file_off.checked_add(page - v.start) else { return false; };
-    if off >= v.size as u64 { return true; }
-    let n = ((v.size as u64 - off) as usize).min(4096);
+    if off >= v.size { return true; }
+    let n = ((v.size - off) as usize).min(4096);
     let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, n);
     if v.kind == VMA_MEMFD {
         crate::memfd::read(v.node as u8, off, dst).is_ok()
     } else {
-        crate::vfs::read_at(v.node, off as u32, dst).is_ok()
+        crate::vfs::read_at(v.node, off, dst).is_ok()
     }
 }
 
@@ -2767,12 +2743,12 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             let n = node.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, kind: VMA_FILE,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size as u32, node: n })
+                file_off: off, size: file_size, node: n })
         } else if track_memfd {
             let id = memfd.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size as u32, node: id as u16 })
+                file_off: off, size: file_size, node: id as u16 })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
@@ -2853,13 +2829,13 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                         Some(p) => p,
                         None => return ENOMEM as i64,
                     };
-                    if file_off < file_size && file_off <= u32::MAX as u64 {
+                    if file_off < file_size {
                         let nread = (file_size - file_off).min(4096) as usize;
                         let dst = core::slice::from_raw_parts_mut(
                             vmm::phys_to_virt(p) as *mut u8,
                             nread,
                         );
-                        let _ = crate::vfs::read_at(n, file_off as u32, dst);
+                        let _ = crate::vfs::read_at(n, file_off, dst);
                     }
                     p
                 }
@@ -3375,7 +3351,7 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     if let Err(e) = crate::vfs::check_exec(idx) {
         return Err(crate::mount::errno(e) as i32);
     }
-    let size = crate::vfs::size(idx);
+    let size = crate::vfs::size(idx) as usize;
     if size == 0 || size > 8 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
@@ -3387,14 +3363,14 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
         }
     };
     let mut got = 0usize;
-    while got < size {
-        match crate::vfs::read_at(idx, got as u32, &mut buf[got..]) {
+    while got < size as usize {
+        match crate::vfs::read_at(idx, got as u64, &mut buf[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(_) => return Err(EIO),
         }
     }
-    if got != size {
+    if got != size as usize {
         return Err(EIO);
     }
     Ok(buf)
@@ -4274,9 +4250,6 @@ unsafe fn read_file_open(
     }
     let node = (*open).node;
     let off = explicit_offset.unwrap_or((*open).offset);
-    if off > u32::MAX as u64 {
-        return EINVAL as i64;
-    }
     // Read in 4 KiB chunks through a stack buffer.  The old path allocated an
     // `alloc::vec![0u8; len.min(65536)]` for every read (including one-byte
     // stdio reads); the heap is now only touched by the VFS itself.
@@ -4288,11 +4261,8 @@ unsafe fn read_file_open(
         let Some(cur) = off.checked_add(total as u64) else {
             return EINVAL as i64;
         };
-        if cur > u32::MAX as u64 {
-            break;
-        }
         let buf = stack_buf(&mut raw, chunk);
-        let n = match crate::vfs::read_at(node, cur as u32, buf) {
+        let n = match crate::vfs::read_at(node, cur, buf) {
             Ok(n) => n,
             Err(_) => return EIO as i64,
         };
@@ -4528,15 +4498,17 @@ fn sys_fallocate(r: &LinuxRegs) -> i64 {
         match kind {
             crate::pipe::FD_MEMFD => match crate::memfd::truncate(id, end) { Ok(())=>0, Err(e)=>e as i64 },
             crate::pipe::FD_FILE => {
-                if end > 256*1024*1024 { return EFBIG as i64; }
-                let size = crate::vfs::size(node);
-                if (end as usize) <= size { return 0; }
-                let mut buf = alloc::vec![0u8; end as usize];
-                let mut got=0usize;
-                while got<size {
-                    match crate::vfs::read_at(node, got as u32, &mut buf[got..size]) { Ok(0)|Err(_)=>break, Ok(n)=>got+=n }
+                // FFS2 files are extent-based and grow sparsely through
+                // truncate; never allocate a whole-file kernel buffer here.
+                // fallocate(0) never shrinks an existing file.
+                if end <= crate::vfs::size(node) {
+                    0
+                } else {
+                    match crate::vfs::truncate_node_result(node, end) {
+                        Ok(()) => 0,
+                        Err(e) => crate::mount::errno(e),
+                    }
                 }
-                match crate::vfs::write_node(node, &buf) { Ok(())=>0, Err(_)=>EIO as i64 }
             }
             _ => EINVAL as i64,
         }
@@ -5304,7 +5276,7 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
         }
     };
     let next = base.saturating_add(off);
-    if next < 0 || next > u32::MAX as i64 {
+    if next < 0 {
         unsafe { fdtable::open_put(open) };
         return EINVAL as i64;
     }
@@ -5807,7 +5779,7 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
             let n = (limit - total).min(4096);
             let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
             let buf = stack_buf(&mut raw, n);
-            let k = match crate::vfs::read_at(node, off as u32, buf) {
+            let k = match crate::vfs::read_at(node, off, buf) {
                 Ok(k) => k,
                 Err(_) => {
                     fdtable::open_put(open);
@@ -7638,28 +7610,12 @@ fn sys_ftruncate_inner(r: &LinuxRegs) -> i64 {
                 if !fdtable::file_node_valid(open) {
                     return ESTALE as i64;
                 }
-                if len > 16 * 1024 * 1024 {
-                    EFBIG as i64
-                } else {
-                    let size = crate::vfs::size(node);
-                    let want = len as usize;
-                    if want == size {
-                        0
-                    } else {
-                        let mut buf = alloc::vec![0u8; want];
-                        let keep = size.min(want);
-                        let mut got = 0usize;
-                        while got < keep {
-                            match crate::vfs::read_at(node, got as u32, &mut buf[got..keep]) {
-                                Ok(0) | Err(_) => break,
-                                Ok(n) => got += n,
-                            }
-                        }
-                        match crate::vfs::write_node(node, &buf) {
-                            Ok(()) => 0,
-                            Err(_) => EIO as i64,
-                        }
-                    }
+                // Native FFS2 truncate is extent-aware and does not build a
+                // whole-file buffer.  FerrumFS1/memfs keep their own bounded
+                // fallback inside the VFS.
+                match crate::vfs::truncate_node_result(node, len) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
                 }
             }
             _ => EINVAL as i64,

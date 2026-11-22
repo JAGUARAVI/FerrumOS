@@ -159,6 +159,41 @@ impl BlockDevice for Ffs2Dev {
             .map_err(|e| IoError::new("write", lba, blk_code(e)))
     }
 
+    fn write_block_range(&mut self, lba: u64, data: &[u8]) -> Result<(), IoError> {
+        if self.vol.is_read_only() {
+            return Err(IoError::new("write", lba, 30));
+        }
+        if data.len() % BLOCK_SIZE != 0 {
+            return Err(IoError::new("write", lba, 22));
+        }
+        let blocks = (data.len() / BLOCK_SIZE) as u64;
+        if blocks == 0 {
+            return Ok(());
+        }
+        if lba
+            .checked_add(blocks)
+            .map_or(true, |end| end > self.block_count())
+        {
+            return Err(IoError::new("write", lba, 34));
+        }
+        let ss = self.vol.sector_size() as usize;
+        let spb = self.sectors_per_block();
+        if ss == 0 || spb == 0 || spb != BLOCK_SIZE as u64 / ss as u64 {
+            return Err(IoError::new("write", lba, 95));
+        }
+        let sector = lba
+            .checked_mul(spb)
+            .ok_or_else(|| IoError::new("write", lba, 34))?;
+        let sectors = data.len() / ss;
+        if sectors > u32::MAX as usize {
+            return Err(IoError::new("write", lba, 22));
+        }
+        let count = sectors as u32;
+        self.vol
+            .write_sectors(sector, count, data)
+            .map_err(|e| IoError::new("write", lba, blk_code(e)))
+    }
+
     fn flush(&mut self) -> Result<(), IoError> {
         self.vol
             .flush()

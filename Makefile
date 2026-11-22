@@ -22,6 +22,9 @@ STAGE2       := $(BUILD)/stage2.bin
 UEFI_LOADER  := boot/uefi/BOOTX64.EFI
 ESP_IMG      := $(BUILD)/efi-fat.img
 FS_IMG       := $(BUILD)/ferrumfs.img
+# Default data partition: FerrumFS2 (format version 2).  FS_IMG above stays a
+# FerrumFS1 fixture for explicit FerrumFS1 tests and hostfs.
+FFS2_IMG     := $(BUILD)/ffs2.img
 BIOS_IMG     := $(BUILD)/ferrum-bios.img
 UEFI_IMG     := $(BUILD)/ferrum-uefi.img
 BOOT_STAMP   := $(BUILD)/.boot-stamp
@@ -51,6 +54,7 @@ WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
                 tests/wayland/wl_shm_client.c
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
+FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
 
 # Use KVM only when the device node is actually usable.  `-cpu host` is
 # required for KVM; TCG falls back to `-cpu max` for reproducible runs.
@@ -75,7 +79,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-ipv6 test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -91,7 +95,7 @@ all: image
 	@echo "  boot: make run        (BIOS)"
 	@echo "        make run-uefi   (UEFI)"
 
-image: $(BIOS_IMG) $(UEFI_IMG)
+image: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) $(FFS2_IMG)
 
 # ---- userland and initrd -------------------------------------------------
 # user/build.sh compiles user/programs/*.rs into build/user/*.elf and validates
@@ -168,19 +172,48 @@ $(UEFI_LOADER): $(UEFI_SRCS)
 
 uefi: $(UEFI_LOADER)
 
-# ---- FerrumFS data partition ---------------------------------------------
-# A deterministic 384 MiB FerrumFS image is placed in MBR partition 2 (type
-# 0x99) by tools/mkdisk.py. It is written at LBA 135168 (66 MiB); the 64 MiB
-# ESP and the 512 MiB hybrid image leave room for it.  mkdisk copies payloads
-# sparsely, so the images stay small on disk.
+# ---- data partitions -----------------------------------------------------
+# The normal build puts FerrumFS2 in MBR partition 2 (type 0x99).  It is
+# written at LBA 135168 (66 MiB); the 64 MiB ESP and the 512 MiB hybrid image
+# leave room for a 384 MiB data partition.  mkdisk copies payloads sparsely,
+# so the images stay small on disk.
+#
+# `ferrumfs.img` is retained as a FerrumFS1 fixture: hostfs (which embeds
+# kernel/src/ferrumfs.rs verbatim) and the explicit FerrumFS1 tests use it.
+# The disk images never reference it; they carry FFS2 unless a test rebuilds
+# them with tools/mkdisk.py --fs.
+
+$(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.rs) \
+                     $(wildcard ffs2/writer/src/*.rs) $(wildcard ffs2/reader/src/*.rs) \
+                     $(wildcard ffs2/fsck/src/*.rs) ffs2/Cargo.toml ffs2/Cargo.lock
+	@mkdir -p $(BUILD)
+	@echo "[5a/7] FerrumFS2 host tools"
+	@cargo build --release --manifest-path ffs2/Cargo.toml
+	@touch $@
+
+$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF)
+	@mkdir -p $(BUILD)
+	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js"
+	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
+	    --put $(JS_ELF) /bin/js
+
+ffs2-image: $(FFS2_IMG) ffs2-tools
+	@truth=$$(ffs2/bin/ffs2-read --image $(FFS2_IMG) super | sed -n 's/^magic: //p'); \
+	 test "$$truth" = FFS2
+
+# Host-side FerrumFS2 inspection path (the FFS2 analogue of `make hostfs`).
+ffs2-inspect: $(FFS2_IMG) ffs2-tools
+	@ffs2/bin/ffs2-read --image $(FFS2_IMG) super
+	@ffs2/bin/ffs2-read --image $(FFS2_IMG) ls /
+	@ffs2/bin/fsck.ffs2 --check --image $(FFS2_IMG)
 
 $(FS_IMG): tools/mkfs.py $(HOSTFS_BIN) $(JS_ELF)
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS image ($(FS_MB) MiB) + /disk/bin/js"
+	@echo "[5c/7] FerrumFS1 fixture ($(FS_MB) MiB) + /disk/bin/js"
 	@python3 tools/mkfs.py $@ --size-mb $(FS_MB)
 	@$(HOSTFS_BIN) --image $@ --put $(JS_ELF) /bin/js
 
-fs: $(FS_IMG)
+fs: $(FS_IMG) $(FFS2_IMG)
 	@python3 tools/mkfs.py $(FS_IMG) --size-mb $(FS_MB) --self-test
 
 # ---- FAT32 ESP -----------------------------------------------------------
@@ -210,22 +243,22 @@ esp: $(ESP_IMG)
 
 # ---- disk images ---------------------------------------------------------
 # Hybrid 512 MiB images: LBA 0 MBR, LBA 1..64 stage2, LBA 128 kernel,
-# LBA 2048 FAT32 ESP (type 0xEF, bootable), LBA 135168 FerrumFS (type 0x99).
+# LBA 2048 FAT32 ESP (type 0xEF, bootable), LBA 135168 FFS2 data (type 0x99).
 # Both carry the ESP so either one boots on BIOS and UEFI firmware.
 
-$(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
+$(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG) $(FS_IMG)
 	@echo "[7/7] BIOS disk image"
 	@set -eu; python3 tools/mkdisk.py \
 	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
-	    --efi "$(ESP_IMG)" --fs "$(FS_IMG)" --out "$@" --size-mb "$(DISK_MB)"
+	    --efi "$(ESP_IMG)" --fs "$(FFS2_IMG)" --out "$@" --size-mb "$(DISK_MB)"
 	@set -eu; python3 tests/net/fix_layout.py \
 	    --image "$@" --kernel "$(KERNEL_BIN)" --esp "$(ESP_IMG)" --size-mb "$(DISK_MB)"
 
-$(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FS_IMG)
+$(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG) $(FS_IMG)
 	@echo "[7/7] UEFI disk image"
 	@set -eu; python3 tools/mkdisk.py \
 	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
-	    --efi "$(ESP_IMG)" --fs "$(FS_IMG)" --out "$@" --size-mb "$(DISK_MB)"
+	    --efi "$(ESP_IMG)" --fs "$(FFS2_IMG)" --out "$@" --size-mb "$(DISK_MB)"
 	@set -eu; python3 tests/net/fix_layout.py \
 	    --image "$@" --kernel "$(KERNEL_BIN)" --esp "$(ESP_IMG)" --size-mb "$(DISK_MB)"
 
@@ -571,6 +604,14 @@ test-ffs2-snap: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
 
+# >256 MiB file on FFS2 end to end: streaming Linux-ABI writes, fsync,
+# guest read-back, host ffs2-read hash/fsck, snapshot COW, delete and
+# reclamation.  Builds its own 1 GiB sparse test disk with a 768 MiB FFS2
+# partition so the default 512 MiB image stays small.
+test-largefile: $(BIOS_IMG) ffs2-tools
+	@echo "== FerrumFS2 >256 MiB file + snapshot COW test (BIOS, TCG)"
+	@set -eu; python3 tests/fs/largefile_test.py
+
 test-fs-ahci: $(BIOS_IMG) hostfs
 	@echo "== AHCI/NVMe scratch mount test (q35)"
 	@set -eu; python3 tests/fs/ahci_nvme_mount_test.py
@@ -658,7 +699,7 @@ screenshot: $(BIOS_IMG)
 clean:
 	@set -eu; \
 	rm -f "$(KERNEL_BIN)" "$(INITRD)" "$(STAGE1)" "$(STAGE2)" "$(ESP_IMG)" \
-	      "$(BIOS_IMG)" "$(UEFI_IMG)" "$(BOOT_STAMP)" "$(BUILD)/"*.tmp; \
+	      "$(BIOS_IMG)" "$(UEFI_IMG)" "$(FFS2_IMG)" "$(FFS2_TOOLS_STAMP)" "$(BOOT_STAMP)" "$(BUILD)/"*.tmp; \
 	rm -rf "$(BUILD)/user" boot/uefi/obj; \
 	rm -f "$(UEFI_LOADER)"; \
 	echo "clean: removed generated binaries and images"
@@ -678,6 +719,7 @@ help:
 	@echo "  make bios          gcc/ld stage1+stage2"
 	@echo "  make uefi          clang/lld-link BOOTX64.EFI"
 	@echo "  make esp           64 MiB FAT32 ESP with BOOTX64.EFI + kernel.bin"
+	@echo "  make ffs2-inspect  read/inspect/fsck the default FerrumFS2 image"
 	@echo "  make run           boot build/ferrum-bios.img (KVM if usable)"
 	@echo "  make run-uefi      boot build/ferrum-uefi.img with OVMF"
 	@echo "  make test          harness selftest + BIOS + UEFI serial suites"
@@ -689,6 +731,7 @@ help:
 	@echo "  make test-ipv6     IPv6 ::1 ICMPv6/UDP/TCP + AF_INET6 sockets"
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
+	@echo "  make test-largefile FerrumFS2 >256 MiB file + snapshot COW/delete test"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
 	@echo "  make test-ffs2-snap FerrumFS2 persistent snapshot test"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
@@ -732,3 +775,4 @@ help:
 	@echo "  make distclean     also remove kernel/target and build/"
 	@echo
 	@echo "Variables: QEMU=$(QEMU)  DISK_MB=$(DISK_MB)  ESP_MB=$(ESP_MB)  FS_MB=$(FS_MB)"
+	@echo "Default /disk: FerrumFS2 ($(FFS2_IMG)); FerrumFS1 fixture: $(FS_IMG)"

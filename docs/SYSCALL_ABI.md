@@ -141,7 +141,7 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 44 | clipboard_get | buffer ptr/max | bytes copied |
 | 45 | lseek | fd, offset (i64), whence (0=SET,1=CUR,2=END) | new offset / negative errno |
 | 46 | fstat | fd, `FsStat*` | 0 / negative errno |
-| 47 | ftruncate | fd, size | 0 / negative errno (max 256 MiB) |
+| 47 | ftruncate | fd, size (`u64`) | 0 / negative errno (`EFBIG` only for memfs >64 MiB or FerrumFS1 >256 MiB) |
 | 48 | rmdir | path, len | 0 / negative errno |
 | 49 | chmod | path, len, mode (low 12 bits) | 0 / negative errno |
 | 50 | chown | path, len, uid, gid (-1 = unchanged) | 0 / negative errno |
@@ -262,8 +262,8 @@ struct SysInfo {                // 72 bytes
     u64 uptime_ms, total_mem, free_mem, used_mem, tsc_hz;
     u32 cpu_count, tasks, fb_width, fb_height, fb_pitch, fb_bpp, gui, _pad;
 };
-struct Dirent {                 // 76 bytes
-    char name[64]; u8 kind; u8 _pad[3]; u32 size; u32 _pad2;
+struct Dirent {                 // 80 bytes
+    char name[64]; u8 kind; u8 _pad[7]; u64 size;
 };
 struct FsStat { u64 size; u32 kind; u32 _pad; };          // 16 bytes, kind 1=dir
 struct PsEntry {                // 64 bytes

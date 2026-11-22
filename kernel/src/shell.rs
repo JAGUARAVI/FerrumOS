@@ -639,11 +639,11 @@ fn linux_run(n: usize, args: &[&str; 16]) {
             crate::kprintln!("linux: {}: no such file", path);
             return;
         };
-        let size = crate::vfs::size(idx);
+        let size = crate::vfs::size(idx) as usize;
         let mut buf = alloc::vec![0u8; size];
         let mut got = 0usize;
         while got < size {
-            match unsafe { crate::vfs::read_at(idx, got as u32, &mut buf[got..]) } {
+            match unsafe { crate::vfs::read_at(idx, got as u64, &mut buf[got..]) } {
                 Ok(0) => break,
                 Ok(k) => got += k,
                 Err(e) => {
@@ -685,7 +685,7 @@ fn linux_spawn_background(n: usize, args: &[&str; 16]) {
         crate::kprintln!("linux-spawn: {}: no such file", path);
         return;
     };
-    let size = crate::vfs::size(idx);
+    let size = crate::vfs::size(idx) as usize;
     if size == 0 || size > 8 * 1024 * 1024 {
         crate::kprintln!("linux-spawn: {}: bad size {}", path, size);
         return;
@@ -693,7 +693,7 @@ fn linux_spawn_background(n: usize, args: &[&str; 16]) {
     let mut buf = alloc::vec![0u8; size];
     let mut got = 0usize;
     while got < size {
-        match unsafe { crate::vfs::read_at(idx, got as u32, &mut buf[got..]) } {
+        match unsafe { crate::vfs::read_at(idx, got as u64, &mut buf[got..]) } {
             Ok(0) => break,
             Ok(k) => got += k,
             Err(e) => {
@@ -739,17 +739,28 @@ fn linux_run_dynamic(n: usize, args: &[&str; 16]) {
 
 fn disk_info() {
     if !crate::diskfs::mounted() {
-        crate::kprintln!("disk: not mounted (no ATA FerrumFS partition)");
+        crate::kprintln!("disk: not mounted (no data partition)");
         return;
     }
+    let kind = crate::diskfs::kind().map(|k| k.name()).unwrap_or("unknown");
     if let Some((free_b, free_i, total_b, total_i)) = crate::diskfs::info() {
-        crate::kprintln!(
-            "disk: /disk FerrumFS, {}/{} blocks free, {}/{} inodes free",
-            free_b,
-            total_b,
-            free_i,
-            total_i
-        );
+        if total_i == 0 {
+            crate::kprintln!(
+                "disk: /disk {}, {}/{} blocks free",
+                kind,
+                free_b,
+                total_b
+            );
+        } else {
+            crate::kprintln!(
+                "disk: /disk {}, {}/{} blocks free, {}/{} inodes free",
+                kind,
+                free_b,
+                total_b,
+                free_i,
+                total_i
+            );
+        }
     }
 }
 
@@ -1415,7 +1426,7 @@ fn cat(path: &str) {
             return;
         }
         let mut buf = [0u8; 512];
-        let mut off = 0u32;
+        let mut off = 0u64;
         let mut last = 0u8;
         loop {
             match vfs::read_at(idx, off, &mut buf) {
@@ -1423,8 +1434,8 @@ fn cat(path: &str) {
                 Ok(n) => {
                     console::write_bytes(&buf[..n]);
                     last = buf[n - 1];
-                    off += n as u32;
-                    if off as usize >= size {
+                    off += n as u64;
+                    if off >= size {
                         break;
                     }
                 }

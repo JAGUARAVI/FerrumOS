@@ -1154,9 +1154,8 @@ impl SysInfo {
 pub struct Dirent {
     pub name: [u8; 64],
     pub kind: u8,
-    pub _pad: [u8; 3],
-    pub size: u32,
-    pub _pad2: u32,
+    pub _pad: [u8; 7],
+    pub size: u64,
 }
 
 impl Dirent {
@@ -1164,9 +1163,8 @@ impl Dirent {
         Dirent {
             name: [0; 64],
             kind: 0,
-            _pad: [0; 3],
+            _pad: [0; 7],
             size: 0,
-            _pad2: 0,
         }
     }
     pub fn name_bytes(&self) -> &[u8] {

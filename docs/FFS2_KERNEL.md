@@ -10,11 +10,19 @@ allocated while the live COW path continues.  Every mutation and snapshot
 operation is one COW transaction with data/metadata/superblock barriers;
 power-cut tests produce only the old or the new committed generation.
 
+The normal FerrumOS build now places FFS2 in the boot disk's type-0x99
+partition and auto-mounts it at `/disk`; see
+[FFS2_DEFAULT.md](FFS2_DEFAULT.md).  VFS file sizes and offsets are `u64`, so
+FFS2 files are limited by free space and the bounded writer metadata caps, not
+by a 256 MiB format ceiling.  `make test-largefile` writes, fsyncs, re-reads
+and host-verifies a 300 MiB file, exercises snapshot COW and reclamation.
+
 Still absent: rollback/writable snapshots, host snapshot creation and host
-write-back of snapshot volumes, ACLs/xattrs/quotas, hard links,
-symlinks, fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets
-or sizes above the VFS `u32` limit.  A write mount refuses a volume it cannot
-validate; it never downgrades silently to read-only.  DAC mode/uid/gid are
+write-back of snapshot volumes, ACLs/xattrs/quotas, fallocate block
+preallocation, mmap/page cache, fsck repair and orphan cleanup.  The VFS
+`mmap` path still has a separate 256 MiB per-map limit.  A write mount
+refuses a volume it cannot validate; it never downgrades silently to
+read-only.  DAC mode/uid/gid are
 stored in the existing A28 inode fields and `chmod`/`chown` commit them as part
 of the next COW transaction; see `docs/CREDENTIALS.md`.
 
@@ -29,7 +37,7 @@ of the next COW transaction; see `docs/CREDENTIALS.md`.
 | Snapshot transactions | `kernel/src/ffs2_rw/snapshot.rs`, `ffs2/core/src/snapshot.rs` | O(1) record capture, mark-and-sweep delete, transitive pin walk |
 | Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, snapshot label, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry`/`rename` |
 | Shell | `kernel/src/shell.rs` | `mount ... -t ffs2`, `mount ffs2 ata1s@snap /mnt ro`, `ffs2write`, `ffs2trunc`, `ffs2stat`, `ffs2snap create\|list\|delete`, `ffs2crash` test hook |
-| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_snapshot_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix; M2 lifecycle, remount, host-reader and crash/torn-ring matrix |
+| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_snapshot_test.py`, `tests/fs/largefile_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix; M2 lifecycle, remount, host-reader and crash/torn-ring matrix; >256 MiB streaming + snapshot COW |
 
 The wrapper is a path dependency in `kernel/Cargo.toml`:
 
@@ -426,24 +434,31 @@ A38 USB storage, GPT and RTC/NTP):
   `stat`, checked by the VFS and updated by `chmod`/`chown` through the COW
   writer.  The 16-group supplementary list and setuid transition rules are
   kernel credential state, not part of the FFS2 format.
-* **No hard link, symlink, fallocate, mmap/page cache, direct I/O or
-  readahead.** Rename is implemented for FFS2; the shared VFS rename path
+* **No fallocate block preallocation, mmap/page cache, direct I/O or
+  readahead.** Hard links and symlinks are implemented and exercised by
+  `make test-fs` (`tests/fs/links_test.py`), including an extent-backed
+  120-byte target.  Rename is implemented for FFS2; the shared VFS rename path
   removes a non-directory destination before calling the filesystem, so
-  replacement is not atomic across that edge. Hard links and symlinks present
-  in a host image are readable, but the kernel write path refuses inode types
-  it cannot maintain.
+  replacement is not atomic across that edge.
 * **No kernel fsck/repair.** The host `fsck.ffs2 --check` remains the deep
   checker; only the superblock ring (host tool) and refcount reconstruction
   (host tool) have repair commands.
-* **VFS limits:** names 64 bytes, file size/offset `u32`, 1024 cached nodes.
-  FFS2 itself allows 255-byte names and `u64` sizes.
+* **VFS limits:** names 64 bytes, 1024 cached nodes.  File size and offsets
+  are `u64`; FFS2 inode sizes are `u64` and extents have a `u32` 4 KiB-block
+  length, so a single extent addresses 16 TiB and larger files use multiple
+  extents.  The writable-mount metadata caps in `kernel/src/ffs2_rw/mod.rs`
+  remain the practical bound (`MAX_EXTENTS = 524288`, `MAX_CHECKSUM_BLOCKS =
+  524288`).  FerrumFS1 remains a 256 MiB, 512-byte-block format; memfs keeps
+  a 64 MiB per-file cap and the Linux `mmap` path a 256 MiB per-map cap.
 * **Writable-mount caps:** images whose metadata exceeds the caps in
   `kernel/src/ffs2_rw/mod.rs` mount read-only only.
 * **Block layer:** whole 4 KiB blocks; polled ATA/AHCI/NVMe/USB drivers; FFS2
   commits are serialized by the global mount lock.  No discard forwarding
   beyond the `BlockDevice` default.
-* FFS2 is not auto-mounted at boot.  Unmounting a non-empty writable or
-  ordinary read-only mount returns `EBUSY`; a read-only snapshot mount is the
-  one exception because it hides no live tree.
+* FFS2 **is** auto-mounted at `/disk` by the normal build (FerrumFS1 is
+  auto-mounted only when that image is placed in the type-0x99 partition).
+  Unmounting a non-empty writable or ordinary read-only mount returns
+  `EBUSY`; a read-only snapshot mount is the one exception because it hides no
+  live tree.
 * FFS2 remains unjournaled; crash safety comes from COW metadata and the
   superblock ring, not intent logging.

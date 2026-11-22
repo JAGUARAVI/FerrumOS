@@ -2,7 +2,7 @@
 """Keep the hybrid disk layout valid when the kernel outgrows its slot.
 
 `tools/mkdisk.py` writes the kernel at LBA 128, the FAT32 ESP at LBA 2048 and
-the FerrumFS partition at LBA 135168.  The gap between LBA 128 and the ESP is
+the data partition (FerrumFS2 by default) at LBA 135168.  The gap between LBA 128 and the ESP is
 983,040 bytes; embedding the initrd means the kernel can grow past that, so
 the ESP bytes would overwrite the kernel tail and the BIOS loader would read
 filesystem sectors as code.
@@ -12,7 +12,7 @@ moves the ESP to the next 1 MiB boundary past the kernel and updates the MBR
 partition entry (LBA + CHS). UEFI firmware finds the ESP through that entry;
 the BIOS loader only uses the stage2 kernel header, which is unchanged.
 
-The FerrumFS partition is discovered from its MBR entry (type 0x99), never
+The data partition is discovered from its MBR entry (type 0x99), never
 assumed to be at a fixed LBA.  If the ESP cannot fit in front of it, the
 kernel is relocated after all partitions instead.
 
@@ -170,7 +170,7 @@ def main() -> int:
         if kend > esp_lba:
             raise SystemExit("kernel still overlaps the ESP")
         if fs_lba is not None and esp_lba + esp_len > fs_lba:
-            raise SystemExit("ESP extent crosses the FerrumFS partition")
+            raise SystemExit("ESP extent crosses the data partition")
 
         # Rewrite payloads: mkdisk may have written the ESP over the kernel
         # tail.  Sparse writes keep the zero-filled tail as holes.

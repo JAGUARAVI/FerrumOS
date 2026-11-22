@@ -193,7 +193,7 @@ def main() -> int:
         q.start()
         try:
             boot = strip(q.read_until(PROMPT, 240))
-            if "FerrumFS mounted at /disk" not in boot:
+            if "FerrumFS2 mounted at /disk" not in boot:
                 failures.append("boot did not mount /disk")
             out = strip(q.send("mkdir /mnt", 120))
             for i, img in enumerate(("bad-sig", "bad-root", "cycle"), start=1):

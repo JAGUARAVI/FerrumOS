@@ -318,7 +318,7 @@ unsafe fn read_image_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
         });
     }
     let mut file: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
-    let size = vfs::size(idx);
+    let size = vfs::size(idx) as usize;
     if size == 0 || size > 16 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
@@ -330,7 +330,7 @@ unsafe fn read_image_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     file.resize(size, 0);
     let mut got = 0usize;
     while got < size {
-        match vfs::read_at(idx, got as u32, &mut file[got..]) {
+        match vfs::read_at(idx, got as u64, &mut file[got..]) {
             Ok(0) => break,
             Ok(n) => got += n,
             Err(_) => return Err(EIO),

@@ -438,7 +438,7 @@ def session_valid_ata(fx, bad, notes, failures):
     q.start()
     try:
         boot = strip(q.read_until(PROMPT, 240))
-        for marker in ("FerrumFS mounted at /disk", "FAT32 mounted read-only at /esp"):
+        for marker in ("FerrumFS2 mounted at /disk", "FAT32 mounted read-only at /esp"):
             expect(failures, boot, marker, "boot")
         notes.append("ATA boot: /disk and /esp mounted")
 
@@ -554,7 +554,7 @@ def session_corrupt_trees(bad, notes, failures):
     q.start()
     try:
         boot = strip(q.read_until(PROMPT, 240))
-        expect(failures, boot, "FerrumFS mounted at /disk", "boot")
+        expect(failures, boot, "FerrumFS2 mounted at /disk", "boot")
         for dev, img, label in (
             ("ata0s", "bad_version", "bad version"),
             ("ata1m", "bad_features", "unsupported feature"),
@@ -577,7 +577,7 @@ def session_partition_and_extent(bad, part_img, notes, failures):
     q.start()
     try:
         boot = strip(q.read_until(PROMPT, 240))
-        expect(failures, boot, "FerrumFS mounted at /disk", "boot")
+        expect(failures, boot, "FerrumFS2 mounted at /disk", "boot")
         out = q.send("mount ata0s /mnt/bad-extent -t ffs2")
         expect(failures, out, "Corrupt", "out-of-range extent")
         out = q.send("mount ffs2 ata1m /mnt/bad-4k")

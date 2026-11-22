@@ -790,7 +790,33 @@ impl Writer {
 
         let seed = self.seed();
         let mut crc_first = 0u32;
-        for (i, logical) in (start_block..end_block).enumerate() {
+        let contiguous = physical.windows(2).all(|w| w[1] == w[0] + 1);
+
+        // Interior blocks are fully covered by `data`; write them as one
+        // device-level run so ATA PIO issues large transfers instead of one
+        // command per 4 KiB block.  Edge blocks (at most two) still need the
+        // old bytes to preserve the unwritten parts.
+        let (first_full, last_full) = if contiguous {
+            let first = if offset % BLOCK_SIZE as u64 == 0 {
+                start_block
+            } else {
+                start_block + 1
+            };
+            let last = if end % BLOCK_SIZE as u64 == 0 {
+                end_block
+            } else {
+                end_block - 1
+            };
+            (first, last)
+        } else {
+            (start_block, start_block)
+        };
+
+        for logical in start_block..end_block {
+            if logical >= first_full && logical < last_full {
+                continue;
+            }
+            let i = (logical - start_block) as usize;
             let block_off = logical * BLOCK_SIZE as u64;
             let seg_start = core::cmp::max(offset, block_off);
             let seg_end = core::cmp::min(end, block_off + BLOCK_SIZE as u64);
@@ -810,8 +836,24 @@ impl Writer {
                 crc_first = crc;
             }
         }
+
+        if first_full < last_full {
+            let base = (first_full - start_block) as usize;
+            let data_off = (first_full * BLOCK_SIZE as u64 - offset) as usize;
+            let nblocks = (last_full - first_full) as usize;
+            let nbytes = nblocks * BLOCK_SIZE;
+            for j in 0..nblocks {
+                let start = data_off + j * BLOCK_SIZE;
+                let crc = crc32c_seeded(seed, &data[start..start + BLOCK_SIZE]);
+                self.checksums.insert(physical[base + j], crc);
+                if base + j == 0 {
+                    crc_first = crc;
+                }
+            }
+            dev.write_block_range(physical[base], &data[data_off..data_off + nbytes])
+                .map_err(|_| WError::Io)?;
+        }
         let phys_start = physical[0];
-        let contiguous = physical.windows(2).all(|w| w[1] == w[0] + 1);
         if contiguous {
             self.insert_new_extent(ino, start_block, phys_start, need as u32, 0, crc_first)?;
         } else {

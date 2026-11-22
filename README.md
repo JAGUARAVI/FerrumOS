@@ -392,13 +392,16 @@ These are real and verified against the code; do not assume otherwise.
   MADT and printed by `cpuinfo` (for example `cpus: 8 (ACPI MADT), scheduler
   online: 1 BSP` under QEMU `-smp 8`), but no INIT/SIPI sequence starts them.
   There are no per-CPU structures and the scheduler is not SMP-safe.
-* **Persistence is one 384 MiB FerrumFS partition.** The Rust ATA PIO driver
-  reads the type-0x99 MBR partition and mounts it at `/disk`. Direct +
-  indirect + double-indirect blocks allow a single file up to 256 MiB; there
-  are 4096 inodes and the VFS holds 1024 nodes. FerrumFS is not POSIX but now
-  stores symlinks (`S_IFLNK`, type-3 entries) and hard links (the existing
-  inode `links` word); it still has no journal or crash consistency. The
-  initrd remains read-only; `/tmp` is still in memory.
+* **Persistence is one 384 MiB FerrumFS2 partition by default.** The Rust
+  ATA PIO driver reads the type-0x99 MBR partition and auto-mounts it at
+  `/disk`. FerrumFS2 uses 4 KiB blocks, `u64` file sizes and extents; the VFS
+  no longer imposes a 256 MiB per-file cap, so a file is bounded by free space
+  and the bounded writer metadata caps. `make test-largefile` writes and
+  verifies a 300 MiB file plus a snapshot. `build/ferrumfs.img` remains a
+  384 MiB FerrumFS1 fixture (256 MiB per-file ceiling, 4096 inodes) for
+  explicit FerrumFS1/hostfs tests. The VFS holds 1024 nodes. FerrumFS has no
+  journal; FFS2 crash safety is COW metadata plus the superblock ring.
+  The initrd remains read-only; `/tmp` is still in memory.
   The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
   checksummed COW metadata, extents, inline files, snapshots/reflink,
   permissions and TRIM. The kernel mounts host-generated FFS2 images through
@@ -407,8 +410,8 @@ These are real and verified against the code; do not assume otherwise.
   truncate, create, mkdir, rename, unlink, rmdir, symlinks (inline or
   extent-backed) and hard links with `nlink`; persistent snapshots can be
   created/listed/deleted and mounted read-only with generation pinning.
-  Permissions, mmap, rollback/writable snapshots and kernel fsck/repair are
-  still absent. Link semantics and test coverage are in
+  mmap, rollback/writable snapshots and kernel fsck/repair are still absent.
+  Link semantics and test coverage are in
   [docs/LINKS.md](docs/LINKS.md); see also
   [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
 * **No native userland shell or PTY yet.** Static `dash`/BusyBox execute

@@ -18,13 +18,14 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
   (`make test-browser-img`).
 - 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18); lazy
   FPU/PCID merged (PCID untested under TCG).
-- 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes;
+- 512 MiB sparse images; 384 MiB FerrumFS2 `/disk` (u64 files, tested 300 MiB),
+  FerrumFS1 fixture, 1024 VFS nodes;
   MBR+GPT (backup recovery), FAT32 LFN create/rename.
 - Linux ABI: static/dynamic/PIE glibc, ld.so, high mmap, pthreads/futex/TLS,
   QuickJS ES2020, Boa ES2024.
 - Native Boa: 3.05 MiB `/disk/bin/js`, ES2024 subset + DOM/events, no ABI.
 - Compressed initrd; A26 16 MiB relocation, A18 SMP, A33c lazy FPU/PCID and
-  A38 USB storage are merged; `make verify` checks BIOS+UEFI (20 checks each).
+  A38 USB storage are merged; `make verify` checks BIOS+UEFI (21 checks each).
 - Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
   measured TCG runs; raw native `syscall` at parity.
 - Native POSIX shell M1 (`53ea838c`) now has in-place `SYS_EXEC`/`exec`, and

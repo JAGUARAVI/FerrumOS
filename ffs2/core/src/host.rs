@@ -111,6 +111,28 @@ impl BlockDevice for FileDevice {
         Ok(())
     }
 
+    fn write_block_range(&mut self, lba: u64, data: &[u8]) -> Result<(), IoError> {
+        if data.len() % BLOCK_SIZE != 0 {
+            return Err(IoError::new("write", lba, 22));
+        }
+        let blocks = (data.len() / BLOCK_SIZE) as u64;
+        if lba.checked_add(blocks).map_or(true, |end| end > self.blocks) {
+            return Err(IoError::new("write", lba, 34));
+        }
+        let mut done = 0usize;
+        while done < data.len() {
+            let n = self
+                .file
+                .write_at(&data[done..], lba * BLOCK_SIZE as u64 + done as u64)
+                .map_err(|e| io_err("write", lba, e))?;
+            if n == 0 {
+                return Err(IoError::new("write", lba, -1));
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<(), IoError> {
         self.file.sync_data().map_err(|e| io_err("flush", 0, e))
     }

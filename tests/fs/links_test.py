@@ -30,6 +30,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 IMAGE = os.path.join(BUILD, "ferrum-bios.img")
+FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+ESP = os.path.join(BUILD, "efi-fat.img")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
@@ -86,6 +91,35 @@ def extract_fs(image: str, out: str) -> None:
                 fout.seek(len(chunk), os.SEEK_CUR)
             remaining -= len(chunk)
         fout.truncate(total)
+
+
+def build_disk(fs_image: str, out: str) -> None:
+    """Build a 512 MiB BIOS image around an explicit FerrumFS1 payload.
+
+    The default `ferrum-bios.img` now carries FerrumFS2 in partition 2.  This
+    test deliberately exercises the FerrumFS1 link semantics, so it rebuilds
+    the disk around the hostfs-editable `build/ferrumfs.img` fixture.
+    """
+    for path in (KERNEL, STAGE1, STAGE2, ESP):
+        if not os.path.exists(path):
+            raise RuntimeError(f"missing {path}; run `make` first")
+    subprocess.run(
+        [
+            sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+            "--stage1", STAGE1, "--stage2", STAGE2, "--kernel", KERNEL,
+            "--efi", ESP, "--fs", fs_image, "--out", out,
+            "--size-mb", "512",
+        ],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    subprocess.run(
+        [
+            sys.executable, os.path.join(ROOT, "tests", "net", "fix_layout.py"),
+            "--image", out, "--kernel", KERNEL, "--esp", ESP,
+            "--size-mb", "512",
+        ],
+        check=True, stdout=subprocess.DEVNULL,
+    )
 
 
 class Qemu:
@@ -172,7 +206,7 @@ def ensure_ffs2_tools():
 
 
 def main() -> int:
-    for path in (IMAGE, HOSTFS):
+    for path in (IMAGE, FS_BASE, HOSTFS):
         if not os.path.exists(path):
             print(f"missing {path}; run `make` and `make hostfs`")
             return 2
@@ -186,7 +220,7 @@ def main() -> int:
     transcript: list[bytes] = []
     have_ffs2 = ensure_ffs2_tools()
     try:
-        sparse_copy(IMAGE, work_image)
+        build_disk(FS_BASE, work_image)
 
         def check(q, text, expects, timeout=120):
             out = strip(q.send(text, timeout))

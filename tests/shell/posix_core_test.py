@@ -34,7 +34,7 @@ SCRIPT_DIR = os.path.join(ROOT, "tests", "shell")
 
 sys.path.insert(0, os.path.join(ROOT, "tests", "nativejs"))
 from native_qemu import Qemu  # noqa: E402
-from prepare_image import fs_partition  # noqa: E402
+from prepare_image import put_files  # noqa: E402
 
 
 class ImageBuilder:
@@ -42,32 +42,14 @@ class ImageBuilder:
         self.work = tempfile.mkdtemp(prefix="ferrum-shell-")
         self.image = os.path.join(self.work, "shell.img")
         shutil.copyfile(BASE_IMAGE, self.image)
+        self.files: list[tuple[str, str]] = []
 
     def put(self, host: str, guest: str) -> None:
-        off, size = fs_partition(self.image)
-        with open(self.image, "r+b") as disk:
-            disk.seek(off)
-            fs = disk.read(size)
-            with tempfile.NamedTemporaryFile(suffix=".ffs", delete=False) as tmp:
-                tmp.write(fs)
-                tmp_path = tmp.name
-            try:
-                r = subprocess.run(
-                    [os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
-                     "--image", tmp_path, "--put", host, guest],
-                    capture_output=True,
-                )
-                if r.returncode != 0:
-                    raise RuntimeError(
-                        f"hostfs --put {host} {guest}: "
-                        + r.stderr.decode("utf-8", "replace"))
-                data = open(tmp_path, "rb").read()
-                if len(data) < size:
-                    data += b"\0" * (size - len(data))
-                disk.seek(off)
-                disk.write(data[:size])
-            finally:
-                os.unlink(tmp_path)
+        self.files.append((host, guest))
+
+    def flush(self) -> None:
+        put_files(self.image, self.files)
+        self.files.clear()
 
     def close(self) -> None:
         shutil.rmtree(self.work, ignore_errors=True)
@@ -102,6 +84,7 @@ def make_image() -> ImageBuilder:
         check=True,
     )
     img.put(launcher, "/bin/exec-dash")
+    img.flush()
     return img
 
 

@@ -130,7 +130,7 @@ impl Files {
     }
 
     /// Index 0 is ".." when not at root; otherwise entries[i].
-    fn name_at(&self, i: usize) -> (&[u8], bool, u32) {
+    fn name_at(&self, i: usize) -> (&[u8], bool, u64) {
         let off = if self.plen > 1 { 1 } else { 0 };
         if off == 1 && i == 0 {
             return (b"..", true, 0);
@@ -451,7 +451,7 @@ impl Files {
             if is_dir {
                 szb.push_str("<dir>");
             } else {
-                let s = util::size_str(size as u64);
+                let s = util::size_str(size);
                 szb.push_str(s.as_str());
             }
             let sw = gfx::text_len(szb.as_bytes(), 1);
