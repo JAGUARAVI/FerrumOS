@@ -188,12 +188,20 @@ Every driver claim needs a physical-machine log, not only QEMU.
 ## Non-goals / honest limits (current)
 
 - No Linux kernel/VM; no binary compatibility beyond the syscall ABI.
-- No SMP yet; no NAS/KVM on this host.
-- No Firefox/Zen run yet; no Wayland/Hyprland/GTK yet.
-- FFS2 has no kernel mount/write/snapshot/permissions yet.
-- No full POSIX permissions/journaling/crash consistency in FerrumFS1/FAT32.
-- No hardware-validated NVMe/AHCI/xHCI.
-- No GPU acceleration, WiFi, audio, thermal, suspend.
+- SMP is merged (A18) but ring-3 tasks are pinned to the BSP; no load
+  balancing, x2APIC, IOAPIC routing or MSI/MSI-X yet.
+- Real Mozilla Firefox 160.0.1 `firefox-bin --version` runs on BIOS and UEFI;
+  headless rendering, Wayland/Hyprland/GTK and Zen do not.
+- FFS2 kernel read-only, read-write/COW and persistent snapshots are merged;
+  DAC credentials/permissions are merged (K-18 M1).  ACLs, xattrs, quotas,
+  capabilities, hard links/symlinks, mmap/page cache and kernel fsck repair
+  remain.
+- FerrumFS1 now persists mode/uid/gid; FAT32 metadata is not persisted and
+  neither has a journal.  POSIX conformance is not claimed without tests.
+- No hardware-validated NVMe/AHCI/xHCI; all current drivers are polled and
+  QEMU-tested.
+- No GPU acceleration, WiFi, audio, thermal, suspend or physical-machine
+  driver log.
 
 ## Working rules
 
