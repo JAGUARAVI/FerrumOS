@@ -663,8 +663,11 @@ impl Nvme {
         let lbaf = le32(buf, 0x80 + format * 4);
         let ms = (lbaf & 0xFFFF) as u32;
         let lbads = ((lbaf >> 16) & 0xFF) as u32;
-        if lbads < 9 || lbads > 16 || ms != 0 {
-            // Only 512 B .. 64 KiB data blocks with no metadata are handled.
+        if (lbads != 9 && lbads != 12) || ms != 0 {
+            // The block/filesystem layer implements exactly 512-byte and
+            // 4096-byte logical blocks with no metadata.  Other formats
+            // (1 KiB, 2 KiB, 8 KiB, 64 KiB) are refused instead of being
+            // silently truncated/misaddressed.
             return Err(NvmeError::Unsupported);
         }
         self.nsid = nsid;

@@ -1,18 +1,27 @@
 //! Block-device layer shared by ATA PIO, AHCI/SATA and NVMe.
 //!
-//! The layer exposes a uniform, polled 512-byte-sector view (`read_sectors`,
-//! `write_sectors`, `flush`) plus MBR partition scanning.  Filesystems never
-//! talk to a controller directly: they hold a [`VolumeDevice`], which pins one
-//! partition (or a whole unpartitioned disk) and carries the read-only flag
-//! selected at mount time.
+//! The layer exposes a polled logical-sector view (`read_sectors`,
+//! `write_sectors`, `flush`) plus MBR/GPT partition scanning.  Filesystems
+//! never talk to a controller directly: they hold a [`VolumeDevice`], which
+//! pins one partition (or a whole unpartitioned disk) and carries the
+//! read-only flag selected at mount time.
 //!
 //! ATA exposes four legacy IDE positions (primary/secondary x master/slave).
 //! AHCI exposes every port whose `PxSSTS.DET` reported a device; NVMe exposes
-//! namespace 1.  A device whose logical sector size is not 512 bytes is listed
-//! but filesystem mounting is refused, because both FerrumFS and FAT32 are
-//! defined in 512-byte sectors here.
+//! namespace 1.  All LBAs — partitions, FAT BPB sectors and FFS2 blocks — are
+//! counted in the device's logical sectors.  512-byte and 4096-byte logical
+//! sectors are supported; FerrumFS1 is 512-byte-only and is refused on 4Kn
+//! volumes rather than being misaddressed.
 
 use crate::ata::{Ata, SECTOR_SIZE};
+
+/// Largest logical sector accepted by the block layer and filesystem drivers.
+pub const MAX_SECTOR_SIZE: usize = 4096;
+
+#[inline]
+pub fn valid_sector_size(size: usize) -> bool {
+    size == 512 || size == MAX_SECTOR_SIZE
+}
 use crate::ferrumfs::{BlockDevice, BlockError as FsBlockError, BLOCK_SIZE};
 use crate::sync::IrqSpinLock;
 use crate::kprintln;
@@ -125,13 +134,13 @@ static INIT_LOCK: IrqSpinLock = IrqSpinLock::new();
 /// small over-allocation plus manual alignment avoids both problems, and
 /// keeps the DMA buffer off the high-half kernel stack (outside the NVMe
 /// driver's 8 GiB window).
-fn aligned_sector(raw: &mut [u8]) -> Option<&mut [u8]> {
+fn aligned_sector(raw: &mut [u8], len: usize) -> Option<&mut [u8]> {
     let base = raw.as_mut_ptr() as usize;
     let off = (64 - (base & 63)) & 63;
-    if off + SECTOR_SIZE > raw.len() {
+    if off + len > raw.len() {
         return None;
     }
-    unsafe { Some(core::slice::from_raw_parts_mut(raw.as_mut_ptr().add(off), SECTOR_SIZE)) }
+    unsafe { Some(core::slice::from_raw_parts_mut(raw.as_mut_ptr().add(off), len)) }
 }
 
 fn map_usb_error(e: crate::usb::StorageError) -> BlockError {
@@ -151,10 +160,8 @@ fn ata_index(channel: u8, drive: u8) -> usize {
 
 impl Device {
     fn read_sector(&self, lba: u64, out: &mut [u8]) -> Result<(), BlockError> {
-        if out.len() < SECTOR_SIZE {
-            return Err(BlockError::Unsupported);
-        }
-        if self.sector_size != SECTOR_SIZE as u16 {
+        let ss = self.sector_size as usize;
+        if !valid_sector_size(ss) || out.len() < ss {
             return Err(BlockError::Unsupported);
         }
         if lba >= self.sectors {
@@ -162,6 +169,10 @@ impl Device {
         }
         match self.kind {
             DeviceKind::Ata { channel, drive } => {
+                // ATA PIO as implemented here is a 512-byte-LBA transport.
+                if ss != SECTOR_SIZE {
+                    return Err(BlockError::Unsupported);
+                }
                 let ata = unsafe {
                     (*core::ptr::addr_of!(ATA_DISKS[ata_index(channel, drive)])).as_ref()
                 }
@@ -177,15 +188,18 @@ impl Device {
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::Nvme => {
-                // NVMe logical blocks can exceed 512 bytes; the size check
-                // above rejects those before this one-block transfer.
-                let mut raw = alloc::vec![0u8; SECTOR_SIZE + 64];
-                let tmp = aligned_sector(&mut raw).ok_or(BlockError::Io)?;
+                // NVMe logical blocks can exceed 512 bytes; the namespace
+                // geometry selected at init determines the one-block transfer.
+                let mut raw = alloc::vec![0u8; ss + 64];
+                let tmp = aligned_sector(&mut raw, ss).ok_or(BlockError::Io)?;
                 crate::nvme::read_sector(lba, tmp).map_err(|_| BlockError::Io)?;
-                out[..SECTOR_SIZE].copy_from_slice(tmp);
+                out[..ss].copy_from_slice(tmp);
                 Ok(())
             }
             DeviceKind::Usb { index } => {
+                if ss != SECTOR_SIZE {
+                    return Err(BlockError::Unsupported);
+                }
                 crate::usb::storage_read(index as usize, lba, 1, out)
                     .map_err(map_usb_error)
             }
@@ -199,10 +213,11 @@ impl Device {
         if count == 0 {
             return Ok(());
         }
-        if self.sector_size != SECTOR_SIZE as u16 {
+        let ss = self.sector_size as usize;
+        if !valid_sector_size(ss) {
             return Err(BlockError::Unsupported);
         }
-        let bytes = count as usize * SECTOR_SIZE;
+        let bytes = count as usize * ss;
         if out.len() < bytes {
             return Err(BlockError::Unsupported);
         }
@@ -211,7 +226,7 @@ impl Device {
             return Err(BlockError::OutOfRange);
         }
         match self.kind {
-            DeviceKind::Usb { index } => {
+            DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_read(index as usize, lba, count, &mut out[..bytes])
                     .map_err(map_usb_error)
             }
@@ -219,8 +234,8 @@ impl Device {
                 let mut pos = 0usize;
                 let mut n = 0u64;
                 while n < count as u64 {
-                    self.read_sector(lba + n, &mut out[pos..pos + SECTOR_SIZE])?;
-                    pos += SECTOR_SIZE;
+                    self.read_sector(lba + n, &mut out[pos..pos + ss])?;
+                    pos += ss;
                     n += 1;
                 }
                 Ok(())
@@ -236,10 +251,11 @@ impl Device {
         if self.read_only {
             return Err(BlockError::ReadOnly);
         }
-        if self.sector_size != SECTOR_SIZE as u16 {
+        let ss = self.sector_size as usize;
+        if !valid_sector_size(ss) {
             return Err(BlockError::Unsupported);
         }
-        let bytes = count as usize * SECTOR_SIZE;
+        let bytes = count as usize * ss;
         if data.len() < bytes {
             return Err(BlockError::Unsupported);
         }
@@ -248,7 +264,7 @@ impl Device {
             return Err(BlockError::OutOfRange);
         }
         match self.kind {
-            DeviceKind::Usb { index } => {
+            DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_write(index as usize, lba, count, &data[..bytes])
                     .map_err(map_usb_error)
             }
@@ -256,8 +272,8 @@ impl Device {
                 let mut pos = 0usize;
                 let mut n = 0u64;
                 while n < count as u64 {
-                    self.write_sector(lba + n, &data[pos..pos + SECTOR_SIZE])?;
-                    pos += SECTOR_SIZE;
+                    self.write_sector(lba + n, &data[pos..pos + ss])?;
+                    pos += ss;
                     n += 1;
                 }
                 Ok(())
@@ -269,7 +285,8 @@ impl Device {
         if self.read_only {
             return Err(BlockError::ReadOnly);
         }
-        if data.len() < SECTOR_SIZE || self.sector_size != SECTOR_SIZE as u16 {
+        let ss = self.sector_size as usize;
+        if data.len() < ss || !valid_sector_size(ss) {
             return Err(BlockError::Unsupported);
         }
         if lba >= self.sectors {
@@ -277,6 +294,9 @@ impl Device {
         }
         match self.kind {
             DeviceKind::Ata { channel, drive } => {
+                if ss != SECTOR_SIZE {
+                    return Err(BlockError::Unsupported);
+                }
                 let ata = unsafe {
                     (*core::ptr::addr_of!(ATA_DISKS[ata_index(channel, drive)])).as_ref()
                 }
@@ -292,12 +312,15 @@ impl Device {
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::Nvme => {
-                let mut raw = alloc::vec![0u8; SECTOR_SIZE + 64];
-                let tmp = aligned_sector(&mut raw).ok_or(BlockError::Io)?;
-                tmp.copy_from_slice(&data[..SECTOR_SIZE]);
+                let mut raw = alloc::vec![0u8; ss + 64];
+                let tmp = aligned_sector(&mut raw, ss).ok_or(BlockError::Io)?;
+                tmp.copy_from_slice(&data[..ss]);
                 crate::nvme::write_sector(lba, tmp).map_err(|_| BlockError::Io)
             }
             DeviceKind::Usb { index } => {
+                if ss != SECTOR_SIZE {
+                    return Err(BlockError::Unsupported);
+                }
                 crate::usb::storage_write(index as usize, lba, 1, data)
                     .map_err(map_usb_error)
             }
@@ -392,13 +415,17 @@ fn scan_device(di: usize) {
             return;
         }
         let dev = DEVICES[di];
-        let mut mbr = [0u8; SECTOR_SIZE];
+        let ss = dev.sector_size as usize;
+        if !valid_sector_size(ss) {
+            return;
+        }
+        let mut mbr = [0u8; MAX_SECTOR_SIZE];
         let mut any = false;
         let mut is_gpt = false;
         let mut read_ok = false;
-        if dev.read_sector(0, &mut mbr).is_ok() {
+        if dev.read_sector(0, &mut mbr[..ss]).is_ok() {
             read_ok = true;
-            is_gpt = has_protective_mbr(&mbr);
+            is_gpt = has_protective_mbr(&mbr[..ss]);
             if is_gpt {
                 let mut parts = [Partition::default(); MAX_VOLUMES];
                 let n = decode_gpt(&dev, &mut parts);
@@ -417,7 +444,7 @@ fn scan_device(di: usize) {
                 // GPT: that would expose the backup header or an unrelated
                 // region as a filesystem.
             } else {
-                let parts = decode_mbr(&mbr, dev.sectors);
+                let parts = decode_mbr(&mbr[..ss], dev.sectors);
                 for p in parts.iter() {
                     if p.ty == 0 || p.sectors == 0 {
                         continue;
@@ -622,9 +649,9 @@ pub fn init() -> bool {
 /// Decode up to four primary MBR entries.  Returns zeroed entries when the
 /// sector is not an MBR (a FAT boot sector also ends in 0x55AA, so the
 /// partition table itself must contain a sane non-empty entry).
-pub fn decode_mbr(sector: &[u8; SECTOR_SIZE], device_sectors: u64) -> [Partition; 4] {
+pub fn decode_mbr(sector: &[u8], device_sectors: u64) -> [Partition; 4] {
     let mut out = [Partition::default(); 4];
-    if sector[510] != 0x55 || sector[511] != 0xAA {
+    if sector.len() < 512 || sector[510] != 0x55 || sector[511] != 0xAA {
         return out;
     }
     for (i, slot) in out.iter_mut().enumerate() {
@@ -734,17 +761,18 @@ fn crc32(data: &[u8]) -> u32 {
     !crc32_update(0xffff_ffff, data)
 }
 
-fn has_protective_mbr(sector: &[u8; SECTOR_SIZE]) -> bool {
-    if sector[510] != 0x55 || sector[511] != 0xAA {
+fn has_protective_mbr(sector: &[u8]) -> bool {
+    if sector.len() < 512 || sector[510] != 0x55 || sector[511] != 0xAA {
         return false;
     }
     (0..4).any(|i| sector[446 + i * 16 + 4] == 0xEE)
 }
 
 /// Read and validate a primary GPT, appending usable partitions to `out`.
-/// Returns the number written.  CRC errors, non-512-byte entry layouts,
-/// truncated tables and out-of-range LBAs yield zero partitions; the caller
-/// must then avoid exposing the protective MBR as a whole-disk filesystem.
+/// Returns the number written.  CRC errors, entry layouts that do not divide
+/// the logical sector, truncated tables and out-of-range LBAs yield zero
+/// partitions; the caller must then avoid exposing the protective MBR as a
+/// whole-disk filesystem.  All LBA fields are device logical sectors.
 struct GptHeader {
     entries_lba: u64,
     entry_count: usize,
@@ -756,16 +784,20 @@ struct GptHeader {
 /// The header CRC covers the first `header_size` bytes with the CRC field
 /// zeroed, and `my_lba` must match the LBA it was read from.
 fn parse_gpt_header(dev: &Device, lba: u64) -> Option<GptHeader> {
-    let mut hdr = [0u8; SECTOR_SIZE];
-    if dev.read_sector(lba, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+    let ss = dev.sector_size as usize;
+    if !valid_sector_size(ss) {
+        return None;
+    }
+    let mut hdr = [0u8; MAX_SECTOR_SIZE];
+    if dev.read_sector(lba, &mut hdr[..ss]).is_err() || &hdr[0..8] != b"EFI PART" {
         return None;
     }
     let header_size = le32(&hdr, 12) as usize;
-    if header_size < 92 || header_size > SECTOR_SIZE {
+    if header_size < 92 || header_size > ss {
         return None;
     }
     let stored_hdr_crc = le32(&hdr, 16);
-    let mut crc_hdr = [0u8; SECTOR_SIZE];
+    let mut crc_hdr = [0u8; MAX_SECTOR_SIZE];
     crc_hdr[..header_size].copy_from_slice(&hdr[..header_size]);
     crc_hdr[16..20].fill(0);
     if crc32(&crc_hdr[..header_size]) != stored_hdr_crc {
@@ -783,13 +815,13 @@ fn parse_gpt_header(dev: &Device, lba: u64) -> Option<GptHeader> {
     let entry_size = le32(&hdr, 84) as usize;
     let entries_crc = le32(&hdr, 88);
     // Accept the standard 128-byte entries and the other sector divisors;
-    // reject layouts that would make one entry span sectors.
+    // reject layouts that would make one entry span logical sectors.
     if entry_count == 0
         || entry_count > 128
         || entry_size < 128
-        || entry_size > SECTOR_SIZE
+        || entry_size > ss
         || entry_size % 8 != 0
-        || SECTOR_SIZE % entry_size != 0
+        || ss % entry_size != 0
     {
         return None;
     }
@@ -804,8 +836,12 @@ fn parse_gpt_header(dev: &Device, lba: u64) -> Option<GptHeader> {
 /// CRC and parse one entry array.  `None` means the table is unreadable or
 /// corrupt; `Some(0)` is a valid table with no used entries.
 fn parse_gpt_entries(dev: &Device, h: &GptHeader, out: &mut [Partition]) -> Option<usize> {
+    let ss = dev.sector_size as usize;
+    if !valid_sector_size(ss) {
+        return None;
+    }
     let bytes = h.entry_count * h.entry_size;
-    let sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    let sectors = (bytes + ss - 1) / ss;
     if h.entries_lba == 0
         || h.entries_lba
             .checked_add(sectors as u64)
@@ -817,12 +853,15 @@ fn parse_gpt_entries(dev: &Device, h: &GptHeader, out: &mut [Partition]) -> Opti
     // CRC the whole entry array without allocating it.
     let mut crc = 0xffff_ffffu32;
     let mut left = bytes;
-    let mut sec = [0u8; SECTOR_SIZE];
+    let mut sec = [0u8; MAX_SECTOR_SIZE];
     for i in 0..sectors {
-        if dev.read_sector(h.entries_lba + i as u64, &mut sec).is_err() {
+        if dev
+            .read_sector(h.entries_lba + i as u64, &mut sec[..ss])
+            .is_err()
+        {
             return None;
         }
-        let take = left.min(SECTOR_SIZE);
+        let take = left.min(ss);
         crc = crc32_update(crc, &sec[..take]);
         left -= take;
     }
@@ -835,9 +874,9 @@ fn parse_gpt_entries(dev: &Device, h: &GptHeader, out: &mut [Partition]) -> Opti
         if n >= out.len() {
             break;
         }
-        let off = (i * h.entry_size) % SECTOR_SIZE;
-        let lba = h.entries_lba + ((i * h.entry_size) / SECTOR_SIZE) as u64;
-        if dev.read_sector(lba, &mut sec).is_err() {
+        let off = (i * h.entry_size) % ss;
+        let lba = h.entries_lba + ((i * h.entry_size) / ss) as u64;
+        if dev.read_sector(lba, &mut sec[..ss]).is_err() {
             continue;
         }
         let e = &sec[off..off + h.entry_size];
@@ -987,7 +1026,12 @@ pub fn read_sectors(
     if count == 0 {
         return Ok(());
     }
-    let bytes = count as usize * SECTOR_SIZE;
+    let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
+    let ss = dev.sector_size as usize;
+    if !valid_sector_size(ss) {
+        return Err(BlockError::Unsupported);
+    }
+    let bytes = count as usize * ss;
     if out.len() < bytes {
         return Err(BlockError::Unsupported);
     }
@@ -995,7 +1039,6 @@ pub fn read_sectors(
     if end > v.sectors {
         return Err(BlockError::OutOfRange);
     }
-    let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
     dev.read_extent(base, count, &mut out[..bytes])
 }
@@ -1010,7 +1053,12 @@ pub fn write_sectors(
     if count == 0 {
         return Ok(());
     }
-    let bytes = count as usize * SECTOR_SIZE;
+    let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
+    let ss = dev.sector_size as usize;
+    if !valid_sector_size(ss) {
+        return Err(BlockError::Unsupported);
+    }
+    let bytes = count as usize * ss;
     if data.len() < bytes {
         return Err(BlockError::Unsupported);
     }
@@ -1018,7 +1066,6 @@ pub fn write_sectors(
     if end > v.sectors {
         return Err(BlockError::OutOfRange);
     }
-    let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
     dev.write_extent(base, count, &data[..bytes])
 }
@@ -1036,14 +1083,20 @@ pub fn read_bytes(
     byte_offset: u64,
     out: &mut [u8],
 ) -> Result<(), BlockError> {
+    let v = volume(volume_index).ok_or(BlockError::NoDevice)?;
+    let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
+    let ss = dev.sector_size as usize;
+    if !valid_sector_size(ss) {
+        return Err(BlockError::Unsupported);
+    }
     let mut pos = 0usize;
     while pos < out.len() {
         let off = byte_offset + pos as u64;
-        let lba = off / SECTOR_SIZE as u64;
-        let within = (off % SECTOR_SIZE as u64) as usize;
-        let mut sector = [0u8; SECTOR_SIZE];
-        read_sectors(volume_index, lba, 1, &mut sector)?;
-        let n = (SECTOR_SIZE - within).min(out.len() - pos);
+        let lba = off / ss as u64;
+        let within = (off % ss as u64) as usize;
+        let mut sector = [0u8; MAX_SECTOR_SIZE];
+        read_sectors(volume_index, lba, 1, &mut sector[..ss])?;
+        let n = (ss - within).min(out.len() - pos);
         out[pos..pos + n].copy_from_slice(&sector[within..within + n]);
         pos += n;
     }
@@ -1074,7 +1127,10 @@ impl VolumeDevice {
     }
 
     pub fn sector_size(&self) -> usize {
-        SECTOR_SIZE
+        let v = self.vol();
+        device(v.dev as usize)
+            .map(|d| d.sector_size as usize)
+            .unwrap_or(SECTOR_SIZE)
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -1106,16 +1162,29 @@ impl VolumeDevice {
 }
 
 impl BlockDevice for VolumeDevice {
+    /// FerrumFS1 blocks are 4 KiB.  On a 512-byte volume this is eight
+    /// logical sectors; on a 4Kn volume it is one.  FerrumFS1 mounting itself
+    /// is refused for 4Kn, but the adapter still maps bytes honestly.
     fn block_count(&mut self) -> u64 {
-        self.vol().sectors / 8
+        let v = self.vol();
+        let ss = self.sector_size() as u64;
+        if ss == 0 {
+            return 0;
+        }
+        v.sectors.saturating_mul(ss) / BLOCK_SIZE as u64
     }
 
     fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsBlockError> {
-        if lba >= self.vol().sectors / 8 {
+        let ss = self.sector_size();
+        if !valid_sector_size(ss) {
+            return Err(FsBlockError::Io);
+        }
+        let spb = (BLOCK_SIZE / ss) as u64;
+        if lba >= self.block_count() {
             return Err(FsBlockError::OutOfRange);
         }
-        let base = lba * 8;
-        self.read_sectors(base, 8, &mut buf[..])
+        let base = lba * spb;
+        self.read_sectors(base, spb as u32, &mut buf[..])
             .map_err(|e| match e {
                 BlockError::OutOfRange => FsBlockError::OutOfRange,
                 _ => FsBlockError::Io,
@@ -1126,11 +1195,16 @@ impl BlockDevice for VolumeDevice {
         if self.read_only {
             return Err(FsBlockError::Io);
         }
-        if lba >= self.vol().sectors / 8 {
+        let ss = self.sector_size();
+        if !valid_sector_size(ss) {
+            return Err(FsBlockError::Io);
+        }
+        let spb = (BLOCK_SIZE / ss) as u64;
+        if lba >= self.block_count() {
             return Err(FsBlockError::OutOfRange);
         }
-        let base = lba * 8;
-        self.write_sectors(base, 8, &buf[..]).map_err(|e| match e {
+        let base = lba * spb;
+        self.write_sectors(base, spb as u32, &buf[..]).map_err(|e| match e {
             BlockError::OutOfRange => FsBlockError::OutOfRange,
             _ => FsBlockError::Io,
         })

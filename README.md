@@ -269,6 +269,7 @@ make test-selftest     # harness only, mock guest, no QEMU
 make test-bios         # build/test-bios.log + build/test-bios.ppm
 make test-uefi         # build/test-uefi.log + build/test-uefi.ppm
 make test-fs           # FerrumFS write -> reboot -> read (BIOS/IDE)
+make test-4kn          # 4Kn GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2 (q35 NVMe)
 make test-net          # e1000 + ping + HTTP + DNS over a serial socket (TCG)
 make test-linux        # fixture + static/dynamic/PIE glibc + ld.so (TCG)
 make test-threads      # glibc pthreads: clone/futex/TLS/condvar

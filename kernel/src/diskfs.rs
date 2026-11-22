@@ -117,11 +117,17 @@ pub fn print_blocks() {
     crate::kprintln!("block devices:");
     for i in 0..block::device_count() {
         if let Some(d) = block::device(i) {
+            let geometry = match d.sector_size {
+                4096 => " (4Kn)",
+                512 => " (512-byte LBA)",
+                _ => "",
+            };
             crate::kprintln!(
-                "  {:<6} {} sectors x {} B{}",
+                "  {:<6} {} sectors x {} B{}{}",
                 d.name_str(),
                 d.sectors,
                 d.sector_size,
+                geometry,
                 if d.read_only { " (ro)" } else { "" }
             );
         }

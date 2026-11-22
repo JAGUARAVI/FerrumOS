@@ -4,13 +4,15 @@
 //! 8.3 and VFAT LFN entries, file read, create/truncate/write, mkdir, unlink,
 //! cluster allocation, both FAT copies and FSInfo updates.
 //!
-//! Deliberately unsupported: FAT12/FAT16, sectors other than 512 bytes,
-//! non-ASCII long names (decoded as `?`), fragmented directory-entry spans
-//! for a single long name (the SFN+LFN run must fit one cluster), rename,
-//! chkdsk, and any journal.  Every on-disk offset is bounds-checked; corrupt
-//! images produce an error, never a panic.
+//! Deliberately unsupported: FAT12/FAT16, logical/BPB sectors other than 512
+//! or 4096 bytes, and a BPB sector size that differs from the device's
+//! logical sector size (a 512-byte-formatted image on 4Kn is rejected, not
+//! reinterpreted).  Also unsupported: non-ASCII long names (decoded as `?`),
+//! fragmented directory-entry spans for a single long name (the SFN+LFN run
+//! must fit one cluster), chkdsk, and any journal.  Every on-disk offset is
+//! bounds-checked; corrupt images produce an error, never a panic.
 
-use crate::block::{BlockError, VolumeDevice};
+use crate::block::{BlockError, VolumeDevice, MAX_SECTOR_SIZE};
 use core::cmp;
 
 pub const ATTR_READ_ONLY: u8 = 0x01;
@@ -109,11 +111,12 @@ pub struct Fat32 {
 
 impl Fat32 {
     pub fn mount(dev: VolumeDevice) -> Result<Self, FatError> {
-        let mut b = [0u8; 512];
-        dev.read_sectors(0, 1, &mut b)?;
-        if dev.sector_size() != 512 {
+        let dev_ss = dev.sector_size();
+        if dev_ss != 512 && dev_ss != MAX_SECTOR_SIZE {
             return Err(FatError::Unsupported);
         }
+        let mut b = [0u8; MAX_SECTOR_SIZE];
+        dev.read_sectors(0, 1, &mut b[..dev_ss])?;
         if b[510] != 0x55 || b[511] != 0xAA {
             return Err(FatError::BadBpb);
         }
@@ -131,7 +134,22 @@ impl Fat32 {
         let backup_boot = u16::from_le_bytes([b[0x32], b[0x33]]);
         let fs_type = &b[0x52..0x5A];
 
-        if bps != 512 || spc == 0 || spc & (spc - 1) != 0 {
+        // The BPB sector is the addressable unit; on 4Kn it must be 4096 so
+        // every logical device sector is a complete FAT sector.  A 512-byte
+        // BPB on a 4Kn device cannot be addressed without inventing an
+        // unaligned read-modify-write layer, so it is refused explicitly.
+        if bps as usize != dev_ss {
+            crate::kprintln!(
+                "fat32: BPB sector size {} does not match device logical sector size {}; refusing",
+                bps,
+                dev_ss
+            );
+            return Err(FatError::Unsupported);
+        }
+        if (bps != 512 && bps as usize != MAX_SECTOR_SIZE)
+            || spc == 0
+            || spc & (spc - 1) != 0
+        {
             return Err(FatError::Unsupported);
         }
         if reserved == 0 || num_fats == 0 || num_fats > 4 || fat_size == 0 {
@@ -168,7 +186,7 @@ impl Fat32 {
         if root_cluster < 2 || root_cluster >= cluster_count + 2 {
             return Err(FatError::BadBpb);
         }
-        let fat_entries = (fat_size as u64) * 512 / 4;
+        let fat_entries = (fat_size as u64) * bps as u64 / 4;
         if fat_entries < cluster_count as u64 + 2 {
             return Err(FatError::BadBpb);
         }
@@ -179,7 +197,7 @@ impl Fat32 {
 
         let mut fs = Fat32 {
             dev,
-            bytes_per_sector: 512,
+            bytes_per_sector: bps,
             sectors_per_cluster: spc,
             reserved,
             num_fats,
@@ -288,12 +306,22 @@ impl Fat32 {
 
     // -- raw I/O ------------------------------------------------------------
 
+    #[inline]
+    fn bps(&self) -> usize {
+        self.bytes_per_sector as usize
+    }
+
     fn cluster_bytes(&self) -> u32 {
-        self.sectors_per_cluster as u32 * 512
+        self.sectors_per_cluster as u32 * self.bytes_per_sector as u32
     }
 
     fn entries_per_cluster(&self) -> u32 {
         self.cluster_bytes() / 32
+    }
+
+    /// Directory entries per BPB sector (16 for 512e, 128 for 4Kn).
+    fn entries_per_sector(&self) -> u32 {
+        self.bytes_per_sector as u32 / 32
     }
 
     fn valid_cluster(&self, c: u32) -> bool {
@@ -305,22 +333,24 @@ impl Fat32 {
             + (c as u64 - 2) * self.sectors_per_cluster as u64
     }
 
-    fn read_sector(&mut self, lba: u64, out: &mut [u8; 512]) -> Result<(), FatError> {
-        if lba >= self.total_sectors as u64 {
-            return Err(FatError::Corrupt);
-        }
-        self.dev.read_sectors(lba, 1, &mut out[..]).map_err(FatError::from)
-    }
-
-    fn write_sector(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), FatError> {
-        if self.dev.is_read_only() {
-            return Err(FatError::ReadOnly);
-        }
-        if lba >= self.total_sectors as u64 {
+    fn read_sector(&mut self, lba: u64, out: &mut [u8]) -> Result<(), FatError> {
+        if lba >= self.total_sectors as u64 || out.len() < self.bps() {
             return Err(FatError::Corrupt);
         }
         self.dev
-            .write_sectors(lba, 1, &data[..])
+            .read_sectors(lba, 1, &mut out[..self.bps()])
+            .map_err(FatError::from)
+    }
+
+    fn write_sector(&mut self, lba: u64, data: &[u8]) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if lba >= self.total_sectors as u64 || data.len() < self.bps() {
+            return Err(FatError::Corrupt);
+        }
+        self.dev
+            .write_sectors(lba, 1, &data[..self.bps()])
             .map_err(FatError::from)
     }
 
@@ -328,8 +358,9 @@ impl Fat32 {
 
     fn fat_sector(&self, cluster: u32) -> (u64, usize) {
         let entry = cluster as u64 * 4;
-        let sector = entry / 512;
-        let off = (entry % 512) as usize;
+        let bps = self.bytes_per_sector as u64;
+        let sector = entry / bps;
+        let off = (entry % bps) as usize;
         (self.reserved as u64 + sector, off)
     }
 
@@ -338,7 +369,7 @@ impl Fat32 {
             return Err(FatError::Corrupt);
         }
         let (sector, off) = self.fat_sector(cluster);
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
         self.read_sector(sector, &mut buf)?;
         let v = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
         Ok(v & FAT_MASK)
@@ -352,7 +383,7 @@ impl Fat32 {
             return Err(FatError::Corrupt);
         }
         let (sector, off) = self.fat_sector(cluster);
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
         // Update every FAT copy; this is the safe interoperable choice even
         // when BPB.ext_flags says mirroring is disabled.
         for copy in 0..self.num_fats as u32 {
@@ -467,10 +498,11 @@ impl Fat32 {
     }
 
     fn zero_cluster(&mut self, cluster: u32) -> Result<(), FatError> {
-        let zero = [0u8; 512];
+        let zero = [0u8; MAX_SECTOR_SIZE];
         let base = self.cluster_sector(cluster);
+        let bps = self.bps();
         for s in 0..self.sectors_per_cluster as u64 {
-            self.write_sector(base + s, &zero)?;
+            self.write_sector(base + s, &zero[..bps])?;
         }
         Ok(())
     }
@@ -482,7 +514,7 @@ impl Fat32 {
         if self.fsinfo_sector == 0 || self.fsinfo_sector as u32 >= self.reserved as u32 {
             return Ok(());
         }
-        let mut b = [0u8; 512];
+        let mut b = [0u8; MAX_SECTOR_SIZE];
         self.read_sector(self.fsinfo_sector as u64, &mut b)?;
         let a = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         let c = u32::from_le_bytes([b[0x1E4], b[0x1E5], b[0x1E6], b[0x1E7]]);
@@ -507,9 +539,9 @@ impl Fat32 {
 
     fn count_free(&mut self) -> Result<u32, FatError> {
         let mut free = 0u32;
-        let entries_per_sector = 128u32;
+        let entries_per_sector = self.bytes_per_sector as u32 / 4;
         let sectors = (self.cluster_count + 2).div_ceil(entries_per_sector);
-        let mut buf = [0u8; 512];
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
         for s in 0..sectors {
             let lba = self.reserved as u64 + s as u64;
             self.read_sector(lba, &mut buf)?;
@@ -533,7 +565,7 @@ impl Fat32 {
         if !self.fsinfo_valid || self.dev.is_read_only() {
             return Ok(());
         }
-        let mut b = [0u8; 512];
+        let mut b = [0u8; MAX_SECTOR_SIZE];
         let sec = self.fsinfo_sector as u64;
         self.read_sector(sec, &mut b)?;
         b[0x1E8..0x1EC].copy_from_slice(&self.free_clusters.to_le_bytes());
@@ -584,6 +616,7 @@ impl Fat32 {
             return Err(FatError::Corrupt);
         }
         let epc = self.entries_per_cluster();
+        let eps = self.entries_per_sector();
         let mut cluster = first_cluster;
         let mut prev = 0u32;
         let mut ordinal = 0u32;
@@ -596,11 +629,11 @@ impl Fat32 {
             guard += 1;
             let base = self.cluster_sector(cluster);
             for s in 0..self.sectors_per_cluster as u64 {
-                let mut sec = [0u8; 512];
+                let mut sec = [0u8; MAX_SECTOR_SIZE];
                 self.read_sector(base + s, &mut sec)?;
-                for i in 0..16usize {
+                for i in 0..eps as usize {
                     let off = i * 32;
-                    let slot = ordinal * epc + s as u32 * 16 + i as u32;
+                    let slot = ordinal * epc + s as u32 * eps + i as u32;
                     let first = sec[off];
                     if first == 0x00 {
                         return Ok(());
@@ -762,12 +795,13 @@ impl Fat32 {
 
     fn read_slot(&mut self, first_cluster: u32, index: u32) -> Result<([u8; 32], u64), FatError> {
         let epc = self.entries_per_cluster();
+        let eps = self.entries_per_sector();
         let ordinal = index / epc;
         let within = index % epc;
         let cluster = self.walk_chain(first_cluster, ordinal)?;
-        let sector = self.cluster_sector(cluster) + (within / 16) as u64;
-        let off = (within % 16) as usize * 32;
-        let mut sec = [0u8; 512];
+        let sector = self.cluster_sector(cluster) + (within / eps) as u64;
+        let off = (within % eps) as usize * 32;
+        let mut sec = [0u8; MAX_SECTOR_SIZE];
         self.read_sector(sector, &mut sec)?;
         let mut out = [0u8; 32];
         out.copy_from_slice(&sec[off..off + 32]);
@@ -781,12 +815,13 @@ impl Fat32 {
         entry: &[u8; 32],
     ) -> Result<(), FatError> {
         let epc = self.entries_per_cluster();
+        let eps = self.entries_per_sector();
         let ordinal = index / epc;
         let within = index % epc;
         let cluster = self.walk_chain(first_cluster, ordinal)?;
-        let sector = self.cluster_sector(cluster) + (within / 16) as u64;
-        let off = (within % 16) as usize * 32;
-        let mut sec = [0u8; 512];
+        let sector = self.cluster_sector(cluster) + (within / eps) as u64;
+        let off = (within % eps) as usize * 32;
+        let mut sec = [0u8; MAX_SECTOR_SIZE];
         self.read_sector(sector, &mut sec)?;
         sec[off..off + 32].copy_from_slice(entry);
         self.write_sector(sector, &sec)
@@ -803,6 +838,7 @@ impl Fat32 {
 
     fn find_free_run(&mut self, dir_cluster: u32, needed: u32) -> Result<u32, FatError> {
         let epc = self.entries_per_cluster();
+        let eps = self.entries_per_sector();
         if needed == 0 || needed > epc {
             return Err(FatError::NameTooLong);
         }
@@ -819,13 +855,13 @@ impl Fat32 {
             let mut run = 0u32;
             let mut run_start = 0u32;
             for s in 0..self.sectors_per_cluster as u64 {
-                let mut sec = [0u8; 512];
+                let mut sec = [0u8; MAX_SECTOR_SIZE];
                 self.read_sector(base + s, &mut sec)?;
-                for i in 0..16usize {
+                for i in 0..eps as usize {
                     let first = sec[i * 32];
                     if first == 0x00 || first == 0xE5 {
                         if run == 0 {
-                            run_start = ordinal * epc + s as u32 * 16 + i as u32;
+                            run_start = ordinal * epc + s as u32 * eps + i as u32;
                         }
                         run += 1;
                         if run >= needed {
@@ -1047,17 +1083,18 @@ impl Fat32 {
         let mut done = 0usize;
         let mut pos_in_cluster = offset % cbytes;
         let mut prev = 0u32;
+        let bps = self.bytes_per_sector as u32;
         // A valid chain needs at most ceil(bytes-left / cluster_bytes)+1
         // clusters.  Anything longer is a cycle or over-allocation; stop
         // before a self-loop can spin through the whole FAT.
         let mut hops = ((n as u32 + cbytes - 1) / cbytes) + 2;
         while done < n {
-            let sector_off = pos_in_cluster / 512;
-            let within = (pos_in_cluster % 512) as usize;
+            let sector_off = pos_in_cluster / bps;
+            let within = (pos_in_cluster % bps) as usize;
             let sector = self.cluster_sector(cluster) + sector_off as u64;
-            let mut sec = [0u8; 512];
+            let mut sec = [0u8; MAX_SECTOR_SIZE];
             self.read_sector(sector, &mut sec)?;
-            let chunk = cmp::min(512 - within, n - done);
+            let chunk = cmp::min(bps as usize - within, n - done);
             out[done..done + chunk].copy_from_slice(&sec[within..within + chunk]);
             done += chunk;
             pos_in_cluster += chunk as u32;
@@ -1093,6 +1130,7 @@ impl Fat32 {
         let mut prev = 0u32;
         let mut done = 0usize;
         let cbytes = self.cluster_bytes() as usize;
+        let bps = self.bps();
         while done < data.len() {
             let c = match self.alloc_cluster() {
                 Ok(c) => c,
@@ -1115,12 +1153,12 @@ impl Fat32 {
             }
             let base = self.cluster_sector(c);
             for s in 0..self.sectors_per_cluster as usize {
-                let off = done + s * 512;
+                let off = done + s * bps;
                 if off >= data.len() {
                     break;
                 }
-                let mut sec = [0u8; 512];
-                let n = cmp::min(512, data.len() - off);
+                let mut sec = [0u8; MAX_SECTOR_SIZE];
+                let n = cmp::min(bps, data.len() - off);
                 sec[..n].copy_from_slice(&data[off..off + n]);
                 if let Err(e) = self.write_sector(base + s as u64, &sec) {
                     let _ = self.free_chain(first);

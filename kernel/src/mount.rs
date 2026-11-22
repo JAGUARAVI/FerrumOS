@@ -332,15 +332,21 @@ pub fn probe_kind(volume: usize) -> Option<FsKind> {
 }
 
 fn detect_kind(volume: usize) -> Option<FsKind> {
-    let mut b = [0u8; 512];
-    if block::read_sectors(volume, 0, 1, &mut b).is_err() {
+    let v = block::volume(volume)?;
+    let dev = block::device(v.dev as usize)?;
+    let ss = dev.sector_size as usize;
+    if !block::valid_sector_size(ss) {
+        return None;
+    }
+    let mut b = [0u8; block::MAX_SECTOR_SIZE];
+    if block::read_sectors(volume, 0, 1, &mut b[..ss]).is_err() {
         return None;
     }
     if &b[0..8] == b"FERRFS01" {
         return Some(FsKind::FerrumFs);
     }
     // FerrumFS2 starts every volume with a 4 KiB superblock slot; the magic is
-    // at byte 0, so the first 512-byte sector is enough to probe it.
+    // at byte 0, so the first logical sector is enough to probe it.
     if &b[0..8] == b"FFS2\r\n\0\0" {
         return Some(FsKind::FerrumFs2);
     }
@@ -349,7 +355,7 @@ fn detect_kind(volume: usize) -> Option<FsKind> {
         let spc = b[0x0D];
         let fat32 = u32::from_le_bytes([b[0x24], b[0x25], b[0x26], b[0x27]]);
         let root = u32::from_le_bytes([b[0x2C], b[0x2D], b[0x2E], b[0x2F]]);
-        if bps == 512 && spc != 0 && spc & (spc - 1) == 0 && fat32 != 0 && root >= 2 {
+        if bps as usize == ss && spc != 0 && spc & (spc - 1) == 0 && fat32 != 0 && root >= 2 {
             return Some(FsKind::Fat32);
         }
     }
@@ -428,7 +434,7 @@ pub fn create(
     })?;
     let vol = block::volume(volume).ok_or(Error::NoDevice)?;
     let devinfo = block::device(vol.dev as usize).ok_or(Error::NoDevice)?;
-    if devinfo.sector_size != 512 {
+    if !block::valid_sector_size(devinfo.sector_size as usize) {
         return Err(Error::Unsupported);
     }
     let fs_kind = match kind {
@@ -440,10 +446,26 @@ pub fn create(
         }
         None => detect_kind(volume).ok_or(Error::Unsupported)?,
     };
-    if fs_kind == FsKind::FerrumFs2 && vol.sectors % 8 != 0 {
-        // The FFS2 format block is 4 KiB; a volume that is not a whole number
-        // of 4 KiB blocks cannot be addressed safely.
-        return Err(Error::Invalid);
+    if fs_kind == FsKind::FerrumFs {
+        // FerrumFS1 stores block numbers as eight 512-byte sectors and its
+        // superblock has no logical-sector-size field.  Mounting a 4Kn volume
+        // would address the wrong bytes, so refuse it explicitly.
+        if devinfo.sector_size != 512 {
+            crate::kprintln!(
+                "mount: FerrumFS1 requires 512-byte logical sectors; {} reports {}-byte sectors (4Kn), refusing",
+                devinfo.name_str(),
+                devinfo.sector_size
+            );
+            return Err(Error::Unsupported);
+        }
+    }
+    if fs_kind == FsKind::FerrumFs2 {
+        let block_sectors = 4096u64 / devinfo.sector_size as u64;
+        if block_sectors == 0 || vol.sectors % block_sectors != 0 {
+            // The FFS2 format block is 4 KiB; a volume that is not a whole
+            // number of 4 KiB blocks cannot be addressed safely.
+            return Err(Error::Invalid);
+        }
     }
     if let Some(name) = snapshot {
         if fs_kind != FsKind::FerrumFs2 {

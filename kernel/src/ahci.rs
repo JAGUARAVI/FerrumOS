@@ -452,9 +452,13 @@ impl Port {
         if (id[106] & 0xD000) == 0x5000 {
             let words = (id[117] as u32) | ((id[118] as u32) << 16);
             let bytes = words.saturating_mul(2);
-            if bytes.is_power_of_two() && (512..=4096).contains(&bytes) {
-                sector_size = bytes;
+            // The block/filesystem layer implements exactly 512- and
+            // 4096-byte logical sectors.  Refuse other reported geometries
+            // instead of silently treating them as 512-byte media.
+            if bytes != 512 && bytes != 4096 {
+                return Err(AhciError::BadRequest);
             }
+            sector_size = bytes;
         }
 
         let mut model = [0u8; 41];

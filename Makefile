@@ -67,9 +67,9 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-usb-storage test-usb-hub test-nativejs test-dom test-security gui screenshot verify clean distclean help
+        test-usb-storage test-usb-hub test-net-sockets test-nativejs test-dom test-security gui screenshot verify clean distclean help
 
 # ---- primary targets -----------------------------------------------------
 
@@ -402,6 +402,10 @@ test-fs-ahci: $(BIOS_IMG) hostfs
 	@echo "== negative FAT32 validation tests (q35)"
 	@set -eu; python3 tests/fs/fat_negative_test.py
 
+test-4kn: $(BIOS_IMG) ffs2-tools
+	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
+	@set -eu; python3 tests/fs/4kn_test.py
+
 test-gui: $(BIOS_IMG)
 	@echo "== desktop test (BIOS)"
 	@set -eu; python3 user/gui/test_gui.py \
@@ -503,6 +507,7 @@ help:
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
 	@echo "  make test-ffs2-snap FerrumFS2 persistent snapshot test"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
+	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-security security regression (K-01..K-04)"

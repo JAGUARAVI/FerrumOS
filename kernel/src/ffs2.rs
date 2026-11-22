@@ -5,8 +5,9 @@
 //! dependency).  This file is the read path and VFS glue; the COW write
 //! transaction lives in [`crate::ffs2_rw`].
 //!
-//! * [`Ffs2Dev`] adapts a [`VolumeDevice`] (512-byte sectors) to the core's
-//!   4096-byte [`ffs2_core::BlockDevice`] trait, eight sectors per block.
+//! * [`Ffs2Dev`] adapts a [`VolumeDevice`] (512-byte or 4096-byte logical
+//!   sectors) to the core's 4096-byte [`ffs2_core::BlockDevice`] trait, eight
+//!   sectors per block on 512e media and one on 4Kn media.
 //! * [`Fs2`] keeps the validated superblock/root descriptors and implements
 //!   `stat`, `lookup`, `readdir`, extent/inline reads and the mutating VFS
 //!   entry points (`replace_file`, `write_at`, `truncate`, `create_entry`,
@@ -115,6 +116,16 @@ impl Ffs2Dev {
         self.vol.sector_count()
     }
 
+    /// Logical sectors per 4 KiB FFS2 block (8 on 512e, 1 on 4Kn).
+    fn sectors_per_block(&self) -> u64 {
+        let ss = self.vol.sector_size() as u64;
+        if ss == 0 {
+            0
+        } else {
+            BLOCK_SIZE as u64 / ss
+        }
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.vol.is_read_only()
     }
@@ -122,15 +133,16 @@ impl Ffs2Dev {
 
 impl BlockDevice for Ffs2Dev {
     fn block_count(&self) -> u64 {
-        self.vol.sector_count() / 8
+        self.vol.sector_count() / self.sectors_per_block().max(1)
     }
 
     fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), IoError> {
-        if lba >= self.block_count() {
+        let spb = self.sectors_per_block();
+        if spb == 0 || lba >= self.block_count() {
             return Err(IoError::new("read", lba, 34));
         }
         self.vol
-            .read_sectors(lba * 8, 8, &mut buf[..])
+            .read_sectors(lba * spb, spb as u32, &mut buf[..])
             .map_err(|e| IoError::new("read", lba, blk_code(e)))
     }
 
@@ -138,11 +150,12 @@ impl BlockDevice for Ffs2Dev {
         if self.vol.is_read_only() {
             return Err(IoError::new("write", lba, 30));
         }
-        if lba >= self.block_count() {
+        let spb = self.sectors_per_block();
+        if spb == 0 || lba >= self.block_count() {
             return Err(IoError::new("write", lba, 34));
         }
         self.vol
-            .write_sectors(lba * 8, 8, &buf[..])
+            .write_sectors(lba * spb, spb as u32, &buf[..])
             .map_err(|e| IoError::new("write", lba, blk_code(e)))
     }
 
@@ -226,11 +239,13 @@ pub struct Fs2 {
 
 impl Fs2 {
     /// Open and structurally validate a FerrumFS2 volume.  The input volume
-    /// must be a multiple of eight 512-byte sectors (the 4 KiB format block).
+    /// must be a whole number of 4 KiB format blocks: eight 512-byte logical
+    /// sectors or one 4096-byte logical sector.
     /// `rw` requests a writable mount; it fails closed (EIO/EROFS) rather than
     /// downgrading silently.
     pub fn mount(vol: VolumeDevice, rw: bool) -> Result<Fs2, Error> {
-        if vol.sector_count() % 8 != 0 {
+        let ss = vol.sector_size() as u64;
+        if (ss != 512 && ss != 4096) || vol.sector_count() % (BLOCK_SIZE as u64 / ss) != 0 {
             return Err(Error::Invalid);
         }
         let mut dev = Ffs2Dev::new(vol);

@@ -55,9 +55,10 @@ The user's explicit steering for this repository:
   `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
-  `make test-fs`, `make test-net`, `make test-linux`, `make test-threads`,
-  `make test-browser`, `make test-usb`, `make test-usb-storage`,
-  `make test-usb-hub`, `make test-net-sockets`, `make test-nativejs`,
+  `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
+  `make test-threads`, `make test-browser`, `make test-usb`,
+  `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
+  `make test-nativejs`,
   `make test-dom`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa or DOM; run the matching target for the subsystem you changed.
@@ -206,10 +207,13 @@ The user's explicit steering for this repository:
   (BOT): SCSI INQUIRY, TUR, REQUEST SENSE, READ CAPACITY(10)/(16),
   READ(10)/(16), WRITE(10)/(16) and SYNCHRONIZE CACHE. Storage registers as
   `usb0`.. in the block layer with MBR/GPT scan and mounts through the VFS
-  (`make test-usb-storage`); 512-byte logical sectors only (4Kn is rejected),
-  one LUN. Hubs are enumerated with the class descriptor, downstream port
-  power/reset and xHCI route strings; high-speed hubs get TT slot/port fields
-  for low/full-speed children (multi-TT hubs run in single-TT alt 0). The PIT
+  (`make test-usb-storage`); the USB BOT path is 512-byte logical sectors only
+  (4Kn USB is rejected), one LUN.  The shared block layer handles NVMe and
+  AHCI 4Kn; `make test-4kn` exercises 4Kn NVMe and records the QEMU 8.2
+  `ide-hd` 4K-LBA limitation. Hubs are enumerated with the class descriptor,
+  downstream port power/reset and xHCI route strings; high-speed hubs get TT
+  slot/port fields for low/full-speed children (multi-TT hubs run in
+  single-TT alt 0). The PIT
   polls root `PORTSC` and hub `GET_PORT_STATUS`, hot-adds/removes HID and
   storage, and disables slots. Mounted storage removal reports EBUSY (explicit
   `usb remove`) or keeps the block device OFFLINE (physical unplug); see
@@ -232,8 +236,12 @@ The user's explicit steering for this repository:
 - FerrumFS1 is the current on-disk format; the VFS mount table + FAT32 and
   block-device layer are an active workstream. The block layer scans MBR and
   GPT (protective MBR, primary/backup header and entry CRC, type-GUID mapping);
-  backup-header recovery works, but 4Kn and hotplug do not. FAT32 is the ESP/interchange
-  format; `/disk` remains FerrumFS1 until the mount layer lands.
+  backup-header recovery works.  Logical sectors may be 512 or 4096 bytes:
+  GPT/MBR LBAs are in device logical sectors, FAT32 requires a matching 4K BPB,
+  FFS2 maps one 4K block per 4Kn LBA, and FerrumFS1 is refused on 4Kn (it is
+  512-byte-only).  USB BOT remains 512-byte-only; hotplug is still limited to
+  USB.  FAT32 is the ESP/interchange format; `/disk` remains FerrumFS1 until
+  the mount layer lands.  See `docs/4KN.md` and `make test-4kn`.
 - `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
   superblock ring, variable-key B-tree, extents, and a 21-check corruption
