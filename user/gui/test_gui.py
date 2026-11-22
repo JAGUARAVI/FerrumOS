@@ -996,7 +996,9 @@ def run(args) -> int:
 
         sess.serial.drain(0.2)
         before = d.px
-        d.click(fx + 80, row_y(2))  # /etc at the root listing
+        # Root directories sort as bin, dev, disk, esp, etc, mnt, tmp ...
+        # (the old row 2 was /etc before /disk and /esp were added).
+        d.click(fx + 80, row_y(4))  # /etc at the current root listing
         diff = d.wait_region_change(before, (fx, fy, fx + fw, fy + fh), 200, timeout=10)
         px = shot("gui-22-files-etc")
         note(f"  /etc listing changed pixels={diff}")

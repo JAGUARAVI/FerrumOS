@@ -63,6 +63,7 @@ reports but are part of the verified baseline.
 | L6 | Linux path/dir/resource syscalls | `getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`, `prctl`, `getrusage`, `sysinfo`; glibc `at_probe` PASS (DIR/AT/PRCTL/RUSAGE/SYSINFO) |
 | L7 | SNTP wall-clock sync | `ntp host[:port]`, mode-3 request/mode-4 reply, `rtc::set_unix`; `tests/net/ntp_test.py` fixes date to 2026-07-01 and checks `date` |
 | L8 | statx/getcpu/membarrier/affinity | Linux `statx`, `getcpu`, `membarrier(QUERY)`, `sched_setaffinity`; glibc `statx_probe` PASS (`size=785456 mode=100644 mask=7ff`) |
+| L9 | Desktop terminal filesystem + Files preview | `touch`/`mv`/`mkdir`/`rm` in the GUI terminal via native syscalls; Files `/etc` preview; `user/gui/test_gui.py` **PASS** (55+ checks) |
 
 ## Cross-cutting findings from reports
 
