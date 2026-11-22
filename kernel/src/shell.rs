@@ -213,7 +213,8 @@ fn execute(text: &str) {
             crate::kprintln!("  selftest             run the built-in test suite");
             crate::kprintln!("  net                  MAC, link, IPv4, gateway, DNS and counters");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
-            crate::kprintln!("  usb                  xHCI controller, ports and HID devices");
+            crate::kprintln!("  usb                  xHCI controller, HID and mass-storage devices");
+            crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
             crate::kprintln!("  ping <ip>            send 3 ICMP echo requests");
             crate::kprintln!("  resolve <host>       DNS A record lookup");
@@ -466,7 +467,7 @@ fn execute(text: &str) {
             }
         }
         "nvme" => crate::nvme::command(&args[1..n]),
-        "usb" => crate::usb::shell_info(),
+        "usb" => crate::usb::shell_command(&args[1..n]),
         "ahci" => crate::ahci::shell(&args[..n]),
         "ping" => {
             if n > 1 {

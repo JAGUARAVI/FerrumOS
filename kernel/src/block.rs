@@ -15,6 +15,7 @@
 use crate::ata::{Ata, SECTOR_SIZE};
 use crate::ferrumfs::{BlockDevice, BlockError as FsBlockError, BLOCK_SIZE};
 use crate::sync::IrqSpinLock;
+use crate::kprintln;
 
 pub const MAX_DEVICES: usize = 8;
 pub const MAX_VOLUMES: usize = 32;
@@ -40,6 +41,8 @@ pub enum DeviceKind {
     /// AHCI port number stored in `Px` registers (not a disk ordinal).
     Ahci { port: u8 },
     Nvme,
+    /// USB mass storage (BOT) slot in `usb::STORAGE`.
+    Usb { index: u8 },
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +134,16 @@ fn aligned_sector(raw: &mut [u8]) -> Option<&mut [u8]> {
     unsafe { Some(core::slice::from_raw_parts_mut(raw.as_mut_ptr().add(off), SECTOR_SIZE)) }
 }
 
+fn map_usb_error(e: crate::usb::StorageError) -> BlockError {
+    match e {
+        crate::usb::StorageError::NoDevice => BlockError::NoDevice,
+        crate::usb::StorageError::OutOfRange => BlockError::OutOfRange,
+        crate::usb::StorageError::Unsupported => BlockError::Unsupported,
+        crate::usb::StorageError::ReadOnly => BlockError::ReadOnly,
+        crate::usb::StorageError::Io => BlockError::Io,
+    }
+}
+
 #[inline]
 fn ata_index(channel: u8, drive: u8) -> usize {
     channel as usize * 2 + drive as usize
@@ -172,6 +185,83 @@ impl Device {
                 out[..SECTOR_SIZE].copy_from_slice(tmp);
                 Ok(())
             }
+            DeviceKind::Usb { index } => {
+                crate::usb::storage_read(index as usize, lba, 1, out)
+                    .map_err(map_usb_error)
+            }
+        }
+    }
+
+    /// Read a range of 512-byte sectors.  USB storage submits one bounded SCSI
+    /// command per up-to-64-KiB burst; the other controllers keep their
+    /// per-sector primitive (ATA PIO already batches internally).
+    fn read_extent(&self, lba: u64, count: u32, out: &mut [u8]) -> Result<(), BlockError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.sector_size != SECTOR_SIZE as u16 {
+            return Err(BlockError::Unsupported);
+        }
+        let bytes = count as usize * SECTOR_SIZE;
+        if out.len() < bytes {
+            return Err(BlockError::Unsupported);
+        }
+        let end = lba.checked_add(count as u64).ok_or(BlockError::OutOfRange)?;
+        if end > self.sectors {
+            return Err(BlockError::OutOfRange);
+        }
+        match self.kind {
+            DeviceKind::Usb { index } => {
+                crate::usb::storage_read(index as usize, lba, count, &mut out[..bytes])
+                    .map_err(map_usb_error)
+            }
+            _ => {
+                let mut pos = 0usize;
+                let mut n = 0u64;
+                while n < count as u64 {
+                    self.read_sector(lba + n, &mut out[pos..pos + SECTOR_SIZE])?;
+                    pos += SECTOR_SIZE;
+                    n += 1;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Write a range of 512-byte sectors (see [`Device::read_extent`]).
+    fn write_extent(&self, lba: u64, count: u32, data: &[u8]) -> Result<(), BlockError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.read_only {
+            return Err(BlockError::ReadOnly);
+        }
+        if self.sector_size != SECTOR_SIZE as u16 {
+            return Err(BlockError::Unsupported);
+        }
+        let bytes = count as usize * SECTOR_SIZE;
+        if data.len() < bytes {
+            return Err(BlockError::Unsupported);
+        }
+        let end = lba.checked_add(count as u64).ok_or(BlockError::OutOfRange)?;
+        if end > self.sectors {
+            return Err(BlockError::OutOfRange);
+        }
+        match self.kind {
+            DeviceKind::Usb { index } => {
+                crate::usb::storage_write(index as usize, lba, count, &data[..bytes])
+                    .map_err(map_usb_error)
+            }
+            _ => {
+                let mut pos = 0usize;
+                let mut n = 0u64;
+                while n < count as u64 {
+                    self.write_sector(lba + n, &data[pos..pos + SECTOR_SIZE])?;
+                    pos += SECTOR_SIZE;
+                    n += 1;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -207,6 +297,10 @@ impl Device {
                 tmp.copy_from_slice(&data[..SECTOR_SIZE]);
                 crate::nvme::write_sector(lba, tmp).map_err(|_| BlockError::Io)
             }
+            DeviceKind::Usb { index } => {
+                crate::usb::storage_write(index as usize, lba, 1, data)
+                    .map_err(map_usb_error)
+            }
         }
     }
 
@@ -221,6 +315,8 @@ impl Device {
             }
             DeviceKind::Ahci { .. } => Ok(()),
             DeviceKind::Nvme => crate::nvme::flush().map_err(|_| BlockError::Io),
+            DeviceKind::Usb { index } => crate::usb::storage_flush(index as usize)
+                .map_err(map_usb_error),
         }
     }
 }
@@ -327,6 +423,29 @@ pub fn init() -> bool {
         if crate::nvme::sector_count() > 0 {
             let name = "nvme0";
             add_device(DeviceKind::Nvme, crate::nvme::sector_count(), crate::nvme::sector_size() as u16, name);
+        }
+
+        // USB mass storage was probed by usb::init() earlier in boot.  Slots
+        // with a rejected device (4Kn, non-direct-access) are holes and are
+        // skipped; the slot index is the stable `usbN` identity.
+        for i in 0..crate::usb::storage_slots() {
+            if let Some(info) = crate::usb::storage_info(i) {
+                if info.sector_size != SECTOR_SIZE as u32 {
+                    kprintln!(
+                        "  blk: usb{} sector size {} is unsupported, skipped",
+                        i,
+                        info.sector_size
+                    );
+                    continue;
+                }
+                let name = format_two("usb", i, &mut name_buf);
+                add_device(
+                    DeviceKind::Usb { index: i as u8 },
+                    info.sectors,
+                    info.sector_size as u16,
+                    name,
+                );
+            }
         }
 
         // Partition scan.  A protective MBR plus a valid GPT exposes the GPT
@@ -779,12 +898,7 @@ pub fn read_sectors(
     }
     let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
-    let mut pos = 0usize;
-    for n in 0..count as u64 {
-        dev.read_sector(base + n, &mut out[pos..pos + SECTOR_SIZE])?;
-        pos += SECTOR_SIZE;
-    }
-    Ok(())
+    dev.read_extent(base, count, &mut out[..bytes])
 }
 
 pub fn write_sectors(
@@ -807,12 +921,7 @@ pub fn write_sectors(
     }
     let dev = device(v.dev as usize).ok_or(BlockError::NoDevice)?;
     let base = v.start_lba.checked_add(lba).ok_or(BlockError::OutOfRange)?;
-    let mut pos = 0usize;
-    for n in 0..count as u64 {
-        dev.write_sector(base + n, &data[pos..pos + SECTOR_SIZE])?;
-        pos += SECTOR_SIZE;
-    }
-    Ok(())
+    dev.write_extent(base, count, &data[..bytes])
 }
 
 pub fn flush(volume_index: usize) -> Result<(), BlockError> {

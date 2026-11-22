@@ -7,10 +7,13 @@
 //! command/event-ring protocol.  Interrupts, MSI/MSI-X and the IOAPIC are not
 //! used: the PIT tick calls [`poll`] at 1 kHz, which drains the event ring.
 //!
-//! Supported devices are HID boot keyboards and boot mice, plus absolute HID
-//! pointer reports (QEMU `usb-tablet`).  One interrupt-IN endpoint per device
-//! is configured and kept queued with normal TRBs.  Hubs, hotplug, isochronous
-//! endpoints and USB storage are explicitly out of scope.
+//! Supported devices are HID boot keyboards and boot mice, absolute HID
+//! pointer reports (QEMU `usb-tablet`), and USB mass storage using the
+//! Bulk-Only Transport (BOT) with the SCSI transparent command set.  HID
+//! devices get one interrupt-IN endpoint kept queued with normal TRBs;
+//! storage devices get a bulk-IN + bulk-OUT pair, BOT command/status/data
+//! stages and one LUN.  Hubs, hotplug, isochronous endpoints, multiple LUNs,
+//! 4 KiB logical sectors and USB-attached SATA bridges are out of scope.
 //!
 //! All DMA memory is allocated from the physical page allocator, which the
 //! kernel identity-maps, so physical and virtual addresses are equal for
@@ -18,6 +21,7 @@
 
 use crate::pci::{self, PciDevice};
 use crate::pmm;
+use crate::sync::IrqSpinLock;
 use crate::usb_hid::{self, HidLayout, HidState};
 use crate::vmm;
 use crate::kprintln;
@@ -34,6 +38,35 @@ const EP0_TRBS: usize = 16;
 const HID_TRBS: usize = 8;
 const REPORT_STRIDE: usize = 64;
 const CTL_BUF_SIZE: usize = 1024;
+
+// ---- USB mass storage (BOT) --------------------------------------------
+const STORAGE_SLOTS: usize = 4;
+const STORAGE_TRBS: usize = 16;
+/// One BOT data stage is bounded to 64 KiB of bounce buffer.  Larger block
+/// requests are split into bounded SCSI READ/WRITE commands.
+const STORAGE_DATA_PAGES: usize = 16;
+const STORAGE_DATA_SIZE: usize = STORAGE_DATA_PAGES * 4096;
+const STORAGE_MAX_SECTORS: u32 = (STORAGE_DATA_SIZE / 512) as u32;
+const STORAGE_TIMEOUT_MS: u64 = 5000;
+
+const BOT_CBW_SIGNATURE: u32 = 0x4342_5355; // "USBC" on the wire
+const BOT_CSW_SIGNATURE: u32 = 0x5342_5355; // "USBS" on the wire
+
+const USB_CLASS_MASS_STORAGE: u8 = 0x08;
+const MS_SUBCLASS_SCSI: u8 = 0x06;
+const MS_PROTOCOL_BOT: u8 = 0x50;
+
+const SCSI_TEST_UNIT_READY: u8 = 0x00;
+const SCSI_REQUEST_SENSE: u8 = 0x03;
+const SCSI_INQUIRY: u8 = 0x12;
+const SCSI_READ_CAPACITY10: u8 = 0x25;
+const SCSI_READ10: u8 = 0x28;
+const SCSI_WRITE10: u8 = 0x2a;
+const SCSI_SYNC_CACHE10: u8 = 0x35;
+const SCSI_READ16: u8 = 0x88;
+const SCSI_WRITE16: u8 = 0x8a;
+const SCSI_SERVICE_ACTION_IN16: u8 = 0x9e;
+const SCSI_READ_CAPACITY16_SA: u8 = 0x10;
 
 // ---- capability register offsets (from BAR0) ----------------------------
 const CAP_HCIVERSION: u32 = 0x02;
@@ -108,6 +141,9 @@ const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDR_DEV: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVAL_CONTEXT: u32 = 13;
+const TRB_RESET_EP: u32 = 14;
+const TRB_STOP_EP: u32 = 15;
+const TRB_SET_DEQ: u32 = 16;
 const TRB_TRANSFER_EVENT: u32 = 32;
 const TRB_COMMAND_EVENT: u32 = 33;
 const TRB_PORT_EVENT: u32 = 34;
@@ -143,6 +179,13 @@ const REQ_GET_DESCRIPTOR: u8 = 0x06;
 const REQ_SET_CONFIGURATION: u8 = 0x09;
 const REQ_SET_IDLE: u8 = 0x0A;
 const REQ_SET_PROTOCOL: u8 = 0x0B;
+const REQ_CLEAR_FEATURE: u8 = 0x01;
+const REQ_GET_MAX_LUN: u8 = 0xFE;
+const REQ_BOT_RESET: u8 = 0xFF;
+
+// ---- xHCI endpoint types (Table 6-9) -----------------------------------
+const EP_TYPE_BULK_OUT: u32 = 2;
+const EP_TYPE_BULK_IN: u32 = 6;
 
 #[derive(Clone, Copy)]
 enum UsbError {
@@ -156,6 +199,9 @@ enum UsbError {
     Transfer(u8),
     Command(u8),
     NoDevice,
+    StorageFail,
+    Protocol,
+    Unsupported,
 }
 
 impl UsbError {
@@ -186,6 +232,9 @@ impl UsbError {
                 _ => "command failed",
             },
             UsbError::NoDevice => "no device",
+            UsbError::StorageFail => "SCSI command failed",
+            UsbError::Protocol => "BOT protocol error",
+            UsbError::Unsupported => "unsupported device",
         }
     }
 }
@@ -299,6 +348,19 @@ impl Ring {
     }
 }
 
+/// Write one bulk endpoint context into the shared input context.
+unsafe fn ep_ctx_write(in_ctx: u64, cs: u32, dci: u8, ty: u32, maxp: u16, ring_pa: u64) {
+    let ep = (in_ctx + (dci as u64 + 1) * cs as u64) as *mut u32;
+    write_volatile(ep, 0);
+    write_volatile(
+        ep.add(1),
+        (ty << 3) | (3 << 1) | ((maxp as u32) << 16),
+    );
+    write_volatile(ep.add(2), (ring_pa as u32) | 1);
+    write_volatile(ep.add(3), (ring_pa >> 32) as u32);
+    write_volatile(ep.add(4), maxp as u32);
+}
+
 #[derive(Clone, Copy)]
 struct Setup {
     bm: u8,
@@ -366,6 +428,8 @@ struct UsbDev {
     ep0_maxp: u16,
     ep0: Ring,
     dev_ctx_pa: u64,
+    is_storage: bool,
+    storage_ok: bool,
 }
 
 impl UsbDev {
@@ -398,8 +462,144 @@ impl UsbDev {
             ep0_maxp: 8,
             ep0: Ring::empty(),
             dev_ctx_pa: 0,
+            is_storage: false,
+            storage_ok: false,
         }
     }
+}
+
+/// One USB mass-storage device using Bulk-Only Transport.  The xHCI device
+/// slot lives in `Controller.devices[dev]`; the two endpoint rings and the
+/// DMA bounce buffers are private to this record.
+#[derive(Clone, Copy)]
+struct Storage {
+    used: bool,
+    dev: usize,
+    slot: u8,
+    iface: u8,
+    lun: u8,
+    in_addr: u8,
+    out_addr: u8,
+    in_dci: u8,
+    out_dci: u8,
+    in_maxp: u16,
+    out_maxp: u16,
+    in_ring: Ring,
+    out_ring: Ring,
+    cbw_pa: u64,
+    csw_pa: u64,
+    data_pa: u64,
+    tag: u32,
+    sectors: u64,
+    sector_size: u32,
+    use_lba16: bool,
+    inq: [u8; 36],
+    last_sense: [u8; 18],
+    sense_valid: bool,
+    errors: u32,
+}
+
+impl Storage {
+    const fn empty() -> Self {
+        Storage {
+            used: false,
+            dev: 0,
+            slot: 0,
+            iface: 0,
+            lun: 0,
+            in_addr: 0,
+            out_addr: 0,
+            in_dci: 0,
+            out_dci: 0,
+            in_maxp: 0,
+            out_maxp: 0,
+            in_ring: Ring::empty(),
+            out_ring: Ring::empty(),
+            cbw_pa: 0,
+            csw_pa: 0,
+            data_pa: 0,
+            tag: 0,
+            sectors: 0,
+            sector_size: 0,
+            use_lba16: false,
+            inq: [0; 36],
+            last_sense: [0; 18],
+            sense_valid: false,
+            errors: 0,
+        }
+    }
+
+    fn vendor(&self) -> &str {
+        trim_fixed(&self.inq[8..16])
+    }
+
+    fn product(&self) -> &str {
+        trim_fixed(&self.inq[16..32])
+    }
+}
+
+/// A registered storage snapshot for the block layer.  Kept allocation-free:
+/// the block layer copies the three scalars it needs.
+#[derive(Clone, Copy)]
+pub struct StorageInfo {
+    pub sectors: u64,
+    pub sector_size: u32,
+    pub read_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageError {
+    NoDevice,
+    OutOfRange,
+    Unsupported,
+    Io,
+    ReadOnly,
+}
+
+fn trim_fixed(bytes: &[u8]) -> &str {
+    let mut end = bytes.len();
+    while end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == 0) {
+        end -= 1;
+    }
+    let mut start = 0usize;
+    while start < end && bytes[start] == b' ' {
+        start += 1;
+    }
+    core::str::from_utf8(&bytes[start..end]).unwrap_or("?")
+}
+
+/// Build a READ(10)/WRITE(10) or READ(16)/WRITE(16) CDB.  Returns the CDB
+/// length (10 or 16).  `sectors` is capped by the caller to the DMA bounce
+/// buffer size, so the 16-bit READ(10) length field cannot overflow.
+fn build_rw_cdb(cdb: &mut [u8; 16], lba: u64, sectors: u32, write: bool, use16: bool) -> usize {
+    cdb.fill(0);
+    if use16 {
+        cdb[0] = if write { SCSI_WRITE16 } else { SCSI_READ16 };
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[10..14].copy_from_slice(&sectors.to_be_bytes());
+        16
+    } else {
+        cdb[0] = if write { SCSI_WRITE10 } else { SCSI_READ10 };
+        cdb[2..6].copy_from_slice(&(lba as u32).to_be_bytes());
+        cdb[7..9].copy_from_slice(&(sectors as u16).to_be_bytes());
+        10
+    }
+}
+
+fn sense_key(s: &Storage) -> u8 {
+    if s.sense_valid {
+        s.last_sense[2] & 0x0f
+    } else {
+        0
+    }
+}
+
+fn sense_retryable(s: &Storage) -> bool {
+    if !s.sense_valid {
+        return false;
+    }
+    let key = s.last_sense[2] & 0x0f;
+    key == 2 || key == 6
 }
 
 struct Controller {
@@ -432,6 +632,12 @@ struct Controller {
     ctl_slot: u8,
     ctl_code: u8,
     ctl_residual: u32,
+    bulk_done: bool,
+    bulk_slot: u8,
+    bulk_dci: u8,
+    bulk_pa: u64,
+    bulk_code: u8,
+    bulk_residual: u32,
     devices: [UsbDev; MAX_DEVS],
     ndev: usize,
     stage: &'static str,
@@ -469,6 +675,12 @@ impl Controller {
             ctl_slot: 0,
             ctl_code: 0,
             ctl_residual: 0,
+            bulk_done: false,
+            bulk_slot: 0,
+            bulk_dci: 0,
+            bulk_pa: 0,
+            bulk_code: 0,
+            bulk_residual: 0,
             devices: [UsbDev::empty(); MAX_DEVS],
             ndev: 0,
             stage: "probe",
@@ -484,6 +696,12 @@ static DEV_EVENTS: [AtomicU32; MAX_DEVS] = [const { AtomicU32::new(0) }; MAX_DEV
 static PORT_CHANGES: AtomicU32 = AtomicU32::new(0);
 static EVENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static ERROR_COUNT: AtomicU32 = AtomicU32::new(0);
+static mut STORAGE: [Storage; STORAGE_SLOTS] = [Storage::empty(); STORAGE_SLOTS];
+/// Serialises BOT command execution and all xHCI ring/event state used by
+/// storage.  The lock disables interrupts, so the PIT poller cannot drain a
+/// transfer event between a command TRB and its waiter.  HID polling resumes
+/// when the lock is released.
+static STORAGE_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 #[inline]
 unsafe fn rd32(base: *mut u8, off: u32) -> u32 {
@@ -805,6 +1023,16 @@ impl Controller {
                     self.ctl_slot = slot;
                     self.ctl_code = code;
                     self.ctl_residual = residual;
+                } else if self.is_storage_slot(slot) {
+                    // BOT waits are serialised by STORAGE_LOCK, so recording
+                    // the completion here is race-free: the PIT poller cannot
+                    // run while a storage command holds the lock.
+                    self.bulk_done = true;
+                    self.bulk_slot = slot;
+                    self.bulk_dci = ep;
+                    self.bulk_pa = ev.param;
+                    self.bulk_code = code;
+                    self.bulk_residual = residual;
                 } else {
                     self.hid_transfer(slot, ep, code, residual, ev.param);
                 }
@@ -828,9 +1056,19 @@ impl Controller {
         }
     }
 
+    fn is_storage_slot(&self, slot: u8) -> bool {
+        for i in 0..MAX_DEVS {
+            let d = &self.devices[i];
+            if d.used && d.slot == slot && d.is_storage {
+                return true;
+            }
+        }
+        false
+    }
+
     fn hid_transfer(&mut self, slot: u8, ep: u8, code: u8, residual: u32, trb_pa: u64) {
         let mut found = None;
-        for i in 0..self.ndev {
+        for i in 0..MAX_DEVS {
             let d = &self.devices[i];
             if d.used && d.slot == slot && d.ep_dci == ep {
                 found = Some(i);
@@ -1015,6 +1253,299 @@ impl Controller {
         }
     }
 
+    /// Queue one Normal TRB on a bulk endpoint and wait for its Transfer
+    /// Event.  The ring producer state is advanced even on timeout; recovery
+    /// moves the HC dequeue past the abandoned TRB.
+    fn bulk_xfer(
+        &mut self,
+        slot: u8,
+        dci: u8,
+        ring: &mut Ring,
+        buf_pa: u64,
+        len: u32,
+        timeout_ms: u64,
+    ) -> Result<(u8, u32, u64), UsbError> {
+        if len == 0 || len > 0x1ffff {
+            return Err(UsbError::Protocol);
+        }
+        let pa = ring.push(buf_pa, len, (TRB_NORMAL << 10) | TRB_IOC | TRB_ISP);
+        self.bulk_done = false;
+        self.bulk_slot = slot;
+        self.bulk_dci = dci;
+        self.bulk_pa = pa;
+        fence(Ordering::SeqCst);
+        self.doorbell(slot, dci);
+        let start = crate::pit::tsc();
+        let mut spins = 0u64;
+        loop {
+            self.drain_events();
+            if self.bulk_done
+                && self.bulk_slot == slot
+                && self.bulk_dci == dci
+                && self.bulk_pa == pa
+            {
+                return Ok((self.bulk_code, self.bulk_residual, pa));
+            }
+            if crate::pit::tsc_hz() != 0 && elapsed_ms(start) > timeout_ms {
+                return Err(UsbError::Timeout);
+            }
+            spins = spins.wrapping_add(1);
+            if spins > 200_000_000 {
+                return Err(UsbError::Timeout);
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Address of the next TRB the producer would submit, with the cycle bit
+    /// (DCS) to program into Set TR Dequeue Pointer.
+    fn next_dequeue(ring: &Ring) -> (u64, u32) {
+        if ring.idx >= ring.usable {
+            (ring.pa, ring.cycle ^ TRB_CYCLE)
+        } else {
+            (ring.pa + ring.idx as u64 * 16, ring.cycle)
+        }
+    }
+
+    /// Recover a bulk endpoint after a STALL or timeout: Stop (best effort),
+    /// Reset Endpoint, then Set TR Dequeue Pointer to the next unsubmitted
+    /// TRB and ring the doorbell.  A Stop on an already-halted endpoint and a
+    /// Reset on a stopped endpoint legitimately return context-state errors.
+    fn reset_ring_ep(&mut self, slot: u8, dci: u8, ring: &Ring) -> bool {
+        let extra = (dci as u32) << 16;
+        let _ = self.command(TRB_STOP_EP, slot, 0, extra);
+        self.drain_events();
+        let _ = self.command(TRB_RESET_EP, slot, 0, extra);
+        let (pa, cycle) = Self::next_dequeue(ring);
+        let ok = self
+            .command(TRB_SET_DEQ, slot, pa | (cycle as u64 & TRB_CYCLE as u64), extra)
+            .is_ok();
+        if !ok {
+            ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        self.bulk_done = false;
+        self.doorbell(slot, dci);
+        ok
+    }
+
+    /// BOT reset recovery: class-specific Bulk-Only Mass Storage Reset, then
+    /// ClearFeature(ENDPOINT_HALT) on both pipes, then the xHCI endpoint
+    /// reset/dequeue sequence.  Control errors are deliberately ignored: the
+    /// class reset is the recovery action, and a device that STALLs it still
+    /// needs the host-side endpoint reset.
+    fn bot_recover(&mut self, s: &mut Storage) -> bool {
+        let _ = self.control_out(
+            s.dev,
+            Setup::new(0x21, REQ_BOT_RESET, 0, s.iface as u16, 0),
+        );
+        let _ = self.control_out(
+            s.dev,
+            Setup::new(0x02, REQ_CLEAR_FEATURE, 0, s.in_addr as u16, 0),
+        );
+        let _ = self.control_out(
+            s.dev,
+            Setup::new(0x02, REQ_CLEAR_FEATURE, 0, s.out_addr as u16, 0),
+        );
+        let in_ok = self.reset_ring_ep(s.slot, s.in_dci, &s.in_ring);
+        let out_ok = self.reset_ring_ep(s.slot, s.out_dci, &s.out_ring);
+        s.sense_valid = false;
+        in_ok && out_ok
+    }
+
+    /// REQUEST SENSE after a failed CSW (status 1).  The sense command itself
+    /// never fetches sense recursively, so a broken device cannot loop.
+    fn bot_fetch_sense(&mut self, s: &mut Storage) {
+        s.sense_valid = false;
+        let cdb = [SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0];
+        match self.bot_cmd_ext(s, &cdb, 18, true, false) {
+            Ok(n) if n >= 18 => {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        s.data_pa as *const u8,
+                        s.last_sense.as_mut_ptr(),
+                        18,
+                    );
+                }
+                s.sense_valid = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Execute one BOT transaction: CBW, optional data stage, CSW.  Data is
+    /// always transferred through the device's bounded DMA bounce buffer;
+    /// callers choose the CDB and validate the returned byte count.
+    fn bot_cmd_ext(
+        &mut self,
+        s: &mut Storage,
+        cdb: &[u8],
+        data_len: u32,
+        dir_in: bool,
+        fetch_sense: bool,
+    ) -> Result<u32, UsbError> {
+        if cdb.is_empty()
+            || cdb.len() > 16
+            || data_len as usize > STORAGE_DATA_SIZE
+            || s.data_pa == 0
+        {
+            return Err(UsbError::Protocol);
+        }
+        s.sense_valid = false;
+        s.tag = s.tag.wrapping_add(1);
+        if s.tag == 0 {
+            s.tag = 1;
+        }
+        unsafe {
+            let p = s.cbw_pa as *mut u8;
+            core::ptr::write_bytes(p, 0, 31);
+            write_volatile(p as *mut u32, BOT_CBW_SIGNATURE);
+            write_volatile(p.add(4) as *mut u32, s.tag);
+            write_volatile(p.add(8) as *mut u32, data_len);
+            write_volatile(p.add(12), if dir_in { 0x80u8 } else { 0 });
+            write_volatile(p.add(13), s.lun & 0x0f);
+            write_volatile(p.add(14), cdb.len() as u8);
+            core::ptr::copy_nonoverlapping(cdb.as_ptr(), p.add(15), cdb.len());
+        }
+
+        let cmd = self.bulk_xfer(
+            s.slot,
+            s.out_dci,
+            &mut s.out_ring,
+            s.cbw_pa,
+            31,
+            STORAGE_TIMEOUT_MS,
+        );
+        let (code, residual, _) = match cmd {
+            Ok(v) => v,
+            Err(e) => {
+                self.bot_recover(s);
+                return Err(e);
+            }
+        };
+        if code != COMP_SUCCESS && code != COMP_SHORT {
+            let e = UsbError::Transfer(code);
+            self.bot_recover(s);
+            return Err(e);
+        }
+        if residual != 0 {
+            self.bot_recover(s);
+            return Err(UsbError::Protocol);
+        }
+
+        let mut actual = 0u32;
+        if data_len != 0 {
+            let data = if dir_in {
+                self.bulk_xfer(
+                    s.slot,
+                    s.in_dci,
+                    &mut s.in_ring,
+                    s.data_pa,
+                    data_len,
+                    STORAGE_TIMEOUT_MS,
+                )
+            } else {
+                self.bulk_xfer(
+                    s.slot,
+                    s.out_dci,
+                    &mut s.out_ring,
+                    s.data_pa,
+                    data_len,
+                    STORAGE_TIMEOUT_MS,
+                )
+            };
+            let (code, residual, _) = match data {
+                Ok(v) => v,
+                Err(e) => {
+                    self.bot_recover(s);
+                    return Err(e);
+                }
+            };
+            if code != COMP_SUCCESS && code != COMP_SHORT {
+                let e = UsbError::Transfer(code);
+                self.bot_recover(s);
+                return Err(e);
+            }
+            if residual > data_len {
+                self.bot_recover(s);
+                return Err(UsbError::Protocol);
+            }
+            actual = data_len - residual;
+            if !dir_in && actual != data_len {
+                self.bot_recover(s);
+                return Err(UsbError::Protocol);
+            }
+        }
+
+        let csw = self.bulk_xfer(
+            s.slot,
+            s.in_dci,
+            &mut s.in_ring,
+            s.csw_pa,
+            13,
+            STORAGE_TIMEOUT_MS,
+        );
+        let (code, residual, _) = match csw {
+            Ok(v) => v,
+            Err(e) => {
+                self.bot_recover(s);
+                return Err(e);
+            }
+        };
+        if code != COMP_SUCCESS && code != COMP_SHORT {
+            let e = UsbError::Transfer(code);
+            self.bot_recover(s);
+            return Err(e);
+        }
+        if residual != 0 {
+            self.bot_recover(s);
+            return Err(UsbError::Protocol);
+        }
+
+        let (sig, tag, residue, status) = unsafe {
+            let p = s.csw_pa as *const u8;
+            (
+                u32::from_le_bytes([
+                    read_volatile(p),
+                    read_volatile(p.add(1)),
+                    read_volatile(p.add(2)),
+                    read_volatile(p.add(3)),
+                ]),
+                u32::from_le_bytes([
+                    read_volatile(p.add(4)),
+                    read_volatile(p.add(5)),
+                    read_volatile(p.add(6)),
+                    read_volatile(p.add(7)),
+                ]),
+                u32::from_le_bytes([
+                    read_volatile(p.add(8)),
+                    read_volatile(p.add(9)),
+                    read_volatile(p.add(10)),
+                    read_volatile(p.add(11)),
+                ]),
+                read_volatile(p.add(12)),
+            )
+        };
+        if sig != BOT_CSW_SIGNATURE || tag != s.tag {
+            self.bot_recover(s);
+            return Err(UsbError::Protocol);
+        }
+        if status == 0 {
+            if residue > data_len || data_len - residue != actual {
+                self.bot_recover(s);
+                return Err(UsbError::Protocol);
+            }
+            Ok(actual)
+        } else if status == 1 {
+            if fetch_sense {
+                self.bot_fetch_sense(s);
+            }
+            Err(UsbError::StorageFail)
+        } else {
+            self.bot_recover(s);
+            Err(UsbError::Protocol)
+        }
+    }
+
     /// Fill the shared input context with slot + EP0.  A fresh device context
     /// and EP0 ring are required for Address Device.
     fn address_device(&mut self, di: usize) -> Result<(), UsbError> {
@@ -1121,6 +1652,336 @@ impl Controller {
         fence(Ordering::SeqCst);
         self.command(TRB_CONFIG_EP, slot, in_ctx, 0)?;
         Ok(())
+    }
+
+    /// Configure both bulk endpoints in one Configure Endpoint command.  The
+    /// slot context's Context Entries field must name the highest DCI added.
+    fn configure_storage_endpoints(&mut self, s: &Storage) -> Result<(), UsbError> {
+        let di = s.dev;
+        let slot = self.devices[di].slot;
+        let speed = self.devices[di].speed;
+        let port = self.devices[di].port;
+        let cs = self.ctx_size;
+        let in_ctx = self.in_ctx_pa;
+        let highest = s.in_dci.max(s.out_dci) as u32;
+        unsafe {
+            zero_page(in_ctx);
+            let icc = in_ctx as *mut u32;
+            write_volatile(icc, 0);
+            write_volatile(
+                icc.add(1),
+                (1 << 0) | (1 << s.in_dci) | (1 << s.out_dci),
+            );
+            let slot_ctx = (in_ctx + cs as u64) as *mut u32;
+            write_volatile(slot_ctx, ((speed as u32) << 20) | (highest << 27));
+            write_volatile(slot_ctx.add(1), (port as u32) << 16);
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                s.in_dci,
+                EP_TYPE_BULK_IN,
+                s.in_maxp,
+                s.in_ring.pa,
+            );
+            ep_ctx_write(
+                in_ctx,
+                cs,
+                s.out_dci,
+                EP_TYPE_BULK_OUT,
+                s.out_maxp,
+                s.out_ring.pa,
+            );
+        }
+        fence(Ordering::SeqCst);
+        let result = self.command(TRB_CONFIG_EP, slot, in_ctx, 0);
+        result?;
+        Ok(())
+    }
+
+    /// Probe one BOT interface: GET MAX LUN (best effort), TEST UNIT READY
+    /// with retries, INQUIRY, READ CAPACITY(10)/(16).  Returns Ok(false) for a
+    /// well-formed device the block layer cannot expose (non-direct-access or
+    /// unsupported logical block size); those cases are logged here with the
+    /// exact reason and never registered as a block device.
+    fn storage_probe(&mut self, s: &mut Storage, index: usize) -> Result<bool, UsbError> {
+        // A single-LUN bridge may STALL this request instead of returning 0.
+        if let Ok(1) = self.control_in(
+            s.dev,
+            Setup::new(0xA1, REQ_GET_MAX_LUN, 0, s.iface as u16, 1),
+        ) {
+            let mut lun = [0u8; 1];
+            unsafe {
+                self.ctl_copy_out(&mut lun, 1);
+            }
+            if lun[0] != 0 {
+                kprintln!(
+                    "  usb: mass storage reports {} LUN(s); using LUN 0 only",
+                    lun[0] as u32 + 1
+                );
+            }
+        }
+
+        let mut ready = false;
+        for attempt in 0..10 {
+            let cdb = [SCSI_TEST_UNIT_READY, 0, 0, 0, 0, 0];
+            match self.bot_cmd_ext(s, &cdb, 0, false, true) {
+                Ok(_) => {
+                    ready = true;
+                    break;
+                }
+                Err(UsbError::StorageFail) => {
+                    // NOT READY (becoming ready) and UNIT ATTENTION (reset)
+                    // are the two expected transient responses.
+                    let key = sense_key(s);
+                    let asc = if s.sense_valid { s.last_sense[12] } else { 0 };
+                    if (key == 2 || key == 6) && attempt < 9 {
+                        delay_ms(200);
+                        continue;
+                    }
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !ready {
+            kprintln!(
+                "  usb: mass storage TEST UNIT READY failed (sense {:02x}/{:02x}/{:02x})",
+                sense_key(s),
+                if s.sense_valid { s.last_sense[12] } else { 0 },
+                if s.sense_valid { s.last_sense[13] } else { 0 }
+            );
+            return Ok(false);
+        }
+
+        let inquiry = [SCSI_INQUIRY, 0, 0, 0, 36, 0];
+        let n = match self.bot_cmd_ext(s, &inquiry, 36, true, true) {
+            Ok(n) => n,
+            Err(e) => {
+                kprintln!("  usb: mass storage INQUIRY failed: {}", e.name());
+                return Ok(false);
+            }
+        };
+        if n < 36 {
+            kprintln!("  usb: mass storage INQUIRY returned {} bytes, expected 36", n);
+            return Ok(false);
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.data_pa as *const u8, s.inq.as_mut_ptr(), 36);
+        }
+        let device_type = s.inq[0] & 0x1f;
+        if device_type != 0 {
+            kprintln!(
+                "  usb: mass storage peripheral type {:#04x} is not direct-access, ignored",
+                device_type
+            );
+            return Ok(false);
+        }
+
+        let mut capacity: Option<(u64, u32, bool)> = None;
+        let rc10 = [SCSI_READ_CAPACITY10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut rc10_last = 0u32;
+        let mut rc10_bs = 0u32;
+        let mut rc10_ok = false;
+        match self.bot_cmd_ext(s, &rc10, 8, true, true) {
+            Ok(n) if n >= 8 => unsafe {
+                let p = s.data_pa as *const u8;
+                rc10_last = u32::from_be_bytes([
+                    read_volatile(p),
+                    read_volatile(p.add(1)),
+                    read_volatile(p.add(2)),
+                    read_volatile(p.add(3)),
+                ]);
+                rc10_bs = u32::from_be_bytes([
+                    read_volatile(p.add(4)),
+                    read_volatile(p.add(5)),
+                    read_volatile(p.add(6)),
+                    read_volatile(p.add(7)),
+                ]);
+                rc10_ok = true;
+            },
+            Ok(_) => {}
+            Err(e) => {
+                kprintln!("  usb: mass storage READ CAPACITY(10) failed: {}", e.name());
+            }
+        }
+
+        if rc10_ok && rc10_last != u32::MAX {
+            capacity = Some((rc10_last as u64 + 1, rc10_bs, false));
+        } else {
+            let mut cdb = [0u8; 16];
+            cdb[0] = SCSI_SERVICE_ACTION_IN16;
+            cdb[1] = SCSI_READ_CAPACITY16_SA;
+            cdb[13] = 32;
+            match self.bot_cmd_ext(s, &cdb, 32, true, true) {
+                Ok(n) if n >= 12 => unsafe {
+                    let p = s.data_pa as *const u8;
+                    let mut b = [0u8; 8];
+                    let mut i = 0;
+                    while i < 8 {
+                        b[i] = read_volatile(p.add(i));
+                        i += 1;
+                    }
+                    let last = u64::from_be_bytes(b);
+                    let bs = u32::from_be_bytes([
+                        read_volatile(p.add(8)),
+                        read_volatile(p.add(9)),
+                        read_volatile(p.add(10)),
+                        read_volatile(p.add(11)),
+                    ]);
+                    if let Some(count) = last.checked_add(1) {
+                        capacity = Some((count, bs, last > u32::MAX as u64));
+                    }
+                },
+                Ok(_) => {
+                    if rc10_ok {
+                        // READ CAPACITY(10) saturated: report the 2 TiB limit
+                        // honestly instead of pretending the device is larger.
+                        capacity = Some((1u64 << 32, rc10_bs, false));
+                    }
+                }
+                Err(e) => {
+                    kprintln!("  usb: mass storage READ CAPACITY(16) failed: {}", e.name());
+                    if rc10_ok {
+                        capacity = Some((1u64 << 32, rc10_bs, false));
+                    }
+                }
+            }
+        }
+
+        let Some((sectors, block_size, use_lba16)) = capacity else {
+            kprintln!("  usb: mass storage has no usable READ CAPACITY response");
+            return Ok(false);
+        };
+        if block_size != 512 {
+            kprintln!(
+                "  usb: mass storage: unsupported logical block size {} (only 512-byte logical sectors are supported); device not registered",
+                block_size
+            );
+            return Ok(false);
+        }
+        if sectors == 0 {
+            kprintln!("  usb: mass storage reports zero capacity; device not registered");
+            return Ok(false);
+        }
+
+        s.sectors = sectors;
+        s.sector_size = block_size;
+        s.use_lba16 = use_lba16;
+        s.tag = 0;
+        s.errors = 0;
+        s.used = true;
+
+        let mib = sectors.saturating_mul(512) / (1024 * 1024);
+        kprintln!(
+            "  usb: mass storage ready (port {}, {}, slot {}, {:04x}:{:04x}, BOT LUN {})",
+            self.devices[s.dev].port,
+            speed_name(self.devices[s.dev].speed),
+            s.slot,
+            self.devices[s.dev].vid,
+            self.devices[s.dev].pid,
+            s.lun
+        );
+        kprintln!(
+            "  usb{}: {} {} {} x {}-byte sectors ({} MiB), BOT, {} LBA",
+            index,
+            s.vendor(),
+            s.product(),
+            sectors,
+            block_size,
+            mib,
+            if use_lba16 { "64-bit" } else { "32-bit" }
+        );
+        Ok(true)
+    }
+
+    /// Allocate the BOT rings and bounce buffers, configure the two xHCI bulk
+    /// endpoints and run the SCSI probe.  The STORAGE lock is held across the
+    /// probe so PIT polling cannot consume a bulk Transfer Event.
+    fn configure_storage(&mut self, di: usize, info: &BotInfo) -> Result<(), UsbError> {
+        self.devices[di].is_storage = true;
+        let in_pa = alloc_dma_page()?;
+        let out_pa = alloc_dma_page()?;
+        let cbw_pa = alloc_dma_page()?;
+        let csw_pa = alloc_dma_page()?;
+        let data_pa = alloc_dma_pages(STORAGE_DATA_PAGES)?;
+        unsafe {
+            zero_page(in_pa);
+            zero_page(out_pa);
+            zero_page(cbw_pa);
+            zero_page(csw_pa);
+            core::ptr::write_bytes(data_pa as *mut u8, 0, STORAGE_DATA_SIZE);
+        }
+        // Put the device in its single configuration before configuring the
+        // endpoints; the bulk pipes only exist in that configuration.
+        self.control_out(
+            di,
+            Setup::new(0x00, REQ_SET_CONFIGURATION, info.config_value as u16, 0, 0),
+        )?;
+
+        let in_dci = (info.in_addr & 0x0f) * 2 + 1;
+        let out_dci = (info.out_addr & 0x0f) * 2;
+        let mut s = Storage::empty();
+        s.dev = di;
+        s.slot = self.devices[di].slot;
+        s.iface = info.iface;
+        s.lun = 0;
+        s.in_addr = info.in_addr;
+        s.out_addr = info.out_addr;
+        s.in_dci = in_dci;
+        s.out_dci = out_dci;
+        s.in_maxp = info.in_maxp;
+        s.out_maxp = info.out_maxp;
+        s.in_ring = unsafe { Ring::init(in_pa, STORAGE_TRBS) };
+        s.out_ring = unsafe { Ring::init(out_pa, STORAGE_TRBS) };
+        s.cbw_pa = cbw_pa;
+        s.csw_pa = csw_pa;
+        s.data_pa = data_pa;
+
+        self.stage = "configure storage endpoints";
+        self.configure_storage_endpoints(&s)?;
+
+        let mut slot_index = None;
+        for i in 0..STORAGE_SLOTS {
+            unsafe {
+                if !(*core::ptr::addr_of!(STORAGE[i])).used {
+                    slot_index = Some(i);
+                    break;
+                }
+            }
+        }
+        let Some(index) = slot_index else {
+            return Err(UsbError::NoMemory);
+        };
+        s.used = true;
+        unsafe {
+            STORAGE[index] = s;
+        }
+        self.devices[di].storage_ok = false;
+        let probe = {
+            let _g = STORAGE_LOCK.lock();
+            unsafe {
+                let st = &mut *core::ptr::addr_of_mut!(STORAGE[index]);
+                self.storage_probe(st, index)
+            }
+        };
+        match probe {
+            Ok(true) => {
+                self.devices[di].storage_ok = true;
+                Ok(())
+            }
+            Ok(false) => {
+                unsafe {
+                    (*core::ptr::addr_of_mut!(STORAGE[index])).used = false;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                unsafe {
+                    (*core::ptr::addr_of_mut!(STORAGE[index])).used = false;
+                }
+                Err(e)
+            }
+        }
     }
 
     fn enable_slot(&mut self) -> Result<u8, UsbError> {
@@ -1344,9 +2205,39 @@ impl Controller {
             }
         };
         let info = parse_config(&cfg[..n]);
+        let bot = parse_bot_config(&cfg[..n]);
+        if info.is_some() && bot.is_some() {
+            kprintln!(
+                "  usb: device {:04x}:{:04x} on port {} has both HID and BOT interfaces; HID only (composite not supported)",
+                self.devices[di].vid,
+                self.devices[di].pid,
+                port
+            );
+        }
+        if info.is_none() {
+            if let Some(bot) = bot {
+                self.devices[di].iface = bot.iface;
+                self.devices[di].i_class = bot.iface_class;
+                self.devices[di].i_subclass = bot.iface_subclass;
+                self.devices[di].i_protocol = bot.iface_protocol;
+                self.devices[di].config_value = bot.config_value;
+                self.devices[di].ep_addr = bot.in_addr;
+                let result = self.configure_storage(di, &bot);
+                self.ndev += 1;
+                if let Err(e) = result {
+                    kprintln!(
+                        "  xhci: port {} mass storage setup failed: {}",
+                        port,
+                        e.name()
+                    );
+                    ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+        }
         let Some(info) = info else {
             kprintln!(
-                "  usb: device {:04x}:{:04x} on port {} has no HID interface (ignored)",
+                "  usb: device {:04x}:{:04x} on port {} has no HID or BOT mass-storage interface (ignored)",
                 self.devices[di].vid,
                 self.devices[di].pid,
                 port
@@ -1621,6 +2512,91 @@ fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
         return None;
     }
     Some(c)
+}
+
+/// One BOT mass-storage interface: class 0x08, subclass 0x06 (SCSI
+/// transparent), protocol 0x50 (Bulk-Only Transport), with one bulk IN and
+/// one bulk OUT endpoint.  Only the first such interface is used.
+struct BotInfo {
+    config_value: u8,
+    iface: u8,
+    iface_class: u8,
+    iface_subclass: u8,
+    iface_protocol: u8,
+    in_addr: u8,
+    in_maxp: u16,
+    out_addr: u8,
+    out_maxp: u16,
+}
+
+fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
+    if cfg.len() < 9 || cfg[1] != DT_CONFIG as u8 {
+        return None;
+    }
+    let total = u16::from_le_bytes([cfg[2], cfg[3]]) as usize;
+    let len = total.min(cfg.len());
+    let config_value = cfg[5];
+    let mut i = 0usize;
+    let mut cur: Option<BotInfo> = None;
+    while i + 2 <= len {
+        let blen = cfg[i] as usize;
+        let btype = cfg[i + 1];
+        if blen < 2 || i + blen > len {
+            break;
+        }
+        match btype {
+            DT_INTERFACE => {
+                if let Some(c) = cur.take() {
+                    if c.in_addr != 0 && c.out_addr != 0 {
+                        return Some(c);
+                    }
+                }
+                if blen >= 9
+                    && cfg[i + 5] == USB_CLASS_MASS_STORAGE
+                    && cfg[i + 6] == MS_SUBCLASS_SCSI
+                    && cfg[i + 7] == MS_PROTOCOL_BOT
+                    && cfg[i + 3] == 0
+                {
+                    cur = Some(BotInfo {
+                        config_value,
+                        iface: cfg[i + 2],
+                        iface_class: cfg[i + 5],
+                        iface_subclass: cfg[i + 6],
+                        iface_protocol: cfg[i + 7],
+                        in_addr: 0,
+                        in_maxp: 0,
+                        out_addr: 0,
+                        out_maxp: 0,
+                    });
+                }
+            }
+            DT_ENDPOINT => {
+                if let Some(c) = cur.as_mut() {
+                    if blen >= 7 && cfg[i + 3] & 0x03 == 2 {
+                        let addr = cfg[i + 2];
+                        let maxp = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x07ff;
+                        if addr & 0x80 != 0 {
+                            if c.in_addr == 0 && maxp != 0 && maxp <= 1024 {
+                                c.in_addr = addr;
+                                c.in_maxp = maxp;
+                            }
+                        } else if c.out_addr == 0 && maxp != 0 && maxp <= 1024 {
+                            c.out_addr = addr;
+                            c.out_maxp = maxp;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += blen;
+    }
+    if let Some(c) = cur.take() {
+        if c.in_addr != 0 && c.out_addr != 0 {
+            return Some(c);
+        }
+    }
+    None
 }
 
 unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
@@ -1905,6 +2881,13 @@ pub fn shell_info() {
         if !d.used {
             continue;
         }
+        let label = if d.storage_ok {
+            "mass storage"
+        } else if d.is_storage {
+            "mass storage (not registered)"
+        } else {
+            hid_name(d.kind)
+        };
         kprintln!(
             "  addr {} port {} {} {:04x}:{:04x} class {:02x}/{:02x}/{:02x} iface {:02x}/{:02x}/{:02x} {} ep=0x{:02x} events={}",
             d.slot,
@@ -1918,9 +2901,324 @@ pub fn shell_info() {
             d.i_class,
             d.i_subclass,
             d.i_protocol,
-            hid_name(d.kind),
+            label,
             d.ep_addr,
             DEV_EVENTS[i].load(Ordering::Relaxed)
         );
+    }
+    for i in 0..STORAGE_SLOTS {
+        if let Some(s) = storage_snapshot(i) {
+            kprintln!(
+                "  usb{}: {} {} {} x {}-byte sectors ({} MiB), BOT LUN {}, {} LBA, {} error(s)",
+                i,
+                s.vendor(),
+                s.product(),
+                s.sectors,
+                s.sector_size,
+                s.sectors.saturating_mul(s.sector_size as u64) / (1024 * 1024),
+                s.lun,
+                if s.use_lba16 { "64-bit" } else { "32-bit" },
+                s.errors
+            );
+        }
+    }
+}
+
+/// Shell entry point: `usb`, `usb info`, `usb reset`.
+pub fn shell_command(args: &[&str]) {
+    match args.first().copied() {
+        None | Some("info") => shell_info(),
+        Some("reset") => shell_reset(),
+        Some(_) => kprintln!("usage: usb [info|reset]"),
+    }
+}
+
+/// BOT reset + xHCI endpoint reset for every registered storage device.  This
+/// is the recovery path used after a STALL or a timed-out bulk transfer; it
+/// is also exposed through `usb reset` so the path is testable when nothing
+/// has failed yet.
+fn shell_reset() {
+    if !present() {
+        kprintln!("usb: no xHCI controller");
+        return;
+    }
+    let _g = STORAGE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    let mut any = false;
+    for i in 0..STORAGE_SLOTS {
+        let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[i]) };
+        if !s.used {
+            continue;
+        }
+        any = true;
+        let ok = c.bot_recover(s);
+        kprintln!(
+            "usb{}: reset {} (BOT reset, ClearFeature halt, xHCI endpoint reset), {} prior error(s)",
+            i,
+            if ok { "complete" } else { "incomplete" },
+            s.errors
+        );
+    }
+    if !any {
+        kprintln!("usb: no mass-storage device");
+    }
+}
+
+fn storage_snapshot(index: usize) -> Option<Storage> {
+    if index >= STORAGE_SLOTS {
+        return None;
+    }
+    let _g = STORAGE_LOCK.lock();
+    let s = unsafe { &*core::ptr::addr_of!(STORAGE[index]) };
+    if s.used {
+        Some(*s)
+    } else {
+        None
+    }
+}
+
+/// Number of storage slots the block layer may probe (holes are skipped).
+pub fn storage_slots() -> usize {
+    STORAGE_SLOTS
+}
+
+/// Capacity and native sector size of one registered BOT device.
+pub fn storage_info(index: usize) -> Option<StorageInfo> {
+    if !present() || index >= STORAGE_SLOTS {
+        return None;
+    }
+    let _g = STORAGE_LOCK.lock();
+    let s = unsafe { &*core::ptr::addr_of!(STORAGE[index]) };
+    if !s.used {
+        return None;
+    }
+    Some(StorageInfo {
+        sectors: s.sectors,
+        sector_size: s.sector_size,
+        read_only: false,
+    })
+}
+
+fn map_storage_error(s: &Storage, e: UsbError) -> StorageError {
+    match e {
+        UsbError::NoDevice => StorageError::NoDevice,
+        UsbError::StorageFail
+            if s.sense_valid && (s.last_sense[2] & 0x0f) == 0x07 =>
+        {
+            StorageError::ReadOnly
+        }
+        _ => StorageError::Io,
+    }
+}
+
+fn log_io_error(s: &Storage, index: usize, op: &str, lba: u64, count: u32, e: UsbError) {
+    if s.errors <= 3 {
+        kprintln!(
+            "usb{}: {} lba {} sectors {} failed: {} (sense {:02x}/{:02x}/{:02x}, {} prior error(s))",
+            index,
+            op,
+            lba,
+            count,
+            e.name(),
+            sense_key(s),
+            if s.sense_valid { s.last_sense[12] } else { 0 },
+            if s.sense_valid { s.last_sense[13] } else { 0 },
+            s.errors
+        );
+    }
+}
+
+/// Read whole 512-byte logical sectors from one USB BOT device.  Requests are
+/// split into at most 128-sector (64 KiB) SCSI READ(10)/READ(16) commands, and
+/// every LBA is checked against the READ CAPACITY result.
+pub fn storage_read(
+    index: usize,
+    lba: u64,
+    count: u32,
+    out: &mut [u8],
+) -> Result<(), StorageError> {
+    if index >= STORAGE_SLOTS {
+        return Err(StorageError::NoDevice);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let _g = STORAGE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    if !c.present {
+        return Err(StorageError::NoDevice);
+    }
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
+    if !s.used || s.sector_size != 512 {
+        return Err(StorageError::NoDevice);
+    }
+    let bytes = (count as usize)
+        .checked_mul(512)
+        .ok_or(StorageError::Unsupported)?;
+    if out.len() < bytes {
+        return Err(StorageError::Unsupported);
+    }
+    let end = lba.checked_add(count as u64).ok_or(StorageError::OutOfRange)?;
+    if end > s.sectors {
+        return Err(StorageError::OutOfRange);
+    }
+    if !s.use_lba16 && end > 0x1_0000_0000u64 {
+        return Err(StorageError::OutOfRange);
+    }
+
+    let mut done = 0u32;
+    while done < count {
+        let chunk = (count - done).min(STORAGE_MAX_SECTORS);
+        let clba = lba + done as u64;
+        let len = chunk * 512;
+        let mut cdb = [0u8; 16];
+        let n = build_rw_cdb(&mut cdb, clba, chunk, false, s.use_lba16);
+        let mut attempt = 0u32;
+        loop {
+            match c.bot_cmd_ext(s, &cdb[..n], len, true, true) {
+                Ok(got) if got == len => break,
+                Ok(_) => {
+                    s.errors += 1;
+                    log_io_error(
+                        s,
+                        index,
+                        "read",
+                        clba,
+                        chunk,
+                        UsbError::Protocol,
+                    );
+                    return Err(StorageError::Io);
+                }
+                Err(e) => {
+                    if matches!(e, UsbError::StorageFail)
+                        && attempt < 2
+                        && sense_retryable(s)
+                    {
+                        attempt += 1;
+                        delay_ms(50);
+                        continue;
+                    }
+                    s.errors += 1;
+                    log_io_error(s, index, "read", clba, chunk, e);
+                    return Err(map_storage_error(s, e));
+                }
+            }
+        }
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                s.data_pa as *const u8,
+                out[done as usize * 512..].as_mut_ptr(),
+                len as usize,
+            );
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Write whole 512-byte logical sectors to one USB BOT device, using the same
+/// 128-sector bound and capacity checks as [`storage_read`].  Writes are
+/// cached by the device until `storage_flush` (SYNCHRONIZE CACHE(10)).
+pub fn storage_write(
+    index: usize,
+    lba: u64,
+    count: u32,
+    data: &[u8],
+) -> Result<(), StorageError> {
+    if index >= STORAGE_SLOTS {
+        return Err(StorageError::NoDevice);
+    }
+    if count == 0 {
+        return Ok(());
+    }
+    let _g = STORAGE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    if !c.present {
+        return Err(StorageError::NoDevice);
+    }
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
+    if !s.used || s.sector_size != 512 {
+        return Err(StorageError::NoDevice);
+    }
+    let bytes = (count as usize)
+        .checked_mul(512)
+        .ok_or(StorageError::Unsupported)?;
+    if data.len() < bytes {
+        return Err(StorageError::Unsupported);
+    }
+    let end = lba.checked_add(count as u64).ok_or(StorageError::OutOfRange)?;
+    if end > s.sectors {
+        return Err(StorageError::OutOfRange);
+    }
+    if !s.use_lba16 && end > 0x1_0000_0000u64 {
+        return Err(StorageError::OutOfRange);
+    }
+
+    let mut done = 0u32;
+    while done < count {
+        let chunk = (count - done).min(STORAGE_MAX_SECTORS);
+        let clba = lba + done as u64;
+        let len = chunk * 512;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                data[done as usize * 512..].as_ptr(),
+                s.data_pa as *mut u8,
+                len as usize,
+            );
+        }
+        let mut cdb = [0u8; 16];
+        let n = build_rw_cdb(&mut cdb, clba, chunk, true, s.use_lba16);
+        let mut attempt = 0u32;
+        loop {
+            match c.bot_cmd_ext(s, &cdb[..n], len, false, true) {
+                Ok(got) if got == len => break,
+                Ok(_) => {
+                    s.errors += 1;
+                    log_io_error(s, index, "write", clba, chunk, UsbError::Protocol);
+                    return Err(StorageError::Io);
+                }
+                Err(e) => {
+                    if matches!(e, UsbError::StorageFail)
+                        && attempt < 2
+                        && sense_retryable(s)
+                    {
+                        attempt += 1;
+                        delay_ms(50);
+                        continue;
+                    }
+                    s.errors += 1;
+                    log_io_error(s, index, "write", clba, chunk, e);
+                    return Err(map_storage_error(s, e));
+                }
+            }
+        }
+        done += chunk;
+    }
+    Ok(())
+}
+
+/// Flush the device's write cache with SYNCHRONIZE CACHE(10) (LBA 0, count 0
+/// means "all remaining cached blocks").
+pub fn storage_flush(index: usize) -> Result<(), StorageError> {
+    if index >= STORAGE_SLOTS {
+        return Err(StorageError::NoDevice);
+    }
+    let _g = STORAGE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    if !c.present {
+        return Err(StorageError::NoDevice);
+    }
+    let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
+    if !s.used {
+        return Err(StorageError::NoDevice);
+    }
+    let cdb = [SCSI_SYNC_CACHE10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    match c.bot_cmd_ext(s, &cdb, 0, false, true) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            s.errors += 1;
+            log_io_error(s, index, "flush", 0, 0, e);
+            Err(map_storage_error(s, e))
+        }
     }
 }

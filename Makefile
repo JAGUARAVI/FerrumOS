@@ -68,7 +68,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-nativejs test-dom test-security gui screenshot verify clean distclean help
+        test-usb-storage test-nativejs test-dom test-security gui screenshot verify clean distclean help
 
 # ---- primary targets -----------------------------------------------------
 
@@ -346,6 +346,11 @@ test-usb: $(BIOS_IMG)
 	    --log $(BUILD)/usb-bios.log \
 	    --screenshot $(BUILD)/usb-bios.ppm
 
+test-usb-storage: $(BIOS_IMG) hostfs ffs2-tools
+	@echo "== USB xHCI/BOT mass-storage test (BIOS, qemu-xhci, FAT32/FerrumFS/FFS2/GPT/4Kn/2.25TiB, TCG)"
+	@set -eu; python3 tests/usb/usb_storage_test.py \
+	    --image $(BIOS_IMG) --log $(BUILD)/usb-storage.log
+
 test-fs: $(BIOS_IMG) hostfs ffs2-tools
 	@echo "== FerrumFS large-file persistence test (pc/IDE)"
 	@set -eu; python3 tests/fs/hostfs_large_test.py
@@ -475,6 +480,7 @@ help:
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
+	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
