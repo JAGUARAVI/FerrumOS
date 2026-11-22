@@ -200,6 +200,21 @@ Read/write driver for FAT32 with VFAT long names:
   per-entry `fsync`, and no journal.  `fsck.vfat -n` is the external
   validation used by the tests.
 
+## Host consistency checker
+
+`hostfs --image IMG --check` is a read-only FerrumFS1 validator.  It walks the
+directory tree, validates every inode and direct/indirect/double-indirect
+block, and compares the referenced inodes and blocks with the on-disk inode
+and block bitmaps.  It reports missing allocations, double references,
+allocated-but-unreachable inodes, leaked blocks, holes in directories and
+out-of-range pointers.  A corrupt root/bitmap that fails mount validation is
+reported as a failed check rather than a tool crash.
+
+It is check-only: there is no repair mode, file-data checksum (the format has
+none), or journal replay.  `tests/fs/ferrumfs_fsck_test.py` covers a clean
+image plus inode-bitmap, out-of-range-pointer, block-bitmap, double-block and
+inode-leak corruption.
+
 ## Test coverage
 
 `make test-fs` runs the original large-file/persistence tests plus

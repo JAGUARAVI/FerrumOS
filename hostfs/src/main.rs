@@ -26,8 +26,8 @@ mod ffs {
 }
 
 use ffs::{
-    format, BlockDevice, BlockError, DirEntry, Fs, FsError, BLOCK_SIZE, MODE_DIR, MODE_FILE,
-    ROOT_INO,
+    format, BlockDevice, BlockError, DirEntry, Fs, FsError, Superblock, BLOCK_SIZE, MODE_DIR,
+    MODE_FILE, ROOT_INO,
 };
 
 // ---------------------------------------------------------------------------
@@ -1035,6 +1035,403 @@ fn dump_dir(fs: &mut Fs<FileDisk>, ino: u32, prefix: &str, depth: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Consistency checker (host-side fsck.ferrumfs)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct CheckStats {
+    files: u32,
+    dirs: u32,
+    data_blocks: u64,
+}
+
+fn check_image(path: &str) -> i32 {
+    let disk = match FileDisk::open(Path::new(path)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("hostfs: {path}: {e}");
+            return 1;
+        }
+    };
+    let mut fs = match Fs::mount(disk) {
+        Ok(f) => f,
+        Err(e) => {
+            println!(
+                "FerrumFS check: {path}\n  ERROR mount/validation failed: {e:?}\n  RESULT: FAIL (1 errors, 0 warnings)"
+            );
+            return 1;
+        }
+    };
+    let sb = *fs.superblock();
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut inode_bits = vec![0u8; sb.inode_count as usize + 1];
+    let mut block_bits = vec![0u8; sb.total_blocks as usize];
+    if let Err(e) = read_bitmap(&mut fs, sb.inode_bitmap, sb.inode_bitmap_blocks, &mut inode_bits) {
+        errors.push(format!("inode bitmap: {e}"));
+    }
+    if let Err(e) = read_bitmap(&mut fs, sb.block_bitmap, sb.block_bitmap_blocks, &mut block_bits) {
+        errors.push(format!("block bitmap: {e}"));
+    }
+
+    let mut seen = vec![false; sb.inode_count as usize + 1];
+    let mut refs = vec![0u16; sb.total_blocks as usize];
+    // Superblock, bitmaps, inode table and any pre-data padding are live
+    // metadata: mark them referenced so a bitmap that forgets one is caught.
+    for b in 0..sb.data_start.min(sb.total_blocks) as usize {
+        refs[b] = 1;
+    }
+    let mut stats = CheckStats::default();
+    check_inode(
+        &mut fs,
+        sb.root_inode,
+        &sb,
+        &mut seen,
+        &mut refs,
+        &mut errors,
+        &mut warnings,
+        &mut stats,
+        "/",
+    );
+
+    for ino in 1..=sb.inode_count as usize {
+        let allocated = inode_bits[ino] != 0;
+        match (allocated, seen[ino]) {
+            (false, true) => errors.push(format!("inode {ino}: referenced by a directory but not allocated")),
+            (true, false) => errors.push(format!("inode {ino}: allocated but unreachable")),
+            _ => {}
+        }
+    }
+    let mut allocated_blocks = 0u64;
+    for b in 0..sb.total_blocks as usize {
+        let allocated = block_bits[b] != 0;
+        if allocated {
+            allocated_blocks += 1;
+        }
+        let r = refs[b];
+        if r > 1 {
+            errors.push(format!("block {b}: referenced {r} times"));
+        }
+        if r > 0 && !allocated {
+            errors.push(format!("block {b}: referenced but not allocated"));
+        }
+        if allocated && r == 0 {
+            errors.push(format!("block {b}: allocated but unreferenced"));
+        }
+    }
+
+    println!(
+        "FerrumFS check: {path}\n  {} blocks ({} MiB), data_start {}, {} inodes; {} files, {} dirs, {} data blocks",
+        sb.total_blocks,
+        sb.total_blocks as u64 * BLOCK_SIZE as u64 / 1024 / 1024,
+        sb.data_start,
+        sb.inode_count,
+        stats.files,
+        stats.dirs,
+        stats.data_blocks
+    );
+    println!(
+        "  bitmaps: {} blocks allocated, {} inodes allocated; superblock free: {} blocks / {} inodes",
+        allocated_blocks,
+        inode_bits.iter().skip(1).filter(|&&b| b != 0).count(),
+        sb.free_blocks,
+        sb.free_inodes
+    );
+    let mut shown = 0usize;
+    for e in &errors {
+        if shown >= 25 {
+            println!("  ... {} more errors", errors.len() - shown);
+            break;
+        }
+        println!("  ERROR {e}");
+        shown += 1;
+    }
+    for w in warnings.iter().take(10) {
+        println!("  WARN {w}");
+    }
+    if errors.is_empty() {
+        println!("  PASS clean");
+        0
+    } else {
+        println!("  RESULT: FAIL ({} errors, {} warnings)", errors.len(), warnings.len());
+        1
+    }
+}
+
+fn read_bitmap(
+    fs: &mut Fs<FileDisk>,
+    start: u32,
+    blocks: u32,
+    out: &mut [u8],
+) -> Result<(), String> {
+    let mut buf = [0u8; BLOCK_SIZE];
+    let mut cached = u32::MAX;
+    for bit in 0..out.len() {
+        let byte = bit / 8;
+        let blk = (byte / BLOCK_SIZE) as u32;
+        if blk >= blocks {
+            return Err(format!("bit {bit} outside {blocks} bitmap blocks"));
+        }
+        if blk != cached {
+            fs.device_mut()
+                .read_block(start as u64 + blk as u64, &mut buf)
+                .map_err(|_| format!("read block {}", start as u64 + blk as u64))?;
+            cached = blk;
+        }
+        out[bit] = (buf[byte % BLOCK_SIZE] >> (bit % 8)) & 1;
+    }
+    Ok(())
+}
+
+fn ref_block(
+    b: u32,
+    sb: &Superblock,
+    refs: &mut [u16],
+    errors: &mut Vec<String>,
+    what: &str,
+) {
+    if b < sb.data_start || b >= sb.total_blocks {
+        errors.push(format!("{what}: block {b} outside data area"));
+        return;
+    }
+    refs[b as usize] = refs[b as usize].saturating_add(1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_inode(
+    fs: &mut Fs<FileDisk>,
+    ino: u32,
+    sb: &Superblock,
+    seen: &mut [bool],
+    refs: &mut [u16],
+    errors: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+    stats: &mut CheckStats,
+    path: &str,
+) {
+    if ino == 0 || ino as usize >= seen.len() {
+        errors.push(format!("{path}: inode {ino} outside 1..{}", sb.inode_count));
+        return;
+    }
+    if seen[ino as usize] {
+        errors.push(format!("{path}: inode {ino} referenced more than once"));
+        return;
+    }
+    seen[ino as usize] = true;
+    let inode = match fs.read_inode(ino) {
+        Ok(i) => i,
+        Err(e) => {
+            errors.push(format!("{path}: read inode {ino}: {e:?}"));
+            return;
+        }
+    };
+    let is_dir = inode.is_dir();
+    if is_dir {
+        stats.dirs += 1;
+        if inode.size as usize % BLOCK_SIZE != 0 {
+            errors.push(format!("{path}: directory size {} not block aligned", inode.size));
+        }
+    } else if inode.is_file() {
+        stats.files += 1;
+    } else {
+        errors.push(format!("{path}: inode {ino} has unsupported mode {:#x}", inode.mode));
+        return;
+    }
+    if inode.size as usize > 256 * 1024 * 1024 {
+        errors.push(format!("{path}: size {} exceeds the 256 MiB cap", inode.size));
+    }
+    let blocks = if is_dir {
+        inode.size as usize / BLOCK_SIZE
+    } else {
+        (inode.size as usize + BLOCK_SIZE - 1) / BLOCK_SIZE
+    };
+    if blocks > 12 + 1024 + 1024 * 1024 {
+        errors.push(format!("{path}: logical block count {blocks} exceeds the block map"));
+        return;
+    }
+
+    for lb in 0..blocks.min(12) {
+        let b = inode.direct[lb];
+        if b == 0 {
+            if is_dir {
+                errors.push(format!("{path}: directory hole at logical block {lb}"));
+            } else {
+                warnings.push(format!("{path}: file hole at logical block {lb}"));
+            }
+        } else {
+            ref_block(b, sb, refs, errors, &format!("{path}: direct[{lb}]"));
+            stats.data_blocks += 1;
+        }
+    }
+
+    if blocks > 12 {
+        let need = blocks.min(12 + 1024);
+        if inode.indirect == 0 {
+            if is_dir {
+                errors.push(format!("{path}: missing indirect block for logical {need}"));
+            } else {
+                warnings.push(format!("{path}: file hole for indirect range"));
+            }
+        } else {
+            ref_block(inode.indirect, sb, refs, errors, &format!("{path}: indirect"));
+            let mut buf = [0u8; BLOCK_SIZE];
+            if fs.device_mut().read_block(inode.indirect as u64, &mut buf).is_err() {
+                errors.push(format!("{path}: unreadable indirect block {}", inode.indirect));
+            } else {
+                for lb in 12..need {
+                    let b = u32::from_le_bytes([
+                        buf[(lb - 12) * 4],
+                        buf[(lb - 12) * 4 + 1],
+                        buf[(lb - 12) * 4 + 2],
+                        buf[(lb - 12) * 4 + 3],
+                    ]);
+                    if b == 0 {
+                        if is_dir {
+                            errors.push(format!("{path}: directory hole at logical block {lb}"));
+                        } else {
+                            warnings.push(format!("{path}: file hole at logical block {lb}"));
+                        }
+                    } else {
+                        ref_block(b, sb, refs, errors, &format!("{path}: indirect[{lb}]"));
+                        stats.data_blocks += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if blocks > 12 + 1024 {
+        let need = blocks.min(12 + 1024 + 1024 * 1024);
+        if inode.double_indirect == 0 {
+            if is_dir {
+                errors.push(format!("{path}: missing double-indirect block"));
+            } else {
+                warnings.push(format!("{path}: file hole for double-indirect range"));
+            }
+        } else {
+            ref_block(inode.double_indirect, sb, refs, errors, &format!("{path}: double-indirect"));
+            let mut top = [0u8; BLOCK_SIZE];
+            if fs
+                .device_mut()
+                .read_block(inode.double_indirect as u64, &mut top)
+                .is_err()
+            {
+                errors.push(format!(
+                    "{path}: unreadable double-indirect block {}",
+                    inode.double_indirect
+                ));
+            } else {
+                for lb in (12 + 1024)..need {
+                    let idx = lb - 12 - 1024;
+                    let group = idx / 1024;
+                    let slot = idx % 1024;
+                    let l2 = u32::from_le_bytes([
+                        top[group * 4],
+                        top[group * 4 + 1],
+                        top[group * 4 + 2],
+                        top[group * 4 + 3],
+                    ]);
+                    if l2 == 0 {
+                        if is_dir {
+                            errors.push(format!("{path}: directory hole at logical block {lb}"));
+                        } else {
+                            warnings.push(format!("{path}: file hole at logical block {lb}"));
+                        }
+                        continue;
+                    }
+                    ref_block(l2, sb, refs, errors, &format!("{path}: double[{group}]"));
+                    let mut sec = [0u8; BLOCK_SIZE];
+                    if fs.device_mut().read_block(l2 as u64, &mut sec).is_err() {
+                        errors.push(format!("{path}: unreadable level-2 block {l2}"));
+                        continue;
+                    }
+                    let b = u32::from_le_bytes([
+                        sec[slot * 4],
+                        sec[slot * 4 + 1],
+                        sec[slot * 4 + 2],
+                        sec[slot * 4 + 3],
+                    ]);
+                    if b == 0 {
+                        if is_dir {
+                            errors.push(format!("{path}: directory hole at logical block {lb}"));
+                        } else {
+                            warnings.push(format!("{path}: file hole at logical block {lb}"));
+                        }
+                    } else {
+                        ref_block(b, sb, refs, errors, &format!("{path}: double[{lb}]"));
+                        stats.data_blocks += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if inode.indirect != 0 && blocks <= 12 {
+        warnings.push(format!("{path}: unused indirect block {}", inode.indirect));
+    }
+    if inode.double_indirect != 0 && blocks <= 12 + 1024 {
+        warnings.push(format!(
+            "{path}: unused double-indirect block {}",
+            inode.double_indirect
+        ));
+    }
+
+    if is_dir {
+        let mut entries: Vec<(u32, Vec<u8>)> = Vec::new();
+        if let Err(e) = fs.list(ino, |e| entries.push((e.ino, e.name.to_vec()))) {
+            errors.push(format!("{path}: list directory: {e:?}"));
+        }
+        let mut dir_names = std::collections::BTreeSet::new();
+        for (child, name) in entries {
+            if name == b"." || name == b".." {
+                continue;
+            }
+            if name.is_empty() || name.len() > 255 || name.contains(&b'/') {
+                errors.push(format!("{path}: invalid directory name"));
+                continue;
+            }
+            if !dir_names.insert(name.clone()) {
+                errors.push(format!(
+                    "{path}: duplicate directory name {}",
+                    String::from_utf8_lossy(&name)
+                ));
+                continue;
+            }
+            if child == 0 || child as usize >= seen.len() {
+                errors.push(format!(
+                    "{path}/{}: child inode {child} outside range",
+                    String::from_utf8_lossy(&name)
+                ));
+                continue;
+            }
+            let child_path = format!(
+                "{}/{}",
+                path.trim_end_matches('/'),
+                String::from_utf8_lossy(&name)
+            );
+            match fs.read_inode(child) {
+                Ok(_) => {}
+                Err(e) => {
+                    errors.push(format!("{child_path}: read inode {child}: {e:?}"));
+                    continue;
+                }
+            }
+            check_inode(
+                fs,
+                child,
+                sb,
+                seen,
+                refs,
+                errors,
+                warnings,
+                stats,
+                &child_path,
+            );
+        }
+    }
+}
+
 fn inspect_image(path: &str) -> i32 {
     let disk = match FileDisk::open(Path::new(path)) {
         Ok(d) => d,
@@ -1046,7 +1443,9 @@ fn inspect_image(path: &str) -> i32 {
     let mut fs = match Fs::mount(disk) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("hostfs: {path}: mount failed: {e:?}");
+            println!(
+                "FerrumFS check: {path}\n  ERROR mount/validation failed: {e:?}\n  RESULT: FAIL (1 errors, 0 warnings)"
+            );
             return 1;
         }
     };
@@ -1183,6 +1582,7 @@ fn get_image(image: &str, guest_path: &str, host_path: &str) -> i32 {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut image = None;
+    let mut check = false;
     let mut put: Option<(String, String)> = None;
     let mut get: Option<(String, String)> = None;
     let mut i = 1;
@@ -1191,6 +1591,10 @@ fn main() {
             "--image" if i + 1 < args.len() => {
                 image = Some(args[i + 1].clone());
                 i += 2;
+            }
+            "--check" => {
+                check = true;
+                i += 1;
             }
             "--put" if i + 2 < args.len() => {
                 put = Some((args[i + 1].clone(), args[i + 2].clone()));
@@ -1201,8 +1605,9 @@ fn main() {
                 i += 3;
             }
             "-h" | "--help" => {
-                println!("usage: hostfs [--image FILE] [--put HOSTFILE GUESTPATH] [--get GUESTPATH HOSTFILE]");
+                println!("usage: hostfs [--image FILE] [--check] [--put HOSTFILE GUESTPATH] [--get GUESTPATH HOSTFILE]");
                 println!("  --image FILE   mount a FerrumFS image and dump its tree");
+                println!("  --check        validate inode/block bitmaps and every reference");
                 println!("  --put H F      copy host file H into the image at guest path F");
                 println!("  --get F H      copy guest path F out of the image to host file H");
                 return;
@@ -1214,6 +1619,9 @@ fn main() {
         }
     }
     if let Some(path) = image {
+        if check {
+            std::process::exit(check_image(&path));
+        }
         if let Some((host, guest)) = put {
             std::process::exit(put_image(&path, &host, &guest));
         }
