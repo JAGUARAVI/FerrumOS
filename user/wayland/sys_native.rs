@@ -25,7 +25,12 @@ pub const PROT_WRITE: u32 = 2;
 pub const MAP_SHARED: u32 = 1;
 
 pub fn log(args: core::fmt::Arguments<'_>) {
-    crate::_print(core::format_args!("{}\n", args));
+    // Format first and emit one write so concurrent processes (compositor and
+    // desktop client) cannot interleave fragments of a serial log line.
+    use core::fmt::Write as _;
+    let mut s = alloc::string::String::new();
+    let _ = writeln!(s, "{}", args);
+    let _ = crate::write_all(1, s.as_bytes());
 }
 
 pub fn open(path: &[u8], flags: c_int) -> Result<c_int, c_int> {

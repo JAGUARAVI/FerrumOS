@@ -1,0 +1,106 @@
+//! `ferrum-desktop`: the native FerrumOS desktop shell.
+//!
+//! It is a single freestanding native-ABI ELF (`no_std` + `alloc`, only the
+//! FerrumOS native syscall table, no libc and no Linux ABI).  It connects to
+//! `/run/wayland-0` as an ordinary Wayland client and owns only shm buffers
+//! and xdg toplevels; it never touches DRM or the kernel framebuffer.
+//!
+//! Usage:
+//!   ferrum-desktop [--socket PATH] [--self-test]
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+include!("../userlib.rs");
+
+#[path = "../wayland/native_alloc.rs"]
+mod native_alloc;
+#[path = "../wayland/sys_native.rs"]
+mod sys;
+#[path = "../wayland/wire.rs"]
+mod wire;
+
+mod font {
+    // 8x16 VGA console font table generated from default8x16.psfu
+    // (GPL-2.0-or-later data), the same in-tree font already embedded by the
+    // kernel console and user/browser.  No new font is fetched at build time.
+    include!("../../kernel/src/font.rs");
+}
+
+mod shell;
+mod toolkit;
+mod ui;
+
+/// Atomically formatted log line (one `write` syscall) for reliable serial
+/// markers shared with the compositor.
+#[macro_export]
+macro_rules! dlog {
+    ($($arg:tt)*) => {{
+        let s = alloc::format!("{}\n", format_args!($($arg)*));
+        let _ = crate::write_all(1, s.as_bytes());
+    }};
+}
+
+const DEFAULT_SOCKET: &[u8] = b"/run/wayland-0";
+const MAX_SOCKET: usize = 107;
+
+fn usage() -> ! {
+    println!("usage: ferrum-desktop [--socket PATH] [--self-test]");
+    crate::exit(2);
+}
+
+unsafe fn argv_bytes<'a>(argc: usize, argv: *const *const u8, i: usize) -> Option<&'a [u8]> {
+    if i >= argc || argv.is_null() {
+        return None;
+    }
+    let p = *argv.add(i);
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < 256 && *p.add(n) != 0 {
+        n += 1;
+    }
+    Some(core::slice::from_raw_parts(p, n))
+}
+
+#[no_mangle]
+pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let mut path = [0u8; 108];
+    let mut path_len = DEFAULT_SOCKET.len();
+    path[..path_len].copy_from_slice(DEFAULT_SOCKET);
+    let mut self_test = false;
+
+    let mut i = 1usize;
+    while i < argc {
+        let Some(a) = (unsafe { argv_bytes(argc, argv, i) }) else {
+            usage();
+        };
+        match a {
+            b"--socket" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                if v.is_empty() || v.len() > MAX_SOCKET {
+                    println!("ferrum-desktop: socket path must be 1..107 bytes");
+                    return 2;
+                }
+                path = [0u8; 108];
+                path[..v.len()].copy_from_slice(v);
+                path_len = v.len();
+            }
+            b"--self-test" => self_test = true,
+            b"-h" | b"--help" => usage(),
+            _ => {
+                println!("ferrum-desktop: unknown argument");
+                usage();
+            }
+        }
+        i += 1;
+    }
+
+    shell::run(&path[..path_len], self_test)
+}

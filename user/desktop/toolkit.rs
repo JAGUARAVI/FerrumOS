@@ -1,0 +1,1597 @@
+//! A bounded native Wayland toolkit for the FerrumOS desktop.
+//!
+//! This is deliberately small and explicit: a `no_std` + `alloc` client for
+//! `wl_display`/`wl_registry`/`wl_compositor`/`wl_shm`/`wl_seat`/`wl_output`
+//! and `xdg_wm_base`.  It provides:
+//!
+//!   * per-window xdg toplevel lifecycle, initial configure/ack, resize
+//!     configure handling and `xdg_toplevel.close`;
+//!   * memfd `wl_shm` buffers with `SCM_RIGHTS`, XRGB8888 windows/layers and
+//!     ARGB8888 overlay layers;
+//!   * pointer enter/leave/motion/button with local hit testing, titlebar
+//!     drag through the standard `xdg_toplevel.move` request, close box and
+//!     content dispatch;
+//!   * keyboard enter/leave/key events with modifier state;
+//!   * damage + commit, buffer release, and an explicit focus-raise policy
+//!     implemented with compositor click-to-raise.
+//!
+//! The toolkit is not GTK, Qt, libwayland, wlroots, smithay or a toolkit
+//! compatibility layer.  Every object, widget and buffer count is bounded.
+
+#![allow(dead_code)]
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::c_int;
+
+use crate::ui::{Canvas, Rect};
+use crate::wire::{Reader, Writer};
+
+pub const MAX_OBJECTS: usize = 256;
+pub const MAX_GLOBALS: usize = 16;
+pub const MAX_FDS: usize = 8;
+pub const RX_CAP: usize = 256 * 1024;
+pub const MAX_WINDOWS: usize = 4;
+pub const MAX_LAYERS: usize = 3;
+pub const MAX_EVENTS: usize = 256;
+pub const MAX_SHM_POOL: usize = 16 * 1024 * 1024;
+pub const MAX_DIM: i32 = 4096;
+
+pub const FORMAT_ARGB8888: u32 = 0;
+pub const FORMAT_XRGB8888: u32 = 1;
+
+const OT_REGISTRY: u8 = 0;
+const OT_CALLBACK: u8 = 1;
+const OT_COMPOSITOR: u8 = 2;
+const OT_SHM: u8 = 3;
+const OT_POOL: u8 = 4;
+const OT_BUFFER: u8 = 5;
+const OT_SURFACE: u8 = 6;
+const OT_SEAT: u8 = 7;
+const OT_POINTER: u8 = 8;
+const OT_KEYBOARD: u8 = 9;
+const OT_OUTPUT: u8 = 10;
+const OT_XDG_BASE: u8 = 11;
+const OT_XDG_SURFACE: u8 = 12;
+const OT_XDG_TOPLEVEL: u8 = 13;
+const OT_REGION: u8 = 14;
+
+const BTN_LEFT: u32 = 0x110;
+const XDG_STATE_MAXIMIZED: u32 = 1;
+
+pub const TITLE_H: i32 = 28;
+const CLOSE_W: i32 = 20;
+
+pub mod theme {
+    use crate::ui::Color;
+
+    pub const ACCENT: Color = 0xe8a33d;
+    pub const ACCENT_HI: Color = 0xf7c46b;
+    pub const PANEL: Color = 0x121722;
+    pub const PANEL_LINE: Color = 0x2b3444;
+    pub const PANEL_TEXT: Color = 0xd9e2f2;
+    pub const PANEL_MUTED: Color = 0x8c97ab;
+    pub const TASKBAR_ITEM: Color = 0x1a2130;
+    pub const TASKBAR_ACTIVE: Color = 0x3a2f1d;
+    pub const WINDOW_BG: Color = 0x10141d;
+    pub const TITLE_ON: Color = 0x2a3346;
+    pub const TITLE_OFF: Color = 0x1a202b;
+    pub const TITLE_LINE: Color = 0x3a4458;
+    pub const BORDER: Color = 0x39445a;
+    pub const INK: Color = 0xe9eef7;
+    pub const INK_MUTED: Color = 0x9aa5b9;
+    pub const INK_FAINT: Color = 0x667187;
+    pub const CLOSE_BG: Color = 0x6d2b33;
+    pub const CLOSE_X: Color = 0xffd7d7;
+    pub const MENU_BG: Color = 0x1a2232;
+    pub const MENU_ITEM: Color = 0x222c3f;
+    pub const MENU_TEXT: Color = 0xe9eef7;
+    pub const TEXT_BG: Color = 0x0b0e14;
+    pub const TEXT_FG: Color = 0xd3dae8;
+    pub const TEXT_PROMPT: Color = 0xe8a33d;
+    pub const TEXT_OK: Color = 0x7ec699;
+    pub const ABOUT_BG: Color = 0x111827;
+    pub const CLOCK_BG: Color = 0x0e1420;
+}
+
+fn now_ms() -> u32 {
+    (crate::uptime() & 0xffff_ffff) as u32
+}
+
+fn fail(what: &str, code: i32) -> i32 {
+    crate::dlog!("DESKTOP-FAIL {} code={}", what, code);
+    code
+}
+
+// ---------------------------------------------------------------------------
+// wire connection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Global {
+    name: u32,
+    interface: String,
+    version: u32,
+}
+
+struct Object {
+    id: u32,
+    kind: u8,
+}
+
+pub enum RawEvent {
+    Output { width: i32, height: i32 },
+    PointerEnter { surface: u32, x: i32, y: i32 },
+    PointerLeave { surface: u32 },
+    PointerMotion { surface: u32, x: i32, y: i32 },
+    PointerButton { surface: u32, surface_local_x: i32, surface_local_y: i32, button: u32, serial: u32, pressed: bool },
+    Key { key: u32, pressed: bool, mods: u32 },
+    KeyboardEnter { surface: u32 },
+    KeyboardLeave { surface: u32 },
+    ToplevelConfigure { toplevel: u32, width: i32, height: i32, states: u32 },
+    XdgConfigure { xdg_surface: u32, serial: u32 },
+    CloseToplevel { toplevel: u32 },
+    BufferRelease { buffer: u32 },
+    Error { object: u32, code: u32, message: String },
+}
+
+pub(crate) struct Conn {
+    fd: c_int,
+    next_id: u32,
+    objects: Vec<Object>,
+    globals: Vec<Global>,
+    rx: Vec<u8>,
+    pending_fds: Vec<i32>,
+    events: Vec<RawEvent>,
+    compositor: u32,
+    shm: u32,
+    seat: u32,
+    output: u32,
+    xdg: u32,
+    pointer: u32,
+    keyboard: u32,
+    pointer_surface: u32,
+    output_w: i32,
+    output_h: i32,
+    mods: u32,
+    sync_cb: u32,
+    sync_done: bool,
+    failed: bool,
+    closed: bool,
+}
+
+impl Conn {
+    fn connect(path: &[u8]) -> Option<Conn> {
+        let fd = crate::socket(
+            crate::AF_UNIX,
+            crate::SOCK_STREAM | crate::SOCK_CLOEXEC,
+            0,
+        );
+        if fd < 0 {
+            crate::dlog!("DESKTOP-FAIL socket errno={}", fd);
+            return None;
+        }
+        let fd = fd as c_int;
+        let sa = crate::SockAddrUn::path_name(path);
+        let r = crate::connect_unix(fd as usize, sa.as_bytes());
+        if r < 0 {
+            crate::dlog!("DESKTOP-FAIL connect errno={}", r);
+            crate::close(fd as usize);
+            return None;
+        }
+        let mut c = Conn {
+            fd,
+            next_id: 2,
+            objects: Vec::new(),
+            globals: Vec::new(),
+            rx: Vec::new(),
+            pending_fds: Vec::new(),
+            events: Vec::new(),
+            compositor: 0,
+            shm: 0,
+            seat: 0,
+            output: 0,
+            xdg: 0,
+            pointer: 0,
+            keyboard: 0,
+            pointer_surface: 0,
+            output_w: 0,
+            output_h: 0,
+            mods: 0,
+            sync_cb: 0,
+            sync_done: false,
+            failed: false,
+            closed: false,
+        };
+        crate::dlog!(
+            "DESKTOP-CONNECTED socket={}",
+            core::str::from_utf8(path).unwrap_or("?")
+        );
+        c.bootstrap()?;
+        Some(c)
+    }
+
+    fn bootstrap(&mut self) -> Option<()> {
+        let reg = self.alloc_id()?;
+        let mut w = Writer::new(1, 1); // wl_display.get_registry
+        w.u32(reg);
+        if !self.send(&mut w) {
+            return None;
+        }
+        self.add_object(reg, OT_REGISTRY)?;
+        if !self.sync_wait(8000) {
+            crate::dlog!("DESKTOP-FAIL initial-sync");
+            return None;
+        }
+        self.compositor = self.bind_global("wl_compositor", 4, OT_COMPOSITOR)?;
+        self.shm = self.bind_global("wl_shm", 1, OT_SHM)?;
+        self.seat = self.bind_global("wl_seat", 5, OT_SEAT)?;
+        self.output = self.bind_global("wl_output", 3, OT_OUTPUT)?;
+        self.xdg = self.bind_global("xdg_wm_base", 1, OT_XDG_BASE)?;
+
+        let p = self.alloc_id()?;
+        let mut w = Writer::new(self.seat, 0); // wl_seat.get_pointer
+        w.u32(p);
+        if !self.send(&mut w) {
+            return None;
+        }
+        self.add_object(p, OT_POINTER)?;
+        self.pointer = p;
+
+        let k = self.alloc_id()?;
+        let mut w = Writer::new(self.seat, 1); // wl_seat.get_keyboard
+        w.u32(k);
+        if !self.send(&mut w) {
+            return None;
+        }
+        self.add_object(k, OT_KEYBOARD)?;
+        self.keyboard = k;
+
+        if !self.sync_wait(8000) {
+            crate::dlog!("DESKTOP-FAIL bind-sync");
+            return None;
+        }
+        crate::dlog!(
+            "DESKTOP-REGISTRY globals={} pointer={} keyboard={}",
+            self.globals.len(),
+            self.pointer,
+            self.keyboard
+        );
+        Some(())
+    }
+
+    fn alloc_id(&mut self) -> Option<u32> {
+        if self.next_id == 0 || self.next_id >= 0xfe00_0000 {
+            crate::dlog!("DESKTOP-FAIL object-id-exhausted");
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        Some(id)
+    }
+
+    fn add_object(&mut self, id: u32, kind: u8) -> Option<()> {
+        if self.objects.len() >= MAX_OBJECTS {
+            crate::dlog!("DESKTOP-FAIL object-table-full");
+            return None;
+        }
+        if self.objects.iter().any(|o| o.id == id) {
+            crate::dlog!("DESKTOP-FAIL duplicate-object id={}", id);
+            return None;
+        }
+        self.objects.push(Object { id, kind });
+        Some(())
+    }
+
+    fn remove_object(&mut self, id: u32) {
+        if let Some(pos) = self.objects.iter().position(|o| o.id == id) {
+            self.objects.remove(pos);
+        }
+    }
+
+    fn kind(&self, id: u32) -> Option<u8> {
+        self.objects.iter().find(|o| o.id == id).map(|o| o.kind)
+    }
+
+    fn send(&self, w: &mut Writer) -> bool {
+        let (data, _) = w.finish();
+        match crate::wire::send_msg(self.fd, &data, &[]) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::dlog!("DESKTOP-SEND-FAIL errno={}", e);
+                false
+            }
+        }
+    }
+
+    fn send_fd(&self, w: &mut Writer, fd: i32) -> bool {
+        let (data, _) = w.finish();
+        match crate::wire::send_msg(self.fd, &data, &[fd]) {
+            Ok(()) => true,
+            Err(e) => {
+                crate::dlog!("DESKTOP-SEND-FAIL errno={}", e);
+                false
+            }
+        }
+    }
+
+    fn request(&mut self, object: u32, opcode: u16, args: &[u32]) -> bool {
+        let mut w = Writer::new(object, opcode);
+        for a in args {
+            w.u32(*a);
+        }
+        self.send(&mut w)
+    }
+
+    fn request_str(&mut self, object: u32, opcode: u16, s: &str) -> bool {
+        let mut w = Writer::new(object, opcode);
+        w.string(s);
+        self.send(&mut w)
+    }
+
+    fn find_global(&self, iface: &str) -> Option<Global> {
+        self.globals.iter().find(|g| g.interface == iface).cloned()
+    }
+
+    fn bind_global(&mut self, iface: &str, want: u32, kind: u8) -> Option<u32> {
+        let g = self.find_global(iface)?;
+        let version = g.version.min(want);
+        let id = self.alloc_id()?;
+        let mut w = Writer::new(2, 0); // wl_registry.bind
+        w.u32(g.name).string(iface).u32(version).u32(id);
+        if !self.send(&mut w) {
+            return None;
+        }
+        self.add_object(id, kind)?;
+        Some(id)
+    }
+
+    fn sync_wait(&mut self, timeout_ms: u32) -> bool {
+        let Some(cb) = self.alloc_id() else { return false };
+        let mut w = Writer::new(1, 0); // wl_display.sync
+        w.u32(cb);
+        if !self.send(&mut w) {
+            return false;
+        }
+        if self.add_object(cb, OT_CALLBACK).is_none() {
+            return false;
+        }
+        self.sync_cb = cb;
+        self.sync_done = false;
+        let deadline = now_ms().wrapping_add(timeout_ms);
+        while !self.sync_done {
+            if (deadline.wrapping_sub(now_ms()) as i32) <= 0 {
+                return false;
+            }
+            if !self.pump(50) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Poll once and parse every complete event.  Returns false on EOF,
+    /// protocol error, or a poll failure.
+    fn pump(&mut self, timeout_ms: i32) -> bool {
+        if self.failed || self.closed {
+            return false;
+        }
+        let mut pfd = [crate::PollFd::new(self.fd, crate::POLLIN)];
+        let n = crate::poll(&mut pfd, timeout_ms as i64);
+        if n < 0 {
+            if n == crate::EINTR {
+                return true;
+            }
+            crate::dlog!("DESKTOP-POLL-ERROR errno={}", n);
+            return false;
+        }
+        if n == 0 {
+            return true;
+        }
+        if pfd[0].revents & (crate::POLLERR | crate::POLLHUP | crate::POLLNVAL) != 0
+            && pfd[0].revents & crate::POLLIN == 0
+        {
+            return false;
+        }
+        let mut buf = [0u8; 8192];
+        loop {
+            match crate::wire::recv_msg(self.fd, &mut buf) {
+                Ok(Some((0, fds))) => {
+                    for fd in fds {
+                        crate::sys::close(fd);
+                    }
+                    return false;
+                }
+                Ok(Some((n, fds))) => {
+                    if self.rx.len() + n > RX_CAP {
+                        crate::dlog!("DESKTOP-FAIL rx-overflow");
+                        self.failed = true;
+                        return false;
+                    }
+                    self.rx.extend_from_slice(&buf[..n]);
+                    for fd in fds {
+                        if self.pending_fds.len() >= MAX_FDS {
+                            crate::sys::close(fd);
+                        } else {
+                            self.pending_fds.push(fd);
+                        }
+                    }
+                    if n == 0 {
+                        self.parse();
+                        return !self.failed;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    if e == crate::EAGAIN as c_int {
+                        break;
+                    }
+                    crate::dlog!("DESKTOP-RECV-FAIL errno={}", e);
+                    return false;
+                }
+            }
+        }
+        self.parse();
+        !self.failed
+    }
+
+    fn parse(&mut self) {
+        let mut off = 0usize;
+        while self.rx.len().saturating_sub(off) >= 8 {
+            let object = u32::from_le_bytes(self.rx[off..off + 4].try_into().unwrap());
+            let opcode = u16::from_le_bytes(self.rx[off + 4..off + 6].try_into().unwrap());
+            let size = u16::from_le_bytes(self.rx[off + 6..off + 8].try_into().unwrap()) as usize;
+            if size < 8 || size % 4 != 0 || off + size > self.rx.len() {
+                break;
+            }
+            let payload = self.rx[off + 8..off + size].to_vec();
+            self.handle_event(object, opcode, &payload);
+            off += size;
+            if self.failed {
+                self.rx.clear();
+                return;
+            }
+        }
+        if off > 0 {
+            self.rx.drain(..off);
+        }
+    }
+
+    fn take_fd(&mut self) -> i32 {
+        if self.pending_fds.is_empty() {
+            -1
+        } else {
+            self.pending_fds.remove(0)
+        }
+    }
+
+    fn push_event(&mut self, ev: RawEvent) {
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(ev);
+        }
+    }
+
+    fn handle_event(&mut self, object: u32, opcode: u16, payload: &[u8]) {
+        let mut r = Reader::new(payload);
+        if object == 1 {
+            match opcode {
+                0 => {
+                    if let (Ok(o), Ok(c), Ok(m)) = (r.u32(), r.u32(), r.string(object)) {
+                        crate::dlog!("DESKTOP-PROTOCOL-ERROR object={} code={} msg=\"{}\"", o, c, m);
+                        self.failed = true;
+                        self.push_event(RawEvent::Error { object: o, code: c, message: m });
+                    }
+                }
+                1 => {
+                    if let Ok(id) = r.u32() {
+                        self.remove_object(id);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(kind) = self.kind(object) else { return };
+        match kind {
+            OT_REGISTRY => {
+                if opcode == 0 {
+                    if let (Ok(name), Ok(iface), Ok(version)) =
+                        (r.u32(), r.string(object), r.u32())
+                    {
+                        if self.globals.len() < MAX_GLOBALS {
+                            self.globals.push(Global { name, interface: iface, version });
+                        }
+                    }
+                }
+            }
+            OT_CALLBACK => {
+                if opcode == 0 {
+                    if r.u32().is_ok() && object == self.sync_cb {
+                        self.sync_done = true;
+                    }
+                }
+            }
+            OT_SEAT => match opcode {
+                0 => {
+                    let _ = r.u32();
+                }
+                1 => {
+                    let _ = r.string(object);
+                }
+                _ => {}
+            },
+            OT_OUTPUT => match opcode {
+                0 => {
+                    let _ = (r.i32(), r.i32(), r.i32(), r.i32(), r.i32());
+                    let _ = (r.string(object), r.string(object));
+                    let _ = r.u32();
+                }
+                1 => {
+                    let _ = r.u32();
+                    if let (Ok(w), Ok(h), Ok(_)) = (r.i32(), r.i32(), r.u32()) {
+                        if w > 0 && h > 0 {
+                            self.output_w = w;
+                            self.output_h = h;
+                            self.push_event(RawEvent::Output { width: w, height: h });
+                        }
+                    }
+                }
+                _ => {}
+            },
+            OT_POINTER => match opcode {
+                0 => {
+                    if let (Ok(_serial), Ok(surface), Ok(x), Ok(y)) =
+                        (r.u32(), r.u32(), r.i32(), r.i32())
+                    {
+                        self.pointer_surface = surface;
+                        self.push_event(RawEvent::PointerEnter { surface, x: x / 256, y: y / 256 });
+                    }
+                }
+                1 => {
+                    if let (Ok(_serial), Ok(surface)) = (r.u32(), r.u32()) {
+                        if self.pointer_surface == surface {
+                            self.pointer_surface = 0;
+                        }
+                        self.push_event(RawEvent::PointerLeave { surface });
+                    }
+                }
+                2 => {
+                    if let (Ok(_time), Ok(x), Ok(y)) = (r.u32(), r.i32(), r.i32()) {
+                        self.push_event(RawEvent::PointerMotion {
+                            surface: self.pointer_surface,
+                            x: x / 256,
+                            y: y / 256,
+                        });
+                    }
+                }
+                3 => {
+                    if let (Ok(serial), Ok(_time), Ok(button), Ok(state)) =
+                        (r.u32(), r.u32(), r.u32(), r.u32())
+                    {
+                        self.push_event(RawEvent::PointerButton {
+                            surface: self.pointer_surface,
+                            surface_local_x: 0,
+                            surface_local_y: 0,
+                            button,
+                            serial,
+                            pressed: state == 1,
+                        });
+                    }
+                }
+                4 => {
+                    let _ = (r.u32(), r.u32(), r.i32());
+                }
+                _ => {}
+            },
+            OT_KEYBOARD => match opcode {
+                0 => {
+                    let fd = self.take_fd();
+                    if fd >= 0 {
+                        crate::sys::close(fd);
+                    }
+                }
+                1 => {
+                    if let Ok(_serial) = r.u32() {
+                        if let Ok(surface) = r.u32() {
+                            let _ = r.skip_array(object);
+                            self.push_event(RawEvent::KeyboardEnter { surface });
+                        }
+                    }
+                }
+                2 => {
+                    if let (Ok(_serial), Ok(surface)) = (r.u32(), r.u32()) {
+                        self.push_event(RawEvent::KeyboardLeave { surface });
+                    }
+                }
+                3 => {
+                    if let (Ok(_serial), Ok(_time), Ok(key), Ok(state)) =
+                        (r.u32(), r.u32(), r.u32(), r.u32())
+                    {
+                        self.push_event(RawEvent::Key {
+                            key,
+                            pressed: state == 1,
+                            mods: self.mods,
+                        });
+                    }
+                }
+                4 => {
+                    if let (Ok(_serial), Ok(mods), Ok(_a), Ok(_b), Ok(_c)) =
+                        (r.u32(), r.u32(), r.u32(), r.u32(), r.u32())
+                    {
+                        self.mods = mods;
+                    }
+                }
+                _ => {}
+            },
+            OT_XDG_BASE => {
+                if opcode == 0 {
+                    if let Ok(serial) = r.u32() {
+                        let _ = self.request(object, 3, &[serial]); // pong
+                    }
+                }
+            }
+            OT_XDG_SURFACE => {
+                if opcode == 0 {
+                    if let Ok(serial) = r.u32() {
+                        self.push_event(RawEvent::XdgConfigure {
+                            xdg_surface: object,
+                            serial,
+                        });
+                    }
+                }
+            }
+            OT_XDG_TOPLEVEL => match opcode {
+                0 => {
+                    if let (Ok(w), Ok(h), Ok(states)) = (r.i32(), r.i32(), r.array(object)) {
+                        let mut st = 0u32;
+                        for c in states.chunks_exact(4) {
+                            st |= u32::from_le_bytes(c.try_into().unwrap());
+                        }
+                        self.push_event(RawEvent::ToplevelConfigure {
+                            toplevel: object,
+                            width: w,
+                            height: h,
+                            states: st,
+                        });
+                    }
+                }
+                1 => {
+                    self.push_event(RawEvent::CloseToplevel { toplevel: object });
+                }
+                _ => {}
+            },
+            OT_BUFFER => {
+                if opcode == 0 {
+                    // wl_buffer.release has no arguments; the event's object
+                    // id is the released buffer.
+                    self.push_event(RawEvent::BufferRelease { buffer: object });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn close(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            for fd in self.pending_fds.drain(..) {
+                crate::sys::close(fd);
+            }
+            crate::sys::close(self.fd);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// shm buffers
+// ---------------------------------------------------------------------------
+
+pub(crate) struct SurfaceBuffer {
+    pool: u32,
+    buffer: u32,
+    map: *mut u32,
+    map_len: usize,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+}
+
+impl SurfaceBuffer {
+    fn alloc(conn: &mut Conn, width: i32, height: i32, format: u32) -> Option<SurfaceBuffer> {
+        if width <= 0 || height <= 0 || width > MAX_DIM || height > MAX_DIM {
+            crate::dlog!("DESKTOP-FAIL bad-buffer-size {}x{}", width, height);
+            return None;
+        }
+        let stride = width * 4;
+        let size = (stride as i64 * height as i64) as usize;
+        if size == 0 || size > MAX_SHM_POOL {
+            crate::dlog!("DESKTOP-FAIL buffer-too-large {}", size);
+            return None;
+        }
+        let mfd = crate::memfd_create(b"ferrum-desktop-shm", crate::MFD_CLOEXEC);
+        if mfd < 0 {
+            crate::dlog!("DESKTOP-FAIL memfd errno={}", mfd);
+            return None;
+        }
+        let mfd = mfd as i32;
+        if crate::ftruncate(mfd as usize, size as u64) < 0 {
+            crate::dlog!("DESKTOP-FAIL ftruncate");
+            crate::sys::close(mfd);
+            return None;
+        }
+        let map = crate::mmap_fd(
+            mfd as usize,
+            size,
+            crate::PROT_READ | crate::PROT_WRITE,
+            crate::MAP_SHARED,
+            0,
+        );
+        if map < 0 {
+            crate::dlog!("DESKTOP-FAIL mmap-shm errno={}", map);
+            crate::sys::close(mfd);
+            return None;
+        }
+        let map = map as *mut u32;
+
+        let Some(pool) = conn.alloc_id() else {
+            crate::sys::munmap(map as *mut u8, size);
+            crate::sys::close(mfd);
+            return None;
+        };
+        let mut w = Writer::new(conn.shm, 0); // wl_shm.create_pool
+        w.u32(pool).u32(size as u32);
+        if !conn.send_fd(&mut w, mfd) || conn.add_object(pool, OT_POOL).is_none() {
+            crate::sys::munmap(map as *mut u8, size);
+            crate::sys::close(mfd);
+            return None;
+        }
+        crate::sys::close(mfd);
+
+        let Some(buffer) = conn.alloc_id() else {
+            conn.request(pool, 1, &[]);
+            conn.remove_object(pool);
+            crate::sys::munmap(map as *mut u8, size);
+            return None;
+        };
+        let mut w = Writer::new(pool, 0); // wl_shm_pool.create_buffer
+        w.u32(buffer)
+            .u32(0)
+            .u32(width as u32)
+            .u32(height as u32)
+            .u32(stride as u32)
+            .u32(format);
+        if !conn.send(&mut w) || conn.add_object(buffer, OT_BUFFER).is_none() {
+            conn.request(pool, 1, &[]);
+            conn.remove_object(pool);
+            crate::sys::munmap(map as *mut u8, size);
+            return None;
+        }
+        Some(SurfaceBuffer {
+            pool,
+            buffer,
+            map,
+            map_len: size,
+            width,
+            height,
+            stride,
+            format,
+        })
+    }
+
+    fn pixels(&mut self) -> &mut [u32] {
+        let n = (self.stride as usize * self.height as usize) / 4;
+        unsafe { core::slice::from_raw_parts_mut(self.map, n) }
+    }
+
+    fn px_stride(&self) -> i32 {
+        self.stride / 4
+    }
+
+    fn destroy(&mut self, conn: &mut Conn) {
+        conn.request(self.buffer, 0, &[]);
+        conn.remove_object(self.buffer);
+        conn.request(self.pool, 1, &[]);
+        conn.remove_object(self.pool);
+        if !self.map.is_null() {
+            crate::sys::munmap(self.map as *mut u8, self.map_len);
+            self.map = core::ptr::null_mut();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// windows and layers
+// ---------------------------------------------------------------------------
+
+pub struct Window {
+    pub id: usize,
+    pub title: String,
+    pub app_id: String,
+    pub surface: u32,
+    pub xdg_surface: u32,
+    pub toplevel: u32,
+    pub buf: Option<SurfaceBuffer>,
+    pub retired: Vec<SurfaceBuffer>,
+    pub w: i32,
+    pub h: i32,
+    pub base_w: i32,
+    pub base_h: i32,
+    pub configured: bool,
+    pub cfg_serial: u32,
+    pub cfg_w: i32,
+    pub cfg_h: i32,
+    pub cfg_states: u32,
+    pub ready: bool,
+    pub focused: bool,
+    pub dragging: bool,
+    pub released: bool,
+    pub released_once: bool,
+    pub close_requested: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    Title,
+    Close,
+    Content,
+}
+
+impl Window {
+    pub fn content_rect(&self) -> Rect {
+        Rect::new(1, TITLE_H, (self.w - 2).max(0), (self.h - TITLE_H - 1).max(0))
+    }
+
+    pub fn close_rect(&self) -> Rect {
+        Rect::new(self.w - CLOSE_W - 6, 4, CLOSE_W, CLOSE_W)
+    }
+
+    pub fn hit(&self, x: i32, y: i32) -> Hit {
+        if self.close_rect().contains(x, y) {
+            Hit::Close
+        } else if y < TITLE_H {
+            Hit::Title
+        } else {
+            Hit::Content
+        }
+    }
+
+    fn draw_chrome(canvas: &mut Canvas, title: &str, w: i32, h: i32, focused: bool) {
+        canvas.fill(Rect::new(0, 0, w, h), theme::BORDER);
+        canvas.fill(Rect::new(1, 1, w - 2, h - 2), theme::WINDOW_BG);
+        let titlebar = if focused { theme::TITLE_ON } else { theme::TITLE_OFF };
+        canvas.fill(Rect::new(1, 1, w - 2, TITLE_H - 1), titlebar);
+        canvas.fill(Rect::new(1, TITLE_H - 1, w - 2, 1), theme::TITLE_LINE);
+        if focused {
+            canvas.fill(Rect::new(1, 1, 3, TITLE_H - 2), theme::ACCENT);
+        }
+        canvas.text_clipped(10, 7, title, (w - CLOSE_W - 28).max(16), theme::INK, 1);
+        let cb = Rect::new(w - CLOSE_W - 6, 4, CLOSE_W, CLOSE_W);
+        canvas.fill(cb, theme::CLOSE_BG);
+        canvas.line(cb.x + 5, cb.y + 5, cb.right() - 6, cb.bottom() - 6, theme::CLOSE_X);
+        canvas.line(cb.right() - 6, cb.y + 5, cb.x + 5, cb.bottom() - 6, theme::CLOSE_X);
+    }
+
+    fn render<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (w, h, focused, title) = (self.w, self.h, self.focused, self.title.clone());
+        let content = self.content_rect();
+        let Some(buf) = self.buf.as_mut() else { return false };
+        let stride = buf.px_stride();
+        let pixels = buf.pixels();
+        let mut canvas = Canvas::new(pixels, w, h, stride);
+        Window::draw_chrome(&mut canvas, &title, w, h, focused);
+        canvas.set_clip(content);
+        f(&mut canvas);
+        true
+    }
+}
+
+pub struct Layer {
+    pub surface: u32,
+    pub buf: SurfaceBuffer,
+    pub region: u32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl Layer {
+    fn render<F>(&mut self, f: F)
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (w, h) = (self.w, self.h);
+        let stride = self.buf.px_stride();
+        let pixels = self.buf.pixels();
+        let mut canvas = Canvas::new(pixels, w, h, stride);
+        f(&mut canvas);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// desktop client
+// ---------------------------------------------------------------------------
+
+pub enum Event {
+    Output { width: i32, height: i32 },
+    PointerEnter { window: Option<usize>, x: i32, y: i32 },
+    Motion { window: Option<usize>, x: i32, y: i32 },
+    Button { window: Option<usize>, x: i32, y: i32, button: u32, pressed: bool },
+    PanelButton { x: i32, y: i32, pressed: bool },
+    MenuButton { x: i32, y: i32, pressed: bool },
+    BackgroundButton { x: i32, y: i32, pressed: bool },
+    Key { key: u32, pressed: bool, mods: u32 },
+    Focus { window: Option<usize> },
+    Configure { window: usize, width: i32, height: i32, states: u32 },
+    Close { window: usize },
+    Drag { window: usize },
+    DragEnd { window: usize },
+    Error,
+}
+
+pub struct Desktop {
+    pub conn: Conn,
+    pub width: i32,
+    pub height: i32,
+    pub background: Option<Layer>,
+    pub panel: Option<Layer>,
+    pub menu: Option<Layer>,
+    pub menu_rect: Rect,
+    pub windows: Vec<Window>,
+    pub events: Vec<Event>,
+    pub xdg_surfaces: Vec<(u32, u32)>,
+    next_window_id: usize,
+    pointer_surface: u32,
+    pointer_window: Option<usize>,
+    pointer_x: i32,
+    pointer_y: i32,
+    left_down: bool,
+    pub mods: u32,
+    keyboard_surface: u32,
+    pub failed: bool,
+    pub closed: bool,
+}
+
+impl Desktop {
+    pub fn new(path: &[u8]) -> Option<Desktop> {
+        let conn = Conn::connect(path)?;
+        let width = if conn.output_w >= 64 { conn.output_w } else { 1024 };
+        let height = if conn.output_h >= 64 { conn.output_h } else { 768 };
+        crate::dlog!("DESKTOP-OUTPUT {}x{}", width, height);
+        Some(Desktop {
+            conn,
+            width,
+            height,
+            background: None,
+            panel: None,
+            menu: None,
+            menu_rect: Rect::empty(),
+            windows: Vec::new(),
+            events: Vec::new(),
+            xdg_surfaces: Vec::new(),
+            next_window_id: 0,
+            pointer_surface: 0,
+            pointer_window: None,
+            pointer_x: 0,
+            pointer_y: 0,
+            left_down: false,
+            mods: 0,
+            keyboard_surface: 0,
+            failed: false,
+            closed: false,
+        })
+    }
+
+    pub fn window(&self, id: usize) -> Option<&Window> {
+        self.windows.iter().find(|w| w.id == id)
+    }
+
+    pub fn window_mut(&mut self, id: usize) -> Option<&mut Window> {
+        self.windows.iter_mut().find(|w| w.id == id)
+    }
+
+    pub fn focused_window(&self) -> Option<usize> {
+        self.windows.iter().find(|w| w.focused).map(|w| w.id)
+    }
+
+    pub fn focused_surface(&self) -> u32 {
+        self.keyboard_surface
+    }
+
+    fn window_index_for_surface(&self, surface: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.surface == surface)
+    }
+
+    fn window_index_for_xdg(&self, xdg: u32) -> Option<usize> {
+        self.windows.iter().position(|w| w.xdg_surface == xdg)
+    }
+
+    fn push(&mut self, ev: Event) {
+        if self.events.len() < MAX_EVENTS {
+            self.events.push(ev);
+        }
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        core::mem::take(&mut self.events)
+    }
+
+    pub fn create_layer(&mut self, w: i32, h: i32, format: u32) -> Option<Layer> {
+        if w <= 0 || h <= 0 || w > MAX_DIM || h > MAX_DIM {
+            return None;
+        }
+        let Some(surface) = self.conn.alloc_id() else { return None };
+        let mut wr = Writer::new(self.conn.compositor, 0); // create_surface
+        wr.u32(surface);
+        if !self.conn.send(&mut wr) || self.conn.add_object(surface, OT_SURFACE).is_none() {
+            return None;
+        }
+        let buf = SurfaceBuffer::alloc(&mut self.conn, w, h, format)?;
+        Some(Layer { surface, buf, region: 0, w, h })
+    }
+
+    pub fn create_background(&mut self, format: u32) -> bool {
+        let Some(layer) = self.create_layer(self.width, self.height, format) else {
+            return false;
+        };
+        self.background = Some(layer);
+        true
+    }
+
+    pub fn create_panel(&mut self, h: i32, format: u32) -> bool {
+        let Some(layer) = self.create_layer(self.width, h, format) else {
+            return false;
+        };
+        self.panel = Some(layer);
+        true
+    }
+
+    pub fn render_background<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (surface, buffer, w, h) = {
+            let Some(layer) = self.background.as_mut() else { return false };
+            layer.render(f);
+            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+        };
+        self.present_layer_surface(surface, buffer, w, h);
+        true
+    }
+
+    pub fn render_panel<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (surface, buffer, w, h) = {
+            let Some(layer) = self.panel.as_mut() else { return false };
+            layer.render(f);
+            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+        };
+        self.present_layer_surface(surface, buffer, w, h);
+        true
+    }
+
+    fn present_layer_surface(&mut self, surface: u32, buffer: u32, w: i32, h: i32) {
+        self.conn.request(surface, 1, &[buffer, 0, 0]); // attach
+        self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]); // damage_buffer
+        self.conn.request(surface, 6, &[]); // commit
+    }
+
+    pub fn new_window(&mut self, title: &str, app_id: &str, w: i32, h: i32) -> Option<usize> {
+        if self.windows.len() >= MAX_WINDOWS {
+            crate::dlog!("DESKTOP-FAIL window-limit {}", MAX_WINDOWS);
+            return None;
+        }
+        if w <= 0 || h <= 0 || w > MAX_DIM || h > MAX_DIM {
+            return None;
+        }
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+
+        let Some(surface) = self.conn.alloc_id() else { return None };
+        let mut wr = Writer::new(self.conn.compositor, 0);
+        wr.u32(surface);
+        if !self.conn.send(&mut wr) || self.conn.add_object(surface, OT_SURFACE).is_none() {
+            return None;
+        }
+        let Some(xdg_surface) = self.conn.alloc_id() else { return None };
+        let mut wr = Writer::new(self.conn.xdg, 2); // get_xdg_surface
+        wr.u32(xdg_surface).u32(surface);
+        if !self.conn.send(&mut wr)
+            || self.conn.add_object(xdg_surface, OT_XDG_SURFACE).is_none()
+        {
+            return None;
+        }
+        let Some(toplevel) = self.conn.alloc_id() else { return None };
+        let mut wr = Writer::new(xdg_surface, 1); // get_toplevel
+        wr.u32(toplevel);
+        if !self.conn.send(&mut wr)
+            || self.conn.add_object(toplevel, OT_XDG_TOPLEVEL).is_none()
+        {
+            return None;
+        }
+        self.conn.request_str(toplevel, 2, title);
+        self.conn.request_str(toplevel, 3, app_id);
+        self.xdg_surfaces.push((xdg_surface, surface));
+
+        let win = Window {
+            id,
+            title: String::from(title),
+            app_id: String::from(app_id),
+            surface,
+            xdg_surface,
+            toplevel,
+            buf: None,
+            retired: Vec::new(),
+            w,
+            h,
+            base_w: w,
+            base_h: h,
+            configured: false,
+            cfg_serial: 0,
+            cfg_w: 0,
+            cfg_h: 0,
+            cfg_states: 0,
+            ready: false,
+            focused: false,
+            dragging: false,
+            released: false,
+            released_once: false,
+            close_requested: false,
+        };
+        self.windows.push(win);
+
+        // First commit without a buffer asks xdg-shell for the initial
+        // configure.  The server answers with xdg_toplevel.configure then
+        // xdg_surface.configure(serial); pump translates both.
+        self.conn.request(surface, 6, &[]);
+        let idx = self.windows.len() - 1;
+        let deadline = now_ms().wrapping_add(5000);
+        while !self.windows[idx].configured {
+            if (deadline.wrapping_sub(now_ms()) as i32) <= 0 {
+                crate::dlog!("DESKTOP-FAIL configure-timeout id={}", id);
+                return None;
+            }
+            if !self.pump(50) {
+                crate::dlog!("DESKTOP-FAIL configure-pump id={}", id);
+                return None;
+            }
+        }
+
+        let cfg_w = self.windows[idx].cfg_w;
+        let cfg_h = self.windows[idx].cfg_h;
+        let serial = self.windows[idx].cfg_serial;
+        self.conn.request(xdg_surface, 4, &[serial]); // ack_configure
+
+        let want_w = if cfg_w > 0 { cfg_w } else { w };
+        let want_h = if cfg_h > 0 { cfg_h } else { h };
+        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, want_w, want_h, FORMAT_XRGB8888)
+        else {
+            crate::dlog!("DESKTOP-FAIL window-buffer id={}", id);
+            return None;
+        };
+        {
+            let win = &mut self.windows[idx];
+            win.w = want_w;
+            win.h = want_h;
+            win.buf = Some(buf);
+            win.ready = true;
+        }
+        crate::dlog!(
+            "DESKTOP-WINDOW id={} name=\"{}\" surface={} w={} h={} serial={}",
+            id, title, surface, self.windows[idx].w, self.windows[idx].h, serial
+        );
+        // Drop the synthetic Configure event that arrived during creation;
+        // the window already has its final initial size.
+        self.events.retain(|e| !matches!(e, Event::Configure { window, .. } if *window == id));
+        Some(id)
+    }
+
+    pub fn render_window<F>(&mut self, id: usize, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        let ok = self.windows[idx].render(f);
+        if !ok {
+            return false;
+        }
+        self.present_window_idx(idx);
+        true
+    }
+
+    fn present_window_idx(&mut self, idx: usize) {
+        let (surface, buffer, w, h) = {
+            let win = &self.windows[idx];
+            let Some(buf) = win.buf.as_ref() else { return };
+            (win.surface, buf.buffer, win.w, win.h)
+        };
+        self.conn.request(surface, 1, &[buffer, 0, 0]);
+        self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]);
+        self.conn.request(surface, 6, &[]);
+        let retired = {
+            let Some(win) = self.windows.iter_mut().find(|w| w.surface == surface) else {
+                return;
+            };
+            win.released = false;
+            core::mem::take(&mut win.retired)
+        };
+        for mut old in retired {
+            old.destroy(&mut self.conn);
+        }
+    }
+
+    pub fn present_window(&mut self, id: usize) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        self.present_window_idx(idx);
+        true
+    }
+
+    pub fn resize_window(&mut self, id: usize, width: i32, height: i32) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        let (bw, bh) = {
+            let w = &self.windows[idx];
+            if width > 0 && height > 0 {
+                (width, height)
+            } else {
+                (w.base_w, w.base_h)
+            }
+        };
+        if bw <= 0 || bh <= 0 || bw > MAX_DIM || bh > MAX_DIM {
+            return false;
+        }
+        if self.windows[idx].w == bw && self.windows[idx].h == bh {
+            return true;
+        }
+        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, bw, bh, FORMAT_XRGB8888) else {
+            crate::dlog!("DESKTOP-FAIL resize-buffer id={} {}x{}", id, bw, bh);
+            return false;
+        };
+        let win = &mut self.windows[idx];
+        let old = win.buf.replace(buf);
+        win.w = bw;
+        win.h = bh;
+        if let Some(mut old) = old {
+            if win.retired.len() < 2 {
+                win.retired.push(old);
+            } else {
+                old.destroy(&mut self.conn);
+            }
+        }
+        true
+    }
+
+    pub fn toggle_maximize(&mut self, id: usize) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        let (toplevel, maximized) = {
+            let w = &self.windows[idx];
+            (w.toplevel, w.cfg_states & XDG_STATE_MAXIMIZED != 0)
+        };
+        // xdg_toplevel.set_maximized (9) / unset_maximized (10).  The
+        // compositor answers with xdg_toplevel.configure(w,h,states) followed
+        // by xdg_surface.configure(serial); the shell acks and resizes its
+        // shm buffer in the Configure event.
+        let opcode = if maximized { 10 } else { 9 };
+        self.conn.request(toplevel, opcode, &[])
+    }
+
+    pub fn raise_window(&mut self, id: usize) -> bool {        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        let (surface, buffer, w, h) = {
+            let win = &self.windows[idx];
+            let Some(buf) = win.buf.as_ref() else { return false };
+            (win.surface, buf.buffer, win.w, win.h)
+        };
+        // Unmap first, wait until the compositor has processed that commit,
+        // then map again.  The compositor assigns z/focus on map, so this is
+        // a protocol-clean raise built only from xdg-shell + wl_surface.
+        self.conn.request(surface, 1, &[0, 0, 0]); // attach NULL
+        self.conn.request(surface, 6, &[]); // commit (unmap)
+        if !self.conn.sync_wait(2000) {
+            return false;
+        }
+        crate::dlog!("DESKTOP-RAISE-STEP id={} phase=remap", id);
+        self.conn.request(surface, 1, &[buffer, 0, 0]);
+        self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]);
+        self.conn.request(surface, 6, &[]);
+        true
+    }
+
+    pub fn close_window(&mut self, id: usize) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else { return false };
+        let (surface, xdg_surface, toplevel) = {
+            let win = &self.windows[idx];
+            (win.surface, win.xdg_surface, win.toplevel)
+        };
+        self.conn.request(surface, 1, &[0, 0, 0]); // attach NULL
+        self.conn.request(surface, 6, &[]); // commit (unmap)
+        let _ = self.conn.sync_wait(2000);
+        self.conn.request(toplevel, 0, &[]); // xdg_toplevel.destroy
+        self.conn.remove_object(toplevel);
+        self.conn.request(xdg_surface, 0, &[]); // xdg_surface.destroy
+        self.conn.remove_object(xdg_surface);
+        self.conn.request(surface, 0, &[]); // wl_surface.destroy
+        self.conn.remove_object(surface);
+        self.xdg_surfaces.retain(|(x, _)| *x != xdg_surface);
+        let mut win = self.windows.remove(idx);
+        if let Some(mut buf) = win.buf.take() {
+            buf.destroy(&mut self.conn);
+        }
+        while let Some(mut old) = win.retired.pop() {
+            old.destroy(&mut self.conn);
+        }
+        if self.pointer_window == Some(id) {
+            self.pointer_window = None;
+        }
+        if self.keyboard_surface == surface {
+            self.keyboard_surface = 0;
+        }
+        true
+    }
+
+    pub fn open_menu(&mut self, rect: Rect) -> bool {
+        if self.menu.is_some() {
+            self.close_menu();
+        }
+        let Some(layer) = self.create_layer(self.width, self.height, FORMAT_ARGB8888) else {
+            return false;
+        };
+        let mut layer = layer;
+        let Some(region) = self.conn.alloc_id() else { return false };
+        let mut wr = Writer::new(self.conn.compositor, 1); // create_region
+        wr.u32(region);
+        if !self.conn.send(&mut wr) || self.conn.add_object(region, OT_REGION).is_none() {
+            return false;
+        }
+        let mut wr = Writer::new(region, 1); // wl_region.add
+        wr.i32(rect.x).i32(rect.y).i32(rect.w).i32(rect.h);
+        if !self.conn.send(&mut wr) {
+            return false;
+        }
+        self.conn.request(layer.surface, 5, &[region]); // set_input_region
+        layer.region = region;
+        self.menu = Some(layer);
+        self.menu_rect = rect;
+        true
+    }
+
+    pub fn render_menu<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (surface, buffer, w, h) = {
+            let Some(layer) = self.menu.as_mut() else { return false };
+            layer.render(f);
+            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+        };
+        self.present_layer_surface(surface, buffer, w, h);
+        true
+    }
+
+    pub fn close_menu(&mut self) {
+        let Some(mut layer) = self.menu.take() else { return };
+        self.conn.request(layer.surface, 1, &[0, 0, 0]);
+        self.conn.request(layer.surface, 6, &[]);
+        let _ = self.conn.sync_wait(2000);
+        if layer.region != 0 {
+            self.conn.request(layer.region, 0, &[]);
+            self.conn.remove_object(layer.region);
+        }
+        layer.buf.destroy(&mut self.conn);
+        self.conn.request(layer.surface, 0, &[]);
+        self.conn.remove_object(layer.surface);
+        self.menu_rect = Rect::empty();
+    }
+
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    pub fn pump(&mut self, timeout_ms: i32) -> bool {
+        if self.failed || self.closed {
+            return false;
+        }
+        if !self.conn.pump(timeout_ms) {
+            self.failed = true;
+            return false;
+        }
+        let raw = core::mem::take(&mut self.conn.events);
+        for ev in raw {
+            self.translate(ev);
+        }
+        true
+    }
+
+    fn pointer_surface(&self) -> u32 {
+        self.pointer_surface
+    }
+
+    fn translate(&mut self, ev: RawEvent) {
+        match ev {
+            RawEvent::Output { width, height } => {
+                self.width = width;
+                self.height = height;
+                self.push(Event::Output { width, height });
+            }
+            RawEvent::PointerEnter { surface, x, y } => {
+                self.pointer_surface = surface;
+                self.pointer_x = x;
+                self.pointer_y = y;
+                self.pointer_window = self.window_index_for_surface(surface);
+                self.push(Event::PointerEnter { window: self.pointer_window, x, y });
+            }
+            RawEvent::PointerLeave { surface } => {
+                if self.pointer_surface == surface {
+                    self.pointer_surface = 0;
+                    self.pointer_window = None;
+                }
+            }
+            RawEvent::PointerMotion { x, y, .. } => {
+                self.pointer_x = x;
+                self.pointer_y = y;
+                self.push(Event::Motion { window: self.pointer_window, x, y });
+            }
+            RawEvent::PointerButton { surface, button, serial, pressed, .. } => {
+                let x = self.pointer_x;
+                let y = self.pointer_y;
+                if pressed {
+                    self.left_down = button == BTN_LEFT;
+                    if let Some(wi) = self.window_index_for_surface(surface) {
+                        let id = self.windows[wi].id;
+                        let hit = self.windows[wi].hit(x, y);
+                        match hit {
+                            Hit::Close => {
+                                if button == BTN_LEFT {
+                                    self.push(Event::Close { window: id });
+                                }
+                            }
+                            Hit::Title => {
+                                if button == BTN_LEFT {
+                                    let toplevel = self.windows[wi].toplevel;
+                                    self.conn.request(toplevel, 5, &[self.conn.seat, serial]);
+                                    self.windows[wi].dragging = true;
+                                    self.push(Event::Drag { window: id });
+                                }
+                            }
+                            Hit::Content => {
+                                self.push(Event::Button {
+                                    window: Some(id),
+                                    x,
+                                    y,
+                                    button,
+                                    pressed: true,
+                                });
+                            }
+                        }
+                    } else if Some(surface) == self.panel.as_ref().map(|l| l.surface) {
+                        self.push(Event::PanelButton { x, y, pressed: true });
+                    } else if Some(surface) == self.menu.as_ref().map(|l| l.surface) {
+                        self.push(Event::MenuButton { x, y, pressed: true });
+                    } else {
+                        self.push(Event::BackgroundButton { x, y, pressed: true });
+                    }
+                } else {
+                    self.left_down = false;
+                    let mut ended = None;
+                    if let Some(wi) = self.windows.iter().position(|w| w.dragging) {
+                        let id = self.windows[wi].id;
+                        self.windows[wi].dragging = false;
+                        ended = Some(id);
+                    }
+                    if let Some(id) = ended {
+                        self.push(Event::DragEnd { window: id });
+                    }
+                    if let Some(wi) = self.window_index_for_surface(surface) {
+                        let id = self.windows[wi].id;
+                        self.push(Event::Button {
+                            window: Some(id),
+                            x,
+                            y,
+                            button,
+                            pressed: false,
+                        });
+                    }
+                }
+            }
+            RawEvent::Key { key, pressed, mods } => {
+                self.mods = mods;
+                self.push(Event::Key { key, pressed, mods });
+            }
+            RawEvent::KeyboardEnter { surface } => {
+                self.keyboard_surface = surface;
+                for w in self.windows.iter_mut() {
+                    w.focused = w.surface == surface;
+                }
+                self.push(Event::Focus { window: self.window_index_for_surface(surface) });
+            }
+            RawEvent::KeyboardLeave { surface } => {
+                if self.keyboard_surface == surface {
+                    self.keyboard_surface = 0;
+                }
+                for w in self.windows.iter_mut() {
+                    w.focused = false;
+                }
+                self.push(Event::Focus { window: None });
+            }
+            RawEvent::ToplevelConfigure { toplevel, width, height, states } => {
+                if let Some(wi) = self.windows.iter().position(|w| w.toplevel == toplevel) {
+                    self.windows[wi].cfg_w = width;
+                    self.windows[wi].cfg_h = height;
+                    self.windows[wi].cfg_states = states;
+                }
+            }
+            RawEvent::XdgConfigure { xdg_surface, serial } => {
+                if let Some(wi) = self.window_index_for_xdg(xdg_surface) {
+                    let (ready, id, width, height, states) = {
+                        let win = &mut self.windows[wi];
+                        win.configured = true;
+                        win.cfg_serial = serial;
+                        (win.ready, win.id, win.cfg_w, win.cfg_h, win.cfg_states)
+                    };
+                    // Ack immediately; the shell resizes and redraws when it
+                    // sees the high-level Configure event.
+                    self.conn.request(xdg_surface, 4, &[serial]);
+                    if ready {
+                        self.push(Event::Configure { window: id, width, height, states });
+                    }
+                }
+            }
+            RawEvent::CloseToplevel { toplevel } => {
+                if let Some(wi) = self.windows.iter().position(|w| w.toplevel == toplevel) {
+                    let id = self.windows[wi].id;
+                    self.windows[wi].close_requested = true;
+                    self.push(Event::Close { window: id });
+                }
+            }
+            RawEvent::BufferRelease { buffer } => {
+                for w in self.windows.iter_mut() {
+                    if let Some(b) = w.buf.as_ref() {
+                        if b.buffer == buffer {
+                            w.released = true;
+                            w.released_once = true;
+                        }
+                    }
+                }
+            }
+            RawEvent::Error { .. } => {
+                self.failed = true;
+                self.push(Event::Error);
+            }
+        }
+    }
+
+    pub fn quit(&mut self) {
+        self.close_menu();
+        self.windows.clear();
+        for layer in [self.menu.take(), self.panel.take(), self.background.take()] {
+            if let Some(mut l) = layer {
+                l.buf.destroy(&mut self.conn);
+                self.conn.request(l.surface, 0, &[]);
+                self.conn.remove_object(l.surface);
+            }
+        }
+        self.conn.close();
+        self.closed = true;
+    }
+
+    pub fn layering_stats(&self) -> (usize, usize, usize) {
+        (
+            self.windows.len(),
+            if self.background.is_some() { 1 } else { 0 },
+            if self.panel.is_some() { 1 } else { 0 },
+        )
+    }
+
+    /// Translate a screen point through the compositor's placement policy?
+    /// The toolkit does not know global toplevel positions (xdg-shell does not
+    /// expose them); tests read WAYLAND-MAP from the compositor log instead.
+    pub fn menu_rect(&self) -> Rect {
+        self.menu_rect
+    }
+
+    pub fn surface_for_window(&self, id: usize) -> Option<u32> {
+        self.window(id).map(|w| w.surface)
+    }
+}

@@ -84,6 +84,9 @@ struct Surface {
     pos_y: i32,
     width: i32,
     height: i32,
+    saved_x: i32,
+    saved_y: i32,
+    saved_valid: bool,
     frame_callbacks: Vec<u32>,
     input_region: Option<u32>,
     opaque_region: Option<u32>,
@@ -106,6 +109,9 @@ impl Default for Surface {
             pos_y: 0,
             width: 0,
             height: 0,
+            saved_x: 0,
+            saved_y: 0,
+            saved_valid: false,
             frame_callbacks: Vec::new(),
             input_region: None,
             opaque_region: None,
@@ -269,6 +275,17 @@ struct PointerState {
     buttons: Vec<(u16, bool)>,
     wheel: i32,
     wheel_h: i32,
+    button_down: bool,
+    last_serial: u32,
+    grab: Option<MoveGrab>,
+}
+
+#[derive(Clone, Copy)]
+struct MoveGrab {
+    client: usize,
+    surface: u32,
+    dx: i32,
+    dy: i32,
 }
 
 struct KeyboardState {
@@ -343,6 +360,9 @@ impl Server {
                 buttons: Vec::new(),
                 wheel: 0,
                 wheel_h: 0,
+                button_down: false,
+                last_serial: 0,
+                grab: None,
             },
             keyboard: KeyboardState { focus: None, keys: Vec::new(), modifiers: 0 },
             inputs,
@@ -473,11 +493,15 @@ impl Server {
         }
         crate::sys::close(client.fd);
         client.objects.clear();
+        if self.pointer.grab.map(|g| g.client) == Some(ci) {
+            self.pointer.grab = None;
+        }
         if self.pointer.focus.map(|f| f.client) == Some(ci) {
             self.pointer.focus = None;
         }
         if self.keyboard.focus.map(|f| f.client) == Some(ci) {
             self.keyboard.focus = None;
+            self.refocus_topmost();
         }
         logline!("WAYLAND-CLIENT-GONE id={} reason={}", ci, reason);
     }
@@ -864,7 +888,20 @@ impl Server {
             return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
         };
         match opcode {
-            0 => Ok(false),
+            0 => {
+                if self.pointer.focus.map(|f| (f.client, f.surface)) == Some((ci, id)) {
+                    self.pointer.focus = None;
+                }
+                if self.keyboard.focus.map(|f| (f.client, f.surface)) == Some((ci, id)) {
+                    self.keyboard.focus = None;
+                    self.refocus_topmost();
+                }
+                if self.pointer.grab.map(|g| (g.client, g.surface)) == Some((ci, id)) {
+                    self.pointer.grab = None;
+                }
+                logline!("WAYLAND-SURFACE-DESTROY client={} surface={}", ci, id);
+                Ok(false)
+            }
             1 => {
                 let buffer = r.u32()?;
                 let x = r.i32()?;
@@ -883,9 +920,6 @@ impl Server {
                 surface.buffer = if buffer == 0 { None } else { Some(buffer) };
                 surface.attach_x = x;
                 surface.attach_y = y;
-                if buffer == 0 {
-                    surface.mapped = false;
-                }
                 Ok(true)
             }
             2 | 9 => {
@@ -1157,6 +1191,7 @@ impl Server {
     }
 
     fn drop_buffer_references(&mut self, ci: usize, buffer: u32) {
+        let mut redraw = false;
         let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
             return;
         };
@@ -1164,9 +1199,15 @@ impl Server {
             if let Obj::Surface(s) = obj {
                 if s.buffer == Some(buffer) {
                     s.buffer = None;
-                    s.mapped = false;
+                    if s.mapped {
+                        s.mapped = false;
+                        redraw = true;
+                    }
                 }
             }
+        }
+        if redraw {
+            self.redraw();
         }
     }
 
@@ -1387,7 +1428,11 @@ impl Server {
                 }
                 let index = self.map_count;
                 self.map_count = self.map_count.wrapping_add(1);
-                let (px, py) = (16 + (index % 4) as i32 * 32, 16 + (index % 4) as i32 * 32);
+                // Desktop M1 placement policy: reserve the top 48 logical
+                // pixels for a shell panel and cascade toplevels below it.
+                // xdg-shell has no client-positioned toplevels; interactive
+                // movement is the standard xdg_toplevel.move grab.
+                let (px, py) = (16 + (index % 4) as i32 * 32, 48 + (index % 4) as i32 * 32);
                 xs.toplevel = Some(new_id);
                 self.add_object(
                     ci,
@@ -1513,6 +1558,50 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "move trailing data"));
                 }
+                // Minimal interactive move grab: the press that triggered the
+                // request must still be down on this toplevel.  The surface
+                // follows the pointer until the left button is released.
+                let Some(f) = self.pointer.focus else {
+                    logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=no-focus", ci, id);
+                    return Ok(true);
+                };
+                if !self.pointer.button_down {
+                    logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=no-button", ci, id);
+                    return Ok(true);
+                }
+                let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&top.surface))
+                else {
+                    return Ok(true);
+                };
+                if s.toplevel != Some(id) {
+                    logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=role", ci, id);
+                    return Ok(true);
+                }
+                let (sx, sy) = (s.pos_x, s.pos_y);
+                if (f.client, f.surface) != (ci, top.surface) {
+                    logline!("WAYLAND-GRAB-MOVE client={} toplevel={} rejected=pointer", ci, id);
+                    return Ok(true);
+                }
+                self.pointer.grab = Some(MoveGrab {
+                    client: ci,
+                    surface: top.surface,
+                    dx: self.pointer.x - sx,
+                    dy: self.pointer.y - sy,
+                });
+                logline!(
+                    "WAYLAND-GRAB-MOVE client={} toplevel={} surface={} anchor={},{} offset={},{}",
+                    ci,
+                    id,
+                    top.surface,
+                    sx,
+                    sy,
+                    self.pointer.x - sx,
+                    self.pointer.y - sy
+                );
                 Ok(true)
             }
             6 => {
@@ -1540,10 +1629,30 @@ impl Server {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "state request trailing data"));
                 }
                 match opcode {
-                    9 => top.maximized = true,
-                    10 => top.maximized = false,
-                    11 => top.fullscreen = true,
-                    12 => top.fullscreen = false,
+                    9 => {
+                        if !top.maximized {
+                            self.save_and_place(top.surface, 0, 0);
+                        }
+                        top.maximized = true;
+                    }
+                    10 => {
+                        if top.maximized && !top.fullscreen {
+                            self.restore_position(top.surface);
+                        }
+                        top.maximized = false;
+                    }
+                    11 => {
+                        if !top.fullscreen {
+                            self.save_and_place(top.surface, 0, 0);
+                        }
+                        top.fullscreen = true;
+                    }
+                    12 => {
+                        if top.fullscreen && !top.maximized {
+                            self.restore_position(top.surface);
+                        }
+                        top.fullscreen = false;
+                    }
                     _ => {}
                 }
                 let (w, h, states) = if top.fullscreen || top.maximized {
@@ -1559,6 +1668,7 @@ impl Server {
                     (0, 0, Vec::new())
                 };
                 self.send_configure_for_toplevel(ci, id, w, h, &states);
+                self.redraw();
                 Ok(true)
             }
             13 => {
@@ -1729,6 +1839,7 @@ impl Server {
             _ => return,
         };
         let Some(buffer_id) = surface.buffer else {
+            let was_mapped = surface.mapped;
             if let Some(Obj::Surface(s)) = self
                 .clients
                 .get_mut(ci)
@@ -1736,6 +1847,11 @@ impl Server {
                 .and_then(|c| c.objects.get_mut(&sid))
             {
                 s.mapped = false;
+            }
+            if was_mapped {
+                // An unmap (attach NULL + commit, or a closed menu layer)
+                // must remove the old pixels immediately.
+                self.redraw();
             }
             if surface.xdg_surface.is_some() {
                 self.maybe_configure_surface(ci, sid);
@@ -1748,9 +1864,17 @@ impl Server {
         let scale = surface.scale.max(1);
         let new_width = (buf.width / scale).max(1);
         let new_height = (buf.height / scale).max(1);
-        let z = self.next_z;
-        self.next_z = self.next_z.wrapping_add(1);
         let was_mapped = surface.mapped;
+        // z is stable across ordinary commits: a clock tick or panel redraw
+        // must not raise a surface above application windows.  New maps and
+        // explicit click-to-raise assign a fresh z.
+        let z = if was_mapped {
+            surface.z
+        } else {
+            let z = self.next_z;
+            self.next_z = self.next_z.wrapping_add(1);
+            z
+        };
         let callbacks = if let Some(Obj::Surface(s)) = self
             .clients
             .get_mut(ci)
@@ -1768,6 +1892,11 @@ impl Server {
         };
         if surface.xdg_surface.is_some() {
             self.maybe_configure_surface(ci, sid);
+        }
+        if !was_mapped && surface.toplevel.is_some() {
+            // A newly mapped toplevel receives keyboard focus.  The shell
+            // uses wl_keyboard.enter for its active-window highlight.
+            self.set_keyboard_focus(Focus { client: ci, surface: sid });
         }
         self.redraw();
         let serial = self.next_serial();
@@ -2088,6 +2217,25 @@ impl Server {
     fn pointer_motion(&mut self) {
         let x = self.pointer.x;
         let y = self.pointer.y;
+        if let Some(g) = self.pointer.grab {
+            // Interactive move: the grabbed toplevel follows the pointer and
+            // keeps pointer focus until the button is released.
+            let nx = (x - g.dx).clamp(0, (self.width - 64).max(0));
+            let ny = (y - g.dy).clamp(0, (self.height - 32).max(0));
+            self.set_surface_pos(g.client, g.surface, nx, ny);
+            self.pointer.focus = Some(Focus { client: g.client, surface: g.surface });
+            let (lx, ly) = self.surface_local(g.client, g.surface, x, y).unwrap_or((x, y));
+            if let Some(p) = self.pointer_id(g.client) {
+                let time = self.now_ms();
+                let mut w = Writer::new(p, 2); // wl_pointer.motion
+                w.u32(time)
+                    .fixed(crate::wire::fixed_from_int(lx))
+                    .fixed(crate::wire::fixed_from_int(ly));
+                self.emit(g.client, &mut w);
+                self.pointer_frame(g.client, p);
+            }
+            return;
+        }
         let hit = self.hit_test(x, y);
         let old = self.pointer.focus;
         if old.map(|f| (f.client, f.surface)) != hit.map(|f| (f.client, f.surface)) {
@@ -2138,16 +2286,34 @@ impl Server {
     }
 
     fn pointer_button(&mut self, button: u16, pressed: bool) {
+        let serial = self.next_serial();
         let hit = self.hit_test(self.pointer.x, self.pointer.y);
-        if let Some(f) = hit {
-            if pressed {
+        if pressed {
+            if button == BTN_LEFT {
+                self.pointer.button_down = true;
+                self.pointer.last_serial = serial;
+            }
+            if let Some(f) = hit {
                 self.set_keyboard_focus(f);
+                // Click-to-raise is the compositor's minimal window policy;
+                // only xdg toplevels are raised, so clicking the shell's
+                // wallpaper/panel layers cannot hide application windows.
+                self.raise_surface(f.client, f.surface);
+            }
+        } else if button == BTN_LEFT {
+            self.pointer.button_down = false;
+            if let Some(g) = self.pointer.grab.take() {
+                logline!(
+                    "WAYLAND-GRAB-END client={} surface={} button={}",
+                    g.client,
+                    g.surface,
+                    button
+                );
             }
         }
         let focus = self.pointer.focus;
         if let Some(f) = focus {
             if let Some(p) = self.pointer_id(f.client) {
-                let serial = self.next_serial();
                 let time = self.now_ms();
                 let mut w = Writer::new(p, 3); // wl_pointer.button
                 w.u32(serial).u32(time).u32(button as u32).u32(if pressed { 1 } else { 0 });
@@ -2160,6 +2326,110 @@ impl Server {
                 button,
                 if pressed { 1 } else { 0 }
             );
+        }
+    }
+
+    /// Raise one mapped xdg toplevel and leave role-less shell layers at their
+    /// fixed z.  This is a policy decision, not a protocol extension.
+    fn raise_surface(&mut self, ci: usize, sid: u32) -> bool {
+        let z = self.next_z;
+        let raised = {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            else {
+                return false;
+            };
+            if s.mapped && s.toplevel.is_some() {
+                s.z = z;
+                true
+            } else {
+                false
+            }
+        };
+        if raised {
+            self.next_z = self.next_z.wrapping_add(1);
+            logline!("WAYLAND-RAISE client={} surface={} z={}", ci, sid, z);
+            self.redraw();
+        }
+        raised
+    }
+
+    fn set_surface_pos(&mut self, ci: usize, sid: u32, x: i32, y: i32) {
+        let moved = {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            else {
+                return;
+            };
+            if s.pos_x == x && s.pos_y == y {
+                false
+            } else {
+                s.pos_x = x;
+                s.pos_y = y;
+                true
+            }
+        };
+        if moved {
+            logline!("WAYLAND-MOVE client={} surface={} x={} y={}", ci, sid, x, y);
+            self.redraw();
+        }
+    }
+
+    fn save_and_place(&mut self, sid: u32, x: i32, y: i32) {
+        for slot in self.clients.iter_mut() {
+            let Some(client) = slot.as_mut() else { continue };
+            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
+                if !s.saved_valid {
+                    s.saved_x = s.pos_x;
+                    s.saved_y = s.pos_y;
+                    s.saved_valid = true;
+                }
+                s.pos_x = x;
+                s.pos_y = y;
+                return;
+            }
+        }
+    }
+
+    fn restore_position(&mut self, sid: u32) {
+        for slot in self.clients.iter_mut() {
+            let Some(client) = slot.as_mut() else { continue };
+            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
+                if s.saved_valid {
+                    s.pos_x = s.saved_x;
+                    s.pos_y = s.saved_y;
+                    s.saved_valid = false;
+                }
+                return;
+            }
+        }
+    }
+
+    /// Focus the highest mapped surface after the focused surface vanished.
+    /// This keeps keyboard shortcuts usable with only the panel/background
+    /// left, and is deterministic because z is stable between explicit raises.
+    fn refocus_topmost(&mut self) {
+        let mut best: Option<(u64, Focus)> = None;
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (sid, obj) in client.objects.iter() {
+                let Obj::Surface(s) = obj else { continue };
+                if !s.mapped {
+                    continue;
+                }
+                if best.map(|(z, _)| s.z > z).unwrap_or(true) {
+                    best = Some((s.z, Focus { client: ci, surface: *sid }));
+                }
+            }
+        }
+        if let Some((_, f)) = best {
+            self.set_keyboard_focus(f);
         }
     }
 

@@ -56,9 +56,13 @@ WAYLAND_ELF := $(BUILD)/diskbin/wayland
 WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
 WAYLAND_NATIVE_ELF := $(BUILD)/diskbin/wayland-native
 WL_NATIVE_CLIENT_ELF := $(BUILD)/diskbin/wlclient-native
+WL_DESKTOP_ELF := $(BUILD)/diskbin/ferrum-desktop
 WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
                 user/user.ld user/userlib.rs user/validate.sh \
                 tests/wayland/wl_shm_client.c
+WL_DESKTOP_SRCS := $(wildcard user/desktop/*.rs) user/desktop/*.sh \
+                   $(wildcard user/wayland/*.rs) user/user.ld \
+                   user/userlib.rs user/validate.sh kernel/src/font.rs
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
 FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
@@ -90,7 +94,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-audio \
+        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi
 
 # ---- primary targets -----------------------------------------------------
@@ -442,6 +446,17 @@ test-wayland-native: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLI
 	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/native_test.py
 
+# Native desktop M1: the same compositor plus the freestanding toolkit/shell
+# client.  QMP pixels prove wallpaper/panel/two toplevels, launcher, focus,
+# titlebar drag, taskbar raise and close; a no-DRM boot proves the fallback.
+test-desktop: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
+	@echo "== native desktop: toolkit/shell + xdg compositor (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/desktop/desktop_test.py
+
+$(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
+	@./user/desktop/build.sh
+	@touch $@
+
 $(WAYLAND_STAMP): $(WAYLAND_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/wayland/build.sh
@@ -780,6 +795,10 @@ help:
 	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
+	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
+	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
+	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
+	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
