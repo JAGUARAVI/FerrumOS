@@ -374,19 +374,18 @@ The user's explicit steering for this repository:
 
 - Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
   `kernel/src/` are authoritative.
-- Current: `docs/LINUX_ABI.md`, `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`,
-  `docs/FFS2_KERNEL.md`, `docs/IRQ.md`, `docs/DRM_KMS.md`.
-- Partial/stale: `README.md` (128 KiB stack, mmap range),
-  `docs/ARCHITECTURE.md` (128 KiB stack, LBA 2048, mmap range),
-  `docs/BUILDING.md` (old LBA 2048 / target list),
-  `docs/SYSCALL_ABI.md` (omits sockets 33-38), `tests/README.md` (stale
-  `MODE`/image/screenshot claims), `tests/linux/README.md` and
-  `compat/docs/*` (still say no Linux task; blocker data remains useful),
-  `kernel/src/linux_abi/mod.rs` header (says not integrated),
-  `kernel/src/linux_abi/layout.rs` (models 16/64 GiB and an 8 MiB stack; live
-  is 8 GiB / 2 MiB), `compat/check-no-std.sh` header, and
-  (none currently for verify; `tools/verify_image.sh` now discovers the
-  partition table).
+- Current/reviewed: `README.md`, `docs/ARCHITECTURE.md`,
+  `docs/BUILDING.md`, `docs/SYSCALL_ABI.md`, `docs/LINUX_ABI.md`,
+  `docs/DEMAND_PAGING.md`, `docs/FFS2_KERNEL.md`, `docs/FFS2_DEFAULT.md`,
+  `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`, `docs/IRQ.md`,
+  `docs/DRM_KMS.md`, `docs/WAYLAND.md`, `docs/DESKTOP.md`, `docs/SMP.md`,
+  `docs/BROWSER_TLS.md`, `docs/BROWSER_ENGINES.md`, `docs/SCREENSHOTS.md`,
+  `tests/linux/README.md`.
+- Still partial/stale: `tests/README.md` (`MODE`/image/screenshot claims),
+  `compat/docs/*` (historical blocker data; still says no Linux task in
+  places), `kernel/src/linux_abi/mod.rs` header framing (models vs live
+  dispatch), and a few `compat/` build notes.  Trust executable sources over
+  prose.
 - Kernel has no third-party crates and no libc; userland is freestanding Rust
   built with the host `rustc` but `-nostdlib`. Do not add kernel crates or
   link libc into user programs.

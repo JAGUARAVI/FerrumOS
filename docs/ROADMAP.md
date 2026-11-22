@@ -215,31 +215,43 @@ in-tree browser, POSIX timestamps, pidfd, e1000e and FFS2 RW/snapshots.  The
 following are active in isolated worktrees and are merged only after their
 gates pass:
 
-1. **Modern browser:** native TLS/HTTPS via a vetted Rust TLS stack and WebPKI
-   roots, then HTTP/1.1 robustness and HTTP/2/3 where honest; Blitz-based
-   DOM/CSS investigation.  Blockers: TLS/WebPKI security review, no async/
-   QUIC stack, no SpiderMonkey/Gecko, no GTK/Wayland.
-2. **Memory:** Linux anonymous demand paging and COW fork are merged (A66,
-   PMM-counted); next are page cache-backed file demand paging, swap/reclaim,
-   reverse mapping and a larger high arena for libxul.
-3. **Filesystem:** make FFS2 the default `/disk` and remove the 256 MiB
-   per-file cap with a >256 MiB persisted-file proof.
-4. **Wayland:** port the minimal `wl_shm`/xdg-shell compositor to the native
-   ABI, proving native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll, then GBM/EGL/
-   libinput/xkbcommon and toolkit protocols.
-5. **GTK/WebKit/D-Bus/NSS/profile/sandbox:** feasibility and first executable
-   path under the Linux ABI; real Firefox/Zen requires the full Gecko stack,
-   not just TLS.
-6. **Shell:** native interactive job control (`jobs`/`fg`/`bg`/`kill %n`,
-   Ctrl-Z/SIGTSTP, `wait_status`) on the merged native PTY ABI.
-7. **Networking:** dual-stack IPv6 (`::1` ICMPv6/UDP/TCP first; NDP/SLAAC/
-   DHCPv6/external IPv6 only with evidence).
-8. **Userland/services:** native `.fpkg` package install/list/remove with
-   CRC/path validation; `id`/`whoami` and `/etc/passwd`/`group` are merged.
-   Login/`su`/PAM/shadow, init/service supervision and a real package
-   repository remain next.
-9. **Audio:** Rust Intel HDA M1 with a QEMU WAV-capture proof; no ALSA/Pulse/
-   mixer/mic/hotplug claim.
+1. **Modern browser:** native TLS/HTTPS (rustls/WebPKI, A73) is merged.
+   HTTP/1.1 HTTPS, redirects and certificate failures pass; HTTP/2 is an
+   active native transport stream.  The shipping browser is 100% native ABI
+   Rust with its own DOM/CSS/JS (`make test-browser-native-abi`); a dedicated
+   native-engine stream is extending DOM/CSS/JS.  Blitz is a Linux-ABI
+   reference renderer only.  Blockers remain async/QUIC, full DOM/CSS/JS,
+   SpiderMonkey/Gecko parity, GTK/Wayland and GPU.
+2. **Memory:** Linux anonymous demand paging/COW (A66) and FFS2 large files
+   are merged.  A bounded page-cache/file-backed demand stream is active;
+   swap/reclaim, reverse mapping and a larger high arena remain.
+3. **Filesystem:** FFS2 is the default `/disk` (A72), >256 MiB files and
+   snapshots are tested.  Page cache, links/ACLs/fsck repair and rollback/
+   writable snapshots remain.
+4. **Wayland/desktop:** the native `wl_shm`/xdg-shell compositor (A64) and a
+   native desktop/toolkit M1 (A83) are merged with QMP pixels/input; D-Bus is
+   active.  GBM/EGL, dmabuf, layer-shell/xdg-decoration, clipboard/DnD, IME,
+   XWayland, toolkit clients and session/logind remain.
+5. **GTK/WebKit/NSS/profile/sandbox:** native D-Bus is active; GTK/WebKit,
+   NSS/trust store, writable profile, fontconfig and Gecko remain blockers.
+   Strict seccomp/no_new_privs are merged; filter BPF/namespaces are absent.
+6. **Shell:** native interactive job control is merged (A65); line editing and
+   persistent history are active.  Arrays/`[[`, process substitution and
+   traps remain.
+7. **Networking:** IPv6 `::1` ICMPv6/UDP/TCP and Linux `AF_INET6` (A67) are
+   merged; NDP/SLAAC/DHCPv6, external IPv6, AAAA/getaddrinfo and dual-stack
+   listeners remain.
+8. **Userland/services:** `.fpkg` (A69), `id`/`whoami`, base files and the
+   native coreutils are merged; a service supervisor is active.  Writable
+   homes, login/su/PAM/shadow, package repository/signatures and remote
+   updates remain.
+9. **Audio:** Intel HDA playback M1 (A68) is merged with WAV evidence; no
+   ALSA/Pulse/mic/mixer/hotplug claim.
+10. **SMP:** M1 (up to 4 APs, xAPIC, per-CPU timer/idle, TLB IPIs) is merged;
+    ring-3 is BSP-pinned and x2APIC/NUMA/hotplug/load balancing remain.
+11. **D-Bus / service manager / page cache / virtio / HTTP2** are active
+    streams; merge only after their gates, exact PASS lines and gaps are in
+    AGENT_LEDGER.md.
 
 No item is claimed complete until its `make` gate, evidence and honest gaps
 are recorded in AGENT_LEDGER.md.
@@ -264,9 +276,10 @@ are recorded in AGENT_LEDGER.md.
   native userland.
 - User/group database: `/etc/passwd` + `/etc/group` + NSS `files` are in the
   initrd and glibc `getpw*`/`getgr*` pass (`passwd_probe`); native `id`,
-  `whoami`, `date`, `uname`, `env` and `sleep` are in the serial suite.
-  Login/`su`/PAM/shadow, writable users, homes and a real service manager are
-  still absent.
+  `whoami`, `date`, `uname`, `env`, `sleep`, `df`, `free`, `ps`, `ifconfig`,
+  `hostname`, `uptime`, `mount`/`umount`, `wc`, `head` and `grep` are in the
+  serial suite.  Login/`su`/PAM/shadow, writable homes and a PID-1 service
+  manager are still absent; a userland supervisor is active.
 - Service manager/init, `/proc`-like introspection, logging and package/asset
   management remain next.
 
