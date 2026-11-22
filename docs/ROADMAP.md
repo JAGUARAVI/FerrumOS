@@ -243,8 +243,11 @@ are recorded in AGENT_LEDGER.md.
   Next: BusyBox/mksh, then fish.
 - Coreutils: native Rust programs or BusyBox/toybox via Linux ABI; no libc in
   native userland.
-- Service manager/init, users/permissions, `/proc`-like introspection,
-  logging, package/asset management.
+- User/group database: `/etc/passwd` + `/etc/group` + NSS `files` are in the
+  initrd and glibc `getpw*`/`getgr*` pass (`passwd_probe`).  Login/`su`/PAM/
+  shadow, writable users, homes and a real service manager are still absent.
+- Service manager/init, `/proc`-like introspection, logging and package/asset
+  management remain next.
 
 ## P7 — real hardware validation
 

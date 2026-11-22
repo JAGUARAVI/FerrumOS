@@ -152,6 +152,18 @@ this layer. `dup`/`dup2`/`dup3`, `fcntl`, `close_range`, `RLIMIT_NOFILE`
 (`getrlimit`/`setrlimit`/`prlimit64`) and `CLONE_FILES` thread sharing are
 implemented and covered by `tests/linux/fdtable.c`.
 
+### User/group database
+
+The initrd carries `/etc/passwd`, `/etc/group` and an `/etc/nsswitch.conf` with
+`passwd: files` / `group: files`.  The default database has `root` (0/0,
+`/root`, `/bin/sh`) and `ferrum` (1000/1000, `/home/ferrum`, `/bin/sh`).
+`tests/linux/passwd_probe.c` is a dynamic glibc probe that loads
+`libnss_files.so.2` and proves `getpwuid(0)`, `getpwnam("ferrum")`,
+`getgrgid(0)` and `getgrnam("ferrum")`; it is part of `make test-linux`.
+There is no login/`su`/PAM/`/etc/shadow`, no writable user database, no
+password authentication and no `/home/ferrum` directory yet; the files are
+read-only initrd data.
+
 ### Implemented Linux system calls
 
 `read`, `write`, `readv`, `writev`, `open`, `openat`, `close`,

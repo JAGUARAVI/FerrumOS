@@ -844,6 +844,8 @@ MOCK_RESPONSES = {
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
     "cat /etc/motd": "Welcome to FerrumOS - a ferrous little kernel.",
+    "cat /etc/passwd": "root:x:0:0:root:/root:/bin/sh",
+    "cat /etc/group": "root:x:0:",
     "selftest": "selftest: ok (panic handler armed, exceptions: 0)",
     "ps": "PID 1 init\nPID 2 shell\nPID 3 idle",
     "shutdown": "Shutting down; good bye.",

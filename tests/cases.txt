@@ -51,6 +51,12 @@ expect:(?i)(bin|etc|dev|proc|usr|tmp|motd|\.)
 cat /etc/motd
 expect:(?i)(ferrum|welcome|os|kernel)
 
+# User/group database used by glibc NSS and future login/user tools.
+cat /etc/passwd
+expect:root:x:0:0
+cat /etc/group
+expect:root:x:0:
+
 # --- kernel self checks ---------------------------------------------------
 # In-kernel selftest: exception handling, allocator, timer, panic path.
 selftest

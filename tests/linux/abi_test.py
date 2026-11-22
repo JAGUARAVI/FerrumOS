@@ -144,6 +144,17 @@ def main() -> int:
     if not os.path.exists(ld_so) or not os.path.exists(libc):
         print("linux-abi: host ld-linux/libc.so.6 not found (need glibc dev/runtime)")
         return 2
+    nss_files = None
+    for cand in (
+        "/lib/x86_64-linux-gnu/libnss_files.so.2",
+        "/usr/lib/x86_64-linux-gnu/libnss_files.so.2",
+    ):
+        if os.path.exists(cand):
+            nss_files = cand
+            break
+    if nss_files is None:
+        print("linux-abi: host libnss_files.so.2 not found (needed for getpwuid)")
+        return 2
 
     work = tempfile.mkdtemp(prefix="ferrum-linux-work-")
     transcript = []
@@ -267,6 +278,13 @@ def main() -> int:
              "-o", utimeprobe],
             check=True,
         )
+        passwdprobe = os.path.join(work, "passwdprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "passwd_probe.c"),
+             "-o", passwdprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -292,6 +310,8 @@ def main() -> int:
             (permprobe, "/bin/permprobe"),
             (linkprobe, "/bin/linkprobe"),
             (utimeprobe, "/bin/utimeprobe"),
+            (passwdprobe, "/bin/passwdprobe"),
+            (nss_files, "/lib/libnss_files.so.2"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -613,6 +633,18 @@ def main() -> int:
                 failures.append("utime probe reported a failure")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_ut):
                 failures.append("utime probe did not exit 0")
+
+            q.send("linux-dyn /disk/bin/passwdprobe")
+            out_pw = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_pw)
+            if b"PASSWD-OK" not in out_pw:
+                failures.append(
+                    "passwd/NSS probe: PASSWD-OK missing; got:\n"
+                    + out_pw.decode("utf-8", "replace")[-1500:])
+            if b"PASSWD-FAIL" in out_pw:
+                failures.append("passwd/NSS probe reported a failure")
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_pw):
+                failures.append("passwd/NSS probe did not exit 0")
 
             # FFS2 timestamp persistence is checked on the host after QEMU
             # exits with the independent ffs2-read tool (below), plus a live

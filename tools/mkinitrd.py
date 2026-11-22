@@ -103,7 +103,12 @@ DEFAULT_MOTD = (
 DEFAULT_VERSION = "FerrumOS 0.1 (initrd v1)\n"
 DEFAULT_RESOLV = "nameserver 10.0.2.3\n"
 DEFAULT_HOSTS = "127.0.0.1 localhost\n10.0.2.15 ferrum\n"
-DEFAULT_NSSWITCH = "hosts: files dns\n"
+DEFAULT_NSSWITCH = "passwd: files\ngroup: files\nhosts: files dns\n"
+DEFAULT_PASSWD = (
+    "root:x:0:0:root:/root:/bin/sh\n"
+    "ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n"
+)
+DEFAULT_GROUP = "root:x:0:\nferrum:x:1000:\n"
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -619,6 +624,8 @@ def collect_items(
     items.append(Item("/etc/resolv.conf", DEFAULT_RESOLV.encode("ascii")))
     items.append(Item("/etc/hosts", DEFAULT_HOSTS.encode("ascii")))
     items.append(Item("/etc/nsswitch.conf", DEFAULT_NSSWITCH.encode("ascii")))
+    items.append(Item("/etc/passwd", DEFAULT_PASSWD.encode("ascii")))
+    items.append(Item("/etc/group", DEFAULT_GROUP.encode("ascii")))
 
     if not os.path.isdir(user_dir):
         raise SystemExit(f"error: user build dir not found: {user_dir}")
