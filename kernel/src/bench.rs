@@ -85,6 +85,68 @@ pub fn sched_bench(ms: u64) -> u64 {
     n
 }
 
+fn median3(v: &[u64; 3]) -> u64 {
+    let mut a = *v;
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+    if a[1] > a[2] {
+        a.swap(1, 2);
+    }
+    if a[0] > a[1] {
+        a.swap(0, 1);
+    }
+    a[1]
+}
+
+pub fn console_bench() {
+    let (cols, rows) = crate::console::dims();
+    crate::kprintln!(
+        "bench: console text rendering ({}x{} cells, {} runs, TSC cycles)",
+        cols,
+        rows,
+        crate::console::CONSOLE_BENCH_RUNS
+    );
+    let b = crate::console::console_bench();
+    let names = [
+        "print 16 KiB",
+        "1000 lines/17 KB",
+        "clear x10",
+        "scroll x1000",
+        "scroll x1000 line",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let lm = median3(&b.legacy[i]);
+        let fm = median3(&b.fast[i]);
+        let lr = &b.legacy[i];
+        let fr = &b.fast[i];
+        let sp10 = if fm == 0 {
+            0
+        } else {
+            lm.saturating_mul(10) / fm
+        };
+        crate::kprintln!(
+            "  {:<18} legacy {:>10} cyc / {:>8} ns   fast {:>10} cyc / {:>8} ns   {}.{}x faster",
+            name,
+            lm,
+            ns(lm),
+            fm,
+            ns(fm),
+            sp10 / 10,
+            sp10 % 10
+        );
+        crate::kprintln!(
+            "    runs legacy [{}, {}, {}]  fast [{}, {}, {}]",
+            lr[0],
+            lr[1],
+            lr[2],
+            fr[0],
+            fr[1],
+            fr[2]
+        );
+    }
+}
+
 pub fn run_all() {
     crate::kprintln!("bench: allocator (100k mixed kmalloc/kfree)");
     let (cyc, ns_total) = alloc_bench(100_000);
@@ -108,5 +170,6 @@ pub fn run_all() {
         n,
         n * 10
     );
+    console_bench();
     crate::kprintln!("bench: done");
 }

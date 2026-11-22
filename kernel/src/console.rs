@@ -14,6 +14,11 @@ const VGA_BASE: u64 = 0xB8000;
 const VGA_COLS: usize = 80;
 const VGA_ROWS: usize = 25;
 const LOG_SIZE: usize = 16 * 1024;
+// Text-cell shadow used for dirty-row blitting.  It covers up to 2048x1536
+// (256x96 cells); larger framebuffers fall back to immediate rendering.
+const GRID_MAX_COLS: usize = 256;
+const GRID_MAX_ROWS: usize = 96;
+const GRID_CELLS: usize = GRID_MAX_COLS * GRID_MAX_ROWS;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -47,6 +52,15 @@ pub struct Console {
     log: [u8; LOG_SIZE],
     log_head: usize,
     log_len: usize,
+    // Packed 16-colour palette for the current framebuffer format.
+    pal: [u32; 16],
+    grid_ok: bool,
+    // Number of text rows scrolled since the framebuffer was last shifted.
+    scroll_pending: usize,
+    // Benchmark-only switch: render through the pre-optimisation path.
+    legacy: bool,
+    // Benchmark-only switch: do not mirror to COM1 or the dmesg ring.
+    quiet: bool,
 }
 
 const PALETTE: [u32; 16] = [
@@ -56,7 +70,28 @@ const PALETTE: [u32; 16] = [
 
 static CONSOLE_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut CONSOLE: Console = Console::new();
+// The text shadow lives in .bss rather than in the Console initialiser so it
+// does not enlarge the loaded kernel image.  It is only touched under
+// CONSOLE_LOCK, like CONSOLE itself.
+static mut GRID: [u16; GRID_CELLS] = [0; GRID_CELLS];
+static mut DIRTY_LO: [u16; GRID_MAX_ROWS] = [0; GRID_MAX_ROWS];
+static mut DIRTY_HI: [u16; GRID_MAX_ROWS] = [0; GRID_MAX_ROWS];
 static mut READY: bool = false;
+
+#[inline]
+fn grid_ptr() -> *mut u16 {
+    core::ptr::addr_of_mut!(GRID) as *mut u16
+}
+
+#[inline]
+fn dirty_lo_ptr() -> *mut u16 {
+    core::ptr::addr_of_mut!(DIRTY_LO) as *mut u16
+}
+
+#[inline]
+fn dirty_hi_ptr() -> *mut u16 {
+    core::ptr::addr_of_mut!(DIRTY_HI) as *mut u16
+}
 static mut FB_DATA: (u64, u32, u32, u32, u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
 
 /// Validate firmware-supplied framebuffer dimensions.  Kept separate from
@@ -107,6 +142,11 @@ impl Console {
             log: [0; LOG_SIZE],
             log_head: 0,
             log_len: 0,
+            pal: [0; 16],
+            grid_ok: false,
+            scroll_pending: 0,
+            legacy: false,
+            quiet: false,
         }
     }
 
@@ -188,6 +228,10 @@ impl Console {
             self.fb_mode = false;
             return;
         }
+        for i in 0..PALETTE.len() {
+            self.pal[i] = self.pack(PALETTE[i]);
+        }
+        self.grid_ok = self.cols <= GRID_MAX_COLS && self.rows <= GRID_MAX_ROWS;
         self.fb_mode = true;
     }
 
@@ -209,18 +253,114 @@ impl Console {
         unsafe { ptr::write_unaligned((self.fb + offset as u64) as *mut u32, pixel) };
     }
 
-    fn draw_cell(&self, ch: u8, x: usize, y: usize, fg: u8, bg: u8) {
+    #[inline]
+    fn cell_attr(fg: u8, bg: u8) -> u8 {
+        ((bg & 0x0f) << 4) | (fg & 0x0f)
+    }
+
+    fn draw_cell(&mut self, ch: u8, x: usize, y: usize, fg: u8, bg: u8) {
         if x >= self.cols || y >= self.rows {
             return;
         }
+        let attr = Self::cell_attr(fg, bg);
         if !self.fb_mode {
-            let attr = ((bg & 0x0f) << 4) | (fg & 0x0f);
             let cell = (ch as u16) | ((attr as u16) << 8);
             unsafe {
                 ptr::write_volatile((VGA_BASE + ((y * VGA_COLS + x) * 2) as u64) as *mut u16, cell)
             };
             return;
         }
+        if self.grid_ok {
+            // Record the cell and defer the framebuffer work to flush().  A
+            // whole write_str/_print batch then turns into one dirty-row pass
+            // instead of one 8x16 pixel glyph at a time.
+            unsafe {
+                *grid_ptr().add(y * GRID_MAX_COLS + x) =
+                    (ch as u16) | ((attr as u16) << 8);
+            }
+            self.mark_dirty(x, y);
+        } else if self.legacy {
+            self.render_cell_legacy(ch, x, y, fg, bg);
+        } else {
+            self.render_cell_fast(ch, x, y, fg, bg);
+        }
+    }
+
+    #[inline]
+    fn mark_dirty(&mut self, x: usize, y: usize) {
+        unsafe {
+            let lo = dirty_lo_ptr().add(y);
+            let hi = dirty_hi_ptr().add(y);
+            if x < *lo as usize {
+                *lo = x as u16;
+            }
+            if x + 1 > *hi as usize {
+                *hi = (x + 1) as u16;
+            }
+        }
+    }
+
+    fn mark_row_dirty(&mut self, y: usize) {
+        unsafe {
+            *dirty_lo_ptr().add(y) = 0;
+            *dirty_hi_ptr().add(y) = self.cols as u16;
+        }
+    }
+
+    fn clear_dirty(&mut self, y: usize) {
+        unsafe {
+            *dirty_lo_ptr().add(y) = 0;
+            *dirty_hi_ptr().add(y) = 0;
+        }
+    }
+
+    /// Render one 8x16 glyph with two 16-byte stores per row.  The row's eight
+    /// font bits are split into four two-pixel pairs; each pair is one of four
+    /// pre-blended 64-bit values, so no per-pixel branch or font-bit decode
+    /// happens in the store loop.
+    fn render_cell_fast(&self, ch: u8, x: usize, y: usize, fg: u8, bg: u8) {
+        let fg_px = self.pal[(fg & 0x0f) as usize];
+        let bg_px = self.pal[(bg & 0x0f) as usize];
+        let stride = self.pitch as usize;
+        let base = (self.fb + (y * FONT_HEIGHT * stride + x * FONT_WIDTH * 4) as u64) as *mut u8;
+
+        if ch == b' ' {
+            let pat64 = (bg_px as u64) | ((bg_px as u64) << 32);
+            let pat = (pat64 as u128) | ((pat64 as u128) << 64);
+            for row in 0..FONT_HEIGHT {
+                let dst = unsafe { base.add(row * stride) } as *mut u128;
+                unsafe {
+                    ptr::write_unaligned(dst, pat);
+                    ptr::write_unaligned(dst.add(1), pat);
+                }
+            }
+            return;
+        }
+
+        // pair[0bxy]: pixel even = x (bit 1), pixel odd = y (bit 0).
+        let pair = [
+            (bg_px as u64) | ((bg_px as u64) << 32),
+            (bg_px as u64) | ((fg_px as u64) << 32),
+            (fg_px as u64) | ((bg_px as u64) << 32),
+            (fg_px as u64) | ((fg_px as u64) << 32),
+        ];
+        let glyph = &FONT[(ch as usize) & 0xff];
+        for row in 0..FONT_HEIGHT {
+            let bits = glyph[row];
+            let lo = pair[((bits >> 6) & 3) as usize] as u128
+                | ((pair[((bits >> 4) & 3) as usize] as u128) << 64);
+            let hi = pair[((bits >> 2) & 3) as usize] as u128
+                | ((pair[(bits & 3) as usize] as u128) << 64);
+            let dst = unsafe { base.add(row * stride) } as *mut u128;
+            unsafe {
+                ptr::write_unaligned(dst, lo);
+                ptr::write_unaligned(dst.add(1), hi);
+            }
+        }
+    }
+
+    /// The pre-optimisation renderer, kept for the same-boot benchmark.
+    fn render_cell_legacy(&self, ch: u8, x: usize, y: usize, fg: u8, bg: u8) {
         let fg_px = self.pack(PALETTE[(fg & 0x0f) as usize]);
         let bg_px = self.pack(PALETTE[(bg & 0x0f) as usize]);
         let glyph = &FONT[(ch as usize) & 0xff];
@@ -235,7 +375,125 @@ impl Console {
         }
     }
 
+    fn bench_prepare(&mut self, legacy: bool) {
+        let grid_capable =
+            self.fb_mode && self.cols <= GRID_MAX_COLS && self.rows <= GRID_MAX_ROWS;
+        self.legacy = legacy;
+        self.grid_ok = grid_capable && !legacy;
+        self.x = 0;
+        self.y = 0;
+        if legacy {
+            self.clear_legacy();
+        } else {
+            self.clear();
+        }
+    }
+
+    fn bench_write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_byte(b);
+        }
+        self.flush();
+    }
+
+    /// Render every dirty span recorded since the previous flush.
+    fn flush(&mut self) {
+        if !self.fb_mode || !self.grid_ok {
+            return;
+        }
+        let pending = self.scroll_pending.min(self.rows);
+        if pending > 0 {
+            self.scroll_pending = 0;
+            if pending >= self.rows {
+                // At least one full screen scrolled: the cheapest repair is
+                // to repaint the whole text grid once.
+                for y in 0..self.rows {
+                    self.mark_row_dirty(y);
+                }
+            } else {
+                // Move the framebuffer up by exactly the accumulated text
+                // rows in one row-wise pass, then repaint only the newly
+                // exposed bottom rows.  Line-by-line output therefore pays
+                // one copy per flush, while a large batch collapses into the
+                // single full repaint above.
+                let shift = pending * FONT_HEIGHT;
+                let height = self.height as usize;
+                let stride = self.pitch as usize;
+                let row_bytes = self.width as usize * 4;
+                for y in shift..height {
+                    unsafe {
+                        ptr::copy_nonoverlapping(
+                            (self.fb + (y * stride) as u64) as *const u8,
+                            (self.fb + ((y - shift) * stride) as u64) as *mut u8,
+                            row_bytes,
+                        )
+                    };
+                }
+                let bg = self.pal[(self.bg & 0x0f) as usize];
+                for y in height - shift..height {
+                    fill_pixels((self.fb + (y * stride) as u64) as *mut u8, row_bytes, bg);
+                }
+                for y in self.rows - pending..self.rows {
+                    self.mark_row_dirty(y);
+                }
+            }
+        }
+        for y in 0..self.rows {
+            let (lo, hi) = unsafe {
+                (
+                    *dirty_lo_ptr().add(y) as usize,
+                    *dirty_hi_ptr().add(y) as usize,
+                )
+            };
+            let hi = hi.min(self.cols);
+            if lo >= hi {
+                continue;
+            }
+            let base = y * GRID_MAX_COLS;
+            for x in lo..hi {
+                let cell = unsafe { *grid_ptr().add(base + x) };
+                let attr = (cell >> 8) as u8;
+                self.render_cell_fast(cell as u8, x, y, attr & 0x0f, attr >> 4);
+            }
+            self.clear_dirty(y);
+        }
+    }
+
     fn clear(&mut self) {
+        if self.fb_mode {
+            let bg = self.pal[(self.bg & 0x0f) as usize];
+            let row_bytes = self.width as usize * 4;
+            let stride = self.pitch as usize;
+            for y in 0..self.height as usize {
+                fill_pixels((self.fb + (y * stride) as u64) as *mut u8, row_bytes, bg);
+            }
+            if self.grid_ok {
+                let cell = (b' ' as u16) | ((Self::cell_attr(self.fg, self.bg) as u16) << 8);
+                for y in 0..self.rows {
+                    let base = y * GRID_MAX_COLS;
+                    for x in 0..self.cols {
+                        unsafe { *grid_ptr().add(base + x) = cell };
+                    }
+                    self.clear_dirty(y);
+                }
+            }
+        } else {
+            let attr = ((self.bg & 0x0f) << 4) | (self.fg & 0x0f);
+            let cell = (b' ' as u16) | ((attr as u16) << 8);
+            for i in 0..VGA_COLS * VGA_ROWS {
+                unsafe { ptr::write_volatile((VGA_BASE + (i * 2) as u64) as *mut u16, cell) };
+            }
+        }
+        self.x = 0;
+        self.y = 0;
+        self.scroll_pending = 0;
+        if !self.fb_mode {
+            self.vga_cursor();
+        }
+    }
+
+    /// The pre-optimisation clear (one store per pixel), for the benchmark.
+    fn clear_legacy(&mut self) {
         if self.fb_mode {
             let bg = self.pack(PALETTE[(self.bg & 0x0f) as usize]);
             let pixels = self.width as usize * 4;
@@ -254,6 +512,7 @@ impl Console {
         }
         self.x = 0;
         self.y = 0;
+        self.scroll_pending = 0;
         if !self.fb_mode {
             self.vga_cursor();
         }
@@ -261,24 +520,39 @@ impl Console {
 
     fn scroll(&mut self) {
         if self.fb_mode {
-            let row_bytes = self.width as usize * 4;
-            let stride = self.pitch as usize;
-            for y in 1..self.height as usize {
-                unsafe {
-                    ptr::copy(
-                        (self.fb + (y * stride) as u64) as *const u8,
-                        (self.fb + ((y - 1) * stride) as u64) as *mut u8,
-                        row_bytes,
-                    )
-                };
-            }
-            let bg = self.pack(PALETTE[(self.bg & 0x0f) as usize]);
-            let start = (self.height as usize - FONT_HEIGHT) * stride;
-            for y in 0..FONT_HEIGHT {
-                let row = (self.fb + (start + y * stride) as u64) as *mut u32;
-                for x in 0..(self.width as usize) {
-                    unsafe { ptr::write_unaligned(row.add(x), bg) };
+            if self.grid_ok {
+                // Scroll the small text grid and let flush() repaint the
+                // affected rows once.  A 1000-line burst therefore costs one
+                // screen repaint instead of 1000 full-framebuffer row copies.
+                for y in 1..self.rows {
+                    let src = y * GRID_MAX_COLS;
+                    let dst = (y - 1) * GRID_MAX_COLS;
+                    unsafe {
+                        let grid = grid_ptr();
+                        ptr::copy_nonoverlapping(grid.add(src), grid.add(dst), self.cols);
+                    }
                 }
+                let cell = (b' ' as u16) | ((Self::cell_attr(self.fg, self.bg) as u16) << 8);
+                let base = (self.rows - 1) * GRID_MAX_COLS;
+                for x in 0..self.cols {
+                    unsafe { *grid_ptr().add(base + x) = cell };
+                }
+                // Pending dirty spans move up with the text too, so a later
+                // flush can repair them at their new position.  The last
+                // row is the freshly exposed blank row.
+                unsafe {
+                    for y in 1..self.rows {
+                        *dirty_lo_ptr().add(y - 1) = *dirty_lo_ptr().add(y);
+                        *dirty_hi_ptr().add(y - 1) = *dirty_hi_ptr().add(y);
+                    }
+                    *dirty_lo_ptr().add(self.rows - 1) = 0;
+                    *dirty_hi_ptr().add(self.rows - 1) = 0;
+                }
+                self.scroll_pending = (self.scroll_pending + 1).min(self.rows);
+            } else if self.legacy {
+                self.scroll_legacy();
+            } else {
+                self.scroll_fast();
             }
         } else {
             unsafe {
@@ -297,6 +571,54 @@ impl Console {
                         cell,
                     )
                 };
+            }
+        }
+    }
+
+    fn scroll_fast(&mut self) {
+        let row_bytes = self.width as usize * 4;
+        let stride = self.pitch as usize;
+        let height = self.height as usize;
+        let keep = height.saturating_sub(FONT_HEIGHT);
+        // Shift by one text row (16 pixel rows), not one pixel row: glyphs
+        // must stay on the 8x16 grid or scrolling smears them vertically.
+        for y in FONT_HEIGHT..height {
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    (self.fb + (y * stride) as u64) as *const u8,
+                    (self.fb + ((y - FONT_HEIGHT) * stride) as u64) as *mut u8,
+                    row_bytes,
+                )
+            };
+        }
+        let bg = self.pal[(self.bg & 0x0f) as usize];
+        for y in keep..height {
+            fill_pixels((self.fb + (y * stride) as u64) as *mut u8, row_bytes, bg);
+        }
+    }
+
+    /// The pre-optimisation scroll, kept verbatim for the same-boot
+    /// benchmark.  Note that it shifts the framebuffer by one *pixel* row
+    /// per text-row scroll, which smears glyphs off the 8x16 grid; the grid
+    /// and `scroll_fast` paths move by FONT_HEIGHT rows instead.
+    fn scroll_legacy(&mut self) {
+        let row_bytes = self.width as usize * 4;
+        let stride = self.pitch as usize;
+        for y in 1..self.height as usize {
+            unsafe {
+                ptr::copy(
+                    (self.fb + (y * stride) as u64) as *const u8,
+                    (self.fb + ((y - 1) * stride) as u64) as *mut u8,
+                    row_bytes,
+                )
+            };
+        }
+        let bg = self.pack(PALETTE[(self.bg & 0x0f) as usize]);
+        let start = (self.height as usize - FONT_HEIGHT) * stride;
+        for y in 0..FONT_HEIGHT {
+            let row = (self.fb + (start + y * stride) as u64) as *mut u32;
+            for x in 0..(self.width as usize) {
+                unsafe { ptr::write_unaligned(row.add(x), bg) };
             }
         }
     }
@@ -352,7 +674,7 @@ impl Console {
     }
 
     fn write_byte(&mut self, b: u8) {
-        if self.state == State::Ground {
+        if self.state == State::Ground && !self.quiet {
             self.mirror_serial(b);
             if b != 0x1b {
                 self.log_push(b);
@@ -567,6 +889,28 @@ impl Console {
     }
 }
 
+/// Fill `len` bytes with a repeated 32-bit pixel using 16-byte stores.
+/// Framebuffer rows are always a multiple of four bytes.
+fn fill_pixels(dst: *mut u8, len: usize, pixel: u32) {
+    let pat64 = (pixel as u64) | ((pixel as u64) << 32);
+    let pat128 = (pat64 as u128) | ((pat64 as u128) << 64);
+    let mut off = 0;
+    unsafe {
+        while off + 16 <= len {
+            ptr::write_unaligned(dst.add(off) as *mut u128, pat128);
+            off += 16;
+        }
+        while off + 8 <= len {
+            ptr::write_unaligned(dst.add(off) as *mut u64, pat64);
+            off += 8;
+        }
+        while off + 4 <= len {
+            ptr::write_unaligned(dst.add(off) as *mut u32, pixel);
+            off += 4;
+        }
+    }
+}
+
 fn pack_channel(value: u32, mask: u32) -> u32 {
     if mask == 0 {
         return 0;
@@ -642,6 +986,7 @@ pub fn _print(args: fmt::Arguments) {
         console: core::ptr::addr_of_mut!(CONSOLE),
     };
     let _ = w.write_fmt(args);
+    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).flush() };
     unsafe { cpu::restore_flags(_flags) };
 }
 
@@ -651,7 +996,11 @@ pub fn write_str(s: &str) {
         return;
     }
     let _g = CONSOLE_LOCK.lock();
-    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).write_str(s) };
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+        c.write_str(s);
+        c.flush();
+    }
 }
 
 pub fn write_byte(b: u8) {
@@ -660,7 +1009,11 @@ pub fn write_byte(b: u8) {
         return;
     }
     let _g = CONSOLE_LOCK.lock();
-    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).write_byte(b) };
+    unsafe {
+        let c = &mut *core::ptr::addr_of_mut!(CONSOLE);
+        c.write_byte(b);
+        c.flush();
+    }
 }
 
 pub fn clear() {
@@ -727,5 +1080,154 @@ pub fn write_bytes(bytes: &[u8]) {
         for &b in bytes {
             c.write_byte(b);
         }
+        c.flush();
     }
+}
+
+// ---- console benchmark ----------------------------------------------------
+//
+// The pre-optimisation renderer (one store per pixel) and the settled
+// renderer are both in the kernel, so a single boot can measure before and
+// after on the same machine.  Serial mirroring and the dmesg ring are
+// suppressed inside the timed regions: this measures console drawing, not
+// the UART.
+
+pub const CONSOLE_BENCH_RUNS: usize = 3;
+pub const CONSOLE_BENCH_CASES: usize = 5;
+pub const CONSOLE_BENCH_PRINT16K: usize = 0;
+pub const CONSOLE_BENCH_LINES1000: usize = 1;
+pub const CONSOLE_BENCH_CLEAR: usize = 2;
+pub const CONSOLE_BENCH_SCROLL1000: usize = 3;
+pub const CONSOLE_BENCH_SCROLL1000_LINE: usize = 4;
+
+pub struct ConsoleBench {
+    pub legacy: [[u64; CONSOLE_BENCH_RUNS]; CONSOLE_BENCH_CASES],
+    pub fast: [[u64; CONSOLE_BENCH_RUNS]; CONSOLE_BENCH_CASES],
+}
+
+#[inline]
+fn bench_measure<F: FnMut()>(mut f: F) -> u64 {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    let t0 = crate::pit::tsc();
+    f();
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    crate::pit::tsc().wrapping_sub(t0)
+}
+
+fn bench_fill_stream(buf: &mut [u8]) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = b'!' + (i % 90) as u8;
+    }
+}
+
+fn bench_fill_lines(buf: &mut [u8]) {
+    let mut i = 0;
+    let mut line = 0;
+    while i < buf.len() {
+        for j in 0..16 {
+            if i >= buf.len() {
+                break;
+            }
+            buf[i] = b'a' + ((line + j) % 26) as u8;
+            i += 1;
+        }
+        if i < buf.len() {
+            buf[i] = b'\n';
+            i += 1;
+        }
+        line += 1;
+    }
+}
+
+pub fn console_bench() -> ConsoleBench {
+    let mut out = ConsoleBench {
+        legacy: [[0; CONSOLE_BENCH_RUNS]; CONSOLE_BENCH_CASES],
+        fast: [[0; CONSOLE_BENCH_RUNS]; CONSOLE_BENCH_CASES],
+    };
+    if !ready() {
+        return out;
+    }
+    let _g = CONSOLE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CONSOLE) };
+    if !c.fb_mode {
+        return out;
+    }
+    let saved = (c.fg, c.bg, c.bold, c.legacy, c.grid_ok, c.quiet);
+    c.fg = 7;
+    c.bg = 0;
+    c.bold = false;
+    c.quiet = true;
+    c.legacy = false;
+
+    // 1000 lines x (16 chars + newline) = 17000 bytes; the 16 KiB case is
+    // the same buffer without newlines and wraps at the column count.
+    let mut buf = [0u8; 17000];
+
+    for run in 0..CONSOLE_BENCH_RUNS {
+        bench_fill_stream(&mut buf[..16384]);
+        c.bench_prepare(true);
+        out.legacy[CONSOLE_BENCH_PRINT16K][run] =
+            bench_measure(|| c.bench_write(&buf[..16384]));
+        c.bench_prepare(false);
+        out.fast[CONSOLE_BENCH_PRINT16K][run] =
+            bench_measure(|| c.bench_write(&buf[..16384]));
+
+        bench_fill_lines(&mut buf);
+        c.bench_prepare(true);
+        out.legacy[CONSOLE_BENCH_LINES1000][run] =
+            bench_measure(|| c.bench_write(&buf));
+        c.bench_prepare(false);
+        out.fast[CONSOLE_BENCH_LINES1000][run] =
+            bench_measure(|| c.bench_write(&buf));
+
+        c.bench_prepare(true);
+        out.legacy[CONSOLE_BENCH_CLEAR][run] = bench_measure(|| {
+            for _ in 0..10 {
+                c.clear_legacy();
+            }
+        });
+        c.bench_prepare(false);
+        out.fast[CONSOLE_BENCH_CLEAR][run] = bench_measure(|| {
+            for _ in 0..10 {
+                c.clear();
+            }
+        });
+
+        c.bench_prepare(true);
+        out.legacy[CONSOLE_BENCH_SCROLL1000][run] = bench_measure(|| {
+            for _ in 0..1000 {
+                c.scroll_legacy();
+            }
+        });
+        c.bench_prepare(false);
+        out.fast[CONSOLE_BENCH_SCROLL1000][run] = bench_measure(|| {
+            for _ in 0..1000 {
+                c.scroll();
+            }
+            c.flush();
+        });
+
+        // Worst case for the dirty-row scheme: every scroll is followed by a
+        // flush, as with a line-by-line `kprintln!` stream.  The legacy path
+        // has no deferred state, so its line-by-line loop is exactly the
+        // batched `scroll_legacy` loop above and is not measured twice.
+        out.legacy[CONSOLE_BENCH_SCROLL1000_LINE][run] =
+            out.legacy[CONSOLE_BENCH_SCROLL1000][run];
+        c.bench_prepare(false);
+        out.fast[CONSOLE_BENCH_SCROLL1000_LINE][run] = bench_measure(|| {
+            for _ in 0..1000 {
+                c.scroll();
+                c.flush();
+            }
+        });
+    }
+
+    c.fg = saved.0;
+    c.bg = saved.1;
+    c.bold = saved.2;
+    c.legacy = saved.3;
+    c.grid_ok = saved.4;
+    c.quiet = saved.5;
+    c.clear();
+    out
 }

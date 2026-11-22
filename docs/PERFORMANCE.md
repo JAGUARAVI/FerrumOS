@@ -45,7 +45,7 @@ ferrum:/# run /bin/bench  # userland syscall + memory benchmark
 ```
 
 The kernel benchmark is `kernel/src/bench.rs`, invoked by the shell's `bench`
-command. It always runs the same three tests in this order:
+command. It always runs the same four tests in this order:
 
 1. **Allocator** — 100,000 iterations of `kmalloc(((i & 0x7f) + 8))`, write
    one byte, `kfree`. Sizes cycle through 8..135 bytes, so the calls land in
@@ -56,14 +56,27 @@ command. It always runs the same three tests in this order:
 3. **Scheduler** — create two kernel threads that yield in a loop, run for
    exactly 100 ms of wall time, count the yields and multiply by 10 for a
    per-second figure.
+4. **Console** — run the old and new text renderers on the same boot over five
+   workloads (16 KiB print, 1000 lines, clear, batched scroll, line-by-line
+   scroll), three runs each, with COM1 mirroring and the dmesg ring disabled
+   inside the timed region. The legacy reference path is deliberately slow,
+   so this test takes several minutes under TCG and seconds under KVM.
 
 For repeat runs without rebooting by hand, `tools/test_qemu.py` can drive one
-command:
+command (use a long `--timeout` for the console cases under TCG):
 
 ```sh
 printf 'bench\n' > build/benchcases/cases.txt
 python3 tools/test_qemu.py --image build/ferrum-bios.img \
-        --commands build/benchcases/cases.txt --log build/bench.log
+        --commands build/benchcases/cases.txt --log build/bench.log \
+        --timeout 900
+```
+
+The console-specific harnesses are:
+
+```sh
+python3 tests/console/render_test.py   # screenshot glyph-grid decode
+python3 tests/console/console_test.py  # parse the console benchmark table
 ```
 
 ## Measured: kernel microbenchmarks (KVM)
@@ -124,6 +137,100 @@ traffic** (because the emulator interprets `rep movsb`/`rep stosb` byte by
 byte) and **3× slower for context switches**. Cycle counts are also inflated:
 TCG does not count host cycles, so treat TCG `cycles` as meaningless and only
 trust the nanoseconds.
+
+## Measured: console text rendering (TCG, no KVM)
+
+The console work in `kernel/src/console.rs` was measured in a different
+workspace from the host table above: QEMU 8.2.2, `-M q35 -cpu max -smp 1
+-m 1024`, **TCG with no `/dev/kvm`**, on a shared Intel Xeon 8259CL host.
+These are emulator numbers, not hardware numbers. TCG's cycle counter is not
+a host cycle counter either, so quote the nanoseconds and treat absolute
+values as machine-specific.
+
+Both renderers are compiled into the kernel: `legacy` is the old
+one-store-per-pixel path, and `fast` is the row-mask + dirty-row path added
+here. The `bench` shell command runs both on the same boot, with COM1
+mirroring and the dmesg ring disabled inside the timed region, three times per
+case, and prints the median plus the three raw runs.
+
+| Workload | Legacy median | Fast median | Ratio (legacy/fast) |
+|----------|--------------:|------------:|--------------------:|
+| print 16 KiB | 1,874,998,803 ns (1,875.0 ms) | 21,804,830 ns (21.8 ms) | **86×** |
+| 1000 lines / 17 KB | 24,038,899,228 ns (24.0 s) | 96,005,736 ns (96.0 ms) | **250×** |
+| clear x10 | 48,479,514 ns (48.5 ms) | 23,004,265 ns (23.0 ms) | 2.1× (not stable) |
+| scroll x1000, one flush | 31,359,813,489 ns (31.4 s) | 156,175,258 ns (156.2 ms) | **201×** |
+| scroll x1000, flush each | same as scroll x1000 | 27,606,632,208 ns (27.6 s) | 1.1× |
+
+The legacy line-by-line column is the same measurement as legacy batched:
+the old path had no deferred state, so scrolling and repainting were already
+the same work. The fast column becomes the worst case because every scroll is
+followed by a flush, which forces one framebuffer row shift per line.
+
+The `clear` row is not a stable win. On a second boot the same three-run
+medians were 47.7 ms legacy and 48.7 ms fast (1.0×). Fill is limited by TCG's
+memory emulation, not by the store width. Do not quote a clear speed-up.
+
+What the cases do:
+
+* **print 16 KiB** — 16,384 printable bytes, no newlines, wrapped at 128
+  columns: 128 lines and roughly 80 scrolled rows.
+* **1000 lines/17 KB** — 1000 lines of 16 characters plus a newline: 17,000
+  bytes and roughly 952 scrolled rows.
+* **clear x10** — ten 1024x768 clears (ten 3 MiB fills).
+* **scroll x1000** — 1000 text-row scrolls followed by one flush, the shape of
+  a single `dmesg`/`write_bytes` burst.
+* **scroll x1000 line** — 1000 times (scroll + flush), the worst case for the
+  deferred scheme, as produced by a line-by-line `kprintln!` stream.
+
+Verbatim `bench` console section from the run quoted above:
+
+```
+bench: console text rendering (128x48 cells, 3 runs, TSC cycles)
+  print 16 KiB       legacy 4831686292 cyc / 1874998803 ns   fast   56188890 cyc / 21804830 ns   85.9x faster
+    runs legacy [4831686292, 3474605000, 5317982826]  fast [56188890, 30614106, 71653450]
+  1000 lines/17 KB   legacy 61945863460 cyc / 24038899228 ns   fast  247397278 cyc / 96005736 ns   250.3x faster
+    runs legacy [61945863460, 43202812772, 105842921030]  fast [247397278, 203535602, 629375330]
+  clear x10          legacy  124926910 cyc / 48479514 ns   fast   59279716 cyc / 23004265 ns   2.1x faster
+    runs legacy [124926910, 60791436, 184678638]  fast [59279716, 54128632, 164882846]
+  scroll x1000       legacy 80811134742 cyc / 31359813489 ns   fast  402448180 cyc / 156175258 ns   200.7x faster
+    runs legacy [80811134742, 61535064450, 117434002254]  fast [402448180, 232662754, 442973372]
+  scroll x1000 line  legacy 80811134742 cyc / 31359813489 ns   fast 71139558146 cyc / 27606632208 ns   1.1x faster
+    runs legacy [80811134742, 61535064450, 117434002254]  fast [57080229112, 71139558146, 86837317080]
+```
+
+The ranges are wide because the host runs other QEMU guests:
+legacy 1000 lines ranged from 43.2 to 105.8 Gcycles, fast print from 30.6 to
+71.7 Mcycles. The medians are the summary; the ranges are the honesty check.
+
+### What changed
+
+* **Row masks instead of per-pixel branches.** The 8x16 font already stores
+  one byte per glyph row. That byte is split into four two-pixel pairs; each
+  pair is one of four pre-blended `u64` values, and a glyph row is two
+  16-byte stores (32 stores per glyph) instead of eight branches and eight
+  4-byte stores per row. Space is a flat background fill.
+* **Packed palette.** `init_fb` packs the 16 VGA colours once instead of
+  running `pack_channel` twice per glyph.
+* **Text shadow and dirty spans.** A 256x96-cell shadow (48 KiB, in `.bss`)
+  records char + attribute. `write_str`, `print!` and `write_bytes` batch
+  cells and `flush()` repaints only the dirty span of each row. Characters,
+  colours, bold, tabs, backspace and the ANSI state machine are unchanged;
+  VGA text mode and framebuffers larger than 2048x1536 keep the immediate
+  glyph path.
+* **Accumulated scrolling.** A scroll moves the small text grid, not 3 MiB of
+  framebuffer. `flush()` then either shifts the framebuffer once by the
+  accumulated number of text rows (line-by-line output) or, when a full
+  screen or more scrolled, repaints the text grid once (a 1000-line burst).
+  A physical row shift is `copy_nonoverlapping` per row plus a 16-byte-store
+  fill of the exposed rows, never a per-pixel loop.
+* **Scroll alignment fix.** The previous `scroll()` moved the framebuffer up
+  by one **pixel** row and blanked the bottom 16 pixel rows. Every newline
+  therefore moved glyphs 1/16 of a cell, so after a few screens no cell
+  matched the 8x16 font any more. The grid and `scroll_fast` paths move by
+  `FONT_HEIGHT` rows. `tests/console/render_test.py` decodes every cell
+  against `kernel/src/font.rs`: the pre-change image produced **1,583
+  mismatched cells out of 6,144** (and its expected text was not on screen),
+  while the new image produces **0** mismatches.
 
 ## Measured: userland benchmark (KVM)
 
@@ -233,6 +340,7 @@ they do.
 | **`rep movsb`/`rep stosb` for memcpy/memset** | `libc.rs` | Compact code that uses the CPU's fast-string engine; good on KVM/ERMS, mediocre on old CPUs without it. |
 | **Polling fallbacks for input** | `serial_input::poll` in the PIT handler | Keeps the serial console alive on firmware that leaves the 16550 interrupt latched. Costs a few port reads per tick. |
 | **`-cpu host` + KVM only when usable** | `Makefile` | The benchmark numbers above need KVM; the test suite works either way, and the Makefile detects `/dev/kvm` instead of failing. |
+| **Glyph row masks + deferred scrolling** | `console.rs` | A glyph row becomes four pre-blended two-pixel `u64`s and two 16-byte stores (32 stores per glyph) instead of 128 pixel stores; a 48 KiB text shadow batches dirty spans; accumulated scrolls collapse to one row shift or one repaint. TCG medians: print 16 KiB 86×, 1000 lines 250×, batched scroll 201×, line-by-line scroll 1.1×. |
 
 ## What is not optimised (and would matter)
 
@@ -242,10 +350,12 @@ they do.
 * **Lazy FPU switching.** `fxsave`/`fxrstor` on every switch, unconditionally.
 * **PCID.** The CPU has it; the kernel does not use it, so every `CR3` write
   flushes the TLB.
-* **Console drawing.** Each glyph writes 128 pixels one at a time through
-  `ptr::write_unaligned`; scrolling copies whole rows. A glyph cache or
-  blitting would speed up text-heavy output a lot (visible when `dmesg`
-  prints 16 KiB).
+* **Console drawing beyond the row-mask path.** A glyph still writes 512 B of
+  framebuffer; there are no AVX/non-temporal stores, and the shadow covers at
+  most 256x96 cells (larger displays use the immediate glyph path). `clear`
+  is bandwidth-bound and shows no stable gain under TCG. There is no software
+  cursor, underline or inverse attribute in framebuffer mode (there was none
+  before either); VGA text mode still uses the hardware cursor.
 * **Pipes are polling.** Full/empty pipes sleep in 1–2 ms increments instead of
   using wait queues; throughput is fine, latency is not.
 * **No huge pages for the heap.** The 4 MiB benchmark buffers are contiguous
