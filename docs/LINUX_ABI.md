@@ -150,6 +150,8 @@ glibc `getaddrinfo` through `/etc/hosts`, `/etc/resolv.conf` and `/etc/nsswitch.
 `getpeername`, `SO_TYPE`/`SO_ERROR`/`SO_DOMAIN`/buffer options, and
 `socket_poll` readiness (drains the polled NIC) used by `poll`/`select`/
 `epoll`; no AF_INET `bind`/`listen`/`accept` server path yet.
+`statfs`/`fstatfs` (tmpfs, FerrumFS1, FAT32, FFS2 magic/block counts),
+`fsync`/`fdatasync`/`sync`/`syncfs` (COW filesystems flush synchronously),
 `select`/`pselect6` (three fd_sets, pipe/PTY readiness, EBADF),
 `getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name/dumpable/no-new-privs queries),

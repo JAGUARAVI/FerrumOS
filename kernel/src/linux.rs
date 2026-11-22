@@ -4297,6 +4297,121 @@ fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     unsafe { install_kind(crate::pipe::FD_MEMFD, id, 0, 0, ce) }
 }
 
+fn fill_statfs(st: &mut [u8; 120], fs: &crate::mount::StatFs) {
+    st[0..8].copy_from_slice(&(fs.kind.magic() as i64).to_le_bytes());
+    st[8..16].copy_from_slice(&(fs.block_size as i64).to_le_bytes());
+    st[16..24].copy_from_slice(&fs.blocks.to_le_bytes());
+    st[24..32].copy_from_slice(&fs.free_blocks.to_le_bytes());
+    st[32..40].copy_from_slice(&fs.avail_blocks.to_le_bytes());
+    st[40..48].copy_from_slice(&fs.files.to_le_bytes());
+    st[48..56].copy_from_slice(&fs.free_files.to_le_bytes());
+    // fsid_t: two ints; derive from the filesystem magic.
+    st[56..60].copy_from_slice(&(fs.kind.magic() as u32).to_le_bytes());
+    st[60..64].copy_from_slice(&((fs.kind.magic() >> 32) as u32).to_le_bytes());
+    st[64..72].copy_from_slice(&(fs.namelen as i64).to_le_bytes());
+    st[72..80].copy_from_slice(&(fs.block_size as i64).to_le_bytes());
+    let flags: i64 = if fs.read_only { 1 } else { 0 }; // ST_RDONLY
+    st[80..88].copy_from_slice(&flags.to_le_bytes());
+}
+
+fn sys_statfs(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let fs = match unsafe { crate::vfs::statfs_path(path) } {
+        Ok(s) => s,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let mut st = [0u8; 120];
+    fill_statfs(&mut st, &fs);
+    if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_fstatfs(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let fs = unsafe {
+        match (*open).kind {
+            crate::pipe::FD_FILE => crate::vfs::statfs_node((*open).node)
+                .unwrap_or_else(crate::mount::mem_statfs),
+            _ => crate::mount::mem_statfs(),
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    let mut st = [0u8; 120];
+    fill_statfs(&mut st, &fs);
+    if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_fsync_common(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let ret = unsafe {
+        match (*open).kind {
+            crate::pipe::FD_FILE => match crate::vfs::node_mount((*open).node) {
+                Some(0) | None => 0,
+                Some(m) => match crate::mount::sync(m) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
+                },
+            },
+            crate::pipe::FD_MEMFD => 0,
+            _ => EINVAL as i64,
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
+fn sys_sync(_r: &LinuxRegs) -> i64 {
+    for m in 1..crate::mount::MAX_MOUNTS {
+        let _ = crate::mount::sync(m as u8);
+    }
+    0
+}
+
+fn sys_syncfs(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let ret = unsafe {
+        match (*open).kind {
+            crate::pipe::FD_FILE => match crate::vfs::node_mount((*open).node) {
+                Some(0) | None => 0,
+                Some(m) => match crate::mount::sync(m) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
+                },
+            },
+            _ => EINVAL as i64,
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
 fn sys_ftruncate(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let len = r.rsi;
@@ -7320,7 +7435,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         54 => sys_setsockopt(regs),
         55 => sys_getsockopt(regs),
         72 => sys_fcntl(regs),
+        74 | 75 => sys_fsync_common(regs),
         77 => sys_ftruncate(regs),
+        137 => sys_statfs(regs),
+        138 => sys_fstatfs(regs),
+        162 => sys_sync(regs),
+        306 => sys_syncfs(regs),
         90 => sys_chmod(regs),
         91 => sys_fchmod(regs),
         97 => sys_getrlimit(regs),

@@ -1021,6 +1021,35 @@ pub fn mount_count() -> usize {
 // Node queries
 // ---------------------------------------------------------------------------
 
+/// True when a node slot is live (including an unlinked-but-open node).
+pub fn node_used(idx: u16) -> bool {
+    unsafe { (idx as usize) < MAX_NODES && nodes_at![idx as usize].used }
+}
+
+/// Mount index backing a node, or `0` for the in-memory root/initrd tree.
+pub fn node_mount(idx: u16) -> Option<u8> {
+    unsafe { node(idx).map(|n| n.mount_id) }
+}
+
+/// statfs/fstatfs data for the filesystem backing `idx` (mount 0 = memfs).
+pub fn statfs_node(idx: u16) -> Option<mount::StatFs> {
+    let m = node_mount(idx)?;
+    if m == 0 {
+        Some(mount::mem_statfs())
+    } else {
+        mount::statfs(m)
+    }
+}
+
+/// statfs by path.  The lookup resolves symlinks/dot segments exactly like
+/// `open`, then reports the filesystem owning the resulting node.
+pub fn statfs_path(path: &str) -> Result<mount::StatFs, Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let idx = lookup_norm(&buf[..n])?;
+    statfs_node(idx).ok_or(Error::NotMounted)
+}
+
 pub fn node(idx: u16) -> Option<&'static Node> {
     unsafe {
         if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {

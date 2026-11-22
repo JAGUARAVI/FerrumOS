@@ -153,6 +153,33 @@ impl EntryInfo {
     }
 }
 
+/// POSIX `statfs` view of one mounted filesystem (Linux ABI fills the
+/// x86_64 `struct statfs` from this).
+#[derive(Clone, Copy)]
+pub struct StatFs {
+    pub kind: FsKind,
+    pub block_size: u32,
+    pub blocks: u64,
+    pub free_blocks: u64,
+    pub avail_blocks: u64,
+    pub files: u64,
+    pub free_files: u64,
+    pub namelen: u32,
+    pub read_only: bool,
+}
+
+impl FsKind {
+    /// Stable `f_type` values exposed through Linux statfs/fstatfs.
+    pub fn magic(self) -> u64 {
+        match self {
+            FsKind::Mem => 0x0102_1994,     // TMPFS_MAGIC
+            FsKind::FerrumFs => 0x4645_524d, // "FERM"
+            FsKind::Fat32 => 0x0000_4d44,    // MSDOS_SUPER_MAGIC
+            FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Summary {
     pub point: [u8; MOUNT_PATH_MAX],
@@ -731,6 +758,75 @@ pub fn summary(mount: u8) -> Option<Summary> {
             free_bytes,
             total_bytes,
         })
+    }
+}
+
+/// Filesystem-wide space/inode numbers for statfs/fstatfs.  `None` means the
+/// mount index is not live.
+pub fn statfs(mount: u8) -> Option<StatFs> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).filter(|m| m.used)?;
+        let (block_size, blocks, free_blocks) = match &m.fs {
+            FsImpl::Ferrum(fs) => (
+                ferrumfs::BLOCK_SIZE as u32,
+                fs.total_blocks() as u64,
+                fs.free_blocks() as u64,
+            ),
+            FsImpl::Fat(fs) => {
+                let total = fs.total_bytes();
+                let free = fs.free_bytes();
+                (512u32, total / 512, free / 512)
+            }
+            FsImpl::Ffs2(fs) => {
+                let bs = fs.block_size();
+                (bs as u32, fs.total_blocks(), fs.free_blocks())
+            }
+            FsImpl::None => (4096u32, 0, 0),
+        };
+        let (files, free_files) = match &m.fs {
+            FsImpl::Ferrum(fs) => (fs.inode_count() as u64, fs.free_inodes() as u64),
+            _ => (0, 0),
+        };
+        Some(StatFs {
+            kind: m.kind,
+            block_size,
+            blocks,
+            free_blocks,
+            avail_blocks: free_blocks,
+            files,
+            free_files,
+            namelen: NAME_BUF as u32,
+            read_only: !m.rw,
+        })
+    }
+}
+
+/// Anonymous in-memory filesystem stats for the VFS root/initrd (mount id 0).
+pub fn mem_statfs() -> StatFs {
+    let mut used = 0u64;
+    // The root tree is bounded; report 4 KiB blocks without scanning large
+    // structures.  `df /` only needs a plausible nonzero capacity.
+    unsafe {
+        for i in 0..crate::vfs::MAX_NODES {
+            if crate::vfs::node_used(i as u16) {
+                used += 1;
+            }
+        }
+    }
+    // The VFS node table is the effective capacity of the in-memory tree.
+    let total = crate::vfs::MAX_NODES as u64;
+    let free = total.saturating_sub(used);
+    StatFs {
+        kind: FsKind::Mem,
+        block_size: 4096,
+        blocks: total,
+        free_blocks: free,
+        avail_blocks: free,
+        files: total,
+        free_files: free,
+        namelen: NAME_BUF as u32,
+        read_only: false,
     }
 }
 

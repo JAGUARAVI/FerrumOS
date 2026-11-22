@@ -421,6 +421,19 @@ fn execute(text: &str) {
             }
         }
         "mounts" => print_mounts(),
+        "df" => print_df(),
+        "sync" => {
+            let mut ok = 0;
+            let mut err = 0;
+            for m in 1..crate::mount::MAX_MOUNTS {
+                match crate::mount::sync(m as u8) {
+                    Ok(()) => ok += 1,
+                    Err(crate::mount::Error::NotMounted) => {}
+                    Err(_) => err += 1,
+                }
+            }
+            crate::kprintln!("sync: {} filesystem(s) flushed, {} error(s)", ok, err);
+        }
         "ffs2write" => ffs2_write_cmd(text, n, &args),
         "ffs2trunc" => ffs2_trunc_cmd(n, &args),
         "ffs2stat" => ffs2_stat_cmd(n, &args),
@@ -758,6 +771,33 @@ fn mount_cmd_with(
             crate::kprintln!("mount: {}: volume already mounted or directory not empty", target)
         }
         Err(e) => crate::kprintln!("mount: {}: {:?}", target, e),
+    }
+}
+
+fn print_df_row(fs: &str, kind: crate::mount::FsKind, st: &crate::mount::StatFs, point: &str) {
+    let size = st.blocks.saturating_mul(st.block_size as u64);
+    let avail = st.avail_blocks.saturating_mul(st.block_size as u64);
+    let used = size.saturating_sub(avail);
+    let pct = if size == 0 { 0 } else { (used * 100 + size - 1) / size };
+    crate::kprintln!(
+        "{:<17} {:<10} {:>7}K {:>7}K {:>7}K {:>3}%  {}",
+        fs,
+        kind.name(),
+        size / 1024,
+        used / 1024,
+        avail / 1024,
+        pct,
+        point
+    );
+}
+
+fn print_df() {
+    crate::kprintln!("Filesystem        Type       Size     Used    Avail  Use%  Mounted on");
+    print_df_row("memfs", crate::mount::FsKind::Mem, &crate::mount::mem_statfs(), "/");
+    for i in 1..crate::mount::MAX_MOUNTS {
+        let Some(s) = crate::mount::summary(i as u8) else { continue };
+        let Some(st) = crate::mount::statfs(i as u8) else { continue };
+        print_df_row(s.source_str(), s.kind, &st, s.point_str());
     }
 }
 
