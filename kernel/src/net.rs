@@ -33,7 +33,7 @@ pub const FD_SOCKET: u8 = 4;
 
 const SOCK_RX: usize = 8192;
 const MAX_SOCKETS: usize = 8;
-const ARP_ENTRIES: usize = 8;
+pub const ARP_ENTRIES: usize = 8;
 const ARP_TTL_MS: u32 = 60_000;
 const TCP_MSS: usize = 1200;
 const TCP_RETRANSMIT_MS: u32 = 1000;
@@ -880,6 +880,48 @@ pub fn dhcp_leased() -> bool {
     with_net(|n| n.dhcp_lease)
 }
 
+/// Apply a static IPv4 configuration and discard any DHCP lease/ARP state.
+/// Returns false when no NIC is present.
+pub fn set_static(ip: u32, mask: u32, gw: u32, dns: u32) -> bool {
+    with_net(|n| {
+        if !n.present {
+            return false;
+        }
+        n.ip = ip;
+        n.mask = mask;
+        n.gw = gw;
+        n.dns = dns;
+        n.dhcp_lease = false;
+        n.dhcp_rx_len = 0;
+        for a in n.arp.iter_mut() {
+            a.valid = false;
+        }
+        true
+    })
+}
+
+/// Copy valid ARP entries into `out`; returns the number written.
+pub fn arp_snapshot(out: &mut [(u32, [u8; 6]); ARP_ENTRIES]) -> usize {
+    with_net(|n| {
+        let mut k = 0;
+        for a in n.arp.iter() {
+            if a.valid && k < out.len() {
+                out[k] = (a.ip, a.mac);
+                k += 1;
+            }
+        }
+        k
+    })
+}
+
+pub fn arp_flush() {
+    with_net(|n| {
+        for a in n.arp.iter_mut() {
+            a.valid = false;
+        }
+    });
+}
+
 fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
     if data.len() < 8 {
         return;
@@ -1631,22 +1673,34 @@ fn local_port_in_use(n: &NetState, port: u16) -> bool {
 /// Pick an unused ephemeral port.  The old code just incremented a counter,
 /// so two sockets could share a port and the (proto, local_port) dispatcher
 /// delivered packets to the wrong one.
+const EPHEMERAL_START: u16 = 49152;
+const EPHEMERAL_COUNT: u32 = 65536 - EPHEMERAL_START as u32;
+
+/// Allocate the next ephemeral port.  A monotonic scan is deliberate: the old
+/// random probe returned 49152 for almost every socket, so a closed connection
+/// and the next one reused the same 4-tuple and the peer dropped the SYN while
+/// the old connection sat in TIME_WAIT.  Walk the whole 49152..65535 range
+/// instead, wrapping only after all ports have been used.
 fn alloc_ephemeral_port(n: &mut NetState) -> Option<u16> {
-    for _ in 0..64 {
-        let p = (entropy32() as u16).max(49152);
+    let mut p = if n.next_port < EPHEMERAL_START {
+        EPHEMERAL_START
+    } else {
+        n.next_port
+    };
+    for _ in 0..EPHEMERAL_COUNT {
         if !local_port_in_use(n, p) {
+            n.next_port = if p == u16::MAX {
+                EPHEMERAL_START
+            } else {
+                p + 1
+            };
             return Some(p);
         }
-    }
-    // Deterministic fallback scan guarantees progress if the random probes
-    // collide with the small socket table.
-    let start = n.next_port.wrapping_add(1).max(49152);
-    for i in 0..16384u32 {
-        let p = start.wrapping_add(i as u16);
-        if p >= 49152 && !local_port_in_use(n, p) {
-            n.next_port = p;
-            return Some(p);
-        }
+        p = if p == u16::MAX {
+            EPHEMERAL_START
+        } else {
+            p + 1
+        };
     }
     None
 }

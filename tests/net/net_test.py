@@ -401,6 +401,21 @@ def main(argv=None) -> int:
             if "dhcp leased" not in out:
                 failures.append("net: DHCP lease flag missing after dhcp")
 
+        # ---- static reconfiguration -----------------------------------------
+        out = serial.run(
+            "net set 10.0.2.15 255.255.255.0 10.0.2.2 10.0.2.3",
+            args.cmd_timeout)
+        transcript.append("\n### command: net set (static)\n" + out)
+        if "static configuration applied" not in out:
+            failures.append("net set: static configuration was not applied")
+        else:
+            out = serial.run("net", args.cmd_timeout)
+            transcript.append("\n### command: net (after static set)\n" + out)
+            if "dhcp leased" in out:
+                failures.append("net set: DHCP lease flag was not cleared")
+            if "10.0.2.15" not in out or "10.0.2.2" not in out:
+                failures.append("net set: static address/gateway missing")
+
         # ---- ping ------------------------------------------------------------
         out = serial.run("ping 10.0.2.2", args.cmd_timeout)
         transcript.append("\n### command: ping 10.0.2.2\n" + out)
@@ -412,6 +427,16 @@ def main(argv=None) -> int:
         for line in out.splitlines():
             if line.startswith("32 bytes from"):
                 transcript.append("  evidence: " + line.strip())
+
+        # ---- ARP cache -------------------------------------------------------
+        out = serial.run("net arp", args.cmd_timeout)
+        transcript.append("\n### command: net arp\n" + out)
+        if "10.0.2.2" not in out:
+            failures.append("net arp: gateway entry missing after ping")
+        out = serial.run("net arp flush", args.cmd_timeout)
+        transcript.append("\n### command: net arp flush\n" + out)
+        if "cleared" not in out:
+            failures.append("net arp flush: cache was not cleared")
 
         # ---- http ------------------------------------------------------------
         url = f"http://10.0.2.2:{port}/"
@@ -426,8 +451,14 @@ def main(argv=None) -> int:
             transcript.append("  evidence: " + body)
 
         # ---- ring-3 syscall path (browser ABI) ------------------------------
-        out = serial.run(f"run /bin/nettest {port}", args.cmd_timeout + 30)
-        transcript.append(f"\n### command: run /bin/nettest {port}\n" + out)
+        # Repeat so a reused ephemeral port / TIME_WAIT regression is caught.
+        for attempt in range(1, 4):
+            out = serial.run(f"run /bin/nettest {port}", args.cmd_timeout + 30)
+            transcript.append(
+                f"\n### command: run /bin/nettest {port} (attempt {attempt})\n" + out)
+            if "NETTEST OK" not in out:
+                failures.append(
+                    f"nettest attempt {attempt}: userland socket test failed")
         if "NETTEST OK" not in out:
             failures.append("nettest: userland socket test did not print NETTEST OK")
         if "FERUM-NET-OK" not in out:

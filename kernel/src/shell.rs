@@ -448,7 +448,7 @@ fn execute(text: &str) {
         }
         "bench" => crate::bench::run_all(),
         "selftest" => self_test(),
-        "net" => net_info(),
+        "net" | "ifconfig" => net_cmd(n, &args),
         "dhcp" => dhcp_cmd(),
         "nvme" => crate::nvme::command(&args[1..n]),
         "usb" => crate::usb::shell_info(),
@@ -1171,6 +1171,73 @@ fn print_ip(label: &str, ip: u32) {
     let n = crate::net::ip_to_string(ip, &mut buf);
     let text = core::str::from_utf8(&buf[..n]).unwrap_or("?");
     crate::kprintln!("  {:<4} {}", label, text);
+}
+
+fn net_cmd(n: usize, args: &[&str; 16]) {
+    if n >= 2 && args[1] == "arp" {
+        if n >= 3 && args[2] == "flush" {
+            crate::net::arp_flush();
+            crate::kprintln!("net: ARP cache cleared");
+            return;
+        }
+        let mut entries = [(0u32, [0u8; 6]); crate::net::ARP_ENTRIES];
+        let count = crate::net::arp_snapshot(&mut entries);
+        crate::kprintln!("net: ARP cache ({} entries)", count);
+        for (ip, mac) in entries[..count].iter() {
+            let mut buf = [0u8; 16];
+            let len = crate::net::ip_to_string(*ip, &mut buf);
+            let text = core::str::from_utf8(&buf[..len]).unwrap_or("?");
+            crate::kprintln!(
+                "  {:<16} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                text, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+        }
+        return;
+    }
+    if n >= 5 && args[1] == "set" {
+        let Some(ip) = crate::net::parse_ipv4(args[2]) else {
+            crate::kprintln!("net set: bad ip '{}'", args[2]);
+            return;
+        };
+        let Some(mask) = crate::net::parse_ipv4(args[3]) else {
+            crate::kprintln!("net set: bad mask '{}'", args[3]);
+            return;
+        };
+        let Some(gw) = crate::net::parse_ipv4(args[4]) else {
+            crate::kprintln!("net set: bad gateway '{}'", args[4]);
+            return;
+        };
+        let dns = if n >= 6 {
+            match crate::net::parse_ipv4(args[5]) {
+                Some(d) => d,
+                None => {
+                    crate::kprintln!("net set: bad dns '{}'", args[5]);
+                    return;
+                }
+            }
+        } else {
+            0
+        };
+        if !crate::net::set_static(ip, mask, gw, dns) {
+            crate::kprintln!("net set: networking disabled (no e1000 NIC)");
+            return;
+        }
+        crate::kprintln!("net: static configuration applied");
+        print_ip("ip", ip);
+        print_ip("mask", mask);
+        print_ip("gw", gw);
+        print_ip("dns", dns);
+        return;
+    }
+    if n >= 2 && args[1] == "dhcp" {
+        dhcp_cmd();
+        return;
+    }
+    if n >= 2 && args[1] != "show" {
+        crate::kprintln!("usage: net [show] | net dhcp | net set <ip> <mask> <gw> [dns] | net arp [flush]");
+        return;
+    }
+    net_info();
 }
 
 fn net_info() {
