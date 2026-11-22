@@ -1689,7 +1689,7 @@ pub unsafe fn write_node_at_result(
             core::ptr::copy_nonoverlapping(
                 data.as_ptr(),
                 buf.as_mut_ptr().add(offset as usize),
-                offset as usize + data.len(),
+                data.len(),
             );
         }
         return write_node_result(idx, &buf);
