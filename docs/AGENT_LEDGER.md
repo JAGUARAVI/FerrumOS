@@ -39,11 +39,11 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
 | A29 | Merge A14 VFS/FAT32 | merged | A14 stack cherry-picked onto 16 MiB main; 12/12 BIOS/UEFI, FS/mount/AHCI/NVMe, Linux, threads, browser, nativeJS/DOM all PASS | No remaining merge blocker |
 | A30 | Merge A22 IPC + A25 fdtable | **merged** | 1024/65536 refcounted fd table, 7/7 fdtable + 129 IPC checks; AF_UNIX/SCM_RIGHTS/memfd/PTY/poll; BIOS/UEFI/FS/threads/browser/Boa PASS | No fork/exec/wait4/signals/epoll; PTY raw, no interactive dash |
-| A31 | Security review remediation | rebase running | Fixes verified on old base: K-01..K-04, K-09, K-11..K-16, K-17, U-01/U-11..U-15; 12/12, Linux/threads/net/browser/Boa PASS | Rebasing onto 16 MiB/A14/A30; K-08 quotas/K-10/K-18.. remaining |
-| A32 | Kernel FFS2 read-only mount | **branch merge, full suite running** | ATA/partitioned/AHCI/NVMe mounts; inline/multi-block/subdir/sparse reads match host; EROFS writes; malformed images rejected; boot disk unchanged | No kernel write/COW/snapshot/permissions/fsck/mmap; VFS 64-byte names; not auto-mounted |
+| A31 | Security review remediation | **merged** | Rebased K-01..K-17 + U-01/U-11..U-15 onto 16 MiB/A14/A30; security PoCs PASS, 12/12 BIOS/UEFI, Linux/fdtable/IPC/threads/FS/net/browser/Boa PASS | K-08 quotas, K-10, K-18, K-21, U-02.. and residual TCP hardening remain |
+| A32 | Kernel FFS2 read-only mount | **merged** | ATA/partitioned/AHCI/NVMe mounts; inline/multi-block/subdir/sparse reads match host; EROFS writes; malformed images rejected; boot disk unchanged | No kernel write/COW/snapshot/permissions/fsck/mmap; VFS 64-byte names; not auto-mounted |
 | A33 | Lazy FPU + PCID | running | — | FPU save only when used; PCID TLB preservation; measured switch/TLB loops |
-| A34 | Console glyph cache/blit | running | — | glyph cache/row blit, dirty scrolling; dmesg 16 KiB benchmark |
-| A36 | Huge-page heap | running | — | 2 MiB pages for large heap allocations; 4 MiB benchmark; 4 KiB fallback |
+| A34 | Console glyph cache/blit | **merged** | 86× print 16 KiB, 250× 1000 lines, 201× scroll; scroll smear fixed (0/6144 mismatched cells); 12/12, browser PASS | `clear` no stable TCG win; text shadow <=256x96 cells |
+| A36 | Huge-page heap | **merged** | 2 MiB-aligned 4/64 MiB allocations, 256 MiB contig cap, 64-entry tracker; fragmentation/fallback/ENOMEM PASS; 12/12/FS/Linux/threads | TCG shows no bandwidth win; 64 MiB copy host-stall dominated; 4 KiB fallback kept |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
 
 ## Cross-cutting findings from reports
