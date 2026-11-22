@@ -107,10 +107,16 @@ linux: pid 2 exited (0)
   256 MiB for file-backed mappings, 16 GiB for anonymous mappings and 64 GiB
   for `PROT_NONE` reservations. Anonymous private mappings are demand-paged:
   `mmap` records a bounded VMA and the first read/write/execute fault
-  allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`, ELF segments,
-  shared-anonymous mappings and small file mappings stay eager. File/private
-  mappings at least 1 MiB are lazy and re-read on fault; reads stop at EOF.
-  See `docs/DEMAND_PAGING.md`.
+  allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`,
+  shared-anonymous mappings and ELF segments stay eager.
+  **Mounted-file mappings (private and `MAP_SHARED`, all sizes) are
+  demand-paged through a bounded 32 MiB VFS page cache**: the fault maps the
+  cache page read-only, private writes COW, shared writes stay in the cache
+  page, and pages beyond EOF read as zero. `MAP_POPULATE` fills cache pages
+  instead of making private copies. memfs/initrd shared mappings keep their
+  in-RAM object pages. Read `read(2)`/`pread(2)` also fills and hits the same
+  cache with at most 3 pages of sequential readahead. See
+  `docs/PAGE_CACHE.md` and `docs/DEMAND_PAGING.md`.
 * `munmap` unmaps and releases non-shared pages with COW/REF accounting and
   splits/removes VMAs. `mremap` grows in place when the following range is
   free, otherwise moves present PTEs to a fresh arena range or an explicit
@@ -122,7 +128,14 @@ linux: pid 2 exited (0)
   unmaps private anonymous pages (the next touch is zero), unmaps file-backed
   private pages so the next fault re-reads the file, and zeroes shared
   anonymous pages in place; `MADV_REMOVE` returns `EINVAL`. `msync` writes
-  back shared file-cache pages and is a no-op for private memory.
+  back dirty `MAP_SHARED` file pages through the VFS page cache (FFS2 uses
+  its native partial-write path; FerrumFS1/FAT32 use a bounded whole-file
+  fallback), and is a no-op for private memory.  `munmap` also flushes dirty
+  shared pages, but cannot report an I/O error; there is no writeback daemon.
+  Truncate, unlink, rename and `write(2)` invalidate cache entries.  An
+  already-present PTE in another address space keeps its old bytes until
+  unmapped because there is no reverse map; this is stated in
+  `docs/PAGE_CACHE.md`, not hidden as Linux parity.
 * `fork` uses copy-on-write for private pages: parent and child share the
   physical page, both PTEs become read-only with the software `COW` bit, and
   a write fault copies one page. SHARED memfd/file/DRM pages keep the same
@@ -558,12 +571,18 @@ change that. The measured dependency and syscall evidence in
   (seccomp filters/namespaces). FerrumOS has strict seccomp only, but no
   filter BPF, namespaces, LSM or capability model.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
-  images plus a high mmap arena with anonymous demand paging and COW fork.
-  `MAP_SHARED` is still limited to memfds and a 64-page read-modify-write
-  file cache; there is no swap, page cache, reclaim or reverse mapping.
+  images plus a high mmap arena with anonymous demand paging, COW fork and
+  32 MiB of bounded file-backed page cache.  Mounted-file `MAP_PRIVATE` and
+  `MAP_SHARED` mappings are demand-paged; clean unreferenced cache pages are
+  evictable; dirty shared pages are written by `msync`/`munmap`.  There is
+  still no swap, anonymous reclaim, reverse mapping, writeback daemon or
+  dirty-page eviction.  The ELF loader still reads an executable (8 MiB cap)
+  into memory eagerly and copies `PT_LOAD` segments, so a 181 MiB libxul
+  needs the next loader milestone even though the mmap/page-cache path is
+  proven for a 64 MiB file.
   `munmap`, `mremap` and private/file-backed `madvise(MADV_DONTNEED)` release
-  pages with COW/REF accounting; shared-file cache pages and memfd mapping
-  refcounts are released at address-space teardown. Threads, real futex,
+  pages with COW/REF/cache accounting; shared-file cache pages and memfd
+  mapping refcounts are released at address-space teardown. Threads, real futex,
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
   wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd, timerfd,
   `signalfd`, `openat2`, `clone3` and `pidfd_getfd` now work. There is still
@@ -572,13 +591,14 @@ change that. The measured dependency and syscall evidence in
   exclusive wakeups), no rusage/waitid, and no file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
-layer (anonymous demand paging and COW fork now exist, but libxul needs
-larger file-backed mappings/page-cache behavior, plus broader threads,
-signals, epoll and exec coverage), a display server and GTK stack, then
-packaging the browser bundle into a filesystem large enough. FerrumFS is now 384 MiB with a 256 MiB
-per-file cap; the 331 MiB Firefox bundle plus ~47.5 MiB of system libraries
-is still at the edge, so storage sizing remains a real constraint. None of
-that is claimed here.
+layer (anonymous demand paging, COW fork and a bounded demand-paged file
+cache now exist, but the ELF loader still eagerly reads an 8 MiB-capped
+executable, and broader threads/signals/epoll/exec coverage is still
+required), a display server and GTK stack, then packaging the browser bundle
+into a filesystem large enough. FFS2 supports files over 256 MiB but the
+default `/disk` is 384 MiB; the 331 MiB Firefox bundle plus ~47.5 MiB of
+system libraries does not leave room for normal OS data, so storage sizing
+remains a real constraint. None of that is claimed here.
 
 ## Browser that does run
 

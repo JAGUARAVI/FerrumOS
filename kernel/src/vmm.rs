@@ -28,6 +28,15 @@ pub const COW: u64 = 1 << 10;
 /// anonymous).  Writes are visible in every mapping and teardown releases one
 /// page-ref reference.  Never set together with COW/SHARED.
 pub const REF: u64 = 1 << 11;
+/// Page is owned by the VFS file page cache.  Teardown drops one cache
+/// mapping reference instead of freeing the page; the cache frees it when it
+/// evicts an unreferenced entry.  Shared (MAP_SHARED) cache pages also carry
+/// [`SHARED`], which keeps the private-COW path away from them.
+///
+/// This must live in the x86-64 software-available range (bit 52..58) or a
+/// safe low software bit (9..11).  Bits 12..51 are physical address bits, so
+/// an earlier draft's `1<<12` silently added 4 KiB to every cache PTE.
+pub const CACHE: u64 = 1 << 52;
 pub const NX: u64 = 1 << 63;
 
 /// Design ceiling for the identity map and the PMM: 64 GiB.

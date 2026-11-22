@@ -202,6 +202,13 @@ def main() -> int:
              "-o", cowprobe],
             check=True,
         )
+        pagecacheprobe = os.path.join(work, "pagecache-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "pagecache_probe.c"),
+             "-o", pagecacheprobe],
+            check=True,
+        )
         pidfdprobe = os.path.join(work, "pidfdprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -333,6 +340,7 @@ def main() -> int:
             (mmprobe, "/bin/mmprobe"),
             (demandprobe, "/bin/demand-mmap"),
             (cowprobe, "/bin/cow-fork"),
+            (pagecacheprobe, "/bin/pagecache-probe"),
             (pidfdprobe, "/bin/pidfdprobe"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
@@ -385,7 +393,16 @@ def main() -> int:
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
 
-        q = Qemu(disk, extra_drives=[(2, ffs2_img), (3, fat_img)])
+        # Dedicated writable FFS2 volume for the page-cache probe (ata0s).
+        pagecache_img = os.path.join(work, "pagecache-ffs2.img")
+        subprocess.run(
+            [build_ffs2_mkfs(), "--size-mb", "128", "--label", "PCACHE",
+             "--out", pagecache_img],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+
+        q = Qemu(disk, extra_drives=[(1, pagecache_img), (2, ffs2_img),
+                                     (3, fat_img)])
         try:
             q.start()
             boot = q.read_until(rb"ferrum:/# ", 30)
@@ -509,6 +526,70 @@ def main() -> int:
                 failures.append("cow fork probe reported a failure")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_cow):
                 failures.append("cow fork probe did not exit 0")
+
+            # File-backed page cache on a dedicated FFS2 volume.  Phase 1
+            # proves lazy 64 MiB mappings, page sharing, private COW,
+            # truncate invalidation and bounded eviction; the harness then
+            # unmounts and remounts and phase 2 proves stale pages cannot
+            # survive the mount-generation change.
+            q.send("mkdir /mnt")
+            q.read_until(rb"ferrum:/# ", 30)
+            q.send("mount ffs2 ata0s /mnt/pc")
+            out_pcm = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_pcm)
+            if b"ferrumfs2" not in out_pcm:
+                failures.append(
+                    "page cache: FFS2 mount failed; got:\n"
+                    + out_pcm.decode("utf-8", "replace")[-700:])
+            q.send("linux /disk/bin/pagecache-probe /mnt/pc phase1")
+            out_pc = q.read_until(rb"ferrum:/# ", 900)
+            transcript.append(out_pc)
+            for marker in (
+                b"PC-LAZY-OK", b"PC-MINCORE-OK", b"PC-SHARE-OK",
+                b"PC-COW-OK", b"PC-DONTNEED-OK", b"PC-EOF-OK",
+                b"PC-FORK-OK", b"PC-TRUNC-OK", b"PC-SHARED-WRITE-OK",
+                b"PC-EVICT-OK", b"PC-RELOAD-OK", b"PC-PHASE1-OK",
+            ):
+                if marker not in out_pc:
+                    failures.append(
+                        "page cache: " + marker.decode() + " missing; got:\n"
+                        + out_pc.decode("utf-8", "replace")[-2500:])
+            if b"PC-FAIL" in out_pc:
+                failures.append(
+                    "page cache phase1 reported a failure; got:\n"
+                    + out_pc.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_pc):
+                failures.append("page cache phase1 did not exit 0")
+            q.send("umount /mnt/pc")
+            out_pcu = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_pcu)
+            if b"detached" not in out_pcu:
+                failures.append(
+                    "page cache: umount failed; got:\n"
+                    + out_pcu.decode("utf-8", "replace")[-700:])
+            q.send("mount ffs2 ata0s /mnt/pc")
+            out_pcr = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_pcr)
+            if b"ferrumfs2" not in out_pcr:
+                failures.append(
+                    "page cache: remount failed; got:\n"
+                    + out_pcr.decode("utf-8", "replace")[-700:])
+            q.send("linux /disk/bin/pagecache-probe /mnt/pc phase2")
+            out_pc2 = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_pc2)
+            for marker in (b"PC-STALE-OK", b"PC-PHASE2-OK"):
+                if marker not in out_pc2:
+                    failures.append(
+                        "page cache: " + marker.decode() + " missing; got:\n"
+                        + out_pc2.decode("utf-8", "replace")[-1500:])
+            if b"PC-FAIL" in out_pc2:
+                failures.append(
+                    "page cache phase2 reported a failure; got:\n"
+                    + out_pc2.decode("utf-8", "replace")[-1500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_pc2):
+                failures.append("page cache phase2 did not exit 0")
+            q.send("umount /mnt/pc")
+            q.read_until(rb"ferrum:/# ", 60)
 
             q.send("linux /disk/bin/pidfdprobe")
             out_pidfd = q.read_until(rb"ferrum:/# ", 120)
@@ -842,6 +923,8 @@ def main() -> int:
     print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
     print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")
     print("  PASS PIE brk: heap capped below ld.so, 2 MiB growth, rejected 0xF00000 does not corrupt libc")
+    print("  PASS file page cache: PMM-proven 64 MiB lazy mmap, shared pages, private COW, mincore/DONTNEED, EOF, fork, truncate, bounded eviction, msync writeback")
+    print("  PASS page cache mount generation: unmount/remount never serves stale file pages")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  PASS signalfd/signalfd4: SIGUSR1/SIGCHLD siginfo, mask update, poll/epoll, EAGAIN/EINVAL/EBADF")
     print("  PASS openat2: open_how decode, O_CREAT relative dirfd, size/tail/resolve validation")

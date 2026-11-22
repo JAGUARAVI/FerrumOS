@@ -7,8 +7,9 @@ page-fault path, not a userspace shim, and it is exercised by
 `make test-linux`.
 
 This document states what is implemented, how it is tested, and what is still
-missing.  It does not claim Firefox parity, swap, a page cache or a reverse
-mapping.
+missing.  It does not claim Firefox parity, swap, dirty-page writeback, page
+reclaim or a reverse mapping.  File-backed demand paging and the bounded VFS
+page cache are documented separately in `docs/PAGE_CACHE.md`.
 
 ## 1. Address-space metadata: the VMA table
 
@@ -57,10 +58,12 @@ The table now tracks:
 2. adds a `VMA_ANON` record;
 3. maps **no** pages and allocates **no** page tables.
 
-`MAP_POPULATE`, `MAP_SHARED|MAP_ANONYMOUS`, the initial stack, `brk`, ELF
-segments and small file-private mappings stay eager.  This is deliberate:
-the loader and glibc's brk path remain unchanged, while the large anonymous
-allocations used by malloc/JIT/thread stacks are lazy.
+`MAP_POPULATE`, `MAP_SHARED|MAP_ANONYMOUS`, the initial stack, `brk` and the
+in-tree ELF loader's copied segments stay eager.  This is deliberate: the
+loader and glibc's brk path remain unchanged, while the large anonymous
+allocations used by malloc/JIT/thread stacks are lazy.  Mounted-file mappings
+of every size are lazy and fault directly from the VFS page cache
+(`docs/PAGE_CACHE.md`); they are not part of this anonymous path.
 
 `handle_user_page_fault`:
 
@@ -69,9 +72,10 @@ allocations used by malloc/JIT/thread stacks are lazy.
 * checks write permission against the VMA and NX/execute permission against
   the VMA;
 * for a **present** PTE with write=1, enters the COW path (below);
-* for an absent PTE, allocates a zeroed page, optionally reads file/memfd
-  contents for a file-backed VMA, maps it with the VMA permissions, and
-  invalidates the page;
+* for an absent PTE, mounts the VFS page-cache page for a mounted-file VMA
+  (COW bits for private writable mappings), or allocates a zeroed page for
+  anonymous memory/memfd, maps it with the VMA permissions, and invalidates
+  the page;
 * rejects a `PROT_NONE` reservation instead of silently backing it.
 
 `mincore` reports untouched reservations non-resident.  `madvise(MADV_DONTNEED)`
@@ -83,11 +87,14 @@ touch is zero for anonymous memory or re-reads the file/memfd.
 * The per-mapping anonymous limit is 16 GiB (64 GiB for `PROT_NONE`), versus
   the old 256 MiB eager cap.
 * Pages are always 4 KiB.  User huge-page leaves are not created.
-* There is no swap, no page cache and no reclaim: a touched anonymous page
+* There is no swap and no anonymous reclaim: a touched anonymous page
   remains resident until `munmap`, `madvise`, or address-space teardown.
-* File-private demand is limited to mappings at least 1 MiB; smaller ones
-  are still populated eagerly.
-* `mmap` of a file/memfd does not take a page-cache reference in this path.
+* Mounted-file mappings (private and shared) are demand-paged through the
+  bounded VFS page cache; memfd mappings keep their eager object pages.
+  Small mounted-file mappings are no longer populated eagerly.
+* The file page cache is capped at 32 MiB and only evicts clean,
+  unreferenced pages.  See `docs/PAGE_CACHE.md` for its refcounts,
+  invalidation hooks and coherency limits.
 
 ## 3. COW fork
 
@@ -211,8 +218,10 @@ Concrete serial evidence from the recorded run is in section 7.
 ## 6. Known gaps (honest)
 
 * **No swap and no page reclaim.**  Touched anonymous pages stay resident.
-* **No file-backed demand for small mappings**, no page cache, no dirty
-  writeback, no `MAP_SHARED` file writeback changes.
+* **No dirty-page writeback daemon or dirty eviction.**  Mounted-file pages
+  are demand-paged and clean pages are reclaimable, but dirty `MAP_SHARED`
+  pages are written only by explicit `msync`/`munmap`; see
+  `docs/PAGE_CACHE.md`.
 * **No shared anonymous pager.**  `MAP_SHARED|MAP_ANONYMOUS` is eager and
   refcounted; there is no shmem object, so it cannot grow lazily or survive
   across address-space teardown other than by the live mappings.

@@ -12,6 +12,7 @@ use crate::fat32::{self, Fat32, FileId};
 use crate::ferrumfs::{self, Fs, FsError, Stat as FerrumStat};
 use crate::ffs2::Fs2;
 use crate::sync::IrqSpinLock;
+use core::sync::atomic::{AtomicU32, Ordering};
 use ffs2_core::snapshot::SnapshotRecord;
 
 pub const MAX_MOUNTS: usize = 8;
@@ -308,6 +309,10 @@ struct Mount {
     host_file: u64,
     root_node: u16,
     root_id: u64,
+    /// Monotonic identity for this mount-table slot use.  The file page cache
+    /// keys pages by `(mount_id, generation, file_id, page)`, so an unmounted
+    /// and re-used slot can never serve another filesystem's stale pages.
+    generation: u32,
     fs: FsImpl,
 }
 
@@ -331,12 +336,15 @@ impl Mount {
             host_file: 0,
             root_node: u16::MAX,
             root_id: 0,
+            generation: 0,
             fs: FsImpl::None,
         }
     }
 }
 
 static MOUNT_LOCK: IrqSpinLock = IrqSpinLock::new();
+/// Never returns 0, which marks an unused `Mount` slot.
+static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 /// Heap-backed mount table (8 entries x ~264 bytes).  Keeping it out of
 /// `.bss` preserves space below the kernel's 4 MiB ceiling.
 static mut MOUNTS_PTR: *mut Mount = core::ptr::null_mut();
@@ -679,6 +687,7 @@ pub fn create(
         m.host_file = host_file;
         m.root_node = u16::MAX;
         m.root_id = root_id;
+        m.generation = next_generation();
         m.fs = fs;
         mnt_at![idx] = m;
         Ok((idx as u8, root_id))
@@ -727,6 +736,7 @@ pub fn add_synthetic(
         m.source_len = sl as u8;
         m.rw = true;
         m.root_node = root_node;
+        m.generation = next_generation();
         mnt_at![idx] = m;
         Ok(idx as u8)
     }
@@ -836,6 +846,26 @@ pub fn refs(mount: u8) -> u32 {
     unsafe { mnt_get(mount as usize).filter(|m| m.used).map(|m| m.refs).unwrap_or(0) }
 }
 
+/// Identity of the current use of a mount-table slot, for page-cache keys.
+/// Returns `None` for an unused slot; the value never repeats within a boot.
+pub fn generation(mount: u8) -> Option<u32> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .filter(|m| m.used && m.generation != 0)
+            .map(|m| m.generation)
+    }
+}
+
+fn next_generation() -> u32 {
+    loop {
+        let g = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        if g != 0 {
+            return g;
+        }
+    }
+}
+
 /// Exact mount-point lookup.  The in-memory root is mount 0 at "/".
 pub fn find(point: &str) -> Option<u8> {
     let _g = MOUNT_LOCK.lock();
@@ -909,6 +939,7 @@ pub fn remove(mount: u8) -> Result<(), Error> {
         if mount == 0 || mount as usize >= MAX_MOUNTS || !mnt_at![mount as usize].used {
             return Err(Error::Invalid);
         }
+        let generation;
         {
             let m = &mut mnt_at![mount as usize];
             if m.kind == FsKind::Devtmpfs {
@@ -925,7 +956,14 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                     FsImpl::None => {}
                 }
             }
+            generation = m.generation;
         }
+        // Drop every page cached for this mount *before* the slot can be
+        // reused.  Dirty pages are discarded, not written back: unmount
+        // requires no live mappings and a writable MAP_SHARED caller must
+        // have called msync for durability (FerrumOS has no writeback
+        // daemon).  The generation check makes a missed page unreachable.
+        crate::vfs::pagecache_drop_mount(mount, generation);
         mnt_at![mount as usize] = Mount::empty();
         Ok(())
     }

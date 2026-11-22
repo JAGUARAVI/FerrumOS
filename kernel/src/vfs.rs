@@ -13,6 +13,7 @@
 
 use crate::heap;
 use crate::mount::{self, Error, FsKind};
+use crate::sync::IrqSpinLock;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -1739,6 +1740,10 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
             let m = n.mount_id;
             mount::write_file(m, n.file_id, data)?;
             nodes_at![idx as usize].size = data.len() as u64;
+            // The file's content changed outside the cache.  Drop every cached
+            // page; a live mapping keeps its old bytes until unmapped (no
+            // reverse map), new faults re-read the new content.
+            pagecache_invalidate_node(idx);
             notify_modify(idx);
             return Ok(());
         }
@@ -1872,6 +1877,9 @@ pub unsafe fn write_node_at_result(
     let old_size = mount::stat(mount_id, file_id)?.size as u64;
     mount::write_file_at(mount_id, file_id, offset, data)?;
     nodes_at![idx as usize].size = core::cmp::max(old_size, end);
+    // A direct write supersedes any cached page in the range.  Invalidating
+    // the whole node is conservative but keeps the cache simple and coherent.
+    pagecache_invalidate_node(idx);
     notify_modify(idx);
     Ok(())
 }
@@ -1955,6 +1963,10 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
     }
     mount::truncate_file(mount_id, file_id, size)?;
     nodes_at![idx as usize].size = size;
+    // Pages beyond the new EOF can never be served again; the page that now
+    // contains EOF has its tail zeroed.  Mapped stale pages are marked
+    // removed and freed after their last mapping drops.
+    pagecache_truncate_node(idx, size);
     notify_modify(idx);
     Ok(())
 }
@@ -1995,6 +2007,7 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
         }
         crate::inotify::notify(parent, mask, 0, &name);
         crate::inotify::delete_node(idx);
+        pagecache_invalidate_node(idx);
         detach_node(idx);
         return Ok(());
     }
@@ -2007,6 +2020,7 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     }
     crate::inotify::notify(parent, mask, 0, &name);
     crate::inotify::delete_node(idx);
+    pagecache_invalidate_node(idx);
     detach_node(idx);
     Ok(())
 }
@@ -2066,6 +2080,7 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
         n.name = [0; NAME_MAX];
         n.name[..dname.len()].copy_from_slice(dname);
         crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
+        pagecache_invalidate_node(idx);
         return Ok(());
     }
     if mount::root_node(sm) == Some(idx) {
@@ -2096,6 +2111,10 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     n.name = [0; NAME_MAX];
     n.name[..dname.len()].copy_from_slice(dname);
     crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
+    // Rename itself does not change file content and the cache key is the
+    // inode id, but invalidating here also covers a replace/namespace move
+    // and matches the conservative coherency rule in docs/PAGE_CACHE.md.
+    pagecache_invalidate_node(idx);
     Ok(())
 }
 
@@ -2541,6 +2560,855 @@ pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
     unsafe { Some(core::slice::from_raw_parts(n.data, n.size as usize)) }
 }
 
+// ---------------------------------------------------------------------------
+// Bounded file-backed page cache
+//
+// Only nodes on a real mounted filesystem are cached.  The in-memory/initrd
+// tree already lives in RAM and a copy there would only double the footprint.
+// The key is the full mount identity, not just the VFS node index:
+//
+//     (mount_id, mount_generation, filesystem file_id, 4 KiB page index)
+//
+// Mount generations are assigned by `mount::create`/`add_synthetic` and change
+// on every slot use, so an unmounted image can never serve stale pages to the
+// next filesystem mounted in the same slot.  Unlink, rename, truncate and
+// write invalidate matching entries (content change), while unmount drops the
+// whole mount.
+//
+// The metadata is a fixed open-addressed table with a bounded clock sweep: at
+// most `PC_CAPACITY_PAGES` (32 MiB) of data pages exist, and eviction only
+// takes clean pages with zero live user mappings.  Data pages are allocated
+// from the PMM lazily and are returned on invalidation/eviction.  There is no
+// heap growth proportional to file size and no writeback daemon.
+
+pub const PC_PAGE_SIZE: u64 = 4096;
+/// Data-page bound: 8192 * 4 KiB = 32 MiB.
+pub const PC_CAPACITY_PAGES: usize = 8192;
+/// Hash slots.  50% maximum load keeps linear probing cheap; the remaining
+/// slots hold tombstones and removed-but-still-mapped pages.
+const PC_SLOTS: usize = 16384;
+const PC_MASK: usize = PC_SLOTS - 1;
+const PC_EMPTY: u8 = 0;
+const PC_LIVE: u8 = 1;
+const PC_TOMBSTONE: u8 = 2;
+const PC_F_DIRTY: u8 = 1;
+const PC_F_REMOVED: u8 = 2;
+const PC_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+/// Readahead beyond the requested page, in pages (bounded 16 KiB).
+const PC_READAHEAD: u64 = 3;
+/// Largest file the whole-file fallback can write back for FerrumFS1/FAT32.
+const PC_MAX_FALLBACK_WRITEBACK: u64 = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct PcEntry {
+    file_id: u64,
+    /// 4 KiB page index within the file.
+    page: u64,
+    /// Physical address of the cached page (4 KiB aligned).
+    pa: u64,
+    mount_gen: u32,
+    /// Live user mappings plus transient copy pins.  Never evict while > 0.
+    refs: u32,
+    /// Clock tick of the last hit/fill.
+    tick: u32,
+    mount_id: u8,
+    state: u8,
+    flags: u8,
+    _pad: u8,
+}
+
+impl PcEntry {
+    const fn empty() -> Self {
+        PcEntry {
+            file_id: 0,
+            page: 0,
+            pa: 0,
+            mount_gen: 0,
+            refs: 0,
+            tick: 0,
+            mount_id: 0,
+            state: PC_EMPTY,
+            flags: 0,
+            _pad: 0,
+        }
+    }
+}
+
+/// Stats returned to `/proc/pagecache` and to focused probes.
+#[derive(Clone, Copy)]
+pub struct PageCacheStats {
+    pub capacity_pages: u64,
+    pub resident_pages: u64,
+    pub dirty_pages: u64,
+    pub mapped_refs: u64,
+    pub removed_pages: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub readahead: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+    pub writebacks: u64,
+    pub write_errors: u64,
+}
+
+static PC_LOCK: IrqSpinLock = IrqSpinLock::new();
+/// 16 Ki entries x 40 bytes = 640 KiB of `.bss`.  This is the same order as
+/// the 1 MiB COW page-ref table and stays well inside the 64 MiB link bound.
+static mut PC_TABLE: [PcEntry; PC_SLOTS] = [PcEntry::empty(); PC_SLOTS];
+/// Fast PA -> slot hint (slot + 1, 0 = none).  Collisions fall back to a full
+/// scan of the bounded table.
+static mut PC_PA_MAP: [u16; PC_SLOTS] = [0; PC_SLOTS];
+static mut PC_USED: usize = 0;
+static mut PC_TICK: u32 = 0;
+static mut PC_HITS: u64 = 0;
+static mut PC_MISSES: u64 = 0;
+static mut PC_READAHEAD_PAGES: u64 = 0;
+static mut PC_EVICTIONS: u64 = 0;
+static mut PC_INVALIDATIONS: u64 = 0;
+static mut PC_WRITEBACKS: u64 = 0;
+static mut PC_WRITE_ERRORS: u64 = 0;
+
+#[inline]
+unsafe fn pc_get(idx: usize) -> PcEntry {
+    core::ptr::read(core::ptr::addr_of!(PC_TABLE).cast::<PcEntry>().add(idx))
+}
+
+#[inline]
+unsafe fn pc_put(idx: usize, e: PcEntry) {
+    core::ptr::write(
+        core::ptr::addr_of_mut!(PC_TABLE).cast::<PcEntry>().add(idx),
+        e,
+    );
+}
+
+#[inline]
+fn pc_hash(mount_id: u8, mount_gen: u32, file_id: u64, page: u64) -> usize {
+    let mut h = file_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= page.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    h ^= (mount_gen as u64).rotate_left(17) ^ (mount_id as u64);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h as usize) & PC_MASK
+}
+
+/// Find an entry by key.  Returns `(present, insertion-candidate)`.
+unsafe fn pc_locate(
+    mount_id: u8,
+    mount_gen: u32,
+    file_id: u64,
+    page: u64,
+) -> (Option<usize>, Option<usize>) {
+    let start = pc_hash(mount_id, mount_gen, file_id, page);
+    let mut tomb: Option<usize> = None;
+    for step in 0..PC_SLOTS {
+        let idx = (start + step) & PC_MASK;
+        let e = pc_get(idx);
+        if e.state == PC_LIVE
+            && e.flags & PC_F_REMOVED == 0
+            && e.mount_id == mount_id
+            && e.mount_gen == mount_gen
+            && e.file_id == file_id
+            && e.page == page
+        {
+            return (Some(idx), None);
+        }
+        if e.state == PC_TOMBSTONE {
+            if tomb.is_none() {
+                tomb = Some(idx);
+            }
+        } else if e.state == PC_EMPTY {
+            return (None, tomb.or(Some(idx)));
+        }
+    }
+    (None, tomb)
+}
+
+/// Find an entry by physical page.  Removed entries stay reachable until their
+/// last mapping drops.
+unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
+    let hint = (pa >> 12) as usize & PC_MASK;
+    let cand = core::ptr::read(core::ptr::addr_of!(PC_PA_MAP).cast::<u16>().add(hint)) as usize;
+    if cand != 0 {
+        let idx = cand - 1;
+        let e = pc_get(idx);
+        if e.state == PC_LIVE && e.pa == pa {
+            return Some(idx);
+        }
+    }
+    for idx in 0..PC_SLOTS {
+        let e = pc_get(idx);
+        if e.state == PC_LIVE && e.pa == pa {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[inline]
+unsafe fn pc_remove_locked(idx: usize) -> Option<u64> {
+    let e = pc_get(idx);
+    if e.state != PC_LIVE {
+        return None;
+    }
+    pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
+    if PC_USED > 0 {
+        PC_USED -= 1;
+    }
+    if e.pa != 0 {
+        Some(e.pa)
+    } else {
+        None
+    }
+}
+
+/// Evict the oldest clean, unreferenced entry.  A full table scan is
+/// deliberate: a hash-slot clock sweep is cheaper but does not guarantee that
+/// an early page is reclaimed after many insertions, which makes eviction
+/// tests nondeterministic.  16 Ki comparisons per eviction is acceptable for
+/// an M1 cache and preserves the hard capacity bound.
+unsafe fn pc_evict_locked() -> Option<u64> {
+    let mut best: Option<(u32, usize)> = None;
+    for idx in 0..PC_SLOTS {
+        let e = pc_get(idx);
+        if e.state != PC_LIVE || e.refs != 0 || e.flags & (PC_F_DIRTY | PC_F_REMOVED) != 0 {
+            continue;
+        }
+        match best {
+            Some((tick, _)) if tick <= e.tick => {}
+            _ => best = Some((e.tick, idx)),
+        }
+    }
+    let (_, idx) = best?;
+    let pa = pc_remove_locked(idx);
+    if pa.is_some() {
+        PC_EVICTIONS = PC_EVICTIONS.wrapping_add(1);
+    }
+    pa
+}
+
+/// Insert a freshly filled page with `refs = 0`.  The caller has verified the
+/// mount generation after the (unlocked) read.  Returns `(slot, victim_pa)`.
+unsafe fn pc_insert_locked(
+    mount_id: u8,
+    mount_gen: u32,
+    file_id: u64,
+    page: u64,
+    pa: u64,
+) -> Result<(usize, Option<u64>), ()> {
+    let mut victim = None;
+    if PC_USED >= PC_CAPACITY_PAGES {
+        match pc_evict_locked() {
+            Some(v) => victim = Some(v),
+            None => return Err(()),
+        }
+    }
+    let (found, mut insert) = pc_locate(mount_id, mount_gen, file_id, page);
+    if found.is_some() {
+        if let Some(v) = victim {
+            crate::pmm::free_page(v);
+        }
+        return Err(());
+    }
+    if insert.is_none() {
+        // Tombstones should normally provide a slot; reclaim one live entry
+        // and retry, but never free a referenced or dirty page.
+        if let Some(v) = pc_evict_locked() {
+            victim = Some(v);
+            insert = pc_locate(mount_id, mount_gen, file_id, page).1;
+        }
+    }
+    let Some(idx) = insert else {
+        // Keep any victim we just evicted: it is no longer in the table.
+        if let Some(v) = victim {
+            crate::pmm::free_page(v);
+        }
+        return Err(());
+    };
+    PC_TICK = PC_TICK.wrapping_add(1);
+    let e = PcEntry {
+        file_id,
+        page,
+        pa,
+        mount_gen,
+        refs: 0,
+        tick: PC_TICK,
+        mount_id,
+        state: PC_LIVE,
+        flags: 0,
+        _pad: 0,
+    };
+    pc_put(idx, e);
+    core::ptr::write(
+        core::ptr::addr_of_mut!(PC_PA_MAP).cast::<u16>().add((pa >> 12) as usize & PC_MASK),
+        (idx + 1) as u16,
+    );
+    PC_USED += 1;
+    Ok((idx, victim))
+}
+
+/// Page-cache identity for `idx`; `None` for memfs/initrd, directories and
+/// deleted-but-open nodes.
+unsafe fn pc_key(idx: u16) -> Option<(u8, u32, u64)> {
+    let n = node(idx)?;
+    if n.mount_id == 0 || n.is_dir || n.dev != 0 || n.deleted {
+        return None;
+    }
+    let gen = mount::generation(n.mount_id)?;
+    Some((n.mount_id, gen, n.file_id))
+}
+
+/// True when reads/faults of this node use the bounded page cache.
+pub fn node_cacheable(idx: u16) -> bool {
+    unsafe { pc_key(idx).is_some() }
+}
+
+/// Read one page from the backing filesystem without taking the cache lock.
+/// Bytes beyond EOF are zero.  The mount generation is rechecked after the
+/// read, so an unmount raced by a fill fails instead of inserting stale data.
+unsafe fn pc_read_backing(
+    mount_id: u8,
+    mount_gen: u32,
+    file_id: u64,
+    page: u64,
+    size: u64,
+) -> Option<u64> {
+    let pa = crate::pmm::alloc_zeroed_page()?;
+    let off = page.saturating_mul(PC_PAGE_SIZE);
+    let avail = size.saturating_sub(off).min(PC_PAGE_SIZE) as usize;
+    if avail != 0 {
+        let dst = core::slice::from_raw_parts_mut(
+            crate::vmm::phys_to_virt(pa) as *mut u8,
+            avail,
+        );
+        if mount::read_at(mount_id, file_id, off, dst).is_err() {
+            crate::pmm::free_page(pa);
+            return None;
+        }
+    }
+    if mount::generation(mount_id) != Some(mount_gen) {
+        crate::pmm::free_page(pa);
+        return None;
+    }
+    Some(pa)
+}
+
+/// Fetch a page for a user mapping and pin it (`refs += 1`).  The caller must
+/// later call [`pagecache_put`] exactly once for this reference.
+pub unsafe fn pagecache_get_page(idx: u16, page: u64) -> Option<u64> {
+    let file_size = size(idx);
+    pagecache_get_page_sized(idx, page, file_size)
+}
+
+/// `pagecache_get_page` with a size the caller already read (the buffered read
+/// path avoids one `stat` per 4 KiB page under TCG).
+pub unsafe fn pagecache_get_page_sized(
+    idx: u16,
+    page: u64,
+    file_size: u64,
+) -> Option<u64> {
+    let (mount_id, mount_gen, file_id) = pc_key(idx)?;
+    {
+        let _g = PC_LOCK.lock();
+        if let (Some(slot), _) = pc_locate(mount_id, mount_gen, file_id, page) {
+            let mut e = pc_get(slot);
+            if e.refs == u32::MAX {
+                return None;
+            }
+            e.refs += 1;
+            PC_TICK = PC_TICK.wrapping_add(1);
+            e.tick = PC_TICK;
+            pc_put(slot, e);
+            PC_HITS = PC_HITS.wrapping_add(1);
+            return Some(e.pa);
+        }
+        PC_MISSES = PC_MISSES.wrapping_add(1);
+    }
+    let pa = pc_read_backing(mount_id, mount_gen, file_id, page, file_size)?;
+    let mut victim = None;
+    let mut result = None;
+    {
+        let _g = PC_LOCK.lock();
+        if let (Some(slot), _) = pc_locate(mount_id, mount_gen, file_id, page) {
+            // A nested fill (or another task on the single CPU) won the race.
+            let mut e = pc_get(slot);
+            if e.refs != u32::MAX {
+                e.refs += 1;
+                PC_TICK = PC_TICK.wrapping_add(1);
+                e.tick = PC_TICK;
+                pc_put(slot, e);
+                PC_HITS = PC_HITS.wrapping_add(1);
+                result = Some(e.pa);
+            }
+        } else {
+            match pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
+                Ok((slot, v)) => {
+                    victim = v;
+                    let mut e = pc_get(slot);
+                    e.refs = 1;
+                    pc_put(slot, e);
+                    result = Some(pa);
+                }
+                Err(()) => {}
+            }
+        }
+    }
+    if result != Some(pa) {
+        crate::pmm::free_page(pa);
+    }
+    if let Some(v) = victim {
+        crate::pmm::free_page(v);
+    }
+    result
+}
+
+/// Pin an already-resident page for a kernel copy.  Misses do not fill.
+pub unsafe fn pagecache_pin(idx: u16, page: u64) -> Option<u64> {
+    let (mount_id, mount_gen, file_id) = pc_key(idx)?;
+    let _g = PC_LOCK.lock();
+    let (slot, _) = pc_locate(mount_id, mount_gen, file_id, page);
+    let slot = slot?;
+    let mut e = pc_get(slot);
+    if e.refs == u32::MAX {
+        return None;
+    }
+    e.refs += 1;
+    PC_TICK = PC_TICK.wrapping_add(1);
+    e.tick = PC_TICK;
+    pc_put(slot, e);
+    PC_HITS = PC_HITS.wrapping_add(1);
+    Some(e.pa)
+}
+
+/// Fill up to `PC_READAHEAD` following pages.  Readahead pages are inserted
+/// unreferenced, so normal clock eviction can discard them immediately under
+/// pressure.  Only whole pages that are already aligned are prefetched.
+pub unsafe fn pagecache_prefetch(idx: u16, first_page: u64, pages: u64, file_size: u64) {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
+    for n in 0..pages.min(PC_READAHEAD) {
+        let page = first_page.saturating_add(n);
+        if page.saturating_mul(PC_PAGE_SIZE) >= file_size {
+            break;
+        }
+        {
+            let _g = PC_LOCK.lock();
+            if pc_locate(mount_id, mount_gen, file_id, page).0.is_some() {
+                continue;
+            }
+        }
+        let Some(pa) = pc_read_backing(mount_id, mount_gen, file_id, page, file_size) else {
+            break;
+        };
+        let mut victim = None;
+        let mut inserted = false;
+        {
+            let _g = PC_LOCK.lock();
+            if pc_locate(mount_id, mount_gen, file_id, page).0.is_none() {
+                if let Ok((_, v)) = pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
+                    victim = v;
+                    inserted = true;
+                    PC_READAHEAD_PAGES = PC_READAHEAD_PAGES.wrapping_add(1);
+                }
+            }
+        }
+        if !inserted {
+            crate::pmm::free_page(pa);
+        }
+        if let Some(v) = victim {
+            crate::pmm::free_page(v);
+        }
+    }
+}
+
+/// Drop one transient or mapping reference.  A removed entry is returned to
+/// the PMM when its last reference disappears.
+pub unsafe fn pagecache_put(pa: u64) {
+    let mut free = None;
+    {
+        let _g = PC_LOCK.lock();
+        if let Some(idx) = pc_find_pa(pa) {
+            let mut e = pc_get(idx);
+            if e.refs > 0 {
+                e.refs -= 1;
+            }
+            if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
+                if PC_USED > 0 {
+                    PC_USED -= 1;
+                }
+                free = Some(pa);
+            } else {
+                pc_put(idx, e);
+            }
+        }
+    }
+    if let Some(p) = free {
+        crate::pmm::free_page(p);
+    }
+}
+
+/// Register one more mapping of an existing cache page (fork).
+pub unsafe fn pagecache_hold(pa: u64) -> bool {
+    let _g = PC_LOCK.lock();
+    let Some(idx) = pc_find_pa(pa) else { return false };
+    let mut e = pc_get(idx);
+    if e.refs == u32::MAX {
+        return false;
+    }
+    e.refs += 1;
+    pc_put(idx, e);
+    true
+}
+
+/// Mark a page dirty because a MAP_SHARED writable mapping can modify it.
+pub unsafe fn pagecache_mark_dirty(pa: u64) {
+    let _g = PC_LOCK.lock();
+    if let Some(idx) = pc_find_pa(pa) {
+        let mut e = pc_get(idx);
+        if e.state == PC_LIVE && e.flags & PC_F_REMOVED == 0 {
+            e.flags |= PC_F_DIRTY;
+            pc_put(idx, e);
+        }
+    }
+}
+
+/// Write one dirty page through the mount's native partial-write path, or a
+/// bounded read-modify-replace fallback for FerrumFS1/FAT32.  This never
+/// extends a file: msync/munmap durability covers only bytes already in it.
+unsafe fn pc_writeback_page(
+    mount_id: u8,
+    mount_gen: u32,
+    file_id: u64,
+    page: u64,
+    pa: u64,
+) -> Result<(), ()> {
+    if mount::generation(mount_id) != Some(mount_gen) {
+        return Err(());
+    }
+    let file_size = mount::stat(mount_id, file_id).map_err(|_| ())?.size;
+    let off = page.saturating_mul(PC_PAGE_SIZE);
+    if off >= file_size {
+        return Ok(());
+    }
+    let n = (file_size - off).min(PC_PAGE_SIZE) as usize;
+    let src = core::slice::from_raw_parts(crate::vmm::phys_to_virt(pa) as *const u8, n);
+    if mount::supports_write_at(mount_id) {
+        return mount::write_file_at(mount_id, file_id, off, src).map_err(|_| ());
+    }
+    if file_size > PC_MAX_FALLBACK_WRITEBACK {
+        return Err(());
+    }
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if buf.try_reserve_exact(file_size as usize).is_err() {
+        return Err(());
+    }
+    buf.resize(file_size as usize, 0);
+    let mut got = 0usize;
+    while got < buf.len() {
+        match mount::read_at(mount_id, file_id, got as u64, &mut buf[got..]) {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(_) => return Err(()),
+        }
+    }
+    if got != buf.len() {
+        return Err(());
+    }
+    buf[off as usize..off as usize + n].copy_from_slice(src);
+    mount::write_file(mount_id, file_id, &buf).map_err(|_| ())
+}
+
+/// Flush one cache page if dirty.  The page is pinned across the I/O so it
+/// cannot be evicted while the filesystem writes from it.
+pub unsafe fn pagecache_sync_pa(pa: u64) -> Result<(), ()> {
+    let info = {
+        let _g = PC_LOCK.lock();
+        let Some(idx) = pc_find_pa(pa) else { return Ok(()) };
+        let e = pc_get(idx);
+        if e.state != PC_LIVE || e.flags & PC_F_DIRTY == 0 || e.flags & PC_F_REMOVED != 0 {
+            return Ok(());
+        }
+        if e.refs == u32::MAX {
+            return Err(());
+        }
+        let mut pinned = e;
+        pinned.refs += 1;
+        pc_put(idx, pinned);
+        (e.mount_id, e.mount_gen, e.file_id, e.page)
+    };
+    let res = pc_writeback_page(info.0, info.1, info.2, info.3, pa);
+    let mut free = false;
+    {
+        let _g = PC_LOCK.lock();
+        if let Some(idx) = pc_find_pa(pa) {
+            let mut e = pc_get(idx);
+            match &res {
+                Ok(()) => {
+                    e.flags &= !PC_F_DIRTY;
+                    PC_WRITEBACKS = PC_WRITEBACKS.wrapping_add(1);
+                }
+                Err(()) => {
+                    PC_WRITE_ERRORS = PC_WRITE_ERRORS.wrapping_add(1);
+                }
+            }
+            if e.refs > 0 {
+                e.refs -= 1;
+            }
+            if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
+                if PC_USED > 0 {
+                    PC_USED -= 1;
+                }
+                free = true;
+            } else {
+                pc_put(idx, e);
+            }
+        }
+    }
+    if free {
+        crate::pmm::free_page(pa);
+    }
+    res
+}
+
+/// `msync(addr, len)` support: write back every dirty cache page in a user
+/// range.  Pages owned by memfd/DRM objects have no CACHE bit and are left to
+/// their own sync path.
+pub unsafe fn pagecache_sync_range(pml4: u64, addr: u64, len: usize) -> Result<(), i32> {
+    const EIO: i32 = -5;
+    const EINVAL: i32 = -22;
+    if len == 0 {
+        return Ok(());
+    }
+    if len > 4 * 1024 * 1024 * 1024 {
+        return Err(EINVAL);
+    }
+    let start = addr & !0xfff;
+    let Some(end) = addr.checked_add(len as u64) else { return Err(EINVAL) };
+    let end = (end + 0xfff) & !0xfff;
+    if end <= start {
+        return Err(EINVAL);
+    }
+    let mut bad = false;
+    let mut va = start;
+    while va < end {
+        if let Some(pte) = crate::vmm::walk(pml4, va) {
+            if pte & crate::vmm::CACHE != 0 {
+                let pa = pte & PC_ADDR_MASK;
+                if pagecache_sync_pa(pa).is_err() {
+                    bad = true;
+                }
+            }
+        }
+        va += PC_PAGE_SIZE;
+    }
+    if bad { Err(EIO) } else { Ok(()) }
+}
+
+/// Invalidate all pages for a node (write/unlink/rename content hazard).
+/// Pages with live mappings are marked removed and freed by the last put.
+pub unsafe fn pagecache_invalidate_node(idx: u16) {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
+    let mut free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    {
+        let _g = PC_LOCK.lock();
+        for i in 0..PC_SLOTS {
+            let mut e = pc_get(i);
+            if e.state != PC_LIVE
+                || e.flags & PC_F_REMOVED != 0
+                || e.mount_id != mount_id
+                || e.mount_gen != mount_gen
+                || e.file_id != file_id
+            {
+                continue;
+            }
+            e.flags |= PC_F_REMOVED;
+            e.flags &= !PC_F_DIRTY;
+            PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
+            pc_put(i, e);
+            if e.refs == 0 {
+                if let Some(pa) = pc_remove_locked(i) {
+                    free.push(pa);
+                }
+            }
+        }
+    }
+    for pa in free {
+        crate::pmm::free_page(pa);
+    }
+}
+
+/// Invalidate pages at or beyond `new_size`, and zero the tail of the page
+/// that contains the new EOF.  Called after the filesystem truncate succeeds.
+pub unsafe fn pagecache_truncate_node(idx: u16, new_size: u64) {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
+    let keep_page = new_size / PC_PAGE_SIZE;
+    let tail = (new_size % PC_PAGE_SIZE) as usize;
+    let mut free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    {
+        let _g = PC_LOCK.lock();
+        for i in 0..PC_SLOTS {
+            let mut e = pc_get(i);
+            if e.state != PC_LIVE
+                || e.mount_id != mount_id
+                || e.mount_gen != mount_gen
+                || e.file_id != file_id
+            {
+                continue;
+            }
+            if e.flags & PC_F_REMOVED != 0 {
+                continue;
+            }
+            if e.page > keep_page || (e.page == keep_page && tail == 0) {
+                e.flags |= PC_F_REMOVED;
+                e.flags &= !PC_F_DIRTY;
+                PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
+                pc_put(i, e);
+                if e.refs == 0 {
+                    if let Some(pa) = pc_remove_locked(i) {
+                        free.push(pa);
+                    }
+                }
+            } else if e.page == keep_page && tail != 0 {
+                core::ptr::write_bytes(
+                    (crate::vmm::phys_to_virt(e.pa) as *mut u8).add(tail),
+                    0,
+                    PC_PAGE_SIZE as usize - tail,
+                );
+            }
+        }
+    }
+    for pa in free {
+        crate::pmm::free_page(pa);
+    }
+}
+
+/// Drop every page belonging to a mount slot/generation.  Called by
+/// `mount::remove` before the slot is reused; dirty pages are discarded
+/// because unmount is only possible with no live mappings and callers must
+/// have used msync for durability.
+pub unsafe fn pagecache_drop_mount(mount_id: u8, mount_gen: u32) {
+    let mut free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    {
+        let _g = PC_LOCK.lock();
+        for i in 0..PC_SLOTS {
+            let mut e = pc_get(i);
+            if e.state != PC_LIVE || e.mount_id != mount_id || e.mount_gen != mount_gen {
+                continue;
+            }
+            e.flags |= PC_F_REMOVED;
+            e.flags &= !PC_F_DIRTY;
+            PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
+            pc_put(i, e);
+            if e.refs == 0 {
+                if let Some(pa) = pc_remove_locked(i) {
+                    free.push(pa);
+                }
+            }
+        }
+    }
+    for pa in free {
+        crate::pmm::free_page(pa);
+    }
+}
+
+pub fn pagecache_stats() -> PageCacheStats {
+    let mut s = PageCacheStats {
+        capacity_pages: PC_CAPACITY_PAGES as u64,
+        resident_pages: 0,
+        dirty_pages: 0,
+        mapped_refs: 0,
+        removed_pages: 0,
+        hits: 0,
+        misses: 0,
+        readahead: 0,
+        evictions: 0,
+        invalidations: 0,
+        writebacks: 0,
+        write_errors: 0,
+    };
+    let _g = PC_LOCK.lock();
+    unsafe {
+        for i in 0..PC_SLOTS {
+            let e = pc_get(i);
+            if e.state != PC_LIVE {
+                continue;
+            }
+            s.resident_pages += 1;
+            s.mapped_refs += e.refs as u64;
+            if e.flags & PC_F_DIRTY != 0 {
+                s.dirty_pages += 1;
+            }
+            if e.flags & PC_F_REMOVED != 0 {
+                s.removed_pages += 1;
+            }
+        }
+        s.hits = PC_HITS;
+        s.misses = PC_MISSES;
+        s.readahead = PC_READAHEAD_PAGES;
+        s.evictions = PC_EVICTIONS;
+        s.invalidations = PC_INVALIDATIONS;
+        s.writebacks = PC_WRITEBACKS;
+        s.write_errors = PC_WRITE_ERRORS;
+    }
+    s
+}
+
+/// Cached read path.  Full pages are copied from the cache; a miss fills the
+/// page and prefetches at most three following pages when the read starts at a
+/// page boundary.  If the bounded cache cannot admit a page (all entries are
+/// mapped or dirty) the mount is read directly into the caller's buffer.
+unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    let Some((mount_id, _, file_id)) = pc_key(idx) else {
+        // Unlinked-but-open (or otherwise non-cacheable) mounted node: read
+        // the filesystem directly instead of failing the descriptor.
+        let n = node(idx).ok_or(Error::NotFound)?;
+        return mount::read_at(n.mount_id, n.file_id, offset, out);
+    };
+    let file_size = size(idx);
+    if offset >= file_size || out.is_empty() {
+        return Ok(0);
+    }
+    let want = out.len().min((file_size - offset) as usize);
+    let mut done = 0usize;
+    let mut did_readahead = false;
+    while done < want {
+        let cur = offset + done as u64;
+        let page = cur / PC_PAGE_SIZE;
+        let page_off = (cur % PC_PAGE_SIZE) as usize;
+        let chunk = (PC_PAGE_SIZE as usize - page_off).min(want - done);
+        if !did_readahead && done == 0 && cur % PC_PAGE_SIZE == 0 && want >= PC_PAGE_SIZE as usize {
+            pagecache_prefetch(idx, page + 1, PC_READAHEAD, file_size);
+            did_readahead = true;
+        }
+        let pa = match pagecache_pin(idx, page) {
+            Some(pa) => Some(pa),
+            None => pagecache_get_page_sized(idx, page, file_size),
+        };
+        if let Some(pa) = pa {
+            let src = core::slice::from_raw_parts(
+                crate::vmm::phys_to_virt(pa) as *const u8,
+                PC_PAGE_SIZE as usize,
+            );
+            out[done..done + chunk].copy_from_slice(&src[page_off..page_off + chunk]);
+            pagecache_put(pa);
+            done += chunk;
+            continue;
+        }
+        match mount::read_at(mount_id, file_id, cur, &mut out[done..done + chunk]) {
+            Ok(0) => break,
+            Ok(n) => {
+                done += n;
+                if n < chunk {
+                    break;
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(done)
+}
+
 pub unsafe fn read_at(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, &'static str> {
     read_at_result(idx, offset, out).map_err(|_| "read failed")
 }
@@ -2554,7 +3422,10 @@ pub unsafe fn read_at_result(idx: u16, offset: u64, out: &mut [u8]) -> Result<us
         return Err(Error::NoDevice);
     }
     if n.mount_id != 0 {
-        return mount::read_at(n.mount_id, n.file_id, offset, out);
+        // Mounted filesystems use the bounded page cache, with readahead for
+        // page-aligned sequential reads.  memfs/initrd stay on their direct
+        // pointer copy below.
+        return read_at_cached(idx, offset, out);
     }
     let off = offset as usize;
     if offset >= n.size {
