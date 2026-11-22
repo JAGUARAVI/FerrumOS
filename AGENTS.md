@@ -57,7 +57,8 @@ The user's explicit steering for this repository:
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
   `make test-fs`, `make test-net`, `make test-linux`, `make test-threads`,
   `make test-browser`, `make test-usb`, `make test-usb-storage`,
-  `make test-usb-hub`, `make test-nativejs`, `make test-dom`.
+  `make test-usb-hub`, `make test-net-sockets`, `make test-nativejs`,
+  `make test-dom`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa or DOM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine

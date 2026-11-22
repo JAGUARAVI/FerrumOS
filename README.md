@@ -135,7 +135,7 @@ sync
 | Preemptive scheduler, 32 priorities, O(1) selection | working |
 | Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
 | Native syscalls (`int 0x80`), numbers 0–44 | working (sockets 33–38, mounts 39–41, rename 42, clipboard 43–44) |
-| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals/epoll, high mmap, ld.so; real Firefox `--version` runs |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals/epoll, AF_INET TCP/UDP sockets + getaddrinfo, high mmap, ld.so; Firefox `--version` runs |
 | Native ELF64 static loader (`ET_EXEC` only) | working |
 | VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
 | Anonymous pipes, fd plumbing to children | working |
