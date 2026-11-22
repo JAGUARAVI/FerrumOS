@@ -162,9 +162,9 @@ re-checks 8/8. `fsck --recover` is the read-only crash analogue. There is no
 fallback to an arbitrary old generation: the writer reuses blocks freed by
 generation N only after N's commit is durable, so N-1 remains intact if the
 newest slot is lost. `oldest_live_gen` is reserved for generation pinning: the
-current writer sets it to the commit generation because no snapshots are
-retained. A future snapshot implementation must not reuse blocks younger than
-it.
+current writer sets it to the commit generation, while the kernel snapshot M2
+path pins blocks by walking the captured roots rather than by a per-block born
+generation. A future reclamation pass must not reuse blocks younger than it.
 
 `mkfs.ffs2` writes generation 4, sequences 0,1,2,3, identical content except
 `sequence`/CRC, and byte-identical backup copies. The first writer commit uses
@@ -194,7 +194,7 @@ actual item key length. Maximum key length is 277 bytes (a directory key with a
 | 5 | free | `group u32, length u32, start u64` | 20 | flags u32 |
 | 6 | checksum | `physical u64, count u16, bitmap u16` | 16 | packed CRCs |
 | 7 | refcount | `physical u64, length u32` | 16 | refcount u32 |
-| 8 | snapshot | `snapshot_id u64` | 12 | format-reserved |
+| 8 | snapshot | `snapshot_id u64` | 12 | 320-byte snapshot record |
 | 9 | orphan | `ino u64` | 12 | format-reserved |
 | 10 | quota | `type u8, id u64` | 13 | format-reserved |
 | 11 | root | `tree_id u8` | 5 | root block + generation |
@@ -432,9 +432,11 @@ Key: `(physical u64, length u32)`; value: `refcount u32` (nonzero).
   COW/truncate/unlink -> decrement, and only a zero count returns the block to
   the free tree and removes its checksum. Metadata tree blocks are not shared
   in this increment.
-* Snapshots are format-reserved. `oldest_live_gen` is the hook a future
-  generation-pinned allocator uses; the current writer sets it to the commit
-  generation because no snapshot retains older roots.
+* Snapshots are live records in tree 8.  The kernel M2 slice creates them,
+  pins every block reachable from a captured tree (rather than a per-block born
+  generation), and mounts a record read-only.  Rollback, writable snapshots and
+  host snapshot creation/write-back are not implemented; see
+  `ffs2/SNAPSHOTS.md` and `docs/FFS2_KERNEL.md`.
 
 ## 11. Packed checksum tree
 
@@ -529,9 +531,13 @@ The reader is lenient about superblock slots: it selects the highest valid
 
 ## 15. Deliberately not implemented
 
-* Kernel mount, VFS glue, block-layer integration.
-* Snapshots: records, generation-pinned GC, rollback and snapshot mount are
-  format-reserved and refused. Reflink of data extents is implemented.
+* Kernel mount, VFS glue and block-layer integration are no longer absent; see
+  `docs/FFS2_KERNEL.md`.  This section keeps only the host-tool limits.
+* Snapshots: kernel M2 implements records, conservative block pinning,
+  create/list/delete and a read-only snapshot mount.  Rollback, writable
+  snapshots, resumable deleting, per-block generation reclamation and host
+  snapshot write-back are not implemented. Reflink of data extents is
+  implemented in the host writer but not exposed through the kernel.
 * B-tree node merging/rebalancing: empty nodes are removed, underfull nodes are
   not merged.
 * Compression, encryption, casefold, ACLs/quotas, xattrs (format-reserved).

@@ -38,6 +38,10 @@ use ffs2_core::key::{
     TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
 };
 use ffs2_core::refcount::Refcount;
+use ffs2_core::snapshot::{
+    list_records, SnapshotRecord, SnapshotView, SNAPSHOT_LABEL_MAX, SNAPSHOT_STATE_LIVE,
+    SNAPSHOT_TREE_SLOTS,
+};
 use ffs2_core::superblock::{
     Superblock, BACKUP_RESERVE_BLOCKS, FLAG_ERROR, FLAG_READ_ONLY, LOW_RESERVED_BLOCKS,
 };
@@ -284,6 +288,80 @@ impl Fs2 {
         Ok(fs)
     }
 
+    /// Open a read-only view of one named snapshot.  The captured tree roots
+    /// are validated with the same owner/generation checks as the host
+    /// `SnapshotView`; every mutation entry point then returns EROFS because no
+    /// writer is installed.
+    pub fn mount_snapshot(vol: VolumeDevice, label: &[u8]) -> Result<Fs2, Error> {
+        if label.is_empty() || label.len() > SNAPSHOT_LABEL_MAX {
+            return Err(Error::Invalid);
+        }
+        if vol.sector_count() % 8 != 0 {
+            return Err(Error::Invalid);
+        }
+        let mut dev = Ffs2Dev::new(vol);
+        let (sb, scan, snapshot_root) = {
+            let mut volume = Volume::open(&mut dev).map_err(map_error)?;
+            (volume.sb, volume.scan, volume.roots.snapshot)
+        };
+        let snapshot_root = snapshot_root.ok_or(Error::NotFound)?;
+        let mut found: Option<SnapshotRecord> = None;
+        let mut count = 0usize;
+        list_records(&mut dev, &sb, &snapshot_root, &mut |rec| {
+            if rec.label_len as usize == label.len() && &rec.label[..label.len()] == label {
+                if found.is_some() {
+                    return Err(FfsError::DuplicateKey);
+                }
+                found = Some(*rec);
+            }
+            count += 1;
+            Ok(())
+        })
+        .map_err(map_error)?;
+        let record = found.ok_or(Error::NotFound)?;
+        if record.state != SNAPSHOT_STATE_LIVE {
+            return Err(Error::ReadOnly);
+        }
+        let mut view = SnapshotView::open(&mut dev, &sb, record).map_err(map_error)?;
+        let roots = TreeRoots {
+            inode: view.tree_root(1).ok_or(Error::Corrupt)?,
+            extent: view.tree_root(2).ok_or(Error::Corrupt)?,
+            directory: view.tree_root(3).ok_or(Error::Corrupt)?,
+            free: view.tree_root(5).ok_or(Error::Corrupt)?,
+            checksum: view.tree_root(6).ok_or(Error::Corrupt)?,
+            refcount: view.tree_root(7).ok_or(Error::Corrupt)?,
+            snapshot: view.tree_root(8),
+        };
+        let root = view
+            .tree_root((SNAPSHOT_TREE_SLOTS - 1) as u8)
+            .ok_or(Error::Corrupt)?;
+        drop(view);
+        let mut fs = Fs2 {
+            dev,
+            sb,
+            scan,
+            roots,
+            root,
+            free_blocks: 0,
+            cache: None,
+            writer: None,
+            write_failed: false,
+        };
+        let root_inode = fs.get_inode(ROOT_INO)?;
+        if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
+            return Err(Error::Corrupt);
+        }
+        fs.free_blocks = fs.validate_trees()?;
+        crate::kprintln!(
+            "ffs2: snapshot '{}' opened read-only (id={} gen={} records={})",
+            core::str::from_utf8(label).unwrap_or("?"),
+            record.id,
+            record.generation,
+            count
+        );
+        Ok(fs)
+    }
+
     /// True when this mount can mutate the volume.
     pub fn is_writable(&self) -> bool {
         self.writer.is_some() && !self.write_failed
@@ -334,6 +412,7 @@ impl Fs2 {
                     Ok(value)
                 }
                 Err(e) => {
+                    crate::kprintln!("ffs2: commit failed: {:?}", e);
                     let mapped = map_werror(e);
                     if e == WError::Io || e == WError::Corrupt {
                         // A failure after the first superblock byte could be
@@ -347,6 +426,7 @@ impl Fs2 {
                 }
             },
             Err(e) => {
+                crate::kprintln!("ffs2: write operation failed: {:?}", e);
                 if w.dirty_count() == 0 && w.pending_free() == 0 {
                     self.writer = Some(w);
                 } else {
@@ -409,6 +489,52 @@ impl Fs2 {
         dst_name: &[u8],
     ) -> Result<(), Error> {
         self.with_writer(|w, _dev| w.rename(src_parent, src_name, dst_parent, dst_name))
+    }
+
+    /// Create a snapshot record.  The next commit publishes it; unchanged data
+    /// and metadata blocks are pinned rather than copied.
+    pub fn snapshot_create(&mut self, label: &[u8]) -> Result<SnapshotRecord, Error> {
+        self.with_writer(|w, dev| w.snapshot_create(dev, label))
+    }
+
+    /// Delete a snapshot by label and sweep blocks only it retained.
+    pub fn snapshot_delete(&mut self, label: &[u8]) -> Result<u64, Error> {
+        self.with_writer(|w, dev| w.snapshot_delete(dev, label))
+    }
+
+    /// List snapshots.  A writable mount uses the live writer state; a
+    /// read-only mount decodes the on-disk tree directly.
+    pub fn snapshot_list<F>(&mut self, f: &mut F) -> Result<usize, Error>
+    where
+        F: FnMut(&SnapshotRecord) -> Result<(), Error>,
+    {
+        if let Some(w) = &self.writer {
+            for rec in w.snapshots.values() {
+                f(rec)?;
+            }
+            return Ok(w.snapshots.len());
+        }
+        let root = match self.roots.snapshot {
+            Some(root) => root,
+            None => return Ok(0),
+        };
+        let mut count = 0usize;
+        let mut user_err: Option<Error> = None;
+        list_records(&mut self.dev, &self.sb, &root, &mut |rec| {
+            if user_err.is_some() {
+                return Ok(());
+            }
+            if let Err(e) = f(rec) {
+                user_err = Some(e);
+            }
+            count += 1;
+            Ok(())
+        })
+        .map_err(map_error)?;
+        if let Some(e) = user_err {
+            return Err(e);
+        }
+        Ok(count)
     }
 
     /// Push any pending dirty state.  Operations already commit one

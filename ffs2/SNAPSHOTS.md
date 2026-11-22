@@ -1,10 +1,29 @@
-# FerrumFS2 snapshots, reflink and generation-pinned GC (host model)
+# FerrumFS2 snapshots, reflink and generation-pinned GC
 
-**Status: host-only record/catalog/view/model. There is no snapshot creation,
-deletion, rollback or reflink write path in this increment.** `FORMAT.md`
-still lists tree 8 as format-reserved; this document defines the proposed
-value layout and the tested read-only/accounting behavior. A snapshot record is
-only persisted when the COW/transaction workstream writes it in a commit.
+**Status: kernel M2 persistent snapshot slice implemented.**  The kernel can
+create, list and delete snapshot records in tree 8 and mount one named record
+read-only (`mount ffs2 ata1s@name /mnt/snap ro`).  Blocks reachable from any
+live snapshot record (including records embedded in an older captured
+snapshot tree) stay allocated at refcount 1, so live COW never reuses old file
+or directory data.  Deletion removes the record and mark-and-sweeps blocks no
+remaining snapshot graph needs in one crash-consistent transaction.
+
+The host `ffs2/core` still provides the record/catalog/view/refcount models and
+the `ffs2-read --snapshot NAME cat` view; `fsck.ffs2 --check` validates snapshot
+records, captured roots, pinned tree/data blocks, checksums and refcounts.  The
+host **writer** refuses a snapshot volume explicitly rather than dropping tree
+8, so host write-back is only available after the last snapshot is deleted.
+
+Not implemented: rollback, writable snapshots/clones, reflink through the
+kernel, parent chains (`parent` is always 0), the resumable `DELETING` state,
+per-block born-generation reclamation, snapshot creation in host tools, and
+host write-back of a snapshot volume.  Pinning is conservative: every block
+reachable from a captured tree is retained, not only blocks born at or before
+the snapshot generation.
+
+`FORMAT.md` defines the 320-byte tree-8 record.  A snapshot record is persisted
+only by the kernel COW commit (or by host tests that call the codec); the
+section below is the format/model contract shared by both.
 
 ## 1. Snapshot record
 
@@ -156,18 +175,52 @@ still pins blocks until the sweep completes.
 Rollback is not implemented. A future rollback would swap the live root set
 with a snapshot root set and mark the old tree for this same resumable delete.
 
+## 7.1 Kernel M2 implementation
+
+`kernel/src/ffs2_rw/snapshot.rs` implements the persistent subset:
+
+* `snapshot_create(dev, label)` captures the live root descriptors, assigns
+  `max(id)+1`, uses the next commit generation and inserts the encoded record
+  into the path-copied snapshot tree.  It then walks the captured graph with
+  `snapshot::collect_pins` and unions the resulting node/data blocks into
+  `Writer::pinned`.
+* `snapshot_delete(dev, label)` removes the record, recomputes pins from the
+  remaining records (transitively, so an older captured snapshot tree still
+  pins a deleted record's blocks), and sweeps every allocated block outside
+  `live roots + remaining pins` into `pending_free`.  Record removal and
+  reclamation publish in the same superblock generation.
+* `Writer::free_meta` / `free_data_block` leave pinned blocks allocated at
+  refcount 1.  Writable-mount validation accepts
+  `refcount == live tree blocks + live extents + pinned blocks` and
+  `checksum == live written data + pinned written data`.
+* When the last record is deleted, commit removes tree 8 from the root tree and
+  frees its nodes; no empty snapshot tree is left behind.
+* Snapshot read-only mounts are separate VFS mount entries with a label and no
+  writer.  Mutations return EROFS; deletion while mounted returns EBUSY.
+* Crash tests cover create/delete/live-write at commit stages 3 and 5 and a torn
+  stage-4 primary/backup pair recovered with `fsck --recover`.
+
+The pin walk is O(reachable metadata + extents), not O(1); creation is O(1)
+only in the record-capture model.  That is the deliberate M2 trade-off.
+
 ## 8. Limitations and non-claims
 
-* No kernel mount, VFS mount namespace, `snapshot=` option, or syscall.
-* No snapshot creation/deletion/rollback persistence; only record codecs and
-  in-memory catalog/view tests.
-* No actual GC scan, free-space mutation, or refcount-tree mutation.
-* `SnapshotView` is a read-only host view; it does not provide a kernel page
-  cache or write protection.
-* Node ownership is checked only at snapshot roots; child nodes are not
-  recursively ownership-checked here (fsck must do that).
-* Reflink is a model, not an implemented ioctl/syscall.
-* There is no crash-consistency claim until the COW/crash workstream lands.
+* No rollback, writable snapshot mount, `snapshot=` syscall, clone or reflink
+  ioctl.  The kernel `@name` mount syntax is a shell/VFS mount option.
+* Snapshot creation/deletion is implemented in the kernel only; host `mkfs`/
+  `ffs2-write` cannot create records and the host writer refuses snapshot
+  volumes.  Host tools can list and read them.
+* Deletion is one mark-and-sweep transaction, not the resumable `DELETING`
+  cursor state.  A crash before publication keeps the old record and pins; a
+  crash after publication has both the removal and the freed blocks.
+* `SnapshotView` is a read-only view; the kernel snapshot mount uses captured
+  roots directly and has no page cache.
+* The pin walk checks node range, owner, generation and CRC, and walks captured
+  extent trees; it does not re-run every fsck key-order/type invariant over
+  each captured tree.
+* Reflink is a host model, not a kernel ioctl.
+* Crash consistency is covered by the M2 stage 3/4/5 matrix for create, delete
+  and a live write; it is not a proof for arbitrary hardware failure.
 
 ## 9. Interfaces for the write/COW agent
 

@@ -1,15 +1,19 @@
-# FerrumFS2 kernel mount and COW write path (A32 + M1)
+# FerrumFS2 kernel mount and COW write path (A32 + M1 + snapshots M2)
 
-Status: **read-only mount and kernel read-write M1 implemented and tested**.
-The kernel can mount a host-created FFS2 image read-only or read-write, replace
-and offset-write file data, truncate, create files, mkdir, rename files and
-directories, unlink and rmdir empty directories through the VFS.  Every mutation is one COW transaction with
-data/metadata/superblock barriers; power-cut tests produce only the old or the
-new committed generation.
+Status: **read-only mount, kernel read-write M1 and persistent snapshots M2
+implemented and tested**.  The kernel can mount a host-created FFS2 image
+read-only or read-write, replace and offset-write file data, truncate, create
+files, mkdir, rename files and directories, unlink and rmdir empty directories
+through the VFS.  It can also create, list and delete persistent snapshots,
+mount a snapshot read-only, and keep every block a snapshot references
+allocated while the live COW path continues.  Every mutation and snapshot
+operation is one COW transaction with data/metadata/superblock barriers;
+power-cut tests produce only the old or the new committed generation.
 
-Still absent: snapshots, permissions/ACLs/xattrs/quotas, hard links, symlinks,
-fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets or sizes
-above the VFS `u32` limit.  A write mount refuses a volume it cannot
+Still absent: rollback/writable snapshots, host snapshot creation and host
+write-back of snapshot volumes, permissions/ACLs/xattrs/quotas, hard links,
+symlinks, fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets
+or sizes above the VFS `u32` limit.  A write mount refuses a volume it cannot
 validate; it never downgrades silently to read-only.
 
 ## What is in the kernel
@@ -20,9 +24,10 @@ validate; it never downgrades silently to read-only.
 | Kernel wrapper | `kernel/ffs2_core/` | Thin crate that `#[path]`-includes the core modules; host-only `host`/`mem` modules are excluded |
 | Read/VFS glue | `kernel/src/ffs2.rs` | 4 KiB block adapter, mount validation, stat/lookup/readdir/extent+inline reads, mutation entry points |
 | COW write engine | `kernel/src/ffs2_rw/` | Free-space map, path-copy B-trees, writable state load, operations, commit, strict ring |
-| Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry`/`rename` |
-| Shell | `kernel/src/shell.rs` | `mount ... -t ffs2`, `ffs2write`, `ffs2trunc`, `ffs2stat`, `ffs2crash` test hook |
-| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix |
+| Snapshot transactions | `kernel/src/ffs2_rw/snapshot.rs`, `ffs2/core/src/snapshot.rs` | O(1) record capture, mark-and-sweep delete, transitive pin walk |
+| Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, snapshot label, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry`/`rename` |
+| Shell | `kernel/src/shell.rs` | `mount ... -t ffs2`, `mount ffs2 ata1s@snap /mnt ro`, `ffs2write`, `ffs2trunc`, `ffs2stat`, `ffs2snap create\|list\|delete`, `ffs2crash` test hook |
+| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_snapshot_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix; M2 lifecycle, remount, host-reader and crash/torn-ring matrix |
 
 The wrapper is a path dependency in `kernel/Cargo.toml`:
 
@@ -65,7 +70,8 @@ then walks all six required trees once before publishing a mount entry
    Selection is the highest valid `sequence`; equal sequences must agree on
    UUID, geometry, generation and root.
 2. **Root tree and required tree roots** — owner, generation, level, block
-   range, required tree presence; unknown tree ids are refused.
+   range, required tree presence; tree 8 (snapshots) is accepted as an optional
+   live tree, every other unknown tree id is refused.
 3. **Inode tree** — seeded CRC, `Inode::validate_local` (type, nlink,
    inline-size/tail rules).
 4. **Extent tree** — 24-byte values, physical range below
@@ -107,7 +113,9 @@ performs the same deep checks the host `fsck` uses:
   not exceed the inode size, and `inode.blocks` equals the extent total;
 * every directory target exists and its stored type matches the inode;
 * the **refcount tree is authoritative**: tree blocks + extent references are
-  rebuilt as `block -> count` and must equal the refcount tree exactly;
+  rebuilt as `block -> count` and must equal the refcount tree exactly.  Blocks
+  reached only through a snapshot graph are added with count 1, so pinned
+  blocks remain accounted without pretending a snapshot is a live reference;
 * the checksum tree covers exactly the written data blocks (unwritten extents
   excepted);
 * `LOW_RESERVED_BLOCKS + BACKUP_RESERVE_BLOCKS + allocated + free` equals the
@@ -192,6 +200,58 @@ The VFS calls one transaction per mutation.  A failed operation before commit
 is discarded by reloading the published state; an I/O failure during commit
 marks the mount write-failed and refuses further writes until remount.
 
+## Persistent snapshots (M2)
+
+Snapshot records live in tree 8 (`ffs2/SNAPSHOTS.md`, 320-byte seeded-CRC
+record keyed by `snapshot_id u64`).  The kernel implements the smallest
+persistent slice:
+
+* `ffs2snap create <mount> <name>` captures the live root descriptors, the free/
+  checksum/refcount/inode/extent/directory roots, the current snapshot-tree root
+  and the root tree in one record.  IDs are deterministic (`max id + 1`),
+  labels must be unique UTF-8 (<= 64 bytes, no `/` or `@`), and creation is O(1)
+  apart from the pin walk.
+* `ffs2snap list <mount>` prints `id generation state root_ino label`.
+* `ffs2snap delete <mount> <name>` removes the record and mark-and-sweeps blocks
+  that only the deleted snapshot graph retained, in the same transaction.  A
+  snapshot that is still mounted is refused with `EBUSY`.
+* `mount ffs2 ata1s@name /mnt/snap ro` opens the captured trees read-only.
+  Mutation through that mount returns `EROFS`; a snapshot mount may be detached
+  even when it contains files (ordinary mounts still require an empty tree).
+
+### Pinning without a per-block generation table
+
+A snapshot does not increment per-block refcounts.  At writable mount the
+kernel enumerates the live snapshot records and walks every captured tree
+transitively, including snapshot records embedded in an older snapshot's
+captured snapshot tree, collecting:
+
+* every metadata node block of the captured trees (owner 0 or the record id),
+* every physical data block of every captured extent tree (written and
+  unwritten),
+* the written subset that must retain a live checksum entry.
+
+`Writer::pinned` is derived from that walk.  `free_meta` and `free_data_block`
+leave a pinned block allocated at refcount 1, so live COW cannot reuse old file
+or directory data.  The writable-mount cross-check requires
+`refcount tree == live tree blocks + live extents + pinned blocks` (a block that
+is both live and pinned has one allocation reference) and
+`checksum tree == live written data + pinned written data`.  This is a
+conservative generation pin: blocks allocated after the snapshot that are later
+freed normally are not pinned.
+
+Deleting the last snapshot removes the snapshot tree and its root-tree entry
+and frees the old tree nodes in the same commit.  Deleting an earlier snapshot
+while another remains keeps anything the remaining graph transitively names;
+the freed-block set is published atomically with the record removal.
+
+`tests/fs/ffs2_snapshot_test.py` proves create -> mutate -> mount -> old bytes,
+two-generation persistence across remount, delete ordering, host `fsck` and
+`ffs2-read --snapshot NAME cat` cross-checks, EROFS, and crash stages 3/4/5 for
+create, delete and a live write with a snapshot.  The host writer intentionally
+refuses a snapshot volume (`EOPNOTSUPP`) instead of dropping tree 8; it accepts
+the image again after the last snapshot is deleted.
+
 ## Crash consistency test
 
 `tests/fs/ffs2_rw_test.py` injects a real 64 MiB host image and drives the
@@ -243,16 +303,26 @@ ffs2write /mnt/ffs2/hello.txt 4 -at-offset
 ffs2trunc /mnt/ffs2/hello.txt 10
 mkdir /mnt/ffs2/dir
 rm /mnt/ffs2/dir
+ffs2snap create /mnt/ffs2 before-edit
+write /mnt/ffs2/hello.txt changed after the snapshot
+mount ffs2 ata1s@before-edit /mnt/snap ro
+cat /mnt/snap/hello.txt          # old contents
+umount /mnt/snap
+ffs2snap list /mnt/ffs2
+ffs2snap delete /mnt/ffs2 before-edit
 ```
 
 Use `mount ffs2 ata1s /mnt/ffs2 ro` for a read-only mount; every mutation then
-returns `EROFS`.  `mount ... -t ffs2` is the A14 option form.
+returns `EROFS`.  `mount ... -t ffs2` is the A14 option form.  A snapshot mount
+requires the `@name` suffix and `ro`; `ffs2snap delete` refuses a snapshot that
+is still mounted.
 
 ## Tests
 
 ```sh
-make test-ffs2       # read-only matrix + kernel read-write/crash test
-make test-ffs2-rw    # only the write/crash test
+make test-ffs2       # read-only matrix + kernel read-write/crash + snapshots
+make test-ffs2-rw    # write/crash test + snapshots
+make test-ffs2-snap  # persistent snapshot M2 test only
 make test-fs         # full filesystem regression (includes the read-only test)
 ```
 
@@ -279,10 +349,26 @@ rw mount must return `EROFS` while an explicit ro mount reads, the five crash
 stages, strict fsck after each image, exact host read-back, and host
 `ffs2-write` acceptance.
 
+`tests/fs/ffs2_snapshot_test.py` covers create -> live overwrite/truncate/unlink
+-> read-only snapshot mount -> exact old bytes, EROFS mutation, delete-while-
+mounted EBUSY, two-snapshot persistence across remount, delete ordering,
+host `fsck`/`ffs2-read --snapshot` cross-checks, host-writer refusal and
+post-delete acceptance, and crash stages 3/5 for create/delete/live-write plus
+a torn stage-4 pair recovered with `fsck --recover`.  It prints 53 PASS checks.
+
 Evidence (2026-11-22, TCG, no KVM):
 
 * `make test`: 12/12 BIOS and 12/12 UEFI.
-* `make test-ffs2`: read-only matrix 7/7 PASS; read-write/crash 16/16 PASS.
+* `make test-ffs2`: read-only matrix 7/7 PASS; read-write/crash 16/16 PASS;
+  snapshot M2 53/53 PASS.
+* `make test-ffs2-snap`: 53 PASS, 0 FAIL (snapshot lifecycle, remount,
+  host-reader exact bytes, crash/torn-ring matrix).
+* Snapshot crash matrix: create stage 3 -> old generation, no record; create
+  stage 5 -> one record and old captured bytes; delete stage 3 -> record and
+  pins intact; delete stage 5 -> record and sweep published; live write stage 5
+  with a snapshot -> new live bytes and old snapshot bytes; torn stage 4 ->
+  strict fsck refuses, `--recover` selects the new generation with the record
+  intact.  All non-torn images pass strict 8/8 fsck.
 * Crash matrix: stages 1, 2 and 3 old generation (gen 11), stage 5 new
   generation (gen 12), stage 4 torn pair refused strictly, `--recover`
   selected the new generation, `--repair-ring` restored strict 8/8.
@@ -295,9 +381,9 @@ Evidence (2026-11-22, TCG, no KVM):
 * Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
   18/18 checks, including the new short-aligned partial-block regression.
   The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
-* Kernel bounds: `__kernel_start = 0x01000000`, `__kernel_end = 0x01195000`,
-  `__stack_top = 0x01215000` (2.09 MiB above the base, far below the 64 MiB
-  image+stack bound; `kernel.bin` 1,504,704 bytes).
+* Kernel bounds: `__kernel_start = 0x01000000`, `__kernel_end = 0x011b2000`,
+  `__stack_top = 0x01232000` (2.20 MiB above the base, far below the 64 MiB
+  image+stack bound; `kernel.bin` 1,619,408 bytes).
 
 Rebase integration (onto main `3a2aa6a0`, which adds A18 SMP, A21/A30/A31,
 A38 USB storage, GPT and RTC/NTP):
@@ -319,8 +405,14 @@ A38 USB storage, GPT and RTC/NTP):
 
 ## Honest gaps
 
-* **Snapshots** are format-reserved; `oldest_live_gen` is written but no
-  snapshot can pin a generation.
+* **Snapshots (M2 slice):** create/list/delete, generation-pinned blocks and a
+  read-only snapshot mount are implemented and crash-tested.  Rollback,
+  writable snapshots, reflink/clone, parent chains (`parent` is always 0), the
+  resumable `DELETING` state and live `oldest_live_gen` reclamation are not.
+  Deletion is one mark-and-sweep transaction; a mounted snapshot cannot be
+  deleted.  Pinning is conservative: it retains every block reachable from a
+  captured tree, not a per-block born-generation filter.  The host writer
+  refuses snapshot volumes, and the host tools can read but not create them.
 * **Permissions/ACLs/xattrs/quotas** are not enforced or written; uid/gid are
   zero, mode bits come from create.
 * **No hard link, symlink, fallocate, mmap/page cache, direct I/O or
@@ -339,7 +431,8 @@ A38 USB storage, GPT and RTC/NTP):
 * **Block layer:** whole 4 KiB blocks; polled ATA/AHCI/NVMe/USB drivers; FFS2
   commits are serialized by the global mount lock.  No discard forwarding
   beyond the `BlockDevice` default.
-* FFS2 is not auto-mounted at boot.  Unmounting a non-empty mount point
-  returns `EBUSY` due to the shared VFS policy.
+* FFS2 is not auto-mounted at boot.  Unmounting a non-empty writable or
+  ordinary read-only mount returns `EBUSY`; a read-only snapshot mount is the
+  one exception because it hides no live tree.
 * FFS2 remains unjournaled; crash safety comes from COW metadata and the
   superblock ring, not intent logging.

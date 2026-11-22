@@ -25,6 +25,7 @@ pub mod commit;
 pub mod free_map;
 pub mod ops;
 pub mod ring;
+pub mod snapshot;
 pub mod state;
 pub mod tree;
 

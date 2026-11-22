@@ -1141,7 +1141,7 @@ unsafe fn sys_mount(
         Err(crate::block::BlockError::NoDevice) => return -19, // ENODEV
         Err(_) => return ENOENT,
     };
-    match crate::vfs::mount_volume(volume, target, None, flags & 1 == 0) {
+    match crate::vfs::mount_volume(volume, target, None, flags & 1 == 0, None) {
         Ok(_) => 0,
         Err(e) => crate::mount::errno(e),
     }

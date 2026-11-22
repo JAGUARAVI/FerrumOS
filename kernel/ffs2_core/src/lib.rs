@@ -17,6 +17,8 @@
 // this wrapper never enables `std` and never declares that feature.
 #![allow(unexpected_cfgs)]
 
+extern crate alloc;
+
 #[path = "../../../ffs2/core/src/acl.rs"]
 pub mod acl;
 #[path = "../../../ffs2/core/src/block.rs"]

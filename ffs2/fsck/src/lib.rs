@@ -21,13 +21,16 @@ use ffs2_core::host::FileDevice;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
-    decode_root_key, tree_name, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE,
-    TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    decode_root_key, decode_snapshot_key, tree_name, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
+    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
 };
 use ffs2_core::mem::MemDevice;
 use ffs2_core::node::NodeView;
 use ffs2_core::refcount::Refcount;
 use ffs2_core::root::RootEntry;
+use ffs2_core::snapshot::{
+    collect_pins, SnapshotRecord, SNAPSHOT_RECORD_SIZE, SNAPSHOT_STATE_LIVE,
+};
 use ffs2_core::superblock::{
     Superblock, BACKUP_RESERVE_BLOCKS, FLAG_CLEAN, FLAG_ERROR, LOW_RESERVED_BLOCKS, PRIMARY_SLOTS,
 };
@@ -59,6 +62,7 @@ pub struct Summary {
     pub free_blocks: u64,
     pub refcounts: usize,
     pub checksums: usize,
+    pub snapshots: usize,
 }
 
 impl Summary {
@@ -98,14 +102,15 @@ impl Summary {
             self.tree_blocks
         ));
         out.push(format!(
-            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}",
+            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}, snapshots {}",
             self.inodes,
             self.directories,
             self.extents,
             self.data_blocks,
             self.free_blocks,
             self.refcounts,
-            self.checksums
+            self.checksums,
+            self.snapshots
         ));
         out.push("fsck.ffs2: clean".to_string());
         out
@@ -561,6 +566,7 @@ fn check_device<D: BlockDevice>(
                 | TREE_FREE
                 | TREE_CHECKSUM
                 | TREE_REFCOUNT
+                | TREE_SNAPSHOT
         ) {
             return err(format!("root tree lists unsupported tree id {id}"));
         }
@@ -610,7 +616,65 @@ fn check_device<D: BlockDevice>(
         tree_items.insert(id, items);
     }
 
-    // ---- inodes -----------------------------------------------------------
+    // ---- snapshots --------------------------------------------------------
+    // Tree 8 records are live metadata.  Decode them, reject duplicates and
+    // non-live records, then walk the captured trees to compute every block the
+    // snapshot graph pins.
+    let mut snapshot_records: Vec<SnapshotRecord> = Vec::new();
+    let mut pinned_tree: HashSet<u64> = HashSet::new();
+    let mut pinned_data: HashSet<u64> = HashSet::new();
+    let mut pinned_written: HashSet<u64> = HashSet::new();
+    if let Some(entry) = roots.get(&TREE_SNAPSHOT).copied() {
+        let items = walk_tree(
+            dev,
+            &ctx,
+            TREE_SNAPSHOT,
+            entry.root,
+            entry.generation,
+            &mut visited,
+            &mut tree_blocks,
+        )?;
+        let mut ids: HashSet<u64> = HashSet::new();
+        for (key, value) in &items {
+            let id = decode_snapshot_key(key).map_err(|e| CheckError(e.to_string()))?;
+            if value.len() != SNAPSHOT_RECORD_SIZE {
+                return err(format!("snapshot {id}: record size {}", value.len()));
+            }
+            let mut buf = [0u8; SNAPSHOT_RECORD_SIZE];
+            buf.copy_from_slice(value);
+            let rec = SnapshotRecord::decode(&buf, ctx.seed)
+                .map_err(|e| CheckError(format!("snapshot {id}: {e}")))?;
+            if rec.id != id {
+                return err(format!("snapshot {id}: key and record id disagree"));
+            }
+            if rec.state != SNAPSHOT_STATE_LIVE {
+                return err(format!("snapshot {id}: state {} is not live", rec.state));
+            }
+            if rec.generation > sb.generation {
+                return err(format!(
+                    "snapshot {id}: generation {} is newer than the superblock {}",
+                    rec.generation, sb.generation
+                ));
+            }
+            if !ids.insert(id) {
+                return err(format!("duplicate snapshot id {id}"));
+            }
+            snapshot_records.push(rec);
+        }
+        tree_items.insert(TREE_SNAPSHOT, items);
+        let pins = collect_pins(dev, &sb, &snapshot_records)
+            .map_err(|e| CheckError(format!("snapshot graph: {e}")))?;
+        for b in pins.nodes {
+            pinned_tree.insert(b);
+        }
+        for b in pins.data {
+            pinned_data.insert(b);
+        }
+        for b in pins.written_data {
+            pinned_written.insert(b);
+        }
+    }
+
     let mut inodes: HashMap<u64, Inode> = HashMap::new();
     for (key, value) in &tree_items[&TREE_INODE] {
         let ino = decode_inode_key(key).map_err(|e| CheckError(e.to_string()))?;
@@ -704,6 +768,20 @@ fn check_device<D: BlockDevice>(
     let mut data_refs: HashMap<u64, u32> = HashMap::new();
     let mut written_blocks: HashSet<u64> = HashSet::new();
     let mut unwritten_blocks: HashSet<u64> = HashSet::new();
+    for p in &pinned_written {
+        if unwritten_blocks.contains(p) {
+            return err(format!(
+                "data block {p} is referenced by both written and unwritten extents"
+            ));
+        }
+        written_blocks.insert(*p);
+    }
+    for p in &pinned_data {
+        if written_blocks.contains(p) {
+            continue;
+        }
+        unwritten_blocks.insert(*p);
+    }
     for (ino, list) in &extents_by_ino {
         let mut prev_end = 0u64;
         let mut block_sum = 0u64;
@@ -751,14 +829,33 @@ fn check_device<D: BlockDevice>(
             ));
         }
     }
-    let mut tree_sorted: Vec<u64> = tree_blocks.iter().copied().collect();
+    let mut tree_sorted: Vec<u64> = tree_blocks
+        .iter()
+        .chain(pinned_tree.iter())
+        .copied()
+        .collect();
     tree_sorted.sort_unstable();
+    tree_sorted.dedup();
     for (ino, _, ext) in &extents {
         if let Some(b) = interval_overlaps_tree(ext.physical, ext.physical + ext.length as u64, &tree_sorted) {
             return err(format!(
                 "extent ino {ino} physical {}..{} overlaps metadata tree block {b}",
                 ext.physical,
                 ext.physical + ext.length as u64
+            ));
+        }
+    }
+    for b in &pinned_data {
+        if tree_blocks.contains(b) || pinned_tree.contains(b) {
+            return err(format!(
+                "snapshot data block {b} overlaps metadata"
+            ));
+        }
+    }
+    for b in &data_blocks {
+        if pinned_tree.contains(b) {
+            return err(format!(
+                "live data block {b} overlaps snapshot metadata"
             ));
         }
     }
@@ -939,6 +1036,7 @@ fn check_device<D: BlockDevice>(
             }
             if data_blocks
                 .iter()
+                .chain(pinned_data.iter())
                 .any(|p| *p >= fe.start && *p < low_end)
             {
                 return err(format!(
@@ -999,9 +1097,23 @@ fn check_device<D: BlockDevice>(
                 ));
             }
         }
+        if pinned_data
+            .iter()
+            .any(|p| *p >= fe.start && *p < fe.end().unwrap())
+        {
+            return err(format!(
+                "free extent {}..{} contains a snapshot data block",
+                fe.start,
+                fe.end().unwrap()
+            ));
+        }
         free_blocks += fe.length as u64;
     }
-    let allocated = tree_blocks.len() as u64 + data_blocks.len() as u64;
+    let mut all_tree: HashSet<u64> = tree_blocks.clone();
+    all_tree.extend(pinned_tree.iter().copied());
+    let mut all_data: HashSet<u64> = data_blocks.clone();
+    all_data.extend(pinned_data.iter().copied());
+    let allocated = all_tree.len() as u64 + all_data.len() as u64;
     let accounted = LOW_RESERVED_BLOCKS + BACKUP_RESERVE_BLOCKS + allocated + free_blocks;
     if accounted != ctx.total {
         return err(format!(
@@ -1045,7 +1157,7 @@ fn check_device<D: BlockDevice>(
             }
         }
         for p in rc.physical..rc.physical + rc.length as u64 {
-            if !tree_blocks.contains(&p) && !data_blocks.contains(&p) {
+            if !all_tree.contains(&p) && !all_data.contains(&p) {
                 return err(format!(
                     "refcount covers block {p}, which is neither a tree block nor a data block"
                 ));
@@ -1055,11 +1167,16 @@ fn check_device<D: BlockDevice>(
             }
             let data_refs_p = data_refs.get(&p).copied().unwrap_or(0) as u64;
             let tree_refs_p = u64::from(tree_blocks.contains(&p));
-            let expected = data_refs_p + tree_refs_p;
+            let live_refs = data_refs_p + tree_refs_p;
+            // Snapshot pinning retains the allocation reference; it does not
+            // add another reference to a block that is also live.
+            let expected = if live_refs > 0 { live_refs } else { 1 };
             if rc.count as u64 != expected {
                 return err(format!(
-                    "block {p}: refcount is {} but the roots reference it {} time(s) ({data_refs_p} extent ref(s), {tree_refs_p} tree ref(s))",
-                    rc.count, expected
+                    "block {p}: refcount is {} but the roots reference it {} time(s) ({data_refs_p} extent ref(s), {tree_refs_p} tree ref(s), snapshot-pinned={})",
+                    rc.count,
+                    expected,
+                    pinned_data.contains(&p)
                 ));
             }
             rc_blocks += 1;
@@ -1070,7 +1187,7 @@ fn check_device<D: BlockDevice>(
             "refcount tree covers {rc_blocks} blocks but {allocated} are allocated"
         ));
     }
-    for p in tree_blocks.iter().chain(data_blocks.iter()) {
+    for p in all_tree.iter().chain(all_data.iter()) {
         if !covered.contains(p) {
             return err(format!("allocated block {p} has no refcount entry"));
         }
@@ -1094,7 +1211,7 @@ fn check_device<D: BlockDevice>(
         for i in 0..CHECKSUM_BLOCKS {
             if item.bitmap & (1 << i) != 0 {
                 let block = item.physical + i as u64;
-                if !data_blocks.contains(&block) {
+                if !all_data.contains(&block) {
                     return err(format!(
                         "checksum entry for block {block}, which is not an allocated data block"
                     ));
@@ -1106,13 +1223,13 @@ fn check_device<D: BlockDevice>(
         }
         checksum_items.push(item);
     }
-    for p in &data_blocks {
+    for p in &all_data {
         if !unwritten_blocks.contains(p) && !checksum_map.contains_key(p) {
             return err(format!("data block {p} has no checksum entry"));
         }
     }
     let mut data_buf: Block = [0u8; BLOCK_SIZE];
-    for p in &data_blocks {
+    for p in &all_data {
         if unwritten_blocks.contains(p) {
             continue;
         }
@@ -1172,6 +1289,7 @@ fn check_device<D: BlockDevice>(
         free_blocks,
         refcounts: refcounts.len(),
         checksums: checksum_items.len(),
+        snapshots: snapshot_records.len(),
     })
 }
 

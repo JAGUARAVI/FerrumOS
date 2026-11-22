@@ -80,6 +80,8 @@ pub struct TreeRoots {
     pub free: TreeRoot,
     pub checksum: TreeRoot,
     pub refcount: TreeRoot,
+    /// Tree 8 is present only when the volume has at least one snapshot.
+    pub snapshot: Option<TreeRoot>,
 }
 
 impl TreeRoots {
@@ -91,6 +93,7 @@ impl TreeRoots {
             crate::key::TREE_FREE => Some(self.free),
             crate::key::TREE_CHECKSUM => Some(self.checksum),
             crate::key::TREE_REFCOUNT => Some(self.refcount),
+            crate::key::TREE_SNAPSHOT => self.snapshot,
             _ => None,
         }
     }
@@ -281,9 +284,46 @@ pub fn load_tree_roots<D: BlockDevice>(
         roots[id as usize] = TreeRoot::new(e.root, node.level(), e.generation);
     }
 
+    // Tree 8 (snapshots) is optional.  It is loaded with the same strict
+    // root-node checks as the live trees so a snapshot image can be mounted
+    // read-only and checked by the host tools.
+    let snapshot = if let Some(e) = entries[crate::key::TREE_SNAPSHOT as usize] {
+        if e.root < LOW_RESERVED_BLOCKS || e.root >= sb.total_blocks - BACKUP_RESERVE_BLOCKS {
+            return Err(Error::OutOfRange {
+                what: "snapshot tree root block",
+                value: e.root,
+                limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
+            });
+        }
+        let mut buf: Block = [0u8; BLOCK_SIZE];
+        read_block(dev, e.root, &mut buf)?;
+        let node = NodeView::parse_seeded(&buf, crate::key::TREE_SNAPSHOT, sb.checksum_seed)?;
+        if node.owner() != 0 {
+            return Err(Error::Corrupt("snapshot tree node owner is not 0"));
+        }
+        if node.level() > MAX_TREE_DEPTH {
+            return Err(Error::TreeTooDeep);
+        }
+        if node.generation() != e.generation {
+            return Err(Error::Corrupt("snapshot root entry generation does not match root node"));
+        }
+        if node.generation() > sb.generation {
+            return Err(Error::Corrupt("snapshot tree generation is newer than the superblock"));
+        }
+        roots[crate::key::TREE_SNAPSHOT as usize] =
+            TreeRoot::new(e.root, node.level(), e.generation);
+        Some(roots[crate::key::TREE_SNAPSHOT as usize])
+    } else {
+        None
+    };
+
     // Unsupported trees in the root tree are refused rather than ignored.
     for id in 0..entries.len() {
-        if seen[id] && !REQUIRED_TREES.contains(&(id as u8)) && id != TREE_ROOT as usize {
+        if seen[id]
+            && !REQUIRED_TREES.contains(&(id as u8))
+            && id != TREE_ROOT as usize
+            && id != crate::key::TREE_SNAPSHOT as usize
+        {
             return Err(Error::Unsupported("tree id present in the root tree"));
         }
     }
@@ -296,6 +336,7 @@ pub fn load_tree_roots<D: BlockDevice>(
             free: roots[crate::key::TREE_FREE as usize],
             checksum: roots[crate::key::TREE_CHECKSUM as usize],
             refcount: roots[crate::key::TREE_REFCOUNT as usize],
+            snapshot,
         },
         root_tree,
     ))

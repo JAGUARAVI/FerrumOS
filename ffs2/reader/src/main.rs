@@ -17,6 +17,7 @@ use ffs2_core::key::{
     TREE_ROOT,
 };
 use ffs2_core::root::RootEntry;
+use ffs2_core::snapshot::{list_records, SnapshotRecord, SnapshotView};
 use ffs2_core::superblock::{FLAG_CLEAN, FLAG_ERROR, FLAG_READ_ONLY};
 use ffs2_core::volume::Volume;
 
@@ -56,25 +57,30 @@ impl From<Error> for AppError {
 type AppResult<T> = core::result::Result<T, AppError>;
 
 fn usage() -> &'static str {
-    "usage: ffs2-read --image IMAGE COMMAND [ARG]\n\
+    "usage: ffs2-read --image IMAGE [--snapshot NAME] COMMAND [ARG]\n\
      \n\
      commands:\n\
        super                 print the superblock ring and selected slot\n\
+       snapshots             list snapshot records\n\
        ls [PATH]             list a directory (default /)\n\
        cat PATH              write file bytes to stdout\n\
        stat PATH             print inode fields\n\
        extents PATH          list extents for a file\n\
        tree                  list root-tree entries\n\
-       hash NAME             print the volume's directory hash for NAME\n"
+       hash NAME             print the volume's directory hash for NAME\n\
+     \n\
+     With --snapshot NAME, ls/cat/stat read the named snapshot read-only.\n"
 }
 
-fn parse() -> AppResult<(String, String, Option<String>)> {
+fn parse() -> AppResult<(String, Option<String>, String, Option<String>)> {
     let mut image: Option<String> = None;
+    let mut snapshot: Option<String> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--image" | "-i" => image = Some(it.next().ok_or("--image needs a value")?),
+            "--snapshot" | "-s" => snapshot = Some(it.next().ok_or("--snapshot needs a value")?),
             "--help" | "-h" => {
                 print!("{}", usage());
                 std::process::exit(0);
@@ -91,7 +97,7 @@ fn parse() -> AppResult<(String, String, Option<String>)> {
         .cloned()
         .ok_or("a command is required (see --help)")?;
     let arg = positional.get(1).cloned();
-    Ok((image, command, arg))
+    Ok((image, snapshot, command, arg))
 }
 
 fn get_inode<D: BlockDevice>(vol: &mut Volume<'_, D>, ino: u64) -> AppResult<Inode> {
@@ -446,12 +452,278 @@ fn cat<D: BlockDevice>(vol: &mut Volume<'_, D>, path: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn print_snapshots<D: BlockDevice>(vol: &mut Volume<'_, D>) -> AppResult<()> {
+    let root = match vol.roots.snapshot {
+        Some(root) => root,
+        None => {
+            println!("ffs2-read: 0 snapshots");
+            return Ok(());
+        }
+    };
+    let mut rows: Vec<SnapshotRecord> = Vec::new();
+    let sb = vol.sb;
+    list_records(vol.dev, &sb, &root, &mut |rec| {
+        rows.push(*rec);
+        Ok(())
+    })?;
+    println!("ffs2-read: {} snapshot(s)", rows.len());
+    for rec in rows {
+        println!(
+            "snapshot id={} parent={} generation={} root_ino={} state={} label={}",
+            rec.id,
+            rec.parent,
+            rec.generation,
+            rec.root_ino,
+            rec.state,
+            rec.label_str()?
+        );
+    }
+    Ok(())
+}
+
+fn find_snapshot<D: BlockDevice>(
+    vol: &mut Volume<'_, D>,
+    label: &str,
+) -> AppResult<SnapshotRecord> {
+    let root = vol.roots.snapshot.ok_or("volume has no snapshots")?;
+    let sb = vol.sb;
+    let mut found: Option<SnapshotRecord> = None;
+    list_records(vol.dev, &sb, &root, &mut |rec| {
+        if rec.label_str()? == label {
+            if found.is_some() {
+                return Err(Error::DuplicateKey);
+            }
+            found = Some(*rec);
+        }
+        Ok(())
+    })?;
+    found.ok_or_else(|| format!("no such snapshot: {label}").into())
+}
+
+fn view_inode<D: BlockDevice>(view: &mut SnapshotView<'_, D>, ino: u64) -> AppResult<Inode> {
+    let mut inode = Inode::empty();
+    if !view.get_inode(ino, &mut inode)? {
+        return Err(format!("inode {ino} does not exist").into());
+    }
+    Ok(inode)
+}
+
+fn view_resolve<D: BlockDevice>(
+    view: &mut SnapshotView<'_, D>,
+    path: &str,
+) -> AppResult<u64> {
+    let mut ino = 1u64;
+    for comp in path.split('/') {
+        match comp {
+            "" | "." => continue,
+            ".." => {
+                let inode = view_inode(view, ino)?;
+                ino = inode.parent_ino;
+            }
+            name => {
+                let ent = view
+                    .lookup(ino, name.as_bytes())?
+                    .ok_or_else(|| format!("no such entry: {path}"))?;
+                ino = ent.ino;
+            }
+        }
+    }
+    Ok(ino)
+}
+
+fn view_cat<D: BlockDevice>(
+    view: &mut SnapshotView<'_, D>,
+    seed: u32,
+    path: &str,
+) -> AppResult<()> {
+    let ino = view_resolve(view, path)?;
+    let inode = view_inode(view, ino)?;
+    if inode.is_dir() {
+        return Err(format!("{path}: is a directory").into());
+    }
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    if inode.inline_len > 0 {
+        out.write_all(inode.inline())?;
+        out.flush()?;
+        return Ok(());
+    }
+    if inode.size == 0 {
+        return Ok(());
+    }
+    let extent_root = view
+        .tree_root(TREE_EXTENT)
+        .ok_or("snapshot has no extent tree")?;
+    let mut extents: Vec<(u64, Extent)> = Vec::new();
+    {
+        let dev = view.dev();
+        btree::iterate(dev, TREE_EXTENT, &extent_root, seed, &mut |key, value| {
+            let (key_ino, logical) = decode_extent_key(key)?;
+            if key_ino == ino {
+                let mut arr = [0u8; ffs2_core::extent::EXTENT_SIZE];
+                arr.copy_from_slice(value);
+                extents.push((logical, Extent::decode(&arr)?));
+            }
+            Ok(())
+        })?;
+    }
+    extents.sort_by_key(|(l, _)| *l);
+    let checksum_root = view
+        .tree_root(TREE_CHECKSUM)
+        .ok_or("snapshot has no checksum tree")?;
+    let mut checksums: Vec<ChecksumItem> = Vec::new();
+    btree::iterate(
+        view.dev(),
+        TREE_CHECKSUM,
+        &checksum_root,
+        seed,
+        &mut |key, value| {
+            let (_p, _c, _b) = decode_checksum_key(key)?;
+            checksums.push(ChecksumItem::decode(key, value)?);
+            Ok(())
+        },
+    )?;
+    let nblocks = (inode.size + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+    let mut cursor = 0usize;
+    let mut block: Block = [0u8; BLOCK_SIZE];
+    for logical in 0..nblocks {
+        while cursor < extents.len() {
+            let (start, ext) = &extents[cursor];
+            if logical < *start || logical >= *start + ext.length as u64 {
+                if logical >= *start + ext.length as u64 {
+                    cursor += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        let zeros = [0u8; BLOCK_SIZE];
+        let data: &[u8] = if cursor < extents.len() {
+            let (start, ext) = &extents[cursor];
+            if logical >= *start && logical < *start + ext.length as u64 {
+                let physical = ext.physical + (logical - *start);
+                read_block(view.dev(), physical, &mut block)?;
+                if ext.flags & ffs2_core::extent::EXTENT_UNWRITTEN != 0 {
+                    &zeros
+                } else {
+                    let computed = crc32c_seeded(seed, &block);
+                    match checksum_for(&checksums, physical) {
+                        Some(stored) if stored == computed => {}
+                        Some(stored) => {
+                            return Err(format!(
+                                "{path}: snapshot checksum mismatch at block {physical}: stored 0x{stored:08x} computed 0x{computed:08x}"
+                            )
+                            .into())
+                        }
+                        None => {
+                            return Err(format!(
+                                "{path}: snapshot has no checksum for data block {physical}"
+                            )
+                            .into())
+                        }
+                    }
+                    &block
+                }
+            } else {
+                &zeros
+            }
+        } else {
+            &zeros
+        };
+        let offset = logical * BLOCK_SIZE as u64;
+        let remain = inode.size - offset;
+        let n = core::cmp::min(remain as usize, BLOCK_SIZE);
+        out.write_all(&data[..n])?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
+fn view_ls<D: BlockDevice>(
+    view: &mut SnapshotView<'_, D>,
+    path: &str,
+) -> AppResult<()> {
+    let ino = view_resolve(view, path)?;
+    let inode = view_inode(view, ino)?;
+    if !inode.is_dir() {
+        return Err(format!("{path}: not a directory").into());
+    }
+    println!(
+        "ffs2-read: snapshot {} (ino {}) type=dir nlink={}",
+        path, ino, inode.nlink
+    );
+    let mut rows: Vec<(Vec<u8>, DirEntry)> = Vec::new();
+    view.readdir_from(ino, None, &mut |_hash, name, ent| {
+        rows.push((name.to_vec(), ent));
+        Ok(())
+    })?;
+    for (name, ent) in rows {
+        let target = view_inode(view, ent.ino)?;
+        let text = core::str::from_utf8(&name).map_err(|_| "directory name is not UTF-8")?;
+        println!("{text}\t{}\t{}\t{}", ent.ino, ent.type_name(), target.size);
+    }
+    Ok(())
+}
+
+fn view_stat<D: BlockDevice>(
+    view: &mut SnapshotView<'_, D>,
+    path: &str,
+) -> AppResult<()> {
+    let ino = view_resolve(view, path)?;
+    let inode = view_inode(view, ino)?;
+    println!(
+        "snapshot inode {ino}: type={} mode={} size={} blocks={} parent={}",
+        type_name(&inode),
+        mode_string(inode.mode),
+        inode.size,
+        inode.blocks,
+        inode.parent_ino
+    );
+    Ok(())
+}
+
 fn run() -> AppResult<()> {
-    let (image, command, arg) = parse()?;
+    let (image, snapshot, command, arg) = parse()?;
     let mut dev = FileDevice::open_read(&image).map_err(|e| format!("cannot open {image}: {e}"))?;
     let mut vol = Volume::open(&mut dev)?;
+    if command == "snapshots" {
+        return print_snapshots(&mut vol);
+    }
+    if command == "super" {
+        return print_super(&image, &vol);
+    }
+    if command == "tree" {
+        return print_tree(&mut vol);
+    }
+    if command == "hash" {
+        let name = arg.ok_or("hash needs a name")?;
+        return print_hash(&vol, &name);
+    }
+    if let Some(label) = snapshot {
+        let rec = find_snapshot(&mut vol, &label)?;
+        if rec.state != ffs2_core::snapshot::SNAPSHOT_STATE_LIVE {
+            return Err(format!("snapshot {label} is not live").into());
+        }
+        let sb = vol.sb;
+        drop(vol);
+        let mut view = SnapshotView::open(&mut dev, &sb, rec)?;
+        return match command.as_str() {
+            "cat" => {
+                let path = arg.ok_or("cat needs a path")?;
+                view_cat(&mut view, sb.checksum_seed, &path)
+            }
+            "ls" => view_ls(&mut view, arg.as_deref().unwrap_or("/")),
+            "stat" => {
+                let path = arg.ok_or("stat needs a path")?;
+                view_stat(&mut view, &path)
+            }
+            other => Err(format!(
+                "command {other} is not supported with --snapshot (use ls/cat/stat)"
+            )
+            .into()),
+        };
+    }
     match command.as_str() {
-        "super" => print_super(&image, &vol),
         "ls" => print_ls(&mut vol, arg.as_deref().unwrap_or("/")),
         "cat" => {
             let path = arg.ok_or("cat needs a path")?;
@@ -464,11 +736,6 @@ fn run() -> AppResult<()> {
         "extents" => {
             let path = arg.ok_or("extents needs a path")?;
             print_extents(&mut vol, &path)
-        }
-        "tree" => print_tree(&mut vol),
-        "hash" => {
-            let name = arg.ok_or("hash needs a name")?;
-            print_hash(&vol, &name)
         }
         other => Err(format!("unknown command {other} (see --help)").into()),
     }

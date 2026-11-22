@@ -88,6 +88,11 @@ impl State {
             let vol = Volume::open(dev)?;
             (vol.sb, vol.roots, vol.root)
         };
+        if roots.snapshot.is_some() {
+            return Err(WriteError::Unsupported(
+                "host write-back does not support volumes with snapshot records",
+            ));
+        }
         let seed = sb.checksum_seed;
 
         let mut inodes = BTreeMap::new();

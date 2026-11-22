@@ -16,7 +16,7 @@ use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
 use ffs2_core::key::{
     cmp_keys, make_refcount_key, make_root_key, REQUIRED_TREES, TREE_CHECKSUM, TREE_DIRECTORY,
-    TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::root::RootEntry;
@@ -25,7 +25,7 @@ use ffs2_core::superblock::{FLAG_CLEAN, LOW_RESERVED_BLOCKS};
 use super::free_map::FreeSpaceMap;
 use super::ring;
 use super::state::{StateOps, Writer};
-use super::tree::{self, Item};
+use super::tree::{self, Change, Item};
 use super::{crash_point, CrashStage, WError, WResult};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -99,7 +99,67 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         }
     }
 
-    // 3. Free the old nodes of every tree rebuilt from scratch.
+    // 3. Snapshot tree (tree 8) is path-copied like the other live trees.  The
+    // first snapshot builds the tree from the dirty record set.  When the last
+    // record is deleted the tree and its root-tree entry are removed together
+    // with the old nodes so an empty snapshot tree does not linger.
+    let snapshot_changes = state.snapshot_changes()?;
+    if state.snapshots.is_empty() && state.snapshot.is_some() {
+        let blocks = state
+            .tree_blocks
+            .remove(&TREE_SNAPSHOT)
+            .unwrap_or_default();
+        for b in blocks {
+            state.free_meta(b)?;
+        }
+        state.snapshot = None;
+        state.roots.snapshot = None;
+        state.dirty_snapshots.clear();
+    } else if !snapshot_changes.is_empty() {
+        let mut sorted = snapshot_changes;
+        Writer::sort_changes(TREE_SNAPSHOT, &mut sorted);
+        let new_root = match state.snapshot {
+            Some(root) => {
+                let mut ops = StateOps {
+                    state,
+                    allocated: 0,
+                };
+                let new_root =
+                    tree::apply_changes(dev, TREE_SNAPSHOT, &root, &sorted, generation, seed, &mut ops)?;
+                stats.meta_allocated += ops.allocated;
+                new_root
+            }
+            None => {
+                let mut items: Vec<Item> = Vec::new();
+                for change in &sorted {
+                    match change {
+                        Change::Put(k, v) => items.push((k.clone(), v.clone())),
+                        Change::Del(_) => return Err(WError::Corrupt),
+                    }
+                }
+                items.sort_by(|a, b| cmp_keys(TREE_SNAPSHOT, &a.0, &b.0));
+                let nodes = tree::required_nodes(&items)?;
+                let blocks = state.alloc_meta(nodes as u64)?;
+                stats.meta_allocated += nodes as u64;
+                tree::build_tree(dev, TREE_SNAPSHOT, &items, &blocks, generation, seed)?
+            }
+        };
+        state.snapshot = Some(new_root);
+        state.roots.snapshot = Some(new_root);
+        let mut blocks = Vec::new();
+        tree::collect_node_blocks(
+            dev,
+            TREE_SNAPSHOT,
+            &new_root,
+            seed,
+            state.backup_start(),
+            generation,
+            &mut blocks,
+        )?;
+        state.tree_blocks.insert(TREE_SNAPSHOT, blocks);
+    }
+
+    // 4. Free the old nodes of every tree rebuilt from scratch.
     for id in [TREE_CHECKSUM, TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
         let blocks = state.tree_blocks.get(&id).cloned().unwrap_or_default();
         for b in blocks {
@@ -184,6 +244,17 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         .encode(&mut value);
         root_entries.push((key[..kl].to_vec(), value.to_vec()));
     }
+    if let Some(snapshot) = state.snapshot {
+        let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let kl = make_root_key(TREE_SNAPSHOT, &mut key)?;
+        let mut value = [0u8; ffs2_core::root::ROOT_VALUE_SIZE];
+        RootEntry {
+            root: snapshot.block,
+            generation: snapshot.generation,
+        }
+        .encode(&mut value);
+        root_entries.push((key[..kl].to_vec(), value.to_vec()));
+    }
     root_entries.sort_by(|a, b| cmp_keys(TREE_ROOT, &a.0, &b.0));
     let new_root = tree::build_tree(
         dev,
@@ -200,7 +271,15 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     let mut sb = state.sb;
     sb.generation = generation;
     sb.sequence = sb.sequence.wrapping_add(1);
-    sb.oldest_live_gen = generation;
+    // The oldest generation a retained snapshot can still name.  Reclamation
+    // uses the exact pin walk, but publishing an honest floor keeps the
+    // superblock compatible with the format's generation-pinning contract.
+    sb.oldest_live_gen = state
+        .snapshots
+        .values()
+        .map(|r| r.generation)
+        .min()
+        .unwrap_or(generation);
     sb.root_tree = new_root.block;
     sb.flags = FLAG_CLEAN;
     let slot = ring::commit_superblock(dev, &sb)?;

@@ -17,10 +17,12 @@ use crate::btree::{self, TreeRoot};
 use crate::crc::crc32c_seeded;
 use crate::directory::{dir_hash, DirCursor, DirEntry};
 use crate::error::{Error, Result};
+use crate::extent::{Extent, EXTENT_UNWRITTEN};
 use crate::inode::{Inode, INODE_RECORD_SIZE};
 use crate::key::{
-    decode_snapshot_key, make_directory_key, make_inode_key, make_orphan_key, make_quota_key,
-    make_xattr_key, TREE_DIRECTORY, TREE_INODE, TREE_ORPHAN, TREE_QUOTA, TREE_SNAPSHOT, TREE_XATTR,
+    decode_extent_key, decode_snapshot_key, make_directory_key, make_inode_key, make_orphan_key,
+    make_quota_key, make_xattr_key, TREE_DIRECTORY, TREE_EXTENT, TREE_INODE, TREE_ORPHAN,
+    TREE_QUOTA, TREE_SNAPSHOT, TREE_XATTR,
 };
 use crate::le::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64};
 use crate::node::{NodeView, MAX_TREE_DEPTH};
@@ -29,6 +31,9 @@ use crate::quota::{QuotaRecord, QuotaSubject, QUOTA_RECORD_SIZE};
 use crate::root::RootEntry;
 use crate::superblock::{Superblock, BACKUP_RESERVE_BLOCKS, LOW_RESERVED_BLOCKS};
 use crate::xattr::{XattrRef, XATTR_VALUE_MAX};
+
+use alloc::collections::BTreeSet;
+use alloc::vec::Vec;
 
 pub const SNAPSHOT_RECORD_SIZE: usize = 320;
 pub const SNAPSHOT_LABEL_MAX: usize = 64;
@@ -543,6 +548,256 @@ where
     Ok(n)
 }
 
+/// Every block retained by the snapshot graph.
+///
+/// `nodes` are metadata B-tree node blocks, `data` are every physical data
+/// block referenced by a captured extent tree (including unwritten extents),
+/// and `written_data` is the subset that must have a live checksum entry.
+/// `records` lists every reachable record, including records that are only
+/// reachable through an older snapshot's captured snapshot tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotPins {
+    pub nodes: Vec<u64>,
+    pub data: Vec<u64>,
+    pub written_data: Vec<u64>,
+    pub records: Vec<SnapshotRecord>,
+}
+
+pub const MAX_SNAPSHOT_RECORDS: usize = 4096;
+pub const MAX_SNAPSHOT_PIN_BLOCKS: usize = 1_048_576;
+
+fn check_snapshot_node(
+    node: &NodeView<'_>,
+    tree_id: u8,
+    owner: u64,
+    max_generation: u64,
+    limit: u64,
+) -> Result<()> {
+    if node.owner() != 0 && node.owner() != owner {
+        return Err(Error::Corrupt("snapshot tree node has a foreign owner"));
+    }
+    if node.generation() == 0 || node.generation() > max_generation {
+        return Err(Error::Corrupt("snapshot tree generation is out of range"));
+    }
+    if node.level() > MAX_TREE_DEPTH {
+        return Err(Error::TreeTooDeep);
+    }
+    let _ = (tree_id, limit);
+    Ok(())
+}
+
+fn collect_nodes<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    tree_id: u8,
+    block: u64,
+    level: u8,
+    owner: u64,
+    max_generation: u64,
+    nodes: &mut Vec<u64>,
+    visited: &mut BTreeSet<u64>,
+) -> Result<()> {
+    let limit = sb.total_blocks - BACKUP_RESERVE_BLOCKS;
+    if block < LOW_RESERVED_BLOCKS || block >= limit {
+        return Err(Error::OutOfRange {
+            what: "snapshot tree node",
+            value: block,
+            limit,
+        });
+    }
+    if !visited.insert(block) {
+        return Err(Error::Corrupt("snapshot tree has a cycle or shared node"));
+    }
+    nodes.push(block);
+    if nodes.len() > MAX_SNAPSHOT_PIN_BLOCKS {
+        return Err(Error::NoSpace);
+    }
+    let mut buf: Block = [0u8; BLOCK_SIZE];
+    read_block(dev, block, &mut buf)?;
+    let node = NodeView::parse_seeded(&buf, tree_id, sb.checksum_seed)?;
+    check_snapshot_node(&node, tree_id, owner, max_generation, limit)?;
+    if node.level() != level {
+        return Err(Error::Corrupt("snapshot tree node level mismatch"));
+    }
+    if level == 0 {
+        return Ok(());
+    }
+    for i in 0..node.len() {
+        let child = node.child(i)?;
+        collect_nodes(
+            dev,
+            sb,
+            tree_id,
+            child,
+            level - 1,
+            owner,
+            max_generation,
+            nodes,
+            visited,
+        )?;
+    }
+    Ok(())
+}
+
+fn root_tree_for<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    tree_id: u8,
+    entry: RootEntry,
+    owner: u64,
+) -> Result<TreeRoot> {
+    let limit = sb.total_blocks - BACKUP_RESERVE_BLOCKS;
+    if entry.root < LOW_RESERVED_BLOCKS || entry.root >= limit || entry.generation == 0 {
+        return Err(Error::OutOfRange {
+            what: "snapshot tree root",
+            value: entry.root,
+            limit,
+        });
+    }
+    let mut buf: Block = [0u8; BLOCK_SIZE];
+    read_block(dev, entry.root, &mut buf)?;
+    let node = NodeView::parse_seeded(&buf, tree_id, sb.checksum_seed)?;
+    check_snapshot_node(&node, tree_id, owner, entry.generation, limit)?;
+    if node.generation() != entry.generation {
+        return Err(Error::Corrupt("snapshot root generation does not match its node"));
+    }
+    Ok(TreeRoot::new(entry.root, node.level(), entry.generation))
+}
+
+/// Walk the transitive snapshot graph and return every pinned block.
+///
+/// The seed records are normally the live snapshot-tree records. Walking each
+/// record's captured trees also visits older snapshot records embedded in a
+/// captured snapshot tree, so deleting a record from the live tree cannot
+/// accidentally unpin blocks that an older snapshot still describes.
+pub fn collect_pins<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    seeds: &[SnapshotRecord],
+) -> Result<SnapshotPins> {
+    let mut nodes: Vec<u64> = Vec::new();
+    let mut data: Vec<u64> = Vec::new();
+    let mut written: Vec<u64> = Vec::new();
+    let mut records: Vec<SnapshotRecord> = Vec::new();
+    let mut queue: Vec<SnapshotRecord> = seeds.to_vec();
+    let mut seen: BTreeSet<u64> = BTreeSet::new();
+    let mut node_set: BTreeSet<u64> = BTreeSet::new();
+    let mut data_set: BTreeSet<u64> = BTreeSet::new();
+    let mut written_set: BTreeSet<u64> = BTreeSet::new();
+    let limit = sb.total_blocks - BACKUP_RESERVE_BLOCKS;
+
+    while let Some(record) = queue.pop() {
+        record.validate()?;
+        if record.generation > sb.generation {
+            return Err(Error::Corrupt("snapshot is newer than the superblock"));
+        }
+        if !seen.insert(record.id) {
+            continue;
+        }
+        records.push(record);
+        if records.len() > MAX_SNAPSHOT_RECORDS {
+            return Err(Error::NoSpace);
+        }
+        for tree_id in 1..SNAPSHOT_TREE_SLOTS as u8 {
+            let entry = match record.root(tree_id) {
+                Some(entry) => entry,
+                None => continue,
+            };
+            let root = root_tree_for(dev, sb, tree_id, entry, record.id)?;
+            let mut visited: BTreeSet<u64> = BTreeSet::new();
+            let mut list: Vec<u64> = Vec::new();
+            collect_nodes(
+                dev,
+                sb,
+                tree_id,
+                root.block,
+                root.level,
+                record.id,
+                record.generation,
+                &mut list,
+                &mut visited,
+            )?;
+            for block in list {
+                if node_set.insert(block) {
+                    if nodes.len() >= MAX_SNAPSHOT_PIN_BLOCKS {
+                        return Err(Error::NoSpace);
+                    }
+                    nodes.push(block);
+                }
+            }
+            if tree_id == TREE_EXTENT {
+                btree::iterate(dev, TREE_EXTENT, &root, sb.checksum_seed, &mut |key, value| {
+                    let (ino, logical) = decode_extent_key(key)?;
+                    if value.len() != crate::extent::EXTENT_SIZE {
+                        return Err(Error::Corrupt("snapshot extent value size"));
+                    }
+                    let mut arr = [0u8; crate::extent::EXTENT_SIZE];
+                    arr.copy_from_slice(value);
+                    let ext = Extent::decode(&arr)?;
+                    if ext.physical < LOW_RESERVED_BLOCKS || ext.end()? > limit {
+                        return Err(Error::OutOfRange {
+                            what: "snapshot extent physical range",
+                            value: ext.physical,
+                            limit,
+                        });
+                    }
+                    Extent::logical_end(logical, ext.length)?;
+                    for p in ext.physical..ext.physical + ext.length as u64 {
+                        if data_set.insert(p) {
+                            data.push(p);
+                            if data.len() + nodes.len() > MAX_SNAPSHOT_PIN_BLOCKS {
+                                return Err(Error::NoSpace);
+                            }
+                        }
+                        if ext.flags & EXTENT_UNWRITTEN == 0 && written_set.insert(p) {
+                            written.push(p);
+                        }
+                    }
+                    let _ = ino;
+                    Ok(())
+                })?;
+            }
+            if tree_id == TREE_SNAPSHOT {
+                list_records(dev, sb, &root, &mut |rec| {
+                    if !seen.contains(&rec.id) {
+                        if queue.len() >= MAX_SNAPSHOT_RECORDS {
+                            return Err(Error::NoSpace);
+                        }
+                        queue.push(*rec);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+
+    Ok(SnapshotPins {
+        nodes,
+        data,
+        written_data: written,
+        records,
+    })
+}
+
+/// Enumerate the live snapshot-tree records and then walk the graph.
+pub fn collect_live_pins<D: BlockDevice>(
+    dev: &mut D,
+    sb: &Superblock,
+    live_snapshot_root: Option<&TreeRoot>,
+) -> Result<SnapshotPins> {
+    let mut seeds: Vec<SnapshotRecord> = Vec::new();
+    if let Some(root) = live_snapshot_root {
+        list_records(dev, sb, root, &mut |rec| {
+            seeds.push(*rec);
+            if seeds.len() > MAX_SNAPSHOT_RECORDS {
+                return Err(Error::NoSpace);
+            }
+            Ok(())
+        })?;
+    }
+    collect_pins(dev, sb, &seeds)
+}
+
 /// Read-only snapshot view. Every method issues reads only; there is no write
 /// API. Open verifies that each captured root block is in range, has the right
 /// tree id/CRC, and is owned by the live tree (owner 0) or this snapshot.
@@ -619,6 +874,12 @@ impl<'a, D: BlockDevice> SnapshotView<'a, D> {
 
     pub fn record(&self) -> &SnapshotRecord {
         &self.record
+    }
+
+    /// Read-only block device access for callers that must iterate a captured
+    /// tree with the core B-tree walker.
+    pub fn dev(&mut self) -> &mut D {
+        self.dev
     }
 
     pub fn tree_root(&self, tree_id: u8) -> Option<TreeRoot> {

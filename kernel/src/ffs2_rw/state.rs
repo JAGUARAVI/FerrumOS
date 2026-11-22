@@ -24,8 +24,12 @@ use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_free_key,
     decode_inode_key, decode_refcount_key, make_directory_key, make_extent_key, make_inode_key,
     TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    TREE_SNAPSHOT,
 };
 use ffs2_core::refcount::Refcount;
+use ffs2_core::snapshot::{
+    collect_live_pins, list_records, SnapshotRecord, SNAPSHOT_STATE_LIVE,
+};
 use ffs2_core::superblock::{
     Superblock, BACKUP_RESERVE_BLOCKS, LOW_RESERVED_BLOCKS,
 };
@@ -79,6 +83,15 @@ pub struct Writer {
     pub dirty_inodes: BTreeSet<u64>,
     pub dirty_extents: BTreeSet<(u64, u64)>,
     pub dirty_dirs: BTreeSet<DirKey>,
+    /// Tree 8 root (present once a snapshot exists) and its decoded records.
+    pub snapshot: Option<TreeRoot>,
+    pub snapshots: BTreeMap<u64, SnapshotRecord>,
+    pub dirty_snapshots: BTreeSet<u64>,
+    /// Blocks a live (or transitively retained) snapshot still references.
+    /// They stay allocated and are never handed to `pending_free`.
+    pub pinned: BTreeSet<u64>,
+    pub pinned_data: BTreeSet<u64>,
+    pub pinned_written: BTreeSet<u64>,
     pub tree_blocks: BTreeMap<u8, Vec<u64>>,
     pub metadata_reserve: u64,
 }
@@ -291,6 +304,68 @@ impl Writer {
             tree_blocks.insert(id, blocks);
         }
 
+        // Tree 8 is optional.  Load its records and every block the snapshot
+        // graph pins before validating the refcount/checksum accounting.
+        let mut snapshots: BTreeMap<u64, SnapshotRecord> = BTreeMap::new();
+        let mut pinned: BTreeSet<u64> = BTreeSet::new();
+        let mut pinned_data: BTreeSet<u64> = BTreeSet::new();
+        let mut pinned_written: BTreeSet<u64> = BTreeSet::new();
+        if let Some(snapshot_root) = roots.snapshot {
+            let mut blocks = Vec::new();
+            tree::collect_node_blocks(
+                dev,
+                TREE_SNAPSHOT,
+                &snapshot_root,
+                seed,
+                backup_start,
+                sb.generation,
+                &mut blocks,
+            )?;
+            if blocks.len() > MAX_TREE_NODES {
+                return Err(WError::Unsupported);
+            }
+            for b in &blocks {
+                if !all_nodes.insert(*b) {
+                    return Err(WError::Corrupt);
+                }
+            }
+            tree_blocks.insert(TREE_SNAPSHOT, blocks);
+            list_records(dev, &sb, &snapshot_root, &mut |rec| {
+                if rec.state != SNAPSHOT_STATE_LIVE {
+                    return Err(ffs2_core::Error::Unsupported(
+                        "deleting snapshot requires a completed delete",
+                    ));
+                }
+                if snapshots.insert(rec.id, *rec).is_some() {
+                    return Err(ffs2_core::Error::DuplicateKey);
+                }
+                if snapshots.len() > ffs2_core::snapshot::MAX_SNAPSHOT_RECORDS {
+                    return Err(ffs2_core::Error::NoSpace);
+                }
+                Ok(())
+            })?;
+            let pins = collect_live_pins(dev, &sb, roots.snapshot.as_ref())?;
+            if pins.nodes.len() + pins.data.len() > MAX_REFCOUNT_BLOCKS {
+                return Err(WError::Unsupported);
+            }
+            let pin_nodes: BTreeSet<u64> = pins.nodes.iter().copied().collect();
+            for b in &pins.data {
+                if pin_nodes.contains(b) {
+                    return Err(WError::Corrupt);
+                }
+            }
+            for b in pins.nodes {
+                pinned.insert(b);
+            }
+            for b in pins.data {
+                pinned.insert(b);
+                pinned_data.insert(b);
+            }
+            for b in pins.written_data {
+                pinned_written.insert(b);
+            }
+        }
+
         let max_ino = inodes.keys().next_back().copied().unwrap_or(0);
         let mut w = Writer {
             sb,
@@ -308,6 +383,12 @@ impl Writer {
             dirty_inodes: BTreeSet::new(),
             dirty_extents: BTreeSet::new(),
             dirty_dirs: BTreeSet::new(),
+            snapshot: roots.snapshot,
+            snapshots,
+            dirty_snapshots: BTreeSet::new(),
+            pinned,
+            pinned_data,
+            pinned_written,
             tree_blocks,
             metadata_reserve: metadata_reserve(sb.total_blocks),
         };
@@ -408,12 +489,19 @@ impl Writer {
             }
         }
 
-        // Refcounts are authoritative and must match exactly.
+        // Refcounts are authoritative and must match exactly.  A pinned block
+        // is still allocated but is not reachable from the live roots, so it
+        // contributes one allocation reference without changing a live block's
+        // reference count.
+        for &b in &self.pinned {
+            expected.entry(b).or_insert(1);
+        }
         if expected != self.refs {
             return Err(WError::Corrupt);
         }
 
-        // Checksums cover exactly the written data blocks.
+        // Checksums cover exactly the written live data blocks plus the
+        // written data blocks retained by snapshots.
         let mut data_blocks: BTreeSet<u64> = BTreeSet::new();
         for ext in self.extents.values() {
             if ext.flags & EXTENT_UNWRITTEN != 0 {
@@ -427,6 +515,12 @@ impl Writer {
                 if data_blocks.len() > MAX_CHECKSUM_BLOCKS {
                     return Err(WError::Unsupported);
                 }
+            }
+        }
+        for &p in &self.pinned_written {
+            data_blocks.insert(p);
+            if data_blocks.len() > MAX_CHECKSUM_BLOCKS {
+                return Err(WError::Unsupported);
             }
         }
         if data_blocks.len() != self.checksums.len() {
@@ -486,7 +580,10 @@ impl Writer {
     }
 
     pub fn dirty_count(&self) -> usize {
-        self.dirty_inodes.len() + self.dirty_extents.len() + self.dirty_dirs.len()
+        self.dirty_inodes.len()
+            + self.dirty_extents.len()
+            + self.dirty_dirs.len()
+            + self.dirty_snapshots.len()
     }
 
     pub fn validate_light(&self) -> WResult<()> {
@@ -589,8 +686,12 @@ impl Writer {
         Ok(())
     }
 
-    /// Free a metadata tree block.  It must have exactly one reference.
+    /// Free a metadata tree block.  It must have exactly one reference.  A
+    /// block retained by a snapshot stays allocated at refcount 1.
     pub fn free_meta(&mut self, block: u64) -> WResult<()> {
+        if self.pinned.contains(&block) {
+            return Ok(());
+        }
         let count = self.refs_dec(block)?;
         if count != 0 {
             return Err(WError::Corrupt);
@@ -600,6 +701,9 @@ impl Writer {
     }
 
     pub fn free_data_block(&mut self, block: u64) -> WResult<()> {
+        if self.pinned.contains(&block) {
+            return Ok(());
+        }
         let count = self.refs_dec(block)?;
         if count == 0 {
             self.checksums.remove(&block);
@@ -705,6 +809,7 @@ impl Writer {
         self.dirty_inodes.clear();
         self.dirty_extents.clear();
         self.dirty_dirs.clear();
+        self.dirty_snapshots.clear();
     }
 
     pub fn extents_for(&self, ino: u64) -> Vec<(u64, Extent)> {

@@ -1,20 +1,22 @@
 //! FerrumFS2 on-disk format core.
 //!
-//! This crate is `#![no_std]` and performs no heap allocation. It implements
+//! This crate is `#![no_std]` and adds no third-party dependency. It implements
 //! the byte-level format contract in `ffs2/FORMAT.md`: superblock ring, CRC32C,
 //! variable-key 4 KiB B-tree, inode/extent/directory/free/checksum/refcount/root
-//! tree codecs, and a read-only volume view. Host CLIs add I/O and policy; the
-//! kernel glue is not part of this increment.
+//! tree codecs, and a read-only volume view. The snapshot pin walk uses the
+//! `alloc` crate so the kernel and host tools share one implementation. Host
+//! CLIs add I/O and policy; the kernel glue is outside this crate.
 //!
-//! The host-only metadata layer (`posix`, `perm`, `xattr`, `acl`, `quota`,
-//! `orphan`, `metadata`, `snapshot`, `refshare`, `gc`) adds POSIX metadata
-//! policy, Linux POSIX ACL/xattr and quota codecs, snapshot records and
-//! refcount/GC models. It is documented in `ffs2/METADATA.md` and
-//! `ffs2/SNAPSHOTS.md`; it does not persist those trees and is not a write
-//! path.
+//! The metadata layer (`posix`, `perm`, `xattr`, `acl`, `quota`, `orphan`,
+//! `metadata`, `snapshot`, `refshare`, `gc`) adds POSIX metadata policy, Linux
+//! POSIX ACL/xattr and quota codecs, snapshot records and refcount/GC models.
+//! It is documented in `ffs2/METADATA.md` and `ffs2/SNAPSHOTS.md`; snapshot
+//! records and pinning are persisted by the kernel M2 path.
 
 #![no_std]
 #![forbid(unsafe_code)]
+
+extern crate alloc;
 
 #[cfg(feature = "std")]
 extern crate std;

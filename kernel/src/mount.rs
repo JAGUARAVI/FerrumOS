@@ -12,6 +12,7 @@ use crate::fat32::{self, Fat32, FileId};
 use crate::ferrumfs::{self, Fs, FsError, Stat as FerrumStat};
 use crate::ffs2::Fs2;
 use crate::sync::IrqSpinLock;
+use ffs2_core::snapshot::SnapshotRecord;
 
 pub const MAX_MOUNTS: usize = 8;
 pub const MOUNT_PATH_MAX: usize = 96;
@@ -158,6 +159,8 @@ pub struct Summary {
     pub point_len: u8,
     pub source: [u8; MOUNT_SOURCE_MAX],
     pub source_len: u8,
+    pub snapshot: [u8; 64],
+    pub snapshot_len: u8,
     pub kind: FsKind,
     pub rw: bool,
     pub refs: u32,
@@ -172,6 +175,14 @@ impl Summary {
 
     pub fn source_str(&self) -> &str {
         core::str::from_utf8(&self.source[..self.source_len as usize]).unwrap_or("?")
+    }
+
+    pub fn snapshot_str(&self) -> Option<&str> {
+        if self.snapshot_len == 0 {
+            None
+        } else {
+            core::str::from_utf8(&self.snapshot[..self.snapshot_len as usize]).ok()
+        }
     }
 }
 
@@ -189,6 +200,8 @@ struct Mount {
     point_len: u8,
     source: [u8; MOUNT_SOURCE_MAX],
     source_len: u8,
+    snapshot: [u8; 64],
+    snapshot_len: u8,
     rw: bool,
     dev: u8,
     start_lba: u64,
@@ -210,6 +223,8 @@ impl Mount {
             point_len: 0,
             source: [0; MOUNT_SOURCE_MAX],
             source_len: 0,
+            snapshot: [0; 64],
+            snapshot_len: 0,
             rw: false,
             dev: 0,
             start_lba: 0,
@@ -374,6 +389,7 @@ pub fn create(
     rw: bool,
     host_mount: u8,
     host_file: u64,
+    snapshot: Option<&str>,
 ) -> Result<(u8, u64), Error> {
     if !point.starts_with('/') || point.len() > MOUNT_PATH_MAX - 1 {
         return Err(Error::InvalidName);
@@ -402,6 +418,22 @@ pub fn create(
         // of 4 KiB blocks cannot be addressed safely.
         return Err(Error::Invalid);
     }
+    if let Some(name) = snapshot {
+        if fs_kind != FsKind::FerrumFs2 {
+            return Err(Error::Unsupported);
+        }
+        if rw {
+            return Err(Error::ReadOnly);
+        }
+        if name.is_empty()
+            || name.len() > 64
+            || name.contains('/')
+            || name.contains('@')
+            || name.contains('\0')
+        {
+            return Err(Error::InvalidName);
+        }
+    }
     // The mount table records the requested mode.  A filesystem that cannot
     // support it fails the mount instead of silently downgrading; reads still
     // work through a separate read-only mount.
@@ -421,6 +453,7 @@ pub fn create(
                 && m.dev == vol.dev
                 && m.start_lba == vol.start_lba
                 && m.sectors == vol.sectors
+                && (snapshot.is_none() || effective_rw)
             {
                 return Err(Error::Busy);
             }
@@ -445,7 +478,10 @@ pub fn create(
                 (FsImpl::Fat(fs), root)
             }
             FsKind::FerrumFs2 => {
-                let fs = Fs2::mount(dev, effective_rw)?;
+                let fs = match snapshot {
+                    Some(name) => Fs2::mount_snapshot(dev, name.as_bytes())?,
+                    None => Fs2::mount(dev, effective_rw)?,
+                };
                 let root = fs.root_ino();
                 (FsImpl::Ffs2(fs), root)
             }
@@ -461,6 +497,12 @@ pub fn create(
         let sl = sb.len().min(MOUNT_SOURCE_MAX);
         m.source[..sl].copy_from_slice(&sb[..sl]);
         m.source_len = sl as u8;
+        if let Some(name) = snapshot {
+            let nb = name.as_bytes();
+            let nl = nb.len().min(64);
+            m.snapshot[..nl].copy_from_slice(&nb[..nl]);
+            m.snapshot_len = nl as u8;
+        }
         m.rw = effective_rw;
         m.dev = vol.dev;
         m.start_lba = vol.start_lba;
@@ -518,6 +560,17 @@ pub fn is_read_only(mount: u8) -> bool {
             .filter(|m| m.used)
             .map(|m| !m.rw)
             .unwrap_or(true)
+    }
+}
+
+/// True when the mount is a read-only view of a snapshot.
+pub fn is_snapshot(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        mnt_get(mount as usize)
+            .filter(|m| m.used)
+            .map(|m| m.snapshot_len != 0)
+            .unwrap_or(false)
     }
 }
 
@@ -670,6 +723,8 @@ pub fn summary(mount: u8) -> Option<Summary> {
             point_len: m.point_len,
             source: m.source,
             source_len: m.source_len,
+            snapshot: m.snapshot,
+            snapshot_len: m.snapshot_len,
             kind: m.kind,
             rw: m.rw,
             refs: m.refs,
@@ -859,6 +914,71 @@ pub fn ffs2_status(mount: u8) -> Option<(u64, u64, u64, u64, u64, u64)> {
         match &m.fs {
             FsImpl::Ffs2(fs) => Some(fs.statfs()),
             _ => None,
+        }
+    }
+}
+
+pub fn ffs2_snapshot_create(mount: u8, label: &[u8]) -> Result<(u64, u64), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => {
+                let rec = fs.snapshot_create(label)?;
+                Ok((rec.id, rec.generation))
+            }
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+pub fn ffs2_snapshot_delete(mount: u8, label: &[u8]) -> Result<u64, Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        // A mounted snapshot view still reads the captured blocks; deleting it
+        // would sweep them.  Require the view to be detached first.
+        for i in 1..MAX_MOUNTS {
+            let other = &*mnt_get(i).unwrap();
+            if other.used
+                && other.snapshot_len as usize == label.len()
+                && &other.snapshot[..label.len()] == label
+            {
+                return Err(Error::Busy);
+            }
+        }
+        match &mut mnt_at![mount as usize].fs {
+            FsImpl::Ffs2(fs) => fs.snapshot_delete(label),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+pub fn ffs2_snapshot_list<F>(mount: u8, f: &mut F) -> Result<usize, Error>
+where
+    F: FnMut(&SnapshotRecord) -> Result<(), Error>,
+{
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.snapshot_list(f),
+            _ => Err(Error::Unsupported),
         }
     }
 }

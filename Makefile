@@ -67,7 +67,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 test-ffs2-rw ffs2-tools test-net test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-nativejs test-dom test-security gui screenshot verify clean distclean help
 
@@ -383,10 +383,18 @@ test-ffs2: $(BIOS_IMG) ffs2-tools
 	@set -eu; python3 tests/fs/ffs2_mount_test.py
 	@echo "== FerrumFS2 kernel read-write + COW crash test"
 	@set -eu; python3 tests/fs/ffs2_rw_test.py
+	@echo "== FerrumFS2 persistent snapshots (M2)"
+	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
 
 test-ffs2-rw: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 kernel read-write + COW crash test"
 	@set -eu; python3 tests/fs/ffs2_rw_test.py
+	@echo "== FerrumFS2 persistent snapshots (M2)"
+	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
+
+test-ffs2-snap: $(BIOS_IMG) ffs2-tools
+	@echo "== FerrumFS2 persistent snapshots (M2)"
+	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
 
 test-fs-ahci: $(BIOS_IMG) hostfs
 	@echo "== AHCI/NVMe scratch mount test (q35)"
@@ -493,6 +501,7 @@ help:
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
+	@echo "  make test-ffs2-snap FerrumFS2 persistent snapshot test"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"

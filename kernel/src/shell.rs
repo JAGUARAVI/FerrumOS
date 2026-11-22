@@ -233,6 +233,9 @@ fn execute(text: &str) {
             crate::kprintln!("  ffs2write <path> <offset> <text>   offset write (exact bytes)");
             crate::kprintln!("  ffs2trunc <path> <size>            truncate/grow a FFS2 file");
             crate::kprintln!("  ffs2stat <mountpoint>              FFS2 generation/free space");
+            crate::kprintln!("  ffs2snap create <mnt> <name>       create a read-only snapshot");
+            crate::kprintln!("  ffs2snap list <mnt>                list snapshots");
+            crate::kprintln!("  ffs2snap delete <mnt> <name>       delete a snapshot and sweep pins");
             crate::kprintln!("  ffs2crash <stage>                  arm a commit power-cut marker");
             crate::kprintln!("  clear | history      terminal helpers");
             crate::kprintln!("  reboot | shutdown    power management");
@@ -421,6 +424,7 @@ fn execute(text: &str) {
         "ffs2write" => ffs2_write_cmd(text, n, &args),
         "ffs2trunc" => ffs2_trunc_cmd(n, &args),
         "ffs2stat" => ffs2_stat_cmd(n, &args),
+        "ffs2snap" => ffs2_snapshot_cmd(n, &args),
         "ffs2crash" => ffs2_crash_cmd(n, &args),
         "umount" | "unmount" => {
             if n > 1 {
@@ -700,18 +704,40 @@ fn mount_cmd_with(
         }
         i += 1;
     }
-    let volume = match crate::block::source_volume(source) {
+    let (base_source, snapshot) = match source.rsplit_once('@') {
+        Some((base, snap)) => {
+            if snap.is_empty() || snap.contains('/') {
+                crate::kprintln!("mount: invalid snapshot name '{}'", snap);
+                return;
+            }
+            (base, Some(snap))
+        }
+        None => (source, None),
+    };
+    if snapshot.is_some() {
+        if rw {
+            crate::kprintln!("mount: snapshot mounts are read-only (use ro)");
+            return;
+        }
+        if let Some(k) = kind {
+            if k != crate::mount::FsKind::FerrumFs2 {
+                crate::kprintln!("mount: snapshots are only supported by ffs2");
+                return;
+            }
+        }
+    }
+    let volume = match crate::block::source_volume(base_source) {
         Ok(v) => v,
         Err(crate::block::BlockError::NoDevice) => {
-            crate::kprintln!("mount: no such block device '{}'", source);
+            crate::kprintln!("mount: no such block device '{}'", base_source);
             return;
         }
         Err(_) => {
-            crate::kprintln!("mount: '{}' has no matching partition", source);
+            crate::kprintln!("mount: '{}' has no matching partition", base_source);
             return;
         }
     };
-    match unsafe { crate::vfs::mount_volume(volume, target, kind, rw) } {
+    match unsafe { crate::vfs::mount_volume(volume, target, kind, rw, snapshot) } {
         Ok(m) => {
             let s = crate::mount::summary(m);
             let kind = s.map(|s| s.kind.name()).unwrap_or("?");
@@ -736,23 +762,36 @@ fn mount_cmd_with(
 }
 
 fn print_mounts() {
-    crate::kprintln!("MOUNT            SOURCE       TYPE       MODE REFS   FREE/TOTAL");
+    crate::kprintln!("MOUNT            SOURCE               TYPE       MODE REFS   FREE/TOTAL");
     for i in 0..crate::mount::MAX_MOUNTS {
         let Some(s) = crate::mount::summary(i as u8) else { continue };
+        let mut srcbuf = [0u8; 96];
+        let sl = s.source_len as usize;
+        srcbuf[..sl].copy_from_slice(&s.source[..sl]);
+        let mut n = sl;
+        if let Some(snap) = s.snapshot_str() {
+            srcbuf[n] = b'@';
+            n += 1;
+            let sb = snap.as_bytes();
+            let take = sb.len().min(srcbuf.len() - n);
+            srcbuf[n..n + take].copy_from_slice(&sb[..take]);
+            n += take;
+        }
+        let src = core::str::from_utf8(&srcbuf[..n]).unwrap_or("?");
         if s.total_bytes == 0 {
             crate::kprintln!(
-                "{:<16} {:<12} {:<10} {:<4} {:<6} -",
+                "{:<16} {:<20} {:<10} {:<4} {:<6} -",
                 s.point_str(),
-                s.source_str(),
+                src,
                 s.kind.name(),
                 if s.rw { "rw" } else { "ro" },
                 s.refs
             );
         } else {
             crate::kprintln!(
-                "{:<16} {:<12} {:<10} {:<4} {:<6} {}M/{}M",
+                "{:<16} {:<20} {:<10} {:<4} {:<6} {}M/{}M",
                 s.point_str(),
-                s.source_str(),
+                src,
                 s.kind.name(),
                 if s.rw { "rw" } else { "ro" },
                 s.refs,
@@ -1247,6 +1286,80 @@ fn ffs2_stat_cmd(n: usize, args: &[&str; 16]) {
             pending
         ),
         None => crate::kprintln!("ffs2stat: {} is not an FFS2 mount", point),
+    }
+}
+
+fn ffs2_snapshot_cmd(n: usize, args: &[&str; 16]) {
+    if n < 3 {
+        crate::kprintln!("usage: ffs2snap create|list|delete <mountpoint> [name]");
+        return;
+    }
+    let op = args[1];
+    let point = args[2];
+    let Some(mount) = crate::mount::find(point) else {
+        crate::kprintln!("ffs2snap: {} is not a mount point", point);
+        return;
+    };
+    match op {
+        "list" => {
+            if n != 3 {
+                crate::kprintln!("usage: ffs2snap list <mountpoint>");
+                return;
+            }
+            crate::kprintln!("ID       GEN      STATE   ROOT  LABEL");
+            let mut count = 0usize;
+            let r = crate::mount::ffs2_snapshot_list(mount, &mut |rec| {
+                let label = core::str::from_utf8(&rec.label[..rec.label_len as usize])
+                    .unwrap_or("?");
+                crate::kprintln!(
+                    "{:<8} {:<8} {:<7} {:<5} {}",
+                    rec.id,
+                    rec.generation,
+                    if rec.state == 0 {
+                        "live"
+                    } else {
+                        "other"
+                    },
+                    rec.root_ino,
+                    label
+                );
+                count += 1;
+                Ok(())
+            });
+            match r {
+                Ok(_) => crate::kprintln!("ffs2snap: {} snapshot(s)", count),
+                Err(e) => crate::kprintln!("ffs2snap: list: {:?}", e),
+            }
+        }
+        "create" => {
+            if n != 4 {
+                crate::kprintln!("usage: ffs2snap create <mountpoint> <name>");
+                return;
+            }
+            let name = args[3];
+            match crate::mount::ffs2_snapshot_create(mount, name.as_bytes()) {
+                Ok((id, generation)) => {
+                    crate::kprintln!("ffs2snap: created id={} gen={} name={}", id, generation, name)
+                }
+                Err(e) => crate::kprintln!("ffs2snap: create {}: {:?}", name, e),
+            }
+        }
+        "delete" => {
+            if n != 4 {
+                crate::kprintln!("usage: ffs2snap delete <mountpoint> <name>");
+                return;
+            }
+            let name = args[3];
+            match crate::mount::ffs2_snapshot_delete(mount, name.as_bytes()) {
+                Ok(freed) => crate::kprintln!(
+                    "ffs2snap: deleted {} (reclaimed {} blocks)",
+                    name,
+                    freed
+                ),
+                Err(e) => crate::kprintln!("ffs2snap: delete {}: {:?}", name, e),
+            }
+        }
+        other => crate::kprintln!("ffs2snap: unknown operation '{}'", other),
     }
 }
 

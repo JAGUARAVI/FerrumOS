@@ -801,6 +801,7 @@ pub unsafe fn mount_volume(
     point: &str,
     kind: Option<FsKind>,
     rw: bool,
+    snapshot: Option<&str>,
 ) -> Result<u8, Error> {
     let mut pbuf = [0u8; PATH_MAX];
     let point = point_str(point, &mut pbuf)?;
@@ -820,7 +821,7 @@ pub unsafe fn mount_volume(
         }
         Err(e) => return Err(e),
     };
-    let result = mount_here(idx, volume, point, kind, rw);
+    let result = mount_here(idx, volume, point, kind, rw, snapshot);
     if result.is_err() && created {
         let _ = unlink_result(point);
     }
@@ -833,6 +834,7 @@ unsafe fn mount_here(
     point: &str,
     kind: Option<FsKind>,
     rw: bool,
+    snapshot: Option<&str>,
 ) -> Result<u8, Error> {
     if !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
@@ -860,7 +862,7 @@ unsafe fn mount_here(
     let mut sbuf = [0u8; 24];
     let source = block_source(volume, &mut sbuf)?;
     let host_file = nodes_at![idx as usize].file_id;
-    let (m, root_id) = mount::create(point, &source, kind, rw, host_mount, host_file)?;
+    let (m, root_id) = mount::create(point, &source, kind, rw, host_mount, host_file, snapshot)?;
     let st = match mount::stat(m, root_id) {
         Ok(st) => st,
         Err(e) => {
@@ -921,8 +923,13 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
         return Err(Error::Busy);
     }
     let root_id = mount::root_id(m).ok_or(Error::Corrupt)?;
-    if !mount::dir_is_empty(m, root_id)? {
-        return Err(Error::Busy);
+    // A writable or ordinary read-only mount must be empty before detaching so
+    // no data is hidden.  A snapshot view may still expose files; detaching it
+    // is safe because it is read-only and no live tree is hidden.
+    if !mount::is_read_only(m) || !mount::is_snapshot(m) {
+        if !mount::dir_is_empty(m, root_id)? {
+            return Err(Error::Busy);
+        }
     }
     let (host_mount, host_file) = mount::host_info(m).ok_or(Error::Corrupt)?;
     mount::remove(m)?;
@@ -956,7 +963,7 @@ pub unsafe fn mount_boot() -> bool {
     crate::block::init();
     let mut any = false;
     if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUMFS) {
-        match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true) {
+        match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true, None) {
             Ok(m) => {
                 any = true;
                 let s = mount::summary(m);
@@ -982,7 +989,7 @@ pub unsafe fn mount_boot() -> bool {
             crate::kprintln!("  esp: type 0xEF partition is not a valid FAT32 volume; skipped");
             return any;
         }
-        match mount_volume(vol, "/esp", Some(FsKind::Fat32), false) {
+        match mount_volume(vol, "/esp", Some(FsKind::Fat32), false, None) {
             Ok(_) => {
                 any = true;
                 if let Some(s) = mount::summary(mount::find("/esp").unwrap_or(0)) {
