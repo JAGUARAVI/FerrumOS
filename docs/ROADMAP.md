@@ -146,12 +146,12 @@ headless → DRM backend → Hyprland → GTK/Firefox.
 
 Status (2026-11-22): G0–G3 (threads/futex, high mmap, AF_UNIX+memfd,
 epoll/eventfd/timerfd) are verified.  G4 evdev/devtmpfs is **merged**
-(`2114fb5e`) and G5 DRM/KMS M1 is **merged** (`5e13e1c6`; virtio-gpu
-`/dev/dri/card0`, dumb buffers, mmap, page flip, QMP-verified scanout).  G6
-(minimal `wl_shm` compositor) is next.  G6–G10 (wl_shm
-compositor, Weston/Sway, GTK, Hyprland, windowed Firefox) are not started.
-There is no Wayland, GBM, EGL, libinput, D-Bus/logind or Hyprland support on
-main yet; the native desktop is not a Wayland compositor.
+(`2114fb5e`), G5 DRM/KMS M1 is **merged** (`5e13e1c6`), and G6 minimal
+`wl_shm` Wayland compositor is **merged** (`8fd26159`; wire-level Linux-ABI
+compositor, QMP-verified scanout/input, two clients, no-DRM fallback).  G7–G10
+(Weston/Sway, GTK, Hyprland, windowed Firefox) are not started.  There is no
+GBM, EGL/GLES, libinput, D-Bus/logind, X11/XWayland or toolkit support on main
+yet; the native desktop is not a Wayland compositor.
 
 ## P4 — SMP and memory
 

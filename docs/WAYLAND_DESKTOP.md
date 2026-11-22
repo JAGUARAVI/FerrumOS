@@ -136,7 +136,7 @@ be called done.
 | G3 | epoll/eventfd/timerfd | **PASS** — one process multiplexes a pipe, timer and socket; no busy loop |
 | G4 | evdev + udev | evdev **PASS and merged** (`2114fb5e`); udev/netlink still absent |
 | G5 | DRM dumb buffer | **PASS and merged** (`5e13e1c6`) — virtio-gpu 1280x800 dumb buffer, mmap, SETCRTC/DIRTYFB/flip, QMP-verified quadrants |
-| G6 | minimal Wayland compositor | not started — `weston-simple-shm` (or a wl_shm test client) connects over `$XDG_RUNTIME_DIR/wayland-0` and draws |
+| G6 | minimal Wayland compositor | **PASS and merged** (`8fd26159`) — hand-written `wl_shm`/xdg-shell wire server; QMP-verified 1280x800 composited client pixels, two clients, scale/attach, evdev input and no-DRM fallback; Linux-ABI static compositor/client |
 | G7 | Weston/Sway | not started — compositor starts headless, then with the DRM backend, at 1024x768 |
 | G8 | GTK3 | not started — `gtk3-demo` or a GTK hello window maps and paints |
 | G9 | Hyprland | not started — Hyprland creates an output and accepts a terminal client |
