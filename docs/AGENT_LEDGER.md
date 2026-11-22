@@ -13,8 +13,9 @@ HTTP/2 browser transport (`http2`), Rust virtio-blk/virtio-net drivers
 (`virtio`), the file-backed page-cache/demand-mapping stream (`pagecache`),
 the native D-Bus broker/client (`dbus`), SMP/AP bring-up (`smp`), native
 shell line editing/persistent history (`shell2`), the native service
-supervisor/`svc` CLI (`svcd`), and the fully native browser DOM/HTML/CSS/JS
-engine (`nativebrowser`).  The shipping browser and its engine are native-ABI
+supervisor/`svc` CLI (`svcd`), the fully native browser DOM/HTML/CSS/JS
+engine (`nativebrowser`), and a read-only Linux `/proc` compatibility
+layer (`procfs`).  The shipping browser and its engine are native-ABI
 only; Blitz is an experimental Linux-ABI reference renderer and is not linked
 into the browser.  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
 paging/COW, native Wayland, shell job control, IPv6 loopback, modern Linux
