@@ -107,6 +107,10 @@ expect:(?i)Mem:
 run /bin/ps
 expect:(?i)(PID|init|shell)
 
+# Native network interface status.
+run /bin/ifconfig
+expect:(?i)(eth0|inet|10\.0\.2\.15)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
