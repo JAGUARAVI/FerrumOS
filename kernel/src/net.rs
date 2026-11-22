@@ -4,10 +4,11 @@
 //! polls the NIC and sleeps between attempts, so the scheduler and timer keep
 //! running for other tasks.
 //!
-//! Addressing is static, matching QEMU's user-mode network (`-nic user`):
-//! guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3. QEMU fixes those
-//! addresses, so DHCP would buy nothing here; a DHCP client is deliberately
-//! not implemented.
+//! Boot defaults to QEMU user-mode networking (guest 10.0.2.15/24, gateway
+//! 10.0.2.2, DNS 10.0.2.3) so the test image works without extra setup.  The
+//! `dhcp` shell command performs a real DHCP DISCOVER/OFFER/REQUEST/ACK cycle
+//! and replaces those addresses at runtime; that is the path used on physical
+//! hardware or any network with a DHCP server.
 //!
 //! Concurrency: a single `IrqSpinLock` protects the device and the socket
 //! table. It is never held across a sleep; poll/transmit hold it only for the
@@ -37,6 +38,18 @@ const ARP_TTL_MS: u32 = 60_000;
 const TCP_MSS: usize = 1200;
 const TCP_RETRANSMIT_MS: u32 = 1000;
 const HTTP_BUF: usize = 4096;
+
+// DHCP client (RFC 2131/2132): UDP 68 -> 67, BOOTP broadcast.
+const DHCP_CLIENT_PORT: u16 = 68;
+const DHCP_SERVER_PORT: u16 = 67;
+const DHCP_BUF: usize = 576;
+const DHCP_MIN_LEN: usize = 244;
+const DHCP_MAGIC: [u8; 4] = [99, 130, 83, 99];
+const DHCP_DISCOVER: u8 = 1;
+const DHCP_OFFER: u8 = 2;
+const DHCP_REQUEST: u8 = 3;
+const DHCP_ACK: u8 = 5;
+const DHCP_NAK: u8 = 6;
 
 const TCP_FIN: u8 = 0x01;
 const TCP_SYN: u8 = 0x02;
@@ -138,6 +151,9 @@ struct NetState {
     dns_id: u16,
     dns_rx_len: u16,
     dns_rx: [u8; 512],
+    dhcp_rx_len: u16,
+    dhcp_rx: [u8; DHCP_BUF],
+    dhcp_lease: bool,
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
@@ -167,6 +183,9 @@ impl NetState {
             dns_id: 0,
             dns_rx_len: 0,
             dns_rx: [0; 512],
+            dhcp_rx_len: 0,
+            dhcp_rx: [0; DHCP_BUF],
+            dhcp_lease: false,
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
@@ -596,6 +615,271 @@ fn send_ip(n: &mut NetState, dst: u32, proto: u8, payload: &[u8]) -> Result<(), 
     Ok(())
 }
 
+/// Transmit an IPv4 packet with an explicit source address and next-hop MAC.
+/// Used by DHCP before the interface owns an address (src 0.0.0.0, broadcast).
+fn send_ip_raw(
+    n: &mut NetState,
+    dst_mac: [u8; 6],
+    src: u32,
+    dst: u32,
+    proto: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    if payload.len() + 34 > MAX_FRAME {
+        return Err(NetError::FrameTooLarge);
+    }
+    let mut frame = [0u8; MAX_FRAME];
+    frame[0..6].copy_from_slice(&dst_mac);
+    frame[6..12].copy_from_slice(&n.mac);
+    wr16(&mut frame, 12, ETH_IP);
+    let hlen = ip_header(n, &mut frame[14..], src, dst, proto, payload.len());
+    frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
+    let total = 14 + hlen + payload.len();
+    n.dev.transmit(&frame[..total])?;
+    n.tx_packets += 1;
+    n.tx_bytes += total as u64;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// DHCP client (RFC 2131/2132)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct DhcpReply {
+    msg_type: u8,
+    yiaddr: u32,
+    server: u32,
+    mask: u32,
+    gw: u32,
+    dns: u32,
+}
+
+impl DhcpReply {
+    const fn empty() -> Self {
+        DhcpReply {
+            msg_type: 0,
+            yiaddr: 0,
+            server: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+        }
+    }
+}
+
+fn dhcp_send(xid: u32, msg_type: u8, requested: u32, server: u32) -> bool {
+    with_net(|n| {
+        if !n.present {
+            return false;
+        }
+        let mut pkt = [0u8; 300];
+        pkt[0] = 1; // BOOTREQUEST
+        pkt[1] = 1; // Ethernet
+        pkt[2] = 6; // hardware address length
+        wr32(&mut pkt, 4, xid);
+        wr16(&mut pkt, 10, 0x8000); // ask the server to broadcast the reply
+        pkt[28..34].copy_from_slice(&n.mac);
+        pkt[236..240].copy_from_slice(&DHCP_MAGIC);
+        let mut o = 240;
+        pkt[o] = 53; // message type
+        pkt[o + 1] = 1;
+        pkt[o + 2] = msg_type;
+        o += 3;
+        pkt[o] = 61; // client identifier: 01 + MAC
+        pkt[o + 1] = 7;
+        pkt[o + 2] = 1;
+        pkt[o + 3..o + 9].copy_from_slice(&n.mac);
+        o += 9;
+        pkt[o] = 55; // parameter request list: mask, router, DNS
+        pkt[o + 1] = 3;
+        pkt[o + 2] = 1;
+        pkt[o + 3] = 3;
+        pkt[o + 4] = 6;
+        o += 5;
+        if msg_type == DHCP_REQUEST {
+            pkt[o] = 50; // requested address
+            pkt[o + 1] = 4;
+            wr32(&mut pkt, o + 2, requested);
+            o += 6;
+            pkt[o] = 54; // selected server
+            pkt[o + 1] = 4;
+            wr32(&mut pkt, o + 2, server);
+            o += 6;
+        }
+        pkt[o] = 255;
+        o += 1;
+
+        let mut udp = [0u8; 308];
+        wr16(&mut udp, 0, DHCP_CLIENT_PORT);
+        wr16(&mut udp, 2, DHCP_SERVER_PORT);
+        wr16(&mut udp, 4, (8 + o) as u16);
+        wr16(&mut udp, 6, 0);
+        udp[8..8 + o].copy_from_slice(&pkt[..o]);
+        let mut c = pseudo_checksum(0, 0xffff_ffff, IP_UDP, (8 + o) as u16, &udp[..8 + o]);
+        if c == 0 {
+            c = 0xffff; // UDP zero means "no checksum"; use all ones instead
+        }
+        wr16(&mut udp, 6, c);
+        send_ip_raw(n, MAC_BCAST, 0, 0xffff_ffff, IP_UDP, &udp[..8 + o]).is_ok()
+    })
+}
+
+fn dhcp_parse(pkt: &[u8], xid: u32, mac: &[u8; 6]) -> Option<DhcpReply> {
+    if pkt.len() < DHCP_MIN_LEN || pkt[0] != 2 || rd32(pkt, 4) != xid {
+        return None;
+    }
+    if pkt[28..34] != mac[..] || pkt[236..240] != DHCP_MAGIC {
+        return None;
+    }
+    let mut r = DhcpReply {
+        msg_type: 0,
+        yiaddr: rd32(pkt, 16),
+        server: 0,
+        mask: 0,
+        gw: 0,
+        dns: 0,
+    };
+    let mut i = 240;
+    while i < pkt.len() {
+        let code = pkt[i];
+        i += 1;
+        if code == 0 {
+            continue;
+        }
+        if code == 255 || i >= pkt.len() {
+            break;
+        }
+        let len = pkt[i] as usize;
+        i += 1;
+        if len == 0 || i + len > pkt.len() {
+            continue;
+        }
+        let v = &pkt[i..i + len];
+        match code {
+            53 if len >= 1 => r.msg_type = v[0],
+            54 if len >= 4 => r.server = rd32(v, 0),
+            1 if len >= 4 => r.mask = rd32(v, 0),
+            3 if len >= 4 => r.gw = rd32(v, 0),
+            6 if len >= 4 => r.dns = rd32(v, 0),
+            _ => {}
+        }
+        i += len;
+    }
+    if r.msg_type == 0 {
+        None
+    } else {
+        Some(r)
+    }
+}
+
+fn dhcp_recv(out: &mut [u8]) -> Option<usize> {
+    with_net(|n| {
+        if n.dhcp_rx_len == 0 {
+            return None;
+        }
+        let len = (n.dhcp_rx_len as usize).min(out.len());
+        out[..len].copy_from_slice(&n.dhcp_rx[..len]);
+        n.dhcp_rx_len = 0;
+        Some(len)
+    })
+}
+
+fn dhcp_wait(
+    xid: u32,
+    mac: [u8; 6],
+    want: u8,
+    timeout_ms: u32,
+    reply: &mut DhcpReply,
+) -> Result<(), &'static str> {
+    let start = now_ms();
+    let mut buf = [0u8; DHCP_BUF];
+    loop {
+        if let Some(len) = dhcp_recv(&mut buf) {
+            if let Some(r) = dhcp_parse(&buf[..len], xid, &mac) {
+                if r.msg_type == want {
+                    *reply = r;
+                    return Ok(());
+                }
+                if r.msg_type == DHCP_NAK {
+                    return Err("DHCP server sent NAK");
+                }
+            }
+        }
+        if now_ms().wrapping_sub(start) >= timeout_ms {
+            return Err("DHCP timeout");
+        }
+        poll();
+        crate::sched::sleep_ms(5);
+    }
+}
+
+/// Run a complete DHCP DISCOVER/OFFER/REQUEST/ACK exchange and apply the
+/// lease. Returns `(ip, mask, gateway, dns)` as big-endian IPv4 words.
+pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    if !present() {
+        return Err("networking disabled (no e1000 NIC)");
+    }
+    if !link_up() {
+        return Err("network link is down");
+    }
+    let mac = with_net(|n| n.mac);
+    let xid = entropy32();
+    let per_attempt = (timeout_ms / 3).max(300);
+    let timeout = timeout_ms.max(1000);
+
+    let mut offer = DhcpReply::empty();
+    let mut got_offer = false;
+    for _ in 0..3 {
+        if !dhcp_send(xid, DHCP_DISCOVER, 0, 0) {
+            return Err("could not transmit DHCP DISCOVER");
+        }
+        if dhcp_wait(xid, mac, DHCP_OFFER, per_attempt, &mut offer).is_ok() {
+            got_offer = true;
+            break;
+        }
+    }
+    if !got_offer || offer.yiaddr == 0 {
+        return Err("no DHCP offer (no server or broadcast blocked)");
+    }
+
+    if !dhcp_send(xid, DHCP_REQUEST, offer.yiaddr, offer.server) {
+        return Err("could not transmit DHCP REQUEST");
+    }
+    let mut ack = DhcpReply::empty();
+    dhcp_wait(xid, mac, DHCP_ACK, timeout, &mut ack)?;
+    if ack.yiaddr == 0 {
+        return Err("DHCP ACK carried no address");
+    }
+
+    let mask = if ack.mask != 0 {
+        ack.mask
+    } else if offer.mask != 0 {
+        offer.mask
+    } else {
+        ipv4(255, 255, 255, 0)
+    };
+    let gw = if ack.gw != 0 { ack.gw } else { offer.gw };
+    let dns = if ack.dns != 0 { ack.dns } else { offer.dns };
+    with_net(|n| {
+        n.ip = ack.yiaddr;
+        n.mask = mask;
+        n.gw = gw;
+        n.dns = dns;
+        n.dhcp_lease = true;
+        n.dhcp_rx_len = 0;
+        for a in n.arp.iter_mut() {
+            a.valid = false;
+        }
+    });
+    Ok((ack.yiaddr, mask, gw, dns))
+}
+
+/// True after a successful DHCP lease in this boot.
+pub fn dhcp_leased() -> bool {
+    with_net(|n| n.dhcp_lease)
+}
+
 fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
     if data.len() < 8 {
         return;
@@ -819,7 +1103,7 @@ fn send_tcp_flags(
     send_tcp_seg(n, sock_idx, seq, ack, flags, payload)
 }
 
-fn handle_udp(n: &mut NetState, src: u32, data: &[u8]) {
+fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     if data.len() < 8 {
         return;
     }
@@ -830,11 +1114,18 @@ fn handle_udp(n: &mut NetState, src: u32, data: &[u8]) {
         return;
     }
     if rd16(data, 6) != 0 {
-        if pseudo_checksum(src, n.ip, IP_UDP, len as u16, &data[..len]) != 0 {
+        // The pseudo-header destination is the IP destination, which is not
+        // always our unicast address: DHCP replies are broadcast.
+        if pseudo_checksum(src, dst, IP_UDP, len as u16, &data[..len]) != 0 {
             return;
         }
     }
     let payload = &data[8..len];
+    if dport == DHCP_CLIENT_PORT && sport == DHCP_SERVER_PORT {
+        let take = payload.len().min(n.dhcp_rx.len());
+        n.dhcp_rx[..take].copy_from_slice(&payload[..take]);
+        n.dhcp_rx_len = take as u16;
+    }
     if n.dns_port != 0
         && dport == n.dns_port
         && sport == 53
@@ -993,13 +1284,21 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
         return; // fragmented packet: unsupported
     }
     let dst = rd32(ip, 16);
-    if dst != n.ip && dst != 0xffff_ffff {
+    // DHCP replies may be broadcast or unicast to the address being offered,
+    // which is not `n.ip` yet; accept UDP port 68 in that case and let the
+    // transaction ID / chaddr checks reject other clients' leases.
+    let udp_dport = if ip[9] == IP_UDP && total >= 28 {
+        rd16(ip, 22)
+    } else {
+        0
+    };
+    if dst != n.ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
         return;
     }
     let src = rd32(ip, 12);
     match ip[9] {
         IP_ICMP => handle_icmp(n, src, &ip[20..total]),
-        IP_UDP => handle_udp(n, src, &ip[20..total]),
+        IP_UDP => handle_udp(n, src, dst, &ip[20..total]),
         IP_TCP => handle_tcp(n, src, &ip[20..total]),
         _ => {}
     }

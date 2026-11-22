@@ -5,6 +5,7 @@ Boots a copy of the disk image with `-nic user,model=e1000`, connects to the
 serial console, and drives the shell:
 
     net
+    dhcp
     ping 10.0.2.2
     http http://10.0.2.2:<port>/
     resolve example.com
@@ -382,6 +383,23 @@ def main(argv=None) -> int:
             failures.append("net: MAC address missing")
         if not re.search(r"rx\s+\d+ packets", out) or not re.search(r"tx\s+\d+ packets", out):
             failures.append("net: counters missing")
+
+        # ---- dhcp ------------------------------------------------------------
+        out = serial.run("dhcp", args.cmd_timeout)
+        transcript.append("\n### command: dhcp\n" + out)
+        if "DHCP-OK" not in out:
+            failures.append("dhcp: no DHCP-OK (lease failed)")
+        elif not re.search(r"ip\s+10\.0\.2\.15\b", out):
+            failures.append("dhcp: lease did not contain 10.0.2.15")
+        else:
+            if not re.search(r"gw\s+10\.0\.2\.2\b", out):
+                warnings.append("dhcp: lease has no expected gateway 10.0.2.2")
+            if not re.search(r"dns\s+10\.0\.2\.3\b", out):
+                warnings.append("dhcp: lease has no expected DNS 10.0.2.3")
+            out = serial.run("net", args.cmd_timeout)
+            transcript.append("\n### command: net (after dhcp)\n" + out)
+            if "dhcp leased" not in out:
+                failures.append("net: DHCP lease flag missing after dhcp")
 
         # ---- ping ------------------------------------------------------------
         out = serial.run("ping 10.0.2.2", args.cmd_timeout)

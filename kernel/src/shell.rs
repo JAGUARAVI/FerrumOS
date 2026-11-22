@@ -437,6 +437,7 @@ fn execute(text: &str) {
         "bench" => crate::bench::run_all(),
         "selftest" => self_test(),
         "net" => net_info(),
+        "dhcp" => dhcp_cmd(),
         "nvme" => crate::nvme::command(&args[1..n]),
         "usb" => crate::usb::shell_info(),
         "ahci" => crate::ahci::shell(&args[..n]),
@@ -1184,6 +1185,9 @@ fn net_info() {
     print_ip("mask", info.mask);
     print_ip("gw", info.gw);
     print_ip("dns", info.dns);
+    if crate::net::dhcp_leased() {
+        crate::kprintln!("  dhcp leased");
+    }
     crate::kprintln!(
         "  rx   {} packets, {} bytes",
         info.rx_packets,
@@ -1194,6 +1198,24 @@ fn net_info() {
         info.tx_packets,
         info.tx_bytes
     );
+}
+
+fn dhcp_cmd() {
+    if !crate::net::present() {
+        crate::kprintln!("dhcp: networking disabled (no e1000 NIC)");
+        return;
+    }
+    crate::kprintln!("dhcp: sending DISCOVER");
+    match crate::net::dhcp(8000) {
+        Ok((ip, mask, gw, dns)) => {
+            print_ip("ip", ip);
+            print_ip("mask", mask);
+            print_ip("gw", gw);
+            print_ip("dns", dns);
+            crate::kprintln!("DHCP-OK");
+        }
+        Err(e) => crate::kprintln!("dhcp: {}", e),
+    }
 }
 
 fn ping_cmd(arg: &str) {
