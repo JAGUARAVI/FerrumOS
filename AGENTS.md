@@ -168,10 +168,14 @@ The user's explicit steering for this repository:
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
   demand-paged with zero-fill faults and COW `fork` (A66,
-  `docs/DEMAND_PAGING.md`); file-backed maps stay eager. Glibc pthreads work
-  (clone/futex/TLS), but signals are stubs; epoll/eventfd/timerfd, `fork`,
-  MAP_SHARED, X11/Wayland/GTK are partial or absent. Firefox and Zen do **not** run; do not claim they
-  do. The measured blocker evidence is in
+  `docs/DEMAND_PAGING.md`); file-backed maps stay eager and there is no page
+  cache yet. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
+  wait4, basic signals, pipes/poll, epoll (level, edge and one-shot),
+  eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
+  PTY/job-control are implemented; strict seccomp and
+  `PR_SET_NO_NEW_PRIVS` exist, but filter BPF, namespaces, X11/GTK and a
+  file-backed page cache are absent. Firefox and Zen do **not** run; do not
+  claim they do. The measured blocker evidence is in
   `compat/docs/FIREFOX_FEASIBILITY.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
@@ -196,15 +200,23 @@ The user's explicit steering for this repository:
   Linux `set*id`/`get*id`/groups/umask/chmod/chown syscalls; VFS X/R/W checks
   with sticky directories and root execute-bit semantics.  FerrumFS1 stores
   uid/gid in reserved inode bytes, FFS2 uses its A28 inode codec, FAT32 cannot
-  persist metadata, and memfs/initrd metadata is volatile.  There are no
-  capabilities, ACLs, xattrs, quotas, login or user database.  See
-  `docs/CREDENTIALS.md`; test with `tests/linux/perm_probe.c`.
+  persist metadata, and memfs/initrd metadata is volatile.  `/etc/passwd`,
+  `/etc/group` and NSS `files` are read-only initrd data.  There are no
+  capabilities, ACLs, xattrs, quotas, login/su/PAM/shadow or writable user
+  database.  See `docs/CREDENTIALS.md`; test with `tests/linux/perm_probe.c`
+  and `tests/linux/passwd_probe.c`.
+- Freestanding native userland now includes `id`, `whoami`, `date`, `uname`,
+  `env`, `sleep`, `df`, `free`, `ps`, `ifconfig`, `hostname`, `uptime`,
+  `mount` and `umount` in addition to the shell, browser and probes.  These
+  use only the native ABI and are covered by the serial suite where listed.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
   A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/
-  timerfd and `sendfile` on the dynamic fd table. Interactive job control and
-  PTY signal delivery (`VINTR`/`VSTOP`, SIGWINCH) remain missing. Shell
-  research: `docs/SHELLS.md`; process ABI: `docs/PROCESS_ABI.md`.
+  timerfd and `sendfile` on the dynamic fd table. Native PTY/session/signal
+  and interactive job control (`jobs`/`fg`/`bg`/`kill %n`, Ctrl-Z,
+  `wait_status`) are merged (A55/A65); line editing and persistent history
+  are the next shell gap. Shell research: `docs/SHELLS.md`; process ABI:
+  `docs/PROCESS_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. HTTPS is implemented with
@@ -313,11 +325,13 @@ The user's explicit steering for this repository:
   (the `double_indirect` word is at inode offset `0x48` so old images remain
   mountable).  FFS2 supports >256 MiB files and COW snapshots; neither format
   has a journal.
-- `/disk` is the FerrumFS mount; the initrd is read-only and `/tmp` is
-  heap-backed; the VFS itself is capped at **1024 nodes**. `make hostfs` then
-  `hostfs --image IMG --put HOST GUEST` or `--get GUEST HOST` edits/inspects
-  images. `hostfs` takes a raw FerrumFS image, not the partitioned disk image:
-  copy `build/ferrumfs.img` first. `make test-fs` uses `-M pc` because the ATA
+- `/disk` is the persistent filesystem mount (FFS2 by default; FerrumFS1,
+  FAT32 or FFS2 scratch volumes mount through the table); the initrd is
+  read-only and `/tmp` is heap-backed; the VFS itself is capped at **1024
+  nodes**. `make hostfs` then `hostfs --image IMG --put HOST GUEST` or
+  `--get GUEST HOST` edits/inspects **FerrumFS1** images. It takes a raw
+  FerrumFS1 image, not the partitioned disk image: copy `build/ferrumfs.img`
+  first. Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for FFS2 images. `make test-fs` uses `-M pc` because the ATA
   PIO driver needs the i440fx primary IDE; the q35 `make run` path may not
   expose a drive. `make clean` keeps `build/ferrumfs.img`; **delete
   `build/ferrumfs.img` and the two `build/ferrum-*.img` files** after an FS
