@@ -145,7 +145,11 @@ fn config() -> Result<&'static ClientConfig, TlsError> {
         .map_err(|e| TlsError::new(E_CONFIG, alloc::format!("TLS config: {e}").as_bytes()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = alloc::vec![b"http/1.1".to_vec()];
+    // Offer HTTP/2 first and HTTP/1.1 as the fallback.  The server's
+    // selection is exposed by `TlsConn::alpn_protocol`; the transport is
+    // chosen after the handshake and never changed afterwards.  ALPN is not
+    // a downgrade mechanism: a verified `h2` handshake stays h2.
+    cfg.alpn_protocols = alloc::vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     cfg.enable_early_data = false;
     let leaked: &'static ClientConfig = {
         let boxed = Arc::new(cfg);
@@ -346,17 +350,32 @@ impl TlsConn {
             discard = d;
             match state.map_err(tls_error)? {
                 ConnectionState::ReadTraffic(mut traffic) => {
+                    let before = plain.len();
+                    let mut got = false;
                     while let Some(record) = traffic.next_record() {
                         let AppDataRecord {
                             discard: extra,
                             payload,
                         } = record.map_err(tls_error)?;
                         discard += extra;
+                        if !payload.is_empty() {
+                            got = true;
+                        }
                         if plain.len() + payload.len() <= PLAIN_CAP {
                             plain.extend_from_slice(payload);
                         }
                     }
-                    act = Act::Again;
+                    // If this state produced no application bytes and the
+                    // input buffer is drained, ask for more records.  The
+                    // previous unconditional `Again` spun 4096 times and
+                    // failed with "state machine did not converge" whenever
+                    // a large body needed a second read after the first
+                    // plaintext buffer was consumed.
+                    act = if (got && plain.len() > before) || discard > 0 {
+                        Act::Again
+                    } else {
+                        Act::Recv
+                    };
                 }
                 ConnectionState::EncodeTlsData(mut enc) => {
                     // rustls may emit several handshake chunks before asking
@@ -406,7 +425,7 @@ impl TlsConn {
                         } else {
                             act = Act::Done;
                         }
-                    } else if self.inbuf.len() > discard {
+                    } else if discard > 0 {
                         act = Act::Again;
                     } else {
                         act = Act::Recv;

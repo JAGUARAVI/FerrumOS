@@ -41,6 +41,16 @@ pub const E_DOWNGRADE: u8 = 10;
 
 pub const MAX_BODY: usize = 1024 * 1024;
 
+/// Application protocol actually used for the last response.  Plain HTTP is
+/// always HTTP/1.1; HTTPS reflects the ALPN result.  There is no h2c.
+pub const PROTO_NONE: u8 = 0;
+pub const PROTO_H1: u8 = 1;
+pub const PROTO_H2: u8 = 2;
+
+const ALPN_H1: u8 = 1;
+const ALPN_H2: u8 = 2;
+const ALPN_UNKNOWN: u8 = 3;
+
 #[derive(Clone, Copy)]
 pub struct HttpUrl {
     pub host: [u8; 128],
@@ -105,6 +115,7 @@ pub struct HttpOutcome {
     pub tls_msg: [u8; 200],
     pub tls_len: usize,
     pub tls_version: u8, // 12 or 13 when the handshake completed
+    pub proto: u8,       // PROTO_*: application protocol for the response
 }
 
 impl HttpOutcome {
@@ -126,6 +137,15 @@ impl HttpOutcome {
             tls_msg: [0; 200],
             tls_len: 0,
             tls_version: 0,
+            proto: PROTO_NONE,
+        }
+    }
+
+    pub fn proto_name(&self) -> &'static [u8] {
+        match self.proto {
+            PROTO_H2 => b"h2",
+            PROTO_H1 => b"http/1.1",
+            _ => b"none",
         }
     }
     pub fn content_type(&self) -> &[u8] {
@@ -369,6 +389,7 @@ struct Conn {
     #[cfg(ferrum_https)]
     tls_err: Option<TlsFailure>,
     version: u8,
+    alpn: u8,
 }
 
 impl Conn {
@@ -394,6 +415,7 @@ impl Conn {
                 #[cfg(ferrum_https)]
                 tls_err: None,
                 version: 0,
+                alpn: 0,
             });
         }
         #[cfg(ferrum_https)]
@@ -409,11 +431,22 @@ impl Conn {
             return match ferrum_tls::TlsConn::connect(fd, url.host(), tls_send, tls_recv) {
                 Ok(t) => {
                     let version = t.protocol_version();
+                    // ALPN decides the application protocol; it never
+                    // changes after the handshake.  A server selecting a
+                    // protocol we did not offer is a hard failure (rustls
+                    // normally rejects that itself).
+                    let alpn = match t.alpn_protocol() {
+                        Some(b"h2") => ALPN_H2,
+                        Some(b"http/1.1") => ALPN_H1,
+                        None => 0,
+                        Some(_) => ALPN_UNKNOWN,
+                    };
                     Ok(Conn {
                         fd,
                         tls: Some(t),
                         tls_err: None,
                         version,
+                        alpn,
                     })
                 }
                 Err(e) => {
@@ -490,6 +523,21 @@ impl Conn {
         }
         crate::close(self.fd);
         self.fd = usize::MAX;
+    }
+}
+
+#[cfg(ferrum_https)]
+impl crate::http2::Io for Conn {
+    fn send_all(&mut self, data: &[u8]) -> bool {
+        Conn::send_all(self, data)
+    }
+
+    fn recv(&mut self, out: &mut [u8]) -> isize {
+        Conn::recv(self, out)
+    }
+
+    fn take_error(&mut self) -> Option<(u8, [u8; 200], usize)> {
+        self.take_tls_error().map(|e| (e.kind, e.msg, e.len))
     }
 }
 
@@ -776,6 +824,102 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
             }
         };
         result.tls_version = conn.version;
+        if parsed.tls && conn.alpn == ALPN_UNKNOWN {
+            conn.shutdown();
+            result.err = E_PROTOCOL;
+            let m = b"server selected an unsupported ALPN protocol";
+            result.tls_len = m.len();
+            result.tls_msg[..m.len()].copy_from_slice(m);
+            result.body_len = 0;
+            return result;
+        }
+        // The HTTP/2 module is only linked into the HTTPS browser build;
+        // the Boa JS runtime also includes this file for plain fetch and has
+        // no rustls transport.
+        #[cfg(ferrum_https)]
+        {
+        if parsed.tls && conn.alpn == ALPN_H2 {
+            // HTTP/2 over exactly this TLS connection.  A framing or HPACK
+            // failure is final for this URL: we never retry HTTP/1.1 after a
+            // successful h2 ALPN negotiation.
+            result.proto = PROTO_H2;
+            let r = crate::http2::get(
+                &mut conn,
+                parsed.host(),
+                parsed.port,
+                parsed.path(),
+                parsed.tls,
+                out,
+            );
+            conn.shutdown();
+            if r.err != crate::http2::E_OK {
+                result.err = match r.err {
+                    crate::http2::E_PROTOCOL => E_PROTOCOL,
+                    crate::http2::E_TIMEOUT => E_TIMEOUT,
+                    // A header block or body that exceeds the HTTP/2
+                    // implementation limits is a rejected response, not a
+                    // generic network error; the detail message names the
+                    // exact limit.
+                    crate::http2::E_TOOBIG => E_PROTOCOL,
+                    crate::http2::E_TLS => E_TLS,
+                    _ => E_NET,
+                };
+                let m = r.message();
+                result.tls_len = m.len().min(result.tls_msg.len() - 1);
+                result.tls_msg[..result.tls_len].copy_from_slice(&m[..result.tls_len]);
+                result.body_len = 0;
+                return result;
+            }
+            let status = r.response.status;
+            result.status = status;
+            let ct = r.response.content_type();
+            result.ct_len = ct.len().min(result.content_type.len());
+            result.content_type[..result.ct_len].copy_from_slice(&ct[..result.ct_len]);
+            result.body_len = r.response.body_len;
+            result.truncated = r.response.truncated;
+            let loc = r.response.location();
+            if status >= 300 && status < 400 && status != 304 && !loc.is_empty() {
+                if redirects >= 5 {
+                    result.err = E_PROTOCOL;
+                    result.body_len = 0;
+                    let m = b"too many HTTP redirects";
+                    result.tls_len = m.len();
+                    result.tls_msg[..m.len()].copy_from_slice(m);
+                    return result;
+                }
+                let mut next = [0u8; 512];
+                let mut tls = parsed.tls;
+                let next_len = resolve_location(&current[..current_len], loc, &mut next, &mut tls);
+                if parsed.tls && !tls {
+                    result.err = E_DOWNGRADE;
+                    result.body_len = 0;
+                    let m = b"https-to-http redirect blocked";
+                    result.tls_len = m.len();
+                    result.tls_msg[..m.len()].copy_from_slice(m);
+                    return result;
+                }
+                if next_len == 0 || next_len > next.len() {
+                    result.err = E_BADURL;
+                    result.body_len = 0;
+                    return result;
+                }
+                current[..next_len].copy_from_slice(&next[..next_len]);
+                current_len = next_len;
+                redirects += 1;
+                result.redirects = redirects;
+                result.final_len = copy_final(&mut result.final_url, &current[..current_len]);
+                continue;
+            }
+            result.final_len = copy_final(&mut result.final_url, &current[..current_len]);
+            result.ok = status >= 200 && status < 400;
+            if status >= 400 {
+                result.ok = false;
+            }
+            result.err = 0;
+            return result;
+        }
+        } // cfg(ferrum_https) HTTP/2 branch
+        result.proto = PROTO_H1;
         let mut req = Buf::<768>::new();
         req.push_str("GET ");
         req.push_bytes(parsed.path());

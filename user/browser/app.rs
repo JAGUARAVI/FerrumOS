@@ -107,6 +107,7 @@ pub struct Browser {
     tls: bool,
     https: bool,
     tls_version: u8,
+    proto: u8, // net::PROTO_*: HTTP application protocol of the last page
     tls_msg: [u8; 200],
     tls_msg_len: usize,
     load_ms: u64,
@@ -160,6 +161,7 @@ impl Browser {
             tls: false,
             https: false,
             tls_version: 0,
+            proto: 0,
             tls_msg: [0; 200],
             tls_msg_len: 0,
             load_ms: 0,
@@ -313,6 +315,7 @@ impl Browser {
         let mut tls = false;
         let mut https = false;
         let mut tls_version = 0u8;
+        let mut proto = 0u8;
         let mut tls_msg = [0u8; 200];
         let mut tls_msg_len = 0usize;
         let mut http = 0u16;
@@ -370,11 +373,14 @@ impl Browser {
                 tls = res.err == crate::net::E_TLS;
                 https = false; // a failed load is not a secure page
                 tls_version = res.tls_version;
+                proto = res.proto;
                 tls_msg_len = res.tls_len.min(tls_msg.len() - 1);
                 tls_msg[..tls_msg_len].copy_from_slice(&res.tls_msg[..tls_msg_len]);
                 http = res.status;
                 if tls {
                     status.push_str("TLS error");
+                } else if res.err == crate::net::E_PROTOCOL && res.tls_len > 0 {
+                    status.push_str("HTTP/2 error");
                 } else if res.err == crate::net::E_DOWNGRADE {
                     status.push_str("TLS downgrade blocked");
                 } else if res.err == crate::net::E_NET
@@ -399,6 +405,15 @@ impl Browser {
                             b"Secure connection failed",
                             reason,
                             b"The certificate chain, host name and validity period were verified. The browser did not fall back to plaintext.",
+                            url,
+                        )
+                    } else if res.err == crate::net::E_PROTOCOL && res.tls_len > 0 {
+                        page::put_error(
+                            d,
+                            b"HTTP/2 protocol error",
+                            b"The HTTP/2 response was rejected",
+                            res.tls_message(),
+                            b"The TLS connection was authenticated, but a frame, HPACK field or stream rule violated HTTP/2. The browser does not retry HTTP/1.1 on a connection where the server selected h2.",
                             url,
                         )
                     } else if res.err == crate::net::E_DOWNGRADE {
@@ -430,6 +445,7 @@ impl Browser {
                     prefix_ci(url, b"https://")
                 };
                 tls_version = res.tls_version;
+                proto = res.proto;
                 err = res.status >= 400;
                 final_len = res.final_len;
                 if final_len > 0 {
@@ -463,6 +479,9 @@ impl Browser {
                 }
                 if res.truncated {
                     status.push_str(" (truncated)");
+                }
+                if res.proto == crate::net::PROTO_H2 {
+                    status.push_str(" (h2)");
                 }
             }
         } else if prefix_ci(url, b"about:") {
@@ -519,6 +538,7 @@ impl Browser {
         self.tls = tls;
         self.https = https;
         self.tls_version = tls_version;
+        self.proto = proto;
         self.tls_msg = tls_msg;
         self.tls_msg_len = tls_msg_len;
         self.http_status = http;
@@ -877,6 +897,14 @@ impl Browser {
             b.push_str(" tlsver=");
             b.u64(self.tls_version as u64);
         }
+        if self.proto != 0 {
+            b.push_str(" proto=");
+            b.push_bytes(match self.proto {
+                crate::net::PROTO_H2 => b"h2",
+                crate::net::PROTO_H1 => b"http/1.1",
+                _ => b"none",
+            });
+        }
         if self.current_len > 0 {
             b.push_str(" final=");
             b.push_bytes(&self.current[..self.current_len]);
@@ -921,6 +949,14 @@ impl Browser {
         if self.page_kind == 2 && self.https {
             b.push_str(" tlsver=");
             b.u64(self.tls_version as u64);
+        }
+        if self.proto != 0 {
+            b.push_str(" proto=");
+            b.push_bytes(match self.proto {
+                crate::net::PROTO_H2 => b"h2",
+                crate::net::PROTO_H1 => b"http/1.1",
+                _ => b"none",
+            });
         }
         if self.page_kind == 3 && self.tls_msg_len > 0 {
             b.push_str(" tlsmsg=");

@@ -32,6 +32,10 @@ mod js;
 mod layout;
 #[path = "../browser/page.rs"]
 mod page;
+#[path = "../browser/hpack_tables.rs"]
+mod hpack_tables;
+#[path = "../browser/http2.rs"]
+mod http2;
 #[path = "../browser/net.rs"]
 mod net;
 #[path = "../browser/tls.rs"]

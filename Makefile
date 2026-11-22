@@ -98,7 +98,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
-        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-img test-usb \
+        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
@@ -588,6 +588,19 @@ test-browser-native-abi: $(USER_STAMP)
 	@echo "== native browser ABI guard (host-only)"
 	@python3 tools/check_native_browser.py
 
+# HTTP/2 framing + HPACK unit vectors on the host, then ALPN h2/HTTP/1.1
+# fallback, redirects, large header/body blocks, malformed frames and
+# certificate failures against host TLS origins (QEMU user-net, TCG).
+test-browser-http2: $(BIOS_IMG)
+	@echo "== browser HTTP/2 host unit vectors"
+	@set -eu; python3 tests/browser/http2/unit_test.py
+	@echo "== browser HTTP/2 host framing/HPACK integration"
+	@set -eu; python3 tests/browser/http2/host_h2_test.py
+	@echo "== browser HTTP/2 host full-stack TLS/HPACK/large-transfer"
+	@set -eu; python3 tests/browser/http2/host_tls_test.py
+	@echo "== browser HTTP/2 end-to-end test (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/browser/http2/http2_test.py
+
 test-browser-img: $(BIOS_IMG) hostfs
 	@echo "== browser PNG image test (BIOS, i440fx/FerrumFS + e1000, TCG)"
 	@set -eu; python3 tests/browser/img_test.py
@@ -863,6 +876,7 @@ help:
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-native-abi  static native ELF, no Blitz/GTK/Linux deps"
+	@echo "  make test-browser-http2 HTTP/2 ALPN, HPACK, redirects, fallback, malformed frames"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
 	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"
