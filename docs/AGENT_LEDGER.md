@@ -69,6 +69,7 @@ reports but are part of the verified baseline.
 | L11 | DHCP lease/renew | Lease/server options parsed, `net` remaining lease, `dhcp renew` REQUEST/ACK; `tests/net/net_test.py` PASS |
 | L12 | Linux select/pselect6 | fd_set readiness over pipes/PTYs, zero timeout, EBADF invalid fd; glibc `select_probe` PASS |
 | L13 | Linux AF_INET sockets | TCP/UDP client sockets over native e1000, connect/send/recv/read/write/shutdown/sockname/options, poll/select readiness drains NIC; glibc `socket_poll_probe` against host HTTP PASS (`POLLOUT/POLLIN/SELECT`) |
+| L14 | glibc resolver config | `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`; glibc `getaddrinfo` PASS for localhost (127.0.0.1) and example.com DNS (172.66.147.243) |
 
 ## Cross-cutting findings from reports
 

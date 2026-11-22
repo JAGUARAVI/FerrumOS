@@ -144,6 +144,7 @@ file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
 `exit`/`exit_group`, `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`,
 `rt_sigreturn`, `sigaltstack` (accepted/ignored), `setpgid`/`getpgid`/
 `getpgrp`/`setsid`, `sendfile`, `ppoll`, `epoll_create1`/`epoll_ctl`/
+glibc `getaddrinfo` through `/etc/hosts`, `/etc/resolv.conf` and `/etc/nsswitch.conf`;
 `socket(AF_INET, SOCK_STREAM|SOCK_DGRAM)` backed by the native e1000 stack,
 `connect`/`sendto`/`recvfrom`/`read`/`write`/`shutdown`/`getsockname`/
 `getpeername`, `SO_TYPE`/`SO_ERROR`/`SO_DOMAIN`/buffer options, and

@@ -100,6 +100,12 @@ def main() -> int:
     server = qemu = ser = None
     transcript = ""
     try:
+        gai = os.path.join(work, "getaddrinfo")
+        r = run(["gcc", "-static", "-O2", "-no-pie",
+                 os.path.join(ROOT, "tests", "linux", "getaddrinfo_probe.c"),
+                 "-o", gai])
+        if r.returncode != 0:
+            raise RuntimeError(f"getaddrinfo build failed:\n{r.stderr}")
         probe = os.path.join(work, "socketpoll")
         r = run(["gcc", "-static", "-O2", "-no-pie",
                  os.path.join(ROOT, "tests", "linux", "socket_poll_probe.c"),
@@ -109,9 +115,10 @@ def main() -> int:
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
-        r = run([HOSTFS, "--image", fs, "--put", probe, "/bin/socketpoll"])
-        if r.returncode != 0:
-            raise RuntimeError(f"hostfs --put: {r.stderr}")
+        for host, guest in ((probe, "/bin/socketpoll"), (gai, "/bin/getaddrinfo")):
+            r = run([HOSTFS, "--image", fs, "--put", host, guest])
+            if r.returncode != 0:
+                raise RuntimeError(f"hostfs --put {guest}: {r.stderr}")
 
         disk = os.path.join(work, "disk.img")
         r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -167,6 +174,16 @@ def main() -> int:
         if "SELECT" not in strip(out):
             failures.append("probe did not exercise select")
         notes.append("static glibc socket poll probe returned")
+        out = ser.send("linux /disk/bin/getaddrinfo", 120)
+        transcript += strip(out)
+        if "GETADDRINFO-OK" not in strip(out):
+            failures.append(f"getaddrinfo probe failed:\n{strip(out)[-1200:]}")
+        if "GETADDRINFO-HOSTS-OK" not in strip(out):
+            failures.append("getaddrinfo did not resolve /etc/hosts localhost")
+        if "GETADDRINFO-DNS-OK" not in strip(out):
+            failures.append("getaddrinfo did not resolve a DNS name")
+        if not re.search(r"linux: pid \d+ exited \(0\)", strip(out)):
+            failures.append("getaddrinfo probe did not exit 0")
         try:
             http_log.flush()
             with open(http_log_path, "r", errors="replace") as f:
