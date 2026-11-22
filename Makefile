@@ -69,7 +69,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-nativejs test-dom test-security gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         bench-pipe test-pipe test-drm
 
 # ---- primary targets -----------------------------------------------------
@@ -341,6 +341,12 @@ test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
 
+# AF_INET server sockets: guest-internal loopback (two processes) plus
+# host -> guest HTTP through QEMU slirp hostfwd.
+test-tcp-server: $(BIOS_IMG) hostfs
+	@echo "== AF_INET server sockets: listen/accept/UDP bind + hostfwd (BIOS, e1000)"
+	@set -eu; python3 tests/net/tcp_server_test.py
+
 # P8/O5 pipe wait queues: gate plus matched legacy/waitq latency and
 # throughput in one QEMU/TCG boot.  Results under tests/perf/results/.
 test-pipe: $(BIOS_IMG)
@@ -543,6 +549,8 @@ help:
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"
+	@echo "  make test-net-sockets Linux AF_INET TCP poll/select"
+	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
