@@ -13,21 +13,26 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 ## Current verified baseline
 
 - BIOS and UEFI boot; 12/12 serial suites.
-- Native userland; graphical desktop; in-tree browser with ES5-subset JS.
-- 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18).
+- Native userland; graphical desktop (terminal/files/browser/monitor/about);
+  in-tree browser with ES5-subset JS.
+- 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18); lazy
+  FPU/PCID merged (PCID untested under TCG).
 - 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes;
   MBR+GPT (backup recovery), FAT32 LFN create/rename.
 - Linux ABI: static/dynamic/PIE glibc, ld.so, high mmap, pthreads/futex/TLS,
   QuickJS ES2020, Boa ES2024.
 - Native Boa: 3.05 MiB `/disk/bin/js`, ES2024 subset + DOM/events, no ABI.
-- Compressed initrd: kernel ~967 KiB; A26 16 MiB relocation and A18 SMP are
-  merged.
+- Compressed initrd; A26 16 MiB relocation, A18 SMP, A33c lazy FPU/PCID and
+  A38 USB storage are merged; `make verify` checks BIOS+UEFI (20 checks each).
 - Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
   measured TCG runs; raw native `syscall` at parity.
 - VFS mount table + FAT32 (A14), dynamic fd table (A30), fork/exec/signals
-  (A21), FFS2 read-only mount (A32) and SMP (A18) are merged.
-- FFS2 host core: deterministic mkfs, reader, fsck, 21 checks; kernel
-  read-write/crash integration is running (A37).
+  (A21), FFS2 read-only (A32) and read-write/COW/crash (A37), USB mass storage
+  (A38) and SMP (A18) are merged.
+- Linux ABI now includes fork/exec/wait/signals, epoll/eventfd/timerfd,
+  select/pselect6, getdents64/*at/statx, wall clock/nanosleep; FFS2 RW has
+  16/16 write/crash checks. Firefox 160.0.1 `--version` runs; headless
+  rendering is still blocked.
 
 ## P0 — stabilize and integrate (do first)
 
