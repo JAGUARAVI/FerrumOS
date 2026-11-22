@@ -853,6 +853,8 @@ MOCK_RESPONSES = {
     "run /bin/ifconfig": "eth0: flags=UP",
     "run /bin/hostname": "ferrum",
     "run /bin/uptime": "up 0:00:03, 3 tasks, 1 CPU",
+    "run /bin/mount": "on /disk type ffs2 (rw)",
+    "run /bin/umount /nonexistent": "umount: failed",
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
     "cat /etc/motd": "Welcome to FerrumOS - a ferrous little kernel.",

@@ -117,6 +117,12 @@ expect:(?m)^ferrum$
 run /bin/uptime
 expect:(?i)(up |task)
 
+# Native mount table and error handling.
+run /bin/mount
+expect:(?i)(/disk|ffs2|on /)
+run /bin/umount /nonexistent
+expect:(?i)(umount: failed|not mounted|invalid)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
