@@ -460,13 +460,16 @@ kernel syscall other than by making it runnable so it observes its state.
 The gate is `int 0x80`. Convention: `rax` = number, arguments in
 `rdi, rsi, rdx, r10, r8, r9`, return in `rax` (negative errno on failure), all
 other registers preserved. The authoritative table is in
-[SYSCALL_ABI.md](SYSCALL_ABI.md) and `kernel/src/syscall.rs`; the numbers are
-`0..32` and cover process control (`exit`, `fork`-less `spawn`, `wait`, `kill`,
-`getpid`, `getppid`, `yield`, `sleep`), I/O (`write`, `read`, `open`, `close`,
-`pipe`), filesystem (`readdir`, `stat`, `mkdir`, `unlink`, `write_file`),
-memory (`brk`, `mmap`, `munmap`), and introspection (`uname`, `uptime`,
-`ticks`, `time`, `info`, `ps`, `random`, `fb_info`, `fb_map`, `input`, `gui`,
-`shutdown`).
+[SYSCALL_ABI.md](SYSCALL_ABI.md) and `kernel/src/syscall.rs`; the live numbers
+are `0..76` (66 retired) and cover process control (`exit`, `fork`-less
+`spawn`, `spawn_ex`, in-place `exec`, `spawn_linux`, `wait`, `kill`, sessions,
+process groups, signals and `wait_status`), I/O (`write`, `read`, `open`,
+`close`, `pipe`, `poll`, `dup2`), filesystem (`readdir`, `stat`, `mkdir`,
+`unlink`, `rename`, `write_file`, metadata and mount/umount), memory (`brk`,
+`mmap`, `munmap`, `mmap_fd`), IPC (`socketpair`/AF_UNIX, `bind`/`listen`/
+`accept`, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, `memfd_create`), and
+introspection (`uname`, `uptime`, `ticks`, `time`, `info`, `ps`, `random`,
+`fb_info`, `fb_map`, `input`, `gui`, `shutdown`).
 
 Dispatch is a single `match` in `syscall::dispatch`. Two properties matter:
 
@@ -638,8 +641,9 @@ based; there are no wait queues per pipe.
 | ATA PIO | `ata.rs` | primary/secondary IDE, LBA28/LBA48 identify; block layer scans MBR and GPT |
 | PCI | `pci.rs` | config-space enumeration, BAR sizing, e1000 probe |
 | e1000 | `e1000.rs` | poll-mode legacy descriptors, EEPROM MAC, link |
-| IPv4/TCP | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client, socket table |
-| FerrumFS1/2 | `ferrumfs.rs`, `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FS cores and the `/disk` mount (FFS2 by default) |
+| IPv4/IPv6 | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client/server, socket table; IPv6 `::1` ICMPv6/UDP/TCP with extension-header validation, no external IPv6 |
+| Intel HDA | `hda.rs` | playback-only CORB/RIRB codec enumeration, 48 kHz S16LE stereo, 16-entry BDL, `/dev/audio`; no mic/mixer/hotplug |
+| FerrumFS1/2 | `ferrumfs.rs`, `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FS cores and the default FFS2 `/disk` (FerrumFS1/FAT32 also mount) |
 
 The xAPIC, IOAPIC and PCI MSI/MSI-X paths are in `apic.rs`, `ioapic.rs` and
 `msi.rs` (see `docs/IRQ.md`); the PIT still enters through the legacy PIC and
@@ -788,8 +792,12 @@ What is **not** there, and should not be implied:
   segment and an RW data/BSS segment; `validate.sh` rejects a W+X image.
 * **No hardened allocator**: the slab validates magic and alignment and guards
   double frees, but it is not a security boundary.
-* **No capability model, no uid/gid, no permissions on VFS nodes**: every task
-  can read every file and call every syscall, including `shutdown`.
+* **No capability model**: classic DAC uid/gid credentials, 16 groups, umask,
+  VFS R/W/X checks, sticky directories and chmod/chown are implemented, but
+  there are no capabilities, ACLs, xattrs, quotas, login/PAM/shadow or
+  privilege separation beyond root vs. non-root.
+* **Seccomp is strict-only**: `PR_SET_NO_NEW_PRIVS` and `SECCOMP_SET_MODE_STRICT`
+  are enforced; filter BPF, TSYNC and user notification are absent.
 * **No rate limiting** on syscalls or console output.
 * The kernel is **not generally SMP-safe** outside the scheduler core.  The
   run queue, per-CPU current/idle state, APIC timer/IPIs and kernel-thread
@@ -797,8 +805,9 @@ What is **not** there, and should not be implied:
   console, drivers and parts of the syscall surface still assume serialised
   access.
 
-Treat this as a research/teaching kernel: it demonstrates the mechanisms, not
-production hardening.
+This is a from-scratch OS with explicit limitations, not a claim of
+production hardening or Linux parity.  The test evidence and current gaps are
+tracked in [AGENT_LEDGER.md](AGENT_LEDGER.md) and [ROADMAP.md](ROADMAP.md).
 
 ---
 
