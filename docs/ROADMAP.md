@@ -191,8 +191,8 @@ before/after measurements on the same workload; no unmeasured claim.
 | # | Item | Why it matters | Acceptance | Status |
 |---|---|---|---|---|
 | O1 | **SMP scheduler/PMM/heap/VFS** | one BSP does everything; host parallelism unused; `static mut` correctness risk | 4 APs online, per-CPU timers/IPIs/scheduler, tasks on all 4 CPUs; `-smp 1/2/4` BIOS + UEFI PASS; 1-CPU suites green | **merged**; ring3 pinned CPU0; no speedup claim |
-| O2 | **Lazy FPU switching** | `fxsave/fxrstor` on every switch even for integer tasks | save/restore only when FPU/SSE was used; #NM or dirty tracking; context-switch benchmark + pthread/browser correctness | A33 running |
-| O3 | **PCID** | every CR3 write flushes the TLB; PGE toggle on Linux switches | enable CR4.PCIDE, per-address-space PCID, INVPCID on teardown/unmap; measure switch/TLB-heavy loops; fallback if unsupported | A33 running |
+| O2 | **Lazy FPU switching** | `fxsave/fxrstor` on every switch even for integer tasks | save/restore only when FPU/SSE was used; #NM or dirty tracking; context-switch benchmark + pthread/browser correctness | **merged**; 2.65× paired integer switch |
+| O3 | **PCID** | every CR3 write flushes the TLB; PGE toggle on Linux switches | enable CR4.PCIDE, per-address-space PCID, INVPCID on teardown/unmap; measure switch/TLB-heavy loops; fallback if unsupported | **code merged**; TCG lacks PCID/INVPCID, no performance claim |
 | O4 | **Console glyph cache/blitting** | each glyph writes 128 pixels one at a time; scrolling copies rows; `dmesg` 16 KiB is slow | 86× print, 250× 1000 lines, 201× scroll; scroll smear fixed; screenshots verified | **merged** |
 | O5 | **Pipe wait queues** | full/empty pipes poll in 1–2 ms sleeps; latency, not throughput | wait queues/wakeups on read/write/close, blocking latency benchmark, no lost wakeups | wait for A30 fd/IPC merge |
 | O6 | **Huge pages for heap** | 4 MiB buffers mapped 4 KiB at a time; TLB pressure | 2 MiB-aligned 4/64 MiB allocations, 256 MiB contig cap, 4 KiB fallback; fragmentation/ENOMEM PASS | **merged**; no TCG bandwidth claim |

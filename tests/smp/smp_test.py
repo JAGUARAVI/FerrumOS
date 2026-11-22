@@ -174,6 +174,10 @@ def main():
         if not q.wait(PROMPT, args.boot_timeout):
             print("boot did not reach the shell prompt", file=sys.stderr)
             failures.append("boot prompt")
+        # A33c prints the scheduler/PCID line just after the prompt on some
+        # boots; wait for it rather than snapshotting the transcript too early.
+        q.wait(rb"scheduler: O\(1\) global bitmap queues,", 5.0)
+        q.pump(0.2)
         text = q.transcript()
 
         check(re.search(rf"smp: {args.smp} CPUs, BSP id \d+", text) is not None,
