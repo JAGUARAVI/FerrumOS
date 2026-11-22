@@ -688,6 +688,7 @@ def main() -> int:
             for marker in (b"SECCOMP-FLAGS-OK", b"SECCOMP-NNP-INHERIT-OK",
                            b"SECCOMP-STRICT-KILL-OK",
                            b"SECCOMP-STRICT-ALLOWED-OK",
+                           b"SECCOMP-ACTION-OK",
                            b"SECCOMP-FILTER-REFUSED-OK", b"SECCOMP-OK"):
                 if marker not in out_sec:
                     failures.append(
@@ -827,7 +828,7 @@ def main() -> int:
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
-    print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, filter refusal")
+    print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, action/flag validation, filter refusal")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

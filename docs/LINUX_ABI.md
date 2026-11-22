@@ -410,14 +410,17 @@ Proven for the self case: content is read back through the duplicate, the
 
 `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` sets a real per-task flag that is
 inherited by fork/vfork/`clone` and preserved across exec; it cannot be
-cleared, and `PR_GET_NO_NEW_PRIVS` reports it. `PR_SET_DUMPABLE`/`GET_DUMPABLE`
-track the real flag. `seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)` enables Linux
+cleared, and `PR_GET_NO_NEW_PRIVS` reports it. `PR_SET_DUMPABLE` accepts the
+three Linux values 0/1/2 (others return `EINVAL`) and `PR_GET_DUMPABLE` returns
+the stored value. `seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)` enables Linux
 strict mode: only `read`, `write`, `_exit` and `rt_sigreturn` are dispatched;
 any other syscall kills the offending process with SIGKILL, which `wait4`
 reports as `WIFSIGNALED`. Strict mode is inherited and preserved across exec.
 `SECCOMP_SET_MODE_FILTER` returns `EOPNOTSUPP` because there is no BPF
 verifier/interpreter; a filter is never silently accepted.
-`SECCOMP_GET_ACTION_AVAIL` reports only `KILL_PROCESS` and `ALLOW`.
+`SECCOMP_GET_ACTION_AVAIL` accepts flags 0 and a user pointer to a `u32`
+action via arg3, returning 0 for `KILL_PROCESS`/`ALLOW` and `EOPNOTSUPP` for
+anything else (`EINVAL` for nonzero flags, `EFAULT` for a bad pointer).
 `tests/linux/seccomp_probe.c` covers flags, fork inheritance, the SIGKILL
 violation, allowed `write`+`_exit`, and filter refusal. There is no seccomp
 filter, TSYNC, user notification, LSM, capability or namespace interaction.

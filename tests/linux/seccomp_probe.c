@@ -59,6 +59,12 @@ static void test_flags(void) {
     CHECK(v == 1, "dumpable initially set");
     CHECK(prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) == 0, "PR_SET_DUMPABLE 0");
     CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 0, "dumpable readback 0");
+    CHECK(prctl(PR_SET_DUMPABLE, 2, 0, 0, 0) == 0, "PR_SET_DUMPABLE 2");
+    CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 2, "dumpable readback 2");
+    errno = 0;
+    CHECK(prctl(PR_SET_DUMPABLE, 3, 0, 0, 0) == -1 && errno == EINVAL,
+          "PR_SET_DUMPABLE invalid value");
+    CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 2, "dumpable unchanged after EINVAL");
     CHECK(prctl(PR_SET_DUMPABLE, 1, 0, 0, 0) == 0, "PR_SET_DUMPABLE 1");
     CHECK(prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1, "dumpable readback 1");
     puts("SECCOMP-FLAGS-OK");
@@ -134,6 +140,24 @@ static void test_strict_allowed(void) {
     puts("SECCOMP-STRICT-ALLOWED-OK");
 }
 
+static void test_action_avail(void) {
+    uint32_t action;
+    action = 0x7fff0000u; /* SECCOMP_RET_ALLOW */
+    CHECK(syscall(SYS_seccomp, 2, 0, &action) == 0,
+          "SECCOMP_GET_ACTION_AVAIL allows ALLOW");
+    action = 0x80000000u; /* SECCOMP_RET_KILL_PROCESS */
+    CHECK(syscall(SYS_seccomp, 2, 0, &action) == 0,
+          "SECCOMP_GET_ACTION_AVAIL allows KILL_PROCESS");
+    action = 0xdeadbeefu;
+    errno = 0;
+    CHECK(syscall(SYS_seccomp, 2, 0, &action) == -1 && errno == EOPNOTSUPP,
+          "unknown seccomp action refused");
+    errno = 0;
+    CHECK(syscall(SYS_seccomp, 2, 1, &action) == -1 && errno == EINVAL,
+          "SECCOMP_GET_ACTION_AVAIL rejects flags");
+    puts("SECCOMP-ACTION-OK");
+}
+
 static void test_filter_refused(void) {
     errno = 0;
     long r = syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, 0);
@@ -149,6 +173,7 @@ int main(void) {
     test_nnp_inherit();
     test_strict_kill();
     test_strict_allowed();
+    test_action_avail();
     test_filter_refused();
     if (failures != 0) {
         printf("SECCOMP-FAILED failures=%d\n", failures);

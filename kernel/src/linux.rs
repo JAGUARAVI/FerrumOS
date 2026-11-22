@@ -8556,10 +8556,12 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
         PR_SET_PDEATHSIG | PR_CAPBSET_DROP => 0,
         PR_GET_PDEATHSIG | PR_CAPBSET_READ => 0,
         PR_SET_DUMPABLE => {
-            // Linux treats any nonzero value as dumpable; there is no
-            // /proc/<pid> exposure yet, but the real flag is tracked and
-            // inherited so pidfd/permission checks can use it.
-            unsafe { (*task).dumpable = (r.rsi != 0) as u8; }
+            // Linux accepts SUID_DUMP_DISABLE (0), SUID_DUMP_USER (1) and
+            // SUID_DUMP_ROOT (2); anything else is EINVAL.
+            if r.rsi > 2 {
+                return EINVAL as i64;
+            }
+            unsafe { (*task).dumpable = r.rsi as u8; }
             0
         }
         PR_GET_DUMPABLE => unsafe { (*task).dumpable as i64 },
@@ -8628,19 +8630,22 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
         }
         SECCOMP_SET_MODE_FILTER => EOPNOTSUPP as i64,
         SECCOMP_GET_ACTION_AVAIL => {
-            // Return whether an action is supported.  Only the default
-            // KILL_PROCESS/ALLOW behavior of strict mode exists.
-            if r.rsi == 0 || r.rdx != 8 {
+            // seccomp(op, flags, args): flags is arg2 and args is a pointer
+            // to a u32 action in arg3.  Linux requires flags == 0 and returns
+            // 0 if the action is available, otherwise EOPNOTSUPP.
+            if r.rsi != 0 {
                 return EINVAL as i64;
             }
             let mut action = [0u8; 4];
-            if unsafe { copy_from_user((*task).pml4, r.rsi, &mut action) }.is_err() {
+            if r.rdx == 0
+                || unsafe { copy_from_user((*task).pml4, r.rdx, &mut action) }.is_err()
+            {
                 return EFAULT as i64;
             }
             let a = u32::from_le_bytes(action);
             // SECCOMP_RET_KILL_PROCESS (0x80000000) and SECCOMP_RET_ALLOW
             // (0x7fff0000) are the only actions this kernel can guarantee.
-            if a == 0x8000_0000 || a == 0x7fff_0000 { 1 } else { 0 }
+            if a == 0x8000_0000 || a == 0x7fff_0000 { 0 } else { EOPNOTSUPP as i64 }
         }
         _ => EINVAL as i64,
     }
