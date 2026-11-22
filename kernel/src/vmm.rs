@@ -20,6 +20,14 @@ pub const GLOBAL: u64 = 1 << 8;
 /// Software bit: the page is owned by a shared object (memfd or the file page
 /// cache), so address-space teardown must not free it.
 pub const SHARED: u64 = 1 << 9;
+/// Software bit: private page shared copy-on-write by `fork`.  The page is
+/// read-only in every address space that maps it; a write fault copies it and
+/// clears the bit.  Teardown releases one reference from the page-ref table.
+pub const COW: u64 = 1 << 10;
+/// Software bit: private page shared without copy-on-write (MAP_SHARED
+/// anonymous).  Writes are visible in every mapping and teardown releases one
+/// page-ref reference.  Never set together with COW/SHARED.
+pub const REF: u64 = 1 << 11;
 pub const NX: u64 = 1 << 63;
 
 /// Design ceiling for the identity map and the PMM: 64 GiB.

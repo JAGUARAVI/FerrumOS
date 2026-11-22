@@ -2,7 +2,11 @@
 > passed on FerrumOS via `make test-linux` (freestanding fixture, static glibc,
 > non-PIE dynamic glibc, default-PIE glibc through the in-tree ld.so). The same
 > target now also runs `tests/linux/fdtable.c` (200 fds, dup/dup2/dup3,
-> close_range, CLOEXEC, EMFILE, pthread fd sharing; `docs/FDTABLE.md`) and
+> close_range, CLOEXEC, EMFILE, pthread fd sharing; `docs/FDTABLE.md`),
+> `tests/linux/demand_mmap.c` (PMM-proven lazy anonymous mmap, zero faults,
+> mincore/mprotect/mremap/madvise and `/proc/self/maps`),
+> `tests/linux/cow_fork.c` (COW isolation, memfd/shared-anon isolation,
+> leak-free fork cycles; `docs/DEMAND_PAGING.md`) and
 > `tests/linux/ipc_test.py` (129 IPC checks: AF_UNIX, SCM_RIGHTS, memfd,
 > MAP_SHARED, PTY/termios, pipe2/poll; `docs/IPC_ABI.md`).
 >

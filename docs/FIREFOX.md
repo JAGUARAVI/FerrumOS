@@ -217,11 +217,12 @@ MOZ_CRASH-reason diagnostic.
    file: No such file: (null)` and no `/etc/fonts/fonts.conf`/font directories
    are injected yet. Earlier profile runs also had no `fonts.conf`; this is
    harmless for `--version` but can affect text layout/screenshot.
-4. **A21 gaps that still matter:** no clone3 (fallback works), no COW fork
-   (deep copy is expensive), no siginfo/SA_SIGINFO, no rusage details, level-
-   triggered epoll only, no job control/termios signal delivery, no
-   seccomp/namespaces. Firefox's WASM2C/RLBox required `ARCH_SET_GS`; that is
-   now present locally and must be merged upstream.
+4. **A21 gaps that still matter:** no clone3 (fallback works), no
+   siginfo/SA_SIGINFO, no rusage details, level-triggered epoll only, no job
+   control/termios signal delivery, no seccomp/namespaces.  Anonymous demand
+   paging and COW fork are now implemented (`docs/DEMAND_PAGING.md`), so the
+   old deep-copy fork cost no longer applies.  Firefox's WASM2C/RLBox required
+   `ARCH_SET_GS`; that is now present locally and must be merged upstream.
 5. **A31/A36/security:** 16 MiB kernel/PML4 and huge heap are present here;
    the local VMA/demand-paging/GS changes need to be merged with A31's
    low-window policy. `AT_RANDOM` is still deterministic (security finding),

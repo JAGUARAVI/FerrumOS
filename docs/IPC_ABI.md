@@ -136,8 +136,9 @@ tests/linux/ipc_test.py  129 OK / 0 FAIL                     build/linux-ipc.log
   `AF_UNIX` autobind, no `SCM_SECURITY`.
 * memfd limits: 16 MiB per object and 16 live objects.  `mmap` beyond the
   memfd size returns `ENOMEM` instead of succeeding and faulting with SIGBUS
-  beyond EOF, because there is no demand paging.  `F_SEAL_FUTURE_WRITE` is
-  stored but not separately enforced.
+  beyond EOF, even though private anonymous memory is demand-paged; the memfd
+  range check is enforced at map time.  `F_SEAL_FUTURE_WRITE` is stored but
+  not separately enforced.
 * `MAP_SHARED` regular-file writeback is read-modify-write of the whole file
   through the VFS and is skipped for files above 2 MiB; `munmap` is still a
   no-op, so pages are released only at address-space teardown.  The file page

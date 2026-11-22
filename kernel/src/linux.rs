@@ -597,6 +597,15 @@ unsafe fn load_segment_at(
         }
         va += 4096;
     }
+    // Track the loaded image range as private anonymous memory.  The pages are
+    // already present; the VMA supplies fork COW permissions and makes an
+    // mprotect on text/data split the region instead of leaving stale state.
+    if !vma_add(Vma {
+        used: true, readable: true, writable, exec, kind: VMA_ANON,
+        pml4, start, end, file_off: 0, size: 0, node: 0,
+    }) {
+        return Err(ENOMEM);
+    }
     Ok(())
 }
 
@@ -654,6 +663,17 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
             | vmm::WRITE
             | vmm::USER
             | vmm::NX;
+    }
+    // The stack is an eager mapping, but it still needs a VMA: after fork its
+    // pages are COW and a child write fault must see that the range is
+    // writable.  `/proc/self/maps` synthesizes the `[stack]` line itself, so
+    // the reporting path skips this exact range.
+    if !vma_add(Vma {
+        used: true, readable: true, writable: true, exec: false, kind: VMA_ANON,
+        pml4, start: STACK_MAP_BASE, end: STACK_MAP_BASE + STACK_SIZE,
+        file_off: 0, size: 0, node: 0,
+    }) {
+        return Err(ENOMEM);
     }
     Ok(())
 }
@@ -1323,11 +1343,8 @@ unsafe fn free_user_pml4_range(pml4: u64, start: u64, end: u64) {
                 let pt_pa = *e2 & ADDR_MASK;
                 let pt = table(pt_pa);
                 for e1 in pt.entries.iter() {
-                    if *e1 & vmm::PRESENT != 0
-                        && *e1 & vmm::USER != 0
-                        && *e1 & vmm::SHARED == 0
-                    {
-                        pmm::free_page(*e1 & ADDR_MASK);
+                    if *e1 & vmm::PRESENT != 0 && *e1 & vmm::USER != 0 {
+                        release_user_page(*e1 & ADDR_MASK, *e1);
                     }
                 }
                 pmm::free_page(pt_pa);
@@ -1360,11 +1377,27 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
                 let pt_pa = e & 0x000F_FFFF_FFFF_F000;
                 let pt = table(pt_pa);
                 for entry in pt.entries.iter() {
-                    if *entry & vmm::PRESENT != 0 && *entry & vmm::SHARED == 0 {
-                        pmm::free_page(*entry & 0x000F_FFFF_FFFF_F000);
+                    if *entry & vmm::PRESENT != 0 && *entry & vmm::USER != 0 {
+                        release_user_page(*entry & 0x000F_FFFF_FFFF_F000, *entry);
                     }
                 }
                 pmm::free_page(pt_pa);
+            }
+            // The kernel image/stacks are mapped by per-address-space 4 KiB
+            // page tables (text RX, rodata R+NX, data/stack RW+NX).  Those
+            // PT pages are private to this PML4; only the leaf kernel mappings
+            // are shared physical memory and must not be freed.  This leak was
+            // previously paid once per Linux task and is very visible over
+            // fork/exit cycles.
+            let kstart = ksym(core::ptr::addr_of!(__kernel_start));
+            let kstack_top = ksym(core::ptr::addr_of!(__stack_top));
+            let kfirst = (kstart >> 21) as usize;
+            let klast = ((kstack_top + 0x1f_ffff) >> 21) as usize;
+            for i in kfirst..klast.min(512) {
+                let e = pdl.entries[i];
+                if e & vmm::PRESENT != 0 && e & vmm::HUGE == 0 {
+                    pmm::free_page(e & 0x000F_FFFF_FFFF_F000);
+                }
             }
             pmm::free_page(pd);
         }
@@ -1384,8 +1417,8 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
                 let pt_pa = e & 0x000F_FFFF_FFFF_F000;
                 let pt = table(pt_pa);
                 for entry in pt.entries.iter() {
-                    if *entry & vmm::PRESENT != 0 && *entry & vmm::SHARED == 0 {
-                        pmm::free_page(*entry & 0x000F_FFFF_FFFF_F000);
+                    if *entry & vmm::PRESENT != 0 {
+                        release_user_page(*entry & 0x000F_FFFF_FFFF_F000, *entry);
                     }
                 }
                 pmm::free_page(pt_pa);
@@ -2156,18 +2189,51 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
         if req < (*t).brk_start || req > LOW_END {
             return old as i64;
         }
-        let mut va = (old + 0xfff) & !0xfff;
+        let pml4 = (*t).pml4;
+        let brk_start = (*t).brk_start;
+        let old_end = (old + 0xfff) & !0xfff;
         let end = (req + 0xfff) & !0xfff;
+        if end < old_end {
+            // Shrinking releases the pages immediately, like Linux.  VMA
+            // coverage is trimmed to the new (possibly empty) brk.
+            mm_unmap_pages(pml4, end, old_end);
+            if end <= brk_start {
+                vma_remove_range(pml4, brk_start, old_end);
+            } else {
+                vma_remove_range(pml4, end, old_end);
+            }
+            (*t).brk = req;
+            return req as i64;
+        }
+        // brk stays eager: glibc's malloc relies on it and the old loader
+        // already paid for the initial image.  The VMA is still required so a
+        // fork child's COW write fault knows the range is writable.
+        let mut va = old_end;
         while va < end {
             let pa = match pmm::alloc_zeroed_page() {
                 Some(p) => p,
-                None => return old as i64,
+                None => {
+                    if va > old_end { mm_unmap_pages(pml4, old_end, va); }
+                    return old as i64;
+                }
             };
-            if !map_user_page((*t).pml4, va, pa, true, false) {
+            if !map_user_page(pml4, va, pa, true, false) {
                 pmm::free_page(pa);
+                if va > old_end { mm_unmap_pages(pml4, old_end, va); }
                 return old as i64;
             }
             va += 4096;
+        }
+        if end > old_end {
+            let ok = vma_add(Vma {
+                used: true, readable: true, writable: true, exec: false,
+                kind: VMA_ANON, pml4, start: brk_start, end,
+                file_off: 0, size: 0, node: 0,
+            });
+            if !ok {
+                mm_unmap_pages(pml4, old_end, end);
+                return old as i64;
+            }
         }
         (*t).brk = req;
         req as i64
@@ -2178,15 +2244,25 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
 /// MAP_FIXED is honoured in both the 4..16 MiB low window (the in-tree loader
 /// and static images) and the high arena (glibc's ld.so reserves a libc-sized
 /// range with a non-fixed mmap, then remaps pieces of it with MAP_FIXED).
-/// Anonymous and file-backed pages are allocated eagerly (no demand paging
-/// yet); file pages beyond EOF stay zero.
+/// Anonymous private mappings are reservations: `mmap` records a bounded VMA
+/// and the first read/write/execute fault allocates a zeroed page.  File-
+/// backed private mappings already had a VMA because a fault re-reads the
+/// file; large ones stay lazy, small ones remain eager for loader simplicity.
+const VMA_ANON: u8 = 1;
+const VMA_FILE: u8 = 2;
+const VMA_ANON_SHARED: u8 = 3;
+/// Private memfd mapping.  `node` stores the memfd id (u8) and `size` the
+/// object size; a fault re-reads through `memfd::read`.
+const VMA_MEMFD: u8 = 4;
+
 #[derive(Clone, Copy)]
 struct Vma {
-    used: bool, writable: bool, exec: bool, pml4: u64,
+    used: bool, readable: bool, writable: bool, exec: bool, kind: u8, pml4: u64,
     start: u64, end: u64, file_off: u64, size: u32, node: u16,
 }
 const VMA_MAX: usize = 4096;
-static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, writable: false, exec: false,
+static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, readable: false,
+    writable: false, exec: false, kind: 0,
     pml4: 0, start: 0, end: 0, file_off: 0, size: 0, node: 0 }; VMA_MAX];
 
 unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) {
@@ -2206,21 +2282,36 @@ unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) {
         } else { VMAS[i].used = false; }
     }
 }
-unsafe fn vma_add(v: Vma) {
+unsafe fn vma_add(v: Vma) -> bool {
+    let mut used = 0usize;
+    for i in 0..VMA_MAX { if VMAS[i].used { used += 1; } }
+    if used >= VMA_MAX {
+        crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
+        return false;
+    }
     vma_remove_range(v.pml4, v.start, v.end);
     for i in 0..VMA_MAX {
-        if !VMAS[i].used { VMAS[i] = v; VMAS[i].used = true; return; }
+        if !VMAS[i].used { VMAS[i] = v; VMAS[i].used = true; return true; }
     }
     crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
+    false
 }
-unsafe fn vma_clone(src: u64, dst: u64) {
+unsafe fn vma_clone(src: u64, dst: u64) -> bool {
     vma_clear(dst);
     for i in 0..VMA_MAX {
         let v = VMAS[i];
         if !v.used || v.pml4 != src { continue; }
         let mut nv = v; nv.pml4 = dst;
-        for j in 0..VMA_MAX { if !VMAS[j].used { VMAS[j] = nv; break; } }
+        let mut placed = false;
+        for j in 0..VMA_MAX {
+            if !VMAS[j].used { VMAS[j] = nv; placed = true; break; }
+        }
+        if !placed {
+            crate::kprintln!("linux: fork VMA table full ({} entries)", VMA_MAX);
+            return false;
+        }
     }
+    true
 }
 unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
     for i in 0..VMA_MAX {
@@ -2232,7 +2323,9 @@ unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
 unsafe fn vma_clear(pml4: u64) {
     for i in 0..VMA_MAX { if VMAS[i].pml4 == pml4 { VMAS[i].used = false; } }
 }
-unsafe fn vma_set_prot(pml4: u64, start: u64, end: u64, writable: bool, exec: bool) {
+unsafe fn vma_set_prot(
+    pml4: u64, start: u64, end: u64, readable: bool, writable: bool, exec: bool,
+) {
     let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::with_capacity(VMA_MAX);
     for i in 0..VMA_MAX {
         let v = VMAS[i];
@@ -2244,6 +2337,7 @@ unsafe fn vma_set_prot(pml4: u64, start: u64, end: u64, writable: bool, exec: bo
         mid.start = ov_start;
         mid.end = ov_end;
         mid.file_off = v.file_off + (ov_start - v.start);
+        mid.readable = readable;
         mid.writable = writable;
         mid.exec = exec;
         if v.start < ov_start {
@@ -2268,20 +2362,103 @@ unsafe fn vma_set_prot(pml4: u64, start: u64, end: u64, writable: bool, exec: bo
 }
 
 unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
+    // Anonymous demand pages are already zero from `alloc_zeroed_page`.
+    if v.kind != VMA_FILE && v.kind != VMA_MEMFD {
+        return true;
+    }
     let Some(off) = v.file_off.checked_add(page - v.start) else { return false; };
     if off >= v.size as u64 { return true; }
     let n = ((v.size as u64 - off) as usize).min(4096);
     let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, n);
-    crate::vfs::read_at(v.node, off as u32, dst).is_ok()
+    if v.kind == VMA_MEMFD {
+        crate::memfd::read(v.node as u8, off, dst).is_ok()
+    } else {
+        crate::vfs::read_at(v.node, off as u32, dst).is_ok()
+    }
 }
+
+/// Return a user leaf page to the PMM, honoring shared/COW ownership.
+///
+/// `flags` must be the leaf PTE captured before unmapping.  SHARED pages
+/// belong to a memfd/file/DRM object and are never freed here; COW/REF pages
+/// drop one page-ref reference and are freed only by the last owner.
+unsafe fn release_user_page(pa: u64, flags: u64) {
+    if flags & vmm::SHARED != 0 {
+        return;
+    }
+    if flags & (vmm::COW | vmm::REF) != 0 {
+        if crate::pageref::drop(pa) {
+            pmm::free_page(pa);
+        }
+    } else {
+        pmm::free_page(pa);
+    }
+}
+
+/// Install a freshly allocated zero/file-backed page for a VMA fault.
+unsafe fn install_fault_page(pml4: u64, v: &Vma, page: u64, pa: u64) -> bool {
+    if !map_user_page_ex(pml4, page, pa, v.writable, v.exec, false) {
+        return false;
+    }
+    if v.kind == VMA_ANON_SHARED {
+        // A shared-anonymous page is writable in every mapping and must never
+        // be COW'd; REF tells teardown/fork it is refcounted.
+        if let Some(pte) = user_pte_ptr(pml4, page) {
+            *pte |= vmm::REF;
+        }
+    }
+    vmm::flush_page(page);
+    true
+}
+
+/// Resolve a write fault on a COW page.  When this is the last reference the
+/// page is simply made writable; otherwise a private copy is installed and
+/// the old page loses one reference.
+unsafe fn break_cow_page(pml4: u64, va: u64) -> bool {
+    let page = va & !0xfff;
+    let Some(pte) = user_pte_ptr(pml4, page) else { return false; };
+    let old = *pte;
+    if old & vmm::COW == 0 {
+        return false;
+    }
+    let pa = old & ADDR_MASK;
+    let keep = old & !(ADDR_MASK | vmm::WRITE | vmm::COW);
+    if crate::pageref::refs(pa) <= 1 {
+        crate::pageref::remove(pa);
+        *pte = pa | keep | vmm::WRITE;
+        vmm::flush_page(page);
+        return true;
+    }
+    let Some(new_pa) = pmm::alloc_page() else { return false; };
+    core::ptr::copy_nonoverlapping(
+        vmm::phys_to_virt(pa) as *const u8,
+        vmm::phys_to_virt(new_pa) as *mut u8,
+        4096,
+    );
+    // refs() was > 1, so this cannot free the old page.
+    let _ = crate::pageref::drop(pa);
+    *pte = new_pa | keep | vmm::WRITE;
+    vmm::flush_page(page);
+    true
+}
+
 unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
     let page = va & !0xfff;
     let Some(v) = vma_find(pml4, page) else { return false; };
     if writable && !v.writable { return false; }
+    if !writable && !v.readable && !v.writable && !v.exec { return false; }
+    if let Some(e) = vmm::walk(pml4, page) {
+        // The kernel copy path hit a read-only COW page (for example glibc
+        // writing a child_tid word after fork).  Break COW in the target
+        // address space rather than returning EFAULT.
+        if writable && e & vmm::COW != 0 {
+            return break_cow_page(pml4, page);
+        }
+        return false;
+    }
     let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
     if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
-    if !map_user_page(pml4, page, pa, v.writable, v.exec) { pmm::free_page(pa); return false; }
-    vmm::flush_page(page);
+    if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
     true
 }
 pub unsafe fn dump_fault_context(va: u64) {
@@ -2300,27 +2477,43 @@ pub unsafe fn dump_fault_context(va: u64) {
         let v = VMAS[i];
         if !v.used || v.pml4 != pml4 || va < v.start || va >= v.end { continue; }
         let mut pb = [0u8; 192];
-        let n = crate::vfs::path_string(v.node, &mut pb);
-        let path = core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?");
-        crate::kprintln!("linux: fault vma {} file={} fileoff={:#x} writable={} exec={}",
-            i, path, v.file_off + (va - v.start), v.writable, v.exec);
+        let n = if v.kind == VMA_FILE { crate::vfs::path_string(v.node, &mut pb) } else { 0 };
+        let path = if v.kind == VMA_FILE {
+            core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?")
+        } else if v.kind == VMA_ANON_SHARED { "[anon-shared]" } else { "[anon]" };
+        crate::kprintln!("linux: fault vma {} file={} fileoff={:#x} read={} writable={} exec={}",
+            i, path, v.file_off + (va - v.start), v.readable, v.writable, v.exec);
     }
 }
 
 pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
-    if error & 1 != 0 || error & 4 == 0 { return false; }
+    if error & 4 == 0 { return false; }
     let page = va & !0xfff;
     unsafe {
         let t = sched::current();
         if t.is_null() || (*t).abi != ABI_LINUX || (*t).pml4 == 0 { return false; }
         let pml4 = (*t).pml4;
+        // Present + write is the COW path.  A present page with any other
+        // error (NX violation, leaked read-only user alias) is a real fault.
+        if error & 1 != 0 {
+            if error & 2 == 0 { return false; }
+            let Some(v) = vma_find(pml4, page) else { return false; };
+            if !v.writable { return false; }
+            return break_cow_page(pml4, page);
+        }
         let Some(v) = vma_find(pml4, page) else { return false; };
         if error & 2 != 0 && !v.writable { return false; }
         if error & 0x10 != 0 && !v.exec { return false; }
+        // PROT_NONE reservations still get a VMA; a read fault must not turn
+        // one into an accessible page.
+        if error & 2 == 0 && error & 0x10 == 0
+            && !v.readable && !v.writable && !v.exec
+        {
+            return false;
+        }
         let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
         if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
-        if !map_user_page(pml4, page, pa, v.writable, v.exec) { pmm::free_page(pa); return false; }
-        vmm::flush_page(page);
+        if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
         true
     }
 }
@@ -2357,6 +2550,7 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
     let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(0xfff)) else { return ENOMEM as i64; };
     let end = end & !0xfff;
     if end <= addr || end > 0x0000_8000_0000_0000 { return ENOMEM as i64; }
+    let readable = prot & 1 != 0;
     let writable = prot & 2 != 0;
     let exec = prot & 4 != 0;
     unsafe {
@@ -2365,24 +2559,25 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
         // VMA permissions drive demand paging and fork clones.  A PROT_NONE
         // reservation later mprotect'ed to R/RX must not leave a stale
         // non-executable VMA behind, or a fork child faults on first fetch.
-        vma_set_prot(pml4, addr, end, writable, exec);
+        vma_set_prot(pml4, addr, end, readable, writable, exec);
         let mut va = addr;
         while va < end {
             if let Some(pte) = user_pte_ptr(pml4, va) {
-                let mut flags = *pte & !(vmm::WRITE | vmm::NX);
-                if writable { flags |= vmm::WRITE; }
+                let old = *pte;
+                let mut flags = old & !(vmm::WRITE | vmm::NX);
+                // A COW page must stay read-only even when the VMA becomes
+                // writable: the first write has to copy it.  REF (shared
+                // anonymous) pages are writable and never COW'd.
+                if writable && old & vmm::COW == 0 { flags |= vmm::WRITE; }
                 if !exec { flags |= vmm::NX; }
-                *pte = flags;
-                vmm::flush_page(va);
-            } else if writable || exec {
-                let in_low = va >= LOW_START && va < LOW_END;
-                let in_high = va >= HIGH_START && va < HIGH_END;
-                if !in_low && !in_high { return ENOMEM as i64; }
-                let Some(pa) = pmm::alloc_zeroed_page() else { return ENOMEM as i64; };
-                if let Some(v) = vma_find(pml4, va) {
-                    if !vma_read_page(&v, va, pa) { pmm::free_page(pa); return EFAULT as i64; }
+                if flags != old {
+                    *pte = flags;
+                    vmm::flush_page(va);
                 }
-                if !map_user_page(pml4, va, pa, writable, exec) { pmm::free_page(pa); return ENOMEM as i64; }
+            } else if vma_find(pml4, va).is_none() {
+                // Demand paging means an absent page under a VMA is normal;
+                // an absent page with no VMA is an unmapped range.
+                return ENOMEM as i64;
             }
             va += 4096;
         }
@@ -2420,15 +2615,26 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             return EINVAL as i64;
         }
         let prot = r.rdx as u32;
-        let limit = if prot & 7 == 0 { 64 * 1024 * 1024 * 1024 } else { MMAP_MAX };
-        if len > limit {
-            return ENOMEM as i64;
-        }
+        const MAP_POPULATE: u64 = 0x8000;
         let flags = r.r10;
         let fd = r.r8 as i32;
         let off = r.r9;
         let fixed = flags & 0x10 != 0;
         let anon = flags & 0x20 != 0 || fd < 0;
+        let anon_shared = anon && flags & MAP_SHARED != 0;
+        // A private anonymous reservation is metadata-only, so it may cover a
+        // much larger span than the old eager cap.  File mappings keep the
+        // existing bound because their fault path re-reads through the VFS.
+        let limit = if prot & 7 == 0 {
+            64 * 1024 * 1024 * 1024
+        } else if anon {
+            16 * 1024 * 1024 * 1024
+        } else {
+            MMAP_MAX
+        };
+        if len > limit {
+            return ENOMEM as i64;
+        }
         let base = if fixed {
             let base = r.rdi & !0xfff;
             let Some(end) = base.checked_add(len) else { return ENOMEM as i64 };
@@ -2509,6 +2715,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         if flags & 0x1 != 0 && !anon {
         }
+        let readable = prot & 1 != 0;
         let writable = prot & 2 != 0;
         let exec = prot & 4 != 0;
         let no_access = prot & 7 == 0;
@@ -2518,7 +2725,12 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // touched.  Small mappings are still populated eagerly; the VMA is
         // what lets mprotect/fork fill the gaps from the file.
         let track_file = node.is_some() && flags & MAP_SHARED == 0;
+        let track_memfd = memfd.is_some() && flags & MAP_SHARED == 0;
         let lazy_file = track_file && len >= 1024 * 1024 && !no_access;
+        // Anonymous private mappings are pure demand reservations.  A
+        // MAP_SHARED anonymous mapping stays eager (there is no shared anon
+        // object/pager yet) but is still tracked so fork refcounts it.
+        let lazy_anon = anon && !anon_shared && flags & MAP_POPULATE == 0;
         if let Some(id) = drm_dev {
             let r = unsafe { crate::drm::mmap((*t).pml4, id, base, len, off, writable) };
             drop(keep_file);
@@ -2526,10 +2738,29 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         let end = base + len;
         if fixed { vma_remove_range((*t).pml4, base, end); }
-        if track_file {
+        let tracked = if track_file {
             let n = node.unwrap();
-            vma_add(Vma { used: true, writable, exec, pml4: (*t).pml4,
-                start: base, end, file_off: off, size: file_size as u32, node: n });
+            vma_add(Vma { used: true, readable, writable, exec, kind: VMA_FILE,
+                pml4: (*t).pml4, start: base, end,
+                file_off: off, size: file_size as u32, node: n })
+        } else if track_memfd {
+            let id = memfd.unwrap();
+            vma_add(Vma { used: true, readable, writable, exec, kind: VMA_MEMFD,
+                pml4: (*t).pml4, start: base, end,
+                file_off: off, size: file_size as u32, node: id as u16 })
+        } else if anon_shared {
+            vma_add(Vma { used: true, readable, writable, exec,
+                kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
+                file_off: 0, size: 0, node: 0 })
+        } else if anon {
+            vma_add(Vma { used: true, readable, writable, exec, kind: VMA_ANON,
+                pml4: (*t).pml4, start: base, end,
+                file_off: 0, size: 0, node: 0 })
+        } else {
+            true
+        };
+        if !tracked {
+            return ENOMEM as i64;
         }
         let mut va = base;
         let mut shared_pages = 0u32;
@@ -2539,17 +2770,13 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             // Shared pages belong to an object and must never be freed here.
             let mut replaced = false;
             if fixed {
-                let was_shared = vmm::walk((*t).pml4, va)
-                    .map(|e| e & vmm::SHARED != 0)
-                    .unwrap_or(false);
+                let old_flags = vmm::walk((*t).pml4, va);
                 if let Some(old) = vmm::unmap_page((*t).pml4, va) {
-                    if !was_shared {
-                        pmm::free_page(old);
-                    }
+                    release_user_page(old, old_flags.unwrap_or(0));
                     replaced = true;
                 }
             }
-            if no_access || lazy_file {
+            if no_access || lazy_file || lazy_anon {
                 if replaced { vmm::flush_page(va); }
                 va += 4096;
                 continue;
@@ -2557,6 +2784,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             let delta = va - base;
             let file_off = off.saturating_add(delta);
             let mut mapped_shared = false;
+            let mut ref_anon = false;
             let pa = if let Some(id) = memfd {
                 if flags & MAP_SHARED != 0 {
                     match crate::memfd::page_for(id, (file_off / 4096) as usize) {
@@ -2611,6 +2839,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     p
                 }
             } else {
+                ref_anon = anon_shared;
                 match pmm::alloc_zeroed_page() {
                     Some(p) => p,
                     None => return ENOMEM as i64,
@@ -2623,6 +2852,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     pmm::free_page(pa);
                 }
                 return ENOMEM as i64;
+            }
+            if ref_anon {
+                if let Some(pte) = user_pte_ptr((*t).pml4, va) {
+                    *pte |= vmm::REF;
+                }
             }
             if replaced {
                 vmm::flush_page(va);
@@ -2677,9 +2911,8 @@ unsafe fn mm_unmap_pages(pml4: u64, start: u64, end: u64) {
     let mut va = start;
     while va < end {
         if let Some(pte) = vmm::walk(pml4, va) {
-            let shared = pte & vmm::SHARED != 0;
             if let Some(pa) = vmm::unmap_page(pml4, va) {
-                if !shared { pmm::free_page(pa); }
+                release_user_page(pa, pte);
             }
         }
         va += 4096;
@@ -2756,12 +2989,13 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
     unsafe {
         let t = group_task();
         let pml4 = (*t).pml4;
-        // A shared page is owned by an object; copying it or moving the VMA
-        // would silently break the other mapping.  Reject it instead.
+        // A shared page is owned by an object; moving its PTE is safe, but
+        // sharing one VMA's page with another object mapping is not.  Keep
+        // rejecting present SHARED leaves.
         let mut va = src_start;
         while va < src_end {
             if let Some(pte) = vmm::walk(pml4, va) {
-                if pte & vmm::SHARED != 0 { return EINVAL as i64; }
+                if pte & (vmm::SHARED | vmm::HUGE) != 0 { return EINVAL as i64; }
             }
             va += 4096;
         }
@@ -2778,12 +3012,19 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             return ENOMEM as i64;
         };
         let vma_src = vma_find(pml4, src_start);
-        // A file-backed range that spans multiple VMAs (mprotect splits) has
-        // no single file_off for absent pages.  Reject the grow/move case
-        // instead of copying the wrong file offset; anonymous growth has no
-        // VMA and is unaffected.
         if let Some(v) = vma_src {
-            if v.start != src_start || v.end != src_end {
+            if v.start != src_start {
+                return EINVAL as i64;
+            }
+            // Grow can only extend the exact VMA; a move may take a prefix
+            // and leave the source VMA's tail behind.
+            if new_len >= old_len && v.end != src_end {
+                return EINVAL as i64;
+            }
+            // Shared anonymous memory has no pager/object to back a grown
+            // tail coherently in every mapping; reject instead of giving the
+            // two processes different pages for the same shared address.
+            if v.kind == VMA_ANON_SHARED && new_len > old_len {
                 return EINVAL as i64;
             }
         }
@@ -2791,17 +3032,22 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             && mm_range_free(pml4, src_end, grow_end)
         {
             if let Some(v) = vma_src {
-                if v.start == src_start && v.end == src_end {
-                    for i in 0..VMA_MAX {
-                        if VMAS[i].used && VMAS[i].pml4 == pml4
-                            && VMAS[i].start == src_start
-                        {
-                            VMAS[i].end = grow_end;
-                            break;
-                        }
+                // Extend the reservation only.  The new tail faults zero for
+                // anonymous memory or re-reads the file for a private file
+                // mapping; no physical page is allocated here.
+                let mut done = false;
+                for i in 0..VMA_MAX {
+                    if VMAS[i].used && VMAS[i].pml4 == pml4
+                        && VMAS[i].start == v.start && VMAS[i].end == v.end
+                    {
+                        VMAS[i].end = grow_end;
+                        done = true;
+                        break;
                     }
                 }
+                if !done { return ENOMEM as i64; }
             } else {
+                // Legacy non-VMA memory (stack/brk): keep the old eager path.
                 let pte = vmm::walk(pml4, src_start);
                 let writable = pte.map(|p| p & vmm::WRITE != 0).unwrap_or(true);
                 let exec = pte.map(|p| p & vmm::NX == 0).unwrap_or(false);
@@ -2819,7 +3065,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             let Some(de) = d.checked_add(new_len) else { return ENOMEM as i64; };
             if !mm_user_window(d, de) { return EINVAL as i64; }
             // Overlapping source/destination is not supported.
-            if d < src_end && de > src_start { return EINVAL as i64; }
+            let src_lo = vma_src.map(|v| v.start).unwrap_or(src_start);
+            let src_hi = vma_src.map(|v| v.end).unwrap_or(src_end);
+            if d < src_hi && de > src_lo { return EINVAL as i64; }
             mm_unmap_pages(pml4, d, de);
             vma_remove_range(pml4, d, de);
             d
@@ -2831,61 +3079,96 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             (*t).mmap_next = d;
             d
         };
-        let anon = vma_src.is_none();
-        let mut news: alloc::vec::Vec<(u64, u64, bool, bool)> = alloc::vec::Vec::new();
-        let mut ok = true;
-        let mut va = src_start;
-        let copy_end = src_start + old_len.min(new_len);
-        while va < copy_end {
-            let off = va - src_start;
+        // Install the destination VMA before moving any PTE.  A metadata
+        // failure then leaves the source intact.
+        let (new_read, new_write, new_exec, new_kind, file_off, size, node) =
+            if let Some(v) = vma_src {
+                (v.readable, v.writable, v.exec, v.kind,
+                 v.file_off + (src_start - v.start), v.size, v.node)
+            } else {
+                let pte = vmm::walk(pml4, src_start);
+                let readable = true;
+                let writable = pte.map(|p| p & vmm::WRITE != 0).unwrap_or(true);
+                let exec = pte.map(|p| p & vmm::NX == 0).unwrap_or(false);
+                (readable, writable, exec, VMA_ANON, 0, 0, 0)
+            };
+        let vma_ok = vma_add(Vma {
+            used: true, readable: new_read, writable: new_write, exec: new_exec,
+            kind: new_kind, pml4, start: dst, end: dst + new_len,
+            file_off, size, node,
+        });
+        if !vma_ok {
+            return ENOMEM as i64;
+        }
+        // Count present leaves, then reserve the rollback vector once.
+        let mut present = 0usize;
+        va = src_start;
+        while va < src_start + old_len.min(new_len) {
+            if vmm::walk(pml4, va).is_some() { present += 1; }
+            va += 4096;
+        }
+        let mut mapped: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+        if mapped.try_reserve_exact(present).is_err() {
+            vma_remove_range(pml4, dst, dst + new_len);
+            return ENOMEM as i64;
+        }
+        va = src_start;
+        while va < src_start + old_len.min(new_len) {
             if let Some(pte) = vmm::walk(pml4, va) {
-                let pa = pte & 0x000F_FFFF_FFFF_F000;
-                let Some(npa) = pmm::alloc_page() else { ok = false; break; };
-                core::ptr::copy_nonoverlapping(
-                    vmm::phys_to_virt(pa) as *const u8,
-                    vmm::phys_to_virt(npa) as *mut u8,
-                    4096,
-                );
-                news.push((dst + off, npa, pte & vmm::WRITE != 0, pte & vmm::NX == 0));
-            } else if anon {
-                let Some(npa) = pmm::alloc_zeroed_page() else { ok = false; break; };
-                news.push((dst + off, npa, true, false));
+                let flags = pte & !ADDR_MASK;
+                let pa = pte & ADDR_MASK;
+                if !vmm::map_page(pml4, dst + (va - src_start), pa, flags,
+                    || pmm::alloc_zeroed_page())
+                {
+                    for &dva in mapped.iter() {
+                        // Do not release refcounts: the source still owns
+                        // every page until the move commits.
+                        let _ = vmm::unmap_page(pml4, dva);
+                    }
+                    vma_remove_range(pml4, dst, dst + new_len);
+                    return ENOMEM as i64;
+                }
+                mapped.push(dst + (va - src_start));
             }
             va += 4096;
         }
-        if !ok {
-            for (_, pa, _, _) in news.iter() { pmm::free_page(*pa); }
-            return ENOMEM as i64;
+        // Commit: drop source PTEs without returning pages, because the new
+        // mapping now owns the same references (COW/REF counts unchanged).
+        // A shorter move releases the source tail it discarded.
+        let move_end = src_start + old_len.min(new_len);
+        va = src_start;
+        while va < move_end {
+            let _ = vmm::unmap_page(pml4, va);
+            va += 4096;
         }
-        // Map the copies before dropping the source: a failed map leaves the
-        // original mapping intact.
-        for (dva, pa, w, x) in news.iter() {
-            if !map_user_page(pml4, *dva, *pa, *w, *x) {
-                // Unmap each page that did get mapped, free every copy.  The
-                // VAs can have gaps for lazy file-backed ranges.
-                for (dva2, pa2, _, _) in news.iter() {
-                    let _ = vmm::unmap_page(pml4, *dva2);
-                    pmm::free_page(*pa2);
+        if new_len < old_len {
+            mm_unmap_pages(pml4, move_end, src_end);
+        }
+        if let Some(v) = vma_src {
+            // A move may consume only a prefix; leave the tail's VMA.
+            for i in 0..VMA_MAX {
+                if VMAS[i].used && VMAS[i].pml4 == pml4
+                    && VMAS[i].start == v.start && VMAS[i].end == v.end
+                {
+                    if v.end > src_end {
+                        VMAS[i].start = src_end;
+                        VMAS[i].file_off += src_end - v.start;
+                    } else {
+                        VMAS[i].used = false;
+                    }
+                    break;
                 }
-                return ENOMEM as i64;
             }
         }
-        if anon && new_len > old_len {
-            let (w, x) = news.first().map(|n| (n.2, n.3)).unwrap_or((true, false));
-            if let Err(e) = mm_map_zero(pml4, dst + old_len, dst + new_len, w, x) {
+        if vma_src.is_none() && new_len > old_len {
+            let pte = vmm::walk(pml4, dst);
+            let writable = pte.map(|p| p & vmm::WRITE != 0).unwrap_or(new_write);
+            let exec = pte.map(|p| p & vmm::NX == 0).unwrap_or(new_exec);
+            if let Err(e) = mm_map_zero(pml4, dst + old_len, dst + new_len, writable, exec) {
                 mm_unmap_pages(pml4, dst, dst + new_len);
+                vma_remove_range(pml4, dst, dst + new_len);
                 return e as i64;
             }
-        }
-        mm_unmap_pages(pml4, src_start, src_end);
-        vma_remove_range(pml4, src_start, src_end);
-        if let Some(v) = vma_src {
-            vma_add(Vma {
-                used: true, writable: v.writable, exec: v.exec, pml4,
-                start: dst, end: dst + new_len,
-                file_off: v.file_off + (src_start - v.start),
-                size: v.size, node: v.node,
-            });
         }
         dst as i64
     }
@@ -2972,20 +3255,27 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
                 let mut va = start;
                 while va < end {
                     if let Some(pte) = vmm::walk(pml4, va) {
-                        if pte & vmm::SHARED == 0 {
-                            if vma_find(pml4, va).is_some() {
-                                // File-backed private page: drop it; the next
-                                // fault re-reads the file.
-                                if let Some(pa) = vmm::unmap_page(pml4, va) {
-                                    pmm::free_page(pa);
-                                }
-                            } else if let Some(pa) = vmm::translate(pml4, va) {
-                                // Anonymous page: zero it in place.  There is
-                                // no anonymous VMA, so unmapping would turn
-                                // the next access into a fatal fault.
+                        if pte & vmm::SHARED != 0 { va += 4096; continue; }
+                        let v = vma_find(pml4, va);
+                        if v.map(|v| v.kind == VMA_ANON_SHARED).unwrap_or(false) {
+                            // Shared anonymous memory is visible in every
+                            // mapping; zero in place instead of splitting it.
+                            if let Some(pa) = vmm::translate(pml4, va) {
                                 core::ptr::write_bytes(
                                     vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
                             }
+                        } else if v.is_some() || pte & (vmm::COW | vmm::REF) != 0 {
+                            // Private anonymous/file page: discard it and let
+                            // the next fault allocate zero or re-read the
+                            // file.  COW/REF pages release one reference.
+                            if let Some(pa) = vmm::unmap_page(pml4, va) {
+                                release_user_page(pa, pte);
+                            }
+                        } else if let Some(pa) = vmm::translate(pml4, va) {
+                            // Legacy non-VMA anonymous page (stack/brk before
+                            // this change): zero in place.
+                            core::ptr::write_bytes(
+                                vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
                         }
                     }
                     va += 4096;
@@ -3909,6 +4199,52 @@ unsafe fn open_proc_file(pml4: u64, path: &str, flags: u64) -> Option<i64> {
         let line = alloc::format!("{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
             HIGH_END - 0x2000, HIGH_END - 0x1000);
         content.extend_from_slice(line.as_bytes());
+        // Report the tracked VMAs in address order.  This is not a page-cache
+        // or reverse-map walk: it is the same bounded table the fault path
+        // uses, which keeps `/proc/self/maps` coherent with demand paging.
+        let mut order: alloc::vec::Vec<(u64, usize)> = alloc::vec::Vec::new();
+        if order.try_reserve_exact(VMA_MAX).is_ok() {
+            for i in 0..VMA_MAX {
+                let v = VMAS[i];
+                if !v.used || v.pml4 != pml4 { continue; }
+                // The synthetic [stack] line above is authoritative and glibc
+                // relies on its exact location.
+                if v.start == STACK_MAP_BASE
+                    && v.end == STACK_MAP_BASE + STACK_SIZE
+                {
+                    continue;
+                }
+                order.push((v.start, i));
+            }
+            order.sort_by_key(|e| e.0);
+            for &(_, i) in order.iter() {
+                let v = VMAS[i];
+                let r = if v.readable { 'r' } else { '-' };
+                let w = if v.writable { 'w' } else { '-' };
+                let x = if v.exec { 'x' } else { '-' };
+                let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
+                let mut pb = [0u8; 192];
+                let name: &str = if v.kind == VMA_FILE {
+                    let n = crate::vfs::path_string(v.node, &mut pb);
+                    core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
+                } else if v.kind == VMA_MEMFD {
+                    "[memfd]"
+                } else if v.kind == VMA_ANON_SHARED {
+                    "[anon-shared]"
+                } else {
+                    "[anon]"
+                };
+                let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
+                    v.file_off
+                } else {
+                    0
+                };
+                let line = alloc::format!(
+                    "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
+                    v.start, v.end, r, w, x, p, off, name);
+                content.extend_from_slice(line.as_bytes());
+            }
+        }
     } else {
         let pid = sched::current_tgid();
         let comm = core::str::from_utf8(&(*t).name).unwrap_or("ferrum");
@@ -9376,9 +9712,9 @@ fn sys_setsid(_r: &LinuxRegs) -> i64 {
 
 const CLONE_VFORK: u64 = 0x0000_4000;
 
-/// Copy every present+user leaf below PML4[255].  Shared leaves (memfd or
-/// file-backed MAP_SHARED) keep the same physical page; everything else is
-/// deep-copied.
+/// Deep-copy fallback for a huge user leaf.  Linux PML4s only use 4 KiB user
+/// leaves in the low window and high arena; this path is retained so a future
+/// huge mapping does not silently share writable memory.
 unsafe fn copy_leaf(dst: u64, va: u64, src_pa: u64, flags: u64) -> bool {
     if flags & vmm::SHARED != 0 {
         return vmm::map_page(dst, va, src_pa, flags | vmm::USER, || pmm::alloc_zeroed_page());
@@ -9394,6 +9730,58 @@ unsafe fn copy_leaf(dst: u64, va: u64, src_pa: u64, flags: u64) -> bool {
         return false;
     }
     true
+}
+
+/// COW-share one 4 KiB private user leaf between `src` and `dst`.
+///
+/// * SHARED leaves belong to a memfd/file/DRM object and are mapped as-is.
+/// * REF leaves are shared-anonymous: writable everywhere, refcounted.
+/// * COW leaves are already read-only; add a reference and map the same page.
+/// * A unique private leaf becomes COW: the destination maps it read-only and
+///   the source PTE is changed to read-only+COW only after the child mapping
+///   succeeds, so a mid-fork failure leaves the parent coherent.
+///
+/// The source address space is the currently installed one (fork runs in the
+/// caller), so `flush_page` invalidates the only TLB that can hold a writable
+/// translation.  Threads sharing the PML4 share the PCID, so the same
+/// invalidation covers them on this single CPU.
+unsafe fn share_leaf(src: u64, dst: u64, va: u64, e1: u64) -> bool {
+    let pa = e1 & ADDR_MASK;
+    let flags = e1 & (vmm::PRESENT | vmm::WRITE | vmm::USER
+        | vmm::NX | vmm::SHARED | vmm::COW | vmm::REF);
+    if flags & vmm::SHARED != 0 {
+        return vmm::map_page(dst, va, pa, flags | vmm::USER, || pmm::alloc_zeroed_page());
+    }
+    if flags & (vmm::COW | vmm::REF) != 0 {
+        if !crate::pageref::add(pa) {
+            return false;
+        }
+        if !vmm::map_page(dst, va, pa, flags | vmm::USER, || pmm::alloc_zeroed_page()) {
+            let _ = crate::pageref::drop(pa);
+            return false;
+        }
+        return true;
+    }
+    let child_flags = (flags & !vmm::WRITE) | vmm::COW | vmm::USER;
+    if !crate::pageref::add(pa) {
+        return false;
+    }
+    if !vmm::map_page(dst, va, pa, child_flags, || pmm::alloc_zeroed_page()) {
+        let _ = crate::pageref::drop(pa);
+        return false;
+    }
+    match user_pte_ptr(src, va) {
+        Some(pte) => {
+            *pte = (*pte & !vmm::WRITE) | vmm::COW;
+            vmm::flush_page(va);
+            true
+        }
+        None => {
+            let _ = vmm::unmap_page(dst, va);
+            let _ = crate::pageref::drop(pa);
+            false
+        }
+    }
 }
 
 unsafe fn clone_user_pages(src: u64, dst: u64) -> bool {
@@ -9440,9 +9828,7 @@ unsafe fn clone_user_pages(src: u64, dst: u64) -> bool {
                     if e1 & vmm::PRESENT == 0 || e1 & vmm::USER == 0 {
                         continue;
                     }
-                    let flags = (e1 & 0xfff & !vmm::PRESENT) | (e1 & vmm::NX)
-                        | (e1 & vmm::SHARED);
-                    if !copy_leaf(dst, va | ((i1 as u64) << 12), e1 & ADDR_MASK, flags) {
+                    if !share_leaf(src, dst, va | ((i1 as u64) << 12), e1) {
                         return false;
                     }
                 }
@@ -9513,7 +9899,10 @@ unsafe fn do_fork(
         crate::kprintln!("linux: fork clone_address_space failed (free={} KiB)", crate::pmm::free_bytes() / 1024);
         return ENOMEM as i64;
     };
-    vma_clone(src, dst);
+    if !vma_clone(src, dst) {
+        destroy_low_address_space(dst);
+        return ENOMEM as i64;
+    }
     if !address_space_register(dst) {
         crate::kprintln!("linux: fork address_space_register failed (free={} KiB)", crate::pmm::free_bytes() / 1024);
         destroy_low_address_space(dst);

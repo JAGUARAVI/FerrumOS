@@ -102,20 +102,33 @@ linux: pid 2 exited (0)
   the in-tree loader, and a high arena from `0x4000_0000_0000` to
   `0x7f00_0000_0000` that grows downward. Non-`MAP_FIXED` mappings use the
   high arena; `MAP_FIXED` is accepted in either arena because glibc's ld.so
-  reserves a high range and then remaps pieces of it. Per-map limit is
-  256 MiB. Anonymous pages are allocated eagerly (no demand paging yet);
-  file-backed reads stop at EOF.
-* `munmap` unmaps and frees non-shared pages and splits/removes VMAs.
-  `mremap` grows in place when the following range is free, otherwise moves
-  present pages to a fresh arena range or an explicit `MREMAP_FIXED`
-  destination; it rejects shared mappings, `MREMAP_DONTUNMAP` and overlapping
-  fixed moves. `mincore` reports per-page residency. `mlock`/`mlock2`/
-  `munlock`/`mlockall`/`munlockall` are advisory: pages are always resident
-  and no pinning or rlimit accounting is performed. `madvise(MADV_DONTNEED)`
-  zeroes anonymous pages in place (there is no anonymous VMA to re-fault)
-  and drops file-backed private pages so the next fault re-reads the file;
-  `MADV_REMOVE` returns `EINVAL`. `msync` writes back shared file-cache pages
-  and is a no-op for private memory.
+  reserves a high range and then remaps pieces of it. Per-map limits are
+  256 MiB for file-backed mappings, 16 GiB for anonymous mappings and 64 GiB
+  for `PROT_NONE` reservations. Anonymous private mappings are demand-paged:
+  `mmap` records a bounded VMA and the first read/write/execute fault
+  allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`, ELF segments,
+  shared-anonymous mappings and small file mappings stay eager. File/private
+  mappings at least 1 MiB are lazy and re-read on fault; reads stop at EOF.
+  See `docs/DEMAND_PAGING.md`.
+* `munmap` unmaps and releases non-shared pages with COW/REF accounting and
+  splits/removes VMAs. `mremap` grows in place when the following range is
+  free, otherwise moves present PTEs to a fresh arena range or an explicit
+  `MREMAP_FIXED` destination; an anonymous/file tail stays demand-paged. It
+  rejects shared mappings, `MREMAP_DONTUNMAP` and overlapping fixed moves.
+  `mincore` reports per-page residency. `mlock`/`mlock2`/`munlock`/
+  `mlockall`/`munlockall` are advisory: pages are always resident and no
+  pinning or rlimit accounting is performed. `madvise(MADV_DONTNEED)`
+  unmaps private anonymous pages (the next touch is zero), unmaps file-backed
+  private pages so the next fault re-reads the file, and zeroes shared
+  anonymous pages in place; `MADV_REMOVE` returns `EINVAL`. `msync` writes
+  back shared file-cache pages and is a no-op for private memory.
+* `fork` uses copy-on-write for private pages: parent and child share the
+  physical page, both PTEs become read-only with the software `COW` bit, and
+  a write fault copies one page. SHARED memfd/file/DRM pages keep the same
+  physical page and are never COW'd or freed by teardown.  Pages from
+  `MAP_SHARED` combined with `MAP_ANONYMOUS` are refcounted but remain
+  writable in both processes.  Address-space teardown frees a page only on
+  its last reference.
 * `pidfd_open(pid, 0)` returns a CLOEXEC process handle; the bounded table
   records `(pid, tid)` so a reused pid does not retarget an old handle.
   `pidfd_send_signal` accepts a NULL siginfo and flags 0 and uses the normal
@@ -124,9 +137,10 @@ linux: pid 2 exited (0)
   `pidfd_getfd`, `CLONE_PIDFD`, pidfd ioctls and a non-NULL siginfo are not
   implemented; `read` on a pidfd returns `EINVAL`.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
-  and their page tables when a Linux task is reaped. It only frees
-  Present+User entries, so the supervisor identity map and the shared kernel
-  PML4 entries are never touched.
+  the kernel-image page tables private to each Linux PML4, and their page
+  tables when a Linux task is reaped. It releases COW/REF references and
+  skips SHARED object pages, so the supervisor identity map and the shared
+  kernel PML4 entries are never touched.
 * Linux threads use `clone` with `CLONE_VM|CLONE_FILES|CLONE_THREAD|
   CLONE_SETTLS` (plus `CLONE_SIGHAND`/`CLONE_SYSVSEM`): each thread has a TID
   distinct from the process TGID, a per-task `fs_base` restored on every
@@ -335,21 +349,22 @@ change that. The measured dependency and syscall evidence in
   writable profile, certificates, locale/timezone data, and a sandbox
   (seccomp/namespaces). FerrumOS has none of these.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
-  images plus a 256 MiB high mmap arena, but there is no demand paging for
-  anonymous memory: every anonymous page is backed eagerly by physical
-  memory, and `MAP_SHARED` is limited to memfds and a 64-page
-  read-modify-write file cache. `munmap`, `mremap` and file-backed
-  `madvise(MADV_DONTNEED)` do release pages; shared-file cache pages and
-  memfd mapping refcounts are released at address-space teardown. Threads, real futex, descriptor passing,
-  fork/vfork, execve (including PIE through ld.so), wait4, basic signals,
-  pipes/dup/sendfile, poll, epoll, eventfd and timerfd now work. There is
-  still no COW, no tty job control or termios signal delivery, no edge-
-  triggered epoll, no rusage/waitid, and no file locks.
+  images plus a high mmap arena with anonymous demand paging and COW fork.
+  `MAP_SHARED` is still limited to memfds and a 64-page read-modify-write
+  file cache; there is no swap, page cache, reclaim or reverse mapping.
+  `munmap`, `mremap` and private/file-backed `madvise(MADV_DONTNEED)` release
+  pages with COW/REF accounting; shared-file cache pages and memfd mapping
+  refcounts are released at address-space teardown. Threads, real futex,
+  descriptor passing, fork/vfork, execve (including PIE through ld.so),
+  wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd and timerfd
+  now work. There is still no tty job control or termios signal delivery, no
+  edge-triggered epoll, no rusage/waitid, and no file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
-layer (demand-paged high mmap for libxul, threads and real futex, signals,
-epoll, execve), a display server and GTK stack, then packaging the browser
-bundle into a filesystem large enough. FerrumFS is now 384 MiB with a 256 MiB
+layer (anonymous demand paging and COW fork now exist, but libxul needs
+larger file-backed mappings/page-cache behavior, plus broader threads,
+signals, epoll and exec coverage), a display server and GTK stack, then
+packaging the browser bundle into a filesystem large enough. FerrumFS is now 384 MiB with a 256 MiB
 per-file cap; the 331 MiB Firefox bundle plus ~47.5 MiB of system libraries
 is still at the edge, so storage sizing remains a real constraint. None of
 that is claimed here.

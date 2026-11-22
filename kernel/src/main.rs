@@ -57,6 +57,7 @@ mod pipe;
 mod pidfd;
 mod pmm;
 mod pty;
+mod pageref;
 mod random;
 mod unix_socket;
 mod rtc;

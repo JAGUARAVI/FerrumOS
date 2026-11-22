@@ -51,7 +51,7 @@ flags. `close_range(CLOSE_RANGE_UNSHARE)` makes a private copy first.
 - **shared leaves** (`vmm::SHARED`, used by `memfd` and file-backed
   `MAP_SHARED`) are mapped at the same physical page in the child, and the
   memfd object's mapping reference is duplicated (`memfd::clone_space_refs`).
-  Private pages are copied.
+  Private pages are COW-shared and refcounted, not copied.
 - a private `copy_for_fork` descriptor table, copied brk/mmap cursor/pgid,
   FPU state and FS base; signal dispositions/blocked mask are copied while
   pending signals are cleared.
@@ -59,8 +59,11 @@ flags. `close_range(CLOSE_RANGE_UNSHARE)` makes a private copy first.
   receives the child pid. `CLONE_CHILD_SETTID`/`CLEARTID` and
   `CLONE_PARENT_SETTID` are honoured.
 
-There is **no COW**: private pages are copied eagerly, so fork cost is
-proportional to the mapped private working set. `vfork` (syscall 58) and
+Private pages are **copy-on-write**: fork maps the same physical page
+read-only in parent and child with a page-refcount entry, and a write fault
+copies one 4 KiB page.  Eager copying remains only for 2 MiB user huge
+leaves, which the Linux loader does not create.  See
+[docs/DEMAND_PAGING.md](DEMAND_PAGING.md). `vfork` (syscall 58) and
 `clone(CLONE_VM|CLONE_VFORK)` share the parent's address space, copy the fd
 table, and block the parent until the child execs/exits. The raw vfork syscall
 has no arguments, so the child reuses the parent's stack; `%rsi` is ignored.

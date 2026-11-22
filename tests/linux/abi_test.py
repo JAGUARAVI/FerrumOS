@@ -181,6 +181,20 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "mm_probe.c"), "-o", mmprobe],
             check=True,
         )
+        demandprobe = os.path.join(work, "demand-mmap")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "demand_mmap.c"),
+             "-o", demandprobe],
+            check=True,
+        )
+        cowprobe = os.path.join(work, "cow-fork")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "cow_fork.c"),
+             "-o", cowprobe],
+            check=True,
+        )
         pidfdprobe = os.path.join(work, "pidfdprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -295,6 +309,8 @@ def main() -> int:
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
             (mmprobe, "/bin/mmprobe"),
+            (demandprobe, "/bin/demand-mmap"),
+            (cowprobe, "/bin/cow-fork"),
             (pidfdprobe, "/bin/pidfdprobe"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
@@ -424,6 +440,40 @@ def main() -> int:
                 failures.append("mm probe: MM-FAIL reported")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_mm):
                 failures.append("mm probe did not exit 0")
+
+            q.send("linux /disk/bin/demand-mmap")
+            out_dm = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_dm)
+            for marker in (
+                b"DEMAND-LAZY-OK", b"DEMAND-MINCORE-OK", b"DEMAND-ZERO-OK",
+                b"DEMAND-PROT-OK", b"DEMAND-MREMAP-OK", b"DEMAND-MADV-OK",
+                b"DEMAND-MAPS-OK", b"DEMAND-MMAP-OK",
+            ):
+                if marker not in out_dm:
+                    failures.append(
+                        "demand mmap probe: " + marker.decode() + " missing; got:\n"
+                        + out_dm.decode("utf-8", "replace")[-1200:])
+            if b"DEMAND-FAIL" in out_dm:
+                failures.append("demand mmap probe reported a failure")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_dm):
+                failures.append("demand mmap probe did not exit 0")
+
+            q.send("linux /disk/bin/cow-fork")
+            out_cow = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_cow)
+            for marker in (
+                b"COW-WRITE-OK", b"COW-EXIT-FREE-OK", b"COW-MEMFD-SHARED-OK",
+                b"COW-ANON-SHARED-OK", b"COW-LAZY-FORK-OK",
+                b"COW-CYCLES-OK", b"COW-FORK-OK",
+            ):
+                if marker not in out_cow:
+                    failures.append(
+                        "cow fork probe: " + marker.decode() + " missing; got:\n"
+                        + out_cow.decode("utf-8", "replace")[-1600:])
+            if b"COW-FAIL" in out_cow:
+                failures.append("cow fork probe reported a failure")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_cow):
+                failures.append("cow fork probe did not exit 0")
 
             q.send("linux /disk/bin/pidfdprobe")
             out_pidfd = q.read_until(rb"ferrum:/# ", 120)
@@ -716,6 +766,8 @@ def main() -> int:
     print("  PASS POSIX stat/statx timestamps, utimensat/futimens/utime, UTIME_NOW/OMIT")
     print("  PASS timestamp persistence: memfs, FerrumFS1, FFS2 COW on-disk, FAT32 DOS time")
     print("  PASS high file-backed mmap above 4 GiB")
+    print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
+    print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")

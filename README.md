@@ -457,7 +457,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
-* **No ASLR, no swap, no demand paging.** Every mapping is eager and anonymous.
+* **No ASLR, no swap.** Native mappings are eager; Linux anonymous private
+  mappings are demand-paged and `fork` is copy-on-write (see
+  `docs/DEMAND_PAGING.md`). There is no page reclaim or page cache.
 * **Secure Boot must be off.** The images are unsigned.
 * **The desktop has no window resize, maximise or clipboard.** Windows are
   moved, focused and closed; the layout is fixed at startup per application.

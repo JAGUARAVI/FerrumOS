@@ -181,11 +181,12 @@ yet; the native desktop is not a Wayland compositor.
 - **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
   8 GiB (2 MiB fallback), 12 GiB tested. Linux PML4 now maps 1..64 GiB. Extend
   `alloc_contig` (already 256 MiB) and add NUMA/hotplug later.
-- **Memory API:** `munmap` really unmaps/frees non-shared pages and splits
-  VMAs; `mremap` grows/moves/shrinks (and honours `MREMAP_FIXED`); `mincore`,
-  advisory `mlock`/`mlock2`, and `madvise(MADV_DONTNEED)` are wired.  Still
-  no demand paging/COW for anonymous memory, no anonymous VMA reclaim, and
-  shared-mapping `mremap` is rejected.
+- **Memory API:** `munmap` really unmaps/releases pages and splits VMAs;
+  `mremap` grows/moves/shrinks (and honours `MREMAP_FIXED`); `mincore`,
+  advisory `mlock`/`mlock2`, and `madvise(MADV_DONTNEED)` are wired.
+  Anonymous private mappings are demand-paged, and `fork` is copy-on-write
+  (`docs/DEMAND_PAGING.md`). Still no swap/reclaim/page cache/reverse map,
+  no file-backed demand below 1 MiB, and shared-mapping `mremap` is rejected.
 - **4 MiB (A26):** relocate kernel above 16 MiB, 64 MiB bound, BIOS/UEFI
   loaders, Linux PML4 executable mapping. Then kernel growth is no longer
   wedged under the Linux window.
