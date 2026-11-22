@@ -52,7 +52,8 @@ class Qemu:
     def start(self):
         self.proc = subprocess.Popen(
             [
-                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m", "1024",
+                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
+                os.environ.get("FERRUM_TEST_MEMORY", "1024"),
                 "-drive", f"file={self.image},format=raw,if=ide",
                 "-nic", "none", "-display", "none", "-no-reboot",
                 "-serial", f"unix:{self.sock},server=on,wait=on",

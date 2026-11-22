@@ -40,10 +40,11 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 4. **A26 is merged** (kernel relocation above 16 MiB, 64 MiB kernel+stack
    bound; BIOS/UEFI 12/12 and Linux/threads/native-JS pass). Keep loaders,
    mkdisk header and Linux PML4 mapping in sync on future base changes.
-5. **Fix A19’s Linux high-memory bug:** `linux::build_low_pml4` identity-maps
-   only 0..8 GiB; a Linux PML4 page allocated above 8 GiB causes `#PF` in
-   `linux::user_pa`. Extend the mapping to 64 GiB or constrain Linux-related
-   allocations below 8 GiB.
+5. **A19 Linux high-memory bug fixed:** `linux::build_low_pml4` now maps
+   1..64 GiB supervisor identity pages, so Linux tasks can reach every page the
+   PMM manages. `tests/linux/abi_test.py` accepts `FERRUM_TEST_MEMORY` and the
+   ABI suite passes at 12 GiB, including 64 MiB high anonymous and file-backed
+   mmap.
 6. Re-run: `make test`, `test-linux`, `test-threads`, `test-fs`, `test-net`,
    `test-browser`, `test-usb`, `test-nativejs`, `test-dom`, `test-gui`,
    `test-fs-ahci`, mount/FAT32 scripts, `tests/ffs2/run.sh`, `tests/perf`.
@@ -124,8 +125,8 @@ headless → DRM backend → Hyprland → GTK/Firefox.
   shows 4 online CPUs and tasks execute on more than the BSP; 1-CPU suites
   stay green.
 - **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
-  8 GiB (2 MiB fallback), 12 GiB tested. Fix Linux PML4 high mapping; extend
-  `alloc_contig` and remove the 16 MiB cap; add NUMA/hotplug later.
+  8 GiB (2 MiB fallback), 12 GiB tested. Linux PML4 now maps 1..64 GiB. Extend
+  `alloc_contig` (already 256 MiB) and add NUMA/hotplug later.
 - **4 MiB (A26):** relocate kernel above 16 MiB, 64 MiB bound, BIOS/UEFI
   loaders, Linux PML4 executable mapping. Then kernel growth is no longer
   wedged under the Linux window.

@@ -432,8 +432,12 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
             }
         }
 
-        // 1..8 GiB: supervisor 1 GiB identity pages, NX.
-        for i in 1..8 {
+        // 1..64 GiB: supervisor 1 GiB identity pages, NX.  Linux tasks must be
+        // able to reach every page the PMM can hand out; mapping only 0..8 GiB
+        // made any page allocated above 8 GiB fault in `user_pa`/copy paths.
+        // 1 GiB leaves are enough above 1 GiB because kernel text/permissions
+        // only need 4 KiB granularity in the low window.
+        for i in 1..64 {
             pp.entries[i] = ((i as u64) << 30)
                 | vmm::PRESENT
                 | vmm::WRITE
