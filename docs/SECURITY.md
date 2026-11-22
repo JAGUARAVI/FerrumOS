@@ -69,7 +69,7 @@ analysis, browser/Boa sandboxing.
 | K-10 | **Fixed** | VFS node-index reuse is generation-checked; unlink-while-open is deferred to last close. Tested by `unlink_open_probe`. Mounted-FS inode-number reuse still relies on the VFS node handle, not an on-disk inode generation. |
 | K-18 | Design | No uid/gid, permissions, capabilities or authenticated shell. |
 | K-19 | Low | Global ANSI/OSC console state remains spoofable. |
-| K-20 | Low | `SYS_RANDOM` remains a fixed-seed xorshift; network entropy is not a CSPRNG. |
+| K-20 | **Fixed** | `kernel/src/random.rs` is a global ChaCha20 keystream seeded from RDRAND + TSC, reseeded every 1 MiB, with no allocation and an interrupt-safe lock. `getrandom`, native `SYS_RANDOM`, `AT_RANDOM` and network ISN/DNS/port entropy all use it; the old fixed-seed xorshift and constant `AT_RANDOM` are gone. `tests/linux/random_probe.c` checks 64 KiB bit balance/byte coverage, 1 MiB output, per-exec `AT_RANDOM`, and fork stream divergence. No entropy accounting, formal DRBG validation or `/dev/random` blocking semantics yet. |
 | K-21 | Design | No KPTI/ASLR/stack canaries; kernel identity map remains writable/executable. User images are now W^X. |
 | K-22 | Low | Kernel heap/slab is not a security boundary. |
 | K-23 | Low | `mkdisk.py`/`verify_image.sh` layout gaps remain. |

@@ -6,7 +6,6 @@ use crate::sched;
 use crate::user;
 use crate::vfs;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 const SYS_EXIT: u64 = 0;
 const SYS_WRITE: u64 = 1;
@@ -143,8 +142,6 @@ pub struct PsEntry {
     pub name: [u8; 32],
     pub _pad2: [u8; 8],
 }
-
-static RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 
 pub fn dispatch(frame: &mut TrapFrame) {
     if !frame.is_user() {
@@ -938,14 +935,7 @@ unsafe fn sys_random(ptr: u64, len: usize) -> i64 {
     let mut done = 0usize;
     while done < len {
         let n = (len - done).min(buf.len());
-        for b in buf[..n].iter_mut() {
-            let mut x = RNG_STATE.load(Ordering::Relaxed);
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            RNG_STATE.store(x, Ordering::Relaxed);
-            *b = x as u8;
-        }
+        crate::random::fill(&mut buf[..n]);
         if user::copy_to_user(pml4, ptr + done as u64, &buf[..n]).is_err() {
             return EFAULT;
         }

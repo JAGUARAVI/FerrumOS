@@ -72,6 +72,7 @@ reports but are part of the verified baseline.
 | L14 | glibc resolver config | `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`; glibc `getaddrinfo` PASS for localhost (127.0.0.1) and example.com DNS (172.66.147.243) |
 | L15 | K-10 node generations + unlink-open | generation-tagged VFS nodes pinned by `OpenFile`, `ESTALE` on stale access, POSIX deferred teardown; `unlink_open_probe` PASS; boot 12/12 BIOS+UEFI, FS/threads/socket poll/Linux ABI PASS |
 | L16 | FFS2 snapshots M2 merge | `ccd6cb97` rebased to `fd9051e1`; 53/53 snapshot checks, boot 12/12 BIOS+UEFI, Linux ABI/K-10/AF_INET/threads PASS |
+| L17 | K-20 kernel CSPRNG | ChaCha20 `kernel/src/random.rs`, RDRAND/TSC seed, 1 MiB reseed; `getrandom`/`SYS_RANDOM`/`AT_RANDOM`/network entropy; `random_probe` PASS (64 KiB balance/coverage, 1 MiB, fork divergence) |
 
 ## Cross-cutting findings from reports
 

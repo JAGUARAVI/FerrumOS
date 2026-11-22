@@ -47,6 +47,7 @@ mod memfd;
 mod pipe;
 mod pmm;
 mod pty;
+mod random;
 mod unix_socket;
 mod rtc;
 mod clipboard;

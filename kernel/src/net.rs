@@ -213,23 +213,10 @@ static NET_ENTROPY: core::sync::atomic::AtomicU64 =
 
 fn entropy64() -> u64 {
     use core::sync::atomic::Ordering;
-    let mut x = NET_ENTROPY.load(Ordering::Relaxed);
-    if x == 0 {
-        x = crate::pit::tsc()
-            ^ (crate::pit::ticks() << 32)
-            ^ crate::pit::tsc().rotate_left(23)
-            ^ 0x9e37_79b9_7f4a_7c15;
-    }
-    if let Some(r) = unsafe { crate::cpu::rdrand64() } {
-        x ^= r;
-    }
-    x ^= crate::pit::tsc().rotate_left(17);
-    x ^= (now_ms() as u64).wrapping_mul(0x2545_f491_4f6c_dd1d);
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    NET_ENTROPY.store(x.max(1), Ordering::Relaxed);
-    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    // K-20: share the kernel ChaCha CSPRNG; keep the event counter mixed in so
+    // network IDs still advance even if a caller probes this path rapidly.
+    let n = NET_ENTROPY.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::random::u64() ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 fn entropy32() -> u32 {

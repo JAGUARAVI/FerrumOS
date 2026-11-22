@@ -743,7 +743,8 @@ unsafe fn build_stack(
     exec_buf.extend_from_slice(exec_name);
     exec_buf.push(0);
     let execfn = push_bytes(pml4, &mut sp, &exec_buf)?;
-    let random_bytes = [0x5au8; 16];
+    let mut random_bytes = [0u8; 16];
+    crate::random::fill(&mut random_bytes);
     let random = push_bytes(pml4, &mut sp, &random_bytes)?;
 
     // Keep the process-entry %rsp 16-byte aligned.  The words below the
@@ -5434,21 +5435,27 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_getrandom(r: &LinuxRegs) -> i64 {
+    // GRND_NONBLOCK (1), GRND_RANDOM (2) and GRND_INSECURE (4) are accepted;
+    // the generator never blocks because the pool is seeded at first use.
+    if r.rdx & !0x7 != 0 {
+        return EINVAL as i64;
+    }
     let len = r.rsi as usize;
-    if len > 256 {
+    // Bound one call so a hostile task cannot pin a CPU in the kernel for an
+    // unbounded time; Linux callers loop for larger requests.
+    if len > 1024 * 1024 {
         return EINVAL as i64;
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut buf = [0u8; 256];
-    let mut x = crate::pit::tsc() ^ 0x9E37_79B9_7F4A_7C15;
-    for b in buf[..len].iter_mut() {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
-        *b = x as u8;
-    }
-    if unsafe { write_user(pml4, r.rdi, &buf[..len]) }.is_err() {
-        return EFAULT as i64;
+    let mut done = 0usize;
+    while done < len {
+        let n = (len - done).min(buf.len());
+        crate::random::fill(&mut buf[..n]);
+        if unsafe { write_user(pml4, r.rdi + done as u64, &buf[..n]) }.is_err() {
+            return EFAULT as i64;
+        }
+        done += n;
     }
     len as i64
 }

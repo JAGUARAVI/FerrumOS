@@ -170,6 +170,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
             check=True,
         )
+        randomprobe = os.path.join(work, "randomprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "random_probe.c"),
+             "-o", randomprobe],
+            check=True,
+        )
         unlinkprobe = os.path.join(work, "unlinkopen")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -198,6 +205,7 @@ def main() -> int:
             (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
             (unlinkprobe, "/bin/unlinkopen"),
+            (randomprobe, "/bin/randomprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -330,6 +338,16 @@ def main() -> int:
                     + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
+
+            q.send("linux /disk/bin/randomprobe")
+            out_rng = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_rng)
+            if b"RANDOM-OK" not in out_rng:
+                failures.append(
+                    "random probe: RANDOM-OK missing; got:\n"
+                    + out_rng.decode("utf-8", "replace")[-700:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_rng):
+                failures.append("random probe did not exit 0")
 
             q.send("linux /disk/bin/unlinkopen")
             out_uo = q.read_until(rb"ferrum:/# ", 90)
