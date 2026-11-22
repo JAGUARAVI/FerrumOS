@@ -401,8 +401,10 @@ These are real and verified against the code; do not assume otherwise.
   permissions and TRIM. The kernel mounts host-generated FFS2 images through
   the A14 block/mount layer (ATA/AHCI/NVMe), read-only or read-write. The M1
   write path does COW metadata commits, data writes at arbitrary offsets,
-  truncate, create, mkdir, rename, unlink and rmdir; snapshots, permissions,
-  mmap, hard links/symlinks and kernel fsck/repair are still absent.
+  truncate, create, mkdir, rename, unlink and rmdir; persistent snapshots can
+  be created/listed/deleted and mounted read-only with generation pinning.
+  Permissions, mmap, hard links/symlinks, rollback/writable snapshots and
+  kernel fsck/repair are still absent.
   See [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
 * **No native userland shell or PTY yet.** Static `dash`/BusyBox execute
   non-interactive POSIX scripts through the Linux ABI, but pipelines and

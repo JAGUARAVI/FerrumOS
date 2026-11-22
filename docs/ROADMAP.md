@@ -95,15 +95,17 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
    `ffs2_core` integrated, ATA/partitioned/AHCI/NVMe mounts, COW commits with
    data/metadata/superblock barriers, write/truncate/create/mkdir/unlink/rmdir,
    strict writable-mount cross-checks and a five-stage power-cut matrix.
-   Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
-   remain next.
+   Persistent snapshots M2 are merged (create/list/delete, read-only mounts,
+   generation pinning, 53/53 checks); rollback/writable snapshots,
+   permissions, link/symlink, mmap and kernel fsck repair remain next.
 2. **FFS2 host write/COW/crash** (A27) remains the reference implementation:
    allocation, metadata reserve, packed checksums, refcounts, COW B-tree
    commits, superblock ring, deterministic `CrashBlockDevice`, old-block
    release, 229 crash images old-or-new clean. The kernel M1 ports the
    minimum correct subset; reflink/rename/link/symlink stay host-only.
 3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
-   snapshot mount, resumable delete; refcount tree tests.
+   snapshot mount, resumable delete; refcount tree tests. Kernel M2 is merged;
+   rollback, writable snapshots/clones, reflink ioctl and parent chains remain.
 4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28 host codecs): mode/
    uid/gid, nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding,
    project IDs, quota tree and EDQUOT; kernel/VFS enforcement remains.
