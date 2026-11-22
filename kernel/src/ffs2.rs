@@ -174,7 +174,9 @@ pub struct Stat {
     pub gid: u32,
     pub size: u64,
     pub blocks: u64,
+    pub atime_ns: i64,
     pub mtime_ns: i64,
+    pub ctime_ns: i64,
     pub is_dir: bool,
     pub nlink: u32,
 }
@@ -551,6 +553,19 @@ impl Fs2 {
         self.with_writer(|w, _dev| w.set_meta(ino, mode, uid, gid))
     }
 
+    /// Set atime/mtime (nanoseconds, `None` preserves the field) and stamp
+    /// ctime.  Runs as one COW metadata transaction: the inode record is
+    /// path-copied, then the new generation is published through the normal
+    /// data/metadata/superblock barriers.
+    pub fn set_times(
+        &mut self,
+        ino: u64,
+        atime_ns: Option<i64>,
+        mtime_ns: Option<i64>,
+    ) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.set_times(ino, atime_ns, mtime_ns))
+    }
+
     pub fn remove_entry(&mut self, parent: u64, name: &[u8]) -> Result<(), Error> {
         self.with_writer(|w, _dev| w.remove(parent, name))
     }
@@ -871,7 +886,9 @@ impl Fs2 {
             gid: inode.gid,
             size: inode.size,
             blocks: inode.blocks,
+            atime_ns: inode.atime_ns,
             mtime_ns: inode.mtime_ns,
+            ctime_ns: inode.ctime_ns,
             is_dir: inode.is_dir(),
             nlink: inode.nlink,
         })

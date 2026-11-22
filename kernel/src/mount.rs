@@ -143,13 +143,46 @@ pub struct StatInfo {
     pub id: u64,
     pub is_dir: bool,
     pub size: u64,
+    /// Seconds since the Unix epoch.  A filesystem that stores fewer than
+    /// three timestamps repeats the one it has (see the per-driver mapping in
+    /// `stat` below); devtmpfs reports zero.
+    pub atime: u64,
     pub mtime: u64,
+    pub ctime: u64,
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
     pub blocks: u32,
     /// Hard-link count (`st_nlink`); 0 from a driver means "one".
     pub nlink: u32,
+}
+
+/// One POSIX `utimensat` timestamp argument.  Resolution to a concrete second
+/// happens in the driver so `UTIME_NOW` sees the clock at update time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeSpec {
+    Now,
+    Omit,
+    Set(u64),
+}
+
+impl TimeSpec {
+    #[inline]
+    pub fn resolve(self, now: u64) -> Option<u64> {
+        match self {
+            TimeSpec::Now => Some(now),
+            TimeSpec::Omit => None,
+            TimeSpec::Set(secs) => Some(secs),
+        }
+    }
+
+    /// True when the caller supplied an explicit timestamp.  Linux requires
+    /// ownership (or CAP_FOWNER) for that, while `UTIME_NOW`/`UTIME_OMIT` also
+    /// accept write permission.
+    #[inline]
+    pub fn is_explicit(self) -> bool {
+        matches!(self, TimeSpec::Set(_))
+    }
 }
 
 impl StatInfo {
@@ -426,7 +459,7 @@ fn fill_entry_fat(e: &fat32::FatEntry) -> EntryInfo {
         name_len: e.name_len as u16,
         is_dir: e.is_dir(),
         size: e.size,
-        mtime: 0,
+        mtime: fat_datetime_secs(e.wdate, e.wtime),
         mode: if e.is_dir() { 0o040755 } else { 0o100644 },
         uid: 0,
         gid: 0,
@@ -449,6 +482,52 @@ fn fs2_mtime_secs(ns: i64) -> u64 {
     } else {
         (ns as u64) / 1_000_000_000
     }
+}
+
+/// Convert a POSIX second count to FFS2 nanoseconds without wrapping into a
+/// negative timestamp.  The 2262 representable range is far beyond any RTC.
+fn secs_to_ns(secs: u64) -> i64 {
+    const MAX_SECS: u64 = (i64::MAX as u64) / 1_000_000_000;
+    secs.min(MAX_SECS) as i64 * 1_000_000_000
+}
+
+/// FAT32 stores a 16-bit DOS date/time pair.  It has no timezone or UTC flag,
+/// so FerrumOS interprets it as UTC (QEMU's default RTC is UTC); this is the
+/// same convention the FAT writer uses when it stamps new entries.
+fn fat_datetime_secs(wdate: u16, wtime: u16) -> u64 {
+    if wdate == 0 {
+        return 0;
+    }
+    let year = 1980 + ((wdate >> 9) & 0x7f);
+    let month = ((wdate >> 5) & 0x0f).max(1).min(12) as u8;
+    let day = (wdate & 0x1f).max(1).min(31) as u8;
+    let hour = ((wtime >> 11) & 0x1f).min(23) as u8;
+    let minute = ((wtime >> 5) & 0x3f).min(59) as u8;
+    // DOS write time has two-second resolution.
+    let second = ((wtime & 0x1f).min(29) * 2) as u8;
+    let dt = crate::rtc::DateTime {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        weekday: 0,
+    };
+    dt.unix().unwrap_or(0)
+}
+
+/// Convert Unix seconds to a FAT32 DOS write date/time pair.
+pub(crate) fn fat_unix_to_datetime(secs: u64) -> (u16, u16) {
+    let dt = crate::rtc::DateTime::from_unix(secs);
+    let year = dt.year.clamp(1980, 2107) - 1980;
+    let month = dt.month.clamp(1, 12) as u16;
+    let day = dt.day.clamp(1, 31) as u16;
+    let wdate = (year << 9) | (month << 5) | day;
+    let hour = (dt.hour.min(23) as u16) << 11;
+    let minute = (dt.minute.min(59) as u16) << 5;
+    let second = (dt.second.min(59) as u16) / 2;
+    (wdate, hour | minute | second)
 }
 
 /// Mount `source` at an already-validated point.  On success returns the
@@ -554,7 +633,7 @@ pub fn create(
         let (fs, root_id) = match fs_kind {
             FsKind::FerrumFs => {
                 let mut fs = Fs::mount(dev).map_err(Error::from)?;
-                fs.set_time(0);
+                fs.set_time(crate::rtc::unix_seconds());
                 let root = fs.root_ino() as u64;
                 (FsImpl::Ferrum(fs), root)
             }
@@ -967,7 +1046,11 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     id,
                     is_dir: st.mode & ferrumfs::S_IFMT == ferrumfs::S_IFDIR,
                     size: st.size as u64,
+                    // FerrumFS1 persists only mtime; report it for all three
+                    // rather than inventing distinct values.
+                    atime: st.mtime,
                     mtime: st.mtime,
+                    ctime: st.mtime,
                     mode: st.mode,
                     uid: st.uid,
                     gid: st.gid,
@@ -977,11 +1060,16 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
             }
             FsImpl::Fat(fs) => {
                 let e = fs.stat(from_fat_id(id)).map_err(Error::from)?;
+                let mtime = fat_datetime_secs(e.wdate, e.wtime);
                 Ok(StatInfo {
                     id,
                     is_dir: e.is_dir(),
                     size: e.size as u64,
-                    mtime: 0,
+                    // FAT32 has a single DOS write timestamp and no access or
+                    // change time.  All three POSIX fields therefore report it.
+                    atime: mtime,
+                    mtime,
+                    ctime: mtime,
                     mode: if e.is_dir() { 0o040755 } else { 0o100644 },
                     uid: 0,
                     gid: 0,
@@ -995,7 +1083,9 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     id,
                     is_dir: st.is_dir,
                     size: st.size,
+                    atime: fs2_mtime_secs(st.atime_ns),
                     mtime: fs2_mtime_secs(st.mtime_ns),
+                    ctime: fs2_mtime_secs(st.ctime_ns),
                     mode: st.mode as u16,
                     uid: st.uid,
                     gid: st.gid,
@@ -1118,6 +1208,7 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ferrum(fs) => {
+                fs.set_time(crate::rtc::unix_seconds());
                 fs.write_file(id as u32, data).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
@@ -1280,6 +1371,7 @@ pub fn create_entry(
         match &mut m.fs {
             FsImpl::Ferrum(fs) => {
                 let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
+                fs.set_time(crate::rtc::unix_seconds());
                 let ino = if is_dir {
                     fs.mkdir(parent as u32, name).map_err(Error::from)?
                 } else {
@@ -1332,6 +1424,7 @@ pub fn create_symlink(
             FsImpl::Ferrum(fs) => {
                 let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
                 let target = core::str::from_utf8(target).map_err(|_| Error::InvalidName)?;
+                fs.set_time(crate::rtc::unix_seconds());
                 let ino = fs.create_symlink(parent as u32, name, target).map_err(Error::from)?;
                 fs.set_meta(ino, mode, uid, gid).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
@@ -1387,9 +1480,65 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => fs.set_meta(id as u32, mode, uid, gid).map_err(Error::from),
+            FsImpl::Ferrum(fs) => {
+                fs.set_time(crate::rtc::unix_seconds());
+                fs.set_meta(id as u32, mode, uid, gid).map_err(Error::from)
+            }
             FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Update access/modification timestamps on a mounted object.  `atime` and
+/// `mtime` are resolved by the driver with the current wall clock.  Drivers
+/// that cannot persist a field still accept the call and document the lossy
+/// mapping in [`stat`]:
+///
+/// * FerrumFS1 stores only mtime; atime updates are dropped.
+/// * FFS2 stores all three (plus btime, which POSIX `utimensat` cannot set);
+///   the change is one COW metadata transaction.
+/// * FAT32 stores only the DOS write time, at two-second UTC resolution.
+pub fn set_times(
+    mount: u8,
+    id: u64,
+    atime: TimeSpec,
+    mtime: TimeSpec,
+) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        let now = crate::rtc::unix_seconds();
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => {
+                if let Some(secs) = mtime.resolve(now) {
+                    fs.set_time(now);
+                    fs.set_mtime(id as u32, secs).map_err(Error::from)?;
+                    fs.sync().map_err(Error::from)?;
+                }
+                // atime is not representable on FerrumFS1 and is ignored.
+                Ok(())
+            }
+            FsImpl::Ffs2(fs) => {
+                let a = atime.resolve(now).map(secs_to_ns);
+                let mt = mtime.resolve(now).map(secs_to_ns);
+                fs.set_times(id, a, mt)
+            }
+            FsImpl::Fat(fs) => {
+                if let Some(secs) = mtime.resolve(now) {
+                    fs.set_times(from_fat_id(id), secs).map_err(Error::from)?;
+                    fs.sync().map_err(Error::from)?;
+                }
+                // FAT32 has no atime/ctime fields.
+                Ok(())
+            }
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1408,6 +1557,7 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
         match &mut m.fs {
             FsImpl::Ferrum(fs) => {
                 let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
+                fs.set_time(crate::rtc::unix_seconds());
                 fs.unlink(parent as u32, name).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
@@ -1442,6 +1592,7 @@ pub fn rename(
             FsImpl::Ferrum(fs) => {
                 let s = core::str::from_utf8(src_name).map_err(|_| Error::InvalidName)?;
                 let d = core::str::from_utf8(dst_name).map_err(|_| Error::InvalidName)?;
+                fs.set_time(crate::rtc::unix_seconds());
                 fs.rename(src_parent as u32, s, dst_parent as u32, d)
                     .map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;

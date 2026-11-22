@@ -160,6 +160,7 @@ implemented and covered by `tests/linux/fdtable.c`.
 `stat`/`lstat`/`newfstatat`, `fstat`, `lseek`, `pread64`, `pwrite64`,
 `ftruncate`, `access`, `chmod`/`fchmod`/`fchmodat`,
 `chown`/`fchown`/`lchown`/`fchownat`, `umask`,
+`utime`/`utimensat`/`futimens` (see the file-timestamp section below),
 `getuid`/`geteuid`/`getgid`/`getegid`,
 `setuid`/`setgid`/`setreuid`/`setregid`,
 `setresuid`/`getresuid`/`setresgid`/`getresgid`,
@@ -221,6 +222,66 @@ interpreters can receive a script path or `-e EXPR`. Process, signal,
 descriptor and multiplexing semantics (fork/vfork, execve, wait4, signals,
 pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
 [`PROCESS_ABI.md`](PROCESS_ABI.md).
+
+## File timestamps: stat/statx, utimensat and futimens
+
+`stat`, `lstat`, `fstat`, `newfstatat` and `statx` fill all three
+`atime`/`mtime`/`ctime` fields (whole seconds; `tv_nsec` is zero).  The values
+come from the mounted filesystem, not from a VFS cache:
+
+| Filesystem | atime | mtime | ctime | `utimensat` persistence |
+| --- | --- | --- | --- | --- |
+| memfs (`/`, `/tmp`, `/etc`) | RAM | RAM | RAM | in-memory node metadata |
+| initrd files | boot time | boot time | boot time | `EROFS` (embedded image) |
+| FerrumFS1 (`/disk`) | mtime | inode `mtime` | mtime | rewrites the inode table + superblock flush; atime is dropped |
+| FFS2 rw | inode `atime_ns` | inode `mtime_ns` | inode `ctime_ns` | one COW metadata commit (same barriers as every FFS2 write) |
+| FAT32 | DOS write time | DOS write time | DOS write time | rewrites the 32-byte directory entry in place, then flushes; atime/ctime are dropped |
+| devtmpfs (`/dev`) | 0 | 0 | 0 | permission-checked no-op (no backing inode) |
+
+The non-obvious mappings are deliberate and lossy:
+
+* **FerrumFS1** has a single on-disk `mtime` per inode.  `stat` reports it for
+  all three fields; `utimensat` writes only the mtime argument.  A caller that
+  sets atime and mtime to different values will read the mtime value back for
+  both.
+* **FFS2** stores nanoseconds on disk.  `utimensat` takes whole seconds and
+  stores them scaled to nanoseconds; `stat`/`statx` report whole seconds with
+  `tv_nsec = 0`, so a caller-supplied nanosecond value is not preserved.
+  `utimensat` always advances `ctime` to the current RTC second.  `btime` is
+  stored by FFS2 but not exposed: `statx` advertises only `STATX_BASIC_STATS`
+  and leaves `stx_btime` zero.  There is no birth-time API.
+* **FAT32** has one DOS date/time with two-second resolution and no timezone
+  field.  FerrumOS interprets and writes it as UTC (QEMU's RTC default), and
+  reports it as atime, mtime and ctime.  The root directory has no directory
+  entry to update, so `utimensat` on a FAT32 mount root returns `EOPNOTSUPP`.
+* **No read-atime updates**: reads never change atime (there is no `relatime`
+  policy).  atime is set at create and by `utimensat` only.
+* Pre-epoch seconds are clamped to zero because on-disk metadata is unsigned;
+  `tv_nsec` values outside `0..=999999999`, `UTIME_NOW` and `UTIME_OMIT` are
+  `EINVAL`.
+
+Permission checking mirrors Linux `setattr_prepare`: root bypasses DAC;
+explicit timestamps require ownership (or, for legacy `utime(2)`, write
+permission); `UTIME_NOW`/`UTIME_OMIT` accept the owner or a caller with write
+permission; a read-only mount and initrd files return `EROFS`.  Symlink
+timestamps work with `AT_SYMLINK_NOFOLLOW` on memfs, FerrumFS1 and FFS2 because
+the link inode has its own mtime; following a dangling link returns `ENOENT`.
+FAT32 has no symlinks at all.
+
+`utimensat(dirfd, path, times, flags)` (280), `futimens(fd, times)` (the Linux
+convention `utimensat(fd, NULL, times, 0)`, plus `AT_EMPTY_PATH` with an empty
+path) and legacy `utime(path, struct utimbuf*)` (132) are implemented.
+`AT_SYMLINK_NOFOLLOW` is accepted; unknown flag bits are `EINVAL`.  A missing
+path is `ENOENT`, an unreadable times array is `EFAULT`, and a descriptor that
+is not a regular file/directory is `EINVAL` for `futimens`.
+
+Proven by `tests/linux/utime_probe.c` (run from `make test-linux`): a fresh
+`/tmp` file has a post-2020 non-zero mtime; `utimensat` sets exact atime/mtime;
+`futimens` with `UTIME_OMIT` + `UTIME_NOW` preserves atime and advances mtime;
+`statx` maps the fields; a `/disk` FerrumFS1 timestamp survives close/re-stat;
+an FFS2 file's timestamps are verified on disk with the independent host
+`ffs2-read` tool after QEMU exits; a FAT32 file's DOS write time is updated in
+place; and `ENOENT`/`EFAULT`/bad-flags errors match the expected errno.
 
 ## Proven: IPC and terminal primitives
 

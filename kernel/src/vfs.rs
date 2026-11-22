@@ -64,6 +64,14 @@ pub struct Node {
     /// 0 = ordinary file/directory, `DEVFS_DIR` = synthetic devtmpfs
     /// directory, otherwise a 1-based devfs device id.
     pub dev: u16,
+    /// Memfs timestamps in seconds since the Unix epoch.  Mounted nodes read
+    /// authoritative values from their filesystem through `stat_info`; these
+    /// fields are only meaningful for `mount_id == 0`.  Reads do not advance
+    /// atime (FerrumOS has no relatime policy); create/write/truncate/utimens
+    /// do.
+    pub atime: u64,
+    pub mtime: u64,
+    pub ctime: u64,
 }
 
 /// Marker in [`Node::dev`] for a devtmpfs directory (`/dev`, `/dev/input`,
@@ -98,12 +106,15 @@ impl Node {
             generation: 0,
             deleted: false,
             dev: 0,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
         }
     }
 }
 
 /// The node cache lives on the heap: 1024 `Node`s would otherwise consume
-/// ~112 KiB of the kernel's tightly limited `.bss` below the 4 MiB ceiling.
+/// ~160 KiB of the kernel's tightly limited `.bss` below the 4 MiB ceiling.
 /// `nodes_at!` is a place expression, so `nodes_at![i].field = ...` and
 /// `&mut nodes_at![i]` keep working like the old array.
 static mut NODES_PTR: *mut Node = core::ptr::null_mut();
@@ -144,6 +155,10 @@ pub unsafe fn init() -> Result<(), &'static str> {
     nodes_at![0].gid = 0;
     nodes_at![0].name[0] = b'/';
     nodes_at![0].parent = NO_NODE;
+    let now = crate::rtc::unix_seconds();
+    nodes_at![0].atime = now;
+    nodes_at![0].mtime = now;
+    nodes_at![0].ctime = now;
 
     // v2 containers are decompressed once (PMM-backed, retained for the
     // kernel lifetime); plain v1 archives are returned in place.
@@ -492,6 +507,98 @@ pub unsafe fn chown_path_nofollow(
     chown_node(idx, uid, gid)
 }
 
+/// Apply one `utimensat`-style timestamp update to an already-resolved node.
+///
+/// Permission policy mirrors Linux `setattr_prepare`: root bypasses DAC;
+/// otherwise an explicit timestamp requires ownership (or, for legacy
+/// `utime(2)`, write permission), while `UTIME_NOW`/`UTIME_OMIT` accept the
+/// owner or a caller with write permission.  `utime_semantics` selects the
+/// legacy rule where write access also permits explicit values.
+///
+/// FerrumFS1 and FAT32 cannot store all three fields; their `mount::set_times`
+/// implementation documents which field is persisted, and `stat` reports the
+/// same value for the missing ones.  Symlink timestamps are supported on
+/// memfs, FerrumFS1 and FFS2 (the link inode has its own mtime); FAT32 has no
+/// symlinks at all.
+pub unsafe fn utimens_node(
+    idx: u16,
+    atime: mount::TimeSpec,
+    mtime: mount::TimeSpec,
+    utime_semantics: bool,
+) -> Result<(), Error> {
+    let c = crate::cred::current();
+    let st = stat_of(idx)?;
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if c.euid != 0 {
+        let owner = c.euid == st.uid;
+        let explicit = atime.is_explicit() || mtime.is_explicit();
+        if !owner {
+            if explicit && !utime_semantics {
+                return Err(Error::Perm);
+            }
+            if check_node_access(idx, MAY_WRITE).is_err() {
+                return Err(Error::Perm);
+            }
+        }
+    }
+    if n.dev != 0 {
+        // devtmpfs is synthetic and has no backing inode metadata; stat
+        // reports zero timestamps, so the update is a permission-checked no-op.
+        return Ok(());
+    }
+    if atime == mount::TimeSpec::Omit && mtime == mount::TimeSpec::Omit {
+        // Both UTIME_OMIT: Linux performs no metadata change at all.
+        return Ok(());
+    }
+    if n.mount_id != 0 {
+        let mount_id = n.mount_id;
+        let file_id = n.file_id;
+        mount::set_times(mount_id, file_id, atime, mtime)?;
+        // Refresh the cached copy so a deleted-but-open node keeps reporting
+        // the last update (the filesystem itself is authoritative while live).
+        let now = crate::rtc::unix_seconds();
+        if let Some(a) = atime.resolve(now) {
+            nodes_at![idx as usize].atime = a;
+        }
+        if let Some(m) = mtime.resolve(now) {
+            nodes_at![idx as usize].mtime = m;
+        }
+        nodes_at![idx as usize].ctime = now;
+        return Ok(());
+    }
+    // Initrd files point into the read-only embedded image and have no mutable
+    // inode metadata; directories and writable memfs files are fine.
+    if !n.is_dir && !n.writable {
+        return Err(Error::ReadOnly);
+    }
+    let now = crate::rtc::unix_seconds();
+    if let Some(a) = atime.resolve(now) {
+        nodes_at![idx as usize].atime = a;
+    }
+    if let Some(m) = mtime.resolve(now) {
+        nodes_at![idx as usize].mtime = m;
+    }
+    nodes_at![idx as usize].ctime = now;
+    mem_group_propagate(idx);
+    Ok(())
+}
+
+/// `utimensat` on a path.  `nofollow` selects the link itself.
+pub unsafe fn utimens_path(
+    path: &str,
+    atime: mount::TimeSpec,
+    mtime: mount::TimeSpec,
+    nofollow: bool,
+    utime_semantics: bool,
+) -> Result<(), Error> {
+    let idx = if nofollow {
+        lookup_nofollow_result(path)?
+    } else {
+        lookup_result(path)?
+    };
+    utimens_node(idx, atime, mtime, utime_semantics)
+}
+
 unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
     if parent as usize >= MAX_NODES {
         return None;
@@ -553,6 +660,7 @@ pub unsafe fn create_node_meta(
         return None;
     }
     let idx = alloc_node()?;
+    let now = crate::rtc::unix_seconds();
     {
         let n = &mut nodes_at![idx as usize];
         n.is_dir = is_dir;
@@ -562,6 +670,9 @@ pub unsafe fn create_node_meta(
         n.uid = uid;
         n.gid = gid;
         n.nlink = 1;
+        n.atime = now;
+        n.mtime = now;
+        n.ctime = now;
         // Stable identity for `st_ino`; memfs hard links copy this word.
         n.file_id = idx as u64 + 1;
         n.name[..name.len()].copy_from_slice(name);
@@ -665,6 +776,7 @@ unsafe fn create_fs_node(
         }
     }
     let idx = alloc_node()?;
+    let now = crate::rtc::unix_seconds();
     let n = &mut nodes_at![idx as usize];
     n.is_dir = is_dir;
     n.is_symlink = mode & 0o170000 == 0o120000;
@@ -676,6 +788,9 @@ unsafe fn create_fs_node(
     n.uid = uid;
     n.gid = gid;
     n.nlink = 1;
+    n.atime = now;
+    n.mtime = now;
+    n.ctime = now;
     let nlen = name.len().min(NAME_MAX - 1);
     n.name[..nlen].copy_from_slice(&name[..nlen]);
     link_child(parent, idx);
@@ -810,6 +925,9 @@ unsafe fn mem_group_propagate(src: u16) {
     let gid = nodes_at![src as usize].gid;
     let nlink = nodes_at![src as usize].nlink;
     let is_symlink = nodes_at![src as usize].is_symlink;
+    let atime = nodes_at![src as usize].atime;
+    let mtime = nodes_at![src as usize].mtime;
+    let ctime = nodes_at![src as usize].ctime;
     let mut cur = next;
     let mut guard = 0u32;
     while cur != src && cur != NO_NODE && guard <= MAX_NODES as u32 {
@@ -823,6 +941,9 @@ unsafe fn mem_group_propagate(src: u16) {
         n.gid = gid;
         n.nlink = nlink;
         n.is_symlink = is_symlink;
+        n.atime = atime;
+        n.mtime = mtime;
+        n.ctime = ctime;
         cur = n.link_next;
         guard += 1;
     }
@@ -1590,6 +1711,15 @@ pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
     }
 }
 
+/// Data change on a memfs inode: mtime and ctime advance.  atime is left for
+/// explicit `utimensat`/create; FerrumOS does not implement read-atime updates.
+unsafe fn stamp_memfs_write(idx: u16) {
+    let now = crate::rtc::unix_seconds();
+    nodes_at![idx as usize].mtime = now;
+    nodes_at![idx as usize].ctime = now;
+    mem_group_propagate(idx);
+}
+
 pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
     if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
@@ -1635,7 +1765,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
         ptr::copy_nonoverlapping(data.as_ptr(), nodes_at![idx as usize].data, data.len());
     }
     nodes_at![idx as usize].size = data.len() as u32;
-    mem_group_propagate(idx);
+    stamp_memfs_write(idx);
     notify_modify(idx);
     Ok(())
 }
@@ -1733,7 +1863,7 @@ pub unsafe fn write_node_at_result(
         n.cap = cap as u32;
         n.writable = true;
         n.size = core::cmp::max(old_size, need).min(u32::MAX as usize) as u32;
-        mem_group_propagate(idx);
+        stamp_memfs_write(idx);
         notify_modify(idx);
         return Ok(());
     }
@@ -1796,7 +1926,7 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         n.cap = cap as u32;
         n.writable = true;
         n.size = new_size as u32;
-        mem_group_propagate(idx);
+        stamp_memfs_write(idx);
         notify_modify(idx);
         return Ok(());
     }
@@ -2330,7 +2460,9 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
             id: ino,
             is_dir: n.is_dir,
             size: 0,
+            atime: 0,
             mtime: 0,
+            ctime: 0,
             mode: mode as u16,
             uid: 0,
             gid: 0,
@@ -2346,7 +2478,9 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
                 id: n.file_id,
                 is_dir: n.is_dir,
                 size: n.size as u64,
-                mtime: 0,
+                atime: n.atime,
+                mtime: n.mtime,
+                ctime: n.ctime,
                 mode: node_stat_mode(n),
                 uid: n.uid,
                 gid: n.gid,
@@ -2360,7 +2494,9 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
         id: if n.file_id != 0 { n.file_id } else { idx as u64 },
         is_dir: n.is_dir,
         size: n.size as u64,
-        mtime: 0,
+        atime: n.atime,
+        mtime: n.mtime,
+        ctime: n.ctime,
         mode: node_stat_mode(n),
         uid: n.uid,
         gid: n.gid,

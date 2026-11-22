@@ -2140,6 +2140,19 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Persist one explicit mtime (seconds since the Unix epoch).  FerrumFS1
+    /// has no separate atime/ctime fields; callers use the same value for all
+    /// three POSIX timestamps.  The write uses the ordinary inode-table path
+    /// followed by a superblock/device flush, matching every other FerrumFS1
+    /// metadata update (there is no journal, as documented).
+    pub fn set_mtime(&mut self, ino: u32, secs: u64) -> Result<(), FsError> {
+        let mut inode = self.read_inode(ino)?;
+        inode.mtime = secs;
+        self.write_inode(ino, &inode)?;
+        self.sync()?;
+        Ok(())
+    }
+
     pub fn stat(&mut self, ino: u32) -> Result<Stat, FsError> {
         let inode = self.read_inode(ino)?;
         let mut blocks = 0u32;

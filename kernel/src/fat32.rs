@@ -73,6 +73,10 @@ pub struct FatEntry {
     pub attr: u8,
     pub first_cluster: u32,
     pub size: u32,
+    /// Raw DOS last-write date/time from the directory entry.  Interpreted as
+    /// UTC by `mount::stat` because FAT32 has no timezone field.
+    pub wdate: u16,
+    pub wtime: u16,
     /// First slot of the LFN run (equals `id.index` when there is no LFN).
     pub slot_start: u32,
     pub sfn: [u8; 11],
@@ -670,6 +674,8 @@ impl Fat32 {
                             sec[off + 0x1E],
                             sec[off + 0x1F],
                         ]),
+                        wdate: u16::from_le_bytes([sec[off + 0x18], sec[off + 0x19]]),
+                        wtime: u16::from_le_bytes([sec[off + 0x16], sec[off + 0x17]]),
                         slot_start: slot,
                         sfn,
                     };
@@ -757,6 +763,8 @@ impl Fat32 {
                 attr: ATTR_DIRECTORY,
                 first_cluster: self.root_cluster,
                 size: 0,
+                wdate: self.wdate,
+                wtime: self.wtime,
                 slot_start: 0,
                 sfn: [b' '; 11],
             };
@@ -1193,6 +1201,30 @@ impl Fat32 {
 
     pub fn truncate(&mut self, id: FileId) -> Result<(), FatError> {
         self.write_file(id, &[])
+    }
+
+    /// Update the DOS write date/time of one directory entry.  FAT32 stores a
+    /// single timestamp with two-second resolution and no timezone; the caller
+    /// converts Unix seconds to UTC calendar fields.  The update is a bounded
+    /// read-modify-write of the 32-byte entry slot (the same primitive used by
+    /// `write_file`), followed by a caller-requested `sync`.
+    pub fn set_times(&mut self, id: FileId, secs: u64) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        if id == ROOT_ID {
+            return Err(FatError::Unsupported);
+        }
+        let (wdate, wtime) = super::mount::fat_unix_to_datetime(secs);
+        let (mut raw, _) = self.read_slot(id.dir, id.index)?;
+        if raw[0] == 0xE5 || raw[0] == 0x00 {
+            return Err(FatError::NotFound);
+        }
+        raw[0x16..0x18].copy_from_slice(&wtime.to_le_bytes());
+        raw[0x18..0x1A].copy_from_slice(&wdate.to_le_bytes());
+        self.write_slot(id.dir, id.index, &raw)?;
+        self.dirty = true;
+        Ok(())
     }
 
     pub fn unlink(&mut self, parent: FileId, name: &[u8]) -> Result<(), FatError> {

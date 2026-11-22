@@ -42,22 +42,26 @@ int main(void) {
 """
 
 class Qemu:
-    def __init__(self, image: str):
+    def __init__(self, image: str, extra_drives=()):
         self.dir = tempfile.mkdtemp(prefix="ferrum-linux-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.proc = None
         self.ser = None
+        self.extra_drives = list(extra_drives)
 
     def start(self):
+        args = [
+            "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
+            os.environ.get("FERRUM_TEST_MEMORY", "1024"),
+            "-drive", f"file={self.image},format=raw,if=ide,index=0",
+            "-nic", "none", "-display", "none", "-no-reboot",
+            "-serial", f"unix:{self.sock},server=on,wait=on",
+        ]
+        for index, path in self.extra_drives:
+            args.extend(["-drive", f"file={path},format=raw,if=ide,index={index}"])
         self.proc = subprocess.Popen(
-            [
-                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
-                os.environ.get("FERRUM_TEST_MEMORY", "1024"),
-                "-drive", f"file={self.image},format=raw,if=ide",
-                "-nic", "none", "-display", "none", "-no-reboot",
-                "-serial", f"unix:{self.sock},server=on,wait=on",
-            ],
+            args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -110,6 +114,20 @@ def build_hostfs() -> str:
     env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
     subprocess.run(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "hostfs"),
                    check=True, env=env, stdout=subprocess.DEVNULL)
+    return exe
+
+
+def build_ffs2_mkfs() -> str:
+    exe = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
+    if os.path.exists(exe):
+        return exe
+    env = dict(os.environ)
+    env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+    subprocess.run(["cargo", "build", "--release",
+                    "--manifest-path", os.path.join(ROOT, "ffs2", "Cargo.toml")],
+                   check=True, env=env, stdout=subprocess.DEVNULL)
+    if not os.path.exists(exe):
+        raise RuntimeError("ffs2-mkfs was not produced")
     return exe
 
 
@@ -242,6 +260,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "link_probe.c"), "-o", linkprobe],
             check=True,
         )
+        utimeprobe = os.path.join(work, "utimeprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "utime_probe.c"),
+             "-o", utimeprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -266,6 +291,7 @@ def main() -> int:
             (inotifyprobe, "/bin/inotifyprobe"),
             (permprobe, "/bin/permprobe"),
             (linkprobe, "/bin/linkprobe"),
+            (utimeprobe, "/bin/utimeprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -283,7 +309,23 @@ def main() -> int:
             check=True, stdout=subprocess.DEVNULL,
         )
 
-        q = Qemu(disk)
+        # Extra volumes for the timestamp probe: a writable FFS2 filesystem at
+        # ata1m and a FAT32 filesystem at ata1s.  Both are tiny 64 MiB images.
+        ffs2_img = os.path.join(work, "utime-ffs2.img")
+        subprocess.run(
+            [build_ffs2_mkfs(), "--size-mb", "64", "--label", "UTIME",
+             "--out", ffs2_img],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        fat_img = os.path.join(work, "utime-fat.img")
+        with open(fat_img, "wb") as f:
+            f.truncate(64 * 1024 * 1024)
+        subprocess.run(
+            ["mkfs.vfat", "-F", "32", "-n", "UTIMEFAT", fat_img],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+
+        q = Qemu(disk, extra_drives=[(2, ffs2_img), (3, fat_img)])
         try:
             q.start()
             boot = q.read_until(rb"ferrum:/# ", 30)
@@ -535,10 +577,84 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out6):
                 failures.append("fd table probe did not exit 0")
 
+            # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
+            q.send("mkdir /mnt")
+            q.read_until(rb"ferrum:/# ", 30)
+            q.send("mount ffs2 ata1m /mnt/ffs")
+            out_mffs = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_mffs)
+            if b"ferrumfs2" not in out_mffs:
+                failures.append(
+                    "utime: FFS2 mount failed; got:\n"
+                    + out_mffs.decode("utf-8", "replace")[-600:])
+            q.send("mount fat32 ata1s /mnt/fat")
+            out_mfat = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_mfat)
+            if b"fat32" not in out_mfat:
+                failures.append(
+                    "utime: FAT32 mount failed; got:\n"
+                    + out_mfat.decode("utf-8", "replace")[-600:])
+
+            q.send("linux /disk/bin/utimeprobe")
+            out_ut = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_ut)
+            for marker in (
+                b"UTIME-TMP-OK", b"UTIME-SET-OK", b"UTIME-STATX-OK",
+                b"UTIME-FUTIMENS-OK", b"UTIME-LEGACY-OK", b"UTIME-ERR-OK",
+                b"UTIME-NULL-OK", b"UTIME-EMPTY-OK",
+                b"UTIME-DISK-OK", b"UTIME-FFS-OK", b"UTIME-FAT-OK",
+                b"UTIME-PROBE-OK",
+            ):
+                if marker not in out_ut:
+                    failures.append(
+                        "utime probe: " + marker.decode() + " missing; got:\n"
+                        + out_ut.decode("utf-8", "replace")[-1800:])
+            if b"UTIME-FAIL" in out_ut or b"UTIME-PROBE-FAILED" in out_ut:
+                failures.append("utime probe reported a failure")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_ut):
+                failures.append("utime probe did not exit 0")
+
+            # FFS2 timestamp persistence is checked on the host after QEMU
+            # exits with the independent ffs2-read tool (below), plus a live
+            # stat here.  A writable mount is EBUSY while non-empty, so it
+            # cannot be remounted in place just to re-read metadata.
+            q.send("stat /mnt/ffs/utime-ffs")
+            out_sffs = q.read_until(rb"ferrum:/# ", 30)
+            transcript.append(out_sffs)
+            if b"mtime=1600000100" not in out_sffs:
+                failures.append(
+                    "utime: FFS2 mtime missing from live stat; got:\n"
+                    + out_sffs.decode("utf-8", "replace")[-600:])
+            q.send("stat /mnt/fat/UTIME.TXT")
+            out_sfat = q.read_until(rb"ferrum:/# ", 30)
+            transcript.append(out_sfat)
+            if b"mtime=1600000100" not in out_sfat:
+                failures.append(
+                    "utime: FAT32 mtime not updated in place; got:\n"
+                    + out_sfat.decode("utf-8", "replace")[-600:])
+
             q.send("shutdown")
             time.sleep(1)
         finally:
             q.stop()
+
+        # Independent on-disk proof for FFS2: after QEMU has exited, the host
+        # reader must see the exact COW-committed atime/mtime.
+        reader = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
+        r = subprocess.run(
+            [reader, "--image", ffs2_img, "stat", "/utime-ffs"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        transcript.append(r.stdout)
+        if r.returncode != 0:
+            failures.append(
+                "utime: ffs2-read failed; got:\n"
+                + r.stderr.decode("utf-8", "replace")[-600:])
+        elif b"mtime=1600000100000000000" not in r.stdout or \
+                b"atime=1600000000000000000" not in r.stdout:
+            failures.append(
+                "utime: FFS2 on-disk timestamps missing; got:\n"
+                + r.stdout.decode("utf-8", "replace")[-800:])
     finally:
         with open(LOG, "wb") as f:
             f.write(b"\n--- step ---\n".join(transcript))
@@ -565,6 +681,8 @@ def main() -> int:
     print("  PASS select/pselect6 pipe readiness and EBADF")
     print("  PASS credentials/umask/chmod/chown/DAC + sticky /tmp")
     print("  PASS symlink/readlink/stat-no-follow/O_NOFOLLOW/ELOOP + hard links")
+    print("  PASS POSIX stat/statx timestamps, utimensat/futimens/utime, UTIME_NOW/OMIT")
+    print("  PASS timestamp persistence: memfs, FerrumFS1, FFS2 COW on-disk, FAT32 DOS time")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

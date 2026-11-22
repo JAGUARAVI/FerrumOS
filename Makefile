@@ -300,7 +300,7 @@ test-uefi: $(UEFI_IMG)
 # Networking end-to-end: boots with an emulated e1000 on QEMU user networking,
 # starts a host HTTP server, and checks net/ping/http/resolve over the serial
 # console. TCG is fine; this target never needs KVM.
-test-linux: $(BIOS_IMG)
+test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
 	@set -eu; python3 tests/linux/abi_test.py
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"

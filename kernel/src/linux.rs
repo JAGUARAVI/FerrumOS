@@ -3211,6 +3211,28 @@ fn fill_stat(st: &mut [u8; 144], mode: u32, size: u64, ino: u64, uid: u32, gid: 
     st[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
 }
 
+/// Fill the three x86_64 `struct stat` timespec fields (`st_atim`,
+/// `st_mtim`, `st_ctim` at offsets 72/88/104).  Every value is whole seconds,
+/// so `tv_nsec` (offsets 80/96/112) stays zero.
+fn fill_stat_times(st: &mut [u8; 144], atime: u64, mtime: u64, ctime: u64) {
+    st[72..80].copy_from_slice(&(atime as i64).to_le_bytes());
+    st[88..96].copy_from_slice(&(mtime as i64).to_le_bytes());
+    st[104..112].copy_from_slice(&(ctime as i64).to_le_bytes());
+}
+
+fn fill_stat_info(st: &mut [u8; 144], info: &crate::mount::StatInfo) {
+    fill_stat(
+        st,
+        info.mode as u32,
+        info.size,
+        info.id,
+        info.uid,
+        info.gid,
+        info.nlink,
+    );
+    fill_stat_times(st, info.atime, info.mtime, info.ctime);
+}
+
 const O_CREAT: u64 = 0x40;
 const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
@@ -4194,15 +4216,7 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
         return ENOENT as i64;
     };
     let mut st = [0u8; 144];
-    fill_stat(
-        &mut st,
-        info.mode as u32,
-        info.size,
-        info.id,
-        info.uid,
-        info.gid,
-        info.nlink,
-    );
+    fill_stat_info(&mut st, &info);
     if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
         return EFAULT as i64;
     }
@@ -4247,15 +4261,7 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                         fdtable::open_put(open);
                         return ENOENT as i64;
                     };
-                    fill_stat(
-                        &mut st,
-                        info.mode as u32,
-                        info.size,
-                        info.id,
-                        info.uid,
-                        info.gid,
-                        info.nlink,
-                    );
+                    fill_stat_info(&mut st, &info);
                 }
                 crate::pipe::FD_MEMFD => {
                     fill_stat(&mut st, 0o100755, crate::memfd::size(id), id as u64, 0, 0, 1);
@@ -4461,6 +4467,153 @@ fn sys_fchownat(r: &LinuxRegs) -> i64 {
         unsafe { crate::vfs::chown_path(path, opt_id(r.rdx), opt_id(r.r10)) }
     };
     match ret {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Timestamps: utime(2) and utimensat(2)/futimens(2)
+// ---------------------------------------------------------------------------
+
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+fn timespec_arg(sec: i64, nsec: i64) -> Result<crate::mount::TimeSpec, i64> {
+    if nsec == UTIME_NOW {
+        // Linux ignores tv_sec when tv_nsec selects UTIME_NOW.
+        return Ok(crate::mount::TimeSpec::Now);
+    }
+    if nsec == UTIME_OMIT {
+        return Ok(crate::mount::TimeSpec::Omit);
+    }
+    if !(0..=999_999_999).contains(&nsec) {
+        return Err(EINVAL as i64);
+    }
+    // FerrumFS metadata stores whole non-negative seconds; clamp a
+    // pre-epoch timestamp to the epoch instead of wrapping.
+    Ok(crate::mount::TimeSpec::Set(sec.max(0) as u64))
+}
+
+fn utimens_times(pml4: u64, ptr: u64) -> Result<(crate::mount::TimeSpec, crate::mount::TimeSpec), i64> {
+    if ptr == 0 {
+        return Ok((crate::mount::TimeSpec::Now, crate::mount::TimeSpec::Now));
+    }
+    let mut raw = [0u8; 32];
+    if unsafe { copy_from_user(pml4, ptr, &mut raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    let at_sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let at_nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mt_sec = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let mt_nsec = i64::from_le_bytes(raw[24..32].try_into().unwrap());
+    Ok((timespec_arg(at_sec, at_nsec)?, timespec_arg(mt_sec, mt_nsec)?))
+}
+
+/// Operate on the file behind `fd` for `futimens` and `AT_EMPTY_PATH`.
+fn utimens_fd(fd: i32, atime: crate::mount::TimeSpec, mtime: crate::mount::TimeSpec) -> i64 {
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    unsafe {
+        let kind = (*open).kind;
+        let node = (*open).node;
+        fdtable::open_put(open);
+        if kind != crate::pipe::FD_FILE {
+            // POSIX/Linux: timestamp update of a pipe, socket or eventfd is
+            // EINVAL, not EBADF.
+            return EINVAL as i64;
+        }
+        match crate::vfs::utimens_node(node, atime, mtime, false) {
+            Ok(()) => 0,
+            Err(e) => crate::mount::errno(e),
+        }
+    }
+}
+
+fn sys_utimensat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let dirfd = r.rdi as i32;
+    let path_ptr = r.rsi;
+    let flags = r.r10;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL as i64;
+    }
+    // futimens(3) is `utimensat(fd, NULL, times, 0)`; accept a NULL path as an
+    // fd operation, and an empty path only when AT_EMPTY_PATH says so.
+    let mut target = None;
+    if path_ptr != 0 {
+        let mut first = [0u8; 1];
+        if unsafe { copy_from_user(pml4, path_ptr, &mut first) }.is_err() {
+            return EFAULT as i64;
+        }
+        if first[0] != 0 {
+            let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+            let n = match unsafe { read_at_path(pml4, dirfd, path_ptr, &mut raw) } {
+                Ok(n) => n,
+                Err(e) => return e,
+            };
+            let Ok(p) = str_of(&raw, n) else {
+                return EINVAL as i64;
+            };
+            let idx = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+                unsafe { crate::vfs::lookup_nofollow_result(p) }
+            } else {
+                unsafe { crate::vfs::lookup_result(p) }
+            };
+            match idx {
+                Ok(i) => target = Some(i),
+                Err(e) => return crate::mount::errno(e),
+            }
+        } else if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+    }
+    let (atime, mtime) = match utimens_times(pml4, r.rdx) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
+    match target {
+        Some(idx) => match unsafe { crate::vfs::utimens_node(idx, atime, mtime, false) } {
+            Ok(()) => 0,
+            Err(e) => crate::mount::errno(e),
+        },
+        None => utimens_fd(dirfd, atime, mtime),
+    }
+}
+
+fn sys_utime(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, AT_FDCWD, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Ok(path) = str_of(&raw, n) else {
+        return EINVAL as i64;
+    };
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    let mut buf = [0u8; 16];
+    if unsafe { copy_from_user(pml4, r.rsi, &mut buf) }.is_err() {
+        return EFAULT as i64;
+    }
+    let at = i64::from_le_bytes(buf[0..8].try_into().unwrap()).max(0) as u64;
+    let mt = i64::from_le_bytes(buf[8..16].try_into().unwrap()).max(0) as u64;
+    // Legacy utime(2) allows explicit values with write permission, not only
+    // ownership.
+    match unsafe {
+        crate::vfs::utimens_path(
+            path,
+            crate::mount::TimeSpec::Set(at),
+            crate::mount::TimeSpec::Set(mt),
+            false,
+            true,
+        )
+    } {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
@@ -4676,15 +4829,7 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
         return ENOENT as i64;
     };
     let mut st = [0u8; 144];
-    fill_stat(
-        &mut st,
-        info.mode as u32,
-        info.size,
-        info.id,
-        info.uid,
-        info.gid,
-        info.nlink,
-    );
+    fill_stat_info(&mut st, &info);
     if unsafe { write_user(pml4, r.rdx, &st) }.is_err() {
         return EFAULT as i64;
     }
@@ -7916,9 +8061,13 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
         (info.size + 511) / 512
     };
     stx[48..56].copy_from_slice(&blocks.to_le_bytes());
-    for off in [64usize, 96, 112] {
-        stx[off..off + 8].copy_from_slice(&(info.mtime as i64).to_le_bytes());
-    }
+    // stx_atime at 64, stx_ctime at 96, stx_mtime at 112.  Birth time
+    // (offset 80) stays zero and is not advertised: no FerrumOS filesystem
+    // stores it in a form POSIX can report, and STATX_BASIC_STATS omits
+    // STATX_BTIME.
+    stx[64..72].copy_from_slice(&(info.atime as i64).to_le_bytes());
+    stx[96..104].copy_from_slice(&(info.ctime as i64).to_le_bytes());
+    stx[112..120].copy_from_slice(&(info.mtime as i64).to_le_bytes());
     if unsafe { write_user(pml4, r.r8, &stx) }.is_err() {
         return EFAULT as i64;
     }
@@ -10808,6 +10957,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         93 => sys_fchown(regs),
         94 => sys_chown(regs),
         95 => sys_umask(regs),
+        132 => sys_utime(regs),
+        280 => sys_utimensat(regs),
         102 => sys_getuid(regs),
         104 => sys_getgid(regs),
         105 => sys_setuid(regs),

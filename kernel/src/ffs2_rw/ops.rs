@@ -225,6 +225,32 @@ impl Writer {
         Ok(())
     }
 
+    /// Update the POSIX timestamps of an existing inode.  `None` leaves that
+    /// field unchanged; ctime always advances.  The caller commits the
+    /// transaction, so a snapshot taken before this call retains the old
+    /// metadata and a crash before publication leaves the old generation.
+    pub fn set_times(
+        &mut self,
+        ino: u64,
+        atime_ns: Option<i64>,
+        mtime_ns: Option<i64>,
+    ) -> WResult<()> {
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::NotFound)?;
+        if !inode.is_dir() && !inode.is_file() && !inode.is_symlink() {
+            return Err(WError::Unsupported);
+        }
+        if let Some(a) = atime_ns {
+            inode.atime_ns = a.max(0);
+        }
+        if let Some(m) = mtime_ns {
+            inode.mtime_ns = m.max(0);
+        }
+        inode.ctime_ns = now.max(0);
+        self.touch_inode(ino);
+        Ok(())
+    }
+
     /// Create a symlink inode.  Short targets live in the format's inline
     /// area; longer ones are written to extents by the caller in the same COW
     /// transaction (`Fs2::symlink_entry`).
