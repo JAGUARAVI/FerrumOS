@@ -400,6 +400,14 @@ def main(argv=None) -> int:
             transcript.append("\n### command: net (after dhcp)\n" + out)
             if "dhcp leased" not in out:
                 failures.append("net: DHCP lease flag missing after dhcp")
+            if "remaining of" not in out:
+                warnings.append("net: DHCP lease time/remaining not reported")
+            out = serial.run("dhcp renew", args.cmd_timeout)
+            transcript.append("\n### command: dhcp renew\n" + out)
+            if "DHCP-OK" not in out:
+                failures.append("dhcp renew: no DHCP-OK")
+            elif not re.search(r"ip\s+10\.0\.2\.15\b", out):
+                failures.append("dhcp renew: address changed unexpectedly")
 
         # ---- static reconfiguration -----------------------------------------
         out = serial.run(

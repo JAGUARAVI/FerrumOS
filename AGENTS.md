@@ -258,8 +258,10 @@ The user's explicit steering for this repository:
 - e1000 is polled, IPv4 only. Boot defaults to QEMU user-net
   (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`); the `dhcp` shell
   command performs a real DISCOVER/OFFER/REQUEST/ACK and replaces the address,
-  mask, gateway and DNS at runtime; `net set <ip> <mask> <gw> [dns]` configures
-  them statically and `net arp [flush]` inspects/clears the cache. Ephemeral
+  mask, gateway and DNS at runtime; it parses lease/server options, `net`
+  reports the remaining lease, and `dhcp renew` sends a renewal REQUEST
+  without a new DISCOVER. `net set <ip> <mask> <gw> [dns]` configures them
+  statically and `net arp [flush]` inspects/clears the cache. Ephemeral
   ports advance monotonically through 49152..65535 so a closed connection is
   not immediately reused while the peer still has it in TIME_WAIT. `ntp
   <server[:port]>` performs an SNTP request and updates the cached RTC/PIT

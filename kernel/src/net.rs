@@ -154,6 +154,9 @@ struct NetState {
     dhcp_rx_len: u16,
     dhcp_rx: [u8; DHCP_BUF],
     dhcp_lease: bool,
+    lease_secs: u32,
+    lease_start_ms: u32,
+    dhcp_server: u32,
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
@@ -186,6 +189,9 @@ impl NetState {
             dhcp_rx_len: 0,
             dhcp_rx: [0; DHCP_BUF],
             dhcp_lease: false,
+            lease_secs: 0,
+            lease_start_ms: 0,
+            dhcp_server: 0,
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
@@ -653,6 +659,7 @@ struct DhcpReply {
     mask: u32,
     gw: u32,
     dns: u32,
+    lease: u32,
 }
 
 impl DhcpReply {
@@ -664,6 +671,7 @@ impl DhcpReply {
             mask: 0,
             gw: 0,
             dns: 0,
+            lease: 0,
         }
     }
 }
@@ -739,6 +747,7 @@ fn dhcp_parse(pkt: &[u8], xid: u32, mac: &[u8; 6]) -> Option<DhcpReply> {
         mask: 0,
         gw: 0,
         dns: 0,
+        lease: 0,
     };
     let mut i = 240;
     while i < pkt.len() {
@@ -762,6 +771,7 @@ fn dhcp_parse(pkt: &[u8], xid: u32, mac: &[u8; 6]) -> Option<DhcpReply> {
             1 if len >= 4 => r.mask = rd32(v, 0),
             3 if len >= 4 => r.gw = rd32(v, 0),
             6 if len >= 4 => r.dns = rd32(v, 0),
+            51 if len >= 4 => r.lease = rd32(v, 0),
             _ => {}
         }
         i += len;
@@ -867,6 +877,9 @@ pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
         n.gw = gw;
         n.dns = dns;
         n.dhcp_lease = true;
+        n.lease_secs = ack.lease;
+        n.lease_start_ms = now_ms();
+        n.dhcp_server = if ack.server != 0 { ack.server } else { offer.server };
         n.dhcp_rx_len = 0;
         for a in n.arp.iter_mut() {
             a.valid = false;
@@ -878,6 +891,64 @@ pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
 /// True after a successful DHCP lease in this boot.
 pub fn dhcp_leased() -> bool {
     with_net(|n| n.dhcp_lease)
+}
+
+/// Remaining lease seconds, selected server and original lease duration.
+pub fn dhcp_lease_info() -> Option<(u32, u32, u32)> {
+    with_net(|n| {
+        if !n.dhcp_lease {
+            return None;
+        }
+        let elapsed = now_ms().wrapping_sub(n.lease_start_ms) / 1000;
+        Some((
+            n.lease_secs.saturating_sub(elapsed),
+            n.dhcp_server,
+            n.lease_secs,
+        ))
+    })
+}
+
+/// Renew an existing lease with a DHCPREQUEST (no DISCOVER).  Falls back to a
+/// full acquisition when there is no usable lease/server.
+pub fn dhcp_renew(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    if !present() {
+        return Err("networking disabled (no e1000 NIC)");
+    }
+    if !link_up() {
+        return Err("network link is down");
+    }
+    let (ip, server, mac) = with_net(|n| (n.ip, n.dhcp_server, n.mac));
+    if !with_net(|n| n.dhcp_lease) || ip == 0 || server == 0 {
+        return dhcp(timeout_ms);
+    }
+    let xid = entropy32();
+    if !dhcp_send(xid, DHCP_REQUEST, ip, server) {
+        return Err("could not transmit DHCP renew REQUEST");
+    }
+    let mut ack = DhcpReply::empty();
+    dhcp_wait(xid, mac, DHCP_ACK, timeout_ms.max(1000), &mut ack)?;
+    if ack.yiaddr == 0 {
+        return Err("DHCP renew ACK carried no address");
+    }
+    let (old_mask, old_gw, old_dns) = with_net(|n| (n.mask, n.gw, n.dns));
+    let mask = if ack.mask != 0 { ack.mask } else { old_mask };
+    let gw = if ack.gw != 0 { ack.gw } else { old_gw };
+    let dns = if ack.dns != 0 { ack.dns } else { old_dns };
+    with_net(|n| {
+        n.ip = ack.yiaddr;
+        n.mask = mask;
+        n.gw = gw;
+        n.dns = dns;
+        n.dhcp_lease = true;
+        n.lease_secs = ack.lease;
+        n.lease_start_ms = now_ms();
+        n.dhcp_server = if ack.server != 0 { ack.server } else { server };
+        n.dhcp_rx_len = 0;
+        for a in n.arp.iter_mut() {
+            a.valid = false;
+        }
+    });
+    Ok((ack.yiaddr, mask, gw, dns))
 }
 
 /// Apply a static IPv4 configuration and discard any DHCP lease/ARP state.

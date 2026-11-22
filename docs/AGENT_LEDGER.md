@@ -65,6 +65,7 @@ reports but are part of the verified baseline.
 | L8 | statx/getcpu/membarrier/affinity | Linux `statx`, `getcpu`, `membarrier(QUERY)`, `sched_setaffinity`; glibc `statx_probe` PASS (`size=785456 mode=100644 mask=7ff`) |
 | L9 | Desktop filesystem UX | `touch`/`mv`/`mkdir`/`rm` in the GUI terminal; Files `/etc` preview; Files `r` rename via `SYS_RENAME`; `user/gui/test_gui.py` **PASS** (GUI rename serial evidence) |
 | L10 | Native clipboard | `SYS_CLIPBOARD_SET`/`GET` (43/44), bounded 4 KiB, terminal `copy`/`paste`, apitest round-trip/oversize check |
+| L11 | DHCP lease/renew | Lease/server options parsed, `net` remaining lease, `dhcp renew` REQUEST/ACK; `tests/net/net_test.py` PASS |
 
 ## Cross-cutting findings from reports
 

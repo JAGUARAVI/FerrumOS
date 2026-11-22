@@ -450,7 +450,7 @@ fn execute(text: &str) {
         "bench" => crate::bench::run_all(),
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
-        "dhcp" => dhcp_cmd(),
+        "dhcp" => dhcp_cmd(n, &args),
         "ntp" => {
             if n > 1 {
                 match crate::net::ntp_sync(args[1], 5000) {
@@ -1246,7 +1246,7 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
         return;
     }
     if n >= 2 && args[1] == "dhcp" {
-        dhcp_cmd();
+        dhcp_cmd(n, &args);
         return;
     }
     if n >= 2 && args[1] != "show" {
@@ -1281,7 +1281,16 @@ fn net_info() {
     print_ip("gw", info.gw);
     print_ip("dns", info.dns);
     if crate::net::dhcp_leased() {
-        crate::kprintln!("  dhcp leased");
+        if let Some((remaining, server, lease)) = crate::net::dhcp_lease_info() {
+            print_ip("server", server);
+            if lease != 0 {
+                crate::kprintln!("  dhcp leased, {}s remaining of {}s", remaining, lease);
+            } else {
+                crate::kprintln!("  dhcp leased");
+            }
+        } else {
+            crate::kprintln!("  dhcp leased");
+        }
     }
     crate::kprintln!(
         "  rx   {} packets, {} bytes",
@@ -1295,13 +1304,23 @@ fn net_info() {
     );
 }
 
-fn dhcp_cmd() {
+fn dhcp_cmd(n: usize, args: &[&str; 16]) {
     if !crate::net::present() {
         crate::kprintln!("dhcp: networking disabled (no e1000 NIC)");
         return;
     }
-    crate::kprintln!("dhcp: sending DISCOVER");
-    match crate::net::dhcp(8000) {
+    let renew = n > 1 && args[1] == "renew";
+    if renew {
+        crate::kprintln!("dhcp: renewing lease");
+    } else {
+        crate::kprintln!("dhcp: sending DISCOVER");
+    }
+    let result = if renew {
+        crate::net::dhcp_renew(5000)
+    } else {
+        crate::net::dhcp(8000)
+    };
+    match result {
         Ok((ip, mask, gw, dns)) => {
             print_ip("ip", ip);
             print_ip("mask", mask);
