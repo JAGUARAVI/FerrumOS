@@ -71,7 +71,7 @@ The user's explicit steering for this repository:
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
   `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
-  `make test-audio`, `make test-pkg`, `make test-largefile`,
+  `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`,
   `make test-browser-native-abi`, `make test-net-e1000e`,

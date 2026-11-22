@@ -188,6 +188,7 @@ sync
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
 | Graphical desktop (window manager, terminal, files, monitor, about) | working — legacy ring-3 `gui` command, `make test-gui` |
 | Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
+| Desktop IPC | native D-Bus M1 broker/client (`dbusd`/`dbus`), EXTERNAL auth, names, routed calls/errors, signals, matches and UNIX_FD; `make test-dbus` (80 checks BIOS+UEFI); not libdbus/GLib/logind |
 | Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |
 | Graphical browser (HTML/CSS, file://, http://, https://, links, scroll, ES5-subset JS) | working — `run /bin/browser`; rustls/WebPKI HTTPS (`make test-browser-tls`) |
 | SMP | M1 working — xAPIC AP bring-up (up to 4 APs), per-CPU GDT/TSS/LAPIC/idle, global run queue, IPI/TLB shootdown, `-smp 1/4` BIOS+UEFI tested; ring-3 BSP-pinned |
@@ -378,6 +379,7 @@ make test-browser-native-abi  # static native ABI, no Blitz/GTK/Linux deps
 make test-largefile       # 300 MiB FFS2 file + host fsck/persistence
 make test-audio           # Intel HDA WAV capture
 make test-pkg             # .fpkg install/list/remove
+make test-dbus            # native D-Bus broker/client/selftest
 make test-ipv6            # ::1 ICMPv6/UDP/TCP + AF_INET6
 ```
 
