@@ -95,6 +95,10 @@ expect:PATH=/bin:/disk/bin
 run /bin/sleep 1
 expect:exited \(0\)
 
+# Native mount/space report uses the SYS_MOUNTS table.
+run /bin/df
+expect:(?i)(ffs2|ferrumfs|/disk|Filesystem)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
