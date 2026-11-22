@@ -7,7 +7,7 @@ binaries are ELF files loaded by FerrumOS.
 
 ## Proven: native static, dynamic ET_EXEC and PIE Linux binaries
 
-`make test-linux` boots the BIOS image and runs six real Linux ELF64 files:
+`make test-linux` boots the BIOS image and runs seven real Linux ELF64 files:
 
 1. `compat/artifacts/linux-hello`, a freestanding ET_EXEC linked at
    `0x400000` that uses only `write` and `exit`.
@@ -24,7 +24,11 @@ binaries are ELF files loaded by FerrumOS.
 4. `tests/linux/high_mmap.c`, a static glibc probe that maps 64 MiB of
    anonymous memory and 2 MiB of `/disk/lib/libc.so.6` above 4 GiB, touches
    every anonymous page, checks the ELF magic, and exits 0.
-5. `tests/linux/pthreads.c` (separate `make test-threads`), a static glibc
+5. `tests/linux/mm_probe.c`, a static glibc probe for `munmap`, `mremap`
+   (grow in place, shrink, and `MREMAP_FIXED` move), `mincore`,
+   `mlock`/`mlock2`/`munlock`, `madvise(MADV_DONTNEED)` on anonymous and
+   file-backed private pages, and `msync`.
+6. `tests/linux/pthreads.c` (separate `make test-threads`), a static glibc
    pthread program: four threads each perform 10,000 atomic increments, use
    a mutex/condvar and `pthread_cond_timedwait`, verify distinct TIDs and
    per-thread TLS, join, and exit 0.
@@ -99,8 +103,19 @@ linux: pid 2 exited (0)
   `0x7f00_0000_0000` that grows downward. Non-`MAP_FIXED` mappings use the
   high arena; `MAP_FIXED` is accepted in either arena because glibc's ld.so
   reserves a high range and then remaps pieces of it. Per-map limit is
-  256 MiB. Pages are allocated eagerly (no demand paging yet); file-backed
-  reads stop at EOF.
+  256 MiB. Anonymous pages are allocated eagerly (no demand paging yet);
+  file-backed reads stop at EOF.
+* `munmap` unmaps and frees non-shared pages and splits/removes VMAs.
+  `mremap` grows in place when the following range is free, otherwise moves
+  present pages to a fresh arena range or an explicit `MREMAP_FIXED`
+  destination; it rejects shared mappings, `MREMAP_DONTUNMAP` and overlapping
+  fixed moves. `mincore` reports per-page residency. `mlock`/`mlock2`/
+  `munlock`/`mlockall`/`munlockall` are advisory: pages are always resident
+  and no pinning or rlimit accounting is performed. `madvise(MADV_DONTNEED)`
+  zeroes anonymous pages in place (there is no anonymous VMA to re-fault)
+  and drops file-backed private pages so the next fault re-reads the file;
+  `MADV_REMOVE` returns `EINVAL`. `msync` writes back shared file-cache pages
+  and is a no-op for private memory.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
   and their page tables when a Linux task is reaped. It only frees
   Present+User entries, so the supervisor identity map and the shared kernel
@@ -239,10 +254,12 @@ change that. The measured dependency and syscall evidence in
   writable profile, certificates, locale/timezone data, and a sandbox
   (seccomp/namespaces). FerrumOS has none of these.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
-  images plus a 256 MiB high mmap arena, but there is no demand paging:
-  every mapped page is backed eagerly by physical memory, `munmap` does not
-  release pages, and `MAP_SHARED` is limited to memfds and a 64-page
-  read-modify-write file cache. Threads, real futex, descriptor passing,
+  images plus a 256 MiB high mmap arena, but there is no demand paging for
+  anonymous memory: every anonymous page is backed eagerly by physical
+  memory, and `MAP_SHARED` is limited to memfds and a 64-page
+  read-modify-write file cache. `munmap`, `mremap` and file-backed
+  `madvise(MADV_DONTNEED)` do release pages; shared-file cache pages and
+  memfd mapping refcounts are released at address-space teardown. Threads, real futex, descriptor passing,
   fork/vfork, execve (including PIE through ld.so), wait4, basic signals,
   pipes/dup/sendfile, poll, epoll, eventfd and timerfd now work. There is
   still no COW, no tty job control or termios signal delivery, no edge-
