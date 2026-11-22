@@ -527,26 +527,43 @@ fn has_protective_mbr(sector: &[u8; SECTOR_SIZE]) -> bool {
 /// Returns the number written.  CRC errors, non-512-byte entry layouts,
 /// truncated tables and out-of-range LBAs yield zero partitions; the caller
 /// must then avoid exposing the protective MBR as a whole-disk filesystem.
-pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
+struct GptHeader {
+    entries_lba: u64,
+    entry_count: usize,
+    entry_size: usize,
+    entries_crc: u32,
+}
+
+/// Validate one GPT header (primary at LBA 1 or the backup at the last LBA).
+/// The header CRC covers the first `header_size` bytes with the CRC field
+/// zeroed, and `my_lba` must match the LBA it was read from.
+fn parse_gpt_header(dev: &Device, lba: u64) -> Option<GptHeader> {
     let mut hdr = [0u8; SECTOR_SIZE];
-    if dev.read_sector(1, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
-        return 0;
+    if dev.read_sector(lba, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+        return None;
     }
     let header_size = le32(&hdr, 12) as usize;
     if header_size < 92 || header_size > SECTOR_SIZE {
-        return 0;
+        return None;
     }
     let stored_hdr_crc = le32(&hdr, 16);
     let mut crc_hdr = [0u8; SECTOR_SIZE];
     crc_hdr[..header_size].copy_from_slice(&hdr[..header_size]);
     crc_hdr[16..20].fill(0);
     if crc32(&crc_hdr[..header_size]) != stored_hdr_crc {
-        return 0;
+        return None;
+    }
+    if le64(&hdr, 24) != lba {
+        return None;
+    }
+    let alternate = le64(&hdr, 32);
+    if alternate == 0 || alternate >= dev.sectors {
+        return None;
     }
     let entries_lba = le64(&hdr, 72);
     let entry_count = le32(&hdr, 80) as usize;
     let entry_size = le32(&hdr, 84) as usize;
-    let stored_entries_crc = le32(&hdr, 88);
+    let entries_crc = le32(&hdr, 88);
     // Accept the standard 128-byte entries and the other sector divisors;
     // reject layouts that would make one entry span sectors.
     if entry_count == 0
@@ -556,16 +573,27 @@ pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
         || entry_size % 8 != 0
         || SECTOR_SIZE % entry_size != 0
     {
-        return 0;
+        return None;
     }
-    let bytes = entry_count * entry_size;
+    Some(GptHeader {
+        entries_lba,
+        entry_count,
+        entry_size,
+        entries_crc,
+    })
+}
+
+/// CRC and parse one entry array.  `None` means the table is unreadable or
+/// corrupt; `Some(0)` is a valid table with no used entries.
+fn parse_gpt_entries(dev: &Device, h: &GptHeader, out: &mut [Partition]) -> Option<usize> {
+    let bytes = h.entry_count * h.entry_size;
     let sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
-    if entries_lba == 0
-        || entries_lba
+    if h.entries_lba == 0
+        || h.entries_lba
             .checked_add(sectors as u64)
             .map_or(true, |end| end > dev.sectors)
     {
-        return 0;
+        return None;
     }
 
     // CRC the whole entry array without allocating it.
@@ -573,28 +601,28 @@ pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
     let mut left = bytes;
     let mut sec = [0u8; SECTOR_SIZE];
     for i in 0..sectors {
-        if dev.read_sector(entries_lba + i as u64, &mut sec).is_err() {
-            return 0;
+        if dev.read_sector(h.entries_lba + i as u64, &mut sec).is_err() {
+            return None;
         }
         let take = left.min(SECTOR_SIZE);
         crc = crc32_update(crc, &sec[..take]);
         left -= take;
     }
-    if !crc != stored_entries_crc {
-        return 0;
+    if !crc != h.entries_crc {
+        return None;
     }
 
     let mut n = 0usize;
-    for i in 0..entry_count {
+    for i in 0..h.entry_count {
         if n >= out.len() {
             break;
         }
-        let off = (i * entry_size) % SECTOR_SIZE;
-        let lba = entries_lba + ((i * entry_size) / SECTOR_SIZE) as u64;
+        let off = (i * h.entry_size) % SECTOR_SIZE;
+        let lba = h.entries_lba + ((i * h.entry_size) / SECTOR_SIZE) as u64;
         if dev.read_sector(lba, &mut sec).is_err() {
             continue;
         }
-        let e = &sec[off..off + entry_size];
+        let e = &sec[off..off + h.entry_size];
         let mut ty = [0u8; 16];
         ty.copy_from_slice(&e[0..16]);
         if ty == [0u8; 16] {
@@ -621,7 +649,27 @@ pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
         };
         n += 1;
     }
-    n
+    Some(n)
+}
+
+/// Read and validate a GPT, falling back to the backup header/table at the
+/// last LBA when the primary is torn or corrupt.  Returns the number of
+/// usable partitions written to `out`.
+pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
+    if let Some(h) = parse_gpt_header(dev, 1) {
+        if let Some(n) = parse_gpt_entries(dev, &h, out) {
+            return n;
+        }
+    }
+    let backup_lba = dev.sectors.saturating_sub(1);
+    if backup_lba > 1 {
+        if let Some(h) = parse_gpt_header(dev, backup_lba) {
+            if let Some(n) = parse_gpt_entries(dev, &h, out) {
+                return n;
+            }
+        }
+    }
+    0
 }
 
 pub fn device_count() -> usize {

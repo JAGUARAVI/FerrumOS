@@ -240,15 +240,20 @@ def main() -> int:
         fat = os.path.join(workdir, "fat.img")
         gpt = os.path.join(workdir, "gpt.img")
         bad = os.path.join(workdir, "gpt-bad.img")
+        bad_both = os.path.join(workdir, "gpt-bad-both.img")
         make_fat_image(fat, workdir)
         build_gpt(fat, gpt)
         notes.append(f"built {DISK_MB} MiB GPT disk, FAT32 at LBA {PART_FIRST_LBA}")
 
-        # Corrupt the primary header CRC only; the backup stays valid so the
-        # kernel must reject this table rather than fall back to whole-disk.
+        # Torn primary header: the backup GPT must still expose the partition.
         data = bytearray(open(gpt, "rb").read())
         data[SECTOR + 16] ^= 0xFF
         open(bad, "wb").write(data)
+        # Both headers corrupt: no partition may be exposed.
+        disk_sectors = DISK_MB * 1024 * 1024 // SECTOR
+        data2 = bytearray(data)
+        data2[(disk_sectors - 1) * SECTOR + 16] ^= 0xFF
+        open(bad_both, "wb").write(data2)
 
         q = Qemu(BOOT_IMAGE, gpt)
         try:
@@ -289,19 +294,35 @@ def main() -> int:
         if mt.returncode != 0 or mt.stdout.strip() != "gpt-write-ok":
             failures.append(f"mtype GPTNEW.TXT mismatch: {mt.stdout!r}")
 
+        # ---- backup GPT recovery: primary header CRC is torn ---------------
         q = Qemu(BOOT_IMAGE, bad)
+        try:
+            q.start()
+            boot = strip(q.read_until(PROMPT, 180))
+            cmd_checked(q, "mkdir /mnt", ["mkdir:"], failures, notes)
+            cmd_checked(q, "mkdir /mnt/gpt", ["mkdir:"], failures, notes)
+            cmd_checked(q, "mount ata1s:1 /mnt/gpt", ["fat32"], failures, notes)
+            cmd_checked(q, "cat /mnt/gpt/HELLO.TXT", ["gpt fat read ok"], failures, notes)
+            out = cmd_checked(q, "mounts", ["ata1s:1", "/mnt/gpt"], failures, notes)
+            notes.append("torn primary GPT recovered from backup header")
+            q.shutdown()
+        finally:
+            q.stop()
+
+        # ---- both GPT headers corrupt: no volume, no panic ------------------
+        q = Qemu(BOOT_IMAGE, bad_both)
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
             out = strip(q.send("mount ata1s:1 /mnt/gpt", 60))
             if "fat32" in out:
-                failures.append("corrupt GPT header CRC was accepted")
+                failures.append("both-corrupt GPT was accepted")
             if "KERNEL PANIC" in boot or "KERNEL PANIC" in out:
-                failures.append("corrupt GPT caused a panic")
+                failures.append("both-corrupt GPT caused a panic")
             out2 = strip(q.send("mounts", 60))
             if "ata1s:1" in out2:
-                failures.append("corrupt GPT still exposed ata1s:1")
-            notes.append("corrupt GPT header CRC rejected without panic")
+                failures.append("both-corrupt GPT still exposed ata1s:1")
+            notes.append("both-corrupt GPT rejected without panic")
             q.shutdown()
         finally:
             q.stop()
@@ -327,7 +348,8 @@ def main() -> int:
         return 1
     print("  PASS protective MBR + GPT header/entry CRC validation")
     print("  PASS ata1s:1 FAT32 mount, 8.3/LFN reads, write, fsck.vfat clean")
-    print("  PASS corrupt GPT rejected without panic")
+    print("  PASS torn primary GPT recovered from backup")
+    print("  PASS both-corrupt GPT rejected without panic")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0
