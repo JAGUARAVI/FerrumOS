@@ -1,8 +1,10 @@
 # Loadable shell plugins on FerrumOS
 
 Status: **real GNU bash 5.2.21 and real ELF loadable builtins work under the
-FerrumOS Linux ABI on BIOS and UEFI** (merged `62b8c039`).  A native Ferrum shell plugin ABI does
-not exist, and zsh's module ABI is not claimed.
+FerrumOS Linux ABI on BIOS and UEFI** (merged `62b8c039`).  Real zsh 5.9 and a
+real zsh module through `zmodload` are covered separately by
+`make test-zsh-module` and `docs/ZSH.md`.  A native Ferrum shell plugin ABI
+does not exist.
 
 This document records measured behaviour, not an intended design.  The
 executable sources are `tests/plugins/` and `make test-bash-plugins`; the
@@ -20,11 +22,11 @@ logs are `build/bash-plugins-bios.log` and `build/bash-plugins-uefi.log`.
 | Non-ELF file | **Tested PASS (rejected)** | `enable -f /disk/plugins/bad.so bad` exits 1. |
 | Missing plugin file | **Tested PASS (rejected)** | `enable -f /disk/plugins/absent.so absent` exits 1. |
 | Second plugin / multiple objects | **Tested PASS** | `hello.so`, `hello_api.so` and `second.so` are separately `dlopen`ed in one bash process; `enable -a` lists all three. |
-| Real zsh module | **Blocked / not tested** | No host `zsh` and no trivial zsh module were available in this environment.  zsh loads modules with `dlopen` internally, but they register through zsh's internal module ABI (`zsh/module.h`, `setup_`, `finish_`, `features_`, `enables_`, `boot_`, `cleanup_`, `zmodload`), so a bash `struct builtin` test is not evidence for zsh. |
+| Real zsh module | **Tested PASS (BIOS + UEFI)** | Separate milestone: real zsh 5.9 plus a gcc-built `tests/zsh/zsh_hello.c` loaded with `zmodload` under the Linux ABI.  zsh's module ABI (`setup_`, `features_`, `enables_`, `boot_`, `cleanup_`, `finish_`) is not the bash `struct builtin` ABI and is not claimed by this document.  See `docs/ZSH.md`. |
 | Native Ferrum shell plugin ABI | **Not implemented / not claimed** | The native kernel shell (`kernel/src/shell.rs`) has commands and a quote-aware tokenizer, but no plugin registration, native `.so` loader, or stable plugin ABI. |
 
-"Not tested" is not "works".  The only claim is the measured bash/dlopen path
-above.
+"Not tested" is not "works".  The claims in this document are only the
+measured bash/dlopen path above; zsh has a separate matrix in `docs/ZSH.md`.
 
 ## What the test actually runs
 
@@ -125,10 +127,11 @@ Two honest limits remain around unloading:
 
 ## Remaining blockers and smallest next steps
 
-1. **zsh modules.**  Install a host zsh plus its headers/module examples, then
-   write a trivial `zmodload` module using `zsh/module.h` and the
-   `setup_`/`finish_`/`features_` registration ABI.  This is a separate
-   `tests/plugins/zsh_*` fixture; it must not reuse the bash struct builtin.
+1. **zsh modules.**  Done in a separate fixture: `tests/zsh/` and
+   `make test-zsh-module` prove a real gcc-built module through `zmodload`.
+   It deliberately does not reuse the bash `struct builtin` ABI; see
+   `docs/ZSH.md` for the matrix and non-claims (no interactive zsh, ZLE,
+   completion or arbitrary stock modules).
 2. **Native Ferrum shell plugin ABI.**  None exists.  Implementing one means
    defining a versioned native `struct`, a loader that maps a native ELF (the
    native ABI currently has no shared objects) and registration/lifetime
