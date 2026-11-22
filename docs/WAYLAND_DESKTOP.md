@@ -5,6 +5,12 @@ run on FerrumOS today.** The working desktop is the in-tree, ring-3
 `/bin/desktop` (software-rendered, no allocator). It is not a Wayland or X11
 compositor and cannot host Linux desktop binaries.
 
+Updated 2026-11-22: the Unix-socket/memfd/PTY/epoll blockers and the
+evdev/devtmpfs layer are implemented (evdev is in the `evdev` branch, pending
+merge); DRM/KMS M1 is in progress.  None of that makes Wayland or Hyprland run
+yet: there is still no GBM/EGL, libinput session, D-Bus/logind, wl_shm
+compositor or DRM userspace library on the image.
+
 This document records the measured dependency surface and the order in which
 the blockers have to be removed. It is a plan, not a claim.
 
@@ -16,11 +22,11 @@ the blockers have to be removed. It is a plan, not a claim.
 | Input | PS/2 keyboard/mouse and virtio-tablet absolute pointer, private `InputEvent` queue |
 | Userspace | freestanding Rust, `int 0x80`, static ET_EXEC |
 | Linux ABI | static/dynamic/PIE glibc, in-tree ld.so, low 4–16 MiB window |
-| Filesystem | FerrumFS at `/disk`, initrd, heap `/tmp` |
-| Networking | polled e1000, IPv4, ARP/ICMP/UDP/DNS/TCP client |
-| Graphics API | none (no DRM, no GBM, no EGL/GLES, no Vulkan) |
-| Device model | PCI + ATA + e1000; no udev, no netlink, no `/dev/input`, no `/dev/dri` |
-| IPC | pipes; no Unix-domain sockets, no `SCM_RIGHTS`, no D-Bus |
+| Filesystem | FerrumFS1, FAT32 and FFS2 (RO/RW/snapshots) via the mount table; initrd, heap `/tmp` |
+| Networking | polled e1000, IPv4, ARP/ICMP/UDP/DNS/TCP client; AF_UNIX + `SCM_RIGHTS` |
+| Graphics API | none (no DRM, no GBM, no EGL/GLES, no Vulkan); VBE framebuffer only |
+| Device model | `/dev` devtmpfs + `/dev/input/event*` evdev and `/dev/null`/`zero`/`full`/`random`/`urandom`/`ptmx` in the evdev branch; no udev/netlink; no `/dev/dri` yet |
+| IPC | pipes, Unix sockets, `SCM_RIGHTS`, memfd, PTY, epoll/eventfd/timerfd; no D-Bus |
 
 ## 2. Measured dependency inventory
 
@@ -120,17 +126,17 @@ be called done.
 
 | Gate | Deliverable | Acceptance evidence |
 |---|---|---|
-| G0 | `clone`/futex/TLS | static pthread test prints `THREADS-OK 40000` and exits 0 |
-| G1 | high/file-backed mmap | 64 MiB anonymous + 2 MiB file map above 4 GiB, checksum OK |
-| G2 | Unix sockets + memfd | two Linux processes exchange a 1 MiB `memfd` over `AF_UNIX` with `SCM_RIGHTS` |
-| G3 | epoll/eventfd/timerfd | one process multiplexes a pipe, timer and socket; no busy loop |
-| G4 | evdev + udev | libinput enumerates a virtio/PS2 device and reports absolute/relative axes |
-| G5 | DRM dumb buffer | ioctl test creates a 1024x768 dumb buffer, maps it, and page-flips a pattern |
-| G6 | minimal Wayland compositor | `weston-simple-shm` (or a wl_shm test client) connects over `$XDG_RUNTIME_DIR/wayland-0` and draws |
-| G7 | Weston/Sway | compositor starts headless, then with the DRM backend, at 1024x768 |
-| G8 | GTK3 | `gtk3-demo` or a GTK hello window maps and paints |
-| G9 | Hyprland | Hyprland starts, creates an output, accepts a terminal client |
-| G10 | Firefox | `firefox --headless` loads a page; then windowed through the compositor |
+| G0 | `clone`/futex/TLS | **PASS** — static pthread test prints `THREADS-OK 40000` and exits 0 |
+| G1 | high/file-backed mmap | **PASS** — 64 MiB anonymous + 2 MiB file map above 4 GiB, checksum OK |
+| G2 | Unix sockets + memfd | **PASS** — two Linux processes exchange a 1 MiB `memfd` over `AF_UNIX` with `SCM_RIGHTS` |
+| G3 | epoll/eventfd/timerfd | **PASS** — one process multiplexes a pipe, timer and socket; no busy loop |
+| G4 | evdev + udev | evdev **PASS** in the `evdev` branch; udev/netlink still absent |
+| G5 | DRM dumb buffer | **in progress** — ioctl test must create a 1024x768 dumb buffer, map it, and page-flip a pattern |
+| G6 | minimal Wayland compositor | not started — `weston-simple-shm` (or a wl_shm test client) connects over `$XDG_RUNTIME_DIR/wayland-0` and draws |
+| G7 | Weston/Sway | not started — compositor starts headless, then with the DRM backend, at 1024x768 |
+| G8 | GTK3 | not started — `gtk3-demo` or a GTK hello window maps and paints |
+| G9 | Hyprland | not started — Hyprland creates an output and accepts a terminal client |
+| G10 | Firefox | version-only — `firefox-bin --version` passes; headless rendering/windowed UI do not |
 
 ## 5. Why Hyprland is the hardest target
 
