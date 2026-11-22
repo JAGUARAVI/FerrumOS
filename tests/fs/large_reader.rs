@@ -22,7 +22,7 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     let path: &[u8] = b"/disk/persist/large.bin";
     // SYS_OPEN takes the path in rdi and its length in rsi (the dispatcher
     // was fixed to match docs/SYSCALL_ABI.md).
-    let fd = unsafe { syscall2(SYS_OPEN, path.as_ptr() as usize, path.len()) };
+    let fd = unsafe { syscall3(SYS_OPEN, path.as_ptr() as usize, path.len(), 0) };
     if fd < 0 {
         println!("LARGE-READ open-failed");
         return 1;
