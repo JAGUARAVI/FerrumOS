@@ -121,7 +121,7 @@ kept in name order as returned by the filesystem (not sorted by the VFS).
 
 `flags & 1` selects read-only; other bits are rejected with `EINVAL`.  The
 source syntax is `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahciN`, or `nvme0`,
-optionally followed by `:N` for MBR partition N (`:0` means the whole disk).
+optionally followed by `:N` for MBR or GPT partition N (`:0` means the whole disk).
 Without a suffix the first recognised filesystem partition is chosen, then
 the first partition, then the whole disk.  `user/userlib.rs` provides
 `mount`, `umount`, `mounts` and the matching `MountInfo` layout.

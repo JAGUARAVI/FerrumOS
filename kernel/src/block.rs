@@ -329,23 +329,24 @@ pub fn init() -> bool {
             add_device(DeviceKind::Nvme, crate::nvme::sector_count(), crate::nvme::sector_size() as u16, name);
         }
 
-        // Partition scan.  Devices with a plausible MBR expose one volume per
-        // non-empty entry; everything else is one whole-disk volume.
+        // Partition scan.  A protective MBR plus a valid GPT exposes the GPT
+        // entries; a plain MBR exposes up to four primaries; everything else
+        // is one whole-disk volume.
         for di in 0..DEVICE_COUNT {
             let dev = DEVICES[di];
             let mut mbr = [0u8; SECTOR_SIZE];
             let mut any = false;
+            let mut is_gpt = false;
             if dev.read_sector(0, &mut mbr).is_ok() {
-                let parts = decode_mbr(&mbr, dev.sectors);
-                for p in parts.iter() {
-                    if p.ty == 0 || p.sectors == 0 {
-                        continue;
-                    }
-                    if p.start_lba >= dev.sectors || p.start_lba + p.sectors > dev.sectors {
-                        continue;
-                    }
-                    any = true;
-                    if VOLUME_COUNT < MAX_VOLUMES {
+                is_gpt = has_protective_mbr(&mbr);
+                if is_gpt {
+                    let mut parts = [Partition::default(); MAX_VOLUMES];
+                    let n = decode_gpt(&dev, &mut parts);
+                    for p in parts[..n].iter() {
+                        if VOLUME_COUNT >= MAX_VOLUMES {
+                            break;
+                        }
+                        any = true;
                         VOLUMES[VOLUME_COUNT] = Volume {
                             used: true,
                             dev: di as u8,
@@ -356,9 +357,34 @@ pub fn init() -> bool {
                         };
                         VOLUME_COUNT += 1;
                     }
+                    // Never fall through to the whole disk when the disk
+                    // claims GPT: that would expose the backup header or an
+                    // unrelated region as a filesystem.
+                } else {
+                    let parts = decode_mbr(&mbr, dev.sectors);
+                    for p in parts.iter() {
+                        if p.ty == 0 || p.sectors == 0 {
+                            continue;
+                        }
+                        if p.start_lba >= dev.sectors || p.start_lba + p.sectors > dev.sectors {
+                            continue;
+                        }
+                        any = true;
+                        if VOLUME_COUNT < MAX_VOLUMES {
+                            VOLUMES[VOLUME_COUNT] = Volume {
+                                used: true,
+                                dev: di as u8,
+                                start_lba: p.start_lba,
+                                sectors: p.sectors,
+                                part: p.index,
+                                ty: p.ty,
+                            };
+                            VOLUME_COUNT += 1;
+                        }
+                    }
                 }
             }
-            if !any && VOLUME_COUNT < MAX_VOLUMES {
+            if !any && !is_gpt && VOLUME_COUNT < MAX_VOLUMES {
                 VOLUMES[VOLUME_COUNT] = Volume {
                     used: true,
                     dev: di as u8,
@@ -386,6 +412,10 @@ pub fn decode_mbr(sector: &[u8; SECTOR_SIZE], device_sectors: u64) -> [Partition
     for (i, slot) in out.iter_mut().enumerate() {
         let off = 446 + i * 16;
         let ty = sector[off + 4];
+        // 0xEE is the GPT protective entry, not a real filesystem partition.
+        if ty == 0xEE {
+            continue;
+        }
         let start = u32::from_le_bytes([
             sector[off + 8],
             sector[off + 9],
@@ -417,6 +447,181 @@ pub fn decode_mbr(sector: &[u8; SECTOR_SIZE], device_sectors: u64) -> [Partition
         };
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// GPT (GUID Partition Table)
+// ---------------------------------------------------------------------------
+
+/// FerrumOS data partition type GUID, stored in on-disk GPT byte order:
+/// canonical `f31e2d3c-4b5a-6978-8a9b-acbdcedfe099`.
+pub const GPT_TYPE_FERRUM: [u8; 16] = [
+    0xf3, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78, 0x8a, 0x9b, 0xac, 0xbd, 0xce, 0xdf, 0xe0, 0x99,
+];
+const GPT_TYPE_ESP: [u8; 16] = [
+    0x28, 0x73, 0x2a, 0xc1, 0x1f, 0xf8, 0xd2, 0x11, 0xba, 0x4b, 0x00, 0xa0, 0xc9, 0x3e, 0xc9, 0x3b,
+];
+const GPT_TYPE_MS_BASIC: [u8; 16] = [
+    0xa2, 0xa0, 0xd0, 0xeb, 0xe5, 0xb9, 0x33, 0x44, 0x87, 0xc0, 0x68, 0xb6, 0xb7, 0x26, 0x99, 0xc7,
+];
+const GPT_TYPE_LINUX: [u8; 16] = [
+    0xaf, 0x3d, 0xc6, 0x0f, 0x83, 0x84, 0x72, 0x47, 0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+];
+
+/// GPT type GUIDs are mapped to the MBR type byte used by `source_volume`,
+/// so `ata1m:1` and auto-selection keep the same rules.  Unknown types use
+/// 0xF1: reachable by explicit `dev:N`, not preferred for auto-mount.
+fn gpt_type_to_mbr(ty: &[u8; 16]) -> u8 {
+    if *ty == GPT_TYPE_ESP {
+        PART_TYPE_FAT
+    } else if *ty == GPT_TYPE_MS_BASIC || *ty == GPT_TYPE_LINUX {
+        PART_TYPE_LINUX
+    } else if *ty == GPT_TYPE_FERRUM {
+        PART_TYPE_FERRUMFS
+    } else {
+        0xF1
+    }
+}
+
+#[inline]
+fn le16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+#[inline]
+fn le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[inline]
+fn le64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+    ])
+}
+
+/// Incremental IEEE CRC32 (the polynomial used by GPT, not FFS2's CRC32C).
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    crc
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(0xffff_ffff, data)
+}
+
+fn has_protective_mbr(sector: &[u8; SECTOR_SIZE]) -> bool {
+    if sector[510] != 0x55 || sector[511] != 0xAA {
+        return false;
+    }
+    (0..4).any(|i| sector[446 + i * 16 + 4] == 0xEE)
+}
+
+/// Read and validate a primary GPT, appending usable partitions to `out`.
+/// Returns the number written.  CRC errors, non-512-byte entry layouts,
+/// truncated tables and out-of-range LBAs yield zero partitions; the caller
+/// must then avoid exposing the protective MBR as a whole-disk filesystem.
+pub fn decode_gpt(dev: &Device, out: &mut [Partition]) -> usize {
+    let mut hdr = [0u8; SECTOR_SIZE];
+    if dev.read_sector(1, &mut hdr).is_err() || &hdr[0..8] != b"EFI PART" {
+        return 0;
+    }
+    let header_size = le32(&hdr, 12) as usize;
+    if header_size < 92 || header_size > SECTOR_SIZE {
+        return 0;
+    }
+    let stored_hdr_crc = le32(&hdr, 16);
+    let mut crc_hdr = [0u8; SECTOR_SIZE];
+    crc_hdr[..header_size].copy_from_slice(&hdr[..header_size]);
+    crc_hdr[16..20].fill(0);
+    if crc32(&crc_hdr[..header_size]) != stored_hdr_crc {
+        return 0;
+    }
+    let entries_lba = le64(&hdr, 72);
+    let entry_count = le32(&hdr, 80) as usize;
+    let entry_size = le32(&hdr, 84) as usize;
+    let stored_entries_crc = le32(&hdr, 88);
+    // Accept the standard 128-byte entries and the other sector divisors;
+    // reject layouts that would make one entry span sectors.
+    if entry_count == 0
+        || entry_count > 128
+        || entry_size < 128
+        || entry_size > SECTOR_SIZE
+        || entry_size % 8 != 0
+        || SECTOR_SIZE % entry_size != 0
+    {
+        return 0;
+    }
+    let bytes = entry_count * entry_size;
+    let sectors = (bytes + SECTOR_SIZE - 1) / SECTOR_SIZE;
+    if entries_lba == 0
+        || entries_lba
+            .checked_add(sectors as u64)
+            .map_or(true, |end| end > dev.sectors)
+    {
+        return 0;
+    }
+
+    // CRC the whole entry array without allocating it.
+    let mut crc = 0xffff_ffffu32;
+    let mut left = bytes;
+    let mut sec = [0u8; SECTOR_SIZE];
+    for i in 0..sectors {
+        if dev.read_sector(entries_lba + i as u64, &mut sec).is_err() {
+            return 0;
+        }
+        let take = left.min(SECTOR_SIZE);
+        crc = crc32_update(crc, &sec[..take]);
+        left -= take;
+    }
+    if !crc != stored_entries_crc {
+        return 0;
+    }
+
+    let mut n = 0usize;
+    for i in 0..entry_count {
+        if n >= out.len() {
+            break;
+        }
+        let off = (i * entry_size) % SECTOR_SIZE;
+        let lba = entries_lba + ((i * entry_size) / SECTOR_SIZE) as u64;
+        if dev.read_sector(lba, &mut sec).is_err() {
+            continue;
+        }
+        let e = &sec[off..off + entry_size];
+        let mut ty = [0u8; 16];
+        ty.copy_from_slice(&e[0..16]);
+        if ty == [0u8; 16] {
+            continue;
+        }
+        let first = le64(e, 32);
+        let last = le64(e, 40);
+        if last < first {
+            continue;
+        }
+        let count = last - first + 1;
+        if first == 0
+            || first >= dev.sectors
+            || first.checked_add(count).map_or(true, |end| end > dev.sectors)
+        {
+            continue;
+        }
+        out[n] = Partition {
+            index: (i + 1) as u8,
+            bootable: false,
+            ty: gpt_type_to_mbr(&ty),
+            start_lba: first,
+            sectors: count,
+        };
+        n += 1;
+    }
+    n
 }
 
 pub fn device_count() -> usize {

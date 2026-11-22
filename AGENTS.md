@@ -213,7 +213,9 @@ The user's explicit steering for this repository:
 ## Filesystem maturity
 
 - FerrumFS1 is the current on-disk format; the VFS mount table + FAT32 and
-  block-device layer are an active workstream. FAT32 is the ESP/interchange
+  block-device layer are an active workstream. The block layer scans MBR and
+  GPT (protective MBR, primary header/entry CRC, type-GUID mapping); there is
+  no backup-GPT recovery, 4Kn or hotplug yet. FAT32 is the ESP/interchange
   format; `/disk` remains FerrumFS1 until the mount layer lands.
 - `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,

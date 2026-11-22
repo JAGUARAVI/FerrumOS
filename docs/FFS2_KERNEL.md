@@ -172,7 +172,8 @@ writer, then checks:
 * bad CRC in every slot, bad magic, bad version, unsupported incompatible
   feature, a cyclic extent B-tree, an out-of-range extent and a non-4K volume
   are all refused with no mount entry;
-* the same image mounted from an MBR partition (`ata1s:1`);
+* the same image mounted from an MBR partition (`ata1s:1`) and from a GPT
+  partition;
 * AHCI (`ahci1`) and NVMe (`nvme0`) mounts;
 * the boot disk sha256 is unchanged.
 

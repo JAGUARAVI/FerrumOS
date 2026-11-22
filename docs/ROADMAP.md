@@ -94,9 +94,10 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
 4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28): mode/uid/gid,
    nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding, project
    IDs, quota tree and EDQUOT.
-5. **Real-device integration**: partition scan (MBR now, GPT later), mount
-   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe; do not assume QEMU. Add GPT, 4Kn,
-   hotplug/rescan later.
+5. **Real-device integration**: MBR and GPT partition scan (protective MBR,
+   primary GPT header/entry CRC, type-GUID mapping, 32-volume cap), mounting
+   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery, 4Kn and
+   hotplug/rescan remain future work.
 6. **Maturity gaps**: journal vs COW decision is settled (COW metadata);
    fsck host-only; no online repair; no RAID/multi-device; no encryption/dedup
    in v1. FAT32 lacks rename/exFAT/FAT12/16 and non-ASCII LFN creation.

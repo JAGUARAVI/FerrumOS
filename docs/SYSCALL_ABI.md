@@ -204,7 +204,7 @@ graphical path.
   path-based `write_file` (nr 31) or Linux-style fd writes under the Linux
   ABI.
 * `mount` source syntax is `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahciN` or
-  `nvme0`, optionally with `:N` for MBR partition N (`:0` = whole disk).
+  `nvme0`, optionally with `:N` for MBR or GPT partition N (`:0` = whole disk).
   `flags & 1` selects read-only; other bits are rejected with `EINVAL`.  The
   mount point is auto-created only when its parent exists, and a failed mount
   removes the directory it created.  `umount` returns `EBUSY` for open files,
