@@ -1,24 +1,25 @@
-//! FerrumFS2 (FFS2) read-only integration over the A14 block layer.
+//! FerrumFS2 (FFS2) kernel integration over the A14 block layer.
 //!
 //! The on-disk format lives in `ffs2/core/src` and is compiled into the kernel
 //! through `kernel/ffs2_core` (path modules, `no_std`, no crates.io
-//! dependency).  This file is the only kernel glue:
+//! dependency).  This file is the read path and VFS glue; the COW write
+//! transaction lives in [`crate::ffs2_rw`].
 //!
 //! * [`Ffs2Dev`] adapts a [`VolumeDevice`] (512-byte sectors) to the core's
 //!   4096-byte [`ffs2_core::BlockDevice`] trait, eight sectors per block.
 //! * [`Fs2`] keeps the validated superblock/root descriptors and implements
-//!   `stat`, `lookup`, `readdir` and extent/inline reads for the mount table.
-//! * Mount performs a bounded structural scan of the six required trees.  It
-//!   validates node CRCs, keys, inode records, extent ranges, free ranges and
-//!   checksum/refcount ranges, so a malformed image is rejected with EIO
-//!   instead of being cached and failing later.  This is **not** fsck: it does
-//!   not cross-check every directory entry/refcount/inode reference.
+//!   `stat`, `lookup`, `readdir`, extent/inline reads and the mutating VFS
+//!   entry points (`replace_file`, `write_at`, `truncate`, `create_entry`,
+//!   `remove_entry`).
+//! * Read-only mount performs a bounded structural scan of the six required
+//!   trees.  A writable mount additionally requires all eight superblock slots
+//!   to be valid, mirrored and clean, and cross-checks the refcount, checksum
+//!   and free-space trees before the first write.
 //!
-//! Write support, COW, snapshots, permissions and mmap are deliberately out of
-//! scope.  The block adapter can write, but every FFS2 mount is read-only and
-//! all mount-table write entry points return `EROFS`.
+//! Snapshots, permissions/ACLs, fsck repair and mmap remain out of scope.
 
 use crate::block::VolumeDevice;
+use crate::ffs2_rw::{self, WError, Writer as Ffs2Writer};
 use crate::mount::Error;
 use alloc::vec::Vec;
 use ffs2_core::block::{Block, BlockDevice, BLOCK_SIZE};
@@ -40,7 +41,9 @@ use ffs2_core::refcount::Refcount;
 use ffs2_core::superblock::{
     Superblock, BACKUP_RESERVE_BLOCKS, FLAG_ERROR, FLAG_READ_ONLY, LOW_RESERVED_BLOCKS,
 };
-use ffs2_core::volume::{SlotScan, TreeRoots, Volume};
+use ffs2_core::volume::{
+    load_tree_roots, scan_superblock_slots, SlotScan, TreeRoots, Volume,
+};
 
 /// The format-defined root inode.  There is no root pointer in the superblock.
 pub const ROOT_INO: u64 = 1;
@@ -67,8 +70,24 @@ pub fn map_error(e: FfsError) -> Error {
     }
 }
 
-fn blk_code(e: crate::block::BlockError) -> i32 {
+/// Map a write-path error to the mount/VFS domain.  `ReadOnly` is EROFS,
+/// malformed/IO state is EIO, and unsupported format features are EOPNOTSUPP.
+pub fn map_werror(e: WError) -> Error {
     match e {
+        WError::NoSpace => Error::NoSpace,
+        WError::NotFound => Error::NotFound,
+        WError::Exists => Error::Exists,
+        WError::NotDirectory => Error::NotDirectory,
+        WError::IsDirectory => Error::IsDirectory,
+        WError::NotEmpty => Error::NotEmpty,
+        WError::Invalid | WError::TooDeep => Error::Invalid,
+        WError::Unsupported => Error::Unsupported,
+        WError::Corrupt | WError::Io => Error::Io,
+        WError::ReadOnly => Error::ReadOnly,
+    }
+}
+
+fn blk_code(e: crate::block::BlockError) -> i32 {    match e {
         crate::block::BlockError::Io => 5,
         crate::block::BlockError::OutOfRange => 34,
         crate::block::BlockError::ReadOnly => 30,
@@ -192,17 +211,45 @@ pub struct Fs2 {
     root: ffs2_core::btree::TreeRoot,
     free_blocks: u64,
     cache: Option<Cache>,
+    /// Present for a writable mount.  A read-only mount leaves it `None` and
+    /// every mutation entry point returns EROFS.
+    writer: Option<Ffs2Writer>,
+    /// Set when a commit failed after publication may have started.  Reads keep
+    /// using the last published roots, but further writes are refused until the
+    /// volume is remounted and re-validated.
+    write_failed: bool,
 }
 
 impl Fs2 {
     /// Open and structurally validate a FerrumFS2 volume.  The input volume
     /// must be a multiple of eight 512-byte sectors (the 4 KiB format block).
-    pub fn mount(vol: VolumeDevice) -> Result<Fs2, Error> {
+    /// `rw` requests a writable mount; it fails closed (EIO/EROFS) rather than
+    /// downgrading silently.
+    pub fn mount(vol: VolumeDevice, rw: bool) -> Result<Fs2, Error> {
         if vol.sector_count() % 8 != 0 {
             return Err(Error::Invalid);
         }
         let mut dev = Ffs2Dev::new(vol);
-        let (sb, scan, roots, root) = {
+        let (sb, scan, roots, root) = if rw {
+            // Strict writable-mount policy: all eight slots valid, mirrored,
+            // identity-consistent and clean, no unknown read-only features.
+            let sb = match ffs2_rw::ring::scan_strict(&mut dev) {
+                Ok(sb) => sb,
+                Err(e) => {
+                    crate::kprintln!("ffs2: writable mount: strict superblock scan failed: {:?}", e);
+                    return Err(map_werror(e));
+                }
+            };
+            let (roots, root) = match load_tree_roots(&mut dev, &sb) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::kprintln!("ffs2: writable mount: tree roots failed: {:?}", e);
+                    return Err(map_error(e));
+                }
+            };
+            let scan = scan_superblock_slots(&mut dev).map_err(map_error)?;
+            (sb, scan, roots, root)
+        } else {
             let mut volume = Volume::open(&mut dev).map_err(map_error)?;
             (volume.sb, volume.scan, volume.roots, volume.root)
         };
@@ -214,16 +261,149 @@ impl Fs2 {
             root,
             free_blocks: 0,
             cache: None,
+            writer: None,
+            write_failed: false,
         };
         // A superblock with the error flag set is still readable (read-only
         // mount is the recovery path); only unsupported/unknown state is
-        // refused above by Volume::open.
+        // refused above by Volume::open / scan_strict.
         let root_inode = fs.get_inode(ROOT_INO)?;
         if !root_inode.is_dir() || root_inode.parent_ino != ROOT_INO {
             return Err(Error::Corrupt);
         }
         fs.free_blocks = fs.validate_trees()?;
+        if rw {
+            match Ffs2Writer::load(&mut fs.dev, fs.sb, fs.roots, fs.root) {
+                Ok(writer) => fs.writer = Some(writer),
+                Err(e) => {
+                    crate::kprintln!("ffs2: writable mount: state validation failed: {:?}", e);
+                    return Err(map_werror(e));
+                }
+            }
+        }
         Ok(fs)
+    }
+
+    /// True when this mount can mutate the volume.
+    pub fn is_writable(&self) -> bool {
+        self.writer.is_some() && !self.write_failed
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.write_failed
+    }
+
+    /// `(generation, sequence, total_blocks, free_blocks, dirty, pending_free)`.
+    pub fn statfs(&self) -> (u64, u64, u64, u64, u64, u64) {
+        let (dirty, pending) = match &self.writer {
+            Some(w) => (w.dirty_count() as u64, w.pending_free()),
+            None => (0, 0),
+        };
+        (
+            self.sb.generation,
+            self.sb.sequence,
+            self.sb.total_blocks,
+            self.free_blocks,
+            dirty,
+            pending,
+        )
+    }
+
+    /// Run a mutation and commit it as one transaction.  On a pre-publication
+    /// error the on-disk image is still the previous generation, so the writer
+    /// state is reloaded from the published roots; after an I/O error during
+    /// commit the mount refuses further writes.
+    fn with_writer<R, F>(&mut self, f: F) -> Result<R, Error>
+    where
+        F: FnOnce(&mut Ffs2Writer, &mut Ffs2Dev) -> ffs2_rw::WResult<R>,
+    {
+        if self.write_failed {
+            return Err(Error::Io);
+        }
+        let mut w = self.writer.take().ok_or(Error::ReadOnly)?;
+        match f(&mut w, &mut self.dev) {
+            Ok(value) => match ffs2_rw::commit::commit(&mut self.dev, &mut w) {
+                Ok(_stats) => {
+                    self.sb = w.sb;
+                    self.roots = w.roots;
+                    self.root = w.root;
+                    self.free_blocks = w.live_free();
+                    self.scan.superblock = w.sb;
+                    self.cache = None;
+                    self.writer = Some(w);
+                    Ok(value)
+                }
+                Err(e) => {
+                    let mapped = map_werror(e);
+                    if e == WError::Io || e == WError::Corrupt {
+                        // A failure after the first superblock byte could be
+                        // torn; reads use the old roots but writes stop.
+                        self.write_failed = true;
+                        self.writer = None;
+                    } else {
+                        self.reload_after_error();
+                    }
+                    Err(mapped)
+                }
+            },
+            Err(e) => {
+                if w.dirty_count() == 0 && w.pending_free() == 0 {
+                    self.writer = Some(w);
+                } else {
+                    self.reload_after_error();
+                }
+                Err(map_werror(e))
+            }
+        }
+    }
+
+    fn reload_after_error(&mut self) {
+        match Ffs2Writer::load(&mut self.dev, self.sb, self.roots, self.root) {
+            Ok(w) => self.writer = Some(w),
+            Err(_) => {
+                self.writer = None;
+                self.write_failed = true;
+            }
+        }
+    }
+
+    /// Replace a regular file's contents at offset 0 (VFS `write_file`).
+    pub fn replace_file(&mut self, ino: u64, data: &[u8]) -> Result<(), Error> {
+        self.with_writer(|w, dev| w.replace(dev, ino, data))
+    }
+
+    /// Write at an arbitrary offset, preserving bytes outside the range.
+    pub fn write_at(&mut self, ino: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
+        self.with_writer(|w, dev| w.write(dev, ino, offset, data))
+    }
+
+    pub fn truncate(&mut self, ino: u64, size: u64) -> Result<(), Error> {
+        self.with_writer(|w, dev| w.truncate(dev, ino, size))
+    }
+
+    pub fn create_entry(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        is_dir: bool,
+    ) -> Result<u64, Error> {
+        self.with_writer(|w, _dev| {
+            if is_dir {
+                w.mkdir(parent, name)
+            } else {
+                w.create(parent, name, 0o644)
+            }
+        })
+    }
+
+    pub fn remove_entry(&mut self, parent: u64, name: &[u8]) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.remove(parent, name))
+    }
+
+    /// Push any pending dirty state.  Operations already commit one
+    /// transaction each; this exists for the mount-table sync path.
+    pub fn sync(&mut self) -> Result<(), Error> {
+        self.with_writer(|_w, _dev| Ok(()))
     }
 
     pub fn total_blocks(&self) -> u64 {

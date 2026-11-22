@@ -595,6 +595,48 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+pub unsafe fn write_node_at_result(
+    idx: u16,
+    offset: u64,
+    data: &[u8],
+) -> Result<(), Error> {
+    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    let n = &nodes_at![idx as usize];
+    if n.is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if n.mount_id == 0 {
+        return Err(Error::Unsupported);
+    }
+    let m = n.mount_id;
+    let id = n.file_id;
+    let old_size = mount::stat(m, id)?.size as u64;
+    mount::write_file_at(m, id, offset, data)?;
+    let end = offset
+        .checked_add(data.len() as u64)
+        .ok_or(Error::TooLarge)?;
+    nodes_at![idx as usize].size = core::cmp::max(old_size, end).min(u32::MAX as u64) as u32;
+    Ok(())
+}
+
+pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
+    if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+        return Err(Error::NotFound);
+    }
+    let n = &nodes_at![idx as usize];
+    if n.is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if n.mount_id == 0 {
+        return Err(Error::Unsupported);
+    }
+    mount::truncate_file(n.mount_id, n.file_id, size)?;
+    nodes_at![idx as usize].size = size.min(u32::MAX as u64) as u32;
+    Ok(())
+}
+
 pub unsafe fn unlink(path: &str) -> Result<(), &'static str> {
     unlink_result(path).map_err(|_| "unlink failed")
 }

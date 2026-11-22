@@ -12,13 +12,14 @@ mounts them through the A14 block/mount layer:
     ATA-specific.
 
 Reads are verified against host-computed bytes (inline file, multi-block file,
-subdirectory, sparse/unwritten blocks).  Writes must fail with EROFS because
-the kernel mounts FFS2 read-only.  Every corrupt image must be refused without
-a mount entry and without a panic.  The boot disk's sha256 is checked before
-and after to prove the test never wrote it.
+subdirectory, sparse/unwritten blocks).  These mounts are explicitly `ro`, and
+writes must fail with EROFS.  Every corrupt image must be refused without a
+mount entry and without a panic.  The boot disk's sha256 is checked before and
+after to prove the test never wrote it.
 
-This test intentionally says nothing about kernel write support, COW,
-snapshots, permissions, fsck or mmap: none of those exist for FFS2 yet.
+Kernel read-write, COW commits and the power-cut matrix live in
+`tests/fs/ffs2_rw_test.py` (run by `make test-ffs2`).  Snapshots, permissions,
+rename/link/symlink, mmap and kernel fsck repair remain absent.
 """
 
 import hashlib
@@ -451,7 +452,7 @@ def session_valid_ata(fx, bad, notes, failures):
         expect(failures, out, "ata1s", "blk")
         expect(failures, out, "131072 sectors", "blk")
 
-        out = cmd("mount ffs2 ata1s /mnt/ffs2")
+        out = cmd("mount ffs2 ata1s /mnt/ffs2 ro")
         expect(failures, out, "ferrumfs2, ro", "mount")
         notes.append("mount ffs2 ata1s /mnt/ffs2 (ferrumfs2, ro)")
 
@@ -581,7 +582,7 @@ def session_partition_and_extent(bad, part_img, notes, failures):
         expect(failures, out, "Corrupt", "out-of-range extent")
         out = q.send("mount ffs2 ata1m /mnt/bad-4k")
         expect(failures, out, "Invalid", "non-4K volume")
-        out = q.send("mount ffs2 ata1s:1 /mnt/ffs2p")
+        out = q.send("mount ffs2 ata1s:1 /mnt/ffs2p ro")
         expect(failures, out, "ferrumfs2, ro", "partition mount")
         out = q.send("cat /mnt/ffs2p/hello.txt")
         expect(failures, out, "Hello, FerrumFS2!", "partition cat hello")
@@ -610,11 +611,11 @@ def session_ahci_nvme(fx, work, notes, failures):
         out = q.send("blk")
         for name in ("ahci0", "ahci1", "nvme0"):
             expect(failures, out, name, "q35 blk")
-        out = q.send("mount ffs2 ahci1 /mnt/ffs2a")
+        out = q.send("mount ffs2 ahci1 /mnt/ffs2a ro")
         expect(failures, out, "ferrumfs2, ro", "ahci mount")
         out = q.send("cat /mnt/ffs2a/hello.txt")
         expect(failures, out, "Hello, FerrumFS2!", "ahci cat")
-        out = q.send("mount ffs2 nvme0 /mnt/ffs2n")
+        out = q.send("mount ffs2 nvme0 /mnt/ffs2n ro")
         expect(failures, out, "ferrumfs2, ro", "nvme mount")
         out = q.send("cat /mnt/ffs2n/sub/nested.txt")
         expect(failures, out, fx["nested"].decode(), "nvme cat")
@@ -627,7 +628,7 @@ def session_ahci_nvme(fx, work, notes, failures):
         out = q.send("mounts")
         for needle in ("/mnt/ffs2a", "/mnt/ffs2n", "ahci1", "nvme0"):
             expect(failures, out, needle, "q35 mounts")
-        out = q.send("mount ffs2 ahci1 /mnt/dup")
+        out = q.send("mount ffs2 ahci1 /mnt/dup ro")
         expect(failures, out, "already mounted", "duplicate AHCI volume")
         notes.append("FFS2 mounted and read on ahci1 and nvme0 (distinct VFS keys)")
     finally:

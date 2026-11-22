@@ -377,8 +377,10 @@ fsck is **host-only** and links `ffs2_core`. Passes: superblock/backup, tree
 structure/checksums/keys/cycles, inode validity, directories/links, extents/
 overlaps, refcounts, free space/group counts, orphans, snapshots, quotas,
 xattrs. Supports `-n`, `-y`, `-p`, `-f`, `lost+found`, machine-readable
-output. The kernel validates only superblock + root nodes and mounts read-only
-or fails on inconsistency. No kernel fsck in the MVP.
+output. A read-only kernel mount performs the structural tree scan; a writable
+mount additionally requires a strict mirrored ring and cross-checks refcounts,
+checksums, free-space accounting, directory targets and extent/inode coverage.
+No kernel fsck repair exists; a writable mount fails closed on inconsistency.
 
 ## 12. Mount options
 
@@ -502,5 +504,6 @@ interoperability.
 1. Finish the VFS mount framework, block layer and FAT32 (current workstream).
 2. Shrink the initrd / move large userland assets to FerrumFS.
 3. Write `FORMAT.md` and `ffs2_core` host tests; implement `mkfs.ffs2`.
-4. Only then add the kernel read-only mount; do not start write support before
-   the VFS/block prerequisites and crash simulator exist.
+4. The kernel read-only mount (A32) and read-write M1 (COW commit, crash
+   matrix, `docs/FFS2_KERNEL.md`) now exist. Next: snapshots, permissions,
+   rename/link/symlink, mmap/page cache and kernel fsck repair.

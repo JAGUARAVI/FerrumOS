@@ -232,10 +232,13 @@ The user's explicit steering for this repository:
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
   superblock ring, variable-key B-tree, extents, and a 21-check corruption
   suite. `docs/FERRUMFS2_DESIGN.md` is the v2 design (checksummed COW metadata,
-  refcounts, snapshots, permissions). Kernel FFS2 mount/write is **not**
-  implemented; it is blocked on the VFS/block layer. Do not claim it works.
-- Host FFS2 tests: `tests/ffs2/run.sh`. No kernel mount, write path, snapshot
-  or crash-consistency claim until the COW/crash workstream lands.
+  refcounts, snapshots, permissions). The kernel FFS2 **read-write M1** is
+  implemented: COW commits, write/truncate/create/mkdir/unlink/rmdir, strict
+  writable mount validation and a power-cut matrix; see `docs/FFS2_KERNEL.md`.
+  Snapshots, permissions/ACLs, rename/link/symlink, mmap and kernel fsck repair
+  are **not** implemented.
+- Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
+  `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
 
 ## Filesystem and network quirks
 

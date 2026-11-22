@@ -1,11 +1,14 @@
 # FerrumFS2 host write path: allocation, COW transactions, crash consistency
 
-**Status: host-only, tested.** This document describes the second FerrumFS2
-increment: allocation, write transactions, directory mutation, refcounts, the
-superblock commit ring and deterministic crash replay. It does **not** describe
-a kernel mount, VFS glue or a block-layer integration; none of those exist.
-Every number below is host wall-clock time for the host tools, not kernel or
-hardware performance.
+**Status: host tools tested; kernel M1 ports the same policy.** This document
+describes allocation, write transactions, directory mutation, refcounts, the
+superblock commit ring and deterministic crash replay. The kernel read-write
+M1 (`kernel/src/ffs2_rw/`, `docs/FFS2_KERNEL.md`) ports the minimum correct
+subset of this policy over the A14 block layer: write/truncate/create/mkdir/
+unlink/rmdir with the same three durability epochs and free/refcount fixed
+point. Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
+remain absent. Every number below is host wall-clock time for the host tools,
+not kernel or hardware performance.
 
 The byte-level contract remains `FORMAT.md`. `ffs2_core` is still `no_std`,
 `forbid(unsafe_code)` and allocation-free; the write policy lives in the `std`
@@ -310,8 +313,9 @@ packed checksum) with SHA-256
 
 ## 8. Honest scope and known limits
 
-* **No kernel mount, no VFS, no block-layer integration.** Everything here is a
-  host tool. Do not claim kernel FFS2 support.
+* **Host tools are still the reference.** The kernel M1 write path covers
+  write/truncate/create/mkdir/unlink/rmdir; reflink, rename, link, symlink,
+  fallocate and snapshot remain host-tool-only or format-reserved.
 * **Snapshots are not implemented.** The `snapshot` command returns
   `EOPNOTSUPP`; snapshot records, generation-pinned GC and rollback remain
   format-reserved. `oldest_live_gen` is written but no snapshot can pin it.

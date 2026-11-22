@@ -41,22 +41,23 @@ pub unsafe extern "C" fn memset(dst: *mut u8, value: i32, n: usize) -> *mut u8 {
 #[allow(unused_assignments)]
 #[no_mangle]
 pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
-    if dst as usize <= src as usize || dst as usize >= src as usize + n {
-        return memcpy(dst, src, n);
-    }
-    let mut d = dst as usize + n;
-    let mut s = src as usize + n;
-    let mut c = n;
-    if c != 0 {
-        asm!(
-            "std",
-            "rep movsb",
-            "cld",
-            inout("rdi") d,
-            inout("rsi") s,
-            inout("rcx") c,
-            options(nostack)
-        );
+    // A byte loop, not `std; rep movsb`: the string form briefly sets the
+    // direction flag and was observed to corrupt B-tree node key arrays.
+    // Overlap direction is the only case distinction needed.
+    let d = dst as *mut u8;
+    let s = src as *const u8;
+    if (d as usize) <= (s as usize) || (d as usize) >= (s as usize).saturating_add(n) {
+        let mut i = 0usize;
+        while i < n {
+            *d.add(i) = *s.add(i);
+            i += 1;
+        }
+    } else {
+        let mut i = n;
+        while i > 0 {
+            i -= 1;
+            *d.add(i) = *s.add(i);
+        }
     }
     dst
 }

@@ -402,10 +402,10 @@ pub fn create(
         // of 4 KiB blocks cannot be addressed safely.
         return Err(Error::Invalid);
     }
-    // This milestone is read-only even when the caller asked for rw: the
-    // mount table keeps rw=false, so every mutation entry point returns EROFS
-    // before it reaches the filesystem.
-    let effective_rw = rw && fs_kind != FsKind::FerrumFs2;
+    // The mount table records the requested mode.  A filesystem that cannot
+    // support it fails the mount instead of silently downgrading; reads still
+    // work through a separate read-only mount.
+    let effective_rw = rw;
 
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -445,7 +445,7 @@ pub fn create(
                 (FsImpl::Fat(fs), root)
             }
             FsKind::FerrumFs2 => {
-                let fs = Fs2::mount(dev)?;
+                let fs = Fs2::mount(dev, effective_rw)?;
                 let root = fs.root_ino();
                 (FsImpl::Ffs2(fs), root)
             }
@@ -639,7 +639,7 @@ pub fn remove(mount: u8) -> Result<(), Error> {
                 match &mut m.fs {
                     FsImpl::Ferrum(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
-                    FsImpl::Ffs2(_) => {}
+                    FsImpl::Ffs2(fs) => fs.sync()?,
                     FsImpl::None => {}
                 }
             }
@@ -806,10 +806,60 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
                 fs.write_file(from_fat_id(id), data).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
-            FsImpl::Ffs2(_) => return Err(Error::ReadOnly),
+            FsImpl::Ffs2(fs) => {
+                // VFS `write_file` replaces the file content at offset 0.
+                fs.replace_file(id, data)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
+    }
+}
+
+/// Write at an arbitrary file offset, preserving bytes outside `data`.
+pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.write_at(id, offset, data),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+pub fn truncate_file(mount: u8, id: u64, size: u64) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.truncate(id, size),
+            _ => Err(Error::Unsupported),
+        }
+    }
+}
+
+/// `(generation, sequence, total_blocks, free_blocks, dirty, pending_free)`.
+pub fn ffs2_status(mount: u8) -> Option<(u64, u64, u64, u64, u64, u64)> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).filter(|m| m.used)?;
+        match &m.fs {
+            FsImpl::Ffs2(fs) => Some(fs.statfs()),
+            _ => None,
+        }
     }
 }
 
@@ -843,7 +893,7 @@ pub fn create_entry(mount: u8, parent: u64, name: &[u8], is_dir: bool) -> Result
                 fs.sync().map_err(Error::from)?;
                 Ok(fat_id(id))
             }
-            FsImpl::Ffs2(_) => return Err(Error::ReadOnly),
+            FsImpl::Ffs2(fs) => fs.create_entry(parent, name, is_dir),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -869,7 +919,7 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
                 fs.unlink(from_fat_id(parent), name).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
-            FsImpl::Ffs2(_) => return Err(Error::ReadOnly),
+            FsImpl::Ffs2(fs) => fs.remove_entry(parent, name)?,
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())
@@ -1010,7 +1060,7 @@ pub fn sync(mount: u8) -> Result<(), Error> {
         match &mut m.fs {
             FsImpl::Ferrum(fs) => fs.sync().map_err(Error::from),
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
-            FsImpl::Ffs2(_) => Ok(()),
+            FsImpl::Ffs2(fs) => fs.sync(),
             FsImpl::None => Err(Error::NotMounted),
         }
     }

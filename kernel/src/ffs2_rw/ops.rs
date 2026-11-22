@@ -1,0 +1,705 @@
+//! File and directory mutations for the kernel FFS2 write path.
+//!
+//! Ported from `ffs2/writer/src/ops.rs` (create/mkdir/unlink/rmdir/write/
+//! truncate).  Operations take a parent inode + name instead of a path string,
+//! because the VFS has already resolved the name and guarantees it does not
+//! contain `/` or `..`.  Every mutating operation validates and preflights
+//! before it changes the in-memory state; the caller commits one transaction.
+
+use alloc::vec::Vec;
+
+use ffs2_core::block::{read_block, write_block, Block, BlockDevice, BLOCK_SIZE};
+use ffs2_core::crc::crc32c_seeded;
+use ffs2_core::directory::{dir_hash, DirEntry, DT_DIR, DT_REG};
+use ffs2_core::extent::{Extent, EXTENT_UNWRITTEN};
+use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFREG};
+use ffs2_core::key::MAX_NAME_LEN;
+
+use super::state::{file_blocks, DirKey, Writer};
+use super::{now_ns, WError, WResult};
+
+const NAME_MAX: usize = MAX_NAME_LEN;
+
+fn validate_name(name: &[u8]) -> WResult<()> {
+    if name.is_empty() || name.len() > NAME_MAX {
+        return Err(WError::Invalid);
+    }
+    if name == b"." || name == b".." {
+        return Err(WError::Invalid);
+    }
+    if name.contains(&0) || name.contains(&b'/') {
+        return Err(WError::Invalid);
+    }
+    if core::str::from_utf8(name).is_err() {
+        return Err(WError::Invalid);
+    }
+    Ok(())
+}
+
+fn stamp(inode: &mut Inode, now: i64) {
+    inode.mtime_ns = now;
+    inode.ctime_ns = now;
+}
+
+fn new_inode(mode: u32, parent: u64, generation: u64, now: i64) -> Inode {
+    let mut inode = Inode::empty();
+    inode.mode = mode;
+    inode.nlink = 1;
+    inode.generation = generation;
+    inode.parent_ino = parent;
+    inode.atime_ns = now;
+    inode.mtime_ns = now;
+    inode.ctime_ns = now;
+    inode.btime_ns = now;
+    inode
+}
+
+fn dir_inode(parent: u64, generation: u64, now: i64) -> Inode {
+    let mut inode = Inode::empty();
+    inode.mode = S_IFDIR | 0o755;
+    inode.nlink = 2;
+    inode.generation = generation;
+    inode.parent_ino = parent;
+    inode.atime_ns = now;
+    inode.mtime_ns = now;
+    inode.ctime_ns = now;
+    inode.btime_ns = now;
+    inode
+}
+
+fn inline_clear(inode: &mut Inode) {
+    inode.inline_len = 0;
+    inode.inline_data = [0u8; MAX_INLINE];
+}
+
+fn set_inline(inode: &mut Inode, data: &[u8]) -> WResult<()> {
+    if data.len() > MAX_INLINE {
+        return Err(WError::Invalid);
+    }
+    inode.inline_data = [0u8; MAX_INLINE];
+    inode.inline_data[..data.len()].copy_from_slice(data);
+    inode.inline_len = data.len() as u16;
+    inode.size = data.len() as u64;
+    inode.blocks = 0;
+    Ok(())
+}
+
+impl Writer {
+    fn hash_name(&self, name: &[u8]) -> u64 {
+        dir_hash(self.seed(), &self.sb.uuid.0, name)
+    }
+
+    pub fn inode(&self, ino: u64) -> WResult<Inode> {
+        self.inodes.get(&ino).copied().ok_or(WError::NotFound)
+    }
+
+    pub fn lookup_name(&self, parent: u64, name: &[u8]) -> WResult<Option<DirEntry>> {
+        validate_name(name)?;
+        Ok(self.lookup(parent, self.hash_name(name), name))
+    }
+
+    fn parent_dir(&self, parent: u64) -> WResult<()> {
+        let inode = self.inodes.get(&parent).ok_or(WError::NotFound)?;
+        if !inode.is_dir() {
+            return Err(WError::NotDirectory);
+        }
+        Ok(())
+    }
+
+    pub fn create(&mut self, parent: u64, name: &[u8], mode: u32) -> WResult<u64> {
+        self.require_meta_space(64)?;
+        validate_name(name)?;
+        self.parent_dir(parent)?;
+        let hash = self.hash_name(name);
+        if self.lookup(parent, hash, name).is_some() {
+            return Err(WError::Exists);
+        }
+        let ino = self.alloc_ino()?;
+        let generation = self.commit_generation()?;
+        let now = now_ns();
+        let inode = new_inode(S_IFREG | (mode & 0o7777), parent, generation, now);
+        self.inodes.insert(ino, inode);
+        self.touch_inode(ino);
+        let key = DirKey::new(parent, hash, name);
+        self.dirs.insert(key.clone(), DirEntry::new(ino, DT_REG));
+        self.touch_dir(key);
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
+        Ok(ino)
+    }
+
+    pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> WResult<u64> {
+        self.require_meta_space(64)?;
+        validate_name(name)?;
+        self.parent_dir(parent)?;
+        let hash = self.hash_name(name);
+        if self.lookup(parent, hash, name).is_some() {
+            return Err(WError::Exists);
+        }
+        let ino = self.alloc_ino()?;
+        let generation = self.commit_generation()?;
+        let now = now_ns();
+        self.inodes
+            .insert(ino, dir_inode(parent, generation, now));
+        self.touch_inode(ino);
+        let key = DirKey::new(parent, hash, name);
+        self.dirs.insert(key.clone(), DirEntry::new(ino, DT_DIR));
+        self.touch_dir(key);
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            p.nlink = p.nlink.checked_add(1).ok_or(WError::Corrupt)?;
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
+        Ok(ino)
+    }
+
+    /// Remove `name` from `parent`: a regular file is unlinked, an empty
+    /// directory is removed.  A non-empty directory returns `NotEmpty`.
+    pub fn remove(&mut self, parent: u64, name: &[u8]) -> WResult<()> {
+        validate_name(name)?;
+        self.parent_dir(parent)?;
+        let hash = self.hash_name(name);
+        let key = DirKey::new(parent, hash, name);
+        let ent = *self.dirs.get(&key).ok_or(WError::NotFound)?;
+        let inode = *self.inodes.get(&ent.ino).ok_or(WError::NotFound)?;
+        if inode.is_dir() {
+            self.rmdir_key(parent, key, ent.ino)
+        } else {
+            self.unlink_key(parent, key, ent.ino)
+        }
+    }
+
+    fn unlink_key(&mut self, parent: u64, key: DirKey, ino: u64) -> WResult<()> {
+        let now = now_ns();
+        self.dirs.remove(&key);
+        self.touch_dir(key);
+        let (nlink, was_parent) = {
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::NotFound)?;
+            inode.nlink = inode.nlink.checked_sub(1).ok_or(WError::Corrupt)?;
+            (inode.nlink, inode.parent_ino == parent)
+        };
+        self.touch_inode(ino);
+        if nlink == 0 {
+            self.free_all_extents(ino)?;
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            inline_clear(inode);
+            self.inodes.remove(&ino);
+            self.release_ino(ino);
+        } else if was_parent {
+            if let Some(next) = self.other_parent(ino, parent) {
+                if let Some(inode) = self.inodes.get_mut(&ino) {
+                    inode.parent_ino = next;
+                    stamp(inode, now);
+                }
+                self.touch_inode(ino);
+            }
+        }
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
+        Ok(())
+    }
+
+    fn rmdir_key(&mut self, parent: u64, key: DirKey, ino: u64) -> WResult<()> {
+        if ino == 1 {
+            return Err(WError::Invalid);
+        }
+        if self.has_dir_children(ino) {
+            return Err(WError::NotEmpty);
+        }
+        let now = now_ns();
+        self.dirs.remove(&key);
+        self.touch_dir(key);
+        self.inodes.remove(&ino);
+        self.touch_inode(ino);
+        self.release_ino(ino);
+        if let Some(p) = self.inodes.get_mut(&parent) {
+            p.nlink = p.nlink.checked_sub(1).ok_or(WError::Corrupt)?;
+            stamp(p, now);
+        }
+        self.touch_inode(parent);
+        Ok(())
+    }
+
+    fn other_parent(&self, ino: u64, exclude: u64) -> Option<u64> {
+        self.dirs
+            .iter()
+            .find(|(k, e)| e.ino == ino && k.dir != exclude)
+            .map(|(k, _)| k.dir)
+    }
+
+    fn extent_checksum(&self, physical: u64, length: u32) -> u32 {
+        if length == 1 && self.checksums.contains_key(&physical) {
+            self.checksums[&physical]
+        } else {
+            0
+        }
+    }
+
+    fn insert_new_extent(
+        &mut self,
+        ino: u64,
+        logical: u64,
+        physical: u64,
+        length: u32,
+        flags: u16,
+        single_crc: u32,
+    ) -> WResult<()> {
+        let mut start = logical;
+        let mut phys = physical;
+        let mut len = length;
+        if start > 0 {
+            if let Some((&(_, pstart), &prev)) =
+                self.extents.range((ino, 0)..(ino, start)).next_back()
+            {
+                if pstart + prev.length as u64 == start
+                    && prev.flags == flags
+                    && prev.physical + prev.length as u64 == phys
+                    && prev.length as u64 + len as u64 <= u32::MAX as u64
+                {
+                    start = pstart;
+                    phys = prev.physical;
+                    len += prev.length;
+                    self.extents.remove(&(ino, pstart));
+                    self.touch_extent(ino, pstart);
+                }
+            }
+        }
+        if let Some(next) = self.extents.get(&(ino, start + len as u64)).copied() {
+            if next.flags == flags
+                && phys + len as u64 == next.physical
+                && len as u64 + next.length as u64 <= u32::MAX as u64
+            {
+                self.extents.remove(&(ino, start + len as u64));
+                self.touch_extent(ino, start + len as u64);
+                len += next.length;
+            }
+        }
+        let checksum = if len == 1 {
+            if flags & EXTENT_UNWRITTEN != 0 {
+                0
+            } else {
+                single_crc
+            }
+        } else {
+            0
+        };
+        self.extents
+            .insert((ino, start), Extent::new(phys, len, flags, checksum));
+        self.touch_extent(ino, start);
+        Ok(())
+    }
+
+    fn clear_range(&mut self, ino: u64, start: u64, end: u64) -> WResult<()> {
+        if start >= end {
+            return Ok(());
+        }
+        let mut overlapping: Vec<(u64, Extent)> = self
+            .extents
+            .range((ino, 0)..=(ino, u64::MAX))
+            .filter(|(&(_, l), e)| l < end && l + e.length as u64 > start)
+            .map(|(&(_, l), &e)| (l, e))
+            .collect();
+        overlapping.sort_unstable_by_key(|x| x.0);
+        for (old_start, old) in overlapping {
+            let old_end = old_start + old.length as u64;
+            let ov_start = core::cmp::max(old_start, start);
+            let ov_end = core::cmp::min(old_end, end);
+            let ov_len = ov_end - ov_start;
+            let first_phys = old.physical + (ov_start - old_start);
+            for p in first_phys..first_phys + ov_len {
+                self.free_data_block(p)?;
+            }
+            self.extents.remove(&(ino, old_start));
+            self.touch_extent(ino, old_start);
+            if old_start < ov_start {
+                let len = (ov_start - old_start) as u32;
+                let crc = self.extent_checksum(old.physical, len);
+                self.extents
+                    .insert((ino, old_start), Extent::new(old.physical, len, old.flags, crc));
+                self.touch_extent(ino, old_start);
+            }
+            if ov_end < old_end {
+                let len = (old_end - ov_end) as u32;
+                let phys = old.physical + (ov_end - old_start);
+                let crc = self.extent_checksum(phys, len);
+                self.extents
+                    .insert((ino, ov_end), Extent::new(phys, len, old.flags, crc));
+                self.touch_extent(ino, ov_end);
+            }
+        }
+        Ok(())
+    }
+
+    fn free_all_extents(&mut self, ino: u64) -> WResult<()> {
+        let list = self.extents_for(ino);
+        for (logical, ext) in list {
+            self.extents.remove(&(ino, logical));
+            self.touch_extent(ino, logical);
+            for p in ext.physical..ext.physical + ext.length as u64 {
+                self.free_data_block(p)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recompute_blocks(&self, ino: u64) -> u64 {
+        self.extents_for(ino)
+            .iter()
+            .map(|(_, e)| e.length as u64)
+            .sum()
+    }
+
+    fn inline_capable(&self, ino: u64, inode: &Inode) -> bool {
+        inode.inline_len > 0
+            || (inode.size == 0 && inode.blocks == 0 && self.extents_for(ino).is_empty())
+    }
+
+    fn extent_span_at(&self, ino: u64, logical: u64) -> Option<(u64, Extent)> {
+        let ((_, start), _) = self.extents.range((ino, 0)..=(ino, logical)).next_back()?;
+        let start = *start;
+        let ext = *self.extents.get(&(ino, start))?;
+        if logical < start + ext.length as u64 {
+            Some((start, ext))
+        } else {
+            None
+        }
+    }
+
+    fn read_block_contents<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        logical: u64,
+    ) -> WResult<Block> {
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        if let Some((start, ext)) = self.extent_span_at(ino, logical) {
+            if ext.flags & EXTENT_UNWRITTEN == 0 {
+                let physical = ext.physical + (logical - start);
+                read_block(dev, physical, &mut block).map_err(|_| WError::Io)?;
+                let stored = self.checksums.get(&physical).copied().ok_or(WError::Corrupt)?;
+                if crc32c_seeded(self.seed(), &block) != stored {
+                    return Err(WError::Corrupt);
+                }
+            }
+        }
+        Ok(block)
+    }
+
+    fn grow_inline_to_extent<D: BlockDevice>(&mut self, dev: &mut D, ino: u64) -> WResult<()> {
+        let inode = self.inode(ino)?;
+        if inode.inline_len == 0 {
+            return Ok(());
+        }
+        let block_no = self.alloc_data_run(1)?;
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        block[..inode.inline_len as usize]
+            .copy_from_slice(&inode.inline_data[..inode.inline_len as usize]);
+        write_block(dev, block_no, &block).map_err(|_| WError::Io)?;
+        let crc = crc32c_seeded(self.seed(), &block);
+        self.checksums.insert(block_no, crc);
+        self.insert_new_extent(ino, 0, block_no, 1, 0, crc)?;
+        {
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            inline_clear(inode);
+        }
+        let blocks = self.recompute_blocks(ino);
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.blocks = blocks;
+        }
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Write `data` at `offset`, preserving bytes outside the written range.
+    pub fn write<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> WResult<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset.checked_add(data.len() as u64).ok_or(WError::Invalid)?;
+        let inode = self.inode(ino)?;
+        if !inode.is_file() {
+            return Err(if inode.is_dir() {
+                WError::IsDirectory
+            } else {
+                WError::Unsupported
+            });
+        }
+        let old_size = inode.size;
+        let new_size = core::cmp::max(old_size, end);
+        let start_block = offset / BLOCK_SIZE as u64;
+        let end_block = (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64;
+
+        if self.inline_capable(ino, &inode) && new_size <= MAX_INLINE as u64 {
+            let mut buf = inode.inline_data[..inode.inline_len as usize].to_vec();
+            if buf.len() < new_size as usize {
+                buf.resize(new_size as usize, 0);
+            }
+            let start = offset as usize;
+            buf[start..end as usize].copy_from_slice(data);
+            let now = now_ns();
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            set_inline(inode, &buf)?;
+            stamp(inode, now);
+            self.touch_inode(ino);
+            return Ok(());
+        }
+
+        if inode.inline_len > 0 {
+            self.require_data_space(end_block - start_block + 1)?;
+            self.grow_inline_to_extent(dev, ino)?;
+        }
+
+        let need = end_block - start_block;
+        self.require_data_space(need)?;
+        self.require_meta_space(96 + need / 64)?;
+
+        // Read every partially covered old block before clearing the range.
+        // A write can touch at most two partial edge blocks; a short aligned
+        // write in the middle of one block is also partial and must preserve
+        // the bytes around it.
+        let mut partials: Vec<(u64, Block)> = Vec::new();
+        for logical in start_block..end_block {
+            let block_off = logical * BLOCK_SIZE as u64;
+            let seg_start = core::cmp::max(offset, block_off);
+            let seg_end = core::cmp::min(end, block_off + BLOCK_SIZE as u64);
+            if seg_start != block_off || seg_end != block_off + BLOCK_SIZE as u64 {
+                if partials.len() >= 2 {
+                    return Err(WError::Corrupt);
+                }
+                let old = self.read_block_contents(dev, ino, logical)?;
+                partials.push((logical, old));
+            }
+        }
+
+        self.clear_range(ino, start_block, end_block)?;
+
+        let mut physical: Vec<u64> = Vec::with_capacity(need as usize);
+        match self.alloc_data_run(need) {
+            Ok(run) => {
+                for i in 0..need {
+                    physical.push(run + i);
+                }
+            }
+            Err(WError::NoSpace) => {
+                for _ in 0..need {
+                    physical.push(self.alloc_data_run(1)?);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+
+        let seed = self.seed();
+        let mut crc_first = 0u32;
+        for (i, logical) in (start_block..end_block).enumerate() {
+            let block_off = logical * BLOCK_SIZE as u64;
+            let seg_start = core::cmp::max(offset, block_off);
+            let seg_end = core::cmp::min(end, block_off + BLOCK_SIZE as u64);
+            let mut block: Block = [0u8; BLOCK_SIZE];
+            if let Some((_, old)) = partials.iter().find(|(l, _)| *l == logical) {
+                block = *old;
+            }
+            let local_start = (seg_start - block_off) as usize;
+            let local_end = (seg_end - block_off) as usize;
+            let src_start = (seg_start - offset) as usize;
+            let src_end = (seg_end - offset) as usize;
+            block[local_start..local_end].copy_from_slice(&data[src_start..src_end]);
+            write_block(dev, physical[i], &block).map_err(|_| WError::Io)?;
+            let crc = crc32c_seeded(seed, &block);
+            self.checksums.insert(physical[i], crc);
+            if i == 0 {
+                crc_first = crc;
+            }
+        }
+        let phys_start = physical[0];
+        let contiguous = physical.windows(2).all(|w| w[1] == w[0] + 1);
+        if contiguous {
+            self.insert_new_extent(ino, start_block, phys_start, need as u32, 0, crc_first)?;
+        } else {
+            for (i, logical) in (start_block..end_block).enumerate() {
+                let crc = self.checksums.get(&physical[i]).copied().unwrap_or(0);
+                self.insert_new_extent(ino, logical, physical[i], 1, 0, crc)?;
+            }
+        }
+        let now = now_ns();
+        {
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            inode.size = new_size;
+            inline_clear(inode);
+            stamp(inode, now);
+        }
+        let blocks = self.recompute_blocks(ino);
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.blocks = blocks;
+        }
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    fn read_file_range<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        offset: u64,
+        len: u64,
+    ) -> WResult<Vec<u8>> {
+        let inode = self.inode(ino)?;
+        if offset >= inode.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = core::cmp::min(offset.saturating_add(len), inode.size);
+        let mut out = alloc::vec![0u8; (end - offset) as usize];
+        if inode.inline_len > 0 {
+            let ilen = inode.inline_len as usize;
+            let from = (offset as usize).min(ilen);
+            let n = core::cmp::min(out.len(), ilen - from);
+            out[..n].copy_from_slice(&inode.inline_data[from..from + n]);
+            return Ok(out);
+        }
+        let extents = self.extents_for(ino);
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        for (start, ext) in extents {
+            let ext_end = start + ext.length as u64;
+            let from = core::cmp::max(start, offset / BLOCK_SIZE as u64);
+            let to = core::cmp::min(ext_end, (end + BLOCK_SIZE as u64 - 1) / BLOCK_SIZE as u64);
+            if from >= to {
+                continue;
+            }
+            for logical in from..to {
+                let block_off = logical * BLOCK_SIZE as u64;
+                let copy_start = core::cmp::max(block_off, offset);
+                let copy_end = core::cmp::min(block_off + BLOCK_SIZE as u64, end);
+                if copy_start >= copy_end {
+                    continue;
+                }
+                let phys = ext.physical + (logical - start);
+                if ext.flags & EXTENT_UNWRITTEN == 0 {
+                    read_block(dev, phys, &mut block).map_err(|_| WError::Io)?;
+                    let stored = self.checksums.get(&phys).copied().ok_or(WError::Corrupt)?;
+                    if crc32c_seeded(self.seed(), &block) != stored {
+                        return Err(WError::Corrupt);
+                    }
+                } else {
+                    block = [0u8; BLOCK_SIZE];
+                }
+                let src = (copy_start - block_off) as usize;
+                let dst = (copy_start - offset) as usize;
+                let n = (copy_end - copy_start) as usize;
+                out[dst..dst + n].copy_from_slice(&block[src..src + n]);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn truncate<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        new_size: u64,
+    ) -> WResult<()> {
+        let inode = self.inode(ino)?;
+        if inode.is_dir() {
+            return Err(WError::IsDirectory);
+        }
+        if !inode.is_file() {
+            return Err(WError::Unsupported);
+        }
+        let old_size = inode.size;
+        if new_size == old_size {
+            return Ok(());
+        }
+        let now = now_ns();
+        if new_size < old_size {
+            if new_size <= MAX_INLINE as u64 {
+                let content: Vec<u8> = if new_size == 0 {
+                    Vec::new()
+                } else if inode.inline_len > 0 {
+                    let n = core::cmp::min(new_size as usize, inode.inline_len as usize);
+                    inode.inline_data[..n].to_vec()
+                } else {
+                    self.read_file_range(dev, ino, 0, new_size)?
+                };
+                self.free_all_extents(ino)?;
+                let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+                inline_clear(inode);
+                inode.blocks = 0;
+                inode.size = new_size;
+                set_inline(inode, &content)?;
+                stamp(inode, now);
+                self.touch_inode(ino);
+                return Ok(());
+            }
+            let keep_blocks = file_blocks(new_size);
+            self.clear_range(ino, keep_blocks, u64::MAX / 2)?;
+            let blocks = self.recompute_blocks(ino);
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            inline_clear(inode);
+            inode.size = new_size;
+            inode.blocks = blocks;
+            stamp(inode, now);
+            self.touch_inode(ino);
+            return Ok(());
+        }
+
+        // Growing.
+        self.require_meta_space(64)?;
+        if self.inline_capable(ino, &inode) {
+            if new_size <= MAX_INLINE as u64 {
+                let mut buf = inode.inline_data[..inode.inline_len as usize].to_vec();
+                buf.resize(new_size as usize, 0);
+                let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+                set_inline(inode, &buf)?;
+                stamp(inode, now);
+                self.touch_inode(ino);
+                return Ok(());
+            }
+            if inode.inline_len > 0 {
+                self.require_data_space(1)?;
+                self.grow_inline_to_extent(dev, ino)?;
+            }
+        }
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+        inode.size = new_size;
+        stamp(inode, now);
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Replace a file's contents (truncate then write) as one transaction.
+    pub fn replace<D: BlockDevice>(
+        &mut self,
+        dev: &mut D,
+        ino: u64,
+        data: &[u8],
+    ) -> WResult<()> {
+        let inode = self.inode(ino)?;
+        if inode.is_dir() {
+            return Err(WError::IsDirectory);
+        }
+        if !inode.is_file() {
+            return Err(WError::Unsupported);
+        }
+        let now = now_ns();
+        if data.len() <= MAX_INLINE {
+            self.free_all_extents(ino)?;
+            let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
+            inline_clear(inode);
+            inode.blocks = 0;
+            set_inline(inode, data)?;
+            stamp(inode, now);
+            self.touch_inode(ino);
+            return Ok(());
+        }
+        self.truncate(dev, ino, 0)?;
+        self.write(dev, ino, 0, data)
+    }
+}
