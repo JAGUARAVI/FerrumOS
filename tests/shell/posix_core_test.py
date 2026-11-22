@@ -200,6 +200,9 @@ def main() -> int:
                  ["ARG[0]=/bin/shtool", "ARG[1]=args", "ARG[2]=x"], 0),
                 ("export EXEC_TOKEN=exec-env; exec /bin/shtool getenv EXEC_TOKEN",
                  ["exec-env"], 0),
+                ("/disk/bin/exec-dash /disk/shell/status.sh",
+                 ["BEGIN-status", "t=0", "f=1", "n=1", "sub=7", "ret=3",
+                  "if=0", "END-status"], 5),
                 ("nosuchcommand", [], 127),
             ]
             for script, needles, want in native_cases:

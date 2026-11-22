@@ -3541,6 +3541,48 @@ impl Shell {
         }
     }
 
+    /// Fallback for non-native ELF children: the kernel's native spawn loader
+    /// only accepts static native ET_EXEC images, so dash/coreutils and other
+    /// Linux-ABI ELFs are launched through `SYS_SPAWN_LINUX`.
+    fn spawn_linux_child(
+        &mut self,
+        path: &str,
+        argv: &[String],
+        env: &[String],
+        stdin_fd: i32,
+        stdout_fd: i32,
+        stderr_fd: i32,
+    ) -> Result<u32, String> {
+        let mut a: Vec<ExecString> = Vec::new();
+        for s in argv {
+            a.push(ExecString {
+                ptr: s.as_ptr() as usize,
+                len: s.len(),
+            });
+        }
+        let mut e: Vec<ExecString> = Vec::new();
+        for s in env {
+            e.push(ExecString {
+                ptr: s.as_ptr() as usize,
+                len: s.len(),
+            });
+        }
+        let r = spawn_linux(
+            path.as_bytes(), &a, &e, stdin_fd, stdout_fd, stderr_fd,
+        );
+        if r > 0 {
+            Ok(r as u32)
+        } else {
+            let msg = match r {
+                -3 => "not found",
+                -13 => "permission denied",
+                -8 => "not executable",
+                _ => "linux spawn failed",
+            };
+            Err(format!("{}: {}", path, msg))
+        }
+    }
+
     fn with_std_overrides<F>(&mut self, in_fd: Option<i32>, out_fd: Option<i32>, f: F) -> Flow
     where
         F: FnOnce(&mut Shell) -> Flow,
@@ -3955,7 +3997,16 @@ impl Shell {
         }
         let mut args = vec![name.clone()];
         args.extend(argv.drain(1..));
-        match self.spawn_native(&path, &args, &env, -1, -1, -1) {
+        let spawned = match self.spawn_native(&path, &args, &env, -1, -1, -1) {
+            Ok(pid) => Ok(pid),
+            Err(native_err) => match self.spawn_linux_child(&path, &args, &env, -1, -1, -1) {
+                Ok(pid) => Ok(pid),
+                Err(linux_err) => Err(format!(
+                    "{} (native: {}; linux: {})", name, native_err, linux_err
+                )),
+            },
+        };
+        match spawned {
             Ok(pid) => {
                 let r = sys_wait(pid);
                 self.status = if r < 0 { 127 } else { r as i32 };

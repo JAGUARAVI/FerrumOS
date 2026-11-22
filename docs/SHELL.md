@@ -73,7 +73,7 @@ pipelines, redirections, heredocs, background `&` + `wait`, and `cd`+`PWD`.
 | Pathname expansion | `*`, `?`, `[...]`, ranges, negation, dot-file rule, `SYS_READDIR`, sorted results |
 | Tilde | `~` and `~/...` via `HOME` (not `~user`) |
 | Builtins | `:`, `.`, `break`, `continue`, `cd`, `pwd`, `echo`, `printf`, `export`, `unset`, `set`, `shift`, `test`, `[`, `eval`, `exit`, `return`, `read`, `umask`, `type`, `command`, `wait`, `true`, `false` |
-| External programs | native ELF only, PATH search, argv/envp, inherited stdio |
+| External programs | native static ELF via `SYS_SPAWN_EX`; non-native/Linux ELF via `SYS_SPAWN_LINUX` fallback; PATH search, argv/envp, inherited stdio |
 | `exec` | in-place native image replacement via `SYS_EXEC` with argv/envp; external native ELF only (status 126/127 on failure; builtins/functions cannot replace the shell) |
 
 ### Partial / deliberately approximate
@@ -110,13 +110,13 @@ These are **not** faked and are not claimed as compatibility:
   external native ELF files, with argv/envp and non-`FD_CLOEXEC` descriptor
   survival.  Builtin and function names cannot replace the shell (status 126),
   and a failed exec leaves the old image runnable.
-* **Linux ELF children**: `SYS_SPAWN_LINUX` (57) exists and runs static
-  glibc, the compat fixture and dynamic PIE dash through the Linux ABI
-  (`make test-native-linux`).  The shell does not yet choose it automatically
-  when an external file is a non-native ELF: `find_in_path`/`spawn_native`
-  still use `SYS_SPAWN_EX`, which loads only static native ET_EXEC.  There is
-  no native fork/vfork, and native `SYS_KILL` to a Linux child does not
-  deliver POSIX signals.
+* **Linux ELF children**: the shell tries `SYS_SPAWN_EX` first and falls
+  back to `SYS_SPAWN_LINUX` (57) when the file is not a static native
+  ET_EXEC.  `make test-shell` runs `/disk/shell/status.sh` through
+  `/bin/exec-dash` from the native shell, so real dynamic dash/libc executes
+  as a Linux child and its exit status propagates.  There is no native
+  fork/vfork, and native `SYS_KILL` to a Linux child does not deliver POSIX
+  signals.
 * **`trap` / signals**: no trap table, no `SIGINT`/`SIGTERM` shell handling,
   no `kill` builtin.  Native `SYS_KILL` exists but the shell does not expose
   signals.
