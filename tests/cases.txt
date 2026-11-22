@@ -111,6 +111,12 @@ expect:(?i)(PID|init|shell)
 run /bin/ifconfig
 expect:(?i)(eth0|inet|10\.0\.2\.15)
 
+# Native hostname/uptime base-system tools.
+run /bin/hostname
+expect:(?m)^ferrum$
+run /bin/uptime
+expect:(?i)(up |task)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
