@@ -32,8 +32,10 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 - Linux ABI now includes fork/exec/wait/signals, epoll/eventfd/timerfd,
   select/pselect6, getdents64/*at/statx, AF_INET TCP/UDP client sockets with
   poll/select readiness, glibc `getaddrinfo` (`/etc/hosts` + DNS), wall
-  clock/nanosleep; FFS2 RW has 16/16 write/crash checks. Firefox 160.0.1
-  `--version` runs; headless rendering is still blocked.
+  clock/nanosleep; FFS2 RW has 16/16 write/crash checks and persistent
+  snapshots M2 have 53/53 checks (generation pinning, read-only snapshot
+  mounts, create/delete crash matrix). Firefox 160.0.1 `--version` runs;
+  headless rendering is still blocked.
 
 ## P0 — stabilize and integrate (do first)
 
