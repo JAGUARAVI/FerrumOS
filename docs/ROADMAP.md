@@ -200,7 +200,8 @@ Every driver claim needs a physical-machine log, not only QEMU.
 - SMP is merged (A18) but ring-3 tasks are pinned to the BSP; no load
   balancing, x2APIC, IOAPIC routing or MSI/MSI-X yet.
 - Real Mozilla Firefox 160.0.1 `firefox-bin --version` runs on BIOS and UEFI;
-  headless rendering, Wayland/Hyprland/GTK and Zen do not.
+  headless `about:blank` writes a real PNG.  Arbitrary page rendering, a
+  window, Wayland/Hyprland/GTK and Zen do not.
 - FFS2 kernel read-only, read-write/COW and persistent snapshots are merged;
   DAC credentials/permissions are merged (K-18 M1).  ACLs, xattrs, quotas,
   capabilities, hard links/symlinks, mmap/page cache and kernel fsck repair
