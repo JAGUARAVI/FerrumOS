@@ -70,7 +70,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-nativejs test-dom test-security gui screenshot verify clean distclean help \
-        bench-pipe test-pipe
+        bench-pipe test-pipe test-drm
 
 # ---- primary targets -----------------------------------------------------
 
@@ -306,6 +306,13 @@ test-evdev: $(BIOS_IMG) hostfs
 	@echo "== devtmpfs + evdev input test (q35, virtio-tablet, QMP)"
 	@set -eu; python3 tests/linux/evdev_test.py
 
+# virtio-gpu KMS M1: /dev/dri/card0, raw DRM ioctls, dumb-buffer mmap and a
+# DIRTYFB/PAGE_FLIP commit verified by a QMP screendump.  A second boot without
+# the device proves the VBE console path is untouched.
+test-drm: $(BIOS_IMG) hostfs
+	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
+	@set -eu; python3 tests/drm/drm_test.py
+
 test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"
 	@set -eu; python3 tests/linux/threads_test.py
@@ -528,6 +535,7 @@ help:
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
+	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"

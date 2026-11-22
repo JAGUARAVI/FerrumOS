@@ -20,6 +20,7 @@ mod cpu;
 mod cred;
 mod e1000;
 mod diskfs;
+mod drm;
 mod elf;
 mod evdev;
 mod fat32;
@@ -242,6 +243,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
 
     // xHCI/HID bring-up needs the calibrated TSC for command/event timeouts.
     usb::init();
+
+    // virtio-gpu is optional: without it the VBE console/desktop path is
+    // untouched and devtmpfs simply has no /dev/dri/card0.
+    drm::init();
 
     match unsafe { vfs::init() } {
         Ok(()) => kprintln!(

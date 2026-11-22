@@ -23,10 +23,12 @@ pub const ROLE_TTY: u8 = 6;
 pub const ROLE_CONSOLE: u8 = 7;
 pub const ROLE_PTMX: u8 = 8;
 pub const ROLE_EVDEV: u8 = 9;
+pub const ROLE_DRM: u8 = 10;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
 pub const PARENT_PTS: u8 = 2;
+pub const PARENT_DRI: u8 = 3;
 
 /// Evdev event nodes are assigned after the five fixed devices.
 const FIRST_EVDEV_ID: u8 = 9;
@@ -46,7 +48,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 15] = [
+const DEVICES: [DevInfo; 16] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -62,9 +64,10 @@ const DEVICES: [DevInfo; 15] = [
     DevInfo { name: "event3", parent: PARENT_INPUT, major: 13, minor: 67, mode: 0o20666, role: ROLE_EVDEV, evdev: 3 },
     DevInfo { name: "event4", parent: PARENT_INPUT, major: 13, minor: 68, mode: 0o20666, role: ROLE_EVDEV, evdev: 4 },
     DevInfo { name: "event5", parent: PARENT_INPUT, major: 13, minor: 69, mode: 0o20666, role: ROLE_EVDEV, evdev: 5 },
+    DevInfo { name: "card0", parent: PARENT_DRI, major: 226, minor: 0, mode: 0o20666, role: ROLE_DRM, evdev: NO_EV },
 ];
 
-const _: () = assert!(FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize == DEVICES.len());
+const _: () = assert!(FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 == DEVICES.len());
 
 pub fn info(id: u8) -> Option<&'static DevInfo> {
     DEVICES.get(id as usize)
@@ -117,17 +120,23 @@ pub fn populate() -> Result<(), &'static str> {
     }
     let input = unsafe { vfs::create_dev_dir(dev, b"input") }.ok_or("no /dev/input")?;
     let pts = unsafe { vfs::create_dev_dir(dev, b"pts") }.ok_or("no /dev/pts")?;
+    let dri = unsafe { vfs::create_dev_dir(dev, b"dri") }.ok_or("no /dev/dri")?;
     unsafe {
         vfs::mark_dev_dir(input);
         vfs::mark_dev_dir(pts);
+        vfs::mark_dev_dir(dri);
     }
     for (i, d) in DEVICES.iter().enumerate() {
         if d.role == ROLE_EVDEV && !crate::evdev::present(d.evdev) {
             continue;
         }
+        if d.role == ROLE_DRM && !crate::drm::present() {
+            continue;
+        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
+            PARENT_DRI => dri,
             _ => dev,
         };
         let name = d.name.as_bytes();
@@ -152,6 +161,7 @@ pub fn readiness(id: u8, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_TTY => (false, false, false),
         ROLE_PTMX => (false, false, false),
         ROLE_EVDEV => (crate::evdev::pending(d.evdev, offset), false, false),
+        ROLE_DRM => (false, false, false),
         _ => (false, false, false),
     })
 }

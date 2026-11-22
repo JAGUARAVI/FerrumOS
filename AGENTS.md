@@ -59,9 +59,9 @@ The user's explicit steering for this repository:
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
   `make test-nativejs`,
-  `make test-dom`.
+  `make test-dom`, `make test-drm`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
-  Boa or DOM; run the matching target for the subsystem you changed.
+  Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
   and inject the 3.05 MiB `/disk/bin/js` runtime into FerrumFS; they are not
   part of the embedded initrd. The engine build needs the Rust `rust-src`
@@ -229,10 +229,9 @@ The user's explicit steering for this repository:
   UAS, multiple LUNs or MSI. Polled from the PIT; BAR0 is mapped uncached at
   `0xFFFF_C100_0000_0000`. See also `docs/USB_STORAGE.md`.
 - The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
-  boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~967 KiB
-  and the kernel is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  ~0x1198000 in the 16 MiB-relocated build). Check `nm` after drivers and keep
-  large tables on the heap.
+  boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~1.8 MiB
+  and is linked at 16 MiB with a 64 MiB bound (`__stack_top` ~0x1260000 in
+  this worktree). Check `nm` after drivers and keep large tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
   allocations (`read_cstr`, `sys_read_file`, small `sys_write`,
@@ -308,7 +307,7 @@ The user's explicit steering for this repository:
 - Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
   `kernel/src/` are authoritative.
 - Current: `docs/LINUX_ABI.md`, `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`,
-  `docs/FFS2_KERNEL.md`.
+  `docs/FFS2_KERNEL.md`, `docs/DRM_KMS.md`.
 - Partial/stale: `README.md` (128 KiB stack, mmap range),
   `docs/ARCHITECTURE.md` (128 KiB stack, LBA 2048, mmap range),
   `docs/BUILDING.md` (old LBA 2048 / target list),

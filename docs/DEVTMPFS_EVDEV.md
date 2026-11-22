@@ -143,7 +143,9 @@ exact injection methods it used.
 
 ## Explicit non-goals
 
-No udev/netlink hotplug, no libinput/Wayland compositor, no DRM/KMS/GBM/EGL,
+No udev/netlink hotplug, no libinput/Wayland compositor, no GBM/EGL,
 no VT switching, no input grab, no controlling-terminal/job-control model,
 no line discipline on `/dev/console`, no MT slots, and no claim that X11,
-GTK, Firefox or Zen work.
+GTK, Firefox or Zen work.  A separate bounded virtio-gpu KMS M1 path
+(`/dev/dri/card0`, raw DRM ioctls, dumb-buffer mmap) is documented in
+`docs/DRM_KMS.md`; it does not make evdev a libinput or Wayland stack.

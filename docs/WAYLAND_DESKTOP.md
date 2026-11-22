@@ -105,7 +105,10 @@ Linux-DE milestone. It does not require a DRM driver: it can present through
 6. **DRM/KMS** — `/dev/dri/card0` with `DRM_IOCTL_MODE_GETRESOURCES`,
    `GETCONNECTOR`, `GETCRTC`, `CREATE_DUMB`, `MAP_DUMB`, `ADDFB`,
    `PAGE_FLIP`, plus GEM handles. Hyprland's Aquamarine and wlroots' DRM
-   backend will not initialize without it.
+   backend will not initialize without it.  **M1 exists** (virtio-gpu,
+   resources/connector/CRTC/encoder, dumb mmap, DIRTYFB and synchronous
+   SETCRTC/PAGE_FLIP); see `docs/DRM_KMS.md`.  `ADDFB`/GEM handles, flip
+   events, master/auth, GBM and physical GPU drivers are still missing.
 7. **evdev + udev** — `/dev/input/eventN` with `EVIOCGBIT`/`EVIOCGABS`/
    `EVIOCGRAB`, and a netlink `NETLINK_KOBJECT_UEVENT` source so libinput can
    enumerate devices. A static `/dev` without hotplug is not enough for

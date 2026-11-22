@@ -492,12 +492,13 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
         p4.entries[256] = kp4.entries[256];
         // Driver MMIO windows live in the kernel's high half
         // (e1000 0xFFFF_C000..., xHCI 0xFFFF_C100..., NVMe 0xFFFF_C200...,
-        // AHCI 0xFFFF_C300..., one PML4 slot per 512 GiB).  The PIT polls
-        // virtio-input and xHCI while a Linux task's PML4 is loaded, so those
-        // supervisor mappings must exist in every Linux address space.  The
-        // leaf PTEs are supervisor-only; U/S at the upper levels alone does
+        // AHCI 0xFFFF_C300..., virtio-gpu 0xFFFF_C400..., one PML4 slot per
+        // 512 GiB).  The PIT polls virtio-input and xHCI while a Linux task's
+        // PML4 is loaded, and virtio-gpu commands run in Linux syscalls, so
+        // those supervisor mappings must exist in every Linux address space.
+        // The leaf PTEs are supervisor-only; U/S at the upper levels alone does
         // not make the MMIO reachable from ring 3.
-        for i in 384..=391usize {
+        for i in 384..=392usize {
             p4.entries[i] = kp4.entries[i];
         }
     }
@@ -1125,6 +1126,7 @@ unsafe fn free_user_pml4_range(pml4: u64, start: u64, end: u64) {
 /// and the shared kernel-stack PML4 entry are intentionally left alone.
 pub unsafe fn destroy_low_address_space(pml4: u64) {
     vma_clear(pml4);
+    crate::drm::release_pml4(pml4);
     crate::memfd::unmap_space(pml4);
     let p4 = table(pml4);
     // Low user window: 4..16 MiB.
@@ -2315,6 +2317,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         };
         let mut node = None;
         let mut memfd = None;
+        let mut drm_dev = None;
         let mut file_size = 0u64;
         let mut keep_file: Option<OpenRef> = None;
         if !anon {
@@ -2336,6 +2339,19 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 crate::pipe::FD_MEMFD => {
                     memfd = Some((*open).pipe);
                     file_size = crate::memfd::size((*open).pipe);
+                }
+                crate::pipe::FD_DEV => {
+                    let id = (*open).pipe;
+                    let Some(d) = crate::devfs::info(id) else {
+                        return ENODEV as i64;
+                    };
+                    if d.role != crate::devfs::ROLE_DRM || !crate::drm::present() {
+                        return ENODEV as i64;
+                    }
+                    if flags & MAP_SHARED == 0 {
+                        return EINVAL as i64;
+                    }
+                    drm_dev = Some(id);
                 }
                 _ => return EBADF as i64,
             }
@@ -2368,6 +2384,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // what lets mprotect/fork fill the gaps from the file.
         let track_file = node.is_some() && flags & MAP_SHARED == 0;
         let lazy_file = track_file && len >= 1024 * 1024 && !no_access;
+        if let Some(id) = drm_dev {
+            let r = unsafe { crate::drm::mmap((*t).pml4, id, base, len, off, writable) };
+            drop(keep_file);
+            return r;
+        }
         let end = base + len;
         if fixed { vma_remove_range((*t).pml4, base, end); }
         if track_file {
@@ -7283,6 +7304,7 @@ fn dev_ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     }
     match d.role {
         crate::devfs::ROLE_EVDEV => evdev_ioctl(d.evdev, cmd, arg, pml4),
+        crate::devfs::ROLE_DRM => crate::drm::ioctl_dev(id, cmd, arg, pml4),
         crate::devfs::ROLE_CONSOLE => {
             const TIOCGWINSZ: u32 = 0x5413;
             if cmd == TIOCGWINSZ {
@@ -8248,6 +8270,11 @@ unsafe fn clone_address_space(src: u64) -> Option<u64> {
     }
     // Shared memfd mappings also carry an object-level mapping reference.
     if !crate::memfd::clone_space_refs(src, dst) {
+        destroy_low_address_space(dst);
+        return None;
+    }
+    // A forked child must keep DRM dumb pages alive too.
+    if !crate::drm::fork_pml4(src, dst) {
         destroy_low_address_space(dst);
         return None;
     }

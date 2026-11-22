@@ -132,7 +132,11 @@ KDE require:
   Unix sockets/SCM_RIGHTS (A22), epoll/eventfd (A21).
 - DRM/KMS (`/dev/dri/card0`), dumb buffers, page flip, GBM, EGL/GLES
   (software/llvmpipe initially), and `/dev/input/eventN` evdev + udev
-  netlink.
+  netlink.  **M1 is implemented**: virtio-gpu 1.0, KMS resources/connector/
+  CRTC/encoder, dumb-buffer mmap, DIRTYFB/SETCRTC/flag-less PAGE_FLIP and a
+  QMP-screendump test (`docs/DRM_KMS.md`, `make test-drm`).  Missing for a
+  compositor: GBM/EGL, addfb/GEM/flip events, DRM master/auth, hotplug and
+  physical GPU drivers.
 - libinput/libevdev, libxkbcommon + xkb-data, libseat/logind/D-Bus.
 - GTK3/Pango/Cairo/fontconfig/freetype for Firefox.
 - XWayland/X11 compatibility for legacy apps.
