@@ -367,6 +367,33 @@ commit
             "reader round-trip 100000 bytes; hardlink + reflink + COW",
         )
 
+        # ---- short aligned write preserves the rest of the block -----------
+        img = tmp / "partial.img"
+        mkfs(img, 32)
+        payload = tmp / "payload.bin"
+        payload.write_bytes(b"SHORT-ALIGNED")
+        r = writer(img, f"""
+begin
+create /f
+write /f 0 8192 7
+commit
+begin
+writefile /f 4096 {payload}
+commit
+""")
+        assert_write_ok(r, "partial-block write")
+        assert_clean(img, "partial-block")
+        r = reader_bytes(img, "cat", "f")
+        assert r.returncode == 0, r.stderr.decode()
+        assert len(r.stdout) == 8192
+        assert r.stdout[4096:4096 + 13] == b"SHORT-ALIGNED"
+        assert r.stdout[4096 + 13:8192] == bytes(
+            ((4096 + i) * 31 + 7) & 0xFF for i in range(13, 8192 - 4096)
+        )
+        assert r.stdout[:4096] == bytes(((i * 31 + 7) & 0xFF) for i in range(4096))
+        pass_("short aligned write preserves the rest of the block",
+              "offset 4096 in a two-block extent")
+
         # ---- deterministic writer bytes ------------------------------------
         det_a = tmp / "det-a.img"
         det_b = tmp / "det-b.img"

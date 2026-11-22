@@ -29,15 +29,6 @@ fn identity(sb: &Superblock) -> (u64, [u8; 16], u32, u8, u32, u64) {
     )
 }
 
-fn slot_lba(slot: usize) -> u64 {
-    if slot < PRIMARY_SLOTS as usize {
-        slot as u64
-    } else {
-        // The backup ring is located by the total block count, which is read
-        // from slot 0 below before any backup slot is addressed.
-        0
-    }
-}
 
 /// Strict writable-mount scan.  Returns the selected superblock only if all
 /// eight slots are valid, each primary/backup pair is byte-identical, and every
@@ -71,8 +62,6 @@ pub fn scan_strict<D: BlockDevice>(dev: &mut D) -> WResult<Superblock> {
             .map_err(|_| WError::Corrupt)?;
         decoded[idx] = Some(Superblock::decode(&raw[idx]).map_err(|_| WError::Corrupt)?);
     }
-    let _ = slot_lba;
-
     for i in 0..PRIMARY_SLOTS as usize {
         if raw[i] != raw[i + PRIMARY_SLOTS as usize] {
             return Err(WError::Corrupt);

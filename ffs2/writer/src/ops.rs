@@ -283,9 +283,9 @@ fn read_block_contents<D: BlockDevice>(
     logical: u64,
 ) -> WResult<Block> {
     let mut block: Block = [0u8; BLOCK_SIZE];
-    if let Some(ext) = state.extent_at(ino, logical) {
+    if let Some((start, ext)) = state.extent_span_at(ino, logical) {
         if ext.flags & EXTENT_UNWRITTEN == 0 {
-            read_block(dev, ext.physical, &mut block)?;
+            read_block(dev, ext.physical + (logical - start), &mut block)?;
         }
     }
     Ok(block)

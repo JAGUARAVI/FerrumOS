@@ -482,6 +482,7 @@ help:
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
+	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"

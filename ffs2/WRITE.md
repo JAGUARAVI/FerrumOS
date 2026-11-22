@@ -258,11 +258,16 @@ The run performs:
   commit-barrier flush);
 * the original Python read-only suite: 21 checks, including the deterministic
   mkfs SHA-256 and the original corruption matrix;
-* the new Python write suite: 17 checks (deterministic writer bytes, basic
-  operations, ENOSPC matrix, bad CRC, torn node, free/alloc overlap,
-  directory-to-free-inode, duplicate extent, refcount mismatch, orphan,
-  refcount repair, torn/mismatched superblock recovery, ring repair,
-  read-only-feature and read-only-flag mount refusal, 250-image fsck fuzz);
+* the new Python write suite: 18 checks (deterministic writer bytes, basic
+  operations, a short aligned partial-block overwrite, ENOSPC matrix, bad CRC,
+  torn node, free/alloc overlap, directory-to-free-inode, duplicate extent,
+  refcount mismatch, orphan, refcount repair, torn/mismatched superblock
+  recovery, ring repair, read-only-feature and read-only-flag mount refusal,
+  250-image fsck fuzz);
+* the kernel M1 suite (`tests/fs/ffs2_rw_test.py`, `make test-ffs2-rw`):
+  15 checks covering write/offset/truncate/create/mkdir/unlink/rmdir,
+  remount, read-only immutability and five power-cut stages, each followed by
+  host strict fsck, exact read-back and a further host writer commit;
 * `tests/ffs2/perf.py`: the host performance sanity below.
 
 The original `tests/ffs2/test_ffs2.py` still passes unchanged. Deterministic

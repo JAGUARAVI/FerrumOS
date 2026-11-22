@@ -499,6 +499,19 @@ impl State {
         self.extents.get(&(ino, logical)).copied()
     }
 
+    /// Extent containing `logical`, including blocks inside a multi-block
+    /// extent.  `extent_at` remains the exact-key lookup used for hole tests.
+    pub fn extent_span_at(&self, ino: u64, logical: u64) -> Option<(u64, Extent)> {
+        let ((_, start), _) = self.extents.range((ino, 0)..=(ino, logical)).next_back()?;
+        let start = *start;
+        let ext = *self.extents.get(&(ino, start))?;
+        if logical < start + ext.length as u64 {
+            Some((start, ext))
+        } else {
+            None
+        }
+    }
+
     /// Number of bytes of a block that are visible, given the file size.
     pub fn file_blocks(size: u64) -> u64 {
         if size == 0 {

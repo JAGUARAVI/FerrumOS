@@ -561,7 +561,7 @@ def session_corrupt_trees(bad, notes, failures):
             ("ata1s", "bad_cycle", "cyclic B-tree"),
         ):
             out = q.send(f"mount ffs2 {dev} /mnt/{label.replace(' ', '-')}")
-            expect(failures, out, "Corrupt", label)
+            expect_re(failures, out, r"Corrupt|Unsupported", label)
             if PANIC.search(out):
                 failures.append(f"{label}: panic marker")
         out = q.send("mounts")

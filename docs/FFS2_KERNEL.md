@@ -275,6 +275,21 @@ rw mount must return `EROFS` while an explicit ro mount reads, the five crash
 stages, strict fsck after each image, exact host read-back, and host
 `ffs2-write` acceptance.
 
+Evidence (2026-11-22, TCG, no KVM):
+
+* `make test`: 12/12 BIOS and 12/12 UEFI.
+* `make test-ffs2`: read-only matrix 7/7 PASS; read-write/crash 16/16 PASS.
+* Crash matrix: stages 1, 2 and 3 old generation (gen 11), stage 5 new
+  generation (gen 12), stage 4 torn pair refused strictly, `--recover`
+  selected the new generation, `--repair-ring` restored strict 8/8.
+* Write scenarios advanced generations 11 -> 12 -> 13/14 -> 18 with clean
+  host fsck, exact `ffs2-read cat`, and a further host `ffs2-write` commit
+  after every scenario. A first commit logged
+  `gen=12 seq=11 slot=3 +meta=5 -freed=5 free=16108 ms=176`.
+* Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
+  18/18 checks, including the new short-aligned partial-block regression.
+  The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
+
 ## Honest gaps
 
 * **Snapshots** are format-reserved; `oldest_live_gen` is written but no

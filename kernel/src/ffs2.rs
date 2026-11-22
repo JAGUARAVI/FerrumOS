@@ -427,7 +427,8 @@ impl Fs2 {
     }
 
     /// True when the selected superblock has the error flag or the format
-    /// asked for a read-only view.  Mount is read-only either way.
+    /// asked for a read-only view.  A writable mount refuses these at mount
+    /// time; a read-only mount is the recovery path.
     pub fn dirty_or_ro_hint(&self) -> bool {
         self.sb.flags & (FLAG_ERROR | FLAG_READ_ONLY) != 0 || self.sb.requires_unknown_ro()
     }

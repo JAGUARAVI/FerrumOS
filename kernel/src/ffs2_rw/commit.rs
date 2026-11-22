@@ -56,6 +56,9 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     }
     let generation = state.commit_generation()?;
     let seed = state.seed();
+    if state.final_free().range_count() > super::MAX_FREE_RANGES {
+        return Err(WError::NoSpace);
+    }
     let mut stats = CommitStats {
         generation,
         free_blocks: 0,

@@ -108,6 +108,9 @@ impl Writer {
 
     pub fn create(&mut self, parent: u64, name: &[u8], mode: u32) -> WResult<u64> {
         self.require_meta_space(64)?;
+        if self.inodes.len() >= super::MAX_INODES || self.dirs.len() >= super::MAX_DIRENTS {
+            return Err(WError::NoSpace);
+        }
         validate_name(name)?;
         self.parent_dir(parent)?;
         let hash = self.hash_name(name);
@@ -132,6 +135,9 @@ impl Writer {
 
     pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> WResult<u64> {
         self.require_meta_space(64)?;
+        if self.inodes.len() >= super::MAX_INODES || self.dirs.len() >= super::MAX_DIRENTS {
+            return Err(WError::NoSpace);
+        }
         validate_name(name)?;
         self.parent_dir(parent)?;
         let hash = self.hash_name(name);
@@ -287,6 +293,9 @@ impl Writer {
         } else {
             0
         };
+        if !self.extents.contains_key(&(ino, start)) && self.extents.len() >= super::MAX_EXTENTS {
+            return Err(WError::NoSpace);
+        }
         self.extents
             .insert((ino, start), Extent::new(phys, len, flags, checksum));
         self.touch_extent(ino, start);
@@ -462,6 +471,9 @@ impl Writer {
         let need = end_block - start_block;
         self.require_data_space(need)?;
         self.require_meta_space(96 + need / 64)?;
+        if self.checksums.len().saturating_add(need as usize) > super::MAX_CHECKSUM_BLOCKS {
+            return Err(WError::NoSpace);
+        }
 
         // Read every partially covered old block before clearing the range.
         // A write can touch at most two partial edge blocks; a short aligned
