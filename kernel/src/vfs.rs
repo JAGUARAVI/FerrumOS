@@ -631,6 +631,71 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Rename or move `old` to `new` on one filesystem.  Existing files at the
+/// destination are replaced; directories are not replaced.  The VFS node
+/// cache is updated so an open node remains valid across the rename.
+pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
+    let mut ob = [0u8; PATH_MAX];
+    let mut nb = [0u8; PATH_MAX];
+    let on = normalize_into(old, &mut ob)?;
+    let nn = normalize_into(new, &mut nb)?;
+    let idx = lookup_norm(&ob[..on])?;
+    if idx == 0 {
+        return Err(Error::Busy);
+    }
+    let (sp, sname) = lookup_parent_norm(&ob[..on])?;
+    let (dp, dname) = lookup_parent_norm(&nb[..nn])?;
+    if dname.len() >= NAME_MAX {
+        return Err(Error::NameTooLong);
+    }
+    let sm = nodes_at![sp as usize].mount_id;
+    let dm = nodes_at![dp as usize].mount_id;
+    if sm != dm {
+        return Err(Error::CrossDevice);
+    }
+    if sm == 0 {
+        // Memfs/initrd tree: only same-directory renames are supported.
+        if sp != dp {
+            return Err(Error::Unsupported);
+        }
+        if let Some(dst) = find_child(dp, dname) {
+            if dst != idx {
+                return Err(Error::Exists);
+            }
+        }
+        let n = &mut nodes_at![idx as usize];
+        n.name = [0; NAME_MAX];
+        n.name[..dname.len()].copy_from_slice(dname);
+        return Ok(());
+    }
+    if mount::root_node(sm) == Some(idx) {
+        return Err(Error::Busy);
+    }
+    // POSIX rename replaces a non-directory destination.  The FAT/FerrumFS
+    // entry is created first; if that fails the destination has already been
+    // removed, which is the non-atomic edge of this implementation.
+    if let Ok(dst) = lookup_norm(&nb[..nn]) {
+        if dst != idx {
+            if is_dir(dst) {
+                return Err(Error::Exists);
+            }
+            unlink_result(new)?;
+        }
+    }
+    mount::rename(
+        sm,
+        nodes_at![sp as usize].file_id,
+        sname,
+        nodes_at![dp as usize].file_id,
+        dname,
+    )?;
+    let n = &mut nodes_at![idx as usize];
+    n.parent = dp;
+    n.name = [0; NAME_MAX];
+    n.name[..dname.len()].copy_from_slice(dname);
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Mount / umount API used by the shell and syscalls
 // ---------------------------------------------------------------------------

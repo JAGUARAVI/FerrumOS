@@ -579,9 +579,9 @@ deliberately small:
 * `/tmp` and `/dev` are created at init and are heap-backed; `/disk` is the
   FerrumFS mount and its nodes carry `backend = 1` plus the FerrumFS inode
   number, so `read_at`/`write_node` go through the ATA block device;
-* `lookup`, `mkdir_p`, `create_file_p`, `unlink`, `read_at` and `write_node`
-  are the operations; there is no rename, no permissions, no timestamps, no
-  hard links, no symlinks.
+* `lookup`, `mkdir_p`, `create_file_p`, `unlink`, `rename_result`, `read_at`
+  and `write_node` are the operations; there are no permissions, timestamps,
+  hard links or symlinks.
 
 The initrd format is in [INITRD_FORMAT.md](INITRD_FORMAT.md): a 24-byte header
 (`"FERRINIT"`, version 1, entry count, reserved) followed by 88-byte entries

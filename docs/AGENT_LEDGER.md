@@ -22,7 +22,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A11 | Boa on Linux ABI | merged | ES2024 14 checks, 3.93 MiB static | Boa needs std; not no_std |
 | A12 | Native Boa + DOM | merged | 3.05 MiB `/disk/bin/js` no ABI; M0–M3; `test-nativejs`/`test-dom` | M4 live page scripts partial (file DOM bridge); no Intl/Temporal/TLS |
 | A13 | ABI vs native perf | merged | Linux open −45%, write1 −38%, read −27%, clock −37%; native SYS_OPEN bug fixed | Native still slower than Linux raw syscalls; A17 follows |
-| A14 | VFS mount + FAT32 + block layer | **merged** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash, no GPT/rename/LFN create, ext2 unsupported |
+| A14 | VFS mount + FAT32 + block layer | **merged** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash; GPT + FAT32 LFN create/rename added later; ext2 unsupported |
 | A15 | FerrumFS2 design review | merged (design) | 35 findings; v2 design corrected | None; doc only |
 | A16 | FFS2 host core | merged | mkfs/reader/fsck, CRC/B-tree/extents, 21 corruption checks | No kernel mount, write/COW/crash, snapshots, permissions |
 | A17 | Native fast syscalls + vDSO | merged | vDSO getpid 17–58× cheaper; raw v2 ≈ Linux; `int 0x80` still 2.7–5.1× slower | ABI v2 wrappers; vDSO page layout; raw int cannot beat syscall |

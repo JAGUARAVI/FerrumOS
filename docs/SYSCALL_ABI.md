@@ -133,6 +133,7 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 39 | mount | source ptr/len, target ptr/len, flags | 0 / negative errno |
 | 40 | umount | target ptr/len | 0 / negative errno |
 | 41 | mounts | `MountInfo` array ptr, max entries | entry count |
+| 42 | rename | old ptr/len, new ptr/len | 0 / negative errno |
 
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe
@@ -199,7 +200,8 @@ graphical path.
   when the CPU supports them.
 * There is no `fork`, `execve`, or demand paging; spawn is the
   process-creation primitive and `brk`/`mmap` are the memory primitives.
-  IPv4/TCP/UDP are available through syscalls 33-38.
+  IPv4/TCP/UDP are available through syscalls 33-38; mount management is
+  39-41 and rename is 42.
 * Native `write` (nr 1) serves fds 0/1/2, pipes and sockets; regular files use
   path-based `write_file` (nr 31) or Linux-style fd writes under the Linux
   ABI.

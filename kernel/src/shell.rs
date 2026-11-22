@@ -320,6 +320,18 @@ fn execute(text: &str) {
                 crate::kprintln!("rm: missing path");
             }
         }
+        "mv" => {
+            if n == 3 {
+                unsafe {
+                    match vfs::rename_result(args[1], args[2]) {
+                        Ok(()) => crate::kprintln!("mv: {} -> {}", args[1], args[2]),
+                        Err(e) => crate::kprintln!("mv: {:?}", e),
+                    }
+                }
+            } else {
+                crate::kprintln!("mv: usage: mv <source> <destination>");
+            }
+        }
         "run" => {
             if n > 1 {
                 let args_in = &args[1..n];

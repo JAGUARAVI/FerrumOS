@@ -1177,6 +1177,152 @@ impl Fat32 {
         Ok(())
     }
 
+    pub fn rename(
+        &mut self,
+        src_parent: FileId,
+        src_name: &[u8],
+        dst_parent: FileId,
+        dst_name: &[u8],
+    ) -> Result<(), FatError> {
+        if self.dev.is_read_only() {
+            return Err(FatError::ReadOnly);
+        }
+        for name in [src_name, dst_name] {
+            if name.is_empty() || name.len() > 255 || name == b"." || name == b".." {
+                return Err(FatError::InvalidName);
+            }
+        }
+        let src = self.lookup(src_parent, src_name)?;
+        if src.id == ROOT_ID {
+            return Err(FatError::InvalidName);
+        }
+        let spc = self.dir_cluster_of(src_parent)?;
+        let dpc = self.dir_cluster_of(dst_parent)?;
+        if spc == dpc && src.name_bytes() == dst_name {
+            return Ok(());
+        }
+        // The destination may resolve to the source itself (case-only rename
+        // or an 8.3 alias); anything else is an existing entry.
+        if let Ok(other) = self.lookup(dst_parent, dst_name) {
+            if other.id != src.id {
+                return Err(FatError::Exists);
+            }
+        }
+        if src.is_dir() && self.reaches(dpc, src.first_cluster)? {
+            return Err(FatError::InvalidName);
+        }
+        let plan = self.name_plan(dpc, dst_name)?;
+        let needed = plan.lfn_count + 1;
+        if needed > self.entries_per_cluster() {
+            return Err(FatError::NameTooLong);
+        }
+        let old_slots = src.id.index - src.slot_start + 1;
+
+        // Same directory and the existing slot run is large enough: rewrite
+        // the LFN entries and SFN in place, then delete any surplus slots.
+        if spc == dpc && needed <= old_slots {
+            for i in 0..plan.lfn_count {
+                let e = Fat32::write_lfn(dst_name, plan.lfn_count, i, plan.checksum);
+                self.write_slot(spc, src.slot_start + i, &e)?;
+            }
+            let sfn = Fat32::encode_sfn(
+                &plan.sfn,
+                src.attr,
+                src.first_cluster,
+                src.size,
+                self.wtime,
+                self.wdate,
+            );
+            self.write_slot(spc, src.slot_start + plan.lfn_count, &sfn)?;
+            if needed < old_slots {
+                self.mark_free_slots(spc, src.slot_start + needed, old_slots - needed)?;
+            }
+            self.dirty = true;
+            return Ok(());
+        }
+
+        // New slot run or a different parent: create the destination entry
+        // first, update a directory's `..`, then delete the source entry.
+        // The cluster chain itself is not copied or reallocated.
+        let start = self.find_free_run(dpc, needed)?;
+        let mut written = 0u32;
+        for i in 0..plan.lfn_count {
+            let e = Fat32::write_lfn(dst_name, plan.lfn_count, i, plan.checksum);
+            if let Err(err) = self.write_slot(dpc, start + i, &e) {
+                let _ = self.mark_free_slots(dpc, start, written);
+                return Err(err);
+            }
+            written += 1;
+        }
+        let sfn = Fat32::encode_sfn(
+            &plan.sfn,
+            src.attr,
+            src.first_cluster,
+            src.size,
+            self.wtime,
+            self.wdate,
+        );
+        if let Err(err) = self.write_slot(dpc, start + plan.lfn_count, &sfn) {
+            let _ = self.mark_free_slots(dpc, start, written);
+            return Err(err);
+        }
+        written += 1;
+        if src.is_dir() && spc != dpc {
+            let dotdot_cluster = if dpc == self.root_cluster { 0 } else { dpc };
+            let dotdot = Fat32::encode_sfn(
+                &*b"..         ",
+                ATTR_DIRECTORY,
+                dotdot_cluster,
+                0,
+                self.wtime,
+                self.wdate,
+            );
+            if let Err(err) = self.write_slot(src.first_cluster, 1, &dotdot) {
+                let _ = self.mark_free_slots(dpc, start, written);
+                return Err(err);
+            }
+        }
+        if let Err(err) = self.mark_free_slots(spc, src.slot_start, old_slots) {
+            let _ = self.mark_free_slots(dpc, start, written);
+            return Err(err);
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// First-cluster of a directory's `..` entry (0 at the root).
+    fn dir_dotdot(&mut self, dir_cluster: u32) -> Result<u32, FatError> {
+        let mut parent = 0u32;
+        self.scan_dir(dir_cluster, |e| {
+            if e.name_bytes() == b".." {
+                parent = e.first_cluster;
+                false
+            } else {
+                true
+            }
+        })?;
+        Ok(parent)
+    }
+
+    /// True when `cluster` is `ancestor` or below it, walking `..`.
+    fn reaches(&mut self, mut cluster: u32, ancestor: u32) -> Result<bool, FatError> {
+        let mut guard = 0u32;
+        while cluster != 0 {
+            if cluster == ancestor {
+                return Ok(true);
+            }
+            if guard > self.cluster_count {
+                return Err(FatError::Corrupt);
+            }
+            guard += 1;
+            if cluster == self.root_cluster {
+                return Ok(false);
+            }
+            cluster = self.dir_dotdot(cluster)?;
+        }
+        Ok(false)
+    }
+
     pub fn free_bytes(&self) -> u64 {
         self.free_clusters as u64 * self.cluster_bytes() as u64
     }

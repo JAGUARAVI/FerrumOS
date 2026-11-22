@@ -745,6 +745,7 @@ pub const SYS_GUI: usize = 27;
 pub const SYS_PS: usize = 28;
 pub const SYS_MKDIR: usize = 29;
 pub const SYS_UNLINK: usize = 30;
+pub const SYS_RENAME: usize = 42;
 pub const SYS_WRITE_FILE: usize = 31;
 pub const SYS_SHUTDOWN: usize = 32;
 pub const SYS_SOCKET: usize = 33;
@@ -1043,6 +1044,18 @@ pub fn mkdir(path: &[u8]) -> isize {
 
 pub fn unlink(path: &[u8]) -> isize {
     unsafe { syscall2(SYS_UNLINK, path.as_ptr() as usize, path.len()) }
+}
+
+pub fn rename(old: &[u8], new: &[u8]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_RENAME,
+            old.as_ptr() as usize,
+            old.len(),
+            new.as_ptr() as usize,
+            new.len(),
+        )
+    }
 }
 
 pub fn write_file(path: &[u8], data: &[u8]) -> isize {

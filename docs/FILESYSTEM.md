@@ -192,9 +192,11 @@ Read/write driver for FAT32 with VFAT long names:
   Mount walks the complete root chain and validates every root entry, so a
   cyclic root chain or an out-of-range start cluster is rejected before the
   volume becomes visible; read/free/scan loops also stop on self/2-cycles.
-* The driver has no rename, no FAT12/16, no exFAT, no UTF-16 names, no
-  `fsync` of individual directory entries, and no journal.  `fsck.vfat -n`
-  is the external validation used by the tests.
+* The driver supports same-directory and cross-directory rename, including
+  LFN slot growth/shrink, directory `..` updates and non-directory destination
+  replacement; it still has no FAT12/16, no exFAT, no UTF-16 names, no
+  per-entry `fsync`, and no journal.  `fsck.vfat -n` is the external
+  validation used by the tests.
 
 ## Test coverage
 

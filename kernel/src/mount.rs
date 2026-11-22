@@ -56,6 +56,7 @@ pub enum Error {
     TooLarge,
     Invalid,
     NotMounted,
+    CrossDevice,
 }
 
 /// Linux-style negative errno values shared with the native syscall ABI.
@@ -78,6 +79,7 @@ pub fn errno(e: Error) -> i64 {
         Error::TooLarge => -27,
         Error::Invalid => -22,
         Error::NotMounted => -22,
+        Error::CrossDevice => -18,
     }
 }
 
@@ -865,6 +867,47 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
             }
             FsImpl::Fat(fs) => {
                 fs.unlink(from_fat_id(parent), name).map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
+            FsImpl::Ffs2(_) => return Err(Error::ReadOnly),
+            FsImpl::None => return Err(Error::NotMounted),
+        }
+        Ok(())
+    }
+}
+
+pub fn rename(
+    mount: u8,
+    src_parent: u64,
+    src_name: &[u8],
+    dst_parent: u64,
+    dst_name: &[u8],
+) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => {
+                let s = core::str::from_utf8(src_name).map_err(|_| Error::InvalidName)?;
+                let d = core::str::from_utf8(dst_name).map_err(|_| Error::InvalidName)?;
+                fs.rename(src_parent as u32, s, dst_parent as u32, d)
+                    .map_err(Error::from)?;
+                fs.sync().map_err(Error::from)?;
+            }
+            FsImpl::Fat(fs) => {
+                fs.rename(
+                    from_fat_id(src_parent),
+                    src_name,
+                    from_fat_id(dst_parent),
+                    dst_name,
+                )
+                .map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
             FsImpl::Ffs2(_) => return Err(Error::ReadOnly),

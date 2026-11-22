@@ -50,6 +50,7 @@ const SYS_NETINFO: u64 = 38;
 const SYS_MOUNT: u64 = 39;
 const SYS_UMOUNT: u64 = 40;
 const SYS_MOUNTS: u64 = 41;
+const SYS_RENAME: u64 = 42;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -278,6 +279,7 @@ unsafe fn dispatch_raw(
             SYS_MOUNT => sys_mount(a, b as usize, c, d as usize, e),
             SYS_UMOUNT => sys_umount(a, b as usize),
             SYS_MOUNTS => sys_mounts(a, b as usize),
+            SYS_RENAME => sys_rename(a, b as usize, c, d as usize),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -1007,6 +1009,35 @@ unsafe fn sys_unlink(path_ptr: u64, path_len: usize) -> i64 {
     };
     match unsafe { vfs::unlink_result(path) } {
         Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_rename(
+    old_ptr: u64,
+    old_len: usize,
+    new_ptr: u64,
+    new_len: usize,
+) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let oldbuf = match user::read_user_path(pml4, old_ptr, old_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let newbuf = match user::read_user_path(pml4, new_ptr, new_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let old = match core::str::from_utf8(&oldbuf[..old_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let new = match core::str::from_utf8(&newbuf[..new_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match unsafe { vfs::rename_result(old, new) } {
+        Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
 }

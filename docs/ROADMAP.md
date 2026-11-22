@@ -100,7 +100,8 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
    hotplug/rescan remain future work.
 6. **Maturity gaps**: journal vs COW decision is settled (COW metadata);
    fsck host-only; no online repair; no RAID/multi-device; no encryption/dedup
-   in v1. FAT32 lacks rename/exFAT/FAT12/16 and non-ASCII LFN creation.
+   in v1. FAT32 rename (same/cross-directory, LFN-preserving) is implemented; it still
+   lacks exFAT/FAT12/16 and non-ASCII LFN creation.
 
 ## P3 — desktop environments / Wayland
 
