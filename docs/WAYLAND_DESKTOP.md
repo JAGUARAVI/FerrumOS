@@ -6,7 +6,8 @@ run on FerrumOS today.** The working desktop is the in-tree, ring-3
 compositor and cannot host Linux desktop binaries.
 
 Updated 2026-11-22: the Unix-socket/memfd/PTY/epoll blockers and the
-evdev/devtmpfs layer are **merged**; DRM/KMS M1 is in progress.  None of that
+evdev/devtmpfs layer are **merged**; DRM/KMS M1 (dumb buffers/page flip) is
+merged.  None of that
 makes Wayland or Hyprland run yet: there is still no GBM/EGL, libinput
 session, D-Bus/logind, wl_shm compositor or DRM userspace library on the
 image.
@@ -134,7 +135,7 @@ be called done.
 | G2 | Unix sockets + memfd | **PASS** — two Linux processes exchange a 1 MiB `memfd` over `AF_UNIX` with `SCM_RIGHTS` |
 | G3 | epoll/eventfd/timerfd | **PASS** — one process multiplexes a pipe, timer and socket; no busy loop |
 | G4 | evdev + udev | evdev **PASS and merged** (`2114fb5e`); udev/netlink still absent |
-| G5 | DRM dumb buffer | **in progress** — ioctl test must create a 1024x768 dumb buffer, map it, and page-flip a pattern |
+| G5 | DRM dumb buffer | **PASS and merged** (`5e13e1c6`) — virtio-gpu 1280x800 dumb buffer, mmap, SETCRTC/DIRTYFB/flip, QMP-verified quadrants |
 | G6 | minimal Wayland compositor | not started — `weston-simple-shm` (or a wl_shm test client) connects over `$XDG_RUNTIME_DIR/wayland-0` and draws |
 | G7 | Weston/Sway | not started — compositor starts headless, then with the DRM backend, at 1024x768 |
 | G8 | GTK3 | not started — `gtk3-demo` or a GTK hello window maps and paints |
