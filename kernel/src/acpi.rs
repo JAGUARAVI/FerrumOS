@@ -46,6 +46,25 @@ fn checksum(bytes: &[u8]) -> bool {
     sum == 0
 }
 
+/// The LAPIC page must be page aligned, inside the identity-mapped physical
+/// range and not inside usable RAM.  A malformed MADT override must fall back
+/// to the architectural default (0xFEE00000), not point the kernel at a
+/// random physical page.
+fn valid_lapic_base(base: u64) -> bool {
+    base >= 0x1000
+        && base & 0xfff == 0
+        && base
+            .checked_add(0x1000)
+            .map_or(false, |end| end <= vmm::PHYS_MAX)
+        && !crate::pmm::overlaps_usable(base, base + 0x1000)
+}
+
+/// xAPIC ICR destinations are 8-bit and 0xff is the broadcast ID, so only
+/// 0x00..=0xfe can name one CPU in the forced-xAPIC path.
+pub fn apic_id_addressable(id: u32) -> bool {
+    id < 0xff
+}
+
 pub(crate) fn extent_ok(addr: u64, len: usize) -> bool {
     addr != 0
         && len > 0
@@ -119,6 +138,40 @@ unsafe fn table_at(addr: u64) -> Option<(&'static [u8], u32)> {
     Some((slice, len as u32))
 }
 
+/// Walk an XSDT/RSDT and return the physical address of the first table whose
+/// four-byte signature matches.  The root table signature, length, extent and
+/// checksum are all validated before any entry is dereferenced.
+unsafe fn search_sdt(root: u64, entry_size: usize, wanted: &[u8; 4]) -> Option<u64> {
+    if root == 0 || root.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
+        return None;
+    }
+    let header = vmm::phys_to_virt(root) as *const u8;
+    let length = core::ptr::read_unaligned(header.add(4) as *const u32) as usize;
+    if length < 36 || length > 1024 * 1024 || !extent_ok(root, length) {
+        return None;
+    }
+    let table = core::slice::from_raw_parts(header, length);
+    let root_sig = if entry_size == 8 { b"XSDT" } else { b"RSDT" };
+    if &table[0..4] != root_sig || !checksum(table) {
+        return None;
+    }
+    let mut off = 36;
+    while off + entry_size <= length {
+        let entry = if entry_size == 8 {
+            core::ptr::read_unaligned(header.add(off) as *const u64)
+        } else {
+            core::ptr::read_unaligned(header.add(off) as *const u32) as u64
+        };
+        if let Some((t, _)) = table_at(entry) {
+            if &t[0..4] == wanted {
+                return Some(entry);
+            }
+        }
+        off += entry_size;
+    }
+    None
+}
+
 unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     if rsdp == 0 || rsdp.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
         return None;
@@ -133,7 +186,8 @@ unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
         return None;
     }
     let revision = *p.add(15);
-    let (xsdt, use_xsdt) = if revision >= 2 {
+    let rsdt = core::ptr::read_unaligned(p.add(16) as *const u32) as u64;
+    if revision >= 2 {
         let len = core::ptr::read_unaligned(p.add(20) as *const u32) as usize;
         if len < 36 || len > 4096 || !extent_ok(rsdp, len) {
             return None;
@@ -142,41 +196,13 @@ unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
         if !checksum(full) {
             return None;
         }
-        (
-            core::ptr::read_unaligned(p.add(24) as *const u64),
-            true,
-        )
-    } else {
-        (core::ptr::read_unaligned(p.add(16) as *const u32) as u64, false)
-    };
-    if xsdt == 0 || xsdt.checked_add(36).map_or(true, |e| e > vmm::PHYS_MAX) {
-        return None;
-    }
-    let header = vmm::phys_to_virt(xsdt) as *const u8;
-    let length = core::ptr::read_unaligned(header.add(4) as *const u32) as usize;
-    if length < 36 || length > 1024 * 1024 || !extent_ok(xsdt, length) {
-        return None;
-    }
-    let table = core::slice::from_raw_parts(header, length);
-    if !checksum(table) {
-        return None;
-    }
-    let entry_size = if use_xsdt { 8 } else { 4 };
-    let mut off = 36;
-    while off + entry_size <= length {
-        let entry = if use_xsdt {
-            core::ptr::read_unaligned(header.add(off) as *const u64)
-        } else {
-            core::ptr::read_unaligned(header.add(off) as *const u32) as u64
-        };
-        if let Some((t, _)) = table_at(entry) {
-            if &t[0..4] == signature {
-                return Some(entry);
-            }
+        let xsdt = core::ptr::read_unaligned(p.add(24) as *const u64);
+        // A corrupt XSDT must not hide a valid RSDT.
+        if let Some(t) = search_sdt(xsdt, 8, signature) {
+            return Some(t);
         }
-        off += entry_size;
     }
-    None
+    search_sdt(rsdt, 4, signature)
 }
 
 unsafe fn push_apic(id: u32, x2: bool, enabled: bool) {
@@ -201,7 +227,7 @@ unsafe fn parse_madt(rsdp: u64) {
     }
     MADT_FOUND = true;
     let hdr_lapic = core::ptr::read_unaligned(p.add(36) as *const u32) as u64;
-    if hdr_lapic != 0 {
+    if valid_lapic_base(hdr_lapic) {
         LAPIC_BASE = hdr_lapic & 0xffff_f000;
     }
     let mut off = 44;
@@ -213,11 +239,13 @@ unsafe fn parse_madt(rsdp: u64) {
             break;
         }
         match kind {
-            // Processor Local APIC.
+            // Processor Local APIC.  ACPI 6.x: flags bit 0 is the Enabled
+            // bit; a disabled entry must never be started just because a
+            // vendor left the rest of the field zero.
             0 if entry_len >= 8 => {
                 let id = *p.add(off + 3) as u32;
                 let flags = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
-                let on = flags & 1 != 0 || flags == 0;
+                let on = flags & 1 != 0;
                 if on {
                     count += 1;
                 }
@@ -227,7 +255,7 @@ unsafe fn parse_madt(rsdp: u64) {
             9 if entry_len >= 16 => {
                 let id = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
                 let flags = core::ptr::read_unaligned(p.add(off + 8) as *const u32);
-                let on = flags & 1 != 0 || flags == 0;
+                let on = flags & 1 != 0;
                 if on {
                     count += 1;
                 }
@@ -255,7 +283,7 @@ unsafe fn parse_madt(rsdp: u64) {
             // Local APIC address override (64-bit).
             5 if entry_len >= 12 => {
                 let a = core::ptr::read_unaligned(p.add(off + 4) as *const u64);
-                if a != 0 {
+                if valid_lapic_base(a) {
                     LAPIC_BASE = a & 0xffff_f000;
                 }
             }

@@ -8,7 +8,8 @@
 
 use crate::cpu;
 use crate::pit;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::vmm;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 pub const MSR_APIC_BASE: u32 = 0x1b;
 pub const MSR_X2APIC_EOI: u32 = 0x80b;
@@ -47,10 +48,63 @@ const ICR_PENDING: u32 = 1 << 12;
 const ICR_DEST_SELF: u32 = 1 << 18;
 
 static BASE: AtomicU64 = AtomicU64::new(0);
+static UNCACHED: AtomicBool = AtomicBool::new(false);
+
+/// Physical-address mask for a paging-structure entry (bits 12..51).
+const PTE_ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
 
 #[inline]
 fn addr(off: u32) -> *mut u32 {
     (BASE.load(Ordering::Relaxed) + off as u64) as *mut u32
+}
+
+/// Find the leaf PTE/PDE that maps `va` in the kernel PML4.  The identity map
+/// uses 2 MiB pages below 8 GiB and 1 GiB pages above it; both are handled.
+unsafe fn leaf_entry(va: u64) -> Option<*mut u64> {
+    if !vmm::enabled() {
+        return None;
+    }
+    let pml4 = vmm::kernel_pml4();
+    let e0 = pml4.entries[vmm::pml4_index(va)];
+    if e0 & vmm::PRESENT == 0 {
+        return None;
+    }
+    let pdpt = &mut *(vmm::phys_to_virt(e0 & PTE_ADDR_MASK) as *mut vmm::PageTable);
+    let e1 = pdpt.entries[vmm::pdpt_index(va)];
+    if e1 & vmm::PRESENT == 0 {
+        return None;
+    }
+    if e1 & vmm::HUGE != 0 {
+        return Some(&mut pdpt.entries[vmm::pdpt_index(va)] as *mut u64);
+    }
+    let pd = &mut *(vmm::phys_to_virt(e1 & PTE_ADDR_MASK) as *mut vmm::PageTable);
+    let e2 = pd.entries[vmm::pd_index(va)];
+    if e2 & vmm::PRESENT == 0 {
+        return None;
+    }
+    if e2 & vmm::HUGE != 0 {
+        return Some(&mut pd.entries[vmm::pd_index(va)] as *mut u64);
+    }
+    let pt = &mut *(vmm::phys_to_virt(e2 & PTE_ADDR_MASK) as *mut vmm::PageTable);
+    let e3 = pt.entries[vmm::pt_index(va)];
+    if e3 & vmm::PRESENT == 0 {
+        return None;
+    }
+    Some(&mut pt.entries[vmm::pt_index(va)] as *mut u64)
+}
+
+/// Mark the 4 KiB page containing `base` uncached (PCD|PWT) in the kernel
+/// identity map.  The identity map is supervisor-only already; this only adds
+/// the cacheability bits required for memory-mapped APIC registers.  Returns
+/// false if the page is not mapped or `vmm` is not ready.
+pub unsafe fn mark_page_uncached(base: u64) -> bool {
+    let va = base & !0xfff;
+    let Some(entry) = leaf_entry(va) else {
+        return false;
+    };
+    *entry |= vmm::PCD | vmm::PWT;
+    vmm::flush_page(va);
+    true
 }
 
 #[inline]
@@ -81,6 +135,11 @@ pub unsafe fn force_xapic() -> u64 {
         base = crate::acpi::local_apic_base();
     }
     BASE.store(base, Ordering::Relaxed);
+    // The kernel identity map covers MMIO with normal WB attributes.  The
+    // local APIC page must be uncached; mark it before the first register
+    // access.  This is idempotent and every CPU may execute it.
+    let ok = mark_page_uncached(base);
+    UNCACHED.store(ok, Ordering::Relaxed);
     base
 }
 
@@ -92,6 +151,17 @@ pub fn base() -> u64 {
 /// only format diagnostics must not touch LAPIC registers before this.
 pub fn initialized() -> bool {
     BASE.load(Ordering::Relaxed) != 0
+}
+
+/// True when the local-APIC page was successfully marked uncached in the
+/// kernel identity map.
+pub fn page_uncached() -> bool {
+    UNCACHED.load(Ordering::Relaxed)
+}
+
+/// True after the APIC software-enable bit was set in the SVR.
+pub fn software_enabled() -> bool {
+    initialized() && (svr() & 0x100) != 0
 }
 
 pub fn id() -> u32 {
@@ -214,7 +284,12 @@ fn wait_icr_idle() -> bool {
 }
 
 /// Send a raw ICR command to one APIC ID.  Waits for delivery with a timeout.
+/// xAPIC destination IDs are 8 bits; IDs above 255 (and the broadcast ID
+/// 0xff, which cannot name a single CPU) are rejected rather than truncated.
 pub fn send_ipi(apic_id: u32, low: u32) -> bool {
+    if !initialized() || apic_id >= 0xff {
+        return false;
+    }
     if !wait_icr_idle() {
         return false;
     }
@@ -244,11 +319,17 @@ pub fn send_resched_ipi(apic_id: u32) -> bool {
     send_ipi(apic_id, VEC_RESCHED as u32)
 }
 
+/// TLB-shootdown IPI: the target reloads CR3 (or INVPCID) and acknowledges
+/// through `smp::PerCpu.tlb_ack`.
+pub fn send_tlb_ipi(apic_id: u32) -> bool {
+    send_ipi(apic_id, VEC_TLB as u32)
+}
+
 /// Calibrate this CPU's APIC timer against the invariant TSC over ~50 ms.
 /// Returns the number of APIC timer ticks per millisecond (0 if the timer is
-/// dead).  Interrupts must be disabled and the LVT timer masked during
-/// calibration.  PIT ticks are deliberately not used: an AP cannot rely on
-/// the BSP's timer interrupt during bring-up.
+/// dead).  The TSC frequency itself is measured against the PIT at boot, so
+/// the AP does not need to receive the BSP-owned PIT interrupt.  Interrupts
+/// must be disabled and the LVT timer masked during calibration.
 pub unsafe fn calibrate_timer() -> u32 {
     let hz = pit::tsc_hz();
     if hz == 0 {
@@ -259,18 +340,21 @@ pub unsafe fn calibrate_timer() -> u32 {
     write(REG_LVT_TIMER, LVT_MASKED | VEC_TIMER as u32);
     let start_tsc = cpu::read_tsc();
     write(REG_TIMER_INIT, 0xffff_ffff);
-    let window = hz / 20; // 50 ms
+    let window = hz / 20; // nominal 50 ms
     while cpu::read_tsc().wrapping_sub(start_tsc) < window {
         cpu::pause();
     }
-    let elapsed_us = 50_000u64;
+    let elapsed_tsc = cpu::read_tsc().wrapping_sub(start_tsc);
     let current = read(REG_TIMER_CUR);
     write(REG_TIMER_INIT, 0);
     let delta = 0xffff_ffffu32.wrapping_sub(current);
-    if delta == 0 {
+    if delta == 0 || elapsed_tsc == 0 {
         return 0;
     }
-    let per_ms = ((delta as u64 * 1000) / elapsed_us) as u32;
+    // Use the measured TSC window, not the nominal 50 ms: a TCG host can
+    // deschedule the vCPU long enough for the loop to overshoot.
+    let elapsed_us = (elapsed_tsc.saturating_mul(1_000_000) / hz).max(1);
+    let per_ms = ((delta as u64 * 1000) / elapsed_us).min(u32::MAX as u64) as u32;
     crate::smp::this_cpu()
         .timer_per_ms
         .store(per_ms, Ordering::Relaxed);

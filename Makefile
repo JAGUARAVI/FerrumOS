@@ -92,7 +92,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native-abi
@@ -665,6 +665,33 @@ test-irq: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== IOAPIC + MSI/MSI-X test (BIOS and UEFI, q35 NVMe, TCG)"
 	@set -eu; python3 tests/irq/irq_test.py --mode both
 
+# SMP M1: boot the same images with an explicit -smp count, prove every CPU
+# runs marked kernel work and that an IPI/TLB shootdown is acknowledged, then
+# (by default) re-run the single-CPU regression suites.  QEMU is sequential:
+# tests never share a serial socket or a disk image.
+SMP_CPUS ?= 4
+SMP_REGRESS ?= 1
+test-smp: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== SMP M1 bring-up: -smp 1 and -smp $(SMP_CPUS), BIOS + UEFI (TCG)"
+	@set -eu; python3 tests/smp/smp_test.py --image $(BIOS_IMG) --smp 1 \
+	    --log $(BUILD)/smp1-bios.log
+	@set -eu; python3 tests/smp/smp_test.py --image $(BIOS_IMG) --smp $(SMP_CPUS) \
+	    --log $(BUILD)/smp$(SMP_CPUS)-bios.log
+	@set -eu; python3 tests/smp/smp_test.py --image $(UEFI_IMG) --mode uefi \
+	    --smp $(SMP_CPUS) --log $(BUILD)/smp$(SMP_CPUS)-uefi.log
+	@if [ "$(SMP_REGRESS)" = "1" ]; then \
+	    echo "== SMP regression: stock -smp 1 suites"; \
+	    $(MAKE) test && \
+	    $(MAKE) test-threads && \
+	    $(MAKE) test-linux && \
+	    $(MAKE) test-ptyjob && \
+	    $(MAKE) test-wayland-native && \
+	    $(MAKE) verify; \
+	else \
+	    echo "SMP_REGRESS=0: skipping make test/test-threads/test-linux/test-ptyjob/test-wayland-native/verify"; \
+	fi
+	@echo "SMP M1 PASS"
+
 test-gui: $(BIOS_IMG)
 	@echo "== desktop test (BIOS)"
 	@set -eu; python3 user/gui/test_gui.py \
@@ -773,6 +800,7 @@ help:
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
+	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-zsh-module real zsh 5.9 + zmodload ELF module (BIOS/UEFI)"

@@ -21,6 +21,10 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 pub const MAX_CPUS: usize = 16;
+/// M1 deliberately starts at most four application processors.  The per-CPU
+/// arrays cover MAX_CPUS so M2 can raise the bound after the scheduler and
+/// driver paths have been audited beyond this policy.
+pub const MAX_APS: usize = 4;
 pub const AP_TRAMP_BASE: u64 = 0x8000;
 pub const AP_GDT_OFF: u64 = 0x0e00;
 pub const AP_PARAM_OFF: u64 = 0x0f00;
@@ -60,6 +64,18 @@ pub struct PerCpu {
     pub last_pid: AtomicU32,
     /// APIC timer calibration result (ticks/ms) for this CPU.
     pub timer_per_ms: AtomicU32,
+    /// Local APIC version register observed on this CPU.
+    pub lapic_version: AtomicU32,
+    /// Spurious-vector register readback, including the software-enable bit.
+    pub svr: AtomicU32,
+    /// 1 once this CPU verified that the LAPIC MMIO page is marked uncached.
+    pub uncached: AtomicBool,
+    /// 1 once this CPU's periodic APIC timer was programmed.
+    pub timer_started: AtomicBool,
+    /// Number of times this CPU entered the SMP stress worker body.  This is
+    /// direct evidence that marked kernel code ran on the CPU, independent of
+    /// timer accounting.
+    pub worker_runs: AtomicU64,
     /// Sequence number of the last TLB shootdown this CPU acknowledged.
     pub tlb_ack: AtomicU64,
     /// Last PCID tagging epoch this CPU installed in CR3.
@@ -87,6 +103,11 @@ impl PerCpu {
             switches: AtomicU64::new(0),
             last_pid: AtomicU32::new(0),
             timer_per_ms: AtomicU32::new(0),
+            lapic_version: AtomicU32::new(0),
+            svr: AtomicU32::new(0),
+            uncached: AtomicBool::new(false),
+            timer_started: AtomicBool::new(false),
+            worker_runs: AtomicU64::new(0),
             tlb_ack: AtomicU64::new(0),
             pcid_epoch: AtomicU32::new(0),
             boot_stack_top: AtomicU64::new(0),
@@ -183,7 +204,31 @@ pub fn kick_idle_cpus() {
 
 static TLB_SEQ: AtomicU64 = AtomicU64::new(0);
 static TLB_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static TLB_SHOOTDOWNS: AtomicU32 = AtomicU32::new(0);
+static TLB_ACKS: AtomicU64 = AtomicU64::new(0);
+static TLB_LAST_TARGETS: AtomicU32 = AtomicU32::new(0);
+static TLB_LAST_US: AtomicU64 = AtomicU64::new(0);
 static TLB_LOCK: AtomicBool = AtomicBool::new(false);
+
+/// Snapshot of TLB-shootdown evidence: (shootdowns, acknowledgements,
+/// timeouts, last targets, last latency in microseconds).
+pub fn tlb_stats() -> (u32, u64, u32, u32, u64) {
+    (
+        TLB_SHOOTDOWNS.load(Ordering::Relaxed),
+        TLB_ACKS.load(Ordering::Relaxed),
+        TLB_TIMEOUTS.load(Ordering::Relaxed),
+        TLB_LAST_TARGETS.load(Ordering::Relaxed),
+        TLB_LAST_US.load(Ordering::Relaxed),
+    )
+}
+
+fn tsc_us(start: u64) -> u64 {
+    let hz = crate::pit::tsc_hz();
+    if hz == 0 {
+        return 0;
+    }
+    unsafe { cpu::read_tsc() }.wrapping_sub(start).saturating_mul(1_000_000) / hz
+}
 
 /// Called from the TLB-shootdown IPI on the target CPU.
 pub fn on_tlb_ipi() {
@@ -198,7 +243,12 @@ pub fn on_tlb_ipi() {
 /// executed a CR3 reload.  Used before reusing a kernel-stack virtual
 /// address, because kernel-stack PTEs are not global and may be cached in
 /// another CPU's TLB.  Interrupts need not be enabled on the caller.
-pub fn tlb_shootdown() {
+///
+/// Returns true only when every online peer acknowledged; a timeout is
+/// counted and reported (the reaper still proceeds, best effort).  The
+/// sequence is published before the IPIs, and the ack counters make the IPI
+/// path observable to the SMP test.
+pub fn tlb_shootdown() -> bool {
     unsafe { crate::vmm::flush_tlb() };
     while TLB_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -207,39 +257,52 @@ pub fn tlb_shootdown() {
         unsafe { cpu::pause() };
     }
     let me = cpu_index();
-    let seq = TLB_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let start = unsafe { cpu::read_tsc() };
+    let seq = TLB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     let mut targets = 0u32;
     for i in 0..MAX_CPUS {
-        if i != me && is_online(i) {
-            apic::send_ipi(apic_id_of(i), apic::VEC_TLB as u32);
+        if i != me && is_online(i) && apic::send_tlb_ipi(apic_id_of(i)) {
             targets += 1;
         }
     }
+    TLB_LAST_TARGETS.store(targets, Ordering::Relaxed);
     if targets == 0 {
+        TLB_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+        TLB_LAST_US.store(tsc_us(start), Ordering::Relaxed);
         TLB_LOCK.store(false, Ordering::Release);
-        return;
+        return true;
     }
     let hz = crate::pit::tsc_hz();
-    let start = unsafe { cpu::read_tsc() };
     let limit = if hz != 0 { hz / 5 } else { 400_000_000 }; // 200 ms
+    let deadline = start.wrapping_add(limit);
     loop {
         let mut pending = 0;
+        let mut acked = 0u64;
         for i in 0..MAX_CPUS {
-            if i != me && is_online(i) && CPUS[i].tlb_ack.load(Ordering::Acquire) < seq {
-                pending += 1;
+            if i != me && is_online(i) {
+                let a = CPUS[i].tlb_ack.load(Ordering::Acquire);
+                if a < seq {
+                    pending += 1;
+                } else {
+                    acked += 1;
+                }
             }
         }
         if pending == 0 {
+            TLB_ACKS.fetch_add(acked, Ordering::Relaxed);
+            TLB_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+            TLB_LAST_US.store(tsc_us(start), Ordering::Relaxed);
             TLB_LOCK.store(false, Ordering::Release);
-            return;
+            return true;
         }
-        if unsafe { cpu::read_tsc() }.wrapping_sub(start) > limit {
+        if unsafe { cpu::read_tsc() }.wrapping_sub(deadline) < (1u64 << 63) {
             let n = TLB_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
             if n < 3 {
                 crate::sprintln!("smp: TLB shootdown timeout ({} cpu(s) silent)", pending);
             }
+            TLB_LAST_US.store(tsc_us(start), Ordering::Relaxed);
             TLB_LOCK.store(false, Ordering::Release);
-            return;
+            return false;
         }
         unsafe { cpu::pause() };
     }
@@ -316,10 +379,25 @@ pub unsafe fn init() -> bool {
     }
 
     // Force xAPIC mode on the BSP and enable its local APIC so INIT/SIPI can
-    // be sent.
+    // be sent.  The MMIO page is marked uncached before the first access.
     apic::force_xapic();
     apic::init_local();
     apic::connect_pic();
+    CPUS[0]
+        .lapic_version
+        .store(apic::version(), Ordering::Relaxed);
+    CPUS[0].svr.store(apic::svr(), Ordering::Relaxed);
+    CPUS[0]
+        .uncached
+        .store(apic::page_uncached(), Ordering::Relaxed);
+    crate::sprintln!(
+        "smp: BSP apic {} xAPIC base {:#x} uncached={} version {:#x} svr {:#x}",
+        acpi::bsp_apic_id(),
+        apic::base(),
+        apic::page_uncached() as u8,
+        apic::version(),
+        apic::svr()
+    );
     if !install_trampoline() {
         crate::sprintln!("smp: trampoline does not fit below the GDT block");
         TRAMPOLINE_OK.store(false, Ordering::Release);
@@ -327,17 +405,33 @@ pub unsafe fn init() -> bool {
     }
     TRAMPOLINE_OK.store(true, Ordering::Release);
 
-    // Assign AP slots in MADT order, skipping the BSP.
+    // Assign AP slots in MADT order, skipping the BSP, disabled entries,
+    // duplicate IDs and IDs that the forced xAPIC ICR cannot address.
     let bsp = acpi::bsp_apic_id();
     let mut ap_cpu = 0usize;
     let mut apics = [0u32; MAX_CPUS];
     let mut n_ap = 0usize;
+    let mut skipped = 0u32;
     for i in 0..acpi::apic_entries() as usize {
         if !acpi::apic_enabled_at(i) {
             continue;
         }
         let id = acpi::apic_id_at(i);
         if id == bsp {
+            continue;
+        }
+        if !acpi::apic_id_addressable(id) {
+            crate::sprintln!("smp: skip apic id {} (not addressable in xAPIC mode)", id);
+            skipped += 1;
+            continue;
+        }
+        if apics[..n_ap].contains(&id) {
+            crate::sprintln!("smp: skip duplicate apic id {}", id);
+            skipped += 1;
+            continue;
+        }
+        if n_ap >= MAX_APS {
+            skipped += 1;
             continue;
         }
         if n_ap + 1 >= MAX_CPUS {
@@ -347,7 +441,17 @@ pub unsafe fn init() -> bool {
         n_ap += 1;
     }
     if n_ap == 0 {
+        if skipped != 0 {
+            crate::sprintln!("smp: {} enabled AP(s) unusable; staying uniprocessor", skipped);
+        }
         return false;
+    }
+    if skipped != 0 {
+        crate::sprintln!(
+            "smp: M1 bound, starting {} AP(s); {} enabled AP(s) skipped",
+            n_ap,
+            skipped
+        );
     }
 
     let cr3 = crate::vmm::kernel_pml4_phys();
@@ -391,14 +495,27 @@ pub unsafe fn init() -> bool {
             ONLINE.fetch_add(1, Ordering::Release);
             brought_up += 1;
             crate::sprintln!(
-                "smp: cpu {} apic {} online (LAPIC {:#x}, timer {} ticks/ms)",
+                "smp: cpu {} apic {} online (LAPIC {:#x} ver {:#x} svr {:#x} uncached={} timer {} ticks/ms)",
                 ap_cpu,
                 id,
                 apic::base(),
+                CPUS[ap_cpu].lapic_version.load(Ordering::Relaxed),
+                CPUS[ap_cpu].svr.load(Ordering::Relaxed),
+                CPUS[ap_cpu].uncached.load(Ordering::Relaxed) as u8,
                 CPUS[ap_cpu].timer_per_ms.load(Ordering::Relaxed)
             );
         } else {
-            crate::sprintln!("smp: cpu {} apic {} TIMEOUT (continuing)", ap_cpu, id);
+            // Do not reuse the single trampoline parameter block while a
+            // timed-out AP might still consume it.  Quiet it with INIT and
+            // stop starting further APs for this boot; the online set stays
+            // contiguous and correctly reported.
+            let _ = apic::send_init(id);
+            crate::sprintln!(
+                "smp: cpu {} apic {} TIMEOUT (stopping further AP bring-up)",
+                ap_cpu,
+                id
+            );
+            break;
         }
     }
     brought_up > 0
@@ -427,19 +544,26 @@ pub extern "C" fn ap_main(cpu: u64) -> ! {
     let idx = (cpu as usize).min(MAX_CPUS - 1);
     unsafe {
         cpu::init_ap_features();
-            // Load the AP's own GDT *before* installing GS base: loading a
+        // Load the AP's own GDT *before* installing GS base: loading a
         // segment selector in long mode resets the hidden FS/GS base.
         gdt::init_cpu(idx, 0);
         set_gs_base(idx);
-            idt::load();
-            apic::force_xapic();
+        idt::load();
+        apic::force_xapic();
         apic::init_local();
         apic::mask_lints();
-            let per_ms = apic::calibrate_timer();
-            CPUS[idx].timer_per_ms.store(per_ms, Ordering::Relaxed);
+        CPUS[idx]
+            .lapic_version
+            .store(apic::version(), Ordering::Relaxed);
+        CPUS[idx].svr.store(apic::svr(), Ordering::Relaxed);
+        CPUS[idx]
+            .uncached
+            .store(apic::page_uncached(), Ordering::Relaxed);
+        let per_ms = apic::calibrate_timer();
+        CPUS[idx].timer_per_ms.store(per_ms, Ordering::Relaxed);
         CPUS[idx].apic_id.store(apic::id(), Ordering::Relaxed);
         CPUS[idx].online.store(true, Ordering::Release);
-        }
+    }
     // sched::init on the BSP creates the idle task for this slot, then flips
     // START_SCHED and sends a reschedule IPI.
     while !START_SCHED.load(Ordering::Acquire) {
@@ -460,6 +584,9 @@ extern "C" fn stress_worker() -> ! {
         if STRESS_STOP.load(Ordering::Relaxed) {
             unsafe { crate::sched::task_exit(0) };
         }
+        // Marked code path: the per-CPU counter is direct evidence that this
+        // worker body ran on that CPU, not just that a timer fired there.
+        this_cpu().worker_runs.fetch_add(1, Ordering::Relaxed);
         STRESS_YIELDS.fetch_add(1, Ordering::Relaxed);
         crate::sched::yield_now();
     }
@@ -470,27 +597,49 @@ extern "C" fn stress_worker() -> ! {
 /// runs before the shell input loop and only when more than one CPU is
 /// online, so the uniprocessor path is unchanged.
 pub extern "C" fn stress_task() -> ! {
-    let ncpu = (online_count() as usize).min(MAX_CPUS);
+    // Collect online slots explicitly: a failed AP leaves a hole, so
+    // `online_count()` is not a contiguous slot range.
+    let mut cpus = [0usize; MAX_CPUS];
+    let mut ncpu = 0usize;
+    for i in 0..MAX_CPUS {
+        if is_online(i) {
+            cpus[ncpu] = i;
+            ncpu += 1;
+        }
+    }
     let mut before = [0u64; MAX_CPUS];
     let mut after = [0u64; MAX_CPUS];
-    for i in 0..ncpu {
+    let mut runs = [0u64; MAX_CPUS];
+    for &i in cpus[..ncpu].iter() {
         before[i] = CPUS[i].task_ticks.load(Ordering::Relaxed);
+        CPUS[i].worker_runs.store(0, Ordering::Relaxed);
     }
+
+    // Explicit IPI/TLB-shootdown proof.  Reaping a task already exercises the
+    // same path, but a dedicated round makes the evidence visible even if no
+    // stack is recycled during this boot.
+    let tlb_before = tlb_stats();
+    let tlb_ok = tlb_shootdown();
+    let tlb_after = tlb_stats();
+
     let mut pids = [0u32; MAX_CPUS];
     let mut n = 0usize;
     STRESS_STOP.store(false, Ordering::Release);
     STRESS_YIELDS.store(0, Ordering::Relaxed);
-    for i in 0..ncpu {
+    for &_cpu in cpus[..ncpu].iter() {
         if let Some(pid) = unsafe {
             crate::sched::create_kernel("smpstress", stress_worker, 10, 10)
         } {
-            pids[i] = pid;
+            pids[n] = pid;
             n += 1;
         }
     }
     crate::sched::sleep_ms(400);
     STRESS_STOP.store(true, Ordering::Release);
     crate::sched::sleep_ms(60);
+    for &i in cpus[..ncpu].iter() {
+        runs[i] = CPUS[i].worker_runs.load(Ordering::Relaxed);
+    }
     for i in 0..n {
         let _ = crate::sched::kill(pids[i], 0);
     }
@@ -498,17 +647,30 @@ pub extern "C" fn stress_task() -> ! {
     for i in 0..n {
         let _ = crate::sched::reap(pids[i]);
     }
-    for i in 0..ncpu {
+    for &i in cpus[..ncpu].iter() {
         after[i] = CPUS[i].task_ticks.load(Ordering::Relaxed);
     }
+    crate::sprintln!(
+        "smp: tlb shootdown ok={} rounds={} targets={} acks={} timeouts={} us={}",
+        tlb_ok as u8,
+        tlb_after.0.saturating_sub(tlb_before.0),
+        tlb_after.3,
+        tlb_after.1.saturating_sub(tlb_before.1),
+        tlb_after.2.saturating_sub(tlb_before.2),
+        tlb_after.4
+    );
     crate::sprint!(
         "smp: stress {} workers, {} ms, {} yields, task_ticks",
         n,
         400,
         STRESS_YIELDS.load(Ordering::Relaxed)
     );
-    for i in 0..ncpu {
+    for &i in cpus[..ncpu].iter() {
         crate::sprint!(" {}", after[i].saturating_sub(before[i]));
+    }
+    crate::sprint!(", worker_runs");
+    for &i in cpus[..ncpu].iter() {
+        crate::sprint!(" {}", runs[i]);
     }
     crate::sprintln!();
     unsafe { crate::sched::task_exit(0) }
@@ -540,5 +702,12 @@ pub fn print_stats(now: u64) {
             c.last_pid.load(Ordering::Relaxed)
         );
     }
-    crate::sprintln!(" | rq={}", crate::sched::ready_count());
+    let (sd, acks, timeouts, _, _) = tlb_stats();
+    crate::sprintln!(
+        " | tlb s{} a{} to{} | rq={}",
+        sd,
+        acks,
+        timeouts,
+        crate::sched::ready_count()
+    );
 }

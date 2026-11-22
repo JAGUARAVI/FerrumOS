@@ -175,12 +175,14 @@ yet; the native desktop is not a Wayland compositor.
 
 ## P4 — SMP and memory
 
-- **SMP (A18):** MADT LAPIC/IOAPIC, INIT-SIPI-SIPI trampoline, per-CPU
-  GDT/TSS/IDT/APIC timer/stacks, per-CPU scheduler and IPIs. Exit: `-smp 4`
-  shows 4 online CPUs and tasks execute on more than the BSP; 1-CPU suites
-  stay green. USB storage (A38) is merged: BOT/SCSI on xHCI, `usb0` mounts
-  FAT32/GPT/FerrumFS/FFS2, 512-byte sectors, root ports/hub topology, PIT
-  hotplug and EBUSY/OFFLINE mounted removal; one LUN, no SuperSpeed/UAS/MSI.
+- **SMP (A18, M1 hardening):** MADT LAPIC/IOAPIC, INIT-SIPI-SIPI
+  trampoline, per-CPU GDT/TSS/IDT/APIC timer/stacks, per-CPU scheduler and
+  IPIs.  M1 starts at most four APs; `-smp 4` shows four online CPUs and
+  marked workers on every CPU, `-smp 8` proves extra CPUs are skipped, and
+  `make test-smp` requires TLB-shootdown acknowledgements plus the `-smp 1`
+  regression suites.  USB storage (A38) is merged: BOT/SCSI on xHCI, `usb0`
+  mounts FAT32/GPT/FerrumFS/FFS2, 512-byte sectors, root ports/hub topology,
+  PIT hotplug and EBUSY/OFFLINE mounted removal; one LUN, no SuperSpeed/UAS/MSI.
 - **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
   8 GiB (2 MiB fallback), 12 GiB tested. Linux PML4 now maps 1..64 GiB. Extend
   `alloc_contig` (already 256 MiB) and add NUMA/hotplug later.
@@ -308,7 +310,7 @@ before/after measurements on the same workload; no unmeasured claim.
 
 | # | Item | Why it matters | Acceptance | Status |
 |---|---|---|---|---|
-| O1 | **SMP scheduler/PMM/heap/VFS** | one BSP does everything; host parallelism unused; `static mut` correctness risk | 4 APs online, per-CPU timers/IPIs/scheduler, tasks on all 4 CPUs; `-smp 1/2/4` BIOS + UEFI PASS; 1-CPU suites green | **merged**; ring3 pinned CPU0; no speedup claim |
+| O1 | **SMP scheduler/PMM/heap/VFS** | one BSP does everything; host parallelism unused; `static mut` correctness risk | 4 APs online, per-CPU timers/IPIs/scheduler, tasks on all 4 CPUs; `-smp 1/2/4` BIOS + UEFI PASS; 1-CPU suites green | **merged M1**; max 4 APs, ring3/shell pinned CPU0, xAPIC only; `make test-smp` no speedup claim |
 | O2 | **Lazy FPU switching** | `fxsave/fxrstor` on every switch even for integer tasks | save/restore only when FPU/SSE was used; #NM or dirty tracking; context-switch benchmark + pthread/browser correctness | **merged**; 2.65× paired integer switch |
 | O3 | **PCID** | every CR3 write flushes the TLB; PGE toggle on Linux switches | enable CR4.PCIDE, per-address-space PCID, INVPCID on teardown/unmap; measure switch/TLB-heavy loops; fallback if unsupported | **code merged**; TCG lacks PCID/INVPCID, no performance claim |
 | O4 | **Console glyph cache/blitting** | each glyph writes 128 pixels one at a time; scrolling copies rows; `dmesg` 16 KiB is slow | 86× print, 250× 1000 lines, 201× scroll; scroll smear fixed; screenshots verified | **merged** |

@@ -2,26 +2,34 @@
 
 Status: **application processors boot and run kernel threads**.  The scheduler
 has per-CPU current/idle state, a global bitmap run queue, per-CPU local APIC
-timers and IPIs.  Ring-3 (native and Linux) tasks remain pinned to the BSP
-because the syscall/VFS/console/driver layers are not generally SMP-safe yet.
-This document records the exact bring-up sequence, the invariants, the
-evidence, and the remaining gaps.
+timers and IPIs.  The M1 policy starts at most **four APs (five CPUs
+online)** even when the MADT describes more; the per-CPU arrays cover 16
+slots for a later M2.  Ring-3 (native and Linux) tasks remain pinned to the
+BSP, as does the shell, because the syscall/VFS/console/driver layers are not
+generally SMP-safe yet.  This document records the exact bring-up sequence,
+the invariants, the evidence, and the remaining gaps.
 
 Tested on QEMU 8.2.2 (`-M q35 -cpu max`, TCG, no `/dev/kvm`) with `-smp 1`,
-`-smp 2` and `-smp 4`.
+`-smp 2`, `-smp 4` and `-smp 8` (the last demonstrates the four-AP cap).
+`make test-smp` runs the boot matrix and the single-CPU regression suites.
 
 ---
 
 ## 1. Discovery (M0)
 
 The BIOS loader hands the kernel `rsdp = 0`; the kernel therefore scans for the
-RSDP itself (`acpi::scan_rsdp`):
+RSDP itself (`acpi::scan_rsdp`).  The UEFI loader walks the UEFI configuration
+table for `ACPI 2.0`/`ACPI 1.0` and passes that physical RSDP in `BootInfo`;
+`acpi::init` validates the hint and falls back to the EBDA/ROM scan when it is
+zero or malformed:
 
 1. read the EBDA segment from physical `0x40e`; if it is in
    `0x8000..0xa0000`, scan its first 1 KiB in 16-byte steps;
 2. scan `0xe0000..0xfffff` in 16-byte steps;
 3. accept `"RSD PTR "` with a valid 20-byte checksum (and, for ACPI 2.0+,
-   a valid extended checksum).
+   a valid extended checksum and bounded length).
+   XSDT/RSDT entries and every table header are bounds-checked and
+   checksum-validated before the MADT is parsed.
 
 `acpi::parse_madt` then records, in MADT order:
 
@@ -36,7 +44,12 @@ RSDP itself (`acpi::scan_rsdp`):
 `acpi::print_topology()` emits the raw topology.  The BSP APIC ID comes from
 CPUID (`leaf 0x0b:EDX` when available, else `leaf 1:EBX[31:24]`).  The actual
 local APIC MMIO base is read from `IA32_APIC_BASE` and cross-checked with the
-MADT value.
+MADT value.  MADT processor entries are accepted only when ACPI flags bit 0
+(the Enabled bit) is set; a vendor entry with a zero flags field is treated as
+disabled rather than trusting a reserved encoder.  The LAPIC base override is
+accepted only when it is page aligned, inside the identity-mapped physical
+range, and not inside usable RAM (`pmm::overlaps_usable`); otherwise the
+architectural default `0xFEE00000` is retained.
 
 Observed with `-smp 4`:
 
@@ -57,7 +70,11 @@ irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors
 
 See `docs/IRQ.md` for the IOAPIC/MSI details and `make test-irq`.
 
-The kernel caps itself at `smp::MAX_CPUS = 16`.
+The per-CPU arrays are sized `smp::MAX_CPUS = 16`; **M1 starts at most
+`smp::MAX_APS = 4` APs**.  APIC IDs that cannot be named by an xAPIC ICR
+(`>= 0xff`), duplicate IDs and extra enabled MADT entries are skipped and
+reported; they never become scheduler slots.  This is a policy bound, not a
+hardware limit.
 
 ---
 
@@ -113,8 +130,10 @@ One AP is started at a time.  The BSP writes ICR high = `APIC ID << 24`, then:
 
 `send_ipi` waits for ICR delivery-status bit 12 with a bounded iteration count
 (not PIT ticks, because APs send IPIs with interrupts disabled).  The BSP polls
-`PerCpu.online` with a TSC deadline; a dead AP costs at most ~2 s and is
-reported as `TIMEOUT (continuing)`, never hangs the BSP.
+`PerCpu.online` with a TSC deadline; a dead AP costs at most ~2 s, is reported
+as `TIMEOUT (stopping further AP bring-up)`, and is re-sent INIT.  Bring-up
+then stops for this boot: the single trampoline parameter block is never
+reused while a late AP could still consume it.  The BSP never hangs.
 
 Every AP gets its own 8 KiB boot stack from `pmm::alloc_contig(2)`.  The stack
 top is `pa + 0x2000 - 8`; the AP idles on this stack, so it is intentionally
@@ -131,8 +150,9 @@ never freed (see gaps).
    the GDT load**: `mov gs, selector` resets the hidden GS base in long mode.
 4. `idt::load()`: the IDT is identical on all CPUs (the TSS selector in the
    gates resolves through each CPU's private GDT).
-5. Force xAPIC mode (`IA32_APIC_BASE` bit 10 cleared, bit 11 set), enable the
-   local APIC, mask LINT0/LINT1, calibrate the APIC timer, set online.
+5. Force xAPIC mode (`IA32_APIC_BASE` bit 10 cleared, bit 11 set), mark the
+   LAPIC MMIO page uncached, enable the local APIC, mask LINT0/LINT1,
+   calibrate the APIC timer, set online.
 6. Spin (interrupts disabled) until `START_SCHED`, then `sched::ap_start`.
 
 ---
@@ -142,7 +162,8 @@ never freed (see gaps).
 * **Per-CPU state** (`smp::PerCpu`, 64-byte aligned, one per slot): self
   pointer at `GS:0`, index, APIC ID, online, current/idle/pending task
   pointers, idle hint, need-resched, timer and task tick counters, switch
-  counter, last PID, APIC timer calibration, boot-stack top, TLB-shootdown ack.
+  counter, last PID, APIC timer calibration, LAPIC version/SVR/uncached
+  evidence, a marked-worker counter, boot-stack top, TLB-shootdown ack.
 * **GS base**: `set_gs_base` writes `IA32_GS_BASE` (MSR `0xC0000101`) and
   clears/stores a self pointer at `GS:0`.  `this_cpu()` is a single
   `mov reg, gs:[0]`, so the syscall/timer/switch paths do not execute `rdmsr`.
@@ -159,18 +180,22 @@ never freed (see gaps).
   * `0xF2` TLB shootdown (EOI + CR3 reload + ack)
   * `0xFF` spurious APIC interrupt (plain `iretq`)
 * **Local APIC**: xAPIC MMIO at the physical base (normally `0xFEE00000`).
-  The kernel forces xAPIC mode by clearing `IA32_APIC_BASE[10]`.  All accesses
-  are `read_volatile`/`write_volatile` 32-bit MMIO.  The BSP explicitly routes
-  LINT0 as ExtINT and unmasks it (`apic::connect_pic`), otherwise enabling the
-  local APIC would silently take the 8259 PIC's IRQ0/PIT away from the CPU.
-  APs mask LINT0/LINT1 so the PIC remains BSP-private.
+  The kernel forces xAPIC mode by clearing `IA32_APIC_BASE[10]`, then walks
+  the kernel identity map and sets `PCD|PWT` on the leaf that maps the LAPIC
+  page (`apic::mark_page_uncached`).  The page is already supervisor-only.
+  All accesses are `read_volatile`/`write_volatile` 32-bit MMIO.  The BSP
+  explicitly routes LINT0 as ExtINT and unmasks it (`apic::connect_pic`),
+  otherwise enabling the local APIC would silently take the 8259 PIC's
+  IRQ0/PIT away from the CPU.  APs mask LINT0/LINT1 so the PIC remains
+  BSP-private.
 * **APIC timer**: periodic mode, divide-by-1, vector `0x41`.  Calibration is
-  against the invariant TSC over 50 ms (not PIT ticks, which an AP cannot
-  receive), producing ~1.0–1.16 million ticks/ms on QEMU TCG.  The requested
+  against the invariant TSC over a measured ~50 ms window (not PIT ticks,
+  which an AP cannot receive; the TSC itself is calibrated against the PIT at
+  boot), producing ~1.0–1.2 million ticks/ms on QEMU TCG.  The requested
   period is `per_ms * (1000 / HZ)`; the scheduler tick rate is 1000 Hz.
 * **IPIs**: physical destination, fixed delivery; ICR delivery status polled
-  with a bounded loop.  Reschedule IPIs only go to CPUs that advertise
-  `idle_hint`.
+  with a bounded loop.  Destination IDs above 255 are rejected instead of
+  truncated.  Reschedule IPIs only go to CPUs that advertise `idle_hint`.
 * **PIT/PIC** remain on the BSP and provide the global monotonic tick source
   and legacy IRQs (keyboard, serial, mouse).  APs never take PIC interrupts.
 
@@ -185,8 +210,8 @@ never freed (see gaps).
 * One **global run queue**: 32 priority FIFO lists plus a 32-bit ready bitmap.
   Every online CPU may steal any eligible task from any priority.
 * `Task.pinned_cpu`: `-1` = any CPU (kernel threads), otherwise a fixed CPU.
-  Ring-3 tasks are pinned to CPU 0.  Per-CPU idle tasks are pinned to their CPU
-  and are **never enqueued**.
+  Ring-3 tasks and the shell are pinned to CPU 0.  Per-CPU idle tasks are
+  pinned to their CPU and are **never enqueued**.
 * Locking: one raw `SchedLock` (IRQ-disabled spinlock) protects the queues,
   task state/`on_rq`/`on_cpu`, slot allocation and idle pointers.  Lock order:
   `IRQs off -> SCHED_LOCK -> PMM/VMM/pipe/net locks`.  The scheduler never
@@ -225,8 +250,9 @@ still on the old CPU.
 1. sets `TSS.rsp0` and the Linux syscall stack to the next task's kernel stack;
 2. switches CR3 when `pml4` differs, toggling CR4.PGE so the kernel's global
    identity-map entries cannot shadow a Linux task's private low window;
-3. on the BSP only, calls `linux::flush_pending_mm` (the pending-mm list is
-   BSP-private), restores `IA32_FS_BASE`, and saves/restores the FXSAVE area.
+3. restores `IA32_FS_BASE`, saves/restores the FXSAVE area (lazy or eager),
+   and on the BSP only calls `linux::flush_pending_mm` (the pending-mm list is
+   BSP-private).
 
 ### Idle and timer paths
 
@@ -250,13 +276,17 @@ global.  When a task is reaped:
 
 1. the scheduler lock serialises `vmm::unmap_kstack`;
 2. `smp::tlb_shootdown()` sends vector `0xF2` to every other online CPU and
-   waits (TSC-bounded, 200 ms) for each `tlb_ack`;
+   waits (TSC-bounded, 200 ms) for each `tlb_ack`; it counts shootdowns,
+   acknowledgements, targets and timeouts for the heartbeat and test;
 3. only then are the physical pages returned to the PMM and the slot marked
    free.
 
 This prevents a stale TLB entry on another AP from aliasing a newly allocated
 kernel stack.  Without this shootdown, reusing a stack VA across CPUs would be
-unsafe.
+unsafe.  The boot stress task also performs an explicit round before spawning
+workers and prints
+`smp: tlb shootdown ok=1 rounds=1 targets=3 acks=3 timeouts=0 us=...`; the
+SMP test requires `ok`, the exact peer count and zero timeouts.
 
 ### BSP-only work
 
@@ -274,73 +304,87 @@ boot SMP stress task and by `bench` are unpinned and migrate/steal normally.
 `-smp 1`: unchanged single-CPU behaviour (`smp: 1 CPUs`, `1 CPU(s) online`);
 `make test` still exercises this path.
 
-`-smp 2` and `-smp 4`: all APs report online with their APIC IDs and timer
-calibration:
+`-smp 2` and `-smp 4`: all APs report online with their APIC IDs, the LAPIC
+version/SVR readback, the uncached-MMIO check and timer calibration:
 
 ```text
-smp: cpu 1 apic 1 online (LAPIC 0xfee00000, timer 1065260 ticks/ms)
-smp: cpu 2 apic 2 online (LAPIC 0xfee00000, timer 1049848 ticks/ms)
-smp: cpu 3 apic 3 online (LAPIC 0xfee00000, timer 1056721 ticks/ms)
+smp: BSP apic 0 xAPIC base 0xfee00000 uncached=1 version 0x50014 svr 0x1ff
+smp: cpu 1 apic 1 online (LAPIC 0xfee00000 ver 0x50014 svr 0x1ff uncached=1 timer 1117365 ticks/ms)
+smp: cpu 2 apic 2 online (LAPIC 0xfee00000 ver 0x50014 svr 0x1ff uncached=1 timer 1117599 ticks/ms)
+smp: cpu 3 apic 3 online (LAPIC 0xfee00000 ver 0x50014 svr 0x1ff uncached=1 timer 1117008 ticks/ms)
   scheduler: O(1) global bitmap queues, 4 CPU(s) online, preemptive
 ```
+
+`-smp 8` shows the M1 policy cap: MADT reports 8 CPUs, four APs are started,
+three enabled APs are skipped, and five CPUs are online.
 
 ### Boot-time SMP stress
 
 When more than one CPU is online, `sched::init` creates an `smpstress` kernel
-task.  It spawns one CPU-bound worker per online CPU, lets them run for
-400 ms through the global run queue, kills/reaps them, and prints per-CPU
-`task_ticks` deltas.  `-smp 1` never creates it.
+task.  It performs an explicit TLB-shootdown round, spawns one CPU-bound
+worker per online CPU, lets them run for 400 ms through the global run queue,
+kills/reaps them, and prints per-CPU `task_ticks` deltas plus a marked-code
+`worker_runs` count.  `-smp 1` never creates it.
 
 Observed with `-smp 4` (BIOS):
 
 ```text
-smp: stress 4 workers, 54929 yields, task_ticks 268 226 269 232
+smp: tlb shootdown ok=1 rounds=1 targets=3 acks=3 timeouts=0 us=6439
+smp: stress 4 workers, 400 ms, 112646 yields, task_ticks 342 280 288 256, worker_runs 22979 29228 30561 29878
 ```
 
 Observed with `-smp 4` (UEFI):
 
 ```text
-smp: stress 4 workers, 52713 yields, task_ticks 284 224 221 206
+smp: tlb shootdown ok=1 rounds=1 targets=3 acks=3 timeouts=0 us=2550
+smp: stress 4 workers, 400 ms, 171231 yields, task_ticks 303 278 264 236, worker_runs 31074 47475 49712 42970
 ```
 
-Every CPU (BSP and all three APs) executed stress work.  The two-second
-heartbeat line follows and is not printed with `-smp 1`:
+Every CPU (BSP and all three APs) executed marked stress-worker code.  The
+two-second heartbeat line follows and is not printed with `-smp 1`:
 
 ```text
 smp: t=4000ms | cpu0 a0 t3948 w268 s15996 p0 | cpu1 a1 t3876 w226 s21419 p1 |
-cpu2 a2 t3876 w270 s23187 p2 | cpu3 a3 t3852 w233 s21104 p3 | rq=0
+cpu2 a2 t3876 w270 s23187 p2 | cpu3 a3 t3852 w233 s21104 p3 | tlb s5 a15 to0 | rq=0
 ```
 
 Fields: `t` = timer interrupts observed, `w` = timer interrupts while a
 non-idle task was current, `s` = completed context switches, `p` = last PID
-selected on that CPU.  In an idle 66-second run all four CPUs stayed within
-~0.3% of each other on `t`, so no AP was lost.
+selected on that CPU; `tlb` is the cumulative shootdown/ack/timeout count.
+In an idle 66-second run all four CPUs stayed within ~0.3% of each other on
+`t`, so no AP was lost.
 
 Run the dedicated harness:
 
 ```sh
+make test-smp                 # -smp 1 + -smp 4 BIOS, -smp 4 UEFI, then 1-CPU suites
+make test-smp SMP_REGRESS=0   # boot matrix only
 python3 tests/smp/smp_test.py --image build/ferrum-bios.img --smp 1 --log build/smp1-bios.log
-python3 tests/smp/smp_test.py --image build/ferrum-bios.img --smp 2 --log build/smp2-bios.log
 python3 tests/smp/smp_test.py --image build/ferrum-bios.img --smp 4 --log build/smp4-bios.log
 python3 tests/smp/smp_test.py --image build/ferrum-uefi.img --mode uefi --smp 4 --log build/smp4-uefi.log
+python3 tests/smp/smp_test.py --image build/ferrum-bios.img --smp 8 \
+    --expect-online 5 --log build/smp8-bios.log
 ```
 
 The harness fails on any `KERNEL PANIC`, `KERNEL EXCEPTION`, `#UD`, `#GP` or
-`sched lock stall` string, requires the `smp: stress` line and at least two
-CPUs (including at least one AP) with non-zero task ticks, and requires a
-complete `smp: t=` heartbeat line listing every online CPU.
+`sched lock stall` string.  It requires the BSP uncached/xAPIC line, every AP
+online line with a non-zero timer, `tlb shootdown ok=1` with the exact peer
+count and zero timeouts, one worker per online CPU with non-zero
+`task_ticks` **and** `worker_runs`, and a complete `smp: t=` heartbeat listing
+every online CPU.  For `-smp 1` it additionally requires the absence of all
+AP/stress/heartbeat markers.
 
 ### Kernel size (A26 layout)
 
-The SMP rebase preserves the 16 MiB kernel base and the 64 MiB growth bound:
+The SMP changes preserve the 16 MiB kernel base and the 64 MiB growth bound
+(measured after this M1 hardening):
 
 ```text
 __kernel_start = 0x01000000
-__kernel_end   = 0x0114a000
-__stack_top    = 0x011ca000
-image + stack  = 1.78 MiB of the 64 MiB bound
-freestanding remainder = 62.2 MiB
-.text end      = 0x010a51d6
+__kernel_end   = 0x014be000
+__stack_top    = 0x0153e000
+image + stack  = 5.25 MiB of the 64 MiB bound
+build/kernel.bin = 3,486,400 bytes
 ```
 
 The linker assertions (`__kernel_start == 0x01000000` and
@@ -351,17 +395,21 @@ assumptions were reintroduced; loaders and `tools/mkdisk.py` are unchanged.
 
 ```text
 make test
-  12 passed, 0 failed, 0 skipped   (BIOS)
-  12 passed, 0 failed, 0 skipped   (UEFI)
+  26 passed, 0 failed, 0 skipped   (BIOS)
+  26 passed, 0 failed, 0 skipped   (UEFI)
   RESULT: PASS
 
 make test-linux     PASS  (ABI, static/glibc/PIE, mmap; IPC/process suite)
 make test-threads   PASS  (7/7 pthread tests)
-make test-fs        PASS  (FerrumFS/FAT32/FFS2 mounts and corruption cases)
-make test-browser   PASS  (HTML/CSS/file/HTTP/TLS status/screenshot)
-make test-nativejs  PASS  (M1/M2 Boa runtime)
-make test-dom       PASS  (DOM PASS)
+make test-ptyjob    PASS  (8/8 controlling-terminal/job-control tests)
+make test-wayland-native PASS (compositor + real libwayland-client)
+make verify         21/21 BIOS + 21/21 UEFI checks
 ```
+
+These are the suites required for the SMP milestone and were rerun against
+this tree.  The wider baseline suites (`make test-fs`, `test-browser`,
+`test-nativejs`, `test-dom`) were not rerun for this M1 change and remain at
+their previously recorded status; none of their source files changed here.
 
 The idle loop re-checks the run queue after `schedule` returns and clears
 `need_resched` on every real switch.  Without that fix, a task published by
@@ -372,31 +420,44 @@ pre-existing user benchmark take 130–200 s; with it the case runs in
 ## 6. Remaining limits (honest)
 
 * **x2APIC register mode is not implemented.**  The kernel parses x2APIC MADT
-  entries but forces xAPIC MMIO by clearing `IA32_APIC_BASE[10]`.  A machine
-  that cannot leave x2APIC mode would need the MSR access path.
+  entries but forces xAPIC MMIO by clearing `IA32_APIC_BASE[10]`.  Entries
+  whose APIC ID cannot be named by the 8-bit xAPIC ICR (`>= 0xff`) are skipped
+  and reported.  A machine that cannot leave x2APIC mode would need the MSR
+  access path.
+* **M1 starts at most four APs.**  `smp::MAX_APS = 4` is a policy bound; the
+  arrays cover 16 slots but no test or audit exists for a fifth AP.
+  `-smp 8` proves that extra enabled CPUs are skipped, not started.
+* **No NUMA/SRAT awareness.**  `acpi` parses MADT only; there is no SRAT/SLIT,
+  memory affinity, CPU locality or NUMA-aware allocation.
 * **IOAPIC routing and MSI/MSI-X are BSP-only M1**, with no interrupt
   remapping.  ISA IRQ1/4/12 go through the IOAPIC and NVMe uses one MSI-X
   vector (`docs/IRQ.md`).  The PIT stays on the PIC/ExtINT path; PCI link
   routing, level-triggered PCI IRQs, MSI steering and interrupts owned by an
   AP are not implemented.
-* **No CPU hotplug, suspend/resume, S3/S4 or AP parking.**  APs that fail
-  bring-up are excluded permanently; a late AP would find no idle task and is
-  parked by `sched::ap_start`.
-* **No per-CPU load balancing policy.**  All CPUs steal from one FIFO queue;
-  there is no migration cost model, no cache affinity, no NUMA/SRAT awareness
-  and no priority boost for woken tasks.
-* **No full SMP safety outside the scheduler.**  VFS, console, disk, network,
-  GUI and the syscall paths still assume serialised access from the BSP.
-  Ring-3 tasks are pinned to CPU 0 for that reason.  Running arbitrary
-  user-mode I/O concurrently on APs is not supported.
+* **No CPU hotplug, suspend/resume, S3/S4 or AP parking.**  An AP that fails
+  bring-up is excluded permanently and stops further AP bring-up for that
+  boot (the trampoline parameter block is not reused); a late AP would find
+  no idle task and is parked by `sched::ap_start`.  There is no CPU
+  online/offline control.
+* **No per-CPU load balancing policy or affinity API.**  All CPUs steal from
+  one FIFO queue; there is no migration cost model, no cache affinity, no
+  priority boost for woken tasks and no user-visible `sched_setaffinity`
+  beyond the existing test stub.  `pinned_cpu` is the only affinity knob.
+* **No Linux-task SMP.**  VFS, console, disk, network, GUI and the syscall
+  paths still assume serialised access from the BSP.  Ring-3 native and Linux
+  tasks are pinned to CPU 0 for that reason; only marked kernel workers run on
+  APs.  Running arbitrary user-mode I/O concurrently on APs is not supported.
 * **Kernel-thread preemption is cooperative.**  A kernel thread that never
   calls `schedule` cannot be preempted by the timer (the timer sets
   `need_resched` but does not switch kernel contexts), because the kernel
   stacks and driver state are not yet fully reentrant.
 * **AP boot stacks are leaked.**  Each AP's 8 KiB boot stack doubles as its
   idle task's kernel stack and is never returned to the PMM.
-* **No x2APIC ID > 255 support in xAPIC ICR.**  With the forced xAPIC path
-  destination IDs are 8-bit; `MAX_CPUS` is 16.
+* **AP/trampoline assumptions are QEMU-tested only.**  The AP trampoline is
+  copied to physical `0x8000`, assumes A20 can be enabled through port `0x92`,
+  and assumes the firmware leaves the APs in the wait-for-SIPI state.  No
+  physical x86_64 machine has been tested; firmware that parks APs differently
+  (or requires a different INIT/SIPI timeout) is out of scope for this M1.
 * **TLB shootdown is IPI-based and bounded.**  It waits at most 200 ms; a CPU
   that fails to acknowledge is reported and the reaper still proceeds (best
   effort).  A stuck CPU can therefore leave a stale stack mapping.

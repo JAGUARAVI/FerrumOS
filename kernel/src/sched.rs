@@ -1533,7 +1533,11 @@ pub unsafe fn init() {
         smp::cpu_of(cpu).current.store(ptr::null_mut(), Ordering::Release);
     }
 
-    let _ = create_kernel("ksh", crate::shell::run, 5, 10).expect("shell task");
+    // The shell manipulates VFS/console/driver state that is not generally
+    // SMP-safe, so it is BSP-pinned.  Only the explicit SMP stress workers
+    // (created below) are allowed to run on application processors.
+    let _ = create_kernel_on("ksh", crate::shell::run, 5, 10, 0)
+        .expect("shell task");
     if smp::online_count() > 1 {
         let _ = create_kernel("smpstress", smp::stress_task, 15, 10)
             .expect("SMP stress task");
@@ -1568,6 +1572,9 @@ pub fn ap_start(cpu: usize) -> ! {
         (*idle).on_cpu = cpu as i8;
         gdt::set_kernel_stack((*idle).kernel_stack_top);
         crate::apic::start_timer(crate::pit::HZ as u32);
+        if crate::apic::timer_per_ms() != 0 {
+            pc.timer_started.store(true, Ordering::Release);
+        }
         cpu::sti();
     }
     idle_loop()

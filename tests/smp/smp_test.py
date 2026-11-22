@@ -149,11 +149,26 @@ def parse_stats(text):
     return out
 
 
+def parse_tlb(text):
+    """Return the last TLB-shootdown evidence tuple, or None."""
+    m = None
+    for m in re.finditer(
+            r"smp: tlb shootdown ok=(\d+) rounds=(\d+) targets=(\d+) "
+            r"acks=(\d+) timeouts=(\d+) us=(\d+)", text):
+        pass
+    if m is None:
+        return None
+    return tuple(int(m.group(i)) for i in range(1, 7))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--mode", choices=("bios", "uefi"), default="bios")
     ap.add_argument("--smp", type=int, default=4)
+    ap.add_argument("--expect-online", type=int, default=None,
+                    help="online CPU count when the M1 AP cap makes it differ "
+                         "from --smp (default: --smp)")
     ap.add_argument("--memory", type=int, default=1024)
     ap.add_argument("--qemu", default="qemu-system-x86_64")
     ap.add_argument("--log", default=None)
@@ -165,6 +180,10 @@ def main():
         return 2
     if args.smp < 1:
         print("--smp must be >= 1", file=sys.stderr)
+        return 2
+    expected = args.smp if args.expect_online is None else args.expect_online
+    if expected < 1 or expected > args.smp:
+        print("--expect-online must be in 1..--smp", file=sys.stderr)
         return 2
 
     q = Qemu(args)
@@ -182,38 +201,79 @@ def main():
 
         check(re.search(rf"smp: {args.smp} CPUs, BSP id \d+", text) is not None,
               f"MADT reports {args.smp} CPUs", failures)
-        check(f"scheduler: O(1) global bitmap queues, {args.smp} CPU(s) online"
+        check(f"scheduler: O(1) global bitmap queues, {expected} CPU(s) online"
               in text,
-              f"scheduler reports {args.smp} online CPUs", failures)
+              f"scheduler reports {expected} online CPUs", failures)
 
-        if args.smp > 1:
-            for cpu in range(1, args.smp):
-                # APIC IDs are 0..N-1 on QEMU's pc/q35 machine.
-                check(f"smp: cpu {cpu} apic {cpu} online" in text,
-                      f"AP {cpu} online log", failures)
+        if expected > 1:
+            # The BSP proves the LAPIC MMIO page is mapped uncached and the
+            # xAPIC SVR was written before any AP is started.
+            check(re.search(
+                r"smp: BSP apic \d+ xAPIC base 0x[0-9a-f]+ uncached=1 "
+                r"version 0x[0-9a-f]+ svr 0x[0-9a-f]+", text) is not None,
+                "BSP xAPIC/uncached MMIO log", failures)
+            for cpu in range(1, expected):
+                # APIC IDs are 0..N-1 on QEMU's pc/q35 machine.  version and
+                # svr only read back if the AP actually reached and enabled
+                # its own local APIC; timer != 0 proves calibration ran.
+                pat = (
+                    rf"smp: cpu {cpu} apic {cpu} online \(LAPIC 0x[0-9a-f]+ "
+                    rf"ver 0x[0-9a-f]+ svr 0x[0-9a-f]+ uncached=1 "
+                    rf"timer [1-9][0-9]* ticks/ms\)"
+                )
+                check(re.search(pat, text) is not None,
+                      f"AP {cpu} online + xAPIC timer log", failures)
+            if args.smp > expected:
+                check("smp: M1 bound, starting" in text,
+                      f"M1 AP cap enforced ({args.smp} detected, "
+                      f"{expected} online)", failures)
+
+            # Explicit TLB-shootdown evidence emitted by the stress task.
+            if not q.wait(rb"smp: tlb shootdown ", 30.0):
+                failures.append("TLB shootdown evidence")
+            q.pump(0.2)
+            tlb = parse_tlb(q.transcript())
+            if tlb is None:
+                failures.append("TLB shootdown result")
+            else:
+                ok, rounds, targets, acks, timeouts, us = tlb
+                print(f"  tlb: ok={ok} rounds={rounds} targets={targets} "
+                      f"acks={acks} timeouts={timeouts} us={us}", flush=True)
+                check(ok == 1 and rounds >= 1,
+                      "TLB shootdown completed", failures)
+                check(targets == expected - 1,
+                      f"TLB IPI targeted {targets}/{expected - 1} peer(s)",
+                      failures)
+                check(acks >= targets and timeouts == 0,
+                      f"TLB IPI acknowledged by {acks} peer(s), 0 timeout",
+                      failures)
 
             # The kernel runs a boot-time SMP stress task: one CPU-bound
-            # worker per online CPU.  It prints per-CPU task-tick deltas.
+            # worker per online CPU.  It prints per-CPU task-tick deltas and
+            # a marked-code counter for every CPU.
             if not q.wait(rb"smp: stress ", 30.0):
                 failures.append("SMP stress line")
             q.pump(1.0)
             text = q.transcript()
             m = re.search(
                 r"smp: stress (\d+) workers, \d+ ms, (\d+) yields, task_ticks"
-                r"((?: \d+)+)", text)
+                r"((?: \d+)+), worker_runs((?: \d+)+)", text)
             if not m:
                 failures.append("SMP stress result")
                 active_cpus = 0
                 active_aps = 0
+                worker_runs = []
             else:
                 workers = int(m.group(1))
                 yields = int(m.group(2))
                 deltas = [int(x) for x in m.group(3).split()]
+                worker_runs = [int(x) for x in m.group(4).split()]
                 active_cpus = sum(1 for d in deltas if d > 0)
                 active_aps = sum(1 for d in deltas[1:] if d > 0)
                 print(f"  stress: {workers} workers, {yields} yields, "
-                      f"task_ticks {deltas}", flush=True)
-                check(workers >= args.smp,
+                      f"task_ticks {deltas}, worker_runs {worker_runs}",
+                      flush=True)
+                check(workers >= expected,
                       f"{workers} stress workers created", failures)
                 check(yields > 100,
                       f"stress workers made progress ({yields} yields)",
@@ -222,23 +282,39 @@ def main():
                       f"{active_cpus} CPU(s) executed stress workers", failures)
                 check(active_aps >= 1,
                       f"{active_aps} AP(s) executed stress workers", failures)
+                check(len(worker_runs) == expected,
+                      f"worker_runs covers {len(worker_runs)}/{expected} CPUs",
+                      failures)
+                check(len(worker_runs) == expected
+                      and all(r > 0 for r in worker_runs),
+                      "every CPU executed the marked worker body", failures)
 
             # Verify timer heartbeats on every online CPU as well.
             q.wait(rb"smp: t=", 10.0)
             q.pump(2.2)
             stats = parse_stats(q.transcript())
-            check(len(stats) >= args.smp,
-                  f"timer stats for {len(stats)}/{args.smp} CPUs", failures)
-            for cpu in range(0, args.smp):
+            check(len(stats) >= expected,
+                  f"timer stats for {len(stats)}/{expected} CPUs", failures)
+            for cpu in range(0, expected):
                 st = stats.get(cpu)
                 if st is not None:
                     ticks, task_ticks, switches, _ = st
                     print(f"  cpu{cpu}: ticks={ticks} task_ticks={task_ticks} "
                           f"switches={switches}", flush=True)
+                    check(ticks > 0,
+                          f"cpu{cpu} received its own timer interrupts",
+                          failures)
 
             q.send("ps")
             check(q.wait(PROMPT, 60.0), "ps returns to the prompt", failures)
         else:
+            # -smp 1 must keep the uniprocessor serial transcript: no AP
+            # bring-up, no stress task and no per-CPU heartbeat.
+            for marker in ("smp: cpu 1 apic", "smp: stress ", "smp: t="):
+                check(marker not in text,
+                      f"uniprocessor transcript has no '{marker}'", failures)
+            check("smp: BSP apic" not in text,
+                  "uniprocessor transcript has no APIC bring-up line", failures)
             q.send("uname")
             check(q.wait(PROMPT, 60.0), "uname returns to the prompt", failures)
 

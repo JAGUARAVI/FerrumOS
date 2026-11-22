@@ -63,7 +63,7 @@ The user's explicit steering for this repository:
   `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 34/34 each),
-  `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
+  `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
   `make test-irq`, `make test-nativejs`,
@@ -131,8 +131,12 @@ The user's explicit steering for this repository:
   `phys_to_virt(pa)==pa`; Linux task PML4s are separate and currently map only
   0..8 GiB supervisor (extend before high allocations for Linux tasks).
   `pmm::free_pages` does not re-check reservations; never free a reserved PA.
-- Single BSP only: no AP bring-up/SMP. The scheduler and drivers assume one
-  CPU.
+- SMP M1: the BSP brings up up to four APs from MADT with INIT-SIPI-SIPI
+  (xAPIC only, AP trampoline at physical 0x8000).  Each CPU has its own
+  GDT/TSS, kernel stack, GS-based `PerCpu`, LAPIC timer and idle task.  One
+  global `SchedLock` protects the run queue; ring-3 tasks and the shell are
+  BSP-pinned.  No x2APIC/NUMA/hotplug/load-balancing/Linux-task SMP and no
+  physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
   (numbers in `kernel/src/syscall.rs`, current 0-44); Linux tasks use
   `syscall`/`sysret` (`kernel/src/linux_abi/numbers.rs`). Do not mix tables.
@@ -167,8 +171,9 @@ The user's explicit steering for this repository:
 - `Task.abi` only selects teardown (Linux vs native address space); it is not
   a syscall gate. Linux tasks must use `syscall`, native tasks `int 0x80`.
   Linux threads have per-task `fs_base`/TLS, shared fd/brk/mmap state via the
-  group leader, and an address-space refcount; futex wait can block. The
-  entry path still assumes one BSP and one syscall at a time per CPU.
+  group leader, and an address-space refcount; futex wait can block.  Linux
+  and native ring-3 tasks are BSP-pinned while `sched.rs` uses per-CPU
+  current/idle state; the syscall entry path is not cross-CPU reentrant.
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
   demand-paged with zero-fill faults and COW `fork` (A66,
