@@ -37,6 +37,8 @@ pub fn on_irq(frame: &mut TrapFrame) {
     crate::virtio_input::poll();
     crate::usb::poll();
     crate::sched::on_tick(frame);
+    // Only the BSP owns the PIT, so this cannot race with another printer.
+    crate::smp::print_stats(ticks());
 }
 
 /// Calibrate the TSC against the PIT. Must run with interrupts enabled and

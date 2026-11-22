@@ -339,7 +339,9 @@ says.
 
 ## Scheduler and tasks
 
-`kernel/src/sched.rs`. Preemptive, priority-based, **single CPU**.
+`kernel/src/sched.rs`. Preemptive, priority-based, **SMP-aware**: one global
+run queue, per-CPU current/idle/pending state and AP work stealing.  See
+`docs/SMP.md` for AP bring-up and the lock protocol.
 
 ### Task structure
 
@@ -353,8 +355,10 @@ says.
 * `pml4`, entry point, user stack pointer, `brk` start/current, `mmap_next`,
   exit code, `fb_mapped`;
 * parent pid, 32-byte name;
-* 8 file descriptors (`kind`, `used`, `pipe`, `node`, `offset`);
-* a 512-byte `fxsave` area (aligned 16).
+* a shared, refcounted `fdtable` pointer (dynamic descriptor table);
+* a 512-byte `fxsave` area (aligned 16);
+* `pinned_cpu` (-1 = any CPU, otherwise a fixed slot), `on_cpu` (currently
+  executing CPU, -1 = none) and `on_rq`.
 
 Slots double as PIDs: the index is the pid, so a pid is stable until the task
 is reaped. `alloc_slot` picks the first unused slot, which means PIDs are
@@ -364,17 +368,17 @@ state.
 ### Ready queues
 
 32 priority levels (`PRIO_LEVELS`), each a FIFO (`head`/`tail`, singly linked
-through `Task.next`). A `u32` **ready bitmap** has one bit per non-empty level.
-Selection is:
+through `Task.next`) **shared by every CPU**. A `u32` ready bitmap has one bit
+per non-empty level. A CPU selects the lowest non-empty level, then walks that
+list for the first `READY` task eligible for it (`pinned_cpu < 0` or equal to
+the CPU). This is O(1) in the common case and O(tasks) only when a priority
+contains pinned-away entries; ineligible priorities are masked in a local
+copy rather than spun on.  `remove_from_queues` is O(tasks) and only runs on
+kill/reap.
 
-```
-p = READY_BITMAP.trailing_zeros()   // lowest non-empty level
-t = QUEUE_HEAD[p]; advance head
-```
-
-Lowest number wins, so priority 0 is highest. This is **O(1) selection** (the
-bitmap is one register; `trailing_zeros` is `bsf`/`tzcnt`) and O(1) enqueue.
-`remove_from_queues` is O(tasks) and only runs on kill/reap.
+All queue and task-state mutations take `SCHED_LOCK`, a raw IRQ-disabled
+spinlock.  Lock order: `IRQs off -> SCHED_LOCK -> PMM/VMM/heap/fdtable locks`.
+The scheduler never sleeps while holding it.
 
 Priorities in the tree: idle 31, shell 5, user programs 10, benchmark workers
 10, kernel workers as created. `sleep_ms` **lowers** a sleeping task's
@@ -384,36 +388,49 @@ priority inheritance.
 
 ### Context switch
 
-`switch_context(prev_rsp, next_rsp)` (assembly) pushes `rbx, rbp, r12–r15`,
+`sched_switch(prev_rsp, next_rsp)` (assembly) pushes `rbx, rbp, r12–r15`,
 stores `rsp` through `prev_rsp`, loads `rsp` from `next_rsp`, pops the same six
-registers, and `ret`s into the resumed task. `schedule()`:
+registers, and `ret`s into the resumed task with `RAX=0`.  Save and restore
+are one asm block so no later call can clobber the saved return address (see
+`docs/SMP.md`). `schedule()`:
 
 1. disables interrupts (`save_and_disable`) and re-enables them on return;
-2. if the previous task was `RUNNING`, marks it `READY` and enqueues it;
-3. picks the next task (idle if the bitmap is empty);
-4. if it is the same task, returns immediately (a cheap no-op switch);
-5. otherwise sets `RUNNING`, updates `CURRENT`, writes `TSS.rsp0`, switches
-   `CR3` when the `pml4` differs, `fxsave`s the old FPU state and `fxrstor`s
-   the new one, and calls `switch_context`.
+2. if the previous task was `RUNNING`, marks it `READY`;
+3. stores it in this CPU's **pending** slot and picks the next eligible task
+   (this CPU's idle when none is eligible);
+4. if it is the same task, stays on it (cheap no-op switch);
+5. otherwise sets `RUNNING`, updates this CPU's `current`, writes `TSS.rsp0`,
+   switches `CR3` when the `pml4` differs, restores `IA32_FS_BASE`,
+   `fxsave`s/`fxrstor`s the FPU state, and calls `sched_switch`;
+6. the incoming task (or `task_start_*`) calls `sched_publish_pending`, which
+   clears the outgoing task's `on_cpu` and enqueues it if it is `READY`.  A
+   task is never visible to another CPU before its registers are completely
+   off the old stack.
 
 New kernel threads get a hand-built stack whose return address is
-`task_start_kernel` (which `sti`s, calls `kthread_bootstrap` and invokes the
-entry function). New user tasks get a hand-built `iretq` frame
-(`task_start_user` loads `argc`/`argv` into `RDI`/`RSI` from the stack and
-`iretq`s to ring 3 with `CS=0x20|3`, `SS=0x18|3`, `RFLAGS=0x202`).
+`task_start_kernel` (publish, `sti`, `kthread_bootstrap`). New user tasks use
+`task_start_user` or `task_start_user_regs` (full GPR image for fork/vfork);
+both publish the pending task before `iretq` to ring 3.
 
 ### Preemption
 
-`on_tick` runs from IRQ0 with interrupts already off:
+`on_tick` runs from the BSP PIT or an AP local-APIC timer with interrupts
+already off:
 
-* wakes sleepers whose `wake_tick` has passed;
-* increments the current task's `cpu_ticks`;
-* for a **user** task, decrements `ticks_left` and, at zero, sets
-  `NEED_RESCHED` and switches immediately;
-* for a **kernel** task, only sets `NEED_RESCHED`; the switch happens at the
+* wakes sleepers whose `wake_tick` has passed (only enqueueing tasks that are
+  not still executing on a CPU; otherwise `sched_publish_pending` does it);
+* increments this CPU's `ticks`/`task_ticks` and the current task's
+  `cpu_ticks`;
+* for a **user** task, decrements `ticks_left` and, at zero, sets this CPU's
+  `need_resched` and switches immediately;
+* for a **kernel** task, only sets `need_resched`; the switch happens at the
   next explicit `preempt_point()` (after a syscall) or blocking call. This
   avoids switching away from a kernel thread in the middle of arbitrary kernel
   code, at the cost of coarser kernel preemption.
+
+Each CPU has a private idle task, never placed on the run queue.  After
+returning from `schedule`, the idle loop re-checks the queue before `hlt`; an
+enqueue also sends a reschedule IPI to idle CPUs.
 
 ### Blocking, sleeping, waiting
 
@@ -422,10 +439,14 @@ entry function). New user tasks get a hand-built `iretq` frame
 * `sleep_ms(ms)` sets `SLEEPING` with `wake_tick = ticks + ms` and reschedules
   in a loop until the deadline passes.
 * `wait_pid(pid)` polls child state every 5 ms and returns the exit code.
-* `task_exit(code)` closes the task's fds, marks it `ZOMBIE`, records the exit
-  code and reschedules; the slot, address space and kernel stack are only
-  freed by `reap`, which the shell and `wait` call. A task that is never
-  reaped leaks its slot and pages.
+* `task_exit(code)` drops the task's fd-table reference, marks it `ZOMBIE`,
+  records the exit code and reschedules; the slot, address space and kernel
+  stack are only freed by `reap`, which the shell and `wait` call. A task that
+  is never reaped leaks its slot and pages.  `reap` refuses a task whose
+  `on_cpu` is still set, unmaps its kernel stack under the scheduler lock,
+  performs a TLB shootdown on the other CPUs (vector `0xF2`) and only then
+  returns the pages to the PMM.  Linux address-space release and thread-group
+  reaping are BSP-only.
 * `kill(pid, code)` refuses the idle task and already-zombie tasks, removes
   the target from its queue and marks it `ZOMBIE`; if the target is the
   current task it reschedules from inside `kill_current`.
@@ -708,9 +729,11 @@ and assert on screenshots plus the serial mirror of the terminal scrollback.
 * validates the RSDP (both checksums), prefers the XSDT on revision ≥ 2, else
   the RSDT;
 * walks tables with the checksum check and a 16 MiB size cap;
-* `MADT`: counts enabled local APIC entries into `cpu_count()`. **This is
-  informational** — no AP is started and no LAPIC is touched. Under QEMU
-  `-smp 8` the count is 8 while the scheduler still runs only the BSP;
+* `MADT`: records every enabled local APIC/x2APIC entry, the LAPIC base and
+  the IOAPIC entries.  The kernel also scans the EBDA/ROM for the RSDP when
+  the BIOS loader passes `rsdp = 0`.  AP bring-up, per-CPU APIC timers and the
+  scheduler are described in `docs/SMP.md`; IOAPIC/MSI routing, x2APIC
+  register mode and CPU hotplug remain absent;
 * `FADT`: PM1a/PM1b control ports, PM1 control length, DSDT address (or the
   X_DSDT field), the reset register (GAS, only I/O space below 64 KiB);
 * `DSDT`: scans AML for `_S5_` and decodes the two package integers that give
@@ -742,7 +765,11 @@ What is actually enforced:
   point are all checked; the initrd is re-validated at boot.
 * **Interrupt-safe locking**: `IrqSpinLock` disables interrupts while held, so
   a handler can never deadlock against a lock held in thread context on the
-  same CPU.
+  same CPU.  The scheduler uses its own raw spinlock with the same invariant.
+* **SMP scheduler core**: APs are started with INIT-SIPI-SIPI, have private
+  GDT/TSS and per-CPU idle tasks, and run unpinned kernel threads from the
+  global queue.  Ring-3/Linux tasks are pinned to the BSP; VFS, console,
+  syscall and driver state are not generally SMP-safe.
 * **Panic path** disables interrupts and prints to serial and screen before
   halting; a kernel fault never returns to user mode.
 
@@ -760,8 +787,11 @@ What is **not** there, and should not be implied:
 * **No capability model, no uid/gid, no permissions on VFS nodes**: every task
   can read every file and call every syscall, including `shutdown`.
 * **No rate limiting** on syscalls or console output.
-* The kernel is **not SMP-safe**: many `static mut` structures are protected
-  only by "there is exactly one CPU".
+* The kernel is **not generally SMP-safe** outside the scheduler core.  The
+  run queue, per-CPU current/idle state, APIC timer/IPIs and kernel-thread
+  migration are SMP-aware, but ring-3 stays pinned to the BSP because VFS,
+  console, drivers and parts of the syscall surface still assume serialised
+  access.
 
 Treat this as a research/teaching kernel: it demonstrates the mechanisms, not
 production hardening.

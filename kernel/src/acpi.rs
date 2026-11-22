@@ -13,6 +13,22 @@ static mut RESET_VALUE: u8 = 0;
 static mut RESET_VALID: bool = false;
 static mut CPU_COUNT: u32 = 1;
 static mut ACPI_VALID: bool = false;
+static mut RSDP_ADDR: u64 = 0;
+
+/// Copied into `smp.rs`; keep in sync with `smp::MAX_CPUS`.
+pub const MAX_CPUS: usize = 16;
+const MAX_IOAPICS: usize = 8;
+
+// MADT topology.
+static mut LAPIC_BASE: u64 = 0xFEE0_0000;
+static mut APIC_IDS: [u32; MAX_CPUS] = [0; MAX_CPUS];
+static mut APIC_ENABLED: [bool; MAX_CPUS] = [false; MAX_CPUS];
+static mut APIC_X2: [bool; MAX_CPUS] = [false; MAX_CPUS];
+static mut APIC_ENTRIES: u32 = 0;
+static mut IOAPIC_COUNT: u32 = 0;
+static mut IOAPIC_ADDR: [u32; MAX_IOAPICS] = [0; MAX_IOAPICS];
+static mut IOAPIC_GSI: [u32; MAX_IOAPICS] = [0; MAX_IOAPICS];
+static mut MADT_FOUND: bool = false;
 
 fn checksum(bytes: &[u8]) -> bool {
     let mut sum = 0u8;
@@ -28,6 +44,55 @@ pub(crate) fn extent_ok(addr: u64, len: usize) -> bool {
         && addr
             .checked_add(len as u64)
             .map_or(false, |end| end <= vmm::PHYS_MAX)
+}
+
+/// Locate the RSDP when the loader did not provide one.  The BIOS loader
+/// passes `rsdp = 0`, so scan the EBDA and the `0xe0000..0xfffff` ROM window
+/// in 16-byte steps.  Checksums and extents are validated before accepting.
+unsafe fn scan_rsdp() -> u64 {
+    let e = core::ptr::read_unaligned(0x40e as *const u16) as u64 * 16;
+    if (0x8000..0xa0000).contains(&e) {
+        let end = (e + 1024).min(0xa0000);
+        let mut p = e;
+        while p + 20 <= end {
+            if valid_rsdp(p) {
+                return p;
+            }
+            p += 16;
+        }
+    }
+    let mut p = 0xe0000u64;
+    while p + 20 <= 0x100000 {
+        if valid_rsdp(p) {
+            return p;
+        }
+        p += 16;
+    }
+    0
+}
+
+unsafe fn valid_rsdp(rsdp: u64) -> bool {
+    if !extent_ok(rsdp, 20) {
+        return false;
+    }
+    let p = vmm::phys_to_virt(rsdp) as *const u8;
+    if core::slice::from_raw_parts(p, 8) != b"RSD PTR " {
+        return false;
+    }
+    let rev = *p.add(15);
+    let len = if rev >= 2 {
+        if !extent_ok(rsdp, 24) {
+            return false;
+        }
+        let l = core::ptr::read_unaligned(p.add(20) as *const u32) as usize;
+        if !(36..=4096).contains(&l) || !extent_ok(rsdp, l) {
+            return false;
+        }
+        l
+    } else {
+        20
+    };
+    checksum(core::slice::from_raw_parts(p, len))
 }
 
 unsafe fn table_at(addr: u64) -> Option<(&'static [u8], u32)> {
@@ -106,6 +171,17 @@ unsafe fn find_table(rsdp: u64, signature: &[u8; 4]) -> Option<u64> {
     None
 }
 
+unsafe fn push_apic(id: u32, x2: bool, enabled: bool) {
+    if APIC_ENTRIES as usize >= MAX_CPUS {
+        return;
+    }
+    let i = APIC_ENTRIES as usize;
+    APIC_IDS[i] = id;
+    APIC_X2[i] = x2;
+    APIC_ENABLED[i] = enabled;
+    APIC_ENTRIES += 1;
+}
+
 unsafe fn parse_madt(rsdp: u64) {
     let Some(madt) = find_table(rsdp, b"APIC") else {
         return;
@@ -115,6 +191,11 @@ unsafe fn parse_madt(rsdp: u64) {
     if len < 44 || len > 1024 * 1024 || !extent_ok(madt, len) {
         return;
     }
+    MADT_FOUND = true;
+    let hdr_lapic = core::ptr::read_unaligned(p.add(36) as *const u32) as u64;
+    if hdr_lapic != 0 {
+        LAPIC_BASE = hdr_lapic & 0xffff_f000;
+    }
     let mut off = 44;
     let mut count = 0u32;
     while off + 2 <= len {
@@ -123,20 +204,47 @@ unsafe fn parse_madt(rsdp: u64) {
         if entry_len < 2 || off + entry_len > len {
             break;
         }
-        if kind == 0 {
-            let flags = if entry_len >= 8 {
-                core::ptr::read_unaligned(p.add(off + 4) as *const u32)
-            } else {
-                0
-            };
-            if flags & 1 != 0 || flags == 0 {
-                count += 1;
+        match kind {
+            // Processor Local APIC.
+            0 if entry_len >= 8 => {
+                let id = *p.add(off + 3) as u32;
+                let flags = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
+                let on = flags & 1 != 0 || flags == 0;
+                if on {
+                    count += 1;
+                }
+                push_apic(id, false, on);
             }
+            // Local x2APIC: full 32-bit APIC ID in the first DWORD.
+            9 if entry_len >= 16 => {
+                let id = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
+                let flags = core::ptr::read_unaligned(p.add(off + 8) as *const u32);
+                let on = flags & 1 != 0 || flags == 0;
+                if on {
+                    count += 1;
+                }
+                push_apic(id, true, on);
+            }
+            // IOAPIC: id, MMIO address, GSI base.
+            1 if entry_len >= 12 && (IOAPIC_COUNT as usize) < MAX_IOAPICS => {
+                let i = IOAPIC_COUNT as usize;
+                IOAPIC_ADDR[i] = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
+                IOAPIC_GSI[i] = core::ptr::read_unaligned(p.add(off + 8) as *const u32);
+                IOAPIC_COUNT += 1;
+            }
+            // Local APIC address override (64-bit).
+            5 if entry_len >= 12 => {
+                let a = core::ptr::read_unaligned(p.add(off + 4) as *const u64);
+                if a != 0 {
+                    LAPIC_BASE = a & 0xffff_f000;
+                }
+            }
+            _ => {}
         }
         off += entry_len;
     }
     if count > 0 {
-        CPU_COUNT = count;
+        CPU_COUNT = count.min(MAX_CPUS as u32);
     }
 }
 
@@ -233,10 +341,15 @@ fn parse_aml_int(data: &[u8], pos: &mut usize, len: usize) -> Option<u8> {
     }
 }
 
-pub unsafe fn init(rsdp: u64) {
+pub unsafe fn init(rsdp_hint: u64) {
+    let mut rsdp = rsdp_hint;
+    if !valid_rsdp(rsdp) {
+        rsdp = scan_rsdp();
+    }
     if rsdp == 0 {
         return;
     }
+    RSDP_ADDR = rsdp;
     parse_madt(rsdp);
     let Some(fadt) = find_table(rsdp, b"FACP") else {
         return;
@@ -290,6 +403,84 @@ pub fn valid() -> bool {
 
 pub fn cpu_count() -> u32 {
     unsafe { CPU_COUNT }
+}
+
+pub fn bsp_apic_id() -> u32 {
+    crate::cpu::apic_id()
+}
+
+pub fn local_apic_base() -> u64 {
+    unsafe { LAPIC_BASE }
+}
+
+pub fn madt_found() -> bool {
+    unsafe { MADT_FOUND }
+}
+
+pub fn apic_entries() -> u32 {
+    unsafe { APIC_ENTRIES }
+}
+
+pub fn apic_id_at(i: usize) -> u32 {
+    unsafe {
+        if i < MAX_CPUS {
+            APIC_IDS[i]
+        } else {
+            0
+        }
+    }
+}
+
+pub fn apic_enabled_at(i: usize) -> bool {
+    unsafe { i < MAX_CPUS && APIC_ENABLED[i] }
+}
+
+pub fn apic_is_x2_at(i: usize) -> bool {
+    unsafe { i < MAX_CPUS && APIC_X2[i] }
+}
+
+pub fn ioapic_count() -> u32 {
+    unsafe { IOAPIC_COUNT }
+}
+
+pub fn ioapic_addr_at(i: usize) -> u32 {
+    unsafe {
+        if i < MAX_IOAPICS {
+            IOAPIC_ADDR[i]
+        } else {
+            0
+        }
+    }
+}
+
+pub fn rsdp() -> u64 {
+    unsafe { RSDP_ADDR }
+}
+
+/// Log the raw MADT topology.  Called from `smp::init` while the BSP is still
+/// the only CPU running kernel code, so plain serial output is safe.
+pub fn print_topology() {
+    crate::sprintln!(
+        "smp: {} CPUs, BSP id {}, LAPIC {:#x}{}",
+        cpu_count(),
+        bsp_apic_id(),
+        local_apic_base(),
+        if madt_found() { "" } else { " (no MADT, fallback)" }
+    );
+    for i in 0..apic_entries() as usize {
+        crate::sprintln!(
+            "smp:   madt cpu{} apic id {} {}{}",
+            i,
+            apic_id_at(i),
+            if apic_enabled_at(i) { "enabled" } else { "disabled" },
+            if apic_is_x2_at(i) { " x2APIC" } else { "" }
+        );
+    }
+    crate::sprintln!(
+        "smp:   {} IOAPIC entr{} (not routed; PIC/PIT retained on the BSP)",
+        ioapic_count(),
+        if ioapic_count() == 1 { "y" } else { "ies" }
+    );
 }
 
 pub fn slp_types() -> (u8, u8) {

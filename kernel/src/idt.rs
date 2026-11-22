@@ -89,9 +89,89 @@ extern "C" {
     static isr_table: [u64; 48];
     fn isr_default();
     fn isr128();
+    fn isr_apic_timer();
+    fn isr_apic_resched();
+    fn isr_tlb();
+    fn isr_lapic_spurious();
 }
 
 core::arch::global_asm!(include_str!("isr.s"));
+
+// Dedicated APIC entry points.  They use the same TrapFrame layout as isr.s,
+// but live here so isr.s keeps exactly 48 legacy vectors.
+core::arch::global_asm!(
+    r#"
+.intel_syntax noprefix
+.section .text, "ax"
+
+.global isr_apic_timer
+.type isr_apic_timer, @function
+isr_apic_timer:
+    push 0
+    push 0x41
+    jmp apic_common
+
+.global isr_apic_resched
+.type isr_apic_resched, @function
+isr_apic_resched:
+    push 0
+    push 0xf1
+    jmp apic_common
+
+.global isr_tlb
+.type isr_tlb, @function
+isr_tlb:
+    push 0
+    push 0xf2
+    jmp apic_common
+
+.global isr_lapic_spurious
+.type isr_lapic_spurious, @function
+isr_lapic_spurious:
+    iretq
+
+apic_common:
+    push r15
+    push r14
+    push r13
+    push r12
+    push r11
+    push r10
+    push r9
+    push r8
+    push rbp
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push rbx
+    push rax
+
+    mov rdi, rsp
+    mov r15, rsp
+    and rsp, -16
+    call interrupt_dispatch
+    mov rsp, r15
+
+    pop rax
+    pop rbx
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    pop rbp
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    add rsp, 16
+    iretq
+"#
+);
 
 pub unsafe fn init() {
     let idt = &mut *core::ptr::addr_of_mut!(IDT);
@@ -104,11 +184,45 @@ pub unsafe fn init() {
         idt[i].set(table[i], gdt::KERNEL_CS, dpl, 0, true);
     }
     idt[0x80].set(isr128 as u64, gdt::KERNEL_CS, 3, 0, true);
-    idt[255].set(isr_default as u64, gdt::KERNEL_CS, 0, 0, true);
+    idt[crate::apic::VEC_TIMER as usize].set(
+        isr_apic_timer as u64,
+        gdt::KERNEL_CS,
+        0,
+        0,
+        true,
+    );
+    idt[crate::apic::VEC_RESCHED as usize].set(
+        isr_apic_resched as u64,
+        gdt::KERNEL_CS,
+        0,
+        0,
+        true,
+    );
+    idt[crate::apic::VEC_TLB as usize].set(
+        isr_tlb as u64,
+        gdt::KERNEL_CS,
+        0,
+        0,
+        true,
+    );
+    idt[crate::apic::VEC_SPURIOUS as usize].set(
+        isr_lapic_spurious as u64,
+        gdt::KERNEL_CS,
+        0,
+        0,
+        true,
+    );
 
     let idtr = &mut *core::ptr::addr_of_mut!(IDTR);
     idtr.limit = (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16;
     idtr.base = idt.as_ptr() as u64;
+    load();
+}
+
+/// Load the shared IDT on the calling CPU (the entries are identical; only
+/// the per-CPU TSS that its interrupt gates reference differs).
+pub unsafe fn load() {
+    let idtr = &*core::ptr::addr_of!(IDTR);
     asm!("lidt [{}]", in(reg) idtr as *const IdtPointer, options(nomem, nostack));
 }
 
@@ -122,6 +236,16 @@ pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
         irq(vector as u8 - 32, f);
     } else if vector == 0x80 {
         crate::syscall::dispatch(f);
+    } else if vector == crate::apic::VEC_TIMER as u64 {
+        crate::apic::eoi();
+        crate::sched::on_tick(f);
+    } else if vector == crate::apic::VEC_RESCHED as u64 {
+        crate::apic::eoi();
+    } else if vector == crate::apic::VEC_TLB as u64 {
+        crate::apic::eoi();
+        crate::smp::on_tlb_ipi();
+    } else if vector == crate::apic::VEC_SPURIOUS as u64 {
+        // No EOI for a spurious interrupt.
     } else {
         kernel_panic(f, "unexpected interrupt vector");
     }
@@ -157,20 +281,6 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         0
     };
     if f.is_user() {
-        let sig = match vector {
-            0 => 8,  // SIGFPE
-            4 => 4,  // SIGILL
-            6 => 4,  // SIGILL
-            8 => 8,  // SIGFPE
-            11 => 11, // SIGSEGV
-            13 => 11, // SIGSEGV
-            16 => 8, // SIGFPE
-            19 => 4, // SIGILL
-            _ => 0,
-        };
-        if sig != 0 && crate::linux::deliver_user_fault(f, sig) {
-            return;
-        }
         crate::console::_print(format_args!(
             "\n[user fault] {} error={:#x} rip={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x}\n",
             name, f.error, f.rip, cr2,
@@ -179,8 +289,7 @@ fn exception(vector: u64, f: &mut TrapFrame) {
             unsafe { crate::cpu::rdmsr(0xC000_0080) },
             f.cs
         ));
-        // Do not hold IRQ_LOCK across kill_current(): it schedules away and
-        // would leak the guard, wedging the next user fault with IRQs off.
+        let _g = IRQ_LOCK.lock();
         crate::sched::kill_current(0x80 | vector as i32);
         return;
     }
@@ -216,10 +325,6 @@ fn irq(irq: u8, f: &mut TrapFrame) {
         4 => crate::serial_input::on_irq(),
         12 => crate::mouse::on_irq(),
         _ => {}
-    }
-    // A queued signal reaches a Linux task even while it is only preempted.
-    if f.is_user() {
-        crate::linux::deliver_pending_trap(f);
     }
 }
 

@@ -10,6 +10,7 @@ extern crate alloc;
 mod serial;
 
 mod acpi;
+mod apic;
 mod ata;
 mod bench;
 mod block;
@@ -50,6 +51,7 @@ mod rtc;
 mod sched;
 mod serial_input;
 mod shell;
+mod smp;
 mod sync;
 mod syscall;
 mod user;
@@ -259,6 +261,12 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         slpa,
         slpb
     );
+    if acpi::madt_found() {
+        unsafe { acpi::print_topology() };
+        unsafe { smp::init() };
+    } else {
+        kprintln!("smp: no MADT, running uniprocessor");
+    }
 
     // Networking is polled (no PCI IRQ) and comes up before the scheduler so
     // the boot log reports the NIC. A missing NIC is not fatal: the shell
@@ -278,7 +286,11 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     }
 
     unsafe { sched::init() };
-    kprintln!("  scheduler: O(1) bitmap queues, preemptive user tasks");
+    smp::release_aps();
+    kprintln!(
+        "  scheduler: O(1) global bitmap queues, {} CPU(s) online, preemptive",
+        smp::online_count()
+    );
     kprintln!(
         "\x1b[1;32mboot complete\x1b[0m in {} ms",
         pit::uptime_ms()

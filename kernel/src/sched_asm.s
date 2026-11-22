@@ -1,10 +1,16 @@
 .intel_syntax noprefix
 .section .text, "ax"
 
-/* void switch_context(u64 *prev_rsp, u64 next_rsp) */
-.global switch_context
-.type switch_context, @function
-switch_context:
+/* sched_switch(u64 *prev_rsp, u64 next_rsp)
+ *
+ * Save the outgoing task and load the incoming one in one asm block.  A
+ * previous split save/restore implementation returned to Rust between the two
+ * halves; the follow-up `call` then overwrote the saved return address on the
+ * outgoing stack.  Keeping both halves here avoids that entirely.
+ */
+.global sched_switch
+.type sched_switch, @function
+sched_switch:
     push rbx
     push rbp
     push r12
@@ -13,6 +19,7 @@ switch_context:
     push r15
     mov [rdi], rsp
     mov rsp, rsi
+    xor eax, eax
     pop r15
     pop r14
     pop r13
@@ -20,11 +27,12 @@ switch_context:
     pop rbp
     pop rbx
     ret
-.size switch_context, . - switch_context
+.size sched_switch, . - sched_switch
 
 .global task_start_kernel
 .type task_start_kernel, @function
 task_start_kernel:
+    call sched_publish_pending
     sti
     call kthread_bootstrap
     ud2
@@ -33,6 +41,7 @@ task_start_kernel:
 .global task_start_user
 .type task_start_user, @function
 task_start_user:
+    call sched_publish_pending
     mov rdi, [rsp + 40]
     mov rsi, [rsp + 48]
     /* Do not leak kernel registers into user mode. */

@@ -5,6 +5,7 @@ use crate::cpu;
 use crate::gdt;
 use crate::idt::TrapFrame;
 use crate::pmm;
+use crate::smp;
 use crate::vmm;
 use core::arch::asm;
 use core::ptr;
@@ -119,6 +120,15 @@ pub struct Task {
     /// Shared, refcounted descriptor table; null until the first fd operation.
     pub fdtable: *mut fdtable::FdTable,
     pub fpu: FpuState,
+    /// CPU affinity: -1 = any online CPU, otherwise a fixed CPU slot.
+    /// Ring-3 tasks are pinned to the BSP until the syscall/VFS/console/driver
+    /// layers are SMP-safe.
+    pub pinned_cpu: i8,
+    /// CPU currently executing this task, -1 if none.  Guarded by SCHED_LOCK.
+    pub on_cpu: i8,
+    /// Linked into one of the global run queues.
+    pub on_rq: u8,
+    pub _pad6: u8,
 }
 
 impl Task {
@@ -167,23 +177,67 @@ impl Task {
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
             fpu: FpuState::new(),
+            pinned_cpu: -1,
+            on_cpu: -1,
+            on_rq: 0,
+            _pad6: 0,
         }
     }
 }
 
 static mut TASKS: [Task; MAX_TASKS] = [const { Task::new() }; MAX_TASKS];
 static mut KSTACK_USED: [bool; MAX_TASKS] = [false; MAX_TASKS];
-static mut CURRENT: *mut Task = ptr::null_mut();
-static mut IDLE: *mut Task = ptr::null_mut();
 static mut QUEUE_HEAD: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS];
 static mut QUEUE_TAIL: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS];
 static READY_BITMAP: AtomicU32 = AtomicU32::new(0);
-static mut SCHED_READY: bool = false;
-static NEED_RESCHED: AtomicBool = AtomicBool::new(false);
+static SCHED_READY: AtomicBool = AtomicBool::new(false);
 static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
+/// Scheduler spinlock.  Interrupts are disabled for the whole critical
+/// section; every acquisition is a short queue/state update and must never
+/// sleep or allocate.  Lock order: `IRQs off -> SCHED_LOCK -> PMM/VMM/...`.
+struct SchedLock {
+    locked: AtomicBool,
+}
+
+pub struct SchedGuard {
+    flags: u64,
+}
+
+impl SchedLock {
+    const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    fn lock(&self) -> SchedGuard {
+        let flags = unsafe { cpu::save_and_disable() };
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            unsafe { cpu::pause() };
+        }
+        SchedGuard { flags }
+    }
+}
+
+impl Drop for SchedGuard {
+    fn drop(&mut self) {
+        SCHED_LOCK.locked.store(false, Ordering::Release);
+        unsafe { cpu::restore_flags(self.flags) };
+    }
+}
+
+static SCHED_LOCK: SchedLock = SchedLock::new();
+/// Sentinel kernel-stack slot for per-CPU idle tasks, which use the AP boot
+/// stack and must never be freed by `reap`.
+const IDLE_KSTACK: u16 = 0xffff;
+
 extern "C" {
-    fn switch_context(prev_rsp: *mut u64, next_rsp: u64);
+    fn sched_switch(prev_rsp: *mut u64, next_rsp: u64) -> u64;
     fn task_start_kernel();
     fn task_start_user();
     fn task_start_user_regs();
@@ -201,6 +255,7 @@ core::arch::global_asm!(
 .global task_start_user_regs
 .type task_start_user_regs, @function
 task_start_user_regs:
+    call sched_publish_pending
     pop r15
     pop r14
     pop r13
@@ -222,7 +277,7 @@ task_start_user_regs:
 );
 
 pub fn ready() -> bool {
-    unsafe { SCHED_READY }
+    SCHED_READY.load(Ordering::Acquire)
 }
 
 pub fn set_gui(active: bool) {
@@ -380,72 +435,64 @@ pub fn wait_pid(pid: u32, parent: u32) -> i64 {
 }
 
 pub unsafe fn current() -> *mut Task {
-    CURRENT
+    smp::this_cpu().current.load(Ordering::Relaxed)
 }
 
 pub unsafe fn current_task() -> &'static mut Task {
-    &mut *CURRENT
+    &mut *current()
 }
 
 pub fn current_pid() -> u32 {
     unsafe {
-        if CURRENT.is_null() {
+        let t = current();
+        if t.is_null() {
             0
         } else {
-            (*CURRENT).id
+            (*t).id
         }
     }
 }
 
 pub fn current_is_user() -> bool {
     unsafe {
-        if CURRENT.is_null() {
+        let t = current();
+        if t.is_null() {
             false
         } else {
-            (*CURRENT).user != 0
+            (*t).user != 0
         }
     }
 }
 
-unsafe fn enqueue(t: *mut Task) {
-    if t.is_null() {
+pub unsafe fn set_current(t: *mut Task) {
+    smp::this_cpu().current.store(t, Ordering::Relaxed);
+}
+
+unsafe fn enqueue_locked(t: *mut Task) {
+    if t.is_null() || (*t).on_rq != 0 {
         return;
     }
     let p = ((*t).priority as usize) & (PRIO_LEVELS - 1);
-    if QUEUE_HEAD[p] == t || QUEUE_TAIL[p] == t {
-        return; // already queued
-    }
     (*t).next = ptr::null_mut();
+    (*t).on_rq = 1;
     if QUEUE_TAIL[p].is_null() {
         QUEUE_HEAD[p] = t;
     } else {
         (*QUEUE_TAIL[p]).next = t;
     }
     QUEUE_TAIL[p] = t;
-    READY_BITMAP.fetch_or(1u32 << p, Ordering::Relaxed);
+    READY_BITMAP.fetch_or(1u32 << p, Ordering::Release);
 }
 
-unsafe fn dequeue() -> *mut Task {
-    let bitmap = READY_BITMAP.load(Ordering::Relaxed);
-    if bitmap == 0 {
-        return ptr::null_mut();
+unsafe fn enqueue(t: *mut Task) {
+    {
+        let _g = SCHED_LOCK.lock();
+        enqueue_locked(t);
     }
-    let p = bitmap.trailing_zeros() as usize;
-    let t = QUEUE_HEAD[p];
-    if t.is_null() {
-        READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Relaxed);
-        return ptr::null_mut();
-    }
-    QUEUE_HEAD[p] = (*t).next;
-    if QUEUE_HEAD[p].is_null() {
-        QUEUE_TAIL[p] = ptr::null_mut();
-        READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Relaxed);
-    }
-    (*t).next = ptr::null_mut();
-    t
+    smp::kick_idle_cpus();
 }
 
-unsafe fn remove_from_queues(t: *mut Task) {
+unsafe fn remove_from_queues_locked(t: *mut Task) {
     for p in 0..PRIO_LEVELS {
         let mut prev: *mut Task = ptr::null_mut();
         let mut cur = QUEUE_HEAD[p];
@@ -462,8 +509,10 @@ unsafe fn remove_from_queues(t: *mut Task) {
                     QUEUE_TAIL[p] = prev;
                 }
                 (*cur).next = ptr::null_mut();
+                (*cur).on_rq = 0;
                 if QUEUE_HEAD[p].is_null() {
-                    READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Relaxed);
+                    QUEUE_TAIL[p] = ptr::null_mut();
+                    READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Release);
                 }
                 return;
             }
@@ -473,21 +522,81 @@ unsafe fn remove_from_queues(t: *mut Task) {
     }
 }
 
-unsafe fn pick_next() -> *mut Task {
-    while READY_BITMAP.load(Ordering::Relaxed) != 0 {
-        let t = dequeue();
-        if t.is_null() {
-            break;
+unsafe fn remove_from_queues(t: *mut Task) {
+    let _g = SCHED_LOCK.lock();
+    remove_from_queues_locked(t);
+}
+
+fn cpu_eligible(t: *mut Task, cpu: usize) -> bool {
+    unsafe {
+        let pin = (*t).pinned_cpu;
+        pin < 0 || pin as usize == cpu
+    }
+}
+
+/// Pop the highest-priority task this CPU may run.  APs skip BSP-pinned
+/// ring-3/Linux tasks but steal any eligible kernel thread.
+unsafe fn pick_next_locked(cpu: usize) -> *mut Task {
+    let mut bitmap = READY_BITMAP.load(Ordering::Acquire);
+    while bitmap != 0 {
+        let p = bitmap.trailing_zeros() as usize;
+        let mut prev: *mut Task = ptr::null_mut();
+        let mut cur = QUEUE_HEAD[p];
+        let mut guard = 0;
+        while !cur.is_null() && guard < MAX_TASKS * 2 {
+            guard += 1;
+            let next = (*cur).next;
+            if (*cur).state != TASK_READY || (*cur).used == 0 {
+                if prev.is_null() {
+                    QUEUE_HEAD[p] = next;
+                } else {
+                    (*prev).next = next;
+                }
+                if QUEUE_TAIL[p] == cur {
+                    QUEUE_TAIL[p] = prev;
+                }
+                (*cur).next = ptr::null_mut();
+                (*cur).on_rq = 0;
+                if QUEUE_HEAD[p].is_null() {
+                    QUEUE_TAIL[p] = ptr::null_mut();
+                    READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Release);
+                }
+                cur = next;
+                continue;
+            }
+            if cpu_eligible(cur, cpu) {
+                if prev.is_null() {
+                    QUEUE_HEAD[p] = next;
+                } else {
+                    (*prev).next = next;
+                }
+                if QUEUE_TAIL[p] == cur {
+                    QUEUE_TAIL[p] = prev;
+                }
+                (*cur).next = ptr::null_mut();
+                (*cur).on_rq = 0;
+                if QUEUE_HEAD[p].is_null() {
+                    QUEUE_TAIL[p] = ptr::null_mut();
+                    READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Release);
+                }
+                return cur;
+            }
+            prev = cur;
+            cur = next;
         }
-        if (*t).state == TASK_READY {
-            return t;
+        // Every entry at this priority is pinned elsewhere; mask it in the
+        // local bitmap instead of spinning on the global one.
+        bitmap &= !(1u32 << p);
+        if QUEUE_HEAD[p].is_null() {
+            READY_BITMAP.fetch_and(!(1u32 << p), Ordering::Release);
         }
     }
-    IDLE
+    ptr::null_mut()
 }
 
 pub fn ready_count() -> usize {
     unsafe {
+        let _g = SCHED_LOCK.lock();
         let mut n = 0;
         for p in 0..PRIO_LEVELS {
             let mut cur = QUEUE_HEAD[p];
@@ -502,58 +611,119 @@ pub fn ready_count() -> usize {
     }
 }
 
+fn cpu_idle(cpu: usize) -> *mut Task {
+    smp::cpu_of(cpu).idle.load(Ordering::Relaxed)
+}
+
+pub fn is_idle_task(t: *mut Task) -> bool {
+    for i in 0..smp::MAX_CPUS {
+        if cpu_idle(i) == t {
+            return true;
+        }
+    }
+    false
+}
+
+/// Publish the task saved by the previous context switch, now that the
+/// incoming task is running.  This is what keeps a task invisible to other
+/// CPUs until its registers are completely off the old stack.
+#[no_mangle]
+pub extern "C" fn sched_publish_pending() {
+    let cpu = smp::cpu_index();
+    let pc = smp::cpu_of(cpu);
+    let pending = pc.pending.swap(ptr::null_mut(), Ordering::AcqRel);
+    if pending.is_null() {
+        return;
+    }
+    unsafe {
+        {
+            let _g = SCHED_LOCK.lock();
+            (*pending).on_cpu = -1;
+            if (*pending).state == TASK_READY && !is_idle_task(pending) {
+                enqueue_locked(pending);
+            }
+        }
+    }
+    smp::kick_idle_cpus();
+}
+
 pub unsafe fn schedule() {
     let flags = cpu::save_and_disable();
-    let prev = CURRENT;
-    if prev.is_null() || !SCHED_READY {
+    if !ready() {
+        cpu::restore_flags(flags);
+        return;
+    }
+    let cpu = smp::cpu_index();
+    let pc = smp::cpu_of(cpu);
+    let prev = current();
+    if prev.is_null() {
         cpu::restore_flags(flags);
         return;
     }
     // CLONE_THREAD siblings are not waitable and their slot/kernel stack must
-    // not leak.  Reap them from a different task's context, never while the
-    // outgoing address space is still installed in CR3.
+    // not leak.  BSP-only: Linux address spaces are BSP-private here.
     if DEAD_THREADS.swap(false, Ordering::Relaxed) {
         reap_dead_threads();
     }
-    if (*prev).state == TASK_RUNNING {
-        (*prev).state = TASK_READY;
-        enqueue(prev);
+
+    let mut next;
+    let mut kick = false;
+    let mut no_switch = false;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*prev).state == TASK_RUNNING {
+            (*prev).state = TASK_READY;
+        }
+        // Keep on_cpu set until the context is saved.  A waker that sees
+        // on_cpu >= 0 only marks READY; the publish path enqueues it.
+        pc.pending.store(prev, Ordering::Release);
+        next = pick_next_locked(cpu);
+        if next.is_null() {
+            next = cpu_idle(cpu);
+        }
+        if next.is_null() || next == prev {
+            (*prev).state = TASK_RUNNING;
+            (*prev).on_cpu = cpu as i8;
+            pc.pending.store(ptr::null_mut(), Ordering::Release);
+            no_switch = true;
+        } else {
+            (*next).state = TASK_RUNNING;
+            (*next).on_cpu = cpu as i8;
+            pc.current.store(next, Ordering::Release);
+            pc.switches.fetch_add(1, Ordering::Relaxed);
+            pc.last_pid.store((*next).id, Ordering::Relaxed);
+            pc.need_resched.store(false, Ordering::Relaxed);
+            kick = READY_BITMAP.load(Ordering::Relaxed) != 0;
+        }
     }
-    let next = pick_next();
-    if next.is_null() {
+    if no_switch {
         cpu::restore_flags(flags);
         return;
     }
-    if next == prev {
-        (*prev).state = TASK_RUNNING;
-        cpu::restore_flags(flags);
-        return;
-    }
-    (*next).state = TASK_RUNNING;
-    CURRENT = next;
+
     gdt::set_kernel_stack((*next).kernel_stack_top);
     if (*next).pml4 != 0 && (*next).pml4 != cpu::read_cr3() {
-        // The kernel identity map uses global pages.  A plain CR3 reload
-        // keeps global TLB entries, which would let a stale supervisor
-        // translation of the Linux low window (4..16 MiB) shadow the task's
-        // private user mappings.  Toggle PGE to invalidate globals too.
+        // Toggle PGE so the kernel's global identity-map entries cannot
+        // shadow a Linux task's private low-window mappings.
         let cr4 = cpu::read_cr4();
         cpu::write_cr4(cr4 & !(1 << 7));
         cpu::write_cr3((*next).pml4);
         cpu::write_cr4(cr4);
     }
-    // A Linux address space whose last reference vanished while it was still
-    // installed in CR3 is freed only after the switch above.
-    crate::linux::flush_pending_mm();
-    // Each Linux thread has its own glibc TCB.  Kernel tasks carry 0.  The
-    // kernel itself does not use FS, so restoring at switch time is enough.
+    if cpu == 0 {
+        crate::linux::flush_pending_mm();
+    }
     cpu::wrmsr(MSR_FS_BASE, (*next).fs_base);
     fpu_save(&mut (*prev).fpu);
     fpu_restore(&(*next).fpu);
+    if kick {
+        smp::kick_idle_cpus();
+    }
     let prev_rsp = &mut (*prev).rsp as *mut u64;
-    switch_context(prev_rsp, (*next).rsp);
-    // Resumed: CURRENT was set by the scheduler that picked us.
-    cpu::restore_flags(flags);
+    if sched_switch(prev_rsp, (*next).rsp) == 0 {
+        sched_publish_pending();
+        cpu::restore_flags(flags);
+    }
 }
 
 pub fn yield_now() {
@@ -564,8 +734,12 @@ pub fn yield_now() {
     }
 }
 
+pub fn request_resched() {
+    smp::this_cpu().need_resched.store(true, Ordering::Relaxed);
+}
+
 pub fn preempt_point() {
-    if NEED_RESCHED.swap(false, Ordering::Relaxed) && ready() {
+    if smp::this_cpu().need_resched.swap(false, Ordering::Relaxed) && ready() {
         yield_now();
     }
 }
@@ -578,11 +752,17 @@ pub fn wait_input() -> u8 {
                 cpu::restore_flags(flags);
                 return b;
             }
-            let t = CURRENT;
-            (*t).wait_kind = WAIT_INPUT;
-            (*t).state = TASK_BLOCKED;
+            let t = current();
+            {
+                let _g = SCHED_LOCK.lock();
+                (*t).wait_kind = WAIT_INPUT;
+                (*t).state = TASK_BLOCKED;
+            }
             schedule();
-            (*t).wait_kind = WAIT_NONE;
+            {
+                let _g = SCHED_LOCK.lock();
+                (*t).wait_kind = WAIT_NONE;
+            }
             cpu::restore_flags(flags);
         }
     }
@@ -597,13 +777,16 @@ pub fn sleep_ms(ms: u64) {
         let flags = cpu::save_and_disable();
         let target = crate::pit::ticks() + ms;
         while crate::pit::ticks() < target {
-            let t = CURRENT;
-            (*t).wake_tick = target;
-            (*t).state = TASK_SLEEPING;
-            if (*t).priority > 1 {
-                (*t).priority -= 1;
+            let t = current();
+            {
+                let _g = SCHED_LOCK.lock();
+                (*t).wake_tick = target;
+                (*t).state = TASK_SLEEPING;
+                if (*t).priority > 1 {
+                    (*t).priority -= 1;
+                }
+                (*t).ticks_left = (*t).quantum;
             }
-            (*t).ticks_left = (*t).quantum;
             schedule();
         }
         cpu::restore_flags(flags);
@@ -614,26 +797,43 @@ pub fn wake_input_waiters() {
     if !ready() {
         return;
     }
+    let mut n = 0;
     unsafe {
+        let _g = SCHED_LOCK.lock();
         for t in TASKS.iter_mut() {
             if t.used != 0 && t.state == TASK_BLOCKED && t.wait_kind == WAIT_INPUT {
                 t.state = TASK_READY;
                 t.wait_kind = WAIT_NONE;
-                enqueue(t as *mut Task);
+                if t.on_cpu < 0 {
+                    enqueue_locked(t as *mut Task);
+                    n += 1;
+                }
             }
         }
+    }
+    if n > 0 {
+        smp::kick_idle_cpus();
     }
 }
 
 fn wake_sleepers() {
     let now = crate::pit::ticks();
+    let mut n = 0;
     unsafe {
+        let _g = SCHED_LOCK.lock();
         for t in TASKS.iter_mut() {
             if t.used != 0 && t.state == TASK_SLEEPING && t.wake_tick <= now {
                 t.state = TASK_READY;
-                enqueue(t as *mut Task);
+                t.wake_tick = 0;
+                if t.on_cpu < 0 {
+                    enqueue_locked(t as *mut Task);
+                    n += 1;
+                }
             }
         }
+    }
+    if n > 0 {
+        smp::kick_idle_cpus();
     }
 }
 
@@ -642,10 +842,15 @@ pub fn on_tick(frame: &mut TrapFrame) {
     if !ready() {
         return;
     }
+    let pc = smp::this_cpu();
+    pc.ticks.fetch_add(1, Ordering::Relaxed);
     unsafe {
-        let t = CURRENT;
+        let t = current();
         if t.is_null() {
             return;
+        }
+        if t != pc.idle.load(Ordering::Relaxed) {
+            pc.task_ticks.fetch_add(1, Ordering::Relaxed);
         }
         (*t).cpu_ticks += 1;
         if frame.is_user() {
@@ -654,13 +859,13 @@ pub fn on_tick(frame: &mut TrapFrame) {
             }
             if (*t).ticks_left == 0 {
                 (*t).ticks_left = (*t).quantum;
-                NEED_RESCHED.store(true, Ordering::Relaxed);
+                pc.need_resched.store(true, Ordering::Relaxed);
             }
-            if NEED_RESCHED.swap(false, Ordering::Relaxed) {
+            if pc.need_resched.swap(false, Ordering::Relaxed) {
                 schedule();
             }
         } else {
-            NEED_RESCHED.store(true, Ordering::Relaxed);
+            pc.need_resched.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -730,6 +935,9 @@ unsafe fn init_task(
     (*t).next = ptr::null_mut();
     (*t).fdtable = ptr::null_mut();
     (*t).fpu = FpuState::new();
+    (*t).pinned_cpu = -1;
+    (*t).on_cpu = -1;
+    (*t).on_rq = 0;
     (*t).name = [0; 32];
     for (i, b) in name.as_bytes().iter().take(31).enumerate() {
         (*t).name[i] = *b;
@@ -795,20 +1003,22 @@ pub unsafe fn set_thread_flags(pid: u32, thread: bool, mm_held: bool) {
 
 pub fn current_tgid() -> u32 {
     unsafe {
-        if CURRENT.is_null() {
+        let t = current();
+        if t.is_null() {
             0
         } else {
-            (*CURRENT).tgid
+            (*t).tgid
         }
     }
 }
 
 pub fn current_tid() -> u32 {
     unsafe {
-        if CURRENT.is_null() {
+        let t = current();
+        if t.is_null() {
             0
         } else {
-            (*CURRENT).tid
+            (*t).tid
         }
     }
 }
@@ -821,37 +1031,48 @@ pub fn alloc_tid() -> u32 {
 /// task is gone, already runnable, or currently running.
 pub unsafe fn wake_task(pid: u32) -> bool {
     let Some(t) = task_mut(pid) else { return false };
-    if (*t).state == TASK_ZOMBIE
-        || (*t).state == TASK_RUNNING
-        || (*t).state == TASK_READY
-        || t == CURRENT
     {
-        return false;
+        let _g = SCHED_LOCK.lock();
+        if (*t).state == TASK_ZOMBIE
+            || (*t).state == TASK_RUNNING
+            || (*t).state == TASK_READY
+            || t == current()
+        {
+            return false;
+        }
+        (*t).wake_tick = 0;
+        (*t).state = TASK_READY;
+        if (*t).on_cpu < 0 {
+            enqueue_locked(t);
+        }
     }
-    (*t).wake_tick = 0;
-    (*t).state = TASK_READY;
-    enqueue(t);
+    smp::kick_idle_cpus();
     true
 }
 
 pub unsafe fn create_kernel(name: &str, entry: extern "C" fn() -> !, priority: u8, quantum: u32) -> Option<u32> {
-    let slot = alloc_slot()?;
-    let (kslot, top) = alloc_kstack()?;
-    let t = init_task(slot, name, priority, quantum, 0, false);
-    (*t).kstack_slot = kslot as u16;
-    (*t).kernel_stack_top = top;
-    (*t).pml4 = vmm::kernel_pml4_phys();
-    (*t).entry_fn = entry as u64;
+    let slot;
+    {
+        let _g = SCHED_LOCK.lock();
+        slot = alloc_slot()?;
+        let (kslot, top) = alloc_kstack()?;
+        let t = init_task(slot, name, priority, quantum, 0, false);
+        (*t).kstack_slot = kslot as u16;
+        (*t).kernel_stack_top = top;
+        (*t).pml4 = vmm::kernel_pml4_phys();
+        (*t).entry_fn = entry as u64;
+        (*t).pinned_cpu = -1;
 
-    // Saved switch context: six callee-saved registers then return address.
-    let sp = top - 7 * 8;
-    for i in 0..6 {
-        *((sp + i * 8) as *mut u64) = 0;
+        let sp = top - 7 * 8;
+        for i in 0..6 {
+            *((sp + i * 8) as *mut u64) = 0;
+        }
+        *((sp + 6 * 8) as *mut u64) = task_start_kernel as *const () as u64;
+        (*t).rsp = sp;
+        (*t).state = TASK_READY;
+        enqueue_locked(t);
     }
-    *((sp + 6 * 8) as *mut u64) = task_start_kernel as *const () as u64;
-    (*t).rsp = sp;
-    (*t).state = TASK_READY;
-    enqueue(t);
+    smp::kick_idle_cpus();
     Some(slot as u32)
 }
 
@@ -869,32 +1090,40 @@ pub unsafe fn create_user(
     argc: u64,
     argv: u64,
 ) -> Option<u32> {
-    let slot = alloc_slot()?;
-    let (kslot, top) = alloc_kstack()?;
-    let t = init_task(slot, name, priority, quantum, parent, true);
-    (*t).kstack_slot = kslot as u16;
-    (*t).kernel_stack_top = top;
-    (*t).pml4 = pml4;
-    (*t).entry = entry;
-    (*t).user_stack = user_rsp;
-    (*t).brk_start = brk;
-    (*t).brk = brk;
+    let slot;
+    {
+        let _g = SCHED_LOCK.lock();
+        slot = alloc_slot()?;
+        let (kslot, top) = alloc_kstack()?;
+        let t = init_task(slot, name, priority, quantum, parent, true);
+        (*t).kstack_slot = kslot as u16;
+        (*t).kernel_stack_top = top;
+        (*t).pml4 = pml4;
+        (*t).entry = entry;
+        (*t).user_stack = user_rsp;
+        (*t).brk_start = brk;
+        (*t).brk = brk;
+        // Ring-3 stays on the BSP: syscall/VFS/console/driver state is not
+        // fully SMP-safe yet.  Kernel threads remain unpinned.
+        (*t).pinned_cpu = 0;
 
-    let sp = top - 14 * 8;
-    for i in 0..6 {
-        *((sp + i * 8) as *mut u64) = 0;
+        let sp = top - 14 * 8;
+        for i in 0..6 {
+            *((sp + i * 8) as *mut u64) = 0;
+        }
+        *((sp + 6 * 8) as *mut u64) = task_start_user as *const () as u64;
+        *((sp + 7 * 8) as *mut u64) = entry;
+        *((sp + 8 * 8) as *mut u64) = (gdt::USER_CS | 3) as u64;
+        *((sp + 9 * 8) as *mut u64) = 0x202;
+        *((sp + 10 * 8) as *mut u64) = user_rsp;
+        *((sp + 11 * 8) as *mut u64) = (gdt::USER_DS | 3) as u64;
+        *((sp + 12 * 8) as *mut u64) = argc;
+        *((sp + 13 * 8) as *mut u64) = argv;
+        (*t).rsp = sp;
+        (*t).state = TASK_READY;
+        enqueue_locked(t);
     }
-    *((sp + 6 * 8) as *mut u64) = task_start_user as *const () as u64;
-    *((sp + 7 * 8) as *mut u64) = entry;
-    *((sp + 8 * 8) as *mut u64) = (gdt::USER_CS | 3) as u64;
-    *((sp + 9 * 8) as *mut u64) = 0x202;
-    *((sp + 10 * 8) as *mut u64) = user_rsp;
-    *((sp + 11 * 8) as *mut u64) = (gdt::USER_DS | 3) as u64;
-    *((sp + 12 * 8) as *mut u64) = argc;
-    *((sp + 13 * 8) as *mut u64) = argv;
-    (*t).rsp = sp;
-    (*t).state = TASK_READY;
-    enqueue(t);
+    smp::kick_idle_cpus();
     Some(slot as u32)
 }
 
@@ -959,9 +1188,13 @@ pub unsafe fn create_user_frame(
     quantum: u32,
     parent: u32,
 ) -> Option<u32> {
-    let slot = alloc_slot()?;
+    let slot;
+    {
+    let _g = SCHED_LOCK.lock();
+    slot = alloc_slot()?;
     let (kslot, top) = alloc_kstack()?;
     let t = init_task(slot, name, priority, quantum, parent, true);
+    (*t).pinned_cpu = 0;
     (*t).kstack_slot = kslot as u16;
     (*t).kernel_stack_top = top;
     (*t).pml4 = pml4;
@@ -991,7 +1224,9 @@ pub unsafe fn create_user_frame(
     *((base + 19 * 8) as *mut u64) = (gdt::USER_DS | 3) as u64;
     (*t).rsp = sp;
     (*t).state = TASK_READY;
-    enqueue(t);
+    enqueue_locked(t);
+    }
+    smp::kick_idle_cpus();
     Some(slot as u32)
 }
 
@@ -1000,28 +1235,54 @@ pub unsafe fn init() {
         TASKS[i].used = 0;
         TASKS[i].state = TASK_UNUSED;
         TASKS[i].next = ptr::null_mut();
+        TASKS[i].on_rq = 0;
+        TASKS[i].on_cpu = -1;
         KSTACK_USED[i] = false;
     }
     for i in 0..PRIO_LEVELS {
         QUEUE_HEAD[i] = ptr::null_mut();
         QUEUE_TAIL[i] = ptr::null_mut();
     }
-    READY_BITMAP.store(0, Ordering::Relaxed);
-    CURRENT = ptr::null_mut();
-    IDLE = ptr::null_mut();
-    SCHED_READY = false;
+    READY_BITMAP.store(0, Ordering::Release);
+    SCHED_READY.store(false, Ordering::Release);
 
-    let idle = create_kernel("idle", idle_entry, 31, 1000).expect("idle task");
-    IDLE = &mut TASKS[idle as usize] as *mut Task;
-    // create_kernel enqueued the idle task; it is about to become CURRENT, so
-    // it must not also sit in the ready queue.
-    remove_from_queues(IDLE);
-    (*IDLE).state = TASK_RUNNING;
-    CURRENT = IDLE;
-    gdt::set_kernel_stack((*IDLE).kernel_stack_top);
+    // BSP idle task: regular mapped kernel stack.
+    let slot = alloc_slot().expect("idle task slot");
+    let (kslot, top) = alloc_kstack().expect("idle kernel stack");
+    let idle = init_task(slot, "idle0", 31, 1000, 0, false);
+    (*idle).kstack_slot = kslot as u16;
+    (*idle).kernel_stack_top = top;
+    (*idle).pml4 = vmm::kernel_pml4_phys();
+    (*idle).pinned_cpu = 0;
+    (*idle).on_cpu = 0;
+    (*idle).state = TASK_RUNNING;
+    smp::cpu_of(0).idle.store(idle, Ordering::Release);
+    smp::cpu_of(0).current.store(idle, Ordering::Release);
+    gdt::set_kernel_stack(top);
+
+    // One idle task per online AP, on its boot stack (never freed).
+    for cpu in 1..smp::MAX_CPUS {
+        if !smp::is_online(cpu) {
+            continue;
+        }
+        let slot = alloc_slot().expect("AP idle slot");
+        let t = init_task(slot, "idle", 31, 1000, 0, false);
+        (*t).kstack_slot = IDLE_KSTACK;
+        (*t).kernel_stack_top = smp::boot_stack_top(cpu);
+        (*t).pml4 = vmm::kernel_pml4_phys();
+        (*t).pinned_cpu = cpu as i8;
+        (*t).on_cpu = -1;
+        (*t).state = TASK_UNUSED;
+        smp::cpu_of(cpu).idle.store(t, Ordering::Release);
+        smp::cpu_of(cpu).current.store(ptr::null_mut(), Ordering::Release);
+    }
+
     let _ = create_kernel("ksh", crate::shell::run, 5, 10).expect("shell task");
-    SCHED_READY = true;
-    let _ = (ready_count(), (*IDLE).id);
+    if smp::online_count() > 1 {
+        let _ = create_kernel("smpstress", smp::stress_task, 15, 10)
+            .expect("SMP stress task");
+    }
+    SCHED_READY.store(true, Ordering::Release);
 }
 
 pub fn start() -> ! {
@@ -1032,16 +1293,48 @@ pub fn start() -> ! {
     idle_loop()
 }
 
+/// Application-processor scheduler entry.  Runs on the idle task's boot stack
+/// with interrupts still disabled.
+pub fn ap_start(cpu: usize) -> ! {
+    let pc = smp::cpu_of(cpu);
+    let idle = pc.idle.load(Ordering::Acquire);
+    if idle.is_null() {
+        unsafe {
+            cpu::cli();
+            loop {
+                cpu::hlt();
+            }
+        }
+    }
+    unsafe {
+        set_current(idle);
+        (*idle).state = TASK_RUNNING;
+        (*idle).on_cpu = cpu as i8;
+        gdt::set_kernel_stack((*idle).kernel_stack_top);
+        crate::apic::start_timer(crate::pit::HZ as u32);
+        cpu::sti();
+    }
+    idle_loop()
+}
+
 extern "C" fn idle_entry() -> ! {
     idle_loop()
 }
 
 fn idle_loop() -> ! {
+    let pc = smp::this_cpu();
     loop {
+        pc.idle_hint.store(true, Ordering::Release);
         unsafe {
             let flags = cpu::save_and_disable();
-            if READY_BITMAP.load(Ordering::Relaxed) != 0 {
+            if ready_count() > 0 {
+                pc.idle_hint.store(false, Ordering::Relaxed);
                 schedule();
+                // Publish may have enqueued a task while we were switched
+                // away.  Re-check before halting, or the task waits for the
+                // next tick (up to 1 ms on the BSP).
+                cpu::restore_flags(flags);
+                continue;
             }
             cpu::restore_flags(flags | (1 << 9));
             cpu::halt();
@@ -1052,7 +1345,7 @@ fn idle_loop() -> ! {
 #[no_mangle]
 pub extern "C" fn kthread_bootstrap() -> ! {
     unsafe {
-        let t = CURRENT;
+        let t = current();
         let f: extern "C" fn() -> ! = core::mem::transmute((*t).entry_fn);
         f();
     }
@@ -1060,18 +1353,20 @@ pub extern "C" fn kthread_bootstrap() -> ! {
 }
 
 pub unsafe fn task_exit(code: i32) -> ! {
-    let t = CURRENT;
+    let t = current();
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
-    // only drops its reference; the table and its open files survive until the
-    // last thread of the group exits (or is reaped after kill_group).
+    // only drops its reference; the table survives until the last thread.
     close_task_fds(t);
     if (*t).thread != 0 {
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
-    (*t).state = TASK_ZOMBIE;
-    (*t).exit_code = code;
-    (*t).wait_kind = WAIT_NONE;
-    (*t).vfork_done = 1;
+    {
+        let _g = SCHED_LOCK.lock();
+        (*t).state = TASK_ZOMBIE;
+        (*t).exit_code = code;
+        (*t).wait_kind = WAIT_NONE;
+        (*t).vfork_done = 1;
+    }
     if (*t).thread == 0 {
         let parent = (*t).parent;
         wake_parent(parent);
@@ -1083,48 +1378,55 @@ pub unsafe fn task_exit(code: i32) -> ! {
 }
 
 /// Terminate every other thread in a Linux thread group (exit_group).
-/// The victims are not waitable, so `schedule` reaps their slots later.
+/// The victims are not waitable, so the scheduler reaps their slots later.
 pub unsafe fn kill_group(tgid: u32, gen: u32, code: i32) -> usize {
     let mut n = 0;
-    for i in 0..MAX_TASKS {
-        let t = &mut TASKS[i] as *mut Task;
-        if (*t).used == 0 || t == CURRENT || (*t).state == TASK_ZOMBIE {
-            continue;
+    let me = current();
+    {
+        let _g = SCHED_LOCK.lock();
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i] as *mut Task;
+            if (*t).used == 0 || t == me || (*t).state == TASK_ZOMBIE {
+                continue;
+            }
+            if (*t).tgid != tgid
+                || (*t).group_gen != gen
+                || (*t).abi != crate::linux::ABI_LINUX
+            {
+                continue;
+            }
+            remove_from_queues_locked(t);
+            if t != me {
+                close_task_fds(t);
+            }
+            (*t).state = TASK_ZOMBIE;
+            (*t).exit_code = code;
+            (*t).wait_kind = WAIT_NONE;
+            (*t).vfork_done = 1;
+            crate::linux::futex_forget_task((*t).id);
+            DEAD_THREADS.store(true, Ordering::Relaxed);
+            n += 1;
         }
-        if (*t).tgid != tgid
-            || (*t).group_gen != gen
-            || (*t).abi != crate::linux::ABI_LINUX
-        {
-            continue;
-        }
-        remove_from_queues(t);
-        // Each thread owns one table reference; drop it now.  task_exit will
-        // drop the caller's reference for the leader.
-        if t != CURRENT {
-            close_task_fds(t);
-        }
-        (*t).state = TASK_ZOMBIE;
-        (*t).exit_code = code;
-        (*t).wait_kind = WAIT_NONE;
-        (*t).vfork_done = 1;
-        crate::linux::futex_forget_task((*t).id);
-        DEAD_THREADS.store(true, Ordering::Relaxed);
-        n += 1;
     }
     n
 }
 
 /// Free CLONE_THREAD zombies whose address space is not the one currently in
-/// CR3.  Runs from `schedule` on the next task's context.
+/// CR3.  Linux tasks are BSP-pinned, so only the BSP may release their mms.
 unsafe fn reap_dead_threads() {
+    if smp::cpu_index() != 0 {
+        DEAD_THREADS.store(true, Ordering::Relaxed);
+        return;
+    }
     let cr3 = cpu::read_cr3();
+    let me = current();
     let mut pending = false;
     for i in 0..MAX_TASKS {
         let t = &mut TASKS[i] as *mut Task;
         if (*t).used == 0
             || (*t).thread == 0
             || (*t).state != TASK_ZOMBIE
-            || t == CURRENT
+            || t == me
         {
             continue;
         }
@@ -1134,13 +1436,12 @@ unsafe fn reap_dead_threads() {
         }
         let tgid = (*t).tgid;
         reap(i as u32);
-        // Once the last sibling is gone the held-back leader can be released.
         if (tgid as usize) < MAX_TASKS {
             let l = &mut TASKS[tgid as usize] as *mut Task;
             if (*l).used != 0
                 && (*l).state == TASK_ZOMBIE
                 && (*l).thread == 0
-                && l != CURRENT
+                && l != me
                 && !group_has_threads(tgid)
             {
                 finalize_reap(tgid);
@@ -1154,9 +1455,13 @@ unsafe fn reap_dead_threads() {
 
 pub fn kill_current(code: i32) -> ! {
     unsafe {
-        let t = CURRENT;
-        (*t).state = TASK_ZOMBIE;
-        (*t).exit_code = code;
+        let t = current();
+        {
+            let _g = SCHED_LOCK.lock();
+            (*t).state = TASK_ZOMBIE;
+            (*t).exit_code = code;
+            (*t).wait_kind = WAIT_NONE;
+        }
         schedule();
         loop {
             cpu::halt();
@@ -1170,20 +1475,24 @@ pub fn kill(pid: u32, code: i32) -> bool {
             return false;
         }
         let t = &mut TASKS[pid as usize] as *mut Task;
-        if (*t).used == 0
-            || (*t).state == TASK_ZOMBIE
-            || t == IDLE
-            || t == CURRENT
-            || (*t).id <= 1
+        let mut parent = 0;
         {
-            return false;
+            let _g = SCHED_LOCK.lock();
+            if (*t).used == 0
+                || (*t).state == TASK_ZOMBIE
+                || is_idle_task(t)
+                || t == current()
+                || (*t).id <= 1
+            {
+                return false;
+            }
+            remove_from_queues_locked(t);
+            (*t).state = TASK_ZOMBIE;
+            (*t).exit_code = code;
+            (*t).exit_sig = 0;
+            (*t).vfork_done = 1;
+            parent = (*t).parent;
         }
-        remove_from_queues(t);
-        (*t).state = TASK_ZOMBIE;
-        (*t).exit_code = code;
-        (*t).exit_sig = 0;
-        (*t).vfork_done = 1;
-        let parent = (*t).parent;
         wake_parent(parent);
         return true;
     }
@@ -1195,37 +1504,50 @@ pub fn reap(pid: u32) -> bool {
             return false;
         }
         let t = &mut TASKS[pid as usize] as *mut Task;
-        if (*t).used == 0 || (*t).state != TASK_ZOMBIE || t == CURRENT {
-            return false;
-        }
-        // A Linux group leader is not released while a CLONE_THREAD sibling
-        // still occupies a slot: that would let tgid (a slot index) be reused
-        // under a live sibling.  `reap_dead_threads` finalises it later.
-        if (*t).abi == crate::linux::ABI_LINUX
-            && (*t).thread == 0
-            && (*t).tgid == (*t).id
-            && group_has_threads((*t).tgid)
         {
-            return false;
+            let _g = SCHED_LOCK.lock();
+            if (*t).used == 0
+                || (*t).state != TASK_ZOMBIE
+                || t == current()
+                || (*t).on_cpu >= 0
+                || is_idle_task(t)
+            {
+                return false;
+            }
+            // A Linux group leader is not released while a CLONE_THREAD
+            // sibling still occupies a slot: tgid is a slot index.
+            if (*t).abi == crate::linux::ABI_LINUX
+                && (*t).thread == 0
+                && (*t).tgid == (*t).id
+                && group_has_threads((*t).tgid)
+            {
+                return false;
+            }
         }
         finalize_reap(pid)
     }
 }
 
 unsafe fn finalize_reap(pid: u32) -> bool {
+    let t = &mut TASKS[pid as usize] as *mut Task;
+    let mut kslot: Option<usize> = None;
     {
-        let t = &mut TASKS[pid as usize] as *mut Task;
-        if (*t).used == 0 || (*t).state != TASK_ZOMBIE || t == CURRENT {
+        let _g = SCHED_LOCK.lock();
+        if (*t).used == 0
+            || (*t).state != TASK_ZOMBIE
+            || t == current()
+            || (*t).on_cpu >= 0
+            || is_idle_task(t)
+        {
             return false;
         }
-        remove_from_queues(t);
+        remove_from_queues_locked(t);
         crate::linux::futex_forget_task((*t).id);
         // `task_exit` already dropped the table reference; kill_group victims
-        // reach reap with it still live, and this is the idempotent fallback.
+        // reach reap with it still live, and this is the fallback.
         close_task_fds(t);
         if (*t).user != 0 && (*t).pml4 != 0 {
             if (*t).abi == crate::linux::ABI_LINUX {
-                // Threads share one PML4; only the last reference frees it.
                 if (*t).mm_held != 0 {
                     (*t).mm_held = 0;
                     crate::linux::address_space_release((*t).pml4);
@@ -1234,11 +1556,9 @@ unsafe fn finalize_reap(pid: u32) -> bool {
                 crate::user::destroy_address_space((*t).pml4);
             }
         }
-        if (*t).kstack_slot as usize >= MAX_TASKS || !KSTACK_USED[(*t).kstack_slot as usize] {
-            // nothing to free
-        } else {
-            vmm::unmap_kstack((*t).kstack_slot as usize, |pa| pmm::free_page(pa));
-            KSTACK_USED[(*t).kstack_slot as usize] = false;
+        let s = (*t).kstack_slot as usize;
+        if s < MAX_TASKS && KSTACK_USED[s] && (*t).kstack_slot != IDLE_KSTACK {
+            kslot = Some(s);
         }
         if (*t).sig_state != 0 {
             crate::linux::free_sig_state((*t).sig_state);
@@ -1246,24 +1566,54 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         }
         (*t).used = 0;
         (*t).state = TASK_UNUSED;
+        (*t).on_cpu = -1;
+        (*t).on_rq = 0;
         (*t).pml4 = 0;
         (*t).rsp = 0;
         (*t).exit_sig = 0;
         (*t).pgid = 0;
-        true
     }
+
+    // Kernel-stack PTEs are not global: unmap under the scheduler lock, then
+    // shoot down stale TLB entries before returning the pages to the PMM.
+    if let Some(slot) = kslot {
+        let mut pages = [0u64; 16];
+        let mut n = 0usize;
+        {
+            let _g = SCHED_LOCK.lock();
+            vmm::unmap_kstack(slot, |pa| {
+                if n < pages.len() {
+                    pages[n] = pa;
+                    n += 1;
+                }
+            });
+        }
+        smp::tlb_shootdown();
+        for &pa in pages[..n].iter() {
+            pmm::free_page(pa);
+        }
+        let _g = SCHED_LOCK.lock();
+        KSTACK_USED[slot] = false;
+    }
+    true
 }
 
 
 /// Wake a task sleeping in wait4/futex and clear its timeout.
 pub unsafe fn wake_sleeper(pid: u32) -> bool {
     let Some(t) = task_mut(pid) else { return false };
-    if (*t).state != TASK_SLEEPING && (*t).state != TASK_BLOCKED {
-        return false;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*t).state != TASK_SLEEPING && (*t).state != TASK_BLOCKED {
+            return false;
+        }
+        (*t).wake_tick = 0;
+        (*t).state = TASK_READY;
+        if (*t).on_cpu < 0 {
+            enqueue_locked(t);
+        }
     }
-    (*t).wake_tick = 0;
-    (*t).state = TASK_READY;
-    enqueue(t);
+    smp::kick_idle_cpus();
     true
 }
 
@@ -1353,37 +1703,44 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
         return false;
     }
     let t = &mut TASKS[pid as usize] as *mut Task;
-    if (*t).used == 0 || (*t).state == TASK_ZOMBIE || t == CURRENT {
-        return false;
-    }
-    let tgid = (*t).tgid;
-    for i in 0..MAX_TASKS {
-        let c = &mut TASKS[i] as *mut Task;
-        if (*c).used == 0 || c == CURRENT || (*c).tgid != tgid
-            || (*c).abi != crate::linux::ABI_LINUX
-        {
-            continue;
+    let mut parent = 0;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*t).used == 0 || (*t).state == TASK_ZOMBIE || t == current() {
+            return false;
         }
-        remove_from_queues(c);
-        close_task_fds(c);
-        (*c).state = TASK_ZOMBIE;
-        (*c).exit_code = 0;
-        (*c).exit_sig = sig;
-        (*c).wait_kind = WAIT_NONE;
-        (*c).vfork_done = 1;
-        crate::linux::futex_forget_task((*c).id);
-        if (*c).thread != 0 {
-            DEAD_THREADS.store(true, Ordering::Relaxed);
+        let tgid = (*t).tgid;
+        for i in 0..MAX_TASKS {
+            let c = &mut TASKS[i] as *mut Task;
+            if (*c).used == 0
+                || c == current()
+                || (*c).tgid != tgid
+                || (*c).abi != crate::linux::ABI_LINUX
+            {
+                continue;
+            }
+            remove_from_queues_locked(c);
+            close_task_fds(c);
+            (*c).state = TASK_ZOMBIE;
+            (*c).exit_code = 0;
+            (*c).exit_sig = sig;
+            (*c).wait_kind = WAIT_NONE;
+            (*c).vfork_done = 1;
+            crate::linux::futex_forget_task((*c).id);
+            if (*c).thread != 0 {
+                DEAD_THREADS.store(true, Ordering::Relaxed);
+            }
         }
+        parent = (*t).parent;
+        DEAD_THREADS.store(true, Ordering::Relaxed);
     }
-    let parent = (*t).parent;
-    DEAD_THREADS.store(true, Ordering::Relaxed);
     wake_parent(parent);
     true
 }
 
 /// Kill every CLONE_THREAD sibling of `keep` (execve discards other threads).
 pub unsafe fn kill_threads(tgid: u32, keep: u32) {
+    let _g = SCHED_LOCK.lock();
     for i in 0..MAX_TASKS {
         let t = &mut TASKS[i] as *mut Task;
         if (*t).used == 0
@@ -1394,7 +1751,7 @@ pub unsafe fn kill_threads(tgid: u32, keep: u32) {
         {
             continue;
         }
-        remove_from_queues(t);
+        remove_from_queues_locked(t);
         close_task_fds(t);
         (*t).state = TASK_ZOMBIE;
         (*t).exit_sig = 0;
@@ -1406,6 +1763,7 @@ pub unsafe fn kill_threads(tgid: u32, keep: u32) {
 
 pub fn state_of(pid: u32) -> Option<u8> {
     unsafe {
+        let _g = SCHED_LOCK.lock();
         if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
             None
         } else {
@@ -1416,6 +1774,7 @@ pub fn state_of(pid: u32) -> Option<u8> {
 
 pub fn exit_code_of(pid: u32) -> Option<i32> {
     unsafe {
+        let _g = SCHED_LOCK.lock();
         if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
             None
         } else {
@@ -1460,7 +1819,7 @@ impl TaskInfo {
 
 pub fn get_tasks(out: &mut [TaskInfo]) -> usize {
     unsafe {
-        let flags = cpu::save_and_disable();
+        let _g = SCHED_LOCK.lock();
         let mut n = 0;
         for t in TASKS.iter() {
             if t.used == 0 || n >= out.len() {
@@ -1478,7 +1837,6 @@ pub fn get_tasks(out: &mut [TaskInfo]) -> usize {
             };
             n += 1;
         }
-        cpu::restore_flags(flags);
         n
     }
 }

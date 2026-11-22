@@ -123,6 +123,41 @@ pub unsafe fn pause() {
     asm!("pause", options(nomem, nostack));
 }
 
+/// Local APIC ID.  CPUID.1:EBX[31:24] is the 8-bit xAPIC ID; CPUID.0Bh:EDX
+/// carries the full x2APIC ID.  Prefer leaf 0Bh when implemented.
+#[inline]
+pub fn apic_id() -> u32 {
+    let max = unsafe { __cpuid(0) }.eax;
+    if max >= 0x0b {
+        let r = unsafe { core::arch::x86_64::__cpuid_count(0x0b, 0) };
+        return r.edx;
+    }
+    (unsafe { __cpuid(1) }.ebx >> 24) & 0xff
+}
+
+/// Bring an application processor's architectural state in line with the BSP
+/// after the real-mode trampoline switched it into long mode.
+#[inline]
+pub unsafe fn init_ap_features() {
+    let cr0 = read_cr0();
+    write_cr0((cr0 & !((1 << 2) | (1 << 3))) | (1 << 1) | (1 << 16));
+
+    let f = features();
+    let mut cr4 = read_cr4();
+    cr4 |= (1 << 7) | (1 << 9) | (1 << 10);
+    if f.smep {
+        cr4 |= 1 << 20;
+    }
+    if f.smap {
+        cr4 |= 1 << 21;
+    }
+    write_cr4(cr4);
+
+    asm!("fninit", options(nostack));
+    let mxcsr: u32 = 0x1f80;
+    asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly));
+}
+
 /// Hardware random word when RDRAND is available.  Returns `None` on CPUs
 /// without the feature or on a transient RDRAND failure, so callers can mix
 /// in TSC/event entropy instead of assuming success.
