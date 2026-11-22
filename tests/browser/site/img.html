@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+<title>IMG-HTTP-OK</title>
+<style>
+body { background-color:#000000; color:#ffffff; margin:0; padding:0; }
+h1 { color:#f2c879; }
+p { color:#aab7ca; }
+.spacer { height:900px; background-color:#050505; }
+</style>
+</head>
+<body>
+<h1>PNG image decoding</h1>
+<p>quadrant HTML width/height 128x128:</p>
+<img id="quad" src="quad.png" width="128" height="128">
+<p>palette intrinsic size:</p>
+<img id="pal" src="pal.png">
+<p>width only (aspect preserved):</p>
+<img id="half" src="/quad.png" width="64">
+<p>inline: before <img id="inline" src="pal.png" style="display:inline-block;width:32px;height:32px"> after</p>
+<p>greyscale:</p>
+<img id="gray" src="gray.png">
+<p>RGBA alpha over black:</p>
+<img id="alpha" src="alpha.png">
+<div class="spacer"></div>
+<p id="bottom">IMG-SCROLL-BOTTOM</p>
+</body>
+</html>

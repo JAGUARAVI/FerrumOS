@@ -73,7 +73,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-net-e1000e test-linux \
-        test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
+        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
@@ -456,6 +456,10 @@ test-browser: $(BIOS_IMG)
 	@echo "== browser end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/browser_test.py
 
+test-browser-img: $(BIOS_IMG) hostfs
+	@echo "== browser PNG image test (BIOS, i440fx/FerrumFS + e1000, TCG)"
+	@set -eu; python3 tests/browser/img_test.py
+
 test-usb: $(BIOS_IMG)
 	@echo "== USB xHCI/HID test (BIOS, qemu-xhci, TCG)"
 	@set -eu; python3 tests/usb/usb_test.py \
@@ -652,6 +656,7 @@ help:
 	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
 	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"
 	@echo "  make verify        check image layout and ESP contents"

@@ -6,6 +6,7 @@
 
 use crate::gfx;
 use crate::html::{self, Node, NONE};
+use crate::image;
 use crate::style::{Style, DISPLAY_INLINE_BLOCK};
 use crate::util::parse_dec;
 
@@ -67,6 +68,36 @@ pub fn cmds() -> &'static [Cmd] {
 
 pub fn cmd_count() -> usize {
     unsafe { CMD_N }
+}
+
+/// Resolve each C_IMG command's node binding to the image cache id.  Commands
+/// store the node index in `link` (text commands use that field for anchors);
+/// the decoded cache id goes into `_pad` so drawing does not walk the DOM.
+pub fn bind_images() {
+    unsafe {
+        let mut i = 0usize;
+        while i < CMD_N {
+            let c = &mut CMDS[i];
+            if c.kind == C_IMG {
+                c._pad = image::node_image(c.link);
+            }
+            i += 1;
+        }
+    }
+}
+
+pub fn image_count() -> usize {
+    unsafe {
+        let mut n = 0usize;
+        let mut i = 0usize;
+        while i < CMD_N {
+            if CMDS[i].kind == C_IMG {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    }
 }
 
 struct B<'a> {
@@ -423,13 +454,78 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
     }
 }
 
+fn image_spec_w(st: &Style, node: &Node, avail: i32) -> Option<i32> {
+    if st.w_px > 0 {
+        Some(st.w_px as i32)
+    } else if st.w_pct > 0 {
+        Some((avail * st.w_pct as i32 / 100).max(1))
+    } else if node.aw > 0 {
+        Some(node.aw as i32)
+    } else if node.aw_pct > 0 {
+        Some((avail * node.aw_pct as i32 / 100).max(1))
+    } else {
+        None
+    }
+}
+
+fn image_spec_h(st: &Style, node: &Node, avail: i32) -> Option<i32> {
+    if st.h_px > 0 {
+        Some(st.h_px as i32)
+    } else if st.h_pct > 0 {
+        Some((avail * st.h_pct as i32 / 100).max(1))
+    } else if node.ah > 0 {
+        Some(node.ah as i32)
+    } else if node.ah_pct > 0 {
+        Some((avail * node.ah_pct as i32 / 100).max(1))
+    } else {
+        None
+    }
+}
+
+/// Resolve an image box.  CSS wins over the HTML width/height attributes;
+/// with only one axis given the intrinsic ratio is preserved.  The width is
+/// capped to the available content width (scaling the height with it) so an
+/// image can never overflow the page column.
+fn image_box(
+    node: &Node,
+    st: &Style,
+    idx: u16,
+    avail: i32,
+    fallback_w: i32,
+    fallback_h: i32,
+) -> (i32, i32) {
+    let (iw, ih) = image::info(image::node_image(idx)).unwrap_or((0, 0));
+    let (base_w, base_h) = if iw > 0 && ih > 0 {
+        (iw, ih)
+    } else {
+        (fallback_w.max(1), fallback_h.max(1))
+    };
+    let avail = avail.max(16);
+    let ws = image_spec_w(st, node, avail);
+    let hs = image_spec_h(st, node, avail);
+    let (mut w, mut h) = match (ws, hs) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (w, (base_h * w + base_w / 2) / base_w),
+        (None, Some(h)) => ((base_w * h + base_h / 2) / base_h, h),
+        (None, None) => (base_w, base_h),
+    };
+    w = w.max(1);
+    h = h.max(1);
+    if w > avail {
+        h = (h * avail / w).max(1);
+        w = avail;
+    }
+    if h > 4096 {
+        h = 4096;
+    }
+    (w, h)
+}
+
 fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
     let node = &ctx.b.nodes[idx as usize];
     let st = node.style;
-    let mut w = if st.w_px > 0 { st.w_px as i32 } else { 132 };
-    let mut h = if st.h_px > 0 { st.h_px as i32 } else { 56 };
-    w = w.clamp(16, ctx.max_x - ctx.start_x);
-    h = h.clamp(16, 240);
+    let avail = (ctx.max_x - ctx.start_x).max(16);
+    let (w, h) = image_box(node, &st, idx, avail, 132, 56);
     if ctx.line_started && ctx.cur_x + w > ctx.max_x {
         ctx.finish_line();
     }
@@ -440,7 +536,7 @@ fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
     ctx.pending_space = false;
     ctx.b.push(Cmd {
         kind: C_IMG,
-        flags: 0,
+        flags: 1, // inline image (diagnostics; block image uses flags=0)
         scale: 1,
         radius: st.radius.clamp(0, 60) as u8,
         x: ctx.cur_x,
@@ -450,7 +546,7 @@ fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
         color: st.bg,
         off: node.alt_off,
         len: node.alt_len as u32,
-        link: 0,
+        link: idx,
         _pad: 0,
     });
     ctx.note_height(h + 4);
@@ -554,7 +650,7 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
     }
     match node.tag {
         html::T_HR => return block_hr(b, &st, x, y, parent_w),
-        html::T_IMG => return block_image(b, &node, &st, x, y, parent_w),
+        html::T_IMG => return block_image(b, idx, &node, &st, x, y, parent_w),
         html::T_TABLE => return table_block(b, idx, x, y, parent_w),
         html::T_PRE => return pre_block(b, idx, &st, x, y, parent_w),
         _ => {}
@@ -659,19 +755,18 @@ fn block_hr(b: &mut B<'_>, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
     mt + h + st.mb as i32
 }
 
-fn block_image(b: &mut B<'_>, node: &Node, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
+fn block_image(
+    b: &mut B<'_>,
+    idx: u16,
+    node: &Node,
+    st: &Style,
+    x: i32,
+    y: i32,
+    parent_w: i32,
+) -> i32 {
     let mt = st.mt as i32;
     let avail = (parent_w - st.ml as i32 - st.mr as i32).max(32);
-    let mut w = if st.w_px > 0 {
-        st.w_px as i32
-    } else if st.w_pct > 0 {
-        avail * st.w_pct as i32 / 100
-    } else {
-        320
-    };
-    let mut h = if st.h_px > 0 { st.h_px as i32 } else { 120 };
-    w = w.min(avail);
-    h = h.clamp(24, 420);
+    let (w, h) = image_box(node, st, idx, avail, 320, 120);
     let bx = x + st.ml as i32;
     let by = y + mt;
     b.push(Cmd {
@@ -690,7 +785,7 @@ fn block_image(b: &mut B<'_>, node: &Node, st: &Style, x: i32, y: i32, parent_w:
         color: st.bg,
         off: node.alt_off,
         len: node.alt_len as u32,
-        link: 0,
+        link: idx,
         _pad: 0,
     });
     (by + h + st.mb as i32) - y

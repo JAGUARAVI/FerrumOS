@@ -36,6 +36,10 @@ mod page;
 mod net;
 #[path = "../browser/fs.rs"]
 mod fs;
+#[path = "../browser/png.rs"]
+mod png;
+#[path = "../browser/image.rs"]
+mod image;
 #[path = "../browser/app.rs"]
 mod app;
 

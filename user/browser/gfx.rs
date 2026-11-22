@@ -190,6 +190,69 @@ pub fn pixel(x: i32, y: i32, color: u32) {
     }
 }
 
+#[inline]
+fn unpack(v: u32, c: Chan) -> u32 {
+    if c.max == 0 {
+        return 0;
+    }
+    (((v >> c.shift) & c.max) * 255) / c.max
+}
+
+/// Draw RGBA8 pixels scaled to `w`x`h` with nearest-neighbour sampling.
+///
+/// The source is straight (non-premultiplied) alpha; translucent pixels are
+/// blended with the backbuffer.  Clipping uses the current clip window, so the
+/// page viewport and scroll offset need no special handling.
+pub fn blit_rgba(x: i32, y: i32, w: i32, h: i32, rgba: &[u8], iw: i32, ih: i32) {
+    if w <= 0 || h <= 0 || iw <= 0 || ih <= 0 {
+        return;
+    }
+    if rgba.len() < iw as usize * ih as usize * 4 {
+        return;
+    }
+    unsafe {
+        if BACK == 0 || W <= 0 {
+            return;
+        }
+        let x0 = x.max(CX0);
+        let y0 = y.max(CY0);
+        let x1 = (x + w).min(CX1);
+        let y1 = (y + h).min(CY1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let iw64 = iw as i64;
+        let ih64 = ih as i64;
+        let w64 = w as i64;
+        let h64 = h as i64;
+        for dy in y0..y1 {
+            let sy = (((dy - y) as i64 * ih64) / h64).clamp(0, ih64 - 1) as usize;
+            let srow = sy * iw as usize * 4;
+            let drow = dy as usize * W as usize;
+            for dx in x0..x1 {
+                let sx = (((dx - x) as i64 * iw64) / w64).clamp(0, iw64 - 1) as usize;
+                let o = srow + sx * 4;
+                let a = rgba[o + 3];
+                let off = drow + dx as usize;
+                if a == 255 {
+                    *((BACK as *mut u32).add(off)) =
+                        rgb(rgba[o] as u32, rgba[o + 1] as u32, rgba[o + 2] as u32);
+                } else if a != 0 {
+                    let dst = *((BACK as *const u32).add(off));
+                    let dr = unpack(dst, RCH);
+                    let dg = unpack(dst, GCH);
+                    let db = unpack(dst, BCH);
+                    let ia = 255 - a as u32;
+                    let r = (rgba[o] as u32 * a as u32 + dr * ia) / 255;
+                    let g = (rgba[o + 1] as u32 * a as u32 + dg * ia) / 255;
+                    let b = (rgba[o + 2] as u32 * a as u32 + db * ia) / 255;
+                    *((BACK as *mut u32).add(off)) = rgb(r, g, b);
+                }
+            }
+        }
+    }
+}
+
 pub fn hline(x: i32, y: i32, w: i32, color: u32) {
     fill_rect(x, y, w, 1, color);
 }

@@ -2,6 +2,7 @@
 
 use crate::gfx;
 use crate::html::{self, Node, NONE};
+use crate::image;
 use crate::js;
 use crate::layout::{self, Cmd, C_IMG, C_OUTLINE, C_ROUND_OUTLINE, C_TEXT, F_BOLD, F_ITALIC, F_UNDERLINE};
 use crate::page;
@@ -586,6 +587,11 @@ impl Browser {
         self.title_len = title.n.min(127);
         self.title[..self.title_len].copy_from_slice(&title.d[..self.title_len]);
 
+        // Fetch and decode <img> sources before layout: intrinsic dimensions
+        // decide the box, and the page is only drawn once the cache is ready.
+        image::begin_page();
+        self.load_images(res.count, len);
+
         let (_, _, _, vh, left, cw) = self.geometry();
         let h = {
             let d = bulk();
@@ -601,10 +607,172 @@ impl Browser {
                 cw,
             )
         };
+        layout::bind_images();
+        self.log_images(res.count, len);
         self.page_h = h;
         self.max_scroll = (h - vh).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
         self.log_links();
+    }
+
+    /// Resolve and load every `<img src=...>` once for this page.  The number
+    /// of fetch attempts and the decoded cache are both bounded; failures are
+    /// diagnosed on the serial log and leave the placeholder in place.
+    fn load_images(&mut self, count: usize, html_len: usize) {
+        const MAX_LOADS: usize = 16;
+        let nodes = nodes_ref();
+        let d = bulk();
+        let mut any = false;
+        let mut probe = 0usize;
+        while probe < count && probe < NODE_CAP {
+            let n = nodes[probe];
+            if n.kind == html::KIND_ELEM && n.tag == html::T_IMG && n.src_len > 0 {
+                any = true;
+                break;
+            }
+            probe += 1;
+        }
+        if !any {
+            return;
+        }
+        if !image::init() {
+            crate::write_all(1, b"browser: image cache mmap failed; PNG images will show placeholders\n");
+        }
+        let mut attempts = 0usize;
+        let mut i = 0usize;
+        while i < count && i < NODE_CAP {
+            let n = nodes[i];
+            if n.kind != html::KIND_ELEM || n.tag != html::T_IMG || n.src_len == 0 {
+                i += 1;
+                continue;
+            }
+            if attempts >= MAX_LOADS {
+                self.log_image_fail(i, b"", "limit");
+                i += 1;
+                continue;
+            }
+            attempts += 1;
+            let off = n.src_off as usize;
+            let len = n.src_len as usize;
+            if off >= html_len || off.saturating_add(len) > html_len {
+                self.log_image_fail(i, b"", "src");
+                i += 1;
+                continue;
+            }
+            let src = &d[off..off + len];
+            let mut url = Buf::<512>::new();
+            if !resolve_image_url(&self.current[..self.current_len], src, &mut url) {
+                self.log_image_fail(i, src, "url");
+                i += 1;
+                continue;
+            }
+            let hit = image::cached(url.as_bytes());
+            match image::load_url(url.as_bytes()) {
+                Ok(id) => {
+                    image::set_node(i as u16, id);
+                    self.log_image_load(i, url.as_bytes(), "ok", if hit { 1 } else { 0 });
+                }
+                Err(e) => {
+                    self.log_image_load(i, url.as_bytes(), "error", if hit { 1 } else { 0 });
+                    self.log_image_fail(i, url.as_bytes(), e);
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn log_image_load(&self, idx: usize, url: &[u8], status: &str, cached: u8) {
+        let mut b = Buf::<640>::new();
+        b.push_str("[browserimg] load idx=");
+        b.u64(idx as u64);
+        b.push_str(" status=");
+        b.push_str(status);
+        if cached != 0 {
+            b.push_str(" source=cache");
+        } else {
+            b.push_str(" source=fetch");
+        }
+        b.push_str(" url=");
+        b.push_bytes(url);
+        b.push(b'\n');
+        crate::write_all(1, b.as_bytes());
+    }
+
+    fn log_image_fail(&self, idx: usize, url: &[u8], err: &str) {
+        let mut b = Buf::<640>::new();
+        b.push_str("[browserimg] error idx=");
+        b.u64(idx as u64);
+        b.push_str(" err=");
+        b.push_str(err);
+        if !url.is_empty() {
+            b.push_str(" url=");
+            b.push_bytes(url);
+        }
+        b.push(b'\n');
+        crate::write_all(1, b.as_bytes());
+    }
+
+    fn log_images(&self, count: usize, html_len: usize) {
+        let cmds = layout::cmds();
+        let nodes = nodes_ref();
+        let d = bulk();
+        let mut shown = 0usize;
+        let mut loaded = 0usize;
+        for c in cmds {
+            if c.kind != C_IMG || shown >= 12 {
+                continue;
+            }
+            let idx = c.link as usize;
+            if idx >= count || idx >= NODE_CAP {
+                continue;
+            }
+            let n = nodes[idx];
+            let off = n.src_off as usize;
+            let len = n.src_len as usize;
+            let src: &[u8] = if off < html_len && off + len <= html_len {
+                &d[off..off + len]
+            } else {
+                b""
+            };
+            let id = image::node_image(c.link);
+            let (iw, ih) = image::info(id).unwrap_or((0, 0));
+            if id != 0 {
+                loaded += 1;
+            }
+            let mut b = Buf::<700>::new();
+            b.push_str("[browserimg] idx=");
+            b.u64(idx as u64);
+            b.push_str(" x=");
+            b.u64(c.x as u64);
+            b.push_str(" y=");
+            b.u64(c.y as u64);
+            b.push_str(" w=");
+            b.u64(c.w as u64);
+            b.push_str(" h=");
+            b.u64(c.h as u64);
+            b.push_str(" iw=");
+            b.u64(iw as u64);
+            b.push_str(" ih=");
+            b.u64(ih as u64);
+            b.push_str(" img=");
+            b.u64(id as u64);
+            b.push_str(" inline=");
+            b.u64((c.flags & 1) as u64);
+            b.push_str(" src=");
+            b.push_bytes(src);
+            b.push(b'\n');
+            crate::write_all(1, b.as_bytes());
+            shown += 1;
+        }
+        let mut s = Buf::<192>::new();
+        s.push_str("[browserimg] summary images=");
+        s.u64(layout::image_count() as u64);
+        s.push_str(" loaded=");
+        s.u64(loaded as u64);
+        s.push_str(" cache_bytes=");
+        s.u64(image::cache_bytes() as u64);
+        s.push(b'\n');
+        crate::write_all(1, s.as_bytes());
     }
 
     fn set_url_display(&mut self, url: &[u8]) {
@@ -1285,6 +1453,13 @@ impl Browser {
                 }
             }
             C_IMG => {
+                let id = cmd._pad;
+                if id != 0 {
+                    if let Some((pixels, iw, ih)) = image::pixels(id) {
+                        gfx::blit_rgba(x, y, cmd.w, cmd.h, pixels, iw, ih);
+                        return;
+                    }
+                }
                 let off = cmd.off as usize;
                 let len = cmd.len as usize;
                 let alt = if off < d.len() {
@@ -1462,6 +1637,114 @@ impl Browser {
 
 fn prefix_ci(s: &[u8], p: &[u8]) -> bool {
     s.len() >= p.len() && eq_ci(&s[..p.len()], p)
+}
+
+fn http_origin_end(base: &[u8]) -> usize {
+    let rest = &base[7..];
+    match rest.iter().position(|&b| b == b'/') {
+        Some(i) => 7 + i,
+        None => base.len(),
+    }
+}
+
+fn normalize_path(input: &[u8], out: &mut [u8; 512]) -> usize {
+    let mut n = 1usize;
+    out[0] = b'/';
+    for seg in input.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            while n > 1 && out[n - 1] != b'/' {
+                n -= 1;
+            }
+            if n > 1 {
+                n -= 1;
+            }
+            continue;
+        }
+        if n > 1 {
+            if n >= out.len() {
+                break;
+            }
+            out[n] = b'/';
+            n += 1;
+        }
+        if n + seg.len() > out.len() {
+            break;
+        }
+        out[n..n + seg.len()].copy_from_slice(seg);
+        n += seg.len();
+    }
+    n
+}
+
+fn resolve_image_url(base: &[u8], src: &[u8], out: &mut Buf<512>) -> bool {
+    let src = trim(src);
+    if src.is_empty() {
+        return false;
+    }
+    if prefix_ci(src, b"http://") || prefix_ci(src, b"https://") || prefix_ci(src, b"file://") {
+        out.push_bytes(src);
+        return out.n < 512;
+    }
+    if src.starts_with(b"//") {
+        if prefix_ci(base, b"http://") {
+            out.push_str("http:");
+            out.push_bytes(src);
+            return out.n < 512;
+        }
+        if prefix_ci(base, b"file://") {
+            out.push_str("file:");
+            out.push_bytes(src);
+            return out.n < 512;
+        }
+        return false;
+    }
+    if src[0] == b'/' {
+        if prefix_ci(base, b"http://") {
+            let p = http_origin_end(base);
+            out.push_bytes(&base[..p]);
+            out.push_bytes(src);
+            return out.n < 512;
+        }
+        if prefix_ci(base, b"file://") {
+            out.push_str("file://");
+            out.push_bytes(src);
+            return out.n < 512;
+        }
+        return false;
+    }
+    if prefix_ci(base, b"http://") {
+        let mut arr = [0u8; 512];
+        let mut tls = false;
+        let n = crate::net::resolve_location(base, src, &mut arr, &mut tls);
+        let _ = tls;
+        if n == 0 {
+            return false;
+        }
+        out.push_bytes(&arr[..n]);
+        return out.n < 512;
+    }
+    if prefix_ci(base, b"file://") {
+        let mut bp = Buf::<512>::new();
+        file_path(base, &mut bp);
+        let path = bp.as_bytes();
+        let mut joined = Buf::<1024>::new();
+        if src[0] == b'/' {
+            joined.push_bytes(src);
+        } else {
+            let cut = path.iter().rposition(|&b| b == b'/').map(|i| i + 1).unwrap_or(1);
+            joined.push_bytes(&path[..cut.min(path.len())]);
+            joined.push_bytes(src);
+        }
+        let mut norm = [0u8; 512];
+        let n = normalize_path(joined.as_bytes(), &mut norm);
+        out.push_str("file://");
+        out.push_bytes(&norm[..n]);
+        return out.n < 512;
+    }
+    false
 }
 
 fn normalize_url(input: &[u8], out: &mut Buf<512>) -> bool {

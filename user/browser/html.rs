@@ -6,7 +6,7 @@
 // attributes) and always returns a usable document tree.
 
 use crate::style::Style;
-use crate::util::{eq_ci, find_ci};
+use crate::util::{eq_ci, find_ci, parse_dec, trim};
 
 pub const NONE: u16 = u16::MAX;
 
@@ -93,6 +93,10 @@ pub struct Node {
     pub src_len: u16,
     pub alt_off: u32,
     pub alt_len: u16,
+    pub aw: u16,
+    pub ah: u16,
+    pub aw_pct: u16,
+    pub ah_pct: u16,
     pub style_off: u32,
     pub style_len: u16,
     pub style: Style,
@@ -121,6 +125,10 @@ impl Node {
             src_len: 0,
             alt_off: 0,
             alt_len: 0,
+            aw: 0,
+            ah: 0,
+            aw_pct: 0,
+            ah_pct: 0,
             style_off: 0,
             style_len: 0,
             style: Style::blank(),
@@ -248,6 +256,11 @@ pub fn is_void(tag: u8) -> bool {
     matches!(tag, T_BR | T_HR | T_IMG | T_META | T_LINK | T_INPUT)
 }
 
+/// Tags that open a block box for the parser's implicit-close rules.
+///
+/// `T_IMG` is deliberately absent: an image is void phrasing content and must
+/// not close an open `<p>`, otherwise an inline image cannot share its text
+/// line.  (The default CSS still gives a bare `<img>` `display:block`.)
 pub fn is_block_tag(tag: u8) -> bool {
     matches!(
         tag,
@@ -284,7 +297,6 @@ pub fn is_block_tag(tag: u8) -> bool {
             | T_FIGCAPTION
             | T_FORM
             | T_CENTER
-            | T_IMG
     )
 }
 
@@ -729,6 +741,16 @@ impl<'a> Parser<'a> {
                     self.nodes[k].alt_off = o;
                     self.nodes[k].alt_len = l;
                 }
+                if let Some((o, l)) = self.attr(&attrs, b"width") {
+                    let (px, pct) = parse_dim_attr(&self.src[o as usize..o as usize + l as usize]);
+                    self.nodes[k].aw = px;
+                    self.nodes[k].aw_pct = pct;
+                }
+                if let Some((o, l)) = self.attr(&attrs, b"height") {
+                    let (px, pct) = parse_dim_attr(&self.src[o as usize..o as usize + l as usize]);
+                    self.nodes[k].ah = px;
+                    self.nodes[k].ah_pct = pct;
+                }
                 if let Some((o, l)) = self.attr(&attrs, b"style") {
                     self.nodes[k].style_off = o;
                     self.nodes[k].style_len = l;
@@ -744,6 +766,25 @@ impl<'a> Parser<'a> {
             }
         }
     }
+}
+
+/// Parse an HTML `width`/`height` attribute.  Returns (pixels, percent);
+/// non-numeric values (including `auto`) produce (0, 0), i.e. intrinsic size.
+fn parse_dim_attr(v: &[u8]) -> (u16, u16) {
+    let s = trim(v);
+    if s.is_empty() {
+        return (0, 0);
+    }
+    if s[s.len() - 1] == b'%' {
+        if let Some(p) = parse_dec(&s[..s.len() - 1]) {
+            return (0, p.clamp(0, 1000) as u16);
+        }
+        return (0, 0);
+    }
+    if let Some(p) = parse_dec(s) {
+        return (p.clamp(0, 4096) as u16, 0);
+    }
+    (0, 0)
 }
 
 /// Decode one `&...;` entity at the start of `s`.  Returns (consumed, byte).

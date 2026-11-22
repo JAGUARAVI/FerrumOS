@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+<title>IMG-BAD-OK</title>
+<style>
+body { background-color:#000000; color:#ffffff; margin:0; padding:0; }
+h1 { color:#e0685f; }
+</style>
+</head>
+<body>
+<h1>Broken images stay placeholders</h1>
+<img id="bad" src="bad.png" width="96" height="96" alt="truncated PNG">
+<img id="notpng" src="notpng.txt" width="80" height="80" alt="not a PNG">
+<img id="missing" src="missing.png" width="80" height="80" alt="missing image">
+<img id="huge" src="huge.png" width="100" height="40" alt="oversized image">
+<img id="deep" src="sixteen.png" width="64" height="64" alt="16-bit image">
+<p>IMG-BAD-ALIVE</p>
+</body>
+</html>

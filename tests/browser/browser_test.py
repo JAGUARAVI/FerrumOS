@@ -405,8 +405,10 @@ def start_http_server(port: int, bind="127.0.0.2"):
 # ---------------------------------------------------------------------------
 
 class Session:
-    def __init__(self, args):
+    def __init__(self, args, machine="q35", disk=None):
         self.args = args
+        self.machine = machine
+        self.disk = disk
         self.dir = tempfile.mkdtemp(prefix="ferrum-browser-")
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
@@ -421,13 +423,13 @@ class Session:
 
     def start(self):
         a = self.args
-        image = os.path.abspath(a.image)
+        image = os.path.abspath(self.disk or a.image)
         if not os.path.exists(image):
             raise Fail(f"image not found: {image}")
         image_copy = os.path.join(self.dir, "disk.img")
         shutil.copyfile(image, image_copy)
         cmd = [
-            a.qemu, "-M", "q35", "-cpu", "max", "-m", "1024", "-smp", "1",
+            a.qemu, "-M", self.machine, "-cpu", "max", "-m", "1024", "-smp", "1",
             "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.serial_path},server=on,wait=on",
             "-monitor", f"unix:{self.monitor_path},server=on,wait=off",

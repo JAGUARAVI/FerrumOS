@@ -294,8 +294,9 @@ fn copy_final(out: &mut [u8; 512], url: &[u8]) -> usize {
 }
 
 /// Resolve a Location header against the current URL.  Returns the URL to
-/// request next; `tls` is set for https redirects.
-fn resolve_location(base: &[u8], loc: &[u8], out: &mut [u8; 512], tls: &mut bool) -> usize {
+/// request next; `tls` is set for https redirects.  Image sources use the same
+/// relative-reference rules.
+pub fn resolve_location(base: &[u8], loc: &[u8], out: &mut [u8; 512], tls: &mut bool) -> usize {
     let loc = trim(loc);
     if loc.is_empty() {
         return copy_final(out, base);
