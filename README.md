@@ -49,6 +49,21 @@ also serves a real Linux-ABI `libwayland-client`; this is a minimal compositor
 core, not Weston/Sway/Hyprland or a GTK desktop. See
 [docs/WAYLAND.md](docs/WAYLAND.md).*
 
+![FerrumOS native Wayland desktop](docs/screenshot-desktop.png)
+
+*The native Wayland desktop M1: a Rust `wl_shm`/xdg-shell shell with the
+Ferrum panel and clock, menu, taskbar, a live text console and live Clock and
+About windows. Pointer drag/focus/raise, titlebar move, resize/maximize,
+keyboard input and close are QMP-tested by `make test-desktop`. The About
+window states the honest scope: no GPU/EGL, clipboard or X11. See
+[docs/DESKTOP.md](docs/DESKTOP.md).*
+
+![FerrumOS About window](docs/screenshot-desktop-about.png)
+
+*The About window reports the native ABI, Wayland `xdg-shell` + `wl_shm`, CPU
+compositing, display size, tasks, memory, uptime and clock. It is a real
+client of the native compositor, not a framebuffer mock.*
+
 ## What it does today
 
 * Boots on **BIOS** (MBR → stage2) and **UEFI** (PE32+ `BOOTX64.EFI`) firmware,
@@ -84,14 +99,19 @@ core, not Weston/Sway/Hyprland or a GTK desktop. See
   framebuffer and driven by PS/2 or virtio-tablet absolute pointer and
   keyboard events ([docs/INPUT.md](docs/INPUT.md)). It is covered by its own
   end-to-end test (`make test-gui`, `make test-gui-uefi`).
+* Runs a **native Wayland desktop M1** (`/bin/desktop`): a Rust `wl_shm`/
+  xdg-shell client toolkit and shell with wallpaper, panel/clock, launcher,
+  taskbar and live Text/Clock/About toplevels. Focus/raise, titlebar drag,
+  resize/maximize, keyboard and close are QMP-tested by `make test-desktop`;
+  it is not GTK/Qt, GNOME/KDE, X11 or a GPU compositor.
 * Has a **shell** with history, a **serial console** and a **framebuffer
   console** (built-in 8x16 font), PS/2 keyboard and mouse, RTC, and ACPI
   poweroff/reset.
 * Carries **microbenchmarks** and a `selftest` that exercises exceptions,
   the allocator, the VFS, the timer, ring-3 loading and task kill/reap.
 
-It is a learning/demo OS, not a general-purpose one: see
-[Limitations](#limitations) for the honest list.
+It is a from-scratch system, not a Linux distribution: see
+[Limitations](#limitations) for the honest list of what is still missing.
 
 ## Quick start
 
@@ -163,7 +183,9 @@ sync
 | Shell with history, redraw, `^C`/`^L` | working |
 | Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; native interactive job control merged; line editing/persistent history in progress ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
-| Graphical desktop (window manager, terminal, files, monitor, about) | working — `gui` command, `make gui` |
+| Graphical desktop (window manager, terminal, files, monitor, about) | working — legacy ring-3 `gui` command, `make test-gui` |
+| Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
+| Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |
 | Graphical browser (HTML/CSS, file://, http://, https://, links, scroll, ES5-subset JS) | working — `run /bin/browser`; rustls/WebPKI HTTPS (`make test-browser-tls`) |
 | SMP | working — xAPIC AP bring-up, per-CPU scheduler/IPIs, `-smp 1/2/4` tested |
 | Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk` by default, >256 MiB files, COW snapshots; FerrumFS1/FAT32 also mount |
@@ -176,7 +198,7 @@ sync
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
-| Signals/epoll / X11/Wayland | signals, epoll LT/ET/one-shot working; native minimal `wl_shm`/xdg-shell Wayland compositor + Rust client + real libwayland-client working; X11/GTK/toolkit desktop no |
+| Signals/epoll / desktop IPC | signals, epoll LT/ET/one-shot working; native Wayland compositor + desktop shell working; D-Bus is in progress; X11/GTK/toolkit clients no |
 | Audio | Intel HDA playback M1 (`/dev/audio`, WAV-captured tone); no ALSA/Pulse/mic/mixer/hotplug |
 | Package/userland tools | native local `.fpkg` install/list/remove; `id`/`whoami`/`df`/`free`/`ps`/`ifconfig`/`mount`/`wc`/`head`/`grep` and more |
 | ASLR, KPTI, swap | no |
@@ -240,8 +262,10 @@ kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000
   linker.ld           0x1000000, 512 KiB boot stack, 64 MiB bound
 user/                 freestanding Rust userland
   userlib.rs          syscall wrappers, print macros, process entry
-  programs/*.rs       hello, bench, spin, crash, files, apitest, inputtest, desktop
-  gui/*.rs            desktop: window manager, apps, icons, theme, terminal
+  programs/*.rs       shell, browser, coreutils, probes and demos
+  gui/*.rs            legacy ring-3 desktop: window manager, apps, icons, terminal
+  desktop/            native Wayland toolkit, shell, panel, launcher and demos
+  wayland/            native/Linux-ABI compositor, wire client, DRM and evdev
   build.sh            rustc per program + ELF validation
   user.ld             split R+X and RW PT_LOADs at USER_BASE + 4 MiB (W^X)
   validate.sh         static ET_EXEC checks
@@ -319,8 +343,8 @@ host has no `/dev/kvm`):
 
 | Suite | Result |
 |-------|--------|
-| BIOS (`ferrum-bios.img`) | 12 passed, 0 failed, 0 skipped — RESULT: PASS |
-| UEFI (`ferrum-uefi.img`, OVMF) | 12 passed, 0 failed, 0 skipped — RESULT: PASS |
+| BIOS (`ferrum-bios.img`) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
+| UEFI (`ferrum-uefi.img`, OVMF) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
 | FerrumFS persistence (`make test-fs`) | PASS 8 MiB double-indirect file, reboot, hostfs sha256 |
 | NVMe (`tests/nvme/nvme_test.py`) | PASS info/selftest/write, 64-bit LBA, no-device boot |
 | AHCI SATA (`tests/ahci/ahci_test.py`) | PASS IDENTIFY/read/write, host-side LBA 2 verification |
@@ -339,8 +363,16 @@ The desktop has its own end-to-end test, separate from the serial suite
 because it is interactive and owns the screen:
 
 ```sh
-make test-gui        # BIOS  (1024x768, needs a VGA device; KVM if available)
-make test-gui-uefi   # UEFI  (1280x800, needs OVMF)
+make test-gui        # legacy GUI, BIOS (1024x768)
+make test-gui-uefi   # legacy GUI, UEFI (1280x800)
+make test-desktop    # native Wayland desktop: QMP pixels/input
+make test-wayland-native  # native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll
+make test-libwayland      # real Linux-ABI libwayland-client
+make test-browser-tls     # rustls HTTPS certificate matrix
+make test-largefile       # 300 MiB FFS2 file + host fsck/persistence
+make test-audio           # Intel HDA WAV capture
+make test-pkg             # .fpkg install/list/remove
+make test-ipv6            # ::1 ICMPv6/UDP/TCP + AF_INET6
 ```
 
 `user/gui/test_gui.py` boots the image, drives the desktop through the QEMU
@@ -487,10 +519,12 @@ These are real and verified against the code; do not assume otherwise.
   mappings are demand-paged and `fork` is copy-on-write (see
   `docs/DEMAND_PAGING.md`). There is no page reclaim or page cache.
 * **Secure Boot must be off.** The images are unsigned.
-* **The desktop has no window resize, maximise or clipboard.** Windows are
-  moved, focused and closed; the layout is fixed at startup per application.
-  `Ctrl+Q` exits the desktop. Text is ASCII only (the 8x16 font has no
-  non-Latin glyphs).
+* **The native desktop is an M1, not GNOME/KDE.** The legacy `gui` and the
+  native Wayland shell move, focus, raise, resize, maximize and close windows;
+  the native shell has no UEFI gate yet. Clipboard/data-device, drag-and-drop,
+  IME, accessibility, layer-shell/xdg-decoration, subsurfaces/popups, toolkit
+  clients, X11/XWayland and GPU/EGL are absent. Text is ASCII only (the 8x16
+  font has no non-Latin glyphs).
 * **BIOS path falls back to VGA text** if VBE mode setting fails; screenshots
   still work but colours and font come from the VGA text mode.
 * **No real hardware testing claims beyond the BIOS/UEFI boot paths.** See
