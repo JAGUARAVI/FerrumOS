@@ -67,7 +67,7 @@ browser and Boa gates are green. Remaining: COW fork, tty job control/termios
 signal delivery, rusage/waitid, edge-triggered epoll.
 - Unix sockets + `SCM_RIGHTS`, `memfd`, `MAP_SHARED`, PTY/termios (A22).
 - Real Firefox bundle test: 331 MiB, 90 libs, PIE, libxul 181.6 MiB; 2 GiB
-  image/1.5 GiB FS, headless first (A23).
+  image/1.5 GiB FS, headless first (A23, now on latest2 with A21).
 - Then GTK/Wayland/X11, fonts, D-Bus, NSS/certs, profile, sandbox.
 - High mmap is eager and 256 MiB/map; libxul needs demand paging and/or
   larger arena, plus a page cache and `MAP_SHARED`.
