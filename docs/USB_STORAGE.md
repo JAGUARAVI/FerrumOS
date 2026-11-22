@@ -6,7 +6,8 @@ a Linux passthrough and not a block-device shim.
 
 ## Scope
 
-- xHCI root ports only; one BOT interface per device, one LUN (LUN 0).
+- xHCI root ports and USB 2.0 hubs; one BOT interface per device, one LUN
+  (LUN 0). See `docs/USB_HUBS.md` for hub topology/hotplug.
 - Interface class `0x08`, subclass `0x06` (SCSI transparent), protocol `0x50`
   (Bulk-Only Transport). One bulk-IN and one bulk-OUT endpoint.
 - 512-byte logical sectors. Any other READ CAPACITY block length (including
@@ -17,7 +18,8 @@ a Linux passthrough and not a block-device shim.
   than 2 TiB. A saturated READ CAPACITY(10) with a failing CAPACITY(16) is
   reported as the honest 2 TiB limit.
 - `SYNCHRONIZE CACHE(10)` is the flush path used by filesystem sync/unmount.
-- No hubs, hotplug, UAS, multiple LUNs, 4Kn, or USB-attached SATA bridges.
+- USB 2.0 hub topology and hotplug are supported (see `docs/USB_HUBS.md`);
+  no SuperSpeed hubs, UAS, multiple LUNs, 4Kn, or USB-attached SATA bridges.
 
 ## xHCI endpoint setup
 
@@ -90,8 +92,8 @@ hard-coded 512-byte block size, so the 4Kn case uses `usb-bot` with an explicit
 ## Limits / gaps
 
 - Polled, not interrupt-driven (the existing xHCI HID path is polled too).
-- No hotplug, hubs, UAS, multiple LUNs or 4Kn. No write-protect reporting,
-  discard/UNMAP, FUA or NCQ.
+- No SuperSpeed hubs, UAS, multiple LUNs or 4Kn. No write-protect reporting,
+  discard/UNMAP, FUA or NCQ. Mounted-removal behaviour is in `docs/USB_HUBS.md`.
 - SuperSpeed Max Burst Size is programmed as 0 (single-packet bursts). QEMU
   8.2's xHCI hangs when the descriptor's bMaxBurst=15 is programmed on the
   bulk endpoints, so burst support is deferred; 64 KiB TDs are still used.

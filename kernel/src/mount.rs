@@ -1088,6 +1088,22 @@ pub fn volume_of_mount(mount: u8) -> Option<(u8, u64, u64)> {
     }
 }
 
+/// True when any VFS mount is backed by block device `dev`.  USB hotplug uses
+/// this to refuse a physical removal of mounted storage (EBUSY); the caller
+/// keeps the block registration and marks the device offline.
+pub fn device_in_use(dev: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        for i in 1..MAX_MOUNTS {
+            let m = &*mnt_get(i).unwrap();
+            if m.used && m.kind != FsKind::Mem && m.dev == dev {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Find the first volume with the given MBR type.  Used for boot auto-mounts.
 pub fn find_typed_volume(ty: u8) -> Option<usize> {
     for i in 0..block::volume_count() {

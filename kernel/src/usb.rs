@@ -68,6 +68,39 @@ const SCSI_WRITE16: u8 = 0x8a;
 const SCSI_SERVICE_ACTION_IN16: u8 = 0x9e;
 const SCSI_READ_CAPACITY16_SA: u8 = 0x10;
 
+// ---- USB hubs ----------------------------------------------------------
+const USB_CLASS_HUB: u8 = 0x09;
+const DT_HUB: u16 = 0x29;
+const HUB_MAX_PORTS: u8 = 15;
+const ROOT_POLL_TICKS: u32 = 10; // 1 kHz PIT
+const HUB_POLL_TICKS: u32 = 200;
+
+const HUB_PORT_CONNECTION: u16 = 1 << 0;
+const HUB_PORT_ENABLE: u16 = 1 << 1;
+const HUB_PORT_SUSPEND: u16 = 1 << 2;
+const HUB_PORT_OVER_CURRENT: u16 = 1 << 3;
+const HUB_PORT_RESET: u16 = 1 << 4;
+const HUB_PORT_POWER: u16 = 1 << 8;
+const HUB_PORT_LOW_SPEED: u16 = 1 << 9;
+const HUB_PORT_HIGH_SPEED: u16 = 1 << 10;
+const HUB_C_PORT_CONNECTION: u16 = 1 << 0;
+const HUB_C_PORT_ENABLE: u16 = 1 << 1;
+const HUB_C_PORT_SUSPEND: u16 = 1 << 2;
+const HUB_C_PORT_OVER_CURRENT: u16 = 1 << 3;
+const HUB_C_PORT_RESET: u16 = 1 << 4;
+
+const HUB_FEAT_PORT_CONNECTION: u16 = 0;
+const HUB_FEAT_PORT_ENABLE: u16 = 1;
+const HUB_FEAT_PORT_OVER_CURRENT: u16 = 3;
+const HUB_FEAT_PORT_RESET: u16 = 4;
+const HUB_FEAT_PORT_POWER: u16 = 8;
+const HUB_FEAT_C_PORT_CONNECTION: u16 = 16;
+const HUB_FEAT_C_PORT_ENABLE: u16 = 17;
+const HUB_FEAT_C_PORT_OVER_CURRENT: u16 = 19;
+const HUB_FEAT_C_PORT_RESET: u16 = 20;
+
+const ROOT_PARENT: u8 = 0xFF;
+
 // ---- capability register offsets (from BAR0) ----------------------------
 const CAP_HCIVERSION: u32 = 0x02;
 const CAP_HCSPARAMS1: u32 = 0x04;
@@ -138,6 +171,7 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDR_DEV: u32 = 11;
 const TRB_CONFIG_EP: u32 = 12;
 const TRB_EVAL_CONTEXT: u32 = 13;
@@ -404,6 +438,10 @@ struct UsbDev {
     used: bool,
     slot: u8,
     port: u8,
+    parent: u8,
+    parent_port: u8,
+    route: u32,
+    tier: u8,
     speed: u8,
     vid: u16,
     pid: u16,
@@ -430,6 +468,14 @@ struct UsbDev {
     dev_ctx_pa: u64,
     is_storage: bool,
     storage_ok: bool,
+    is_hub: bool,
+    hub_ports: u8,
+    hub_power_ms: u16,
+    hub_mtt: bool,
+    hub_tt_think: u8,
+    tt_slot: u8,
+    tt_port: u8,
+    offline: bool,
 }
 
 impl UsbDev {
@@ -438,6 +484,10 @@ impl UsbDev {
             used: false,
             slot: 0,
             port: 0,
+            parent: ROOT_PARENT,
+            parent_port: 0,
+            route: 0,
+            tier: 1,
             speed: 0,
             vid: 0,
             pid: 0,
@@ -464,6 +514,14 @@ impl UsbDev {
             dev_ctx_pa: 0,
             is_storage: false,
             storage_ok: false,
+            is_hub: false,
+            hub_ports: 0,
+            hub_power_ms: 0,
+            hub_mtt: false,
+            hub_tt_think: 0,
+            tt_slot: 0,
+            tt_port: 0,
+            offline: false,
         }
     }
 }
@@ -497,6 +555,8 @@ struct Storage {
     last_sense: [u8; 18],
     sense_valid: bool,
     errors: u32,
+    block_dev: u8,
+    offline: bool,
 }
 
 impl Storage {
@@ -526,6 +586,8 @@ impl Storage {
             last_sense: [0; 18],
             sense_valid: false,
             errors: 0,
+            block_dev: 0xFF,
+            offline: false,
         }
     }
 
@@ -638,6 +700,10 @@ struct Controller {
     bulk_pa: u64,
     bulk_code: u8,
     bulk_residual: u32,
+    root_scan: bool,
+    last_root_poll: u32,
+    last_hub_poll: u32,
+    hotplug_busy: bool,
     devices: [UsbDev; MAX_DEVS],
     ndev: usize,
     stage: &'static str,
@@ -681,6 +747,10 @@ impl Controller {
             bulk_pa: 0,
             bulk_code: 0,
             bulk_residual: 0,
+            root_scan: false,
+            last_root_poll: 0,
+            last_hub_poll: 0,
+            hotplug_busy: false,
             devices: [UsbDev::empty(); MAX_DEVS],
             ndev: 0,
             stage: "probe",
@@ -1045,12 +1115,10 @@ impl Controller {
             }
             TRB_PORT_EVENT => {
                 PORT_CHANGES.fetch_add(1, Ordering::Relaxed);
-                let port = ((ev.control >> 24) & 0xff) as u8;
-                if port >= 1 && port <= self.max_ports {
-                    // Clear the change bits without touching PP/PR.
-                    let v = self.port_read(port);
-                    self.port_write(port, v | (v & PORT_CHANGE_BITS));
-                }
+                // The PIT poller is the only context allowed to enumerate;
+                // storage commands also drain events, so just request a root
+                // port scan here and leave PORTSC change bits for poll().
+                self.root_scan = true;
             }
             _ => {}
         }
@@ -1546,12 +1614,86 @@ impl Controller {
         }
     }
 
+    /// Fill the xHCI slot context for `di`.  Route string, speed, hub/MTT
+    /// flags and TT routing are carried on every Address/Evaluate/Configure
+    /// Endpoint command so downstream devices behind hubs keep their topology.
+    unsafe fn fill_slot_ctx(&self, in_ctx: u64, cs: u32, di: usize, entries: u32) {
+        let d = &self.devices[di];
+        let slot = (in_ctx + cs as u64) as *mut u32;
+        let mut info = (d.route & 0x000f_ffff)
+            | ((d.speed as u32) << 20)
+            | ((entries & 0x1f) << 27);
+        if d.is_hub {
+            info |= 1 << 25;
+            if d.hub_mtt {
+                info |= 1 << 24;
+            }
+        }
+        let info2 = ((d.port as u32) << 16)
+            | if d.is_hub {
+                ((d.hub_ports as u32) << 24) & 0xff00_0000
+            } else {
+                0
+            };
+        let tt = if d.tt_slot != 0 {
+            ((d.tt_port as u32) << 8) | d.tt_slot as u32
+        } else {
+            0
+        } | if d.is_hub {
+            (d.hub_tt_think as u32) << 16
+        } else {
+            0
+        };
+        write_volatile(slot, info);
+        write_volatile(slot.add(1), info2);
+        write_volatile(slot.add(2), tt);
+        write_volatile(slot.add(3), 0);
+    }
+
+    fn active_count(&self) -> usize {
+        let mut n = 0;
+        for i in 0..MAX_DEVS {
+            if self.devices[i].used {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn alloc_device(&mut self) -> Option<usize> {
+        for i in 0..MAX_DEVS {
+            if !self.devices[i].used {
+                DEV_EVENTS[i].store(0, Ordering::Relaxed);
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn find_root_device(&self, root_port: u8) -> Option<usize> {
+        for i in 0..MAX_DEVS {
+            let d = &self.devices[i];
+            if d.used && d.parent == ROOT_PARENT && d.port == root_port {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn find_child(&self, parent: usize, port: u8) -> Option<usize> {
+        for i in 0..MAX_DEVS {
+            let d = &self.devices[i];
+            if d.used && d.parent as usize == parent && d.parent_port == port {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// Fill the shared input context with slot + EP0.  A fresh device context
     /// and EP0 ring are required for Address Device.
     fn address_device(&mut self, di: usize) -> Result<(), UsbError> {
         let slot = self.devices[di].slot;
-        let speed = self.devices[di].speed;
-        let port = self.devices[di].port;
         let maxp = self.devices[di].ep0_maxp;
         let ep0_pa = self.devices[di].ep0.pa;
         let cs = self.ctx_size;
@@ -1561,12 +1703,7 @@ impl Controller {
             let icc = in_ctx as *mut u32;
             write_volatile(icc, 0);
             write_volatile(icc.add(1), (1 << 0) | (1 << 1));
-            let slot_ctx = (in_ctx + cs as u64) as *mut u32;
-            write_volatile(
-                slot_ctx,
-                ((speed as u32) << 20) | (1 << 27),
-            );
-            write_volatile(slot_ctx.add(1), (port as u32) << 16);
+            self.fill_slot_ctx(in_ctx, cs, di, 1);
             let ep0 = (in_ctx + 2 * cs as u64) as *mut u32;
             write_volatile(ep0, 0);
             write_volatile(
@@ -1588,8 +1725,6 @@ impl Controller {
     /// xhci_check_ep0_maxpacket).
     fn evaluate_ep0(&mut self, di: usize, maxp: u16) -> Result<(), UsbError> {
         let slot = self.devices[di].slot;
-        let speed = self.devices[di].speed;
-        let port = self.devices[di].port;
         let dev_ctx = self.devices[di].dev_ctx_pa;
         let cs = self.ctx_size as usize;
         let in_ctx = self.in_ctx_pa;
@@ -1609,6 +1744,7 @@ impl Controller {
             let icc = in_ctx as *mut u32;
             write_volatile(icc, 0);
             write_volatile(icc.add(1), 1 << 1); // EP0 only
+            self.fill_slot_ctx(in_ctx, cs as u32, di, 1);
             let dst = (in_ctx + 2 * cs as u64) as *mut u8;
             core::ptr::copy_nonoverlapping(ep.as_ptr(), dst, cs);
             let p = dst as *mut u32;
@@ -1617,14 +1753,11 @@ impl Controller {
         }
         fence(Ordering::SeqCst);
         self.command(TRB_EVAL_CONTEXT, slot, in_ctx, 0)?;
-        let _ = (speed, port);
         Ok(())
     }
 
     fn configure_hid_endpoint(&mut self, di: usize) -> Result<(), UsbError> {
         let slot = self.devices[di].slot;
-        let speed = self.devices[di].speed;
-        let port = self.devices[di].port;
         let dci = self.devices[di].ep_dci as u32;
         let maxp = self.devices[di].ep_maxp as u32;
         let interval = self.devices[di].ep_interval as u32;
@@ -1636,9 +1769,7 @@ impl Controller {
             let icc = in_ctx as *mut u32;
             write_volatile(icc, 0);
             write_volatile(icc.add(1), (1 << 0) | (1 << dci));
-            let slot_ctx = (in_ctx + cs as u64) as *mut u32;
-            write_volatile(slot_ctx, ((speed as u32) << 20) | (dci << 27));
-            write_volatile(slot_ctx.add(1), (port as u32) << 16);
+            self.fill_slot_ctx(in_ctx, cs, di, dci);
             let ep = (in_ctx + (dci as u64 + 1) * cs as u64) as *mut u32;
             write_volatile(ep, (interval.min(255)) << 16);
             write_volatile(
@@ -1659,8 +1790,6 @@ impl Controller {
     fn configure_storage_endpoints(&mut self, s: &Storage) -> Result<(), UsbError> {
         let di = s.dev;
         let slot = self.devices[di].slot;
-        let speed = self.devices[di].speed;
-        let port = self.devices[di].port;
         let cs = self.ctx_size;
         let in_ctx = self.in_ctx_pa;
         let highest = s.in_dci.max(s.out_dci) as u32;
@@ -1672,9 +1801,7 @@ impl Controller {
                 icc.add(1),
                 (1 << 0) | (1 << s.in_dci) | (1 << s.out_dci),
             );
-            let slot_ctx = (in_ctx + cs as u64) as *mut u32;
-            write_volatile(slot_ctx, ((speed as u32) << 20) | (highest << 27));
-            write_volatile(slot_ctx.add(1), (port as u32) << 16);
+            self.fill_slot_ctx(in_ctx, cs, di, highest);
             ep_ctx_write(
                 in_ctx,
                 cs,
@@ -1967,6 +2094,30 @@ impl Controller {
         match probe {
             Ok(true) => {
                 self.devices[di].storage_ok = true;
+                if crate::block::is_initialized() {
+                    let (sectors, sector_size) = unsafe {
+                        let st = &*core::ptr::addr_of!(STORAGE[index]);
+                        (st.sectors, st.sector_size)
+                    };
+                    if let Some(block_dev) =
+                        crate::block::add_usb_storage(index, sectors, sector_size as u16)
+                    {
+                        unsafe {
+                            (*core::ptr::addr_of_mut!(STORAGE[index])).block_dev =
+                                block_dev as u8;
+                        }
+                        kprintln!(
+                            "  block: hotplug usb{} registered as block device {}",
+                            index,
+                            block_dev
+                        );
+                    } else {
+                        kprintln!(
+                            "  block: hotplug usb{} registration failed (no block slot)",
+                            index
+                        );
+                    }
+                }
                 Ok(())
             }
             Ok(false) => {
@@ -1980,6 +2131,441 @@ impl Controller {
                     (*core::ptr::addr_of_mut!(STORAGE[index])).used = false;
                 }
                 Err(e)
+            }
+        }
+    }
+
+    /// Configure a USB 2.0 hub: set configuration, read the class descriptor,
+    /// refresh the slot context with DEV_HUB / port count / TT think time,
+    /// power the downstream ports and enumerate anything already attached.
+    fn configure_hub(&mut self, di: usize, cfg: &[u8]) -> Result<(), UsbError> {
+        let info = parse_hub_config(cfg);
+        let config_value = info.map(|i| i.config_value).unwrap_or_else(|| cfg[5]);
+        let iface = info.map(|i| i.iface).unwrap_or(0);
+        self.devices[di].iface = iface;
+        self.devices[di].i_class = USB_CLASS_HUB;
+        self.devices[di].i_subclass = 0;
+        self.devices[di].i_protocol = self.devices[di].protocol;
+        self.devices[di].config_value = config_value;
+        if self.devices[di].protocol == 3 {
+            kprintln!(
+                "  usb: SuperSpeed hub route {:#x} is unsupported (USB 2.0 hubs only)",
+                self.devices[di].route
+            );
+            return Err(UsbError::Unsupported);
+        }
+        self.control_out(
+            di,
+            Setup::new(0x00, REQ_SET_CONFIGURATION, config_value as u16, 0, 0),
+        )?;
+
+        let n = self.control_in(
+            di,
+            Setup::new(0xA0, REQ_GET_DESCRIPTOR, DT_HUB << 8, 0, 9),
+        )?;
+        if n < 7 {
+            return Err(UsbError::Short);
+        }
+        let mut hub = [0u8; 9];
+        unsafe {
+            self.ctl_copy_out(&mut hub, n.min(9));
+        }
+        if hub[1] != 0x29 || hub[0] < 7 {
+            return Err(UsbError::BadDescriptor);
+        }
+        let ports = hub[2];
+        let chars = u16::from_le_bytes([hub[3], hub[4]]);
+        if ports == 0 || ports > HUB_MAX_PORTS {
+            kprintln!(
+                "  usb: hub route {:#x} reports {} ports; only 1..={} supported",
+                self.devices[di].route,
+                ports,
+                HUB_MAX_PORTS
+            );
+            return Err(UsbError::Unsupported);
+        }
+        self.devices[di].is_hub = true;
+        self.devices[di].hub_ports = ports;
+        self.devices[di].hub_power_ms = (hub[5] as u16).saturating_mul(2).min(1000);
+        // USB 2.0 multi-TT hubs expose per-port TTs in alternate setting 1;
+        // this driver stays on alt 0 (single TT), so never claim DEV_MTT.
+        let multi_tt = self.devices[di].protocol == 2;
+        self.devices[di].hub_mtt = false;
+        self.devices[di].hub_tt_think = if self.devices[di].speed == 3 {
+            ((chars >> 5) & 0x3) as u8
+        } else {
+            0
+        };
+        self.stage = "hub context";
+        self.update_hub_context(di)?;
+
+        kprintln!(
+            "  usb: hub ready (root port {}, route {:#x}, {}, {} ports, power {} ms, {})",
+            self.devices[di].port,
+            self.devices[di].route,
+            speed_name(self.devices[di].speed),
+            ports,
+            self.devices[di].hub_power_ms,
+            if multi_tt {
+                "multi-TT descriptor, using single TT"
+            } else {
+                "single TT"
+            }
+        );
+
+        for port in 1..=ports {
+            let _ = self.hub_set_feature(di, port, HUB_FEAT_PORT_POWER);
+        }
+        if self.devices[di].hub_power_ms != 0 {
+            delay_ms(self.devices[di].hub_power_ms as u64);
+        }
+        self.scan_hub_ports(di);
+        Ok(())
+    }
+
+    /// Push the hub slot context (DEV_HUB, Number of Ports, TT think time)
+    /// after the class descriptor is known.
+    fn update_hub_context(&mut self, di: usize) -> Result<(), UsbError> {
+        let slot = self.devices[di].slot;
+        let cs = self.ctx_size;
+        let in_ctx = self.in_ctx_pa;
+        unsafe {
+            zero_page(in_ctx);
+            let icc = in_ctx as *mut u32;
+            write_volatile(icc, 0);
+            write_volatile(icc.add(1), 1 << 0);
+            self.fill_slot_ctx(in_ctx, cs, di, 1);
+        }
+        fence(Ordering::SeqCst);
+        self.command(TRB_CONFIG_EP, slot, in_ctx, 0)?;
+        Ok(())
+    }
+
+    fn hub_port_status(&mut self, di: usize, port: u8) -> Result<(u16, u16), UsbError> {
+        let n = self.control_in(
+            di,
+            Setup::new(0xA3, 0x00, 0, port as u16, 4),
+        )?;
+        if n < 4 {
+            return Err(UsbError::Short);
+        }
+        let mut b = [0u8; 4];
+        unsafe {
+            self.ctl_copy_out(&mut b, 4);
+        }
+        Ok((
+            u16::from_le_bytes([b[0], b[1]]),
+            u16::from_le_bytes([b[2], b[3]]),
+        ))
+    }
+
+    fn hub_set_feature(&mut self, di: usize, port: u8, feature: u16) -> Result<(), UsbError> {
+        self.control_out(
+            di,
+            Setup::new(0x23, 0x03, feature, port as u16, 0),
+        )
+        .map(|_| ())
+    }
+
+    fn hub_clear_feature(&mut self, di: usize, port: u8, feature: u16) -> Result<(), UsbError> {
+        self.control_out(
+            di,
+            Setup::new(0x23, 0x01, feature, port as u16, 0),
+        )
+        .map(|_| ())
+    }
+
+    /// Reset a downstream hub port and decode the resulting USB 2.0 speed.
+    fn hub_port_reset(&mut self, di: usize, port: u8) -> Result<u8, UsbError> {
+        self.hub_set_feature(di, port, HUB_FEAT_PORT_RESET)?;
+        delay_ms(20);
+        let start = crate::pit::tsc();
+        loop {
+            let (st, ch) = self.hub_port_status(di, port)?;
+            if ch & HUB_C_PORT_RESET != 0 || st & HUB_PORT_ENABLE != 0 {
+                if ch & HUB_C_PORT_RESET != 0 {
+                    let _ = self.hub_clear_feature(di, port, HUB_FEAT_C_PORT_RESET);
+                }
+                if ch & HUB_C_PORT_ENABLE != 0 {
+                    let _ = self.hub_clear_feature(di, port, HUB_FEAT_C_PORT_ENABLE);
+                }
+                break;
+            }
+            if crate::pit::tsc_hz() != 0 && elapsed_ms(start) > 500 {
+                return Err(UsbError::Timeout);
+            }
+            delay_ms(10);
+        }
+        let (st, ch) = self.hub_port_status(di, port)?;
+        if ch & HUB_C_PORT_OVER_CURRENT != 0 {
+            let _ = self.hub_clear_feature(di, port, HUB_FEAT_C_PORT_OVER_CURRENT);
+            return Err(UsbError::NoDevice);
+        }
+        if st & HUB_PORT_ENABLE == 0 {
+            return Err(UsbError::NoDevice);
+        }
+        if st & HUB_PORT_LOW_SPEED != 0 {
+            Ok(2)
+        } else if st & HUB_PORT_HIGH_SPEED != 0 {
+            Ok(3)
+        } else {
+            Ok(1)
+        }
+    }
+
+    /// Reset and enumerate the device on one downstream hub port.
+    fn hub_attach_port(&mut self, hub: usize, port: u8) -> Result<(), UsbError> {
+        if let Some(old) = self.find_child(hub, port) {
+            self.remove_device(old);
+        }
+        let parent = self.devices[hub];
+        if parent.tier >= 6 {
+            kprintln!(
+                "  usb: hub route {:#x} port {} exceeds the 5-hub route depth",
+                parent.route,
+                port
+            );
+            return Err(UsbError::Unsupported);
+        }
+        let speed = self.hub_port_reset(hub, port)?;
+        let tier = parent.tier + 1;
+        let route = parent.route | ((port as u32) << (4 * (parent.tier as u32 - 1)));
+        kprintln!(
+            "  usb: hub route {:#x} port {} attached ({}), enumerating route {:#x}",
+            parent.route,
+            port,
+            speed_name(speed),
+            route
+        );
+        self.enumerate_device(hub as u8, port, parent.port, route, tier, speed)
+    }
+
+    /// Scan every port of one hub.  Called at hub setup and from the PIT
+    /// poller; connect/disconnect/reset changes are consumed here.
+    fn scan_hub_ports(&mut self, hub: usize) {
+        if !self.devices[hub].used || !self.devices[hub].is_hub {
+            return;
+        }
+        let ports = self.devices[hub].hub_ports;
+        for port in 1..=ports {
+            let (st, ch) = match self.hub_port_status(hub, port) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let child = self.find_child(hub, port);
+            if ch & HUB_C_PORT_CONNECTION != 0 {
+                if child.is_some() {
+                    self.remove_device(child.unwrap());
+                }
+                if st & HUB_PORT_CONNECTION != 0 {
+                    if let Err(e) = self.hub_attach_port(hub, port) {
+                        kprintln!(
+                            "  xhci: hub route {:#x} port {} attach failed: {}",
+                            self.devices[hub].route,
+                            port,
+                            e.name()
+                        );
+                    }
+                }
+                let _ = self.hub_clear_feature(hub, port, HUB_FEAT_C_PORT_CONNECTION);
+            } else if st & HUB_PORT_CONNECTION == 0 {
+                if let Some(child) = child {
+                    self.remove_device(child);
+                }
+            } else if child.is_none() && st & HUB_PORT_CONNECTION != 0 {
+                // Initial scan after power-on; no change bit is promised.
+                if let Err(e) = self.hub_attach_port(hub, port) {
+                    kprintln!(
+                        "  xhci: hub route {:#x} port {} attach failed: {}",
+                        self.devices[hub].route,
+                        port,
+                        e.name()
+                    );
+                }
+            }
+            if ch & HUB_C_PORT_ENABLE != 0 {
+                let _ = self.hub_clear_feature(hub, port, HUB_FEAT_C_PORT_ENABLE);
+            }
+            if ch & HUB_C_PORT_RESET != 0 {
+                let _ = self.hub_clear_feature(hub, port, HUB_FEAT_C_PORT_RESET);
+            }
+            if ch & HUB_C_PORT_OVER_CURRENT != 0 {
+                let _ = self.hub_clear_feature(hub, port, HUB_FEAT_C_PORT_OVER_CURRENT);
+                kprintln!(
+                    "  usb: hub route {:#x} port {} over-current",
+                    self.devices[hub].route,
+                    port
+                );
+            }
+        }
+    }
+
+    fn subtree_has_mounted_storage(&self, di: usize) -> bool {
+        if self.devices[di].is_storage {
+            for i in 0..STORAGE_SLOTS {
+                let s = unsafe { &*core::ptr::addr_of!(STORAGE[i]) };
+                if s.used
+                    && s.dev == di
+                    && s.block_dev != 0xFF
+                    && crate::mount::device_in_use(s.block_dev)
+                {
+                    return true;
+                }
+            }
+        }
+        for i in 0..MAX_DEVS {
+            if self.devices[i].used
+                && self.devices[i].parent as usize == di
+                && self.subtree_has_mounted_storage(i)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn detach_storage(&mut self, di: usize) -> bool {
+        for i in 0..STORAGE_SLOTS {
+            let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[i]) };
+            if !s.used || s.dev != di {
+                continue;
+            }
+            if s.block_dev != 0xFF && crate::mount::device_in_use(s.block_dev) {
+                s.offline = true;
+                s.dev = 0xFF;
+                kprintln!(
+                    "  usb{}: remove refused: filesystem mounted (EBUSY); block I/O will fail",
+                    i
+                );
+                return false;
+            }
+            if s.block_dev != 0xFF {
+                crate::block::remove_usb(s.block_dev as usize);
+            }
+            s.used = false;
+            s.offline = false;
+            s.block_dev = 0xFF;
+            return true;
+        }
+        true
+    }
+
+    /// Tear down one device and all of its downstream children.  Mounted USB
+    /// storage is kept in the block layer but marked offline so a later read
+    /// returns an I/O error instead of silently switching media.
+    fn remove_device(&mut self, di: usize) {
+        if di >= MAX_DEVS || !self.devices[di].used {
+            return;
+        }
+        loop {
+            let mut child = None;
+            for i in 0..MAX_DEVS {
+                if self.devices[i].used && self.devices[i].parent as usize == di {
+                    child = Some(i);
+                    break;
+                }
+            }
+            let Some(child) = child else { break };
+            self.remove_device(child);
+        }
+        if self.devices[di].is_storage {
+            let _ = self.detach_storage(di);
+        }
+        let slot = self.devices[di].slot;
+        let label = if self.devices[di].is_hub {
+            "hub"
+        } else if self.devices[di].is_storage {
+            "mass storage"
+        } else {
+            hid_name(self.devices[di].kind)
+        };
+        let route = self.devices[di].route;
+        let root_port = self.devices[di].port;
+        let _ = self.command(TRB_DISABLE_SLOT, slot, 0, 0);
+        self.devices[di].used = false;
+        self.drain_events();
+        unsafe {
+            write_volatile((self.dcbaa_pa + slot as u64 * 8) as *mut u64, 0);
+        }
+        self.devices[di].offline = false;
+        DEV_EVENTS[di].store(0, Ordering::Relaxed);
+        self.ndev = self.ndev.saturating_sub(1);
+        kprintln!(
+            "  usb: removed {} on root port {} route {:#x} (slot {})",
+            label,
+            root_port,
+            route,
+            slot
+        );
+    }
+
+    fn root_connect(&mut self, port: u8) {
+        if let Some(old) = self.find_root_device(port) {
+            self.remove_device(old);
+        }
+        match self.reset_port(port) {
+            Ok(speed) if speed != 0 => {
+                kprintln!(
+                    "  usb: root port {} connected, {} (id {})",
+                    port,
+                    speed_name(speed),
+                    speed
+                );
+                if let Err(e) = self.enumerate_device(ROOT_PARENT, 0, port, 0, 1, speed) {
+                    kprintln!(
+                        "  xhci: root port {} {} failed: {}",
+                        port,
+                        self.stage,
+                        e.name()
+                    );
+                    ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Ok(_) => {}
+            Err(e) => kprintln!("  xhci: root port {} reset failed: {}", port, e.name()),
+        }
+    }
+
+    fn root_disconnect(&mut self, port: u8) {
+        if let Some(di) = self.find_root_device(port) {
+            kprintln!("  usb: root port {} disconnected", port);
+            self.remove_device(di);
+        }
+    }
+
+    fn poll_root_ports(&mut self) {
+        for port in 1..=self.max_ports {
+            let sc = self.port_read(port);
+            let changes = sc & PORT_CHANGE_BITS;
+            let existing = self.find_root_device(port);
+            if sc & PORT_CSC != 0 {
+                if sc & PORT_CCS != 0 {
+                    self.root_connect(port);
+                } else {
+                    self.root_disconnect(port);
+                }
+            } else if existing.is_some() && sc & PORT_CCS == 0 {
+                self.root_disconnect(port);
+            }
+            if changes != 0 {
+                // Clear after reset/connect handling so reset_port still
+                // sees PORT_CAS and can choose a warm reset on USB3 ports.
+                let now = self.port_read(port);
+                let bits = now & PORT_CHANGE_BITS;
+                if bits != 0 {
+                    self.port_write(port, now | bits);
+                }
+            }
+        }
+    }
+
+    fn poll_hubs(&mut self) {
+        for hub in 0..MAX_DEVS {
+            if self.devices[hub].used
+                && self.devices[hub].is_hub
+                && !self.devices[hub].offline
+            {
+                self.scan_hub_ports(hub);
             }
         }
     }
@@ -2142,10 +2728,18 @@ impl Controller {
         Ok((cfg, n.min(512)))
     }
 
-    fn enumerate_port(&mut self, port: u8, speed: u8) -> Result<(), UsbError> {
-        if self.ndev >= MAX_DEVS {
+    fn enumerate_device(
+        &mut self,
+        parent: u8,
+        parent_port: u8,
+        root_port: u8,
+        route: u32,
+        tier: u8,
+        speed: u8,
+    ) -> Result<(), UsbError> {
+        let Some(di) = self.alloc_device() else {
             return Err(UsbError::NoMemory);
-        }
+        };
         self.stage = "enable slot";
         let slot = self.enable_slot()?;
         self.stage = "DMA allocation";
@@ -2159,11 +2753,14 @@ impl Controller {
         unsafe {
             write_volatile((self.dcbaa_pa + slot as u64 * 8) as *mut u64, dev_ctx);
         }
-        let di = self.ndev;
         self.devices[di] = UsbDev::empty();
         self.devices[di].used = true;
         self.devices[di].slot = slot;
-        self.devices[di].port = port;
+        self.devices[di].port = root_port;
+        self.devices[di].parent = parent;
+        self.devices[di].parent_port = parent_port;
+        self.devices[di].route = route;
+        self.devices[di].tier = tier;
         self.devices[di].speed = speed;
         self.devices[di].dev_ctx_pa = dev_ctx;
         self.devices[di].ep0 = ep0;
@@ -2174,6 +2771,15 @@ impl Controller {
             4 | 5 => 512,
             _ => 8,
         };
+        if parent != ROOT_PARENT {
+            let p = self.devices[parent as usize];
+            // A low/full-speed device behind a high-speed hub needs the hub
+            // slot/port in the xHCI TT fields; a full-speed hub has no TT.
+            if p.speed == 3 && speed < 3 {
+                self.devices[di].tt_slot = p.slot;
+                self.devices[di].tt_port = parent_port;
+            }
+        }
         self.stage = "address device";
         if let Err(e) = self.address_device(di) {
             self.devices[di].used = false;
@@ -2206,13 +2812,33 @@ impl Controller {
         };
         let info = parse_config(&cfg[..n]);
         let bot = parse_bot_config(&cfg[..n]);
+        let hub_iface = parse_hub_config(&cfg[..n]);
         if info.is_some() && bot.is_some() {
             kprintln!(
-                "  usb: device {:04x}:{:04x} on port {} has both HID and BOT interfaces; HID only (composite not supported)",
+                "  usb: device {:04x}:{:04x} on root port {} route {:#x} has both HID and BOT interfaces; HID only (composite not supported)",
                 self.devices[di].vid,
                 self.devices[di].pid,
-                port
+                root_port,
+                route
             );
+        }
+        if dd[4] == USB_CLASS_HUB || hub_iface.is_some() {
+            self.stage = "hub setup";
+            let result = self.configure_hub(di, &cfg[..n]);
+            self.ndev += 1;
+            if let Err(e) = result {
+                kprintln!(
+                    "  xhci: hub on root port {} route {:#x} setup failed: {}",
+                    root_port,
+                    route,
+                    e.name()
+                );
+                self.devices[di].used = false;
+                let _ = self.command(TRB_DISABLE_SLOT, slot, 0, 0);
+                self.ndev = self.ndev.saturating_sub(1);
+                ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(());
         }
         if info.is_none() {
             if let Some(bot) = bot {
@@ -2226,8 +2852,9 @@ impl Controller {
                 self.ndev += 1;
                 if let Err(e) = result {
                     kprintln!(
-                        "  xhci: port {} mass storage setup failed: {}",
-                        port,
+                        "  xhci: root port {} route {:#x} mass storage setup failed: {}",
+                        root_port,
+                        route,
                         e.name()
                     );
                     ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2237,10 +2864,11 @@ impl Controller {
         }
         let Some(info) = info else {
             kprintln!(
-                "  usb: device {:04x}:{:04x} on port {} has no HID or BOT mass-storage interface (ignored)",
+                "  usb: device {:04x}:{:04x} on root port {} route {:#x} has no HID, BOT or hub interface (ignored)",
                 self.devices[di].vid,
                 self.devices[di].pid,
-                port
+                root_port,
+                route
             );
             self.ndev += 1;
             return Ok(());
@@ -2306,10 +2934,11 @@ impl Controller {
         }
         if kind == usb_hid::HID_NONE && info.iface_class == 3 {
             kprintln!(
-                "  usb: HID device {:04x}:{:04x} port {} protocol {} is not a boot keyboard/mouse (ignored)",
+                "  usb: HID device {:04x}:{:04x} root port {} route {:#x} protocol {} is not a boot keyboard/mouse (ignored)",
                 self.devices[di].vid,
                 self.devices[di].pid,
-                port,
+                root_port,
+                route,
                 info.iface_protocol
             );
             self.ndev += 1;
@@ -2317,10 +2946,11 @@ impl Controller {
         }
         if kind == usb_hid::HID_NONE {
             kprintln!(
-                "  usb: device {:04x}:{:04x} port {} class {:02x}/{:02x}/{:02x} (no HID, ignored)",
+                "  usb: device {:04x}:{:04x} root port {} route {:#x} class {:02x}/{:02x}/{:02x} (no HID, ignored)",
                 self.devices[di].vid,
                 self.devices[di].pid,
-                port,
+                root_port,
+                route,
                 self.devices[di].class,
                 self.devices[di].subclass,
                 self.devices[di].protocol
@@ -2398,24 +3028,27 @@ impl Controller {
 
         match kind {
             usb_hid::HID_KEYBOARD => kprintln!(
-                "  usb: HID keyboard ready (port {}, {}, slot {}, {:04x}:{:04x})",
-                port,
+                "  usb: HID keyboard ready (root port {}, route {:#x}, {}, slot {}, {:04x}:{:04x})",
+                root_port,
+                route,
                 speed_name(speed),
                 slot,
                 self.devices[di].vid,
                 self.devices[di].pid
             ),
             usb_hid::HID_MOUSE => kprintln!(
-                "  usb: HID mouse ready (port {}, {}, slot {}, {:04x}:{:04x})",
-                port,
+                "  usb: HID mouse ready (root port {}, route {:#x}, {}, slot {}, {:04x}:{:04x})",
+                root_port,
+                route,
                 speed_name(speed),
                 slot,
                 self.devices[di].vid,
                 self.devices[di].pid
             ),
             usb_hid::HID_TABLET => kprintln!(
-                "  usb: HID tablet ready (port {}, {}, slot {}, {:04x}:{:04x})",
-                port,
+                "  usb: HID tablet ready (root port {}, route {:#x}, {}, slot {}, {:04x}:{:04x})",
+                root_port,
+                route,
                 speed_name(speed),
                 slot,
                 self.devices[di].vid,
@@ -2599,6 +3232,38 @@ fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
     None
 }
 
+/// Hub interface (class 0x09) in a configuration descriptor.
+#[derive(Clone, Copy)]
+struct HubInfo {
+    config_value: u8,
+    iface: u8,
+}
+
+fn parse_hub_config(cfg: &[u8]) -> Option<HubInfo> {
+    if cfg.len() < 9 || cfg[1] != DT_CONFIG as u8 {
+        return None;
+    }
+    let total = u16::from_le_bytes([cfg[2], cfg[3]]) as usize;
+    let len = total.min(cfg.len());
+    let config_value = cfg[5];
+    let mut i = 0usize;
+    while i + 2 <= len {
+        let blen = cfg[i] as usize;
+        let btype = cfg[i + 1];
+        if blen < 2 || i + blen > len {
+            break;
+        }
+        if btype == DT_INTERFACE && blen >= 9 && cfg[i + 5] == USB_CLASS_HUB {
+            return Some(HubInfo {
+                config_value,
+                iface: cfg[i + 2],
+            });
+        }
+        i += blen;
+    }
+    None
+}
+
 unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
     pci::enable_device(dev);
     let bar = dev.bar[0];
@@ -2772,7 +3437,7 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
             speed_name(speed),
             speed
         );
-        match c.enumerate_port(port, speed) {
+        match c.enumerate_device(ROOT_PARENT, 0, port, 0, 1, speed) {
             Ok(()) => {}
             Err(e) => {
                 kprintln!(
@@ -2845,6 +3510,16 @@ pub fn poll() {
     }
     let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
     c.drain_events();
+    let ticks = crate::pit::ticks() as u32;
+    if c.root_scan || ticks.wrapping_sub(c.last_root_poll) >= ROOT_POLL_TICKS {
+        c.root_scan = false;
+        c.last_root_poll = ticks;
+        c.poll_root_ports();
+    }
+    if ticks.wrapping_sub(c.last_hub_poll) >= HUB_POLL_TICKS {
+        c.last_hub_poll = ticks;
+        c.poll_hubs();
+    }
     // A stuck event ring shows up as HCE; clear it once and keep polling.
     let sts = c.opr32(OP_USBSTS);
     if sts & (STS_HCE | STS_EINT) != 0 {
@@ -2876,12 +3551,14 @@ pub fn shell_info() {
         PORT_CHANGES.load(Ordering::Relaxed),
         ERROR_COUNT.load(Ordering::Relaxed)
     );
-    for i in 0..c.ndev {
+    for i in 0..MAX_DEVS {
         let d = &c.devices[i];
         if !d.used {
             continue;
         }
-        let label = if d.storage_ok {
+        let label = if d.is_hub {
+            "hub"
+        } else if d.storage_ok {
             "mass storage"
         } else if d.is_storage {
             "mass storage (not registered)"
@@ -2889,7 +3566,8 @@ pub fn shell_info() {
             hid_name(d.kind)
         };
         kprintln!(
-            "  addr {} port {} {} {:04x}:{:04x} class {:02x}/{:02x}/{:02x} iface {:02x}/{:02x}/{:02x} {} ep=0x{:02x} events={}",
+            "  idx {} addr {} port {} {} {:04x}:{:04x} class {:02x}/{:02x}/{:02x} route {:#x} parent {}:{} iface {:02x}/{:02x}/{:02x} {} ep=0x{:02x} events={}",
+            i,
             d.slot,
             d.port,
             speed_name(d.speed),
@@ -2898,6 +3576,9 @@ pub fn shell_info() {
             d.class,
             d.subclass,
             d.protocol,
+            d.route,
+            if d.parent == ROOT_PARENT { 0xFFu32 } else { d.parent as u32 },
+            d.parent_port,
             d.i_class,
             d.i_subclass,
             d.i_protocol,
@@ -2909,7 +3590,7 @@ pub fn shell_info() {
     for i in 0..STORAGE_SLOTS {
         if let Some(s) = storage_snapshot(i) {
             kprintln!(
-                "  usb{}: {} {} {} x {}-byte sectors ({} MiB), BOT LUN {}, {} LBA, {} error(s)",
+                "  usb{}: {} {} {} x {}-byte sectors ({} MiB), BOT LUN {}, {} LBA, {} error(s){}",
                 i,
                 s.vendor(),
                 s.product(),
@@ -2918,7 +3599,8 @@ pub fn shell_info() {
                 s.sectors.saturating_mul(s.sector_size as u64) / (1024 * 1024),
                 s.lun,
                 if s.use_lba16 { "64-bit" } else { "32-bit" },
-                s.errors
+                s.errors,
+                if s.offline { ", OFFLINE (mounted removal EBUSY)" } else { "" }
             );
         }
     }
@@ -2929,8 +3611,39 @@ pub fn shell_command(args: &[&str]) {
     match args.first().copied() {
         None | Some("info") => shell_info(),
         Some("reset") => shell_reset(),
-        Some(_) => kprintln!("usage: usb [info|reset]"),
+        Some("remove") => {
+            if let Some(Ok(index)) = args.get(1).map(|s| s.parse::<usize>()) {
+                shell_remove(index);
+            } else {
+                kprintln!("usage: usb remove <device-index>");
+            }
+        }
+        Some(_) => kprintln!("usage: usb [info|reset|remove <index>]"),
     }
+}
+
+/// Explicit removal entry point.  A mounted filesystem (or a mounted child of
+/// a hub) is refused with EBUSY; physical unplug cannot return to userspace,
+/// so the PIT path logs the same condition and marks storage offline.
+fn shell_remove(index: usize) {
+    if !present() {
+        kprintln!("usb: no xHCI controller");
+        return;
+    }
+    let _g = STORAGE_LOCK.lock();
+    let c = unsafe { &mut *core::ptr::addr_of_mut!(CTRL) };
+    if index >= MAX_DEVS || !c.devices[index].used {
+        kprintln!("usb: no device at index {}", index);
+        return;
+    }
+    if c.subtree_has_mounted_storage(index) {
+        kprintln!(
+            "usb: remove {}: EBUSY (a filesystem is mounted; unmount first)",
+            index
+        );
+        return;
+    }
+    c.remove_device(index);
 }
 
 /// BOT reset + xHCI endpoint reset for every registered storage device.  This
@@ -2947,7 +3660,7 @@ fn shell_reset() {
     let mut any = false;
     for i in 0..STORAGE_SLOTS {
         let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[i]) };
-        if !s.used {
+        if !s.used || s.offline {
             continue;
         }
         any = true;
@@ -2982,6 +3695,15 @@ pub fn storage_slots() -> usize {
     STORAGE_SLOTS
 }
 
+/// Record the block-layer device index for a registered storage slot.
+pub fn set_block_dev(storage: usize, dev: u8) {
+    if storage < STORAGE_SLOTS {
+        unsafe {
+            (*core::ptr::addr_of_mut!(STORAGE[storage])).block_dev = dev;
+        }
+    }
+}
+
 /// Capacity and native sector size of one registered BOT device.
 pub fn storage_info(index: usize) -> Option<StorageInfo> {
     if !present() || index >= STORAGE_SLOTS {
@@ -2989,7 +3711,7 @@ pub fn storage_info(index: usize) -> Option<StorageInfo> {
     }
     let _g = STORAGE_LOCK.lock();
     let s = unsafe { &*core::ptr::addr_of!(STORAGE[index]) };
-    if !s.used {
+    if !s.used || s.offline {
         return None;
     }
     Some(StorageInfo {
@@ -3049,7 +3771,7 @@ pub fn storage_read(
         return Err(StorageError::NoDevice);
     }
     let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
-    if !s.used || s.sector_size != 512 {
+    if !s.used || s.offline || s.sector_size != 512 {
         return Err(StorageError::NoDevice);
     }
     let bytes = (count as usize)
@@ -3137,7 +3859,7 @@ pub fn storage_write(
         return Err(StorageError::NoDevice);
     }
     let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
-    if !s.used || s.sector_size != 512 {
+    if !s.used || s.offline || s.sector_size != 512 {
         return Err(StorageError::NoDevice);
     }
     let bytes = (count as usize)
@@ -3209,7 +3931,7 @@ pub fn storage_flush(index: usize) -> Result<(), StorageError> {
         return Err(StorageError::NoDevice);
     }
     let s = unsafe { &mut *core::ptr::addr_of_mut!(STORAGE[index]) };
-    if !s.used {
+    if !s.used || s.offline {
         return Err(StorageError::NoDevice);
     }
     let cdb = [SCSI_SYNC_CACHE10, 0, 0, 0, 0, 0, 0, 0, 0, 0];

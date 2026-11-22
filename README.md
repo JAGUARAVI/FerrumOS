@@ -153,7 +153,7 @@ sync
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, sockets 33–38 |
-| USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2); no hubs/hotplug/UAS |
+| USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
 | Native Firefox / Zen | Firefox 160.0.1 `--version` runs on BIOS+UEFI; headless rendering blocked at child IPC; Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
@@ -415,9 +415,11 @@ These are real and verified against the code; do not assume otherwise.
   TCP accepts in-order segments only and retransmits one outstanding segment.
   DNS is A-record only. Without an e1000 the boot log and shell commands say
   networking is disabled instead of failing.
-* **USB is root-port only.** xHCI HID and BOT mass storage work on root
-  ports; hubs, hotplug, UAS and multiple LUNs are not implemented. A laptop
-  whose touchpad is I²C/HID-over-I²C still has no pointing device.
+* **USB supports root ports and USB 2.0 hubs.** xHCI HID and BOT mass
+  storage work directly and behind hubs, with polled hotplug and mounted-
+  storage EBUSY/offline handling. SuperSpeed hubs, multi-TT operation, UAS
+  and multiple LUNs are not implemented. A laptop whose touchpad is I²C/HID
+  over I²C still has no pointing device.
 * **64 GiB physical ceiling.** The PMM manages usable RAM up to 64 GiB with a
   dynamically placed bitmap (12 GiB tested); the kernel identity map uses 2 MiB
   pages below 8 GiB and 1 GiB pages above. Physical 4–16 MiB stays reserved for
