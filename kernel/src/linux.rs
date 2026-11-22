@@ -1803,7 +1803,7 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                     }
                 }
             }
-            FD_TIMERFD | FD_EPOLL => EINVAL as i64,
+            FD_TIMERFD | FD_EPOLL | crate::pipe::FD_PIDFD => EINVAL as i64,
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -2192,6 +2192,7 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_EPOLL => EINVAL as i64,
+            crate::pipe::FD_PIDFD => EINVAL as i64,
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -4919,6 +4920,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             }
             FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
             crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
+            crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
             FD_EPOLL => Some((false, false, false)),
             crate::net::FD_SOCKET => crate::net::socket_poll(id),
             fdtable::FD_CONSOLE_IN => Some((false, false, false)),
@@ -9366,6 +9368,35 @@ unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
     0
 }
 
+/// `pidfd_open(pid, flags)`: stable process handle for poll/waitid/signal.
+fn sys_pidfd_open(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as u32;
+    if r.rsi != 0 { return EINVAL as i64; }
+    if pid == 0 { return EINVAL as i64; }
+    let Some(id) = crate::pidfd::create(pid) else { return ESRCH as i64; };
+    unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) }
+}
+
+/// `pidfd_send_signal(pidfd, sig, siginfo, flags)`: the siginfo form is not
+/// implemented; a NULL siginfo and flags==0 map onto `queue_signal`.
+fn sys_pidfd_send_signal(r: &LinuxRegs) -> i64 {
+    if r.rdx != 0 || r.r10 != 0 { return EINVAL as i64; }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() { return EBADF as i64; }
+    let ret = unsafe {
+        if (*open).kind != crate::pipe::FD_PIDFD {
+            EINVAL as i64
+        } else {
+            match crate::pidfd::pid((*open).pipe) {
+                Some(pid) => queue_signal(pid, r.rsi, false),
+                None => ESRCH as i64,
+            }
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
 fn sys_kill(r: &LinuxRegs) -> i64 {
     let pid = r.rdi as i32;
     let sig = r.rsi;
@@ -10147,13 +10178,27 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
     let infop = r.rdx;
     let options = r.r10 as u32;
     const P_ALL: u32 = 0; const P_PID: u32 = 1; const P_PGID: u32 = 2;
+    const P_PIDFD: u32 = 3;
     const WNOHANG: u32 = 1; const WSTOPPED: u32 = 2; const WCONTINUED: u32 = 8;
     const WNOWAIT: u32 = 0x0100_0000;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
+        let pidfd_target: u32 = if idtype == P_PIDFD {
+            let open = fd_open(id as i32);
+            if open.is_null() { return EBADF as i64; }
+            let p = if (*open).kind == crate::pipe::FD_PIDFD {
+                crate::pidfd::pid((*open).pipe)
+            } else { None };
+            fdtable::open_put(open);
+            match p { Some(p) => p, None => return EINVAL as i64 }
+        } else { 0 };
         let want_pid: i32 = match idtype {
-            P_ALL => -1, P_PID => id as i32, P_PGID => -(id as i32), _ => return EINVAL as i64,
+            P_ALL => -1,
+            P_PID => id as i32,
+            P_PGID => -(id as i32),
+            P_PIDFD => pidfd_target as i32,
+            _ => return EINVAL as i64,
         };
         let want_pgid: i32 = if idtype == P_PGID { id as i32 } else { -1 };
         let pml4 = (*me).pml4;
@@ -10773,6 +10818,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         97 => sys_getrlimit(regs),
         160 => sys_setrlimit(regs),
         436 => sys_close_range(regs),
+        424 => sys_pidfd_send_signal(regs),
+        434 => sys_pidfd_open(regs),
         292 => sys_dup3(regs),
         24 => {
             sched::yield_now();

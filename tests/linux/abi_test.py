@@ -152,6 +152,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "mm_probe.c"), "-o", mmprobe],
             check=True,
         )
+        pidfdprobe = os.path.join(work, "pidfdprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "pidfd_probe.c"), "-o", pidfdprobe],
+            check=True,
+        )
         timeprobe = os.path.join(work, "timeprobe")
         subprocess.run(
             ["gcc", "-O2", "-no-pie",
@@ -246,6 +252,7 @@ def main() -> int:
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
             (mmprobe, "/bin/mmprobe"),
+            (pidfdprobe, "/bin/pidfdprobe"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
             (statxprobe, "/bin/statxprobe"),
@@ -355,6 +362,16 @@ def main() -> int:
                 failures.append("mm probe: MM-FAIL reported")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_mm):
                 failures.append("mm probe did not exit 0")
+
+            q.send("linux /disk/bin/pidfdprobe")
+            out_pidfd = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_pidfd)
+            if b"PIDFD-OK" not in out_pidfd:
+                failures.append("pidfd probe: PIDFD-OK missing")
+            if b"PIDFD-FAIL" in out_pidfd:
+                failures.append("pidfd probe: PIDFD-FAIL reported")
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_pidfd):
+                failures.append("pidfd probe did not exit 0")
 
             q.send("linux-dyn /disk/bin/timeprobe")
             out_time = q.read_until(rb"ferrum:/# ", 90)

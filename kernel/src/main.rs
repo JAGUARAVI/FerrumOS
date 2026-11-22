@@ -53,6 +53,7 @@ mod linux;
 mod locks;
 mod memfd;
 mod pipe;
+mod pidfd;
 mod pmm;
 mod pty;
 mod random;
