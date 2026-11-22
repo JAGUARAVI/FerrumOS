@@ -290,10 +290,32 @@ Evidence (2026-11-22, TCG, no KVM):
   directory rename commits included) with clean
   host fsck, exact `ffs2-read cat`, and a further host `ffs2-write` commit
   after every scenario. A first commit logged
-  `gen=12 seq=11 slot=3 +meta=5 -freed=5 free=16108 ms=174`.
+  `gen=12 seq=11 slot=3 +meta=5 -freed=5 free=16108 ms=132` (132–174 ms
+  across TCG runs).
 * Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
   18/18 checks, including the new short-aligned partial-block regression.
   The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
+* Kernel bounds: `__kernel_start = 0x01000000`, `__kernel_end = 0x01195000`,
+  `__stack_top = 0x01215000` (2.09 MiB above the base, far below the 64 MiB
+  image+stack bound; `kernel.bin` 1,504,704 bytes).
+
+Rebase integration (onto main `3a2aa6a0`, which adds A18 SMP, A21/A30/A31,
+A38 USB storage, GPT and RTC/NTP):
+
+* FFS2 file and directory rename is wired through the merged `mount::rename`
+  / `vfs::rename_result` path; the rw test moves files within and across
+  directories and a directory across parents.
+* The A38 USB storage test now requests `ro` explicitly for its read-only
+  FFS2-over-USB check; `make test-usb-storage` passes all eight checks.
+* Gates: `make test` 12/12 BIOS + 12/12 UEFI; `make test-fs`; `make test-linux`;
+  `make test-threads`; `make test-usb-storage`; `make test-usb`;
+  `make test-browser`; `make test-nativejs`; `make test-dom`; SMP BIOS
+  `-smp 1`, `-smp 2`, `-smp 4` and UEFI `-smp 4` all pass (4/4 CPUs online,
+  4/4 timer stats, 3 APs executed stress workers in the 4-CPU runs).
+* Manual `-smp 4` smoke: rw FFS2 mount, whole-file write, mkdir and rename
+  committed generations 10-12; host `fsck.ffs2 --check` clean and the file
+  read back exactly.  The automated rw suite still runs on one CPU; FFS2
+  commits are serialized by the global mount lock.
 
 ## Honest gaps
 
@@ -314,8 +336,9 @@ Evidence (2026-11-22, TCG, no KVM):
   FFS2 itself allows 255-byte names and `u64` sizes.
 * **Writable-mount caps:** images whose metadata exceeds the caps in
   `kernel/src/ffs2_rw/mod.rs` mount read-only only.
-* **Block layer:** whole 4 KiB blocks, one BSP, polled ATA/AHCI/NVMe drivers;
-  no discard forwarding beyond the `BlockDevice` default.
+* **Block layer:** whole 4 KiB blocks; polled ATA/AHCI/NVMe/USB drivers; FFS2
+  commits are serialized by the global mount lock.  No discard forwarding
+  beyond the `BlockDevice` default.
 * FFS2 is not auto-mounted at boot.  Unmounting a non-empty mount point
   returns `EBUSY` due to the shared VFS policy.
 * FFS2 remains unjournaled; crash safety comes from COW metadata and the

@@ -5,7 +5,7 @@ describes allocation, write transactions, directory mutation, refcounts, the
 superblock commit ring and deterministic crash replay. The kernel read-write
 M1 (`kernel/src/ffs2_rw/`, `docs/FFS2_KERNEL.md`) ports the minimum correct
 subset of this policy over the A14 block layer: write/truncate/create/mkdir/
-unlink/rmdir with the same three durability epochs and free/refcount fixed
+rename/unlink/rmdir with the same three durability epochs and free/refcount fixed
 point. Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
 remain absent. Every number below is host wall-clock time for the host tools,
 not kernel or hardware performance.
@@ -320,7 +320,7 @@ packed checksum) with SHA-256
 ## 8. Honest scope and known limits
 
 * **Host tools are still the reference.** The kernel M1 write path covers
-  write/truncate/create/mkdir/unlink/rmdir; reflink, rename, link, symlink,
+  write/truncate/create/mkdir/rename/unlink/rmdir; reflink, link, symlink,
   fallocate and snapshot remain host-tool-only or format-reserved.
 * **Snapshots are not implemented.** The `snapshot` command returns
   `EOPNOTSUPP`; snapshot records, generation-pinned GC and rollback remain
