@@ -27,12 +27,13 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 - Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
   measured TCG runs; raw native `syscall` at parity.
 - VFS mount table + FAT32 (A14), dynamic fd table (A30), fork/exec/signals
-  (A21), FFS2 read-only (A32) and read-write/COW/crash (A37), USB mass storage
-  (A38) and SMP (A18) are merged.
+  (A21), FFS2 read-only (A32) and read-write/COW/crash (A37), USB storage +
+  USB 2.0 hubs/hotplug (A38) and SMP (A18) are merged.
 - Linux ABI now includes fork/exec/wait/signals, epoll/eventfd/timerfd,
-  select/pselect6, getdents64/*at/statx, wall clock/nanosleep; FFS2 RW has
-  16/16 write/crash checks. Firefox 160.0.1 `--version` runs; headless
-  rendering is still blocked.
+  select/pselect6, getdents64/*at/statx, AF_INET TCP/UDP client sockets with
+  poll/select readiness, glibc `getaddrinfo` (`/etc/hosts` + DNS), wall
+  clock/nanosleep; FFS2 RW has 16/16 write/crash checks. Firefox 160.0.1
+  `--version` runs; headless rendering is still blocked.
 
 ## P0 — stabilize and integrate (do first)
 
