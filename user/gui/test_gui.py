@@ -757,6 +757,7 @@ def run(args) -> int:
 
         d.refresh("probe")
         before = d.px
+        d.keys("touch /gui-rename\n")
         d.keys("run /bin/hello\n")
         diff = d.wait_region_change(before, (tx, ty, tx + tw, ty + th), 400, timeout=12)
         px = shot("gui-05-run-hello")

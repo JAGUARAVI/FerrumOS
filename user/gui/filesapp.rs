@@ -22,6 +22,9 @@ pub struct Files {
     preview_name_len: usize,
     preview_off: usize,
     mode_preview: bool,
+    rename_mode: bool,
+    rename_buf: [u8; 64],
+    rename_len: usize,
     pub dirty: bool,
     err: bool,
     err_msg: [u8; 80],
@@ -45,6 +48,9 @@ impl Files {
             preview_name_len: 0,
             preview_off: 0,
             mode_preview: false,
+            rename_mode: false,
+            rename_buf: [0; 64],
+            rename_len: 0,
             dirty: false,
             err: false,
             err_msg: [0; 80],
@@ -81,6 +87,8 @@ impl Files {
         self.path[..self.plen].copy_from_slice(&path[..self.plen]);
         self.err = false;
         self.mode_preview = false;
+        self.rename_mode = false;
+        self.rename_len = 0;
         self.sel = if self.n > 0 { 0 } else { -1 };
         self.top = 0;
         self.sort();
@@ -132,6 +140,30 @@ impl Files {
     }
 
     pub fn key(&mut self, code: u8) -> bool {
+        if self.rename_mode {
+            match code {
+                0x1b => {
+                    self.rename_mode = false;
+                    self.dirty = true;
+                }
+                0x0d => self.commit_rename(),
+                0x08 => {
+                    if self.rename_len > 0 {
+                        self.rename_len -= 1;
+                    }
+                    self.dirty = true;
+                }
+                0x20..=0x7e => {
+                    if self.rename_len < self.rename_buf.len() - 1 {
+                        self.rename_buf[self.rename_len] = code;
+                        self.rename_len += 1;
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
         if self.mode_preview {
             match code {
                 0x1b => {
@@ -154,6 +186,10 @@ impl Files {
             }
         }
         let cnt = self.entry_count();
+        if (code == b'r' || code == b'R') && self.sel >= 0 {
+            self.begin_rename();
+            return true;
+        }
         match code {
             0x80 => {
                 if cnt > 0 {
@@ -178,6 +214,64 @@ impl Files {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn begin_rename(&mut self) {
+        let (name, _, _) = self.name_at(self.sel as usize);
+        if name == b".." || name.is_empty() {
+            return;
+        }
+        let n = name.len().min(self.rename_buf.len() - 1);
+        let mut tmp = [0u8; 64];
+        tmp[..n].copy_from_slice(&name[..n]);
+        self.rename_buf[..n].copy_from_slice(&tmp[..n]);
+        self.rename_len = n;
+        self.rename_mode = true;
+        self.err = false;
+        self.dirty = true;
+    }
+
+    fn commit_rename(&mut self) {
+        self.rename_mode = false;
+        self.dirty = true;
+        if self.rename_len == 0
+            || self.rename_buf[..self.rename_len].contains(&b'/')
+            || &self.rename_buf[..self.rename_len] == b"."
+            || &self.rename_buf[..self.rename_len] == b".."
+        {
+            self.set_err(b"invalid name");
+            return;
+        }
+        let (name, _, _) = self.name_at(self.sel as usize);
+        if name == b".." {
+            self.set_err(b"cannot rename ..");
+            return;
+        }
+        let mut oldname = [0u8; 64];
+        let on = name.len().min(oldname.len());
+        oldname[..on].copy_from_slice(&name[..on]);
+        let mut oldp = [0u8; 128];
+        let mut newp = [0u8; 128];
+        let oldn = self.join(&oldname[..on], &mut oldp);
+        let newn = self.join(&self.rename_buf[..self.rename_len], &mut newp);
+        let mut dir = [0u8; 128];
+        let dlen = self.plen.min(dir.len());
+        dir[..dlen].copy_from_slice(&self.path[..dlen]);
+        let rc = crate::rename(&oldp[..oldn], &newp[..newn]);
+        crate::write_all(1, b"[gui] rename ");
+        crate::write_all(1, &oldp[..oldn]);
+        crate::write_all(1, b" -> ");
+        crate::write_all(1, &newp[..newn]);
+        let mut b = Buf::<24>::new();
+        b.push_str(" rc=");
+        b.i64(rc as i64);
+        b.push(b'\n');
+        crate::write_all(1, b.as_bytes());
+        if rc == 0 {
+            self.load(&dir[..dlen]);
+        } else {
+            self.set_err(b"rename failed");
         }
     }
 
@@ -373,8 +467,18 @@ impl Files {
             foot.u64(self.n as u64);
             foot.push_str(" items");
         }
-        foot.push_str("   -   click to open");
+        foot.push_str("   -   click to open   r rename");
         gfx::text(x + 12, fy + 3, foot.as_bytes(), gfx::pack(theme::INK_FAINT), 1);
+        if self.rename_mode {
+            let fy = y + h - 26;
+            gfx::fill_rect(x, fy - 1, w, 26, gfx::pack(0x171c27));
+            gfx::text(x + 12, fy + 3, b"rename:", gfx::pack(theme::ACCENT), 1);
+            let tx = x + 12 + gfx::text_len(b"rename:", 1) + 8;
+            let name = &self.rename_buf[..self.rename_len];
+            gfx::text_clip(tx, fy + 3, name, gfx::pack(theme::INK), w - (tx - x) - 16, 1);
+            let cw = gfx::text_len(name, 1);
+            gfx::fill_rect(tx + cw + 1, fy + 2, 1, 12, gfx::pack(theme::ACCENT));
+        }
         let _ = off;
         let _ = focused;
     }
