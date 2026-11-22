@@ -23,6 +23,7 @@
 #include <unistd.h>
 
 static int fails;
+static void check(int cond, const char *what);
 
 struct id_guard {
     unsigned id;
