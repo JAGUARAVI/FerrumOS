@@ -71,6 +71,14 @@ expect:(?i)(pid|init|shell|idle|task)
 run /bin/apitest
 expect:(?i)(APITEST OK|13 passed)
 
+# Base-system identity/profile files expected by shells and userland.
+cat /etc/os-release
+expect:FerrumOS
+cat /etc/shells
+expect:/bin/sh
+cat /etc/hostname
+expect:ferrum
+
 # Native userland identity tools resolve /etc/passwd and /etc/group.
 run /bin/id
 expect:uid=0\(root\)

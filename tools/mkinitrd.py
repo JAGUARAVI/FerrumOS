@@ -109,6 +109,20 @@ DEFAULT_PASSWD = (
     "ferrum:x:1000:1000:FerrumOS user:/home/ferrum:/bin/sh\n"
 )
 DEFAULT_GROUP = "root:x:0:\nferrum:x:1000:\n"
+DEFAULT_OS_RELEASE = (
+    'NAME="FerrumOS"\n'
+    'ID=ferrumos\n'
+    'VERSION_ID="0.1"\n'
+    'PRETTY_NAME="FerrumOS 0.1 (x86_64)"\n'
+)
+DEFAULT_SHELLS = "/bin/sh\n"
+DEFAULT_HOSTNAME = "ferrum\n"
+DEFAULT_PROFILE = (
+    "PATH=/bin:/disk/bin\n"
+    "export PATH\n"
+    "HOME=${HOME:-/root}\n"
+    "export HOME\n"
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -626,6 +640,12 @@ def collect_items(
     items.append(Item("/etc/nsswitch.conf", DEFAULT_NSSWITCH.encode("ascii")))
     items.append(Item("/etc/passwd", DEFAULT_PASSWD.encode("ascii")))
     items.append(Item("/etc/group", DEFAULT_GROUP.encode("ascii")))
+    items.append(Item("/etc/os-release", DEFAULT_OS_RELEASE.encode("ascii")))
+    items.append(Item("/etc/shells", DEFAULT_SHELLS.encode("ascii")))
+    items.append(Item("/etc/hostname", DEFAULT_HOSTNAME.encode("ascii")))
+    items.append(Item("/etc/profile", DEFAULT_PROFILE.encode("ascii")))
+    items.append(Item("/home", b"", MODE_DIR))
+    items.append(Item("/home/ferrum", b"", MODE_DIR))
 
     if not os.path.isdir(user_dir):
         raise SystemExit(f"error: user build dir not found: {user_dir}")
