@@ -577,3 +577,152 @@ pub fn hid_button(bit: u8) -> u16 {
         _ => BTN_MIDDLE,
     }
 }
+
+// ---------------------------------------------------------------------------
+// ioctl (`EVIOC*`)
+// ---------------------------------------------------------------------------
+
+/// Linux evdev ioctls, shared by the Linux and native ABI device paths.
+///
+/// The `_IOC` encoding is decoded instead of matching literals, so
+/// `EVIOCGBIT(ev, len)` works for every event type and requested length
+/// (bounded to 96 bytes).  Return values use Linux errno numbering; the
+/// native syscall layer translates them at its boundary.
+pub unsafe fn ioctl(dev: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
+    const EVDEV_VERSION: u32 = 0x0001_0001;
+    const EFAULT: i64 = -14;
+    const EINVAL: i64 = -22;
+    const ENODEV: i64 = -19;
+    const ENOTTY: i64 = -25;
+    let dir = (cmd >> 30) & 0x3;
+    let size = ((cmd >> 16) & 0x3fff) as usize;
+    let typ = (cmd >> 8) & 0xff;
+    let nr = (cmd & 0xff) as u8;
+    if dir != 2 || typ != 0x45 {
+        return ENOTTY;
+    }
+    if arg == 0 && size != 0 {
+        return EFAULT;
+    }
+    match nr {
+        0x01 => {
+            if size < 4 {
+                return EINVAL;
+            }
+            if crate::linux::write_user(pml4, arg, &EVDEV_VERSION.to_le_bytes()).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        0x02 => {
+            if size < 8 {
+                return EINVAL;
+            }
+            let Some((bustype, vendor, product, version)) = crate::evdev::id_info(dev) else {
+                return ENODEV;
+            };
+            let mut b = [0u8; 8];
+            b[0..2].copy_from_slice(&bustype.to_le_bytes());
+            b[2..4].copy_from_slice(&vendor.to_le_bytes());
+            b[4..6].copy_from_slice(&product.to_le_bytes());
+            b[6..8].copy_from_slice(&version.to_le_bytes());
+            if crate::linux::write_user(pml4, arg, &b).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        0x06 => {
+            let Some(name) = crate::evdev::name(dev) else {
+                return ENODEV;
+            };
+            if size == 0 {
+                return 0;
+            }
+            let nb = name.as_bytes();
+            let n = nb.len().min(size.saturating_sub(1));
+            let mut out = [0u8; 256];
+            out[..n].copy_from_slice(&nb[..n]);
+            out[n] = 0;
+            if crate::linux::write_user(pml4, arg, &out[..n + 1]).is_err() {
+                EFAULT
+            } else {
+                (n + 1) as i64
+            }
+        }
+        0x07 | 0x08 => {
+            // EVIOCGPHYS/EVIOCGUNIQ: the kernel has no bus topology strings.
+            if size == 0 {
+                return 0;
+            }
+            if crate::linux::write_user(pml4, arg, &[0u8]).is_err() {
+                EFAULT
+            } else {
+                1
+            }
+        }
+        0x09 | 0x18 => {
+            // EVIOCGPROP/EVIOCGKEY: zero bitmap of the requested size.
+            let n = size.min(96);
+            let zeros = [0u8; 96];
+            if n != 0 && crate::linux::write_user(pml4, arg, &zeros[..n]).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        0x20..=0x3f => {
+            let ev = (nr - 0x20) as u16;
+            let mut out = [0u8; 96];
+            let words = match ev {
+                crate::evdev::EV_SYN => {
+                    out[..8].copy_from_slice(&crate::evdev::event_bitmap(dev).to_le_bytes());
+                    8
+                }
+                crate::evdev::EV_KEY => {
+                    let keys = crate::evdev::key_bitmap(dev);
+                    for (i, w) in keys.iter().enumerate() {
+                        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                    }
+                    keys.len() * 8
+                }
+                crate::evdev::EV_REL => {
+                    out[..8].copy_from_slice(&crate::evdev::rel_bitmap(dev).to_le_bytes());
+                    8
+                }
+                crate::evdev::EV_ABS => {
+                    out[..8].copy_from_slice(&crate::evdev::abs_bitmap(dev).to_le_bytes());
+                    8
+                }
+                _ => 0,
+            };
+            let n = size.min(words);
+            if n != 0 && crate::linux::write_user(pml4, arg, &out[..n]).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        0x40..=0x7f => {
+            if size < 24 {
+                return EINVAL;
+            }
+            let axis = (nr - 0x40) as u16;
+            let Some((value, min, max, fuzz, flat, res)) = crate::evdev::abs_info(dev, axis)
+            else {
+                return EINVAL;
+            };
+            let mut b = [0u8; 24];
+            for (i, v) in [value, min, max, fuzz, flat, res].iter().enumerate() {
+                b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            if crate::linux::write_user(pml4, arg, &b).is_err() {
+                EFAULT
+            } else {
+                0
+            }
+        }
+        _ => ENOTTY,
+    }
+}

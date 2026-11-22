@@ -176,3 +176,205 @@ pub fn fionread(id: u8, offset: u64) -> usize {
         _ => 0,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Device read/write/ioctl, shared by the Linux and native ABI
+// ---------------------------------------------------------------------------
+//
+// These handlers used to live in `linux.rs`.  They are driver contracts, not
+// Linux-ABI policy, so the native device descriptors (`FD_DEV`) reuse them.
+// Return values use Linux errno numbering; the native syscall layer converts
+// them to its own table at the boundary.
+
+const FIONREAD: u32 = 0x541B;
+const TIOCGWINSZ: u32 = 0x5413;
+const EFAULT: i64 = -14;
+const EBADF: i64 = -9;
+const EINVAL: i64 = -22;
+const ENXIO: i64 = -6;
+const ENOSPC: i64 = -28;
+const EACCES: i64 = -13;
+const EAGAIN: i64 = -11;
+const EINTR: i64 = -4;
+
+/// `read(2)` on a character device.  `acc` is the open description's
+/// `O_ACCMODE`, `offset` is its mutable object offset (the evdev sequence
+/// cursor) and `nonblock` selects `O_NONBLOCK` behaviour.
+pub unsafe fn read(
+    id: u8,
+    acc: u32,
+    offset: &mut u64,
+    nonblock: bool,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    let Some(d) = info(id) else {
+        return EBADF;
+    };
+    if acc == 1 {
+        return EBADF; // opened O_WRONLY
+    }
+    match d.role {
+        ROLE_NULL => 0,
+        ROLE_ZERO | ROLE_FULL => {
+            // Linux zero_read/full_read produce zeros; one call is bounded so
+            // a hostile size cannot pin the CPU.
+            let want = len.min(1024 * 1024);
+            let zeros = [0u8; 256];
+            let mut done = 0usize;
+            while done < want {
+                let n = (want - done).min(zeros.len());
+                if crate::linux::write_user(pml4, ptr + done as u64, &zeros[..n]).is_err() {
+                    return EFAULT;
+                }
+                done += n;
+            }
+            done as i64
+        }
+        ROLE_RANDOM | ROLE_URANDOM => {
+            // The CSPRNG is always seeded; one read is bounded at 1 MiB.
+            let want = len.min(1024 * 1024);
+            let mut buf = [0u8; 256];
+            let mut done = 0usize;
+            while done < want {
+                let n = (want - done).min(buf.len());
+                crate::random::fill(&mut buf[..n]);
+                if crate::linux::write_user(pml4, ptr + done as u64, &buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                done += n;
+            }
+            done as i64
+        }
+        ROLE_CONSOLE => {
+            // Raw console input (no line discipline).  Blocking reads are
+            // bounded so a lost key never hangs the only CPU.
+            let deadline = crate::pit::ticks().saturating_add(60_000);
+            let mut buf = [0u8; 256];
+            loop {
+                let want = len.min(buf.len());
+                let mut got = 0usize;
+                while got < want {
+                    match crate::keyboard::try_pop() {
+                        Some(b) => {
+                            buf[got] = b;
+                            got += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if got != 0 {
+                    if crate::linux::write_user(pml4, ptr, &buf[..got]).is_err() {
+                        return EFAULT;
+                    }
+                    return got as i64;
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                if crate::linux::signal_pending() {
+                    return EINTR;
+                }
+                if crate::pit::ticks() >= deadline {
+                    return EAGAIN;
+                }
+                crate::linux::block_ticks(2);
+            }
+        }
+        ROLE_EVDEV => {
+            if len < crate::evdev::EVENT_BYTES {
+                return EINVAL;
+            }
+            let deadline = crate::pit::ticks().saturating_add(60_000);
+            let mut raw = [0u8; crate::evdev::EVENT_BYTES * 16];
+            loop {
+                let max = (len / crate::evdev::EVENT_BYTES).min(16);
+                let out = &mut raw[..max * crate::evdev::EVENT_BYTES];
+                let mut off = *offset;
+                let n = crate::evdev::read_events(d.evdev, &mut off, out);
+                *offset = off;
+                if n != 0 {
+                    if crate::linux::write_user(pml4, ptr, &out[..n]).is_err() {
+                        return EFAULT;
+                    }
+                    return n as i64;
+                }
+                if nonblock {
+                    return EAGAIN;
+                }
+                if crate::linux::signal_pending() {
+                    return EINTR;
+                }
+                if crate::pit::ticks() >= deadline {
+                    return EAGAIN;
+                }
+                crate::linux::block_ticks(2);
+            }
+        }
+        ROLE_TTY => ENXIO,
+        _ => EINVAL,
+    }
+}
+
+/// `write(2)` on a character device.
+pub unsafe fn write(id: u8, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
+    let Some(d) = info(id) else {
+        return EBADF;
+    };
+    if acc == 0 {
+        return EBADF; // opened O_RDONLY
+    }
+    match d.role {
+        ROLE_NULL => len as i64,
+        ROLE_ZERO => len as i64,
+        ROLE_FULL => ENOSPC,
+        ROLE_RANDOM | ROLE_URANDOM => EACCES,
+        ROLE_CONSOLE => crate::linux::console_write(pml4, ptr, len),
+        ROLE_EVDEV => EINVAL,
+        ROLE_TTY => ENXIO,
+        _ => EINVAL,
+    }
+}
+
+/// `ioctl(2)` on a character device.  `offset` is the open description's
+/// evdev sequence cursor.  Covers FIONREAD, evdev, DRM and the console
+/// window-size queries; everything else is `ENOTTY`.
+pub unsafe fn ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
+    let Some(d) = info(id) else {
+        return -19; // ENODEV
+    };
+    if cmd == FIONREAD {
+        let n = fionread(id, offset);
+        if arg == 0 {
+            return EFAULT;
+        }
+        let b = (n.min(i32::MAX as usize) as i32).to_le_bytes();
+        return if crate::linux::write_user(pml4, arg, &b).is_err() {
+            EFAULT
+        } else {
+            0
+        };
+    }
+    match d.role {
+        ROLE_EVDEV => crate::evdev::ioctl(d.evdev, cmd, arg, pml4),
+        ROLE_DRM => crate::drm::ioctl_dev(id, cmd, arg, pml4),
+        ROLE_CONSOLE => {
+            if cmd == TIOCGWINSZ {
+                if arg != 0 {
+                    let mut ws = [0u8; 8];
+                    ws[0..2].copy_from_slice(&80u16.to_le_bytes());
+                    ws[2..4].copy_from_slice(&25u16.to_le_bytes());
+                    if crate::linux::write_user(pml4, arg, &ws).is_err() {
+                        return EFAULT;
+                    }
+                }
+                0
+            } else {
+                -25 // ENOTTY
+            }
+        }
+        ROLE_TTY => ENXIO,
+        _ => -25, // ENOTTY
+    }
+}

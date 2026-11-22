@@ -1531,7 +1531,7 @@ unsafe fn group_task() -> *mut sched::Task {
 // System calls
 // ---------------------------------------------------------------------------
 
-unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
+pub(crate) unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
     }
@@ -1964,133 +1964,18 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
 
 unsafe fn dev_read(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     let id = (*open).pipe;
-    let Some(d) = crate::devfs::info(id) else {
-        return EBADF as i64;
-    };
-    if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY as u32 {
-        return EBADF as i64; // opened O_WRONLY
-    }
+    let acc = (*open).flags & fdtable::O_ACCMODE;
     let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
-    match d.role {
-        crate::devfs::ROLE_NULL => 0,
-        crate::devfs::ROLE_ZERO | crate::devfs::ROLE_FULL => {
-            // Linux zero_read/full_read produce zeros; one call is bounded so
-            // a hostile size cannot pin the CPU.
-            let want = len.min(1024 * 1024);
-            let zeros = [0u8; 256];
-            let mut done = 0usize;
-            while done < want {
-                let n = (want - done).min(zeros.len());
-                if write_user(pml4, ptr + done as u64, &zeros[..n]).is_err() {
-                    return EFAULT as i64;
-                }
-                done += n;
-            }
-            done as i64
-        }
-        crate::devfs::ROLE_RANDOM | crate::devfs::ROLE_URANDOM => {
-            // The K-20 CSPRNG is always seeded; one read is bounded at 1 MiB.
-            let want = len.min(1024 * 1024);
-            let mut buf = [0u8; 256];
-            let mut done = 0usize;
-            while done < want {
-                let n = (want - done).min(buf.len());
-                crate::random::fill(&mut buf[..n]);
-                if write_user(pml4, ptr + done as u64, &buf[..n]).is_err() {
-                    return EFAULT as i64;
-                }
-                done += n;
-            }
-            done as i64
-        }
-        crate::devfs::ROLE_CONSOLE => {
-            // Raw console input (no line discipline).  Blocking reads are
-            // bounded like the pipe path so a lost key never hangs the BSP.
-            let deadline = crate::pit::ticks().saturating_add(60_000);
-            let mut buf = [0u8; 256];
-            loop {
-                let want = len.min(buf.len());
-                let mut got = 0usize;
-                while got < want {
-                    match crate::keyboard::try_pop() {
-                        Some(b) => {
-                            buf[got] = b;
-                            got += 1;
-                        }
-                        None => break,
-                    }
-                }
-                if got != 0 {
-                    if write_user(pml4, ptr, &buf[..got]).is_err() {
-                        return EFAULT as i64;
-                    }
-                    return got as i64;
-                }
-                if nonblock {
-                    return EAGAIN as i64;
-                }
-                if signal_pending() {
-                    return EINTR as i64;
-                }
-                if crate::pit::ticks() >= deadline {
-                    return EAGAIN as i64;
-                }
-                block_ticks(2);
-            }
-        }
-        crate::devfs::ROLE_EVDEV => {
-            if len < crate::evdev::EVENT_BYTES {
-                return EINVAL as i64;
-            }
-            let deadline = crate::pit::ticks().saturating_add(60_000);
-            let mut raw = [0u8; crate::evdev::EVENT_BYTES * 16];
-            loop {
-                let max = (len / crate::evdev::EVENT_BYTES).min(16);
-                let out = &mut raw[..max * crate::evdev::EVENT_BYTES];
-                let mut off = (*open).offset;
-                let n = crate::evdev::read_events(d.evdev, &mut off, out);
-                (*open).offset = off;
-                if n != 0 {
-                    if write_user(pml4, ptr, &out[..n]).is_err() {
-                        return EFAULT as i64;
-                    }
-                    return n as i64;
-                }
-                if nonblock {
-                    return EAGAIN as i64;
-                }
-                if signal_pending() {
-                    return EINTR as i64;
-                }
-                if crate::pit::ticks() >= deadline {
-                    return EAGAIN as i64;
-                }
-                block_ticks(2);
-            }
-        }
-        crate::devfs::ROLE_TTY => ENXIO as i64,
-        _ => EINVAL as i64,
-    }
+    let mut offset = (*open).offset;
+    let ret = crate::devfs::read(id, acc, &mut offset, nonblock, pml4, ptr, len);
+    (*open).offset = offset;
+    ret
 }
 
 unsafe fn dev_write(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     let id = (*open).pipe;
-    let Some(d) = crate::devfs::info(id) else {
-        return EBADF as i64;
-    };
-    if (*open).flags & fdtable::O_ACCMODE == 0 {
-        return EBADF as i64; // opened O_RDONLY
-    }
-    match d.role {
-        crate::devfs::ROLE_NULL => len as i64,
-        crate::devfs::ROLE_ZERO => len as i64,
-        crate::devfs::ROLE_FULL => ENOSPC as i64,
-        crate::devfs::ROLE_RANDOM | crate::devfs::ROLE_URANDOM => EACCES as i64,
-        crate::devfs::ROLE_CONSOLE => console_write(pml4, ptr, len),
-        crate::devfs::ROLE_EVDEV => EINVAL as i64,
-        crate::devfs::ROLE_TTY => ENXIO as i64,
-        _ => EINVAL as i64,
-    }
+    let acc = (*open).flags & fdtable::O_ACCMODE;
+    crate::devfs::write(id, acc, pml4, ptr, len)
 }
 
 unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
@@ -5027,26 +4912,8 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
         return None;
     }
     let r = unsafe {
-        let kind = (*open).kind;
         let id = (*open).pipe;
-        match kind {
-            crate::pipe::FD_FILE | crate::pipe::FD_MEMFD => Some((true, true, false)),
-            crate::pipe::FD_DEV => crate::devfs::readiness(id, (*open).offset),
-            crate::pipe::FD_PIPE_READ => Some((
-                crate::pipe::readable(id),
-                false,
-                crate::pipe::is_eof(id),
-            )),
-            crate::pipe::FD_PIPE_WRITE => {
-                let w = crate::pipe::writable(id);
-                Some((false, w, !crate::pipe::has_writers(id) && !w))
-            }
-            crate::pipe::FD_UNIX => crate::unix_socket::readiness(id)
-                .map(|x| (x.readable, x.writable, x.hup)),
-            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
-                let master = kind == crate::pipe::FD_PTY_MASTER;
-                crate::pty::readiness(id, master).map(|x| (x.readable, x.writable, x.hup))
-            }
+        match (*open).kind {
             FD_EVENTFD => {
                 let e = (id as usize) < EVENTFD_MAX && EVENTFDS[id as usize].used;
                 Some((e && EVENTFDS[id as usize].count > 0,
@@ -5057,10 +4924,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
             crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
             FD_EPOLL => Some((false, false, false)),
-            crate::net::FD_SOCKET => crate::net::socket_poll(id),
-            fdtable::FD_CONSOLE_IN => Some((false, false, false)),
-            fdtable::FD_CONSOLE_OUT => Some((false, true, false)),
-            _ => Some((false, false, false)),
+            _ => fdtable::open_readiness(open),
         }
     };
     unsafe { fdtable::open_put(open) };
@@ -8380,189 +8244,8 @@ fn sys_clock_getres(r: &LinuxRegs) -> i64 {
     0
 }
 
-/// Linux evdev ioctls (`EVIOC*`).  The `_IOC` encoding is decoded instead of
-/// matching a handful of literals, so `EVIOCGBIT(ev, len)` works for every
-/// event type and length the caller asks for (bounded to 96 bytes).
-fn evdev_ioctl(dev: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
-    const EVDEV_VERSION: u32 = 0x0001_0001;
-    let dir = (cmd >> 30) & 0x3;
-    let size = ((cmd >> 16) & 0x3fff) as usize;
-    let typ = (cmd >> 8) & 0xff;
-    let nr = (cmd & 0xff) as u8;
-    if dir != 2 || typ != 0x45 {
-        return ENOTTY as i64;
-    }
-    if arg == 0 && size != 0 {
-        return EFAULT as i64;
-    }
-    match nr {
-        0x01 => {
-            if size < 4 {
-                return EINVAL as i64;
-            }
-            if unsafe { write_user(pml4, arg, &EVDEV_VERSION.to_le_bytes()) }.is_err() {
-                EFAULT as i64
-            } else {
-                0
-            }
-        }
-        0x02 => {
-            if size < 8 {
-                return EINVAL as i64;
-            }
-            let Some((bustype, vendor, product, version)) = crate::evdev::id_info(dev) else {
-                return ENODEV as i64;
-            };
-            let mut b = [0u8; 8];
-            b[0..2].copy_from_slice(&bustype.to_le_bytes());
-            b[2..4].copy_from_slice(&vendor.to_le_bytes());
-            b[4..6].copy_from_slice(&product.to_le_bytes());
-            b[6..8].copy_from_slice(&version.to_le_bytes());
-            if unsafe { write_user(pml4, arg, &b) }.is_err() {
-                EFAULT as i64
-            } else {
-                0
-            }
-        }
-        0x06 => {
-            let Some(name) = crate::evdev::name(dev) else {
-                return ENODEV as i64;
-            };
-            if size == 0 {
-                return 0;
-            }
-            let nb = name.as_bytes();
-            let n = nb.len().min(size.saturating_sub(1));
-            let mut out = [0u8; 256];
-            out[..n].copy_from_slice(&nb[..n]);
-            out[n] = 0;
-            if unsafe { write_user(pml4, arg, &out[..n + 1]) }.is_err() {
-                EFAULT as i64
-            } else {
-                (n + 1) as i64
-            }
-        }
-        0x07 | 0x08 => {
-            // EVIOCGPHYS/EVIOCGUNIQ: the kernel has no bus topology strings.
-            if size == 0 {
-                return 0;
-            }
-            if unsafe { write_user(pml4, arg, &[0u8]) }.is_err() {
-                EFAULT as i64
-            } else {
-                1
-            }
-        }
-        0x09 | 0x18 => {
-            // EVIOCGPROP/EVIOCGKEY: report a zero bitmap of the requested
-            // size (no sticky key state is tracked by this bounded layer).
-            let n = size.min(96);
-            let zeros = [0u8; 96];
-            if n != 0 && unsafe { write_user(pml4, arg, &zeros[..n]) }.is_err() {
-                EFAULT as i64
-            } else {
-                0
-            }
-        }
-        0x20..=0x3f => {
-            let ev = (nr - 0x20) as u16;
-            let mut out = [0u8; 96];
-            let words = match ev {
-                crate::evdev::EV_SYN => {
-                    // EVIOCGBIT(0) is special: it reports the supported event
-                    // types, not the SYN_* codes.
-                    out[..8].copy_from_slice(
-                        &crate::evdev::event_bitmap(dev).to_le_bytes(),
-                    );
-                    8
-                }
-                crate::evdev::EV_KEY => {
-                    let keys = crate::evdev::key_bitmap(dev);
-                    for (i, w) in keys.iter().enumerate() {
-                        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
-                    }
-                    keys.len() * 8
-                }
-                crate::evdev::EV_REL => {
-                    out[..8].copy_from_slice(&crate::evdev::rel_bitmap(dev).to_le_bytes());
-                    8
-                }
-                crate::evdev::EV_ABS => {
-                    out[..8].copy_from_slice(&crate::evdev::abs_bitmap(dev).to_le_bytes());
-                    8
-                }
-                _ => 0,
-            };
-            let n = size.min(words);
-            if n != 0 && unsafe { write_user(pml4, arg, &out[..n]) }.is_err() {
-                EFAULT as i64
-            } else {
-                0
-            }
-        }
-        0x40..=0x7f => {
-            if size < 24 {
-                return EINVAL as i64;
-            }
-            let axis = (nr - 0x40) as u16;
-            let Some((value, min, max, fuzz, flat, res)) = crate::evdev::abs_info(dev, axis)
-            else {
-                return EINVAL as i64;
-            };
-            let mut b = [0u8; 24];
-            for (i, v) in [value, min, max, fuzz, flat, res].iter().enumerate() {
-                b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            if unsafe { write_user(pml4, arg, &b) }.is_err() {
-                EFAULT as i64
-            } else {
-                0
-            }
-        }
-        _ => ENOTTY as i64,
-    }
-}
-
 fn dev_ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
-    const FIONREAD: u32 = 0x541B;
-    let Some(d) = crate::devfs::info(id) else {
-        return ENODEV as i64;
-    };
-    if cmd == FIONREAD {
-        let n = crate::devfs::fionread(id, offset);
-        if arg == 0 {
-            return EFAULT as i64;
-        }
-        let b = (n.min(i32::MAX as usize) as i32).to_le_bytes();
-        return if unsafe { write_user(pml4, arg, &b) }.is_err() {
-            EFAULT as i64
-        } else {
-            0
-        };
-    }
-    match d.role {
-        crate::devfs::ROLE_EVDEV => evdev_ioctl(d.evdev, cmd, arg, pml4),
-        crate::devfs::ROLE_DRM => crate::drm::ioctl_dev(id, cmd, arg, pml4),
-        crate::devfs::ROLE_CONSOLE => {
-            const TIOCGWINSZ: u32 = 0x5413;
-            if cmd == TIOCGWINSZ {
-                if arg != 0 {
-                    let mut ws = [0u8; 8];
-                    ws[0..2].copy_from_slice(&80u16.to_le_bytes());
-                    ws[2..4].copy_from_slice(&25u16.to_le_bytes());
-                    if unsafe { write_user(pml4, arg, &ws) }.is_err() {
-                        return EFAULT as i64;
-                    }
-                }
-                0
-            } else {
-                let _ = offset;
-                ENOTTY as i64
-            }
-        }
-        crate::devfs::ROLE_TTY => ENXIO as i64,
-        _ => ENOTTY as i64,
-    }
+    unsafe { crate::devfs::ioctl(id, offset, cmd, arg, pml4) }
 }
 
 /// ioctl(2) for stdio fds: no termios state, so TCGETS/TCSETS answer ENOTTY

@@ -229,7 +229,10 @@ unsafe fn free_user_tree(pml4: u64, idx: usize, free_leaves: bool) {
             for k in 0..512 {
                 let pte = (*pt).entries[k];
                 if pte & vmm::PRESENT != 0 {
-                    if free_leaves {
+                    // `SHARED` leaves belong to a memfd, the file page cache
+                    // or a DRM dumb buffer.  Their object owns the page; the
+                    // address space only owns the PTE.
+                    if free_leaves && pte & vmm::SHARED == 0 {
                         pmm::free_page(pte & mask);
                     }
                     (*pt).entries[k] = 0;
@@ -249,6 +252,11 @@ pub unsafe fn destroy_address_space(pml4: u64) {
     free_user_tree(pml4, base_idx, true);
     // Framebuffer mappings are device memory and must not return to the PMM.
     free_user_tree(pml4, fb_idx, false);
+    // Drop object-level references for mappings whose pages the tree walker
+    // deliberately kept: a memfd keeps its pages while mappings exist, and a
+    // DRM dumb buffer owns its pages until DESTROY_DUMB.
+    crate::drm::release_pml4(pml4);
+    crate::memfd::unmap_space(pml4);
     pmm::free_page(pml4);
 }
 

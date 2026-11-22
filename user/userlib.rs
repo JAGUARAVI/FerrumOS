@@ -1927,3 +1927,227 @@ pub fn wstopsig(status: u32) -> u32 {
 pub fn wifcontinued(status: u32) -> bool {
     status == 0xffff
 }
+
+// ---------------------------------------------------------------------------
+// Native IPC and device syscalls (68..76; ioctl is 58, docs/NATIVE_IPC.md)
+// ---------------------------------------------------------------------------
+
+pub const SYS_SOCKETPAIR: usize = 68;
+pub const SYS_BIND: usize = 69;
+pub const SYS_LISTEN: usize = 70;
+pub const SYS_ACCEPT: usize = 71;
+pub const SYS_SENDMSG: usize = 72;
+pub const SYS_RECVMSG: usize = 73;
+pub const SYS_MEMFD_CREATE: usize = 74;
+pub const SYS_MMAP_FD: usize = 75;
+pub const SYS_POLL: usize = 76;
+
+pub const AF_UNIX: u16 = 1;
+pub const SOCK_SEQPACKET: usize = 5;
+pub const SOCK_NONBLOCK: usize = 0o4000;
+pub const SOCK_CLOEXEC: usize = 0o2000000;
+
+pub const MSG_DONTWAIT: usize = 0x40;
+pub const MSG_CTRUNC: u32 = 0x8;
+pub const MSG_TRUNC: u32 = 0x20;
+pub const MSG_CMSG_CLOEXEC: usize = 0x4000_0000;
+pub const SCM_RIGHTS: i32 = 1;
+pub const SOL_SOCKET: i32 = 1;
+
+pub const MFD_CLOEXEC: u32 = 0x0001;
+pub const MFD_ALLOW_SEALING: u32 = 0x0002;
+
+pub const PROT_READ: u32 = 0x1;
+pub const PROT_WRITE: u32 = 0x2;
+pub const PROT_EXEC: u32 = 0x4;
+pub const MAP_SHARED: u32 = 0x01;
+pub const MAP_PRIVATE: u32 = 0x02;
+
+pub const POLLIN: i16 = 0x001;
+pub const POLLOUT: i16 = 0x004;
+pub const POLLERR: i16 = 0x008;
+pub const POLLHUP: i16 = 0x010;
+pub const POLLNVAL: i16 = 0x020;
+
+/// `poll(2)` descriptor entry, 8 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+impl PollFd {
+    pub const fn new(fd: i32, events: i16) -> Self {
+        PollFd {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<PollFd>() == 8);
+
+/// Linux x86_64 `struct iovec`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IoVec {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// `struct msghdr` (56 bytes on x86_64), shared by the native `sendmsg` /
+/// `recvmsg` ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MsgHdr {
+    pub name: usize,
+    pub namelen: u32,
+    pub _pad: u32,
+    pub iov: usize,
+    pub iovlen: usize,
+    pub control: usize,
+    pub controllen: usize,
+    pub flags: u32,
+    pub _pad2: u32,
+}
+
+impl MsgHdr {
+    pub const fn zeroed() -> Self {
+        MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad: 0,
+            iov: 0,
+            iovlen: 0,
+            control: 0,
+            controllen: 0,
+            flags: 0,
+            _pad2: 0,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<MsgHdr>() == 56);
+
+/// `sockaddr_un` (110 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SockAddrUn {
+    pub sun_family: u16,
+    pub sun_path: [u8; 108],
+}
+
+impl SockAddrUn {
+    pub const fn zeroed() -> Self {
+        SockAddrUn {
+            sun_family: AF_UNIX,
+            sun_path: [0; 108],
+        }
+    }
+
+    /// Abstract name: the first path byte stays NUL and `name` follows it.
+    pub fn abstract_name(name: &[u8]) -> Self {
+        let mut a = SockAddrUn::zeroed();
+        let n = name.len().min(107);
+        a.sun_path[1..1 + n].copy_from_slice(&name[..n]);
+        a
+    }
+
+    /// Filesystem name (NUL-terminated inside `sun_path`).
+    pub fn path_name(name: &[u8]) -> Self {
+        let mut a = SockAddrUn::zeroed();
+        let n = name.len().min(107);
+        a.sun_path[..n].copy_from_slice(&name[..n]);
+        a
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe {
+            core::slice::from_raw_parts(
+                self as *const SockAddrUn as *const u8,
+                core::mem::size_of::<SockAddrUn>(),
+            )
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SockAddrUn>() == 110);
+
+pub fn socketpair(domain: u16, ty: usize, proto: usize, fds: &mut [i32; 2]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_SOCKETPAIR,
+            domain as usize,
+            ty,
+            proto,
+            fds.as_mut_ptr() as usize,
+        )
+    }
+}
+
+pub fn bind(fd: usize, addr: &[u8]) -> isize {
+    unsafe { syscall3(SYS_BIND, fd, addr.as_ptr() as usize, addr.len()) }
+}
+
+pub fn listen(fd: usize, backlog: u32) -> isize {
+    unsafe { syscall2(SYS_LISTEN, fd, backlog as usize) }
+}
+
+/// `accept(fd, addr, addrlen)`: pass `0, 0` to ignore the peer address.
+pub fn accept(fd: usize, addr: usize, addrlen: usize) -> isize {
+    unsafe { syscall3(SYS_ACCEPT, fd, addr, addrlen) }
+}
+
+/// AF_UNIX `connect(2)` with a caller-built `sockaddr_un`.
+pub fn connect_unix(fd: usize, addr: &[u8]) -> isize {
+    unsafe { syscall3(SYS_CONNECT, fd, addr.as_ptr() as usize, addr.len()) }
+}
+
+pub fn sendmsg(fd: usize, hdr: &mut MsgHdr, flags: usize) -> isize {
+    unsafe { syscall3(SYS_SENDMSG, fd, hdr as *mut MsgHdr as usize, flags) }
+}
+
+pub fn recvmsg(fd: usize, hdr: &mut MsgHdr, flags: usize) -> isize {
+    unsafe { syscall3(SYS_RECVMSG, fd, hdr as *mut MsgHdr as usize, flags) }
+}
+
+pub fn memfd_create(name: &[u8], flags: u32) -> isize {
+    unsafe {
+        syscall3(
+            SYS_MEMFD_CREATE,
+            name.as_ptr() as usize,
+            name.len(),
+            flags as usize,
+        )
+    }
+}
+
+/// `mmap_fd(fd, len, prot, flags, offset)`; native mappings start at the
+/// anonymous mmap arena and grow upward.
+pub fn mmap_fd(fd: usize, len: usize, prot: u32, flags: u32, offset: u64) -> isize {
+    unsafe {
+        syscall5(
+            SYS_MMAP_FD,
+            fd,
+            len,
+            prot as usize,
+            flags as usize,
+            offset as usize,
+        )
+    }
+}
+
+/// `poll(fds, nfds, timeout_ms)`; a negative timeout is capped at 60 s.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> isize {
+    unsafe {
+        syscall3(
+            SYS_POLL,
+            fds.as_mut_ptr() as usize,
+            fds.len(),
+            timeout_ms as usize,
+        )
+    }
+}

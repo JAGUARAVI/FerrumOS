@@ -985,3 +985,42 @@ pub unsafe fn high_water(t: *mut FdTable) -> u32 {
         (*t).high_water
     }
 }
+
+// ---------------------------------------------------------------------------
+// Poll readiness
+// ---------------------------------------------------------------------------
+
+/// Readiness `(readable, writable, hup)` for one open file description.
+///
+/// Shared by the Linux `poll`/`select` path and the native `SYS_POLL` path.
+/// Returns `None` for kinds owned by an ABI layer (eventfd/timerfd/epoll live
+/// in `linux.rs`), so the caller can apply its own rules.  A live description
+/// with no readiness contract reports `Some((false, false, false))`.
+pub unsafe fn open_readiness(open: *mut OpenFile) -> Option<(bool, bool, bool)> {
+    if open.is_null() {
+        return None;
+    }
+    let kind = (*open).kind;
+    let id = (*open).pipe;
+    match kind {
+        pipe::FD_FILE | pipe::FD_MEMFD => Some((true, true, false)),
+        pipe::FD_DEV => crate::devfs::readiness(id, (*open).offset),
+        pipe::FD_PIPE_READ => Some((pipe::readable(id), false, pipe::is_eof(id))),
+        pipe::FD_PIPE_WRITE => {
+            let w = pipe::writable(id);
+            Some((false, w, !pipe::has_writers(id) && !w))
+        }
+        pipe::FD_UNIX => {
+            crate::unix_socket::readiness(id).map(|x| (x.readable, x.writable, x.hup))
+        }
+        pipe::FD_PTY_MASTER | pipe::FD_PTY_SLAVE => {
+            let master = kind == pipe::FD_PTY_MASTER;
+            crate::pty::readiness(id, master).map(|x| (x.readable, x.writable, x.hup))
+        }
+        pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
+        net::FD_SOCKET => net::socket_poll(id),
+        FD_CONSOLE_IN => Some((false, false, false)),
+        FD_CONSOLE_OUT => Some((false, true, false)),
+        _ => None,
+    }
+}

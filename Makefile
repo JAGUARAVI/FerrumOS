@@ -76,7 +76,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
+        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland
 
 # ---- primary targets -----------------------------------------------------
 
@@ -348,6 +348,12 @@ test-evdev: $(BIOS_IMG) hostfs
 test-nativeapi: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native file API (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeapi/native_file_test.py
+
+# Native IPC/device ABI: AF_UNIX + SCM_RIGHTS, memfd MAP_SHARED, evdev/DRM/PTY
+# open+ioctl+poll, all through int 0x80 / native syscall (abi=0).
+test-nativeabi: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native IPC/device ABI (BIOS + UEFI)"
+	@set -eu; python3 tests/nativeabi/nativeabi_test.py
 
 # Native in-place SYS_EXEC: failure atomicity, argv/envp, fd CLOEXEC handling.
 test-exec: $(BIOS_IMG) $(UEFI_IMG)
@@ -643,6 +649,7 @@ help:
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
+	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
 	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"

@@ -64,8 +64,10 @@ returns `0` (EOF).  Locks are never held across a sleep.
 
 ## ioctl requests
 
-All PTY requests come from the shared `pty::ioctl` implementation; a
-descriptor that is not a PTY returns `ENOTTY` (-25).
+All PTY requests come from the shared `pty::ioctl` implementation.  Syscall
+58 is the only native `ioctl`: for non-PTY descriptors it dispatches evdev
+`EVIOC*`, the bounded DRM set, console `TIOCGWINSZ` and `FIONREAD`
+(`docs/NATIVE_IPC.md`); an unsupported request returns `ENOTTY` (-25).
 
 | request | value | argument | notes |
 |---------|-------|----------|-------|

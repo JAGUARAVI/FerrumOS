@@ -152,7 +152,7 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 55 | spawn_ex | `SpawnReq*` | pid / negative errno |
 | 56 | exec | `ExecReq*` | does not return on success / negative errno |
 | 57 | spawn_linux | `SpawnLinuxReq*` | Linux-ABI child pid / negative errno |
-| 58 | ioctl | fd, request, arg | 0 / negative errno (`ENOTTY` for non-tty) |
+| 58 | ioctl | fd, request, arg | driver result / negative errno |
 | 59 | setsid | — | new session id / negative errno |
 | 60 | getpgrp | — | process group id |
 | 61 | getsid | pid (0=caller) | session id / negative errno |
@@ -162,6 +162,24 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 65 | wait_status | pid (>0 or -1), flags (WNOHANG/WUNTRACED/WCONTINUED), `u32*` | child pid / 0 / negative errno |
 | 66 | *(retired)* | — | was the duplicate native `dup2`; use 54 |
 | 67 | setpgid | pid (0=caller), pgid (0=pid) | 0 / negative errno |
+| 68 | socketpair | domain (1=AF_UNIX), type, proto (0), `[i32;2]*` | 0 / negative errno |
+| 69 | bind | fd, `sockaddr_un*`, len | 0 / negative errno |
+| 70 | listen | fd, backlog | 0 / negative errno |
+| 71 | accept | fd, addr (0=ignore), lenptr (0=ignore) | fd >= 3 / negative errno |
+| 72 | sendmsg | fd, `msghdr*`, flags | bytes / negative errno |
+| 73 | recvmsg | fd, `msghdr*`, flags | bytes / negative errno |
+| 74 | memfd_create | name, name_len, flags | fd >= 3 / negative errno |
+| 75 | mmap_fd | fd, len, prot, flags, offset | user VA / negative errno |
+| 76 | poll | `pollfd*`, nfds, timeout_ms | ready count / negative errno |
+
+`ioctl` is one syscall (58).  It dispatches on the descriptor kind: PTY
+termios/job-control commands, `EVIOC*` for `/dev/input/event*`, the bounded
+DRM command set for `/dev/dri/card0`, console `TIOCGWINSZ`, and `FIONREAD`
+for sockets/pipes/memfds.  There is no separate device ioctl number.
+`SYS_SOCKET` (33) also accepts `domain=1` for AF_UNIX; `SYS_CONNECT` (34)
+dispatches on fd kind.  Wire layouts, common structs, the capability matrix
+and non-claims are in `docs/NATIVE_IPC.md`; terminal structs and job control
+are in `docs/NATIVE_TERMINAL.md`.
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_NOCTTY=0x100`, `O_TRUNC=0x200`,
@@ -320,9 +338,14 @@ accepts a signal number in `0..=64`; larger values retain the historical
   `docs/NATIVE_EXEC.md`.  `brk`/`mmap` are the memory primitives.
   IPv4/TCP/UDP are available through syscalls 33-38; mount management is
   39-41 and rename is 42.
-* Native `write` (nr 1) serves fds 0/1/2, pipes and sockets; regular files use
-  path-based `write_file` (nr 31) or Linux-style fd writes under the Linux
-  ABI.
+* Native `read`/`write` (nrs 1/2) serve stdio, pipes, AF_INET/AF_UNIX
+  sockets, regular files, memfds, devfs descriptors (evdev, DRM, console) and
+  PTYs.  `write_file` (nr 31) remains the bounded whole-file helper.  Device
+  readiness is available through `poll` (nr 76); orphaned file-description
+  writes under the Linux ABI are unchanged.
+* Native `mmap` (23) remains anonymous (`len, prot`).  Shared memfd/file and
+  DRM dumb-buffer mappings use `mmap_fd` (nr 75); `munmap` (24) never frees
+  pages owned by a shared object.
 * `mount` source syntax is `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahciN` or
   `nvme0`, optionally with `:N` for MBR or GPT partition N (`:0` = whole disk).
   `flags & 1` selects read-only; other bits are rejected with `EINVAL`.  The
