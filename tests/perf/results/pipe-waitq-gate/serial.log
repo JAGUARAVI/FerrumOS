@@ -16,7 +16,7 @@ handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
   physical memory: 1023 MiB usable in 7 entries
   cpu: AuthenticAMD QEMU TCG CPU version 2.5+
   features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
-  paging: low identity map 0..8 GiB, pml4=0x11aa000
+  paging: low identity map 0..8 GiB, pml4=0x11bc000
   paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
   pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
 FerrumOS 0.1  monolithic x86_64 Rust kernel
@@ -24,7 +24,7 @@ FerrumOS 0.1  monolithic x86_64 Rust kernel
   memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
   paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
   heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
-  timer: 1000 Hz PIT, TSC 2.514 GHz
+  timer: 1000 Hz PIT, TSC 2.701 GHz
   usb: no xHCI controller
   vfs: initrd mounted, 24 nodes, /tmp writable
   initrd: 1364784 bytes from 262235 embedded (LZ4, crc32c 0x5c40621d)
@@ -39,7 +39,7 @@ smp:   1 IOAPIC entry (not routed; PIC/PIT retained on the BSP)
   esp: type 0xEF partition is not a valid FAT32 volume; skipped
   vfs: persistent FerrumFS attached at /disk
   scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
-boot complete in 52 ms
+boot complete in 51 ms
 
 
 Welcome to the FerrumOS shell.
@@ -77,7 +77,7 @@ ferrum:/#
 --- step ---
 linux /disk/bin/pipebench lat 100
 linux: pid 2 started (/disk/bin/pipebench)
-PIPEBENCH lat n=100 median_us=192 min_us=167 max_us=364 p90_us=272 median_cyc=465388 tsc_per_us=2425.979
+PIPEBENCH lat n=100 median_us=166 min_us=119 max_us=364 p90_us=228 median_cyc=397800 tsc_per_us=2397.566
 linux: pid 2 exited (0)
 ferrum:/# 
 --- step ---
@@ -87,7 +87,7 @@ ferrum:/#
 --- step ---
 linux /disk/bin/pipebench thr 524288
 linux: pid 2 started (/disk/bin/pipebench)
-PIPEBENCH thr bytes=524288 us=55000 mb_s=9.091
+PIPEBENCH thr bytes=524288 us=62000 mb_s=8.065
 linux: pid 2 exited (0)
 ferrum:/# 
 --- step ---
@@ -97,7 +97,7 @@ ferrum:/#
 --- step ---
 linux /disk/bin/pipebench lat 100
 linux: pid 2 started (/disk/bin/pipebench)
-PIPEBENCH lat n=100 median_us=1979 min_us=1192 max_us=6073 p90_us=2202 median_cyc=5003770 tsc_per_us=2528.631
+PIPEBENCH lat n=100 median_us=2011 min_us=211 max_us=4097 p90_us=2071 median_cyc=4989852 tsc_per_us=2480.740
 linux: pid 2 exited (0)
 ferrum:/# 
 --- step ---
@@ -107,6 +107,6 @@ ferrum:/#
 --- step ---
 linux /disk/bin/pipebench thr 524288
 linux: pid 2 started (/disk/bin/pipebench)
-PIPEBENCH thr bytes=524288 us=259000 mb_s=1.931
+PIPEBENCH thr bytes=524288 us=260000 mb_s=1.923
 linux: pid 2 exited (0)
 ferrum:/# 

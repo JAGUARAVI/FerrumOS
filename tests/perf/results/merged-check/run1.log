@@ -1,0 +1,131 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x11bc000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.514 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 24 nodes, /tmp writable
+  initrd: 1364784 bytes from 262586 embedded (LZ4, crc32c 0xa9e84648)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   1 IOAPIC entry (not routed; PIC/PIT retained on the BSP)
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 96935 blocks free, 4090 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 52 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /bin/abibench all
+run: pid 2 started
+NATIVE-BENCH start mode=all
+NATIVE getpid n=100000 total=3115526 cpo100=3115
+NATIVE getppid n=100000 total=3255544 cpo100=3255
+NATIVE open_close_tmp n=2000 total=81283322 cpo100=4064166
+NATIVE open_close_disk n=2000 total=48669184906 cpo100=2433459245
+NATIVE write1_tmp n=10000 total=250600286 cpo100=2506002
+NATIVE write64_tmp n=10000 total=283938304 cpo100=2839383
+NATIVE write1_disk n=100 total=12991122398 cpo100=12991122398
+NATIVE write64_disk n=100 total=21643681690 cpo100=21643681690
+NATIVE read64_disk n=1000 total=23413695478 cpo100=2341369547
+NATIVE read1_tmp n=4000 total=24206198 cpo100=605154
+NATIVE mmap4k n=2000 total=134698802 cpo100=6734940
+NATIVE yield n=10000 total=1901931584 cpo100=19019315
+NATIVE-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux all
+linux: pid 2 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=all
+LINUX getpid n=100000 total=177266342 cpo100=177266
+LINUX getppid n=100000 total=173271562 cpo100=173271
+LINUX open_close_tmp n=2000 total=59513260 cpo100=2975663
+LINUX open_close_disk n=2000 total=58468773850 cpo100=2923438692
+LINUX write1_tmp n=10000 total=2731378908 cpo100=27313789
+LINUX write64_tmp n=10000 total=154974861236 cpo100=1549748612
+LINUX write1_disk n=100 total=13808269370 cpo100=13808269370
+LINUX write64_disk n=100 total=18038490422 cpo100=18038490422
+LINUX read64_disk n=1000 total=8505180496 cpo100=850518049
+LINUX read1_tmp n=4000 total=42230078 cpo100=1055751
+LINUX mmap4k n=2000 total=155565288 cpo100=7778264
+LINUX yield n=10000 total=1972571412 cpo100=19725714
+LINUX futex_wake_linuxonly n=10000 total=54899196 cpo100=548991
+LINUX futex_eagain_linuxonly n=10000 total=58007726 cpo100=580077
+LINUX clock_gettime_linuxonly n=10000 total=62516328 cpo100=625163
+LINUX-BENCH done
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /bin/abibench mmap32
+run: pid 2 started
+NATIVE-BENCH start mode=mmap32
+NATIVE mmap32 n=1 total=586355966 cpo100=58635596600
+NATIVE touch32 n=8192 total=12912382 cpo100=157621
+NATIVE-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux mmap32
+linux: pid 2 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=mmap32
+LINUX mmap32 n=1 total=361730468 cpo100=36173046800
+LINUX touch32 n=8192 total=8570820 cpo100=104624
+LINUX-BENCH done
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+spawn /bin/abibench spin
+spawn: pid 2
+ferrum:/# 
+--- step ---
+run /bin/abibench yield
+run: pid 3 started
+NATIVE-BENCH start mode=yield
+NATIVE yield2 n=100 total=2500617048 cpo100=2500617048
+NATIVE-BENCH done
+run: pid 3 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/abi-bench-linux yield
+linux: pid 3 started (/disk/bin/abi-bench-linux)
+LINUX-BENCH start mode=yield
+LINUX yield2 n=100 total=2503402796 cpo100=2503402796
+LINUX-BENCH done
+linux: pid 3 exited (0)
+ferrum:/# 
+--- step ---
+kill 2
+kill: signaled 2
+ferrum:/# 

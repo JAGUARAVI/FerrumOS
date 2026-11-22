@@ -197,6 +197,11 @@ def run_once(hostfs: str, work: str, mode: str, timeout: float, kernel: str):
         command(f"linux /disk/bin/abi-bench-linux {mode}")
 
         if mode != "quick":
+            # A fresh address space is required for the 32 MiB mapping; the
+            # 4 KiB loop above deliberately leaves the bump cursor advanced.
+            command("run /bin/abibench mmap32")
+            command("linux /disk/bin/abi-bench-linux mmap32")
+
             spin = command("spawn /bin/abibench spin", require_exit=False)
             pm = re.search(rb"spawn: pid (\d+)", spin)
             if pm is None:

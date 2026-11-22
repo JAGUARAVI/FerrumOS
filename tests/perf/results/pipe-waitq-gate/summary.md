@@ -6,20 +6,20 @@ args: `{'runs': 1, 'lat': 100, 'thr': 524288, 'quick': True, 'tag': 'gate', 'out
 
 | mode | run | n | median us | min us | p90 us | max us |
 |---|---|---|---|---|---|---|
-| waitq | 0 | 100 | 192 | 167 | 272 | 364 |
-| legacy | 0 | 100 | 1979 | 1192 | 2202 | 6073 |
+| waitq | 0 | 100 | 166 | 119 | 228 | 364 |
+| legacy | 0 | 100 | 2011 | 211 | 2071 | 4097 |
 
-waitq across-run median: 192.0 us
+waitq across-run median: 166.0 us
 
-legacy across-run median: 1979.0 us
+legacy across-run median: 2011.0 us
 
 ## Throughput
 
 | mode | run | us | MiB/s |
 |---|---|---|---|
-| waitq | 0 | 55000 | 9.091 |
-| legacy | 0 | 259000 | 1.931 |
+| waitq | 0 | 62000 | 8.065 |
+| legacy | 0 | 260000 | 1.923 |
 
-waitq median: 9.091 MiB/s
+waitq median: 8.065 MiB/s
 
-legacy median: 1.931 MiB/s
+legacy median: 1.923 MiB/s

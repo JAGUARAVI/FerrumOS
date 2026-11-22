@@ -249,7 +249,7 @@ fn bench_read(scale: u64) {
     let _ = close(fd as usize);
 }
 
-fn bench_mmap(scale: u64) {
+fn bench_mmap4k(scale: u64) {
     let n = MMAP4K_N / scale;
     let t0 = rdtsc();
     let mut acc = 0i64;
@@ -259,10 +259,11 @@ fn bench_mmap(scale: u64) {
     let t1 = rdtsc();
     black(acc);
     report("mmap4k", n, t1.wrapping_sub(t0));
+}
 
-    // Native user VA stops at USER_BASE + 64 MiB and the mmap window starts
-    // at +24 MiB, so 40 MiB is the largest single request.  32 MiB matches
-    // the Linux run and fits after the 4 KiB loop above.
+/// Run in a fresh process: the 32 MiB request must fit the native mmap window
+/// from its base (the window is exactly 32 MiB up to the vDSO reservation).
+fn bench_mmap32() {
     let t0 = rdtsc();
     let addr = unsafe { syscall2(SYS_MMAP, MMAP_BIG, 1) };
     let t1 = rdtsc();
@@ -311,14 +312,20 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let quick = arg_is(argc, argv, b"quick");
     let yield_only = arg_is(argc, argv, b"yield");
     let spin = arg_is(argc, argv, b"spin");
+    let mmap32_only = arg_is(argc, argv, b"mmap32");
     if spin {
         spin_forever();
     }
 
-    println!("NATIVE-BENCH start mode={}", if quick { "quick" } else if yield_only { "yield" } else { "all" });
+    println!("NATIVE-BENCH start mode={}", if quick { "quick" } else if yield_only { "yield" } else if mmap32_only { "mmap32" } else { "all" });
 
     if yield_only {
         bench_yield("yield2", YIELD2_N);
+        println!("NATIVE-BENCH done");
+        return 0;
+    }
+    if mmap32_only {
+        bench_mmap32();
         println!("NATIVE-BENCH done");
         return 0;
     }
@@ -332,7 +339,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     bench_write_tmp(scale);
     bench_write_disk(scale);
     bench_read(scale);
-    bench_mmap(scale);
+    bench_mmap4k(scale);
     bench_yield("yield", YIELD_N / scale);
     println!("NATIVE-BENCH done");
     0

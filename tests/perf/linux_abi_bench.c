@@ -43,6 +43,7 @@
 #define SYS_WRITE      1
 #define SYS_CLOSE      3
 #define SYS_MMAP       9
+#define SYS_MUNMAP     11
 #define SYS_YIELD      24
 #define SYS_GETPID     39
 #define SYS_GETPPID    110
@@ -311,45 +312,33 @@ static void bench_mmap(uint64_t scale)
     uint64_t n = N_MMAP4K / scale;
     uint64_t t0 = rdtsc_begin();
     long acc = 0;
-    for (uint64_t i = 0; i < n; i++) {
+    for (uint64_t i = 0; i < n; i++)
         acc += lsyscall6(SYS_MMAP, 0, PAGE, 3, 0x22, -1, 0);
-    }
     uint64_t t1 = rdtsc_end();
     __asm__ __volatile__("" : : "r"(acc) : "memory");
     report("mmap4k", n, t1 - t0);
+}
 
-    t0 = rdtsc_begin();
+/* Fresh process: 32 MiB must fit the Linux address space alone. */
+static void bench_mmap32(void)
+{
+    uint64_t t0 = rdtsc_begin();
     long addr = lsyscall6(SYS_MMAP, 0, MMAP_BIG, 3, 0x22, -1, 0);
-    t1 = rdtsc_end();
-    if (addr < 0) {
+    uint64_t t1 = rdtsc_end();
+    if (addr < 0 || addr == -4095) {
         printf("LINUX mmap32_bad err=%ld\n", addr);
         return;
     }
     report("mmap32", 1, t1 - t0);
-
-    volatile unsigned char *p = (volatile unsigned char *)(uintptr_t)addr;
     uint64_t pages = MMAP_BIG / PAGE;
     t0 = rdtsc_begin();
-    for (uint64_t i = 0; i < pages; i++)
-        p[i * PAGE] = (unsigned char)i;
+    for (uint64_t i = 0; i < MMAP_BIG; i += PAGE)
+        *(volatile uint8_t *)(addr + i) = (uint8_t)(i >> 12);
     t1 = rdtsc_end();
+    volatile uint8_t sum = *(volatile uint8_t *)(addr + MMAP_BIG - PAGE);
+    __asm__ __volatile__("" : : "r"((long)sum) : "memory");
     report("touch32", pages, t1 - t0);
-
-    /* Extra reference point: the native mmap window is capped at 40 MiB, so
-     * this one is Linux-only and not part of the ratio table. */
-    t0 = rdtsc_begin();
-    long huge = lsyscall6(SYS_MMAP, 0, MMAP_HUGE, 3, 0x22, -1, 0);
-    t1 = rdtsc_end();
-    if (huge >= 0) {
-        report("mmap64_linuxonly", 1, t1 - t0);
-        volatile unsigned char *q = (volatile unsigned char *)(uintptr_t)huge;
-        uint64_t hpages = MMAP_HUGE / PAGE;
-        t0 = rdtsc_begin();
-        for (uint64_t i = 0; i < hpages; i++)
-            q[i * PAGE] = (unsigned char)i;
-        t1 = rdtsc_end();
-        report("touch64_linuxonly", hpages, t1 - t0);
-    }
+    lsyscall2(SYS_MUNMAP, addr, MMAP_BIG);
 }
 
 static void bench_yield(const char *label, uint64_t n)
@@ -410,12 +399,18 @@ int main(int argc, char **argv)
 {
     int quick = arg_is(argc, argv, "quick");
     int yield_only = arg_is(argc, argv, "yield");
+    int mmap32_only = arg_is(argc, argv, "mmap32");
 
     printf("LINUX-BENCH start mode=%s\n",
-           quick ? "quick" : yield_only ? "yield" : "all");
+           quick ? "quick" : yield_only ? "yield" : mmap32_only ? "mmap32" : "all");
 
     if (yield_only) {
         bench_yield("yield2", N_YIELD2);
+        printf("LINUX-BENCH done\n");
+        return 0;
+    }
+    if (mmap32_only) {
+        bench_mmap32();
         printf("LINUX-BENCH done\n");
         return 0;
     }
