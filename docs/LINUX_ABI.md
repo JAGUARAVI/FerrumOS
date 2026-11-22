@@ -150,6 +150,9 @@ glibc `getaddrinfo` through `/etc/hosts`, `/etc/resolv.conf` and `/etc/nsswitch.
 `getpeername`, `SO_TYPE`/`SO_ERROR`/`SO_DOMAIN`/buffer options, and
 `socket_poll` readiness (drains the polled NIC) used by `poll`/`select`/
 `epoll`; no AF_INET `bind`/`listen`/`accept` server path yet.
+per-task cwd with `chdir`/`fchdir`/real `getcwd`, relative paths for legacy
+syscalls and `*at`/`openat` dirfds (including mounted filesystems); legacy
+`mkdir`/`rmdir`/`rename` (82–84) wired for static glibc;
 `fcntl(F_SETLK/F_SETLKW/F_GETLK)` byte-range record locks and `flock`
 (shared/exclusive/non-blocking, per-process/per-description ownership,
 release on close/exit), `statfs`/`fstatfs` (tmpfs, FerrumFS1, FAT32, FFS2

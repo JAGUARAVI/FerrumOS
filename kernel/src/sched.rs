@@ -169,6 +169,10 @@ pub struct Task {
     /// Set when a CLONE_VFORK child has exec'd (the parent may resume).
     pub vfork_done: u8,
     pub _pad5: [u8; 2],
+    /// Linux current working directory as a VFS node (0 = root), plus the
+    /// node generation so a stale cwd cannot alias a recycled slot.
+    pub cwd: u16,
+    pub cwd_gen: u32,
     /// Heap pointer to the Linux signal state (linux::SigState), 0 none.
     pub sig_state: u64,
     pub name: [u8; 32],
@@ -231,6 +235,8 @@ impl Task {
             exit_sig: 0,
             vfork_done: 0,
             _pad5: [0; 2],
+            cwd: 0,
+            cwd_gen: 0,
             sig_state: 0,
             name: [0; 32],
             next: ptr::null_mut(),

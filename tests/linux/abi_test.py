@@ -170,6 +170,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
             check=True,
         )
+        cwdprobe = os.path.join(work, "cwdprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "cwd_probe.c"),
+             "-o", cwdprobe],
+            check=True,
+        )
         lockprobe = os.path.join(work, "lockprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -222,6 +229,7 @@ def main() -> int:
             (randomprobe, "/bin/randomprobe"),
             (statfsprobe, "/bin/statfsprobe"),
             (lockprobe, "/bin/lockprobe"),
+            (cwdprobe, "/bin/cwdprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -354,6 +362,16 @@ def main() -> int:
                     + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
+
+            q.send("linux /disk/bin/cwdprobe")
+            out_cwd = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_cwd)
+            if b"CWD-OK" not in out_cwd:
+                failures.append(
+                    "cwd probe: CWD-OK missing; got:\n"
+                    + out_cwd.decode("utf-8", "replace")[-900:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_cwd):
+                failures.append("cwd probe did not exit 0")
 
             q.send("linux /disk/bin/lockprobe")
             out_lock = q.read_until(rb"ferrum:/# ", 180)
