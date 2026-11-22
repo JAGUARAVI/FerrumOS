@@ -170,6 +170,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
             check=True,
         )
+        lockprobe = os.path.join(work, "lockprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "lock_probe.c"),
+             "-o", lockprobe],
+            check=True,
+        )
         statfsprobe = os.path.join(work, "statfsprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -214,6 +221,7 @@ def main() -> int:
             (unlinkprobe, "/bin/unlinkopen"),
             (randomprobe, "/bin/randomprobe"),
             (statfsprobe, "/bin/statfsprobe"),
+            (lockprobe, "/bin/lockprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -346,6 +354,16 @@ def main() -> int:
                     + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
+
+            q.send("linux /disk/bin/lockprobe")
+            out_lock = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_lock)
+            if b"LOCK-OK" not in out_lock:
+                failures.append(
+                    "lock probe: LOCK-OK missing; got:\n"
+                    + out_lock.decode("utf-8", "replace")[-900:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_lock):
+                failures.append("lock probe did not exit 0")
 
             q.send("linux /disk/bin/statfsprobe")
             out_sfs = q.read_until(rb"ferrum:/# ", 120)

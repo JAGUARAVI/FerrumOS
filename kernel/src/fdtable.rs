@@ -246,6 +246,7 @@ pub unsafe fn open_put(open: *mut OpenFile) {
         let id = (*open).pipe;
         let node = (*open).node;
         (*open).magic = 0;
+        crate::locks::release_open(open as usize as u64);
         if kind == pipe::FD_FILE {
             crate::vfs::release_ref(node);
         }
@@ -658,6 +659,11 @@ pub unsafe fn close(t: *mut FdTable, fd: i32) -> FdResult<()> {
         if fdu < (*t).hint {
             (*t).hint = fdu;
         }
+    }
+    if (*open).kind == pipe::FD_FILE {
+        // POSIX: closing any descriptor for a file releases the calling
+        // process's record locks on that file.
+        crate::locks::release_node(crate::sched::current_tgid(), (*open).node);
     }
     open_put(open);
     Ok(())

@@ -74,6 +74,7 @@ reports but are part of the verified baseline.
 | L15 | K-10 node generations + unlink-open | generation-tagged VFS nodes pinned by `OpenFile`, `ESTALE` on stale access, POSIX deferred teardown; `unlink_open_probe` PASS; boot 12/12 BIOS+UEFI, FS/threads/socket poll/Linux ABI PASS |
 | L16 | FFS2 snapshots M2 merge | `ccd6cb97` rebased to `fd9051e1`; 53/53 snapshot checks, boot 12/12 BIOS+UEFI, Linux ABI/K-10/AF_INET/threads PASS |
 | L17 | K-20 kernel CSPRNG | ChaCha20 `kernel/src/random.rs`, RDRAND/TSC seed, 1 MiB reseed; `getrandom`/`SYS_RANDOM`/`AT_RANDOM`/network entropy; `random_probe` PASS (64 KiB balance/coverage, 1 MiB, fork divergence) |
+| L19 | POSIX file locks | `fcntl` F_SETLK/F_SETLKW/F_GETLK byte ranges with same-owner split/merge, `flock` SH/EX/NB/UN per open description, close/exit release; `lock_probe` PASS (conflict, disjoint range, F_GETLK pid, close release, flock conflict); boot 12/12 BIOS+UEFI | No OFD locks (`F_OFD_*`), lease/deadlock detection; blocking wait is a 2 ms retry loop |
 | L18 | Linux statfs/fsync + native df/sync | `statfs`/`fstatfs` (tmpfs 0x01021994, FerrumFS1 0x4645524d, FAT32 0x4d44, FFS2 0x46465332), `fsync`/`fdatasync`/`sync`/`syncfs`; `statfs_probe` PASS; shell `df` reports root+`/disk` and `sync` flushes 2 filesystems |
 
 ## Cross-cutting findings from reports

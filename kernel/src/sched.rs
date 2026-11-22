@@ -1481,6 +1481,9 @@ pub extern "C" fn kthread_bootstrap() -> ! {
 
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = current();
+    // POSIX record locks die with the thread group.  flock descriptions are
+    // released by their final open_put below.
+    crate::locks::release_task((*t).tgid);
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
     // only drops its reference; the table survives until the last thread.
     close_task_fds(t);

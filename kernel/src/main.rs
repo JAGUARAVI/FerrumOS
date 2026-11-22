@@ -43,6 +43,7 @@ mod pit;
 mod libc;
 mod linux_abi;
 mod linux;
+mod locks;
 mod memfd;
 mod pipe;
 mod pmm;

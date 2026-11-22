@@ -2159,6 +2159,9 @@ fn sys_fcntl(r: &LinuxRegs) -> i64 {
     const F_SETFD: u64 = 2;
     const F_GETFL: u64 = 3;
     const F_SETFL: u64 = 4;
+    const F_GETLK: u64 = 5;
+    const F_SETLK: u64 = 6;
+    const F_SETLKW: u64 = 7;
     const F_DUPFD_CLOEXEC: u64 = 1030;
     const F_ADD_SEALS: u64 = 1033;
     const F_GET_SEALS: u64 = 1034;
@@ -2197,6 +2200,7 @@ fn sys_fcntl(r: &LinuxRegs) -> i64 {
             Ok(()) => 0,
             Err(e) => fd_err(e),
         },
+        F_GETLK | F_SETLK | F_SETLKW => sys_fcntl_lock(fd, cmd, r.rdx),
         F_ADD_SEALS | F_GET_SEALS => {
             let open = unsafe { fd_open(fd) };
             if open.is_null() {
@@ -2222,6 +2226,155 @@ fn sys_fcntl(r: &LinuxRegs) -> i64 {
         }
         _ => EINVAL as i64,
     }
+}
+
+/// Decode `struct flock` (x86_64: type/whence, start, len, pid; 32 bytes) and
+/// resolve SEEK_CUR/SEEK_END against the descriptor.
+unsafe fn read_flock_req(
+    pml4: u64,
+    ptr: u64,
+    open: *mut fdtable::OpenFile,
+) -> Result<(u8, u64, u64), i64> {
+    if ptr == 0 {
+        return Err(EINVAL as i64);
+    }
+    let mut raw = [0u8; 32];
+    if copy_from_user(pml4, ptr, &mut raw).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let typ = i16::from_le_bytes([raw[0], raw[1]]);
+    let whence = i16::from_le_bytes([raw[2], raw[3]]);
+    let mut start = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let mut len = i64::from_le_bytes(raw[16..24].try_into().unwrap());
+    let base = match whence {
+        0 => 0i64,
+        1 => (*open).offset as i64,
+        2 => {
+            if (*open).kind == crate::pipe::FD_MEMFD {
+                crate::memfd::size((*open).pipe) as i64
+            } else {
+                crate::vfs::size((*open).node) as i64
+            }
+        }
+        _ => return Err(EINVAL as i64),
+    };
+    start = start.checked_add(base).ok_or(EINVAL as i64)?;
+    if len < 0 {
+        start = start.checked_add(len).ok_or(EINVAL as i64)?;
+        len = -len;
+    }
+    if start < 0 {
+        return Err(EINVAL as i64);
+    }
+    let typ = match typ {
+        0 => crate::locks::LCK_READ,
+        1 => crate::locks::LCK_WRITE,
+        2 => crate::locks::LCK_UNLOCK,
+        _ => return Err(EINVAL as i64),
+    };
+    Ok((typ, start as u64, len as u64))
+}
+
+fn sys_fcntl_lock(fd: i32, cmd: u64, ptr: u64) -> i64 {
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let ret = unsafe {
+        if (*open).kind != crate::pipe::FD_FILE {
+            EINVAL as i64
+        } else {
+            let pml4 = (*sched::current()).pml4;
+            match read_flock_req(pml4, ptr, open) {
+                Ok((typ, start, len)) => {
+                    let node = (*open).node;
+                    let pid = sched::current_tgid();
+                    if cmd == 5 {
+                        if typ == crate::locks::LCK_UNLOCK {
+                            EINVAL as i64
+                        } else {
+                            let mut out = [0u8; 32];
+                            match crate::locks::get(node, pid, start, len) {
+                                Some((ltyp, lstart, llen, lpid)) => {
+                                    out[0..2].copy_from_slice(&(ltyp as i16).to_le_bytes());
+                                    out[8..16].copy_from_slice(&(lstart as i64).to_le_bytes());
+                                    out[16..24].copy_from_slice(&(llen as i64).to_le_bytes());
+                                    out[24..28].copy_from_slice(&(lpid as i32).to_le_bytes());
+                                }
+                                None => {
+                                    out[0..2].copy_from_slice(&2i16.to_le_bytes());
+                                    out[8..16].copy_from_slice(&(start as i64).to_le_bytes());
+                                    out[16..24].copy_from_slice(&(len as i64).to_le_bytes());
+                                }
+                            }
+                            if write_user(pml4, ptr, &out).is_err() {
+                                EFAULT as i64
+                            } else {
+                                0
+                            }
+                        }
+                    } else {
+                        let wait = cmd == 7;
+                        loop {
+                            let r = crate::locks::set(node, pid, typ, start, len);
+                            if r != crate::locks::EAGAIN || !wait {
+                                break r;
+                            }
+                            if signal_pending() {
+                                break EINTR as i64;
+                            }
+                            sched::sleep_ms(2);
+                        }
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
+fn sys_flock(r: &LinuxRegs) -> i64 {
+    const LOCK_SH: u32 = 1;
+    const LOCK_EX: u32 = 2;
+    const LOCK_NB: u32 = 4;
+    const LOCK_UN: u32 = 8;
+    let op = r.rsi as u32;
+    let base = op & !LOCK_NB;
+    let typ = match base {
+        LOCK_SH => crate::locks::LCK_READ,
+        LOCK_EX => crate::locks::LCK_WRITE,
+        LOCK_UN => crate::locks::LCK_UNLOCK,
+        _ => return EINVAL as i64,
+    };
+    if op & !(LOCK_SH | LOCK_EX | LOCK_NB | LOCK_UN) != 0 || (base == LOCK_UN && op & LOCK_NB != 0) {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let ret = unsafe {
+        if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
+            EINVAL as i64
+        } else {
+            let id = open as usize as u64;
+            loop {
+                let r = crate::locks::flock_try(id, typ);
+                if r != crate::locks::EAGAIN || op & LOCK_NB != 0 {
+                    break r;
+                }
+                if signal_pending() {
+                    break EINTR as i64;
+                }
+                sched::sleep_ms(2);
+            }
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
 }
 
 fn sys_dup(r: &LinuxRegs) -> i64 {
@@ -7435,6 +7588,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         54 => sys_setsockopt(regs),
         55 => sys_getsockopt(regs),
         72 => sys_fcntl(regs),
+        73 => sys_flock(regs),
         74 | 75 => sys_fsync_common(regs),
         77 => sys_ftruncate(regs),
         137 => sys_statfs(regs),
