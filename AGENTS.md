@@ -207,7 +207,11 @@ The user's explicit steering for this repository:
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows
-  a TLS-unsupported page. Page `<script>` runs in a compact no-alloc ES5-subset
+  a TLS-unsupported page. A pinned headless Blitz renderer (Stylo/Taffy/
+  Parley/Vello CPU, A71, `docs/BLITZ.md`) runs through the Linux ABI and
+  produces a byte-identical host/guest 640x480 PPM, but it has no window,
+  input, GPU, network, JavaScript or font fallback and is not the browser.
+  Page `<script>` runs in a compact no-alloc ES5-subset
   interpreter (`user/browser/js.rs`); `python3 tests/browser/js_test.py`
   proves `document.write`, DOM text setters and `document.title`. It is not
   SpiderMonkey: no event loop, closures, prototypes or external scripts.
