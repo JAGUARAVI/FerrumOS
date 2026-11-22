@@ -400,6 +400,17 @@ impl Fs2 {
         self.with_writer(|w, _dev| w.remove(parent, name))
     }
 
+    /// Rename a file or directory within this FFS2 mount.
+    pub fn rename(
+        &mut self,
+        src_parent: u64,
+        src_name: &[u8],
+        dst_parent: u64,
+        dst_name: &[u8],
+    ) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.rename(src_parent, src_name, dst_parent, dst_name))
+    }
+
     /// Push any pending dirty state.  Operations already commit one
     /// transaction each; this exists for the mount-table sync path.
     pub fn sync(&mut self) -> Result<(), Error> {

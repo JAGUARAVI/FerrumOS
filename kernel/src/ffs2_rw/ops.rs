@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use ffs2_core::block::{read_block, write_block, Block, BlockDevice, BLOCK_SIZE};
 use ffs2_core::crc::crc32c_seeded;
-use ffs2_core::directory::{dir_hash, DirEntry, DT_DIR, DT_REG};
+use ffs2_core::directory::{dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_REG};
 use ffs2_core::extent::{Extent, EXTENT_UNWRITTEN};
 use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFREG};
 use ffs2_core::key::MAX_NAME_LEN;
@@ -159,6 +159,119 @@ impl Writer {
         }
         self.touch_inode(parent);
         Ok(ino)
+    }
+
+    fn ensure_not_ancestor(&self, dir: u64, target_parent: u64) -> WResult<()> {
+        let mut cur = target_parent;
+        let mut guard = 0;
+        while cur != 1 && guard < 1024 {
+            if cur == dir {
+                return Err(WError::Invalid);
+            }
+            let inode = self.inodes.get(&cur).ok_or(WError::NotFound)?;
+            cur = inode.parent_ino;
+            guard += 1;
+        }
+        Ok(())
+    }
+
+    /// Rename a file or directory within the same FFS2 mount.  This mirrors
+    /// the tested host writer state machine: type checks, empty-directory
+    /// replacement, parent link counts and parent_ino updates.
+    pub fn rename(
+        &mut self,
+        src_parent: u64,
+        src_name: &[u8],
+        dst_parent: u64,
+        dst_name: &[u8],
+    ) -> WResult<()> {
+        self.require_meta_space(96)?;
+        validate_name(src_name)?;
+        validate_name(dst_name)?;
+        self.parent_dir(src_parent)?;
+        self.parent_dir(dst_parent)?;
+        let src_hash = self.hash_name(src_name);
+        let src_key = DirKey::new(src_parent, src_hash, src_name);
+        let src_ent = *self.dirs.get(&src_key).ok_or(WError::NotFound)?;
+        let src_ino = src_ent.ino;
+        if src_ino == 1 {
+            return Err(WError::Invalid);
+        }
+        let dst_hash = self.hash_name(dst_name);
+        let dst_key = DirKey::new(dst_parent, dst_hash, dst_name);
+        let dst_ent = self.dirs.get(&dst_key).copied();
+        if let Some(d) = dst_ent {
+            if d.ino == src_ino {
+                return Ok(());
+            }
+            if d.ino == 1 {
+                return Err(WError::Invalid);
+            }
+        }
+        let src_inode = self.inode(src_ino)?;
+        if src_inode.is_dir() {
+            self.ensure_not_ancestor(src_ino, dst_parent)?;
+            if let Some(d) = dst_ent {
+                let dst_inode = self.inode(d.ino)?;
+                if !dst_inode.is_dir() {
+                    return Err(WError::NotDirectory);
+                }
+                if self.has_dir_children(d.ino) {
+                    return Err(WError::NotEmpty);
+                }
+            }
+        } else if let Some(d) = dst_ent {
+            let dst_inode = self.inode(d.ino)?;
+            if dst_inode.is_dir() {
+                return Err(WError::IsDirectory);
+            }
+        }
+
+        // Replace the destination first (the VFS may already have removed a
+        // non-directory destination before calling mount::rename).
+        if let Some(d) = dst_ent {
+            let dst_inode = self.inode(d.ino)?;
+            if dst_inode.is_dir() {
+                self.rmdir_key(dst_parent, dst_key.clone(), d.ino)?;
+            } else {
+                self.unlink_key(dst_parent, dst_key.clone(), d.ino)?;
+            }
+        }
+
+        let now = now_ns();
+        self.dirs.remove(&src_key);
+        self.touch_dir(src_key);
+        let kind = file_type_from_inode(&src_inode).ok_or(WError::Invalid)?;
+        self.dirs
+            .insert(dst_key.clone(), DirEntry::new(src_ino, kind));
+        self.touch_dir(dst_key);
+
+        if src_inode.is_dir() && src_parent != dst_parent {
+            if let Some(p) = self.inodes.get_mut(&src_parent) {
+                p.nlink = p.nlink.checked_sub(1).ok_or(WError::Corrupt)?;
+                stamp(p, now);
+            }
+            self.touch_inode(src_parent);
+            if let Some(p) = self.inodes.get_mut(&dst_parent) {
+                p.nlink = p.nlink.checked_add(1).ok_or(WError::Corrupt)?;
+                stamp(p, now);
+            }
+            self.touch_inode(dst_parent);
+            if let Some(inode) = self.inodes.get_mut(&src_ino) {
+                inode.parent_ino = dst_parent;
+                stamp(inode, now);
+            }
+            self.touch_inode(src_ino);
+        } else if !src_inode.is_dir() && src_parent != dst_parent {
+            if let Some(inode) = self.inodes.get_mut(&src_ino) {
+                if inode.parent_ino == src_parent {
+                    inode.parent_ino = dst_parent;
+                    stamp(inode, now);
+                }
+            }
+            self.touch_inode(src_ino);
+        }
+        Ok(())
     }
 
     /// Remove `name` from `parent`: a regular file is unlinked, an empty

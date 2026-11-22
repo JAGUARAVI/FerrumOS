@@ -2,14 +2,14 @@
 
 Status: **read-only mount and kernel read-write M1 implemented and tested**.
 The kernel can mount a host-created FFS2 image read-only or read-write, replace
-and offset-write file data, truncate, create files, mkdir, unlink and rmdir
-empty directories through the VFS.  Every mutation is one COW transaction with
+and offset-write file data, truncate, create files, mkdir, rename files and
+directories, unlink and rmdir empty directories through the VFS.  Every mutation is one COW transaction with
 data/metadata/superblock barriers; power-cut tests produce only the old or the
 new committed generation.
 
 Still absent: snapshots, permissions/ACLs/xattrs/quotas, hard links, symlinks,
-rename, fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets or
-sizes above the VFS `u32` limit.  A write mount refuses a volume it cannot
+fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets or sizes
+above the VFS `u32` limit.  A write mount refuses a volume it cannot
 validate; it never downgrades silently to read-only.
 
 ## What is in the kernel
@@ -20,7 +20,7 @@ validate; it never downgrades silently to read-only.
 | Kernel wrapper | `kernel/ffs2_core/` | Thin crate that `#[path]`-includes the core modules; host-only `host`/`mem` modules are excluded |
 | Read/VFS glue | `kernel/src/ffs2.rs` | 4 KiB block adapter, mount validation, stat/lookup/readdir/extent+inline reads, mutation entry points |
 | COW write engine | `kernel/src/ffs2_rw/` | Free-space map, path-copy B-trees, writable state load, operations, commit, strict ring |
-| Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry` |
+| Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry`/`rename` |
 | Shell | `kernel/src/shell.rs` | `mount ... -t ffs2`, `ffs2write`, `ffs2trunc`, `ffs2stat`, `ffs2crash` test hook |
 | Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix |
 
@@ -122,6 +122,9 @@ writable path never "repairs" on mount.
 
 * `create(parent, name, mode)`, `mkdir(parent, name)`, `remove(parent, name)`
   (unlink a file, rmdir an empty directory; non-empty returns `ENOTEMPTY`);
+* `rename(src_parent, src_name, dst_parent, dst_name)` with POSIX type checks,
+  same-inode no-op, empty-directory replacement, parent link counts and
+  `parent_ino` updates;
 * `write(ino, offset, data)` at any byte offset, including offset 0 and
   mid-extent writes; bytes outside the range are preserved;
 * `truncate(ino, size)` both directions, including inline -> extent and
@@ -269,8 +272,9 @@ make test-fs         # full filesystem regression (includes the read-only test)
 * the boot disk sha256 is unchanged.
 
 `tests/fs/ffs2_rw_test.py` covers offset-0 replace, mid-extent offset writes,
-truncate grow/shrink/shrink-to-inline, create, mkdir, unlink, rmdir (including
-`ENOTEMPTY`), remount, read-only immutability, a `FLAG_READ_ONLY` image whose
+truncate grow/shrink/shrink-to-inline, create, mkdir, file and directory
+rename (including across parents), unlink, rmdir (including `ENOTEMPTY`),
+remount, read-only immutability, a `FLAG_READ_ONLY` image whose
 rw mount must return `EROFS` while an explicit ro mount reads, the five crash
 stages, strict fsck after each image, exact host read-back, and host
 `ffs2-write` acceptance.
@@ -282,10 +286,11 @@ Evidence (2026-11-22, TCG, no KVM):
 * Crash matrix: stages 1, 2 and 3 old generation (gen 11), stage 5 new
   generation (gen 12), stage 4 torn pair refused strictly, `--recover`
   selected the new generation, `--repair-ring` restored strict 8/8.
-* Write scenarios advanced generations 11 -> 12 -> 13/14 -> 18 with clean
+* Write scenarios advanced generations 11 -> 12 -> 13/14 -> 21 (file and
+  directory rename commits included) with clean
   host fsck, exact `ffs2-read cat`, and a further host `ffs2-write` commit
   after every scenario. A first commit logged
-  `gen=12 seq=11 slot=3 +meta=5 -freed=5 free=16108 ms=176`.
+  `gen=12 seq=11 slot=3 +meta=5 -freed=5 free=16108 ms=174`.
 * Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
   18/18 checks, including the new short-aligned partial-block regression.
   The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
@@ -296,9 +301,12 @@ Evidence (2026-11-22, TCG, no KVM):
   snapshot can pin a generation.
 * **Permissions/ACLs/xattrs/quotas** are not enforced or written; uid/gid are
   zero, mode bits come from create.
-* **No rename, link, symlink, fallocate, mmap/page cache, direct I/O or
-  readahead.** Hard links and symlinks present in a host image are readable,
-  but the kernel write path refuses inode types it cannot maintain.
+* **No hard link, symlink, fallocate, mmap/page cache, direct I/O or
+  readahead.** Rename is implemented for FFS2; the shared VFS rename path
+  removes a non-directory destination before calling the filesystem, so
+  replacement is not atomic across that edge. Hard links and symlinks present
+  in a host image are readable, but the kernel write path refuses inode types
+  it cannot maintain.
 * **No kernel fsck/repair.** The host `fsck.ffs2 --check` remains the deep
   checker; only the superblock ring (host tool) and refcount reconstruction
   (host tool) have repair commands.

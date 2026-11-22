@@ -490,22 +490,32 @@ def main() -> int:
         image_cr, gen_cr, host_msg, out = run_scenario(
             fx, work, "create",
             ["write /mnt/ffs2/new.txt created-by-guest",
+             "mv /mnt/ffs2/new.txt /mnt/ffs2/renamed.txt",
+             "mv /mnt/ffs2/renamed.txt /mnt/ffs2/sub/renamed.txt",
+             "write /mnt/ffs2/victim.txt old-content",
+             "write /mnt/ffs2/source.txt source-content",
+             "mv /mnt/ffs2/source.txt /mnt/ffs2/victim.txt",
              "ffs2stat /mnt/ffs2"],
-            {"/new.txt": b"created-by-guest\n"},
-            dirs={"/": ["new.txt"]},
+            {"/sub/renamed.txt": b"created-by-guest\n",
+             "/victim.txt": b"source-content\n"},
+            dirs={"/sub": ["renamed.txt"]},
+            absent=["/new.txt", "/renamed.txt", "/source.txt"],
         )
-        ok(f"create+write exact (gen {gen_cr}, {host_msg})")
+        ok(f"create+write+file rename exact (gen {gen_cr}, {host_msg})")
 
         # 5. mkdir + empty file inside.
         image_mk, gen_mk, host_msg, out = run_scenario(
             fx, work, "mkdir",
             ["mkdir /mnt/ffs2/newdir",
              "touch /mnt/ffs2/newdir/empty",
+             "mv /mnt/ffs2/newdir /mnt/ffs2/moveddir",
+             "mv /mnt/ffs2/moveddir /mnt/ffs2/sub/moveddir",
              "ffs2stat /mnt/ffs2"],
-            {"/newdir/empty": b""},
-            dirs={"/": ["newdir"], "/newdir": ["empty"]},
+            {"/sub/moveddir/empty": b""},
+            dirs={"/sub": ["moveddir"], "/sub/moveddir": ["empty"]},
+            absent=["/newdir", "/moveddir"],
         )
-        ok(f"mkdir+create empty exact (gen {gen_mk}, {host_msg})")
+        ok(f"mkdir+rename across parents exact (gen {gen_mk}, {host_msg})")
 
         # 6. unlink + rmdir (non-empty refusal, then empty removal).
         image_rm, gen_rm, host_msg, out = run_scenario(

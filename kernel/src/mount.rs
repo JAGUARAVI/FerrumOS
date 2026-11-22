@@ -960,7 +960,9 @@ pub fn rename(
                 .map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
             }
-            FsImpl::Ffs2(_) => return Err(Error::ReadOnly),
+            FsImpl::Ffs2(fs) => {
+                fs.rename(src_parent, src_name, dst_parent, dst_name)?;
+            }
             FsImpl::None => return Err(Error::NotMounted),
         }
         Ok(())

@@ -265,7 +265,7 @@ The run performs:
   recovery, ring repair, read-only-feature and read-only-flag mount refusal,
   250-image fsck fuzz);
 * the kernel M1 suite (`tests/fs/ffs2_rw_test.py`, `make test-ffs2-rw`):
-  16 checks covering write/offset/truncate/create/mkdir/unlink/rmdir,
+  16 checks covering write/offset/truncate/create/mkdir/rename/unlink/rmdir,
   remount, read-only immutability, a read-only-flagged image (EROFS on rw,
   readable on ro) and five power-cut stages, each followed by host strict
   fsck, exact read-back and a further host writer commit;
