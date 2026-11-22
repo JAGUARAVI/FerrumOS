@@ -1,18 +1,30 @@
-//! `/dev/ptmx` pseudo-terminals with a small line discipline.
+//! `/dev/ptmx` pseudo-terminals with a line discipline and job control.
 //!
 //! Each PTY owns two bounded byte queues: master->slave input (processed by
 //! the line discipline) and slave->master output (slave writes plus echo).
 //! Canonical mode, ECHO, ERASE, KILL and VEOF are implemented; the rest of the
-//! termios flag matrix is stored verbatim but not interpreted.  Signals are
-//! not delivered in this kernel build (the process/signal agent owns them),
-//! so VINTR/VQUIT/VSUSP are discarded and only their echo is produced.
+//! termios flag matrix is stored verbatim but not interpreted.
+//!
+//! Job control (M1): a PTY can be the controlling terminal of exactly one
+//! session.  The foreground process group is stored per PTY and initialised
+//! from the acquiring session leader's process group.  ISIG characters are
+//! delivered to the foreground group (INTR -> SIGINT, QUIT -> SIGQUIT,
+//! SUSP -> SIGTSTP with IEXTEN), `TIOCSWINSZ` reports SIGWINCH, background
+//! reads/writes are gated by SIGTTIN/SIGTTOU, and closing the master hangs the
+//! slave up (SIGHUP + SIGCONT to the foreground group, EIO afterwards).
+//!
+//! Signal delivery is deliberately deferred until after `PTY_LOCK` is dropped:
+//! the scheduler and the signal path take their own locks, and descriptor
+//! teardown (which may already hold `SCHED_LOCK`) only queues a hangup event
+//! that `linux::drain_pty_events` consumes at the next safe point.
 //!
 //! `TCGETS/TCSETS/TCSETSW/TCSETSF`, `TIOCGWINSZ/TIOCSWINSZ`,
-//! `TIOCGPGRP/TIOCSPGRP`, `TIOCGPTN/TIOCSPTLCK`, `TCFLSH` and `FIONREAD` are
-//! handled.  I/O blocks with a bounded timeout (see `unix_socket` for the same
-//! rule); non-blocking fds return `EAGAIN`.
+//! `TIOCGPGRP/TIOCSPGRP`, `TIOCSCTTY/TIOCNOTTY`, `TIOCGPTN/TIOCSPTLCK`,
+//! `TCFLSH` and `FIONREAD` are handled.  I/O blocks with a bounded timeout
+//! (see `unix_socket` for the same rule); non-blocking fds return `EAGAIN`.
 
 use crate::linux;
+use crate::sched;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -26,18 +38,22 @@ pub const TCSETS: u32 = 0x5402;
 pub const TCSETSW: u32 = 0x5403;
 pub const TCSETSF: u32 = 0x5404;
 pub const TCFLSH: u32 = 0x540B;
+pub const TIOCSCTTY: u32 = 0x540E;
 pub const TIOCGPGRP: u32 = 0x540F;
 pub const TIOCSPGRP: u32 = 0x5410;
 pub const TIOCGWINSZ: u32 = 0x5413;
 pub const TIOCSWINSZ: u32 = 0x5414;
 pub const FIONREAD: u32 = 0x541B;
+pub const TIOCNOTTY: u32 = 0x5422;
 pub const TIOCGPTN: u32 = 0x8004_5430;
 pub const TIOCSPTLCK: u32 = 0x4004_5431;
 
 const EAGAIN: i32 = -11;
 const EIO: i32 = -5;
+const EINTR: i32 = -4;
 const EINVAL: i32 = -22;
 const ENOTTY: i32 = -25;
+const EPERM: i32 = -1;
 const EFAULT: i32 = -14;
 
 const ICRNL: u32 = 0x0100;
@@ -49,6 +65,7 @@ const ICANON: u32 = 0x0002;
 const ECHO: u32 = 0x0008;
 const ECHOE: u32 = 0x0010;
 const ECHOK: u32 = 0x0020;
+const TOSTOP: u32 = 0x0100;
 const IEXTEN: u32 = 0x8000;
 
 const VINTR: usize = 0;
@@ -61,6 +78,45 @@ const VSTOP: usize = 9;
 const VSUSP: usize = 10;
 const VEOL: usize = 11;
 const VWERASE: usize = 14;
+
+/// Caller identity used by job-control ioctls.  Filled in by `sys_ioctl` from
+/// the current Linux thread group.
+#[derive(Clone, Copy)]
+pub struct Caller {
+    pub sid: u32,
+    pub pgrp: u32,
+    pub leader: bool,
+}
+
+/// A bounded batch of (target process group, signal) pairs produced while the
+/// PTY lock was held.  The caller sends them after unlocking.
+struct Actions {
+    n: usize,
+    entries: [(u32, u8); 4],
+}
+
+impl Actions {
+    fn new() -> Self {
+        Actions {
+            n: 0,
+            entries: [(0, 0); 4],
+        }
+    }
+
+    fn push(&mut self, target: u32, sig: u8) {
+        if target == 0 || self.n >= self.entries.len() {
+            return;
+        }
+        self.entries[self.n] = (target, sig);
+        self.n += 1;
+    }
+
+    fn send(&self) {
+        for &(target, sig) in self.entries[..self.n].iter() {
+            linux::signal_pgrp(target, sig as u64);
+        }
+    }
+}
 
 struct Pty {
     used: bool,
@@ -76,14 +132,28 @@ struct Pty {
     eof_pending: bool,
     termios: [u8; 36],
     winsize: [u8; 8],
-    pgrp: u32,
+    /// Session that owns this terminal (0 = not a controlling terminal).
+    sid: u32,
+    /// Foreground process group of the session (0 = none).
+    fg_pgrp: u32,
+    /// Set by a master close or session-leader exit; slave reads then fail
+    /// with EIO once queued input is drained.
+    hung_up: bool,
     rwait_master: u32,
     rwait_slave: u32,
     wwait: u32,
 }
 
+#[derive(Clone, Copy)]
+struct Hangup {
+    pgrp: u32,
+    sid: u32,
+}
+
 static PTY_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut PTYS: [Option<Box<Pty>>; MAX_PTYS] = [const { None }; MAX_PTYS];
+/// One deferred hangup per PTY slot; drained by `linux::drain_pty_events`.
+static mut HANGUPS: [Option<Hangup>; MAX_PTYS] = [const { None }; MAX_PTYS];
 
 fn default_termios() -> [u8; 36] {
     let mut t = [0u8; 36];
@@ -121,7 +191,9 @@ fn new_pty() -> Box<Pty> {
             w[2..4].copy_from_slice(&25u16.to_le_bytes());
             w
         },
-        pgrp: 0,
+        sid: 0,
+        fg_pgrp: 0,
+        hung_up: false,
         rwait_master: 0,
         rwait_slave: 0,
         wwait: 0,
@@ -138,6 +210,7 @@ pub fn create_master() -> Option<u8> {
         if free {
             unsafe {
                 PTYS[i] = Some(new_pty());
+                HANGUPS[i] = None;
             }
             return Some(i as u8);
         }
@@ -151,6 +224,7 @@ pub fn create_master() -> Option<u8> {
         if reusable {
             unsafe {
                 PTYS[i] = Some(new_pty());
+                HANGUPS[i] = None;
             }
             return Some(i as u8);
         }
@@ -169,7 +243,7 @@ pub fn exists(id: u8) -> bool {
 pub fn open_slave(id: u8) -> bool {
     let _g = PTY_LOCK.lock();
     match unsafe { PTYS.get_mut(id as usize) } {
-        Some(Some(p)) if p.used && p.master_refs > 0 && !p.locked => {
+        Some(Some(p)) if p.used && p.master_refs > 0 && !p.locked && !p.hung_up => {
             p.slave_refs = p.slave_refs.saturating_add(1);
             true
         }
@@ -195,8 +269,43 @@ pub fn retain_slave(id: u8) {
     }
 }
 
+/// Queue a hangup for a PTY that lost its master / session leader.  Must be
+/// called with `PTY_LOCK` held.
+fn queue_hangup_locked(id: u8, pgrp: u32, sid: u32) {
+    if (id as usize) < MAX_PTYS {
+        unsafe {
+            HANGUPS[id as usize] = Some(Hangup { pgrp, sid });
+        }
+    }
+}
+
+/// Clear this PTY's controlling-terminal association without hanging it up.
+/// Must be called with `PTY_LOCK` held.
+fn clear_session_locked(p: &mut Pty) {
+    p.sid = 0;
+    p.fg_pgrp = 0;
+}
+
+/// Take one deferred hangup event.  Called by the Linux layer outside all
+/// spinlocks; the returned `(pgrp, sid)` identifies the foreground group and
+/// the session leader fallback.
+pub fn drain_hangup() -> Option<(u32, u32)> {
+    let _g = PTY_LOCK.lock();
+    for i in 0..MAX_PTYS {
+        if let Some(h) = unsafe { HANGUPS[i] } {
+            unsafe {
+                HANGUPS[i] = None;
+            }
+            return Some((h.pgrp, h.sid));
+        }
+    }
+    None
+}
+
+/// `(master pid, slave pid)` wake work is deferred because `release` can be
+/// reached from descriptor teardown while `SCHED_LOCK` is held.
 pub fn release(id: u8, master: bool) {
-    let mut wake = 0u32;
+    let mut wake_pid = 0u32;
     {
         let _g = PTY_LOCK.lock();
         if let Some(Some(p)) = unsafe { PTYS.get_mut(id as usize) } {
@@ -205,22 +314,152 @@ pub fn release(id: u8, master: bool) {
             } else {
                 p.slave_refs = p.slave_refs.saturating_sub(1);
             }
+            if master && p.master_refs == 0 {
+                // Closing the last master hangs the terminal up.  Any session
+                // that had it as its controlling terminal loses it and gets
+                // SIGHUP/SIGCONT to the foreground group.
+                let old_fg = p.fg_pgrp;
+                let old_sid = p.sid;
+                p.hung_up = true;
+                clear_session_locked(p);
+                if old_sid != 0 {
+                    queue_hangup_locked(id, old_fg, old_sid);
+                }
+                wake_pid = p.rwait_slave;
+                p.rwait_slave = 0;
+            } else if !master && p.slave_refs == 0 {
+                wake_pid = p.rwait_master;
+                p.rwait_master = 0;
+            }
             if p.master_refs == 0 && p.slave_refs == 0 {
                 p.used = false;
                 p.line.clear();
                 p.ready.clear();
                 p.out.clear();
-            } else {
-                wake = if master { p.rwait_slave } else { p.rwait_master };
-                p.rwait_master = 0;
-                p.rwait_slave = 0;
+                p.sid = 0;
+                p.fg_pgrp = 0;
+                p.hung_up = false;
             }
         }
     }
-    if wake != 0 {
-        unsafe {
-            crate::sched::wake_task(wake);
+    if wake_pid != 0 {
+        // Never take SCHED_LOCK here: this path may already be under it.
+        sched::defer_wake(wake_pid);
+    }
+}
+
+/// Hang up the controlling terminal of `sid` because its session leader is
+/// exiting.  Returns true when a terminal was found.
+pub fn hangup_for_session(sid: u32) -> bool {
+    if sid == 0 {
+        return false;
+    }
+    let mut wake_master = 0u32;
+    let mut wake_slave = 0u32;
+    let mut found = false;
+    {
+        let _g = PTY_LOCK.lock();
+        for i in 0..MAX_PTYS {
+            let (old_fg, old_sid) = match unsafe { PTYS.get_mut(i) } {
+                Some(Some(p)) if p.used && p.sid == sid => (p.fg_pgrp, p.sid),
+                _ => continue,
+            };
+            if let Some(Some(p)) = unsafe { PTYS.get_mut(i) } {
+                p.hung_up = true;
+                clear_session_locked(p);
+                wake_master = wake_master.max(p.rwait_master);
+                wake_slave = wake_slave.max(p.rwait_slave);
+                p.rwait_master = 0;
+                p.rwait_slave = 0;
+            }
+            queue_hangup_locked(i as u8, old_fg, old_sid);
+            found = true;
         }
+    }
+    if wake_master != 0 {
+        sched::defer_wake(wake_master);
+    }
+    if wake_slave != 0 {
+        sched::defer_wake(wake_slave);
+    }
+    found
+}
+
+/// Find the controlling terminal of a session.  `None` when the session has
+/// none (or the slave side has gone away).
+pub fn session_ctty(sid: u32) -> Option<(u8, u32)> {
+    if sid == 0 {
+        return None;
+    }
+    let _g = PTY_LOCK.lock();
+    for i in 0..MAX_PTYS {
+        if let Some(Some(p)) = unsafe { PTYS.get(i) } {
+            if p.used && p.sid == sid && p.master_refs > 0 && !p.hung_up {
+                return Some((i as u8, p.fg_pgrp));
+            }
+        }
+    }
+    None
+}
+
+/// Make `id` the controlling terminal of `sid`, with `pgrp` in the
+/// foreground.  Fails when another session already owns it.
+pub fn set_ctty(id: u8, sid: u32, pgrp: u32) -> bool {
+    if sid == 0 {
+        return false;
+    }
+    let _g = PTY_LOCK.lock();
+    // A session owns at most one controlling terminal; acquiring a new one
+    // detaches the old association.
+    for i in 0..MAX_PTYS {
+        if i != id as usize {
+            if let Some(Some(p)) = unsafe { PTYS.get_mut(i) } {
+                if p.used && p.sid == sid {
+                    clear_session_locked(p);
+                }
+            }
+        }
+    }
+    match unsafe { PTYS.get_mut(id as usize) } {
+        Some(Some(p)) if p.used && !p.hung_up && (p.sid == 0 || p.sid == sid) => {
+            p.sid = sid;
+            p.fg_pgrp = pgrp;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Release a session's controlling terminal (TIOCNOTTY).  Returns the former
+/// foreground group and session, or `None` if this PTY was not its terminal.
+pub fn release_ctty(id: u8, sid: u32) -> Option<(u32, u32)> {
+    let _g = PTY_LOCK.lock();
+    match unsafe { PTYS.get_mut(id as usize) } {
+        Some(Some(p)) if p.used && sid != 0 && p.sid == sid => {
+            let old = (p.fg_pgrp, p.sid);
+            clear_session_locked(p);
+            Some(old)
+        }
+        _ => None,
+    }
+}
+
+/// Foreground job information for the background-I/O gate.
+pub fn job_info(id: u8) -> Option<(u32, u32)> {
+    let _g = PTY_LOCK.lock();
+    match unsafe { PTYS.get(id as usize) } {
+        Some(Some(p)) if p.used => Some((p.sid, p.fg_pgrp)),
+        _ => None,
+    }
+}
+
+pub fn tostop(id: u8) -> bool {
+    let _g = PTY_LOCK.lock();
+    match unsafe { PTYS.get(id as usize) } {
+        Some(Some(p)) if p.used => {
+            u32::from_le_bytes(p.termios[12..16].try_into().unwrap()) & TOSTOP != 0
+        }
+        _ => false,
     }
 }
 
@@ -258,8 +497,17 @@ fn echo(p: &mut Pty, b: u8) {
     }
 }
 
-/// Master write: run the line discipline.  Returns the number consumed.
-fn input_bytes(p: &mut Pty, data: &[u8]) -> usize {
+fn signal_target(p: &Pty) -> u32 {
+    if p.fg_pgrp != 0 {
+        p.fg_pgrp
+    } else {
+        p.sid
+    }
+}
+
+/// Master write: run the line discipline.  Returns the number consumed and
+/// appends ISIG-generated signals to `actions` for delivery after unlocking.
+fn input_bytes(p: &mut Pty, data: &[u8], actions: &mut Actions) -> usize {
     let iflag = u32::from_le_bytes(p.termios[0..4].try_into().unwrap());
     let lflag = u32::from_le_bytes(p.termios[12..16].try_into().unwrap());
     let canon = lflag & ICANON != 0;
@@ -272,13 +520,21 @@ fn input_bytes(p: &mut Pty, data: &[u8]) -> usize {
         if lflag & ISIG != 0 {
             let mut cc = [0u8; 19];
             cc.copy_from_slice(&p.termios[17..36]);
-            if b == cc[VINTR] || b == cc[VQUIT] || b == cc[VSUSP] {
-                // No signal delivery in this build; echo ^C/^\ and drop.
+            let tag = if b == cc[VINTR] {
+                Some((linux::SIGINT, b'C'))
+            } else if b == cc[VQUIT] {
+                Some((linux::SIGQUIT, b'\\'))
+            } else if b == cc[VSUSP] && lflag & IEXTEN != 0 {
+                Some((linux::SIGTSTP, b'Z'))
+            } else {
+                None
+            };
+            if let Some((sig, tag)) = tag {
                 if lflag & ECHO != 0 {
                     push_out(p, b'^');
-                    let tag = if b == cc[VINTR] { b'C' } else if b == cc[VQUIT] { b'\\' } else { b'Z' };
                     push_out(p, tag);
                 }
+                actions.push(signal_target(p), sig as u8);
                 used += 1;
                 continue;
             }
@@ -370,14 +626,14 @@ pub fn readiness(id: u8, master: bool) -> Option<Readiness> {
     if master {
         Some(Readiness {
             readable: !p.out.is_empty(),
-            writable: p.master_refs > 0 && p.line.len() < LINE_MAX,
-            hup: p.slave_refs == 0 && p.out.is_empty(),
+            writable: p.master_refs > 0 && p.line.len() < LINE_MAX && !p.hung_up,
+            hup: p.hung_up || (p.slave_refs == 0 && p.out.is_empty()),
         })
     } else {
         Some(Readiness {
-            readable: !p.ready.is_empty() || p.eof_pending,
-            writable: p.slave_refs > 0 && p.out.len() < QUEUE,
-            hup: p.master_refs == 0 && p.ready.is_empty(),
+            readable: !p.ready.is_empty() || p.eof_pending || p.hung_up,
+            writable: p.slave_refs > 0 && p.out.len() < QUEUE && !p.hung_up,
+            hup: p.master_refs == 0 || p.hung_up,
         })
     }
 }
@@ -410,7 +666,7 @@ pub unsafe fn read(
     loop {
         let mut n: Option<usize> = None;
         let mut gone = false;
-        let mut waiter = 0u32;
+        let mut hung = false;
         {
             let _g = PTY_LOCK.lock();
             if let Some(Some(p)) = PTYS.get_mut(id as usize) {
@@ -418,6 +674,7 @@ pub unsafe fn read(
                     if master {
                         if p.out.is_empty() {
                             gone = p.slave_refs == 0;
+                            hung = p.hung_up;
                         } else {
                             let count = out.len().min(p.out.len());
                             for i in 0..count {
@@ -429,14 +686,13 @@ pub unsafe fn read(
                     } else {
                         n = take_ready(p, out);
                         gone = p.master_refs == 0;
+                        hung = p.hung_up;
                     }
-                    if n.is_none() && !gone {
+                    if n.is_none() && !gone && !hung {
                         if master {
                             p.rwait_master = crate::sched::current_pid();
-                            waiter = p.rwait_master;
                         } else {
                             p.rwait_slave = crate::sched::current_pid();
-                            waiter = p.rwait_slave;
                         }
                     }
                 } else {
@@ -453,14 +709,19 @@ pub unsafe fn read(
             if linux::write_user(pml4, va, &out[..count]).is_err() {
                 return EFAULT as i64;
             }
-            let _ = waiter;
             return count as i64;
+        }
+        if hung {
+            return EIO as i64;
         }
         if gone {
             return 0;
         }
         if nonblock {
             return EAGAIN as i64;
+        }
+        if linux::signal_pending() {
+            return EINTR as i64;
         }
         if crate::pit::ticks() >= deadline {
             return EAGAIN as i64;
@@ -475,15 +736,19 @@ pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
         let mut wake = 0u32;
         let mut full = false;
         let mut done = 0usize;
+        let mut actions = Actions::new();
         {
             let _g = PTY_LOCK.lock();
             if let Some(Some(p)) = PTYS.get_mut(id as usize) {
-                if !p.used {
+                if !p.used || p.hung_up {
                     return EIO as i64;
                 }
                 if master {
-                    done = input_bytes(p, data);
+                    done = input_bytes(p, data, &mut actions);
                 } else {
+                    if p.master_refs == 0 {
+                        return EIO as i64;
+                    }
                     if p.out.len() + data.len() > QUEUE {
                         full = true;
                     } else {
@@ -507,6 +772,7 @@ pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
             }
         }
         if done > 0 {
+            actions.send();
             if wake != 0 {
                 crate::sched::wake_task(wake);
             }
@@ -517,6 +783,9 @@ pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
         }
         if nonblock {
             return EAGAIN as i64;
+        }
+        if linux::signal_pending() {
+            return EINTR as i64;
         }
         if crate::pit::ticks() >= deadline {
             return EAGAIN as i64;
@@ -540,118 +809,181 @@ pub unsafe fn readable_count(id: u8, master: bool) -> usize {
 }
 
 /// ioctl on a PTY.  `pml4` is the caller's address space for user copies.
+/// `caller` carries session/process-group identity for job-control ioctls.
 pub unsafe fn ioctl(
     id: u8,
     master: bool,
     cmd: u32,
     arg: u64,
     pml4: u64,
+    caller: Caller,
 ) -> Result<i64, i32> {
-    let _g = PTY_LOCK.lock();
-    let p = match PTYS.get_mut(id as usize) {
-        Some(Some(p)) if p.used => p,
-        _ => return Err(ENOTTY),
-    };
-    match cmd {
-        TCGETS => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            linux::write_user(pml4, arg, &p.termios).map_err(|_| EFAULT)?;
-            Ok(0)
-        }
-        TCSETS | TCSETSW | TCSETSF => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let mut t = [0u8; 36];
-            linux::copy_from_user(pml4, arg, &mut t).map_err(|_| EFAULT)?;
-            p.termios = t;
-            if cmd == TCSETSF {
-                p.line.clear();
-                p.ready.clear();
-                p.eof_pending = false;
-            }
-            Ok(0)
-        }
-        TCFLSH => {
-            match arg as i32 {
-                0 => p.line.clear(),
-                1 => p.out.clear(),
-                2 => {
-                    p.line.clear();
-                    p.out.clear();
+    let mut actions = Actions::new();
+    let result = {
+        let _g = PTY_LOCK.lock();
+        let p = match PTYS.get_mut(id as usize) {
+            Some(Some(p)) if p.used => p,
+            _ => return Err(ENOTTY),
+        };
+        match cmd {
+            TCGETS => {
+                if arg == 0 {
+                    return Err(EFAULT);
                 }
-                _ => return Err(EINVAL),
+                linux::write_user(pml4, arg, &p.termios).map_err(|_| EFAULT)?;
+                Ok(0)
             }
-            Ok(0)
+            TCSETS | TCSETSW | TCSETSF => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let mut t = [0u8; 36];
+                linux::copy_from_user(pml4, arg, &mut t).map_err(|_| EFAULT)?;
+                p.termios = t;
+                if cmd == TCSETSF {
+                    p.line.clear();
+                    p.ready.clear();
+                    p.eof_pending = false;
+                }
+                Ok(0)
+            }
+            TCFLSH => {
+                match arg as i32 {
+                    0 => p.line.clear(),
+                    1 => p.out.clear(),
+                    2 => {
+                        p.line.clear();
+                        p.out.clear();
+                    }
+                    _ => return Err(EINVAL),
+                }
+                Ok(0)
+            }
+            TIOCGWINSZ => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                linux::write_user(pml4, arg, &p.winsize).map_err(|_| EFAULT)?;
+                Ok(0)
+            }
+            TIOCSWINSZ => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let mut w = [0u8; 8];
+                linux::copy_from_user(pml4, arg, &mut w).map_err(|_| EFAULT)?;
+                if w != p.winsize {
+                    p.winsize = w;
+                    actions.push(signal_target(p), linux::SIGWINCH as u8);
+                }
+                Ok(0)
+            }
+            TIOCGPGRP => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                linux::write_user(pml4, arg, &p.fg_pgrp.to_le_bytes()).map_err(|_| EFAULT)?;
+                Ok(0)
+            }
+            TIOCSPGRP => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let mut b = [0u8; 4];
+                linux::copy_from_user(pml4, arg, &mut b).map_err(|_| EFAULT)?;
+                let pgrp = u32::from_le_bytes(b);
+                if pgrp != 0 {
+                    // The group leader of `pgrp` must exist and name itself as
+                    // its process group, and (once a session owns the tty) it
+                    // must belong to that session.
+                    let valid = sched::task_mut(pgrp).is_some() && sched::get_pgid(pgrp) == pgrp;
+                    if !valid {
+                        return Err(EPERM);
+                    }
+                    if p.sid != 0 && sched::get_session(pgrp) != p.sid {
+                        return Err(EPERM);
+                    }
+                }
+                p.fg_pgrp = pgrp;
+                Ok(0)
+            }
+            TIOCSCTTY => {
+                if !caller.leader || caller.sid == 0 {
+                    return Err(EPERM);
+                }
+                if p.sid != 0 && p.sid != caller.sid {
+                    return Err(EPERM);
+                }
+                if p.hung_up {
+                    return Err(ENOTTY);
+                }
+                p.sid = caller.sid;
+                p.fg_pgrp = caller.pgrp;
+                // A session owns at most one controlling terminal.
+                for i in 0..MAX_PTYS {
+                    if i != id as usize {
+                        if let Some(Some(q)) = PTYS.get_mut(i) {
+                            if q.used && q.sid == caller.sid {
+                                q.sid = 0;
+                                q.fg_pgrp = 0;
+                            }
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            TIOCNOTTY => {
+                if caller.sid == 0 || p.sid != caller.sid {
+                    return Err(ENOTTY);
+                }
+                // POSIX: a session leader's release sends SIGHUP/SIGCONT to
+                // the former foreground group.  Other members detach the
+                // session's terminal silently.
+                let old_fg = p.fg_pgrp;
+                p.sid = 0;
+                p.fg_pgrp = 0;
+                if caller.leader {
+                    let target = if old_fg != 0 { old_fg } else { caller.sid };
+                    actions.push(target, linux::SIGHUP as u8);
+                    actions.push(target, linux::SIGCONT as u8);
+                }
+                Ok(0)
+            }
+            TIOCGPTN => {
+                if !master {
+                    return Err(ENOTTY);
+                }
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let n = (id as u32).to_le_bytes();
+                linux::write_user(pml4, arg, &n).map_err(|_| EFAULT)?;
+                Ok(0)
+            }
+            TIOCSPTLCK => {
+                if !master {
+                    return Err(ENOTTY);
+                }
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let mut b = [0u8; 4];
+                linux::copy_from_user(pml4, arg, &mut b).map_err(|_| EFAULT)?;
+                p.locked = i32::from_le_bytes(b) != 0;
+                Ok(0)
+            }
+            FIONREAD => {
+                if arg == 0 {
+                    return Err(EFAULT);
+                }
+                let n = if master { p.out.len() } else { p.ready.len() };
+                let b = (n as i32).to_le_bytes();
+                linux::write_user(pml4, arg, &b).map_err(|_| EFAULT)?;
+                Ok(0)
+            }
+            _ => Err(ENOTTY),
         }
-        TIOCGWINSZ => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            linux::write_user(pml4, arg, &p.winsize).map_err(|_| EFAULT)?;
-            Ok(0)
-        }
-        TIOCSWINSZ => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let mut w = [0u8; 8];
-            linux::copy_from_user(pml4, arg, &mut w).map_err(|_| EFAULT)?;
-            p.winsize = w;
-            // SIGWINCH would be sent to p.pgrp here; signals are owned by
-            // another agent in this build.
-            Ok(0)
-        }
-        TIOCGPGRP => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            linux::write_user(pml4, arg, &p.pgrp.to_le_bytes()).map_err(|_| EFAULT)?;
-            Ok(0)
-        }
-        TIOCSPGRP => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let mut b = [0u8; 4];
-            linux::copy_from_user(pml4, arg, &mut b).map_err(|_| EFAULT)?;
-            p.pgrp = u32::from_le_bytes(b);
-            Ok(0)
-        }
-        TIOCGPTN => {
-            if !master {
-                return Err(ENOTTY);
-            }
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let n = (id as u32).to_le_bytes();
-            linux::write_user(pml4, arg, &n).map_err(|_| EFAULT)?;
-            Ok(0)
-        }
-        TIOCSPTLCK => {
-            if !master {
-                return Err(ENOTTY);
-            }
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let mut b = [0u8; 4];
-            linux::copy_from_user(pml4, arg, &mut b).map_err(|_| EFAULT)?;
-            p.locked = i32::from_le_bytes(b) != 0;
-            Ok(0)
-        }
-        FIONREAD => {
-            if arg == 0 {
-                return Err(EFAULT);
-            }
-            let n = if master { p.out.len() } else { p.ready.len() };
-            let b = (n as i32).to_le_bytes();
-            linux::write_user(pml4, arg, &b).map_err(|_| EFAULT)?;
-            Ok(0)
-        }
-        _ => Err(ENOTTY),
-    }
+    };
+    actions.send();
+    result
 }

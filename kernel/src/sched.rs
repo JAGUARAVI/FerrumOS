@@ -41,6 +41,11 @@ pub const TASK_RUNNING: u8 = 2;
 pub const TASK_BLOCKED: u8 = 3;
 pub const TASK_SLEEPING: u8 = 4;
 pub const TASK_ZOMBIE: u8 = 5;
+/// Job-control stop (SIGSTOP/SIGTSTP/SIGTTIN/SIGTTOU with the default action).
+/// A stopped task keeps its user context and becomes runnable again on
+/// SIGCONT.  It is not a zombie: wait4 reports it with WIFSTOPPED, and it stays
+/// waitable.
+pub const TASK_STOPPED: u8 = 6;
 
 pub const WAIT_NONE: u8 = 0;
 pub const WAIT_INPUT: u8 = 1;
@@ -166,6 +171,17 @@ pub struct Task {
     pub group_gen: u32,
     /// Linux process group id (0 for kernel/native tasks).
     pub pgid: u32,
+    /// POSIX session id (0 for kernel/native tasks; a Linux task spawned by
+    /// the shell starts in its own session).
+    pub session: u32,
+    /// Signal that stopped this task (0 while running).
+    pub stop_sig: u8,
+    /// 1 until the stopped state has been reported to the parent by wait4.
+    pub stop_unreported: u8,
+    /// 1 once the task resumed from SIGCONT and the parent has not yet seen
+    /// the WIFCONTINUED event.
+    pub cont_unreported: u8,
+    pub _pad7: u8,
     /// UNIX DAC credentials (uid/gid families, supplementary groups, umask).
     pub cred: crate::cred::Cred,
     /// Linux termination signal, 0 when the task exited normally.
@@ -237,6 +253,11 @@ impl Task {
             fpu_active: 0,
             group_gen: 0,
             pgid: 0,
+            session: 0,
+            stop_sig: 0,
+            stop_unreported: 0,
+            cont_unreported: 0,
+            _pad7: 0,
             cred: crate::cred::Cred::ROOT,
             exit_sig: 0,
             vfork_done: 0,
@@ -791,6 +812,9 @@ pub unsafe fn schedule() {
     // Draining here (before taking it) keeps kills prompt even when no timer
     // tick intervenes.  Callers must not hold SCHED_LOCK.
     drain_deferred_wakes();
+    // PTY hangup events are produced from descriptor teardown, which may run
+    // under SCHED_LOCK.  Deliver the SIGHUP/SIGCONT work here, outside it.
+    crate::linux::drain_pty_events();
     let flags = cpu::save_and_disable();
     if !ready() {
         cpu::restore_flags(flags);
@@ -1082,6 +1106,10 @@ unsafe fn init_task(
     (*t).fpu_active = 0;
     (*t).group_gen = NEXT_GROUP_GEN.fetch_add(1, Ordering::Relaxed);
     (*t).pgid = slot as u32;
+    (*t).session = 0;
+    (*t).stop_sig = 0;
+    (*t).stop_unreported = 0;
+    (*t).cont_unreported = 0;
     (*t).cred = crate::cred::Cred::ROOT;
     (*t).exit_sig = 0;
     (*t).vfork_done = 0;
@@ -1212,6 +1240,7 @@ pub unsafe fn wake_task(pid: u32) -> bool {
         if (*t).state == TASK_ZOMBIE
             || (*t).state == TASK_RUNNING
             || (*t).state == TASK_READY
+            || (*t).state == TASK_STOPPED
             || t == current()
         {
             return false;
@@ -1557,6 +1586,12 @@ pub extern "C" fn kthread_bootstrap() -> ! {
 
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = current();
+    // A Linux session leader's controlling terminal is hung up before the
+    // descriptor table (and with it a PTY master) is torn down.  The deferred
+    // event is signalled by the scheduler's PTY drain.
+    if (*t).abi == crate::linux::ABI_LINUX {
+        crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
+    }
     // POSIX record locks die with the thread group.  flock descriptions are
     // released by their final open_put below.
     crate::locks::release_task((*t).tgid);
@@ -1664,6 +1699,9 @@ unsafe fn reap_dead_threads() {
 pub fn kill_current(code: i32) -> ! {
     unsafe {
         let t = current();
+        if (*t).abi == crate::linux::ABI_LINUX {
+            crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
+        }
         {
             let _g = SCHED_LOCK.lock();
             (*t).state = TASK_ZOMBIE;
@@ -1683,7 +1721,8 @@ pub fn kill(pid: u32, code: i32) -> bool {
             return false;
         }
         let t = &mut TASKS[pid as usize] as *mut Task;
-        let mut parent = 0;
+        let parent;
+        let mut hook: Option<(u32, u32, u8)> = None;
         {
             let _g = SCHED_LOCK.lock();
             if (*t).used == 0
@@ -1694,12 +1733,18 @@ pub fn kill(pid: u32, code: i32) -> bool {
             {
                 return false;
             }
+            if (*t).abi == crate::linux::ABI_LINUX {
+                hook = Some(((*t).tgid, (*t).session, (*t).thread));
+            }
             remove_from_queues_locked(t);
             (*t).state = TASK_ZOMBIE;
             (*t).exit_code = code;
             (*t).exit_sig = 0;
             (*t).vfork_done = 1;
             parent = (*t).parent;
+        }
+        if let Some((tgid, sid, thread)) = hook {
+            crate::linux::on_task_exit(tgid, sid, thread);
         }
         wake_parent(parent);
         return true;
@@ -1784,6 +1829,10 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         (*t).rsp = 0;
         (*t).exit_sig = 0;
         (*t).pgid = 0;
+        (*t).session = 0;
+        (*t).stop_sig = 0;
+        (*t).stop_unreported = 0;
+        (*t).cont_unreported = 0;
     }
 
     // Kernel-stack PTEs are not global: unmap under the scheduler lock, then
@@ -1895,6 +1944,189 @@ pub unsafe fn get_pgid(pid: u32) -> u32 {
     }
 }
 
+pub unsafe fn set_session(pid: u32, sid: u32) {
+    if let Some(t) = task_mut(pid) {
+        (*t).session = sid;
+    }
+}
+
+/// Raw session id read; like `get_pgid` this is a single word that callers
+/// (the PTY layer) inspect without taking `SCHED_LOCK`.
+pub unsafe fn get_session(pid: u32) -> u32 {
+    match task_mut(pid) {
+        Some(t) => (*t).session,
+        None => 0,
+    }
+}
+
+/// Notify a parent that a child changed state (stop/continue/exit).
+unsafe fn notify_parent(parent: u32) {
+    if parent != 0 {
+        wake_parent(parent);
+        smp::kick_idle_cpus();
+    }
+}
+
+/// Stop `pid` with a job-control signal.  Returns false when the target is
+/// already stopped, a zombie, or the calling task itself (self-stops are
+/// applied on the syscall-return path, where the caller can block safely).
+pub unsafe fn job_stop_task(pid: u32, sig: u8) -> bool {
+    if pid as usize >= MAX_TASKS {
+        return false;
+    }
+    let t = &mut TASKS[pid as usize] as *mut Task;
+    let parent;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*t).used == 0
+            || (*t).state == TASK_ZOMBIE
+            || (*t).state == TASK_STOPPED
+            || t == current()
+            || is_idle_task(t)
+        {
+            return false;
+        }
+        remove_from_queues_locked(t);
+        (*t).state = TASK_STOPPED;
+        (*t).stop_sig = sig;
+        (*t).stop_unreported = 1;
+        (*t).cont_unreported = 0;
+        (*t).wake_tick = 0;
+        (*t).wait_kind = WAIT_NONE;
+        parent = (*t).parent;
+    }
+    notify_parent(parent);
+    true
+}
+
+/// Resume `pid` after SIGCONT.  Returns true when the task was stopped.
+pub unsafe fn job_continue_task(pid: u32) -> bool {
+    if pid as usize >= MAX_TASKS {
+        return false;
+    }
+    let t = &mut TASKS[pid as usize] as *mut Task;
+    let parent;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*t).used == 0
+            || (*t).state == TASK_ZOMBIE
+            || (*t).state != TASK_STOPPED
+            || t == current()
+        {
+            return false;
+        }
+        (*t).stop_sig = 0;
+        (*t).cont_unreported = 1;
+        (*t).state = TASK_READY;
+        if (*t).on_cpu < 0 {
+            enqueue_locked(t);
+        }
+        parent = (*t).parent;
+    }
+    notify_parent(parent);
+    true
+}
+
+/// Stop the current task and schedule away.  Returns after SIGCONT has made
+/// the task runnable again.  Called from the syscall-return signal path and
+/// from the PTY background-job gate (never with a lock held).
+pub unsafe fn job_stop_current(sig: u8) {
+    let t = current();
+    if t.is_null() {
+        return;
+    }
+    let parent;
+    {
+        let _g = SCHED_LOCK.lock();
+        if (*t).used == 0 || (*t).state == TASK_ZOMBIE || (*t).state == TASK_STOPPED {
+            return;
+        }
+        remove_from_queues_locked(t);
+        (*t).state = TASK_STOPPED;
+        (*t).stop_sig = sig;
+        (*t).stop_unreported = 1;
+        (*t).cont_unreported = 0;
+        (*t).wake_tick = 0;
+        (*t).wait_kind = WAIT_NONE;
+        parent = (*t).parent;
+    }
+    notify_parent(parent);
+    schedule();
+}
+
+/// Report and clear a queued stop/continue event for a child.  Exit events
+/// come from `find_zombie_child`; stop and continue are only visible with the
+/// matching wait4 option.
+pub const WAIT_EVENT_EXIT: u8 = 0;
+pub const WAIT_EVENT_STOP: u8 = 1;
+pub const WAIT_EVENT_CONTINUE: u8 = 2;
+
+#[derive(Clone, Copy)]
+pub struct ChildEvent {
+    pub pid: u32,
+    pub code: i32,
+    pub sig: u8,
+    pub kind: u8,
+}
+
+pub unsafe fn find_child_event(
+    parent: u32,
+    want_pid: i32,
+    want_pgid: i32,
+    want_stop: bool,
+    want_cont: bool,
+) -> Option<ChildEvent> {
+    let _g = SCHED_LOCK.lock();
+    // Exits always win: a zombie's earlier stop event must not shadow it.
+    for i in 0..MAX_TASKS {
+        let t = &TASKS[i];
+        if t.state == TASK_ZOMBIE && child_matches(t, parent, want_pid, want_pgid) {
+            return Some(ChildEvent {
+                pid: t.id,
+                code: t.exit_code,
+                sig: t.exit_sig,
+                kind: WAIT_EVENT_EXIT,
+            });
+        }
+    }
+    if want_stop {
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i];
+            if t.state == TASK_STOPPED
+                && t.stop_unreported != 0
+                && child_matches(t, parent, want_pid, want_pgid)
+            {
+                t.stop_unreported = 0;
+                return Some(ChildEvent {
+                    pid: t.id,
+                    code: 0,
+                    sig: t.stop_sig,
+                    kind: WAIT_EVENT_STOP,
+                });
+            }
+        }
+    }
+    if want_cont {
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i];
+            if t.cont_unreported != 0
+                && t.state != TASK_STOPPED
+                && t.state != TASK_ZOMBIE
+                && child_matches(t, parent, want_pid, want_pgid)
+            {
+                t.cont_unreported = 0;
+                return Some(ChildEvent {
+                    pid: t.id,
+                    code: 0,
+                    sig: 0,
+                    kind: WAIT_EVENT_CONTINUE,
+                });
+            }
+        }
+    }
+    None
+}
+
 pub unsafe fn set_sig_state(pid: u32, p: u64) {
     if let Some(t) = task_mut(pid) {
         (*t).sig_state = p;
@@ -1915,13 +2147,17 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
         return false;
     }
     let t = &mut TASKS[pid as usize] as *mut Task;
-    let mut parent = 0;
+    let parent;
+    let mut hook: Option<(u32, u32, u8)> = None;
     {
         let _g = SCHED_LOCK.lock();
         if (*t).used == 0 || (*t).state == TASK_ZOMBIE || t == current() {
             return false;
         }
         let tgid = (*t).tgid;
+        if (*t).abi == crate::linux::ABI_LINUX && (*t).thread == 0 {
+            hook = Some((tgid, (*t).session, 0));
+        }
         for i in 0..MAX_TASKS {
             let c = &mut TASKS[i] as *mut Task;
             if (*c).used == 0
@@ -1946,6 +2182,9 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
         }
         parent = (*t).parent;
         DEAD_THREADS.store(true, Ordering::Relaxed);
+    }
+    if let Some((tgid, sid, thread)) = hook {
+        crate::linux::on_task_exit(tgid, sid, thread);
     }
     wake_parent(parent);
     true
@@ -2075,6 +2314,7 @@ pub fn state_name(s: u8) -> &'static str {
         TASK_BLOCKED => "blocked",
         TASK_SLEEPING => "sleep",
         TASK_ZOMBIE => "zombie",
+        TASK_STOPPED => "stopped",
         _ => "?",
     }
 }

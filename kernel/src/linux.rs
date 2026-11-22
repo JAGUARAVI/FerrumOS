@@ -997,6 +997,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
         (*t).pgid = pid;
+        (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
         // Exec-style inheritance: keep non-CLOEXEC descriptors.
         let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
@@ -1069,6 +1070,7 @@ pub unsafe fn spawn_dynamic_ex(
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
         (*t).pgid = pid;
+        (*t).session = pid;
         (*t).sig_state = alloc_sig_state();
         let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         sched::inherit_fd_table(src, t);
@@ -1518,6 +1520,12 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
         }
         crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
             let master = kind == crate::pipe::FD_PTY_MASTER;
+            if !master {
+                let gate = pty_background_gate(id, true);
+                if gate < 0 {
+                    return gate;
+                }
+            }
             let n = len.min(4096);
             let mut data = alloc::vec![0u8; n];
             if copy_from_user(pml4, ptr, &mut data).is_err() {
@@ -1732,6 +1740,12 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
         }
         crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
             let master = kind == crate::pipe::FD_PTY_MASTER;
+            if !master {
+                let gate = pty_background_gate(id, false);
+                if gate < 0 {
+                    return gate;
+                }
+            }
             let mut buf = [0u8; 4096];
             let n = len.min(buf.len());
             crate::pty::read(id, master, &mut buf[..n], pml4, ptr, nb)
@@ -2625,6 +2639,31 @@ const O_NONBLOCK: u64 = 0x800;
 const O_DIRECTORY: u64 = 0x10000;
 const O_NOFOLLOW: u64 = 0x20000;
 const O_CLOEXEC: u64 = 0x80000;
+const O_NOCTTY: u64 = 0x100;
+
+/// Session id of the current Linux thread group (0 for native/kernel tasks).
+unsafe fn current_session_id() -> u32 {
+    sched::get_session(sched::current_tgid())
+}
+
+/// POSIX controlling-terminal acquisition on open(2): a session leader that
+/// has no controlling terminal acquires one when it opens a tty without
+/// O_NOCTTY.  A tty owned by another session is never stolen this way.
+unsafe fn maybe_acquire_ctty(id: u8, flags: u64) {
+    if flags & O_NOCTTY != 0 {
+        return;
+    }
+    let t = sched::current();
+    let tgid = (*t).tgid;
+    let sid = (*t).session;
+    if sid == 0 || sid != tgid {
+        return;
+    }
+    if crate::pty::session_ctty(sid).is_some() {
+        return;
+    }
+    let _ = crate::pty::set_ctty(id, sid, sched::get_pgid(tgid));
+}
 
 unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -> i64 {
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -2660,12 +2699,20 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
-        return install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
+        let fd = install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
+        if fd >= 0 {
+            maybe_acquire_ctty(id, flags);
+        }
+        return fd;
     }
     if let Some(rest) = path.strip_prefix("/dev/pts/") {
         if let Ok(num) = rest.parse::<u8>() {
             if crate::pty::open_slave(num) {
-                return install_kind(crate::pipe::FD_PTY_SLAVE, num, 0, status, ce);
+                let fd = install_kind(crate::pipe::FD_PTY_SLAVE, num, 0, status, ce);
+                if fd >= 0 {
+                    maybe_acquire_ctty(num, flags);
+                }
+                return fd;
             }
             return ENOENT as i64;
         }
@@ -2717,8 +2764,17 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
                 return ENODEV as i64;
             };
             if d.role == crate::devfs::ROLE_TTY {
-                // No controlling-terminal concept exists yet; do not fake it.
-                return ENXIO as i64;
+                // /dev/tty resolves to the caller's controlling terminal.
+                // Without one, POSIX requires ENXIO (unchanged for tasks that
+                // never acquired a PTY).
+                let sid = current_session_id();
+                let Some((pty_id, _fg)) = crate::pty::session_ctty(sid) else {
+                    return ENXIO as i64;
+                };
+                if !crate::pty::open_slave(pty_id) {
+                    return ENXIO as i64;
+                }
+                return install_kind(crate::pipe::FD_PTY_SLAVE, pty_id, 0, status, ce);
             }
             if d.role == crate::devfs::ROLE_DIR {
                 return EISDIR as i64;
@@ -7528,10 +7584,22 @@ fn write_timespec(pml4: u64, ptr: u64, ms: u64) -> Result<(), i64> {
     Ok(())
 }
 
-fn sleep_ms_bounded(ms: u64) {
-    // Cap a single sleep so a bogus request cannot pin a task for years; the
-    // timer tick still wakes the scheduler throughout.
-    sched::sleep_ms(ms.min(24 * 60 * 60 * 1000));
+/// Sleep up to `ms`, waking early when a signal is pending.  Returns true when
+/// the full interval elapsed, false when interrupted (the caller returns
+/// EINTR so `deliver_pending` can run).  Chunked through `sleep_ms` so a lost
+/// wakeup still re-checks the clock.
+fn sleep_ms_interruptible(ms: u64) -> bool {
+    let deadline = crate::pit::ticks().saturating_add(ms);
+    loop {
+        if signal_pending() {
+            return false;
+        }
+        let now = crate::pit::ticks();
+        if now >= deadline {
+            return true;
+        }
+        sched::sleep_ms((deadline - now).min(10));
+    }
 }
 
 fn sys_nanosleep(r: &LinuxRegs) -> i64 {
@@ -7542,12 +7610,16 @@ fn sys_nanosleep(r: &LinuxRegs) -> i64 {
     };
     let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
     let start = crate::pit::uptime_ms();
-    sleep_ms_bounded(ms);
+    let complete = sleep_ms_interruptible(ms.min(24 * 60 * 60 * 1000));
     let elapsed = crate::pit::uptime_ms().saturating_sub(start);
     if let Err(e) = write_timespec(pml4, r.rsi, ms.saturating_sub(elapsed)) {
         return e;
     }
-    0
+    if complete {
+        0
+    } else {
+        EINTR as i64
+    }
 }
 
 fn sys_clock_nanosleep(r: &LinuxRegs) -> i64 {
@@ -7561,7 +7633,9 @@ fn sys_clock_nanosleep(r: &LinuxRegs) -> i64 {
     if r.rsi & TIMER_ABSTIME != 0 {
         ms = ms.saturating_sub(clock_ms(r.rdi));
     }
-    sleep_ms_bounded(ms);
+    if !sleep_ms_interruptible(ms) {
+        return EINTR as i64;
+    }
     0
 }
 
@@ -7777,7 +7851,15 @@ fn sys_ioctl(r: &LinuxRegs) -> i64 {
             match kind {
                 crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
                     let master = kind == crate::pipe::FD_PTY_MASTER;
-                    match crate::pty::ioctl(id, master, cmd, r.rdx, pml4) {
+                    let t = sched::current();
+                    let tgid = (*t).tgid;
+                    let sid = (*t).session;
+                    let caller = crate::pty::Caller {
+                        sid,
+                        pgrp: sched::get_pgid(tgid),
+                        leader: sid != 0 && sid == tgid,
+                    };
+                    match crate::pty::ioctl(id, master, cmd, r.rdx, pml4, caller) {
                         Ok(v) => v,
                         Err(e) => e as i64,
                     }
@@ -8043,26 +8125,27 @@ fn sys_arch_prctl(r: &LinuxRegs) -> i64 {
 // ---------------------------------------------------------------------------
 
 const SIG_MAX: usize = 65;
-const SIGHUP: u64 = 1;
-const SIGINT: u64 = 2;
-const SIGILL: u64 = 4;
-const SIGTRAP: u64 = 5;
-const SIGABRT: u64 = 6;
-const SIGBUS: u64 = 7;
-const SIGFPE: u64 = 8;
-const SIGKILL: u64 = 9;
-const SIGUSR1: u64 = 10;
-const SIGSEGV: u64 = 11;
-const SIGPIPE: u64 = 13;
-const SIGTERM: u64 = 15;
-const SIGCHLD: u64 = 17;
-const SIGCONT: u64 = 18;
-const SIGSTOP: u64 = 19;
-const SIGTSTP: u64 = 20;
-const SIGTTIN: u64 = 21;
-const SIGTTOU: u64 = 22;
-const SIGURG: u64 = 23;
-const SIGWINCH: u64 = 28;
+pub(crate) const SIGHUP: u64 = 1;
+pub(crate) const SIGINT: u64 = 2;
+pub(crate) const SIGILL: u64 = 4;
+pub(crate) const SIGTRAP: u64 = 5;
+pub(crate) const SIGABRT: u64 = 6;
+pub(crate) const SIGBUS: u64 = 7;
+pub(crate) const SIGFPE: u64 = 8;
+pub(crate) const SIGKILL: u64 = 9;
+pub(crate) const SIGUSR1: u64 = 10;
+pub(crate) const SIGSEGV: u64 = 11;
+pub(crate) const SIGPIPE: u64 = 13;
+pub(crate) const SIGTERM: u64 = 15;
+pub(crate) const SIGCHLD: u64 = 17;
+pub(crate) const SIGCONT: u64 = 18;
+pub(crate) const SIGSTOP: u64 = 19;
+pub(crate) const SIGTSTP: u64 = 20;
+pub(crate) const SIGTTIN: u64 = 21;
+pub(crate) const SIGTTOU: u64 = 22;
+pub(crate) const SIGURG: u64 = 23;
+pub(crate) const SIGWINCH: u64 = 28;
+pub(crate) const SIGQUIT: u64 = 3;
 
 /// Kernel-side `struct sigaction` (x86_64 glibc layout: 32 bytes).
 #[repr(C)]
@@ -8192,13 +8275,106 @@ pub unsafe fn on_child_exit(parent: u32) {
     }
 }
 
-fn signal_pending() -> bool {
+pub fn signal_pending() -> bool {
     unsafe {
         match current_sig() {
             Some(s) => s.pending & !s.blocked != 0,
             None => false,
         }
     }
+}
+
+fn is_job_stop(sig: u64) -> bool {
+    matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+fn job_stop_mask() -> u64 {
+    sig_bit(SIGSTOP) | sig_bit(SIGTSTP) | sig_bit(SIGTTIN) | sig_bit(SIGTTOU)
+}
+
+/// Send `sig` to every Linux process-group leader whose pgid is `pgid`.
+/// Used by the line discipline and the terminal hangup path.  `pgid == 0`
+/// is a no-op (a terminal with no foreground group).
+pub fn signal_pgrp(pgid: u32, sig: u64) -> usize {
+    if pgid == 0 || sig == 0 || sig >= SIG_MAX as u64 {
+        return 0;
+    }
+    let mut n = 0;
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0
+                || (*t).abi != ABI_LINUX
+                || (*t).thread != 0
+                || (*t).pgid != pgid
+            {
+                continue;
+            }
+            if queue_signal((*t).id, sig, false) >= 0 {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+/// Background terminal I/O gate.  A process whose process group is not the
+/// terminal's foreground group is sent SIGTTIN (read) or SIGTTOU (write with
+/// TOSTOP).  With the default action it stops here; after SIGCONT the check is
+/// retried.  A blocked or ignored SIGTTIN makes the read fail with EIO; a
+/// blocked/ignored SIGTTOU lets the write proceed (POSIX).
+fn pty_background_gate(id: u8, is_write: bool) -> i64 {
+    unsafe {
+        let tgid = sched::current_tgid();
+        let my_pgrp = sched::get_pgid(tgid);
+        loop {
+            let Some((_sid, fg)) = crate::pty::job_info(id) else {
+                return 0;
+            };
+            if fg == 0 || my_pgrp == 0 || fg == my_pgrp {
+                return 0;
+            }
+            let sig = if is_write { SIGTTOU } else { SIGTTIN };
+            if is_write && !crate::pty::tostop(id) {
+                return 0;
+            }
+            let owner = sig_owner();
+            let p = (*owner).sig_state;
+            if p != 0 {
+                let st = &*(p as *const SigState);
+                let blocked = st.blocked & sig_bit(sig) != 0;
+                let handler = st.actions[sig as usize].handler;
+                if blocked || handler == 1 {
+                    return if is_write { 0 } else { EIO as i64 };
+                }
+                if handler != 0 {
+                    let _ = queue_signal(sched::current_tgid(), sig, false);
+                    return EINTR as i64;
+                }
+            }
+            sched::job_stop_current(sig as u8);
+        }
+    }
+}
+
+/// Consume deferred PTY hangups.  Called from `sched::schedule` and at the
+/// end of every Linux syscall, always without `SCHED_LOCK` or `PTY_LOCK`.
+pub fn drain_pty_events() {
+    while let Some((pgrp, sid)) = crate::pty::drain_hangup() {
+        let target = if pgrp != 0 { pgrp } else { sid };
+        signal_pgrp(target, SIGHUP);
+        signal_pgrp(target, SIGCONT);
+    }
+}
+
+/// Session-leader teardown hook.  A session leader's exit hangs up its
+/// controlling terminal and clears the association; other threads/members
+/// keep the session id but cannot open `/dev/tty` without a terminal.
+pub unsafe fn on_task_exit(tgid: u32, sid: u32, thread: u8) {
+    if thread != 0 || sid == 0 || sid != tgid {
+        return;
+    }
+    let _ = crate::pty::hangup_for_session(sid);
 }
 
 unsafe fn terminate_current(sig: u64) -> ! {
@@ -8286,6 +8462,12 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
             continue;
         }
         if act.handler == 0 {
+            // Default stop action: actually stop this task until SIGCONT.
+            // A blocked stop signal never reaches this point (ready masks).
+            if is_job_stop(sig) {
+                sched::job_stop_current(sig as u8);
+                continue;
+            }
             if sig_default_ignored(sig) {
                 continue;
             }
@@ -8481,6 +8663,18 @@ fn sys_sigaltstack(_r: &LinuxRegs) -> i64 {
     0
 }
 
+/// Wake every thread of a thread group so blocked syscalls re-check their
+/// pending-signal condition.
+unsafe fn wake_thread_group(leader: *mut sched::Task) {
+    for i in 0..sched::MAX_TASKS {
+        if let Some(c) = sched::task_mut(i as u32) {
+            if (*c).used != 0 && (*c).tgid == (*leader).tgid {
+                sched::wake_sleeper((*c).id);
+            }
+        }
+    }
+}
+
 unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
     if sig == 0 {
         return if sched::task_mut(pid).is_some() { 0 } else { ESRCH as i64 };
@@ -8508,15 +8702,78 @@ unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
         return if ok { 0 } else { ESRCH as i64 };
     }
     let p = (*leader).sig_state;
+    let blocked = if p != 0 {
+        (*(p as *const SigState)).blocked & sig_bit(sig) != 0
+    } else {
+        false
+    };
+    // SIGCONT always resumes a stopped job, whether or not it is blocked or
+    // handled.  It also discards pending stop signals.
+    if sig == SIGCONT {
+        if p != 0 {
+            (*(p as *mut SigState)).pending &= !job_stop_mask();
+        }
+        let resumed = sched::job_continue_task((*leader).id);
+        let handler = if p != 0 {
+            (*(p as *const SigState)).actions[sig as usize].handler
+        } else {
+            0
+        };
+        if handler == 0 || handler == 1 {
+            return 0;
+        }
+        // A handled SIGCONT is delivered normally after the resume.
+        (*(p as *mut SigState)).pending |= sig_bit(sig);
+        wake_thread_group(leader);
+        return 0;
+    }
+    // Terminal stop signals (SIGTSTP/SIGTTIN/SIGTTOU/SIGSTOP) stop the task
+    // immediately when the default action applies.  A blocked stop signal
+    // remains pending; a handled one is delivered through the signal frame.
+    if is_job_stop(sig) {
+        if sig == SIGSTOP {
+            if leader == sched::current() {
+                if p != 0 {
+                    (*(p as *mut SigState)).pending |= sig_bit(sig);
+                }
+                return 0;
+            }
+            sched::job_stop_task((*leader).id, sig as u8);
+            return 0;
+        }
+        let handler = if p != 0 {
+            (*(p as *const SigState)).actions[sig as usize].handler
+        } else {
+            0
+        };
+        if handler == 1 {
+            return 0; // SIG_IGN
+        }
+        if blocked {
+            if p != 0 {
+                (*(p as *mut SigState)).pending |= sig_bit(sig);
+            }
+            return 0;
+        }
+        if handler != 0 {
+            (*(p as *mut SigState)).pending |= sig_bit(sig);
+            wake_thread_group(leader);
+            return 0;
+        }
+        if leader == sched::current() {
+            // Self-stop is applied on the syscall-return path, where the task
+            // can schedule away safely.
+            if p != 0 {
+                (*(p as *mut SigState)).pending |= sig_bit(sig);
+            }
+            return 0;
+        }
+        sched::job_stop_task((*leader).id, sig as u8);
+        return 0;
+    }
     if p != 0 {
         (*(p as *mut SigState)).pending |= sig_bit(sig);
-        for i in 0..sched::MAX_TASKS {
-            if let Some(c) = sched::task_mut(i as u32) {
-                if (*c).used != 0 && (*c).tgid == (*leader).tgid {
-                    sched::wake_sleeper((*c).id);
-                }
-            }
-        }
+        wake_thread_group(leader);
     }
     0
 }
@@ -8589,6 +8846,20 @@ fn sys_getpgid(r: &LinuxRegs) -> i64 {
     }
 }
 
+fn sys_getsid(r: &LinuxRegs) -> i64 {
+    let pid = if r.rdi == 0 {
+        sched::current_tgid()
+    } else {
+        r.rdi as u32
+    };
+    unsafe {
+        if sched::task_mut(pid).is_none() {
+            return ESRCH as i64;
+        }
+        sched::get_session(pid) as i64
+    }
+}
+
 fn sys_setpgid(r: &LinuxRegs) -> i64 {
     let target = if r.rdi == 0 { sched::current_tgid() } else { r.rdi as u32 };
     let pgid = if r.rsi == 0 { target } else { r.rsi as u32 };
@@ -8604,6 +8875,16 @@ fn sys_setpgid(r: &LinuxRegs) -> i64 {
         if pgid != target && sched::task_mut(pgid).is_none() {
             return ESRCH as i64;
         }
+        // A session leader cannot change its process group (POSIX), and a
+        // group in a different session cannot be joined.
+        if (*t).session != 0 {
+            if target == (*t).session {
+                return EPERM as i64;
+            }
+            if pgid != target && sched::get_session(pgid) != (*t).session {
+                return EPERM as i64;
+            }
+        }
         sched::set_pgid(target, pgid);
         0
     }
@@ -8611,8 +8892,24 @@ fn sys_setpgid(r: &LinuxRegs) -> i64 {
 
 fn sys_setsid(_r: &LinuxRegs) -> i64 {
     let tgid = sched::current_tgid();
-    unsafe { sched::set_pgid(tgid, tgid) };
-    tgid as i64
+    unsafe {
+        let Some(t) = sched::task_mut(tgid) else { return ESRCH as i64 };
+        if (*t).abi != ABI_LINUX || (*t).thread != 0 {
+            return ESRCH as i64;
+        }
+        // POSIX: EPERM when the caller is already a process group leader.
+        if (*t).pgid == tgid {
+            return EPERM as i64;
+        }
+        sched::set_pgid(tgid, tgid);
+        sched::set_session(tgid, tgid);
+        // A new session starts with no controlling terminal.  Clear a stale
+        // association if this pid reused a slot owned by an older session.
+        if let Some((id, _)) = crate::pty::session_ctty(tgid) {
+            let _ = crate::pty::release_ctty(id, tgid);
+        }
+        tgid as i64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8789,6 +9086,7 @@ unsafe fn do_fork(
         (*c).brk = (*group).brk;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
+        (*c).session = (*group).session;
         (*c).cwd = (*cur).cwd;
         (*c).cwd_gen = (*cur).cwd_gen;
         (*c).cred = (*cur).cred;
@@ -8857,6 +9155,7 @@ unsafe fn do_vfork(
         (*c).brk = (*group).brk;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
+        (*c).session = (*group).session;
         (*c).cwd = (*cur).cwd;
         (*c).cwd_gen = (*cur).cwd_gen;
         (*c).cred = (*cur).cred;
@@ -9218,11 +9517,11 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
     let infop = r.rdx;
     let options = r.r10 as u32;
     const P_ALL: u32 = 0; const P_PID: u32 = 1; const P_PGID: u32 = 2;
-    const WNOHANG: u32 = 1; const WNOWAIT: u32 = 0x0100_0000;
+    const WNOHANG: u32 = 1; const WSTOPPED: u32 = 2; const WCONTINUED: u32 = 8;
+    const WNOWAIT: u32 = 0x0100_0000;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
-        let pgid = sched::get_pgid(tgid);
         let want_pid: i32 = match idtype {
             P_ALL => -1, P_PID => id as i32, P_PGID => -(id as i32), _ => return EINVAL as i64,
         };
@@ -9230,17 +9529,32 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
         let pml4 = (*me).pml4;
         let start = crate::pit::ticks();
         loop {
-            if let Some(st) = sched::find_zombie_child(tgid, want_pid, want_pgid) {
+            if let Some(ev) = sched::find_child_event(
+                tgid,
+                want_pid,
+                want_pgid,
+                options & WSTOPPED != 0,
+                options & WCONTINUED != 0,
+            ) {
                 if infop != 0 {
                     let mut si = [0u8; 128];
                     si[0..4].copy_from_slice(&(17u32).to_le_bytes());
-                    let code = if st.sig != 0 { 2u32 } else { 1u32 };
+                    let (code, status) = match ev.kind {
+                        sched::WAIT_EVENT_STOP => (5u32, ev.sig as u32),
+                        sched::WAIT_EVENT_CONTINUE => (6u32, SIGCONT as u32),
+                        _ => (
+                            if ev.sig != 0 { 2u32 } else { 1u32 },
+                            if ev.sig != 0 { ev.sig as u32 } else { ev.code as u32 },
+                        ),
+                    };
                     si[8..12].copy_from_slice(&code.to_le_bytes());
-                    si[16..20].copy_from_slice(&(st.pid as u32).to_le_bytes());
-                    si[24..28].copy_from_slice(&(if st.sig != 0 { st.sig as u32 } else { st.code as u32 }).to_le_bytes());
+                    si[16..20].copy_from_slice(&(ev.pid as u32).to_le_bytes());
+                    si[24..28].copy_from_slice(&status.to_le_bytes());
                     if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
                 }
-                if options & WNOWAIT == 0 { sched::reap(st.pid); }
+                if ev.kind == sched::WAIT_EVENT_EXIT && options & WNOWAIT == 0 {
+                    sched::reap(ev.pid);
+                }
                 return 0;
             }
             if !sched::has_live_child(tgid, want_pid, want_pgid) { return ECHILD as i64; }
@@ -9256,6 +9570,9 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_wait4(r: &LinuxRegs) -> i64 {
+    const WNOHANG: u64 = 1;
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
     let pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
@@ -9272,25 +9589,39 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
         };
         let pml4 = (*me).pml4;
         let start = crate::pit::ticks();
+        let want_stop = options & WUNTRACED != 0;
+        let want_cont = options & WCONTINUED != 0;
         loop {
-            if let Some(st) = sched::find_zombie_child(tgid, pid, want_pgid) {
+            if let Some(ev) = sched::find_child_event(
+                tgid, pid, want_pgid, want_stop, want_cont,
+            ) {
                 if status_ptr != 0 {
-                    let status: i32 = if st.sig != 0 {
-                        (st.sig as i32) & 0x7f
-                    } else {
-                        (st.code & 0xff) << 8
+                    let status: i32 = match ev.kind {
+                        sched::WAIT_EVENT_STOP => {
+                            ((ev.sig as i32) & 0xff) << 8 | 0x7f
+                        }
+                        sched::WAIT_EVENT_CONTINUE => 0xffff,
+                        _ => {
+                            if ev.sig != 0 {
+                                (ev.sig as i32) & 0x7f
+                            } else {
+                                (ev.code & 0xff) << 8
+                            }
+                        }
                     };
                     if write_user(pml4, status_ptr, &status.to_le_bytes()).is_err() {
                         return EFAULT as i64;
                     }
                 }
-                sched::reap(st.pid);
-                return st.pid as i64;
+                if ev.kind == sched::WAIT_EVENT_EXIT {
+                    sched::reap(ev.pid);
+                }
+                return ev.pid as i64;
             }
             if !sched::has_live_child(tgid, pid, want_pgid) {
                 return ECHILD as i64;
             }
-            if options & 1 != 0 {
+            if options & WNOHANG != 0 {
                 return 0;
             }
             if signal_pending() {
@@ -9432,6 +9763,7 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
             }
             (*child).brk_start = (*group).brk_start;
             (*child).pgid = (*group).pgid;
+            (*child).session = (*group).session;
             (*child).mmap_next = (*group).mmap_next;
             (*child).cwd = (*cur).cwd;
             (*child).cwd_gen = (*cur).cwd_gen;
@@ -9872,6 +10204,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         111 => unsafe { sched::get_pgid(sched::current_tgid()) as i64 },
         112 => sys_setsid(regs),
         121 => sys_getpgid(regs),
+        124 => sys_getsid(regs),
         131 => sys_sigaltstack(regs),
         186 => sched::current_tid() as i64, // gettid
         202 => sys_futex(regs),
@@ -9920,6 +10253,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             }
         }
     }
+    // Descriptor teardown can defer a terminal hangup while it holds the
+    // scheduler lock; deliver it as soon as the syscall is finished.
+    drain_pty_events();
     ret as u64
 }
 
