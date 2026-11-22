@@ -1,0 +1,2 @@
+This is deliberately not an ELF file.  bash's enable -f must fail through
+dlopen and report an error instead of crashing the shell.

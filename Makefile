@@ -75,7 +75,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
-        test-ptyjob test-dash-job \
+        test-ptyjob test-dash-job test-bash-plugins \
         bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
 
 # ---- primary targets -----------------------------------------------------
@@ -305,6 +305,12 @@ test-linux: $(BIOS_IMG)
 	@set -eu; python3 tests/linux/abi_test.py
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
+
+# Real dynamic host bash + real ELF loadable builtins through `enable -f`
+# (glibc dlopen/dlsym/dlclose) under the FerrumOS Linux ABI, BIOS and UEFI.
+test-bash-plugins: $(BIOS_IMG) $(UEFI_IMG) hostfs
+	@echo "== real bash + loadable builtin test (BIOS + UEFI)"
+	@set -eu; python3 tests/plugins/plugin_test.py
 
 # POSIX controlling terminal + job control (setsid/TIOCSCTTY, fg pgrp,
 # SIGTTIN/SIGTTOU/SIGINT/SIGTSTP/SIGCONT, WUNTRACED/WCONTINUED, hangup).
@@ -591,6 +597,7 @@ help:
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-ptyjob   controlling terminal + job control (PTY, BIOS)"
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
