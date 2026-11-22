@@ -1,0 +1,1870 @@
+//! FerrumOS native D-Bus M1 broker.
+//!
+//! Single-threaded no_std event loop over non-blocking AF_UNIX streams.
+//! Bounded clients, bounded queues, strict wire validation and no panics on
+//! malformed peer input.
+
+#![allow(dead_code)]
+
+use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::conn::Rx;
+use crate::os;
+use crate::wire::{self, Build, Message, Value, MAX_FDS};
+
+pub const BUS_NAME: &str = "org.freedesktop.DBus";
+pub const BUS_PATH: &str = "/org/freedesktop/DBus";
+pub const BUS_IFACE: &str = "org.freedesktop.DBus";
+pub const DEFAULT_GUID: &str = "0123456789abcdef0123456789abcdef";
+
+pub const NAME_FLAG_ALLOW_REPLACEMENT: u32 = 1;
+pub const NAME_FLAG_REPLACE_EXISTING: u32 = 2;
+pub const NAME_FLAG_DO_NOT_QUEUE: u32 = 4;
+
+pub const REQUEST_PRIMARY_OWNER: u32 = 1;
+pub const REQUEST_IN_QUEUE: u32 = 2;
+pub const REQUEST_EXISTS: u32 = 3;
+pub const REQUEST_ALREADY_OWNER: u32 = 4;
+
+pub const RELEASE_RELEASED: u32 = 1;
+pub const RELEASE_NON_EXISTENT: u32 = 2;
+pub const RELEASE_NOT_OWNER: u32 = 3;
+
+const MAX_MATCHES: usize = 16;
+const MAX_OUT_QUEUE: usize = 64;
+const AUTH_TIMEOUT_MS: u64 = 10_000;
+const PARTIAL_TIMEOUT_MS: u64 = 30_000;
+const OUT_TIMEOUT_MS: u64 = 15_000;
+const ACCEPT_BACKLOG: u32 = 16;
+
+const ERR_FAILED: &str = "org.freedesktop.DBus.Error.Failed";
+const ERR_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const ERR_UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+const ERR_UNKNOWN_INTERFACE: &str = "org.freedesktop.DBus.Error.UnknownInterface";
+const ERR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+const ERR_NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
+const ERR_MATCH_NOT_FOUND: &str = "org.freedesktop.DBus.Error.MatchRuleNotFound";
+const ERR_SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+const ERR_ACCESS_DENIED: &str = "org.freedesktop.DBus.Error.AccessDenied";
+const ERR_NOT_SUPPORTED: &str = "org.freedesktop.DBus.Error.NotSupported";
+const ERR_LIMITS: &str = "org.freedesktop.DBus.Error.LimitsExceeded";
+
+struct FdSet {
+    fds: Vec<i32>,
+}
+
+impl Drop for FdSet {
+    fn drop(&mut self) {
+        for fd in self.fds.drain(..) {
+            os::close(fd);
+        }
+    }
+}
+
+struct Out {
+    data: Vec<u8>,
+    fds: Option<Rc<FdSet>>,
+    fds_sent: bool,
+    since: u64,
+}
+
+struct Rule {
+    raw: String,
+    kind: Option<String>,
+    interface: Option<String>,
+    member: Option<String>,
+    path: Option<String>,
+    sender: Option<String>,
+}
+
+struct Client {
+    fd: i32,
+    uid: u32,
+    authed: bool,
+    begun: bool,
+    unix_fd: bool,
+    helloed: bool,
+    unique: Option<String>,
+    auth_buf: Vec<u8>,
+    rx: Rx,
+    out: VecDeque<Out>,
+    auth_deadline: u64,
+    partial_since: u64,
+    out_since: u64,
+    close_after_out: bool,
+    close_reason: &'static str,
+    matches: Vec<Rule>,
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        os::close(self.fd);
+    }
+}
+
+struct NameEntry {
+    name: String,
+    owner: usize,
+    allow_replacement: bool,
+    queue: Vec<usize>,
+}
+
+pub struct Options {
+    pub address: Vec<u8>,
+    pub max_clients: usize,
+    pub machine_id: String,
+    pub verbose: bool,
+}
+
+pub struct Server {
+    listener: i32,
+    clients: Vec<Option<Client>>,
+    names: Vec<NameEntry>,
+    next_unique: u32,
+    bus_serial: u32,
+    machine_id: String,
+    verbose: bool,
+    shutting_down: bool,
+    shutdown_deadline: u64,
+    accepted_total: u64,
+    rejected_total: u64,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        os::close(self.listener);
+    }
+}
+
+fn is_unique_name(name: &str) -> bool {
+    name.starts_with(':') && name.len() > 2 && name.len() <= 255
+}
+
+fn valid_well_known(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 || name.starts_with(':') || name == BUS_NAME {
+        return false;
+    }
+    let mut elems = 0;
+    for part in name.split('.') {
+        if part.is_empty() || part.len() > 64 {
+            return false;
+        }
+        if part.as_bytes()[0].is_ascii_digit()
+            || !part
+                .as_bytes()
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+        {
+            return false;
+        }
+        elems += 1;
+    }
+    elems >= 2
+}
+
+fn valid_rule_value(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 255 && !s.as_bytes().contains(&0)
+}
+
+fn parse_rule(raw: &str) -> Result<Rule, &'static str> {
+    if raw.len() > 1024 {
+        return Err("match rule too long");
+    }
+    let mut rule = Rule {
+        raw: raw.to_string(),
+        kind: None,
+        interface: None,
+        member: None,
+        path: None,
+        sender: None,
+    };
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let ks = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("match rule missing =");
+        }
+        let key = core::str::from_utf8(&bytes[ks..i]).map_err(|_| "match key UTF-8")?;
+        i += 1;
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Err("match rule missing value");
+        }
+        let value = if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            i += 1;
+            let mut v = Vec::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                i += 1;
+                if b == b'\\' && i < bytes.len() {
+                    v.push(bytes[i]);
+                    i += 1;
+                } else if b == q {
+                    closed = true;
+                    break;
+                } else {
+                    v.push(b);
+                }
+            }
+            if !closed {
+                return Err("match rule unterminated quote");
+            }
+            core::str::from_utf8(&v)
+                .map_err(|_| "match value UTF-8")?
+                .to_string()
+        } else {
+            let vs = i;
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            core::str::from_utf8(&bytes[vs..i])
+                .map_err(|_| "match value UTF-8")?
+                .trim()
+                .to_string()
+        };
+        if !valid_rule_value(&value) {
+            return Err("invalid match value");
+        }
+        let slot = match key {
+            "type" => &mut rule.kind,
+            "interface" => &mut rule.interface,
+            "member" => &mut rule.member,
+            "path" => &mut rule.path,
+            "sender" => &mut rule.sender,
+            _ => return Err("unsupported match rule key"),
+        };
+        if slot.is_some() {
+            return Err("duplicate match rule key");
+        }
+        *slot = Some(value);
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] != b',' {
+                return Err("match rule missing comma");
+            }
+            i += 1;
+        }
+    }
+    if let Some(k) = &rule.kind {
+        if k != "signal" {
+            return Err("only signal match rules are supported");
+        }
+    }
+    Ok(rule)
+}
+
+impl Server {
+    pub fn new(opts: &Options) -> Result<Server, i32> {
+        let listener = os::bind_listen(&opts.address, ACCEPT_BACKLOG)?;
+        let mut clients = Vec::new();
+        for _ in 0..opts.max_clients.max(1) {
+            clients.push(None);
+        }
+        Ok(Server {
+            listener,
+            clients,
+            names: Vec::new(),
+            next_unique: 0,
+            bus_serial: 1,
+            machine_id: opts.machine_id.clone(),
+            verbose: opts.verbose,
+            shutting_down: false,
+            shutdown_deadline: 0,
+            accepted_total: 0,
+            rejected_total: 0,
+        })
+    }
+
+    pub fn address_len(&self) -> usize {
+        0
+    }
+
+    fn serial(&mut self) -> u32 {
+        let s = self.bus_serial;
+        self.bus_serial = self.bus_serial.wrapping_add(1);
+        if self.bus_serial == 0 {
+            self.bus_serial = 1;
+        }
+        s
+    }
+
+    fn log(&self, args: core::fmt::Arguments<'_>) {
+        crate::_print(core::format_args!("{}\n", args));
+    }
+
+    fn unique_of(&self, id: usize) -> Option<&str> {
+        self.clients
+            .get(id)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.unique.as_deref())
+    }
+
+    fn find_unique(&self, name: &str) -> Option<usize> {
+        for (i, c) in self.clients.iter().enumerate() {
+            if let Some(c) = c {
+                if c.helloed && c.unique.as_deref() == Some(name) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_name(&self, name: &str) -> Option<usize> {
+        self.names.iter().position(|n| n.name == name)
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        if is_unique_name(name) {
+            self.find_unique(name)
+        } else if name == BUS_NAME {
+            None
+        } else {
+            self.find_name(name)
+                .and_then(|i| self.names.get(i))
+                .map(|n| n.owner)
+        }
+    }
+
+    fn owns_name(&self, id: usize, name: &str) -> bool {
+        self.names
+            .iter()
+            .any(|n| n.name == name && n.owner == id)
+    }
+
+    fn enqueue(&mut self, id: usize, data: Vec<u8>, fds: Option<Rc<FdSet>>) -> bool {
+        let Some(slot) = self.clients.get_mut(id) else {
+            return false;
+        };
+        let Some(c) = slot.as_mut() else { return false };
+        if c.out.len() >= MAX_OUT_QUEUE {
+            c.close_after_out = true;
+            c.close_reason = "output queue full";
+            return false;
+        }
+        let now = os::now_ms();
+        if c.out.is_empty() {
+            c.out_since = now;
+        }
+        c.out.push_back(Out {
+            data,
+            fds,
+            fds_sent: false,
+            since: now,
+        });
+        true
+    }
+
+    fn bus_return(
+        &mut self,
+        id: usize,
+        reply_serial: u32,
+        sig: &str,
+        values: &[Value],
+    ) -> bool {
+        let dest = match self.unique_of(id) {
+            Some(s) => s.to_string(),
+            None => return false,
+        };
+        let (body, fds) = match wire::marshal(sig, values) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let serial = self.serial();
+        let data = match wire::build(&Build {
+            kind: wire::TYPE_RETURN,
+            flags: 0,
+            serial,
+            path: None,
+            interface: None,
+            member: None,
+            error_name: None,
+            reply_serial: Some(reply_serial),
+            destination: Some(&dest),
+            sender: Some(BUS_NAME),
+            signature: sig,
+            body: &body,
+            fd_count: fds.len(),
+        }) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let fds = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        self.enqueue(id, data, fds)
+    }
+
+    fn bus_error(&mut self, id: usize, reply_serial: u32, name: &str, text: &str) -> bool {
+        let dest = match self.unique_of(id) {
+            Some(s) => s.to_string(),
+            None => return false,
+        };
+        let (body, fds) = match wire::marshal(
+            "s",
+            &[Value::String(text.to_string())],
+        ) {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let serial = self.serial();
+        let data = match wire::build(&Build {
+            kind: wire::TYPE_ERROR,
+            flags: 0,
+            serial,
+            path: None,
+            interface: None,
+            member: None,
+            error_name: Some(name),
+            reply_serial: Some(reply_serial),
+            destination: Some(&dest),
+            sender: Some(BUS_NAME),
+            signature: "s",
+            body: &body,
+            fd_count: fds.len(),
+        }) {
+            Ok(d) => d,
+            Err(_) => return false,
+        };
+        let fds = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        self.enqueue(id, data, fds)
+    }
+
+    fn error_for(&mut self, id: usize, msg: &Message, name: &str, text: &str) {
+        if msg.wants_reply() {
+            self.bus_error(id, msg.serial, name, text);
+        }
+    }
+
+    fn signal_unicast(
+        &mut self,
+        to: usize,
+        member: &str,
+        sig: &str,
+        values: &[Value],
+    ) {
+        let dest = match self.unique_of(to) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let (body, fds) = match wire::marshal(sig, values) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let serial = self.serial();
+        let data = match wire::build(&Build {
+            kind: wire::TYPE_SIGNAL,
+            flags: 0,
+            serial,
+            path: Some(BUS_PATH),
+            interface: Some(BUS_IFACE),
+            member: Some(member),
+            error_name: None,
+            reply_serial: None,
+            destination: Some(&dest),
+            sender: Some(BUS_NAME),
+            signature: sig,
+            body: &body,
+            fd_count: fds.len(),
+        }) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        let fds = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        self.enqueue(to, data, fds);
+    }
+
+    fn signal_owner_changed(&mut self, name: &str, old: &str, new: &str) {
+        let vals = [
+            Value::String(name.to_string()),
+            Value::String(old.to_string()),
+            Value::String(new.to_string()),
+        ];
+        let (body, fds) = match wire::marshal("sss", &vals) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        let fds = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        let recipients: Vec<usize> = (0..self.clients.len())
+            .filter(|i| {
+                self.clients
+                    .get(*i)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.helloed)
+                    .unwrap_or(false)
+            })
+            .collect();
+        for id in recipients {
+            if !self.rule_matches(id, BUS_NAME, None, BUS_PATH, BUS_IFACE, "NameOwnerChanged", "signal") {
+                continue;
+            }
+            let serial = self.serial();
+            let data = match wire::build(&Build {
+                kind: wire::TYPE_SIGNAL,
+                flags: 0,
+                serial,
+                path: Some(BUS_PATH),
+                interface: Some(BUS_IFACE),
+                member: Some("NameOwnerChanged"),
+                error_name: None,
+                reply_serial: None,
+                destination: None,
+                sender: Some(BUS_NAME),
+                signature: "sss",
+                body: &body,
+                fd_count: 0,
+            }) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            self.enqueue(id, data, fds.clone());
+        }
+    }
+
+    fn rule_matches(
+        &self,
+        id: usize,
+        sender_unique: &str,
+        sender_id: Option<usize>,
+        path: &str,
+        iface: &str,
+        member: &str,
+        kind: &str,
+    ) -> bool {
+        let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
+            return false;
+        };
+        for r in &c.matches {
+            if let Some(k) = &r.kind {
+                if k != kind {
+                    continue;
+                }
+            }
+            if let Some(v) = &r.interface {
+                if v != iface {
+                    continue;
+                }
+            }
+            if let Some(v) = &r.member {
+                if v != member {
+                    continue;
+                }
+            }
+            if let Some(v) = &r.path {
+                if v != path {
+                    continue;
+                }
+            }
+            if let Some(v) = &r.sender {
+                let mut m = v == sender_unique;
+                if !m {
+                    if let Some(sid) = sender_id {
+                        m = self
+                            .names
+                            .iter()
+                            .any(|n| n.owner == sid && n.name == *v);
+                    }
+                }
+                if !m {
+                    continue;
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn name_acquired(&mut self, id: usize, name: &str) {
+        self.signal_unicast(
+            id,
+            "NameAcquired",
+            "s",
+            &[Value::String(name.to_string())],
+        );
+    }
+
+    fn name_lost(&mut self, id: usize, name: &str) {
+        self.signal_unicast(id, "NameLost", "s", &[Value::String(name.to_string())]);
+    }
+
+    fn request_name(&mut self, id: usize, name: &str, flags: u32) -> u32 {
+        if let Some(pos) = self.find_name(name) {
+            if self.names[pos].owner == id {
+                if flags & NAME_FLAG_ALLOW_REPLACEMENT != 0 {
+                    self.names[pos].allow_replacement = true;
+                }
+                return REQUEST_ALREADY_OWNER;
+            }
+            if flags & NAME_FLAG_REPLACE_EXISTING != 0 && self.names[pos].allow_replacement {
+                let old = self.names[pos].owner;
+                self.names[pos].queue.retain(|x| *x != id);
+                self.names[pos].owner = id;
+                self.names[pos].allow_replacement = flags & NAME_FLAG_ALLOW_REPLACEMENT != 0;
+                let old_unique = self.unique_of(old).unwrap_or("").to_string();
+                let new_unique = self.unique_of(id).unwrap_or("").to_string();
+                self.name_lost(old, name);
+                self.name_acquired(id, name);
+                self.signal_owner_changed(name, &old_unique, &new_unique);
+                return REQUEST_PRIMARY_OWNER;
+            }
+            if flags & NAME_FLAG_DO_NOT_QUEUE != 0 {
+                return REQUEST_EXISTS;
+            }
+            if !self.names[pos].queue.contains(&id) {
+                self.names[pos].queue.push(id);
+            }
+            return REQUEST_IN_QUEUE;
+        }
+        let unique = self.unique_of(id).unwrap_or("").to_string();
+        self.names.push(NameEntry {
+            name: name.to_string(),
+            owner: id,
+            allow_replacement: flags & NAME_FLAG_ALLOW_REPLACEMENT != 0,
+            queue: Vec::new(),
+        });
+        self.name_acquired(id, name);
+        self.signal_owner_changed(name, "", &unique);
+        REQUEST_PRIMARY_OWNER
+    }
+
+    fn release_name(&mut self, id: usize, name: &str) -> u32 {
+        let Some(pos) = self.find_name(name) else {
+            return RELEASE_NON_EXISTENT;
+        };
+        if self.names[pos].owner == id {
+            let old_unique = self.unique_of(id).unwrap_or("").to_string();
+            self.name_lost(id, name);
+            let mut promoted: Option<usize> = None;
+            while let Some(next) = self.names[pos].queue.first().copied() {
+                self.names[pos].queue.remove(0);
+                if self.unique_of(next).is_some() {
+                    promoted = Some(next);
+                    break;
+                }
+            }
+            if let Some(next) = promoted {
+                self.names[pos].owner = next;
+                let new_unique = self.unique_of(next).unwrap_or("").to_string();
+                self.name_acquired(next, name);
+                self.signal_owner_changed(name, &old_unique, &new_unique);
+            } else {
+                self.names.remove(pos);
+                self.signal_owner_changed(name, &old_unique, "");
+            }
+            return RELEASE_RELEASED;
+        }
+        if let Some(pos) = self.find_name(name) {
+            if let Some(q) = self.names[pos].queue.iter().position(|x| *x == id) {
+                self.names[pos].queue.remove(q);
+                return RELEASE_RELEASED;
+            }
+        }
+        RELEASE_NOT_OWNER
+    }
+
+    fn drop_client(&mut self, id: usize, reason: &'static str) {
+        let Some(slot) = self.clients.get_mut(id) else { return };
+        let Some(mut c) = slot.take() else { return };
+        let unique = c.unique.clone().unwrap_or_default();
+        let had_name = !unique.is_empty();
+        c.close_reason = reason;
+        // Explicitly release queued descriptors now; dropping `c` closes the
+        // socket and its receive descriptors.
+        while let Some(out) = c.out.pop_front() {
+            drop(out);
+        }
+        drop(c);
+        self.rejected_total += 1;
+        if had_name {
+            self.log(core::format_args!(
+                "DBUSD-DISCONNECT unique={} reason={}",
+                unique,
+                reason
+            ));
+        }
+
+        // Remove from queues and promote owners where needed.
+        let mut events: Vec<(String, String, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < self.names.len() {
+            let owned = self.names[i].owner == id;
+            self.names[i].queue.retain(|x| *x != id);
+            if owned {
+                let old_unique = unique.clone();
+                let mut promoted = None;
+                while let Some(next) = self.names[i].queue.first().copied() {
+                    self.names[i].queue.remove(0);
+                    if self.unique_of(next).is_some() {
+                        promoted = Some(next);
+                        break;
+                    }
+                }
+                if let Some(next) = promoted {
+                    self.names[i].owner = next;
+                    let new_unique = self.unique_of(next).unwrap_or("").to_string();
+                    let nm = self.names[i].name.clone();
+                    self.name_acquired(next, &nm);
+                    events.push((nm, old_unique, new_unique));
+                } else {
+                    let name = self.names[i].name.clone();
+                    self.names.remove(i);
+                    events.push((name, old_unique, String::new()));
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        if had_name {
+            events.push((unique.clone(), unique.clone(), String::new()));
+        }
+        for (name, old, new) in events {
+            self.signal_owner_changed(&name, &old, &new);
+        }
+    }
+
+    fn handle_auth(&mut self, id: usize, line: &[u8]) -> bool {
+        if line.is_empty() {
+            return true;
+        }
+        let machine = self.machine_id.clone();
+        let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+            return false;
+        };
+        if line == b"BEGIN" {
+            if !c.authed {
+                let _ = os::send_once(c.fd, b"ERROR not authenticated\r\n", &[]);
+                return true;
+            }
+            c.begun = true;
+            let left = core::mem::take(&mut c.auth_buf);
+            if !left.is_empty() {
+                c.rx.push(&left, Vec::new());
+            }
+            let uid = c.uid;
+            let ufd = c.unix_fd;
+            self.log(core::format_args!(
+                "DBUSD-AUTH client={} uid={} unix_fd={}",
+                id,
+                uid,
+                if ufd { 1 } else { 0 }
+            ));
+            return true;
+        }
+        if line == b"CANCEL" {
+            c.authed = false;
+            c.unix_fd = false;
+            let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+            return true;
+        }
+        if line == b"AUTH" || line == b"AUTH EXTERNAL" {
+            let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+            return true;
+        }
+        if let Some(rest) = line.strip_prefix(b"AUTH EXTERNAL ") {
+            let hex = os::trim_ascii(rest);
+            let Some(uid) = os::parse_hex_u32(hex) else {
+                let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+                return true;
+            };
+            c.uid = uid;
+            c.authed = true;
+            let ok = format!("OK {}\r\n", machine);
+            let _ = os::send_once(c.fd, ok.as_bytes(), &[]);
+            return true;
+        }
+        if line.starts_with(b"AUTH ") {
+            let _ = os::send_once(c.fd, b"REJECTED EXTERNAL\r\n", &[]);
+            return true;
+        }
+        if line == b"NEGOTIATE_UNIX_FD" {
+            if c.authed {
+                c.unix_fd = true;
+                let _ = os::send_once(c.fd, b"AGREE_UNIX_FD\r\n", &[]);
+            } else {
+                let _ = os::send_once(c.fd, b"ERROR not authenticated\r\n", &[]);
+            }
+            return true;
+        }
+        if line.starts_with(b"ERROR") {
+            return true;
+        }
+        let _ = os::send_once(c.fd, b"ERROR unknown auth command\r\n", &[]);
+        true
+    }
+
+    fn read_client(&mut self, id: usize, now: u64) -> bool {
+        loop {
+            let Some(slot) = self.clients.get(id) else { return false };
+            let Some(c) = slot.as_ref() else { return false };
+            if c.close_after_out {
+                return true;
+            }
+            let fd = c.fd;
+            let begun = c.begun;
+            let mut buf = [0u8; 16 * 1024];
+            match os::recv_segment(fd, &mut buf) {
+                Ok((0, fds, _)) => {
+                    for f in fds {
+                        os::close(f);
+                    }
+                    self.drop_client(id, "peer closed");
+                    return false;
+                }
+                Ok((n, fds, _flags)) => {
+                    if !begun {
+                        for f in fds {
+                            os::close(f);
+                        }
+                        let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut())
+                        else {
+                            return false;
+                        };
+                        let mut data = &buf[..n];
+                        if c.auth_buf.is_empty() && !data.is_empty() && data[0] == 0 {
+                            data = &data[1..];
+                        }
+                        c.auth_buf.extend_from_slice(data);
+                        if c.auth_buf.len() > 4096 {
+                            self.drop_client(id, "auth line too long");
+                            return false;
+                        }
+                        loop {
+                            let line = {
+                                let Some(c) =
+                                    self.clients.get_mut(id).and_then(|c| c.as_mut())
+                                else {
+                                    return false;
+                                };
+                                os::take_line(&mut c.auth_buf)
+                            };
+                            let Some(line) = line else { break };
+                            if !self.handle_auth(id, &line) {
+                                return false;
+                            }
+                            let begun_now = self
+                                .clients
+                                .get(id)
+                                .and_then(|c| c.as_ref())
+                                .map(|c| c.begun)
+                                .unwrap_or(false);
+                            if begun_now {
+                                break;
+                            }
+                        }
+                        // After BEGIN, any remainder was moved into rx by
+                        // handle_auth; fall through to frame processing.
+                        let begun_now = self
+                            .clients
+                            .get(id)
+                            .and_then(|c| c.as_ref())
+                            .map(|c| c.begun)
+                            .unwrap_or(false);
+                        if !begun_now {
+                            continue;
+                        }
+                    } else {
+                        let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut())
+                        else {
+                            return false;
+                        };
+                        c.rx.push(&buf[..n], fds);
+                    }
+                    self.drain_frames(id, now);
+                    let still = self
+                        .clients
+                        .get(id)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| !c.close_after_out)
+                        .unwrap_or(false);
+                    if !still {
+                        return true;
+                    }
+                }
+                Err(e) if e == os::EAGAIN || e == os::EINTR => {
+                    // No more input right now.
+                    let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut())
+                    else {
+                        return false;
+                    };
+                    if c.rx.buffered_len() > 0 {
+                        if c.partial_since == 0 {
+                            c.partial_since = now;
+                        }
+                    } else {
+                        c.partial_since = 0;
+                    }
+                    return true;
+                }
+                Err(_) => {
+                    self.drop_client(id, "receive error");
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn drain_frames(&mut self, id: usize, now: u64) {
+        loop {
+            let outcome = {
+                let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+                    return;
+                };
+                c.rx.next()
+            };
+            match outcome {
+                Err(e) => {
+                    self.rejected_total += 1;
+                    self.log(core::format_args!(
+                        "DBUSD-REJECT client={} reason={}",
+                        id, e
+                    ));
+                    self.drop_client(id, "wire protocol error");
+                    return;
+                }
+                Ok(None) => {
+                    let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+                        return;
+                    };
+                    if c.rx.buffered_len() == 0 {
+                        c.partial_since = 0;
+                    } else if c.partial_since == 0 {
+                        c.partial_since = now;
+                    }
+                    return;
+                }
+                Ok(Some(msg)) => {
+                    self.handle_message(id, msg);
+                    let close = self
+                        .clients
+                        .get(id)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| c.close_after_out)
+                        .unwrap_or(true);
+                    if close {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_message(&mut self, id: usize, msg: Message) {
+        if msg.sender.is_some() {
+            self.log(core::format_args!(
+                "DBUSD-REJECT client={} reason=sender field set by client",
+                id
+            ));
+            self.drop_client(id, "sender field set by client");
+            return;
+        }
+        let helloed = self
+            .clients
+            .get(id)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.helloed)
+            .unwrap_or(false);
+        if !helloed {
+            let is_hello = msg.kind == wire::TYPE_CALL
+                && msg.destination.as_deref() == Some(BUS_NAME)
+                && msg.interface.as_deref() == Some(BUS_IFACE)
+                && msg.member.as_deref() == Some("Hello");
+            if !is_hello {
+                self.log(core::format_args!(
+                    "DBUSD-REJECT client={} reason=message before Hello",
+                    id
+                ));
+                self.drop_client(id, "message before Hello");
+                return;
+            }
+        }
+        if msg.fd_count > MAX_FDS {
+            self.error_for(id, &msg, ERR_LIMITS, "too many file descriptors");
+            return;
+        }
+        if msg.fd_count > 0 {
+            let negotiated = self
+                .clients
+                .get(id)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.unix_fd)
+                .unwrap_or(false);
+            if !negotiated {
+                self.error_for(
+                    id,
+                    &msg,
+                    ERR_INVALID_ARGS,
+                    "UNIX_FD was not negotiated on this connection",
+                );
+                self.rejected_total += 1;
+                self.log(core::format_args!(
+                    "DBUSD-REJECT client={} reason=UNIX_FD without negotiation",
+                    id
+                ));
+                return;
+            }
+        }
+        match msg.kind {
+            wire::TYPE_CALL => self.route_call(id, msg),
+            wire::TYPE_RETURN | wire::TYPE_ERROR => self.route_reply(id, msg),
+            wire::TYPE_SIGNAL => self.route_signal(id, msg),
+            _ => {}
+        }
+    }
+
+    fn handle_bus_call(&mut self, id: usize, msg: Message) {
+        let iface = msg.interface.as_deref().unwrap_or("");
+        let member = msg.member.as_deref().unwrap_or("");
+        let path = msg.path.as_deref().unwrap_or("");
+        if path != BUS_PATH {
+            self.error_for(id, &msg, ERR_UNKNOWN_OBJECT, "unknown bus object path");
+            return;
+        }
+        if msg.fd_count > 0 {
+            self.error_for(id, &msg, ERR_INVALID_ARGS, "bus methods take no fds");
+            return;
+        }
+        let vals = match msg.values() {
+            Ok(v) => v,
+            Err(e) => {
+                self.error_for(id, &msg, ERR_INVALID_ARGS, e.text);
+                return;
+            }
+        };
+        match (iface, member) {
+            (BUS_IFACE, "Hello") => {
+                if !vals.is_empty() {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "Hello takes no arguments");
+                    return;
+                }
+                let already = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.helloed)
+                    .unwrap_or(false);
+                if already {
+                    self.error_for(id, &msg, ERR_FAILED, "Hello already handled");
+                    return;
+                }
+                let name = format!(":1.{}", self.next_unique);
+                self.next_unique = self.next_unique.wrapping_add(1);
+                if let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) {
+                    c.unique = Some(name.clone());
+                    c.helloed = true;
+                }
+                self.log(core::format_args!("DBUSD-HELLO unique={}", name));
+                self.bus_return(
+                    id,
+                    msg.serial,
+                    "s",
+                    &[Value::String(name.clone())],
+                );
+                self.name_acquired(id, &name);
+            }
+            (BUS_IFACE, "RequestName") => {
+                if vals.len() != 2 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "RequestName(su)");
+                    return;
+                }
+                let Some(name) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                    return;
+                };
+                let Some(flags) = vals[1].as_u32() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "flags must be u32");
+                    return;
+                };
+                if !valid_well_known(name) {
+                    self.error_for(id, &msg, ERR_ACCESS_DENIED, "invalid or reserved bus name");
+                    return;
+                }
+                if flags & !7 != 0 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "unknown RequestName flags");
+                    return;
+                }
+                let name = name.to_string();
+                let reply = self.request_name(id, &name, flags);
+                self.log(core::format_args!(
+                    "DBUSD-NAME request={} owner={} reply={}",
+                    name,
+                    self.unique_of(id).unwrap_or("-"),
+                    reply
+                ));
+                self.bus_return(id, msg.serial, "u", &[Value::U32(reply)]);
+            }
+            (BUS_IFACE, "ReleaseName") => {
+                if vals.len() != 1 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "ReleaseName(s)");
+                    return;
+                }
+                let Some(name) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                    return;
+                };
+                let name = name.to_string();
+                let reply = self.release_name(id, &name);
+                self.log(core::format_args!(
+                    "DBUSD-NAME release={} reply={}",
+                    name,
+                    reply
+                ));
+                self.bus_return(id, msg.serial, "u", &[Value::U32(reply)]);
+            }
+            (BUS_IFACE, "ListNames") => {
+                if !vals.is_empty() {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "ListNames takes no arguments");
+                    return;
+                }
+                let mut names: Vec<String> = Vec::new();
+                names.push(BUS_NAME.to_string());
+                for c in self.clients.iter().flatten() {
+                    if c.helloed {
+                        if let Some(u) = &c.unique {
+                            names.push(u.clone());
+                        }
+                    }
+                }
+                for n in &self.names {
+                    names.push(n.name.clone());
+                }
+                names.sort();
+                names.dedup();
+                let arr: Vec<Value> = names.into_iter().map(Value::String).collect();
+                self.bus_return(id, msg.serial, "as", &[Value::Array(arr)]);
+            }
+            (BUS_IFACE, "ListActivatableNames") => {
+                self.bus_return(id, msg.serial, "as", &[Value::Array(Vec::new())]);
+            }
+            (BUS_IFACE, "GetNameOwner") => {
+                if vals.len() != 1 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "GetNameOwner(s)");
+                    return;
+                }
+                let Some(name) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                    return;
+                };
+                let owner = if name == BUS_NAME {
+                    Some(BUS_NAME.to_string())
+                } else {
+                    self.lookup(name)
+                        .and_then(|i| self.unique_of(i))
+                        .map(|s| s.to_string())
+                };
+                match owner {
+                    Some(o) => {
+                        self.bus_return(id, msg.serial, "s", &[Value::String(o)]);
+                    }
+                    None => {
+                        self.error_for(
+                            id,
+                            &msg,
+                            ERR_NAME_HAS_NO_OWNER,
+                            "name has no owner",
+                        );
+                    }
+                }
+            }
+            (BUS_IFACE, "NameHasOwner") => {
+                if vals.len() != 1 {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "NameHasOwner(s)");
+                    return;
+                }
+                let Some(name) = vals[0].as_str() else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                    return;
+                };
+                let has = name == BUS_NAME || self.lookup(name).is_some();
+                self.bus_return(id, msg.serial, "b", &[Value::Bool(has)]);
+            }
+            (BUS_IFACE, "ListQueuedOwners") => {
+                let Some(name) = vals.first().and_then(Value::as_str) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "ListQueuedOwners(s)");
+                    return;
+                };
+                let Some(pos) = self.find_name(name) else {
+                    self.error_for(id, &msg, ERR_NAME_HAS_NO_OWNER, "name has no owner");
+                    return;
+                };
+                let mut out = Vec::new();
+                if let Some(u) = self.unique_of(self.names[pos].owner) {
+                    out.push(Value::String(u.to_string()));
+                }
+                for q in self.names[pos].queue.clone() {
+                    if let Some(u) = self.unique_of(q) {
+                        out.push(Value::String(u.to_string()));
+                    }
+                }
+                self.bus_return(id, msg.serial, "as", &[Value::Array(out)]);
+            }
+            (BUS_IFACE, "AddMatch") => {
+                let Some(rule_text) = vals.first().and_then(Value::as_str) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "AddMatch(s)");
+                    return;
+                };
+                let rule = match parse_rule(rule_text) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.error_for(id, &msg, ERR_INVALID_ARGS, e);
+                        return;
+                    }
+                };
+                let count = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.matches.len())
+                    .unwrap_or(0);
+                if count >= MAX_MATCHES {
+                    self.error_for(id, &msg, ERR_LIMITS, "too many match rules");
+                    return;
+                }
+                let raw = rule.raw.clone();
+                if let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) {
+                    c.matches.push(rule);
+                } else {
+                    return;
+                }
+                self.bus_return(id, msg.serial, "", &[]);
+                self.log(core::format_args!(
+                    "DBUSD-MATCH add client={} rule={}",
+                    id, raw
+                ));
+            }
+            (BUS_IFACE, "RemoveMatch") => {
+                let Some(rule_text) = vals.first().and_then(Value::as_str) else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "RemoveMatch(s)");
+                    return;
+                };
+                let removed = {
+                    let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+                        return;
+                    };
+                    if let Some(pos) = c.matches.iter().position(|r| r.raw == rule_text) {
+                        c.matches.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if removed {
+                    self.bus_return(id, msg.serial, "", &[]);
+                } else {
+                    self.error_for(id, &msg, ERR_MATCH_NOT_FOUND, "match rule not found");
+                }
+            }
+            (BUS_IFACE, "GetId") => {
+                let idv = self.machine_id.clone();
+                self.bus_return(id, msg.serial, "s", &[Value::String(idv)]);
+            }
+            (BUS_IFACE, "GetConnectionUnixUser") => {
+                let uid = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.uid)
+                    .unwrap_or(0);
+                self.bus_return(id, msg.serial, "u", &[Value::U32(uid)]);
+            }
+            (BUS_IFACE, "StartServiceByName") => {
+                self.error_for(id, &msg, ERR_SERVICE_UNKNOWN, "service activation is not implemented");
+            }
+            (BUS_IFACE, "UpdateActivationEnvironment") => {
+                self.error_for(id, &msg, ERR_NOT_SUPPORTED, "activation is not implemented");
+            }
+            ("org.freedesktop.DBus.Peer", "Ping") => {
+                self.bus_return(id, msg.serial, "", &[]);
+            }
+            ("org.freedesktop.DBus.Peer", "GetMachineId") => {
+                let mid = self.machine_id.clone();
+                self.bus_return(id, msg.serial, "s", &[Value::String(mid)]);
+            }
+            ("org.freedesktop.DBus.Introspectable", "Introspect") => {
+                self.bus_return(
+                    id,
+                    msg.serial,
+                    "s",
+                    &[Value::String(introspect_xml())],
+                );
+            }
+            ("org.ferrum.DBus1", "Shutdown") => {
+                self.bus_return(id, msg.serial, "", &[]);
+                self.shutting_down = true;
+                self.shutdown_deadline =
+                    os::now_ms().saturating_add(2000);
+                self.log(core::format_args!("DBUSD-SHUTDOWN requested by client={}", id));
+            }
+            ("org.ferrum.DBus1", "Stats") => {
+                let ac = self.accepted_total as u32;
+                let rej = self.rejected_total as u32;
+                let nc = self.clients.iter().filter(|c| c.is_some()).count() as u32;
+                self.bus_return(
+                    id,
+                    msg.serial,
+                    "uuu",
+                    &[Value::U32(ac), Value::U32(rej), Value::U32(nc)],
+                );
+            }
+            (BUS_IFACE, _) => {
+                self.error_for(id, &msg, ERR_UNKNOWN_METHOD, "unknown bus method");
+            }
+            ("org.freedesktop.DBus.Peer", _)
+            | ("org.freedesktop.DBus.Introspectable", _)
+            | ("org.ferrum.DBus1", _) => {
+                self.error_for(id, &msg, ERR_UNKNOWN_METHOD, "unknown interface method");
+            }
+            _ => {
+                self.error_for(id, &msg, ERR_UNKNOWN_INTERFACE, "unknown bus interface");
+            }
+        }
+    }
+
+    fn route_call(&mut self, src: usize, mut msg: Message) {
+        let dest = msg.destination.clone().unwrap_or_default();
+        if dest == BUS_NAME {
+            self.handle_bus_call(src, msg);
+            return;
+        }
+        let Some(target) = self.lookup(&dest) else {
+            self.error_for(
+                src,
+                &msg,
+                ERR_SERVICE_UNKNOWN,
+                "the name has no owner and activation is disabled",
+            );
+            return;
+        };
+        if msg.fd_count > 0 {
+            let negotiated = self
+                .clients
+                .get(target)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.unix_fd)
+                .unwrap_or(false);
+            if !negotiated {
+                self.error_for(
+                    src,
+                    &msg,
+                    ERR_INVALID_ARGS,
+                    "destination did not negotiate UNIX_FD",
+                );
+                return;
+            }
+        }
+        let sender = match self.unique_of(src) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let target_unique = match self.unique_of(target) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let fds = msg.take_fds();
+        let fdset = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        let data = match wire::build(&Build {
+            kind: wire::TYPE_CALL,
+            flags: msg.flags & wire::FLAG_MASK,
+            serial: msg.serial,
+            path: msg.path.as_deref(),
+            interface: msg.interface.as_deref(),
+            member: msg.member.as_deref(),
+            error_name: None,
+            reply_serial: None,
+            destination: Some(&target_unique),
+            sender: Some(&sender),
+            signature: &msg.signature,
+            body: &msg.body,
+            fd_count: msg.fd_count,
+        }) {
+            Ok(d) => d,
+            Err(e) => {
+                self.error_for(src, &msg, ERR_FAILED, e.text);
+                return;
+            }
+        };
+        self.enqueue(target, data, fdset);
+        if self.verbose {
+            self.log(core::format_args!(
+                "DBUSD-ROUTE call {} -> {} member={}",
+                sender,
+                target_unique,
+                msg.member.as_deref().unwrap_or("-")
+            ));
+        }
+    }
+
+    fn route_reply(&mut self, src: usize, mut msg: Message) {
+        let dest = msg.destination.clone().unwrap_or_default();
+        let target = if dest == BUS_NAME {
+            None
+        } else {
+            self.lookup(&dest)
+        };
+        let Some(target) = target else {
+            // Replies cannot be answered with another error; drop.
+            self.log(core::format_args!(
+                "DBUSD-DROP reply to unknown name={}",
+                dest
+            ));
+            return;
+        };
+        if msg.fd_count > 0 {
+            let negotiated = self
+                .clients
+                .get(target)
+                .and_then(|c| c.as_ref())
+                .map(|c| c.unix_fd)
+                .unwrap_or(false);
+            if !negotiated {
+                return;
+            }
+        }
+        let sender = match self.unique_of(src) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let target_unique = match self.unique_of(target) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let fds = msg.take_fds();
+        let fdset = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        let data = match wire::build(&Build {
+            kind: msg.kind,
+            flags: 0,
+            serial: msg.serial,
+            path: None,
+            interface: None,
+            member: None,
+            error_name: msg.error_name.as_deref(),
+            reply_serial: msg.reply_serial,
+            destination: Some(&target_unique),
+            sender: Some(&sender),
+            signature: &msg.signature,
+            body: &msg.body,
+            fd_count: msg.fd_count,
+        }) {
+            Ok(d) => d,
+            Err(_) => return,
+        };
+        self.enqueue(target, data, fdset);
+    }
+
+    fn route_signal(&mut self, src: usize, mut msg: Message) {
+        let sender = match self.unique_of(src) {
+            Some(s) => s.to_string(),
+            None => return,
+        };
+        let path = msg.path.clone().unwrap_or_default();
+        let iface = msg.interface.clone().unwrap_or_default();
+        let member = msg.member.clone().unwrap_or_default();
+        let fds = msg.take_fds();
+        let fdset = if fds.is_empty() {
+            None
+        } else {
+            Some(Rc::new(FdSet { fds }))
+        };
+        if let Some(dest) = msg.destination.clone() {
+            let Some(target) = self.lookup(&dest) else {
+                return;
+            };
+            if msg.fd_count > 0 {
+                let neg = self
+                    .clients
+                    .get(target)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.unix_fd)
+                    .unwrap_or(false);
+                if !neg {
+                    return;
+                }
+            }
+            let target_unique = match self.unique_of(target) {
+                Some(s) => s.to_string(),
+                None => return,
+            };
+            let data = match wire::build(&Build {
+                kind: wire::TYPE_SIGNAL,
+                flags: 0,
+                serial: msg.serial,
+                path: Some(&path),
+                interface: Some(&iface),
+                member: Some(&member),
+                error_name: None,
+                reply_serial: None,
+                destination: Some(&target_unique),
+                sender: Some(&sender),
+                signature: &msg.signature,
+                body: &msg.body,
+                fd_count: msg.fd_count,
+            }) {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+            self.enqueue(target, data, fdset);
+            return;
+        }
+        let recipients: Vec<usize> = (0..self.clients.len())
+            .filter(|i| {
+                self.clients
+                    .get(*i)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.helloed)
+                    .unwrap_or(false)
+            })
+            .collect();
+        let mut delivered = 0usize;
+        for id in recipients {
+            if !self.rule_matches(
+                id,
+                &sender,
+                Some(src),
+                &path,
+                &iface,
+                &member,
+                "signal",
+            ) {
+                continue;
+            }
+            if msg.fd_count > 0 {
+                let neg = self
+                    .clients
+                    .get(id)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| c.unix_fd)
+                    .unwrap_or(false);
+                if !neg {
+                    continue;
+                }
+            }
+            let data = match wire::build(&Build {
+                kind: wire::TYPE_SIGNAL,
+                flags: 0,
+                serial: msg.serial,
+                path: Some(&path),
+                interface: Some(&iface),
+                member: Some(&member),
+                error_name: None,
+                reply_serial: None,
+                destination: None,
+                sender: Some(&sender),
+                signature: &msg.signature,
+                body: &msg.body,
+                fd_count: msg.fd_count,
+            }) {
+                Ok(d) => d,
+                Err(_) => continue,
+            };
+            if self.enqueue(id, data, fdset.clone()) {
+                delivered += 1;
+            }
+        }
+        if self.verbose {
+            self.log(core::format_args!(
+                "DBUSD-ROUTE signal {} member={} recipients={}",
+                sender, member, delivered
+            ));
+        }
+    }
+
+    fn flush_client(&mut self, id: usize, now: u64) -> bool {
+        enum Act {
+            Continue,
+            Done,
+            Idle,
+            Drop(&'static str),
+        }
+        loop {
+            let act = {
+                let Some(c) = self.clients.get_mut(id).and_then(|c| c.as_mut()) else {
+                    return false;
+                };
+                match c.out.front_mut() {
+                    None => {
+                        if c.close_after_out {
+                            Act::Drop(c.close_reason)
+                        } else {
+                            Act::Done
+                        }
+                    }
+                    Some(out) => {
+                        if now.saturating_sub(out.since) > OUT_TIMEOUT_MS {
+                            Act::Drop("output timeout")
+                        } else {
+                            let pass: &[i32] = if out.fds_sent {
+                                &[]
+                            } else {
+                                out.fds
+                                    .as_ref()
+                                    .map(|f| f.fds.as_slice())
+                                    .unwrap_or(&[])
+                            };
+                            match os::send_once(c.fd, &out.data, pass) {
+                                Ok(0) => Act::Drop("zero-length send"),
+                                Ok(n) => {
+                                    if n > out.data.len() {
+                                        Act::Drop("short send accounting")
+                                    } else {
+                                        out.data.drain(..n);
+                                        if !pass.is_empty() {
+                                            out.fds_sent = true;
+                                        }
+                                        if out.data.is_empty() {
+                                            c.out.pop_front();
+                                            if c.out.is_empty() {
+                                                c.out_since = now;
+                                            }
+                                        }
+                                        Act::Continue
+                                    }
+                                }
+                                Err(e) if e == os::EAGAIN || e == os::EINTR => Act::Idle,
+                                Err(_) => Act::Drop("send error"),
+                            }
+                        }
+                    }
+                }
+            };
+            match act {
+                Act::Continue => continue,
+                Act::Done => return true,
+                Act::Idle => return true,
+                Act::Drop(r) => {
+                    self.drop_client(id, r);
+                    return false;
+                }
+            }
+        }
+    }
+
+    fn accept_ready(&mut self) {
+        loop {
+            match os::accept(self.listener) {
+                Ok(Some(fd)) => {
+                    self.accepted_total += 1;
+                    let slot = self.clients.iter().position(|c| c.is_none());
+                    let Some(slot) = slot else {
+                        os::close(fd);
+                        self.rejected_total += 1;
+                        self.log(core::format_args!(
+                            "DBUSD-REJECT reason=max clients ({})",
+                            self.clients.len()
+                        ));
+                        continue;
+                    };
+                    let now = os::now_ms();
+                    self.clients[slot] = Some(Client {
+                        fd,
+                        uid: 0,
+                        authed: false,
+                        begun: false,
+                        unix_fd: false,
+                        helloed: false,
+                        unique: None,
+                        auth_buf: Vec::new(),
+                        rx: Rx::new(),
+                        out: VecDeque::new(),
+                        auth_deadline: now.saturating_add(AUTH_TIMEOUT_MS),
+                        partial_since: 0,
+                        out_since: 0,
+                        close_after_out: false,
+                        close_reason: "",
+                        matches: Vec::new(),
+                    });
+                    self.log(core::format_args!(
+                        "DBUSD-ACCEPT client={} slot={}",
+                        self.accepted_total,
+                        slot
+                    ));
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn check_timeouts(&mut self, now: u64) {
+        for id in 0..self.clients.len() {
+            let Some(c) = self.clients.get(id).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            if !c.begun && now >= c.auth_deadline {
+                self.drop_client(id, "auth timeout");
+                continue;
+            }
+            if c.partial_since != 0 && now.saturating_sub(c.partial_since) > PARTIAL_TIMEOUT_MS
+            {
+                self.drop_client(id, "partial message timeout");
+                continue;
+            }
+            if !c.out.is_empty() && now.saturating_sub(c.out_since) > OUT_TIMEOUT_MS {
+                self.drop_client(id, "output timeout");
+            }
+        }
+    }
+
+    pub fn run(&mut self) -> i32 {
+        loop {
+            self.accept_ready();
+            let now = os::now_ms();
+            self.check_timeouts(now);
+
+            let mut pfds: Vec<crate::PollFd> =
+                Vec::with_capacity(self.clients.len() + 1);
+            pfds.push(crate::PollFd::new(self.listener, os::POLLIN));
+            let mut map: Vec<usize> = Vec::with_capacity(self.clients.len());
+            for (id, c) in self.clients.iter().enumerate() {
+                if let Some(c) = c {
+                    let mut ev = os::POLLIN;
+                    if !c.out.is_empty() {
+                        ev |= os::POLLOUT;
+                    }
+                    pfds.push(crate::PollFd::new(c.fd, ev));
+                    map.push(id);
+                }
+            }
+            let timeout = if self.shutting_down { 50 } else { 200 };
+            let r = crate::poll(&mut pfds, timeout);
+            if r < 0 {
+                let e = r as i32;
+                if e != os::EINTR {
+                    self.log(core::format_args!("DBUSD-POLL-ERROR errno={}", e));
+                }
+            } else {
+                let now = os::now_ms();
+                let listener_rev = pfds[0].revents;
+                if listener_rev & os::POLLIN != 0 {
+                    self.accept_ready();
+                }
+                for (i, id) in map.iter().enumerate() {
+                    let id = *id;
+                    if i + 1 >= pfds.len() {
+                        break;
+                    }
+                    let rev = pfds[i + 1].revents;
+                    if rev == 0 {
+                        continue;
+                    }
+                    if rev & (os::POLLERR | os::POLLHUP | os::POLLNVAL) != 0 {
+                        // Try to read any final queued bytes, then drop.
+                        let keep = self.read_client(id, now);
+                        if keep {
+                            self.drop_client(id, "hangup");
+                        }
+                        continue;
+                    }
+                    if rev & os::POLLIN != 0 {
+                        if !self.read_client(id, now) {
+                            continue;
+                        }
+                    }
+                    if rev & os::POLLOUT != 0 {
+                        self.flush_client(id, now);
+                    }
+                }
+            }
+            for id in 0..self.clients.len() {
+                if self.clients.get(id).and_then(|c| c.as_ref()).is_some() {
+                    self.flush_client(id, os::now_ms());
+                }
+            }
+            if self.shutting_down {
+                let pending = self
+                    .clients
+                    .iter()
+                    .flatten()
+                    .any(|c| !c.out.is_empty());
+                if !pending || os::now_ms() >= self.shutdown_deadline {
+                    self.log(core::format_args!(
+                        "DBUSD-EXIT clients={} accepted={} rejected={}",
+                        self.clients.iter().filter(|c| c.is_some()).count(),
+                        self.accepted_total,
+                        self.rejected_total
+                    ));
+                    return 0;
+                }
+            }
+        }
+    }
+}
+
+pub fn introspect_xml() -> String {
+    let mut s = String::new();
+    s.push_str(
+        "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\"\n\
+         \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n\
+         <node name=\"/org/freedesktop/DBus\">\n\
+         <interface name=\"org.freedesktop.DBus\">\n\
+         <method name=\"Hello\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"RequestName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"ReleaseName\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"ListNames\"><arg type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"ListActivatableNames\"><arg type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"GetNameOwner\"><arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"NameHasOwner\"><arg type=\"s\" direction=\"in\"/><arg type=\"b\" direction=\"out\"/></method>\n\
+         <method name=\"ListQueuedOwners\"><arg type=\"s\" direction=\"in\"/><arg type=\"as\" direction=\"out\"/></method>\n\
+         <method name=\"AddMatch\"><arg type=\"s\" direction=\"in\"/></method>\n\
+         <method name=\"RemoveMatch\"><arg type=\"s\" direction=\"in\"/></method>\n\
+         <method name=\"GetId\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         <method name=\"GetConnectionUnixUser\"><arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <signal name=\"NameAcquired\"><arg type=\"s\"/></signal>\n\
+         <signal name=\"NameLost\"><arg type=\"s\"/></signal>\n\
+         <signal name=\"NameOwnerChanged\"><arg type=\"s\"/><arg type=\"s\"/><arg type=\"s\"/></signal>\n\
+         </interface>\n\
+         <interface name=\"org.freedesktop.DBus.Peer\">\n\
+         <method name=\"Ping\"/>\n\
+         <method name=\"GetMachineId\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         </interface>\n\
+         <interface name=\"org.freedesktop.DBus.Introspectable\">\n\
+         <method name=\"Introspect\"><arg type=\"s\" direction=\"out\"/></method>\n\
+         </interface>\n\
+         <interface name=\"org.ferrum.DBus1\">\n\
+         <method name=\"Stats\"><arg type=\"u\" direction=\"out\"/><arg type=\"u\" direction=\"out\"/><arg type=\"u\" direction=\"out\"/></method>\n\
+         <method name=\"Shutdown\"/>\n\
+         </interface>\n\
+         </node>\n",
+    );
+    s
+}

@@ -63,6 +63,13 @@ WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
 WL_DESKTOP_SRCS := $(wildcard user/desktop/*.rs) user/desktop/*.sh \
                    $(wildcard user/wayland/*.rs) user/user.ld \
                    user/userlib.rs user/validate.sh kernel/src/font.rs
+DBUS_STAMP := $(BUILD)/.dbus-stamp
+DBUSD_ELF := $(BUILD)/diskbin/dbusd
+DBUS_ELF := $(BUILD)/diskbin/dbus
+DBUS_DEMO_ELF := $(BUILD)/diskbin/dbus-demo
+DBUS_SELFTEST_ELF := $(BUILD)/diskbin/dbus-selftest
+DBUS_SRCS := $(wildcard user/dbus/*.rs) user/dbus/build.sh \
+             user/user.ld user/userlib.rs user/validate.sh
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
 FFS2_TOOLS_STAMP := $(BUILD)/.ffs2-tools-stamp
@@ -465,6 +472,19 @@ $(WAYLAND_STAMP): $(WAYLAND_SRCS)
 $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF): $(WAYLAND_STAMP)
 	@test -f $@
 
+# Native D-Bus M1 broker, CLI, demo service and protocol selftest.
+test-dbus: $(BIOS_IMG) $(FS_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF) $(HOSTFS_BIN)
+	@echo "== native D-Bus M1 (q35, BIOS + UEFI serial)"
+	@set -eu; python3 tests/dbus/dbus_test.py
+
+$(DBUS_STAMP): $(DBUS_SRCS)
+	@mkdir -p $(BUILD)
+	@./user/dbus/build.sh
+	@touch $@
+
+$(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF): $(DBUS_STAMP)
+	@test -f $@
+
 test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"
 	@set -eu; python3 tests/linux/threads_test.py
@@ -810,6 +830,7 @@ help:
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
 	@echo "  make test-audio    Intel HDA M1: /dev/audio tone + QEMU WAV capture"
+	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
