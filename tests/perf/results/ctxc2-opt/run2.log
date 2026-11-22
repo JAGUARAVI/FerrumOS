@@ -1,0 +1,78 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x113f000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.507 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 21 nodes, /tmp writable
+  initrd: 1351600 bytes from 257188 embedded (LZ4, crc32c 0x469c2fa7)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   1 IOAPIC entry (not routed; PIC/PIT retained on the BSP)
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97387 blocks free, 4093 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 52 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# bench
+bench: allocator (100k mixed kmalloc/kfree)
+  63356136 cycles total, 25267498 ns total, 252 ns/op
+bench: huge-page heap (threshold 2 MiB, 64 slots, supported=true)
+bench:   4 MiB x5: alloc 2x 31031 ns [17304..469485], fill 22081904 ns (181 MiB/s) [11268158..22381232], free 2x 389210 ns [374801..572189]
+bench:     huge 2 MiB: copy 468243871 ns (8 MiB/s) [264160005..469699669], tlb 14812972 ns [7495469..15302246], leaves 2
+bench:     4 KiB alias: fill 22144637 ns [11660487..22433428], copy 468333071 ns [269048225..469153420], tlb 15387269 ns [7722776..15953670] (same PA)
+bench:     alias/huge paired ratio: fill 100% [98..196], copy 100% [99..154], tlb 104% [100..105]
+bench:   64 MiB x3: alloc 2x 317077 ns [153042..362435], fill 232161428 ns (275 MiB/s) [185644987..354518679], free 2x 3610629 ns [2833685..5590991]
+bench:     huge 2 MiB: copy 5396329047 ns (11 MiB/s) [4480724959..5453159993], tlb 45569379 ns [41406683..52386585], leaves 32
+bench:     4 KiB alias: fill 235760548 ns [190509018..258290069], copy 4998715461 ns [4355247396..5159008540], tlb 49579734 ns [44014170..51650356] (same PA)
+bench:     alias/huge paired ratio: fill 101% [53..139], copy 95% [79..111], tlb 106% [94..113]
+bench:   huge stats: allocs=16 frees=16 active=0 (0 KiB) fallbacks=0 failures=0
+bench:   fragmented with 4096 small allocations (6143 KiB)
+bench:   64 MiB huge allocation under fragmentation: OK
+bench:   small-block contents after free/reuse: OK
+bench:   64 MiB re-allocation after free: OK
+bench:   impossible request (1087 MiB): clean ENOMEM
+bench:   forced 4 KiB fallback for 4 MiB: OK
+bench: huge-page checks: PASS
+bench: scheduler (100 ms yield loop)
+  56439 context switches, 564390 switches/s
+bench: context switch (2 CPU-0 tasks, yield ping-pong, 2000 iters)
+  int: min 4399 cyc/switch, median 4736 cyc/switch, 1888 ns/switch
+  fpu: min 13505 cyc/switch, median 13693 cyc/switch, 5461 ns/switch
+bench: context switch A/B (int and FPU ping-pong)
+  ab flush+eager: int min 12098 cyc/switch, fpu min 12568 cyc/switch
+  ab pcid+eager: int min 12916 cyc/switch, fpu min 12203 cyc/switch
+  ab flush+lazy: int min 4907 cyc/switch, fpu min 13149 cyc/switch
+  ab pcid+lazy: int min 4749 cyc/switch, fpu min 11830 cyc/switch
+  fpu state: OK (x87 accumulator survived every switch)

@@ -77,6 +77,62 @@ pub unsafe fn write_cr3(v: u64) {
     asm!("mov cr3, {}", in(reg) v, options(nomem, nostack, preserves_flags));
 }
 
+/// Physical CR3 base without the PCID tag in bits 11:0.
+#[inline(always)]
+pub unsafe fn read_cr3_base() -> u64 {
+    read_cr3() & !0xfff
+}
+
+/// Load CR3 with a PCID tag.  `CR4.PCIDE` must be enabled.  This does not
+/// flush the TLB: entries for other PCIDs stay valid, entries for this one
+/// are reused.
+#[inline(always)]
+pub unsafe fn write_cr3_pcid(pml4: u64, pcid: u16) {
+    let v = (pml4 & !0xfff) | (pcid as u64 & 0xfff);
+    asm!("mov cr3, {}", in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+#[repr(C, align(16))]
+struct InvpcidDesc([u64; 2]);
+
+/// INVPCID type 1: invalidate all TLB entries tagged with `pcid`.
+#[inline(always)]
+pub unsafe fn invpcid_single(pcid: u16) {
+    let desc = InvpcidDesc([pcid as u64, 0]);
+    let kind: u32 = 1;
+    asm!(
+        "invpcid {kind}, [{desc}]",
+        kind = in(reg) kind,
+        desc = in(reg) &desc as *const InvpcidDesc,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// INVPCID type 2: invalidate every TLB entry, including global pages.
+#[inline(always)]
+pub unsafe fn invpcid_all() {
+    let desc = InvpcidDesc([0, 0]);
+    let kind: u32 = 2;
+    asm!(
+        "invpcid {kind}, [{desc}]",
+        kind = in(reg) kind,
+        desc = in(reg) &desc as *const InvpcidDesc,
+        options(nostack, preserves_flags)
+    );
+}
+
+/// Clear CR0.TS (x87/SSE instructions become usable again).
+#[inline(always)]
+pub unsafe fn clts() {
+    asm!("clts", options(nomem, nostack, preserves_flags));
+}
+
+/// Set CR0.TS.  The next x87/SSE instruction raises #NM (vector 7).
+#[inline(always)]
+pub unsafe fn stts() {
+    write_cr0(read_cr0() | (1 << 3));
+}
+
 #[inline(always)]
 pub unsafe fn read_cr4() -> u64 {
     let v;
@@ -145,6 +201,11 @@ pub unsafe fn init_ap_features() {
     let f = features();
     let mut cr4 = read_cr4();
     cr4 |= (1 << 7) | (1 << 9) | (1 << 10);
+    // CR4 is per-CPU: an AP must enable PCIDE before the scheduler can tag
+    // its CR3 writes, or INVPCID would run with PCIDE clear.
+    if f.pcid && f.invpcid {
+        cr4 |= 1 << 17;
+    }
     if f.smep {
         cr4 |= 1 << 20;
     }
@@ -230,6 +291,7 @@ pub struct Features {
     pub smep: bool,
     pub smap: bool,
     pub pcid: bool,
+    pub invpcid: bool,
     pub x2apic: bool,
     pub tsc_deadline: bool,
     pub invariant_tsc: bool,
@@ -267,6 +329,7 @@ pub fn features() -> Features {
     }
     let r7 = unsafe { __cpuid(7) };
     f.smep = r7.ebx & (1 << 7) != 0;
+    f.invpcid = r7.ebx & (1 << 10) != 0;
     f.smap = r7.ebx & (1 << 20) != 0;
     f.tsc_deadline = r7.ecx & (1 << 24) != 0;
     f

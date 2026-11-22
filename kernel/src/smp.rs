@@ -61,6 +61,8 @@ pub struct PerCpu {
     pub timer_per_ms: AtomicU32,
     /// Sequence number of the last TLB shootdown this CPU acknowledged.
     pub tlb_ack: AtomicU64,
+    /// Last PCID tagging epoch this CPU installed in CR3.
+    pub pcid_epoch: AtomicU32,
     /// Top of the AP boot stack (physical, identity mapped); also the idle
     /// task's kernel stack on APs.
     pub boot_stack_top: AtomicU64,
@@ -85,6 +87,7 @@ impl PerCpu {
             last_pid: AtomicU32::new(0),
             timer_per_ms: AtomicU32::new(0),
             tlb_ack: AtomicU64::new(0),
+            pcid_epoch: AtomicU32::new(0),
             boot_stack_top: AtomicU64::new(0),
         }
     }
@@ -183,7 +186,9 @@ static TLB_LOCK: AtomicBool = AtomicBool::new(false);
 
 /// Called from the TLB-shootdown IPI on the target CPU.
 pub fn on_tlb_ipi() {
-    unsafe { cpu::write_cr3(cpu::read_cr3()) };
+    // MOV CR3 does not invalidate with CR4.PCIDE=1; vmm::flush_tlb picks
+    // INVPCID in that case and keeps the old CR3 reload otherwise.
+    unsafe { crate::vmm::flush_tlb() };
     let seq = TLB_SEQ.load(Ordering::Acquire);
     CPUS[cpu_index()].tlb_ack.store(seq, Ordering::Release);
 }
@@ -193,7 +198,7 @@ pub fn on_tlb_ipi() {
 /// address, because kernel-stack PTEs are not global and may be cached in
 /// another CPU's TLB.  Interrupts need not be enabled on the caller.
 pub fn tlb_shootdown() {
-    unsafe { cpu::write_cr3(cpu::read_cr3()) };
+    unsafe { crate::vmm::flush_tlb() };
     while TLB_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()

@@ -1188,7 +1188,7 @@ pub unsafe fn address_space_release(pml4: u64) {
         }
     }
     if last {
-        if cpu::read_cr3() == pml4 {
+        if cpu::read_cr3_base() == pml4 {
             for p in MM_PENDING.iter_mut() {
                 if *p == 0 {
                     *p = pml4;
@@ -1206,7 +1206,7 @@ pub unsafe fn address_space_release(pml4: u64) {
 /// scheduler right after it installs the next task's PML4.
 pub unsafe fn flush_pending_mm() {
     let flags = cpu::save_and_disable();
-    let cr3 = cpu::read_cr3();
+    let cr3 = cpu::read_cr3_base();
     for p in MM_PENDING.iter_mut() {
         if *p != 0 && *p != cr3 {
             let mm = *p;
@@ -5902,7 +5902,7 @@ unsafe fn do_fork(
         (*c).brk = (*group).brk;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
-        (*c).fpu = (*cur).fpu;
+        crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
         (*c).sig_state = clone_sig_state((*group).sig_state);
@@ -5966,7 +5966,7 @@ unsafe fn do_vfork(
         (*c).brk = (*group).brk;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
-        (*c).fpu = (*cur).fpu;
+        crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
         if f & CLONE_CHILD_SETTID != 0 && r.r10 != 0 {
@@ -6257,12 +6257,20 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         address_space_release(img.pml4);
         return ENOMEM as i64;
     };
+    // Transfer this task's PCID reference from the old image to the new one
+    // before mutating any live state.  Failure leaves the old exec image.
+    let Some(new_pcid) = crate::vmm::pcid_assign(img.pml4) else {
+        fdtable::put(newtable);
+        address_space_release(img.pml4);
+        return ENOMEM as i64;
+    };
     (*cur).fdtable = newtable;
     if !oldtable.is_null() {
         fdtable::put(oldtable);
     }
     let old = (*cur).pml4;
     (*cur).pml4 = img.pml4;
+    (*cur).pcid = new_pcid;
     (*cur).entry = img.entry;
     (*cur).user_stack = img.rsp;
     (*cur).brk_start = img.brk;
@@ -6271,7 +6279,7 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).fs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
-    (*cur).fpu = sched::FpuState::new();
+    crate::sched::reset_fpu_current();
     if (*cur).sig_state == 0 {
         (*cur).sig_state = alloc_sig_state();
     }
@@ -6283,10 +6291,8 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         }
         st.pending = 0;
     }
-    let cr4 = cpu::read_cr4();
-    cpu::write_cr4(cr4 & !(1 << 7));
-    cpu::write_cr3(img.pml4);
-    cpu::write_cr4(cr4);
+    crate::sched::install_pml4(img.pml4, new_pcid);
+    crate::vmm::pcid_release(old);
     address_space_release(old);
     flush_pending_mm();
     r.rdi = 0;
@@ -6488,8 +6494,9 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
             (*child).brk_start = (*group).brk_start;
             (*child).pgid = (*group).pgid;
             (*child).mmap_next = (*group).mmap_next;
-            // A clone child inherits the caller's FPU state.
-            (*child).fpu = (*cur).fpu;
+            // A clone child inherits the caller's live FPU state (saving it
+            // first if lazy switching has not captured it yet).
+            crate::sched::copy_fpu_state(child, cur);
         }
         if !address_space_acquire(pml4) {
             sched::kill(pid, ENOMEM);

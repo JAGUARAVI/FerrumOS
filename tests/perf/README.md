@@ -52,6 +52,27 @@ The host is shared and can slow a guest by 3x between boots. `run_fast.py`
 runs each binary `--reps` times per boot and keeps the **minimum** cycles/op,
 then takes the minimum across boots; the raw logs keep every sample.
 
+## Context-switch benchmark (`run_ctx.py`)
+
+`run_ctx.py` boots a supplied `kernel.bin`, runs the kernel `bench` command,
+and records the scheduler ping-pong rows.  The two workers are pinned to CPU 0
+so the result is a single-CPU context-switch measurement even if the guest has
+more cores.
+
+```sh
+python3 tests/perf/run_ctx.py --kernel /tmp/base-kernel.bin --runs 5 --tag ctx-base
+python3 tests/perf/run_ctx.py --kernel build/kernel.bin     --runs 5 --tag ctx-opt
+```
+
+It parses the `int:` / `fpu:` rows (2 kernel tasks, 4,000 switches per
+sample) and the within-boot `ab` matrix (flush/eager, pcid/eager,
+flush/lazy, pcid/lazy).  It stops after the `fpu state: OK/FAIL` line so the
+long A34 console benchmark does not gate measurement, and writes `runN.log`
+plus `summary.json`/`summary.md` under `tests/perf/results/<tag>/`.  The guest
+reports whether PCID/INVPCID are available; on QEMU TCG they are not and the
+`pcid` rows execute the flush fallback.  The x87 row is self-checking and
+prints `fpu state: FAIL` if a saved value was lost or crossed tasks.
+
 ## Files
 
 * `linux_abi_bench.c` - Linux side of the standard suite; raw `syscall`
@@ -60,6 +81,7 @@ then takes the minimum across boots; the raw logs keep every sample.
   fast-path microbenchmarks described above.
 * `run_bench.py` - build, inject, boot, drive, parse, aggregate.
 * `run_fast.py` - fast-path entry-point benchmark with min-of-reps sampling.
+* `run_ctx.py` - context-switch/PCID/lazy-FPU harness described above.
 * `compare.py` - pair-by-pair A/B ratios between two result directories.
 * `huge_heap_test.py` - boots the huge-page heap benchmark and asserts the
   2 MiB/64 MiB, 4 KiB alias, fragmentation, fallback and ENOMEM evidence.

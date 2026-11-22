@@ -336,6 +336,106 @@ BENCH OK
   every byte, so it measures page-fault-in plus cache-cold traffic, not pure
   bandwidth — it is deliberately the pessimistic number.
 
+## A33: lazy FPU switching and PCID on the SMP/A21 tree
+
+Rebased onto `709649e4`: A18 per-CPU scheduler/IPIs, A21 fork/vfork/execve
+process layer, A14 mounts/FAT32, A26 16 MiB kernel, A30 dynamic fd table,
+A31 security/W^X, A32 FFS2 read-only, A34 console and A36 huge-page heap.
+
+* **Lazy FPU switching.**  `Task` carries the 512-byte `FpuState` plus
+  `fpu_live` (a saved image exists) and `fpu_active` (the live x87/SSE
+  registers belong to this task).  On a switch the outgoing task is
+  `fxsave`d only when active; the incoming task is `fxrstor`ed only when it
+  has a live image.  A task that has never used x87/SSE runs with `CR0.TS=1`;
+  its first FPU instruction raises `#NM` (vector 7), which restores the saved
+  image or runs `fninit` + `ldmxcsr` for a fresh task, clears TS, and returns
+  so the instruction retries.  Kernel-mode `#NM` takes the same path.
+  `CR0.TS` is per-CPU, so migration between cores does not change the rule.
+  A21 `fork`, `vfork` and `CLONE_VM` thread creation snapshot the parent's
+  live registers through `copy_fpu_state`; `execve` resets the state through
+  `reset_fpu_current` and leaves the next user FPU instruction to `#NM`.
+  A21 `pgid`/`sig_state`/`vfork_done`/fd-table fields are untouched.
+* **PCID.**  `CPUID.1:ECX[17]` (PCID) and `CPUID.7:EBX[10]` (INVPCID) are
+  both required before `CR4.PCIDE` is set.  BSP and every AP enable it in
+  their own CR4, because CR4 is per-CPU.  PCID 0 belongs to the kernel PML4;
+  every private user PML4 gets a unique nonzero PCID, and A21 `CLONE_VM`
+  vfork/thread address spaces share one with a refcount.  A switch to a
+  different address space writes `CR3 = pml4 | pcid` without flushing; each
+  CPU keeps its own `pcid_epoch` so a tagging-mode transition forces one
+  retag.  PCID release/reuse uses INVPCID type 1; `flush_tlb()` uses type 2,
+  and A18 `on_tlb_ipi`/`tlb_shootdown` now call that PCID-aware flush instead
+  of a plain CR3 reload (which does not invalidate with PCIDE=1).  Ring-3
+  tasks are pinned to CPU 0 by A18, so user PCID invalidation is local; shared
+  kernel-stack PTEs still use the A18 shootdown.  The PGE-toggle fallback is
+  preserved when PCID or INVPCID is absent.  A21 `execve` transfers the
+  task's PCID reference to the new image and installs it through the same
+  tagging path.
+* **Benchmark.**  `tests/perf/run_ctx.py` pins both workers to CPU 0, so the
+  switch table is a single-CPU measurement even on a multi-core guest.
+
+The QEMU TCG CPU used here does **not** expose PCID/INVPCID, so every row
+below executes the PGE-toggle fallback; the `pcid` A/B rows measure the
+fallback, not PCID.
+
+### Measured: baseline vs optimized, same `bench` build
+
+Baseline is the optimized tree with `FPU_LAZY=false`; same benchmark code and
+an inert PCID path on this host.  Five boots each, 4,000 switches/sample,
+3 samples/row:
+
+| row (default mode) | baseline min | baseline med-of-min | lazy FPU min | lazy FPU med-of-min | speedup (medians) |
+|---|---:|---:|---:|---:|---:|
+| integer ping-pong, cyc/switch | 14,002 | 19,296 | 3,888 | 4,399 | **4.39x** |
+| x87 ping-pong, cyc/switch | 13,959 | 20,053 | 11,110 | 13,326 | 1.50x cross-build; A/B neutral |
+
+The integer minimum-vs-minimum ratio is **3.60x**.  The cross-build integer
+median is sensitive to one baseline boot; the controlled same-boot A/B below
+is the stable number.  The x87 cross-build ratio reflects host phases and TCG
+x87 emulation, not lazy switching (the A/B is ~1.00x).
+
+### Measured: same-boot A/B (optimized binary, 5 boots)
+
+Absolute values are medians of the five per-boot minima.  The ratios are
+medians of the five paired per-boot eager/lazy ratios.  `pcid` rows are
+identical to `flush` because PCID is unavailable.
+
+| mode | int med-of-min | x87 med-of-min |
+|---|---:|---:|
+| flush + eager FPU | 11,325 | 11,489 |
+| flush + lazy FPU | 4,472 | 13,149 |
+| pcid + eager (fallback) | 10,924 | 11,092 |
+| pcid + lazy (fallback) | 4,239 | 11,830 |
+
+Per-boot eager/lazy ratios: integer **2.65x** median (2.47–3.38x range),
+x87 **0.97x** median (0.55–1.00x range).  Minimum-vs-minimum integer is
+2.70x.  So the original 2.4–3.6x integer result is preserved, and lazy FPU is
+neutral within noise for FPU-heavy tasks (a live task still saves/restores
+each switch; only the first use of a fresh task takes one `#NM`).
+
+All ten boot logs report `fpu state: OK` and none report `FAIL`, so the
+self-checking x87 accumulator survived every switch.  `make test`,
+`test-linux` (ABI/fdtable/IPC), the A21 `process_test`/`dash_test`,
+`test-threads`, `test-fs`, `test-ffs2`, `test-browser`, `test-nativejs`,
+`test-dom`, and `tests/smp/smp_test.py` for BIOS `-smp 1/2/4` and UEFI
+`-smp 4` all pass.
+
+### PCID status on this host
+
+QEMU 8.2.2 TCG with `-cpu max` prints:
+
+```
+qemu-system-x86_64: warning: TCG doesn't support requested feature:
+    CPUID.01H:ECX.pcid [bit 17]
+qemu-system-x86_64: warning: TCG doesn't support requested feature:
+    CPUID.07H:EBX.invpcid [bit 10]
+```
+
+The guest reports `pcid=false invpcid=false`, `PCID=off`; there is no
+`/dev/kvm`.  The implementation compiles to the expected INVPCID encoding
+(`66 0f 38 82 /r`), but **no PCID performance or correctness claim is made**.
+The fallback is what all tests and benchmarks exercised.  Validating PCID
+requires hardware (or an emulator) that reports both PCID and INVPCID.
+
 ## Where the time goes
 
 ### Boot
@@ -390,10 +490,12 @@ the same address space, so `CR3` is not rewritten and no TLB flush happens —
 that is the best case. Switching between user processes adds a `CR3` write and
 its TLB cost.
 
-`fxsave`/`fxrstor` are unconditional on every switch even though almost no
-task uses floating point. Skipping them when the FPU is clean (via `CR0.TS`
-lazy switching) is the obvious next optimisation; it would cut a meaningful
-slice of the 78 ns.
+The numbers above are the pre-A33 behaviour: `fxsave`/`fxrstor` were
+unconditional on every switch.  A33 is rebased here onto the A18 per-CPU
+scheduler and the A21 process layer (on top of A14/A26/A30/A31/A32/A34/A36);
+see **A33: lazy FPU switching and PCID on the SMP/A21 tree** below for
+same-workload TCG measurements.  The 78 ns KVM figure was not re-measured
+because this workspace has no `/dev/kvm`.
 
 ### Userland syscalls
 
@@ -429,9 +531,12 @@ they do.
 * **SMP.** One core does everything. All the parallelism in the host is unused.
   Making the scheduler, PMM, heap and VFS multi-CPU is the single largest
   available win and the largest correctness risk (`static mut` everywhere).
-* **Lazy FPU switching.** `fxsave`/`fxrstor` on every switch, unconditionally.
-* **PCID.** The CPU has it; the kernel does not use it, so every `CR3` write
-  flushes the TLB.
+* **PCID validation on real hardware.**  The code is implemented but only the
+  fallback path could be exercised here (QEMU TCG lacks PCID/INVPCID and this
+  workspace has no `/dev/kvm`).  A tagged-switch benchmark is outstanding.
+* **FPU-heavy task switching.**  Lazy FPU is neutral for tasks with live
+  x87/SSE state; avoiding save/restore on every switch for them would need a
+  different policy, not just dirty tracking.
 * **Console drawing beyond the row-mask path.** A glyph still writes 512 B of
   framebuffer; there are no AVX/non-temporal stores, and the shadow covers at
   most 256x96 cells (larger displays use the immediate glyph path). `clear`

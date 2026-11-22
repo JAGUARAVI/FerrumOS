@@ -121,12 +121,14 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         brand
     );
     sprintln!(
-        "  features: nx={} smep={} smap={} apic={} invtsc={}",
+        "  features: nx={} smep={} smap={} apic={} invtsc={} pcid={} invpcid={}",
         f.nx,
         f.smep,
         f.smap,
         f.apic,
-        f.invariant_tsc
+        f.invariant_tsc,
+        f.pcid,
+        f.invpcid
     );
     vmm::init(bi);
     sprintln!(
@@ -289,8 +291,10 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     unsafe { sched::init() };
     smp::release_aps();
     kprintln!(
-        "  scheduler: O(1) global bitmap queues, {} CPU(s) online, preemptive",
-        smp::online_count()
+        "  scheduler: O(1) global bitmap queues, {} CPU(s) online, preemptive, PCID={}, lazy FPU={}",
+        smp::online_count(),
+        if vmm::pcid_hw() { "on" } else { "off" },
+        if sched::lazy_fpu() { "on" } else { "off" }
     );
     kprintln!(
         "\x1b[1;32mboot complete\x1b[0m in {} ms",

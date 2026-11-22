@@ -10,6 +10,18 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 static BENCH_STOP: AtomicBool = AtomicBool::new(false);
 static BENCH_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Context-switch microbenchmark state.  Two kernel workers pinned to CPU 0
+/// ping-pong with `yield_now`; the elapsed TSC covers exactly 2*ITERS
+/// switches.
+static CTX_START: AtomicU64 = AtomicU64::new(0);
+static CTX_END: AtomicU64 = AtomicU64::new(0);
+static CTX_DONE: AtomicU64 = AtomicU64::new(0);
+static CTX_ITERS: AtomicU64 = AtomicU64::new(0);
+static CTX_FPU: AtomicBool = AtomicBool::new(false);
+/// Set when an FPU worker's accumulated x87 value did not survive the
+/// context switches intact.
+static CTX_FPU_BAD: AtomicU64 = AtomicU64::new(0);
+
 fn ns(cycles: u64) -> u64 {
     let hz = pit::tsc_hz();
     if hz == 0 {
@@ -482,6 +494,89 @@ pub fn sched_bench(ms: u64) -> u64 {
     n
 }
 
+extern "C" fn ctx_worker() -> ! {
+    unsafe {
+        while CTX_START.load(Ordering::Acquire) == 0 {
+            crate::sched::yield_now();
+        }
+        let n = CTX_ITERS.load(Ordering::Relaxed);
+        let fpu = CTX_FPU.load(Ordering::Relaxed);
+        if fpu {
+            // x87 stack: ST0 = running sum (0), ST1 = increment (1).  The
+            // kernel is soft-float, so only the scheduler's FXSAVE/FXRSTOR can
+            // preserve this across the yields.
+            core::arch::asm!("finit", "fld1", "fldz", options(nostack));
+        }
+        for _ in 0..n {
+            if fpu {
+                core::arch::asm!("fadd st(0), st(1)", options(nostack));
+            }
+            crate::sched::yield_now();
+        }
+        if fpu {
+            let mut got = 0.0f64;
+            core::arch::asm!(
+                "fstp qword ptr [{}]",
+                in(reg) &mut got as *mut f64,
+                options(nostack)
+            );
+            core::arch::asm!("finit", options(nostack));
+            if got != n as f64 {
+                CTX_FPU_BAD.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if CTX_DONE.fetch_add(1, Ordering::AcqRel) == 1 {
+            CTX_END.store(pit::tsc(), Ordering::Release);
+        }
+    }
+    unsafe { crate::sched::task_exit(0) }
+}
+
+/// One ping-pong run: create two CPU-0-pinned kernel workers, let each
+/// perform `iters` yields (2*iters context switches), return elapsed TSC.
+fn ctx_once(iters: u64, fpu: bool) -> Option<u64> {
+    CTX_ITERS.store(iters, Ordering::Relaxed);
+    CTX_FPU.store(fpu, Ordering::Relaxed);
+    CTX_DONE.store(0, Ordering::Relaxed);
+    CTX_END.store(0, Ordering::Relaxed);
+    CTX_START.store(0, Ordering::Relaxed);
+    let a = unsafe { crate::sched::create_kernel_on("ctx-a", ctx_worker, 10, 10, 0) }?;
+    let b = unsafe { crate::sched::create_kernel_on("ctx-b", ctx_worker, 10, 10, 0) }?;
+    CTX_START.store(pit::tsc(), Ordering::Release);
+    let mut guard = 0u64;
+    while CTX_DONE.load(Ordering::Acquire) < 2 && guard < 5_000 {
+        crate::sched::sleep_ms(1);
+        guard += 1;
+    }
+    let end = CTX_END.load(Ordering::Acquire);
+    let _ = unsafe { crate::sched::reap(a) };
+    let _ = unsafe { crate::sched::reap(b) };
+    if CTX_DONE.load(Ordering::Acquire) < 2 || end == 0 {
+        return None;
+    }
+    Some(end.wrapping_sub(CTX_START.load(Ordering::Acquire)))
+}
+
+/// Median and minimum cycles/switch over `reps` runs of 2*iters switches.
+fn ctx_bench(iters: u64, reps: usize, fpu: bool) -> Option<(u64, u64, u64)> {
+    let mut v = [0u64; 9];
+    let mut ok = 0;
+    for _ in 0..reps.min(v.len()) {
+        if let Some(cycles) = ctx_once(iters, fpu) {
+            v[ok] = cycles / (2 * iters);
+            ok += 1;
+        }
+    }
+    if ok == 0 {
+        return None;
+    }
+    v[..ok].sort_unstable();
+    let med = v[(ok - 1) / 2];
+    let min = v[0];
+    let ns = ns(med);
+    Some((min, med, ns))
+}
+
 fn median3(v: &[u64; 3]) -> u64 {
     let mut a = *v;
     if a[0] > a[1] {
@@ -566,6 +661,62 @@ pub fn run_all() {
         n,
         n * 10
     );
+    crate::kprintln!("bench: context switch (2 CPU-0 tasks, yield ping-pong, 2000 iters)");
+    CTX_FPU_BAD.store(0, Ordering::Relaxed);
+    if let Some((min, med, ns_med)) = ctx_bench(2000, 3, false) {
+        crate::kprintln!(
+            "  int: min {} cyc/switch, median {} cyc/switch, {} ns/switch",
+            min, med, ns_med
+        );
+    }
+    if let Some((min, med, ns_med)) = ctx_bench(2000, 3, true) {
+        crate::kprintln!(
+            "  fpu: min {} cyc/switch, median {} cyc/switch, {} ns/switch",
+            min, med, ns_med
+        );
+    }
+    crate::kprintln!("bench: context switch A/B (int and FPU ping-pong)");
+    let modes: [(&str, bool, bool); 4] = [
+        ("flush+eager", false, false),
+        ("pcid+eager", true, false),
+        ("flush+lazy", false, true),
+        ("pcid+lazy", true, true),
+    ];
+    let mut best = [(u64::MAX, u64::MAX); 4];
+    for round in 0..3usize {
+        for k in 0..4usize {
+            let i = (k + round) % 4;
+            let (_, pcid, lazy) = modes[i];
+            crate::sched::set_pcid_tagging(pcid);
+            crate::sched::set_lazy_fpu(lazy);
+            if let Some((imin, _, _)) = ctx_bench(2000, 2, false) {
+                if imin < best[i].0 {
+                    best[i].0 = imin;
+                }
+            }
+            if let Some((fmin, _, _)) = ctx_bench(2000, 2, true) {
+                if fmin < best[i].1 {
+                    best[i].1 = fmin;
+                }
+            }
+        }
+    }
+    for (i, (tag, _, _)) in modes.iter().enumerate() {
+        if best[i].0 != u64::MAX && best[i].1 != u64::MAX {
+            crate::kprintln!(
+                "  ab {}: int min {} cyc/switch, fpu min {} cyc/switch",
+                tag, best[i].0, best[i].1
+            );
+        }
+    }
+    crate::sched::set_pcid_tagging(true);
+    crate::sched::set_lazy_fpu(true);
+    let bad = CTX_FPU_BAD.load(Ordering::Relaxed);
+    if bad == 0 {
+        crate::kprintln!("  fpu state: OK (x87 accumulator survived every switch)");
+    } else {
+        crate::kprintln!("  fpu state: FAIL ({} corrupted results)", bad);
+    }
     console_bench();
     crate::kprintln!("bench: done");
 }

@@ -1,0 +1,51 @@
+{
+  "tag": "ctxc2-opt",
+  "kernel": "/tmp/a33c-opt-final-kernel.bin",
+  "runs": 5,
+  "pcid": false,
+  "invpcid": false,
+  "pcid_on": false,
+  "lazy_fpu": true,
+  "stats": {
+    "int": {
+      "min": 3888,
+      "median": 4399
+    },
+    "fpu": {
+      "min": 11110,
+      "median": 13326
+    },
+    "ab flush+eager int": {
+      "min": 10602,
+      "median": 11325
+    },
+    "ab flush+eager fpu": {
+      "min": 10513,
+      "median": 11489
+    },
+    "ab flush+lazy int": {
+      "min": 3933,
+      "median": 4472
+    },
+    "ab flush+lazy fpu": {
+      "min": 10547,
+      "median": 13149
+    },
+    "ab pcid+eager int": {
+      "min": 10462,
+      "median": 10924
+    },
+    "ab pcid+eager fpu": {
+      "min": 10544,
+      "median": 11092
+    },
+    "ab pcid+lazy int": {
+      "min": 3938,
+      "median": 4239
+    },
+    "ab pcid+lazy fpu": {
+      "min": 10653,
+      "median": 11830
+    }
+  }
+}

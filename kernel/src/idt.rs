@@ -252,6 +252,12 @@ pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
 }
 
 fn exception(vector: u64, f: &mut TrapFrame) {
+    // #NM is the lazy-FPU handoff, not a fault: load the current task's state
+    // and return so the x87/SSE instruction retries.  Valid in ring 0 too.
+    if vector == 7 {
+        crate::sched::handle_nm();
+        return;
+    }
     let name = match vector {
         0 => "#DE divide error",
         1 => "#DB debug",

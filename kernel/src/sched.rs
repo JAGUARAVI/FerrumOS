@@ -102,6 +102,12 @@ pub struct Task {
     pub thread: u8,
     /// 1 while this task holds a reference on its Linux address space.
     pub mm_held: u8,
+    /// PCID tag for this task's PML4 (0 = kernel/none, or PCID unavailable).
+    pub pcid: u16,
+    /// 1 once a saved FPU/SSE state exists in `fpu`.
+    pub fpu_live: u8,
+    /// 1 while the live x87/SSE registers belong to this task.
+    pub fpu_active: u8,
     /// Generation of the Linux thread group.  A task slot can be reused after
     /// a leader is reaped; comparing this value prevents a stale sibling from
     /// addressing the replacement group.
@@ -167,6 +173,9 @@ impl Task {
             clear_tid: 0,
             thread: 0,
             mm_held: 0,
+            pcid: 0,
+            fpu_live: 0,
+            fpu_active: 0,
             group_gen: 0,
             pgid: 0,
             exit_sig: 0,
@@ -192,6 +201,9 @@ static mut QUEUE_TAIL: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS]
 static READY_BITMAP: AtomicU32 = AtomicU32::new(0);
 static SCHED_READY: AtomicBool = AtomicBool::new(false);
 static GUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Lazy FPU switching: save only tasks that own live FPU registers, restore
+/// only tasks with a saved state, and let a fresh task trap on first use.
+static FPU_LAZY: AtomicBool = AtomicBool::new(true);
 
 /// Scheduler spinlock.  Interrupts are disabled for the whole critical
 /// section; every acquisition is a short queue/state update and must never
@@ -286,6 +298,70 @@ pub fn set_gui(active: bool) {
 
 pub fn gui_active() -> bool {
     GUI_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// True while context switches use the lazy FPU policy.
+pub fn lazy_fpu() -> bool {
+    FPU_LAZY.load(Ordering::Relaxed)
+}
+
+/// Benchmark switch: false restores the unconditional fxsave/fxrstor path.
+/// The policy is global; every CPU applies it on its next switch.
+pub fn set_lazy_fpu(on: bool) {
+    if !on {
+        unsafe {
+            cpu::clts();
+            let t = current();
+            if !t.is_null() && (*t).fpu_active == 0 {
+                if (*t).fpu_live != 0 {
+                    fpu_restore(&(*t).fpu);
+                } else {
+                    fpu_init();
+                }
+                (*t).fpu_active = 1;
+            }
+        }
+    }
+    FPU_LAZY.store(on, Ordering::Relaxed);
+}
+
+/// Reset the current task's FPU state after execve.  The next user x87/SSE
+/// instruction takes #NM and starts from a fresh architectural state.
+pub unsafe fn reset_fpu_current() {
+    let t = current();
+    if t.is_null() {
+        return;
+    }
+    (*t).fpu = FpuState::new();
+    (*t).fpu_live = 0;
+    (*t).fpu_active = 0;
+    cpu::stts();
+}
+
+/// PCID tag actually in use for context switches.
+pub fn pcid_tagging() -> bool {
+    crate::vmm::pcid_tagging()
+}
+
+/// Benchmark switch between tagged and untagged CR3 switching.
+pub fn set_pcid_tagging(on: bool) {
+    unsafe { crate::vmm::pcid_set_tagging(on) };
+}
+
+/// Install a PML4 immediately (execve) with the same tagging/fallback rules as
+/// the context-switch path.
+pub unsafe fn install_pml4(pml4: u64, pcid: u16) {
+    if crate::vmm::pcid_tagging() {
+        cpu::write_cr3_pcid(pml4, pcid);
+    } else if crate::vmm::pcid_hw() {
+        cpu::write_cr3_pcid(pml4, 0);
+        cpu::invpcid_all();
+    } else {
+        let cr4 = cpu::read_cr4();
+        cpu::write_cr4(cr4 & !(1 << 7));
+        cpu::write_cr3(pml4);
+        cpu::write_cr4(cr4);
+    }
 }
 
 pub unsafe fn task_mut(pid: u32) -> Option<*mut Task> {
@@ -702,20 +778,41 @@ pub unsafe fn schedule() {
     }
 
     gdt::set_kernel_stack((*next).kernel_stack_top);
-    if (*next).pml4 != 0 && (*next).pml4 != cpu::read_cr3() {
-        // Toggle PGE so the kernel's global identity-map entries cannot
-        // shadow a Linux task's private low-window mappings.
-        let cr4 = cpu::read_cr4();
-        cpu::write_cr4(cr4 & !(1 << 7));
-        cpu::write_cr3((*next).pml4);
-        cpu::write_cr4(cr4);
+    let cur_base = cpu::read_cr3_base();
+    if crate::vmm::pcid_tagging() {
+        let epoch = crate::vmm::pcid_epoch();
+        if pc.pcid_epoch.load(Ordering::Relaxed) != epoch {
+            // A tagging-mode transition flushed this CPU; rewrite CR3 even if
+            // the incoming PML4 base is unchanged so it gets its own tag.
+            pc.pcid_epoch.store(epoch, Ordering::Relaxed);
+            if (*next).pml4 != 0 {
+                cpu::write_cr3_pcid((*next).pml4, (*next).pcid);
+            }
+        } else if (*next).pml4 != 0 && (*next).pml4 != cur_base {
+            // Each live address space owns a unique PCID; switching tags is
+            // enough and the outgoing context's TLB entries stay resident.
+            cpu::write_cr3_pcid((*next).pml4, (*next).pcid);
+        }
+    } else if (*next).pml4 != 0 && (*next).pml4 != cur_base {
+        if crate::vmm::pcid_hw() {
+            // No-tag mode: everything shares PCID 0, so this switch must
+            // invalidate all contexts (global pages included).
+            cpu::write_cr3_pcid((*next).pml4, 0);
+            cpu::invpcid_all();
+        } else {
+            // Toggle PGE so the kernel's global identity-map entries cannot
+            // shadow a Linux task's private low-window mappings.
+            let cr4 = cpu::read_cr4();
+            cpu::write_cr4(cr4 & !(1 << 7));
+            cpu::write_cr3((*next).pml4);
+            cpu::write_cr4(cr4);
+        }
     }
     if cpu == 0 {
         crate::linux::flush_pending_mm();
     }
     cpu::wrmsr(MSR_FS_BASE, (*next).fs_base);
-    fpu_save(&mut (*prev).fpu);
-    fpu_restore(&(*next).fpu);
+    fpu_switch(prev, next);
     if kick {
         smp::kick_idle_cpus();
     }
@@ -910,6 +1007,9 @@ unsafe fn init_task(
     (*t).clear_tid = 0;
     (*t).thread = 0;
     (*t).mm_held = 0;
+    (*t).pcid = 0;
+    (*t).fpu_live = 0;
+    (*t).fpu_active = 0;
     (*t).group_gen = NEXT_GROUP_GEN.fetch_add(1, Ordering::Relaxed);
     (*t).pgid = slot as u32;
     (*t).exit_sig = 0;
@@ -1051,6 +1151,19 @@ pub unsafe fn wake_task(pid: u32) -> bool {
 }
 
 pub unsafe fn create_kernel(name: &str, entry: extern "C" fn() -> !, priority: u8, quantum: u32) -> Option<u32> {
+    create_kernel_on(name, entry, priority, quantum, -1)
+}
+
+/// Create a kernel task pinned to `cpu` (-1 = any CPU).  Used by the
+/// context-switch benchmark so its two workers ping-pong on one CPU even when
+/// the guest has several.
+pub unsafe fn create_kernel_on(
+    name: &str,
+    entry: extern "C" fn() -> !,
+    priority: u8,
+    quantum: u32,
+    cpu: i8,
+) -> Option<u32> {
     let slot;
     {
         let _g = SCHED_LOCK.lock();
@@ -1061,7 +1174,7 @@ pub unsafe fn create_kernel(name: &str, entry: extern "C" fn() -> !, priority: u
         (*t).kernel_stack_top = top;
         (*t).pml4 = vmm::kernel_pml4_phys();
         (*t).entry_fn = entry as u64;
-        (*t).pinned_cpu = -1;
+        (*t).pinned_cpu = cpu;
 
         let sp = top - 7 * 8;
         for i in 0..6 {
@@ -1095,10 +1208,18 @@ pub unsafe fn create_user(
         let _g = SCHED_LOCK.lock();
         slot = alloc_slot()?;
         let (kslot, top) = alloc_kstack()?;
+        // Shared CLONE_VM address spaces bump the PCID refcount; a new PML4
+        // gets a fresh nonzero tag.  A failure is a resource limit.
+        let Some(pcid) = vmm::pcid_assign(pml4) else {
+            vmm::unmap_kstack(kslot, |pa| pmm::free_page(pa));
+            KSTACK_USED[kslot] = false;
+            return None;
+        };
         let t = init_task(slot, name, priority, quantum, parent, true);
         (*t).kstack_slot = kslot as u16;
         (*t).kernel_stack_top = top;
         (*t).pml4 = pml4;
+        (*t).pcid = pcid;
         (*t).entry = entry;
         (*t).user_stack = user_rsp;
         (*t).brk_start = brk;
@@ -1193,11 +1314,17 @@ pub unsafe fn create_user_frame(
     let _g = SCHED_LOCK.lock();
     slot = alloc_slot()?;
     let (kslot, top) = alloc_kstack()?;
+    let Some(pcid) = vmm::pcid_assign(pml4) else {
+        vmm::unmap_kstack(kslot, |pa| pmm::free_page(pa));
+        KSTACK_USED[kslot] = false;
+        return None;
+    };
     let t = init_task(slot, name, priority, quantum, parent, true);
     (*t).pinned_cpu = 0;
     (*t).kstack_slot = kslot as u16;
     (*t).kernel_stack_top = top;
     (*t).pml4 = pml4;
+    (*t).pcid = pcid;
     (*t).entry = regs.rip;
     (*t).user_stack = regs.rsp;
     (*t).brk_start = brk;
@@ -1418,7 +1545,7 @@ unsafe fn reap_dead_threads() {
         DEAD_THREADS.store(true, Ordering::Relaxed);
         return;
     }
-    let cr3 = cpu::read_cr3();
+    let cr3 = cpu::read_cr3_base();
     let me = current();
     let mut pending = false;
     for i in 0..MAX_TASKS {
@@ -1547,6 +1674,9 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         // reach reap with it still live, and this is the fallback.
         close_task_fds(t);
         if (*t).user != 0 && (*t).pml4 != 0 {
+            // Drop this task's reference on the address space's PCID before
+            // the page tables can be freed or the task slot reused.
+            vmm::pcid_release((*t).pml4);
             if (*t).abi == crate::linux::ABI_LINUX {
                 if (*t).mm_held != 0 {
                     (*t).mm_held = 0;
@@ -1873,4 +2003,77 @@ unsafe fn fpu_save(state: &mut FpuState) {
 #[inline(always)]
 unsafe fn fpu_restore(state: &FpuState) {
     asm!("fxrstor [{}]", in(reg) state as *const FpuState, options(nostack, preserves_flags));
+}
+
+/// Architecturally initial x87 + SSE state (FNINIT plus the reset MXCSR).
+#[inline(always)]
+unsafe fn fpu_init() {
+    asm!("fninit", options(nostack, preserves_flags));
+    let mxcsr: u32 = 0x1f80;
+    asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+}
+
+/// Pick the FPU state for `next`, and save `prev` only when it owns the live
+/// registers.  A task that has never touched x87/SSE starts with CR0.TS=1;
+/// its first FPU instruction takes #NM, which loads a fresh state.  CR0.TS is
+/// per-CPU, so this also works when a task migrates between cores.
+unsafe fn fpu_switch(prev: *mut Task, next: *mut Task) {
+    if !FPU_LAZY.load(Ordering::Relaxed) {
+        fpu_save(&mut (*prev).fpu);
+        (*prev).fpu_live = 1;
+        (*prev).fpu_active = 1;
+        fpu_restore(&(*next).fpu);
+        (*next).fpu_active = 1;
+        cpu::clts();
+        return;
+    }
+    if (*prev).fpu_active != 0 {
+        fpu_save(&mut (*prev).fpu);
+        (*prev).fpu_live = 1;
+        (*prev).fpu_active = 0;
+    }
+    if (*next).fpu_live != 0 {
+        // Known FPU user: restore eagerly so its next instruction cannot trap.
+        fpu_restore(&(*next).fpu);
+        (*next).fpu_active = 1;
+        cpu::clts();
+    } else {
+        (*next).fpu_active = 0;
+        cpu::stts();
+    }
+}
+
+/// #NM (vector 7): TS was set because the incoming task was not known to use
+/// x87/SSE.  Clear TS, load its saved state (or a fresh one), and let the
+/// faulting instruction retry.  Kernel-mode #NM takes the same path so an
+/// unexpected SSE instruction in the kernel cannot panic.
+pub fn handle_nm() {
+    unsafe {
+        cpu::clts();
+        let t = current();
+        if t.is_null() {
+            fpu_init();
+            return;
+        }
+        if (*t).fpu_active == 0 {
+            if (*t).fpu_live != 0 {
+                fpu_restore(&(*t).fpu);
+            } else {
+                fpu_init();
+            }
+            (*t).fpu_active = 1;
+        }
+    }
+}
+
+/// A clone/fork/vfork child inherits the caller's x87/SSE state.  Capture
+/// live registers first; the caller keeps using them after the syscall.
+pub unsafe fn copy_fpu_state(dst: *mut Task, src: *mut Task) {
+    if (*src).fpu_active != 0 {
+        fpu_save(&mut (*src).fpu);
+        (*src).fpu_live = 1;
+    }
+    (*dst).fpu = (*src).fpu;
+    (*dst).fpu_live = (*src).fpu_live;
+    (*dst).fpu_active = 0;
 }

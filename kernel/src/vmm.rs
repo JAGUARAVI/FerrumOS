@@ -3,8 +3,9 @@
 use crate::bootinfo::BootInfo;
 use crate::cpu;
 use crate::pmm;
+use crate::sync::IrqSpinLock;
 use core::arch::x86_64::__cpuid;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const PRESENT: u64 = 1 << 0;
@@ -51,6 +52,31 @@ static USE_1G_PAGES: AtomicBool = AtomicBool::new(false);
 
 static mut KSTACK_PDPT: PageTable = PageTable { entries: [0; 512] };
 static mut KSTACK_PD: PageTable = PageTable { entries: [0; 512] };
+
+/// PCID hardware is enabled on every CPU (CPUID PCID+INVPCID, CR4.PCIDE).
+static PCID_HW: AtomicBool = AtomicBool::new(false);
+/// Use PCID tags on CR3 switches.  Turning this off keeps PCIDE enabled but
+/// flushes all contexts per switch; the context-switch benchmark uses it to
+/// compare tagged and untagged switches on the same boot.
+static PCID_TAGGING: AtomicBool = AtomicBool::new(true);
+/// Bumped on every tagging-mode transition so each CPU rewrites CR3 with the
+/// correct tag even when the PML4 base did not change.
+static PCID_EPOCH: AtomicU32 = AtomicU32::new(0);
+static NEXT_PCID: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct PcidSlot {
+    pml4: u64,
+    pcid: u16,
+    refs: u16,
+}
+
+/// One slot per task reference, plus headroom for execve (the old and new
+/// image of the same task coexist for one syscall).
+static mut PCID_SLOTS: [PcidSlot; MAX_TASKS + 4] =
+    [PcidSlot { pml4: 0, pcid: 0, refs: 0 }; MAX_TASKS + 4];
+/// Assignment/release run from spawn, exec and reap on different CPUs.
+static PCID_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 pub const KSTACK_BASE: u64 = 0xFFFF_8000_0000_0000;
 pub const KSTACK_SLOT: u64 = 64 * 1024;
@@ -125,12 +151,23 @@ pub fn init(_bi: &BootInfo) {
             cr4 |= 1 << 21; // SMAP (kernel copies user data via the identity map)
             unsafe { crate::cpu::SMAP_ACTIVE = 1 };
         }
+        // PCID needs a way to invalidate one context without dropping all
+        // others; require INVPCID as well so the fallback is never ambiguous.
+        let pcid_ok = features.pcid && features.invpcid;
+        if pcid_ok {
+            cr4 |= 1 << 17; // PCIDE
+        }
         cpu::write_cr4(cr4);
+        PCID_HW.store(pcid_ok, Ordering::SeqCst);
 
         // Write-protect kernel read-only mappings.
         cpu::write_cr0(cpu::read_cr0() | (1 << 16));
 
-        cpu::write_cr3(kernel_pml4_phys());
+        if pcid_ok {
+            cpu::write_cr3_pcid(kernel_pml4_phys(), 0);
+        } else {
+            cpu::write_cr3(kernel_pml4_phys());
+        }
         VMM_READY.store(true, Ordering::SeqCst);
         let _ = pdpt;
     }
@@ -344,13 +381,122 @@ pub fn enabled() -> bool {
     VMM_READY.load(Ordering::Relaxed)
 }
 
+/// Flush this CPU's TLB.  Safe from IPI context and with interrupts off.
 pub unsafe fn flush_tlb() {
-    let cr3 = cpu::read_cr3();
-    cpu::write_cr3(cr3);
+    if pcid_hw() {
+        // With CR4.PCIDE=1, MOV to CR3 does not invalidate anything; a full
+        // flush must use INVPCID type 2 (global pages included).
+        cpu::invpcid_all();
+    } else {
+        let cr3 = cpu::read_cr3();
+        cpu::write_cr3(cr3);
+    }
 }
 
 pub unsafe fn flush_page(va: u64) {
     cpu::invlpg(va);
+}
+
+/// True when CR4.PCIDE is enabled on this CPU and the CPU has INVPCID.
+pub fn pcid_hw() -> bool {
+    PCID_HW.load(Ordering::Relaxed)
+}
+
+/// True when CR3 switches should carry per-address-space PCID tags.
+pub fn pcid_tagging() -> bool {
+    pcid_hw() && PCID_TAGGING.load(Ordering::Relaxed)
+}
+
+/// Runtime switch for the benchmark.  Turning tagging off keeps PCIDE set
+/// but makes the scheduler write PCID 0 and invalidate all contexts on every
+/// switch (the pre-PCID behaviour).  Both transitions flush the local TLB;
+/// every CPU bumps its own epoch before its next switch.
+pub unsafe fn pcid_set_tagging(on: bool) {
+    if !pcid_hw() {
+        return;
+    }
+    cpu::invpcid_all();
+    PCID_TAGGING.store(on, Ordering::SeqCst);
+    PCID_EPOCH.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Monotonic id of the current tagging policy.
+pub fn pcid_epoch() -> u32 {
+    PCID_EPOCH.load(Ordering::Relaxed)
+}
+
+/// Record one reference from `pml4` to a unique nonzero PCID.  Address spaces
+/// that share a PML4 (CLONE_VM threads/vfork) share the PCID and bump its
+/// refcount.  Returns 0 when PCID is unavailable, or `None` when the table is
+/// full.  Ring-3 address spaces run on CPU 0, so the chosen tag is only ever
+/// installed there; the allocator itself is global because processes can be
+/// created/reaped from any CPU.
+pub unsafe fn pcid_assign(pml4: u64) -> Option<u16> {
+    if !pcid_hw() || pml4 == 0 {
+        return Some(0);
+    }
+    let _g = PCID_LOCK.lock();
+    let mut result = None;
+    for s in PCID_SLOTS.iter_mut() {
+        if s.refs != 0 && s.pml4 == pml4 {
+            s.refs += 1;
+            result = Some(s.pcid);
+            break;
+        }
+    }
+    if result.is_none() {
+        let free = PCID_SLOTS.iter().position(|s| s.refs == 0);
+        if let Some(i) = free {
+            let mut chosen = 0u16;
+            for _ in 0..4095 {
+                let n = NEXT_PCID.fetch_add(1, Ordering::Relaxed);
+                let cand = ((n % 4095) + 1) as u16;
+                let used = PCID_SLOTS.iter().any(|s| s.refs != 0 && s.pcid == cand);
+                if !used {
+                    chosen = cand;
+                    break;
+                }
+            }
+            if chosen != 0 {
+                // A recycled PCID may still hold translations for its previous
+                // address space.  They must not survive into the new PML4.
+                cpu::invpcid_single(chosen);
+                PCID_SLOTS[i] = PcidSlot {
+                    pml4,
+                    pcid: chosen,
+                    refs: 1,
+                };
+                result = Some(chosen);
+            }
+        }
+    }
+    result
+}
+
+/// Drop one reference; the last one retires the PCID and invalidates it so a
+/// later page-table page reuse cannot expose stale translations.  User
+/// address spaces are pinned to CPU 0, which is the CPU that ran them; the
+/// A18 TLB shootdown covers shared kernel mappings separately.
+pub unsafe fn pcid_release(pml4: u64) {
+    if !pcid_hw() || pml4 == 0 {
+        return;
+    }
+    let _g = PCID_LOCK.lock();
+    let mut freed = 0u16;
+    for s in PCID_SLOTS.iter_mut() {
+        if s.refs != 0 && s.pml4 == pml4 {
+            s.refs -= 1;
+            if s.refs == 0 {
+                freed = s.pcid;
+                s.pml4 = 0;
+                s.pcid = 0;
+            }
+            break;
+        }
+    }
+    if freed != 0 {
+        cpu::invpcid_single(freed);
+    }
 }
 
 pub fn table_index(va: u64, level: u32) -> usize {
@@ -428,6 +574,20 @@ pub unsafe fn map_page<F: FnMut() -> Option<u64>>(
     };
 
     pt.entries[pt_index(va)] = pa & 0x000F_FFFF_FFFF_F000 | flags | PRESENT;
+    // A live address space may have cached a not-present entry for this VA.
+    // Kernel-stack mappings are also visible through every Linux PML4 because
+    // PML4[256] points at the shared kernel stack tables, so invalidate for
+    // the current context in both cases.
+    let cur = cpu::read_cr3_base();
+    if pml4_phys == cur || pml4_phys == kernel_pml4_phys() {
+        cpu::invlpg(va);
+    }
+    if pml4_phys == kernel_pml4_phys() && pcid_hw() && cur != kernel_pml4_phys() {
+        // The kernel stack tables are shared by every user PML4.  A user
+        // context is current, so PCID 0 may hold a stale translation for
+        // this slot from an earlier kernel task; drop the kernel context.
+        cpu::invpcid_single(0);
+    }
     true
 }
 
@@ -454,6 +614,14 @@ pub unsafe fn unmap_page(pml4_phys: u64, va: u64) -> Option<u64> {
     }
     let pa = *entry & 0x000F_FFFF_FFFF_F000;
     *entry = 0;
+    let cur = cpu::read_cr3_base();
+    if pml4_phys == cur || pml4_phys == kernel_pml4_phys() {
+        cpu::invlpg(va);
+    }
+    if pml4_phys == kernel_pml4_phys() && pcid_hw() && cur != kernel_pml4_phys() {
+        // Shared kernel stack table: see map_page.
+        cpu::invpcid_single(0);
+    }
     Some(pa)
 }
 
