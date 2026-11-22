@@ -68,7 +68,8 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-shelljobs`, `make test-net-e1000e`,
+  `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
+  `make test-audio`, `make test-pkg`, `make test-net-e1000e`,
   `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
@@ -213,6 +214,10 @@ The user's explicit steering for this repository:
 
 ## Storage drivers and kernel budget
 
+- `kernel/src/hda.rs` is a playback-only Intel HDA M1 (`/dev/audio`, 48 kHz
+  S16LE stereo, CORB/RIRB, 16-entry BDL), tested by `make test-audio` with a
+  QEMU WAV capture.  It is not ALSA/Pulse/OSS and has no capture, mixer,
+  hotplug, HDMI/DP, USB audio or physical-hardware validation.
 - `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both
@@ -312,7 +317,9 @@ The user's explicit steering for this repository:
   ports advance monotonically through 49152..65535 so a closed connection is
   not immediately reused while the peer still has it in TIME_WAIT. `ntp
   <server[:port]>` performs an SNTP request and updates the cached RTC/PIT
-  wall clock. No IPv6, VLANs, or link-state events. The
+  wall clock. IPv6 is loopback-only (`::1` ICMPv6/UDP/TCP and Linux
+  `AF_INET6`, A67) with no NDP/SLAAC/DHCPv6/external IPv6; there are no
+  VLANs or link-state events. The
   network test uses host port 8000 and tries 8001..8019 if busy; it runs
   `dhcp` and verifies the lease plus ping/HTTP afterwards. The browser test
   binds `127.0.0.2:8000` and uses slirp `guestfwd` so the guest URL stays
