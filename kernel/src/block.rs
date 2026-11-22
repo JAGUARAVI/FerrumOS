@@ -323,10 +323,27 @@ impl Device {
 
 fn add_device(kind: DeviceKind, sectors: u64, sector_size: u16, name: &str) -> Option<usize> {
     unsafe {
-        if DEVICE_COUNT >= MAX_DEVICES || sectors == 0 {
+        if sectors == 0 {
             return None;
         }
-        let idx = DEVICE_COUNT;
+        let mut idx = None;
+        for i in 0..DEVICE_COUNT {
+            if !DEVICES[i].used {
+                idx = Some(i);
+                break;
+            }
+        }
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                if DEVICE_COUNT >= MAX_DEVICES {
+                    return None;
+                }
+                let i = DEVICE_COUNT;
+                DEVICE_COUNT += 1;
+                i
+            }
+        };
         let mut d = Device::empty();
         d.used = true;
         d.kind = kind;
@@ -336,8 +353,147 @@ fn add_device(kind: DeviceKind, sectors: u64, sector_size: u16, name: &str) -> O
         d.name[..n].copy_from_slice(&name.as_bytes()[..n]);
         d.name_len = n as u8;
         DEVICES[idx] = d;
-        DEVICE_COUNT += 1;
         Some(idx)
+    }
+}
+
+fn push_volume(v: Volume) -> Option<usize> {
+    unsafe {
+        if !v.used || v.sectors == 0 {
+            return None;
+        }
+        let mut idx = None;
+        for i in 0..VOLUME_COUNT {
+            if !VOLUMES[i].used {
+                idx = Some(i);
+                break;
+            }
+        }
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                if VOLUME_COUNT >= MAX_VOLUMES {
+                    return None;
+                }
+                let i = VOLUME_COUNT;
+                VOLUME_COUNT += 1;
+                i
+            }
+        };
+        VOLUMES[idx] = v;
+        Some(idx)
+    }
+}
+
+/// Scan one device for MBR/GPT partitions.  Shared by boot and USB hotplug.
+fn scan_device(di: usize) {
+    unsafe {
+        if di >= DEVICE_COUNT || !DEVICES[di].used {
+            return;
+        }
+        let dev = DEVICES[di];
+        let mut mbr = [0u8; SECTOR_SIZE];
+        let mut any = false;
+        let mut is_gpt = false;
+        let mut read_ok = false;
+        if dev.read_sector(0, &mut mbr).is_ok() {
+            read_ok = true;
+            is_gpt = has_protective_mbr(&mbr);
+            if is_gpt {
+                let mut parts = [Partition::default(); MAX_VOLUMES];
+                let n = decode_gpt(&dev, &mut parts);
+                for p in parts[..n].iter() {
+                    any = true;
+                    let _ = push_volume(Volume {
+                        used: true,
+                        dev: di as u8,
+                        start_lba: p.start_lba,
+                        sectors: p.sectors,
+                        part: p.index,
+                        ty: p.ty,
+                    });
+                }
+                // Never fall through to the whole disk when the disk claims
+                // GPT: that would expose the backup header or an unrelated
+                // region as a filesystem.
+            } else {
+                let parts = decode_mbr(&mbr, dev.sectors);
+                for p in parts.iter() {
+                    if p.ty == 0 || p.sectors == 0 {
+                        continue;
+                    }
+                    if p.start_lba >= dev.sectors || p.start_lba + p.sectors > dev.sectors {
+                        continue;
+                    }
+                    any = true;
+                    let _ = push_volume(Volume {
+                        used: true,
+                        dev: di as u8,
+                        start_lba: p.start_lba,
+                        sectors: p.sectors,
+                        part: p.index,
+                        ty: p.ty,
+                    });
+                }
+            }
+        }
+        if !any && !is_gpt && read_ok {
+            let _ = push_volume(Volume {
+                used: true,
+                dev: di as u8,
+                start_lba: 0,
+                sectors: dev.sectors,
+                part: 0,
+                ty: 0,
+            });
+        }
+    }
+}
+
+/// Register a USB BOT device after a hotplug probe.  Returns the block device
+/// index.  Only valid after `block::init` has run.
+pub fn is_initialized() -> bool {
+    unsafe { INITIALIZED }
+}
+
+pub fn add_usb_storage(index: usize, sectors: u64, sector_size: u16) -> Option<usize> {
+    let _g = INIT_LOCK.lock();
+    unsafe {
+        if !INITIALIZED || sector_size != SECTOR_SIZE as u16 {
+            return None;
+        }
+        for i in 0..DEVICE_COUNT {
+            if DEVICES[i].used && DEVICES[i].kind == (DeviceKind::Usb { index: index as u8 }) {
+                return Some(i);
+            }
+        }
+        let mut nb = [0u8; 8];
+        let name = format_two("usb", index, &mut nb);
+        let di = add_device(
+            DeviceKind::Usb { index: index as u8 },
+            sectors,
+            sector_size,
+            name,
+        )?;
+        scan_device(di);
+        Some(di)
+    }
+}
+
+/// Remove a USB block device and its volumes.  The caller must have checked
+/// that no VFS mount references it.
+pub fn remove_usb(di: usize) {
+    let _g = INIT_LOCK.lock();
+    unsafe {
+        if di >= DEVICE_COUNT || !DEVICES[di].used {
+            return;
+        }
+        DEVICES[di].used = false;
+        for i in 0..VOLUME_COUNT {
+            if VOLUMES[i].used && VOLUMES[i].dev as usize == di {
+                VOLUMES[i].used = false;
+            }
+        }
     }
 }
 
@@ -439,12 +595,14 @@ pub fn init() -> bool {
                     continue;
                 }
                 let name = format_two("usb", i, &mut name_buf);
-                add_device(
+                if let Some(di) = add_device(
                     DeviceKind::Usb { index: i as u8 },
                     info.sectors,
                     info.sector_size as u16,
                     name,
-                );
+                ) {
+                    crate::usb::set_block_dev(i, di as u8);
+                }
             }
         }
 
@@ -452,71 +610,12 @@ pub fn init() -> bool {
         // entries; a plain MBR exposes up to four primaries; everything else
         // is one whole-disk volume.
         for di in 0..DEVICE_COUNT {
-            let dev = DEVICES[di];
-            let mut mbr = [0u8; SECTOR_SIZE];
-            let mut any = false;
-            let mut is_gpt = false;
-            if dev.read_sector(0, &mut mbr).is_ok() {
-                is_gpt = has_protective_mbr(&mbr);
-                if is_gpt {
-                    let mut parts = [Partition::default(); MAX_VOLUMES];
-                    let n = decode_gpt(&dev, &mut parts);
-                    for p in parts[..n].iter() {
-                        if VOLUME_COUNT >= MAX_VOLUMES {
-                            break;
-                        }
-                        any = true;
-                        VOLUMES[VOLUME_COUNT] = Volume {
-                            used: true,
-                            dev: di as u8,
-                            start_lba: p.start_lba,
-                            sectors: p.sectors,
-                            part: p.index,
-                            ty: p.ty,
-                        };
-                        VOLUME_COUNT += 1;
-                    }
-                    // Never fall through to the whole disk when the disk
-                    // claims GPT: that would expose the backup header or an
-                    // unrelated region as a filesystem.
-                } else {
-                    let parts = decode_mbr(&mbr, dev.sectors);
-                    for p in parts.iter() {
-                        if p.ty == 0 || p.sectors == 0 {
-                            continue;
-                        }
-                        if p.start_lba >= dev.sectors || p.start_lba + p.sectors > dev.sectors {
-                            continue;
-                        }
-                        any = true;
-                        if VOLUME_COUNT < MAX_VOLUMES {
-                            VOLUMES[VOLUME_COUNT] = Volume {
-                                used: true,
-                                dev: di as u8,
-                                start_lba: p.start_lba,
-                                sectors: p.sectors,
-                                part: p.index,
-                                ty: p.ty,
-                            };
-                            VOLUME_COUNT += 1;
-                        }
-                    }
-                }
-            }
-            if !any && !is_gpt && VOLUME_COUNT < MAX_VOLUMES {
-                VOLUMES[VOLUME_COUNT] = Volume {
-                    used: true,
-                    dev: di as u8,
-                    start_lba: 0,
-                    sectors: dev.sectors,
-                    part: 0,
-                    ty: 0,
-                };
-                VOLUME_COUNT += 1;
+            if DEVICES[di].used {
+                scan_device(di);
             }
         }
         INITIALIZED = true;
-        DEVICE_COUNT > 0
+        (0..DEVICE_COUNT).any(|i| DEVICES[i].used)
     }
 }
 
@@ -797,7 +896,7 @@ pub fn device_count() -> usize {
 
 pub fn device(index: usize) -> Option<Device> {
     unsafe {
-        if index < DEVICE_COUNT {
+        if index < DEVICE_COUNT && DEVICES[index].used {
             Some(DEVICES[index])
         } else {
             None
@@ -811,7 +910,7 @@ pub fn volume_count() -> usize {
 
 pub fn volume(index: usize) -> Option<Volume> {
     unsafe {
-        if index < VOLUME_COUNT {
+        if index < VOLUME_COUNT && VOLUMES[index].used {
             Some(VOLUMES[index])
         } else {
             None
@@ -822,7 +921,7 @@ pub fn volume(index: usize) -> Option<Volume> {
 pub fn find_device(name: &str) -> Option<usize> {
     unsafe {
         for i in 0..DEVICE_COUNT {
-            if DEVICES[i].name_str() == name {
+            if DEVICES[i].used && DEVICES[i].name_str() == name {
                 return Some(i);
             }
         }

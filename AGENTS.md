@@ -57,7 +57,7 @@ The user's explicit steering for this repository:
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
   `make test-fs`, `make test-net`, `make test-linux`, `make test-threads`,
   `make test-browser`, `make test-usb`, `make test-usb-storage`,
-  `make test-nativejs`, `make test-dom`.
+  `make test-usb-hub`, `make test-nativejs`, `make test-dom`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa or DOM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
@@ -200,15 +200,21 @@ The user's explicit steering for this repository:
   firmware left the IOMMU off, use one I/O queue/command slot, and do not
   support hotplug or MSI.
 - `kernel/src/usb.rs`/`usb_hid.rs` provide **xHCI + boot HID** keyboard,
-  mouse and tablet on root ports (`make test-usb`), plus **USB mass storage**
-  over Bulk-Only Transport (BOT): SCSI INQUIRY, TUR, REQUEST SENSE,
-  READ CAPACITY(10)/(16), READ(10)/(16), WRITE(10)/(16) and
-  SYNCHRONIZE CACHE. Storage registers as `usb0`.. in the block layer with
-  MBR/GPT scan and mounts through the VFS (`make test-usb-storage`); 512-byte
-  logical sectors only (4Kn is rejected), one LUN, root ports only. No
-  EHCI/UHCI, hubs, hotplug, isochronous endpoints, UAS, multiple LUNs or
-  storage on hubs. Polled from the PIT; BAR0 is mapped uncached at
-  `0xFFFF_C100_0000_0000`. See `docs/USB_STORAGE.md`.
+  mouse and tablet on root ports and behind **USB 2.0 hubs** (`make test-usb`,
+  `make test-usb-hub`), plus **USB mass storage** over Bulk-Only Transport
+  (BOT): SCSI INQUIRY, TUR, REQUEST SENSE, READ CAPACITY(10)/(16),
+  READ(10)/(16), WRITE(10)/(16) and SYNCHRONIZE CACHE. Storage registers as
+  `usb0`.. in the block layer with MBR/GPT scan and mounts through the VFS
+  (`make test-usb-storage`); 512-byte logical sectors only (4Kn is rejected),
+  one LUN. Hubs are enumerated with the class descriptor, downstream port
+  power/reset and xHCI route strings; high-speed hubs get TT slot/port fields
+  for low/full-speed children (multi-TT hubs run in single-TT alt 0). The PIT
+  polls root `PORTSC` and hub `GET_PORT_STATUS`, hot-adds/removes HID and
+  storage, and disables slots. Mounted storage removal reports EBUSY (explicit
+  `usb remove`) or keeps the block device OFFLINE (physical unplug); see
+  `docs/USB_HUBS.md`. No EHCI/UHCI, SuperSpeed hubs, isochronous endpoints,
+  UAS, multiple LUNs or MSI. Polled from the PIT; BAR0 is mapped uncached at
+  `0xFFFF_C100_0000_0000`. See also `docs/USB_STORAGE.md`.
 - The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~967 KiB
   and the kernel is linked at 16 MiB with a 64 MiB bound (`__stack_top`
@@ -278,7 +284,8 @@ The user's explicit steering for this repository:
 
 - Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
   `kernel/src/` are authoritative.
-- Current: `docs/LINUX_ABI.md`, `docs/USB_STORAGE.md`.
+- Current: `docs/LINUX_ABI.md`, `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`,
+  `docs/FFS2_KERNEL.md`.
 - Partial/stale: `README.md` (128 KiB stack, mmap range),
   `docs/ARCHITECTURE.md` (128 KiB stack, LBA 2048, mmap range),
   `docs/BUILDING.md` (old LBA 2048 / target list),

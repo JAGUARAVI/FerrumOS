@@ -35,7 +35,7 @@ failure symptoms below rather than assuming it is a kernel bug.
 | Firmware | UEFI | use the UEFI path (`EFI/BOOT/BOOTX64.EFI`); the BIOS path also exists |
 | Graphics | Radeon 780M (integrated) | GOP gives a linear framebuffer; the kernel never touches the GPU driver |
 | Storage | internal NVMe SSD (typical) | native NVMe and AHCI drivers are present; access is via the `nvme`/`ahci` shell commands, not yet mounted as `/disk` |
-| USB | xHCI (USB 3.x) | xHCI + HID keyboard/mouse work on root ports; no hubs, hotplug or storage; EHCI/UHCI are not implemented |
+| USB | xHCI (USB 3.x) | xHCI HID and BOT mass storage work on root ports and USB 2.0 hubs; polled hotplug, mounted-removal EBUSY. SuperSpeed hubs, EHCI/UHCI and UAS are not implemented |
 | Keyboard | laptop internal | **PS/2 via the 8042 controller or I²C HID** — see the caveats |
 | Touchpad | laptop internal | usually I²C HID, **not** PS/2 — likely non-functional |
 
@@ -173,9 +173,10 @@ This is where real laptops differ most from QEMU.
 * **Keyboard:** the driver speaks PS/2 scancode set 1 through the 8042
   controller. Most laptop keyboards are still exposed that way by the
   firmware's legacy emulation (SMM), so typing usually works. If the keyboard
-  is dead, a **USB keyboard on an xHCI root port** is now a working fallback:
-  the native xHCI + boot-HID stack enumerates keyboard, mouse and tablet
-  devices (no hubs, hotplug or EHCI/UHCI).
+  is dead, a **USB keyboard on an xHCI root port or USB 2.0 hub** is a working
+  fallback: the native xHCI + boot-HID stack enumerates keyboard, mouse and
+  tablet devices directly or behind hubs (hotplug supported; SuperSpeed hubs
+  and EHCI/UHCI are not).
 * **Touchpad:** laptop touchpads are almost always **I²C HID** (or SMBus)
   devices today. There is no I²C HID driver, so the internal touchpad will do
   nothing. Use an **external USB mouse** on an xHCI root port, or a PS/2 mouse
