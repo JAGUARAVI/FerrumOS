@@ -15,7 +15,8 @@
 //!   ever placed there;
 //! * build a **separate Linux-task PML4** whose PML4[0] maps
 //!   `[0, 4 MiB)` and `[16 MiB, 64 GiB)` as supervisor identity pages, and
-//!   maps `[4 MiB, 16 MiB)` with private 4 KiB user page tables;
+//!   maps `[4 MiB, 16 MiB)` with private 4 KiB user page tables (the live
+//!   kernel currently maps 1..64 GiB supervisor and uses a 2 MiB stack);
 //! * place the low static image at 4 MiB, the Linux stack near the top of the
 //!   lower canonical half, and PIE/mmap/vDSO regions in PML4[254]/[255].
 //!
@@ -26,7 +27,10 @@
 
 use crate::linux_abi::abi;
 
-pub const KERNEL_PHYS_BASE: u64 = 0x0010_0000; // 1 MiB, linker.ld
+/// Host-model kernel base.  The live linker now places the kernel at
+/// physical 16 MiB; this value is retained for the historical 4 MiB plan and
+/// its host tests.
+pub const KERNEL_PHYS_BASE: u64 = 0x0010_0000; // 1 MiB in the original model
 pub const LOW_MEMORY_END: u64 = 0x0010_0000; // first MiB reserved by pmm
 /// Everything the kernel needs at low physical addresses must end here.
 pub const KERNEL_LOW_LIMIT: u64 = 0x0040_0000; // 4 MiB

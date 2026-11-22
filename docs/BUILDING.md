@@ -141,11 +141,11 @@ the only difference is which firmware entry point you use.
 
 | LBA | Bytes | Content |
 |-----|-------|---------|
-| 0 | 512 | stage1 MBR: boot code, ESP entry (type `0xEF`, bootable) and FerrumFS entry (type `0x99`), `0x55AA` |
+| 0 | 512 | stage1 MBR: boot code, ESP entry (type `0xEF`, bootable) and FFS2 entry (type `0x99`), `0x55AA` |
 | 1..64 | 32 KiB | stage2 (loaded to `0x8000`); kernel header patched at file offset `0x1F00` |
 | 128.. | ≤ 64 MiB | kernel flat binary (loaded to `0x1000000`, 16 MiB) |
 | 4096.. | 64 MiB | FAT32 ESP: `/EFI/BOOT/BOOTX64.EFI`, `/kernel.bin` (moved by `fix_layout.py` when the kernel grows) |
-| 135168.. | 384 MiB | FerrumFS1 data partition |
+| 135168.. | 384 MiB | FFS2 data partition (label `FERRUM`, 98,304 × 4 KiB blocks) |
 
 The ESP is discovered from the MBR (currently LBA 4096), so use
 `mdir -i image@@2097152 ::/` and `mount -o loop,offset=2097152` for this image;
@@ -153,7 +153,7 @@ The ESP is discovered from the MBR (currently LBA 4096), so use
 inside both images, a single USB stick boots BIOS and UEFI machines.
 
 `make verify` checks all of the above without booting both images (MBR
-signature, discovered ESP/FerrumFS extents, `KERN` header, load address,
+signature, discovered ESP/FFS2 extents, `KERN` header, load address,
 kernel sector count/non-overlap
 and bytes, FAT32 signature, `/EFI`, `BOOTX64.EFI`, `/kernel.bin`).
 
@@ -296,7 +296,9 @@ The vendored no_std Boa build stages every target `*.rlib`, build-script
 `*.so`, and the host proc-macro dylibs from both
 `target/release/deps/*.so` and
 `target/x86_64-unknown-linux-gnu/release/deps/*.so`.  The freestanding
-`/disk/bin/js` link uses `-C panic=abort -C opt-level=z -C strip=symbols`
+`/disk/bin/js` link uses `-C panic=abort -C opt-level=z -C strip=symbols`.
+`build/ferrumfs.img` remains the FerrumFS1 fixture used by `hostfs` and
+explicit FerrumFS1 tests; the booted `/disk` is FFS2 (`docs/FFS2_DEFAULT.md`).
 and deliberately no fat LTO; without `panic=abort` the sysroot's unwinding
 core pulls in an unwinder that a `-nostdlib` binary cannot link.  If rustc
 reports that `boa_macros` cannot be loaded, rerun

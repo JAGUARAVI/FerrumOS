@@ -26,12 +26,12 @@
 
 # Linux ABI integration test plan
 
-This directory is for the **kernel-side** integration gates. The host tests
-live in `compat/`; this directory records what the lead must prove on a booted
-FerrumOS. Nothing here has been run on FerrumOS yet.
-
-No QEMU/VM/emulator is used for the Linux ABI proof. The target is a real
-FerrumOS boot with a Linux task.
+This directory contains the **kernel-side** Linux-ABI integration gates. The
+host-only ABI models live in `compat/`; these probes boot FerrumOS and execute
+real glibc/static/dynamic Linux binaries as Linux tasks. The status block above
+is current: `make test-linux` runs them under QEMU TCG, not a Linux kernel or
+VM. A non-QEMU hardware run still requires the physical-machine validation
+described in `docs/ROADMAP.md` P7.
 
 ## Preconditions
 
