@@ -135,8 +135,9 @@ headless → DRM backend → Hyprland → GTK/Firefox.
 - **SMP (A18):** MADT LAPIC/IOAPIC, INIT-SIPI-SIPI trampoline, per-CPU
   GDT/TSS/IDT/APIC timer/stacks, per-CPU scheduler and IPIs. Exit: `-smp 4`
   shows 4 online CPUs and tasks execute on more than the BSP; 1-CPU suites
-  stay green. USB mass storage (A38) is merged: BOT/SCSI on xHCI, `usb0`
-  mounts FAT32/GPT/FerrumFS/FFS2, 512-byte sectors, root ports/one LUN.
+  stay green. USB storage (A38) is merged: BOT/SCSI on xHCI, `usb0` mounts
+  FAT32/GPT/FerrumFS/FFS2, 512-byte sectors, root ports/hub topology, PIT
+  hotplug and EBUSY/OFFLINE mounted removal; one LUN, no SuperSpeed/UAS/MSI.
 - **Memory (A19):** 64 GiB design ceiling, dynamic bitmap, 1 GiB pages above
   8 GiB (2 MiB fallback), 12 GiB tested. Linux PML4 now maps 1..64 GiB. Extend
   `alloc_contig` (already 256 MiB) and add NUMA/hotplug later.
