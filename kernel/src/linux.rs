@@ -75,6 +75,7 @@ const ENAMETOOLONG: i32 = -36;
 const EMFILE: i32 = -24;
 const ENOTTY: i32 = -25;
 const ESPIPE: i32 = -29;
+const ESTALE: i32 = -116;
 const ENOSYS: i32 = -38;
 const ETIMEDOUT: i32 = -110;
 const EPERM: i32 = -1;
@@ -1329,6 +1330,9 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
 /// whole-file replacement, so a non-zero offset or an overwrite that must
 /// preserve a longer tail is read/spliced/written back (16 MiB cap).
 unsafe fn file_write_at(open: *mut fdtable::OpenFile, data: &[u8]) -> i64 {
+    if !fdtable::file_node_valid(open) {
+        return ESTALE as i64;
+    }
     let node = (*open).node;
     let size = crate::vfs::size(node) as u64;
     let off = if (*open).flags & fdtable::O_APPEND != 0 {
@@ -1867,6 +1871,9 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
             let guard = OpenRef(open);
             match (*open).kind {
                 crate::pipe::FD_FILE => {
+                    if !fdtable::file_node_valid(open) {
+                        return ESTALE as i64;
+                    }
                     node = Some((*open).node);
                     file_size = crate::vfs::size((*open).node) as u64;
                 }
@@ -2329,6 +2336,9 @@ unsafe fn read_file_open(
     if len == 0 {
         return 0;
     }
+    if !fdtable::file_node_valid(open) {
+        return ESTALE as i64;
+    }
     let node = (*open).node;
     let off = explicit_offset.unwrap_or((*open).offset);
     if off > u32::MAX as u64 {
@@ -2441,6 +2451,10 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
         unsafe {
             match kind {
                 crate::pipe::FD_FILE => {
+                    if !fdtable::file_node_valid(open) {
+                        fdtable::open_put(open);
+                        return ESTALE as i64;
+                    }
                     let node = (*open).node;
                     let size = crate::vfs::size(node) as u64;
                     let mode = if crate::vfs::is_dir(node) { 0o040755 } else { 0o100755 };
@@ -2603,6 +2617,10 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
     if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
         unsafe { fdtable::open_put(open) };
         return ESPIPE as i64;
+    }
+    if kind == crate::pipe::FD_FILE && !unsafe { fdtable::file_node_valid(open) } {
+        unsafe { fdtable::open_put(open) };
+        return ESTALE as i64;
     }
     let cur = unsafe { (*open).offset as i64 };
     let off = r.rsi as i64;
@@ -4296,6 +4314,9 @@ fn sys_ftruncate(r: &LinuxRegs) -> i64 {
                 Err(e) => e as i64,
             },
             crate::pipe::FD_FILE => {
+                if !fdtable::file_node_valid(open) {
+                    return ESTALE as i64;
+                }
                 if len > 16 * 1024 * 1024 {
                     EFBIG as i64
                 } else {
@@ -4836,6 +4857,24 @@ fn sys_mkdirat(r: &LinuxRegs) -> i64 {
     };
     match unsafe { crate::vfs::mkdir_result(path) } {
         Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_unlink(r: &LinuxRegs) -> i64 {
+    // Legacy x86_64 unlink(2): glibc's static unlink still uses nr 87.
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::unlink_result(path) } {
+        Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
     }
 }
@@ -7307,6 +7346,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         201 => sys_time(regs),
         217 => sys_getdents64(regs),
         258 => sys_mkdirat(regs),
+        87 => sys_unlink(regs),
         263 => sys_unlinkat(regs),
         264 => sys_renameat(regs),
         269 => sys_faccessat(regs),

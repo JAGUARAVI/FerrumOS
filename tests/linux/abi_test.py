@@ -170,6 +170,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
             check=True,
         )
+        unlinkprobe = os.path.join(work, "unlinkopen")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "unlink_open_probe.c"),
+             "-o", unlinkprobe],
+            check=True,
+        )
         fdprobe = os.path.join(work, "fdtable")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -190,6 +197,7 @@ def main() -> int:
             (statxprobe, "/bin/statxprobe"),
             (selectprobe, "/bin/selectprobe"),
             (fdprobe, "/bin/fdtable"),
+            (unlinkprobe, "/bin/unlinkopen"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -322,6 +330,16 @@ def main() -> int:
                     + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
+
+            q.send("linux /disk/bin/unlinkopen")
+            out_uo = q.read_until(rb"ferrum:/# ", 90)
+            transcript.append(out_uo)
+            if b"UNLINK-OPEN-OK" not in out_uo:
+                failures.append(
+                    "unlink/open probe: UNLINK-OPEN-OK missing; got:\n"
+                    + out_uo.decode("utf-8", "replace")[-700:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_uo):
+                failures.append("unlink/open probe did not exit 0")
 
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)

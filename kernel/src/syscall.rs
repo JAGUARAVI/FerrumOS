@@ -475,6 +475,9 @@ unsafe fn socket_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
+    if !sched::fdtable::file_node_valid(open) {
+        return EBADF;
+    }
     let mut raw = [MaybeUninit::<u8>::uninit(); 512];
     let want = len.min(raw.len());
     let buf = init_prefix(&mut raw, want);

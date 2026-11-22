@@ -14,7 +14,7 @@
 use crate::heap;
 use crate::mount::{self, Error, FsKind};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub const MAX_NODES: usize = 1024;
 pub const NAME_MAX: usize = 64;
@@ -41,6 +41,11 @@ pub struct Node {
     pub _pad2: u16,
     /// Filesystem-specific object id (FerrumFS inode, FAT directory-entry id).
     pub file_id: u64,
+    /// Monotonic slot generation; open-file descriptions pin it so a reused
+    /// node index cannot be reached through a stale fd after unlink.
+    pub generation: u32,
+    /// Unlinked while open: removed from the namespace, freed on last close.
+    pub deleted: bool,
 }
 
 impl Node {
@@ -61,6 +66,8 @@ impl Node {
             _pad: 0,
             _pad2: 0,
             file_id: 0,
+            generation: 0,
+            deleted: false,
         }
     }
 }
@@ -180,15 +187,30 @@ fn name_of(n: &Node) -> &[u8] {
     &n.name[..len]
 }
 
+static NODE_GENERATION: AtomicU32 = AtomicU32::new(1);
+
 unsafe fn alloc_node() -> Option<u16> {
     for i in 0..MAX_NODES {
         if !nodes_at![i].used {
             nodes_at![i] = Node::new();
             nodes_at![i].used = true;
+            let mut gen = NODE_GENERATION.fetch_add(1, Ordering::Relaxed);
+            if gen == 0 {
+                gen = NODE_GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
+            nodes_at![i].generation = gen;
             return Some(i as u16);
         }
     }
     None
+}
+
+/// Generation of a live VFS node, or `None` after unlink/teardown.
+pub fn node_generation(idx: u16) -> Option<u32> {
+    unsafe {
+        let n = node(idx)?;
+        if n.used { Some(n.generation) } else { None }
+    }
 }
 
 unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
@@ -281,6 +303,32 @@ unsafe fn create_fs_node(
 
 unsafe fn detach_node(idx: u16) {
     if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used || idx == 0 {
+        return;
+    }
+    // POSIX unlink-while-open: keep the node (and memfs data) alive until the
+    // last open description closes.  It is already invisible to path lookup
+    // once unlinked from its parent.
+    if !nodes_at![idx as usize].deleted && nodes_at![idx as usize].open_refs != 0 {
+        let parent = nodes_at![idx as usize].parent;
+        if parent != NO_NODE && (parent as usize) < MAX_NODES {
+            let mut prev = NO_NODE;
+            let mut cur = nodes_at![parent as usize].first_child;
+            while cur != NO_NODE {
+                if cur == idx {
+                    if prev == NO_NODE {
+                        nodes_at![parent as usize].first_child = nodes_at![cur as usize].next_sibling;
+                    } else {
+                        nodes_at![prev as usize].next_sibling = nodes_at![cur as usize].next_sibling;
+                    }
+                    break;
+                }
+                prev = cur;
+                cur = nodes_at![cur as usize].next_sibling;
+            }
+        }
+        nodes_at![idx as usize].parent = NO_NODE;
+        nodes_at![idx as usize].next_sibling = NO_NODE;
+        nodes_at![idx as usize].deleted = true;
         return;
     }
     let parent = nodes_at![idx as usize].parent;
@@ -1141,6 +1189,10 @@ pub fn release_ref(idx: u16) {
         let m = nodes_at![idx as usize].mount_id;
         if m != 0 {
             mount::release_ref(m);
+        }
+        // Last close of an unlinked node: reclaim the VFS slot now.
+        if nodes_at![idx as usize].open_refs == 0 && nodes_at![idx as usize].deleted {
+            detach_node(idx);
         }
     }
 }

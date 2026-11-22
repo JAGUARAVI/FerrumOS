@@ -81,6 +81,8 @@ pub struct OpenFile {
     pub _pad: u16,
     pub node: u16,
     pub _pad2: u16,
+    /// Generation of the VFS node at open time; stale fds fail after reuse.
+    pub node_gen: u32,
     /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
     pub flags: u32,
     pub offset: u64,
@@ -184,11 +186,30 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
             _pad: 0,
             node,
             _pad2: 0,
+            node_gen: if kind == pipe::FD_FILE {
+                let gen = crate::vfs::node_generation(node).unwrap_or(0);
+                if gen != 0 {
+                    crate::vfs::open_ref(node);
+                }
+                gen
+            } else {
+                0
+            },
             flags,
             offset: 0,
         },
     );
     p
+}
+
+/// True while the VFS object backing a file description is still the one that
+/// was opened.  A stale descriptor (unlink + node-slot reuse) must never reach
+/// the replacement file.
+pub unsafe fn file_node_valid(open: *mut OpenFile) -> bool {
+    if open.is_null() || (*open).kind != pipe::FD_FILE {
+        return true;
+    }
+    crate::vfs::node_generation((*open).node) == Some((*open).node_gen)
 }
 
 /// Take another reference on a description.
@@ -223,7 +244,11 @@ pub unsafe fn open_put(open: *mut OpenFile) {
     if (*open).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
         let kind = (*open).kind;
         let id = (*open).pipe;
+        let node = (*open).node;
         (*open).magic = 0;
+        if kind == pipe::FD_FILE {
+            crate::vfs::release_ref(node);
+        }
         release_kind(kind, id);
         heap::kfree(open as *mut u8);
     }

@@ -41,7 +41,7 @@ analysis, browser/Boa sandboxing.
 
 | ID | Status | What changed |
 |---|---|---|
-| K-10 | Open | VFS fds use `OpenFile` refcounts now, but node-index reuse is still not generation-checked. |
+| K-10 | **Fixed** | VFS nodes carry a monotonic slot generation; every file `OpenFile` pins the generation and node open-refcount, and read/write/seek/fstat/ftruncate/mmap reject a mismatch with `ESTALE`. Unlink-while-open defers node teardown until the last close (POSIX semantics), so a reused slot can never be reached through a stale fd. `tests/linux/unlink_open_probe.c` (in `make test-linux`) verifies old bytes/size survive, the name disappears, and a replacement file is never read/written through the stale fd. |
 | K-11 | **Ported** | `console::init_fb` validates bpp/width/height/pitch, `pitch >= width*4`, checked size, 52-bit bounds, a 256 MiB cap, a low-address floor, and rejects overlap with usable E820 memory. `selftest` exercises hostile dimensions. |
 | K-12 | **Present + extended** | `elem.id < QSIZE` was present. Added checked capability offsets, high-BAR rejection, notification-offset bounds, and a `used.idx` resynchronisation bound. |
 | K-13 | **Ported** | PCI BAR bit 0 is tested first; I/O and reserved BARs are rejected instead of being used as MMIO pointers. |
@@ -66,7 +66,7 @@ analysis, browser/Boa sandboxing.
 | ID | Severity | Reason |
 |---|---|---|
 | K-08 quotas | High (availability) | No per-process fd/task/mmap quota or OOM-kill policy; many bounded IPC/driver allocations remain infallible. |
-| K-10 | Medium | VFS node-index reuse is not generation-checked. |
+| K-10 | **Fixed** | VFS node-index reuse is generation-checked; unlink-while-open is deferred to last close. Tested by `unlink_open_probe`. Mounted-FS inode-number reuse still relies on the VFS node handle, not an on-disk inode generation. |
 | K-18 | Design | No uid/gid, permissions, capabilities or authenticated shell. |
 | K-19 | Low | Global ANSI/OSC console state remains spoofable. |
 | K-20 | Low | `SYS_RANDOM` remains a fixed-seed xorshift; network entropy is not a CSPRNG. |

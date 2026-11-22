@@ -39,7 +39,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
 | A29 | Merge A14 VFS/FAT32 | merged | A14 stack cherry-picked onto 16 MiB main; 12/12 BIOS/UEFI, FS/mount/AHCI/NVMe, Linux, threads, browser, nativeJS/DOM all PASS | No remaining merge blocker |
 | A30 | Merge A22 IPC + A25 fdtable | **merged** | 1024/65536 refcounted fd table, 7/7 fdtable + 129 IPC checks; AF_UNIX/SCM_RIGHTS/memfd/PTY/poll; BIOS/UEFI/FS/threads/browser/Boa PASS | No fork/exec/wait4/signals/epoll; PTY raw, no interactive dash |
-| A31 | Security review remediation | **merged** | Rebased K-01..K-17 + U-01/U-11..U-15 onto 16 MiB/A14/A30; security PoCs PASS, 12/12 BIOS/UEFI, Linux/fdtable/IPC/threads/FS/net/browser/Boa PASS | K-08 quotas, K-10, K-18, K-21, U-02.. and residual TCP hardening remain |
+| A31 | Security review remediation | **merged** | Rebased K-01..K-17 + U-01/U-11..U-15 onto 16 MiB/A14/A30; security PoCs PASS, 12/12 BIOS/UEFI, Linux/fdtable/IPC/threads/FS/net/browser/Boa PASS | K-08 quotas, K-18, K-21, U-02.. and residual TCP hardening remain (K-10 fixed in L15) |
 | A32 | Kernel FFS2 read-only mount | **merged** | ATA/partitioned/AHCI/NVMe mounts; inline/multi-block/subdir/sparse reads match host; EROFS writes; malformed images rejected; boot disk unchanged | No kernel write/COW/snapshot/permissions/fsck/mmap; VFS 64-byte names; not auto-mounted |
 | A33 | Lazy FPU + PCID | **merged** (`ba2739cd`) | Rebased onto A18/A21/A26/A30/A31/A32/A34/A36: lazy `#NM`/`CR0.TS`, per-PML4 PCID/INVPCID with PGE fallback, per-CPU PCIDE/TLB shootdown, fork/exec FPU handling; integer switch **2.65× paired / 4.39× med-of-min**, x87 neutral; 12/12 BIOS+UEFI, Linux/process/dash/threads/FS/FFS2/USB/browser/Boa, SMP 1/2/4 + UEFI PASS | PCID untestable under TCG (no claim); test-dom flake not reproduced on this base |
 | A34 | Console glyph cache/blit | **merged** | 86× print 16 KiB, 250× 1000 lines, 201× scroll; scroll smear fixed (0/6144 mismatched cells); 12/12, browser PASS | `clear` no stable TCG win; text shadow <=256x96 cells |
@@ -70,6 +70,7 @@ reports but are part of the verified baseline.
 | L12 | Linux select/pselect6 | fd_set readiness over pipes/PTYs, zero timeout, EBADF invalid fd; glibc `select_probe` PASS |
 | L13 | Linux AF_INET sockets | TCP/UDP client sockets over native e1000, connect/send/recv/read/write/shutdown/sockname/options, poll/select readiness drains NIC; glibc `socket_poll_probe` against host HTTP PASS (`POLLOUT/POLLIN/SELECT`) |
 | L14 | glibc resolver config | `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`; glibc `getaddrinfo` PASS for localhost (127.0.0.1) and example.com DNS (172.66.147.243) |
+| L15 | K-10 node generations + unlink-open | generation-tagged VFS nodes pinned by `OpenFile`, `ESTALE` on stale access, POSIX deferred teardown; `unlink_open_probe` PASS; boot 12/12 BIOS+UEFI, FS/threads/socket poll/Linux ABI PASS |
 
 ## Cross-cutting findings from reports
 
