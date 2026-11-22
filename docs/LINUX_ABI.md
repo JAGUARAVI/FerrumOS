@@ -116,6 +116,13 @@ linux: pid 2 exited (0)
   and drops file-backed private pages so the next fault re-reads the file;
   `MADV_REMOVE` returns `EINVAL`. `msync` writes back shared file-cache pages
   and is a no-op for private memory.
+* `pidfd_open(pid, 0)` returns a CLOEXEC process handle; the bounded table
+  records `(pid, tid)` so a reused pid does not retarget an old handle.
+  `pidfd_send_signal` accepts a NULL siginfo and flags 0 and uses the normal
+  signal queue. The handle is readable through `poll`/`epoll` once the target
+  is a zombie or its slot is reused, and `waitid(P_PIDFD, ...)` reaps it.
+  `pidfd_getfd`, `CLONE_PIDFD`, pidfd ioctls and a non-NULL siginfo are not
+  implemented; `read` on a pidfd returns `EINVAL`.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
   and their page tables when a Linux task is reaped. It only frees
   Present+User entries, so the supervisor identity map and the shared kernel
@@ -159,7 +166,8 @@ implemented and covered by `tests/linux/fdtable.c`.
 `getgroups`/`setgroups`,
 `getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous,
 file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
-`mprotect`, `brk`, `clone` (thread, fork-like deep copy and vfork forms),
+`mprotect`, `brk`, `pidfd_open`, `pidfd_send_signal`, `waitid(P_PIDFD)`,
+`clone` (thread, fork-like deep copy and vfork forms),
 `fork`, `vfork`, `execve`/`execveat` (static, PIE, ld.so and `#!`), `wait4`,
 `exit`/`exit_group`, `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`,
 `rt_sigreturn`, `sigaltstack` (accepted/ignored), `setpgid`/`getpgid`/
