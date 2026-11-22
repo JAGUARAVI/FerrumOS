@@ -29,6 +29,7 @@ mod gdt;
 mod heap;
 mod idt;
 mod initrd;
+mod inotify;
 mod input;
 mod io;
 mod keyboard;

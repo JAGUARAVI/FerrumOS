@@ -541,7 +541,14 @@ unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
         }
         Ok(idx)
     } else {
-        create_node(cur, comp, true).ok_or(Error::NoSpace)
+        let created = create_node(cur, comp, true).ok_or(Error::NoSpace)?;
+        crate::inotify::notify(
+            cur,
+            crate::inotify::IN_CREATE | crate::inotify::IN_ISDIR,
+            0,
+            comp,
+        );
+        Ok(created)
     }
 }
 
@@ -590,14 +597,29 @@ pub unsafe fn create_file_result(path: &str) -> Result<u16, Error> {
     if m != 0 {
         let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false)?;
         let ro = mount::is_read_only(m);
-        create_fs_node(parent, m, id, name, false, 0, !ro).ok_or(Error::NoSpace)
+        let node = create_fs_node(parent, m, id, name, false, 0, !ro).ok_or(Error::NoSpace)?;
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        Ok(node)
     } else {
-        create_node(parent, name, false).ok_or(Error::NoSpace)
+        let node = create_node(parent, name, false).ok_or(Error::NoSpace)?;
+        crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
+        Ok(node)
     }
 }
 
 pub unsafe fn write_node(idx: u16, data: &[u8]) -> Result<(), &'static str> {
     write_node_result(idx, data).map_err(|_| "write failed")
+}
+
+unsafe fn notify_modify(idx: u16) {
+    crate::inotify::notify(idx, crate::inotify::IN_MODIFY, 0, b"");
+    let parent = nodes_at![idx as usize].parent;
+    if parent != NO_NODE && (parent as usize) < MAX_NODES {
+        let mut name = [0u8; NAME_MAX];
+        let n = name_of(&nodes_at![idx as usize]).len();
+        name[..n].copy_from_slice(&name_of(&nodes_at![idx as usize])[..n]);
+        crate::inotify::notify(parent, crate::inotify::IN_MODIFY, 0, &name[..n]);
+    }
 }
 
 pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
@@ -613,6 +635,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
             let m = n.mount_id;
             mount::write_file(m, n.file_id, data)?;
             nodes_at![idx as usize].size = data.len().min(u32::MAX as usize) as u32;
+            notify_modify(idx);
             return Ok(());
         }
     }
@@ -640,6 +663,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
         ptr::copy_nonoverlapping(data.as_ptr(), nodes_at![idx as usize].data, data.len());
     }
     nodes_at![idx as usize].size = data.len() as u32;
+    notify_modify(idx);
     Ok(())
 }
 
@@ -666,6 +690,7 @@ pub unsafe fn write_node_at_result(
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
     nodes_at![idx as usize].size = core::cmp::max(old_size, end).min(u32::MAX as u64) as u32;
+    notify_modify(idx);
     Ok(())
 }
 
@@ -682,6 +707,7 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
     }
     mount::truncate_file(n.mount_id, n.file_id, size)?;
     nodes_at![idx as usize].size = size.min(u32::MAX as u64) as u32;
+    notify_modify(idx);
     Ok(())
 }
 
@@ -707,6 +733,12 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
             return Err(Error::Invalid);
         }
         mount::remove_entry(m, nodes_at![parent as usize].file_id, name)?;
+        let mut mask = crate::inotify::IN_DELETE;
+        if nodes_at![idx as usize].is_dir {
+            mask |= crate::inotify::IN_ISDIR;
+        }
+        crate::inotify::notify(parent, mask, 0, name);
+        crate::inotify::delete_node(idx);
         detach_node(idx);
         return Ok(());
     }
@@ -717,6 +749,15 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if parent == NO_NODE {
         return Err(Error::Invalid);
     }
+    let mut name = [0u8; NAME_MAX];
+    let name_len = name_of(&nodes_at![idx as usize]).len();
+    name[..name_len].copy_from_slice(&name_of(&nodes_at![idx as usize])[..name_len]);
+    let mut mask = crate::inotify::IN_DELETE;
+    if nodes_at![idx as usize].is_dir {
+        mask |= crate::inotify::IN_ISDIR;
+    }
+    crate::inotify::notify(parent, mask, 0, &name[..name_len]);
+    crate::inotify::delete_node(idx);
     detach_node(idx);
     Ok(())
 }
@@ -753,9 +794,12 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
                 return Err(Error::Exists);
             }
         }
+        let cookie = crate::inotify::next_cookie();
+        crate::inotify::notify(sp, crate::inotify::IN_MOVED_FROM, cookie, sname);
         let n = &mut nodes_at![idx as usize];
         n.name = [0; NAME_MAX];
         n.name[..dname.len()].copy_from_slice(dname);
+        crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
         return Ok(());
     }
     if mount::root_node(sm) == Some(idx) {
@@ -779,10 +823,13 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
         nodes_at![dp as usize].file_id,
         dname,
     )?;
+    let cookie = crate::inotify::next_cookie();
+    crate::inotify::notify(sp, crate::inotify::IN_MOVED_FROM, cookie, sname);
     let n = &mut nodes_at![idx as usize];
     n.parent = dp;
     n.name = [0; NAME_MAX];
     n.name[..dname.len()].copy_from_slice(dname);
+    crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
     Ok(())
 }
 

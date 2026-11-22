@@ -170,6 +170,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "select_probe.c"), "-o", selectprobe],
             check=True,
         )
+        inotifyprobe = os.path.join(work, "inotifyprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "inotify_probe.c"),
+             "-o", inotifyprobe],
+            check=True,
+        )
         cwdprobe = os.path.join(work, "cwdprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -230,6 +237,7 @@ def main() -> int:
             (statfsprobe, "/bin/statfsprobe"),
             (lockprobe, "/bin/lockprobe"),
             (cwdprobe, "/bin/cwdprobe"),
+            (inotifyprobe, "/bin/inotifyprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -362,6 +370,16 @@ def main() -> int:
                     + out_sel.decode("utf-8", "replace")[-700:])
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_sel):
                 failures.append("select probe did not exit 0")
+
+            q.send("linux /disk/bin/inotifyprobe")
+            out_ino = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_ino)
+            if b"INOTIFY-OK" not in out_ino:
+                failures.append(
+                    "inotify probe: INOTIFY-OK missing; got:\n"
+                    + out_ino.decode("utf-8", "replace")[-900:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_ino):
+                failures.append("inotify probe did not exit 0")
 
             q.send("linux /disk/bin/cwdprobe")
             out_cwd = q.read_until(rb"ferrum:/# ", 120)

@@ -1701,6 +1701,10 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             | crate::pipe::FD_PTY_SLAVE
             | crate::net::FD_SOCKET => read_ipc(open, pml4, ptr, len),
             fdtable::FD_CONSOLE_IN => 0,
+            crate::pipe::FD_INOTIFY => {
+                let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
+                read_inotify((*open).pipe, pml4, ptr, len, nb)
+            }
             FD_EVENTFD => {
                 if len < 8 {
                     EINVAL as i64
@@ -2510,6 +2514,119 @@ fn sys_close_range(r: &LinuxRegs) -> i64 {
     }
 }
 
+fn read_inotify(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+    if len < 16 {
+        return EINVAL as i64;
+    }
+    let cap = len.min(4096);
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = crate::inotify::read(id, &mut buf[..cap]);
+        if n > 0 {
+            if unsafe { write_user(pml4, ptr, &buf[..n as usize]) }.is_err() {
+                return EFAULT as i64;
+            }
+            return n;
+        }
+        if n < 0 {
+            return n;
+        }
+        if nonblock {
+            return EAGAIN as i64;
+        }
+        if signal_pending() {
+            return EINTR as i64;
+        }
+        sched::sleep_ms(2);
+    }
+}
+
+fn inotify_init_common(flags: u32) -> i64 {
+    const IN_NONBLOCK: u32 = 0x800;
+    const IN_CLOEXEC: u32 = 0x80000;
+    if flags & !(IN_NONBLOCK | IN_CLOEXEC) != 0 {
+        return EINVAL as i64;
+    }
+    let Some(id) = crate::inotify::init() else {
+        return EMFILE as i64;
+    };
+    let status = if flags & IN_NONBLOCK != 0 {
+        fdtable::O_NONBLOCK
+    } else {
+        0
+    };
+    unsafe {
+        install_kind(
+            crate::pipe::FD_INOTIFY,
+            id,
+            0,
+            status,
+            flags & IN_CLOEXEC != 0,
+        )
+    }
+}
+
+fn sys_inotify_init(_r: &LinuxRegs) -> i64 {
+    inotify_init_common(0)
+}
+
+fn sys_inotify_init1(r: &LinuxRegs) -> i64 {
+    inotify_init_common(r.rdi as u32)
+}
+
+fn sys_inotify_add_watch(r: &LinuxRegs) -> i64 {
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let id = unsafe { (*open).pipe };
+    let kind = unsafe { (*open).kind };
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let ret = unsafe {
+        if kind != crate::pipe::FD_INOTIFY {
+            EINVAL as i64
+        } else {
+            match read_at_path(pml4, AT_FDCWD, r.rsi, &mut raw) {
+                Ok(n) => match str_of(&raw, n) {
+                    Ok(path) => match crate::vfs::lookup_result(path) {
+                        Ok(node) => {
+                            if r.rdx & crate::inotify::IN_ONLYDIR as u64 != 0
+                                && !crate::vfs::is_dir(node)
+                            {
+                                ENOTDIR as i64
+                            } else {
+                                crate::inotify::add_watch(id, node, r.rdx as u32)
+                            }
+                        }
+                        Err(e) => crate::mount::errno(e),
+                    },
+                    Err(e) => e,
+                },
+                Err(e) => e,
+            }
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
+fn sys_inotify_rm_watch(r: &LinuxRegs) -> i64 {
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    let ret = if kind == crate::pipe::FD_INOTIFY {
+        crate::inotify::rm_watch(id, r.rsi as i32)
+    } else {
+        EINVAL as i64
+    };
+    unsafe { fdtable::open_put(open) };
+    ret
+}
+
 fn sys_close(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let table = unsafe { fd_table_peek() };
@@ -2677,6 +2794,9 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                     fill_stat(&mut st, 0o140777, 0, id as u64);
                 }
                 crate::pipe::FD_PIPE_READ | crate::pipe::FD_PIPE_WRITE => {
+                    fill_stat(&mut st, 0o010600, 0, id as u64);
+                }
+                crate::pipe::FD_INOTIFY => {
                     fill_stat(&mut st, 0o010600, 0, id as u64);
                 }
                 crate::pipe::FD_PTY_MASTER => {
@@ -2997,6 +3117,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
                       false))
             }
             FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
+            crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
             FD_EPOLL => Some((false, false, false)),
             crate::net::FD_SOCKET => crate::net::socket_poll(id),
             fdtable::FD_CONSOLE_IN => Some((false, false, false)),
@@ -7906,6 +8027,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         83 => sys_mkdir(regs),
         84 => sys_rmdir(regs),
         87 => sys_unlink(regs),
+        253 => sys_inotify_init(regs),
+        254 => sys_inotify_add_watch(regs),
+        255 => sys_inotify_rm_watch(regs),
+        294 => sys_inotify_init1(regs),
         263 => sys_unlinkat(regs),
         264 => sys_renameat(regs),
         269 => sys_faccessat(regs),

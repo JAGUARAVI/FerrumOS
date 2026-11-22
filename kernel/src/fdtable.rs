@@ -231,6 +231,7 @@ pub unsafe fn release_kind(kind: u8, id: u8) {
         pipe::FD_PTY_MASTER => crate::pty::release(id, true),
         pipe::FD_PTY_SLAVE => crate::pty::release(id, false),
         net::FD_SOCKET => net::socket_close(id),
+        pipe::FD_INOTIFY => crate::inotify::release(id),
         _ => {}
     }
 }

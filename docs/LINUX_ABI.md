@@ -150,6 +150,9 @@ glibc `getaddrinfo` through `/etc/hosts`, `/etc/resolv.conf` and `/etc/nsswitch.
 `getpeername`, `SO_TYPE`/`SO_ERROR`/`SO_DOMAIN`/buffer options, and
 `socket_poll` readiness (drains the polled NIC) used by `poll`/`select`/
 `epoll`; no AF_INET `bind`/`listen`/`accept` server path yet.
+`inotify_init1`/`inotify_add_watch`/`inotify_rm_watch` with bounded
+instances/watches/event rings, directory and file watches, and
+CREATE/MODIFY/DELETE/MOVED_FROM/MOVED_TO/IGNORED events from VFS hooks;
 per-task cwd with `chdir`/`fchdir`/real `getcwd`, relative paths for legacy
 syscalls and `*at`/`openat` dirfds (including mounted filesystems); legacy
 `mkdir`/`rmdir`/`rename` (82–84) wired for static glibc;
