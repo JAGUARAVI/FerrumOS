@@ -8,7 +8,7 @@ use crate::sched;
 use crate::sync::IrqSpinLock;
 use alloc::boxed::Box;
 
-pub const MAX_PIPES: usize = 16;
+pub const MAX_PIPES: usize = 128;
 pub const PIPE_SIZE: usize = 4096;
 /// Bounded number of blocked readers and of blocked writers per pipe.  The
 /// arrays live inside the heap-allocated `Pipe`, so a user cannot grow kernel

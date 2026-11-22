@@ -58,5 +58,6 @@ task_start_user:
     xor r13d, r13d
     xor r14d, r14d
     xor r15d, r15d
+    swapgs
     iretq
 .size task_start_user, . - task_start_user

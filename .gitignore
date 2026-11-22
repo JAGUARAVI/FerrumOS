@@ -28,3 +28,7 @@ __pycache__/
 .DS_Store
 .vscode/
 .idea/
+
+# Firefox bundle/staging caches (fetched by compat/firefox/fetch.sh)
+/compat/firefox/cache
+/compat/firefox/stage

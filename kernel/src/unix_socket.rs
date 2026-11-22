@@ -20,10 +20,10 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
-pub const MAX_ENDPOINTS: usize = 24;
-pub const MAX_QUEUE_BYTES: usize = 64 * 1024;
+pub const MAX_ENDPOINTS: usize = 128;
+pub const MAX_QUEUE_BYTES: usize = 1024 * 1024;
 pub const MAX_SEGMENTS: usize = 64;
-pub const MAX_FDS_PER_MSG: usize = 8;
+pub const MAX_FDS_PER_MSG: usize = 200;
 pub const NAME_MAX: usize = 108;
 
 pub const SOCK_STREAM: u8 = 1;
@@ -792,7 +792,8 @@ pub fn readiness(id: u8) -> Option<Readiness> {
         e.sock_type == SOCK_DGRAM || !e.connected
     } else {
         match unsafe { ENDPOINTS.get(writable_target as usize) } {
-            Some(Some(p)) => p.used && !p.shut_rd && p.qbytes < MAX_QUEUE_BYTES,
+            Some(Some(p)) => p.used && !p.shut_rd
+                && p.qbytes < MAX_QUEUE_BYTES && p.rq.len() < MAX_SEGMENTS,
             _ => false,
         }
     };

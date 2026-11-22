@@ -114,6 +114,7 @@ isr128:
        the hardware frame has only three qwords in that case. */
     test byte ptr [rsp + 80], 3
     jz 1f
+    swapgs
 
     /* dispatch_native(nr, a, b, c, d, e) */
     mov rdi, rax
@@ -137,6 +138,10 @@ isr128:
     pop r9
     pop r10
     pop r11
+    test byte ptr [rsp + 8], 3
+    jz 3f
+    swapgs
+3:
     iretq
 .size isr128, . - isr128
 
@@ -148,6 +153,10 @@ isr_default:
     jmp isr_common
 
 isr_common:
+    test byte ptr [rsp + 24], 3
+    jz 4f
+    swapgs
+4:
     CLAC_IF_SMAP
     push r15
     push r14
@@ -189,6 +198,10 @@ isr_common:
     pop r14
     pop r15
     add rsp, 16
+    test byte ptr [rsp + 8], 3
+    jz 5f
+    swapgs
+5:
     iretq
 
 .section .rodata

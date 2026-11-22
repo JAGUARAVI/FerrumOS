@@ -315,6 +315,7 @@ core::arch::global_asm!(
 .type linux_syscall_entry, @function
 linux_syscall_entry:
     cli
+    swapgs
     CLAC_IF_SMAP_LSTAR
     mov [rip + LINUX_ENTRY_RSP], rsp
     mov rsp, [rip + LINUX_KERNEL_STACK_TOP]
@@ -368,6 +369,7 @@ linux_syscall_entry:
     mov r14, [rsp + 112]
     mov r15, [rsp + 120]
     mov rsp, [rsp + 56]
+    swapgs
     sysretq
 .size linux_syscall_entry, . - linux_syscall_entry
 "#
@@ -690,7 +692,13 @@ unsafe fn copy_from_user_raw(
     let mut done = 0usize;
     while done < len {
         let cur = va.checked_add(done as u64).ok_or(EFAULT)?;
-        let pa = user_pa(pml4, cur).ok_or(EFAULT)?;
+        let pa = match user_pa(pml4, cur) {
+            Some(p) => p,
+            None => {
+                if !fault_in_page(pml4, cur, false) { return Err(EFAULT); }
+                user_pa(pml4, cur).ok_or(EFAULT)?
+            }
+        };
         let off = (cur & 0xfff) as usize;
         let n = (4096 - off).min(len - done);
         core::ptr::copy_nonoverlapping(
@@ -711,7 +719,13 @@ pub(crate) unsafe fn write_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i
     let mut done = 0usize;
     while done < data.len() {
         let cur = va.checked_add(done as u64).ok_or(EFAULT)?;
-        let pa = user_pa_checked(pml4, cur, true).ok_or(EFAULT)?;
+        let pa = match user_pa_checked(pml4, cur, true) {
+            Some(p) => p,
+            None => {
+                if !fault_in_page(pml4, cur, true) { return Err(EFAULT); }
+                user_pa_checked(pml4, cur, true).ok_or(EFAULT)?
+            }
+        };
         let off = (cur & 0xfff) as usize;
         let n = (4096 - off).min(data.len() - done);
         core::ptr::copy_nonoverlapping(
@@ -746,10 +760,17 @@ const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
+const AT_PLATFORM: u64 = 15;
 const AT_HWCAP: u64 = 16;
 const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
 const AT_RANDOM: u64 = 25;
+const AT_HWCAP2: u64 = 26;
+const AT_RSEQ_FEATURE_SIZE: u64 = 27;
+const AT_RSEQ_ALIGN: u64 = 28;
 const AT_EXECFN: u64 = 31;
+const AT_SYSINFO_EHDR: u64 = 33;
+const AT_MINSIGSTKSZ: u64 = 51;
 
 /// Build argc/argv/envp/auxv at the top of the Linux stack.  `entry`,
 /// `phdr`, `phent` and `phnum` describe the main executable; `at_base` is
@@ -765,10 +786,10 @@ unsafe fn build_stack(
     envp: &[&[u8]],
 ) -> Result<u64, i32> {
     let mut sp = STACK_TOP - 0x100;
-    let argc = argv.len().min(8);
-    let envc = envp.len().min(8);
-    let mut argv_ptrs = [0u64; 8];
-    let mut env_ptrs = [0u64; 8];
+    let argc = argv.len().min(64);
+    let envc = envp.len().min(64);
+    let mut argv_ptrs = [0u64; 64];
+    let mut env_ptrs = [0u64; 64];
 
     // Strings live above the pointer arrays; order among them is free.
     for i in (0..envc).rev() {
@@ -791,6 +812,7 @@ unsafe fn build_stack(
     let mut random_bytes = [0u8; 16];
     crate::random::fill(&mut random_bytes);
     let random = push_bytes(pml4, &mut sp, &random_bytes)?;
+    let platform = push_bytes(pml4, &mut sp, b"x86_64\0")?;
 
     // Keep the process-entry %rsp 16-byte aligned.  The words below the
     // auxv vector are: envp NULL, envp pointers, argv NULL, argv pointers,
@@ -802,21 +824,14 @@ unsafe fn build_stack(
         write_user(pml4, sp, &[0u8; 8])?;
     }
 
-    let pairs: [(u64, u64); 15] = [
-        (AT_PHDR, phdr),
-        (AT_PHENT, phent),
-        (AT_PHNUM, phnum),
-        (AT_PAGESZ, 4096),
-        (AT_BASE, at_base),
-        (AT_ENTRY, entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
-        (AT_HWCAP, 0),
-        (AT_CLKTCK, 100),
-        (AT_RANDOM, random),
-        (AT_EXECFN, execfn),
+    let pairs: [(u64, u64); 22] = [
+        (AT_PHDR, phdr), (AT_PHENT, phent), (AT_PHNUM, phnum),
+        (AT_PAGESZ, 4096), (AT_BASE, at_base), (AT_ENTRY, entry),
+        (AT_UID, 0), (AT_EUID, 0), (AT_GID, 0), (AT_EGID, 0),
+        (AT_HWCAP, 0), (AT_HWCAP2, 0), (AT_PLATFORM, platform),
+        (AT_SECURE, 0), (AT_SYSINFO_EHDR, 0), (AT_MINSIGSTKSZ, 0),
+        (AT_RSEQ_FEATURE_SIZE, 0), (AT_RSEQ_ALIGN, 0),
+        (AT_CLKTCK, 100), (AT_RANDOM, random), (AT_EXECFN, execfn),
         (AT_NULL, 0),
     ];
     for (k, v) in pairs.iter().rev() {
@@ -839,7 +854,65 @@ unsafe fn build_stack(
 // Task creation / teardown
 // ---------------------------------------------------------------------------
 
+static mut LINUX_EXE_PATH: [u8; 256] = [0; 256];
+static mut LINUX_EXE_PATH_LEN: usize = 0;
+
+unsafe fn record_exe_path(path: &str) {
+    let bytes = path.as_bytes();
+    let n = bytes.len().min(LINUX_EXE_PATH.len());
+    LINUX_EXE_PATH[..n].copy_from_slice(&bytes[..n]);
+    LINUX_EXE_PATH_LEN = n;
+}
+
+unsafe fn interpreter_path(file: &[u8], off: u64, len: u64) -> Result<&'static str, i32> {
+    let start = off as usize;
+    let end = start.checked_add(len as usize).ok_or(ENOEXEC)?;
+    if end <= start || end > file.len() { return Err(ENOEXEC); }
+    let raw = &file[start..end];
+    let n = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = core::str::from_utf8(&raw[..n]).map_err(|_| ENOEXEC)?;
+    if s == "/lib64/ld-linux-x86-64.so.2" || s == "/disk/lib64/ld-linux-x86-64.so.2" {
+        Ok("/disk/lib64/ld-linux-x86-64.so.2")
+    } else { Err(ENOEXEC) }
+}
+
+fn firefox_env(name: &str) -> &'static [&'static [u8]] {
+    if !name.contains("firefox") { return &[]; }
+    const ENV: [&[u8]; 12] = [
+        b"LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64",
+        b"HOME=/tmp",
+        b"XDG_RUNTIME_DIR=/tmp",
+        b"MOZ_HEADLESS=1",
+        b"MOZ_DISABLE_CONTENT_SANDBOX=1",
+        b"MOZ_DISABLE_GPU_SANDBOX=1",
+        b"MOZ_DISABLE_GPU_PROCESS=1",
+        b"MOZ_CRASHREPORTER_DISABLE=1",
+        b"MOZ_FORCE_DISABLE_E10S=1",
+        b"LANG=C.UTF-8",
+        b"PATH=/disk/firefox:/bin",
+        b"FONTCONFIG_FILE=/disk/etc/fonts.conf",
+    ];
+    &ENV
+}
+
 pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Result<u32, i32> {
+    let mut probe_policy = LoadPolicy::FERRUM_LOW_WINDOW;
+    probe_policy.allow_dyn = true;
+    let mut probe_segs = [LoadSegment {
+        file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
+    }; 32];
+    if let Ok((probe, _)) = elf::load_segments(file, &probe_policy, &mut probe_segs) {
+        if let Some((off, len)) = probe.interp {
+            let ld_path = interpreter_path(file, off, len)?;
+            let mut argv_buf: [&[u8]; 16] = [b""; 16];
+            let argc = if argv.is_empty() { 1 } else { argv.len().min(16) };
+            for i in 0..argc {
+                argv_buf[i] = if argv.is_empty() { name.as_bytes() } else { argv[i].as_bytes() };
+            }
+            return spawn_dynamic_ex(file, name, &ld_path, &argv_buf[..argc], &firefox_env(name), parent);
+        }
+    }
+
     let mut segs = [LoadSegment {
         file_offset: 0,
         vaddr: 0,
@@ -929,44 +1002,28 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
 /// Load a dynamically linked Linux ET_EXEC: map the main image low, map the
 /// interpreter at `LD_BASE` (also in the 4..16 MiB window), and start at the
 /// interpreter with AT_BASE/AT_PHDR/AT_ENTRY set.
-pub unsafe fn spawn_dynamic(
-    file: &[u8],
-    path: &str,
-    ld_path: &str,
-    parent: u32,
+pub unsafe fn spawn_dynamic_ex(
+    file: &[u8], path: &str, ld_path: &str,
+    argv: &[&[u8]], env: &[&[u8]], parent: u32,
 ) -> Result<u32, i32> {
-    let mut segs = [LoadSegment {
-        file_offset: 0,
-        vaddr: 0,
-        filesz: 0,
-        memsz: 0,
-        flags: 0,
-        align: 1,
-    }; 32];
+    let mut segs = [LoadSegment { file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1 }; 32];
     let mut main_policy = LoadPolicy::FERRUM_LOW_WINDOW;
     main_policy.allow_dyn = true;
     main_policy.min_user = 0;
     main_policy.max_user = LOW_END;
-    let (image, n) = elf::load_segments(file, &main_policy, &mut segs)
-        .map_err(|_| ENOEXEC)?;
-    if image.interp.is_none() {
-        return Err(ENOEXEC);
-    }
+    let (image, n) = elf::load_segments(file, &main_policy, &mut segs).map_err(|_| ENOEXEC)?;
+    if image.interp.is_none() { return Err(ENOEXEC); }
+    record_exe_path(path);
     let main_base = if image.e_type == elf::ET_DYN { LOW_START } else { 0 };
     let pml4 = build_low_pml4().ok_or(ENOMEM)?;
     for seg in segs[..n].iter() {
         if let Err(e) = load_segment_at(pml4, file, seg, main_base, true) {
-            destroy_low_address_space(pml4);
-            return Err(e);
+            destroy_low_address_space(pml4); return Err(e);
         }
     }
-
     let ld = match read_vfs_file(ld_path) {
         Ok(v) => v,
-        Err(e) => {
-            destroy_low_address_space(pml4);
-            return Err(e);
-        }
+        Err(e) => { destroy_low_address_space(pml4); return Err(e); }
     };
     let mut ld_policy = LoadPolicy::LINUX_USER;
     ld_policy.allow_dyn = true;
@@ -974,81 +1031,31 @@ pub unsafe fn spawn_dynamic(
     ld_policy.max_user = 0x0000_8000_0000_0000;
     ld_policy.max_image_size = 8 * 1024 * 1024;
     ld_policy.max_phnum = 64;
-    let mut ldsegs = [LoadSegment {
-        file_offset: 0,
-        vaddr: 0,
-        filesz: 0,
-        memsz: 0,
-        flags: 0,
-        align: 1,
-    }; 32];
+    let mut ldsegs = [LoadSegment { file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1 }; 32];
     let (ldimg, ln) = match elf::load_segments(&ld, &ld_policy, &mut ldsegs) {
         Ok(v) => v,
-        Err(_) => {
-            destroy_low_address_space(pml4);
-            return Err(ENOEXEC);
-        }
+        Err(_) => { destroy_low_address_space(pml4); return Err(ENOEXEC); }
     };
     for seg in ldsegs[..ln].iter() {
         if let Err(e) = load_segment_at(pml4, &ld, seg, LD_BASE, true) {
-            destroy_low_address_space(pml4);
-            return Err(e);
+            destroy_low_address_space(pml4); return Err(e);
         }
     }
-    if let Err(e) = map_stack(pml4) {
-        destroy_low_address_space(pml4);
-        return Err(e);
-    }
-
-    let phdr = main_base
-        + image
-            .phdr_vaddr
-            .unwrap_or_else(|| image.load_min + image.phoff);
+    if let Err(e) = map_stack(pml4) { destroy_low_address_space(pml4); return Err(e); }
+    let phdr = main_base + image.phdr_vaddr.unwrap_or_else(|| image.load_min + image.phoff);
     let at_entry = main_base + image.entry;
-    let env: &[&[u8]] = &[
-        b"LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu",
-    ];
-    let rsp = match build_stack(
-        pml4,
-        at_entry,
-        phdr,
-        image.phentsize as u64,
-        image.phnum as u64,
-        LD_BASE,
-        &[path.as_bytes()],
-        env,
-    ) {
+    let default_env: &[&[u8]] = &[b"LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu"];
+    let use_env = if env.is_empty() { default_env } else { env };
+    let rsp = match build_stack(pml4, at_entry, phdr, image.phentsize as u64, image.phnum as u64, LD_BASE, argv, use_env) {
         Ok(sp) => sp,
-        Err(e) => {
-            destroy_low_address_space(pml4);
-            return Err(e);
-        }
+        Err(e) => { destroy_low_address_space(pml4); return Err(e); }
     };
     let brk = (main_base + image.load_max + 0xfff) & !0xfff;
-    // See spawn(): register and initialise before the task can be scheduled.
-    if !address_space_register(pml4) {
-        destroy_low_address_space(pml4);
-        return Err(ENOMEM);
-    }
+    if !address_space_register(pml4) { destroy_low_address_space(pml4); return Err(ENOMEM); }
     let flags = cpu::save_and_disable();
-    let pid = match sched::create_user(
-        "linux-dyn",
-        pml4,
-        ldimg.entry + LD_BASE,
-        rsp,
-        brk,
-        10,
-        20,
-        parent,
-        1,
-        0,
-    ) {
+    let pid = match sched::create_user("linux-dyn", pml4, ldimg.entry + LD_BASE, rsp, brk, 10, 20, parent, 1, 0) {
         Some(p) => p,
-        None => {
-            cpu::restore_flags(flags);
-            address_space_release(pml4);
-            return Err(ENOMEM);
-        }
+        None => { cpu::restore_flags(flags); address_space_release(pml4); return Err(ENOMEM); }
     };
     sched::set_abi(pid, ABI_LINUX);
     if let Some(t) = sched::task_mut(pid) {
@@ -1061,6 +1068,10 @@ pub unsafe fn spawn_dynamic(
     }
     cpu::restore_flags(flags);
     Ok(pid)
+}
+
+pub unsafe fn spawn_dynamic(file: &[u8], path: &str, ld_path: &str, parent: u32) -> Result<u32, i32> {
+    spawn_dynamic_ex(file, path, ld_path, &[path.as_bytes()], &[], parent)
 }
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -1113,6 +1124,7 @@ unsafe fn free_user_pml4_range(pml4: u64, start: u64, end: u64) {
 /// Free a Linux task's private address space.  The supervisor identity pages
 /// and the shared kernel-stack PML4 entry are intentionally left alone.
 pub unsafe fn destroy_low_address_space(pml4: u64) {
+    vma_clear(pml4);
     crate::memfd::unmap_space(pml4);
     let p4 = table(pml4);
     // Low user window: 4..16 MiB.
@@ -1558,6 +1570,7 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_TIMERFD | FD_EPOLL => EINVAL as i64,
+            FD_NULL | FD_ZERO | FD_RANDOM => len as i64,
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -1889,6 +1902,19 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                     }
                 }
             }
+            FD_NULL => 0,
+            FD_ZERO => {
+                let n = len.min(65536);
+                let zeros = alloc::vec![0u8; n];
+                if write_user(pml4, ptr, &zeros).is_err() { EFAULT as i64 } else { n as i64 }
+            }
+            FD_RANDOM => {
+                let n = len.min(65536);
+                let mut data = alloc::vec![0u8; n];
+                let mut x = crate::pit::tsc() ^ 0x9E37_79B9_7F4A_7C15;
+                for b in data.iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
+                if write_user(pml4, ptr, &data).is_err() { EFAULT as i64 } else { n as i64 }
+            }
             FD_TIMERFD => {
                 if len < 8 {
                     EINVAL as i64
@@ -2031,7 +2057,238 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
 /// range with a non-fixed mmap, then remaps pieces of it with MAP_FIXED).
 /// Anonymous and file-backed pages are allocated eagerly (no demand paging
 /// yet); file pages beyond EOF stay zero.
+#[derive(Clone, Copy)]
+struct Vma {
+    used: bool, writable: bool, exec: bool, pml4: u64,
+    start: u64, end: u64, file_off: u64, size: u32, node: u16,
+}
+const VMA_MAX: usize = 4096;
+static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, writable: false, exec: false,
+    pml4: 0, start: 0, end: 0, file_off: 0, size: 0, node: 0 }; VMA_MAX];
+
+unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) {
+    for i in 0..VMA_MAX {
+        if !VMAS[i].used || VMAS[i].pml4 != pml4 { continue; }
+        let old = VMAS[i];
+        if old.end <= start || old.start >= end { continue; }
+        if old.start < start && old.end > end {
+            VMAS[i].end = start;
+            let suffix = Vma { start: end, end: old.end,
+                file_off: old.file_off + (end - old.start), ..old };
+            for j in 0..VMA_MAX { if !VMAS[j].used { VMAS[j] = suffix; break; } }
+        } else if old.start < start { VMAS[i].end = start; }
+        else if old.end > end {
+            VMAS[i].start = end;
+            VMAS[i].file_off = old.file_off + (end - old.start);
+        } else { VMAS[i].used = false; }
+    }
+}
+unsafe fn vma_add(v: Vma) {
+    vma_remove_range(v.pml4, v.start, v.end);
+    for i in 0..VMA_MAX {
+        if !VMAS[i].used { VMAS[i] = v; VMAS[i].used = true; return; }
+    }
+    crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
+}
+unsafe fn vma_clone(src: u64, dst: u64) {
+    vma_clear(dst);
+    for i in 0..VMA_MAX {
+        let v = VMAS[i];
+        if !v.used || v.pml4 != src { continue; }
+        let mut nv = v; nv.pml4 = dst;
+        for j in 0..VMA_MAX { if !VMAS[j].used { VMAS[j] = nv; break; } }
+    }
+}
+unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
+    for i in 0..VMA_MAX {
+        let v = VMAS[i];
+        if v.used && v.pml4 == pml4 && va >= v.start && va < v.end { return Some(v); }
+    }
+    None
+}
+unsafe fn vma_clear(pml4: u64) {
+    for i in 0..VMA_MAX { if VMAS[i].pml4 == pml4 { VMAS[i].used = false; } }
+}
+unsafe fn vma_set_prot(pml4: u64, start: u64, end: u64, writable: bool, exec: bool) {
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::with_capacity(VMA_MAX);
+    for i in 0..VMA_MAX {
+        let v = VMAS[i];
+        if !v.used { continue; }
+        if v.pml4 != pml4 || v.end <= start || v.start >= end { out.push(v); continue; }
+        let ov_start = v.start.max(start);
+        let ov_end = v.end.min(end);
+        let mut mid = v;
+        mid.start = ov_start;
+        mid.end = ov_end;
+        mid.file_off = v.file_off + (ov_start - v.start);
+        mid.writable = writable;
+        mid.exec = exec;
+        if v.start < ov_start {
+            let mut left = v;
+            left.end = ov_start;
+            out.push(left);
+        }
+        out.push(mid);
+        if ov_end < v.end {
+            let mut right = v;
+            right.start = ov_end;
+            right.file_off = v.file_off + (ov_end - v.start);
+            out.push(right);
+        }
+    }
+    if out.len() > VMA_MAX {
+        crate::kprintln!("linux: VMA overflow in mprotect: {}", out.len());
+        out.truncate(VMA_MAX);
+    }
+    for (i, v) in out.iter().enumerate() { VMAS[i] = *v; }
+    for i in out.len()..VMA_MAX { VMAS[i].used = false; }
+}
+
+unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
+    let Some(off) = v.file_off.checked_add(page - v.start) else { return false; };
+    if off >= v.size as u64 { return true; }
+    let n = ((v.size as u64 - off) as usize).min(4096);
+    let dst = core::slice::from_raw_parts_mut(vmm::phys_to_virt(pa) as *mut u8, n);
+    crate::vfs::read_at(v.node, off as u32, dst).is_ok()
+}
+unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
+    let page = va & !0xfff;
+    let Some(v) = vma_find(pml4, page) else { return false; };
+    if writable && !v.writable { return false; }
+    let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
+    if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
+    if !map_user_page(pml4, page, pa, v.writable, v.exec) { pmm::free_page(pa); return false; }
+    vmm::flush_page(page);
+    true
+}
+pub unsafe fn dump_fault_context(va: u64) {
+    let t = sched::current();
+    if t.is_null() { return; }
+    let comm = core::str::from_utf8(&(*t).name).unwrap_or("?");
+    let exe = if LINUX_EXE_PATH_LEN != 0 {
+        core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, LINUX_EXE_PATH_LEN)).unwrap_or("?")
+    } else { "?" };
+    let pml4 = (*t).pml4;
+    let mut n_own = 0usize;
+    let mut n_all = 0usize;
+    for i in 0..VMA_MAX { if VMAS[i].used { n_all += 1; if VMAS[i].pml4 == pml4 { n_own += 1; } } }
+    crate::kprintln!("linux: fault task pid={} tgid={} comm={} exe={} vmas={}/{}", (*t).id, (*t).tgid, comm, exe, n_own, n_all);
+    for i in 0..VMA_MAX {
+        let v = VMAS[i];
+        if !v.used || v.pml4 != pml4 || va < v.start || va >= v.end { continue; }
+        let mut pb = [0u8; 192];
+        let n = crate::vfs::path_string(v.node, &mut pb);
+        let path = core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?");
+        crate::kprintln!("linux: fault vma {} file={} fileoff={:#x} writable={} exec={}",
+            i, path, v.file_off + (va - v.start), v.writable, v.exec);
+    }
+}
+
+pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
+    if error & 1 != 0 || error & 4 == 0 { return false; }
+    let page = va & !0xfff;
+    unsafe {
+        let t = sched::current();
+        if t.is_null() || (*t).abi != ABI_LINUX || (*t).pml4 == 0 { return false; }
+        let pml4 = (*t).pml4;
+        let Some(v) = vma_find(pml4, page) else { return false; };
+        if error & 2 != 0 && !v.writable { return false; }
+        if error & 0x10 != 0 && !v.exec { return false; }
+        let Some(pa) = pmm::alloc_zeroed_page() else { return false; };
+        if !vma_read_page(&v, page, pa) { pmm::free_page(pa); return false; }
+        if !map_user_page(pml4, page, pa, v.writable, v.exec) { pmm::free_page(pa); return false; }
+        vmm::flush_page(page);
+        true
+    }
+}
+unsafe fn user_pte_ptr(pml4: u64, va: u64) -> Option<*mut u64> {
+    let p4 = table(pml4);
+    let e4 = p4.entries[vmm::pml4_index(va)];
+    if e4 & vmm::PRESENT == 0 || e4 & vmm::USER == 0 { return None; }
+    let pp = table(e4 & ADDR_MASK);
+    let e3 = pp.entries[vmm::pdpt_index(va)];
+    if e3 & vmm::PRESENT == 0 || e3 & vmm::USER == 0 || e3 & vmm::HUGE != 0 { return None; }
+    let pdl = table(e3 & ADDR_MASK);
+    let e2 = pdl.entries[vmm::pd_index(va)];
+    if e2 & vmm::PRESENT == 0 || e2 & vmm::USER == 0 || e2 & vmm::HUGE != 0 { return None; }
+    let pt = table(e2 & ADDR_MASK);
+    let pte = &mut pt.entries[vmm::pt_index(va)] as *mut u64;
+    if *pte & vmm::PRESENT == 0 || *pte & vmm::USER == 0 { return None; }
+    Some(pte)
+}
+fn sys_mprotect(r: &LinuxRegs) -> i64 {
+    let out = sys_mprotect_inner(r);
+    if out < 0 {
+        crate::kprintln!("linux: mprotect FAIL addr={:#x} len={:#x} prot={} -> {}",
+            r.rdi, r.rsi, r.rdx, out);
+    }
+    out
+}
+
+fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
+    let addr = r.rdi;
+    let len = r.rsi;
+    let prot = r.rdx as u32;
+    if addr & 0xfff != 0 { return EINVAL as i64; }
+    if len == 0 { return 0; }
+    let Some(end) = addr.checked_add(len).and_then(|e| e.checked_add(0xfff)) else { return ENOMEM as i64; };
+    let end = end & !0xfff;
+    if end <= addr || end > 0x0000_8000_0000_0000 { return ENOMEM as i64; }
+    let writable = prot & 2 != 0;
+    let exec = prot & 4 != 0;
+    unsafe {
+        let t = group_task();
+        let pml4 = (*t).pml4;
+        // VMA permissions drive demand paging and fork clones.  A PROT_NONE
+        // reservation later mprotect'ed to R/RX must not leave a stale
+        // non-executable VMA behind, or a fork child faults on first fetch.
+        vma_set_prot(pml4, addr, end, writable, exec);
+        let mut va = addr;
+        while va < end {
+            if let Some(pte) = user_pte_ptr(pml4, va) {
+                let mut flags = *pte & !(vmm::WRITE | vmm::NX);
+                if writable { flags |= vmm::WRITE; }
+                if !exec { flags |= vmm::NX; }
+                *pte = flags;
+                vmm::flush_page(va);
+            } else if writable || exec {
+                let in_low = va >= LOW_START && va < LOW_END;
+                let in_high = va >= HIGH_START && va < HIGH_END;
+                if !in_low && !in_high { return ENOMEM as i64; }
+                let Some(pa) = pmm::alloc_zeroed_page() else { return ENOMEM as i64; };
+                if let Some(v) = vma_find(pml4, va) {
+                    if !vma_read_page(&v, va, pa) { pmm::free_page(pa); return EFAULT as i64; }
+                }
+                if !map_user_page(pml4, va, pa, writable, exec) { pmm::free_page(pa); return ENOMEM as i64; }
+            }
+            va += 4096;
+        }
+    }
+    0
+}
+
 fn sys_mmap(r: &LinuxRegs) -> i64 {
+    let out = sys_mmap_inner(r);
+    if out < 0 {
+        let fsz = unsafe {
+            let open = fd_open(r.r8 as i32);
+            if open.is_null() { 0 } else {
+                let k = (*open).kind;
+                let id = (*open).pipe;
+                let n = (*open).node;
+                fdtable::open_put(open);
+                if k == crate::pipe::FD_MEMFD { crate::memfd::size(id) }
+                else if k == crate::pipe::FD_FILE { crate::vfs::size(n) as u64 }
+                else { 0 }
+            }
+        };
+        crate::kprintln!("linux: mmap FAIL len={:#x} prot={} flags={:#x} fd={} fsize={:#x} off={:#x} -> {}",
+            r.rsi, r.rdx, r.r10, r.r8, fsz, r.r9, out);
+    }
+    out
+}
+
+fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
     unsafe {
         let t = group_task();
         let Some(len) = r.rsi.checked_add(0xfff) else { return ENOMEM as i64 };
@@ -2039,10 +2296,11 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
         if len == 0 {
             return EINVAL as i64;
         }
-        if len > MMAP_MAX {
+        let prot = r.rdx as u32;
+        let limit = if prot & 7 == 0 { 64 * 1024 * 1024 * 1024 } else { MMAP_MAX };
+        if len > limit {
             return ENOMEM as i64;
         }
-        let prot = r.rdx as u32;
         let flags = r.r10;
         let fd = r.r8 as i32;
         let off = r.r9;
@@ -2062,6 +2320,8 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
             let Some(b) = next.checked_sub(len) else { return ENOMEM as i64 };
             let b = b & !0xfff;
             if b < HIGH_START {
+                crate::kprintln!("linux: mmap arena exhausted next={:#x} len={:#x} start={:#x}",
+                    next, len, HIGH_START);
                 return ENOMEM as i64;
             }
             (*t).mmap_next = b;
@@ -2099,14 +2359,37 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
             keep_file = Some(guard);
         }
         if let Some(id) = memfd {
-            if off.checked_add(len).map_or(true, |e| e > file_size) {
+            // mmap rounds the requested length up to a page.  A memfd whose
+            // size is not page-aligned is still mappable through the partial
+            // last page (Linux only faults when the caller touches beyond
+            // EOF), so compare against the page-rounded size.
+            let map_size = (file_size + 0xfff) & !0xfff;
+            if off.checked_add(len).map_or(true, |e| e > map_size) {
+                crate::kprintln!("linux: mmap memfd range fail id={} len={:#x} off={:#x} size={:#x}",
+                    id, len, off, file_size);
                 return ENOMEM as i64;
             }
         }
-        let writable = prot & 2 != 0 || prot == 0;
+        if flags & 0x1 != 0 && !anon {
+        }
+        let writable = prot & 2 != 0;
         let exec = prot & 4 != 0;
-        let mut va = base;
+        let no_access = prot & 7 == 0;
+        // Track every private file mapping, not only large ones.  A PROT_NONE
+        // reservation that is later mprotect'ed R/RX has no pages yet, and a
+        // fork child needs the VMA to re-read pages the parent had not
+        // touched.  Small mappings are still populated eagerly; the VMA is
+        // what lets mprotect/fork fill the gaps from the file.
+        let track_file = node.is_some() && flags & MAP_SHARED == 0;
+        let lazy_file = track_file && len >= 1024 * 1024 && !no_access;
         let end = base + len;
+        if fixed { vma_remove_range((*t).pml4, base, end); }
+        if track_file {
+            let n = node.unwrap();
+            vma_add(Vma { used: true, writable, exec, pml4: (*t).pml4,
+                start: base, end, file_off: off, size: file_size as u32, node: n });
+        }
+        let mut va = base;
         let mut shared_pages = 0u32;
         while va < end {
             // MAP_FIXED may replace an existing leaf (glibc remaps the range
@@ -2124,6 +2407,11 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
                     replaced = true;
                 }
             }
+            if no_access || lazy_file {
+                if replaced { vmm::flush_page(va); }
+                va += 4096;
+                continue;
+            }
             let delta = va - base;
             let file_off = off.saturating_add(delta);
             let mut mapped_shared = false;
@@ -2135,12 +2423,19 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
                             shared_pages += 1;
                             p
                         }
-                        None => return ENOMEM as i64,
+                        None => {
+                            crate::kprintln!("linux: memfd page_for fail id={} index={} len={:#x}",
+                                id, file_off / 4096, len);
+                            return ENOMEM as i64;
+                        }
                     }
                 } else {
                     let p = match pmm::alloc_zeroed_page() {
                         Some(p) => p,
-                        None => return ENOMEM as i64,
+                        None => {
+                            crate::kprintln!("linux: memfd anon page alloc fail");
+                            return ENOMEM as i64;
+                        }
                     };
                     let dst = core::slice::from_raw_parts_mut(
                         vmm::phys_to_virt(p) as *mut u8,
@@ -2180,6 +2475,8 @@ fn sys_mmap(r: &LinuxRegs) -> i64 {
                 }
             };
             if !map_user_page_ex((*t).pml4, va, pa, writable, exec, mapped_shared) {
+                crate::kprintln!("linux: map_user_page_ex fail va={:#x} pa={:#x} shared={}",
+                    va, pa, mapped_shared);
                 if !mapped_shared {
                     pmm::free_page(pa);
                 }
@@ -2308,6 +2605,29 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     // return its slave for /dev/pts/N.
     let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
     let ce = flags & O_CLOEXEC != 0;
+    if path == "/dev/shm" || path.starts_with("/dev/shm/") {
+        unsafe { let _ = crate::vfs::mkdir_p("/dev/shm"); }
+    }
+    if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
+        if let Ok(nfd) = rest.parse::<i32>() {
+            let table = fd_table();
+            if table.is_null() { return EBADF as i64; }
+            let cloexec = flags & O_CLOEXEC != 0;
+            return match unsafe {
+                fdtable::dup_from(table, nfd, fdtable::FD_MIN_ALLOC, cloexec)
+            } {
+                Ok(fd) => fd as i64,
+                Err(e) => fd_err(e),
+            };
+        }
+        return ENOENT as i64;
+    }
+    if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
+    if path == "/dev/null" { return install_kind(FD_NULL, 0, 0, status, ce); }
+    if path == "/dev/zero" { return install_kind(FD_ZERO, 0, 0, status, ce); }
+    if path == "/dev/urandom" || path == "/dev/random" {
+        return install_kind(FD_RANDOM, 0, 0, status, ce);
+    }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
         return install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
@@ -2956,6 +3276,165 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
     ret
 }
 
+const FD_NULL: u8 = 0x13;
+const FD_ZERO: u8 = 0x14;
+const FD_RANDOM: u8 = 0x15;
+
+unsafe fn make_proc_file(path: &str, data: &[u8]) -> Option<u16> {
+    let parent = match path.rfind('/') { Some(i) if i > 0 => &path[..i], _ => "/" };
+    let _ = crate::vfs::mkdir_p(parent);
+    let idx = match crate::vfs::lookup(path) {
+        Some(i) => i,
+        None => crate::vfs::create_file_p(path).ok()?,
+    };
+    let _ = crate::vfs::write_node(idx, data);
+    Some(idx)
+}
+
+unsafe fn open_proc_file(pml4: u64, path: &str, flags: u64) -> Option<i64> {
+    if path != "/proc/self/maps" && path != "/proc/self/stat"
+        && path != "/proc/mounts" && path != "/proc/self/mounts"
+        && path != "/proc/filesystems" && path != "/proc/stat"
+        && path != "/proc/self/mountinfo" { return None; }
+    let t = sched::current();
+    if t.is_null() { return Some(ENOENT as i64); }
+    let mut content = alloc::vec::Vec::new();
+    if path == "/proc/mounts" || path == "/proc/self/mounts" {
+        content.extend_from_slice(b"/dev/disk / ferrumfs rw,relatime 0 0\n");
+        content.extend_from_slice(b"tmpfs /tmp tmpfs rw 0 0\n");
+    } else if path == "/proc/self/mountinfo" {
+        content.extend_from_slice(b"1 0 0:1 / / rw - ferrumfs /dev/disk rw\n");
+    } else if path == "/proc/filesystems" {
+        content.extend_from_slice(b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\n\text4\n");
+    } else if path == "/proc/stat" {
+        content.extend_from_slice(b"cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\n");
+    } else if path == "/proc/self/maps" {
+        // glibc 2.39 pthread_getattr_np finds the initial thread's stack by
+        // locating the /proc/self/maps line that contains __libc_stack_end
+        // (the initial %rsp, inherited by fork children).  The real stack
+        // VMA is the fixed 2 MiB window below TASK_SIZE; reporting the
+        // current task's live %rsp makes a forked child's lookups fail.
+        let lo = STACK_MAP_BASE;
+        let hi = STACK_MAP_BASE + STACK_SIZE;
+        let line = alloc::format!("{:x}-{:x} rw-p 00000000 00:00 0 [stack]\n", lo, hi);
+        content.extend_from_slice(line.as_bytes());
+        let line = alloc::format!("{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
+            HIGH_END - 0x2000, HIGH_END - 0x1000);
+        content.extend_from_slice(line.as_bytes());
+    } else {
+        let pid = sched::current_tgid();
+        let comm = core::str::from_utf8(&(*t).name).unwrap_or("ferrum");
+        let line = alloc::format!("{} ({}) S {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", pid, comm, (*t).parent);
+        content.extend_from_slice(line.as_bytes());
+    }
+    let idx = make_proc_file(path, &content)?;
+    let table = fd_table();
+    if table.is_null() { return Some(ENOMEM as i64); }
+    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let open = fdtable::open_new(crate::pipe::FD_FILE, 0, idx, status);
+    if open.is_null() { return Some(ENOMEM as i64); }
+    let cloexec = if flags & O_CLOEXEC != 0 { fdtable::FD_CLOEXEC } else { 0 };
+    Some(match fdtable::alloc(table, open, cloexec, fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => { fdtable::open_put(open); fd_err(e) }
+    })
+}
+
+fn sys_readlink(r: &LinuxRegs) -> i64 {
+    readlink_common(r, r.rdi)
+}
+
+fn sys_readlinkat(r: &LinuxRegs) -> i64 {
+    readlink_common(r, r.rsi)
+}
+
+fn readlink_common(r: &LinuxRegs, path_ptr: u64) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
+    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else { return EINVAL as i64; };
+    if path == "/proc/self/exe" {
+        unsafe {
+            let len = LINUX_EXE_PATH_LEN;
+            if len == 0 { return ENOENT as i64; }
+            let copy = len.min(r.rdx as usize);
+            if copy == 0 { return EINVAL as i64; }
+            let data = core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, copy);
+            if write_user(pml4, r.rsi, data).is_err() { return EFAULT as i64; }
+            return copy as i64;
+        }
+    }
+    if path == "/proc/self/cwd" || path == "/proc/self/root" {
+        let target = b"/";
+        let copy = target.len().min(r.rdx as usize);
+        if copy == 0 { return EINVAL as i64; }
+        if unsafe { write_user(pml4, r.rsi, &target[..copy]) }.is_err() { return EFAULT as i64; }
+        return copy as i64;
+    }
+    if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
+        if let Ok(nfd) = rest.parse::<i32>() {
+            let Some(open) = (unsafe { Some(fd_open(nfd)) }).filter(|p| !p.is_null()) else { return ENOENT as i64; };
+            let kind = unsafe { (*open).kind };
+            let node = unsafe { (*open).node };
+            unsafe { fdtable::open_put(open) };
+            if kind == crate::pipe::FD_FILE {
+                let mut pb = [0u8; 256];
+                let n = unsafe { crate::vfs::path_string(node, &mut pb) };
+                let copy = n.min(r.rdx as usize);
+                if copy == 0 { return EINVAL as i64; }
+                if unsafe { write_user(pml4, r.rsi, &pb[..copy]) }.is_err() { return EFAULT as i64; }
+                return copy as i64;
+            }
+            let target = b"anon_inode:[memfd]";
+            let copy = target.len().min(r.rdx as usize);
+            if copy == 0 { return EINVAL as i64; }
+            if unsafe { write_user(pml4, r.rsi, &target[..copy]) }.is_err() { return EFAULT as i64; }
+            return copy as i64;
+        }
+        return ENOENT as i64;
+    }
+    // FerrumFS1 has no symlink inode type.  Regular files, directories and
+    // missing paths are not links: Linux returns EINVAL for the first two and
+    // ENOENT for the last.  Never expose file contents through readlink.
+    if unsafe { crate::vfs::lookup(path) }.is_some() {
+        return EINVAL as i64;
+    }
+    ENOENT as i64
+}
+
+fn sys_fadvise(_r: &LinuxRegs) -> i64 { 0 }
+
+fn sys_fallocate(r: &LinuxRegs) -> i64 {
+    let mode = r.rsi as u32;
+    if mode != 0 { return EOPNOTSUPP as i64; }
+    let Some(end) = r.rdx.checked_add(r.r10) else { return EFBIG as i64; };
+    let fd = r.rdi as i32;
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() { return EBADF as i64; }
+    let ret = unsafe {
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        let node = (*open).node;
+        fdtable::open_put(open);
+        match kind {
+            crate::pipe::FD_MEMFD => match crate::memfd::truncate(id, end) { Ok(())=>0, Err(e)=>e as i64 },
+            crate::pipe::FD_FILE => {
+                if end > 256*1024*1024 { return EFBIG as i64; }
+                let size = crate::vfs::size(node);
+                if (end as usize) <= size { return 0; }
+                let mut buf = alloc::vec![0u8; end as usize];
+                let mut got=0usize;
+                while got<size {
+                    match crate::vfs::read_at(node, got as u32, &mut buf[got..size]) { Ok(0)|Err(_)=>break, Ok(n)=>got+=n }
+                }
+                match crate::vfs::write_node(node, &buf) { Ok(())=>0, Err(_)=>EIO as i64 }
+            }
+            _ => EINVAL as i64,
+        }
+    };
+    ret
+}
+
 fn sys_stat_path(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -2966,6 +3445,31 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
         return EINVAL as i64;
     };
+    if path == "/proc/self/exe" {
+        let mut st = [0u8; 144];
+        let len = unsafe { LINUX_EXE_PATH_LEN };
+        fill_stat(&mut st, 0o120777, len as u64, 1, 0, 0);
+        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+            return EFAULT as i64;
+        }
+        return 0;
+    }
+    if path == "/proc/self/cwd" || path == "/proc/self/root" {
+        let mut st = [0u8; 144];
+        fill_stat(&mut st, 0o120777, 1, 2, 0, 0);
+        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+            return EFAULT as i64;
+        }
+        return 0;
+    }
+    if path.starts_with("/proc/") {
+        let mut st = [0u8; 144];
+        fill_stat(&mut st, 0o100644, 4096, 3, 0, 0);
+        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
+            return EFAULT as i64;
+        }
+        return 0;
+    }
     let idx = match unsafe { crate::vfs::lookup_result(path) } {
         Ok(i) => i,
         Err(crate::mount::Error::NotFound) => {
@@ -3347,12 +3851,10 @@ fn sys_setresgid(r: &LinuxRegs) -> i64 {
 fn sys_getresuid(r: &LinuxRegs) -> i64 {
     let c = crate::cred::current();
     let pml4 = unsafe { (*sched::current()).pml4 };
-    let mut out = [0u8; 12];
-    out[0..4].copy_from_slice(&c.uid.to_le_bytes());
-    out[4..8].copy_from_slice(&c.euid.to_le_bytes());
-    out[8..12].copy_from_slice(&c.suid.to_le_bytes());
-    if unsafe { write_user(pml4, r.rdi, &out) }.is_err() {
-        return EFAULT as i64;
+    for (ptr, val) in [(r.rdi, c.uid), (r.rsi, c.euid), (r.rdx, c.suid)] {
+        if ptr != 0 && unsafe { write_user(pml4, ptr, &val.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
     }
     0
 }
@@ -3360,12 +3862,10 @@ fn sys_getresuid(r: &LinuxRegs) -> i64 {
 fn sys_getresgid(r: &LinuxRegs) -> i64 {
     let c = crate::cred::current();
     let pml4 = unsafe { (*sched::current()).pml4 };
-    let mut out = [0u8; 12];
-    out[0..4].copy_from_slice(&c.gid.to_le_bytes());
-    out[4..8].copy_from_slice(&c.egid.to_le_bytes());
-    out[8..12].copy_from_slice(&c.sgid.to_le_bytes());
-    if unsafe { write_user(pml4, r.rdi, &out) }.is_err() {
-        return EFAULT as i64;
+    for (ptr, val) in [(r.rdi, c.gid), (r.rsi, c.egid), (r.rdx, c.sgid)] {
+        if ptr != 0 && unsafe { write_user(pml4, ptr, &val.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
     }
     0
 }
@@ -4799,7 +5299,8 @@ unsafe fn read_msghdr(pml4: u64, ptr: u64) -> Result<MsgHdr, i32> {
 }
 
 unsafe fn iov_in(pml4: u64, iov: u64, iovlen: u64, max: usize) -> Result<alloc::vec::Vec<u8>, i32> {
-    if iovlen > 8 {
+    // Linux IOV_MAX is 1024; Firefox's IPC channel builds up to 16 iovecs.
+    if iovlen > 64 {
         return Err(EINVAL);
     }
     let mut total = 0usize;
@@ -4831,7 +5332,7 @@ unsafe fn iov_in(pml4: u64, iov: u64, iovlen: u64, max: usize) -> Result<alloc::
 }
 
 unsafe fn iov_out(pml4: u64, iov: u64, iovlen: u64, data: &[u8]) -> Result<usize, i32> {
-    if iovlen > 8 {
+    if iovlen > 64 {
         return Err(EINVAL);
     }
     let mut off = 0usize;
@@ -4864,7 +5365,9 @@ unsafe fn control_fds(
     if ptr == 0 || len == 0 {
         return Ok(out);
     }
-    if len > 256 {
+    // Linux allows up to SCM_MAX_FD (253) descriptors per message.  The
+    // channel's cmsg buffer is 16 + 4*n bytes; 1024 covers our 64-fd bound.
+    if len > 1024 {
         return Err(EINVAL);
     }
     let mut buf = alloc::vec![0u8; len];
@@ -4927,9 +5430,11 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
                 return e as i64;
             }
         };
-        let data = match iov_in(pml4, mh.iov, mh.iovlen, 64 * 1024) {
+        let data = match iov_in(pml4, mh.iov, mh.iovlen, 1024 * 1024) {
             Ok(d) => d,
             Err(e) => {
+                crate::kprintln!("linux: sendmsg iov FAIL fd={} iovlen={} ctrl={:#x} -> {}",
+                    fd, mh.iovlen, mh.controllen, e);
                 fdtable::open_put(open);
                 return e as i64;
             }
@@ -4949,9 +5454,11 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
         } else {
             None
         };
-        let mut fds = match control_fds(pml4, mh.control, mh.controllen.min(256) as usize) {
+        let mut fds = match control_fds(pml4, mh.control, mh.controllen.min(1024) as usize) {
             Ok(v) => v,
             Err(e) => {
+                crate::kprintln!("linux: sendmsg cmsg FAIL fd={} ctrl={:#x} -> {}",
+                    fd, mh.controllen, e);
                 fdtable::open_put(open);
                 return e as i64;
             }
@@ -4961,6 +5468,10 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
         let ret = match crate::unix_socket::send(id, dest.as_deref(), &data, &mut fds, nb) {
             Ok(n) => n as i64,
             Err(e) => {
+                if e != EAGAIN as i32 {
+                    crate::kprintln!("linux: sendmsg FAIL fd={} data={} fds={} ctrl={:#x} -> {}",
+                        fd, data.len(), fds.len(), mh.controllen, e);
+                }
                 // `send` only takes ownership on success.
                 for passed in fds.drain(..) {
                     fdtable::open_put(passed);
@@ -4990,7 +5501,7 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
             Ok(m) => m,
             Err(e) => return e as i64,
         };
-        if mh.iovlen > 8 {
+        if mh.iovlen > 64 {
             return EINVAL as i64;
         }
         let nb = (*open).flags & fdtable::O_NONBLOCK != 0 || r.rdx & MSG_DONTWAIT != 0;
@@ -4998,7 +5509,7 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
         let passcred = crate::unix_socket::get_passcred(id);
         // Peek the message size so the caller's iovec capacity is respected.
         let mut cap = 0usize;
-        for i in 0..mh.iovlen.min(8) {
+        for i in 0..mh.iovlen.min(64) {
             let Some(va) = mh.iov.checked_add(i.saturating_mul(16)) else { return EFAULT as i64 };
             let mut b = [0u8; 16];
             if copy_from_user(pml4, va, &mut b).is_err() {
@@ -5095,6 +5606,9 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
         }
         got as i64
     };
+    if ret < 0 && ret != EAGAIN as i64 {
+        crate::kprintln!("linux: recvmsg FAIL fd={} flags={:#x} -> {}", fd, r.rdx, ret);
+    }
     ret
 }
 
@@ -5241,8 +5755,9 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                 4
             }
             SO_SNDBUF | SO_RCVBUF => {
-                out[0..4]
-                    .copy_from_slice(&(crate::unix_socket::MAX_QUEUE_BYTES as i32).to_le_bytes());
+                // Report the Linux-like pipe buffer (64 KiB), while the
+                // receive queue itself keeps a larger 1 MiB hard bound.
+                out[0..4].copy_from_slice(&(64 * 1024i32).to_le_bytes());
                 4
             }
             SO_PASSCRED => {
@@ -5282,7 +5797,10 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
 
 fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     let flags = r.rsi as u32;
-    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING) != 0 {
+    // MFD_EXEC (0x10) / MFD_NOEXEC_SEAL (0x8) select exec semantics for the
+    // created inode; FerrumOS memfd pages are governed by mmap/mprotect, so
+    // accept them as no-ops instead of failing Firefox's SharedMap creation.
+    if flags & !(crate::memfd::MFD_CLOEXEC | crate::memfd::MFD_ALLOW_SEALING | 0x8 | 0x10) != 0 {
         return EINVAL as i64;
     }
     // The name is copied for validation only; memfds are anonymous.
@@ -5413,6 +5931,12 @@ fn sys_syncfs(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_ftruncate(r: &LinuxRegs) -> i64 {
+    let out = sys_ftruncate_inner(r);
+    if out < 0 { crate::kprintln!("linux: ftruncate FAIL fd={} len={:#x} -> {}", r.rdi, r.rsi, out); }
+    out
+}
+
+fn sys_ftruncate_inner(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let len = r.rsi;
     let open = unsafe { fd_open(fd) };
@@ -5426,9 +5950,11 @@ fn sys_ftruncate(r: &LinuxRegs) -> i64 {
         let flags = (*open).flags;
         fdtable::open_put(open);
         match kind {
-            crate::pipe::FD_MEMFD => match crate::memfd::truncate(id, len) {
-                Ok(()) => 0,
-                Err(e) => e as i64,
+            crate::pipe::FD_MEMFD => {
+                match crate::memfd::truncate(id, len) {
+                    Ok(()) => 0,
+                    Err(e) => e as i64,
+                }
             },
             crate::pipe::FD_FILE => {
                 if flags & fdtable::O_ACCMODE == 0 {
@@ -6141,6 +6667,7 @@ fn sys_unlinkat(r: &LinuxRegs) -> i64 {
         Ok(p) => p,
         Err(e) => return e,
     };
+    if path.starts_with("/dev/shm/") { return 0; }
     if flags & AT_REMOVEDIR != 0 {
         match unsafe { crate::vfs::lookup_result(path) } {
             Ok(i) if crate::vfs::is_dir(i) => {}
@@ -7031,9 +7558,11 @@ fn sys_setrlimit(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_arch_prctl(r: &LinuxRegs) -> i64 {
-    // ARCH_SET_FS = 0x1002, ARCH_GET_FS = 0x1003.
+    const ARCH_SET_GS: u64 = 0x1001;
     const ARCH_SET_FS: u64 = 0x1002;
     const ARCH_GET_FS: u64 = 0x1003;
+    const ARCH_GET_GS: u64 = 0x1004;
+    const MSR_KERNEL_GS: u32 = 0xC000_0102;
     const USER_LIMIT: u64 = 0x0000_8000_0000_0000;
     unsafe {
         match r.rdi {
@@ -7046,10 +7575,26 @@ fn sys_arch_prctl(r: &LinuxRegs) -> i64 {
                 cpu::wrmsr(MSR_FS_BASE, r.rsi);
                 0
             }
+            ARCH_SET_GS => {
+                if r.rsi >= USER_LIMIT { return EINVAL as i64; }
+                let t = sched::current();
+                (*t).gs_base = r.rsi;
+                sched::set_gs_base(sched::current_pid(), r.rsi);
+                cpu::wrmsr(MSR_KERNEL_GS, r.rsi);
+                0
+            }
             ARCH_GET_FS => {
                 let fs = (*sched::current()).fs_base;
                 let pml4 = (*sched::current()).pml4;
                 if write_user(pml4, r.rsi, &fs.to_le_bytes()).is_err() {
+                    return EFAULT as i64;
+                }
+                0
+            }
+            ARCH_GET_GS => {
+                let gs = (*sched::current()).gs_base;
+                let pml4 = (*sched::current()).pml4;
+                if write_user(pml4, r.rsi, &gs.to_le_bytes()).is_err() {
                     return EFAULT as i64;
                 }
                 0
@@ -7770,8 +8315,13 @@ unsafe fn do_fork(
     }
     let cur = sched::current();
     let src = (*cur).pml4;
-    let Some(dst) = clone_address_space(src) else { return ENOMEM as i64 };
+    let Some(dst) = clone_address_space(src) else {
+        crate::kprintln!("linux: fork clone_address_space failed (free={} KiB)", crate::pmm::free_bytes() / 1024);
+        return ENOMEM as i64;
+    };
+    vma_clone(src, dst);
     if !address_space_register(dst) {
+        crate::kprintln!("linux: fork address_space_register failed (free={} KiB)", crate::pmm::free_bytes() / 1024);
         destroy_low_address_space(dst);
         return ENOMEM as i64;
     }
@@ -7782,6 +8332,8 @@ unsafe fn do_fork(
     let Some(pid) = sched::create_user_frame(
         "linux-fork", dst, &child_regs, (*group).brk, 10, 20, parent,
     ) else {
+        crate::kprintln!("linux: fork create_user_frame failed free={} KiB",
+            crate::pmm::free_bytes() / 1024);
         cpu::restore_flags(flags);
         address_space_release(dst);
         return ENOMEM as i64;
@@ -7804,6 +8356,7 @@ unsafe fn do_fork(
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
+        (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
         let tidb = pid.to_le_bytes();
         if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
@@ -7870,6 +8423,7 @@ unsafe fn do_vfork(
         (*c).cred = (*cur).cred;
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
+        (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
         if f & CLONE_CHILD_SETTID != 0 && r.r10 != 0 {
             let _ = write_user(pml4, r.r10, &pid_bytes);
@@ -8219,6 +8773,49 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     0
 }
 
+fn sys_waitid(r: &LinuxRegs) -> i64 {
+    let idtype = r.rdi as u32;
+    let id = r.rsi as u32;
+    let infop = r.rdx;
+    let options = r.r10 as u32;
+    const P_ALL: u32 = 0; const P_PID: u32 = 1; const P_PGID: u32 = 2;
+    const WNOHANG: u32 = 1; const WNOWAIT: u32 = 0x0100_0000;
+    unsafe {
+        let me = sched::current();
+        let tgid = (*me).tgid;
+        let pgid = sched::get_pgid(tgid);
+        let want_pid: i32 = match idtype {
+            P_ALL => -1, P_PID => id as i32, P_PGID => -(id as i32), _ => return EINVAL as i64,
+        };
+        let want_pgid: i32 = if idtype == P_PGID { id as i32 } else { -1 };
+        let pml4 = (*me).pml4;
+        let start = crate::pit::ticks();
+        loop {
+            if let Some(st) = sched::find_zombie_child(tgid, want_pid, want_pgid) {
+                if infop != 0 {
+                    let mut si = [0u8; 128];
+                    si[0..4].copy_from_slice(&(17u32).to_le_bytes());
+                    let code = if st.sig != 0 { 2u32 } else { 1u32 };
+                    si[8..12].copy_from_slice(&code.to_le_bytes());
+                    si[16..20].copy_from_slice(&(st.pid as u32).to_le_bytes());
+                    si[24..28].copy_from_slice(&(if st.sig != 0 { st.sig as u32 } else { st.code as u32 }).to_le_bytes());
+                    if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
+                }
+                if options & WNOWAIT == 0 { sched::reap(st.pid); }
+                return 0;
+            }
+            if !sched::has_live_child(tgid, want_pid, want_pgid) { return ECHILD as i64; }
+            if options & WNOHANG != 0 {
+                if infop != 0 { let si=[0u8;128]; if write_user(pml4,infop,&si).is_err(){return EFAULT as i64;} }
+                return 0;
+            }
+            if signal_pending() { return EINTR as i64; }
+            if crate::pit::ticks().saturating_sub(start) > 600_000 { return EINTR as i64; }
+            sched::sleep_ms(5);
+        }
+    }
+}
+
 fn sys_wait4(r: &LinuxRegs) -> i64 {
     let pid = r.rdi as i32;
     let status_ptr = r.rsi;
@@ -8385,6 +8982,7 @@ fn sys_clone(r: &mut LinuxRegs) -> i64 {
         sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
         sched::set_fs_base(pid, child_fs);
+        sched::set_gs_base(pid, (*cur).gs_base);
         sched::set_clear_tid(pid, clear_tid);
         if let Some(child) = sched::task_mut(pid) {
             // CLONE_FILES: both tasks hold a reference on the same descriptor
@@ -8532,70 +9130,33 @@ unsafe fn read_futex_timeout(
 }
 
 fn futex_wait(
-    pml4: u64,
-    addr: u64,
-    expected: u32,
-    bitset: u32,
-    deadline: Option<u64>,
+    pml4: u64, addr: u64, expected: u32, bitset: u32, deadline: Option<u64>,
 ) -> i64 {
     unsafe {
-        if addr & 3 != 0 {
-            return EINVAL as i64;
-        }
-        let val = match read_user_u32(pml4, addr) {
-            Ok(v) => v,
-            Err(e) => return e as i64,
-        };
-        if val != expected {
-            return EAGAIN as i64;
-        }
-        if let Some(d) = deadline {
-            if d <= crate::pit::ticks() {
-                return ETIMEDOUT as i64;
-            }
-        }
-        let slot = sched::current_pid() as usize;
-        let mut idx = None;
-        for i in 0..FUTEX_MAX_WAITERS {
-            if !FUTEX_WAITERS[i].used {
-                idx = Some(i);
-                break;
-            }
-        }
-        let Some(i) = idx else {
-            // Bounded queue: no room.  EAGAIN makes callers retry/fall back,
-            // it must never be reported as a successful wake.
-            return EAGAIN as i64;
-        };
-        FUTEX_WAITERS[i] = FutexWaiter {
-            used: true,
-            addr,
-            pml4,
-            slot: slot as u32,
-            bitset,
-        };
-        FUTEX_WOKEN[slot] = false;
-
-        let t = sched::current();
-        (*t).wake_tick = deadline.unwrap_or(u64::MAX);
-        (*t).state = sched::TASK_SLEEPING;
-        sched::schedule();
-
-        if FUTEX_WOKEN[slot] {
+        if addr & 3 != 0 { return EINVAL as i64; }
+        loop {
+            let val = match read_user_u32(pml4, addr) { Ok(v)=>v, Err(e)=>return e as i64 };
+            if val != expected { return EAGAIN as i64; }
+            if let Some(d) = deadline { if d <= crate::pit::ticks() { return ETIMEDOUT as i64; } }
+            let slot = sched::current_pid() as usize;
+            let mut idx = None;
+            for i in 0..FUTEX_MAX_WAITERS { if !FUTEX_WAITERS[i].used { idx=Some(i); break; } }
+            let Some(i) = idx else { return EAGAIN as i64; };
+            FUTEX_WAITERS[i] = FutexWaiter { used: true, addr, pml4, slot: slot as u32, bitset };
             FUTEX_WOKEN[slot] = false;
-            // The waker already released slot `i`; it may have been recycled
-            // by another waiter, so never touch it by index here.
-            return 0;
-        }
-        // Ticks woke us: remove our own entry only.  Index `i` may have been
-        // reused after a wake/timeout while we were not running.
-        for w in FUTEX_WAITERS.iter_mut() {
-            if w.used && w.slot == slot as u32 && w.addr == addr && w.pml4 == pml4 {
-                w.used = false;
-                break;
+            let t = sched::current();
+            (*t).wake_tick = deadline.unwrap_or(u64::MAX);
+            (*t).state = sched::TASK_SLEEPING;
+            sched::schedule();
+            if FUTEX_WOKEN[slot] { FUTEX_WOKEN[slot] = false; return 0; }
+            for w in FUTEX_WAITERS.iter_mut() {
+                if w.used && w.slot == slot as u32 && w.addr == addr && w.pml4 == pml4 {
+                    w.used = false; break;
+                }
             }
+            if let Some(d) = deadline { if crate::pit::ticks() >= d { return ETIMEDOUT as i64; } }
+            else if signal_pending() { return EINTR as i64; }
         }
-        ETIMEDOUT as i64
     }
 }
 
@@ -8854,11 +9415,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         229 => sys_clock_getres(regs),
         230 => sys_clock_nanosleep(regs),
         9 => sys_mmap(regs),
-        10 => 0, // mprotect: RELRO enforcement is a later hardening step
+        10 => sys_mprotect(regs),
         12 => sys_brk(regs),
         39 => sched::current_tgid() as i64, // getpid
         63 => sys_uname(regs),
-        89 => -2, // readlink: /proc/self/exe is not provided
+        89 => sys_readlink(regs),
+        221 => sys_fadvise(regs),
+        247 => sys_waitid(regs),
+        285 => sys_fallocate(regs),
         109 => sys_setpgid(regs),
         110 => unsafe { (*sched::current()).parent as i64 }, // getppid
         111 => unsafe { sched::get_pgid(sched::current_tgid()) as i64 },
@@ -8892,7 +9456,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         82 => sys_rename(regs),
         83 => sys_mkdir(regs),
         84 => sys_rmdir(regs),
-        267 => -2, // readlinkat
+        267 => sys_readlinkat(regs),
         268 => sys_fchmodat(regs),
         288 => sys_accept4(regs),
         293 => sys_pipe2(regs),

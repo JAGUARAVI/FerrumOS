@@ -21,9 +21,9 @@ use crate::vmm;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-pub const MAX_MEMFDS: usize = 16;
+pub const MAX_MEMFDS: usize = 256;
 pub const MAX_SIZE: u64 = 16 * 1024 * 1024;
-pub const MAX_FILEMAP: usize = 64;
+pub const MAX_FILEMAP: usize = 4096;
 /// Bytes copied back per `msync` file write.  Larger files are not written
 /// back (the mapping still shares pages between processes).
 pub const MAX_SYNC_FILE: usize = 2 * 1024 * 1024;
@@ -64,7 +64,7 @@ struct MapRef {
     pages: u32,
 }
 
-static mut MAPREFS: [Option<Box<MapRef>>; 32] = [const { None }; 32];
+static mut MAPREFS: [Option<Box<MapRef>>; 4096] = [const { None }; 4096];
 
 pub fn create(_flags: u32, allow_sealing: bool) -> Option<u8> {
     let _g = MEMFD_LOCK.lock();

@@ -131,6 +131,10 @@ isr_lapic_spurious:
     iretq
 
 apic_common:
+    test byte ptr [rsp + 24], 3
+    jz 6f
+    swapgs
+6:
     push r15
     push r14
     push r13
@@ -169,6 +173,10 @@ apic_common:
     pop r14
     pop r15
     add rsp, 16
+    test byte ptr [rsp + 8], 3
+    jz 7f
+    swapgs
+7:
     iretq
 "#
 );
@@ -287,6 +295,16 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         0
     };
     if f.is_user() {
+        if vector == 14 && crate::linux::handle_user_page_fault(cr2, f.error) {
+            return;
+        }
+        let sig = match vector {
+            0 => 8, 4 => 4, 6 => 4, 8 => 8, 11 => 11, 13 => 11, 16 => 8, 19 => 4, _ => 0,
+        };
+        if sig != 0 && crate::linux::deliver_user_fault(f, sig) {
+            return;
+        }
+        unsafe { crate::linux::dump_fault_context(cr2); }
         crate::console::_print(format_args!(
             "\n[user fault] {} error={:#x} rip={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x}\n",
             name, f.error, f.rip, cr2,

@@ -1,0 +1,4 @@
+# Firefox bundle cache and staging (never committed)
+cache/
+stage/
+*.tar.xz

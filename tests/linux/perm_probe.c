@@ -24,6 +24,28 @@
 
 static int fails;
 
+struct id_guard {
+    unsigned id;
+    unsigned guard;
+};
+
+static void getres_isolated(unsigned want_uid, unsigned want_gid) {
+    struct id_guard ua = {0x11111111u, 0xA5A5A5A5u};
+    struct id_guard ub = {0x22222222u, 0x5A5A5A5Au};
+    struct id_guard uc = {0x33333333u, 0xC3C3C3C3u};
+    struct id_guard ga = {0x44444444u, 0x3C3C3C3Cu};
+    struct id_guard gb = {0x55555555u, 0x96969696u};
+    struct id_guard gc = {0x66666666u, 0x69696969u};
+    int ok = getresuid((uid_t *)&ua.id, (uid_t *)&ub.id, (uid_t *)&uc.id) == 0 &&
+             getresgid((gid_t *)&ga.id, (gid_t *)&gb.id, (gid_t *)&gc.id) == 0 &&
+             ua.id == want_uid && ub.id == want_uid && uc.id == want_uid &&
+             ga.id == want_gid && gb.id == want_gid && gc.id == want_gid;
+    ok = ok && ua.guard == 0xA5A5A5A5u && ub.guard == 0x5A5A5A5Au &&
+         uc.guard == 0xC3C3C3C3u && ga.guard == 0x3C3C3C3Cu &&
+         gb.guard == 0x96969696u && gc.guard == 0x69696969u;
+    check(ok, "getresuid/getresgid write each pointer only");
+}
+
 static void check(int cond, const char *what) {
     if (!cond) {
         printf("PERM-FAIL: %s (errno=%d %s)\n", what, errno, strerror(errno));
@@ -99,6 +121,7 @@ static void root_phase(void) {
     check(getgid() == 0 && getegid() == 0, "root gid starts at 0");
     check(getresuid(&ru, &eu, &su) == 0 && ru == 0 && eu == 0 && su == 0,
           "getresuid root");
+    getres_isolated(0, 0);
     check(getresgid(&rg, &eg, &sg) == 0 && rg == 0 && eg == 0 && sg == 0,
           "getresgid root");
 
@@ -215,6 +238,7 @@ static void child_phase(void) {
     uid_t ru, eu, su;
     check(getresuid(&ru, &eu, &su) == 0 && ru == 1234 && eu == 1234 && su == 1234,
           "child saved uid is 1234");
+    getres_isolated(1234, 5678);
     errno = 0;
     expect_errno(setuid(0), EPERM, "non-root cannot setuid(0)");
     errno = 0;

@@ -21,6 +21,7 @@ pub mod fdtable;
 
 /// Linux x86_64 IA32_FS_BASE.
 const MSR_FS_BASE: u32 = 0xC000_0100;
+const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
 
 /// Next Linux TID handed to a `clone` sibling.  Starts above MAX_TASKS so a
 /// freshly allocated TID can never collide with a task slot reused as a pid.
@@ -145,6 +146,7 @@ pub struct Task {
     pub tid: u32,
     /// Saved IA32_FS_BASE, restored on every context switch.
     pub fs_base: u64,
+    pub gs_base: u64,
     /// Linux clear_child_tid address (0 = none).
     pub clear_tid: u64,
     /// 1 for a CLONE_THREAD sibling: it borrows the leader's fd table and is
@@ -226,6 +228,7 @@ impl Task {
             tgid: 0,
             tid: 0,
             fs_base: 0,
+            gs_base: 0,
             clear_tid: 0,
             thread: 0,
             mm_held: 0,
@@ -342,6 +345,7 @@ task_start_user_regs:
     pop rcx
     pop rbx
     pop rax
+    swapgs
     iretq
 .size task_start_user_regs, . - task_start_user_regs
 "#
@@ -875,6 +879,7 @@ pub unsafe fn schedule() {
         crate::linux::flush_pending_mm();
     }
     cpu::wrmsr(MSR_FS_BASE, (*next).fs_base);
+    cpu::wrmsr(MSR_KERNEL_GS_BASE, (*next).gs_base);
     fpu_switch(prev, next);
     if kick {
         smp::kick_idle_cpus();
@@ -1068,6 +1073,7 @@ unsafe fn init_task(
     (*t).tgid = slot as u32;
     (*t).tid = slot as u32;
     (*t).fs_base = 0;
+    (*t).gs_base = 0;
     (*t).clear_tid = 0;
     (*t).thread = 0;
     (*t).mm_held = 0;
@@ -1148,6 +1154,11 @@ unsafe fn group_has_threads(tgid: u32) -> bool {
 pub unsafe fn set_fs_base(pid: u32, base: u64) {
     if let Some(t) = task_mut(pid) {
         (*t).fs_base = base;
+    }
+}
+pub unsafe fn set_gs_base(pid: u32, base: u64) {
+    if let Some(t) = task_mut(pid) {
+        (*t).gs_base = base;
     }
 }
 
