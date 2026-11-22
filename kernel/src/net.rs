@@ -914,6 +914,56 @@ pub fn arp_snapshot(out: &mut [(u32, [u8; 6]); ARP_ENTRIES]) -> usize {
     })
 }
 
+
+/// Query an SNTP server and set the cached wall clock.  The server argument
+/// is `host` or `host:port`; a dotted quad is used directly, otherwise DNS.
+pub fn ntp_sync(server: &str, timeout_ms: u32) -> Result<u64, &'static str> {
+    let (host, port) = match server.rsplit_once(':') {
+        Some((h, p)) => {
+            let port = p.parse::<u16>().map_err(|_| "invalid NTP port")?;
+            (h, port)
+        }
+        None => (server, 123),
+    };
+    if host.is_empty() || port == 0 {
+        return Err("invalid NTP server");
+    }
+    let ip = match parse_ipv4(host) {
+        Some(ip) => ip,
+        None => resolve(host)?,
+    };
+    let sid = socket_open(SOCK_UDP).ok_or("no free UDP socket")?;
+    let result = (|| {
+        if !socket_connect(sid, ip, port, timeout_ms.min(3000)) {
+            return Err("NTP UDP connect/ARP failed");
+        }
+        let mut req = [0u8; 48];
+        req[0] = 0x23; // LI=0, VN=4, mode=3 (client)
+        if socket_send(sid, &req) == 0 {
+            return Err("NTP send failed");
+        }
+        let mut resp = [0u8; 48];
+        let n = socket_recv(sid, &mut resp, timeout_ms.max(1000));
+        if n < 48 {
+            return Err(if n == -2 { "NTP timeout" } else { "NTP short response" });
+        }
+        let mode = resp[0] & 7;
+        let stratum = resp[1];
+        if (mode != 4 && mode != 5) || stratum == 0 {
+            return Err("NTP server is not synchronized");
+        }
+        let secs = u32::from_be_bytes([resp[40], resp[41], resp[42], resp[43]]) as u64;
+        if secs < 2_208_988_800 {
+            return Err("NTP timestamp is invalid");
+        }
+        let unix = secs - 2_208_988_800;
+        crate::rtc::set_unix(unix);
+        Ok(unix)
+    })();
+    socket_close(sid);
+    result
+}
+
 pub fn arp_flush() {
     with_net(|n| {
         for a in n.arp.iter_mut() {

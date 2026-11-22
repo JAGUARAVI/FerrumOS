@@ -450,6 +450,21 @@ fn execute(text: &str) {
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
         "dhcp" => dhcp_cmd(),
+        "ntp" => {
+            if n > 1 {
+                match crate::net::ntp_sync(args[1], 5000) {
+                    Ok(secs) => {
+                        let mut buf = [0u8; 32];
+                        let len = crate::rtc::format(&mut buf);
+                        let text = core::str::from_utf8(&buf[..len]).unwrap_or("?");
+                        crate::kprintln!("ntp: synchronized to {} ({})", secs, text.trim_end());
+                    }
+                    Err(e) => crate::kprintln!("ntp: {}", e),
+                }
+            } else {
+                crate::kprintln!("usage: ntp <server[:port]>");
+            }
+        }
         "nvme" => crate::nvme::command(&args[1..n]),
         "usb" => crate::usb::shell_info(),
         "ahci" => crate::ahci::shell(&args[..n]),

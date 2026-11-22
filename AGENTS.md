@@ -255,8 +255,9 @@ The user's explicit steering for this repository:
   mask, gateway and DNS at runtime; `net set <ip> <mask> <gw> [dns]` configures
   them statically and `net arp [flush]` inspects/clears the cache. Ephemeral
   ports advance monotonically through 49152..65535 so a closed connection is
-  not immediately reused while the peer still has it in TIME_WAIT. No IPv6,
-  VLANs, or link-state events. The
+  not immediately reused while the peer still has it in TIME_WAIT. `ntp
+  <server[:port]>` performs an SNTP request and updates the cached RTC/PIT
+  wall clock. No IPv6, VLANs, or link-state events. The
   network test uses host port 8000 and tries 8001..8019 if busy; it runs
   `dhcp` and verifies the lease plus ping/HTTP afterwards. The browser test
   binds `127.0.0.2:8000` and uses slirp `guestfwd` so the guest URL stays

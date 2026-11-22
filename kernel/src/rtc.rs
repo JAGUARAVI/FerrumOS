@@ -73,7 +73,40 @@ fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     era as i64 * 146_097 + doe as i64 - 719_468
 }
 
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        (y + if m <= 2 { 1 } else { 0 }) as i32,
+        m as u32,
+        d as u32,
+    )
+}
+
 impl DateTime {
+    /// Convert a Unix second count to UTC calendar fields.
+    pub fn from_unix(secs: u64) -> Self {
+        let days = (secs / 86_400) as i64;
+        let rem = (secs % 86_400) as u32;
+        let (year, month, day) = civil_from_days(days);
+        DateTime {
+            year: year as u16,
+            month: month as u8,
+            day: day as u8,
+            hour: (rem / 3_600) as u8,
+            minute: ((rem % 3_600) / 60) as u8,
+            second: (rem % 60) as u8,
+            weekday: 0,
+        }
+    }
+
     /// Seconds since the Unix epoch, or `None` for an out-of-range date.
     pub fn unix(&self) -> Option<u64> {
         if self.month < 1 || self.month > 12 || self.day < 1 || self.day > 31 {
@@ -127,10 +160,16 @@ pub fn set_unix(seconds: u64) {
 }
 
 pub fn format(out: &mut [u8]) -> usize {
-    let Some(t) = now() else {
-        let s = b"RTC unavailable\n";
-        out[..s.len()].copy_from_slice(s);
-        return s.len();
+    let secs = unix_seconds();
+    let t = if secs != 0 {
+        DateTime::from_unix(secs)
+    } else {
+        let Some(raw) = now() else {
+            let s = b"RTC unavailable\n";
+            out[..s.len()].copy_from_slice(s);
+            return s.len();
+        };
+        raw
     };
     let s = format_args!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}\n",
