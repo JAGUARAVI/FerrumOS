@@ -1649,24 +1649,67 @@ pub unsafe fn write_node_at_result(
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
-    let n = &nodes_at![idx as usize];
-    if n.is_dir {
+    let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
+        let n = &nodes_at![idx as usize];
+        (n.is_dir, n.dev, n.mount_id, n.file_id,
+         n.size as usize, n.cap as usize, n.writable, n.data)
+    };
+    if is_dir {
         return Err(Error::IsDirectory);
     }
-    if n.dev != 0 {
+    if dev != 0 {
         return Err(Error::NoDevice);
     }
-    if n.mount_id == 0 {
-        return Err(Error::Unsupported);
-    }
-    let m = n.mount_id;
-    let id = n.file_id;
-    let old_size = mount::stat(m, id)?.size as u64;
-    mount::write_file_at(m, id, offset, data)?;
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
-    nodes_at![idx as usize].size = core::cmp::max(old_size, end).min(u32::MAX as u64) as u32;
+    if mount_id == 0 {
+        // Memfs/initrd: grow the heap buffer, preserve the prefix and
+        // zero-fill a hole between the old end and the write offset.
+        let need = end.min(u32::MAX as u64) as usize;
+        if need > 64 * 1024 * 1024 {
+            return Err(Error::TooLarge);
+        }
+        let mut buf = data_ptr;
+        let mut cap = old_cap;
+        if need > cap || !writable {
+            let new_cap = need.max(256).next_power_of_two();
+            let new_buf = heap::kmalloc(new_cap);
+            if new_buf.is_null() {
+                return Err(Error::NoSpace);
+            }
+            if old_size > 0 && !buf.is_null() {
+                ptr::copy_nonoverlapping(buf, new_buf, old_size);
+            }
+            if need > old_size {
+                ptr::write_bytes(new_buf.add(old_size), 0, need - old_size);
+            }
+            if writable && !buf.is_null() {
+                heap::kfree(buf);
+            }
+            buf = new_buf;
+            cap = new_cap;
+        }
+        if !data.is_empty() {
+            ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                buf.add(offset as usize),
+                data.len(),
+            );
+        }
+        let n = &mut nodes_at![idx as usize];
+        n.data = buf;
+        n.cap = cap as u32;
+        n.writable = true;
+        n.size = core::cmp::max(old_size, need).min(u32::MAX as usize) as u32;
+        mem_group_propagate(idx);
+        notify_modify(idx);
+        return Ok(());
+    }
+    let old_size = mount::stat(mount_id, file_id)?.size as u64;
+    mount::write_file_at(mount_id, file_id, offset, data)?;
+    nodes_at![idx as usize].size =
+        core::cmp::max(old_size, end).min(u32::MAX as u64) as u32;
     notify_modify(idx);
     Ok(())
 }
@@ -1676,17 +1719,57 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         return Err(Error::NotFound);
     }
     check_node_access(idx, MAY_WRITE)?;
-    let n = &nodes_at![idx as usize];
-    if n.is_dir {
+    let (is_dir, dev, mount_id, file_id, old_size, old_cap, writable, data_ptr) = {
+        let n = &nodes_at![idx as usize];
+        (n.is_dir, n.dev, n.mount_id, n.file_id,
+         n.size as usize, n.cap as usize, n.writable, n.data)
+    };
+    if is_dir {
         return Err(Error::IsDirectory);
     }
-    if n.dev != 0 {
+    if dev != 0 {
         return Err(Error::NoDevice);
     }
-    if n.mount_id == 0 {
-        return Err(Error::Unsupported);
+    if mount_id == 0 {
+        let new_size = size.min(u32::MAX as u64) as usize;
+        if new_size > 64 * 1024 * 1024 {
+            return Err(Error::TooLarge);
+        }
+        if new_size == old_size {
+            return Ok(());
+        }
+        let mut buf = data_ptr;
+        let mut cap = old_cap;
+        if new_size > old_size {
+            if new_size > cap || !writable {
+                let new_cap = new_size.max(256).next_power_of_two();
+                let new_buf = heap::kmalloc(new_cap);
+                if new_buf.is_null() {
+                    return Err(Error::NoSpace);
+                }
+                if old_size > 0 && !buf.is_null() {
+                    ptr::copy_nonoverlapping(buf, new_buf, old_size);
+                }
+                ptr::write_bytes(new_buf.add(old_size), 0, new_size - old_size);
+                if writable && !buf.is_null() {
+                    heap::kfree(buf);
+                }
+                buf = new_buf;
+                cap = new_cap;
+            } else {
+                ptr::write_bytes(buf.add(old_size), 0, new_size - old_size);
+            }
+        }
+        let n = &mut nodes_at![idx as usize];
+        n.data = buf;
+        n.cap = cap as u32;
+        n.writable = true;
+        n.size = new_size as u32;
+        mem_group_propagate(idx);
+        notify_modify(idx);
+        return Ok(());
     }
-    mount::truncate_file(n.mount_id, n.file_id, size)?;
+    mount::truncate_file(mount_id, file_id, size)?;
     nodes_at![idx as usize].size = size.min(u32::MAX as u64) as u32;
     notify_modify(idx);
     Ok(())

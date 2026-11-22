@@ -136,6 +136,27 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 42 | rename | old ptr/len, new ptr/len | 0 / negative errno |
 | 43 | clipboard_set | data ptr/len (max 4096) | bytes / negative errno |
 | 44 | clipboard_get | buffer ptr/max | bytes copied |
+| 45 | lseek | fd, offset (i64), whence (0=SET,1=CUR,2=END) | new offset / negative errno |
+| 46 | fstat | fd, `FsStat*` | 0 / negative errno |
+| 47 | ftruncate | fd, size | 0 / negative errno (max 256 MiB) |
+| 48 | rmdir | path, len | 0 / negative errno |
+| 49 | chmod | path, len, mode (low 12 bits) | 0 / negative errno |
+| 50 | chown | path, len, uid, gid (-1 = unchanged) | 0 / negative errno |
+| 51 | link | old path/len, new path/len | 0 / negative errno |
+| 52 | symlink | target path/len, link path/len | 0 / negative errno |
+| 53 | readlink | path/len, buffer, size | bytes copied (no NUL) / negative errno |
+
+`open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
+`O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400`,
+`O_DIRECTORY=0x10000`, `O_NOFOLLOW=0x20000`, `O_CLOEXEC=0x80000`.
+`O_CREAT` uses mode 0666 filtered by umask; `O_TRUNC` requires write access;
+`O_NOFOLLOW` returns `ELOOP` for a symlink; `O_DIRECTORY` returns `ENOTDIR`
+for a non-directory and opening a directory without it returns `EISDIR`.
+File descriptors from `open` support `read`, `write` (when writable),
+`lseek`, `fstat`, `ftruncate` and `close`; pipes/sockets keep their existing
+behavior and `lseek` on them returns `ESPIPE`.  `write_file` remains the
+bounded 4 KiB whole-file helper; `write` on a file descriptor is the
+streaming path.
 
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe

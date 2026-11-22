@@ -90,6 +90,18 @@ fn rdtsc_now() -> u64 {
 }
 
 pub const O_RDONLY: usize = 0;
+pub const O_WRONLY: usize = 0o1;
+pub const O_RDWR: usize = 0o2;
+pub const O_CREAT: usize = 0x40;
+pub const O_TRUNC: usize = 0x200;
+pub const O_APPEND: usize = 0x400;
+pub const O_DIRECTORY: usize = 0x10000;
+pub const O_NOFOLLOW: usize = 0x20000;
+pub const O_CLOEXEC: usize = 0x80000;
+
+pub const SEEK_SET: usize = 0;
+pub const SEEK_CUR: usize = 1;
+pub const SEEK_END: usize = 2;
 
 // ---------------------------------------------------------------------------
 // raw syscalls
@@ -409,6 +421,81 @@ pub fn open(path: &[u8], flags: usize) -> isize {
 
 pub fn close(fd: usize) -> isize {
     unsafe { syscall1(SYS_CLOSE, fd) }
+}
+
+pub fn lseek(fd: usize, offset: i64, whence: usize) -> isize {
+    unsafe { syscall3(SYS_LSEEK, fd, offset as usize, whence) }
+}
+
+pub fn fstat(fd: usize, out: &mut FsStat) -> isize {
+    unsafe { syscall2(SYS_FSTAT, fd, out as *mut FsStat as usize) }
+}
+
+pub fn ftruncate(fd: usize, len: u64) -> isize {
+    unsafe { syscall2(SYS_FTRUNCATE, fd, len as usize) }
+}
+
+pub fn rmdir(path: &[u8]) -> isize {
+    unsafe { syscall2(SYS_RMDIR, path.as_ptr() as usize, path.len()) }
+}
+
+pub fn chmod(path: &[u8], mode: u32) -> isize {
+    unsafe {
+        syscall3(
+            SYS_CHMOD,
+            path.as_ptr() as usize,
+            path.len(),
+            mode as usize,
+        )
+    }
+}
+
+pub fn chown(path: &[u8], uid: i32, gid: i32) -> isize {
+    unsafe {
+        syscall4(
+            SYS_CHOWN,
+            path.as_ptr() as usize,
+            path.len(),
+            uid as usize,
+            gid as usize,
+        )
+    }
+}
+
+pub fn link(old: &[u8], new: &[u8]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_LINK,
+            old.as_ptr() as usize,
+            old.len(),
+            new.as_ptr() as usize,
+            new.len(),
+        )
+    }
+}
+
+pub fn symlink(target: &[u8], linkpath: &[u8]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_SYMLINK,
+            target.as_ptr() as usize,
+            target.len(),
+            linkpath.as_ptr() as usize,
+            linkpath.len(),
+        )
+    }
+}
+
+pub fn readlink(path: &[u8], out: &mut [u8]) -> isize {
+    unsafe {
+        syscall4(
+            SYS_READLINK,
+            path.as_ptr() as usize,
+            path.len(),
+            out.as_mut_ptr() as usize,
+            out.len(),
+        )
+    }
 }
 
 pub fn uname(buf: &mut [u8]) -> isize {
@@ -748,6 +835,15 @@ pub const SYS_UNLINK: usize = 30;
 pub const SYS_RENAME: usize = 42;
 pub const SYS_CLIPBOARD_SET: usize = 43;
 pub const SYS_CLIPBOARD_GET: usize = 44;
+pub const SYS_LSEEK: usize = 45;
+pub const SYS_FSTAT: usize = 46;
+pub const SYS_FTRUNCATE: usize = 47;
+pub const SYS_RMDIR: usize = 48;
+pub const SYS_CHMOD: usize = 49;
+pub const SYS_CHOWN: usize = 50;
+pub const SYS_LINK: usize = 51;
+pub const SYS_SYMLINK: usize = 52;
+pub const SYS_READLINK: usize = 53;
 pub const SYS_WRITE_FILE: usize = 31;
 pub const SYS_SHUTDOWN: usize = 32;
 pub const SYS_SOCKET: usize = 33;

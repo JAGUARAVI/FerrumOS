@@ -52,6 +52,15 @@ const SYS_MOUNTS: u64 = 41;
 const SYS_RENAME: u64 = 42;
 const SYS_CLIPBOARD_SET: u64 = 43;
 const SYS_CLIPBOARD_GET: u64 = 44;
+const SYS_LSEEK: u64 = 45;
+const SYS_FSTAT: u64 = 46;
+const SYS_FTRUNCATE: u64 = 47;
+const SYS_RMDIR: u64 = 48;
+const SYS_CHMOD: u64 = 49;
+const SYS_CHOWN: u64 = 50;
+const SYS_LINK: u64 = 51;
+const SYS_SYMLINK: u64 = 52;
+const SYS_READLINK: u64 = 53;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -62,6 +71,36 @@ const EAGAIN: i64 = -6;
 const EINTR: i64 = -7;
 const ENOSYS: i64 = -8;
 const ENODEV: i64 = -19;
+const EACCES: i64 = -13;
+const ENOTDIR: i64 = -20;
+const EISDIR: i64 = -21;
+const ESPIPE: i64 = -29;
+const ELOOP: i64 = -40;
+
+// Native open flags use the Linux numeric values so userland and the Linux
+// ABI describe the same intent.  The fd table stores its own compact
+// O_ACCMODE/O_APPEND subset.
+const O_RDONLY: usize = 0;
+const O_WRONLY: usize = 0o1;
+const O_RDWR: usize = 0o2;
+const O_ACCMODE: usize = 0o3;
+const O_CREAT: usize = 0x40;
+const O_TRUNC: usize = 0x200;
+const O_APPEND: usize = 0x400;
+const O_DIRECTORY: usize = 0x10000;
+const O_NOFOLLOW: usize = 0x20000;
+const O_CLOEXEC: usize = 0x80000;
+const O_VALID: usize = O_ACCMODE
+    | O_CREAT
+    | O_TRUNC
+    | O_APPEND
+    | O_DIRECTORY
+    | O_NOFOLLOW
+    | O_CLOEXEC;
+
+const SEEK_SET: usize = 0;
+const SEEK_CUR: usize = 1;
+const SEEK_END: usize = 2;
 
 fn fd_err(err: sched::fdtable::FdError) -> i64 {
     use sched::fdtable::FdError;
@@ -282,6 +321,15 @@ unsafe fn dispatch_raw(
             SYS_RENAME => sys_rename(a, b as usize, c, d as usize),
             SYS_CLIPBOARD_SET => sys_clipboard_set(a, b as usize),
             SYS_CLIPBOARD_GET => sys_clipboard_get(a, b as usize),
+            SYS_LSEEK => sys_lseek(a as i32, b as i64, c as usize),
+            SYS_FSTAT => sys_fstat(a as i32, b),
+            SYS_FTRUNCATE => sys_ftruncate(a as i32, b),
+            SYS_RMDIR => sys_rmdir(a, b as usize),
+            SYS_CHMOD => sys_chmod(a, b as usize, c),
+            SYS_CHOWN => sys_chown(a, b as usize, c, d),
+            SYS_LINK => sys_link(a, b as usize, c, d as usize),
+            SYS_SYMLINK => sys_symlink(a, b as usize, c, d as usize),
+            SYS_READLINK => sys_readlink(a, b as usize, c, d as usize),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -402,6 +450,7 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
             sched::fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
             crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
             crate::net::FD_SOCKET => socket_write((*open).pipe, pml4, ptr, len),
+            crate::pipe::FD_FILE => file_write(open, pml4, ptr, len),
             _ => EBADF,
         };
         sched::fdtable::open_put(open);
@@ -476,6 +525,9 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     if !sched::fdtable::file_node_valid(open) {
         return EBADF;
     }
+    if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
+        return EBADF;
+    }
     let mut raw = [MaybeUninit::<u8>::uninit(); 512];
     let want = len.min(raw.len());
     let buf = init_prefix(&mut raw, want);
@@ -494,6 +546,44 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
         }
         Err(_) => EINVAL,
     }
+}
+
+unsafe fn file_write(
+    open: *mut sched::fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    if !sched::fdtable::file_node_valid(open) {
+        return EBADF;
+    }
+    let acc = ((*open).flags & sched::fdtable::O_ACCMODE) as usize;
+    if acc == O_RDONLY {
+        return EBADF;
+    }
+    let node = (*open).node;
+    let append = (*open).flags & sched::fdtable::O_APPEND != 0;
+    let mut off = if append { vfs::size(node) as u64 } else { (*open).offset };
+    if off > u32::MAX as u64 {
+        return EINVAL;
+    }
+    let mut done = 0usize;
+    let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
+    while done < len {
+        let chunk = (len - done).min(raw.len());
+        let buf = init_prefix(&mut raw, chunk);
+        if user::read_user(pml4, ptr + done as u64, buf).is_err() {
+            return EFAULT;
+        }
+        match vfs::write_node_at_result(node, off, buf) {
+            Ok(()) => {}
+            Err(e) => return crate::mount::errno(e),
+        }
+        off += chunk as u64;
+        done += chunk;
+    }
+    (*open).offset = off;
+    done as i64
 }
 
 unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
@@ -529,15 +619,24 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
 /// dispatch consumed rsi/rdx, and a couple of in-tree stress probes still use
 /// `(0, path_ptr, path_len)`.  A null rdi is never a valid user path, so it is
 /// an unambiguous sentinel for the legacy order.
-unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, legacy_len: u64) -> i64 {
+unsafe fn sys_open_compat(path_ptr: u64, path_len: u64, third: u64) -> i64 {
     if path_ptr == 0 && path_len >= user::USER_BASE {
-        sys_open(path_len, legacy_len as usize)
+        // Legacy order (0, path, length) predates open flags.
+        sys_open(path_len, third as usize, 0)
     } else {
-        sys_open(path_ptr, path_len as usize)
+        // Current order: (path, length, flags).
+        sys_open(path_ptr, path_len as usize, third as usize)
     }
 }
 
-unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
+unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
+    if flags & !O_VALID != 0 {
+        return EINVAL;
+    }
+    let acc = flags & O_ACCMODE;
+    if acc == O_ACCMODE {
+        return EINVAL;
+    }
     let pml4 = (*sched::current()).pml4;
     let pathbuf = match user::read_user_path(pml4, ptr, len) {
         Ok(p) => p,
@@ -547,27 +646,84 @@ unsafe fn sys_open(ptr: u64, len: usize) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let idx = match vfs::lookup(path) {
-        Some(i) => i,
-        None => return ENOENT,
+    if flags & O_CREAT != 0 && flags & O_NOFOLLOW != 0 {
+        if let Ok(link) = vfs::lookup_nofollow_result(path) {
+            if vfs::is_symlink(link) {
+                return ELOOP;
+            }
+        }
+    }
+    let idx = if flags & O_CREAT != 0 {
+        match vfs::create_file_mode_result(path, 0o666) {
+            Ok(i) => i,
+            Err(e) => return crate::mount::errno(e),
+        }
+    } else {
+        let r = if flags & O_NOFOLLOW != 0 {
+            vfs::lookup_nofollow_result(path)
+        } else {
+            vfs::lookup_result(path)
+        };
+        match r {
+            Ok(i) => i,
+            Err(e) => return crate::mount::errno(e),
+        }
     };
-    if vfs::is_dir(idx) {
-        return EINVAL;
+    if flags & O_NOFOLLOW != 0 && vfs::is_symlink(idx) {
+        return ELOOP;
+    }
+    let is_dir = vfs::is_dir(idx);
+    if is_dir {
+        if flags & O_DIRECTORY == 0 {
+            return EISDIR;
+        }
+    } else if flags & O_DIRECTORY != 0 {
+        return ENOTDIR;
     }
     if vfs::node_is_dev(idx) {
         // Device nodes are Linux-ABI objects; the native ABI has no filp
         // dispatch for them.  Return ENODEV rather than opening an empty file.
         return ENODEV;
     }
+    if acc != O_WRONLY {
+        if let Err(e) = vfs::check_node_access(idx, vfs::MAY_READ) {
+            return crate::mount::errno(e);
+        }
+    }
+    if acc != O_RDONLY {
+        if let Err(e) = vfs::check_node_access(idx, vfs::MAY_WRITE) {
+            return crate::mount::errno(e);
+        }
+    }
+    if flags & O_TRUNC != 0 {
+        if is_dir {
+            return EISDIR;
+        }
+        if acc == O_RDONLY {
+            return EACCES;
+        }
+        if let Err(e) = vfs::truncate_node_result(idx, 0) {
+            return crate::mount::errno(e);
+        }
+    }
+    let mut oflags = acc as u32;
+    if flags & O_APPEND != 0 {
+        oflags |= sched::fdtable::O_APPEND;
+    }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
         return ENOMEM;
     }
-    let open = sched::fdtable::open_new(crate::pipe::FD_FILE, 0, idx, 0);
+    let open = sched::fdtable::open_new(crate::pipe::FD_FILE, 0, idx, oflags);
     if open.is_null() {
         return ENOMEM;
     }
-    match sched::fdtable::alloc(table, open, 0, sched::fdtable::FD_MIN_ALLOC) {
+    let cloexec = if flags & O_CLOEXEC != 0 {
+        sched::fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    match sched::fdtable::alloc(table, open, cloexec, sched::fdtable::FD_MIN_ALLOC) {
         Ok(fd) => fd as i64,
         Err(e) => {
             sched::fdtable::open_put(open);
@@ -1027,6 +1183,227 @@ unsafe fn sys_unlink(path_ptr: u64, path_len: usize) -> i64 {
         Ok(_) => 0,
         Err(e) => crate::mount::errno(e),
     }
+}
+
+unsafe fn sys_lseek(fd: i32, offset: i64, whence: usize) -> i64 {
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let ret = if (*open).kind != crate::pipe::FD_FILE {
+        ESPIPE
+    } else if !sched::fdtable::file_node_valid(open) {
+        EBADF
+    } else {
+        let base = match whence {
+            SEEK_SET => Some(0i64),
+            SEEK_CUR => Some((*open).offset as i64),
+            SEEK_END => Some(vfs::size((*open).node) as i64),
+            _ => None,
+        };
+        match base {
+            Some(base) => {
+                let next = base.saturating_add(offset);
+                if next < 0 {
+                    EINVAL
+                } else {
+                    (*open).offset = next as u64;
+                    next
+                }
+            }
+            None => EINVAL,
+        }
+    };
+    sched::fdtable::open_put(open);
+    ret
+}
+
+unsafe fn sys_fstat(fd: i32, out: u64) -> i64 {
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let kind = (*open).kind;
+    let node = (*open).node;
+    let valid = sched::fdtable::file_node_valid(open);
+    sched::fdtable::open_put(open);
+    if kind != crate::pipe::FD_FILE || !valid {
+        return EBADF;
+    }
+    let st = match vfs::stat_info(node) {
+        Some(st) => st,
+        None => return ENOENT,
+    };
+    let stat = Stat {
+        size: st.size,
+        kind: if st.is_dir { 1 } else { 0 },
+        _pad: 0,
+    };
+    match copy_struct(out, &stat) {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+unsafe fn sys_ftruncate(fd: i32, len: u64) -> i64 {
+    if len > 256 * 1024 * 1024 {
+        return EINVAL;
+    }
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let kind = (*open).kind;
+    let node = (*open).node;
+    let acc = ((*open).flags & sched::fdtable::O_ACCMODE) as usize;
+    let valid = sched::fdtable::file_node_valid(open);
+    sched::fdtable::open_put(open);
+    if kind != crate::pipe::FD_FILE || !valid {
+        return EBADF;
+    }
+    if acc == O_RDONLY {
+        return EBADF;
+    }
+    match vfs::truncate_node_result(node, len) {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_rmdir(path_ptr: u64, path_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::lookup_nofollow_result(path) {
+        Ok(idx) if !vfs::is_dir(idx) => ENOTDIR,
+        Ok(_) => match vfs::unlink_result(path) {
+            Ok(()) => 0,
+            Err(e) => crate::mount::errno(e),
+        },
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_chmod(path_ptr: u64, path_len: usize, mode: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::chmod_path(path, mode as u16) {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_chown(path_ptr: u64, path_len: usize, uid: u64, gid: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let u = if uid as i64 == -1 { None } else { Some(uid as u32) };
+    let g = if gid as i64 == -1 { None } else { Some(gid as u32) };
+    match vfs::chown_path(path, u, g) {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_link(old_ptr: u64, old_len: usize, new_ptr: u64, new_len: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let oldbuf = match user::read_user_path(pml4, old_ptr, old_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let newbuf = match user::read_user_path(pml4, new_ptr, new_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let old = match core::str::from_utf8(&oldbuf[..old_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let new = match core::str::from_utf8(&newbuf[..new_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::hard_link_result(old, new, false) {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_symlink(
+    target_ptr: u64,
+    target_len: usize,
+    link_ptr: u64,
+    link_len: usize,
+) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let targetbuf = match user::read_user_path(pml4, target_ptr, target_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let linkbuf = match user::read_user_path(pml4, link_ptr, link_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let target = match core::str::from_utf8(&targetbuf[..target_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let link = match core::str::from_utf8(&linkbuf[..link_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    match vfs::symlink_result(target, link) {
+        Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+unsafe fn sys_readlink(path_ptr: u64, path_len: usize, buf: u64, size: usize) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pathbuf = match user::read_user_path(pml4, path_ptr, path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..path_len]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let idx = match vfs::lookup_nofollow_result(path) {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let mut target = [0u8; vfs::PATH_MAX];
+    let len = match vfs::readlink_result(idx, &mut target) {
+        Ok(n) => n,
+        Err(e) => return crate::mount::errno(e),
+    };
+    let take = len.min(size);
+    if take > 0 && user::copy_to_user(pml4, buf, &target[..take]).is_err() {
+        return EFAULT;
+    }
+    take as i64
 }
 
 unsafe fn sys_rename(
