@@ -154,7 +154,9 @@ Order: PTY/IPC → evdev/DRM → minimal `wl_shm` compositor → Weston/Sway
 headless → DRM backend → Hyprland → GTK/Firefox.
 
 Status (2026-11-22): G0–G3 (threads/futex, high mmap, AF_UNIX+memfd,
-epoll/eventfd/timerfd) are verified.  G4 evdev/devtmpfs is **merged**
+epoll/eventfd/timerfd) are verified.  Native AF_UNIX/SCM_RIGHTS/memfd/shared
+mmap/DRM/evdev/ioctl/poll are merged (A59), so the G6 `wl_shm` compositor can
+be ported off the Linux ABI; that native port is the next milestone.  G4 evdev/devtmpfs is **merged**
 (`2114fb5e`), G5 DRM/KMS M1 is **merged** (`5e13e1c6`), G6 minimal `wl_shm`
 Wayland compositor is **merged** (`8fd26159`), and G7 M1 is **PASS**
 (`0d6661a3`): a real `libwayland-client` `wl_shm`/xdg-shell client maps and
