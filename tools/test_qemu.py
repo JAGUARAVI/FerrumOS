@@ -841,6 +841,8 @@ MOCK_RESPONSES = {
     "cpuinfo": "vendor: GenuineIntel\nmodel: QEMU Virtual CPU\ncores: 1",
     "mem": "total: 1024 MiB\nused : 12 MiB\nfree : 1012 MiB",
     "run /bin/hello": "Hello from FerrumOS userland!",
+    "run /bin/id": "uid=0(root) gid=0(root) groups=0(root)",
+    "run /bin/whoami": "root",
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
     "cat /etc/motd": "Welcome to FerrumOS - a ferrous little kernel.",

@@ -71,6 +71,12 @@ expect:(?i)(pid|init|shell|idle|task)
 run /bin/apitest
 expect:(?i)(APITEST OK|13 passed)
 
+# Native userland identity tools resolve /etc/passwd and /etc/group.
+run /bin/id
+expect:uid=0\(root\)
+run /bin/whoami
+expect:(?m)^root$
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
