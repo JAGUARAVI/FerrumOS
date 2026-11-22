@@ -1,4 +1,4 @@
-# FerrumOS Syscall ABI v0.3
+# FerrumOS Syscall ABI v0.4
 
 Native user code has two entries into the same syscall table:
 
@@ -65,8 +65,8 @@ struct NativeVdso {             // 120 bytes used of a 4096-byte page
     u64 magic_version;          // 0x0000_0001_4653_5246 ("FRSF", version 1)
     u32 pid;
     u32 ppid;
-    u32 uid;                    // always 0 (no user database)
-    u32 gid;                    // always 0
+    u32 uid;                    // currently 0 in the vDSO; use getuid(2)
+    u32 gid;                    // currently 0 in the vDSO; use getgid(2)
     u64 uptime_ms;              // PIT milliseconds since boot
     u64 ticks;                  // PIT ticks since boot (HZ = 1000)
     u64 tsc_hz;                 // calibrated TSC frequency
