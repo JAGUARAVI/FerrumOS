@@ -58,7 +58,7 @@ The user's explicit steering for this repository:
   `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
-  `make test-nativejs`,
+  `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
@@ -102,8 +102,8 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  ~0x1198000. Do not move the base without updating both loaders,
-  `tools/mkdisk.py`, and the Linux PML4 kernel mapping.
+  ~0x125c000 (MSI/IOAPIC build). Do not move the base without updating both
+  loaders, `tools/mkdisk.py`, and the Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
   range into supervisor 4 KiB pages, text RX, rodata R+NX, data/BSS/stack
   RW+NX. Never mark kernel pages USER. Keep large tables on the heap.
@@ -202,13 +202,17 @@ The user's explicit steering for this repository:
 
 ## Storage drivers and kernel budget
 
-- `kernel/src/nvme.rs` (PCI 0x010802) and `kernel/src/ahci.rs` (0x010601) are
-  polled, single-queue drivers exposed through `nvme`/`ahci` shell commands;
-  they are **not** mounted into the VFS, and `/disk` remains the ATA/FerrumFS
-  path. Tests: `tests/nvme/nvme_test.py`, `tests/ahci/ahci_test.py`.
+- `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
+  MSI-X/MSI completion vector and a bounded polled fallback
+  (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both
+  are exposed through `nvme`/`ahci` shell commands and are **not** mounted into
+  the VFS by this historical path, and `/disk` remains the ATA/FerrumFS path.
+  Tests: `tests/nvme/nvme_test.py`, `tests/irq/irq_test.py`,
+  `tests/ahci/ahci_test.py`.
 - Both handle 64-bit/48-bit LBA and DMA via physical addresses. They assume
   firmware left the IOMMU off, use one I/O queue/command slot, and do not
-  support hotplug or MSI.
+  support hotplug.  NVMe does not use MSI steering, multiple vectors per queue
+  or interrupt coalescing; AHCI has no MSI.
 - `kernel/src/usb.rs`/`usb_hid.rs` provide **xHCI + boot HID** keyboard,
   mouse and tablet on root ports and behind **USB 2.0 hubs** (`make test-usb`,
   `make test-usb-hub`), plus **USB mass storage** over Bulk-Only Transport
@@ -229,9 +233,10 @@ The user's explicit steering for this repository:
   UAS, multiple LUNs or MSI. Polled from the PIT; BAR0 is mapped uncached at
   `0xFFFF_C100_0000_0000`. See also `docs/USB_STORAGE.md`.
 - The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
-  boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel is ~1.8 MiB
-  and is linked at 16 MiB with a 64 MiB bound (`__stack_top` ~0x1260000 in
-  this worktree). Check `nm` after drivers and keep large tables on the heap.
+  boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
+  ~1.8 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  ~0x1260000 in this worktree). Check `nm` after drivers and keep large
+  tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
   allocations (`read_cstr`, `sys_read_file`, small `sys_write`,
@@ -307,7 +312,7 @@ The user's explicit steering for this repository:
 - Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
   `kernel/src/` are authoritative.
 - Current: `docs/LINUX_ABI.md`, `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`,
-  `docs/FFS2_KERNEL.md`, `docs/DRM_KMS.md`.
+  `docs/FFS2_KERNEL.md`, `docs/IRQ.md`, `docs/DRM_KMS.md`.
 - Partial/stale: `README.md` (128 KiB stack, mmap range),
   `docs/ARCHITECTURE.md` (128 KiB stack, LBA 2048, mmap range),
   `docs/BUILDING.md` (old LBA 2048 / target list),

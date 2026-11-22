@@ -60,3 +60,46 @@ impl Drop for IrqGuard<'_> {
 }
 
 unsafe impl Sync for IrqSpinLock {}
+
+/// Plain spinlock that leaves the interrupt flag alone.  Used by drivers that
+/// must sleep (`hlt`) while waiting for a device interrupt: the IRQ handler
+/// must never take this lock, and a preempted holder is still runnable, so a
+/// waiter with interrupts enabled cannot deadlock the CPU.
+pub struct SpinLock {
+    locked: AtomicBool,
+}
+
+pub struct SpinGuard<'a> {
+    lock: &'a SpinLock,
+}
+
+impl SpinLock {
+    pub const fn new() -> Self {
+        Self {
+            locked: AtomicBool::new(false),
+        }
+    }
+
+    pub fn lock(&self) -> SpinGuard<'_> {
+        while self
+            .locked
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            unsafe { cpu::pause() };
+        }
+        SpinGuard { lock: self }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for SpinGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.locked.store(false, Ordering::Release);
+    }
+}
+
+unsafe impl Sync for SpinLock {}

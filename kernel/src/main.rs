@@ -35,8 +35,11 @@ mod initrd;
 mod inotify;
 mod input;
 mod io;
+mod ioapic;
+mod irq;
 mod keyboard;
 mod mount;
+mod msi;
 mod mouse;
 mod net;
 mod nvme;
@@ -226,6 +229,7 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         idt::init();
         linux::init();
     }
+    irq::init();
     pic::init();
     pit::init();
     keyboard::init();
@@ -282,6 +286,21 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     } else {
         kprintln!("smp: no MADT, running uniprocessor");
     }
+    // IOAPIC bring-up runs after SMP so the BSP LAPIC is definitely enabled;
+    // it is idempotent and also enables xAPIC on a uniprocessor boot.  Failure
+    // leaves the legacy PIC/PIT path exactly as before.
+    ioapic::init();
+    kprintln!(
+        "  irq: {} ({} IOAPIC route(s), MSI vectors 0x{:02x}-0x{:02x})",
+        if irq::mode() == irq::MODE_IOAPIC {
+            "legacy IOAPIC routing on, PIT on PIC/ExtINT"
+        } else {
+            "PIC/PIT routing (IOAPIC/polled)"
+        },
+        ioapic::route_count(),
+        irq::MSI_VECTOR_BASE,
+        irq::MSI_VECTOR_END
+    );
 
     // Networking is polled (no PCI IRQ) and comes up before the scheduler so
     // the boot log reports the NIC. A missing NIC is not fatal: the shell

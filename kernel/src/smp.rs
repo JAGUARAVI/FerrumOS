@@ -6,8 +6,9 @@
 //! enables its local APIC.  It then waits for `sched::init` to create the
 //! per-CPU idle task before entering the scheduler.
 //!
-//! Deliberately out of scope: x2APIC MSR mode (we force xAPIC), IOAPIC
-//! routing/MSI, CPU hotplug, and ACPI SRAT/NUMA affinity.  See docs/SMP.md.
+//! Deliberately out of scope here: x2APIC MSR mode (we force xAPIC), CPU
+//! hotplug, and ACPI SRAT/NUMA affinity.  IOAPIC/MSI routing lives in
+//! `ioapic.rs`/`msi.rs` and is BSP-only; see docs/IRQ.md and docs/SMP.md.
 
 use crate::acpi;
 use crate::apic;

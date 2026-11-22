@@ -220,6 +220,14 @@ pub unsafe fn init() {
         0,
         true,
     );
+    // Dedicated MSI/MSI-X vectors 0x60..0x7f.  The stubs share the TrapFrame
+    // layout with isr.s; the vector is encoded in each stub.
+    for i in 0..crate::msi::VECTOR_COUNT {
+        let stub = crate::msi::stub_at(i);
+        if stub != 0 {
+            idt[crate::msi::VECTOR_BASE as usize + i].set(stub, gdt::KERNEL_CS, 0, 0, true);
+        }
+    }
 
     let idtr = &mut *core::ptr::addr_of_mut!(IDTR);
     idtr.limit = (core::mem::size_of::<[IdtEntry; 256]>() - 1) as u16;
@@ -254,6 +262,14 @@ pub extern "C" fn interrupt_dispatch(frame: *mut TrapFrame) {
         crate::smp::on_tlb_ipi();
     } else if vector == crate::apic::VEC_SPURIOUS as u64 {
         // No EOI for a spurious interrupt.
+    } else if crate::msi::owns(vector) {
+        // Device/MSI vector: count, run the registered handler, EOI exactly
+        // once.  An unclaimed vector is counted and acknowledged rather than
+        // panicking, so a stray device write cannot take the machine down.
+        crate::irq::note(vector);
+        crate::msi::dispatch(vector);
+        crate::apic::eoi();
+        crate::irq::note_eoi();
     } else {
         kernel_panic(f, "unexpected interrupt vector");
     }
@@ -313,7 +329,11 @@ fn exception(vector: u64, f: &mut TrapFrame) {
             unsafe { crate::cpu::rdmsr(0xC000_0080) },
             f.cs
         ));
-        let _g = IRQ_LOCK.lock();
+        // `kill_current` schedules away and never returns; taking IRQ_LOCK
+        // here would leak the guard (its task is a zombie and never resumed),
+        // deadlocking the next user fault on the same CPU.  The trap gate has
+        // already cleared IF, and kill_current's own SCHED_LOCK serialises the
+        // state change, so no extra IRQ lock is needed.
         crate::sched::kill_current(0x80 | vector as i32);
         return;
     }
@@ -337,12 +357,29 @@ fn kernel_panic(f: &TrapFrame, msg: &str) -> ! {
 }
 
 fn irq(irq: u8, f: &mut TrapFrame) {
-    if irq == 7 || irq == 15 {
-        if crate::pic::spurious(irq) {
-            return;
+    crate::irq::note((crate::irq::LEGACY_VECTOR_BASE + irq) as u64);
+    match crate::irq::legacy_source(irq) {
+        crate::irq::Source::Ioapic => {
+            // IOAPIC delivery: no 8259 spurious mechanism and no PIC EOI.
+            // Service first, then EOI the LAPIC once, so a level-triggered
+            // override (e.g. a level COM1 route) cannot immediately re-enter.
+            run_legacy_handler(irq, f);
+            crate::apic::eoi();
+            crate::irq::note_eoi();
+        }
+        _ => {
+            if irq == 7 || irq == 15 {
+                if crate::pic::spurious(irq) {
+                    return;
+                }
+            }
+            crate::pic::eoi(irq);
+            run_legacy_handler(irq, f);
         }
     }
-    crate::pic::eoi(irq);
+}
+
+fn run_legacy_handler(irq: u8, f: &mut TrapFrame) {
     match irq {
         0 => crate::pit::on_irq(f),
         1 => crate::keyboard::on_irq(),
@@ -354,10 +391,10 @@ fn irq(irq: u8, f: &mut TrapFrame) {
 
 pub fn enable_irq(irq: u8) {
     let _g = IRQ_LOCK.lock();
-    crate::pic::unmask(irq);
+    crate::irq::enable_irq(irq);
 }
 
 pub fn disable_irq(irq: u8) {
     let _g = IRQ_LOCK.lock();
-    crate::pic::mask(irq);
+    crate::irq::disable_irq(irq);
 }

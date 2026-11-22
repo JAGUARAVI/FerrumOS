@@ -29,7 +29,8 @@ RSDP itself (`acpi::scan_rsdp`):
 |-----------|---------|----------|
 | 0  | Processor Local APIC | APIC ID, enabled flag |
 | 9  | Local x2APIC | 32-bit APIC ID, enabled flag, `x2APIC` marker |
-| 1  | IOAPIC | MMIO address, GSI base |
+| 1  | IOAPIC | ID, MMIO address, GSI base |
+| 2  | Interrupt Source Override | bus, source IRQ, GSI, polarity/trigger |
 | 5  | Local APIC address override | 64-bit LAPIC base |
 
 `acpi::print_topology()` emits the raw topology.  The BSP APIC ID comes from
@@ -45,8 +46,16 @@ smp:   madt cpu0 apic id 0 enabled
 smp:   madt cpu1 apic id 1 enabled
 smp:   madt cpu2 apic id 2 enabled
 smp:   madt cpu3 apic id 3 enabled
-smp:   1 IOAPIC entry (not routed; PIC/PIT retained on the BSP)
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
 ```
+
+See `docs/IRQ.md` for the IOAPIC/MSI details and `make test-irq`.
 
 The kernel caps itself at `smp::MAX_CPUS = 16`.
 
@@ -365,9 +374,11 @@ pre-existing user benchmark take 130–200 s; with it the case runs in
 * **x2APIC register mode is not implemented.**  The kernel parses x2APIC MADT
   entries but forces xAPIC MMIO by clearing `IA32_APIC_BASE[10]`.  A machine
   that cannot leave x2APIC mode would need the MSR access path.
-* **No IOAPIC routing, MSI or interrupt remapping.**  The IOAPIC entries are
-  logged but not programmed; the 8259 PIC and PIT remain BSP-only.  PCI
-  interrupts, legacy IRQs on APs, and per-device affinity are not available.
+* **IOAPIC routing and MSI/MSI-X are BSP-only M1**, with no interrupt
+  remapping.  ISA IRQ1/4/12 go through the IOAPIC and NVMe uses one MSI-X
+  vector (`docs/IRQ.md`).  The PIT stays on the PIC/ExtINT path; PCI link
+  routing, level-triggered PCI IRQs, MSI steering and interrupts owned by an
+  AP are not implemented.
 * **No CPU hotplug, suspend/resume, S3/S4 or AP parking.**  APs that fail
   bring-up are excluded permanently; a late AP would find no idle task and is
   parked by `sched::ap_start`.

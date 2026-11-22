@@ -3,8 +3,17 @@
 
 use crate::io::{inb, outb};
 
+static mut PRESENT: bool = false;
+
+/// Heuristic COM1 presence: a missing 16550 reads 0xFF from the line-status
+/// register on x86.  Used to decide whether ISA IRQ4 is worth routing.
+pub fn present() -> bool {
+    unsafe { PRESENT }
+}
+
 pub fn init() {
     unsafe {
+        PRESENT = inb(0x3fd) != 0xff;
         // Enable "received data available" interrupt.
         outb(0x3f9, 0x01);
     }

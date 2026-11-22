@@ -31,6 +31,9 @@ const BITMAP_MIN_PHYS: u64 = 16 * 1024 * 1024;
 /// Upper bound on the number of distinct reserved ranges `free_pages` refuses
 /// to hand back to the allocator.
 const MAX_RESERVED_RANGES: usize = 16;
+/// MEM_USABLE ranges captured at init.  Used to reject an ACPI-reported MMIO
+/// page (IOAPIC) that actually falls inside RAM.
+const MAX_USABLE_RANGES: usize = 32;
 /// Largest single contiguous request, in pages (256 MiB).  This covers the
 /// 64 MiB huge-heap benchmark and future large VFS/initrd buffers; it is a
 /// bound on the bitmap scan, not on total memory.
@@ -51,6 +54,9 @@ static MANAGED_BYTES: AtomicU64 = AtomicU64::new(0);
 static mut RESERVED_RANGES: [(u64, u64); MAX_RESERVED_RANGES] =
     [(0, 0); MAX_RESERVED_RANGES];
 static RESERVED_COUNT: AtomicU64 = AtomicU64::new(0);
+static mut USABLE_RANGES: [(u64, u64); MAX_USABLE_RANGES] =
+    [(0, 0); MAX_USABLE_RANGES];
+static USABLE_RANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 fn bitmap() -> (*mut u64, usize) {
@@ -237,6 +243,7 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
     FREE_PAGES.store(0, Ordering::Relaxed);
     TOTAL_USABLE.store(0, Ordering::Relaxed);
     RESERVED_BYTES.store(0, Ordering::Relaxed);
+    USABLE_RANGE_COUNT.store(0, Ordering::Relaxed);
 
     let (bm, _) = bitmap();
     let mut total = 0u64;
@@ -251,6 +258,11 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
             continue;
         }
         total += end - start;
+        let n = USABLE_RANGE_COUNT.load(Ordering::Relaxed) as usize;
+        if n < MAX_USABLE_RANGES {
+            USABLE_RANGES[n] = (start, end);
+            USABLE_RANGE_COUNT.store((n + 1) as u64, Ordering::Relaxed);
+        }
         let first = (start / PAGE) as usize;
         let last = (end / PAGE) as usize;
         for idx in first..last {
@@ -304,6 +316,22 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
 
 pub fn initialized() -> bool {
     INITIALIZED.load(Ordering::Relaxed) != 0
+}
+
+/// True when `[start, end)` intersects a MEM_USABLE range known at boot.
+/// Firmware-reported MMIO (an IOAPIC page) must not be inside RAM.
+pub fn overlaps_usable(start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
+    let n = (USABLE_RANGE_COUNT.load(Ordering::Relaxed) as usize).min(MAX_USABLE_RANGES);
+    for i in 0..n {
+        let (a, b) = unsafe { USABLE_RANGES[i] };
+        if start < b && a < end {
+            return true;
+        }
+    }
+    false
 }
 
 /// Bytes managed by the PMM: `min(64 GiB, highest usable PA)`.

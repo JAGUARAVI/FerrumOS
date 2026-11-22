@@ -2,9 +2,9 @@
 //!
 //! Scope: xAPIC only.  `force_xapic()` leaves x2APIC mode (if firmware
 //! enabled it) so every register access is a 32-bit volatile MMIO access to
-//! the page named by IA32_APIC_BASE.  x2APIC/MSR register access, IOAPIC
-//! routing, MSI and interrupt remapping are explicitly out of scope; see
-//! `docs/SMP.md`.
+//! the page named by IA32_APIC_BASE.  IOAPIC routing lives in `ioapic.rs`,
+//! MSI/MSI-X in `msi.rs`; x2APIC/MSR register access and IOMMU interrupt
+//! remapping remain out of scope.  See `docs/IRQ.md`.
 
 use crate::cpu;
 use crate::pit;
@@ -29,6 +29,8 @@ pub const REG_TIMER_CUR: u32 = 0x390;
 pub const REG_TIMER_DIV: u32 = 0x3e0;
 pub const REG_ICR_LOW: u32 = 0x300;
 pub const REG_ICR_HIGH: u32 = 0x310;
+pub const REG_ISR: u32 = 0x100;
+pub const REG_IRR: u32 = 0x200;
 
 pub const VEC_TIMER: u8 = 0x41;
 pub const VEC_RESCHED: u8 = 0xf1;
@@ -42,6 +44,7 @@ const ICR_LEVEL_TRIGGER: u32 = 1 << 15;
 const ICR_DM_INIT: u32 = 0x00500;
 const ICR_DM_SIPI: u32 = 0x00600;
 const ICR_PENDING: u32 = 1 << 12;
+const ICR_DEST_SELF: u32 = 1 << 18;
 
 static BASE: AtomicU64 = AtomicU64::new(0);
 
@@ -85,12 +88,64 @@ pub fn base() -> u64 {
     BASE.load(Ordering::Relaxed)
 }
 
+/// True once `force_xapic` has installed a non-zero MMIO base.  Callers that
+/// only format diagnostics must not touch LAPIC registers before this.
+pub fn initialized() -> bool {
+    BASE.load(Ordering::Relaxed) != 0
+}
+
 pub fn id() -> u32 {
+    if !initialized() {
+        return 0;
+    }
     read(REG_ID) >> 24
 }
 
 pub fn version() -> u32 {
+    if !initialized() {
+        return 0;
+    }
     read(REG_VERSION)
+}
+
+pub fn svr() -> u32 {
+    if !initialized() {
+        return 0;
+    }
+    read(REG_SVR)
+}
+
+pub fn tpr() -> u32 {
+    if !initialized() {
+        return 0;
+    }
+    read(REG_TPR)
+}
+
+/// In-service register: non-zero bits mean an interrupt is still in service
+/// (usually a missing EOI).
+pub fn isr() -> u32 {
+    if !initialized() {
+        return 0;
+    }
+    read(REG_ISR)
+}
+
+/// Pending interrupt register.
+pub fn irr() -> u32 {
+    if !initialized() {
+        return 0;
+    }
+    read(REG_IRR)
+}
+
+/// Queue a fixed-delivery self-IPI.  Used by `irq test` to exercise the
+/// allocated-vector IDT path and the EOI bookkeeping.
+pub fn send_self_ipi(vector: u8) -> bool {
+    if !initialized() {
+        return false;
+    }
+    send_ipi(0, ICR_DEST_SELF | vector as u32)
 }
 
 /// Enable this CPU's local APIC and route spurious interrupts to the benign

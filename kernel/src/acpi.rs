@@ -1,4 +1,5 @@
-//! Minimal ACPI: RSDP/XSDT/FADT, CPU count, poweroff and reset.
+//! Minimal ACPI: RSDP/XSDT/FADT, MADT topology (LAPIC/IOAPIC/ISO),
+//! poweroff and reset.
 
 use crate::io::{inb, outb};
 use crate::vmm;
@@ -18,6 +19,7 @@ static mut RSDP_ADDR: u64 = 0;
 /// Copied into `smp.rs`; keep in sync with `smp::MAX_CPUS`.
 pub const MAX_CPUS: usize = 16;
 const MAX_IOAPICS: usize = 8;
+const MAX_ISO: usize = 32;
 
 // MADT topology.
 static mut LAPIC_BASE: u64 = 0xFEE0_0000;
@@ -26,8 +28,14 @@ static mut APIC_ENABLED: [bool; MAX_CPUS] = [false; MAX_CPUS];
 static mut APIC_X2: [bool; MAX_CPUS] = [false; MAX_CPUS];
 static mut APIC_ENTRIES: u32 = 0;
 static mut IOAPIC_COUNT: u32 = 0;
+static mut IOAPIC_ID: [u8; MAX_IOAPICS] = [0; MAX_IOAPICS];
 static mut IOAPIC_ADDR: [u32; MAX_IOAPICS] = [0; MAX_IOAPICS];
 static mut IOAPIC_GSI: [u32; MAX_IOAPICS] = [0; MAX_IOAPICS];
+static mut ISO_COUNT: u32 = 0;
+static mut ISO_BUS: [u8; MAX_ISO] = [0; MAX_ISO];
+static mut ISO_SOURCE: [u8; MAX_ISO] = [0; MAX_ISO];
+static mut ISO_GSI: [u32; MAX_ISO] = [0; MAX_ISO];
+static mut ISO_FLAGS: [u16; MAX_ISO] = [0; MAX_ISO];
 static mut MADT_FOUND: bool = false;
 
 fn checksum(bytes: &[u8]) -> bool {
@@ -228,9 +236,21 @@ unsafe fn parse_madt(rsdp: u64) {
             // IOAPIC: id, MMIO address, GSI base.
             1 if entry_len >= 12 && (IOAPIC_COUNT as usize) < MAX_IOAPICS => {
                 let i = IOAPIC_COUNT as usize;
+                IOAPIC_ID[i] = *p.add(off + 2);
                 IOAPIC_ADDR[i] = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
                 IOAPIC_GSI[i] = core::ptr::read_unaligned(p.add(off + 8) as *const u32);
                 IOAPIC_COUNT += 1;
+            }
+            // Interrupt Source Override: bus, source IRQ, GSI, flags.
+            // Flags: bits 0-1 polarity (3 = active low), bits 2-3 trigger
+            // (3 = level).
+            2 if entry_len >= 10 && (ISO_COUNT as usize) < MAX_ISO => {
+                let i = ISO_COUNT as usize;
+                ISO_BUS[i] = *p.add(off + 2);
+                ISO_SOURCE[i] = *p.add(off + 3);
+                ISO_GSI[i] = core::ptr::read_unaligned(p.add(off + 4) as *const u32);
+                ISO_FLAGS[i] = core::ptr::read_unaligned(p.add(off + 8) as *const u16);
+                ISO_COUNT += 1;
             }
             // Local APIC address override (64-bit).
             5 if entry_len >= 12 => {
@@ -453,6 +473,53 @@ pub fn ioapic_addr_at(i: usize) -> u32 {
     }
 }
 
+pub fn ioapic_id_at(i: usize) -> u8 {
+    unsafe {
+        if i < MAX_IOAPICS {
+            IOAPIC_ID[i]
+        } else {
+            0xFF
+        }
+    }
+}
+
+pub fn ioapic_gsi_base_at(i: usize) -> u32 {
+    unsafe {
+        if i < MAX_IOAPICS {
+            IOAPIC_GSI[i]
+        } else {
+            0
+        }
+    }
+}
+
+pub fn iso_count() -> u32 {
+    unsafe { ISO_COUNT }
+}
+
+/// First interrupt-source override for an ISA IRQ.  Returns `(gsi, flags)`.
+pub fn iso_for_irq(irq: u8) -> Option<(u32, u16)> {
+    unsafe {
+        for i in 0..(ISO_COUNT as usize).min(MAX_ISO) {
+            if ISO_BUS[i] == 0 && ISO_SOURCE[i] == irq {
+                return Some((ISO_GSI[i], ISO_FLAGS[i]));
+            }
+        }
+    }
+    None
+}
+
+/// Raw override accessor for diagnostics.
+pub fn iso_at(i: usize) -> Option<(u8, u8, u32, u16)> {
+    unsafe {
+        if i < (ISO_COUNT as usize).min(MAX_ISO) {
+            Some((ISO_BUS[i], ISO_SOURCE[i], ISO_GSI[i], ISO_FLAGS[i]))
+        } else {
+            None
+        }
+    }
+}
+
 pub fn rsdp() -> u64 {
     unsafe { RSDP_ADDR }
 }
@@ -476,11 +543,29 @@ pub fn print_topology() {
             if apic_is_x2_at(i) { " x2APIC" } else { "" }
         );
     }
-    crate::sprintln!(
-        "smp:   {} IOAPIC entr{} (not routed; PIC/PIT retained on the BSP)",
-        ioapic_count(),
-        if ioapic_count() == 1 { "y" } else { "ies" }
-    );
+    for i in 0..ioapic_count() as usize {
+        crate::sprintln!(
+            "smp:   madt ioapic{} id {} addr {:#x} gsi base {}",
+            i,
+            ioapic_id_at(i),
+            ioapic_addr_at(i),
+            ioapic_gsi_base_at(i)
+        );
+    }
+    for i in 0..iso_count() as usize {
+        if let Some((bus, source, gsi, flags)) = iso_at(i) {
+            crate::sprintln!(
+                "smp:   madt iso{} bus {} irq {} -> gsi {} flags {:#06x} ({}{})",
+                i,
+                bus,
+                source,
+                gsi,
+                flags,
+                if flags & 3 == 3 { "active-low" } else { "active-high" },
+                if (flags >> 2) & 3 == 3 { ",level" } else { ",edge" }
+            );
+        }
+    }
 }
 
 pub fn slp_types() -> (u8, u8) {

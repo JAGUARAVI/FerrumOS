@@ -220,6 +220,7 @@ fn execute(text: &str) {
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
             crate::kprintln!("  usb remove <idx>     unplug a device (EBUSY when storage is mounted)");
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
+            crate::kprintln!("  irq [info|vectors|reset|legacy|poll|test]  IOAPIC/MSI state and counters");
             crate::kprintln!("  ping <ip>            send 3 ICMP echo requests");
             crate::kprintln!("  resolve <host>       DNS A record lookup");
             crate::kprintln!("  http <url>           HTTP GET and print the body");
@@ -534,6 +535,7 @@ fn execute(text: &str) {
             }
         }
         "nvme" => crate::nvme::command(&args[1..n]),
+        "irq" | "ints" => crate::irq::shell(&args[1..n]),
         "usb" => crate::usb::shell_command(&args[1..n]),
         "ahci" => crate::ahci::shell(&args[..n]),
         "ping" => {

@@ -638,9 +638,10 @@ based; there are no wait queues per pipe.
 | IPv4/TCP | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client, socket table |
 | FerrumFS | `ferrumfs.rs` + `diskfs.rs` | persistent FS core and `/disk` mount |
 
-There is **no USB, APIC, IOAPIC or HPET driver**. The legacy PIC/PIT/PS-2/CMOS
-path is used for interrupts and input; PCI/ATA/e1000 are port- or MMIO-mapped
-and polled where appropriate. The Linux ABI loader, private low PML4 and
+The xAPIC, IOAPIC and PCI MSI/MSI-X paths are in `apic.rs`, `ioapic.rs` and
+`msi.rs` (see `docs/IRQ.md`); the PIT still enters through the legacy PIC and
+no HPET driver exists.  USB/xHCI, PCI/ATA/e1000 are port- or MMIO-mapped and
+polled where appropriate. The Linux ABI loader, private low PML4 and
 `syscall` entry live in `kernel/src/linux.rs` with the ABI tables in
 `kernel/src/linux_abi/`; see [LINUX_ABI.md](LINUX_ABI.md).
 
@@ -728,11 +729,13 @@ and assert on screenshots plus the serial mirror of the terminal scrollback.
 * validates the RSDP (both checksums), prefers the XSDT on revision ≥ 2, else
   the RSDT;
 * walks tables with the checksum check and a 16 MiB size cap;
-* `MADT`: records every enabled local APIC/x2APIC entry, the LAPIC base and
-  the IOAPIC entries.  The kernel also scans the EBDA/ROM for the RSDP when
-  the BIOS loader passes `rsdp = 0`.  AP bring-up, per-CPU APIC timers and the
-  scheduler are described in `docs/SMP.md`; IOAPIC/MSI routing, x2APIC
-  register mode and CPU hotplug remain absent;
+* `MADT`: records every enabled local APIC/x2APIC entry, the LAPIC base, the
+  IOAPIC entries and interrupt-source overrides.  The kernel also scans the
+  EBDA/ROM for the RSDP when the BIOS loader passes `rsdp = 0`.  AP bring-up,
+  per-CPU APIC timers and the scheduler are described in `docs/SMP.md`.
+  IOAPIC ISA routing and one NVMe MSI-X vector are described in
+  `docs/IRQ.md`; x2APIC register mode, IOMMU interrupt remapping and CPU
+  hotplug remain absent;
 * `FADT`: PM1a/PM1b control ports, PM1 control length, DSDT address (or the
   X_DSDT field), the reset register (GAS, only I/O space below 64 KiB);
 * `DSDT`: scans AML for `_S5_` and decodes the two package integers that give

@@ -980,14 +980,21 @@ pub fn _print(args: fmt::Arguments) {
         crate::serial::_print(args);
         return;
     }
-    let _flags = unsafe { cpu::save_and_disable() };
-    let _g = CONSOLE_LOCK.lock();
-    let mut w = Writer {
-        console: core::ptr::addr_of_mut!(CONSOLE),
-    };
-    let _ = w.write_fmt(args);
-    unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).flush() };
-    unsafe { cpu::restore_flags(_flags) };
+    // The lock guard restores the flags captured *inside* this critical
+    // section (IF=0), so restore the caller's original state only after the
+    // guard has been dropped.  Previously the explicit restore ran first and
+    // the guard then left interrupts disabled for the caller, which silently
+    // turned every shell command after a print into a polled context.
+    let flags = unsafe { cpu::save_and_disable() };
+    {
+        let _g = CONSOLE_LOCK.lock();
+        let mut w = Writer {
+            console: core::ptr::addr_of_mut!(CONSOLE),
+        };
+        let _ = w.write_fmt(args);
+        unsafe { (*core::ptr::addr_of_mut!(CONSOLE)).flush() };
+    }
+    unsafe { cpu::restore_flags(flags) };
 }
 
 pub fn write_str(s: &str) {

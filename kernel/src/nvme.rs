@@ -1,10 +1,12 @@
 //! NVMe controller driver: PCI discovery, controller reset, admin queues,
 //! Identify, one polled I/O queue and 64-bit LBA read/write with PRP lists.
 //!
-//! The driver is deliberately small and synchronous. It uses no interrupts
-//! (MSI/MSI-X are left disabled via INTMS and IEN=0), one I/O queue pair, and
-//! namespace 1 only. Every wait is bounded by the controller's CAP.TO value
-//! or a fixed I/O timeout, and a missing controller is not fatal to boot.
+//! The driver is deliberately small and synchronous: one admin and one I/O
+//! queue pair, namespace 1 only.  When the function exposes MSI-X (or MSI) the
+//! queue's completion vector is enabled and `submit` waits in `hlt` until the
+//! handler runs; every wait still polls the CQ and remains bounded by
+//! CAP.TO/fixed timeouts, and `nvme irq off` returns to pure polling.  A
+//! missing controller is not fatal to boot.
 //!
 //! DMA memory comes from the physical memory manager and is addressed through
 //! the kernel identity map. A BAR above the 8 GiB identity window is mapped
@@ -12,12 +14,13 @@
 //! path relies on firmware MTRRs marking the BAR uncached; the mapped path
 //! sets PCD explicitly.
 
+use crate::msi::{self, Caps, MsixTable};
 use crate::pci::{self, PciDevice};
 use crate::pmm;
-use crate::sync::IrqSpinLock;
+use crate::sync::SpinLock;
 use crate::vmm;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// Kernel virtual window used when BAR0 lies above the identity map. This is
 /// a different PML4 slot from the e1000 window at 0xFFFF_C000_0000_0000.
@@ -65,6 +68,53 @@ const CSS_NVM: u32 = 0;
 
 /// Signature written at LBA 1 of the scratch disk by `tests/nvme/nvme_test.py`.
 pub const SELFTEST_SIGNATURE: &[u8] = b"NVME-DISK-OK";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrqMode {
+    None,
+    Msi,
+    Msix,
+}
+
+impl IrqMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            IrqMode::None => "polled",
+            IrqMode::Msi => "MSI",
+            IrqMode::Msix => "MSI-X",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            IrqMode::None => 0,
+            IrqMode::Msi => 1,
+            IrqMode::Msix => 2,
+        }
+    }
+}
+
+/// Hardware interrupts observed by the registered handler (interrupt context;
+/// no locks are taken).
+static NVME_HW_IRQ: AtomicU64 = AtomicU64::new(0);
+/// Commands whose completion was consumed by the interrupt wait.
+static NVME_IRQ_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+/// Commands whose completion was consumed by polling while interrupts were
+/// enabled (a lost/late MSI, or a no-IRQ configuration).
+static NVME_POLLED_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
+/// Number of single-command waits that saw an implausible MSI count delta.
+static NVME_IRQ_STORMS: AtomicU32 = AtomicU32::new(0);
+static NVME_LAST_DELTA: AtomicU64 = AtomicU64::new(0);
+/// Commands that waited with `hlt` (interrupts were enabled) versus bounded
+/// polling (no live vector or IF=0 at entry).
+static NVME_HLT_WAITS: AtomicU64 = AtomicU64::new(0);
+static NVME_SPIN_WAITS: AtomicU64 = AtomicU64::new(0);
+
+/// Interrupt handler: never touches the controller or the driver lock.  The
+/// waiting `submit` observes the completion queue in memory.
+fn nvme_irq() {
+    NVME_HW_IRQ.fetch_add(1, Ordering::Relaxed);
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NvmeError {
@@ -258,6 +308,11 @@ pub struct NvmeInfo {
     pub mapped: bool,
     pub cfs: bool,
     pub version: u32,
+    pub irq_kind: u8,
+    pub irq_vector: u8,
+    pub irq_completions: u64,
+    pub polled_completions: u64,
+    pub irq_storms: u32,
 }
 
 impl NvmeInfo {
@@ -306,6 +361,10 @@ struct Nvme {
     serial_len: usize,
     firmware: [u8; 8],
     firmware_len: usize,
+    caps: Caps,
+    irq_mode: IrqMode,
+    irq_vector: u8,
+    msix: Option<MsixTable>,
 }
 
 impl Nvme {
@@ -342,6 +401,10 @@ impl Nvme {
             serial_len: 0,
             firmware: [0; 8],
             firmware_len: 0,
+            caps: Caps::none(),
+            irq_mode: IrqMode::None,
+            irq_vector: 0,
+            msix: None,
         }
     }
 
@@ -386,17 +449,24 @@ impl Nvme {
             mapped: self.mapped,
             cfs: self.cfs || (self.present && self.reg_read32(REG_CSTS) & CSTS_CFS != 0),
             version: self.vs,
+            irq_kind: self.irq_mode.code(),
+            irq_vector: self.irq_vector,
+            irq_completions: NVME_IRQ_COMPLETIONS.load(Ordering::Relaxed),
+            polled_completions: NVME_POLLED_COMPLETIONS.load(Ordering::Relaxed),
+            irq_storms: NVME_IRQ_STORMS.load(Ordering::Relaxed),
         }
     }
 
-    /// Reset the controller, set up the admin queue, Identify the controller
-    /// and namespace 1, then create one polled I/O queue pair.
+    /// Reset the controller, set up the admin queue, enable MSI/MSI-X when the
+    /// function offers it, Identify the controller and namespace 1, then create
+    /// one I/O queue pair.
     unsafe fn init(&mut self) -> Result<(), NvmeError> {
         let Some(dev) = find_nvme() else {
             return Err(NvmeError::NoDevice);
         };
         self.dev = dev;
         pci::enable_device(&dev);
+        self.caps = msi::probe(&dev);
         disable_pci_interrupts(&dev);
 
         let bar = dev.bar[0];
@@ -504,6 +574,21 @@ impl Nvme {
         self.wait_ready(true, self.timeout_ms)?;
         self.reg_write32(REG_INTMS, 0xFFFF_FFFF);
 
+        // Enable the completion vector now so both admin and I/O commands use
+        // it; if the capability/table validation fails, the controller stays
+        // masked and every wait below falls back to polling.
+        self.enable_irq();
+        let result = self.init_after_irq(depth);
+        if result.is_err() && self.irq_mode != IrqMode::None {
+            self.disable_irq("controller init failed");
+        }
+        result?;
+
+        self.present = true;
+        Ok(())
+    }
+
+    unsafe fn init_after_irq(&mut self, depth: u16) -> Result<(), NvmeError> {
         self.identify_controller()?;
         self.set_num_queues()?;
         self.create_io_queues(depth)?;
@@ -518,9 +603,104 @@ impl Nvme {
                 self.ns_present = false;
             }
         }
-
-        self.present = true;
         Ok(())
+    }
+
+    /// Virtual base of BAR0 (the mapped window when BAR0 is high, otherwise
+    /// the identity address).
+    fn bar_virt(&self) -> u64 {
+        self.mmio as u64 - (self.bar & 0xFFF)
+    }
+
+    /// Program and enable MSI-X, else MSI, else stay polled.  Never fails the
+    /// controller bring-up: a rejected table is a diagnostic and a fallback.
+    unsafe fn enable_irq(&mut self) {
+        if self.irq_mode != IrqMode::None {
+            return;
+        }
+        if !self.caps.present() {
+            crate::kprintln!(
+                "  nvme: no MSI/MSI-X capability; completion polling stays active"
+            );
+            return;
+        }
+        let vector = if self.irq_vector != 0 {
+            self.irq_vector
+        } else {
+            match crate::irq::alloc_vector("nvme") {
+                Some(v) => {
+                    self.irq_vector = v;
+                    v
+                }
+                None => {
+                    crate::kprintln!("  nvme: no free MSI vector; polling stays active");
+                    return;
+                }
+            }
+        };
+        let dest = crate::apic::id();
+        let mut err: Option<&'static str> = None;
+        if let Some(_cap) = self.caps.msix {
+            match msi::msix_table(&self.caps, 0, self.bar_virt(), self.bar_size) {
+                Ok(table) => match msi::enable_msix(&self.dev, &self.caps, &table, vector, dest) {
+                    Ok(()) => {
+                        self.msix = Some(table);
+                        self.irq_mode = IrqMode::Msix;
+                    }
+                    Err(e) => err = Some(e),
+                },
+                Err(e) => err = Some(e),
+            }
+        }
+        if self.irq_mode == IrqMode::None && self.caps.msi.is_some() {
+            match msi::enable_msi(&self.dev, &self.caps, vector, dest) {
+                Ok(()) => self.irq_mode = IrqMode::Msi,
+                Err(e) => err = Some(e),
+            }
+        }
+        if self.irq_mode == IrqMode::None {
+            crate::kprintln!(
+                "  nvme: MSI/MSI-X setup failed ({}); completion polling stays active",
+                err.unwrap_or("no usable capability")
+            );
+            // Do not leak a claimed MSI vector when no capability could be
+            // programmed.  `nvme irq on` can allocate again later.
+            if self.irq_vector != 0 {
+                crate::irq::free_vector(self.irq_vector);
+                self.irq_vector = 0;
+            }
+            return;
+        }
+        msi::register(vector, "nvme", nvme_irq);
+        // Clear PCI Interrupt Disable (bit 10) so MSI/MSI-X can assert.
+        let cur = self.dev.read32(0x04);
+        self.dev
+            .write32(0x04, (cur & 0xFFFF_0000) | ((cur as u16) & !(1 << 10)) as u32);
+        // Unmask the controller's interrupt mask register.
+        self.reg_write32(REG_INTMS, 0);
+        crate::kprintln!(
+            "  nvme: {} enabled on vector {:#04x} (dest LAPIC {})",
+            self.irq_mode.as_str(),
+            vector,
+            dest
+        );
+    }
+
+    /// Mask the function and the controller.  The vector/allocation and its
+    /// counter are kept for diagnostics; `enable_irq` reprograms them.
+    unsafe fn disable_irq(&mut self, reason: &str) {
+        if self.irq_mode == IrqMode::None {
+            return;
+        }
+        msi::disable(&self.dev, &self.caps);
+        self.reg_write32(REG_INTMS, 0xFFFF_FFFF);
+        self.irq_mode = IrqMode::None;
+        self.msix = None;
+        crate::kprintln!("  nvme: device interrupts masked ({})", reason);
+    }
+
+    fn irq_desc(&self) -> (u8, bool) {
+        (self.irq_vector, self.irq_mode != IrqMode::None)
     }
 
     fn wait_ready(&mut self, want: bool, timeout_ms: u32) -> Result<(), NvmeError> {
@@ -543,17 +723,30 @@ impl Nvme {
     }
 
     unsafe fn admin_cmd(&mut self, sqe: Sqe, timeout_ms: u32) -> Result<Cqe, NvmeError> {
-        submit(
+        let irq = if self.irq_mode != IrqMode::None {
+            Some(self.irq_vector)
+        } else {
+            None
+        };
+        let result = submit(
             self.mmio,
             self.dstrd,
             ADMIN_QID,
             &mut self.admin,
             sqe,
             timeout_ms,
-        )
+            irq,
+        );
+        self.check_irq_health(result.is_ok());
+        result
     }
 
     unsafe fn io_cmd(&mut self, sqe: Sqe) -> Result<Cqe, NvmeError> {
+        let irq = if self.irq_mode != IrqMode::None {
+            Some(self.irq_vector)
+        } else {
+            None
+        };
         let result = submit(
             self.mmio,
             self.dstrd,
@@ -561,6 +754,7 @@ impl Nvme {
             &mut self.io,
             sqe,
             IO_TIMEOUT_MS,
+            irq,
         );
         if matches!(
             result,
@@ -572,7 +766,24 @@ impl Nvme {
             // further commands until a future reset/recovery path exists.
             self.io_ready = false;
         }
+        if matches!(result, Err(NvmeError::Timeout)) && self.irq_mode != IrqMode::None {
+            self.disable_irq("I/O completion timeout");
+        }
+        self.check_irq_health(result.is_ok());
         result
+    }
+
+    /// A single command must not produce a burst of interrupts.  A delta
+    /// above 8 is treated as a storm and the vector is masked; the command
+    /// itself has still completed, and later waits poll.
+    fn check_irq_health(&mut self, completed: bool) {
+        if self.irq_mode == IrqMode::None || !completed {
+            return;
+        }
+        if NVME_LAST_DELTA.load(Ordering::Relaxed) > 8 {
+            NVME_IRQ_STORMS.fetch_add(1, Ordering::Relaxed);
+            unsafe { self.disable_irq("interrupt storm guard") };
+        }
     }
 
     unsafe fn identify_controller(&mut self) -> Result<(), NvmeError> {
@@ -627,10 +838,13 @@ impl Nvme {
         self.io = Queue::alloc(depth)?;
         let qsize = (depth as u32 - 1) << 16;
 
-        // Completion queue: physically contiguous, interrupts disabled.
+        // Completion queue: physically contiguous.  IEN follows the live
+        // interrupt mode, so `nvme irq off` + a future queue rebuild cannot
+        // accidentally leave the controller signalling an unmasked vector.
+        let ien = if self.irq_mode != IrqMode::None { 2 } else { 0 };
         let cq = Sqe::new(ADMIN_CREATE_CQ, 0)
             .cdw10(IO_QID as u32 | qsize)
-            .cdw11(1) // PC = 1, IEN = 0
+            .cdw11(1 | ien) // PC = 1, IEN = irq_mode
             .prp1(self.io.cq_phys);
         self.admin_cmd(cq, self.timeout_ms)?;
 
@@ -820,6 +1034,7 @@ unsafe fn submit(
     q: &mut Queue,
     sqe: Sqe,
     timeout_ms: u32,
+    irq_vector: Option<u8>,
 ) -> Result<Cqe, NvmeError> {
     if q.depth == 0 || q.sq_phys == 0 || q.cq_phys == 0 {
         return Err(NvmeError::NotReady);
@@ -844,10 +1059,20 @@ unsafe fn submit(
         q.sq_tail + 1
     };
     let stride = 4u32 << dstrd;
+    let irq_before = irq_vector.map(|v| crate::irq::count(v)).unwrap_or(0);
     let sq_db = DOORBELL_BASE + (2 * qid as u32) * stride;
     write_volatile(mmio.add(sq_db as usize) as *mut u32, next as u32);
     q.sq_tail = next;
 
+    // A real wait: with a live MSI vector and interrupts enabled, sleep until
+    // the handler runs; the CQ is still polled after every wake, so a lost
+    // interrupt degrades to the old poll loop instead of hanging.
+    let irq_wait = irq_vector.is_some() && crate::cpu::interrupts_enabled();
+    if irq_wait {
+        NVME_HLT_WAITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        NVME_SPIN_WAITS.fetch_add(1, Ordering::Relaxed);
+    }
     let start = crate::pit::tsc();
     let mut spins: u32 = 0;
     loop {
@@ -867,6 +1092,17 @@ unsafe fn submit(
             }
             let cq_db = DOORBELL_BASE + (2 * qid as u32 + 1) * stride;
             write_volatile(mmio.add(cq_db as usize) as *mut u32, head as u32);
+            if let Some(vector) = irq_vector {
+                let delta = crate::irq::count(vector).wrapping_sub(irq_before);
+                NVME_LAST_DELTA.store(delta, Ordering::Relaxed);
+                if delta == 0 {
+                    NVME_POLLED_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    NVME_IRQ_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                NVME_POLLED_COMPLETIONS.fetch_add(1, Ordering::Relaxed);
+            }
             if cqe.cid != cid {
                 return Err(NvmeError::Protocol);
             }
@@ -879,7 +1115,12 @@ unsafe fn submit(
         }
 
         spins = spins.wrapping_add(1);
-        if spins & 0xFFF == 0 {
+        if irq_wait {
+            unsafe { crate::cpu::halt() };
+        } else {
+            core::hint::spin_loop();
+        }
+        if spins & 0x3F == 0 {
             let csts = read_volatile(mmio.add(REG_CSTS as usize) as *const u32);
             if csts & CSTS_CFS != 0 {
                 return Err(NvmeError::ControllerFatal);
@@ -892,7 +1133,6 @@ unsafe fn submit(
                 return Err(NvmeError::Timeout);
             }
         }
-        core::hint::spin_loop();
     }
 }
 
@@ -906,9 +1146,9 @@ fn find_nvme() -> Option<PciDevice> {
     scan_nvme(1, 255)
 }
 
-/// The driver polls and never installs an interrupt handler. Disable PCI INTx,
-/// MSI and MSI-X at the function before enabling the controller, so a stale
-/// firmware vector or an asynchronous event cannot fire into the kernel.
+/// Start from a quiet function: disable PCI INTx and clear any MSI/MSI-X
+/// enable bit left by firmware.  The driver later re-enables exactly one
+/// MSI-X entry (or MSI message) after the controller is ready.
 fn disable_pci_interrupts(dev: &PciDevice) {
     let mut command = dev.read32(0x04) as u16;
     command |= 1 << 10; // Interrupt Disable
@@ -1042,7 +1282,9 @@ fn copy_ascii(src: &[u8], dst: &mut [u8]) -> usize {
     n
 }
 
-static NVME_LOCK: IrqSpinLock = IrqSpinLock::new();
+/// Plain spinlock: `submit` must keep interrupts enabled so an MSI can wake it
+/// from `hlt`.  The interrupt handler never takes this lock.
+static NVME_LOCK: SpinLock = SpinLock::new();
 static mut NVME: Nvme = Nvme::empty();
 
 /// Probe for an NVMe controller and bring it up. A missing or broken device
@@ -1053,13 +1295,41 @@ pub fn init() {
     match result {
         Ok(()) => {
             let info = dev.info_local();
+            let irq = info.irq_kind;
+            let vec = info.irq_vector;
             if info.ns_present {
+                match irq {
+                    2 => crate::kprintln!(
+                        "  nvme: {}, serial {}, nsid 1 {} MiB x {} B LBA (MSI-X vec {:#04x}, 1 I/O queue)",
+                        info.model_str(),
+                        info.serial_str(),
+                        info.capacity_bytes / (1024 * 1024),
+                        info.lba_size,
+                        vec
+                    ),
+                    1 => crate::kprintln!(
+                        "  nvme: {}, serial {}, nsid 1 {} MiB x {} B LBA (MSI vec {:#04x}, 1 I/O queue)",
+                        info.model_str(),
+                        info.serial_str(),
+                        info.capacity_bytes / (1024 * 1024),
+                        info.lba_size,
+                        vec
+                    ),
+                    _ => crate::kprintln!(
+                        "  nvme: {}, serial {}, nsid 1 {} MiB x {} B LBA (polled, 1 I/O queue)",
+                        info.model_str(),
+                        info.serial_str(),
+                        info.capacity_bytes / (1024 * 1024),
+                        info.lba_size
+                    ),
+                }
+            } else if irq != 0 {
                 crate::kprintln!(
-                    "  nvme: {}, serial {}, nsid 1 {} MiB x {} B LBA (polled, 1 I/O queue)",
+                    "  nvme: {}, serial {}, namespace 1 unavailable ({} vec {:#04x})",
                     info.model_str(),
                     info.serial_str(),
-                    info.capacity_bytes / (1024 * 1024),
-                    info.lba_size
+                    if irq == 2 { "MSI-X" } else { "MSI" },
+                    vec
                 );
             } else {
                 crate::kprintln!(
@@ -1138,6 +1408,18 @@ pub fn flush() -> Result<(), NvmeError> {
     with_dev(|d| unsafe { d.flush() }).unwrap_or(Err(NvmeError::NoDevice))
 }
 
+/// Reset the interrupt/completion counters shown by `nvme info`.  Called from
+/// `irq reset`; the hardware and vector state are untouched.
+pub fn reset_irq_stats() {
+    NVME_HW_IRQ.store(0, Ordering::Relaxed);
+    NVME_IRQ_COMPLETIONS.store(0, Ordering::Relaxed);
+    NVME_POLLED_COMPLETIONS.store(0, Ordering::Relaxed);
+    NVME_IRQ_STORMS.store(0, Ordering::Relaxed);
+    NVME_LAST_DELTA.store(0, Ordering::Relaxed);
+    NVME_HLT_WAITS.store(0, Ordering::Relaxed);
+    NVME_SPIN_WAITS.store(0, Ordering::Relaxed);
+}
+
 fn print_info() {
     let Some(info) = info() else {
         crate::kprintln!("nvme: no NVMe controller");
@@ -1166,11 +1448,38 @@ fn print_info() {
         crate::kprintln!("  nsid 1:   unavailable");
     }
     crate::kprintln!(
-        "  queues:   admin {}, io {}; interrupts off; bar0 {:#x} ({})",
+        "  queues:   admin {}, io {}; bar0 {:#x} ({})",
         info.admin_depth,
         info.io_depth,
         info.bar,
         if info.mapped { "mapped uncached" } else { "identity" }
+    );
+    match info.irq_kind {
+        2 => crate::kprintln!(
+            "  irq:      MSI-X vector {:#04x}; {} irq, {} polled completion(s), {} storm(s)",
+            info.irq_vector,
+            info.irq_completions,
+            info.polled_completions,
+            info.irq_storms
+        ),
+        1 => crate::kprintln!(
+            "  irq:      MSI vector {:#04x}; {} irq, {} polled completion(s), {} storm(s)",
+            info.irq_vector,
+            info.irq_completions,
+            info.polled_completions,
+            info.irq_storms
+        ),
+        _ => crate::kprintln!(
+            "  irq:      polled; {} irq, {} polled completion(s)",
+            info.irq_completions,
+            info.polled_completions
+        ),
+    }
+    crate::kprintln!(
+        "  irq wait: {} hlt, {} poll-spin; hardware irq {}",
+        NVME_HLT_WAITS.load(Ordering::Relaxed),
+        NVME_SPIN_WAITS.load(Ordering::Relaxed),
+        NVME_HW_IRQ.load(Ordering::Relaxed)
     );
     if info.cfs {
         crate::kprintln!("  status:   controller fatal (CSTS.CFS)");
@@ -1367,6 +1676,39 @@ fn cmd_selftest() {
     }
 }
 
+fn cmd_irq(args: &[&str]) {
+    match args.first().copied() {
+        Some("off") => {
+            let did = with_dev(|d| unsafe {
+                let was = d.irq_mode != IrqMode::None;
+                d.disable_irq("nvme irq off");
+                was
+            })
+            .unwrap_or(false);
+            crate::kprintln!(
+                "nvme irq: {}",
+                if did { "masked; polling fallback active" } else { "already polled" }
+            );
+        }
+        Some("on") => {
+            let mode = with_dev(|d| unsafe {
+                d.enable_irq();
+                d.irq_mode
+            })
+            .unwrap_or(IrqMode::None);
+            match mode {
+                IrqMode::None => crate::kprintln!("nvme irq: no MSI/MSI-X; still polled"),
+                m => crate::kprintln!("nvme irq: {} re-enabled", m.as_str()),
+            }
+        }
+        Some("status") | None => print_info(),
+        Some(other) => {
+            crate::kprintln!("nvme irq: unknown subcommand '{}'", other);
+            crate::kprintln!("usage: nvme irq [on|off|status]");
+        }
+    }
+}
+
 /// Shell entry point, called with the arguments after `nvme`.
 pub fn command(args: &[&str]) {
     match args.first().copied() {
@@ -1374,6 +1716,7 @@ pub fn command(args: &[&str]) {
         Some("read") => cmd_read(&args[1..]),
         Some("write") => cmd_write(&args[1..]),
         Some("selftest") => cmd_selftest(),
+        Some("irq") => cmd_irq(&args[1..]),
         Some(other) => {
             crate::kprintln!("nvme: unknown subcommand '{}'", other);
             usage();
@@ -1383,5 +1726,5 @@ pub fn command(args: &[&str]) {
 }
 
 fn usage() {
-    crate::kprintln!("usage: nvme info | nvme read <lba> [count] | nvme write <lba> <byte> | nvme selftest");
+    crate::kprintln!("usage: nvme info | nvme read <lba> [count] | nvme write <lba> <byte> | nvme selftest | nvme irq [on|off|status]");
 }
