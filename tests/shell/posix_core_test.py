@@ -196,7 +196,10 @@ def main() -> int:
                 ('type echo; command -v /bin/shtool; eval "echo evaled"; f() { echo fn; }; type f',
                  ["echo is a shell builtin", "/bin/shtool", "evaled", "f is a function"], 0),
                 ("umask", ["0022"], 0),
-                ("exec /bin/shtool args x", ["no in-place exec"], 126),
+                ("exec /bin/shtool args x",
+                 ["ARG[0]=/bin/shtool", "ARG[1]=args", "ARG[2]=x"], 0),
+                ("export EXEC_TOKEN=exec-env; exec /bin/shtool getenv EXEC_TOKEN",
+                 ["exec-env"], 0),
                 ("nosuchcommand", [], 127),
             ]
             for script, needles, want in native_cases:

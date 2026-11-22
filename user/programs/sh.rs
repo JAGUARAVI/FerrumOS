@@ -4215,11 +4215,7 @@ impl Shell {
                 Flow::Normal
             }
             "." => self.builtin_source(args),
-            "exec" => {
-                self.err("exec: native ABI has no in-place exec (blocked; see docs/SHELL.md)");
-                self.status = 126;
-                Flow::Normal
-            }
+            "exec" => self.builtin_exec(args),
             _ => {
                 self.err(&format!("{}: builtin not implemented", name));
                 self.status = 2;
@@ -4467,6 +4463,63 @@ impl Shell {
         } else {
             0
         }
+    }
+
+    /// POSIX `exec`: replace this process image in place.  Redirections and
+    /// temporary assignments have already been applied by the caller.  On
+    /// success `SYS_EXEC` never returns; on failure the shell stays alive.
+    fn builtin_exec(&mut self, args: &[String]) -> Flow {
+        if args.is_empty() {
+            // `exec` with only redirections keeps the shell and succeeds.
+            self.status = 0;
+            return Flow::Normal;
+        }
+        // Minimal POSIX `exec -a NAME COMMAND ...` argv[0] override.
+        let mut argv0: Option<&str> = None;
+        let mut idx = 0usize;
+        if args[0] == "-a" && args.len() >= 3 {
+            argv0 = Some(args[1].as_str());
+            idx = 2;
+        }
+        let name = args[idx].clone();
+        if is_builtin_name(&name) || self.is_function(&name) {
+            self.err(&format!("exec: {}: builtin or function cannot replace the shell", name));
+            self.status = 126;
+            return Flow::Normal;
+        }
+        let path = match self.find_in_path(&name) {
+            Some(p) => p,
+            None => {
+                self.err(&format!("{}: not found", name));
+                self.status = 127;
+                return Flow::Normal;
+            }
+        };
+        let mut argv: Vec<String> = Vec::new();
+        argv.push(argv0.map(|s| s.to_string()).unwrap_or_else(|| name.clone()));
+        for a in &args[idx + 1..] {
+            argv.push(a.clone());
+        }
+        let env = self.exported_env();
+        let mut av: Vec<ExecString> = Vec::new();
+        for a in &argv {
+            av.push(ExecString {
+                ptr: a.as_ptr() as usize,
+                len: a.len(),
+            });
+        }
+        let mut ev: Vec<ExecString> = Vec::new();
+        for e in &env {
+            ev.push(ExecString {
+                ptr: e.as_ptr() as usize,
+                len: e.len(),
+            });
+        }
+        let rc = exec(path.as_bytes(), &av, &ev);
+        // SYS_EXEC returns only on failure; the old image is still intact.
+        self.err(&format!("exec: {}: cannot execute ({})", name, rc));
+        self.status = 126;
+        Flow::Normal
     }
 
     fn builtin_type(&mut self, args: &[String]) {

@@ -10,7 +10,8 @@ its loadable-builtin `.so` ABI are separately proven through the Linux ABI
 * every syscall enters through `int 0x80` and the native syscall table
   (`Task.abi == 0`);
 * it is a real lexer/parser/expander/executor, not a wrapper around bash,
-  dash or BusyBox.
+  dash or BusyBox; `exec` replaces the native image in place through
+  `SYS_EXEC`.
 
 This is **not** bash/zsh parity, not an interactive login shell and not a
 plugin host.  The matrix below is deliberately conservative.
@@ -73,7 +74,7 @@ pipelines, redirections, heredocs, background `&` + `wait`, and `cd`+`PWD`.
 | Tilde | `~` and `~/...` via `HOME` (not `~user`) |
 | Builtins | `:`, `.`, `break`, `continue`, `cd`, `pwd`, `echo`, `printf`, `export`, `unset`, `set`, `shift`, `test`, `[`, `eval`, `exit`, `return`, `read`, `umask`, `type`, `command`, `wait`, `true`, `false` |
 | External programs | native ELF only, PATH search, argv/envp, inherited stdio |
-| `exec` | documented error (status 126): the native ABI has no in-place exec |
+| `exec` | in-place native image replacement via `SYS_EXEC` with argv/envp; external native ELF only (status 126/127 on failure; builtins/functions cannot replace the shell) |
 
 ### Partial / deliberately approximate
 
@@ -105,18 +106,17 @@ These are **not** faked and are not claimed as compatibility:
   control: `/dev/tty` is `ENXIO`, there is no `tcsetpgrp`/`tcgetpgrp`, no
   foreground process-group field and no `SIGTSTP` delivery to a stopped
   process group.  `sh -i` is therefore a plain line reader.
-* **Native in-place `exec`**: there is no native `execve`; `exec` prints
-  `exec: native ABI has no in-place exec (blocked; see docs/SHELL.md)` and
-  exits 126.
-* **Linux ELF children**: a native shell task cannot run dash, BusyBox,
-  coreutils or any other Linux-ABI ELF as a child.  The exact missing bridge:
-  `SYS_SPAWN_EX` calls `user::spawn_env`, which loads a static native ET_EXEC
-  at `USER_BASE + 4 MiB` and creates a task with `abi = 0`; it rejects
-  `PT_INTERP`/dynamic images and has no way to request `linux::spawn` or an
-  `abi = 1` child.  There is also no fork/execve, no cross-ABI task
-  inheritance and no ABI switch at exec.  Running dash requires the existing
-  `linux`/`linux-dyn` path or a static Linux launcher, as `make test-linux`
-  and `make test-shell` do for the oracle side only.
+* **Native in-place `exec`**: implemented through `SYS_EXEC` (56) for
+  external native ELF files, with argv/envp and non-`FD_CLOEXEC` descriptor
+  survival.  Builtin and function names cannot replace the shell (status 126),
+  and a failed exec leaves the old image runnable.
+* **Linux ELF children**: `SYS_SPAWN_LINUX` (57) exists and runs static
+  glibc, the compat fixture and dynamic PIE dash through the Linux ABI
+  (`make test-native-linux`).  The shell does not yet choose it automatically
+  when an external file is a non-native ELF: `find_in_path`/`spawn_native`
+  still use `SYS_SPAWN_EX`, which loads only static native ET_EXEC.  There is
+  no native fork/vfork, and native `SYS_KILL` to a Linux child does not
+  deliver POSIX signals.
 * **`trap` / signals**: no trap table, no `SIGINT`/`SIGTERM` shell handling,
   no `kill` builtin.  Native `SYS_KILL` exists but the shell does not expose
   signals.
