@@ -103,6 +103,10 @@ expect:(?i)(ffs2|ferrumfs|/disk|Filesystem)
 run /bin/free
 expect:(?i)Mem:
 
+# Native process listing.
+run /bin/ps
+expect:(?i)(PID|init|shell)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
