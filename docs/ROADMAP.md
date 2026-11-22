@@ -334,3 +334,37 @@ before/after measurements on the same workload; no unmeasured claim.
 Rules: benchmark before/after with `tests/perf/run_bench.py` or a focused
 harness; report median/range, TCG vs KVM, workload and cache state. A performance
 change that cannot be measured is not merged.
+
+## User-directed refinement backlog (2026-11-22)
+
+These are active priorities added by the project owner.  Each runs in an
+isolated worktree and merges only after its own gate, evidence and honest gaps
+are recorded in `AGENT_LEDGER.md`.
+
+1. **Graphics/GPU support:** go beyond KMS dumb buffers toward virgl/virtio-gpu
+   3D contexts or a documented software GBM/EGL/GLES path; probe the available
+   QEMU/host backends first and never claim hardware acceleration without
+   evidence.
+2. **Default desktop: end4-dots-inspired:** a polished, opinionated native
+   Wayland desktop theme/layout (dark palette, rounded floating windows, top
+   bar/workspaces, dock, launcher, wallpaper, keybind help) built on
+   `user/desktop/`, with QMP screenshots.  It is inspired by the end4 Hyprland
+   dotfiles, not a Hyprland/Hyprland-plugin port.
+3. **Modern audio:** multi-stream software mixing, per-channel volume/mute,
+   format/rate negotiation and control ioctls on the HDA path, with WAV/QEMU
+   evidence.  No ALSA/Pulse claim until an ABI exists.
+4. **Firefox/Zen:** continue the real Gecko path; the merged native TLS/HTTP2
+   and page cache remove transport/memory blockers, but GTK/Wayland, NSS
+   profile/trust, D-Bus/logind, fonts, sandbox/namespaces and image size remain.
+5. **Complete Linux ABI:** audit every syscall against the live dispatch and
+   implement the highest-value missing calls for toolkits/browsers; publish the
+   matrix and keep unsupported calls explicit.
+6. **Native ABI performance:** research new native syscalls (batched/completion
+   rings, vDSO expansion, zero-copy I/O, page-cache hits) and require
+   before/after measurements on the same workload.
+7. **USB 3:** SuperSpeed root-port/hub/device handling on xHCI where QEMU can
+   expose it; document unavailable USB3 link/device cases and keep USB 2.0
+   HID/BOT behavior green.
+8. **Optimization research:** profile boot/syscalls/FS/network/render paths,
+   land only measured, low-risk improvements, and record TCG vs KVM/real
+   hardware limitations.
