@@ -184,7 +184,7 @@ sync
 | PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
 | RTC (CMOS), ACPI S5 poweroff, reset | working |
 | Shell with history, redraw, `^C`/`^L` | working |
-| Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; native interactive job control merged; line editing/persistent history in progress ([docs/SHELLS.md](docs/SHELLS.md)) |
+| Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; native interactive job control, arrow-key line editing and persistent history merged ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
 | Graphical desktop (window manager, terminal, files, monitor, about) | working — legacy ring-3 `gui` command, `make test-gui` |
 | Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
@@ -380,6 +380,7 @@ make test-largefile       # 300 MiB FFS2 file + host fsck/persistence
 make test-audio           # Intel HDA WAV capture
 make test-pkg             # .fpkg install/list/remove
 make test-dbus            # native D-Bus broker/client/selftest
+make test-shell-edit      # native sh line editor + persistent history
 make test-ipv6            # ::1 ICMPv6/UDP/TCP + AF_INET6
 ```
 

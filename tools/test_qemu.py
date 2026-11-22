@@ -292,6 +292,17 @@ class SerialLink:
         with self.lock:
             return strip_ansi(bytes(self.raw[start:]))
 
+    def settle(self, quiet: float = 0.10, limit: float = 1.0) -> str:
+        """Drain trailing output/prompt before sending the next command.
+
+        TCG serial can deliver a prompt and the previous command's output in
+        separate chunks.  If the next case starts immediately, it can mistake
+        a stale prompt for its own completion.  Wait for a quiet window first;
+        the per-case timeout/assertions are unchanged.
+        """
+        mark = self.mark()
+        return self.wait_quiet(quiet, start=mark, limit=limit)
+
     def close(self) -> None:
         if self.closed:
             return
@@ -596,6 +607,7 @@ def run_case(link: SerialLink, case: Case, timeout: float) -> Result:
         return res
 
     if case.kind == "send":
+        link.settle()
         mark = link.mark()
         link.send(case.text, newline=True)
         output = link.wait_quiet(0.4, start=mark)
@@ -607,6 +619,7 @@ def run_case(link: SerialLink, case: Case, timeout: float) -> Result:
             res.status = "PASS"
         return res
 
+    link.settle()
     mark = link.mark()
     link.send(case.text, newline=True)
     matched, eof, output = link.wait_for(
@@ -756,8 +769,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         session.start()
         assert session.serial is not None and session.monitor is not None
 
+        boot_timeout = (args.boot_timeout if args.boot_timeout is not None
+                        else args.timeout)
         matched, eof, boot_out = session.serial.wait_for(
-            prompt, 0, timeout=args.timeout)
+            prompt, 0, timeout=boot_timeout)
         log.append("### boot output")
         log.append(boot_out)
         if not matched:
@@ -768,7 +783,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             raise HarnessError(
                 ("kernel panic during boot: " + panic) if panic else
                 ("guest exited during boot" if eof else
-                 f"boot prompt not seen within {args.timeout:g}s"))
+                 f"boot prompt not seen within {boot_timeout:g}s"))
         print("boot prompt seen", flush=True)
 
         results = execute_cases(session.serial, cases, args.timeout, log)
@@ -857,6 +872,8 @@ MOCK_RESPONSES = {
     "run /bin/wc /etc/version": "1 3 24 /etc/version",
     "run /bin/head -n 1 /etc/version": "FerrumOS 0.1",
     "run /bin/grep FerrumOS /etc/os-release": "NAME=\"FerrumOS\"",
+    "run /bin/cat /etc/version": "FerrumOS 0.1",
+    "run /bin/tail -n 1 /etc/version": "FerrumOS 0.1",
     "run /bin/umount /nonexistent": "umount: failed",
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
@@ -1241,6 +1258,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--timeout", type=float, default=120.0, metavar="SECONDS",
                    help="per-step timeout for boot prompt / each command "
                         "(default: 120)")
+    p.add_argument("--boot-timeout", type=float, default=None, metavar="SECONDS",
+                   help="optional separate boot-prompt timeout (defaults to "
+                        "--timeout); command timeouts stay at --timeout")
     p.add_argument("--log", metavar="PATH",
                    help="write the full transcript here "
                         "(default: build/qemu-test.log)")

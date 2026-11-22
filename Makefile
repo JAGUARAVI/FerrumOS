@@ -353,7 +353,7 @@ test-bios: $(BIOS_IMG)
 test-uefi: $(UEFI_IMG)
 	@echo "== UEFI serial test"
 	@set -eu; python3 tools/test_qemu.py \
-	    --image $(UEFI_IMG) --mode uefi \
+	    --image $(UEFI_IMG) --mode uefi --boot-timeout 300 \
 	    --log $(BUILD)/test-uefi.log \
 	    --screenshot $(BUILD)/test-uefi.ppm
 

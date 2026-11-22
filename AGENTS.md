@@ -70,7 +70,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
+  `make test-nativeabi`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`,
@@ -223,9 +223,9 @@ The user's explicit steering for this repository:
   A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/
   timerfd and `sendfile` on the dynamic fd table. Native PTY/session/signal
   and interactive job control (`jobs`/`fg`/`bg`/`kill %n`, Ctrl-Z,
-  `wait_status`) are merged (A55/A65); line editing and persistent history
-  are the next shell gap. Shell research: `docs/SHELLS.md`; process ABI:
-  `docs/PROCESS_ABI.md`.
+  `wait_status`) and the TTY line editor/persistent history (A88) are merged;
+  arrays/`[[`, process substitution and traps remain. Shell research:
+  `docs/SHELLS.md`; process ABI: `docs/PROCESS_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. The shipping browser is

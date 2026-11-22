@@ -131,6 +131,12 @@ expect:(?i)ferrum
 run /bin/grep FerrumOS /etc/os-release
 expect:FerrumOS
 
+# Native cat/tail.
+run /bin/cat /etc/version
+expect:(?i)ferrum
+run /bin/tail -n 1 /etc/version
+expect:(?i)ferrum
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
