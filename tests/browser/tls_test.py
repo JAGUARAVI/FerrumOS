@@ -356,7 +356,7 @@ def run(args) -> int:
             sess.serial.type_text(cmd.encode() + b"\n", delay=0.012)
             mark = f"TLS-SERVER-READY port={port}".encode()
             try:
-                until(mark, timeout=90)
+                until(mark, timeout=args.timeout)
             except bt.Fail as exc:
                 raise bt.Fail(f"tls fixture {name} did not start: {exc}")
         note(f"started {len(specs)} in-guest HTTPS/HTTP fixtures")

@@ -175,7 +175,7 @@ def run(args) -> int:
             sess.serial.type_text(cmd.encode() + b"\n", delay=0.012)
             mark = f"H2-SERVER-READY port={port}".encode()
             try:
-                sess.serial.read_until(mark, timeout=90)
+                sess.serial.read_until(mark, timeout=args.timeout)
             except bt.Fail as exc:
                 raise bt.Fail(f"h2 fixture {name} did not start: {exc}")
         note(f"started {len(specs)} in-guest HTTP/2/TLS fixtures")
