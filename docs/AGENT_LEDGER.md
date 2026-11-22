@@ -11,7 +11,8 @@ Active (not yet merged, no ledger row until a tested commit arrives):
 GTK/WebKit/D-Bus/NSS feasibility (`gtk`), native desktop/toolkit (`desktop`),
 HTTP/2 browser transport (`http2`), Rust virtio-blk/virtio-net drivers
 (`virtio`), the file-backed page-cache/demand-mapping stream (`pagecache`),
-the native D-Bus broker/client (`dbus`), and SMP/AP bring-up (`smp`).  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
+the native D-Bus broker/client (`dbus`), SMP/AP bring-up (`smp`), and native
+shell line editing/persistent history (`shell2`).  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
 paging/COW, native Wayland, shell job control, IPv6 loopback, modern Linux
 ABI, Intel HDA, `.fpkg`, user/group NSS, `id`/`whoami`, base files,
 coreutils and edge/one-shot epoll work are merged.
