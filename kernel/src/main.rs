@@ -57,6 +57,7 @@ mod native_sig;
 mod pipe;
 mod pidfd;
 mod pmm;
+mod procfs;
 mod pty;
 mod pageref;
 mod random;

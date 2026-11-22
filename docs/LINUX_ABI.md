@@ -665,6 +665,29 @@ A second engine is proven the same way: **Boa 0.21.1** (static glibc,
 regression. Boa is larger but has broader language coverage; QuickJS is the
 smaller embedding candidate. Neither is embedded in the in-tree browser yet.
 
+## Read-only `/proc` compatibility layer
+
+Linux tasks now resolve a bounded set of synthetic `/proc` paths without
+creating VFS nodes: `/proc/self/{status,stat,statm,cmdline,maps,limits,fd}`,
+`/proc/self/fd/N`, `/proc/self/{exe,cwd,root}`, `/proc/meminfo`,
+`/proc/cpuinfo`, `/proc/version`, `/proc/uptime`, `/proc/loadavg`,
+`/proc/{mounts,self/mounts,self/mountinfo,filesystems,stat}` and
+`/proc/<pid>/{status,stat,statm,cmdline,maps,limits}` including
+`/proc/1/status` for the root kernel task.
+
+Data is generated at read time from the scheduler, credentials, fd table,
+live VMAs/page tables, PMM, mount table, CPUID and PIT.  `VmSize` is the sum of
+tracked VMA lengths and `VmRSS` is a present-USER-page walk (not an LRU
+statistic).  Unknown `/proc` paths return `ENOENT`; synthetic files report
+`st_size = 0` like Linux procfs, so `SEEK_END` is zero while `SEEK_SET`/short
+reads work normally.  The layer is read-only, allocates nothing in the syscall
+path, has no writable sysctls/namespaces/cgroups, and no
+`kcore`/`pagemap`/`smaps`/`environ`/`auxv`.  `loadavg` is explicitly synthetic
+`0.00` for the three averages; only its runnable/total pair and last pid are
+live.  See `docs/PROCFS.md` for the full matrix, placeholders and gaps.
+`tests/linux/proc_probe.c` (static glibc, injected by `abi_test.py`) prints
+`PROC-OK` and per-area markers in `make test-linux`.
+
 ## Reproduce
 
 ```sh

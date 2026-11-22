@@ -1061,6 +1061,12 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         let src = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
         sched::inherit_fd_table(src, t);
     }
+    // `name` is the VFS path at the shell/loader entry point.  Record it only
+    // for a successfully created task so /proc/self/exe and cmdline describe
+    // this process, not a failed spawn attempt.
+    if name.starts_with('/') {
+        record_exe_path(name);
+    }
     cpu::restore_flags(flags);
     Ok(pid)
 }
@@ -2015,6 +2021,45 @@ unsafe fn dev_write(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
     crate::devfs::write(id, acc, pml4, ptr, len)
 }
 
+/// Read a synthetic `/proc` file through a bounded stack buffer.  Each call
+/// generates at most 8 KiB and returns a short read; the next call resumes at
+/// the advanced description offset.
+unsafe fn read_proc_open(
+    open: *mut fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+    explicit_offset: Option<u64>,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
+        return EBADF as i64;
+    }
+    let want = len.min(crate::procfs::read_limit());
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 8192];
+    let off = explicit_offset.unwrap_or((*open).offset);
+    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+    let buf = stack_buf(&mut raw, want);
+    let n = match crate::procfs::read(entry, off, buf) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if n > 0 {
+        if write_user(pml4, ptr, &buf[..n]).is_err() {
+            return EFAULT as i64;
+        }
+        if explicit_offset.is_none() {
+            let Some(next) = off.checked_add(n as u64) else {
+                return EINVAL as i64;
+            };
+            (*open).offset = next;
+        }
+    }
+    n as i64
+}
+
 unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -2024,6 +2069,7 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
     if !open.is_null() {
         let ret = match (*open).kind {
             crate::pipe::FD_FILE => read_file_open(open, pml4, ptr, len, None),
+            crate::procfs::FD_PROCFS => read_proc_open(open, pml4, ptr, len, None),
             crate::pipe::FD_DEV => dev_read(open, pml4, ptr, len),
             crate::pipe::FD_PIPE_READ => {
                 let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
@@ -2151,6 +2197,8 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
         }
     } else if kind == crate::pipe::FD_FILE {
         unsafe { read_file_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
+    } else if kind == crate::procfs::FD_PROCFS {
+        unsafe { read_proc_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
     } else {
         ESPIPE as i64
     };
@@ -3565,7 +3613,52 @@ fn fill_stat_info(st: &mut [u8; 144], info: &crate::mount::StatInfo) {
     fill_stat_times(st, info.atime, info.mtime, info.ctime);
 }
 
+fn fill_proc_stat(st: &mut [u8; 144], s: &crate::procfs::Stat) {
+    fill_stat(st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
+    // Synthetic proc entries have no persistent timestamps.
+    fill_stat_times(st, 0, 0, 0);
+}
+
+unsafe fn write_proc_stat(
+    pml4: u64,
+    ptr: u64,
+    entry: crate::procfs::Entry,
+    follow: bool,
+) -> i64 {
+    let s = crate::procfs::stat(entry, follow);
+    let mut st = [0u8; 144];
+    fill_proc_stat(&mut st, &s);
+    if write_user(pml4, ptr, &st).is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+unsafe fn write_proc_statx(
+    pml4: u64,
+    ptr: u64,
+    entry: crate::procfs::Entry,
+    follow: bool,
+) -> i64 {
+    let s = crate::procfs::stat(entry, follow);
+    let mut stx = [0u8; 256];
+    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    stx[16..20].copy_from_slice(&s.nlink.max(1).to_le_bytes());
+    stx[20..24].copy_from_slice(&s.uid.to_le_bytes());
+    stx[24..28].copy_from_slice(&s.gid.to_le_bytes());
+    stx[28..30].copy_from_slice(&(s.mode as u16).to_le_bytes());
+    stx[32..40].copy_from_slice(&s.ino.to_le_bytes());
+    stx[40..48].copy_from_slice(&s.size.to_le_bytes());
+    stx[48..56].copy_from_slice(&s.size.div_ceil(512).to_le_bytes());
+    if write_user(pml4, ptr, &stx).is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
 const O_CREAT: u64 = 0x40;
+const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
 const O_NONBLOCK: u64 = 0x800;
@@ -3617,8 +3710,13 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     }
     if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
         if let Ok(nfd) = rest.parse::<i32>() {
+            if flags & O_NOFOLLOW != 0 {
+                return ELOOP as i64;
+            }
             let table = fd_table();
-            if table.is_null() { return EBADF as i64; }
+            if table.is_null() || !unsafe { fdtable::is_valid(table, nfd) } {
+                return ENOENT as i64;
+            }
             let cloexec = flags & O_CLOEXEC != 0;
             return match unsafe {
                 fdtable::dup_from(table, nfd, fdtable::FD_MIN_ALLOC, cloexec)
@@ -4458,48 +4556,46 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
     ret
 }
 
-unsafe fn make_proc_file(path: &str, data: &[u8]) -> Option<u16> {
-    let parent = match path.rfind('/') { Some(i) if i > 0 => &path[..i], _ => "/" };
-    let _ = crate::vfs::mkdir_p(parent);
-    let idx = match crate::vfs::lookup(path) {
-        Some(i) => i,
-        None => crate::vfs::create_file_p(path).ok()?,
-    };
-    let _ = crate::vfs::write_node(idx, data);
-    Some(idx)
+/// Executable path recorded by the most recent Linux `execve`/spawn.  This is
+/// the live source for `/proc/self/exe`, `cmdline` and the process name; argv
+/// and environ are not retained by the kernel.
+pub(crate) fn proc_exe_path() -> &'static [u8] {
+    unsafe {
+        if LINUX_EXE_PATH_LEN == 0 {
+            return &[];
+        }
+        core::slice::from_raw_parts(
+            core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8,
+            LINUX_EXE_PATH_LEN,
+        )
+    }
 }
 
-unsafe fn open_proc_file(pml4: u64, path: &str, flags: u64) -> Option<i64> {
-    if path != "/proc/self/maps" && path != "/proc/self/stat"
-        && path != "/proc/mounts" && path != "/proc/self/mounts"
-        && path != "/proc/filesystems" && path != "/proc/stat"
-        && path != "/proc/self/mountinfo" && path != "/proc/pagecache"
-    {
-        return None;
+/// Sum of the tracked VMA lengths for one address space.  This is the
+/// `/proc/pid/status` VmSize estimate: it is the same bounded table the fault
+/// path uses, not a reverse-map or page-cache walk.
+pub(crate) fn proc_vm_size(pml4: u64) -> u64 {
+    let mut total = 0u64;
+    unsafe {
+        for i in 0..VMA_MAX {
+            let v = VMAS[i];
+            if v.used && v.pml4 == pml4 && v.end > v.start {
+                total = total.saturating_add(v.end - v.start);
+            }
+        }
     }
-    let t = sched::current();
-    if t.is_null() { return Some(ENOENT as i64); }
-    let mut content = alloc::vec::Vec::new();
-    if path == "/proc/mounts" || path == "/proc/self/mounts" {
-        content.extend_from_slice(b"/dev/disk / ferrumfs rw,relatime 0 0\n");
-        content.extend_from_slice(b"tmpfs /tmp tmpfs rw 0 0\n");
-    } else if path == "/proc/self/mountinfo" {
-        content.extend_from_slice(b"1 0 0:1 / / rw - ferrumfs /dev/disk rw\n");
-    } else if path == "/proc/filesystems" {
-        content.extend_from_slice(b"nodev\tsysfs\nnodev\ttmpfs\nnodev\tproc\n\text4\n");
-    } else if path == "/proc/pagecache" {
-        let s = crate::vfs::pagecache_stats();
-        let line = alloc::format!(
-            "capacity_pages={} resident_pages={} dirty_pages={} mapped_refs={} \
-removed_pages={} hits={} misses={} readahead={} evictions={} \
-invalidations={} writebacks={} write_errors={}\n",
-            s.capacity_pages, s.resident_pages, s.dirty_pages, s.mapped_refs,
-            s.removed_pages, s.hits, s.misses, s.readahead, s.evictions,
-            s.invalidations, s.writebacks, s.write_errors);
-        content.extend_from_slice(line.as_bytes());
-    } else if path == "/proc/stat" {
-        content.extend_from_slice(b"cpu  0 0 0 0 0 0 0 0 0 0\nbtime 0\n");
-    } else if path == "/proc/self/maps" {
+    total
+}
+
+/// Emit `/proc/pid/maps` from the live VMA table into a bounded sink.  Keeping
+/// this in `linux.rs` gives the generator direct access to the private VMA
+/// metadata without copying it to a second global.
+pub(crate) fn proc_emit_maps(
+    pml4: u64,
+    linux_mm: bool,
+    out: &mut crate::procfs::Sink,
+) {
+    if linux_mm {
         // glibc 2.39 pthread_getattr_np finds the initial thread's stack by
         // locating the /proc/self/maps line that contains __libc_stack_end
         // (the initial %rsp, inherited by fork children).  The real stack
@@ -4507,73 +4603,127 @@ invalidations={} writebacks={} write_errors={}\n",
         // current task's live %rsp makes a forked child's lookups fail.
         let lo = STACK_MAP_BASE;
         let hi = STACK_MAP_BASE + STACK_SIZE;
-        let line = alloc::format!("{:x}-{:x} rw-p 00000000 00:00 0 [stack]\n", lo, hi);
-        content.extend_from_slice(line.as_bytes());
-        let line = alloc::format!("{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
-            HIGH_END - 0x2000, HIGH_END - 0x1000);
-        content.extend_from_slice(line.as_bytes());
-        // Report the tracked VMAs in address order.  This is not a page-cache
-        // or reverse-map walk: it is the same bounded table the fault path
-        // uses, which keeps `/proc/self/maps` coherent with demand paging.
-        let mut order: alloc::vec::Vec<(u64, usize)> = alloc::vec::Vec::new();
-        if order.try_reserve_exact(VMA_MAX).is_ok() {
-            for i in 0..VMA_MAX {
-                let v = VMAS[i];
-                if !v.used || v.pml4 != pml4 { continue; }
-                // The synthetic [stack] line above is authoritative and glibc
-                // relies on its exact location.
-                if v.start == STACK_MAP_BASE
-                    && v.end == STACK_MAP_BASE + STACK_SIZE
-                {
-                    continue;
-                }
-                order.push((v.start, i));
-            }
-            order.sort_by_key(|e| e.0);
-            for &(_, i) in order.iter() {
-                let v = VMAS[i];
-                let r = if v.readable { 'r' } else { '-' };
-                let w = if v.writable { 'w' } else { '-' };
-                let x = if v.exec { 'x' } else { '-' };
-                let p = if v.shared || v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
-                let mut pb = [0u8; 192];
-                let name: &str = if v.kind == VMA_FILE {
-                    let n = crate::vfs::path_string(v.node, &mut pb);
-                    core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
-                } else if v.kind == VMA_MEMFD {
-                    "[memfd]"
-                } else if v.kind == VMA_ANON_SHARED {
-                    "[anon-shared]"
-                } else {
-                    "[anon]"
-                };
-                let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
-                    v.file_off
-                } else {
-                    0
-                };
-                let line = alloc::format!(
-                    "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
-                    v.start, v.end, r, w, x, p, off, name);
-                content.extend_from_slice(line.as_bytes());
-            }
-        }
-    } else {
-        let pid = sched::current_tgid();
-        let comm = core::str::from_utf8(&(*t).name).unwrap_or("ferrum");
-        let line = alloc::format!("{} ({}) S {} 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n", pid, comm, (*t).parent);
-        content.extend_from_slice(line.as_bytes());
+        out.line(format_args!("{:x}-{:x} rw-p 00000000 00:00 0 [stack]\n", lo, hi));
+        out.line(format_args!(
+            "{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
+            HIGH_END - 0x2000,
+            HIGH_END - 0x1000
+        ));
     }
-    let idx = make_proc_file(path, &content)?;
+    // Report the tracked VMAs in address order.  This is not a page-cache or
+    // reverse-map walk: it is the same bounded table the fault path uses,
+    // which keeps `/proc/self/maps` coherent with demand paging.
+    let mut order = [0u16; VMA_MAX];
+    let mut n = 0usize;
+    unsafe {
+        for i in 0..VMA_MAX {
+            let v = VMAS[i];
+            if !v.used || v.pml4 != pml4 {
+                continue;
+            }
+            // The synthetic [stack] line above is authoritative and glibc
+            // relies on its exact location.
+            if linux_mm
+                && v.start == STACK_MAP_BASE
+                && v.end == STACK_MAP_BASE + STACK_SIZE
+            {
+                continue;
+            }
+            order[n] = i as u16;
+            n += 1;
+        }
+        order[..n].sort_unstable_by_key(|&i| unsafe { VMAS[i as usize].start });
+        for &i in order[..n].iter() {
+            let v = VMAS[i as usize];
+            // Stop formatting once the caller's fixed response buffer is
+            // full; the read loop resumes at this logical stream offset.
+            if out.is_full() {
+                break;
+            }
+            let r = if v.readable { 'r' } else { '-' };
+            let w = if v.writable { 'w' } else { '-' };
+            let x = if v.exec { 'x' } else { '-' };
+            let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
+            let mut pb = [0u8; 192];
+            let name: &str = if v.kind == VMA_FILE {
+                let n = crate::vfs::path_string(v.node, &mut pb);
+                core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
+            } else if v.kind == VMA_MEMFD {
+                "[memfd]"
+            } else if v.kind == VMA_ANON_SHARED {
+                "[anon-shared]"
+            } else {
+                "[anon]"
+            };
+            let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
+                v.file_off
+            } else {
+                0
+            };
+            out.line(format_args!(
+                "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
+                v.start, v.end, r, w, x, p, off, name
+            ));
+        }
+    }
+}
+
+unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
+    if !crate::procfs::is_proc_path(path) {
+        return None;
+    }
+    let Some(entry) = crate::procfs::resolve(path) else {
+        return Some(ENOENT as i64);
+    };
+    if crate::procfs::is_link(entry) {
+        // readlink(2) is the supported access path for the synthetic links;
+        // open-through of /proc/self/exe is not implemented.
+        return Some(if flags & O_NOFOLLOW != 0 {
+            ELOOP as i64
+        } else {
+            ENOENT as i64
+        });
+    }
+    let access = (flags as u32) & fdtable::O_ACCMODE;
+    if access != 0 {
+        return Some(EACCES as i64);
+    }
+    if flags & O_DIRECTORY != 0 && !crate::procfs::is_dir(entry) {
+        return Some(ENOTDIR as i64);
+    }
+    if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
+        // Proc entries are synthetic and read-only; they are never created or
+        // truncated through open(2).
+        return Some(EACCES as i64);
+    }
+    if entry.pid > u16::MAX as u32 {
+        return Some(ENOENT as i64);
+    }
     let table = fd_table();
-    if table.is_null() { return Some(ENOMEM as i64); }
+    if table.is_null() {
+        return Some(ENOMEM as i64);
+    }
     let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
-    let open = fdtable::open_new(crate::pipe::FD_FILE, 0, idx, status);
-    if open.is_null() { return Some(ENOMEM as i64); }
-    let cloexec = if flags & O_CLOEXEC != 0 { fdtable::FD_CLOEXEC } else { 0 };
+    let open = fdtable::open_new(
+        crate::procfs::FD_PROCFS,
+        entry.kind,
+        entry.pid as u16,
+        status,
+    );
+    if open.is_null() {
+        return Some(ENOMEM as i64);
+    }
+    let cloexec = if flags & O_CLOEXEC != 0 {
+        fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
     Some(match fdtable::alloc(table, open, cloexec, fdtable::FD_MIN_ALLOC) {
         Ok(fd) => fd as i64,
-        Err(e) => { fdtable::open_put(open); fd_err(e) }
+        Err(e) => {
+            fdtable::open_put(open);
+            fd_err(e)
+        }
     })
 }
 
@@ -4590,45 +4740,25 @@ fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size:
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = match unsafe { read_at_path(pml4, dirfd, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else { return EINVAL as i64; };
-    if path == "/proc/self/exe" {
-        unsafe {
-            let len = LINUX_EXE_PATH_LEN;
-            if len == 0 { return ENOENT as i64; }
-            let copy = len.min(size as usize);
-            if copy == 0 { return EINVAL as i64; }
-            let data = core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, copy);
-            if write_user(pml4, buf_ptr, data).is_err() { return EFAULT as i64; }
-            return copy as i64;
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        if !crate::procfs::is_link(entry) {
+            return EINVAL as i64;
         }
-    }
-    if path == "/proc/self/cwd" || path == "/proc/self/root" {
-        let target = b"/";
-        let copy = target.len().min(size as usize);
-        if copy == 0 { return EINVAL as i64; }
-        if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() { return EFAULT as i64; }
+        let mut target = [0u8; 512];
+        let Some(len) = crate::procfs::link_target(entry, &mut target) else {
+            return ENOENT as i64;
+        };
+        if size == 0 {
+            return EINVAL as i64;
+        }
+        let copy = len.min(size as usize);
+        if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() {
+            return EFAULT as i64;
+        }
         return copy as i64;
-    }
-    if let Some(rest) = path.strip_prefix("/proc/self/fd/") {
-        if let Ok(nfd) = rest.parse::<i32>() {
-            let Some(open) = (unsafe { Some(fd_open(nfd)) }).filter(|p| !p.is_null()) else { return ENOENT as i64; };
-            let kind = unsafe { (*open).kind };
-            let node = unsafe { (*open).node };
-            unsafe { fdtable::open_put(open) };
-            if kind == crate::pipe::FD_FILE {
-                let mut pb = [0u8; 256];
-                let n = unsafe { crate::vfs::path_string(node, &mut pb) };
-                let copy = n.min(size as usize);
-                if copy == 0 { return EINVAL as i64; }
-                if unsafe { write_user(pml4, buf_ptr, &pb[..copy]) }.is_err() { return EFAULT as i64; }
-                return copy as i64;
-            }
-            let target = b"anon_inode:[memfd]";
-            let copy = target.len().min(size as usize);
-            if copy == 0 { return EINVAL as i64; }
-            if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() { return EFAULT as i64; }
-            return copy as i64;
-        }
-        return ENOENT as i64;
     }
     // Follow the path without expanding the final component, then read the
     // link target.  Regular files and directories are EINVAL, missing paths
@@ -4695,30 +4825,11 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
         return EINVAL as i64;
     };
-    if path == "/proc/self/exe" {
-        let mut st = [0u8; 144];
-        let len = unsafe { LINUX_EXE_PATH_LEN };
-        fill_stat(&mut st, 0o120777, len as u64, 1, 0, 0, 1);
-        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
-            return EFAULT as i64;
-        }
-        return 0;
-    }
-    if path == "/proc/self/cwd" || path == "/proc/self/root" {
-        let mut st = [0u8; 144];
-        fill_stat(&mut st, 0o120777, 1, 2, 0, 0, 1);
-        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
-            return EFAULT as i64;
-        }
-        return 0;
-    }
-    if path.starts_with("/proc/") {
-        let mut st = [0u8; 144];
-        fill_stat(&mut st, 0o100644, 4096, 3, 0, 0, 1);
-        if unsafe { write_user(pml4, r.rsi, &st) }.is_err() {
-            return EFAULT as i64;
-        }
-        return 0;
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        return unsafe { write_proc_stat(pml4, r.rsi, entry, true) };
     }
     let idx = match unsafe { crate::vfs::lookup_result(path) } {
         Ok(i) => i,
@@ -4787,6 +4898,11 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
         let id = unsafe { (*open).pipe };
         unsafe {
             match kind {
+                crate::procfs::FD_PROCFS => {
+                    let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+                    let s = crate::procfs::stat(entry, false);
+                    fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
+                }
                 crate::pipe::FD_FILE => {
                     if !fdtable::file_node_valid(open) {
                         fdtable::open_put(open);
@@ -5333,6 +5449,13 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
     if r.r10 & !AT_SYMLINK_NOFOLLOW != 0 {
         return EINVAL as i64;
     }
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        let follow = r.r10 & AT_SYMLINK_NOFOLLOW == 0;
+        return unsafe { write_proc_stat(pml4, r.rdx, entry, follow) };
+    }
     let idx = match if r.r10 & AT_SYMLINK_NOFOLLOW != 0 {
         unsafe { crate::vfs::lookup_nofollow_result(path) }
     } else {
@@ -5386,6 +5509,12 @@ fn sys_access(r: &LinuxRegs) -> i64 {
         return EINVAL as i64;
     };
     let want = r.rsi as u8 & 7;
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        return crate::procfs::access(entry, want);
+    }
     match unsafe { crate::vfs::check_path_access(path, want) } {
         Ok(()) => 0,
         Err(e) => crate::mount::errno(e),
@@ -5418,6 +5547,34 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
         };
         unsafe { fdtable::open_put(open) };
         return ret;
+    }
+    if kind == crate::procfs::FD_PROCFS {
+        // Synthetic proc files report st_size = 0 like Linux procfs, so
+        // SEEK_END resolves to zero.  SEEK_SET/SEEK_CUR are real offsets.
+        let cur = unsafe { (*open).offset };
+        if cur > i64::MAX as u64 {
+            unsafe { fdtable::open_put(open) };
+            return EINVAL as i64;
+        }
+        let base = match r.rdx {
+            0 => 0i64,
+            1 => cur as i64,
+            2 => 0,
+            _ => {
+                unsafe { fdtable::open_put(open) };
+                return EINVAL as i64;
+            }
+        };
+        let next = base.saturating_add(r.rsi as i64);
+        if next < 0 {
+            unsafe { fdtable::open_put(open) };
+            return EINVAL as i64;
+        }
+        unsafe {
+            (*open).offset = next as u64;
+            fdtable::open_put(open);
+        }
+        return next;
     }
     if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
         unsafe { fdtable::open_put(open) };
@@ -5578,6 +5735,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
             crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
             crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
+            crate::procfs::FD_PROCFS => Some((true, false, false)),
             FD_EPOLL => Some((false, false, false)),
             _ => fdtable::open_readiness(open),
         }
@@ -8869,6 +9027,13 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
     if r.rdx & !AT_SYMLINK_NOFOLLOW != 0 {
         return EINVAL as i64;
     }
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        let follow = r.rdx & AT_SYMLINK_NOFOLLOW == 0;
+        return unsafe { write_proc_statx(pml4, r.r8, entry, follow) };
+    }
     let idx = match if r.rdx & AT_SYMLINK_NOFOLLOW != 0 {
         unsafe { crate::vfs::lookup_nofollow_result(path) }
     } else {
@@ -8961,6 +9126,23 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
     }
     let _guard = OpenRef(open);
     unsafe {
+        if (*open).kind == crate::procfs::FD_PROCFS {
+            let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
+            let mut out = [0u8; 4096];
+            let limit = cap.min(out.len());
+            let (used, next) = match crate::procfs::getdents(entry, (*open).offset, &mut out[..limit]) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            (*open).offset = next;
+            if used == 0 {
+                return 0;
+            }
+            if write_user(pml4, ptr, &out[..used]).is_err() {
+                return EFAULT as i64;
+            }
+            return used as i64;
+        }
         if (*open).kind != crate::pipe::FD_FILE {
             return ENOTDIR as i64;
         }
@@ -11169,7 +11351,15 @@ unsafe fn build_exec_image(
         }
     })();
     match result {
-        Ok((entry, rsp, brk)) => Ok(NewImage { pml4, entry, rsp, brk }),
+        Ok((entry, rsp, brk)) => {
+            // Record the image path for /proc/self/exe.  This common builder
+            // covers static spawn and execve; spawn_dynamic_ex records its
+            // own path before mapping the interpreter.
+            if let Ok(p) = core::str::from_utf8(path) {
+                record_exe_path(p);
+            }
+            Ok(NewImage { pml4, entry, rsp, brk })
+        }
         Err(e) => {
             crate::kprintln!("linux: build_exec_image inner result err {}", e);
             destroy_low_address_space(pml4);

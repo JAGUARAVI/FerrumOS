@@ -327,6 +327,13 @@ def main() -> int:
              "-o", seccompprobe],
             check=True,
         )
+        procprobe = os.path.join(work, "procprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "proc_probe.c"),
+             "-o", procprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -360,6 +367,7 @@ def main() -> int:
             (nss_files, "/lib/libnss_files.so.2"),
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
+            (procprobe, "/bin/procprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -801,6 +809,34 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec):
                 failures.append("seccomp probe did not exit 0")
 
+            # Read-only /proc compatibility layer: live status/stat/statm,
+            # meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir,
+            # readlink and open-through links, lseek/short reads, ENOENT.
+            q.send("linux /disk/bin/procprobe")
+            out_proc = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_proc)
+            for marker in (
+                b"PROC-STATUS-OK", b"PROC-STAT-OK", b"PROC-STATM-OK",
+                b"PROC-CMDLINE-OK", b"PROC-MAPS-OK", b"PROC-MEMINFO-OK",
+                b"PROC-CPUINFO-OK", b"PROC-VERSION-OK", b"PROC-UPTIME-OK",
+                b"PROC-LOADAVG-OK", b"PROC-MOUNTS-OK", b"PROC-LIMITS-OK",
+                b"PROC-1-STATUS-OK", b"PROC-FD-DIR-OK",
+                b"PROC-READLINK-EXE-OK", b"PROC-READLINK-FD-OK",
+                b"PROC-OPEN-THROUGH-OK", b"PROC-ENOENT-OK",
+                b"PROC-SHORT-READ-OK", b"PROC-LSEEK-OK",
+                b"PROC-STAT-META-OK", b"PROC-OK",
+            ):
+                if marker not in out_proc:
+                    failures.append(
+                        "proc probe: " + marker.decode() + " missing; got:\n"
+                        + out_proc.decode("utf-8", "replace")[-2000:])
+            if b"PROC-FAIL" in out_proc:
+                failures.append(
+                    "proc probe reported a failure; got:\n"
+                    + out_proc.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_proc):
+                failures.append("proc probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -932,6 +968,7 @@ def main() -> int:
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, action/flag validation, filter refusal")
+    print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

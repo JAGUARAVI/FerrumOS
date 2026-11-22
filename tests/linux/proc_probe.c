@@ -1,0 +1,614 @@
+/* Linux /proc compatibility probe for FerrumOS.
+ *
+ * Proves the bounded read-only procfs M1:
+ *   - live status/stat/statm/cmdline/maps data for the current task
+ *   - meminfo/cpuinfo/version/uptime/loadavg/mounts/limits
+ *   - /proc/1/status for the root kernel task
+ *   - /proc/self/fd directory getdents64 with . and ..
+ *   - readlink /proc/self/exe and /proc/self/fd/N
+ *   - open-through /proc/self/fd/N
+ *   - lseek, short reads, st_size=0 proc stat semantics
+ *   - unknown /proc paths return ENOENT (no stale VFS data)
+ *
+ * Build: gcc -static -O2 -no-pie proc_probe.c -o procprobe
+ * Run:   linux /disk/bin/procprobe
+ */
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#ifndef SYS_getdents64
+#define SYS_getdents64 217
+#endif
+
+struct linux_dirent64 {
+    uint64_t d_ino;
+    int64_t d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[];
+};
+
+static int failures;
+
+static int fail(const char *fmt, ...) {
+    va_list ap;
+    printf("PROC-FAIL ");
+    va_start(ap, fmt);
+    vprintf(fmt, ap);
+    va_end(ap);
+    printf("\n");
+    failures++;
+    return -1;
+}
+
+static ssize_t read_all(const char *path, char *buf, size_t cap) {
+    if (cap == 0)
+        return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return -1;
+    size_t used = 0;
+    while (used + 1 < cap) {
+        ssize_t n = read(fd, buf + used, cap - 1 - used);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0)
+            break;
+        used += (size_t)n;
+    }
+    close(fd);
+    buf[used] = 0;
+    return (ssize_t)used;
+}
+
+static const char *line_start(const char *buf, const char *key) {
+    size_t kl = strlen(key);
+    const char *p = buf;
+    while (p && *p) {
+        if (strncmp(p, key, kl) == 0)
+            return p;
+        p = strchr(p, '\n');
+        if (p)
+            p++;
+    }
+    return NULL;
+}
+
+static long long field_ll(const char *buf, const char *key) {
+    const char *p = line_start(buf, key);
+    if (!p)
+        return -1;
+    return strtoll(p + strlen(key), NULL, 10);
+}
+
+static int check_status(void) {
+    char *buf = malloc(16384);
+    if (!buf)
+        return fail("status: no memory");
+    ssize_t n = read_all("/proc/self/status", buf, 16384);
+    if (n <= 0) {
+        free(buf);
+        return fail("status: read errno=%d", errno);
+    }
+    if (!strstr(buf, "Name:\t") || !strstr(buf, "State:\t")) {
+        free(buf);
+        return fail("status: Name/State missing");
+    }
+    long long pid = field_ll(buf, "Pid:");
+    long long tgid = field_ll(buf, "Tgid:");
+    long long ppid = field_ll(buf, "PPid:");
+    long long threads = field_ll(buf, "Threads:");
+    long long vm = field_ll(buf, "VmSize:");
+    long long rss = field_ll(buf, "VmRSS:");
+    long long fd = field_ll(buf, "FDSize:");
+    const char *uid = line_start(buf, "Uid:");
+    const char *gid = line_start(buf, "Gid:");
+    if (pid != (long long)getpid())
+        fail("status: Pid=%lld want %d", pid, (int)getpid());
+    if (tgid != (long long)getpid())
+        fail("status: Tgid=%lld want %d", tgid, (int)getpid());
+    if (ppid < 0)
+        fail("status: PPid missing");
+    if (threads < 1)
+        fail("status: Threads=%lld", threads);
+    if (vm <= 0)
+        fail("status: VmSize=%lld", vm);
+    if (rss <= 0)
+        fail("status: VmRSS=%lld", rss);
+    if (fd < 0)
+        fail("status: FDSize missing");
+    if (!uid || strstr(uid, "Uid:\t0") != uid)
+        fail("status: Uid is not root: %s", uid ? uid : "(missing)");
+    if (!gid || strstr(gid, "Gid:\t0") != gid)
+        fail("status: Gid is not root: %s", gid ? gid : "(missing)");
+    printf("PROC-STATUS-OK pid=%lld tgid=%lld ppid=%lld threads=%lld "
+           "vmsize_kb=%lld vmrss_kb=%lld fdsize=%lld\n",
+           pid, tgid, ppid, threads, vm, rss, fd);
+    free(buf);
+    return 0;
+}
+
+static int check_stat(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("stat: no memory");
+    ssize_t n = read_all("/proc/self/stat", buf, 8192);
+    if (n <= 0) {
+        free(buf);
+        return fail("stat: read errno=%d", errno);
+    }
+    int pid = -1, ppid = -1, pgrp = -1, session = -1;
+    char comm[64] = {0};
+    char state = 0;
+    if (sscanf(buf, "%d (%63[^)]) %c %d %d %d", &pid, comm, &state,
+               &ppid, &pgrp, &session) != 6) {
+        free(buf);
+        return fail("stat: parse");
+    }
+    if (pid != getpid())
+        fail("stat: pid=%d want %d", pid, (int)getpid());
+    if (comm[0] == 0)
+        fail("stat: empty comm");
+    if (!strchr("RSDZTt", state))
+        fail("stat: state=%c", state);
+    if (ppid < 0 || pgrp < 0 || session < 0)
+        fail("stat: ppid/pgrp/session=%d/%d/%d", ppid, pgrp, session);
+    if (!strstr(buf, " 0 0 0 ") && n < 40)
+        fail("stat: implausible short record");
+    printf("PROC-STAT-OK pid=%d comm=%s state=%c ppid=%d\n", pid, comm,
+           state, ppid);
+    free(buf);
+    return 0;
+}
+
+static int check_statm(void) {
+    char buf[512];
+    if (read_all("/proc/self/statm", buf, sizeof(buf)) <= 0)
+        return fail("statm: read errno=%d", errno);
+    unsigned long size = 0, resident = 0, shared = 0, text = 0, lib = 0;
+    unsigned long data = 0, dt = 0;
+    if (sscanf(buf, "%lu %lu %lu %lu %lu %lu %lu", &size, &resident,
+               &shared, &text, &lib, &data, &dt) != 7)
+        return fail("statm: parse");
+    if (size == 0)
+        fail("statm: size=0");
+    if (resident == 0)
+        fail("statm: resident=0");
+    printf("PROC-STATM-OK size=%lu resident=%lu\n", size, resident);
+    return 0;
+}
+
+static int check_cmdline(void) {
+    char buf[1024];
+    ssize_t n = read_all("/proc/self/cmdline", buf, sizeof(buf));
+    if (n <= 0)
+        return fail("cmdline: read errno=%d", errno);
+    if (buf[0] != '/')
+        fail("cmdline: argv0 does not start with /");
+    if (buf[n - 1] != 0)
+        fail("cmdline: not NUL terminated");
+    printf("PROC-CMDLINE-OK argv0=%s\n", buf);
+    return 0;
+}
+
+static int check_maps(void) {
+    char *buf = malloc(32768);
+    if (!buf)
+        return fail("maps: no memory");
+    ssize_t n = read_all("/proc/self/maps", buf, 32768);
+    if (n <= 0) {
+        free(buf);
+        return fail("maps: read errno=%d", errno);
+    }
+    if (!strstr(buf, "[stack]") || !strstr(buf, "[vdso]") ||
+        !strstr(buf, "r-xp") || !strstr(buf, "rw-p")) {
+        free(buf);
+        return fail("maps: expected stack/vdso/r-xp/rw-p lines");
+    }
+    printf("PROC-MAPS-OK bytes=%zd\n", n);
+    free(buf);
+    return 0;
+}
+
+static int check_meminfo(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("meminfo: no memory");
+    if (read_all("/proc/meminfo", buf, 8192) <= 0) {
+        free(buf);
+        return fail("meminfo: read errno=%d", errno);
+    }
+    long long total = field_ll(buf, "MemTotal:");
+    long long free_kb = field_ll(buf, "MemFree:");
+    long long avail = field_ll(buf, "MemAvailable:");
+    if (total <= 0 || free_kb < 0 || avail < 0) {
+        free(buf);
+        return fail("meminfo: total/free/avail=%lld/%lld/%lld", total,
+                    free_kb, avail);
+    }
+    if (free_kb > total || avail > total) {
+        free(buf);
+        return fail("meminfo: free exceeds total");
+    }
+    printf("PROC-MEMINFO-OK total_kb=%lld free_kb=%lld avail_kb=%lld\n",
+           total, free_kb, avail);
+    free(buf);
+    return 0;
+}
+
+static int check_cpuinfo(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("cpuinfo: no memory");
+    if (read_all("/proc/cpuinfo", buf, 8192) <= 0) {
+        free(buf);
+        return fail("cpuinfo: read errno=%d", errno);
+    }
+    if (!strstr(buf, "processor\t:") || !strstr(buf, "vendor_id\t:") ||
+        !strstr(buf, "model name\t:") || !strstr(buf, "flags\t\t:")) {
+        free(buf);
+        return fail("cpuinfo: required fields missing");
+    }
+    printf("PROC-CPUINFO-OK bytes=%zd\n", strlen(buf));
+    free(buf);
+    return 0;
+}
+
+static int check_version(void) {
+    char buf[512];
+    if (read_all("/proc/version", buf, sizeof(buf)) <= 0)
+        return fail("version: read errno=%d", errno);
+    if (!strstr(buf, "Linux version") || !strstr(buf, "FerrumOS"))
+        return fail("version: unexpected content '%s'", buf);
+    printf("PROC-VERSION-OK %s", buf);
+    return 0;
+}
+
+static int check_uptime(void) {
+    char buf[256];
+    if (read_all("/proc/uptime", buf, sizeof(buf)) <= 0)
+        return fail("uptime: read errno=%d", errno);
+    double up = -1.0, idle = -1.0;
+    if (sscanf(buf, "%lf %lf", &up, &idle) != 2)
+        return fail("uptime: parse");
+    if (up < 0.0 || idle < 0.0)
+        fail("uptime: negative");
+    printf("PROC-UPTIME-OK up=%.2f idle=%.2f\n", up, idle);
+    return 0;
+}
+
+static int check_loadavg(void) {
+    char buf[256];
+    if (read_all("/proc/loadavg", buf, sizeof(buf)) <= 0)
+        return fail("loadavg: read errno=%d", errno);
+    double a = -1, b = -1, c = -1;
+    int run = -1, total = -1, last = -1;
+    if (sscanf(buf, "%lf %lf %lf %d/%d %d", &a, &b, &c, &run, &total,
+               &last) != 6)
+        return fail("loadavg: parse");
+    if (a < 0 || b < 0 || c < 0 || run < 0 || total < 1 || run > total ||
+        last < 0)
+        fail("loadavg: implausible values");
+    printf("PROC-LOADAVG-OK a=%.2f b=%.2f c=%.2f run=%d total=%d last=%d\n",
+           a, b, c, run, total, last);
+    return 0;
+}
+
+static int check_mounts(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("mounts: no memory");
+    if (read_all("/proc/mounts", buf, 8192) <= 0) {
+        free(buf);
+        return fail("mounts: read errno=%d", errno);
+    }
+    if (!strstr(buf, " / ") || !strchr(buf, '\n')) {
+        free(buf);
+        return fail("mounts: no root mount line");
+    }
+    printf("PROC-MOUNTS-OK bytes=%zd\n", strlen(buf));
+    free(buf);
+    return 0;
+}
+
+static int check_limits(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("limits: no memory");
+    if (read_all("/proc/self/limits", buf, 8192) <= 0) {
+        free(buf);
+        return fail("limits: read errno=%d", errno);
+    }
+    const char *line = line_start(buf, "Max open files");
+    if (!line) {
+        free(buf);
+        return fail("limits: Max open files missing");
+    }
+    unsigned long long soft = 0, hard = 0;
+    const char *nums = line + strlen("Max open files");
+    while (*nums == ' ')
+        nums++;
+    if (sscanf(nums, "%llu %llu", &soft, &hard) != 2) {
+        free(buf);
+        return fail("limits: cannot parse Max open files");
+    }
+    if (soft == 0 || hard < soft) {
+        free(buf);
+        return fail("limits: open files soft/hard=%llu/%llu", soft, hard);
+    }
+    if (!strstr(buf, "Max stack size")) {
+        free(buf);
+        return fail("limits: Max stack size missing");
+    }
+    printf("PROC-LIMITS-OK nofile_soft=%llu nofile_hard=%llu\n", soft, hard);
+    free(buf);
+    return 0;
+}
+
+static int check_pid1_status(void) {
+    char *buf = malloc(8192);
+    if (!buf)
+        return fail("pid1: no memory");
+    ssize_t n = read_all("/proc/1/status", buf, 8192);
+    if (n <= 0) {
+        free(buf);
+        return fail("pid1: /proc/1/status errno=%d", errno);
+    }
+    long long pid = field_ll(buf, "Pid:");
+    const char *name = line_start(buf, "Name:");
+    if (pid != 1 || !name) {
+        free(buf);
+        return fail("pid1: Pid=%lld Name missing", pid);
+    }
+    printf("PROC-1-STATUS-OK pid=%lld\n", pid);
+    free(buf);
+    return 0;
+}
+
+static int check_lseek_and_short_reads(void) {
+    char full[16384];
+    ssize_t total = read_all("/proc/self/status", full, sizeof(full));
+    if (total <= 32)
+        return fail("lseek: status read total=%zd", total);
+
+    int fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0)
+        return fail("lseek: open errno=%d", errno);
+
+    char a[24] = {0}, b[24] = {0}, c[24] = {0};
+    ssize_t n1 = read(fd, a, 8);
+    ssize_t n2 = read(fd, b, 8);
+    if (n1 != 8 || n2 != 8)
+        fail("short-read: n1=%zd n2=%zd", n1, n2);
+    if (memcmp(a, full, 8) != 0 || memcmp(b, full + 8, 8) != 0)
+        fail("short-read: offsets did not advance");
+
+    if (lseek(fd, 0, SEEK_SET) != 0)
+        fail("lseek: SEEK_SET 0 errno=%d", errno);
+    if (read(fd, c, 8) != 8 || memcmp(c, full, 8) != 0)
+        fail("lseek: rewind content mismatch");
+
+    if (lseek(fd, 5, SEEK_SET) != 5)
+        fail("lseek: SEEK_SET 5 errno=%d", errno);
+    if (read(fd, c, 4) != 4 || memcmp(c, full + 5, 4) != 0)
+        fail("lseek: offset 5 content mismatch");
+
+    off_t end = lseek(fd, 0, SEEK_END);
+    if (end != 0)
+        fail("lseek: proc SEEK_END=%lld (Linux proc st_size is 0)",
+             (long long)end);
+
+    if (lseek(fd, 1 << 20, SEEK_SET) != (1 << 20))
+        fail("lseek: high offset errno=%d", errno);
+    if (read(fd, c, 4) != 0)
+        fail("lseek: read past EOF returned data");
+
+    errno = 0;
+    if (lseek(fd, -1, SEEK_SET) != -1 || errno != EINVAL)
+        fail("lseek: negative offset errno=%d", errno);
+
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        fail("fstat: errno=%d", errno);
+    else {
+        if (!S_ISREG(st.st_mode))
+            fail("fstat: mode=%o not regular", st.st_mode);
+        if (st.st_size != 0)
+            fail("fstat: st_size=%lld", (long long)st.st_size);
+        if (st.st_nlink < 1)
+            fail("fstat: st_nlink=%lu", (unsigned long)st.st_nlink);
+    }
+    close(fd);
+
+    if (stat("/proc/self/status", &st) != 0)
+        fail("stat-status: errno=%d", errno);
+    else if (!S_ISREG(st.st_mode) || st.st_size != 0)
+        fail("stat-status: mode/size=%o/%lld", st.st_mode,
+             (long long)st.st_size);
+
+    struct stat lst;
+    if (lstat("/proc/self/exe", &lst) != 0)
+        fail("lstat-exe: errno=%d", errno);
+    else if (!S_ISLNK(lst.st_mode))
+        fail("lstat-exe: mode=%o not a symlink", lst.st_mode);
+
+    if (access("/proc/self/status", R_OK) != 0)
+        fail("access-read: errno=%d", errno);
+    errno = 0;
+    if (access("/proc/self/status", W_OK) != -1 || errno != EACCES)
+        fail("access-write: errno=%d want EACCES", errno);
+    if (access("/proc/self/fd", X_OK) != 0)
+        fail("access-dir-exec: errno=%d", errno);
+
+    printf("PROC-SHORT-READ-OK\n");
+    printf("PROC-LSEEK-OK\n");
+    printf("PROC-STAT-META-OK\n");
+    return 0;
+}
+
+static int check_fd_dir_and_links(void) {
+    int target = open("/tmp/proc-fd-target", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (target < 0)
+        return fail("fd-dir: create target errno=%d", errno);
+    const char *payload = "proc-fd-payload";
+    if (write(target, payload, strlen(payload)) != (ssize_t)strlen(payload))
+        return fail("fd-dir: write target errno=%d", errno);
+    if (lseek(target, 0, SEEK_SET) != 0)
+        return fail("fd-dir: rewind target errno=%d", errno);
+
+    int dirfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    if (dirfd < 0)
+        return fail("fd-dir: open errno=%d", errno);
+
+    char dbuf[4096];
+    int found_dot = 0, found_dotdot = 0, found_target = 0, found_stdout = 0;
+    int total = 0;
+    for (;;) {
+        int n = (int)syscall(SYS_getdents64, dirfd, dbuf, sizeof(dbuf));
+        if (n < 0)
+            return fail("fd-dir: getdents errno=%d", errno);
+        if (n == 0)
+            break;
+        int off = 0;
+        while (off < n) {
+            struct linux_dirent64 *d = (struct linux_dirent64 *)(dbuf + off);
+            if (d->d_reclen == 0 || off + d->d_reclen > n)
+                return fail("fd-dir: malformed dirent");
+            if (strcmp(d->d_name, ".") == 0)
+                found_dot = 1;
+            else if (strcmp(d->d_name, "..") == 0)
+                found_dotdot = 1;
+            else if (atoi(d->d_name) == target)
+                found_target = 1;
+            else if (atoi(d->d_name) == 1)
+                found_stdout = 1;
+            total++;
+            off += d->d_reclen;
+        }
+    }
+    close(dirfd);
+    if (!found_dot || !found_dotdot)
+        fail("fd-dir: missing . or ..");
+    if (!found_target)
+        fail("fd-dir: target fd %d missing", target);
+    if (!found_stdout)
+        fail("fd-dir: fd 1 missing");
+    printf("PROC-FD-DIR-OK count=%d target_fd=%d\n", total, target);
+
+    char linkbuf[512];
+    ssize_t n = readlink("/proc/self/exe", linkbuf, sizeof(linkbuf) - 1);
+    if (n <= 0) {
+        fail("readlink-exe errno=%d", errno);
+    } else {
+        linkbuf[n] = 0;
+        if (linkbuf[0] != '/' || strstr(linkbuf, "procprobe") == NULL)
+            fail("readlink-exe='%s'", linkbuf);
+        else
+            printf("PROC-READLINK-EXE-OK %s\n", linkbuf);
+    }
+
+    char fdpath[64];
+    snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", target);
+    n = readlink(fdpath, linkbuf, sizeof(linkbuf) - 1);
+    if (n <= 0) {
+        fail("readlink-fd errno=%d", errno);
+    } else {
+        linkbuf[n] = 0;
+        if (strcmp(linkbuf, "/tmp/proc-fd-target") != 0)
+            fail("readlink-fd='%s'", linkbuf);
+        else
+            printf("PROC-READLINK-FD-OK %s\n", linkbuf);
+    }
+
+    int through = open(fdpath, O_RDONLY);
+    if (through < 0) {
+        fail("open-through errno=%d", errno);
+    } else {
+        char got[64] = {0};
+        ssize_t r = read(through, got, sizeof(got) - 1);
+        if (r != (ssize_t)strlen(payload) || strcmp(got, payload) != 0)
+            fail("open-through read got=%zd '%s'", r, got);
+        else
+            printf("PROC-OPEN-THROUGH-OK\n");
+        close(through);
+    }
+    close(target);
+    unlink("/tmp/proc-fd-target");
+    return 0;
+}
+
+static int check_unknown(void) {
+    const char *paths[] = {
+        "/proc/does/not/exist",
+        "/proc/self/environ",
+        "/proc/self/pagemap",
+        "/proc/kcore",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        errno = 0;
+        int fd = open(paths[i], O_RDONLY);
+        if (fd >= 0) {
+            close(fd);
+            fail("unknown: open(%s) succeeded", paths[i]);
+        } else if (errno != ENOENT) {
+            fail("unknown: open(%s) errno=%d want ENOENT", paths[i], errno);
+        }
+        struct stat st;
+        errno = 0;
+        if (stat(paths[i], &st) != -1 || errno != ENOENT)
+            fail("unknown: stat(%s) errno=%d want ENOENT", paths[i], errno);
+        errno = 0;
+        if (access(paths[i], F_OK) != -1 || errno != ENOENT)
+            fail("unknown: access(%s) errno=%d want ENOENT", paths[i], errno);
+    }
+    /* Opening unknown paths must not create stale VFS nodes that a later
+     * lookup could see. */
+    struct stat st;
+    if (stat("/proc/does/not/exist", &st) != -1 || errno != ENOENT)
+        fail("unknown: stale proc node after open");
+    printf("PROC-ENOENT-OK\n");
+    return 0;
+}
+
+int main(void) {
+    check_status();
+    check_stat();
+    check_statm();
+    check_cmdline();
+    check_maps();
+    check_meminfo();
+    check_cpuinfo();
+    check_version();
+    check_uptime();
+    check_loadavg();
+    check_mounts();
+    check_limits();
+    check_pid1_status();
+    check_lseek_and_short_reads();
+    check_fd_dir_and_links();
+    check_unknown();
+
+    if (failures) {
+        printf("PROC-FAILURES %d\n", failures);
+        fflush(stdout);
+        return 1;
+    }
+    printf("PROC-OK\n");
+    fflush(stdout);
+    return 0;
+}
