@@ -10,6 +10,13 @@ it does not run Mutter, KWin, wlroots, smithay, toolkits, Firefox or Zen.  A
 real `libwayland-client` client is tested against it as a client, which is not
 a libwayland-server/toolkit compatibility claim.
 
+![Native Wayland compositor client](screenshot-wayland-native.png)
+
+*QMP capture from `make test-wayland-native`: the native-ABI compositor
+serving its Rust wire client through shared shm buffers.  The same core also
+serves a real Linux-ABI `libwayland-client`; it remains a minimal core, not a
+toolkit/desktop parity claim.*
+
 ## Two builds from one core: Linux ABI and native ABI
 
 `user/wayland/` contains one protocol/compositor/DRM/input core and two

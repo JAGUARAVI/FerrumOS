@@ -5,6 +5,12 @@ stack** — not a hand-written record layer and not a certificate-checking
 shortcut.  This document states exactly what is implemented, what is tested,
 and what is still missing.
 
+![Browser over verified HTTPS](screenshot-browser-tls.png)
+
+*The native in-tree browser after a trusted HTTPS page through the vendored
+no_std rustls stack; `make test-browser-tls` also captures wrong-hostname,
+untrusted, expired and downgrade-refusal pages.*
+
 ## Stack
 
 `third_party/tls/` is a `no_std` Cargo workspace with two crates:

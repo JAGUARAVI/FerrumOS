@@ -7,6 +7,17 @@ Wayland client, real `wl_shm` buffers, real evdev input and QMP-verified
 pixels.  It is **not** GTK, Qt, GNOME, KDE, Xfce, Hyprland, Weston, Sway,
 X11/XWayland, a session manager or a physical-hardware claim.
 
+![Native FerrumOS desktop](screenshot-desktop.png)
+
+*QMP capture from `make test-desktop`: native `wl_shm`/xdg-shell desktop with
+the Ferrum panel/clock, launcher, taskbar, live Text and Clock toplevels.*
+
+![About window](screenshot-desktop-about.png)
+
+*The live About window reports native ABI, xdg-shell+wl_shm, CPU compositing,
+display/tasks/memory/uptime/clock, and explicitly states the missing
+GPU/EGL/clipboard/X11 support.*
+
 ## Status
 
 | Item | State |
