@@ -17,8 +17,9 @@ supervisor/`svc` CLI (`svcd`), the fully native browser DOM/HTML/CSS/JS
 engine (`nativebrowser`), a read-only Linux `/proc` compatibility layer
 (`procfs`), graphics/GPU support (`gpu`), an end4-dots-inspired native desktop
 (`desktop2`), multi-channel HDA mixing (`audio2`), USB 3/SuperSpeed
-(`usb3`), Linux ABI gap completion (`linuxabi3`), and native-ABI
-performance/optimization research (`perfopt`).  The shipping browser and its engine are native-ABI
+(`usb3`), Linux ABI gap completion (`linuxabi3`), native-ABI
+performance/optimization research (`perfopt`), and the Firefox/Zen
+profile/NSS/libxul runtime path (`firefox`).  The shipping browser and its engine are native-ABI
 only; Blitz is an experimental Linux-ABI reference renderer and is not linked
 into the browser.  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
 paging/COW, native Wayland, shell job control, IPv6 loopback, modern Linux
