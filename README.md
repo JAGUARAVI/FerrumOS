@@ -2,9 +2,9 @@
 
 A monolithic x86_64 operating system kernel written from scratch in Rust, with
 a from-scratch BIOS bootloader, a from-scratch UEFI loader, its own system-call
-ABI, a persistent FerrumFS filesystem, its own e1000/TCP/IP stack, a graphical
-desktop and browser, and a Linux x86_64 ABI layer that runs real static Linux
-ELFs natively. No Linux kernel, no GRUB, no `gnu-efi`, no libc in the kernel,
+ABI, a persistent FFS2 filesystem, its own e1000/TCP/IP stack, a graphical
+desktop and browser, a native Rust Wayland compositor, and a Linux x86_64 ABI
+layer that runs real static Linux ELFs natively. No Linux kernel, no GRUB, no `gnu-efi`, no libc in the kernel,
 no third-party crates.
 
 ![FerrumOS shell after boot](docs/screenshot.png)
@@ -22,6 +22,14 @@ CSS cards, 2x headings, links, status bar (`HTTP 200 OK`) and the page title
 `BROWSER-HTTP-OK`. Reproduce with `make test-net` and
 `run /bin/browser http://10.0.2.2:8000/`.*
 
+![FerrumOS browser over verified HTTPS](docs/screenshot-browser-tls.png)
+
+*HTTPS in the same browser, using the vendored no_std rustls 0.23 stack with
+WebPKI roots, SNI, hostname/chain/validity verification and ALPN http/1.1.
+The `make test-browser-tls` gate proves TLS 1.3/1.2, trusted/wrong-name/
+untrusted/expired certificates, redirects and downgrade refusal; it is not an
+independent security audit. See [docs/BROWSER_TLS.md](docs/BROWSER_TLS.md).*
+
 ![FerrumOS desktop](docs/screenshot-gui.png)
 
 *The graphical desktop under UEFI at 1280x800. This exact frame is
@@ -31,6 +39,15 @@ RAM/CPU/clock, dock, terminal with the captured child output, file browser
 showing real VFS entries, and the mouse cursor. The desktop is a ring-3
 program drawing straight into the linear framebuffer. A BIOS-mode shot is in
 [docs/screenshot-gui-bios.png](docs/screenshot-gui-bios.png).*
+
+![Native FerrumOS Wayland compositor](docs/screenshot-wayland-native.png)
+
+*The native-ABI `wl_shm`/xdg-shell compositor and its Rust wire client:
+AF_UNIX/`SCM_RIGHTS`, memfd pools, `mmap_fd` shared memory, DRM dumb-buffer
+scanout and evdev input, all through `int 0x80`. `make test-wayland-native`
+also serves a real Linux-ABI `libwayland-client`; this is a minimal compositor
+core, not Weston/Sway/Hyprland or a GTK desktop. See
+[docs/WAYLAND.md](docs/WAYLAND.md).*
 
 ## What it does today
 
@@ -127,15 +144,15 @@ sync
 |------|-------|
 | BIOS boot (MBR + stage2 → long mode) | working |
 | UEFI boot (BOOTX64.EFI, GOP, RSDP, EBS) | working |
-| 8 GiB identity map (2 MiB pages), high-half kernel stacks | working |
+| 64 GiB identity map (2 MiB pages below 8 GiB, 1 GiB above), high-half kernel stacks | working |
 | NX, SMEP, SMAP, WP | working |
-| Physical memory: bitmap PMM, 8 GiB cap, 4–16 MiB Linux window reserved | working |
+| Physical memory: dynamic bitmap PMM, 64 GiB design ceiling (12 GiB tested), 4–16 MiB Linux window reserved | working |
 | Kernel heap: 8 slab caches + contiguous large allocations | working |
 | GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
 | Preemptive scheduler, 32 priorities, O(1) selection | working |
 | Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
-| Native syscalls (`int 0x80`), numbers 0–44 | working (sockets 33–38, mounts 39–41, rename 42, clipboard 43–44) |
-| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals/epoll, AF_INET TCP/UDP sockets + getaddrinfo, high mmap, ld.so; Firefox `--version` runs |
+| Native syscalls (`int 0x80`), numbers 0–76 (66 retired) | working — sockets 33–38, mounts 39–41, rename 42, clipboard 43–44, file metadata 45–53, shell/exec 54–57, ioctl/PTY/session/wait 58–67, AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/poll 68–76 |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals, anonymous demand paging + COW fork, epoll LT/ET/one-shot, signalfd/openat2/clone3/pidfd_getfd, strict seccomp, AF_INET TCP/UDP + `AF_INET6` loopback, high mmap, ld.so; Firefox `--version` runs |
 | Native ELF64 static loader (`ET_EXEC` only) | working |
 | VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
 | Anonymous pipes, fd plumbing to children | working |
@@ -144,22 +161,24 @@ sync
 | PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
 | RTC (CMOS), ACPI S5 poweroff, reset | working |
 | Shell with history, redraw, `^C`/`^L` | working |
-| Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; interactive job control missing ([docs/SHELLS.md](docs/SHELLS.md)) |
+| Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; native interactive job control merged; line editing/persistent history in progress ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
 | Graphical desktop (window manager, terminal, files, monitor, about) | working — `gui` command, `make gui` |
-| Graphical browser (HTML/CSS, file://, http://, links, scroll, ES5-subset JS) | working — `run /bin/browser` |
+| Graphical browser (HTML/CSS, file://, http://, https://, links, scroll, ES5-subset JS) | working — `run /bin/browser`; rustls/WebPKI HTTPS (`make test-browser-tls`) |
 | SMP | working — xAPIC AP bring-up, per-CPU scheduler/IPIs, `-smp 1/2/4` tested |
-| Disk driver / persistent storage | working — Rust ATA PIO + FerrumFS at `/disk` |
+| Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk` by default, >256 MiB files, COW snapshots; FerrumFS1/FAT32 also mount |
 | Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir/symlink/link with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
-| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP client sockets |
+| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 `::1` ICMPv6/UDP/TCP + Linux `AF_INET6` loopback, no external IPv6 |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
 | Native Firefox / Zen | Firefox 160.0.1 `--version` runs on BIOS+UEFI; headless rendering blocked at child IPC; Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
-| Signals/epoll / X11/Wayland | signals/epoll working; X11/Wayland no |
+| Signals/epoll / X11/Wayland | signals, epoll LT/ET/one-shot working; native minimal `wl_shm`/xdg-shell Wayland compositor + Rust client + real libwayland-client working; X11/GTK/toolkit desktop no |
+| Audio | Intel HDA playback M1 (`/dev/audio`, WAV-captured tone); no ALSA/Pulse/mic/mixer/hotplug |
+| Package/userland tools | native local `.fpkg` install/list/remove; `id`/`whoami`/`df`/`free`/`ps`/`ifconfig`/`mount`/`wc`/`head`/`grep` and more |
 | ASLR, KPTI, swap | no |
 | Secure Boot signed images | no |
 
@@ -414,17 +433,20 @@ These are real and verified against the code; do not assume otherwise.
   Link semantics and test coverage are in
   [docs/LINKS.md](docs/LINKS.md); see also
   [docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md).
-* **No native userland shell or PTY yet.** Static `dash`/BusyBox execute
-  non-interactive POSIX scripts through the Linux ABI, but pipelines and
-  external commands need `pipe2`, fork-like `clone`, `execve`, `wait4` and
-  signals. The process/file API v2 plan is
+* **Native shell is real but not complete.** A freestanding `/bin/sh` runs
+  pipelines, redirections, functions and external native/Linux programs, and
+  native PTY job control (`jobs`/`fg`/`bg`/`kill %n`, Ctrl-Z) works. Line
+  editing/arrow history, persistent history, arrays/`[[`, process substitution
+  and traps remain; the API plan is
   [docs/PROCESS_FILE_API.md](docs/PROCESS_FILE_API.md).
-* **Networking is IPv4-only and static.** The e1000 driver is polled (no PCI
-  IRQ) and uses QEMU user-net's fixed 10.0.2.15/24, gateway 10.0.2.2, DNS
-  10.0.2.3. There is no DHCP, IPv6, NAT traversal, or TCP congestion control;
-  TCP accepts in-order segments only and retransmits one outstanding segment.
-  DNS is A-record only. Without an e1000 the boot log and shell commands say
-  networking is disabled instead of failing.
+* **Networking has no external IPv6.** The e1000 driver is polled (no PCI
+  IRQ). DHCP and NTP work, but the default user-net address is
+  10.0.2.15/24 with gateway 10.0.2.2 and DNS 10.0.2.3. IPv6 is loopback-only
+  (`::1` ICMPv6/UDP/TCP, `AF_INET6`): there is no NDP/SLAAC/DHCPv6, external
+  IPv6, NAT traversal or TCP congestion control; TCP accepts in-order segments
+  and retransmits one outstanding segment. DNS is A-record only. Without an
+  e1000 the boot log and shell commands say networking is disabled instead of
+  failing.
 * **USB supports root ports and USB 2.0 hubs.** xHCI HID and BOT mass
   storage work directly and behind hubs, with polled hotplug and mounted-
   storage EBUSY/offline handling. SuperSpeed hubs, multi-TT operation, UAS
@@ -443,11 +465,12 @@ These are real and verified against the code; do not assume otherwise.
   relocation processing beyond what the linker baked in. `user/validate.sh`
   enforces this for the shipped programs.
 * **Linux ABI is broad but not Firefox-complete.** The in-tree loader runs
-  static/dynamic/PIE glibc, `fork`/`execve`/`wait4`/signals, epoll/eventfd/
-  timerfd, pthreads and high mmap. Real Firefox 160.0.1 starts and prints
+  static/dynamic/PIE glibc, `fork`/`execve`/`wait4`/signals, epoll LT/ET/
+  one-shot, eventfd/timerfd/signalfd, pthreads, anonymous demand paging + COW,
+  high mmap and strict seccomp. Real Firefox 160.0.1 starts and prints
   `--version` on BIOS+UEFI, but headless rendering hangs at the glxtest/
-  content-process IPC, and demand paging/mprotect, fonts and GTK/Wayland
-  remain incomplete.
+  content-process IPC; file-backed demand paging/page cache, filter BPF,
+  fonts and GTK remain incomplete.
 * **Firefox/Zen.** The real Mozilla Firefox 160.0.1 `firefox-bin --version`
   exits 0 on BIOS and UEFI. Headless startup reaches profile/NSS/GTK/
   fontconfig/libxul/SpiderMonkey and then blocks on child-process IPC
