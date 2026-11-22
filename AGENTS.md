@@ -19,13 +19,15 @@ The user's explicit steering for this repository:
   them as Firefox parity.
 - Desktop environments must be taken seriously: native desktop work is real,
   but Hyprland/GNOME/KDE require Wayland/X11, libinput/evdev, DRM/GBM/EGL,
-  D-Bus and a PTY. State the gap; do not call the native desktop Wayland.
-  `user/wayland/` is a bounded **minimal `wl_shm` compositor core** over the
-  Linux ABI (native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev ABI is absent), tested
-  by `make test-wayland`; `make test-libwayland` additionally proves a real
-  `libwayland-client` `wl_shm`/xdg-shell client against it.  It is still not
-  Weston/Sway/GTK/Hyprland parity and has no GBM/EGL, dmabuf, subsurfaces,
-  data-device or toolkit clients.  See `docs/WAYLAND.md`.
+  D-Bus and a PTY.  `user/desktop/` is the native-ABI Wayland desktop M1
+  (toolkit, wallpaper, panel/clock, launcher, taskbar, live toplevels, drag/
+  focus/raise/resize/maximize), gated by `make test-desktop`.
+  `user/wayland/` is a bounded **minimal `wl_shm`/xdg-shell compositor core**
+  with native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev, a native Rust client and a
+  real `libwayland-client` proof (`make test-wayland-native`).  It is still
+  not Weston/Sway/GNOME/KDE/Hyprland/GTK parity and has no GBM/EGL, dmabuf,
+  layer-shell/xdg-decoration, subsurfaces/popups, data-device/clipboard, IME
+  or toolkit clients.  See `docs/DESKTOP.md` and `docs/WAYLAND.md`.
 - Filesystems must be mature: mount multiple filesystems, add real on-disk
   formats, and design FerrumFS2 (checksummed COW metadata, extents, snapshots,
   permissions, crash consistency) without overclaiming. POSIX claims require
@@ -60,7 +62,7 @@ The user's explicit steering for this repository:
   + `mkfs.vfat`; the kernel needs the `x86_64-unknown-none` target. UEFI needs
   `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
-- Core suites: `make test` (mock selftest + BIOS + UEFI, 12/12 each),
+- Core suites: `make test` (mock selftest + BIOS + UEFI, 34/34 each),
   `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
@@ -71,7 +73,9 @@ The user's explicit steering for this repository:
   `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
-  `make test-browser-tls`, `make test-net-e1000e`, `make test-browser-img`.
+  `make test-desktop`, `make test-browser-tls`,
+  `make test-browser-native-abi`, `make test-net-e1000e`,
+  `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
@@ -219,7 +223,12 @@ The user's explicit steering for this repository:
   `docs/PROCESS_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
-  `file://`, HTTP, links, scrolling and screenshots. HTTPS is implemented with
+  `file://`, HTTP, links, scrolling and screenshots. The shipping browser is
+  **100% native ABI Rust** (`int 0x80`/native ABI v2) with its own DOM/HTML/
+  CSS/JS. `make test-browser-native-abi` enforces a static native ELF with no
+  interpreter/dynamic libraries/undefined symbols and no Blitz/GTK/WebKit/
+  ld.so/Linux-spawn hooks. Blitz (A71) is a headless Linux-ABI reference
+  renderer only and is never linked or invoked by `/bin/browser`. HTTPS uses
   a vendored `no_std` rustls 0.23 / pure-Rust RustCrypto provider
   (`third_party/tls`), webpki-roots and a kernel-CSPRNG/CMOS-clock bridge:
   SNI, chain/hostname/validity verification, ALPN http/1.1, redirects and an

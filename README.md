@@ -13,7 +13,7 @@ no third-party crates.
 *Real QEMU screenshot taken from this tree (BIOS path, 1024x768 linear
 framebuffer). The banner, memory accounting, heap, timer, VFS, ACPI and
 scheduler lines are printed by the kernel during boot; reproduce it with
-`make screenshot`.*
+`make screenshot`. More captures: [docs/SCREENSHOTS.md](docs/SCREENSHOTS.md).*
 
 ![FerrumOS browser rendering an HTTP page](docs/screenshot-browser.png)
 
@@ -88,9 +88,12 @@ client of the native compositor, not a framebuffer mock.*
   evaluates classes, BigInt, generators, typed arrays and promise microtasks
   through the Linux ABI (`python3 tests/javascript/qjs_test.py`). It is not
   embedded in the in-tree browser yet.
-* Ships a **graphical browser** in ring 3 that renders local and HTTP pages
-  with its own HTML tokenizer, CSS cascade and layout engine, and executes page
-  `<script>` with a compact no-alloc **ES5-subset JavaScript interpreter**
+* Ships a **graphical browser** in ring 3, 100% native FerrumOS ABI Rust with
+  its own DOM, HTML/CSS engine and JavaScript interpreter (Blitz is only a
+  separate Linux-ABI reference renderer, never linked into this browser). It
+  renders local and HTTP pages with its own HTML tokenizer, CSS cascade and
+  layout engine, and executes page `<script>` with a compact no-alloc
+  **ES5-subset JavaScript interpreter**
   (arrays, functions, control flow, `document.write`, `document.title`, and
   `getElementById` text setters). It is not SpiderMonkey: no event loop,
   closures, prototypes, or external scripts.
@@ -369,6 +372,7 @@ make test-desktop    # native Wayland desktop: QMP pixels/input
 make test-wayland-native  # native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll
 make test-libwayland      # real Linux-ABI libwayland-client
 make test-browser-tls     # rustls HTTPS certificate matrix
+make test-browser-native-abi  # static native ABI, no Blitz/GTK/Linux deps
 make test-largefile       # 300 MiB FFS2 file + host fsck/persistence
 make test-audio           # Intel HDA WAV capture
 make test-pkg             # .fpkg install/list/remove
