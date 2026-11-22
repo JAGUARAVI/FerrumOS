@@ -34,8 +34,11 @@ run /bin/sh /disk/shell/builtins.sh
 sh [-c COMMAND [name [args...]]] [-s] [-i] [-x] [-e] [-u] [SCRIPT [args...]]
 ```
 
-`-i` is a dumb prompt (`sh> `) with no line editing, history, completion or
-job control.  `-c` and a script file are the supported automation paths.
+`-i` prints an expanded `PS1` (default `sh> `) and keeps in-memory command
+history (`history`, `history N`, `history -c`, `HISTSIZE` / `HISTCONTROL`
+`ignoredups`/`ignorespace`).  There is still no line editing/arrow keys,
+completion, persistent `HISTFILE`, `PS2` continuation prompt or job control.
+`-c` and a script file remain the supported automation paths.
 
 The regression target is:
 
@@ -72,7 +75,8 @@ pipelines, redirections, heredocs, background `&` + `wait`, and `cd`+`PWD`.
 | Splitting | IFS field splitting (default whitespace and basic custom IFS), quoted suppression |
 | Pathname expansion | `*`, `?`, `[...]`, ranges, negation, dot-file rule, `SYS_READDIR`, sorted results |
 | Tilde | `~` and `~/...` via `HOME` (not `~user`) |
-| Builtins | `:`, `.`, `break`, `continue`, `cd`, `pwd`, `echo`, `printf`, `export`, `unset`, `set`, `shift`, `test`, `[`, `eval`, `exit`, `return`, `read`, `umask`, `type`, `command`, `wait`, `true`, `false` |
+| Builtins | `:`, `.`, `break`, `continue`, `cd`, `pwd`, `echo`, `printf`, `export`, `unset`, `set`, `shift`, `test`, `[`, `eval`, `exit`, `return`, `read`, `umask`, `type`, `command`, `wait`, `exec`, `history`, `true`, `false` |
+| Prompt/history | expanded `PS1` (`\u \h \H \w \W \$ \! \# \n \\`, `\[`/`\]` ignored); in-memory `history` with global numbering and `HISTSIZE`/`HISTCONTROL` |
 | External programs | native static ELF via `SYS_SPAWN_EX`; non-native/Linux ELF via `SYS_SPAWN_LINUX` fallback; PATH search, argv/envp, inherited stdio |
 | `exec` | in-place native image replacement via `SYS_EXEC` with argv/envp; external native ELF only (status 126/127 on failure; builtins/functions cannot replace the shell) |
 
@@ -98,8 +102,9 @@ pipelines, redirections, heredocs, background `&` + `wait`, and `cd`+`PWD`.
 
 These are **not** faked and are not claimed as compatibility:
 
-* **Interactive line editing**: no readline/emacs/vi mode, history,
-  completion, multiline editing, prompt expansion, `PS1`/`PS2`.
+* **Interactive line editing**: no readline/emacs/vi mode or arrow-key
+  history, no tab completion, multiline `PS2` editing or persistent
+  `HISTFILE`.  `PS1` expansion and in-memory history are implemented.
 * **Job control**: no job table with process groups, `fg`, `bg`, `jobs`,
   `suspend`, `disown`, `Ctrl-Z`, `SIGTSTP`/`SIGCONT` delivery or terminal
   foreground group control.  FerrumOS has no controlling terminal/PTY job

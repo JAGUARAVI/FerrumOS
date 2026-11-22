@@ -1463,6 +1463,9 @@ struct Shell {
     nounset: bool,
     exp_error: Option<String>,
     interactive: bool,
+    /// (global history number, command) pairs, trimmed by HISTSIZE.
+    history: Vec<(u64, String)>,
+    hist_count: u64,
     source_depth: usize,
     cleanup: Vec<String>,
 }
@@ -1487,6 +1490,8 @@ impl Shell {
             nounset: false,
             exp_error: None,
             interactive: false,
+            history: Vec::new(),
+            hist_count: 0,
             source_depth: 0,
             cleanup: Vec::new(),
         };
@@ -4106,6 +4111,7 @@ fn is_builtin_name(name: &str) -> bool {
             | "command"
             | "wait"
             | "exec"
+            | "history"
             | "true"
             | "false"
     )
@@ -4267,6 +4273,7 @@ impl Shell {
             }
             "." => self.builtin_source(args),
             "exec" => self.builtin_exec(args),
+            "history" => self.builtin_history(args),
             _ => {
                 self.err(&format!("{}: builtin not implemented", name));
                 self.status = 2;
@@ -4570,6 +4577,121 @@ impl Shell {
         // SYS_EXEC returns only on failure; the old image is still intact.
         self.err(&format!("exec: {}: cannot execute ({})", name, rc));
         self.status = 126;
+        Flow::Normal
+    }
+
+    /// Expand the interactive PS1 prompt.  Supported escapes: \u \h \H \w
+    /// \W \$ \! \# \n \\ and the non-printing markers \[ \].  Unsupported
+    /// escapes are left literal.  No PS2 continuation prompt or line editor.
+    fn expand_prompt(&self) -> String {
+        let raw = self.get_var("PS1").unwrap_or("sh> ").to_string();
+        let bytes = raw.as_bytes();
+        let mut out = String::new();
+        let mut i = 0usize;
+        let next_hist = self.hist_count + 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 1;
+                match bytes[i] {
+                    b'u' => out.push_str(self.get_var("USER").unwrap_or("root")),
+                    b'h' | b'H' => out.push_str(self.get_var("HOSTNAME").unwrap_or("ferrum")),
+                    b'w' => {
+                        let cwd = self.cwd.as_str();
+                        let home = self.get_var("HOME").unwrap_or("");
+                        if !home.is_empty()
+                            && (cwd == home || cwd.starts_with(&format!("{}/", home)))
+                        {
+                            out.push('~');
+                            out.push_str(&cwd[home.len()..]);
+                        } else {
+                            out.push_str(cwd);
+                        }
+                    }
+                    b'W' => {
+                        let base = self.cwd.rsplit('/').next().unwrap_or(self.cwd.as_str());
+                        out.push_str(if base.is_empty() { "/" } else { base });
+                    }
+                    b'$' => {
+                        let root = self
+                            .get_var("USER")
+                            .map(|u| u == "root")
+                            .unwrap_or(true);
+                        out.push(if root { '#' } else { '$' });
+                    }
+                    b'!' | b'#' => {
+                        out.push_str(&format!("{}", Dec(next_hist as i64)));
+                    }
+                    b'n' => out.push('\n'),
+                    b's' => out.push_str("sh"),
+                    b'v' => out.push_str("0.1"),
+                    b'\\' => out.push('\\'),
+                    b'[' | b']' => {}
+                    other => {
+                        out.push('\\');
+                        out.push(other as char);
+                    }
+                }
+                i += 1;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    fn add_history(&mut self, line: &str) {
+        let max = self
+            .get_var("HISTSIZE")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1000)
+            .min(10000);
+        if max == 0 {
+            return;
+        }
+        let ctrl = self.get_var("HISTCONTROL").unwrap_or("").to_string();
+        if ctrl.contains("ignorespace") && line.as_bytes().first() == Some(&b' ') {
+            return;
+        }
+        if ctrl.contains("ignoredups") {
+            if let Some((_, last)) = self.history.last() {
+                if last.as_str() == line {
+                    return;
+                }
+            }
+        }
+        self.hist_count = self.hist_count.saturating_add(1);
+        self.history.push((self.hist_count, line.to_string()));
+        while self.history.len() > max {
+            self.history.remove(0);
+        }
+    }
+
+    fn print_history(&self, last: Option<usize>) {
+        let start = match last {
+            Some(n) => self.history.len().saturating_sub(n),
+            None => 0,
+        };
+        for (num, cmd) in &self.history[start..] {
+            write_str(1, &format!("{}  {}\n", Dec(*num as i64), cmd));
+        }
+    }
+
+    fn builtin_history(&mut self, args: &[String]) -> Flow {
+        if args.is_empty() {
+            self.print_history(None);
+            self.status = 0;
+        } else if args[0] == "-c" {
+            self.history.clear();
+            self.hist_count = 0;
+            self.status = 0;
+        } else if let Ok(n) = args[0].parse::<usize>() {
+            self.print_history(Some(n));
+            self.status = 0;
+        } else {
+            self.err("history: usage: history [-c] [N]");
+            self.status = 2;
+        }
         Flow::Normal
     }
 
@@ -5550,7 +5672,8 @@ fn run_stdin(sh: &mut Shell) -> i32 {
     let mut line = String::new();
     loop {
         if sh.interactive {
-            write_str(1, "sh> ");
+            let prompt = sh.expand_prompt();
+            write_str(1, &prompt);
         }
         line.clear();
         let mut byte = [0u8; 1];
@@ -5574,6 +5697,9 @@ fn run_stdin(sh: &mut Shell) -> i32 {
             line.push(byte[0] as char);
         }
         if !line.trim().is_empty() {
+            if sh.interactive {
+                sh.add_history(&line);
+            }
             let flow = sh.exec_script(&line);
             match flow {
                 Flow::Exit(n) => return n,

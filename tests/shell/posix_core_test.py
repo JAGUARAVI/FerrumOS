@@ -204,6 +204,12 @@ def main() -> int:
                  ["BEGIN-status", "t=0", "f=1", "n=1", "sub=7", "ret=3",
                   "if=0", "END-status"], 5),
                 ("nosuchcommand", [], 127),
+                ("export PS1=\"P> \"; printf \"echo hi\\nexit\\n\" | /bin/sh -i",
+                 ["P> ", "hi"], 0),
+                ("printf \"echo one\\necho two\\nhistory\\nexit\\n\" | /bin/sh -i",
+                 ["1  echo one", "2  echo two", "3  history"], 0),
+                ("export PS1=\"\\\\w\\\\$ \"; printf \"exit\\n\" | /bin/sh -i",
+                 ["~# "], 0),
             ]
             for script, needles, want in native_cases:
                 cmd = "run /bin/sh -c '" + script.replace("'", "'\\''") + "'"
