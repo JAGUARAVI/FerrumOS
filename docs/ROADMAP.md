@@ -111,8 +111,9 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
    project IDs, quota tree and EDQUOT; kernel/VFS enforcement remains.
 5. **Real-device integration**: MBR and GPT partition scan (protective MBR,
    primary GPT header/entry CRC, type-GUID mapping, 32-volume cap), mounting
-   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery is
-   implemented; 4Kn and hotplug/rescan remain future work.
+   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery and 4Kn
+   logical sectors are implemented (FAT32 4K BPB, FFS2 4K blocks; FerrumFS1
+   remains 512-byte-only); hotplug/rescan remain future work.
 6. **Maturity gaps**: journal vs COW decision is settled (COW metadata);
    fsck host-only; no online repair; no RAID/multi-device; no encryption/dedup
    in v1. FAT32 rename (same/cross-directory, LFN-preserving) is implemented; it still
