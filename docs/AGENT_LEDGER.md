@@ -7,10 +7,12 @@ priority plan is [ROADMAP.md](ROADMAP.md).
 Status: `merged` = in the main git tree and tested; `isolated` = tested in a
 subagent copy but not merged; `running`; `design`; `superseded`.
 
-Active (not yet merged, no ledger row until a tested commit arrives): native
-PTY/termios/session/signal rebase (`ab3d93ff`), native AF_UNIX/SCM_RIGHTS/
-memfd/DRM/evdev/poll (`nativeabi`), POSIX timestamps and `utimensat` (`utime`),
-and browser PNG `<img>` rendering (`browser-img`).
+Active (not yet merged, no ledger row until a tested commit arrives):
+native TLS/HTTPS (`tls`), Blitz DOM/CSS feasibility (`blitz`), FFS2-default and
+large-file cap removal (`ffs2-default`), demand paging/COW (`demand`), native
+Wayland compositor (`nativewayland`), native shell job control (`shelljobs`),
+and GTK/WebKit/D-Bus/NSS feasibility (`gtk`).  The native PTY, native IPC/DRM/
+evdev/poll, POSIX timestamps and browser PNG work are merged.
 
 | # | Workstream | Status | Evidence | Main gaps / follow-up |
 |---|---|---|---|---|
