@@ -1,15 +1,19 @@
 # Browser engine options
 
-This compares the realistic ways to get modern JavaScript and browser APIs onto
-FerrumOS. It is a decision record, not a claim that any of these engines runs
-today beyond the evidence linked in `docs/LINUX_ABI.md`.
+This is a decision record for the shipping FerrumOS browser. The rule is
+simple: **`/bin/browser` is 100% native FerrumOS ABI in Rust** (`int 0x80`),
+with its own DOM, HTML parser, CSS cascade/layout/paint and JavaScript engine.
+Blitz, Boa, QuickJS, Servo and Firefox are research/reference paths unless
+they are ported to the native ABI and linked into that browser; none of them is
+a hidden Linux-ABI renderer behind the native browser.
 
 ## Summary
 
 | Engine | Language / JS | Runtime needs | Native `no_std`? | DOM / Web APIs | Realistic FerrumOS path |
 |---|---|---|---|---|---|
-| In-tree ES5 subset | own parser, ES5 subset | fixed arenas, none | yes | hand-written page model | **shipped** in `/bin/browser` |
-| **Boa** | Rust, >90% of latest ECMAScript (upstream claim) | `std`, `alloc`, many crates | no; needs a port | no built-in DOM | **proven via Linux ABI** (3.93 MiB static, ES2024); native port in progress |
+| In-tree native engine | Rust, own DOM/CSS/JS | fixed arenas/alloc, `int 0x80` only | yes | hand-written DOM/CSS/JS | **shipped** in `/bin/browser`; nativebrowser stream extends it |
+| **Blitz** | Rust, Stylo/Taffy/Parley/Vello | Linux ABI, glibc, dlopen, CPU renderer | no | HTML/CSS, no JS/DOM APIs | **reference only**: headless Linux-ABI PPM proof, not linked or invoked by `/bin/browser` |
+| **Boa** | Rust, >90% of latest ECMAScript (upstream claim) | `std`, `alloc`, many crates | native `no_std` build exists for `/disk/bin/js`; standalone | no built-in DOM | native ABI standalone runtime (3.05 MiB) and an optional engine candidate; not the browser renderer |
 | **QuickJS** | C, ES2020 | libc, malloc, math/time | needs libc shims | no | **proven via Linux ABI** (2.17 MiB static `qjs`); embedded use needs a heap + libc shims |
 | **Servo** | Rust browser, embeds **SpiderMonkey** (`mozjs`) | full desktop: `std`, tokio, hyper, rustls, winit, surfman, WebRender/wgpu, GStreamer, fontconfig/freetype, SQLite | no | yes, wide | Linux ABI only, and heavier than Firefox to bring up |
 | **Firefox/Gecko** | C++/Rust, SpiderMonkey + full Web APIs | the whole Linux desktop stack | no | yes, reference quality | Linux ABI, long-term target |
@@ -94,21 +98,34 @@ Consequences:
   * `webrender` / `vello_cpu` — rendering, but with GL/CPU backends and heavy
     dependencies.
 
+## Native-only rule
+
+The shipping browser and its engine must remain freestanding native ABI:
+
+* no `PT_INTERP`, glibc, `dlopen`, Linux `syscall`, Blitz, GTK, WebKit, X11 or
+  Wayland client in `/bin/browser`;
+* DOM, HTML parsing, CSS cascade/layout/paint and script execution stay in
+  Rust under `user/browser/` and use `int 0x80`/native userlib only;
+* HTTPS may use the vendored `no_std` rustls stack, which is native code;
+* an external engine may be used only after a native-ABI port and explicit
+  integration tests; a Linux-ABI subprocess is not a browser engine.
+
 ## Recommendation
 
-1. **Native in-tree browser:** the mega agent is attempting the Boa
-   `no_std + alloc` port and a DOM/Web API layer. If Boa’s `std` dependencies
-   cannot be gated cleanly, **QuickJS** is the smaller, more embeddable
-   fallback (2.17 MiB vs 3.93 MiB, and its C core can be built freestanding
-   with an allocator). Boa is the better *standalone* engine when ES2024
-   syntax is required. Reuse Servo’s
-   `html5ever`/`cssparser` only if a `no_std + alloc` port of those crates is
-   tractable; otherwise keep the in-tree parsers.
-2. **Full modern-browser parity:** Firefox/Gecko remains the primary target.
-   Servo is a secondary Linux-ABI research path, not a shortcut around the
-   missing syscalls, display server and GPU stack.
-3. **Do not claim “modern browser JavaScript”** until the DOM, event loop,
-   timers, fetch/storage and a real engine all pass their own tests on
+1. **Native in-tree browser:** extend the shipped DOM/CSS/JS engine. The
+   nativebrowser stream owns `dom.rs`, `html.rs`, `css.rs`, `layout.rs`,
+   `js.rs`, events and tests. Boa's no_std runtime (`/disk/bin/js`) is the
+   strongest standalone ES2024 candidate if the own engine cannot reach the
+   required JS semantics; QuickJS is Linux-ABI-only unless ported. Reuse
+   Servo's `html5ever`/`cssparser` only after a `no_std + alloc` port.
+2. **Blitz:** keep as a pinned, headless, Linux-ABI reference renderer for
+   pixel/layout comparison. It must not become the shipping browser or a
+   hidden backend.
+3. **Full modern-browser parity:** Firefox/Gecko remains the primary external
+   target. Servo is a secondary Linux-ABI research path, not a shortcut around
+   the missing syscalls, display server and GPU stack.
+4. **Do not claim “modern browser JavaScript”** until the native DOM, event
+   loop, timers, fetch/storage and a real engine all pass their own tests on
    FerrumOS.
 
 ## Evidence sources
