@@ -8,14 +8,12 @@ Status: `merged` = in the main git tree and tested; `isolated` = tested in a
 subagent copy but not merged; `running`; `design`; `superseded`.
 
 Active (not yet merged, no ledger row until a tested commit arrives):
-native TLS/HTTPS (`tls`), Blitz DOM/CSS feasibility (`blitz`), FFS2-default and
-large-file cap removal (`ffs2-default`), demand paging/COW (`demand`), native
-Wayland compositor (`nativewayland`), native shell job control (`shelljobs`),
-GTK/WebKit/D-Bus/NSS feasibility (`gtk`), dual-stack IPv6 (`ipv6`), modern
-Linux ABI calls (`linuxabi2`), Intel HDA audio (`hda`), and the native
-`.fpkg` package manager (`pkg`).  The native PTY, native IPC/DRM/evdev/poll,
-POSIX timestamps, browser PNG, user/group NSS and `id`/`whoami` work are
-merged.
+GTK/WebKit/D-Bus/NSS feasibility (`gtk`), native desktop/toolkit (`desktop`),
+HTTP/2 browser transport (`http2`), and Rust virtio-blk/virtio-net drivers
+(`virtio`).  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
+paging/COW, native Wayland, shell job control, IPv6 loopback, modern Linux
+ABI, Intel HDA, `.fpkg`, user/group NSS, `id`/`whoami`, base files and
+coreutils work are merged.
 
 | # | Workstream | Status | Evidence | Main gaps / follow-up |
 |---|---|---|---|---|
