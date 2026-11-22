@@ -196,6 +196,36 @@ yet; the native desktop is not a Wayland compositor.
 - Benchmarks: `tests/perf/run_bench.py`, `run_fast.py`; report TCG vs KVM,
   queue depth, cache state and write amplification.
 
+## Ambitious phase (2026-11-22, parallel workstreams)
+
+The current main has a native shell with exec/Linux fallback, native PTY/
+signals, native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/ioctl/poll, a PNG-capable
+in-tree browser, POSIX timestamps, pidfd, e1000e and FFS2 RW/snapshots.  The
+following are active in isolated worktrees and are merged only after their
+gates pass:
+
+1. **Modern browser:** native TLS/HTTPS via a vetted Rust TLS stack and WebPKI
+   roots, then HTTP/1.1 robustness and HTTP/2/3 where honest; Blitz-based
+   DOM/CSS investigation.  Blockers: TLS/WebPKI security review, no async/
+   QUIC stack, no SpiderMonkey/Gecko, no GTK/Wayland.
+2. **Memory:** Linux anonymous demand paging and COW fork for libxul, with
+   PMM evidence and no regression of the mm/mremap/munmap/pidfd probes.
+3. **Filesystem:** make FFS2 the default `/disk` and remove the 256 MiB
+   per-file cap with a >256 MiB persisted-file proof.
+4. **Wayland:** port the minimal `wl_shm`/xdg-shell compositor to the native
+   ABI, proving native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll, then GBM/EGL/
+   libinput/xkbcommon and toolkit protocols.
+5. **GTK/WebKit/D-Bus/NSS/profile/sandbox:** feasibility and first executable
+   path under the Linux ABI; real Firefox/Zen requires the full Gecko stack,
+   not just TLS.
+6. **Shell:** native interactive job control (`jobs`/`fg`/`bg`/`kill %n`,
+   Ctrl-Z/SIGTSTP, `wait_status`) on the merged native PTY ABI.
+7. **Networking:** dual-stack IPv6 (`::1` ICMPv6/UDP/TCP first; NDP/SLAAC/
+   DHCPv6/external IPv6 only with evidence).
+
+No item is claimed complete until its `make` gate, evidence and honest gaps
+are recorded in AGENT_LEDGER.md.
+
 ## P6 — shells and userland maturity
 
 - Native `/bin/sh` M1 is **merged** (`53ea838c`, A46): lexer/parser,

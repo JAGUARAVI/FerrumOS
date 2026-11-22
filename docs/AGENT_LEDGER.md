@@ -11,8 +11,9 @@ Active (not yet merged, no ledger row until a tested commit arrives):
 native TLS/HTTPS (`tls`), Blitz DOM/CSS feasibility (`blitz`), FFS2-default and
 large-file cap removal (`ffs2-default`), demand paging/COW (`demand`), native
 Wayland compositor (`nativewayland`), native shell job control (`shelljobs`),
-and GTK/WebKit/D-Bus/NSS feasibility (`gtk`).  The native PTY, native IPC/DRM/
-evdev/poll, POSIX timestamps and browser PNG work are merged.
+GTK/WebKit/D-Bus/NSS feasibility (`gtk`), and dual-stack IPv6 (`ipv6`).  The
+native PTY, native IPC/DRM/evdev/poll, POSIX timestamps and browser PNG work
+are merged.
 
 | # | Workstream | Status | Evidence | Main gaps / follow-up |
 |---|---|---|---|---|
