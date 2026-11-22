@@ -93,6 +93,10 @@ const ENOTCONN: i32 = -107;
 const ECONNREFUSED: i32 = -111;
 
 const AF_UNIX: u64 = 1;
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u8 = 1;
+const SOCK_DGRAM: u8 = 2;
+const ENETDOWN: i32 = -100;
 const SOL_SOCKET: u64 = 1;
 const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x80000;
@@ -1393,6 +1397,7 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
     let kind = (*open).kind;
     let id = (*open).pipe;
     match kind {
+        crate::net::FD_SOCKET => net_send_fd(id, pml4, ptr, len),
         crate::pipe::FD_UNIX => {
             if len > 64 * 1024 {
                 return EINVAL as i64;
@@ -1451,7 +1456,8 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_UNIX
             | crate::pipe::FD_MEMFD
             | crate::pipe::FD_PTY_MASTER
-            | crate::pipe::FD_PTY_SLAVE => write_ipc(open, pml4, ptr, len),
+            | crate::pipe::FD_PTY_SLAVE
+            | crate::net::FD_SOCKET => write_ipc(open, pml4, ptr, len),
             fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
             FD_EVENTFD => {
                 if len < 8 {
@@ -1528,11 +1534,47 @@ unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> 
     }
 }
 
+unsafe fn net_send_fd(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    if len > 64 * 1024 {
+        return EMSGSIZE as i64;
+    }
+    let mut data = alloc::vec![0u8; len];
+    if copy_from_user(pml4, ptr, &mut data).is_err() {
+        return EFAULT as i64;
+    }
+    let n = crate::net::socket_send(id, &data);
+    if n == 0 {
+        EPIPE as i64
+    } else {
+        n as i64
+    }
+}
+
+unsafe fn net_recv_fd(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
+    let want = len.min(64 * 1024);
+    let mut data = alloc::vec![0u8; want];
+    let n = crate::net::socket_recv(id, &mut data, if nonblock { 0 } else { 60_000 });
+    match n {
+        0 => 0,
+        -2 => EAGAIN as i64,
+        n if n < 0 => EIO as i64,
+        n => {
+            let n = n as usize;
+            if write_user(pml4, ptr, &data[..n]).is_err() {
+                EFAULT as i64
+            } else {
+                n as i64
+            }
+        }
+    }
+}
+
 unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     let kind = (*open).kind;
     let id = (*open).pipe;
     let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
     match kind {
+        crate::net::FD_SOCKET => net_recv_fd(id, pml4, ptr, len, nb),
         crate::pipe::FD_UNIX => {
             let want = len.min(64 * 1024);
             match crate::unix_socket::recv(id, want, nb) {
@@ -1595,7 +1637,8 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_UNIX
             | crate::pipe::FD_MEMFD
             | crate::pipe::FD_PTY_MASTER
-            | crate::pipe::FD_PTY_SLAVE => read_ipc(open, pml4, ptr, len),
+            | crate::pipe::FD_PTY_SLAVE
+            | crate::net::FD_SOCKET => read_ipc(open, pml4, ptr, len),
             fdtable::FD_CONSOLE_IN => 0,
             FD_EVENTFD => {
                 if len < 8 {
@@ -2651,7 +2694,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             }
             FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
             FD_EPOLL => Some((false, false, false)),
-            crate::net::FD_SOCKET => Some((false, true, false)),
+            crate::net::FD_SOCKET => crate::net::socket_poll(id),
             fdtable::FD_CONSOLE_IN => Some((false, false, false)),
             fdtable::FD_CONSOLE_OUT => Some((false, true, false)),
             _ => Some((false, false, false)),
@@ -3152,15 +3195,33 @@ unsafe fn install_sock(id: u8, nonblock: bool, cloexec: bool) -> i64 {
 }
 
 fn sys_socket(r: &LinuxRegs) -> i64 {
-    if r.rdi != AF_UNIX {
-        return EAFNOSUPPORT as i64;
-    }
-    if r.rdx != 0 {
-        return EPROTONOSUPPORT as i64;
-    }
     let Ok((t, nb, ce)) = socket_type(r.rsi) else { return EINVAL as i64 };
-    let Some(id) = crate::unix_socket::create(t) else { return ENOMEM as i64 };
-    unsafe { install_sock(id, nb, ce) }
+    if r.rdi == AF_UNIX {
+        if r.rdx != 0 {
+            return EPROTONOSUPPORT as i64;
+        }
+        let Some(id) = crate::unix_socket::create(t) else { return ENOMEM as i64 };
+        return unsafe { install_sock(id, nb, ce) };
+    }
+    if r.rdi == AF_INET {
+        let (proto, protocol) = match t {
+            SOCK_STREAM => (crate::net::SOCK_TCP, 6u64),
+            SOCK_DGRAM => (crate::net::SOCK_UDP, 17u64),
+            _ => return EAFNOSUPPORT as i64,
+        };
+        if r.rdx != 0 && r.rdx != protocol {
+            return EPROTONOSUPPORT as i64;
+        }
+        if !crate::net::ready() {
+            return ENETDOWN as i64;
+        }
+        let Some(id) = crate::net::socket_open(proto) else {
+            return ENOMEM as i64;
+        };
+        let status = if nb { fdtable::O_NONBLOCK } else { 0 };
+        return unsafe { install_kind(crate::net::FD_SOCKET, id, 0, status, ce) };
+    }
+    EAFNOSUPPORT as i64
 }
 
 fn sys_socketpair(r: &LinuxRegs) -> i64 {
@@ -3216,6 +3277,53 @@ unsafe fn sys_close_fd(fd: i32) -> i64 {
 
 /// Parse `struct sockaddr_un` into raw `sun_path` bytes.  Abstract names keep
 /// their leading NUL; filesystem names drop the trailing NUL.
+/// Parse a Linux `sockaddr_in` (16 bytes) into network-order IP and port.
+unsafe fn inet_sockaddr(pml4: u64, ptr: u64, len: u64) -> Result<(u32, u16), i32> {
+    if ptr == 0 || len < 16 {
+        return Err(EINVAL);
+    }
+    let mut b = [0u8; 16];
+    copy_from_user(pml4, ptr, &mut b)?;
+    if u16::from_le_bytes([b[0], b[1]]) != AF_INET as u16 {
+        return Err(EAFNOSUPPORT);
+    }
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    let ip = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+    if port == 0 || ip == 0 {
+        return Err(EINVAL);
+    }
+    Ok((ip, port))
+}
+
+unsafe fn inet_sockaddr_out(
+    pml4: u64,
+    ptr: u64,
+    lenptr: u64,
+    ip: u32,
+    port: u16,
+) -> Result<(), i32> {
+    let mut b = [0u8; 16];
+    b[0..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    b[2..4].copy_from_slice(&port.to_be_bytes());
+    b[4..8].copy_from_slice(&ip.to_be_bytes());
+    let actual = 16u32;
+    if lenptr != 0 {
+        let mut capb = [0u8; 4];
+        copy_from_user(pml4, lenptr, &mut capb)?;
+        let cap = u32::from_le_bytes(capb) as usize;
+        if ptr != 0 {
+            let n = cap.min(16);
+            if n > 0 {
+                write_user(pml4, ptr, &b[..n])?;
+            }
+        }
+        write_user(pml4, lenptr, &actual.to_le_bytes())?;
+    } else if ptr != 0 {
+        write_user(pml4, ptr, &b)?;
+    }
+    Ok(())
+}
+
 unsafe fn sockaddr_in(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, i32> {
     if ptr == 0 || len < 2 || len > 110 {
         return Err(EINVAL);
@@ -3331,7 +3439,19 @@ fn sys_connect(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_UNIX {
+        if (*open).kind == crate::net::FD_SOCKET {
+            let pml4 = (*sched::current()).pml4;
+            match inet_sockaddr(pml4, r.rsi, r.rdx) {
+                Ok((ip, port)) => {
+                    if crate::net::socket_connect((*open).pipe, ip, port, 5000) {
+                        0
+                    } else {
+                        ECONNREFUSED as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        } else if (*open).kind != crate::pipe::FD_UNIX {
             ENOTSOCK as i64
         } else {
             let pml4 = (*sched::current()).pml4;
@@ -3355,6 +3475,10 @@ fn accept_common(r: &LinuxRegs, flags_arg: u64) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
+        if (*open).kind == crate::net::FD_SOCKET {
+            fdtable::open_put(open);
+            return EOPNOTSUPP as i64;
+        }
         if (*open).kind != crate::pipe::FD_UNIX {
             fdtable::open_put(open);
             return ENOTSOCK as i64;
@@ -3404,7 +3528,18 @@ fn sys_getsockname(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_UNIX {
+        if (*open).kind == crate::net::FD_SOCKET {
+            match crate::net::socket_names((*open).pipe) {
+                Some((lip, lp, _, _)) => {
+                    let pml4 = (*sched::current()).pml4;
+                    match inet_sockaddr_out(pml4, r.rsi, r.rdx, lip, lp) {
+                        Ok(()) => 0,
+                        Err(e) => e as i64,
+                    }
+                }
+                None => EBADF as i64,
+            }
+        } else if (*open).kind != crate::pipe::FD_UNIX {
             ENOTSOCK as i64
         } else {
             match crate::unix_socket::get_name((*open).pipe) {
@@ -3429,7 +3564,18 @@ fn sys_getpeername(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_UNIX {
+        if (*open).kind == crate::net::FD_SOCKET {
+            match crate::net::socket_names((*open).pipe) {
+                Some((_, _, rip, rp)) => {
+                    let pml4 = (*sched::current()).pml4;
+                    match inet_sockaddr_out(pml4, r.rsi, r.rdx, rip, rp) {
+                        Ok(()) => 0,
+                        Err(e) => e as i64,
+                    }
+                }
+                None => EBADF as i64,
+            }
+        } else if (*open).kind != crate::pipe::FD_UNIX {
             ENOTSOCK as i64
         } else {
             match crate::unix_socket::peer_name((*open).pipe) {
@@ -3454,7 +3600,12 @@ fn sys_shutdown(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_UNIX {
+        if (*open).kind == crate::net::FD_SOCKET {
+            if r.rsi == 2 {
+                crate::net::socket_close((*open).pipe);
+            }
+            0
+        } else if (*open).kind != crate::pipe::FD_UNIX {
             ENOTSOCK as i64
         } else {
             match crate::unix_socket::shutdown((*open).pipe, r.rsi as i32) {
@@ -3472,6 +3623,27 @@ fn sys_sendto(r: &LinuxRegs) -> i64 {
     let open = unsafe { fd_open(fd) };
     if open.is_null() {
         return EBADF as i64;
+    }
+    if unsafe { (*open).kind == crate::net::FD_SOCKET } {
+        let pml4 = unsafe { (*sched::current()).pml4 };
+        let id = unsafe { (*open).pipe };
+        if r.r8 != 0 {
+            match unsafe { inet_sockaddr(pml4, r.r8, r.r9) } {
+                Ok((ip, port)) => {
+                    if !crate::net::socket_connect(id, ip, port, 1000) {
+                        unsafe { fdtable::open_put(open) };
+                        return ECONNREFUSED as i64;
+                    }
+                }
+                Err(e) => {
+                    unsafe { fdtable::open_put(open) };
+                    return e as i64;
+                }
+            }
+        }
+        let ret = unsafe { net_send_fd(id, pml4, r.rsi, r.rdx as usize) };
+        unsafe { fdtable::open_put(open) };
+        return ret;
     }
     let ret = unsafe {
         if (*open).kind != crate::pipe::FD_UNIX {
@@ -3525,6 +3697,21 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
     let open = unsafe { fd_open(fd) };
     if open.is_null() {
         return EBADF as i64;
+    }
+    if unsafe { (*open).kind == crate::net::FD_SOCKET } {
+        let pml4 = unsafe { (*sched::current()).pml4 };
+        let id = unsafe { (*open).pipe };
+        let nb = unsafe {
+            (*open).flags & fdtable::O_NONBLOCK != 0 || r.r10 & MSG_DONTWAIT != 0
+        };
+        let n = unsafe { net_recv_fd(id, pml4, r.rsi, r.rdx as usize, nb) };
+        if n >= 0 && r.r8 != 0 {
+            if let Some((_, _, rip, rp)) = crate::net::socket_names(id) {
+                let _ = unsafe { inet_sockaddr_out(pml4, r.r8, r.r9, rip, rp) };
+            }
+        }
+        unsafe { fdtable::open_put(open) };
+        return n;
     }
     let ret = unsafe {
         if (*open).kind != crate::pipe::FD_UNIX {
@@ -3898,6 +4085,13 @@ fn sys_setsockopt(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
+        if (*open).kind == crate::net::FD_SOCKET {
+            // Accept common TCP/UDP socket options; the fixed net queues do
+            // not expose tuning knobs, so an option is a no-op rather than an
+            // error (glibc sets TCP_NODELAY/SO_KEEPALIVE during startup).
+            fdtable::open_put(open);
+            return 0;
+        }
         if (*open).kind != crate::pipe::FD_UNIX {
             fdtable::open_put(open);
             return ENOTSOCK as i64;
@@ -3939,6 +4133,59 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
+        if (*open).kind == crate::net::FD_SOCKET {
+            let id = (*open).pipe;
+            let proto = crate::net::socket_proto(id);
+            fdtable::open_put(open);
+            if r.rsi != SOL_SOCKET {
+                return EOPNOTSUPP as i64;
+            }
+            if r.r8 == 0 || r.r10 == 0 {
+                return EFAULT as i64;
+            }
+            let pml4 = (*sched::current()).pml4;
+            let mut cb = [0u8; 4];
+            if copy_from_user(pml4, r.r8, &mut cb).is_err() {
+                return EFAULT as i64;
+            }
+            let cap = u32::from_le_bytes(cb) as usize;
+            let mut out = [0u8; 16];
+            let n = match r.rdx {
+                SO_TYPE => {
+                    let t = if proto == Some(crate::net::SOCK_TCP) {
+                        SOCK_STREAM as i32
+                    } else {
+                        SOCK_DGRAM as i32
+                    };
+                    out[0..4].copy_from_slice(&t.to_le_bytes());
+                    4
+                }
+                SO_ERROR => {
+                    out[0..4].copy_from_slice(&0i32.to_le_bytes());
+                    4
+                }
+                SO_DOMAIN => {
+                    out[0..4].copy_from_slice(&(AF_INET as i32).to_le_bytes());
+                    4
+                }
+                SO_SNDBUF | SO_RCVBUF => {
+                    out[0..4].copy_from_slice(&8192i32.to_le_bytes());
+                    4
+                }
+                _ => return EOPNOTSUPP as i64,
+            };
+            if cap < n {
+                return EINVAL as i64;
+            }
+            if write_user(pml4, r.r10, &out[..n]).is_err() {
+                return EFAULT as i64;
+            }
+            let n32 = n as u32;
+            if write_user(pml4, r.r8, &n32.to_le_bytes()).is_err() {
+                return EFAULT as i64;
+            }
+            return 0;
+        }
         if (*open).kind != crate::pipe::FD_UNIX {
             fdtable::open_put(open);
             return ENOTSOCK as i64;

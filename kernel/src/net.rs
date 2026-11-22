@@ -2042,6 +2042,60 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
     }
 }
 
+/// Readiness for poll/select/epoll.  Returns `(readable, writable, hup)`.
+pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
+    // Linux poll/select do not otherwise drive the polled NIC; drain RX (and
+    // service retransmits) before inspecting the socket state.
+    poll();
+    if id as usize >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if !s.used {
+            return None;
+        }
+        match s.proto {
+            SOCK_TCP => {
+                let readable = s.rx_count > 0
+                    || s.state == SOCK_CLOSE_WAIT
+                    || s.state == SOCK_CLOSED;
+                let writable = s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT;
+                let hup = s.state == SOCK_CLOSED
+                    || (s.state == SOCK_CLOSE_WAIT && s.rx_count == 0);
+                Some((readable, writable, hup))
+            }
+            SOCK_UDP => Some((s.rx_count > 0, true, false)),
+            _ => None,
+        }
+    })
+}
+
+/// Protocol of an allocated socket: `SOCK_TCP` or `SOCK_UDP`.
+pub fn socket_proto(id: u8) -> Option<u8> {
+    if id as usize >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if s.used { Some(s.proto) } else { None }
+    })
+}
+
+/// `(local_ip, local_port, remote_ip, remote_port)` for getsockname/getpeername.
+pub fn socket_names(id: u8) -> Option<(u32, u16, u32, u16)> {
+    if id as usize >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if !s.used {
+            return None;
+        }
+        Some((n.ip, s.local_port, s.remote_ip, s.remote_port))
+    })
+}
+
 pub fn socket_is_eof(id: u8) -> bool {
     with_net(|n| {
         (id as usize) < MAX_SOCKETS
