@@ -584,7 +584,7 @@ def test_ffs2(args, workdir: str, transcript: list[str],
         s = q.serial
         cmd_ok(s, "blk", ["usb0", "usb0:0"], failures, transcript)
         cmd_ok(s, "mkdir /mnt", ["mkdir:"], failures, transcript)
-        out = cmd_ok(s, "mount ffs2 usb0 /mnt", ["mount:", "ferrumfs2"],
+        out = cmd_ok(s, "mount ffs2 usb0 /mnt ro", ["mount:", "ferrumfs2"],
                      failures, transcript)
         if ", ro" not in out:
             failures.append("ffs2: mount did not report read-only")

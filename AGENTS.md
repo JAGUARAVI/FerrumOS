@@ -233,10 +233,10 @@ The user's explicit steering for this repository:
   superblock ring, variable-key B-tree, extents, and a 21-check corruption
   suite. `docs/FERRUMFS2_DESIGN.md` is the v2 design (checksummed COW metadata,
   refcounts, snapshots, permissions). The kernel FFS2 **read-write M1** is
-  implemented: COW commits, write/truncate/create/mkdir/unlink/rmdir, strict
-  writable mount validation and a power-cut matrix; see `docs/FFS2_KERNEL.md`.
-  Snapshots, permissions/ACLs, rename/link/symlink, mmap and kernel fsck repair
-  are **not** implemented.
+  implemented: COW commits, write/truncate/create/mkdir/rename/unlink/rmdir,
+  strict writable mount validation and a power-cut matrix; see
+  `docs/FFS2_KERNEL.md`. Snapshots, permissions/ACLs, hard links/symlinks,
+  fallocate, mmap and kernel fsck repair are **not** implemented.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
 
