@@ -14,18 +14,20 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 - BIOS and UEFI boot; 12/12 serial suites.
 - Native userland; graphical desktop; in-tree browser with ES5-subset JS.
-- 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes.
+- 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18).
+- 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes;
+  MBR+GPT (backup recovery), FAT32 LFN create/rename.
 - Linux ABI: static/dynamic/PIE glibc, ld.so, high mmap, pthreads/futex/TLS,
   QuickJS ES2020, Boa ES2024.
 - Native Boa: 3.05 MiB `/disk/bin/js`, ES2024 subset + DOM/events, no ABI.
-- Compressed initrd: kernel ~967 KiB; 4 MiB architectural relocation in
-  progress.
+- Compressed initrd: kernel ~967 KiB; A26 16 MiB relocation and A18 SMP are
+  merged.
 - Native vDSO: pid/ppid/uptime calls 17–58× cheaper than Linux syscalls in
   measured TCG runs; raw native `syscall` at parity.
-- VFS mount table + FAT32 (A14) and dynamic fd table (A25) are complete but
-  not yet merged.
-- FFS2 host core: deterministic mkfs, reader, fsck, 21 checks; no kernel
-  mount/write yet.
+- VFS mount table + FAT32 (A14), dynamic fd table (A30), fork/exec/signals
+  (A21), FFS2 read-only mount (A32) and SMP (A18) are merged.
+- FFS2 host core: deterministic mkfs, reader, fsck, 21 checks; kernel
+  read-write/crash integration is running (A37).
 
 ## P0 — stabilize and integrate (do first)
 

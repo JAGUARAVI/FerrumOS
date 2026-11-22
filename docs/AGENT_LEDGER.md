@@ -22,18 +22,18 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A11 | Boa on Linux ABI | merged | ES2024 14 checks, 3.93 MiB static | Boa needs std; not no_std |
 | A12 | Native Boa + DOM | merged | 3.05 MiB `/disk/bin/js` no ABI; M0–M3; `test-nativejs`/`test-dom` | M4 live page scripts partial (file DOM bridge); no Intl/Temporal/TLS |
 | A13 | ABI vs native perf | merged | Linux open −45%, write1 −38%, read −27%, clock −37%; native SYS_OPEN bug fixed | Native still slower than Linux raw syscalls; A17 follows |
-| A14 | VFS mount + FAT32 + block layer | **merged** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean | No journal/crash; GPT + FAT32 LFN create/rename added later; ext2 unsupported |
+| A14 | VFS mount + FAT32 + block layer | **merged** | 18 mount tests; FAT32 rw/LFN; `/disk`+`/esp`+`/mnt/fs2`+`/mnt/fat`; AHCI/NVMe mount; fsck.vfat clean; GPT+backup and FAT32 rename added later | No journal/crash; ext2/exFAT unsupported; VFS names 64 bytes |
 | A15 | FerrumFS2 design review | merged (design) | 35 findings; v2 design corrected | None; doc only |
 | A16 | FFS2 host core | merged | mkfs/reader/fsck, CRC/B-tree/extents, 21 corruption checks | No kernel mount, write/COW/crash, snapshots, permissions |
 | A17 | Native fast syscalls + vDSO | merged | vDSO getpid 17–58× cheaper; raw v2 ≈ Linux; `int 0x80` still 2.7–5.1× slower | ABI v2 wrappers; vDSO page layout; raw int cannot beat syscall |
 | A18 | SMP/AP bring-up | **merged** | 16 MiB/A14/A30/A21/A31: xAPIC, INIT-SIPI-SIPI trampoline, per-CPU GDT/TSS/IDT/timer/IPIs, per-CPU scheduler, work stealing; `-smp 1/2/4` BIOS and `-smp 4` UEFI PASS; 12/12, Linux/threads/FS/FFS2/browser/Boa PASS | Ring-3 pinned CPU0; no x2APIC/IOAPIC/MSI/hotplug/load-balancing policy; cooperative kernel preemption; no SMP speedup claim |
-| A19 | Memory >8 GiB | merged (tests pending final) | 12 GiB tested, 4 GiB high pages, 64 GiB cap, 1 GiB pages; BIOS/UEFI | Linux PML4 only maps 0–8 GiB (PF risk); 64 GiB untested; alloc_contig 16 MiB |
+| A19 | Memory >8 GiB | **merged, high map fixed** | 12 GiB tested, 4 GiB high pages, 64 GiB cap, 1 GiB pages; Linux PML4 now maps 1..64 GiB; ABI high-mmap PASS at 12 GiB; alloc_contig 256 MiB | 64 GiB untested; no NUMA/hotplug |
 | A20 | Compressed initrd | merged | initrd 1.38 MiB→277 KiB; kernel 2.13→0.97 MiB; 12/12, browser/GUI | Raw initrd 16 MiB cap; harnesses reading v1 must decompress |
-| A21 | fork/exec/signals/epoll | **rebase complete (isolated)** | On A26+A30 main: fork/vfork deep copy, execve static/PIE/ld.so/#!, wait4/pgroups, dynamic-table fd inheritance/CLOEXEC, pipe2/dup/sendfile/SIGPIPE/O_APPEND, signals, epoll/eventfd/timerfd; process 8/8 PASS, real PIE dash pipelines+external PASS; test 12/12, Linux+IPC+threads/FS/browser/Boa PASS | No COW, tty job control/termios signal delivery, rusage/waitid; epoll level-triggered only; bounded eventfd/timerfd/epoll objects |
-| A22 | Unix sockets/memfd/PTY | **isolated** | 129 IPC checks; SCM_RIGHTS; shared memfd; PTY/termios; poll readiness; 12/12 + Linux/threads | No fork/exec/signals/epoll/eventfd; 16 fds; no filesystem socket inode; fd offsets not shared |
+| A21 | fork/exec/signals/epoll | **merged** (`174a20b`) | fork/vfork deep copy, execve static/PIE/ld.so/#!, wait4/pgroups, dynamic-table fd inheritance/CLOEXEC, pipe2/dup/sendfile/SIGPIPE/O_APPEND, signals, epoll/eventfd/timerfd; process 8/8 PASS, real PIE dash pipelines/external PASS; ABI/fdtable/IPC/threads/FS/browser/Boa PASS | No COW/demand paging, tty job control/termios signal delivery, rusage/waitid; epoll level-triggered only; deterministic AT_RANDOM |
+| A22 | Unix sockets/memfd/PTY | **merged via A30** | 129 IPC checks; SCM_RIGHTS; shared memfd; PTY/termios; poll readiness | No filesystem socket inode; PTY signal delivery still absent |
 | A23 | Firefox headless | running on latest2 | `/tmp/ferrum-a23-latest2` at 14ea473a: 16 MiB, A14/A30/A31/A32/A34/A36 + **A21 process layer**; 709 MiB bundle/stage symlinked | Real Firefox run pending; A21 gaps (no COW fork, job control, siginfo/rusage, level epoll, deterministic AT_RANDOM, no sandbox) may still block |
 | A24 | Process/file API v2 design | merged (design) | 2,500 lines: dynamic fdtable, spawn_ex, io_uring-like rings, page cache, Linux mapping | Found current fd bugs; implementation A25 |
-| A25 | Dynamic fd table | **isolated** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; Linux 7/7 | No fork/exec/SCM_RIGHTS; A22/A21 must integrate |
+| A25 | Dynamic fd table | **merged via A30** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; fork/exec inheritance added by A21 | No quotas/OOM-kill policy |
 | A26 | Kernel relocation >16 MiB | merged | kernel @0x1000000, 64 MiB bound; BIOS/UEFI 12/12, Linux/threads/browser/FS/nativeJS/DOM PASS | OVMF staging path exercised; direct claim path not observed; stale docs outside scope |
 | A27 | FFS2 COW writes/crash | merged (host) | 17/17 write checks; 229 crash images old-or-new clean; refcounts, ring, ENOSPC/corruption; 69 MiB/s host write | No kernel/VFS integration; snapshots refused; no permissions; no full fsck repair |
 | A28 | FFS2 metadata/snapshots | merged (host) | 11 new core tests; 21/21 host suite; permissions/ACLs/quotas/xattrs/snapshot/refcount codecs, zero-write read fixture | No persistent metadata trees in mkfs/reader/fsck, no write/COW/GC integration, no kernel/VFS/syscalls |
@@ -41,10 +41,24 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A30 | Merge A22 IPC + A25 fdtable | **merged** | 1024/65536 refcounted fd table, 7/7 fdtable + 129 IPC checks; AF_UNIX/SCM_RIGHTS/memfd/PTY/poll; BIOS/UEFI/FS/threads/browser/Boa PASS | No fork/exec/wait4/signals/epoll; PTY raw, no interactive dash |
 | A31 | Security review remediation | **merged** | Rebased K-01..K-17 + U-01/U-11..U-15 onto 16 MiB/A14/A30; security PoCs PASS, 12/12 BIOS/UEFI, Linux/fdtable/IPC/threads/FS/net/browser/Boa PASS | K-08 quotas, K-10, K-18, K-21, U-02.. and residual TCP hardening remain |
 | A32 | Kernel FFS2 read-only mount | **merged** | ATA/partitioned/AHCI/NVMe mounts; inline/multi-block/subdir/sparse reads match host; EROFS writes; malformed images rejected; boot disk unchanged | No kernel write/COW/snapshot/permissions/fsck/mmap; VFS 64-byte names; not auto-mounted |
-| A33 | Lazy FPU + PCID | running | — | FPU save only when used; PCID TLB preservation; measured switch/TLB loops |
+| A33 | Lazy FPU + PCID | **rebasing (a33c)** | a33b (base `afbe801b`): lazy `#NM`, `CR0.TS`, PCID/INVPCID with PGE fallback; integer switch **2.48× med-of-min / 3.76× paired**, x87 neutral; 12/12, Linux/threads/FS/FFS2/browser/Boa PASS | Rebase onto current main (`709649e4`) preserving A21 fork/signals and A18 per-CPU scheduler; PCID untestable under TCG |
 | A34 | Console glyph cache/blit | **merged** | 86× print 16 KiB, 250× 1000 lines, 201× scroll; scroll smear fixed (0/6144 mismatched cells); 12/12, browser PASS | `clear` no stable TCG win; text shadow <=256x96 cells |
 | A36 | Huge-page heap | **merged** | 2 MiB-aligned 4/64 MiB allocations, 256 MiB contig cap, 64-entry tracker; fragmentation/fallback/ENOMEM PASS; 12/12/FS/Linux/threads | TCG shows no bandwidth win; 64 MiB copy host-stall dominated; 4 KiB fallback kept |
+| A37 | Kernel FFS2 read-write | running | COW metadata, create/write/truncate/mkdir/unlink, crash matrix; host fsck/read-back | No snapshots/permissions/fsck repair/mmap; not merged yet |
+| A38 | USB mass storage | running | xHCI bulk + BOT/SCSI, `usb0` block/VFS integration; FAT32 read/write + host fsck | Hubs/hotplug/multi-LUN/4Kn not claimed yet |
 | S1 | Independent security review | merged (doc/tasks) | 1272-line review; K-01 arbitrary physical RW PoC, K-02 lock-up PoC | **Do not expose untrusted code** until fixed; see ROADMAP P0.7 |
+
+## Local milestones (main tree)
+
+These were implemented and tested directly in main; they are not subagent
+reports but are part of the verified baseline.
+
+| # | Work | Evidence |
+|---|---|---|
+| L1 | Linux PML4 high identity map | `build_low_pml4` maps 1..64 GiB; `tests/linux/abi_test.py` at 12 GiB passes high anon/file mmap |
+| L2 | DHCP + static/ARP + port reuse | `dhcp` DISCOVER/OFFER/REQUEST/ACK, `net set`, `net arp [flush]`; ephemeral ports advance 49152..65535; 3 consecutive `tests/net/net_test.py` PASS |
+| L3 | GPT + backup recovery | protective MBR, primary/backup header+entry CRC, type-GUID map; `tests/fs/gpt_test.py` mounts FAT32 via GPT, recovers torn primary, rejects both-corrupt |
+| L4 | VFS/FFS1/FAT32/memfs rename | `mv` + `SYS_RENAME` (42); LFN grow/shrink, cross-directory, directory `..`, replacement; `tests/fs/fat_rename_test.py`, `rename_test.py` PASS |
 
 ## Cross-cutting findings from reports
 
