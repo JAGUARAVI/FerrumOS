@@ -848,6 +848,7 @@ MOCK_RESPONSES = {
     "run /bin/sh -c '/bin/env'": "PATH=/bin:/disk/bin",
     "run /bin/sleep 1": "run: pid 2 exited (0)",
     "run /bin/df": "Filesystem      Type       Size  Avail  Mounted on",
+    "run /bin/free": "Mem:",
     "run /bin/bench": "bench: 120000 iterations in 10 ms",
     "ls": "bin  dev  etc  proc",
     "cat /etc/motd": "Welcome to FerrumOS - a ferrous little kernel.",
