@@ -4609,6 +4609,85 @@ fn sys_sysinfo(r: &LinuxRegs) -> i64 {
     0
 }
 
+
+fn sys_statx(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let Some(idx) = (unsafe { crate::vfs::lookup(path) }) else {
+        return ENOENT as i64;
+    };
+    let Some(info) = crate::vfs::stat_info(idx) else {
+        return ENOENT as i64;
+    };
+    let mut stx = [0u8; 256];
+    // STATX_BASIC_STATS: TYPE|MODE|NLINK|UID|GID|ATIME|MTIME|CTIME|INO|SIZE|BLOCKS
+    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    stx[16..20].copy_from_slice(&1u32.to_le_bytes());
+    stx[28..30].copy_from_slice(&info.mode.to_le_bytes());
+    stx[32..40].copy_from_slice(&info.id.to_le_bytes());
+    stx[40..48].copy_from_slice(&info.size.to_le_bytes());
+    let blocks = if info.blocks != 0 {
+        info.blocks as u64
+    } else {
+        (info.size + 511) / 512
+    };
+    stx[48..56].copy_from_slice(&blocks.to_le_bytes());
+    for off in [64usize, 96, 112] {
+        stx[off..off + 8].copy_from_slice(&(info.mtime as i64).to_le_bytes());
+    }
+    if unsafe { write_user(pml4, r.r8, &stx) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_getcpu(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rdi != 0 {
+        if unsafe { write_user(pml4, r.rdi, &0u32.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
+    }
+    if r.rsi != 0 {
+        if unsafe { write_user(pml4, r.rsi, &0u32.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_membarrier(r: &LinuxRegs) -> i64 {
+    // QUERY returns the supported command mask.  The kernel has no registered
+    // private-expedited users, so report no optional commands; glibc treats
+    // that as "not available" and falls back to its normal barriers.
+    if r.rdi == 0 {
+        0
+    } else {
+        ENOSYS as i64
+    }
+}
+
+fn sys_sched_setaffinity(r: &LinuxRegs) -> i64 {
+    if r.rdi != 0 && r.rdi != sched::current_tid() as u64 {
+        return EINVAL as i64;
+    }
+    if r.rsi < 8 {
+        return EINVAL as i64;
+    }
+    // Ring-3 tasks are pinned to CPU 0 by the A18 scheduler.  Accepting a mask
+    // is best-effort; do not pretend a migration happened.
+    0
+}
+
 fn sys_getdents64(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let ptr = r.rsi;
@@ -6821,7 +6900,12 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         131 => sys_sigaltstack(regs),
         186 => sched::current_tid() as i64, // gettid
         202 => sys_futex(regs),
+        203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
+        309 => sys_getcpu(regs),
+        324 => sys_membarrier(regs),
+        332 => sys_statx(regs),
+        334 => ENOSYS as i64, // rseq registration: glibc falls back
         218 => sys_set_tid_address(regs),
         228 => sys_clock_gettime(regs),
         232 => sys_epoll_wait(regs),

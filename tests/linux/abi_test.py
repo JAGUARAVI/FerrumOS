@@ -158,6 +158,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "at_probe.c"), "-o", atprobe],
             check=True,
         )
+        statxprobe = os.path.join(work, "statxprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "statx_probe.c"), "-o", statxprobe],
+            check=True,
+        )
         fdprobe = os.path.join(work, "fdtable")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -175,6 +181,7 @@ def main() -> int:
             (high, "/bin/high-mmap"),
             (timeprobe, "/bin/timeprobe"),
             (atprobe, "/bin/atprobe"),
+            (statxprobe, "/bin/statxprobe"),
             (fdprobe, "/bin/fdtable"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
@@ -287,6 +294,18 @@ def main() -> int:
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_at):
                 failures.append("at probe did not exit 0")
 
+            q.send("linux-dyn /disk/bin/statxprobe")
+            out_statx = q.read_until(rb"ferrum:/# ", 90)
+            transcript.append(out_statx)
+            for marker in (b"STATX-OK", b"CPU-OK", b"MEMBARRIER-QUERY=",
+                           b"AFFINITY-OK", b"STATX-PROBE-OK"):
+                if marker not in out_statx:
+                    failures.append(
+                        f"statx probe: {marker.decode()} missing; got:\n"
+                        + out_statx.decode("utf-8", "replace")[-700:])
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_statx):
+                failures.append("statx probe did not exit 0")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -341,6 +360,7 @@ def main() -> int:
     print("  PASS high anonymous mmap above 4 GiB")
     print("  PASS CLOCK_REALTIME/gettimeofday/time wall clock and nanosleep")
     print("  PASS getdents64/*at/prctl/getrusage/sysinfo")
+    print("  PASS statx/getcpu/membarrier/sched_setaffinity")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

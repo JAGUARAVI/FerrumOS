@@ -31,7 +31,7 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 | A20 | Compressed initrd | merged | initrd 1.38 MiB→277 KiB; kernel 2.13→0.97 MiB; 12/12, browser/GUI | Raw initrd 16 MiB cap; harnesses reading v1 must decompress |
 | A21 | fork/exec/signals/epoll | **merged** (`174a20b`) | fork/vfork deep copy, execve static/PIE/ld.so/#!, wait4/pgroups, dynamic-table fd inheritance/CLOEXEC, pipe2/dup/sendfile/SIGPIPE/O_APPEND, signals, epoll/eventfd/timerfd; process 8/8 PASS, real PIE dash pipelines/external PASS; ABI/fdtable/IPC/threads/FS/browser/Boa PASS | No COW/demand paging, tty job control/termios signal delivery, rusage/waitid; epoll level-triggered only; deterministic AT_RANDOM |
 | A22 | Unix sockets/memfd/PTY | **merged via A30** | 129 IPC checks; SCM_RIGHTS; shared memfd; PTY/termios; poll readiness | No filesystem socket inode; PTY signal delivery still absent |
-| A23 | Firefox headless | running on latest2 | `/tmp/ferrum-a23-latest2` at 14ea473a: 16 MiB, A14/A30/A31/A32/A34/A36 + **A21 process layer**; 709 MiB bundle/stage symlinked | Real Firefox run pending; A21 gaps (no COW fork, job control, siginfo/rusage, level epoll, deterministic AT_RANDOM, no sandbox) may still block |
+| A23 | Firefox headless | **version PASS, headless blocked** | `/tmp/ferrum-a23-latest2` commit `9f9632a`: real Mozilla Firefox 160.0.1 `firefox-bin --version` exits 0 on BIOS+UEFI; launcher `firefox` at 0x200000 fails spawn; headless reaches glxtest/NSS/fontconfig/SpiderMonkey then hangs at child IPC (`ENOTCONN`) and never writes the screenshot | Needs kernel fixes rebased onto current main (demand-paged private VMAs, mprotect, /dev/shm, /proc/self, waitid, ARCH_SET_GS, futex wake, argv/auxv); child IPC layer fix; fonts/fontconfig; A21 clone3/COW/siginfo/job-control gaps |
 | A24 | Process/file API v2 design | merged (design) | 2,500 lines: dynamic fdtable, spawn_ex, io_uring-like rings, page cache, Linux mapping | Found current fd bugs; implementation A25 |
 | A25 | Dynamic fd table | **merged via A30** | 1024/65536, shared OpenFile, dup/close_range/CLOEXEC, 200 fds; fork/exec inheritance added by A21 | No quotas/OOM-kill policy |
 | A26 | Kernel relocation >16 MiB | merged | kernel @0x1000000, 64 MiB bound; BIOS/UEFI 12/12, Linux/threads/browser/FS/nativeJS/DOM PASS | OVMF staging path exercised; direct claim path not observed; stale docs outside scope |
@@ -62,6 +62,7 @@ reports but are part of the verified baseline.
 | L5 | Wall-clock time | CMOS RTC cached with PIT advance; Linux `CLOCK_REALTIME`/`gettimeofday`/`time`/`nanosleep`; glibc `time_probe` PASS (post-2020, monotonic distinct) |
 | L6 | Linux path/dir/resource syscalls | `getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`, `prctl`, `getrusage`, `sysinfo`; glibc `at_probe` PASS (DIR/AT/PRCTL/RUSAGE/SYSINFO) |
 | L7 | SNTP wall-clock sync | `ntp host[:port]`, mode-3 request/mode-4 reply, `rtc::set_unix`; `tests/net/ntp_test.py` fixes date to 2026-07-01 and checks `date` |
+| L8 | statx/getcpu/membarrier/affinity | Linux `statx`, `getcpu`, `membarrier(QUERY)`, `sched_setaffinity`; glibc `statx_probe` PASS (`size=785456 mode=100644 mask=7ff`) |
 
 ## Cross-cutting findings from reports
 
