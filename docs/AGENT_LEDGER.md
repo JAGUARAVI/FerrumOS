@@ -59,6 +59,7 @@ reports but are part of the verified baseline.
 | L2 | DHCP + static/ARP + port reuse | `dhcp` DISCOVER/OFFER/REQUEST/ACK, `net set`, `net arp [flush]`; ephemeral ports advance 49152..65535; 3 consecutive `tests/net/net_test.py` PASS |
 | L3 | GPT + backup recovery | protective MBR, primary/backup header+entry CRC, type-GUID map; `tests/fs/gpt_test.py` mounts FAT32 via GPT, recovers torn primary, rejects both-corrupt |
 | L4 | VFS/FFS1/FAT32/memfs rename | `mv` + `SYS_RENAME` (42); LFN grow/shrink, cross-directory, directory `..`, replacement; `tests/fs/fat_rename_test.py`, `rename_test.py` PASS |
+| L5 | Wall-clock time | CMOS RTC cached with PIT advance; Linux `CLOCK_REALTIME`/`gettimeofday`/`time`/`nanosleep`; glibc `time_probe` PASS (post-2020, monotonic distinct) |
 
 ## Cross-cutting findings from reports
 

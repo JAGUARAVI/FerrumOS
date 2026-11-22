@@ -146,6 +146,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "high_mmap.c"), "-o", high],
             check=True,
         )
+        timeprobe = os.path.join(work, "timeprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "time_probe.c"), "-o", timeprobe],
+            check=True,
+        )
         fdprobe = os.path.join(work, "fdtable")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -161,6 +167,7 @@ def main() -> int:
             (dyn, "/bin/hello-dyn"),
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
+            (timeprobe, "/bin/timeprobe"),
             (fdprobe, "/bin/fdtable"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
@@ -243,6 +250,24 @@ def main() -> int:
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out5):
                 failures.append("high mmap probe did not exit 0")
 
+            q.send("linux-dyn /disk/bin/timeprobe")
+            out_time = q.read_until(rb"ferrum:/# ", 90)
+            transcript.append(out_time)
+            if b"TIME-OK" not in out_time:
+                failures.append("time probe: TIME-OK missing")
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_time):
+                failures.append("time probe did not exit 0")
+            mt = re.search(rb"TIME t=(\d+) realtime=(\d+)\..* mono=(\d+)\.", out_time)
+            if mt is None:
+                failures.append("time probe: TIME fields missing")
+            else:
+                if int(mt.group(1)) < 1577836800:
+                    failures.append("time(): not a post-2020 wall clock")
+                if int(mt.group(2)) < 1577836800:
+                    failures.append("clock_gettime(CLOCK_REALTIME): not post-2020")
+                if int(mt.group(3)) >= int(mt.group(2)):
+                    failures.append("CLOCK_MONOTONIC is not distinct from realtime")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -295,6 +320,7 @@ def main() -> int:
     print("  PASS dynamic glibc through in-tree ld.so (printf/getpid/getuid)")
     print("  PASS default-PIE glibc through in-tree ld.so")
     print("  PASS high anonymous mmap above 4 GiB")
+    print("  PASS CLOCK_REALTIME/gettimeofday/time wall clock and nanosleep")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

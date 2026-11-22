@@ -4401,8 +4401,17 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
     0
 }
 
+fn clock_ms(clockid: u64) -> u64 {
+    // CLOCK_REALTIME(0), REALTIME_COARSE(5) and REALTIME_ALARM(8) are wall
+    // time; every other clock this kernel implements is monotonic uptime.
+    match clockid {
+        0 | 5 | 8 => crate::rtc::unix_ms(),
+        _ => crate::pit::uptime_ms(),
+    }
+}
+
 fn sys_clock_gettime(r: &LinuxRegs) -> i64 {
-    let ms = crate::pit::uptime_ms();
+    let ms = clock_ms(r.rdi);
     // 16-byte timespec on the stack: the previous `.to_le_bytes().concat()`
     // allocated twice per call, and clock_gettime is a glibc hot path.
     let mut ts = [0u8; 16];
@@ -4415,11 +4424,10 @@ fn sys_clock_gettime(r: &LinuxRegs) -> i64 {
     0
 }
 
-/// gettimeofday(2).  FerrumOS has no vDSO and no persistent wall clock in
-/// the Linux path, so this reports monotonic uptime like clock_gettime.
-/// QuickJS/glibc use it for Date and elapsed-time helpers.
+/// gettimeofday(2) reports the CMOS-backed wall clock; the old uptime value
+/// made `Date`, glibc and certificate validity checks believe it was 1970.
 fn sys_gettimeofday(r: &LinuxRegs) -> i64 {
-    let ms = crate::pit::uptime_ms();
+    let ms = crate::rtc::unix_ms();
     let pml4 = unsafe { (*sched::current()).pml4 };
     if r.rdi != 0 {
         let mut tv = [0u8; 16];
@@ -4431,6 +4439,92 @@ fn sys_gettimeofday(r: &LinuxRegs) -> i64 {
     }
     if r.rsi != 0 {
         if unsafe { write_user(pml4, r.rsi, &[0u8; 8]) }.is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_time(r: &LinuxRegs) -> i64 {
+    let secs = crate::rtc::unix_seconds();
+    if r.rdi != 0 {
+        let pml4 = unsafe { (*sched::current()).pml4 };
+        if unsafe { write_user(pml4, r.rdi, &secs.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
+    }
+    secs as i64
+}
+
+fn read_timespec(pml4: u64, ptr: u64) -> Result<(u64, u64), i64> {
+    let mut raw = [0u8; 16];
+    if unsafe { copy_from_user(pml4, ptr, &mut raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL as i64);
+    }
+    Ok((sec as u64, nsec as u64))
+}
+
+fn write_timespec(pml4: u64, ptr: u64, ms: u64) -> Result<(), i64> {
+    if ptr == 0 {
+        return Ok(());
+    }
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&(ms / 1000).to_le_bytes());
+    raw[8..16].copy_from_slice(&(((ms % 1000) * 1_000_000) as u64).to_le_bytes());
+    if unsafe { write_user(pml4, ptr, &raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(())
+}
+
+fn sleep_ms_bounded(ms: u64) {
+    // Cap a single sleep so a bogus request cannot pin a task for years; the
+    // timer tick still wakes the scheduler throughout.
+    sched::sleep_ms(ms.min(24 * 60 * 60 * 1000));
+}
+
+fn sys_nanosleep(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let (sec, nsec) = match read_timespec(pml4, r.rdi) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+    let start = crate::pit::uptime_ms();
+    sleep_ms_bounded(ms);
+    let elapsed = crate::pit::uptime_ms().saturating_sub(start);
+    if let Err(e) = write_timespec(pml4, r.rsi, ms.saturating_sub(elapsed)) {
+        return e;
+    }
+    0
+}
+
+fn sys_clock_nanosleep(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let (sec, nsec) = match read_timespec(pml4, r.rdx) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut ms = sec.saturating_mul(1000).saturating_add(nsec / 1_000_000);
+    const TIMER_ABSTIME: u64 = 1;
+    if r.rsi & TIMER_ABSTIME != 0 {
+        ms = ms.saturating_sub(clock_ms(r.rdi));
+    }
+    sleep_ms_bounded(ms);
+    0
+}
+
+fn sys_clock_getres(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rsi != 0 {
+        let mut ts = [0u8; 16];
+        ts[8..16].copy_from_slice(&1_000_000u64.to_le_bytes()); // 1 ms PIT
+        if unsafe { write_user(pml4, r.rsi, &ts) }.is_err() {
             return EFAULT as i64;
         }
     }
@@ -6395,7 +6489,11 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         61 => sys_wait4(regs),
         62 => sys_kill(regs),
         79 => sys_getcwd(regs),
+        35 => sys_nanosleep(regs),
         96 => sys_gettimeofday(regs),
+        201 => sys_time(regs),
+        229 => sys_clock_getres(regs),
+        230 => sys_clock_nanosleep(regs),
         9 => sys_mmap(regs),
         10 => 0, // mprotect: RELRO enforcement is a later hardening step
         12 => sys_brk(regs),

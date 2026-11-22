@@ -172,6 +172,10 @@ The user's explicit steering for this repository:
   still partial (file-based DOM bridge); do not call it Firefox parity.
   Engine comparison: `docs/BROWSER_ENGINES.md`; porting notes:
   `third_party/boa/PORTING.md`.
+- Wall-clock time comes from the CMOS RTC, cached at first use and advanced
+  by the PIT; Linux `CLOCK_REALTIME`, `gettimeofday`, `time` and file mtimes
+  use it, while `CLOCK_MONOTONIC` remains uptime. `tests/linux/time_probe.c`
+  proves a post-2020 realtime clock and working `nanosleep`.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
   A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/

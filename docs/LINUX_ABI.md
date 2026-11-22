@@ -149,7 +149,9 @@ file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
 `sched_yield`, `sched_getaffinity`,
 `getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`,
 `uname`, `arch_prctl` (`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
-`clock_gettime`, `gettimeofday`, `ioctl` (termios/winsize/pgrp/FIONREAD for
+`clock_gettime`/`gettimeofday`/`time` (CMOS RTC wall clock; `CLOCK_MONOTONIC`
+stays PIT uptime), `nanosleep`/`clock_nanosleep`, `clock_getres`, `ioctl`
+(termios/winsize/pgrp/FIONREAD for
 PTYs; console `TIOCGWINSZ`; `TCGETS` on a non-tty is `ENOTTY`), `poll` (real
 readiness for files, pipes, AF_UNIX, memfds and PTYs, with a bounded blocking
 timeout), `set_tid_address` (clear-tid + futex wake),

@@ -1,6 +1,7 @@
 //! CMOS real-time clock.
 
 use crate::io::{inb, outb};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 fn read_cmos(reg: u8) -> u8 {
     unsafe {
@@ -59,6 +60,70 @@ pub fn now() -> Option<DateTime> {
         second: sec,
         weekday,
     })
+}
+
+/// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant).
+fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era as i64 * 146_097 + doe as i64 - 719_468
+}
+
+impl DateTime {
+    /// Seconds since the Unix epoch, or `None` for an out-of-range date.
+    pub fn unix(&self) -> Option<u64> {
+        if self.month < 1 || self.month > 12 || self.day < 1 || self.day > 31 {
+            return None;
+        }
+        if self.hour > 23 || self.minute > 59 || self.second > 59 {
+            return None;
+        }
+        let days = days_from_civil(self.year as i32, self.month as u32, self.day as u32);
+        let secs = days
+            .checked_mul(86_400)?
+            .checked_add(self.hour as i64 * 3_600 + self.minute as i64 * 60 + self.second as i64)?;
+        if secs < 0 {
+            None
+        } else {
+            Some(secs as u64)
+        }
+    }
+}
+
+// The RTC is read once and advanced with the PIT so a hot `clock_gettime`
+// never performs a slow, possibly torn CMOS read.  A later NTP client can
+// update the base through `set_unix`.
+static BOOT_UNIX: AtomicU64 = AtomicU64::new(0);
+static BOOT_MS: AtomicU64 = AtomicU64::new(0);
+
+pub fn unix_seconds() -> u64 {
+    unix_ms() / 1000
+}
+
+pub fn unix_ms() -> u64 {
+    let base = BOOT_UNIX.load(Ordering::Relaxed);
+    if base == 0 {
+        let Some(t) = now() else { return 0 };
+        let Some(sec) = t.unix() else { return 0 };
+        BOOT_UNIX.store(sec, Ordering::Relaxed);
+        BOOT_MS.store(crate::pit::uptime_ms(), Ordering::Relaxed);
+        return sec.saturating_mul(1000);
+    }
+    let now = crate::pit::uptime_ms();
+    let boot_ms = BOOT_MS.load(Ordering::Relaxed);
+    base.saturating_mul(1000)
+        .saturating_add(now.saturating_sub(boot_ms))
+}
+
+/// Set the wall clock (used by a future NTP client).  The current uptime
+/// becomes the new base so the clock keeps advancing monotonically.
+pub fn set_unix(seconds: u64) {
+    BOOT_UNIX.store(seconds, Ordering::Relaxed);
+    BOOT_MS.store(crate::pit::uptime_ms(), Ordering::Relaxed);
 }
 
 pub fn format(out: &mut [u8]) -> usize {
