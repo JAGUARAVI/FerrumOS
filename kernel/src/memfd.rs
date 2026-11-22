@@ -147,6 +147,51 @@ pub fn add_mapping(pml4: u64, id: u8, pages: u32) {
     }
 }
 
+/// fork: duplicate the shared-mapping references of `src` for `dst`.  The
+/// clone walker maps the same physical pages into the child; this keeps the
+/// memfd object's mapping count correct so neither address space frees pages
+/// that the other still maps.
+pub fn clone_space_refs(src: u64, dst: u64) -> bool {
+    let mut refs: Vec<(u8, u32)> = Vec::new();
+    {
+        let _g = MEMFD_LOCK.lock();
+        unsafe {
+            for slot in MAPREFS.iter() {
+                let Some(m) = slot else { continue };
+                if m.pml4 == src {
+                    refs.push((m.id, m.pages));
+                }
+            }
+        }
+    }
+    if refs.is_empty() {
+        return true;
+    }
+    let _g = MEMFD_LOCK.lock();
+    let free = unsafe {
+        MAPREFS.iter().filter(|s| s.is_none()).count()
+    };
+    if free < refs.len() {
+        return false;
+    }
+    for (id, pages) in refs {
+        unsafe {
+            if let Some(Some(m)) = MEMFDS.get_mut(id as usize) {
+                if m.used {
+                    m.maps = m.maps.saturating_add(pages);
+                }
+            }
+            for slot in MAPREFS.iter_mut() {
+                if slot.is_none() {
+                    *slot = Some(Box::new(MapRef { pml4: dst, id, pages }));
+                    break;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Drop mapping references owned by a dying Linux address space.
 pub unsafe fn unmap_space(pml4: u64) {
     let mut released: Vec<(u8, u32)> = Vec::new();

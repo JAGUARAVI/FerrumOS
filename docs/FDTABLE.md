@@ -3,12 +3,13 @@
 Status: **implemented** in `kernel/src/fdtable.rs` (declared as
 `crate::sched::fdtable`). The old fixed `[Fd; 16]` array is gone.
 
-This document describes the descriptor layer itself. It is deliberately not
-called a POSIX fd layer yet: `fork`/`execve` are still absent (clone is
-thread-only), there are no file locks, and `/proc/self/fd` is not provided.
-The IPC objects built on the table (AF_UNIX, SCM_RIGHTS, memfd, PTY) are
-documented in `docs/IPC_ABI.md`. Section [Remaining gaps](#remaining-gaps)
-lists the rest.
+This document describes the descriptor layer itself. `fork` now uses
+`copy_for_fork` (all descriptors including `FD_CLOEXEC`, shared `OpenFile`
+references) and `execve` uses `copy_for_spawn` (skips `FD_CLOEXEC`). There are
+no file locks and `/proc/self/fd` is not provided. The IPC objects built on
+the table (AF_UNIX, SCM_RIGHTS, memfd, PTY) are documented in
+`docs/IPC_ABI.md`; process/signal semantics in `docs/PROCESS_ABI.md`.
+Section [Remaining gaps](#remaining-gaps) lists the rest.
 
 ## Object kinds
 
@@ -142,10 +143,9 @@ the read/write/sleep.
 * **`dup3(old, new, flags)`**: only 0 or `O_CLOEXEC`; `old == new` is `EINVAL`.
 * **`close`**: `EBADF` for an unused/out-of-range descriptor; a second close is
   `EBADF`, not success.
-* **`close_range(first, last, flags)`**: supports 0 (close) and
-  `CLOSE_RANGE_CLOEXEC` (set `FD_CLOEXEC`). `CLOSE_RANGE_UNSHARE` is accepted and
-  treated as a plain close because there is no fork yet; it never copies the
-  table.
+* **`close_range(first, last, flags)`**: supports 0 (close),
+  `CLOSE_RANGE_CLOEXEC` (set `FD_CLOEXEC`) and `CLOSE_RANGE_UNSHARE` (replace
+  the table with a private `copy_for_fork` first).
 * **Limits**: default soft 1024 / hard 65536. `getrlimit`, `setrlimit` and
   `prlimit64` operate on `RLIMIT_NOFILE` (resource 7). Exhausting the soft limit
   returns `EMFILE`; `F_DUPFD` with `arg >= soft` returns `EINVAL`.
@@ -247,23 +247,21 @@ stdout).
 
 ## Remaining gaps
 
-* **No `fork` and no `execve`**: `clone` only supports the thread subset
-  (`CLONE_VM|CLONE_FILES|CLONE_THREAD|CLONE_SIGHAND`). Inheritance exists as a
-  spawn-time copy (`copy_for_spawn`), which skips `CLOEXEC` entries and is
-  exercised by native `spawn`; it is not an `exec` implementation.
 * **No file locks** (`F_SETLK`, `F_GETLK`, `flock`), no `O_PATH`, no
-  `F_DUPFD_QUERY`, no `close_range` sharing/unshare semantics.
+  `F_DUPFD_QUERY`.
 * **`fcntl(F_GETFL)` reports only the modelled flags**; `O_DIRECT`, `O_SYNC`,
   `O_CLOEXEC` in `F_GETFL` and access modes are not fully round-tripped.
-* **`write_node` replaces whole-file contents** and ignores the shared offset;
-  the fd layer tracks offsets, but FerrumOS VFS still has no partial-write API.
+* **`write_node` replaces whole-file contents**; the Linux fd layer now
+  implements offset/`O_APPEND` writes with a read/splice/write-back (16 MiB
+  cap) because the VFS still has no partial-write API.
 * **Per-subsystem caps remain**: `pipe::MAX_PIPES = 16`,
   `unix_socket::MAX_ENDPOINTS = 24`, `memfd::MAX_MEMFDS = 16`,
   `pty::MAX_PTYS = 8`, `net::MAX_SOCKETS = 8` and the VFS 1024-node limit.
   The fd table itself reaches 65536.
-* **No `epoll`/`eventfd`/`timerfd`/`signalfd`**; `poll` has real readiness for
-  files, pipes, AF_UNIX, memfds and PTYs but rescans and sleeps on scheduler
-  ticks (bounded 60 s).
+* **`epoll`/`eventfd`/`timerfd` exist but are small bounded tables**
+  (`FD_EVENTFD`/`FD_TIMERFD`/`FD_EPOLL`); level-triggered only, no edge
+  triggering or one-shot. `poll` additionally covers files, pipes, AF_UNIX,
+  memfds and PTYs and sleeps on scheduler ticks (bounded).
 * **`RLIMIT_NOFILE` is the only live rlimit**; the other resources report
   zeros (stack reports a fixed 8 MiB in `prlimit64`).
 * **stdin/stdout/stderr are console-only**, not a tty: no controlling

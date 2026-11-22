@@ -5,8 +5,20 @@
 > close_range, CLOEXEC, EMFILE, pthread fd sharing; `docs/FDTABLE.md`) and
 > `tests/linux/ipc_test.py` (129 IPC checks: AF_UNIX, SCM_RIGHTS, memfd,
 > MAP_SHARED, PTY/termios, pipe2/poll; `docs/IPC_ABI.md`).
+>
+> Process gates (run directly; QEMU TCG is the machine booting FerrumOS):
+>
+> * `python3 tests/linux/process_test.py` — static C fork/wait4/WNOHANG,
+>   memfd-fork sharing, pipe2+dup2, static execve, close-on-exec, `#!`,
+>   SIGUSR1/SIGCHLD/SIGPIPE/SIGTERM, eventfd/epoll/timerfd/poll, plus a
+>   BusyBox `sh` pipeline, `>`/`>>` redirection and external applet.
+> * `python3 tests/linux/dash_test.py` — a static launcher execve()s the host
+>   PIE `/usr/bin/dash` through the in-tree `ld.so`; dash runs a pipeline,
+>   redirection and an external BusyBox applet.
+>
 > The "Pending" markers below are the original gate plan and are kept for the
-> remaining work. Firefox/Zen still do not run; see `docs/LINUX_ABI.md`.
+> remaining work. Firefox/Zen still do not run; see `docs/LINUX_ABI.md` and
+> `docs/PROCESS_ABI.md`.
 
 # Linux ABI integration test plan
 

@@ -61,9 +61,10 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 A21 has implemented fork-like `clone`, `execve`, `wait4`, process groups,
 signals, `pipe2`/`dup2`/`sendfile`, `epoll`/`eventfd`/`timerfd` and blocking
-`poll`; real PIE dash pipelines/external commands pass in its isolated tree.
-It is rebasing onto the dynamic fd table/16 MiB main before merge. Remaining
-after that: COW fork, job control/termios, rusage, edge-triggered epoll.
+`poll` directly on the A26 16 MiB kernel and A30 dynamic fd table. Real PIE
+dash pipelines/external commands pass, and BIOS/UEFI, Linux+IPC, threads, FS,
+browser and Boa gates are green. Remaining: COW fork, tty job control/termios
+signal delivery, rusage/waitid, edge-triggered epoll.
 - Unix sockets + `SCM_RIGHTS`, `memfd`, `MAP_SHARED`, PTY/termios (A22).
 - Real Firefox bundle test: 331 MiB, 90 libs, PIE, libxul 181.6 MiB; 2 GiB
   image/1.5 GiB FS, headless first (A23).

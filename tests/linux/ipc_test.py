@@ -3,9 +3,10 @@
 
 Builds tests/linux/ipc.c as a static glibc binary, injects it into a copy of
 the FerrumFS image, boots the BIOS disk image under QEMU (TCG) and runs
-`linux /disk/bin/ipctest`.  The program is one process: the kernel has no
-fork/exec in this build, so parent/child roles are pthreads sharing the fd
-table (CLONE_FILES), exactly as a real process shares descriptors.
+`linux /disk/bin/ipctest`.  The program deliberately uses one process:
+parent/child roles are pthreads sharing the fd table (CLONE_FILES), exactly as
+a real process shares descriptors. Fork/exec are covered separately by
+`process_test.py` and `dash_test.py`.
 
 Success requires IPC-GATE, every category marker, IPC-RESULT failures=0 and
 `linux: pid N exited (0)`.

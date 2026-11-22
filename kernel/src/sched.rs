@@ -105,6 +105,15 @@ pub struct Task {
     /// a leader is reaped; comparing this value prevents a stale sibling from
     /// addressing the replacement group.
     pub group_gen: u32,
+    /// Linux process group id (0 for kernel/native tasks).
+    pub pgid: u32,
+    /// Linux termination signal, 0 when the task exited normally.
+    pub exit_sig: u8,
+    /// Set when a CLONE_VFORK child has exec'd (the parent may resume).
+    pub vfork_done: u8,
+    pub _pad5: [u8; 2],
+    /// Heap pointer to the Linux signal state (linux::SigState), 0 none.
+    pub sig_state: u64,
     pub name: [u8; 32],
     pub next: *mut Task,
     /// Shared, refcounted descriptor table; null until the first fd operation.
@@ -149,6 +158,11 @@ impl Task {
             thread: 0,
             mm_held: 0,
             group_gen: 0,
+            pgid: 0,
+            exit_sig: 0,
+            vfork_done: 0,
+            _pad5: [0; 2],
+            sig_state: 0,
             name: [0; 32],
             next: ptr::null_mut(),
             fdtable: ptr::null_mut(),
@@ -172,9 +186,40 @@ extern "C" {
     fn switch_context(prev_rsp: *mut u64, next_rsp: u64);
     fn task_start_kernel();
     fn task_start_user();
+    fn task_start_user_regs();
 }
 
 core::arch::global_asm!(include_str!("sched_asm.s"));
+
+core::arch::global_asm!(
+    r#"
+.intel_syntax noprefix
+.section .text, "ax"
+/* Enter ring 3 with a full general-register image.  The kernel stack holds
+   15 saved GPRs followed by an iretq frame; r15 is popped first and rax
+   last (see create_user_frame). */
+.global task_start_user_regs
+.type task_start_user_regs, @function
+task_start_user_regs:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    iretq
+.size task_start_user_regs, . - task_start_user_regs
+"#
+);
 
 pub fn ready() -> bool {
     unsafe { SCHED_READY }
@@ -267,6 +312,47 @@ pub unsafe fn inherit_fd_table(src: *mut Task, dst: *mut Task) -> bool {
         }
         None => false,
     }
+}
+
+/// Fork: copy every descriptor, including close-on-exec flags and the shared
+/// open-file descriptions.  Unlike exec inheritance, CLOEXEC entries remain
+/// present because a subsequent exec in the child must still close them.
+pub unsafe fn fork_fd_table(src: *mut Task, dst: *mut Task) -> bool {
+    if dst.is_null() {
+        return false;
+    }
+    let table = if src.is_null() || (*src).fdtable.is_null() {
+        fdtable::create()
+    } else {
+        fdtable::copy_for_fork((*src).fdtable)
+    };
+    match table {
+        Some(t) => {
+            (*dst).fdtable = t;
+            true
+        }
+        None => false,
+    }
+}
+
+/// `close_range(CLOSE_RANGE_UNSHARE)`: give this task a private copy of its
+/// descriptor table (including CLOEXEC flags), then drop the old reference.
+pub unsafe fn unshare_fd_table(t: *mut Task) -> bool {
+    if t.is_null() {
+        return false;
+    }
+    let old = (*t).fdtable;
+    let table = if old.is_null() {
+        fdtable::create()
+    } else {
+        fdtable::copy_for_fork(old)
+    };
+    let Some(new) = table else { return false };
+    (*t).fdtable = new;
+    if !old.is_null() {
+        fdtable::put(old);
+    }
+    true
 }
 
 /// Block until a child exits, then return its exit code. Does not reap.
@@ -620,6 +706,10 @@ unsafe fn init_task(
     (*t).thread = 0;
     (*t).mm_held = 0;
     (*t).group_gen = NEXT_GROUP_GEN.fetch_add(1, Ordering::Relaxed);
+    (*t).pgid = slot as u32;
+    (*t).exit_sig = 0;
+    (*t).vfork_done = 0;
+    (*t).sig_state = 0;
     (*t).parent = parent;
     (*t).kill = 0;
     (*t).used = 1;
@@ -808,6 +898,103 @@ pub unsafe fn create_user(
     Some(slot as u32)
 }
 
+/// Full ring-3 register image used when a `clone` child must resume with the
+/// parent's state (fork/vfork).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserRegs {
+    pub rax: u64,
+    pub rbx: u64,
+    pub rcx: u64,
+    pub rdx: u64,
+    pub rsi: u64,
+    pub rdi: u64,
+    pub rbp: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rflags: u64,
+}
+
+impl UserRegs {
+    pub const fn new() -> Self {
+        UserRegs {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: 0,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: 0,
+            rsp: 0,
+            rflags: 0x202,
+        }
+    }
+}
+
+/// Create a user task that starts with `regs` already loaded.  Used by fork
+/// and vfork where the child returns from the same syscall as the parent.
+pub unsafe fn create_user_frame(
+    name: &str,
+    pml4: u64,
+    regs: &UserRegs,
+    brk: u64,
+    priority: u8,
+    quantum: u32,
+    parent: u32,
+) -> Option<u32> {
+    let slot = alloc_slot()?;
+    let (kslot, top) = alloc_kstack()?;
+    let t = init_task(slot, name, priority, quantum, parent, true);
+    (*t).kstack_slot = kslot as u16;
+    (*t).kernel_stack_top = top;
+    (*t).pml4 = pml4;
+    (*t).entry = regs.rip;
+    (*t).user_stack = regs.rsp;
+    (*t).brk_start = brk;
+    (*t).brk = brk;
+
+    let sp = top - 27 * 8;
+    for i in 0..6 {
+        *((sp + i * 8) as *mut u64) = 0;
+    }
+    *((sp + 6 * 8) as *mut u64) = task_start_user_regs as *const () as u64;
+    let base = sp + 7 * 8;
+    let order: [u64; 15] = [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.r11, regs.r10, regs.r9,
+        regs.r8, regs.rbp, regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.rbx,
+        regs.rax,
+    ];
+    for (i, v) in order.iter().enumerate() {
+        *((base + (i * 8) as u64) as *mut u64) = *v;
+    }
+    *((base + 15 * 8) as *mut u64) = regs.rip;
+    *((base + 16 * 8) as *mut u64) = (gdt::USER_CS | 3) as u64;
+    *((base + 17 * 8) as *mut u64) = regs.rflags | 0x200;
+    *((base + 18 * 8) as *mut u64) = regs.rsp;
+    *((base + 19 * 8) as *mut u64) = (gdt::USER_DS | 3) as u64;
+    (*t).rsp = sp;
+    (*t).state = TASK_READY;
+    enqueue(t);
+    Some(slot as u32)
+}
+
 pub unsafe fn init() {
     for i in 0..MAX_TASKS {
         TASKS[i].used = 0;
@@ -884,6 +1071,11 @@ pub unsafe fn task_exit(code: i32) -> ! {
     (*t).state = TASK_ZOMBIE;
     (*t).exit_code = code;
     (*t).wait_kind = WAIT_NONE;
+    (*t).vfork_done = 1;
+    if (*t).thread == 0 {
+        let parent = (*t).parent;
+        wake_parent(parent);
+    }
     schedule();
     loop {
         cpu::halt();
@@ -906,9 +1098,15 @@ pub unsafe fn kill_group(tgid: u32, gen: u32, code: i32) -> usize {
             continue;
         }
         remove_from_queues(t);
+        // Each thread owns one table reference; drop it now.  task_exit will
+        // drop the caller's reference for the leader.
+        if t != CURRENT {
+            close_task_fds(t);
+        }
         (*t).state = TASK_ZOMBIE;
         (*t).exit_code = code;
         (*t).wait_kind = WAIT_NONE;
+        (*t).vfork_done = 1;
         crate::linux::futex_forget_task((*t).id);
         DEAD_THREADS.store(true, Ordering::Relaxed);
         n += 1;
@@ -983,6 +1181,10 @@ pub fn kill(pid: u32, code: i32) -> bool {
         remove_from_queues(t);
         (*t).state = TASK_ZOMBIE;
         (*t).exit_code = code;
+        (*t).exit_sig = 0;
+        (*t).vfork_done = 1;
+        let parent = (*t).parent;
+        wake_parent(parent);
         return true;
     }
 }
@@ -1038,14 +1240,169 @@ unsafe fn finalize_reap(pid: u32) -> bool {
             vmm::unmap_kstack((*t).kstack_slot as usize, |pa| pmm::free_page(pa));
             KSTACK_USED[(*t).kstack_slot as usize] = false;
         }
+        if (*t).sig_state != 0 {
+            crate::linux::free_sig_state((*t).sig_state);
+            (*t).sig_state = 0;
+        }
         (*t).used = 0;
         (*t).state = TASK_UNUSED;
         (*t).pml4 = 0;
         (*t).rsp = 0;
+        (*t).exit_sig = 0;
+        (*t).pgid = 0;
         true
     }
 }
 
+
+/// Wake a task sleeping in wait4/futex and clear its timeout.
+pub unsafe fn wake_sleeper(pid: u32) -> bool {
+    let Some(t) = task_mut(pid) else { return false };
+    if (*t).state != TASK_SLEEPING && (*t).state != TASK_BLOCKED {
+        return false;
+    }
+    (*t).wake_tick = 0;
+    (*t).state = TASK_READY;
+    enqueue(t);
+    true
+}
+
+/// Notify a parent that one of its children changed state.
+unsafe fn wake_parent(parent: u32) {
+    if parent == 0 {
+        return;
+    }
+    let _ = wake_sleeper(parent);
+    crate::linux::on_child_exit(parent);
+}
+
+/// A child as observed by wait4.  `sig == 0` means a normal exit.
+#[derive(Clone, Copy)]
+pub struct ChildStatus {
+    pub pid: u32,
+    pub code: i32,
+    pub sig: u8,
+}
+
+fn child_matches(t: &Task, parent: u32, want_pid: i32, want_pgid: i32) -> bool {
+    t.used != 0
+        && t.user != 0
+        && t.abi == crate::linux::ABI_LINUX
+        && t.thread == 0
+        && t.parent == parent
+        && (want_pid <= 0 || t.id as i32 == want_pid)
+        && (want_pgid <= 0 || t.pgid == want_pgid as u32)
+}
+
+pub unsafe fn find_zombie_child(
+    parent: u32,
+    want_pid: i32,
+    want_pgid: i32,
+) -> Option<ChildStatus> {
+    for t in TASKS.iter() {
+        if t.state == TASK_ZOMBIE && child_matches(t, parent, want_pid, want_pgid) {
+            return Some(ChildStatus {
+                pid: t.id,
+                code: t.exit_code,
+                sig: t.exit_sig,
+            });
+        }
+    }
+    None
+}
+
+pub unsafe fn has_live_child(parent: u32, want_pid: i32, want_pgid: i32) -> bool {
+    for t in TASKS.iter() {
+        if t.state != TASK_ZOMBIE && child_matches(t, parent, want_pid, want_pgid) {
+            return true;
+        }
+    }
+    false
+}
+
+pub unsafe fn set_pgid(pid: u32, pgid: u32) {
+    if let Some(t) = task_mut(pid) {
+        (*t).pgid = pgid;
+    }
+}
+
+pub unsafe fn get_pgid(pid: u32) -> u32 {
+    match task_mut(pid) {
+        Some(t) => (*t).pgid,
+        None => 0,
+    }
+}
+
+pub unsafe fn set_sig_state(pid: u32, p: u64) {
+    if let Some(t) = task_mut(pid) {
+        (*t).sig_state = p;
+    }
+}
+
+pub unsafe fn get_sig_state(pid: u32) -> u64 {
+    match task_mut(pid) {
+        Some(t) => (*t).sig_state,
+        None => 0,
+    }
+}
+
+/// Mark a task dead by signal.  Every thread of the group drops its fd-table
+/// reference; only the group leader remains waitable.
+pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
+    if pid as usize >= MAX_TASKS {
+        return false;
+    }
+    let t = &mut TASKS[pid as usize] as *mut Task;
+    if (*t).used == 0 || (*t).state == TASK_ZOMBIE || t == CURRENT {
+        return false;
+    }
+    let tgid = (*t).tgid;
+    for i in 0..MAX_TASKS {
+        let c = &mut TASKS[i] as *mut Task;
+        if (*c).used == 0 || c == CURRENT || (*c).tgid != tgid
+            || (*c).abi != crate::linux::ABI_LINUX
+        {
+            continue;
+        }
+        remove_from_queues(c);
+        close_task_fds(c);
+        (*c).state = TASK_ZOMBIE;
+        (*c).exit_code = 0;
+        (*c).exit_sig = sig;
+        (*c).wait_kind = WAIT_NONE;
+        (*c).vfork_done = 1;
+        crate::linux::futex_forget_task((*c).id);
+        if (*c).thread != 0 {
+            DEAD_THREADS.store(true, Ordering::Relaxed);
+        }
+    }
+    let parent = (*t).parent;
+    DEAD_THREADS.store(true, Ordering::Relaxed);
+    wake_parent(parent);
+    true
+}
+
+/// Kill every CLONE_THREAD sibling of `keep` (execve discards other threads).
+pub unsafe fn kill_threads(tgid: u32, keep: u32) {
+    for i in 0..MAX_TASKS {
+        let t = &mut TASKS[i] as *mut Task;
+        if (*t).used == 0
+            || (*t).thread == 0
+            || (*t).tgid != tgid
+            || (*t).id == keep
+            || (*t).state == TASK_ZOMBIE
+        {
+            continue;
+        }
+        remove_from_queues(t);
+        close_task_fds(t);
+        (*t).state = TASK_ZOMBIE;
+        (*t).exit_sig = 0;
+        (*t).wait_kind = WAIT_NONE;
+        crate::linux::futex_forget_task((*t).id);
+        DEAD_THREADS.store(true, Ordering::Relaxed);
+    }
+}
 
 pub fn state_of(pid: u32) -> Option<u8> {
     unsafe {

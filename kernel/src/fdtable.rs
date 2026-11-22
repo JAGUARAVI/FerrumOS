@@ -889,6 +889,52 @@ pub unsafe fn copy_for_spawn(src: *mut FdTable) -> Option<*mut FdTable> {
     Some(dst)
 }
 
+/// Fork inheritance: copy every live descriptor into a new table, including
+/// the per-descriptor `FD_CLOEXEC` flag, and take a reference on each shared
+/// open-file description.  Unlike [`copy_for_spawn`], nothing is skipped: a
+/// later `execve` in the child must still see and close CLOEXEC entries.
+pub unsafe fn copy_for_fork(src: *mut FdTable) -> Option<*mut FdTable> {
+    let dst = create_empty()?;
+    if src.is_null() {
+        return Some(dst);
+    }
+    let _g = (*src).lock.lock();
+    if (*src).magic != TABLE_MAGIC {
+        drop(_g);
+        put(dst);
+        return None;
+    }
+    let soft = (*src).soft_limit;
+    let hard = (*src).hard_limit;
+    let limit = FD_HARD_MAX.min((*src).high_water);
+    for fd in 0..limit {
+        let e = entry_locked(src, fd);
+        if !entry_valid(e) {
+            continue;
+        }
+        let open = (*e).open;
+        (*open).refs.fetch_add(1, Ordering::Relaxed);
+        let ch = ensure_chunk(dst, fd);
+        if ch.is_null() {
+            (*open).refs.fetch_sub(1, Ordering::AcqRel);
+            continue;
+        }
+        let slot = chunk_slot(fd);
+        (*ch).entries[slot].open = open;
+        (*ch).entries[slot].gen = (*open).gen;
+        (*ch).entries[slot].flags = (*e).flags & FD_CLOEXEC;
+        (*ch).used |= 1u64 << slot;
+        (*dst).used_count += 1;
+        if fd >= (*dst).high_water {
+            (*dst).high_water = fd + 1;
+        }
+    }
+    (*dst).soft_limit = soft;
+    (*dst).hard_limit = hard;
+    drop(_g);
+    Some(dst)
+}
+
 /// Debug: highest descriptor that has ever been used (for `close_range` and
 /// diagnostics).
 pub unsafe fn high_water(t: *mut FdTable) -> u32 {

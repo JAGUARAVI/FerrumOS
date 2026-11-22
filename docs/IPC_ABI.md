@@ -75,9 +75,9 @@ unix sockets and PTYs:
 
 `python3 tests/linux/ipc_test.py` builds `tests/linux/ipc.c` as a static glibc
 binary, injects it at `/disk/bin/ipctest`, and runs `linux /disk/bin/ipctest`
-under QEMU TCG.  The program is one process; because there is no fork/exec in
-this build, the parent/child roles are pthreads sharing the CLONE_FILES fd
-table (the same table semantics a real process has).  It proves:
+under QEMU TCG.  The program uses pthreads sharing the CLONE_FILES fd table
+for the IPC roles (fork/exec now exist elsewhere, but this gate intentionally
+stays single-process and covers A22/A30 semantics).  It proves:
 
 * memfd create/truncate/two shared views/seals/msync/ftruncate enforcement,
   plus `pwrite`/`pread` and fd-to-mapping coherence;
@@ -112,14 +112,13 @@ tests/linux/ipc_test.py  129 OK / 0 FAIL                     build/linux-ipc.log
 
 ## Known gaps (do not overclaim)
 
-* **No fork/exec and no signal delivery in this copy.**  `dash`/`bash` cannot
-  be launched on a PTY yet; the PTY is proven with the raw device.  Termios
-  signal characters (`VINTR`, `VQUIT`, `VSUSP`) are consumed and echoed but no
-  signal is sent.  `TIOCSWINSZ` does not send SIGWINCH.  The process/signal
-  work owns those paths.
-* **epoll is not implemented** (another agent owns it).  `epoll_create1` and
-  friends return `ENOSYS`; `poll` is the working readiness interface.  There is
-  no `select`, `ppoll`, `eventfd`, `timerfd`, `signalfd` or inotify here.
+* **Termios does not deliver signals.**  `dash`/`bash` can now be exec'd and
+  runs pipelines through `ld.so`, but an interactive shell on a PTY still
+  lacks `VINTR`/`VQUIT`/`VSUSP` signal generation, `TIOCSWINSZ` → SIGWINCH and
+  terminal job control.  The PTY is proven with the raw device.
+* **epoll/eventfd/timerfd are implemented in `linux.rs`** on top of this IPC
+  layer (level-triggered epoll, bounded objects). `poll`/`ppoll` remain the
+  general readiness path; there is no `select`, `signalfd` or inotify.
 * Binding a filesystem path does **not** create a socket inode.  `bind` only
   registers the name; `stat()` on the path still reports `ENOENT` and
   `unlink()` does not remove the registration (the name is released when the

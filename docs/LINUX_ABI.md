@@ -139,8 +139,14 @@ implemented and covered by `tests/linux/fdtable.c`.
 `ftruncate`, `access`, `chmod`/`fchmod`/`fchmodat`,
 `getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous,
 file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
-`mprotect`, `brk`, `clone` (thread flags), `futex` (WAIT/WAKE/REQUEUE/
-WAIT_BITSET/WAKE_BITSET with timeouts), `sched_yield`, `sched_getaffinity`,
+`mprotect`, `brk`, `clone` (thread, fork-like deep copy and vfork forms),
+`fork`, `vfork`, `execve`/`execveat` (static, PIE, ld.so and `#!`), `wait4`,
+`exit`/`exit_group`, `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`,
+`rt_sigreturn`, `sigaltstack` (accepted/ignored), `setpgid`/`getpgid`/
+`getpgrp`/`setsid`, `sendfile`, `ppoll`, `epoll_create1`/`epoll_ctl`/
+`epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
+`futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
+`sched_yield`, `sched_getaffinity`,
 `getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`,
 `uname`, `arch_prctl` (`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
 `clock_gettime`, `gettimeofday`, `ioctl` (termios/winsize/pgrp/FIONREAD for
@@ -154,9 +160,12 @@ IPC additions: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept`,
 `accept4`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`,
 `getsockname`, `getpeername`, `setsockopt`, `getsockopt`, `pipe2`,
 `memfd_create` and `msync`. `SCM_RIGHTS` descriptors are received into the
-current `CLONE_FILES` table at its lowest free slot; `epoll` is still absent.
-Unknown numbers return `-ENOSYS`. The `linux` shell command now forwards its
-words as `argv`, so interpreters can receive a script path or `-e EXPR`.
+current `CLONE_FILES` table at its lowest free slot. Unknown numbers return
+`-ENOSYS`. The `linux` shell command now forwards its words as `argv`, so
+interpreters can receive a script path or `-e EXPR`. Process, signal,
+descriptor and multiplexing semantics (fork/vfork, execve, wait4, signals,
+pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
+[`PROCESS_ABI.md`](PROCESS_ABI.md).
 
 ## Proven: IPC and terminal primitives
 
@@ -173,10 +182,11 @@ the IPC layer end to end:
   canonical line input, echo and `isatty`;
 * `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup.
 
-See [`IPC_ABI.md`](IPC_ABI.md) for the exact limits and gaps.  In particular
-`epoll` is still absent (the readiness interface is `poll`) and there is no
-fork/exec or signal delivery in this copy, so an interactive `dash` on the PTY
-is not yet possible; the PTY is tested as a raw device.
+See [`IPC_ABI.md`](IPC_ABI.md) for the exact limits and gaps. Process/exec/
+signal/epoll support now exists and real PIE `dash` runs pipelines through the
+in-tree ld.so, but terminal job control and termios-driven signal delivery
+(`VINTR` → SIGINT) are still absent, so an interactive PTY shell is not yet
+claimed; the PTY is tested as a raw device.
 
 ## Not proven: Firefox, Zen and general Linux userspace
 
@@ -200,9 +210,11 @@ change that. The measured dependency and syscall evidence in
   images plus a 256 MiB high mmap arena, but there is no demand paging:
   every mapped page is backed eagerly by physical memory, `munmap` does not
   release pages, and `MAP_SHARED` is limited to memfds and a 64-page
-  read-modify-write file cache. Threads, real futex and descriptor passing
-  now work, but signals are still stubs, and there is no epoll/eventfd/
-  timerfd, no `execve`/`fork`, and no file locks.
+  read-modify-write file cache. Threads, real futex, descriptor passing,
+  fork/vfork, execve (including PIE through ld.so), wait4, basic signals,
+  pipes/dup/sendfile, poll, epoll, eventfd and timerfd now work. There is
+  still no COW, no tty job control or termios signal delivery, no edge-
+  triggered epoll, no rusage/waitid, and no file locks.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (demand-paged high mmap for libxul, threads and real futex, signals,

@@ -157,6 +157,20 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         0
     };
     if f.is_user() {
+        let sig = match vector {
+            0 => 8,  // SIGFPE
+            4 => 4,  // SIGILL
+            6 => 4,  // SIGILL
+            8 => 8,  // SIGFPE
+            11 => 11, // SIGSEGV
+            13 => 11, // SIGSEGV
+            16 => 8, // SIGFPE
+            19 => 4, // SIGILL
+            _ => 0,
+        };
+        if sig != 0 && crate::linux::deliver_user_fault(f, sig) {
+            return;
+        }
         crate::console::_print(format_args!(
             "\n[user fault] {} error={:#x} rip={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x}\n",
             name, f.error, f.rip, cr2,
@@ -202,6 +216,10 @@ fn irq(irq: u8, f: &mut TrapFrame) {
         4 => crate::serial_input::on_irq(),
         12 => crate::mouse::on_irq(),
         _ => {}
+    }
+    // A queued signal reaches a Linux task even while it is only preempted.
+    if f.is_user() {
+        crate::linux::deliver_pending_trap(f);
     }
 }
 
