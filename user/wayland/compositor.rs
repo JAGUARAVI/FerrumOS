@@ -6,6 +6,8 @@
 //! forwards evdev pointer/keyboard events.  The object table, clients, message
 //! size, pools, buffers and surfaces all have hard caps.
 
+#![allow(dead_code)]
+
 use crate::drm::{Kms, FORMAT_XRGB8888};
 use crate::input::{
     self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
@@ -14,8 +16,12 @@ use crate::input::{
 };
 use crate::logline;
 use crate::wire::{self, ProtoError, PResult, Reader, Writer};
-use std::collections::BTreeMap;
-use std::os::raw::{c_int, c_void};
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::ffi::c_int;
 
 pub const MAX_CLIENTS: usize = 8;
 pub const MAX_OBJECTS: usize = 512;
@@ -132,20 +138,18 @@ struct ShmMap {
 
 impl Drop for ShmMap {
     fn drop(&mut self) {
-        unsafe {
-            munmap(self.ptr as *mut c_void, self.len);
-        }
+        crate::sys::munmap(self.ptr, self.len);
     }
 }
 
 struct ShmPool {
-    map: std::sync::Arc<ShmMap>,
+    map: Arc<ShmMap>,
     size: u64,
 }
 
 #[derive(Clone)]
 struct Buffer {
-    map: std::sync::Arc<ShmMap>,
+    map: Arc<ShmMap>,
     offset: u64,
     width: i32,
     height: i32,
@@ -307,27 +311,7 @@ pub struct Server {
     headless_reported: bool,
 }
 
-extern "C" {
-    fn close(fd: c_int) -> c_int;
-    fn mmap(
-        addr: *mut c_void,
-        len: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        off: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    #[link_name = "open"]
-    fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
-    fn __errno_location() -> *mut c_int;
-}
-
-const PROT_READ: c_int = 1;
-const MAP_SHARED: c_int = 1;
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
-const O_RDONLY: c_int = 0;
-const O_CLOEXEC: c_int = 0o2000000;
+use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
 
 impl Server {
     pub fn new(
@@ -338,7 +322,7 @@ impl Server {
         has_keyboard: bool,
         has_pointer: bool,
     ) -> Server {
-        let keymap_fd = unsafe { c_open(b"/dev/null\0".as_ptr() as *const i8, O_RDONLY | O_CLOEXEC) };
+        let keymap_fd = crate::sys::open(b"/dev/null", O_RDONLY | O_CLOEXEC).unwrap_or(-1);
         Server {
             clients: Vec::new(),
             kms,
@@ -439,9 +423,7 @@ impl Server {
             Some(i) => i,
             None => {
                 if self.clients.len() >= MAX_CLIENTS {
-                    unsafe {
-                        close(fd);
-                    }
+                    crate::sys::close(fd);
                     logline!("WAYLAND-REJECT reason=client-limit");
                     return false;
                 }
@@ -482,18 +464,14 @@ impl Server {
             );
         }
         for fd in client.pending_fds.drain(..) {
-            unsafe {
-                close(fd);
-            }
+            crate::sys::close(fd);
         }
         for (_, obj) in client.objects.iter_mut() {
             if let Obj::ShmPool(p) = obj {
                 p.size = 0;
             }
         }
-        unsafe {
-            close(client.fd);
-        }
+        crate::sys::close(client.fd);
         client.objects.clear();
         if self.pointer.focus.map(|f| f.client) == Some(ci) {
             self.pointer.focus = None;
@@ -517,9 +495,7 @@ impl Server {
             match wire::recv_msg(client.fd, &mut temp) {
                 Ok(Some((0, fds))) => {
                     for fd in fds {
-                        unsafe {
-                            close(fd);
-                        }
+                        crate::sys::close(fd);
                     }
                     self.disconnect(ci, "eof", None);
                     return;
@@ -537,9 +513,7 @@ impl Server {
                     }
                     for fd in fds {
                         if client.pending_fds.len() >= wire::MAX_FDS {
-                            unsafe {
-                                close(fd);
-                            }
+                            crate::sys::close(fd);
                         } else {
                             client.pending_fds.push(fd);
                         }
@@ -597,7 +571,7 @@ impl Server {
             };
             let mut pending = {
                 let client = self.clients[ci].as_mut().unwrap();
-                std::mem::take(&mut client.pending_fds)
+                core::mem::take(&mut client.pending_fds)
             };
             let result = self.dispatch(ci, object, opcode, &payload, &mut pending);
             if let Some(client) = self.clients[ci].as_mut() {
@@ -611,9 +585,7 @@ impl Server {
                 }
             }
             for fd in pending.drain(..) {
-                unsafe {
-                    close(fd);
-                }
+                crate::sys::close(fd);
             }
             if let Err(e) = result {
                 self.disconnect(ci, "protocol-error", Some(e));
@@ -1063,9 +1035,7 @@ impl Server {
         }
         if size == 0 || size > MAX_SHM as u64 {
             for fd in fds.drain(..) {
-                unsafe {
-                    close(fd);
-                }
+                crate::sys::close(fd);
             }
             return Err(ProtoError::new(id, SHM_INVALID_FD, "pool size outside 1..16 MiB"));
         }
@@ -1074,23 +1044,13 @@ impl Server {
         };
         fds.remove(0);
         let len = ((size as usize) + 0xfff) & !0xfff;
-        let ptr = unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                len,
-                PROT_READ,
-                MAP_SHARED,
-                fd,
-                0,
-            )
+        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0);
+        crate::sys::close(fd);
+        let ptr = match ptr {
+            Ok(p) => p,
+            Err(_) => return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed")),
         };
-        unsafe {
-            close(fd);
-        }
-        if ptr == MAP_FAILED {
-            return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed"));
-        }
-        let map = std::sync::Arc::new(ShmMap { ptr: ptr as *mut u8, len });
+        let map = Arc::new(ShmMap { ptr, len });
         self.add_object(ci, new_id, Obj::ShmPool(ShmPool { map, size }))?;
         logline!("WAYLAND-POOL client={} id={} size={} mmap={}", ci, new_id, size, len);
         Ok(true)
@@ -1752,7 +1712,7 @@ impl Server {
 
     // ---- commit / presentation ------------------------------------------
     pub fn process_commits(&mut self) {
-        let pending = std::mem::take(&mut self.pending_commits);
+        let pending = core::mem::take(&mut self.pending_commits);
         for (ci, sid) in pending {
             self.commit_surface(ci, sid);
         }
@@ -1802,7 +1762,7 @@ impl Server {
             s.mapped = true;
             s.z = z;
             s.damaged = false;
-            std::mem::take(&mut s.frame_callbacks)
+            core::mem::take(&mut s.frame_callbacks)
         } else {
             return;
         };
@@ -2070,22 +2030,22 @@ impl Server {
         }
         if self.pointer.dirty {
             self.pointer.dirty = false;
-            let dx = std::mem::take(&mut self.pointer.rel_dx);
-            let dy = std::mem::take(&mut self.pointer.rel_dy);
+            let dx = core::mem::take(&mut self.pointer.rel_dx);
+            let dy = core::mem::take(&mut self.pointer.rel_dy);
             if dx != 0 || dy != 0 {
                 self.pointer.x = (self.pointer.x + dx).clamp(0, self.width - 1);
                 self.pointer.y = (self.pointer.y + dy).clamp(0, self.height - 1);
             }
             self.pointer_motion();
         }
-        for (button, pressed) in std::mem::take(&mut self.pointer.buttons) {
+        for (button, pressed) in core::mem::take(&mut self.pointer.buttons) {
             self.pointer_button(button, pressed);
         }
-        let wheel = std::mem::take(&mut self.pointer.wheel);
+        let wheel = core::mem::take(&mut self.pointer.wheel);
         if wheel != 0 {
             self.pointer_axis(0, -wheel);
         }
-        let wheel_h = std::mem::take(&mut self.pointer.wheel_h);
+        let wheel_h = core::mem::take(&mut self.pointer.wheel_h);
         if wheel_h != 0 {
             self.pointer_axis(1, wheel_h);
         }
@@ -2374,20 +2334,7 @@ impl Server {
     }
 
     fn now_ms(&self) -> u32 {
-        extern "C" {
-            fn clock_gettime(clk: c_int, ts: *mut TimeSpec) -> c_int;
-        }
-        #[repr(C)]
-        struct TimeSpec {
-            sec: i64,
-            nsec: i64,
-        }
-        let mut ts = TimeSpec { sec: 0, nsec: 0 };
-        unsafe {
-            clock_gettime(1, &mut ts); // CLOCK_MONOTONIC
-        }
-        ((ts.sec as u64).wrapping_mul(1000).wrapping_add((ts.nsec / 1_000_000) as u64)
-            & 0xffff_ffff) as u32
+        crate::sys::now_ms()
     }
 
     pub fn poll_fds(&self) -> Vec<c_int> {

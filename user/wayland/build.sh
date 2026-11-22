@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Build the FerrumOS minimal Wayland compositor core and its wire test client.
+# Build the FerrumOS minimal Wayland compositor core and its test clients.
 #
-# Both binaries are Linux-ABI static ELFs, not native FerrumOS ABI: the native
-# int 0x80 table has AF_INET only and no memfd/SCM_RIGHTS/DRM/evdev ioctls.
-# The Linux ABI has all of them and is covered by make test-linux,
-# make test-evdev and make test-drm.  No libwayland, libdrm, libinput, libxkb,
-# GBM, EGL or GL is linked.  The compositor uses Rust std (static glibc).
+# Two compositor binaries are produced from the same protocol/compositor/shm
+# modules:
+#   * build/diskbin/wayland        static Linux-ABI ELF (std/glibc), used by
+#                                  make test-wayland and make test-libwayland;
+#   * build/diskbin/wayland-native freestanding native-ABI ELF (no_std+alloc,
+#                                  only int 0x80/native syscall), used by
+#                                  make test-wayland-native.
+# The Linux-ABI C wire client and a native Rust wire client are built too.
+# No libwayland, libdrm, libinput, libxkb, GBM, EGL or GL is linked.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -48,9 +52,49 @@ fi
 gcc -static -O2 -no-pie -Wall -Wextra \
     "$ROOT/tests/wayland/wl_shm_client.c" \
     -o "$OUT/wl_shm_client" 2>"$OUT/wl_shm_client.build.log"
+
+# Native ABI binaries: no std, no libc, static ET_EXEC at the uid (1 TiB + 4 MiB)
+# user base, linked with user/user.ld.  Same flags as user/build.sh.
+NATIVE_COMMON=(
+    --edition 2021
+    --crate-type bin
+    --target x86_64-unknown-linux-gnu
+    -C opt-level=2
+    -C panic=abort
+    -C debuginfo=0
+    -C strip=debuginfo
+    -C codegen-units=1
+    -C relocation-model=static
+    -C code-model=large
+    -C no-redzone=yes
+    -C force-frame-pointers=no
+    -C link-arg=-T"$ROOT/user/user.ld"
+    -C link-arg=-nostdlib
+    -C link-arg=-no-pie
+    -C link-arg=-Wl,--no-dynamic-linker
+    -C link-arg=-Wl,--build-id=none
+    -C link-arg=-Wl,-z,noexecstack
+    -C link-arg=-Wl,--gc-sections
+)
+
+"$RUSTC" "${NATIVE_COMMON[@]}" \
+    "$ROOT/user/wayland/native_main.rs" \
+    -o "$OUT/wayland-native" 2>"$OUT/wayland-native.build.log"
+if [ -s "$OUT/wayland-native.build.log" ]; then
+    echo "wayland-native: built with warnings (full log: build/diskbin/wayland-native.build.log)"
+fi
+"$RUSTC" "${NATIVE_COMMON[@]}" \
+    "$ROOT/user/wayland/native_client.rs" \
+    -o "$OUT/wlclient-native" 2>"$OUT/wlclient-native.build.log"
+if [ -s "$OUT/wlclient-native.build.log" ]; then
+    echo "wlclient-native: built with warnings (full log: build/diskbin/wlclient-native.build.log)"
+fi
 if [ -s "$OUT/wl_shm_client.build.log" ]; then
     echo "wl_shm_client: built with warnings (full log: build/diskbin/wl_shm_client.build.log)"
 fi
+
+"$ROOT/user/validate.sh" "$OUT/wayland-native"
+"$ROOT/user/validate.sh" "$OUT/wlclient-native"
 
 python3 - "$OUT/wayland" "$OUT/wl_shm_client" <<'PY'
 import subprocess, sys

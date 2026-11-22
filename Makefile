@@ -44,7 +44,10 @@ JS_ELF      := $(BUILD)/diskbin/js
 WAYLAND_STAMP := $(BUILD)/.wayland-stamp
 WAYLAND_ELF := $(BUILD)/diskbin/wayland
 WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
+WAYLAND_NATIVE_ELF := $(BUILD)/diskbin/wayland-native
+WL_NATIVE_CLIENT_ELF := $(BUILD)/diskbin/wlclient-native
 WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
+                user/user.ld user/userlib.rs user/validate.sh \
                 tests/wayland/wl_shm_client.c
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
@@ -76,7 +79,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland
+        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native
 
 # ---- primary targets -----------------------------------------------------
 
@@ -378,12 +381,19 @@ test-libwayland: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@echo "== real libwayland-client wl_shm test (G7 M1, q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/libwayland_test.py
 
+# Native-ABI compositor: int 0x80 AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev/poll
+# serving both a native Rust wire client and the real libwayland-client, plus
+# the no-DRM headless fallback.  BIOS only (q35, virtio-gpu, virtio-tablet).
+test-wayland-native: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/wayland/native_test.py
+
 $(WAYLAND_STAMP): $(WAYLAND_SRCS)
 	@mkdir -p $(BUILD)
 	@./user/wayland/build.sh
 	@touch $@
 
-$(WAYLAND_ELF) $(WL_CLIENT_ELF): $(WAYLAND_STAMP)
+$(WAYLAND_ELF) $(WL_CLIENT_ELF) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF): $(WAYLAND_STAMP)
 	@test -f $@
 
 test-threads: $(BIOS_IMG)

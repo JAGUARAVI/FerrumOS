@@ -155,8 +155,13 @@ headless → DRM backend → Hyprland → GTK/Firefox.
 
 Status (2026-11-22): G0–G3 (threads/futex, high mmap, AF_UNIX+memfd,
 epoll/eventfd/timerfd) are verified.  Native AF_UNIX/SCM_RIGHTS/memfd/shared
-mmap/DRM/evdev/ioctl/poll are merged (A59), so the G6 `wl_shm` compositor can
-be ported off the Linux ABI; that native port is the next milestone.  G4 evdev/devtmpfs is **merged**
+mmap/DRM/evdev/ioctl/poll are merged (A59), and the G6 `wl_shm` compositor
+now has a tested native build (`make test-wayland-native`): the same
+protocol/compositor/shm core runs as a freestanding `no_std` native ELF with
+AF_UNIX/`SCM_RIGHTS`, memfd `mmap_fd`, DRM dumb buffer and evdev input, and
+serves both a native Rust wire client and the real Linux-ABI
+`libwayland-client`.  It is still a bounded minimal core, not a desktop.
+G4 evdev/devtmpfs is **merged**
 (`2114fb5e`), G5 DRM/KMS M1 is **merged** (`5e13e1c6`), G6 minimal `wl_shm`
 Wayland compositor is **merged** (`8fd26159`), and G7 M1 is **PASS**
 (`0d6661a3`): a real `libwayland-client` `wl_shm`/xdg-shell client maps and

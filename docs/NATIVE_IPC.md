@@ -218,9 +218,12 @@ make test-nativeabi     # BIOS + UEFI, q35 + virtio-gpu + virtio-tablet
 * No PTY job control, `setsid`, `TIOCSCTTY`, `SIGWINCH`, `SIGTTIN`/`SIGTTOU`
   or terminal signal delivery from the native path.  `TIOCSPGRP`/`TIOCGPGRP`
   still require a Linux session.
-* No native Wayland claim: this work makes the ABI pieces reachable, but the
-  compositor is still the `user/wayland/` `wl_shm` core and is not Weston,
-  Sway, Hyprland, GNOME, KDE, GTK or a libwayland toolkit host.
+* The ABI pieces above now carry a **native** build of the bounded
+  `user/wayland/` `wl_shm`/xdg-shell core (`/bin/wayland-native`,
+  `make test-wayland-native`): AF_UNIX + `SCM_RIGHTS`, memfd `mmap_fd`, DRM
+  dumb buffer and evdev input all run through `int 0x80`/native `syscall`.
+  That is still not Weston, Sway, Hyprland, GNOME, KDE, GTK or a libwayland
+  toolkit host; see `docs/WAYLAND.md` for the exact scope and non-claims.
 * No `fork`; a child process sees shared pages only through `mmap_fd` of the
   same memfd (fd passing through `SCM_RIGHTS` is the tested delivery path).
 * No 6-argument native `int 0x80`; all added calls use at most five.

@@ -1,13 +1,20 @@
 //! FerrumOS minimal Wayland `wl_shm` compositor core.
 //!
-//! This binary is a *Linux-ABI* static Rust program, not native FerrumOS ABI:
-//! the native `int 0x80` table has AF_INET sockets only and no memfd,
-//! SCM_RIGHTS, DRM ioctls or evdev ioctls.  The Linux ABI path has all four
-//! and is already exercised by `make test-linux`, `make test-evdev` and
-//! `make test-drm`.  No Linux kernel or VM is involved.
+//! This is the *Linux-ABI* frontend: a static Rust/glibc ELF used by
+//! `make test-wayland` and `make test-libwayland` (the real
+//! `libwayland-client` client is a Linux-ABI program).  The same
+//! `compositor.rs`/`wire.rs`/`drm.rs`/`input.rs` core is also built as a
+//! freestanding native-ABI ELF in `native_main.rs` (`make test-wayland-native`)
+//! and uses only `int 0x80`/native syscalls there.  No Linux kernel or VM is
+//! involved in either build.
 //!
 //! Usage:
 //!   wayland [--socket PATH] [--width N] [--height N]
+
+extern crate alloc;
+
+#[path = "sys_linux.rs"]
+mod sys;
 
 mod compositor;
 mod drm;

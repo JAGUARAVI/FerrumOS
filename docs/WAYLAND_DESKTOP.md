@@ -5,12 +5,16 @@ run on FerrumOS today.** The working desktop is the in-tree, ring-3
 `/bin/desktop` (software-rendered, no allocator). It is not a Wayland or X11
 compositor and cannot host Linux desktop binaries.
 
-Updated 2026-11-22: the Unix-socket/memfd/PTY/epoll blockers and the
-evdev/devtmpfs layer are **merged**; DRM/KMS M1 (dumb buffers/page flip) is
-merged.  None of that
-makes Wayland or Hyprland run yet: there is still no GBM/EGL, libinput
-session, D-Bus/logind, wl_shm compositor or DRM userspace library on the
-image.
+Updated 2026-11-22: the Unix-socket/memfd/PTY/epoll blockers, the
+evdev/devtmpfs layer and DRM/KMS M1 (dumb buffers/page flip) are **merged**.
+A59 additionally exposed AF_UNIX/`SCM_RIGHTS`, `memfd_create`, `mmap_fd`,
+native DRM/evdev ioctls and `poll` through the **native** `int 0x80` table.
+The G6 `wl_shm`/xdg-shell compositor core now has a freestanding native build
+(`/bin/wayland-native`, `make test-wayland-native`) as well as the original
+Linux-ABI build.  This still does not make Hyprland, Sway, Weston, GTK or a
+Linux desktop session run: GBM/EGL, libinput/udev sessions, D-Bus/logind,
+wlroots/smithay and toolkit clients are absent, and the compositor remains a
+bounded minimal core rather than a desktop.
 
 This document records the measured dependency surface and the order in which
 the blockers have to be removed. It is a plan, not a claim.
@@ -136,8 +140,8 @@ be called done.
 | G3 | epoll/eventfd/timerfd | **PASS** — one process multiplexes a pipe, timer and socket; no busy loop |
 | G4 | evdev + udev | evdev **PASS and merged** (`2114fb5e`); udev/netlink still absent |
 | G5 | DRM dumb buffer | **PASS and merged** (`5e13e1c6`) — virtio-gpu 1280x800 dumb buffer, mmap, SETCRTC/DIRTYFB/flip, QMP-verified quadrants |
-| G6 | minimal Wayland compositor | **PASS and merged** (`8fd26159`) — hand-written `wl_shm`/xdg-shell wire server; QMP-verified 1280x800 composited client pixels, two clients, scale/attach, evdev input and no-DRM fallback; Linux-ABI static compositor/client |
-| G7 | Weston/Sway + real libwayland client | **M1 PASS** (`0d6661a3`) — a real `libwayland-client` `wl_shm`/xdg-shell client maps at 16,16 640x480 on the G6 compositor with QMP-verified quadrants (`make test-libwayland`). Weston/Sway, GBM/EGL, GTK, Hyprland and toolkit clients are not started. |
+| G6 | minimal Wayland compositor | **PASS and merged** (`8fd26159`) — hand-written `wl_shm`/xdg-shell wire server; QMP-verified 1280x800 composited client pixels, two clients, scale/attach, evdev input and no-DRM fallback; Linux-ABI static compositor/client. **Native ABI port** (`nativewayland`): the same core builds `no_std` at 1 TiB with only `int 0x80`/native syscalls (AF_UNIX 33/69/70/71, `sendmsg`/`recvmsg`+`SCM_RIGHTS` 72/73, `memfd` 74, `mmap_fd` 75, `poll` 76, `ioctl` 58, `open`/`read`/`close`), serving a native Rust wire client and the real `libwayland-client`; `make test-wayland-native` verifies DRM/QMP pixels, native evdev input and the no-DRM fallback. |
+| G7 | Weston/Sway + real libwayland client | **M1 PASS** (`0d6661a3`) — a real `libwayland-client` `wl_shm`/xdg-shell client maps at 16,16 640x480 on the G6 compositor with QMP-verified quadrants (`make test-libwayland`; also served by the native compositor in `make test-wayland-native`). Weston/Sway, GBM/EGL, GTK, Hyprland and toolkit clients are not started. |
 | G8 | GTK3 | not started — `gtk3-demo` or a GTK hello window maps and paints |
 | G9 | Hyprland | not started — Hyprland creates an output and accepts a terminal client |
 | G10 | Firefox | version-only — `firefox-bin --version` passes; headless rendering/windowed UI do not |

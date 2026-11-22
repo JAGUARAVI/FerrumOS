@@ -4,35 +4,73 @@ This document describes the **bounded `wl_shm` compositor core** in
 `user/wayland/` and the wire-level client in `tests/wayland/wl_shm_client.c`.
 It is an honest minimal Wayland wire implementation, not a desktop.
 
-**It is not Weston, Sway, Hyprland, GNOME, KDE, GTK or X11.** It does not run
-Mutter, KWin, wlroots, smithay, libwayland, libdrm, libinput, libxkbcommon,
-GBM/EGL/GLES/Vulkan, Firefox or Zen.
+**It is not Weston, Sway, Hyprland, GNOME, KDE, GTK or X11.** The compositor
+does not link libwayland, libdrm, libinput, libxkbcommon, GBM/EGL/GLES/Vulkan;
+it does not run Mutter, KWin, wlroots, smithay, toolkits, Firefox or Zen.  A
+real `libwayland-client` client is tested against it as a client, which is not
+a libwayland-server/toolkit compatibility claim.
 
-## Why the binaries are Linux-ABI static ELFs
+## Two builds from one core: Linux ABI and native ABI
 
-The native FerrumOS `int 0x80` ABI exposes AF_INET sockets
-(`SYS_SOCKET`/`CONNECT`/`SEND`/`RECV`) only. It has no AF_UNIX socket
-namespace, no `socketpair`, no `SCM_RIGHTS` descriptor passing, no
-`memfd_create`, no `mmap` of a file description accepted by the DRM path, and
-no DRM or evdev ioctl surface. Implementing all of that as new native ABI
-numbers would have been a second, larger ABI project and the prompt explicitly
-allows the Linux-ABI route when the native pieces are absent.
+`user/wayland/` contains one protocol/compositor/DRM/input core and two
+frontends:
 
-Both programs are therefore `-static -no-pie` Linux-ABI ELFs executed through
-the kernel's existing `syscall`/`sysret` path:
+| Build | Frontend | Backend | Syscall path | Test |
+|---|---|---|---|---|
+| Linux ABI | `main.rs` | `sys_linux.rs` (static glibc) | `syscall`/`sysret` | `make test-wayland`, `make test-libwayland` |
+| Native ABI | `native_main.rs` | `sys_native.rs` (`no_std` + `alloc`) | `int 0x80` / native `syscall` | `make test-wayland-native` |
 
-* `libwayland` is not linked; the wire protocol is encoded by hand.
-* `libdrm` is not linked; DRM UAPI structs and ioctls are declared in
-  `user/wayland/drm.rs`.
-* `libinput`/`libxkbcommon` are not linked; raw evdev events are read in
-  `user/wayland/input.rs`.
-* No Linux kernel, VM, KVM or compatibility layer is involved.
+`wire.rs`, `compositor.rs`, `drm.rs` and `input.rs` are shared by both
+builds.  They call the small `crate::sys` surface (`open`, `read`, `close`,
+`ioctl`, `mmap_shared`, `munmap`, `sendmsg`, `recvmsg`, `now_ms`) and never
+call libc directly.  `sys_native.rs` implements that surface with the A59
+native table only; there is no Linux syscall fallback in the native binary.
+`native_alloc.rs` provides the `no_std` heap (1 MiB `SYS_MMAP` chunks,
+address-sorted free list, coalescing) for `alloc::Vec`/`BTreeMap`/`Arc`.
 
-The static Rust binary is linked at `0x400000` with
-`-C link-arg=-Wl,-Ttext-segment=0x400000`; FerrumOS Linux tasks accept user
-images only in `[0x400000, 0x1000000)`. `user/wayland/build.sh` validates the
-absence of `PT_INTERP` and the load range before installing the binaries under
-`build/diskbin/`.
+The Linux build is retained because the hand-written static C client and the
+real dynamic `libwayland-client` client are Linux-ABI programs.  The four
+binaries are produced by `user/wayland/build.sh`:
+
+* `build/diskbin/wayland` — `-static -no-pie` Linux-ABI Rust/glibc ELF linked
+  at `0x400000`, executed through the kernel's `syscall`/`sysret` path.  The
+  Linux task loader accepts user images only in `[0x400000, 0x1000000)`.
+* `build/diskbin/wayland-native` — freestanding `no_std` native ELF linked at
+  `0x10000400000` with `user/user.ld`, no PT_INTERP and no libc.
+* `build/diskbin/wlclient-native` — the native Rust wire client.
+* `build/diskbin/wl_shm_client` — the hand-written static Linux-ABI C client.
+
+`libwayland`, libdrm, libinput and libxkbcommon are not linked into either
+compositor.  The wire protocol is encoded by hand, DRM UAPI structs live in
+`user/wayland/drm.rs`, and raw evdev events are read in
+`user/wayland/input.rs`.  No Linux kernel, VM, KVM or compatibility layer is
+involved.
+
+### Exact native ABI used by `wayland-native`
+
+| nr | syscall | use in the compositor |
+|---:|---|---|
+| 8 | `open` | `/dev/dri/card0`, `/dev/input/event0..5`, `/dev/null` |
+| 2 | `read` | 24-byte `input_event` records from evdev |
+| 58 | `ioctl` | `DRM_IOCTL_VERSION/GET_CAP/GETRESOURCES/GETCONNECTOR/SETCRTC/CREATE_DUMB/MAP_DUMB/DIRTYFB/DESTROY_DUMB`; `EVIOCGBIT`/`EVIOCGABS` |
+| 33 | `socket` | AF_UNIX stream listener |
+| 69 | `bind` | `/run/wayland-0` name in the kernel's AF_UNIX namespace |
+| 70 | `listen` | backlog 8 |
+| 71 | `accept` | client connections |
+| 72 | `sendmsg` | protocol events and `SCM_RIGHTS` keymap fd |
+| 73 | `recvmsg` | protocol requests and `SCM_RIGHTS` shm pool fds |
+| 74 | `memfd_create` | native client shm pool |
+| 75 | `mmap_fd` | `MAP_SHARED` shm pools and the DRM dumb buffer (`MAP_DUMB` offset) |
+| 76 | `poll` | listener, client sockets and evdev descriptors |
+| 23 | `mmap` | bounded `no_std` heap chunks (native prot 1 = write) |
+| 24 | `munmap` | pool mappings at client teardown |
+| 6 | `uptime` | `wl_pointer`/`wl_keyboard` millisecond timestamps |
+| 9 | `close` | descriptors |
+
+`int 0x80` supplies all five argument registers used by these calls.  A
+Linux-ABI client can connect to the native compositor because AF_UNIX
+endpoints, queues and `SCM_RIGHTS` delivery live in the kernel and are shared
+by both ABIs; the native compositor never enters the Linux syscall path.
 
 ## Implemented wire objects and requests
 
@@ -151,6 +189,7 @@ BSP userspace. Malformed/truncated messages are rejected without panics.
 
 ```
 make test-wayland
+make test-wayland-native
 ```
 
 `tests/wayland/wayland_test.py` boots a copy of `ferrum-bios.img` with
@@ -176,6 +215,53 @@ q35 + `virtio-gpu-pci` + `virtio-tablet-pci`, injects
 Evidence is written to `build/wayland-client1.{ppm,png}`,
 `build/wayland-client2.{ppm,png}`, `build/wayland-client3.{ppm,png}`,
 `build/wayland-headless.ppm` and `build/wayland-test.log`.
+
+### Native ABI test: `make test-wayland-native`
+
+`tests/wayland/native_test.py` injects the freestanding
+`/bin/wayland-native` and `/bin/wlclient-native` plus the existing
+`/bin/wlclient-libwayland` and its runtime into a disposable FerrumFS image,
+then boots BIOS q35 with `virtio-gpu-pci` and `virtio-tablet-pci`.  It proves:
+
+1. `WAYLAND-READY ... abi=native` after `WAYLAND-DRM card0` (native
+   `open`/bounded DRM ioctl/`mmap_fd` of the dumb buffer);
+2. the native wire client connects over native AF_UNIX, receives registry
+   globals, binds compositor/shm/seat/output/xdg_wm_base, gets an xdg
+   configure and acks it;
+3. a native memfd is passed with native `SCM_RIGHTS`, mapped with
+   `mmap_fd(MAP_SHARED)`, composited ARGB8888 into the DRM scanout; QMP
+   screendump verifies red/green/blue/white quadrants and the magenta centre;
+4. native `wl_buffer.release` and `wl_surface.frame` callback arrive;
+5. native evdev absolute motion produces `wl_pointer.enter`/`motion`, a button
+   press produces `wl_pointer.button`, QMP key `a` produces `wl_keyboard.key`
+   with evdev code 30, and ESC produces `xdg_toplevel.close`; the client exits
+   0 (`run: pid N exited (0)`);
+6. the same native compositor serves the **real Linux-ABI
+   `libwayland-client`** 640x480 xdg toplevel, verified through QMP pixels and
+   `LIBWAYLAND-CLIENT-DONE`;
+7. a second boot with `-vga std` and no virtio-gpu prints `WAYLAND-NODRM`,
+   serves the native client headlessly (`WAYLAND-HEADLESS-COMMIT`), releases
+   the buffer, exits 0, and the VBE console still renders.
+
+Evidence: `build/wayland-native-client.{ppm,png}`,
+`build/wayland-native-libwayland.{ppm,png}`,
+`build/wayland-native-headless.ppm` and `build/wayland-native-test.log`.
+
+One observed native-ABI gap: `SYS_OPEN` (8) still returns Linux `ENOENT`
+(-2) for a missing VFS path, which shares the native `ENOMEM` value instead of
+native `ENOENT` (-3).  The compositor uses that value only for the optional
+`/dev/dri/card0` probe and treats it as "no DRM" (headless fallback); the
+kernel translation is not fixed by this change.
+
+**Explicit non-claims for the native build:** it is still the same bounded
+minimal `wl_shm`/xdg-shell core.  It is not Weston, Sway, Hyprland, GNOME,
+KDE, GTK or X11, does not run those binaries, and has no GBM/EGL/GLES/Vulkan,
+dmabuf/PRIME, explicit sync/fences, page-flip events, subsurfaces, popups,
+layer-shell, xdg-decoration, fractional scale, data-device/clipboard, IME,
+touch, multiple seats/outputs, hotplug, DRM master/auth, decorations or
+window-management policy.  All composition is CPU-side into one XRGB8888
+dumb buffer.  The libwayland proof is one client library, not arbitrary
+toolkit compatibility; QEMU is the test machine, not a physical-GPU claim.
 
 ## G7 M1: real libwayland-client
 

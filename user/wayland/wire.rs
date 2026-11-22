@@ -4,8 +4,16 @@
 //! encoder/decoder below only knows the primitive argument types that the
 //! `wl_shm` core uses.  Every length is checked against the caller's bounded
 //! buffers before bytes are read.
+//!
+//! This module is shared by the Linux-ABI and native-ABI compositor builds.
+//! Raw descriptor I/O goes through `crate::sys`, which has one implementation
+//! per ABI; no Linux syscall is reachable from the native binary.
 
-use std::os::raw::{c_int, c_void};
+#![allow(dead_code)]
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::ffi::c_int;
 
 pub const MAX_MESSAGE: usize = 65532; // size field is u16, multiple of four
 pub const MAX_STRING: usize = 4096;
@@ -13,6 +21,41 @@ pub const MAX_FDS: usize = 16;
 
 pub const SCM_RIGHTS: c_int = 1;
 const SOL_SOCKET: c_int = 1;
+
+pub const MSG_NOSIGNAL: c_int = 0x4000;
+pub const MSG_DONTWAIT: c_int = 0x40;
+pub const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
+
+/// `struct iovec` (16 bytes).
+#[repr(C)]
+pub struct Iovec {
+    pub base: usize,
+    pub len: usize,
+}
+
+/// `struct msghdr` (56 bytes on x86_64).
+#[repr(C)]
+pub struct Msghdr {
+    pub name: usize,
+    pub namelen: u32,
+    pub _pad: u32,
+    pub iov: usize,
+    pub iovlen: usize,
+    pub control: usize,
+    pub controllen: usize,
+    pub flags: c_int,
+    pub _pad2: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<Msghdr>() == 56);
+
+/// `struct cmsghdr` header (16 bytes before the fd array).
+#[repr(C)]
+struct Cmsghdr {
+    cmsg_len: usize,
+    cmsg_level: c_int,
+    cmsg_type: c_int,
+}
 
 #[derive(Debug)]
 pub struct ProtoError {
@@ -29,72 +72,26 @@ impl ProtoError {
 
 pub type PResult<T> = Result<T, ProtoError>;
 
-#[repr(C)]
-struct Iovec {
-    iov_base: *mut c_void,
-    iov_len: usize,
-}
-
-#[repr(C)]
-struct Msghdr {
-    msg_name: *mut c_void,
-    msg_namelen: u32,
-    msg_iov: *mut Iovec,
-    msg_iovlen: usize,
-    msg_control: *mut c_void,
-    msg_controllen: usize,
-    msg_flags: c_int,
-}
-
-#[repr(C)]
-struct Cmsghdr {
-    cmsg_len: usize,
-    cmsg_level: c_int,
-    cmsg_type: c_int,
-}
-
-extern "C" {
-    fn sendmsg(fd: c_int, msg: *const Msghdr, flags: c_int) -> isize;
-    fn recvmsg(fd: c_int, msg: *mut Msghdr, flags: c_int) -> isize;
-    fn __errno_location() -> *mut c_int;
-}
-
-const MSG_NOSIGNAL: c_int = 0x4000;
-const MSG_DONTWAIT: c_int = 0x40;
-const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
-const EINTR: c_int = 4;
-const EAGAIN: c_int = 11;
-
-fn errno() -> c_int {
-    unsafe { *__errno_location() }
-}
-
 /// Send one message, optionally with `SCM_RIGHTS` descriptors.
 ///
 /// The caller keeps ownership of the descriptor numbers; the kernel duplicates
-/// them into the peer's table on success.
-pub fn send_msg(fd: c_int, data: &[u8], fds: &[i32]) -> std::io::Result<()> {
+/// them into the peer's table on success.  Errors are raw ABI errno values.
+pub fn send_msg(fd: c_int, data: &[u8], fds: &[i32]) -> Result<(), c_int> {
     if data.len() < 8 || data.len() > MAX_MESSAGE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "wayland message size",
-        ));
+        return Err(crate::sys::EINVAL);
     }
     let mut iov = Iovec {
-        iov_base: data.as_ptr() as *mut c_void,
-        iov_len: data.len(),
+        base: data.as_ptr() as usize,
+        len: data.len(),
     };
     #[repr(align(8))]
     struct Control([u8; 16 + 4 * MAX_FDS]);
     let mut cbuf = Control([0u8; 16 + 4 * MAX_FDS]);
     let (control, controllen) = if fds.is_empty() {
-        (std::ptr::null_mut(), 0usize)
+        (0usize, 0usize)
     } else {
         if fds.len() > MAX_FDS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "too many fds",
-            ));
+            return Err(crate::sys::EINVAL);
         }
         let blen = 16 + fds.len() * 4;
         unsafe {
@@ -107,33 +104,24 @@ pub fn send_msg(fd: c_int, data: &[u8], fds: &[i32]) -> std::io::Result<()> {
                 *p.add(i) = *f;
             }
         }
-        (cbuf.0.as_mut_ptr() as *mut c_void, blen)
+        (cbuf.0.as_mut_ptr() as usize, blen)
     };
     let msg = Msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: control,
-        msg_controllen: controllen,
-        msg_flags: 0,
+        name: 0,
+        namelen: 0,
+        _pad: 0,
+        iov: &mut iov as *mut Iovec as usize,
+        iovlen: 1,
+        control,
+        controllen,
+        flags: 0,
+        _pad2: 0,
     };
-    loop {
-        let n = unsafe { sendmsg(fd, &msg, MSG_NOSIGNAL) };
-        if n >= 0 {
-            if n as usize == data.len() {
-                return Ok(());
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "short sendmsg",
-            ));
-        }
-        let e = errno();
-        if e == EINTR {
-            continue;
-        }
-        return Err(std::io::Error::from_raw_os_error(e));
+    let n = unsafe { crate::sys::sendmsg(fd, &msg, MSG_NOSIGNAL)? };
+    if n == data.len() {
+        Ok(())
+    } else {
+        Err(crate::sys::EIO)
     }
 }
 
@@ -144,37 +132,32 @@ pub fn send_msg(fd: c_int, data: &[u8], fds: &[i32]) -> std::io::Result<()> {
 /// the kernel allows it and the caller must close them).
 pub fn recv_msg(fd: c_int, out: &mut [u8]) -> Result<Option<(usize, Vec<i32>)>, c_int> {
     let mut iov = Iovec {
-        iov_base: out.as_mut_ptr() as *mut c_void,
-        iov_len: out.len(),
+        base: out.as_mut_ptr() as usize,
+        len: out.len(),
     };
-    let mut cbuf = [0u8; 256];
+    #[repr(align(8))]
+    struct Cbuf([u8; 256]);
+    let mut cbuf = Cbuf([0u8; 256]);
     let mut msg = Msghdr {
-        msg_name: std::ptr::null_mut(),
-        msg_namelen: 0,
-        msg_iov: &mut iov,
-        msg_iovlen: 1,
-        msg_control: cbuf.as_mut_ptr() as *mut c_void,
-        msg_controllen: cbuf.len(),
-        msg_flags: 0,
+        name: 0,
+        namelen: 0,
+        _pad: 0,
+        iov: &mut iov as *mut Iovec as usize,
+        iovlen: 1,
+        control: cbuf.0.as_mut_ptr() as usize,
+        controllen: cbuf.0.len(),
+        flags: 0,
+        _pad2: 0,
     };
-    let n = unsafe {
-        recvmsg(
-            fd,
-            &mut msg,
-            MSG_DONTWAIT | MSG_CMSG_CLOEXEC,
-        )
+    let n = match unsafe { crate::sys::recvmsg(fd, &mut msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC) } {
+        Ok(n) => n,
+        Err(e) if e == crate::sys::EAGAIN || e == crate::sys::EINTR => return Ok(None),
+        Err(e) => return Err(e),
     };
-    if n < 0 {
-        let e = errno();
-        if e == EAGAIN || e == EINTR {
-            return Ok(None);
-        }
-        return Err(e);
-    }
     let mut fds = Vec::new();
-    if msg.msg_controllen > 0 && !msg.msg_control.is_null() {
-        let base = msg.msg_control as *const u8;
-        let total = msg.msg_controllen.min(cbuf.len());
+    if msg.controllen > 0 && msg.control != 0 {
+        let base = msg.control as *const u8;
+        let total = msg.controllen.min(cbuf.0.len());
         let mut off = 0usize;
         while off + 16 <= total && fds.len() <= MAX_FDS {
             let h = unsafe { &*(base.add(off) as *const Cmsghdr) };
@@ -194,7 +177,7 @@ pub fn recv_msg(fd: c_int, out: &mut [u8]) -> Result<Option<(usize, Vec<i32>)>, 
             off += (h.cmsg_len + 7) & !7;
         }
     }
-    Ok(Some((n as usize, fds)))
+    Ok(Some((n, fds)))
 }
 
 pub struct Writer {
@@ -203,7 +186,7 @@ pub struct Writer {
 
 impl Writer {
     pub fn new(object: u32, opcode: u16) -> Self {
-        let mut w = Writer { buf: vec![0u8; 8] };
+        let mut w = Writer { buf: alloc::vec![0u8; 8] };
         w.buf[0..4].copy_from_slice(&object.to_le_bytes());
         w.buf[4..6].copy_from_slice(&opcode.to_le_bytes());
         w
@@ -249,7 +232,7 @@ impl Writer {
         let size = self.buf.len();
         debug_assert!(size >= 8 && size <= u16::MAX as usize && size % 4 == 0);
         self.buf[6..8].copy_from_slice(&(size as u16).to_le_bytes());
-        (std::mem::take(&mut self.buf), size as u16)
+        (core::mem::take(&mut self.buf), size as u16)
     }
 }
 
@@ -285,13 +268,31 @@ impl<'a> Reader<'a> {
         if raw[len - 1] != 0 {
             return Err(ProtoError::new(object, 3, "unterminated string"));
         }
-        let s = std::str::from_utf8(&raw[..len - 1])
+        let s = core::str::from_utf8(&raw[..len - 1])
             .map_err(|_| ProtoError::new(object, 3, "string is not UTF-8"))?;
         self.off += (len + 3) & !3;
         if self.off > self.data.len() {
             return Err(ProtoError::new(object, 3, "truncated string padding"));
         }
-        Ok(s.to_string())
+        Ok(String::from(s))
+    }
+
+    /// Read one Wayland array and return its bytes (padding excluded).
+    pub fn array(&mut self, object: u32) -> PResult<&'a [u8]> {
+        let len = self.u32()? as usize;
+        if len > MAX_STRING || self.off + len > self.data.len() {
+            return Err(ProtoError::new(object, 3, "invalid array length"));
+        }
+        let raw = &self.data[self.off..self.off + len];
+        self.off += (len + 3) & !3;
+        if self.off > self.data.len() {
+            return Err(ProtoError::new(object, 3, "truncated array padding"));
+        }
+        Ok(raw)
+    }
+
+    pub fn skip_array(&mut self, object: u32) -> PResult<()> {
+        self.array(object).map(|_| ())
     }
 
     pub fn done(&self) -> bool {
@@ -302,4 +303,3 @@ impl<'a> Reader<'a> {
 pub fn fixed_from_int(v: i32) -> i32 {
     v.saturating_mul(256)
 }
-

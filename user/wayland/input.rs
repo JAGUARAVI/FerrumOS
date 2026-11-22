@@ -1,11 +1,17 @@
-//! Bounded evdev reader over the FerrumOS Linux input compatibility nodes.
+//! Bounded evdev reader over the FerrumOS `/dev/input/event*` nodes.
+//!
+//! The same node ABI is reachable from the Linux-ABI and native-ABI builds;
+//! `crate::sys` supplies the open/read/ioctl/close calls for each.
 //!
 //! `/dev/input/event*` exposes `struct input_event` (24 bytes).  There is no
 //! libinput, no udev, no grab, no hotplug and no libxkbcommon: this module
 //! classifies the first keyboard and the preferred pointer/tablet node from
 //! EVIOCGBIT capabilities and forwards raw evdev key codes.
 
-use std::os::raw::{c_int, c_void};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::ffi::c_int;
 
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
@@ -36,9 +42,8 @@ pub const KEY_RIGHTALT: u16 = 100;
 pub const KEY_LEFTMETA: u16 = 125;
 pub const KEY_RIGHTMETA: u16 = 126;
 
-const O_RDONLY: c_int = 0;
-const O_NONBLOCK: c_int = 0o4000;
-const O_CLOEXEC: c_int = 0o2000000;
+use crate::sys::{O_CLOEXEC, O_RDONLY};
+const O_NONBLOCK: c_int = crate::sys::O_NONBLOCK;
 
 const EVIOCGBIT: u64 = 0x8000_4500;
 const EVIOCGABS: u64 = 0x8018_4540;
@@ -62,20 +67,6 @@ struct AbsInfo {
     fuzz: i32,
     flat: i32,
     resolution: i32,
-}
-
-extern "C" {
-    #[link_name = "open"]
-    fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
-    fn close(fd: c_int) -> c_int;
-    #[link_name = "read"]
-    fn c_read(fd: c_int, buf: *mut c_void, len: usize) -> isize;
-    fn ioctl(fd: c_int, request: u64, ...) -> c_int;
-    fn __errno_location() -> *mut c_int;
-}
-
-fn errno() -> c_int {
-    unsafe { *__errno_location() }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -102,15 +93,14 @@ fn bit_set(bits: &[u64], bit: u16) -> bool {
 fn read_bits(fd: c_int, ev: u16, out: &mut [u64]) -> bool {
     let len = out.len() * 8;
     let req = EVIOCGBIT | ((len as u64) << 16) | (0x20 + ev as u64);
-    let r = unsafe { ioctl(fd, req, out.as_mut_ptr() as *mut u8) };
-    r >= 0
+    crate::sys::ioctl(fd, req, out.as_mut_ptr() as usize).is_ok()
 }
 
 fn read_abs(fd: c_int, axis: u16) -> Option<(i32, i32)> {
     let mut a = AbsInfo::default();
     let req = EVIOCGABS | (axis as u64);
-    let r = unsafe { ioctl(fd, req, &mut a as *mut AbsInfo) };
-    if r < 0 || a.maximum <= a.minimum {
+    let r = crate::sys::ioctl(fd, req, &mut a as *mut AbsInfo as usize);
+    if r.is_err() || a.maximum <= a.minimum {
         None
     } else {
         Some((a.minimum, a.maximum))
@@ -118,12 +108,7 @@ fn read_abs(fd: c_int, axis: u16) -> Option<(i32, i32)> {
 }
 
 fn open_node(path: &str) -> Option<InputDevice> {
-    let mut cpath = path.as_bytes().to_vec();
-    cpath.push(0);
-    let fd = unsafe { c_open(cpath.as_ptr() as *const i8, O_RDONLY | O_NONBLOCK | O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
+    let fd = crate::sys::open(path.as_bytes(), O_RDONLY | O_NONBLOCK | O_CLOEXEC).ok()?;
     let mut keys = [0u64; 12];
     let mut rel = [0u64; 1];
     let mut abs = [0u64; 1];
@@ -151,9 +136,7 @@ fn open_node(path: &str) -> Option<InputDevice> {
     } else if keyboard {
         DeviceKind::Keyboard
     } else {
-        unsafe {
-            close(fd);
-        }
+        crate::sys::close(fd);
         return None;
     };
     let (ax, ay) = if kind == DeviceKind::AbsolutePointer {
@@ -189,9 +172,7 @@ pub fn probe() -> (Vec<InputDevice>, bool, bool) {
             if keyboard.is_none() {
                 keyboard = Some(d);
             } else {
-                unsafe {
-                    close(d.fd);
-                }
+                crate::sys::close(d.fd);
             }
         } else {
             crate::logline!(
@@ -239,20 +220,19 @@ impl InputDevice {
         if want == 0 {
             return 0;
         }
-        let bytes = want * std::mem::size_of::<InputEvent>();
-        let n = unsafe { c_read(self.fd, out.as_mut_ptr() as *mut c_void, bytes) };
-        if n <= 0 {
-            let _ = errno();
-            return 0;
+        let bytes = want * core::mem::size_of::<InputEvent>();
+        let slice = unsafe {
+            core::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, bytes)
+        };
+        match crate::sys::read(self.fd, slice) {
+            Ok(n) => n / core::mem::size_of::<InputEvent>(),
+            Err(_) => 0,
         }
-        (n as usize) / std::mem::size_of::<InputEvent>()
     }
 }
 
 impl Drop for InputDevice {
     fn drop(&mut self) {
-        unsafe {
-            close(self.fd);
-        }
+        crate::sys::close(self.fd);
     }
 }

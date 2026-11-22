@@ -5,7 +5,10 @@
 //! libdrm, GBM, EGL, GL, Vulkan, dmabuf, fence or page-flip event handling.
 //! The scanout is one CPU-written XRGB8888 dumb buffer at the connector mode.
 
-use std::os::raw::{c_int, c_void};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use core::ffi::c_int;
 
 pub const FORMAT_XRGB8888: u32 = 1;
 
@@ -25,12 +28,7 @@ const DRM_MODE_CONNECTED: u32 = 1;
 const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 const DRM_MODE_TYPE_DRIVER: u32 = 1 << 6;
 
-const O_RDWR: c_int = 2;
-const O_CLOEXEC: c_int = 0o2000000;
-const PROT_READ: c_int = 1;
-const PROT_WRITE: c_int = 2;
-const MAP_SHARED: c_int = 1;
-const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+use crate::sys::{O_CLOEXEC, O_RDWR, PROT_READ, PROT_WRITE};
 
 const fn iowr(nr: u64, size: usize) -> u64 {
     (3u64 << 30) | ((size as u64) << 16) | (DRM_IOCTL_BASE << 8) | nr
@@ -165,45 +163,15 @@ struct DrmModeFbDirtyCmd {
     clips_ptr: u64,
 }
 
-extern "C" {
-    #[link_name = "open"]
-    fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
-    fn close(fd: c_int) -> c_int;
-    fn ioctl(fd: c_int, request: u64, ...) -> c_int;
-    fn mmap(
-        addr: *mut c_void,
-        len: usize,
-        prot: c_int,
-        flags: c_int,
-        fd: c_int,
-        off: i64,
-    ) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> c_int;
-    fn __errno_location() -> *mut c_int;
-}
-
-fn errno() -> c_int {
-    unsafe { *__errno_location() }
-}
-
 fn e_str(e: c_int) -> String {
-    match e {
-        2 => "ENOENT".into(),
-        13 => "EACCES".into(),
-        19 => "ENODEV".into(),
-        22 => "EINVAL".into(),
-        25 => "ENOTTY".into(),
-        _ => format!("errno {}", e),
-    }
+    crate::sys::errno_str(e).to_string()
 }
 
 fn xioctl<T>(fd: c_int, nr: u64, arg: &mut T) -> Result<(), String> {
-    let cmd = iowr(nr, std::mem::size_of::<T>());
-    let r = unsafe { ioctl(fd, cmd, arg as *mut T) };
-    if r < 0 {
-        Err(e_str(errno()))
-    } else {
-        Ok(())
+    let cmd = iowr(nr, core::mem::size_of::<T>());
+    match crate::sys::ioctl(fd, cmd, arg as *mut T as usize) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e_str(e)),
     }
 }
 
@@ -224,21 +192,15 @@ pub struct Kms {
 impl Kms {
     /// `Ok(None)` means `/dev/dri/card0` is absent (no virtio-gpu).
     pub fn open() -> Result<Option<Kms>, String> {
-        let path = b"/dev/dri/card0\0";
-        let fd = unsafe { c_open(path.as_ptr() as *const i8, O_RDWR | O_CLOEXEC) };
-        if fd < 0 {
-            let e = errno();
-            if e == 2 || e == 19 {
-                return Ok(None);
-            }
-            return Err(format!("open /dev/dri/card0: {}", e_str(e)));
-        }
+        let fd = match crate::sys::open(b"/dev/dri/card0", O_RDWR | O_CLOEXEC) {
+            Ok(fd) => fd,
+            Err(e) if crate::sys::is_missing_error(e) => return Ok(None),
+            Err(e) => return Err(format!("open /dev/dri/card0: {}", e_str(e))),
+        };
         match unsafe { Kms::init(fd) } {
             Ok(k) => Ok(Some(k)),
             Err(e) => {
-                unsafe {
-                    close(fd);
-                }
+                crate::sys::close(fd);
                 Err(e)
             }
         }
@@ -345,17 +307,15 @@ impl Kms {
         let mut map = DrmModeMapDumb { handle: dumb.handle, pad: 0, offset: 0 };
         xioctl(fd, DRM_IOCTL_MODE_MAP_DUMB_NR, &mut map)?;
         let len = dumb.size as usize;
-        let ptr = mmap(
-            std::ptr::null_mut(),
+        let ptr = match crate::sys::mmap_shared(
+            fd,
             len,
             PROT_READ | PROT_WRITE,
-            MAP_SHARED,
-            fd,
-            map.offset as i64,
-        );
-        if ptr == MAP_FAILED {
-            return Err(format!("mmap dumb buffer: {}", e_str(errno())));
-        }
+            map.offset,
+        ) {
+            Ok(p) => p,
+            Err(e) => return Err(format!("mmap dumb buffer: {}", e_str(e))),
+        };
 
         let kms = Kms {
             fd,
@@ -367,7 +327,7 @@ impl Kms {
             crtc_id,
             connector_id,
             encoder_id,
-            map: ptr as *mut u8,
+            map: ptr,
             map_len: len,
         };
         // Bind scanout with the connector mode.  DIRTYFB below also transfers
@@ -401,21 +361,22 @@ impl Kms {
 
     /// Raw scanout bytes; caller must respect `pitch`.
     pub fn pixels(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.map, self.map_len) }
+        unsafe { core::slice::from_raw_parts_mut(self.map, self.map_len) }
     }
 }
 
 impl Drop for Kms {
     fn drop(&mut self) {
-        unsafe {
-            munmap(self.map as *mut c_void, self.map_len);
-            let mut d = DrmModeDestroyDumb { handle: self.fb_id };
-            let _ = ioctl(
-                self.fd,
-                iowr(DRM_IOCTL_MODE_DESTROY_DUMB_NR, std::mem::size_of::<DrmModeDestroyDumb>()),
-                &mut d as *mut DrmModeDestroyDumb,
-            );
-            close(self.fd);
-        }
+        crate::sys::munmap(self.map, self.map_len);
+        let mut d = DrmModeDestroyDumb { handle: self.fb_id };
+        let _ = crate::sys::ioctl(
+            self.fd,
+            iowr(
+                DRM_IOCTL_MODE_DESTROY_DUMB_NR,
+                core::mem::size_of::<DrmModeDestroyDumb>(),
+            ),
+            &mut d as *mut DrmModeDestroyDumb as usize,
+        );
+        crate::sys::close(self.fd);
     }
 }

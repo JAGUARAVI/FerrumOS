@@ -1,0 +1,263 @@
+//! Native FerrumOS minimal Wayland `wl_shm` compositor.
+//!
+//! This is the A59 native-ABI build of the G6 `user/wayland/` core.  It uses
+//! only `int 0x80`/native `syscall` (Task.abi == 0):
+//!
+//!   * `SYS_SOCKET` (33), `SYS_BIND` (69), `SYS_LISTEN` (70), `SYS_ACCEPT` (71)
+//!     for the `/run/wayland-0` AF_UNIX listener;
+//!   * `SYS_RECVMSG`/`SYS_SENDMSG` (73/72) with `SCM_RIGHTS` for wl_shm pools
+//!     and the keyboard keymap descriptor;
+//!   * `SYS_MMAP_FD` (75, MAP_SHARED) for received memfds and the DRM dumb
+//!     buffer, `SYS_MUNMAP` (24) on teardown;
+//!   * `SYS_OPEN` (8), `SYS_IOCTL` (58) and `SYS_READ` (2) on `/dev/dri/card0`
+//!     and `/dev/input/event*`;
+//!   * `SYS_POLL` (76) for the listener, clients and evdev descriptors.
+//!
+//! No Linux ABI, no libc, no libwayland, libdrm, libinput or libxkbcommon.
+//! The wire protocol, xdg-shell state machine, shm validation and CPU
+//! composite are the shared modules also used by the Linux-ABI build.
+//!
+//! Usage: wayland-native [--socket PATH] [--width N] [--height N]
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+include!("../userlib.rs");
+
+#[path = "native_alloc.rs"]
+mod native_alloc;
+#[path = "sys_native.rs"]
+mod sys;
+
+mod compositor;
+mod drm;
+mod input;
+mod wire;
+
+#[macro_export]
+macro_rules! logline {
+    ($($arg:tt)*) => {{
+        $crate::sys::log(::core::format_args!($($arg)*));
+    }};
+}
+
+use core::ffi::c_int;
+
+use crate::compositor::Server;
+
+const DEFAULT_SOCKET: &[u8] = b"/run/wayland-0";
+const MAX_SOCKET: usize = 107;
+
+fn usage() -> ! {
+    println!("usage: wayland-native [--socket PATH] [--width N] [--height N]");
+    crate::exit(2);
+}
+
+/// Borrow one NUL-terminated argv entry.
+unsafe fn argv_bytes<'a>(argc: usize, argv: *const *const u8, i: usize) -> Option<&'a [u8]> {
+    if i >= argc || argv.is_null() {
+        return None;
+    }
+    let p = *argv.add(i);
+    if p.is_null() {
+        return None;
+    }
+    let mut n = 0usize;
+    while n < 256 && *p.add(n) != 0 {
+        n += 1;
+    }
+    Some(core::slice::from_raw_parts(p, n))
+}
+
+fn parse_i32(s: &[u8]) -> Option<i32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v: i64 = 0;
+    for &b in s {
+        if !(b'0'..=b'9').contains(&b) {
+            return None;
+        }
+        v = v * 10 + (b - b'0') as i64;
+        if v > 1_000_000 {
+            return None;
+        }
+    }
+    Some(v as i32)
+}
+
+fn path_str(p: &[u8], n: usize) -> &str {
+    core::str::from_utf8(&p[..n]).unwrap_or("<non-utf8>")
+}
+
+#[no_mangle]
+pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let mut path = [0u8; 108];
+    let mut path_len = DEFAULT_SOCKET.len();
+    path[..path_len].copy_from_slice(DEFAULT_SOCKET);
+    let mut width = 1024i32;
+    let mut height = 768i32;
+
+    let mut i = 1usize;
+    while i < argc {
+        let Some(a) = (unsafe { argv_bytes(argc, argv, i) }) else {
+            usage();
+        };
+        match a {
+            b"--socket" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                if v.is_empty() || v.len() > MAX_SOCKET {
+                    println!("wayland-native: socket path must be 1..107 bytes");
+                    return 2;
+                }
+                path[..v.len()].copy_from_slice(v);
+                path_len = v.len();
+            }
+            b"--width" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                width = parse_i32(v).unwrap_or(0);
+            }
+            b"--height" => {
+                i += 1;
+                let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                    usage();
+                };
+                height = parse_i32(v).unwrap_or(0);
+            }
+            b"-h" | b"--help" => usage(),
+            _ => {
+                println!("wayland-native: unknown argument");
+                usage();
+            }
+        }
+        i += 1;
+    }
+    if width < 64 || height < 64 || width > 4096 || height > 4096 {
+        println!("wayland-native: invalid output size");
+        return 2;
+    }
+
+    let kms = match drm::Kms::open() {
+        Ok(Some(k)) => {
+            width = k.width as i32;
+            height = k.height as i32;
+            logline!(
+                "WAYLAND-DRM card0 mode={}x{} pitch={} fb={}",
+                k.width,
+                k.height,
+                k.pitch,
+                k.fb_id
+            );
+            logline!(
+                "WAYLAND-DRM ids connector={} encoder={} crtc={}",
+                k.connector_id,
+                k.encoder_id,
+                k.crtc_id
+            );
+            Some(k)
+        }
+        Ok(None) => {
+            logline!("WAYLAND-NODRM /dev/dri/card0 missing; headless scanout");
+            None
+        }
+        Err(e) => {
+            logline!("WAYLAND-NODRM /dev/dri/card0 init failed: {}", e);
+            None
+        }
+    };
+
+    let (inputs, has_keyboard, has_pointer) = input::probe();
+    let mut server = Server::new(kms, width, height, inputs, has_keyboard, has_pointer);
+
+    let listener = crate::socket(
+        crate::AF_UNIX,
+        crate::SOCK_STREAM | crate::SOCK_NONBLOCK | crate::SOCK_CLOEXEC,
+        0,
+    );
+    if listener < 0 {
+        logline!("WAYLAND-SOCKET-ERROR socket: errno {}", listener);
+        return 1;
+    }
+    let listener = listener as usize;
+    let sa = crate::SockAddrUn::path_name(&path[..path_len]);
+    let r = crate::bind(listener, sa.as_bytes());
+    if r < 0 {
+        logline!("WAYLAND-BIND-ERROR socket={} errno={}", path_str(&path, path_len), r);
+        let _ = crate::close(listener);
+        return 3;
+    }
+    let r = crate::listen(listener, 8);
+    if r < 0 {
+        logline!("WAYLAND-LISTEN-ERROR errno={}", r);
+        let _ = crate::close(listener);
+        return 4;
+    }
+    logline!(
+        "WAYLAND-READY socket={} mode={}x{} abi=native drm={} keyboard={} pointer={}",
+        path_str(&path, path_len),
+        width,
+        height,
+        if server.has_drm() { 1 } else { 0 },
+        has_keyboard as u8,
+        has_pointer as u8
+    );
+    logline!(
+        "WAYLAND-LIMITS clients={} objects={} shm={} message={}",
+        compositor::MAX_CLIENTS,
+        compositor::MAX_OBJECTS,
+        compositor::MAX_SHM,
+        wire::MAX_MESSAGE
+    );
+
+    let mut polled: alloc::vec::Vec<crate::PollFd> = alloc::vec::Vec::new();
+    loop {
+        polled.clear();
+        polled.push(crate::PollFd::new(listener as i32, crate::POLLIN));
+        for cfd in server.poll_fds() {
+            polled.push(crate::PollFd::new(cfd, crate::POLLIN));
+        }
+        let n = crate::poll(&mut polled, 20);
+        if n < 0 {
+            if n == crate::EINTR {
+                continue;
+            }
+            logline!("WAYLAND-POLL-ERROR errno={}", n);
+            break;
+        }
+        if polled[0].revents & crate::POLLIN != 0 {
+            loop {
+                let cfd = crate::accept(listener, 0, 0);
+                if cfd < 0 {
+                    break;
+                }
+                server.accept(cfd as c_int);
+            }
+        }
+        for pfd in polled.iter().skip(1) {
+            if pfd.revents & (crate::POLLERR | crate::POLLHUP | crate::POLLNVAL) != 0 {
+                if let Some(ci) = server.client_slot_for_fd(pfd.fd) {
+                    server.disconnect_fd(ci, "poll-hup");
+                    continue;
+                }
+            }
+            if pfd.revents & crate::POLLIN != 0 {
+                if let Some(ci) = server.client_slot_for_fd(pfd.fd) {
+                    server.read_client_fd(ci);
+                }
+            }
+        }
+        server.poll_inputs();
+        server.process_commits();
+        server.reap_dead();
+    }
+    let _ = crate::close(listener);
+    0
+}
