@@ -123,6 +123,14 @@ expect:(?i)(/disk|ffs2|on /)
 run /bin/umount /nonexistent
 expect:(?i)(umount: failed|not mounted|invalid)
 
+# Native coreutils: counting, line prefixing and fixed-string search.
+run /bin/wc /etc/version
+expect:[0-9]+ [0-9]+ [0-9]+
+run /bin/head -n 1 /etc/version
+expect:(?i)ferrum
+run /bin/grep FerrumOS /etc/os-release
+expect:FerrumOS
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.
