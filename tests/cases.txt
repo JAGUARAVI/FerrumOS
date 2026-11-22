@@ -85,6 +85,16 @@ expect:uid=0\(root\)
 run /bin/whoami
 expect:(?m)^root$
 
+# Native coreutils.
+run /bin/date
+expect:20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]
+run /bin/uname
+expect:FerrumOS 0.1 x86_64
+run /bin/sh -c '/bin/env'
+expect:PATH=/bin:/disk/bin
+run /bin/sleep 1
+expect:exited \(0\)
+
 # --- shutdown -------------------------------------------------------------
 # Last case: after this the console may close, which the harness treats as a
 # clean end of session rather than a lost prompt.

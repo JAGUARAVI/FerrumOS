@@ -250,10 +250,10 @@ are recorded in AGENT_LEDGER.md.
 - Coreutils: native Rust programs or BusyBox/toybox via Linux ABI; no libc in
   native userland.
 - User/group database: `/etc/passwd` + `/etc/group` + NSS `files` are in the
-  initrd and glibc `getpw*`/`getgr*` pass (`passwd_probe`); native `id` and
-  `whoami` resolve names from those files in the serial suite.  Login/`su`/
-  PAM/shadow, writable users, homes and a real service manager are still
-  absent.
+  initrd and glibc `getpw*`/`getgr*` pass (`passwd_probe`); native `id`,
+  `whoami`, `date`, `uname`, `env` and `sleep` are in the serial suite.
+  Login/`su`/PAM/shadow, writable users, homes and a real service manager are
+  still absent.
 - Service manager/init, `/proc`-like introspection, logging and package/asset
   management remain next.
 

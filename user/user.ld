@@ -37,6 +37,10 @@ SECTIONS
     } :text
 
     .data : ALIGN(0x1000) {
+        /* A program with no data would otherwise get an empty PT_LOAD at the
+         * unaligned end of .rodata, which the ELF validator rejects.  Force a
+         * byte at the page-aligned segment start. */
+        BYTE(0)
         *(.data .data.*)
         *(.ldata .ldata.*)
         *(.got .got.*)
