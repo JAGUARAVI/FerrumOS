@@ -209,6 +209,8 @@ fn execute(text: &str) {
             crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
             crate::kprintln!("  gui | desktop        start the graphical desktop");
             crate::kprintln!("  run <path> [args]    run an ELF in ring 3 and wait");
+            crate::kprintln!("  linux <path> [args]  run a Linux-ABI ELF and wait");
+            crate::kprintln!("  linux-spawn <path> [args]  run a Linux-ABI ELF in the background");
             crate::kprintln!("  spawn <path> [args]  run in the background");
             crate::kprintln!("  kill <pid>           terminate a process");
             crate::kprintln!("  bench                allocator/memory/scheduler benchmarks");
@@ -417,6 +419,7 @@ fn execute(text: &str) {
         }
         "gui" | "desktop" | "startx" => start_gui(),
         "linux" => linux_run(n, &args),
+        "linux-spawn" => linux_spawn_background(n, &args),
         "linux-dyn" => linux_run_dynamic(n, &args),
         "disk" => disk_info(),
         "blk" => crate::diskfs::print_blocks(),
@@ -650,6 +653,46 @@ fn linux_run(n: usize, args: &[&str; 16]) {
         Err(e) => crate::kprintln!("linux: spawn error {}", e),
     }
     drop(owned);
+}
+
+fn linux_spawn_background(n: usize, args: &[&str; 16]) {
+    if n < 2 {
+        crate::kprintln!("usage: linux-spawn <path> [args...]");
+        return;
+    }
+    let parent = sched::current_pid();
+    let path = args[1];
+    let Some(idx) = (unsafe { crate::vfs::lookup(path) }) else {
+        crate::kprintln!("linux-spawn: {}: no such file", path);
+        return;
+    };
+    let size = crate::vfs::size(idx);
+    if size == 0 || size > 8 * 1024 * 1024 {
+        crate::kprintln!("linux-spawn: {}: bad size {}", path, size);
+        return;
+    }
+    let mut buf = alloc::vec![0u8; size];
+    let mut got = 0usize;
+    while got < size {
+        match unsafe { crate::vfs::read_at(idx, got as u32, &mut buf[got..]) } {
+            Ok(0) => break,
+            Ok(k) => got += k,
+            Err(e) => {
+                crate::kprintln!("linux-spawn: read: {}", e);
+                return;
+            }
+        }
+    }
+    if got != size {
+        crate::kprintln!("linux-spawn: short read");
+        return;
+    }
+    // `linux::spawn` copies the ELF into the new address space synchronously,
+    // so the file buffer may be released as soon as spawn returns.
+    match unsafe { crate::linux::spawn(&buf, path, &args[1..n], parent) } {
+        Ok(pid) => crate::kprintln!("linux-spawn: pid {} started ({})", pid, path),
+        Err(e) => crate::kprintln!("linux-spawn: spawn error {}", e),
+    }
 }
 
 fn linux_run_dynamic(n: usize, args: &[&str; 16]) {

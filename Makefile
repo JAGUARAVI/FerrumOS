@@ -41,6 +41,11 @@ DESKTOP_ELF := $(BUILD)/user/desktop.elf
 BOA_STAMP   := $(BUILD)/boa/libboa_engine.rlib
 BOA_SRCS    := $(shell find third_party/boa/boa third_party/boa/std -type f \( -name '*.rs' -o -name 'Cargo.toml' \) | LC_ALL=C sort)
 JS_ELF      := $(BUILD)/diskbin/js
+WAYLAND_STAMP := $(BUILD)/.wayland-stamp
+WAYLAND_ELF := $(BUILD)/diskbin/wayland
+WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
+WAYLAND_SRCS := $(wildcard user/wayland/*.rs) user/wayland/build.sh \
+                tests/wayland/wl_shm_client.c
 USER_STAMP  := $(BUILD)/.user-stamp
 HOSTFS_BIN  := hostfs/target/release/hostfs
 
@@ -71,7 +76,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job \
-        bench-pipe test-pipe test-drm test-nativeapi
+        bench-pipe test-pipe test-drm test-nativeapi test-wayland
 
 # ---- primary targets -----------------------------------------------------
 
@@ -328,6 +333,18 @@ test-nativeapi: $(BIOS_IMG) $(UEFI_IMG)
 test-drm: $(BIOS_IMG) hostfs
 	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
 	@set -eu; python3 tests/drm/drm_test.py
+
+test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
+	@set -eu; python3 tests/wayland/wayland_test.py
+
+$(WAYLAND_STAMP): $(WAYLAND_SRCS)
+	@mkdir -p $(BUILD)
+	@./user/wayland/build.sh
+	@touch $@
+
+$(WAYLAND_ELF) $(WL_CLIENT_ELF): $(WAYLAND_STAMP)
+	@test -f $@
 
 test-threads: $(BIOS_IMG)
 	@echo "== Linux pthreads test (clone/futex/TLS, glibc)"

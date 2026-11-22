@@ -1,0 +1,207 @@
+# FerrumOS Wayland gate G6: minimal `wl_shm` compositor core
+
+This document describes the **bounded `wl_shm` compositor core** in
+`user/wayland/` and the wire-level client in `tests/wayland/wl_shm_client.c`.
+It is an honest minimal Wayland wire implementation, not a desktop.
+
+**It is not Weston, Sway, Hyprland, GNOME, KDE, GTK or X11.** It does not run
+Mutter, KWin, wlroots, smithay, libwayland, libdrm, libinput, libxkbcommon,
+GBM/EGL/GLES/Vulkan, Firefox or Zen.
+
+## Why the binaries are Linux-ABI static ELFs
+
+The native FerrumOS `int 0x80` ABI exposes AF_INET sockets
+(`SYS_SOCKET`/`CONNECT`/`SEND`/`RECV`) only. It has no AF_UNIX socket
+namespace, no `socketpair`, no `SCM_RIGHTS` descriptor passing, no
+`memfd_create`, no `mmap` of a file description accepted by the DRM path, and
+no DRM or evdev ioctl surface. Implementing all of that as new native ABI
+numbers would have been a second, larger ABI project and the prompt explicitly
+allows the Linux-ABI route when the native pieces are absent.
+
+Both programs are therefore `-static -no-pie` Linux-ABI ELFs executed through
+the kernel's existing `syscall`/`sysret` path:
+
+* `libwayland` is not linked; the wire protocol is encoded by hand.
+* `libdrm` is not linked; DRM UAPI structs and ioctls are declared in
+  `user/wayland/drm.rs`.
+* `libinput`/`libxkbcommon` are not linked; raw evdev events are read in
+  `user/wayland/input.rs`.
+* No Linux kernel, VM, KVM or compatibility layer is involved.
+
+The static Rust binary is linked at `0x400000` with
+`-C link-arg=-Wl,-Ttext-segment=0x400000`; FerrumOS Linux tasks accept user
+images only in `[0x400000, 0x1000000)`. `user/wayland/build.sh` validates the
+absence of `PT_INTERP` and the load range before installing the binaries under
+`build/diskbin/`.
+
+## Implemented wire objects and requests
+
+All object IDs are client-allocated in the client's namespace; the server
+validates `id >= 2`, uniqueness and a 512-object cap. Every request is
+length-checked before dispatch. Unknown object, unknown opcode, truncated
+payload and oversized message are protocol errors: the server sends
+`wl_display.error`, flushes it and disconnects only that client.
+
+| Object | Version | Implemented requests/events |
+|---|---|---|
+| `wl_display` (1) | core | `sync`, `get_registry`; `error`, `delete_id` |
+| `wl_registry` | core | `bind`; `global` |
+| `wl_callback` | core | `done` |
+| `wl_compositor` | 4 | `create_surface`, `create_region` |
+| `wl_surface` | 4 | `destroy`, `attach`, `damage`, `frame`, `set_opaque_region`, `set_input_region`, `commit`, `set_buffer_transform`, `set_buffer_scale`, `damage_buffer` |
+| `wl_region` | core | `destroy`, `add`, `subtract` (bounded add/sub rect lists) |
+| `wl_shm` | 1 | `create_pool` (memfd/file fd via `SCM_RIGHTS`); `format` (ARGB8888, XRGB8888) |
+| `wl_shm_pool` | core | `create_buffer`, `destroy`, `resize` (within the original mapping) |
+| `wl_buffer` | core | `destroy`; `release` |
+| `wl_seat` | 5 | `get_pointer`, `get_keyboard`, `get_touch` (no events), `release`; `capabilities`, `name` |
+| `wl_pointer` | 5 | `set_cursor` (accepted, no cursor plane), `release`; `enter`, `leave`, `motion`, `button`, `axis`, `frame` |
+| `wl_keyboard` | 5 | `release`; `keymap` (`no_keymap` / format 0), `enter`, `leave`, `key`, `modifiers`, `repeat_info` |
+| `wl_output` | 3 | `release`; `geometry`, `mode`, `scale`, `done` |
+| `xdg_wm_base` | 1 | `destroy`, `create_positioner`, `get_xdg_surface`, `pong`; `ping` |
+| `xdg_positioner` | 1 | `destroy` and all `set_*` requests accepted/validated; positioning is not applied to toplevels |
+| `xdg_surface` | 1 | `destroy`, `get_toplevel`, `set_window_geometry`, `ack_configure`; `configure` |
+| `xdg_toplevel` | 1 | `destroy`, `set_parent`, `set_title`, `set_app_id`, `show_window_menu`, `move`, `resize`, `set_max_size`, `set_min_size`, `set_maximized`, `unset_maximized`, `set_fullscreen`, `unset_fullscreen`, `set_minimized`; `configure`, `close` |
+
+`xdg_surface.get_popup` is deliberately rejected with an implementation
+error: subsurfaces/popups are not implemented.
+
+### Serial / configure flow
+
+* `wl_display.sync(new_id)` sends `wl_callback.done(serial)` followed by
+  `wl_display.delete_id(new_id)`.
+* The first commit of an xdg surface without a buffer sends
+  `xdg_toplevel.configure(width,height,states)` then
+  `xdg_surface.configure(serial)`. `ack_configure(serial)` records the ack;
+  a mismatched serial is an `xdg_surface` error (`invalid_serial`, 3).
+* `set_maximized`/`set_fullscreen` set minimal state bits and emit a new
+  configure at the output size; their unset counterparts emit `0,0` with no
+  states. There are no decorations, no window menu and no real compositor
+  policy behind those states.
+* `set_title`/`set_app_id` are stored and logged. ESC on a focused toplevel
+  sends `xdg_toplevel.close`.
+
+## Rendering
+
+* One `wl_shm` pool per `create_pool`: the fd is received through
+  `SCM_RIGHTS`, `mmap(PROT_READ, MAP_SHARED)` is taken, and the fd is closed.
+  The mapping is kept alive by `Arc` until the pool **and every buffer**
+  created from it are gone.
+* Pool size is bounded to 16 MiB (`memfd` maximum on FerrumOS). Buffer
+  width/height are 1..4096, stride is 4-byte aligned and at least `width*4`,
+  offset is 4-byte aligned, and `offset + stride*height` must fit the pool.
+  ARGB8888 (0) and XRGB8888 (1) are the only formats.
+* `wl_surface.attach` stores the buffer and attach offset. On `commit` the
+  compositor computes `buffer_width/scale` by `buffer_height/scale`, assigns
+  a monotonically increasing z-order, and redraws the whole scanout
+  (background + all mapped surfaces). Damage is accepted as a hint but M1
+  treats every commit as full-surface damage.
+* The scanout is one XRGB8888 dumb buffer created through
+  `/dev/dri/card0` (`CREATE_DUMB`, `MAP_DUMB`, `mmap(MAP_SHARED)`,
+  `SETCRTC`). Each commit copies pixels with the CPU, honouring alpha for
+  ARGB8888, nearest-neighbour scale and surface offsets, then calls
+  `DIRTYFB`; `SETCRTC` binds the initial framebuffer. There is no page-flip
+  event, fence, dmabuf or GPU command stream.
+* After the copy the server sends `wl_buffer.release` and completes pending
+  `wl_surface.frame` callbacks. Release is immediate because the copy is
+  synchronous and CPU-side.
+* If `/dev/dri/card0` is absent (or its init fails), the compositor prints
+  `WAYLAND-NODRM` and serves the same protocol in headless mode: commits are
+  validated, buffers are released and `WAYLAND-HEADLESS-COMMIT` is logged,
+  but nothing is scanned out. The VBE console remains the display.
+
+## Input
+
+`/dev/input/event0..5` are opened `O_RDONLY|O_NONBLOCK|O_CLOEXEC`.
+`EVIOCGBIT` classifies the first keyboard and one pointer; an absolute
+tablet is preferred over a relative mouse. `EVIOCGABS` gives the tablet
+range, which is mapped to the output. `wl_seat.capabilities` is derived from
+the devices actually opened (`POINTER`/`KEYBOARD`), so a missing device is
+reported honestly.
+
+Pointer motion is delivered in surface-local `wl_fixed_t` coordinates.
+Enter/leave follow the topmost mapped surface under the cursor; an input
+region, when set, is honoured as an add/subtract rectangle list. A button
+press sets keyboard focus and emits `wl_keyboard.enter`/`modifiers`. Key
+events carry raw evdev key codes. Modifier state is the minimal
+shift/control/alt/super mask derived from key down/up state. `wl_keyboard`
+declares `NO_KEYMAP` (format 0) and passes an empty `/dev/null` fd, which the
+test client closes; no libxkbcommon keymap is generated or claimed.
+
+No touch device is present, so `get_touch` returns an object that never emits
+events. There is no cursor plane (`set_cursor` is accepted and ignored), no
+grab, no hotplug, no multiple seats and no keyboard repeat timer.
+
+## Hard bounds
+
+| Bound | Value |
+|---|---|
+| clients | 8 |
+| objects per client | 512 |
+| message size | 65532 bytes (wire `u16`), client buffer 128 KiB |
+| shm pool / memfd | 16 MiB |
+| buffer dimensions | 4096 x 4096 |
+| region rectangles | 64 per region |
+| SCM_RIGHTS per receive | 16 |
+| string / array argument | 4096 bytes |
+
+There are no locks in the compositor event loop; all state is single-threaded
+BSP userspace. Malformed/truncated messages are rejected without panics.
+
+## Test
+
+```
+make test-wayland
+```
+
+`tests/wayland/wayland_test.py` boots a copy of `ferrum-bios.img` with
+q35 + `virtio-gpu-pci` + `virtio-tablet-pci`, injects
+`/bin/wayland` and `/bin/wlclient` into a FerrumFS copy, and checks:
+
+1. registry globals, bind, sync callback, xdg configure/ack, title/app_id and
+   maximize/unmaximize/fullscreen configure states;
+2. memfd + `SCM_RIGHTS` shm import, ARGB8888 alpha blend, XRGB8888 opaque
+   copy, buffer release and frame callback;
+3. QMP `screendump` pixels for the four quadrants and the centre marker;
+4. a second client with a different palette, buffer scale 2 and attach offset
+   4,8, plus the first client still visible outside the overlap;
+5. evdev pointer enter/motion/button, `KEY_A` through `wl_keyboard`, ESC ->
+   `xdg_toplevel.close`, clean client exit and server survival;
+6. six protocol/shm probes (unknown object, unknown opcode, bad message size,
+   bad stride, out-of-bounds buffer, unsupported format) with expected
+   `wl_display.error` object/code values; and an xdg states probe;
+7. abrupt client disconnect followed by a third client on the same server;
+8. a second boot with `-vga std` and no virtio-gpu: `WAYLAND-NODRM`,
+   headless commit, buffer release, client exit 0, VBE console still renders.
+
+Evidence is written to `build/wayland-client1.{ppm,png}`,
+`build/wayland-client2.{ppm,png}`, `build/wayland-client3.{ppm,png}`,
+`build/wayland-headless.ppm` and `build/wayland-test.log`.
+
+## Deliberate gaps (not implemented, not claimed)
+
+* No libwayland client/toolkit compatibility claim. Only the hand-written
+  wire client in `tests/wayland/wl_shm_client.c` is tested; a real
+  Wayland toolkits' generated stubs and protocol extensions are out of scope.
+* No GBM, EGL, GLES, Vulkan, virgl, GPU acceleration or zero-copy.
+* No dmabuf, PRIME, explicit sync, fences, deadlines or page-flip events.
+* No subsurfaces, popups, layer-shell, xdg-decoration, fractional scale,
+  viewporter, pointer constraints, relative pointer, tablet protocols or
+  presentation-time.
+* No clipboard/data-device, drag-and-drop, input methods, text-input or
+  primary selection.
+* No multiple seats/outputs, hotplug, output configuration, VRR, HDR or
+  cursor plane.
+* No DRM master/auth/lease, mode setting beyond the connector's preferred
+  mode, gamma, overlays or planes.
+* No window decorations, server-side title bars, window menu, move/resize
+  policy, edge resizing or focus-follows-mouse policy.
+* No touch events, no libinput, no udev, no device grab.
+* No xdg_positioner placement, no xdg popup, no constrained/maximized layout
+  beyond storing the state bits and sending the output size.
+* No damage tracking (full redraw), no multi-buffer queue, no frame pacing;
+  release is synchronous immediately after the CPU copy.
+* No session manager, D-Bus, logind, XWayland, X11, Wayland socket
+  permissions/umask or filesystem socket node. FerrumOS AF_UNIX names live in
+  the in-memory kernel namespace, so `/run/wayland-0` is a namespace key, not
+  a VFS socket inode. Clients that insist on `stat()`-ing the socket path
+  would need a VFS socket object, which does not exist yet.

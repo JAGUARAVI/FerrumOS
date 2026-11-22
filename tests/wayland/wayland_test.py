@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""FerrumOS minimal Wayland `wl_shm` compositor test.
+
+Boots a copy of the BIOS image with q35 + virtio-gpu-pci + virtio-tablet-pci,
+injects the static Linux-ABI `wayland` compositor and the hand-written
+`wl_shm` wire client into FerrumFS, then proves:
+
+  * registry globals, sync callbacks and xdg configure/ack;
+  * memfd + SCM_RIGHTS shm pool import, ARGB8888 buffer validation and
+    CPU composite to the DRM scanout (QMP screendump pixels);
+  * buffer release and frame callbacks;
+  * two independent clients, buffer scale and attach offsets;
+  * evdev pointer/keyboard events and xdg_toplevel.close;
+  * protocol errors for an unknown object, unknown opcode, bad message size,
+    bad shm stride, out-of-bounds shm buffer and unsupported format;
+  * abrupt client disconnect plus a later client on the same server;
+  * a second boot without /dev/dri/card0 (headless fallback).
+
+This is a protocol-level test.  It does not claim libwayland, Weston, Sway,
+Hyprland, GNOME, KDE, GTK or X11 compatibility.
+
+Usage:
+    tests/wayland/wayland_test.py
+    tests/wayland/wayland_test.py --keep
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+BIOS = os.path.join(BUILD, "ferrum-bios.img")
+FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+KERNEL = os.path.join(BUILD, "kernel.bin")
+STAGE1 = os.path.join(BUILD, "stage1.bin")
+STAGE2 = os.path.join(BUILD, "stage2.bin")
+COMPOSITOR = os.path.join(BUILD, "diskbin", "wayland")
+CLIENT = os.path.join(BUILD, "diskbin", "wl_shm_client")
+LOG = os.path.join(BUILD, "wayland-test.log")
+
+
+class Fail(Exception):
+    pass
+
+
+def connect_unix(path: str, timeout: float) -> socket.socket:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(path)
+            return s
+        except OSError:
+            time.sleep(0.05)
+    raise Fail(f"unix socket did not appear: {path}")
+
+
+class Serial:
+    def __init__(self, sock):
+        self.sock = sock
+        self.sock.setblocking(False)
+        self.buf = b""
+        self.all = bytearray()
+
+    def read_until(self, needle: bytes, timeout=120.0) -> bytes:
+        end = time.time() + timeout
+        while time.time() < end:
+            idx = self.buf.find(needle)
+            if idx >= 0:
+                out = self.buf[: idx + len(needle)]
+                self.buf = self.buf[idx + len(needle):]
+                self.all += out
+                return out
+            r, _, _ = select.select([self.sock], [], [], 0.2)
+            if r:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    break
+                self.buf += chunk
+        out = self.buf
+        self.buf = b""
+        self.all += out
+        return out
+
+    def send(self, text: str):
+        self.sock.sendall(text.encode() + b"\n")
+
+
+class Monitor:
+    """QEMU HMP monitor (only for `mouse_set`)."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.sock.settimeout(5)
+
+    def command(self, text: str):
+        self.sock.sendall(text.encode() + b"\n")
+        time.sleep(0.15)
+        try:
+            return self.sock.recv(65536)
+        except socket.timeout:
+            return b""
+
+
+class QMP:
+    def __init__(self, sock):
+        self.sock = sock
+        self.sock.setblocking(True)
+        self.buf = bytearray()
+        greet = self._read_json(10)
+        if "QMP" not in greet:
+            raise Fail(f"bad QMP greeting: {greet!r}")
+        self.cmd("qmp_capabilities")
+
+    def _read_json(self, timeout=10.0):
+        end = time.time() + timeout
+        while True:
+            idx = self.buf.find(b"\n")
+            if idx >= 0:
+                line = bytes(self.buf[:idx]).strip()
+                del self.buf[: idx + 1]
+                if not line:
+                    continue
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    continue
+            r, _, _ = select.select([self.sock], [], [], 0.2)
+            if r:
+                chunk = self.sock.recv(65536)
+                if not chunk:
+                    raise Fail("qmp closed")
+                self.buf += chunk
+            if time.time() > end:
+                raise Fail(f"qmp timeout: {bytes(self.buf)!r}")
+
+    def cmd(self, name, args=None):
+        msg = {"execute": name}
+        if args is not None:
+            msg["arguments"] = args
+        self.sock.sendall(json.dumps(msg).encode() + b"\n")
+        while True:
+            resp = self._read_json(10)
+            if "error" in resp:
+                raise Fail(f"qmp {name}: {resp['error']}")
+            if "return" in resp:
+                return resp["return"]
+
+    def send(self, events):
+        return self.cmd("input-send-event", {"events": events})
+
+    def abs(self, ax: int, ay: int):
+        return self.send([
+            {"type": "abs", "data": {"axis": "x", "value": ax}},
+            {"type": "abs", "data": {"axis": "y", "value": ay}},
+        ])
+
+    def button(self, down: bool):
+        time.sleep(0.15)
+        r = self.send([
+            {"type": "btn", "data": {"button": "left", "down": down}},
+        ])
+        time.sleep(0.15)
+        return r
+
+    def key(self, qcode: str):
+        self.send([
+            {"type": "key", "data": {"down": True, "key": {"type": "qcode", "data": qcode}}},
+        ])
+        time.sleep(0.06)
+        self.send([
+            {"type": "key", "data": {"down": False, "key": {"type": "qcode", "data": qcode}}},
+        ])
+
+    def screendump(self, path: str):
+        if os.path.exists(path):
+            os.unlink(path)
+        self.cmd("screendump", {"filename": path})
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(path) and os.path.getsize(path) > 100:
+                time.sleep(0.05)
+                return
+            time.sleep(0.02)
+        raise Fail(f"screendump missing: {path}")
+
+
+class Session:
+    def __init__(self, image: str, virtio: bool, keep: bool = False):
+        self.dir = tempfile.mkdtemp(prefix="ferrum-wayland-")
+        self.keep = keep
+        self.serial_path = os.path.join(self.dir, "serial.sock")
+        self.monitor_path = os.path.join(self.dir, "monitor.sock")
+        self.qmp_path = os.path.join(self.dir, "qmp.sock")
+        self.image = image
+        self.virtio = virtio
+        self.proc = None
+        self.serial = None
+        self.monitor = None
+        self.qmp = None
+        self.tablet_index = None
+
+    def start(self):
+        cmd = [
+            "qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1536",
+            "-smp", "1", "-display", "none", "-no-reboot",
+            "-serial", f"unix:{self.serial_path},server=on,wait=on",
+            "-monitor", f"unix:{self.monitor_path},server=on,wait=off",
+            "-qmp", f"unix:{self.qmp_path},server=on,wait=off",
+            "-nic", "none",
+            "-device", "virtio-tablet-pci",
+            "-drive", f"file={self.image},format=raw,if=ide",
+        ]
+        if self.virtio:
+            cmd += ["-vga", "none", "-device", "virtio-gpu-pci"]
+        else:
+            cmd += ["-vga", "std"]
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        self.serial = Serial(connect_unix(self.serial_path, 30))
+        self.monitor = Monitor(connect_unix(self.monitor_path, 5))
+        self.qmp = QMP(connect_unix(self.qmp_path, 5))
+        self._pick_tablet()
+
+    def _pick_tablet(self):
+        text = self.monitor.command("info mice").decode("latin-1", "replace")
+        for m in re.finditer(r"Mouse #(\d+):\s*([^\r\n]*)", text):
+            if "Tablet" in m.group(2):
+                self.tablet_index = int(m.group(1))
+        self.activate_tablet()
+
+    def activate_tablet(self):
+        if self.tablet_index is not None:
+            self.monitor.command(f"mouse_set {self.tablet_index}")
+
+    def tablet(self, x_px: int, y_px: int, w: int, h: int):
+        ax = int(x_px * 32767 / max(1, w - 1))
+        ay = int(y_px * 32767 / max(1, h - 1))
+        self.qmp.abs(ax, ay)
+
+    def stop(self):
+        try:
+            if self.qmp:
+                self.qmp.cmd("quit")
+        except Exception:
+            pass
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        if self.keep:
+            print(f"  kept session dir {self.dir}")
+        else:
+            shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def read_ppm(path: str):
+    data = open(path, "rb").read()
+    if not data.startswith(b"P6"):
+        raise Fail(f"{path}: not a P6 PPM")
+    pos = 2
+    fields = []
+    while len(fields) < 3:
+        while data[pos:pos + 1].isspace():
+            pos += 1
+        if data[pos:pos + 1] == b"#":
+            while data[pos:pos + 1] not in b"\r\n":
+                pos += 1
+            continue
+        start = pos
+        while not data[pos:pos + 1].isspace():
+            pos += 1
+        fields.append(int(data[start:pos]))
+    pos += 1
+    w, h, mx = fields
+    if mx != 255:
+        raise Fail(f"{path}: unsupported maxval {mx}")
+    px = data[pos:]
+    if len(px) < w * h * 3:
+        raise Fail(f"{path}: raster {len(px)} < {w*h*3}")
+    return w, h, px
+
+
+def pixel(px, w, x, y):
+    o = (y * w + x) * 3
+    return px[o], px[o + 1], px[o + 2]
+
+
+def check_rgb(px, w, h, x, y, want, label):
+    if x < 0 or y < 0 or x >= w or y >= h:
+        raise Fail(f"{label}: point ({x},{y}) outside {w}x{h}")
+    r, g, b = pixel(px, w, x, y)
+    wr, wg, wb = want
+    if abs(r - wr) > 16 or abs(g - wg) > 16 or abs(b - wb) > 16:
+        raise Fail(f"{label} at ({x},{y}) is ({r},{g},{b}), want {want}")
+
+
+def save_png(ppm: str, png: str) -> bool:
+    try:
+        from PIL import Image
+    except ImportError:
+        return False
+    Image.open(ppm).save(png)
+    return True
+
+
+def build_hostfs() -> str:
+    exe = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+    if os.path.exists(exe):
+        return exe
+    env = dict(os.environ)
+    env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+    subprocess.run(["cargo", "build", "--release"],
+                   cwd=os.path.join(ROOT, "hostfs"), check=True, env=env,
+                   stdout=subprocess.DEVNULL)
+    return exe
+
+
+def make_disk(work: str) -> str:
+    for path in (FS_BASE, COMPOSITOR, CLIENT, KERNEL, STAGE1, STAGE2):
+        if not os.path.exists(path):
+            raise Fail(f"missing build artifact {path}; run make test-wayland")
+    fs = os.path.join(work, "ferrumfs.img")
+    shutil.copyfile(FS_BASE, fs)
+    hostfs = build_hostfs()
+    for src, dst in ((COMPOSITOR, "/bin/wayland"), (CLIENT, "/bin/wlclient")):
+        subprocess.run([hostfs, "--image", fs, "--put", src, dst],
+                       check=True, stdout=subprocess.DEVNULL)
+    disk = os.path.join(work, "disk.img")
+    subprocess.run(
+        [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
+         "--stage1", STAGE1, "--stage2", STAGE2,
+         "--kernel", KERNEL, "--fs", fs, "--out", disk],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    return disk
+
+
+def parse_map(text: bytes, client: int):
+    m = re.search(
+        rb"WAYLAND-MAP client=%d surface=\d+ x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+        % client, text)
+    if not m:
+        raise Fail(f"no WAYLAND-MAP for client {client}: {text[-1500:]!r}")
+    return tuple(int(v) for v in m.groups())
+
+
+def wait_prompt(s: Session, timeout=30) -> bytes:
+    return s.serial.read_until(b"ferrum:/# ", timeout)
+
+
+def read_line(s: Session, marker: bytes, timeout=10) -> bytes:
+    out = s.serial.read_until(marker, timeout)
+    if marker in out:
+        out += s.serial.read_until(b"\n", 2)
+    return out
+
+
+def run_probe(s: Session, mode: str, transcript: list) -> bytes:
+    s.serial.send(f"linux /disk/bin/wlclient --socket /run/wayland-0 --probe {mode}")
+    out = wait_prompt(s, 30)
+    transcript.append(out)
+    if b"WL-ERROR-OK mode=" + mode.encode() not in out:
+        raise Fail(f"probe {mode}: no WL-ERROR-OK (got {out[-1200:]!r})")
+    if b"WAYLAND-ERROR client=" not in out:
+        raise Fail(f"probe {mode}: compositor did not report WAYLAND-ERROR")
+    if b"WL-PROBE-FAIL" in out:
+        raise Fail(f"probe {mode}: client reported failure")
+    if b"kernel panic" in out.lower():
+        raise Fail(f"probe {mode}: kernel panic")
+    return out
+
+
+def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
+    s = Session(disk, virtio=True, keep=keep)
+    shots = {
+        "one": os.path.join(BUILD, "wayland-client1.ppm"),
+        "two": os.path.join(BUILD, "wayland-client2.ppm"),
+        "three": os.path.join(BUILD, "wayland-client3.ppm"),
+    }
+    try:
+        s.start()
+        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        transcript.append(boot)
+        if b"FerrumOS" not in boot:
+            raise Fail("virtio: kernel did not boot")
+        s.serial.send("linux-spawn /disk/bin/wayland --socket /run/wayland-0")
+        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        transcript.append(ready)
+        tail = wait_prompt(s, 10)
+        transcript.append(tail)
+        allready = ready + tail
+        if b"WAYLAND-DRM card0" not in allready:
+            raise Fail("virtio: compositor did not initialise DRM")
+        m = re.search(rb"mode=(\d+)x(\d+)", allready)
+        if not m:
+            raise Fail("virtio: no output mode")
+        out_w, out_h = int(m.group(1)), int(m.group(2))
+        if b"WAYLAND-NODRM" in allready:
+            raise Fail("virtio: compositor reported no DRM")
+        print(f"  compositor ready: {out_w}x{out_h}, DRM card0")
+
+        s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --probe xdg-states")
+        state_out = wait_prompt(s, 30)
+        transcript.append(state_out)
+        if b"WL-STATE-OK" not in state_out:
+            raise Fail(f"xdg max/fullscreen state probe failed: {state_out[-1200:]!r}")
+        if b"WL-STATE-FAIL" in state_out:
+            raise Fail("xdg max/fullscreen state probe reported failure")
+        print("  PASS xdg maximize/unmaximize/fullscreen configure states")
+
+        for mode in ("bad-opcode", "bad-object", "bad-size",
+                     "shm-stride", "shm-bounds", "shm-format"):
+            out = run_probe(s, mode, transcript)
+            code = re.search(rb"WL-ERROR-OK mode=\S+ object=(\d+) code=(\d+)", out)
+            print(f"  PASS protocol probe {mode}: object={code.group(1).decode()} "
+                  f"code={code.group(2).decode()}")
+        s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --probe disconnect")
+        out = wait_prompt(s, 30)
+        if b"WAYLAND-CLIENT-GONE" not in out:
+            out += s.serial.read_until(b"WAYLAND-CLIENT-GONE", 10)
+        transcript.append(out)
+        if b"WL-PROBE-DISCONNECT" not in out:
+            raise Fail("disconnect probe did not start")
+        if b"WAYLAND-CLIENT-GONE" not in out:
+            raise Fail("server did not observe abrupt disconnect")
+        print("  PASS abrupt disconnect: server stayed alive")
+
+        # Client one: four quadrants + magenta centre.
+        s.serial.send("linux-spawn /disk/bin/wlclient --socket /run/wayland-0 "
+                      "--name one")
+        first = s.serial.read_until(b"WL-CLIENT-READY name=one", 60)
+        transcript.append(first)
+        first += wait_prompt(s, 10)
+        if b"WL-BUFFER-RELEASE name=one" not in first:
+            raise Fail("client one did not receive wl_buffer.release")
+        if b"WL-CALLBACK" not in first:
+            raise Fail("client one did not receive frame callback")
+        map1 = parse_map(first, 0)
+        x1, y1, w1, h1 = map1
+        print(f"  client one map: {x1},{y1} {w1}x{h1}")
+        time.sleep(0.25)
+        s.qmp.screendump(shots["one"])
+        sw, sh, px = read_ppm(shots["one"])
+        if (sw, sh) != (out_w, out_h):
+            raise Fail(f"client1: screendump {sw}x{sh} != mode {out_w}x{out_h}")
+        check_rgb(px, sw, sh, x1 + 20, y1 + 20, (255, 0, 0), "client1 top-left")
+        check_rgb(px, sw, sh, x1 + w1 - 20, y1 + 20, (0, 255, 0), "client1 top-right")
+        check_rgb(px, sw, sh, x1 + 20, y1 + h1 - 20, (0, 0, 255), "client1 bottom-left")
+        check_rgb(px, sw, sh, x1 + w1 - 20, y1 + h1 - 20, (255, 255, 255), "client1 bottom-right")
+        check_rgb(px, sw, sh, x1 + w1 // 2, y1 + h1 // 2, (255, 0, 255), "client1 centre")
+        gx, gy = x1 + 308, y1 + 18
+        bg = (32, 40, 48) if ((gx // 32) + (gy // 32)) & 1 else (24, 32, 40)
+        blend = ((32 * 127 // 255), (40 * 127 // 255), (255 * 128 + 48 * 127) // 255)
+        check_rgb(px, sw, sh, gx, gy, blend, "client1 50% ARGB alpha blend")
+        print("  PASS QMP scanout pixels client1: quadrants, magenta centre, ARGB alpha blend")
+        if save_png(shots["one"], shots["one"][:-4] + ".png"):
+            print(f"  wrote {shots['one'][:-4]}.png")
+
+        # Client two: different palette, buffer scale 2 and attach offset.
+        s.serial.send("linux-spawn /disk/bin/wlclient --socket /run/wayland-0 "
+                      "--name two --grid2 --size 640x480 --scale 2 --attach 4 8")
+        second = s.serial.read_until(b"WL-CLIENT-READY name=two", 60)
+        transcript.append(second)
+        second += wait_prompt(s, 10)
+        map2 = parse_map(second, 1)
+        x2, y2, w2, h2 = map2
+        if (w2, h2) != (320, 240):
+            raise Fail(f"client2 scale mapping {w2}x{h2}, want 320x240")
+        pos = re.search(rb"WAYLAND-COMMIT client=1 .* pos=(-?\d+),(-?\d+)", second)
+        if not pos:
+            raise Fail("client2 commit did not report its toplevel position")
+        px2, py2 = int(pos.group(1)), int(pos.group(2))
+        if (x2, y2) != (px2 + 4, py2 + 8):
+            raise Fail(f"client2 attach mapping {x2},{y2}, want {px2+4},{py2+8}")
+        print(f"  client two map: {x2},{y2} {w2}x{h2} "
+              f"(toplevel {px2},{py2}, 640x480 buffer, scale 2, attach 4,8)")
+        time.sleep(0.25)
+        s.qmp.screendump(shots["two"])
+        sw, sh, px = read_ppm(shots["two"])
+        check_rgb(px, sw, sh, x2 + 20, y2 + 20, (0, 255, 255), "client2 top-left cyan")
+        check_rgb(px, sw, sh, x2 + w2 - 20, y2 + 20, (255, 255, 0), "client2 top-right yellow")
+        check_rgb(px, sw, sh, x2 + 20, y2 + h2 - 20, (255, 128, 0), "client2 bottom-left orange")
+        check_rgb(px, sw, sh, x2 + w2 - 20, y2 + h2 - 20, (128, 0, 255), "client2 bottom-right purple")
+        check_rgb(px, sw, sh, x2 + w2 // 2, y2 + h2 // 2, (255, 255, 255), "client2 centre")
+        check_rgb(px, sw, sh, x1 + w1 - 20, y1 + h1 - 20, (255, 255, 255),
+                  "client1 visible under client2")
+        print("  PASS two clients composited; scale=2 and attach=4,8 honoured")
+        if save_png(shots["two"], shots["two"][:-4] + ".png"):
+            print(f"  wrote {shots['two'][:-4]}.png")
+
+        # A third client proves the multi-client table and release path while
+        # the first two toplevels are still live.
+        s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --name three --brief --xrgb")
+        third = s.serial.read_until(b"WL-CLIENT-DONE name=three", 30)
+        transcript.append(third)
+        third += wait_prompt(s, 20)
+        if not re.search(rb"WAYLAND-RELEASE client=\d+ buffer=", third):
+            raise Fail("third client did not get a buffer release")
+        maps3 = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", third)
+        if not maps3:
+            raise Fail("third client was not mapped")
+        x3, y3, w3, h3 = (int(v) for v in maps3[-1])
+        time.sleep(0.25)
+        s.qmp.screendump(shots["three"])
+        sw, sh, px = read_ppm(shots["three"])
+        check_rgb(px, sw, sh, x3 + 20, y3 + 20, (255, 0, 0), "third client top-left")
+        check_rgb(px, sw, sh, x3 + w3 // 2, y3 + h3 // 2, (255, 0, 255), "third client centre")
+        check_rgb(px, sw, sh, x3 + 308, y3 + 18, (0, 0, 255),
+                  "third client XRGB opaque copy of alpha marker")
+        print(f"  PASS third concurrent client mapped at {x3},{y3} with release")
+        if save_png(shots["three"], shots["three"][:-4] + ".png"):
+            print(f"  wrote {shots['three'][:-4]}.png")
+
+        # Input focus, button, key, modifiers and xdg_toplevel.close.
+        if s.tablet_index is None:
+            raise Fail("no QEMU tablet for input injection")
+        s.activate_tablet()
+        s.tablet(x1 + w1 - 40, y1 + 100, out_w, out_h)
+        enter = s.serial.read_until(b"WL-POINTER-ENTER", 15)
+        transcript.append(enter)
+        if b"WL-POINTER-MOTION" not in enter:
+            enter += s.serial.read_until(b"WL-POINTER-MOTION", 5)
+            transcript.append(enter)
+        if b"WL-POINTER-MOTION" not in enter:
+            raise Fail("client one did not receive pointer enter/motion")
+        s.qmp.button(True)
+        s.qmp.button(False)
+        btn = read_line(s, b"WL-POINTER-BUTTON", 10)
+        transcript.append(btn)
+        if b"WL-POINTER-BUTTON" not in btn or b"state=1" not in btn:
+            raise Fail("client one did not receive pointer button press")
+        s.qmp.key("a")
+        key = read_line(s, b"WL-KEY", 10)
+        transcript.append(key)
+        if b"key=30 state=1" not in key:
+            raise Fail(f"client one did not receive evdev KEY_A (got {key[-800:]!r})")
+        s.qmp.key("esc")
+        close1 = s.serial.read_until(b"WL-CLIENT-CLOSE name=one", 15)
+        transcript.append(close1)
+        if b"WL-CLIENT-CLOSE name=one" not in close1:
+            raise Fail("client one did not exit on xdg_toplevel.close")
+        gone1 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=0", 10)
+        transcript.append(gone1)
+        print("  PASS evdev pointer enter/button + KEY_A + ESC -> wl_keyboard, xdg close, clean exit")
+
+        # Focus client two and close it too.
+        s.activate_tablet()
+        s.tablet(x2 + 80, y2 + 80, out_w, out_h)
+        enter2 = s.serial.read_until(b"WL-POINTER-ENTER", 15)
+        transcript.append(enter2)
+        s.qmp.button(True)
+        s.qmp.button(False)
+        btn2 = read_line(s, b"WL-POINTER-BUTTON", 10)
+        transcript.append(btn2)
+        s.qmp.key("esc")
+        close2 = s.serial.read_until(b"WL-CLIENT-CLOSE name=two", 15)
+        transcript.append(close2)
+        gone2 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=1", 10)
+        transcript.append(gone2)
+        if b"WL-CLIENT-CLOSE name=two" not in close2:
+            raise Fail("client two did not exit on xdg_toplevel.close")
+        print("  PASS second client focused and closed cleanly")
+
+        if b"kernel panic" in bytes(s.serial.all).lower():
+            raise Fail("virtio: kernel panic in transcript")
+    finally:
+        s.stop()
+
+
+def run_headless(disk: str, transcript: list, keep: bool = False) -> None:
+    s = Session(disk, virtio=False, keep=keep)
+    shot = os.path.join(BUILD, "wayland-headless.ppm")
+    try:
+        s.start()
+        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        transcript.append(boot)
+        s.serial.send("linux-spawn /disk/bin/wayland --socket /run/wayland-0")
+        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        transcript.append(ready)
+        tail = wait_prompt(s, 10)
+        transcript.append(tail)
+        allready = ready + tail
+        if b"WAYLAND-NODRM" not in allready:
+            raise Fail("headless: missing WAYLAND-NODRM fallback marker")
+        if b"drm=0" not in allready:
+            raise Fail("headless: WAYLAND-READY did not report drm=0")
+        print("  PASS no-DRM fallback selected headless scanout")
+
+        s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --name headless --brief")
+        out = s.serial.read_until(b"WL-CLIENT-DONE name=headless", 45)
+        transcript.append(out)
+        out += wait_prompt(s, 20)
+        if b"WL-BUFFER-RELEASE name=headless" not in out:
+            raise Fail("headless: no buffer release")
+        if b"WAYLAND-HEADLESS-COMMIT" not in out:
+            raise Fail("headless: compositor did not report headless commit")
+        if not re.search(rb"linux: pid \d+ exited \(0\)", out):
+            raise Fail("headless: client did not exit 0")
+        print("  PASS headless client configure/commit/release, exit 0")
+
+        s.qmp.screendump(shot)
+        sw, sh, px = read_ppm(shot)
+        if sw < 640 or sh < 480:
+            raise Fail(f"headless: VBE screendump {sw}x{sh} too small")
+        nonblack = sum(1 for i in range(0, len(px), 3 * 97) if px[i] or px[i + 1] or px[i + 2])
+        if nonblack == 0:
+            raise Fail("headless: VBE console screenshot is black")
+        print(f"  PASS VBE console still renders without DRM ({sw}x{sh})")
+        if b"kernel panic" in bytes(s.serial.all).lower():
+            raise Fail("headless: kernel panic in transcript")
+    finally:
+        s.stop()
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--keep", action="store_true", help="keep temp session dirs")
+    args = ap.parse_args()
+
+    if not os.path.exists(BIOS):
+        print(f"missing {BIOS}; run make", file=sys.stderr)
+        return 2
+    work = tempfile.mkdtemp(prefix="ferrum-wayland-disk-")
+    transcript: list[bytes] = []
+    failures: list[str] = []
+    try:
+        disk = make_disk(work)
+        print("== minimal wl_shm compositor: DRM scanout + protocol + input ==")
+        try:
+            run_virtio(disk, transcript, args.keep)
+        except Exception as exc:
+            failures.append(f"virtio: {exc}")
+        print("== no-DRM fallback ==")
+        try:
+            run_headless(disk, transcript, args.keep)
+        except Exception as exc:
+            failures.append(f"headless: {exc}")
+    except Exception as exc:
+        failures.append(str(exc))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    text = b"\n".join(transcript).decode("latin-1", "replace")
+    os.makedirs(BUILD, exist_ok=True)
+    with open(LOG, "w", encoding="latin-1") as f:
+        f.write(text)
+        f.write("\n\n")
+        for failure in failures:
+            f.write(f"FAIL {failure}\n")
+    print()
+    print("=" * 60)
+    print("FerrumOS Wayland wl_shm test")
+    print("=" * 60)
+    for failure in failures:
+        print(f"  FAIL {failure}")
+    if failures:
+        print(f"  log: {LOG}")
+        print("  RESULT: FAIL")
+        return 1
+    print("  PASS registry/sync/globals, xdg configure/ack, shm import, scanout pixels")
+    print("  PASS six protocol/shm error probes and abrupt disconnect")
+    print("  PASS two clients, scale/attach, pointer/button/key, xdg close")
+    print("  PASS headless no-DRM fallback")
+    print(f"  log: {LOG}")
+    print("  RESULT: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

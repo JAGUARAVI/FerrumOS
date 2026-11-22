@@ -1,0 +1,2458 @@
+//! Minimal, bounded `wl_shm` compositor core.
+//!
+//! This is deliberately not Weston/Sway/Hyprland/GNOME/KDE/GTK/X11.  It speaks
+//! enough of the Wayland wire protocol for an shm client to create one or more
+//! xdg toplevels, commits the CPU-composited result to the DRM/KMS scanout and
+//! forwards evdev pointer/keyboard events.  The object table, clients, message
+//! size, pools, buffers and surfaces all have hard caps.
+
+use crate::drm::{Kms, FORMAT_XRGB8888};
+use crate::input::{
+    self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
+    BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_ESC, SYN_REPORT, ABS_X, ABS_Y,
+    REL_WHEEL, REL_X, REL_Y,
+};
+use crate::logline;
+use crate::wire::{self, ProtoError, PResult, Reader, Writer};
+use std::collections::BTreeMap;
+use std::os::raw::{c_int, c_void};
+
+pub const MAX_CLIENTS: usize = 8;
+pub const MAX_OBJECTS: usize = 512;
+pub const MAX_SHM: usize = 16 * 1024 * 1024;
+pub const MAX_BUFFER_DIM: i32 = 4096;
+pub const MAX_MESSAGE: usize = wire::MAX_MESSAGE;
+const MAX_CLIENT_BUF: usize = MAX_MESSAGE * 2;
+const MAX_REGION_RECTS: usize = 64;
+
+const GLOBAL_COMPOSITOR: u32 = 1;
+const GLOBAL_SHM: u32 = 2;
+const GLOBAL_SEAT: u32 = 3;
+const GLOBAL_OUTPUT: u32 = 4;
+const GLOBAL_XDG: u32 = 5;
+
+const COMPOSITOR_VERSION: u32 = 4;
+const SHM_VERSION: u32 = 1;
+const SEAT_VERSION: u32 = 5;
+const OUTPUT_VERSION: u32 = 3;
+const XDG_VERSION: u32 = 1;
+
+// wl_display error codes
+const DISPLAY_INVALID_OBJECT: u32 = 0;
+const DISPLAY_INVALID_METHOD: u32 = 1;
+const DISPLAY_IMPLEMENTATION: u32 = 3;
+
+// wl_shm error codes
+const SHM_INVALID_FORMAT: u32 = 0;
+const SHM_INVALID_STRIDE: u32 = 1;
+const SHM_INVALID_FD: u32 = 2;
+
+// wl_surface error codes
+const SURFACE_INVALID_SCALE: u32 = 0;
+const SURFACE_INVALID_TRANSFORM: u32 = 1;
+
+// xdg_surface error codes
+const XDG_INVALID_SERIAL: u32 = 3;
+
+const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+
+// wl_seat capability bits
+const SEAT_POINTER: u32 = 1;
+const SEAT_KEYBOARD: u32 = 2;
+
+// xdg_toplevel state bits
+const XDG_STATE_MAXIMIZED: u32 = 1;
+const XDG_STATE_FULLSCREEN: u32 = 2;
+
+#[derive(Clone)]
+struct Surface {
+    buffer: Option<u32>,
+    attach_x: i32,
+    attach_y: i32,
+    scale: i32,
+    transform: i32,
+    mapped: bool,
+    z: u64,
+    pos_x: i32,
+    pos_y: i32,
+    width: i32,
+    height: i32,
+    frame_callbacks: Vec<u32>,
+    input_region: Option<u32>,
+    opaque_region: Option<u32>,
+    xdg_surface: Option<u32>,
+    toplevel: Option<u32>,
+    damaged: bool,
+}
+
+impl Default for Surface {
+    fn default() -> Self {
+        Surface {
+            buffer: None,
+            attach_x: 0,
+            attach_y: 0,
+            scale: 1,
+            transform: 0,
+            mapped: false,
+            z: 0,
+            pos_x: 0,
+            pos_y: 0,
+            width: 0,
+            height: 0,
+            frame_callbacks: Vec::new(),
+            input_region: None,
+            opaque_region: None,
+            xdg_surface: None,
+            toplevel: None,
+            damaged: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Region {
+    adds: Vec<(i32, i32, i32, i32)>,
+    subs: Vec<(i32, i32, i32, i32)>,
+}
+
+impl Region {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        let inside = |r: &(i32, i32, i32, i32)| {
+            x >= r.0 && y >= r.1 && x < r.0.saturating_add(r.2) && y < r.1.saturating_add(r.3)
+        };
+        self.adds.iter().any(inside) && !self.subs.iter().any(inside)
+    }
+}
+
+struct ShmMap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl Drop for ShmMap {
+    fn drop(&mut self) {
+        unsafe {
+            munmap(self.ptr as *mut c_void, self.len);
+        }
+    }
+}
+
+struct ShmPool {
+    map: std::sync::Arc<ShmMap>,
+    size: u64,
+}
+
+#[derive(Clone)]
+struct Buffer {
+    map: std::sync::Arc<ShmMap>,
+    offset: u64,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+}
+
+struct XdgSurface {
+    surface: u32,
+    toplevel: Option<u32>,
+    configure_serial: u32,
+    configured: bool,
+    acked: bool,
+}
+
+struct XdgToplevel {
+    surface: u32,
+    title: String,
+    app_id: String,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum ObjKind {
+    Display,
+    Registry,
+    Compositor,
+    Surface,
+    Region,
+    Shm,
+    ShmPool,
+    Buffer,
+    Seat,
+    Pointer,
+    Keyboard,
+    Touch,
+    Output,
+    XdgWmBase,
+    XdgSurface,
+    XdgToplevel,
+    XdgPositioner,
+    Callback,
+}
+
+enum Obj {
+    Display,
+    Registry,
+    Compositor,
+    Surface(Surface),
+    Region(Region),
+    Shm,
+    ShmPool(ShmPool),
+    Buffer(Buffer),
+    Seat { version: u32 },
+    Pointer { version: u32 },
+    Keyboard,
+    Touch,
+    Output,
+    XdgWmBase,
+    XdgSurface(XdgSurface),
+    XdgToplevel(XdgToplevel),
+    XdgPositioner,
+    Callback,
+}
+
+impl Obj {
+    fn kind(&self) -> ObjKind {
+        match self {
+            Obj::Display => ObjKind::Display,
+            Obj::Registry => ObjKind::Registry,
+            Obj::Compositor => ObjKind::Compositor,
+            Obj::Surface(_) => ObjKind::Surface,
+            Obj::Region(_) => ObjKind::Region,
+            Obj::Shm => ObjKind::Shm,
+            Obj::ShmPool(_) => ObjKind::ShmPool,
+            Obj::Buffer(_) => ObjKind::Buffer,
+            Obj::Seat { .. } => ObjKind::Seat,
+            Obj::Pointer { .. } => ObjKind::Pointer,
+            Obj::Keyboard => ObjKind::Keyboard,
+            Obj::Touch => ObjKind::Touch,
+            Obj::Output => ObjKind::Output,
+            Obj::XdgWmBase => ObjKind::XdgWmBase,
+            Obj::XdgSurface(_) => ObjKind::XdgSurface,
+            Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
+            Obj::XdgPositioner => ObjKind::XdgPositioner,
+            Obj::Callback => ObjKind::Callback,
+        }
+    }
+}
+
+struct Client {
+    fd: c_int,
+    buf: Vec<u8>,
+    pending_fds: Vec<i32>,
+    objects: BTreeMap<u32, Obj>,
+    pointer: Option<u32>,
+    keyboard: Option<u32>,
+    dead: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Focus {
+    client: usize,
+    surface: u32,
+}
+
+struct PointerState {
+    x: i32,
+    y: i32,
+    focus: Option<Focus>,
+    abs_x: i32,
+    abs_y: i32,
+    rel_dx: i32,
+    rel_dy: i32,
+    dirty: bool,
+    buttons: Vec<(u16, bool)>,
+    wheel: i32,
+    wheel_h: i32,
+}
+
+struct KeyboardState {
+    focus: Option<Focus>,
+    keys: Vec<u16>,
+    modifiers: u32,
+}
+
+#[derive(Clone)]
+struct DrawItem {
+    base: usize,
+    len: usize,
+    offset: usize,
+    width: i32,
+    height: i32,
+    stride: i32,
+    format: u32,
+    scale: i32,
+    x: i32,
+    y: i32,
+    z: u64,
+}
+
+pub struct Server {
+    clients: Vec<Option<Client>>,
+    kms: Option<Kms>,
+    width: i32,
+    height: i32,
+    serial: u32,
+    next_z: u64,
+    map_count: u32,
+    pointer: PointerState,
+    keyboard: KeyboardState,
+    inputs: Vec<InputDevice>,
+    has_keyboard: bool,
+    has_pointer: bool,
+    keymap_fd: c_int,
+    pending_commits: Vec<(usize, u32)>,
+    drm_presented: bool,
+    headless_reported: bool,
+}
+
+extern "C" {
+    fn close(fd: c_int) -> c_int;
+    fn mmap(
+        addr: *mut c_void,
+        len: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        off: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    #[link_name = "open"]
+    fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
+const PROT_READ: c_int = 1;
+const MAP_SHARED: c_int = 1;
+const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
+const O_RDONLY: c_int = 0;
+const O_CLOEXEC: c_int = 0o2000000;
+
+impl Server {
+    pub fn new(
+        kms: Option<Kms>,
+        width: i32,
+        height: i32,
+        inputs: Vec<InputDevice>,
+        has_keyboard: bool,
+        has_pointer: bool,
+    ) -> Server {
+        let keymap_fd = unsafe { c_open(b"/dev/null\0".as_ptr() as *const i8, O_RDONLY | O_CLOEXEC) };
+        Server {
+            clients: Vec::new(),
+            kms,
+            width,
+            height,
+            serial: 1,
+            next_z: 1,
+            map_count: 0,
+            pointer: PointerState {
+                x: width / 2,
+                y: height / 2,
+                focus: None,
+                abs_x: width / 2,
+                abs_y: height / 2,
+                rel_dx: 0,
+                rel_dy: 0,
+                dirty: false,
+                buttons: Vec::new(),
+                wheel: 0,
+                wheel_h: 0,
+            },
+            keyboard: KeyboardState { focus: None, keys: Vec::new(), modifiers: 0 },
+            inputs,
+            has_keyboard,
+            has_pointer,
+            keymap_fd,
+            pending_commits: Vec::new(),
+            drm_presented: false,
+            headless_reported: false,
+        }
+    }
+
+    fn next_serial(&mut self) -> u32 {
+        let s = self.serial;
+        self.serial = self.serial.wrapping_add(1).max(1);
+        s
+    }
+
+    fn emit(&mut self, ci: usize, w: &mut Writer) {
+        self.emit_fds(ci, w, &[]);
+    }
+
+    fn emit_fds(&mut self, ci: usize, w: &mut Writer, fds: &[i32]) {
+        let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        if client.dead {
+            return;
+        }
+        let (data, _) = w.finish();
+        if let Err(e) = wire::send_msg(client.fd, &data, fds) {
+            client.dead = true;
+            let _ = e;
+        }
+    }
+
+    fn send_global(&mut self, ci: usize, registry: u32, name: u32, interface: &str, version: u32) {
+        let mut w = Writer::new(registry, 0); // wl_registry.global
+        w.u32(name).string(interface).u32(version);
+        self.emit(ci, &mut w);
+    }
+
+    fn send_all_globals(&mut self, ci: usize, registry: u32) {
+        self.send_global(ci, registry, GLOBAL_COMPOSITOR, "wl_compositor", COMPOSITOR_VERSION);
+        self.send_global(ci, registry, GLOBAL_SHM, "wl_shm", SHM_VERSION);
+        self.send_global(ci, registry, GLOBAL_SEAT, "wl_seat", SEAT_VERSION);
+        self.send_global(ci, registry, GLOBAL_OUTPUT, "wl_output", OUTPUT_VERSION);
+        self.send_global(ci, registry, GLOBAL_XDG, "xdg_wm_base", XDG_VERSION);
+    }
+
+    fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
+        if id < 2 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "new id below 2"));
+        }
+        let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "client gone"));
+        };
+        if client.objects.len() >= MAX_OBJECTS {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object table full"));
+        }
+        if client.objects.contains_key(&id) {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "id already in use"));
+        }
+        client.objects.insert(id, obj);
+        Ok(())
+    }
+
+    fn object_exists(&self, ci: usize, id: u32) -> bool {
+        self.clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .map(|c| c.objects.contains_key(&id))
+            .unwrap_or(false)
+    }
+
+    pub fn accept(&mut self, fd: c_int) -> bool {
+        let slot = match self.clients.iter().position(|c| c.is_none()) {
+            Some(i) => i,
+            None => {
+                if self.clients.len() >= MAX_CLIENTS {
+                    unsafe {
+                        close(fd);
+                    }
+                    logline!("WAYLAND-REJECT reason=client-limit");
+                    return false;
+                }
+                self.clients.push(None);
+                self.clients.len() - 1
+            }
+        };
+        let mut objects = BTreeMap::new();
+        objects.insert(1u32, Obj::Display);
+        self.clients[slot] = Some(Client {
+            fd,
+            buf: Vec::new(),
+            pending_fds: Vec::new(),
+            objects,
+            pointer: None,
+            keyboard: None,
+            dead: false,
+        });
+        logline!("WAYLAND-CLIENT id={} fd={}", slot, fd);
+        true
+    }
+
+    fn disconnect(&mut self, ci: usize, reason: &str, error: Option<ProtoError>) {
+        let Some(mut client) = self.clients.get_mut(ci).and_then(|c| c.take()) else {
+            return;
+        };
+        if let Some(e) = error {
+            let mut w = Writer::new(1, 0); // wl_display.error
+            w.u32(e.object).u32(e.code).string(&e.message);
+            let (data, _) = w.finish();
+            let _ = wire::send_msg(client.fd, &data, &[]);
+            logline!(
+                "WAYLAND-ERROR client={} object={} code={} msg=\"{}\"",
+                ci,
+                e.object,
+                e.code,
+                e.message
+            );
+        }
+        for fd in client.pending_fds.drain(..) {
+            unsafe {
+                close(fd);
+            }
+        }
+        for (_, obj) in client.objects.iter_mut() {
+            if let Obj::ShmPool(p) = obj {
+                p.size = 0;
+            }
+        }
+        unsafe {
+            close(client.fd);
+        }
+        client.objects.clear();
+        if self.pointer.focus.map(|f| f.client) == Some(ci) {
+            self.pointer.focus = None;
+        }
+        if self.keyboard.focus.map(|f| f.client) == Some(ci) {
+            self.keyboard.focus = None;
+        }
+        logline!("WAYLAND-CLIENT-GONE id={} reason={}", ci, reason);
+    }
+
+    fn read_client(&mut self, ci: usize) {
+        let mut temp = [0u8; 8192];
+        loop {
+            let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                return;
+            };
+            if client.dead {
+                self.disconnect(ci, "send-failed", None);
+                return;
+            }
+            match wire::recv_msg(client.fd, &mut temp) {
+                Ok(Some((0, fds))) => {
+                    for fd in fds {
+                        unsafe {
+                            close(fd);
+                        }
+                    }
+                    self.disconnect(ci, "eof", None);
+                    return;
+                }
+                Ok(Some((n, fds))) => {
+                    let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+                        return;
+                    };
+                    if n > 0 {
+                        if client.buf.len() + n > MAX_CLIENT_BUF {
+                            self.disconnect(ci, "receive-buffer-overflow", None);
+                            return;
+                        }
+                        client.buf.extend_from_slice(&temp[..n]);
+                    }
+                    for fd in fds {
+                        if client.pending_fds.len() >= wire::MAX_FDS {
+                            unsafe {
+                                close(fd);
+                            }
+                        } else {
+                            client.pending_fds.push(fd);
+                        }
+                    }
+                    if n == 0 {
+                        // A control-only message: keep going without spinning.
+                        return;
+                    }
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    let _ = e;
+                    self.disconnect(ci, "recv-error", None);
+                    return;
+                }
+            }
+            if !self.process_buffer(ci) {
+                return;
+            }
+        }
+    }
+
+    /// Parse and dispatch complete messages.  Returns false when the client
+    /// was disconnected (protocol error or malformed stream).
+    fn process_buffer(&mut self, ci: usize) -> bool {
+        loop {
+            let (object, opcode, size) = {
+                let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                    return false;
+                };
+                if client.buf.len() < 8 {
+                    return true;
+                }
+                let object = u32::from_le_bytes(client.buf[0..4].try_into().unwrap());
+                let opcode = u16::from_le_bytes(client.buf[4..6].try_into().unwrap());
+                let size = u16::from_le_bytes(client.buf[6..8].try_into().unwrap()) as usize;
+                (object, opcode, size)
+            };
+            if size < 8 || size % 4 != 0 || size > MAX_MESSAGE {
+                let e = ProtoError::new(object, DISPLAY_IMPLEMENTATION, "invalid message size");
+                self.disconnect(ci, "bad-size", Some(e));
+                return false;
+            }
+            {
+                let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                    return false;
+                };
+                if client.buf.len() < size {
+                    return true;
+                }
+            }
+            let payload = {
+                let client = self.clients[ci].as_ref().unwrap();
+                client.buf[8..size].to_vec()
+            };
+            let mut pending = {
+                let client = self.clients[ci].as_mut().unwrap();
+                std::mem::take(&mut client.pending_fds)
+            };
+            let result = self.dispatch(ci, object, opcode, &payload, &mut pending);
+            if let Some(client) = self.clients[ci].as_mut() {
+                if !pending.is_empty() {
+                    // Unconsumed descriptors stay queued for a later message.
+                    let room = wire::MAX_FDS.saturating_sub(client.pending_fds.len());
+                    let keep = pending.len().min(room);
+                    for fd in pending.drain(..keep) {
+                        client.pending_fds.push(fd);
+                    }
+                }
+            }
+            for fd in pending.drain(..) {
+                unsafe {
+                    close(fd);
+                }
+            }
+            if let Err(e) = result {
+                self.disconnect(ci, "protocol-error", Some(e));
+                return false;
+            }
+            if let Some(client) = self.clients[ci].as_mut() {
+                client.buf.drain(..size);
+            }
+            // A handler may have disconnected the client indirectly.
+            if self.clients.get(ci).and_then(|c| c.as_ref()).is_none() {
+                return false;
+            }
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        payload: &[u8],
+        fds: &mut Vec<i32>,
+    ) -> PResult<()> {
+        let mut obj = {
+            let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+                return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "client gone"));
+            };
+            match client.objects.remove(&id) {
+                Some(o) => o,
+                None => {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_INVALID_OBJECT,
+                        "request for unknown object",
+                    ))
+                }
+            }
+        };
+        let kind = obj.kind();
+        let mut r = Reader::new(payload);
+        let result = self.dispatch_obj(ci, id, &kind, &mut obj, opcode, &mut r, fds);
+        let keep = match result {
+            Ok(keep) => keep,
+            Err(e) => {
+                // Put the object back only so teardown can drop its resources.
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    client.objects.insert(id, obj);
+                }
+                return Err(e);
+            }
+        };
+        if keep {
+            if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                client.objects.insert(id, obj);
+            }
+        }
+        Ok(())
+    }
+
+    fn dispatch_obj(
+        &mut self,
+        ci: usize,
+        id: u32,
+        kind: &ObjKind,
+        obj: &mut Obj,
+        opcode: u16,
+        r: &mut Reader,
+        fds: &mut Vec<i32>,
+    ) -> PResult<bool> {
+        match kind {
+            ObjKind::Display => self.req_display(ci, id, opcode, r),
+            ObjKind::Registry => self.req_registry(ci, id, opcode, r),
+            ObjKind::Compositor => self.req_compositor(ci, id, opcode, r),
+            ObjKind::Surface => self.req_surface(ci, id, opcode, r, obj),
+            ObjKind::Region => self.req_region(ci, id, opcode, r, obj),
+            ObjKind::Shm => self.req_shm(ci, id, opcode, r, fds),
+            ObjKind::ShmPool => self.req_pool(ci, id, opcode, r, obj),
+            ObjKind::Buffer => self.req_buffer(ci, id, opcode, r),
+            ObjKind::Seat => self.req_seat(ci, id, opcode, r, obj),
+            ObjKind::Pointer => self.req_pointer(ci, id, opcode, r),
+            ObjKind::Keyboard => self.req_keyboard(ci, id, opcode, r),
+            ObjKind::Touch => self.req_touch(ci, id, opcode, r),
+            ObjKind::Output => self.req_output(ci, id, opcode, r),
+            ObjKind::XdgWmBase => self.req_xdg_wm_base(ci, id, opcode, r),
+            ObjKind::XdgSurface => self.req_xdg_surface(ci, id, opcode, r, obj),
+            ObjKind::XdgToplevel => self.req_xdg_toplevel(ci, id, opcode, r, obj),
+            ObjKind::XdgPositioner => self.req_xdg_positioner(ci, id, opcode, r),
+            ObjKind::Callback => {
+                Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "wl_callback has no requests"))
+            }
+        }
+    }
+
+    // ---- wl_display ------------------------------------------------------
+    fn req_display(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "sync trailing data"));
+                }
+                if new_id < 2 || self.object_exists(ci, new_id) {
+                    return Err(ProtoError::new(new_id, DISPLAY_INVALID_OBJECT, "bad callback id"));
+                }
+                let serial = self.next_serial();
+                let mut w = Writer::new(new_id, 0); // wl_callback.done
+                w.u32(serial);
+                self.emit(ci, &mut w);
+                let mut d = Writer::new(1, 1); // wl_display.delete_id
+                d.u32(new_id);
+                self.emit(ci, &mut d);
+                Ok(true)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_registry trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Registry)?;
+                self.send_all_globals(ci, new_id);
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_display request")),
+        }
+    }
+
+    // ---- wl_registry -----------------------------------------------------
+    fn req_registry(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_registry request"));
+        }
+        let name = r.u32()?;
+        let interface = r.string(id)?;
+        let version = r.u32()?;
+        let new_id = r.u32()?;
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "bind trailing data"));
+        }
+        if version == 0 {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "bind version 0"));
+        }
+        match name {
+            GLOBAL_COMPOSITOR if interface == "wl_compositor" => {
+                if version > COMPOSITOR_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_compositor version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Compositor)?;
+            }
+            GLOBAL_SHM if interface == "wl_shm" => {
+                if version > SHM_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_shm version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Shm)?;
+                for fmt in [WL_SHM_FORMAT_ARGB8888, WL_SHM_FORMAT_XRGB8888] {
+                    let mut w = Writer::new(new_id, 0); // wl_shm.format
+                    w.u32(fmt);
+                    self.emit(ci, &mut w);
+                }
+            }
+            GLOBAL_SEAT if interface == "wl_seat" => {
+                if version > SEAT_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_seat version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Seat { version })?;
+                self.send_seat_info(ci, new_id, version);
+            }
+            GLOBAL_OUTPUT if interface == "wl_output" => {
+                if version > OUTPUT_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_output version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Output)?;
+                self.send_output_info(ci, new_id, version);
+            }
+            GLOBAL_XDG if interface == "xdg_wm_base" => {
+                if version > XDG_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_wm_base version too high"));
+                }
+                self.add_object(ci, new_id, Obj::XdgWmBase)?;
+            }
+            _ => {
+                return Err(ProtoError::new(
+                    id,
+                    DISPLAY_IMPLEMENTATION,
+                    format!("unknown global {} {}", name, interface),
+                ))
+            }
+        }
+        logline!(
+            "WAYLAND-BIND client={} name={} interface={} version={} id={}",
+            ci,
+            name,
+            interface,
+            version,
+            new_id
+        );
+        Ok(true)
+    }
+
+    fn send_seat_info(&mut self, ci: usize, id: u32, version: u32) {
+        let mut caps = 0u32;
+        if self.has_pointer {
+            caps |= SEAT_POINTER;
+        }
+        if self.has_keyboard {
+            caps |= SEAT_KEYBOARD;
+        }
+        let mut w = Writer::new(id, 0); // wl_seat.capabilities
+        w.u32(caps);
+        self.emit(ci, &mut w);
+        if version >= 2 {
+            let mut n = Writer::new(id, 1); // wl_seat.name
+            n.string("seat0");
+            self.emit(ci, &mut n);
+        }
+        logline!("WAYLAND-SEAT client={} caps={} pointer={} keyboard={}", ci, caps, self.has_pointer, self.has_keyboard);
+    }
+
+    fn send_output_info(&mut self, ci: usize, id: u32, version: u32) {
+        let mut g = Writer::new(id, 0); // wl_output.geometry
+        g.i32(0).i32(0).i32(340).i32(190).i32(0);
+        g.string("Ferrum").string("Virtual").i32(0);
+        self.emit(ci, &mut g);
+        let mut m = Writer::new(id, 1); // wl_output.mode
+        m.u32(3).i32(self.width).i32(self.height).i32(60000);
+        self.emit(ci, &mut m);
+        let mut s = Writer::new(id, 3); // wl_output.scale
+        s.i32(1);
+        self.emit(ci, &mut s);
+        if version >= 4 {
+            let mut n = Writer::new(id, 4); // wl_output.name
+            n.string("HEADLESS-1");
+            self.emit(ci, &mut n);
+        }
+        let mut d = Writer::new(id, 2); // wl_output.done
+        self.emit(ci, &mut d);
+        logline!("WAYLAND-OUTPUT client={} mode={}x{}", ci, self.width, self.height);
+    }
+
+    // ---- wl_compositor ---------------------------------------------------
+    fn req_compositor(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_surface trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Surface(Surface::default()))?;
+                Ok(true)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_region trailing data"));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::Region(Region { adds: Vec::new(), subs: Vec::new() }),
+                )?;
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_compositor request")),
+        }
+    }
+
+    // ---- wl_surface ------------------------------------------------------
+    fn req_surface(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::Surface(surface) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => Ok(false),
+            1 => {
+                let buffer = r.u32()?;
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "attach trailing data"));
+                }
+                if buffer != 0 {
+                    match self.buffer_meta(ci, buffer) {
+                        Some(_) => {}
+                        None => {
+                            return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "attach to unknown buffer"))
+                        }
+                    }
+                }
+                surface.buffer = if buffer == 0 { None } else { Some(buffer) };
+                surface.attach_x = x;
+                surface.attach_y = y;
+                if buffer == 0 {
+                    surface.mapped = false;
+                }
+                Ok(true)
+            }
+            2 | 9 => {
+                let _x = r.i32()?;
+                let _y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "damage trailing data"));
+                }
+                if w < 0 || h < 0 {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "negative damage"));
+                }
+                surface.damaged = true;
+                Ok(true)
+            }
+            3 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "frame trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Callback)?;
+                surface.frame_callbacks.push(new_id);
+                Ok(true)
+            }
+            4 => {
+                let region = r.u32()?;
+                if region != 0 && !self.region_exists(ci, region) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "opaque region unknown"));
+                }
+                surface.opaque_region = if region == 0 { None } else { Some(region) };
+                Ok(true)
+            }
+            5 => {
+                let region = r.u32()?;
+                if region != 0 && !self.region_exists(ci, region) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "input region unknown"));
+                }
+                surface.input_region = if region == 0 { None } else { Some(region) };
+                Ok(true)
+            }
+            6 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "commit trailing data"));
+                }
+                // Coalesce repeated commits of the same surface and bound the
+                // per-poll backlog.  Surface state is already applied above,
+                // so one presentation of the final state is sufficient.
+                if !self.pending_commits.contains(&(ci, id)) {
+                    if self.pending_commits.len() >= 64 {
+                        return Err(ProtoError::new(
+                            id,
+                            DISPLAY_IMPLEMENTATION,
+                            "commit backlog exceeded",
+                        ));
+                    }
+                    self.pending_commits.push((ci, id));
+                }
+                Ok(true)
+            }
+            7 => {
+                let transform = r.i32()?;
+                if !(0..=7).contains(&transform) {
+                    return Err(ProtoError::new(id, SURFACE_INVALID_TRANSFORM, "invalid buffer transform"));
+                }
+                surface.transform = transform;
+                Ok(true)
+            }
+            8 => {
+                let scale = r.i32()?;
+                if !(1..=8).contains(&scale) {
+                    return Err(ProtoError::new(id, SURFACE_INVALID_SCALE, "invalid buffer scale"));
+                }
+                surface.scale = scale;
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_surface request")),
+        }
+    }
+
+    fn region_exists(&self, ci: usize, id: u32) -> bool {
+        matches!(
+            self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&id)),
+            Some(Obj::Region(_))
+        )
+    }
+
+    fn buffer_meta(&self, ci: usize, id: u32) -> Option<Buffer> {
+        match self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&id)) {
+            Some(Obj::Buffer(b)) => Some(b.clone()),
+            _ => None,
+        }
+    }
+
+    // ---- wl_region -------------------------------------------------------
+    fn req_region(
+        &mut self,
+        _ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::Region(region) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => Ok(false),
+            1 | 2 => {
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "region rect trailing data"));
+                }
+                if region.adds.len() + region.subs.len() >= MAX_REGION_RECTS {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "region rect limit"));
+                }
+                if opcode == 1 {
+                    region.adds.push((x, y, w, h));
+                } else {
+                    region.subs.push((x, y, w, h));
+                }
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_region request")),
+        }
+    }
+
+    // ---- wl_shm ----------------------------------------------------------
+    fn req_shm(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        fds: &mut Vec<i32>,
+    ) -> PResult<bool> {
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_shm request"));
+        }
+        let new_id = r.u32()?;
+        let size = r.u32()? as u64;
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_pool trailing data"));
+        }
+        if size == 0 || size > MAX_SHM as u64 {
+            for fd in fds.drain(..) {
+                unsafe {
+                    close(fd);
+                }
+            }
+            return Err(ProtoError::new(id, SHM_INVALID_FD, "pool size outside 1..16 MiB"));
+        }
+        let Some(fd) = fds.first().copied() else {
+            return Err(ProtoError::new(id, SHM_INVALID_FD, "create_pool without fd"));
+        };
+        fds.remove(0);
+        let len = ((size as usize) + 0xfff) & !0xfff;
+        let ptr = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ,
+                MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        unsafe {
+            close(fd);
+        }
+        if ptr == MAP_FAILED {
+            return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed"));
+        }
+        let map = std::sync::Arc::new(ShmMap { ptr: ptr as *mut u8, len });
+        self.add_object(ci, new_id, Obj::ShmPool(ShmPool { map, size }))?;
+        logline!("WAYLAND-POOL client={} id={} size={} mmap={}", ci, new_id, size, len);
+        Ok(true)
+    }
+
+    fn req_pool(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::ShmPool(pool) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                let new_id = r.u32()?;
+                let offset = r.u32()? as u64;
+                let width = r.i32()?;
+                let height = r.i32()?;
+                let stride = r.i32()?;
+                let format = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_buffer trailing data"));
+                }
+                if width <= 0 || height <= 0 || width > MAX_BUFFER_DIM || height > MAX_BUFFER_DIM {
+                    return Err(ProtoError::new(id, SHM_INVALID_STRIDE, "buffer dimensions out of range"));
+                }
+                if stride <= 0 || stride % 4 != 0 || stride < width.saturating_mul(4) {
+                    return Err(ProtoError::new(id, SHM_INVALID_STRIDE, "stride smaller than width*4 or unaligned"));
+                }
+                if format != WL_SHM_FORMAT_ARGB8888 && format != WL_SHM_FORMAT_XRGB8888 {
+                    return Err(ProtoError::new(id, SHM_INVALID_FORMAT, "unsupported shm format"));
+                }
+                if offset % 4 != 0 {
+                    return Err(ProtoError::new(id, SHM_INVALID_STRIDE, "offset is not 4-byte aligned"));
+                }
+                let row = stride as u64;
+                let need = match row
+                    .checked_mul(height as u64)
+                    .and_then(|v| v.checked_add(offset))
+                {
+                    Some(v) => v,
+                    None => return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer size overflow")),
+                };
+                if need > pool.size || need > pool.map.len as u64 {
+                    return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer exceeds shm pool"));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::Buffer(Buffer {
+                        map: pool.map.clone(),
+                        offset,
+                        width,
+                        height,
+                        stride,
+                        format,
+                    }),
+                )?;
+                logline!(
+                    "WAYLAND-BUFFER client={} id={} pool={} offset={} {}x{} stride={} format={}",
+                    ci,
+                    new_id,
+                    id,
+                    offset,
+                    width,
+                    height,
+                    stride,
+                    format
+                );
+                Ok(true)
+            }
+            1 => Ok(false),
+            2 => {
+                let size = r.u32()? as u64;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "resize trailing data"));
+                }
+                if size == 0 || size > MAX_SHM as u64 {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize out of range"));
+                }
+                if size > pool.map.len as u64 {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize beyond mapping"));
+                }
+                pool.size = size;
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_shm_pool request")),
+        }
+    }
+
+    fn req_buffer(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_buffer request"));
+        }
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "buffer destroy trailing data"));
+        }
+        self.drop_buffer_references(ci, id);
+        Ok(false)
+    }
+
+    fn drop_buffer_references(&mut self, ci: usize, buffer: u32) {
+        let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        for (_, obj) in client.objects.iter_mut() {
+            if let Obj::Surface(s) = obj {
+                if s.buffer == Some(buffer) {
+                    s.buffer = None;
+                    s.mapped = false;
+                }
+            }
+        }
+    }
+
+    // ---- wl_seat / pointer / keyboard -----------------------------------
+    fn req_seat(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::Seat { version } = *obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 | 1 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get device trailing data"));
+                }
+                if opcode == 0 {
+                    self.add_object(ci, new_id, Obj::Pointer { version })?;
+                    if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                        client.pointer = Some(new_id);
+                    }
+                } else {
+                    self.add_object(ci, new_id, Obj::Keyboard)?;
+                    if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                        client.keyboard = Some(new_id);
+                    }
+                    self.send_keymap(ci, new_id, version);
+                }
+                Ok(true)
+            }
+            2 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_touch trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Touch)?;
+                Ok(true)
+            }
+            3 => Ok(false),
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_seat request")),
+        }
+    }
+
+    fn send_keymap(&mut self, ci: usize, kb: u32, version: u32) {
+        let mut w = Writer::new(kb, 0); // wl_keyboard.keymap
+        w.u32(0); // NO_KEYMAP
+        w.u32(0); // size
+        if self.keymap_fd >= 0 {
+            self.emit_fds(ci, &mut w, &[self.keymap_fd]);
+        } else {
+            // A client that requires an ancillary fd will treat this as a
+            // protocol error; /dev/null is normally always present.
+            self.emit(ci, &mut w);
+        }
+        logline!("WAYLAND-KEYMAP client={} format=no_keymap fd={}", ci, self.keymap_fd);
+        if version >= 4 {
+            let mut r = Writer::new(kb, 5); // wl_keyboard.repeat_info
+            r.i32(25).i32(250);
+            self.emit(ci, &mut r);
+        }
+        let serial = self.next_serial();
+        let mut m = Writer::new(kb, 4); // wl_keyboard.modifiers
+        m.u32(serial).u32(0).u32(0).u32(0).u32(0);
+        self.emit(ci, &mut m);
+    }
+
+    fn req_pointer(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                let _serial = r.u32()?;
+                let surface = r.u32()?;
+                let _hx = r.i32()?;
+                let _hy = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_cursor trailing data"));
+                }
+                if surface != 0 && !self.object_exists(ci, surface) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "cursor surface unknown"));
+                }
+                // No cursor plane in M1; the request is accepted and ignored.
+                Ok(true)
+            }
+            1 => Ok(false),
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_pointer request")),
+        }
+    }
+
+    fn req_keyboard(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "keyboard release trailing data"));
+                }
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    if client.keyboard == Some(id) {
+                        client.keyboard = None;
+                    }
+                }
+                Ok(false)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_keyboard request")),
+        }
+    }
+
+    fn req_touch(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        // wl_touch is advertised indirectly through seat v5, but this build
+        // has no touch device.  Clients may bind it and release it; no events
+        // are ever sent.
+        if opcode == 0 && r.done() {
+            Ok(false)
+        } else {
+            Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_touch is not implemented"))
+        }
+    }
+
+    fn req_output(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_output request"));
+        }
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "output release trailing data"));
+        }
+        Ok(false)
+    }
+
+    // ---- xdg_wm_base -----------------------------------------------------
+    fn req_xdg_wm_base(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => Ok(false),
+            1 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_positioner trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::XdgPositioner)?;
+                Ok(true)
+            }
+            2 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_xdg_surface trailing data"));
+                }
+                if !matches!(
+                    self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(_))
+                ) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without wl_surface"));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XdgSurface(XdgSurface {
+                        surface,
+                        toplevel: None,
+                        configure_serial: 0,
+                        configured: false,
+                        acked: false,
+                    }),
+                )?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.xdg_surface = Some(new_id);
+                }
+                Ok(true)
+            }
+            3 => {
+                let _serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pong trailing data"));
+                }
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_wm_base request")),
+        }
+    }
+
+    fn req_xdg_surface(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::XdgSurface(xs) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&xs.surface))
+                {
+                    s.xdg_surface = None;
+                    s.toplevel = None;
+                }
+                Ok(false)
+            }
+            1 => {
+                if xs.toplevel.is_some() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_surface already has a role"));
+                }
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_toplevel trailing data"));
+                }
+                let index = self.map_count;
+                self.map_count = self.map_count.wrapping_add(1);
+                let (px, py) = (16 + (index % 4) as i32 * 32, 16 + (index % 4) as i32 * 32);
+                xs.toplevel = Some(new_id);
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XdgToplevel(XdgToplevel {
+                        surface: xs.surface,
+                        title: String::new(),
+                        app_id: String::new(),
+                        maximized: false,
+                        fullscreen: false,
+                    }),
+                )?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&xs.surface))
+                {
+                    s.toplevel = Some(new_id);
+                    s.pos_x = px;
+                    s.pos_y = py;
+                }
+                logline!("WAYLAND-TOPLEVEL client={} id={} surface={} x={} y={}", ci, new_id, xs.surface, px, py);
+                Ok(true)
+            }
+            2 => Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg popups are not implemented")),
+            3 => {
+                let _x = r.i32()?;
+                let _y = r.i32()?;
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "window geometry trailing data"));
+                }
+                Ok(true)
+            }
+            4 => {
+                let serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "ack_configure trailing data"));
+                }
+                if xs.configure_serial != 0 && serial != xs.configure_serial {
+                    return Err(ProtoError::new(id, XDG_INVALID_SERIAL, "ack_configure serial mismatch"));
+                }
+                xs.acked = true;
+                logline!("WAYLAND-ACK client={} xdg={} serial={}", ci, id, serial);
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_surface request")),
+        }
+    }
+
+    fn req_xdg_toplevel(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::XdgToplevel(top) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&top.surface))
+                {
+                    s.toplevel = None;
+                }
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    for (_, o) in client.objects.iter_mut() {
+                        if let Obj::XdgSurface(xs) = o {
+                            if xs.toplevel == Some(id) {
+                                xs.toplevel = None;
+                            }
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            1 => {
+                let _parent = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_parent trailing data"));
+                }
+                Ok(true)
+            }
+            2 => {
+                let title = r.string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_title trailing data"));
+                }
+                top.title = title;
+                logline!("WAYLAND-TITLE client={} id={} title=\"{}\"", ci, id, top.title);
+                Ok(true)
+            }
+            3 => {
+                let app_id = r.string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_app_id trailing data"));
+                }
+                top.app_id = app_id;
+                logline!("WAYLAND-APPID client={} id={} app_id=\"{}\"", ci, id, top.app_id);
+                Ok(true)
+            }
+            4 => {
+                let _seat = r.u32()?;
+                let _serial = r.u32()?;
+                let _x = r.i32()?;
+                let _y = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "show_window_menu trailing data"));
+                }
+                Ok(true)
+            }
+            5 => {
+                let _seat = r.u32()?;
+                let _serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "move trailing data"));
+                }
+                Ok(true)
+            }
+            6 => {
+                let _seat = r.u32()?;
+                let _serial = r.u32()?;
+                let _edges = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "resize trailing data"));
+                }
+                Ok(true)
+            }
+            7 | 8 => {
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "size hint trailing data"));
+                }
+                Ok(true)
+            }
+            9 | 10 | 11 | 12 => {
+                if opcode == 11 {
+                    let _output = r.u32()?;
+                }
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "state request trailing data"));
+                }
+                match opcode {
+                    9 => top.maximized = true,
+                    10 => top.maximized = false,
+                    11 => top.fullscreen = true,
+                    12 => top.fullscreen = false,
+                    _ => {}
+                }
+                let (w, h, states) = if top.fullscreen || top.maximized {
+                    let mut st = Vec::new();
+                    if top.maximized {
+                        st.push(XDG_STATE_MAXIMIZED);
+                    }
+                    if top.fullscreen {
+                        st.push(XDG_STATE_FULLSCREEN);
+                    }
+                    (self.width, self.height, st)
+                } else {
+                    (0, 0, Vec::new())
+                };
+                self.send_configure_for_toplevel(ci, id, w, h, &states);
+                Ok(true)
+            }
+            13 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_minimized trailing data"));
+                }
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_toplevel request")),
+        }
+    }
+
+    fn req_xdg_positioner(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => return Ok(false),
+            1 => {
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+            }
+            2 => {
+                let _x = r.i32()?;
+                let _y = r.i32()?;
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+            }
+            3 | 4 | 5 => {
+                let _v = r.u32()?;
+            }
+            6 => {
+                let _x = r.i32()?;
+                let _y = r.i32()?;
+            }
+            7 => {}
+            8 => {
+                let _w = r.i32()?;
+                let _h = r.i32()?;
+            }
+            9 => {
+                let _serial = r.u32()?;
+            }
+            _ => {
+                return Err(ProtoError::new(
+                    id,
+                    DISPLAY_INVALID_METHOD,
+                    "unknown xdg_positioner request",
+                ))
+            }
+        }
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "positioner trailing data"));
+        }
+        Ok(true)
+    }
+
+    fn send_configure_for_toplevel(
+        &mut self,
+        ci: usize,
+        toplevel: u32,
+        width: i32,
+        height: i32,
+        states: &[u32],
+    ) {
+        let mut xdg_id = None;
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (oid, obj) in client.objects.iter() {
+                if let Obj::XdgSurface(xs) = obj {
+                    if xs.toplevel == Some(toplevel) {
+                        xdg_id = Some(*oid);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(xdg_id) = xdg_id else { return };
+        let serial = self.next_serial();
+        let mut w = Writer::new(toplevel, 0); // xdg_toplevel.configure
+        w.i32(width).i32(height);
+        let mut bytes = Vec::new();
+        for s in states {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        w.array(&bytes);
+        self.emit(ci, &mut w);
+        let mut x = Writer::new(xdg_id, 0); // xdg_surface.configure
+        x.u32(serial);
+        self.emit(ci, &mut x);
+        if let Some(Obj::XdgSurface(xs)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&xdg_id))
+        {
+            xs.configure_serial = serial;
+            xs.configured = true;
+            xs.acked = false;
+        }
+        logline!(
+            "WAYLAND-CONFIGURE client={} toplevel={} xdg={} serial={} {}x{} states={:?}",
+            ci,
+            toplevel,
+            xdg_id,
+            serial,
+            width,
+            height,
+            states
+        );
+    }
+
+    fn maybe_configure_surface(&mut self, ci: usize, surface: u32) {
+        let mut xdg = None;
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            if let Some(Obj::Surface(s)) = client.objects.get(&surface) {
+                xdg = s.xdg_surface;
+            }
+        }
+        let Some(xdg_id) = xdg else { return };
+        let (configured, toplevel) = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&xdg_id))
+        {
+            Some(Obj::XdgSurface(xs)) => (xs.configured, xs.toplevel),
+            _ => return,
+        };
+        if configured {
+            return;
+        }
+        let Some(top_id) = toplevel else { return };
+        let mut states = Vec::new();
+        if let Some(Obj::XdgToplevel(t)) = self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&top_id))
+        {
+            if t.maximized {
+                states.push(XDG_STATE_MAXIMIZED);
+            }
+            if t.fullscreen {
+                states.push(XDG_STATE_FULLSCREEN);
+            }
+        }
+        let (w, h) = if states.is_empty() {
+            (0, 0)
+        } else {
+            (self.width, self.height)
+        };
+        self.send_configure_for_toplevel(ci, top_id, w, h, &states);
+    }
+
+    // ---- commit / presentation ------------------------------------------
+    pub fn process_commits(&mut self) {
+        let pending = std::mem::take(&mut self.pending_commits);
+        for (ci, sid) in pending {
+            self.commit_surface(ci, sid);
+        }
+    }
+
+    fn commit_surface(&mut self, ci: usize, sid: u32) {
+        let surface = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => s.clone(),
+            _ => return,
+        };
+        let Some(buffer_id) = surface.buffer else {
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            {
+                s.mapped = false;
+            }
+            if surface.xdg_surface.is_some() {
+                self.maybe_configure_surface(ci, sid);
+            }
+            return;
+        };
+        let Some(buf) = self.buffer_meta(ci, buffer_id) else {
+            return;
+        };
+        let scale = surface.scale.max(1);
+        let new_width = (buf.width / scale).max(1);
+        let new_height = (buf.height / scale).max(1);
+        let z = self.next_z;
+        self.next_z = self.next_z.wrapping_add(1);
+        let was_mapped = surface.mapped;
+        let callbacks = if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            s.width = new_width;
+            s.height = new_height;
+            s.mapped = true;
+            s.z = z;
+            s.damaged = false;
+            std::mem::take(&mut s.frame_callbacks)
+        } else {
+            return;
+        };
+        if surface.xdg_surface.is_some() {
+            self.maybe_configure_surface(ci, sid);
+        }
+        self.redraw();
+        let serial = self.next_serial();
+        let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
+        self.emit(ci, &mut rel);
+        logline!(
+            "WAYLAND-COMMIT client={} surface={} buffer={} {}x{} attach={},{} pos={},{} z={} serial={}",
+            ci,
+            sid,
+            buffer_id,
+            new_width,
+            new_height,
+            surface.attach_x,
+            surface.attach_y,
+            surface.pos_x,
+            surface.pos_y,
+            z,
+            serial
+        );
+        if !was_mapped {
+            logline!(
+                "WAYLAND-MAP client={} surface={} x={} y={} w={} h={} scale={}",
+                ci,
+                sid,
+                surface.pos_x + surface.attach_x,
+                surface.pos_y + surface.attach_y,
+                new_width,
+                new_height,
+                scale
+            );
+        }
+        for cb in callbacks {
+            let mut done = Writer::new(cb, 0); // wl_callback.done
+            done.u32(serial);
+            self.emit(ci, &mut done);
+            let mut del = Writer::new(1, 1); // wl_display.delete_id
+            del.u32(cb);
+            self.emit(ci, &mut del);
+            if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                client.objects.remove(&cb);
+            }
+        }
+        logline!("WAYLAND-RELEASE client={} buffer={} serial={}", ci, buffer_id, serial);
+    }
+
+    fn redraw(&mut self) {
+        let Some(kms) = self.kms.as_mut() else {
+            if !self.headless_reported {
+                self.headless_reported = true;
+                logline!("WAYLAND-HEADLESS-COMMIT scanout=absent");
+            }
+            return;
+        };
+        let width = self.width;
+        let height = self.height;
+        let pitch = kms.pitch as usize;
+        let pixels = kms.pixels();
+        // Opaque desktop background.
+        for y in 0..height as usize {
+            let row = (y * pitch) as usize;
+            if row + width as usize * 4 > pixels.len() {
+                break;
+            }
+            let out = &mut pixels[row..row + width as usize * 4];
+            for (x, px) in out.chunks_exact_mut(4).enumerate() {
+                let c = if y < 20 {
+                    0x0038_5068u32
+                } else if ((x / 32) + (y / 32)) & 1 == 0 {
+                    0x0018_2028
+                } else {
+                    0x0020_2830
+                };
+                px.copy_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut items = Vec::new();
+        for (_ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (_sid, obj) in client.objects.iter() {
+                let Obj::Surface(s) = obj else { continue };
+                if !s.mapped {
+                    continue;
+                }
+                let Some(bid) = s.buffer else { continue };
+                let Some(buf) = client.objects.get(&bid).and_then(|o| match o {
+                    Obj::Buffer(b) => Some(b.clone()),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                items.push(DrawItem {
+                    base: buf.map.ptr as usize,
+                    len: buf.map.len,
+                    offset: buf.offset as usize,
+                    width: buf.width,
+                    height: buf.height,
+                    stride: buf.stride,
+                    format: buf.format,
+                    scale: s.scale.max(1),
+                    x: s.pos_x.saturating_add(s.attach_x),
+                    y: s.pos_y.saturating_add(s.attach_y),
+                    z: s.z,
+                });
+            }
+        }
+        items.sort_by_key(|d| d.z);
+        for d in items {
+            Self::draw_item(pixels, pitch, width, height, &d);
+        }
+        if !self.drm_presented {
+            self.drm_presented = true;
+            logline!("WAYLAND-PRESENT mode=dirtyfb {}x{}", width, height);
+        }
+        if let Err(e) = kms.dirty() {
+            logline!("WAYLAND-PRESENT-ERROR {}", e);
+        }
+    }
+
+    fn draw_item(pixels: &mut [u8], pitch: usize, width: i32, height: i32, d: &DrawItem) {
+        if d.width <= 0 || d.height <= 0 || d.stride <= 0 || d.scale <= 0 {
+            return;
+        }
+        let src_stride = d.stride as usize;
+        let src_row = d.width as usize * 4;
+        if src_stride < src_row {
+            return;
+        }
+        let last = match (d.height as usize - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(src_row))
+            .and_then(|v| v.checked_add(d.offset))
+        {
+            Some(v) => v,
+            None => return,
+        };
+        if last > d.len {
+            return;
+        }
+        let dest_w = (d.width / d.scale).max(1);
+        let dest_h = (d.height / d.scale).max(1);
+        for dy in 0..dest_h {
+            let gy = d.y + dy;
+            if gy < 0 || gy >= height {
+                continue;
+            }
+            let sy = (dy * d.scale) as usize;
+            let srow = d.base + d.offset + sy * src_stride;
+            let drow = (gy as usize) * pitch;
+            if drow + width as usize * 4 > pixels.len() {
+                continue;
+            }
+            for dx in 0..dest_w {
+                let gx = d.x + dx;
+                if gx < 0 || gx >= width {
+                    continue;
+                }
+                let sx = (dx * d.scale) as usize;
+                let so = srow + sx * 4;
+                if so + 4 > d.base + d.len {
+                    continue;
+                }
+                let src = unsafe { *(so as *const u32) };
+                let dst_off = drow + (gx as usize) * 4;
+                let dst = unsafe { *(pixels.as_ptr().add(dst_off) as *const u32) };
+                let out = if d.format == FORMAT_XRGB8888 {
+                    src & 0x00ff_ffff
+                } else {
+                    let a = (src >> 24) & 0xff;
+                    if a == 0 {
+                        dst
+                    } else if a == 255 {
+                        src & 0x00ff_ffff
+                    } else {
+                        let blend = |s: u32, d: u32| {
+                            ((s * a + d * (255 - a)) / 255) & 0xff
+                        };
+                        let r = blend((src >> 16) & 0xff, (dst >> 16) & 0xff);
+                        let g = blend((src >> 8) & 0xff, (dst >> 8) & 0xff);
+                        let b = blend(src & 0xff, dst & 0xff);
+                        (r << 16) | (g << 8) | b
+                    }
+                };
+                pixels[dst_off..dst_off + 4].copy_from_slice(&out.to_le_bytes());
+            }
+        }
+    }
+
+    // ---- input ----------------------------------------------------------
+    pub fn poll_inputs(&mut self) {
+        for i in 0..self.inputs.len() {
+            let mut events = [InputEvent::default(); 32];
+            let plen = events.len();
+            let n = self.inputs[i].read_events(&mut events, plen);
+            for ev in events.iter().take(n) {
+                self.handle_input(i, *ev);
+            }
+        }
+        self.flush_pointer();
+    }
+
+    fn handle_input(&mut self, index: usize, ev: InputEvent) {
+        let kind = self.inputs[index].kind;
+        match ev.type_ {
+            EV_SYN => {
+                if ev.code == SYN_REPORT {
+                    self.flush_pointer();
+                }
+            }
+            EV_ABS if kind == DeviceKind::AbsolutePointer => {
+                if ev.code == ABS_X || ev.code == ABS_Y {
+                    let (nx, ny) = {
+                        let d = &self.inputs[index];
+                        d.map_abs(
+                            if ev.code == ABS_X { ev.value } else { self.pointer.abs_x },
+                            if ev.code == ABS_Y { ev.value } else { self.pointer.abs_y },
+                            self.width,
+                            self.height,
+                        )
+                    };
+                    if ev.code == ABS_X {
+                        self.pointer.abs_x = ev.value;
+                    } else {
+                        self.pointer.abs_y = ev.value;
+                    }
+                    self.pointer.x = nx;
+                    self.pointer.y = ny;
+                    self.pointer.dirty = true;
+                }
+            }
+            EV_REL if kind != DeviceKind::Keyboard => {
+                match ev.code {
+                    REL_X => self.pointer.rel_dx = self.pointer.rel_dx.saturating_add(ev.value),
+                    REL_Y => self.pointer.rel_dy = self.pointer.rel_dy.saturating_add(ev.value),
+                    REL_WHEEL => self.pointer.wheel = self.pointer.wheel.saturating_add(ev.value),
+                    input::REL_HWHEEL => {
+                        self.pointer.wheel_h = self.pointer.wheel_h.saturating_add(ev.value)
+                    }
+                    _ => {}
+                }
+                if ev.code == REL_X || ev.code == REL_Y {
+                    self.pointer.dirty = true;
+                }
+            }
+            EV_KEY => {
+                if kind == DeviceKind::Keyboard {
+                    self.keyboard_event(ev.code, ev.value);
+                } else if is_button(ev.code) {
+                    self.pointer.buttons.push((ev.code, ev.value == 1 || ev.value == 2));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flush_pointer(&mut self) {
+        let have_buttons = !self.pointer.buttons.is_empty();
+        let have_wheel = self.pointer.wheel != 0 || self.pointer.wheel_h != 0;
+        if !self.pointer.dirty && !have_buttons && !have_wheel {
+            return;
+        }
+        if self.pointer.dirty {
+            self.pointer.dirty = false;
+            let dx = std::mem::take(&mut self.pointer.rel_dx);
+            let dy = std::mem::take(&mut self.pointer.rel_dy);
+            if dx != 0 || dy != 0 {
+                self.pointer.x = (self.pointer.x + dx).clamp(0, self.width - 1);
+                self.pointer.y = (self.pointer.y + dy).clamp(0, self.height - 1);
+            }
+            self.pointer_motion();
+        }
+        for (button, pressed) in std::mem::take(&mut self.pointer.buttons) {
+            self.pointer_button(button, pressed);
+        }
+        let wheel = std::mem::take(&mut self.pointer.wheel);
+        if wheel != 0 {
+            self.pointer_axis(0, -wheel);
+        }
+        let wheel_h = std::mem::take(&mut self.pointer.wheel_h);
+        if wheel_h != 0 {
+            self.pointer_axis(1, wheel_h);
+        }
+    }
+
+    fn hit_test(&self, x: i32, y: i32) -> Option<Focus> {
+        let mut best: Option<(u64, Focus)> = None;
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (sid, obj) in client.objects.iter() {
+                let Obj::Surface(s) = obj else { continue };
+                if !s.mapped {
+                    continue;
+                }
+                let sx = s.pos_x.saturating_add(s.attach_x);
+                let sy = s.pos_y.saturating_add(s.attach_y);
+                let lx = x - sx;
+                let ly = y - sy;
+                if lx < 0 || ly < 0 || lx >= s.width || ly >= s.height {
+                    continue;
+                }
+                let mut allowed = true;
+                if let Some(rid) = s.input_region {
+                    allowed = match client.objects.get(&rid) {
+                        Some(Obj::Region(r)) => r.contains(lx, ly),
+                        _ => true,
+                    };
+                }
+                if !allowed {
+                    continue;
+                }
+                if best.map(|(z, _)| s.z > z).unwrap_or(true) {
+                    best = Some((s.z, Focus { client: ci, surface: *sid }));
+                }
+            }
+        }
+        best.map(|(_, f)| f)
+    }
+
+    fn pointer_motion(&mut self) {
+        let x = self.pointer.x;
+        let y = self.pointer.y;
+        let hit = self.hit_test(x, y);
+        let old = self.pointer.focus;
+        if old.map(|f| (f.client, f.surface)) != hit.map(|f| (f.client, f.surface)) {
+            if let Some(f) = old {
+                if let Some((sx, sy, sw, sh)) = self.surface_rect(f.client, f.surface) {
+                    let _ = (sx, sy, sw, sh);
+                    let sid = f.surface;
+                    let serial = self.next_serial();
+                    if let Some(p) = self.pointer_id(f.client) {
+                        let mut w = Writer::new(p, 1); // wl_pointer.leave
+                        w.u32(serial).u32(sid);
+                        self.emit(f.client, &mut w);
+                        self.pointer_frame(f.client, p);
+                    }
+                }
+            }
+            if let Some(f) = hit {
+                let serial = self.next_serial();
+                let (lx, ly) = self.surface_local(f.client, f.surface, x, y).unwrap_or((x, y));
+                if let Some(p) = self.pointer_id(f.client) {
+                    let mut w = Writer::new(p, 0); // wl_pointer.enter
+                    w.u32(serial).u32(f.surface);
+                    w.fixed(crate::wire::fixed_from_int(lx));
+                    w.fixed(crate::wire::fixed_from_int(ly));
+                    self.emit(f.client, &mut w);
+                    self.pointer_frame(f.client, p);
+                }
+                logline!(
+                    "WAYLAND-INPUT pointer-enter client={} surface={} x={} y={}",
+                    f.client,
+                    f.surface,
+                    lx,
+                    ly
+                );
+            }
+            self.pointer.focus = hit;
+        }
+        if let Some(f) = self.pointer.focus {
+            let (lx, ly) = self.surface_local(f.client, f.surface, x, y).unwrap_or((x, y));
+            if let Some(p) = self.pointer_id(f.client) {
+                let time = self.now_ms();
+                let mut w = Writer::new(p, 2); // wl_pointer.motion
+                w.u32(time).fixed(crate::wire::fixed_from_int(lx)).fixed(crate::wire::fixed_from_int(ly));
+                self.emit(f.client, &mut w);
+                self.pointer_frame(f.client, p);
+            }
+        }
+    }
+
+    fn pointer_button(&mut self, button: u16, pressed: bool) {
+        let hit = self.hit_test(self.pointer.x, self.pointer.y);
+        if let Some(f) = hit {
+            if pressed {
+                self.set_keyboard_focus(f);
+            }
+        }
+        let focus = self.pointer.focus;
+        if let Some(f) = focus {
+            if let Some(p) = self.pointer_id(f.client) {
+                let serial = self.next_serial();
+                let time = self.now_ms();
+                let mut w = Writer::new(p, 3); // wl_pointer.button
+                w.u32(serial).u32(time).u32(button as u32).u32(if pressed { 1 } else { 0 });
+                self.emit(f.client, &mut w);
+                self.pointer_frame(f.client, p);
+            }
+            logline!(
+                "WAYLAND-INPUT button client={} button={} state={}",
+                f.client,
+                button,
+                if pressed { 1 } else { 0 }
+            );
+        }
+    }
+
+    fn pointer_axis(&mut self, axis: u32, steps: i32) {
+        let Some(f) = self.pointer.focus else { return };
+        if let Some(p) = self.pointer_id(f.client) {
+            let time = self.now_ms();
+            let mut w = Writer::new(p, 4); // wl_pointer.axis
+            w.u32(time).u32(axis).fixed(steps.saturating_mul(15 * 256));
+            self.emit(f.client, &mut w);
+            self.pointer_frame(f.client, p);
+        }
+    }
+
+    fn pointer_frame(&mut self, ci: usize, pointer: u32) {
+        let version = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&pointer))
+        {
+            Some(Obj::Pointer { version }) => *version,
+            _ => 0,
+        };
+        if version >= 5 {
+            let mut w = Writer::new(pointer, 5); // wl_pointer.frame
+            self.emit(ci, &mut w);
+        }
+    }
+
+    fn pointer_id(&self, ci: usize) -> Option<u32> {
+        self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.pointer)
+    }
+
+    fn keyboard_id(&self, ci: usize) -> Option<u32> {
+        self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.keyboard)
+    }
+
+    fn surface_rect(&self, ci: usize, sid: u32) -> Option<(i32, i32, i32, i32)> {
+        match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => Some((
+                s.pos_x.saturating_add(s.attach_x),
+                s.pos_y.saturating_add(s.attach_y),
+                s.width,
+                s.height,
+            )),
+            _ => None,
+        }
+    }
+
+    fn surface_local(&self, ci: usize, sid: u32, x: i32, y: i32) -> Option<(i32, i32)> {
+        let (sx, sy, sw, sh) = self.surface_rect(ci, sid)?;
+        let lx = x - sx;
+        let ly = y - sy;
+        if lx < 0 || ly < 0 || lx >= sw || ly >= sh {
+            None
+        } else {
+            Some((lx, ly))
+        }
+    }
+
+    fn set_keyboard_focus(&mut self, f: Focus) {
+        if self
+            .keyboard
+            .focus
+            .map(|o| (o.client, o.surface))
+            == Some((f.client, f.surface))
+        {
+            return;
+        }
+        if let Some(old) = self.keyboard.focus {
+            if let Some(kb) = self.keyboard_id(old.client) {
+                let serial = self.next_serial();
+                let mut w = Writer::new(kb, 2); // wl_keyboard.leave
+                w.u32(serial).u32(old.surface);
+                self.emit(old.client, &mut w);
+            }
+        }
+        self.keyboard.focus = Some(f);
+        let serial = self.next_serial();
+        let mut keys = Vec::new();
+        for k in self.keyboard.keys.iter() {
+            keys.extend_from_slice(&(*k as u32).to_le_bytes());
+        }
+        if let Some(kb) = self.keyboard_id(f.client) {
+            let mut w = Writer::new(kb, 1); // wl_keyboard.enter
+            w.u32(serial).u32(f.surface).array(&keys);
+            self.emit(f.client, &mut w);
+            let mods = self.keyboard.modifiers;
+            let mut m = Writer::new(kb, 4); // wl_keyboard.modifiers
+            m.u32(serial).u32(mods).u32(0).u32(0).u32(0);
+            self.emit(f.client, &mut m);
+        }
+        logline!(
+            "WAYLAND-INPUT keyboard-focus client={} surface={}",
+            f.client,
+            f.surface
+        );
+    }
+
+    fn keyboard_event(&mut self, code: u16, value: i32) {
+        let pressed = value == 1 || value == 2;
+        if pressed {
+            if !self.keyboard.keys.contains(&code) {
+                self.keyboard.keys.push(code);
+            }
+        } else {
+            self.keyboard.keys.retain(|k| *k != code);
+        }
+        let mut new_mods = 0u32;
+        for k in self.keyboard.keys.iter() {
+            new_mods |= modifier_bit(*k);
+        }
+        let mods_changed = new_mods != self.keyboard.modifiers;
+        self.keyboard.modifiers = new_mods;
+        if code == KEY_ESC && pressed {
+            if let Some(f) = self.keyboard.focus {
+                self.close_toplevel_for_surface(f.client, f.surface);
+            }
+        }
+        let Some(f) = self.keyboard.focus else {
+            return;
+        };
+        if let Some(kb) = self.keyboard_id(f.client) {
+            let serial = self.next_serial();
+            let time = self.now_ms();
+            let mut w = Writer::new(kb, 3); // wl_keyboard.key
+            w.u32(serial)
+                .u32(time)
+                .u32(code as u32)
+                .u32(if pressed { 1 } else { 0 });
+            self.emit(f.client, &mut w);
+            if mods_changed {
+                let m = self.keyboard.modifiers;
+                let mut mw = Writer::new(kb, 4); // wl_keyboard.modifiers
+                mw.u32(serial).u32(m).u32(0).u32(0).u32(0);
+                self.emit(f.client, &mut mw);
+            }
+            logline!(
+                "WAYLAND-INPUT key client={} code={} state={} mods={}",
+                f.client,
+                code,
+                if pressed { 1 } else { 0 },
+                self.keyboard.modifiers
+            );
+        }
+    }
+
+    fn close_toplevel_for_surface(&mut self, ci: usize, sid: u32) {
+        let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+            return;
+        };
+        let mut top = None;
+        for (id, obj) in client.objects.iter() {
+            if let Obj::XdgToplevel(t) = obj {
+                if t.surface == sid {
+                    top = Some(*id);
+                    break;
+                }
+            }
+        }
+        if let Some(top) = top {
+            let mut w = Writer::new(top, 1); // xdg_toplevel.close
+            self.emit(ci, &mut w);
+            logline!("WAYLAND-CLOSE client={} toplevel={} surface={}", ci, top, sid);
+        }
+    }
+
+    fn now_ms(&self) -> u32 {
+        extern "C" {
+            fn clock_gettime(clk: c_int, ts: *mut TimeSpec) -> c_int;
+        }
+        #[repr(C)]
+        struct TimeSpec {
+            sec: i64,
+            nsec: i64,
+        }
+        let mut ts = TimeSpec { sec: 0, nsec: 0 };
+        unsafe {
+            clock_gettime(1, &mut ts); // CLOCK_MONOTONIC
+        }
+        ((ts.sec as u64).wrapping_mul(1000).wrapping_add((ts.nsec / 1_000_000) as u64)
+            & 0xffff_ffff) as u32
+    }
+
+    pub fn poll_fds(&self) -> Vec<c_int> {
+        let mut v = Vec::new();
+        for c in self.clients.iter().flatten() {
+            if !c.dead {
+                v.push(c.fd);
+            }
+        }
+        for d in &self.inputs {
+            v.push(d.fd);
+        }
+        v
+    }
+
+    pub fn client_slot_for_fd(&self, fd: c_int) -> Option<usize> {
+        self.clients
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.as_ref().map(|c| c.fd == fd).unwrap_or(false))
+            .map(|(i, _)| i)
+    }
+
+    pub fn read_client_fd(&mut self, ci: usize) {
+        self.read_client(ci);
+    }
+
+    pub fn disconnect_fd(&mut self, ci: usize, reason: &str) {
+        self.disconnect(ci, reason, None);
+    }
+
+    /// Close clients whose peer stopped accepting events.  Called once per
+    /// poll iteration so a failed `sendmsg` cannot leak a slot forever.
+    pub fn reap_dead(&mut self) {
+        let dead: Vec<usize> = self
+            .clients
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.as_ref().map(|c| c.dead).unwrap_or(false))
+            .map(|(i, _)| i)
+            .collect();
+        for ci in dead {
+            self.disconnect(ci, "send-failed", None);
+        }
+    }
+
+    pub fn has_drm(&self) -> bool {
+        self.kms.is_some()
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.iter().filter(|c| c.is_some()).count()
+    }
+}
+
+fn is_button(code: u16) -> bool {
+    matches!(code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE | BTN_SIDE | BTN_EXTRA)
+}
+
+fn modifier_bit(code: u16) -> u32 {
+    match code {
+        input::KEY_LEFTSHIFT | input::KEY_RIGHTSHIFT => 1,
+        input::KEY_LEFTCTRL | input::KEY_RIGHTCTRL => 4,
+        input::KEY_LEFTALT | input::KEY_RIGHTALT => 8,
+        input::KEY_LEFTMETA | input::KEY_RIGHTMETA => 64,
+        _ => 0,
+    }
+}

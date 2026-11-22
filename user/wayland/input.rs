@@ -1,0 +1,258 @@
+//! Bounded evdev reader over the FerrumOS Linux input compatibility nodes.
+//!
+//! `/dev/input/event*` exposes `struct input_event` (24 bytes).  There is no
+//! libinput, no udev, no grab, no hotplug and no libxkbcommon: this module
+//! classifies the first keyboard and the preferred pointer/tablet node from
+//! EVIOCGBIT capabilities and forwards raw evdev key codes.
+
+use std::os::raw::{c_int, c_void};
+
+pub const EV_SYN: u16 = 0x00;
+pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
+pub const EV_ABS: u16 = 0x03;
+pub const SYN_REPORT: u16 = 0;
+
+pub const REL_X: u16 = 0x00;
+pub const REL_Y: u16 = 0x01;
+pub const REL_HWHEEL: u16 = 0x06;
+pub const REL_WHEEL: u16 = 0x08;
+pub const ABS_X: u16 = 0x00;
+pub const ABS_Y: u16 = 0x01;
+
+pub const BTN_LEFT: u16 = 0x110;
+pub const BTN_RIGHT: u16 = 0x111;
+pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_SIDE: u16 = 0x113;
+pub const BTN_EXTRA: u16 = 0x114;
+
+pub const KEY_ESC: u16 = 1;
+pub const KEY_LEFTSHIFT: u16 = 42;
+pub const KEY_RIGHTSHIFT: u16 = 54;
+pub const KEY_LEFTCTRL: u16 = 29;
+pub const KEY_RIGHTCTRL: u16 = 97;
+pub const KEY_LEFTALT: u16 = 56;
+pub const KEY_RIGHTALT: u16 = 100;
+pub const KEY_LEFTMETA: u16 = 125;
+pub const KEY_RIGHTMETA: u16 = 126;
+
+const O_RDONLY: c_int = 0;
+const O_NONBLOCK: c_int = 0o4000;
+const O_CLOEXEC: c_int = 0o2000000;
+
+const EVIOCGBIT: u64 = 0x8000_4500;
+const EVIOCGABS: u64 = 0x8018_4540;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct InputEvent {
+    pub sec: i64,
+    pub usec: i64,
+    pub type_: u16,
+    pub code: u16,
+    pub value: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+extern "C" {
+    #[link_name = "open"]
+    fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
+    fn close(fd: c_int) -> c_int;
+    #[link_name = "read"]
+    fn c_read(fd: c_int, buf: *mut c_void, len: usize) -> isize;
+    fn ioctl(fd: c_int, request: u64, ...) -> c_int;
+    fn __errno_location() -> *mut c_int;
+}
+
+fn errno() -> c_int {
+    unsafe { *__errno_location() }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DeviceKind {
+    Keyboard,
+    AbsolutePointer,
+    RelativePointer,
+}
+
+pub struct InputDevice {
+    pub fd: c_int,
+    pub kind: DeviceKind,
+    pub path: String,
+    abs_x: (i32, i32),
+    abs_y: (i32, i32),
+}
+
+fn bit_set(bits: &[u64], bit: u16) -> bool {
+    let w = (bit / 64) as usize;
+    let b = bit % 64;
+    bits.get(w).copied().unwrap_or(0) & (1u64 << b) != 0
+}
+
+fn read_bits(fd: c_int, ev: u16, out: &mut [u64]) -> bool {
+    let len = out.len() * 8;
+    let req = EVIOCGBIT | ((len as u64) << 16) | (0x20 + ev as u64);
+    let r = unsafe { ioctl(fd, req, out.as_mut_ptr() as *mut u8) };
+    r >= 0
+}
+
+fn read_abs(fd: c_int, axis: u16) -> Option<(i32, i32)> {
+    let mut a = AbsInfo::default();
+    let req = EVIOCGABS | (axis as u64);
+    let r = unsafe { ioctl(fd, req, &mut a as *mut AbsInfo) };
+    if r < 0 || a.maximum <= a.minimum {
+        None
+    } else {
+        Some((a.minimum, a.maximum))
+    }
+}
+
+fn open_node(path: &str) -> Option<InputDevice> {
+    let mut cpath = path.as_bytes().to_vec();
+    cpath.push(0);
+    let fd = unsafe { c_open(cpath.as_ptr() as *const i8, O_RDONLY | O_NONBLOCK | O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut keys = [0u64; 12];
+    let mut rel = [0u64; 1];
+    let mut abs = [0u64; 1];
+    let has_key = read_bits(fd, EV_KEY, &mut keys);
+    let has_rel = read_bits(fd, EV_REL, &mut rel);
+    let has_abs = read_bits(fd, EV_ABS, &mut abs);
+
+    let abs_pointer = has_abs
+        && bit_set(&abs, ABS_X)
+        && bit_set(&abs, ABS_Y)
+        && has_key
+        && bit_set(&keys, BTN_LEFT);
+    let rel_pointer = has_rel
+        && bit_set(&rel, REL_X)
+        && bit_set(&rel, REL_Y)
+        && has_key
+        && bit_set(&keys, BTN_LEFT);
+    let keyboard = has_key && (bit_set(&keys, 30) || bit_set(&keys, KEY_ESC));
+
+
+    let kind = if abs_pointer {
+        DeviceKind::AbsolutePointer
+    } else if rel_pointer {
+        DeviceKind::RelativePointer
+    } else if keyboard {
+        DeviceKind::Keyboard
+    } else {
+        unsafe {
+            close(fd);
+        }
+        return None;
+    };
+    let (ax, ay) = if kind == DeviceKind::AbsolutePointer {
+        (
+            read_abs(fd, ABS_X).unwrap_or((0, 32767)),
+            read_abs(fd, ABS_Y).unwrap_or((0, 32767)),
+        )
+    } else {
+        ((0, 0), (0, 0))
+    };
+    Some(InputDevice {
+        fd,
+        kind,
+        path: path.to_string(),
+        abs_x: ax,
+        abs_y: ay,
+    })
+}
+
+/// Open every event node and return the first keyboard and one pointer.
+/// Absolute pointers (tablets) win over relative mice so QMP absolute input
+/// and the natural absolute coordinate space are both available.
+pub fn probe() -> (Vec<InputDevice>, bool, bool) {
+    // Keep every pointer/tablet node, not only the preferred one: QEMU may
+    // route absolute motion to the tablet while a button press still arrives
+    // through the PS/2 mouse node.  Merging them makes focus/click reliable.
+    let mut devices = Vec::new();
+    let mut keyboard: Option<InputDevice> = None;
+    for n in 0..6 {
+        let path = format!("/dev/input/event{}", n);
+        let Some(d) = open_node(&path) else { continue };
+        if d.kind == DeviceKind::Keyboard {
+            if keyboard.is_none() {
+                keyboard = Some(d);
+            } else {
+                unsafe {
+                    close(d.fd);
+                }
+            }
+        } else {
+            crate::logline!(
+                "WAYLAND-INPUT-DEV kind={} path={}",
+                match d.kind {
+                    DeviceKind::AbsolutePointer => "abs-pointer",
+                    DeviceKind::RelativePointer => "rel-pointer",
+                    DeviceKind::Keyboard => "keyboard",
+                },
+                d.path
+            );
+            devices.push(d);
+        }
+    }
+    if let Some(d) = keyboard {
+        crate::logline!("WAYLAND-INPUT-DEV kind=keyboard path={}", d.path);
+        devices.push(d);
+    }
+    let has_keyboard = devices.iter().any(|d| d.kind == DeviceKind::Keyboard);
+    let has_pointer = devices.iter().any(|d| d.kind != DeviceKind::Keyboard);
+    (devices, has_keyboard, has_pointer)
+}
+
+impl InputDevice {
+    /// Map an absolute tablet coordinate to `[0, size)`.
+    pub fn map_abs(&self, raw_x: i32, raw_y: i32, width: i32, height: i32) -> (i32, i32) {
+        let sx = if self.abs_x.1 > self.abs_x.0 {
+            ((raw_x - self.abs_x.0) as i64 * (width as i64 - 1)
+                / (self.abs_x.1 - self.abs_x.0) as i64) as i32
+        } else {
+            raw_x
+        };
+        let sy = if self.abs_y.1 > self.abs_y.0 {
+            ((raw_y - self.abs_y.0) as i64 * (height as i64 - 1)
+                / (self.abs_y.1 - self.abs_y.0) as i64) as i32
+        } else {
+            raw_y
+        };
+        (sx.clamp(0, width - 1), sy.clamp(0, height - 1))
+    }
+
+    /// Read up to `max` whole events.  Returns 0 on EAGAIN/EOF.
+    pub fn read_events(&self, out: &mut [InputEvent], max: usize) -> usize {
+        let want = max.min(out.len());
+        if want == 0 {
+            return 0;
+        }
+        let bytes = want * std::mem::size_of::<InputEvent>();
+        let n = unsafe { c_read(self.fd, out.as_mut_ptr() as *mut c_void, bytes) };
+        if n <= 0 {
+            let _ = errno();
+            return 0;
+        }
+        (n as usize) / std::mem::size_of::<InputEvent>()
+    }
+}
+
+impl Drop for InputDevice {
+    fn drop(&mut self) {
+        unsafe {
+            close(self.fd);
+        }
+    }
+}
