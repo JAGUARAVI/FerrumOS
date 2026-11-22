@@ -218,6 +218,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "fdtable.c"), "-o", fdprobe],
             check=True,
         )
+        permprobe = os.path.join(work, "permprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "perm_probe.c"), "-o", permprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -238,6 +244,7 @@ def main() -> int:
             (lockprobe, "/bin/lockprobe"),
             (cwdprobe, "/bin/cwdprobe"),
             (inotifyprobe, "/bin/inotifyprobe"),
+            (permprobe, "/bin/permprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -432,6 +439,16 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_uo):
                 failures.append("unlink/open probe did not exit 0")
 
+            q.send("linux /disk/bin/permprobe")
+            out_perm = q.read_until(rb"ferrum:/# ", 180)
+            transcript.append(out_perm)
+            if b"PERM-OK" not in out_perm:
+                failures.append(
+                    "perm probe: PERM-OK missing; got:\n"
+                    + out_perm.decode("utf-8", "replace")[-1200:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_perm):
+                failures.append("permission probe did not exit 0")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -488,6 +505,7 @@ def main() -> int:
     print("  PASS getdents64/*at/prctl/getrusage/sysinfo")
     print("  PASS statx/getcpu/membarrier/sched_setaffinity")
     print("  PASS select/pselect6 pipe readiness and EBADF")
+    print("  PASS credentials/umask/chmod/chown/DAC + sticky /tmp")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

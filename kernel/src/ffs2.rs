@@ -170,6 +170,8 @@ impl BlockDevice for Ffs2Dev {
 pub struct Stat {
     pub ino: u64,
     pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u64,
     pub blocks: u64,
     pub mtime_ns: i64,
@@ -180,6 +182,9 @@ pub struct Stat {
 pub struct Entry {
     pub ino: u64,
     pub file_type: u8,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub size: u64,
     pub mtime_ns: i64,
 }
@@ -481,14 +486,24 @@ impl Fs2 {
         parent: u64,
         name: &[u8],
         is_dir: bool,
+        mode: u32,
+        uid: u32,
+        gid: u32,
     ) -> Result<u64, Error> {
         self.with_writer(|w, _dev| {
             if is_dir {
-                w.mkdir(parent, name)
+                w.mkdir_meta(parent, name, mode, uid, gid)
             } else {
-                w.create(parent, name, 0o644)
+                w.create_meta(parent, name, mode, uid, gid)
             }
         })
+    }
+
+    /// Change permission bits and ownership.  The writer rebuilds the inode
+    /// record (which carries the A28 mode/uid/gid codec) in the next COW
+    /// transaction, so snapshots retain the previous metadata.
+    pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.set_meta(ino, mode, uid, gid))
     }
 
     pub fn remove_entry(&mut self, parent: u64, name: &[u8]) -> Result<(), Error> {
@@ -807,6 +822,8 @@ impl Fs2 {
         Ok(Stat {
             ino,
             mode: inode.mode,
+            uid: inode.uid,
+            gid: inode.gid,
             size: inode.size,
             blocks: inode.blocks,
             mtime_ns: inode.mtime_ns,
@@ -843,6 +860,9 @@ impl Fs2 {
         Ok(Some(Entry {
             ino: ent.ino,
             file_type: ent.file_type,
+            mode: target.mode,
+            uid: target.uid,
+            gid: target.gid,
             size: target.size,
             mtime_ns: target.mtime_ns,
         }))

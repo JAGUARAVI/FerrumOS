@@ -59,7 +59,9 @@
 //            1024 block numbers each).  This word used to be reserved and is
 //            zero in every pre-double-indirect image, so such images mount
 //            with no double-indirect tree and their files stay readable.
-// 0x4c   52  reserved, zero
+// 0x4c    4  uid (0 in old images, i.e. root)
+// 0x50    4  gid (0 in old images, i.e. root)
+// 0x54   44  reserved, zero
 // ```
 //
 // Block map (logical block numbers, 0-based):
@@ -160,6 +162,11 @@ const INO_INDIRECT: usize = 0x38;
 const INO_MTIME: usize = 0x3c;
 const INO_FLAGS: usize = 0x44;
 const INO_DOUBLE_INDIRECT: usize = 0x48;
+/// Owner uid/gid live in the previously reserved tail of the 128-byte inode.
+/// Pre-M1 images have zero there, which is exactly "owned by root"; old
+/// kernels ignore the fields, so no format version bump is required.
+const INO_UID: usize = 0x4c;
+const INO_GID: usize = 0x50;
 
 const DE_INODE: usize = 0x00;
 const DE_REC_LEN: usize = 0x04;
@@ -251,6 +258,10 @@ pub struct Superblock {
 #[derive(Clone, Copy, Debug)]
 pub struct Inode {
     pub mode: u16,
+    /// Owning user and group.  Zero is root; this is the value used by the
+    /// VFS permission checks and by `stat`.
+    pub uid: u32,
+    pub gid: u32,
     pub links: u16,
     pub size: u32,
     pub direct: [u32; DIRECT_BLOCKS],
@@ -266,6 +277,8 @@ impl Inode {
     pub const fn empty() -> Self {
         Inode {
             mode: 0,
+            uid: 0,
+            gid: 0,
             links: 0,
             size: 0,
             direct: [0; DIRECT_BLOCKS],
@@ -291,6 +304,8 @@ impl Inode {
 pub struct Stat {
     pub ino: u32,
     pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub links: u16,
     pub size: u32,
     pub mtime: u64,
@@ -504,6 +519,8 @@ fn encode_inode(ino: &Inode, buf: &mut [u8]) {
     put_u64(buf, INO_MTIME, ino.mtime);
     put_u32(buf, INO_FLAGS, 0);
     put_u32(buf, INO_DOUBLE_INDIRECT, ino.double_indirect);
+    put_u32(buf, INO_UID, ino.uid);
+    put_u32(buf, INO_GID, ino.gid);
 }
 
 fn decode_inode(buf: &[u8]) -> Inode {
@@ -513,6 +530,8 @@ fn decode_inode(buf: &[u8]) -> Inode {
     }
     Inode {
         mode: get_u16(buf, INO_MODE),
+        uid: get_u32(buf, INO_UID),
+        gid: get_u32(buf, INO_GID),
         links: get_u16(buf, INO_LINKS),
         size: get_u32(buf, INO_SIZE),
         direct,
@@ -649,6 +668,8 @@ pub fn format_at<D: BlockDevice>(dev: &mut D, now: u64) -> Result<(), FsError> {
     }
     let root = Inode {
         mode: MODE_DIR,
+        uid: 0,
+        gid: 0,
         links: 2,
         size: BLOCK_SIZE as u32,
         direct: {
@@ -1645,6 +1666,8 @@ impl<D: BlockDevice> Fs<D> {
         };
         let mut new = Inode {
             mode: if dir { MODE_DIR } else { MODE_FILE },
+            uid: 0,
+            gid: 0,
             links: if dir { 2 } else { 1 },
             size: 0,
             direct: [0; DIRECT_BLOCKS],
@@ -1853,6 +1876,8 @@ impl<D: BlockDevice> Fs<D> {
         let old_was_file = old.is_file();
         let mut new = Inode {
             mode: old.mode,
+            uid: old.uid,
+            gid: old.gid,
             links: old.links,
             size: 0,
             direct: [0; DIRECT_BLOCKS],
@@ -1996,6 +2021,18 @@ impl<D: BlockDevice> Fs<D> {
         Ok(())
     }
 
+    /// Update permission bits and ownership without touching file contents or
+    /// type.  `mode` is masked to the 07777 permission bits.
+    pub fn set_meta(&mut self, ino: u32, mode: u16, uid: u32, gid: u32) -> Result<(), FsError> {
+        let mut inode = self.read_inode(ino)?;
+        inode.mode = (inode.mode & S_IFMT) | (mode & 0o7777);
+        inode.uid = uid;
+        inode.gid = gid;
+        self.write_inode(ino, &inode)?;
+        self.sync()?;
+        Ok(())
+    }
+
     pub fn stat(&mut self, ino: u32) -> Result<Stat, FsError> {
         let inode = self.read_inode(ino)?;
         let mut blocks = 0u32;
@@ -2042,6 +2079,8 @@ impl<D: BlockDevice> Fs<D> {
         Ok(Stat {
             ino,
             mode: inode.mode,
+            uid: inode.uid,
+            gid: inode.gid,
             links: inode.links,
             size: inode.size,
             mtime: inode.mtime,

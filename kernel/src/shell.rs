@@ -203,6 +203,8 @@ fn execute(text: &str) {
             crate::kprintln!("  ls [path]            list files");
             crate::kprintln!("  cat <path>           show a file");
             crate::kprintln!("  stat <path>          inode/type/mode/size/blocks/mtime");
+            crate::kprintln!("  chmod <mode> <path>  change permission bits (owner or root)");
+            crate::kprintln!("  chown <uid>[:<gid>] <path>  change owner (root)");
             crate::kprintln!("  write <path> <text>  write a file");
             crate::kprintln!("  touch|mkdir|rm       modify the in-memory VFS");
             crate::kprintln!("  gui | desktop        start the graphical desktop");
@@ -293,6 +295,8 @@ fn execute(text: &str) {
                 crate::kprintln!("usage: stat <path>");
             }
         }
+        "chmod" => command_chmod(n, &args),
+        "chown" => command_chown(n, &args),
         "write" => command_write(text, n, &args),
         "touch" => {
             if n > 1 {
@@ -1211,15 +1215,89 @@ fn stat_cmd(path: &str) {
             return;
         };
         crate::kprintln!(
-            "stat: {} ino={} type={} mode={:#o} size={} blocks={} mtime={}",
+            "stat: {} ino={} type={} mode={:#o} size={} blocks={} mtime={} uid={} gid={}",
             path,
             st.id,
             if st.is_dir { "dir" } else { "file" },
             st.mode,
             st.size,
             st.blocks,
-            st.mtime
+            st.mtime,
+            st.uid,
+            st.gid
         );
+    }
+}
+
+fn parse_octal(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for c in s.bytes() {
+        if !(b'0'..=b'7').contains(&c) {
+            return None;
+        }
+        v = v.checked_mul(8)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+fn parse_decimal(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for c in s.bytes() {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+fn command_chmod(n: usize, args: &[&str; 16]) {
+    if n != 3 {
+        crate::kprintln!("usage: chmod <octal-mode> <path>");
+        return;
+    }
+    let Some(mode) = parse_octal(args[1]) else {
+        crate::kprintln!("chmod: bad mode '{}'", args[1]);
+        return;
+    };
+    if mode > 0o7777 {
+        crate::kprintln!("chmod: mode out of range");
+        return;
+    }
+    unsafe {
+        match vfs::chmod_path(args[2], mode as u16) {
+            Ok(()) => crate::kprintln!("chmod: {} -> {:#o}", args[2], mode),
+            Err(e) => crate::kprintln!("chmod: {}: {:?}", args[2], e),
+        }
+    }
+}
+
+fn command_chown(n: usize, args: &[&str; 16]) {
+    if n != 3 {
+        crate::kprintln!("usage: chown <uid>[:<gid>] <path>");
+        return;
+    }
+    let mut parts = args[1].split(':');
+    let uid = parts.next().and_then(parse_decimal);
+    let gid = match parts.next() {
+        Some(s) => parse_decimal(s),
+        None => None,
+    };
+    if uid.is_none() || (args[1].contains(':') && gid.is_none()) {
+        crate::kprintln!("chown: bad owner '{}'", args[1]);
+        return;
+    }
+    unsafe {
+        match vfs::chown_path(args[2], uid, gid) {
+            Ok(()) => crate::kprintln!("chown: {} -> {}:{}", args[2], uid.unwrap_or(0), gid.map(|g| g as i64).unwrap_or(-1)),
+            Err(e) => crate::kprintln!("chown: {}: {:?}", args[2], e),
+        }
     }
 }
 

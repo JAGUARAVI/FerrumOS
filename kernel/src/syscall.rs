@@ -692,9 +692,17 @@ unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let Some(dir) = vfs::lookup(path) else { return ENOENT };
+    let dir = match vfs::lookup_result(path) {
+        Ok(i) => i,
+        Err(crate::mount::Error::Access) => return -13,
+        Err(crate::mount::Error::Perm) => return -1,
+        Err(_) => return ENOENT,
+    };
     if !vfs::is_dir(dir) {
         return EINVAL;
+    }
+    if let Err(e) = vfs::check_node_access(dir, vfs::MAY_READ) {
+        return crate::mount::errno(e);
     }
     let max = max.min(32);
     let mut entries: [Dirent; 32] = [const {
@@ -734,7 +742,12 @@ unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let Some(idx) = vfs::lookup(path) else { return ENOENT };
+    let idx = match vfs::lookup_result(path) {
+        Ok(i) => i,
+        Err(crate::mount::Error::Access) => return -13,
+        Err(crate::mount::Error::Perm) => return -1,
+        Err(_) => return ENOENT,
+    };
     let st = Stat {
         size: vfs::size(idx) as u64,
         kind: if vfs::is_dir(idx) { 1 } else { 0 },

@@ -273,9 +273,21 @@ fn basename(path: &str) -> &str {
 
 /// Spawn an ELF from the VFS. Returns the pid or a negative errno.
 pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> {
-    let idx = vfs::lookup(path).ok_or(ENOENT)?;
+    let idx = match vfs::lookup_result(path) {
+        Ok(i) => i,
+        Err(crate::mount::Error::Access) => return Err(-13),
+        Err(crate::mount::Error::Perm) => return Err(-1),
+        Err(_) => return Err(ENOENT),
+    };
     if vfs::is_dir(idx) {
         return Err(EINVAL);
+    }
+    if let Err(e) = vfs::check_exec(idx) {
+        return Err(match e {
+            crate::mount::Error::Access => -13,
+            crate::mount::Error::Perm => -1,
+            _ => -13,
+        });
     }
     // Files may live in the initrd (contiguous slice) or on FerrumFS
     // (block-backed); copy either kind into a heap buffer for the loader.

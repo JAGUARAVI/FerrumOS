@@ -11,10 +11,12 @@ operation is one COW transaction with data/metadata/superblock barriers;
 power-cut tests produce only the old or the new committed generation.
 
 Still absent: rollback/writable snapshots, host snapshot creation and host
-write-back of snapshot volumes, permissions/ACLs/xattrs/quotas, hard links,
+write-back of snapshot volumes, ACLs/xattrs/quotas, hard links,
 symlinks, fallocate, mmap/page cache, fsck repair, orphan cleanup, and offsets
 or sizes above the VFS `u32` limit.  A write mount refuses a volume it cannot
-validate; it never downgrades silently to read-only.
+validate; it never downgrades silently to read-only.  DAC mode/uid/gid are
+stored in the existing A28 inode fields and `chmod`/`chown` commit them as part
+of the next COW transaction; see `docs/CREDENTIALS.md`.
 
 ## What is in the kernel
 
@@ -413,8 +415,11 @@ A38 USB storage, GPT and RTC/NTP):
   deleted.  Pinning is conservative: it retains every block reachable from a
   captured tree, not a per-block born-generation filter.  The host writer
   refuses snapshot volumes, and the host tools can read but not create them.
-* **Permissions/ACLs/xattrs/quotas** are not enforced or written; uid/gid are
-  zero, mode bits come from create.
+* **ACLs/xattrs/quotas** are not enforced or written.  Classic DAC permissions
+  are: inode `mode`/`uid`/`gid` are stored by the A28 inode codec, returned by
+  `stat`, checked by the VFS and updated by `chmod`/`chown` through the COW
+  writer.  The 16-group supplementary list and setuid transition rules are
+  kernel credential state, not part of the FFS2 format.
 * **No hard link, symlink, fallocate, mmap/page cache, direct I/O or
   readahead.** Rename is implemented for FFS2; the shared VFS rename path
   removes a non-directory destination before calling the filesystem, so

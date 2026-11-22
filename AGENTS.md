@@ -178,6 +178,14 @@ The user's explicit steering for this repository:
   by the PIT; Linux `CLOCK_REALTIME`, `gettimeofday`, `time` and file mtimes
   use it, while `CLOCK_MONOTONIC` remains uptime. `tests/linux/time_probe.c`
   proves a post-2020 realtime clock and working `nanosleep`.
+- Classic DAC credentials are implemented (K-18 M1): per-task
+  uid/euid/suid/fsuid, gid/egid/sgid/fsgid, 16 supplementary groups and umask;
+  Linux `set*id`/`get*id`/groups/umask/chmod/chown syscalls; VFS X/R/W checks
+  with sticky directories and root execute-bit semantics.  FerrumFS1 stores
+  uid/gid in reserved inode bytes, FFS2 uses its A28 inode codec, FAT32 cannot
+  persist metadata, and memfs/initrd metadata is volatile.  There are no
+  capabilities, ACLs, xattrs, quotas, login or user database.  See
+  `docs/CREDENTIALS.md`; test with `tests/linux/perm_probe.c`.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
   A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/
@@ -242,6 +250,9 @@ The user's explicit steering for this repository:
   512-byte-only).  USB BOT remains 512-byte-only; hotplug is still limited to
   USB.  FAT32 is the ESP/interchange format; `/disk` remains FerrumFS1 until
   the mount layer lands.  See `docs/4KN.md` and `make test-4kn`.
+  FerrumFS1 inode bytes `0x4c`/`0x50` hold uid/gid (old images are zero =
+  root), so chmod/chown persist without a format version change; hostfs
+  preserves host file modes on `--put`.
 - `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
   superblock ring, variable-key B-tree, extents, and a 21-check corruption

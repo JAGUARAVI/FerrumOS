@@ -137,6 +137,11 @@ implemented and covered by `tests/linux/fdtable.c`.
 (F_DUPFD/F_DUPFD_CLOEXEC/F_GETFD/F_SETFD/F_GETFL/F_SETFL plus memfd seals),
 `stat`/`lstat`/`newfstatat`, `fstat`, `lseek`, `pread64`, `pwrite64`,
 `ftruncate`, `access`, `chmod`/`fchmod`/`fchmodat`,
+`chown`/`fchown`/`lchown`/`fchownat`, `umask`,
+`getuid`/`geteuid`/`getgid`/`getegid`,
+`setuid`/`setgid`/`setreuid`/`setregid`,
+`setresuid`/`getresuid`/`setresgid`/`getresgid`,
+`getgroups`/`setgroups`,
 `getcwd`, `mmap` (high arena by default, low/high `MAP_FIXED`, anonymous,
 file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
 `mprotect`, `brk`, `clone` (thread, fork-like deep copy and vfork forms),
@@ -162,14 +167,15 @@ release on close/exit), `statfs`/`fstatfs` (tmpfs, FerrumFS1, FAT32, FFS2
 magic/block counts),
 `fsync`/`fdatasync`/`sync`/`syncfs` (COW filesystems flush synchronously),
 `select`/`pselect6` (three fd_sets, pipe/PTY readiness, EBADF),
-`getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`
+`getdents64`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`,
+`rename`/`renameat`/`renameat2`, `faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name/dumpable/no-new-privs queries),
 `getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
-`getpid`, `getppid`, `gettid`, `getuid`, `geteuid`, `getgid`, `getegid`,
-`uname`, `arch_prctl` (`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
+`getpid`, `getppid`, `gettid`, `uname`, `arch_prctl`
+(`ARCH_SET_FS`/`ARCH_GET_FS`, per-task FS base),
 `clock_gettime`/`gettimeofday`/`time` (CMOS RTC wall clock; `CLOCK_MONOTONIC`
 stays PIT uptime), `nanosleep`/`clock_nanosleep`, `clock_getres`, `ioctl`
 (termios/winsize/pgrp/FIONREAD for

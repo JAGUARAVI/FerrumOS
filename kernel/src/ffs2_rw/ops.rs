@@ -12,7 +12,7 @@ use ffs2_core::block::{read_block, write_block, Block, BlockDevice, BLOCK_SIZE};
 use ffs2_core::crc::crc32c_seeded;
 use ffs2_core::directory::{dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_REG};
 use ffs2_core::extent::{Extent, EXTENT_UNWRITTEN};
-use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFREG};
+use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFMT, S_IFREG};
 use ffs2_core::key::MAX_NAME_LEN;
 
 use super::state::{file_blocks, DirKey, Writer};
@@ -42,8 +42,21 @@ fn stamp(inode: &mut Inode, now: i64) {
 }
 
 fn new_inode(mode: u32, parent: u64, generation: u64, now: i64) -> Inode {
+    new_inode_meta(mode, parent, generation, now, 0, 0)
+}
+
+fn new_inode_meta(
+    mode: u32,
+    parent: u64,
+    generation: u64,
+    now: i64,
+    uid: u32,
+    gid: u32,
+) -> Inode {
     let mut inode = Inode::empty();
     inode.mode = mode;
+    inode.uid = uid;
+    inode.gid = gid;
     inode.nlink = 1;
     inode.generation = generation;
     inode.parent_ino = parent;
@@ -55,8 +68,21 @@ fn new_inode(mode: u32, parent: u64, generation: u64, now: i64) -> Inode {
 }
 
 fn dir_inode(parent: u64, generation: u64, now: i64) -> Inode {
+    dir_inode_meta(parent, generation, now, 0o755, 0, 0)
+}
+
+fn dir_inode_meta(
+    parent: u64,
+    generation: u64,
+    now: i64,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+) -> Inode {
     let mut inode = Inode::empty();
-    inode.mode = S_IFDIR | 0o755;
+    inode.mode = S_IFDIR | (mode & 0o7777);
+    inode.uid = uid;
+    inode.gid = gid;
     inode.nlink = 2;
     inode.generation = generation;
     inode.parent_ino = parent;
@@ -107,6 +133,17 @@ impl Writer {
     }
 
     pub fn create(&mut self, parent: u64, name: &[u8], mode: u32) -> WResult<u64> {
+        self.create_meta(parent, name, mode, 0, 0)
+    }
+
+    pub fn create_meta(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> WResult<u64> {
         self.require_meta_space(64)?;
         if self.inodes.len() >= super::MAX_INODES || self.dirs.len() >= super::MAX_DIRENTS {
             return Err(WError::NoSpace);
@@ -120,7 +157,7 @@ impl Writer {
         let ino = self.alloc_ino()?;
         let generation = self.commit_generation()?;
         let now = now_ns();
-        let inode = new_inode(S_IFREG | (mode & 0o7777), parent, generation, now);
+        let inode = new_inode_meta(S_IFREG | (mode & 0o7777), parent, generation, now, uid, gid);
         self.inodes.insert(ino, inode);
         self.touch_inode(ino);
         let key = DirKey::new(parent, hash, name);
@@ -134,6 +171,17 @@ impl Writer {
     }
 
     pub fn mkdir(&mut self, parent: u64, name: &[u8]) -> WResult<u64> {
+        self.mkdir_meta(parent, name, 0o755, 0, 0)
+    }
+
+    pub fn mkdir_meta(
+        &mut self,
+        parent: u64,
+        name: &[u8],
+        mode: u32,
+        uid: u32,
+        gid: u32,
+    ) -> WResult<u64> {
         self.require_meta_space(64)?;
         if self.inodes.len() >= super::MAX_INODES || self.dirs.len() >= super::MAX_DIRENTS {
             return Err(WError::NoSpace);
@@ -148,7 +196,7 @@ impl Writer {
         let generation = self.commit_generation()?;
         let now = now_ns();
         self.inodes
-            .insert(ino, dir_inode(parent, generation, now));
+            .insert(ino, dir_inode_meta(parent, generation, now, mode, uid, gid));
         self.touch_inode(ino);
         let key = DirKey::new(parent, hash, name);
         self.dirs.insert(key.clone(), DirEntry::new(ino, DT_DIR));
@@ -159,6 +207,22 @@ impl Writer {
         }
         self.touch_inode(parent);
         Ok(ino)
+    }
+
+    /// Update the DAC metadata of an existing inode.  Only the permission
+    /// bits are replaced; the file type and contents are untouched.
+    pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> WResult<()> {
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::NotFound)?;
+        if !inode.is_dir() && !inode.is_file() {
+            return Err(WError::Unsupported);
+        }
+        inode.mode = (inode.mode & S_IFMT) | (mode & 0o7777);
+        inode.uid = uid;
+        inode.gid = gid;
+        stamp(inode, now);
+        self.touch_inode(ino);
+        Ok(())
     }
 
     fn ensure_not_ancestor(&self, dir: u64, target_parent: u64) -> WResult<()> {

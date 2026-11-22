@@ -17,6 +17,7 @@ mod block;
 mod bootinfo;
 mod console;
 mod cpu;
+mod cred;
 mod e1000;
 mod diskfs;
 mod elf;

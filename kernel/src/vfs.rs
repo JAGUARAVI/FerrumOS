@@ -35,6 +35,11 @@ pub struct Node {
     pub data: *mut u8,
     pub size: u32,
     pub cap: u32,
+    /// Permission bits (07777), owner uid and gid.  Type comes from `is_dir`.
+    pub mode: u16,
+    pub _pad_mode: u16,
+    pub uid: u32,
+    pub gid: u32,
     /// 0 = in-memory/initrd node, otherwise a mount-table index (1-based).
     pub mount_id: u8,
     pub _pad: u8,
@@ -62,6 +67,10 @@ impl Node {
             data: ptr::null_mut(),
             size: 0,
             cap: 0,
+            mode: 0,
+            _pad_mode: 0,
+            uid: 0,
+            gid: 0,
             mount_id: 0,
             _pad: 0,
             _pad2: 0,
@@ -109,6 +118,9 @@ pub unsafe fn init() -> Result<(), &'static str> {
     }
     nodes_at![0].used = true;
     nodes_at![0].is_dir = true;
+    nodes_at![0].mode = 0o755;
+    nodes_at![0].uid = 0;
+    nodes_at![0].gid = 0;
     nodes_at![0].name[0] = b'/';
     nodes_at![0].parent = NO_NODE;
 
@@ -158,13 +170,28 @@ pub unsafe fn init() -> Result<(), &'static str> {
             n.size = size as u32;
             n.cap = size as u32;
             n.writable = false;
+            n.uid = 0;
+            n.gid = 0;
+            // The initrd only records file/directory in its mode word.  ELF
+            // images are executables; everything else is a plain 0644 file.
+            let magic_ok = size >= 4
+                && !n.data.is_null()
+                && n.data.read() == 0x7f
+                && n.data.add(1).read() == b'E'
+                && n.data.add(2).read() == b'L'
+                && n.data.add(3).read() == b'F';
+            n.mode = if magic_ok { 0o755 } else { 0o644 };
             if n.parent != NO_NODE {
                 nodes_at![n.parent as usize].writable = true;
             }
         }
     }
-    // Writable scratch space.
+    // Writable scratch space.  `/tmp` is world-writable with the sticky bit,
+    // matching the traditional shared scratch directory.
     let _ = mkdir_p("/tmp");
+    if let Some(idx) = lookup("/tmp") {
+        nodes_at![idx as usize].mode = 0o1777;
+    }
     let _ = mkdir_p("/dev");
     let _ = create_file_p("/etc/motd");
     if let Some(idx) = lookup("/etc/motd") {
@@ -213,6 +240,212 @@ pub fn node_generation(idx: u16) -> Option<u32> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// DAC permission helpers
+// ---------------------------------------------------------------------------
+
+pub const MAY_READ: u8 = 4;
+pub const MAY_WRITE: u8 = 2;
+pub const MAY_EXEC: u8 = 1;
+
+const S_ISUID: u16 = 0o4000;
+const S_ISGID: u16 = 0o2000;
+const S_ISVTX: u16 = 0o1000;
+
+/// Full `st_mode` value for a Node (type plus permission bits).
+pub fn node_stat_mode(n: &Node) -> u16 {
+    (if n.is_dir { 0o040000 } else { 0o100000 }) | (n.mode & 0o7777)
+}
+
+fn class_bits(n: &Node, c: &crate::cred::Cred) -> u16 {
+    if c.fsuid == n.uid {
+        (n.mode >> 6) & 7
+    } else if c.in_fs_group(n.gid) {
+        (n.mode >> 3) & 7
+    } else {
+        n.mode & 7
+    }
+}
+
+/// Linux DAC decision.  Root bypasses read/write and may search any
+/// directory, but executing a regular file still needs at least one x bit.
+pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
+    let Some(n) = node(idx) else { return false };
+    if want & !(MAY_READ | MAY_WRITE | MAY_EXEC) != 0 {
+        return false;
+    }
+    if c.fsuid == 0 {
+        if want & MAY_EXEC != 0 && !n.is_dir {
+            return n.mode & 0o111 != 0;
+        }
+        return true;
+    }
+    class_bits(n, c) & want as u16 == want as u16
+}
+
+pub fn check_node_access(idx: u16, want: u8) -> Result<(), Error> {
+    let c = crate::cred::current();
+    if may_access_node(idx, &c, want) {
+        Ok(())
+    } else {
+        Err(Error::Access)
+    }
+}
+
+pub fn check_exec(idx: u16) -> Result<(), Error> {
+    if is_dir(idx) {
+        return Err(Error::Access);
+    }
+    check_node_access(idx, MAY_EXEC)
+}
+
+fn check_search(idx: u16, c: &crate::cred::Cred) -> Result<(), Error> {
+    if may_access_node(idx, c, MAY_EXEC) {
+        Ok(())
+    } else {
+        Err(Error::Access)
+    }
+}
+
+/// Creating/removing an entry needs W+X on its parent directory.
+fn check_dir_mutate(idx: u16, c: &crate::cred::Cred) -> Result<(), Error> {
+    if may_access_node(idx, c, MAY_WRITE | MAY_EXEC) {
+        Ok(())
+    } else {
+        Err(Error::Access)
+    }
+}
+
+fn is_sticky(idx: u16) -> bool {
+    node(idx).map(|n| n.mode & S_ISVTX != 0).unwrap_or(false)
+}
+
+/// Sticky directory rule: root, the directory owner and the victim owner may
+/// remove or rename the entry.  Linux reports EPERM for this denial.
+fn sticky_allows(dir: u16, victim: u16, c: &crate::cred::Cred) -> bool {
+    if !is_sticky(dir) {
+        return true;
+    }
+    if c.euid == 0 {
+        return true;
+    }
+    let duid = node(dir).map(|n| n.uid).unwrap_or(0);
+    let huid = node(victim).map(|n| n.uid).unwrap_or(0);
+    c.euid == duid || c.euid == huid
+}
+
+/// `access(2)` style check using fsuid/fsgid.  `F_OK` is an empty mask.
+pub fn check_path_access(path: &str, want: u8) -> Result<(), Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let idx = lookup_norm(&buf[..n])?;
+    if want == 0 {
+        return Ok(());
+    }
+    check_node_access(idx, want)
+}
+
+/// Update the cached in-memory node metadata after a successful filesystem
+/// write.  Also refreshes any duplicate cache entries for the same object.
+unsafe fn cache_set_meta(mount_id: u8, file_id: u64, mode: u16, uid: u32, gid: u32) {
+    for i in 0..MAX_NODES {
+        if nodes_at![i].used
+            && nodes_at![i].mount_id == mount_id
+            && nodes_at![i].file_id == file_id
+        {
+            nodes_at![i].mode = mode & 0o7777;
+            nodes_at![i].uid = uid;
+            nodes_at![i].gid = gid;
+        }
+    }
+}
+
+fn stat_of(idx: u16) -> Result<crate::mount::StatInfo, Error> {
+    stat_info(idx).ok_or(Error::NotFound)
+}
+
+/// `chmod` on an already-resolved node.
+pub unsafe fn chmod_node(idx: u16, mode: u16) -> Result<(), Error> {
+    let c = crate::cred::current();
+    let st = stat_of(idx)?;
+    if c.euid != 0 && c.euid != st.uid {
+        return Err(Error::Perm);
+    }
+    let mut new_mode = mode & 0o7777;
+    // An unprivileged owner cannot leave setgid set for a group it does not
+    // belong to; Linux silently strips that bit.
+    if c.euid != 0 && new_mode & S_ISGID != 0 && !c.in_fs_group(st.gid) {
+        new_mode &= !S_ISGID;
+    }
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if n.mount_id == 0 {
+        nodes_at![idx as usize].mode = new_mode;
+        return Ok(());
+    }
+    if crate::mount::is_read_only(n.mount_id) {
+        return Err(Error::ReadOnly);
+    }
+    crate::mount::set_meta(n.mount_id, n.file_id, new_mode, st.uid, st.gid)?;
+    cache_set_meta(n.mount_id, n.file_id, new_mode, st.uid, st.gid);
+    Ok(())
+}
+
+pub unsafe fn chmod_path(path: &str, mode: u16) -> Result<(), Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let idx = lookup_norm(&buf[..n])?;
+    chmod_node(idx, mode)
+}
+
+/// `chown` on a resolved node.  `None` means "leave unchanged" (`-1`).
+pub unsafe fn chown_node(idx: u16, uid: Option<u32>, gid: Option<u32>) -> Result<(), Error> {
+    let c = crate::cred::current();
+    let st = stat_of(idx)?;
+    if c.euid != 0 {
+        if c.euid != st.uid {
+            return Err(Error::Perm);
+        }
+        if let Some(u) = uid {
+            if u != st.uid {
+                return Err(Error::Perm);
+            }
+        }
+        if let Some(g) = gid {
+            if !c.in_group(g) {
+                return Err(Error::Perm);
+            }
+        }
+    }
+    let new_uid = uid.unwrap_or(st.uid);
+    let new_gid = gid.unwrap_or(st.gid);
+    // Linux clears setuid/setgid on every ownership change.
+    let new_mode = st.mode & 0o7777 & !(S_ISUID | S_ISGID);
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if n.mount_id == 0 {
+        nodes_at![idx as usize].uid = new_uid;
+        nodes_at![idx as usize].gid = new_gid;
+        nodes_at![idx as usize].mode = new_mode;
+        return Ok(());
+    }
+    if crate::mount::is_read_only(n.mount_id) {
+        return Err(Error::ReadOnly);
+    }
+    crate::mount::set_meta(n.mount_id, n.file_id, new_mode, new_uid, new_gid)?;
+    cache_set_meta(n.mount_id, n.file_id, new_mode, new_uid, new_gid);
+    Ok(())
+}
+
+pub unsafe fn chown_path(
+    path: &str,
+    uid: Option<u32>,
+    gid: Option<u32>,
+) -> Result<(), Error> {
+    let mut buf = [0u8; PATH_MAX];
+    let n = normalize_into(path, &mut buf)?;
+    let idx = lookup_norm(&buf[..n])?;
+    chown_node(idx, uid, gid)
+}
+
 unsafe fn find_child(parent: u16, name: &[u8]) -> Option<u16> {
     if parent as usize >= MAX_NODES {
         return None;
@@ -249,6 +482,24 @@ unsafe fn link_child(parent: u16, child: u16) {
 }
 
 pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16> {
+    create_node_meta(
+        parent,
+        name,
+        is_dir,
+        if is_dir { 0o755 } else { 0o644 },
+        0,
+        0,
+    )
+}
+
+pub unsafe fn create_node_meta(
+    parent: u16,
+    name: &[u8],
+    is_dir: bool,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+) -> Option<u16> {
     if name.is_empty() || name.len() >= NAME_MAX || parent as usize >= MAX_NODES {
         return None;
     }
@@ -260,6 +511,9 @@ pub unsafe fn create_node(parent: u16, name: &[u8], is_dir: bool) -> Option<u16>
         let n = &mut nodes_at![idx as usize];
         n.is_dir = is_dir;
         n.writable = !is_dir;
+        n.mode = mode & 0o7777;
+        n.uid = uid;
+        n.gid = gid;
         n.name[..name.len()].copy_from_slice(name);
     }
     link_child(parent, idx);
@@ -274,6 +528,9 @@ unsafe fn create_fs_node(
     is_dir: bool,
     size: u32,
     writable: bool,
+    mode: u16,
+    uid: u32,
+    gid: u32,
 ) -> Option<u16> {
     if name.is_empty() {
         return None;
@@ -283,6 +540,13 @@ unsafe fn create_fs_node(
         n.is_dir = is_dir;
         n.size = size;
         n.writable = writable;
+        // A directory listing does not carry metadata; only overwrite a
+        // cached value when this caller has a real mode.
+        if mode != 0 {
+            n.mode = mode & 0o7777;
+            n.uid = uid;
+            n.gid = gid;
+        }
         if n.parent != parent && n.parent == NO_NODE {
             link_child(parent, idx);
         }
@@ -295,6 +559,9 @@ unsafe fn create_fs_node(
     n.mount_id = mount_id;
     n.file_id = file_id;
     n.size = size;
+    n.mode = mode & 0o7777;
+    n.uid = uid;
+    n.gid = gid;
     let nlen = name.len().min(NAME_MAX - 1);
     n.name[..nlen].copy_from_slice(&name[..nlen]);
     link_child(parent, idx);
@@ -437,13 +704,16 @@ unsafe fn step_component(cur: u16, comp: &[u8]) -> Result<u16, Error> {
             info.is_dir,
             info.size,
             !ro,
+            info.mode,
+            info.uid,
+            info.gid,
         )
         .ok_or(Error::NoSpace);
     }
     find_child(cur, comp).ok_or(Error::NotFound)
 }
 
-fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
+fn lookup_norm_cred(norm: &[u8], cred: &crate::cred::Cred) -> Result<u16, Error> {
     let (m, rel) = mount::match_path(norm);
     unsafe {
         let mut cur = if m == 0 {
@@ -461,10 +731,17 @@ fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
             if comp.is_empty() {
                 continue;
             }
+            // Every component is resolved through a directory, so search
+            // permission is required on the directory before the next name.
+            check_search(cur, cred)?;
             cur = step_component(cur, comp)?;
         }
         Ok(cur)
     }
+}
+
+fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
+    lookup_norm_cred(norm, &crate::cred::current())
 }
 
 pub fn lookup_result(path: &str) -> Result<u16, Error> {
@@ -501,13 +778,41 @@ unsafe fn lookup_parent_norm(norm: &[u8]) -> Result<(u16, &[u8]), Error> {
 // Creation / mutation
 // ---------------------------------------------------------------------------
 
+/// Creation metadata: umask-filtered mode, caller ownership, and setgid
+/// inheritance from the parent directory.
+unsafe fn new_child_meta(parent: u16, is_dir: bool) -> (u16, u32, u32) {
+    new_child_meta_mode(parent, is_dir, if is_dir { 0o777 } else { 0o666 })
+}
+
+unsafe fn new_child_meta_mode(parent: u16, is_dir: bool, requested: u16) -> (u16, u32, u32) {
+    let c = crate::cred::current();
+    let (pmode, pgid) = match node(parent) {
+        Some(p) => (p.mode, p.gid),
+        None => (0o755, c.fsgid),
+    };
+    let mut mode = c.apply_umask(requested & 0o7777);
+    let gid = if pmode & S_ISGID != 0 {
+        mode |= if is_dir { S_ISGID } else { 0 };
+        pgid
+    } else {
+        c.fsgid
+    };
+    (mode, c.fsuid, gid)
+}
+
 unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
+    mkdir_step_mode(cur, comp, 0o777)
+}
+
+unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, Error> {
     if cur as usize >= MAX_NODES || !nodes_at![cur as usize].used {
         return Err(Error::NotFound);
     }
     if !nodes_at![cur as usize].is_dir {
         return Err(Error::NotDirectory);
     }
+    let cred = crate::cred::current();
+    check_search(cur, &cred)?;
     let m = nodes_at![cur as usize].mount_id;
     if m != 0 {
         let parent_id = nodes_at![cur as usize].file_id;
@@ -516,22 +821,27 @@ unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
                 if !info.is_dir {
                     return Err(Error::NotDirectory);
                 }
-                let ro = mount::is_read_only(m);
-                create_fs_node(
+                Ok(create_fs_node(
                     cur,
                     m,
                     info.id,
                     info.name_bytes(),
                     true,
                     info.size,
-                    !ro,
+                    !mount::is_read_only(m),
+                    info.mode,
+                    info.uid,
+                    info.gid,
                 )
-                .ok_or(Error::NoSpace)
+                .ok_or(Error::NoSpace)?)
             }
             Err(Error::NotFound) => {
-                let id = mount::create_entry(m, parent_id, comp, true)?;
+                check_dir_mutate(cur, &cred)?;
+                let (mode, uid, gid) = new_child_meta_mode(cur, true, requested);
+                let id = mount::create_entry(m, parent_id, comp, true, mode, uid, gid)?;
                 let ro = mount::is_read_only(m);
-                create_fs_node(cur, m, id, comp, true, 0, !ro).ok_or(Error::NoSpace)
+                create_fs_node(cur, m, id, comp, true, 0, !ro, mode, uid, gid)
+                    .ok_or(Error::NoSpace)
             }
             Err(e) => Err(e),
         }
@@ -541,7 +851,9 @@ unsafe fn mkdir_step(cur: u16, comp: &[u8]) -> Result<u16, Error> {
         }
         Ok(idx)
     } else {
-        let created = create_node(cur, comp, true).ok_or(Error::NoSpace)?;
+        check_dir_mutate(cur, &cred)?;
+        let (mode, uid, gid) = new_child_meta_mode(cur, true, requested);
+        let created = create_node_meta(cur, comp, true, mode, uid, gid).ok_or(Error::NoSpace)?;
         crate::inotify::notify(
             cur,
             crate::inotify::IN_CREATE | crate::inotify::IN_ISDIR,
@@ -567,14 +879,27 @@ pub unsafe fn mkdir_p(path: &str) -> Result<u16, &'static str> {
 
 /// Error-preserving directory creation for syscalls.
 pub unsafe fn mkdir_result(path: &str) -> Result<u16, Error> {
+    mkdir_result_mode(path, 0o777)
+}
+
+/// `mkdir(2)` with the caller's requested mode.  Intermediate components of a
+/// multi-level path use the usual 0777 & ~umask default.
+pub unsafe fn mkdir_result_mode(path: &str, requested: u16) -> Result<u16, Error> {
     let mut buf = [0u8; PATH_MAX];
     let n = normalize_into(path, &mut buf)?;
+    let total = buf[1..n]
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .count();
     let mut cur = 0u16;
+    let mut index = 0usize;
     for comp in buf[1..n].split(|&b| b == b'/') {
         if comp.is_empty() {
             continue;
         }
-        cur = mkdir_step(cur, comp)?;
+        let mode = if index + 1 == total { requested } else { 0o777 };
+        cur = mkdir_step_mode(cur, comp, mode)?;
+        index += 1;
     }
     Ok(cur)
 }
@@ -584,24 +909,38 @@ pub unsafe fn create_file_p(path: &str) -> Result<u16, &'static str> {
 }
 
 pub unsafe fn create_file_result(path: &str) -> Result<u16, Error> {
+    create_file_mode_result(path, 0o666)
+}
+
+/// `open(O_CREAT)` with the caller's requested mode, filtered by umask.
+pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16, Error> {
     let mut buf = [0u8; PATH_MAX];
     let n = normalize_into(path, &mut buf)?;
-    if let Ok(idx) = lookup_norm(&buf[..n]) {
-        if is_dir(idx) {
-            return Err(Error::IsDirectory);
+    match lookup_norm(&buf[..n]) {
+        Ok(idx) => {
+            if is_dir(idx) {
+                return Err(Error::IsDirectory);
+            }
+            return Ok(idx);
         }
-        return Ok(idx);
+        Err(Error::NotFound) => {}
+        Err(e) => return Err(e),
     }
     let (parent, name) = lookup_parent_norm(&buf[..n])?;
+    let cred = crate::cred::current();
+    check_dir_mutate(parent, &cred)?;
+    let (mode, uid, gid) = new_child_meta_mode(parent, false, requested);
     let m = nodes_at![parent as usize].mount_id;
     if m != 0 {
-        let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false)?;
+        let id = mount::create_entry(m, nodes_at![parent as usize].file_id, name, false, mode, uid, gid)?;
         let ro = mount::is_read_only(m);
-        let node = create_fs_node(parent, m, id, name, false, 0, !ro).ok_or(Error::NoSpace)?;
+        let node = create_fs_node(parent, m, id, name, false, 0, !ro, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
         crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
         Ok(node)
     } else {
-        let node = create_node(parent, name, false).ok_or(Error::NoSpace)?;
+        let node = create_node_meta(parent, name, false, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
         crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, name);
         Ok(node)
     }
@@ -626,6 +965,7 @@ pub unsafe fn write_node_result(idx: u16, data: &[u8]) -> Result<(), Error> {
     if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    check_node_access(idx, MAY_WRITE)?;
     {
         let n = &nodes_at![idx as usize];
         if n.is_dir {
@@ -675,6 +1015,7 @@ pub unsafe fn write_node_at_result(
     if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    check_node_access(idx, MAY_WRITE)?;
     let n = &nodes_at![idx as usize];
     if n.is_dir {
         return Err(Error::IsDirectory);
@@ -698,6 +1039,7 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
     if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
         return Err(Error::NotFound);
     }
+    check_node_access(idx, MAY_WRITE)?;
     let n = &nodes_at![idx as usize];
     if n.is_dir {
         return Err(Error::IsDirectory);
@@ -722,22 +1064,27 @@ pub unsafe fn unlink_result(path: &str) -> Result<(), Error> {
     if idx == 0 {
         return Err(Error::Busy);
     }
+    let (parent, _name) = lookup_parent_norm(&buf[..n])?;
+    let cred = crate::cred::current();
+    check_dir_mutate(parent, &cred)?;
+    if !sticky_allows(parent, idx, &cred) {
+        return Err(Error::Perm);
+    }
     let m = nodes_at![idx as usize].mount_id;
     if m != 0 {
         if mount::root_node(m) == Some(idx) {
             return Err(Error::Busy);
         }
-        let (parent, name) = lookup_parent_norm(&buf[..n])?;
         let pm = nodes_at![parent as usize].mount_id;
         if pm != m {
             return Err(Error::Invalid);
         }
-        mount::remove_entry(m, nodes_at![parent as usize].file_id, name)?;
+        mount::remove_entry(m, nodes_at![parent as usize].file_id, _name)?;
         let mut mask = crate::inotify::IN_DELETE;
         if nodes_at![idx as usize].is_dir {
             mask |= crate::inotify::IN_ISDIR;
         }
-        crate::inotify::notify(parent, mask, 0, name);
+        crate::inotify::notify(parent, mask, 0, _name);
         crate::inotify::delete_node(idx);
         detach_node(idx);
         return Ok(());
@@ -783,6 +1130,17 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     let dm = nodes_at![dp as usize].mount_id;
     if sm != dm {
         return Err(Error::CrossDevice);
+    }
+    let cred = crate::cred::current();
+    check_dir_mutate(sp, &cred)?;
+    check_dir_mutate(dp, &cred)?;
+    if !sticky_allows(sp, idx, &cred) {
+        return Err(Error::Perm);
+    }
+    if let Ok(dst) = lookup_norm(&nb[..nn]) {
+        if dst != idx && !sticky_allows(dp, dst, &cred) {
+            return Err(Error::Perm);
+        }
     }
     if sm == 0 {
         // Memfs/initrd tree: only same-directory renames are supported.
@@ -921,6 +1279,9 @@ unsafe fn mount_here(
     nodes_at![idx as usize].file_id = root_id;
     nodes_at![idx as usize].is_dir = true;
     nodes_at![idx as usize].writable = rw;
+    nodes_at![idx as usize].mode = st.mode & 0o7777;
+    nodes_at![idx as usize].uid = st.uid;
+    nodes_at![idx as usize].gid = st.gid;
     nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
     nodes_at![idx as usize].first_child = NO_NODE;
     mount::set_root_node(m, idx);
@@ -988,9 +1349,15 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
     if host_mount != 0 {
         if let Ok(st) = mount::stat(host_mount, host_file) {
             nodes_at![idx as usize].size = st.size.min(u32::MAX as u64) as u32;
+            nodes_at![idx as usize].mode = st.mode & 0o7777;
+            nodes_at![idx as usize].uid = st.uid;
+            nodes_at![idx as usize].gid = st.gid;
         }
     } else {
         nodes_at![idx as usize].size = 0;
+        nodes_at![idx as usize].mode = 0o755;
+        nodes_at![idx as usize].uid = 0;
+        nodes_at![idx as usize].gid = 0;
     }
     for i in 0..MAX_NODES {
         if i as u16 == idx {
@@ -1143,6 +1510,9 @@ pub fn first_child(dir: u16) -> u16 {
                         info.is_dir,
                         info.size,
                         !ro,
+                        info.mode,
+                        info.uid,
+                        info.gid,
                     )
                 };
             });
@@ -1177,6 +1547,20 @@ pub fn size(idx: u16) -> usize {
 pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
     let n = node(idx)?;
     if n.mount_id != 0 {
+        // A deleted-but-open node is no longer reachable in the filesystem;
+        // report the cached metadata captured at unlink time.
+        if n.deleted {
+            return Some(mount::StatInfo {
+                id: n.file_id,
+                is_dir: n.is_dir,
+                size: n.size as u64,
+                mtime: 0,
+                mode: node_stat_mode(n),
+                uid: n.uid,
+                gid: n.gid,
+                blocks: (n.size as u64).div_ceil(512) as u32,
+            });
+        }
         return mount::stat(n.mount_id, n.file_id).ok();
     }
     Some(mount::StatInfo {
@@ -1184,7 +1568,9 @@ pub fn stat_info(idx: u16) -> Option<mount::StatInfo> {
         is_dir: n.is_dir,
         size: n.size as u64,
         mtime: 0,
-        mode: if n.is_dir { 0o040755 } else { 0o100644 },
+        mode: node_stat_mode(n),
+        uid: n.uid,
+        gid: n.gid,
         blocks: 0,
     })
 }

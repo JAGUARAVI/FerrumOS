@@ -537,7 +537,21 @@ def main() -> int:
         else:
             ok(f"unlink + rmdir exact, non-empty refused (gen {gen_rm}, {host_msg})")
 
-        # 7. Remount the offset-write image and modify it again.
+        # 7. DAC metadata (mode/uid/gid) is committed as inode metadata.
+        image_meta, gen_meta, host_msg, out = run_scenario(
+            fx, work, "metadata",
+            ["chmod 640 /mnt/ffs2/hello.txt",
+             "chown 1234:5678 /mnt/ffs2/hello.txt",
+             "stat /mnt/ffs2/hello.txt",
+             "ffs2stat /mnt/ffs2"],
+            {"/hello.txt": fx["hello"]},
+        )
+        if "mode=0o100640" not in out or "uid=1234 gid=5678" not in out:
+            fail(f"FFS2 chmod/chown metadata not reported by stat:\n{out[-500:]}")
+        else:
+            ok(f"FFS2 chmod/chown committed inode mode/uid/gid (gen {gen_meta}, {host_msg})")
+
+        # 8. Remount the offset-write image and modify it again.
         remount = os.path.join(work, "remount.img")
         shutil.copyfile(image_off, remount)
         q = boot(remount)

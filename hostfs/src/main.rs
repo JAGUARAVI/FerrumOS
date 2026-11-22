@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1534,6 +1535,15 @@ fn put_image(image: &str, host_path: &str, guest_path: &str) -> i32 {
     };
     if let Err(e) = fs.write_file(ino, &data) {
         eprintln!("hostfs: write {full}: {e:?}");
+        return 1;
+    }
+    // Preserve the executable/permission bits of the host file.  The VFS uses
+    // them for Linux `execve`, so a 0644 image would be non-executable.
+    let mode = std::fs::metadata(host_path)
+        .map(|m| (m.permissions().mode() & 0o777) as u16)
+        .unwrap_or(0o644);
+    if let Err(e) = fs.set_meta(ino, mode, 0, 0) {
+        eprintln!("hostfs: chmod {full}: {e:?}");
         return 1;
     }
     if let Err(e) = fs.sync() {

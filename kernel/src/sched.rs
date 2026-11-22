@@ -164,6 +164,8 @@ pub struct Task {
     pub group_gen: u32,
     /// Linux process group id (0 for kernel/native tasks).
     pub pgid: u32,
+    /// UNIX DAC credentials (uid/gid families, supplementary groups, umask).
+    pub cred: crate::cred::Cred,
     /// Linux termination signal, 0 when the task exited normally.
     pub exit_sig: u8,
     /// Set when a CLONE_VFORK child has exec'd (the parent may resume).
@@ -232,6 +234,7 @@ impl Task {
             fpu_active: 0,
             group_gen: 0,
             pgid: 0,
+            cred: crate::cred::Cred::ROOT,
             exit_sig: 0,
             vfork_done: 0,
             _pad5: [0; 2],
@@ -1073,6 +1076,7 @@ unsafe fn init_task(
     (*t).fpu_active = 0;
     (*t).group_gen = NEXT_GROUP_GEN.fetch_add(1, Ordering::Relaxed);
     (*t).pgid = slot as u32;
+    (*t).cred = crate::cred::Cred::ROOT;
     (*t).exit_sig = 0;
     (*t).vfork_done = 0;
     (*t).sig_state = 0;

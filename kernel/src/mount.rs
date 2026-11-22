@@ -58,6 +58,10 @@ pub enum Error {
     Invalid,
     NotMounted,
     CrossDevice,
+    /// DAC denial (EACCES).
+    Access,
+    /// Privileged operation denied (EPERM).
+    Perm,
 }
 
 /// Linux-style negative errno values shared with the native syscall ABI.
@@ -81,6 +85,8 @@ pub fn errno(e: Error) -> i64 {
         Error::Invalid => -22,
         Error::NotMounted => -22,
         Error::CrossDevice => -18,
+        Error::Access => -13,
+        Error::Perm => -1,
     }
 }
 
@@ -134,6 +140,8 @@ pub struct StatInfo {
     pub size: u64,
     pub mtime: u64,
     pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
     pub blocks: u32,
 }
 
@@ -145,6 +153,9 @@ pub struct EntryInfo {
     pub is_dir: bool,
     pub size: u32,
     pub mtime: u64,
+    pub mode: u16,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 impl EntryInfo {
@@ -390,6 +401,9 @@ fn fill_entry_fat(e: &fat32::FatEntry) -> EntryInfo {
         is_dir: e.is_dir(),
         size: e.size,
         mtime: 0,
+        mode: if e.is_dir() { 0o040755 } else { 0o100644 },
+        uid: 0,
+        gid: 0,
     };
     let n = e.name_len.min(NAME_BUF);
     info.name[..n].copy_from_slice(&e.name[..n]);
@@ -868,6 +882,8 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     size: st.size as u64,
                     mtime: st.mtime,
                     mode: st.mode,
+                    uid: st.uid,
+                    gid: st.gid,
                     blocks: st.blocks,
                 })
             }
@@ -879,6 +895,8 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     size: e.size as u64,
                     mtime: 0,
                     mode: if e.is_dir() { 0o040755 } else { 0o100644 },
+                    uid: 0,
+                    gid: 0,
                     blocks: 0,
                 })
             }
@@ -890,6 +908,8 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
                     size: st.size,
                     mtime: fs2_mtime_secs(st.mtime_ns),
                     mode: st.mode as u16,
+                    uid: st.uid,
+                    gid: st.gid,
                     blocks: st.blocks.min(u32::MAX as u64) as u32,
                 })
             }
@@ -916,6 +936,9 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                     is_dir: st.mode & ferrumfs::S_IFMT == ferrumfs::S_IFDIR,
                     size: st.size,
                     mtime: st.mtime,
+                    mode: st.mode,
+                    uid: st.uid,
+                    gid: st.gid,
                 };
                 let n = name.len().min(NAME_BUF);
                 info.name[..n].copy_from_slice(&name[..n]);
@@ -934,6 +957,9 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
                     is_dir: e.is_dir(),
                     size: e.size.min(u32::MAX as u64) as u32,
                     mtime: fs2_mtime_secs(e.mtime_ns),
+                    mode: e.mode as u16,
+                    uid: e.uid,
+                    gid: e.gid,
                 };
                 let n = name.len().min(NAME_BUF);
                 info.name[..n].copy_from_slice(&name[..n]);
@@ -1101,7 +1127,15 @@ where
     }
 }
 
-pub fn create_entry(mount: u8, parent: u64, name: &[u8], is_dir: bool) -> Result<u64, Error> {
+pub fn create_entry(
+    mount: u8,
+    parent: u64,
+    name: &[u8],
+    is_dir: bool,
+    mode: u16,
+    uid: u32,
+    gid: u32,
+) -> Result<u64, Error> {
     let _g = MOUNT_LOCK.lock();
     unsafe {
         let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
@@ -1119,10 +1153,14 @@ pub fn create_entry(mount: u8, parent: u64, name: &[u8], is_dir: bool) -> Result
                 } else {
                     fs.create_file(parent as u32, name).map_err(Error::from)?
                 };
+                fs.set_meta(ino, mode, uid, gid).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
                 Ok(ino as u64)
             }
             FsImpl::Fat(fs) => {
+                // FAT32 has no on-disk owner/mode fields.  The VFS node keeps
+                // the requested metadata for the lifetime of the mount and
+                // reports its 0755/0644 defaults again after a remount.
                 let id = if is_dir {
                     fs.create_dir(from_fat_id(parent), name).map_err(Error::from)?
                 } else {
@@ -1131,7 +1169,28 @@ pub fn create_entry(mount: u8, parent: u64, name: &[u8], is_dir: bool) -> Result
                 fs.sync().map_err(Error::from)?;
                 Ok(fat_id(id))
             }
-            FsImpl::Ffs2(fs) => fs.create_entry(parent, name, is_dir),
+            FsImpl::Ffs2(fs) => fs.create_entry(parent, name, is_dir, mode as u32, uid, gid),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Change mode/ownership through the mounted filesystem.  `mode` is the full
+/// permission-bit field (07777); `uid`/`gid` are the resolved new owners.
+pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(), Error> {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ferrum(fs) => fs.set_meta(id as u32, mode, uid, gid).map_err(Error::from),
+            FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1230,6 +1289,11 @@ where
                         is_dir: e.file_type == ferrumfs::FT_DIR,
                         size: 0,
                         mtime: 0,
+                        // Directory listing is not a metadata source; `lookup`
+                        // or `stat` refreshes the cached node.
+                        mode: 0,
+                        uid: 0,
+                        gid: 0,
                     };
                     let n = info.name_len as usize;
                     info.name[..n].copy_from_slice(&e.name[..n]);
@@ -1260,6 +1324,9 @@ where
                         is_dir: file_type == crate::ffs2::DT_DIR,
                         size: 0,
                         mtime: 0,
+                        mode: 0,
+                        uid: 0,
+                        gid: 0,
                     };
                     info.name[..n].copy_from_slice(&name[..n]);
                     cb(&info);
