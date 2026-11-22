@@ -85,11 +85,30 @@ fn pump(master: usize) {
     }
 }
 
+/// True when the transcript currently ends at a prompt printed after a
+/// completed command.  The line editor also redraws `SHP> ` mid-line after a
+/// carriage return for every keystroke; those are *not* command completion.
+/// A completion prompt is preceded by the newline from the submitted line or
+/// from the command output.
+fn at_command_prompt() -> bool {
+    let hay = tslice();
+    let p = b"SHP> ";
+    if !hay.ends_with(p) {
+        return false;
+    }
+    let start = hay.len() - p.len();
+    // A foreground Ctrl-C is echoed by the canonical PTY line discipline as
+    // `^C` without a trailing newline before the shell reprints its prompt.
+    start == 0
+        || hay[start - 1] == b'\n'
+        || (start >= 2 && &hay[start - 2..start] == b"^C")
+}
+
 fn wait_prompt(master: usize, base: usize, timeout_ms: u32) -> bool {
     let mut waited = 0u32;
     loop {
         pump(master);
-        if count_prompts() > base {
+        if count_prompts() > base && at_command_prompt() {
             return true;
         }
         if waited >= timeout_ms {

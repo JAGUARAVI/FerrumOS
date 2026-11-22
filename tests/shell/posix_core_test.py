@@ -90,7 +90,14 @@ def make_image() -> ImageBuilder:
 
 def normalize(data: bytes) -> str:
     text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
-    return text
+    # FFS2 emits a per-commit trace line from the kernel write path.  It is
+    # not command stdout, but it interleaves with it; generation counters
+    # differ between the native and dash runs, so compare only shell output.
+    lines = [
+        line for line in text.splitlines()
+        if not line.startswith("ffs2: commit gen=")
+    ]
+    return "\n".join(lines)
 
 
 def segment(out: str, name: str) -> str:

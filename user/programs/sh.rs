@@ -49,6 +49,19 @@ const NR_SPAWN_EX: usize = 55;
 
 const O_RDWR_BITS: usize = O_RDWR;
 
+/// Maximum editable line length, in bytes.  Longer input is ignored (with a
+/// bell) rather than growing without bound.
+const LINE_MAX: usize = 4096;
+
+/// Upper bound on the history file contents produced by one rewrite.  The
+/// line limit comes from HISTFILESIZE/HISTSIZE; this caps the byte size even
+/// when both variables are large.
+const HIST_BYTES_MAX: usize = 256 * 1024;
+
+/// Hard ceiling for HISTSIZE/HISTFILESIZE, matching the previous in-memory
+/// history cap.
+const HIST_LINES_MAX: usize = 10000;
+
 #[inline(always)]
 unsafe fn sc1(nr: usize, a: usize) -> isize {
     let ret: usize;
@@ -112,13 +125,15 @@ fn sys_wait(pid: u32) -> isize {
     unsafe { sc1(NR_WAIT, pid as usize) }
 }
 
+/// Must match the kernel/userlib `Dirent` layout exactly: 64-byte name,
+/// a kind byte, seven padding bytes, then a 64-bit size (80 bytes total).
+/// The old 76-byte variant shifted every entry after the first.
 #[repr(C)]
 struct DirEnt {
     name: [u8; 64],
     kind: u8,
-    _pad: [u8; 3],
-    size: u32,
-    _pad2: u32,
+    _pad: [u8; 7],
+    size: u64,
 }
 
 impl DirEnt {
@@ -126,9 +141,8 @@ impl DirEnt {
         DirEnt {
             name: [0; 64],
             kind: 0,
-            _pad: [0; 3],
+            _pad: [0; 7],
             size: 0,
-            _pad2: 0,
         }
     }
     fn name(&self) -> &[u8] {
@@ -1482,6 +1496,14 @@ enum Flow {
     Exit(i32),
 }
 
+enum LineRead {
+    Line(String),
+    Eof,
+    Interrupt,
+    /// Not a terminal (or TCGETS failed): use the canonical byte reader.
+    Unavailable,
+}
+
 struct Shell {
     vars: Vec<(String, Var)>,
     arg0: String,
@@ -1503,6 +1525,10 @@ struct Shell {
     /// (global history number, command) pairs, trimmed by HISTSIZE.
     history: Vec<(u64, String)>,
     hist_count: u64,
+    /// Resolved writable persistent history path (None = memory only).
+    hist_file: Option<String>,
+    /// Number of leading `history` entries already present in the file.
+    hist_persisted: usize,
     source_depth: usize,
     cleanup: Vec<String>,
     /// True when stdin is a PTY and the shell owns a foreground process group.
@@ -1539,6 +1565,8 @@ impl Shell {
             interactive: false,
             history: Vec::new(),
             hist_count: 0,
+            hist_file: None,
+            hist_persisted: 0,
             source_depth: 0,
             cleanup: Vec::new(),
             job_control: false,
@@ -3455,6 +3483,405 @@ impl Shell {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // interactive line editor (M1: Emacs-ish subset, no completion)
+    // -----------------------------------------------------------------------
+
+    /// Put fd 0 into noncanonical input with ECHO off but ISIG on and return
+    /// the exact previous termios.  With ISIG left enabled the PTY still turns
+    /// ^C/^\\/^Z into signals; the editor only suppresses ICANON/ECHO, so it
+    /// owns insertion, erase and history navigation.
+    fn enter_line_edit(&mut self) -> Option<Termios> {
+        let mut cur = Termios::zeroed();
+        if ioctl_ptr(0, TCGETS, &mut cur) < 0 {
+            self.tty = false;
+            return None;
+        }
+        let saved = cur;
+        let mut raw = cur;
+        raw.lflag &= !(ICANON | ECHO);
+        raw.lflag |= ISIG;
+        if ioctl_ptr_const(0, TCSETS, &raw) < 0 {
+            return None;
+        }
+        Some(saved)
+    }
+
+    fn restore_line_edit(&self, saved: &Termios) {
+        let _ = ioctl_ptr_const(0, TCSETS, saved);
+    }
+
+    fn read_line_edited(&mut self, prompt: &str) -> LineRead {
+        let saved = match self.enter_line_edit() {
+            Some(t) => t,
+            None => return LineRead::Unavailable,
+        };
+        let result = self.edit_line(prompt);
+        self.restore_line_edit(&saved);
+        result
+    }
+
+    fn history_prev(
+        &self,
+        buf: &mut String,
+        cursor: &mut usize,
+        index: &mut Option<usize>,
+        saved: &mut Option<(String, usize)>,
+    ) {
+        if self.history.is_empty() {
+            return;
+        }
+        let next = match *index {
+            None => {
+                *saved = Some((buf.clone(), *cursor));
+                Some(self.history.len() - 1)
+            }
+            Some(0) => Some(0),
+            Some(i) => Some(i - 1),
+        };
+        if let Some(i) = next {
+            if let Some((_, cmd)) = self.history.get(i) {
+                let recalled = cmd.clone();
+                *buf = recalled;
+                *cursor = buf.len();
+                *index = Some(i);
+            }
+        }
+    }
+
+    fn history_next(
+        &self,
+        buf: &mut String,
+        cursor: &mut usize,
+        index: &mut Option<usize>,
+        saved: &mut Option<(String, usize)>,
+    ) {
+        let Some(i) = *index else {
+            return;
+        };
+        if i + 1 < self.history.len() {
+            if let Some((_, cmd)) = self.history.get(i + 1) {
+                let recalled = cmd.clone();
+                *buf = recalled;
+                *cursor = buf.len();
+                *index = Some(i + 1);
+            }
+        } else {
+            *index = None;
+            if let Some((line, pos)) = saved.take() {
+                *buf = line;
+                *cursor = pos;
+            }
+        }
+    }
+
+    fn line_insert(buf: &mut String, cursor: &mut usize, text: &str) -> bool {
+        if buf.len() + text.len() > LINE_MAX {
+            write_str(1, "\x07");
+            return false;
+        }
+        if *cursor >= buf.len() {
+            buf.push_str(text);
+        } else {
+            buf.insert_str(*cursor, text);
+        }
+        *cursor += text.len();
+        true
+    }
+
+    fn line_delete_before(buf: &mut String, cursor: &mut usize) -> bool {
+        if *cursor == 0 {
+            return false;
+        }
+        let start = line_prev_boundary(buf, *cursor);
+        buf.replace_range(start..*cursor, "");
+        *cursor = start;
+        true
+    }
+
+    fn line_delete_at(buf: &mut String, cursor: &mut usize) -> bool {
+        if *cursor >= buf.len() {
+            return false;
+        }
+        let end = line_next_boundary(buf, *cursor);
+        buf.replace_range(*cursor..end, "");
+        true
+    }
+
+    fn line_delete_word(buf: &mut String, cursor: &mut usize) -> bool {
+        let mut start = *cursor;
+        while start > 0 {
+            let prev = line_prev_boundary(buf, start);
+            if buf.as_bytes()[prev] == b' ' {
+                break;
+            }
+            start = prev;
+        }
+        while start > 0 {
+            let prev = line_prev_boundary(buf, start);
+            if buf.as_bytes()[prev] != b' ' {
+                break;
+            }
+            start = prev;
+        }
+        if start >= *cursor {
+            return false;
+        }
+        buf.replace_range(start..*cursor, "");
+        *cursor = start;
+        true
+    }
+
+    fn edit_line(&mut self, prompt: &str) -> LineRead {
+        let mut buf = String::new();
+        let mut cursor = 0usize;
+        let mut prev_total = prompt.chars().count();
+        let mut hist_index: Option<usize> = None;
+        let mut saved_line: Option<(String, usize)> = None;
+
+        // Escape/UTF-8 state persists across `read` calls, so a CSI sequence
+        // split by the PTY (ESC | [ | A) is never inserted as garbage.
+        let mut esc_state = 0u8; // 0 normal, 1 ESC, 2 CSI, 3 ESC O
+        let mut csi = [0u8; 24];
+        let mut csi_len = 0usize;
+        let mut utf8 = [0u8; 4];
+        let mut utf8_len = 0usize;
+        let mut utf8_need = 0usize;
+        let mut pasting = false;
+
+        loop {
+            let mut byte = [0u8; 1];
+            let n = raw_read(0, &mut byte);
+            if n < 0 {
+                if n == EINTR {
+                    if take_sigint() {
+                        write_str(1, "^C\n");
+                        return LineRead::Interrupt;
+                    }
+                    continue;
+                }
+                if n == EAGAIN {
+                    continue;
+                }
+                return LineRead::Eof;
+            }
+            if n == 0 {
+                write_str(1, "\n");
+                return LineRead::Eof;
+            }
+            let b = byte[0];
+            let mut dirty = false;
+
+            if esc_state == 1 {
+                esc_state = 0;
+                if b == b'[' {
+                    esc_state = 2;
+                    csi_len = 0;
+                } else if b == b'O' {
+                    esc_state = 3;
+                } else if b == 0x1b {
+                    esc_state = 1;
+                }
+            } else if esc_state == 2 {
+                if (0x20..=0x3f).contains(&b) {
+                    if csi_len < csi.len() {
+                        csi[csi_len] = b;
+                        csi_len += 1;
+                    }
+                } else if (0x40..=0x7e).contains(&b) {
+                    esc_state = 0;
+                    let params = &csi[..csi_len];
+                    match b {
+                        b'A' => {
+                            self.history_prev(
+                                &mut buf, &mut cursor, &mut hist_index, &mut saved_line,
+                            );
+                            dirty = true;
+                        }
+                        b'B' => {
+                            self.history_next(
+                                &mut buf, &mut cursor, &mut hist_index, &mut saved_line,
+                            );
+                            dirty = true;
+                        }
+                        b'C' => {
+                            cursor = line_next_boundary(&buf, cursor);
+                            dirty = true;
+                        }
+                        b'D' => {
+                            cursor = line_prev_boundary(&buf, cursor);
+                            dirty = true;
+                        }
+                        b'H' => {
+                            cursor = 0;
+                            dirty = true;
+                        }
+                        b'F' => {
+                            cursor = buf.len();
+                            dirty = true;
+                        }
+                        b'~' => match csi_number(params) {
+                            1 | 7 => {
+                                cursor = 0;
+                                dirty = true;
+                            }
+                            4 | 8 => {
+                                cursor = buf.len();
+                                dirty = true;
+                            }
+                            3 => {
+                                if Self::line_delete_at(&mut buf, &mut cursor) {
+                                    dirty = true;
+                                }
+                            }
+                            200 => pasting = true,
+                            201 => pasting = false,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                } else {
+                    // Malformed CSI: drop it rather than inserting bytes.
+                    esc_state = 0;
+                }
+            } else if esc_state == 3 {
+                esc_state = 0;
+                if b == b'H' {
+                    cursor = 0;
+                    dirty = true;
+                } else if b == b'F' {
+                    cursor = buf.len();
+                    dirty = true;
+                }
+            } else {
+                // A UTF-8 sequence interrupted by a control/escape byte is
+                // discarded.
+                if utf8_need > 0 && b & 0xc0 != 0x80 {
+                    utf8_need = 0;
+                    utf8_len = 0;
+                }
+
+                if b == 0x1b {
+                    esc_state = 1;
+                } else if pasting {
+                    // Bracketed paste text is inserted literally; embedded
+                    // newlines become spaces because PS2/multiline editing is
+                    // not implemented.  The bracketed-paste end marker is
+                    // still recognized through the CSI parser above.
+                    if (0x20..=0x7e).contains(&b) {
+                        let s = [b];
+                        if let Ok(t) = core::str::from_utf8(&s) {
+                            dirty |= Self::line_insert(
+                                &mut buf, &mut cursor, t,
+                            );
+                        }
+                    } else if b == b'\r' || b == b'\n' {
+                        dirty |= Self::line_insert(&mut buf, &mut cursor, " ");
+                    } else if b >= 0x80 {
+                        if utf8_need == 0 {
+                            utf8_need = utf8_sequence_len(b);
+                            if utf8_need == 0 {
+                                continue;
+                            }
+                            utf8[0] = b;
+                            utf8_len = 1;
+                        } else {
+                            utf8[utf8_len] = b;
+                            utf8_len += 1;
+                            if utf8_len == utf8_need {
+                                if let Ok(t) =
+                                    core::str::from_utf8(&utf8[..utf8_len])
+                                {
+                                    dirty |= Self::line_insert(
+                                        &mut buf, &mut cursor, t,
+                                    );
+                                }
+                                utf8_need = 0;
+                                utf8_len = 0;
+                            }
+                        }
+                    }
+                } else if b == b'\r' || b == b'\n' {
+                    cursor = buf.len();
+                    line_render(prompt, &buf, cursor, &mut prev_total);
+                    write_str(1, "\n");
+                    return LineRead::Line(buf);
+                } else if b == 0x7f || b == 0x08 {
+                    dirty |= Self::line_delete_before(&mut buf, &mut cursor);
+                } else if b == 0x01 {
+                    cursor = 0;
+                    dirty = true;
+                } else if b == 0x02 {
+                    cursor = line_prev_boundary(&buf, cursor);
+                    dirty = true;
+                } else if b == 0x03 {
+                    write_str(1, "^C\n");
+                    return LineRead::Interrupt;
+                } else if b == 0x04 {
+                    if buf.is_empty() {
+                        write_str(1, "\n");
+                        return LineRead::Eof;
+                    }
+                    dirty |= Self::line_delete_at(&mut buf, &mut cursor);
+                } else if b == 0x05 {
+                    cursor = buf.len();
+                    dirty = true;
+                } else if b == 0x06 {
+                    cursor = line_next_boundary(&buf, cursor);
+                    dirty = true;
+                } else if b == 0x0b {
+                    if cursor < buf.len() {
+                        buf.truncate(cursor);
+                        dirty = true;
+                    }
+                } else if b == 0x0c {
+                    write_str(1, "\x1b[2J\x1b[H");
+                    prev_total = 0;
+                    dirty = true;
+                } else if b == 0x15 {
+                    if cursor > 0 {
+                        buf.replace_range(0..cursor, "");
+                        cursor = 0;
+                        dirty = true;
+                    }
+                } else if b == 0x17 {
+                    dirty |= Self::line_delete_word(&mut buf, &mut cursor);
+                } else if (0x20..=0x7e).contains(&b) {
+                    let s = [b];
+                    if let Ok(t) = core::str::from_utf8(&s) {
+                        dirty |= Self::line_insert(&mut buf, &mut cursor, t);
+                    }
+                } else if b >= 0x80 {
+                    if utf8_need == 0 {
+                        utf8_need = utf8_sequence_len(b);
+                        if utf8_need == 0 {
+                            continue;
+                        }
+                        utf8[0] = b;
+                        utf8_len = 1;
+                    } else {
+                        utf8[utf8_len] = b;
+                        utf8_len += 1;
+                        if utf8_len == utf8_need {
+                            if let Ok(t) = core::str::from_utf8(&utf8[..utf8_len]) {
+                                dirty |= Self::line_insert(&mut buf, &mut cursor, t);
+                            }
+                            utf8_need = 0;
+                            utf8_len = 0;
+                        }
+                    }
+                }
+                // Remaining C0 controls (tab, Ctrl-T, Ctrl-Z if the line
+                // discipline did not consume it) are ignored on purpose; no
+                // escape bytes or control names leak into the buffer.
+            }
+
+            if dirty {
+                line_render(prompt, &buf, cursor, &mut prev_total);
+            }
+        }
+    }
+
     fn add_job(&mut self, pids: Vec<u32>, pgid: u32, cmd: String, linux: bool, background: bool) -> usize {
         self.job_seq += 1;
         let num = self.job_seq;
@@ -5291,15 +5718,244 @@ impl Shell {
         out
     }
 
-    fn add_history(&mut self, line: &str) {
-        let max = self
-            .get_var("HISTSIZE")
+    fn hist_size_limit(&self) -> usize {
+        self.get_var("HISTSIZE")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(1000)
-            .min(10000);
+            .min(HIST_LINES_MAX)
+    }
+
+    fn hist_file_limit(&self) -> usize {
+        self.get_var("HISTFILESIZE")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(|| self.hist_size_limit())
+            .min(HIST_LINES_MAX)
+    }
+
+    fn truncate_history_line(line: &str) -> &str {
+        if line.len() <= LINE_MAX {
+            return line;
+        }
+        let mut end = LINE_MAX;
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        &line[..end]
+    }
+
+    fn hist_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(hf) = self.get_var("HISTFILE") {
+            // An explicitly empty HISTFILE disables file history, matching
+            // the common shell convention.  An unset HISTFILE uses HOME.
+            if hf.is_empty() {
+                return out;
+            }
+            out.push(hf.to_string());
+        }
+        let home = self.get_var("HOME").unwrap_or("").trim_end_matches('/');
+        if !home.is_empty() {
+            let p = format!("{}/.sh_history", home);
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        } else if self.get_var("HOME").is_some() {
+            if !out.contains(&"/.sh_history".to_string()) {
+                out.push("/.sh_history".to_string());
+            }
+        }
+        for p in ["/disk/.sh_history", "/tmp/.sh_history"] {
+            if !out.iter().any(|q| q == p) {
+                out.push(p.to_string());
+            }
+        }
+        out
+    }
+
+    fn hist_probe(path: &str) -> bool {
+        let fd = open(
+            path.as_bytes(),
+            O_WRONLY | O_CREAT | O_APPEND,
+        );
+        if fd < 0 {
+            return false;
+        }
+        close(fd as usize);
+        true
+    }
+
+    /// Resolve a writable history path once.  A home path that exists but is
+    /// read-only (the common `/` initrd case) falls through to `/disk` and
+    /// then `/tmp`; if nothing is writable, history stays in memory only.
+    fn history_path(&mut self) -> Option<String> {
+        if let Some(p) = &self.hist_file {
+            return Some(p.clone());
+        }
+        for candidate in self.hist_candidates() {
+            if Self::hist_probe(&candidate) {
+                self.hist_file = Some(candidate.clone());
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn push_history_line(&mut self, line: &str) {
+        let max = self.hist_size_limit();
         if max == 0 {
             return;
         }
+        let line = Self::truncate_history_line(line);
+        self.hist_count = self.hist_count.saturating_add(1);
+        self.history.push((self.hist_count, line.to_string()));
+        while self.history.len() > max {
+            self.history.remove(0);
+            self.hist_persisted = self.hist_persisted.saturating_sub(1);
+        }
+    }
+
+    fn hist_load_file(&mut self, path: &str, append: bool) -> Result<(), &'static str> {
+        let data = read_file(path)?;
+        let text = String::from_utf8_lossy(&data);
+        let mut lines: Vec<&str> = Vec::new();
+        for raw in text.split('\n') {
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if !line.is_empty() && line.len() <= LINE_MAX {
+                lines.push(line);
+            }
+        }
+        if !append {
+            self.history.clear();
+            self.hist_count = 0;
+        }
+        let limit = self.hist_file_limit();
+        let start = lines.len().saturating_sub(limit);
+        for line in &lines[start..] {
+            self.push_history_line(line);
+        }
+        Ok(())
+    }
+
+    fn hist_serialize(&self, max_lines: usize, max_bytes: usize) -> String {
+        if max_lines == 0 || max_bytes == 0 {
+            return String::new();
+        }
+        let start = self.history.len().saturating_sub(max_lines);
+        let mut chosen: Vec<&str> = Vec::new();
+        let mut bytes = 0usize;
+        for (_, cmd) in self.history[start..].iter().rev() {
+            let need = cmd.len() + 1;
+            if bytes + need > max_bytes && !chosen.is_empty() {
+                break;
+            }
+            if need > max_bytes {
+                continue;
+            }
+            bytes += need;
+            chosen.push(cmd.as_str());
+        }
+        let mut out = String::new();
+        for cmd in chosen.into_iter().rev() {
+            out.push_str(cmd);
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Replace the history file through a same-directory temporary file and
+    /// rename.  The native VFS rename replaces an existing file; filesystems
+    /// without cross-directory rename are not used here because the temp path
+    /// is a suffix of the destination.
+    fn hist_rewrite(&mut self) -> Result<(), &'static str> {
+        let path = match self.history_path() {
+            Some(p) => p,
+            None => return Err("no writable history file"),
+        };
+        let data = self.hist_serialize(self.hist_file_limit(), HIST_BYTES_MAX);
+        let tmp = format!("{}.tmp.{}", path, getpid());
+        let fd = open(tmp.as_bytes(), O_WRONLY | O_CREAT | O_TRUNC);
+        if fd < 0 {
+            return Err("cannot create history temp file");
+        }
+        let wrote = write_all(fd as usize, data.as_bytes());
+        close(fd as usize);
+        if wrote != data.len() {
+            let _ = unlink(tmp.as_bytes());
+            return Err("short history write");
+        }
+        if rename(tmp.as_bytes(), path.as_bytes()) < 0 {
+            // The native memfs (`/tmp`, initrd) only supports same-directory
+            // rename when the destination does not exist; FerrumFS/FAT32
+            // replace it in one rename.  Fall back to unlink+rename so the
+            // temp file is still fully written before the old one disappears.
+            let _ = unlink(path.as_bytes());
+            if rename(tmp.as_bytes(), path.as_bytes()) < 0 {
+                let _ = unlink(tmp.as_bytes());
+                return Err("cannot replace history file");
+            }
+        }
+        self.hist_persisted = self.history.len();
+        Ok(())
+    }
+
+    fn hist_append_new(&mut self) -> Result<(), &'static str> {
+        let start = self.hist_persisted.min(self.history.len());
+        if start == self.history.len() {
+            return Ok(());
+        }
+        let path = match self.history_path() {
+            Some(p) => p,
+            None => return Err("no writable history file"),
+        };
+        let mut data = String::new();
+        for (_, cmd) in &self.history[start..] {
+            data.push_str(cmd);
+            data.push('\n');
+        }
+        let fd = open(path.as_bytes(), O_WRONLY | O_CREAT | O_APPEND);
+        if fd < 0 {
+            // Drop the cached path so the next command can re-probe the
+            // fallback candidates instead of failing forever.
+            self.hist_file = None;
+            return Err("cannot open history file");
+        }
+        let wrote = write_all(fd as usize, data.as_bytes());
+        close(fd as usize);
+        if wrote != data.len() {
+            self.hist_file = None;
+            return Err("short history append");
+        }
+        self.hist_persisted = self.history.len();
+        // Keep a small HISTFILESIZE bounded during a long-lived session, not
+        // only at exit.  Rewriting trims old lines and re-applies the 256 KiB
+        // byte cap; append remains the cheap fast path until the limit is hit.
+        if self.history.len() > self.hist_file_limit() {
+            let _ = self.hist_rewrite();
+        }
+        Ok(())
+    }
+
+    /// Load persistent history once for an interactive shell that owns a TTY.
+    /// Piped `-i` input keeps the old in-memory-only numbering, so existing
+    /// non-interactive automation and oracle tests are unchanged.
+    fn init_history(&mut self) {
+        if !self.interactive || !self.tty {
+            return;
+        }
+        if let Some(path) = self.history_path() {
+            let _ = self.hist_load_file(&path, false);
+            self.hist_persisted = self.history.len();
+        }
+    }
+
+    fn history_shutdown(&mut self) {
+        if !self.interactive || !self.tty {
+            return;
+        }
+        let _ = self.hist_rewrite();
+    }
+
+    fn add_history(&mut self, line: &str) {
         let ctrl = self.get_var("HISTCONTROL").unwrap_or("").to_string();
         if ctrl.contains("ignorespace") && line.as_bytes().first() == Some(&b' ') {
             return;
@@ -5311,11 +5967,11 @@ impl Shell {
                 }
             }
         }
-        self.hist_count = self.hist_count.saturating_add(1);
-        self.history.push((self.hist_count, line.to_string()));
-        while self.history.len() > max {
-            self.history.remove(0);
+        if self.hist_size_limit() == 0 {
+            return;
         }
+        self.push_history_line(line);
+        let _ = self.hist_append_new();
     }
 
     fn print_history(&self, last: Option<usize>) {
@@ -5335,12 +5991,48 @@ impl Shell {
         } else if args[0] == "-c" {
             self.history.clear();
             self.hist_count = 0;
+            self.hist_persisted = 0;
             self.status = 0;
+        } else if args[0] == "-w" {
+            match self.hist_rewrite() {
+                Ok(()) => self.status = 0,
+                Err(e) => {
+                    self.err(&format!("history: -w: {}", e));
+                    self.status = 1;
+                }
+            }
+        } else if args[0] == "-a" {
+            match self.hist_append_new() {
+                Ok(()) => self.status = 0,
+                Err(e) => {
+                    self.err(&format!("history: -a: {}", e));
+                    self.status = 1;
+                }
+            }
+        } else if args[0] == "-r" {
+            let path = match self.history_path() {
+                Some(p) => p,
+                None => {
+                    self.err("history: -r: no readable history file");
+                    self.status = 1;
+                    return Flow::Normal;
+                }
+            };
+            match self.hist_load_file(&path, true) {
+                Ok(()) => {
+                    self.hist_persisted = self.history.len();
+                    self.status = 0;
+                }
+                Err(e) => {
+                    self.err(&format!("history: -r: {}", e));
+                    self.status = 1;
+                }
+            }
         } else if let Ok(n) = args[0].parse::<usize>() {
             self.print_history(Some(n));
             self.status = 0;
         } else {
-            self.err("history: usage: history [-c] [N]");
+            self.err("history: usage: history [-c|-w|-a|-r] [N]");
             self.status = 2;
         }
         Flow::Normal
@@ -6581,12 +7273,124 @@ fn run_script_file(sh: &mut Shell, path: &str, args: &[String]) -> i32 {
     }
 }
 
+fn line_prev_boundary(s: &str, cursor: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = cursor.min(bytes.len());
+    while i > 0 {
+        i -= 1;
+        if bytes[i] & 0xc0 != 0x80 {
+            return i;
+        }
+    }
+    0
+}
+
+fn line_next_boundary(s: &str, cursor: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = cursor.min(bytes.len());
+    while i < bytes.len() {
+        i += 1;
+        if i >= bytes.len() || bytes[i] & 0xc0 != 0x80 {
+            return i;
+        }
+    }
+    bytes.len()
+}
+
+fn utf8_sequence_len(b: u8) -> usize {
+    if (0xc2..=0xdf).contains(&b) {
+        2
+    } else if (0xe0..=0xef).contains(&b) {
+        3
+    } else if (0xf0..=0xf4).contains(&b) {
+        4
+    } else {
+        0
+    }
+}
+
+fn csi_number(params: &[u8]) -> usize {
+    let mut n = 0usize;
+    let mut any = false;
+    for &b in params {
+        if b.is_ascii_digit() {
+            any = true;
+            n = n.saturating_mul(10).saturating_add((b - b'0') as usize);
+        } else {
+            break;
+        }
+    }
+    if any {
+        n
+    } else {
+        0
+    }
+}
+
+/// Redraw the prompt and line using only CR, spaces and backspaces.  This
+/// keeps the editor usable on the FerrumOS VGA/serial console without
+/// depending on a full ANSI terminal; Ctrl-L is the only sequence that emits
+/// an explicit clear-screen escape.  Display width is approximated by Unicode
+/// scalar count (no wide/combining width calculation).
+fn line_render(prompt: &str, buf: &str, cursor: usize, prev_total: &mut usize) {
+    let total = prompt.chars().count() + buf.chars().count();
+    let before = buf[..cursor.min(buf.len())].chars().count();
+    let mut out = String::new();
+    out.push('\r');
+    out.push_str(prompt);
+    out.push_str(buf);
+    if *prev_total > total {
+        for _ in 0..(*prev_total - total) {
+            out.push(' ');
+        }
+    }
+    if total > before {
+        for _ in 0..(total - before) {
+            out.push('\x08');
+        }
+    }
+    write_str(1, &out);
+    *prev_total = total;
+}
+
+fn read_canonical_line(sh: &Shell) -> (String, bool, bool) {
+    let mut line = String::new();
+    let mut byte = [0u8; 1];
+    let mut eof = false;
+    let mut interrupted = false;
+    loop {
+        let n = raw_read(0, &mut byte);
+        if n < 0 {
+            if n == EINTR {
+                if sh.interactive && take_sigint() {
+                    write_str(1, "\n");
+                    interrupted = true;
+                    break;
+                }
+                continue;
+            }
+            eof = true;
+            break;
+        }
+        if n == 0 {
+            eof = true;
+            break;
+        }
+        if byte[0] == b'\n' {
+            break;
+        }
+        line.push(byte[0] as char);
+    }
+    (line, eof, interrupted)
+}
+
 fn run_stdin(sh: &mut Shell) -> i32 {
     if sh.interactive {
         sh.init_job_control();
+        sh.init_history();
     }
-    let mut line = String::new();
     let result = loop {
+        let mut prompt = String::new();
         if sh.interactive {
             if take_sigint() {
                 write_str(1, "\n");
@@ -6598,36 +7402,19 @@ fn run_stdin(sh: &mut Shell) -> i32 {
                 // point POSIX shells also use.
                 sh.poll_job_events(true);
             }
-            let prompt = sh.expand_prompt();
+            prompt = sh.expand_prompt();
             write_str(1, &prompt);
         }
-        line.clear();
-        let mut byte = [0u8; 1];
-        let mut eof = false;
-        let mut interrupted = false;
-        loop {
-            let n = raw_read(0, &mut byte);
-            if n < 0 {
-                if n == EINTR {
-                    if sh.interactive && take_sigint() {
-                        write_str(1, "\n");
-                        interrupted = true;
-                        break;
-                    }
-                    continue;
-                }
-                eof = true;
-                break;
+        let (line, eof, interrupted) = if sh.interactive && sh.tty {
+            match sh.read_line_edited(&prompt) {
+                LineRead::Line(l) => (l, false, false),
+                LineRead::Eof => (String::new(), true, false),
+                LineRead::Interrupt => (String::new(), false, true),
+                LineRead::Unavailable => read_canonical_line(sh),
             }
-            if n == 0 {
-                eof = true;
-                break;
-            }
-            if byte[0] == b'\n' {
-                break;
-            }
-            line.push(byte[0] as char);
-        }
+        } else {
+            read_canonical_line(sh)
+        };
         if !interrupted && !line.trim().is_empty() {
             if sh.interactive {
                 sh.add_history(&line);
@@ -6647,6 +7434,7 @@ fn run_stdin(sh: &mut Shell) -> i32 {
         }
     };
     if sh.interactive {
+        sh.history_shutdown();
         sh.restore_terminal_on_exit();
     }
     result

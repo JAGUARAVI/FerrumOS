@@ -1,8 +1,9 @@
-# FerrumOS native POSIX shell core (M1) + interactive job control
+# FerrumOS native POSIX shell core (M1) + interactive job control, line editor and history
 
 Status: M1 core merged (`53ea838c`; heap fix `42767a21`).  Interactive
 job control on a controlling PTY (the A55 native terminal ABI) is implemented
-in `user/programs/sh.rs` and gated by `make test-shelljobs`.  Real bash
+in `user/programs/sh.rs` and gated by `make test-shelljobs`; the bounded line
+editor and persistent history are gated by `make test-shell-edit`.  Real bash
 5.2.21 and its loadable-builtin `.so` ABI are separately proven through the
 Linux ABI (`make test-bash-plugins`, see `docs/PLUGINS.md`), not by this
 native shell.
@@ -17,9 +18,9 @@ native shell.
   `SYS_EXEC`.
 
 This is **not** bash/zsh parity, not a login manager and not a plugin host.
-The matrix below is deliberately conservative: native job control works,
-while line editing, `trap`, background builtins and cross-ABI signals are
-explicitly absent.
+The matrix below is deliberately conservative: native job control, a bounded
+interactive line editor and persistent history work, while `trap`, background
+builtins and cross-ABI signals are explicitly absent.
 
 ## Build and run
 
@@ -39,13 +40,17 @@ run /bin/sh /disk/shell/builtins.sh
 sh [-c COMMAND [name [args...]]] [-s] [-i] [-x] [-e] [-u] [SCRIPT [args...]]
 ```
 
-`-i` prints an expanded `PS1` (default `sh> `) and keeps in-memory command
-history (`history`, `history N`, `history -c`, `HISTSIZE` / `HISTCONTROL`
-`ignoredups`/`ignorespace`).  When stdin is a PTY, `-i` also enables job
-control: see [Interactive job control](#interactive-job-control-a55) below.
-There is still no line editing/arrow keys, completion, persistent `HISTFILE`
-or `PS2` continuation prompt.  `-c` and a script file remain the supported
-automation paths.
+`-i` prints an expanded `PS1` (default `sh> `) and keeps command history
+(`history`, `history N`, `history -c/-w/-a/-r`, `HISTSIZE`, `HISTFILESIZE`,
+`HISTCONTROL` `ignoredups`/`ignorespace`).  When stdin is a PTY, `-i` also
+enables a bounded line editor (arrows/Home/End/Delete, Ctrl-A/E/U/K/W/L,
+Ctrl-C/Ctrl-D, Up/Down history) and persistent `$HISTFILE`; see
+[Interactive line editor and persistent history](#interactive-line-editor-and-persistent-history-m1)
+below.  When stdin is a PTY, `-i` also enables job control: see
+[Interactive job control](#interactive-job-control-a55).
+There is still no completion, multiline `PS2` editing, readline search or
+vi mode.  `-c` and a script file remain the supported automation paths; piped
+`sh -i` input is deliberately left on the old canonical, in-memory-only path.
 
 The core regression target is:
 
@@ -97,7 +102,7 @@ itself interrupted.
 | Pathname expansion | `*`, `?`, `[...]`, ranges, negation, dot-file rule, `SYS_READDIR`, sorted results |
 | Tilde | `~` and `~/...` via `HOME` (not `~user`) |
 | Builtins | `:`, `.`, `break`, `continue`, `cd`, `pwd`, `echo`, `printf`, `export`, `unset`, `set`, `shift`, `test`, `[`, `eval`, `exit`, `return`, `read`, `umask`, `type`, `command`, `wait`, `jobs`, `fg`, `bg`, `kill`, `disown`, `exec`, `history`, `true`, `false` |
-| Prompt/history | expanded `PS1` (`\u \h \H \w \W \$ \! \# \n \\`, `\[`/`\]` ignored); in-memory `history` with global numbering and `HISTSIZE`/`HISTCONTROL` |
+| Prompt/history | expanded `PS1` (`\u \h \H \w \W \$ \! \# \n \\`, `\[`/`\]` ignored); TTY line editor (arrows/Home/End/Delete, Ctrl-A/E/U/K/W/L/C/D, UTF-8 insertion); persistent `HISTFILE` with `history -w/-a/-r/-c`, `HISTSIZE`/`HISTFILESIZE`/`HISTCONTROL`; in-memory only for piped `-i` |
 | External programs | native static ELF via `SYS_SPAWN_EX`; non-native/Linux ELF via `SYS_SPAWN_LINUX` fallback; PATH search, argv/envp, inherited stdio |
 | Job control | on a controlling PTY: `setsid`/`TIOCSCTTY`, shell pgrp, per-job native pgrp, `TIOCSPGRP`/`TIOCGPGRP`, saved/restored termios, `jobs`/`fg`/`bg`/`kill %n`/`disown`, `&`, `$!`, stopped/continued/terminated notices, `wait_status` statuses, SIGINT/SIGTSTP/SIGCONT |
 | `exec` | in-place native image replacement via `SYS_EXEC` with argv/envp; external native ELF only (status 126/127 on failure; builtins/functions cannot replace the shell) |
@@ -125,10 +130,11 @@ itself interrupted.
 
 These are **not** faked and are not claimed as compatibility:
 
-* **Interactive line editing**: no readline/emacs/vi mode or arrow-key
-  history, no tab completion, multiline `PS2` editing or persistent
-  `HISTFILE`.  Input relies on the PTY's canonical line discipline, so
-  Ctrl-C/Ctrl-Z and erase/kill work, but the shell does not edit lines.
+* **Full line editing**: the M1 editor covers insertion, backspace/delete,
+  arrows/Home/End, Ctrl-A/E/U/K/W/L and Up/Down history, but there is no
+  readline/emacs/vi parity, tab completion, multiline `PS2` editing,
+  incremental search, completion, Unicode width/grapheme handling or
+  bracketed-paste enablement.  See the dedicated section above.
 * **Job control scope**: only native images can form job groups.  Without a
   native fork, builtins/compound commands cannot be backgrounded, and
   Linux-ABI children cannot be put in a native pgrp or signaled with POSIX
@@ -161,6 +167,141 @@ These are **not** faked and are not claimed as compatibility:
   their C ABI, symbol resolution and dynamic module loader.  FerrumOS has no
   such shell plugin ABI; implementing one is out of scope.  This shell cannot
   be described as compatible with bash/zsh plugins.
+
+## Interactive line editor and persistent history (M1)
+
+`sh -i` uses the editor only when fd 0 answers `TCGETS` (a real TTY/PTY).
+Piped `-i` input, `-c`, and script files are unchanged: they still read
+canonical bytes one at a time and keep history in memory only.  This keeps the
+existing non-interactive oracle tests and automation stable.
+
+### Terminal modes and restoration
+
+For each prompt line the editor:
+
+1. reads the **exact current `struct termios`** with `TCGETS`;
+2. clears `ICANON` and `ECHO` but leaves `ISIG` (and `IEXTEN`) enabled, so the
+   PTY still turns `^C`/`^\`/`^Z` into signals;
+3. edits and echoes the line itself;
+4. restores the saved 36-byte termios with `TCSETS` before returning the line
+   to the parser, before every child/spawn, on Ctrl-D/Ctrl-C, and on error;
+5. restores the pre-shell foreground pgrp and termios on exit through the A55
+   path.
+
+A command cannot leave the next prompt raw because the editor saves/restores
+around every line and `take_terminal`/`reclaim_terminal` restore the shell
+termios around foreground jobs.  If `TCGETS` fails the shell falls back to the
+canonical reader rather than pretending the fd is a terminal.
+
+### Keymap
+
+| Key / sequence | Action |
+|----------------|--------|
+| printable ASCII / valid UTF-8 | insert at the cursor (line bounded to 4096 bytes) |
+| Backspace, `0x7f`, `0x08` | delete the previous character |
+| Delete (`ESC [ 3 ~`) | delete the character under the cursor |
+| Left/Right, Ctrl-B/Ctrl-F | move one UTF-8 scalar left/right |
+| Home/End (`ESC [ H/F`, `ESC [ 1~/4~/7~/8~`, `ESC O H/F`), Ctrl-A/Ctrl-E | line start/end |
+| Ctrl-U | delete from line start to the cursor |
+| Ctrl-K | delete from the cursor to line end |
+| Ctrl-W | delete the previous whitespace-delimited word |
+| Ctrl-L | clear screen (`ESC [ 2J ESC [ H`) and redraw |
+| Enter / `\r` / `\n` | submit the line |
+| Ctrl-D on an empty line | EOF (exit); on a non-empty line, delete at cursor |
+| Ctrl-C | abandon the line, print `^C`, fresh prompt |
+| Up / Down (`ESC [ A/B`) | previous/next history entry |
+| bracketed paste markers (`ESC [ 200~` / `201~`) | recognized and ignored as markers; content is inserted literally and embedded newlines become spaces |
+
+Up/Down saves the in-progress draft the first time history navigation starts
+and restores it when moving below the newest entry.  Editing a recalled line
+and pressing Enter executes the edited text.
+
+Redraw uses carriage return, spaces and backspaces, not a full screen
+addressing model.  Ctrl-L is the only explicit ANSI clear sequence.  Escape
+and UTF-8 state is kept across `read` calls, so a sequence split at any byte
+boundary is not inserted as `^[` garbage.  Unknown CSI/SS3 sequences are
+consumed and ignored; a lone ESC followed by an ordinary key swallows that
+key rather than inserting control bytes.  There is no ESC timeout.
+
+### History file and limits
+
+Resolution at interactive startup is:
+
+1. `$HISTFILE` when set and non-empty (an explicitly empty `HISTFILE`
+   disables file history);
+2. `$HOME/.sh_history`;
+3. `/disk/.sh_history`;
+4. `/tmp/.sh_history`.
+
+Each candidate is probed with `O_WRONLY|O_CREAT|O_APPEND`; the first writable
+one is used.  An unwritable `$HOME` or explicit `HISTFILE` therefore falls
+through to the next candidate instead of hanging or spamming the prompt.  If
+none is writable, history remains in memory.
+
+* `HISTSIZE` (default 1000, hard cap 10000) bounds the in-memory list and
+  removes the oldest entries.  `HISTFILESIZE` (default: `HISTSIZE`, hard cap
+  10000) bounds the lines written/loaded from the file.
+* A command is appended to the history file at submission (`O_APPEND`), and
+  an exit/`history -w` rewrites the bounded list through a same-directory
+  temp file plus rename.  The rewrite is additionally capped at 256 KiB.
+  FerrumFS/FAT32 replace the destination atomically; the native memfs
+  (`/tmp`, initrd) does not support rename-replace, so the fallback is
+  unlink+rename after the temp file is complete.
+* `history -w` rewrites the file, `history -a` appends entries not yet in it,
+  `history -r` appends the file to the in-memory list, `history -c` clears
+  memory, and `history N` prints the last N entries.  The existing global
+  numbering is preserved across a load (loaded lines get fresh sequential
+  numbers).
+* `HISTCONTROL=ignoredups` drops an adjacent duplicate before it is stored or
+  appended; `ignorespace` drops new commands beginning with a space.  File
+  loading inserts stored lines verbatim; it does not re-apply either filter.
+
+### Evidence
+
+The PTY driver is `make test-shell-edit` (BIOS + UEFI), which runs
+`/bin/shlineprobe`.  It types through a real PTY and checks left-insert,
+backspace, Home/End, Ctrl-U/K/W/L, Up/Down draft preservation, Ctrl-C line
+cancel, Ctrl-D EOF, exact termios restoration, `history -w`,
+`history -c`/`-r` reload, `HISTCONTROL=ignoredups`, a second shell loading the
+same `HISTFILE`, an unset `HISTFILE` using `$HOME/.sh_history`,
+`HISTSIZE`/`HISTFILESIZE` trimming, and an unwritable `HISTFILE` falling back
+to HOME.  Expected tail:
+
+```text
+PASS bios: PASS (29 checks, shelledit-bios.log)
+PASS uefi: PASS (29 checks, shelledit-uefi.log)
+SHELLEDIT: PASS (BIOS + UEFI, 29 checks each)
+```
+
+The existing `make test-shelljobs` gate still proves job control through the
+same PTY after the editor change (14 checks on BIOS and UEFI).  Its prompt
+waiter now distinguishes a command-completion prompt (preceded by a newline
+or canonical `^C`) from an editor redraw.
+
+### Honest gaps
+
+* No full readline/emacs/vi mode, no `~/.inputrc`, no configurable key bindings,
+  no incremental/reverse search (`Ctrl-R`), no undo, no yank ring and no
+  history expansion beyond the existing `!`/`!!`/`!n` prompt/history-number
+  support.
+* No tab completion, filename completion, programmable completion or
+  `compgen`/`complete`.
+* No multiline/PS2 editing.  A pasted newline becomes a space.  A prompt
+  containing `\n` or non-printing escape sequences will not redraw/cursor
+  correctly because display width is only a Unicode scalar count.
+* No Unicode display-width, wide-character, combining-mark, bidi or grapheme
+  cursor model.  UTF-8 scalar boundaries are respected for delete/movement,
+  but a combining sequence can still repaint oddly.
+* Bracketed-paste markers are tolerated but the shell does not enable
+  bracketed paste itself; there is no paste safety for embedded control
+  characters beyond converting CR/LF to spaces.
+* No resize redraw/SIGWINCH handling, no horizontal scrolling for lines wider
+  than the terminal, and no `/dev/tty` editor when stdin is redirected.
+* `HISTTIMEFORMAT`, timestamps, `history -d`, `-n`, `-s`, `-p` and multi-line
+  history entries are not implemented.  History file parsing is line-based
+  and truncates/skips entries longer than 4096 bytes.
+* Like the rest of the native shell, there are no arrays, `[[ ]]`, process
+  substitution, associative arrays or other bash/zsh extensions.
 
 ## Interactive job control (A55)
 
@@ -261,18 +402,19 @@ abandons the partial line and reprints the prompt.
 * **No orphaned-pgrp policies**: no `SIGHUP`/`SIGCONT` fan-out to orphaned
   job groups on shell exit beyond what the PTY session-leader hangup does;
   `disown` simply stops reporting/reaping by name.
-* **No line editor, completion, persistent history, multi-terminal sessions**
-  (`/dev/tty` is resolved per session), `TIOCGWINSZ` resize redraw or
-  `SIGWINCH` handler.  `jobs` notifications are polled at prompts/commands
-  because there is no `SIGCHLD` handler.
+* **No completion, multi-terminal sessions** (`/dev/tty` is resolved per
+  session), `TIOCGWINSZ` resize redraw or `SIGWINCH` handler.  The line
+  editor has no completion/search/multiline support; `jobs` notifications are
+  polled at prompts/commands because there is no `SIGCHLD` handler.
 * **`waitpid` pgrp subject**: `SYS_WAIT_STATUS` supports one child or any
   child, not `waitpid(0, ...)`/`waitpid(-pgrp, ...)`; the shell's job object
   tracks the pid set itself.  `wait %n`/`wait` also returns `128+sig` as soon
   as a job is fully stopped (leaving it in the table) instead of blocking
   until it is continued and terminated.
-* **Termios**: only saved/restored at foreground hand-off; the shell does not
-  implement its own line editing, `TOSTOP` policy beyond the kernel gate, or
-  per-job terminal modes.
+* **Termios**: the line editor saves/restores the exact line-discipline state
+  around every prompt line and foreground hand-off; there is no `TOSTOP`
+  policy beyond the kernel gate, no per-job terminal-mode stack beyond the
+  saved shell termios, and no `SIGWINCH` resize handling.
 
 ## Native ABI additions (v0.4)
 
@@ -351,6 +493,20 @@ It asserts the prompt, `[1]` background announcement, `$!`, `jobs` Running,
 `fg %1`, the Ctrl-Z Stopped notice, `bg %1`/Running, `kill %1`,
 `wait %1` -> 143, `jobs` gone, Ctrl-C -> 130, and `exit 7`; no probe panic is
 allowed.  Logs are `build/shelljobs-{bios,uefi}.log`.
+
+`make test-shell-edit` is the line-editor/history gate (29 checks on BIOS and
+UEFI, logs `build/shelledit-{bios,uefi}.log`):
+
+```text
+== native shell line editor + persistent history (PTY, BIOS + UEFI)
+PASS bios: PASS (29 checks, shelledit-bios.log)
+PASS uefi: PASS (29 checks, shelledit-uefi.log)
+SHELLEDIT: PASS (BIOS + UEFI, 29 checks each)
+```
+
+The shell's `--selftest` also checks `/etc` globbing; the local `Dirent`
+layout must stay identical to `kernel/src/syscall.rs` and
+`user/userlib.rs` (64-byte name + kind + 7 pad + 64-bit size = 80 bytes).
 
 `make test` also runs `/bin/apitest`, which now exercises `spawn_ex`, `dup2`
 and native `open`/write/read on `/tmp`.  `make test-linux`, `make test-threads`,
