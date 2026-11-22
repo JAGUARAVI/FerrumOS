@@ -32,7 +32,9 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 - Linux ABI now includes fork/exec/wait/signals, epoll/eventfd/timerfd,
   select/pselect6, getdents64/*at/statx, AF_INET TCP/UDP client sockets with
   poll/select readiness, glibc `getaddrinfo` (`/etc/hosts` + DNS), wall
-  clock/nanosleep; FFS2 RW has 16/16 write/crash checks and persistent
+  clock/nanosleep, real cwd/relative paths, POSIX locks, inotify, statfs/fsync,
+  DAC credentials/permissions (K-18 M1), a seeded ChaCha CSPRNG and 4Kn
+  logical sectors; FFS2 RW has 16/16 write/crash checks and persistent
   snapshots M2 have 53/53 checks (generation pinning, read-only snapshot
   mounts, create/delete crash matrix). Firefox 160.0.1 `--version` runs;
   headless rendering is still blocked.
@@ -106,9 +108,11 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
 3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
    snapshot mount, resumable delete; refcount tree tests. Kernel M2 is merged;
    rollback, writable snapshots/clones, reflink ioctl and parent chains remain.
-4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28 host codecs): mode/
-   uid/gid, nanosecond timestamps/btime, relatime, POSIX ACL xattr encoding,
-   project IDs, quota tree and EDQUOT; kernel/VFS enforcement remains.
+4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28 host codecs): kernel
+   DAC mode/uid/gid enforcement and FerrumFS1/FFS2 persistence are merged
+   (K-18 M1); nanosecond timestamps/btime, relatime, POSIX ACL xattr
+   encoding, project IDs, quota tree and EDQUOT remain.  Hard links/symlinks
+   are active in an isolated tree.
 5. **Real-device integration**: MBR and GPT partition scan (protective MBR,
    primary GPT header/entry CRC, type-GUID mapping, 32-volume cap), mounting
    FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery and 4Kn
