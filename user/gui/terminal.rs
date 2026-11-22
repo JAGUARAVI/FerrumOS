@@ -312,6 +312,10 @@ impl Term {
             self.write_line(b"  help              this text", C_TEXT);
             self.write_line(b"  ls [path]         list a directory (default /)", C_TEXT);
             self.write_line(b"  cat <file>        print a text file", C_TEXT);
+            self.write_line(b"  mv <src> <dst>    rename/move a file or directory", C_TEXT);
+            self.write_line(b"  rm <path>         remove a file or empty directory", C_TEXT);
+            self.write_line(b"  mkdir <path>      create a directory", C_TEXT);
+            self.write_line(b"  touch <path>      create an empty file", C_TEXT);
             self.write_line(b"  run <program>     run an ELF, capture its output", C_TEXT);
             self.write_line(b"  mem               memory + framebuffer stats", C_TEXT);
             self.write_line(b"  ps                process table", C_TEXT);
@@ -325,6 +329,14 @@ impl Term {
             self.cmd_ls(rest);
         } else if util::eq_ci(cmd, b"cat") || util::eq_ci(cmd, b"type") {
             self.cmd_cat(rest);
+        } else if util::eq_ci(cmd, b"mv") || util::eq_ci(cmd, b"rename") {
+            self.cmd_mv(rest);
+        } else if util::eq_ci(cmd, b"rm") || util::eq_ci(cmd, b"unlink") {
+            self.cmd_rm(rest);
+        } else if util::eq_ci(cmd, b"mkdir") {
+            self.cmd_mkdir(rest);
+        } else if util::eq_ci(cmd, b"touch") {
+            self.cmd_touch(rest);
         } else if util::eq_ci(cmd, b"run") || util::eq_ci(cmd, b"exec") {
             self.cmd_run(rest);
         } else if util::eq_ci(cmd, b"mem") || util::eq_ci(cmd, b"free") {
@@ -431,6 +443,85 @@ impl Term {
         }
         self.newline();
         crate::close(fd);
+    }
+
+    fn cmd_mv(&mut self, rest: &[u8]) {
+        let (src, dst) = util::split_cmd(rest);
+        if src.is_empty() || dst.is_empty() {
+            self.write_line(b"usage: mv <src> <dst>", C_DIM);
+            return;
+        }
+        let mut sp = [0u8; 128];
+        let mut dp = [0u8; 128];
+        let sn = util::normalize_path(src, &mut sp);
+        let dn = util::normalize_path(dst, &mut dp);
+        let r = crate::rename(&sp[..sn], &dp[..dn]);
+        if r == 0 {
+            self.line_fmt(
+                C_OK,
+                format_args!(
+                    "mv: {} -> {}",
+                    core::str::from_utf8(&sp[..sn]).unwrap_or("?"),
+                    core::str::from_utf8(&dp[..dn]).unwrap_or("?")
+                ),
+            );
+        } else {
+            self.line_fmt(C_ERR, format_args!("mv: failed ({})", r));
+        }
+    }
+
+    fn cmd_rm(&mut self, rest: &[u8]) {
+        let mut p = [0u8; 128];
+        let n = util::normalize_path(rest, &mut p);
+        if n <= 1 {
+            self.write_line(b"usage: rm <path>", C_DIM);
+            return;
+        }
+        let r = crate::unlink(&p[..n]);
+        if r == 0 {
+            self.line_fmt(
+                C_OK,
+                format_args!("rm: {}", core::str::from_utf8(&p[..n]).unwrap_or("?")),
+            );
+        } else {
+            self.line_fmt(C_ERR, format_args!("rm: failed ({})", r));
+        }
+    }
+
+    fn cmd_mkdir(&mut self, rest: &[u8]) {
+        let mut p = [0u8; 128];
+        let n = util::normalize_path(rest, &mut p);
+        if n <= 1 {
+            self.write_line(b"usage: mkdir <path>", C_DIM);
+            return;
+        }
+        let r = crate::mkdir(&p[..n]);
+        if r == 0 {
+            self.line_fmt(
+                C_OK,
+                format_args!("mkdir: {}", core::str::from_utf8(&p[..n]).unwrap_or("?")),
+            );
+        } else {
+            self.line_fmt(C_ERR, format_args!("mkdir: failed ({})", r));
+        }
+    }
+
+    fn cmd_touch(&mut self, rest: &[u8]) {
+        let mut p = [0u8; 128];
+        let n = util::normalize_path(rest, &mut p);
+        if n <= 1 {
+            self.write_line(b"usage: touch <path>", C_DIM);
+            return;
+        }
+        let r = crate::write_file(&p[..n], b"");
+        if r >= 0 {
+            self.line_fmt(
+                C_OK,
+                format_args!("touch: {}", core::str::from_utf8(&p[..n]).unwrap_or("?")),
+            );
+        } else {
+            self.line_fmt(C_ERR, format_args!("touch: failed ({})", r));
+        }
     }
 
     fn cmd_run(&mut self, rest: &[u8]) {

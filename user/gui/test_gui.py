@@ -763,12 +763,30 @@ def run(args) -> int:
         note(f"  terminal changed pixels={diff}")
         check(diff > 400, "run /bin/hello output appears in the terminal")
 
+        before = d.px
+        d.keys("touch /tmp/gui-mv\n")
+        d.keys("mv /tmp/gui-mv /tmp/gui-mv2\n")
+        d.keys("mkdir /tmp/guidir\n")
+        d.keys("ls /tmp\n")
+        d.keys("rm /tmp/gui-mv2\n")
+        d.keys("rm /tmp/guidir\n")
+        diff = d.wait_region_change(before, (tx, ty, tx + tw, ty + th), 400, timeout=15)
+        shot("gui-05b-terminal-fs")
+        note(f"  terminal filesystem commands changed pixels={diff}")
+        check(diff > 400, "GUI terminal touch/mv/mkdir/rm produced output")
+
         d.keys("dump\n")
         dumped = sess.serial.read_until(b"scrollback mirrored", timeout=30).decode("latin-1", "replace")
         check("help" in dumped, "terminal transcript reached serial (prompt)")
         check("Commands" in dumped and "cat <file>" in dumped, "help text captured end-to-end")
         check("hello from userland" in dumped, "run /bin/hello output captured through the pipe")
         check("hello: done" in dumped, "child process exit observed")
+        check("mv: /tmp/gui-mv -> /tmp/gui-mv2" in dumped,
+              "GUI terminal mv used SYS_RENAME")
+        check("mkdir: /tmp/guidir" in dumped,
+              "GUI terminal mkdir created a directory")
+        check("rm: /tmp/gui-mv2" in dumped and "rm: /tmp/guidir" in dumped,
+              "GUI terminal rm removed a file and an empty directory")
 
         # --- taskbar: focus the background window ---------------------------
         before = d.px
