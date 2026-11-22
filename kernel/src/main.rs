@@ -29,6 +29,7 @@ mod ffs2;
 mod ffs2_rw;
 mod font;
 mod gdt;
+mod hda;
 mod heap;
 mod idt;
 mod initrd;
@@ -254,6 +255,11 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     // virtio-gpu is optional: without it the VBE console/desktop path is
     // untouched and devtmpfs simply has no /dev/dri/card0.
     drm::init();
+
+    // Intel HDA is likewise optional.  It runs before vfs::init so devtmpfs
+    // can decide whether /dev/audio exists; a missing or unusable controller
+    // leaves the node out and boot continues.
+    hda::init();
 
     match unsafe { vfs::init() } {
         Ok(()) => kprintln!(

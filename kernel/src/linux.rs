@@ -503,13 +503,14 @@ pub unsafe fn build_low_pml4() -> Option<u64> {
         p4.entries[256] = kp4.entries[256];
         // Driver MMIO windows live in the kernel's high half
         // (e1000 0xFFFF_C000..., xHCI 0xFFFF_C100..., NVMe 0xFFFF_C200...,
-        // AHCI 0xFFFF_C300..., virtio-gpu 0xFFFF_C400..., one PML4 slot per
-        // 512 GiB).  The PIT polls virtio-input and xHCI while a Linux task's
-        // PML4 is loaded, and virtio-gpu commands run in Linux syscalls, so
+        // AHCI 0xFFFF_C300..., virtio-gpu 0xFFFF_C400..., Intel HDA
+        // 0xFFFF_C500..., one PML4 slot per 512 GiB).  The PIT polls
+        // virtio-input and xHCI while a Linux task's PML4 is loaded,
+        // virtio-gpu commands and /dev/audio writes run in Linux syscalls, so
         // those supervisor mappings must exist in every Linux address space.
         // The leaf PTEs are supervisor-only; U/S at the upper levels alone does
         // not make the MMIO reachable from ring 3.
-        for i in 384..=392usize {
+        for i in 384..=394usize {
             p4.entries[i] = kp4.entries[i];
         }
     }

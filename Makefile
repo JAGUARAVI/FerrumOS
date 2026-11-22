@@ -79,7 +79,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native
+        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-audio
 
 # ---- primary targets -----------------------------------------------------
 
@@ -372,6 +372,14 @@ test-native-linux: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 test-drm: $(BIOS_IMG) hostfs
 	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
 	@set -eu; python3 tests/drm/drm_test.py
+
+# Intel HDA playback: codec CORB/RIRB enumeration, one 48 kHz S16LE stereo
+# stream, /dev/audio through the native ABI, and QEMU's WAV backend as the
+# independent capture oracle.  A second boot proves the node disappears when
+# the controller is absent.
+test-audio: $(BIOS_IMG)
+	@echo "== Intel HDA audio M1 test (q35, intel-hda, WAV capture)"
+	@set -eu; python3 tests/audio/audio_test.py
 
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
@@ -669,6 +677,7 @@ help:
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
+	@echo "  make test-audio    Intel HDA M1: /dev/audio tone + QEMU WAV capture"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"

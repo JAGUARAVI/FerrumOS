@@ -24,6 +24,7 @@ pub const ROLE_CONSOLE: u8 = 7;
 pub const ROLE_PTMX: u8 = 8;
 pub const ROLE_EVDEV: u8 = 9;
 pub const ROLE_DRM: u8 = 10;
+pub const ROLE_AUDIO: u8 = 11;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
@@ -48,7 +49,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 16] = [
+const DEVICES: [DevInfo; 17] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -65,9 +66,14 @@ const DEVICES: [DevInfo; 16] = [
     DevInfo { name: "event4", parent: PARENT_INPUT, major: 13, minor: 68, mode: 0o20666, role: ROLE_EVDEV, evdev: 4 },
     DevInfo { name: "event5", parent: PARENT_INPUT, major: 13, minor: 69, mode: 0o20666, role: ROLE_EVDEV, evdev: 5 },
     DevInfo { name: "card0", parent: PARENT_DRI, major: 226, minor: 0, mode: 0o20666, role: ROLE_DRM, evdev: NO_EV },
+    // Playback-only raw PCM; the 14:4 number follows the conventional
+    // /dev/audio assignment but no OSS ioctl surface is implemented.
+    DevInfo { name: "audio", parent: PARENT_DEV, major: 14, minor: 4, mode: 0o20666, role: ROLE_AUDIO, evdev: NO_EV },
 ];
 
-const _: () = assert!(FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 == DEVICES.len());
+const _: () = assert!(
+    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 == DEVICES.len()
+);
 
 pub fn info(id: u8) -> Option<&'static DevInfo> {
     DEVICES.get(id as usize)
@@ -133,6 +139,9 @@ pub fn populate() -> Result<(), &'static str> {
         if d.role == ROLE_DRM && !crate::drm::present() {
             continue;
         }
+        if d.role == ROLE_AUDIO && !crate::hda::present() {
+            continue;
+        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
@@ -162,6 +171,7 @@ pub fn readiness(id: u8, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_PTMX => (false, false, false),
         ROLE_EVDEV => (crate::evdev::pending(d.evdev, offset), false, false),
         ROLE_DRM => (false, false, false),
+        ROLE_AUDIO => (false, crate::hda::writable(), false),
         _ => (false, false, false),
     })
 }
@@ -312,6 +322,15 @@ pub unsafe fn read(
                 crate::linux::block_ticks(2);
             }
         }
+        ROLE_AUDIO => {
+            // Playback only: there is no ADC/capture path yet.  A zero-length
+            // read is still a valid no-op, matching the other devices.
+            if len == 0 {
+                0
+            } else {
+                EINVAL
+            }
+        }
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -332,6 +351,13 @@ pub unsafe fn write(id: u8, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
         ROLE_RANDOM | ROLE_URANDOM => EACCES,
         ROLE_CONSOLE => crate::linux::console_write(pml4, ptr, len),
         ROLE_EVDEV => EINVAL,
+        ROLE_AUDIO => {
+            if len == 0 {
+                0
+            } else {
+                crate::hda::write_user(pml4, ptr, len)
+            }
+        }
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
