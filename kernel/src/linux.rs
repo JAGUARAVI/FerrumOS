@@ -1570,7 +1570,6 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                 }
             }
             FD_TIMERFD | FD_EPOLL => EINVAL as i64,
-            FD_NULL | FD_ZERO | FD_RANDOM => len as i64,
             _ => EBADF as i64,
         };
         fdtable::open_put(open);
@@ -1901,19 +1900,6 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
                         }
                     }
                 }
-            }
-            FD_NULL => 0,
-            FD_ZERO => {
-                let n = len.min(65536);
-                let zeros = alloc::vec![0u8; n];
-                if write_user(pml4, ptr, &zeros).is_err() { EFAULT as i64 } else { n as i64 }
-            }
-            FD_RANDOM => {
-                let n = len.min(65536);
-                let mut data = alloc::vec![0u8; n];
-                let mut x = crate::pit::tsc() ^ 0x9E37_79B9_7F4A_7C15;
-                for b in data.iter_mut() { x ^= x << 13; x ^= x >> 7; x ^= x << 17; *b = x as u8; }
-                if write_user(pml4, ptr, &data).is_err() { EFAULT as i64 } else { n as i64 }
             }
             FD_TIMERFD => {
                 if len < 8 {
@@ -2623,11 +2609,6 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         return ENOENT as i64;
     }
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
-    if path == "/dev/null" { return install_kind(FD_NULL, 0, 0, status, ce); }
-    if path == "/dev/zero" { return install_kind(FD_ZERO, 0, 0, status, ce); }
-    if path == "/dev/urandom" || path == "/dev/random" {
-        return install_kind(FD_RANDOM, 0, 0, status, ce);
-    }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
         return install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
@@ -3275,10 +3256,6 @@ fn sys_read_file(r: &LinuxRegs, explicit_offset: Option<u64>) -> i64 {
     unsafe { fdtable::open_put(open) };
     ret
 }
-
-const FD_NULL: u8 = 0x13;
-const FD_ZERO: u8 = 0x14;
-const FD_RANDOM: u8 = 0x15;
 
 unsafe fn make_proc_file(path: &str, data: &[u8]) -> Option<u16> {
     let parent = match path.rfind('/') { Some(i) if i > 0 => &path[..i], _ => "/" };
