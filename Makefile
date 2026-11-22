@@ -75,7 +75,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
-        test-ptyjob test-dash-job test-bash-plugins \
+        test-ptyjob test-dash-job test-exec test-native-linux test-bash-plugins \
         bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
 
 # ---- primary targets -----------------------------------------------------
@@ -335,6 +335,17 @@ test-evdev: $(BIOS_IMG) hostfs
 test-nativeapi: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native file API (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeapi/native_file_test.py
+
+# Native in-place SYS_EXEC: failure atomicity, argv/envp, fd CLOEXEC handling.
+test-exec: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native in-place exec (BIOS + UEFI)"
+	@set -eu; python3 tests/exec/exec_test.py
+
+# Native parent -> Linux ABI child bridge: static glibc, static fixture,
+# dynamic dash through ld.so, explicit stdio pipes, wait and kill.
+test-native-linux: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
+	@echo "== native -> Linux spawn bridge (BIOS + UEFI)"
+	@set -eu; python3 tests/exec/native_linux_test.py
 
 test-drm: $(BIOS_IMG) hostfs
 	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
@@ -605,6 +616,8 @@ help:
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
+	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
+	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"
 	@echo "  make test-security security regression (K-01..K-04)"
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"

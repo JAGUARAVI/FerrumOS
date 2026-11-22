@@ -116,14 +116,27 @@ isr128:
     jz 1f
     swapgs
 
-    /* dispatch_native(nr, a, b, c, d, e) */
+    /* dispatch_native(nr, a, b, c, d, e, &rip, &rsp, &rflags)
+     *
+     * The three frame-slot pointers let SYS_EXEC rewrite the return target
+     * in place.  They are kernel stack addresses and survive the CR3 switch
+     * because the kernel stack is identity mapped in every address space.
+     * Three stack arguments keep rsp 16-byte aligned at the call. */
     mov rdi, rax
     mov rsi, [rsp + 32]
     mov rdx, [rsp + 24]
     mov rcx, [rsp + 16]
     mov r8,  [rsp + 56]
     mov r9,  [rsp + 40]
+    lea r10, [rsp + 72]
+    lea r11, [rsp + 96]
+    lea rax, [rsp + 88]
+    sub rsp, 32
+    mov [rsp], r10
+    mov [rsp + 8], r11
+    mov [rsp + 16], rax
     call dispatch_native
+    add rsp, 32
     mov [rsp], rax
     jmp 2f
 1:

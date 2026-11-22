@@ -48,10 +48,10 @@ stack guard, and anonymous mappings stop below the vDSO page. `munmap` also reje
 the page cannot be unmapped through the native ABI.
 
 Entry state: `RDI`=argc, `RSI`=&argv[0], `RSP` 16-byte aligned pointing at
-`argc`, then `argv[]`, NULL, `envp[]`, NULL.  `SYS_SPAWN_EX` fills `envp`;
-legacy `SYS_SPAWN` and the kernel shell pass an empty environment (one NULL
-terminator).  `user/userlib.rs` parses both and exposes `env_count()` /
-`env_get(i)`.
+`argc`, then `argv[]`, NULL, `envp[]`, NULL.  `SYS_SPAWN_EX`, `SYS_EXEC`
+and `SYS_SPAWN_LINUX` fill `envp`; legacy `SYS_SPAWN` and the kernel shell
+pass an empty environment (one NULL terminator).  `user/userlib.rs` exposes
+indexed `env_count()` / `env_get(i)` and name lookup `env_lookup(name)`.
 
 ## Native vDSO page
 
@@ -150,6 +150,8 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 53 | readlink | path/len, buffer, size | bytes copied (no NUL) / negative errno |
 | 54 | dup2 | oldfd, newfd | newfd / negative errno |
 | 55 | spawn_ex | `SpawnReq*` | pid / negative errno |
+| 56 | exec | `ExecReq*` | does not return on success / negative errno |
+| 57 | spawn_linux | `SpawnLinuxReq*` | Linux-ABI child pid / negative errno |
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400`,
@@ -249,7 +251,21 @@ struct MountInfo {              // 112 bytes
     u8 rw; u8 _pad[2]; u32 refs;
     u64 free_bytes, total_bytes;
 };
+struct ExecString { u64 ptr, len; };                      // 16 bytes
+struct ExecReq {                                          // 56 bytes (4 pad)
+    u64 path_ptr, path_len, argv_ptr, argc, envp_ptr, envc;
+    u32 flags;                                            // padding ignored
+};
+struct SpawnLinuxReq {                                    // 64 bytes
+    u64 path_ptr, path_len, argv_ptr, argc, envp_ptr, envc;
+    i32 stdin_fd, stdout_fd, stderr_fd; u32 flags;
+};
 ```
+
+`ExecReq`/`SpawnLinuxReq` limit `argc`/`envc` to 64 and each string to 4096
+bytes.  `SpawnLinuxReq` stdio fields are parent fd numbers; -1 inherits.
+See `docs/NATIVE_EXEC.md` for the in-place exec contract and the native →
+Linux child bridge.
 
 Process states in `PsEntry`: 1 ready, 2 running, 3 blocked, 4 sleeping,
 5 zombie.
@@ -277,8 +293,10 @@ graphical path.
   must lie inside the user window and be mapped; otherwise `EFAULT`.
 * User pages are NX except executable image pages; SMEP/SMAP/NX are enabled
   when the CPU supports them.
-* There is no `fork`, `execve`, or demand paging; spawn is the
-  process-creation primitive and `brk`/`mmap` are the memory primitives.
+* There is no native `fork`, `vfork` or demand paging.  `spawn` (15) creates a
+  native child, `exec` (56) replaces the caller's image in place, and
+  `spawn_linux` (57) creates a Linux-ABI child from a native process; see
+  `docs/NATIVE_EXEC.md`.  `brk`/`mmap` are the memory primitives.
   IPv4/TCP/UDP are available through syscalls 33-38; mount management is
   39-41 and rename is 42.
 * Native `write` (nr 1) serves fds 0/1/2, pipes and sockets; regular files use

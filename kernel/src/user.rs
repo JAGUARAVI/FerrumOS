@@ -16,6 +16,12 @@ pub const USER_MMAP_BASE: u64 = USER_BASE + 0x01FF_F000; // 32 MiB - 4 KiB (32 M
 pub const USER_MMAP_LIMIT: u64 = USER_VDSO_BASE; // reserve the vDSO page
 pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
 
+/// Native `SYS_EXEC`/`SYS_SPAWN_LINUX` request limits.  These are also the
+/// limits of the Linux `execve` string-vector reader, so a request can never
+/// make the kernel allocate more than 64 * 4096 bytes of argument data.
+pub const EXEC_MAX_STRINGS: usize = 64;
+pub const EXEC_MAX_STRING_LEN: usize = 4096;
+
 /// Read-only native vDSO page, mapped at `USER_BASE + 64 MiB - 4 KiB` in
 /// every native task.  The stack ends at 30 MiB and mmap grows from 32 MiB up
 /// to (but not including) this page, so neither `brk` nor `mmap` can return
@@ -271,22 +277,22 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Spawn an ELF with an empty environment.  Kept for the kernel shell and
-/// older userland; `spawn_env` is the argv/envp-capable primitive behind
-/// `SYS_SPAWN_EX`.
-pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> {
-    spawn_env(path, args, &[], parent)
+/// A loaded native ELF image plus the initial user stack and vDSO page.
+/// `spawn_env` publishes it into a new task; `exec_current` installs it into
+/// the calling task in place.
+pub struct NativeImage {
+    pub pml4: u64,
+    pub entry: u64,
+    pub rsp: u64,
+    pub brk: u64,
+    pub vdso_pa: u64,
+    pub argc: u64,
+    pub argv_base: u64,
 }
 
-/// Spawn an ELF from the VFS with argv and envp. Returns the pid or a negative
-/// errno.  At most 64 arguments and 64 environment strings are accepted; the
-/// strings must fit in the 2 MiB user stack.
-pub unsafe fn spawn_env(
-    path: &str,
-    args: &[&str],
-    env: &[&str],
-    parent: u32,
-) -> Result<u32, i32> {
+/// Copy an executable from the VFS into a kernel heap buffer.  Files may live
+/// in the initrd (a contiguous slice) or on FerrumFS (block-backed).
+unsafe fn read_image_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match vfs::lookup_result(path) {
         Ok(i) => i,
         Err(crate::mount::Error::Access) => return Err(-13),
@@ -303,14 +309,12 @@ pub unsafe fn spawn_env(
             _ => -13,
         });
     }
-    // Files may live in the initrd (contiguous slice) or on FerrumFS
-    // (block-backed); copy either kind into a heap buffer for the loader.
     let mut file: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     let size = vfs::size(idx);
     if size == 0 || size > 16 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
-    // A user can spawn a large image while the PMM is nearly exhausted;
+    // A user can spawn/exec a large image while the PMM is nearly exhausted;
     // surface ENOMEM instead of letting the infallible allocator panic.
     if file.try_reserve_exact(size).is_err() {
         return Err(ENOMEM);
@@ -327,8 +331,97 @@ pub unsafe fn spawn_env(
     if got != size {
         return Err(EIO);
     }
+    Ok(file)
+}
+
+/// Build the native initial stack.  The layout is
+///
+/// ```text
+/// [argc][argv0..argvN-1][NULL][envp0..envpM-1][NULL][strings...]
+/// ```
+///
+/// This is the historical argc/argv layout plus an envp vector between the
+/// argv NULL terminator and the strings.  Old binaries that only walk argv
+/// keep working because they stop at the first NULL; `env_get` in
+/// `user/userlib.rs` starts after that NULL.
+unsafe fn build_native_stack(
+    pml4: u64,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<(u64, u64, u64), i32> {
+    let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
+    let argc = argv.len().min(EXEC_MAX_STRINGS);
+    let envc = envp.len().min(EXEC_MAX_STRINGS);
+    let mut argv_ptrs = [0u64; EXEC_MAX_STRINGS];
+    let mut env_ptrs = [0u64; EXEC_MAX_STRINGS];
+    let mut sp = USER_STACK_TOP - 0x200;
+
+    for i in (0..envc).rev() {
+        let bytes = envp[i];
+        if bytes.len() > EXEC_MAX_STRING_LEN {
+            return Err(EINVAL);
+        }
+        sp = match sp.checked_sub(bytes.len() as u64 + 1) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        if sp < stack_bottom {
+            return Err(EINVAL);
+        }
+        copy_to_user(pml4, sp, bytes)?;
+        copy_to_user(pml4, sp + bytes.len() as u64, &[0u8; 1])?;
+        env_ptrs[i] = sp;
+    }
+    for i in (0..argc).rev() {
+        let bytes = argv[i];
+        if bytes.len() > EXEC_MAX_STRING_LEN {
+            return Err(EINVAL);
+        }
+        sp = match sp.checked_sub(bytes.len() as u64 + 1) {
+            Some(v) => v,
+            None => return Err(EINVAL),
+        };
+        if sp < stack_bottom {
+            return Err(EINVAL);
+        }
+        copy_to_user(pml4, sp, bytes)?;
+        copy_to_user(pml4, sp + bytes.len() as u64, &[0u8; 1])?;
+        argv_ptrs[i] = sp;
+    }
+
+    sp &= !15u64;
+    let zero8 = [0u8; 8];
+    sp -= 8;
+    copy_to_user(pml4, sp, &zero8)?; // envp NULL terminator
+    for i in (0..envc).rev() {
+        sp -= 8;
+        copy_to_user(pml4, sp, &env_ptrs[i].to_le_bytes())?;
+    }
+    let mut argv_base = sp;
+    sp -= 8;
+    copy_to_user(pml4, sp, &zero8)?; // argv NULL terminator
+    for i in (0..argc).rev() {
+        sp -= 8;
+        copy_to_user(pml4, sp, &argv_ptrs[i].to_le_bytes())?;
+        argv_base = sp;
+    }
+    sp -= 8;
+    copy_to_user(pml4, sp, &(argc as u64).to_le_bytes())?;
+    Ok((sp, argv_base, argc as u64))
+}
+
+/// Load a native ET_EXEC into a fresh native address space using the same
+/// rules as `spawn`.  No task state is changed and no old address space is
+/// touched; the caller owns `NativeImage::pml4` on success and must destroy
+/// it if it decides not to install it.
+pub unsafe fn build_native_image(
+    file: &[u8],
+    path: &str,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<NativeImage, i32> {
     let pml4 = new_address_space().ok_or(ENOMEM)?;
-    let loaded = match elf::load(pml4, &file) {
+    let loaded = match elf::load(pml4, file) {
         Ok(l) => l,
         Err(e) => {
             destroy_address_space(pml4);
@@ -340,8 +433,6 @@ pub unsafe fn spawn_env(
         destroy_address_space(pml4);
         return Err(e);
     }
-    // Read-only native vDSO page; the wrappers in user/userlib.rs read it
-    // without trapping.  Reserve it before the child can run.
     let vdso_pa = match map_vdso(pml4) {
         Ok(pa) => pa,
         Err(e) => {
@@ -349,103 +440,145 @@ pub unsafe fn spawn_env(
             return Err(e);
         }
     };
+    let (rsp, argv_base, argc) = match build_native_stack(pml4, argv, envp) {
+        Ok(v) => v,
+        Err(e) => {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+    };
+    let _ = path;
+    Ok(NativeImage {
+        pml4,
+        entry: loaded.entry,
+        rsp,
+        brk: loaded.brk,
+        vdso_pa,
+        argc,
+        argv_base,
+    })
+}
 
-    let mut sp = USER_STACK_TOP - 0x200;
-    let argc = args.len().min(64);
-    let envc = env.len().min(64);
-    let mut argv_ptrs = [0u64; 64];
-    let mut envp_ptrs = [0u64; 64];
-    for i in (0..envc).rev() {
-        let bytes = env[i].as_bytes();
-        sp -= bytes.len() as u64 + 1;
-        if sp < stack_bottom {
-            destroy_address_space(pml4);
-            return Err(EINVAL);
-        }
-        if let Err(e) = copy_to_user(pml4, sp, bytes) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-        let zero = [0u8; 1];
-        if let Err(e) = copy_to_user(pml4, sp + bytes.len() as u64, &zero) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-        envp_ptrs[i] = sp;
+/// Spawn a native ELF with an explicit argv/envp.  `args`/`env` are bounded
+/// byte strings already validated by the syscall layer; this function also
+/// enforces the bounds for in-kernel callers.
+pub unsafe fn spawn_env(
+    path: &str,
+    args: &[&[u8]],
+    env: &[&[u8]],
+    parent: u32,
+) -> Result<u32, i32> {
+    if args.len() > EXEC_MAX_STRINGS || env.len() > EXEC_MAX_STRINGS {
+        return Err(EINVAL);
     }
-    for i in (0..argc).rev() {
-        let bytes = args[i].as_bytes();
-        sp -= bytes.len() as u64 + 1;
-        if sp < stack_bottom {
-            destroy_address_space(pml4);
-            return Err(EINVAL);
-        }
-        if let Err(e) = copy_to_user(pml4, sp, bytes) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-        let zero = [0u8; 1];
-        if let Err(e) = copy_to_user(pml4, sp + bytes.len() as u64, &zero) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-        argv_ptrs[i] = sp;
-    }
-    sp &= !7u64;
-    let zero8 = [0u8; 8];
-    sp -= 8;
-    if let Err(e) = copy_to_user(pml4, sp, &zero8) {
-        destroy_address_space(pml4);
-        return Err(e);
-    } // envp terminator
-    for i in (0..envc).rev() {
-        sp -= 8;
-        if let Err(e) = copy_to_user(pml4, sp, &envp_ptrs[i].to_le_bytes()) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-    }
-    sp -= 8;
-    if let Err(e) = copy_to_user(pml4, sp, &zero8) {
-        destroy_address_space(pml4);
-        return Err(e);
-    } // argv terminator
-    let mut argv_base = sp;
-    for i in (0..argc).rev() {
-        sp -= 8;
-        if let Err(e) = copy_to_user(pml4, sp, &argv_ptrs[i].to_le_bytes()) {
-            destroy_address_space(pml4);
-            return Err(e);
-        }
-        argv_base = sp;
-    }
-    sp -= 8;
-    if let Err(e) = copy_to_user(pml4, sp, &(argc as u64).to_le_bytes()) {
-        destroy_address_space(pml4);
-        return Err(e);
-    }
-
+    let file = read_image_file(path)?;
+    let img = build_native_image(&file, path, args, env)?;
     let name = basename(path);
     let pid = match sched::create_user(
         name,
-        pml4,
-        loaded.entry,
-        sp,
-        loaded.brk,
+        img.pml4,
+        img.entry,
+        img.rsp,
+        img.brk,
         10,
         10,
         parent,
-        argc as u64,
-        argv_base,
+        img.argc,
+        img.argv_base,
     ) {
         Some(p) => p,
         None => {
-            destroy_address_space(pml4);
+            destroy_address_space(img.pml4);
             return Err(ENOMEM);
         }
     };
-    publish_vdso(pid, vdso_pa, parent);
+    publish_vdso(pid, img.vdso_pa, parent);
     Ok(pid)
+}
+
+/// Spawn an ELF from the VFS. Returns the pid or a negative errno.
+pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> {
+    let mut av: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
+    if av.try_reserve_exact(args.len()).is_err() {
+        return Err(ENOMEM);
+    }
+    for a in args {
+        av.push(a.as_bytes());
+    }
+    spawn_env(path, &av, &[], parent)
+}
+
+/// Replace the calling native task's image in place (`SYS_EXEC`).
+///
+/// Failure is atomic: the request is validated and the complete new image,
+/// descriptor table and PCID tag are allocated before any live task field is
+/// changed.  On success the task keeps its pid/tgid/parent/pgid/session,
+/// credentials, pinned CPU and non-`FD_CLOEXEC` descriptors; the old address
+/// space is freed and `brk`/`mmap` restart at the ABI bases.
+pub unsafe fn exec_current(
+    path: &str,
+    args: &[&[u8]],
+    env: &[&[u8]],
+) -> Result<(u64, u64), i32> {
+    if args.len() > EXEC_MAX_STRINGS || env.len() > EXEC_MAX_STRINGS {
+        return Err(EINVAL);
+    }
+    let cur = sched::current();
+    if cur.is_null() || (*cur).abi != 0 || (*cur).thread != 0 {
+        return Err(EINVAL);
+    }
+    let file = read_image_file(path)?;
+    let img = build_native_image(&file, path, args, env)?;
+
+    let oldtable = (*cur).fdtable;
+    let newtable = if oldtable.is_null() {
+        sched::fdtable::create()
+    } else {
+        sched::fdtable::copy_for_spawn(oldtable)
+    };
+    let Some(newtable) = newtable else {
+        destroy_address_space(img.pml4);
+        return Err(ENOMEM);
+    };
+    let Some(new_pcid) = vmm::pcid_assign(img.pml4) else {
+        sched::fdtable::put(newtable);
+        destroy_address_space(img.pml4);
+        return Err(ENOMEM);
+    };
+
+    // Point of no return.  Every operation below is infallible.
+    (*cur).fdtable = newtable;
+    if !oldtable.is_null() {
+        sched::fdtable::put(oldtable);
+    }
+    let old = (*cur).pml4;
+    (*cur).pml4 = img.pml4;
+    (*cur).pcid = new_pcid;
+    (*cur).entry = img.entry;
+    (*cur).user_stack = img.rsp;
+    (*cur).brk_start = img.brk;
+    (*cur).brk = img.brk;
+    (*cur).mmap_next = USER_MMAP_BASE;
+    (*cur).fb_mapped = false;
+    (*cur).fs_base = 0;
+    (*cur).gs_base = 0;
+    (*cur).clear_tid = 0;
+    (*cur).exit_sig = 0;
+    (*cur).stop_sig = 0;
+    (*cur).stop_unreported = 0;
+    (*cur).cont_unreported = 0;
+    (*cur).vfork_done = 0;
+    let name = basename(path).as_bytes();
+    (*cur).name = [0u8; 32];
+    let n = name.len().min(31);
+    let dst = core::ptr::addr_of_mut!((*cur).name) as *mut u8;
+    core::ptr::copy_nonoverlapping(name.as_ptr(), dst, n);
+    sched::reset_fpu_current();
+    sched::install_pml4(img.pml4, new_pcid);
+    vmm::pcid_release(old);
+    destroy_address_space(old);
+    publish_vdso((*cur).id, img.vdso_pa, (*cur).parent);
+    Ok((img.entry, img.rsp))
 }
 
 pub fn image_info(pid: u32) -> (u64, u64) {

@@ -522,34 +522,6 @@ pub unsafe fn argv_get(argc: usize, argv: *const *const u8, i: usize) -> Option<
     Some(core::slice::from_raw_parts(p, len))
 }
 
-/// Initial environment count passed by `SYS_SPAWN_EX`.  Programs started by
-/// the kernel shell legacy `run` path have zero entries.
-pub fn env_count() -> usize {
-    unsafe { ENVC }
-}
-
-/// Read one initial `NAME=VALUE` entry, or None.  The bytes live on the initial
-/// user stack for the lifetime of the process.
-pub fn env_get(i: usize) -> Option<&'static [u8]> {
-    unsafe {
-        if i >= ENVC || ENVP_PTR.is_null() {
-            return None;
-        }
-        let p = core::ptr::read_volatile(ENVP_PTR.add(i));
-        if p.is_null() {
-            return None;
-        }
-        let mut len = 0usize;
-        while len < 8192 {
-            if core::ptr::read_volatile(p.add(len)) == 0 {
-                break;
-            }
-            len += 1;
-        }
-        Some(core::slice::from_raw_parts(p, len))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // freestanding memory primitives
 // ---------------------------------------------------------------------------
@@ -768,11 +740,103 @@ mod entry {
     }
 }
 
-// Initial environment parsed from the kernel-built stack.  The kernel writes
-// [argc][argv...][NULL][envp...][NULL]; the native ABI historically passed no
-// environment, so a zero-envp stack leaves this null and `env_count()` zero.
-static mut ENVP_PTR: *const *const u8 = core::ptr::null();
-static mut ENVC: usize = 0;
+/// Pointer to the first envp slot, captured by `user_enter`.  The native
+/// stack layout is `[argc][argv...][NULL][envp...][NULL][strings]`, so this
+/// is `argv + argc + 1`.
+static mut ENVP: *const *const u8 = core::ptr::null();
+
+pub fn envp_ptr() -> *const *const u8 {
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(ENVP)) }
+}
+
+/// Number of environment strings captured at process entry.
+pub fn env_count() -> usize {
+    unsafe {
+        let p = envp_ptr();
+        if p.is_null() {
+            return 0;
+        }
+        let mut n = 0usize;
+        while n < EXEC_MAX_STRINGS {
+            if core::ptr::read_volatile(p.add(n)).is_null() {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+}
+
+/// Indexed environment access used by the native shell and its helpers.
+pub fn env_get(i: usize) -> Option<&'static [u8]> {
+    unsafe {
+        let p = envp_ptr();
+        if p.is_null() || i >= env_count() {
+            return None;
+        }
+        let s = core::ptr::read_volatile(p.add(i));
+        if s.is_null() {
+            return None;
+        }
+        let mut n = 0usize;
+        while n < EXEC_MAX_STRING_LEN
+            && core::ptr::read_volatile(s.add(n)) != 0
+        {
+            n += 1;
+        }
+        Some(core::slice::from_raw_parts(s, n))
+    }
+}
+
+/// Look up `NAME` in the environment passed by `SYS_EXEC`/`spawn`.  Returns
+/// the bytes after the first `=`.  Bounded to 64 entries and 4096 bytes, the
+/// same limits the kernel enforces.
+pub fn env_lookup(name: &[u8]) -> Option<&'static [u8]> {
+    unsafe {
+        let mut p = envp_ptr();
+        if p.is_null() {
+            return None;
+        }
+        for _ in 0..EXEC_MAX_STRINGS {
+            let s = core::ptr::read_volatile(p);
+            if s.is_null() {
+                return None;
+            }
+            let mut n = 0usize;
+            while n < EXEC_MAX_STRING_LEN {
+                let b = core::ptr::read_volatile(s.add(n));
+                if b == 0 || b == b'=' {
+                    break;
+                }
+                n += 1;
+            }
+            if n == name.len()
+                && n < EXEC_MAX_STRING_LEN
+                && core::ptr::read_volatile(s.add(n)) == b'='
+            {
+                let mut ok = true;
+                for (i, want) in name.iter().enumerate() {
+                    if core::ptr::read_volatile(s.add(i)) != *want {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let v = s.add(n + 1);
+                    let mut len = 0usize;
+                    while len < EXEC_MAX_STRING_LEN
+                        && core::ptr::read_volatile(v.add(len)) != 0
+                    {
+                        len += 1;
+                    }
+                    return Some(core::slice::from_raw_parts(v, len));
+                }
+            }
+            p = p.add(1);
+        }
+        None
+    }
+}
 
 /// Naked entry point.  The kernel enters with RDI=argc, RSI=argv, RSP -> argc.
 /// We pass the untouched stack pointer in RDX so the runtime can validate the
@@ -823,22 +887,12 @@ extern "C" fn user_enter(reg_argc: usize, reg_argv: *const *const u8, sp: *const
         }
         argc = n;
     }
-    if !argv.is_null() {
-        // Layout: [argc][argv0..argc-1][NULL][envp0..][NULL].
-        let envp = unsafe { argv.add(argc + 1) };
-        let mut e = 0usize;
-        while e < 4096 {
-            if unsafe { core::ptr::read_volatile(envp.add(e)) }.is_null() {
-                break;
-            }
-            e += 1;
-        }
-        if e < 4096 {
-            unsafe {
-                ENVP_PTR = envp;
-                ENVC = e;
-            }
-        }
+    unsafe {
+        ENVP = if argv.is_null() {
+            core::ptr::null()
+        } else {
+            argv.add(argc + 1)
+        };
     }
 
     let code = unsafe { entry::user_main(argc, argv) };
@@ -895,75 +949,51 @@ pub const SYS_CHOWN: usize = 50;
 pub const SYS_LINK: usize = 51;
 pub const SYS_SYMLINK: usize = 52;
 pub const SYS_READLINK: usize = 53;
-pub const SYS_DUP2: usize = 54;
-pub const SYS_SPAWN_EX: usize = 55;
+pub const SYS_EXEC: usize = 56;
+pub const SYS_SPAWN_LINUX: usize = 57;
 
-/// One argv/envp string for [`spawn_ex`].  Mirrors kernel `SpawnString`.
+/// Bounds enforced by the kernel for `SYS_EXEC`/`SYS_SPAWN_LINUX` vectors.
+pub const EXEC_MAX_STRINGS: usize = 64;
+pub const EXEC_MAX_STRING_LEN: usize = 4096;
+
+/// One `(pointer, length)` string in an exec/spawn request.  Strings do not
+/// need a NUL; the kernel copies exactly `len` bytes.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct SpawnString {
-    pub ptr: u64,
-    pub len: u64,
+pub struct ExecString {
+    pub ptr: usize,
+    pub len: usize,
 }
 
-/// `SYS_SPAWN_EX` request.  -1 in a stdio slot means "keep the inherited
-/// descriptor"; any other value names a descriptor in the caller.
+/// `SYS_EXEC` request.  `argv`/`envp` point at `ExecString` arrays.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct SpawnReq {
-    pub path_ptr: u64,
-    pub path_len: u64,
-    pub argv_ptr: u64,
-    pub argc: u64,
-    pub envp_ptr: u64,
-    pub envc: u64,
+pub struct ExecReq {
+    pub path_ptr: usize,
+    pub path_len: usize,
+    pub argv_ptr: usize,
+    pub argc: usize,
+    pub envp_ptr: usize,
+    pub envc: usize,
+    pub flags: u32,
+    /* trailing C padding */
+}
+
+/// `SYS_SPAWN_LINUX` request.  `stdin_fd`/`stdout_fd`/`stderr_fd` are parent
+/// fd numbers; -1 keeps the inherited descriptor.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpawnLinuxReq {
+    pub path_ptr: usize,
+    pub path_len: usize,
+    pub argv_ptr: usize,
+    pub argc: usize,
+    pub envp_ptr: usize,
+    pub envc: usize,
     pub stdin_fd: i32,
     pub stdout_fd: i32,
     pub stderr_fd: i32,
     pub flags: u32,
-}
-
-/// Spawn with up to 32 argv/envp strings and explicit child stdio.
-/// Unlike the legacy `spawn(path, stdout_fd)`, this passes the caller's
-/// environment and does not implicitly redirect stderr.
-pub fn spawn_ex(
-    path: &[u8],
-    argv: &[&[u8]],
-    envp: &[&[u8]],
-    stdin_fd: isize,
-    stdout_fd: isize,
-    stderr_fd: isize,
-) -> isize {
-    let mut args = [SpawnString { ptr: 0, len: 0 }; 32];
-    let mut envs = [SpawnString { ptr: 0, len: 0 }; 32];
-    let ac = argv.len().min(32);
-    let ec = envp.len().min(32);
-    for i in 0..ac {
-        args[i].ptr = argv[i].as_ptr() as u64;
-        args[i].len = argv[i].len() as u64;
-    }
-    for i in 0..ec {
-        envs[i].ptr = envp[i].as_ptr() as u64;
-        envs[i].len = envp[i].len() as u64;
-    }
-    let mut req = SpawnReq {
-        path_ptr: path.as_ptr() as u64,
-        path_len: path.len() as u64,
-        argv_ptr: args.as_ptr() as u64,
-        argc: ac as u64,
-        envp_ptr: envs.as_ptr() as u64,
-        envc: ec as u64,
-        stdin_fd: stdin_fd as i32,
-        stdout_fd: stdout_fd as i32,
-        stderr_fd: stderr_fd as i32,
-        flags: 0,
-    };
-    unsafe { syscall1(SYS_SPAWN_EX, &mut req as *mut SpawnReq as usize) }
-}
-
-/// `dup2`: duplicate `oldfd` onto `newfd`, closing the previous occupant.
-pub fn dup2(oldfd: usize, newfd: usize) -> isize {
-    unsafe { syscall2(SYS_DUP2, oldfd, newfd) }
 }
 pub const SYS_WRITE_FILE: usize = 31;
 pub const SYS_SHUTDOWN: usize = 32;
@@ -1160,6 +1190,62 @@ pub fn spawn(path: &[u8], stdout_fd: isize) -> isize {
             stdout_fd as usize,
         )
     }
+}
+
+/// Replace this process's image in place.  On success this does not return;
+/// on failure the old image, pid and descriptors are unchanged and a negative
+/// errno is returned.
+pub fn exec(path: &[u8], argv: &[ExecString], envp: &[ExecString]) -> isize {
+    let req = ExecReq {
+        path_ptr: path.as_ptr() as usize,
+        path_len: path.len(),
+        argv_ptr: argv.as_ptr() as usize,
+        argc: argv.len(),
+        envp_ptr: envp.as_ptr() as usize,
+        envc: envp.len(),
+        flags: 0,
+    };
+    unsafe { syscall1(SYS_EXEC, &req as *const ExecReq as usize) }
+}
+
+/// ABI v1 variant of [`exec`] for probes and pre-v2 binaries.  It must not be
+/// mixed with Linux `syscall` calls in a Linux-ABI task.
+pub fn exec_int80(path: &[u8], argv: &[ExecString], envp: &[ExecString]) -> isize {
+    let req = ExecReq {
+        path_ptr: path.as_ptr() as usize,
+        path_len: path.len(),
+        argv_ptr: argv.as_ptr() as usize,
+        argc: argv.len(),
+        envp_ptr: envp.as_ptr() as usize,
+        envc: envp.len(),
+        flags: 0,
+    };
+    unsafe { syscall1_int80(SYS_EXEC, &req as *const ExecReq as usize) }
+}
+
+/// Spawn a Linux x86_64 ABI child from this native process.  Stdio arguments
+/// are parent fd numbers (-1 = inherit); the child is a normal waitable pid.
+pub fn spawn_linux(
+    path: &[u8],
+    argv: &[ExecString],
+    envp: &[ExecString],
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+) -> isize {
+    let req = SpawnLinuxReq {
+        path_ptr: path.as_ptr() as usize,
+        path_len: path.len(),
+        argv_ptr: argv.as_ptr() as usize,
+        argc: argv.len(),
+        envp_ptr: envp.as_ptr() as usize,
+        envc: envp.len(),
+        stdin_fd,
+        stdout_fd,
+        stderr_fd,
+        flags: 0,
+    };
+    unsafe { syscall1(SYS_SPAWN_LINUX, &req as *const SpawnLinuxReq as usize) }
 }
 
 pub fn readdir(path: &[u8], out: &mut [Dirent]) -> isize {

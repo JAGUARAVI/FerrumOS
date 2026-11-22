@@ -61,8 +61,14 @@ const SYS_CHOWN: u64 = 50;
 const SYS_LINK: u64 = 51;
 const SYS_SYMLINK: u64 = 52;
 const SYS_READLINK: u64 = 53;
+/// Native `dup2` (shell ABI).
 const SYS_DUP2: u64 = 54;
+/// Native spawn with argv/envp/stdio (shell ABI).
 const SYS_SPAWN_EX: u64 = 55;
+/// Native in-place exec with argv/envp (`docs/NATIVE_EXEC.md`).
+const SYS_EXEC: u64 = 56;
+/// Native parent -> Linux x86_64 child bridge.
+const SYS_SPAWN_LINUX: u64 = 57;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -160,32 +166,6 @@ pub struct Stat {
     pub _pad: u32,
 }
 
-/// One UTF-8 argument or environment string for `SYS_SPAWN_EX`.
-/// The kernel copies at most 4096 bytes per string.
-#[repr(C)]
-pub struct SpawnString {
-    pub ptr: u64,
-    pub len: u64,
-}
-
-/// `SYS_SPAWN_EX` request.  `stdin_fd`/`stdout_fd`/`stderr_fd` name
-/// descriptors in the caller; -1 keeps the inherited descriptor.  The kernel
-/// duplicates the named description into the child's 0/1/2 slot, so the
-/// shell does not need a parent-side dup2 for external commands.
-#[repr(C)]
-pub struct SpawnReq {
-    pub path_ptr: u64,
-    pub path_len: u64,
-    pub argv_ptr: u64,
-    pub argc: u64,
-    pub envp_ptr: u64,
-    pub envc: u64,
-    pub stdin_fd: i32,
-    pub stdout_fd: i32,
-    pub stderr_fd: i32,
-    pub flags: u32,
-}
-
 #[repr(C)]
 pub struct MountInfo {
     pub point: [u8; 64],
@@ -196,6 +176,47 @@ pub struct MountInfo {
     pub refs: u32,
     pub free_bytes: u64,
     pub total_bytes: u64,
+}
+
+/// One bounded string in an `ExecReq`/`SpawnLinuxReq` vector.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecString {
+    pub ptr: u64,
+    pub len: u64,
+}
+
+/// `SYS_EXEC` (56).  `argv_ptr`/`envp_ptr` point at arrays of `ExecString`;
+/// `flags` must be zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ExecReq {
+    pub path_ptr: u64,
+    pub path_len: u64,
+    pub argv_ptr: u64,
+    pub argc: u64,
+    pub envp_ptr: u64,
+    pub envc: u64,
+    pub flags: u32,
+    /* trailing C padding */
+}
+
+/// `SYS_SPAWN_LINUX` (57).  Stdio fields are parent fd numbers; -1 leaves the
+/// inherited descriptor untouched.  Explicit descriptors are installed in
+/// the child as fd 0/1/2 before it can run.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpawnLinuxReq {
+    pub path_ptr: u64,
+    pub path_len: u64,
+    pub argv_ptr: u64,
+    pub argc: u64,
+    pub envp_ptr: u64,
+    pub envc: u64,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -224,15 +245,23 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
     }
     let ret = unsafe {
-        dispatch_raw(frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, 0)
+        dispatch_raw(
+            frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, 0,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        )
     };
     frame.rax = ret as u64;
     sched::preempt_point();
 }
 
-/// Lean entry used by the dedicated `int 0x80` path in `isr.s`.  The trap
-/// entry has already saved every register the native ABI preserves; this
-/// function only has to return the value for `rax`.
+/// Lean entry used by the dedicated `int 0x80` path in `isr.s` and by the
+/// native branch of the shared `syscall`/`sysretq` entry.  The last three
+/// arguments point at the saved user RIP, RSP and RFLAGS slots of the entry
+/// frame.  `SYS_EXEC` writes them so the return instruction enters the new
+/// image without a context switch; the pointers are zero for the legacy
+/// `interrupt_dispatch` path, which cannot exec.
 #[no_mangle]
 pub unsafe extern "C" fn dispatch_native(
     nr: u64,
@@ -241,6 +270,9 @@ pub unsafe extern "C" fn dispatch_native(
     c: u64,
     d: u64,
     e: u64,
+    rip_slot: *mut u64,
+    rsp_slot: *mut u64,
+    flags_slot: *mut u64,
 ) -> i64 {
     // ABI gate for the shared syscall/sysret entry.
     {
@@ -253,7 +285,7 @@ pub unsafe extern "C" fn dispatch_native(
     // for user tasks, and Linux syscalls already return without one.  Keeping
     // the paths identical makes the native/Linux comparison honest and saves
     // an atomic swap on every fast syscall.
-    dispatch_raw(nr, a, b, c, d, e, 0)
+    dispatch_raw(nr, a, b, c, d, e, 0, rip_slot, rsp_slot, flags_slot)
 }
 
 /// Shared native syscall body (docs/SYSCALL_ABI.md).  `e`/`f` cover the
@@ -267,6 +299,9 @@ unsafe fn dispatch_raw(
     d: u64,
     e: u64,
     _f: u64,
+    rip_slot: *mut u64,
+    rsp_slot: *mut u64,
+    flags_slot: *mut u64,
 ) -> i64 {
     {
         match nr {
@@ -360,6 +395,8 @@ unsafe fn dispatch_raw(
             SYS_READLINK => sys_readlink(a, b as usize, c, d as usize),
             SYS_DUP2 => sys_dup2(a as i32, b as i32),
             SYS_SPAWN_EX => sys_spawn_ex(a),
+            SYS_EXEC => sys_exec(a, rip_slot, rsp_slot, flags_slot),
+            SYS_SPAWN_LINUX => sys_spawn_linux(a),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -732,20 +769,17 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         if acc == O_RDONLY {
             return EACCES;
         }
-        // FerrumFS1/FAT32 have no partial truncate primitive.  Replacing the
-        // payload with an empty file is the same observable result and works
-        // on memfs, FFS2, FerrumFS1 and FAT32.
-        if let Err(e) = vfs::write_node_result(idx, &[]) {
+        if let Err(e) = vfs::truncate_node_result(idx, 0) {
             return crate::mount::errno(e);
         }
-    }
-    let table = sched::task_fdtable(sched::current());
-    if table.is_null() {
-        return ENOMEM;
     }
     let mut oflags = acc as u32;
     if flags & O_APPEND != 0 {
         oflags |= sched::fdtable::O_APPEND;
+    }
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        return ENOMEM;
     }
     let open = sched::fdtable::open_new(crate::pipe::FD_FILE, 0, idx, oflags);
     if open.is_null() {
@@ -877,6 +911,88 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
     pid as i64
 }
 
+/// Read a small `repr(C)` request value from user memory.  `read_user`
+/// validates every page, so an unmapped or kernel pointer returns EFAULT.
+unsafe fn read_user_value<T: Copy>(pml4: u64, ptr: u64) -> Result<T, i32> {
+    if ptr == 0 {
+        return Err(EFAULT as i32);
+    }
+    let mut value = MaybeUninit::<T>::uninit();
+    let bytes = core::slice::from_raw_parts_mut(
+        value.as_mut_ptr() as *mut u8,
+        core::mem::size_of::<T>(),
+    );
+    user::read_user(pml4, ptr, bytes)?;
+    Ok(value.assume_init())
+}
+
+/// Read an `ExecString[]` vector.  Bounds are enforced before allocation:
+/// at most 64 strings and at most 4096 bytes per string.
+unsafe fn read_exec_strings(
+    pml4: u64,
+    ptr: u64,
+    count: u64,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
+    if count > user::EXEC_MAX_STRINGS as u64 {
+        return Err(EINVAL as i32);
+    }
+    let n = count as usize;
+    let mut out: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(n).is_err() {
+        return Err(ENOMEM as i32);
+    }
+    if n == 0 {
+        return Ok(out);
+    }
+    if ptr == 0 {
+        return Err(EFAULT as i32);
+    }
+    for i in 0..n {
+        let elem = ptr
+            .checked_add((i * core::mem::size_of::<ExecString>()) as u64)
+            .ok_or(EFAULT as i32)?;
+        let es: ExecString = read_user_value(pml4, elem)?;
+        if es.len > user::EXEC_MAX_STRING_LEN as u64 {
+            return Err(EINVAL as i32);
+        }
+        let len = es.len as usize;
+        let mut s: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if s.try_reserve_exact(len).is_err() {
+            return Err(ENOMEM as i32);
+        }
+        s.resize(len, 0);
+        if len != 0 {
+            user::read_user(pml4, es.ptr, &mut s)?;
+        }
+        out.push(s);
+    }
+    Ok(out)
+}
+
+/// One argv/envp string for the shell `SYS_SPAWN_EX` request.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpawnString {
+    ptr: u64,
+    len: u64,
+}
+
+/// `SYS_SPAWN_EX` request (54/55 shell ABI).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpawnReq {
+    path_ptr: u64,
+    path_len: u64,
+    argv_ptr: u64,
+    argc: u64,
+    envp_ptr: u64,
+    envc: u64,
+    stdin_fd: i32,
+    stdout_fd: i32,
+    stderr_fd: i32,
+    flags: u32,
+}
+
 /// Map a caller descriptor into a child standard descriptor.  The child has
 /// already inherited the caller's table, so this is a `dup2` inside the child
 /// and does not mutate the parent.
@@ -898,7 +1014,9 @@ unsafe fn install_child_std(pid: u32, src_fd: i32, dst_fd: i32) -> Result<(), i6
     }
 }
 
-unsafe fn read_spawn_strings(pml4: u64, ptr: u64, count: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i64> {
+unsafe fn read_spawn_strings(
+    pml4: u64, ptr: u64, count: u64,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i64> {
     if count > 64 {
         return Err(EINVAL);
     }
@@ -938,10 +1056,6 @@ unsafe fn read_spawn_strings(pml4: u64, ptr: u64, count: u64) -> Result<alloc::v
 }
 
 /// `SYS_SPAWN_EX`: spawn with argv, envp and explicit child stdio.
-///
-/// This is the native shell's execute primitive.  It is additive: the
-/// historical `SYS_SPAWN` path is unchanged, and both share `user::spawn_env`
-/// and the same ELF loader/fd inheritance code.
 unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
     if req_ptr == 0 {
         return EFAULT;
@@ -971,28 +1085,16 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e,
     };
-    let mut argv = alloc::vec::Vec::new();
-    if argv.try_reserve_exact(argv_raw.len()).is_err() {
-        return ENOMEM;
-    }
-    for a in &argv_raw {
-        match core::str::from_utf8(a) {
-            Ok(s) => argv.push(s),
-            Err(_) => return EINVAL,
-        }
-    }
-    let mut envp = alloc::vec::Vec::new();
-    if envp.try_reserve_exact(envp_raw.len()).is_err() {
-        return ENOMEM;
-    }
-    for e in &envp_raw {
-        match core::str::from_utf8(e) {
-            Ok(s) => envp.push(s),
-            Err(_) => return EINVAL,
-        }
-    }
+    let av = match string_refs(&argv_raw) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let ev = match string_refs(&envp_raw) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
     let parent = sched::current_pid();
-    let pid = match user::spawn_env(path, &argv, &envp, parent) {
+    let pid = match user::spawn_env(path, &av, &ev, parent) {
         Ok(p) => p,
         Err(e) => return e as i64,
     };
@@ -1028,6 +1130,148 @@ unsafe fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
     match sched::fdtable::dup_to(table, oldfd, newfd, false, false) {
         Ok(fd) => fd as i64,
         Err(e) => fd_err(e),
+    }
+}
+
+fn string_refs(
+    strings: &[alloc::vec::Vec<u8>],
+) -> Result<alloc::vec::Vec<&[u8]>, i32> {
+    let mut out: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(strings.len()).is_err() {
+        return Err(ENOMEM as i32);
+    }
+    for s in strings {
+        out.push(s.as_slice());
+    }
+    Ok(out)
+}
+
+/// Copy a bounded native path from user memory.  Paths use the same 128-byte
+/// ceiling as `SYS_OPEN`; NUL bytes and invalid UTF-8 are rejected.
+unsafe fn read_exec_path(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, i32> {
+    if len == 0 || len >= 128 {
+        return Err(EINVAL as i32);
+    }
+    let mut path: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if path.try_reserve_exact(len as usize).is_err() {
+        return Err(ENOMEM as i32);
+    }
+    path.resize(len as usize, 0);
+    user::read_user(pml4, ptr, &mut path)?;
+    if path.contains(&0) {
+        return Err(EINVAL as i32);
+    }
+    Ok(path)
+}
+
+/// `SYS_EXEC` (56): replace the calling native task's image in place.
+unsafe fn sys_exec(
+    req_ptr: u64,
+    rip_slot: *mut u64,
+    rsp_slot: *mut u64,
+    flags_slot: *mut u64,
+) -> i64 {
+    if rip_slot.is_null() || rsp_slot.is_null() || flags_slot.is_null() {
+        // The legacy interrupt_dispatch path has no saved user frame to
+        // rewrite; native user code always reaches exec through syscall/int80.
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let req: ExecReq = match read_user_value(pml4, req_ptr) {
+        Ok(r) => r,
+        Err(e) => return e as i64,
+    };
+    if req.flags != 0 {
+        return EINVAL;
+    }
+    if req.argc > user::EXEC_MAX_STRINGS as u64 || req.envc > user::EXEC_MAX_STRINGS as u64 {
+        return EINVAL;
+    }
+    let path_buf = match read_exec_path(pml4, req.path_ptr, req.path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&path_buf) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let argv = match read_exec_strings(pml4, req.argv_ptr, req.argc) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let envp = match read_exec_strings(pml4, req.envp_ptr, req.envc) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let av = match string_refs(&argv) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let ev = match string_refs(&envp) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    match user::exec_current(path, &av, &ev) {
+        Ok((entry, rsp)) => {
+            // The return instruction (iretq or sysretq) consumes these saved
+            // frame slots, so no scheduler round trip is involved.
+            *rip_slot = entry;
+            *rsp_slot = rsp;
+            *flags_slot = 0x202;
+            0
+        }
+        Err(e) => e as i64,
+    }
+}
+
+/// `SYS_SPAWN_LINUX` (57): create a Linux-ABI child from a native parent.
+unsafe fn sys_spawn_linux(req_ptr: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let req: SpawnLinuxReq = match read_user_value(pml4, req_ptr) {
+        Ok(r) => r,
+        Err(e) => return e as i64,
+    };
+    if req.flags != 0 {
+        return EINVAL;
+    }
+    if req.stdin_fd < -1 || req.stdout_fd < -1 || req.stderr_fd < -1 {
+        return EINVAL;
+    }
+    if req.argc > user::EXEC_MAX_STRINGS as u64 || req.envc > user::EXEC_MAX_STRINGS as u64 {
+        return EINVAL;
+    }
+    let path_buf = match read_exec_path(pml4, req.path_ptr, req.path_len) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&path_buf) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let argv = match read_exec_strings(pml4, req.argv_ptr, req.argc) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let envp = match read_exec_strings(pml4, req.envp_ptr, req.envc) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let av = match string_refs(&argv) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let ev = match string_refs(&envp) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let file = match crate::linux::read_vfs_file(path) {
+        Ok(f) => f,
+        Err(e) => return e as i64,
+    };
+    let io = [req.stdin_fd, req.stdout_fd, req.stderr_fd];
+    match crate::linux::spawn_ex_io(&file, path, &av, &ev, sched::current_pid(), &io) {
+        Ok(pid) => pid as i64,
+        Err(e) => e as i64,
     }
 }
 

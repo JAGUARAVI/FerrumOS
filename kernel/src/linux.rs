@@ -357,7 +357,18 @@ linux_syscall_entry:
     mov rcx, [rsp + 24]
     mov r8,  [rsp + 32]
     mov r9,  [rsp + 40]
+    /* SYS_EXEC frame slots: saved user RIP [rsp+64], RSP [rsp+56],
+       RFLAGS [rsp+72].  Three stack arguments plus padding keep the call
+       16-byte aligned. */
+    lea r10, [rsp + 64]
+    lea r11, [rsp + 56]
+    lea rax, [rsp + 72]
+    sub rsp, 32
+    mov [rsp], r10
+    mov [rsp + 8], r11
+    mov [rsp + 16], rax
     call dispatch_native
+    add rsp, 32
     jmp 2f
 1:
     mov rdi, rsp
@@ -1032,6 +1043,186 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
     }
     cpu::restore_flags(flags);
     Ok(pid)
+}
+
+/// Install the child's stdio from the parent's descriptor numbers.  `opens`
+/// holds one temporary reference per explicit fd; a successfully installed
+/// slot takes ownership of that reference.  Unconsumed entries are released
+/// by the caller.
+unsafe fn install_child_stdio(
+    child: *mut sched::Task,
+    opens: &mut [*mut fdtable::OpenFile; 3],
+) -> Result<(), i32> {
+    let table = sched::task_fdtable(child);
+    if table.is_null() {
+        return Err(ENOMEM);
+    }
+    for target in 0..3usize {
+        let open = opens[target];
+        if open.is_null() {
+            continue;
+        }
+        match fdtable::install(table, target as i32, open, 0) {
+            Ok(()) => opens[target] = core::ptr::null_mut(),
+            Err(fdtable::FdError::NoMem) | Err(fdtable::FdError::MFile) => {
+                return Err(ENOMEM)
+            }
+            Err(_) => return Err(EBADF),
+        }
+    }
+    Ok(())
+}
+
+/// Common task creation for the native -> Linux bridge.  The parent's real
+/// task pointer is used for descriptor inheritance; the child is enqueued
+/// with interrupts disabled and its explicit stdio is installed before it can
+/// run.  Any failure after `create_user` kills and reaps the child.
+unsafe fn create_linux_task(
+    img: NewImage,
+    name: &str,
+    parent: u32,
+    parent_task: *mut sched::Task,
+    mut opens: [*mut fdtable::OpenFile; 3],
+) -> Result<u32, i32> {
+    if !address_space_register(img.pml4) {
+        for o in opens {
+            fdtable::open_put(o);
+        }
+        destroy_low_address_space(img.pml4);
+        return Err(ENOMEM);
+    }
+    let flags = cpu::save_and_disable();
+    let pid = match sched::create_user(
+        name, img.pml4, img.entry, img.rsp, img.brk, 10, 20, parent, 1, 0,
+    ) {
+        Some(p) => p,
+        None => {
+            cpu::restore_flags(flags);
+            for o in opens {
+                fdtable::open_put(o);
+            }
+            address_space_release(img.pml4);
+            return Err(ENOMEM);
+        }
+    };
+    sched::set_abi(pid, ABI_LINUX);
+    let mut err: Option<i32> = None;
+    if let Some(t) = sched::task_mut(pid) {
+        (*t).mmap_next = HIGH_END;
+        (*t).mm_held = 1;
+        (*t).pgid = pid;
+        (*t).session = pid;
+        (*t).sig_state = alloc_sig_state();
+        if !sched::inherit_fd_table(parent_task, t) {
+            err = Some(ENOMEM);
+        } else if let Err(e) = install_child_stdio(t, &mut opens) {
+            err = Some(e);
+        }
+    } else {
+        err = Some(ENOMEM);
+    }
+    cpu::restore_flags(flags);
+    if let Some(e) = err {
+        for o in opens {
+            fdtable::open_put(o);
+        }
+        let _ = sched::kill(pid, 127);
+        let _ = sched::reap(pid);
+        return Err(e);
+    }
+    Ok(pid)
+}
+
+/// Copy a borrowed string vector into the owned form `build_exec_image`
+/// expects.  Uses fallible reservations so a user cannot force an allocator
+/// panic from the native bridge.
+fn owned_strings(src: &[&[u8]]) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
+    let mut out: alloc::vec::Vec<alloc::vec::Vec<u8>> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(src.len()).is_err() {
+        return Err(ENOMEM);
+    }
+    for s in src {
+        let mut v: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        if v.try_reserve_exact(s.len()).is_err() {
+            return Err(ENOMEM);
+        }
+        v.extend_from_slice(s);
+        out.push(v);
+    }
+    Ok(out)
+}
+
+/// Spawn a Linux-ABI child from a native (or Linux) parent.  `io` holds
+/// parent fd numbers for the child's stdin/stdout/stderr; -1 keeps the
+/// inherited descriptor.  `file` has already been read from the VFS by the
+/// caller, so `read_vfs_file` is used exactly once.
+pub unsafe fn spawn_ex_io(
+    file: &[u8],
+    path: &str,
+    argv: &[&[u8]],
+    env: &[&[u8]],
+    parent: u32,
+    io: &[i32; 3],
+) -> Result<u32, i32> {
+    let parent_task = sched::task_mut(parent).unwrap_or(core::ptr::null_mut());
+    let ptable = if parent_task.is_null() {
+        core::ptr::null_mut()
+    } else {
+        sched::task_fdtable(parent_task)
+    };
+    let mut opens = [core::ptr::null_mut(); 3];
+    for i in 0..3 {
+        if io[i] >= 0 {
+            let open = fdtable::acquire(ptable, io[i]);
+            if open.is_null() {
+                for slot in opens {
+                    fdtable::open_put(slot);
+                }
+                return Err(EBADF);
+            }
+            opens[i] = open;
+        }
+    }
+    let owned_argv = match owned_strings(argv) {
+        Ok(v) => v,
+        Err(e) => {
+            for o in opens {
+                fdtable::open_put(o);
+            }
+            return Err(e);
+        }
+    };
+    let owned_env = match owned_strings(env) {
+        Ok(v) => v,
+        Err(e) => {
+            for o in opens {
+                fdtable::open_put(o);
+            }
+            return Err(e);
+        }
+    };
+    let img = match build_exec_image(file, path.as_bytes(), &owned_argv, &owned_env) {
+        Ok(img) => img,
+        Err(e) => {
+            for o in opens {
+                fdtable::open_put(o);
+            }
+            return Err(e);
+        }
+    };
+    let name = path.rsplit('/').next().unwrap_or(path);
+    create_linux_task(img, name, parent, parent_task, opens)
+}
+
+/// Convenience wrapper for callers that do not redirect stdio.
+pub unsafe fn spawn_ex(
+    file: &[u8],
+    path: &str,
+    argv: &[&[u8]],
+    env: &[&[u8]],
+    parent: u32,
+) -> Result<u32, i32> {
+    spawn_ex_io(file, path, argv, env, parent, &[-1, -1, -1])
 }
 
 /// Load a dynamically linked Linux ET_EXEC: map the main image low, map the
