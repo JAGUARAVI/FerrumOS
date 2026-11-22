@@ -1,8 +1,10 @@
-//! Kernel heap: page-backed slab caches for small objects and contiguous
-//! page runs for large allocations. Fast path is a single freelist pop.
+//! Kernel heap: page-backed slab caches for small objects, 2 MiB-aligned
+//! huge-page allocations for large ones, and contiguous 4 KiB page runs as
+//! the fallback. Fast path is a single freelist pop.
 
 use crate::pmm;
 use crate::sync::IrqSpinLock;
+use crate::vmm;
 use core::ptr;
 
 pub const CACHE_SIZES: [usize; 8] = [16, 32, 64, 128, 256, 512, 1024, 2048];
@@ -10,6 +12,46 @@ const SLAB_MAGIC: u32 = 0x5AB5_AB00;
 const LARGE_MAGIC: u64 = 0x4645_5252_4D4C_4152; // "FERRLARG"
 const LARGE_HEADER: usize = 64;
 const SLAB_HEADER: usize = 32;
+
+/// At or above this size an allocation asks the PMM for a 2 MiB-aligned run
+/// and is tracked as a huge allocation.  Small/slab allocations and the
+/// fallback path are unchanged.
+pub const HUGE_ALLOC_THRESHOLD: usize = 2 * 1024 * 1024;
+const HUGE_ALLOC_SIZE: usize = 2 * 1024 * 1024;
+const HUGE_ALIGN_PAGES: usize = HUGE_ALLOC_SIZE / pmm::PAGE as usize;
+/// Concurrent huge allocations tracked without heap metadata inside the
+/// caller's buffer.  64 entries is 1.5 KiB of `.bss`; when it is full the
+/// allocation falls back to the inline-header 4 KiB-run path.
+const HUGE_SLOTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct HugeAlloc {
+    start: u64,
+    pages: u64,
+    size: u64,
+}
+
+const EMPTY_HUGE: HugeAlloc = HugeAlloc {
+    start: 0,
+    pages: 0,
+    size: 0,
+};
+
+static mut HUGE_ALLOCS: [HugeAlloc; HUGE_SLOTS] = [EMPTY_HUGE; HUGE_SLOTS];
+
+#[derive(Clone, Copy, Default)]
+struct HugeCounters {
+    allocs: u64,
+    frees: u64,
+    fallbacks: u64,
+    failures: u64,
+}
+static mut HUGE_COUNTERS: HugeCounters = HugeCounters {
+    allocs: 0,
+    frees: 0,
+    fallbacks: 0,
+    failures: 0,
+};
 
 static HEAP_LOCK: IrqSpinLock = IrqSpinLock::new();
 
@@ -69,6 +111,10 @@ pub unsafe fn init() {
         CACHES[i].allocs = 0;
         CACHES[i].frees = 0;
     }
+    for e in HUGE_ALLOCS.iter_mut() {
+        *e = EMPTY_HUGE;
+    }
+    HUGE_COUNTERS = HugeCounters::default();
     INITIALIZED = true;
 }
 
@@ -151,15 +197,102 @@ unsafe fn alloc_small(idx: usize) -> *mut u8 {
     obj
 }
 
-unsafe fn alloc_large(size: usize) -> *mut u8 {
-    let total = size + LARGE_HEADER;
-    let pages = (total + pmm::PAGE as usize - 1) / pmm::PAGE as usize;
-    if pages > 4096 {
+unsafe fn huge_slot() -> Option<usize> {
+    for (i, e) in HUGE_ALLOCS.iter().enumerate() {
+        if e.start == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+unsafe fn huge_lookup(p: *mut u8) -> Option<usize> {
+    if (p as u64) % HUGE_ALLOC_SIZE as u64 != 0 {
+        return None;
+    }
+    for (i, e) in HUGE_ALLOCS.iter().enumerate() {
+        if e.start != 0 && e.start == p as u64 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Large allocation with a 2 MiB-aligned physical run, mapped by the kernel
+/// identity map's huge leaves.  The returned pointer is the run base, so a
+/// 4 MiB request occupies exactly two 2 MiB pages and a 64 MiB request
+/// occupies exactly 32.  Metadata lives in `HUGE_ALLOCS`, never in the
+/// caller's buffer, which keeps the whole allocation huge-page aligned.
+unsafe fn alloc_huge(size: usize) -> *mut u8 {
+    let rounded = match size.checked_add(HUGE_ALLOC_SIZE - 1) {
+        Some(v) => v & !(HUGE_ALLOC_SIZE - 1),
+        None => {
+            HUGE_COUNTERS.failures += 1;
+            return ptr::null_mut();
+        }
+    };
+    if !vmm::huge_2m_supported() {
+        HUGE_COUNTERS.fallbacks += 1;
+        return ptr::null_mut();
+    }
+    let slot = match huge_slot() {
+        Some(s) => s,
+        None => {
+            HUGE_COUNTERS.fallbacks += 1;
+            return ptr::null_mut();
+        }
+    };
+    let pages = rounded / pmm::PAGE as usize;
+    let pa = match pmm::alloc_contig_aligned(pages, HUGE_ALIGN_PAGES) {
+        Some(p) => p,
+        None => {
+            HUGE_COUNTERS.fallbacks += 1;
+            return ptr::null_mut();
+        }
+    };
+    if !vmm::ensure_identity_huge_2m(pa, rounded as u64) {
+        pmm::free_pages(pa, pages);
+        HUGE_COUNTERS.fallbacks += 1;
+        return ptr::null_mut();
+    }
+    HUGE_ALLOCS[slot] = HugeAlloc {
+        start: pa,
+        pages: pages as u64,
+        size: size as u64,
+    };
+    HUGE_COUNTERS.allocs += 1;
+    pa as *mut u8
+}
+
+/// Legacy large-allocation path: an inline 64-byte header in front of a
+/// contiguous run that is only page-aligned.  Still used for sizes below
+/// `HUGE_ALLOC_THRESHOLD`, when no 2 MiB-aligned run exists and the tracker
+/// table is full, and by the benchmark's forced-fallback test.
+unsafe fn alloc_large_4k(size: usize) -> *mut u8 {
+    let total = match size.checked_add(LARGE_HEADER) {
+        Some(v) => v,
+        None => {
+            HUGE_COUNTERS.failures += 1;
+            return ptr::null_mut();
+        }
+    };
+    let pages = match total.checked_add(pmm::PAGE as usize - 1) {
+        Some(v) => v / pmm::PAGE as usize,
+        None => {
+            HUGE_COUNTERS.failures += 1;
+            return ptr::null_mut();
+        }
+    };
+    if pages > pmm::MAX_CONTIG_PAGES {
+        HUGE_COUNTERS.failures += 1;
         return ptr::null_mut();
     }
     let pa = match pmm::alloc_contig(pages) {
         Some(p) => p,
-        None => return ptr::null_mut(),
+        None => {
+            HUGE_COUNTERS.failures += 1;
+            return ptr::null_mut();
+        }
     };
     let header = pa as *mut LargeHeader;
     (*header).magic = LARGE_MAGIC;
@@ -167,6 +300,16 @@ unsafe fn alloc_large(size: usize) -> *mut u8 {
     (*header).pages = pages as u64;
     (*header).pa = pa;
     (pa as usize + LARGE_HEADER) as *mut u8
+}
+
+unsafe fn alloc_large(size: usize) -> *mut u8 {
+    if size >= HUGE_ALLOC_THRESHOLD {
+        let p = alloc_huge(size);
+        if !p.is_null() {
+            return p;
+        }
+    }
+    alloc_large_4k(size)
 }
 
 /// Bridge the kernel heap into Rust's `alloc` crate so `Vec`, `String`, and
@@ -226,11 +369,69 @@ pub fn kzalloc(size: usize) -> *mut u8 {
     p
 }
 
+/// Allocate through the legacy 4 KiB-run path, bypassing the huge path.  Used
+/// by the benchmark/fallback test; callers free the result with `kfree`.
+pub unsafe fn kmalloc_legacy(size: usize) -> *mut u8 {
+    if size == 0 || !INITIALIZED {
+        return ptr::null_mut();
+    }
+    let _g = HEAP_LOCK.lock();
+    if let Some(idx) = cache_for(size) {
+        alloc_small(idx)
+    } else {
+        alloc_large_4k(size)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct HugeStats {
+    pub supported: bool,
+    pub threshold: usize,
+    pub slots: usize,
+    pub active: u64,
+    pub active_bytes: u64,
+    pub allocs: u64,
+    pub frees: u64,
+    pub fallbacks: u64,
+    pub failures: u64,
+}
+
+/// Snapshot of the 2 MiB huge-allocation tracker.
+pub fn huge_stats() -> HugeStats {
+    let _g = HEAP_LOCK.lock();
+    let mut s = HugeStats {
+        supported: vmm::huge_2m_supported(),
+        threshold: HUGE_ALLOC_THRESHOLD,
+        slots: HUGE_SLOTS,
+        ..Default::default()
+    };
+    unsafe {
+        for e in HUGE_ALLOCS.iter() {
+            if e.start != 0 {
+                s.active += 1;
+                s.active_bytes += e.pages * pmm::PAGE;
+            }
+        }
+        s.allocs = HUGE_COUNTERS.allocs;
+        s.frees = HUGE_COUNTERS.frees;
+        s.fallbacks = HUGE_COUNTERS.fallbacks;
+        s.failures = HUGE_COUNTERS.failures;
+    }
+    s
+}
+
 pub unsafe fn kfree(p: *mut u8) {
     if p.is_null() || !INITIALIZED {
         return;
     }
     let _g = HEAP_LOCK.lock();
+    if let Some(i) = huge_lookup(p) {
+        let e = HUGE_ALLOCS[i];
+        HUGE_ALLOCS[i] = EMPTY_HUGE;
+        HUGE_COUNTERS.frees += 1;
+        pmm::free_pages(e.start, e.pages as usize);
+        return;
+    }
     let page = (p as usize) & !0xfff;
     let slab = page as *mut Slab;
     if (*slab).magic == SLAB_MAGIC {
@@ -274,6 +475,10 @@ pub unsafe fn kfree(p: *mut u8) {
 pub unsafe fn ksize(p: *mut u8) -> usize {
     if p.is_null() {
         return 0;
+    }
+    let _g = HEAP_LOCK.lock();
+    if let Some(i) = huge_lookup(p) {
+        return HUGE_ALLOCS[i].size as usize;
     }
     let page = (p as usize) & !0xfff;
     let slab = page as *mut Slab;

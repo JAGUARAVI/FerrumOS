@@ -31,6 +31,10 @@ const BITMAP_MIN_PHYS: u64 = 16 * 1024 * 1024;
 /// Upper bound on the number of distinct reserved ranges `free_pages` refuses
 /// to hand back to the allocator.
 const MAX_RESERVED_RANGES: usize = 16;
+/// Largest single contiguous request, in pages (256 MiB).  This covers the
+/// 64 MiB huge-heap benchmark and future large VFS/initrd buffers; it is a
+/// bound on the bitmap scan, not on total memory.
+pub const MAX_CONTIG_PAGES: usize = 65536;
 
 static PMM_LOCK: IrqSpinLock = IrqSpinLock::new();
 static HINT: AtomicU64 = AtomicU64::new(0);
@@ -404,7 +408,7 @@ pub fn alloc_zeroed_page_below(limit: u64) -> Option<u64> {
 /// Allocate `pages` physically contiguous pages (not necessarily aligned to
 /// the run length). Returns the physical base.
 pub fn alloc_contig(pages: usize) -> Option<u64> {
-    if pages == 0 || pages > 4096 {
+    if pages == 0 || pages > MAX_CONTIG_PAGES {
         return None;
     }
     let _g = PMM_LOCK.lock();
@@ -436,6 +440,80 @@ pub fn alloc_contig(pages: usize) -> Option<u64> {
                     run = 0;
                 }
                 idx += 1;
+            }
+        }
+    }
+    None
+}
+
+#[inline]
+unsafe fn range_free(bm: *const u64, start: usize, pages: usize) -> bool {
+    let first_word = start / 64;
+    let last = start + pages;
+    let last_word = (last - 1) / 64;
+    for w in first_word..=last_word {
+        let word = core::ptr::read(bm.add(w));
+        let lo = if w == first_word { start % 64 } else { 0 };
+        let hi = if w == last_word { ((last - 1) % 64) + 1 } else { 64 };
+        let mask = if hi == 64 {
+            !0u64 << lo
+        } else {
+            ((1u64 << hi) - 1) & (!0u64 << lo)
+        };
+        if word & mask != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Allocate `pages` contiguous pages whose physical base is aligned to
+/// `align_pages` pages.  Alignment must be a power of two and at least one
+/// page.  The bitmap already marks boot reservations (low 1 MiB, kernel
+/// window, Linux 4..16 MiB window, BootInfo/memmap, framebuffer, bitmap) as
+/// used, so an aligned run can never include a reserved page.
+///
+/// The scan walks aligned candidate starts from the rotating hint and wraps
+/// once.  `pages` is expected to be a multiple of `align_pages` for huge
+/// allocations, but that is not required.
+pub fn alloc_contig_aligned(pages: usize, align_pages: usize) -> Option<u64> {
+    if pages == 0
+        || pages > MAX_CONTIG_PAGES
+        || align_pages == 0
+        || !align_pages.is_power_of_two()
+    {
+        return None;
+    }
+    let _g = PMM_LOCK.lock();
+    let (bm, _) = bitmap();
+    let max_pages = managed_pages();
+    if pages > max_pages || align_pages > max_pages {
+        return None;
+    }
+    let last_start = max_pages - pages;
+    let hint = (HINT.load(Ordering::Relaxed) as usize).min(max_pages);
+    let first = align_up(hint as u64, align_pages as u64) as usize;
+    unsafe {
+        for pass in 0..2 {
+            let (lo, hi) = if pass == 0 {
+                (first, last_start)
+            } else {
+                (0, first.saturating_sub(1).min(last_start))
+            };
+            if lo > hi {
+                continue;
+            }
+            let mut start = align_up(lo as u64, align_pages as u64) as usize;
+            while start <= hi {
+                if range_free(bm, start, pages) {
+                    for i in 0..pages {
+                        set_used(bm, start + i);
+                    }
+                    FREE_PAGES.fetch_sub(pages as u64, Ordering::Relaxed);
+                    HINT.store((start + pages) as u64, Ordering::Relaxed);
+                    return Some(start as u64 * PAGE);
+                }
+                start += align_pages;
             }
         }
     }

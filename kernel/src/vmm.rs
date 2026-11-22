@@ -25,6 +25,16 @@ pub const NX: u64 = 1 << 63;
 pub const PHYS_MAX: u64 = 64 * 1024 * 1024 * 1024;
 /// Physical memory below this boundary is mapped with 2 MiB pages.
 pub const LOW_MAP_END: u64 = 8 * 1024 * 1024 * 1024;
+/// Large-page granularity in long mode: one PDE.PS covers 2 MiB.
+pub const HUGE_2M: u64 = 2 * 1024 * 1024;
+
+/// Scratch virtual window used only by the huge-page benchmark to build a
+/// deliberate 4 KiB control mapping of the same physical pages.  PML4[288] is
+/// otherwise unused (kernel stacks live in PML4[256], device windows start at
+/// PML4[384]).
+pub const ALIAS_BASE: u64 = 0xFFFF_9000_0000_0000;
+/// The alias window is 512 GiB; the benchmark never asks for more than 256 MiB.
+pub const ALIAS_LIMIT: u64 = 512 * 1024 * 1024 * 1024;
 
 #[repr(C, align(4096))]
 pub struct PageTable {
@@ -175,6 +185,159 @@ pub fn init_high() -> Result<(), &'static str> {
 /// True if the 8..64 GiB identity map uses 1 GiB pages.
 pub fn uses_1g_pages() -> bool {
     USE_1G_PAGES.load(Ordering::Relaxed)
+}
+
+/// True when the CPU advertises PSE and the kernel enabled it.  Long mode
+/// itself makes PDE.PS a 2 MiB page; the CPUID/CR4 pair is still the
+/// architecturally honest test and matches the mapping built by `init`.
+pub fn huge_2m_supported() -> bool {
+    let pse = unsafe { __cpuid(1) }.edx & (1 << 3) != 0;
+    let cr4_pse = unsafe { cpu::read_cr4() } & (1 << 4) != 0;
+    pse && cr4_pse
+}
+
+/// Ensure `[pa, pa+len)` is covered by huge leaves in the kernel identity
+/// map, installing missing 2 MiB PDEs below 8 GiB.  Returns false if the
+/// range is unaligned, out of range, or already mapped with 4 KiB pages
+/// (never rewrite a live 4 KiB mapping from here).
+///
+/// `init`/`init_high` already build this map with 2 MiB pages below 8 GiB and
+/// 1 GiB or 2 MiB pages above it, so normally this is a verification walk.
+pub fn ensure_identity_huge_2m(pa: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if pa & (HUGE_2M - 1) != 0 {
+        return false;
+    }
+    let end = match pa.checked_add(len) {
+        Some(e) if e <= PHYS_MAX => e,
+        _ => return false,
+    };
+    let mut changed = false;
+    unsafe {
+        let pml4 = &mut *core::ptr::addr_of_mut!(PML4);
+        if pml4.entries[0] & PRESENT == 0 || pml4.entries[0] & HUGE != 0 {
+            return false;
+        }
+        let pdpt_va = pml4.entries[0] & 0x000F_FFFF_FFFF_F000;
+        let pdpt = &mut *(phys_to_virt(pdpt_va) as *mut PageTable);
+        let mut addr = pa;
+        while addr < end {
+            let gib = (addr >> 30) as usize;
+            let pi = pdpt_index(addr);
+            if addr < LOW_MAP_END {
+                if pi >= 8 {
+                    return false;
+                }
+                let pd = &mut *core::ptr::addr_of_mut!(PDS[gib]);
+                let pde = &mut pd.entries[pd_index(addr)];
+                if *pde & PRESENT == 0 {
+                    *pde = addr | PRESENT | WRITE | GLOBAL | HUGE;
+                    changed = true;
+                } else if *pde & HUGE == 0 {
+                    return false;
+                }
+            } else {
+                let pdpte = &mut pdpt.entries[pi];
+                if *pdpte & PRESENT == 0 {
+                    return false;
+                }
+                if *pdpte & HUGE != 0 {
+                    // A 1 GiB leaf covers this 2 MiB chunk.
+                } else if USE_1G_PAGES.load(Ordering::Relaxed) {
+                    return false;
+                } else {
+                    let pd = &mut *(phys_to_virt(*pdpte & 0x000F_FFFF_FFFF_F000)
+                        as *mut PageTable);
+                    let pde = pd.entries[pd_index(addr)];
+                    if pde & PRESENT == 0 || pde & HUGE == 0 {
+                        return false;
+                    }
+                }
+            }
+            addr = (addr & !(HUGE_2M - 1)) + HUGE_2M;
+        }
+        if changed {
+            flush_tlb();
+        }
+    }
+    true
+}
+
+/// True when the identity map uses a huge leaf for every 2 MiB chunk that
+/// covers `[pa, pa+len)`.  Read-only verification helper for benchmarks and
+/// the huge heap path.
+pub fn identity_huge_2m_range(pa: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    let end = match pa.checked_add(len) {
+        Some(e) if e <= PHYS_MAX => e,
+        _ => return false,
+    };
+    let pml4_phys = kernel_pml4_phys();
+    let mut addr = pa & !(HUGE_2M - 1);
+    while addr < end {
+        match unsafe { walk(pml4_phys, addr) } {
+            Some(e) if e & PRESENT != 0 && e & HUGE != 0 => {}
+            _ => return false,
+        }
+        addr += HUGE_2M;
+    }
+    true
+}
+
+/// Map `[va, va+len)` as 4 KiB supervisor pages onto `[pa, pa+len)`.  This is
+/// benchmark scaffolding for an apples-to-apples huge-vs-4K comparison; the
+/// window is reserved by `ALIAS_BASE`/`ALIAS_LIMIT` and PML4[288] is not used
+/// by any other kernel subsystem.
+pub unsafe fn map_alias_4k(va: u64, pa: u64, len: u64) -> bool {
+    if len == 0
+        || va < ALIAS_BASE
+        || pa % PAGE_SIZE != 0
+        || len % PAGE_SIZE != 0
+        || va
+            .checked_add(len)
+            .map_or(true, |e| e > ALIAS_BASE + ALIAS_LIMIT)
+        || pa.checked_add(len).map_or(true, |e| e > PHYS_MAX)
+    {
+        return false;
+    }
+    let mut off = 0u64;
+    while off < len {
+        if !map_page(
+            kernel_pml4_phys(),
+            va + off,
+            pa + off,
+            PRESENT | WRITE | NX,
+            || pmm::alloc_zeroed_page(),
+        ) {
+            // Roll back the partial mapping without releasing the page tables;
+            // they are reused by the next alias mapping.
+            while off > 0 {
+                off -= PAGE_SIZE;
+                unmap_page(kernel_pml4_phys(), va + off);
+            }
+            flush_tlb();
+            return false;
+        }
+        off += PAGE_SIZE;
+    }
+    flush_tlb();
+    true
+}
+
+/// Drop the leaf entries of a 4 KiB alias mapping.  The (bounded) intermediate
+/// page tables stay in PML4[288] so repeated benchmark runs do not churn the
+/// PMM; the whole window is left empty and no other code uses PML4[288].
+pub unsafe fn unmap_alias_4k(va: u64, len: u64) {
+    let mut off = 0u64;
+    while off < len {
+        unmap_page(kernel_pml4_phys(), va + off);
+        off += PAGE_SIZE;
+    }
+    flush_tlb();
 }
 
 pub fn enabled() -> bool {

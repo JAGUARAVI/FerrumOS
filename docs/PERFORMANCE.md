@@ -50,10 +50,17 @@ command. It always runs the same four tests in this order:
 1. **Allocator** — 100,000 iterations of `kmalloc(((i & 0x7f) + 8))`, write
    one byte, `kfree`. Sizes cycle through 8..135 bytes, so the calls land in
    the 16/32/64/128/256-byte slab caches.
-2. **Memory** — allocate two 4 MiB buffers through `kmalloc` (physically
-   contiguous large allocations), `write_bytes` 0x5A over the first, then
-   `copy_nonoverlapping` into the second.
-3. **Scheduler** — create two kernel threads that yield in a loop, run for
+2. **Huge-page heap** — 4 MiB (5 rounds) and 64 MiB (3 rounds) allocations
+   through `kmalloc`, each checked for 2 MiB physical alignment and huge
+   identity-map leaves, then fill/copy/TLB-chase/free. Every buffer is also
+   mapped a second time with 4 KiB leaves in the benchmark-only
+   `0xffff9000_00000000` window and the same operations run on the identical
+   physical pages, so the comparison is within one boot and one allocation.
+3. **Huge-page correctness** — deliberately fragment the PMM with 4,096 small
+   allocations, allocate/free/re-allocate 64 MiB, force the legacy 4 KiB-run
+   path for a 4 MiB request, and request more memory than the machine has to
+   check the clean-ENOMEM path.
+4. **Scheduler** — create two kernel threads that yield in a loop, run for
    exactly 100 ms of wall time, count the yields and multiply by 10 for a
    per-second figure.
 4. **Console** — run the old and new text renderers on the same boot over five
@@ -61,6 +68,12 @@ command. It always runs the same four tests in this order:
    scroll), three runs each, with COM1 mirroring and the dmesg ring disabled
    inside the timed region. The legacy reference path is deliberately slow,
    so this test takes several minutes under TCG and seconds under KVM.
+
+The huge-page half of `bench` has its own pass/fail driver:
+
+```sh
+python3 tests/perf/huge_heap_test.py --image build/ferrum-bios.img
+```
 
 For repeat runs without rebooting by hand, `tools/test_qemu.py` can drive one
 command (use a long `--timeout` for the console cases under TCG):
@@ -82,7 +95,10 @@ python3 tests/console/console_test.py  # parse the console benchmark table
 ## Measured: kernel microbenchmarks (KVM)
 
 Seventeen `bench` runs on three boots. Raw transcripts are checked in under
-`docs/measurements/bench-kvm-1.txt`, `-2.txt` and `-3.txt`. One run verbatim:
+`docs/measurements/bench-kvm-1.txt`, `-2.txt` and `-3.txt`. These runs predate
+O6: the allocator and scheduler lines are unchanged, while the old
+`bench: memory (4 MiB fill + copy)` line has been replaced by the huge-page
+section below. One run verbatim:
 
 ```
 bench: allocator (100k mixed kmalloc/kfree)
@@ -232,6 +248,68 @@ legacy 1000 lines ranged from 43.2 to 105.8 Gcycles, fast print from 30.6 to
   mismatched cells out of 6,144** (and its expected text was not on screen),
   while the new image produces **0** mismatches.
 
+## Measured: huge-page heap (O6, TCG)
+
+O6 added a 2 MiB-aligned large-allocation path (`heap::alloc_huge`,
+`pmm::alloc_contig_aligned`, `vmm::ensure_identity_huge_2m`), a bounded
+64-entry tracker, exact 2 MiB-multiple sizing, and raised the contiguous PMM
+limit from 4,096 pages (16 MiB) to 65,536 pages (256 MiB). It also corrected a
+stale claim in this document: the kernel identity map has used 2 MiB leaves
+for 0..8 GiB since `vmm::init`, so heap buffers were **already** TLB-backed by
+huge pages before O6. What O6 changes is physical alignment and extent:
+
+* a 4 MiB request is exactly two 2 MiB-aligned leaves (previously it could
+  start part-way through a leaf and span three);
+* a 64 MiB request is exactly 32 leaves and is now supported at all (the old
+  `alloc_contig` cap rejected anything above 16 MiB);
+* metadata lives in `HUGE_ALLOCS` rather than a 64-byte inline header, so the
+  returned pointer is the aligned run base;
+* small allocations and the fallback path are untouched.
+
+The benchmark maps the same physical pages a second time with 4 KiB leaves so
+"2 MiB" and "4 KiB" are measured in the same boot. It was run with
+`python3 tests/perf/huge_heap_test.py --image build/ferrum-bios.img`.
+One run, QEMU TCG, 1 GiB guest, host load average 7.0 (other agents were
+building), shows **min / median [range]**:
+
+| Workload | 2 MiB identity map | 4 KiB alias (same PA) |
+|----------|--------------------|-----------------------|
+| 4 MiB alloc 2× | 26.3 µs / 27.0 µs [26.3..1,890] | — |
+| 4 MiB fill | 18.8 / 22.2 ms [18.8..31.8] | 20.0 / 20.3 ms [20.0..30.3] |
+| 4 MiB copy | 23.3 / 33.8 ms [23.3..501.7] | 23.2 / 27.0 ms [23.2..839.4] |
+| 4 MiB TLB chase | 0.321 / 0.373 ms [0.321..12.47] | 0.301 / 0.343 ms [0.301..20.93] |
+| 64 MiB alloc 2× | 236 / 485 µs [236..713] | — |
+| 64 MiB fill | 573 / 632 ms [573..658] | 456 / 634 ms [456..642] |
+| 64 MiB copy | 453 / 10,740 ms [453..11,257] | 487 / 610 ms [487..13,148] |
+| 64 MiB TLB chase | 3.23 / 28.8 ms [3.23..141.3] | 5.78 / 11.9 ms [5.78..195.8] |
+| 64 MiB free 2× | 4.80 / 7.24 ms [4.80..9.62] | — |
+
+Read this table carefully:
+
+* The 64 MiB copy **median is host-stall-dominated**: the same code took
+  0.45 s (the minimum) and 11.3 s in different rounds while four other QEMU
+  guests and a `rustc` were running on four host cores. The 4 KiB alias
+  copy suffered the same tails (13.1 s max). Use minima and paired ratios,
+  never a single median, on this host.
+* The fill/copy numbers are **statistical parity**: the huge and 4 KiB runs
+  touch the same physical pages, so the only difference is translation, and
+  TCG's soft TLB does not reproduce a hardware large-page bandwidth win at
+  this scale. O6 is a **correctness, alignment and capacity** change; this
+  benchmark does **not** show a TCG memory-bandwidth win.
+* The 64 MiB TLB-chase paired alias/huge ratio was **138%** in this run (the
+  4 KiB alias 1.38× slower), with a wide `[41..178]%` range across rounds and
+  103–161% in earlier runs. The minimum samples (3.23 vs 5.78 ms) point the
+  same way. This is **suggestive but not a hardware claim**: TCG's soft TLB
+  is not the real machine's TLB. The TLB-chase loop touches one cache line
+  per 4 KiB page in permutation order; the 64 MiB buffer has 16,384 4 KiB
+  leaves versus 32 huge leaves, which is the interesting hardware case.
+
+The correctness part always passed in the runs above: 64 MiB was allocated,
+freed and re-allocated after 4,096 small blocks fragmented the PMM; the small
+blocks kept their patterns; the forced legacy 4 MiB allocation worked; and a
+request for `managed + 64 MiB` returned `NULL` cleanly. The tracker reported
+16 allocations and 16 frees with zero fallbacks for the benchmark loops.
+
 ## Measured: userland benchmark (KVM)
 
 `run /bin/bench` from the shell, one run:
@@ -285,9 +363,12 @@ A small allocation is:
 4. decrement two counters.
 
 That is why it sits at ~10 ns with the lock included. Large allocations are
-much more expensive: `alloc_contig` scans the bitmap for a run, which is
-O(pages) in the worst case; they are meant to be rare (the 4 MiB benchmark
-buffers, VFS file growth).
+much more expensive: the legacy `alloc_contig` scans the bitmap for a run,
+which is O(pages) in the worst case, and the O6 2 MiB-aligned path scans
+aligned candidate starts (`alloc_contig_aligned`). They are meant to be rare
+(the 4 MiB/64 MiB benchmark buffers, VFS file growth). The measured 2×4 MiB
+allocation is ~27 µs and 2×64 MiB is ~0.49 ms under TCG, versus 1.25 µs per
+small-object alloc/free in the same loaded run.
 
 ### Memory bandwidth
 
@@ -331,6 +412,7 @@ they do.
 | Decision | Where | Effect |
 |----------|-------|--------|
 | **2 MiB identity pages** instead of 4 KiB | `vmm::init` | 8 GiB needs 4,096 PD entries (8 tables, 32 KiB of static tables) instead of 2.1M PTEs. TLB coverage is far better; the cost is that you cannot unmap or change permissions at sub-2 MiB granularity in the identity map. |
+| **2 MiB-aligned large heap runs (O6)** | `heap::alloc_huge`, `pmm::alloc_contig_aligned`, `vmm::ensure_identity_huge_2m` | A 2 MiB+ request gets an exact 2 MiB-multiple run at a 2 MiB-aligned PA, so it spans exactly `size/2MiB` huge leaves and no inline header offset. A 64-entry tracker (1.5 KiB) frees without touching the buffer; the old inline-header 4 KiB-run path remains the fallback. |
 | **Bitmap PMM with a rotating hint** | `pmm.rs` | Single-word test + `tzcnt` for the common case, and the hint keeps allocations dense (better locality, fewer zero pages). Contiguous runs are a linear scan, but they are rare. |
 | **Slab caches with a per-page freelist** | `heap.rs` | A free/alloc pair is a pointer swap, no metadata search. Eight size classes cover the kernel's actual allocation sizes (the `mem` command shows the distribution). |
 | **O(1) ready queue via bitmap + FIFO per priority** | `sched.rs` | Selection is a `tzcnt` and a head pop; no search over 128 tasks. 32 levels is enough granularity without turning the bitmap into a large structure. |
@@ -358,8 +440,13 @@ they do.
   before either); VGA text mode still uses the hardware cursor.
 * **Pipes are polling.** Full/empty pipes sleep in 1–2 ms increments instead of
   using wait queues; throughput is fine, latency is not.
-* **No huge pages for the heap.** The 4 MiB benchmark buffers are contiguous
-  but mapped 4 KiB at a time; the heap does not use 2 MiB pages for large
-  allocations.
+* **Large heap allocations are 2 MiB-aligned, but small ones are not.** The
+  identity map has used 2 MiB leaves for 0..8 GiB all along (the earlier
+  "mapped 4 KiB at a time" claim here was wrong). Since O6, `kmalloc` requests
+  of 2 MiB or more get an exact 2 MiB-multiple, 2 MiB-aligned run tracked in
+  `HUGE_ALLOCS`; smaller allocations still consume 4 KiB slab pages and may
+  share a huge leaf with unrelated objects. The measured TCG result is parity
+  with a forced 4 KiB alias, not a bandwidth win; hardware TLB evidence is
+  still missing because QEMU cannot provide it.
 * **Initrd is searched linearly** in the VFS (linked-list children), which is
   irrelevant at 14 nodes and would not scale.

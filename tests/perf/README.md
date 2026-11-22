@@ -61,8 +61,26 @@ then takes the minimum across boots; the raw logs keep every sample.
 * `run_bench.py` - build, inject, boot, drive, parse, aggregate.
 * `run_fast.py` - fast-path entry-point benchmark with min-of-reps sampling.
 * `compare.py` - pair-by-pair A/B ratios between two result directories.
+* `huge_heap_test.py` - boots the huge-page heap benchmark and asserts the
+  2 MiB/64 MiB, 4 KiB alias, fragmentation, fallback and ENOMEM evidence.
 * `patches/linux_abi_opt.patch` - baseline-to-optimized `kernel/src/linux.rs`.
 * `results/` - committed raw logs used by `docs/ABI_PERFORMANCE.md`.
+
+## Huge-page heap benchmark (`huge_heap_test.py`)
+
+`huge_heap_test.py` boots the BIOS image, runs the kernel's `bench` command,
+and asserts the O6 huge-heap evidence: 2 MiB-aligned 4 MiB and 64 MiB
+allocations, huge identity-map verification, a 4 KiB alias control mapping of
+the same physical pages, fragmentation/reuse, forced legacy fallback, and a
+clean ENOMEM for an impossible request.
+
+```sh
+python3 tests/perf/huge_heap_test.py --image build/ferrum-bios.img
+```
+
+The `bench` output reports medians and min..max ranges over 5 rounds (4 MiB)
+and 3 rounds (64 MiB), plus alias/huge paired ratios. Under TCG the host is
+shared, so use the paired ratio and the range, not a single absolute sample.
 
 ## Notes
 
