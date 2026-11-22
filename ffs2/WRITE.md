@@ -265,9 +265,10 @@ The run performs:
   recovery, ring repair, read-only-feature and read-only-flag mount refusal,
   250-image fsck fuzz);
 * the kernel M1 suite (`tests/fs/ffs2_rw_test.py`, `make test-ffs2-rw`):
-  15 checks covering write/offset/truncate/create/mkdir/unlink/rmdir,
-  remount, read-only immutability and five power-cut stages, each followed by
-  host strict fsck, exact read-back and a further host writer commit;
+  16 checks covering write/offset/truncate/create/mkdir/unlink/rmdir,
+  remount, read-only immutability, a read-only-flagged image (EROFS on rw,
+  readable on ro) and five power-cut stages, each followed by host strict
+  fsck, exact read-back and a further host writer commit;
 * `tests/ffs2/perf.py`: the host performance sanity below.
 
 The original `tests/ffs2/test_ffs2.py` still passes unchanged. Deterministic

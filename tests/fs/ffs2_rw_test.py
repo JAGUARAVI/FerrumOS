@@ -28,6 +28,7 @@ import re
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,39 @@ def sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+CRC_TABLE = []
+for _i in range(256):
+    _c = _i
+    for _ in range(8):
+        _c = (_c >> 1) ^ (0x82F63B78 if _c & 1 else 0)
+    CRC_TABLE.append(_c)
+
+
+def crc32c(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc = (crc >> 8) ^ CRC_TABLE[(crc ^ byte) & 0xFF]
+    return crc ^ 0xFFFFFFFF
+
+
+def slot_lba(total_blocks: int, index: int) -> int:
+    return index if index < 4 else total_blocks - 4 + (index - 4)
+
+
+def make_read_only_flag_image(src: str, dst: str) -> None:
+    """Set FLAG_READ_ONLY in all eight slots with a valid superblock CRC."""
+    total = struct.unpack_from("<Q", open(src, "rb").read(), 16)[0]
+    data = bytearray(open(src, "rb").read())
+    for i in range(8):
+        off = slot_lba(total, i) * BLOCK
+        struct.pack_into("<I", data, off + 172, 4)  # FLAG_READ_ONLY
+        struct.pack_into("<I", data, off + 176, 0)
+        crc = crc32c(bytes(data[off:off + BLOCK]))
+        struct.pack_into("<I", data, off + 176, crc)
+    with open(dst, "wb") as f:
+        f.write(data)
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +575,28 @@ def main() -> int:
             fail("read-only FFS2 mount modified the image")
         else:
             ok("read-only mount returns EROFS and leaves the image byte-identical")
+
+        # A volume whose superblock carries FLAG_READ_ONLY must refuse a
+        # writable mount with EROFS, while an explicit ro mount still reads.
+        roflag = os.path.join(work, "readonly-flag.img")
+        make_read_only_flag_image(fx["image"], roflag)
+        q = Qemu(roflag)
+        q.start()
+        try:
+            boot_out = strip(q.read_until(PROMPT, 300))
+            out = q.send("mount ffs2 ata1s /mnt/ffs2")
+            if "ReadOnly" not in out:
+                fail(f"FLAG_READ_ONLY image accepted a writable mount:\n{out[-400:]}")
+            else:
+                out2 = q.send("mount ffs2 ata1s /mnt/ffs2 ro")
+                out2 += q.send("cat /mnt/ffs2/hello.txt")
+                if "ferrumfs2, ro" not in out2 or "Hello, FerrumFS2!" not in out2:
+                    fail(f"FLAG_READ_ONLY image did not read after explicit ro mount:\n{out2[-400:]}")
+                else:
+                    ok("FLAG_READ_ONLY image: rw mount EROFS, explicit ro mount readable")
+            q.shutdown()
+        finally:
+            q.stop()
 
         # ------------------------------------------------------------------
         # Crash matrix: every image must be strictly clean and old-or-new.
