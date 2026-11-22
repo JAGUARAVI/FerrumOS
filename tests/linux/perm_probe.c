@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /*
  * K-18 M1 credentials/VFS permission probe (static glibc, Linux ABI).
  *
@@ -14,8 +15,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -217,6 +220,24 @@ static void child_phase(void) {
     errno = 0;
     expect_errno(setresuid(0, 0, 0), EPERM, "non-root cannot setresuid(0)");
     check(setresuid(1234, 1234, 1234) == 0, "non-root setresuid to self");
+
+    /* AF_UNIX peer/sender credentials must carry the dropped ids. */
+    int sv[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
+        struct ucred cr;
+        socklen_t cl = sizeof cr;
+        if (getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &cr, &cl) != 0 ||
+            cr.uid != 1234 || cr.gid != 5678) {
+            printf("PERM-FAIL: SO_PEERCRED uid=%u gid=%u want 1234/5678\n",
+                   (unsigned)cr.uid, (unsigned)cr.gid);
+            fails++;
+        }
+        close(sv[0]);
+        close(sv[1]);
+    } else {
+        printf("PERM-FAIL: socketpair: %s\n", strerror(errno));
+        fails++;
+    }
 
     /* Owner read/write succeeds; other read of a 0600 root file is denied. */
     fd = open("/tmp/perm-user", O_RDWR);

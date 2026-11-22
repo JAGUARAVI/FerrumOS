@@ -4778,8 +4778,8 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
                     control.extend_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
                     control.extend_from_slice(&SCM_CREDENTIALS.to_le_bytes());
                     control.extend_from_slice(&seg.pid.to_le_bytes());
-                    control.extend_from_slice(&0u32.to_le_bytes());
-                    control.extend_from_slice(&0u32.to_le_bytes());
+                    control.extend_from_slice(&seg.uid.to_le_bytes());
+                    control.extend_from_slice(&seg.gid.to_le_bytes());
                     control.extend_from_slice(&[0u8; 4]); // cmsg padding
                 }
                 if !installed.is_empty() {

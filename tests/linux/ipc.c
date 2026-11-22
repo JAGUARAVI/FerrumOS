@@ -276,7 +276,8 @@ static void *path_server(void *arg) {
     if (c >= 0) {
         struct ucred cr;
         socklen_t cl = sizeof cr;
-        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0)
+        if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
+            cr.uid == geteuid() && cr.gid == getegid())
             path_peer_pid = cr.pid;
         char buf[16] = {0};
         ssize_t n = read(c, buf, sizeof buf);
@@ -403,7 +404,7 @@ static void test_dgram_connected(void) {
     struct ucred cr;
     socklen_t cl = sizeof cr;
     check(getsockopt(a, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
-              cr.pid == getpid(),
+              cr.pid == getpid() && cr.uid == geteuid() && cr.gid == getegid(),
           "DGRAM-CONN-PEERCRED");
     check(send(a, "dg", 2, 0) == 2, "DGRAM-CONN-SEND");
     struct pollfd pf = {.fd = b, .events = POLLIN, .revents = 0};
@@ -453,7 +454,7 @@ static void test_dgram_seqpacket(void) {
     struct ucred cr;
     socklen_t cl = sizeof cr;
     check(getsockopt(sv[0], SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0 &&
-              cr.pid == getpid(),
+              cr.pid == getpid() && cr.uid == geteuid() && cr.gid == getegid(),
           "SO-PEERCRED-PAIR");
     check(shutdown(sv[0], SHUT_WR) == 0, "STREAM-SHUTDOWN");
     check(read(sv[1], buf, sizeof buf) == 0, "STREAM-EOF");
@@ -491,7 +492,8 @@ static void test_passcred(void) {
         c->cmsg_type == SCM_CREDENTIALS) {
         struct ucred cr;
         memcpy(&cr, CMSG_DATA(c), sizeof cr);
-        found = cr.pid == getpid();
+        found = cr.pid == getpid() && cr.uid == getuid() &&
+                cr.gid == getgid();
     }
     check(found, "PASSCRED-CREDENTIALS");
     close(sv[0]);

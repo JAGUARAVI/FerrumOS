@@ -45,6 +45,8 @@ pub struct Segment {
     pub data: Vec<u8>,
     pub fds: Vec<*mut OpenFile>,
     pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub from: [u8; NAME_MAX],
     pub from_len: u8,
     pub truncated: bool,
@@ -67,6 +69,8 @@ struct Endpoint {
     name: [u8; NAME_MAX],
     namelen: u8,
     pid: u32,
+    uid: u32,
+    gid: u32,
     passcred: bool,
     shut_rd: bool,
     shut_wr: bool,
@@ -98,6 +102,7 @@ pub fn create(sock_type: u8) -> Option<u8> {
     for i in 0..MAX_ENDPOINTS {
         if unsafe { ENDPOINTS[i].is_none() } {
             let pid = crate::sched::current_tgid();
+            let c = crate::cred::current();
             unsafe {
                 ENDPOINTS[i] = Some(Box::new(Endpoint {
                     used: true,
@@ -114,6 +119,8 @@ pub fn create(sock_type: u8) -> Option<u8> {
                     name: [0; NAME_MAX],
                     namelen: 0,
                     pid,
+                    uid: c.euid,
+                    gid: c.egid,
                     passcred: false,
                     shut_rd: false,
                     shut_wr: false,
@@ -396,6 +403,8 @@ fn alloc_locked() -> Option<u8> {
                     name: [0; NAME_MAX],
                     namelen: 0,
                     pid: crate::sched::current_tgid(),
+                    uid: crate::cred::current().euid,
+                    gid: crate::cred::current().egid,
                     passcred: false,
                     shut_rd: false,
                     shut_wr: false,
@@ -504,15 +513,15 @@ pub fn peer_cred(id: u8) -> Option<(u32, u32, u32)> {
         _ => return None,
     };
     let peer = if e.peer != NONE { e.peer } else { e.dgram_peer };
-    let pid = if peer != NONE {
+    let peer = if peer != NONE {
         match unsafe { ENDPOINTS.get(peer as usize) } {
-            Some(Some(p)) if p.used => p.pid,
-            _ => e.pid,
+            Some(Some(p)) if p.used => (p.pid, p.uid, p.gid),
+            _ => (e.pid, e.uid, e.gid),
         }
     } else {
-        e.pid
+        (e.pid, e.uid, e.gid)
     };
-    Some((pid, 0, 0))
+    Some(peer)
 }
 
 pub fn set_passcred(id: u8, on: bool) {
@@ -593,10 +602,13 @@ pub fn send(
                     t.wwait = crate::sched::current_pid();
                     Err(EAGAIN)
                 } else {
+                    let c = crate::cred::current();
                     let seg = Segment {
                         data: data.to_vec(),
                         fds: core::mem::take(fds),
                         pid: unsafe { crate::sched::current_tgid() },
+                        uid: c.uid,
+                        gid: c.gid,
                         from,
                         from_len,
                         truncated: false,
@@ -648,6 +660,8 @@ pub fn recv(id: u8, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> 
                     data: Vec::new(),
                     fds: Vec::new(),
                     pid: e.pid,
+                    uid: e.uid,
+                    gid: e.gid,
                     from: e.name,
                     from_len: e.namelen,
                     truncated: false,
@@ -665,6 +679,8 @@ pub fn recv(id: u8, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> 
                             data: rest,
                             fds: Vec::new(),
                             pid: seg.pid,
+                            uid: seg.uid,
+                            gid: seg.gid,
                             from: seg.from,
                             from_len: seg.from_len,
                             truncated: false,
@@ -683,6 +699,8 @@ pub fn recv(id: u8, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> 
                     data: seg.data,
                     fds: seg.fds,
                     pid: seg.pid,
+                    uid: seg.uid,
+                    gid: seg.gid,
                     from: seg.from,
                     from_len: seg.from_len,
                     truncated: seg.truncated,
@@ -705,6 +723,8 @@ pub fn recv(id: u8, max: usize, nonblock: bool) -> Result<Option<Segment>, i32> 
                     data: Vec::new(),
                     fds: Vec::new(),
                     pid: e.pid,
+                    uid: e.uid,
+                    gid: e.gid,
                     from: e.name,
                     from_len: e.namelen,
                     truncated: false,
