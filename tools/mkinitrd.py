@@ -75,8 +75,10 @@ COMP_FLAG_LZ4 = 0
 CONTAINER = struct.Struct("<QIIQQII")  # 40 bytes
 assert CONTAINER.size == 40
 MAX_RAW = 16 * 1024 * 1024  # matches kernel/src/initrd.rs (alloc_contig cap)
-# User images are validated by user/validate.sh and must stay under 1 MiB.
-MAX_USER_ELF = 1024 * 1024
+# User images are validated by user/validate.sh.  The browser links rustls and
+# its pure-Rust crypto provider, so its explicit cap is 6 MiB; other programs
+# keep the historical 1 MiB limit in user/validate.sh.
+MAX_USER_ELF = 6 * 1024 * 1024
 MAX_MOTD = 1024 * 1024
 USER_BASE = 0x10000400000
 USER_LIMIT = USER_BASE + 64 * 1024 * 1024

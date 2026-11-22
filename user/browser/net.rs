@@ -1,4 +1,5 @@
-// HTTP/1.1 client over the FerrumOS socket syscalls.
+// HTTP/1.1 client over the FerrumOS socket syscalls, with an optional
+// rustls transport for https:// (third_party/tls).
 //
 // syscall ABI (from the kernel network task):
 //   33 socket(domain=2, type=1|2, proto=0) -> fd
@@ -11,6 +12,10 @@
 // sockaddr_in is { u16 family=2, u16 port (BE), u32 addr (network order),
 // 8 zero bytes }.  Everything here is bounded and every wait has a retry cap
 // so a missing NIC or a silent peer can never wedge the browser.
+//
+// An https:// URL never falls back to plaintext: if DNS, TCP, the TLS
+// handshake or certificate verification fails, the caller gets E_TLS and a
+// human-readable reason from rustls.
 
 use crate::util::{eq_ci, find, find_ci, trim, Buf};
 
@@ -32,6 +37,7 @@ pub const E_PROTOCOL: u8 = 6;
 pub const E_TLS: u8 = 7;
 pub const E_TOOBIG: u8 = 8;
 pub const E_NET: u8 = 9;
+pub const E_DOWNGRADE: u8 = 10;
 
 pub const MAX_BODY: usize = 1024 * 1024;
 
@@ -42,6 +48,7 @@ pub struct HttpUrl {
     pub port: u16,
     pub path: [u8; 512],
     pub path_len: usize,
+    pub tls: bool,
 }
 
 impl HttpUrl {
@@ -52,6 +59,7 @@ impl HttpUrl {
             port: 80,
             path: [0; 512],
             path_len: 0,
+            tls: false,
         }
     }
 
@@ -63,9 +71,17 @@ impl HttpUrl {
         &self.path[..self.path_len]
     }
 
+    fn default_port(&self) -> u16 {
+        if self.tls {
+            443
+        } else {
+            80
+        }
+    }
+
     pub fn host_header<const N: usize>(&self, out: &mut Buf<N>) {
         out.push_bytes(self.host());
-        if self.port != 80 {
+        if self.port != self.default_port() {
             out.push(b':');
             out.u64(self.port as u64);
         }
@@ -85,6 +101,10 @@ pub struct HttpOutcome {
     pub redirects: u8,
     pub err: u8,
     pub truncated: bool,
+    pub tls_kind: u8,
+    pub tls_msg: [u8; 200],
+    pub tls_len: usize,
+    pub tls_version: u8, // 12 or 13 when the handshake completed
 }
 
 impl HttpOutcome {
@@ -102,6 +122,10 @@ impl HttpOutcome {
             redirects: 0,
             err: E_PROTOCOL,
             truncated: false,
+            tls_kind: 0,
+            tls_msg: [0; 200],
+            tls_len: 0,
+            tls_version: 0,
         }
     }
     pub fn content_type(&self) -> &[u8] {
@@ -110,18 +134,22 @@ impl HttpOutcome {
     pub fn final_url(&self) -> &[u8] {
         &self.final_url[..self.final_len]
     }
+    pub fn tls_message(&self) -> &[u8] {
+        &self.tls_msg[..self.tls_len]
+    }
 }
 
 pub fn err_str(e: u8) -> &'static [u8] {
     match e {
-        E_BADURL => b"malformed HTTP URL",
+        E_BADURL => b"malformed URL",
         E_RESOLVE => b"host name could not be resolved",
         E_CONNECT => b"connection failed (offline or no route)",
         E_SEND => b"request could not be sent",
         E_TIMEOUT => b"the server did not answer in time",
         E_PROTOCOL => b"the server sent an invalid HTTP response",
-        E_TLS => b"TLS is not supported",
+        E_TLS => b"TLS handshake or certificate verification failed",
         E_TOOBIG => b"response body exceeds the 1 MiB limit",
+        E_DOWNGRADE => b"refused a secure-to-plaintext redirect",
         _ => b"network unavailable",
     }
 }
@@ -205,15 +233,22 @@ pub fn parse_ipv4(s: &[u8]) -> Option<[u8; 4]> {
 
 pub fn parse_http_url(url: &[u8]) -> Option<HttpUrl> {
     let url = trim(url);
-    let rest = if let Some(p) = find_ci(url, b"http://") {
+    let (rest, tls, default_port) = if let Some(p) = find_ci(url, b"http://") {
         if p != 0 {
             return None;
         }
-        &url[7..]
+        (&url[7..], false, 80u16)
+    } else if let Some(p) = find_ci(url, b"https://") {
+        if p != 0 {
+            return None;
+        }
+        (&url[8..], true, 443u16)
     } else {
         return None;
     };
     let mut u = HttpUrl::empty();
+    u.tls = tls;
+    u.port = default_port;
     let mut i = 0usize;
     while i < rest.len() && rest[i] != b'/' && rest[i] != b'?' && rest[i] != b'#' {
         i += 1;
@@ -226,7 +261,7 @@ pub fn parse_http_url(url: &[u8]) -> Option<HttpUrl> {
         Some(p) => {
             let ps = &hostport[p + 1..];
             if ps.is_empty() {
-                (&hostport[..p], 80u16)
+                (&hostport[..p], default_port)
             } else {
                 let mut v: u32 = 0;
                 for &b in ps {
@@ -241,7 +276,7 @@ pub fn parse_http_url(url: &[u8]) -> Option<HttpUrl> {
                 (&hostport[..p], v as u16)
             }
         }
-        None => (hostport, 80u16),
+        None => (hostport, default_port),
     };
     if host.is_empty() || host.len() > u.host.len() {
         return None;
@@ -287,15 +322,186 @@ fn make_sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
     a
 }
 
+#[cfg(ferrum_https)]
+fn tls_send(fd: usize, ptr: *const u8, len: usize) -> isize {
+    unsafe { crate::syscall4(SYS_SEND, fd, ptr as usize, len, 0) }
+}
+
+#[cfg(ferrum_https)]
+fn tls_recv(fd: usize, ptr: *mut u8, len: usize) -> isize {
+    unsafe { crate::syscall4(SYS_RECV, fd, ptr as usize, len, 0) }
+}
+
+#[derive(Clone, Copy)]
+struct TlsFailure {
+    kind: u8,
+    msg: [u8; 200],
+    len: usize,
+}
+
+impl TlsFailure {
+    fn new(kind: u8, msg: &[u8]) -> Self {
+        let mut e = TlsFailure {
+            kind,
+            msg: [0; 200],
+            len: 0,
+        };
+        e.len = msg.len().min(e.msg.len() - 1);
+        e.msg[..e.len].copy_from_slice(&msg[..e.len]);
+        e
+    }
+    fn message(&self) -> &[u8] {
+        &self.msg[..self.len]
+    }
+}
+
+#[cfg(ferrum_https)]
+fn conv_tls_error(e: ferrum_tls::TlsError) -> TlsFailure {
+    TlsFailure::new(e.kind, e.message())
+}
+
+/// One HTTP connection: plain TCP or an authenticated rustls session.
+/// There is deliberately no fallback path from TLS to TCP.
+struct Conn {
+    fd: usize,
+    #[cfg(ferrum_https)]
+    tls: Option<ferrum_tls::TlsConn>,
+    #[cfg(ferrum_https)]
+    tls_err: Option<TlsFailure>,
+    version: u8,
+}
+
+impl Conn {
+    fn open(url: &HttpUrl, ip: [u8; 4]) -> Result<Conn, TlsFailure> {
+        let fd = sys_socket();
+        if fd < 0 {
+            return Err(TlsFailure::new(9, b"socket() failed"));
+        }
+        let fd = fd as usize;
+        let addr = make_sockaddr(ip, url.port);
+        if sys_connect(fd, &addr) < 0 {
+            crate::close(fd);
+            return Err(TlsFailure::new(
+                9,
+                b"TCP connect failed (offline or no route)",
+            ));
+        }
+        if !url.tls {
+            return Ok(Conn {
+                fd,
+                #[cfg(ferrum_https)]
+                tls: None,
+                #[cfg(ferrum_https)]
+                tls_err: None,
+                version: 0,
+            });
+        }
+        #[cfg(ferrum_https)]
+        {
+            if !crate::tls::ready() {
+                crate::close(fd);
+                return Err(TlsFailure::new(
+                    ferrum_tls::E_MEMORY,
+                    b"TLS heap or platform hooks unavailable",
+                ));
+            }
+            crate::tls::refresh_clock();
+            return match ferrum_tls::TlsConn::connect(fd, url.host(), tls_send, tls_recv) {
+                Ok(t) => {
+                    let version = t.protocol_version();
+                    Ok(Conn {
+                        fd,
+                        tls: Some(t),
+                        tls_err: None,
+                        version,
+                    })
+                }
+                Err(e) => {
+                    crate::close(fd);
+                    Err(conv_tls_error(e))
+                }
+            };
+        }
+        #[cfg(not(ferrum_https))]
+        {
+            crate::close(fd);
+            Err(TlsFailure::new(9, b"this build has no TLS transport"))
+        }
+    }
+
+    fn take_tls_error(&mut self) -> Option<TlsFailure> {
+        #[cfg(ferrum_https)]
+        {
+            self.tls_err.take()
+        }
+        #[cfg(not(ferrum_https))]
+        {
+            None
+        }
+    }
+
+    fn send_all(&mut self, data: &[u8]) -> bool {
+        #[cfg(ferrum_https)]
+        if let Some(t) = self.tls.as_mut() {
+            return match t.write_all(data) {
+                Ok(()) => true,
+                Err(e) => {
+                    self.tls_err = Some(conv_tls_error(e));
+                    false
+                }
+            };
+        }
+        {
+            let mut off = 0usize;
+            let mut retries = 0;
+            while off < data.len() {
+                let n = sys_send(self.fd, &data[off..]);
+                if n > 0 {
+                    off += n as usize;
+                    retries = 0;
+                } else if retries < 4 {
+                    retries += 1;
+                } else {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+
+    fn recv(&mut self, out: &mut [u8]) -> isize {
+        #[cfg(ferrum_https)]
+        if let Some(t) = self.tls.as_mut() {
+            return match t.read(out) {
+                Ok(n) => n as isize,
+                Err(e) => {
+                    self.tls_err = Some(conv_tls_error(e));
+                    -1
+                }
+            };
+        }
+        sys_recv(self.fd, out)
+    }
+
+    fn shutdown(&mut self) {
+        #[cfg(ferrum_https)]
+        if let Some(t) = self.tls.as_mut() {
+            t.close();
+        }
+        crate::close(self.fd);
+        self.fd = usize::MAX;
+    }
+}
+
 fn copy_final(out: &mut [u8; 512], url: &[u8]) -> usize {
     let n = url.len().min(out.len());
     out[..n].copy_from_slice(&url[..n]);
     n
 }
 
-/// Resolve a Location header against the current URL.  Returns the URL to
-/// request next; `tls` is set for https redirects.  Image sources use the same
-/// relative-reference rules.
+/// Resolve a Location (or image src) against the current URL.  Returns the
+/// URL to request next; `tls` is set for an explicitly secure reference.
+/// Relative references inherit the base scheme, so an HTTPS page stays HTTPS.
 pub fn resolve_location(base: &[u8], loc: &[u8], out: &mut [u8; 512], tls: &mut bool) -> usize {
     let loc = trim(loc);
     if loc.is_empty() {
@@ -306,25 +512,34 @@ pub fn resolve_location(base: &[u8], loc: &[u8], out: &mut [u8; 512], tls: &mut 
         return copy_final(out, loc);
     }
     if loc.len() >= 7 && eq_ci(&loc[..7], b"http://") {
+        *tls = false;
         return copy_final(out, loc);
     }
+    let base_tls = base.len() >= 8 && eq_ci(&base[..8], b"https://");
+    let scheme_len = if base_tls {
+        8
+    } else if base.len() >= 7 && eq_ci(&base[..7], b"http://") {
+        7
+    } else {
+        0
+    };
+    if scheme_len == 0 {
+        return 0;
+    }
+    *tls = base_tls;
     if loc.len() >= 2 && &loc[..2] == b"//" {
         let mut b = Buf::<512>::new();
-        b.push_str("http:");
+        b.push_str(if base_tls { "https:" } else { "http:" });
         b.push_bytes(loc);
         return copy_final(out, b.as_bytes());
     }
     // Base: scheme://host[:port] + path
     let mut prefix_end = 0usize;
-    if let Some(p) = find_ci(base, b"http://") {
-        if p == 0 {
-            let rest = &base[7..];
-            if let Some(slash) = rest.iter().position(|&b| b == b'/') {
-                prefix_end = 7 + slash;
-            } else {
-                prefix_end = base.len();
-            }
-        }
+    let rest = &base[scheme_len..];
+    if let Some(slash) = rest.iter().position(|&b| b == b'/') {
+        prefix_end = scheme_len + slash;
+    } else {
+        prefix_end = base.len();
     }
     if loc[0] == b'/' {
         let mut b = Buf::<512>::new();
@@ -531,7 +746,7 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
     let mut current_len = copy_final(&mut current, url);
     let mut redirects = 0u8;
     loop {
-        let mut parsed = match parse_http_url(&current[..current_len]) {
+        let parsed = match parse_http_url(&current[..current_len]) {
             Some(p) => p,
             None => {
                 result.err = E_BADURL;
@@ -545,27 +760,38 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
                 return result;
             }
         };
-        let fd = sys_socket();
-        if fd < 0 {
-            result.err = E_NET;
-            return result;
-        }
-        let fd = fd as usize;
-        let addr = make_sockaddr(ip, parsed.port);
-        if sys_connect(fd, &addr) < 0 {
-            crate::close(fd);
-            result.err = E_CONNECT;
-            return result;
-        }
+        let mut conn = match Conn::open(&parsed, ip) {
+            Ok(c) => c,
+            Err(e) => {
+                result.err = if parsed.tls { E_TLS } else { E_CONNECT };
+                if parsed.tls {
+                    result.tls_kind = e.kind;
+                    let m = e.message();
+                    result.tls_len = m.len().min(result.tls_msg.len() - 1);
+                    result.tls_msg[..result.tls_len].copy_from_slice(&m[..result.tls_len]);
+                }
+                result.status = 0;
+                result.body_len = 0;
+                return result;
+            }
+        };
+        result.tls_version = conn.version;
         let mut req = Buf::<768>::new();
         req.push_str("GET ");
         req.push_bytes(parsed.path());
         req.push_str(" HTTP/1.1\r\nHost: ");
         parsed.host_header(&mut req);
-        req.push_str("\r\nUser-Agent: FerrumBrowser/1.0\r\nAccept: text/html,text/plain,*/*\r\nConnection: close\r\n\r\n");
-        if sys_send(fd, req.as_bytes()) <= 0 {
-            crate::close(fd);
-            result.err = E_SEND;
+        req.push_str("\r\nUser-Agent: FerrumBrowser/1.0\r\nAccept: text/html,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+        if !conn.send_all(req.as_bytes()) {
+            let te = conn.take_tls_error();
+            conn.shutdown();
+            result.err = if te.is_some() { E_TLS } else { E_SEND };
+            if let Some(e) = te {
+                result.tls_kind = e.kind;
+                let m = e.message();
+                result.tls_len = m.len().min(result.tls_msg.len() - 1);
+                result.tls_msg[..result.tls_len].copy_from_slice(&m[..result.tls_len]);
+            }
             return result;
         }
         let limit = out.len().min(MAX_BODY + 96 * 1024);
@@ -578,14 +804,13 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
         let mut timeouts = 0u32;
         let mut loc = [0u8; 512];
         let mut loc_len = 0usize;
-        let mut tls_redirect = false;
         loop {
             if total >= limit {
                 result.truncated = true;
                 break;
             }
             let want = (limit - total).min(4096);
-            let n = sys_recv(fd, &mut out[total..total + want]);
+            let n = conn.recv(&mut out[total..total + want]);
             if n > 0 {
                 total += n as usize;
                 if header_end.is_none() {
@@ -617,7 +842,7 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
                             }
                         }
                         if status == 0 {
-                            crate::close(fd);
+                            conn.shutdown();
                             result.err = E_PROTOCOL;
                             return result;
                         }
@@ -683,11 +908,20 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
                 }
                 continue;
             }
-            // hard socket error
-            result.err = E_NET;
+            // hard socket error (TLS failures carry a reason)
+            let te = conn.take_tls_error();
+            if let Some(e) = te {
+                result.err = E_TLS;
+                result.tls_kind = e.kind;
+                let m = e.message();
+                result.tls_len = m.len().min(result.tls_msg.len() - 1);
+                result.tls_msg[..result.tls_len].copy_from_slice(&m[..result.tls_len]);
+            } else {
+                result.err = E_NET;
+            }
             break;
         }
-        crate::close(fd);
+        conn.shutdown();
 
         if result.err != E_PROTOCOL || result.status == 0 {
             // result.err was set by the timeout/error paths above
@@ -702,11 +936,15 @@ pub fn http_get(url: &[u8], out: &mut [u8]) -> HttpOutcome {
                 return result;
             }
             let mut next = [0u8; 512];
-            let mut tls = false;
+            let mut tls = parsed.tls;
             let next_len = resolve_location(&current[..current_len], &loc[..loc_len], &mut next, &mut tls);
-            if tls {
-                result.err = E_TLS;
+            if parsed.tls && !tls {
+                // A secure page may not silently downgrade to plaintext.
+                result.err = E_DOWNGRADE;
                 result.body_len = 0;
+                let m = b"https-to-http redirect blocked";
+                result.tls_len = m.len();
+                result.tls_msg[..m.len()].copy_from_slice(m);
                 return result;
             }
             if next_len == 0 || next_len > next.len() {

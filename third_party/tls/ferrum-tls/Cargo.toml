@@ -1,0 +1,23 @@
+[package]
+name = "ferrum-tls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "FerrumOS vendored rustls transport (no_std, pure Rust crypto)"
+
+[dependencies]
+getrandom = { version = "0.4.3", default-features = false, features = ["sys_rng"] }
+rustls = { version = "0.23.46", default-features = false, features = ["tls12"] }
+rustls-pki-types = { version = "1.13.0", default-features = false, features = ["alloc"] }
+rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["alloc", "tls12", "zeroize"] }
+webpki-roots = { version = "1.0.4", default-features = false }
+
+[features]
+# Host-only probe used by tests/browser/tls_test.py; never enabled for the
+# freestanding browser build.
+std-probe = []
+
+[[bin]]
+name = "sni_probe"
+path = "src/bin/sni_probe.rs"
+required-features = ["std-probe"]

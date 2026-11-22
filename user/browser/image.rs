@@ -203,10 +203,9 @@ fn fetch(url: &[u8]) -> Result<usize, &'static str> {
             return Err("mmap");
         }
         let buf = core::slice::from_raw_parts_mut(FETCH as *mut u8, FETCH_BYTES);
-        if url.len() >= 8 && eq_ci(&url[..8], b"https://") {
-            return Err("tls");
-        }
-        if url.len() >= 7 && eq_ci(&url[..7], b"http://") {
+        if (url.len() >= 8 && eq_ci(&url[..8], b"https://"))
+            || (url.len() >= 7 && eq_ci(&url[..7], b"http://"))
+        {
             // A polled e1000 + slirp test bench occasionally drops the SYN of
             // a back-to-back request.  Real browsers retry image GETs, so do a
             // bounded number of attempts here; this never blocks forever.
@@ -227,7 +226,7 @@ fn fetch(url: &[u8]) -> Result<usize, &'static str> {
                     return Ok(res.body_len);
                 }
                 if res.err == net::E_TLS {
-                    return Err("tls");
+                    return Err("tls-cert");
                 }
                 if res.err == net::E_BADURL || res.err == net::E_PROTOCOL {
                     return Err("http");
@@ -236,6 +235,7 @@ fn fetch(url: &[u8]) -> Result<usize, &'static str> {
                     net::E_TIMEOUT => "http-timeout",
                     net::E_CONNECT => "http-connect",
                     net::E_SEND => "http-send",
+                    net::E_DOWNGRADE => "tls-downgrade",
                     _ => "http",
                 };
                 attempt += 1;

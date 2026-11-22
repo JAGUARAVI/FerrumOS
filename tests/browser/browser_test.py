@@ -11,7 +11,8 @@ Checks:
   * clicking the /etc/motd anchor navigates to file:///etc/motd
   * the Back toolbar button returns to about:ferrum
   * PageDown scrolls the viewport
-  * https:// shows the explicit TLS-unsupported page
+  * https:// to a reserved .invalid name fails cleanly (no panic, no fallback);
+    the full certificate/TLS matrix lives in tests/browser/tls_test.py
   * http://10.0.2.2:8000/ fetches a local styled page whose title is
     BROWSER-HTTP-OK and whose green accent bar appears in the screenshot
   * Ctrl+Q exits with status 0 and the shell prompt returns
@@ -405,10 +406,13 @@ def start_http_server(port: int, bind="127.0.0.2"):
 # ---------------------------------------------------------------------------
 
 class Session:
-    def __init__(self, args, machine="q35", disk=None):
+    def __init__(self, args, machine="q35", disk=None, guestfwd=None):
         self.args = args
         self.machine = machine
         self.disk = disk
+        # Optional list of (guest_port, host_port) slirp guestfwd rules;
+        # defaults to the single HTTP fixture port used by browser_test.py.
+        self.guestfwd = guestfwd
         self.dir = tempfile.mkdtemp(prefix="ferrum-browser-")
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
@@ -442,14 +446,24 @@ class Session:
         if a.kvm:
             cmd.append("-enable-kvm")
         if a.net:
-            # The fixture listens on 127.0.0.2 and the selected port; slirp's
-            # guestfwd maps that same guest-visible port to the host server.
+            # Fixtures listen on 127.0.0.2; slirp guestfwd maps each selected
+            # guest-visible port to the corresponding host server.  Tests that
+            # need several TLS endpoints pass an explicit list.
             nc = shutil.which("nc") or "/usr/bin/nc"
-            cmd += [
-                "-nic",
-                ("user,model=e1000,host=10.0.2.254,"
-                 f"guestfwd=tcp:10.0.2.2:{a.http_port}-cmd:{nc} 127.0.0.2 {a.http_port}"),
-            ]
+            rules = self.guestfwd
+            if rules is None:
+                rules = [(a.http_port, a.http_port)]
+            # -N shuts the socket down as soon as its stdin reaches EOF, so
+            # QEMU releases the guestfwd chardev promptly under TCG load.
+            if rules:
+                fw = ",".join(
+                    f"guestfwd=tcp:10.0.2.2:{g}-cmd:{nc} 127.0.0.2 {h}"
+                    for g, h in rules
+                )
+                nic = f"user,model=e1000,host=10.0.2.254,{fw}"
+            else:
+                nic = "user,model=e1000,host=10.0.2.254"
+            cmd += ["-nic", nic]
         else:
             cmd += ["-nic", "none"]
         cmd += ["-drive", f"file={image_copy},format=raw,if=ide"]
@@ -814,19 +828,23 @@ def run(args) -> int:
         sess.monitor.key("home")
         time.sleep(0.8)
 
-        # --- TLS refusal ----------------------------------------------------
-        sess.serial.type_text(b"\x0c", delay=0.15)
-        time.sleep(0.2)
-        sess.serial.type_text(b"https://example.com/\n", delay=0.80)
-        load = read_line_after(b"[browser] ", timeout=40)
-        note("browser log: " + load.decode("latin-1", "replace").strip())
-        check(b"status=tls" in load, "https:// shows the TLS-unsupported status")
-        check(b"title=TLS is not supported" in load, "TLS error page has a clear title")
-        png, w, h, px = sess.screenshot("browser-tls", settle=1.5)
-        shots.append(png)
-        st = stats(px, w, h)
-        note(f"  screenshot {png} colors={st['colors']} bright={st['bright']}")
-        check(st["bright"] > 100, "TLS error page text visible")
+        # --- HTTPS resolution failure (no panic, no fallback) --------------
+        if args.net:
+            sess.serial.type_text(b"\x0c", delay=0.15)
+            time.sleep(0.2)
+            sess.serial.type_text(b"https://does-not-exist.invalid/\n", delay=0.80)
+            load = read_line_after(b"[browser] ", timeout=120)
+            note("browser log: " + load.decode("latin-1", "replace").strip())
+            check(b"status=error" in load, "unresolvable https:// fails cleanly")
+            check(b"title=Network error" in load,
+                  "unresolvable https:// shows the network error page")
+            png, w, h, px = sess.screenshot("browser-tls", settle=1.5)
+            shots.append(png)
+            st = stats(px, w, h)
+            note(f"  screenshot {png} colors={st['colors']} bright={st['bright']}")
+            check(st["bright"] > 100, "network error page text visible")
+        else:
+            note("  HTTPS failure check disabled (--no-net)")
 
         # --- HTTP -----------------------------------------------------------
         if args.net:

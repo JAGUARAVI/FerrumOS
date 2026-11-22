@@ -62,6 +62,23 @@ for name in "${programs[@]}"; do
     src="$PROG_DIR/$name.rs"
     elf="$OUT/$name.elf"
     extra=()
+    if [ "$name" = "browser" ]; then
+        # HTTPS links the vendored no_std rustls transport and its pure-Rust
+        # RustCrypto provider.  build/tls is staged by third_party/tls/build.sh
+        # (the Makefile builds it before the userland).
+        tls="$ROOT/build/tls"
+        if [ ! -f "$tls/libferrum_tls.rlib" ] || [ ! -f "$tls/libferrum_heap.rlib" ]; then
+            echo "BUILD FAILED: build/tls missing (run third_party/tls/build.sh)" >&2
+            status=1
+            continue
+        fi
+        extra=(
+            --cfg ferrum_https
+            --extern ferrum_tls="$tls/libferrum_tls.rlib"
+            --extern ferrum_heap="$tls/libferrum_heap.rlib"
+            -L dependency="$tls/deps"
+        )
+    fi
     if [ "$name" = "js" ]; then
         # The JS runtime is too large for the embedded initrd, so it lives on
         # FerrumFS at /disk/bin/js.  It links the vendored no_std Boa engine.
@@ -101,6 +118,11 @@ for name in "${programs[@]}"; do
 
     if [ "$name" = "js" ]; then
         validate_env=(FERRUM_MAX_ELF_SIZE=$((8 * 1024 * 1024)))
+    elif [ "$name" = "browser" ]; then
+        # rustls + pure-Rust RSA/ECDSA/AES realistically lands above the
+        # historical 1 MiB browser cap but stays far below the 16 MiB image
+        # window; keep the cap explicit and checked.
+        validate_env=(FERRUM_MAX_ELF_SIZE=$((6 * 1024 * 1024)))
     else
         validate_env=()
     fi

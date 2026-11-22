@@ -62,7 +62,11 @@ const SOCK_RX: usize = 8192;
 /// this fixed table.  The old value (8) left no room for a listener plus a few
 /// concurrent clients, so a server could not accept more than a handful of
 /// connections even though each connection is cheap.
-const MAX_SOCKETS: usize = 16;
+// 16 was too small for a normal browser workload: a page can hold a few
+// HTTPS connections while several local services listen on loopback.  64
+// keeps the static Socket table (~1.3 MiB) comfortably inside the kernel
+// image bound and leaves room for server + client sockets.
+const MAX_SOCKETS: usize = 64;
 /// Per-listener accept queue bound.  `listen(backlog)` is clamped to this
 /// range; additional SYNs are dropped (the peer retransmits) rather than
 /// growing kernel memory without limit.

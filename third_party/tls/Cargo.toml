@@ -1,0 +1,12 @@
+[workspace]
+resolver = "2"
+members = ["ferrum-tls", "ferrum-heap", "tls-server"]
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = false
+codegen-units = 1
+debug = false
+strip = "symbols"
+overflow-checks = false

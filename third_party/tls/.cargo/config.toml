@@ -1,0 +1,14 @@
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[net]
+offline = true
+
+# getrandom 0.4 calls an application-provided CSPRNG instead of the host
+# Linux syscall/libc.  ferrum-tls exports __getrandom_v03_custom, which
+# forwards to the FerrumOS SYS_RANDOM hook installed by the browser.
+[build]
+rustflags = ["--cfg", "getrandom_backend=\"custom\""]

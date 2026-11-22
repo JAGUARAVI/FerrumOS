@@ -71,7 +71,7 @@ The user's explicit steering for this repository:
   `make test-nativeabi`, `make test-shelljobs`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
-  `make test-net-e1000e`, `make test-browser-img`.
+  `make test-browser-tls`, `make test-net-e1000e`, `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
@@ -207,14 +207,21 @@ The user's explicit steering for this repository:
   research: `docs/SHELLS.md`; process ABI: `docs/PROCESS_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
-  `file://`, HTTP, links, scrolling and screenshots. HTTPS deliberately shows
-  a TLS-unsupported page. A pinned headless Blitz renderer (Stylo/Taffy/
-  Parley/Vello CPU, A71, `docs/BLITZ.md`) runs through the Linux ABI and
-  produces a byte-identical host/guest 640x480 PPM, but it has no window,
-  input, GPU, network, JavaScript or font fallback and is not the browser.
-  Page `<script>` runs in a compact no-alloc ES5-subset
-  interpreter (`user/browser/js.rs`); `python3 tests/browser/js_test.py`
-  proves `document.write`, DOM text setters and `document.title`. It is not
+  `file://`, HTTP, links, scrolling and screenshots. HTTPS is implemented with
+  a vendored `no_std` rustls 0.23 / pure-Rust RustCrypto provider
+  (`third_party/tls`), webpki-roots and a kernel-CSPRNG/CMOS-clock bridge:
+  SNI, chain/hostname/validity verification, ALPN http/1.1, redirects and an
+  explicit TLS error page (no plaintext fallback). `make test-browser-tls`
+  proves TLS 1.2/1.3, trusted/wrong-name/untrusted/expired certificates,
+  protocol failure, redirects and recovery; see `docs/BROWSER_TLS.md`. This is
+  integration-level evidence, not an independent security audit. A pinned
+  headless Blitz renderer (Stylo/Taffy/Parley/Vello CPU, A71,
+  `docs/BLITZ.md`) runs through the Linux ABI and produces a byte-identical
+  host/guest 640x480 PPM, but it has no window, input, GPU, network,
+  JavaScript or font fallback and is not the browser. Page `<script>` runs in
+  a compact no-alloc ES5-subset interpreter (`user/browser/js.rs`);
+  `python3 tests/browser/js_test.py` proves `document.write`, DOM text setters
+  and `document.title`. It is not
   SpiderMonkey: no event loop, closures, prototypes or external scripts.
 
 ## Storage drivers and kernel budget

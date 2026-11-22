@@ -105,6 +105,10 @@ pub struct Browser {
     http_status: u16,
     error: bool,
     tls: bool,
+    https: bool,
+    tls_version: u8,
+    tls_msg: [u8; 200],
+    tls_msg_len: usize,
     load_ms: u64,
     js_scripts: usize,
     js_writes: usize,
@@ -154,6 +158,10 @@ impl Browser {
             http_status: 0,
             error: false,
             tls: false,
+            https: false,
+            tls_version: 0,
+            tls_msg: [0; 200],
+            tls_msg_len: 0,
             load_ms: 0,
             js_scripts: 0,
             js_writes: 0,
@@ -303,28 +311,16 @@ impl Browser {
         let mut kind = 0u8;
         let mut err = false;
         let mut tls = false;
+        let mut https = false;
+        let mut tls_version = 0u8;
+        let mut tls_msg = [0u8; 200];
+        let mut tls_msg_len = 0usize;
         let mut http = 0u16;
         let mut final_url = [0u8; 512];
         let mut final_len = 0usize;
         let len: usize;
 
-        if prefix_ci(url, b"https://") {
-            tls = true;
-            err = true;
-            kind = 3;
-            status.push_str("TLS unsupported");
-            len = {
-                let d = bulk();
-                page::put_error(
-                    d,
-                    b"TLS is not supported",
-                    b"TLS is not supported",
-                    b"Ferrum Browser speaks plain HTTP/1.1 only. It has no TLS library and no certificate store, so an https:// address is refused immediately instead of hanging on a handshake. Page scripts run in a compact in-tree ES5-subset engine.",
-                    b"Try an http:// address, file:///etc/motd, or the built-in about:ferrum page.",
-                    url,
-                )
-            };
-        } else if prefix_ci(url, b"file://") {
+        if prefix_ci(url, b"file://") {
             let mut path = Buf::<512>::new();
             file_path(url, &mut path);
             let n = {
@@ -363,7 +359,7 @@ impl Browser {
                 };
                 status.push_str("file");
             }
-        } else if prefix_ci(url, b"http://") {
+        } else if prefix_ci(url, b"http://") || prefix_ci(url, b"https://") {
             let res = {
                 let d = bulk();
                 crate::net::http_get(url, d)
@@ -372,9 +368,15 @@ impl Browser {
                 err = true;
                 kind = 3;
                 tls = res.err == crate::net::E_TLS;
+                https = false; // a failed load is not a secure page
+                tls_version = res.tls_version;
+                tls_msg_len = res.tls_len.min(tls_msg.len() - 1);
+                tls_msg[..tls_msg_len].copy_from_slice(&res.tls_msg[..tls_msg_len]);
                 http = res.status;
                 if tls {
-                    status.push_str("TLS unsupported");
+                    status.push_str("TLS error");
+                } else if res.err == crate::net::E_DOWNGRADE {
+                    status.push_str("TLS downgrade blocked");
                 } else if res.err == crate::net::E_NET
                     || res.err == crate::net::E_RESOLVE
                     || res.err == crate::net::E_CONNECT
@@ -386,12 +388,26 @@ impl Browser {
                 len = {
                     let d = bulk();
                     if tls {
+                        let reason: &[u8] = if res.tls_len > 0 {
+                            res.tls_message()
+                        } else {
+                            crate::net::err_str(res.err)
+                        };
                         page::put_error(
                             d,
-                            b"TLS is not supported",
-                            b"TLS is not supported",
-                            b"The server redirected to https://, which this browser cannot speak. No TLS handshake is attempted; the page fails cleanly.",
-                            b"Try an http:// mirror or a local file.",
+                            b"TLS connection failed",
+                            b"Secure connection failed",
+                            reason,
+                            b"The certificate chain, host name and validity period were verified. The browser did not fall back to plaintext.",
+                            url,
+                        )
+                    } else if res.err == crate::net::E_DOWNGRADE {
+                        page::put_error(
+                            d,
+                            b"TLS downgrade blocked",
+                            b"Refused an insecure redirect",
+                            b"A page loaded over https:// tried to redirect to plain http://. The browser refuses this downgrade instead of sending the request in clear text.",
+                            b"Use an https:// address on the same site, or a local file.",
                             url,
                         )
                     } else {
@@ -408,6 +424,12 @@ impl Browser {
             } else {
                 kind = 2;
                 http = res.status;
+                https = if res.final_len > 0 {
+                    prefix_ci(res.final_url(), b"https://")
+                } else {
+                    prefix_ci(url, b"https://")
+                };
+                tls_version = res.tls_version;
                 err = res.status >= 400;
                 final_len = res.final_len;
                 if final_len > 0 {
@@ -484,9 +506,9 @@ impl Browser {
                 page::put_error(
                     d,
                     b"Unsupported URL scheme",
-                    b"Only http, file and about are supported",
-                    b"HTTPS is refused with an explicit TLS error. Other schemes (ftp, gopher, mailto) are not implemented.",
-                    b"Type an http:// or file:// address.",
+                    b"Only http, https, file and about are supported",
+                    b"Other schemes (ftp, gopher, mailto) are not implemented.",
+                    b"Type an http://, https:// or file:// address.",
                     url,
                 )
             };
@@ -495,6 +517,10 @@ impl Browser {
         self.page_kind = kind;
         self.error = err;
         self.tls = tls;
+        self.https = https;
+        self.tls_version = tls_version;
+        self.tls_msg = tls_msg;
+        self.tls_msg_len = tls_msg_len;
         self.http_status = http;
         self.page_bytes = len;
 
@@ -822,10 +848,61 @@ impl Browser {
         crate::write_all(1, b.as_bytes());
     }
 
+    fn log_compact(&self) {
+        // The 16550/serial mirror can drop bytes under heavy TCG load.  Emit
+        // a short machine-readable status three times before the long
+        // [browser] line so the TLS test can assert on at least one copy
+        // without depending on an exact 200-byte line arriving intact.
+        let mut b = Buf::<1024>::new();
+        b.push_str("[btls] ");
+        match self.page_kind {
+            0 => b.push_str("status=about"),
+            1 => b.push_str("status=file"),
+            2 => {
+                b.push_str("status=");
+                b.u64(self.http_status as u64);
+            }
+            _ => {
+                if self.tls {
+                    b.push_str("status=tls");
+                } else {
+                    b.push_str("status=error");
+                }
+            }
+        }
+        if self.https {
+            b.push_str(" secure=1");
+        }
+        if self.tls_version != 0 {
+            b.push_str(" tlsver=");
+            b.u64(self.tls_version as u64);
+        }
+        if self.current_len > 0 {
+            b.push_str(" final=");
+            b.push_bytes(&self.current[..self.current_len]);
+        }
+        b.push_str(" title=");
+        b.push_bytes(&self.title[..self.title_len]);
+        if self.tls_msg_len > 0 {
+            b.push_str(" err=");
+            for &c in &self.tls_msg[..self.tls_msg_len] {
+                b.push(if c >= 0x20 && c != 0x7f { c } else { b' ' });
+            }
+        }
+        b.push(b'\n');
+        for _ in 0..3 {
+            crate::write_all(1, b.as_bytes());
+        }
+    }
+
     fn log_load(&self) {
+        self.log_compact();
         let mut b = Buf::<900>::new();
         b.push_str("[browser] url=");
         b.push_bytes(&self.url[..self.url_len]);
+        if self.https {
+            b.push_str(" secure=1");
+        }
         b.push_str(" status=");
         match self.page_kind {
             0 => b.push_str("about"),
@@ -841,6 +918,16 @@ impl Browser {
         }
         b.push_str(" bytes=");
         b.u64(self.page_bytes as u64);
+        if self.page_kind == 2 && self.https {
+            b.push_str(" tlsver=");
+            b.u64(self.tls_version as u64);
+        }
+        if self.page_kind == 3 && self.tls_msg_len > 0 {
+            b.push_str(" tlsmsg=");
+            for &c in &self.tls_msg[..self.tls_msg_len] {
+                b.push(if c >= 0x20 && c != 0x7f { c } else { b' ' });
+            }
+        }
         b.push_str(" title=");
         b.push_bytes(&self.title[..self.title_len]);
         b.push_str(" ms=");
@@ -1544,7 +1631,13 @@ impl Browser {
         // mode chip
         let (mx, my, mw, mh) = self.mode_rect(sw);
         let (label, dot) = match self.page_kind {
-            2 => (b"HTTP".as_slice(), C_GREEN),
+            2 => {
+                if self.https {
+                    (b"HTTPS".as_slice(), C_GREEN)
+                } else {
+                    (b"HTTP".as_slice(), C_GREEN)
+                }
+            }
             1 => (b"FILE".as_slice(), C_BLUE),
             3 => {
                 if self.tls {

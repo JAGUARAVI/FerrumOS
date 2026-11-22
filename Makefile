@@ -42,6 +42,13 @@ DESKTOP_ELF := $(BUILD)/user/desktop.elf
 # Native Boa JS runtime.  It is far too large for the embedded initrd, so it
 # is injected into the FerrumFS partition as /bin/js and spawned by path.
 BOA_STAMP   := $(BUILD)/boa/libboa_engine.rlib
+TLS_STAMP   := $(BUILD)/tls/libferrum_tls.rlib
+TLS_SRCS    := third_party/tls/build.sh third_party/tls/Cargo.toml \
+               third_party/tls/Cargo.lock third_party/tls/.cargo/config.toml \
+               $(wildcard third_party/tls/ferrum-tls/src/*.rs) \
+               third_party/tls/ferrum-tls/Cargo.toml \
+               $(wildcard third_party/tls/ferrum-heap/src/*.rs) \
+               third_party/tls/ferrum-heap/Cargo.toml
 BOA_SRCS    := $(shell find third_party/boa/boa third_party/boa/std -type f \( -name '*.rs' -o -name 'Cargo.toml' \) | LC_ALL=C sort)
 JS_ELF      := $(BUILD)/diskbin/js
 WAYLAND_STAMP := $(BUILD)/.wayland-stamp
@@ -80,7 +87,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
-        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-img test-usb \
+        test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-img test-usb \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-shelljobs test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-audio \
@@ -109,7 +116,12 @@ $(BOA_STAMP): $(BOA_SRCS) third_party/boa/Cargo.toml third_party/boa/Cargo.lock 
 	@echo "[1/2] vendored Boa (no_std, LTO)"
 	@./third_party/boa/build.sh
 
-$(USER_STAMP): $(USER_SRCS) $(BOA_STAMP)
+$(TLS_STAMP): $(TLS_SRCS) $(wildcard third_party/tls/vendor/*/Cargo.toml)
+	@mkdir -p $(BUILD)
+	@echo "[1/2] vendored rustls (no_std, pure Rust)"
+	@./third_party/tls/build.sh
+
+$(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 	@mkdir -p $(BUILD)
 	@echo "[1-2/7] userland"
 	@set -eu; \
@@ -526,6 +538,10 @@ test-browser: $(BIOS_IMG)
 	@echo "== browser end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/browser_test.py
 
+test-browser-tls: $(BIOS_IMG)
+	@echo "== browser HTTPS/TLS test (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/browser/tls_test.py
+
 test-browser-img: $(BIOS_IMG) hostfs
 	@echo "== browser PNG image test (BIOS, i440fx/FerrumFS + e1000, TCG)"
 	@set -eu; python3 tests/browser/img_test.py
@@ -765,6 +781,7 @@ help:
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
 	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"

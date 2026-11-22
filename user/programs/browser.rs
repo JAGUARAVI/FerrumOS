@@ -3,9 +3,9 @@
 //   /bin/browser [url]
 //
 // Framebuffer + backbuffer, PS/2 mouse/keyboard input, a from-scratch HTML
-// parser / CSS cascade / block-inline layout engine, file:// and plain HTTP
-// transports, and a dark modern chrome.  No TLS; page scripts run in a
-// compact in-tree ES5-subset JavaScript interpreter.
+// parser / CSS cascade / block-inline layout engine, file://, HTTP and
+// rustls-backed HTTPS transports, and a dark modern chrome.  Page scripts run
+// in a compact in-tree ES5-subset JavaScript interpreter.
 #![no_std]
 #![no_main]
 #![allow(static_mut_refs)]
@@ -34,6 +34,8 @@ mod layout;
 mod page;
 #[path = "../browser/net.rs"]
 mod net;
+#[path = "../browser/tls.rs"]
+mod tls;
 #[path = "../browser/fs.rs"]
 mod fs;
 #[path = "../browser/png.rs"]
@@ -54,13 +56,37 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
 
     crate::gui(true);
 
+    // The TLS stack needs an allocator.  Use the program break (the 32 MiB
+    // mmap window is already reserved for the framebuffer and PNG arenas).
+    if !ferrum_heap::init(16 * 1024 * 1024) {
+        crate::write_all(1, b"browser: TLS heap init failed; https will report an error\n");
+    } else if !crate::tls::init() {
+        crate::write_all(1, b"browser: TLS platform hooks failed\n");
+    }
+
     let mut initial = [0u8; 512];
     let mut n = 0usize;
-    if argc > 1 {
-        if let Some(s) = unsafe { argv_get(argc, argv, 1) } {
-            n = s.len().min(511);
-            initial[..n].copy_from_slice(&s[..n]);
+    let mut ca = [0u8; 256];
+    let mut ca_len = 0usize;
+    let mut i = 1usize;
+    while i < argc {
+        if let Some(arg) = unsafe { argv_get(argc, argv, i) } {
+            if arg == b"--ca".as_slice() {
+                if let Some(path) = unsafe { argv_get(argc, argv, i + 1) } {
+                    ca_len = path.len().min(ca.len() - 1);
+                    ca[..ca_len].copy_from_slice(&path[..ca_len]);
+                    i += 2;
+                    continue;
+                }
+            } else if n == 0 {
+                n = arg.len().min(511);
+                initial[..n].copy_from_slice(&arg[..n]);
+            }
         }
+        i += 1;
+    }
+    if ca_len > 0 && !crate::tls::load_ca(&ca[..ca_len]) {
+        crate::write_all(1, b"browser: could not load --ca trust anchor\n");
     }
 
     let b = unsafe { &mut *core::ptr::addr_of_mut!(BROWSER) };
