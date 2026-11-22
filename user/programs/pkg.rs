@@ -1,0 +1,2206 @@
+// pkg: native FerrumOS package manager for local `.fpkg` files.
+//
+// The on-disk format, CLI, database layout and the explicit non-claims are
+// documented in docs/PKG.md.  This program uses only the native syscall ABI
+// (open/read/write/mkdir/unlink/rename/stat/readlink/chmod) and never loads
+// an entire package into memory: payload bytes are checked and copied in
+// 4 KiB chunks.
+#![no_std]
+#![no_main]
+
+include!("../userlib.rs");
+
+// ---------------------------------------------------------------------------
+// bounds (mirrored by docs/PKG.md and tests/pkg/fpkg.py)
+// ---------------------------------------------------------------------------
+
+const MAX_NAME: usize = 48;
+const MAX_VERSION: usize = 32;
+const MAX_DESC: usize = 256;
+const MAX_DEPS: usize = 16;
+const MAX_ENTRIES: usize = 128;
+const MAX_DIRS: usize = 128;
+const MAX_PATH: usize = 200;
+const MAX_COMPONENT: usize = 63;
+const MAX_ENTRY_SIZE: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_SIZE: u64 = 32 * 1024 * 1024;
+const MAX_PACKAGE_FILE: u64 = 40 * 1024 * 1024;
+const MANIFEST_MAX: usize = 64 * 1024;
+const PATH_BUF: usize = 512;
+const MAX_PACKAGES: usize = 32;
+const MAX_FILES_IN_MANIFEST: usize = 128;
+
+const PKG_MAGIC: &[u8; 8] = b"FERRPKG1";
+const PKG_TRAILER: &[u8; 4] = b"ENDP";
+const MANIFEST_MAGIC: &[u8] = b"FPMANIFEST 1";
+const CRC32C_POLY: u32 = 0x82F6_3B78;
+
+const EXIT_OK: i32 = 0;
+const EXIT_USAGE: i32 = 1;
+const EXIT_BAD_PKG: i32 = 2;
+const EXIT_DEP: i32 = 3;
+const EXIT_CONFLICT: i32 = 4;
+const EXIT_DB: i32 = 5;
+const EXIT_NOT_INSTALLED: i32 = 6;
+
+const EACCES_LOCAL: isize = -13;
+const ENAMETOOLONG_LOCAL: isize = -36;
+
+// ---------------------------------------------------------------------------
+// small byte helpers
+// ---------------------------------------------------------------------------
+
+fn bstarts(a: &[u8], b: &[u8]) -> bool {
+    a.len() >= b.len() && &a[..b.len()] == b
+}
+
+fn as_str(b: &[u8]) -> &str {
+    core::str::from_utf8(b).unwrap_or("?")
+}
+
+fn is_name_byte(c: u8) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'_' || c == b'+' || c == b'-'
+}
+
+fn is_version_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'+' || c == b'-'
+}
+
+fn is_path_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'.' || c == b'_' || c == b'+' || c == b'-' || c == b'/'
+}
+
+fn valid_pkg_name(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_NAME {
+        return false;
+    }
+    if !(b[0].is_ascii_lowercase() || b[0].is_ascii_digit()) {
+        return false;
+    }
+    b.iter().all(|&c| is_name_byte(c))
+}
+
+fn valid_version(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_VERSION {
+        return false;
+    }
+    b.iter().all(|&c| is_version_byte(c))
+}
+
+fn valid_desc(b: &[u8]) -> bool {
+    b.len() <= MAX_DESC && b.iter().all(|&c| (0x20..=0x7e).contains(&c))
+}
+
+/// A package path is relative, printable ASCII, at most MAX_PATH bytes, with
+/// no empty/"."/".." component and no component longer than 63 bytes.  This
+/// deliberately excludes spaces so the manifest stays line-oriented.
+fn valid_rel_path(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_PATH || b[0] == b'/' || b[b.len() - 1] == b'/' {
+        return false;
+    }
+    for comp in b.split(|&c| c == b'/') {
+        if comp.is_empty() || comp == b"." || comp == b".." || comp.len() > MAX_COMPONENT {
+            return false;
+        }
+        if !comp.iter().all(|&c| is_path_byte(c)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Never let a package forge the package database.
+fn reserved_rel_path(b: &[u8]) -> bool {
+    b == b"var/lib/pkg" || bstarts(b, b"var/lib/pkg/")
+}
+
+fn valid_root_path(b: &[u8]) -> bool {
+    if b.is_empty() || b.len() > MAX_PATH || b[0] != b'/' {
+        return false;
+    }
+    let trimmed = if b.len() > 1 {
+        let mut n = b.len();
+        while n > 1 && b[n - 1] == b'/' {
+            n -= 1;
+        }
+        &b[..n]
+    } else {
+        b
+    };
+    if trimmed == b"/" {
+        return true;
+    }
+    for comp in trimmed[1..].split(|&c| c == b'/') {
+        if comp.is_empty() || comp == b"." || comp == b".." || comp.len() > MAX_COMPONENT {
+            return false;
+        }
+        if !comp.iter().all(|&c| is_path_byte(c)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_dec(b: &[u8]) -> Option<u64> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &c in b {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+fn parse_oct(b: &[u8]) -> Option<u32> {
+    if b.is_empty() {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in b {
+        if !(b'0'..=b'7').contains(&c) {
+            return None;
+        }
+        v = v.checked_mul(8)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
+}
+
+fn hex_val(c: u8) -> Option<u32> {
+    match c {
+        b'0'..=b'9' => Some((c - b'0') as u32),
+        b'a'..=b'f' => Some((c - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((c - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+fn parse_hex8(b: &[u8]) -> Option<u32> {
+    if b.len() != 8 {
+        return None;
+    }
+    let mut v = 0u32;
+    for &c in b {
+        v = (v << 4) | hex_val(c)?;
+    }
+    Some(v)
+}
+
+fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+// ---------------------------------------------------------------------------
+// fixed path builder
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Path {
+    b: [u8; PATH_BUF],
+    n: usize,
+}
+
+impl Path {
+    fn new() -> Self {
+        Path {
+            b: [0; PATH_BUF],
+            n: 0,
+        }
+    }
+
+    fn from_bytes(v: &[u8]) -> Option<Self> {
+        if v.len() >= PATH_BUF {
+            return None;
+        }
+        let mut p = Path::new();
+        p.b[..v.len()].copy_from_slice(v);
+        p.n = v.len();
+        Some(p)
+    }
+
+    fn push(&mut self, v: &[u8]) -> bool {
+        if self.n + v.len() >= PATH_BUF {
+            return false;
+        }
+        self.b[self.n..self.n + v.len()].copy_from_slice(v);
+        self.n += v.len();
+        true
+    }
+
+    fn push_byte(&mut self, c: u8) -> bool {
+        if self.n + 1 >= PATH_BUF {
+            return false;
+        }
+        self.b[self.n] = c;
+        self.n += 1;
+        true
+    }
+
+    fn push_dec(&mut self, mut v: u64) -> bool {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if v == 0 {
+            i -= 1;
+            tmp[i] = b'0';
+        }
+        while v != 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push(&tmp[i..])
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+
+    fn clear(&mut self) {
+        self.n = 0;
+    }
+
+}
+
+fn join_path(root: &Path, rel: &[u8], out: &mut Path) -> bool {
+    out.clear();
+    if root.n == 1 && root.b[0] == b'/' {
+        out.push(b"/") && out.push(rel)
+    } else {
+        out.push(root.as_bytes()) && out.push(b"/") && out.push(rel)
+    }
+}
+
+fn parent_path(full: &Path, out: &mut Path) -> bool {
+    let b = full.as_bytes();
+    let Some(pos) = b.iter().rposition(|&c| c == b'/') else {
+        return false;
+    };
+    out.clear();
+    if pos == 0 {
+        out.push(b"/")
+    } else {
+        out.push(&b[..pos])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// package / manifest records
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Entry {
+    path: [u8; MAX_PATH],
+    path_len: usize,
+    mode: u32,
+    size: u64,
+    crc: u32,
+    existed: bool,
+}
+
+const ENTRY_EMPTY: Entry = Entry {
+    path: [0; MAX_PATH],
+    path_len: 0,
+    mode: 0,
+    size: 0,
+    crc: 0,
+    existed: false,
+};
+
+#[derive(Clone, Copy)]
+struct DirRec {
+    path: [u8; MAX_PATH],
+    path_len: usize,
+}
+
+const DIR_EMPTY: DirRec = DirRec {
+    path: [0; MAX_PATH],
+    path_len: 0,
+};
+
+struct Pkg {
+    name: [u8; MAX_NAME],
+    name_len: usize,
+    version: [u8; MAX_VERSION],
+    version_len: usize,
+    desc: [u8; MAX_DESC],
+    desc_len: usize,
+    deps: [[u8; MAX_NAME]; MAX_DEPS],
+    dep_lens: [usize; MAX_DEPS],
+    dep_count: usize,
+    entries: [Entry; MAX_ENTRIES],
+    entry_count: usize,
+    dirs: [DirRec; MAX_DIRS],
+    dir_count: usize,
+    total_size: u64,
+}
+
+impl Pkg {
+    fn empty() -> Self {
+        Pkg {
+            name: [0; MAX_NAME],
+            name_len: 0,
+            version: [0; MAX_VERSION],
+            version_len: 0,
+            desc: [0; MAX_DESC],
+            desc_len: 0,
+            deps: [[0; MAX_NAME]; MAX_DEPS],
+            dep_lens: [0; MAX_DEPS],
+            dep_count: 0,
+            entries: [ENTRY_EMPTY; MAX_ENTRIES],
+            entry_count: 0,
+            dirs: [DIR_EMPTY; MAX_DIRS],
+            dir_count: 0,
+            total_size: 0,
+        }
+    }
+
+    fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len]
+    }
+
+    fn version_bytes(&self) -> &[u8] {
+        &self.version[..self.version_len]
+    }
+
+    fn desc_bytes(&self) -> &[u8] {
+        &self.desc[..self.desc_len]
+    }
+
+    fn entry_path(&self, i: usize) -> &[u8] {
+        &self.entries[i].path[..self.entries[i].path_len]
+    }
+
+    fn dir_path(&self, i: usize) -> &[u8] {
+        &self.dirs[i].path[..self.dirs[i].path_len]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CRC-32C (Castagnoli), bitwise and streaming
+// ---------------------------------------------------------------------------
+
+struct Crc32c {
+    state: u32,
+}
+
+impl Crc32c {
+    fn new() -> Self {
+        Crc32c { state: 0xffff_ffff }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        let mut c = self.state;
+        for &b in data {
+            c ^= b as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    (c >> 1) ^ CRC32C_POLY
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+        }
+        self.state = c;
+    }
+
+    fn finish(&self) -> u32 {
+        !self.state
+    }
+}
+
+// ---------------------------------------------------------------------------
+// kernel I/O helpers
+// ---------------------------------------------------------------------------
+
+fn read_full(fd: usize, buf: &mut [u8]) -> bool {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let r = read(fd, &mut buf[off..]);
+        if r == EINTR {
+            continue;
+        }
+        if r <= 0 {
+            return false;
+        }
+        off += r as usize;
+    }
+    true
+}
+
+fn write_full(fd: usize, buf: &[u8]) -> bool {
+    write_all(fd, buf) == buf.len()
+}
+
+fn path_exists(path: &[u8]) -> bool {
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    stat_ex(path, &mut st) >= 0
+}
+
+fn path_is_dir(path: &[u8]) -> bool {
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    stat_ex(path, &mut st) >= 0 && st.kind == 1
+}
+
+/// readlink succeeds only for symbolic links.  It is the native ABI's only
+/// no-follow probe, so every parent component of an installed path is checked
+/// before a write/delete.  This is a userland TOCTOU-hardened check, not an
+/// openat/O_NOFOLLOW guarantee (that syscall does not exist yet).
+fn is_symlink(path: &[u8]) -> bool {
+    let mut tmp = [0u8; 256];
+    readlink(path, &mut tmp) >= 0
+}
+
+/// Check every existing prefix of an absolute path for a symlink component.
+fn no_symlink_components(path: &[u8]) -> Result<(), &'static str> {
+    if path.is_empty() || path[0] != b'/' {
+        return Err("not an absolute path");
+    }
+    let mut p = Path::new();
+    let mut i = 1usize;
+    while i <= path.len() {
+        if i == path.len() || path[i] == b'/' {
+            if p.n > 0 && is_symlink(p.as_bytes()) {
+                return Err("path component is a symbolic link");
+            }
+        }
+        if i < path.len() {
+            if p.n == 0 {
+                p.push(b"/");
+            }
+            p.push_byte(path[i]);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn err_text(e: isize) -> &'static str {
+    match e {
+        ENOENT => "not found",
+        EEXIST => "already exists",
+        ENOTDIR => "not a directory",
+        EISDIR => "is a directory",
+        ENOSPC => "no space left on device",
+        EROFS => "read-only filesystem",
+        ENAMETOOLONG_LOCAL => "name too long",
+        EACCES_LOCAL => "permission denied",
+        EBUSY => "busy",
+        _ => "I/O error",
+    }
+}
+
+fn eprint_path(prefix: &[u8], path: &[u8], suffix: &[u8]) {
+    write_all(2, prefix);
+    write_all(2, path);
+    write_all(2, suffix);
+}
+
+// ---------------------------------------------------------------------------
+// bounded package reader / parser
+// ---------------------------------------------------------------------------
+
+struct Reader {
+    fd: usize,
+    remaining: u64,
+    bad: bool,
+}
+
+impl Reader {
+    fn take(&mut self, out: &mut [u8]) -> bool {
+        let n = out.len() as u64;
+        if self.bad || n > self.remaining {
+            self.bad = true;
+            return false;
+        }
+        if !read_full(self.fd, out) {
+            self.bad = true;
+            return false;
+        }
+        self.remaining -= n;
+        true
+    }
+
+    fn u32(&mut self) -> Result<u32, &'static str> {
+        let mut b = [0u8; 4];
+        if !self.take(&mut b) {
+            return Err("truncated package");
+        }
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn u64(&mut self) -> Result<u64, &'static str> {
+        let mut b = [0u8; 8];
+        if !self.take(&mut b) {
+            return Err("truncated package");
+        }
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// Read a length-prefixed byte string.  The length is checked against the
+    /// caller's format limit and the bytes remaining in the file before any
+    /// stack buffer is touched.
+    fn bytes(&mut self, max: usize, out: &mut [u8]) -> Result<usize, &'static str> {
+        let n = self.u32()? as usize;
+        if n > max || n > out.len() {
+            return Err("field length exceeds format limit");
+        }
+        if n as u64 > self.remaining {
+            return Err("truncated package");
+        }
+        if !self.take(&mut out[..n]) {
+            return Err("truncated package");
+        }
+        Ok(n)
+    }
+
+    /// Copy/check one payload.  `stage` is `-1` during the validation pass.
+    fn payload(
+        &mut self,
+        size: u64,
+        crc: u32,
+        stage: isize,
+        stage_path: &[u8],
+    ) -> Result<(), &'static str> {
+        if size > self.remaining {
+            return Err("truncated package payload");
+        }
+        let sfd = if stage >= 0 {
+            let fd = open(stage_path, O_WRONLY | O_CREAT | O_TRUNC);
+            if fd < 0 {
+                eprint_path(b"pkg: cannot create staging file ", stage_path, b"\n");
+                return Err("staging write failed");
+            }
+            fd as usize
+        } else {
+            usize::MAX
+        };
+        let mut left = size;
+        let mut crc_state = Crc32c::new();
+        let mut buf = [0u8; 4096];
+        while left > 0 {
+            let take = core::cmp::min(left, buf.len() as u64) as usize;
+            if !self.take(&mut buf[..take]) {
+                if sfd != usize::MAX {
+                    close(sfd);
+                }
+                return Err("truncated package payload");
+            }
+            crc_state.update(&buf[..take]);
+            if sfd != usize::MAX && !write_full(sfd, &buf[..take]) {
+                close(sfd);
+                return Err("staging write failed");
+            }
+            left -= take as u64;
+        }
+        if sfd != usize::MAX && close(sfd) < 0 {
+            return Err("staging close failed");
+        }
+        if crc_state.finish() != crc {
+            return Err("payload CRC32C mismatch");
+        }
+        Ok(())
+    }
+}
+
+fn parse_package(
+    file: &[u8],
+    pkg: &mut Pkg,
+    stage_dir: Option<&[u8]>,
+    pid: usize,
+) -> Result<(), &'static str> {
+    pkg.name_len = 0;
+    pkg.version_len = 0;
+    pkg.desc_len = 0;
+    pkg.dep_count = 0;
+    pkg.entry_count = 0;
+    pkg.dir_count = 0;
+    pkg.total_size = 0;
+    let fd = open(file, O_RDONLY);
+    if fd < 0 {
+        return Err("cannot open package");
+    }
+    let fd = fd as usize;
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    if fstat(fd, &mut st) < 0 {
+        close(fd);
+        return Err("cannot stat package");
+    }
+    if st.kind != 0 || st.size < 32 || st.size > MAX_PACKAGE_FILE {
+        close(fd);
+        return Err("package size out of bounds");
+    }
+    let mut rd = Reader {
+        fd,
+        remaining: st.size,
+        bad: false,
+    };
+
+    let mut magic = [0u8; 8];
+    if !rd.take(&mut magic) || magic != *PKG_MAGIC {
+        close(fd);
+        return Err("bad package magic");
+    }
+    if rd.u32()? != 1 {
+        close(fd);
+        return Err("unsupported package format version");
+    }
+    if rd.u32()? != 0 {
+        close(fd);
+        return Err("unsupported package flags");
+    }
+
+    pkg.name_len = rd.bytes(MAX_NAME, &mut pkg.name)?;
+    if !valid_pkg_name(&pkg.name[..pkg.name_len]) {
+        close(fd);
+        return Err("invalid package name");
+    }
+    pkg.version_len = rd.bytes(MAX_VERSION, &mut pkg.version)?;
+    if !valid_version(&pkg.version[..pkg.version_len]) {
+        close(fd);
+        return Err("invalid package version");
+    }
+    pkg.desc_len = rd.bytes(MAX_DESC, &mut pkg.desc)?;
+    if !valid_desc(&pkg.desc[..pkg.desc_len]) {
+        close(fd);
+        return Err("invalid package description");
+    }
+
+    pkg.dep_count = rd.u32()? as usize;
+    if pkg.dep_count > MAX_DEPS {
+        close(fd);
+        return Err("too many dependencies");
+    }
+    for i in 0..pkg.dep_count {
+        let n = rd.bytes(MAX_NAME, &mut pkg.deps[i])?;
+        if !valid_pkg_name(&pkg.deps[i][..n]) {
+            close(fd);
+            return Err("invalid dependency name");
+        }
+        pkg.dep_lens[i] = n;
+    }
+
+    pkg.entry_count = rd.u32()? as usize;
+    if pkg.entry_count > MAX_ENTRIES {
+        close(fd);
+        return Err("too many entries");
+    }
+    pkg.total_size = 0;
+    for i in 0..pkg.entry_count {
+        let mut pathbuf = [0u8; MAX_PATH];
+        let plen = rd.bytes(MAX_PATH, &mut pathbuf)?;
+        if !valid_rel_path(&pathbuf[..plen]) {
+            close(fd);
+            return Err("unsafe or invalid entry path");
+        }
+        if reserved_rel_path(&pathbuf[..plen]) {
+            close(fd);
+            return Err("entry path is inside the package database");
+        }
+        for j in 0..i {
+            if pkg.entries[j].path_len == plen
+                && pkg.entries[j].path[..plen] == pathbuf[..plen]
+            {
+                close(fd);
+                return Err("duplicate entry path");
+            }
+        }
+        let mode = rd.u32()?;
+        if mode > 0o777 {
+            close(fd);
+            return Err("mode has non-permission bits");
+        }
+        let size = rd.u64()?;
+        if size > MAX_ENTRY_SIZE {
+            close(fd);
+            return Err("entry size exceeds limit");
+        }
+        pkg.total_size = match pkg.total_size.checked_add(size) {
+            Some(v) if v <= MAX_TOTAL_SIZE => v,
+            _ => {
+                close(fd);
+                return Err("total package payload exceeds limit");
+            }
+        };
+        let crc = rd.u32()?;
+        let existed = pkg.entries[i].existed;
+        pkg.entries[i] = Entry {
+            path: pathbuf,
+            path_len: plen,
+            mode,
+            size,
+            crc,
+            existed,
+        };
+
+        let mut stage_path = Path::new();
+        if let Some(dir) = stage_dir {
+            stage_path = Path::from_bytes(dir).ok_or("staging path too long")?;
+            if !stage_path.push(b"/f") || !stage_path.push_dec(i as u64) {
+                close(fd);
+                return Err("staging path too long");
+            }
+        }
+        let _ = pid;
+        if let Err(e) = rd.payload(
+            size,
+            crc,
+            if stage_dir.is_some() { 0 } else { -1 },
+            stage_path.as_bytes(),
+        ) {
+            close(fd);
+            return Err(e);
+        }
+    }
+
+    let mut trailer = [0u8; 4];
+    if !rd.take(&mut trailer) || trailer != *PKG_TRAILER {
+        close(fd);
+        return Err("missing package trailer");
+    }
+    if rd.remaining != 0 {
+        close(fd);
+        return Err("trailing bytes after package trailer");
+    }
+    close(fd);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// manifest read/write
+// ---------------------------------------------------------------------------
+
+fn db_dir(root: &Path, out: &mut Path) -> bool {
+    join_path(root, b"var/lib/pkg", out)
+}
+
+fn manifest_path(root: &Path, name: &[u8], out: &mut Path) -> bool {
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) || !join_path(&db, name, out) {
+        return false;
+    }
+    out.push(b".manifest")
+}
+
+fn temp_manifest_path(root: &Path, pid: usize, out: &mut Path) -> bool {
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) {
+        return false;
+    }
+    out.clear();
+    out.push(db.as_bytes())
+        && out.push(b"/.tmp-")
+        && out.push_dec(pid as u64)
+        && out.push(b".manifest")
+}
+
+fn stage_dir_path(root: &Path, pid: usize, out: &mut Path) -> bool {
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) {
+        return false;
+    }
+    out.clear();
+    out.push(db.as_bytes()) && out.push(b"/.stage-") && out.push_dec(pid as u64)
+}
+
+// ---------------------------------------------------------------------------
+// manifest text buffer
+// ---------------------------------------------------------------------------
+
+struct Buf {
+    d: [u8; MANIFEST_MAX],
+    n: usize,
+    full: bool,
+}
+
+impl Buf {
+    fn new() -> Self {
+        Buf {
+            d: [0; MANIFEST_MAX],
+            n: 0,
+            full: false,
+        }
+    }
+
+    fn push(&mut self, b: &[u8]) {
+        if self.full || self.n + b.len() > self.d.len() {
+            self.full = true;
+            return;
+        }
+        self.d[self.n..self.n + b.len()].copy_from_slice(b);
+        self.n += b.len();
+    }
+
+    fn byte(&mut self, b: u8) {
+        if self.full || self.n >= self.d.len() {
+            self.full = true;
+            return;
+        }
+        self.d[self.n] = b;
+        self.n += 1;
+    }
+
+    fn dec(&mut self, mut v: u64) {
+        let mut tmp = [0u8; 20];
+        let mut i = tmp.len();
+        if v == 0 {
+            i -= 1;
+            tmp[i] = b'0';
+        }
+        while v != 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        self.push(&tmp[i..]);
+    }
+
+    fn oct(&mut self, mut v: u32) {
+        let mut tmp = [0u8; 12];
+        let mut i = tmp.len();
+        if v == 0 {
+            i -= 1;
+            tmp[i] = b'0';
+        }
+        while v != 0 {
+            i -= 1;
+            tmp[i] = b'0' + (v % 8) as u8;
+            v /= 8;
+        }
+        self.push(&tmp[i..]);
+    }
+
+    fn hex8(&mut self, v: u32) {
+        let mut tmp = [0u8; 8];
+        let mut x = v;
+        let mut i = 8;
+        while i > 0 {
+            i -= 1;
+            let d = (x & 0xf) as u8;
+            tmp[i] = if d < 10 { b'0' + d } else { b'a' + (d - 10) };
+            x >>= 4;
+        }
+        self.push(&tmp);
+    }
+}
+
+fn write_buf_file(path: &[u8], data: &[u8]) -> Result<(), &'static str> {
+    let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 {
+        return Err("cannot create manifest");
+    }
+    let fd = fd as usize;
+    if !write_full(fd, data) {
+        close(fd);
+        return Err("cannot write manifest");
+    }
+    if close(fd) < 0 {
+        return Err("cannot close manifest");
+    }
+    Ok(())
+}
+
+fn write_manifest(pkg: &Pkg, path: &[u8]) -> Result<(), &'static str> {
+    let mut b = Buf::new();
+    b.push(MANIFEST_MAGIC);
+    b.byte(b'\n');
+    b.push(b"name ");
+    b.push(pkg.name_bytes());
+    b.byte(b'\n');
+    b.push(b"version ");
+    b.push(pkg.version_bytes());
+    b.byte(b'\n');
+    b.push(b"description ");
+    b.push(pkg.desc_bytes());
+    b.byte(b'\n');
+    b.push(b"files ");
+    b.dec(pkg.entry_count as u64);
+    b.byte(b'\n');
+    b.push(b"dirs ");
+    b.dec(pkg.dir_count as u64);
+    b.byte(b'\n');
+    b.push(b"deps ");
+    b.dec(pkg.dep_count as u64);
+    b.byte(b'\n');
+    for i in 0..pkg.dep_count {
+        b.push(b"dep ");
+        b.push(&pkg.deps[i][..pkg.dep_lens[i]]);
+        b.byte(b'\n');
+    }
+    for i in 0..pkg.entry_count {
+        let e = &pkg.entries[i];
+        b.push(b"file ");
+        b.oct(e.mode);
+        b.byte(b' ');
+        b.dec(e.size);
+        b.byte(b' ');
+        b.hex8(e.crc);
+        b.byte(b' ');
+        b.push(&e.path[..e.path_len]);
+        b.byte(b'\n');
+    }
+    for i in 0..pkg.dir_count {
+        b.push(b"dir ");
+        b.push(&pkg.dirs[i].path[..pkg.dirs[i].path_len]);
+        b.byte(b'\n');
+    }
+    if b.full {
+        return Err("manifest exceeds size limit");
+    }
+    write_buf_file(path, &b.d[..b.n])
+}
+
+fn split_fields<'a>(line: &'a [u8], max: usize, out: &mut [&'a [u8]; 5]) -> usize {
+    let mut n = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= line.len() {
+        if i == line.len() || line[i] == b' ' {
+            if n < max {
+                out[n] = &line[start..i];
+                n += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn read_manifest(path: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
+    pkg.name_len = 0;
+    pkg.version_len = 0;
+    pkg.desc_len = 0;
+    pkg.dep_count = 0;
+    pkg.entry_count = 0;
+    pkg.dir_count = 0;
+    pkg.total_size = 0;
+    let fd = open(path, O_RDONLY);
+    if fd < 0 {
+        return Err("cannot open manifest");
+    }
+    let fd = fd as usize;
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    if fstat(fd, &mut st) < 0 || st.kind != 0 || st.size == 0 || st.size as usize > MANIFEST_MAX {
+        close(fd);
+        return Err("manifest size out of bounds");
+    }
+    let mut data = [0u8; MANIFEST_MAX];
+    let n = st.size as usize;
+    if !read_full(fd, &mut data[..n]) {
+        close(fd);
+        return Err("truncated manifest");
+    }
+    close(fd);
+
+    let mut off = 0usize;
+    let mut line_no = 0usize;
+    let mut seen_magic = false;
+    let mut seen_name = false;
+    let mut seen_version = false;
+    let mut seen_desc = false;
+    let mut declared_files: Option<usize> = None;
+    let mut declared_dirs: Option<usize> = None;
+    let mut declared_deps: Option<usize> = None;
+    let mut first = true;
+    pkg.total_size = 0;
+    while off < n {
+        let start = off;
+        while off < n && data[off] != b'\n' {
+            off += 1;
+        }
+        let mut line = &data[start..off];
+        if off < n {
+            off += 1;
+        }
+        if line.ends_with(b"\r") {
+            line = &line[..line.len() - 1];
+        }
+        if first {
+            first = false;
+            if line != MANIFEST_MAGIC {
+                return Err("bad manifest magic");
+            }
+            seen_magic = true;
+            line_no += 1;
+            continue;
+        }
+        if line.is_empty() {
+            line_no += 1;
+            continue;
+        }
+        let mut f = [&[][..]; 5];
+        let nf = split_fields(line, 5, &mut f);
+        if nf == 0 {
+            line_no += 1;
+            continue;
+        }
+        if f[0] == b"name" {
+            if seen_name || nf != 2 || !valid_pkg_name(f[1]) {
+                return Err("bad manifest name");
+            }
+            pkg.name_len = copy_into(&mut pkg.name, f[1]);
+            seen_name = true;
+        } else if f[0] == b"version" {
+            if seen_version || nf != 2 || !valid_version(f[1]) {
+                return Err("bad manifest version");
+            }
+            pkg.version_len = copy_into(&mut pkg.version, f[1]);
+            seen_version = true;
+        } else if f[0] == b"description" {
+            if seen_desc || nf < 2 {
+                return Err("bad manifest description");
+            }
+            // The description can contain spaces; re-slice after the prefix.
+            let desc = &line[b"description ".len()..];
+            if !valid_desc(desc) {
+                return Err("bad manifest description");
+            }
+            pkg.desc_len = copy_into(&mut pkg.desc, desc);
+            seen_desc = true;
+        } else if f[0] == b"files" {
+            if declared_files.is_some() || nf != 2 {
+                return Err("bad manifest file count");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest file count")? as usize;
+            if v > MAX_FILES_IN_MANIFEST {
+                return Err("too many manifest files");
+            }
+            declared_files = Some(v);
+        } else if f[0] == b"dirs" {
+            if declared_dirs.is_some() || nf != 2 {
+                return Err("bad manifest dir count");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest dir count")? as usize;
+            if v > MAX_DIRS {
+                return Err("too many manifest dirs");
+            }
+            declared_dirs = Some(v);
+        } else if f[0] == b"deps" {
+            if declared_deps.is_some() || nf != 2 {
+                return Err("bad manifest dep count");
+            }
+            let v = parse_dec(f[1]).ok_or("bad manifest dep count")? as usize;
+            if v > MAX_DEPS {
+                return Err("too many manifest deps");
+            }
+            declared_deps = Some(v);
+        } else if f[0] == b"dep" {
+            if nf != 2 || !valid_pkg_name(f[1]) || pkg.dep_count >= MAX_DEPS {
+                return Err("bad manifest dependency");
+            }
+            pkg.deps[pkg.dep_count] = [0; MAX_NAME];
+            pkg.dep_lens[pkg.dep_count] = copy_into(&mut pkg.deps[pkg.dep_count], f[1]);
+            pkg.dep_count += 1;
+        } else if f[0] == b"file" {
+            if nf != 5 || pkg.entry_count >= MAX_ENTRIES {
+                return Err("bad manifest file line");
+            }
+            let mode = parse_oct(f[1]).ok_or("bad manifest mode")?;
+            if mode > 0o777 {
+                return Err("bad manifest mode");
+            }
+            let size = parse_dec(f[2]).ok_or("bad manifest size")?;
+            if size > MAX_ENTRY_SIZE {
+                return Err("manifest entry too large");
+            }
+            pkg.total_size = match pkg.total_size.checked_add(size) {
+                Some(v) if v <= MAX_TOTAL_SIZE => v,
+                _ => return Err("manifest total too large"),
+            };
+            let crc = parse_hex8(f[3]).ok_or("bad manifest crc")?;
+            if !valid_rel_path(f[4]) || reserved_rel_path(f[4]) {
+                return Err("unsafe manifest path");
+            }
+            for j in 0..pkg.entry_count {
+                if pkg.entries[j].path_len == f[4].len()
+                    && pkg.entries[j].path[..f[4].len()] == *f[4]
+                {
+                    return Err("duplicate manifest path");
+                }
+            }
+            let mut e = ENTRY_EMPTY;
+            e.path_len = copy_into(&mut e.path, f[4]);
+            e.mode = mode;
+            e.size = size;
+            e.crc = crc;
+            pkg.entries[pkg.entry_count] = e;
+            pkg.entry_count += 1;
+        } else if f[0] == b"dir" {
+            if nf != 2 || pkg.dir_count >= MAX_DIRS {
+                return Err("bad manifest dir line");
+            }
+            if !valid_rel_path(f[1]) || reserved_rel_path(f[1]) {
+                return Err("unsafe manifest dir path");
+            }
+            let mut dup = false;
+            for j in 0..pkg.dir_count {
+                if pkg.dirs[j].path_len == f[1].len() && pkg.dirs[j].path[..f[1].len()] == *f[1] {
+                    dup = true;
+                }
+            }
+            if dup {
+                return Err("duplicate manifest dir");
+            }
+            let mut d = DIR_EMPTY;
+            d.path_len = copy_into(&mut d.path, f[1]);
+            pkg.dirs[pkg.dir_count] = d;
+            pkg.dir_count += 1;
+        } else {
+            return Err("unknown manifest line");
+        }
+        line_no += 1;
+    }
+    let _ = line_no;
+    if !seen_magic || !seen_name || !seen_version || !seen_desc {
+        return Err("incomplete manifest header");
+    }
+    if declared_files != Some(pkg.entry_count)
+        || declared_dirs != Some(pkg.dir_count)
+        || declared_deps != Some(pkg.dep_count)
+    {
+        return Err("manifest count mismatch");
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// package database enumeration
+// ---------------------------------------------------------------------------
+
+struct Names {
+    n: [[u8; 64]; MAX_PACKAGES],
+    len: [usize; MAX_PACKAGES],
+    count: usize,
+    truncated: bool,
+}
+
+impl Names {
+    fn empty() -> Self {
+        Names {
+            n: [[0; 64]; MAX_PACKAGES],
+            len: [0; MAX_PACKAGES],
+            count: 0,
+            truncated: false,
+        }
+    }
+
+    fn add(&mut self, name: &[u8]) -> bool {
+        if self.count >= MAX_PACKAGES {
+            self.truncated = true;
+            return false;
+        }
+        let len = name.len().min(63);
+        self.n[self.count][..len].copy_from_slice(&name[..len]);
+        self.len[self.count] = len;
+        self.count += 1;
+        true
+    }
+
+    fn name(&self, i: usize) -> &[u8] {
+        &self.n[i][..self.len[i]]
+    }
+
+    fn sort(&mut self) {
+        let mut i = 1;
+        while i < self.count {
+            let mut j = i;
+            while j > 0 {
+                let a = &self.n[j - 1][..self.len[j - 1]];
+                let b = &self.n[j][..self.len[j]];
+                if a <= b {
+                    break;
+                }
+                let tmp = self.n[j - 1];
+                self.n[j - 1] = self.n[j];
+                self.n[j] = tmp;
+                let tl = self.len[j - 1];
+                self.len[j - 1] = self.len[j];
+                self.len[j] = tl;
+                j -= 1;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn list_manifests(root: &Path) -> Result<Names, &'static str> {
+    let mut names = Names::empty();
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) {
+        return Err("database path too long");
+    }
+    let mut entries = [Dirent::zeroed(); 32];
+    let r = readdir(db.as_bytes(), &mut entries);
+    if r < 0 {
+        if r == ENOENT {
+            return Ok(names);
+        }
+        return Err("cannot read package database");
+    }
+    let r = r as usize;
+    for i in 0..r {
+        let name = entries[i].name_bytes();
+        if name == b"." || name == b".." || !name.ends_with(b".manifest") {
+            continue;
+        }
+        let stem = &name[..name.len() - b".manifest".len()];
+        if !valid_pkg_name(stem) {
+            continue;
+        }
+        names.add(stem);
+    }
+    if r == 32 {
+        names.truncated = true;
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn read_manifest_by_name(root: &Path, name: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
+    let mut p = Path::new();
+    if !manifest_path(root, name, &mut p) {
+        return Err("manifest path too long");
+    }
+    read_manifest(p.as_bytes(), pkg)
+}
+
+/// Distinguish "no such package" (6) from "the manifest exists but is
+/// unreadable/corrupt" (5) for info/verify/remove.
+fn manifest_failure_code(root: &Path, name: &[u8]) -> i32 {
+    let mut p = Path::new();
+    if manifest_path(root, name, &mut p) && path_exists(p.as_bytes()) {
+        EXIT_DB
+    } else {
+        EXIT_NOT_INSTALLED
+    }
+}
+
+fn find_owner(root: &Path, rel: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
+    let names = list_manifests(root)?;
+    for i in 0..names.count {
+        let mut pkg = Pkg::empty();
+        if read_manifest_by_name(root, names.name(i), &mut pkg).is_err()
+            || pkg.name_bytes() != names.name(i)
+        {
+            return Err("installed manifest is corrupt");
+        }
+        for e in 0..pkg.entry_count {
+            if pkg.entry_path(e) == rel {
+                let n = names.name(i).len().min(64);
+                out[..n].copy_from_slice(&names.name(i)[..n]);
+                return Ok(Some(n));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn dependent_of(root: &Path, target: &[u8], out: &mut [u8; 64]) -> Result<Option<usize>, &'static str> {
+    let names = list_manifests(root)?;
+    for i in 0..names.count {
+        if names.name(i) == target {
+            continue;
+        }
+        let mut pkg = Pkg::empty();
+        if read_manifest_by_name(root, names.name(i), &mut pkg).is_err()
+            || pkg.name_bytes() != names.name(i)
+        {
+            return Err("installed manifest is corrupt");
+        }
+        for d in 0..pkg.dep_count {
+            if &pkg.deps[d][..pkg.dep_lens[d]] == target {
+                let n = names.name(i).len().min(64);
+                out[..n].copy_from_slice(&names.name(i)[..n]);
+                return Ok(Some(n));
+            }
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// install helpers
+// ---------------------------------------------------------------------------
+
+fn clean_stage(stage: &Path, entries: usize) {
+    let mut i = 0usize;
+    while i < entries && i < MAX_ENTRIES {
+        let mut p = Path::from_bytes(stage.as_bytes()).unwrap_or_else(Path::new);
+        if p.push(b"/f") && p.push_dec(i as u64) {
+            unlink(p.as_bytes());
+        }
+        i += 1;
+    }
+    rmdir(stage.as_bytes());
+}
+
+fn record_dir(pkg: &mut Pkg, rel: &[u8]) -> bool {
+    for i in 0..pkg.dir_count {
+        if pkg.dir_path(i) == rel {
+            return true;
+        }
+    }
+    if pkg.dir_count >= MAX_DIRS || rel.len() > MAX_PATH {
+        return false;
+    }
+    let mut d = DIR_EMPTY;
+    d.path_len = rel.len();
+    d.path[..rel.len()].copy_from_slice(rel);
+    pkg.dirs[pkg.dir_count] = d;
+    pkg.dir_count += 1;
+    true
+}
+
+/// Create every missing parent directory of `rel` below `root`, refusing a
+/// symbolic link or a non-directory component.  Directories created here are
+/// recorded so `pkg remove` only removes directories the install created.
+fn ensure_parent_dirs(root: &Path, rel: &[u8], pkg: &mut Pkg) -> Result<(), &'static str> {
+    let mut rel_prefix = Path::new();
+    let comps: usize = rel.iter().filter(|&&c| c == b'/').count();
+    let mut comp_idx = 0usize;
+    let mut start = 0usize;
+    for i in 0..=rel.len() {
+        if i == rel.len() || rel[i] == b'/' {
+            if comp_idx >= comps {
+                break;
+            }
+            if rel_prefix.n > 0 && !rel_prefix.push(b"/") {
+                return Err("path too long");
+            }
+            if !rel_prefix.push(&rel[start..i]) {
+                return Err("path too long");
+            }
+            let mut full = Path::new();
+            if !join_path(root, rel_prefix.as_bytes(), &mut full) {
+                return Err("path too long");
+            }
+            if is_symlink(full.as_bytes()) {
+                return Err("parent path contains a symbolic link");
+            }
+            let mut st = FsStat {
+                size: 0,
+                kind: 2,
+                _pad: 0,
+            };
+            let r = stat_ex(full.as_bytes(), &mut st);
+            if r == 0 {
+                if st.kind != 1 {
+                    return Err("parent path is not a directory");
+                }
+            } else if r == ENOENT {
+                if pkg.dir_count >= MAX_DIRS {
+                    return Err("too many directories");
+                }
+                let m = mkdir(full.as_bytes());
+                if m < 0 && m != EEXIST {
+                    eprint_path(b"pkg: cannot create directory ", full.as_bytes(), b"\n");
+                    return Err("cannot create parent directory");
+                }
+                if !record_dir(pkg, rel_prefix.as_bytes()) {
+                    rmdir(full.as_bytes());
+                    return Err("too many directories");
+                }
+            } else {
+                return Err("cannot stat parent directory");
+            }
+            comp_idx += 1;
+            start = i + 1;
+        }
+    }
+    Ok(())
+}
+
+fn rollback_install(root: &Path, pkg: &Pkg, committed: usize) {
+    let mut i = committed;
+    while i > 0 {
+        i -= 1;
+        let mut full = Path::new();
+        if join_path(root, pkg.entry_path(i), &mut full) {
+            unlink(full.as_bytes());
+        }
+    }
+    let mut d = pkg.dir_count;
+    while d > 0 {
+        d -= 1;
+        let mut full = Path::new();
+        if join_path(root, pkg.dir_path(d), &mut full) {
+            rmdir(full.as_bytes());
+        }
+    }
+}
+
+fn preflight_entry(root: &Path, rel: &[u8], force: bool, e: &mut Entry) -> Result<(), i32> {
+    let mut full = Path::new();
+    if !join_path(root, rel, &mut full) {
+        eprintln!("pkg: target path too long: {}", as_str(rel));
+        return Err(EXIT_BAD_PKG);
+    }
+    let mut parent = Path::new();
+    if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
+        eprintln!("pkg: refusing path with a symbolic-link parent: {}", as_str(rel));
+        return Err(EXIT_CONFLICT);
+    }
+    if is_symlink(full.as_bytes()) {
+        eprintln!("pkg: refusing to replace symbolic link {}", as_str(rel));
+        return Err(EXIT_CONFLICT);
+    }
+
+    let mut owner = [0u8; 64];
+    let owner_len = match find_owner(root, rel, &mut owner) {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("pkg: installed package database is corrupt");
+            return Err(EXIT_DB);
+        }
+    };
+    if let Some(n) = owner_len {
+        eprintln!(
+            "pkg: {} is already owned by package {}",
+            as_str(rel),
+            core::str::from_utf8(&owner[..n]).unwrap_or("?")
+        );
+        return Err(EXIT_CONFLICT);
+    }
+
+    let mut st = FsStat {
+        size: 0,
+        kind: 2,
+        _pad: 0,
+    };
+    let r = stat_ex(full.as_bytes(), &mut st);
+    if r == 0 {
+        if st.kind == 1 {
+            eprintln!("pkg: {} is an existing directory", as_str(rel));
+            return Err(EXIT_CONFLICT);
+        }
+        e.existed = true;
+        if !force {
+            eprintln!(
+                "pkg: refusing to overwrite untracked file {} (use --force)",
+                as_str(rel)
+            );
+            return Err(EXIT_CONFLICT);
+        }
+    } else if r != ENOENT {
+        eprintln!("pkg: cannot inspect {}: {}", as_str(rel), err_text(r));
+        return Err(EXIT_BAD_PKG);
+    }
+    Ok(())
+}
+
+fn depends_on(root: &Path, dep: &[u8]) -> Result<bool, i32> {
+    let mut p = Path::new();
+    if !manifest_path(root, dep, &mut p) {
+        return Err(EXIT_DB);
+    }
+    if !path_exists(p.as_bytes()) {
+        return Ok(false);
+    }
+    let mut pkg = Pkg::empty();
+    match read_manifest(p.as_bytes(), &mut pkg) {
+        Ok(()) if pkg.name_bytes() == dep => Ok(true),
+        _ => Err(EXIT_DB),
+    }
+}
+
+fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
+    let mut pkg = Pkg::empty();
+    if let Err(e) = parse_package(file, &mut pkg, None, pid) {
+        eprintln!("pkg: rejected {}: {}", as_str(file), e);
+        return EXIT_BAD_PKG;
+    }
+
+    let name = {
+        let mut n = [0u8; MAX_NAME];
+        n[..pkg.name_len].copy_from_slice(&pkg.name[..pkg.name_len]);
+        n
+    };
+    let mut mpath = Path::new();
+    if !manifest_path(root, pkg.name_bytes(), &mut mpath) {
+        eprintln!("pkg: manifest path too long");
+        return EXIT_BAD_PKG;
+    }
+    if path_exists(mpath.as_bytes()) {
+        eprintln!(
+            "pkg: {} {} is already installed (remove it first; upgrades are not implemented)",
+            as_str(&name[..pkg.name_len]),
+            as_str(pkg.version_bytes())
+        );
+        return EXIT_CONFLICT;
+    }
+    match list_manifests(root) {
+        Ok(n) if n.count >= MAX_PACKAGES - 1 || n.truncated => {
+            eprintln!("pkg: package database is full (32-entry native readdir window)");
+            return EXIT_DB;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!("pkg: {}", e);
+            return EXIT_DB;
+        }
+    }
+
+    // Dependency existence: local manifests only, no solver and no version
+    // constraints (the format does not carry them).
+    for d in 0..pkg.dep_count {
+        let dep = &pkg.deps[d][..pkg.dep_lens[d]];
+        match depends_on(root, dep) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("pkg: missing dependency {}", as_str(dep));
+                return EXIT_DEP;
+            }
+            Err(code) => {
+                eprintln!("pkg: installed package database is corrupt");
+                return code;
+            }
+        }
+    }
+
+    // All path/conflict checks happen before the root or any files are
+    // touched, so a rejected package leaves no partial install.
+    for i in 0..pkg.entry_count {
+        let mut rel = [0u8; MAX_PATH];
+        let rel_len = pkg.entries[i].path_len;
+        rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
+        if let Err(code) = preflight_entry(root, &rel[..rel_len], force, &mut pkg.entries[i]) {
+            return code;
+        }
+    }
+
+    let rootb = root.as_bytes();
+    if no_symlink_components(rootb).is_err() {
+        eprintln!("pkg: root path contains a symbolic link");
+        return EXIT_CONFLICT;
+    }
+    if !path_exists(rootb) {
+        if mkdir(rootb) < 0 {
+            eprintln!("pkg: cannot create root {}", as_str(rootb));
+            return EXIT_BAD_PKG;
+        }
+    }
+    if !path_is_dir(rootb) {
+        eprintln!("pkg: root is not a directory: {}", as_str(rootb));
+        return EXIT_BAD_PKG;
+    }
+
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) {
+        eprintln!("pkg: database path too long");
+        return EXIT_BAD_PKG;
+    }
+    if no_symlink_components(db.as_bytes()).is_err() {
+        eprintln!("pkg: package database contains a symbolic link");
+        return EXIT_CONFLICT;
+    }
+    if mkdir(db.as_bytes()) < 0 && !path_is_dir(db.as_bytes()) {
+        eprintln!("pkg: cannot create package database");
+        return EXIT_BAD_PKG;
+    }
+
+    let mut stage = Path::new();
+    if !stage_dir_path(root, pid, &mut stage) {
+        eprintln!("pkg: staging path too long");
+        return EXIT_BAD_PKG;
+    }
+    // Remove stale staging files from an earlier interrupted install with
+    // the same pid before reusing this directory name.
+    clean_stage(&stage, MAX_ENTRIES);
+    if mkdir(stage.as_bytes()) < 0 {
+        eprintln!("pkg: cannot create staging directory");
+        return EXIT_BAD_PKG;
+    }
+
+    if let Err(e) = parse_package(file, &mut pkg, Some(stage.as_bytes()), pid) {
+        cleanup_stage(&stage, &pkg);
+        eprintln!("pkg: rejected {}: {}", as_str(file), e);
+        return EXIT_BAD_PKG;
+    }
+
+    let mut committed = 0usize;
+    for i in 0..pkg.entry_count {
+        let mut rel = [0u8; MAX_PATH];
+        let rel_len = pkg.entries[i].path_len;
+        rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
+        if let Err(e) = ensure_parent_dirs(root, &rel[..rel_len], &mut pkg) {
+            eprintln!("pkg: {}: {}", as_str(&rel[..rel_len]), e);
+            rollback_install(root, &pkg, committed);
+            cleanup_stage(&stage, &pkg);
+            return EXIT_CONFLICT;
+        }
+        let mut src = Path::new();
+        if !src.push(stage.as_bytes()) || !src.push(b"/f") || !src.push_dec(i as u64) {
+            eprintln!("pkg: staging path too long");
+            rollback_install(root, &pkg, committed);
+            cleanup_stage(&stage, &pkg);
+            return EXIT_BAD_PKG;
+        }
+        let mut dst = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut dst) {
+            eprintln!("pkg: target path too long");
+            rollback_install(root, &pkg, committed);
+            cleanup_stage(&stage, &pkg);
+            return EXIT_BAD_PKG;
+        }
+        let mut r = rename(src.as_bytes(), dst.as_bytes());
+        if r < 0 && force && pkg.entries[i].existed {
+            // FerrumFS rename replaces an existing file; memfs-only roots
+            // reject that.  Fall back to unlink+rename, which is documented
+            // as the non-atomic edge under --force.
+            unlink(dst.as_bytes());
+            r = rename(src.as_bytes(), dst.as_bytes());
+        }
+        if r < 0 {
+            eprintln!(
+                "pkg: cannot install {}: {}",
+                as_str(pkg.entry_path(i)),
+                err_text(r)
+            );
+            rollback_install(root, &pkg, committed);
+            cleanup_stage(&stage, &pkg);
+            return EXIT_BAD_PKG;
+        }
+        if pkg.entries[i].mode != 0 {
+            let c = chmod(dst.as_bytes(), pkg.entries[i].mode);
+            if c < 0 {
+                eprintln!(
+                    "pkg: cannot set mode on {}: {}",
+                    as_str(pkg.entry_path(i)),
+                    err_text(c)
+                );
+                unlink(dst.as_bytes());
+                rollback_install(root, &pkg, committed);
+                cleanup_stage(&stage, &pkg);
+                return EXIT_BAD_PKG;
+            }
+        }
+        committed += 1;
+    }
+
+    let mut tmp = Path::new();
+    if !temp_manifest_path(root, pid, &mut tmp) {
+        eprintln!("pkg: manifest path too long");
+        rollback_install(root, &pkg, committed);
+        cleanup_stage(&stage, &pkg);
+        return EXIT_BAD_PKG;
+    }
+    if let Err(e) = write_manifest(&pkg, tmp.as_bytes()) {
+        eprintln!("pkg: {}", e);
+        unlink(tmp.as_bytes());
+        rollback_install(root, &pkg, committed);
+        cleanup_stage(&stage, &pkg);
+        return EXIT_BAD_PKG;
+    }
+    let r = rename(tmp.as_bytes(), mpath.as_bytes());
+    if r < 0 {
+        eprintln!("pkg: cannot commit manifest: {}", err_text(r));
+        unlink(tmp.as_bytes());
+        rollback_install(root, &pkg, committed);
+        cleanup_stage(&stage, &pkg);
+        return EXIT_BAD_PKG;
+    }
+    cleanup_stage(&stage, &pkg);
+
+    println!(
+        "pkg: installed {} {} ({} files, {} bytes)",
+        as_str(pkg.name_bytes()),
+        as_str(pkg.version_bytes()),
+        Dec(pkg.entry_count as i64),
+        Dec(pkg.total_size as i64)
+    );
+    EXIT_OK
+}
+
+fn cleanup_stage(stage: &Path, pkg: &Pkg) {
+    clean_stage(stage, pkg.entry_count);
+}
+
+// ---------------------------------------------------------------------------
+// remove / verify / info / list
+// ---------------------------------------------------------------------------
+
+fn remove_package(root: &Path, name: &[u8]) -> i32 {
+    let mut pkg = Pkg::empty();
+    match read_manifest_by_name(root, name, &mut pkg) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("pkg: {}: {}", as_str(name), e);
+            return manifest_failure_code(root, name);
+        }
+    }
+    if pkg.name_bytes() != name {
+        eprintln!("pkg: manifest name does not match {}", as_str(name));
+        return EXIT_DB;
+    }
+
+    let mut dep = [0u8; 64];
+    match dependent_of(root, name, &mut dep) {
+        Ok(Some(n)) => {
+            eprintln!(
+                "pkg: refusing to remove {}: required by {}",
+                as_str(name),
+                core::str::from_utf8(&dep[..n]).unwrap_or("?")
+            );
+            return EXIT_DB;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            eprintln!("pkg: installed package database is corrupt");
+            return EXIT_DB;
+        }
+    }
+
+    let mut removed = 0usize;
+    let mut missing = 0usize;
+    for i in 0..pkg.entry_count {
+        let mut full = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut full) {
+            eprintln!("pkg: manifest path too long");
+            return EXIT_DB;
+        }
+        let mut parent = Path::new();
+        if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
+            eprintln!(
+                "pkg: refusing to remove {} through a symbolic-link parent",
+                as_str(pkg.entry_path(i))
+            );
+            return EXIT_DB;
+        }
+        let mut st = FsStat {
+            size: 0,
+            kind: 2,
+            _pad: 0,
+        };
+        let r = stat_ex(full.as_bytes(), &mut st);
+        if r == ENOENT {
+            missing += 1;
+            continue;
+        }
+        if r < 0 {
+            eprintln!(
+                "pkg: cannot inspect {}: {}",
+                as_str(pkg.entry_path(i)),
+                err_text(r)
+            );
+            return EXIT_BAD_PKG;
+        }
+        if st.kind == 1 {
+            eprintln!("pkg: warning: {} is now a directory; left in place", as_str(pkg.entry_path(i)));
+            missing += 1;
+            continue;
+        }
+        let u = unlink(full.as_bytes());
+        if u < 0 {
+            eprintln!(
+                "pkg: cannot remove {}: {}",
+                as_str(pkg.entry_path(i)),
+                err_text(u)
+            );
+            return EXIT_BAD_PKG;
+        }
+        removed += 1;
+    }
+
+    // Remove only directories this package created, deepest first (the
+    // manifest records them in creation order).  ENOTEMPTY is expected when
+    // the user put something else there.
+    let mut d = pkg.dir_count;
+    while d > 0 {
+        d -= 1;
+        let mut full = Path::new();
+        if !join_path(root, pkg.dir_path(d), &mut full) {
+            continue;
+        }
+        let mut parent = Path::new();
+        if parent_path(&full, &mut parent) && no_symlink_components(parent.as_bytes()).is_ok() {
+            rmdir(full.as_bytes());
+        }
+    }
+
+    let mut mpath = Path::new();
+    if !manifest_path(root, name, &mut mpath) {
+        eprintln!("pkg: manifest path too long");
+        return EXIT_DB;
+    }
+    let u = unlink(mpath.as_bytes());
+    if u < 0 {
+        eprintln!("pkg: cannot remove manifest: {}", err_text(u));
+        return EXIT_BAD_PKG;
+    }
+    println!(
+        "pkg: removed {} {} ({} files{})",
+        as_str(pkg.name_bytes()),
+        as_str(pkg.version_bytes()),
+        Dec(removed as i64),
+        if missing > 0 {
+            " + missing files skipped"
+        } else {
+            ""
+        }
+    );
+    EXIT_OK
+}
+
+fn verify_package(root: &Path, name: &[u8]) -> i32 {
+    let mut pkg = Pkg::empty();
+    match read_manifest_by_name(root, name, &mut pkg) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("pkg: {}: {}", as_str(name), e);
+            return manifest_failure_code(root, name);
+        }
+    }
+    if pkg.name_bytes() != name {
+        eprintln!("pkg: manifest name does not match {}", as_str(name));
+        return EXIT_DB;
+    }
+    let mut checked = 0usize;
+    let mut bytes = 0u64;
+    for i in 0..pkg.entry_count {
+        let e = &pkg.entries[i];
+        let mut full = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut full) {
+            eprintln!("pkg: manifest path too long");
+            return EXIT_DB;
+        }
+        let mut parent = Path::new();
+        if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
+            eprintln!(
+                "pkg: verify FAIL {}: symbolic-link parent",
+                as_str(pkg.entry_path(i))
+            );
+            return EXIT_DB;
+        }
+        if is_symlink(full.as_bytes()) {
+            eprintln!(
+                "pkg: verify FAIL {}: file was replaced by a symbolic link",
+                as_str(pkg.entry_path(i))
+            );
+            return EXIT_DB;
+        }
+        let fd = open(full.as_bytes(), O_RDONLY);
+        if fd < 0 {
+            eprintln!(
+                "pkg: verify FAIL {}: {}",
+                as_str(pkg.entry_path(i)),
+                err_text(fd)
+            );
+            return EXIT_DB;
+        }
+        let fd = fd as usize;
+        let mut crc_state = Crc32c::new();
+        let mut actual = 0u64;
+        let mut buf = [0u8; 4096];
+        let mut bad = false;
+        loop {
+            let r = read(fd, &mut buf);
+            if r == EINTR {
+                continue;
+            }
+            if r < 0 {
+                bad = true;
+                break;
+            }
+            if r == 0 {
+                break;
+            }
+            let n = r as usize;
+            actual += n as u64;
+            if actual > e.size {
+                bad = true;
+                break;
+            }
+            crc_state.update(&buf[..n]);
+        }
+        close(fd);
+        if bad || actual != e.size || crc_state.finish() != e.crc {
+            eprintln!(
+                "pkg: verify FAIL {}: size={} expected={} crc32c={} expected={}",
+                as_str(pkg.entry_path(i)),
+                Dec(actual as i64),
+                Dec(e.size as i64),
+                Hex(crc_state.finish() as u64),
+                Hex(e.crc as u64)
+            );
+            return EXIT_DB;
+        }
+        checked += 1;
+        bytes += actual;
+    }
+    println!(
+        "pkg: verify OK name={} files={} bytes={}",
+        as_str(pkg.name_bytes()),
+        Dec(checked as i64),
+        Dec(bytes as i64)
+    );
+    EXIT_OK
+}
+
+fn info_package(root: &Path, name: &[u8]) -> i32 {
+    let mut pkg = Pkg::empty();
+    match read_manifest_by_name(root, name, &mut pkg) {
+        Ok(()) => {}
+        Err(e) => {
+            eprintln!("pkg: {}: {}", as_str(name), e);
+            return manifest_failure_code(root, name);
+        }
+    }
+    if pkg.name_bytes() != name {
+        eprintln!("pkg: manifest name does not match {}", as_str(name));
+        return EXIT_DB;
+    }
+    println!("name: {}", as_str(pkg.name_bytes()));
+    println!("version: {}", as_str(pkg.version_bytes()));
+    println!("description: {}", as_str(pkg.desc_bytes()));
+    print!("deps:");
+    for i in 0..pkg.dep_count {
+        print!(" {}", as_str(&pkg.deps[i][..pkg.dep_lens[i]]));
+    }
+    println!();
+    println!("files: {}", Dec(pkg.entry_count as i64));
+    println!("dirs: {}", Dec(pkg.dir_count as i64));
+    for i in 0..pkg.entry_count {
+        let e = &pkg.entries[i];
+        println!(
+            "file mode={:o} size={} crc32c={} path={}",
+            e.mode,
+            Dec(e.size as i64),
+            Hex(e.crc as u64),
+            as_str(pkg.entry_path(i))
+        );
+    }
+    for i in 0..pkg.dir_count {
+        println!("dir path={}", as_str(pkg.dir_path(i)));
+    }
+    EXIT_OK
+}
+
+fn list_packages(root: &Path) -> i32 {
+    let names = match list_manifests(root) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pkg: {}", e);
+            return EXIT_DB;
+        }
+    };
+    if names.count == 0 {
+        println!("pkg: no packages installed");
+        return EXIT_OK;
+    }
+    if names.truncated {
+        eprintln!("pkg: warning: package database is truncated at 32 entries");
+    }
+    for i in 0..names.count {
+        let mut pkg = Pkg::empty();
+        match read_manifest_by_name(root, names.name(i), &mut pkg) {
+            Ok(()) if pkg.name_bytes() == names.name(i) => {
+                println!(
+                    "{} {} files={} deps={}",
+                    as_str(pkg.name_bytes()),
+                    as_str(pkg.version_bytes()),
+                    Dec(pkg.entry_count as i64),
+                    Dec(pkg.dep_count as i64)
+                );
+            }
+            Ok(()) => {
+                eprintln!("pkg: database entry {} has a mismatched name", as_str(names.name(i)));
+                return EXIT_DB;
+            }
+            Err(e) => {
+                eprintln!("pkg: database entry {}: {}", as_str(names.name(i)), e);
+                return EXIT_DB;
+            }
+        }
+    }
+    EXIT_OK
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+fn usage() {
+    println!("usage:");
+    println!("  pkg install FILE [--root DIR] [--force]");
+    println!("  pkg list [--root DIR]");
+    println!("  pkg info NAME [--root DIR]");
+    println!("  pkg verify NAME [--root DIR]");
+    println!("  pkg remove NAME [--root DIR]");
+    println!("  pkg help");
+    println!();
+    println!("Local .fpkg files only; there is no repository, network fetch or signature.");
+    println!("Default root is /disk.  See docs/PKG.md for format and exit statuses.");
+}
+
+struct Args {
+    root: Path,
+    force: bool,
+    positional: Option<[u8; MAX_PATH]>,
+    positional_len: usize,
+}
+
+fn parse_args(argc: usize, argv: *const *const u8, start: usize, allow_force: bool) -> Result<Args, i32> {
+    let mut root_raw: [u8; MAX_PATH] = [0; MAX_PATH];
+    let mut root_len = 5usize;
+    root_raw[..5].copy_from_slice(b"/disk");
+    let mut force = false;
+    let mut pos = [0u8; MAX_PATH];
+    let mut pos_len = 0usize;
+    let mut have_pos = false;
+    let mut i = start;
+    while i < argc {
+        let a = match unsafe { argv_get(argc, argv, i) } {
+            Some(v) => v,
+            None => {
+                eprintln!("pkg: bad argument");
+                return Err(EXIT_USAGE);
+            }
+        };
+        if a == b"--root" {
+            if i + 1 >= argc {
+                eprintln!("pkg: --root requires a directory");
+                return Err(EXIT_USAGE);
+            }
+            let v = match unsafe { argv_get(argc, argv, i + 1) } {
+                Some(v) => v,
+                None => return Err(EXIT_USAGE),
+            };
+            if v.len() > MAX_PATH {
+                eprintln!("pkg: --root path too long");
+                return Err(EXIT_USAGE);
+            }
+            root_len = v.len();
+            root_raw[..root_len].copy_from_slice(v);
+            i += 2;
+        } else if allow_force && a == b"--force" {
+            force = true;
+            i += 1;
+        } else if !have_pos {
+            if a.len() >= MAX_PATH {
+                eprintln!("pkg: argument too long");
+                return Err(EXIT_USAGE);
+            }
+            pos_len = a.len();
+            pos[..pos_len].copy_from_slice(a);
+            have_pos = true;
+            i += 1;
+        } else {
+            eprintln!("pkg: unexpected argument {}", as_str(a));
+            return Err(EXIT_USAGE);
+        }
+    }
+    if !valid_root_path(&root_raw[..root_len]) {
+        eprintln!("pkg: --root must be a clean absolute path");
+        return Err(EXIT_USAGE);
+    }
+    // Strip trailing slashes, keeping "/".
+    while root_len > 1 && root_raw[root_len - 1] == b'/' {
+        root_len -= 1;
+    }
+    let root = Path::from_bytes(&root_raw[..root_len]).ok_or(EXIT_USAGE)?;
+    Ok(Args {
+        root,
+        force,
+        positional: if have_pos {
+            let mut p = [0u8; MAX_PATH];
+            p[..pos_len].copy_from_slice(&pos[..pos_len]);
+            Some(p)
+        } else {
+            None
+        },
+        positional_len: pos_len,
+    })
+}
+
+fn positional_bytes<'a>(a: &'a Args) -> Option<&'a [u8]> {
+    a.positional.as_ref().map(|p| &p[..a.positional_len])
+}
+
+#[no_mangle]
+pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let cmd = match unsafe { argv_get(argc, argv, 1) } {
+        Some(v) => v,
+        None => {
+            usage();
+            return EXIT_USAGE;
+        }
+    };
+    if cmd == b"help" || cmd == b"--help" || cmd == b"-h" {
+        usage();
+        return EXIT_OK;
+    }
+    if cmd == b"install" {
+        let args = match parse_args(argc, argv, 2, true) {
+            Ok(a) => a,
+            Err(c) => return c,
+        };
+        let file = match positional_bytes(&args) {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("pkg: install requires a FILE");
+                return EXIT_USAGE;
+            }
+        };
+        return install_package(&args.root, file, args.force, getpid().max(0) as usize);
+    }
+    if cmd == b"list" || cmd == b"info" || cmd == b"verify" || cmd == b"remove" {
+        let args = match parse_args(argc, argv, 2, false) {
+            Ok(a) => a,
+            Err(c) => return c,
+        };
+        let force = false;
+        let _ = force;
+        let pos = positional_bytes(&args);
+        if cmd == b"list" {
+            if pos.is_some() {
+                eprintln!("pkg: list takes no name");
+                return EXIT_USAGE;
+            }
+            return list_packages(&args.root);
+        }
+        let name = match pos {
+            Some(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("pkg: {} requires a package NAME", as_str(cmd));
+                return EXIT_USAGE;
+            }
+        };
+        if !valid_pkg_name(name) {
+            eprintln!("pkg: invalid package name {}", as_str(name));
+            return EXIT_USAGE;
+        }
+        if cmd == b"info" {
+            return info_package(&args.root, name);
+        }
+        if cmd == b"verify" {
+            return verify_package(&args.root, name);
+        }
+        return remove_package(&args.root, name);
+    }
+    eprintln!("pkg: unknown command {}", as_str(cmd));
+    usage();
+    EXIT_USAGE
+}
