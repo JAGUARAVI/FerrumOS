@@ -83,14 +83,17 @@ no VM, no reimplementation, no compatibility claim before that.
 **Kernel mount/real-device integration is no longer blocked:** A14 now has a
 mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
 
-1. **FFS2 kernel read-only mount (A32) is implemented and under final
-   regression**: `ffs2_core` integrated, ATA/partitioned/AHCI/NVMe mounts,
-   inline/multi-block/subdir/sparse reads, EROFS writes and malformed-image
-   rejection. Kernel write/COW/snapshots/permissions remain next.
-2. **FFS2 write/COW/crash** (A27) is **merged host-only**: allocation,
-   metadata reserve, packed checksums, refcounts, COW B-tree commits,
-   superblock ring, deterministic `CrashBlockDevice`, old-block release,
-   229 crash images old-or-new clean. Kernel mount/write integration remains.
+1. **FFS2 kernel read-only mount (A32) and read-write M1 (A37) are merged**:
+   `ffs2_core` integrated, ATA/partitioned/AHCI/NVMe mounts, COW commits with
+   data/metadata/superblock barriers, write/truncate/create/mkdir/unlink/rmdir,
+   strict writable-mount cross-checks and a five-stage power-cut matrix.
+   Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
+   remain next.
+2. **FFS2 host write/COW/crash** (A27) remains the reference implementation:
+   allocation, metadata reserve, packed checksums, refcounts, COW B-tree
+   commits, superblock ring, deterministic `CrashBlockDevice`, old-block
+   release, 229 crash images old-or-new clean. The kernel M1 ports the
+   minimum correct subset; reflink/rename/link/symlink stay host-only.
 3. **Snapshots/reflink** (A28): O(1) roots, generation-pinned GC, read-only
    snapshot mount, resumable delete; refcount tree tests.
 4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28): mode/uid/gid,

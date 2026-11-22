@@ -1,11 +1,14 @@
 # FerrumFS2 host write path: allocation, COW transactions, crash consistency
 
-**Status: host-only, tested.** This document describes the second FerrumFS2
-increment: allocation, write transactions, directory mutation, refcounts, the
-superblock commit ring and deterministic crash replay. It does **not** describe
-a kernel mount, VFS glue or a block-layer integration; none of those exist.
-Every number below is host wall-clock time for the host tools, not kernel or
-hardware performance.
+**Status: host tools tested; kernel M1 ports the same policy.** This document
+describes allocation, write transactions, directory mutation, refcounts, the
+superblock commit ring and deterministic crash replay. The kernel read-write
+M1 (`kernel/src/ffs2_rw/`, `docs/FFS2_KERNEL.md`) ports the minimum correct
+subset of this policy over the A14 block layer: write/truncate/create/mkdir/
+rename/unlink/rmdir with the same three durability epochs and free/refcount fixed
+point. Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
+remain absent. Every number below is host wall-clock time for the host tools,
+not kernel or hardware performance.
 
 The byte-level contract remains `FORMAT.md`. `ffs2_core` is still `no_std`,
 `forbid(unsafe_code)` and allocation-free; the write policy lives in the `std`
@@ -255,11 +258,17 @@ The run performs:
   commit-barrier flush);
 * the original Python read-only suite: 21 checks, including the deterministic
   mkfs SHA-256 and the original corruption matrix;
-* the new Python write suite: 17 checks (deterministic writer bytes, basic
-  operations, ENOSPC matrix, bad CRC, torn node, free/alloc overlap,
-  directory-to-free-inode, duplicate extent, refcount mismatch, orphan,
-  refcount repair, torn/mismatched superblock recovery, ring repair,
-  read-only-feature and read-only-flag mount refusal, 250-image fsck fuzz);
+* the new Python write suite: 18 checks (deterministic writer bytes, basic
+  operations, a short aligned partial-block overwrite, ENOSPC matrix, bad CRC,
+  torn node, free/alloc overlap, directory-to-free-inode, duplicate extent,
+  refcount mismatch, orphan, refcount repair, torn/mismatched superblock
+  recovery, ring repair, read-only-feature and read-only-flag mount refusal,
+  250-image fsck fuzz);
+* the kernel M1 suite (`tests/fs/ffs2_rw_test.py`, `make test-ffs2-rw`):
+  16 checks covering write/offset/truncate/create/mkdir/rename/unlink/rmdir,
+  remount, read-only immutability, a read-only-flagged image (EROFS on rw,
+  readable on ro) and five power-cut stages, each followed by host strict
+  fsck, exact read-back and a further host writer commit;
 * `tests/ffs2/perf.py`: the host performance sanity below.
 
 The original `tests/ffs2/test_ffs2.py` still passes unchanged. Deterministic
@@ -310,8 +319,9 @@ packed checksum) with SHA-256
 
 ## 8. Honest scope and known limits
 
-* **No kernel mount, no VFS, no block-layer integration.** Everything here is a
-  host tool. Do not claim kernel FFS2 support.
+* **Host tools are still the reference.** The kernel M1 write path covers
+  write/truncate/create/mkdir/rename/unlink/rmdir; reflink, link, symlink,
+  fallocate and snapshot remain host-tool-only or format-reserved.
 * **Snapshots are not implemented.** The `snapshot` command returns
   `EOPNOTSUPP`; snapshot records, generation-pinned GC and rollback remain
   format-reserved. `oldest_live_gen` is written but no snapshot can pin it.

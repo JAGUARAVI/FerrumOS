@@ -283,9 +283,9 @@ fn read_block_contents<D: BlockDevice>(
     logical: u64,
 ) -> WResult<Block> {
     let mut block: Block = [0u8; BLOCK_SIZE];
-    if let Some(ext) = state.extent_at(ino, logical) {
+    if let Some((start, ext)) = state.extent_span_at(ino, logical) {
         if ext.flags & EXTENT_UNWRITTEN == 0 {
-            read_block(dev, ext.physical, &mut block)?;
+            read_block(dev, ext.physical + (logical - start), &mut block)?;
         }
     }
     Ok(block)
@@ -658,14 +658,20 @@ pub fn write<D: BlockDevice>(
     state.require_data_space(need)?;
     state.require_meta_space(96 + need / 64)?;
 
-    // Read partial edge blocks from the old mapping before clearing it.
-    let mut first_block: Option<Block> = None;
-    let mut last_block: Option<Block> = None;
-    if offset % BLOCK_SIZE as u64 != 0 {
-        first_block = Some(read_block_contents(state, dev, ino, start_block)?);
-    }
-    if end % BLOCK_SIZE as u64 != 0 && end_block - 1 != start_block {
-        last_block = Some(read_block_contents(state, dev, ino, end_block - 1)?);
+    // Read every partially covered old block before clearing the range.  A
+    // short aligned write entirely inside one block is partial too, so the
+    // old bytes around it must be preserved (not just mid-block edges).
+    let mut partials: Vec<(u64, Block)> = Vec::new();
+    for logical in start_block..end_block {
+        let block_off = logical * BLOCK_SIZE as u64;
+        let seg_start = core::cmp::max(offset, block_off);
+        let seg_end = core::cmp::min(end, block_off + BLOCK_SIZE as u64);
+        if seg_start != block_off || seg_end != block_off + BLOCK_SIZE as u64 {
+            if partials.len() >= 2 {
+                return Err(WriteError::Corrupt("more than two partial blocks".into()));
+            }
+            partials.push((logical, read_block_contents(state, dev, ino, logical)?));
+        }
     }
 
     clear_range(state, ino, start_block, end_block)?;
@@ -690,13 +696,8 @@ pub fn write<D: BlockDevice>(
         let seg_start = core::cmp::max(offset, block_off);
         let seg_end = core::cmp::min(end, block_off + BLOCK_SIZE as u64);
         let mut block: Block = [0u8; BLOCK_SIZE];
-        if seg_start != block_off && first_block.is_some() && logical == start_block {
-            block = first_block.take().unwrap();
-        } else if seg_end != block_off + BLOCK_SIZE as u64
-            && last_block.is_some()
-            && logical == end_block - 1
-        {
-            block = last_block.take().unwrap();
+        if let Some((_, old)) = partials.iter().find(|(l, _)| *l == logical) {
+            block = *old;
         }
         let local_start = (seg_start - block_off) as usize;
         let local_end = (seg_end - block_off) as usize;

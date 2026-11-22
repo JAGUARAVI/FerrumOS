@@ -229,6 +229,10 @@ fn execute(text: &str) {
             crate::kprintln!("  mount                list mounts (also: mounts)");
             crate::kprintln!("  mount [<type>] <src> <dir> [ro] [-t fat32|ferrumfs|ffs2]");
             crate::kprintln!("  umount <dir>         unmount (EBUSY when open/non-empty)");
+            crate::kprintln!("  ffs2write <path> <offset> <text>   offset write (exact bytes)");
+            crate::kprintln!("  ffs2trunc <path> <size>            truncate/grow a FFS2 file");
+            crate::kprintln!("  ffs2stat <mountpoint>              FFS2 generation/free space");
+            crate::kprintln!("  ffs2crash <stage>                  arm a commit power-cut marker");
             crate::kprintln!("  clear | history      terminal helpers");
             crate::kprintln!("  reboot | shutdown    power management");
         }
@@ -413,6 +417,10 @@ fn execute(text: &str) {
             }
         }
         "mounts" => print_mounts(),
+        "ffs2write" => ffs2_write_cmd(text, n, &args),
+        "ffs2trunc" => ffs2_trunc_cmd(n, &args),
+        "ffs2stat" => ffs2_stat_cmd(n, &args),
+        "ffs2crash" => ffs2_crash_cmd(n, &args),
         "umount" | "unmount" => {
             if n > 1 {
                 match unsafe { crate::vfs::umount(args[1]) } {
@@ -1149,6 +1157,112 @@ fn cat(path: &str) {
             crate::kprintln!();
         }
     }
+}
+
+fn ffs2_write_cmd(_text: &str, n: usize, args: &[&str; 16]) {
+    if n < 4 {
+        crate::kprintln!("usage: ffs2write <path> <offset> <text>");
+        return;
+    }
+    let path = args[1];
+    let offset: u64 = match args[2].parse() {
+        Ok(v) => v,
+        Err(_) => {
+            crate::kprintln!("ffs2write: bad offset '{}'", args[2]);
+            return;
+        }
+    };
+    let mut content = [0u8; 1024];
+    let mut pos = 0usize;
+    for i in 3..n {
+        if i > 3 && pos < content.len() {
+            content[pos] = b' ';
+            pos += 1;
+        }
+        let b = args[i].as_bytes();
+        let take = b.len().min(content.len() - pos);
+        content[pos..pos + take].copy_from_slice(&b[..take]);
+        pos += take;
+    }
+    unsafe {
+        let idx = match vfs::create_file_result(path) {
+            Ok(i) => i,
+            Err(e) => {
+                crate::kprintln!("ffs2write: {:?}", e);
+                return;
+            }
+        };
+        match vfs::write_node_at_result(idx, offset, &content[..pos]) {
+            Ok(()) => crate::kprintln!(
+                "ffs2write: {} bytes at {} to {}",
+                pos,
+                offset,
+                path
+            ),
+            Err(e) => crate::kprintln!("ffs2write: {:?}", e),
+        }
+    }
+}
+
+fn ffs2_trunc_cmd(n: usize, args: &[&str; 16]) {
+    if n < 3 {
+        crate::kprintln!("usage: ffs2trunc <path> <size>");
+        return;
+    }
+    let path = args[1];
+    let size: u64 = match args[2].parse() {
+        Ok(v) => v,
+        Err(_) => {
+            crate::kprintln!("ffs2trunc: bad size '{}'", args[2]);
+            return;
+        }
+    };
+    unsafe {
+        let Some(idx) = vfs::lookup(path) else {
+            crate::kprintln!("ffs2trunc: {}: no such file", path);
+            return;
+        };
+        match vfs::truncate_node_result(idx, size) {
+            Ok(()) => crate::kprintln!("ffs2trunc: {} to {} bytes", path, size),
+            Err(e) => crate::kprintln!("ffs2trunc: {:?}", e),
+        }
+    }
+}
+
+fn ffs2_stat_cmd(n: usize, args: &[&str; 16]) {
+    let point = if n > 1 { args[1] } else { "/" };
+    let Some(m) = crate::mount::find(point) else {
+        crate::kprintln!("ffs2stat: {} is not a mount point", point);
+        return;
+    };
+    match crate::mount::ffs2_status(m) {
+        Some((gen, seq, total, free, dirty, pending)) => crate::kprintln!(
+            "ffs2stat: gen={} seq={} total={} free={} dirty={} pending={}",
+            gen,
+            seq,
+            total,
+            free,
+            dirty,
+            pending
+        ),
+        None => crate::kprintln!("ffs2stat: {} is not an FFS2 mount", point),
+    }
+}
+
+fn ffs2_crash_cmd(n: usize, args: &[&str; 16]) {
+    if n < 2 {
+        crate::kprintln!("usage: ffs2crash <stage 0..5>");
+        return;
+    }
+    let stage: u8 = match args[1].parse() {
+        Ok(v) if v <= 5 => v,
+        _ => {
+            crate::kprintln!("ffs2crash: stage must be 0..5");
+            return;
+        }
+    };
+    crate::ffs2_rw::arm_crash_stage(stage);
+    crate::kprintln!("ffs2crash: armed stage {}", stage);
 }
 
 fn command_write(text: &str, n: usize, args: &[&str; 16]) {
