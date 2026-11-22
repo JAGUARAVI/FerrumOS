@@ -14,7 +14,8 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 - BIOS and UEFI boot; 12/12 serial suites.
 - Native userland; graphical desktop (terminal/files/browser/monitor/about);
-  in-tree browser with ES5-subset JS.
+  in-tree browser with ES5-subset JS and a bounded PNG `<img>` decoder
+  (`make test-browser-img`).
 - 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18); lazy
   FPU/PCID merged (PCID untested under TCG).
 - 512 MiB sparse images; 384 MiB FerrumFS1, 256 MiB file cap, 1024 VFS nodes;
