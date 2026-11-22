@@ -242,6 +242,13 @@ pub unsafe fn open_put(open: *mut OpenFile) {
     if open.is_null() {
         return;
     }
+    if (*open).magic != OPEN_MAGIC || (*open).refs.load(Ordering::Relaxed) == 0 {
+        crate::kprintln!(
+            "fdtable: stale open_put {:p} magic={:#x} refs={}",
+            open, (*open).magic, (*open).refs.load(Ordering::Relaxed)
+        );
+        return;
+    }
     if (*open).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
         let kind = (*open).kind;
         let id = (*open).pipe;

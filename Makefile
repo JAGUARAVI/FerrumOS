@@ -74,7 +74,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap ffs2-tools test-net test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-nativejs test-dom test-security gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-shell test-nativejs test-dom test-security gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job \
         bench-pipe test-pipe test-drm test-nativeapi test-wayland test-libwayland
 
@@ -374,6 +374,13 @@ test-dom: $(BIOS_IMG) $(HOSTFS_BIN)
 	@echo "== Boa DOM + browser render (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/dom/dom_test.py
 
+# Native POSIX shell core M1: builtins/parser/expansion through /bin/sh,
+# compared with the host dash running through the Linux ABI as an oracle.
+# Requires host dash, ld-linux and libc (the same inputs as test-linux).
+test-shell: $(BIOS_IMG) hostfs
+	@echo "== native POSIX shell core (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/shell/posix_core_test.py
+
 test-net-sockets: $(BIOS_IMG) hostfs
 	@echo "== Linux AF_INET TCP poll/select test (BIOS, e1000)"
 	@set -eu; python3 tests/net/socket_poll_test.py
@@ -599,6 +606,7 @@ help:
 	@echo "  make test-net-sockets Linux AF_INET TCP poll/select"
 	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
+	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"

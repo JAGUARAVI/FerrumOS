@@ -1042,6 +1042,12 @@ fn meminfo() {
         h.total_objs,
         h.bytes_in_use / 1024
     );
+    crate::kprintln!(
+        "vfs: {} node(s) used of {} ({} free)",
+        crate::vfs::count_nodes(),
+        crate::vfs::MAX_NODES,
+        crate::vfs::MAX_NODES.saturating_sub(crate::vfs::count_nodes())
+    );
     crate::kprintln!(" caches:  size  objects  free  allocs");
     let caches = unsafe { crate::heap::cache_stats() };
     for (size, total, free, allocs) in caches {

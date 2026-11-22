@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""FerrumOS native POSIX shell core (M1) regression.
+
+Runs builtin/parser/expansion scripts through the native `/bin/sh` (int 0x80,
+native syscall table) and through dash as a Linux-ABI oracle, comparing stdout
+and exit status.  Also proves real native pipelines/redirections with
+`/bin/shtool`, argv/envp passing (SYS_SPAWN_EX) and dup2.
+
+The FerrumFS image is a copy of build/ferrum-bios.img with:
+  * tests/shell/*.sh                    -> /disk/shell/*.sh
+  * host dash + ld-linux + libc         -> /disk/bin/dash, /disk/lib64, /disk/lib
+  * /bin/sh and /bin/shtool are in the embedded initrd already.
+
+One QEMU boot runs the whole matrix (TCG is slow).  Markers BEGIN-<name> and
+END-<name> delimit the comparable region so shell prompts and kernel
+"run: pid ... exited" lines cannot contaminate the oracle diff.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+BUILD = os.path.join(ROOT, "build")
+BASE_IMAGE = os.path.join(BUILD, "ferrum-bios.img")
+LOG = os.path.join(BUILD, "test-shell.log")
+SCRIPT_DIR = os.path.join(ROOT, "tests", "shell")
+
+sys.path.insert(0, os.path.join(ROOT, "tests", "nativejs"))
+from native_qemu import Qemu  # noqa: E402
+from prepare_image import fs_partition  # noqa: E402
+
+
+class ImageBuilder:
+    def __init__(self) -> None:
+        self.work = tempfile.mkdtemp(prefix="ferrum-shell-")
+        self.image = os.path.join(self.work, "shell.img")
+        shutil.copyfile(BASE_IMAGE, self.image)
+
+    def put(self, host: str, guest: str) -> None:
+        off, size = fs_partition(self.image)
+        with open(self.image, "r+b") as disk:
+            disk.seek(off)
+            fs = disk.read(size)
+            with tempfile.NamedTemporaryFile(suffix=".ffs", delete=False) as tmp:
+                tmp.write(fs)
+                tmp_path = tmp.name
+            try:
+                r = subprocess.run(
+                    [os.path.join(ROOT, "hostfs", "target", "release", "hostfs"),
+                     "--image", tmp_path, "--put", host, guest],
+                    capture_output=True,
+                )
+                if r.returncode != 0:
+                    raise RuntimeError(
+                        f"hostfs --put {host} {guest}: "
+                        + r.stderr.decode("utf-8", "replace"))
+                data = open(tmp_path, "rb").read()
+                if len(data) < size:
+                    data += b"\0" * (size - len(data))
+                disk.seek(off)
+                disk.write(data[:size])
+            finally:
+                os.unlink(tmp_path)
+
+    def close(self) -> None:
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def make_image() -> ImageBuilder:
+    hostfs = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+    if not os.path.exists(hostfs):
+        env = dict(os.environ)
+        env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+        subprocess.run(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "hostfs"),
+                       check=True, env=env, stdout=subprocess.DEVNULL)
+    img = ImageBuilder()
+    for name in sorted(os.listdir(SCRIPT_DIR)):
+        if name.endswith(".sh"):
+            img.put(os.path.join(SCRIPT_DIR, name), "/shell/" + name)
+    dash = shutil.which("dash") or "/usr/bin/dash"
+    ld_so = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
+    libc = "/lib/x86_64-linux-gnu/libc.so.6"
+    for host, guest in ((dash, "/bin/dash"),
+                        (ld_so, "/lib64/ld-linux-x86-64.so.2"),
+                        (libc, "/lib/libc.so.6")):
+        if not os.path.exists(host):
+            raise RuntimeError(f"missing oracle component {host}")
+        img.put(host, guest)
+    if shutil.which("gcc") is None:
+        raise RuntimeError("gcc is required for the static dash launcher")
+    launcher = os.path.join(img.work, "exec-dash")
+    subprocess.run(
+        ["gcc", "-static", "-O2", "-no-pie",
+         os.path.join(SCRIPT_DIR, "exec_dash.c"), "-o", launcher],
+        check=True,
+    )
+    img.put(launcher, "/bin/exec-dash")
+    return img
+
+
+def normalize(data: bytes) -> str:
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    return text
+
+
+def segment(out: str, name: str) -> str:
+    begin = f"BEGIN-{name}"
+    end = f"END-{name}"
+    i = out.find(begin)
+    j = out.find(end, i + len(begin)) if i >= 0 else -1
+    if i < 0 or j < 0:
+        return ""
+    line_start = out.rfind("\n", 0, i) + 1
+    body = out[line_start:j + len(end)]
+    return body
+
+
+def exit_status(out: str, kind: str) -> int | None:
+    pat = rb"run: pid \d+ exited \((\d+)\)" if kind == "native" else rb"linux: pid \d+ exited \((\d+)\)"
+    m = re.findall(pat, out.encode("utf-8", "replace"))
+    return int(m[-1]) if m else None
+
+
+def main() -> int:
+    if not os.path.exists(BASE_IMAGE):
+        print("missing build/ferrum-bios.img; run make")
+        return 2
+    if shutil.which("dash") is None:
+        print("test-shell: host dash not found (needed as oracle)")
+        return 2
+    img = make_image()
+    transcript = []
+    failures = []
+    try:
+        q = Qemu(img.image, timeout=900.0)
+        try:
+            if not q.wait_for(b"FerrumOS shell", timeout=300):
+                raise RuntimeError("no FerrumOS shell prompt")
+            q.wait_prompt(60)
+
+            # Parser/expansion unit tests compiled into the native shell.
+            out = normalize(q.run("run /bin/sh --selftest", timeout=300))
+            transcript.append(out)
+            print(out)
+            if "SHELL SELFTEST OK" not in out:
+                failures.append("native sh --selftest did not report OK")
+
+            scripts = ["builtins", "parse", "expand", "redir", "heredoc", "status", "cwd", "control", "source"]
+            for name in scripts:
+                nout = normalize(q.run(f"run /bin/sh /disk/shell/{name}.sh", timeout=600))
+                transcript.append(nout)
+                print(nout)
+                dout = normalize(q.run(f"linux /disk/bin/exec-dash /disk/shell/{name}.sh", timeout=900))
+                transcript.append(dout)
+                print(dout)
+                nseg = segment(nout, name)
+                dseg = segment(dout, name)
+                if not nseg:
+                    failures.append(f"{name}: native marker missing")
+                if not dseg:
+                    failures.append(f"{name}: dash marker missing")
+                if nseg and dseg and nseg != dseg:
+                    failures.append(f"{name}: native output differs from dash oracle")
+                    print(f"--- native/{name} ---\n{nseg}\n--- dash/{name} ---\n{dseg}")
+                ns = exit_status(nout, "native")
+                ds = exit_status(dout, "dash")
+                if ns is None or ds is None:
+                    failures.append(f"{name}: exit status not reported (native={ns}, dash={ds})")
+                elif ns != ds:
+                    failures.append(f"{name}: status {ns} != dash {ds}")
+
+            # Native-only execution: SYS_SPAWN_EX argv/envp, fd inheritance,
+            # concurrent external pipelines, background + wait, dup2.
+            native_cases = [
+                ('/bin/shtool args one "two three"',
+                 ["ARG[0]=/bin/shtool", "ARG[1]=args", "ARG[2]=one", "ARG[3]=two three"], 0),
+                ("X=envval; export X; /bin/shtool getenv X", ["envval"], 0),
+                ("echo data | /bin/shtool cat", ["data"], 0),
+                ('printf "a\\nb\\n" | /bin/shtool upper', ["A", "B"], 0),
+                ('printf "x\\n" | /bin/shtool cat | /bin/shtool upper', ["X"], 0),
+                ("/bin/shtool emit 3 x | /bin/shtool cat | /bin/shtool upper",
+                 ["X", "X", "X"], 0),
+                ("/bin/shtool stderr ext-err > /disk/ext-e 2>&1; /bin/shtool cat < /disk/ext-e",
+                 ["ext-err"], 0),
+                ("/bin/shtool exit 7", [], 7),
+                ("echo hi > /disk/ext-r; /bin/shtool cat < /disk/ext-r", ["hi"], 0),
+                ("/bin/shtool emit 1 bg & wait; echo waited", ["bg", "waited"], 0),
+                ("cd /disk; /bin/shtool pwd", ["/disk"], 0),
+                ('type echo; command -v /bin/shtool; eval "echo evaled"; f() { echo fn; }; type f',
+                 ["echo is a shell builtin", "/bin/shtool", "evaled", "f is a function"], 0),
+                ("umask", ["0022"], 0),
+                ("exec /bin/shtool args x", ["no in-place exec"], 126),
+                ("nosuchcommand", [], 127),
+            ]
+            for script, needles, want in native_cases:
+                cmd = "run /bin/sh -c '" + script.replace("'", "'\\''") + "'"
+                out = normalize(q.run(cmd, timeout=600))
+                transcript.append(out)
+                print(out)
+                for n in needles:
+                    if n not in out:
+                        failures.append(f"native case {script!r}: missing {n!r}")
+                got = exit_status(out, "native")
+                if got != want:
+                    failures.append(f"native case {script!r}: status {got} != {want}")
+
+            q.send("shutdown")
+            time.sleep(1)
+        finally:
+            q.close()
+    finally:
+        with open(LOG, "w") as f:
+            f.write("\n--- step ---\n".join(transcript))
+        img.close()
+
+    print()
+    print("Native POSIX shell core M1")
+    if failures:
+        for f in failures:
+            print("  FAIL", f)
+        print("  RESULT: FAIL")
+        print(f"  log: {LOG}")
+        return 1
+    print("  PASS lexer/parser/expansion selftest")
+    print("  PASS builtins match dash oracle (stdout + status)")
+    print("  PASS pipelines/redirections/heredocs/external native programs")
+    print("  PASS SYS_SPAWN_EX argv/envp/stdin/stdout/stderr + SYS_DUP2")
+    print("  RESULT: PASS")
+    print(f"  log: {LOG}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

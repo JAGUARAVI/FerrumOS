@@ -38,7 +38,10 @@ fn try_zeroed_vec(len: usize) -> Result<alloc::vec::Vec<u8>, i32> {
 /// Fallible `Vec` with a known small capacity, used for stack strings.
 fn try_vec_capacity(cap: usize) -> Result<alloc::vec::Vec<u8>, i32> {
     let mut v = alloc::vec::Vec::new();
-    v.try_reserve_exact(cap).map_err(|_| ENOMEM)?;
+    if v.try_reserve_exact(cap).is_err() {
+        crate::kprintln!("linux: try_vec_capacity({}) -> ENOMEM", cap);
+        return Err(ENOMEM);
+    }
     Ok(v)
 }
 
@@ -563,8 +566,15 @@ unsafe fn load_segment_at(
     let exec = seg.flags & PF_X != 0;
     let mut va = start;
     while va < end {
-        let pa = pmm::alloc_zeroed_page().ok_or(ENOMEM)?;
+        let pa = match pmm::alloc_zeroed_page() {
+            Some(p) => p,
+            None => {
+                crate::kprintln!("linux: load_segment: page alloc fail va={:#x}", va);
+                return Err(ENOMEM);
+            }
+        };
         if !map_user_page(pml4, va, pa, writable, exec) {
+            crate::kprintln!("linux: load_segment: map fail va={:#x}", va);
             pmm::free_page(pa);
             return Err(ENOMEM);
         }
@@ -598,7 +608,10 @@ unsafe fn load_segment(pml4: u64, file: &[u8], seg: &LoadSegment) -> Result<(), 
 unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
     let p4 = table(pml4);
     let pdpt = if p4.entries[255] & vmm::PRESENT == 0 {
-        let p = alloc_table().ok_or(ENOMEM)?;
+        let p = match alloc_table() {
+            Some(p) => p,
+            None => { crate::kprintln!("linux: map_stack: pdpt alloc fail"); return Err(ENOMEM); }
+        };
         p4.entries[255] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
         p
     } else {
@@ -606,7 +619,10 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
     };
     let pp = table(pdpt);
     let pd = if pp.entries[511] & vmm::PRESENT == 0 {
-        let p = alloc_table().ok_or(ENOMEM)?;
+        let p = match alloc_table() {
+            Some(p) => p,
+            None => { crate::kprintln!("linux: map_stack: pd alloc fail"); return Err(ENOMEM); }
+        };
         pp.entries[511] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
         p
     } else {
@@ -617,7 +633,10 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
         return Err(ENOMEM);
     }
     let pt_pa = if pdl.entries[511] & vmm::PRESENT == 0 {
-        let p = alloc_table().ok_or(ENOMEM)?;
+        let p = match alloc_table() {
+            Some(p) => p,
+            None => { crate::kprintln!("linux: map_stack: pt alloc fail"); return Err(ENOMEM); }
+        };
         pdl.entries[511] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
         p
     } else {
@@ -625,7 +644,10 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
     };
     let pt = table(pt_pa);
     for i in 0..512 {
-        let pa = pmm::alloc_zeroed_page().ok_or(ENOMEM)?;
+        let pa = match pmm::alloc_zeroed_page() {
+            Some(p) => p,
+            None => { crate::kprintln!("linux: map_stack: stack page alloc fail"); return Err(ENOMEM); }
+        };
         pt.entries[i] = pa
             | vmm::PRESENT
             | vmm::WRITE
@@ -795,6 +817,10 @@ unsafe fn build_stack(
     let mut sp = STACK_TOP - 0x100;
     let argc = argv.len().min(64);
     let envc = envp.len().min(64);
+    crate::kprintln!(
+        "linux: build_stack enter argc={} envc={} argv0_len={}",
+        argc, envc, argv.first().map(|a| a.len()).unwrap_or(0)
+    );
     let mut argv_ptrs = [0u64; 64];
     let mut env_ptrs = [0u64; 64];
 
@@ -854,6 +880,7 @@ unsafe fn build_stack(
         push_u64(pml4, &mut sp, argv_ptrs[i])?;
     }
     push_u64(pml4, &mut sp, argc as u64)?;
+    crate::kprintln!("linux: build_stack exit sp={:#x}", sp);
     Ok(sp)
 }
 
@@ -2594,7 +2621,10 @@ const LINUX_PATH_MAX: usize = 512;
 pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match crate::vfs::lookup_result(path) {
         Ok(i) => i,
-        Err(e) => return Err(crate::mount::errno(e) as i32),
+        Err(e) => {
+            crate::kprintln!("linux: read_vfs_file {}: lookup {:?}", path, e);
+            return Err(crate::mount::errno(e) as i32);
+        }
     };
     if crate::vfs::is_dir(idx) {
         return Err(EISDIR);
@@ -2606,7 +2636,13 @@ pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     if size == 0 || size > 8 * 1024 * 1024 {
         return Err(ENOEXEC);
     }
-    let mut buf = try_zeroed_vec(size)?;
+    let mut buf = match try_zeroed_vec(size) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::kprintln!("linux: read_vfs_file {}: alloc {} failed {}", path, size, e);
+            return Err(e);
+        }
+    };
     let mut got = 0usize;
     while got < size {
         match crate::vfs::read_at(idx, got as u32, &mut buf[got..]) {
@@ -9287,7 +9323,13 @@ unsafe fn build_exec_image(
 ) -> Result<NewImage, i32> {
     let hdr = elf::parse_header(file).map_err(|_| ENOEXEC)?;
     let interp = elf_interp_path(file);
-    let pml4 = build_low_pml4().ok_or(ENOMEM)?;
+    let pml4 = match build_low_pml4() {
+        Some(p) => p,
+        None => {
+            crate::kprintln!("linux: build_exec_image: build_low_pml4 ENOMEM");
+            return Err(ENOMEM);
+        }
+    };
     let mut av: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
     if argv.is_empty() {
         av.push(path);
@@ -9309,15 +9351,32 @@ unsafe fn build_exec_image(
             let mut segs = [LoadSegment {
                 file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
             }; 16];
-            let (image, n) = elf::load_segments(file, &pol, &mut segs)
-                .map_err(|_| ENOEXEC)?;
+            let (image, n) = match elf::load_segments(file, &pol, &mut segs) {
+                Ok(v) => v,
+                Err(_) => {
+                    crate::kprintln!("linux: exec image: dash load_segments ENOEXEC");
+                    return Err(ENOEXEC);
+                }
+            };
             let base = if image.e_type == elf::ET_DYN { LOW_START } else { 0 };
             for seg in segs[..n].iter() {
-                load_segment_at(pml4, file, seg, base, true)?;
+                if let Err(e) = load_segment_at(pml4, file, seg, base, true) {
+                    crate::kprintln!(
+                        "linux: exec image: dash seg vaddr={:#x} memsz={:#x} err {}",
+                        seg.vaddr, seg.memsz, e
+                    );
+                    return Err(e);
+                }
             }
             let Some(real) = resolve_vfs_path(&ipath) else { return Err(ENOENT) };
             let Ok(rpath) = core::str::from_utf8(&real) else { return Err(ENOENT) };
-            let ld = read_vfs_file(rpath)?;
+            let ld = match read_vfs_file(rpath) {
+                Ok(v) => v,
+                Err(e) => {
+                    crate::kprintln!("linux: exec image: ld read {} err {}", rpath, e);
+                    return Err(e);
+                }
+            };
             let mut lp = LoadPolicy::LINUX_USER;
             lp.allow_dyn = true;
             lp.min_user = 0;
@@ -9327,12 +9386,26 @@ unsafe fn build_exec_image(
             let mut lsegs = [LoadSegment {
                 file_offset: 0, vaddr: 0, filesz: 0, memsz: 0, flags: 0, align: 1,
             }; 16];
-            let (ldimg, ln) = elf::load_segments(&ld, &lp, &mut lsegs)
-                .map_err(|_| ENOEXEC)?;
+            let (ldimg, ln) = match elf::load_segments(&ld, &lp, &mut lsegs) {
+                Ok(v) => v,
+                Err(_) => {
+                    crate::kprintln!("linux: exec image: ld load_segments ENOEXEC");
+                    return Err(ENOEXEC);
+                }
+            };
             for seg in lsegs[..ln].iter() {
-                load_segment_at(pml4, &ld, seg, LD_BASE, true)?;
+                if let Err(e) = load_segment_at(pml4, &ld, seg, LD_BASE, true) {
+                    crate::kprintln!(
+                        "linux: exec image: ld seg vaddr={:#x} memsz={:#x} err {}",
+                        seg.vaddr, seg.memsz, e
+                    );
+                    return Err(e);
+                }
             }
-            map_stack(pml4)?;
+            if let Err(e) = map_stack(pml4) {
+                crate::kprintln!("linux: exec image: map_stack err {}", e);
+                return Err(e);
+            }
             if !ev.iter().any(|e| e.starts_with(b"LD_LIBRARY_PATH=")) {
                 ev.push(b"LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu");
             }
@@ -9373,6 +9446,7 @@ unsafe fn build_exec_image(
     match result {
         Ok((entry, rsp, brk)) => Ok(NewImage { pml4, entry, rsp, brk }),
         Err(e) => {
+            crate::kprintln!("linux: build_exec_image inner result err {}", e);
             destroy_low_address_space(pml4);
             Err(e)
         }
@@ -9433,9 +9507,13 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     }
     let img = match build_exec_image(&file, path, &argv, &envp) {
         Ok(v) => v,
-        Err(e) => return e as i64,
+        Err(e) => {
+            crate::kprintln!("linux: execve image error {}", e);
+            return e as i64;
+        }
     };
     if !address_space_register(img.pml4) {
+        crate::kprintln!("linux: execve mm register failed pml4={:#x}", img.pml4);
         destroy_low_address_space(img.pml4);
         return ENOMEM as i64;
     }

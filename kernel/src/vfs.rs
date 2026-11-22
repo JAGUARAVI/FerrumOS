@@ -1663,6 +1663,37 @@ pub unsafe fn write_node_at_result(
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
+    // FerrumFS1/FAT32 have no partial-write primitive.  Read-modify-replace
+    // the whole file through the normal COW/permission path.  Bounded by the
+    // same 256 MiB native file cap as ftruncate.
+    if mount_id != 0 && !mount::supports_write_at(mount_id) {
+        if offset > u32::MAX as u64 || end > 256 * 1024 * 1024 {
+            return Err(Error::TooLarge);
+        }
+        let old_size = mount::stat(mount_id, file_id)?.size as usize;
+        let new_size = core::cmp::max(old_size, end as usize);
+        let mut buf = alloc::vec::Vec::new();
+        if buf.try_reserve_exact(new_size).is_err() {
+            return Err(Error::NoSpace);
+        }
+        buf.resize(new_size, 0);
+        let mut got = 0usize;
+        while got < old_size {
+            match read_at_result(idx, got as u32, &mut buf[got..old_size]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) => return Err(e),
+            }
+        }
+        if !data.is_empty() {
+            core::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                buf.as_mut_ptr().add(offset as usize),
+                offset as usize + data.len(),
+            );
+        }
+        return write_node_result(idx, &buf);
+    }
     if mount_id == 0 {
         // Memfs/initrd: grow the heap buffer, preserve the prefix and
         // zero-fill a hole between the old end and the write offset.
@@ -1768,6 +1799,28 @@ pub unsafe fn truncate_node_result(idx: u16, size: u64) -> Result<(), Error> {
         mem_group_propagate(idx);
         notify_modify(idx);
         return Ok(());
+    }
+    if !mount::supports_write_at(mount_id) {
+        if size > 256 * 1024 * 1024 {
+            return Err(Error::TooLarge);
+        }
+        let old_size = mount::stat(mount_id, file_id)?.size as usize;
+        let new_size = size as usize;
+        let mut buf = alloc::vec::Vec::new();
+        if buf.try_reserve_exact(new_size).is_err() {
+            return Err(Error::NoSpace);
+        }
+        buf.resize(new_size, 0);
+        let keep = core::cmp::min(old_size, new_size);
+        let mut got = 0usize;
+        while got < keep {
+            match read_at_result(idx, got as u32, &mut buf[got..keep]) {
+                Ok(0) => break,
+                Ok(k) => got += k,
+                Err(e) => return Err(e),
+            }
+        }
+        return write_node_result(idx, &buf);
     }
     mount::truncate_file(mount_id, file_id, size)?;
     nodes_at![idx as usize].size = size.min(u32::MAX as u64) as u32;

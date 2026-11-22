@@ -177,6 +177,63 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         fail += 1;
     }
 
+    // Native ABI v0.4: spawn_ex argv/envp/stdin/stdout + dup2 + file writes.
+    {
+        let mut inout = [0i32; 2];
+        let mut outs = [0i32; 2];
+        if pipe(&mut inout) == 0 && pipe(&mut outs) == 0 {
+            let av: [&[u8]; 4] = [b"/bin/shtool", b"args", b"a", b"b"];
+            let ev: [&[u8]; 1] = [b"ABI_TEST=yes"];
+            let pid = spawn_ex(b"/bin/shtool", &av, &ev, inout[0] as isize,
+                               outs[1] as isize, -1);
+            close(inout[0] as usize);
+            close(inout[1] as usize);
+            close(outs[1] as usize);
+            let mut cap = [0u8; 256];
+            let mut total = 0usize;
+            if pid > 0 {
+                loop {
+                    let n = read(outs[0] as usize, &mut cap[total..]);
+                    if n <= 0 {
+                        break;
+                    }
+                    total += n as usize;
+                    if total >= cap.len() {
+                        break;
+                    }
+                }
+            }
+            let code = if pid > 0 { wait(pid as u32) } else { -1 };
+            close(outs[0] as usize);
+            let text = core::str::from_utf8(&cap[..total]).unwrap_or("");
+            let ok = code == 0 && text.contains("ARG[1]=args") && text.contains("ARG[3]=b");
+            print_result("spawn_ex argv/stdout", ok);
+            if ok { pass += 1 } else { fail += 1 }
+        } else {
+            print_result("spawn_ex argv/stdout", false);
+            fail += 1;
+        }
+
+        let d = dup2(1, 7);
+        let w = if d >= 0 { write(7, b"DUP2-OK\n") } else { -1 };
+        close(7);
+        print_result("dup2(1,7)", d == 7 && w == 8);
+        if d == 7 && w == 8 { pass += 1 } else { fail += 1 }
+
+        let path = b"/tmp/abi-write.txt";
+        let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+        let wr = if fd >= 0 { write(fd as usize, b"abi-file") } else { -1 };
+        if fd >= 0 { close(fd as usize); }
+        let fd = open(path, O_RDONLY);
+        let mut fb = [0u8; 16];
+        let rd = if fd >= 0 { read(fd as usize, &mut fb) } else { -1 };
+        if fd >= 0 { close(fd as usize); }
+        let fok = wr == 8 && rd == 8 && &fb[..8] == b"abi-file";
+        print_result("open write/read file", fok);
+        if fok { pass += 1 } else { fail += 1 }
+        unlink(path);
+    }
+
     // Clipboard: set/get round trip and an over-limit request is rejected.
     let clip = b"ferrum-clipboard";
     let cr = clipboard_set(clip);

@@ -48,7 +48,10 @@ stack guard, and anonymous mappings stop below the vDSO page. `munmap` also reje
 the page cannot be unmapped through the native ABI.
 
 Entry state: `RDI`=argc, `RSI`=&argv[0], `RSP` 16-byte aligned pointing at
-`argc`, then `argv[]`, NULL, envp NULL.
+`argc`, then `argv[]`, NULL, `envp[]`, NULL.  `SYS_SPAWN_EX` fills `envp`;
+legacy `SYS_SPAWN` and the kernel shell pass an empty environment (one NULL
+terminator).  `user/userlib.rs` parses both and exposes `env_count()` /
+`env_get(i)`.
 
 ## Native vDSO page
 
@@ -145,6 +148,8 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 51 | link | old path/len, new path/len | 0 / negative errno |
 | 52 | symlink | target path/len, link path/len | 0 / negative errno |
 | 53 | readlink | path/len, buffer, size | bytes copied (no NUL) / negative errno |
+| 54 | dup2 | oldfd, newfd | newfd / negative errno |
+| 55 | spawn_ex | `SpawnReq*` | pid / negative errno |
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`, `O_APPEND=0x400`,
@@ -158,7 +163,58 @@ behavior and `lseek` on them returns `ESPIPE`.  `write_file` remains the
 bounded 4 KiB whole-file helper; `write` on a file descriptor is the
 streaming path.
 
+`O_TRUNC` is implemented as an empty replacement write because FerrumFS1 and
+FAT32 have no partial-truncate primitive; FFS2 takes its normal COW path.
+In-memory `/tmp`/initrd COW nodes support write-at; FerrumFS2 uses its native
+`write_at`, while FerrumFS1/FAT32 use a bounded read-modify-replace fallback.
+
+`spawn_ex` request (64-bit little-endian):
+
+```c
+struct SpawnString { uint64_t ptr, len; };
+struct SpawnReq {
+    uint64_t path_ptr, path_len;
+    uint64_t argv_ptr, argc;
+    uint64_t envp_ptr, envc;
+    int32_t stdin_fd, stdout_fd, stderr_fd; /* -1 = inherited */
+    uint32_t flags;                          /* must be 0 */
+};
+```
+
+Limits: the kernel accepts up to 64 argv/envp strings of 4096 bytes each; the
+`userlib` helper builds at most 32.  The child inherits the caller's
+non-`CLOEXEC` table; the three stdio slots are then replaced with the named
+caller descriptors.  Both spawn entries load only native static `ET_EXEC`
+images; Linux ELF/`PT_INTERP` children require the separate Linux ABI path.
+
 `fd 0` = console input, `fd 1/2` = console output unless redirected to a pipe.
+
+`open` flags: `O_WRONLY=1`, `O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`,
+`O_APPEND=0x400`; `0` is the historical read-only open.  `write` accepts a
+regular-file descriptor and updates the shared offset (`O_APPEND` re-reads the
+node size).  `O_TRUNC` is an empty replacement write because FerrumFS1 has no
+truncate primitive.  In-memory `/tmp`/initrd COW nodes support write-at;
+FerrumFS2 uses its native `write_at`, FerrumFS1/FAT32 use a
+read-modify-replace fallback.
+
+`spawn_ex` request (64-bit little-endian):
+
+```c
+struct SpawnString { uint64_t ptr, len; };
+struct SpawnReq {
+    uint64_t path_ptr, path_len;
+    uint64_t argv_ptr, argc;
+    uint64_t envp_ptr, envc;
+    int32_t stdin_fd, stdout_fd, stderr_fd; /* -1 = inherited */
+    uint32_t flags;                          /* must be 0 */
+};
+```
+
+Limits: 64 argv/envp strings, 4096 bytes each.  The child inherits the
+caller's non-`CLOEXEC` table; the three stdio slots are then replaced with the
+named caller descriptors.  Both spawn entries load only native static
+`ET_EXEC` images; Linux ELF/`PT_INTERP` children require the separate Linux
+ABI path.
 Pipes are created with `pipe`; `spawn` may redirect the child's fd 1/2 to a pipe
 write fd. Reading a pipe blocks until data is available; it returns 0 at EOF
 after all writers close.

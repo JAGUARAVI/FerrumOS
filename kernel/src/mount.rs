@@ -1135,6 +1135,18 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
     }
 }
 
+/// True when the mount has a native partial-write primitive.  FerrumFS1 and
+/// FAT32 do not; the VFS falls back to read-modify-replace there.
+pub fn supports_write_at(mount: u8) -> bool {
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        match mnt_get(mount as usize) {
+            Some(m) if m.used => matches!(m.fs, FsImpl::Ffs2(_)),
+            _ => false,
+        }
+    }
+}
+
 /// Write at an arbitrary file offset, preserving bytes outside `data`.
 pub fn write_file_at(mount: u8, id: u64, offset: u64, data: &[u8]) -> Result<(), Error> {
     let _g = MOUNT_LOCK.lock();

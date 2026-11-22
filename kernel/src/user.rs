@@ -271,8 +271,22 @@ fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Spawn an ELF from the VFS. Returns the pid or a negative errno.
+/// Spawn an ELF with an empty environment.  Kept for the kernel shell and
+/// older userland; `spawn_env` is the argv/envp-capable primitive behind
+/// `SYS_SPAWN_EX`.
 pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> {
+    spawn_env(path, args, &[], parent)
+}
+
+/// Spawn an ELF from the VFS with argv and envp. Returns the pid or a negative
+/// errno.  At most 64 arguments and 64 environment strings are accepted; the
+/// strings must fit in the 2 MiB user stack.
+pub unsafe fn spawn_env(
+    path: &str,
+    args: &[&str],
+    env: &[&str],
+    parent: u32,
+) -> Result<u32, i32> {
     let idx = match vfs::lookup_result(path) {
         Ok(i) => i,
         Err(crate::mount::Error::Access) => return Err(-13),
@@ -337,8 +351,28 @@ pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> 
     };
 
     let mut sp = USER_STACK_TOP - 0x200;
-    let argc = args.len().min(8);
-    let mut ptrs = [0u64; 8];
+    let argc = args.len().min(64);
+    let envc = env.len().min(64);
+    let mut argv_ptrs = [0u64; 64];
+    let mut envp_ptrs = [0u64; 64];
+    for i in (0..envc).rev() {
+        let bytes = env[i].as_bytes();
+        sp -= bytes.len() as u64 + 1;
+        if sp < stack_bottom {
+            destroy_address_space(pml4);
+            return Err(EINVAL);
+        }
+        if let Err(e) = copy_to_user(pml4, sp, bytes) {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+        let zero = [0u8; 1];
+        if let Err(e) = copy_to_user(pml4, sp + bytes.len() as u64, &zero) {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+        envp_ptrs[i] = sp;
+    }
     for i in (0..argc).rev() {
         let bytes = args[i].as_bytes();
         sp -= bytes.len() as u64 + 1;
@@ -355,20 +389,41 @@ pub unsafe fn spawn(path: &str, args: &[&str], parent: u32) -> Result<u32, i32> 
             destroy_address_space(pml4);
             return Err(e);
         }
-        ptrs[i] = sp;
+        argv_ptrs[i] = sp;
     }
     sp &= !7u64;
     let zero8 = [0u8; 8];
     sp -= 8;
-    copy_to_user(pml4, sp, &zero8)?; // envp terminator
+    if let Err(e) = copy_to_user(pml4, sp, &zero8) {
+        destroy_address_space(pml4);
+        return Err(e);
+    } // envp terminator
+    for i in (0..envc).rev() {
+        sp -= 8;
+        if let Err(e) = copy_to_user(pml4, sp, &envp_ptrs[i].to_le_bytes()) {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+    }
+    sp -= 8;
+    if let Err(e) = copy_to_user(pml4, sp, &zero8) {
+        destroy_address_space(pml4);
+        return Err(e);
+    } // argv terminator
     let mut argv_base = sp;
     for i in (0..argc).rev() {
         sp -= 8;
-        copy_to_user(pml4, sp, &ptrs[i].to_le_bytes())?;
+        if let Err(e) = copy_to_user(pml4, sp, &argv_ptrs[i].to_le_bytes()) {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
         argv_base = sp;
     }
     sp -= 8;
-    copy_to_user(pml4, sp, &(argc as u64).to_le_bytes())?;
+    if let Err(e) = copy_to_user(pml4, sp, &(argc as u64).to_le_bytes()) {
+        destroy_address_space(pml4);
+        return Err(e);
+    }
 
     let name = basename(path);
     let pid = match sched::create_user(

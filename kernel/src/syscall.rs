@@ -61,6 +61,8 @@ const SYS_CHOWN: u64 = 50;
 const SYS_LINK: u64 = 51;
 const SYS_SYMLINK: u64 = 52;
 const SYS_READLINK: u64 = 53;
+const SYS_DUP2: u64 = 54;
+const SYS_SPAWN_EX: u64 = 55;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -156,6 +158,32 @@ pub struct Stat {
     pub size: u64,
     pub kind: u32,
     pub _pad: u32,
+}
+
+/// One UTF-8 argument or environment string for `SYS_SPAWN_EX`.
+/// The kernel copies at most 4096 bytes per string.
+#[repr(C)]
+pub struct SpawnString {
+    pub ptr: u64,
+    pub len: u64,
+}
+
+/// `SYS_SPAWN_EX` request.  `stdin_fd`/`stdout_fd`/`stderr_fd` name
+/// descriptors in the caller; -1 keeps the inherited descriptor.  The kernel
+/// duplicates the named description into the child's 0/1/2 slot, so the
+/// shell does not need a parent-side dup2 for external commands.
+#[repr(C)]
+pub struct SpawnReq {
+    pub path_ptr: u64,
+    pub path_len: u64,
+    pub argv_ptr: u64,
+    pub argc: u64,
+    pub envp_ptr: u64,
+    pub envc: u64,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub flags: u32,
 }
 
 #[repr(C)]
@@ -330,6 +358,8 @@ unsafe fn dispatch_raw(
             SYS_LINK => sys_link(a, b as usize, c, d as usize),
             SYS_SYMLINK => sys_symlink(a, b as usize, c, d as usize),
             SYS_READLINK => sys_readlink(a, b as usize, c, d as usize),
+            SYS_DUP2 => sys_dup2(a as i32, b as i32),
+            SYS_SPAWN_EX => sys_spawn_ex(a),
             SYS_SHUTDOWN => {
                 if a == 0 {
                     crate::acpi::poweroff();
@@ -702,17 +732,20 @@ unsafe fn sys_open(ptr: u64, len: usize, flags: usize) -> i64 {
         if acc == O_RDONLY {
             return EACCES;
         }
-        if let Err(e) = vfs::truncate_node_result(idx, 0) {
+        // FerrumFS1/FAT32 have no partial truncate primitive.  Replacing the
+        // payload with an empty file is the same observable result and works
+        // on memfs, FFS2, FerrumFS1 and FAT32.
+        if let Err(e) = vfs::write_node_result(idx, &[]) {
             return crate::mount::errno(e);
         }
-    }
-    let mut oflags = acc as u32;
-    if flags & O_APPEND != 0 {
-        oflags |= sched::fdtable::O_APPEND;
     }
     let table = sched::task_fdtable(sched::current());
     if table.is_null() {
         return ENOMEM;
+    }
+    let mut oflags = acc as u32;
+    if flags & O_APPEND != 0 {
+        oflags |= sched::fdtable::O_APPEND;
     }
     let open = sched::fdtable::open_new(crate::pipe::FD_FILE, 0, idx, oflags);
     if open.is_null() {
@@ -842,6 +875,160 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
         }
     }
     pid as i64
+}
+
+/// Map a caller descriptor into a child standard descriptor.  The child has
+/// already inherited the caller's table, so this is a `dup2` inside the child
+/// and does not mutate the parent.
+unsafe fn install_child_std(pid: u32, src_fd: i32, dst_fd: i32) -> Result<(), i64> {
+    if src_fd < 0 {
+        return Ok(());
+    }
+    let child = match sched::task_mut(pid) {
+        Some(c) => c,
+        None => return Err(ENOENT),
+    };
+    let table = sched::task_fdtable(child);
+    if table.is_null() {
+        return Err(ENOMEM);
+    }
+    match sched::fdtable::dup_to(table, src_fd, dst_fd, false, false) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(fd_err(e)),
+    }
+}
+
+unsafe fn read_spawn_strings(pml4: u64, ptr: u64, count: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i64> {
+    if count > 64 {
+        return Err(EINVAL);
+    }
+    if count == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    if ptr == 0 {
+        return Err(EFAULT);
+    }
+    let mut out = alloc::vec::Vec::new();
+    if out.try_reserve_exact(count as usize).is_err() {
+        return Err(ENOMEM);
+    }
+    for i in 0..count {
+        let mut raw = [0u8; 16];
+        if user::read_user(pml4, ptr + i * 16, &mut raw).is_err() {
+            return Err(EFAULT);
+        }
+        let sp = SpawnString {
+            ptr: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            len: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+        };
+        if sp.len > 4096 {
+            return Err(EINVAL);
+        }
+        let mut buf = alloc::vec::Vec::new();
+        if buf.try_reserve_exact(sp.len as usize).is_err() {
+            return Err(ENOMEM);
+        }
+        buf.resize(sp.len as usize, 0);
+        if sp.len != 0 && user::read_user(pml4, sp.ptr, &mut buf).is_err() {
+            return Err(EFAULT);
+        }
+        out.push(buf);
+    }
+    Ok(out)
+}
+
+/// `SYS_SPAWN_EX`: spawn with argv, envp and explicit child stdio.
+///
+/// This is the native shell's execute primitive.  It is additive: the
+/// historical `SYS_SPAWN` path is unchanged, and both share `user::spawn_env`
+/// and the same ELF loader/fd inheritance code.
+unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
+    if req_ptr == 0 {
+        return EFAULT;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut raw = [0u8; core::mem::size_of::<SpawnReq>()];
+    if user::read_user(pml4, req_ptr, &mut raw).is_err() {
+        return EFAULT;
+    }
+    let req: SpawnReq = core::ptr::read_unaligned(raw.as_ptr() as *const SpawnReq);
+    if req.flags != 0 {
+        return EINVAL;
+    }
+    let pathbuf = match user::read_user_path(pml4, req.path_ptr, req.path_len as usize) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let path = match core::str::from_utf8(&pathbuf[..req.path_len as usize]) {
+        Ok(s) => s,
+        Err(_) => return EINVAL,
+    };
+    let argv_raw = match read_spawn_strings(pml4, req.argv_ptr, req.argc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let envp_raw = match read_spawn_strings(pml4, req.envp_ptr, req.envc) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut argv = alloc::vec::Vec::new();
+    if argv.try_reserve_exact(argv_raw.len()).is_err() {
+        return ENOMEM;
+    }
+    for a in &argv_raw {
+        match core::str::from_utf8(a) {
+            Ok(s) => argv.push(s),
+            Err(_) => return EINVAL,
+        }
+    }
+    let mut envp = alloc::vec::Vec::new();
+    if envp.try_reserve_exact(envp_raw.len()).is_err() {
+        return ENOMEM;
+    }
+    for e in &envp_raw {
+        match core::str::from_utf8(e) {
+            Ok(s) => envp.push(s),
+            Err(_) => return EINVAL,
+        }
+    }
+    let parent = sched::current_pid();
+    let pid = match user::spawn_env(path, &argv, &envp, parent) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    {
+        let parent_task = sched::current();
+        if let Some(child) = sched::task_mut(pid) {
+            sched::inherit_fd_table(parent_task, child);
+        }
+    }
+    for (src, dst) in [
+        (req.stdin_fd, 0i32),
+        (req.stdout_fd, 1),
+        (req.stderr_fd, 2),
+    ] {
+        if src >= 0 {
+            if let Err(e) = install_child_std(pid, src, dst) {
+                sched::kill(pid, 125);
+                return e;
+            }
+        }
+    }
+    pid as i64
+}
+
+unsafe fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
+    if oldfd < 0 || newfd < 0 {
+        return EBADF;
+    }
+    let table = sched::task_fdtable(sched::current());
+    if table.is_null() {
+        return ENOMEM;
+    }
+    match sched::fdtable::dup_to(table, oldfd, newfd, false, false) {
+        Ok(fd) => fd as i64,
+        Err(e) => fd_err(e),
+    }
 }
 
 unsafe fn sys_readdir(path_ptr: u64, path_len: usize, buf: u64, max: usize) -> i64 {
