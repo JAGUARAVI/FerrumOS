@@ -4401,6 +4401,308 @@ fn sys_pipe2(r: &LinuxRegs) -> i64 {
     0
 }
 
+
+const AT_FDCWD: i32 = -100;
+const AT_REMOVEDIR: u64 = 0x200;
+
+unsafe fn read_at_path(
+    pml4: u64,
+    dirfd: i32,
+    ptr: u64,
+    raw: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<usize, i64> {
+    let n = read_cstr(pml4, ptr, raw).map_err(|e| e as i64)?;
+    let path = path_str(raw, n);
+    if !path.starts_with(b"/") && dirfd != AT_FDCWD {
+        return Err(EBADF as i64);
+    }
+    Ok(n)
+}
+
+fn str_of(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> Result<&str, i64> {
+    core::str::from_utf8(unsafe { path_str(raw, n) }).map_err(|_| EINVAL as i64)
+}
+
+fn sys_mkdirat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::mkdir_result(path) } {
+        Ok(_) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_unlinkat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let flags = r.rdx;
+    if flags & !AT_REMOVEDIR != 0 {
+        return EINVAL as i64;
+    }
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if flags & AT_REMOVEDIR != 0 {
+        match unsafe { crate::vfs::lookup(path) } {
+            Some(i) if crate::vfs::is_dir(i) => {}
+            Some(_) => return ENOTDIR as i64,
+            None => return ENOENT as i64,
+        }
+    }
+    match unsafe { crate::vfs::unlink_result(path) } {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_renameat(r: &LinuxRegs) -> i64 {
+    do_renameat(r, 0)
+}
+
+fn sys_renameat2(r: &LinuxRegs) -> i64 {
+    do_renameat(r, r.r8)
+}
+
+fn do_renameat(r: &LinuxRegs, flags: u64) -> i64 {
+    if flags != 0 {
+        // RENAME_NOREPLACE/EXCHANGE/WHITEOUT are not implemented.
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut old_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut new_raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let on = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut old_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let nn = match unsafe { read_at_path(pml4, r.rdx as i32, r.r10, &mut new_raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let old = match str_of(&old_raw, on) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let new = match str_of(&new_raw, nn) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    match unsafe { crate::vfs::rename_result(old, new) } {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn sys_faccessat(r: &LinuxRegs) -> i64 {
+    const W_OK: u64 = 2;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let path = match str_of(&raw, n) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let idx = match unsafe { crate::vfs::lookup(path) } {
+        Some(i) => i,
+        None => return ENOENT as i64,
+    };
+    if r.rdx & W_OK != 0 {
+        if let Some(node) = crate::vfs::node(idx) {
+            if !node.writable {
+                return -13; // EACCES
+            }
+        }
+    }
+    0
+}
+
+fn sys_prctl(r: &LinuxRegs) -> i64 {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    const PR_CAPBSET_READ: u64 = 23;
+    const PR_CAPBSET_DROP: u64 = 24;
+    const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const PR_GET_NO_NEW_PRIVS: u64 = 39;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let task = unsafe { sched::current() };
+    match r.rdi {
+        PR_SET_PDEATHSIG | PR_SET_DUMPABLE | PR_CAPBSET_DROP | PR_SET_NO_NEW_PRIVS => 0,
+        PR_GET_PDEATHSIG | PR_CAPBSET_READ => 0,
+        PR_GET_DUMPABLE | PR_GET_NO_NEW_PRIVS => 1,
+        PR_SET_NAME => {
+            let mut name = [0u8; 16];
+            if unsafe { copy_from_user(pml4, r.rsi, &mut name) }.is_err() {
+                return EFAULT as i64;
+            }
+            unsafe {
+                (*task).name = [0; 32];
+                let n = name.iter().position(|&b| b == 0).unwrap_or(16).min(31);
+                for i in 0..n {
+                    (*task).name[i] = name[i];
+                }
+            }
+            0
+        }
+        PR_GET_NAME => {
+            let mut name = [0u8; 16];
+            unsafe {
+                let mut n = 0usize;
+                while n < 15 && (*task).name[n] != 0 {
+                    name[n] = (*task).name[n];
+                    n += 1;
+                }
+            }
+            if unsafe { write_user(pml4, r.rsi, &name) }.is_err() {
+                return EFAULT as i64;
+            }
+            0
+        }
+        _ => EINVAL as i64,
+    }
+}
+
+fn sys_getrusage(r: &LinuxRegs) -> i64 {
+    // RUSAGE_SELF=0, RUSAGE_CHILDREN=-1, RUSAGE_THREAD=1.
+    if r.rdi != 0 && r.rdi != 1 && r.rdi != (-1i64 as u64) {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let ru = [0u8; 144];
+    if unsafe { write_user(pml4, r.rsi, &ru) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_sysinfo(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let stats = crate::pmm::stats();
+    let mut si = [0u8; 112];
+    si[0..8].copy_from_slice(&(crate::pit::uptime_ms() / 1000).to_le_bytes());
+    si[32..40].copy_from_slice(&stats.total.to_le_bytes());
+    si[40..48].copy_from_slice(&stats.free.to_le_bytes());
+    si[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
+    si[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    if unsafe { write_user(pml4, r.rdi, &si) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+fn sys_getdents64(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let ptr = r.rsi;
+    let cap = r.rdx as usize;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if cap < 32 {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let _guard = OpenRef(open);
+    unsafe {
+        if (*open).kind != crate::pipe::FD_FILE {
+            return ENOTDIR as i64;
+        }
+        let node_idx = (*open).node;
+        let Some(node) = crate::vfs::node(node_idx) else {
+            return EBADF as i64;
+        };
+        if !node.is_dir {
+            return ENOTDIR as i64;
+        }
+        let mut entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, u64, u8)> =
+            alloc::vec::Vec::new();
+        let self_id = if node.mount_id != 0 { node.file_id } else { node_idx as u64 + 1 };
+        let parent_id = if node.parent != u16::MAX {
+            match crate::vfs::node(node.parent) {
+                Some(p) if p.mount_id != 0 => p.file_id,
+                Some(_) => node.parent as u64 + 1,
+                None => self_id,
+            }
+        } else {
+            self_id
+        };
+        entries.push((alloc::vec![b'.'], self_id, 4));
+        entries.push((alloc::vec![b'.', b'.'], parent_id, 4));
+        if node.mount_id != 0 {
+            let m = node.mount_id;
+            let fid = node.file_id;
+            if let Err(e) = crate::mount::list(m, fid, |e| {
+                let name = e.name_bytes();
+                if name != b"." && name != b".." {
+                    entries.push((
+                        name.to_vec(),
+                        e.id,
+                        if e.is_dir { 4 } else { 8 },
+                    ));
+                }
+            }) {
+                return crate::mount::errno(e);
+            }
+        } else {
+            let mut cur = crate::vfs::first_child(node_idx);
+            while cur != u16::MAX {
+                let name = crate::vfs::node_name(cur);
+                entries.push((
+                    name.to_vec(),
+                    cur as u64 + 1,
+                    if crate::vfs::is_dir(cur) { 4 } else { 8 },
+                ));
+                cur = crate::vfs::next_sibling(cur);
+            }
+        }
+        let mut out = [0u8; 2048];
+        let mut used = 0usize;
+        let mut idx = (*open).offset as usize;
+        let start = idx;
+        for (name, ino, dtype) in entries.iter().skip(start) {
+            let reclen = (19 + name.len() + 1 + 7) & !7;
+            if used + reclen > out.len() {
+                break;
+            }
+            out[used..used + 8].copy_from_slice(&ino.to_le_bytes());
+            out[used + 8..used + 16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
+            out[used + 16..used + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            out[used + 18] = *dtype;
+            out[used + 19..used + 19 + name.len()].copy_from_slice(name);
+            out[used + 19 + name.len()] = 0;
+            used += reclen;
+            idx += 1;
+        }
+        (*open).offset = idx as u64;
+        if used == 0 && start < entries.len() {
+            return EINVAL as i64;
+        }
+        if write_user(pml4, ptr, &out[..used]).is_err() {
+            return EFAULT as i64;
+        }
+        used as i64
+    }
+}
+
 fn clock_ms(clockid: u64) -> u64 {
     // CLOCK_REALTIME(0), REALTIME_COARSE(5) and REALTIME_ALARM(8) are wall
     // time; every other clock this kernel implements is monotonic uptime.
@@ -6491,7 +6793,17 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         79 => sys_getcwd(regs),
         35 => sys_nanosleep(regs),
         96 => sys_gettimeofday(regs),
+        98 => sys_getrusage(regs),
+        99 => sys_sysinfo(regs),
+        157 => sys_prctl(regs),
         201 => sys_time(regs),
+        217 => sys_getdents64(regs),
+        258 => sys_mkdirat(regs),
+        263 => sys_unlinkat(regs),
+        264 => sys_renameat(regs),
+        269 => sys_faccessat(regs),
+        316 => sys_renameat2(regs),
+        439 => sys_faccessat(regs),
         229 => sys_clock_getres(regs),
         230 => sys_clock_nanosleep(regs),
         9 => sys_mmap(regs),

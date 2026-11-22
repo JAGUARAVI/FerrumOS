@@ -152,6 +152,12 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "time_probe.c"), "-o", timeprobe],
             check=True,
         )
+        atprobe = os.path.join(work, "atprobe")
+        subprocess.run(
+            ["gcc", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "at_probe.c"), "-o", atprobe],
+            check=True,
+        )
         fdprobe = os.path.join(work, "fdtable")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -168,6 +174,7 @@ def main() -> int:
             (pie, "/bin/hello-pie"),
             (high, "/bin/high-mmap"),
             (timeprobe, "/bin/timeprobe"),
+            (atprobe, "/bin/atprobe"),
             (fdprobe, "/bin/fdtable"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
@@ -268,6 +275,18 @@ def main() -> int:
                 if int(mt.group(3)) >= int(mt.group(2)):
                     failures.append("CLOCK_MONOTONIC is not distinct from realtime")
 
+            q.send("linux-dyn /disk/bin/atprobe")
+            out_at = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(out_at)
+            for marker in (b"DIR-OK", b"AT-OK", b"PRCTL-OK", b"RUSAGE-OK",
+                           b"SYSINFO-OK", b"AT-PROBE-OK"):
+                if marker not in out_at:
+                    failures.append(
+                        f"at probe: {marker.decode()} missing; got:\n"
+                        + out_at.decode("utf-8", "replace")[-700:])
+            if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out_at):
+                failures.append("at probe did not exit 0")
+
             q.send("linux /disk/bin/fdtable")
             out6 = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out6)
@@ -321,6 +340,7 @@ def main() -> int:
     print("  PASS default-PIE glibc through in-tree ld.so")
     print("  PASS high anonymous mmap above 4 GiB")
     print("  PASS CLOCK_REALTIME/gettimeofday/time wall clock and nanosleep")
+    print("  PASS getdents64/*at/prctl/getrusage/sysinfo")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  RESULT: PASS")

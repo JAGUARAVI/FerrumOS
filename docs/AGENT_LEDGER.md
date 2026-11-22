@@ -60,6 +60,7 @@ reports but are part of the verified baseline.
 | L3 | GPT + backup recovery | protective MBR, primary/backup header+entry CRC, type-GUID map; `tests/fs/gpt_test.py` mounts FAT32 via GPT, recovers torn primary, rejects both-corrupt |
 | L4 | VFS/FFS1/FAT32/memfs rename | `mv` + `SYS_RENAME` (42); LFN grow/shrink, cross-directory, directory `..`, replacement; `tests/fs/fat_rename_test.py`, `rename_test.py` PASS |
 | L5 | Wall-clock time | CMOS RTC cached with PIT advance; Linux `CLOCK_REALTIME`/`gettimeofday`/`time`/`nanosleep`; glibc `time_probe` PASS (post-2020, monotonic distinct) |
+| L6 | Linux path/dir/resource syscalls | `getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`, `prctl`, `getrusage`, `sysinfo`; glibc `at_probe` PASS (DIR/AT/PRCTL/RUSAGE/SYSINFO) |
 
 ## Cross-cutting findings from reports
 

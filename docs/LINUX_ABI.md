@@ -144,6 +144,9 @@ file-backed and `MAP_SHARED`, 256 MiB per map), `munmap`,
 `exit`/`exit_group`, `kill`, `tgkill`, `rt_sigaction`, `rt_sigprocmask`,
 `rt_sigreturn`, `sigaltstack` (accepted/ignored), `setpgid`/`getpgid`/
 `getpgrp`/`setsid`, `sendfile`, `ppoll`, `epoll_create1`/`epoll_ctl`/
+`getdents64`, `mkdirat`/`unlinkat`/`renameat`/`renameat2`/`faccessat`
+(AT_FDCWD and absolute paths), `prctl` (name/dumpable/no-new-privs queries),
+`getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
