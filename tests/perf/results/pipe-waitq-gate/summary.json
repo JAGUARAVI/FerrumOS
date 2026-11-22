@@ -16,40 +16,40 @@
       "mode": "waitq",
       "run": 0,
       "n": 100,
-      "median_us": 173,
-      "min_us": 146,
-      "max_us": 400,
-      "p90_us": 237,
-      "median_cyc": 513308,
-      "tsc_per_us": 2965.066
+      "median_us": 192,
+      "min_us": 167,
+      "max_us": 364,
+      "p90_us": 272,
+      "median_cyc": 465388,
+      "tsc_per_us": 2425.979
     },
     {
       "kind": "thr",
       "mode": "waitq",
       "run": 0,
       "bytes": 524288,
-      "us": 67000,
-      "mb_s": 7.463
+      "us": 55000,
+      "mb_s": 9.091
     },
     {
       "kind": "lat",
       "mode": "legacy",
       "run": 0,
       "n": 100,
-      "median_us": 2013,
-      "min_us": 293,
-      "max_us": 4047,
-      "p90_us": 2107,
-      "median_cyc": 5004966,
-      "tsc_per_us": 2486.782
+      "median_us": 1979,
+      "min_us": 1192,
+      "max_us": 6073,
+      "p90_us": 2202,
+      "median_cyc": 5003770,
+      "tsc_per_us": 2528.631
     },
     {
       "kind": "thr",
       "mode": "legacy",
       "run": 0,
       "bytes": 524288,
-      "us": 260000,
-      "mb_s": 1.923
+      "us": 259000,
+      "mb_s": 1.931
     }
   ],
   "failures": []
