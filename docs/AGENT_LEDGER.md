@@ -9,11 +9,12 @@ subagent copy but not merged; `running`; `design`; `superseded`.
 
 Active (not yet merged, no ledger row until a tested commit arrives):
 GTK/WebKit/D-Bus/NSS feasibility (`gtk`), native desktop/toolkit (`desktop`),
-HTTP/2 browser transport (`http2`), and Rust virtio-blk/virtio-net drivers
-(`virtio`).  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
+HTTP/2 browser transport (`http2`), Rust virtio-blk/virtio-net drivers
+(`virtio`), and the file-backed page-cache/demand-mapping stream
+(`pagecache`).  The native TLS/HTTPS, Blitz, FFS2-default/large-file, demand
 paging/COW, native Wayland, shell job control, IPv6 loopback, modern Linux
-ABI, Intel HDA, `.fpkg`, user/group NSS, `id`/`whoami`, base files and
-coreutils work are merged.
+ABI, Intel HDA, `.fpkg`, user/group NSS, `id`/`whoami`, base files,
+coreutils and edge/one-shot epoll work are merged.
 
 | # | Workstream | Status | Evidence | Main gaps / follow-up |
 |---|---|---|---|---|
