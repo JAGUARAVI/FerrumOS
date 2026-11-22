@@ -190,7 +190,7 @@ sync
 | Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
 | Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |
 | Graphical browser (HTML/CSS, file://, http://, https://, links, scroll, ES5-subset JS) | working — `run /bin/browser`; rustls/WebPKI HTTPS (`make test-browser-tls`) |
-| SMP | working — xAPIC AP bring-up, per-CPU scheduler/IPIs, `-smp 1/2/4` tested |
+| SMP | M1 working — xAPIC AP bring-up (up to 4 APs), per-CPU GDT/TSS/LAPIC/idle, global run queue, IPI/TLB shootdown, `-smp 1/4` BIOS+UEFI tested; ring-3 BSP-pinned |
 | Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk` by default, >256 MiB files, COW snapshots; FerrumFS1/FAT32 also mount |
 | Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir/symlink/link with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
@@ -312,6 +312,7 @@ Exact package names per distribution: [docs/BUILDING.md](docs/BUILDING.md).
 
 ```sh
 make test              # harness selftest + BIOS + UEFI
+make test-smp          # MADT/AP bring-up, -smp 1/4 BIOS+UEFI, IPIs/TLB
 make test-selftest     # harness only, mock guest, no QEMU
 make test-bios         # build/test-bios.log + build/test-bios.ppm
 make test-uefi         # build/test-uefi.log + build/test-uefi.ppm
@@ -354,6 +355,7 @@ host has no `/dev/kvm`):
 | Network (`make test-net`) | PASS ping, HTTP `FERUM-NET-OK`, DNS A |
 | Linux ABI (`make test-linux`) | PASS fixture + static glibc + dynamic ET_EXEC + PIE + high mmap, all exit 0 |
 | Linux threads (`make test-threads`) | PASS 4 pthreads × 10,000 increments + TLS + condvar + timedwait, exit 0 |
+| SMP (`make test-smp`) | PASS 4 CPUs online BIOS+UEFI, per-CPU timers, TLB shootdown 3/3 acks, marked workers on every CPU; `-smp 1` regressions PASS |
 
 The cases cover `help`, `uname`, `cpuinfo`, `mem`, `run /bin/hello`,
 `run /bin/bench`, `ls`, `cat /etc/motd`, `selftest`, `ps`,
@@ -443,10 +445,13 @@ Methodology, cycle accounting and what each number includes:
 
 These are real and verified against the code; do not assume otherwise.
 
-* **Single core.** Only the BSP runs. Other CPUs are counted from the ACPI
-  MADT and printed by `cpuinfo` (for example `cpus: 8 (ACPI MADT), scheduler
-  online: 1 BSP` under QEMU `-smp 8`), but no INIT/SIPI sequence starts them.
-  There are no per-CPU structures and the scheduler is not SMP-safe.
+* **SMP M1, not general SMP.** The BSP brings up up to four APs from the
+  ACPI MADT with INIT-SIPI-SIPI, each with per-CPU GDT/TSS, LAPIC timer and
+  idle task; kernel threads run on the global queue and TLB shootdown/IPIs
+  are tested under `-smp 4`. Native/Linux ring-3 tasks and the shell remain
+  BSP-pinned while VFS/drivers are not generally SMP-safe. There is no x2APIC
+  register mode, NUMA, CPU hotplug, load balancing/parking pool or
+  Linux-task SMP, and no physical-hardware AP-boot claim. `make test-smp`.
 * **Persistence is one 384 MiB FerrumFS2 partition by default.** The Rust
   ATA PIO driver reads the type-0x99 MBR partition and auto-mounts it at
   `/disk`. FerrumFS2 uses 4 KiB blocks, `u64` file sizes and extents; the VFS
