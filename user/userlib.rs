@@ -949,8 +949,76 @@ pub const SYS_CHOWN: usize = 50;
 pub const SYS_LINK: usize = 51;
 pub const SYS_SYMLINK: usize = 52;
 pub const SYS_READLINK: usize = 53;
+pub const SYS_DUP2: usize = 54;
+pub const SYS_SPAWN_EX: usize = 55;
 pub const SYS_EXEC: usize = 56;
 pub const SYS_SPAWN_LINUX: usize = 57;
+
+/// One argv/envp string for [`spawn_ex`].  Mirrors kernel `SpawnString`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpawnString {
+    pub ptr: u64,
+    pub len: u64,
+}
+
+/// `SYS_SPAWN_EX` request.  -1 in a stdio slot means "keep the inherited
+/// descriptor"; any other value names a descriptor in the caller.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SpawnReq {
+    pub path_ptr: u64,
+    pub path_len: u64,
+    pub argv_ptr: u64,
+    pub argc: u64,
+    pub envp_ptr: u64,
+    pub envc: u64,
+    pub stdin_fd: i32,
+    pub stdout_fd: i32,
+    pub stderr_fd: i32,
+    pub flags: u32,
+}
+
+/// Spawn with up to 32 argv/envp strings and explicit child stdio.
+pub fn spawn_ex(
+    path: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    stdin_fd: isize,
+    stdout_fd: isize,
+    stderr_fd: isize,
+) -> isize {
+    let mut args = [SpawnString { ptr: 0, len: 0 }; 32];
+    let mut envs = [SpawnString { ptr: 0, len: 0 }; 32];
+    let ac = argv.len().min(32);
+    let ec = envp.len().min(32);
+    for i in 0..ac {
+        args[i].ptr = argv[i].as_ptr() as u64;
+        args[i].len = argv[i].len() as u64;
+    }
+    for i in 0..ec {
+        envs[i].ptr = envp[i].as_ptr() as u64;
+        envs[i].len = envp[i].len() as u64;
+    }
+    let mut req = SpawnReq {
+        path_ptr: path.as_ptr() as u64,
+        path_len: path.len() as u64,
+        argv_ptr: args.as_ptr() as u64,
+        argc: ac as u64,
+        envp_ptr: envs.as_ptr() as u64,
+        envc: ec as u64,
+        stdin_fd: stdin_fd as i32,
+        stdout_fd: stdout_fd as i32,
+        stderr_fd: stderr_fd as i32,
+        flags: 0,
+    };
+    unsafe { syscall1(SYS_SPAWN_EX, &mut req as *mut SpawnReq as usize) }
+}
+
+/// `dup2`: duplicate `oldfd` onto `newfd`, closing the previous occupant.
+pub fn dup2(oldfd: usize, newfd: usize) -> isize {
+    unsafe { syscall2(SYS_DUP2, oldfd, newfd) }
+}
 
 /// Bounds enforced by the kernel for `SYS_EXEC`/`SYS_SPAWN_LINUX` vectors.
 pub const EXEC_MAX_STRINGS: usize = 64;
