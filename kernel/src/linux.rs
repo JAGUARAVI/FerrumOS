@@ -9481,6 +9481,130 @@ fn sys_sched_setscheduler(r: &LinuxRegs) -> i64 {
     }
 }
 
+const PRIO_PROCESS: i32 = 0;
+const PRIO_PGRP: i32 = 1;
+const PRIO_USER: i32 = 2;
+
+/// Find a Linux task by TID (clone siblings have TIDs above MAX_TASKS, so a
+/// direct slot index is not enough).
+unsafe fn linux_task_by_tid(tid: u32) -> Option<*mut sched::Task> {
+    for i in 0..sched::MAX_TASKS {
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used != 0 && (*t).tid == tid {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// `getpriority(which, who)`: Linux returns `20 - nice` clamped to 1..40 and
+/// selects the highest-priority (lowest nice) task in a process group or
+/// user.  `who == 0` means the caller for all three selectors.
+fn sys_getpriority(r: &LinuxRegs) -> i64 {
+    let which = r.rdi as i32;
+    let who = r.rsi as i32;
+    if !(PRIO_PROCESS..=PRIO_USER).contains(&which) {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let me = sched::current();
+        if me.is_null() {
+            return ESRCH as i64;
+        }
+        let target = if who == 0 {
+            match which {
+                PRIO_PROCESS => (*me).tid,
+                PRIO_PGRP => (*me).pgid,
+                _ => (*me).cred.uid,
+            }
+        } else {
+            who as u32
+        };
+        let mut best: Option<i8> = None;
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0 {
+                continue;
+            }
+            let hit = match which {
+                PRIO_PROCESS => (*t).tid == target,
+                PRIO_PGRP => (*t).pgid == target,
+                _ => (*t).cred.uid == target,
+            };
+            if !hit {
+                continue;
+            }
+            best = Some(match best {
+                Some(b) => b.min((*t).nice),
+                None => (*t).nice,
+            });
+        }
+        let Some(nice) = best else { return ESRCH as i64 };
+        (20 - nice as i64).clamp(1, 40)
+    }
+}
+
+/// `setpriority(which, who, nice)`: nice is clamped to -20..19.  An
+/// unprivileged caller may only raise nice (lower priority) on tasks with the
+/// same real uid; euid 0 may set any value.  The CFS-like scheduler does not
+/// yet weight by nice, which `docs/LINUX_ABI.md` states explicitly.
+fn sys_setpriority(r: &LinuxRegs) -> i64 {
+    let which = r.rdi as i32;
+    let who = r.rsi as i32;
+    // Linux setpriority(2) takes an `int` nice value.  glibc zero-extends a
+    // negative 32-bit argument into the 64-bit register, so truncate before
+    // clamping or -99 would be read as a huge positive nice.
+    let nice = (r.rdx as u32 as i32).clamp(-20, 19) as i8;
+    if !(PRIO_PROCESS..=PRIO_USER).contains(&which) {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let me = sched::current();
+        if me.is_null() {
+            return ESRCH as i64;
+        }
+        let euid = (*me).cred.euid;
+        let target = if who == 0 {
+            match which {
+                PRIO_PROCESS => (*me).tid,
+                PRIO_PGRP => (*me).pgid,
+                _ => (*me).cred.uid,
+            }
+        } else {
+            who as u32
+        };
+        let mut matched = 0usize;
+        let mut denied = false;
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0 {
+                continue;
+            }
+            let hit = match which {
+                PRIO_PROCESS => (*t).tid == target,
+                PRIO_PGRP => (*t).pgid == target,
+                _ => (*t).cred.uid == target,
+            };
+            if !hit {
+                continue;
+            }
+            matched += 1;
+            if euid != 0 && !((*t).cred.uid == euid && nice >= (*t).nice) {
+                denied = true;
+                continue;
+            }
+            (*t).nice = nice;
+        }
+        if matched == 0 {
+            return ESRCH as i64;
+        }
+        if denied {
+            return EACCES as i64;
+        }
+        0
+    }
+}
+
 /// `sched_setparam(pid, param)`: only a zero priority is valid for
 /// SCHED_OTHER.
 fn sys_sched_setparam(r: &LinuxRegs) -> i64 {
@@ -12794,6 +12918,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         202 => sys_futex(regs),
         203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
+        140 => sys_getpriority(regs),
+        141 => sys_setpriority(regs),
         142 => sys_sched_setparam(regs),
         143 => sys_sched_getparam(regs),
         144 => sys_sched_setscheduler(regs),

@@ -877,7 +877,8 @@ def main() -> int:
             transcript.append(out_gap)
             for marker in (b"GAP-RSEQ-OK", b"GAP-EPOLL-PWAIT2-OK",
                            b"GAP-FACCESSAT2-OK", b"GAP-FCHMODAT2-OK",
-                           b"GAP-SCHED-OK", b"GAP-OK"):
+                           b"GAP-SCHED-OK", b"GAP-PRIORITY-OK",
+                           b"GAP-OK"):
                 if marker not in out_gap:
                     failures.append(
                         "ABI gap probe: " + marker.decode() + " missing; got:\n"
@@ -1027,6 +1028,7 @@ def main() -> int:
     print("  PASS faccessat2: flags 0/AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH, real-vs-effective IDs, EINVAL/ENOENT")
     print("  PASS fchmodat2: mode change, AT_SYMLINK_NOFOLLOW EOPNOTSUPP, AT_EMPTY_PATH, glibc fchmodat")
     print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
+    print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

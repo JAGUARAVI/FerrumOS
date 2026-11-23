@@ -7,7 +7,8 @@
  *   faccessat2(439) with AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH,
  *   fchmodat2(452) with AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH,
  *   sched_setparam(142)/sched_getparam(143)/sched_setscheduler(144)/
- *   sched_getscheduler(145).
+ *   sched_getscheduler(145),
+ *   getpriority(140)/setpriority(141).
  *
  * Positive and negative cases both matter: glibc feature-probes these calls
  * and treats EINVAL differently from ENOSYS.  The binary is static and runs as
@@ -24,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -53,6 +55,9 @@
 #endif
 #ifndef SYS_sched_setparam
 #define SYS_sched_setparam 142
+#endif
+#ifndef SYS_getpriority
+#define SYS_getpriority 140
 #endif
 
 #ifndef AT_EACCESS
@@ -412,12 +417,42 @@ static void test_sched(void) {
     printf("GAP-SCHED-OK\n");
 }
 
+static void test_priority(void) {
+    errno = 0;
+    int base = getpriority(PRIO_PROCESS, 0);
+    CHECK(base == 0, "getpriority default nice 0");
+    CHECK(setpriority(PRIO_PROCESS, 0, 5) == 0, "setpriority raise nice");
+    CHECK(getpriority(PRIO_PROCESS, 0) == 5, "getpriority nice 5");
+    CHECK(setpriority(PRIO_PROCESS, 0, -99) == 0, "setpriority clamps low");
+    {
+        long raw = syscall(SYS_getpriority, PRIO_PROCESS, 0);
+        int wrapped = getpriority(PRIO_PROCESS, 0);
+        printf("PRIO-NICE low raw=%ld glibc=%d\n", raw, wrapped);
+    }
+    CHECK(getpriority(PRIO_PROCESS, 0) == -20, "nice -20");
+    CHECK(setpriority(PRIO_PROCESS, 0, 99) == 0, "setpriority clamps high");
+    CHECK(getpriority(PRIO_PROCESS, 0) == 19, "nice 19");
+    CHECK(setpriority(PRIO_PROCESS, 0, 0) == 0, "restore nice 0");
+    CHECK(getpriority(PRIO_PROCESS, 0) == 0, "restored getpriority");
+    errno = 0;
+    CHECK(setpriority(99, 0, 0) == -1 && errno == EINVAL,
+          "setpriority bad which EINVAL");
+    errno = 0;
+    CHECK(setpriority(PRIO_PROCESS, 999999, 0) == -1 && errno == ESRCH,
+          "setpriority unknown tid ESRCH");
+    errno = 0;
+    CHECK(getpriority(PRIO_PROCESS, 999999) == -1 && errno == ESRCH,
+          "getpriority unknown tid ESRCH");
+    printf("GAP-PRIORITY-OK\n");
+}
+
 int main(void) {
     test_rseq();
     test_epoll_pwait2();
     test_faccessat2();
     test_fchmodat2();
     test_sched();
+    test_priority();
 
     if (failures) {
         printf("GAP-FAILED failures=%d\n", failures);

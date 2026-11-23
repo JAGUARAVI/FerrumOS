@@ -859,3 +859,14 @@ python3 tests/browser/js_test.py  # ES5-subset document.write/title evidence
 python3 tests/javascript/qjs_test.py  # real QuickJS ES2020 via Linux ABI
 make test           # BIOS + UEFI serial suites
 ```
+
+### getpriority/setpriority
+
+`getpriority(140)`/`setpriority(141)` support `PRIO_PROCESS`, `PRIO_PGRP` and
+`PRIO_USER`, with `who=0` selecting the caller.  The kernel stores a per-task
+nice value in `-20..19`, treats the argument as a 32-bit signed `int` (glibc
+zero-extends negative values into the register), returns the Linux raw
+`20-nice` value, and lets euid 0 set any value.  The CFS-like scheduler does
+not yet weight by nice, so this is compatibility state, not Linux scheduling
+parity.  `tests/linux/abi_gap_probe.c` covers round-trips, clamping,
+`EINVAL` and `ESRCH`.

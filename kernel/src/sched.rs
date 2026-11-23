@@ -121,6 +121,11 @@ pub struct Task {
     pub user: u8,
     pub wait_kind: u8,
     pub priority: u8,
+    /// Linux nice value (-20..19); 0 is the default.  Stored per task and
+    /// reported by getpriority/setpriority.  The CFS-like scheduler does not
+    /// yet weight by nice, so this is compatibility state, not a claim of
+    /// Linux scheduling parity.
+    pub nice: i8,
     pub id: u32,
     pub parent: u32,
     pub kill: u8,
@@ -226,6 +231,7 @@ impl Task {
             user: 0,
             wait_kind: WAIT_NONE,
             priority: 20,
+            nice: 0,
             id: 0,
             parent: 0,
             kill: 0,
@@ -1104,6 +1110,7 @@ unsafe fn init_task(
     (*t).user = user as u8;
     (*t).wait_kind = WAIT_NONE;
     (*t).priority = priority;
+    (*t).nice = 0;
     (*t).id = slot as u32;
     (*t).tgid = slot as u32;
     (*t).tid = slot as u32;
