@@ -8,11 +8,11 @@
 //! `wl_seat`.
 //!
 //! Everything visible is real content: the clock reads `SYS_TIME`, the
-//! terminal reads `/etc/motd`, About reads `/etc/version`, the system monitor
-//! reads live `SYS_INFO` counters, and the cheatsheet documents the actual
-//! key bindings handled below.  Workspaces are a bounded client-side model:
-//! switching unmaps/remaps this client's xdg toplevels (no workspace protocol
-//! exists).
+//! terminal is a real PTY running `/bin/sh`, About reads `/etc/version`, the
+//! system monitor reads live `SYS_INFO` counters, and the cheatsheet documents
+//! the actual key bindings handled below.  Workspaces are a bounded
+//! client-side model: switching unmaps/remaps this client's xdg toplevels (no
+//! workspace protocol exists).
 
 #![allow(dead_code)]
 
@@ -20,6 +20,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use crate::term;
 use crate::theme::{self, color, layout, radius, space};
 use crate::toolkit::{Desktop, Event, FORMAT_ARGB8888, FORMAT_XRGB8888, TITLE_H};
 use crate::ui::{Canvas, Rect};
@@ -54,6 +55,16 @@ const KEY_M: u32 = 50;
 const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
 const KEY_F1: u32 = 59;
+const KEY_HOME: u32 = 102;
+const KEY_UP: u32 = 103;
+const KEY_PAGEUP: u32 = 104;
+const KEY_LEFT: u32 = 105;
+const KEY_RIGHT: u32 = 106;
+const KEY_END: u32 = 107;
+const KEY_DOWN: u32 = 108;
+const KEY_PAGEDOWN: u32 = 109;
+const KEY_INSERT: u32 = 110;
+const KEY_DELETE: u32 = 111;
 
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
@@ -166,6 +177,8 @@ struct Model {
     workspace: u8,
     input: String,
     lines: Vec<String>,
+    /// Real PTY-backed shell for `Kind::Text`; `None` for the other widgets.
+    term: Option<term::Term>,
 }
 
 pub struct Shell {
@@ -311,6 +324,79 @@ fn dock_tile_rects(width: i32) -> [Rect; 5] {
     out
 }
 
+/// Encode one evdev key for the PTY.  `buf` must be at least 8 bytes; returns
+/// the number of bytes written, or 0 for a key we do not send.
+fn term_key_bytes(key: u32, mods: u32, buf: &mut [u8; 8]) -> usize {
+    let shift = mods & MOD_SHIFT != 0;
+    let ctrl = mods & MOD_CTRL != 0;
+    let alt = mods & MOD_ALT != 0;
+    let seq: &[u8] = match key {
+        KEY_ENTER => b"\r",
+        KEY_BACKSPACE => b"\x7f",
+        KEY_TAB => if shift { b"\x1b[Z" } else { b"\t" },
+        KEY_ESC => b"\x1b",
+        KEY_UP => b"\x1b[A",
+        KEY_DOWN => b"\x1b[B",
+        KEY_RIGHT => b"\x1b[C",
+        KEY_LEFT => b"\x1b[D",
+        KEY_HOME => b"\x1b[H",
+        KEY_END => b"\x1b[F",
+        KEY_INSERT => b"\x1b[2~",
+        KEY_DELETE => b"\x1b[3~",
+        KEY_PAGEUP => b"\x1b[5~",
+        KEY_PAGEDOWN => b"\x1b[6~",
+        _ => {
+            // Printable map by evdev code; Ctrl folds letters to 0x01..0x1a.
+            let (plain, shifted) = match key {
+                2 => ('1', '!'), 3 => ('2', '@'), 4 => ('3', '#'), 5 => ('4', '$'),
+                6 => ('5', '%'), 7 => ('6', '^'), 8 => ('7', '&'), 9 => ('8', '*'),
+                10 => ('9', '('), 11 => ('0', ')'),
+                12 => ('-', '_'), 13 => ('=', '+'),
+                16 => ('q', 'Q'), 17 => ('w', 'W'), 18 => ('e', 'E'), 19 => ('r', 'R'),
+                20 => ('t', 'T'), 21 => ('y', 'Y'), 22 => ('u', 'U'), 23 => ('i', 'I'),
+                24 => ('o', 'O'), 25 => ('p', 'P'),
+                26 => ('[', '{'), 27 => (']', '}'),
+                30 => ('a', 'A'), 31 => ('s', 'S'), 32 => ('d', 'D'), 33 => ('f', 'F'),
+                34 => ('g', 'G'), 35 => ('h', 'H'), 36 => ('j', 'J'), 37 => ('k', 'K'),
+                38 => ('l', 'L'), 39 => (';', ':'), 40 => ('\'', '"'),
+                41 => ('`', '~'), 43 => ('\\', '|'),
+                44 => ('z', 'Z'), 45 => ('x', 'X'), 46 => ('c', 'C'), 47 => ('v', 'V'),
+                48 => ('b', 'B'), 49 => ('n', 'N'), 50 => ('m', 'M'),
+                51 => (',', '<'), 52 => ('.', '>'), 53 => ('/', '?'),
+                57 => (' ', ' '),
+                _ => return 0,
+            };
+            let ch = if shift { shifted } else { plain };
+            if ctrl && ch.is_ascii_alphabetic() {
+                buf[0] = (ch.to_ascii_lowercase() as u8) & 0x1f;
+                return 1;
+            }
+            if ctrl && ch == ' ' {
+                buf[0] = 0;
+                return 1;
+            }
+            if alt {
+                buf[0] = 0x1b;
+                buf[1] = ch as u8;
+                return 2;
+            }
+            buf[0] = ch as u8;
+            return 1;
+        }
+    };
+    let mut n = seq.len().min(buf.len());
+    buf[..n].copy_from_slice(&seq[..n]);
+    if alt && n + 1 < buf.len() {
+        // Alt+special sends ESC ESC <seq>, matching xterm's metaSendsEscape.
+        for i in (0..n).rev() {
+            buf[i + 1] = buf[i];
+        }
+        buf[0] = 0x1b;
+        n += 1;
+    }
+    n
+}
+
 impl Shell {
     fn new(path: &[u8], self_test: bool) -> Option<Shell> {
         let mut desktop = Desktop::new(path)?;
@@ -446,23 +532,21 @@ impl Shell {
             crate::dlog!("DESKTOP-FAIL launch name={}", kind.name());
             return;
         };
-        let lines = match kind {
-            Kind::Text => read_file(b"/etc/motd", 4096)
-                .map(|s| split_lines(&s, 9))
-                .unwrap_or_else(|| {
-                    let mut v = Vec::new();
-                    v.push(String::from("FerrumOS native terminal"));
-                    v.push(String::from("no /etc/motd available"));
-                    v
-                }),
-            _ => Vec::new(),
-        };
+        let mut term = None;
+        if kind == Kind::Text {
+            let (cols, rows) = term::geometry(w, h);
+            term = term::Term::spawn(cols, rows);
+            if term.is_none() {
+                crate::dlog!("DESKTOP-TERM-FAIL launch name={}", kind.name());
+            }
+        }
         self.models.push(Model {
             id,
             kind,
             workspace: self.workspace,
             input: String::new(),
-            lines,
+            lines: Vec::new(),
+            term,
         });
         self.last_focus = Some(id);
         self.render_window(id);
@@ -504,6 +588,9 @@ impl Shell {
         if !self.desktop.close_window(id) {
             crate::dlog!("DESKTOP-FAIL close id={}", id);
             return;
+        }
+        if let Some(t) = self.models[pos].term.as_mut() {
+            t.close();
         }
         self.models.remove(pos);
         self.render_panel();
@@ -605,6 +692,18 @@ impl Shell {
         let kind = self.models[pos].kind;
         let input = self.models[pos].input.clone();
         let lines = self.models[pos].lines.clone();
+        let term_view = self.models[pos].term.as_ref().map(|t| {
+            (
+                t.visible(),
+                t.cursor(),
+                t.cursor_visible,
+                t.exited,
+                t.at_bottom(),
+                t.cols,
+                t.rows,
+                t.pid(),
+            )
+        });
         let (clock, date) = clock_parts();
         let info = info_or_zero();
         let version = read_file(b"/etc/version", 256).unwrap_or_else(|| String::from("FerrumOS"));
@@ -654,35 +753,78 @@ impl Shell {
                 }
                 Kind::Text => {
                     c.fill(clip, color::TEXT_BG);
-                    let mut y = clip.y + 8;
-                    let prompt = format!("ferrum@nocturne:~$ cat /etc/motd");
-                    c.text(clip.x + 8, y, &prompt, color::GREEN, 1);
-                    y += 20;
-                    draw_lines(c, clip.x + 8, y, 18, &lines, color::TEXT);
                     let status = Rect::new(clip.x, clip.bottom() - 24, clip.w, 24);
-                    c.fill(status, color::STATUS_BG);
-                    c.fill(Rect::new(status.x, status.y, status.w, 1), color::GREEN);
-                    c.text(
-                        status.x + 10,
-                        status.y + 4,
-                        "native ABI  |  term m1",
-                        color::GREEN,
-                        1,
-                    );
-                    c.text(
-                        status.right() - 112,
-                        status.y + 4,
-                        "workspace 1-5",
-                        color::MUTED,
-                        1,
-                    );
-                    let y = status.y - 24;
-                    c.fill(Rect::new(clip.x, y + 20, clip.w, 1), color::BORDER_SOFT);
-                    c.text(clip.x + 8, y, "ferrum@nocturne:~$", color::GREEN, 1);
-                    let x = clip.x + 8 + 18 * 8;
-                    c.text_clipped(x, y, &input, status.w - 140, color::TEXT, 1);
-                    let caret = x + input.len() as i32 * 8;
-                    c.fill(Rect::new(caret + 1, y, 2, 16), color::ACCENT);
+                    match term_view.as_ref() {
+                        Some((rows, (cx, cy), cur_vis, exited, at_bottom, cols, nrows, pid)) => {
+                            let x0 = clip.x + 8;
+                            let y0 = clip.y + 8;
+                            for (ry, row) in rows.iter().enumerate() {
+                                let py = y0 + ry as i32 * term::CELL_H;
+                                if py + term::CELL_H > status.y {
+                                    break;
+                                }
+                                let mut run = 0usize;
+                                while run < row.len() {
+                                    let bg = row[run].bg;
+                                    let mut end = run + 1;
+                                    while end < row.len() && row[end].bg == bg {
+                                        end += 1;
+                                    }
+                                    if let Some(col) = term::bg_color(&row[run]) {
+                                        c.fill(
+                                            Rect::new(
+                                                x0 + run as i32 * term::CELL_W,
+                                                py,
+                                                (end - run) as i32 * term::CELL_W,
+                                                term::CELL_H,
+                                            ),
+                                            col,
+                                        );
+                                    }
+                                    run = end;
+                                }
+                                for (rx, cell) in row.iter().enumerate() {
+                                    let px = x0 + rx as i32 * term::CELL_W;
+                                    if px + term::CELL_W > clip.right() - 4 {
+                                        break;
+                                    }
+                                    if cell.ch == b' ' && cell.bg == term::BG_DEFAULT {
+                                        continue;
+                                    }
+                                    c.glyph(px, py, cell.ch, term::fg_color(cell), 1);
+                                }
+                            }
+                            if *cur_vis && *at_bottom && exited.is_none() {
+                                let px = x0 + *cx as i32 * term::CELL_W;
+                                let py = y0 + *cy as i32 * term::CELL_H;
+                                if py + term::CELL_H <= status.y {
+                                    c.fill(Rect::new(px, py, term::CELL_W, term::CELL_H), color::ACCENT);
+                                    if let Some(cell) = rows.get(*cy).and_then(|r| r.get(*cx)) {
+                                        c.glyph(px, py, cell.ch, color::TEXT_BG, 1);
+                                    }
+                                }
+                            }
+                            c.fill(status, color::STATUS_BG);
+                            c.fill(Rect::new(status.x, status.y, status.w, 1), color::GREEN);
+                            let label = match exited {
+                                Some(st) => format!("sh exited status={}  |  Enter respawns", st),
+                                None => format!("sh pid={}  |  {}x{}  |  native PTY", pid, cols, nrows),
+                            };
+                            c.text_clipped(status.x + 10, status.y + 4, &label, status.w - 130, color::GREEN, 1);
+                            c.text(
+                                status.right() - 112,
+                                status.y + 4,
+                                if *at_bottom { "live" } else { "scrollback" },
+                                color::MUTED,
+                                1,
+                            );
+                        }
+                        None => {
+                            c.text(clip.x + 8, clip.y + 8, "terminal unavailable: PTY spawn failed", color::TEXT, 1);
+                            c.text(clip.x + 8, clip.y + 28, "see DESKTOP-TERM-FAIL on the serial log", color::MUTED, 1);
+                            c.fill(status, color::STATUS_BG);
+                        }
+                    }
                 }
                 Kind::About => {
                     c.fill(clip, color::ABOUT_BG);
@@ -1275,54 +1417,51 @@ impl Shell {
         }
     }
 
-    fn text_key(&mut self, id: usize, key: u32, mods: u32) -> bool {
+    /// Route a key to the real PTY.  Returns true when the shell received
+    /// bytes (so the caller repaints).  Nothing is echoed locally: the kernel
+    /// PTY line discipline and the shell produce the output we parse.
+    fn term_key(&mut self, id: usize, key: u32, mods: u32) -> bool {
         let shift = mods & MOD_SHIFT != 0;
-        let ch = match key {
-            2 => Some('1'), 3 => Some('2'), 4 => Some('3'), 5 => Some('4'),
-            6 => Some('5'), 7 => Some('6'), 8 => Some('7'), 9 => Some('8'),
-            10 => Some('9'), 11 => Some('0'),
-            16 => Some('q'), 17 => Some('w'), 18 => Some('e'), 19 => Some('r'),
-            20 => Some('t'), 21 => Some('y'), 22 => Some('u'), 23 => Some('i'),
-            24 => Some('o'), 25 => Some('p'),
-            30 => Some('a'), 31 => Some('s'), 32 => Some('d'), 33 => Some('f'),
-            34 => Some('g'), 35 => Some('h'), 36 => Some('j'), 37 => Some('k'),
-            38 => Some('l'),
-            44 => Some('z'), 45 => Some('x'), 46 => Some('c'), 47 => Some('v'),
-            48 => Some('b'), 49 => Some('n'), 50 => Some('m'),
-            52 => Some('.'), 53 => Some('/'),
-            57 => Some(' '),
-            _ => None,
-        };
-        let Some(mut ch) = ch else { return false };
-        if shift {
-            ch = ch.to_ascii_uppercase();
+        // Shift+PageUp/PageDown browse our scrollback instead of the app.
+        if shift && (key == KEY_PAGEUP || key == KEY_PAGEDOWN) {
+            let Some(model) = self.model_mut(id) else { return false };
+            let Some(t) = model.term.as_mut() else { return false };
+            let delta = if key == KEY_PAGEUP { t.rows as i32 } else { -(t.rows as i32) };
+            t.scroll_view(delta);
+            return true;
+        }
+        let mut buf = [0u8; 8];
+        let n = term_key_bytes(key, mods, &mut buf);
+        if n == 0 {
+            return false;
         }
         let Some(model) = self.model_mut(id) else { return false };
-        if model.input.len() < 48 {
-            model.input.push(ch);
+        let Some(t) = model.term.as_mut() else { return false };
+        if t.exited.is_some() {
+            return false;
         }
-        true
+        crate::dlog!("DESKTOP-TERM-KEY-TRY id={} key={} mods={} n={}", id, key, mods, n);
+        let ok = t.write_input(&buf[..n]);
+        if !ok {
+            crate::dlog!("DESKTOP-TERM-KEY-FAIL id={} key={}", id, key);
+        }
+        if ok && (key == KEY_ENTER || mods & MOD_CTRL != 0) {
+            crate::dlog!("DESKTOP-TERM-KEY id={} key={} mods={} bytes={}", id, key, mods, n);
+        }
+        ok
     }
 
-    fn text_enter(&mut self, id: usize) -> bool {
+    /// Restart the shell after it exited, keeping the window and geometry.
+    fn respawn_term(&mut self, id: usize) -> bool {
         let Some(model) = self.model_mut(id) else { return false };
-        let line = core::mem::take(&mut model.input);
-        if model.lines.len() >= 9 {
-            model.lines.remove(0);
+        let Some(old) = model.term.as_mut() else { return false };
+        if old.exited.is_none() {
+            return false;
         }
-        model.lines.push(format!("ferrum@nocturne:~$ {}", line));
-        if model.lines.len() >= 9 {
-            model.lines.remove(0);
-        }
-        model.lines.push(String::from("ok: command queue is bounded in M1"));
-        crate::dlog!("DESKTOP-TEXT-LINE id={} text=\"{}\"", id, line);
-        true
-    }
-
-    fn text_backspace(&mut self, id: usize) -> bool {
-        let Some(model) = self.model_mut(id) else { return false };
-        model.input.pop();
-        true
+        let (cols, rows) = (old.cols, old.rows);
+        old.close();
+        model.term = term::Term::spawn(cols, rows);
+        model.term.is_some()
     }
 
     fn handle_panel(&mut self, x: i32, y: i32) {
@@ -1418,7 +1557,7 @@ impl Shell {
                     self.toggle_menu();
                     return;
                 }
-                if key == KEY_ESC && !ctrl && !alt && !meta {
+                if key == KEY_ESC && !ctrl && !alt && !meta && self.desktop.menu_open() {
                     self.close_menu();
                     return;
                 }
@@ -1508,13 +1647,15 @@ impl Shell {
                 }
                 if let Some(id) = self.focused_visible_model().map(|m| m.id) {
                     if let Some(model) = self.model(id) {
-                        if model.kind == Kind::Text && !ctrl && !alt && !meta {
-                            let handled = match key {
-                                KEY_ENTER => self.text_enter(id),
-                                KEY_BACKSPACE => self.text_backspace(id),
-                                _ => self.text_key(id, key, mods),
-                            };
-                            if handled {
+                        if model.kind == Kind::Text && !alt && !meta {
+                            if key == KEY_ENTER && model.term.as_ref().map(|t| t.exited.is_some()).unwrap_or(false) {
+                                if self.respawn_term(id) {
+                                    crate::dlog!("DESKTOP-TERM-RESPAWN id={}", id);
+                                    self.render_window(id);
+                                }
+                                return;
+                            }
+                            if self.term_key(id, key, mods) {
                                 self.render_window(id);
                             }
                         }
@@ -1555,6 +1696,7 @@ impl Shell {
                     window, name, width, height, states
                 );
                 if self.desktop.resize_window(window, width, height) {
+                    self.resize_term(window, width, height);
                     self.render_window(window);
                     self.render_panel();
                 }
@@ -1618,8 +1760,39 @@ impl Shell {
         crate::dlog!("DESKTOP-FOCUS-FLUSH name={}", focus);
     }
 
-    fn tick(&mut self, force: bool) {
-        let now = (crate::uptime() / 1000) as u64;
+    /// Drain every live PTY and repaint only the visible ones that changed.
+    fn pump_terms(&mut self) {
+        let ids: Vec<usize> = self
+            .models
+            .iter()
+            .filter(|m| m.kind == Kind::Text)
+            .map(|m| m.id)
+            .collect();
+        for id in ids {
+            let changed = self
+                .models
+                .iter_mut()
+                .find(|m| m.id == id)
+                .and_then(|m| m.term.as_mut())
+                .map(|t| t.pump())
+                .unwrap_or(false);
+            if changed {
+                self.render_visible(id);
+            }
+        }
+    }
+
+    /// Match the PTY winsize to the current client area after a configure.
+    fn resize_term(&mut self, id: usize, width: i32, height: i32) {
+        let (cols, rows) = term::geometry(width, height);
+        if let Some(model) = self.models.iter_mut().find(|m| m.id == id) {
+            if let Some(t) = model.term.as_mut() {
+                t.resize(cols, rows);
+            }
+        }
+    }
+
+    fn tick(&mut self, force: bool) {        let now = (crate::uptime() / 1000) as u64;
         let (clock, _) = clock_parts();
         if force || clock != self.last_clock {
             self.last_clock = clock;
@@ -1710,6 +1883,7 @@ impl Shell {
             }
             self.flush_focus();
             self.tick(false);
+            self.pump_terms();
         }
         self.desktop.quit();
         crate::dlog!("DESKTOP-QUIT reason={} windows=0", self.quit_reason);
