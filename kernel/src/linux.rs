@@ -18,6 +18,7 @@
 
 use crate::cpu;
 use crate::linux_abi::elf::{self, LoadPolicy, LoadSegment, PF_W, PF_X};
+use crate::linux_abi::namespace as nsabi;
 use crate::pmm;
 use crate::sched;
 use crate::sched::fdtable;
@@ -128,6 +129,11 @@ const SOCK_CLOEXEC: u64 = 0x80000;
 const MAP_SHARED: u64 = 0x01;
 
 const RLIMIT_NOFILE: u64 = 7;
+
+/// Synthetic `nsfs` descriptor kind.  It uses an unused `OpenFile.kind` byte;
+/// read/write/poll treat it like other non-data descriptors, and `setns`
+/// decodes the namespace kind/id from `OpenFile.pipe`.
+const FD_NS: u8 = 0x22;
 
 fn fd_err(err: fdtable::FdError) -> i64 {
     use fdtable::FdError;
@@ -1052,6 +1058,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
         // Anonymous mmap grows down from the high arena; thread stacks and
         // TLS blocks fit comfortably there.
@@ -1135,6 +1142,7 @@ unsafe fn create_linux_task(
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
         (*t).mmap_next = HIGH_END;
@@ -1313,6 +1321,7 @@ pub unsafe fn spawn_dynamic_ex(
         None => { cpu::restore_flags(flags); address_space_release(pml4); return Err(ENOMEM); }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
@@ -3733,6 +3742,11 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         }
         return ENOENT as i64;
     }
+    if path.starts_with("/proc/") {
+        if let Some(ret) = unsafe { ns_open_file(path.as_bytes(), flags) } {
+            return ret;
+        }
+    }
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
@@ -4746,6 +4760,19 @@ fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size:
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = match unsafe { read_at_path(pml4, dirfd, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else { return EINVAL as i64; };
+    if path.starts_with("/proc/") {
+        let mut nst = [0u8; 64];
+        if let Some(len) = unsafe { ns_readlink(path.as_bytes(), &mut nst) } {
+            if size == 0 {
+                return EINVAL as i64;
+            }
+            let copy = len.min(size as usize);
+            if unsafe { write_user(pml4, buf_ptr, &nst[..copy]) }.is_err() {
+                return EFAULT as i64;
+            }
+            return copy as i64;
+        }
+    }
     if crate::procfs::is_proc_path(path) {
         let Some(entry) = crate::procfs::resolve(path) else {
             return ENOENT as i64;
@@ -4878,9 +4905,22 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
 
 fn sys_uname(r: &LinuxRegs) -> i64 {
     let mut buf = [0u8; 6 * 65];
-    let fields: [&[u8]; 6] = [b"Linux", b"ferrum", b"0.1.0", b"FerrumOS", b"x86_64", b"(none)"];
+    let mut node = [0u8; 65];
+    let mut domain = [0u8; 65];
+    unsafe {
+        ns_uname_nodename(&mut node);
+        ns_uname_domain(&mut domain);
+    }
+    let fields: [&[u8]; 6] = [
+        b"Linux",
+        &node,
+        b"0.1.0",
+        b"FerrumOS",
+        b"x86_64",
+        &domain,
+    ];
     for (i, f) in fields.iter().enumerate() {
-        let n = f.len().min(64);
+        let n = f.iter().position(|&b| b == 0).unwrap_or(f.len()).min(64);
         buf[i * 65..i * 65 + n].copy_from_slice(&f[..n]);
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
@@ -5801,7 +5841,7 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
 fn sys_getcwd(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut buf = [0u8; LINUX_PATH_MAX];
-    let n = unsafe {
+    let mut n = unsafe {
         let t = sched::current();
         if t.is_null() {
             return EBADF as i64;
@@ -5825,6 +5865,14 @@ fn sys_getcwd(r: &LinuxRegs) -> i64 {
             }
         }
     };
+    if n > 0 {
+        let mut rev = [0u8; LINUX_PATH_MAX];
+        let rn = unsafe { ns_reverse_path(&buf[..n], &mut rev) };
+        if rn > 0 {
+            buf[..rn].copy_from_slice(&rev[..rn]);
+            n = rn;
+        }
+    }
     if (r.rsi as usize) < n + 1 {
         return ERANGE as i64;
     }
@@ -9303,11 +9351,14 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const AT_EACCESS: u64 = 0x200;
 
-unsafe fn read_at_path(
+/// Build the absolute path for `dirfd/path` without applying the mount
+/// namespace translation.  `mount`/`umount2` need the caller's logical path.
+unsafe fn read_at_path_raw(
     pml4: u64,
     dirfd: i32,
     ptr: u64,
     raw: &mut [core::mem::MaybeUninit<u8>],
+    absolute: &mut bool,
 ) -> Result<usize, i64> {
     let n = read_cstr(pml4, ptr, raw).map_err(|e| e as i64)?;
     let path = path_str(raw, n);
@@ -9315,8 +9366,10 @@ unsafe fn read_at_path(
         return Err(ENOENT as i64);
     }
     if path[0] == b'/' {
+        *absolute = true;
         return Ok(n);
     }
+    *absolute = false;
     let mut base = [0u8; LINUX_PATH_MAX];
     let blen = if dirfd == AT_FDCWD {
         let t = sched::current();
@@ -9348,14 +9401,13 @@ unsafe fn read_at_path(
         len
     };
     let mut joined = [0u8; LINUX_PATH_MAX];
-    let mut pos = 0usize;
-    if blen == 0 {
+    let mut pos = if blen == 0 {
         joined[0] = b'/';
-        pos = 1;
+        1
     } else {
         joined[..blen].copy_from_slice(&base[..blen]);
-        pos = blen;
-    }
+        blen
+    };
     if pos == 0 || joined[pos - 1] != b'/' {
         if pos >= joined.len() {
             return Err(ENAMETOOLONG as i64);
@@ -9372,6 +9424,112 @@ unsafe fn read_at_path(
         raw[i].write(joined[i]);
     }
     Ok(pos)
+}
+
+/// Resolve a path argument to a namespace-translated absolute path.
+unsafe fn read_at_path(
+    pml4: u64,
+    dirfd: i32,
+    ptr: u64,
+    raw: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<usize, i64> {
+    let mut absolute = false;
+    let n = read_at_path_raw(pml4, dirfd, ptr, raw, &mut absolute)?;
+    let path = path_str(raw, n);
+    // The private alias tree is an implementation detail.  A user-supplied
+    // absolute path may never address it; relative paths that start from a
+    // cwd inside the tree are allowed because the VFS path was already
+    // translated when the cwd was entered.
+    if absolute
+        && path.starts_with(b"/.ns")
+        && path
+            .get(4)
+            .map_or(false, |&b| b == b'/' || b.is_ascii_digit())
+    {
+        return Err(ENOENT as i64);
+    }
+    let mut out = [0u8; LINUX_PATH_MAX];
+    let tn = ns_translate(path, &mut out)?;
+    if tn > raw.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    for i in 0..tn {
+        raw[i].write(out[i]);
+    }
+    Ok(tn)
+}
+
+fn sys_unshare(r: &LinuxRegs) -> i64 {
+    unsafe { ns_unshare(r.rdi) }
+}
+
+fn sys_setns(r: &LinuxRegs) -> i64 {
+    unsafe { ns_setns(r.rdi as i32, r.rsi) }
+}
+
+fn sys_sethostname(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let len = r.rsi as usize;
+    if len > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let mut buf = [0u8; nsabi::UTS_LEN];
+    if len > 0 && unsafe { copy_from_user(pml4, r.rdi, &mut buf[..len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    unsafe { ns_sethostname(&buf[..len], false) }
+}
+
+fn sys_setdomainname(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let len = r.rsi as usize;
+    if len > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let mut buf = [0u8; nsabi::UTS_LEN];
+    if len > 0 && unsafe { copy_from_user(pml4, r.rdi, &mut buf[..len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    unsafe { ns_sethostname(&buf[..len], true) }
+}
+
+fn sys_mount(r: &LinuxRegs) -> i64 {
+    const LINUX_STR_MAX: usize = 512;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut sraw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_STR_MAX];
+    let sn = match unsafe { read_cstr(pml4, r.rdi, &mut sraw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let mut fraw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_STR_MAX];
+    let fn_ = match unsafe { read_cstr(pml4, r.rdx, &mut fraw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let mut traw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut tabs = false;
+    let tn = match unsafe { read_at_path_raw(pml4, AT_FDCWD, r.rsi, &mut traw, &mut tabs) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let source = unsafe { path_str(&sraw, sn) };
+    let _ = tabs;
+    let fstype = unsafe { path_str(&fraw, fn_) };
+    let target = unsafe { path_str(&traw, tn) };
+    unsafe { ns_mount(source, target, fstype, r.r10) }
+}
+
+fn sys_umount2(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut traw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut tabs = false;
+    let tn = match unsafe { read_at_path_raw(pml4, AT_FDCWD, r.rdi, &mut traw, &mut tabs) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let target = unsafe { path_str(&traw, tn) };
+    let _ = tabs;
+    unsafe { ns_umount(target, r.rsi) }
 }
 
 fn str_of(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> Result<&str, i64> {
@@ -12315,7 +12473,8 @@ fn sys_pidfd_open(r: &LinuxRegs) -> i64 {
     let pid = r.rdi as u32;
     if r.rsi != 0 { return EINVAL as i64; }
     if pid == 0 { return EINVAL as i64; }
-    let Some(id) = crate::pidfd::create(pid) else { return ESRCH as i64; };
+    let Some(raw) = (unsafe { ns_local_to_raw_pid(pid) }) else { return ESRCH as i64 };
+    let Some(id) = crate::pidfd::create(raw) else { return ESRCH as i64; };
     unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) }
 }
 
@@ -12409,7 +12568,10 @@ fn sys_kill(r: &LinuxRegs) -> i64 {
             return EINVAL as i64;
         }
         if pid > 0 {
-            return queue_signal(pid as u32, sig, false);
+            let Some(raw) = ns_local_to_raw_pid(pid as u32) else {
+                return ESRCH as i64;
+            };
+            return queue_signal(raw, sig, false);
         }
         let me = sched::current();
         let my_pgid = (*sig_owner()).pgid;
@@ -12447,11 +12609,26 @@ fn sys_tgkill(r: &LinuxRegs) -> i64 {
     let tid = r.rsi as u32;
     let sig = r.rdx;
     unsafe {
-        let Some(t) = sched::task_mut(tid) else { return ESRCH as i64 };
+        if ns_current_pidns() != 0 {
+            let Some((raw_tid, raw_tgid, raw_slot)) = ns_local_to_raw_tid(tid) else {
+                return ESRCH as i64;
+            };
+            if ns_local_to_raw_pid(tgid) != Some(raw_tgid) {
+                return ESRCH as i64;
+            }
+            let Some(t) = sched::task_mut(raw_slot) else { return ESRCH as i64 };
+            if (*t).tid != raw_tid || (*t).tgid != raw_tgid || (*t).abi != ABI_LINUX {
+                return ESRCH as i64;
+            }
+            return queue_signal(raw_slot, sig, false);
+        }
+        // Initial PID namespace: resolve clone-sibling TIDs that are above the
+        // scheduler's slot range instead of treating every TID as a slot.
+        let Some(t) = linux_task_by_tid(tid) else { return ESRCH as i64 };
         if (*t).tgid != tgid || (*t).abi != ABI_LINUX {
             return ESRCH as i64;
         }
-        queue_signal(tid, sig, false)
+        queue_signal((*t).id, sig, false)
     }
 }
 
@@ -12765,6 +12942,9 @@ unsafe fn do_fork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    ns_register_task(pid);
+    let local_pid = ns_local_tid_of(pid);
+    let caller_pid = ns_child_id_in_caller(pid);
     rseq_inherit(pid, (*cur).id);
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
@@ -12788,7 +12968,7 @@ unsafe fn do_fork(
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
-        let tidb = pid.to_le_bytes();
+        let tidb = local_pid.to_le_bytes();
         if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
             let _ = write_user(dst, child_tid, &tidb);
         }
@@ -12797,7 +12977,7 @@ unsafe fn do_fork(
         }
     }
     if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-        let tidb = pid.to_le_bytes();
+        let tidb = caller_pid.to_le_bytes();
         if write_user(src, parent_tid, &tidb).is_err() {
             sched::terminate(pid, SIGKILL as u8);
             cpu::restore_flags(flags);
@@ -12805,7 +12985,7 @@ unsafe fn do_fork(
         }
     }
     cpu::restore_flags(flags);
-    pid as i64
+    caller_pid as i64
 }
 
 unsafe fn do_vfork(
@@ -12837,8 +13017,12 @@ unsafe fn do_vfork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    ns_register_task(pid);
+    let local_pid = ns_local_tid_of(pid);
+    let caller_pid = ns_child_id_in_caller(pid);
     rseq_clear(pid);
-    let pid_bytes = pid.to_le_bytes();
+    let pid_bytes = local_pid.to_le_bytes();
+    let caller_bytes = caller_pid.to_le_bytes();
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
             sched::terminate(pid, SIGKILL as u8);
@@ -12868,7 +13052,7 @@ unsafe fn do_vfork(
         }
     }
     if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-        if write_user(pml4, parent_tid, &pid_bytes).is_err() {
+        if write_user(pml4, parent_tid, &caller_bytes).is_err() {
             sched::terminate(pid, SIGKILL as u8);
             cpu::restore_flags(flags);
             return EFAULT as i64;
@@ -12891,7 +13075,7 @@ unsafe fn do_vfork(
             sched::sleep_ms(2);
         }
     }
-    pid as i64
+    caller_pid as i64
 }
 
 unsafe fn read_str_array(pml4: u64, ptr: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
@@ -13264,7 +13448,7 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
 fn sys_waitid(r: &LinuxRegs) -> i64 {
     let idtype = r.rdi as u32;
-    let id = r.rsi as u32;
+    let mut id = r.rsi as u32;
     let infop = r.rdx;
     let options = r.r10 as u32;
     const P_ALL: u32 = 0; const P_PID: u32 = 1; const P_PGID: u32 = 2;
@@ -13274,6 +13458,12 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
+        if idtype == P_PID && ns_current_pidns() != 0 {
+            let Some(raw) = ns_local_to_raw_pid(id) else {
+                return ECHILD as i64;
+            };
+            id = raw;
+        }
         let pidfd_target: u32 = if idtype == P_PIDFD {
             let open = fd_open(id as i32);
             if open.is_null() { return EBADF as i64; }
@@ -13313,7 +13503,7 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
                         ),
                     };
                     si[8..12].copy_from_slice(&code.to_le_bytes());
-                    si[16..20].copy_from_slice(&(ev.pid as u32).to_le_bytes());
+                    si[16..20].copy_from_slice(&ns_raw_to_local_pid(ev.pid as u32).to_le_bytes());
                     si[24..28].copy_from_slice(&status.to_le_bytes());
                     if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
                 }
@@ -13338,12 +13528,18 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     const WNOHANG: u64 = 1;
     const WUNTRACED: u64 = 2;
     const WCONTINUED: u64 = 8;
-    let pid = r.rdi as i32;
+    let mut pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
+        if pid > 0 && ns_current_pidns() != 0 {
+            let Some(raw) = ns_local_to_raw_pid(pid as u32) else {
+                return ECHILD as i64;
+            };
+            pid = raw as i32;
+        }
         let pgid = sched::get_pgid(tgid);
         let want_pgid: i32 = if pid == 0 {
             pgid as i32
@@ -13379,9 +13575,11 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                     }
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT {
+                    let local = ns_raw_to_local_pid(ev.pid as u32);
                     sched::reap(ev.pid);
+                    return local as i64;
                 }
-                return ev.pid as i64;
+                return ns_raw_to_local_pid(ev.pid as u32) as i64;
             }
             if !sched::has_live_child(tgid, pid, want_pgid) {
                 return ECHILD as i64;
@@ -13481,20 +13679,7 @@ fn sys_clone_common(
         let tgid = (*cur).tgid;
         let parent = (*cur).parent;
         let new_tid = sched::alloc_tid();
-        let tid_bytes = new_tid.to_le_bytes();
 
-        // parent_tid/child_tid are visible in the shared address space, so
-        // publish the TID before the child can run.
-        if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-            if write_user(pml4, parent_tid, &tid_bytes).is_err() {
-                return EFAULT as i64;
-            }
-        }
-        if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
-            if write_user(pml4, child_tid, &tid_bytes).is_err() {
-                return EFAULT as i64;
-            }
-        }
         let clear_tid = if f & CLONE_CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -13527,6 +13712,24 @@ fn sys_clone_common(
         sched::set_linux_ids(pid, tgid, new_tid);
         sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
+        ns_register_task(pid);
+        let local_tid = ns_local_tid_of(pid);
+        let tid_bytes = local_tid.to_le_bytes();
+        // A clone sibling's parent_tid/child_tid are in the shared address
+        // space.  Publish the namespace-local TID after the task exists but
+        // before it can be scheduled.
+        if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+            if write_user(pml4, parent_tid, &tid_bytes).is_err() {
+                sched::kill(pid, SIGKILL as i32);
+                return EFAULT as i64;
+            }
+        }
+        if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+            if write_user(pml4, child_tid, &tid_bytes).is_err() {
+                sched::kill(pid, SIGKILL as i32);
+                return EFAULT as i64;
+            }
+        }
         rseq_clear(pid);
         sched::set_fs_base(pid, child_fs);
         sched::set_gs_base(pid, (*cur).gs_base);
@@ -13556,7 +13759,7 @@ fn sys_clone_common(
             sched::kill(pid, ENOMEM);
             return ENOMEM as i64;
         }
-        new_tid as i64
+        local_tid as i64
     }
 }
 
@@ -13984,6 +14187,1145 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Namespaces (mount, UTS, PID, IPC)
+//
+// This is a deliberately bounded M1.  UTS is a real per-namespace copy of the
+// nodename/domainname.  PID namespaces allocate local PIDs and translate
+// getpid/getppid/gettid/wait4/kill/tgkill inside the namespace.  Mount
+// namespaces have a private mount table; mounts that a non-initial namespace
+// creates are placed in an internal alias tree (/.ns<N>/...) and are mapped
+// back to the process's logical paths at the syscall boundary.  IPC records
+// exist as an identity namespace, but no System V IPC syscall is implemented
+// yet, so there are no objects to isolate.
+//
+// There is no user namespace, network namespace or cgroup namespace.  Namespace
+// records are a fixed static table and are never reclaimed; a stale nsfs fd can
+// therefore keep an old record addressable until reboot.  Linux tasks (and all
+// calls into this code) are BSP-pinned, so no namespace lock is needed.
+// ---------------------------------------------------------------------------
+
+const NS_PATH_MAX: usize = 96;
+const NS_REAL_MAX: usize = 128;
+const NS_PROC_MAX: usize = 160;
+const NS_TASK_SLOTS: usize = sched::MAX_TASKS;
+
+#[derive(Clone, Copy)]
+struct UtsNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    nodename: [u8; nsabi::UTS_LEN + 1],
+    domainname: [u8; nsabi::UTS_LEN + 1],
+}
+
+impl UtsNs {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            _pad: [0; 1],
+            refs: 0,
+            nodename: [0; nsabi::UTS_LEN + 1],
+            domainname: [0; nsabi::UTS_LEN + 1],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IpcNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+}
+
+impl IpcNs {
+    const fn new() -> Self {
+        Self { used: false, _pad: [0; 1], refs: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PidNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    parent: u16,
+    level: u16,
+    next_pid: u32,
+}
+
+impl PidNs {
+    const fn new() -> Self {
+        Self { used: false, _pad: [0; 1], refs: 0, parent: 0, level: 0, next_pid: 1 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NsMountEntry {
+    used: bool,
+    owned: bool,
+    hide: bool,
+    point_len: u8,
+    real_len: u8,
+    _pad: [u8; 1],
+    point: [u8; NS_PATH_MAX],
+    real: [u8; NS_REAL_MAX],
+}
+
+impl NsMountEntry {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            owned: false,
+            hide: false,
+            point_len: 0,
+            real_len: 0,
+            _pad: [0; 1],
+            point: [0; NS_PATH_MAX],
+            real: [0; NS_REAL_MAX],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MountNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    entries: [NsMountEntry; nsabi::MAX_NS_MOUNTS],
+}
+
+impl MountNs {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            _pad: [0; 1],
+            refs: 0,
+            entries: [NsMountEntry::new(); nsabi::MAX_NS_MOUNTS],
+        }
+    }
+}
+
+/// One task's namespace membership and PID-namespace translation.
+#[derive(Clone, Copy)]
+struct NsProc {
+    used: bool,
+    thread: bool,
+    _pad: [u8; 2],
+    raw_slot: u32,
+    raw_tid: u32,
+    raw_tgid: u32,
+    gen: u32,
+    local_tid: u32,
+    local_tgid: u32,
+    ns_mnt: u16,
+    ns_uts: u16,
+    ns_pid: u16,
+    ns_ipc: u16,
+    /// PID namespace that `unshare(CLONE_NEWPID)`/`setns` selected for the
+    /// next child of this task; 0 means "inherit the current namespace".
+    pending_pid: u16,
+}
+
+impl NsProc {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            thread: false,
+            _pad: [0; 2],
+            raw_slot: 0,
+            raw_tid: 0,
+            raw_tgid: 0,
+            gen: 0,
+            local_tid: 0,
+            local_tgid: 0,
+            ns_mnt: 0,
+            ns_uts: 0,
+            ns_pid: 0,
+            ns_ipc: 0,
+            pending_pid: 0,
+        }
+    }
+}
+
+static mut UTS_NS: [UtsNs; nsabi::MAX_NS] = [UtsNs::new(); nsabi::MAX_NS];
+static mut MNT_NS: [MountNs; nsabi::MAX_NS] = [MountNs::new(); nsabi::MAX_NS];
+static mut PID_NS: [PidNs; nsabi::MAX_NS] = [PidNs::new(); nsabi::MAX_NS];
+static mut IPC_NS: [IpcNs; nsabi::MAX_NS] = [IpcNs::new(); nsabi::MAX_NS];
+static mut NS_PROC: [NsProc; NS_PROC_MAX] = [NsProc::new(); NS_PROC_MAX];
+static mut NS_BY_SLOT: [i16; NS_TASK_SLOTS] = [-1; NS_TASK_SLOTS];
+static NS_INIT: AtomicBool = AtomicBool::new(false);
+
+unsafe fn ns_init() {
+    if NS_INIT.load(Ordering::Acquire) {
+        return;
+    }
+    UTS_NS[0].used = true;
+    UTS_NS[0].refs = 1;
+    let name = nsabi::DEFAULT_NODENAME;
+    UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    MNT_NS[0].used = true;
+    MNT_NS[0].refs = 1;
+    PID_NS[0].used = true;
+    PID_NS[0].refs = 1;
+    PID_NS[0].next_pid = 1;
+    IPC_NS[0].used = true;
+    IPC_NS[0].refs = 1;
+    NS_INIT.store(true, Ordering::Release);
+}
+
+unsafe fn ns_alloc_uts() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !UTS_NS[i].used {
+            UTS_NS[i] = UtsNs::new();
+            UTS_NS[i].used = true;
+            UTS_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_mnt() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !MNT_NS[i].used {
+            MNT_NS[i] = MountNs::new();
+            MNT_NS[i].used = true;
+            MNT_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_pid() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !PID_NS[i].used {
+            PID_NS[i] = PidNs::new();
+            PID_NS[i].used = true;
+            PID_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_ipc() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !IPC_NS[i].used {
+            IPC_NS[i] = IpcNs::new();
+            IPC_NS[i].used = true;
+            IPC_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_entry_valid(e: &NsProc) -> bool {
+    if !e.used {
+        return false;
+    }
+    let Some(t) = sched::task_mut(e.raw_slot) else { return false };
+    (*t).used != 0
+        && (*t).abi == ABI_LINUX
+        && (*t).group_gen == e.gen
+        && (*t).tid == e.raw_tid
+}
+
+unsafe fn ns_lookup_slot(slot: u32) -> Option<*mut NsProc> {
+    if slot as usize >= NS_TASK_SLOTS {
+        return None;
+    }
+    let cached = NS_BY_SLOT[slot as usize];
+    if cached >= 0 {
+        let e = &mut NS_PROC[cached as usize] as *mut NsProc;
+        if ns_entry_valid(&*e) && (*e).raw_slot == slot {
+            return Some(e);
+        }
+        NS_BY_SLOT[slot as usize] = -1;
+    }
+    for i in 0..NS_PROC_MAX {
+        if ns_entry_valid(&NS_PROC[i]) {
+            if NS_PROC[i].raw_slot == slot {
+                NS_BY_SLOT[slot as usize] = i as i16;
+                return Some(&mut NS_PROC[i] as *mut NsProc);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_proc() -> Option<*mut NsProc> {
+    for i in 0..NS_PROC_MAX {
+        if !NS_PROC[i].used || !ns_entry_valid(&NS_PROC[i]) {
+            NS_PROC[i] = NsProc::new();
+            NS_PROC[i].used = true;
+            return Some(&mut NS_PROC[i] as *mut NsProc);
+        }
+    }
+    None
+}
+
+unsafe fn ns_pid_alloc(ns: u16) -> u32 {
+    if ns as usize >= nsabi::MAX_NS || !PID_NS[ns as usize].used {
+        return 0;
+    }
+    let mut v = PID_NS[ns as usize].next_pid;
+    if v == 0 {
+        v = 1;
+    }
+    PID_NS[ns as usize].next_pid = v.wrapping_add(1);
+    if PID_NS[ns as usize].next_pid == 0 {
+        PID_NS[ns as usize].next_pid = 1;
+    }
+    v
+}
+
+unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
+    ns_init();
+    if let Some(e) = ns_lookup_slot(slot) {
+        return Some(e);
+    }
+    let Some(t) = sched::task_mut(slot) else { return None };
+    if (*t).used == 0 || (*t).abi != ABI_LINUX {
+        return None;
+    }
+    let raw_tid = (*t).tid;
+    let raw_tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    let thread = (*t).thread != 0;
+    let parent = (*t).parent;
+
+    let mut ns_mnt = 0u16;
+    let mut ns_uts = 0u16;
+    let mut ns_pid = 0u16;
+    let mut ns_ipc = 0u16;
+    let mut pending = 0u16;
+    let mut local_tgid = raw_tgid;
+    let local_tid;
+
+    if thread {
+        // A CLONE_THREAD sibling joins the leader's namespaces and shares the
+        // leader's local TGID; it receives its own local TID.
+        let leader = match ns_lookup_slot(raw_tgid) {
+            Some(e) => Some(e),
+            None => ns_ensure_task(raw_tgid),
+        };
+        if let Some(l) = leader {
+            ns_mnt = (*l).ns_mnt;
+            ns_uts = (*l).ns_uts;
+            ns_pid = (*l).ns_pid;
+            ns_ipc = (*l).ns_ipc;
+            local_tgid = (*l).local_tgid;
+            pending = (*l).pending_pid;
+        }
+        if ns_pid != 0 {
+            let mut lt = ns_pid_alloc(ns_pid);
+            if lt == 0 {
+                lt = raw_tid;
+            }
+            local_tid = lt;
+        } else {
+            local_tid = raw_tid;
+        }
+    } else {
+        let parent_entry = if parent != 0 && parent != slot {
+            match ns_lookup_slot(parent) {
+                Some(e) => Some(e),
+                None => ns_ensure_task(parent),
+            }
+        } else {
+            None
+        };
+        if let Some(p) = parent_entry {
+            ns_mnt = (*p).ns_mnt;
+            ns_uts = (*p).ns_uts;
+            ns_pid = (*p).ns_pid;
+            ns_ipc = (*p).ns_ipc;
+            pending = (*p).pending_pid;
+        }
+        if pending != 0 {
+            ns_pid = pending;
+        }
+        if ns_pid != 0 {
+            let mut lt = ns_pid_alloc(ns_pid);
+            if lt == 0 {
+                lt = raw_tid;
+            }
+            local_tid = lt;
+            local_tgid = local_tid;
+        } else {
+            local_tid = raw_tid;
+            local_tgid = raw_tgid;
+        }
+    }
+
+    let e = ns_alloc_proc()?;
+    (*e).used = true;
+    (*e).thread = thread;
+    (*e).raw_slot = slot;
+    (*e).raw_tid = raw_tid;
+    (*e).raw_tgid = raw_tgid;
+    (*e).gen = gen;
+    (*e).local_tid = local_tid;
+    (*e).local_tgid = local_tgid;
+    (*e).ns_mnt = ns_mnt;
+    (*e).ns_uts = ns_uts;
+    (*e).ns_pid = ns_pid;
+    (*e).ns_ipc = ns_ipc;
+    (*e).pending_pid = pending;
+    NS_BY_SLOT[slot as usize] = ((e as usize - (&NS_PROC[0] as *const NsProc as usize))
+        / core::mem::size_of::<NsProc>()) as i16;
+    Some(e)
+}
+
+/// Called after a Linux fork/clone/vfork or a native->Linux spawn has installed
+/// all identity fields.  Registering eagerly keeps wait4/PID translation
+/// correct even if the child exits before its first syscall.
+pub unsafe fn ns_register_task(pid: u32) {
+    let _ = ns_ensure_task(pid);
+}
+
+unsafe fn ns_current_proc() -> Option<*mut NsProc> {
+    let t = sched::current();
+    if t.is_null() {
+        return None;
+    }
+    if (*t).abi != ABI_LINUX {
+        return None;
+    }
+    ns_ensure_task((*t).id)
+}
+
+unsafe fn ns_current_mnt() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_mnt).unwrap_or(0)
+}
+
+unsafe fn ns_current_uts() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_uts).unwrap_or(0)
+}
+
+unsafe fn ns_current_pidns() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_pid).unwrap_or(0)
+}
+
+fn ns_copy(src: &[u8], dst: &mut [u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+fn ns_component_match(path: &[u8], point: &[u8]) -> bool {
+    path.len() >= point.len()
+        && &path[..point.len()] == point
+        && (path.len() == point.len() || path[point.len()] == b'/')
+}
+
+/// Lexically normalize an absolute path.  Namespace mount points are compared
+/// this way; ordinary path resolution still lets the VFS resolve symlinks and
+/// `..` with POSIX semantics.
+fn ns_norm(path: &[u8], out: &mut [u8; NS_PATH_MAX]) -> Result<usize, i64> {
+    if path.is_empty() || path[0] != b'/' {
+        return Err(EINVAL as i64);
+    }
+    let mut len = 1usize;
+    out[0] = b'/';
+    let mut i = 1usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        let comp = &path[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            while len > 1 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 1 {
+                len -= 1;
+            }
+            continue;
+        }
+        let need = comp.len() + if len > 1 { 1 } else { 0 };
+        if len + need >= out.len() {
+            return Err(ENAMETOOLONG as i64);
+        }
+        if len > 1 {
+            out[len] = b'/';
+            len += 1;
+        }
+        out[len..len + comp.len()].copy_from_slice(comp);
+        len += comp.len();
+    }
+    Ok(len)
+}
+
+fn ns_write_root(id: u16, out: &mut [u8; 16]) -> usize {
+    // "/.ns" + decimal id, e.g. "/.ns7".  The initial namespace has no alias
+    // root and never calls this with id 0.
+    let mut buf = [0u8; 16];
+    buf[0] = b'/';
+    buf[1] = b'.';
+    buf[2] = b'n';
+    buf[3] = b's';
+    let mut pos = 4usize;
+    if id >= 10 {
+        buf[pos] = b'0' + (id / 10) as u8;
+        pos += 1;
+    }
+    buf[pos] = b'0' + (id % 10) as u8;
+    pos += 1;
+    out[..pos].copy_from_slice(&buf[..pos]);
+    pos
+}
+
+/// Translate a logical path into the VFS path for the calling mount namespace.
+unsafe fn ns_translate(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Result<usize, i64> {
+    let Some(cur) = ns_current_proc() else {
+        return Ok(ns_copy(path, out));
+    };
+    let ns = (*cur).ns_mnt;
+    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+        return Ok(ns_copy(path, out));
+    }
+    let mut best: Option<&NsMountEntry> = None;
+    let mut best_len = 0usize;
+    for e in MNT_NS[ns as usize].entries.iter() {
+        if !e.used {
+            continue;
+        }
+        let point = &e.point[..e.point_len as usize];
+        if ns_component_match(path, point) && point.len() > best_len {
+            best = Some(e);
+            best_len = point.len();
+        }
+    }
+    let Some(e) = best else {
+        return Ok(ns_copy(path, out));
+    };
+    if e.hide {
+        return Err(ENOENT as i64);
+    }
+    let real_len = e.real_len as usize;
+    let suffix = &path[best_len..];
+    if real_len + suffix.len() > out.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    out[..real_len].copy_from_slice(&e.real[..real_len]);
+    out[real_len..real_len + suffix.len()].copy_from_slice(suffix);
+    Ok(real_len + suffix.len())
+}
+
+/// Reverse of [`ns_translate`] for getcwd and proc-facing path reporting.
+unsafe fn ns_reverse_path(real: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> usize {
+    let Some(cur) = ns_current_proc() else {
+        return ns_copy(real, out);
+    };
+    let ns = (*cur).ns_mnt;
+    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+        return ns_copy(real, out);
+    }
+    let mut best: Option<&NsMountEntry> = None;
+    let mut best_len = 0usize;
+    for e in MNT_NS[ns as usize].entries.iter() {
+        if !e.used || e.hide {
+            continue;
+        }
+        let r = &e.real[..e.real_len as usize];
+        if ns_component_match(real, r) && r.len() > best_len {
+            best = Some(e);
+            best_len = r.len();
+        }
+    }
+    if let Some(e) = best {
+        let point = &e.point[..e.point_len as usize];
+        let suffix = &real[best_len..];
+        if point.len() + suffix.len() <= out.len() {
+            out[..point.len()].copy_from_slice(point);
+            out[point.len()..point.len() + suffix.len()].copy_from_slice(suffix);
+            return point.len() + suffix.len();
+        }
+    }
+    let mut root = [0u8; 16];
+    let root_len = ns_write_root(ns, &mut root);
+    if ns_component_match(real, &root[..root_len]) {
+        let suffix = &real[root_len..];
+        if suffix.is_empty() {
+            out[0] = b'/';
+            return 1;
+        }
+        if suffix.len() <= out.len() {
+            out[..suffix.len()].copy_from_slice(suffix);
+            return suffix.len();
+        }
+    }
+    ns_copy(real, out)
+}
+
+fn ns_namespace_name(kind: nsabi::NsKind, id: u16, out: &mut [u8; 32]) -> usize {
+    let name = kind.name().as_bytes();
+    let mut pos = ns_copy(name, out);
+    if pos + 3 <= out.len() {
+        out[pos] = b':';
+        pos += 1;
+        out[pos] = b'[';
+        pos += 1;
+        let mut tmp = [0u8; 8];
+        let mut n = 0usize;
+        let mut v = id;
+        if v == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 {
+                tmp[n] = b'0' + (v % 10) as u8;
+                n += 1;
+                v /= 10;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            if pos < out.len() {
+                out[pos] = tmp[n];
+                pos += 1;
+            }
+        }
+        if pos < out.len() {
+            out[pos] = b']';
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// Namespace index for a task, or None when the task is not a Linux task.
+unsafe fn ns_task_ns(pid: u32, kind: nsabi::NsKind) -> Option<u16> {
+    let e = ns_ensure_task(pid)?;
+    Some(match kind {
+        nsabi::NsKind::Mnt => (*e).ns_mnt,
+        nsabi::NsKind::Uts => (*e).ns_uts,
+        nsabi::NsKind::Pid => (*e).ns_pid,
+        nsabi::NsKind::Ipc => (*e).ns_ipc,
+    })
+}
+
+fn ns_sys_root() -> bool {
+    crate::cred::current().euid == 0
+}
+
+unsafe fn ns_clone_mounts(from: u16, to: u16) {
+    if from as usize >= nsabi::MAX_NS || to as usize >= nsabi::MAX_NS {
+        return;
+    }
+    MNT_NS[to as usize].entries = MNT_NS[from as usize].entries;
+    for e in MNT_NS[to as usize].entries.iter_mut() {
+        // Inherited mount objects are still owned by the namespace that
+        // created them.  A later unmount in this namespace must not detach
+        // them underneath the parent.
+        e.owned = false;
+    }
+}
+
+unsafe fn ns_clone_uts(from: u16, to: u16) {
+    if from as usize >= nsabi::MAX_NS || to as usize >= nsabi::MAX_NS {
+        return;
+    }
+    UTS_NS[to as usize].nodename = UTS_NS[from as usize].nodename;
+    UTS_NS[to as usize].domainname = UTS_NS[from as usize].domainname;
+}
+
+unsafe fn ns_unshare(flags: u64) -> i64 {
+    if flags & !nsabi::SUPPORTED_UNSHARE != 0 {
+        return EINVAL as i64;
+    }
+    if flags == 0 {
+        return 0;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    if flags & nsabi::CLONE_NEWNS != 0 {
+        let Some(id) = ns_alloc_mnt() else { return ENOSPC as i64 };
+        ns_clone_mounts((*cur).ns_mnt, id);
+        (*cur).ns_mnt = id;
+    }
+    if flags & nsabi::CLONE_NEWUTS != 0 {
+        let Some(id) = ns_alloc_uts() else { return ENOSPC as i64 };
+        ns_clone_uts((*cur).ns_uts, id);
+        (*cur).ns_uts = id;
+    }
+    if flags & nsabi::CLONE_NEWIPC != 0 {
+        let Some(id) = ns_alloc_ipc() else { return ENOSPC as i64 };
+        (*cur).ns_ipc = id;
+    }
+    if flags & nsabi::CLONE_NEWPID != 0 {
+        let Some(id) = ns_alloc_pid() else { return ENOSPC as i64 };
+        let parent = (*cur).ns_pid;
+        PID_NS[id as usize].parent = parent;
+        PID_NS[id as usize].level = if (parent as usize) < nsabi::MAX_NS {
+            PID_NS[parent as usize].level.saturating_add(1)
+        } else {
+            1
+        };
+        PID_NS[id as usize].next_pid = 1;
+        (*cur).pending_pid = id;
+    }
+    0
+}
+
+unsafe fn ns_setns(fd: i32, nstype: u64) -> i64 {
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    if nstype != 0
+        && nstype != nsabi::CLONE_NEWNS
+        && nstype != nsabi::CLONE_NEWUTS
+        && nstype != nsabi::CLONE_NEWIPC
+        && nstype != nsabi::CLONE_NEWPID
+    {
+        return EINVAL as i64;
+    }
+    let open = fd_open(fd);
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let raw = (*open).pipe as u8;
+    let kind_ok = (*open).kind == FD_NS;
+    fdtable::open_put(open);
+    if !kind_ok {
+        return EINVAL as i64;
+    }
+    let Some((kind, id)) = nsabi::decode_fd(raw) else { return EINVAL as i64 };
+    if nstype != 0 && nstype != kind.flag() {
+        return EINVAL as i64;
+    }
+    if id as usize >= nsabi::MAX_NS {
+        return EINVAL as i64;
+    }
+    let valid = match kind {
+        nsabi::NsKind::Mnt => MNT_NS[id as usize].used,
+        nsabi::NsKind::Uts => UTS_NS[id as usize].used,
+        nsabi::NsKind::Pid => PID_NS[id as usize].used,
+        nsabi::NsKind::Ipc => IPC_NS[id as usize].used,
+    };
+    if !valid {
+        return EINVAL as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    match kind {
+        nsabi::NsKind::Mnt => (*cur).ns_mnt = id as u16,
+        nsabi::NsKind::Uts => (*cur).ns_uts = id as u16,
+        nsabi::NsKind::Pid => (*cur).pending_pid = id as u16,
+        nsabi::NsKind::Ipc => (*cur).ns_ipc = id as u16,
+    }
+    0
+}
+
+fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i64> {
+    match fstype {
+        b"" | b"auto" | b"none" => Ok(None),
+        b"ferrumfs2" | b"ffs2" => Ok(Some(crate::mount::FsKind::FerrumFs2)),
+        b"ferrumfs" | b"ferrum" => Ok(Some(crate::mount::FsKind::FerrumFs)),
+        b"fat32" | b"vfat" | b"fat" => Ok(Some(crate::mount::FsKind::Fat32)),
+        _ => Err(ENODEV as i64),
+    }
+}
+
+unsafe fn ns_mount(
+    source: &[u8],
+    target: &[u8],
+    fstype: &[u8],
+    flags: u64,
+) -> i64 {
+    const MS_RDONLY: u64 = 1;
+    if flags & !MS_RDONLY != 0 {
+        return EINVAL as i64;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let mut norm = [0u8; NS_PATH_MAX];
+    let Ok(tlen) = ns_norm(target, &mut norm) else { return EINVAL as i64 };
+    let target = &norm[..tlen];
+    if target == b"/" {
+        return EINVAL as i64;
+    }
+    if target.starts_with(b"/proc") || target.starts_with(b"/dev") || target.starts_with(b"/.ns") {
+        return EINVAL as i64;
+    }
+    // Never mount on top of a private view: the alias tree would no longer
+    // correspond to a single logical path and unmount would be ambiguous.
+    let mut translated = [0u8; LINUX_PATH_MAX];
+    let Ok(tn) = ns_translate(target, &mut translated) else { return ENOENT as i64 };
+    if &translated[..tn] != target {
+        return EINVAL as i64;
+    }
+    let Some((src, snapshot)) = split_snapshot(source) else { return EINVAL as i64 };
+    if src.is_empty() {
+        return ENODEV as i64;
+    }
+    let Ok(src_str) = core::str::from_utf8(src) else { return EINVAL as i64 };
+    if src_str == "none" {
+        return ENODEV as i64;
+    }
+    let Ok(kind) = ns_kind_from_fstype(fstype) else { return ENODEV as i64 };
+    let volume = match crate::block::source_volume(src_str) {
+        Ok(v) => v,
+        Err(_) => return ENODEV as i64,
+    };
+    let rw = flags & MS_RDONLY == 0;
+    let cur_ns = ns_current_mnt();
+    let mut real = [0u8; NS_REAL_MAX];
+    let real_n;
+    if cur_ns == 0 {
+        if tn >= real.len() {
+            return ENAMETOOLONG as i64;
+        }
+        real[..tn].copy_from_slice(&translated[..tn]);
+        real_n = tn;
+    } else {
+        let mut root = [0u8; 16];
+        let rl = ns_write_root(cur_ns, &mut root);
+        if rl + tn >= real.len() {
+            return ENAMETOOLONG as i64;
+        }
+        real[..rl].copy_from_slice(&root[..rl]);
+        real[rl..rl + tn].copy_from_slice(&translated[..tn]);
+        real_n = rl + tn;
+    }
+    let Ok(real_str) = core::str::from_utf8(&real[..real_n]) else { return EINVAL as i64 };
+    // Materialize the mount point and any private alias parents first.
+    if unsafe { crate::vfs::mkdir_result(real_str) }.is_err() {
+        return ENOENT as i64;
+    }
+    let result = unsafe {
+        crate::vfs::mount_volume(volume, real_str, kind, rw, snapshot)
+    };
+    match result {
+        Ok(_) => {
+            if cur_ns != 0 {
+                if let Some(slot) = ns_free_mount_entry(cur_ns) {
+                    let e = &mut MNT_NS[cur_ns as usize].entries[slot];
+                    e.used = true;
+                    e.owned = true;
+                    e.hide = false;
+                    e.point_len = tlen as u8;
+                    e.point[..tlen].copy_from_slice(target);
+                    e.real_len = real_n as u8;
+                    e.real[..real_n].copy_from_slice(&real[..real_n]);
+                } else {
+                    let _ = unsafe { crate::vfs::umount(real_str) };
+                    return ENOSPC as i64;
+                }
+            }
+            0
+        }
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn split_snapshot(source: &[u8]) -> Option<(&[u8], Option<&str>)> {
+    if let Some(at) = source.iter().position(|&b| b == b'@') {
+        let base = &source[..at];
+        let name = core::str::from_utf8(&source[at + 1..]).ok()?;
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some((base, Some(name)))
+    } else {
+        Some((source, None))
+    }
+}
+
+unsafe fn ns_free_mount_entry(ns: u16) -> Option<usize> {
+    for (i, e) in MNT_NS[ns as usize].entries.iter().enumerate() {
+        if !e.used {
+            return Some(i);
+        }
+    }
+    None
+}
+
+unsafe fn ns_umount(target: &[u8], flags: u64) -> i64 {
+    if flags != 0 {
+        return EINVAL as i64;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let mut norm = [0u8; NS_PATH_MAX];
+    let Ok(tlen) = ns_norm(target, &mut norm) else { return EINVAL as i64 };
+    let target = &norm[..tlen];
+    let cur_ns = ns_current_mnt();
+    if cur_ns == 0 {
+        let Ok(s) = core::str::from_utf8(target) else { return EINVAL as i64 };
+        return match unsafe { crate::vfs::umount(s) } {
+            Ok(()) => 0,
+            Err(e) => crate::mount::errno(e),
+        };
+    }
+    let mut found: Option<usize> = None;
+    for (i, e) in MNT_NS[cur_ns as usize].entries.iter().enumerate() {
+        if e.used && !e.hide && &e.point[..e.point_len as usize] == target {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(i) = found else { return EINVAL as i64 };
+    // A nested private mount would become unreachable when its parent is
+    // hidden; Linux reports EBUSY for the same shape.
+    for e in MNT_NS[cur_ns as usize].entries.iter() {
+        if e.used && !e.hide {
+            let p = &e.point[..e.point_len as usize];
+            if p.len() > tlen && p.starts_with(target) && p[tlen] == b'/' {
+                return EBUSY as i64;
+            }
+        }
+    }
+    let e = MNT_NS[cur_ns as usize].entries[i];
+    let real_n = e.real_len as usize;
+    let mut shared = false;
+    for ns in 0..nsabi::MAX_NS {
+        if ns as u16 == cur_ns {
+            continue;
+        }
+        for other in MNT_NS[ns].entries.iter() {
+            if other.used && !other.hide && other.real_len as usize == real_n
+                && &other.real[..real_n] == &e.real[..real_n]
+            {
+                shared = true;
+                break;
+            }
+        }
+        if shared {
+            break;
+        }
+    }
+    if !e.owned || shared {
+        // Hiding is the only honest operation while another namespace still
+        // references the same underlying VFS mount.  The underlying directory
+        // is not exposed (this is not Linux's "reveal the covered directory").
+        MNT_NS[cur_ns as usize].entries[i].hide = true;
+        MNT_NS[cur_ns as usize].entries[i].owned = false;
+        return 0;
+    }
+    let Ok(real_str) = core::str::from_utf8(&e.real[..real_n]) else { return EINVAL as i64 };
+    match unsafe { crate::vfs::umount(real_str) } {
+        Ok(()) => {
+            MNT_NS[cur_ns as usize].entries[i] = NsMountEntry::new();
+            0
+        }
+        Err(err) => crate::mount::errno(err),
+    }
+}
+
+/// Open `/proc/<pid>/ns/<kind>` as a synthetic namespace handle.
+unsafe fn ns_open_file(path: &[u8], flags: u64) -> Option<i64> {
+    let Some((pid, kind)) = nsabi::parse_proc_ns_path(path) else { return None };
+    if flags as u32 & fdtable::O_ACCMODE != 0 {
+        return Some(EACCES as i64);
+    }
+    if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
+        return Some(EACCES as i64);
+    }
+    let target = if pid == nsabi::SELF_PID {
+        let t = sched::current();
+        if t.is_null() {
+            return Some(ESRCH as i64);
+        }
+        (*t).id
+    } else {
+        pid
+    };
+    let Some(id) = ns_task_ns(target, kind) else { return Some(ESRCH as i64) };
+    if id as usize >= nsabi::MAX_NS {
+        return Some(ENOENT as i64);
+    }
+    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let ce = flags & O_CLOEXEC != 0;
+    Some(install_kind(FD_NS, nsabi::encode_fd(kind, id as u8), 0, status, ce))
+}
+
+unsafe fn ns_readlink(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (pid, kind) = nsabi::parse_proc_ns_path(path)?;
+    let target = if pid == nsabi::SELF_PID {
+        let t = sched::current();
+        if t.is_null() {
+            return None;
+        }
+        (*t).id
+    } else {
+        pid
+    };
+    let id = ns_task_ns(target, kind)?;
+    let mut name = [0u8; 32];
+    let n = ns_namespace_name(kind, id, &mut name);
+    let copy = n.min(out.len());
+    out[..copy].copy_from_slice(&name[..copy]);
+    Some(copy)
+}
+
+unsafe fn ns_sethostname(value: &[u8], domain: bool) -> i64 {
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    if value.len() > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    let id = (*cur).ns_uts as usize;
+    if id >= nsabi::MAX_NS || !UTS_NS[id].used {
+        return EINVAL as i64;
+    }
+    if domain {
+        let field = &mut UTS_NS[id].domainname;
+        for b in field.iter_mut() {
+            *b = 0;
+        }
+        field[..value.len()].copy_from_slice(value);
+    } else {
+        let field = &mut UTS_NS[id].nodename;
+        for b in field.iter_mut() {
+            *b = 0;
+        }
+        field[..value.len()].copy_from_slice(value);
+    }
+    0
+}
+
+unsafe fn ns_getpid() -> i64 {
+    match ns_current_proc() {
+        Some(e) => (*e).local_tgid as i64,
+        None => sched::current_tgid() as i64,
+    }
+}
+
+unsafe fn ns_gettid() -> i64 {
+    match ns_current_proc() {
+        Some(e) => (*e).local_tid as i64,
+        None => sched::current_tid() as i64,
+    }
+}
+
+unsafe fn ns_getppid() -> i64 {
+    let t = sched::current();
+    if t.is_null() {
+        return 0;
+    }
+    let raw = (*t).parent;
+    if raw == 0 {
+        return 0;
+    }
+    let cur_ns = ns_current_pidns();
+    if let Some(p) = ns_lookup_slot(raw) {
+        if (*p).ns_pid == cur_ns {
+            return (*p).local_tgid as i64;
+        }
+        if cur_ns != 0 {
+            return 0;
+        }
+    }
+    if cur_ns == 0 {
+        raw as i64
+    } else {
+        0
+    }
+}
+
+/// Translate a pid in the caller's PID namespace to a raw task slot.
+unsafe fn ns_local_to_raw_pid(local: u32) -> Option<u32> {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return Some(local);
+    }
+    for e in NS_PROC.iter() {
+        if ns_entry_valid(e)
+            && !e.thread
+            && e.ns_pid == ns
+            && e.local_tgid == local
+        {
+            return Some(e.raw_tgid);
+        }
+    }
+    None
+}
+
+/// Translate a raw task slot to a pid in the caller's PID namespace.
+/// Local PID/TID for a just-created task slot.  Fork-like children and clone
+/// siblings return the local ID, not the raw scheduler slot.
+unsafe fn ns_local_tid_of(raw_slot: u32) -> u32 {
+    match ns_lookup_slot(raw_slot) {
+        Some(e) => (*e).local_tid,
+        None => raw_slot,
+    }
+}
+
+/// The ID of a just-created child as seen in the caller's PID namespace.
+/// A caller that unshared CLONE_NEWPID remains in its old namespace and sees
+/// the child's raw slot (the initial-namespace PID); a caller already in the
+/// same namespace sees the child's local ID.
+unsafe fn ns_child_id_in_caller(raw_slot: u32) -> u32 {
+    let cur = ns_current_pidns();
+    match ns_lookup_slot(raw_slot) {
+        Some(e) if (*e).ns_pid == cur => (*e).local_tid,
+        _ => raw_slot,
+    }
+}
+
+unsafe fn ns_raw_to_local_pid(raw: u32) -> u32 {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return raw;
+    }
+    if let Some(e) = ns_lookup_slot(raw) {
+        if (*e).ns_pid == ns {
+            return (*e).local_tgid;
+        }
+    }
+    raw
+}
+
+/// Translate a local thread id to `(raw tid, raw tgid, raw task slot)`.
+unsafe fn ns_local_to_raw_tid(local: u32) -> Option<(u32, u32, u32)> {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return None;
+    }
+    for e in NS_PROC.iter() {
+        if ns_entry_valid(e) && e.ns_pid == ns && e.local_tid == local {
+            return Some((e.raw_tid, e.raw_tgid, e.raw_slot));
+        }
+    }
+    None
+}
+
+unsafe fn ns_uname_nodename(out: &mut [u8; 65]) {
+    let id = ns_current_uts() as usize;
+    if id < nsabi::MAX_NS && UTS_NS[id].used {
+        out.copy_from_slice(&UTS_NS[id].nodename);
+    } else {
+        out[..nsabi::DEFAULT_NODENAME.len()].copy_from_slice(nsabi::DEFAULT_NODENAME);
+    }
+}
+
+unsafe fn ns_uname_domain(out: &mut [u8; 65]) {
+    let id = ns_current_uts() as usize;
+    if id < nsabi::MAX_NS && UTS_NS[id].used {
+        out.copy_from_slice(&UTS_NS[id].domainname);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // ABI gate: native tasks may not reach the Linux table, even though
@@ -14030,6 +15372,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         40 => sys_sendfile(regs),
         23 => sys_select(regs),
         270 => sys_pselect6(regs),
+        272 => sys_unshare(regs),
         22 => {
             let saved = regs.rsi;
             regs.rsi = 0;
@@ -14066,6 +15409,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         138 => sys_fstatfs(regs),
         162 => sys_sync(regs),
         306 => sys_syncfs(regs),
+        165 => sys_mount(regs),
+        166 => sys_umount2(regs),
+        170 => sys_sethostname(regs),
+        171 => sys_setdomainname(regs),
         90 => sys_chmod(regs),
         91 => sys_fchmod(regs),
         92 => sys_chown(regs),
@@ -14154,19 +15501,19 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         9 => sys_mmap(regs),
         10 => sys_mprotect(regs),
         12 => sys_brk(regs),
-        39 => sched::current_tgid() as i64, // getpid
+        39 => unsafe { ns_getpid() }, // getpid
         63 => sys_uname(regs),
         221 => sys_fadvise(regs),
         247 => sys_waitid(regs),
         285 => sys_fallocate(regs),
         109 => sys_setpgid(regs),
-        110 => unsafe { (*sched::current()).parent as i64 }, // getppid
+        110 => unsafe { ns_getppid() }, // getppid
         111 => unsafe { sched::get_pgid(sched::current_tgid()) as i64 },
         112 => sys_setsid(regs),
         121 => sys_getpgid(regs),
         124 => sys_getsid(regs),
         131 => sys_sigaltstack(regs),
-        186 => sched::current_tid() as i64, // gettid
+        186 => unsafe { ns_gettid() }, // gettid
         202 => sys_futex(regs),
         203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
@@ -14178,6 +15525,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         145 => sys_sched_getscheduler(regs),
         299 => sys_recvmmsg(regs),
         307 => sys_sendmmsg(regs),
+        308 => sys_setns(regs),
         309 => sys_getcpu(regs),
         324 => sys_membarrier(regs),
         332 => sys_statx(regs),

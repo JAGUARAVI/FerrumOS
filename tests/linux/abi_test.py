@@ -382,6 +382,13 @@ def main() -> int:
              "-o", gapprobe],
             check=True,
         )
+        nsprobe = os.path.join(work, "nsprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "ns_probe.c"),
+             "-o", nsprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -418,6 +425,7 @@ def main() -> int:
             (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
+            (nsprobe, "/bin/nsprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -939,6 +947,33 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
                 failures.append("ABI gap probe did not exit 0")
 
+            # Namespace milestone: UTS/mount/PID/IPC unshare, setns, private
+            # mount views, nodename isolation and PID translation.
+            q.send("linux /disk/bin/nsprobe")
+            out_ns = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_ns)
+            for marker in (
+                b"NS-BASE-OK", b"NS-NSFD-OK", b"NS-NEG-OK",
+                b"NS-UTS-CHILD-OK", b"NS-UTS-INHERIT-OK",
+                b"NS-UTS-PARENT-OK", b"NS-SETNS-UTS-OK",
+                b"NS-SETNS-UTS-RESTORE-OK", b"NS-MNT-CHILD-OK",
+                b"NS-MNT-PARENT-OK", b"NS-SETNS-MNT-OK",
+                b"NS-SETNS-MNT-RESTORE-OK", b"NS-MNT-UMOUNT-OK",
+                b"NS-IPC-DIFF-OK", b"NS-IPC-OK", b"NS-PID-CALLER-OK",
+                b"NS-PID-CHILD-OK", b"NS-PID-GRAND-OK", b"NS-PID-WAIT-OK",
+                b"NS-PID-KILL-OK", b"NS-PID-PARENT-OK", b"NS-PROBE-OK",
+            ):
+                if marker not in out_ns:
+                    failures.append(
+                        "namespace probe: " + marker.decode() + " missing; got:\n"
+                        + out_ns.decode("utf-8", "replace")[-2500:])
+            if b"NS-FAIL" in out_ns or b"NS-PROBE-FAILED" in out_ns:
+                failures.append(
+                    "namespace probe reported a failure; got:\n"
+                    + out_ns.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_ns):
+                failures.append("namespace probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -1079,6 +1114,7 @@ def main() -> int:
     print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
     print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
     print("  PASS sendmmsg/recvmmsg: 2-message batch, msg_len, EBADF, vlen EINVAL")
+    print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

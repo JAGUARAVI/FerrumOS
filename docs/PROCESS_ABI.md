@@ -4,10 +4,11 @@
 > paging/COW work and the later epoll/PTY/waitid changes. Where it says "no COW
 > or demand paging", "epoll is level-triggered only", "no rusage/waitid" or "no
 > tty job control", `docs/LINUX_ABI.md`, `docs/DEMAND_PAGING.md` and the tests
-> are current. This milestone adds `rseq(334)` registration and the
+> are current. This milestone adds `rseq(334)` registration, the
 > SCHED_OTHER-only `sched_getparam(143)`/`sched_getscheduler(145)`/
-> `sched_setparam(142)`/`sched_setscheduler(144)` family; the exact contracts
-> and limits are in `docs/LINUX_ABI.md`.
+> `sched_setparam(142)`/`sched_setscheduler(144)` family, and a bounded
+> mount/UTS/PID/IPC namespace layer (`unshare`, `setns`, `mount`, `umount2`,
+> `sethostname`); the exact contracts and limits are in `docs/LINUX_ABI.md`.
 
 This documents the process model added on top of the A26 relocated kernel and
 the A30 dynamic, refcounted fd table. It is explicit about what is tested and
@@ -15,8 +16,10 @@ what remains missing.
 
 Tested by:
 
-- `make test-linux` — ABI (static/PIE/glibc/ld.so), dynamic fd-table gate and
-  the 129-check A22/A30 IPC gate (AF_UNIX, SCM_RIGHTS, memfd, PTY, poll).
+- `make test-linux` — ABI (static/PIE/glibc/ld.so), dynamic fd-table gate,
+  the 129-check A22/A30 IPC gate (AF_UNIX, SCM_RIGHTS, memfd, PTY, poll) and
+  the namespace probe (`tests/linux/ns_probe.c`: mount/UTS/PID/IPC isolation,
+  `setns`, PID translation).
 - `make test-threads` — static glibc pthreads, clone/futex/TLS/condvar.
 - `python3 tests/linux/process_test.py` — static C `fork`/`wait4`/`WNOHANG`/
   memfd-fork, `pipe2`+`dup2`, static `execve`, close-on-exec across exec,
@@ -47,6 +50,37 @@ CLOEXEC flags) and each `OpenFile` takes another reference, so `dup`, fork and
 `SCM_RIGHTS` all share offsets exactly like Linux. `execve` instead uses
 `copy_for_spawn`, which skips CLOEXEC entries and clears the per-descriptor
 flags. `close_range(CLOSE_RANGE_UNSHARE)` makes a private copy first.
+
+## Namespaces and PID translation
+
+A Linux task group has mount, UTS, PID and IPC namespace membership. Records
+are static and bounded (12 per kind); `unshare(CLONE_NEWNS|NEWUTS|NEWPID|
+NEWIPC)` clones the relevant view and `setns(fd, kind)` joins one through a
+synthetic `/proc/<pid>/ns/<kind>` descriptor. Only `euid == 0` may unshare or
+join; there is no user namespace.
+
+* **UTS** — nodename/domainname are per-namespace copies. `uname` reads the
+  caller's copy; `sethostname`/`setdomainname` write it.
+* **PID** — `unshare(CLONE_NEWPID)` only affects subsequent children. The
+  first child receives local PID 1, the next local PID 2, and clone siblings
+  receive local TIDs from the same counter. `getpid`, `getppid`, `gettid`,
+  `wait4`, `waitid`, `kill`, `tgkill` and `pidfd_open` translate local IDs to
+  raw scheduler slots. A parent outside the namespace is invisible to
+  `getppid` (returns 0). Namespace-init reaping/kill-on-exit, per-namespace
+  `/proc`, namespace-local process groups/sessions and cross-namespace signal
+  lookup are not implemented.
+* **Mount** — a private table of up to 8 overrides per namespace. Non-initial
+  namespaces mount block devices under an internal `/.ns<N>` alias tree and
+  translate logical paths at syscall entry; `umount2` detaches only
+  namespace-owned mounts and may hide a path shared with another namespace.
+  There is no bind/tmpfs/proc mount, mount propagation or namespace-aware
+  `/proc/self/mounts`. Absolute symlink targets are resolved by the shared VFS.
+* **IPC** — a namespace identity exists for future System V IPC objects, but
+  no SysV IPC syscall is live, so no object isolation is claimed yet.
+
+`tests/linux/ns_probe.c` observes isolation from both parent and child and
+checks the negative errors. `/proc` continues to report raw task IDs; only the
+syscall return values above are namespace-local.
 
 ## fork-like clone and vfork
 
