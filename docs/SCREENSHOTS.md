@@ -86,3 +86,13 @@ Real host GTK3 and GTK4 windows rendered on BIOS and UEFI through the shipped
 
 Reproduce: `make test-gtk`. This proves toolkit windows, not Firefox/WebKit,
 X11, D-Bus/portals or EGL/GBM.
+
+## Wayland subcompositors
+
+`wl_subcompositor`/`wl_subsurface` composite 64x64 shm children over a
+640x480 parent with sync/desync, stack ordering and destroy. The same test now
+also proves real clipboard and drag-and-drop payloads.
+
+![Wayland subsurface](screenshot-wayland-subsurface.png)
+
+Reproduce: `make test-wayland`.

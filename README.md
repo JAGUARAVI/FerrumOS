@@ -535,6 +535,9 @@ These are real and verified against the code; do not assume otherwise.
 * **GPU M1.** virtio-gpu feature/capset probing, a bounded GEM allocator,
   KMS scanout and one verified virgl 3D clear path (`make test-gpu`). There is
   no GBM/EGL/GLES/Vulkan API or render node yet.
+* **Wayland subcompositors and clipboard.** `wl_subcompositor`/`wl_subsurface`
+  stacks, desync and destroy, plus real `wl_data_device` clipboard/DnD
+  payloads (`make test-wayland`).
 * **GTK3/GTK4 toolkit windows.** Real GTK windows render on BIOS and UEFI
   through the shipped Wayland compositor (`make test-gtk`); this is a toolkit
   proof, not Firefox/WebKit or X11 parity.
