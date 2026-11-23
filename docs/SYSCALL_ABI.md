@@ -61,43 +61,69 @@ at `USER_VDSO_BASE = USER_BASE + 64 MiB - 4 KiB`. The kernel maps it with
 missing page is never a valid state: spawn fails with `ENOMEM` instead.
 
 ```c
-struct NativeVdso {             // 120 bytes used of a 4096-byte page
-    u64 magic_version;          // 0x0000_0002_4653_5246 ("FRSF", version 2)
+struct NativeVdso {             // 160 bytes used of a 4096-byte page
+    u64 magic_version;          // 0x0000_0003_4653_5246 ("FRSF", version 3)
     u32 pid;
     u32 ppid;
     u32 uid;                    // effective uid (cred.euid)
     u32 gid;                    // effective gid (cred.egid)
-    u64 uptime_ms;              // anchor-derived monotonic milliseconds
+    u64 uptime_ms;              // raw PIT milliseconds at the refresh
     u64 ticks;                  // PIT ticks since boot (HZ = 1000)
     u64 tsc_hz;                 // calibrated TSC frequency
-    u64 tsc_at_update;          // TSC sample paired with the two bases below
-    u64 mono_ns_at_update;      // monotonic ns at tsc_at_update
-    u64 real_ns_at_update;      // wall-clock ns at tsc_at_update
-    u64 _reserved[6];
+    u64 tsc_at_update;          // TSC sample paired with the bases below
+    u64 mono_ns_at_update;      // monotonic anchor ns at tsc_at_update
+    u64 real_ns_at_update;      // wall-clock anchor ns at tsc_at_update
+    u64 pit_ns_at_update;       // raw PIT ns at the refresh (diagnostic)
+    u64 ns_per_tsc_q32;         // Q32 ns per TSC tick = (1e9 << 32) / tsc_hz
+    u64 slew_q32;               // Q32 rate multiplier = (1e6 + ppm) << 32 / 1e6
+    i64 slew_ppm;               // signed rate correction in ppm (diagnostic)
+    u64 extrap_max_ns;          // per-read extrapolation cap (20 ms)
+    u64 lead_max_ns;            // anchor-vs-PIT lead cap (100 ms)
+    u64 seq;                    // seqlock: odd while a refresh is in flight
+    u64 _reserved[4];
 };
 ```
 
 The page is filled at task creation (`user::spawn`/`exec` -> `publish_vdso`)
-and refreshed by `user::vdso_refresh()` on every context switch.  The
-nanosecond fields are PIT/RTC milliseconds scaled by 1,000,000, so they share
-the Linux ABI's time source and a ring-3 read never needs a trap.  Between
-switches the value is a snapshot (accuracy is one scheduling quantum, the
-same order as the 1 kHz PIT); `tsc_at_update`/`tsc_hz` are published for
-callers that choose to extrapolate, but `userlib` does not: under QEMU TCG a
-host preemption advances the TSC while PIT ticks are lost, so TSC
-extrapolation would run ahead of the kernel clock.  `pid`/`ppid`/`uid`/`gid`
-are fixed for the lifetime of a native task; `exec` re-publishes the page and
-version 1 pages remain readable.  New binaries fall back to
-`SYS_TICKS`/`SYS_CLOCK_GETTIME` when the magic is not version 2.
+and refreshed by `user::vdso_refresh()` on every context switch.  Version 3
+publishes an **anchor plus a rate** instead of a frozen snapshot:
+
+```
+mono_ns = mono_ns_at_update
+        + min( (rdtsc - tsc_at_update) * ns_per_tsc_q32 * slew_q32 >> 64,
+               extrap_max_ns )
+real_ns = real_ns_at_update + the same TSC delta
+```
+
+`mono_ns_at_update` is advanced by the TSC delta at each refresh, clamped so
+it never regresses and never lags the PIT clock, and capped at
+`pit_ns + lead_max_ns` so a TCG host pause cannot make the native clock
+diverge arbitrarily from the kernel's own PIT time base.  `real_ns_at_update`
+is re-anchored to the RTC/PIT wall clock at each refresh (so an explicit
+`ntp` step is visible).  `slew_ppm` is a bounded rate correction derived from
+the measured PIT-vs-TSC interval: it is clamped to +/-5 % and changes by at
+most 0.1 % per refresh, which keeps the clock effectively non-decreasing.
+`seq` is a seqlock (odd while updating), so a ring-3 reader retries instead
+of consuming a torn anchor/rate pair.  The result has TSC resolution
+(sub-millisecond, typically tens of nanoseconds) between context switches,
+while `SYS_CLOCK_GETTIME` reads the same page and formula.
+
+`pid`/`ppid`/`uid`/`gid` are fixed for the lifetime of a native task; `exec`
+re-publishes the page.  Version 2 pages remain readable (they stop at
+`real_ns_at_update` and are treated as PIT snapshots), and version 1 pages
+remain readable for pid/ppid/uid/gid.  A page with an unknown magic falls
+back to `SYS_TICKS`/`SYS_CLOCK_GETTIME`.
 
 `getpid`, `getppid`, `getuid`, `getgid`, `uptime`, `clock_monotonic_ns` and
 `clock_realtime_ns` in `user/userlib.rs` read this page and validate
-`magic_version` first; a page with an unknown magic falls back to the trap
-syscall.  `uid`/`gid` are the task's effective credentials (version 2; the
-version 1 page always carried zero).  The `ticks()` wrapper returns a raw
-ring-3 `rdtsc` (exactly the value `SYS_TICKS` returns) and only reads the
-page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
-`tsc_hz` lets programs convert TSC deltas to time without `SYS_INFO`.
+`magic_version` first.  `uid`/`gid` are the task's effective credentials
+(version 2+; the version 1 page always carried zero).  The `ticks()` wrapper
+returns a raw ring-3 `rdtsc` (exactly the value `SYS_TICKS` returns) and only
+reads the page to validate it; the page's own `ticks` field is the 1 kHz PIT
+counter.  `tsc_hz` lets programs convert TSC deltas to time without
+`SYS_INFO`.  `SYS_UPTIME` remains the raw PIT millisecond counter, so a
+program that needs the scheduler's own time base should use it instead of
+`uptime()`.
 
 ## Syscalls
 
@@ -183,6 +209,9 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 77 | clock_gettime | clockid (0=realtime, 1=monotonic), `timespec*` (16 bytes) | 0 / negative errno |
 | 78 | readv | fd, `iovec*` (16 bytes each), count (max 8) | bytes / negative errno |
 | 79 | writev | fd, `iovec*` (16 bytes each), count (max 8) | bytes / negative errno |
+| 80 | pollset_register | `pollfd*` (8 bytes each), count (1..64), flags (0) | handle >= 0 / negative errno |
+| 81 | pollset_wait | handle, `u16*` revents, count, timeout_ms | ready count / negative errno |
+| 82 | pollset_free | handle | 0 / negative errno |
 
 `ioctl` is one syscall (58).  It dispatches on the descriptor kind: PTY
 termios/job-control commands, `EVIOC*` for `/dev/input/event*`, the bounded
@@ -193,15 +222,32 @@ dispatches on fd kind.  Wire layouts, common structs, the capability matrix
 and non-claims are in `docs/NATIVE_IPC.md`; terminal structs and job control
 are in `docs/NATIVE_TERMINAL.md`.
 
-`clock_gettime` (77), `readv` (78) and `writev` (79) are native-table
-additions; the Linux ABI table is unchanged and Linux `readv`/`writev` (19/20)
-keep their own implementation.  Native `iovec` is `{ u64 base; u64 len; }`;
-the kernel validates every base/len against the native user window, accepts
-at most eight vectors and 1 MiB per vector.  `writev` writes each vector to
-completion unless an error occurs; `readv` stops after a short read, matching
-POSIX stream semantics.  `clock_gettime` reports the PIT/RTC millisecond
-value (the vDSO is the high-resolution path); `tv_nsec` is therefore always a
-multiple of 1,000,000.
+`clock_gettime` (77), `readv` (78), `writev` (79) and the registered poll
+sets (80-82) are native-table additions; the Linux ABI table is unchanged and
+Linux `readv`/`writev` (19/20) keep their own implementation.  Native
+`iovec` is `{ u64 base; u64 len; }`; the kernel validates every base/len
+against the native user window, accepts at most eight vectors and 1 MiB per
+vector.  `writev` writes each vector to completion unless an error occurs;
+`readv` stops after a short read, matching POSIX stream semantics.
+`clock_gettime` reads the task's v3 vDSO anchor and applies the same
+TSC/slew extrapolation as ring-3 code, so `tv_nsec` has sub-millisecond
+resolution and agrees with `clock_monotonic_ns`/`clock_realtime_ns`; a task
+without a published v3 page falls back to the PIT/RTC millisecond value.
+
+`SYS_POLL` (76) snapshots the whole `pollfd` array once at entry and writes
+`revents` back in 64-entry chunks; a blocking call does not re-read user
+memory on every wakeup.  `pollset_register` (80) takes the same 8-byte
+`pollfd` layout with `1..=64` descriptors, resolves each descriptor once and
+returns a per-address-space handle carrying a generation token.  Handles are
+not inherited by `spawn` and are destroyed by `exec` and task exit (the
+address space owns them); a handle presented by another process is `EINVAL`.
+`pollset_wait` (81) evaluates the registered descriptors and writes one
+little-endian `u16` per entry; a descriptor closed or reused after
+registration reports `POLLNVAL` (the kernel stores the open-file generation,
+not just the descriptor number).  `pollset_free` (82) releases the slot; a
+stale handle returns `EINVAL`.  Four sets per process is the current bound;
+`pollset_register` returns `ENOMEM` when all are in use.  The native poll
+path is independent of Linux `poll`/`epoll`.
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_NOCTTY=0x100`, `O_TRUNC=0x200`,

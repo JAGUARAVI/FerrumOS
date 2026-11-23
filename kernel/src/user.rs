@@ -6,6 +6,14 @@ use crate::sched;
 use crate::vfs;
 use crate::vmm;
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Physical address of the current task's vDSO page, maintained by
+/// `vdso_refresh` (the context-switch path) so `SYS_CLOCK_GETTIME` does not
+/// repeat a page-table walk.  Zero for kernel/Linux tasks and before the
+/// first refresh.  Native ring-3 tasks are BSP-pinned, but the value is
+/// atomic because the refresh runs from the scheduler path.
+static CURRENT_VDSO_PA: AtomicU64 = AtomicU64::new(0);
 
 pub const USER_BASE: u64 = 0x0000_0100_0000_0000; // 1 TiB, PML4 index 2
 pub const USER_LIMIT: u64 = USER_BASE + 64 * 1024 * 1024;
@@ -28,18 +36,41 @@ pub const EXEC_MAX_STRING_LEN: usize = 4096;
 /// it.  The `syscall`/`int 0x80` fast wrappers in `user/userlib.rs`
 /// read pid/ppid/uptime from here without trapping.
 pub const USER_VDSO_BASE: u64 = USER_BASE + 0x03FF_F000;
-pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0002_4653_5246; // "FRSF", version 2
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0003_4653_5246; // "FRSF", version 3
+
+/// Longest ring-3 extrapolation from one anchor.  A native task is normally
+/// refreshed by the timer/scheduler every few milliseconds; this cap only
+/// matters when the guest is starved by the host (TCG) and keeps a stale
+/// anchor from producing an unbounded forward jump.
+pub const VDSO_EXTRAP_MAX_NS: u64 = 20_000_000;
+/// Maximum distance the published monotonic anchor may lead the PIT clock.
+/// The anchor is advanced by TSC deltas (so it keeps real time across a TCG
+/// host preemption where PIT ticks are lost) but is clamped to this bound so
+/// a native clock can never diverge arbitrarily from the kernel's own PIT
+/// time base.
+pub const VDSO_LEAD_MAX_NS: u64 = 100_000_000;
+/// Bounded rate correction against the PIT reference: +/-5 %.
+const VDSO_SLEW_LIMIT_PPM: i64 = 50_000;
+/// Maximum correction change per refresh: 0.1 %.  A rate change therefore
+/// moves the clock by at most 0.1 % of one scheduling quantum (~10 us on a
+/// 10 ms quantum), which keeps `CLOCK_MONOTONIC` effectively non-decreasing.
+const VDSO_SLEW_STEP_PPM: i64 = 1_000;
 
 /// Layout shared with `user/userlib.rs` (`NativeVdso`).  Keep the two
 /// definitions and `docs/SYSCALL_ABI.md` in sync.
 ///
-/// Version 2 publishes the real effective uid/gid and the PIT/RTC clock in
-/// nanoseconds.  The nanosecond fields are refreshed with `uptime_ms` on
-/// every context switch (the PIT is the time source the Linux ABI also uses),
-/// so a ring-3 read never needs a trap.  A TSC anchor is published for
-/// callers that want sub-tick extrapolation, but the kernel does not require
-/// it: TCG host preemption advances the TSC while PIT ticks are lost, so the
-/// PIT pair is the authoritative value for both ABIs.
+/// Version 3 keeps every version-2 field at its old offset and adds a
+/// TSC-extrapolated clock: the kernel publishes a PIT/RTC-anchored pair
+/// (`mono_ns_at_update`, `real_ns_at_update`) together with the TSC sample
+/// they were taken at, a Q32 nanoseconds-per-TSC-tick multiplier, a bounded
+/// slew multiplier and an extrapolation cap.  Ring 3 (and the native
+/// `SYS_CLOCK_GETTIME`) compute `anchor + min(dt_tsc * rate * slew, cap)`,
+/// so the clock has sub-millisecond resolution without a trap while the
+/// anchor is re-derived from the PIT/RTC at every context switch.
+///
+/// `seq` is a seqlock: the writer stores an odd value before updating and an
+/// even value afterwards.  Readers retry when the value changes or is odd,
+/// so a context switch cannot produce a torn timestamp pair.
 #[repr(C)]
 pub struct Vdso {
     pub magic_version: u64,
@@ -53,7 +84,35 @@ pub struct Vdso {
     pub tsc_at_update: u64,
     pub mono_ns_at_update: u64,
     pub real_ns_at_update: u64,
-    pub _reserved: [u64; 6],
+    /// Raw PIT nanoseconds at the last refresh (drift reference/diagnostic).
+    pub pit_ns_at_update: u64,
+    /// Q32 nanoseconds per TSC tick (`(1e9 << 32) / tsc_hz`).
+    pub ns_per_tsc_q32: u64,
+    /// Q32 slew multiplier (`((1e6 + slew_ppm) << 32) / 1e6`).
+    pub slew_q32: u64,
+    /// Signed rate correction in ppm (diagnostic; `slew_q32` is authoritative).
+    pub slew_ppm: i64,
+    pub extrap_max_ns: u64,
+    pub lead_max_ns: u64,
+    /// Seqlock counter: odd while a refresh is in progress.
+    pub seq: u64,
+    pub _reserved: [u64; 4],
+}
+
+#[inline(always)]
+fn mul_q32(value: u64, q32: u64) -> u64 {
+    ((value as u128 * q32 as u128) >> 32) as u64
+}
+
+fn ns_per_tsc_q32(hz: u64) -> u64 {
+    if hz < 1_000 {
+        return 0;
+    }
+    ((1_000_000_000u128 << 32) / hz as u128) as u64
+}
+
+fn slew_q32(ppm: i64) -> u64 {
+    ((((1_000_000 + ppm) as u128) << 32) / 1_000_000) as u64
 }
 
 unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) {
@@ -61,21 +120,131 @@ unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) {
     // is writable even though the user PTE is read-only (CR0.WP applies to
     // the PTE actually used, and the user mapping is a different one).
     let v = pa as *mut Vdso;
-    let mono_ms = crate::pit::uptime_ms();
-    (*v).magic_version = VDSO_MAGIC_VERSION;
-    (*v).pid = pid;
-    (*v).ppid = ppid;
-    (*v).uid = uid;
-    (*v).gid = gid;
-    (*v).uptime_ms = mono_ms;
-    (*v).ticks = crate::pit::ticks();
-    (*v).tsc_hz = crate::pit::tsc_hz();
-    (*v).tsc_at_update = crate::cpu::read_tsc();
-    (*v).mono_ns_at_update = mono_ms.saturating_mul(1_000_000);
-    (*v).real_ns_at_update = crate::rtc::unix_ms().saturating_mul(1_000_000);
-    for r in (*v)._reserved.iter_mut() {
-        *r = 0;
+    let tsc = crate::cpu::read_tsc();
+    let pit_ns = crate::pit::uptime_ms().saturating_mul(1_000_000);
+    let real_ns = crate::rtc::unix_ms().saturating_mul(1_000_000);
+    let hz = crate::pit::tsc_hz();
+    let q32 = ns_per_tsc_q32(hz);
+
+    let prev_seq = ptr::read_volatile(ptr::addr_of!((*v).seq));
+    let initialized = ptr::read_volatile(ptr::addr_of!((*v).magic_version)) == VDSO_MAGIC_VERSION;
+    let mut slew_ppm = 0i64;
+    let mut mono_ns = pit_ns;
+    if initialized {
+        let prev_tsc = ptr::read_volatile(ptr::addr_of!((*v).tsc_at_update));
+        let prev_mono = ptr::read_volatile(ptr::addr_of!((*v).mono_ns_at_update));
+        let prev_pit = ptr::read_volatile(ptr::addr_of!((*v).pit_ns_at_update));
+        let prev_slew = ptr::read_volatile(ptr::addr_of!((*v).slew_ppm));
+        let dt_ticks = tsc.wrapping_sub(prev_tsc);
+        let dt_ns = mul_q32(dt_ticks, q32);
+        if dt_ns >= 250_000 {
+            // One PIT millisecond is the quantisation floor; sample only
+            // when the interval is long enough for the ratio to mean
+            // something.  The correction is clamped and slewed so a single
+            // preempted refresh cannot jump the clock.
+            let pit_dt = pit_ns.saturating_sub(prev_pit);
+            let err = pit_dt as i64 - dt_ns as i64;
+            let inst = (err.saturating_mul(1_000_000) / dt_ns as i64)
+                .clamp(-VDSO_SLEW_LIMIT_PPM, VDSO_SLEW_LIMIT_PPM);
+            slew_ppm = (prev_slew
+                + (inst - prev_slew).clamp(-VDSO_SLEW_STEP_PPM, VDSO_SLEW_STEP_PPM))
+                .clamp(-VDSO_SLEW_LIMIT_PPM, VDSO_SLEW_LIMIT_PPM);
+        } else {
+            slew_ppm = prev_slew;
+        }
+        let advance = mul_q32(dt_ns, slew_q32(slew_ppm));
+        let cont = prev_mono.saturating_add(advance);
+        // Never regress, never lag the PIT clock, and bound how far the
+        // anchor may lead it after a TCG host pause.
+        let cap = pit_ns.saturating_add(VDSO_LEAD_MAX_NS);
+        mono_ns = if cont < prev_mono {
+            prev_mono
+        } else if cont > cap && cap >= prev_mono {
+            cap
+        } else {
+            cont
+        };
+        if mono_ns < pit_ns {
+            mono_ns = pit_ns;
+        }
     }
+
+    // Seqlock: odd while fields are in flight.  x86 stores are ordered; the
+    // fences keep the compiler from moving loads/stores across the markers.
+    ptr::write_volatile(ptr::addr_of_mut!((*v).seq), prev_seq.wrapping_add(1));
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).pid), pid);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).ppid), ppid);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).uid), uid);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).gid), gid);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).uptime_ms), pit_ns / 1_000_000);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).ticks), crate::pit::ticks());
+    ptr::write_volatile(ptr::addr_of_mut!((*v).tsc_hz), hz);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).tsc_at_update), tsc);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).mono_ns_at_update), mono_ns);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).real_ns_at_update), real_ns);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).pit_ns_at_update), pit_ns);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).ns_per_tsc_q32), q32);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).slew_q32), slew_q32(slew_ppm));
+    ptr::write_volatile(ptr::addr_of_mut!((*v).slew_ppm), slew_ppm);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).extrap_max_ns), VDSO_EXTRAP_MAX_NS);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).lead_max_ns), VDSO_LEAD_MAX_NS);
+    if !initialized {
+        for r in (*v)._reserved.iter_mut() {
+            ptr::write_volatile(r, 0);
+        }
+    }
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    ptr::write_volatile(ptr::addr_of_mut!((*v).seq), prev_seq.wrapping_add(2));
+    // Publish the magic last: a page observed with magic 0 (spawn racing the
+    // first context switch) makes userland fall back to the trap syscall.
+    ptr::write_volatile(ptr::addr_of_mut!((*v).magic_version), VDSO_MAGIC_VERSION);
+}
+
+/// Extrapolate a v3 clock in kernel context.  Used by native
+/// `SYS_CLOCK_GETTIME` so the trap path and the ring-3 path share one time
+/// base (the probe compares them).  Returns `None` for a task without a v3
+/// page, letting the caller fall back to the raw PIT/RTC value.
+pub unsafe fn vdso_clock_ns(clockid: u64) -> Option<u64> {
+    let t = sched::current();
+    if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
+        return None;
+    }
+    let cached = CURRENT_VDSO_PA.load(Ordering::Relaxed);
+    let pa = if cached != 0 {
+        cached
+    } else {
+        vmm::translate((*t).pml4, USER_VDSO_BASE)? & !0xfff
+    };
+    let v = pa as *const Vdso;
+    if ptr::read_volatile(ptr::addr_of!((*v).magic_version)) != VDSO_MAGIC_VERSION {
+        return None;
+    }
+    let mut fallback = None;
+    for _ in 0..4 {
+        let s1 = ptr::read_volatile(ptr::addr_of!((*v).seq));
+        if s1 & 1 != 0 {
+            continue;
+        }
+        let anchor = match clockid {
+            0 => ptr::read_volatile(ptr::addr_of!((*v).real_ns_at_update)),
+            1 => ptr::read_volatile(ptr::addr_of!((*v).mono_ns_at_update)),
+            _ => return None,
+        };
+        let tsc0 = ptr::read_volatile(ptr::addr_of!((*v).tsc_at_update));
+        let rate = ptr::read_volatile(ptr::addr_of!((*v).ns_per_tsc_q32));
+        let slew = ptr::read_volatile(ptr::addr_of!((*v).slew_q32));
+        let cap = ptr::read_volatile(ptr::addr_of!((*v).extrap_max_ns));
+        let s2 = ptr::read_volatile(ptr::addr_of!((*v).seq));
+        if s1 != s2 {
+            continue;
+        }
+        fallback = Some(anchor);
+        let dt = crate::cpu::read_tsc().wrapping_sub(tsc0);
+        let ns = mul_q32(mul_q32(dt, rate), slew).min(cap);
+        return Some(anchor.saturating_add(ns));
+    }
+    fallback
 }
 
 /// Refresh the current native task's vDSO fields.  Called from the context
@@ -89,16 +258,21 @@ pub fn vdso_refresh() {
     unsafe {
         let t = sched::current();
         if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
+            CURRENT_VDSO_PA.store(0, Ordering::Relaxed);
             return;
         }
         if let Some(pa) = vmm::translate((*t).pml4, USER_VDSO_BASE) {
+            let pa = pa & !0xfff;
+            CURRENT_VDSO_PA.store(pa, Ordering::Relaxed);
             vdso_fill(
-                pa & !0xfff,
+                pa,
                 (*t).id,
                 (*t).parent,
                 (*t).cred.euid,
                 (*t).cred.egid,
             );
+        } else {
+            CURRENT_VDSO_PA.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -121,6 +295,9 @@ unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
         Some(t) => ((*t).cred.euid, (*t).cred.egid),
         None => (0, 0),
     };
+    if sched::current_pid() == pid {
+        CURRENT_VDSO_PA.store(pa & !0xfff, Ordering::Relaxed);
+    }
     vdso_fill(pa, pid, ppid, uid, gid);
 }
 
@@ -270,6 +447,9 @@ unsafe fn free_user_tree(pml4: u64, idx: usize, free_leaves: bool) {
 }
 
 pub unsafe fn destroy_address_space(pml4: u64) {
+    // Native registered poll sets are owned by the address space, so task
+    // exit and `exec` (which destroys the old space) release them here.
+    crate::syscall::native_pollset_release_space(pml4);
     let base_idx = ((USER_BASE >> 39) & 0x1ff) as usize;
     let fb_idx = ((USER_FB_BASE >> 39) & 0x1ff) as usize;
     free_user_tree(pml4, base_idx, true);

@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Native ABI M1 feature/performance gate.
+"""Native ABI M1/M2 feature/performance gate.
 
 Injects `native_abi_probe.rs` (the same binary every time) into a copy of the
 FerrumFS image, boots one QEMU/TCG guest per kernel, and checks:
 
   * vDSO presence/pid/uid/gid consistency,
-  * SYS_CLOCK_GETTIME correctness and vDSO-v2 agreement,
+  * SYS_CLOCK_GETTIME correctness and vDSO v2/v3 agreement,
+  * vDSO-v3 sub-millisecond extrapolation, monotonicity and trap agreement,
   * SYS_READV/SYS_WRITEV round-trips and error returns,
+  * registered poll sets (nr 80-82): readiness, close detection, validation,
+    spawn isolation and exec teardown,
   * ring-3 vDSO clock vs the trap fallback,
-  * native writev/readv vs the repeated-write/read fallback.
+  * native writev/readv vs the repeated-write/read fallback,
+  * registered poll vs the repeated SYS_POLL fallback.
 
 The before/after evidence is the *within-boot* ratio: on a baseline kernel
 the new calls are ENOSYS and the probe's wrappers fall back to the old path,
-so `clock_mono_trap/clock_mono_vdso`, `write4/writev4` and
-`read4/readv4` are ~1.  On the candidate kernel they are > 1.  Both rows are
-measured in one boot, so host-load drift between datasets does not fake the
-result.
+so `clock_mono_trap/clock_mono_vdso`, `write4/writev4`,
+`read4/readv4` and `poll16/regpoll16` are ~1.  On the candidate kernel they
+are > 1.  Both rows are measured in one boot, so host-load drift between
+datasets does not fake the result.  The two-kernel table (baseline kernel vs
+candidate kernel, same probe binary) is the cross-boot before/after view.
 
 Usage:
   python3 tests/abi/abi_perf_test.py --tag abi-perf
@@ -153,7 +158,7 @@ def verify(checks, features, rows, expect_features: bool, require_perf: bool):
     if failed:
         errors.append("correctness checks failed: " + ", ".join(sorted(failed)))
     if expect_features:
-        for k in ("vdso_v2", "clock", "iovec"):
+        for k in ("vdso_v2", "vdso_v3", "clock", "iovec", "pollset"):
             if features.get(k) != 1:
                 errors.append(f"feature {k} absent (features={features})")
     if require_perf and features.get("clock") == 1:
@@ -170,6 +175,13 @@ def verify(checks, features, rows, expect_features: bool, require_perf: bool):
                 errors.append(f"{hi}/{lo} rows missing")
             elif r < 1.10:
                 errors.append(f"{lo} not >=1.10x faster than {hi}: {r:.3f}")
+    if require_perf and features.get("pollset") == 1:
+        r = ratio(rows, "poll16_empty", "regpoll16_empty")
+        if r is None:
+            errors.append("poll16/regpoll16 rows missing")
+        elif r < 1.10:
+            errors.append(
+                f"registered poll not >=1.10x faster than SYS_POLL: {r:.3f}")
     return errors
 
 
@@ -203,6 +215,7 @@ def summarize(tag, base, after, outdir):
         ("read4_pipe", "readv4_pipe", "4 reads / readv(4), pipe"),
         ("write8_memfd", "writev8_memfd", "8 writes / writev(8), memfd"),
         ("read8_memfd", "readv8_memfd", "8 reads / readv(8), memfd"),
+        ("poll16_empty", "regpoll16_empty", "poll(16) / registered poll(16)"),
     ):
         md.append(f"| {label} | {fmt(ratio(b_rows, hi, lo))} | "
                   f"{fmt(ratio(a_rows, hi, lo))} |")
@@ -286,7 +299,7 @@ def main() -> int:
             return 1
         print("PASS: abi-probe correctness ok" +
               ("" if args.allow_missing else
-               "; clock/writev/readv thresholds met"))
+               "; clock/writev/readv/regpoll thresholds met"))
         print(f"raw logs + summary: {outdir}")
         return 0
     finally:
