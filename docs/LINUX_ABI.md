@@ -106,8 +106,9 @@ linux: pid 2 exited (0)
   reserves a high range and then remaps pieces of it. Per-map limits are
   256 MiB for file-backed mappings, 16 GiB for anonymous mappings and 64 GiB
   for `PROT_NONE` reservations. Anonymous private mappings are demand-paged:
-  `mmap` records a bounded VMA and the first read/write/execute fault
-  allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`,
+  `mmap` records a per-process VMA (heap-backed vector, capped at 65530
+  entries; see `docs/DEMAND_PAGING.md`) and the first read/write/execute
+  fault allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`,
   shared-anonymous mappings and ELF segments stay eager.
   **Mounted-file mappings (private and `MAP_SHARED`, all sizes) are
   demand-paged through a bounded 32 MiB VFS page cache**: the fault maps the

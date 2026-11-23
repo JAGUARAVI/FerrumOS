@@ -2334,77 +2334,184 @@ struct Vma {
     kind: u8, pml4: u64,
     start: u64, end: u64, file_off: u64, size: u64, node: u16,
 }
-const VMA_MAX: usize = 4096;
-static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, readable: false,
-    writable: false, exec: false, shared: false, kind: 0,
-    pml4: 0, start: 0, end: 0, file_off: 0, size: 0, node: 0 }; VMA_MAX];
+/// Per-address-space VMA metadata, heap-backed and sorted by `start`.
+///
+/// The old design used one machine-wide `[Vma; 4096]`; a single Firefox
+/// content process with ~4000 mappings then exhausted it and `fork` failed
+/// before the child could clone the table.  Each address space now owns its
+/// own growable vector, so the limit is per process (the Linux
+/// `vm.max_map_count` scale, 65530) instead of machine-wide, and a fork only
+/// needs heap for its child table.  `vma_clear` drops the vector together
+/// with the last address-space reference, so process churn cannot leak VMA
+/// metadata.  The vector is kept sorted and non-overlapping so a fault
+/// lookup is a binary search rather than a machine-wide linear scan.
+const VMA_MAX_PER_SPACE: usize = 65530;
 
-unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) {
-    for i in 0..VMA_MAX {
-        if !VMAS[i].used || VMAS[i].pml4 != pml4 { continue; }
-        let old = VMAS[i];
-        if old.end <= start || old.start >= end { continue; }
-        if old.start < start && old.end > end {
-            VMAS[i].end = start;
-            let suffix = Vma { start: end, end: old.end,
-                file_off: old.file_off + (end - old.start), ..old };
-            for j in 0..VMA_MAX { if !VMAS[j].used { VMAS[j] = suffix; break; } }
-        } else if old.start < start { VMAS[i].end = start; }
-        else if old.end > end {
-            VMAS[i].start = end;
-            VMAS[i].file_off = old.file_off + (end - old.start);
-        } else { VMAS[i].used = false; }
-    }
+struct VmaSpace {
+    pml4: u64,
+    vmas: alloc::vec::Vec<Vma>,
 }
-unsafe fn vma_add(v: Vma) -> bool {
-    let mut used = 0usize;
-    for i in 0..VMA_MAX { if VMAS[i].used { used += 1; } }
-    if used >= VMA_MAX {
-        crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
-        return false;
+
+static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+static mut VMA_SPACES: alloc::vec::Vec<VmaSpace> = alloc::vec::Vec::new();
+
+impl VmaSpace {
+    fn find(&self, va: u64) -> Option<Vma> {
+        let i = self.vmas.partition_point(|v| v.start <= va);
+        if i == 0 { return None; }
+        let v = self.vmas[i - 1];
+        if va < v.end { Some(v) } else { None }
     }
-    vma_remove_range(v.pml4, v.start, v.end);
-    for i in 0..VMA_MAX {
-        if !VMAS[i].used { VMAS[i] = v; VMAS[i].used = true; return true; }
-    }
-    crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
-    false
-}
-unsafe fn vma_clone(src: u64, dst: u64) -> bool {
-    vma_clear(dst);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used || v.pml4 != src { continue; }
-        let mut nv = v; nv.pml4 = dst;
-        let mut placed = false;
-        for j in 0..VMA_MAX {
-            if !VMAS[j].used { VMAS[j] = nv; placed = true; break; }
+
+    /// Remove `[start, end)` from this space, splitting an enclosing VMA in
+    /// two.  Capacity for splits is reserved before any mutation so an
+    /// allocation failure leaves the table intact.
+    fn remove_range(&mut self, start: u64, end: u64) -> bool {
+        if end <= start { return true; }
+        let mut splits = 0usize;
+        for v in self.vmas.iter() {
+            if v.start < start && v.end > end { splits += 1; }
         }
-        if !placed {
-            crate::kprintln!("linux: fork VMA table full ({} entries)", VMA_MAX);
+        if splits != 0 && self.vmas.try_reserve(splits).is_err() {
             return false;
         }
+        let mut i = 0usize;
+        while i < self.vmas.len() {
+            let old = self.vmas[i];
+            if old.end <= start || old.start >= end { i += 1; continue; }
+            if old.start < start && old.end > end {
+                self.vmas[i].end = start;
+                let suffix = Vma { start: end, end: old.end,
+                    file_off: old.file_off + (end - old.start), ..old };
+                self.vmas.insert(i + 1, suffix);
+                i += 2;
+            } else if old.start < start {
+                self.vmas[i].end = start;
+                i += 1;
+            } else if old.end > end {
+                self.vmas[i].start = end;
+                self.vmas[i].file_off = old.file_off + (end - old.start);
+                i += 1;
+            } else {
+                self.vmas.remove(i);
+            }
+        }
+        true
     }
-    true
+
+    fn insert(&mut self, v: Vma) -> bool {
+        if self.vmas.len() >= VMA_MAX_PER_SPACE {
+            crate::kprintln!("linux: VMA per-process limit ({} entries)", VMA_MAX_PER_SPACE);
+            return false;
+        }
+        if self.vmas.try_reserve(1).is_err() {
+            crate::kprintln!("linux: VMA metadata ENOMEM");
+            return false;
+        }
+        let i = self.vmas.partition_point(|x| x.start < v.start);
+        self.vmas.insert(i, v);
+        true
+    }
 }
-unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if v.used && v.pml4 == pml4 && va >= v.start && va < v.end { return Some(v); }
+
+unsafe fn vma_space_pos(pml4: u64) -> Option<usize> {
+    for (i, s) in VMA_SPACES.iter().enumerate() {
+        if s.pml4 == pml4 { return Some(i); }
     }
     None
 }
-unsafe fn vma_clear(pml4: u64) {
-    for i in 0..VMA_MAX { if VMAS[i].pml4 == pml4 { VMAS[i].used = false; } }
+
+/// Find or create the VMA vector for an address space.  Called while the VMA
+/// lock is held.
+unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
+    if let Some(i) = vma_space_pos(pml4) { return Some(i); }
+    if VMA_SPACES.try_reserve(1).is_err() {
+        crate::kprintln!("linux: VMA space table ENOMEM");
+        return None;
+    }
+    VMA_SPACES.push(VmaSpace { pml4, vmas: alloc::vec::Vec::new() });
+    Some(VMA_SPACES.len() - 1)
 }
+
+unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return true; };
+    let ok = VMA_SPACES[si].remove_range(start, end);
+    if !ok { crate::kprintln!("linux: VMA split ENOMEM"); }
+    ok
+}
+
+unsafe fn vma_add(v: Vma) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_ensure(v.pml4) else { return false; };
+    if !VMA_SPACES[si].remove_range(v.start, v.end) { return false; }
+    VMA_SPACES[si].insert(v)
+}
+
+unsafe fn vma_clone(src: u64, dst: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    // A freshly built PML4 has no table; tolerate a stale one from a reused
+    // physical address by replacing it wholesale.
+    if let Some(si) = vma_space_pos(dst) { VMA_SPACES.swap_remove(si); }
+    let Some(source) = vma_space_pos(src) else { return true; };
+    let n = VMA_SPACES[source].vmas.len();
+    if VMA_SPACES.try_reserve(1).is_err() { return false; }
+    let mut nv: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    if nv.try_reserve_exact(n).is_err() {
+        crate::kprintln!("linux: fork VMA metadata ENOMEM ({} entries)", n);
+        return false;
+    }
+    nv.extend_from_slice(VMA_SPACES[source].vmas.as_slice());
+    for v in nv.iter_mut() { v.pml4 = dst; }
+    VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv });
+    true
+}
+
+unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
+    let _g = VMA_LOCK.lock();
+    let si = vma_space_pos(pml4)?;
+    VMA_SPACES[si].find(va)
+}
+
+unsafe fn vma_clear(pml4: u64) {
+    let _g = VMA_LOCK.lock();
+    if let Some(si) = vma_space_pos(pml4) { VMA_SPACES.swap_remove(si); }
+}
+
+/// Extend the exact VMA `[start, old_end)` to `new_end`.  Used by an
+/// in-place `mremap` grow; the caller has already proved the tail is free.
+unsafe fn vma_extend(pml4: u64, start: u64, old_end: u64, new_end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false; };
+    let vmas = &mut VMA_SPACES[si].vmas;
+    let i = vmas.partition_point(|v| v.start < start);
+    if i < vmas.len() && vmas[i].start == start && vmas[i].end == old_end {
+        vmas[i].end = new_end;
+        true
+    } else {
+        false
+    }
+}
+
 unsafe fn vma_set_prot(
     pml4: u64, start: u64, end: u64, readable: bool, writable: bool, exec: bool,
-) {
-    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::with_capacity(VMA_MAX);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used { continue; }
-        if v.pml4 != pml4 || v.end <= start || v.start >= end { out.push(v); continue; }
+) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return true; };
+    let old_len = VMA_SPACES[si].vmas.len();
+    let mut overlaps = 0usize;
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.end > start && v.start < end { overlaps += 1; }
+    }
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(old_len + overlaps * 2).is_err() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < old_len {
+        let v = VMA_SPACES[si].vmas[i];
+        i += 1;
+        if v.end <= start || v.start >= end { out.push(v); continue; }
         let ov_start = v.start.max(start);
         let ov_end = v.end.min(end);
         let mut mid = v;
@@ -2427,12 +2534,31 @@ unsafe fn vma_set_prot(
             out.push(right);
         }
     }
-    if out.len() > VMA_MAX {
-        crate::kprintln!("linux: VMA overflow in mprotect: {}", out.len());
-        out.truncate(VMA_MAX);
+    if out.len() > VMA_MAX_PER_SPACE {
+        crate::kprintln!("linux: VMA per-process limit in mprotect: {}", out.len());
+        return false;
     }
-    for (i, v) in out.iter().enumerate() { VMAS[i] = *v; }
-    for i in out.len()..VMA_MAX { VMAS[i].used = false; }
+    VMA_SPACES[si].vmas = out;
+    true
+}
+
+/// Copy one address space's VMAs for `/proc`/diagnostics without holding the
+/// VMA lock while formatting (a large maps file must not keep IRQs off).
+unsafe fn vma_snapshot(pml4: u64) -> alloc::vec::Vec<Vma> {
+    let _g = VMA_LOCK.lock();
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    let Some(si) = vma_space_pos(pml4) else { return out; };
+    let n = VMA_SPACES[si].vmas.len();
+    if out.try_reserve_exact(n).is_err() { return alloc::vec::Vec::new(); }
+    out.extend_from_slice(VMA_SPACES[si].vmas.as_slice());
+    out
+}
+
+unsafe fn vma_total_count() -> usize {
+    let _g = VMA_LOCK.lock();
+    let mut n = 0usize;
+    for s in VMA_SPACES.iter() { n += s.vmas.len(); }
+    n
 }
 
 unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
@@ -2623,13 +2749,13 @@ pub unsafe fn dump_fault_context(va: u64) {
         core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, LINUX_EXE_PATH_LEN)).unwrap_or("?")
     } else { "?" };
     let pml4 = (*t).pml4;
-    let mut n_own = 0usize;
-    let mut n_all = 0usize;
-    for i in 0..VMA_MAX { if VMAS[i].used { n_all += 1; if VMAS[i].pml4 == pml4 { n_own += 1; } } }
+    let snapshot = vma_snapshot(pml4);
+    let n_own = snapshot.len();
+    let n_all = vma_total_count();
     crate::kprintln!("linux: fault task pid={} tgid={} comm={} exe={} vmas={}/{}", (*t).id, (*t).tgid, comm, exe, n_own, n_all);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used || v.pml4 != pml4 || va < v.start || va >= v.end { continue; }
+    for (i, v) in snapshot.iter().enumerate() {
+        let v = *v;
+        if va < v.start || va >= v.end { continue; }
         let mut pb = [0u8; 192];
         let n = if v.kind == VMA_FILE { crate::vfs::path_string(v.node, &mut pb) } else { 0 };
         let path = if v.kind == VMA_FILE {
@@ -2732,7 +2858,9 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
         // VMA permissions drive demand paging and fork clones.  A PROT_NONE
         // reservation later mprotect'ed to R/RX must not leave a stale
         // non-executable VMA behind, or a fork child faults on first fetch.
-        vma_set_prot(pml4, addr, end, readable, writable, exec);
+        if !vma_set_prot(pml4, addr, end, readable, writable, exec) {
+            return ENOMEM as i64;
+        }
         let mut va = addr;
         while va < end {
             if let Some(pte) = user_pte_ptr(pml4, va) {
@@ -3254,17 +3382,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
                 // Extend the reservation only.  The new tail faults zero for
                 // anonymous memory or re-reads the file for a private file
                 // mapping; no physical page is allocated here.
-                let mut done = false;
-                for i in 0..VMA_MAX {
-                    if VMAS[i].used && VMAS[i].pml4 == pml4
-                        && VMAS[i].start == v.start && VMAS[i].end == v.end
-                    {
-                        VMAS[i].end = grow_end;
-                        done = true;
-                        break;
-                    }
+                if !vma_extend(pml4, v.start, v.end, grow_end) {
+                    return ENOMEM as i64;
                 }
-                if !done { return ENOMEM as i64; }
             } else {
                 // Legacy non-VMA memory (stack/brk): keep the old eager path.
                 let pte = vmm::walk(pml4, src_start);
@@ -3364,21 +3484,10 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         if new_len < old_len {
             mm_unmap_pages(pml4, move_end, src_end);
         }
-        if let Some(v) = vma_src {
-            // A move may consume only a prefix; leave the tail's VMA.
-            for i in 0..VMA_MAX {
-                if VMAS[i].used && VMAS[i].pml4 == pml4
-                    && VMAS[i].start == v.start && VMAS[i].end == v.end
-                {
-                    if v.end > src_end {
-                        VMAS[i].start = src_end;
-                        VMAS[i].file_off += src_end - v.start;
-                    } else {
-                        VMAS[i].used = false;
-                    }
-                    break;
-                }
-            }
+        if vma_src.is_some() {
+            // A move may consume only a prefix; removing the moved source
+            // range trims the tail (with its file offset) or drops it.
+            let _ = vma_remove_range(pml4, src_start, src_end);
         }
         if vma_src.is_none() && new_len > old_len {
             let pte = vmm::walk(pml4, dst);
@@ -4597,10 +4706,12 @@ pub(crate) fn proc_exe_path() -> &'static [u8] {
 pub(crate) fn proc_vm_size(pml4: u64) -> u64 {
     let mut total = 0u64;
     unsafe {
-        for i in 0..VMA_MAX {
-            let v = VMAS[i];
-            if v.used && v.pml4 == pml4 && v.end > v.start {
-                total = total.saturating_add(v.end - v.start);
+        let _g = VMA_LOCK.lock();
+        if let Some(si) = vma_space_pos(pml4) {
+            for v in VMA_SPACES[si].vmas.iter() {
+                if v.end > v.start {
+                    total = total.saturating_add(v.end - v.start);
+                }
             }
         }
     }
@@ -4630,61 +4741,49 @@ pub(crate) fn proc_emit_maps(
             HIGH_END - 0x1000
         ));
     }
-    // Report the tracked VMAs in address order.  This is not a page-cache or
-    // reverse-map walk: it is the same bounded table the fault path uses,
-    // which keeps `/proc/self/maps` coherent with demand paging.
-    let mut order = [0u16; VMA_MAX];
-    let mut n = 0usize;
-    unsafe {
-        for i in 0..VMA_MAX {
-            let v = VMAS[i];
-            if !v.used || v.pml4 != pml4 {
-                continue;
-            }
-            // The synthetic [stack] line above is authoritative and glibc
-            // relies on its exact location.
-            if linux_mm
-                && v.start == STACK_MAP_BASE
-                && v.end == STACK_MAP_BASE + STACK_SIZE
-            {
-                continue;
-            }
-            order[n] = i as u16;
-            n += 1;
+    // Report the tracked VMAs in address order.  The per-space vector is
+    // already sorted; snapshot it under the VMA lock and format outside the
+    // lock so a 65530-entry maps file does not keep interrupts disabled.
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    for v in snapshot.iter() {
+        let v = *v;
+        // The synthetic [stack] line above is authoritative and glibc
+        // relies on its exact location.
+        if linux_mm
+            && v.start == STACK_MAP_BASE
+            && v.end == STACK_MAP_BASE + STACK_SIZE
+        {
+            continue;
         }
-        order[..n].sort_unstable_by_key(|&i| unsafe { VMAS[i as usize].start });
-        for &i in order[..n].iter() {
-            let v = VMAS[i as usize];
-            // Stop formatting once the caller's fixed response buffer is
-            // full; the read loop resumes at this logical stream offset.
-            if out.is_full() {
-                break;
-            }
-            let r = if v.readable { 'r' } else { '-' };
-            let w = if v.writable { 'w' } else { '-' };
-            let x = if v.exec { 'x' } else { '-' };
-            let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
-            let mut pb = [0u8; 192];
-            let name: &str = if v.kind == VMA_FILE {
-                let n = crate::vfs::path_string(v.node, &mut pb);
-                core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
-            } else if v.kind == VMA_MEMFD {
-                "[memfd]"
-            } else if v.kind == VMA_ANON_SHARED {
-                "[anon-shared]"
-            } else {
-                "[anon]"
-            };
-            let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
-                v.file_off
-            } else {
-                0
-            };
-            out.line(format_args!(
-                "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
-                v.start, v.end, r, w, x, p, off, name
-            ));
+        // Stop formatting once the caller's fixed response buffer is
+        // full; the read loop resumes at this logical stream offset.
+        if out.is_full() {
+            break;
         }
+        let r = if v.readable { 'r' } else { '-' };
+        let w = if v.writable { 'w' } else { '-' };
+        let x = if v.exec { 'x' } else { '-' };
+        let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
+        let mut pb = [0u8; 192];
+        let name: &str = if v.kind == VMA_FILE {
+            let n = crate::vfs::path_string(v.node, &mut pb);
+            core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
+        } else if v.kind == VMA_MEMFD {
+            "[memfd]"
+        } else if v.kind == VMA_ANON_SHARED {
+            "[anon-shared]"
+        } else {
+            "[anon]"
+        };
+        let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
+            v.file_off
+        } else {
+            0
+        };
+        out.line(format_args!(
+            "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
+            v.start, v.end, r, w, x, p, off, name
+        ));
     }
 }
 

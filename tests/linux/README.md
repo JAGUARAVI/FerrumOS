@@ -6,7 +6,9 @@
 > `tests/linux/demand_mmap.c` (PMM-proven lazy anonymous mmap, zero faults,
 > mincore/mprotect/mremap/madvise and `/proc/self/maps`),
 > `tests/linux/cow_fork.c` (COW isolation, memfd/shared-anon isolation,
-> leak-free fork cycles; `docs/DEMAND_PAGING.md`) and
+> leak-free fork cycles; `docs/DEMAND_PAGING.md`),
+> `tests/linux/vma_fork.c` (7200 live VMAs, mprotect splits, COW fork,
+> unmap and 12 leak-free fork cycles past the retired 4096-entry table) and
 > `tests/linux/ipc_test.py` (129 IPC checks: AF_UNIX, SCM_RIGHTS, memfd,
 > MAP_SHARED, PTY/termios, pipe2/poll; `docs/IPC_ABI.md`).
 >
