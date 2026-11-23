@@ -7523,6 +7523,61 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
     ret
 }
 
+/// `sendmmsg(fd, mmsghdr*, vlen, flags)`: bounded batch of `sendmsg`
+/// requests.  Each element is a `struct mmsghdr` (64 bytes on x86_64:
+/// `msghdr` followed by `u32 msg_len` at offset 56).  A partial batch returns
+/// the number sent; an error before the first message is returned directly.
+fn sys_sendmmsg(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let vlen = r.rdx as usize;
+    if vlen > 1024 {
+        return EINVAL as i64;
+    }
+    if vlen == 0 {
+        return 0;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut sent = 0usize;
+    for i in 0..vlen {
+        let Some(base) = r.rsi.checked_add((i as u64).saturating_mul(64)) else {
+            break;
+        };
+        let sub = LinuxRegs {
+            nr: r.nr,
+            rdi: fd as u64,
+            rsi: base,
+            rdx: r.r10,
+            r10: 0,
+            r8: 0,
+            r9: 0,
+            user_rsp: 0,
+            user_rip: 0,
+            rflags: 0,
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        };
+        let n = sys_sendmsg(&sub);
+        if n < 0 {
+            if sent > 0 {
+                break;
+            }
+            return n;
+        }
+        if unsafe { write_user(pml4, base + 56, &(n as u32).to_le_bytes()) }.is_err() {
+            if sent > 0 {
+                break;
+            }
+            return EFAULT as i64;
+        }
+        sent += 1;
+    }
+    sent as i64
+}
+
 fn sys_recvmsg(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let open = unsafe { fd_open(fd) };
@@ -7648,6 +7703,63 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
         crate::kprintln!("linux: recvmsg FAIL fd={} flags={:#x} -> {}", fd, r.rdx, ret);
     }
     ret
+}
+
+/// `recvmmsg(fd, mmsghdr*, vlen, flags, timeout)`: bounded batch of
+/// `recvmsg` requests.  The timeout argument is accepted but not yet applied;
+/// callers that need a deadline use poll/epoll or MSG_DONTWAIT first.
+fn sys_recvmmsg(r: &LinuxRegs) -> i64 {
+    let fd = r.rdi as i32;
+    let vlen = r.rdx as usize;
+    if vlen > 1024 {
+        return EINVAL as i64;
+    }
+    if vlen == 0 {
+        return 0;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut got = 0usize;
+    for i in 0..vlen {
+        let Some(base) = r.rsi.checked_add((i as u64).saturating_mul(64)) else {
+            break;
+        };
+        let sub = LinuxRegs {
+            nr: r.nr,
+            rdi: fd as u64,
+            rsi: base,
+            rdx: r.r10,
+            r10: 0,
+            r8: 0,
+            r9: 0,
+            user_rsp: 0,
+            user_rip: 0,
+            rflags: 0,
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+        };
+        let n = sys_recvmsg(&sub);
+        if n < 0 {
+            if got > 0 {
+                break;
+            }
+            return n;
+        }
+        if unsafe { write_user(pml4, base + 56, &(n as u32).to_le_bytes()) }.is_err() {
+            if got > 0 {
+                break;
+            }
+            return EFAULT as i64;
+        }
+        got += 1;
+        if n == 0 {
+            break;
+        }
+    }
+    got as i64
 }
 
 fn sys_setsockopt(r: &LinuxRegs) -> i64 {
@@ -12924,6 +13036,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         143 => sys_sched_getparam(regs),
         144 => sys_sched_setscheduler(regs),
         145 => sys_sched_getscheduler(regs),
+        299 => sys_recvmmsg(regs),
+        307 => sys_sendmmsg(regs),
         309 => sys_getcpu(regs),
         324 => sys_membarrier(regs),
         332 => sys_statx(regs),

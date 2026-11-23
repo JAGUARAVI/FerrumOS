@@ -878,7 +878,7 @@ def main() -> int:
             for marker in (b"GAP-RSEQ-OK", b"GAP-EPOLL-PWAIT2-OK",
                            b"GAP-FACCESSAT2-OK", b"GAP-FCHMODAT2-OK",
                            b"GAP-SCHED-OK", b"GAP-PRIORITY-OK",
-                           b"GAP-OK"):
+                           b"GAP-SENDMMSG-OK", b"GAP-OK"):
                 if marker not in out_gap:
                     failures.append(
                         "ABI gap probe: " + marker.decode() + " missing; got:\n"
@@ -1029,6 +1029,7 @@ def main() -> int:
     print("  PASS fchmodat2: mode change, AT_SYMLINK_NOFOLLOW EOPNOTSUPP, AT_EMPTY_PATH, glibc fchmodat")
     print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
     print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
+    print("  PASS sendmmsg/recvmmsg: 2-message batch, msg_len, EBADF, vlen EINVAL")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

@@ -8,7 +8,8 @@
  *   fchmodat2(452) with AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH,
  *   sched_setparam(142)/sched_getparam(143)/sched_setscheduler(144)/
  *   sched_getscheduler(145),
- *   getpriority(140)/setpriority(141).
+ *   getpriority(140)/setpriority(141),
+ *   sendmmsg(307)/recvmmsg(299).
  *
  * Positive and negative cases both matter: glibc feature-probes these calls
  * and treats EINVAL differently from ENOSYS.  The binary is static and runs as
@@ -26,6 +27,7 @@
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -446,6 +448,42 @@ static void test_priority(void) {
     printf("GAP-PRIORITY-OK\n");
 }
 
+static void test_sendmmsg(void) {
+    int sv[2];
+    CHECK(socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) == 0, "sendmmsg socketpair");
+    char a[] = "one", b[] = "two";
+    char ra[8] = {0}, rb[8] = {0};
+    struct iovec iov[2] = {{a, 3}, {b, 3}};
+    struct iovec riov[2] = {{ra, sizeof(ra)}, {rb, sizeof(rb)}};
+    struct mmsghdr mm[2];
+    memset(mm, 0, sizeof(mm));
+    mm[0].msg_hdr.msg_iov = &iov[0];
+    mm[0].msg_hdr.msg_iovlen = 1;
+    mm[1].msg_hdr.msg_iov = &iov[1];
+    mm[1].msg_hdr.msg_iovlen = 1;
+    CHECK(sendmmsg(sv[0], mm, 2, 0) == 2, "sendmmsg batch count");
+    CHECK(mm[0].msg_len == 3 && mm[1].msg_len == 3,
+          "sendmmsg msg_len writeback");
+    struct mmsghdr rm[2];
+    memset(rm, 0, sizeof(rm));
+    rm[0].msg_hdr.msg_iov = &riov[0];
+    rm[0].msg_hdr.msg_iovlen = 1;
+    rm[1].msg_hdr.msg_iov = &riov[1];
+    rm[1].msg_hdr.msg_iovlen = 1;
+    CHECK(recvmmsg(sv[1], rm, 2, 0, NULL) == 2, "recvmmsg batch count");
+    CHECK(rm[0].msg_len == 3 && rm[1].msg_len == 3, "recvmmsg msg_len");
+    CHECK(memcmp(ra, "one", 3) == 0 && memcmp(rb, "two", 3) == 0,
+          "sendmmsg payload order");
+    errno = 0;
+    CHECK(sendmmsg(-1, mm, 1, 0) == -1 && errno == EBADF,
+          "sendmmsg EBADF");
+    CHECK_ERR(sendmmsg(sv[0], mm, 1025, 0), EINVAL,
+              "sendmmsg vlen EINVAL");
+    close(sv[0]);
+    close(sv[1]);
+    printf("GAP-SENDMMSG-OK\n");
+}
+
 int main(void) {
     test_rseq();
     test_epoll_pwait2();
@@ -453,6 +491,7 @@ int main(void) {
     test_fchmodat2();
     test_sched();
     test_priority();
+    test_sendmmsg();
 
     if (failures) {
         printf("GAP-FAILED failures=%d\n", failures);

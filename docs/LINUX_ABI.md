@@ -870,3 +870,12 @@ zero-extends negative values into the register), returns the Linux raw
 not yet weight by nice, so this is compatibility state, not Linux scheduling
 parity.  `tests/linux/abi_gap_probe.c` covers round-trips, clamping,
 `EINVAL` and `ESRCH`.
+
+### sendmmsg/recvmmsg
+
+`sendmmsg(307)` and `recvmmsg(299)` accept up to 1024 `struct mmsghdr`
+elements (64 bytes; `msg_len` at offset 56), reuse the validated `sendmsg`/
+`recvmsg` paths per element, and return a partial count after a mid-batch
+error.  `sendmmsg` covers AF_UNIX/SOCK_DGRAM payload order and `msg_len`
+writeback.  `recvmmsg` accepts but does not yet apply the timeout argument;
+use poll/epoll or `MSG_DONTWAIT` for deadlines.
