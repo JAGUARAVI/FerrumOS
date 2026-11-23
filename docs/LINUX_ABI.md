@@ -74,9 +74,9 @@ linux: pid 2 exited (0)
 
 ### Kernel integration
 
-* The kernel image and boot stack end below `0x400000`; the linker asserts
-  `__stack_top <= 0x400000`.
-* The PMM manages 8 GiB and physically reserves `4..16 MiB`, so no kernel
+* The kernel is linked at physical `0x01000000` (16 MiB) with a 64 MiB
+  image+stack bound; `linker.ld` asserts both bases.
+* The PMM manages usable RAM up to 64 GiB and physically reserves `4..16 MiB`, so no kernel
   object can live in the Linux low window.
 * Each Linux task gets a private PML4:
   * `0..4 MiB` supervisor identity (kernel text/data/BSS/stack),
@@ -823,7 +823,7 @@ python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
 Summary after the merged namespace + seccomp/POSIX-timer milestones:
-**216 numbers live**, **163 ENOSYS**, 117 numbers referenced by a probe (raw
+**243 numbers live**, **136 ENOSYS**, 141 numbers referenced by a probe (raw
 `SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
 the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  One
 checklist call remains absent: `quotactl` (and the namespace surface is a

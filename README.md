@@ -93,10 +93,9 @@ client of the native compositor, not a framebuffer mock.*
   separate Linux-ABI reference renderer, never linked into this browser). It
   renders local and HTTP pages with its own HTML tokenizer, CSS cascade and
   layout engine, and executes page `<script>` with a compact no-alloc
-  **ES5-subset JavaScript interpreter**
-  (arrays, functions, control flow, `document.write`, `document.title`, and
-  `getElementById` text setters). It is not SpiderMonkey: no event loop,
-  closures, prototypes, or external scripts.
+  **native JavaScript engine** (closures, prototypes, classes, timers,
+  events, `document.write`, `document.title`, and `getElementById` setters).
+  It is not SpiderMonkey/V8: no external scripts or full DOM/Web APIs.
 * Runs a **graphical desktop** (`gui` at the shell): a window manager with a
   terminal, file browser, monitor and about box, drawn directly into the
   framebuffer and driven by PS/2 or virtio-tablet absolute pointer and
@@ -174,8 +173,8 @@ sync
 | GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
 | Preemptive scheduler, 32 priorities, O(1) selection | working |
 | Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
-| Native syscalls (`int 0x80`), numbers 0–76 (66 retired) | working — sockets 33–38, mounts 39–41, rename 42, clipboard 43–44, file metadata 45–53, shell/exec 54–57, ioctl/PTY/session/wait 58–67, AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/poll 68–76 |
-| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals, anonymous demand paging + COW fork, epoll LT/ET/one-shot, signalfd/openat2/clone3/pidfd_getfd, strict seccomp, AF_INET TCP/UDP + `AF_INET6` loopback, high mmap, ld.so; Firefox `--version` runs |
+| Native syscalls (`int 0x80`), numbers 0–79 (66 retired) | working — sockets 33–38, mounts 39–41, rename 42, clipboard 43–44, file metadata 45–53, shell/exec 54–57, ioctl/PTY/session/wait 58–67, AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/poll 68–76, vDSO clock/readv/writev 77–79 |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals, anonymous demand paging + COW fork, epoll LT/ET/one-shot, signalfd/openat2/clone3/pidfd_getfd, strict seccomp, AF_INET TCP/UDP + `AF_INET6` SLAAC/NDP/external TCP, high mmap, ld.so; Firefox `--version` runs |
 | Native ELF64 static loader (`ET_EXEC` only) | working |
 | VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
 | Anonymous pipes, fd plumbing to children | working |
@@ -196,13 +195,13 @@ sync
 | Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir/symlink/link with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
-| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 `::1` ICMPv6/UDP/TCP + Linux `AF_INET6` loopback, no external IPv6 |
+| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 SLAAC/NDP, router ping and external TCP over QEMU user-net; no DHCPv6/RDNSS/fragmentation/MLD |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
-| Native Firefox / Zen | Firefox 160.0.1 `--version` runs on BIOS+UEFI; headless rendering blocked at child IPC; Zen not run |
+| Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet (gfxtest spawn EOPNOTSUPP, storage completion, no guest NSS open); Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
-| Signals/epoll / desktop IPC | signals, epoll LT/ET/one-shot working; native Wayland compositor + desktop shell working; D-Bus is in progress; X11/GTK/toolkit clients no |
+| Signals/epoll / desktop IPC | signals, epoll LT/ET/one-shot working; native Wayland compositor + desktop shell working; D-Bus M1 broker/client and GTK3/GTK4 demo windows pass on the shipped compositor; X11/WebKit/EGL no |
 | Audio | Intel HDA playback M1 (`/dev/audio`, WAV-captured tone); no ALSA/Pulse/mic/mixer/hotplug |
 | Package/userland tools | native local `.fpkg` install/list/remove; `id`/`whoami`/`df`/`free`/`ps`/`ifconfig`/`mount`/`wc`/`head`/`grep` and more |
 | ASLR, KPTI, swap | no |
@@ -485,12 +484,13 @@ These are real and verified against the code; do not assume otherwise.
   editing/arrow history, persistent history, arrays/`[[`, process substitution
   and traps remain; the API plan is
   [docs/PROCESS_FILE_API.md](docs/PROCESS_FILE_API.md).
-* **Networking has no external IPv6.** The e1000 driver is polled (no PCI
-  IRQ). DHCP and NTP work, but the default user-net address is
-  10.0.2.15/24 with gateway 10.0.2.2 and DNS 10.0.2.3. IPv6 has SLAAC/NDP and external TCP over QEMU user-net
-  (`::1` ICMPv6/UDP/TCP, `AF_INET6`): there is no NDP/SLAAC/DHCPv6, external
-  IPv6, NAT traversal or TCP congestion control; TCP accepts in-order segments
-  and retransmits one outstanding segment. DNS is A-record only. Without an
+* **Networking has SLAAC/NDP and external IPv6 TCP.** The e1000 driver is
+  polled (no PCI IRQ). DHCP and NTP work; the default user-net address is
+  10.0.2.15/24 with gateway 10.0.2.2 and DNS 10.0.2.3. IPv6 has EUI-64
+  link-local, RS/RA SLAAC, DAD, a bounded NDP cache and external TCP over
+  QEMU user-net. There is no DHCPv6/RDNSS, fragmentation/reassembly, MLD,
+  IPv4-mapped dual-stack, VLAN, netlink configuration or TCP congestion
+  control; DNS is A-record only. Without an
   e1000 the boot log and shell commands say networking is disabled instead of
   failing.
 * **USB supports root ports and USB 2.0 hubs.** xHCI HID and BOT mass
@@ -514,13 +514,15 @@ These are real and verified against the code; do not assume otherwise.
   static/dynamic/PIE glibc, `fork`/`execve`/`wait4`/signals, epoll LT/ET/
   one-shot, eventfd/timerfd/signalfd, pthreads, anonymous demand paging + COW,
   high mmap and strict seccomp. Real Firefox 160.0.1 starts and prints
-  `--version` on BIOS+UEFI, but headless rendering hangs at the glxtest/
-  content-process IPC; file-backed demand paging/page cache, filter BPF,
-  fonts and GTK remain incomplete.
+  `--version` on BIOS+UEFI; the bounded file-backed page cache, classic-BPF
+  seccomp and GTK3/GTK4 toolkit windows are now present.  Firefox headless
+  still produces no PNG: `gfxtest` spawn returns EOPNOTSUPP, storage
+  completion blocks and guest NSS-open is unproven.
 * **Firefox/Zen.** The real Mozilla Firefox 160.0.1 `firefox-bin --version`
   exits 0 on BIOS and UEFI. Headless startup reaches profile/NSS/GTK/
-  fontconfig/libxul/SpiderMonkey and then blocks on child-process IPC
-  (`ENOTCONN`), so no page or screenshot is claimed; Zen has not run. See
+  fontconfig/libxul/SpiderMonkey but produces no screenshot; the measured
+  blockers are `gfxtest` spawn EOPNOTSUPP, storage completion and unproven
+  guest NSS-open.  No page or window is claimed; Zen has not run. See
   [docs/FIREFOX.md](docs/FIREFOX.md), [docs/LINUX_ABI.md](docs/LINUX_ABI.md)
   and [compat/docs/FIREFOX_FEASIBILITY.md](compat/docs/FIREFOX_FEASIBILITY.md).
 * **Static image address.** User programs are linked at `USER_BASE + 4 MiB`

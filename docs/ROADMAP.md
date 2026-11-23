@@ -12,7 +12,7 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 
 ## Current verified baseline
 
-- BIOS and UEFI boot; 12/12 serial suites.
+- BIOS and UEFI boot; 36/36 serial cases on each firmware.
 - Native userland; graphical desktop (terminal/files/browser/monitor/about);
   in-tree browser with ES5-subset JS and a bounded PNG `<img>` decoder
   (`make test-browser-img`).
@@ -169,7 +169,7 @@ G4 evdev/devtmpfs is **merged**
 Wayland compositor is **merged** (`8fd26159`), and G7 M1 is **PASS**
 (`0d6661a3`): a real `libwayland-client` `wl_shm`/xdg-shell client maps and
 paints on the G6 compositor (`make test-libwayland`, QMP pixels).  Weston/Sway,
-GBM/EGL, GTK, Hyprland and windowed Firefox are not started.  There is no
+GBM/EGL, Hyprland, X11 and windowed Firefox are not working; GTK3/GTK4 demo clients pass on the shipped compositor.  There is no
 GBM, EGL/GLES, libinput, D-Bus/logind, X11/XWayland or toolkit support on main
 yet; the native desktop is not a Wayland compositor.
 
@@ -226,13 +226,13 @@ gates pass:
    are merged.  A bounded page-cache/file-backed demand stream is active;
    swap/reclaim, reverse mapping and a larger high arena remain.
 3. **Filesystem:** FFS2 is the default `/disk` (A72), >256 MiB files and
-   snapshots are tested.  Page cache, links/ACLs/fsck repair and rollback/
+   snapshots are tested.  Page cache, links/ACLs/xattrs are present; quotas, fsck repair and rollback/
    writable snapshots remain.
 4. **Wayland/desktop:** the native `wl_shm`/xdg-shell compositor (A64) and a
    native desktop/toolkit M1 (A83) are merged with QMP pixels/input; D-Bus is
    active.  GBM/EGL, dmabuf, layer-shell/xdg-decoration, clipboard/DnD, IME,
    XWayland, toolkit clients and session/logind remain.
-5. **GTK/WebKit/NSS/profile/sandbox:** native D-Bus is active; GTK/WebKit,
+5. **GTK/WebKit/NSS/profile/sandbox:** native D-Bus M1 is merged; GTK3/GTK4 demo clients pass; WebKit/X11,
    NSS/trust store, writable profile, fontconfig and Gecko remain blockers.
    Strict seccomp/no_new_privs are merged; filter BPF/namespaces are absent.
 6. **Shell:** native interactive job control is merged (A65); line editing and
@@ -299,7 +299,7 @@ Every driver claim needs a physical-machine log, not only QEMU.
   headless `about:blank` writes a real PNG.  Arbitrary page rendering, a
   window, Wayland/Hyprland/GTK and Zen do not.
 - FFS2 kernel read-only, read-write/COW and persistent snapshots are merged;
-  DAC credentials/permissions are merged (K-18 M1).  ACLs, xattrs, quotas,
+  DAC credentials/permissions, ACL storage/enforcement and xattrs are merged.  Quotas,
   capabilities, hard links/symlinks, mmap/page cache and kernel fsck repair
   remain.
 - FerrumFS1 now persists mode/uid/gid; FAT32 metadata is not persisted and

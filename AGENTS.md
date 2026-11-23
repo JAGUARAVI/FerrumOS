@@ -62,7 +62,7 @@ The user's explicit steering for this repository:
   + `mkfs.vfat`; the kernel needs the `x86_64-unknown-none` target. UEFI needs
   `clang`, `lld-link`, `llvm-objcopy`; OVMF is expected at
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
-- Core suites: `make test` (mock selftest + BIOS + UEFI, 34/34 each),
+- Core suites: `make test` (mock selftest + BIOS + UEFI, 36/36 each),
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
   `make test-threads`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
@@ -82,7 +82,7 @@ The user's explicit steering for this repository:
   reuse `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and
   `hostfs/target` instead of rebuilding them.  Test workdirs default to
   `/dev/shm` via `TEST_TMPDIR`; `tools/qemu-slots/qemu-system-x86_64` admits at
-  most `QEMU_SLOTS` (default `nproc`) TCG guests and adds `tb-size=256`, which
+  most `QEMU_SLOTS` (default `min(4, nproc)`) TCG guests and adds `tb-size=256`, which
   measured 26.38 s -> 18.47 s boot-to-shell.  See `docs/TEST_PERFORMANCE.md`.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
   and inject the 3.05 MiB `/disk/bin/js` runtime into FerrumFS; they are not

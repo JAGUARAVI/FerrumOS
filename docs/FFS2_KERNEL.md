@@ -29,7 +29,8 @@ LSM labels remain absent; see "ACLs and xattrs" below.
 
 Still absent: rollback/writable snapshots, host snapshot creation and host
 write-back of snapshot volumes, quota enforcement, fallocate block
-preallocation, mmap/page cache, fsck repair and orphan cleanup.  The VFS
+preallocation, fsck repair and orphan cleanup.  A bounded VFS page cache
+and lazy mounted-file mmap are present; the ELF loader is still eager.  The VFS
 `mmap` path still has a separate 256 MiB per-map limit.  A write mount
 refuses a volume it cannot validate; it never downgrades silently to
 read-only.  DAC mode/uid/gid are
@@ -497,8 +498,8 @@ A38 USB storage, GPT and RTC/NTP):
   `stat`, checked by the VFS and updated by `chmod`/`chown` through the COW
   writer.  The 16-group supplementary list and setuid transition rules are
   kernel credential state, not part of the FFS2 format.
-* **No fallocate block preallocation, mmap/page cache, direct I/O or
-  readahead.** Hard links and symlinks are implemented and exercised by
+* **No fallocate block preallocation, direct I/O or filesystem-specific
+  readahead.**  A bounded VFS page cache and lazy mounted-file mmap exist. Hard links and symlinks are implemented and exercised by
   `make test-fs` (`tests/fs/links_test.py`), including an extent-backed
   120-byte target.  Rename is implemented for FFS2; the shared VFS rename path
   removes a non-directory destination before calling the filesystem, so
