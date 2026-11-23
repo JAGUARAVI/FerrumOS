@@ -18,11 +18,17 @@ The implementation lives in `user/dbus/`:
 | `dbus.rs` | `dbus` busctl-like CLI |
 | `dbus-demo.rs` | `org.ferrum.Demo` service with methods, signals and FD passing |
 | `dbus-selftest.rs` | multi-connection protocol/selftest used by `make test-dbus` |
+| `login1.rs` | typed client helpers for the logind M1 subset (CLI/selftest) |
+| `../programs/logind.rs` | bounded `org.freedesktop.login1` M1 service |
+| `../programs/loginctl.rs` | minimal `loginctl` CLI for that service |
 
 `make test-dbus` boots a disposable BIOS (and UEFI when the OVMF artifacts
-exist) image, injects the four binaries into FerrumFS, and runs the broker,
-demo service, CLI and selftest.  `tests/dbus/dbus_test.py` is the gate; the
-serial transcript is written to `build/dbus-test.log`.
+exist) image, injects the four broker binaries into FerrumFS, and runs the
+broker, demo service, CLI and selftest.  `logind` and `loginctl` are built by
+the normal userland pass and come from the embedded initrd.  The test also
+starts `logind` once under `svcd` (see `docs/SERVICE.md`) before running the
+direct-service protocol and CLI checks.  `tests/dbus/dbus_test.py` is the gate;
+the serial transcript is written to `build/dbus-test.log`.
 
 This is M1: it intentionally exposes a small, documented subset.  It is not
 Firefox/GLib/systemd D-Bus parity and it is not a security boundary.
@@ -168,11 +174,16 @@ rule; unicast signals go to the named owner.  `NO_REPLY` is preserved and
 owned names, promotes queued owners, drops match rules and closes queued
 descriptors.
 
-No policy, service files, activation, `.service`/`.busconfig`, logind,
-systemd, kdbus or capability checks exist.  Any client can request any
-well-formed non-reserved name, including names it does not "own" on a real
-system.  There is no eavesdropping/monitor interface and no rich match-rule
-language (`arg0namespace`, `eavesdrop`, path namespaces, etc.).
+No policy, service files, activation, `.service`/`.busconfig`, systemd, kdbus
+or capability checks exist.  Any client can request any well-formed
+non-reserved name, including names it does not "own" on a real system.  There
+is no eavesdropping/monitor interface and no rich match-rule language
+(`arg0namespace`, `eavesdrop`, path namespaces, etc.).
+
+`GetConnectionUnixUser` accepts the standard optional bus-name argument; with
+no argument it returns the caller's declared auth uid.  The uid remains
+trust-on-connect, not kernel-verified.  There is still no
+`GetConnectionUnixProcessID` because native AF_UNIX exposes no peer pid.
 
 ## Client library and CLI
 

@@ -22,7 +22,10 @@ mod os;
 mod wire;
 #[path = "conn.rs"]
 mod conn;
+#[path = "login1.rs"]
+mod login1;
 
+use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -117,6 +120,103 @@ fn recv_signal_body(c: &mut Conn, member: &str, timeout_ms: u64) -> Option<Strin
     let m = recv_signal(c, member, timeout_ms)?;
     let vals = m.values().ok()?;
     vals.first().and_then(Value::as_str).map(|s| s.to_string())
+}
+
+fn logind_call(
+    c: &mut Conn,
+    path: &str,
+    iface: &str,
+    member: &str,
+    sig: &str,
+    vals: &[Value],
+) -> Message {
+    match login1::call(c, path, iface, member, sig, vals) {
+        Ok(m) => m,
+        Err(e) => {
+            println!("DBUS-TEST-FAIL logind-call {} {}", member, e);
+            exit(1)
+        }
+    }
+}
+
+fn manager_call(c: &mut Conn, member: &str, sig: &str, vals: &[Value]) -> Message {
+    logind_call(c, login1::MANAGER_PATH, login1::MANAGER_IFACE, member, sig, vals)
+}
+
+fn session_call(c: &mut Conn, id: &str, member: &str, sig: &str, vals: &[Value]) -> Message {
+    logind_call(
+        c,
+        &login1::session_path(id),
+        login1::SESSION_IFACE,
+        member,
+        sig,
+        vals,
+    )
+}
+
+fn is_error(m: &Message, name: &str) -> bool {
+    m.kind == wire::TYPE_ERROR && m.error_name.as_deref() == Some(name)
+}
+
+fn prop(c: &mut Conn, path: &str, iface: &str, name: &str) -> Option<Value> {
+    match login1::get_property(c, path, iface, name) {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+fn create_session(
+    c: &mut Conn,
+    pid: u32,
+    seat: &str,
+) -> (Message, String, String, bool) {
+    let vals = [
+        Value::U32(0),
+        Value::U32(pid),
+        Value::String("selftest".to_string()),
+        Value::String("unspecified".to_string()),
+        Value::String("user".to_string()),
+        Value::String(String::new()),
+        Value::String(seat.to_string()),
+        Value::U32(0),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::Bool(false),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::String("test".to_string()),
+    ];
+    let m = manager_call(c, "CreateSession", "uussssusssbsss", &vals);
+    if m.kind == wire::TYPE_ERROR {
+        return (m, String::new(), String::new(), false);
+    }
+    let v = match m.values() {
+        Ok(v) => v,
+        Err(_) => {
+            println!("DBUS-TEST-FAIL CreateSession reply body");
+            exit(1)
+        }
+    };
+    if v.len() != 6 {
+        println!("DBUS-TEST-FAIL CreateSession reply shape");
+        exit(1)
+    }
+    let id = v[0].as_str().unwrap_or("").to_string();
+    let path = v[1].as_str().unwrap_or("").to_string();
+    let seat_id = v[3].as_str().unwrap_or("").to_string();
+    let existing = v[5].as_bool().unwrap_or(false);
+    let (m, parsed_id, parsed_path) = (m, id, path);
+    // Keep the reply alive until after parsing but do not leak descriptors
+    // (CreateSession has none).
+    drop(v);
+    if parsed_id.is_empty() || parsed_path.is_empty() || seat_id != seat {
+        println!(
+            "DBUS-TEST-FAIL CreateSession values id={} path={} seat={}",
+            parsed_id, parsed_path, seat_id
+        );
+        exit(1)
+    }
+    (m, parsed_id, parsed_path, existing)
 }
 
 fn recv_signal_named(c: &mut Conn, member: &str, expected: &str, timeout_ms: u64) -> bool {
@@ -1099,6 +1199,470 @@ fn main_selftest(addr: &[u8]) -> ! {
         "disconnect-name-removed",
         !a.name_has_owner(promo).unwrap_or(true),
     );
+
+    // --- org.freedesktop.login1 M1 -----------------------------------
+    let mut m = open_conn(addr, true);
+    add_match(
+        &mut m,
+        "type='signal',interface='org.freedesktop.login1.Manager'",
+    )
+    .unwrap_or(());
+    add_match(
+        &mut m,
+        "type='signal',interface='org.freedesktop.login1.Session'",
+    )
+    .unwrap_or(());
+    let xml = logind_call(
+        &mut a,
+        login1::MANAGER_PATH,
+        "org.freedesktop.DBus.Introspectable",
+        "Introspect",
+        "",
+        &[],
+    );
+    let xml = xml
+        .values()
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    t.check(
+        "logind-introspect-manager",
+        xml.contains("CreateSession")
+            && xml.contains("ListSessions")
+            && xml.contains("Inhibit")
+            && xml.contains("PowerOff")
+            && xml.contains("PrepareForShutdown"),
+    );
+
+    let seats = login1::list_seats(&mut a).unwrap_or_default();
+    t.check(
+        "logind-list-seats",
+        seats.len() == 1 && seats[0].id == "seat0" && seats[0].path == login1::SEAT0_PATH,
+    );
+    let can_off = manager_call(&mut a, "CanPowerOff", "", &[]);
+    t.check(
+        "logind-can-poweroff-honest-no",
+        can_off
+            .values()
+            .ok()
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s == "no"))
+            .unwrap_or(false),
+    );
+    let can_sus = manager_call(&mut a, "CanSuspend", "", &[]);
+    t.check(
+        "logind-can-suspend-na",
+        can_sus
+            .values()
+            .ok()
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s == "na"))
+            .unwrap_or(false),
+    );
+    let off = manager_call(&mut a, "PowerOff", "b", &[Value::Bool(false)]);
+    t.check(
+        "logind-poweroff-refused",
+        is_error(&off, "org.freedesktop.login1.NotSupported"),
+    );
+    let reboot = manager_call(&mut a, "Reboot", "b", &[Value::Bool(false)]);
+    t.check(
+        "logind-reboot-refused",
+        is_error(&reboot, "org.freedesktop.login1.NotSupported"),
+    );
+    let sus = manager_call(&mut a, "Suspend", "b", &[Value::Bool(false)]);
+    t.check(
+        "logind-suspend-refused",
+        is_error(&sus, "org.freedesktop.login1.NotSupported"),
+    );
+
+    let self_pid = getpid() as u32;
+    let (first, first_id, first_path, first_existing) =
+        create_session(&mut a, self_pid, "seat0");
+    t.check(
+        "logind-create-session",
+        first.kind == wire::TYPE_RETURN
+            && first_id == "1"
+            && first_path == login1::session_path("1")
+            && !first_existing,
+    );
+    let new_sig = recv_signal(&mut m, "SessionNew", 5000);
+    t.check(
+        "logind-session-new-signal",
+        new_sig
+            .as_ref()
+            .and_then(|s| s.values().ok())
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s == "1"))
+            .unwrap_or(false),
+    );
+    let user_sig = recv_signal(&mut m, "UserNew", 5000);
+    t.check(
+        "logind-user-new-signal",
+        user_sig
+            .as_ref()
+            .and_then(|s| s.values().ok())
+            .and_then(|v| v.first().and_then(Value::as_u32).map(|u| u == 0))
+            .unwrap_or(false),
+    );
+
+    let list = login1::list_sessions(&mut a).unwrap_or_default();
+    t.check(
+        "logind-list-sessions",
+        list.len() == 1
+            && list[0].id == "1"
+            && list[0].uid == 0
+            && list[0].seat == "seat0",
+    );
+    let users = login1::list_users(&mut a).unwrap_or_default();
+    t.check(
+        "logind-list-users",
+        users.len() == 1 && users[0].uid == 0 && !users[0].name.is_empty(),
+    );
+    let by_pid = manager_call(&mut a, "GetSessionByPID", "u", &[Value::U32(self_pid)]);
+    t.check(
+        "logind-get-session-by-pid",
+        by_pid
+            .values()
+            .ok()
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s.to_string()))
+            .as_deref()
+            == Some(login1::session_path("1").as_str()),
+    );
+    let user_path = manager_call(&mut a, "GetUser", "u", &[Value::U32(0)]);
+    t.check(
+        "logind-get-user",
+        user_path
+            .values()
+            .ok()
+            .and_then(|v| v.first().and_then(Value::as_str).map(|s| s.to_string()))
+            .as_deref()
+            == Some(login1::user_path(0).as_str()),
+    );
+    let sess_xml = logind_call(
+        &mut a,
+        &first_path,
+        "org.freedesktop.DBus.Introspectable",
+        "Introspect",
+        "",
+        &[],
+    );
+    let sess_xml = sess_xml
+        .values()
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    t.check(
+        "logind-introspect-session",
+        sess_xml.contains("LockedHint")
+            && sess_xml.contains("Terminate")
+            && sess_xml.contains("Activate"),
+    );
+
+    let idv = prop(&mut a, &first_path, login1::SESSION_IFACE, "Id");
+    t.check(
+        "logind-prop-session-id",
+        idv.as_ref().and_then(Value::as_str) == Some("1"),
+    );
+    let uidv = prop(&mut a, &first_path, login1::SESSION_IFACE, "User");
+    t.check(
+        "logind-prop-session-user-struct",
+        match uidv {
+            Some(Value::Struct(ref f)) => {
+                f.len() == 2
+                    && f[0].as_u32() == Some(0)
+                    && f[1].as_str() == Some(login1::user_path(0).as_str())
+            }
+            _ => false,
+        },
+    );
+    let activev = prop(&mut a, &first_path, login1::SESSION_IFACE, "Active");
+    let statev = prop(&mut a, &first_path, login1::SESSION_IFACE, "State");
+    t.check(
+        "logind-prop-session-active",
+        activev.and_then(|v| v.as_bool()) == Some(true)
+            && statev.and_then(|v| v.as_str().map(|s| s == "active")) == Some(true),
+    );
+    let seat_active = prop(&mut a, login1::SEAT0_PATH, login1::SEAT_IFACE, "ActiveSession");
+    t.check(
+        "logind-seat-active-session",
+        match seat_active {
+            Some(Value::Struct(ref f)) => {
+                f.len() == 2 && f[0].as_str() == Some("1")
+            }
+            _ => false,
+        },
+    );
+    let ncur = prop(&mut a, login1::MANAGER_PATH, login1::MANAGER_IFACE, "NCurrentSessions");
+    let maxs = prop(&mut a, login1::MANAGER_PATH, login1::MANAGER_IFACE, "SessionsMax");
+    t.check(
+        "logind-manager-props",
+        ncur.and_then(|v| v.as_u64()) == Some(1)
+            && maxs.and_then(|v| v.as_u64()) == Some(8),
+    );
+
+    let lock = session_call(&mut a, "1", "Lock", "", &[]);
+    t.check("logind-session-lock", lock.kind == wire::TYPE_RETURN);
+    t.check(
+        "logind-session-lock-signal",
+        recv_signal(&mut m, "Lock", 5000).is_some(),
+    );
+    let locked = prop(&mut a, &first_path, login1::SESSION_IFACE, "LockedHint");
+    t.check(
+        "logind-session-locked-hint",
+        locked.and_then(|v| v.as_bool()) == Some(true),
+    );
+    let unlock = session_call(&mut a, "1", "Unlock", "", &[]);
+    t.check(
+        "logind-session-unlock",
+        unlock.kind == wire::TYPE_RETURN && recv_signal(&mut m, "Unlock", 5000).is_some(),
+    );
+    let set = logind_call(
+        &mut a,
+        &first_path,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        "ssv",
+        &[
+            Value::String(login1::SESSION_IFACE.to_string()),
+            Value::String("LockedHint".to_string()),
+            Value::Variant("b".to_string(), Box::new(Value::Bool(true))),
+        ],
+    );
+    let locked = prop(&mut a, &first_path, login1::SESSION_IFACE, "LockedHint");
+    let set_back = logind_call(
+        &mut a,
+        &first_path,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        "ssv",
+        &[
+            Value::String(login1::SESSION_IFACE.to_string()),
+            Value::String("LockedHint".to_string()),
+            Value::Variant("b".to_string(), Box::new(Value::Bool(false))),
+        ],
+    );
+    t.check(
+        "logind-properties-set-locked-hint",
+        set.kind == wire::TYPE_RETURN
+            && locked.and_then(|v| v.as_bool()) == Some(true)
+            && set_back.kind == wire::TYPE_RETURN,
+    );
+    let readonly = logind_call(
+        &mut a,
+        login1::MANAGER_PATH,
+        "org.freedesktop.DBus.Properties",
+        "Set",
+        "ssv",
+        &[
+            Value::String(login1::MANAGER_IFACE.to_string()),
+            Value::String("NCurrentSessions".to_string()),
+            Value::Variant("t".to_string(), Box::new(Value::U64(0))),
+        ],
+    );
+    t.check(
+        "logind-properties-read-only",
+        is_error(&readonly, "org.freedesktop.DBus.Error.PropertyReadOnly"),
+    );
+    let act = session_call(&mut a, "1", "Activate", "", &[]);
+    t.check("logind-session-activate", act.kind == wire::TYPE_RETURN);
+
+    let dup = create_session(&mut a, self_pid, "seat0");
+    t.check(
+        "logind-create-session-existing",
+        dup.3 && dup.1 == "1",
+    );
+    let dead = create_session(&mut a, 999_999, "seat0");
+    t.check(
+        "logind-create-session-dead-pid",
+        is_error(&dead.0, "org.freedesktop.DBus.Error.InvalidArgs"),
+    );
+
+    // Real inhibitor pipe: the fd is released when the caller closes it.
+    let iwhat = Value::String("shutdown".to_string());
+    let iwho = Value::String("dbus-selftest".to_string());
+    let iwhy = Value::String("protocol test".to_string());
+    let imode = Value::String("block".to_string());
+    let mut inhibit = manager_call(
+        &mut a,
+        "Inhibit",
+        "ssss",
+        &[iwhat, iwho, iwhy, imode],
+    );
+    t.check(
+        "logind-inhibit-fd",
+        inhibit.kind == wire::TYPE_RETURN
+            && inhibit.fds.len() == 1
+            && matches!(inhibit.values().ok().and_then(|v| v.into_iter().next()),
+                        Some(Value::UnixFd(_))),
+    );
+    let ifds = inhibit.take_fds();
+    let inh = login1::list_inhibitors(&mut a).unwrap_or_default();
+    let blocked = prop(
+        &mut a,
+        login1::MANAGER_PATH,
+        login1::MANAGER_IFACE,
+        "BlockInhibited",
+    );
+    t.check(
+        "logind-inhibit-listed",
+        inh.len() == 1
+            && inh[0].what == "shutdown"
+            && inh[0].mode == "block"
+            && blocked.as_ref().and_then(Value::as_str) == Some("shutdown"),
+    );
+    for fd in ifds {
+        os::close(fd);
+    }
+    drop(inhibit);
+    crate::sleep(900);
+    let inh = login1::list_inhibitors(&mut a).unwrap_or_default();
+    let blocked = prop(
+        &mut a,
+        login1::MANAGER_PATH,
+        login1::MANAGER_IFACE,
+        "BlockInhibited",
+    );
+    t.check(
+        "logind-inhibit-released-on-close",
+        inh.is_empty() && blocked.as_ref().and_then(Value::as_str) == Some(""),
+    );
+    let bad_inhibit = manager_call(
+        &mut a,
+        "Inhibit",
+        "ssss",
+        &[
+            Value::String("shutdown".to_string()),
+            Value::String("selftest".to_string()),
+            Value::String("bad mode".to_string()),
+            Value::String("bogus".to_string()),
+        ],
+    );
+    t.check(
+        "logind-inhibit-invalid-mode",
+        is_error(&bad_inhibit, "org.freedesktop.DBus.Error.InvalidArgs"),
+    );
+
+    // Bounded session table: seven real children + the selftest's session.
+    let null = open(b"/dev/null", O_WRONLY);
+    let mut children: Vec<u32> = Vec::new();
+    if null >= 0 {
+        for _ in 0..7 {
+            let p = spawn(b"/bin/sleepy", null);
+            if p > 0 {
+                children.push(p as u32);
+            }
+        }
+    }
+    t.check("logind-spawn-leaders", children.len() == 7);
+    let mut session_ids: Vec<String> = vec!["1".to_string()];
+    for pid in &children {
+        let (r, id, _path, existing) = create_session(&mut a, *pid, "seat0");
+        if r.kind != wire::TYPE_RETURN || existing {
+            println!("DBUS-TEST-FAIL logind-bound-create id={}", id);
+            exit(1);
+        }
+        session_ids.push(id);
+    }
+    let all = login1::list_sessions(&mut a).unwrap_or_default();
+    t.check(
+        "logind-session-bound-eight",
+        all.len() == 8 && session_ids.len() == 8,
+    );
+    let spill = spawn(b"/bin/sleepy", null);
+    let spill = if spill > 0 { spill as u32 } else { 0 };
+    if null >= 0 {
+        close(null as usize);
+    }
+    t.check("logind-spawn-ninth", spill > 0);
+    let over = create_session(&mut a, spill, "seat0");
+    t.check(
+        "logind-session-bound-rejects-ninth",
+        is_error(&over.0, "org.freedesktop.DBus.Error.LimitsExceeded"),
+    );
+    // Terminate one real leader and verify both the session and the process.
+    let term_pid = children[0];
+    let term = manager_call(
+        &mut a,
+        "TerminateSession",
+        "s",
+        &[Value::String("2".to_string())],
+    );
+    t.check("logind-terminate-session", term.kind == wire::TYPE_RETURN);
+    let mut st = 0u32;
+    let waited = wait_status(term_pid as usize, 0, &mut st);
+    t.check(
+        "logind-terminate-kills-leader",
+        waited == term_pid as isize,
+    );
+    let gone = manager_call(
+        &mut a,
+        "GetSessionByPID",
+        "u",
+        &[Value::U32(term_pid)],
+    );
+    t.check(
+        "logind-terminated-session-gone",
+        is_error(&gone, "org.freedesktop.login1.NoSuchSession"),
+    );
+    // The freed slot accepts the ninth real leader.
+    let (recreated, ninth_id, _p, ninth_existing) = create_session(&mut a, spill, "seat0");
+    t.check(
+        "logind-session-slot-reused",
+        recreated.kind == wire::TYPE_RETURN && !ninth_existing && ninth_id == "9",
+    );
+    session_ids.retain(|id| id != "2");
+    session_ids.push(ninth_id.clone());
+    children[0] = 0; // already reaped
+
+    // Release the selftest's own session, terminate every real child, and
+    // verify the derived user/seat objects disappear with the last session.
+    let rel = manager_call(
+        &mut a,
+        "ReleaseSession",
+        "s",
+        &[Value::String("1".to_string())],
+    );
+    t.check("logind-release-session", rel.kind == wire::TYPE_RETURN);
+    for id in &session_ids {
+        if id == "1" {
+            continue;
+        }
+        let r = manager_call(
+            &mut a,
+            "TerminateSession",
+            "s",
+            &[Value::String(id.clone())],
+        );
+        if r.kind != wire::TYPE_RETURN {
+            println!("DBUS-TEST-FAIL logind-cleanup id={}", id);
+            exit(1);
+        }
+    }
+    for pid in children.iter().filter(|p| **p != 0) {
+        let mut st = 0u32;
+        let _ = wait_status(*pid as usize, 0, &mut st);
+    }
+    if spill != 0 {
+        let _ = kill_sig(spill as i32, SIGKILL);
+        let mut st = 0u32;
+        let _ = wait_status(spill as usize, 0, &mut st);
+    }
+    let end = login1::list_sessions(&mut a).unwrap_or_default();
+    let end_users = login1::list_users(&mut a).unwrap_or_default();
+    let seat_end = prop(&mut a, login1::SEAT0_PATH, login1::SEAT_IFACE, "Sessions");
+    t.check(
+        "logind-cleanup-empty",
+        end.is_empty()
+            && end_users.is_empty()
+            && seat_end
+                .and_then(|v| v.as_array().map(|a| a.is_empty()))
+                .unwrap_or(false),
+    );
+    let removed = recv_signal(&mut m, "UserRemoved", 5000);
+    t.check(
+        "logind-user-removed-signal",
+        removed.is_some(),
+    );
+    m.disconnect();
 
     // --- malformed inputs -------------------------------------------
     raw_auth_bad(addr, &mut t);

@@ -45,6 +45,9 @@ BINS = {
     "dbus-demo": os.path.join(BUILD, "diskbin", "dbus-demo"),
     "dbus-selftest": os.path.join(BUILD, "diskbin", "dbus-selftest"),
 }
+LOGIND_CONF = """# supervised logind smoke phase (service stdout is /tmp/svcd/logind.log)
+service logind native respawn /bin/logind --address /test/system_bus_socket
+"""
 LOG = os.path.join(BUILD, "dbus-test.log")
 ADDR = "/test/system_bus_socket"
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
@@ -177,6 +180,13 @@ def make_disk(work: str, mode: str) -> str:
                            capture_output=True, text=True)
         if r.returncode != 0:
             fail(f"hostfs put {name}: {r.stdout}{r.stderr}")
+    conf = os.path.join(work, "logind.conf")
+    with open(conf, "w", encoding="ascii") as f:
+        f.write(LOGIND_CONF)
+    r = subprocess.run([hostfs, "--image", fs, "--put", conf, "/logind.conf"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        fail(f"hostfs put logind.conf: {r.stdout}{r.stderr}")
     disk = os.path.join(work, f"disk-{mode}.img")
     cmd = [sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
            "--stage1", STAGE1, "--stage2", STAGE2,
@@ -238,6 +248,33 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
             fail(f"{mode}: bad DBUSD-READY line")
         print(f"  {mode}: broker ready at {m.group(1).decode()}")
 
+        # svcd smoke phase: logind is a normal native service with its stdout
+        # redirected to /tmp/svcd/logind.log, then stopped cleanly.
+        out = spawn_cmd(s, "spawn /bin/svcd /disk/logind.conf",
+                        b"SVCD-READY", 60)
+        transcript.append(out)
+        if b"SVCD-READY" not in out or b"services=1" not in out:
+            fail(f"{mode}: svcd did not accept logind.conf: {out[-2000:]!r}")
+        log = b""
+        for _ in range(40):
+            s.serial.send("cat /tmp/svcd/logind.log")
+            chunk = s.serial.read_until(b"ferrum:/# ", 10)
+            transcript.append(chunk)
+            log += chunk
+            if b"LOGIND-READY name=org.freedesktop.login1" in log:
+                break
+        if b"LOGIND-READY name=org.freedesktop.login1" not in log:
+            fail(f"{mode}: logind did not start under svcd: {log[-2000:]!r}")
+        out = run_cmd(s, "run /bin/svc status logind", b"name=logind", 30)
+        transcript.append(out)
+        if b"state=running" not in out:
+            fail(f"{mode}: supervised logind is not running: {out[-1500:]!r}")
+        out = run_cmd(s, "run /bin/svc shutdown", b"SVCD-EXIT", 60)
+        transcript.append(out)
+        if b"SVCD-EXIT services=1 zombies=0 live=0" not in out:
+            fail(f"{mode}: svcd logind shutdown was not clean: {out[-2000:]!r}")
+        print(f"  {mode}: PASS logind supervised by svcd and cleanly stopped")
+
         out = spawn_cmd(
             s,
             f"spawn /disk/bin/dbus-demo --address {ADDR}",
@@ -247,6 +284,76 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
         if b"DBUS-DEMO-READY name=org.ferrum.Demo" not in out:
             fail(f"{mode}: demo service did not start: {out[-2000:]!r}")
         print(f"  {mode}: PASS demo service Hello + RequestName")
+
+        out = spawn_cmd(
+            s,
+            f"spawn /bin/logind --address {ADDR}",
+            b"LOGIND-READY", 60,
+        )
+        transcript.append(out)
+        if b"LOGIND-READY name=org.freedesktop.login1" not in out:
+            fail(f"{mode}: logind did not start: {out[-2000:]!r}")
+        if b"sessions_max=8" not in out or b"allow_power=0" not in out:
+            fail(f"{mode}: logind bounds/power mode wrong: {out[-1500:]!r}")
+        print(f"  {mode}: PASS logind ready (8 sessions, power refused by default)")
+
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-sessions",
+            b"LOGINCTL-SESSIONS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-SESSIONS count=0" not in out:
+            fail(f"{mode}: fresh logind has sessions: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-seats",
+            b"LOGINCTL-SEATS", 60)
+        transcript.append(out)
+        if b"SEAT id=seat0 path=/org/freedesktop/login1/seat/seat0" not in out:
+            fail(f"{mode}: logind seat missing: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} show-seat seat0",
+            b"LOGINCTL-SHOW seat", 60)
+        transcript.append(out)
+        if b'PROP Id=s "seat0"' not in out or b"PROP CanGraphical=b false" not in out:
+            fail(f"{mode}: seat properties wrong: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} can-poweroff",
+            b"LOGINCTL-CAN", 60)
+        transcript.append(out)
+        if b"LOGINCTL-CAN op=poweroff result=no" not in out:
+            fail(f"{mode}: CanPowerOff not honest: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} can-suspend",
+            b"LOGINCTL-CAN", 60)
+        transcript.append(out)
+        if b"LOGINCTL-CAN op=suspend result=na" not in out:
+            fail(f"{mode}: CanSuspend not honest: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} poweroff",
+            b"org.freedesktop.login1.NotSupported", 60)
+        transcript.append(out)
+        if b"LOGINCTL-ERROR name=org.freedesktop.login1.NotSupported" not in out:
+            fail(f"{mode}: PowerOff was not refused: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} suspend",
+            b"org.freedesktop.login1.NotSupported", 60)
+        transcript.append(out)
+        if b"LOGINCTL-ERROR name=org.freedesktop.login1.NotSupported" not in out:
+            fail(f"{mode}: Suspend was not refused: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-inhibitors",
+            b"LOGINCTL-INHIBITORS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-INHIBITORS count=0" not in out:
+            fail(f"{mode}: fresh inhibitor list is not empty: {out[-1500:]!r}")
+        print(f"  {mode}: PASS loginctl list/show/can/refusal")
 
         out = run_cmd(s, f"run /disk/bin/dbus --address {ADDR} list",
                       b"DBUS-LIST", 60)
@@ -361,6 +468,142 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
             fail(f"{mode}: selftest failed: {out[-4000:]!r}")
         passes = re.findall(rb"DBUS-TEST-PASS ([a-z0-9-]+)", out)
         print(f"  {mode}: PASS selftest ({len(passes)} checks)")
+
+        # CLI session lifecycle against a real live leader.  The shell prints
+        # the child pid; CreateSession requires a live native task.
+        s.serial.send("spawn /bin/sleep 30")
+        sp = s.serial.read_until(b"ferrum:/# ", 30)
+        transcript.append(sp)
+        m = re.search(rb"spawn: pid (\d+)", sp)
+        if not m:
+            fail(f"{mode}: could not spawn session leader: {sp[-1500:]!r}")
+        leader = int(m.group(1))
+        out = run_cmd(
+            s,
+            f"run /disk/bin/dbus --address {ADDR} call org.freedesktop.login1 "
+            "/org/freedesktop/login1 org.freedesktop.login1.Manager.CreateSession "
+            f"u:0 u:{leader} s:cli s:unspecified s:user s: s:seat0 u:0 s: s: "
+            "b:false s: s: s:test",
+            b"DBUS-CALL-REPLY", 60)
+        transcript.append(out)
+        if b'VALUE (s "1", o "/org/freedesktop/login1/session/1"' not in out:
+            fail(f"{mode}: CLI CreateSession failed: {out[-2500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-sessions",
+            b"LOGINCTL-SESSIONS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-SESSIONS count=1" not in out or b"SESSION id=1 uid=0" not in out:
+            fail(f"{mode}: CLI session list wrong: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} session-status 1",
+            b"LOGINCTL-SESSION", 60)
+        transcript.append(out)
+        if b"state=active" not in out or f"leader={leader}".encode() not in out:
+            fail(f"{mode}: CLI session status wrong: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} get-session 1",
+            b"LOGINCTL-SESSION-PATH", 60)
+        transcript.append(out)
+        if b"LOGINCTL-SESSION-PATH /org/freedesktop/login1/session/1" not in out:
+            fail(f"{mode}: CLI GetSession wrong: {out[-1500:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} show-user 0",
+            b"LOGINCTL-SHOW user", 60)
+        transcript.append(out)
+        if b"PROP UID=u 0" not in out or b"PROP Sessions=a[" not in out:
+            fail(f"{mode}: CLI show-user wrong: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} lock-session 1",
+            b"LOGINCTL-REPLY", 60)
+        transcript.append(out)
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} show-session 1",
+            b"LOGINCTL-SHOW session", 60)
+        transcript.append(out)
+        if b"PROP LockedHint=b true" not in out:
+            fail(f"{mode}: CLI lock did not set LockedHint: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} unlock-session 1",
+            b"LOGINCTL-REPLY", 60)
+        transcript.append(out)
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} show-session 1",
+            b"LOGINCTL-SHOW session", 60)
+        transcript.append(out)
+        if b"PROP LockedHint=b false" not in out:
+            fail(f"{mode}: CLI unlock did not clear LockedHint: {out[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} terminate-session 1",
+            b"LOGINCTL-TERMINATE-OK", 60)
+        transcript.append(out)
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-sessions",
+            b"LOGINCTL-SESSIONS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-SESSIONS count=0" not in out:
+            fail(f"{mode}: terminated session still listed: {out[-1500:]!r}")
+        print(f"  {mode}: PASS loginctl session lifecycle + LockedHint")
+
+        # CLI inhibitor: the process holds the real pipe fd for 3 s.
+        s.serial.send(
+            f"spawn /bin/loginctl --address {ADDR} inhibit --what shutdown "
+            "--who cli --why test --mode block --hold-ms 3000")
+        ih = s.serial.read_until(b"LOGINCTL-INHIBIT-READY", 30)
+        ih += s.serial.read_until(b"ferrum:/# ", 10)
+        transcript.append(ih)
+        if b"LOGINCTL-INHIBIT-READY" not in ih:
+            fail(f"{mode}: CLI Inhibit failed: {ih[-2000:]!r}")
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-inhibitors",
+            b"LOGINCTL-INHIBITORS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-INHIBITORS count=1" not in out or b"INHIBITOR what=shutdown" not in out:
+            fail(f"{mode}: CLI inhibitor not listed: {out[-2000:]!r}")
+        rel = s.serial.read_until(b"LOGINCTL-INHIBIT-RELEASED", 20)
+        rel += s.serial.read_until(b"ferrum:/# ", 10)
+        transcript.append(rel)
+        if b"LOGINCTL-INHIBIT-RELEASED" not in rel:
+            fail(f"{mode}: CLI inhibitor did not release: {rel[-1500:]!r}")
+        time.sleep(0.8)
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} list-inhibitors",
+            b"LOGINCTL-INHIBITORS", 60)
+        transcript.append(out)
+        if b"LOGINCTL-INHIBITORS count=0" not in out:
+            fail(f"{mode}: released inhibitor still listed: {out[-1500:]!r}")
+        print(f"  {mode}: PASS loginctl inhibitor fd lifecycle")
+
+        out = run_cmd(
+            s,
+            f"run /bin/loginctl --address {ADDR} exit",
+            b"LOGINCTL-EXIT-OK", 60)
+        transcript.append(out)
+        exited = out
+        if b"LOGIND-EXIT" not in exited:
+            exited += s.serial.read_until(b"LOGIND-EXIT", 30)
+            exited += s.serial.read_until(b"ferrum:/# ", 20)
+            transcript.append(exited)
+        if b"LOGIND-EXIT" not in exited:
+            fail(f"{mode}: logind did not exit cleanly: {exited[-2000:]!r}")
+        if not re.search(rb"pid \d+ exited \(0\)", exited):
+            # The shell may have already printed the status just before the
+            # prompt; accept a status line anywhere in the transcript tail.
+            tail = bytes(s.serial.all[-4096:])
+            if not re.search(rb"pid \d+ exited \(0\)", tail):
+                fail(f"{mode}: logind exit status not 0: {exited[-2000:]!r}")
+        print(f"  {mode}: PASS logind clean exit 0")
 
         # Demo still alive after malformed clients and FD passing.
         out = run_cmd(

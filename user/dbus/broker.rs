@@ -1292,12 +1292,46 @@ impl Server {
                 self.bus_return(id, msg.serial, "s", &[Value::String(idv)]);
             }
             (BUS_IFACE, "GetConnectionUnixUser") => {
-                let uid = self
-                    .clients
-                    .get(id)
-                    .and_then(|c| c.as_ref())
-                    .map(|c| c.uid)
-                    .unwrap_or(0);
+                // Standard form takes a bus name; the zero-argument form is
+                // kept for older clients and returns the caller's own uid.
+                let target = if vals.is_empty() {
+                    Some(id)
+                } else if vals.len() == 1 {
+                    let Some(name) = vals[0].as_str() else {
+                        self.error_for(id, &msg, ERR_INVALID_ARGS, "name must be a string");
+                        return;
+                    };
+                    if name == BUS_NAME {
+                        None
+                    } else {
+                        match self.lookup(name) {
+                            Some(target) => Some(target),
+                            None => {
+                                self.error_for(
+                                    id,
+                                    &msg,
+                                    ERR_NAME_HAS_NO_OWNER,
+                                    "name has no owner",
+                                );
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    self.error_for(id, &msg, ERR_INVALID_ARGS, "GetConnectionUnixUser([s])");
+                    return;
+                };
+                let uid = match target {
+                    Some(target) => self
+                        .clients
+                        .get(target)
+                        .and_then(|c| c.as_ref())
+                        .map(|c| c.uid)
+                        .unwrap_or(0),
+                    // The bus itself is not a client; its uid is 0 in this
+                    // single-user native broker.
+                    None => 0,
+                };
                 self.bus_return(id, msg.serial, "u", &[Value::U32(uid)]);
             }
             (BUS_IFACE, "StartServiceByName") => {

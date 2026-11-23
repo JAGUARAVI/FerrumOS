@@ -263,6 +263,17 @@ Regression gates that must also pass when touching this area:
 `make test-svcd`, `make test`, `make test-shelljobs`, `make test-nativepty`,
 `make test-linux`, `make verify`.
 
+### Supervised `logind` smoke phase
+
+`make test-dbus` additionally starts the native `org.freedesktop.login1` M1
+service (`/bin/logind`, see `docs/DBUS.md`) under `svcd` with a one-service
+config (`service logind native respawn /bin/logind --address
+/test/system_bus_socket`), verifies `LOGIND-READY` in
+`/tmp/svcd/logind.log`, `svc status logind` reporting `state=running`, and a
+clean `svc shutdown` (`SVCD-EXIT services=1 zombies=0 live=0`).  This proves
+`logind` is an ordinary supervised native service; the supervisor has no
+session, seat or activation awareness of it.
+
 ## Explicit gaps
 
 This is not an init system and must not be described as one.
@@ -307,8 +318,10 @@ This is not an init system and must not be described as one.
   not separately exercise `STOP`/`SIGTERM` on a long-running Linux-ABI
   service.
 * **Not systemd/runit/s6/OpenRC parity.**  No parallel dependency graph,
-  cgroup accounting, journald, tmpfiles, udev, logind, D-Bus activation,
-  watchdog, reload, socket units, timers or user managers.
+  cgroup accounting, journald, tmpfiles, udev, D-Bus activation, watchdog,
+  reload, socket units, timers or user managers.  A bounded native logind M1
+  exists as a regular supervised service (`docs/DBUS.md`), but the supervisor
+  does not track sessions/seats and does not activate services on bus demand.
 * **No physical-hardware claim.**  Tested under QEMU BIOS and UEFI only.
   AF_UNIX is an in-kernel namespace, not a filesystem socket with Unix
   permissions.
