@@ -1,16 +1,28 @@
-// CSS subset: <style> rules and inline `style="..."` declarations.
+// CSS parsing, selector matching and the cascade for the native browser.
 //
-// Supported: tag / .class / #id selectors (compound selectors included),
-// colour, background-color, font-size (1x/2x), font-weight, font-style,
-// text-align, margin/padding shorthands and longhands, border/border-left,
-// border-radius, display none/block/inline/inline-block, width/height and
-// line-height.  Unknown declarations are ignored.
+// Supported selectors: tag, *, .class, #id, [attr], [attr=v], [attr~=v],
+// [attr|=v], [attr^=v], [attr$=v], [attr*=v], descendant (` `), child (`>`),
+// adjacent (`+`) and general-sibling (`~`) combinators, plus :first-child,
+// :last-child, :only-child, :nth-child(), :first-of-type, :last-of-type,
+// :empty and :root.
+//
+// Supported declaration groups: colour/background, font size/weight/style,
+// text decoration/alignment, line-height, display block/inline/inline-block/
+// none/flex, margin/padding (longhand and shorthand), border width/colour,
+// border-radius, width/height/min/max, flex-direction, justify-content,
+// align-items, flex-grow and gap.  Unknown properties and values are ignored.
 
-use crate::html::{self, Node, T_A, T_ARTICLE, T_ASIDE, T_B, T_BIG, T_BLOCKQUOTE, T_BODY, T_BR, T_BUTTON, T_CENTER, T_CODE, T_DIV, T_EM, T_FIGCAPTION, T_FIGURE, T_FOOTER, T_FORM, T_H1, T_H2, T_H3, T_H4, T_H5, T_H6, T_HEAD, T_HEADER, T_HR, T_HTML, T_I, T_IMG, T_INPUT, T_LABEL, T_LI, T_LINK, T_MAIN, T_META, T_NAV, T_OL, T_P, T_PRE, T_ROOT, T_SCRIPT, T_SECTION, T_SMALL, T_SPAN, T_STRONG, T_STYLE, T_TABLE, T_TBODY, T_TD, T_THEAD, T_TH, T_TITLE, T_TR, T_TT, T_UL};
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::dom::{Dom, NodeId, Selector, KIND_COMMENT, KIND_DOCTYPE, KIND_DOCUMENT, KIND_ELEMENT, KIND_TEXT, NONE_ID};
+use crate::html;
 use crate::style::{
-    Style, DISPLAY_BLOCK, DISPLAY_INLINE, DISPLAY_INLINE_BLOCK, DISPLAY_NONE, I_UNSET,
+    Style, DISPLAY_BLOCK, DISPLAY_FLEX, DISPLAY_INLINE, DISPLAY_INLINE_BLOCK, DISPLAY_NONE,
+    FLEX_COLUMN, FLEX_ROW, I_UNSET, W_AUTO,
 };
-use crate::util::{eq_ci, parse_dec, parse_hex, trim};
+use crate::util::{eq_ci, find, parse_dec, parse_hex, trim};
 
 pub const INK: u32 = 0xdbe4f0;
 pub const MUTED: u32 = 0x9aa8bd;
@@ -20,127 +32,203 @@ pub const PAGE_BG: u32 = 0x0d1117;
 pub const PRE_BG: u32 = 0x0e141e;
 pub const LINE: u32 = 0x2a3648;
 
+pub const ORIGIN_UA: u8 = 0;
+pub const ORIGIN_AUTHOR: u8 = 1;
+pub const ORIGIN_INLINE: u8 = 2;
+
+const MAX_RULES: usize = 2048;
+const MAX_DECLS: usize = 8192;
+const MAX_MATCHED: usize = 4096;
+
 #[derive(Clone, Copy)]
-pub struct Rule {
-    pub sel_off: u32,
-    pub sel_len: u16,
-    pub spec: u16,
+pub struct Decl {
     pub style: Style,
+    pub important: bool,
 }
 
-const MAX_RULES: usize = 160;
-static mut RULES: [Rule; MAX_RULES] = [Rule {
-    sel_off: 0,
-    sel_len: 0,
-    spec: 0,
-    style: Style::blank(),
-}; MAX_RULES];
-static mut RULE_N: usize = 0;
-
-pub fn reset_rules() {
-    unsafe {
-        RULE_N = 0;
-    }
+#[derive(Clone)]
+pub struct Rule {
+    pub selector: Selector,
+    pub decls: Vec<Decl>,
+    pub origin: u8,
+    pub order: u32,
 }
 
-pub fn rule_count() -> usize {
-    unsafe { RULE_N }
+pub struct Sheet {
+    pub rules: Vec<Rule>,
+    order: u32,
+    decls: usize,
 }
 
-pub fn parse_style_blocks(html: &[u8]) {
-    for &(off, len) in html::style_blocks() {
-        let css = &html[off as usize..off as usize + len as usize];
-        parse_css(html, css);
-    }
-}
-
-fn specificity(sel: &[u8]) -> u16 {
-    let sel = trim(sel);
-    let mut spec = 0u16;
-    let mut i = 0usize;
-    let mut in_pseudo = false;
-    while i < sel.len() {
-        match sel[i] {
-            b'#' => {
-                spec = spec.saturating_add(100);
-                in_pseudo = false;
-                i += 1;
-                while i < sel.len()
-                    && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_')
-                {
-                    i += 1;
-                }
-                continue;
-            }
-            b'.' => {
-                spec = spec.saturating_add(10);
-                in_pseudo = false;
-                i += 1;
-                while i < sel.len()
-                    && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_')
-                {
-                    i += 1;
-                }
-                continue;
-            }
-            b':' => {
-                in_pseudo = true;
-            }
-            c if c.is_ascii_alphabetic() && !in_pseudo => {
-                spec = spec.saturating_add(1);
-                while i < sel.len()
-                    && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_')
-                {
-                    i += 1;
-                }
-                continue;
-            }
-            _ => {}
+impl Sheet {
+    pub fn new() -> Self {
+        Sheet {
+            rules: Vec::new(),
+            order: 0,
+            decls: 0,
         }
-        i += 1;
     }
-    spec
-}
 
-fn add_rule(html: &[u8], sel: &[u8], style: &Style) {
-    let sel = trim(sel);
-    if sel.is_empty() {
-        return;
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
     }
-    // Split comma selectors; each becomes its own rule.
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i <= sel.len() {
-        if i == sel.len() || sel[i] == b',' {
-            let part = trim(&sel[start..i]);
-            if !part.is_empty() {
-                unsafe {
-                    if RULE_N < MAX_RULES {
-                        let base = sel.as_ptr() as usize - html.as_ptr() as usize;
-                        let poff = part.as_ptr() as usize - sel.as_ptr() as usize + base;
-                        RULES[RULE_N] = Rule {
-                            sel_off: poff as u32,
-                            sel_len: part.len().min(u16::MAX as usize) as u16,
-                            spec: specificity(part),
-                            style: *style,
-                        };
-                        RULE_N += 1;
+
+    pub fn add_css(&mut self, css: &[u8], origin: u8) {
+        parse_css(self, css, origin);
+    }
+
+    pub fn add_inline(&mut self, text: &[u8], origin: u8) -> Vec<Decl> {
+        let mut out = Vec::new();
+        parse_decls(text, &mut out);
+        for d in &mut out {
+            d.important = d.important;
+        }
+        let _ = origin;
+        out
+    }
+
+    fn push_rule(&mut self, selector: Selector, decls: Vec<Decl>, origin: u8) {
+        if self.rules.len() >= MAX_RULES || decls.is_empty() || self.decls >= MAX_DECLS {
+            return;
+        }
+        self.decls += decls.len();
+        self.order = self.order.saturating_add(1);
+        self.rules.push(Rule {
+            selector,
+            decls,
+            origin,
+            order: self.order,
+        });
+    }
+
+    /// Resolve computed styles for the whole document.  Layout and paint read
+    /// `DomNode::style`; scripts never see partial/unset values.
+    pub fn resolve(&self, dom: &mut Dom) {
+        let doc = dom.document_id();
+        let mut base = Style::blank();
+        base.color = INK;
+        base.color_set = true;
+        base.scale = 1;
+        base.bold = 2;
+        base.italic = 2;
+        base.underline = 2;
+        base.align = 1;
+        base.display = DISPLAY_BLOCK;
+        base.finalize();
+        if let Some(n) = dom.node_mut(doc) {
+            n.style = base;
+        }
+        let mut stack: Vec<(NodeId, Style)> = Vec::new();
+        let mut kids = Vec::new();
+        let mut c = dom.node(doc).map(|n| n.first).unwrap_or(NONE_ID);
+        let mut guard = 0usize;
+        while c != NONE_ID && guard < 9000 {
+            kids.push(c);
+            c = dom.node(c).map(|n| n.next).unwrap_or(NONE_ID);
+            guard += 1;
+        }
+        for &k in kids.iter().rev() {
+            stack.push((k, base));
+        }
+
+        let mut matched: Vec<(u8, u8, u32, u32, Style)> = Vec::new();
+        while let Some((id, parent)) = stack.pop() {
+            let kind = dom.node(id).map(|n| n.kind).unwrap_or(KIND_ELEMENT);
+            let mut s = parent.inherit();
+            if kind == KIND_TEXT {
+                s.display = DISPLAY_INLINE;
+                s.mt = 0;
+                s.mb = 0;
+                s.ml = 0;
+                s.mr = 0;
+                s.pt = 0;
+                s.pb = 0;
+                s.pl = 0;
+                s.pr = 0;
+                s.border = 0;
+                s.border_left = 0;
+                s.finalize();
+            } else if kind == KIND_COMMENT || kind == KIND_DOCTYPE || kind == KIND_DOCUMENT {
+                s.display = DISPLAY_NONE;
+                s.finalize();
+            } else {
+                let (tag, name) = dom
+                    .node(id)
+                    .map(|n| (n.tag, n.name.clone()))
+                    .unwrap_or((html::T_UNKNOWN, String::new()));
+                defaults(tag, &name, &mut s);
+                matched.clear();
+                for r in &self.rules {
+                    if r.selector.matches(dom, id) {
+                        for d in &r.decls {
+                            if matched.len() < MAX_MATCHED {
+                                matched.push((
+                                    d.important as u8,
+                                    r.origin,
+                                    r.selector.specificity,
+                                    r.order,
+                                    d.style,
+                                ));
+                            }
+                        }
                     }
                 }
+                if let Some(text) = dom.attr(id, "style") {
+                    let mut decs = Vec::new();
+                    parse_decls(text.as_bytes(), &mut decs);
+                    for (i, d) in decs.iter().enumerate() {
+                        if matched.len() < MAX_MATCHED {
+                            matched.push((
+                                d.important as u8,
+                                ORIGIN_INLINE,
+                                1_000_000,
+                                self.order.saturating_add(i as u32 + 1),
+                                d.style,
+                            ));
+                        }
+                    }
+                }
+                matched.sort_by_key(|m| (m.0, m.1, m.2, m.3));
+                for m in matched.iter() {
+                    s.apply(&m.4);
+                }
+                s.finalize();
             }
-            start = i + 1;
+            if let Some(n) = dom.node_mut(id) {
+                n.style = s;
+            }
+            let mut kids = Vec::new();
+            let mut c = dom.node(id).map(|n| n.first).unwrap_or(NONE_ID);
+            let mut guard = 0usize;
+            while c != NONE_ID && guard < 9000 {
+                kids.push(c);
+                c = dom.node(c).map(|n| n.next).unwrap_or(NONE_ID);
+                guard += 1;
+            }
+            for &k in kids.iter().rev() {
+                stack.push((k, s));
+            }
         }
-        i += 1;
     }
 }
 
-fn parse_css(html: &[u8], css: &[u8]) {
+pub fn parse_style_blocks(dom: &Dom) -> Sheet {
+    let mut sheet = Sheet::new();
+    for css in dom.style_sources() {
+        sheet.add_css(css.as_bytes(), ORIGIN_AUTHOR);
+    }
+    sheet
+}
+
+fn whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
+}
+
+fn parse_css(sheet: &mut Sheet, css: &[u8], origin: u8) {
     let mut i = 0usize;
-    let mut depth = 0usize;
     while i < css.len() {
-        // comments
         if i + 1 < css.len() && css[i] == b'/' && css[i + 1] == b'*' {
-            if let Some(rel) = crate::util::find(&css[i + 2..], b"*/") {
+            if let Some(rel) = find(&css[i + 2..], b"*/") {
                 i = i + 2 + rel + 2;
             } else {
                 break;
@@ -153,13 +241,17 @@ fn parse_css(html: &[u8], css: &[u8]) {
         if i >= css.len() {
             break;
         }
+        if css[i] == b'}' {
+            i += 1;
+            continue;
+        }
         if css[i] == b'@' {
-            // Skip at-rule: to ';' or a balanced block.
+            // At-rules are skipped honestly: no @media/@font-face support yet.
             while i < css.len() && css[i] != b';' && css[i] != b'{' {
                 i += 1;
             }
             if i < css.len() && css[i] == b'{' {
-                depth = 1;
+                let mut depth = 1usize;
                 i += 1;
                 while i < css.len() && depth > 0 {
                     if css[i] == b'{' {
@@ -175,13 +267,16 @@ fn parse_css(html: &[u8], css: &[u8]) {
             continue;
         }
         let sstart = i;
-        while i < css.len() && css[i] != b'{' {
+        while i < css.len() && css[i] != b'{' && css[i] != b'}' {
             i += 1;
         }
-        if i >= css.len() {
-            break;
+        if i >= css.len() || css[i] != b'{' {
+            if i < css.len() {
+                i += 1;
+            }
+            continue;
         }
-        let selector = &css[sstart..i];
+        let selector_text = trim(&css[sstart..i]);
         i += 1;
         let dstart = i;
         let mut nest = 1usize;
@@ -194,17 +289,18 @@ fn parse_css(html: &[u8], css: &[u8]) {
             i += 1;
         }
         let dend = if nest == 0 { i - 1 } else { css.len() };
-        let mut st = Style::blank();
-        apply_decls(&mut st, &css[dstart..dend]);
-        add_rule(html, selector, &st);
+        let mut decls = Vec::new();
+        parse_decls(&css[dstart..dend], &mut decls);
+        if decls.is_empty() || selector_text.is_empty() {
+            continue;
+        }
+        for sel in Selector::parse_list(selector_text) {
+            sheet.push_rule(sel, decls.clone(), origin);
+        }
     }
 }
 
-fn whitespace(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
-}
-
-pub fn apply_decls(style: &mut Style, text: &[u8]) {
+pub fn parse_decls(text: &[u8], out: &mut Vec<Decl>) {
     let mut i = 0usize;
     while i < text.len() {
         while i < text.len() && (whitespace(text[i]) || text[i] == b';') {
@@ -213,12 +309,19 @@ pub fn apply_decls(style: &mut Style, text: &[u8]) {
         if i >= text.len() {
             break;
         }
+        if text[i] == b'/' && i + 1 < text.len() && text[i + 1] == b'*' {
+            if let Some(rel) = find(&text[i + 2..], b"*/") {
+                i = i + 2 + rel + 2;
+                continue;
+            }
+            break;
+        }
         let ps = i;
-        while i < text.len() && text[i] != b':' && text[i] != b';' {
+        while i < text.len() && text[i] != b':' && text[i] != b';' && text[i] != b'}' {
             i += 1;
         }
         if i >= text.len() || text[i] != b':' {
-            while i < text.len() && text[i] != b';' {
+            while i < text.len() && text[i] != b';' && text[i] != b'}' {
                 i += 1;
             }
             continue;
@@ -226,135 +329,240 @@ pub fn apply_decls(style: &mut Style, text: &[u8]) {
         let prop = trim(&text[ps..i]);
         i += 1;
         let vs = i;
-        while i < text.len() && text[i] != b';' {
+        // Values may contain semicolons inside strings (rare); the subset has
+        // no string-valued properties, so a plain scan is sufficient.
+        while i < text.len() && text[i] != b';' && text[i] != b'}' {
             i += 1;
         }
-        let value = trim(&text[vs..i]);
-        apply_prop(style, prop, value);
+        let mut value = trim(&text[vs..i]);
+        let mut important = false;
+        if let Some(p) = find_ci_rev(value, b"important") {
+            let before = trim(&value[..p]);
+            if before.ends_with(b"!") {
+                important = true;
+                value = trim(&before[..before.len() - 1]);
+            }
+        }
+        let mut st = Style::blank();
+        if apply_prop(&mut st, prop, value) {
+            out.push(Decl {
+                style: st,
+                important,
+            });
+        }
         if i < text.len() {
             i += 1;
         }
     }
 }
 
-fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) {
+fn find_ci_rev(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    let mut i = haystack.len() - needle.len();
+    loop {
+        if eq_ci(&haystack[i..i + needle.len()], needle) {
+            return Some(i);
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    None
+}
+
+fn tokens(value: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < value.len() {
+        while i < value.len() && whitespace(value[i]) {
+            i += 1;
+        }
+        if i >= value.len() {
+            break;
+        }
+        let st = i;
+        while i < value.len() && !whitespace(value[i]) {
+            i += 1;
+        }
+        out.push(&value[st..i]);
+    }
+    out
+}
+
+fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) -> bool {
     if value.is_empty() {
-        return;
+        return false;
     }
     if eq_ci(prop, b"color") {
         if let Some(c) = parse_color(value) {
             s.color = c;
             s.color_set = true;
+            return true;
         }
-    } else if eq_ci(prop, b"background") || eq_ci(prop, b"background-color") {
+    } else if eq_ci(prop, b"background-color") {
         if eq_ci(trim(value), b"transparent") {
-            return;
+            return true;
         }
         if let Some(c) = parse_color(value) {
             s.bg = c;
             s.bg_set = true;
+            return true;
+        }
+    } else if eq_ci(prop, b"background") {
+        if eq_ci(trim(value), b"transparent") {
+            return true;
+        }
+        for t in tokens(value) {
+            if let Some(c) = parse_color(t) {
+                s.bg = c;
+                s.bg_set = true;
+                return true;
+            }
         }
     } else if eq_ci(prop, b"font-size") {
-        s.scale = parse_font_scale(value);
+        if let Some(scale) = parse_font_scale(value) {
+            s.scale = scale;
+            return true;
+        }
     } else if eq_ci(prop, b"font-weight") {
         if eq_ci(value, b"bold") || eq_ci(value, b"bolder") {
             s.bold = 1;
-        } else if eq_ci(value, b"normal") || eq_ci(value, b"lighter") {
+            return true;
+        }
+        if eq_ci(value, b"normal") || eq_ci(value, b"lighter") {
             s.bold = 2;
-        } else if let Some(n) = parse_dec(value) {
+            return true;
+        }
+        if let Some(n) = parse_dec(value) {
             s.bold = if n >= 600 { 1 } else { 2 };
+            return true;
         }
     } else if eq_ci(prop, b"font-style") {
         s.italic = if eq_ci(value, b"italic") || eq_ci(value, b"oblique") {
             1
-        } else {
+        } else if eq_ci(value, b"normal") {
             2
+        } else {
+            return false;
         };
+        return true;
     } else if eq_ci(prop, b"text-decoration") || eq_ci(prop, b"text-decoration-line") {
         s.underline = if crate::util::find_ci(value, b"underline").is_some() {
             1
         } else {
             2
         };
+        return true;
     } else if eq_ci(prop, b"text-align") {
         s.align = if eq_ci(value, b"center") {
             2
-        } else if eq_ci(value, b"right") {
+        } else if eq_ci(value, b"right") || eq_ci(value, b"end") {
             3
-        } else {
+        } else if eq_ci(value, b"left") || eq_ci(value, b"start") || eq_ci(value, b"justify") {
             1
-        };
-    } else if eq_ci(prop, b"display") {
-        s.display = if eq_ci(value, b"none") {
-            DISPLAY_NONE
-        } else if eq_ci(value, b"inline") {
-            DISPLAY_INLINE
-        } else if eq_ci(value, b"inline-block") {
-            DISPLAY_INLINE_BLOCK
         } else {
-            DISPLAY_BLOCK
+            return false;
         };
+        return true;
+    } else if eq_ci(prop, b"display") {
+        if eq_ci(value, b"none") {
+            s.display = DISPLAY_NONE;
+        } else if eq_ci(value, b"inline") {
+            s.display = DISPLAY_INLINE;
+        } else if eq_ci(value, b"inline-block") {
+            s.display = DISPLAY_INLINE_BLOCK;
+        } else if eq_ci(value, b"flex") {
+            s.display = DISPLAY_FLEX;
+        } else if eq_ci(value, b"block") || eq_ci(value, b"list-item") || eq_ci(value, b"table") {
+            s.display = DISPLAY_BLOCK;
+        } else if eq_ci(value, b"inline-flex") {
+            s.display = DISPLAY_INLINE_BLOCK;
+        } else {
+            return false;
+        }
+        return true;
     } else if eq_ci(prop, b"margin") {
-        shorthand(&mut s.mt, &mut s.mb, &mut s.ml, &mut s.mr, value);
+        return shorthand(&mut s.mt, &mut s.mb, &mut s.ml, &mut s.mr, value);
     } else if eq_ci(prop, b"margin-top") {
         if let Some(v) = parse_len(value) {
             s.mt = v;
+            return true;
         }
     } else if eq_ci(prop, b"margin-bottom") {
         if let Some(v) = parse_len(value) {
             s.mb = v;
+            return true;
         }
     } else if eq_ci(prop, b"margin-left") {
         if let Some(v) = parse_len(value) {
             s.ml = v;
+            return true;
         }
     } else if eq_ci(prop, b"margin-right") {
         if let Some(v) = parse_len(value) {
             s.mr = v;
+            return true;
         }
     } else if eq_ci(prop, b"padding") {
-        shorthand(&mut s.pt, &mut s.pb, &mut s.pl, &mut s.pr, value);
+        return shorthand(&mut s.pt, &mut s.pb, &mut s.pl, &mut s.pr, value);
     } else if eq_ci(prop, b"padding-top") {
         if let Some(v) = parse_len(value) {
             s.pt = v;
+            return true;
         }
     } else if eq_ci(prop, b"padding-bottom") {
         if let Some(v) = parse_len(value) {
             s.pb = v;
+            return true;
         }
     } else if eq_ci(prop, b"padding-left") {
         if let Some(v) = parse_len(value) {
             s.pl = v;
+            return true;
         }
     } else if eq_ci(prop, b"padding-right") {
         if let Some(v) = parse_len(value) {
             s.pr = v;
+            return true;
         }
-    } else if eq_ci(prop, b"border") || eq_ci(prop, b"border-top") || eq_ci(prop, b"border-bottom")
-        || eq_ci(prop, b"border-left") || eq_ci(prop, b"border-right")
+    } else if eq_ci(prop, b"border")
+        || eq_ci(prop, b"border-top")
+        || eq_ci(prop, b"border-bottom")
+        || eq_ci(prop, b"border-left")
+        || eq_ci(prop, b"border-right")
     {
-        let mut w = 1i16;
+        let mut w = 0i16;
         let mut col = 0u32;
         let mut has_col = false;
         let mut any = false;
-        for tok in tokens(value) {
-            if eq_ci(tok, b"none") || eq_ci(tok, b"hidden") {
+        for t in tokens(value) {
+            if eq_ci(t, b"none") || eq_ci(t, b"hidden") {
                 w = 0;
                 any = true;
-            } else if let Some(v) = parse_px(tok) {
+            } else if let Some(v) = parse_px(t) {
                 w = v.max(0);
                 any = true;
-            } else if let Some(c) = parse_color(tok) {
+            } else if let Some(c) = parse_color(t) {
                 col = c;
                 has_col = true;
                 any = true;
-            } else if eq_ci(tok, b"solid") || eq_ci(tok, b"dashed") || eq_ci(tok, b"dotted") {
+            } else if eq_ci(t, b"solid")
+                || eq_ci(t, b"dashed")
+                || eq_ci(t, b"dotted")
+                || eq_ci(t, b"double")
+            {
                 any = true;
             }
         }
         if any {
             if eq_ci(prop, b"border-left") {
                 s.border_left = w;
+            } else if eq_ci(prop, b"border-right") {
+                // right border shares the uniform field in this subset
+                s.border = w;
             } else {
                 s.border = w;
             }
@@ -362,52 +570,174 @@ fn apply_prop(s: &mut Style, prop: &[u8], value: &[u8]) {
                 s.border_color = col;
                 s.border_color_set = true;
             }
+            return true;
         }
     } else if eq_ci(prop, b"border-color") {
         if let Some(c) = parse_color(value) {
             s.border_color = c;
             s.border_color_set = true;
+            return true;
+        }
+    } else if eq_ci(prop, b"border-width") {
+        if let Some(v) = parse_px(value) {
+            s.border = v.max(0);
+            return true;
         }
     } else if eq_ci(prop, b"border-radius") {
         if let Some(v) = parse_px(value) {
             s.radius = v.max(0);
+            return true;
         }
     } else if eq_ci(prop, b"width") {
+        if eq_ci(value, b"auto") {
+            s.w_px = W_AUTO;
+            s.w_pct = 0;
+            return true;
+        }
         if let Some(v) = parse_px(value) {
             s.w_px = v.max(0);
-        } else if let Some(v) = parse_pct(value) {
+            return true;
+        }
+        if let Some(v) = parse_pct(value) {
             s.w_pct = v;
+            return true;
         }
     } else if eq_ci(prop, b"height") {
+        if eq_ci(value, b"auto") {
+            s.h_px = W_AUTO;
+            s.h_pct = 0;
+            return true;
+        }
         if let Some(v) = parse_px(value) {
             s.h_px = v.max(0);
-        } else if let Some(v) = parse_pct(value) {
+            return true;
+        }
+        if let Some(v) = parse_pct(value) {
             s.h_pct = v;
+            return true;
+        }
+    } else if eq_ci(prop, b"min-width") {
+        if let Some(v) = parse_px(value) {
+            s.min_w = v.max(0);
+            return true;
+        }
+    } else if eq_ci(prop, b"max-width") {
+        if eq_ci(value, b"none") {
+            s.max_w = 0;
+            return true;
+        }
+        if let Some(v) = parse_px(value) {
+            s.max_w = v.max(0);
+            return true;
+        }
+        if let Some(v) = parse_pct(value) {
+            s.max_w = v;
+            return true;
+        }
+    } else if eq_ci(prop, b"min-height") {
+        if let Some(v) = parse_px(value) {
+            s.min_h = v.max(0);
+            return true;
+        }
+    } else if eq_ci(prop, b"max-height") {
+        if eq_ci(value, b"none") {
+            s.max_h = 0;
+            return true;
+        }
+        if let Some(v) = parse_px(value) {
+            s.max_h = v.max(0);
+            return true;
         }
     } else if eq_ci(prop, b"line-height") {
+        if eq_ci(value, b"normal") {
+            s.line_h = 0;
+            return true;
+        }
         if let Some(v) = parse_px(value) {
             s.line_h = v.max(0);
-        } else if let Some(v) = parse_dec(value) {
-            // unitless multiplier: approximate against the 8x16 cell
-            s.line_h = (v.max(0) as i16).saturating_mul(16);
+            return true;
+        }
+        if let Some(p) = parse_pct(value) {
+            s.line_h = (p as i32 * 16 / 100).clamp(0, 4000) as i16;
+            return true;
+        }
+        if let Some(n) = parse_dec(value) {
+            s.line_h = (n.max(1) * 16).clamp(0, 4000) as i16;
+            return true;
+        }
+    } else if eq_ci(prop, b"flex-direction") {
+        if eq_ci(value, b"column") || eq_ci(value, b"column-reverse") {
+            s.flex_dir = FLEX_COLUMN;
+        } else if eq_ci(value, b"row") || eq_ci(value, b"row-reverse") {
+            s.flex_dir = FLEX_ROW;
+        } else {
+            return false;
+        }
+        return true;
+    } else if eq_ci(prop, b"justify-content") {
+        s.justify = if eq_ci(value, b"center") {
+            2
+        } else if eq_ci(value, b"flex-end") || eq_ci(value, b"end") {
+            3
+        } else if eq_ci(value, b"space-between") {
+            4
+        } else if eq_ci(value, b"flex-start") || eq_ci(value, b"start") {
+            1
+        } else {
+            return false;
+        };
+        return true;
+    } else if eq_ci(prop, b"align-items") {
+        s.align_items = if eq_ci(value, b"center") {
+            2
+        } else if eq_ci(value, b"flex-end") || eq_ci(value, b"end") {
+            3
+        } else if eq_ci(value, b"stretch") {
+            4
+        } else if eq_ci(value, b"flex-start") || eq_ci(value, b"start") {
+            1
+        } else {
+            return false;
+        };
+        return true;
+    } else if eq_ci(prop, b"flex-grow") {
+        if let Some(n) = parse_dec(value) {
+            s.flex_grow = n.clamp(0, 8) as u8;
+            return true;
+        }
+    } else if eq_ci(prop, b"gap") || eq_ci(prop, b"column-gap") || eq_ci(prop, b"row-gap") {
+        if let Some(v) = parse_px(value) {
+            s.gap = v.max(0);
+            return true;
+        }
+    } else if eq_ci(prop, b"font") {
+        for t in tokens(value) {
+            if let Some(scale) = parse_font_scale(t) {
+                s.scale = scale;
+                return true;
+            }
         }
     }
+    false
 }
 
-fn shorthand(mt: &mut i16, mb: &mut i16, ml: &mut i16, mr: &mut i16, value: &[u8]) {
+fn shorthand(mt: &mut i16, mb: &mut i16, ml: &mut i16, mr: &mut i16, value: &[u8]) -> bool {
     let mut v = [I_UNSET; 4];
     let mut n = 0usize;
     for tok in tokens(value) {
         if n >= 4 {
             break;
         }
-        if let Some(x) = parse_len(tok) {
+        if eq_ci(tok, b"auto") {
+            v[n] = 0;
+            n += 1;
+        } else if let Some(x) = parse_len(tok) {
             v[n] = x;
             n += 1;
         }
     }
     if n == 0 {
-        return;
+        return false;
     }
     let (t, r, b, l) = match n {
         1 => (v[0], v[0], v[0], v[0]),
@@ -419,32 +749,7 @@ fn shorthand(mt: &mut i16, mb: &mut i16, ml: &mut i16, mr: &mut i16, value: &[u8
     *mr = r;
     *mb = b;
     *ml = l;
-}
-
-fn tokens(value: &[u8]) -> TokenIter<'_> {
-    TokenIter { s: value, i: 0 }
-}
-
-struct TokenIter<'a> {
-    s: &'a [u8],
-    i: usize,
-}
-
-impl<'a> Iterator for TokenIter<'a> {
-    type Item = &'a [u8];
-    fn next(&mut self) -> Option<&'a [u8]> {
-        while self.i < self.s.len() && whitespace(self.s[self.i]) {
-            self.i += 1;
-        }
-        if self.i >= self.s.len() {
-            return None;
-        }
-        let start = self.i;
-        while self.i < self.s.len() && !whitespace(self.s[self.i]) {
-            self.i += 1;
-        }
-        Some(&self.s[start..self.i])
-    }
+    true
 }
 
 fn parse_len(v: &[u8]) -> Option<i16> {
@@ -457,12 +762,20 @@ fn parse_len(v: &[u8]) -> Option<i16> {
 
 fn parse_px(v: &[u8]) -> Option<i16> {
     let v = trim(v);
+    if v.is_empty() {
+        return None;
+    }
     let digits = if v.ends_with(b"px") {
         &v[..v.len() - 2]
-    } else if v.ends_with(b"em") || v.ends_with(b"rem") {
-        // approximate em as 16px
-        let n = parse_dec(&v[..v.len() - if v.ends_with(b"rem") { 3 } else { 2 }])?;
-        return Some((n.saturating_mul(16)).clamp(0, 2000) as i16);
+    } else if v.ends_with(b"rem") {
+        let n = parse_dec(&v[..v.len() - 3])?;
+        return Some((n.saturating_mul(16)).clamp(0, 4000) as i16);
+    } else if v.ends_with(b"em") {
+        let n = parse_dec(&v[..v.len() - 2])?;
+        return Some((n.saturating_mul(16)).clamp(0, 4000) as i16);
+    } else if v.ends_with(b"pt") {
+        let n = parse_dec(&v[..v.len() - 2])?;
+        return Some((n.saturating_mul(4) / 3).clamp(0, 4000) as i16);
     } else {
         v
     };
@@ -474,27 +787,39 @@ fn parse_pct(v: &[u8]) -> Option<i16> {
     if !v.ends_with(b"%") {
         return None;
     }
-    parse_dec(&v[..v.len() - 1]).map(|n| n.clamp(0, 100) as i16)
+    parse_dec(&v[..v.len() - 1]).map(|n| n.clamp(0, 1000) as i16)
 }
 
-fn parse_font_scale(v: &[u8]) -> u8 {
+fn parse_font_scale(v: &[u8]) -> Option<u8> {
     let v = trim(v);
-    if eq_ci(v, b"large") || eq_ci(v, b"larger") || eq_ci(v, b"x-large") {
-        return 2;
-    }
-    if eq_ci(v, b"small") || eq_ci(v, b"smaller") || eq_ci(v, b"x-small") {
-        return 1;
-    }
-    if let Some(p) = parse_pct(v) {
-        return if p >= 140 { 2 } else { 1 };
-    }
-    if let Some(n) = parse_px(v) {
-        return if n >= 22 { 2 } else { 1 };
-    }
-    if let Some(mult) = parse_dec(v) {
-        return if mult >= 2 { 2 } else { 1 };
-    }
-    1
+    let px = if eq_ci(v, b"xx-small") || eq_ci(v, b"x-small") || eq_ci(v, b"small") {
+        12.0
+    } else if eq_ci(v, b"medium") {
+        16.0
+    } else if eq_ci(v, b"large") {
+        20.0
+    } else if eq_ci(v, b"x-large") || eq_ci(v, b"larger") {
+        28.0
+    } else if eq_ci(v, b"xx-large") {
+        36.0
+    } else if let Some(p) = parse_pct(v) {
+        16.0 * p as f64 / 100.0
+    } else if let Some(n) = parse_px(v) {
+        n as f64
+    } else if let Some(n) = parse_dec(v) {
+        16.0 * n as f64
+    } else {
+        return None;
+    };
+    Some(if px >= 46.0 {
+        4
+    } else if px >= 30.0 {
+        3
+    } else if px >= 20.0 {
+        2
+    } else {
+        1
+    })
 }
 
 pub fn parse_color(v: &[u8]) -> Option<u32> {
@@ -513,17 +838,30 @@ pub fn parse_color(v: &[u8]) -> Option<u32> {
         if h.len() == 6 {
             return parse_hex(h);
         }
+        if h.len() == 8 {
+            return parse_hex(&h[..6]);
+        }
         return None;
     }
-    if v.len() > 4 && eq_ci(&v[..4], b"rgb(") && v.ends_with(b")") {
-        let inner = &v[4..v.len() - 1];
+    if v.len() > 4
+        && (eq_ci(&v[..4], b"rgb(") || (v.len() > 5 && eq_ci(&v[..5], b"rgba(")))
+        && v.ends_with(b")")
+    {
+        let start = v.iter().position(|&b| b == b'(')? + 1;
+        let inner = &v[start..v.len() - 1];
         let mut vals = [0u32; 3];
         let mut n = 0usize;
         for tok in inner.split(|&b| b == b',') {
             if n >= 3 {
                 break;
             }
-            vals[n] = parse_dec(trim(tok))?.clamp(0, 255) as u32;
+            let t = trim(tok);
+            let parsed = if let Some(p) = parse_pct(t) {
+                ((p as u32 * 255) / 100).min(255)
+            } else {
+                parse_dec(t)? as u32
+            };
+            vals[n] = parsed.clamp(0, 255);
             n += 1;
         }
         if n == 3 {
@@ -568,108 +906,34 @@ pub fn parse_color(v: &[u8]) -> Option<u32> {
         AMBER
     } else if eq_ci(v, b"muted") {
         MUTED
+    } else if eq_ci(v, b"transparent") {
+        return None;
+    } else if eq_ci(v, b"currentcolor") {
+        return None;
     } else {
         return None;
     };
     Some(c)
 }
 
-fn class_has(html: &[u8], off: u32, len: u16, name: &[u8]) -> bool {
-    let s = &html[off as usize..off as usize + len as usize];
-    let mut i = 0usize;
-    while i < s.len() {
-        while i < s.len() && whitespace(s[i]) {
-            i += 1;
-        }
-        let start = i;
-        while i < s.len() && !whitespace(s[i]) {
-            i += 1;
-        }
-        if i > start && &s[start..i] == name {
-            return true;
-        }
-    }
-    false
-}
-
-fn selector_matches(sel: &[u8], node: &Node, html: &[u8]) -> bool {
-    let mut sel = trim(sel);
-    if sel.is_empty() {
-        return false;
-    }
-    // Drop pseudo-classes and unsupported combinators by keeping the last
-    // compound selector after whitespace.
-    let mut last = 0usize;
-    let mut i = 0usize;
-    while i < sel.len() {
-        if whitespace(sel[i]) {
-            last = i + 1;
-        }
-        i += 1;
-    }
-    if last > 0 {
-        sel = trim(&sel[last..]);
-    }
-    if let Some(pos) = sel.iter().position(|&b| b == b':') {
-        sel = &sel[..pos];
-    }
-    if sel.is_empty() {
-        return false;
-    }
-    if sel == b"*" {
-        return true;
-    }
-    let mut i = 0usize;
-    let ts = i;
-    while i < sel.len() && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_') {
-        i += 1;
-    }
-    if i > ts {
-        let tag = html::tag_from_name(&sel[ts..i]);
-        if tag == html::T_UNKNOWN || tag != node.tag {
-            return false;
-        }
-    }
-    while i < sel.len() {
-        let kind = sel[i];
-        if kind != b'.' && kind != b'#' {
-            return false;
-        }
-        i += 1;
-        let ns = i;
-        while i < sel.len() && (sel[i].is_ascii_alphanumeric() || sel[i] == b'-' || sel[i] == b'_') {
-            i += 1;
-        }
-        let name = &sel[ns..i];
-        if name.is_empty() {
-            return false;
-        }
-        if kind == b'.' {
-            if node.class_len == 0 || !class_has(html, node.class_off, node.class_len, name) {
-                return false;
-            }
-        } else {
-            if node.id_len == 0
-                || node.id_len as usize != name.len()
-                || &html[node.id_off as usize..node.id_off as usize + node.id_len as usize] != name
-            {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn defaults(tag: u8, s: &mut Style) {
+fn defaults(tag: u8, _name: &str, s: &mut Style) {
+    // Most elements are block by default in this subset; known phrasing
+    // content and custom elements are inline.  A shadow/UA sheet is not
+    // exposed to pages, but author rules always win over these defaults.
     s.display = DISPLAY_BLOCK;
     match tag {
-        T_ROOT | T_HTML | T_BODY => {
+        html::T_ROOT | html::T_HTML | html::T_BODY => {
             s.display = DISPLAY_BLOCK;
+            s.mt = 8;
+            s.mb = 8;
+            s.ml = 8;
+            s.mr = 8;
         }
-        T_HEAD | T_TITLE | T_STYLE | T_SCRIPT | T_META | T_LINK => {
+        html::T_HEAD | html::T_TITLE | html::T_STYLE | html::T_SCRIPT | html::T_META
+        | html::T_LINK | html::T_BASE | html::T_NOSCRIPT | html::T_TEMPLATE => {
             s.display = DISPLAY_NONE;
         }
-        T_H1 => {
+        html::T_H1 => {
             s.scale = 2;
             s.bold = 1;
             s.color = 0xf5f7fb;
@@ -677,7 +941,7 @@ fn defaults(tag: u8, s: &mut Style) {
             s.mt = 14;
             s.mb = 8;
         }
-        T_H2 => {
+        html::T_H2 => {
             s.scale = 2;
             s.bold = 1;
             s.color = 0xf2c879;
@@ -685,64 +949,64 @@ fn defaults(tag: u8, s: &mut Style) {
             s.mt = 18;
             s.mb = 8;
         }
-        T_H3 => {
+        html::T_H3 => {
             s.bold = 1;
             s.color = 0x8ec7ff;
             s.color_set = true;
             s.mt = 12;
             s.mb = 5;
         }
-        T_H4 | T_H5 | T_H6 => {
+        html::T_H4 | html::T_H5 | html::T_H6 => {
             s.bold = 1;
             s.color = 0xa8c7e8;
             s.color_set = true;
             s.mt = 10;
             s.mb = 4;
         }
-        T_P => {
+        html::T_P => {
             s.mt = 4;
             s.mb = 10;
         }
-        T_DIV | T_SECTION | T_HEADER | T_FOOTER | T_NAV | T_MAIN | T_ARTICLE | T_ASIDE
-        | T_FIGURE | T_FORM | T_CENTER => {
+        html::T_DIV | html::T_SECTION | html::T_HEADER | html::T_FOOTER | html::T_NAV
+        | html::T_MAIN | html::T_ARTICLE | html::T_ASIDE | html::T_FIGURE | html::T_FORM
+        | html::T_CENTER | html::T_DL | html::T_DETAILS | html::T_SUMMARY => {
             s.display = DISPLAY_BLOCK;
         }
-        T_SPAN => {
+        html::T_SPAN | html::T_TT | html::T_LABEL
+        | html::T_MARK | html::T_U | html::T_S | html::T_SUB | html::T_SUP | html::T_INS
+        | html::T_DEL | html::T_BR | html::T_WBR | html::T_UNKNOWN => {
             s.display = DISPLAY_INLINE;
         }
-        T_A => {
+        html::T_A => {
             s.display = DISPLAY_INLINE;
             s.color = BLUE;
             s.color_set = true;
             s.underline = 1;
         }
-        T_STRONG | T_B => {
+        html::T_STRONG | html::T_B => {
             s.display = DISPLAY_INLINE;
             s.bold = 1;
         }
-        T_EM | T_I => {
+        html::T_EM | html::T_I => {
             s.display = DISPLAY_INLINE;
             s.italic = 1;
         }
-        T_UL | T_OL => {
+        html::T_UL | html::T_OL => {
             s.mt = 6;
             s.mb = 10;
             s.pl = 24;
         }
-        T_LI => {
+        html::T_LI => {
             s.mt = 2;
             s.mb = 2;
         }
-        T_BR => {
-            s.display = DISPLAY_INLINE;
-        }
-        T_HR => {
+        html::T_HR => {
             s.mt = 12;
             s.mb = 12;
             s.bg = LINE;
             s.bg_set = true;
         }
-        T_PRE => {
+        html::T_PRE => {
             s.bg = PRE_BG;
             s.bg_set = true;
             s.border = 1;
@@ -758,7 +1022,7 @@ fn defaults(tag: u8, s: &mut Style) {
             s.color = 0xbfe3c8;
             s.color_set = true;
         }
-        T_CODE => {
+        html::T_CODE => {
             s.display = DISPLAY_INLINE;
             s.bg = 0x1a2432;
             s.bg_set = true;
@@ -770,7 +1034,7 @@ fn defaults(tag: u8, s: &mut Style) {
             s.pr = 3;
             s.radius = 3;
         }
-        T_BLOCKQUOTE => {
+        html::T_BLOCKQUOTE => {
             s.pl = 14;
             s.border_left = 3;
             s.border_color = AMBER;
@@ -781,14 +1045,14 @@ fn defaults(tag: u8, s: &mut Style) {
             s.color_set = true;
             s.italic = 1;
         }
-        T_TABLE => {
+        html::T_TABLE => {
             s.mt = 12;
             s.mb = 14;
         }
-        T_THEAD | T_TBODY | T_TR => {
+        html::T_THEAD | html::T_TBODY | html::T_TFOOT | html::T_TR => {
             s.display = DISPLAY_BLOCK;
         }
-        T_TD | T_TH => {
+        html::T_TD | html::T_TH => {
             s.display = DISPLAY_BLOCK;
             s.border = 1;
             s.border_color = LINE;
@@ -797,18 +1061,18 @@ fn defaults(tag: u8, s: &mut Style) {
             s.pb = 8;
             s.pl = 9;
             s.pr = 9;
-            if tag == T_TH {
+            if tag == html::T_TH {
                 s.bold = 1;
                 s.bg = 0x18202e;
                 s.bg_set = true;
             }
         }
-        T_IMG => {
+        html::T_IMG => {
             s.display = DISPLAY_BLOCK;
             s.mt = 8;
             s.mb = 12;
         }
-        T_BUTTON => {
+        html::T_BUTTON => {
             s.display = DISPLAY_INLINE_BLOCK;
             s.bg = 0x1c2636;
             s.bg_set = true;
@@ -824,21 +1088,48 @@ fn defaults(tag: u8, s: &mut Style) {
             s.color = 0xcfe6ff;
             s.color_set = true;
         }
-        T_BIG => {
+        html::T_BIG => {
             s.display = DISPLAY_INLINE;
             s.scale = 2;
         }
-        T_SMALL => {
+        html::T_SMALL => {
             s.display = DISPLAY_INLINE;
             s.color = 0x8b98ad;
             s.color_set = true;
         }
-        T_TT | T_LABEL => {
-            s.display = DISPLAY_INLINE;
-        }
-        T_INPUT => {
+        html::T_INPUT => {
             s.display = DISPLAY_INLINE_BLOCK;
             s.w_px = 180;
+            s.h_px = 24;
+            s.pl = 6;
+            s.pr = 6;
+            s.pt = 3;
+            s.pb = 3;
+            s.bg = 0x0b0f16;
+            s.bg_set = true;
+            s.border = 1;
+            s.border_color = 0x36455c;
+            s.border_color_set = true;
+            s.radius = 4;
+        }
+        html::T_TEXTAREA => {
+            s.display = DISPLAY_INLINE_BLOCK;
+            s.w_px = 260;
+            s.h_px = 80;
+            s.pl = 6;
+            s.pr = 6;
+            s.pt = 4;
+            s.pb = 4;
+            s.bg = 0x0b0f16;
+            s.bg_set = true;
+            s.border = 1;
+            s.border_color = 0x36455c;
+            s.border_color_set = true;
+            s.radius = 4;
+        }
+        html::T_SELECT => {
+            s.display = DISPLAY_INLINE_BLOCK;
+            s.w_px = 160;
             s.h_px = 24;
             s.bg = 0x0b0f16;
             s.bg_set = true;
@@ -847,71 +1138,37 @@ fn defaults(tag: u8, s: &mut Style) {
             s.border_color_set = true;
             s.radius = 4;
         }
-        T_FIGCAPTION => {
+        html::T_OPTION => {
+            s.display = DISPLAY_BLOCK;
+        }
+        html::T_FIGCAPTION => {
             s.color = MUTED;
             s.color_set = true;
             s.mt = 4;
             s.mb = 8;
         }
+        html::T_CAPTION => {
+            s.color = MUTED;
+            s.color_set = true;
+            s.mt = 4;
+            s.mb = 4;
+        }
+        html::T_DT => {
+            s.bold = 1;
+            s.mt = 4;
+        }
+        html::T_DD => {
+            s.ml = 24;
+            s.mb = 4;
+        }
+        html::T_IFRAME | html::T_VIDEO | html::T_AUDIO | html::T_CANVAS => {
+            s.display = DISPLAY_BLOCK;
+        }
         _ => {}
     }
 }
 
-pub fn resolve(nodes: &mut [Node], html: &[u8]) {
-    let rules = unsafe { &RULES[..RULE_N] };
-    for i in 0..nodes.len() {
-        let parent = nodes[i].parent;
-        let mut s = if parent != html::NONE && (parent as usize) < nodes.len() {
-            nodes[parent as usize].style.inherit()
-        } else {
-            let mut root = Style::blank();
-            root.color = INK;
-            root.color_set = true;
-            root.scale = 1;
-            root.bold = 2;
-            root.italic = 2;
-            root.underline = 2;
-            root.align = 1;
-            root.inherit()
-        };
-        if nodes[i].kind == html::KIND_TEXT {
-            s.display = DISPLAY_INLINE;
-            s.mt = 0;
-            s.mb = 0;
-            s.ml = 0;
-            s.mr = 0;
-            s.pt = 0;
-            s.pb = 0;
-            s.pl = 0;
-            s.pr = 0;
-            s.border = 0;
-            s.border_left = 0;
-        } else {
-            defaults(nodes[i].tag, &mut s);
-            let mut level = 0u16;
-            while level <= 120 {
-                for r in rules {
-                    if r.spec != level {
-                        continue;
-                    }
-                    let sel = &html[r.sel_off as usize..r.sel_off as usize + r.sel_len as usize];
-                    if selector_matches(sel, &nodes[i], html) {
-                        s.apply(&r.style);
-                    }
-                }
-                level += 1;
-            }
-            if nodes[i].style_len > 0 {
-                let off = nodes[i].style_off as usize;
-                let len = nodes[i].style_len as usize;
-                if off + len <= html.len() {
-                    let mut partial = Style::blank();
-                    apply_decls(&mut partial, &html[off..off + len]);
-                    s.apply(&partial);
-                }
-            }
-        }
-        s.finalize();
-        nodes[i].style = s;
-    }
+#[allow(dead_code)]
+fn _unused(_: u8) {
+    let _ = ORIGIN_UA;
 }

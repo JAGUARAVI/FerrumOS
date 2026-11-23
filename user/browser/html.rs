@@ -1,19 +1,25 @@
-// A small, forgiving HTML tokenizer and tree builder.
+// HTML parsing for the native Ferrum browser engine.
 //
-// The parser never allocates: nodes live in a fixed arena, decoded text in a
-// fixed byte arena, and attribute values are ranges into the original page
-// source.  It accepts malformed input (unclosed tags, stray '<', truncated
-// attributes) and always returns a usable document tree.
+// The tokenizer and tree builder are deliberately forgiving: malformed tags,
+// misnested formatting elements, truncated attributes, bogus comments and EOF
+// in the middle of a construct must never panic.  The output is a real DOM
+// arena (`crate::dom::Dom`) with parent/child/sibling links; the flat `Node`
+// record below is only the layout/paint projection built from that tree.
 
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::dom::{self, Dom, NodeId, NONE_ID};
 use crate::style::Style;
-use crate::util::{eq_ci, find_ci, parse_dec, trim};
+use crate::util::{eq_ci, parse_dec, parse_hex, trim};
 
 pub const NONE: u16 = u16::MAX;
 
 pub const KIND_ELEM: u8 = 0;
 pub const KIND_TEXT: u8 = 1;
 
-// tag ids
+// Tag ids.  Unknown/custom elements use T_UNKNOWN and keep their real name in
+// the DOM node; CSS tag matching and serialization use the name.
 pub const T_ROOT: u8 = 0;
 pub const T_HTML: u8 = 1;
 pub const T_HEAD: u8 = 2;
@@ -70,88 +76,108 @@ pub const T_INPUT: u8 = 52;
 pub const T_LABEL: u8 = 53;
 pub const T_TT: u8 = 54;
 pub const T_UNKNOWN: u8 = 55;
+pub const T_TEXTAREA: u8 = 56;
+pub const T_SELECT: u8 = 57;
+pub const T_OPTION: u8 = 58;
+pub const T_OPTGROUP: u8 = 59;
+pub const T_BASE: u8 = 60;
+pub const T_AREA: u8 = 61;
+pub const T_EMBED: u8 = 62;
+pub const T_SOURCE: u8 = 63;
+pub const T_TRACK: u8 = 64;
+pub const T_WBR: u8 = 65;
+pub const T_TFOOT: u8 = 66;
+pub const T_CAPTION: u8 = 67;
+pub const T_COLGROUP: u8 = 68;
+pub const T_COL: u8 = 69;
+pub const T_DL: u8 = 70;
+pub const T_DT: u8 = 71;
+pub const T_DD: u8 = 72;
+pub const T_DETAILS: u8 = 73;
+pub const T_SUMMARY: u8 = 74;
+pub const T_MARK: u8 = 75;
+pub const T_U: u8 = 76;
+pub const T_S: u8 = 77;
+pub const T_SUB: u8 = 78;
+pub const T_SUP: u8 = 79;
+pub const T_INS: u8 = 80;
+pub const T_DEL: u8 = 81;
+pub const T_VIDEO: u8 = 82;
+pub const T_AUDIO: u8 = 83;
+pub const T_CANVAS: u8 = 84;
+pub const T_IFRAME: u8 = 85;
+pub const T_NOSCRIPT: u8 = 86;
+pub const T_TEMPLATE: u8 = 87;
+pub const T_XMP: u8 = 88;
+pub const T_PLAINTEXT: u8 = 89;
 
+/// Flat layout/paint projection of one DOM node.  Text and attribute values
+/// live in caller-owned byte buffers; offsets never point into the source page
+/// so DOM-created nodes serialize and lay out exactly like parsed ones.
 #[derive(Clone, Copy)]
 pub struct Node {
     pub kind: u8,
     pub tag: u8,
-    pub _pad0: u8,
-    pub _pad1: u8,
     pub parent: u16,
     pub first: u16,
     pub last: u16,
     pub next: u16,
     pub text_off: u32,
     pub text_len: u32,
-    pub class_off: u32,
-    pub class_len: u16,
-    pub id_off: u32,
-    pub id_len: u16,
     pub href_off: u32,
     pub href_len: u16,
     pub src_off: u32,
     pub src_len: u16,
     pub alt_off: u32,
     pub alt_len: u16,
+    pub value_off: u32,
+    pub value_len: u16,
+    pub placeholder_off: u32,
+    pub placeholder_len: u16,
     pub aw: u16,
     pub ah: u16,
     pub aw_pct: u16,
     pub ah_pct: u16,
-    pub style_off: u32,
-    pub style_len: u16,
+    pub dom_id: u32,
+    pub flags: u8,
     pub style: Style,
 }
+
+pub const F_CHECKED: u8 = 1;
+pub const F_DISABLED: u8 = 2;
+pub const F_INPUT: u8 = 4;
+pub const F_BUTTON: u8 = 8;
 
 impl Node {
     pub const fn empty() -> Self {
         Node {
             kind: KIND_ELEM,
             tag: T_UNKNOWN,
-            _pad0: 0,
-            _pad1: 0,
             parent: NONE,
             first: NONE,
             last: NONE,
             next: NONE,
             text_off: 0,
             text_len: 0,
-            class_off: 0,
-            class_len: 0,
-            id_off: 0,
-            id_len: 0,
             href_off: 0,
             href_len: 0,
             src_off: 0,
             src_len: 0,
             alt_off: 0,
             alt_len: 0,
+            value_off: 0,
+            value_len: 0,
+            placeholder_off: 0,
+            placeholder_len: 0,
             aw: 0,
             ah: 0,
             aw_pct: 0,
             ah_pct: 0,
-            style_off: 0,
-            style_len: 0,
+            dom_id: NONE_ID,
+            flags: 0,
             style: Style::blank(),
         }
     }
-}
-
-pub const MAX_STYLE_BLOCKS: usize = 8;
-static mut STYLE_BLOCKS: [(u32, u32); MAX_STYLE_BLOCKS] = [(0, 0); MAX_STYLE_BLOCKS];
-static mut STYLE_BLOCK_N: usize = 0;
-static mut TITLE_BUF: [u8; 256] = [0; 256];
-static mut TITLE_LEN: usize = 0;
-
-pub fn style_blocks() -> &'static [(u32, u32)] {
-    unsafe { &STYLE_BLOCKS[..STYLE_BLOCK_N] }
-}
-
-pub fn title() -> &'static [u8] {
-    unsafe { &TITLE_BUF[..TITLE_LEN] }
-}
-
-fn lower(b: u8) -> u8 {
-    b.to_ascii_lowercase()
 }
 
 pub fn tag_from_name(name: &[u8]) -> u8 {
@@ -162,37 +188,42 @@ pub fn tag_from_name(name: &[u8]) -> u8 {
             b'b' => T_B,
             b'i' => T_I,
             b'p' => T_P,
+            b's' => T_S,
+            b'u' => T_U,
             _ => T_UNKNOWN,
         },
-        2 => {
-            let a = lower(name[0]);
-            let b = lower(name[1]);
-            match (a, b) {
-                (b'h', b'r') => T_HR,
-                (b'u', b'l') => T_UL,
-                (b'o', b'l') => T_OL,
-                (b'l', b'i') => T_LI,
-                (b'b', b'r') => T_BR,
-                (b't', b'd') => T_TD,
-                (b't', b'h') => T_TH,
-                (b't', b'r') => T_TR,
-                (b'e', b'm') => T_EM,
-                (b'h', b'1') => T_H1,
-                (b'h', b'2') => T_H2,
-                (b'h', b'3') => T_H3,
-                (b'h', b'4') => T_H4,
-                (b'h', b'5') => T_H5,
-                (b'h', b'6') => T_H6,
-                (b't', b't') => T_TT,
-                _ => T_UNKNOWN,
-            }
-        }
+        2 => match (lower(name[0]), lower(name[1])) {
+            (b'h', b'r') => T_HR,
+            (b'u', b'l') => T_UL,
+            (b'o', b'l') => T_OL,
+            (b'l', b'i') => T_LI,
+            (b'b', b'r') => T_BR,
+            (b't', b'd') => T_TD,
+            (b't', b'h') => T_TH,
+            (b't', b'r') => T_TR,
+            (b'e', b'm') => T_EM,
+            (b'h', b'1') => T_H1,
+            (b'h', b'2') => T_H2,
+            (b'h', b'3') => T_H3,
+            (b'h', b'4') => T_H4,
+            (b'h', b'5') => T_H5,
+            (b'h', b'6') => T_H6,
+            (b't', b't') => T_TT,
+            (b'd', b'l') => T_DL,
+            (b'd', b't') => T_DT,
+            (b'd', b'd') => T_DD,
+            _ => T_UNKNOWN,
+        },
         3 => match (lower(name[0]), lower(name[1]), lower(name[2])) {
             (b'd', b'i', b'v') => T_DIV,
             (b'p', b'r', b'e') => T_PRE,
             (b'i', b'm', b'g') => T_IMG,
             (b'n', b'a', b'v') => T_NAV,
             (b'b', b'i', b'g') => T_BIG,
+            (b's', b'u', b'b') => T_SUB,
+            (b's', b'u', b'p') => T_SUP,
+            (b'i', b'n', b's') => T_INS,
+            (b'd', b'e', b'l') => T_DEL,
             _ => T_UNKNOWN,
         },
         4 => match (lower(name[0]), lower(name[1]), lower(name[2]), lower(name[3])) {
@@ -205,6 +236,9 @@ pub fn tag_from_name(name: &[u8]) -> u8 {
             (b'm', b'e', b't', b'a') => T_META,
             (b'm', b'a', b'i', b'n') => T_MAIN,
             (b'f', b'o', b'r', b'm') => T_FORM,
+            (b'b', b'a', b's', b'e') => T_BASE,
+            (b'a', b'r', b'e', b'a') => T_AREA,
+            (b'm', b'a', b'r', b'k') => T_MARK,
             _ => T_UNKNOWN,
         },
         5 => match name {
@@ -213,9 +247,13 @@ pub fn tag_from_name(name: &[u8]) -> u8 {
             b"table" => T_TABLE,
             b"tbody" => T_TBODY,
             b"thead" => T_THEAD,
+            b"tfoot" => T_TFOOT,
             b"small" => T_SMALL,
             b"label" => T_LABEL,
             b"input" => T_INPUT,
+            b"embed" => T_EMBED,
+            b"audio" => T_AUDIO,
+            b"video" => T_VIDEO,
             _ => T_UNKNOWN,
         },
         6 => match name {
@@ -227,17 +265,32 @@ pub fn tag_from_name(name: &[u8]) -> u8 {
             b"center" => T_CENTER,
             b"figure" => T_FIGURE,
             b"aside" => T_ASIDE,
-            _ => {
-                if eq_ci(name, b"h1") {
-                    T_H1
-                } else {
-                    T_UNKNOWN
-                }
-            }
+            b"option" => T_OPTION,
+            b"select" => T_SELECT,
+            b"source" => T_SOURCE,
+            b"iframe" => T_IFRAME,
+            b"canvas" => T_CANVAS,
+            _ => T_UNKNOWN,
         },
         7 => match name {
             b"section" => T_SECTION,
             b"article" => T_ARTICLE,
+            b"caption" => T_CAPTION,
+            b"details" => T_DETAILS,
+            b"summary" => T_SUMMARY,
+            b"track" => T_TRACK,
+            _ => T_UNKNOWN,
+        },
+        8 => match name {
+            b"textarea" => T_TEXTAREA,
+            b"optgroup" => T_OPTGROUP,
+            b"colgroup" => T_COLGROUP,
+            b"noscript" => T_NOSCRIPT,
+            b"template" => T_TEMPLATE,
+            _ => T_UNKNOWN,
+        },
+        9 => match name {
+            b"plaintext" => T_PLAINTEXT,
             _ => T_UNKNOWN,
         },
         10 => match name {
@@ -252,15 +305,116 @@ pub fn tag_from_name(name: &[u8]) -> u8 {
     }
 }
 
+/// Canonical lower-case name for a known tag id (used by DOM serialization,
+/// UA defaults and diagnostics).  Unknown elements keep their stored name.
+pub fn tag_name(tag: u8) -> &'static str {
+    match tag {
+        T_ROOT => "#document",
+        T_HTML => "html",
+        T_HEAD => "head",
+        T_BODY => "body",
+        T_TITLE => "title",
+        T_STYLE => "style",
+        T_SCRIPT => "script",
+        T_H1 => "h1",
+        T_H2 => "h2",
+        T_H3 => "h3",
+        T_H4 => "h4",
+        T_H5 => "h5",
+        T_H6 => "h6",
+        T_P => "p",
+        T_DIV => "div",
+        T_SPAN => "span",
+        T_A => "a",
+        T_STRONG => "strong",
+        T_B => "b",
+        T_EM => "em",
+        T_I => "i",
+        T_UL => "ul",
+        T_OL => "ol",
+        T_LI => "li",
+        T_BR => "br",
+        T_HR => "hr",
+        T_PRE => "pre",
+        T_CODE => "code",
+        T_BLOCKQUOTE => "blockquote",
+        T_TABLE => "table",
+        T_THEAD => "thead",
+        T_TBODY => "tbody",
+        T_TR => "tr",
+        T_TD => "td",
+        T_TH => "th",
+        T_IMG => "img",
+        T_META => "meta",
+        T_LINK => "link",
+        T_SECTION => "section",
+        T_HEADER => "header",
+        T_FOOTER => "footer",
+        T_NAV => "nav",
+        T_MAIN => "main",
+        T_ARTICLE => "article",
+        T_ASIDE => "aside",
+        T_BUTTON => "button",
+        T_BIG => "big",
+        T_SMALL => "small",
+        T_CENTER => "center",
+        T_FIGURE => "figure",
+        T_FIGCAPTION => "figcaption",
+        T_FORM => "form",
+        T_INPUT => "input",
+        T_LABEL => "label",
+        T_TT => "tt",
+        T_TEXTAREA => "textarea",
+        T_SELECT => "select",
+        T_OPTION => "option",
+        T_OPTGROUP => "optgroup",
+        T_BASE => "base",
+        T_AREA => "area",
+        T_EMBED => "embed",
+        T_SOURCE => "source",
+        T_TRACK => "track",
+        T_WBR => "wbr",
+        T_TFOOT => "tfoot",
+        T_CAPTION => "caption",
+        T_COLGROUP => "colgroup",
+        T_COL => "col",
+        T_DL => "dl",
+        T_DT => "dt",
+        T_DD => "dd",
+        T_DETAILS => "details",
+        T_SUMMARY => "summary",
+        T_MARK => "mark",
+        T_U => "u",
+        T_S => "s",
+        T_SUB => "sub",
+        T_SUP => "sup",
+        T_INS => "ins",
+        T_DEL => "del",
+        T_VIDEO => "video",
+        T_AUDIO => "audio",
+        T_CANVAS => "canvas",
+        T_IFRAME => "iframe",
+        T_NOSCRIPT => "noscript",
+        T_TEMPLATE => "template",
+        T_XMP => "xmp",
+        T_PLAINTEXT => "plaintext",
+        _ => "unknown",
+    }
+}
+
 pub fn is_void(tag: u8) -> bool {
-    matches!(tag, T_BR | T_HR | T_IMG | T_META | T_LINK | T_INPUT)
+    matches!(
+        tag,
+        T_BR | T_HR | T_IMG | T_META | T_LINK | T_INPUT | T_BASE | T_AREA | T_EMBED
+            | T_SOURCE | T_TRACK | T_WBR | T_COL
+    )
+}
+
+pub fn is_raw_text(tag: u8) -> bool {
+    matches!(tag, T_SCRIPT | T_STYLE | T_TITLE | T_TEXTAREA | T_XMP | T_PLAINTEXT)
 }
 
 /// Tags that open a block box for the parser's implicit-close rules.
-///
-/// `T_IMG` is deliberately absent: an image is void phrasing content and must
-/// not close an open `<p>`, otherwise an inline image cannot share its text
-/// line.  (The default CSS still gives a bare `<img>` `display:block`.)
 pub fn is_block_tag(tag: u8) -> bool {
     matches!(
         tag,
@@ -282,6 +436,7 @@ pub fn is_block_tag(tag: u8) -> bool {
             | T_TABLE
             | T_THEAD
             | T_TBODY
+            | T_TFOOT
             | T_TR
             | T_TD
             | T_TH
@@ -297,6 +452,12 @@ pub fn is_block_tag(tag: u8) -> bool {
             | T_FIGCAPTION
             | T_FORM
             | T_CENTER
+            | T_DL
+            | T_DT
+            | T_DD
+            | T_DETAILS
+            | T_SUMMARY
+            | T_CAPTION
     )
 }
 
@@ -304,473 +465,185 @@ fn is_heading(tag: u8) -> bool {
     (T_H1..=T_H6).contains(&tag)
 }
 
-#[derive(Clone, Copy)]
-struct Attr {
-    name_off: u32,
-    name_len: u16,
-    val_off: u32,
-    val_len: u16,
+fn is_head_only(tag: u8) -> bool {
+    matches!(tag, T_BASE | T_LINK | T_META | T_TITLE | T_STYLE | T_SCRIPT | T_NOSCRIPT | T_TEMPLATE)
 }
 
-impl Attr {
-    const fn empty() -> Self {
-        Attr {
-            name_off: 0,
-            name_len: 0,
-            val_off: 0,
-            val_len: 0,
-        }
-    }
+#[inline]
+fn lower(b: u8) -> u8 {
+    b.to_ascii_lowercase()
 }
 
-pub struct ParseResult {
-    pub count: usize,
-    pub body: u16,
-    pub root: u16,
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c)
 }
 
-struct Parser<'a> {
-    src: &'a [u8],
-    nodes: &'a mut [Node],
-    n: usize,
-    text: &'a mut [u8],
-    text_n: usize,
-    current: u16,
+/// Decode character references into an ASCII-approximated string.  The console
+/// font is an 8x16 Latin glyph set, so codepoints outside printable ASCII are
+/// mapped to a readable equivalent (or `?`) instead of being dropped.
+pub fn decode_entities(raw: &[u8]) -> String {
+    let mut out = String::new();
+    decode_entities_into(&mut out, raw);
+    out
 }
 
-pub fn parse(
-    src: &[u8],
-    nodes: &mut [Node],
-    text: &mut [u8],
-) -> ParseResult {
-    unsafe {
-        STYLE_BLOCK_N = 0;
-        TITLE_LEN = 0;
-    }
-    for node in nodes.iter_mut() {
-        *node = Node::empty();
-    }
-    nodes[0].kind = KIND_ELEM;
-    nodes[0].tag = T_ROOT;
-    let mut p = Parser {
-        src,
-        nodes,
-        n: 1,
-        text,
-        text_n: 0,
-        current: 0,
-    };
-    p.run();
-    let mut body = NONE;
+pub fn decode_entities_into(out: &mut String, raw: &[u8]) {
     let mut i = 0usize;
-    while i < p.n {
-        if p.nodes[i].tag == T_BODY {
-            body = i as u16;
-            break;
+    while i < raw.len() {
+        if raw[i] != b'&' {
+            push_byte(out, raw[i]);
+            i += 1;
+            continue;
         }
+        let mut end = i + 1;
+        while end < raw.len() && end < i + 34 && raw[end] != b';' && raw[end] != b'<' && raw[end] != b'&' {
+            end += 1;
+        }
+        if end >= raw.len() || raw[end] != b';' {
+            push_byte(out, b'&');
+            i += 1;
+            continue;
+        }
+        let body = &raw[i + 1..end];
+        if let Some(b) = named_entity(body) {
+            push_byte(out, b);
+            i = end + 1;
+            continue;
+        }
+        if body.starts_with(b"#x") || body.starts_with(b"#X") {
+            if let Some(v) = parse_hex(&body[2..]) {
+                push_byte(out, codepoint_to_ascii(v));
+                i = end + 1;
+                continue;
+            }
+        } else if body.starts_with(b"#") {
+            if let Some(v) = parse_dec(&body[1..]) {
+                push_byte(out, codepoint_to_ascii(v as u32));
+                i = end + 1;
+                continue;
+            }
+        }
+        // Unknown reference: keep the source text, matching HTML's forgiving
+        // treatment of a bare ampersand.
+        push_byte(out, b'&');
         i += 1;
     }
-    if body == NONE {
-        // No <body>: use <html>, else the root.
-        i = 0;
-        while i < p.n {
-            if p.nodes[i].tag == T_HTML {
-                body = i as u16;
-                break;
-            }
-            i += 1;
-        }
-        if body == NONE {
-            body = 0;
-        }
-    }
-    ParseResult {
-        count: p.n,
-        body,
-        root: 0,
+}
+
+fn push_byte(out: &mut String, b: u8) {
+    if b >= 0x20 && b != 0x7f {
+        out.push(b as char);
+    } else if b == b'\n' || b == b'\t' || b == b'\r' {
+        out.push(b as char);
     }
 }
 
-impl<'a> Parser<'a> {
-    fn add_node(&mut self, kind: u8, tag: u8) -> Option<u16> {
-        if self.n >= self.nodes.len() {
-            return None;
-        }
-        let idx = self.n as u16;
-        let parent = self.current;
-        self.nodes[self.n] = Node::empty();
-        self.nodes[self.n].kind = kind;
-        self.nodes[self.n].tag = tag;
-        self.nodes[self.n].parent = parent;
-        if parent != NONE {
-            let p = parent as usize;
-            if self.nodes[p].last != NONE {
-                let last = self.nodes[p].last as usize;
-                self.nodes[last].next = idx;
-            } else {
-                self.nodes[p].first = idx;
-            }
-            self.nodes[p].last = idx;
-        }
-        self.n += 1;
-        Some(idx)
-    }
+fn named_entity(body: &[u8]) -> Option<u8> {
+    let b = if eq_ci(body, b"amp") {
+        b'&'
+    } else if eq_ci(body, b"lt") {
+        b'<'
+    } else if eq_ci(body, b"gt") {
+        b'>'
+    } else if eq_ci(body, b"quot") {
+        b'"'
+    } else if eq_ci(body, b"apos") {
+        b'\''
+    } else if eq_ci(body, b"nbsp") {
+        b' '
+    } else if eq_ci(body, b"ensp") || eq_ci(body, b"emsp") || eq_ci(body, b"thinsp") {
+        b' '
+    } else if eq_ci(body, b"middot") || eq_ci(body, b"bull") {
+        b'*'
+    } else if eq_ci(body, b"mdash") || eq_ci(body, b"ndash") || eq_ci(body, b"minus") {
+        b'-'
+    } else if eq_ci(body, b"hellip") {
+        b'.'
+    } else if eq_ci(body, b"copy") {
+        b'c'
+    } else if eq_ci(body, b"reg") {
+        b'R'
+    } else if eq_ci(body, b"trade") {
+        b'T'
+    } else if eq_ci(body, b"lsquo") || eq_ci(body, b"rsquo") {
+        b'\''
+    } else if eq_ci(body, b"ldquo") || eq_ci(body, b"rdquo") {
+        b'"'
+    } else if eq_ci(body, b"laquo") {
+        b'<'
+    } else if eq_ci(body, b"raquo") {
+        b'>'
+    } else if eq_ci(body, b"times") {
+        b'x'
+    } else if eq_ci(body, b"divide") || eq_ci(body, b"sol") {
+        b'/'
+    } else if eq_ci(body, b"plusmn") {
+        b'+'
+    } else if eq_ci(body, b"deg") {
+        b'^'
+    } else if eq_ci(body, b"micro") {
+        b'u'
+    } else if eq_ci(body, b"para") || eq_ci(body, b"sect") {
+        b'#'
+    } else if eq_ci(body, b"frac12") {
+        b'1'
+    } else if eq_ci(body, b"frac14") {
+        b'1'
+    } else if eq_ci(body, b"frac34") {
+        b'3'
+    } else if eq_ci(body, b"euro") {
+        b'E'
+    } else if eq_ci(body, b"pound") {
+        b'L'
+    } else if eq_ci(body, b"yen") {
+        b'Y'
+    } else if eq_ci(body, b"cent") {
+        b'c'
+    } else if eq_ci(body, b"larr") {
+        b'<'
+    } else if eq_ci(body, b"rarr") {
+        b'>'
+    } else if eq_ci(body, b"uarr") {
+        b'^'
+    } else if eq_ci(body, b"darr") {
+        b'v'
+    } else if eq_ci(body, b"check") {
+        b'v'
+    } else if eq_ci(body, b"cross") {
+        b'x'
+    } else {
+        return None;
+    };
+    Some(b)
+}
 
-    fn attr(&self, attrs: &[Attr], name: &[u8]) -> Option<(u32, u16)> {
-        for a in attrs {
-            if a.name_len as usize == name.len()
-                && eq_ci(&self.src[a.name_off as usize..a.name_off as usize + a.name_len as usize], name)
-            {
-                return Some((a.val_off, a.val_len));
-            }
-        }
-        None
-    }
-
-    fn close_to(&mut self, tag: u8) {
-        let mut cur = self.current;
-        while cur != NONE && cur != 0 {
-            if self.nodes[cur as usize].tag == tag {
-                self.current = self.nodes[cur as usize].parent;
-                return;
-            }
-            cur = self.nodes[cur as usize].parent;
-        }
-    }
-
-    /// Close an open <p>/<li>/<tr>/<td>/<heading> before a sibling-style tag.
-    fn implicit_close(&mut self, new_tag: u8) {
-        let mut n = self.current;
-        while n != NONE && n != 0 {
-            let t = self.nodes[n as usize].tag;
-            let close = if new_tag == T_LI {
-                t == T_LI
-            } else if new_tag == T_TR {
-                t == T_TR
-            } else if new_tag == T_TD || new_tag == T_TH {
-                t == T_TD || t == T_TH
-            } else if is_heading(new_tag) {
-                is_heading(t)
-            } else if new_tag == T_P || is_block_tag(new_tag) {
-                t == T_P
-            } else {
-                false
-            };
-            if close {
-                self.current = self.nodes[n as usize].parent;
-                return;
-            }
-            if is_block_tag(t) && !matches!(t, T_LI) {
-                // only P/heading/etc. are implicit-close candidates; a real
-                // block boundary stops the search
-                if !(new_tag == T_LI && t == T_UL) && !(new_tag == T_LI && t == T_OL) {
-                    return;
-                }
-            }
-            n = self.nodes[n as usize].parent;
-        }
-    }
-
-    fn append_text(&mut self, decoded: &[u8]) -> usize {
-        let space = self.text.len().saturating_sub(self.text_n);
-        let n = decoded.len().min(space);
-        if n > 0 {
-            self.text[self.text_n..self.text_n + n].copy_from_slice(&decoded[..n]);
-            self.text_n += n;
-        }
-        n
-    }
-
-    fn push_text(&mut self, raw: &[u8]) {
-        if raw.is_empty() || self.current == NONE {
-            return;
-        }
-        let cur_tag = self.nodes[self.current as usize].tag;
-        if cur_tag == T_HEAD || cur_tag == T_TITLE || cur_tag == T_STYLE || cur_tag == T_SCRIPT {
-            return;
-        }
-        let mut tmp = [0u8; 512];
-        let mut used = 0usize;
-        let mut i = 0usize;
-        while i < raw.len() {
-            let (adv, out) = decode_entity(&raw[i..]);
-            let b = if adv > 0 { out } else { raw[i] };
-            if used < tmp.len() {
-                tmp[used] = b;
-                used += 1;
-            } else {
-                self.flush_text(&tmp[..used]);
-                used = 0;
-                tmp[0] = b;
-                used = 1;
-            }
-            i += if adv > 0 { adv } else { 1 };
-        }
-        if used > 0 {
-            self.flush_text(&tmp[..used]);
-        }
-    }
-
-    fn flush_text(&mut self, decoded: &[u8]) {
-        if decoded.is_empty() {
-            return;
-        }
-        // Collapse runs of whitespace once here (except in <pre> subtrees,
-        // where layout preserves it because the node text is still raw).
-        let off = self.text_n as u32;
-        let n = self.append_text(decoded);
-        if n == 0 {
-            return;
-        }
-        if let Some(idx) = self.add_node(KIND_TEXT, T_UNKNOWN) {
-            self.nodes[idx as usize].text_off = off;
-            self.nodes[idx as usize].text_len = n as u32;
-        }
-    }
-
-    fn run(&mut self) {
-        let mut i = 0usize;
-        let len = self.src.len();
-        while i < len {
-            if self.src[i] != b'<' {
-                let start = i;
-                while i < len && self.src[i] != b'<' {
-                    i += 1;
-                }
-                self.push_text(&self.src[start..i]);
-                continue;
-            }
-            if i + 1 >= len {
-                self.push_text(b"<");
-                break;
-            }
-            if self.src[i + 1] == b'!' {
-                // comment or doctype
-                if i + 3 < len && &self.src[i + 2..i + 4] == b"--" {
-                    if let Some(rel) = find_ci(&self.src[i + 4..], b"-->") {
-                        i = i + 4 + rel + 3;
-                        continue;
-                    }
-                    break;
-                }
-                if let Some(rel) = self.src[i..].iter().position(|&b| b == b'>') {
-                    i += rel + 1;
-                    continue;
-                }
-                break;
-            }
-            if self.src[i + 1] == b'/' {
-                let mut j = i + 2;
-                let ns = j;
-                while j < len && (self.src[j].is_ascii_alphanumeric() || self.src[j] == b'-') {
-                    j += 1;
-                }
-                let tag = tag_from_name(&self.src[ns..j]);
-                while j < len && self.src[j] != b'>' {
-                    j += 1;
-                }
-                if j < len {
-                    j += 1;
-                }
-                if tag != T_UNKNOWN {
-                    self.close_to(tag);
-                }
-                i = j;
-                continue;
-            }
-            if !(self.src[i + 1].is_ascii_alphabetic()) {
-                self.push_text(b"<");
-                i += 1;
-                continue;
-            }
-            // opening tag
-            let mut j = i + 1;
-            let ns = j;
-            while j < len && (self.src[j].is_ascii_alphanumeric() || self.src[j] == b'-') {
-                j += 1;
-            }
-            let name = &self.src[ns..j];
-            let tag = tag_from_name(name);
-            let mut attrs = [Attr::empty(); 12];
-            let mut nattr = 0usize;
-            let mut self_close = false;
-            while j < len {
-                while j < len && matches!(self.src[j], b' ' | b'\t' | b'\r' | b'\n') {
-                    j += 1;
-                }
-                if j >= len {
-                    break;
-                }
-                if self.src[j] == b'>' {
-                    j += 1;
-                    break;
-                }
-                if self.src[j] == b'/' {
-                    self_close = true;
-                    j += 1;
-                    continue;
-                }
-                let ans = j;
-                while j < len
-                    && !matches!(self.src[j], b'=' | b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
-                {
-                    j += 1;
-                }
-                let ane = j;
-                while j < len && matches!(self.src[j], b' ' | b'\t' | b'\r' | b'\n') {
-                    j += 1;
-                }
-                let mut voff = 0u32;
-                let mut vlen = 0u16;
-                if j < len && self.src[j] == b'=' {
-                    j += 1;
-                    while j < len && matches!(self.src[j], b' ' | b'\t' | b'\r' | b'\n') {
-                        j += 1;
-                    }
-                    if j < len && (self.src[j] == b'"' || self.src[j] == b'\'') {
-                        let q = self.src[j];
-                        j += 1;
-                        voff = j as u32;
-                        while j < len && self.src[j] != q {
-                            j += 1;
-                        }
-                        vlen = (j - voff as usize).min(u16::MAX as usize) as u16;
-                        if j < len {
-                            j += 1;
-                        }
-                    } else {
-                        voff = j as u32;
-                        while j < len
-                            && !matches!(self.src[j], b' ' | b'\t' | b'\r' | b'\n' | b'>')
-                        {
-                            j += 1;
-                        }
-                        vlen = (j - voff as usize).min(u16::MAX as usize) as u16;
-                    }
-                }
-                if nattr < attrs.len() && ane > ans {
-                    attrs[nattr] = Attr {
-                        name_off: ans as u32,
-                        name_len: (ane - ans).min(u16::MAX as usize) as u16,
-                        val_off: voff,
-                        val_len: vlen,
-                    };
-                    nattr += 1;
-                }
-            }
-
-            if tag == T_TITLE {
-                if let Some(rel) = find_ci(&self.src[j..], b"</title") {
-                    let end = j + rel;
-                    let raw = &self.src[j..end];
-                    unsafe {
-                        let mut k = 0usize;
-                        let mut x = 0usize;
-                        while x < raw.len() && k < TITLE_BUF.len() {
-                            let (adv, out) = decode_entity(&raw[x..]);
-                            TITLE_BUF[k] = if adv > 0 { out } else { raw[x] };
-                            k += 1;
-                            x += if adv > 0 { adv } else { 1 };
-                        }
-                        TITLE_LEN = k;
-                    }
-                    if let Some(rel2) = self.src[end..].iter().position(|&b| b == b'>') {
-                        j = end + rel2 + 1;
-                    } else {
-                        j = len;
-                    }
-                }
-                i = j;
-                continue;
-            }
-            if tag == T_STYLE {
-                if let Some(rel) = find_ci(&self.src[j..], b"</style") {
-                    let end = j + rel;
-                    unsafe {
-                        if STYLE_BLOCK_N < MAX_STYLE_BLOCKS {
-                            STYLE_BLOCKS[STYLE_BLOCK_N] = (j as u32, (end - j) as u32);
-                            STYLE_BLOCK_N += 1;
-                        }
-                    }
-                    if let Some(rel2) = self.src[end..].iter().position(|&b| b == b'>') {
-                        j = end + rel2 + 1;
-                    } else {
-                        j = len;
-                    }
-                }
-                i = j;
-                continue;
-            }
-            if tag == T_SCRIPT {
-                if let Some(rel) = find_ci(&self.src[j..], b"</script") {
-                    let end = j + rel;
-                    if let Some(rel2) = self.src[end..].iter().position(|&b| b == b'>') {
-                        j = end + rel2 + 1;
-                    } else {
-                        j = len;
-                    }
-                }
-                i = j;
-                continue;
-            }
-            if tag == T_META || tag == T_LINK {
-                i = j;
-                continue;
-            }
-
-            self.implicit_close(tag);
-            if let Some(idx) = self.add_node(KIND_ELEM, tag) {
-                let k = idx as usize;
-                if let Some((o, l)) = self.attr(&attrs, b"class") {
-                    self.nodes[k].class_off = o;
-                    self.nodes[k].class_len = l;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"id") {
-                    self.nodes[k].id_off = o;
-                    self.nodes[k].id_len = l;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"href") {
-                    self.nodes[k].href_off = o;
-                    self.nodes[k].href_len = l;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"src") {
-                    self.nodes[k].src_off = o;
-                    self.nodes[k].src_len = l;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"alt") {
-                    self.nodes[k].alt_off = o;
-                    self.nodes[k].alt_len = l;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"width") {
-                    let (px, pct) = parse_dim_attr(&self.src[o as usize..o as usize + l as usize]);
-                    self.nodes[k].aw = px;
-                    self.nodes[k].aw_pct = pct;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"height") {
-                    let (px, pct) = parse_dim_attr(&self.src[o as usize..o as usize + l as usize]);
-                    self.nodes[k].ah = px;
-                    self.nodes[k].ah_pct = pct;
-                }
-                if let Some((o, l)) = self.attr(&attrs, b"style") {
-                    self.nodes[k].style_off = o;
-                    self.nodes[k].style_len = l;
-                }
-                if !is_void(tag) && !self_close {
-                    self.current = idx;
-                }
-            }
-            i = j;
-            if tag == T_BODY || tag == T_HTML {
-                // ensure subsequent content lives under body/html as usual
-                // (no special handling needed: current is already the node)
-            }
-        }
+fn codepoint_to_ascii(v: u32) -> u8 {
+    match v {
+        0x20..=0x7e => v as u8,
+        0xa0 => b' ',
+        0x2013 | 0x2014 | 0x2212 => b'-',
+        0x2018 | 0x2019 | 0x2032 => b'\'',
+        0x201c | 0x201d | 0x2033 => b'"',
+        0x2022 | 0x00b7 => b'*',
+        0x2026 => b'.',
+        0x00a9 => b'c',
+        0x00ae => b'R',
+        0x2122 => b'T',
+        0x00b0 => b'^',
+        0x00b1 => b'+',
+        0x00d7 => b'x',
+        0x00f7 => b'/',
+        0x2190 => b'<',
+        0x2192 => b'>',
+        0x2191 => b'^',
+        0x2193 => b'v',
+        _ => b'?',
     }
 }
 
 /// Parse an HTML `width`/`height` attribute.  Returns (pixels, percent);
 /// non-numeric values (including `auto`) produce (0, 0), i.e. intrinsic size.
-fn parse_dim_attr(v: &[u8]) -> (u16, u16) {
+pub fn parse_dim_attr(v: &[u8]) -> (u16, u16) {
     let s = trim(v);
     if s.is_empty() {
         return (0, 0);
@@ -787,69 +660,643 @@ fn parse_dim_attr(v: &[u8]) -> (u16, u16) {
     (0, 0)
 }
 
-/// Decode one `&...;` entity at the start of `s`.  Returns (consumed, byte).
-/// `(0, _)` means "not an entity, copy the byte verbatim".
-fn decode_entity(s: &[u8]) -> (usize, u8) {
-    if s.len() < 3 || s[0] != b'&' {
-        return (0, 0);
-    }
-    let mut end = 1usize;
-    while end < s.len() && end < 32 && s[end] != b';' && s[end] != b'<' && s[end] != b'&' {
-        end += 1;
-    }
-    if end >= s.len() || s[end] != b';' {
-        return (0, 0);
-    }
-    let body = &s[1..end];
-    let out = if eq_ci(body, b"amp") {
-        b'&'
-    } else if eq_ci(body, b"lt") {
-        b'<'
-    } else if eq_ci(body, b"gt") {
-        b'>'
-    } else if eq_ci(body, b"quot") {
-        b'"'
-    } else if eq_ci(body, b"apos") {
-        b'\''
-    } else if eq_ci(body, b"nbsp") {
-        b' '
-    } else if eq_ci(body, b"middot") {
-        b'*'
-    } else if eq_ci(body, b"mdash") || eq_ci(body, b"ndash") {
-        b'-'
-    } else if eq_ci(body, b"hellip") {
-        b'.'
-    } else if eq_ci(body, b"copy") {
-        b'c'
-    } else if eq_ci(body, b"reg") {
-        b'R'
-    } else if eq_ci(body, b"trade") {
-        b'T'
-    } else if body.starts_with(b"#x") || body.starts_with(b"#X") {
-        match crate::util::parse_hex(&body[2..]) {
-            Some(v) => codepoint_to_ascii(v),
-            None => return (0, 0),
-        }
-    } else if body.starts_with(b"#") {
-        match crate::util::parse_dec(&body[1..]) {
-            Some(v) => codepoint_to_ascii(v as u32),
-            None => return (0, 0),
-        }
-    } else {
-        return (0, 0);
-    };
-    (end + 1, out)
+pub struct ParseResult {
+    pub count: usize,
+    pub body: NodeId,
+    pub root: NodeId,
 }
 
-fn codepoint_to_ascii(v: u32) -> u8 {
-    match v {
-        0x20..=0x7e => v as u8,
-        0xa0 => b' ',
-        0x2013 | 0x2014 => b'-',
-        0x2018 | 0x2019 => b'\'',
-        0x201c | 0x201d => b'"',
-        0x2022 => b'*',
-        0x2026 => b'.',
-        _ => b'?',
+/// Parse a standalone document.  The DOM is reset and given the implicit
+/// `html`/`head`/`body` skeleton (an explicit `<html>`/`<head>`/`<body>` merges
+/// attributes into those nodes rather than duplicating them).
+pub fn parse(src: &[u8], dom: &mut Dom) -> ParseResult {
+    let (root, html, head, body) = dom.begin_document();
+    let mut b = Builder {
+        dom,
+        stack: Vec::new(),
+        fragment: false,
+        head_node: head,
+        body_node: body,
+        html_node: html,
+        in_body: false,
+    };
+    b.stack.push(root);
+    b.stack.push(html);
+    b.stack.push(head);
+    b.run(src);
+    let count = dom.node_count();
+    ParseResult { count, body, root }
+}
+
+/// Parse an HTML fragment into `parent` (used by `innerHTML`).  Existing
+/// children are expected to have been removed by the caller.
+pub fn parse_fragment(src: &[u8], dom: &mut Dom, parent: NodeId) {
+    let mut b = Builder {
+        dom,
+        stack: Vec::new(),
+        fragment: true,
+        head_node: NONE_ID,
+        body_node: NONE_ID,
+        html_node: NONE_ID,
+        in_body: true,
+    };
+    b.stack.push(parent);
+    b.run(src);
+}
+
+struct Builder<'a> {
+    dom: &'a mut Dom,
+    stack: Vec<NodeId>,
+    fragment: bool,
+    head_node: NodeId,
+    body_node: NodeId,
+    html_node: NodeId,
+    in_body: bool,
+}
+
+#[derive(Clone)]
+struct Attr {
+    name: String,
+    value: String,
+}
+
+impl<'a> Builder<'a> {
+    fn current(&self) -> NodeId {
+        *self.stack.last().unwrap_or(&NONE_ID)
+    }
+
+    fn current_tag(&self) -> u8 {
+        let id = self.current();
+        if id == NONE_ID {
+            T_UNKNOWN
+        } else {
+            self.dom.node(id).map(|n| n.tag).unwrap_or(T_UNKNOWN)
+        }
+    }
+
+    fn switch_body(&mut self) {
+        if self.fragment || self.in_body || self.body_node == NONE_ID {
+            self.in_body = true;
+            return;
+        }
+        self.in_body = true;
+        self.stack.truncate(1);
+        if self.html_node != NONE_ID {
+            self.stack.push(self.html_node);
+        }
+        self.stack.push(self.body_node);
+    }
+
+    fn switch_head(&mut self) {
+        if self.fragment || self.head_node == NONE_ID {
+            return;
+        }
+        self.stack.truncate(1);
+        if self.html_node != NONE_ID {
+            self.stack.push(self.html_node);
+        }
+        self.stack.push(self.head_node);
+    }
+
+    fn pop_until(&mut self, idx: usize) {
+        if idx + 1 <= self.stack.len() {
+            self.stack.truncate(idx);
+        }
+    }
+
+    fn find_open(&self, name: &[u8]) -> Option<usize> {
+        let mut i = self.stack.len();
+        while i > 1 {
+            i -= 1;
+            let id = self.stack[i];
+            if let Some(n) = self.dom.node(id) {
+                if n.name.len() == name.len() && eq_ci(n.name.as_bytes(), name) {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_open_tag(&self, tag: u8) -> Option<usize> {
+        let mut i = self.stack.len();
+        while i > 1 {
+            i -= 1;
+            if self.dom.node(self.stack[i]).map(|n| n.tag) == Some(tag) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn close_name(&mut self, name: &[u8]) {
+        if let Some(i) = self.find_open(name) {
+            self.pop_until(i);
+        }
+    }
+
+    fn close_tag(&mut self, tag: u8) {
+        if let Some(i) = self.find_open_tag(tag) {
+            self.pop_until(i);
+        }
+    }
+
+    fn close_p(&mut self) {
+        let mut i = self.stack.len();
+        while i > 1 {
+            i -= 1;
+            let t = self.dom.node(self.stack[i]).map(|n| n.tag).unwrap_or(T_UNKNOWN);
+            if t == T_P {
+                self.pop_until(i);
+                return;
+            }
+            if matches!(t, T_TABLE | T_TD | T_TH | T_CAPTION | T_HTML | T_BODY) {
+                return;
+            }
+        }
+    }
+
+    fn implicit_close(&mut self, tag: u8) {
+        if tag == T_LI {
+            let mut i = self.stack.len();
+            while i > 1 {
+                i -= 1;
+                let t = self.dom.node(self.stack[i]).map(|n| n.tag).unwrap_or(T_UNKNOWN);
+                if t == T_LI {
+                    self.pop_until(i);
+                    break;
+                }
+                if matches!(t, T_UL | T_OL | T_TABLE | T_TD | T_TH | T_BODY | T_HTML) {
+                    break;
+                }
+            }
+        } else if tag == T_DT || tag == T_DD {
+            let mut i = self.stack.len();
+            while i > 1 {
+                i -= 1;
+                let t = self.dom.node(self.stack[i]).map(|n| n.tag).unwrap_or(T_UNKNOWN);
+                if t == T_DT || t == T_DD {
+                    self.pop_until(i);
+                    break;
+                }
+                if matches!(t, T_DL | T_BODY | T_HTML) {
+                    break;
+                }
+            }
+        } else if tag == T_TR {
+            if let Some(i) = self.find_open_tag(T_TR) {
+                self.pop_until(i);
+            }
+            if let Some(i) = self.find_open_tag(T_TD) {
+                self.pop_until(i);
+            }
+            if let Some(i) = self.find_open_tag(T_TH) {
+                self.pop_until(i);
+            }
+        } else if tag == T_TD || tag == T_TH {
+            for t in [T_TD, T_TH] {
+                if let Some(i) = self.find_open_tag(t) {
+                    self.pop_until(i);
+                }
+            }
+        } else if tag == T_THEAD || tag == T_TBODY || tag == T_TFOOT {
+            for t in [T_TD, T_TH, T_TR, T_THEAD, T_TBODY, T_TFOOT] {
+                if let Some(i) = self.find_open_tag(t) {
+                    self.pop_until(i);
+                }
+            }
+        } else if tag == T_OPTION {
+            if let Some(i) = self.find_open_tag(T_OPTION) {
+                self.pop_until(i);
+            }
+        } else if tag == T_OPTGROUP {
+            if let Some(i) = self.find_open_tag(T_OPTION) {
+                self.pop_until(i);
+            }
+            if let Some(i) = self.find_open_tag(T_OPTGROUP) {
+                self.pop_until(i);
+            }
+        } else if is_heading(tag) {
+            for t in T_H1..=T_H6 {
+                if let Some(i) = self.find_open_tag(t) {
+                    self.pop_until(i);
+                }
+            }
+        }
+        if tag == T_P || is_block_tag(tag) || is_heading(tag) {
+            self.close_p();
+        }
+        if tag == T_A {
+            if let Some(i) = self.find_open_tag(T_A) {
+                self.pop_until(i);
+            }
+        }
+    }
+
+    fn table_parent(&mut self, tag: u8) -> NodeId {
+        let cur = self.current();
+        let cur_tag = self.current_tag();
+        if matches!(tag, T_TD | T_TH) {
+            if cur_tag == T_TABLE || matches!(cur_tag, T_TBODY | T_THEAD | T_TFOOT) {
+                if cur_tag == T_TABLE {
+                    let tbody = self
+                        .dom
+                        .create_element(Some(T_TBODY), b"tbody")
+                        .unwrap_or(cur);
+                    let _ = self.dom.append_child(cur, tbody);
+                    self.stack.push(tbody);
+                }
+                let section = self.current();
+                let tr = self.dom.create_element(Some(T_TR), b"tr").unwrap_or(section);
+                let _ = self.dom.append_child(section, tr);
+                self.stack.push(tr);
+                return tr;
+            }
+        } else if tag == T_TR && cur_tag == T_TABLE {
+            let tbody = self
+                .dom
+                .create_element(Some(T_TBODY), b"tbody")
+                .unwrap_or(cur);
+            let _ = self.dom.append_child(cur, tbody);
+            self.stack.push(tbody);
+            return tbody;
+        } else if tag == T_COL && cur_tag == T_TABLE {
+            let cg = self
+                .dom
+                .create_element(Some(T_COLGROUP), b"colgroup")
+                .unwrap_or(cur);
+            let _ = self.dom.append_child(cur, cg);
+            self.stack.push(cg);
+            return cg;
+        }
+        cur
+    }
+
+    fn insert_element(&mut self, tag: u8, name: &str, attrs: &[Attr], self_closing: bool) -> NodeId {
+        // Special structural elements.
+        if !self.fragment {
+            if tag == T_HTML {
+                for a in attrs {
+                    if self.dom.attr(self.html_node, &a.name).is_none() {
+                        let _ = self.dom.set_attr(self.html_node, &a.name, &a.value);
+                    }
+                }
+                self.stack.truncate(1);
+                self.stack.push(self.html_node);
+                self.in_body = false;
+                return self.html_node;
+            }
+            if tag == T_HEAD {
+                self.switch_head();
+                for a in attrs {
+                    if self.dom.attr(self.head_node, &a.name).is_none() {
+                        let _ = self.dom.set_attr(self.head_node, &a.name, &a.value);
+                    }
+                }
+                return self.head_node;
+            }
+            if tag == T_BODY {
+                for a in attrs {
+                    if self.dom.attr(self.body_node, &a.name).is_none() {
+                        let _ = self.dom.set_attr(self.body_node, &a.name, &a.value);
+                    }
+                }
+                self.switch_body();
+                return self.body_node;
+            }
+            if self.current() == self.head_node && !is_head_only(tag) && tag != T_HTML {
+                self.switch_body();
+            }
+        }
+
+        self.implicit_close(tag);
+        let parent = if matches!(tag, T_TR | T_TD | T_TH | T_COL) {
+            self.table_parent(tag)
+        } else {
+            self.current()
+        };
+
+        let node = match self.dom.create_element(if tag == T_UNKNOWN { None } else { Some(tag) }, name.as_bytes()) {
+            Some(n) => n,
+            None => return NONE_ID,
+        };
+        for a in attrs {
+            let _ = self.dom.set_attr(node, &a.name, &a.value);
+        }
+        let _ = self.dom.append_child(parent, node);
+        if !is_void(tag) && !self_closing {
+            self.stack.push(node);
+        } else if tag == T_INPUT || tag == T_TEXTAREA || tag == T_SELECT || tag == T_OPTION {
+            // Form value initialisation is done by the DOM on demand.
+        }
+        node
+    }
+
+    fn insert_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.fragment && self.current() == self.head_node {
+            let has_non_ws = text.as_bytes().iter().any(|&b| !is_space(b));
+            if !has_non_ws {
+                return;
+            }
+            self.switch_body();
+        }
+        if self.current() == NONE_ID {
+            return;
+        }
+        if let Some(last) = self.dom.last_child(self.current()) {
+            if self.dom.node(last).map(|n| n.kind) == Some(dom::KIND_TEXT) {
+                let _ = self.dom.append_text(last, text);
+                return;
+            }
+        }
+        if let Some(t) = self.dom.create_text(text) {
+            let _ = self.dom.append_child(self.current(), t);
+        }
+    }
+
+    fn insert_raw(&mut self, tag: u8, name: &str, attrs: &[Attr], raw: &[u8]) -> NodeId {
+        if !self.fragment && self.current() == self.head_node && !is_head_only(tag) {
+            self.switch_body();
+        }
+        let parent = self.current();
+        let node = match self.dom.create_element(if tag == T_UNKNOWN { None } else { Some(tag) }, name.as_bytes()) {
+            Some(n) => n,
+            None => return NONE_ID,
+        };
+        for a in attrs {
+            let _ = self.dom.set_attr(node, &a.name, &a.value);
+        }
+        let text = if tag == T_TITLE || tag == T_TEXTAREA {
+            decode_entities(raw)
+        } else {
+            let mut s = String::new();
+            for &b in raw {
+                s.push(b as char);
+            }
+            s
+        };
+        if !text.is_empty() {
+            if let Some(t) = self.dom.create_text(&text) {
+                let _ = self.dom.append_child(node, t);
+            }
+        }
+        let _ = self.dom.append_child(parent, node);
+        node
+    }
+
+    fn insert_comment(&mut self, text: &str) {
+        if self.current() == NONE_ID {
+            return;
+        }
+        if let Some(c) = self.dom.create_comment(text) {
+            let _ = self.dom.append_child(self.current(), c);
+        }
+    }
+
+    fn insert_doctype(&mut self, name: &str) {
+        if self.fragment {
+            return;
+        }
+        if let Some(d) = self.dom.create_doctype(name) {
+            let root = self.dom.document_id();
+            let html = self.html_node;
+            let _ = self.dom.insert_before(root, d, html);
+        }
+    }
+
+    fn run(&mut self, src: &[u8]) {
+        let mut i = 0usize;
+        let len = src.len();
+        while i < len {
+            if src[i] != b'<' {
+                let start = i;
+                while i < len && src[i] != b'<' {
+                    i += 1;
+                }
+                let txt = decode_entities(&src[start..i]);
+                self.insert_text(&txt);
+                continue;
+            }
+            if i + 1 >= len {
+                self.insert_text("<");
+                break;
+            }
+            if src[i + 1] == b'!' {
+                if i + 3 < len && &src[i + 2..i + 4] == b"--" {
+                    // comment
+                    let start = i + 4;
+                    if let Some(rel) = crate::util::find(&src[start..], b"-->") {
+                        let body = &src[start..start + rel];
+                        let mut s = String::new();
+                        for &b in body {
+                            s.push(b as char);
+                        }
+                        self.insert_comment(&s);
+                        i = start + rel + 3;
+                    } else {
+                        let mut s = String::new();
+                        for &b in &src[start..] {
+                            s.push(b as char);
+                        }
+                        self.insert_comment(&s);
+                        break;
+                    }
+                    continue;
+                }
+                // doctype / bogus declaration
+                let mut j = i + 2;
+                while j < len && src[j] != b'>' {
+                    j += 1;
+                }
+                let body = trim(&src[i + 2..j.min(len)]);
+                if body.len() >= 7 && eq_ci(&body[..7], b"doctype") {
+                    let name = trim(&body[7..]);
+                    let n = name.split(|&b| is_space(b)).next().unwrap_or(b"html");
+                    let mut s = String::new();
+                    for &b in n {
+                        s.push(b as char);
+                    }
+                    self.insert_doctype(&s);
+                }
+                i = if j < len { j + 1 } else { len };
+                continue;
+            }
+            if src[i + 1] == b'?' {
+                let mut j = i + 2;
+                while j < len && src[j] != b'>' {
+                    j += 1;
+                }
+                i = if j < len { j + 1 } else { len };
+                continue;
+            }
+            if src[i + 1] == b'/' {
+                let mut j = i + 2;
+                let ns = j;
+                while j < len && !is_space(src[j]) && src[j] != b'>' && src[j] != b'/' {
+                    j += 1;
+                }
+                let name = &src[ns..j];
+                while j < len && src[j] != b'>' {
+                    j += 1;
+                }
+                if j < len {
+                    j += 1;
+                }
+                if !name.is_empty() {
+                    if eq_ci(name, b"head") && !self.fragment {
+                        self.switch_body();
+                    } else if eq_ci(name, b"body") || eq_ci(name, b"html") {
+                        // Keep the implicit body/html nodes alive; content after
+                        // </body> still parses into body in forgiving mode.
+                        if !self.fragment {
+                            self.switch_body();
+                        }
+                    } else {
+                        self.close_name(name);
+                    }
+                }
+                i = j;
+                continue;
+            }
+            if !src[i + 1].is_ascii_alphabetic() {
+                self.insert_text("<");
+                i += 1;
+                continue;
+            }
+
+            // Opening tag.
+            let mut j = i + 1;
+            let ns = j;
+            while j < len && (src[j].is_ascii_alphanumeric() || matches!(src[j], b'-' | b'_' | b':')) {
+                j += 1;
+            }
+            if j == ns {
+                self.insert_text("<");
+                i += 1;
+                continue;
+            }
+            let tag = tag_from_name(&src[ns..j]);
+            let name = {
+                let mut s = String::new();
+                for &b in &src[ns..j] {
+                    s.push(lower(b) as char);
+                }
+                s
+            };
+            let mut attrs: Vec<Attr> = Vec::new();
+            let mut self_closing = false;
+            let malformed_eof = loop {
+                while j < len && is_space(src[j]) {
+                    j += 1;
+                }
+                if j >= len {
+                    break true;
+                }
+                if src[j] == b'>' {
+                    j += 1;
+                    break false;
+                }
+                if src[j] == b'/' {
+                    self_closing = true;
+                    j += 1;
+                    continue;
+                }
+                let ans = j;
+                while j < len
+                    && !is_space(src[j])
+                    && !matches!(src[j], b'=' | b'>' | b'/')
+                {
+                    j += 1;
+                }
+                let ane = j;
+                while j < len && is_space(src[j]) {
+                    j += 1;
+                }
+                let mut value: Vec<u8> = Vec::new();
+                if j < len && src[j] == b'=' {
+                    j += 1;
+                    while j < len && is_space(src[j]) {
+                        j += 1;
+                    }
+                    if j < len && (src[j] == b'"' || src[j] == b'\'') {
+                        let q = src[j];
+                        j += 1;
+                        let vs = j;
+                        while j < len && src[j] != q {
+                            j += 1;
+                        }
+                        value.extend_from_slice(&src[vs..j]);
+                        if j < len {
+                            j += 1;
+                        }
+                    } else {
+                        let vs = j;
+                        while j < len && !is_space(src[j]) && src[j] != b'>' {
+                            j += 1;
+                        }
+                        value.extend_from_slice(&src[vs..j]);
+                    }
+                }
+                if ane > ans {
+                    let mut an = String::new();
+                    for &b in &src[ans..ane] {
+                        an.push(lower(b) as char);
+                    }
+                    if !attrs.iter().any(|a: &Attr| a.name == an) {
+                        let val = decode_entities(&value);
+                        attrs.push(Attr { name: an, value: val });
+                    }
+                }
+            };
+            i = j;
+            let _ = malformed_eof;
+
+            if is_raw_text(tag) {
+                let end_name = tag_name(tag);
+                let mut close = None;
+                let mut k = j;
+                while k + 2 <= len {
+                    if src[k] == b'<' && src[k + 1] == b'/' {
+                        let mut p = k + 2;
+                        let mut q = 0usize;
+                        while p < len && q < end_name.len() && lower(src[p]) == end_name.as_bytes()[q] {
+                            p += 1;
+                            q += 1;
+                        }
+                        if q == end_name.len()
+                            && (p >= len || is_space(src[p]) || src[p] == b'>' || src[p] == b'/')
+                        {
+                            close = Some((k, p));
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                let (raw_end, tag_end) = if let Some((cstart, mut p)) = close {
+                    while p < len && src[p] != b'>' {
+                        p += 1;
+                    }
+                    if p < len {
+                        p += 1;
+                    }
+                    (cstart, p)
+                } else {
+                    (len, len)
+                };
+                self.insert_raw(tag, &name, &attrs, &src[j..raw_end]);
+                i = tag_end;
+                if tag == T_PLAINTEXT {
+                    break;
+                }
+                continue;
+            }
+
+            self.insert_element(tag, &name, &attrs, self_closing);
+        }
+        // EOF: the tree is already linked; truncate the open-element stack.
+        self.stack.truncate(1);
     }
 }

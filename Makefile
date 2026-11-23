@@ -102,7 +102,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
-        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native-abi
+        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi
 
 # ---- primary targets -----------------------------------------------------
 
@@ -584,6 +584,10 @@ test-browser-tls: $(BIOS_IMG)
 	@echo "== browser HTTPS/TLS test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/tls_test.py
 
+test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
+	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/browser/native_test.py
+
 test-browser-native-abi: $(USER_STAMP)
 	@echo "== native browser ABI guard (host-only)"
 	@python3 tools/check_native_browser.py
@@ -875,6 +879,7 @@ help:
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
+	@echo "  make test-browser-native  native DOM/CSS/JS engine + flex/events/timers (BIOS)"
 	@echo "  make test-browser-native-abi  static native ELF, no Blitz/GTK/Linux deps"
 	@echo "  make test-browser-http2 HTTP/2 ALPN, HPACK, redirects, fallback, malformed frames"
 	@echo "  make test-browser-img browser PNG decode/paint (colour types, file://, bad input)"

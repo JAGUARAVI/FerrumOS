@@ -10,6 +10,8 @@
 #![no_main]
 #![allow(static_mut_refs)]
 
+extern crate alloc;
+
 include!("../userlib.rs");
 
 mod font {
@@ -22,6 +24,8 @@ mod gfx;
 mod util;
 #[path = "../browser/style.rs"]
 mod style;
+#[path = "../browser/dom.rs"]
+mod dom;
 #[path = "../browser/html.rs"]
 mod html;
 #[path = "../browser/css.rs"]
@@ -60,11 +64,14 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
 
     crate::gui(true);
 
-    // The TLS stack needs an allocator.  Use the program break (the 32 MiB
-    // mmap window is already reserved for the framebuffer and PNG arenas).
+    // The DOM arena, JavaScript objects and rustls all allocate.  Use the
+    // program break (the 32 MiB mmap window is already reserved for the
+    // framebuffer and PNG arenas).  This is the native brk path.
     if !ferrum_heap::init(16 * 1024 * 1024) {
-        crate::write_all(1, b"browser: TLS heap init failed; https will report an error\n");
-    } else if !crate::tls::init() {
+        crate::write_all(1, b"browser: native heap init failed (DOM/JS cannot start)\n");
+        return -1;
+    }
+    if !crate::tls::init() {
         crate::write_all(1, b"browser: TLS platform hooks failed\n");
     }
 

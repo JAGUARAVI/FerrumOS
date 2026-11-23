@@ -1,5 +1,8 @@
 // The browser application: state, navigation, chrome, input and rendering.
 
+use alloc::string::String;
+
+use crate::dom::{self, Dom};
 use crate::gfx;
 use crate::html::{self, Node, NONE};
 use crate::image;
@@ -9,12 +12,14 @@ use crate::page;
 use crate::util::{eq_ci, starts_with, trim, Buf};
 
 const HTML_CAP: usize = 1_200_000;
-const TEXT_CAP: usize = 300_000;
-const NODE_CAP: usize = 900;
+const TEXT_CAP: usize = 512_000;
+const ATTR_CAP: usize = 512_000;
+const NODE_CAP: usize = 8192;
 const HISTORY_MAX: usize = 24;
 
 static mut HTML_BUF: [u8; HTML_CAP] = [0; HTML_CAP];
 static mut TEXT_BUF: [u8; TEXT_CAP] = [0; TEXT_CAP];
+static mut ATTR_BUF: [u8; ATTR_CAP] = [0; ATTR_CAP];
 static mut NODES: [Node; NODE_CAP] = [Node::empty(); NODE_CAP];
 
 fn bulk() -> &'static mut [u8] {
@@ -25,6 +30,12 @@ fn texts() -> &'static [u8] {
 }
 fn texts_mut() -> &'static mut [u8] {
     unsafe { &mut *core::ptr::addr_of_mut!(TEXT_BUF) }
+}
+fn attrs() -> &'static [u8] {
+    unsafe { &*core::ptr::addr_of!(ATTR_BUF) }
+}
+fn attrs_mut() -> &'static mut [u8] {
+    unsafe { &mut *core::ptr::addr_of_mut!(ATTR_BUF) }
 }
 fn nodes_mut() -> &'static mut [Node; NODE_CAP] {
     unsafe { &mut *core::ptr::addr_of_mut!(NODES) }
@@ -115,6 +126,10 @@ pub struct Browser {
     js_writes: usize,
     js_mutations: usize,
     js_errors: usize,
+    title_from_js: bool,
+
+    dom: Option<Dom>,
+    focused_input: u32,
 
     hover_btn: u8,
     hover_link: u16,
@@ -169,6 +184,9 @@ impl Browser {
             js_writes: 0,
             js_mutations: 0,
             js_errors: 0,
+            title_from_js: false,
+            dom: None,
+            focused_input: u32::MAX,
             hover_btn: 0,
             hover_link: 0,
             clock: [0; 12],
@@ -185,6 +203,7 @@ impl Browser {
         let sh = gfx::height();
         self.cx = sw / 2;
         self.cy = sh / 2;
+        self.dom = Some(Dom::new());
         self.tick_clock(true);
         let url: &[u8] = if initial.is_empty() { b"about:ferrum" } else { initial };
         self.navigate(url, true);
@@ -214,6 +233,12 @@ impl Browser {
                 return 0;
             }
             let ticked = self.tick_clock(false);
+            if let Some(dom) = self.dom.as_mut() {
+                let _ = js::tick(dom, crate::uptime());
+            }
+            if js::take_dirty() {
+                self.relayout();
+            }
             if self.dirty || ticked {
                 self.draw();
                 self.dirty = false;
@@ -564,68 +589,51 @@ impl Browser {
     }
 
     fn render_page(&mut self, len: usize) {
-        let mut len = len.min(HTML_CAP);
-        // First parse: gives scripts a DOM to query (getElementById) and gives
-        // the HTML parser its usual title/style bookkeeping.
-        let mut res = {
-            let d = bulk();
-            let src = &d[..len];
-            html::parse(src, nodes_mut(), texts_mut())
-        };
+        let len = len.min(HTML_CAP);
+        if self.dom.is_none() {
+            self.dom = Some(Dom::new());
+        }
+        js::reset();
         let stats = {
-            let d = bulk();
-            js::run(&d[..len], nodes_ref(), res.count)
-        };
-        // document.write(): splice each script's output after its own
-        // </script> tag, then reparse so the injected markup is laid out.
-        if js::has_writes() {
-            let new_len = {
+            let dom = self.dom.as_mut().unwrap();
+            let _res = {
                 let d = bulk();
-                js::rewrite_in_place(d, len)
+                html::parse(&d[..len], dom)
             };
-            if new_len != len && new_len <= HTML_CAP {
-                len = new_len;
-                res = {
-                    let d = bulk();
-                    let src = &d[..len];
-                    html::parse(src, nodes_mut(), texts_mut())
-                };
+            // Give getComputedStyle() a real cascade to read.  Scripts may
+            // mutate the DOM; the final resolve below recomputes everything.
+            {
+                let sheet = crate::css::parse_style_blocks(dom);
+                sheet.resolve(dom);
             }
-        }
-        {
-            let d = bulk();
-            let src = &d[..len];
-            crate::css::reset_rules();
-            crate::css::parse_style_blocks(src);
-            let nodes = nodes_mut();
-            crate::css::resolve(&mut nodes[..res.count], src);
-        }
-        // element.textContent / innerHTML setters land as one text node per
-        // target element; resolve styles again so it inherits correctly.
-        let dom_changed = {
-            let d = bulk();
-            js::apply_dom(nodes_mut(), &mut res.count, texts_mut(), &d[..len])
+            let stats = js::run_document(dom);
+            // Run zero-delay timers (a common "run after parse" idiom) before
+            // the first style/layout pass.
+            let _ = js::run_timers(dom, crate::uptime(), true);
+            stats
         };
-        if dom_changed {
-            let d = bulk();
-            let src = &d[..len];
-            let nodes = nodes_mut();
-            crate::css::resolve(&mut nodes[..res.count], src);
-        }
-        self.page_nodes = res.count;
-        self.page_body = res.body;
         self.js_scripts = stats.scripts;
         self.js_writes = stats.writes;
         self.js_mutations = stats.mutations;
         self.js_errors = stats.errors;
+        let flat = {
+            let dom = self.dom.as_mut().unwrap();
+            let sheet = crate::css::parse_style_blocks(dom);
+            sheet.resolve(dom);
+            dom.flatten(nodes_mut(), texts_mut(), attrs_mut())
+        };
+        self.page_nodes = flat.count;
+        self.page_body = flat.body;
+        self.title_from_js = js::title_override();
         let mut title = Buf::<128>::new();
-        if !js::title().is_empty() {
-            title.push_bytes(js::title());
-        } else {
-            title.push_bytes(html::title());
-            if title.n == 0 {
-                title_from_url(&self.current[..self.current_len], &mut title);
+        if let Some(dom) = self.dom.as_ref() {
+            let t = dom.title();
+            if !t.is_empty() {
+                title.push_bytes(t.as_bytes());
             }
+        }
+        if title.n == 0 {
+            title_from_url(&self.current[..self.current_len], &mut title);
         }
         if title.n == 0 {
             title.push_str("FerrumOS Browser");
@@ -636,25 +644,42 @@ impl Browser {
         // Fetch and decode <img> sources before layout: intrinsic dimensions
         // decide the box, and the page is only drawn once the cache is ready.
         image::begin_page();
-        self.load_images(res.count, len);
+        self.load_images(flat.count);
+        self.layout_flat();
+    }
 
-        let (_, _, _, vh, left, cw) = self.geometry();
-        let h = {
-            let d = bulk();
-            let src = &d[..len];
-            let nodes = nodes_ref();
-            let text = texts();
-            layout::run(
-                &nodes[..res.count],
-                text,
-                src,
-                res.body,
-                left,
-                cw,
-            )
+    /// Re-run cascade + flatten + layout after a script/event/timer mutation.
+    fn relayout(&mut self) {
+        if self.dom.is_none() {
+            return;
+        }
+        let flat = {
+            let dom = self.dom.as_mut().unwrap();
+            let sheet = crate::css::parse_style_blocks(dom);
+            sheet.resolve(dom);
+            dom.flatten(nodes_mut(), texts_mut(), attrs_mut())
         };
+        self.page_nodes = flat.count;
+        self.page_body = flat.body;
+        // Do not reset the image cache here: timers often mutate text while
+        // the same images stay in place.  New <img> nodes are still fetched.
+        self.load_images(flat.count);
+        self.layout_flat();
+        self.dirty = true;
+    }
+
+    fn layout_flat(&mut self) {
+        let (_, _, _, vh, left, cw) = self.geometry();
+        let h = layout::run(
+            nodes_ref(),
+            texts(),
+            attrs(),
+            self.page_body,
+            left,
+            cw,
+        );
         layout::bind_images();
-        self.log_images(res.count, len);
+        self.log_images(self.page_nodes);
         self.page_h = h;
         self.max_scroll = (h - vh).max(0);
         self.scroll = self.scroll.clamp(0, self.max_scroll);
@@ -664,10 +689,11 @@ impl Browser {
     /// Resolve and load every `<img src=...>` once for this page.  The number
     /// of fetch attempts and the decoded cache are both bounded; failures are
     /// diagnosed on the serial log and leave the placeholder in place.
-    fn load_images(&mut self, count: usize, html_len: usize) {
+    fn load_images(&mut self, count: usize) {
         const MAX_LOADS: usize = 16;
         let nodes = nodes_ref();
-        let d = bulk();
+        let d = attrs();
+        let dlen = d.len();
         let mut any = false;
         let mut probe = 0usize;
         while probe < count && probe < NODE_CAP {
@@ -700,7 +726,7 @@ impl Browser {
             attempts += 1;
             let off = n.src_off as usize;
             let len = n.src_len as usize;
-            if off >= html_len || off.saturating_add(len) > html_len {
+            if off >= dlen || off.saturating_add(len) > dlen {
                 self.log_image_fail(i, b"", "src");
                 i += 1;
                 continue;
@@ -758,10 +784,10 @@ impl Browser {
         crate::write_all(1, b.as_bytes());
     }
 
-    fn log_images(&self, count: usize, html_len: usize) {
+    fn log_images(&self, count: usize) {
         let cmds = layout::cmds();
         let nodes = nodes_ref();
-        let d = bulk();
+        let d = attrs();
         let mut shown = 0usize;
         let mut loaded = 0usize;
         for c in cmds {
@@ -775,7 +801,7 @@ impl Browser {
             let n = nodes[idx];
             let off = n.src_off as usize;
             let len = n.src_len as usize;
-            let src: &[u8] = if off < html_len && off + len <= html_len {
+            let src: &[u8] = if off < d.len() && off.saturating_add(len) <= d.len() {
                 &d[off..off + len]
             } else {
                 b""
@@ -992,10 +1018,10 @@ impl Browser {
         j.push_str(" errors=");
         j.u64(self.js_errors as u64);
         j.push_str(" title_override=");
-        if js::title().is_empty() {
-            j.push_str("no");
-        } else {
+        if self.title_from_js {
             j.push_str("yes");
+        } else {
+            j.push_str("no");
         }
         j.push(b'\n');
         crate::write_all(1, j.as_bytes());
@@ -1004,7 +1030,7 @@ impl Browser {
     fn log_links(&self) {
         let cmds = layout::cmds();
         let nodes = nodes_ref();
-        let d = bulk();
+        let d = attrs();
         let mut shown = 0usize;
         let mut id = 0usize;
         while id < self.page_nodes && shown < 8 {
@@ -1030,7 +1056,11 @@ impl Browser {
                     b.push(b' ');
                     b.u64(c.h as u64);
                     b.push_str(" href=");
-                    b.push_bytes(&d[n.href_off as usize..n.href_off as usize + n.href_len as usize]);
+                    let ho = n.href_off as usize;
+                    let hl = n.href_len as usize;
+                    if ho < d.len() && ho.saturating_add(hl) <= d.len() {
+                        b.push_bytes(&d[ho..ho + hl]);
+                    }
                     b.push(b'\n');
                     crate::write_all(1, b.as_bytes());
                     shown += 1;
@@ -1196,18 +1226,75 @@ impl Browser {
             return;
         }
         if self.cy >= vy && self.cy < vy + vh {
-            let link = self.link_at(self.cx, self.cy);
-            if link != 0 {
-                self.click_link(link);
-            } else {
-                self.url_focus = false;
-                self.url_selected = false;
+            let target = self.node_at(self.cx, self.cy);
+            let mut prevented = false;
+            let mut element = target;
+            if let Some(dom) = self.dom.as_mut() {
+                if target != u32::MAX {
+                    element = dom.parent_element(target);
+                    if target_is_control(dom, target) {
+                        element = target;
+                    }
+                    prevented = js::dispatch(dom, target, b"click", b"");
+                }
+                if !prevented && element != u32::MAX {
+                    if target_is_control(dom, element) {
+                        self.focused_input = element;
+                        let ty = dom.attr(element, "type").unwrap_or("");
+                        if ty.eq_ignore_ascii_case("checkbox") {
+                            let now = !dom.checked(element);
+                            dom.set_checked(element, now);
+                        } else if ty.eq_ignore_ascii_case("submit") {
+                            if let Some(form) = nearest_form(dom, element) {
+                                prevented = js::dispatch(dom, form, b"submit", b"");
+                            }
+                        }
+                    }
+                }
+            }
+            if js::take_dirty() {
+                self.relayout();
+            }
+            if !prevented {
+                let link = self.link_at(self.cx, self.cy);
+                let control = self
+                    .dom
+                    .as_ref()
+                    .map(|d| target_is_control(d, element))
+                    .unwrap_or(false);
+                if link != 0 && !control {
+                    self.click_link(link);
+                } else {
+                    self.url_focus = false;
+                    self.url_selected = false;
+                }
             }
         } else {
             self.url_focus = false;
             self.url_selected = false;
         }
         self.dirty = true;
+    }
+
+    fn node_at(&self, mx: i32, my: i32) -> u32 {
+        let (_, vy, _, vh, _, _) = self.geometry();
+        if my < vy || my >= vy + vh {
+            return u32::MAX;
+        }
+        let cmds = layout::cmds();
+        let mut i = cmds.len();
+        while i > 0 {
+            i -= 1;
+            let c = &cmds[i];
+            if c.dom == u32::MAX {
+                continue;
+            }
+            let sy = vy + c.y - self.scroll;
+            if mx >= c.x && mx < c.x + c.w.max(1) && my >= sy && my < sy + c.h.max(1) {
+                return c.dom;
+            }
+        }
+        u32::MAX
     }
 
     fn drag_scroll_to(&mut self, y: i32) {
@@ -1227,8 +1314,13 @@ impl Browser {
         if node.href_len == 0 {
             return;
         }
-        let d = bulk();
-        let href = &d[node.href_off as usize..node.href_off as usize + node.href_len as usize];
+        let d = attrs();
+        let ho = node.href_off as usize;
+        let hl = node.href_len as usize;
+        if ho >= d.len() || ho.saturating_add(hl) > d.len() {
+            return;
+        }
+        let href = &d[ho..ho + hl];
         let mut target = Buf::<512>::new();
         if !self.resolve_href(href, &mut target) {
             return;
@@ -1311,8 +1403,34 @@ impl Browser {
             self.url_key(code, scancode);
             return;
         }
+        if self.focused_input != u32::MAX && self.input_key(code, scancode) {
+            return;
+        }
         if code == 0x1b {
             return;
+        }
+        // Page key listeners are dispatched on the focused control (or body)
+        // before the browser's own scroll shortcuts.  preventDefault() keeps
+        // the shortcut from running.
+        {
+            let mut kb = [0u8; 16];
+            let kn = key_name(code, scancode, &mut kb);
+            let prevented = if let Some(dom) = self.dom.as_mut() {
+                let target = if self.focused_input != u32::MAX {
+                    self.focused_input
+                } else {
+                    dom.body_id()
+                };
+                js::dispatch(dom, target, b"keydown", &kb[..kn])
+            } else {
+                false
+            };
+            if js::take_dirty() {
+                self.relayout();
+            }
+            if prevented {
+                return;
+            }
         }
         match scancode {
             0x49 => self.scroll_by(-(self.geometry().3 as i32) * 4 / 5),
@@ -1329,6 +1447,76 @@ impl Browser {
             0x09 => self.focus_url(),
             _ => {}
         }
+    }
+
+    fn input_key(&mut self, code: u8, scancode: u8) -> bool {
+        let target = self.focused_input;
+        if target == u32::MAX {
+            return false;
+        }
+        let mut val = String::new();
+        let mut is_text = false;
+        let mut prevented = false;
+        if let Some(dom) = self.dom.as_ref() {
+            if let Some(n) = dom.node(target) {
+                is_text = n.tag == html::T_INPUT || n.tag == html::T_TEXTAREA;
+                if let Some(v) = dom.form_value(target) {
+                    val.push_str(&v);
+                }
+            }
+        }
+        if !is_text {
+            self.focused_input = u32::MAX;
+            return false;
+        }
+        let mut kb = [0u8; 16];
+        let kn = key_name(code, scancode, &mut kb);
+        if let Some(dom) = self.dom.as_mut() {
+            prevented = js::dispatch(dom, target, b"keydown", &kb[..kn]);
+        }
+        if prevented {
+            if js::take_dirty() {
+                self.relayout();
+            }
+            return true;
+        }
+        let mut changed = false;
+        if code == 0x0d || code == 0x0a {
+            if let Some(dom) = self.dom.as_mut() {
+                if let Some(form) = nearest_form(dom, target) {
+                    js::dispatch(dom, form, b"submit", b"");
+                }
+            }
+            changed = true;
+        } else if code == 0x08 || code == 0x7f {
+            if val.pop().is_some() {
+                if let Some(dom) = self.dom.as_mut() {
+                    dom.set_form_value(target, &val);
+                }
+                changed = true;
+            }
+        } else if (0x20..=0x7e).contains(&code) {
+            if val.len() < 512 {
+                val.push(code as char);
+            }
+            if let Some(dom) = self.dom.as_mut() {
+                dom.set_form_value(target, &val);
+            }
+            changed = true;
+        }
+        if changed {
+            if let Some(dom) = self.dom.as_mut() {
+                js::dispatch(dom, target, b"input", b"");
+            }
+            if js::take_dirty() {
+                self.relayout();
+            } else {
+                // Form value changes affect layout even when no listener ran.
+                self.relayout();
+            }
+            self.dirty = true;
+        }
+        changed || prevented
     }
 
     fn url_key(&mut self, code: u8, scancode: u8) {
@@ -1498,7 +1686,7 @@ impl Browser {
         gfx::set_clip(0, vy, vw, vh);
         let cmds = layout::cmds();
         let text = texts();
-        let d = bulk();
+        let d = attrs();
         for cmd in cmds {
             let sy = vy + cmd.y - self.scroll;
             if sy + cmd.h < vy || sy > vy + vh {
@@ -2003,6 +2191,65 @@ fn vfs_error(n: isize) -> &'static [u8] {
         -2 => b"out of memory (ENOMEM)",
         _ => b"the VFS could not read this file",
     }
+}
+
+fn target_is_control(dom: &Dom, id: u32) -> bool {
+    dom.node(id)
+        .map(|n| {
+            n.kind == dom::KIND_ELEMENT
+                && matches!(
+                    n.tag,
+                    html::T_INPUT
+                        | html::T_TEXTAREA
+                        | html::T_SELECT
+                        | html::T_BUTTON
+                        | html::T_OPTION
+                )
+        })
+        .unwrap_or(false)
+}
+
+fn nearest_form(dom: &Dom, mut id: u32) -> Option<u32> {
+    let mut guard = 0usize;
+    while id != dom::NONE_ID && guard < 9000 {
+        if let Some(n) = dom.node(id) {
+            if n.kind == dom::KIND_ELEMENT && n.tag == html::T_FORM {
+                return Some(id);
+            }
+            id = n.parent;
+        } else {
+            break;
+        }
+        guard += 1;
+    }
+    None
+}
+
+fn key_name(code: u8, scancode: u8, out: &mut [u8; 16]) -> usize {
+    let s: &[u8] = match code {
+        b'\r' | b'\n' => b"Enter",
+        0x08 | 0x7f => b"Backspace",
+        0x09 => b"Tab",
+        0x1b => b"Escape",
+        0x20 => b" ",
+        crate::KEY_UP => b"ArrowUp",
+        crate::KEY_DOWN => b"ArrowDown",
+        crate::KEY_LEFT => b"ArrowLeft",
+        crate::KEY_RIGHT => b"ArrowRight",
+        _ => match scancode {
+            0x49 => b"PageUp",
+            0x51 => b"PageDown",
+            0x47 => b"Home",
+            0x4f => b"End",
+            _ => {
+                out[0] = code;
+                return 1;
+            }
+        },
+    };
+    let n = s.len().min(out.len());
+    out[..n].copy_from_slice(&s[..n]);
+    n
 }
 
 fn draw_image_placeholder(x: i32, y: i32, w: i32, h: i32, radius: i32, alt: &[u8]) {

@@ -1,10 +1,14 @@
-// CSS-ish computed style for the Ferrum browser.
+// Computed CSS style for the native Ferrum browser engine.
 //
-// A Style is a small POD record.  During cascade resolution some fields are
-// "unset" (sentinel values below); after the cascade `finalize()` fills in the
-// defaults and the layout engine can treat every field as authoritative.
+// `Style` is a small POD record.  During cascade resolution some fields are
+// unset (sentinels below); after the cascade `finalize()` fills in defaults and
+// layout can treat every field as authoritative.  Values are deliberately
+// integer pixels: the renderer has an 8x16 bitmap font and no fontconfig, so
+// font sizes map to 1x..4x integer glyph scales.
 
 pub const I_UNSET: i16 = -1;
+pub const W_UNSET: i16 = -2;
+pub const W_AUTO: i16 = -1;
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -14,12 +18,14 @@ pub struct Style {
     pub bg_set: bool,
     pub border_color: u32,
     pub border_color_set: bool,
-    pub scale: u8,     // 0 unset, 1 = 8x16, 2 = 16x32
+
+    pub scale: u8,     // 0 unset, 1..=4 (8x16 glyph scaling)
     pub bold: u8,      // 0 unset, 1 on, 2 off
     pub italic: u8,    // 0 unset, 1 on, 2 off
     pub underline: u8, // 0 unset, 1 on, 2 off
     pub align: u8,     // 0 unset, 1 left, 2 center, 3 right
-    pub display: u8,   // 0 unset, 1 none, 2 block, 3 inline, 4 inline-block
+    pub display: u8,   // 0 unset, 1 none, 2 block, 3 inline, 4 inline-block, 5 flex
+
     pub mt: i16,
     pub mb: i16,
     pub ml: i16,
@@ -28,20 +34,35 @@ pub struct Style {
     pub pb: i16,
     pub pl: i16,
     pub pr: i16,
-    pub border: i16,   // uniform border width, 0 = none
-    pub border_left: i16,
+    pub border: i16,      // uniform border width, 0 = none
+    pub border_left: i16, // extra left rule (blockquote etc.)
     pub radius: i16,
+
     pub w_px: i16,
     pub w_pct: i16,
     pub h_px: i16,
     pub h_pct: i16,
+    pub min_w: i16,
+    pub max_w: i16,
+    pub min_h: i16,
+    pub max_h: i16,
     pub line_h: i16,
+
+    pub flex_dir: u8,    // 1 row, 2 column
+    pub justify: u8,     // 1 start, 2 center, 3 end, 4 space-between
+    pub align_items: u8, // 1 start, 2 center, 3 end, 4 stretch
+    pub flex_grow: u8,
+    pub gap: i16,
 }
 
 pub const DISPLAY_NONE: u8 = 1;
 pub const DISPLAY_BLOCK: u8 = 2;
 pub const DISPLAY_INLINE: u8 = 3;
 pub const DISPLAY_INLINE_BLOCK: u8 = 4;
+pub const DISPLAY_FLEX: u8 = 5;
+
+pub const FLEX_ROW: u8 = 1;
+pub const FLEX_COLUMN: u8 = 2;
 
 impl Style {
     pub const fn blank() -> Self {
@@ -69,16 +90,25 @@ impl Style {
             border: I_UNSET,
             border_left: I_UNSET,
             radius: I_UNSET,
-            w_px: I_UNSET,
+            w_px: W_UNSET,
             w_pct: I_UNSET,
-            h_px: I_UNSET,
+            h_px: W_UNSET,
             h_pct: I_UNSET,
+            min_w: I_UNSET,
+            max_w: I_UNSET,
+            min_h: I_UNSET,
+            max_h: I_UNSET,
             line_h: I_UNSET,
+            flex_dir: 0,
+            justify: 0,
+            align_items: 0,
+            flex_grow: 0,
+            gap: I_UNSET,
         }
     }
 
-    /// Start a child style: inherited text properties are copied, box
-    /// properties are reset so the tag defaults / rules can set them.
+    /// Start a child style: inherited properties are copied, box properties
+    /// are reset so UA defaults and author rules can set them.
     pub fn inherit(&self) -> Style {
         let mut s = Style::blank();
         s.color = self.color;
@@ -157,20 +187,47 @@ impl Style {
         if o.radius >= 0 {
             self.radius = o.radius;
         }
-        if o.w_px >= 0 {
+        if o.w_px > W_UNSET {
             self.w_px = o.w_px;
         }
         if o.w_pct >= 0 {
             self.w_pct = o.w_pct;
         }
-        if o.h_px >= 0 {
+        if o.h_px > W_UNSET {
             self.h_px = o.h_px;
         }
         if o.h_pct >= 0 {
             self.h_pct = o.h_pct;
         }
+        if o.min_w >= 0 {
+            self.min_w = o.min_w;
+        }
+        if o.max_w >= 0 {
+            self.max_w = o.max_w;
+        }
+        if o.min_h >= 0 {
+            self.min_h = o.min_h;
+        }
+        if o.max_h >= 0 {
+            self.max_h = o.max_h;
+        }
         if o.line_h >= 0 {
             self.line_h = o.line_h;
+        }
+        if o.flex_dir != 0 {
+            self.flex_dir = o.flex_dir;
+        }
+        if o.justify != 0 {
+            self.justify = o.justify;
+        }
+        if o.align_items != 0 {
+            self.align_items = o.align_items;
+        }
+        if o.flex_grow > 0 {
+            self.flex_grow = o.flex_grow;
+        }
+        if o.gap >= 0 {
+            self.gap = o.gap;
         }
     }
 
@@ -230,20 +287,44 @@ impl Style {
         if self.radius < 0 {
             self.radius = 0;
         }
-        if self.w_px < 0 {
-            self.w_px = 0;
+        if self.w_px == W_UNSET {
+            self.w_px = W_AUTO;
+        }
+        if self.h_px == W_UNSET {
+            self.h_px = W_AUTO;
         }
         if self.w_pct < 0 {
             self.w_pct = 0;
         }
-        if self.h_px < 0 {
-            self.h_px = 0;
-        }
         if self.h_pct < 0 {
             self.h_pct = 0;
         }
+        if self.min_w < 0 {
+            self.min_w = 0;
+        }
+        if self.max_w < 0 {
+            self.max_w = 0;
+        }
+        if self.min_h < 0 {
+            self.min_h = 0;
+        }
+        if self.max_h < 0 {
+            self.max_h = 0;
+        }
         if self.line_h < 0 {
             self.line_h = 0;
+        }
+        if self.flex_dir == 0 {
+            self.flex_dir = FLEX_ROW;
+        }
+        if self.justify == 0 {
+            self.justify = 1;
+        }
+        if self.align_items == 0 {
+            self.align_items = 1;
+        }
+        if self.gap < 0 {
+            self.gap = 0;
         }
     }
 
@@ -270,5 +351,20 @@ impl Style {
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.display == DISPLAY_INLINE || self.display == DISPLAY_INLINE_BLOCK
+    }
+
+    #[inline]
+    pub fn is_flex(&self) -> bool {
+        self.display == DISPLAY_FLEX
+    }
+
+    #[inline]
+    pub fn is_block(&self) -> bool {
+        self.display == DISPLAY_BLOCK || self.display == DISPLAY_FLEX
+    }
+
+    #[inline]
+    pub fn has_width(&self) -> bool {
+        self.w_px >= 0 || self.w_pct > 0
     }
 }

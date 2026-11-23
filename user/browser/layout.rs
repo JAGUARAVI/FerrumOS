@@ -1,8 +1,9 @@
-// Block / inline layout for the browser.
+// Block / inline / bounded-flex layout for the native browser engine.
 //
-// Layout runs once per page and produces a flat list of clipped drawing
-// commands plus a total page height.  Scrolling is then just an offset applied
-// while rendering, so wheel/scrollbar/page-key redraws are cheap.
+// DOM-created nodes are flattened into `html::Node` records by `dom::flatten`;
+// this module never allocates and never walks heap strings.  It produces a
+// flat list of clipped drawing commands, each carrying both the flat node
+// index (for links/images) and the originating DOM id (for event dispatch).
 
 use crate::gfx;
 use crate::html::{self, Node, NONE};
@@ -35,6 +36,7 @@ pub struct Cmd {
     pub off: u32,
     pub len: u32,
     pub link: u16,
+    pub dom: u32,
     pub _pad: u16,
 }
 
@@ -53,12 +55,13 @@ impl Cmd {
             off: 0,
             len: 0,
             link: 0,
+            dom: u32::MAX,
             _pad: 0,
         }
     }
 }
 
-const MAX_CMDS: usize = 9000;
+const MAX_CMDS: usize = 12000;
 static mut CMDS: [Cmd; MAX_CMDS] = [Cmd::empty(); MAX_CMDS];
 static mut CMD_N: usize = 0;
 
@@ -71,8 +74,9 @@ pub fn cmd_count() -> usize {
 }
 
 /// Resolve each C_IMG command's node binding to the image cache id.  Commands
-/// store the node index in `link` (text commands use that field for anchors);
-/// the decoded cache id goes into `_pad` so drawing does not walk the DOM.
+/// store the flat node index in `link` (text commands use that field for
+/// anchors); the decoded cache id goes into `_pad` so drawing does not walk the
+/// DOM.
 pub fn bind_images() {
     unsafe {
         let mut i = 0usize;
@@ -103,14 +107,16 @@ pub fn image_count() -> usize {
 struct B<'a> {
     nodes: &'a [Node],
     text: &'a [u8],
-    html: &'a [u8],
+    attrs: &'a [u8],
     n: usize,
-    page_w: i32,
 }
 
 impl<'a> B<'a> {
-    fn push(&mut self, c: Cmd) -> usize {
+    fn push(&mut self, mut c: Cmd) -> usize {
         if self.n < MAX_CMDS {
+            if c.dom == u32::MAX {
+                c.dom = u32::MAX;
+            }
             unsafe {
                 CMDS[self.n] = c;
             }
@@ -121,7 +127,7 @@ impl<'a> B<'a> {
         }
     }
 
-    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i16, link: u16) {
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i16, link: u16, dom: u32) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -139,11 +145,22 @@ impl<'a> B<'a> {
             off: 0,
             len: 0,
             link,
+            dom,
             _pad: 0,
         });
     }
 
-    fn outline(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32, radius: i16, t: i32) -> usize {
+    fn outline(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        color: u32,
+        radius: i16,
+        t: i32,
+        dom: u32,
+    ) -> usize {
         let kind = if radius > 0 {
             C_ROUND_OUTLINE
         } else {
@@ -162,6 +179,7 @@ impl<'a> B<'a> {
             off: 0,
             len: 0,
             link: 0,
+            dom,
             _pad: 0,
         })
     }
@@ -175,8 +193,9 @@ impl<'a> B<'a> {
         len: u32,
         st: &Style,
         link: u16,
+        dom: u32,
     ) {
-        if len == 0 {
+        if len == 0 || off as usize >= self.text.len() {
             return;
         }
         let mut flags = 0u8;
@@ -192,7 +211,7 @@ impl<'a> B<'a> {
         self.push(Cmd {
             kind: C_TEXT,
             flags,
-            scale: st.scale.max(1),
+            scale: st.scale.clamp(1, 4),
             radius: 0,
             x,
             y,
@@ -202,6 +221,7 @@ impl<'a> B<'a> {
             off,
             len,
             link,
+            dom,
             _pad: 0,
         });
     }
@@ -230,7 +250,7 @@ fn is_block_child(n: &Node) -> bool {
     if n.kind == html::KIND_TEXT {
         return false;
     }
-    !n.style.is_inline() && !n.style.is_none()
+    n.style.is_block() && !n.style.is_none()
 }
 
 struct InlineCtx<'a, 'b> {
@@ -271,11 +291,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
                 }
             }
         }
-        let h = if self.line_h > 0 {
-            self.line_h
-        } else {
-            21
-        };
+        let h = if self.line_h > 0 { self.line_h } else { 21 };
         self.y += h;
         self.cur_x = self.start_x;
         self.line_h = 0;
@@ -302,7 +318,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         }
     }
 
-    fn add_word(&mut self, word: &[u8], st: &Style, link: u16) {
+    fn add_word(&mut self, word: &[u8], st: &Style, link: u16, dom: u32) {
         if word.is_empty() {
             return;
         }
@@ -323,13 +339,12 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         }
         self.pending_space = false;
 
-        // Chips get a background/outline behind the text.
         if chip {
             let h = 16 * st.scale.max(1) as i32 + 6;
             let bx = self.cur_x - pad_l;
             let by = self.y;
             if st.bg_set {
-                self.b.fill(bx, by, box_w, h, st.bg, st.radius, link);
+                self.b.fill(bx, by, box_w, h, st.bg, st.radius, link, dom);
                 self.note_height(h + 2);
             }
             if st.border > 0 {
@@ -339,7 +354,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
                     st.color
                 };
                 self.b
-                    .outline(bx, by, box_w, h, bc, st.radius, st.border as i32);
+                    .outline(bx, by, box_w, h, bc, st.radius, st.border as i32, dom);
             }
         }
 
@@ -364,6 +379,7 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
                 take as u32,
                 st,
                 link,
+                dom,
             );
             self.note_height(16 * st.scale.max(1) as i32 + 5);
             self.cur_x += w;
@@ -378,20 +394,20 @@ impl<'a, 'b> InlineCtx<'a, 'b> {
         }
     }
 
-    fn add_text(&mut self, text: &[u8], st: &Style, link: u16) {
+    fn add_text(&mut self, text: &[u8], st: &Style, link: u16, dom: u32) {
         let mut i = 0usize;
         while i < text.len() {
             let b = text[i];
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
                 self.pending_space = true;
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < text.len() && !matches!(text[i], b' ' | b'\t' | b'\r' | b'\n') {
+            while i < text.len() && !matches!(text[i], b' ' | b'\t' | b'\r' | b'\n' | 0x0c) {
                 i += 1;
             }
-            self.add_word(&text[start..i], st, link);
+            self.add_word(&text[start..i], st, link, dom);
         }
     }
 }
@@ -400,7 +416,10 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
     if idx == NONE {
         return;
     }
-    let node = &ctx.b.nodes[idx as usize];
+    let node = match ctx.b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return,
+    };
     if node.style.is_none() {
         return;
     }
@@ -420,8 +439,10 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
                 st.radius = d.radius;
                 st.pl = d.pl;
                 st.pr = d.pr;
+                st.pt = d.pt;
+                st.pb = d.pb;
             }
-            ctx.add_text(slice, &st, inherited_link);
+            ctx.add_text(slice, &st, inherited_link, node.dom_id);
         }
         return;
     }
@@ -431,7 +452,11 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
             return;
         }
         html::T_IMG => {
-            inline_image(ctx, idx);
+            inline_image(ctx, idx, &node);
+            return;
+        }
+        html::T_INPUT | html::T_SELECT | html::T_TEXTAREA => {
+            inline_control(ctx, idx, &node);
             return;
         }
         _ => {}
@@ -441,21 +466,27 @@ fn inline_node(ctx: &mut InlineCtx<'_, '_>, idx: u16, inherited_link: u16, deco:
     } else {
         inherited_link
     };
-    let next_deco = if node.style.bg_set || node.style.border > 0 {
+    let next_deco = if node.style.bg_set
+        || node.style.border > 0
+        || node.style.border_left > 0
+        || node.style.radius > 0
+    {
         Some(node.style)
     } else {
         deco
     };
     let mut cur = node.first;
-    while cur != NONE {
-        let next = ctx.b.nodes[cur as usize].next;
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let next = ctx.b.nodes.get(cur as usize).map(|n| n.next).unwrap_or(NONE);
         inline_node(ctx, cur, link, next_deco);
         cur = next;
+        guard += 1;
     }
 }
 
 fn image_spec_w(st: &Style, node: &Node, avail: i32) -> Option<i32> {
-    if st.w_px > 0 {
+    if st.w_px >= 0 {
         Some(st.w_px as i32)
     } else if st.w_pct > 0 {
         Some((avail * st.w_pct as i32 / 100).max(1))
@@ -469,7 +500,7 @@ fn image_spec_w(st: &Style, node: &Node, avail: i32) -> Option<i32> {
 }
 
 fn image_spec_h(st: &Style, node: &Node, avail: i32) -> Option<i32> {
-    if st.h_px > 0 {
+    if st.h_px >= 0 {
         Some(st.h_px as i32)
     } else if st.h_pct > 0 {
         Some((avail * st.h_pct as i32 / 100).max(1))
@@ -482,10 +513,6 @@ fn image_spec_h(st: &Style, node: &Node, avail: i32) -> Option<i32> {
     }
 }
 
-/// Resolve an image box.  CSS wins over the HTML width/height attributes;
-/// with only one axis given the intrinsic ratio is preserved.  The width is
-/// capped to the available content width (scaling the height with it) so an
-/// image can never overflow the page column.
 fn image_box(
     node: &Node,
     st: &Style,
@@ -521,8 +548,7 @@ fn image_box(
     (w, h)
 }
 
-fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
-    let node = &ctx.b.nodes[idx as usize];
+fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16, node: &Node) {
     let st = node.style;
     let avail = (ctx.max_x - ctx.start_x).max(16);
     let (w, h) = image_box(node, &st, idx, avail, 132, 56);
@@ -536,7 +562,7 @@ fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
     ctx.pending_space = false;
     ctx.b.push(Cmd {
         kind: C_IMG,
-        flags: 1, // inline image (diagnostics; block image uses flags=0)
+        flags: 1,
         scale: 1,
         radius: st.radius.clamp(0, 60) as u8,
         x: ctx.cur_x,
@@ -547,8 +573,80 @@ fn inline_image(ctx: &mut InlineCtx<'_, '_>, idx: u16) {
         off: node.alt_off,
         len: node.alt_len as u32,
         link: idx,
+        dom: node.dom_id,
         _pad: 0,
     });
+    ctx.note_height(h + 4);
+    ctx.cur_x += w + 6;
+}
+
+fn inline_control(ctx: &mut InlineCtx<'_, '_>, _idx: u16, node: &Node) {
+    let st = node.style;
+    let mut w = if st.w_px >= 0 { st.w_px as i32 } else { 160 };
+    let mut h = if st.h_px >= 0 {
+        st.h_px as i32
+    } else if node.tag == html::T_TEXTAREA {
+        80
+    } else {
+        24
+    };
+    w += st.pl as i32 + st.pr as i32 + st.border as i32 * 2;
+    h += st.pt as i32 + st.pb as i32 + st.border as i32 * 2;
+    w = w.clamp(16, 1200);
+    h = h.clamp(16, 4000);
+    if ctx.line_started && ctx.cur_x + w > ctx.max_x {
+        ctx.finish_line();
+    }
+    ctx.ensure_line();
+    if ctx.pending_space && ctx.cur_x > ctx.start_x {
+        ctx.cur_x += 8;
+    }
+    ctx.pending_space = false;
+    let x = ctx.cur_x;
+    let y = ctx.y;
+    if st.bg_set {
+        ctx.b.fill(x, y, w, h, st.bg, st.radius, 0, node.dom_id);
+    }
+    if st.border > 0 {
+        let bc = if st.border_color_set {
+            st.border_color
+        } else {
+            crate::css::LINE
+        };
+        ctx.b
+            .outline(x, y, w, h, bc, st.radius, st.border as i32, node.dom_id);
+    }
+    if node.tag == html::T_INPUT && node.flags & html::F_CHECKED != 0 {
+        ctx.b
+            .fill(x + 4, y + h / 2 - 3, 6, 6, crate::css::AMBER, 1, 0, node.dom_id);
+    }
+    let (off, len) = if node.value_len > 0 {
+        (node.value_off, node.value_len as u32)
+    } else if node.placeholder_len > 0 {
+        (node.placeholder_off, node.placeholder_len as u32)
+    } else {
+        (0, 0)
+    };
+    if len > 0 {
+        let mut tst = st;
+        if node.value_len == 0 {
+            tst.color = crate::css::MUTED;
+            tst.color_set = true;
+        }
+        let avail = (w - st.pl as i32 - st.pr as i32 - 4).max(8);
+        let maxc = (avail / adv(&tst)).max(1) as u32;
+        let use_len = len.min(maxc);
+        ctx.b.text_cmd(
+            x + st.border as i32 + st.pl as i32 + 2,
+            y + st.border as i32 + st.pt as i32 + 2,
+            text_w(&tst, use_len as usize),
+            off,
+            use_len,
+            &tst,
+            0,
+            node.dom_id,
+        );
+    }
     ctx.note_height(h + 4);
     ctx.cur_x += w + 6;
 }
@@ -576,33 +674,72 @@ fn inline_run(
     };
     ctx.line_cmd_start = ctx.b.n;
     let mut cur = start;
-    while cur != NONE && cur != stop {
-        let next = ctx.b.nodes[cur as usize].next;
+    let mut guard = 0usize;
+    while cur != NONE && cur != stop && guard < 9000 {
+        let next = ctx.b.nodes.get(cur as usize).map(|n| n.next).unwrap_or(NONE);
         inline_node(&mut ctx, cur, 0, None);
         cur = next;
+        guard += 1;
     }
     ctx.finish_line();
     ctx.y
 }
 
+fn border_left(st: &Style) -> i32 {
+    st.border as i32 + st.border_left as i32
+}
+
+fn content_width(st: &Style, parent_w: i32) -> i32 {
+    let avail = (parent_w - st.ml as i32 - st.mr as i32).max(1);
+    let mut cw = if st.w_px >= 0 {
+        st.w_px as i32
+    } else if st.w_pct > 0 {
+        (avail * st.w_pct as i32 / 100).max(1)
+    } else {
+        (avail - border_left(st) - st.border as i32 - st.pl as i32 - st.pr as i32).max(1)
+    };
+    if st.min_w > 0 {
+        cw = cw.max(st.min_w as i32);
+    }
+    if st.max_w > 0 {
+        cw = cw.min(st.max_w as i32);
+    }
+    cw.max(1)
+}
+
+fn outer_width(st: &Style, parent_w: i32) -> i32 {
+    content_width(st, parent_w)
+        + border_left(st)
+        + st.border as i32
+        + st.pl as i32
+        + st.pr as i32
+}
+
 fn content_children(b: &mut B<'_>, idx: u16, x: i32, y: i32, w: i32) -> i32 {
-    let parent = &b.nodes[idx as usize];
+    let parent = match b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return y,
+    };
     let align = parent.style.align;
     let mut cy = y;
     let mut run_start = NONE;
     let mut cur = parent.first;
     let mut li_num = 0i32;
-    while cur != NONE {
-        let n = b.nodes[cur as usize];
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let n = match b.nodes.get(cur as usize) {
+            Some(n) => *n,
+            None => break,
+        };
         let next = n.next;
         if n.style.is_none() {
             cur = next;
+            guard += 1;
             continue;
         }
         if is_block_child(&n) {
             if run_start != NONE {
-                let end = cur;
-                cy = inline_run(b, run_start, end, x, cy, w, align);
+                cy = inline_run(b, run_start, cur, x, cy, w, align);
                 run_start = NONE;
             }
             let mut marker = 0i32;
@@ -621,6 +758,7 @@ fn content_children(b: &mut B<'_>, idx: u16, x: i32, y: i32, w: i32) -> i32 {
             run_start = cur;
         }
         cur = next;
+        guard += 1;
     }
     if run_start != NONE {
         cy = inline_run(b, run_start, NONE, x, cy, w, align);
@@ -628,28 +766,20 @@ fn content_children(b: &mut B<'_>, idx: u16, x: i32, y: i32, w: i32) -> i32 {
     cy
 }
 
-fn outer_width(st: &Style, avail: i32) -> i32 {
-    let mut w = avail - st.ml as i32 - st.mr as i32;
-    if w < 8 {
-        w = 8;
-    }
-    if st.w_px > 0 {
-        w = w.min(st.w_px as i32);
-    }
-    if st.w_pct > 0 {
-        w = w * st.w_pct as i32 / 100;
-    }
-    w.max(8)
-}
-
 fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) -> i32 {
-    let node = b.nodes[idx as usize];
+    let node = match b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return 0,
+    };
     let st = node.style;
     if st.is_none() {
         return 0;
     }
+    if st.is_flex() {
+        return flex_block(b, idx, &node, &st, x, y, parent_w);
+    }
     match node.tag {
-        html::T_HR => return block_hr(b, &st, x, y, parent_w),
+        html::T_HR => return block_hr(b, &node, &st, x, y, parent_w),
         html::T_IMG => return block_image(b, idx, &node, &st, x, y, parent_w),
         html::T_TABLE => return table_block(b, idx, x, y, parent_w),
         html::T_PRE => return pre_block(b, idx, &st, x, y, parent_w),
@@ -658,21 +788,22 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
 
     let mt = st.mt as i32;
     let ml = st.ml as i32;
-    let outer_w = outer_width(&st, parent_w);
     let bx = x + ml;
     let by = y + mt;
-    let bw = st.border as i32;
-    let blw = st.border_left as i32;
+    let bl = border_left(&st);
+    let br = st.border as i32;
+    let bt = st.border as i32;
+    let bb = st.border as i32;
     let pt = st.pt as i32;
     let pb = st.pb as i32;
     let pl = st.pl as i32;
     let pr = st.pr as i32;
-    let inner_x = bx + bw + blw + pl;
-    let inner_w = (outer_w - 2 * bw - blw - pl - pr).max(8);
-    let content_y = by + bw + pt;
+    let cw = content_width(&st, parent_w);
+    let ow = cw + bl + br + pl + pr;
+    let inner_x = bx + bl + pl;
+    let content_y = by + bt + pt;
 
-    let is_root = node.tag == html::T_BODY || node.tag == html::T_HTML;
-    let bg_idx = if st.bg_set && !is_root {
+    let bg_idx = if st.bg_set {
         let kind = if st.radius > 0 { C_ROUND } else { C_FILL };
         b.push(Cmd {
             kind,
@@ -681,12 +812,13 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
             radius: st.radius.clamp(0, 60) as u8,
             x: bx,
             y: by,
-            w: outer_w,
+            w: ow,
             h: 1,
             color: st.bg,
             off: 0,
             len: 0,
             link: 0,
+            dom: node.dom_id,
             _pad: 0,
         })
     } else {
@@ -696,53 +828,242 @@ fn block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32, marker: i32) ->
     let mut cy = content_y;
     if marker != 0 {
         if marker < 0 {
-            b.fill(inner_x - 15, cy + 6, 5, 5, crate::css::AMBER, 1, 0);
+            b.fill(inner_x - 15, cy + 6, 5, 5, crate::css::AMBER, 1, 0, node.dom_id);
         } else {
-            // Ordered-list marker: a small amber bar.  (The 8x16 font has no
-            // convenient right-aligned numeral primitive here and markers are
-            // decorative; the rendered list text remains fully readable.)
-            b.fill(inner_x - 18, cy + 5, 8, 3, crate::css::AMBER, 1, 0);
+            b.fill(inner_x - 18, cy + 5, 8, 3, crate::css::AMBER, 1, 0, node.dom_id);
         }
     }
 
-    cy = content_children(b, idx, inner_x, cy, inner_w);
+    cy = content_children(b, idx, inner_x, cy, cw);
     let content_h = (cy - content_y).max(0);
-    let mut total_h = bw + pt + content_h + pb + bw;
-    if st.h_px > 0 && total_h < st.h_px as i32 {
-        total_h = st.h_px as i32;
+    let mut total_h = bt + pt + content_h + pb + bb;
+    if st.h_px >= 0 {
+        total_h = total_h.max(st.h_px as i32 + bt + pt + pb + bb);
     }
-    if st.h_pct > 0 && total_h < (parent_w * st.h_pct as i32 / 100) {
-        total_h = parent_w * st.h_pct as i32 / 100;
+    if st.h_pct > 0 {
+        let target = (parent_w * st.h_pct as i32 / 100).max(0);
+        total_h = total_h.max(target);
+    }
+    if st.min_h > 0 {
+        total_h = total_h.max(st.min_h as i32 + bt + pt + pb + bb);
+    }
+    if st.max_h > 0 {
+        total_h = total_h.min(st.max_h as i32 + bt + pt + pb + bb);
     }
 
     if bg_idx != MAX_CMDS && bg_idx < MAX_CMDS {
         unsafe {
-            CMDS[bg_idx].h = total_h;
-            CMDS[bg_idx].w = outer_w;
+            CMDS[bg_idx].h = total_h.max(1);
+            CMDS[bg_idx].w = ow;
         }
     }
-    if bw > 0 {
+    if st.border > 0 {
         let bc = if st.border_color_set {
             st.border_color
         } else {
             0x333b4c
         };
-        b.outline(bx, by, outer_w, total_h, bc, st.radius, bw);
+        b.outline(bx, by, ow, total_h.max(1), bc, st.radius, st.border as i32, node.dom_id);
     }
-    if blw > 0 {
+    if st.border_left > 0 {
         let bc = if st.border_color_set {
             st.border_color
         } else {
             crate::css::AMBER
         };
-        b.fill(bx, by, blw, total_h, bc, 0, 0);
+        b.fill(bx, by, st.border_left as i32, total_h.max(1), bc, 0, 0, node.dom_id);
     }
-    (by + total_h + st.mb as i32) - y
+    (by + total_h.max(1) + st.mb as i32) - y
 }
 
-fn block_hr(b: &mut B<'_>, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
+fn flex_block(
+    b: &mut B<'_>,
+    idx: u16,
+    node: &Node,
+    st: &Style,
+    x: i32,
+    y: i32,
+    parent_w: i32,
+) -> i32 {
     let mt = st.mt as i32;
-    let h = if st.h_px > 0 { st.h_px as i32 } else { 1 };
+    let ml = st.ml as i32;
+    let bx = x + ml;
+    let by = y + mt;
+    let bl = border_left(st);
+    let br = st.border as i32;
+    let bt = st.border as i32;
+    let bb = st.border as i32;
+    let pt = st.pt as i32;
+    let pb = st.pb as i32;
+    let pl = st.pl as i32;
+    let pr = st.pr as i32;
+    let cw = content_width(st, parent_w);
+    let ow = cw + bl + br + pl + pr;
+    let inner_x = bx + bl + pl;
+    let content_y = by + bt + pt;
+    let bg_idx = if st.bg_set {
+        let kind = if st.radius > 0 { C_ROUND } else { C_FILL };
+        b.push(Cmd {
+            kind,
+            flags: 0,
+            scale: 1,
+            radius: st.radius.clamp(0, 60) as u8,
+            x: bx,
+            y: by,
+            w: ow,
+            h: 1,
+            color: st.bg,
+            off: 0,
+            len: 0,
+            link: 0,
+            dom: node.dom_id,
+            _pad: 0,
+        })
+    } else {
+        usize::MAX
+    };
+
+    // Flex items are element children.  Anonymous text runs are not flex
+    // items in this bounded implementation (documented gap).
+    let mut items: [u16; 64] = [NONE; 64];
+    let mut n = 0usize;
+    let mut c = node.first;
+    let mut guard = 0usize;
+    while c != NONE && guard < 9000 && n < items.len() {
+        if let Some(cn) = b.nodes.get(c as usize) {
+            if cn.kind != html::KIND_TEXT && !cn.style.is_none() {
+                items[n] = c;
+                n += 1;
+            }
+            c = cn.next;
+        } else {
+            break;
+        }
+        guard += 1;
+    }
+
+    let gap = st.gap as i32;
+    let mut max_h = 0i32;
+    if st.flex_dir == crate::style::FLEX_COLUMN {
+        let mut cy = content_y;
+        for &it in items.iter().take(n) {
+            let h = block(b, it, inner_x, cy, cw, 0);
+            if h > 0 {
+                cy += h + gap;
+            }
+        }
+        if cy > content_y {
+            cy -= gap;
+        }
+        max_h = (cy - content_y).max(0);
+    } else {
+        let fixed: i32 = items
+            .iter()
+            .take(n)
+            .filter_map(|&it| b.nodes.get(it as usize))
+            .map(|cn| {
+                let s = cn.style;
+                let mut w = outer_width(&s, cw);
+                if s.w_px >= 0 || s.w_pct > 0 {
+                    w + s.ml as i32 + s.mr as i32
+                } else {
+                    0
+                }
+            })
+            .sum();
+        let mut autos = 0i32;
+        for &it in items.iter().take(n) {
+            if let Some(cn) = b.nodes.get(it as usize) {
+                let s = cn.style;
+                if s.w_px < 0 && s.w_pct == 0 {
+                    autos += 1;
+                }
+            }
+        }
+        let gaps = gap * (n.saturating_sub(1)) as i32;
+        let leftover = (cw - fixed - gaps).max(0);
+        let auto_w = if autos > 0 { (leftover / autos).max(1) } else { 0 };
+        let mut slots: [i32; 64] = [0; 64];
+        let mut total = gaps;
+        for (i, &it) in items.iter().take(n).enumerate() {
+            let s = b.nodes.get(it as usize).map(|cn| cn.style).unwrap_or(Style::blank());
+            let w = if s.w_px >= 0 || s.w_pct > 0 {
+                outer_width(&s, cw) + s.ml as i32 + s.mr as i32
+            } else {
+                auto_w
+            };
+            slots[i] = w.max(1);
+            total += slots[i];
+        }
+        let mut cursor = inner_x;
+        match st.justify {
+            2 => cursor += ((cw - total) / 2).max(0),
+            3 => cursor += (cw - total).max(0),
+            _ => {}
+        }
+        let mut between = gap;
+        if st.justify == 4 && n > 1 {
+            between = gap + ((cw - total) / (n as i32 - 1)).max(0);
+        }
+        let mut spans: [(usize, usize, i32); 64] = [(0, 0, 0); 64];
+        for (i, &it) in items.iter().take(n).enumerate() {
+            let start_cmd = b.n;
+            let h = block(b, it, cursor, content_y, slots[i], 0);
+            spans[i] = (start_cmd, b.n, h);
+            if h > max_h {
+                max_h = h;
+            }
+            cursor += slots[i] + between;
+        }
+        if st.align_items == 2 || st.align_items == 3 {
+            for &(start, end, h) in spans.iter().take(n) {
+                let mut delta = max_h - h;
+                if delta > 0 {
+                    if st.align_items == 2 {
+                        delta /= 2;
+                    }
+                    unsafe {
+                        let mut k = start;
+                        while k < end && k < MAX_CMDS {
+                            CMDS[k].y += delta;
+                            k += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut total_h = bt + pt + max_h + pb + bb;
+    if st.h_px >= 0 {
+        total_h = total_h.max(st.h_px as i32 + bt + pt + pb + bb);
+    }
+    if st.min_h > 0 {
+        total_h = total_h.max(st.min_h as i32 + bt + pt + pb + bb);
+    }
+    if st.max_h > 0 {
+        total_h = total_h.min(st.max_h as i32 + bt + pt + pb + bb);
+    }
+    if bg_idx != MAX_CMDS && bg_idx < MAX_CMDS {
+        unsafe {
+            CMDS[bg_idx].h = total_h.max(1);
+            CMDS[bg_idx].w = ow;
+        }
+    }
+    if st.border > 0 {
+        let bc = if st.border_color_set {
+            st.border_color
+        } else {
+            0x333b4c
+        };
+        b.outline(bx, by, ow, total_h.max(1), bc, st.radius, st.border as i32, node.dom_id);
+    }
+    (by + total_h.max(1) + st.mb as i32) - y
+}
+
+fn block_hr(b: &mut B<'_>, node: &Node, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
+    let mt = st.mt as i32;
+    let h = if st.h_px >= 0 { st.h_px as i32 } else { 1 };
     let w = (parent_w - st.ml as i32 - st.mr as i32).max(1);
     let color = if st.bg_set {
         st.bg
@@ -751,7 +1072,7 @@ fn block_hr(b: &mut B<'_>, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
     } else {
         crate::css::LINE
     };
-    b.fill(x + st.ml as i32, y + mt, w, h, color, 0, 0);
+    b.fill(x + st.ml as i32, y + mt, w, h, color, 0, 0, node.dom_id);
     mt + h + st.mb as i32
 }
 
@@ -786,6 +1107,7 @@ fn block_image(
         off: node.alt_off,
         len: node.alt_len as u32,
         link: idx,
+        dom: node.dom_id,
         _pad: 0,
     });
     (by + h + st.mb as i32) - y
@@ -793,32 +1115,43 @@ fn block_image(
 
 fn count_cells(b: &B<'_>, tr: u16) -> i32 {
     let mut n = 0i32;
-    let mut cur = b.nodes[tr as usize].first;
-    while cur != NONE {
-        let node = &b.nodes[cur as usize];
+    let mut cur = b.nodes.get(tr as usize).map(|x| x.first).unwrap_or(NONE);
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let node = match b.nodes.get(cur as usize) {
+            Some(n) => *n,
+            None => break,
+        };
         if node.kind == html::KIND_ELEM && (node.tag == html::T_TD || node.tag == html::T_TH) {
             n += 1;
         }
         cur = node.next;
+        guard += 1;
     }
     n.max(1).min(8)
 }
 
 fn table_block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32) -> i32 {
-    let node = b.nodes[idx as usize];
+    let node = match b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return 0,
+    };
     let st = node.style;
     let mt = st.mt as i32;
-    let outer_w = outer_width(&st, parent_w);
+    let ow = outer_width(&st, parent_w);
     let bx = x + st.ml as i32;
     let by = y + mt;
-    let bw = st.border as i32;
+    let bl = border_left(&st);
+    let br = st.border as i32;
+    let bt = st.border as i32;
+    let bb = st.border as i32;
     let pt = st.pt as i32;
     let pb = st.pb as i32;
     let pl = st.pl as i32;
     let pr = st.pr as i32;
-    let inner_x = bx + bw + pl;
-    let inner_w = (outer_w - 2 * bw - pl - pr).max(16);
-    let content_y = by + bw + pt;
+    let inner_x = bx + bl + pl;
+    let inner_w = (ow - bl - br - pl - pr).max(16);
+    let content_y = by + bt + pt;
     let bg_idx = if st.bg_set {
         let kind = if st.radius > 0 { C_ROUND } else { C_FILL };
         b.push(Cmd {
@@ -828,12 +1161,13 @@ fn table_block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32) -> i32 {
             radius: st.radius.clamp(0, 60) as u8,
             x: bx,
             y: by,
-            w: outer_w,
+            w: ow,
             h: 1,
             color: st.bg,
             off: 0,
             len: 0,
             link: 0,
+            dom: node.dom_id,
             _pad: 0,
         })
     } else {
@@ -842,37 +1176,47 @@ fn table_block(b: &mut B<'_>, idx: u16, x: i32, y: i32, parent_w: i32) -> i32 {
 
     let mut cy = content_y;
     let mut group = node.first;
-    while group != NONE {
-        let g = b.nodes[group as usize];
+    let mut guard = 0usize;
+    while group != NONE && guard < 9000 {
+        let g = match b.nodes.get(group as usize) {
+            Some(n) => *n,
+            None => break,
+        };
         let gnext = g.next;
         if g.tag == html::T_TR {
             cy += table_row(b, group, inner_x, cy, inner_w);
-        } else if g.tag == html::T_THEAD || g.tag == html::T_TBODY {
+        } else if g.tag == html::T_THEAD || g.tag == html::T_TBODY || g.tag == html::T_TFOOT {
             let mut tr = g.first;
-            while tr != NONE {
-                let trn = b.nodes[tr as usize];
+            let mut g2 = 0usize;
+            while tr != NONE && g2 < 9000 {
+                let trn = match b.nodes.get(tr as usize) {
+                    Some(n) => *n,
+                    None => break,
+                };
                 let next = trn.next;
                 if trn.tag == html::T_TR {
                     cy += table_row(b, tr, inner_x, cy, inner_w);
                 }
                 tr = next;
+                g2 += 1;
             }
         }
         group = gnext;
+        guard += 1;
     }
-    let total_h = bw + pt + (cy - content_y).max(1) + pb + bw;
+    let total_h = bt + pt + (cy - content_y).max(1) + pb + bb;
     if bg_idx != MAX_CMDS && bg_idx < MAX_CMDS {
         unsafe {
             CMDS[bg_idx].h = total_h;
         }
     }
-    if bw > 0 {
+    if st.border > 0 {
         let bc = if st.border_color_set {
             st.border_color
         } else {
             crate::css::LINE
         };
-        b.outline(bx, by, outer_w, total_h, bc, st.radius, bw);
+        b.outline(bx, by, ow, total_h, bc, st.radius, st.border as i32, node.dom_id);
     }
     (by + total_h + st.mb as i32) - y
 }
@@ -882,9 +1226,13 @@ fn table_row(b: &mut B<'_>, tr: u16, x: i32, y: i32, w: i32) -> i32 {
     let cw = (w / cols).max(16);
     let mut row_h = 0i32;
     let mut col = 0i32;
-    let mut cur = b.nodes[tr as usize].first;
-    while cur != NONE {
-        let node = b.nodes[cur as usize];
+    let mut cur = b.nodes.get(tr as usize).map(|n| n.first).unwrap_or(NONE);
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let node = match b.nodes.get(cur as usize) {
+            Some(n) => *n,
+            None => break,
+        };
         let next = node.next;
         if node.kind == html::KIND_ELEM && (node.tag == html::T_TD || node.tag == html::T_TH) {
             let h = block(b, cur, x + col * cw, y, cw, 0);
@@ -894,12 +1242,12 @@ fn table_row(b: &mut B<'_>, tr: u16, x: i32, y: i32, w: i32) -> i32 {
             col += 1;
         }
         cur = next;
+        guard += 1;
     }
     if row_h == 0 {
         row_h = 1;
     }
-    // faint row rule
-    b.fill(x, y + row_h - 1, w, 1, 0x1e2836, 0, 0);
+    b.fill(x, y + row_h - 1, w, 1, 0x1e2836, 0, 0, u32::MAX);
     row_h
 }
 
@@ -910,9 +1258,11 @@ fn pre_emit(
     tx: &mut i32,
     ty: &mut i32,
     line_h: i32,
-    default_st: &Style,
 ) {
-    let node = b.nodes[idx as usize];
+    let node = match b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return,
+    };
     if node.style.is_none() {
         return;
     }
@@ -932,7 +1282,16 @@ fn pre_emit(
                 if i > start {
                     let seg = &slice[start..i];
                     let seg_off = seg.as_ptr() as usize - b.text.as_ptr() as usize;
-                    b.text_cmd(*tx, *ty, text_w(&st, seg.len()), seg_off as u32, seg.len() as u32, &st, 0);
+                    b.text_cmd(
+                        *tx,
+                        *ty,
+                        text_w(&st, seg.len()),
+                        seg_off as u32,
+                        seg.len() as u32,
+                        &st,
+                        0,
+                        node.dom_id,
+                    );
                     *tx += text_w(&st, seg.len());
                 }
                 if i < slice.len() {
@@ -950,29 +1309,35 @@ fn pre_emit(
         *tx = x0;
         return;
     }
-    let _ = default_st;
     let mut cur = node.first;
-    while cur != NONE {
-        let next = b.nodes[cur as usize].next;
-        pre_emit(b, cur, x0, tx, ty, line_h, default_st);
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let next = b.nodes.get(cur as usize).map(|n| n.next).unwrap_or(NONE);
+        pre_emit(b, cur, x0, tx, ty, line_h);
         cur = next;
+        guard += 1;
     }
 }
 
 fn pre_block(b: &mut B<'_>, idx: u16, st: &Style, x: i32, y: i32, parent_w: i32) -> i32 {
+    let node = match b.nodes.get(idx as usize) {
+        Some(n) => *n,
+        None => return 0,
+    };
     let mt = st.mt as i32;
-    let outer_w = outer_width(st, parent_w);
+    let ow = outer_width(st, parent_w);
     let bx = x + st.ml as i32;
     let by = y + mt;
-    let bw = st.border as i32;
-    let blw = st.border_left as i32;
+    let bl = border_left(st);
+    let br = st.border as i32;
+    let bt = st.border as i32;
+    let bb = st.border as i32;
     let pt = st.pt as i32;
     let pb = st.pb as i32;
     let pl = st.pl as i32;
     let pr = st.pr as i32;
-    let inner_x = bx + bw + blw + pl;
-    let inner_w = (outer_w - 2 * bw - blw - pl - pr).max(16);
-    let content_y = by + bw + pt;
+    let inner_x = bx + bl + pl;
+    let content_y = by + bt + pt;
     let bg_idx = if st.bg_set {
         let kind = if st.radius > 0 { C_ROUND } else { C_FILL };
         b.push(Cmd {
@@ -982,12 +1347,13 @@ fn pre_block(b: &mut B<'_>, idx: u16, st: &Style, x: i32, y: i32, parent_w: i32)
             radius: st.radius.clamp(0, 60) as u8,
             x: bx,
             y: by,
-            w: outer_w,
+            w: ow,
             h: 1,
             color: st.bg,
             off: 0,
             len: 0,
             link: 0,
+            dom: node.dom_id,
             _pad: 0,
         })
     } else {
@@ -1001,56 +1367,58 @@ fn pre_block(b: &mut B<'_>, idx: u16, st: &Style, x: i32, y: i32, parent_w: i32)
     };
     let mut tx = inner_x;
     let mut ty = content_y;
-    let mut cur = b.nodes[idx as usize].first;
-    while cur != NONE {
-        let next = b.nodes[cur as usize].next;
-        pre_emit(b, cur, inner_x, &mut tx, &mut ty, line_h, st);
+    let mut cur = node.first;
+    let mut guard = 0usize;
+    while cur != NONE && guard < 9000 {
+        let next = b.nodes.get(cur as usize).map(|n| n.next).unwrap_or(NONE);
+        pre_emit(b, cur, inner_x, &mut tx, &mut ty, line_h);
         cur = next;
+        guard += 1;
     }
     if tx > inner_x {
         ty += line_h;
     }
     let content_h = (ty - content_y).max(line_h);
-    let total_h = bw + pt + content_h + pb + bw;
+    let mut total_h = bt + pt + content_h + pb + bb;
+    if st.h_px >= 0 {
+        total_h = total_h.max(st.h_px as i32 + bt + pt + pb + bb);
+    }
     if bg_idx != MAX_CMDS && bg_idx < MAX_CMDS {
         unsafe {
             CMDS[bg_idx].h = total_h;
         }
     }
-    if bw > 0 {
+    if st.border > 0 {
         let bc = if st.border_color_set {
             st.border_color
         } else {
             crate::css::LINE
         };
-        b.outline(bx, by, outer_w, total_h, bc, st.radius, bw);
+        b.outline(bx, by, ow, total_h, bc, st.radius, st.border as i32, node.dom_id);
     }
-    let _ = inner_w;
+    let _ = (inner_x, pr);
     (by + total_h + st.mb as i32) - y
 }
 
-pub fn run(nodes: &[Node], text: &[u8], html_src: &[u8], body: u16, left: i32, width: i32) -> i32 {
+pub fn run(nodes: &[Node], text: &[u8], attrs: &[u8], body: u16, left: i32, width: i32) -> i32 {
     unsafe {
         CMD_N = 0;
+    }
+    if body as usize >= nodes.len() {
+        return 1;
     }
     let mut b = B {
         nodes,
         text,
-        html: html_src,
+        attrs,
         n: 0,
-        page_w: width,
     };
-    let st = b.nodes[body as usize].style;
-    let mt = st.mt as i32;
-    let ml = st.ml as i32;
-    let x = left + ml;
-    let y = mt;
-    let w = (width - st.ml as i32 - st.mr as i32).max(32);
-    let h = block(&mut b, body, x, y, w + st.ml as i32 + st.mr as i32, 0);
+    let w = width.max(32);
+    let h = block(&mut b, body, left, 0, w, 0);
     unsafe {
         CMD_N = b.n;
     }
-    let _ = b.page_w;
+    let _ = b.attrs;
     h.max(1)
 }
 
@@ -1059,14 +1427,10 @@ pub fn attr_len(v: &[u8]) -> i32 {
     parse_dec(v).unwrap_or(0).clamp(0, 4000)
 }
 
-// Keep gfx linked in builds where the layout module is used alone (the app
-// always uses it, but the import documents the coupling and avoids warnings).
+#[allow(dead_code)]
+const _INLINE_BLOCK: u8 = DISPLAY_INLINE_BLOCK;
+
 #[allow(dead_code)]
 fn _touch_gfx() -> i32 {
     gfx::width()
 }
-
-// Refer to the inline-block display constant so the import is meaningful for
-// readers looking for how buttons are modelled.
-#[allow(dead_code)]
-const _INLINE_BLOCK: u8 = DISPLAY_INLINE_BLOCK;

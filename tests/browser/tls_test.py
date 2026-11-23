@@ -350,10 +350,15 @@ def run(args) -> int:
             raise bt.Fail("kernel panic during boot")
 
         # Start the static Linux HTTPS/HTTP fixtures.  Each prints READY after
-        # bind; wait for that exact port so a failed spawn is not silent.
+        # bind; wait for that exact port so a failed spawn is not silent.  The
+        # shell line editor can still be settling when the prompt first
+        # appears under TCG, and the 16550 FIFO drops 0.012 s bursts on a
+        # loaded host, so give the prompt a beat and type at the driver's
+        # normal 0.04 s cadence.
+        time.sleep(1.0)
         for name, port, extra in specs:
             cmd = f"linux-spawn /disk/bin/tlsserver --port {port} " + " ".join(extra)
-            sess.serial.type_text(cmd.encode() + b"\n", delay=0.012)
+            sess.serial.type_text(cmd.encode() + b"\n", delay=0.04)
             mark = f"TLS-SERVER-READY port={port}".encode()
             try:
                 until(mark, timeout=args.timeout)

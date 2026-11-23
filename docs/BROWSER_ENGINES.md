@@ -11,7 +11,7 @@ a hidden Linux-ABI renderer behind the native browser.
 
 | Engine | Language / JS | Runtime needs | Native `no_std`? | DOM / Web APIs | Realistic FerrumOS path |
 |---|---|---|---|---|---|
-| In-tree native engine | Rust, own DOM/CSS/JS | fixed arenas/alloc, `int 0x80` only | yes | hand-written DOM/CSS/JS | **shipped** in `/bin/browser`; nativebrowser stream extends it |
+| In-tree native engine | Rust, own DOM/CSS/JS | heap arena, native ABI (`int 0x80`/native syscall) | yes | hand-written DOM/CSS/JS | **shipped** in `/bin/browser`; see `docs/BROWSER_NATIVE_ENGINE.md` |
 | **Blitz** | Rust, Stylo/Taffy/Parley/Vello | Linux ABI, glibc, dlopen, CPU renderer | no | HTML/CSS, no JS/DOM APIs | **reference only**: headless Linux-ABI PPM proof, not linked or invoked by `/bin/browser` |
 | **Boa** | Rust, >90% of latest ECMAScript (upstream claim) | `std`, `alloc`, many crates | native `no_std` build exists for `/disk/bin/js`; standalone | no built-in DOM | native ABI standalone runtime (3.05 MiB) and an optional engine candidate; not the browser renderer |
 | **QuickJS** | C, ES2020 | libc, malloc, math/time | needs libc shims | no | **proven via Linux ABI** (2.17 MiB static `qjs`); embedded use needs a heap + libc shims |
@@ -97,6 +97,20 @@ Consequences:
   * `url`, `encoding_rs`, `unicode-*`, `tendril` — text/URL utilities.
   * `webrender` / `vello_cpu` — rendering, but with GL/CPU backends and heavy
     dependencies.
+
+## Native engine M1 status
+
+The shipping browser's engine is now a heap-backed native DOM with a forgiving
+HTML tree builder, the CSS selector/cascade engine and a from-scratch JS
+interpreter (closures, prototypes/new/this, objects/arrays/strings, exceptions,
+events, timers).  It executes inline scripts, mutates the live DOM and
+relayouts/paints; `getComputedStyle()` exposes the supported CSSOM subset.
+`make test-browser-native` injects `tests/browser/native/engine.html` into
+FerrumFS and proves DOM, malformed HTML, cascade/box/flex and script/event/
+timer behaviour on serial markers and framebuffer pixels.  It does **not** run
+Firefox/SpiderMonkey, Blitz, WebKit or a Linux subprocess, and it has no
+eval/JIT/WebAssembly.  See `docs/BROWSER_NATIVE_ENGINE.md` for the full support
+matrix and gaps.
 
 ## Native-only rule
 

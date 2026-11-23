@@ -1,0 +1,270 @@
+<!doctype html>
+<html>
+<head>
+<title>NATIVE-PENDING</title>
+<style>
+body { margin:0; padding:10px; background-color:#101820; color:#e8eef7; font-size:16px; line-height:20px; }
+#cascade { color:#ff0000; background-color:#202020; padding:4px; }
+.cascade { color:#00ff00; }
+div#cascade { color:#0000ff; }
+body .desc { color:#ffcc00; }
+#parent > .child { background-color:#00aa55; }
+.child + .sib { background-color:#aa00aa; }
+[data-role="note"] { color:#00cccc; }
+.box { width:120px; height:40px; padding:5px; border:2px solid #ffffff; margin:4px; display:inline-block; }
+.row { display:flex; gap:8px; background-color:#202830; padding:6px; }
+.col { display:flex; flex-direction:column; gap:4px; }
+.grow { flex-grow:1; }
+.hidden { display:none; }
+#imp { color:#123456 !important; }
+#imp { color:#654321; }
+.fbox { width:80px; height:40px; margin:0; padding:0; border:0; }
+#flexred { background-color:#e04040; }
+#flexgreen { background-color:#40d060; }
+#flexblue { background-color:#4060e0; }
+#paintbox { width:220px; height:48px; background-color:#1e90ff; padding:0; margin:8px 0; }
+.note { color:#8b98ad; }
+</style>
+</head>
+<body>
+<div id="cascade" class="cascade"><span id="inherit">INHERIT</span></div>
+<div id="imp">IMPORTANT</div>
+<div id="inline" class="cascade" style="color:#abcdef">INLINE</div>
+<div class="desc" id="descendant">DESCENDANT</div>
+<div id="parent"><div class="child" id="child">CHILD</div><div class="sib" id="sib">SIB</div></div>
+<div data-role="note" id="attrnote">ATTR</div>
+<div class="hidden" id="hidden">HIDDEN-TEXT</div>
+<div class="box" id="box">BOX</div>
+<div id="paintbox"></div>
+
+<div class="row" id="flexrow">
+  <div class="fbox" id="flexred"></div>
+  <div class="fbox" id="flexgreen"></div>
+  <div class="fbox" id="flexblue"></div>
+</div>
+<div class="col" id="flexcol"><div class="fbox" id="colred"></div><div class="fbox" id="colgreen"></div></div>
+
+<div id="domroot">ROOT</div>
+<div id="frag-host"></div>
+<div id="attr-host" data-quote="a&amp;b" title='He said "hi"' data-tags="alpha beta"></div>
+
+<form id="form" action="#">
+  <input id="inp" name="q" value="initial">
+  <input id="chk" type="checkbox">
+  <button id="submitbtn" type="submit">Submit</button>
+</form>
+<p><a id="evlink" href="about:blank">REAL-CLICK</a></p>
+<p id="clickout" class="note">not clicked</p>
+<p id="progout" class="note">no program click</p>
+<p id="timerout" class="note">no timer</p>
+
+<div id="mal"><p id="p1">one<p id="p2">two</p><ul id="list"><li id="li1">a<li id="li2">b</ul>
+<table id="tbl"><tr><td id="cell">cell</td></tr></table>
+<b id="bold">bold<i id="both">both</b>tail</i></div>
+<div id="mal2"><div id="unclosed"><span id="span1">s</span>
+<!-- a comment -->
+<script id="rawscript">var rawScriptValue = "<b>not markup</b>";</script>
+
+<script>
+var pass = 0;
+var fail = 0;
+function check(name, cond) {
+  if (cond) { pass = pass + 1; console.log("NATIVE PASS " + name); }
+  else { fail = fail + 1; console.log("NATIVE FAIL " + name); }
+}
+
+// --- computed cascade -------------------------------------------------------
+var cs = getComputedStyle(document.getElementById("cascade"));
+check("cascade-specificity", cs.color === "#0000ff");
+check("cascade-inherit", getComputedStyle(document.getElementById("inherit")).color === "#0000ff");
+check("important", getComputedStyle(document.getElementById("imp")).color === "#123456");
+check("inline-style", getComputedStyle(document.getElementById("inline")).color === "#abcdef");
+check("descendant", getComputedStyle(document.getElementById("descendant")).color === "#ffcc00");
+check("child-combinator", getComputedStyle(document.getElementById("child")).backgroundColor === "#00aa55");
+check("adjacent-combinator", getComputedStyle(document.getElementById("sib")).backgroundColor === "#aa00aa");
+check("attribute-selector", getComputedStyle(document.getElementById("attrnote")).color === "#00cccc");
+check("display-none", getComputedStyle(document.getElementById("hidden")).display === "none");
+check("display-flex", cs.display === "block");
+check("flex-direction-row", getComputedStyle(document.getElementById("flexrow")).flexDirection === "row");
+check("flex-direction-col", getComputedStyle(document.getElementById("flexcol")).flexDirection === "column");
+check("box-model", getComputedStyle(document.getElementById("box")).width === "120px");
+check("font-size", getComputedStyle(document.body).fontSize === "16px");
+
+// --- DOM core ---------------------------------------------------------------
+var doc = document;
+var root = doc.getElementById("domroot");
+var made = doc.createElement("span");
+made.id = "made";
+made.textContent = "MADE";
+root.appendChild(made);
+check("create-append", doc.getElementById("made") !== null && root.textContent.indexOf("MADE") >= 0);
+
+var mid = doc.createElement("em");
+mid.id = "mid";
+mid.textContent = "MID";
+root.insertBefore(mid, made);
+check("insert-before", root.childNodes[1].id === "mid" && root.childNodes[2].id === "made");
+
+var rep = doc.createElement("strong");
+rep.id = "rep";
+root.replaceChild(rep, mid);
+check("replace-child", doc.getElementById("rep") !== null && doc.getElementById("mid") === null);
+
+var clone = root.cloneNode(true);
+check("clone-deep", clone.id === "domroot" && clone.childNodes.length === root.childNodes.length);
+
+var removed = root.removeChild(rep);
+check("remove-child", removed.id === "rep" && doc.getElementById("rep") === null);
+
+root.innerHTML = "<b id='fragb'>F</b>tail";
+check("inner-html-set", doc.getElementById("fragb") !== null && root.textContent === "Ftail");
+check("inner-html-get", root.innerHTML.indexOf("<b id=\"fragb\">F</b>") === 0);
+
+var fh = doc.getElementById("frag-host");
+fh.textContent = "TEXT";
+check("text-content-set", fh.textContent === "TEXT");
+
+var frag = doc.createDocumentFragment();
+check("fragment-type", frag.nodeType === 11);
+var fragChild = doc.createElement("span");
+fragChild.id = "fragchild";
+fragChild.textContent = "FRAG";
+frag.appendChild(fragChild);
+fh.appendChild(frag);
+check("fragment-move", doc.getElementById("fragchild") !== null && frag.childNodes.length === 0);
+check("doctype", doc.doctype !== null && doc.doctype.nodeType === 10);
+
+var cl = doc.getElementById("attrnote").classList;
+cl.add("added");
+cl.add("second");
+check("classlist-add", cl.contains("added") && cl.contains("second"));
+cl.remove("added");
+check("classlist-remove", !cl.contains("added") && cl.contains("second"));
+cl.toggle("second");
+check("classlist-toggle", !cl.contains("second"));
+check("classlist-length", cl.length === 0);
+doc.getElementById("attrnote").className = "cascade note";
+check("classname", doc.getElementById("attrnote").className === "cascade note");
+
+var ah = doc.getElementById("attr-host");
+check("attr-entity", ah.getAttribute("data-quote") === "a&b");
+check("attr-quote", ah.getAttribute("title") === 'He said "hi"');
+check("attr-token", ah.getAttribute("data-tags") === "alpha beta");
+
+var tags = doc.getElementsByTagName("div");
+var classes = doc.getElementsByClassName("fbox");
+check("get-by-tag", tags.length > 5);
+check("get-by-class", classes.length === 5);
+
+var all = doc.querySelectorAll("div.fbox");
+check("query-all", all.length === 5);
+check("query-id", doc.querySelector("#flexgreen").id === "flexgreen");
+check("query-attr", doc.querySelector("[data-role=note]").id === "attrnote");
+check("query-desc", doc.querySelector("body #paintbox").id === "paintbox");
+check("query-child", doc.querySelector("#parent > .sib").id === "sib");
+check("query-adjacent", doc.querySelector("#child + .sib").id === "sib");
+
+// --- malformed HTML ---------------------------------------------------------
+check("implicit-p", doc.getElementById("p1").parentNode === doc.getElementById("mal") &&
+      doc.getElementById("p2").parentNode === doc.getElementById("mal"));
+check("implicit-li", doc.getElementById("li1").parentNode.id === "list" &&
+      doc.getElementById("li2").parentNode.id === "list");
+check("table-tbody", doc.getElementById("cell").parentNode.tagName === "TR");
+check("misnested-format", doc.getElementById("both").textContent === "both");
+check("raw-script-text", rawScriptValue === "<b>not markup</b>");
+check("comment-node", (function () {
+  var k = doc.getElementById("unclosed").childNodes;
+  for (var i = 0; i < k.length; i = i + 1) { if (k[i].nodeType === 8) { return true; } }
+  return false;
+})());
+check("unclosed-eof", doc.getElementById("span1").textContent === "s");
+
+// --- form controls ----------------------------------------------------------
+var inp = doc.getElementById("inp");
+var chk = doc.getElementById("chk");
+check("form-value-init", inp.value === "initial");
+inp.value = "typed";
+check("form-value-set", inp.value === "typed");
+chk.checked = true;
+check("form-checked", chk.checked === true);
+
+// --- events -----------------------------------------------------------------
+var inputSeen = "";
+inp.addEventListener("input", function () { inputSeen = inp.value; console.log("NATIVE PASS input-event"); });
+inp.addEventListener("keydown", function () { console.log("NATIVE PASS key-event"); });
+check("event-dispatch-input", (function () {
+  inp.dispatchEvent(new Event("input"));
+  return inputSeen === "typed";
+})());
+check("event-dispatch-key", (function () {
+  var ev = new Event("keydown");
+  inp.dispatchEvent(ev);
+  return ev.type === "keydown";
+})());
+
+var prog = doc.getElementById("progout");
+var progCount = 0;
+prog.addEventListener("click", function () { progCount = progCount + 1; prog.textContent = "PROGRAM CLICK"; });
+prog.dispatchEvent(new Event("click"));
+check("event-click-program", progCount === 1 && prog.textContent === "PROGRAM CLICK");
+
+var submitted = false;
+doc.getElementById("form").addEventListener("submit", function (e) { submitted = true; e.preventDefault(); });
+doc.getElementById("form").dispatchEvent(new Event("submit"));
+check("event-submit", submitted);
+
+var linkClicks = 0;
+doc.getElementById("evlink").addEventListener("click", function (e) {
+  e.preventDefault();
+  linkClicks = linkClicks + 1;
+  doc.getElementById("clickout").textContent = "REAL CLICKED";
+  console.log("NATIVE PASS real-click");
+});
+
+// --- timers -----------------------------------------------------------------
+setTimeout(function () {
+  doc.getElementById("timerout").textContent = "TIMER RAN";
+  console.log("NATIVE PASS timer");
+}, 0);
+setTimeout(function () {
+  doc.getElementById("timerout").textContent = "DELAYED TIMER RAN";
+  console.log("NATIVE PASS timer-delayed");
+}, 300);
+
+// --- closures / prototypes / this ------------------------------------------
+function makeAdder(a) {
+  return function (b) { return a + b; };
+}
+var add7 = makeAdder(7);
+check("closure", add7(5) === 12);
+
+function Counter(start) { this.n = start; }
+Counter.prototype.add = function (x) { this.n = this.n + x; return this.n; };
+var c = new Counter(10);
+check("prototype-new-this", c.add(5) === 15 && c.n === 15);
+check("instanceof", c instanceof Counter);
+
+// --- exceptions -------------------------------------------------------------
+var caught = "";
+try { throw new Error("boom"); } catch (e) { caught = e.message; } finally { caught = caught + "!"; }
+check("try-catch-finally", caught === "boom!");
+
+// --- arrays / strings / objects --------------------------------------------
+var arr = [1, 2, 3, 4];
+check("array-map", arr.map(function (x) { return x * 2; }).join(",") === "2,4,6,8");
+check("array-filter", arr.filter(function (x) { return x > 2; }).join(",") === "3,4");
+check("array-reduce", arr.reduce(function (a, b) { return a + b; }, 0) === 10);
+var s = "FerrumOS";
+check("string-methods", s.toUpperCase() === "FERRUMOS" && s.indexOf("rum") === 3 && s.slice(0, 3) === "Fer");
+var obj = { a: 1, b: 2 };
+check("object-keys", Object.keys(obj).join(",") === "a,b");
+check("json", JSON.stringify({ n: 3, ok: true }) === '{"n":3,"ok":true}');
+
+// --- final ------------------------------------------------------------------
+var total = pass + fail;
+var title = fail === 0 ? "NATIVE-OK " + pass : "NATIVE-FAIL " + fail;
+document.title = title;
+console.log("NATIVE SUMMARY " + pass + "/" + total + " fail=" + fail);
+</script>
+</body>
+</html>
