@@ -306,13 +306,19 @@ static int test_failures(void) {
     s = socket(AF_INET6, SOCK_STREAM, 0);
     fill_addr(&sa, "2001:db8::1", 9300);
     errno = 0;
-    check(s >= 0 && connect(s, (struct sockaddr *)&sa, sizeof(sa)) != 0 &&
-              errno == ENETUNREACH,
+    /* With SLAAC + a default router the destination is routable, so the
+     * honest failure is a timeout/RST from the path rather than ENETUNREACH.
+     * Without a router (or with no global address) it is ENETUNREACH. */
+    int cr = s >= 0 ? connect(s, (struct sockaddr *)&sa, sizeof(sa)) : -1;
+    int ce = errno;
+    check(cr != 0 && (ce == ENETUNREACH || ce == ETIMEDOUT ||
+                      ce == ECONNREFUSED),
           "connect-nonlocal-enetunreach");
     if (s >= 0) {
         close(s);
     }
 
+    /* IPv4-mapped destinations are not implemented in this stack. */
     s = socket(AF_INET6, SOCK_STREAM, 0);
     fill_addr(&sa, "::ffff:127.0.0.1", 9300);
     errno = 0;
@@ -336,6 +342,56 @@ static int test_failures(void) {
     return 0;
 }
 
+/* External IPv6 TCP: connect to a host listener address supplied by the test
+ * harness.  The address is outside the QEMU/slirp fec0::/64 prefix, so this
+ * path necessarily leaves the guest through NDP -> router -> slirp's host
+ * socket.  A successful echo proves the whole chain, not a loopback shortcut. */
+static int test_external(const char *text, const char *port_text) {
+    char *end = NULL;
+    unsigned long port = strtoul(port_text, &end, 10);
+    if (end == NULL || *end != '\0' || port == 0 || port > 65535) {
+        printf("IPV6-PROBE-FAIL external-port\n");
+        fails++;
+        return -1;
+    }
+    struct sockaddr_in6 dst;
+    fill_addr(&dst, text, (unsigned)port);
+    int s = socket(AF_INET6, SOCK_STREAM, 0);
+    errno = 0;
+    check(s >= 0, "external-tcp6-socket");
+    if (s < 0) {
+        return -1;
+    }
+    errno = 0;
+    check(connect(s, (struct sockaddr *)&dst, sizeof(dst)) == 0,
+          "external-tcp6-connect");
+    if (errno != 0) {
+        close(s);
+        return -1;
+    }
+
+    struct sockaddr_in6 local;
+    socklen_t ll = sizeof(local);
+    errno = 0;
+    check(getsockname(s, (struct sockaddr *)&local, &ll) == 0 &&
+              local.sin6_family == AF_INET6 && ntohs(local.sin6_port) != 0 &&
+              !IN6_IS_ADDR_LOOPBACK(&local.sin6_addr) &&
+              !IN6_IS_ADDR_UNSPECIFIED(&local.sin6_addr),
+          "external-tcp6-getsockname-global");
+    char lbuf[64];
+    inet_ntop(AF_INET6, &local.sin6_addr, lbuf, sizeof(lbuf));
+    printf("IPV6-PROBE-INFO external-source=%s\n", lbuf);
+
+    errno = 0;
+    check(send_all(s, "v6-ext-hello", 12) == 0, "external-tcp6-send");
+    char buf[64];
+    ssize_t n = recv(s, buf, sizeof(buf) - 1, 0);
+    errno = 0;
+    check(n == 9 && memcmp(buf, "v6-ext-ok", 9) == 0, "external-tcp6-recv");
+    close(s);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc == 2 && strcmp(argv[1], "loopback") == 0) {
@@ -349,6 +405,15 @@ int main(int argc, char **argv) {
         printf("IPV6-GUEST-FAIL failures=%d\n", fails);
         return 1;
     }
-    printf("usage: %s loopback\n", argv[0]);
+    if (argc == 4 && strcmp(argv[1], "external") == 0) {
+        test_external(argv[2], argv[3]);
+        if (fails == 0) {
+            printf("IPV6-EXTERNAL-OK failures=0\n");
+            return 0;
+        }
+        printf("IPV6-EXTERNAL-FAIL failures=%d\n", fails);
+        return 1;
+    }
+    printf("usage: %s loopback | external <ipv6-address> <port>\n", argv[0]);
     return 2;
 }
