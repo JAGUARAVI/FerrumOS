@@ -242,12 +242,13 @@ reports but are part of the verified baseline.
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
    verified commit `8e1156e9`.  It needs a dedicated merge pass with block-level
    review, not a blind keep-both; `test-linux` follows.
-6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
-   is running; V1 (headless compute) is implemented but the host lavapipe
-   compute path crashes in JIT on dispatch, so V1 is not claimed. See
-   `docs/VULKAN.md`.  The V0 load is ATA-PIO-bound (127 MiB at ~100 KiB/s);
-   `atafast` (`rep insw/outsw`) has `test-ffs2` PASS and is the next merge
-   after `test-fs`/`test`/`verify`.
+6. Vulkan: V0 (loader + lavapipe enumeration) reaches the guest: the kernel
+   logs `linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no marker appears
+   within 3600 s because the 137 MiB lavapipe/LLVM closure pages in at
+   ~100 KiB/s on single-word ATA PIO.  V1 (headless compute) is implemented
+   but the host lavapipe compute path crashes in JIT on dispatch.  `atafast`
+   (`rep insw/outsw`) has `test-ffs2` PASS and is the immediate V0 A/B and
+   merge candidate.  See `docs/VULKAN.md`.
 7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.

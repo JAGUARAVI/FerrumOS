@@ -163,6 +163,15 @@ The guest gate requires exactly that enumeration inside FerrumOS, with the
 kernel reporting `linux-dyn: pid N exited (0)`.  Until that log exists, V0 is
 **not** passed.
 
+**Guest result (2026-11-23):** the guest booted and the kernel logged
+`linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no probe marker appeared
+within 3600 s and the child did not exit.  The loader never reached `main`:
+the 137 MiB lavapipe/LLVM closure was still being paged in (127 MiB read in
+about 20 minutes, ~100 KiB/s) on the single-word ATA PIO path.  This is a
+load-throughput blocker, not an ICD/loader rejection.  The `atafast` branch
+(`rep insw/outsw`) has `test-ffs2` PASS; the A/B rerun uses
+`FERRUM_VULKAN_KERNEL=<atafast>/build/kernel.bin`.
+
 **Measured load cost (2026-11-23):** the first guest run read 127 MiB of the
 137 MiB closure in about 20 minutes (~100 KiB/s) on the single-word ATA PIO
 path, before relocation processing.  The `atafast` branch replaces the 256
