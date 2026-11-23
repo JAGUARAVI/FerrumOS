@@ -1,16 +1,12 @@
-# FerrumFS2 host prototype (first increment)
+# FerrumFS2 format core and host tools
 
-This directory is a host-only FerrumFS2 prototype. It implements the v2
-design's smallest testable slice: the byte-level format contract, a `no_std`
-core, deterministic mkfs, a read-only reader, a read-only checker, and host
-tests. It also contains a **host-only metadata/snapshot layer** (permissions,
-xattrs/ACLs, quotas, snapshot records and refcount/GC models), documented in
-`METADATA.md` and `SNAPSHOTS.md`. **It does not mount in the FerrumOS kernel and
-has no write path.** The metadata layer does not persist its trees; it is
-codec/policy/model code for the COW transaction workstream.
-
-Nothing outside `ffs2/` and `tests/ffs2/` is modified. The kernel, Makefile,
-README, AGENTS.md and existing tests are untouched.
+This directory contains the FerrumFS2 v2 byte-level format contract, a `no_std`
+core shared with the FerrumOS kernel, deterministic mkfs, read/write readers
+and fsck, plus host COW crash tests.  The kernel mount and write path live in
+`kernel/src/ffs2.rs` and `kernel/src/ffs2_rw/`; they compile the same core
+sources.  Extended attributes (tree 4) and Linux POSIX ACL payloads are
+implemented end to end; permissions/quotas/snapshots models are documented in
+`METADATA.md` and `SNAPSHOTS.md`.
 
 ## What is implemented
 
@@ -20,16 +16,15 @@ README, AGENTS.md and existing tests are untouched.
 | `ffs2_core` (`no_std`, `core` only, no allocation) | CRC32C, superblock ring, variable-key 4 KiB B-tree, inode/extent/directory/free/checksum/refcount/root codecs, read-only volume view |
 | B-tree | insert/get/iterate/`iterate_from`, leaf and internal splits, root growth, cycle detection; delete/merge absent |
 | `mkfs.ffs2` | deterministic 4 KiB image, four primary + four backup superblock slots, root tree, root dir, inline file, one 1-block file, empty subdirectory, free tree, refcount tree, packed checksum tree |
-| `ffs2-read` | `super`, `ls`, `cat`, `stat`, `extents`, `tree`, `hash`; verifies data checksums |
-| `fsck.ffs2 --check` | all superblock slots, tree CRC/structure/cycles/duplicates, inode/extent/directory/free/refcount/checksum consistency; fail-fast, no repair |
-| Metadata layer (host model) | inode POSIX metadata, DAC/sticky/immutable/append-only policy, relatime, xattr keys, Linux POSIX ACL encoding/evaluation/inheritance, quota bytes/inodes/grace accounting, orphan value, optional-tree read-only view |
+| `ffs2-read` | `super`, `ls`, `cat`, `stat`, `xattr`, `extents`, `tree`, `hash`; verifies data checksums and FFX1 xattr records |
+| `fsck.ffs2 --check` | all superblock slots, tree CRC/structure/cycles/duplicates, inode/extent/directory/free/refcount/checksum consistency and tree-4 xattr/ACL validation; fail-fast, no repair |
+| Metadata layer | inode POSIX metadata, DAC/sticky/immutable/append-only policy, relatime, xattr keys/values with inner CRC, Linux POSIX ACL encoding/evaluation/inheritance/mode sync, quota bytes/inodes/grace accounting, orphan value, optional-tree read-only view |
 | Snapshot layer (host model) | 320-byte snapshot record, O(1) capture, catalog/list, resumable delete state, read-only snapshot view, refcount sharing model, generation-pinned GC plan |
 | Tests | `cargo test` in core (25 Rust tests), independent Python superblock/CRC probe, determinism, reader round-trip, corruption matrix (21 Python checks) |
 
-The metadata/snapshot modules are additive and merge-friendly: the existing
-`Volume`, `ffs2-read` and `fsck.ffs2` paths still refuse the optional trees.
-`metadata::MetadataRoots`/`MetadataView` is the opt-in read-only loader for
-trees 4, 8, 9 and 10. See `METADATA.md` for the feature matrix and
+`Volume`, `ffs2-read`, `ffs2-write` and `fsck.ffs2` read/validate tree 4 when
+present (optional); trees 8 (snapshots) are live in the kernel and tree 9/10
+remain opt-in models. See `METADATA.md` for the feature matrix and
 `SNAPSHOTS.md` for the snapshot/refcount/GC model.
 
 The core crate is `#![no_std]` and `#![forbid(unsafe_code)]`; it has no
@@ -38,15 +33,13 @@ dependencies and never uses the heap. The optional `std` feature only adds a
 
 ## What is deliberately not implemented
 
-No kernel mount, VFS/block-layer integration, write transaction/COW commit,
-B-tree delete/merge, directory mutation, rename, orphan cleanup, persistent
-snapshots/reflink, compression, encryption, repair, scrub or TRIM. The
-metadata layer *encodes and evaluates* xattrs/ACLs/quotas/snapshot records, but
-mkfs does not create those trees, the reader/fsck do not persist or validate
-them, and there are no xattr/ACL/quota/snapshot syscalls. Refcounts are
-initialized to 1 and validated; the refcount sharing and COW operations are an
-in-memory model, not a tree mutation path. No crash-consistency claim is made
-for this increment: there is no commit path, only the documented ring protocol.
+Quota enforcement, per-block generation reclamation, ACL permission checks on
+every open path, B-tree delete/merge, orphan cleanup, compression, encryption,
+in-place fsck repair, scrub and TRIM are not implemented.  The host writer
+refuses snapshot volumes; the kernel supports persistent snapshot
+create/list/delete and read-only snapshot mounts.  Extended attributes are
+limited to 2048-byte values in one B-tree node.  See `docs/FFS2_KERNEL.md` for
+the exact kernel/ACL gaps.
 
 ## Build
 
@@ -129,8 +122,8 @@ Valid image output:
 ```text
 fsck.ffs2: image /tmp/ffs2.img (33554432 bytes, 8192 blocks)
 fsck.ffs2: superblock: 8/8 slots valid, selected slot 3 (primary) sequence 3 generation 4
-fsck.ffs2: trees: root inode extent directory free checksum refcount (7 tree blocks)
-fsck.ffs2: inodes 4, directories 2, extents 1, data blocks 1, free blocks 7920, refcounts 8, checksums 1
+fsck.ffs2: trees: root inode extent directory free checksum refcount xattr (7 tree blocks)
+fsck.ffs2: inodes 4, directories 2, extents 1, data blocks 1, free blocks 7920, refcounts 8, checksums 1, snapshots 0, xattrs 0
 fsck.ffs2: clean
 ```
 

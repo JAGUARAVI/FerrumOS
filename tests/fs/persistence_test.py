@@ -106,7 +106,21 @@ class Qemu:
         return b""
 
     def send(self, text):
-        self.ser.sendall(text.encode() + b"\n")
+        # Echo-synchronise each byte: a TCG guest under host load can overrun
+        # the 16550 FIFO if a whole command line arrives in one burst.
+        for ch in (text + "\n").encode():
+            start = len(self.buf)
+            self.ser.sendall(bytes([ch]))
+            want = b"\n" if ch == 0x0A else bytes([ch])
+            deadline = time.time() + 60.0
+            seen = False
+            while time.time() < deadline:
+                if want in self.buf[start:]:
+                    seen = True
+                    break
+                self._pump()
+            if not seen:
+                raise RuntimeError(f"serial echo timeout after {text!r}")
 
     def shutdown(self):
         self.send("shutdown")
@@ -309,6 +323,8 @@ def main():
                 failures.append("first small-file read failed")
 
             q.send("run /disk/bin/large_reader")
+            # TCG on a loaded host reads 8 MiB through 512-byte syscalls
+            # slowly; this is a correctness timeout, not a performance gate.
             large1 = q.read_until(PROMPT, 1800)
             m = re.search(rb"LARGE-READ len=(\d+) fnv64=([0-9a-f]{16})", large1)
             if not m:

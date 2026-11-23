@@ -1,12 +1,12 @@
 # FerrumFS2 metadata layer (host-only)
 
-**Status: host-only codecs and policy. This is not a kernel mount, not a VFS
-implementation and not a write path.** `FORMAT.md` still marks xattr, snapshot,
-orphan and quota trees as format-reserved; this document defines the proposed
-next-increment value layouts and the exact behavior tested in `ffs2_core`.
-`ffs2_core::metadata` is an opt-in read-only loader; the existing `Volume`,
-`ffs2-read` and `fsck.ffs2` paths keep their original strict behavior and do not
-read these trees.
+**Status: codecs are shared by host and kernel; the live FFS2 write path now
+persists xattrs and Linux POSIX ACLs.** `FORMAT.md` defines tree 4's `FFX1`
+value record; trees 9/10 remain format-reserved.  `ffs2_core::metadata` remains
+an opt-in read-only view, while `Volume`, `ffs2-read`, `ffs2-write` and
+`fsck.ffs2` validate tree 4 when present.  The kernel VFS exposes xattr
+get/list/set/remove and Linux syscalls 188..199; see `docs/FFS2_KERNEL.md` for
+the exact ACL enforcement gap.
 
 The new code lives in:
 
@@ -145,8 +145,10 @@ six-tree behavior and returns `None` for xattrs.
 owner or root (the Linux `user.*` ownership rule, not a DAC-write check).
 Immutable inodes reject every change.
 
-**Not implemented:** `getxattr`/`listxattr`/`setxattr` syscalls, namespace
-quotas, LSM hooks, and persistence of the xattr tree by mkfs/reader/fsck.
+**Implemented:** Linux xattr syscalls 188..199 through the VFS, kernel/host
+read-write persistence, `fsck.ffs2` tree-4 validation, and `ffs2-read`/`ffs2-write`
+CLI access. **Not implemented:** per-namespace quotas, LSM hooks, and values
+larger than 2048 bytes (the one-node format limit).
 
 ## 4. ACLs
 
@@ -193,7 +195,9 @@ Default ACL inheritance (`acl::inherit`) is applied on create/mkdir:
 
 Scope: access and default ACLs only. No NFSv4/Windows ACLs, audit entries, or
 filesystem-specific extended entries. The VFS must load the ACL on open and
-store both ACL xattrs atomically with mode changes; no such glue exists yet.
+store both ACL xattrs atomically with mode changes. The kernel does this for
+access ACLs; default ACLs are stored/inherited but default-xattr chmod semantics
+are a no-op because default ACLs do not contribute mode bits.
 
 ## 5. Quotas and project IDs
 
@@ -250,9 +254,9 @@ cleanup.
 | immutable/append-only | flags | write/unlink/truncate policy | **no** |
 | DAC owner/group/other | mode | 0755/0644, root, groups | **no** |
 | directory search/sticky | mode | search/create/unlink/rename | **no** |
-| xattr tree + namespaces | key codec + node support | key/name round-trip, read-only view | **no syscalls** |
-| access ACL | Linux v2 | encode/decode/evaluate | **no** |
-| default ACL | Linux v2 | inheritance test | **no** |
+| xattr tree + namespaces | `FFX1` record + CRC32C | host + kernel get/list/set/remove, syscalls 188..199 | **yes** |
+| access ACL | Linux v2 | encode/decode/evaluate, mode sync | **storage + mode** |
+| default ACL | Linux v2 | inheritance on create/mkdir | **storage + create** |
 | quotas (bytes/inodes/grace) | 64-byte record | accounting tests | **no allocator hook** |
 | project IDs | inode field | quota subject test | **no** |
 | orphan tree | 8-byte record | codec only | **no** |

@@ -16,10 +16,12 @@ use ffs2_core::crc::crc32c_seeded;
 use ffs2_core::directory::{
     dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_REG, DT_LNK,
 };
+use ffs2_core::acl::{AclKind, PosixAcl};
 use ffs2_core::extent::{Extent, EXTENT_SHARED, EXTENT_UNWRITTEN};
 use ffs2_core::inode::{
-    Inode, MAX_INLINE, S_IFDIR, S_IFREG, S_IFLNK,
+    Inode, MAX_INLINE, S_IFDIR, S_IFMT, S_IFREG, S_IFLNK,
 };
+use ffs2_core::xattr as xa;
 
 use crate::error::{WResult, WriteError};
 use crate::hash::fill_pattern;
@@ -46,6 +48,19 @@ pub fn validate_name(name: &str) -> WResult<()> {
 
 fn hash_name(state: &State, name: &str) -> u64 {
     dir_hash(state.seed(), &state.sb.uuid.0, name.as_bytes())
+}
+
+fn drop_xattrs(state: &mut State, ino: u64) {
+    let keys: Vec<_> = state
+        .xattrs
+        .range(crate::state::XattrKey::new(ino, 0, &[])..)
+        .take_while(|(k, _)| k.ino == ino)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in keys {
+        state.xattrs.remove(&key);
+        state.touch_xattr(key);
+    }
 }
 
 pub fn resolve(state: &State, path: &str) -> WResult<u64> {
@@ -498,6 +513,7 @@ pub fn rename(
             let parent = state.inodes.get_mut(&dst_parent).unwrap();
             parent.nlink -= 1;
             state.touch_inode(dst_parent);
+            drop_xattrs(state, ent.ino);
             state.inodes.remove(&ent.ino);
             state.touch_inode(ent.ino);
             state.release_ino(ent.ino);
@@ -510,6 +526,7 @@ pub fn rename(
             state.touch_inode(ent.ino);
             if nlink == 0 {
                 free_all_extents(state, ent.ino)?;
+                drop_xattrs(state, ent.ino);
                 state.inodes.remove(&ent.ino);
                 state.release_ino(ent.ino);
             }
@@ -571,6 +588,7 @@ pub fn unlink(state: &mut State, path: &str) -> WResult<()> {
     state.touch_inode(ino);
     if nlink == 0 {
         free_all_extents(state, ino)?;
+        drop_xattrs(state, ino);
         state.inodes.remove(&ino);
         state.release_ino(ino);
     } else if was_parent {
@@ -602,6 +620,7 @@ pub fn rmdir(state: &mut State, path: &str) -> WResult<()> {
         return Err(WriteError::NotFound);
     }
     state.touch_dir(key);
+    drop_xattrs(state, ino);
     state.inodes.remove(&ino);
     state.touch_inode(ino);
     state.release_ino(ino);
@@ -988,6 +1007,113 @@ pub fn symlink(state: &mut State, target: &str, path: &str) -> WResult<u64> {
     );
     state.touch_dir(DirKey::new(parent, hash, name.as_bytes()));
     Ok(ino)
+}
+
+const MAX_XATTRS: usize = 65_536;
+pub const XATTR_CREATE: u32 = 1;
+pub const XATTR_REPLACE: u32 = 2;
+
+fn xattr_record(state: &State, value: &[u8]) -> WResult<Vec<u8>> {
+    xa::validate_value(value).map_err(|_| WriteError::Invalid("xattr value"))?;
+    let mut record = [0u8; xa::XATTR_RECORD_MAX];
+    let n = xa::encode_record(state.seed(), value, &mut record)
+        .map_err(|_| WriteError::Invalid("xattr value"))?;
+    Ok(record[..n].to_vec())
+}
+
+fn apply_acl_mode(state: &mut State, ino: u64, value: &[u8]) -> WResult<()> {
+    let acl = PosixAcl::decode(value)?;
+    let inode = state.inodes.get_mut(&ino).ok_or(WriteError::NotFound)?;
+    inode.mode = (inode.mode & S_IFMT)
+        | (acl.mode_perm_bits() as u32)
+        | (inode.mode & 0o7000);
+    state.touch_inode(ino);
+    Ok(())
+}
+
+/// Set (or replace) one xattr by its Linux `namespace.name` spelling.
+pub fn setxattr(
+    state: &mut State,
+    path: &str,
+    full_name: &str,
+    value: &[u8],
+    flags: u32,
+) -> WResult<()> {
+    if flags & !(XATTR_CREATE | XATTR_REPLACE) != 0 {
+        return Err(WriteError::Invalid("unknown xattr flags"));
+    }
+    let (namespace, name) = xa::split_full_name(full_name.as_bytes())?;
+    let kind = xa::acl_kind(namespace, name);
+    let ino = resolve(state, path)?;
+    let inode = *state.inodes.get(&ino).ok_or(WriteError::NotFound)?;
+    if kind == Some(AclKind::Default) && !inode.is_dir() {
+        return Err(WriteError::Invalid("default ACL requires a directory"));
+    }
+    if let Some(kind) = kind {
+        PosixAcl::decode(value)
+            .map_err(|_| WriteError::Invalid("malformed POSIX ACL value"))?;
+        if kind == AclKind::Default && !inode.is_dir() {
+            return Err(WriteError::Invalid("default ACL requires a directory"));
+        }
+    }
+    let key = crate::state::XattrKey::new(ino, namespace, name);
+    let exists = state.xattrs.contains_key(&key);
+    if flags & XATTR_CREATE != 0 && exists {
+        return Err(WriteError::Exists);
+    }
+    if flags & XATTR_REPLACE != 0 && !exists {
+        return Err(WriteError::NotFound);
+    }
+    if !exists && state.xattrs.len() >= MAX_XATTRS {
+        return Err(WriteError::NoSpace);
+    }
+    let record = xattr_record(state, value)?;
+    state.require_meta_space(32)?;
+    state.xattrs.insert(key.clone(), record);
+    state.touch_xattr(key);
+    if kind == Some(AclKind::Access) {
+        apply_acl_mode(state, ino, value)?;
+    }
+    state.touch_inode(ino);
+    Ok(())
+}
+
+/// Remove one xattr. Missing names are `NotFound` (Linux ENODATA).
+pub fn removexattr(state: &mut State, path: &str, full_name: &str) -> WResult<()> {
+    let (namespace, name) = xa::split_full_name(full_name.as_bytes())?;
+    let ino = resolve(state, path)?;
+    let key = crate::state::XattrKey::new(ino, namespace, name);
+    if state.xattrs.remove(&key).is_none() {
+        return Err(WriteError::NotFound);
+    }
+    state.touch_xattr(key);
+    state.touch_inode(ino);
+    Ok(())
+}
+
+/// Decode one xattr value; `None` when the name is absent.
+pub fn getxattr(state: &State, path: &str, full_name: &str) -> WResult<Option<Vec<u8>>> {
+    let (namespace, name) = xa::split_full_name(full_name.as_bytes())?;
+    let ino = resolve(state, path)?;
+    let key = crate::state::XattrKey::new(ino, namespace, name);
+    match state.xattrs.get(&key) {
+        Some(record) => Ok(Some(xa::decode_record(state.seed(), record)?.to_vec())),
+        None => Ok(None),
+    }
+}
+
+/// All xattrs of one path, in `(full_name, value)` order.
+pub fn listxattr(state: &State, path: &str) -> WResult<Vec<(String, Vec<u8>)>> {
+    let ino = resolve(state, path)?;
+    let mut out = Vec::new();
+    for (key, record) in state.xattrs_for(ino) {
+        let mut name = [0u8; xa::XATTR_FULL_NAME_MAX];
+        let n = xa::full_name(key.namespace, &key.name, &mut name)?;
+        let name = String::from_utf8(name[..n].to_vec())
+            .map_err(|_| WriteError::Corrupt("xattr name is not UTF-8".into()))?;
+        out.push((name, xa::decode_record(state.seed(), &record)?.to_vec()));
+    }
+    Ok(out)
 }
 
 /// Snapshot creation is format-reserved in this increment.

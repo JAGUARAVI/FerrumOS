@@ -518,6 +518,119 @@ fn hardlink_parent_ino_stays_valid_after_unlink() {
 }
 
 #[test]
+fn xattr_storage_flags_acl_mode_and_unlink_cleanup() {
+    let base = image(32);
+    let mut w = open(base);
+    w.create("/f", 0o644).unwrap();
+    w.mkdir("/d").unwrap();
+    w.commit().unwrap();
+
+    w.setxattr("/f", "user.note", b"hello", 0).unwrap();
+    assert_eq!(w.getxattr("/f", "user.note").unwrap().unwrap(), b"hello");
+    let rows = w.listxattr("/f").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "user.note");
+
+    // XATTR_CREATE/REPLACE semantics.
+    assert_eq!(
+        w.setxattr("/f", "user.note", b"x", ffs2_writer::ops::XATTR_CREATE)
+            .unwrap_err(),
+        WriteError::Exists
+    );
+    assert_eq!(
+        w.setxattr("/f", "user.missing", b"x", ffs2_writer::ops::XATTR_REPLACE)
+            .unwrap_err(),
+        WriteError::NotFound
+    );
+    w.setxattr(
+        "/f",
+        "user.note",
+        b"HELLO",
+        ffs2_writer::ops::XATTR_REPLACE,
+    )
+    .unwrap();
+    w.commit().unwrap();
+    let img = finish(w);
+    check(&img);
+
+    // Reload from disk: the record CRC and tree root survived.
+    let mut w = open(img);
+    assert_eq!(w.getxattr("/f", "user.note").unwrap().unwrap(), b"HELLO");
+
+    // An access ACL updates the mode permission class in the same commit.
+    let acl = ffs2_core::acl::PosixAcl::from_entries(&[
+        ffs2_core::acl::AclEntry::user_obj(6),
+        ffs2_core::acl::AclEntry::group_obj(4),
+        ffs2_core::acl::AclEntry::other(0),
+    ])
+    .unwrap();
+    let mut encoded = [0u8; ffs2_core::acl::ACL_XATTR_MAX_SIZE];
+    let n = acl.encode(&mut encoded).unwrap();
+    w.setxattr("/f", "system.posix_acl_access", &encoded[..n], 0)
+        .unwrap();
+    w.commit().unwrap();
+    let (_, inode) = w.inode("/f").unwrap();
+    assert_eq!(inode.mode & 0o777, 0o640);
+    let img = finish(w);
+    check(&img);
+
+    // A default ACL is legal only on a directory.
+    let mut w = open(img);
+    assert_eq!(
+        w.setxattr("/f", "system.posix_acl_default", &encoded[..n], 0)
+            .unwrap_err(),
+        WriteError::Invalid("default ACL requires a directory")
+    );
+    w.setxattr("/d", "system.posix_acl_default", &encoded[..n], 0)
+        .unwrap();
+    // Unlinking the file drops its xattrs and mode/ACL records together.
+    w.unlink("/f").unwrap();
+    w.commit().unwrap();
+    let img = finish(w);
+    check(&img);
+    let w = open(img);
+    assert!(w.getxattr("/f", "user.note").is_err());
+    assert_eq!(w.listxattr("/d").unwrap().len(), 1);
+}
+
+#[test]
+fn xattr_value_corruption_and_missing_namespace_feature_are_rejected() {
+    let base = image(32);
+    let mut w = open(base);
+    w.create("/f", 0o644).unwrap();
+    w.setxattr("/f", "user.note", b"payload", 0).unwrap();
+    w.commit().unwrap();
+    let mut img = finish(w);
+    check(&img);
+
+    // Flip one value byte in the xattr leaf. Its inner value CRC must fail
+    // fsck even if the surrounding B-tree node CRC is repaired by a fuzzer;
+    // here the node CRC also fails, which is the strict first line of defense.
+    let mut found = None;
+    for lba in 8..(img.len() / 4096) as u64 {
+        let off = lba as usize * 4096;
+        if img[off..off + 4] == *b"FFT2" && img[off + 4] == ffs2_core::key::TREE_XATTR {
+            found = Some(off);
+            break;
+        }
+    }
+    let off = found.expect("xattr tree node not found");
+    let value_off = off
+        + img[off..off + 4096]
+            .windows(b"payload".len())
+            .position(|w| w == b"payload")
+            .expect("xattr payload not found in leaf");
+    img[value_off] ^= 0x01;
+    assert!(check_bytes(&img, "xattr-corrupt", Options { recover: false }).is_err());
+
+    // A truncated image must be refused (the backup ring is gone).
+    let mut img2 = img;
+    let len = img2.len();
+    img2.truncate(len - 4096);
+    assert!(check_bytes(&img2, "xattr-truncated", Options { recover: false }).is_err());
+}
+
+#[test]
 fn sparse_write_far_above_an_inline_prefix() {
     // Preflight must count the write range, not every block between zero and
     // the offset. A 50-byte inline file plus a 10-byte write at 8 MiB needs

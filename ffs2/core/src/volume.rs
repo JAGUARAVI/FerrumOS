@@ -80,6 +80,8 @@ pub struct TreeRoots {
     pub free: TreeRoot,
     pub checksum: TreeRoot,
     pub refcount: TreeRoot,
+    /// Tree 4 is present only when the volume has at least one xattr.
+    pub xattr: Option<TreeRoot>,
     /// Tree 8 is present only when the volume has at least one snapshot.
     pub snapshot: Option<TreeRoot>,
 }
@@ -93,6 +95,7 @@ impl TreeRoots {
             crate::key::TREE_FREE => Some(self.free),
             crate::key::TREE_CHECKSUM => Some(self.checksum),
             crate::key::TREE_REFCOUNT => Some(self.refcount),
+            crate::key::TREE_XATTR => self.xattr,
             crate::key::TREE_SNAPSHOT => self.snapshot,
             _ => None,
         }
@@ -284,6 +287,37 @@ pub fn load_tree_roots<D: BlockDevice>(
         roots[id as usize] = TreeRoot::new(e.root, node.level(), e.generation);
     }
 
+    // Tree 4 (xattrs) is optional and is tied to an incompat feature bit, so
+    // an older kernel that does not know tree 4 refuses the volume instead of
+    // treating xattr blocks as free/metadata garbage.
+    // Presence is detected from the root tree; the value record's own version
+    // is the format discipline. A pre-xattr kernel refuses unknown tree id 4,
+    // so no incompatible feature bit is needed (and mkfs bytes stay stable).
+    let xattr = if let Some(e) = entries[crate::key::TREE_XATTR as usize] {
+        if e.root < LOW_RESERVED_BLOCKS || e.root >= sb.total_blocks - BACKUP_RESERVE_BLOCKS {
+            return Err(Error::OutOfRange {
+                what: "xattr tree root block",
+                value: e.root,
+                limit: sb.total_blocks - BACKUP_RESERVE_BLOCKS,
+            });
+        }
+        let mut buf: Block = [0u8; BLOCK_SIZE];
+        read_block(dev, e.root, &mut buf)?;
+        let node = NodeView::parse_seeded(&buf, crate::key::TREE_XATTR, sb.checksum_seed)?;
+        if node.owner() != 0 {
+            return Err(Error::Corrupt("xattr tree node owner is not 0"));
+        }
+        if node.generation() != e.generation {
+            return Err(Error::Corrupt("xattr root entry generation does not match root node"));
+        }
+        if node.generation() > sb.generation {
+            return Err(Error::Corrupt("xattr tree generation is newer than the superblock"));
+        }
+        Some(TreeRoot::new(e.root, node.level(), e.generation))
+    } else {
+        None
+    };
+
     // Tree 8 (snapshots) is optional.  It is loaded with the same strict
     // root-node checks as the live trees so a snapshot image can be mounted
     // read-only and checked by the host tools.
@@ -322,6 +356,7 @@ pub fn load_tree_roots<D: BlockDevice>(
         if seen[id]
             && !REQUIRED_TREES.contains(&(id as u8))
             && id != TREE_ROOT as usize
+            && id != crate::key::TREE_XATTR as usize
             && id != crate::key::TREE_SNAPSHOT as usize
         {
             return Err(Error::Unsupported("tree id present in the root tree"));
@@ -336,6 +371,7 @@ pub fn load_tree_roots<D: BlockDevice>(
             free: roots[crate::key::TREE_FREE as usize],
             checksum: roots[crate::key::TREE_CHECKSUM as usize],
             refcount: roots[crate::key::TREE_REFCOUNT as usize],
+            xattr,
             snapshot,
         },
         root_tree,

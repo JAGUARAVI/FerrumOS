@@ -292,7 +292,9 @@ fn build_fixture() -> (RamDev, Superblock) {
     ] {
         let mut key = [0u8; MAX_KEY_LEN];
         let klen = make_xattr_key(ino, namespace, name, &mut key).unwrap();
-        xattrs.push((key[..klen].to_vec(), value));
+        let mut record = [0u8; xattr::XATTR_RECORD_MAX];
+        let rlen = xattr::encode_record(seed, &value, &mut record).unwrap();
+        xattrs.push((key[..klen].to_vec(), record[..rlen].to_vec()));
     }
     write_node(&mut dev, 15, TREE_XATTR, GEN, seed, xattrs).unwrap();
 
@@ -663,6 +665,29 @@ fn xattr_keys_namespaces_and_node_support() {
     assert!(xattr::split_full_name(b"user.").is_err());
     assert!(xattr::validate_name(XATTR_NS_USER, b"a\0b").is_err());
     assert!(xattr::validate_value(&[0u8; xattr::XATTR_VALUE_MAX + 1]).is_err());
+
+    // Value records carry a magic/version/length header and a seeded CRC.
+    let mut record = [0u8; xattr::XATTR_RECORD_MAX];
+    let rn = xattr::encode_record(BOOT_SEED, b"hello", &mut record).unwrap();
+    assert_eq!(rn, xattr::XATTR_VALUE_HEADER_SIZE + 5);
+    assert_eq!(xattr::decode_record(BOOT_SEED, &record[..rn]).unwrap(), b"hello");
+    let mut header = xattr::record_header(&record[..rn]).unwrap();
+    assert_eq!(header.version, xattr::XATTR_VALUE_VERSION);
+    assert_eq!(header.value_len, 5);
+    let mut corrupt = record[..rn].to_vec();
+    corrupt[xattr::XATTR_VALUE_HEADER_SIZE] ^= 0x01;
+    assert!(xattr::decode_record(BOOT_SEED, &corrupt).is_err());
+    let mut wrong_seed = record[..rn].to_vec();
+    assert!(xattr::decode_record(BOOT_SEED ^ 1, &wrong_seed).is_err());
+    wrong_seed[4] = 9;
+    assert!(xattr::decode_record(BOOT_SEED, &wrong_seed).is_err());
+    let mut flags = record[..rn].to_vec();
+    flags[6] = 1;
+    assert!(xattr::decode_record(BOOT_SEED, &flags).is_err());
+    let mut short = record[..rn - 1].to_vec();
+    assert!(xattr::decode_record(BOOT_SEED, &short).is_err());
+    short.truncate(xattr::XATTR_VALUE_HEADER_SIZE - 1);
+    assert!(xattr::record_header(&short).is_err());
     assert_eq!(
         xattr::acl_kind(XATTR_NS_SYSTEM, b"posix_acl_access"),
         Some(AclKind::Access)
@@ -724,7 +749,7 @@ fn xattr_keys_namespaces_and_node_support() {
     // Oversized xattr value is rejected by the node encoder.
     let mut xk = [0u8; MAX_KEY_LEN];
     let xl = xattr::make_key(1, XATTR_NS_USER, b"big", &mut xk).unwrap();
-    let big = vec![0u8; xattr::XATTR_VALUE_MAX + 1];
+    let big = vec![0u8; xattr::XATTR_RECORD_MAX + 1];
     assert!(encode_node_seeded(
         &mut block,
         TREE_XATTR,
@@ -736,15 +761,28 @@ fn xattr_keys_namespaces_and_node_support() {
     )
     .is_err());
 
-    // Zero-length xattr is legal.
+    // A zero-length payload is represented by the 16-byte empty record; a
+    // value shorter than the header is not a valid tree-4 value.
     let empty: [u8; 0] = [];
-    encode_node_seeded(
+    assert!(encode_node_seeded(
         &mut block,
         TREE_XATTR,
         0,
         GEN,
         0,
         &[(&xk[..xl], &empty)],
+        BOOT_SEED,
+    )
+    .is_err());
+    let mut empty_record = [0u8; xattr::XATTR_RECORD_MAX];
+    let en = xattr::encode_record(BOOT_SEED, &[], &mut empty_record).unwrap();
+    encode_node_seeded(
+        &mut block,
+        TREE_XATTR,
+        0,
+        GEN,
+        0,
+        &[(&xk[..xl], &empty_record[..en])],
         BOOT_SEED,
     )
     .unwrap();

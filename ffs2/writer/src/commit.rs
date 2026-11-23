@@ -23,7 +23,7 @@ use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
 use ffs2_core::key::{
     cmp_keys, make_refcount_key, make_root_key, REQUIRED_TREES, TREE_CHECKSUM,
-    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_XATTR,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::root::RootEntry;
@@ -118,7 +118,50 @@ fn commit_inner<D: BlockDevice>(
         }
     }
 
-    // 3. Free the old nodes of every tree that is rebuilt from scratch. These
+    // 3. Xattr tree (tree 4) is optional. A first xattr builds it from the
+    // whole in-memory item set; later changes path-copy it. Removing the last
+    // xattr frees its nodes and drops the root entry and feature bit together.
+    let xattr_changes = state.xattr_changes()?;
+    if state.xattrs.is_empty() && state.roots.xattr.is_some() {
+        let blocks = state.tree_blocks.remove(&TREE_XATTR).unwrap_or_default();
+        for b in blocks {
+            state.free_meta(b)?;
+        }
+        state.roots.xattr = None;
+        state.dirty_xattrs.clear();
+    } else if !xattr_changes.is_empty() {
+        let mut sorted = xattr_changes;
+        State::sort_changes(TREE_XATTR, &mut sorted);
+        let new_root = match state.roots.xattr {
+            Some(root) => {
+                let mut ops = StateOps {
+                    state,
+                    allocated: 0,
+                };
+                let new_root =
+                    tree::apply_changes(dev, TREE_XATTR, &root, &sorted, generation, seed, &mut ops)?;
+                stats.meta_allocated += ops.allocated;
+                new_root
+            }
+            None => {
+                let mut items: Vec<Item> = Vec::new();
+                for (key, value) in &state.xattrs {
+                    items.push((key.key_bytes()?, value.clone()));
+                }
+                items.sort_by(|a, b| cmp_keys(TREE_XATTR, &a.0, &b.0));
+                let nodes = tree::required_nodes(&items)?;
+                let blocks = state.alloc_meta(nodes as u64)?;
+                stats.meta_allocated += nodes as u64;
+                tree::build_tree(dev, TREE_XATTR, &items, &blocks, generation, seed)?
+            }
+        };
+        state.roots.xattr = Some(new_root);
+        let mut blocks = Vec::new();
+        tree::collect_node_blocks(dev, TREE_XATTR, &new_root, seed, &mut blocks)?;
+        state.tree_blocks.insert(TREE_XATTR, blocks);
+    }
+
+    // 4. Free the old nodes of every tree that is rebuilt from scratch. These
     // blocks must be in the new free tree, so do this before building it.
     for id in [TREE_CHECKSUM, TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
         let blocks = state.tree_blocks.get(&id).cloned().unwrap_or_default();
@@ -210,6 +253,17 @@ fn commit_inner<D: BlockDevice>(
         RootEntry {
             root: root.block,
             generation: root.generation,
+        }
+        .encode(&mut value);
+        root_entries.push((key[..kl].to_vec(), value.to_vec()));
+    }
+    if let Some(xattr) = state.roots.xattr {
+        let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let kl = make_root_key(TREE_XATTR, &mut key)?;
+        let mut value = [0u8; ffs2_core::root::ROOT_VALUE_SIZE];
+        RootEntry {
+            root: xattr.block,
+            generation: xattr.generation,
         }
         .encode(&mut value);
         root_entries.push((key[..kl].to_vec(), value.to_vec()));

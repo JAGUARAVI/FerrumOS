@@ -133,7 +133,10 @@ Feature bits:
 | `features_incompat` | 4 | encryption — unsupported, refuses |
 
 Bits 0 and 1 are required. A mount/reader refuses unknown incompatible bits
-with `UnsupportedIncompat`. Bits 2..4 are format-reserved and refused.
+with `UnsupportedIncompat`. Bits 2..4 are format-reserved and refused. Tree 4
+needs no feature bit: presence is detected from the root tree, the value
+record carries its own version, and a pre-xattr kernel refuses unknown tree
+id 4. This keeps the deterministic mkfs bytes and superblock identity stable.
 `features_compat` and `features_ro` have no defined bits in this increment;
 unknown compatible bits are ignored, unknown read-only bits mean the caller
 must treat the volume as read-only.
@@ -190,7 +193,7 @@ actual item key length. Maximum key length is 277 bytes (a directory key with a
 | 1 | inode | `ino u64` | 12 | 256-byte inode |
 | 2 | extent | `ino u64, logical u64` | 20 | 24-byte extent |
 | 3 | directory | `dir_ino u64, hash64 u64, name_len u16, name bytes` | 22+n | 16-byte dirent |
-| 4 | xattr | `ino u64, namespace u8, name_len u16, name` | 15+n | format-reserved |
+| 4 | xattr | `ino u64, namespace u8, name_len u16, name` | 15+n | xattr value record |
 | 5 | free | `group u32, length u32, start u64` | 20 | flags u32 |
 | 6 | checksum | `physical u64, count u16, bitmap u16` | 16 | packed CRCs |
 | 7 | refcount | `physical u64, length u32` | 16 | refcount u32 |
@@ -199,9 +202,33 @@ actual item key length. Maximum key length is 277 bytes (a directory key with a
 | 10 | quota | `type u8, id u64` | 13 | format-reserved |
 | 11 | root | `tree_id u8` | 5 | root block + generation |
 
-The root tree uses ID 11. It stores roots for trees 1,2,3,5,6,7. IDs 4 and 8..10
-are format-reserved and refused by this increment. The inode does **not** carry
-`extent_root` or `xattr_root`.
+The root tree uses ID 11. It stores roots for trees 1,2,3,5,6,7, plus optional
+tree 4 (xattrs) and tree 8 (snapshots). IDs 9 and 10 are format-reserved and
+refused by this increment. The inode does **not** carry `extent_root` or
+`xattr_root`.
+
+### 4.0 xattr values
+
+Tree 4 values are versioned records, not bare bytes:
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | `magic` = `0x31584646` (bytes `46 46 58 31`, "FFX1") |
+| 4 | 2 | `version` = 1 |
+| 6 | 2 | `flags` = 0 (reserved; nonzero refuses) |
+| 8 | 4 | `value_len` (0..=2048) |
+| 12 | 4 | `value_crc` = seeded CRC32C of the value bytes |
+| 16 | `value_len` | value bytes |
+
+The record length must be exactly `16 + value_len`. The payload limit is 2048
+bytes so one record fits a 4 KiB B-tree node with its key. Namespace ids are
+1=`user`, 2=`trusted`, 3=`system`, 4=`security`; the stored name excludes the
+Linux `namespace.` prefix. `system.posix_acl_access` and
+`system.posix_acl_default` payloads use the Linux version-2 ACL encoding (see
+`METADATA.md`). A default ACL is valid only on a directory. Host fsck validates
+the record header, length, inner CRC and ACL encoding. The xattr tree is
+optional: an empty inode has no entries and a volume with no xattr has no tree-4
+root and no root entry.
 
 ### 4.1 Key order
 
@@ -540,7 +567,9 @@ The reader is lenient about superblock slots: it selects the highest valid
   implemented in the host writer but not exposed through the kernel.
 * B-tree node merging/rebalancing: empty nodes are removed, underfull nodes are
   not merged.
-* Compression, encryption, casefold, ACLs/quotas, xattrs (format-reserved).
+* Compression, encryption, casefold, quotas, NFSv4/Windows ACLs. Linux
+  `system.posix_acl_access`/`default` xattrs are stored and validated; ACL
+  permission enforcement is only wired in the VFS model, not every open path.
 * General repair/lost+found/scrub; only the superblock ring and refcount tree
   have explicit repair paths. TRIM/discard is a logged hint in the crash
   simulator; the host `FileDevice` default is a no-op.

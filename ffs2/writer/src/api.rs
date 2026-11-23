@@ -131,6 +131,28 @@ impl<D: BlockDevice> Writer<D> {
         ops::snapshot(&mut self.state, name)
     }
 
+    pub fn setxattr(
+        &mut self,
+        path: &str,
+        name: &str,
+        value: &[u8],
+        flags: u32,
+    ) -> WResult<()> {
+        ops::setxattr(&mut self.state, path, name, value, flags)
+    }
+
+    pub fn removexattr(&mut self, path: &str, name: &str) -> WResult<()> {
+        ops::removexattr(&mut self.state, path, name)
+    }
+
+    pub fn getxattr(&self, path: &str, name: &str) -> WResult<Option<Vec<u8>>> {
+        ops::getxattr(&self.state, path, name)
+    }
+
+    pub fn listxattr(&self, path: &str) -> WResult<Vec<(String, Vec<u8>)>> {
+        ops::listxattr(&self.state, path)
+    }
+
     pub fn statfs(&self) -> StatFs {
         ops::statfs(&self.state)
     }

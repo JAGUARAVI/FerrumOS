@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 
 use ffs2_core::block::BlockDevice;
 use ffs2_core::btree::TreeRoot;
-use ffs2_core::key::{make_snapshot_key, REQUIRED_TREES, TREE_ROOT, TREE_SNAPSHOT};
+use ffs2_core::key::{make_snapshot_key, REQUIRED_TREES, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR};
 use ffs2_core::root::RootEntry;
 use ffs2_core::snapshot::{
     collect_pins, SnapshotPins, SnapshotRecord, SnapshotRoots, SNAPSHOT_LABEL_MAX,
@@ -52,6 +52,17 @@ impl Writer {
                     RootEntry {
                         root: root.block,
                         generation: root.generation,
+                    },
+                )
+                .map_err(|_| WError::Corrupt)?;
+        }
+        if let Some(xattr) = self.roots.xattr {
+            roots
+                .set(
+                    TREE_XATTR,
+                    RootEntry {
+                        root: xattr.block,
+                        generation: xattr.generation,
                     },
                 )
                 .map_err(|_| WError::Corrupt)?;
@@ -91,6 +102,9 @@ impl Writer {
             if let Some(root) = self.roots.get(id) {
                 roots.push((id, root));
             }
+        }
+        if let Some(root) = self.roots.xattr {
+            roots.push((TREE_XATTR, root));
         }
         if let Some(root) = self.snapshot {
             roots.push((TREE_SNAPSHOT, root));

@@ -11,12 +11,14 @@ use alloc::vec::Vec;
 use ffs2_core::block::{read_block, write_block, Block, BlockDevice, BLOCK_SIZE};
 use ffs2_core::crc::crc32c_seeded;
 use ffs2_core::directory::{dir_hash, file_type_from_inode, DirEntry, DT_DIR, DT_LNK, DT_REG};
+use ffs2_core::acl::{AclKind, PosixAcl};
 use ffs2_core::extent::{Extent, EXTENT_UNWRITTEN};
 use ffs2_core::inode::{Inode, MAX_INLINE, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG};
 use ffs2_core::key::MAX_NAME_LEN;
+use ffs2_core::xattr as xa;
 
-use super::state::{file_blocks, DirKey, Writer};
-use super::{now_ns, WError, WResult};
+use super::state::{file_blocks, DirKey, Writer, XattrKey};
+use super::{now_ns, WError, WResult, MAX_XATTRS};
 
 const NAME_MAX: usize = MAX_NAME_LEN;
 
@@ -39,6 +41,19 @@ fn validate_name(name: &[u8]) -> WResult<()> {
 fn stamp(inode: &mut Inode, now: i64) {
     inode.mtime_ns = now;
     inode.ctime_ns = now;
+}
+
+fn drop_xattrs(w: &mut Writer, ino: u64) {
+    let keys: Vec<XattrKey> = w
+        .xattrs
+        .range(XattrKey::new(ino, 0, &[])..)
+        .take_while(|(k, _)| k.ino == ino)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in keys {
+        w.xattrs.remove(&key);
+        w.touch_xattr(key);
+    }
 }
 
 fn new_inode(mode: u32, parent: u64, generation: u64, now: i64) -> Inode {
@@ -221,6 +236,120 @@ impl Writer {
         inode.uid = uid;
         inode.gid = gid;
         stamp(inode, now);
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Read one xattr record and decode it to its payload.
+    pub fn xattr_get(
+        &self,
+        ino: u64,
+        namespace: u8,
+        name: &[u8],
+    ) -> WResult<Option<Vec<u8>>> {
+        let key = XattrKey::new(ino, namespace, name);
+        match self.xattrs.get(&key) {
+            Some(record) => Ok(Some(
+                xa::decode_record(self.seed(), record)?.to_vec(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// Iterate all xattrs of `ino` in key order. The callback sees the bare
+    /// stored name (without the Linux `namespace.` prefix) and the decoded
+    /// value.
+    pub fn xattr_list<F>(&self, ino: u64, f: &mut F) -> WResult<usize>
+    where
+        F: FnMut(u8, &[u8], &[u8]) -> WResult<()>,
+    {
+        let mut count = 0usize;
+        for (key, record) in self.xattrs_for(ino) {
+            let value = xa::decode_record(self.seed(), &record)?;
+            f(key.namespace, &key.name, value)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    fn apply_acl_mode(&mut self, ino: u64, value: &[u8]) -> WResult<()> {
+        let acl = PosixAcl::decode(value)?;
+        let now = now_ns();
+        let inode = self.inodes.get_mut(&ino).ok_or(WError::NotFound)?;
+        inode.mode =
+            (inode.mode & S_IFMT) | (acl.mode_perm_bits() as u32) | (inode.mode & 0o7000);
+        stamp(inode, now);
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Set or replace one xattr. `flags` is the Linux XATTR_CREATE/REPLACE
+    /// pair. ACL values are validated and the access ACL updates the inode
+    /// mode permission class in the same COW transaction.
+    pub fn xattr_set(
+        &mut self,
+        ino: u64,
+        namespace: u8,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> WResult<()> {
+        if flags & !(1 | 2) != 0 {
+            return Err(WError::Invalid);
+        }
+        xa::validate_name(namespace, name).map_err(|_| WError::Invalid)?;
+        xa::validate_value(value).map_err(|_| WError::Invalid)?;
+        let inode = *self.inodes.get(&ino).ok_or(WError::NotFound)?;
+        let kind = xa::acl_kind(namespace, name);
+        if let Some(kind) = kind {
+            PosixAcl::decode(value).map_err(|_| WError::Invalid)?;
+            if kind == AclKind::Default && !inode.is_dir() {
+                return Err(WError::Invalid);
+            }
+        }
+        let key = XattrKey::new(ino, namespace, name);
+        let exists = self.xattrs.contains_key(&key);
+        if flags & 1 != 0 && exists {
+            return Err(WError::Exists);
+        }
+        if flags & 2 != 0 && !exists {
+            return Err(WError::NotFound);
+        }
+        if !exists && self.xattrs.len() >= MAX_XATTRS {
+            return Err(WError::NoSpace);
+        }
+        self.require_meta_space(32)?;
+        let mut record = [0u8; xa::XATTR_RECORD_MAX];
+        let n = xa::encode_record(self.seed(), value, &mut record)
+            .map_err(|_| WError::Invalid)?;
+        self.xattrs.insert(key.clone(), record[..n].to_vec());
+        self.touch_xattr(key);
+        if kind == Some(AclKind::Access) {
+            self.apply_acl_mode(ino, value)?;
+        }
+        let now = now_ns();
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.ctime_ns = now;
+        }
+        self.touch_inode(ino);
+        Ok(())
+    }
+
+    /// Remove one xattr. A missing name is `NotFound` (Linux ENODATA).
+    pub fn xattr_remove(&mut self, ino: u64, namespace: u8, name: &[u8]) -> WResult<()> {
+        xa::validate_name(namespace, name)?;
+        if !self.inodes.contains_key(&ino) {
+            return Err(WError::NotFound);
+        }
+        let key = XattrKey::new(ino, namespace, name);
+        if self.xattrs.remove(&key).is_none() {
+            return Err(WError::NotFound);
+        }
+        self.touch_xattr(key);
+        let now = now_ns();
+        if let Some(inode) = self.inodes.get_mut(&ino) {
+            inode.ctime_ns = now;
+        }
         self.touch_inode(ino);
         Ok(())
     }
@@ -469,6 +598,7 @@ impl Writer {
             self.free_all_extents(ino)?;
             let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
             inline_clear(inode);
+            drop_xattrs(self, ino);
             self.inodes.remove(&ino);
             self.release_ino(ino);
         } else if was_parent {
@@ -497,6 +627,7 @@ impl Writer {
         let now = now_ns();
         self.dirs.remove(&key);
         self.touch_dir(key);
+        drop_xattrs(self, ino);
         self.inodes.remove(&ino);
         self.touch_inode(ino);
         self.release_ino(ino);

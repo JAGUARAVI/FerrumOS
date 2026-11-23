@@ -31,7 +31,7 @@ use crate::key::{
     TREE_XATTR,
 };
 use crate::le::{get_u16, get_u32, get_u64, put_u16, put_u32, put_u64};
-use crate::xattr::XATTR_VALUE_MAX;
+use crate::xattr::XATTR_RECORD_MAX;
 
 pub const NODE_MAGIC: u32 = 0x3254_4646; // little-endian bytes 'F','F','T','2'
 pub const NODE_HEADER_SIZE: usize = 64;
@@ -95,7 +95,9 @@ pub fn expected_value_size(tree_id: u8, level: u8, key: &[u8]) -> Option<usize> 
 fn value_size_ok(tree_id: u8, level: u8, key: &[u8], len: usize) -> bool {
     match value_size_rule(tree_id, level, key) {
         Some(ValueSize::Exact(want)) => len == want,
-        Some(ValueSize::Xattr) => len <= XATTR_VALUE_MAX,
+        Some(ValueSize::Xattr) => {
+            (crate::xattr::XATTR_VALUE_HEADER_SIZE..=XATTR_RECORD_MAX).contains(&len)
+        }
         None => false,
     }
 }

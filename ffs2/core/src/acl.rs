@@ -301,6 +301,29 @@ impl PosixAcl {
         Ok(acl)
     }
 
+    /// Apply a `chmod` to the ACL (Linux `posix_acl_chmod` shape): user_obj is
+    /// clamped by the owner class, `mask` (or `group_obj` for a minimal ACL) by
+    /// the group class, and other by the other class. Named entries keep their
+    /// permissions; the mask still limits them.
+    pub fn with_mode(&self, mode: u16) -> Result<PosixAcl> {
+        let mut acl = *self;
+        let user_bits = (mode >> 6) & 7;
+        let group_bits = (mode >> 3) & 7;
+        let other_bits = mode & 7;
+        let has_mask = acl.mask().is_some();
+        for entry in acl.entries.iter_mut().take(acl.len as usize) {
+            match entry.tag {
+                ACL_USER_OBJ => entry.perm &= user_bits,
+                ACL_MASK => entry.perm &= group_bits,
+                ACL_OTHER => entry.perm &= other_bits,
+                ACL_GROUP_OBJ if !has_mask => entry.perm &= group_bits,
+                _ => {}
+            }
+        }
+        acl.validate()?;
+        Ok(acl)
+    }
+
     /// Effective permission bits for the mode field: owner from user_obj,
     /// group from the mask when present (Linux convention), other from other.
     pub fn mode_perm_bits(&self) -> u16 {

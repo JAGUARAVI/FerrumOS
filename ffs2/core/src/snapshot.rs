@@ -30,7 +30,7 @@ use crate::orphan::{OrphanRecord, ORPHAN_VALUE_SIZE};
 use crate::quota::{QuotaRecord, QuotaSubject, QUOTA_RECORD_SIZE};
 use crate::root::RootEntry;
 use crate::superblock::{Superblock, BACKUP_RESERVE_BLOCKS, LOW_RESERVED_BLOCKS};
-use crate::xattr::{XattrRef, XATTR_VALUE_MAX};
+use crate::xattr::{decode_record, XattrRef, XATTR_RECORD_MAX};
 
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
@@ -1049,21 +1049,22 @@ impl<'a, D: BlockDevice> SnapshotView<'a, D> {
         };
         let mut key = [0u8; crate::key::MAX_KEY_LEN];
         let klen = make_xattr_key(ino, namespace, name, &mut key)?;
-        let mut value = [0u8; XATTR_VALUE_MAX];
+        let mut record = [0u8; XATTR_RECORD_MAX];
         match btree::get(
             self.dev,
             TREE_XATTR,
             &root,
             &key[..klen],
-            &mut value,
+            &mut record,
             self.seed,
         )? {
             Some(n) => {
-                if out.len() < n {
+                let value = decode_record(self.seed, &record[..n])?;
+                if out.len() < value.len() {
                     return Err(Error::NoSpace);
                 }
-                out[..n].copy_from_slice(&value[..n]);
-                Ok(Some(n))
+                out[..value.len()].copy_from_slice(value);
+                Ok(Some(value.len()))
             }
             None => Ok(None),
         }
@@ -1087,6 +1088,7 @@ impl<'a, D: BlockDevice> SnapshotView<'a, D> {
             if item_ino != ino {
                 return Ok(());
             }
+            let value = decode_record(seed, value)?;
             f(XattrRef {
                 ino: item_ino,
                 namespace,

@@ -14,6 +14,7 @@ tests/ffs2/run.sh.
 import hashlib
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -393,6 +394,59 @@ commit
         assert r.stdout[:4096] == bytes(((i * 31 + 7) & 0xFF) for i in range(4096))
         pass_("short aligned write preserves the rest of the block",
               "offset 4096 in a two-block extent")
+
+        # ---- xattr storage, ACL mode sync and corruption -------------------
+        ximg = tmp / "xattr.img"
+        mkfs(ximg, 16)
+        value = tmp / "value.txt"
+        value.write_bytes(b"host-xattr-value")
+        acl = tmp / "acl.bin"
+        # Linux v2 minimal 0640 ACL: user_obj=6, group_obj=4, other=0.
+        acl.write_bytes(
+            struct.pack("<IHHIHHIHHI", 2, 1, 6, 0xFFFFFFFF, 4, 4, 0xFFFFFFFF,
+                        0x20, 0, 0xFFFFFFFF)
+        )
+        r = writer(ximg, f"""
+create /f 0644
+mkdir /d
+setxattr /f user.note @{value}
+setxattr / user.persist persist-value
+setxattr /d system.posix_acl_default @{acl}
+setxattr /f system.posix_acl_access @{acl}
+""")
+        assert_write_ok(r, "xattr fixture")
+        assert_clean(ximg, "xattr fixture")
+        out = reader(ximg, "xattr", "f").stdout
+        assert "user.note\t16\t" in out and "686f73742d78617474722d76616c7565" in out, out
+        assert "system.posix_acl_access" in out, out
+        out = reader(ximg, "super").stdout
+        assert "xattr=" in out and "xattr=-" not in out, out
+        out = reader(ximg, "stat", "f").stdout
+        assert "mode=0o100640" in out, out
+        guard = tmp / "xattr-guard.img"
+        guard.write_bytes(ximg.read_bytes())
+        r = writer(guard, "removexattr /f user.note\nremovexattr /f system.posix_acl_access\n")
+        assert_write_ok(r, "xattr remove")
+        assert_clean(guard, "xattr remove")
+        raw = bytearray(guard.read_bytes())
+        # Removing every xattr from /f leaves user.persist and the default ACL;
+        # corrupt the persisting value at the *reachable* xattr root and require
+        # a CRC failure. (Scanning all FFT2 nodes would also hit stale COW
+        # nodes that are already free.)
+        super_out = reader(guard, "super").stdout
+        m = re.search(r"xattr=(\d+)", super_out)
+        assert m, super_out
+        off = int(m.group(1)) * BLOCK
+        assert raw[off:off + 4] == b"FFT2" and raw[off + 4] == 4, raw[off:off + 8]
+        pos = bytes(raw[off:off + BLOCK]).find(b"persist-value")
+        assert pos >= 0, "persist-value not found in the reachable xattr leaf"
+        raw[off + pos] ^= 1
+        bad = tmp / "xattr-bad.img"
+        bad.write_bytes(raw)
+        r = fsck(bad)
+        assert r.returncode == 1 and "CRC" in (r.stderr + r.stdout), r.stderr + r.stdout
+        pass_("xattr CLI/ACL storage",
+              "set/get/list/remove, ACL mode sync 0640, inner CRC corruption refused")
 
         # ---- deterministic writer bytes ------------------------------------
         det_a = tmp / "det-a.img"
