@@ -32,7 +32,13 @@
 //! * [`fd`] — a process-wide fd table model with `dup`, `dup3`, `CLOEXEC`
 //!   and lowest-free allocation;
 //! * [`proc`] — synthetic `/proc`, `/sys`, `/dev` policy and the minimum
-//!   paths glibc/GTK/Firefox probe.
+//!   paths glibc/GTK/Firefox probe;
+//! * [`caps`] — Linux capability numbers, `__user_cap_data_struct` layout and
+//!   the `capset`/exec transition rules (the live per-thread table and the
+//!   `capget`/`capset` syscalls are in `kernel/src/linux.rs`);
+//! * [`keys`] — keyring permission bits, `KEYCTL_*` commands and `KEY_SPEC_*`
+//!   ids (the live key table and `add_key`/`request_key`/`keyctl` are in
+//!   `kernel/src/linux.rs`).
 //!
 //! See `compat/docs/LINUX_ABI_DESIGN.md` for the full design and
 //! `compat/docs/FIREFOX_FEASIBILITY.md` for the dependency/blocker report.
@@ -43,10 +49,12 @@
 
 pub mod abi;
 pub mod auxv;
+pub mod caps;
 pub mod dispatcher;
 pub mod elf;
 pub mod errno;
 pub mod fd;
+pub mod keys;
 pub mod layout;
 pub mod namespace;
 pub mod numbers;

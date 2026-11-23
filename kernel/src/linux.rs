@@ -12059,12 +12059,80 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     const PR_CAPBSET_READ: u64 = 23;
     const PR_CAPBSET_DROP: u64 = 24;
     const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const PR_CAP_AMBIENT: u64 = 47;
+    const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    const PR_CAP_AMBIENT_RAISE: u64 = 2;
+    const PR_CAP_AMBIENT_LOWER: u64 = 3;
+    const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
     const PR_GET_NO_NEW_PRIVS: u64 = 39;
     let pml4 = unsafe { (*sched::current()).pml4 };
     let task = unsafe { sched::current() };
     match r.rdi {
-        PR_SET_PDEATHSIG | PR_CAPBSET_DROP => 0,
-        PR_GET_PDEATHSIG | PR_CAPBSET_READ => 0,
+        PR_SET_PDEATHSIG => 0,
+        PR_GET_PDEATHSIG => 0,
+        PR_CAPBSET_READ => {
+            if r.rsi > caps::CAP_LAST_CAP as u64 {
+                return EINVAL as i64;
+            }
+            let sets = unsafe { caps_of(task) };
+            if sets.in_bounding(r.rsi as u32) { 1 } else { 0 }
+        }
+        PR_CAPBSET_DROP => {
+            if r.rsi > caps::CAP_LAST_CAP as u64 {
+                return EINVAL as i64;
+            }
+            let mut sets = unsafe { caps_of(task) };
+            if !sets.has_effective(caps::CAP_SETPCAP) {
+                return EPERM as i64;
+            }
+            sets.bounding &= !(1u64 << r.rsi);
+            unsafe { caps_store(task, sets) };
+            0
+        }
+        PR_CAP_AMBIENT => {
+            if r.rsi > PR_CAP_AMBIENT_CLEAR_ALL {
+                return EINVAL as i64;
+            }
+            if r.rsi != PR_CAP_AMBIENT_CLEAR_ALL && r.rdx > caps::CAP_LAST_CAP as u64 {
+                return EINVAL as i64;
+            }
+            // prctl(2) has five arguments; only arg4/arg5 (r10/r8) must be
+            // zero.  r9 is not part of the ABI and can hold anything.
+            if r.r10 != 0 || r.r8 != 0 {
+                return EINVAL as i64;
+            }
+            let mut sets = unsafe { caps_of(task) };
+            match r.rsi {
+                PR_CAP_AMBIENT_IS_SET => {
+                    if sets.ambient & (1u64 << r.rdx) != 0 { 1 } else { 0 }
+                }
+                PR_CAP_AMBIENT_RAISE => {
+                    let bit = 1u64 << r.rdx;
+                    // A capability can only be ambient while it is both
+                    // permitted and inheritable (cap_task_prctl).
+                    if sets.permitted & bit == 0 || sets.inheritable & bit == 0 {
+                        return EPERM as i64;
+                    }
+                    sets.ambient |= bit;
+                    unsafe { caps_store(task, sets) };
+                    0
+                }
+                PR_CAP_AMBIENT_LOWER => {
+                    let bit = 1u64 << r.rdx;
+                    if sets.ambient & bit == 0 {
+                        return EINVAL as i64;
+                    }
+                    sets.ambient &= !bit;
+                    unsafe { caps_store(task, sets) };
+                    0
+                }
+                _ => {
+                    sets.ambient = 0;
+                    unsafe { caps_store(task, sets) };
+                    0
+                }
+            }
+        }
         PR_SET_DUMPABLE => {
             // Linux accepts SUID_DUMP_DISABLE (0), SUID_DUMP_USER (1) and
             // SUID_DUMP_ROOT (2); anything else is EINVAL.
@@ -12118,12 +12186,1572 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// per-thread credentials: setfsuid(2)/setfsgid(2) and capability sets
+// ---------------------------------------------------------------------------
+
+use crate::linux_abi::caps;
+
+/// Per-thread Linux capability sets.  The table is indexed by task slot and
+/// validated by `tid`, so a reused slot never sees a dead thread's sets.
+/// Nothing here allocates: `capget`/`capset`/`setfsuid` are credential paths.
+#[derive(Clone, Copy)]
+struct CapSlot {
+    used: bool,
+    tid: u32,
+    /// euid the sets were last reconciled against.
+    euid: u32,
+    /// PML4 at that time; a new PML4 means the thread exec'd.
+    pml4: u64,
+    sets: caps::CapSets,
+}
+
+const CAP_SLOT_EMPTY: CapSlot = CapSlot {
+    used: false,
+    tid: 0,
+    euid: 0,
+    pml4: 0,
+    sets: caps::CapSets::EMPTY,
+};
+
+static mut CAP_SLOTS: [CapSlot; sched::MAX_TASKS] = [CAP_SLOT_EMPTY; sched::MAX_TASKS];
+
+/// The capability sets of `t`, materialised or reconciled on first use.
+///
+/// The classic DAC code owns `cred::Cred` and has no capability field, so the
+/// sets live beside it.  A thread starts with the Linux default for its euid
+/// (full sets for root, empty for anyone else).  If the euid changed since the
+/// last call, or the address space was replaced by `execve`, the sets are
+/// reconciled with the same rule Linux applies in `cap_task_fix_setuid` and
+/// `cap_bprm_creds_from_file` (no file capabilities, no `PR_SET_KEEPCAPS`).
+unsafe fn caps_of(t: *mut sched::Task) -> caps::CapSets {
+    if t.is_null() {
+        return caps::CapSets::EMPTY;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return caps::CapSets::EMPTY;
+    }
+    let tid = (*t).tid;
+    let euid = (*t).cred.euid;
+    let pml4 = (*t).pml4;
+    let e = &mut CAP_SLOTS[slot];
+    if !e.used || e.tid != tid {
+        let sets = if euid == 0 {
+            caps::CapSets::ROOT
+        } else {
+            caps::CapSets::nonroot_exec()
+        };
+        *e = CapSlot {
+            used: true,
+            tid,
+            euid,
+            pml4,
+            sets,
+        };
+        return sets;
+    }
+    if e.euid != euid || e.pml4 != pml4 {
+        let exec = e.pml4 != pml4;
+        e.sets = caps::reconcile(&e.sets, e.euid, euid, exec);
+        e.euid = euid;
+        e.pml4 = pml4;
+    }
+    e.sets
+}
+
+/// Copy the parent's sets to a fork/clone child.  Linux inherits capabilities
+/// unchanged across `fork`/`clone`; only `execve` recomputes them.
+pub unsafe fn caps_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    let sets = caps_of(src);
+    let slot = (*dst).id as usize;
+    if slot < sched::MAX_TASKS {
+        CAP_SLOTS[slot] = CapSlot {
+            used: true,
+            tid: (*dst).tid,
+            euid: (*dst).cred.euid,
+            pml4: (*dst).pml4,
+            sets,
+        };
+    }
+}
+
+unsafe fn cap_effective(t: *mut sched::Task, cap: u32) -> bool {
+    caps_of(t).has_effective(cap)
+}
+
+/// `setfsuid(2)`: returns the previous fsuid on success and on refusal, as
+/// Linux does; `(uid_t)-1` is not a valid kuid and changes nothing.
+///
+/// Unlike `setuid` and friends, the fsuid is per-thread in Linux and this
+/// update does not fan out through `cred::commit`.
+fn sys_setfsuid(r: &LinuxRegs) -> i64 {
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return EPERM as i64;
+    }
+    let uid = r.rdi as u32;
+    let old = unsafe { (*t).cred.fsuid };
+    if uid == u32::MAX {
+        return old as i64;
+    }
+    let allowed = unsafe {
+        let c = (*t).cred;
+        uid == c.uid
+            || uid == c.euid
+            || uid == c.suid
+            || uid == c.fsuid
+            || cap_effective(t, caps::CAP_SETUID)
+    };
+    if allowed {
+        unsafe {
+            (*t).cred.fsuid = uid;
+        }
+    }
+    old as i64
+}
+
+/// `setfsgid(2)`, with the same always-return-the-old-gid rule.
+fn sys_setfsgid(r: &LinuxRegs) -> i64 {
+    let t = unsafe { sched::current() };
+    if t.is_null() {
+        return EPERM as i64;
+    }
+    let gid = r.rdi as u32;
+    let old = unsafe { (*t).cred.fsgid };
+    if gid == u32::MAX {
+        return old as i64;
+    }
+    let allowed = unsafe {
+        let c = (*t).cred;
+        gid == c.gid
+            || gid == c.egid
+            || gid == c.sgid
+            || gid == c.fsgid
+            || cap_effective(t, caps::CAP_SETGID)
+    };
+    if allowed {
+        unsafe {
+            (*t).cred.fsgid = gid;
+        }
+    }
+    old as i64
+}
+
+/// Find a live Linux task by tid, falling back to the thread-group leader.
+unsafe fn find_linux_task(pid: u32) -> Option<*mut sched::Task> {
+    let mut leader = None;
+    for i in 0..sched::MAX_TASKS {
+        if let Some(t) = sched::task_mut(i as u32) {
+            if (*t).used == 0 || (*t).abi != ABI_LINUX {
+                continue;
+            }
+            if (*t).tid == pid {
+                return Some(t);
+            }
+            if (*t).tgid == pid && (*t).thread == 0 {
+                leader = Some(t);
+            }
+        }
+    }
+    leader
+}
+
+/// Resolve the `pid` argument of `capget(2)`: 0 means the caller.
+unsafe fn capget_target(pid: i32) -> Result<caps::CapSets, i32> {
+    let cur = sched::current();
+    if cur.is_null() {
+        return Err(EINVAL);
+    }
+    if pid == 0 || pid == (*cur).tid as i32 {
+        return Ok(caps_of(cur));
+    }
+    if pid < 0 {
+        return Err(EINVAL);
+    }
+    let Some(t) = find_linux_task(pid as u32) else {
+        return Err(ESRCH);
+    };
+    // No ptrace/LSM: same-user (or root) introspection is the honest bound.
+    let me = (*cur).cred;
+    let them = (*t).cred;
+    if me.euid != 0 && me.euid != them.euid && me.uid != them.uid {
+        return Err(EPERM);
+    }
+    Ok(caps_of(t))
+}
+
+/// `capget(2)`: `_LINUX_CAPABILITY_VERSION_1`, `_2` and `_3` headers.
+fn sys_capget(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EINVAL as i64;
+        }
+        let pml4 = (*t).pml4;
+        let mut hdr = [0u8; caps::CAP_HEADER_SIZE];
+        if copy_from_user(pml4, r.rdi, &mut hdr).is_err() {
+            return EFAULT as i64;
+        }
+        let mut version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let pid = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if version == 0 {
+            // A zero version asks for the preferred one, which is written back.
+            let prefer = caps::LINUX_CAPABILITY_VERSION_3.to_le_bytes();
+            if write_user(pml4, r.rdi, &prefer).is_err() {
+                return EFAULT as i64;
+            }
+            version = caps::LINUX_CAPABILITY_VERSION_3;
+        }
+        let Some(v) = caps::CapVersion::from_raw(version) else {
+            // Linux rewrites the header with the version it supports.
+            let prefer = caps::LINUX_CAPABILITY_VERSION_3.to_le_bytes();
+            let _ = write_user(pml4, r.rdi, &prefer);
+            return EINVAL as i64;
+        };
+        let sets = match capget_target(pid) {
+            Ok(s) => s,
+            Err(e) => return e as i64,
+        };
+        if r.rsi == 0 {
+            return EFAULT as i64;
+        }
+        let words = v.words();
+        let mut out = [0u8; 2 * caps::CAP_DATA_SIZE];
+        for w in 0..words {
+            let (e, p, i) = sets.encode_word(w);
+            let off = w * caps::CAP_DATA_SIZE;
+            out[off..off + 4].copy_from_slice(&e.to_le_bytes());
+            out[off + 4..off + 8].copy_from_slice(&p.to_le_bytes());
+            out[off + 8..off + 12].copy_from_slice(&i.to_le_bytes());
+        }
+        if write_user(pml4, r.rsi, &out[..words * caps::CAP_DATA_SIZE]).is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+/// `capset(2)`: only the calling thread may be targeted, like Linux.
+fn sys_capset(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EINVAL as i64;
+        }
+        let pml4 = (*t).pml4;
+        let mut hdr = [0u8; caps::CAP_HEADER_SIZE];
+        if copy_from_user(pml4, r.rdi, &mut hdr).is_err() {
+            return EFAULT as i64;
+        }
+        let mut version = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let pid = i32::from_le_bytes(hdr[4..8].try_into().unwrap());
+        if version == 0 {
+            let prefer = caps::LINUX_CAPABILITY_VERSION_3.to_le_bytes();
+            if write_user(pml4, r.rdi, &prefer).is_err() {
+                return EFAULT as i64;
+            }
+            version = caps::LINUX_CAPABILITY_VERSION_3;
+        }
+        let Some(v) = caps::CapVersion::from_raw(version) else {
+            let prefer = caps::LINUX_CAPABILITY_VERSION_3.to_le_bytes();
+            let _ = write_user(pml4, r.rdi, &prefer);
+            return EINVAL as i64;
+        };
+        // Linux compares against the calling thread id, so a non-leader
+        // thread cannot target its thread group by tgid.
+        if pid != 0 && pid != (*t).tid as i32 {
+            return EPERM as i64;
+        }
+        if r.rsi == 0 {
+            return EFAULT as i64;
+        }
+        let words = v.words();
+        let mut raw = [0u8; 2 * caps::CAP_DATA_SIZE];
+        if copy_from_user(pml4, r.rsi, &mut raw[..words * caps::CAP_DATA_SIZE]).is_err() {
+            return EFAULT as i64;
+        }
+        let mut data = [(0u32, 0u32, 0u32); 2];
+        for (w, word) in data.iter_mut().take(words).enumerate() {
+            let off = w * caps::CAP_DATA_SIZE;
+            *word = (
+                u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()),
+                u32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap()),
+                u32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap()),
+            );
+        }
+        let (e, p, i) = caps::CapSets::decode_words(&data[..words]);
+        let old = caps_of(t);
+        let new = match caps::capset_transition(&old, e, p, i) {
+            Ok(v) => v,
+            Err(_) => return EPERM as i64,
+        };
+        let slot = (*t).id as usize;
+        if slot < sched::MAX_TASKS {
+            CAP_SLOTS[slot] = CapSlot {
+                used: true,
+                tid: (*t).tid,
+                euid: (*t).cred.euid,
+                pml4,
+                sets: new,
+            };
+        }
+    }
+    0
+}
+
+unsafe fn caps_store(t: *mut sched::Task, sets: caps::CapSets) {
+    let slot = (*t).id as usize;
+    if slot < sched::MAX_TASKS {
+        CAP_SLOTS[slot] = CapSlot {
+            used: true,
+            tid: (*t).tid,
+            euid: (*t).cred.euid,
+            pml4: (*t).pml4,
+            sets,
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// keyrings: add_key(2), request_key(2) and keyctl(2)
+// ---------------------------------------------------------------------------
+
+use crate::linux_abi::keys as keyabi;
+
+const ENOKEY: i32 = -126;
+const EKEYREVOKED: i32 = -128;
+const EDEADLK: i32 = -35;
+const EDQUOT: i32 = -122;
+
+/// One key object.  Payload bytes are heap allocated and charged to the
+/// owner's quota; the descriptor is inline and bounded by
+/// [`keyabi::KEY_DESC_MAX`].
+#[derive(Clone, Copy)]
+struct Key {
+    used: bool,
+    serial: u32,
+    ktype: u8,
+    state: u8,
+    owner_uid: u32,
+    owner_gid: u32,
+    perm: u32,
+    desc_len: u8,
+    desc: [u8; keyabi::KEY_DESC_MAX],
+    payload: *mut u8,
+    payload_len: u32,
+    /// References: one per keyring link, plus one per task-keyring attachment.
+    refs: u32,
+    nlinks: u8,
+    links: [u32; keyabi::KEYRING_MAX_LINKS],
+}
+
+const KEY_EMPTY: Key = Key {
+    used: false,
+    serial: 0,
+    ktype: 0,
+    state: 0,
+    owner_uid: 0,
+    owner_gid: 0,
+    perm: 0,
+    desc_len: 0,
+    desc: [0; keyabi::KEY_DESC_MAX],
+    payload: core::ptr::null_mut(),
+    payload_len: 0,
+    refs: 0,
+    nlinks: 0,
+    links: [0; keyabi::KEYRING_MAX_LINKS],
+};
+
+static mut KEYS: [Key; keyabi::KEY_MAX_KEYS] = [KEY_EMPTY; keyabi::KEY_MAX_KEYS];
+/// Serials start at 2 and are never reused while the key is live.
+static mut NEXT_KEY_SERIAL: u32 = 2;
+
+#[derive(Clone, Copy)]
+struct ThreadKeyring {
+    used: bool,
+    tid: u32,
+    /// Address space the keyring was attached to; execve clears the thread
+    /// keyring, and a new PML4 is the observable exec boundary here.
+    pml4: u64,
+    serial: u32,
+}
+
+const THREAD_KEYRING_EMPTY: ThreadKeyring = ThreadKeyring {
+    used: false,
+    tid: 0,
+    pml4: 0,
+    serial: 0,
+};
+
+static mut THREAD_KEYRINGS: [ThreadKeyring; sched::MAX_TASKS] =
+    [THREAD_KEYRING_EMPTY; sched::MAX_TASKS];
+
+#[derive(Clone, Copy)]
+struct ProcKeyring {
+    used: bool,
+    tgid: u32,
+    gen: u32,
+    serial: u32,
+}
+
+const PROC_KEYRING_EMPTY: ProcKeyring = ProcKeyring {
+    used: false,
+    tgid: 0,
+    gen: 0,
+    serial: 0,
+};
+
+static mut PROC_KEYRINGS: [ProcKeyring; sched::MAX_TASKS] =
+    [PROC_KEYRING_EMPTY; sched::MAX_TASKS];
+
+/// A POSIX session outlives individual threads, so its keyring is keyed by
+/// session id rather than by task slot.  Eight sessions can hold a keyring.
+const MAX_SESSION_KEYRINGS: usize = 8;
+
+#[derive(Clone, Copy)]
+struct SessionKeyring {
+    used: bool,
+    sid: u32,
+    serial: u32,
+}
+
+const SESSION_KEYRING_EMPTY: SessionKeyring = SessionKeyring {
+    used: false,
+    sid: 0,
+    serial: 0,
+};
+
+static mut SESSION_KEYRINGS: [SessionKeyring; MAX_SESSION_KEYRINGS] =
+    [SESSION_KEYRING_EMPTY; MAX_SESSION_KEYRINGS];
+
+unsafe fn key_find(serial: u32) -> Option<usize> {
+    KEYS.iter().position(|k| k.used && k.serial == serial)
+}
+
+unsafe fn key_type_name(ktype: u8) -> &'static [u8] {
+    match ktype {
+        keyabi::KEY_TYPE_KEYRING => b"keyring",
+        _ => b"user",
+    }
+}
+
+unsafe fn key_free(i: usize) {
+    if i >= KEYS.len() || !KEYS[i].used {
+        return;
+    }
+    let mut children = [0u32; keyabi::KEYRING_MAX_LINKS];
+    let n = KEYS[i].nlinks as usize;
+    children[..n].copy_from_slice(&KEYS[i].links[..n]);
+    let payload = KEYS[i].payload;
+    KEYS[i] = KEY_EMPTY;
+    if !payload.is_null() {
+        crate::heap::kfree(payload);
+    }
+    for c in children[..n].iter() {
+        key_put(*c);
+    }
+}
+
+/// Drop one reference; the last one frees the key (and, for a keyring, the
+/// references it held on its children).
+unsafe fn key_put(serial: u32) {
+    let Some(i) = key_find(serial) else { return };
+    if KEYS[i].refs > 0 {
+        KEYS[i].refs -= 1;
+    }
+    if KEYS[i].refs == 0 {
+        key_free(i);
+    }
+}
+
+/// Quota accounting for `uid`, optionally excluding one key (an update must
+/// not count the payload it is about to replace twice).
+unsafe fn key_quota_bytes(uid: u32, skip: usize) -> u32 {
+    let mut total = 0u32;
+    for (i, k) in KEYS.iter().enumerate() {
+        if i == skip || !k.used || k.owner_uid != uid {
+            continue;
+        }
+        total = total.saturating_add(k.desc_len as u32 + k.payload_len);
+    }
+    total
+}
+
+unsafe fn key_quota_count(uid: u32) -> u32 {
+    KEYS
+        .iter()
+        .filter(|k| k.used && k.owner_uid == uid)
+        .count() as u32
+}
+
+/// Allocate a key object.  The caller owns the initial reference and must
+/// link or free it.
+unsafe fn key_new(
+    ktype: u8,
+    desc: &[u8],
+    uid: u32,
+    gid: u32,
+    perm: u32,
+) -> Result<usize, i32> {
+    if desc.len() > keyabi::KEY_DESC_MAX {
+        return Err(EINVAL);
+    }
+    if key_quota_count(uid) >= keyabi::KEY_QUOTA_MAXKEYS {
+        return Err(EDQUOT);
+    }
+    if key_quota_bytes(uid, usize::MAX).saturating_add(desc.len() as u32)
+        > keyabi::KEY_QUOTA_MAXBYTES
+    {
+        return Err(EDQUOT);
+    }
+    let Some(i) = KEYS.iter().position(|k| !k.used) else {
+        return Err(ENOMEM);
+    };
+    let mut serial = NEXT_KEY_SERIAL;
+    let mut guard = 0;
+    while key_find(serial).is_some() {
+        serial = serial.wrapping_add(1);
+        if serial < 2 {
+            serial = 2;
+        }
+        guard += 1;
+        if guard > keyabi::KEY_MAX_KEYS as u32 * 2 {
+            return Err(ENOMEM);
+        }
+    }
+    NEXT_KEY_SERIAL = serial.wrapping_add(1);
+    if NEXT_KEY_SERIAL < 2 {
+        NEXT_KEY_SERIAL = 2;
+    }
+    let mut k = KEY_EMPTY;
+    k.used = true;
+    k.serial = serial;
+    k.ktype = ktype;
+    k.state = keyabi::KEY_LIVE;
+    k.owner_uid = uid;
+    k.owner_gid = gid;
+    k.perm = perm;
+    k.desc_len = desc.len() as u8;
+    k.desc[..desc.len()].copy_from_slice(desc);
+    KEYS[i] = k;
+    Ok(i)
+}
+
+/// Copy a user payload into a key, enforcing the per-uid byte quota.
+unsafe fn key_set_payload(
+    i: usize,
+    pml4: u64,
+    payload: u64,
+    plen: usize,
+) -> Result<(), i32> {
+    if plen == 0 || plen > keyabi::KEY_PAYLOAD_MAX as usize {
+        return Err(EINVAL);
+    }
+    let owner = KEYS[i].owner_uid;
+    let desc = KEYS[i].desc_len as u32;
+    if key_quota_bytes(owner, i).saturating_add(desc).saturating_add(plen as u32)
+        > keyabi::KEY_QUOTA_MAXBYTES
+    {
+        return Err(EDQUOT);
+    }
+    let buf = crate::heap::kzalloc(plen) as *mut u8;
+    if buf.is_null() {
+        return Err(ENOMEM);
+    }
+    let raw = core::slice::from_raw_parts_mut(buf, plen);
+    if payload == 0 || copy_from_user(pml4, payload, raw).is_err() {
+        crate::heap::kfree(buf);
+        return Err(EFAULT);
+    }
+    let old = KEYS[i].payload;
+    KEYS[i].payload = buf;
+    KEYS[i].payload_len = plen as u32;
+    if !old.is_null() {
+        crate::heap::kfree(old);
+    }
+    Ok(())
+}
+
+/// Is `serial` reachable from the caller's thread, process or session keyring?
+/// Possession is what selects the possessor permission bits.
+unsafe fn keyring_contains(ring: usize, serial: u32, depth: usize) -> bool {
+    if depth > keyabi::KEYRING_MAX_DEPTH || ring >= KEYS.len() || !KEYS[ring].used {
+        return false;
+    }
+    if KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+        return false;
+    }
+    let n = KEYS[ring].nlinks as usize;
+    for j in 0..n {
+        let link = KEYS[ring].links[j];
+        if link == serial {
+            return true;
+        }
+        if let Some(ci) = key_find(link) {
+            if KEYS[ci].ktype == keyabi::KEY_TYPE_KEYRING
+                && keyring_contains(ci, serial, depth + 1)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+unsafe fn thread_keyring_serial(t: *mut sched::Task) -> Option<u32> {
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return None;
+    }
+    let e = THREAD_KEYRINGS[slot];
+    if !e.used || e.tid != (*t).tid {
+        return None;
+    }
+    if e.pml4 != (*t).pml4 {
+        // execve(2) clears the thread keyring.
+        THREAD_KEYRINGS[slot].used = false;
+        key_put(e.serial);
+        return None;
+    }
+    Some(e.serial)
+}
+
+unsafe fn proc_keyring_serial(t: *mut sched::Task) -> Option<u32> {
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    PROC_KEYRINGS
+        .iter()
+        .find(|e| e.used && e.tgid == tgid && e.gen == gen)
+        .map(|e| e.serial)
+}
+
+unsafe fn session_keyring_serial(t: *mut sched::Task) -> Option<u32> {
+    let sid = (*t).session;
+    SESSION_KEYRINGS
+        .iter()
+        .find(|e| e.used && e.sid == sid)
+        .map(|e| e.serial)
+}
+
+/// Linux possession: a key is possessed while it is in one of the caller's
+/// three keyrings (recursively through nested keyrings).
+unsafe fn key_possessed(t: *mut sched::Task, serial: u32) -> bool {
+    for root in [
+        thread_keyring_serial(t),
+        proc_keyring_serial(t),
+        session_keyring_serial(t),
+    ] {
+        if let Some(r) = root {
+            if r == serial {
+                return true;
+            }
+            if let Some(i) = key_find(r) {
+                if keyring_contains(i, serial, 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Permission check with Linux's class selection (fsuid/fsgid plus groups).
+unsafe fn key_access(
+    t: *mut sched::Task,
+    i: usize,
+    want: keyabi::KeyPerm,
+) -> Result<(), i32> {
+    if i >= KEYS.len() || !KEYS[i].used {
+        return Err(ENOKEY);
+    }
+    match KEYS[i].state {
+        keyabi::KEY_LIVE => {}
+        _ => return Err(EKEYREVOKED),
+    }
+    let c = (*t).cred;
+    let poss = key_possessed(t, KEYS[i].serial);
+    let uid_match = c.fsuid == KEYS[i].owner_uid;
+    let gid_match = c.fsgid == KEYS[i].owner_gid || c.in_fs_group(KEYS[i].owner_gid);
+    if keyabi::perm_allows(KEYS[i].perm, poss, uid_match, gid_match, want) {
+        Ok(())
+    } else {
+        Err(EACCES)
+    }
+}
+
+/// Create (when asked) and return one of the caller's three keyrings.
+unsafe fn keyring_get(t: *mut sched::Task, id: i64, create: bool) -> Result<u32, i32> {
+    let desc: &[u8] = match id {
+        keyabi::KEY_SPEC_THREAD_KEYRING => b"_tid",
+        keyabi::KEY_SPEC_PROCESS_KEYRING => b"_pid",
+        keyabi::KEY_SPEC_SESSION_KEYRING => b"_ses",
+        _ => return Err(ENOKEY),
+    };
+    let existing = match id {
+        keyabi::KEY_SPEC_THREAD_KEYRING => thread_keyring_serial(t),
+        keyabi::KEY_SPEC_PROCESS_KEYRING => proc_keyring_serial(t),
+        _ => session_keyring_serial(t),
+    };
+    if let Some(s) = existing {
+        return Ok(s);
+    }
+    if !create {
+        return Err(ENOKEY);
+    }
+    let c = (*t).cred;
+    let i = key_new(
+        keyabi::KEY_TYPE_KEYRING,
+        desc,
+        c.fsuid,
+        c.fsgid,
+        keyabi::KEY_PERM_KEYRING_DEFAULT,
+    )?;
+    let serial = KEYS[i].serial;
+    KEYS[i].refs = 1;
+    match id {
+        keyabi::KEY_SPEC_THREAD_KEYRING => {
+            let slot = (*t).id as usize;
+            if slot >= sched::MAX_TASKS {
+                key_free(i);
+                return Err(ENOMEM);
+            }
+            THREAD_KEYRINGS[slot] = ThreadKeyring {
+                used: true,
+                tid: (*t).tid,
+                pml4: (*t).pml4,
+                serial,
+            };
+        }
+        keyabi::KEY_SPEC_PROCESS_KEYRING => {
+            let Some(slot) = PROC_KEYRINGS.iter().position(|e| !e.used) else {
+                key_free(i);
+                return Err(ENOMEM);
+            };
+            PROC_KEYRINGS[slot] = ProcKeyring {
+                used: true,
+                tgid: (*t).tgid,
+                gen: (*t).group_gen,
+                serial,
+            };
+        }
+        _ => {
+            let Some(slot) = SESSION_KEYRINGS.iter().position(|e| !e.used) else {
+                key_free(i);
+                return Err(ENOMEM);
+            };
+            SESSION_KEYRINGS[slot] = SessionKeyring {
+                used: true,
+                sid: (*t).session,
+                serial,
+            };
+        }
+    }
+    Ok(serial)
+}
+
+/// Resolve a key serial or `KEY_SPEC_*` pseudo serial and check permission.
+unsafe fn key_lookup(
+    t: *mut sched::Task,
+    id: i64,
+    create: bool,
+    want: keyabi::KeyPerm,
+) -> Result<usize, i32> {
+    let serial = if id >= 0 {
+        if id == 0 {
+            return Err(EINVAL);
+        }
+        id as u32
+    } else if keyabi::is_special_id(id) {
+        keyring_get(t, id, create)?
+    } else {
+        return Err(EINVAL);
+    };
+    let Some(i) = key_find(serial) else {
+        return Err(ENOKEY);
+    };
+    key_access(t, i, want)?;
+    Ok(i)
+}
+
+/// Find a key of `ktype` with `desc` directly linked in `ring`.
+unsafe fn keyring_find(ring: usize, ktype: u8, desc: &[u8]) -> Option<usize> {
+    let n = KEYS[ring].nlinks as usize;
+    for j in 0..n {
+        let Some(ci) = key_find(KEYS[ring].links[j]) else {
+            continue;
+        };
+        if KEYS[ci].ktype == ktype
+            && KEYS[ci].state == keyabi::KEY_LIVE
+            && KEYS[ci].desc_len as usize == desc.len()
+            && KEYS[ci].desc[..desc.len()] == *desc
+        {
+            return Some(ci);
+        }
+    }
+    None
+}
+
+/// Recursive `KEYCTL_SEARCH`/`request_key` lookup; nested keyrings must be
+/// searchable by the caller.
+unsafe fn key_search_in(
+    t: *mut sched::Task,
+    ring: usize,
+    ktype: u8,
+    desc: &[u8],
+    depth: usize,
+) -> Option<usize> {
+    if depth > keyabi::KEYRING_MAX_DEPTH || KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+        return None;
+    }
+    let n = KEYS[ring].nlinks as usize;
+    for j in 0..n {
+        let Some(ci) = key_find(KEYS[ring].links[j]) else {
+            continue;
+        };
+        if KEYS[ci].state != keyabi::KEY_LIVE {
+            continue;
+        }
+        if KEYS[ci].ktype == ktype
+            && KEYS[ci].desc_len as usize == desc.len()
+            && KEYS[ci].desc[..desc.len()] == *desc
+        {
+            return Some(ci);
+        }
+        if KEYS[ci].ktype == keyabi::KEY_TYPE_KEYRING
+            && key_access(t, ci, keyabi::KeyPerm::Search).is_ok()
+        {
+            if let Some(found) = key_search_in(t, ci, ktype, desc, depth + 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn keyring_has_serial(ring: usize, serial: u32) -> bool {
+    let n = KEYS[ring].nlinks as usize;
+    KEYS[ring].links[..n].contains(&serial)
+}
+
+/// Link `key` into `ring`, idempotently (Linux returns 0 for a duplicate and
+/// `EDEADLK` for a keyring cycle).
+unsafe fn key_link_into(ring: usize, key: usize) -> Result<(), i32> {
+    if KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+        return Err(ENOTDIR);
+    }
+    if KEYS[key].ktype == keyabi::KEY_TYPE_KEYRING {
+        if ring == key || keyring_contains(key, KEYS[ring].serial, 0) {
+            return Err(EDEADLK);
+        }
+    }
+    if keyring_has_serial(ring, KEYS[key].serial) {
+        return Ok(());
+    }
+    if KEYS[ring].nlinks as usize >= keyabi::KEYRING_MAX_LINKS {
+        return Err(EDQUOT);
+    }
+    let n = KEYS[ring].nlinks as usize;
+    KEYS[ring].links[n] = KEYS[key].serial;
+    KEYS[ring].nlinks += 1;
+    KEYS[key].refs = KEYS[key].refs.saturating_add(1);
+    Ok(())
+}
+
+unsafe fn key_unlink_from(ring: usize, serial: u32) -> Result<(), i32> {
+    if KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+        return Err(ENOTDIR);
+    }
+    let n = KEYS[ring].nlinks as usize;
+    let Some(pos) = KEYS[ring].links[..n].iter().position(|s| *s == serial) else {
+        return Err(ENOENT);
+    };
+    for j in pos..n - 1 {
+        KEYS[ring].links[j] = KEYS[ring].links[j + 1];
+    }
+    KEYS[ring].links[n - 1] = 0;
+    KEYS[ring].nlinks -= 1;
+    key_put(serial);
+    Ok(())
+}
+
+/// Reclaim keyrings whose owning task, thread group or session is gone.  The
+/// key table is static, so this is the whole cleanup path: a dead owner's
+/// references are dropped here, and the last reference frees the key and its
+/// payload.
+unsafe fn keyring_reap() {
+    for slot in 0..sched::MAX_TASKS {
+        let e = THREAD_KEYRINGS[slot];
+        if !e.used {
+            continue;
+        }
+        let alive = match sched::task_mut(slot as u32) {
+            Some(t) => (*t).used != 0 && (*t).tid == e.tid && (*t).pml4 == e.pml4,
+            None => false,
+        };
+        if !alive {
+            THREAD_KEYRINGS[slot].used = false;
+            key_put(e.serial);
+        }
+    }
+    for slot in 0..sched::MAX_TASKS {
+        let e = PROC_KEYRINGS[slot];
+        if !e.used {
+            continue;
+        }
+        let mut alive = false;
+        for i in 0..sched::MAX_TASKS {
+            if let Some(t) = sched::task_mut(i as u32) {
+                if (*t).used != 0 && (*t).tgid == e.tgid && (*t).group_gen == e.gen {
+                    alive = true;
+                    break;
+                }
+            }
+        }
+        if !alive {
+            PROC_KEYRINGS[slot].used = false;
+            key_put(e.serial);
+        }
+    }
+    for slot in 0..MAX_SESSION_KEYRINGS {
+        let e = SESSION_KEYRINGS[slot];
+        if !e.used {
+            continue;
+        }
+        let mut alive = false;
+        for i in 0..sched::MAX_TASKS {
+            if let Some(t) = sched::task_mut(i as u32) {
+                if (*t).used != 0 && (*t).session == e.sid {
+                    alive = true;
+                    break;
+                }
+            }
+        }
+        if !alive {
+            SESSION_KEYRINGS[slot].used = false;
+            key_put(e.serial);
+        }
+    }
+}
+
+fn key_error(e: i32) -> i64 {
+    e as i64
+}
+
+unsafe fn read_user_cstr(pml4: u64, ptr: u64, out: &mut [u8]) -> Result<usize, i32> {
+    if ptr == 0 {
+        return Err(EFAULT);
+    }
+    for i in 0..out.len() {
+        let mut b = [0u8; 1];
+        copy_from_user(pml4, ptr + i as u64, &mut b)?;
+        if b[0] == 0 {
+            return Ok(i);
+        }
+        out[i] = b[0];
+    }
+    Err(EINVAL)
+}
+
+fn sys_add_key(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EPERM as i64;
+        }
+        let pml4 = (*t).pml4;
+        keyring_reap();
+        let mut typebuf = [0u8; 16];
+        let tlen = match read_user_cstr(pml4, r.rdi, &mut typebuf) {
+            Ok(n) => n,
+            Err(_) => return ENODEV as i64,
+        };
+        let ktype = match &typebuf[..tlen] {
+            b"user" => keyabi::KEY_TYPE_USER,
+            b"keyring" => keyabi::KEY_TYPE_KEYRING,
+            _ => return ENODEV as i64,
+        };
+        let mut desc = [0u8; keyabi::KEY_DESC_MAX];
+        let dlen = match read_user_cstr(pml4, r.rsi, &mut desc) {
+            Ok(n) => n,
+            Err(e) => return key_error(e),
+        };
+        if dlen == 0 {
+            return EINVAL as i64;
+        }
+        let plen = r.r10 as usize;
+        if ktype == keyabi::KEY_TYPE_KEYRING {
+            if plen != 0 || r.rdx != 0 {
+                return EINVAL as i64;
+            }
+        } else if plen == 0 || plen > keyabi::KEY_PAYLOAD_MAX as usize {
+            return EINVAL as i64;
+        }
+        let ring = match key_lookup(
+            t,
+            r.r8 as i32 as i64,
+            true,
+            keyabi::KeyPerm::Write,
+        ) {
+            Ok(i) => i,
+            Err(e) => return key_error(e),
+        };
+        if KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+            return ENOTDIR as i64;
+        }
+        if ktype == keyabi::KEY_TYPE_USER {
+            if let Some(existing) = keyring_find(ring, ktype, &desc[..dlen]) {
+                if let Err(e) = key_access(t, existing, keyabi::KeyPerm::Write) {
+                    return key_error(e);
+                }
+                if let Err(e) = key_set_payload(existing, pml4, r.rdx, plen) {
+                    return key_error(e);
+                }
+                return KEYS[existing].serial as i64;
+            }
+        }
+        let c = (*t).cred;
+        let perm = if ktype == keyabi::KEY_TYPE_KEYRING {
+            keyabi::KEY_PERM_KEYRING_DEFAULT
+        } else {
+            keyabi::KEY_PERM_USER_DEFAULT
+        };
+        let i = match key_new(ktype, &desc[..dlen], c.fsuid, c.fsgid, perm) {
+            Ok(i) => i,
+            Err(e) => return key_error(e),
+        };
+        if ktype == keyabi::KEY_TYPE_USER {
+            if let Err(e) = key_set_payload(i, pml4, r.rdx, plen) {
+                key_free(i);
+                return key_error(e);
+            }
+        }
+        if let Err(e) = key_link_into(ring, i) {
+            key_free(i);
+            return key_error(e);
+        }
+        KEYS[i].serial as i64
+    }
+}
+
+fn sys_request_key(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EPERM as i64;
+        }
+        let pml4 = (*t).pml4;
+        keyring_reap();
+        let mut typebuf = [0u8; 16];
+        let tlen = match read_user_cstr(pml4, r.rdi, &mut typebuf) {
+            Ok(n) => n,
+            Err(_) => return ENODEV as i64,
+        };
+        let ktype = match &typebuf[..tlen] {
+            b"user" => keyabi::KEY_TYPE_USER,
+            b"keyring" => keyabi::KEY_TYPE_KEYRING,
+            _ => return ENODEV as i64,
+        };
+        let mut desc = [0u8; keyabi::KEY_DESC_MAX];
+        let dlen = match read_user_cstr(pml4, r.rsi, &mut desc) {
+            Ok(n) => n,
+            Err(e) => return key_error(e),
+        };
+        if dlen == 0 {
+            return EINVAL as i64;
+        }
+        // The destination keyring is searched first when one is named.
+        if r.r10 != 0 {
+            match key_lookup(t, r.r10 as i32 as i64, true, keyabi::KeyPerm::Search) {
+                Ok(ring) => {
+                    if let Some(found) = key_search_in(t, ring, ktype, &desc[..dlen], 0) {
+                        return KEYS[found].serial as i64;
+                    }
+                }
+                Err(e) => return key_error(e),
+            }
+        }
+        // There is no /sbin/request-key upcall helper: an absent key is
+        // reported as ENOKEY instead of being constructed by userspace.
+        for id in [
+            keyabi::KEY_SPEC_THREAD_KEYRING,
+            keyabi::KEY_SPEC_PROCESS_KEYRING,
+            keyabi::KEY_SPEC_SESSION_KEYRING,
+        ] {
+            let Ok(serial) = keyring_get(t, id, false) else {
+                continue;
+            };
+            let Some(ring) = key_find(serial) else { continue };
+            if let Some(found) = key_search_in(t, ring, ktype, &desc[..dlen], 0) {
+                return KEYS[found].serial as i64;
+            }
+        }
+    }
+    ENOKEY as i64
+}
+
+/// Render a decimal `u32` into `out`, returning the byte count.
+fn key_fmt_u32(out: &mut [u8], mut v: u32) -> usize {
+    let mut tmp = [0u8; 10];
+    let mut n = 0;
+    if v == 0 {
+        out[0] = b'0';
+        return 1;
+    }
+    while v > 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    n
+}
+
+fn key_fmt_hex8(out: &mut [u8], v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in 0..8 {
+        out[i] = HEX[((v >> (28 - i * 4)) & 0xf) as usize];
+    }
+}
+
+/// `keyctl_describe` wire form: `type;uid;gid;perm;description` plus NUL.
+unsafe fn key_describe_buf(i: usize, out: &mut [u8]) -> usize {
+    let mut n = 0usize;
+    let tname = key_type_name(KEYS[i].ktype);
+    out[..tname.len()].copy_from_slice(tname);
+    n += tname.len();
+    out[n] = b';';
+    n += 1;
+    n += key_fmt_u32(&mut out[n..], KEYS[i].owner_uid);
+    out[n] = b';';
+    n += 1;
+    n += key_fmt_u32(&mut out[n..], KEYS[i].owner_gid);
+    out[n] = b';';
+    n += 1;
+    key_fmt_hex8(&mut out[n..], KEYS[i].perm);
+    n += 8;
+    out[n] = b';';
+    n += 1;
+    let dl = KEYS[i].desc_len as usize;
+    out[n..n + dl].copy_from_slice(&KEYS[i].desc[..dl]);
+    n += dl;
+    out[n] = 0;
+    n + 1
+}
+
+/// Copy a rendered buffer to userspace with Linux's truncation rule: a zero
+/// length asks for the size, a short buffer gets as many bytes as fit.
+unsafe fn key_copy_out(pml4: u64, buf_ptr: u64, buflen: u64, data: &[u8]) -> i64 {
+    let need = data.len();
+    if buflen == 0 {
+        return need as i64;
+    }
+    if buf_ptr == 0 {
+        return EFAULT as i64;
+    }
+    let n = core::cmp::min(need, buflen as usize);
+    if write_user(pml4, buf_ptr, &data[..n]).is_err() {
+        return EFAULT as i64;
+    }
+    n as i64
+}
+
+fn sys_keyctl(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EPERM as i64;
+        }
+        let pml4 = (*t).pml4;
+        keyring_reap();
+        let arg2 = r.rsi;
+        let arg3 = r.rdx;
+        let arg4 = r.r10;
+        let arg5 = r.r8;
+        // `key_serial_t` is a 32-bit signed type: Linux ignores the upper
+        // half of the register for every key-id argument.
+        let id2 = arg2 as i32 as i64;
+        let id3 = arg3 as i32 as i64;
+        let id5 = arg5 as i32 as i64;
+        match r.rdi {
+            keyabi::KEYCTL_GET_KEYRING_ID => {
+                let create = arg3 != 0;
+                match key_lookup(t, id2, create, keyabi::KeyPerm::Search) {
+                    Ok(i) => KEYS[i].serial as i64,
+                    Err(e) => key_error(e),
+                }
+            }
+            keyabi::KEYCTL_JOIN_SESSION_KEYRING => {
+                let mut name = [0u8; keyabi::KEY_DESC_MAX];
+                let nlen = if arg2 == 0 {
+                    0
+                } else {
+                    match read_user_cstr(pml4, arg2, &mut name) {
+                        Ok(n) => n,
+                        Err(e) => return key_error(e),
+                    }
+                };
+                let desc = &name[..nlen];
+                // Joining a named session keyring owned by the caller reuses
+                // it; otherwise a new keyring is created.
+                if nlen > 0 {
+                    let c = (*t).cred;
+                    for i in 0..KEYS.len() {
+                        if KEYS[i].used
+                            && KEYS[i].ktype == keyabi::KEY_TYPE_KEYRING
+                            && KEYS[i].state == keyabi::KEY_LIVE
+                            && KEYS[i].owner_uid == c.fsuid
+                            && KEYS[i].desc_len as usize == nlen
+                            && KEYS[i].desc[..nlen] == *desc
+                            && key_access(t, i, keyabi::KeyPerm::Search).is_ok()
+                        {
+                            let serial = KEYS[i].serial;
+                            KEYS[i].refs = KEYS[i].refs.saturating_add(1);
+                            let sid = (*t).session;
+                            if let Some(slot) =
+                                SESSION_KEYRINGS.iter().position(|e| e.used && e.sid == sid)
+                            {
+                                let old = SESSION_KEYRINGS[slot].serial;
+                                SESSION_KEYRINGS[slot].serial = serial;
+                                key_put(old);
+                            } else if let Some(slot) =
+                                SESSION_KEYRINGS.iter().position(|e| !e.used)
+                            {
+                                SESSION_KEYRINGS[slot] = SessionKeyring {
+                                    used: true,
+                                    sid,
+                                    serial,
+                                };
+                            } else {
+                                key_put(serial);
+                                return ENOMEM as i64;
+                            }
+                            return serial as i64;
+                        }
+                    }
+                }
+                let c = (*t).cred;
+                let i = match key_new(
+                    keyabi::KEY_TYPE_KEYRING,
+                    desc,
+                    c.fsuid,
+                    c.fsgid,
+                    keyabi::KEY_PERM_KEYRING_DEFAULT,
+                ) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let serial = KEYS[i].serial;
+                KEYS[i].refs = 1;
+                let sid = (*t).session;
+                if let Some(slot) = SESSION_KEYRINGS.iter().position(|e| e.used && e.sid == sid) {
+                    let old = SESSION_KEYRINGS[slot].serial;
+                    SESSION_KEYRINGS[slot].serial = serial;
+                    key_put(old);
+                } else if let Some(slot) = SESSION_KEYRINGS.iter().position(|e| !e.used) {
+                    SESSION_KEYRINGS[slot] = SessionKeyring {
+                        used: true,
+                        sid,
+                        serial,
+                    };
+                } else {
+                    key_free(i);
+                    return ENOMEM as i64;
+                }
+                serial as i64
+            }
+            keyabi::KEYCTL_UPDATE => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::Write) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                if KEYS[i].ktype != keyabi::KEY_TYPE_USER {
+                    return EOPNOTSUPP as i64;
+                }
+                let plen = arg4 as usize;
+                match key_set_payload(i, pml4, arg3, plen) {
+                    Ok(()) => 0,
+                    Err(e) => key_error(e),
+                }
+            }
+            keyabi::KEYCTL_REVOKE => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::Write) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                KEYS[i].state = keyabi::KEY_REVOKED;
+                0
+            }
+            keyabi::KEYCTL_INVALIDATE => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::SetAttr) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                // Invalidation unlinks the key everywhere and marks it dead.
+                let serial = KEYS[i].serial;
+                KEYS[i].state = keyabi::KEY_INVALIDATED;
+                for slot in 0..KEYS.len() {
+                    if !KEYS[slot].used || KEYS[slot].ktype != keyabi::KEY_TYPE_KEYRING {
+                        continue;
+                    }
+                    while keyring_has_serial(slot, serial) {
+                        if key_unlink_from(slot, serial).is_err() {
+                            break;
+                        }
+                    }
+                }
+                0
+            }
+            keyabi::KEYCTL_CHOWN => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::SetAttr) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let uid = arg3 as i32 as u32;
+                let gid = arg4 as i32 as u32;
+                let c = (*t).cred;
+                if uid != u32::MAX {
+                    if c.euid != 0 && uid != c.fsuid {
+                        return EPERM as i64;
+                    }
+                    KEYS[i].owner_uid = uid;
+                }
+                if gid != u32::MAX {
+                    if c.euid != 0 && !(gid == c.fsgid || c.in_fs_group(gid)) {
+                        return EPERM as i64;
+                    }
+                    KEYS[i].owner_gid = gid;
+                }
+                0
+            }
+            keyabi::KEYCTL_SETPERM => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::SetAttr) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let perm = arg3 as u32;
+                if !keyabi::perm_valid(perm) {
+                    return EINVAL as i64;
+                }
+                KEYS[i].perm = perm;
+                0
+            }
+            keyabi::KEYCTL_DESCRIBE => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::View) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let mut out = [0u8; 128];
+                let n = key_describe_buf(i, &mut out);
+                key_copy_out(pml4, arg3, arg4, &out[..n])
+            }
+            keyabi::KEYCTL_CLEAR => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::Write) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                if KEYS[i].ktype != keyabi::KEY_TYPE_KEYRING {
+                    return ENOTDIR as i64;
+                }
+                let mut links = [0u32; keyabi::KEYRING_MAX_LINKS];
+                let n = KEYS[i].nlinks as usize;
+                links[..n].copy_from_slice(&KEYS[i].links[..n]);
+                KEYS[i].nlinks = 0;
+                for s in links[..n].iter() {
+                    key_put(*s);
+                }
+                0
+            }
+            keyabi::KEYCTL_LINK => {
+                let key = match key_lookup(t, id2, false, keyabi::KeyPerm::Link) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let ring = match key_lookup(t, id3, false, keyabi::KeyPerm::Link) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                match key_link_into(ring, key) {
+                    Ok(()) => 0,
+                    Err(e) => key_error(e),
+                }
+            }
+            keyabi::KEYCTL_UNLINK => {
+                let ring = match key_lookup(t, id3, false, keyabi::KeyPerm::Write) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let serial = arg2 as u32;
+                if KEYS[ring].ktype != keyabi::KEY_TYPE_KEYRING {
+                    return ENOTDIR as i64;
+                }
+                match key_unlink_from(ring, serial) {
+                    Ok(()) => 0,
+                    Err(e) => key_error(e),
+                }
+            }
+            keyabi::KEYCTL_SEARCH => {
+                let ring = match key_lookup(t, id2, false, keyabi::KeyPerm::Search) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                let mut typebuf = [0u8; 16];
+                let tlen = match read_user_cstr(pml4, arg3, &mut typebuf) {
+                    Ok(n) => n,
+                    Err(_) => return ENODEV as i64,
+                };
+                let ktype = match &typebuf[..tlen] {
+                    b"user" => keyabi::KEY_TYPE_USER,
+                    b"keyring" => keyabi::KEY_TYPE_KEYRING,
+                    _ => return ENODEV as i64,
+                };
+                let mut desc = [0u8; keyabi::KEY_DESC_MAX];
+                let dlen = match read_user_cstr(pml4, arg4, &mut desc) {
+                    Ok(n) => n,
+                    Err(e) => return key_error(e),
+                };
+                if dlen == 0 {
+                    return EINVAL as i64;
+                }
+                let Some(found) = key_search_in(t, ring, ktype, &desc[..dlen], 0) else {
+                    return ENOKEY as i64;
+                };
+                if arg5 != 0 {
+                    let dest = match key_lookup(t, id5, true, keyabi::KeyPerm::Link)
+                    {
+                        Ok(i) => i,
+                        Err(e) => return key_error(e),
+                    };
+                    if let Err(e) = key_link_into(dest, found) {
+                        return key_error(e);
+                    }
+                }
+                KEYS[found].serial as i64
+            }
+            keyabi::KEYCTL_READ => {
+                let i = match key_lookup(t, id2, false, keyabi::KeyPerm::Read) {
+                    Ok(i) => i,
+                    Err(e) => return key_error(e),
+                };
+                if KEYS[i].ktype == keyabi::KEY_TYPE_KEYRING {
+                    // Linux returns the linked serials as little-endian u32s.
+                    let mut out = [0u8; keyabi::KEYRING_MAX_LINKS * 4];
+                    let n = KEYS[i].nlinks as usize;
+                    for j in 0..n {
+                        out[j * 4..j * 4 + 4]
+                            .copy_from_slice(&KEYS[i].links[j].to_le_bytes());
+                    }
+                    return key_copy_out(pml4, arg3, arg4, &out[..n * 4]);
+                }
+                let payload = KEYS[i].payload;
+                let plen = KEYS[i].payload_len as usize;
+                if payload.is_null() || plen == 0 {
+                    return key_copy_out(pml4, arg3, arg4, &[]);
+                }
+                let data = core::slice::from_raw_parts(payload, plen);
+                key_copy_out(pml4, arg3, arg4, data)
+            }
+            // Requests that only the request-key upcall machinery can serve
+            // are refused with the error Linux uses for a keyctl command the
+            // kernel does not support.
+            _ => EOPNOTSUPP as i64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// syscalls whose facility is absent: honest errors, never fake success
+// ---------------------------------------------------------------------------
+
+/// `perf_event_open(2)`: there is no PMU driver or perf ring buffer in this
+/// kernel, which is what a Linux built without `CONFIG_PERF_EVENTS` reports.
+fn sys_perf_event_open(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// `bpf(2)`: no BPF verifier, interpreter or map implementation exists, so
+/// every command reports the syscall as unavailable instead of pretending a
+/// map was created.
+fn sys_bpf(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// `userfaultfd(2)`: no userfaultfd object, fault queue or handler thread.
+fn sys_userfaultfd(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// Protection keys: the kernel never enables `CR4.PKE`, has no per-VMA key
+/// bits and does not save/restore PKRU, so allocating a key would hand out a
+/// number that cannot protect anything.  A Linux built without
+/// `CONFIG_ARCH_HAS_PKEYS` returns `ENOSYS` for all three calls.
+fn sys_pkey_mprotect(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_pkey_alloc(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_pkey_free(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// Landlock: there is no LSM hook framework and no ruleset object.
+fn sys_landlock_create_ruleset(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_landlock_add_rule(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_landlock_restrict_self(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// `memfd_secret(2)`: there is no secret-memory pool or direct-map removal.
+fn sys_memfd_secret(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// `map_shadow_stack(2)`: the CPU/ABI has no CET user shadow stack support,
+/// which is `EOPNOTSUPP` on Linux as well.
+fn sys_map_shadow_stack(_r: &LinuxRegs) -> i64 {
+    EOPNOTSUPP as i64
+}
+
+/// `lsm_*_self_attr`/`lsm_list_modules`: no LSM infrastructure exists.
+fn sys_lsm_get_self_attr(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_lsm_set_self_attr(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+fn sys_lsm_list_modules(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+/// `mseal(2)`: the VMA model has no seal bit and `mprotect`/`munmap` do not
+/// consult one, so sealing a range would be a lie.  The syscall is absent.
+fn sys_mseal(_r: &LinuxRegs) -> i64 {
+    ENOSYS as i64
+}
+
+// ---------------------------------------------------------------------------
 // seccomp filter mode (classic BPF)
 // ---------------------------------------------------------------------------
 
 const SECCOMP_SET_MODE_STRICT: u64 = 0;
 const SECCOMP_SET_MODE_FILTER: u64 = 1;
 const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+const SECCOMP_GET_NOTIF_SIZES: u64 = 3;
 
 const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
 const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
@@ -12673,11 +14301,77 @@ fn seccomp_action_available(a: u32) -> bool {
     )
 }
 
-/// `seccomp(2)`: strict mode plus a bounded classic-BPF filter mode.
-/// `SECCOMP_FILTER_FLAG_TSYNC` (and every other flag) is refused with EINVAL
-/// because filters are intentionally per-task here; there is no capability
-/// model, so a filter install requires `no_new_privs`, as unprivileged Linux
-/// does.
+const SECCOMP_FILTER_FLAG_TSYNC: u64 = 1;
+const SECCOMP_FILTER_FLAG_LOG: u64 = 2;
+const SECCOMP_FILTER_FLAG_SPEC_ALLOW: u64 = 4;
+const SECCOMP_FILTER_FLAG_NEW_LISTENER: u64 = 8;
+const SECCOMP_FILTER_FLAG_TSYNC_ESRCH: u64 = 16;
+const SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV: u64 = 32;
+
+/// `struct seccomp_notif` (80), `struct seccomp_notif_resp` (24) and
+/// `struct seccomp_data` (64) sizes, as reported by
+/// `SECCOMP_GET_NOTIF_SIZES` and used by libseccomp.
+const SECCOMP_NOTIF_SIZE: u16 = 80;
+const SECCOMP_NOTIF_RESP_SIZE: u16 = 24;
+const SECCOMP_DATA_STRUCT_SIZE: u16 = 64;
+
+/// True when every live sibling of `t` shares the caller's filter chain and
+/// mode.  `Err((tid, slot))` names the first thread that would diverge; Linux
+/// returns the TID from `seccomp(2)` instead of an errno when `TSYNC` cannot
+/// apply, while the kill path needs the scheduler slot.
+unsafe fn seccomp_tsync_check(t: *mut sched::Task) -> Result<(), (u32, u32)> {
+    let chain = (*t).seccomp_filter;
+    let mode = (*t).seccomp;
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    for i in 0..sched::MAX_TASKS {
+        if let Some(s) = sched::task_mut(i as u32) {
+            if s == t || (*s).used == 0 || (*s).tgid != tgid || (*s).group_gen != gen {
+                continue;
+            }
+            if (*s).seccomp_filter != chain || (*s).seccomp != mode {
+                return Err(((*s).tid, (*s).id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Publish the caller's installed chain to every sibling after a successful
+/// `TSYNC` install.  Siblings that already point at it are left alone.
+unsafe fn seccomp_tsync_share(t: *mut sched::Task) {
+    let chain = (*t).seccomp_filter as *mut SeccompChain;
+    let mode = (*t).seccomp;
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    for i in 0..sched::MAX_TASKS {
+        if let Some(s) = sched::task_mut(i as u32) {
+            if s == t || (*s).used == 0 || (*s).tgid != tgid || (*s).group_gen != gen {
+                continue;
+            }
+            let old = (*s).seccomp_filter as *mut SeccompChain;
+            if old == chain {
+                // Same chain, only the mode can differ; no reference change.
+                (*s).seccomp = mode;
+                continue;
+            }
+            if !chain.is_null() {
+                (*chain).refs.fetch_add(1, Ordering::AcqRel);
+            }
+            (*s).seccomp_filter = chain as u64;
+            (*s).seccomp = mode;
+            if old != chain {
+                seccomp_chain_release(old);
+            }
+        }
+    }
+}
+
+/// `seccomp(2)`: strict mode, a bounded classic-BPF filter mode and a
+/// per-thread-group `TSYNC` install.  A filter install needs
+/// `PR_SET_NO_NEW_PRIVS` or `CAP_SYS_ADMIN`, exactly like Linux; flags whose
+/// facility does not exist (`NEW_LISTENER`, `WAIT_KILLABLE_RECV`) report
+/// `EOPNOTSUPP` instead of being silently accepted.
 fn sys_seccomp(r: &LinuxRegs) -> i64 {
     let task = unsafe { sched::current() };
     match r.rdi {
@@ -12693,82 +14387,122 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
             }
             0
         }
-        SECCOMP_SET_MODE_FILTER => {
-            if r.rsi != 0 {
-                // TSYNC/LOG/NEW_LISTENER/SPEC_ALLOW are not implemented; do
-                // not accept a flag whose semantics would be silently lost.
+        SECCOMP_SET_MODE_FILTER => unsafe {
+            // Linux checks the privilege gate before it validates flags.
+            if (*task).nnp == 0 && !cap_effective(task, caps::CAP_SYS_ADMIN) {
+                return EACCES as i64;
+            }
+            let flags = r.rsi;
+            const KNOWN_FLAGS: u64 = SECCOMP_FILTER_FLAG_TSYNC
+                | SECCOMP_FILTER_FLAG_LOG
+                | SECCOMP_FILTER_FLAG_SPEC_ALLOW
+                | SECCOMP_FILTER_FLAG_NEW_LISTENER
+                | SECCOMP_FILTER_FLAG_TSYNC_ESRCH
+                | SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+            if flags & !KNOWN_FLAGS != 0 {
                 return EINVAL as i64;
             }
-            unsafe {
-                if (*task).nnp == 0 {
-                    return EACCES as i64;
-                }
-                if (*task).seccomp == 1 {
-                    return EINVAL as i64;
-                }
-                let pml4 = (*task).pml4;
-                let mut fprog = [0u8; 16];
-                if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut fprog).is_err() {
-                    return EFAULT as i64;
-                }
-                let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
-                let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
-                if len == 0 || len > SECCOMP_MAX_INSNS {
-                    return EINVAL as i64;
-                }
-                if fptr == 0 {
-                    return EFAULT as i64;
-                }
-                let bytes = len * core::mem::size_of::<SockFilter>();
-                let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
-                if buf.is_null() {
-                    return ENOMEM as i64;
-                }
-                let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
-                if copy_from_user(pml4, fptr, raw).is_err() {
-                    crate::heap::kfree(buf as *mut u8);
-                    return EFAULT as i64;
-                }
-                let insns = core::slice::from_raw_parts(buf, len);
-                if seccomp_verify(insns).is_err() {
-                    crate::heap::kfree(buf as *mut u8);
-                    return EINVAL as i64;
-                }
-                // Account the program before publishing it.  The budget is
-                // global, so a fork storm cannot multiply heap use.
-                let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
-                loop {
-                    if count >= SECCOMP_MAX_PROGRAMS {
-                        crate::heap::kfree(buf as *mut u8);
-                        return ENOMEM as i64;
+            if flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0
+                && flags & SECCOMP_FILTER_FLAG_TSYNC == 0
+            {
+                // TSYNC_ESRCH only modifies TSYNC.
+                return EINVAL as i64;
+            }
+            if flags & SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV != 0 {
+                // Only meaningful together with NEW_LISTENER, which has no
+                // descriptor backend in this kernel.
+                return EOPNOTSUPP as i64;
+            }
+            if flags & SECCOMP_FILTER_FLAG_NEW_LISTENER != 0 {
+                // There is no anonymous listener inode/fd kind and no
+                // notification queue to service, so no fd can be returned.
+                return EOPNOTSUPP as i64;
+            }
+            if (*task).seccomp == 1 {
+                return EINVAL as i64;
+            }
+            let tsync = flags & SECCOMP_FILTER_FLAG_TSYNC != 0;
+            if tsync {
+                match seccomp_tsync_check(task) {
+                    Ok(()) => {}
+                    Err((tid, slot)) => {
+                        if flags & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
+                            // Kill the diverging thread with SIGSYS and
+                            // continue with the install.  `kill_sig` takes
+                            // the scheduler slot, not the Linux TID.
+                            sched::kill_sig(slot, SIGSYS as u8);
+                        } else {
+                            // Linux returns the offending TID, not an errno.
+                            return tid as i64;
+                        }
                     }
-                    match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
-                        count,
-                        count + 1,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(cur) => count = cur,
-                    }
-                }
-                let prog = crate::heap::kzalloc(core::mem::size_of::<SeccompProg>())
-                    as *mut SeccompProg;
-                if prog.is_null() {
-                    SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
-                    crate::heap::kfree(buf as *mut u8);
-                    return ENOMEM as i64;
-                }
-                (*prog).refs = AtomicU32::new(1);
-                (*prog).len = len as u32;
-                (*prog).insns = buf;
-                if seccomp_install(prog).is_err() {
-                    seccomp_prog_put(prog);
-                    return ENOMEM as i64;
                 }
             }
+            let pml4 = (*task).pml4;
+            let mut fprog = [0u8; 16];
+            if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut fprog).is_err() {
+                return EFAULT as i64;
+            }
+            let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
+            let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
+            if len == 0 || len > SECCOMP_MAX_INSNS {
+                return EINVAL as i64;
+            }
+            if fptr == 0 {
+                return EFAULT as i64;
+            }
+            let bytes = len * core::mem::size_of::<SockFilter>();
+            let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
+            if buf.is_null() {
+                return ENOMEM as i64;
+            }
+            let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
+            if copy_from_user(pml4, fptr, raw).is_err() {
+                crate::heap::kfree(buf as *mut u8);
+                return EFAULT as i64;
+            }
+            let insns = core::slice::from_raw_parts(buf, len);
+            if seccomp_verify(insns).is_err() {
+                crate::heap::kfree(buf as *mut u8);
+                return EINVAL as i64;
+            }
+            // Account the program before publishing it.  The budget is
+            // global, so a fork storm cannot multiply heap use.
+            let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
+            loop {
+                if count >= SECCOMP_MAX_PROGRAMS {
+                    crate::heap::kfree(buf as *mut u8);
+                    return ENOMEM as i64;
+                }
+                match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
+                    count,
+                    count + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(cur) => count = cur,
+                }
+            }
+            let prog =
+                crate::heap::kzalloc(core::mem::size_of::<SeccompProg>()) as *mut SeccompProg;
+            if prog.is_null() {
+                SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+                crate::heap::kfree(buf as *mut u8);
+                return ENOMEM as i64;
+            }
+            (*prog).refs = AtomicU32::new(1);
+            (*prog).len = len as u32;
+            (*prog).insns = buf;
+            if seccomp_install(prog).is_err() {
+                seccomp_prog_put(prog);
+                return ENOMEM as i64;
+            }
+            if tsync {
+                seccomp_tsync_share(task);
+            }
             0
-        }
+        },
         SECCOMP_GET_ACTION_AVAIL => {
             // seccomp(op, flags, args): flags is arg2 and args is a pointer
             // to a u32 action in arg3.  Linux requires flags == 0 and returns
@@ -12784,6 +14518,26 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
             }
             let a = u32::from_le_bytes(action);
             if seccomp_action_available(a) { 0 } else { EOPNOTSUPP as i64 }
+        }
+        SECCOMP_GET_NOTIF_SIZES => {
+            // The user-notification ABI sizes are reported truthfully even
+            // though no listener fd can be installed (NEW_LISTENER returns
+            // EOPNOTSUPP), so a caller can size its structures and then learn
+            // that delivery is unavailable.
+            if r.rsi != 0 {
+                return EINVAL as i64;
+            }
+            if r.rdx == 0 {
+                return EFAULT as i64;
+            }
+            let mut sizes = [0u8; 6];
+            sizes[0..2].copy_from_slice(&SECCOMP_NOTIF_SIZE.to_le_bytes());
+            sizes[2..4].copy_from_slice(&SECCOMP_NOTIF_RESP_SIZE.to_le_bytes());
+            sizes[4..6].copy_from_slice(&SECCOMP_DATA_STRUCT_SIZE.to_le_bytes());
+            if unsafe { write_user((*task).pml4, r.rdx, &sizes) }.is_err() {
+                return EFAULT as i64;
+            }
+            0
         }
         _ => EINVAL as i64,
     }
@@ -15219,6 +16973,7 @@ unsafe fn do_fork(
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
         seccomp_inherit(c, cur);
+        caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
@@ -15296,6 +17051,7 @@ unsafe fn do_vfork(
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
         seccomp_inherit(c, cur);
+        caps_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
@@ -16011,6 +17767,7 @@ fn sys_clone_common(
             (*child).nnp = (*cur).nnp;
             (*child).dumpable = (*cur).dumpable;
             seccomp_inherit(child, cur);
+            caps_inherit(child, cur);
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);
@@ -18228,6 +19985,28 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         }
         231 => sys_exit_group(regs),
         158 => sys_arch_prctl(regs),
+        122 => sys_setfsuid(regs),
+        123 => sys_setfsgid(regs),
+        125 => sys_capget(regs),
+        126 => sys_capset(regs),
+        248 => sys_add_key(regs),
+        249 => sys_request_key(regs),
+        250 => sys_keyctl(regs),
+        298 => sys_perf_event_open(regs),
+        321 => sys_bpf(regs),
+        323 => sys_userfaultfd(regs),
+        329 => sys_pkey_mprotect(regs),
+        330 => sys_pkey_alloc(regs),
+        331 => sys_pkey_free(regs),
+        444 => sys_landlock_create_ruleset(regs),
+        445 => sys_landlock_add_rule(regs),
+        446 => sys_landlock_restrict_self(regs),
+        447 => sys_memfd_secret(regs),
+        453 => sys_map_shadow_stack(regs),
+        459 => sys_lsm_get_self_attr(regs),
+        460 => sys_lsm_set_self_attr(regs),
+        461 => sys_lsm_list_modules(regs),
+        462 => sys_mseal(regs),
         _ => ENOSYS as i64,
         },
     };

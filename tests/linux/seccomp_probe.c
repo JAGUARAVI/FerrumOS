@@ -22,6 +22,18 @@
 #ifndef SYS_seccomp
 #define SYS_seccomp 317
 #endif
+#ifndef SECCOMP_GET_NOTIF_SIZES
+#define SECCOMP_GET_NOTIF_SIZES 3
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC
+#define SECCOMP_FILTER_FLAG_TSYNC 1
+#endif
+#ifndef SECCOMP_FILTER_FLAG_NEW_LISTENER
+#define SECCOMP_FILTER_FLAG_NEW_LISTENER 8
+#endif
+#ifndef SECCOMP_FILTER_FLAG_TSYNC_ESRCH
+#define SECCOMP_FILTER_FLAG_TSYNC_ESRCH 16
+#endif
 #ifndef SYS_getpid
 #define SYS_getpid 39
 #endif
@@ -34,6 +46,31 @@
 #ifndef SYS_write
 #define SYS_write 1
 #endif
+#ifndef SYS_capget
+#define SYS_capget 125
+#define SYS_capset 126
+#endif
+
+struct probe_cap_hdr {
+    uint32_t version;
+    int32_t pid;
+};
+struct probe_cap_data {
+    uint32_t effective;
+    uint32_t permitted;
+    uint32_t inheritable;
+};
+
+/* Clear the effective set while keeping every permitted capability. */
+static int drop_effective_caps(void) {
+    struct probe_cap_hdr h = { 0x20080522U, 0 };
+    struct probe_cap_data d[2];
+    memset(d, 0, sizeof(d));
+    d[0].permitted = 0xffffffffU;
+    d[1].permitted = 0x1ffU;
+    return (int)syscall(SYS_capset, &h, d);
+}
+
 #ifndef SYS_execve
 #define SYS_execve 59
 #endif
@@ -138,20 +175,35 @@ static int install_filter_flags(const struct sock_filter *f, unsigned short n,
 }
 
 static void test_nnp_required(void) {
+    static const struct sock_filter allow[] = {
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    /* Linux lets a task with CAP_SYS_ADMIN install a filter without NNP. */
     pid_t p = fork();
     if (p == 0) {
-        static const struct sock_filter allow[] = {
-            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
-        };
         errno = 0;
         long r = install_filter(allow, 1);
-        _exit(r == -1 && errno == EACCES ? 0 : 10);
+        _exit(r == 0 ? 0 : 9);
     }
     CHECK(p > 0, "nnp-required fork");
     if (p > 0) {
         int st = 0;
         CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0,
-              "filter install without no_new_privs is EACCES");
+              "CAP_SYS_ADMIN installs a filter without no_new_privs");
+    }
+    /* Without CAP_SYS_ADMIN in the effective set it is EACCES again. */
+    p = fork();
+    if (p == 0) {
+        if (drop_effective_caps() != 0) _exit(11);
+        errno = 0;
+        long r = install_filter(allow, 1);
+        _exit(r == -1 && errno == EACCES ? 0 : 10);
+    }
+    CHECK(p > 0, "nnp-required fork 2");
+    if (p > 0) {
+        int st = 0;
+        CHECK(waitpid(p, &st, 0) == p && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+              "filter install without no_new_privs or CAP_SYS_ADMIN is EACCES");
     }
     puts("SECCOMP-NNP-REQUIRED-OK");
 }
@@ -280,6 +332,20 @@ static void test_action_avail(void) {
     puts("SECCOMP-ACTION-OK");
 }
 
+static void test_notif_sizes(void) {
+    uint16_t sizes[3] = { 0, 0, 0 };
+    errno = 0;
+    CHECK(syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, sizes, 0, 0) == 0,
+          "GET_NOTIF_SIZES succeeds");
+    CHECK(sizes[0] == 80 && sizes[1] == 24 && sizes[2] == 64,
+          "GET_NOTIF_SIZES reports struct seccomp_notif/notif_resp/seccomp_data");
+    errno = 0;
+    CHECK(syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 1, sizes, 0, 0) == -1 &&
+              errno == EINVAL,
+          "GET_NOTIF_SIZES with flags is EINVAL");
+    puts("SECCOMP-NOTIF-SIZES-OK");
+}
+
 static void test_invalid_filter(void) {
     static const struct sock_filter allow[] = {
         BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
@@ -346,11 +412,21 @@ static void test_invalid_filter(void) {
           "bad filter pointer is EFAULT");
 
     errno = 0;
-    CHECK(install_filter_flags(allow, 1, 1) == -1 && errno == EINVAL,
-          "TSYNC flag refused with EINVAL");
-    errno = 0;
     CHECK(install_filter_flags(allow, 1, 0x40) == -1 && errno == EINVAL,
           "unknown filter flag refused with EINVAL");
+    errno = 0;
+    CHECK(install_filter_flags(allow, 1, SECCOMP_FILTER_FLAG_TSYNC_ESRCH) == -1 &&
+              errno == EINVAL,
+          "TSYNC_ESRCH without TSYNC is EINVAL");
+    errno = 0;
+    CHECK(install_filter_flags(allow, 1, SECCOMP_FILTER_FLAG_NEW_LISTENER) == -1 &&
+              errno == EOPNOTSUPP,
+          "NEW_LISTENER has no listener fd (EOPNOTSUPP)");
+    /* TSYNC is implemented: a single-threaded install shares the chain with
+     * the (only) thread of the group and succeeds. */
+    errno = 0;
+    CHECK(install_filter_flags(allow, 1, SECCOMP_FILTER_FLAG_TSYNC) == 0,
+          "TSYNC filter install succeeds");
     puts("SECCOMP-FILTER-INVALID-OK");
 }
 
@@ -640,6 +716,7 @@ int main(int argc, char **argv) {
     test_strict_kill();
     test_strict_allowed();
     test_action_avail();
+    test_notif_sizes();
     test_invalid_filter();
     test_filter_errno();
     test_filter_args();

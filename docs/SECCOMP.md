@@ -9,15 +9,35 @@ instruction pointer and six raw arguments, and cannot read user memory.
 
 ```
 seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)
-seccomp(SECCOMP_SET_MODE_FILTER, 0, &sock_fprog)
+seccomp(SECCOMP_SET_MODE_FILTER, flags, &sock_fprog)
 seccomp(SECCOMP_GET_ACTION_AVAIL, 0, &u32_action)
+seccomp(SECCOMP_GET_NOTIF_SIZES, 0, &struct seccomp_notif_sizes)
 ```
 
-`SECCOMP_SET_MODE_FILTER` requires `PR_SET_NO_NEW_PRIVS` because FerrumOS has
-no capability model; an unprivileged Linux task needs the same flag.  Every
-nonzero flag, including `SECCOMP_FILTER_FLAG_TSYNC`, is refused with
-`EINVAL` instead of being silently accepted.  TSYNC is therefore **not
-implemented**; filters are per-task and copied on write (see below).
+`SECCOMP_SET_MODE_FILTER` requires `PR_SET_NO_NEW_PRIVS` **or**
+`CAP_SYS_ADMIN` in the effective capability set, matching Linux; the gate is
+checked before the flags, so an unprivileged caller sees `EACCES` for every
+flag combination.  Every other nonzero bit is `EINVAL`.
+
+Filter flags:
+
+| flag | behaviour |
+| --- | --- |
+| `TSYNC` | real: verify every live thread shares the caller's chain and mode, then install on the whole group |
+| `TSYNC_ESRCH` | with `TSYNC`: kill a diverging thread with `SIGSYS` and continue; without `TSYNC`: `EINVAL` |
+| `NEW_LISTENER` | `EOPNOTSUPP`: there is no anonymous listener fd/notification queue |
+| `WAIT_KILLABLE_RECV` | `EOPNOTSUPP` (only meaningful with `NEW_LISTENER`) |
+| `LOG`, `SPEC_ALLOW` | accepted as hints; no audit backend and no speculative execution to filter |
+| anything else | `EINVAL` |
+
+`TSYNC` semantics are Linux's: if a sibling's chain pointer or mode differs,
+`seccomp(2)` returns that thread's TID (a positive value, not an errno) and
+installs nothing.  On success the caller's new chain is published to every
+sibling with a reference per task, and siblings that already point at it are
+left alone.  `SECCOMP_GET_NOTIF_SIZES` reports the truthful
+`struct seccomp_notif` (80), `struct seccomp_notif_resp` (24) and
+`struct seccomp_data` (64) sizes with flags 0 (`EINVAL` otherwise, `EFAULT`
+for a bad pointer), but listener descriptors are still unavailable.
 
 Strict mode keeps the Linux contract: only `read`, `write`, `_exit` and
 `rt_sigreturn` are dispatched, and any other call terminates the process
@@ -76,17 +96,27 @@ The scheduler drops a task's chain reference in `finalize_reap`.
 
 ## Test coverage
 
-`tests/linux/seccomp_probe.c` proves: no-NNP install is `EACCES`, flags and
-action availability, strict mode, `ALLOW`/`ERRNO`/`KILL_PROCESS`/`TRAP`,
-`seccomp_data.arch`, argument filters, invalid programs (length, final RET,
-jumps, offset/alignment, memory index, division by zero, opcode), bad
-pointers, TSYNC `EINVAL`, fork and exec inheritance, stacked filters and
-copy-on-write isolation.  `make test-linux` runs the probe and requires its
-`SECCOMP-*` markers.
+`tests/linux/seccomp_probe.c` proves: the `CAP_SYS_ADMIN` install gate (a
+root task installs without NNP, and `EACCES` returns once the effective
+capability is dropped), flags and action availability, `GET_NOTIF_SIZES`,
+`NEW_LISTENER`/`TSYNC_ESRCH` errors, strict mode,
+`ALLOW`/`ERRNO`/`KILL_PROCESS`/`TRAP`, `seccomp_data.arch`, argument filters,
+invalid programs (length, final RET, jumps, offset/alignment, memory index,
+division by zero, opcode), bad pointers, a successful single-threaded `TSYNC`
+install, fork and exec inheritance, stacked filters and copy-on-write
+isolation.  `tests/linux/sec_probe.c` adds the multi-threaded `TSYNC` case: a
+filter installed with `TSYNC` blocks `getppid` in a sibling thread, a later
+private install diverges, and a second `TSYNC` install returns the diverging
+thread's TID.  `make test-linux` runs both probes and requires their
+`SECCOMP-*`/`SEC-*` markers.
 
 ## Honest gaps
 
-No TSYNC, logging/audit backend, user notification/listener fd, ptrace
-tracing, speculative-store filters, `SECCOMP_GET_NOTIF_SIZES`, or
-`sock_fprog` extension beyond 4096 instructions.  Seccomp is not an LSM and
-is not integrated with namespaces, capabilities or `dumpable`.
+No user notification/listener fd (`NEW_LISTENER` is `EOPNOTSUPP`, and a
+`USER_NOTIF` action resolves to `ENOSYS`), no audit log backend, no ptrace
+tracing, no speculative-store filtering and no `sock_fprog` extension beyond
+4096 instructions.  `TSYNC_ESRCH`'s kill path is implemented but only its
+flag validation is probed (delivering `SIGSYS` to a thread would terminate
+the probe process, as it would on Linux).  Seccomp is not an LSM; it uses the
+capability state but is not integrated with namespaces, dumpable or the
+classic DAC checks.

@@ -385,6 +385,13 @@ def main() -> int:
              "-o", seccompprobe],
             check=True,
         )
+        secprobe = os.path.join(work, "secprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "sec_probe.c"),
+             "-o", secprobe],
+            check=True,
+        )
         timerprobe = os.path.join(work, "timerprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -468,6 +475,7 @@ def main() -> int:
             (nss_files, "/lib/libnss_files.so.2"),
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
+            (secprobe, "/bin/secprobe"),
             (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
             (sysfsprobe, "/bin/sysfsprobe"),
@@ -926,6 +934,7 @@ def main() -> int:
             out_sec = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out_sec)
             for marker in (b"SECCOMP-NNP-REQUIRED-OK", b"SECCOMP-FLAGS-OK",
+                           b"SECCOMP-NOTIF-SIZES-OK",
                            b"SECCOMP-NNP-INHERIT-OK",
                            b"SECCOMP-STRICT-KILL-OK",
                            b"SECCOMP-STRICT-ALLOWED-OK",
@@ -950,6 +959,27 @@ def main() -> int:
                     + out_sec.decode("utf-8", "replace")[-2400:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec):
                 failures.append("seccomp probe did not exit 0")
+
+            # Credentials, capabilities, keyrings and the honest errors for
+            # facilities this kernel does not implement.
+            q.send("linux /disk/bin/secprobe")
+            out_sec2 = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_sec2)
+            for marker in (
+                b"SEC-FSUID-OK", b"SEC-CAP-OK", b"SEC-CAP-EXEC-CHILD-OK",
+                b"SEC-CAP-EXEC-OK", b"SEC-KEY-OK", b"SEC-KEY-QUOTA-OK",
+                b"SEC-ABSENT-OK", b"SEC-SECCOMP-OK", b"SEC-PROBE-OK",
+            ):
+                if marker not in out_sec2:
+                    failures.append(
+                        "security probe: " + marker.decode() + " missing; got:\n"
+                        + out_sec2.decode("utf-8", "replace")[-2500:])
+            if b"SEC-FAIL" in out_sec2 or b"SEC-PROBE-FAILED" in out_sec2:
+                failures.append(
+                    "security probe reported a failure; got:\n"
+                    + out_sec2.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec2):
+                failures.append("security probe did not exit 0")
 
             # POSIX timers: create/settime/gettime/getoverrun/delete,
             # one-shot/interval/absolute, SIGEV_NONE, fork/exec semantics.
@@ -1266,7 +1296,8 @@ def main() -> int:
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
-    print("  PASS seccomp: no_new_privs/dumpable, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC EINVAL")
+    print("  PASS seccomp: no_new_privs/CAP_SYS_ADMIN gate, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC group install + diverged-TID")
+    print("  PASS security ABI: setfsuid/setfsgid VFS effect, capget/capset + bounding/ambient sets, keyring permissions/quota/cleanup, honest ENOSYS/EOPNOTSUPP for perf/bpf/userfaultfd/pkey/landlock/lsm/mseal/memfd_secret")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
     print("  PASS read-only /sys: class/net + block + dev/char/block + devices discovery, readlink/follow, lseek/ENOENT/EISDIR/ENOTDIR, 0444/0555/0777")

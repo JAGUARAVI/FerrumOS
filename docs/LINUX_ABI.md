@@ -244,7 +244,10 @@ magic/block counts),
 (`AT_SYMLINK_NOFOLLOW`), `statx` (`AT_SYMLINK_NOFOLLOW` and `stx_nlink`),
 `faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name, dumpable set/get,
-no_new_privs set/get), `seccomp` (strict + classic-BPF filter mode),
+no_new_privs set/get, capability bounding set read/drop, capability ambient
+raise/lower/read/clear), `setfsuid`/`setfsgid`, `capget`/`capset`,
+`add_key`/`request_key`/`keyctl`, `seccomp` (strict + classic-BPF filter
+mode + TSYNC),
 `getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
 `io_uring_setup`/`enter`/`register` (bounded shared-ring M1),
@@ -491,6 +494,121 @@ no_new_privs are tracked per task but are not yet consulted by this check.
 Proven for the self case: content is read back through the duplicate, the
 `FD_CLOEXEC` bit is set, and the error paths above are checked.
 
+### fsuid/fsgid and capability sets
+
+`setfsuid(122)`/`setfsgid(123)` change the calling **thread's** file-system
+identity, which is what the VFS checks (`kernel/src/vfs.rs` compares
+`cred.fsuid`/`cred.fsgid`).  They follow Linux's return-value contract
+exactly: the previous fsuid/fsgid is returned on success *and* on refusal,
+there is no errno path, and `(uid_t)-1` is not a valid kuid/gid so it changes
+nothing.  A change is allowed when the new id equals the current
+real/effective/saved/fs id, or when the caller has `CAP_SETUID`/`CAP_SETGID`
+in its effective set.  This is a real capability check: a task with euid 0
+that dropped `CAP_SETUID` from its effective set can no longer change its
+fsuid, and `tests/linux/sec_probe.c` proves that by opening a 0600 root file
+before and after the transition.  Unlike `setuid`/`setresuid` (which broadcast
+to the thread group through `cred::commit`), the fsuid is per-thread.
+
+`capget(125)`/`capset(126)` implement `_LINUX_CAPABILITY_VERSION_1/2/3`
+headers (one or two `__user_cap_data_struct`s), the version-0 "write back the
+preferred version" rule, and Linux's `EINVAL`-plus-rewrite for an unknown
+version.  Each thread has the five real sets — effective, permitted,
+inheritable, bounding and ambient — over the 41 capabilities Linux 6.x
+defines (`CAP_CHOWN`..`CAP_CHECKPOINT_RESTORE`).  `capget(pid)` reads another
+live Linux task with the same real/effective uid (or as root) and reports
+`ESRCH` for a missing pid; `capset` only targets the caller (`EPERM`
+otherwise).  `capset` enforces the Linux rules: effective must be a subset of
+permitted, inheritable may only grow into `P(inheritable) | P(permitted)`, and
+permitted/inheritable may not grow without `CAP_SETPCAP`; violation is
+`EPERM`.  Dropping capabilities is always allowed, and the ambient set is
+clamped when a capability leaves permitted or inheritable.
+
+The sets live beside `cred::Cred` (which stays the classic DAC structure) in
+a per-slot table validated by TID, so no security path allocates.  They are
+materialised on first use, inherited unchanged across
+`fork`/`clone`, and recomputed at `execve` exactly as a kernel without file
+capabilities does: euid 0 gets `P = E = bounding`, a non-root exec keeps only
+the ambient set, and the thread keyring is cleared (see below).  A later
+`setuid` transition is reconciled lazily against the stored euid.  The same
+state backs `PR_CAPBSET_READ`/`PR_CAPBSET_DROP` (with `CAP_SETPCAP` and
+`CAP_LAST_CAP` checks) and `PR_CAP_AMBIENT` (raise needs the capability in
+both permitted and inheritable).
+
+Honest limits: the rest of the kernel's privileged checks (mount,
+`sethostname`, chown, key admin, ...) still test `euid == 0` rather than a
+capability; there are no file capabilities, securebits, `PR_SET_KEEPCAPS`,
+user namespaces or LSM.  Ambient is modelled but only its `prctl` state is
+observable (there is no `capget` field for it).
+
+### Keyrings
+
+`add_key(248)`, `request_key(249)` and `keyctl(250)` are implemented over a
+bounded static key table (`kernel/src/linux.rs`; wire constants and the
+permission model are in `kernel/src/linux_abi/keys.rs`).  Two key types exist:
+`user` (bounded payload, readable) and `keyring` (bounded list of linked
+serials).  Unknown types return `ENODEV`, like Linux.  Each task has a real
+thread keyring, process keyring (per thread group) and session keyring (per
+POSIX session); `KEYCTL_GET_KEYRING_ID` creates them on demand and
+`KEYCTL_JOIN_SESSION_KEYRING` reuses a same-named keyring owned by the caller
+or creates one.  Possession is computed from the thread/process/session
+keyrings and their nested keyrings, and selects the possessor permission bits;
+otherwise the owner uid is compared against `fsuid`, the owner gid against
+`fsgid` and the supplementary groups, then the other bits.  The permission
+word has the real `KEY_POS_*`/`KEY_USR_*`/`KEY_GRP_*`/`KEY_OTH_*` layout with
+six bits per class; `KEYCTL_SETPERM` rejects undefined bits with `EINVAL` and
+`KEYCTL_DESCRIBE` prints Linux's `type;uid;gid;perm;description` form.
+
+Implemented commands: `GET_KEYRING_ID`, `JOIN_SESSION_KEYRING`, `UPDATE`,
+`REVOKE`, `CHOWN`, `SETPERM`, `DESCRIBE`, `CLEAR`, `LINK`, `UNLINK`, `SEARCH`,
+`READ`, `INVALIDATE`.  `add_key` updates an existing `user` key with the same
+description in place (same serial, new payload), links new keys into the
+destination keyring, and refuses keyring cycles (`EDEADLK`) and non-keyring
+destinations (`ENOTDIR`).  `keyctl_read` on a keyring returns the linked
+serials as little-endian `u32`s; a zero buffer length returns the required
+size.  Revoked and invalidated keys answer `EKEYREVOKED`/`ENOKEY`; a key with
+no remaining references is freed with its payload.
+
+Bounds: 64 keys globally, 32 keys and 16 KiB per owner uid (`EDQUOT`), a
+64-byte description, a 32767-byte payload, 32 links per keyring and a search
+depth of 8.  Cleanup is lazy but real: every key syscall reaps thread
+keyrings of dead threads (and of threads that exec'd), process keyrings whose
+thread group is gone, and session keyrings whose session has no live task;
+dropping the last reference frees the key and its payload.  A child that
+fills the uid quota and exits therefore returns its quota to the parent, which
+`tests/linux/sec_probe.c` checks.
+
+Honest limits: no `logon`/`big_key`/asymmetric/trusted/encrypted types, no
+`/sbin/request-key` upcall (an absent key is `ENOKEY`), no user, user-session,
+group, persistent or request-key-auth keyrings (`ENOKEY`), no key timeouts,
+no `KEYCTL_INSTANTIATE`/`NEGATE`/`ASSUME_AUTHORITY`/`GET_SECURITY`/
+`CAPABILITIES` (they return `EOPNOTSUPP`, the keyctl error for an unsupported
+command).  The session keyring is keyed by session id, so a `JOIN` in one
+process is visible to other processes of the same session (Linux keeps it
+per-cred); process and thread keyrings are not inherited across `fork` (Linux
+shares them through the cred).
+
+### Absent facilities return the Linux error
+
+These calls are explicitly classified instead of falling through to a generic
+path, and each returns the error a Linux kernel built without that facility
+uses.  None of them fakes success or allocates a descriptor:
+
+| syscall | error | reason |
+| --- | --- | --- |
+| `perf_event_open(298)` | `ENOSYS` | no PMU driver, perf counters or ring buffer |
+| `bpf(321)` | `ENOSYS` | no verifier, interpreter or map implementation |
+| `userfaultfd(323)` | `ENOSYS` | no userfault object or fault queue |
+| `pkey_mprotect/pkey_alloc/pkey_free(329-331)` | `ENOSYS` | `CR4.PKE` is never enabled, there are no per-VMA key bits and PKRU is not context-switched |
+| `landlock_create_ruleset/add_rule/restrict_self(444-446)` | `ENOSYS` | no LSM hook framework or ruleset object |
+| `memfd_secret(447)` | `ENOSYS` | no secret-memory pool |
+| `map_shadow_stack(453)` | `EOPNOTSUPP` | no CET user shadow stack (the error Linux returns when the CPU lacks CET) |
+| `lsm_get_self_attr/set_self_attr/list_modules(459-461)` | `ENOSYS` | no LSM infrastructure |
+| `mseal(462)` | `ENOSYS` | the VMA model has no seal bit and `mprotect`/`munmap` do not consult one |
+
+`tests/linux/sec_probe.c` asserts the exact errno for every row, so a future
+implementation that silently accepted one of these calls would fail the
+suite.
+
 ### Sandbox flags and seccomp
 
 `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` sets a real per-task flag that is
@@ -507,17 +625,28 @@ the 64-byte `seccomp_data`, 16-word scratch memory).  `ALLOW`, `ERRNO`,
 `KILL_PROCESS`, `KILL_THREAD`, `TRAP`, `TRACE` (ENOSYS without a tracer),
 `LOG` (allow, no audit backend) and `USER_NOTIF` (ENOSYS) are decoded; the
 most restrictive action wins.  A filter install requires
-`PR_SET_NO_NEW_PRIVS` because there is no capability model.  Chains are
-refcounted, inherited by fork/vfork/clone and preserved across exec, with
-copy-on-write nodes so a child install cannot change the parent.  Every
-nonzero flag (including `SECCOMP_FILTER_FLAG_TSYNC`) returns `EINVAL`;
-TSYNC, listener fds, logging and ptrace integration are absent.
-`SECCOMP_GET_ACTION_AVAIL` accepts flags 0 and a user pointer to a `u32`
-action via arg3, returning 0 for the enforced actions and `EOPNOTSUPP` for
-anything else (`EINVAL` for nonzero flags, `EFAULT` for a bad pointer).
-`tests/linux/seccomp_probe.c` covers flags, fork/exec inheritance, strict
-mode, BPF allow/errno/kill/trap, arch/argument checks, stacked filters,
-copy-on-write isolation and invalid programs.  See `docs/SECCOMP.md`.
+`PR_SET_NO_NEW_PRIVS` **or** `CAP_SYS_ADMIN` in the effective set, exactly
+like Linux.  Chains are refcounted, inherited by fork/vfork/clone and
+preserved across exec, with copy-on-write nodes so a child install cannot
+change the parent.  `SECCOMP_FILTER_FLAG_TSYNC` is implemented: the install
+verifies that every live thread of the group already shares the caller's
+chain and mode, returns the diverging thread's TID (not an errno) when one
+does not, and publishes the new chain to all of them.  `TSYNC_ESRCH` is
+accepted with `TSYNC` and kills the diverging thread with `SIGSYS`.
+`NEW_LISTENER` has no listener-fd backend and returns `EOPNOTSUPP`, and a
+`USER_NOTIF` action on a filter installed without a listener still resolves
+the syscall to `ENOSYS` (the Linux behaviour).  `LOG` and `SPEC_ALLOW` are
+accepted as hints (there is no audit backend and no speculative execution to
+filter).  `SECCOMP_GET_ACTION_AVAIL` accepts flags 0 and a user pointer to a
+`u32` action via arg3, returning 0 for the enforced actions and `EOPNOTSUPP`
+for anything else (`EINVAL` for nonzero flags, `EFAULT` for a bad pointer).
+`SECCOMP_GET_NOTIF_SIZES` reports the real 80/24/64-byte structure sizes, so
+a caller can size its buffers before learning that listener fds are
+unavailable.  `tests/linux/seccomp_probe.c` and `tests/linux/sec_probe.c`
+cover flags, fork/exec inheritance, strict mode, BPF allow/errno/kill/trap,
+arch/argument checks, stacked filters, copy-on-write isolation, invalid
+programs, the CAP_SYS_ADMIN gate, TSYNC group install and the diverged-TID
+return.  See `docs/SECCOMP.md`.
 
 ### POSIX timers
 
@@ -897,7 +1026,7 @@ The browser stack does not run, so none of this is a Firefox parity claim.
 Ordered by what blocks real applications first:
 
 1. **seccomp maturity** — classic-BPF `SECCOMP_SET_MODE_FILTER`, strict
-   mode and per-task filter chains exist (see `docs/SECCOMP.md`), but TSYNC,
+   mode, per-task filter chains and `TSYNC` exist (see `docs/SECCOMP.md`), but
    user notification/listener fds, an audit log, ptrace tracing and
    speculative-store filtering are absent.  Firefox/Chromium sandboxes also
    need namespaces: bounded mount/UTS/PID/IPC namespaces exist, but user,
