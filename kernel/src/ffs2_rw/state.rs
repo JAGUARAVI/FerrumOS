@@ -22,10 +22,11 @@ use ffs2_core::free_space::FreeExtent;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_free_key,
-    decode_inode_key, decode_refcount_key, make_directory_key, make_extent_key, make_inode_key,
-    TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
-    TREE_SNAPSHOT,
+    decode_inode_key, decode_refcount_key, decode_xattr_key, make_directory_key,
+    make_extent_key, make_inode_key, make_xattr_key, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
+    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT, TREE_XATTR,
 };
+use ffs2_core::xattr::{decode_record, XATTR_RECORD_MAX};
 use ffs2_core::refcount::Refcount;
 use ffs2_core::snapshot::{
     collect_live_pins, list_records, SnapshotRecord, SNAPSHOT_STATE_LIVE,
@@ -39,7 +40,7 @@ use super::free_map::{AllocPolicy, FreeSpaceMap};
 use super::tree::{self, Change, TreeOps};
 use super::{
     metadata_reserve, WError, WResult, MAX_CHECKSUM_BLOCKS, MAX_DIRENTS, MAX_EXTENTS,
-    MAX_FREE_RANGES, MAX_INODES, MAX_REFCOUNT_BLOCKS, MAX_TREE_NODES,
+    MAX_FREE_RANGES, MAX_INODES, MAX_REFCOUNT_BLOCKS, MAX_TREE_NODES, MAX_XATTRS,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +66,29 @@ impl DirKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct XattrKey {
+    pub ino: u64,
+    pub namespace: u8,
+    pub name: Vec<u8>,
+}
+
+impl XattrKey {
+    pub fn new(ino: u64, namespace: u8, name: &[u8]) -> Self {
+        Self {
+            ino,
+            namespace,
+            name: name.to_vec(),
+        }
+    }
+
+    pub fn key_bytes(&self) -> WResult<Vec<u8>> {
+        let mut buf = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let n = make_xattr_key(self.ino, self.namespace, &self.name, &mut buf)?;
+        Ok(buf[..n].to_vec())
+    }
+}
+
 pub struct Writer {
     pub sb: Superblock,
     pub roots: TreeRoots,
@@ -72,6 +96,8 @@ pub struct Writer {
     pub inodes: BTreeMap<u64, Inode>,
     pub extents: BTreeMap<(u64, u64), Extent>,
     pub dirs: BTreeMap<DirKey, DirEntry>,
+    /// On-disk xattr value records, keyed exactly like tree 4.
+    pub xattrs: BTreeMap<XattrKey, Vec<u8>>,
     /// Blocks allocatable by the current transaction.
     pub free: FreeSpaceMap,
     /// Blocks freed by this transaction; not allocatable until commit lands.
@@ -83,6 +109,7 @@ pub struct Writer {
     pub dirty_inodes: BTreeSet<u64>,
     pub dirty_extents: BTreeSet<(u64, u64)>,
     pub dirty_dirs: BTreeSet<DirKey>,
+    pub dirty_xattrs: BTreeSet<XattrKey>,
     /// Tree 8 root (present once a snapshot exists) and its decoded records.
     pub snapshot: Option<TreeRoot>,
     pub snapshots: BTreeMap<u64, SnapshotRecord>,
@@ -196,6 +223,30 @@ impl Writer {
             Ok(())
         })?;
 
+        let mut xattrs: BTreeMap<XattrKey, Vec<u8>> = BTreeMap::new();
+        if let Some(xattr_root) = roots.xattr {
+            btree::iterate(dev, TREE_XATTR, &xattr_root, seed, &mut |key, value| {
+                let (ino, namespace, name) = decode_xattr_key(key)?;
+                if !inodes.contains_key(&ino) {
+                    return Err(ffs2_core::Error::Corrupt("xattr for missing inode"));
+                }
+                if value.len() > XATTR_RECORD_MAX {
+                    return Err(ffs2_core::Error::Corrupt(
+                        "xattr record exceeds the format limit",
+                    ));
+                }
+                decode_record(seed, value)?;
+                let key = XattrKey::new(ino, namespace, name);
+                if xattrs.insert(key, value.to_vec()).is_some() {
+                    return Err(ffs2_core::Error::DuplicateKey);
+                }
+                if xattrs.len() > MAX_XATTRS {
+                    return Err(ffs2_core::Error::NoSpace);
+                }
+                Ok(())
+            })?;
+        }
+
         let mut free_extents: Vec<FreeExtent> = Vec::new();
         btree::iterate(dev, TREE_FREE, &roots.free, seed, &mut |key, value| {
             let _ = decode_free_key(key)?;
@@ -303,6 +354,27 @@ impl Writer {
             }
             tree_blocks.insert(id, blocks);
         }
+        if let Some(xattr_root) = roots.xattr {
+            let mut blocks = Vec::new();
+            tree::collect_node_blocks(
+                dev,
+                TREE_XATTR,
+                &xattr_root,
+                seed,
+                backup_start,
+                sb.generation,
+                &mut blocks,
+            )?;
+            if blocks.len() > MAX_TREE_NODES {
+                return Err(WError::Unsupported);
+            }
+            for b in &blocks {
+                if !all_nodes.insert(*b) {
+                    return Err(WError::Corrupt);
+                }
+            }
+            tree_blocks.insert(TREE_XATTR, blocks);
+        }
 
         // Tree 8 is optional.  Load its records and every block the snapshot
         // graph pins before validating the refcount/checksum accounting.
@@ -374,6 +446,7 @@ impl Writer {
             inodes,
             extents,
             dirs,
+            xattrs,
             free,
             pending_free: FreeSpaceMap::new(),
             refs,
@@ -383,6 +456,7 @@ impl Writer {
             dirty_inodes: BTreeSet::new(),
             dirty_extents: BTreeSet::new(),
             dirty_dirs: BTreeSet::new(),
+            dirty_xattrs: BTreeSet::new(),
             snapshot: roots.snapshot,
             snapshots,
             dirty_snapshots: BTreeSet::new(),
@@ -489,6 +563,24 @@ impl Writer {
             }
         }
 
+        // Xattrs name live inodes; ACL values must decode and agree with the
+        // mode permission class, and a default ACL is directory-only.
+        for (key, record) in &self.xattrs {
+            let inode = self.inodes.get(&key.ino).ok_or(WError::Corrupt)?;
+            let value = decode_record(self.seed(), record).map_err(|_| WError::Corrupt)?;
+            if let Some(kind) = ffs2_core::xattr::acl_kind(key.namespace, &key.name) {
+                let acl = ffs2_core::acl::PosixAcl::decode(value).map_err(|_| WError::Corrupt)?;
+                if kind == ffs2_core::acl::AclKind::Access
+                    && (inode.mode & 0o777) != acl.mode_perm_bits() as u32
+                {
+                    return Err(WError::Corrupt);
+                }
+                if kind == ffs2_core::acl::AclKind::Default && !inode.is_dir() {
+                    return Err(WError::Corrupt);
+                }
+            }
+        }
+
         // Refcounts are authoritative and must match exactly.  A pinned block
         // is still allocated but is not reachable from the live roots, so it
         // contributes one allocation reference without changing a live block's
@@ -583,6 +675,7 @@ impl Writer {
         self.dirty_inodes.len()
             + self.dirty_extents.len()
             + self.dirty_dirs.len()
+            + self.dirty_xattrs.len()
             + self.dirty_snapshots.len()
     }
 
@@ -750,6 +843,10 @@ impl Writer {
         self.dirty_dirs.insert(key);
     }
 
+    pub fn touch_xattr(&mut self, key: XattrKey) {
+        self.dirty_xattrs.insert(key);
+    }
+
     pub fn inode_changes(&self) -> WResult<Vec<Change>> {
         let seed = self.seed();
         let mut out = Vec::new();
@@ -801,6 +898,26 @@ impl Writer {
         Ok(out)
     }
 
+    pub fn xattr_changes(&self) -> WResult<Vec<Change>> {
+        let mut out = Vec::new();
+        for key in &self.dirty_xattrs {
+            let k = key.key_bytes()?;
+            match self.xattrs.get(key) {
+                Some(value) => out.push(Change::Put(k, value.clone())),
+                None => out.push(Change::Del(k)),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn xattrs_for(&self, ino: u64) -> Vec<(XattrKey, Vec<u8>)> {
+        self.xattrs
+            .range(XattrKey::new(ino, 0, &[])..)
+            .take_while(|(k, _)| k.ino == ino)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn sort_changes(tree_id: u8, changes: &mut [Change]) {
         changes.sort_by(|a, b| cmp_keys(tree_id, a.key(), b.key()));
     }
@@ -809,6 +926,7 @@ impl Writer {
         self.dirty_inodes.clear();
         self.dirty_extents.clear();
         self.dirty_dirs.clear();
+        self.dirty_xattrs.clear();
         self.dirty_snapshots.clear();
     }
 

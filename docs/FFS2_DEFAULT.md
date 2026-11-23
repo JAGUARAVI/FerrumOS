@@ -207,6 +207,8 @@ Exact numbers, hashes and command timings are in
   metadata.
 * **Host writer snapshots.** `ffs2-write` refuses snapshot volumes; the host
   reader and fsck can read them.
-* **No new on-disk format.** FFS2 remains format version 2; existing
-  host-created and kernel-written images are unaffected.  Only the kernel VFS
-  width and the build-time partition payload changed.
+* **Optional tree 4 (xattrs).** FFS2 remains format version 2; existing
+  images (bit-identical mkfs fixture included) mount unchanged.  The first
+  xattr commit adds a tree-4 root and `FFX1` value records; `fsck.ffs2`
+  validates them.  Values are limited to 2048 bytes and ACL permission
+  enforcement is partial (see `docs/FFS2_KERNEL.md`).

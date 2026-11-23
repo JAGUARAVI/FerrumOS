@@ -734,6 +734,8 @@ test-ffs2: $(BIOS_IMG) ffs2-tools
 	@set -eu; python3 tests/fs/ffs2_mount_test.py
 	@echo "== FerrumFS2 kernel read-write + COW crash test"
 	@set -eu; python3 tests/fs/ffs2_rw_test.py
+	@echo "== FerrumFS2 xattr + POSIX ACL test (Linux ABI, crash, corruption)"
+	@set -eu; python3 tests/fs/ffs2_xattr_test.py
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
 

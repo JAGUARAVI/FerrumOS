@@ -1539,6 +1539,120 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
     }
 }
 
+fn split_xattr_name(full: &[u8]) -> Result<(u8, &[u8]), Error> {
+    ffs2_core::xattr::split_full_name(full).map_err(|_| Error::Invalid)
+}
+
+/// Read one xattr. The return value is the full value length; `out` receives
+/// as much as fits. `None` means the name is absent.
+pub fn xattr_get(
+    mount: u8,
+    id: u64,
+    full_name: &[u8],
+    out: &mut [u8],
+) -> Result<Option<usize>, Error> {
+    let (namespace, name) = split_xattr_name(full_name)?;
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.xattr_get(id, namespace, name, out),
+            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+/// Iterate xattrs of one object. The callback sees the full `namespace.name`
+/// spelling and the decoded value bytes; the return value is the item count.
+pub fn xattr_list<F>(mount: u8, id: u64, f: &mut F) -> Result<usize, Error>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<(), Error>,
+{
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => {
+                let mut full = [0u8; ffs2_core::xattr::XATTR_FULL_NAME_MAX];
+                let mut err = None;
+                let n = fs.xattr_list(id, &mut |namespace, name, value| {
+                    let n = match ffs2_core::xattr::full_name(namespace, name, &mut full) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            err = Some(Error::Corrupt);
+                            return Ok(());
+                        }
+                    };
+                    if let Err(e) = f(&full[..n], value) {
+                        err = Some(e);
+                    }
+                    Ok(())
+                })?;
+                if let Some(e) = err {
+                    return Err(e);
+                }
+                Ok(n)
+            }
+            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+pub fn xattr_set(
+    mount: u8,
+    id: u64,
+    full_name: &[u8],
+    value: &[u8],
+    flags: u32,
+) -> Result<(), Error> {
+    if flags & !(1 | 2) != 0 {
+        return Err(Error::Invalid);
+    }
+    let (namespace, name) = split_xattr_name(full_name)?;
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
+            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
+pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
+    let (namespace, name) = split_xattr_name(full_name)?;
+    let _g = MOUNT_LOCK.lock();
+    unsafe {
+        let m = mnt_get(mount as usize).ok_or(Error::NotMounted)?;
+        if !m.used || m.kind == FsKind::Mem {
+            return Err(Error::NotMounted);
+        }
+        if !m.rw {
+            return Err(Error::ReadOnly);
+        }
+        match &mut m.fs {
+            FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
+            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::None => Err(Error::NotMounted),
+        }
+    }
+}
+
 /// Update access/modification timestamps on a mounted object.  `atime` and
 /// `mtime` are resolved by the driver with the current wall clock.  Drivers
 /// that cannot persist a field still accept the call and document the lossy

@@ -17,8 +17,16 @@ FFS2 files are limited by free space and the bounded writer metadata caps, not
 by a 256 MiB format ceiling.  `make test-largefile` writes, fsyncs, re-reads
 and host-verifies a 300 MiB file, exercises snapshot COW and reclamation.
 
+Extended attributes are now stored end to end: tree 4 value records carry a
+versioned FFX1 header and an inner CRC32C, the VFS has get/set/list/remove
+entry points, and Linux xattr syscalls 188..199 are wired.  The Linux
+`system.posix_acl_access`/`default` payloads are validated, access ACLs update
+the inode mode class, default ACLs are inherited on create/mkdir, and a chmod
+updates an attached access ACL in the same COW transaction.  ACL *permission
+enforcement* on every open is still partial; see "ACLs and xattrs" below.
+
 Still absent: rollback/writable snapshots, host snapshot creation and host
-write-back of snapshot volumes, ACLs/xattrs/quotas, fallocate block
+write-back of snapshot volumes, quota enforcement, fallocate block
 preallocation, mmap/page cache, fsck repair and orphan cleanup.  The VFS
 `mmap` path still has a separate 256 MiB per-map limit.  A write mount
 refuses a volume it cannot validate; it never downgrades silently to
@@ -37,7 +45,7 @@ of the next COW transaction; see `docs/CREDENTIALS.md`.
 | Snapshot transactions | `kernel/src/ffs2_rw/snapshot.rs`, `ffs2/core/src/snapshot.rs` | O(1) record capture, mark-and-sweep delete, transitive pin walk |
 | Mount table | `kernel/src/mount.rs` | `FsKind::FerrumFs2`, `FsImpl::Ffs2`, per-mount rw flag, snapshot label, `write_file`/`write_file_at`/`truncate_file`/`create_entry`/`remove_entry`/`rename` |
 | Shell | `kernel/src/shell.rs` | `mount ... -t ffs2`, `mount ffs2 ata1s@snap /mnt ro`, `ffs2write`, `ffs2trunc`, `ffs2stat`, `ffs2snap create\|list\|delete`, `ffs2crash` test hook |
-| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_snapshot_test.py`, `tests/fs/largefile_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix; M2 lifecycle, remount, host-reader and crash/torn-ring matrix; >256 MiB streaming + snapshot COW |
+| Tests | `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_xattr_test.py`, `tests/fs/ffs2_snapshot_test.py`, `tests/fs/largefile_test.py` | A32 read-only matrix; M1 write + host cross-check + power-cut matrix; xattr/POSIX-ACL Linux-ABI probe, value corruption, truncation and xattr-commit crash matrix; M2 lifecycle, remount, host-reader and crash/torn-ring matrix; >256 MiB streaming + snapshot COW |
 
 The wrapper is a path dependency in `kernel/Cargo.toml`:
 
@@ -215,6 +223,36 @@ deferred-free set realized by this commit, `ms` is TSC-measured.)
 The VFS calls one transaction per mutation.  A failed operation before commit
 is discarded by reloading the published state; an I/O failure during commit
 marks the mount write-failed and refuses further writes until remount.
+
+## Extended attributes and POSIX ACLs
+
+Tree 4 is optional; its key is `(ino u64, namespace u8, name_len u16, name)`
+and an empty volume has no tree-4 root.  Each value is an `FFX1` record:
+magic `0x31584646`, `version=1`, zero flags, `value_len <= 2048`, a seeded
+CRC32C of the value bytes, then the bytes.  The B-tree node CRC and the inner
+value CRC are both checked on read; `fsck.ffs2` also checks the key namespace
+and that the inode exists.
+
+* **Write/COW.** The first xattr builds tree 4 from the in-memory item set; a
+  later change path-copies it; removing the last xattr frees its nodes and
+  removes the root entry in the same commit as the inode/dir changes.  The
+  xattr tree blocks enter the same refcount/checksum/free-tree accounting as
+  every other metadata tree and are pinned by snapshots.
+* **VFS/Linux ABI.** `kernel/src/vfs.rs` exposes get/list/set/remove; the Linux
+  dispatch wires 188..199 (`setxattr`, `lsetxattr`, `fsetxattr`, `getxattr`,
+  `lgetxattr`, `fgetxattr`, `listxattr`, `llistxattr`, `flistxattr`,
+  `removexattr`, `lremovexattr`, `fremovexattr`).  `XATTR_CREATE` and
+  `XATTR_REPLACE` are enforced; a missing name is `ENODATA`; values over 2048
+  bytes are `ERANGE`.  `trusted.*` and `security.*` are root-only; non-ACL
+  `system.*` writes are root-only; `user.*` writes require owner or root.
+* **ACLs.** `system.posix_acl_access` and `system.posix_acl_default` use the
+  Linux v2 encoding.  Setting an access ACL updates the inode's mode class;
+  `chmod` rewrites the access ACL's user/mask/other entries in the same COW
+  transaction; setting a default ACL requires a directory.  `create`/`mkdir`
+  read the parent default ACL, clamp the requested mode, store the child's
+  access ACL and (for a directory) copy the default ACL.  ACL **permission
+  evaluation on open** remains mode-class based; named users/groups are stored
+  and returned but not consulted by every VFS check yet.
 
 ## Persistent snapshots (M2)
 
@@ -429,8 +467,20 @@ A38 USB storage, GPT and RTC/NTP):
   deleted.  Pinning is conservative: it retains every block reachable from a
   captured tree, not a per-block born-generation filter.  The host writer
   refuses snapshot volumes, and the host tools can read but not create them.
-* **ACLs/xattrs/quotas** are not enforced or written.  Classic DAC permissions
-  are: inode `mode`/`uid`/`gid` are stored by the A28 inode codec, returned by
+* **ACLs/xattrs:** tree 4 is implemented (`FFX1` value records, inner CRC32C,
+  `XATTR_VALUE_MAX=2048`, namespaces `user`/`trusted`/`system`/`security`) and
+  is committed through the same COW path as inodes/directories.  The VFS
+  exposes get/list/set/remove and Linux syscalls 188..199, including the
+  `l*`/`f*` forms and `XATTR_CREATE`/`XATTR_REPLACE`.  `system.posix_acl_access`
+  and `system.posix_acl_default` use the Linux v2 encoding; access ACLs update
+  the mode class, chmod rewrites the access ACL in the same transaction, and
+  create/mkdir apply a parent default ACL (requested mode clamps the ACL, and a
+  new directory also inherits the default ACL).  **Gap:** open/read/write
+  permission checks still evaluate the mode class only; a named-user/
+  named-group ACL is stored and mode-synced but not consulted for every
+  operation.  `trusted`/`security` are root-only and non-ACL `system` names are
+  root-only for writes.  Quotas are not enforced.  Classic DAC permissions are:
+  inode `mode`/`uid`/`gid` are stored by the A28 inode codec, returned by
   `stat`, checked by the VFS and updated by `chmod`/`chown` through the COW
   writer.  The 16-group supplementary list and setuid transition rules are
   kernel credential state, not part of the FFS2 format.

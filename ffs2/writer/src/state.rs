@@ -22,11 +22,13 @@ use ffs2_core::free_space::FreeExtent;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_free_key,
-    decode_inode_key, decode_refcount_key, make_directory_key, make_extent_key, make_inode_key,
-    TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT,
+    decode_inode_key, decode_refcount_key, decode_xattr_key, make_directory_key,
+    make_extent_key, make_inode_key, make_xattr_key, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
+    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_XATTR,
 };
 use ffs2_core::refcount::Refcount;
 use ffs2_core::superblock::{Superblock, BACKUP_RESERVE_BLOCKS, LOW_RESERVED_BLOCKS};
+use ffs2_core::xattr::{decode_record, XATTR_RECORD_MAX};
 use ffs2_core::volume::{load_tree_roots, scan_superblock_slots, TreeRoots, Volume};
 
 use crate::error::{WResult, WriteError};
@@ -57,6 +59,29 @@ impl DirKey {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct XattrKey {
+    pub ino: u64,
+    pub namespace: u8,
+    pub name: Vec<u8>,
+}
+
+impl XattrKey {
+    pub fn new(ino: u64, namespace: u8, name: &[u8]) -> Self {
+        Self {
+            ino,
+            namespace,
+            name: name.to_vec(),
+        }
+    }
+
+    pub fn key_bytes(&self) -> WResult<Vec<u8>> {
+        let mut buf = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let n = make_xattr_key(self.ino, self.namespace, &self.name, &mut buf)?;
+        Ok(buf[..n].to_vec())
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     pub sb: Superblock,
@@ -65,6 +90,8 @@ pub struct State {
     pub inodes: BTreeMap<u64, Inode>,
     pub extents: BTreeMap<(u64, u64), Extent>,
     pub dirs: BTreeMap<DirKey, DirEntry>,
+    /// On-disk xattr value records, keyed exactly like tree 4.
+    pub xattrs: BTreeMap<XattrKey, Vec<u8>>,
     /// Blocks allocatable by the current transaction.
     pub free: FreeSpaceMap,
     /// Blocks freed by the current transaction; not allocatable until commit.
@@ -77,6 +104,7 @@ pub struct State {
     pub dirty_inodes: BTreeSet<u64>,
     pub dirty_extents: BTreeSet<(u64, u64)>,
     pub dirty_dirs: BTreeSet<DirKey>,
+    pub dirty_xattrs: BTreeSet<XattrKey>,
     pub tree_blocks: BTreeMap<u8, Vec<u64>>,
     pub policy: AllocPolicy,
     pub metadata_reserve: u64,
@@ -140,6 +168,25 @@ impl State {
             Ok(())
         })?;
 
+        let mut xattrs = BTreeMap::new();
+        if let Some(root) = roots.xattr {
+            btree::iterate(dev, TREE_XATTR, &root, seed, &mut |key, value| {
+                let (ino, namespace, name) = decode_xattr_key(key)?;
+                if !inodes.contains_key(&ino) {
+                    return Err(Error::Corrupt("xattr for missing inode"));
+                }
+                if value.len() > XATTR_RECORD_MAX {
+                    return Err(Error::Corrupt("xattr record exceeds the format limit"));
+                }
+                decode_record(seed, value)?;
+                let key = XattrKey::new(ino, namespace, name);
+                if xattrs.insert(key, value.to_vec()).is_some() {
+                    return Err(Error::DuplicateKey);
+                }
+                Ok(())
+            })?;
+        }
+
         let mut free_extents = Vec::new();
         btree::iterate(dev, TREE_FREE, &roots.free, seed, &mut |key, value| {
             let (_group, _len, _start) = decode_free_key(key)?;
@@ -189,6 +236,11 @@ impl State {
             tree::collect_node_blocks(dev, id, &root, seed, &mut blocks)?;
             tree_blocks.insert(id, blocks);
         }
+        if let Some(root) = roots.xattr {
+            let mut blocks = Vec::new();
+            tree::collect_node_blocks(dev, TREE_XATTR, &root, seed, &mut blocks)?;
+            tree_blocks.insert(TREE_XATTR, blocks);
+        }
 
         let used_inodes: BTreeSet<u64> = inodes.keys().copied().collect();
         let max_ino = inodes.keys().next_back().copied().unwrap_or(0);
@@ -205,6 +257,7 @@ impl State {
             inodes,
             extents,
             dirs,
+            xattrs,
             free,
             pending_free: FreeSpaceMap::new(),
             refs,
@@ -215,6 +268,7 @@ impl State {
             dirty_inodes: BTreeSet::new(),
             dirty_extents: BTreeSet::new(),
             dirty_dirs: BTreeSet::new(),
+            dirty_xattrs: BTreeSet::new(),
             tree_blocks,
             policy,
             metadata_reserve,
@@ -428,8 +482,15 @@ impl State {
         self.dirty_dirs.insert(key);
     }
 
+    pub fn touch_xattr(&mut self, key: XattrKey) {
+        self.dirty_xattrs.insert(key);
+    }
+
     pub fn dirty_count(&self) -> usize {
-        self.dirty_inodes.len() + self.dirty_extents.len() + self.dirty_dirs.len()
+        self.dirty_inodes.len()
+            + self.dirty_extents.len()
+            + self.dirty_dirs.len()
+            + self.dirty_xattrs.len()
     }
 
     pub fn inode_changes(&self) -> WResult<Vec<Change>> {
@@ -483,6 +544,26 @@ impl State {
         Ok(out)
     }
 
+    pub fn xattr_changes(&self) -> WResult<Vec<Change>> {
+        let mut out = Vec::new();
+        for key in &self.dirty_xattrs {
+            let k = key.key_bytes()?;
+            match self.xattrs.get(key) {
+                Some(value) => out.push(Change::Put(k, value.clone())),
+                None => out.push(Change::Del(k)),
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn xattrs_for(&self, ino: u64) -> Vec<(XattrKey, Vec<u8>)> {
+        self.xattrs
+            .range(XattrKey::new(ino, 0, &[])..)
+            .take_while(|(k, _)| k.ino == ino)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
     pub fn sort_changes(tree_id: u8, changes: &mut [Change]) {
         changes.sort_by(|a, b| cmp_keys(tree_id, a.key(), b.key()));
     }
@@ -491,6 +572,7 @@ impl State {
         self.dirty_inodes.clear();
         self.dirty_extents.clear();
         self.dirty_dirs.clear();
+        self.dirty_xattrs.clear();
     }
 
     pub fn extents_for(&self, ino: u64) -> Vec<(u64, Extent)> {
@@ -560,6 +642,17 @@ impl State {
         ] {
             let mut blocks = Vec::new();
             tree::collect_node_blocks(dev, id, &root, self.seed(), &mut blocks)?;
+            for b in blocks {
+                if refs.insert(b, 1).is_some() {
+                    return Err(WriteError::Corrupt(
+                        "tree block is referenced by more than one tree".into(),
+                    ));
+                }
+            }
+        }
+        if let Some(root) = self.roots.xattr {
+            let mut blocks = Vec::new();
+            tree::collect_node_blocks(dev, TREE_XATTR, &root, self.seed(), &mut blocks)?;
             for b in blocks {
                 if refs.insert(b, 1).is_some() {
                     return Err(WriteError::Corrupt(

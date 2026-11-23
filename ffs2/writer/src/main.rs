@@ -42,6 +42,14 @@ impl From<WriteError> for AppError {
 
 type AppResult<T> = core::result::Result<T, AppError>;
 
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 fn usage() -> &'static str {
     "usage: ffs2-write --image IMAGE [--repair-ring] [--batch N] [--quiet] [--script FILE]\n\
      \n\
@@ -57,6 +65,8 @@ fn usage() -> &'static str {
        unlink PATH | rmdir PATH\n\
        rename SRC DST [replace|noreplace]\n\
        link SRC DST | reflink SRC DST | symlink TARGET PATH\n\
+       setxattr PATH NAME VALUE|@FILE [create|replace]\n\
+       getxattr PATH NAME | listxattr PATH | removexattr PATH NAME\n\
        stat PATH | ls PATH | statfs | dump | verify | repair-refcounts\n\
        snapshot NAME                   (refused: format-reserved)\n\
      \n\
@@ -340,6 +350,46 @@ impl Runner {
             "snapshot" => {
                 let n = arg("name")?;
                 self.writer.snapshot(n)?;
+            }
+            "setxattr" => {
+                let p = arg("path")?;
+                let name = arg("name")?;
+                let raw = arg("value")?;
+                let value = match raw.strip_prefix('@') {
+                    Some(host) => std::fs::read(host)
+                        .map_err(|e| format!("setxattr: cannot read {host}: {e}"))?,
+                    None => raw.as_bytes().to_vec(),
+                };
+                let flags = match parts.next() {
+                    Some("create") => ffs2_writer::ops::XATTR_CREATE,
+                    Some("replace") => ffs2_writer::ops::XATTR_REPLACE,
+                    Some(other) => {
+                        return Err(format!("setxattr: unknown flag {other}").into())
+                    }
+                    None => 0,
+                };
+                self.writer.setxattr(p, name, &value, flags)?;
+                self.after_mutation()?;
+            }
+            "getxattr" => {
+                let p = arg("path")?;
+                let name = arg("name")?;
+                match self.writer.getxattr(p, name)? {
+                    Some(value) => println!("{name}: {} bytes hex {}", value.len(), hex(&value)),
+                    None => return Err(format!("getxattr: {name}: not found").into()),
+                }
+            }
+            "listxattr" => {
+                let p = arg("path")?;
+                for (name, value) in self.writer.listxattr(p)? {
+                    println!("{name}\t{}\t{}", value.len(), hex(&value));
+                }
+            }
+            "removexattr" => {
+                let p = arg("path")?;
+                let name = arg("name")?;
+                self.writer.removexattr(p, name)?;
+                self.after_mutation()?;
             }
             "stat" => {
                 let p = arg("path")?;

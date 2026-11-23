@@ -30,7 +30,7 @@ use crate::snapshot::{
 };
 use crate::superblock::{Superblock, BACKUP_RESERVE_BLOCKS, LOW_RESERVED_BLOCKS};
 use crate::xattr::{
-    acl_name, XattrRef, XATTR_VALUE_MAX, XATTR_NS_SYSTEM,
+    acl_name, decode_record, XattrRef, XATTR_NS_SYSTEM, XATTR_RECORD_MAX,
 };
 
 pub const OPTIONAL_TREES: [u8; 4] = [TREE_XATTR, TREE_SNAPSHOT, TREE_ORPHAN, TREE_QUOTA];
@@ -317,21 +317,22 @@ impl<'a, D: BlockDevice> MetadataView<'a, D> {
         };
         let mut key = [0u8; crate::key::MAX_KEY_LEN];
         let klen = make_xattr_key(ino, namespace, name, &mut key)?;
-        let mut value = [0u8; XATTR_VALUE_MAX];
+        let mut record = [0u8; XATTR_RECORD_MAX];
         match btree::get(
             self.dev,
             TREE_XATTR,
             &root,
             &key[..klen],
-            &mut value,
+            &mut record,
             self.sb.checksum_seed,
         )? {
             Some(n) => {
-                if out.len() < n {
+                let value = decode_record(self.sb.checksum_seed, &record[..n])?;
+                if out.len() < value.len() {
                     return Err(Error::NoSpace);
                 }
-                out[..n].copy_from_slice(&value[..n]);
-                Ok(Some(n))
+                out[..value.len()].copy_from_slice(value);
+                Ok(Some(value.len()))
             }
             None => Ok(None),
         }
@@ -352,6 +353,7 @@ impl<'a, D: BlockDevice> MetadataView<'a, D> {
             if item_ino != ino {
                 return Ok(());
             }
+            let value = decode_record(seed, value)?;
             f(XattrRef {
                 ino: item_ino,
                 namespace,

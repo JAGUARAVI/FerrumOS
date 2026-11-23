@@ -390,6 +390,114 @@ pub fn check_path_access(path: &str, want: u8) -> Result<(), Error> {
     check_node_access(idx, want)
 }
 
+// ---------------------------------------------------------------------------
+// Extended attributes
+// ---------------------------------------------------------------------------
+
+/// Linux xattr namespace policy. `system.posix_acl_*` is owner-or-root for
+/// mutation; `trusted`/`security` and non-ACL `system` names are root-only;
+/// `user` names follow the owner-or-root rule used by `perm::check_setxattr`.
+fn xattr_policy(idx: u16, full_name: &[u8], write: bool) -> Result<(), Error> {
+    use ffs2_core::key::{XATTR_NS_SECURITY, XATTR_NS_SYSTEM, XATTR_NS_TRUSTED, XATTR_NS_USER};
+    let (namespace, name) = ffs2_core::xattr::split_full_name(full_name)
+        .map_err(|_| Error::Invalid)?;
+    let cred = crate::cred::current();
+    let st = stat_info(idx).ok_or(Error::NotFound)?;
+    match namespace {
+        XATTR_NS_TRUSTED | XATTR_NS_SECURITY => {
+            if !cred.is_root() {
+                return Err(Error::Perm);
+            }
+        }
+        XATTR_NS_SYSTEM => {
+            let acl = ffs2_core::xattr::acl_kind(namespace, name).is_some();
+            if write && !acl && !cred.is_root() {
+                return Err(Error::Perm);
+            }
+            if write && acl && !cred.is_root() && cred.euid != st.uid {
+                return Err(Error::Perm);
+            }
+        }
+        XATTR_NS_USER => {
+            if write && !cred.is_root() && cred.euid != st.uid {
+                return Err(Error::Perm);
+            }
+        }
+        _ => return Err(Error::Invalid),
+    }
+    Ok(())
+}
+
+fn xattr_mount(idx: u16) -> Result<u8, Error> {
+    match node(idx) {
+        Some(n) if n.mount_id != 0 && n.dev == 0 => Ok(n.mount_id),
+        Some(_) => Err(Error::Unsupported),
+        None => Err(Error::NotFound),
+    }
+}
+
+/// Read an xattr by its full `namespace.name` spelling. Returns the full
+/// length even when `out` is shorter; `None` means the name is absent.
+pub fn xattr_get(idx: u16, full_name: &[u8], out: &mut [u8]) -> Result<Option<usize>, Error> {
+    xattr_policy(idx, full_name, false)?;
+    let m = xattr_mount(idx)?;
+    let n = node(idx).ok_or(Error::NotFound)?;
+    mount::xattr_get(m, n.file_id, full_name, out)
+}
+
+/// Iterate xattrs with the full name and decoded value.
+pub fn xattr_list<F>(idx: u16, f: &mut F) -> Result<usize, Error>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<(), Error>,
+{
+    // Names are not known before iteration. The mount layer enforces the
+    // namespace on set, and list/get of trusted/security names remain readable
+    // only to the caller that can see the inode; per-name filtering happens
+    // below by re-checking each candidate.
+    let m = xattr_mount(idx)?;
+    let n = node(idx).ok_or(Error::NotFound)?;
+    let cred = crate::cred::current();
+    let mut count = 0usize;
+    mount::xattr_list(m, n.file_id, &mut |full, value| {
+        let (namespace, _) =
+            ffs2_core::xattr::split_full_name(full).map_err(|_| Error::Corrupt)?;
+        if matches!(
+            namespace,
+            ffs2_core::key::XATTR_NS_TRUSTED | ffs2_core::key::XATTR_NS_SECURITY
+        ) && !cred.is_root()
+        {
+            return Ok(());
+        }
+        f(full, value)?;
+        count += 1;
+        Ok(())
+    })
+    .map(|_| count)
+}
+
+pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result<(), Error> {
+    xattr_policy(idx, full_name, true)?;
+    let m = xattr_mount(idx)?;
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if !is_dir(idx) {
+        if let Ok((namespace, name)) = ffs2_core::xattr::split_full_name(full_name) {
+            if ffs2_core::xattr::acl_kind(namespace, name)
+                == Some(ffs2_core::acl::AclKind::Default)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+    }
+    mount::xattr_set(m, n.file_id, full_name, value, flags)
+}
+
+pub fn xattr_remove(idx: u16, full_name: &[u8]) -> Result<(), Error> {
+    xattr_policy(idx, full_name, true)?;
+    let m = xattr_mount(idx)?;
+    let n = node(idx).ok_or(Error::NotFound)?;
+    mount::xattr_remove(m, n.file_id, full_name)
+}
+
 /// Update the cached in-memory node metadata after a successful filesystem
 /// write.  Also refreshes any duplicate cache entries for the same object.
 unsafe fn cache_set_meta(mount_id: u8, file_id: u64, mode: u16, uid: u32, gid: u32) {

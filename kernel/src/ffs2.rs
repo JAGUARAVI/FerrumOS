@@ -92,6 +92,49 @@ pub fn map_werror(e: WError) -> Error {
     }
 }
 
+fn acl_value_get(
+    w: &Ffs2Writer,
+    ino: u64,
+    kind: ffs2_core::acl::AclKind,
+) -> ffs2_rw::WResult<Option<ffs2_core::acl::PosixAcl>> {
+    let name = ffs2_core::xattr::acl_name(kind);
+    let Some(value) = w.xattr_get(ino, ffs2_core::key::XATTR_NS_SYSTEM, name)? else {
+        return Ok(None);
+    };
+    Ok(Some(ffs2_core::acl::PosixAcl::decode(&value)?))
+}
+
+fn acl_access_get(
+    w: &Ffs2Writer,
+    ino: u64,
+) -> ffs2_rw::WResult<Option<ffs2_core::acl::PosixAcl>> {
+    acl_value_get(w, ino, ffs2_core::acl::AclKind::Access)
+}
+
+fn default_acl_get(
+    w: &Ffs2Writer,
+    ino: u64,
+) -> ffs2_rw::WResult<Option<ffs2_core::acl::PosixAcl>> {
+    acl_value_get(w, ino, ffs2_core::acl::AclKind::Default)
+}
+
+fn set_acl_xattr(
+    w: &mut Ffs2Writer,
+    ino: u64,
+    kind: ffs2_core::acl::AclKind,
+    acl: &ffs2_core::acl::PosixAcl,
+) -> ffs2_rw::WResult<()> {
+    let mut encoded = [0u8; ffs2_core::acl::ACL_XATTR_MAX_SIZE];
+    let n = acl.encode(&mut encoded)?;
+    w.xattr_set(
+        ino,
+        ffs2_core::key::XATTR_NS_SYSTEM,
+        ffs2_core::xattr::acl_name(kind),
+        &encoded[..n],
+        0,
+    )
+}
+
 fn blk_code(e: crate::block::BlockError) -> i32 {    match e {
         crate::block::BlockError::Io => 5,
         crate::block::BlockError::OutOfRange => 34,
@@ -388,6 +431,7 @@ impl Fs2 {
             free: view.tree_root(5).ok_or(Error::Corrupt)?,
             checksum: view.tree_root(6).ok_or(Error::Corrupt)?,
             refcount: view.tree_root(7).ok_or(Error::Corrupt)?,
+            xattr: view.tree_root(4),
             snapshot: view.tree_root(8),
         };
         let root = view
@@ -529,11 +573,28 @@ impl Fs2 {
         gid: u32,
     ) -> Result<u64, Error> {
         self.with_writer(|w, _dev| {
-            if is_dir {
-                w.mkdir_meta(parent, name, mode, uid, gid)
+            // Linux default-ACL inheritance: when the parent has a default
+            // ACL, the child's access ACL is that ACL clamped by the requested
+            // mode, and a new directory also inherits the default ACL. This is
+            // one COW transaction with the create.
+            let parent_default = default_acl_get(w, parent)?;
+            let inherit = ffs2_core::acl::inherit(
+                parent_default.as_ref(),
+                mode as u16,
+                is_dir,
+            )?;
+            let ino = if is_dir {
+                w.mkdir_meta(parent, name, inherit.mode as u32, uid, gid)?
             } else {
-                w.create_meta(parent, name, mode, uid, gid)
+                w.create_meta(parent, name, inherit.mode as u32, uid, gid)?
+            };
+            if let Some(acl) = inherit.access {
+                set_acl_xattr(w, ino, ffs2_core::acl::AclKind::Access, &acl)?;
             }
+            if let Some(acl) = inherit.default {
+                set_acl_xattr(w, ino, ffs2_core::acl::AclKind::Default, &acl)?;
+            }
+            Ok(ino)
         })
     }
 
@@ -583,9 +644,143 @@ impl Fs2 {
 
     /// Change permission bits and ownership.  The writer rebuilds the inode
     /// record (which carries the A28 mode/uid/gid codec) in the next COW
-    /// transaction, so snapshots retain the previous metadata.
+    /// transaction, so snapshots retain the previous metadata. When an access
+    /// ACL is present, its user/group/other class (and mask) is updated with
+    /// the mode in the same transaction, matching Linux `posix_acl_chmod`.
     pub fn set_meta(&mut self, ino: u64, mode: u32, uid: u32, gid: u32) -> Result<(), Error> {
-        self.with_writer(|w, _dev| w.set_meta(ino, mode, uid, gid))
+        self.with_writer(|w, _dev| {
+            let acl = acl_access_get(w, ino)?;
+            w.set_meta(ino, mode, uid, gid)?;
+            if let Some(acl) = acl {
+                let updated = acl.with_mode(mode as u16)?;
+                let mut encoded = [0u8; ffs2_core::acl::ACL_XATTR_MAX_SIZE];
+                let n = updated.encode(&mut encoded)?;
+                w.xattr_set(
+                    ino,
+                    ffs2_core::key::XATTR_NS_SYSTEM,
+                    ffs2_core::xattr::XATTR_NAME_POSIX_ACL_ACCESS,
+                    &encoded[..n],
+                    0,
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Read one xattr value. The returned length is the full value length even
+    /// when `out` is shorter; VFS/Linux callers use an empty buffer to probe
+    /// the required size and then a sized buffer for the actual read.
+    pub fn xattr_get(
+        &mut self,
+        ino: u64,
+        namespace: u8,
+        name: &[u8],
+        out: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        if self.writer.is_some() && !self.write_failed {
+            let w = self.writer.as_ref().unwrap();
+            let value = w.xattr_get(ino, namespace, name).map_err(map_werror)?;
+            return Ok(value.map(|value| {
+                let n = value.len().min(out.len());
+                out[..n].copy_from_slice(&value[..n]);
+                value.len()
+            }));
+        }
+        let Some(root) = self.roots.xattr else {
+            return Ok(None);
+        };
+        let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
+        let klen = ffs2_core::key::make_xattr_key(ino, namespace, name, &mut key)
+            .map_err(map_error)?;
+        let mut record = [0u8; ffs2_core::xattr::XATTR_RECORD_MAX];
+        match btree::get(
+            &mut self.dev,
+            ffs2_core::key::TREE_XATTR,
+            &root,
+            &key[..klen],
+            &mut record,
+            self.sb.checksum_seed,
+        )
+        .map_err(map_error)?
+        {
+            Some(n) => {
+                let value = ffs2_core::xattr::decode_record(self.sb.checksum_seed, &record[..n])
+                    .map_err(map_error)?;
+                let copy = value.len().min(out.len());
+                out[..copy].copy_from_slice(&value[..copy]);
+                Ok(Some(value.len()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Iterate xattrs of one inode. The callback gets `(namespace, name,
+    /// value)`; return the item count.
+    pub fn xattr_list<F>(&mut self, ino: u64, f: &mut F) -> Result<usize, Error>
+    where
+        F: FnMut(u8, &[u8], &[u8]) -> Result<(), Error>,
+    {
+        if self.writer.is_some() && !self.write_failed {
+            let w = self.writer.as_ref().unwrap();
+            let mut count = 0usize;
+            let mut err = None;
+            w.xattr_list(ino, &mut |namespace, name, value| {
+                if let Err(e) = f(namespace, name, value) {
+                    err = Some(e);
+                }
+                Ok(())
+            })
+            .map_err(map_werror)?;
+            if let Some(e) = err {
+                return Err(e);
+            }
+            // Count separately so a callback error does not change the total.
+            let w = self.writer.as_ref().unwrap();
+            count += w.xattrs_for(ino).len();
+            return Ok(count);
+        }
+        let Some(root) = self.roots.xattr else {
+            return Ok(0);
+        };
+        let seed = self.sb.checksum_seed;
+        let mut count = 0usize;
+        let mut err = None;
+        btree::iterate(&mut self.dev, ffs2_core::key::TREE_XATTR, &root, seed, &mut |key, value| {
+            if err.is_some() {
+                return Ok(());
+            }
+            let (item_ino, namespace, name) =
+                ffs2_core::key::decode_xattr_key(key)?;
+            if item_ino != ino {
+                return Ok(());
+            }
+            let value = ffs2_core::xattr::decode_record(seed, value)?;
+            if let Err(e) = f(namespace, name, value) {
+                err = Some(e);
+            }
+            count += 1;
+            Ok(())
+        })
+        .map_err(map_error)?;
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(count)
+    }
+
+    pub fn xattr_set(
+        &mut self,
+        ino: u64,
+        namespace: u8,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.xattr_set(ino, namespace, name, value, flags))
+    }
+
+    pub fn xattr_remove(&mut self, ino: u64, namespace: u8, name: &[u8]) -> Result<(), Error> {
+        self.with_writer(|w, _dev| w.xattr_remove(ino, namespace, name))
     }
 
     /// Set atime/mtime (nanoseconds, `None` preserves the field) and stamp
@@ -886,6 +1081,36 @@ impl Fs2 {
                         });
                     }
                     let _ = decode_refcount_key(key)?;
+                    Ok(())
+                },
+            )
+            .map_err(map_error)?;
+        }
+
+        if let Some(root) = self.roots.xattr {
+            btree::iterate(
+                &mut self.dev,
+                ffs2_core::key::TREE_XATTR,
+                &root,
+                seed,
+                &mut |key, value| {
+                    let (ino, namespace, name) =
+                        ffs2_core::key::decode_xattr_key(key)?;
+                    if ino == 0 {
+                        return Err(FfsError::Corrupt("xattr inode 0"));
+                    }
+                    if value.len() > ffs2_core::xattr::XATTR_RECORD_MAX {
+                        return Err(FfsError::Corrupt("xattr record too large"));
+                    }
+                    let payload =
+                        ffs2_core::xattr::decode_record(seed, value)?;
+                    if let Some(kind) =
+                        ffs2_core::xattr::acl_kind(namespace, name)
+                    {
+                        let acl = ffs2_core::acl::PosixAcl::decode(payload)?;
+                        let _ = kind;
+                        let _ = acl;
+                    }
                     Ok(())
                 },
             )

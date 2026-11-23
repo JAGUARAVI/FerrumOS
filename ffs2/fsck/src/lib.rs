@@ -21,8 +21,9 @@ use ffs2_core::host::FileDevice;
 use ffs2_core::inode::{Inode, INODE_RECORD_SIZE};
 use ffs2_core::key::{
     cmp_keys, decode_checksum_key, decode_directory_key, decode_extent_key, decode_inode_key,
-    decode_root_key, decode_snapshot_key, tree_name, TREE_CHECKSUM, TREE_DIRECTORY, TREE_EXTENT,
-    TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
+    decode_root_key, decode_snapshot_key, decode_xattr_key, tree_name, TREE_CHECKSUM,
+    TREE_DIRECTORY, TREE_EXTENT, TREE_FREE, TREE_INODE, TREE_REFCOUNT, TREE_ROOT, TREE_SNAPSHOT,
+    TREE_XATTR,
 };
 use ffs2_core::mem::MemDevice;
 use ffs2_core::node::NodeView;
@@ -34,6 +35,8 @@ use ffs2_core::snapshot::{
 use ffs2_core::superblock::{
     Superblock, BACKUP_RESERVE_BLOCKS, FLAG_CLEAN, FLAG_ERROR, LOW_RESERVED_BLOCKS, PRIMARY_SLOTS,
 };
+use ffs2_core::xattr::{acl_kind, decode_record, XATTR_RECORD_MAX};
+use ffs2_core::acl::PosixAcl;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
@@ -63,6 +66,7 @@ pub struct Summary {
     pub refcounts: usize,
     pub checksums: usize,
     pub snapshots: usize,
+    pub xattrs: usize,
 }
 
 impl Summary {
@@ -98,11 +102,11 @@ impl Summary {
             ));
         }
         out.push(format!(
-            "fsck.ffs2: trees: root inode extent directory free checksum refcount ({} tree blocks)",
+            "fsck.ffs2: trees: root inode extent directory free checksum refcount xattr ({} tree blocks)",
             self.tree_blocks
         ));
         out.push(format!(
-            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}, snapshots {}",
+            "fsck.ffs2: inodes {}, directories {}, extents {}, data blocks {}, free blocks {}, refcounts {}, checksums {}, snapshots {}, xattrs {}",
             self.inodes,
             self.directories,
             self.extents,
@@ -110,7 +114,8 @@ impl Summary {
             self.free_blocks,
             self.refcounts,
             self.checksums,
-            self.snapshots
+            self.snapshots,
+            self.xattrs
         ));
         out.push("fsck.ffs2: clean".to_string());
         out
@@ -566,6 +571,7 @@ fn check_device<D: BlockDevice>(
                 | TREE_FREE
                 | TREE_CHECKSUM
                 | TREE_REFCOUNT
+                | TREE_XATTR
                 | TREE_SNAPSHOT
         ) {
             return err(format!("root tree lists unsupported tree id {id}"));
@@ -593,7 +599,6 @@ fn check_device<D: BlockDevice>(
             return err(format!("root tree is missing tree {id} ({})", tree_name(id)));
         }
     }
-
     let mut tree_items: HashMap<u8, Vec<Item>> = HashMap::new();
     for id in [
         TREE_INODE,
@@ -614,6 +619,18 @@ fn check_device<D: BlockDevice>(
             &mut tree_blocks,
         )?;
         tree_items.insert(id, items);
+    }
+    if let Some(entry) = roots.get(&TREE_XATTR).copied() {
+        let items = walk_tree(
+            dev,
+            &ctx,
+            TREE_XATTR,
+            entry.root,
+            entry.generation,
+            &mut visited,
+            &mut tree_blocks,
+        )?;
+        tree_items.insert(TREE_XATTR, items);
     }
 
     // ---- snapshots --------------------------------------------------------
@@ -1003,6 +1020,50 @@ fn check_device<D: BlockDevice>(
         }
     }
 
+    // ---- xattr tree -------------------------------------------------------
+    // Tree 4 is optional. Every key must name a live inode, every value must
+    // be a version-1 FFX1 record whose length and CRC agree, and every ACL
+    // value must decode as the Linux v2 encoding. A default ACL is legal only
+    // on a directory.
+    let mut xattr_count = 0usize;
+    if let Some(items) = tree_items.get(&TREE_XATTR) {
+        for (key, value) in items {
+            let (ino, namespace, name) = decode_xattr_key(key)
+                .map_err(|e| CheckError(format!("xattr key: {e}")))?;
+            let inode = match inodes.get(&ino) {
+                Some(inode) => inode,
+                None => return err(format!("xattr for missing inode {ino}")),
+            };
+            if value.len() > XATTR_RECORD_MAX {
+                return err(format!(
+                    "xattr ino {ino} namespace {namespace}: record size {} exceeds the format limit",
+                    value.len()
+                ));
+            }
+            let payload = decode_record(ctx.seed, value)
+                .map_err(|e| CheckError(format!("xattr ino {ino}: {e}")))?;
+            if let Some(kind) = acl_kind(namespace, name) {
+                let acl = PosixAcl::decode(payload)
+                    .map_err(|e| CheckError(format!("ACL ino {ino}: {e}")))?;
+                // Linux keeps the mode permission class in sync with the
+                // access ACL. A default ACL does not contribute mode bits.
+                if kind == ffs2_core::acl::AclKind::Access
+                    && (inode.mode & 0o777) != acl.mode_perm_bits() as u32
+                {
+                    return err(format!(
+                        "ACL ino {ino}: mode bits 0o{:o} disagree with ACL-derived 0o{:o}",
+                        inode.mode & 0o777,
+                        acl.mode_perm_bits()
+                    ));
+                }
+                if kind == ffs2_core::acl::AclKind::Default && !inode.is_dir() {
+                    return err(format!("default ACL on non-directory inode {ino}"));
+                }
+            }
+            xattr_count += 1;
+        }
+    }
+
     // ---- free tree --------------------------------------------------------
     let mut free: Vec<FreeExtent> = Vec::new();
     for (key, value) in &tree_items[&TREE_FREE] {
@@ -1290,6 +1351,7 @@ fn check_device<D: BlockDevice>(
         refcounts: refcounts.len(),
         checksums: checksum_items.len(),
         snapshots: snapshot_records.len(),
+        xattrs: xattr_count,
     })
 }
 

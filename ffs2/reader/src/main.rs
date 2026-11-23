@@ -13,9 +13,10 @@ use ffs2_core::extent::Extent;
 use ffs2_core::host::FileDevice;
 use ffs2_core::inode::Inode;
 use ffs2_core::key::{
-    decode_checksum_key, decode_extent_key, decode_root_key, TREE_CHECKSUM, TREE_EXTENT,
-    TREE_ROOT,
+    decode_checksum_key, decode_extent_key, decode_root_key, decode_xattr_key,
+    TREE_CHECKSUM, TREE_EXTENT, TREE_ROOT, TREE_XATTR,
 };
+use ffs2_core::xattr;
 use ffs2_core::root::RootEntry;
 use ffs2_core::snapshot::{list_records, SnapshotRecord, SnapshotView};
 use ffs2_core::superblock::{FLAG_CLEAN, FLAG_ERROR, FLAG_READ_ONLY};
@@ -65,6 +66,7 @@ fn usage() -> &'static str {
        ls [PATH]             list a directory (default /)\n\
        cat PATH              write file bytes to stdout\n\
        stat PATH             print inode fields\n\
+       xattr PATH            list extended attributes and values\n\
        extents PATH          list extents for a file\n\
        tree                  list root-tree entries\n\
        hash NAME             print the volume's directory hash for NAME\n\
@@ -200,14 +202,18 @@ fn print_super(image: &str, vol: &Volume<'_, FileDevice>) -> AppResult<()> {
     }
     println!("flags: 0x{:x} {}", sb.flags, flags.join(","));
     println!(
-        "trees: root={} inode={} extent={} dir={} free={} checksum={} refcount={}",
+        "trees: root={} inode={} extent={} dir={} free={} checksum={} refcount={} xattr={}",
         sb.root_tree,
         vol.roots.inode.block,
         vol.roots.extent.block,
         vol.roots.directory.block,
         vol.roots.free.block,
         vol.roots.checksum.block,
-        vol.roots.refcount.block
+        vol.roots.refcount.block,
+        vol.roots
+            .xattr
+            .map(|r| r.block.to_string())
+            .unwrap_or_else(|| "-".to_string())
     );
     if vol.read_only_hint() {
         println!("warning: unknown read-only feature bits are set");
@@ -682,6 +688,46 @@ fn view_stat<D: BlockDevice>(
     Ok(())
 }
 
+fn print_xattrs<D: BlockDevice>(
+    vol: &mut Volume<'_, D>,
+    path: &str,
+) -> AppResult<()> {
+    let ino = resolve(vol, path)?;
+    let root = match vol.roots.xattr {
+        Some(root) => root,
+        None => {
+            println!("xattrs ino {ino}: none");
+            return Ok(());
+        }
+    };
+    let seed = vol.sb.checksum_seed;
+    let mut count = 0usize;
+    let mut rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    btree::iterate(vol.dev, TREE_XATTR, &root, seed, &mut |key, value| {
+        let (key_ino, namespace, name) = decode_xattr_key(key)?;
+        if key_ino != ino {
+            return Ok(());
+        }
+        let value = xattr::decode_record(seed, value)?;
+        let mut full = [0u8; xattr::XATTR_FULL_NAME_MAX];
+        let n = xattr::full_name(namespace, name, &mut full)?;
+        rows.push((full[..n].to_vec(), value.to_vec()));
+        count += 1;
+        Ok(())
+    })?;
+    println!("xattrs ino {ino}: {count}");
+    for (name, value) in rows {
+        let name = core::str::from_utf8(&name)
+            .map_err(|_| "xattr name is not UTF-8")?;
+        let mut hex = String::with_capacity(value.len() * 2);
+        for b in &value {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        println!("{name}\t{}\t{hex}", value.len());
+    }
+    Ok(())
+}
+
 fn run() -> AppResult<()> {
     let (image, snapshot, command, arg) = parse()?;
     let mut dev = FileDevice::open_read(&image).map_err(|e| format!("cannot open {image}: {e}"))?;
@@ -732,6 +778,10 @@ fn run() -> AppResult<()> {
         "stat" => {
             let path = arg.ok_or("stat needs a path")?;
             print_stat(&mut vol, &path)
+        }
+        "xattr" => {
+            let path = arg.ok_or("xattr needs a path")?;
+            print_xattrs(&mut vol, &path)
         }
         "extents" => {
             let path = arg.ok_or("extents needs a path")?;

@@ -4981,6 +4981,297 @@ unsafe fn path_is_pty(path: &str) -> bool {
     false
 }
 
+const ENODATA: i32 = -61;
+const XATTR_CREATE: u32 = 1;
+const XATTR_REPLACE: u32 = 2;
+const XATTR_NAME_MAX: usize = 255;
+const XATTR_VALUE_MAX: usize = 2048;
+
+fn xattr_errno(e: crate::mount::Error) -> i64 {
+    match e {
+        crate::mount::Error::NotFound => ENODATA as i64,
+        crate::mount::Error::NoSpace => ERANGE as i64,
+        other => crate::mount::errno(other),
+    }
+}
+
+unsafe fn xattr_path_index(
+    pml4: u64,
+    ptr: u64,
+    follow: bool,
+) -> Result<u16, i64> {
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = read_at_path(pml4, AT_FDCWD, ptr, &mut raw)?;
+    let Ok(path) = core::str::from_utf8(path_str(&raw, n)) else {
+        return Err(EINVAL as i64);
+    };
+    let r = if follow {
+        crate::vfs::lookup_result(path)
+    } else {
+        crate::vfs::lookup_nofollow_result(path)
+    };
+    r.map_err(|e| crate::mount::errno(e))
+}
+
+unsafe fn xattr_name(
+    pml4: u64,
+    ptr: u64,
+) -> Result<([u8; XATTR_NAME_MAX], usize), i64> {
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); XATTR_NAME_MAX + 1];
+    let n = read_cstr(pml4, ptr, &mut raw).map_err(|e| e as i64)?;
+    if n == 0 {
+        return Err(EINVAL as i64);
+    }
+    if n > XATTR_NAME_MAX {
+        return Err(ERANGE as i64);
+    }
+    let mut out = [0u8; XATTR_NAME_MAX];
+    out[..n].copy_from_slice(path_str(&raw, n));
+    Ok((out, n))
+}
+
+unsafe fn xattr_fd(fd: i32) -> Result<u16, i64> {
+    let open = fd_open(fd);
+    if open.is_null() {
+        return Err(EBADF as i64);
+    }
+    let kind = (*open).kind;
+    let node = (*open).node;
+    fdtable::open_put(open);
+    if kind != crate::pipe::FD_FILE {
+        return Err(EBADF as i64);
+    }
+    Ok(node)
+}
+
+unsafe fn xattr_read_value(
+    pml4: u64,
+    ptr: u64,
+    size: u64,
+) -> Result<([u8; XATTR_VALUE_MAX], usize), i64> {
+    if size > XATTR_VALUE_MAX as u64 {
+        return Err(ERANGE as i64);
+    }
+    let mut value = [0u8; XATTR_VALUE_MAX];
+    let n = size as usize;
+    if n > 0 {
+        copy_from_user(pml4, ptr, &mut value[..n]).map_err(|e| e as i64)?;
+    }
+    Ok((value, n))
+}
+
+fn sys_setxattr_common(r: &LinuxRegs, follow: bool) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index(pml4, r.rdi, follow) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (value, value_len) = match unsafe { xattr_read_value(pml4, r.rdx, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_set(idx, &name[..name_len], &value[..value_len], r.r8 as u32) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
+fn sys_getxattr_common(r: &LinuxRegs, follow: bool) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index(pml4, r.rdi, follow) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut value = [0u8; XATTR_VALUE_MAX];
+    let n = match crate::vfs::xattr_get(idx, &name[..name_len], &mut value) {
+        Ok(Some(n)) => n,
+        Ok(None) => return ENODATA as i64,
+        Err(e) => return xattr_errno(e),
+    };
+    let size = r.r10 as usize;
+    if size == 0 {
+        return n as i64;
+    }
+    if size < n {
+        return ERANGE as i64;
+    }
+    if unsafe { write_user(pml4, r.rdx, &value[..n]) }.is_err() {
+        return EFAULT as i64;
+    }
+    n as i64
+}
+
+fn sys_listxattr_common(r: &LinuxRegs, follow: bool) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index(pml4, r.rdi, follow) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let mut total = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        total = total.saturating_add(full.len() + 1);
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    let size = r.rdx as usize;
+    if size == 0 {
+        return total as i64;
+    }
+    if size < total {
+        return ERANGE as i64;
+    }
+    let mut out = match try_zeroed_vec(total) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let mut off = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        if off + full.len() + 1 > out.len() {
+            return Err(crate::mount::Error::NoSpace);
+        }
+        out[off..off + full.len()].copy_from_slice(full);
+        off += full.len() + 1;
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    if unsafe { write_user(pml4, r.rsi, &out[..off]) }.is_err() {
+        return EFAULT as i64;
+    }
+    off as i64
+}
+
+fn sys_removexattr_common(r: &LinuxRegs, follow: bool) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index(pml4, r.rdi, follow) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_remove(idx, &name[..name_len]) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
+fn sys_fsetxattr(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_fd(r.rdi as i32) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (value, value_len) = match unsafe { xattr_read_value(pml4, r.rdx, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_set(idx, &name[..name_len], &value[..value_len], r.r8 as u32) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
+fn sys_fgetxattr(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_fd(r.rdi as i32) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let mut value = [0u8; XATTR_VALUE_MAX];
+    let n = match crate::vfs::xattr_get(idx, &name[..name_len], &mut value) {
+        Ok(Some(n)) => n,
+        Ok(None) => return ENODATA as i64,
+        Err(e) => return xattr_errno(e),
+    };
+    let size = r.r10 as usize;
+    if size == 0 {
+        return n as i64;
+    }
+    if size < n {
+        return ERANGE as i64;
+    }
+    if unsafe { write_user(pml4, r.rdx, &value[..n]) }.is_err() {
+        return EFAULT as i64;
+    }
+    n as i64
+}
+
+fn sys_flistxattr(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_fd(r.rdi as i32) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let mut total = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        total = total.saturating_add(full.len() + 1);
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    let size = r.rdx as usize;
+    if size == 0 {
+        return total as i64;
+    }
+    if size < total {
+        return ERANGE as i64;
+    }
+    let mut out = match try_zeroed_vec(total) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let mut off = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        if off + full.len() + 1 > out.len() {
+            return Err(crate::mount::Error::NoSpace);
+        }
+        out[off..off + full.len()].copy_from_slice(full);
+        off += full.len() + 1;
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    if unsafe { write_user(pml4, r.rsi, &out[..off]) }.is_err() {
+        return EFAULT as i64;
+    }
+    off as i64
+}
+
+fn sys_fremovexattr(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_fd(r.rdi as i32) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.rsi) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_remove(idx, &name[..name_len]) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
 fn sys_chmod(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -13029,6 +13320,18 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         124 => sys_getsid(regs),
         131 => sys_sigaltstack(regs),
         186 => sched::current_tid() as i64, // gettid
+        188 => sys_setxattr_common(regs, true),
+        189 => sys_setxattr_common(regs, false),
+        190 => sys_fsetxattr(regs),
+        191 => sys_getxattr_common(regs, true),
+        192 => sys_getxattr_common(regs, false),
+        193 => sys_fgetxattr(regs),
+        194 => sys_listxattr_common(regs, true),
+        195 => sys_listxattr_common(regs, false),
+        196 => sys_flistxattr(regs),
+        197 => sys_removexattr_common(regs, true),
+        198 => sys_removexattr_common(regs, false),
+        199 => sys_fremovexattr(regs),
         202 => sys_futex(regs),
         203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
