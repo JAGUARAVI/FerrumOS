@@ -1,8 +1,10 @@
-# FerrumOS Wayland gate G6: minimal `wl_shm` compositor core
+# FerrumOS Wayland: bounded `wl_shm` + `wl_data_device_manager` core
 
 This document describes the **bounded `wl_shm` compositor core** in
-`user/wayland/` and the wire-level client in `tests/wayland/wl_shm_client.c`.
-It is an honest minimal Wayland wire implementation, not a desktop.
+`user/wayland/` and the wire-level clients in `tests/wayland/`.  The core now
+also implements a real `wl_data_device_manager` version 3 M1: selection
+offers, pipe-backed clipboard transfers and drag-and-drop with data offers.
+It is still a minimal Wayland wire implementation, not a desktop.
 
 **It is not Weston, Sway, Hyprland, GNOME, KDE, GTK or X11.** The compositor
 does not link libwayland, libdrm, libinput, libxkbcommon, GBM/EGL/GLES/Vulkan;
@@ -106,6 +108,10 @@ payload and oversized message are protocol errors: the server sends
 | `xdg_positioner` | 1 | `destroy` and all `set_*` requests accepted/validated; positioning is not applied to toplevels |
 | `xdg_surface` | 1 | `destroy`, `get_toplevel`, `set_window_geometry`, `ack_configure`; `configure` |
 | `xdg_toplevel` | 1 | `destroy`, `set_parent`, `set_title`, `set_app_id`, `show_window_menu`, `move`, `resize`, `set_max_size`, `set_min_size`, `set_maximized`, `unset_maximized`, `set_fullscreen`, `unset_fullscreen`, `set_minimized`; `configure`, `close` |
+| `wl_data_device_manager` | 3 | `create_data_source`, `get_data_device`; `dnd_action` enum values copy/move/ask |
+| `wl_data_source` | 3 | `offer`, `destroy`, `set_actions`; `target`, `send`, `cancelled`, `dnd_drop_performed`, `dnd_finished`, `action` |
+| `wl_data_device` | 3 | `start_drag`, `set_selection`, `release`; `data_offer`, `enter`, `leave`, `motion`, `drop`, `selection` |
+| `wl_data_offer` | 3 | `accept`, `receive`, `destroy`, `finish`, `set_actions`; `offer`, `source_actions`, `action` |
 
 `xdg_surface.get_popup` is deliberately rejected with an implementation
 error: subsurfaces/popups are not implemented.
@@ -124,6 +130,45 @@ error: subsurfaces/popups are not implemented.
   policy behind those states.
 * `set_title`/`set_app_id` are stored and logged. ESC on a focused toplevel
   sends `xdg_toplevel.close`.
+
+## Clipboard and drag-and-drop M1
+
+The previous implementation created inert `wl_data_source`/`wl_data_device`
+objects so GTK4 could bind the global.  That is replaced by real payload
+routing:
+
+* A `wl_data_source` stores its offered MIME types (16 maximum, 255 bytes
+  each) and, for DnD, its `copy|move|ask` action mask.  `set_actions` is
+  accepted once and only before the source is used for selection or a drag.
+* `wl_data_device.set_selection(source, serial)` records the selection.  The
+  compositor sends `wl_data_device.data_offer` + `wl_data_offer.offer` +
+  `wl_data_device.selection` to the data device of the keyboard-focused
+  client, and re-sends the current selection when that client next receives
+  keyboard focus.  Cleared/replaced selections mark old offers inactive; a
+  stale offer is an `invalid_offer` protocol error if used.
+* `wl_data_offer.receive(mime, fd)` removes the fd from the request and
+  forwards it as `wl_data_source.send(mime, fd)` to the source client.  The
+  compositor never reads or synthesizes clipboard bytes; the source writes
+  into the requesting client's pipe and closes it, and the receiver reads to
+  EOF.  Unknown MIME types, inactive offers and missing/unknown sources are
+  rejected or closed explicitly.
+* `wl_data_device.start_drag(source, origin, icon, serial)` requires the
+  serial of the most recent input event and an active left-button press on the
+  origin.  The compositor hit-tests the surface under the pointer, emits
+  `wl_data_device.data_offer`/`offer`/`source_actions`/`enter`, then
+  `motion` while inside and `drop` on release.  The source receives
+  `target` (nullable) when the destination accepts, `dnd_drop_performed` on
+  drop, and `dnd_finished` after the destination calls
+  `wl_data_offer.finish`.  Destroying the source/offer or leaving the target
+  cancels the operation and sends `wl_data_source.cancelled`.
+* A non-NULL DnD icon surface is mapped as a role-less surface at the pointer
+  and excluded from hit testing.  It has no hotspot (the protocol places its
+  top-left at the cursor) and no cursor-plane rendering.
+* Only one selection and one active DnD operation exist per compositor (one
+  seat).  Primary selection, MIME conversion/sniffing, content negotiation
+  agents, DnD timeouts and drag icons with hotspots are not implemented.
+  Selection delivery follows keyboard focus; the serial argument to
+  `set_selection` is logged but not matched to an implicit grab.
 
 ## Rendering
 
@@ -188,6 +233,8 @@ grab, no hotplug, no multiple seats and no keyboard repeat timer.
 | region rectangles | 64 per region |
 | SCM_RIGHTS per receive | 16 |
 | string / array argument | 4096 bytes |
+| data-source MIME types | 16, each at most 255 bytes |
+| data offers | counted in the 512-object client cap; no unbounded hidden queue |
 
 There are no locks in the compositor event loop; all state is single-threaded
 BSP userspace. Malformed/truncated messages are rejected without panics.
@@ -208,20 +255,32 @@ q35 + `virtio-gpu-pci` + `virtio-tablet-pci`, injects
 2. memfd + `SCM_RIGHTS` shm import, ARGB8888 alpha blend, XRGB8888 opaque
    copy, buffer release and frame callback;
 3. QMP `screendump` pixels for the four quadrants and the centre marker;
-4. a second client with a different palette, buffer scale 2 and attach offset
+4. two independent connections in `/bin/wlclient --data-test`: a
+   `wl_data_source` from client A is offered to the keyboard-focused client B,
+   B accepts `text/plain;charset=utf-8` and receives the real
+   `ferrum-clipboard-payload` through a pipe descriptor forwarded by the
+   compositor; then QMP presses on A, calls `start_drag`, enters B, negotiates
+   `copy`, receives `ferrum-dnd-payload`, drops, finishes and reaches
+   `WL-DATA-DND-FINISHED`;
+5. a second client with a different palette, buffer scale 2 and attach offset
    4,8, plus the first client still visible outside the overlap;
-5. evdev pointer enter/motion/button, `KEY_A` through `wl_keyboard`, ESC ->
+6. evdev pointer enter/motion/button, `KEY_A` through `wl_keyboard`, ESC ->
    `xdg_toplevel.close`, clean client exit and server survival;
-6. six protocol/shm probes (unknown object, unknown opcode, bad message size,
-   bad stride, out-of-bounds buffer, unsupported format) with expected
-   `wl_display.error` object/code values; and an xdg states probe;
-7. abrupt client disconnect followed by a third client on the same server;
-8. a second boot with `-vga std` and no virtio-gpu: `WAYLAND-NODRM`,
+7. seven protocol/shm/data probes (unknown object, unknown opcode, bad message
+   size, bad stride, out-of-bounds buffer, unsupported format, invalid DnD
+   action mask) with expected `wl_display.error` object/code values; and an
+   xdg states probe;
+8. abrupt client disconnect followed by a third client on the same server;
+9. a second boot with `-vga std` and no virtio-gpu: `WAYLAND-NODRM`,
    headless commit, buffer release, client exit 0, VBE console still renders.
 
 Evidence is written to `build/wayland-client1.{ppm,png}`,
 `build/wayland-client2.{ppm,png}`, `build/wayland-client3.{ppm,png}`,
-`build/wayland-headless.ppm` and `build/wayland-test.log`.
+`build/wayland-headless.ppm` and `build/wayland-test.log`.  The log records
+`WL-DATA-CLIPBOARD-OK`, `WL-DATA-DND-ENTER`, `WL-DATA-DND-ACCEPT`,
+`WL-DATA-PAYLOAD`, `WL-DATA-DND-FINISHED` and `WL-DATA-ALL-OK`, plus the
+compositor's `WAYLAND-DATA-*`/`WAYLAND-DND-*` routing lines; no payload is
+accepted from a log-only assertion.
 
 ### Native ABI test: `make test-wayland-native`
 
@@ -246,7 +305,10 @@ then boots BIOS q35 with `virtio-gpu-pci` and `virtio-tablet-pci`.  It proves:
 6. the same native compositor serves the **real Linux-ABI
    `libwayland-client`** 640x480 xdg toplevel, verified through QMP pixels and
    `LIBWAYLAND-CLIENT-DONE`;
-7. a second boot with `-vga std` and no virtio-gpu prints `WAYLAND-NODRM`,
+7. the native compositor also serves the static Linux-ABI two-connection
+   data-device client: clipboard and QMP-driven DnD payloads flow through
+   native `int 0x80` `SCM_RIGHTS` forwarding;
+8. a second boot with `-vga std` and no virtio-gpu prints `WAYLAND-NODRM`,
    serves the native client headlessly (`WAYLAND-HEADLESS-COMMIT`), releases
    the buffer, exits 0, and the VBE console still renders.
 
@@ -264,11 +326,13 @@ kernel translation is not fixed by this change.
 minimal `wl_shm`/xdg-shell core.  It is not Weston, Sway, Hyprland, GNOME,
 KDE, GTK or X11, does not run those binaries, and has no GBM/EGL/GLES/Vulkan,
 dmabuf/PRIME, explicit sync/fences, page-flip events, subsurfaces, popups,
-layer-shell, xdg-decoration, fractional scale, data-device/clipboard, IME,
+layer-shell, xdg-decoration, fractional scale, primary selection, IME,
 touch, multiple seats/outputs, hotplug, DRM master/auth, decorations or
-window-management policy.  All composition is CPU-side into one XRGB8888
-dumb buffer.  The libwayland proof is one client library, not arbitrary
-toolkit compatibility; QEMU is the test machine, not a physical-GPU claim.
+window-management policy.  The data-device M1 is selection + one DnD
+operation with fd payload forwarding, not a clipboard manager.  All
+composition is CPU-side into one XRGB8888 dumb buffer.  The libwayland proof
+is one client library, not arbitrary toolkit compatibility; QEMU is the test
+machine, not a physical-GPU claim.
 
 ## G7 M1: real libwayland-client
 
@@ -295,8 +359,10 @@ Weston/Sway/GTK/Hyprland or arbitrary toolkit compatibility.
 * No subsurfaces, popups, layer-shell, xdg-decoration, fractional scale,
   viewporter, pointer constraints, relative pointer, tablet protocols or
   presentation-time.
-* No clipboard/data-device, drag-and-drop, input methods, text-input or
-  primary selection.
+* Data-device M1 exists (selection, DnD, fd forwarding) but there is no
+  clipboard manager/history, primary selection, MIME conversion, input
+  method, text-input or accessibility protocol.  The native Ferrum desktop
+  shell does not yet expose copy/paste UI, and DnD has no hotspot or timeout.
 * No multiple seats/outputs, hotplug, output configuration, VRR, HDR or
   cursor plane.
 * No DRM master/auth/lease, mode setting beyond the connector's preferred
