@@ -234,10 +234,8 @@ through evdev and `wl_seat`; screenshots are QMP `screendump` P6 images.
 * **No animations, blur, rounded-corner shaders, GPU, EGL, Vulkan or dmabuf.**
   Pixels are CPU-composited XRGB/ARGB8888.  The "shadow" and "glow" are
   integer software blends.
-* **No clipboard UI, primary selection, DnD source/target handling,
-  IME/text-input or accessibility (AT-SPI) in this shell.**  The terminal
-  input line is local.  The shared compositor does implement
-  `wl_data_device_manager` selection and DnD; see [WAYLAND.md](WAYLAND.md).
+* **No clipboard, primary selection, DnD, IME/text-input or accessibility
+  (AT-SPI).**  The terminal input line is local to the shell.
 * **No multi-output, hotplug, fractional scaling, per-output bars or
   session manager.**  One seat, one output, BSP-pinned ring-3.
 * **ASCII-only 8x16 font**; no shaping, fallback, bold face or icon font.
