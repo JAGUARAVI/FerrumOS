@@ -186,7 +186,7 @@ sync
 | Shell with history, redraw, `^C`/`^L` | working |
 | Shell scripts (static dash/BusyBox via Linux ABI) | working — pipelines, redirection, external commands, variables/functions; native interactive job control, arrow-key line editing and persistent history merged ([docs/SHELLS.md](docs/SHELLS.md)) |
 | Benchmarks, `selftest`, `dmesg`, `ps` | working |
-| Graphical desktop (window manager, terminal, files, monitor, about) | working — legacy ring-3 `gui` command, `make test-gui` |
+| Graphical desktop (window manager, terminal, files, monitor, about) | working — native `ferrum-desktop` (Ferrum Nocturne, real PTY terminal) plus legacy ring-3 `gui`, `make test-desktop` |
 | Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
 | Desktop IPC | native D-Bus M1 broker/client (`dbusd`/`dbus`), EXTERNAL auth, names, routed calls/errors, signals, matches and UNIX_FD; `make test-dbus` (80 checks BIOS+UEFI); not libdbus/GLib/logind |
 | Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |

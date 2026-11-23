@@ -96,3 +96,13 @@ also proves real clipboard and drag-and-drop payloads.
 ![Wayland subsurface](screenshot-wayland-subsurface.png)
 
 Reproduce: `make test-wayland`.
+
+## Real PTY terminal
+
+The Nocturne terminal is a real PTY, not a text widget: `sh -i` runs on
+`/dev/pts/N` with its own session and controlling terminal, output is parsed
+by a bounded VT100/xterm subset, and `echo termok` is a real child command.
+
+![Real PTY terminal](screenshot-terminal.png)
+
+Reproduce: `make test-desktop`.
