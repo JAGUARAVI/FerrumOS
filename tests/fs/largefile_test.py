@@ -257,20 +257,42 @@ class Qemu:
             self._pump()
         return b""
 
-    def sync(self, quiet: float = 0.25) -> None:
-        """Drain stale serial bytes while the shell is idle at a prompt."""
-        end = time.time() + quiet
+    def sync(self, quiet: float = 1.0, limit: float = 6.0) -> None:
+        """Drain until the line has been quiet, then drop stale bytes.
+
+        A fixed drain window is not enough under TCG: the previous command's
+        prompt can arrive after it, and then satisfies the *next*
+        read_until(PROMPT) before that command has produced anything (the
+        300 MiB write marker was lost exactly this way).
+        """
+        end = time.time() + limit
+        last_change = time.time()
+        size = len(self.buf)
         while time.time() < end:
             self._pump()
+            if len(self.buf) != size:
+                size = len(self.buf)
+                last_change = time.time()
+            elif time.time() - last_change >= quiet:
+                break
             time.sleep(0.01)
         self.buf = b""
 
     def send(self, text: str, timeout=120.0):
-        # Clear a prompt left over from the previous command.  Without this
-        # the long `linux ... write` output was discarded and the test saw an
-        # empty capture even though the host proved the file was written.
+        # Clear a prompt left over from the previous command, then drop
+        # everything through the echoed command newline.  Without both steps
+        # a delayed prompt can satisfy read_until(PROMPT) before the command
+        # runs, so the capture is empty even though the command succeeded.
         self.sync()
         self.ser.sendall(text.encode() + b"\n")
+        end = time.time() + 120.0
+        while time.time() < end:
+            self._pump()
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                self.buf = self.buf[nl + 1:]
+                break
+            time.sleep(0.01)
         return self.read_until(PROMPT, timeout)
 
     def shutdown(self):
@@ -350,7 +372,7 @@ def main() -> int:
 
             write = strip(q.send(
                 f"linux /disk/bin/largefile write /disk/large.bin {SIZE_MB}",
-                timeout=3600))
+                timeout=7200))
             m = re.search(r"LARGEFILE WRITE ok size=(\d+) fnv=([0-9a-f]{16})", write)
             if not m:
                 failures.append(f"large write produced no marker: {write[-800:]}")
