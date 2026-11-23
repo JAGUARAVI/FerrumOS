@@ -6,8 +6,9 @@ a Linux passthrough and not a block-device shim.
 
 ## Scope
 
-- xHCI root ports and USB 2.0 hubs; one BOT interface per device, one LUN
-  (LUN 0). See `docs/USB_HUBS.md` for hub topology/hotplug.
+- xHCI root ports (including SuperSpeed, see `docs/USB3.md`) and USB 2.0
+  hubs; one BOT interface per device, one LUN (LUN 0). See
+  `docs/USB_HUBS.md` for hub topology/hotplug.
 - Interface class `0x08`, subclass `0x06` (SCSI transparent), protocol `0x50`
   (Bulk-Only Transport). One bulk-IN and one bulk-OUT endpoint.
 - 512-byte logical sectors. Any other READ CAPACITY block length (including
@@ -20,6 +21,7 @@ a Linux passthrough and not a block-device shim.
 - `SYNCHRONIZE CACHE(10)` is the flush path used by filesystem sync/unmount.
 - USB 2.0 hub topology and hotplug are supported (see `docs/USB_HUBS.md`);
   no SuperSpeed hubs, UAS, multiple LUNs, 4Kn, or USB-attached SATA bridges.
+  SuperSpeed root-port BOT is supported and tested (see `docs/USB3.md`).
 
 ## xHCI endpoint setup
 
@@ -27,10 +29,12 @@ a Linux passthrough and not a block-device shim.
 the slot context and both endpoint contexts, with the ICC add flags for the
 two DCIs and `Context Entries` set to the highest DCI. Bulk endpoint context:
 
-- endpoint state 0, Max Burst Size 0 (single-packet bursts; see Limits),
+- endpoint state 0, Max Burst Size from the SuperSpeed endpoint companion
+  (QEMU SS storage reports bMaxBurst=15; 0 for USB2),
 - endpoint type 2 (bulk OUT) or 6 (bulk IN),
 - CErr 3, max packet from the endpoint descriptor (64/512/1024),
-- 64-bit dequeue pointer with DCS=1, average TRB length = max packet.
+- 64-bit dequeue pointer with DCS=1, average TRB length =
+  max packet * (max burst + 1).
 
 Each endpoint has a 16-TRB ring with a Link TRB and Toggle Cycle. A Normal TRB
 carries the data buffer physical address, the transfer length, IOC and ISP.
@@ -92,10 +96,12 @@ hard-coded 512-byte block size, so the 4Kn case uses `usb-bot` with an explicit
 ## Limits / gaps
 
 - Polled, not interrupt-driven (the existing xHCI HID path is polled too).
-- No SuperSpeed hubs, UAS, multiple LUNs or 4Kn. No write-protect reporting,
-  discard/UNMAP, FUA or NCQ. Mounted-removal behaviour is in `docs/USB_HUBS.md`.
-- SuperSpeed Max Burst Size is programmed as 0 (single-packet bursts). QEMU
-  8.2's xHCI hangs when the descriptor's bMaxBurst=15 is programmed on the
-  bulk endpoints, so burst support is deferred; 64 KiB TDs are still used.
+- No SuperSpeed hub downstream enumeration, UAS, multiple LUNs or 4Kn. No
+  write-protect reporting, discard/UNMAP, FUA or NCQ. Mounted-removal
+  behaviour is in `docs/USB_HUBS.md`.
+- SuperSpeed bulk endpoints program the descriptor's bMaxBurst (15 for QEMU's
+  `usb-storage`) and 1024-byte packets; 64 KiB TDs are still used. `make
+  test-usb3` proves the SS path; see `docs/USB3.md` for the exact QEMU
+  evidence and gaps.
 - No performance claims; the 64 KiB bounce buffer and one-command-at-a-time
   BOT state machine favour correctness and bounded memory.

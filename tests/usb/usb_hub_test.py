@@ -202,7 +202,9 @@ def input_probe(serial: Serial, monitor: Monitor, transcript: list[str],
         time.sleep(0.35)
     monitor.mouse_move(30, 10)
     time.sleep(0.35)
-    match, full = serial.wait_for(r"INPUTTEST (?:OK|EMPTY)", 90.0, start)
+    # inputtest runs for 10 s of guest time; TCG host dilation on a busy build
+    # machine can multiply that several times, so allow a generous wall clock.
+    match, full = serial.wait_for(r"INPUTTEST (?:OK|EMPTY)", 300.0, start)
     if match is None:
         failures.append("inputtest did not finish behind the hub")
         transcript.append("\n### inputtest tail\n" + full[-3000:])

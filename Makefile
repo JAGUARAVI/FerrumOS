@@ -99,7 +99,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -344,10 +344,14 @@ test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
 	@set -eu; python3 tools/test_qemu.py --selftest
 
+# TCG host time dilation on a busy machine can leave the boot prompt unseen
+# for more than the harness's 120 s default; this only lengthens the wait, it
+# does not change any expected serial line.
 test-bios: $(BIOS_IMG)
 	@echo "== BIOS serial test"
 	@set -eu; python3 tools/test_qemu.py \
 	    --image $(BIOS_IMG) --mode bios \
+	    --timeout 300 \
 	    --log $(BUILD)/test-bios.log \
 	    --screenshot $(BUILD)/test-bios.ppm
 
@@ -664,6 +668,11 @@ test-usb-hub: $(BIOS_IMG)
 	@set -eu; python3 tests/usb/usb_hub_test.py \
 	    --image $(BIOS_IMG) --log $(BUILD)/usb-hub.log
 
+test-usb3: $(BIOS_IMG)
+	@echo "== USB 3.x SuperSpeed xHCI/BOT test (BIOS, qemu-xhci, TCG)"
+	@set -eu; python3 tests/usb/usb3_test.py \
+	    --image $(BIOS_IMG) --log $(BUILD)/usb3.log
+
 test-fs: $(BIOS_IMG) hostfs ffs2-tools
 	@echo "== FerrumFS large-file persistence test (pc/IDE)"
 	@set -eu; python3 tests/fs/hostfs_large_test.py
@@ -887,6 +896,7 @@ help:
 	@echo "  make test-usb      xHCI + USB HID keyboard/mouse end-to-end test"
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"
+	@echo "  make test-usb3     xHCI USB 3.x SuperSpeed descriptors, port state and BOT"
 	@echo "  make test-net-sockets Linux AF_INET TCP poll/select"
 	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"

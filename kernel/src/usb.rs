@@ -8,12 +8,18 @@
 //! used: the PIT tick calls [`poll`] at 1 kHz, which drains the event ring.
 //!
 //! Supported devices are HID boot keyboards and boot mice, absolute HID
-//! pointer reports (QEMU `usb-tablet`), and USB mass storage using the
-//! Bulk-Only Transport (BOT) with the SCSI transparent command set.  HID
-//! devices get one interrupt-IN endpoint kept queued with normal TRBs;
-//! storage devices get a bulk-IN + bulk-OUT pair, BOT command/status/data
-//! stages and one LUN.  Hubs, hotplug, isochronous endpoints, multiple LUNs,
-//! 4 KiB logical sectors and USB-attached SATA bridges are out of scope.
+//! pointer reports (QEMU `usb-tablet`), USB 2.0 hubs, and USB mass storage
+//! using the Bulk-Only Transport (BOT) with the SCSI transparent command set.
+//! USB 3.x root ports are enumerated at SuperSpeed: the xHCI Supported
+//! Protocol capabilities identify the USB2/USB3 port ranges, BOS and
+//! SuperSpeed endpoint companion descriptors are parsed, and the slot/endpoint
+//! contexts carry bMaxBurst and the SuperSpeed exit latency.  HID devices get
+//! one interrupt-IN endpoint kept queued with normal TRBs; storage devices get
+//! a bulk-IN + bulk-OUT pair, BOT command/status/data stages and one LUN.
+//! SuperSpeed hub downstream enumeration, isochronous endpoints, UAS,
+//! multiple LUNs, 4 KiB logical sectors and USB-attached SATA bridges remain
+//! out of scope; QEMU 8.2 has no USB3 hub model, so an SS hub class descriptor
+//! is parsed, logged and rejected rather than claimed as supported.
 //!
 //! All DMA memory is allocated from the physical page allocator, which the
 //! kernel identity-maps, so physical and virtual addresses are equal for
@@ -164,6 +170,19 @@ const PORT_WR: u32 = 1 << 31;
 const PORT_CHANGE_BITS: u32 =
     PORT_CSC | PORT_PEC | PORT_WRC | PORT_OCC | PORT_RC | PORT_PLC | PORT_CEC | PORT_CAS;
 
+// ---- PORTSC Port Link State (PLS) --------------------------------------
+const PLS_U0: u8 = 0;
+const PLS_U3: u8 = 3;
+const PLS_DISABLED: u8 = 4;
+const PLS_RX_DETECT: u8 = 5;
+const PLS_INACTIVE: u8 = 6;
+const PLS_POLLING: u8 = 7;
+const PLS_RECOVERY: u8 = 8;
+const PLS_HOT_RESET: u8 = 9;
+const PLS_COMPLIANCE: u8 = 10;
+const PLS_TEST_MODE: u8 = 11;
+const PLS_RESUME: u8 = 15;
+
 // ---- TRB types ----------------------------------------------------------
 const TRB_NORMAL: u32 = 1;
 const TRB_SETUP: u32 = 2;
@@ -205,8 +224,24 @@ const DT_DEVICE: u16 = 1;
 const DT_CONFIG: u16 = 2;
 const DT_INTERFACE: u8 = 4;
 const DT_ENDPOINT: u8 = 5;
+const DT_BOS: u16 = 0x0f;
+const DT_DEVICE_CAPABILITY: u8 = 0x10;
+const DT_SS_EP_COMPANION: u8 = 0x30;
 const DT_HID: u8 = 0x21;
 const DT_HID_REPORT: u16 = 0x22;
+
+// ---- BOS device capability types ---------------------------------------
+const DEVCAP_USB2_EXT: u8 = 2;
+const DEVCAP_SUPERSPEED: u8 = 3;
+
+// ---- xHCI extended capabilities ----------------------------------------
+const XCAP_SUPPORTED_PROTOCOL: u32 = 2;
+const MAX_PROTOCOLS: usize = 4;
+
+// ---- USB 3.0 hub class descriptor --------------------------------------
+/// The USB 3.0 hub descriptor adds bHubHdrDecLat, wHubDelay and a 16-bit
+/// DeviceRemovable field to the 9-byte USB 2.0 layout.
+const DT_HUB_SS_LEN: usize = 12;
 
 // ---- HID / USB request helpers -----------------------------------------
 const REQ_GET_DESCRIPTOR: u8 = 0x06;
@@ -382,17 +417,31 @@ impl Ring {
     }
 }
 
-/// Write one bulk endpoint context into the shared input context.
-unsafe fn ep_ctx_write(in_ctx: u64, cs: u32, dci: u8, ty: u32, maxp: u16, ring_pa: u64) {
+/// Write one bulk endpoint context into the shared input context.  For a
+/// SuperSpeed endpoint `burst` comes from the endpoint companion's bMaxBurst
+/// and `avg_trb` is the average TRB length hint.
+unsafe fn ep_ctx_write(
+    in_ctx: u64,
+    cs: u32,
+    dci: u8,
+    ty: u32,
+    maxp: u16,
+    burst: u8,
+    ring_pa: u64,
+    avg_trb: u32,
+) {
     let ep = (in_ctx + (dci as u64 + 1) * cs as u64) as *mut u32;
     write_volatile(ep, 0);
     write_volatile(
         ep.add(1),
-        (ty << 3) | (3 << 1) | ((maxp as u32) << 16),
+        (ty << 3)
+            | (3 << 1)
+            | ((burst as u32) << 8)
+            | ((maxp as u32) << 16),
     );
     write_volatile(ep.add(2), (ring_pa as u32) | 1);
     write_volatile(ep.add(3), (ring_pa >> 32) as u32);
-    write_volatile(ep.add(4), maxp as u32);
+    write_volatile(ep.add(4), avg_trb.min(0xffff));
 }
 
 #[derive(Clone, Copy)]
@@ -443,6 +492,8 @@ struct UsbDev {
     route: u32,
     tier: u8,
     speed: u8,
+    link_state: u8,
+    bcd_usb: u16,
     vid: u16,
     pid: u16,
     class: u8,
@@ -476,6 +527,19 @@ struct UsbDev {
     tt_slot: u8,
     tt_port: u8,
     offline: bool,
+    // ---- USB 3.x descriptors --------------------------------------------
+    bos_valid: bool,
+    bos_len: u8,
+    bos_caps: u8,
+    bos_usb2_attr: u32,
+    bos_ss_speeds: u16,
+    bos_ss_func: u8,
+    bos_u1_lat: u8,
+    bos_u2_lat: u16,
+    max_exit_latency: u16,
+    ss_burst: u8,
+    ss_bpi: u16,
+    ss_attr: u8,
 }
 
 impl UsbDev {
@@ -489,6 +553,8 @@ impl UsbDev {
             route: 0,
             tier: 1,
             speed: 0,
+            link_state: PLS_RX_DETECT,
+            bcd_usb: 0,
             vid: 0,
             pid: 0,
             class: 0,
@@ -522,6 +588,18 @@ impl UsbDev {
             tt_slot: 0,
             tt_port: 0,
             offline: false,
+            bos_valid: false,
+            bos_len: 0,
+            bos_caps: 0,
+            bos_usb2_attr: 0,
+            bos_ss_speeds: 0,
+            bos_ss_func: 0,
+            bos_u1_lat: 0,
+            bos_u2_lat: 0,
+            max_exit_latency: 0,
+            ss_burst: 0,
+            ss_bpi: 0,
+            ss_attr: 0,
         }
     }
 }
@@ -542,6 +620,10 @@ struct Storage {
     out_dci: u8,
     in_maxp: u16,
     out_maxp: u16,
+    in_burst: u8,
+    out_burst: u8,
+    in_bpi: u16,
+    out_bpi: u16,
     in_ring: Ring,
     out_ring: Ring,
     cbw_pa: u64,
@@ -573,6 +655,10 @@ impl Storage {
             out_dci: 0,
             in_maxp: 0,
             out_maxp: 0,
+            in_burst: 0,
+            out_burst: 0,
+            in_bpi: 0,
+            out_bpi: 0,
             in_ring: Ring::empty(),
             out_ring: Ring::empty(),
             cbw_pa: 0,
@@ -664,6 +750,33 @@ fn sense_retryable(s: &Storage) -> bool {
     key == 2 || key == 6
 }
 
+/// One xHCI Supported Protocol capability (xHCI 7.2.1).  QEMU exposes two:
+/// USB 2.0 with the USB2 port range and USB 3.0 with the USB3 range; the
+/// arrays are ordered so `port_is_usb3` can classify a PORTSC register without
+/// hard-coding QEMU's SS-first layout.
+#[derive(Clone, Copy)]
+struct ProtocolInfo {
+    used: bool,
+    major: u8,
+    minor: u8,
+    port_offset: u8,
+    port_count: u8,
+    defined: u16,
+}
+
+impl ProtocolInfo {
+    const fn empty() -> Self {
+        ProtocolInfo {
+            used: false,
+            major: 0,
+            minor: 0,
+            port_offset: 0,
+            port_count: 0,
+            defined: 0,
+        }
+    }
+}
+
 struct Controller {
     present: bool,
     mmio: *mut u8,
@@ -677,6 +790,8 @@ struct Controller {
     max_slots_en: u8,
     ctx_size: u32,
     hcc: u32,
+    protocols: [ProtocolInfo; MAX_PROTOCOLS],
+    nprotocols: usize,
     cmd: Ring,
     cmd_done: bool,
     cmd_done_pa: u64,
@@ -692,6 +807,9 @@ struct Controller {
     scratch_pages: usize,
     ctl_done: bool,
     ctl_slot: u8,
+    ctl_pa: u64,
+    ctl_pas: [u64; 3],
+    ctl_npa: u8,
     ctl_code: u8,
     ctl_residual: u32,
     bulk_done: bool,
@@ -724,6 +842,8 @@ impl Controller {
             max_slots_en: 0,
             ctx_size: 32,
             hcc: 0,
+            protocols: [ProtocolInfo::empty(); MAX_PROTOCOLS],
+            nprotocols: 0,
             cmd: Ring::empty(),
             cmd_done: false,
             cmd_done_pa: 0,
@@ -739,6 +859,9 @@ impl Controller {
             scratch_pages: 0,
             ctl_done: false,
             ctl_slot: 0,
+            ctl_pa: 0,
+            ctl_pas: [0; 3],
+            ctl_npa: 0,
             ctl_code: 0,
             ctl_residual: 0,
             bulk_done: false,
@@ -881,6 +1004,30 @@ fn speed_name(speed: u8) -> &'static str {
     }
 }
 
+/// Decode an xHCI PORTSC Port Link State (PLS) field.
+fn pls_name(pls: u8) -> &'static str {
+    match pls {
+        PLS_U0 => "U0",
+        1 => "U1",
+        2 => "U2",
+        PLS_U3 => "U3",
+        PLS_DISABLED => "Disabled",
+        PLS_RX_DETECT => "RxDetect",
+        PLS_INACTIVE => "Inactive",
+        PLS_POLLING => "Polling",
+        PLS_RECOVERY => "Recovery",
+        PLS_HOT_RESET => "HotReset",
+        PLS_COMPLIANCE => "Compliance",
+        PLS_TEST_MODE => "TestMode",
+        PLS_RESUME => "Resume",
+        _ => "unknown",
+    }
+}
+
+fn speed_is_superspeed(speed: u8) -> bool {
+    speed >= 4
+}
+
 fn hid_name(kind: u8) -> &'static str {
     match kind {
         usb_hid::HID_KEYBOARD => "HID keyboard",
@@ -937,6 +1084,28 @@ impl Controller {
 
     fn port_write(&self, port: u8, value: u32) {
         self.opw32(OP_PORTSC + PORT_STRIDE * (port as u32 - 1), value);
+    }
+
+    fn port_link_state(&self, port: u8) -> u8 {
+        ((self.port_read(port) >> 5) & 0xf) as u8
+    }
+
+    /// True when the xHCI Supported Protocol capability classifies `port` as a
+    /// USB 3.x port.  QEMU's qemu-xhci puts the USB3 ports first (1..4) and
+    /// the USB2 ports after them (5..8); real controllers vary, so this is
+    /// derived from the capability list rather than from the port number.
+    fn port_is_usb3(&self, port: u8) -> bool {
+        for p in &self.protocols[..self.nprotocols.min(MAX_PROTOCOLS)] {
+            if !p.used || p.major < 3 {
+                continue;
+            }
+            let start = p.port_offset as u16;
+            let end = start + p.port_count as u16;
+            if (port as u16) >= start && (port as u16) < end {
+                return true;
+            }
+        }
+        false
     }
 
     fn doorbell(&self, slot: u8, target: u8) {
@@ -1091,6 +1260,7 @@ impl Controller {
                 if ep == 1 {
                     self.ctl_done = true;
                     self.ctl_slot = slot;
+                    self.ctl_pa = ev.param;
                     self.ctl_code = code;
                     self.ctl_residual = residual;
                 } else if self.is_storage_slot(slot) {
@@ -1306,23 +1476,41 @@ impl Controller {
             TRB_TRT_OUT
         };
         let setup_pa = ring.push(setup.immediate(), 8, (TRB_SETUP << 10) | TRB_IDT | trt);
+        let mut pas = [0u64; 3];
+        let mut npa = 0usize;
+        pas[npa] = setup_pa;
+        npa += 1;
         if len != 0 {
             let buf = unsafe { self.ctl_buf() as u64 };
             let flags = (TRB_DATA << 10) | if dir_in { TRB_DIR_IN } else { 0 };
-            ring.push(buf, len as u32, flags);
+            pas[npa] = ring.push(buf, len as u32, flags);
+            npa += 1;
         }
         // Status stage: OUT for an IN data stage, IN for OUT/no data.
         let status_dir = if len == 0 || !dir_in { TRB_DIR_IN } else { 0 };
-        ring.push(0, 0, (TRB_STATUS << 10) | TRB_IOC | status_dir);
+        let status_pa = ring.push(0, 0, (TRB_STATUS << 10) | TRB_IOC | status_dir);
+        pas[npa] = status_pa;
+        npa += 1;
         self.devices[di].ep0 = ring;
         self.ctl_done = false;
+        self.ctl_pa = 0;
+        self.ctl_pas = pas;
+        self.ctl_npa = npa as u8;
         fence(Ordering::SeqCst);
         self.doorbell(slot, 1);
-        let _ = setup_pa;
         let start = crate::pit::tsc();
         loop {
             self.drain_events();
+            let mut matched = false;
             if self.ctl_done && self.ctl_slot == slot {
+                for i in 0..self.ctl_npa.min(3) as usize {
+                    if self.ctl_pas[i] == self.ctl_pa {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
                 let code = self.ctl_code;
                 if code == COMP_SUCCESS || code == COMP_SHORT {
                     let actual = len.saturating_sub(self.ctl_residual as usize);
@@ -1335,6 +1523,49 @@ impl Controller {
             }
             if crate::pit::tsc_hz() != 0 && elapsed_ms(start) > 2000 {
                 return Err(UsbError::Timeout);
+            }
+        }
+    }
+
+    /// Reset EP0 and move its dequeue to the producer's next slot after a
+    /// timed-out control transfer.  Without this, queued SETUP/DATA/STATUS
+    /// TRBs from the abandoned attempt could satisfy the next request with a
+    /// stale Transfer Event, which is why every control wait also matches the
+    /// TRB addresses of the current SETUP/DATA/STATUS transfer.
+    fn recover_ep0(&mut self, di: usize) {
+        let slot = self.devices[di].slot;
+        let ring = self.devices[di].ep0;
+        let _ = self.reset_ring_ep(slot, 1, &ring);
+        self.devices[di].ep0 = ring;
+        self.ctl_done = false;
+        self.ctl_pa = 0;
+        self.ctl_npa = 0;
+    }
+
+    /// GET_DESCRIPTOR reads are retried three times on timeout/transaction
+    /// errors (never on STALL).  The retry is preceded by an EP0 endpoint
+    /// reset so a stale completion cannot be mistaken for the new transfer.
+    fn control_in_retry(&mut self, di: usize, setup: Setup) -> Result<usize, UsbError> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.control_in(di, setup) {
+                Ok(n) => return Ok(n),
+                Err(UsbError::Stall) => return Err(UsbError::Stall),
+                Err(UsbError::BadDescriptor) => return Err(UsbError::BadDescriptor),
+                Err(e) => {
+                    if attempt >= 3 {
+                        return Err(e);
+                    }
+                    kprintln!(
+                        "  usb: descriptor retry {}/3 on slot {} after {}",
+                        attempt,
+                        self.devices[di].slot,
+                        e.name()
+                    );
+                    self.recover_ep0(di);
+                    delay_ms(10);
+                }
             }
         }
     }
@@ -1648,6 +1879,7 @@ impl Controller {
             }
         }
         let info2 = ((d.port as u32) << 16)
+            | ((d.max_exit_latency as u32) & 0xffff)
             | if d.is_hub {
                 ((d.hub_ports as u32) << 24) & 0xff00_0000
             } else {
@@ -1778,6 +2010,7 @@ impl Controller {
         let slot = self.devices[di].slot;
         let dci = self.devices[di].ep_dci as u32;
         let maxp = self.devices[di].ep_maxp as u32;
+        let burst = self.devices[di].ss_burst as u32;
         let interval = self.devices[di].ep_interval as u32;
         let ring_pa = self.devices[di].ep_ring.pa;
         let cs = self.ctx_size;
@@ -1792,7 +2025,7 @@ impl Controller {
             write_volatile(ep, (interval.min(255)) << 16);
             write_volatile(
                 ep.add(1),
-                (7 << 3) | (3 << 1) | (maxp << 16),
+                (7 << 3) | (3 << 1) | (burst << 8) | (maxp << 16),
             );
             write_volatile(ep.add(2), (ring_pa as u32) | 1);
             write_volatile(ep.add(3), (ring_pa >> 32) as u32);
@@ -1826,7 +2059,9 @@ impl Controller {
                 s.in_dci,
                 EP_TYPE_BULK_IN,
                 s.in_maxp,
+                s.in_burst,
                 s.in_ring.pa,
+                (s.in_maxp as u32) * (s.in_burst as u32 + 1),
             );
             ep_ctx_write(
                 in_ctx,
@@ -1834,7 +2069,9 @@ impl Controller {
                 s.out_dci,
                 EP_TYPE_BULK_OUT,
                 s.out_maxp,
+                s.out_burst,
                 s.out_ring.pa,
+                (s.out_maxp as u32) * (s.out_burst as u32 + 1),
             );
         }
         fence(Ordering::SeqCst);
@@ -2018,14 +2255,28 @@ impl Controller {
 
         let mib = sectors.saturating_mul(512) / (1024 * 1024);
         kprintln!(
-            "  usb: mass storage ready (port {}, {}, slot {}, {:04x}:{:04x}, BOT LUN {})",
+            "  usb: mass storage ready (port {}, {}, slot {}, {:04x}:{:04x}, BOT LUN {}{})",
             self.devices[s.dev].port,
             speed_name(self.devices[s.dev].speed),
             s.slot,
             self.devices[s.dev].vid,
             self.devices[s.dev].pid,
-            s.lun
+            s.lun,
+            if s.in_burst != 0 {
+                ", SS bulk burst"
+            } else {
+                ""
+            }
         );
+        if s.in_burst != 0 {
+            kprintln!(
+                "  usb: mass storage SuperSpeed endpoints: IN burst {} x {} B, OUT burst {} x {} B",
+                s.in_burst,
+                s.in_maxp,
+                s.out_burst,
+                s.out_maxp
+            );
+        }
         kprintln!(
             "  usb{}: {} {} {} x {}-byte sectors ({} MiB), BOT, {} LBA",
             index,
@@ -2076,6 +2327,10 @@ impl Controller {
         s.out_dci = out_dci;
         s.in_maxp = info.in_maxp;
         s.out_maxp = info.out_maxp;
+        s.in_burst = info.in_burst;
+        s.out_burst = info.out_burst;
+        s.in_bpi = info.in_bpi;
+        s.out_bpi = info.out_bpi;
         s.in_ring = unsafe { Ring::init(in_pa, STORAGE_TRBS) };
         s.out_ring = unsafe { Ring::init(out_pa, STORAGE_TRBS) };
         s.cbw_pa = cbw_pa;
@@ -2165,10 +2420,51 @@ impl Controller {
         self.devices[di].i_subclass = 0;
         self.devices[di].i_protocol = self.devices[di].protocol;
         self.devices[di].config_value = config_value;
-        if self.devices[di].protocol == 3 {
+        if speed_is_superspeed(self.devices[di].speed) || self.devices[di].protocol == 3 {
+            // USB 3.0 hubs use a 12-byte class descriptor.  Parse and report
+            // it even though downstream SS hub enumeration is not enabled:
+            // QEMU 8.2 has no USB3 hub model, so claiming support would be
+            // untested.  The USB2 path below is unchanged.
+            let n = self.control_in_retry(
+                di,
+                Setup::new(
+                    0xA0,
+                    REQ_GET_DESCRIPTOR,
+                    DT_HUB << 8,
+                    0,
+                    DT_HUB_SS_LEN as u16,
+                ),
+            )?;
+            if n < DT_HUB_SS_LEN {
+                return Err(UsbError::Short);
+            }
+            let mut hub = [0u8; DT_HUB_SS_LEN];
+            unsafe {
+                self.ctl_copy_out(&mut hub, DT_HUB_SS_LEN);
+            }
+            if hub[1] != 0x29 || hub[0] < DT_HUB_SS_LEN as u8 {
+                return Err(UsbError::BadDescriptor);
+            }
+            let ports = hub[2];
+            let chars = u16::from_le_bytes([hub[3], hub[4]]);
+            let power_ms = (hub[5] as u16).saturating_mul(2).min(1000);
+            let hdr_lat = hub[7] as u16;
+            let delay = u16::from_le_bytes([hub[8], hub[9]]);
+            let removable = u16::from_le_bytes([hub[10], hub[11]]);
             kprintln!(
-                "  usb: SuperSpeed hub route {:#x} is unsupported (USB 2.0 hubs only)",
-                self.devices[di].route
+                "  usb: SuperSpeed hub descriptor (root port {}, route {:#x}, {}): {} ports, characteristic {:#06x}, power {} ms, header decode latency {} us, hub delay {} us, removable {:#06x}",
+                self.devices[di].port,
+                self.devices[di].route,
+                speed_name(self.devices[di].speed),
+                ports,
+                chars,
+                power_ms,
+                hdr_lat,
+                delay,
+                removable
+            );
+            kprintln!(
+                "  usb: SuperSpeed hub downstream enumeration is not supported (QEMU 8.2 has no USB3 hub model); USB 2.0 hubs only"
             );
             return Err(UsbError::Unsupported);
         }
@@ -2293,8 +2589,10 @@ impl Controller {
         .map(|_| ())
     }
 
-    /// Reset a downstream hub port and decode the resulting USB 2.0 speed.
-    fn hub_port_reset(&mut self, di: usize, port: u8) -> Result<u8, UsbError> {
+    /// Reset a downstream hub port and decode the resulting USB 2.0 speed and
+    /// link state.  Only USB 2.0 hubs reach this path; USB 3.0 hub
+    /// descriptors are parsed and rejected in `configure_hub`.
+    fn hub_port_reset(&mut self, di: usize, port: u8) -> Result<(u8, u8), UsbError> {
         self.hub_set_feature(di, port, HUB_FEAT_PORT_RESET)?;
         delay_ms(20);
         let start = crate::pit::tsc();
@@ -2322,13 +2620,16 @@ impl Controller {
         if st & HUB_PORT_ENABLE == 0 {
             return Err(UsbError::NoDevice);
         }
-        if st & HUB_PORT_LOW_SPEED != 0 {
-            Ok(2)
+        let speed = if st & HUB_PORT_LOW_SPEED != 0 {
+            2
         } else if st & HUB_PORT_HIGH_SPEED != 0 {
-            Ok(3)
+            3
         } else {
-            Ok(1)
-        }
+            1
+        };
+        // A USB2 hub port that is enabled has trained to U0; the USB2 status
+        // word has no PLS field of its own.
+        Ok((speed, PLS_U0))
     }
 
     /// Reset and enumerate the device on one downstream hub port.
@@ -2345,7 +2646,7 @@ impl Controller {
             );
             return Err(UsbError::Unsupported);
         }
-        let speed = self.hub_port_reset(hub, port)?;
+        let (speed, link_state) = self.hub_port_reset(hub, port)?;
         let tier = parent.tier + 1;
         let route = parent.route | ((port as u32) << (4 * (parent.tier as u32 - 1)));
         kprintln!(
@@ -2355,7 +2656,15 @@ impl Controller {
             speed_name(speed),
             route
         );
-        self.enumerate_device(hub as u8, port, parent.port, route, tier, speed)
+        self.enumerate_device(
+            hub as u8,
+            port,
+            parent.port,
+            route,
+            tier,
+            speed,
+            link_state,
+        )
     }
 
     /// Scan every port of one hub.  Called at hub setup and from the PIT
@@ -2522,14 +2831,23 @@ impl Controller {
             self.remove_device(old);
         }
         match self.reset_port(port) {
-            Ok(speed) if speed != 0 => {
+            Ok((speed, link_state)) if speed != 0 => {
                 kprintln!(
-                    "  usb: root port {} connected, {} (id {})",
+                    "  usb: root port {} connected, {} (id {}), link {}",
                     port,
                     speed_name(speed),
-                    speed
+                    speed,
+                    pls_name(link_state)
                 );
-                if let Err(e) = self.enumerate_device(ROOT_PARENT, 0, port, 0, 1, speed) {
+                if let Err(e) = self.enumerate_device(
+                    ROOT_PARENT,
+                    0,
+                    port,
+                    0,
+                    1,
+                    speed,
+                    link_state,
+                ) {
                     kprintln!(
                         "  xhci: root port {} {} failed: {}",
                         port,
@@ -2574,6 +2892,21 @@ impl Controller {
                     self.port_write(port, now | bits);
                 }
             }
+            if let Some(di) = self.find_root_device(port) {
+                let pls = self.port_link_state(port);
+                if pls != self.devices[di].link_state {
+                    let old = self.devices[di].link_state;
+                    self.devices[di].link_state = pls;
+                    if old != PLS_U0 || pls != PLS_U0 {
+                        kprintln!(
+                            "  usb: root port {} link {} -> {}",
+                            port,
+                            pls_name(old),
+                            pls_name(pls)
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2610,7 +2943,8 @@ impl Controller {
         ok
     }
 
-    fn reset_port(&mut self, port: u8) -> Result<u8, UsbError> {
+    fn reset_port(&mut self, port: u8) -> Result<(u8, u8), UsbError> {
+        let is_ss = self.port_is_usb3(port);
         let v = self.port_read(port);
         // A USB3 port with Cold Attach Status needs a warm reset; USB2 ports
         // use the normal port reset.  Both preserve PP/PIC while dropping the
@@ -2666,8 +3000,63 @@ impl Controller {
         if !ok {
             return Err(UsbError::NoDevice);
         }
-        let s = self.port_read(port);
-        Ok(((s >> PORT_SPEED_SHIFT) & 0xf) as u8)
+        let mut s = self.port_read(port);
+        let mut pls = ((s >> 5) & 0xf) as u8;
+        if is_ss {
+            // A SuperSpeed link is usable only in U0.  Give the receiver one
+            // 100 ms window, then try a single warm reset (LTSSM recovery)
+            // before declaring the port dead.  This path is not exercised by
+            // QEMU (its USB3 ports report U0 immediately) but keeps a real
+            // controller from creating a slot against a non-U0 link.
+            if pls != PLS_U0 {
+                let _ = wait_until(|| self.port_link_state(port) == PLS_U0, 100);
+                s = self.port_read(port);
+                pls = ((s >> 5) & 0xf) as u8;
+            }
+            if pls != PLS_U0 && !warm {
+                kprintln!(
+                    "  xhci: root port {} USB3 link {}, attempting warm reset",
+                    port,
+                    pls_name(pls)
+                );
+                let cur = self.port_read(port);
+                self.port_write(
+                    port,
+                    (cur & !(PORT_CHANGE_BITS | PORT_LWS)) | PORT_WR,
+                );
+                let _ = wait_until(
+                    || {
+                        let x = self.port_read(port);
+                        x & PORT_WR == 0 && x & PORT_WRC != 0
+                    },
+                    200,
+                );
+                let x = self.port_read(port);
+                self.port_write(port, x | (x & PORT_CHANGE_BITS));
+                let _ = wait_until(
+                    || {
+                        let x = self.port_read(port);
+                        x & PORT_CCS != 0
+                            && x & PORT_PED != 0
+                            && ((x >> 5) & 0xf) as u8 == PLS_U0
+                    },
+                    200,
+                );
+                s = self.port_read(port);
+                pls = ((s >> 5) & 0xf) as u8;
+            }
+            if s & PORT_CCS == 0 || s & PORT_PED == 0 || pls != PLS_U0 {
+                kprintln!(
+                    "  xhci: root port {} USB3 link training failed (state {}, CCS {}, PED {})",
+                    port,
+                    pls_name(pls),
+                    (s & PORT_CCS != 0) as u8,
+                    (s & PORT_PED != 0) as u8
+                );
+                return Err(UsbError::NoDevice);
+            }
+        }
+        Ok((((s >> PORT_SPEED_SHIFT) & 0xf) as u8, pls))
     }
 
     unsafe fn ctl_copy_out(&self, dst: &mut [u8], n: usize) {
@@ -2676,7 +3065,7 @@ impl Controller {
     }
 
     fn get_device_descriptor(&mut self, di: usize) -> Result<[u8; 18], UsbError> {
-        let n = self.control_in(
+        let n = self.control_in_retry(
             di,
             Setup::new(0x80, REQ_GET_DESCRIPTOR, (DT_DEVICE << 8) | 0, 0, 8),
         )?;
@@ -2695,7 +3084,7 @@ impl Controller {
             self.evaluate_ep0(di, bmax)?;
             self.devices[di].ep0_maxp = bmax;
         }
-        let n = self.control_in(
+        let n = self.control_in_retry(
             di,
             Setup::new(0x80, REQ_GET_DESCRIPTOR, (DT_DEVICE << 8) | 0, 0, 18),
         )?;
@@ -2709,11 +3098,96 @@ impl Controller {
         Ok(dd)
     }
 
+    /// Read and decode the BOS descriptor of a SuperSpeed device.  The
+    /// descriptor is optional for enumeration: a failure is logged by the
+    /// caller and enumeration continues with max_exit_latency = 0.  The
+    /// SuperSpeed USB Device Capability (type 3) supplies the U1/U2 exit
+    /// latencies that go into the xHCI slot context's Max Exit Latency field.
+    fn get_bos(&mut self, di: usize) -> Result<BosInfo, UsbError> {
+        let n = self.control_in_retry(
+            di,
+            Setup::new(0x80, REQ_GET_DESCRIPTOR, (DT_BOS << 8) | 0, 0, 5),
+        )?;
+        if n < 5 {
+            return Err(UsbError::Short);
+        }
+        let mut head = [0u8; 5];
+        unsafe {
+            self.ctl_copy_out(&mut head, 5);
+        }
+        if head[1] != DT_BOS as u8 {
+            return Err(UsbError::BadDescriptor);
+        }
+        let total = u16::from_le_bytes([head[2], head[3]]) as usize;
+        let total = total.clamp(5, 512);
+        let n = self.control_in_retry(
+            di,
+            Setup::new(
+                0x80,
+                REQ_GET_DESCRIPTOR,
+                (DT_BOS << 8) | 0,
+                0,
+                total as u16,
+            ),
+        )?;
+        if n < 5 {
+            return Err(UsbError::Short);
+        }
+        let mut buf = [0u8; 512];
+        unsafe {
+            self.ctl_copy_out(&mut buf, n.min(512));
+        }
+        let len = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+        let len = len.min(n).min(512);
+        let caps = buf[4];
+        let mut info = BosInfo {
+            total: len as u8,
+            caps,
+            ..BosInfo::empty()
+        };
+        let mut i = 5usize;
+        while i + 3 <= len {
+            let blen = buf[i] as usize;
+            let btype = buf[i + 1];
+            let cap = buf[i + 2];
+            if blen < 3 || i + blen > len {
+                break;
+            }
+            if btype == DT_DEVICE_CAPABILITY {
+                match cap {
+                    DEVCAP_USB2_EXT if blen >= 7 => {
+                        info.usb2_attr = u32::from_le_bytes([
+                            buf[i + 3],
+                            buf[i + 4],
+                            buf[i + 5],
+                            buf[i + 6],
+                        ]);
+                        info.has_usb2 = true;
+                    }
+                    DEVCAP_SUPERSPEED if blen >= 10 => {
+                        info.ss_attr = buf[i + 3];
+                        info.ss_speeds = u16::from_le_bytes([buf[i + 4], buf[i + 5]]);
+                        info.ss_func = buf[i + 6];
+                        info.u1_lat = buf[i + 7];
+                        info.u2_lat = u16::from_le_bytes([buf[i + 8], buf[i + 9]]);
+                        info.has_ss = true;
+                        // Max Exit Latency is a 16-bit microsecond field; the
+                        // larger of U1/U2 is the conservative value.
+                        info.max_exit = (info.u1_lat as u16).max(info.u2_lat);
+                    }
+                    _ => {}
+                }
+            }
+            i += blen;
+        }
+        Ok(info)
+    }
+
     fn get_config_descriptor(
         &mut self,
         di: usize,
     ) -> Result<([u8; 512], usize), UsbError> {
-        let n = self.control_in(
+        let n = self.control_in_retry(
             di,
             Setup::new(0x80, REQ_GET_DESCRIPTOR, (DT_CONFIG << 8) | 0, 0, 9),
         )?;
@@ -2726,7 +3200,7 @@ impl Controller {
         }
         let total = u16::from_le_bytes([head[2], head[3]]) as usize;
         let total = total.clamp(9, 512);
-        let n = self.control_in(
+        let n = self.control_in_retry(
             di,
             Setup::new(
                 0x80,
@@ -2754,6 +3228,7 @@ impl Controller {
         route: u32,
         tier: u8,
         speed: u8,
+        link_state: u8,
     ) -> Result<(), UsbError> {
         let Some(di) = self.alloc_device() else {
             return Err(UsbError::NoMemory);
@@ -2780,6 +3255,7 @@ impl Controller {
         self.devices[di].route = route;
         self.devices[di].tier = tier;
         self.devices[di].speed = speed;
+        self.devices[di].link_state = link_state;
         self.devices[di].dev_ctx_pa = dev_ctx;
         self.devices[di].ep0 = ep0;
         self.devices[di].ep0_maxp = match speed {
@@ -2815,9 +3291,56 @@ impl Controller {
         };
         self.devices[di].vid = u16::from_le_bytes([dd[8], dd[9]]);
         self.devices[di].pid = u16::from_le_bytes([dd[10], dd[11]]);
+        self.devices[di].bcd_usb = u16::from_le_bytes([dd[2], dd[3]]);
         self.devices[di].class = dd[4];
         self.devices[di].subclass = dd[5];
         self.devices[di].protocol = dd[6];
+        let bcd = self.devices[di].bcd_usb;
+        kprintln!(
+            "  usb: device {:04x}:{:04x} on root port {} route {:#x}, {}, link {}, bcdUSB {}.{:02x}, slot {}",
+            self.devices[di].vid,
+            self.devices[di].pid,
+            root_port,
+            route,
+            speed_name(speed),
+            pls_name(link_state),
+            bcd >> 8,
+            bcd & 0xff,
+            slot
+        );
+        if speed_is_superspeed(speed) {
+            self.stage = "BOS descriptor";
+            match self.get_bos(di) {
+                Ok(bos) => {
+                    self.devices[di].bos_valid = true;
+                    self.devices[di].bos_len = bos.total;
+                    self.devices[di].bos_caps = bos.caps;
+                    self.devices[di].bos_usb2_attr = bos.usb2_attr;
+                    self.devices[di].bos_ss_speeds = bos.ss_speeds;
+                    self.devices[di].bos_ss_func = bos.ss_func;
+                    self.devices[di].bos_u1_lat = bos.u1_lat;
+                    self.devices[di].bos_u2_lat = bos.u2_lat;
+                    self.devices[di].max_exit_latency = bos.max_exit;
+                    kprintln!(
+                        "  usb: BOS {} bytes, {} cap(s), USB2-ext attr {:#010x}, SS speeds {:#06x} func {}, U1 {} us, U2 {} us, max exit {} us",
+                        bos.total,
+                        bos.caps,
+                        bos.usb2_attr,
+                        bos.ss_speeds,
+                        bos.ss_func,
+                        bos.u1_lat,
+                        bos.u2_lat,
+                        bos.max_exit
+                    );
+                }
+                Err(e) => kprintln!(
+                    "  usb: BOS read failed on root port {} route {:#x}: {} (continuing)",
+                    root_port,
+                    route,
+                    e.name()
+                ),
+            }
+        }
 
         self.stage = "configuration descriptor";
         let (cfg, n) = match self.get_config_descriptor(di) {
@@ -2866,6 +3389,18 @@ impl Controller {
                 self.devices[di].i_protocol = bot.iface_protocol;
                 self.devices[di].config_value = bot.config_value;
                 self.devices[di].ep_addr = bot.in_addr;
+                self.devices[di].ss_burst = bot.in_burst.max(bot.out_burst);
+                self.devices[di].ss_bpi = bot.in_bpi;
+                self.devices[di].ss_attr = 0;
+                if bot.in_burst != 0 || bot.out_burst != 0 {
+                    kprintln!(
+                        "  usb: SuperSpeed BOT endpoint companions: IN max burst {}, OUT max burst {}, bytes/interval {}/{}",
+                        bot.in_burst,
+                        bot.out_burst,
+                        bot.in_bpi,
+                        bot.out_bpi
+                    );
+                }
                 let result = self.configure_storage(di, &bot);
                 self.ndev += 1;
                 if let Err(e) = result {
@@ -2899,6 +3434,16 @@ impl Controller {
         self.devices[di].config_value = info.config_value;
         self.devices[di].ep_addr = info.ep_addr;
         self.devices[di].ep_maxp = info.ep_maxp;
+        self.devices[di].ss_burst = info.ss_burst;
+        self.devices[di].ss_bpi = info.ss_bpi;
+        self.devices[di].ss_attr = info.ss_attr;
+        if info.ss_burst != 0 || info.ss_bpi != 0 {
+            kprintln!(
+                "  usb: SuperSpeed interrupt endpoint companion: max burst {}, bytes/interval {}",
+                info.ss_burst,
+                info.ss_bpi
+            );
+        }
         let interval = if speed >= 3 {
             info.ep_interval.saturating_sub(1).max(1).min(15)
         } else {
@@ -3078,6 +3623,38 @@ impl Controller {
     }
 }
 
+struct BosInfo {
+    total: u8,
+    caps: u8,
+    has_usb2: bool,
+    usb2_attr: u32,
+    has_ss: bool,
+    ss_attr: u8,
+    ss_speeds: u16,
+    ss_func: u8,
+    u1_lat: u8,
+    u2_lat: u16,
+    max_exit: u16,
+}
+
+impl BosInfo {
+    const fn empty() -> Self {
+        BosInfo {
+            total: 0,
+            caps: 0,
+            has_usb2: false,
+            usb2_attr: 0,
+            has_ss: false,
+            ss_attr: 0,
+            ss_speeds: 0,
+            ss_func: 0,
+            u1_lat: 0,
+            u2_lat: 0,
+            max_exit: 0,
+        }
+    }
+}
+
 struct ConfigInfo {
     config_value: u8,
     iface: u8,
@@ -3088,10 +3665,15 @@ struct ConfigInfo {
     ep_addr: u8,
     ep_maxp: u16,
     ep_interval: u8,
+    ss_burst: u8,
+    ss_bpi: u16,
+    ss_attr: u8,
 }
 
 /// Walk a configuration descriptor and return the first HID interface with an
-/// interrupt IN endpoint.  Handles multi-interface configurations.
+/// interrupt IN endpoint.  Handles multi-interface configurations and the
+/// SuperSpeed endpoint companion descriptor (type 0x30) that follows the
+/// endpoint it describes on USB 3.x devices.
 fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
     if cfg.len() < 9 || cfg[1] != DT_CONFIG as u8 {
         return None;
@@ -3102,6 +3684,9 @@ fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
     let mut i = 0usize;
     let mut best: Option<ConfigInfo> = None;
     let mut cur: Option<ConfigInfo> = None;
+    // 0 = no preceding endpoint, 1 = the selected interrupt IN endpoint,
+    // 2 = some other endpoint.  A companion applies only to case 1.
+    let mut last_ep: u8 = 0;
     while i + 2 <= len {
         let blen = cfg[i] as usize;
         let btype = cfg[i + 1];
@@ -3115,6 +3700,7 @@ fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
                         best = Some(c);
                     }
                 }
+                last_ep = 0;
                 if blen >= 9 {
                     cur = Some(ConfigInfo {
                         config_value,
@@ -3126,6 +3712,9 @@ fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
                         ep_addr: 0,
                         ep_maxp: 0,
                         ep_interval: 0,
+                        ss_burst: 0,
+                        ss_bpi: 0,
+                        ss_attr: 0,
                     });
                 }
             }
@@ -3137,14 +3726,28 @@ fn parse_config(cfg: &[u8]) -> Option<ConfigInfo> {
                 }
             }
             DT_ENDPOINT => {
+                last_ep = 2;
                 if let Some(c) = cur.as_mut() {
                     if blen >= 7 && c.ep_addr == 0 {
                         let addr = cfg[i + 2];
                         let attrs = cfg[i + 3];
                         if attrs & 0x03 == 3 && addr & 0x80 != 0 {
                             c.ep_addr = addr;
-                            c.ep_maxp = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x07ff;
+                            c.ep_maxp =
+                                u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]) & 0x07ff;
                             c.ep_interval = cfg[i + 6];
+                            last_ep = 1;
+                        }
+                    }
+                }
+            }
+            DT_SS_EP_COMPANION => {
+                if last_ep == 1 {
+                    if let Some(c) = cur.as_mut() {
+                        if blen >= 6 {
+                            c.ss_burst = cfg[i + 2];
+                            c.ss_attr = cfg[i + 3];
+                            c.ss_bpi = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
                         }
                     }
                 }
@@ -3178,6 +3781,10 @@ struct BotInfo {
     in_maxp: u16,
     out_addr: u8,
     out_maxp: u16,
+    in_burst: u8,
+    out_burst: u8,
+    in_bpi: u16,
+    out_bpi: u16,
 }
 
 fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
@@ -3189,6 +3796,8 @@ fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
     let config_value = cfg[5];
     let mut i = 0usize;
     let mut cur: Option<BotInfo> = None;
+    // 0 = none, 1 = the bulk IN endpoint, 2 = the bulk OUT endpoint.
+    let mut last_ep: u8 = 0;
     while i + 2 <= len {
         let blen = cfg[i] as usize;
         let btype = cfg[i + 1];
@@ -3202,6 +3811,7 @@ fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
                         return Some(c);
                     }
                 }
+                last_ep = 0;
                 if blen >= 9
                     && cfg[i + 5] == USB_CLASS_MASS_STORAGE
                     && cfg[i + 6] == MS_SUBCLASS_SCSI
@@ -3218,10 +3828,15 @@ fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
                         in_maxp: 0,
                         out_addr: 0,
                         out_maxp: 0,
+                        in_burst: 0,
+                        out_burst: 0,
+                        in_bpi: 0,
+                        out_bpi: 0,
                     });
                 }
             }
             DT_ENDPOINT => {
+                last_ep = 0;
                 if let Some(c) = cur.as_mut() {
                     if blen >= 7 && cfg[i + 3] & 0x03 == 2 {
                         let addr = cfg[i + 2];
@@ -3230,10 +3845,27 @@ fn parse_bot_config(cfg: &[u8]) -> Option<BotInfo> {
                             if c.in_addr == 0 && maxp != 0 && maxp <= 1024 {
                                 c.in_addr = addr;
                                 c.in_maxp = maxp;
+                                last_ep = 1;
                             }
                         } else if c.out_addr == 0 && maxp != 0 && maxp <= 1024 {
                             c.out_addr = addr;
                             c.out_maxp = maxp;
+                            last_ep = 2;
+                        }
+                    }
+                }
+            }
+            DT_SS_EP_COMPANION => {
+                if let Some(c) = cur.as_mut() {
+                    if blen >= 6 {
+                        let burst = cfg[i + 2];
+                        let bpi = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
+                        if last_ep == 1 {
+                            c.in_burst = burst;
+                            c.in_bpi = bpi;
+                        } else if last_ep == 2 {
+                            c.out_burst = burst;
+                            c.out_bpi = bpi;
                         }
                     }
                 }
@@ -3280,6 +3912,64 @@ fn parse_hub_config(cfg: &[u8]) -> Option<HubInfo> {
         i += blen;
     }
     None
+}
+
+/// Walk the xHCI Extended Capabilities list and decode every Supported
+/// Protocol capability (ID 2).  The returned major revision is what
+/// classifies ports as USB 2.0 or USB 3.x; QEMU's qemu-xhci reports USB 3.0
+/// at ports 1..4 and USB 2.0 at ports 5..8 (SS-first layout).
+fn parse_protocol_caps(
+    mmio: *mut u8,
+    hcc: u32,
+    max_ports: u8,
+    out: &mut [ProtocolInfo; MAX_PROTOCOLS],
+) -> usize {
+    let mut n = 0usize;
+    let xecp = ((hcc >> 16) & 0xffff) as u32;
+    if xecp == 0 {
+        return 0;
+    }
+    let mut off = xecp;
+    let mut guard = 0;
+    while off != 0 && guard < 64 {
+        let dw0 = unsafe { rd32(mmio, off.wrapping_mul(4)) };
+        let id = dw0 & 0xff;
+        let next = (dw0 >> 8) & 0xff;
+        if id == XCAP_SUPPORTED_PROTOCOL && n < MAX_PROTOCOLS {
+            let base = off.wrapping_mul(4);
+            // dword 1 is the four-character protocol name ("USB "); dword 2
+            // carries Port Offset[7:0], Port Count[15:8] and Protocol
+            // Defined[31:16].
+            let dw2 = unsafe { rd32(mmio, base.wrapping_add(8)) };
+            let major = ((dw0 >> 24) & 0xff) as u8;
+            let minor = ((dw0 >> 16) & 0xff) as u8;
+            let port_offset = (dw2 & 0xff) as u8;
+            let port_count = ((dw2 >> 8) & 0xff) as u8;
+            let defined = ((dw2 >> 16) & 0xffff) as u16;
+            let end = port_offset as u16 + port_count as u16;
+            if (major == 2 || major == 3)
+                && port_count != 0
+                && port_offset != 0
+                && end <= max_ports as u16 + 1
+            {
+                out[n] = ProtocolInfo {
+                    used: true,
+                    major,
+                    minor,
+                    port_offset,
+                    port_count,
+                    defined,
+                };
+                n += 1;
+            }
+        }
+        guard += 1;
+        if next == 0 {
+            break;
+        }
+        off = off.wrapping_add(next);
+    }
+    n
 }
 
 unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
@@ -3373,13 +4063,36 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
 
     c.legacy_handoff();
 
+    c.nprotocols = parse_protocol_caps(mmio, hcc, max_ports, &mut c.protocols);
+    let mut usb3_ports = 0u16;
+    for p in &c.protocols[..c.nprotocols.min(MAX_PROTOCOLS)] {
+        if p.major >= 3 {
+            usb3_ports = usb3_ports.saturating_add(p.port_count as u16);
+        }
+        kprintln!(
+            "  xhci: supported protocol USB {}.{} at ports {}..={} ({} ports, defined {:#06x})",
+            p.major,
+            p.minor,
+            p.port_offset,
+            p.port_offset as u16 + p.port_count as u16 - 1,
+            p.port_count,
+            p.defined
+        );
+    }
+    if c.nprotocols == 0 {
+        kprintln!(
+            "  xhci: no Supported Protocol capabilities; ports are treated as USB2 unless CAS forces a warm reset"
+        );
+    }
+
     kprintln!(
-        "  xhci: controller {}.{}, {} ports, {} slots, {}-byte contexts",
+        "  xhci: controller {}.{}, {} ports, {} slots, {}-byte contexts, {} USB3 port(s)",
         version >> 8,
         (version >> 4) & 0xf,
         max_ports,
         max_slots,
-        ctx_size
+        ctx_size,
+        usb3_ports
     );
 
     c.reset().map_err(|e| ("controller reset", e))?;
@@ -3437,8 +4150,8 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
             kprintln!("  usb: port {} over-current, skipped", port);
             continue;
         }
-        let speed = match c.reset_port(port) {
-            Ok(s) => s,
+        let (speed, link_state) = match c.reset_port(port) {
+            Ok(v) => v,
             Err(e) => {
                 kprintln!("  xhci: port {} reset failed: {}", port, e.name());
                 ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -3450,12 +4163,13 @@ unsafe fn bring_up(dev: &PciDevice) -> Result<(), (&'static str, UsbError)> {
             continue;
         }
         kprintln!(
-            "  usb: port {} enabled, {} (id {})",
+            "  usb: port {} enabled, {} (id {}), link {}",
             port,
             speed_name(speed),
-            speed
+            speed,
+            pls_name(link_state)
         );
-        match c.enumerate_device(ROOT_PARENT, 0, port, 0, 1, speed) {
+        match c.enumerate_device(ROOT_PARENT, 0, port, 0, 1, speed, link_state) {
             Ok(()) => {}
             Err(e) => {
                 kprintln!(
@@ -3578,6 +4292,21 @@ pub fn shell_info() {
         c.max_slots,
         c.ctx_size
     );
+    if c.nprotocols == 0 {
+        kprintln!("xhci: supported protocols: none (ports treated as USB2 by default)");
+    } else {
+        for p in &c.protocols[..c.nprotocols.min(MAX_PROTOCOLS)] {
+            kprintln!(
+                "xhci: supported protocol USB {}.{} ports {}..{} ({} ports, defined {:#06x})",
+                p.major,
+                p.minor,
+                p.port_offset,
+                p.port_offset as u16 + p.port_count as u16 - 1,
+                p.port_count,
+                p.defined
+            );
+        }
+    }
     kprintln!(
         "usb: {} device(s), {} events, {} port change(s), {} error(s)",
         c.ndev,
@@ -3600,7 +4329,7 @@ pub fn shell_info() {
             hid_name(d.kind)
         };
         kprintln!(
-            "  idx {} addr {} port {} {} {:04x}:{:04x} class {:02x}/{:02x}/{:02x} route {:#x} parent {}:{} iface {:02x}/{:02x}/{:02x} {} ep=0x{:02x} events={}",
+            "  idx {} addr {} port {} {} {:04x}:{:04x} class {:02x}/{:02x}/{:02x} route {:#x} parent {}:{} iface {:02x}/{:02x}/{:02x} {} ep=0x{:02x} events={} bcdUSB {}.{:02x} link {}",
             i,
             d.slot,
             d.port,
@@ -3618,8 +4347,31 @@ pub fn shell_info() {
             d.i_protocol,
             label,
             d.ep_addr,
-            DEV_EVENTS[i].load(Ordering::Relaxed)
+            DEV_EVENTS[i].load(Ordering::Relaxed),
+            d.bcd_usb >> 8,
+            d.bcd_usb & 0xff,
+            pls_name(d.link_state)
         );
+        if d.bos_valid {
+            kprintln!(
+                "      BOS: {} bytes, {} cap(s), USB2-ext attr {:#010x}, SS speeds {:#06x} func {}, U1 {} us, U2 {} us, max exit {} us",
+                d.bos_len,
+                d.bos_caps,
+                d.bos_usb2_attr,
+                d.bos_ss_speeds,
+                d.bos_ss_func,
+                d.bos_u1_lat,
+                d.bos_u2_lat,
+                d.max_exit_latency
+            );
+        }
+        if d.ss_burst != 0 {
+            kprintln!(
+                "      SuperSpeed endpoint: max burst {}, bytes/interval {}",
+                d.ss_burst,
+                d.ss_bpi
+            );
+        }
     }
     for i in 0..STORAGE_SLOTS {
         if let Some(s) = storage_snapshot(i) {
