@@ -186,9 +186,10 @@ The user's explicit steering for this repository:
   eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
   PTY/job-control are implemented; strict seccomp and
   `PR_SET_NO_NEW_PRIVS` exist, but filter BPF, namespaces, X11/GTK and a
-  file-backed page cache are absent. Firefox and Zen do **not** run; do not
-  claim they do. The measured blocker evidence is in
-  `compat/docs/FIREFOX_FEASIBILITY.md`.
+  file-backed page cache are absent. Firefox 160.0.1 `firefox-bin --version` and profile/NSS
+  initialization now pass on BIOS and UEFI ATA; no Firefox page, window or
+  Zen run is claimed. Current blockers are headless `gfxtest`/gdk-pixbuf and
+  content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
