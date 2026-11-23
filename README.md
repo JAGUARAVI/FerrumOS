@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **GPU M1.** virtio-gpu feature/capset probing, a bounded GEM allocator,
+  KMS scanout and one verified virgl 3D clear path (`make test-gpu`). There is
+  no GBM/EGL/GLES/Vulkan API or render node yet.
 * **Default desktop theme `ferrum-nocturne`.** Floating top bar, dock,
   launcher, workspaces, live system monitor and a keybind cheatsheet in the
   native Wayland desktop (`make test-desktop`).
