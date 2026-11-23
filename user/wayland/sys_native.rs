@@ -76,6 +76,15 @@ pub fn mmap_shared(fd: c_int, len: usize, prot: u32, off: u64) -> Result<*mut u8
     }
 }
 
+pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> Result<i64, c_int> {
+    let r = crate::lseek(fd as usize, offset, whence as usize);
+    if r < 0 {
+        Err(r as c_int)
+    } else {
+        Ok(r as i64)
+    }
+}
+
 pub fn munmap(ptr: *mut u8, len: usize) {
     let _ = crate::munmap(ptr as usize, len);
 }

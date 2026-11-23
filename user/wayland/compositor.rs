@@ -36,6 +36,7 @@ const GLOBAL_SHM: u32 = 2;
 const GLOBAL_SEAT: u32 = 3;
 const GLOBAL_OUTPUT: u32 = 4;
 const GLOBAL_XDG: u32 = 5;
+const GLOBAL_DATA_DEVICE: u32 = 6;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -138,13 +139,38 @@ impl Region {
 }
 
 struct ShmMap {
-    ptr: *mut u8,
-    len: usize,
+    ptr: core::sync::atomic::AtomicUsize,
+    len: core::sync::atomic::AtomicUsize,
+    fd: c_int,
+}
+
+impl ShmMap {
+    fn ptr(&self) -> *mut u8 {
+        self.ptr.load(core::sync::atomic::Ordering::Relaxed) as *mut u8
+    }
+    fn len(&self) -> usize {
+        self.len.load(core::sync::atomic::Ordering::Relaxed)
+    }
+    /// `wl_shm_pool.resize`: remap from the retained pool fd, then publish
+    /// the new mapping atomically and drop the old one.  Clients may only
+    /// grow a pool below MAX_SHM; a failed mmap leaves the old mapping live.
+    unsafe fn resize(&self, size: usize) -> bool {
+        let len = (size + 0xfff) & !0xfff;
+        let ptr = match crate::sys::mmap_shared(self.fd, len, PROT_READ, 0) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
+        let old_ptr = self.ptr.swap(ptr as usize, core::sync::atomic::Ordering::Relaxed);
+        let old_len = self.len.swap(len, core::sync::atomic::Ordering::Relaxed);
+        crate::sys::munmap(old_ptr as *mut u8, old_len);
+        true
+    }
 }
 
 impl Drop for ShmMap {
     fn drop(&mut self) {
-        crate::sys::munmap(self.ptr, self.len);
+        crate::sys::munmap(self.ptr(), self.len());
+        crate::sys::close(self.fd);
     }
 }
 
@@ -167,6 +193,7 @@ struct XdgSurface {
     surface: u32,
     toplevel: Option<u32>,
     configure_serial: u32,
+    pending_serials: Vec<u32>,
     configured: bool,
     acked: bool,
 }
@@ -199,6 +226,8 @@ enum ObjKind {
     XdgToplevel,
     XdgPositioner,
     Callback,
+    DataDeviceManager,
+    Ignored,
 }
 
 enum Obj {
@@ -220,6 +249,8 @@ enum Obj {
     XdgToplevel(XdgToplevel),
     XdgPositioner,
     Callback,
+    DataDeviceManager,
+    Ignored,
 }
 
 impl Obj {
@@ -243,6 +274,8 @@ impl Obj {
             Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
             Obj::XdgPositioner => ObjKind::XdgPositioner,
             Obj::Callback => ObjKind::Callback,
+            Obj::DataDeviceManager => ObjKind::DataDeviceManager,
+            Obj::Ignored => ObjKind::Ignored,
         }
     }
 }
@@ -323,6 +356,7 @@ pub struct Server {
     has_keyboard: bool,
     has_pointer: bool,
     keymap_fd: c_int,
+    keymap_size: u32,
     pending_commits: Vec<(usize, u32)>,
     drm_presented: bool,
     headless_reported: bool,
@@ -339,7 +373,23 @@ impl Server {
         has_keyboard: bool,
         has_pointer: bool,
     ) -> Server {
-        let keymap_fd = crate::sys::open(b"/dev/null", O_RDONLY | O_CLOEXEC).unwrap_or(-1);
+        // GTK3 dereferences the default XKB keymap during init and does not
+        // accept NO_KEYMAP with size 0.  Prefer the image's compiled keymap;
+        // fall back to the historical /dev/null NO_KEYMAP when absent.
+        let mut keymap_fd = crate::sys::open(b"/dev/null", O_RDONLY | O_CLOEXEC).unwrap_or(-1);
+        let mut keymap_size = 0u32;
+        if let Ok(fd) = crate::sys::open(b"/disk/share/xkb/us.xkb", O_RDONLY | O_CLOEXEC) {
+            let n = crate::sys::lseek(fd, 0, 2).unwrap_or(-1);
+            if n > 0 && n < 1024 * 1024 {
+                let _ = crate::sys::lseek(fd, 0, 0);
+                crate::sys::close(keymap_fd);
+                keymap_fd = fd;
+                keymap_size = n as u32;
+                logline!("WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size={}", n);
+            } else {
+                crate::sys::close(fd);
+            }
+        }
         Server {
             clients: Vec::new(),
             kms,
@@ -369,6 +419,7 @@ impl Server {
             has_keyboard,
             has_pointer,
             keymap_fd,
+            keymap_size,
             pending_commits: Vec::new(),
             drm_presented: false,
             headless_reported: false,
@@ -411,6 +462,7 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_SEAT, "wl_seat", SEAT_VERSION);
         self.send_global(ci, registry, GLOBAL_OUTPUT, "wl_output", OUTPUT_VERSION);
         self.send_global(ci, registry, GLOBAL_XDG, "xdg_wm_base", XDG_VERSION);
+        self.send_global(ci, registry, GLOBAL_DATA_DEVICE, "wl_data_device_manager", 3);
     }
 
     fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
@@ -700,6 +752,40 @@ impl Server {
             ObjKind::Callback => {
                 Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "wl_callback has no requests"))
             }
+            ObjKind::DataDeviceManager => self.req_data_device_manager(ci, id, opcode, r),
+            ObjKind::Ignored => Ok(true),
+        }
+    }
+
+    /// Minimal `wl_data_device_manager`.  GTK4 treats this global as required
+    /// even when no clipboard/DnD payload is exchanged; sources/devices are
+    /// bounded inert objects and carry no selection data.
+    fn req_data_device_manager(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+    ) -> PResult<bool> {
+        match opcode {
+            0 => {
+                let new_id = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_data_source trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Ignored)?;
+                Ok(true)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let _seat = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_data_device trailing data"));
+                }
+                self.add_object(ci, new_id, Obj::Ignored)?;
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_device_manager request")),
         }
     }
 
@@ -782,6 +868,12 @@ impl Server {
                 }
                 self.add_object(ci, new_id, Obj::Output)?;
                 self.send_output_info(ci, new_id, version);
+            }
+            GLOBAL_DATA_DEVICE if interface == "wl_data_device_manager" => {
+                if version > 3 {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_data_device_manager version too high"));
+                }
+                self.add_object(ci, new_id, Obj::DataDeviceManager)?;
             }
             GLOBAL_XDG if interface == "xdg_wm_base" => {
                 if version > XDG_VERSION {
@@ -1078,13 +1170,18 @@ impl Server {
         };
         fds.remove(0);
         let len = ((size as usize) + 0xfff) & !0xfff;
-        let ptr = crate::sys::mmap_shared(fd, len, PROT_READ, 0);
-        crate::sys::close(fd);
-        let ptr = match ptr {
+        let ptr = match crate::sys::mmap_shared(fd, len, PROT_READ, 0) {
             Ok(p) => p,
-            Err(_) => return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed")),
+            Err(_) => {
+                crate::sys::close(fd);
+                return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed"));
+            }
         };
-        let map = Arc::new(ShmMap { ptr, len });
+        let map = Arc::new(ShmMap {
+            ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
+            len: core::sync::atomic::AtomicUsize::new(len),
+            fd,
+        });
         self.add_object(ci, new_id, Obj::ShmPool(ShmPool { map, size }))?;
         logline!("WAYLAND-POOL client={} id={} size={} mmap={}", ci, new_id, size, len);
         Ok(true)
@@ -1132,7 +1229,7 @@ impl Server {
                     Some(v) => v,
                     None => return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer size overflow")),
                 };
-                if need > pool.size || need > pool.map.len as u64 {
+                if need > pool.size || need > pool.map.len() as u64 {
                     return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer exceeds shm pool"));
                 }
                 self.add_object(
@@ -1169,8 +1266,10 @@ impl Server {
                 if size == 0 || size > MAX_SHM as u64 {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize out of range"));
                 }
-                if size > pool.map.len as u64 {
-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize beyond mapping"));
+                if size > pool.map.len() as u64
+                    && !unsafe { pool.map.resize(size as usize) }
+                {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize remap failed"));
                 }
                 pool.size = size;
                 Ok(true)
@@ -1258,8 +1357,8 @@ impl Server {
 
     fn send_keymap(&mut self, ci: usize, kb: u32, version: u32) {
         let mut w = Writer::new(kb, 0); // wl_keyboard.keymap
-        w.u32(0); // NO_KEYMAP
-        w.u32(0); // size
+        w.u32(if self.keymap_size > 0 { 1 } else { 0 }); // XKB_V1 / NO_KEYMAP
+        w.u32(self.keymap_size);
         if self.keymap_fd >= 0 {
             self.emit_fds(ci, &mut w, &[self.keymap_fd]);
         } else {
@@ -1267,7 +1366,13 @@ impl Server {
             // protocol error; /dev/null is normally always present.
             self.emit(ci, &mut w);
         }
-        logline!("WAYLAND-KEYMAP client={} format=no_keymap fd={}", ci, self.keymap_fd);
+        logline!(
+            "WAYLAND-KEYMAP client={} format={} size={} fd={}",
+            ci,
+            if self.keymap_size > 0 { 1 } else { 0 },
+            self.keymap_size,
+            self.keymap_fd
+        );
         if version >= 4 {
             let mut r = Writer::new(kb, 5); // wl_keyboard.repeat_info
             r.i32(25).i32(250);
@@ -1369,6 +1474,7 @@ impl Server {
                         surface,
                         toplevel: None,
                         configure_serial: 0,
+                        pending_serials: Vec::new(),
                         configured: false,
                         acked: false,
                     }),
@@ -1474,7 +1580,12 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "ack_configure trailing data"));
                 }
-                if xs.configure_serial != 0 && serial != xs.configure_serial {
+                if serial == 0 {
+                    return Err(ProtoError::new(id, XDG_INVALID_SERIAL, "ack_configure serial 0"));
+                }
+                if let Some(pos) = xs.pending_serials.iter().position(|s| *s == serial) {
+                    xs.pending_serials.remove(pos);
+                } else if serial != xs.configure_serial {
                     return Err(ProtoError::new(id, XDG_INVALID_SERIAL, "ack_configure serial mismatch"));
                 }
                 xs.acked = true;
@@ -1762,6 +1873,10 @@ impl Server {
             .and_then(|c| c.objects.get_mut(&xdg_id))
         {
             xs.configure_serial = serial;
+            if xs.pending_serials.len() >= 8 {
+                xs.pending_serials.remove(0);
+            }
+            xs.pending_serials.push(serial);
             xs.configured = true;
             xs.acked = false;
         }
@@ -1988,8 +2103,8 @@ impl Server {
                     continue;
                 };
                 items.push(DrawItem {
-                    base: buf.map.ptr as usize,
-                    len: buf.map.len,
+                    base: buf.map.ptr() as usize,
+                    len: buf.map.len(),
                     offset: buf.offset as usize,
                     width: buf.width,
                     height: buf.height,

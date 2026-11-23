@@ -37,6 +37,8 @@ extern "C" {
     fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
     #[link_name = "close"]
     fn c_close(fd: c_int) -> c_int;
+    #[link_name = "lseek"]
+    fn c_lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
     #[link_name = "read"]
     fn c_read(fd: c_int, buf: *mut c_void, len: usize) -> isize;
     #[link_name = "ioctl"]
@@ -82,6 +84,15 @@ pub fn open(path: &[u8], flags: c_int) -> Result<c_int, c_int> {
         Err(errno())
     } else {
         Ok(fd)
+    }
+}
+
+pub fn lseek(fd: c_int, offset: i64, whence: c_int) -> Result<i64, c_int> {
+    let r = unsafe { c_lseek(fd, offset, whence) };
+    if r < 0 {
+        Err(errno())
+    } else {
+        Ok(r)
     }
 }
 
