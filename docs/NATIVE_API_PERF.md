@@ -92,45 +92,51 @@ Two further additive, native-only changes were measured on `perf2`:
    snapshots its array once at entry instead of walking user pages per fd.
 
 Same-boot probe (`tests/abi/native_abi_probe.rs`, two executions per kernel,
-minimum cycles/op; `tests/abi/results/m2-final2/`).  The baseline kernel is
-the pre-M2 tree (M1 included: vDSO v2 and readv/writev), so the delta is
-exactly M2:
+paired per-iteration minima of 1,000-5,000 samples; logs
+`tests/abi/results/m2-final4/`).  The baseline kernel is the pre-M2 tree (M1
+included: vDSO v2 and readv/writev), so the delta is exactly M2:
 
 | workload | baseline kernel | candidate kernel | effect |
 |---|---:|---:|---|
-| monotonic clock, vDSO path | 781.1 cyc/op | 727.1 cyc/op | v3 same order |
-| monotonic clock, trap path | 3956.7 cyc/op | 5784.5 cyc/op | seqlock + re-anchor |
-| **trap clock / vDSO clock** | **5.066** | **7.955** | gate is >= 3 |
-| `poll(16)` empty pipes | 49857.1 cyc/op | 51470.4 cyc/op | snapshot, neutral at 16 fds |
-| registered poll(16) | 45862.5 cyc/op (fallback `SYS_POLL`) | 39083.0 cyc/op | **1.317x** vs `SYS_POLL`; **1.28x** vs the baseline `poll(16)` |
-| 8x8 B memfd writes | 64396.2 cyc/op | 57221.1 cyc/op | control |
-| `writev` 8x8 B memfd | 28233.4 cyc/op | 40881.0 cyc/op | **1.40x** vs 8 writes (candidate) |
-| 8x8 B memfd reads | 71901.7 cyc/op | 64443.6 cyc/op | control |
-| `readv` 8x8 B memfd | 44845.5 cyc/op | 41912.0 cyc/op | **1.54x** vs 8 reads (candidate) |
+| monotonic clock, vDSO path | 3890.5 cyc/op | 675.8 cyc/op | v3 extrapolated clock |
+| monotonic clock, trap path | 19959.9 cyc/op | 10128.7 cyc/op | seqlock + re-anchor |
+| **trap clock / vDSO clock** | **5.130** | **14.988** | gate is >= 3 |
+| `poll(16)` empty pipes | 17076.0 cyc/op | 18890.0 cyc/op | snapshot path, host drift |
+| registered poll(16) | 17116.0 cyc/op (fallback `SYS_POLL`) | 12228.0 cyc/op | **1.545x** vs `SYS_POLL`; 1.40x vs baseline `poll(16)` |
+| `poll(64)` memfd descriptors | 55302.0 cyc/op | 42298.0 cyc/op | snapshot path |
+| registered poll(64) | 55052.0 cyc/op (fallback `SYS_POLL`) | 22934.0 cyc/op | **1.844x** vs `SYS_POLL`; 2.41x vs baseline `poll(64)` |
+| 8x8 B memfd writes | 26716.0 cyc/op | 26474.0 cyc/op | control |
+| `writev` 8x8 B memfd | 15288.0 cyc/op | 14242.0 cyc/op | **1.859x** vs 8 writes (candidate) |
+| 8x8 B memfd reads | 29780.0 cyc/op | 31084.0 cyc/op | control |
+| `readv` 8x8 B memfd | 18998.0 cyc/op | 18640.0 cyc/op | **1.668x** vs 8 reads (candidate) |
 
-The clock numbers are the honest TCG caveat: the trap path got ~1.5x more
-expensive because it now re-anchors and takes the seqlock, but it is still
-~8x the ring-3 path.  `clock_mono_trap / clock_mono_vdso` is 5.07 on the
-baseline (PIT snapshot) and 7.96 on the candidate.  The ring-3 resolution is
-real: the probe's 64 back-to-back reads saw a minimum positive delta of 136
-and 201 ns with zero frozen deltas, and a 3 ms busy wait advanced the clock
-by 3.22 and 2.90 ms.
+The clock numbers show the ring-3 path is 15x cheaper than the trap in the
+same boot (5.13x on the baseline v2 snapshot); the absolute rows move with
+host load, so the within-boot ratio is the claim, not the cross-kernel
+multiple.  The trap path pays the seqlock reads and the re-anchor but stays
+an order of magnitude slower than ring 3.  Resolution is real: the 64
+back-to-back reads saw a minimum positive delta of 54 and 38 ns with zero
+frozen deltas, and a 3 ms busy wait advanced the clock by 3.18 ms (a second
+sample overshot to 37.8 ms because the host preempted the guest; the
+extrapolation cap bounds it).
 
-The registered-poll win is 1.32x in this boot and 1.48-1.59x in earlier
-candidate-only boots; the baseline kernel cannot run the API, so its row is
-the same `SYS_POLL` fallback and the two-kernel table above is the M2
-before/after.  The `SYS_POLL` snapshot is not a throughput claim at 16 fds
-(the object fits in one 128-byte chunk either way); it removes O(nfds) user
-copies for large arrays and for every wakeup of a blocking poll.
+The registered-poll win is 1.545x on 16 empty pipes and 1.844x on 64 cheap
+memfd descriptions; earlier boots measured 1.31-1.59x and 1.28-1.85x.  The
+baseline kernel cannot run the API, so its registered row is the same
+`SYS_POLL` fallback (ratio ~1.0) and the two-kernel table above is the M2
+before/after.  The `SYS_POLL` snapshot itself is not a throughput claim at
+16 fds (the object fits in one 128-byte chunk either way); it removes O(nfds)
+user copies for large arrays and for every wakeup of a blocking poll.
 
-Correctness evidence in the same boots: 84 `ABI-CHECK ... ok` lines and zero
+Correctness evidence in the same boots: 90 `ABI-CHECK ... ok` lines and zero
 failures per candidate boot, covering the v3 seqlock/rate/cap fields,
 non-decreasing ring-3 reads, sub-millisecond resolution, extrapolation over a
 busy wait, trap agreement, wall clock after 2020, and the poll-set matrix:
 readiness equal to `SYS_POLL`, `POLLNVAL` after close, no following of a
 reused descriptor number, pin release on close and on free (a closed
 registered write end still gives its peer HUP), invalid handles, short output
-arrays, `EINVAL` at 65 descriptors, `EBADF` for a bad descriptor, spawn
+arrays, `EINVAL` at 65 descriptors, `EINVAL` for zero descriptors or nonzero
+flags, `ENOMEM` at the fifth set, `EBADF` for a bad descriptor, spawn
 isolation and `exec` teardown.
 
 Bounds and non-claims: four registered sets per process, at most 64

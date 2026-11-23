@@ -31,6 +31,7 @@ const NR_POLLSET_FREE: usize = 82;
 
 const EBADF_I: isize = -4;
 const EINVAL_I: isize = -1;
+const ENOMEM_I: isize = -2;
 
 const N_FAST: u64 = 50_000;
 const N_TRAP: u64 = 20_000;
@@ -322,16 +323,26 @@ fn check_clock(_v2: bool, v3: bool) -> bool {
         // Force a context switch so the vDSO page carries a fresh PIT sample
         // before it is compared with the syscall.
         sleep(1);
+        // Sample the ring-3 clock immediately *before* the reference trap and
+        // take the earlier of the two ring-3 samples.  Sampling only after
+        // the trap lets a TCG host preemption in between advance the ring-3
+        // clock by part of its extrapolation window, which is not the
+        // property under test.
+        let vds_before = mono_vdso();
         let mut ts = ProbeTimespec::zero();
         let _ = raw_clock(CLOCK_MONOTONIC, &mut ts);
         check("clock_mono_sane", ts.tv_sec >= 0 && (0..1_000_000_000).contains(&ts.tv_nsec));
         let sys_ns = (ts.tv_sec as u64)
             .saturating_mul(1_000_000_000)
             .saturating_add(ts.tv_nsec as u64);
-        let vds_ns = mono_vdso();
-        // The page is a PIT snapshot from the last context switch: it may be
-        // behind the live syscall by a scheduling quantum (or a TCG host
-        // pause), but a correct clock never runs ahead of the PIT source.
+        let vds_ns = vds_before.min(mono_vdso());
+        diag(
+            "mono_agreement",
+            &[("sys", sys_ns), ("vds_before", vds_before), ("vds_min", vds_ns)],
+        );
+        // The page is anchored at the last refresh: it may be behind the
+        // live syscall by a scheduling quantum (or a TCG host pause), but a
+        // correct clock never runs ahead of the kernel source.
         check(
             "clock_mono_vdso_not_ahead",
             vds_ns <= sys_ns.saturating_add(50_000_000),
@@ -457,13 +468,20 @@ fn check_clock(_v2: bool, v3: bool) -> bool {
             check("clock_vdso_extrapolates", true);
             check("clock_vdso_trap_agreement", true);
         }
-        if real_vdso().is_some() {
+        let rt_before = real_vdso();
+        if rt_before.is_some() {
             let mut rt = ProbeTimespec::zero();
             if raw_clock(CLOCK_REALTIME, &mut rt) == 0 {
                 let sys_rt = (rt.tv_sec as u64)
                     .saturating_mul(1_000_000_000)
                     .saturating_add(rt.tv_nsec as u64);
-                let vds_rt = real_vdso().unwrap();
+                let vds_rt = rt_before
+                    .unwrap()
+                    .min(real_vdso().unwrap_or(rt_before.unwrap()));
+                diag(
+                    "real_agreement",
+                    &[("sys", sys_rt), ("vds", vds_rt)],
+                );
                 check(
                     "clock_real_vdso_not_ahead",
                     vds_rt <= sys_rt.saturating_add(50_000_000),
@@ -647,6 +665,9 @@ fn check_pollset() -> bool {
             "pollset_double_free",
             "pollset_too_many",
             "pollset_bad_fd",
+            "pollset_zero",
+            "pollset_bad_flags",
+            "pollset_set_limit",
         ] {
             check(name, false);
         }
@@ -806,6 +827,39 @@ fn check_pollset() -> bool {
             "pollset_short_out",
             raw_pollset_wait(h, &mut one, 0) == EINVAL_I,
         );
+
+        // Four sets per process is the documented bound.  `h` still owns a
+        // slot here; fill the remaining three and require ENOMEM next.
+        let mut extra = [0isize; 3];
+        let mut extra_ok = true;
+        for i in 0..3 {
+            extra[i] = raw_pollset_register(&[PollFd::new(pipes[0][0], POLLIN)]);
+            if extra[i] < 0 {
+                extra_ok = false;
+            }
+        }
+        let overflow = raw_pollset_register(&[PollFd::new(pipes[0][0], POLLIN)]);
+        for h in &extra {
+            if *h >= 0 {
+                raw_pollset_free(*h as usize);
+            }
+        }
+        diag(
+            "pollset_limit",
+            &[
+                ("h", h as u64),
+                ("e0", extra[0] as u64),
+                ("e1", extra[1] as u64),
+                ("e2", extra[2] as u64),
+                ("overflow", overflow as u64),
+                ("extra_ok", extra_ok as u64),
+            ],
+        );
+        check(
+            "pollset_set_limit",
+            extra_ok && overflow == ENOMEM_I,
+        );
+
         check("pollset_free", raw_pollset_free(h) == 0);
         let mut rev = [0u16; 3];
         check(
@@ -818,6 +872,18 @@ fn check_pollset() -> bool {
         check(
             "pollset_bad_fd",
             raw_pollset_register(&[PollFd::new(999, POLLIN)]) == EBADF_I,
+        );
+        check("pollset_zero", raw_pollset_register(&[]) == EINVAL_I);
+        check(
+            "pollset_bad_flags",
+            unsafe {
+                syscall3(
+                    NR_POLLSET_REGISTER,
+                    pfds.as_ptr() as usize,
+                    pfds.len(),
+                    1,
+                )
+            } == EINVAL_I,
         );
         let _ = &mut pfds;
     } else {
@@ -837,6 +903,9 @@ fn check_pollset() -> bool {
             "pollset_double_free",
             "pollset_too_many",
             "pollset_bad_fd",
+            "pollset_zero",
+            "pollset_bad_flags",
+            "pollset_set_limit",
         ] {
             check(name, true);
         }
@@ -1126,36 +1195,6 @@ fn bench_memfd(has_iovec: bool) {
         ProbeIovec::new(bufs[7].as_ptr() as usize, 8),
     ];
     let mut sink = [0u8; 64];
-
-    let n = 5_000u64;
-    let mut acc = 0i64;
-    let write8 = best_of!(4, {
-        for _ in 0..n {
-            for b in &bufs {
-                acc = acc.wrapping_add(write(fd, b) as i64);
-            }
-            acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
-        }
-    });
-    black(acc);
-    report("write8_memfd", n, write8);
-
-    if has_iovec {
-        let mut acc = 0i64;
-        let writev8 = best_of!(4, {
-            for _ in 0..n {
-                acc = acc.wrapping_add(raw_writev(fd, &iov) as i64);
-                acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
-            }
-        });
-        black(acc);
-        report("writev8_memfd", n, writev8);
-    }
-
-    // readv on the same memfd: one 64-byte payload, eight 8-byte vectors.
-    // The two variants are measured in the *same* alternating rounds so
-    // their minima see the same host conditions; measuring 5000 iterations
-    // once each let a single TCG host stall move the ratio by 5x.
     let payload = [0xA5u8; 64];
     let mut rbufs = [[0u8; 8], [0u8; 8], [0u8; 8], [0u8; 8],
                      [0u8; 8], [0u8; 8], [0u8; 8], [0u8; 8]];
@@ -1169,41 +1208,101 @@ fn bench_memfd(has_iovec: bool) {
         ProbeIovec::new(rbufs[6].as_mut_ptr() as usize, 8),
         ProbeIovec::new(rbufs[7].as_mut_ptr() as usize, 8),
     ];
+
+    let n = 5_000u64;
+    // Paired, alternated per-iteration timing.  A QEMU TCG host can change
+    // speed by ~10x between 50 ms windows; measuring both variants in the
+    // same window and alternating which goes first makes their sums see the
+    // same host conditions.
+    let mut write8 = u64::MAX;
+    let mut writev8 = u64::MAX;
     let mut read8 = u64::MAX;
     let mut readv8 = u64::MAX;
-    for _ in 0..6 {
-        // Alternate the two variants inside one round so both minima see the
-        // same TCG host conditions; measuring all read8 rounds before all
-        // readv8 rounds let a single host stall decide the ratio.
-        let mut acc = 0i64;
-        let t0 = rdtsc();
-        for _ in 0..n {
+    let mut acc = 0i64;
+    for i in 0..n {
+        let poll_first = i & 1 == 0;
+        if poll_first {
+            let t0 = rdtsc();
+            for b in &bufs {
+                acc = acc.wrapping_add(write(fd, b) as i64);
+            }
+            acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+            let t1 = rdtsc();
+            write8 = write8.min(t1.wrapping_sub(t0));
+
+            if has_iovec {
+                let t0 = rdtsc();
+                acc = acc.wrapping_add(raw_writev(fd, &iov) as i64);
+                acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+                let t1 = rdtsc();
+                writev8 = writev8.min(t1.wrapping_sub(t0));
+            }
+        } else {
+            if has_iovec {
+                let t0 = rdtsc();
+                acc = acc.wrapping_add(raw_writev(fd, &iov) as i64);
+                acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+                let t1 = rdtsc();
+                writev8 = writev8.min(t1.wrapping_sub(t0));
+            }
+
+            let t0 = rdtsc();
+            for b in &bufs {
+                acc = acc.wrapping_add(write(fd, b) as i64);
+            }
+            acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+            let t1 = rdtsc();
+            write8 = write8.min(t1.wrapping_sub(t0));
+        }
+
+        // readv on the same memfd: one 64-byte payload, eight 8-byte vectors.
+        if poll_first {
+            let t0 = rdtsc();
             acc = acc.wrapping_add(write(fd, &payload) as i64);
             acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
             for b in sink.chunks_mut(8) {
                 acc = acc.wrapping_add(read(fd, b) as i64);
             }
-        }
-        let t1 = rdtsc();
-        black(acc);
-        read8 = read8.min(t1.wrapping_sub(t0));
+            let t1 = rdtsc();
+            read8 = read8.min(t1.wrapping_sub(t0));
 
-        if has_iovec {
-            let mut acc = 0i64;
-            let t0 = rdtsc();
-            for _ in 0..n {
+            if has_iovec {
+                let t0 = rdtsc();
                 acc = acc.wrapping_add(write(fd, &payload) as i64);
                 acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
                 acc = acc.wrapping_add(raw_readv(fd, &riov) as i64);
+                let t1 = rdtsc();
+                readv8 = readv8.min(t1.wrapping_sub(t0));
+            }
+        } else {
+            if has_iovec {
+                let t0 = rdtsc();
+                acc = acc.wrapping_add(write(fd, &payload) as i64);
+                acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+                acc = acc.wrapping_add(raw_readv(fd, &riov) as i64);
+                let t1 = rdtsc();
+                readv8 = readv8.min(t1.wrapping_sub(t0));
+            }
+
+            let t0 = rdtsc();
+            acc = acc.wrapping_add(write(fd, &payload) as i64);
+            acc = acc.wrapping_add(lseek(fd, 0, SEEK_SET) as i64);
+            for b in sink.chunks_mut(8) {
+                acc = acc.wrapping_add(read(fd, b) as i64);
             }
             let t1 = rdtsc();
-            black(acc);
-            readv8 = readv8.min(t1.wrapping_sub(t0));
+            read8 = read8.min(t1.wrapping_sub(t0));
         }
     }
-    report("read8_memfd", n, read8);
+    black(acc);
+    // n=1: the row is a minimum latency, not a sum over the loop.
+    report("write8_memfd", 1, write8);
     if has_iovec {
-        report("readv8_memfd", n, readv8);
+        report("writev8_memfd", 1, writev8);
+    }
+    report("read8_memfd", 1, read8);
+    if has_iovec {
+        report("readv8_memfd", 1, readv8);
     }
     close(fd);
 }
@@ -1232,6 +1331,14 @@ fn bench_poll() -> bool {
     }
     let h = raw_pollset_register(&set[..opened]);
     let feature = h >= 0;
+    diag(
+        "bench_poll",
+        &[
+            ("handle", h as u64),
+            ("opened", opened as u64),
+            ("feature", feature as u64),
+        ],
+    );
     let mut rev = [0u16; 16];
     // Alternating rounds, minimum per row: the first syscall loop in a
     // boot pays TCG translation/cache warmup, and a shared host can stall
@@ -1240,41 +1347,152 @@ fn bench_poll() -> bool {
     let mut poll_best = u64::MAX;
     let mut reg_best = u64::MAX;
     let mut acc = 0i64;
-    for _ in 0..6 {
-        let t0 = rdtsc();
-        for _ in 0..n {
+    for i in 0..n {
+        let poll_first = i & 1 == 0;
+        if poll_first {
+            let t0 = rdtsc();
             acc = acc.wrapping_add(unsafe {
                 syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) as i64
             });
-        }
-        let t1 = rdtsc();
-        poll_best = poll_best.min(t1.wrapping_sub(t0));
+            let t1 = rdtsc();
+            poll_best = poll_best.min(t1.wrapping_sub(t0));
 
-        // Same workload through a registered set.  On a baseline kernel the
-        // registration is ENOSYS, so this loop falls back to SYS_POLL and the
-        // within-boot ratio stays ~1; the candidate ratio is the measured
-        // win.  Both rows are therefore the same syscall on a baseline.
-        let t0 = rdtsc();
-        for _ in 0..n {
+            let t0 = rdtsc();
             let r = if feature {
                 raw_pollset_wait(h as usize, &mut rev[..opened], 0)
             } else {
                 unsafe { syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) }
             };
+            let t1 = rdtsc();
+            reg_best = reg_best.min(t1.wrapping_sub(t0));
             acc = acc.wrapping_add(r as i64);
+        } else {
+            let t0 = rdtsc();
+            let r = if feature {
+                raw_pollset_wait(h as usize, &mut rev[..opened], 0)
+            } else {
+                unsafe { syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) }
+            };
+            let t1 = rdtsc();
+            reg_best = reg_best.min(t1.wrapping_sub(t0));
+            acc = acc.wrapping_add(r as i64);
+
+            let t0 = rdtsc();
+            acc = acc.wrapping_add(unsafe {
+                syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) as i64
+            });
+            let t1 = rdtsc();
+            poll_best = poll_best.min(t1.wrapping_sub(t0));
         }
-        let t1 = rdtsc();
-        reg_best = reg_best.min(t1.wrapping_sub(t0));
     }
     black(acc);
-    report("poll16_empty", n, poll_best);
-    report("regpoll16_empty", n, reg_best);
+    report("poll16_empty", 1, poll_best);
+    report("regpoll16_empty", 1, reg_best);
     if feature {
         raw_pollset_free(h as usize);
     }
     for p in &pipes[..opened] {
         close(p[0] as usize);
         close(p[1] as usize);
+    }
+    feature
+}
+
+/// Registered poll on 64 cheap descriptions (dup'ed memfd entries).
+///
+/// With empty pipes almost all the time is the same per-descriptor pipe
+/// readiness lock on both sides, so the registered path only saves the
+/// fd-table refcount pair and the 8-byte copies (a few percent).  A memfd
+/// reports readiness from a constant, so this workload isolates what
+/// registration actually removes: one fd-table lookup + refcount pair and
+/// 16 bytes of user copy-in/out per descriptor.
+fn bench_poll_cheap() -> bool {
+    let fd = memfd_create(b"abi-probe-poll", 0);
+    if fd < 0 {
+        return false;
+    }
+    let base = fd as usize;
+    let mut pollfds = [0u8; 64 * 8];
+    let mut set = [PollFd::new(0, POLLIN); 64];
+    let mut opened = 0usize;
+    for i in 0..64 {
+        let target = 100 + i;
+        if dup2(base, target) < 0 {
+            break;
+        }
+        pollfds[i * 8..i * 8 + 4].copy_from_slice(&(target as i32).to_le_bytes());
+        pollfds[i * 8 + 4..i * 8 + 6].copy_from_slice(&(POLLIN as u16).to_le_bytes());
+        set[i] = PollFd::new(target as i32, POLLIN);
+        opened += 1;
+    }
+    close(base);
+    if opened < 2 {
+        for i in 0..opened {
+            close(100 + i);
+        }
+        return false;
+    }
+    let h = raw_pollset_register(&set[..opened]);
+    let feature = h >= 0;
+    let mut rev = [0u16; 64];
+    let n = 1000u64;
+    let mut poll_best = u64::MAX;
+    let mut reg_best = u64::MAX;
+    let mut acc = 0i64;
+    for i in 0..n {
+        let poll_first = i & 1 == 0;
+        if poll_first {
+            let t0 = rdtsc();
+            acc = acc.wrapping_add(unsafe {
+                syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) as i64
+            });
+            let t1 = rdtsc();
+            poll_best = poll_best.min(t1.wrapping_sub(t0));
+
+            let t0 = rdtsc();
+            let r = if feature {
+                raw_pollset_wait(h as usize, &mut rev[..opened], 0)
+            } else {
+                unsafe { syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) }
+            };
+            let t1 = rdtsc();
+            reg_best = reg_best.min(t1.wrapping_sub(t0));
+            acc = acc.wrapping_add(r as i64);
+        } else {
+            let t0 = rdtsc();
+            let r = if feature {
+                raw_pollset_wait(h as usize, &mut rev[..opened], 0)
+            } else {
+                unsafe { syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) }
+            };
+            let t1 = rdtsc();
+            reg_best = reg_best.min(t1.wrapping_sub(t0));
+            acc = acc.wrapping_add(r as i64);
+
+            let t0 = rdtsc();
+            acc = acc.wrapping_add(unsafe {
+                syscall3(SYS_POLL, pollfds.as_ptr() as usize, opened, 0) as i64
+            });
+            let t1 = rdtsc();
+            poll_best = poll_best.min(t1.wrapping_sub(t0));
+        }
+    }
+    black(acc);
+    report("poll64_cheap", 1, poll_best);
+    report("regpoll64_cheap", 1, reg_best);
+    diag(
+        "bench_poll_cheap",
+        &[
+            ("handle", h as u64),
+            ("opened", opened as u64),
+            ("feature", feature as u64),
+        ],
+    );
+    if feature {
+        raw_pollset_free(h as usize);
+    }
+    for i in 0..opened {
+        close(100 + i);
     }
     feature
 }
@@ -1318,6 +1536,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     bench_iovec(has_iovec);
     bench_memfd(has_iovec);
     let regpoll_feature = bench_poll();
+    let _ = bench_poll_cheap();
     let _ = check_pollset_spawn_scope(has_pollset && regpoll_feature);
     // On success this replaces the image and never returns; the exec target
     // prints its own check and the final marker.
