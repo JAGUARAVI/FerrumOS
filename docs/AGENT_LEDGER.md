@@ -269,8 +269,10 @@ reports but are part of the verified baseline.
    compute path crashes in JIT on dispatch.  The page cache re-reads 169–236
    MB per 143 MB closure; audit P1 #2 remains an optimization, not a V0
    blocker.  See `docs/VULKAN.md`.
-7. `wayland2` **`test-wayland` PASS** (`final-wayland.log`; popup/viewport/
-   touch + headless fallback; merge/`test-desktop` pending), `userland2`
+7. `wayland2` **merged** (`3897e555`; final docs/test-client commit) with
+   `test-wayland`/`test-wayland-native`/`test-desktop`/`test-gtk`/`test`/
+   `verify` reported PASS on the worker branch; combined `test-wayland`
+   rerun pending.  `userland2`
    **merged** as `ad9518e1` (A129), `logind` (svcd gate **PASS**, `test-dbus`
    pending), `storagefix` (persistence test) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
@@ -279,7 +281,7 @@ reports but are part of the verified baseline.
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | `test-largefile` rerun running; `test-ffs2` |
+| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits); secabi/pkg harnesses converted; `ffs2.rs` deleted; build + `test-fs`/`test-ffs2`/`test-largefile` pending. Stale pre-ATA largefile run stopped after 44 CPU-min with no host I/O. |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
@@ -297,6 +299,7 @@ reports but are part of the verified baseline.
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
+| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | ported to current main, matrix **312 live / 67 ENOSYS**; kernel build in progress; `test-linux` next |
 | perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser-native`/`browser`/`desktop`/`wayland` + A/B |
 
 ## Unclaimed gap list
