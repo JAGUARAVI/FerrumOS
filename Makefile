@@ -101,7 +101,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net
 
@@ -435,6 +435,14 @@ test-native-linux: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 test-drm: $(BIOS_IMG) hostfs
 	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
 	@set -eu; python3 tests/drm/drm_test.py
+
+# GPU M1: raw feature/capset probe, software GBM-like GEM allocator, and a
+# virgl 3D clear + fenced SUBMIT_3D + TRANSFER_FROM_HOST_3D pixel readback when
+# the host can start virtio-gpu-gl-pci (Xvfb + Mesa software GL).  Also covers
+# the 2D-only and no-GPU fallbacks, plus a UEFI software smoke boot.
+test-gpu: $(BIOS_IMG) hostfs
+	@echo "== GPU/software-GBM/virgl M1 test (q35, virtio-gpu[-gl]-pci, QMP)"
+	@set -eu; python3 tests/gpu/gpu_test.py
 
 # Intel HDA playback: codec CORB/RIRB enumeration, one 48 kHz S16LE stereo
 # stream, the bounded software mixer and /dev/audio + /dev/audioctl through the
@@ -886,6 +894,7 @@ help:
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
+	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"

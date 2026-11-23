@@ -66,11 +66,19 @@ this path and are unchanged when the device is absent.
 
 ## Explicit non-goals
 
-No GBM, EGL, GLES, Vulkan, llvmpipe, GPU 3D/virgl, fences, GEM prime/dmabuf,
+No GBM, EGL, GLES, Vulkan, llvmpipe, general GPU 3D/virgl (only the measured
+clear path in `docs/GRAPHICS_GPU.md`), asynchronous fences, GEM prime/dmabuf,
 DRM master/auth/lease, hotplug, cursor plane, multiple CRTCs/connectors,
 vblank events, hardware GPU drivers, physical-GPU claim, Wayland compositor,
 libinput/libxkbcommon, X11/XWayland, udev netlink, or session manager.  The
 native console still uses VBE and does not present through virtio-gpu.
+
+The separate GPU M1 work in `docs/GRAPHICS_GPU.md` adds a feature/capset
+probe, a software GBM-like linear GEM allocator and one measured virgl clear
+path (with a synchronous virtio-gpu command fence and transfer readback) on
+top of this KMS front end.  It still has no GBM/EGL/GLES/Vulkan API, no
+render node, no dmabuf/PRIME, no asynchronous fences and no compositor
+integration; it does not change this document's 2D KMS limits.
 
 ## Test
 
@@ -93,3 +101,17 @@ it as `/disk/bin/drmprobe`, and boots a copy of the BIOS image twice:
 
 The probe exits 0 only when every check passes.  QEMU 8.2 TCG is the test
 bench; this does not establish physical GPU support.
+
+## GPU M1 additions (separate document)
+
+`docs/GRAPHICS_GPU.md` describes the GPU feature/capset probe, the private
+`FERRUM_GEM_*` / `FERRUM_GPU_3D_CLEAR` ioctl subset on `card0`, the bounded
+software GBM-like GEM allocator and the measured virgl clear + fence +
+`TRANSFER_FROM_HOST_3D` pixel-verification path.  Run it with:
+
+```
+make test-gpu
+```
+
+There is still no `/dev/dri/renderD128`, GBM/EGL/GLES/Vulkan API, dmabuf/PRIME,
+asynchronous fence object or compositor integration.

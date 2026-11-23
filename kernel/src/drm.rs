@@ -1,27 +1,38 @@
-//! Bounded virtio-gpu 1.0 PCI driver and a minimal KMS/DRM front end.
+//! Bounded virtio-gpu 1.0 PCI driver, KMS front end and GPU M1 bring-up.
 //!
 //! This is DRM/KMS **M1**: one modern virtio-gpu control queue, one virtual
 //! connector/CRTC/encoder, dumb buffers backed by contiguous PMM pages, and a
 //! synchronous commit path (`DIRTYFB`, `SETCRTC`, flag-less `PAGE_FLIP`) that
 //! transfers the buffer to the host, flushes it, and binds it to scanout 0.
 //!
-//! Deliberate limits: no GEM/prime, no GPU 3D or virgl, no fences, no DRM
-//! master/auth/lease, no hotplug, no cursor plane, no multiple CRTCs, no
-//! vblank events, no demand paging and no GBM/EGL/Wayland.  A dumb-buffer
-//! handle doubles as the KMS framebuffer id because there is no ADD_FB object
-//! layer yet.  The driver is polled (no MSI/MSI-X) and uses the kernel
-//! identity map only for DMA memory.
+//! GPU M1 (`docs/GRAPHICS_GPU.md`) adds a raw feature/capset probe, a bounded
+//! software GBM-like linear GEM allocator with CPU mapping/refcounts, and one
+//! measured virgl path: 3D context, 3D render-target resource, a fenced
+//! `SUBMIT_3D` color clear, `TRANSFER_FROM_HOST_3D` readback and pixel
+//! verification.  It activates only when `VIRTIO_GPU_F_VIRGL` is offered and
+//! negotiated; otherwise 3D calls return `EOPNOTSUPP`.
+//!
+//! Deliberate limits: no libgbm/EGL/GLES/Vulkan/wgpu, no render node, no
+//! dmabuf/PRIME, no asynchronous dma-fence/syncobj, no shaders or draw calls,
+//! no GPU compute, no direct 3D scanout, no DRM master/auth/lease, no hotplug,
+//! no cursor plane, no multiple CRTCs, no vblank events, no demand paging and
+//! no compositor integration.  A dumb-buffer handle doubles as the KMS
+//! framebuffer id because there is no ADD_FB object layer yet.  The driver is
+//! polled (no MSI/MSI-X) and uses the kernel identity map only for DMA memory.
 //!
 //! Safety rules:
 //! * all user pointers go through the checked Linux copy helpers;
-//! * dumb dimensions are capped at 4096x4096 and 16 MiB;
-//! * the mmap offset is a synthetic per-buffer token, never a physical
-//!   address, and a mapping must match a live buffer owned by the caller;
-//! * destroy unmaps only mappings in the caller's own PML4 and refuses
-//!   (`EBUSY`) when another address space still maps the buffer;
-//! * buffers and their pages are never freed implicitly on process exit, so a
-//!   leaked handle consumes a bounded slot rather than becoming a dangling
-//!   page table entry.
+//! * dumb dimensions are capped at 4096x4096 and 16 MiB; GEM objects at
+//!   64 MiB each and 128 MiB total;
+//! * the mmap offset is a synthetic per-object token, never a physical
+//!   address, and a mapping must match a live object owned by the caller;
+//! * dumb destroy unmaps only mappings in the caller's own PML4 and refuses
+//!   (`EBUSY`) when another address space still maps the buffer; a GEM mapping
+//!   holds a lifetime reference so its pages outlive a destroyed handle;
+//! * leaked dumb handles/pages are never freed implicitly on process exit, so
+//!   a leaked handle consumes a bounded slot rather than becoming a dangling
+//!   page table entry; GEM pages are freed when the last mapping reference is
+//!   dropped at address-space teardown.
 
 use crate::pci::{self, PciDevice};
 use crate::pmm;
@@ -57,14 +68,73 @@ const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
 const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
 const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
 const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+const VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING: u32 = 0x0107;
+const VIRTIO_GPU_CMD_GET_CAPSET_INFO: u32 = 0x0108;
+const VIRTIO_GPU_CMD_GET_CAPSET: u32 = 0x0109;
+
+const VIRTIO_GPU_CMD_CTX_CREATE: u32 = 0x0200;
+const VIRTIO_GPU_CMD_CTX_DESTROY: u32 = 0x0201;
+const VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE: u32 = 0x0202;
+const VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE: u32 = 0x0203;
+const VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: u32 = 0x0204;
+const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D: u32 = 0x0205;
+const VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+const VIRTIO_GPU_CMD_SUBMIT_3D: u32 = 0x0207;
 
 const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
 const VIRTIO_GPU_RESP_OK_DISPLAY_INFO: u32 = 0x1101;
+const VIRTIO_GPU_RESP_OK_CAPSET_INFO: u32 = 0x1102;
+const VIRTIO_GPU_RESP_OK_CAPSET: u32 = 0x1103;
 const VIRTIO_GPU_RESP_ERR_UNSPEC: u32 = 0x1200;
 const VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY: u32 = 0x1201;
 const VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID: u32 = 0x1202;
 const VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
+const VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID: u32 = 0x1204;
 const VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
+
+// Device feature bits (word 0).  VIRTIO_F_VERSION_1 is bit 32.
+const VIRTIO_GPU_F_VIRGL: u32 = 1 << 0;
+const VIRTIO_GPU_F_EDID: u32 = 1 << 1;
+const VIRTIO_GPU_F_RESOURCE_UUID: u32 = 1 << 2;
+const VIRTIO_GPU_F_RESOURCE_BLOB: u32 = 1 << 3;
+const VIRTIO_GPU_F_CONTEXT_INIT: u32 = 1 << 4;
+
+const VIRTIO_GPU_FLAG_FENCE: u32 = 1 << 0;
+const VIRTIO_GPU_CAPSET_VIRGL: u32 = 1;
+const VIRTIO_GPU_CAPSET_VIRGL2: u32 = 2;
+
+// virgl gallium targets/formats/binds used by the minimal 3D bring-up path.
+const PIPE_TEXTURE_2D: u32 = 2;
+const VIRGL_FORMAT_B8G8R8A8_UNORM: u32 = 1;
+const VIRGL_FORMAT_B8G8R8X8_UNORM: u32 = 2;
+const VIRGL_BIND_RENDER_TARGET: u32 = 1 << 1;
+const VIRGL_BIND_SAMPLER_VIEW: u32 = 1 << 3;
+
+const VIRGL_OBJECT_SURFACE: u32 = 8;
+const VIRGL_CCMD_CREATE_OBJECT: u32 = 1;
+const VIRGL_CCMD_SET_FRAMEBUFFER_STATE: u32 = 5;
+const VIRGL_CCMD_CLEAR: u32 = 7;
+const PIPE_CLEAR_COLOR: u32 = 1 << 2;
+const VIRGL_OBJ_SURFACE_SIZE: u32 = 5;
+const VIRGL_OBJ_CLEAR_SIZE: u32 = 8;
+const VIRGL_SET_FRAMEBUFFER_STATE_SIZE: u32 = 3;
+const VIRGL_3D_SURFACE_HANDLE: u32 = 1;
+
+const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+const MAX_GEMS: usize = 16;
+const MAX_GEM_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GEM_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const GEM_STRIDE_ALIGN: u32 = 64;
+const GEM_HANDLE_BASE: u32 = 0x1000_0000;
+const GEM_OFFSET_BASE: u64 = 0x0000_0200_0000_0000;
+const GEM_OFFSET_STRIDE: u64 = 0x0000_0010_0000_0000;
+const MAP_KIND_DUMB: u8 = 0;
+const MAP_KIND_GEM: u8 = 1;
+const MAX_CAPSET_BYTES: u32 = 4000;
+const GPU_3D_TIMEOUT_HZ: u64 = 10; // seconds of TSC budget for one 3D command
 
 // Virtio-gpu 2D formats are byte-order names, not DRM fourcc values.
 // DRM_FORMAT_XRGB8888 (little-endian bytes B,G,R,X) is
@@ -84,6 +154,50 @@ const DRM_IOCTL_MODE_DIRTYFB: u8 = 0xb1;
 const DRM_IOCTL_MODE_CREATE_DUMB: u8 = 0xb2;
 const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u8 = 0xb4;
+// Ferrum private GPU ioctls on /dev/dri/card0 (no /dev/dri/renderD128 yet).
+const DRM_IOCTL_FERRUM_GPU_INFO: u8 = 0xe0;
+const DRM_IOCTL_FERRUM_GEM_CREATE: u8 = 0xe1;
+const DRM_IOCTL_FERRUM_GEM_INFO: u8 = 0xe2;
+const DRM_IOCTL_FERRUM_GEM_MAP: u8 = 0xe3;
+const DRM_IOCTL_FERRUM_GEM_DESTROY: u8 = 0xe4;
+const DRM_IOCTL_FERRUM_GPU_3D_CLEAR: u8 = 0xe5;
+
+const FERRUM_GPU_ABI: u32 = 1;
+
+const FERRUM_GPU_CAP_KMS: u32 = 1 << 0;
+const FERRUM_GPU_CAP_VIRGL_FEATURE: u32 = 1 << 1;
+const FERRUM_GPU_CAP_VIRGL_NEGOTIATED: u32 = 1 << 2;
+const FERRUM_GPU_CAP_CAPSET: u32 = 1 << 3;
+const FERRUM_GPU_CAP_3D_CONTEXT: u32 = 1 << 4;
+const FERRUM_GPU_CAP_3D_RESOURCE: u32 = 1 << 5;
+const FERRUM_GPU_CAP_3D_SUBMIT: u32 = 1 << 6;
+const FERRUM_GPU_CAP_3D_TRANSFER: u32 = 1 << 7;
+const FERRUM_GPU_CAP_FENCE: u32 = 1 << 8;
+const FERRUM_GPU_CAP_GEM: u32 = 1 << 9;
+const FERRUM_GPU_CAP_RESOURCE_BLOB: u32 = 1 << 10;
+const FERRUM_GPU_CAP_CONTEXT_INIT: u32 = 1 << 11;
+const FERRUM_GPU_CAP_EDID: u32 = 1 << 12;
+const FERRUM_GPU_CAP_RESOURCE_UUID: u32 = 1 << 13;
+const FERRUM_GPU_CAP_VERIFIED_PIXELS: u32 = 1 << 14;
+
+const FERRUM_GPU_STAGE_NONE: u32 = 0;
+const FERRUM_GPU_STAGE_FEATURE: u32 = 1;
+const FERRUM_GPU_STAGE_CAPSET: u32 = 2;
+const FERRUM_GPU_STAGE_CONTEXT: u32 = 3;
+const FERRUM_GPU_STAGE_RESOURCE: u32 = 4;
+const FERRUM_GPU_STAGE_SUBMIT: u32 = 5;
+const FERRUM_GPU_STAGE_TRANSFER: u32 = 6;
+const FERRUM_GPU_STAGE_PIXELS: u32 = 7;
+const FERRUM_GPU_STAGE_FAILED: u32 = 8;
+
+const FERRUM_GEM_FLAG_SCANOUT: u32 = 1 << 0;
+const FERRUM_GEM_FLAG_RENDER: u32 = 1 << 1;
+const FERRUM_GEM_FLAG_TEXTURE: u32 = 1 << 2;
+const FERRUM_GEM_FLAG_CPU: u32 = 1 << 3;
+const FERRUM_GEM_FLAGS_ALL: u32 = FERRUM_GEM_FLAG_SCANOUT
+    | FERRUM_GEM_FLAG_RENDER
+    | FERRUM_GEM_FLAG_TEXTURE
+    | FERRUM_GEM_FLAG_CPU;
 
 const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
 const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 0x3;
@@ -238,6 +352,107 @@ struct ResourceUnref {
     padding: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GetCapsetInfo {
+    hdr: CtrlHdr,
+    capset_index: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RespCapsetInfo {
+    hdr: CtrlHdr,
+    capset_id: u32,
+    capset_max_version: u32,
+    capset_max_size: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GetCapset {
+    hdr: CtrlHdr,
+    capset_id: u32,
+    capset_version: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CtxCreate {
+    hdr: CtrlHdr,
+    nlen: u32,
+    context_init: u32,
+    debug_name: [u8; 64],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CtxResource {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Create3D {
+    hdr: CtrlHdr,
+    resource_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GpuBox {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TransferHost3D {
+    hdr: CtrlHdr,
+    box_: GpuBox,
+    offset: u64,
+    resource_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CmdSubmit {
+    hdr: CtrlHdr,
+    size: u32,
+    padding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapsetRecord {
+    id: u32,
+    version: u32,
+    size: u32,
+    hash: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Cap {
     bar: u8,
@@ -264,6 +479,21 @@ struct GpuState {
     display_enabled: bool,
     active_handle: u32,
     next_handle: u32,
+    device_features: u64,
+    negotiated_features: u64,
+    has_virgl: bool,
+    virgl_negotiated: bool,
+    cap_count: u32,
+    capsets: [CapsetRecord; 4],
+    gpu3d_flags: u32,
+    gpu3d_stage: u32,
+    gpu3d_error: i32,
+    last_fence: u64,
+    fences_waited: u32,
+    verified_handle: u32,
+    next_3d_resource: u32,
+    next_gem_handle: u32,
+    gem_total_bytes: u64,
 }
 
 impl GpuState {
@@ -287,6 +517,32 @@ impl GpuState {
             display_enabled: false,
             active_handle: 0,
             next_handle: 1,
+            device_features: 0,
+            negotiated_features: 0,
+            has_virgl: false,
+            virgl_negotiated: false,
+            cap_count: 0,
+            capsets: [CapsetRecord::empty(); 4],
+            gpu3d_flags: 0,
+            gpu3d_stage: FERRUM_GPU_STAGE_NONE,
+            gpu3d_error: 0,
+            last_fence: 0,
+            fences_waited: 0,
+            verified_handle: 0,
+            next_3d_resource: 1,
+            next_gem_handle: GEM_HANDLE_BASE,
+            gem_total_bytes: 0,
+        }
+    }
+}
+
+impl CapsetRecord {
+    const fn empty() -> Self {
+        CapsetRecord {
+            id: 0,
+            version: 0,
+            size: 0,
+            hash: 0,
         }
     }
 }
@@ -325,12 +581,52 @@ impl Buffer {
 }
 
 #[derive(Clone, Copy)]
+struct Gem {
+    used: bool,
+    handle: u32,
+    handle_live: bool,
+    owner: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    stride: u32,
+    size: u64,
+    modifier: u64,
+    pa: u64,
+    pages: usize,
+    refs: u32,
+}
+
+impl Gem {
+    const fn empty() -> Self {
+        Gem {
+            used: false,
+            handle: 0,
+            handle_live: false,
+            owner: 0,
+            width: 0,
+            height: 0,
+            format: 0,
+            flags: 0,
+            stride: 0,
+            size: 0,
+            modifier: 0,
+            pa: 0,
+            pages: 0,
+            refs: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Mapping {
     used: bool,
     pml4: u64,
     va: u64,
     len: u64,
     slot: u8,
+    kind: u8,
 }
 
 impl Mapping {
@@ -341,6 +637,7 @@ impl Mapping {
             va: 0,
             len: 0,
             slot: 0,
+            kind: MAP_KIND_DUMB,
         }
     }
 }
@@ -518,6 +815,102 @@ struct DrmModeCrtcPageFlip {
     user_data: u64,
 }
 
+// ---- Ferrum GPU UAPI (private ioctls on /dev/dri/card0) -------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGpuInfo {
+    abi: u32,
+    flags: u32,
+    device_features_lo: u32,
+    device_features_hi: u32,
+    negotiated_lo: u32,
+    negotiated_hi: u32,
+    capset_count: u32,
+    capset_id: [u32; 4],
+    capset_version: [u32; 4],
+    capset_size: [u32; 4],
+    capset_hash: [u32; 4],
+    display_width: u32,
+    display_height: u32,
+    max_bo_bytes: u32,
+    live_bos: u32,
+    max_bos: u32,
+    fences_waited: u32,
+    stage: u32,
+    last_error: i32,
+    last_fence: u64,
+    verified_handle: u32,
+    reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGemCreate {
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    modifier: u64,
+    handle: u32,
+    stride: u32,
+    size: u64,
+    usage: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGemInfo {
+    handle: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    pad0: u32,
+    size: u64,
+    modifier: u64,
+    stride: u32,
+    refs: u32,
+    pad1: u32,
+    pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGemMap {
+    handle: u32,
+    pad: u32,
+    offset: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGemDestroy {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FerrumGpuClear {
+    handle: u32,
+    flags: u32,
+    rgba: u32,
+    pad: u32,
+    fence: u64,
+    pixel_ok: u32,
+    stage: u32,
+    sample: u32,
+    error: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<FerrumGpuInfo>() == 144);
+const _: () = assert!(core::mem::size_of::<FerrumGemCreate>() == 48);
+const _: () = assert!(core::mem::size_of::<FerrumGemInfo>() == 56);
+const _: () = assert!(core::mem::size_of::<FerrumGemMap>() == 16);
+const _: () = assert!(core::mem::size_of::<FerrumGpuClear>() == 40);
+
 const _: () = assert!(core::mem::size_of::<DrmVersion>() == 64);
 const _: () = assert!(core::mem::size_of::<DrmGetCap>() == 16);
 const _: () = assert!(core::mem::size_of::<DrmModeModeinfo>() == 68);
@@ -531,11 +924,19 @@ const _: () = assert!(core::mem::size_of::<Create2D>() == 40);
 const _: () = assert!(core::mem::size_of::<AttachBacking>() == 48);
 const _: () = assert!(core::mem::size_of::<SetScanout>() == 48);
 const _: () = assert!(core::mem::size_of::<TransferToHost2D>() == 56);
+const _: () = assert!(core::mem::size_of::<GetCapsetInfo>() == 32);
+const _: () = assert!(core::mem::size_of::<RespCapsetInfo>() == 40);
+const _: () = assert!(core::mem::size_of::<CtxCreate>() == 96);
+const _: () = assert!(core::mem::size_of::<CtxResource>() == 32);
+const _: () = assert!(core::mem::size_of::<Create3D>() == 72);
+const _: () = assert!(core::mem::size_of::<TransferHost3D>() == 72);
+const _: () = assert!(core::mem::size_of::<CmdSubmit>() == 32);
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static DRM_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut GPU: GpuState = GpuState::empty();
 static mut BUFFERS: [Buffer; MAX_BUFFERS] = [Buffer::empty(); MAX_BUFFERS];
+static mut GEMS: [Gem; MAX_GEMS] = [Gem::empty(); MAX_GEMS];
 static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [Mapping::empty(); MAX_MAPPINGS];
 
 // ---- MMIO helpers ---------------------------------------------------------
@@ -658,7 +1059,7 @@ unsafe fn map_cap_bar(
 
 // ---- Control queue --------------------------------------------------------
 
-unsafe fn submit(cmd_len: usize, expected: u32) -> Result<(), i32> {
+unsafe fn submit_timeout(cmd_len: usize, expected: u32, timeout_hz: u64) -> Result<(), i32> {
     let g = &mut *ptr::addr_of_mut!(GPU);
     if !g.present || g.broken || cmd_len > 4096 {
         return Err(EIO);
@@ -681,7 +1082,7 @@ unsafe fn submit(cmd_len: usize, expected: u32) -> Result<(), i32> {
     let used = g.used_pa as *const Used;
     let hz = crate::pit::tsc_hz().max(1);
     let start = crate::pit::tsc();
-    let budget = hz / 2; // 500 ms
+    let budget = hz.saturating_mul(timeout_hz);
     loop {
         let used_idx = ptr::read_volatile(ptr::addr_of!((*used).idx));
         if used_idx != g.last_used {
@@ -697,7 +1098,8 @@ unsafe fn submit(cmd_len: usize, expected: u32) -> Result<(), i32> {
             if resp_type >= VIRTIO_GPU_RESP_ERR_UNSPEC && resp_type < 0x1300 {
                 return Err(match resp_type {
                     VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY => ENOMEM,
-                    VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID => ENOENT,
+                    VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID
+                    | VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT_ID => ENOENT,
                     VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER
                     | VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID => EINVAL,
                     _ => EIO,
@@ -714,6 +1116,16 @@ unsafe fn submit(cmd_len: usize, expected: u32) -> Result<(), i32> {
         }
         core::hint::spin_loop();
     }
+}
+
+unsafe fn submit(cmd_len: usize, expected: u32) -> Result<(), i32> {
+    submit_timeout(cmd_len, expected, 1) // 500 ms, bounded 2D/KMS path
+}
+
+/// Fence id copied into the response header by the device.
+unsafe fn response_fence_value() -> u64 {
+    let g = &*ptr::addr_of!(GPU);
+    ptr::read_volatile((g.resp_pa + 8) as *const u64)
 }
 
 unsafe fn send<T>(value: &T, expected: u32) -> Result<(), i32> {
@@ -838,6 +1250,79 @@ unsafe fn set_scanout(resource_id: u32, width: u32, height: u32) -> Result<(), i
     send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
 }
 
+// ---- Capability/capset probe ---------------------------------------------
+
+unsafe fn get_capset_info(index: u32) -> Result<(u32, u32, u32), i32> {
+    let mut cmd = GetCapsetInfo::default();
+    cmd.hdr.type_ = VIRTIO_GPU_CMD_GET_CAPSET_INFO;
+    cmd.capset_index = index;
+    send(&cmd, VIRTIO_GPU_RESP_OK_CAPSET_INFO)?;
+    let g = &*ptr::addr_of!(GPU);
+    let resp = &*(g.resp_pa as *const RespCapsetInfo);
+    Ok((resp.capset_id, resp.capset_max_version, resp.capset_max_size))
+}
+
+fn fnv1a32(data: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for b in data {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+unsafe fn get_capset_hash(id: u32, version: u32, size: u32) -> Result<u32, i32> {
+    if size == 0 || size > MAX_CAPSET_BYTES {
+        return Err(EINVAL);
+    }
+    let mut cmd = GetCapset::default();
+    cmd.hdr.type_ = VIRTIO_GPU_CMD_GET_CAPSET;
+    cmd.capset_id = id;
+    cmd.capset_version = version;
+    send(&cmd, VIRTIO_GPU_RESP_OK_CAPSET)?;
+    let g = &*ptr::addr_of!(GPU);
+    let data = core::slice::from_raw_parts((g.resp_pa + 24) as *const u8, size as usize);
+    Ok(fnv1a32(data))
+}
+
+static mut CAPSET_NAMES: [[u8; 8]; 4] = [[0; 8]; 4];
+
+unsafe fn probe_capsets() {
+    let mut records = [CapsetRecord::empty(); 4];
+    let mut count = 0u32;
+    for index in 0u32..4 {
+        let Ok((id, version, size)) = get_capset_info(index) else {
+            break;
+        };
+        if id == 0 || size == 0 {
+            break;
+        }
+        let hash = get_capset_hash(id, version, size).unwrap_or(0);
+        records[index as usize] = CapsetRecord {
+            id,
+            version,
+            size,
+            hash,
+        };
+        count = index + 1;
+    }
+    let g = &mut *ptr::addr_of_mut!(GPU);
+    g.capsets = records;
+    g.cap_count = count;
+    if count > 0 {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_CAPSET;
+        g.gpu3d_stage = FERRUM_GPU_STAGE_CAPSET;
+    }
+}
+
+fn capset_name(id: u32) -> &'static str {
+    match id {
+        VIRTIO_GPU_CAPSET_VIRGL => "virgl",
+        VIRTIO_GPU_CAPSET_VIRGL2 => "virgl2",
+        _ => "other",
+    }
+}
+
 // ---- Initialisation -------------------------------------------------------
 
 unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
@@ -866,18 +1351,22 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
     wr8(common + 0x14, 1); // ACKNOWLEDGE
     wr8(common + 0x14, 3); // ACKNOWLEDGE | DRIVER
 
-    // Require VIRTIO_F_VERSION_1 (device feature bit 32).
+    // Read both feature words, require VIRTIO_F_VERSION_1 (bit 32) and
+    // negotiate VIRTIO_GPU_F_VIRGL only when the device offers it.
     wr32(common + 0x00, 0);
-    let _ = rd32(common + 0x04);
+    let flo = rd32(common + 0x04);
     wr32(common + 0x00, 1);
-    let hi = rd32(common + 0x04);
-    if hi & 1 == 0 {
+    let fhi = rd32(common + 0x04);
+    if fhi & 1 == 0 {
         return Err(EOPNOTSUPP);
     }
-    // Do not negotiate VIRGL (bit 0) or any other GPU feature.
-    wr32(common + 0x08, 0);
-    wr32(common + 0x0c, 0);
-    wr32(common + 0x08, 1);
+    let device_features = ((fhi as u64) << 32) | flo as u64;
+    let has_virgl = flo & VIRTIO_GPU_F_VIRGL != 0;
+    let mut nego_lo = 0u32;
+    if has_virgl {
+        nego_lo |= VIRTIO_GPU_F_VIRGL;
+    }
+    wr32(common + 0x08, nego_lo);
     wr32(common + 0x0c, 1);
     wr8(common + 0x14, 3 | 8);
     if rd8(common + 0x14) & 8 == 0 {
@@ -973,6 +1462,27 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
     g.used_pa = used_pa;
     g.cmd_pa = cmd_pa;
     g.resp_pa = resp_pa;
+    g.device_features = device_features;
+    g.negotiated_features = ((1u64) << 32) | nego_lo as u64;
+    g.has_virgl = has_virgl;
+    g.virgl_negotiated = has_virgl;
+    g.gpu3d_flags = FERRUM_GPU_CAP_KMS | FERRUM_GPU_CAP_GEM;
+    if has_virgl {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_VIRGL_FEATURE | FERRUM_GPU_CAP_VIRGL_NEGOTIATED;
+        g.gpu3d_stage = FERRUM_GPU_STAGE_FEATURE;
+    }
+    if flo & VIRTIO_GPU_F_EDID != 0 {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_EDID;
+    }
+    if flo & VIRTIO_GPU_F_RESOURCE_UUID != 0 {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_RESOURCE_UUID;
+    }
+    if flo & VIRTIO_GPU_F_RESOURCE_BLOB != 0 {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_RESOURCE_BLOB;
+    }
+    if flo & VIRTIO_GPU_F_CONTEXT_INIT != 0 {
+        g.gpu3d_flags |= FERRUM_GPU_CAP_CONTEXT_INIT;
+    }
     g.present = true;
 
     let (w, h, enabled) = match get_display_info() {
@@ -985,6 +1495,28 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
     g.display_w = w;
     g.display_h = h;
     g.display_enabled = enabled;
+
+    if has_virgl {
+        probe_capsets();
+        let g = &*ptr::addr_of!(GPU);
+        for i in 0..g.cap_count as usize {
+            let c = g.capsets[i];
+            crate::kprintln!(
+                "  virtio-gpu: capset[{}] {} ({}) v{} {} bytes fnv={:#010x}",
+                i,
+                capset_name(c.id),
+                c.id,
+                c.version,
+                c.size,
+                c.hash
+            );
+        }
+        if g.cap_count == 0 {
+            let gm = &mut *ptr::addr_of_mut!(GPU);
+            gm.gpu3d_error = EOPNOTSUPP;
+            gm.gpu3d_stage = FERRUM_GPU_STAGE_FAILED;
+        }
+    }
     Ok(())
 }
 
@@ -1012,13 +1544,16 @@ pub fn init() {
                 let g = unsafe { &*ptr::addr_of!(GPU) };
                 PRESENT.store(true, Ordering::Release);
                 crate::kprintln!(
-                    "  virtio-gpu: KMS card0 {}x{} scanout={} ({}:{}:{})",
+                    "  virtio-gpu: KMS card0 {}x{} scanout={} ({}:{}:{}) features={:#018x} virgl={} capset={}",
                     g.display_w,
                     g.display_h,
                     if g.display_enabled { "on" } else { "default" },
                     dev.bus,
                     dev.dev,
-                    dev.func
+                    dev.func,
+                    g.device_features,
+                    if g.virgl_negotiated { "on" } else { "off" },
+                    g.cap_count
                 );
                 return;
             }
@@ -1165,7 +1700,7 @@ unsafe fn unmap_records_for_slot(index: usize, pml4: u64) -> Result<bool, i32> {
     let maps = &mut *ptr::addr_of_mut!(MAPPINGS);
     let mut other = false;
     for m in maps.iter_mut() {
-        if m.used && m.slot as usize == index {
+        if m.used && m.kind == MAP_KIND_DUMB && m.slot as usize == index {
             if m.pml4 != pml4 {
                 other = true;
                 continue;
@@ -1182,6 +1717,449 @@ unsafe fn unmap_records_for_slot(index: usize, pml4: u64) -> Result<bool, i32> {
         }
     }
     Ok(other)
+}
+
+// ---- Software GBM-like buffer allocator ----------------------------------
+
+fn gem_align_up(v: u32, align: u32) -> Option<u32> {
+    v.checked_add(align - 1).map(|x| x & !(align - 1))
+}
+
+unsafe fn find_gem(handle: u32) -> Option<usize> {
+    let gems = &*ptr::addr_of!(GEMS);
+    for (i, gem) in gems.iter().enumerate() {
+        if gem.used && gem.handle_live && gem.handle == handle && gem.owner == owner() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+unsafe fn live_gems() -> usize {
+    let gems = &*ptr::addr_of!(GEMS);
+    gems.iter()
+        .filter(|g| g.used && g.handle_live && g.owner == owner())
+        .count()
+}
+
+unsafe fn gem_add_ref(index: usize) -> bool {
+    let gems = &mut *ptr::addr_of_mut!(GEMS);
+    let Some(gem) = gems.get_mut(index) else {
+        return false;
+    };
+    if !gem.used || gem.refs == 0 {
+        return false;
+    }
+    gem.refs += 1;
+    true
+}
+
+/// Drop one reference; free pages when the last handle/mapping ref goes away.
+unsafe fn gem_release_ref(index: usize) -> bool {
+    let gpu = &mut *ptr::addr_of_mut!(GPU);
+    let gems = &mut *ptr::addr_of_mut!(GEMS);
+    let Some(gem) = gems.get_mut(index) else {
+        return false;
+    };
+    if !gem.used || gem.refs == 0 {
+        return false;
+    }
+    gem.refs -= 1;
+    if gem.refs != 0 {
+        return false;
+    }
+    let pa = gem.pa;
+    let pages = gem.pages;
+    let size = gem.size;
+    *gem = Gem::empty();
+    pmm::free_pages(pa, pages);
+    gpu.gem_total_bytes = gpu.gem_total_bytes.saturating_sub(size);
+    true
+}
+
+unsafe fn gem_create_locked(
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+    modifier: u64,
+) -> Result<usize, i32> {
+    if width == 0
+        || height == 0
+        || width > MAX_DUMB_DIM
+        || height > MAX_DUMB_DIM
+        || (format != DRM_FORMAT_XRGB8888 && format != DRM_FORMAT_ARGB8888)
+        || flags & !FERRUM_GEM_FLAGS_ALL != 0
+        || modifier != DRM_FORMAT_MOD_LINEAR
+    {
+        return Err(EINVAL);
+    }
+    let row = width.checked_mul(4).ok_or(EINVAL)?;
+    let stride = gem_align_up(row, GEM_STRIDE_ALIGN).ok_or(EINVAL)?;
+    let size = (stride as u64)
+        .checked_mul(height as u64)
+        .filter(|s| *s != 0 && *s <= MAX_GEM_BYTES)
+        .ok_or(ENOMEM)?;
+    let pages = size.div_ceil(4096) as usize;
+    let gems = &*ptr::addr_of!(GEMS);
+    let Some(index) = gems.iter().position(|g| !g.used) else {
+        return Err(ENOMEM);
+    };
+    let gpu = &mut *ptr::addr_of_mut!(GPU);
+    if gpu.gem_total_bytes.saturating_add(size) > MAX_GEM_TOTAL_BYTES {
+        return Err(ENOMEM);
+    }
+    let Some(pa) = pmm::alloc_contig(pages) else {
+        return Err(ENOMEM);
+    };
+    ptr::write_bytes(pa as *mut u8, 0, pages * 4096);
+    if gpu.next_gem_handle < GEM_HANDLE_BASE {
+        gpu.next_gem_handle = GEM_HANDLE_BASE;
+    }
+    let handle = gpu.next_gem_handle;
+    gpu.next_gem_handle = gpu.next_gem_handle.wrapping_add(1);
+    gpu.gem_total_bytes += size;
+    let gems = &mut *ptr::addr_of_mut!(GEMS);
+    gems[index] = Gem {
+        used: true,
+        handle,
+        handle_live: true,
+        owner: owner(),
+        width,
+        height,
+        format,
+        flags,
+        stride,
+        size,
+        modifier,
+        pa,
+        pages,
+        refs: 1,
+    };
+    Ok(index)
+}
+
+// ---- Minimal virgl 3D clear/readback --------------------------------------
+
+fn virgl_cmd(cmd: u32, obj: u32, len: u32) -> u32 {
+    cmd | (obj << 8) | (len << 16)
+}
+
+unsafe fn send_submit_3d(fence_id: u64, stream: &[u32]) -> Result<(), i32> {
+    let g = &*ptr::addr_of!(GPU);
+    let bytes = stream.len() * 4;
+    if bytes + core::mem::size_of::<CmdSubmit>() > 4096 {
+        return Err(EINVAL);
+    }
+    let mut cmd = CmdSubmit {
+        hdr: CtrlHdr::default(),
+        size: bytes as u32,
+        padding: 0,
+    };
+    cmd.hdr.type_ = VIRTIO_GPU_CMD_SUBMIT_3D;
+    cmd.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    cmd.hdr.fence_id = fence_id;
+    cmd.hdr.ctx_id = 1;
+    let dst = g.cmd_pa as *mut u8;
+    ptr::copy_nonoverlapping(
+        &cmd as *const CmdSubmit as *const u8,
+        dst,
+        core::mem::size_of::<CmdSubmit>(),
+    );
+    ptr::copy_nonoverlapping(
+        stream.as_ptr() as *const u8,
+        dst.add(core::mem::size_of::<CmdSubmit>()),
+        bytes,
+    );
+    submit_timeout(
+        core::mem::size_of::<CmdSubmit>() + bytes,
+        VIRTIO_GPU_RESP_OK_NODATA,
+        GPU_3D_TIMEOUT_HZ,
+    )
+}
+
+unsafe fn ctx_create() -> Result<(), i32> {
+    let mut cmd = CtxCreate {
+        hdr: CtrlHdr::default(),
+        nlen: 6,
+        context_init: 0,
+        debug_name: [0; 64],
+    };
+    cmd.hdr.type_ = VIRTIO_GPU_CMD_CTX_CREATE;
+    cmd.hdr.ctx_id = 1;
+    cmd.debug_name[..6].copy_from_slice(b"ferrum");
+    send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
+}
+
+unsafe fn ctx_destroy() {
+    let mut cmd = CtrlHdr::default();
+    cmd.type_ = VIRTIO_GPU_CMD_CTX_DESTROY;
+    cmd.ctx_id = 1;
+    let _ = send(&cmd, VIRTIO_GPU_RESP_OK_NODATA);
+}
+
+unsafe fn ctx_resource(type_: u32, resource_id: u32) -> Result<(), i32> {
+    let cmd = CtxResource {
+        hdr: CtrlHdr {
+            type_,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 1,
+            padding: 0,
+        },
+        resource_id,
+        padding: 0,
+    };
+    send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
+}
+
+unsafe fn resource_create_3d(resource_id: u32, gem: &Gem, virgl_format: u32) -> Result<(), i32> {
+    let cmd = Create3D {
+        hdr: CtrlHdr::default(),
+        resource_id,
+        target: PIPE_TEXTURE_2D,
+        format: virgl_format,
+        bind: VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW,
+        width: gem.width,
+        height: gem.height,
+        depth: 1,
+        array_size: 1,
+        last_level: 0,
+        nr_samples: 0,
+        flags: 0,
+        padding: 0,
+    };
+    let mut cmd = cmd;
+    cmd.hdr.type_ = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
+    send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)?;
+    resource_attach(resource_id, gem.pa, gem.size)
+}
+
+unsafe fn transfer_from_host_3d(resource_id: u32, gem: &Gem) -> Result<(), i32> {
+    let cmd = TransferHost3D {
+        hdr: CtrlHdr {
+            type_: VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D,
+            flags: 0,
+            fence_id: 0,
+            ctx_id: 1,
+            padding: 0,
+        },
+        box_: GpuBox {
+            x: 0,
+            y: 0,
+            z: 0,
+            w: gem.width,
+            h: gem.height,
+            d: 1,
+        },
+        offset: 0,
+        resource_id,
+        level: 0,
+        stride: gem.stride,
+        layer_stride: gem.stride.saturating_mul(gem.height),
+    };
+    send(&cmd, VIRTIO_GPU_RESP_OK_NODATA)
+}
+
+unsafe fn mark_3d(flag: u32, stage: u32) {
+    let g = &mut *ptr::addr_of_mut!(GPU);
+    g.gpu3d_flags |= flag;
+    g.gpu3d_stage = stage;
+}
+
+unsafe fn fail_3d(e: i32) -> i32 {
+    let g = &mut *ptr::addr_of_mut!(GPU);
+    g.gpu3d_error = -e;
+    g.gpu3d_stage = FERRUM_GPU_STAGE_FAILED;
+    e
+}
+
+unsafe fn gpu_3d_clear(handle: u32, rgba: u32) -> Result<FerrumGpuClear, i32> {
+    let index = match find_gem(handle) {
+        Some(i) => i,
+        None => return Err(ENOENT),
+    };
+    let gem = (*ptr::addr_of!(GEMS))[index];
+    if !gem.used {
+        return Err(ENOENT);
+    }
+    let (virgl_format, has_alpha) = match gem.format {
+        DRM_FORMAT_XRGB8888 => (VIRGL_FORMAT_B8G8R8X8_UNORM, false),
+        DRM_FORMAT_ARGB8888 => (VIRGL_FORMAT_B8G8R8A8_UNORM, true),
+        _ => return Err(EINVAL),
+    };
+    {
+        let g = &*ptr::addr_of!(GPU);
+        if !g.has_virgl || !g.virgl_negotiated {
+            return Err(fail_3d(EOPNOTSUPP));
+        }
+    }
+    let fence_id = {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.last_fence = g.last_fence.wrapping_add(1).max(1);
+        g.last_fence
+    };
+    let resource_id = {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        let id = 0x4000u32.wrapping_add(g.next_3d_resource & 0x0fff);
+        g.next_3d_resource = g.next_3d_resource.wrapping_add(1);
+        id
+    };
+
+    if let Err(e) = ctx_create() {
+        return Err(fail_3d(e));
+    }
+    mark_3d(FERRUM_GPU_CAP_3D_CONTEXT, FERRUM_GPU_STAGE_CONTEXT);
+
+    if let Err(e) = resource_create_3d(resource_id, &gem, virgl_format) {
+        ctx_destroy();
+        return Err(fail_3d(e));
+    }
+    mark_3d(FERRUM_GPU_CAP_3D_RESOURCE, FERRUM_GPU_STAGE_RESOURCE);
+
+    if let Err(e) = ctx_resource(VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE, resource_id) {
+        let _ = resource_unref(resource_id);
+        ctx_destroy();
+        return Err(fail_3d(e));
+    }
+
+    let r = ((rgba >> 16) & 0xff) as f32 / 255.0;
+    let gg = ((rgba >> 8) & 0xff) as f32 / 255.0;
+    let b = (rgba & 0xff) as f32 / 255.0;
+    let a = if has_alpha {
+        ((rgba >> 24) & 0xff) as f32 / 255.0
+    } else {
+        1.0
+    };
+    let mut stream = [0u32; 24];
+    let mut n = 0usize;
+    stream[n] = virgl_cmd(
+        VIRGL_CCMD_CREATE_OBJECT,
+        VIRGL_OBJECT_SURFACE,
+        VIRGL_OBJ_SURFACE_SIZE,
+    );
+    n += 1;
+    stream[n] = VIRGL_3D_SURFACE_HANDLE;
+    n += 1;
+    stream[n] = resource_id;
+    n += 1;
+    stream[n] = virgl_format;
+    n += 1;
+    stream[n] = 0; // level
+    n += 1;
+    stream[n] = 0; // first/last layer
+    n += 1;
+    stream[n] = virgl_cmd(
+        VIRGL_CCMD_SET_FRAMEBUFFER_STATE,
+        0,
+        VIRGL_SET_FRAMEBUFFER_STATE_SIZE,
+    );
+    n += 1;
+    stream[n] = 1; // nr_cbufs
+    n += 1;
+    stream[n] = 0; // zsurf
+    n += 1;
+    stream[n] = VIRGL_3D_SURFACE_HANDLE;
+    n += 1;
+    stream[n] = virgl_cmd(VIRGL_CCMD_CLEAR, 0, VIRGL_OBJ_CLEAR_SIZE);
+    n += 1;
+    stream[n] = PIPE_CLEAR_COLOR;
+    n += 1;
+    stream[n] = r.to_bits();
+    n += 1;
+    stream[n] = gg.to_bits();
+    n += 1;
+    stream[n] = b.to_bits();
+    n += 1;
+    stream[n] = a.to_bits();
+    n += 1;
+    stream[n] = 0; // depth low
+    n += 1;
+    stream[n] = 0; // depth high
+    n += 1;
+    stream[n] = 0; // stencil
+    n += 1;
+
+    if let Err(e) = send_submit_3d(fence_id, &stream[..n]) {
+        let _ = ctx_resource(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, resource_id);
+        let _ = resource_unref(resource_id);
+        ctx_destroy();
+        return Err(fail_3d(e));
+    }
+    let got_fence = response_fence_value();
+    if got_fence != fence_id {
+        let _ = ctx_resource(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, resource_id);
+        let _ = resource_unref(resource_id);
+        ctx_destroy();
+        return Err(fail_3d(EIO));
+    }
+    {
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.fences_waited = g.fences_waited.saturating_add(1);
+    }
+    mark_3d(
+        FERRUM_GPU_CAP_3D_SUBMIT | FERRUM_GPU_CAP_FENCE,
+        FERRUM_GPU_STAGE_SUBMIT,
+    );
+
+    if let Err(e) = transfer_from_host_3d(resource_id, &gem) {
+        let _ = ctx_resource(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, resource_id);
+        let _ = resource_unref(resource_id);
+        ctx_destroy();
+        return Err(fail_3d(e));
+    }
+    mark_3d(FERRUM_GPU_CAP_3D_TRANSFER, FERRUM_GPU_STAGE_TRANSFER);
+
+    let _ = ctx_resource(VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE, resource_id);
+    let _ = resource_unref(resource_id);
+    ctx_destroy();
+
+    let expected = if has_alpha {
+        rgba
+    } else {
+        rgba & 0x00ff_ffff
+    };
+    let mut sample = 0u32;
+    let mut ok = true;
+    for (i, (x, y)) in [
+        (0u32, 0u32),
+        (gem.width.saturating_sub(1), 0),
+        (0, gem.height.saturating_sub(1)),
+        (gem.width / 2, gem.height / 2),
+        (gem.width.saturating_sub(1), gem.height.saturating_sub(1)),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let off = (*y as u64) * gem.stride as u64 + (*x as u64) * 4;
+        let px = ptr::read_volatile((gem.pa + off) as *const u32);
+        let px = if has_alpha { px } else { px & 0x00ff_ffff };
+        if i == 0 {
+            sample = px;
+        }
+        if px != expected {
+            ok = false;
+        }
+    }
+    if ok {
+        mark_3d(FERRUM_GPU_CAP_VERIFIED_PIXELS, FERRUM_GPU_STAGE_PIXELS);
+        let g = &mut *ptr::addr_of_mut!(GPU);
+        g.gpu3d_error = 0;
+        g.verified_handle = handle;
+    } else {
+        return Err(fail_3d(EIO));
+    }
+    Ok(FerrumGpuClear {
+        handle,
+        flags: 0,
+        rgba,
+        pad: 0,
+        fence: fence_id,
+        pixel_ok: 1,
+        stage: FERRUM_GPU_STAGE_PIXELS,
+        sample,
+        error: 0,
+    })
 }
 
 // ---- Userspace DRM ioctls ------------------------------------------------
@@ -1592,6 +2570,167 @@ fn ioctl_page_flip(pml4: u64, arg: u64) -> i64 {
     }
 }
 
+fn ioctl_gpu_info(pml4: u64, arg: u64) -> i64 {
+    let mut info: FerrumGpuInfo = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    info.abi = FERRUM_GPU_ABI;
+    info.flags = g.gpu3d_flags;
+    info.device_features_lo = g.device_features as u32;
+    info.device_features_hi = (g.device_features >> 32) as u32;
+    info.negotiated_lo = g.negotiated_features as u32;
+    info.negotiated_hi = (g.negotiated_features >> 32) as u32;
+    info.capset_count = g.cap_count;
+    for i in 0..4usize {
+        let c = g.capsets[i];
+        info.capset_id[i] = c.id;
+        info.capset_version[i] = c.version;
+        info.capset_size[i] = c.size;
+        info.capset_hash[i] = c.hash;
+    }
+    info.display_width = g.display_w;
+    info.display_height = g.display_h;
+    info.max_bo_bytes = MAX_GEM_BYTES as u32;
+    info.live_bos = unsafe { live_gems() } as u32;
+    info.max_bos = MAX_GEMS as u32;
+    info.fences_waited = g.fences_waited;
+    info.stage = g.gpu3d_stage;
+    info.last_error = g.gpu3d_error;
+    info.last_fence = g.last_fence;
+    info.verified_handle = g.verified_handle;
+    info.reserved = 0;
+    match unsafe { write_struct(pml4, arg, &info) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_create(pml4: u64, arg: u64) -> i64 {
+    let mut c: FerrumGemCreate = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if c.flags != 0 || c.pad != 0 {
+        return EINVAL as i64;
+    }
+    let index = match unsafe {
+        gem_create_locked(c.width, c.height, c.format, c.usage, c.modifier)
+    } {
+        Ok(i) => i,
+        Err(e) => return e as i64,
+    };
+    let gem = unsafe { (*ptr::addr_of!(GEMS))[index] };
+    c.flags = gem.flags;
+    c.handle = gem.handle;
+    c.stride = gem.stride;
+    c.size = gem.size;
+    c.modifier = gem.modifier;
+    c.pad = 0;
+    if let Err(e) = unsafe { write_struct(pml4, arg, &c) } {
+        unsafe {
+            gem_release_ref(index);
+        }
+        return e as i64;
+    }
+    0
+}
+
+fn ioctl_gem_info(pml4: u64, arg: u64) -> i64 {
+    let mut info: FerrumGemInfo = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let index = match unsafe { find_gem(info.handle) } {
+        Some(i) => i,
+        None => return ENOENT as i64,
+    };
+    let gem = unsafe { (*ptr::addr_of!(GEMS))[index] };
+    info.width = gem.width;
+    info.height = gem.height;
+    info.format = gem.format;
+    info.flags = gem.flags;
+    info.stride = gem.stride;
+    info.size = gem.size;
+    info.modifier = gem.modifier;
+    info.refs = gem.refs;
+    info.pad0 = 0;
+    info.pad1 = 0;
+    info.pad2 = 0;
+    match unsafe { write_struct(pml4, arg, &info) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_map(pml4: u64, arg: u64) -> i64 {
+    let mut m: FerrumGemMap = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if m.pad != 0 {
+        return EINVAL as i64;
+    }
+    let index = match unsafe { find_gem(m.handle) } {
+        Some(i) => i,
+        None => return ENOENT as i64,
+    };
+    m.offset = GEM_OFFSET_BASE + index as u64 * GEM_OFFSET_STRIDE;
+    match unsafe { write_struct(pml4, arg, &m) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_gem_destroy(pml4: u64, arg: u64) -> i64 {
+    let d: FerrumGemDestroy = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if d.pad != 0 {
+        return EINVAL as i64;
+    }
+    let index = match unsafe { find_gem(d.handle) } {
+        Some(i) => i,
+        None => return ENOENT as i64,
+    };
+    unsafe {
+        let gems = &mut *ptr::addr_of_mut!(GEMS);
+        gems[index].handle_live = false;
+        gem_release_ref(index);
+    }
+    0
+}
+
+fn ioctl_gpu_3d_clear(pml4: u64, arg: u64) -> i64 {
+    let mut c: FerrumGpuClear = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if c.flags != 0 || c.pad != 0 {
+        return EINVAL as i64;
+    }
+    match unsafe { gpu_3d_clear(c.handle, c.rgba) } {
+        Ok(done) => {
+            c = done;
+            match unsafe { write_struct(pml4, arg, &c) } {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            }
+        }
+        Err(e) => {
+            let g = unsafe { &*ptr::addr_of!(GPU) };
+            c.flags = g.gpu3d_flags;
+            c.stage = g.gpu3d_stage;
+            c.error = g.gpu3d_error as u32;
+            c.pixel_ok = 0;
+            let _ = unsafe { write_struct(pml4, arg, &c) };
+            e as i64
+        }
+    }
+}
+
 fn ioctl(enabled: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     if enabled == 0 {
         return ENOTTY as i64;
@@ -1615,6 +2754,12 @@ fn ioctl(enabled: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
         DRM_IOCTL_MODE_CREATE_DUMB => ioctl_create_dumb(pml4, arg),
         DRM_IOCTL_MODE_MAP_DUMB => ioctl_map_dumb(pml4, arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => ioctl_destroy_dumb(pml4, arg),
+        DRM_IOCTL_FERRUM_GPU_INFO => ioctl_gpu_info(pml4, arg),
+        DRM_IOCTL_FERRUM_GEM_CREATE => ioctl_gem_create(pml4, arg),
+        DRM_IOCTL_FERRUM_GEM_INFO => ioctl_gem_info(pml4, arg),
+        DRM_IOCTL_FERRUM_GEM_MAP => ioctl_gem_map(pml4, arg),
+        DRM_IOCTL_FERRUM_GEM_DESTROY => ioctl_gem_destroy(pml4, arg),
+        DRM_IOCTL_FERRUM_GPU_3D_CLEAR => ioctl_gpu_3d_clear(pml4, arg),
         _ => ENOTTY as i64,
     }
 }
@@ -1628,11 +2773,14 @@ pub fn ioctl_dev(_dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     ioctl(1, cmd, arg, pml4)
 }
 
-/// Map one dumb buffer into `pml4` at `va`.  Returns 0 or a Linux errno.
+/// Map one dumb buffer or GEM object into `pml4` at `va`.
+/// Returns the mapped address or a Linux errno.
 ///
-/// The `off` argument is the synthetic token returned by MAP_DUMB; it must
-/// match a live buffer owned by the calling thread group.  Only page-aligned
-/// MAP_SHARED mappings of at most the rounded buffer size are accepted.
+/// The `off` argument is the synthetic token returned by MAP_DUMB or
+/// FERRUM_GEM_MAP; it must match a live object owned by the calling thread
+/// group.  Only page-aligned MAP_SHARED mappings of at most the rounded
+/// object size are accepted.  A GEM mapping takes one lifetime reference: the
+/// pages stay alive after GEM_DESTROY until the address space is torn down.
 pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable: bool) -> i64 {
     if !present() {
         return ENODEV as i64;
@@ -1641,23 +2789,44 @@ pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable
         return EINVAL as i64;
     }
     let _g = DRM_LOCK.lock();
-    let bufs = &mut *ptr::addr_of_mut!(BUFFERS);
-    let mut found = None;
-    for (i, b) in bufs.iter().enumerate() {
-        if !b.used || b.owner != owner() {
-            continue;
-        }
-        let base = DUMB_OFFSET_BASE + i as u64 * DUMB_OFFSET_STRIDE;
-        if off == base {
-            found = Some(i);
-            break;
+    let mut kind = 0xffu8;
+    let mut index = 0usize;
+    let mut base_pa = 0u64;
+    let mut map_pages = 0usize;
+    {
+        let bufs = &*ptr::addr_of!(BUFFERS);
+        for (i, b) in bufs.iter().enumerate() {
+            if !b.used || b.owner != owner() {
+                continue;
+            }
+            if off == DUMB_OFFSET_BASE + i as u64 * DUMB_OFFSET_STRIDE {
+                kind = MAP_KIND_DUMB;
+                index = i;
+                base_pa = b.pa;
+                map_pages = b.pages;
+                break;
+            }
         }
     }
-    let Some(index) = found else {
+    if kind == 0xff {
+        let gems = &*ptr::addr_of!(GEMS);
+        for (i, gem) in gems.iter().enumerate() {
+            if !gem.used || !gem.handle_live || gem.owner != owner() {
+                continue;
+            }
+            if off == GEM_OFFSET_BASE + i as u64 * GEM_OFFSET_STRIDE {
+                kind = MAP_KIND_GEM;
+                index = i;
+                base_pa = gem.pa;
+                map_pages = gem.pages;
+                break;
+            }
+        }
+    }
+    if kind == 0xff {
         return EINVAL as i64;
-    };
-    let buf = bufs[index];
-    let map_bytes = (buf.pages as u64) * 4096;
+    }
+    let map_bytes = (map_pages as u64) * 4096;
     if len > map_bytes {
         return EINVAL as i64;
     }
@@ -1665,6 +2834,9 @@ pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable
     let Some(mslot) = maps.iter().position(|m| !m.used) else {
         return ENOMEM as i64;
     };
+    if kind == MAP_KIND_GEM && !gem_add_ref(index) {
+        return EINVAL as i64;
+    }
 
     let flags = vmm::PRESENT
         | vmm::USER
@@ -1675,12 +2847,15 @@ pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable
     let mut mapped = 0usize;
     while mapped < pages {
         let dest = va + mapped as u64 * 4096;
-        let pa = buf.pa + mapped as u64 * 4096;
+        let pa = base_pa + mapped as u64 * 4096;
         if !vmm::map_page(pml4, dest, pa, flags, || pmm::alloc_zeroed_page()) {
             let mut undo = 0usize;
             while undo < mapped {
                 vmm::unmap_page(pml4, va + undo as u64 * 4096);
                 undo += 1;
+            }
+            if kind == MAP_KIND_GEM {
+                gem_release_ref(index);
             }
             return ENOMEM as i64;
         }
@@ -1692,13 +2867,15 @@ pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable
         va,
         len,
         slot: index as u8,
+        kind,
     };
     va as i64
 }
 
-/// Track shared dumb-buffer mappings copied by a Linux fork.  Without this a
-/// parent `DESTROY_DUMB` would free pages still mapped in the child; with it
-/// the parent gets `EBUSY` until the child exits and drops the record.
+/// Track shared mappings copied by a Linux fork.  Dumb mappings stay owned by
+/// the buffer (destroy returns EBUSY for another address space); GEM mappings
+/// take a lifetime reference so the parent may destroy its handle while a
+/// forked child still reads the mapping.
 pub fn fork_pml4(src: u64, dst: u64) -> bool {
     if !present() {
         return true;
@@ -1715,17 +2892,32 @@ pub fn fork_pml4(src: u64, dst: u64) -> bool {
             let Some(slot) = maps.iter().position(|x| !x.used) else {
                 for (j, on) in added.iter().enumerate() {
                     if *on {
+                        if maps[j].kind == MAP_KIND_GEM {
+                            gem_release_ref(maps[j].slot as usize);
+                        }
                         maps[j] = Mapping::empty();
                     }
                 }
                 return false;
             };
+            if m.kind == MAP_KIND_GEM && !gem_add_ref(m.slot as usize) {
+                for (j, on) in added.iter().enumerate() {
+                    if *on {
+                        if maps[j].kind == MAP_KIND_GEM {
+                            gem_release_ref(maps[j].slot as usize);
+                        }
+                        maps[j] = Mapping::empty();
+                    }
+                }
+                return false;
+            }
             maps[slot] = Mapping {
                 used: true,
                 pml4: dst,
                 va: m.va,
                 len: m.len,
                 slot: m.slot,
+                kind: m.kind,
             };
             added[slot] = true;
         }
@@ -1733,8 +2925,10 @@ pub fn fork_pml4(src: u64, dst: u64) -> bool {
     true
 }
 
-/// Drop mapping records when a Linux address space is torn down.  Pages stay
-/// owned by the DRM buffer (a leaked handle must never become a dangling PTE).
+/// Drop mapping records when a Linux address space is torn down.  Dumb pages
+/// stay owned by the DRM buffer (a leaked handle must never become a dangling
+/// PTE); a GEM mapping reference is released and the pages are freed only when
+/// the last handle/mapping reference disappears.
 pub fn release_pml4(pml4: u64) {
     if !present() {
         return;
@@ -1743,8 +2937,17 @@ pub fn release_pml4(pml4: u64) {
     unsafe {
         let maps = &mut *ptr::addr_of_mut!(MAPPINGS);
         for m in maps.iter_mut() {
-            if m.used && m.pml4 == pml4 {
-                m.used = false;
+            if !m.used || m.pml4 != pml4 {
+                continue;
+            }
+            let record = *m;
+            m.used = false;
+            if record.kind == MAP_KIND_GEM && gem_release_ref(record.slot as usize) {
+                let mut off = 0u64;
+                while off < record.len {
+                    vmm::unmap_page(pml4, record.va + off);
+                    off += 4096;
+                }
             }
         }
     }
