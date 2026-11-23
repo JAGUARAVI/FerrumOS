@@ -244,10 +244,11 @@ reports but are part of the verified baseline.
    unchanged). `test-largefile` postconditions all pass (300 MiB file, host
    SHA-256, snapshot COW, free reclamation); its marker capture was fixed in
    `91b0fff5` and the clean rerun is pending. Then `test-ffs2`.
-4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
-   kept, matrix regenerated); `test-linux` + matrix check next.
+4. `adminabi`: rebased onto current `ed9bcbc6` (A127).  The admin dispatch
+   block and A127's caps/seccomp entries are both kept, A127's detailed `bpf`
+   note is retained, and the matrix is current; `test-linux` is next.
    `secabi` is **merged** as `feb847e4` (A127: caps/fsids/keyrings/seccomp,
-   22 calls); rerun `test-linux`, `test` 36/36 and `verify` on merged main.
+   22 calls); the post-A127 `make`/`verify`/`test-linux` are in flight.
 5. `fileabi`: a first rebase attempt exposed a structural
    IPC/file-ABI block conflict (the merged `linux.rs` had an unclosed
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
@@ -275,7 +276,7 @@ reports but are part of the verified baseline.
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
-| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` + matrix check |
+| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` (rebased on A127, matrix current) |
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; post-A127 rerun + V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
