@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **USB 3 SuperSpeed.** xHCI root ports negotiate 5 Gb/s, parse BOS/SS
+  descriptors and run SuperSpeed BOT storage; `make test-usb3`. USB3 hubs and
+  SuperSpeed HID are untested because QEMU 8.2 has no such models.
 * **virtio 1.0 block and network.** `vdN` disks and virtio-net are modern
   virtio PCI devices with split rings; `make test-virtio` covers 512/4Kn and
   BIOS/UEFI (see `docs/VIRTIO.md`).
