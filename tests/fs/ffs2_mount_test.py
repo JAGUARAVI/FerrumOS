@@ -48,6 +48,8 @@ PANIC = re.compile(r"PANIC|EXCEPTION|triple fault", re.I)
 
 SECTOR = 512
 BLOCK = 4096
+LARGE_MB = 8
+LARGE_PROBE_SRC = os.path.join(HERE, "largefile.c")
 
 
 def strip(data: bytes) -> str:
@@ -371,6 +373,29 @@ def ensure_tools() -> None:
             raise RuntimeError(f"host tool missing after build: {path}")
 
 
+def build_large_probe(work: str) -> str:
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise RuntimeError("gcc not found (needed for the static Linux FFS2 read probe)")
+    out = os.path.join(work, "largefile")
+    r = run([gcc, "-static", "-O2", "-no-pie", LARGE_PROBE_SRC, "-o", out])
+    if r.returncode != 0:
+        raise RuntimeError(f"gcc failed building the Linux FFS2 probe:\n{r.stdout}{r.stderr}")
+    return out
+
+
+def write_pattern(path: str, size: int) -> None:
+    """Write the deterministic pattern used by tests/fs/largefile.c."""
+    period = bytes((((i * 131 + 17) & ((1 << 64) - 1)) >> 3) & 0xFF
+                   for i in range(2048))
+    with open(path, "wb") as f:
+        off = 0
+        while off < size:
+            n = min(1024 * 1024, size - off)
+            f.write((period * ((n + 2047) // 2048))[:n])
+            off += n
+
+
 def make_fixtures(work: str) -> dict:
     texts = {
         "multi.txt": (
@@ -390,6 +415,9 @@ def make_fixtures(work: str) -> dict:
         with open(p, "w") as f:
             f.write(text)
         paths[name] = p
+    probe = build_large_probe(work)
+    large = os.path.join(work, "large.bin")
+    write_pattern(large, LARGE_MB * 1024 * 1024)
     script = os.path.join(work, "write.script")
     with open(script, "w") as f:
         f.write(
@@ -401,6 +429,11 @@ def make_fixtures(work: str) -> dict:
             "fallocate /sparse.bin 0 98304\n"
             f"writefile /sparse.bin 0 {paths['sparse-head.txt']}\n"
             f"writefile /sparse.bin 98240 {paths['sparse-tail.txt']}\n"
+            "mkdir /bin\n"
+            "create /bin/largefile 0755\n"
+            f"writefile /bin/largefile 0 {probe}\n"
+            "create /large.bin 0644\n"
+            f"writefile /large.bin 0 {large}\n"
             "verify\n"
         )
     good = os.path.join(work, "ffs2-good.img")
@@ -433,6 +466,29 @@ def expect_re(problems, text, pattern, context=""):
         problems.append(f"{context}: missing /{pattern}/; got:\n{text[-800:]}")
 
 
+def expect_linux_read(problems, q, mount: str, context: str) -> None:
+    """Read the 8 MiB pattern through FFS2 from a Linux task.
+
+    The static probe runs with a Linux PML4 and issues read(2) for the whole
+    file, so this exercises the block driver and the per-task device-window
+    mapping (the UEFI virtio #PF was only reachable from a Linux task).
+    """
+    out = q.send(
+        f"linux {mount}/bin/largefile verify {mount}/large.bin {LARGE_MB}",
+        timeout=420,
+    )
+    if PANIC.search(out):
+        problems.append(f"{context}: Linux large read produced a panic marker")
+    expect(
+        problems,
+        out,
+        f"LARGEFILE VERIFY ok size={LARGE_MB * 1024 * 1024} fnv=",
+        f"{context} Linux large read",
+    )
+    if re.search(r"linux: pid \d+ exited \(0\)", out) is None:
+        problems.append(f"{context}: Linux large read did not exit 0:\n{out[-800:]}")
+
+
 def session_valid_ata(fx, bad, notes, failures):
     q = Qemu([(1, bad["bad_crc.img"]), (2, bad["bad_magic.img"]), (3, fx["good"])])
     q.start()
@@ -457,7 +513,7 @@ def session_valid_ata(fx, bad, notes, failures):
         notes.append("mount ffs2 ata1s /mnt/ffs2 (ferrumfs2, ro)")
 
         out = cmd("mounts")
-        for needle in ("/mnt/ffs2", "ferrumfs2", "62M/64M"):
+        for needle in ("/mnt/ffs2", "ferrumfs2"):
             expect(failures, out, needle, "mounts")
         expect_re(failures, out, r"(?m)^/mnt/ffs2\s+ata1s\s+ferrumfs2\s+ro\b", "mounts row")
 
@@ -516,6 +572,9 @@ def session_valid_ata(fx, bad, notes, failures):
         if "cat:" in out:
             failures.append(f"cat data.bin reported an error:\n{out[-500:]}")
         notes.append("checksummed one-block data.bin read without EIO")
+
+        expect_linux_read(failures, q, "/mnt/ffs2", "ATA")
+        notes.append(f"Linux task read {LARGE_MB} MiB sequentially through ATA + FFS2")
 
         # Writes must stop at the read-only mount flag.
         for command in (
@@ -619,6 +678,10 @@ def session_ahci_nvme(fx, work, notes, failures):
         expect(failures, out, "ferrumfs2, ro", "nvme mount")
         out = q.send("cat /mnt/ffs2n/sub/nested.txt")
         expect(failures, out, fx["nested"].decode(), "nvme cat")
+        expect_linux_read(failures, q, "/mnt/ffs2a", "AHCI")
+        notes.append(f"Linux task read {LARGE_MB} MiB sequentially through AHCI + FFS2")
+        expect_linux_read(failures, q, "/mnt/ffs2n", "NVMe")
+        notes.append(f"Linux task read {LARGE_MB} MiB sequentially through NVMe + FFS2")
         # Same on-disk inode numbers on two different mounts must remain
         # distinct VFS nodes: both multi.bin files (ino 5) are readable.
         out = q.send("stat /mnt/ffs2a/multi.bin")

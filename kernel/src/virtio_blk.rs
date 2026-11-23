@@ -16,7 +16,7 @@
 //! rejected rather than misaddressed.
 
 use crate::pci::{self, PciDevice};
-use crate::sync::IrqSpinLock;
+use crate::sync::SpinLock;
 use crate::virtio::{self, Queue, Transport};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -78,7 +78,9 @@ struct BlkDev {
     bounce_pa: u64,
     requests: u64,
     errors: u64,
+    timeouts: u64,
     recoveries: u32,
+    total_recoveries: u32,
 }
 
 impl BlkDev {
@@ -96,7 +98,9 @@ impl BlkDev {
             bounce_pa: 0,
             requests: 0,
             errors: 0,
+            timeouts: 0,
             recoveries: 0,
+            total_recoveries: 0,
         }
     }
 
@@ -105,16 +109,23 @@ impl BlkDev {
     }
 
     /// Reset and re-program the device after a timeout or a device-reported
-    /// NEEDS_RESET/FAILED status.  Bounded: after `MAX_RECOVERIES` the device
-    /// stays offline instead of looping forever.
+    /// NEEDS_RESET/FAILED status.  Bounded: after `MAX_RECOVERIES` consecutive
+    /// failures the device stays offline instead of looping forever.  A
+    /// successful request clears the consecutive count, so a long-running
+    /// browser cannot be permanently disconnected by two unrelated transient
+    /// errors.
     fn recover(&mut self) -> bool {
         if self.recoveries >= MAX_RECOVERIES {
             return false;
         }
         self.recoveries += 1;
+        self.total_recoveries = self.total_recoveries.saturating_add(1);
         if !self.transport.reset() {
             return false;
         }
+        // The device is reset: the old queue is no longer reachable by DMA.
+        self.transport.release_queue(&self.queue);
+        self.queue = Queue::empty();
         if !self.transport.begin(WANT_LO, 0) {
             return false;
         }
@@ -132,6 +143,10 @@ impl BlkDev {
         if status & (virtio::STATUS_NEEDS_RESET | virtio::STATUS_FAILED) == 0 {
             return Ok(());
         }
+        crate::kprintln!(
+            "  virtio-blk: vd device status {:#04x} requests NEEDS_RESET/FAILED; resetting",
+            status
+        );
         if self.recover() {
             Ok(())
         } else {
@@ -218,13 +233,27 @@ impl BlkDev {
                 0,
             );
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         t.add_avail(&q, 0);
         self.requests += 1;
         let Some((id, _len)) = t.wait_used(&mut self.queue, REQUEST_MS) else {
             self.errors += 1;
-            // The descriptor may still be owned by the device.  Reset before
-            // any reuse so a late completion cannot scribble over the next
-            // request.
+            self.timeouts += 1;
+            // The descriptor may still be owned by the device.  Report the
+            // visible queue/device state, then reset before any reuse so a
+            // late completion cannot scribble over the next request.
+            let (used, last, avail, qsize, status) = t.queue_state(&self.queue);
+            crate::kprintln!(
+                "  virtio-blk: vd req timeout lba={} count={} type={} used={} last={} avail={} qsize={} status={:#04x}; reset",
+                lba,
+                count,
+                type_,
+                used,
+                last,
+                avail,
+                qsize,
+                status
+            );
             let _ = self.recover();
             return Err(Error::Io);
         };
@@ -235,6 +264,9 @@ impl BlkDev {
         let status = unsafe { read_volatile(self.status_pa as *const u8) };
         match status {
             0 => {
+                // A completed request proves the queue is healthy; only
+                // consecutive failures should exhaust the recovery budget.
+                self.recoveries = 0;
                 if count != 0 && !write {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -248,21 +280,40 @@ impl BlkDev {
             }
             1 => {
                 self.errors += 1;
+                crate::kprintln!(
+                    "  virtio-blk: vd request {:#x} lba={} count={} failed (device IOERR)",
+                    type_,
+                    lba,
+                    count
+                );
                 Err(Error::Io)
             }
             2 => {
                 self.errors += 1;
+                crate::kprintln!(
+                    "  virtio-blk: vd request {:#x} lba={} count={} unsupported by device",
+                    type_,
+                    lba,
+                    count
+                );
                 Err(Error::Unsupported)
             }
             _ => {
                 self.errors += 1;
+                crate::kprintln!(
+                    "  virtio-blk: vd request {:#x} lba={} count={} bad status {:#04x}",
+                    type_,
+                    lba,
+                    count,
+                    status
+                );
                 Err(Error::Io)
             }
         }
     }
 }
 
-static REQUEST_LOCK: IrqSpinLock = IrqSpinLock::new();
+static REQUEST_LOCK: SpinLock = SpinLock::new();
 static mut DEVICES: [BlkDev; MAX_DEVICES] = [BlkDev::empty(); MAX_DEVICES];
 static mut INITIALIZED: bool = false;
 
@@ -375,7 +426,9 @@ unsafe fn probe_one(dev: &PciDevice, slot: usize) -> Option<BlkDev> {
         bounce_pa,
         requests: 0,
         errors: 0,
+        timeouts: 0,
         recoveries: 0,
+        total_recoveries: 0,
     };
     let mut d = d;
     // Prove one DMA read before registering the device: capacity alone does
@@ -479,7 +532,24 @@ pub fn statistics(index: usize) -> Option<(u64, u64, u32)> {
         if !d.used {
             return None;
         }
-        Some((d.requests, d.errors, d.recoveries))
+        Some((d.requests, d.errors, d.total_recoveries))
+    }
+}
+
+/// `(requests, errors, timeouts, total_recoveries, consecutive_recoveries)`.
+pub fn statistics_ex(index: usize) -> Option<(u64, u64, u64, u32, u32)> {
+    unsafe {
+        let d = DEVICES.get(index)?;
+        if !d.used {
+            return None;
+        }
+        Some((
+            d.requests,
+            d.errors,
+            d.timeouts,
+            d.total_recoveries,
+            d.recoveries,
+        ))
     }
 }
 

@@ -5,15 +5,21 @@
 //! bounded timeout; a missing or non-ATA device makes [`Ata::init`] return
 //! `None` instead of panicking.
 //!
-//! The driver is polled and single-request at a time; [`IrqSpinLock`] protects
+//! The driver is polled and single-request at a time; [`SpinLock`] protects
 //! the register sequence so it can live in a kernel global and be reached from
-//! several tasks.  There is no DMA, no LBA48 and no secondary channel: the
-//! boot disk is a small MBR image, which LBA28 addresses comfortably.
+//! several tasks.  Keeping interrupts enabled lets the PIT advance and lets
+//! QEMU process the block AIO completion while a PIO wait yields.  Every wait has a wall-clock bound, and a stuck BSY/DRQ or a
+//! task-file error is recovered with an ATA software reset before the failed
+//! command is retried (bounded).  There is no DMA, no LBA48 and no secondary
+//! channel: the boot disk is a small MBR image, which LBA28 addresses
+//! comfortably.
 
+use crate::block::Deadline;
 use crate::ferrumfs::{BlockDevice, BlockError, BLOCK_SIZE};
 use crate::io::{inb, io_wait, outb};
-use crate::sync::IrqSpinLock;
+use crate::sync::SpinLock;
 use core::arch::asm;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 pub const SECTOR_SIZE: usize = 512;
 pub const PRIMARY_IO: u16 = 0x1F0;
@@ -46,7 +52,25 @@ const CMD_WRITE_PIO: u8 = 0x30;
 const CMD_FLUSH: u8 = 0xE7;
 const CMD_IDENTIFY: u8 = 0xEC;
 
-const POLL_LIMIT: u32 = 4_000_000;
+/// Upper bound for one PIO sector/register handshake.  QEMU and real drives
+/// complete a sector in well under a millisecond; 10 s only catches a wedged
+/// device, after which the channel is reset and the command retried.  The PIT
+/// clock makes this a real wall-clock bound now that the ATA lock keeps
+/// interrupts enabled, and `poll_yield` lets QEMU complete the pending AIO.
+const IO_TIMEOUT_MS: u64 = 10_000;
+/// IDENTIFY/probe may need a little longer after power-on, but must not block
+/// boot forever on a floating bus.
+const PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Reset and retry a failed request up to four times: QEMU's IDE emulation can
+/// leave a PIO request pending for several guest-clock seconds under TCG, and
+/// each reset cancels the stale request.  A persistent failure is logged and
+/// returned to the filesystem instead of being retried forever.
+const MAX_RETRIES: u32 = 4;
+/// Do not flood the serial console if a drive is failing every request.
+const MAX_ERROR_LOGS: u32 = 8;
+
+const CTRL_NIEN: u8 = 0x02;
+const CTRL_SRST: u8 = 0x04;
 
 #[inline(always)]
 unsafe fn inw(port: u16) -> u16 {
@@ -120,7 +144,7 @@ pub struct Partition {
 /// Primary-master ATA PIO drive (also used for the other three legacy IDE
 /// positions when the block layer probes them).
 pub struct Ata {
-    lock: IrqSpinLock,
+    lock: SpinLock,
     present: bool,
     sectors: u32,
     lba48: bool,
@@ -130,6 +154,11 @@ pub struct Ata {
     ctrl_base: u16,
     channel: u8,
     drive: u8,
+    timeouts: AtomicU32,
+    resets: AtomicU32,
+    retries: AtomicU32,
+    error_logs: AtomicU32,
+    last_status: AtomicU8,
 }
 
 // After `init` every field except the lock is immutable; the lock serialises
@@ -157,7 +186,7 @@ impl Ata {
             (SECONDARY_IO, SECONDARY_CTRL)
         };
         let ata = Ata {
-            lock: IrqSpinLock::new(),
+            lock: SpinLock::new(),
             present: false,
             sectors: 0,
             lba48: false,
@@ -167,7 +196,17 @@ impl Ata {
             ctrl_base,
             channel,
             drive,
+            timeouts: AtomicU32::new(0),
+            resets: AtomicU32::new(0),
+            retries: AtomicU32::new(0),
+            error_logs: AtomicU32::new(0),
+            last_status: AtomicU8::new(0),
         };
+
+        // The driver polls; mask the drive's IRQ14/15 line so a completed
+        // command cannot leave an unhandled legacy IRQ asserted.  The ATA
+        // control register is write-only, so keep a shadow only for SRST.
+        unsafe { outb(ctrl_base, CTRL_NIEN) };
 
         // Floating bus reads all ones; an absent drive commonly reads zero.
         // Real slave-less channels may still report the master's status, so
@@ -282,6 +321,10 @@ impl Ata {
 
     /// Read `count` consecutive sectors into `out` (which must hold
     /// `count * 512` bytes).  Uses PIO, at most 128 sectors per command.
+    ///
+    /// A timeout or task-file error resets the channel with SRST and retries
+    /// the whole request up to [`MAX_RETRIES`] times; the error is returned
+    /// (and logged) when recovery fails.  Retrying a read is idempotent.
     pub fn read_sectors(&self, lba: u32, count: usize, out: &mut [u8]) -> Result<(), AtaError> {
         if !self.present || count == 0 {
             return if count == 0 { Ok(()) } else { Err(AtaError::NotPresent) };
@@ -296,6 +339,28 @@ impl Ata {
         }
 
         let _guard = self.lock.lock();
+        let mut attempt = 0u32;
+        loop {
+            match self.read_sectors_locked(lba, count, out) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < MAX_RETRIES && retryable(e) => {
+                    self.report_error("read", lba, count, e);
+                    attempt += 1;
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    if self.reset_locked().is_err() {
+                        self.report_error("read reset", lba, count, e);
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    self.report_error("read", lba, count, e);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn read_sectors_locked(&self, lba: u32, count: usize, out: &mut [u8]) -> Result<(), AtaError> {
         let mut cur = lba;
         let mut pos = 0usize;
         let mut remaining = count;
@@ -321,7 +386,8 @@ impl Ata {
 
     /// Write `count` consecutive sectors from `data`; flushes the drive cache
     /// at the end so a successful return means the data reached the platter
-    /// (or QEMU's backing file).
+    /// (or QEMU's backing file).  A failed request is reset and retried from
+    /// the first sector, which is safe because the same bytes are rewritten.
     pub fn write_sectors(&self, lba: u32, count: usize, data: &[u8]) -> Result<(), AtaError> {
         if !self.present || count == 0 {
             return if count == 0 { Ok(()) } else { Err(AtaError::NotPresent) };
@@ -336,6 +402,28 @@ impl Ata {
         }
 
         let _guard = self.lock.lock();
+        let mut attempt = 0u32;
+        loop {
+            match self.write_sectors_locked(lba, count, data) {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < MAX_RETRIES && retryable(e) => {
+                    self.report_error("write", lba, count, e);
+                    attempt += 1;
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    if self.reset_locked().is_err() {
+                        self.report_error("write reset", lba, count, e);
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    self.report_error("write", lba, count, e);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn write_sectors_locked(&self, lba: u32, count: usize, data: &[u8]) -> Result<(), AtaError> {
         let mut cur = lba;
         let mut pos = 0usize;
         let mut remaining = count;
@@ -358,13 +446,67 @@ impl Ata {
         Ok(())
     }
 
-    /// Flush the drive's write cache.
+    /// Flush the drive's write cache, with the same reset/retry policy.
     pub fn flush(&self) -> Result<(), AtaError> {
         if !self.present {
             return Err(AtaError::NotPresent);
         }
         let _guard = self.lock.lock();
-        self.flush_locked()
+        let mut attempt = 0u32;
+        loop {
+            match self.flush_locked() {
+                Ok(()) => return Ok(()),
+                Err(e) if attempt < MAX_RETRIES && retryable(e) => {
+                    self.report_error("flush", 0, 0, e);
+                    attempt += 1;
+                    self.retries.fetch_add(1, Ordering::Relaxed);
+                    if self.reset_locked().is_err() {
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    self.report_error("flush", 0, 0, e);
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    /// Driver counters for diagnostics/tests: `(timeouts, resets, retries,
+    /// last_status)`.  Recovery is visible even when the retry succeeds.
+    pub fn stats(&self) -> (u32, u32, u32, u8) {
+        (
+            self.timeouts.load(Ordering::Relaxed),
+            self.resets.load(Ordering::Relaxed),
+            self.retries.load(Ordering::Relaxed),
+            self.last_status.load(Ordering::Relaxed),
+        )
+    }
+
+    fn report_error(&self, op: &str, lba: u32, count: usize, e: AtaError) {
+        let st = self.status();
+        self.last_status.store(st, Ordering::Relaxed);
+        if matches!(e, AtaError::Timeout) {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = self.error_logs.fetch_add(1, Ordering::Relaxed);
+        if n < MAX_ERROR_LOGS {
+            crate::kprintln!(
+                "  ata{}{}: {} lba={} count={} status={:#04x} error={:?}{}",
+                self.channel,
+                if self.drive == 0 { 'm' } else { 's' },
+                op,
+                lba,
+                count,
+                st,
+                e,
+                if n + 1 == MAX_ERROR_LOGS {
+                    " (further reports suppressed)"
+                } else {
+                    ""
+                }
+            );
+        }
     }
 
     fn flush_locked(&self) -> Result<(), AtaError> {
@@ -458,53 +600,82 @@ impl Ata {
     }
 
     fn wait_not_busy(&self) -> Result<(), AtaError> {
-        for i in 0..POLL_LIMIT {
+        let mut deadline = Deadline::new(IO_TIMEOUT_MS);
+        loop {
             let st = self.status();
-            if st == 0 {
+            if st == 0 || st == 0xFF {
                 return Err(AtaError::NotPresent);
             }
             if st & ST_BSY == 0 {
                 return Ok(());
             }
-            if i & 0x0F == 0 {
-                unsafe { io_wait() };
-            } else {
-                unsafe { crate::cpu::pause() };
+            if deadline.expired() {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::Timeout);
             }
+            crate::block::poll_yield();
         }
-        Err(AtaError::Timeout)
     }
 
     fn wait_drq(&self) -> Result<(), AtaError> {
-        for i in 0..POLL_LIMIT {
+        let mut deadline = Deadline::new(IO_TIMEOUT_MS);
+        loop {
             let st = self.status();
-            if st == 0 {
+            if st == 0 || st == 0xFF {
                 return Err(AtaError::NotPresent);
             }
             if st & ST_BSY != 0 {
-                if i & 0x0F == 0 {
-                    unsafe { io_wait() };
-                } else {
-                    unsafe { crate::cpu::pause() };
+                if deadline.expired() {
+                    self.last_status.store(st, Ordering::Relaxed);
+                    return Err(AtaError::Timeout);
                 }
+                crate::block::poll_yield();
                 continue;
             }
             if st & ST_DF != 0 {
+                self.last_status.store(st, Ordering::Relaxed);
                 return Err(AtaError::DeviceFault);
             }
             if st & ST_ERR != 0 {
+                self.last_status.store(st, Ordering::Relaxed);
                 return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
             }
             if st & ST_DRQ != 0 {
                 return Ok(());
             }
-            if i & 0x0F == 0 {
-                unsafe { io_wait() };
-            } else {
-                unsafe { crate::cpu::pause() };
+            if deadline.expired() {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::Timeout);
             }
+            crate::block::poll_yield();
         }
-        Err(AtaError::Timeout)
+    }
+
+    /// ATA software reset (SRST) on this channel.  Both devices on the
+    /// channel are reset; the caller must re-select the target afterwards.
+    /// This is the recovery for a stuck BSY (QEMU `ide_sector_read` that never
+    /// completes) and for task-file errors that leave DRQ/ERR latched.
+    fn reset_locked(&self) -> Result<(), AtaError> {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        // Assert SRST with interrupts masked (nIEN).
+        unsafe { outb(self.ctrl_base, CTRL_NIEN | CTRL_SRST) };
+        // ATA requires SRST asserted for at least 5 us.
+        for _ in 0..16 {
+            unsafe { io_wait() };
+        }
+        unsafe { outb(self.ctrl_base, CTRL_NIEN) };
+        // ... and at least 2 ms after release before the task file is valid.
+        let mut settle = Deadline::new(5);
+        while !settle.expired() {
+            unsafe { io_wait() };
+        }
+        self.select(self.drive_head(0));
+        self.wait_not_busy()?;
+        let st = self.status();
+        if st & (ST_ERR | ST_DF) != 0 {
+            return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
+        }
+        Ok(())
     }
 
     fn select(&self, drive_head: u8) {
@@ -518,15 +689,22 @@ impl Ata {
     }
 
     /// Program the task file and issue a read/write command.
+    ///
+    /// Device/Head is only written after the currently selected device is no
+    /// longer BSY; writing it during a transfer is illegal in ATA and QEMU can
+    /// drop the following command, leaving BSY set forever.  If the bus reads
+    /// as absent (0x00/0xFF), select the target first so a slave probe does
+    /// not make a present master unreachable.
     fn issue(&self, lba: u32, count: u8, command: u8) -> Result<(), AtaError> {
         if lba > LBA28_MAX || count == 0 {
             return Err(AtaError::BadRequest);
         }
-        // Select the drive *before* polling: a previous probe may have left
-        // the other position on this channel selected, and an absent slave
-        // then reports status 0x00/0xFF.
+        let st = self.status();
+        if st != 0 && st != 0xFF && st & ST_BSY != 0 {
+            self.wait_not_busy_probe()?;
+        }
         self.select(self.drive_head(lba));
-        self.wait_not_busy()?;
+        self.wait_not_busy_probe()?;
         self.write_reg(REG_FEATURES, 0);
         self.write_reg(REG_SECTOR_COUNT, count);
         self.write_reg(REG_LBA0, lba as u8);
@@ -536,7 +714,7 @@ impl Ata {
         self.delay_400ns();
         // Catch immediate errors (e.g. out-of-range LBA) before data transfer.
         let st = self.status();
-        if st == 0 {
+        if st == 0 || st == 0xFF {
             return Err(AtaError::NotPresent);
         }
         if st & ST_ERR != 0 {
@@ -547,6 +725,30 @@ impl Ata {
         }
         Ok(())
     }
+
+    fn wait_not_busy_probe(&self) -> Result<(), AtaError> {
+        let mut deadline = Deadline::new(PROBE_TIMEOUT_MS);
+        loop {
+            let st = self.status();
+            if st == 0 || st == 0xFF {
+                return Err(AtaError::NotPresent);
+            }
+            if st & ST_BSY == 0 {
+                return Ok(());
+            }
+            if deadline.expired() {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::Timeout);
+            }
+            crate::block::poll_yield();
+        }
+    }
+}
+
+/// A device error/timeout may be transient; a device fault or an absent drive
+/// is not retried.
+fn retryable(e: AtaError) -> bool {
+    matches!(e, AtaError::Timeout | AtaError::DeviceError(_))
 }
 
 fn ata_word_string(id: &[u16; 256], first_word: usize, words: usize, out: &mut [u8]) {

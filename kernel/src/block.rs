@@ -18,6 +18,96 @@ use crate::ata::{Ata, SECTOR_SIZE};
 /// Largest logical sector accepted by the block layer and filesystem drivers.
 pub const MAX_SECTOR_SIZE: usize = 4096;
 
+/// Yield the CPU while polling a device.
+///
+/// Under QEMU TCG a tight PIO/MMIO poll can starve the main-loop bottom half
+/// that completes block AIO, which shows up as BSY/PxCI/used-ring "hangs" for
+/// tens of seconds even though the host file is cached.  With interrupts on,
+/// every 256th poll executes `hlt` so the timer/device work can run; the first
+/// 255 iterations stay in `pause` so a device that completes quickly pays no
+/// timer-tick latency.  With interrupts off (early boot) `hlt` would never
+/// wake, so keep the architectural pause.
+#[inline]
+pub fn poll_yield() {
+    if crate::cpu::interrupts_enabled() {
+        static POLL_HITS: core::sync::atomic::AtomicU32 =
+            core::sync::atomic::AtomicU32::new(0);
+        let n = POLL_HITS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if n & 0xff == 0xff {
+            unsafe { crate::cpu::halt() };
+            return;
+        }
+    }
+    unsafe { crate::cpu::pause() };
+}
+
+/// Completion deadline shared by the polled storage drivers.
+///
+/// The PIT tick is the primary clock: it is driven by the timer IRQ and does
+/// not depend on the TSC calibration.  Under QEMU TCG that calibration has
+/// been observed at 6..87 GHz for a host TSC below 4 GHz, which stretches a
+/// multi-second device timeout into minutes and makes a recoverable error look
+/// like a kernel hang.  A TSC fallback is still needed for waits that run with
+/// interrupts masked, but its frequency is clamped to a plausible x86_64
+/// range so a bad calibration can only make the bound slightly early/late,
+/// never tens of times too long.
+///
+/// This is a safety net, not the primary error path: a driver that hits it
+/// must still report the device state and recover/reset rather than quietly
+/// retrying forever.
+pub struct Deadline {
+    start_ms: u64,
+    start_tsc: u64,
+    limit_ms: u64,
+    spins: u32,
+}
+
+impl Deadline {
+    pub fn new(limit_ms: u64) -> Self {
+        Deadline {
+            start_ms: crate::pit::uptime_ms(),
+            start_tsc: crate::pit::tsc(),
+            limit_ms,
+            spins: 0,
+        }
+    }
+
+    #[inline]
+    pub fn limit_ms(&self) -> u64 {
+        self.limit_ms
+    }
+
+    /// True once `limit_ms` has elapsed.  Bounded even if neither clock
+    /// advances (a driver called before the PIT is alive).
+    pub fn expired(&mut self) -> bool {
+        self.spins = self.spins.wrapping_add(1);
+        // No legitimate single polled transfer needs this many iterations;
+        // a 300 MiB ATA read is ~600k one-sector commands.  The cap only
+        // matters when both clocks are frozen (early boot, IF=0).
+        if self.spins >= 2_000_000_000 {
+            return true;
+        }
+        if crate::pit::uptime_ms().wrapping_sub(self.start_ms) >= self.limit_ms {
+            return true;
+        }
+        let hz = crate::pit::tsc_hz();
+        // A calibrated TSC below 100 MHz is implausible on x86_64; a value
+        // above 4 GHz under TCG is a calibration artifact, not a faster
+        // clock.  Clamping keeps the fallback within a small factor of the
+        // intended wall-clock bound.
+        let hz = if hz == 0 {
+            1_000_000_000
+        } else {
+            hz.clamp(100_000_000, 4_000_000_000)
+        };
+        let per_ms = (hz / 1000).max(1);
+        crate::pit::tsc()
+            .wrapping_sub(self.start_tsc)
+            / per_ms
+            >= self.limit_ms
+    }
+}
+
 #[inline]
 pub fn valid_sector_size(size: usize) -> bool {
     size == 512 || size == MAX_SECTOR_SIZE
@@ -246,6 +336,25 @@ impl Device {
                 crate::usb::storage_read(index as usize, lba, count, &mut out[..bytes])
                     .map_err(map_usb_error)
             }
+            DeviceKind::Ata { channel, drive } if ss == SECTOR_SIZE => {
+                // One ATA command for a whole FFS2 block (8 sectors) instead
+                // of eight single-sector commands.  The old loop multiplied
+                // the command count (and the chance of a stuck PIO handshake)
+                // by the sector size of every filesystem read.
+                if lba > u32::MAX as u64 {
+                    return Err(BlockError::OutOfRange);
+                }
+                let ata = unsafe {
+                    (*core::ptr::addr_of!(ATA_DISKS[ata_index(channel, drive)])).as_ref()
+                }
+                .ok_or(BlockError::NoDevice)?;
+                ata.read_sectors(lba as u32, count as usize, &mut out[..bytes])
+                    .map_err(|_| BlockError::Io)
+            }
+            DeviceKind::Ahci { port } if bytes <= crate::vmm::PAGE_SIZE as usize => {
+                crate::ahci::read_port_sectors(port as usize, lba, count as usize, &mut out[..bytes])
+                    .map_err(|_| BlockError::Io)
+            }
             DeviceKind::VirtioBlk { index } => {
                 // One virtio request chain per driver-sized chunk (64 KiB), not
                 // one request per 512-byte sector.
@@ -289,6 +398,21 @@ impl Device {
             DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_write(index as usize, lba, count, &data[..bytes])
                     .map_err(map_usb_error)
+            }
+            DeviceKind::Ata { channel, drive } if ss == SECTOR_SIZE => {
+                if lba > u32::MAX as u64 {
+                    return Err(BlockError::OutOfRange);
+                }
+                let ata = unsafe {
+                    (*core::ptr::addr_of!(ATA_DISKS[ata_index(channel, drive)])).as_ref()
+                }
+                .ok_or(BlockError::NoDevice)?;
+                ata.write_sectors(lba as u32, count as usize, &data[..bytes])
+                    .map_err(|_| BlockError::Io)
+            }
+            DeviceKind::Ahci { port } if bytes <= crate::vmm::PAGE_SIZE as usize => {
+                crate::ahci::write_port_sectors(port as usize, lba, count as usize, &data[..bytes])
+                    .map_err(|_| BlockError::Io)
             }
             DeviceKind::VirtioBlk { index } => {
                 crate::virtio_blk::write(index as usize, lba, count, &data[..bytes])
