@@ -1065,8 +1065,8 @@ python3 tests/linux/syscall_matrix.py           # rewrite the TSV
 python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
-Summary after the merged namespace + seccomp/POSIX-timer milestones:
-**243 numbers live**, **136 ENOSYS**, 141 numbers referenced by a probe (raw
+Summary after the merged namespace, security (A127) and administrative (A130) milestones:
+**286 numbers live**, **93 ENOSYS**, 221 numbers referenced by a probe (raw
 `SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
 the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  Every
 checklist call now has a handler, but one of them is intentionally
