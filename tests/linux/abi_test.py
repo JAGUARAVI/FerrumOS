@@ -396,6 +396,13 @@ def main() -> int:
              "-o", nsprobe],
             check=True,
         )
+        dmprobe = os.path.join(work, "data-movement-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "data_movement_probe.c"),
+             "-o", dmprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -433,6 +440,7 @@ def main() -> int:
             (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
+            (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
@@ -975,6 +983,44 @@ def main() -> int:
                     + out_gap.decode("utf-8", "replace")[-2000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
                 failures.append("ABI gap probe did not exit 0")
+
+            # Data movement: process_vm_readv/writev, splice/tee,
+            # copy_file_range, fallocate modes and sendfile offsets.  The
+            # FFS2 scratch volume is remounted so copy/fallocate run on the
+            # default on-disk format rather than only the FerrumFS1 fixture.
+            q.send("mount ffs2 ata0s /mnt/pc")
+            out_dmm = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_dmm)
+            if b"ferrumfs2" not in out_dmm:
+                failures.append(
+                    "data movement: FFS2 mount failed; got:\n"
+                    + out_dmm.decode("utf-8", "replace")[-700:])
+            q.send("linux /disk/bin/data-movement-probe /mnt/pc")
+            out_dm = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_dm)
+            for marker in (
+                b"DM-SENDFILE-OK", b"DM-SPLICE-OK", b"DM-COPY-RANGE-OK",
+                b"DM-FALLOCATE-OK", b"DM-PROCESS-VM-OK", b"DM-OK",
+            ):
+                if marker not in out_dm:
+                    failures.append(
+                        "data movement probe: " + marker.decode()
+                        + " missing; got:\n"
+                        + out_dm.decode("utf-8", "replace")[-2500:])
+            if b"DM-FAIL" in out_dm or b"DM-FAILED" in out_dm or \
+                    b"DM-WANTERR" in out_dm:
+                failures.append(
+                    "data movement probe reported a failure; got:\n"
+                    + out_dm.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_dm):
+                failures.append("data movement probe did not exit 0")
+            q.send("umount /mnt/pc")
+            out_dmu = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_dmu)
+            if b"detached" not in out_dmu:
+                failures.append(
+                    "data movement: FFS2 umount failed; got:\n"
+                    + out_dmu.decode("utf-8", "replace")[-700:])
 
             # Namespace milestone: UTS/mount/PID/IPC unshare, setns, private
             # mount views, nodename isolation and PID translation.

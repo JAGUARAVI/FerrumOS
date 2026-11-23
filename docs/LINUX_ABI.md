@@ -272,6 +272,59 @@ descriptor and multiplexing semantics (fork/vfork, execve, wait4, signals,
 pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
 [`PROCESS_ABI.md`](PROCESS_ABI.md).
 
+### Data-movement calls
+
+`tests/linux/data_movement_probe.c` is a static glibc raw-syscall probe run by
+`make test-linux`.  It verifies bytes, offsets, short counts and errno values
+(not just success markers) for the calls below.
+
+* `sendfile` (40): regular-file input only; output may be a regular file,
+  pipe, AF_INET/AF_UNIX socket, memfd or the console.  An explicit
+  `loff_t *` updates in place and leaves the shared file offset alone; a NULL
+  pointer advances it.  Short counts at EOF, on a full non-blocking pipe, or
+  when a socket accepts only part of a chunk are returned without discarding
+  the unwritten tail.  `in_fd == out_fd` is EINVAL.
+* `splice` (275): at least one end must be a pipe.  Pipe↔file, pipe↔memfd,
+  pipe↔pipe and pipe↔socket are supported through a bounded kernel buffer
+  (4 KiB chunks, 64 MiB per call), with explicit offset pointers accepted only
+  for regular files and memfds (ESPIPE otherwise).  `SPLICE_F_MOVE`,
+  `SPLICE_F_NONBLOCK`, `SPLICE_F_MORE` and `SPLICE_F_GIFT` are accepted;
+  unknown flag bits are EINVAL.  This is byte-preserving copy semantics, not
+  a zero-copy page handoff.
+* `tee` (276): pipe read end → pipe write end only.  It preserves the source
+  contents and order with a bounded read/write-back of the queued bytes and
+  returns a short count rather than duplicating more than one queue's worth.
+  `vmsplice` remains ENOSYS.
+* `copy_file_range` (326): regular files on FFS2, FerrumFS1, FAT32 or memfd
+  (`FD_FILE` only), with explicit or NULL in/out offsets.  `flags` must be 0
+  (EINVAL); same-file overlapping ranges are EINVAL; the copy stops at input
+  EOF and returns the real byte count.  The copy is a bounded kernel-buffer
+  loop (4 KiB chunks, 64 MiB per call), not a reflink.
+* `fallocate` (285): FFS2 files and memfds.  Mode 0 grows sparsely and never
+  shrinks.  `PUNCH_HOLE|KEEP_SIZE` zeroes the range without changing the file
+  size; `ZERO_RANGE` (optionally with `KEEP_SIZE`) zeroes the range and,
+  without `KEEP_SIZE`, extends to the end offset; `COLLAPSE_RANGE` shifts the
+  tail left and shrinks the file.  These modes write zeroes through the
+  normal VFS path and do **not** promise sparse block deallocation or
+  guarantee future allocation.  `KEEP_SIZE` alone succeeds only when the
+  requested range already lies inside the file (no growth is needed);
+  extending preallocation without changing the size, `INSERT_RANGE`,
+  `UNSHARE_RANGE` and unknown bits return EOPNOTSUPP; `PUNCH_HOLE` without
+  `KEEP_SIZE` and zero length return EINVAL.
+* `process_vm_readv` (310) / `process_vm_writev` (311): both iovec arrays are
+  read from the caller; only data buffers named by the remote array are
+  mapped in the target.  Permission is root or matching uid **and** gid
+  families with a dumpable target (the bounded equivalent of
+  `PTRACE_MODE_ATTACH_REALCREDS`); there is no yama/LSM, `ptrace` stop or
+  `CAP_SYS_PTRACE` split.  `iovcnt` is capped at 1024, each call at 64 MiB,
+  and a fault part-way through a remote range returns the bytes already
+  transferred instead of EFAULT.  Unknown/zombie/non-Linux targets are
+  ESRCH; a denied target is EPERM.
+
+All six entry points are in `kernel/src/linux.rs`; the matrix generator
+(`tests/linux/syscall_matrix.py`) records their handlers and direct probe
+references.
+
 ## Modern ABI additions: signalfd4, openat2, clone3, pidfd_getfd
 
 These calls are implemented in `kernel/src/linux.rs` and exercised in the same
@@ -816,13 +869,16 @@ Ordered by what blocks real applications first:
    `TIMER_ABSTIME`, millisecond PIT resolution).  `SIGEV_THREAD`,
    `SIGEV_THREAD_ID`, `siginfo.si_value` delivery and CPU-clock timers are
    absent; `alarm`, `getitimer` and `setitimer` remain absent.
-6. **Async/zero-copy file and socket calls** — `splice`, `tee`, `vmsplice`,
-   `copy_file_range`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `sendmmsg` and
-   `recvmmsg` are absent.  glibc and GLib usually fall back, but large file
-   copies and DNS batching lose their fast paths.
-7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`,
-   `ptrace`, `kcmp`, `perf_event_open`, `pidfd` thread-specific semantics
-   (`PIDFD_THREAD`), `process_madvise` and `process_mrelease` are absent.
+6. **Async/zero-copy file and socket calls** — `splice`, `tee` and
+   `copy_file_range` now work with bounded kernel-buffer copies (see the
+   data-movement section), but there is no zero-copy page handoff, reflink,
+   `vmsplice`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, and `sendmmsg`/
+   `recvmmsg` remain limited to their existing loop forms.  Large copies and
+   DNS batching therefore do not get Linux's fast paths.
+7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`
+   implement the same-uid/gid attach check with partial counts, but `ptrace`,
+   `kcmp`, `perf_event_open`, `process_madvise`, `process_mrelease` and
+   pidfd thread-specific semantics (`PIDFD_THREAD`) are absent.
 8. **io_uring** — setup/enter/register are ENOSYS.  Nothing in glibc/GTK
    requires it, but modern servers and some runtimes probe it.
 9. **futex extensions** — legacy futex WAIT/WAKE/BITSET/REQUEUE/CMP_REQUEUE
