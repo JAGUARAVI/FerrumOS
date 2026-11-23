@@ -9,6 +9,10 @@
  * compositor sends xdg_toplevel.close.
  *
  * Probe modes exercise the server's protocol-error and shm-validation paths.
+ * `--data-test` opens two connections in one process and exercises real
+ * wl_data_device_manager selection and drag-and-drop payloads: the only
+ * clipboard/DnD bytes travel through pipe descriptors forwarded by the
+ * compositor.
  */
 
 #define _GNU_SOURCE
@@ -57,6 +61,10 @@ enum {
     OT_XDG_SURFACE,
     OT_XDG_TOPLEVEL,
     OT_REGION,
+    OT_DATA_MGR,
+    OT_DATA_SOURCE,
+    OT_DATA_DEVICE,
+    OT_DATA_OFFER,
 };
 
 struct object {
@@ -101,6 +109,25 @@ struct client {
     size_t rxlen;
     int pending_fds[MAX_FDS];
     int nfds;
+
+    /* wl_data_device_manager M1 test state. */
+    uint32_t data_mgr, data_device, data_source, dnd_source;
+    uint32_t pending_offer, sel_offer, dnd_offer;
+    int pending_nmime, sel_nmime, dnd_nmime;
+    char pending_mime[8][128];
+    char sel_mime[8][128];
+    char dnd_mime[8][128];
+    uint32_t dnd_source_actions, dnd_action, dnd_enter_serial;
+    int data_selection_count, data_enter_count, data_drop_count;
+    int data_send_count, dnd_started, dnd_drop_performed, dnd_finished;
+    int data_target_seen, data_cancelled, dnd_transfer_started;
+    uint32_t last_button_serial;
+    int start_drag_pending, dnd_phase;
+    int transfer_fd;
+    char transfer[256];
+    int transfer_len;
+    int transfer_done;
+    char transfer_expect[128];
 };
 
 struct out {
@@ -223,6 +250,25 @@ static int rd_string(struct rd *r, char *out, size_t cap) {
         return -1;
     }
     return 0;
+}
+
+static int rd_opt_string(struct rd *r, char *out, size_t cap) {
+    uint32_t len;
+    if (rd_u32(r, &len) < 0) {
+        return -1;
+    }
+    if (len == 0) {
+        out[0] = 0;
+        return 1; /* null */
+    }
+    if (r->off + len > r->len) {
+        return -1;
+    }
+    size_t n = len < cap - 1 ? len - 1 : cap - 1;
+    memcpy(out, r->p + r->off, n);
+    out[n] = 0;
+    r->off += (len + 3) & ~3u;
+    return r->off <= r->len ? 0 : -1;
 }
 
 static int rd_skip_array(struct rd *r, uint32_t *len_out) {
@@ -433,6 +479,12 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &time) == 0 &&
                 rd_u32(&r, &button) == 0 && rd_u32(&r, &state) == 0) {
                 c->pointer_button++;
+                if (button == 0x110 && state == 1) {
+                    c->last_button_serial = serial;
+                    if (c->dnd_phase && !c->dnd_started) {
+                        c->start_drag_pending = 1;
+                    }
+                }
                 printf("WL-POINTER-BUTTON serial=%u button=%u state=%u\n",
                        serial, button, state);
                 fflush(stdout);
@@ -529,6 +581,133 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             c->close_requested = 1;
             printf("WL-CLOSE\n");
             fflush(stdout);
+        }
+        break;
+    case OT_DATA_MGR:
+        break;
+    case OT_DATA_SOURCE:
+        if (op == 0) {
+            int nul = rd_opt_string(&r, s1, sizeof(s1));
+            if (nul >= 0) {
+                c->data_target_seen++;
+                printf("WL-DATA-TARGET source=%u mime=%s\n", obj, nul ? "(null)" : s1);
+            }
+        } else if (op == 1) {
+            int fd = take_fd(c);
+            if (rd_string(&r, s1, sizeof(s1)) == 0) {
+                const char *payload = (obj == c->dnd_source)
+                    ? "ferrum-dnd-payload" : "ferrum-clipboard-payload";
+                ssize_t n = -1;
+                if (fd >= 0) {
+                    n = write(fd, payload, strlen(payload));
+                    close(fd);
+                }
+                c->data_send_count++;
+                printf("WL-DATA-SEND source=%u mime=%s bytes=%ld\n",
+                       obj, s1, (long)n);
+                fflush(stdout);
+            } else if (fd >= 0) {
+                close(fd);
+            }
+        } else if (op == 2) {
+            c->data_cancelled++;
+            printf("WL-DATA-CANCELLED source=%u\n", obj);
+        } else if (op == 3) {
+            c->dnd_drop_performed++;
+            printf("WL-DATA-DND-DROP-PERFORMED\n");
+        } else if (op == 4) {
+            c->dnd_finished++;
+            printf("WL-DATA-DND-FINISHED\n");
+            fflush(stdout);
+        } else if (op == 5) {
+            if (rd_u32(&r, &a) == 0) {
+                c->dnd_action = a;
+                printf("WL-DATA-ACTION source=%u action=%u\n", obj, a);
+            }
+        }
+        break;
+    case OT_DATA_DEVICE:
+        if (op == 0) {
+            if (rd_u32(&r, &a) == 0) {
+                c->pending_offer = a;
+                c->pending_nmime = 0;
+                obj_add(c, a, OT_DATA_OFFER);
+                printf("WL-DATA-OFFER id=%u\n", a);
+            }
+        } else if (op == 1) {
+            uint32_t serial, surface;
+            if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &surface) == 0 &&
+                rd_i32(&r, &ia) == 0 && rd_i32(&r, &ib) == 0 &&
+                rd_u32(&r, &a) == 0) {
+                c->data_enter_count++;
+                c->dnd_enter_serial = serial;
+                c->dnd_offer = a;
+                c->dnd_nmime = c->pending_nmime;
+                for (int i = 0; i < c->dnd_nmime; i++) {
+                    snprintf(c->dnd_mime[i], sizeof(c->dnd_mime[i]), "%s",
+                             c->pending_mime[i]);
+                }
+                printf("WL-DATA-ENTER serial=%u surface=%u id=%u x=%d.%02d y=%d.%02d mimes=%d\n",
+                       serial, surface, a, ia / 256, abs(ia % 256),
+                       ib / 256, abs(ib % 256), c->dnd_nmime);
+                fflush(stdout);
+            }
+        } else if (op == 2) {
+            printf("WL-DATA-LEAVE\n");
+        } else if (op == 3) {
+            uint32_t time;
+            if (rd_u32(&r, &time) == 0 && rd_i32(&r, &ia) == 0 && rd_i32(&r, &ib) == 0) {
+                printf("WL-DATA-MOTION time=%u x=%d.%02d y=%d.%02d\n",
+                       time, ia / 256, abs(ia % 256), ib / 256, abs(ib % 256));
+            }
+        } else if (op == 4) {
+            c->data_drop_count++;
+            printf("WL-DATA-DROP offer=%u\n", c->dnd_offer);
+            fflush(stdout);
+            if (c->dnd_offer) {
+                struct out o;
+                out_init(&o, c->dnd_offer, 3); /* wl_data_offer.finish */
+                send_out(c, &o);
+            }
+        } else if (op == 5) {
+            if (rd_u32(&r, &a) == 0) {
+                c->data_selection_count++;
+                c->sel_offer = a;
+                c->sel_nmime = a ? c->pending_nmime : 0;
+                for (int i = 0; i < c->sel_nmime; i++) {
+                    snprintf(c->sel_mime[i], sizeof(c->sel_mime[i]), "%s",
+                             c->pending_mime[i]);
+                }
+                printf("WL-DATA-SELECTION id=%u mimes=%d", a, c->sel_nmime);
+                for (int i = 0; i < c->sel_nmime; i++) {
+                    printf(" %s", c->sel_mime[i]);
+                }
+                printf("\n");
+                fflush(stdout);
+            }
+        }
+        break;
+    case OT_DATA_OFFER:
+        if (op == 0) {
+            if (rd_string(&r, s1, sizeof(s1)) == 0) {
+                if (c->pending_nmime < 8) {
+                    snprintf(c->pending_mime[c->pending_nmime],
+                             sizeof(c->pending_mime[0]), "%s", s1);
+                    c->pending_nmime++;
+                }
+                printf("WL-DATA-OFFER-MIME offer=%u mime=%s\n", obj, s1);
+                fflush(stdout);
+            }
+        } else if (op == 1) {
+            if (rd_u32(&r, &a) == 0) {
+                c->dnd_source_actions = a;
+                printf("WL-DATA-SOURCE-ACTIONS offer=%u actions=%u\n", obj, a);
+            }
+        } else if (op == 2) {
+            if (rd_u32(&r, &a) == 0) {
+                c->dnd_action = a;
+                printf("WL-DATA-SELECTED-ACTION offer=%u action=%u\n", obj, a);
+            }
         }
         break;
     case OT_BUFFER:
@@ -886,6 +1065,305 @@ static void commit_buffer(struct client *c, int width, int height, int variant,
     }
 }
 
+static void bind_data_device(struct client *c) {
+    bind_global(c, "wl_data_device_manager", 3, OT_DATA_MGR, &c->data_mgr);
+    uint32_t id = alloc_id(c);
+    struct out o;
+    out_init(&o, c->data_mgr, 1); /* wl_data_device_manager.get_data_device */
+    put32(&o, id);
+    put32(&o, c->seat);
+    if (send_out(c, &o) < 0) {
+        die("get_data_device send");
+    }
+    obj_add(c, id, OT_DATA_DEVICE);
+    c->data_device = id;
+}
+
+static uint32_t make_data_source(struct client *c) {
+    uint32_t id = alloc_id(c);
+    struct out o;
+    out_init(&o, c->data_mgr, 0); /* wl_data_device_manager.create_data_source */
+    put32(&o, id);
+    if (send_out(c, &o) < 0) {
+        die("create_data_source send");
+    }
+    obj_add(c, id, OT_DATA_SOURCE);
+    return id;
+}
+
+static void source_offer(struct client *c, uint32_t source, const char *mime) {
+    struct out o;
+    out_init(&o, source, 0); /* wl_data_source.offer */
+    out_str(&o, mime);
+    send_out(c, &o);
+}
+
+static void source_set_actions(struct client *c, uint32_t source, uint32_t actions) {
+    struct out o;
+    out_init(&o, source, 2); /* wl_data_source.set_actions */
+    put32(&o, actions);
+    send_out(c, &o);
+}
+
+static void set_selection(struct client *c, uint32_t source, uint32_t serial) {
+    struct out o;
+    out_init(&o, c->data_device, 1); /* wl_data_device.set_selection */
+    put32(&o, source);
+    put32(&o, serial);
+    send_out(c, &o);
+}
+
+static int start_transfer(struct client *c, uint32_t offer, const char *mime,
+                          const char *expect) {
+    int p[2];
+    if (pipe(p) != 0) {
+        return -1;
+    }
+    struct out o;
+    out_init(&o, offer, 1); /* wl_data_offer.receive */
+    out_str(&o, mime);
+    o.fds[o.nfds++] = p[1];
+    if (send_out(c, &o) < 0) {
+        close(p[0]);
+        close(p[1]);
+        return -1;
+    }
+    close(p[1]);
+    int flags = fcntl(p[0], F_GETFL, 0);
+    fcntl(p[0], F_SETFL, flags | O_NONBLOCK);
+    c->transfer_fd = p[0];
+    c->transfer_len = 0;
+    c->transfer_done = 0;
+    snprintf(c->transfer_expect, sizeof(c->transfer_expect), "%s", expect);
+    return 0;
+}
+
+static void pump_transfer(struct client *c) {
+    if (c->transfer_fd < 0) {
+        return;
+    }
+    for (;;) {
+        if (c->transfer_len >= (int)sizeof(c->transfer) - 1) {
+            close(c->transfer_fd);
+            c->transfer_fd = -1;
+            return;
+        }
+        ssize_t n = read(c->transfer_fd, c->transfer + c->transfer_len,
+                         sizeof(c->transfer) - 1 - (size_t)c->transfer_len);
+        if (n > 0) {
+            c->transfer_len += (int)n;
+            continue;
+        }
+        if (n == 0) {
+            close(c->transfer_fd);
+            c->transfer_fd = -1;
+            c->transfer[c->transfer_len] = 0;
+            c->transfer_done = 1;
+            printf("WL-DATA-PAYLOAD client=%s len=%d value=\"%s\" expect=\"%s\"\n",
+                   c->name, c->transfer_len, c->transfer, c->transfer_expect);
+            if (strcmp(c->transfer, c->transfer_expect) != 0) {
+                printf("WL-DATA-PAYLOAD-MISMATCH client=%s\n", c->name);
+            }
+            fflush(stdout);
+            return;
+        }
+        if (errno == EAGAIN || errno == EINTR) {
+            return;
+        }
+        close(c->transfer_fd);
+        c->transfer_fd = -1;
+        return;
+    }
+}
+
+static int pump_pair(struct client *a, struct client *b, int timeout_ms) {
+    if (pump(a, timeout_ms) < 0) {
+        return -1;
+    }
+    if (pump(b, 0) < 0) {
+        return -1;
+    }
+    pump_transfer(a);
+    pump_transfer(b);
+    return 0;
+}
+
+static int has_sel_mime(struct client *c, const char *mime) {
+    for (int i = 0; i < c->sel_nmime; i++) {
+        if (strcmp(c->sel_mime[i], mime) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int has_dnd_mime(struct client *c, const char *mime) {
+    for (int i = 0; i < c->dnd_nmime; i++) {
+        if (strcmp(c->dnd_mime[i], mime) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Two independent AF_UNIX connections inside one Linux-ABI process make the
+ * clipboard and DnD transfer deterministic: the source and target are real
+ * protocol peers, but the test can pump both event queues without sleeps or
+ * guessing which client receives focus first.  QMP injects the pointer press
+ * and drop for DnD; payload bytes travel only through the pipe descriptor
+ * forwarded by the compositor.
+ */
+static int data_selftest(struct client *a, struct client *b) {
+    const char *clip_mime = "text/plain;charset=utf-8";
+    const char *clip_payload = "ferrum-clipboard-payload";
+    const char *dnd_mime = "text/plain;charset=utf-8";
+    const char *dnd_payload = "ferrum-dnd-payload";
+    struct out o;
+
+    initial_registry(a);
+    bind_core(a, 1);
+    create_toplevel(a, 320, 240);
+    commit_buffer(a, 320, 240, 1, 1, 0, 0, 0);
+    initial_registry(b);
+    bind_core(b, 1);
+    create_toplevel(b, 320, 240);
+    commit_buffer(b, 320, 240, 1, 1, 0, 0, 0);
+    bind_data_device(a);
+    bind_data_device(b);
+    pump_pair(a, b, 20);
+
+    printf("WL-DATA-SURFACES source=%u target=%u\n",
+           (unsigned)a->surface, (unsigned)b->surface);
+
+    a->data_source = make_data_source(a);
+    source_offer(a, a->data_source, clip_mime);
+    source_offer(a, a->data_source, "text/html");
+    set_selection(a, a->data_source, 1);
+    printf("WL-DATA-CLIPBOARD-SET source=%u\n", (unsigned)a->data_source);
+    fflush(stdout);
+
+    uint32_t deadline = now_ms() + 30000;
+    while (!(b->data_selection_count > 0 && b->sel_offer != 0)) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-DATA-FAIL no selection offer\n");
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-DATA-FAIL pump selection\n");
+            return 5;
+        }
+    }
+    if (!has_sel_mime(b, clip_mime) || !has_sel_mime(b, "text/html")) {
+        printf("WL-DATA-FAIL selection mime list\n");
+        return 5;
+    }
+    printf("WL-DATA-CLIPBOARD-OFFER offer=%u\n", (unsigned)b->sel_offer);
+
+    out_init(&o, b->sel_offer, 0); /* wl_data_offer.accept */
+    put32(&o, 1);
+    out_str(&o, clip_mime);
+    send_out(b, &o);
+    if (start_transfer(b, b->sel_offer, clip_mime, clip_payload) != 0) {
+        printf("WL-DATA-FAIL clipboard receive\n");
+        return 5;
+    }
+
+    deadline = now_ms() + 30000;
+    while (!b->transfer_done) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-DATA-FAIL clipboard timeout sends=%d\n", a->data_send_count);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-DATA-FAIL pump clipboard\n");
+            return 5;
+        }
+    }
+    if (strcmp(b->transfer, clip_payload) != 0) {
+        printf("WL-DATA-FAIL clipboard payload \"%s\"\n", b->transfer);
+        return 5;
+    }
+    printf("WL-DATA-CLIPBOARD-OK payload=\"%s\" source_sends=%d\n",
+           b->transfer, a->data_send_count);
+    fflush(stdout);
+
+    out_init(&o, b->sel_offer, 2); /* wl_data_offer.destroy */
+    send_out(b, &o);
+    b->sel_offer = 0;
+    b->sel_nmime = 0;
+
+    a->dnd_source = make_data_source(a);
+    source_offer(a, a->dnd_source, dnd_mime);
+    source_set_actions(a, a->dnd_source, 3); /* copy|move */
+    a->dnd_phase = 1;
+    b->dnd_phase = 1;
+    printf("WL-DATA-DND-READY source=%u origin=%u\n",
+           (unsigned)a->dnd_source, (unsigned)a->surface);
+    fflush(stdout);
+
+    deadline = now_ms() + 60000;
+    while (a->dnd_finished == 0 || b->transfer_done == 0 || b->data_drop_count == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-DATA-FAIL dnd timeout started=%d enter=%d drop=%d fin=%d xfer=%d\n",
+                   a->dnd_started, b->data_enter_count, b->data_drop_count,
+                   a->dnd_finished, b->transfer_done);
+            return 5;
+        }
+        if (pump_pair(a, b, 30) < 0) {
+            printf("WL-DATA-FAIL pump dnd\n");
+            return 5;
+        }
+        if (a->start_drag_pending && !a->dnd_started) {
+            a->start_drag_pending = 0;
+            out_init(&o, a->data_device, 0); /* wl_data_device.start_drag */
+            put32(&o, a->dnd_source);
+            put32(&o, a->surface);
+            put32(&o, 0);
+            put32(&o, a->last_button_serial);
+            send_out(a, &o);
+            a->dnd_started = 1;
+            printf("WL-DATA-DND-STARTED serial=%u\n", a->last_button_serial);
+            fflush(stdout);
+        }
+        if (b->dnd_offer && !b->dnd_transfer_started && b->dnd_nmime > 0) {
+            if (!has_dnd_mime(b, dnd_mime)) {
+                printf("WL-DATA-FAIL dnd mime list\n");
+                return 5;
+            }
+            out_init(&o, b->dnd_offer, 0); /* wl_data_offer.accept */
+            put32(&o, b->dnd_enter_serial);
+            out_str(&o, dnd_mime);
+            send_out(b, &o);
+            out_init(&o, b->dnd_offer, 4); /* wl_data_offer.set_actions */
+            put32(&o, 3); /* copy|move supported */
+            put32(&o, 1); /* prefer copy */
+            send_out(b, &o);
+            if (start_transfer(b, b->dnd_offer, dnd_mime, dnd_payload) != 0) {
+                printf("WL-DATA-FAIL dnd receive\n");
+                return 5;
+            }
+            b->dnd_transfer_started = 1;
+            printf("WL-DATA-DND-ACCEPT offer=%u actions=%u\n",
+                   (unsigned)b->dnd_offer, b->dnd_source_actions);
+            fflush(stdout);
+        }
+    }
+    if (strcmp(b->transfer, dnd_payload) != 0) {
+        printf("WL-DATA-FAIL dnd payload \"%s\"\n", b->transfer);
+        return 5;
+    }
+    if (!a->dnd_drop_performed) {
+        printf("WL-DATA-FAIL dnd_drop_performed missing\n");
+        return 5;
+    }
+    printf("WL-DATA-DND-OK payload=\"%s\" action=%u target_actions=%u\n",
+           b->transfer, b->dnd_action, b->dnd_source_actions);
+    printf("WL-DATA-ALL-OK clipboard=\"%s\" dnd=\"%s\"\n", clip_payload, dnd_payload);
+    fflush(stdout);
+    return 0;
+}
+
 static int probe_mode(struct client *c, const char *mode) {
     struct out o;
     if (strcmp(mode, "disconnect") == 0) {
@@ -952,6 +1430,15 @@ static int probe_mode(struct client *c, const char *mode) {
         printf("WL-STATE-OK maximize+fullscreen configure state\n");
         fflush(stdout);
         return 0;
+    } else if (strcmp(mode, "data-actions") == 0) {
+        initial_registry(c);
+        bind_global(c, "wl_seat", 5, OT_SEAT, &c->seat);
+        bind_global(c, "wl_data_device_manager", 3, OT_DATA_MGR, &c->data_mgr);
+        uint32_t src = make_data_source(c);
+        struct out so;
+        out_init(&so, src, 2); /* wl_data_source.set_actions */
+        put32(&so, 8); /* invalid: not one of copy|move|ask */
+        send_out(c, &so);
     } else if (strncmp(mode, "shm-", 4) == 0) {
         initial_registry(c);
         bind_global(c, "wl_shm", 1, OT_SHM, &c->shm);
@@ -1018,6 +1505,7 @@ static int probe_mode(struct client *c, const char *mode) {
     else if (strcmp(mode, "shm-stride") == 0) want = 1;
     else if (strcmp(mode, "shm-bounds") == 0) want = 2;
     else if (strcmp(mode, "shm-format") == 0) want = 0;
+    else if (strcmp(mode, "data-actions") == 0) want = 0;
     if (c->err_code != want) {
         printf("WL-PROBE-FAIL mode=%s code=%u want=%u\n", mode, c->err_code, want);
         return 4;
@@ -1048,6 +1536,7 @@ int main(int argc, char **argv) {
     int atx = 0, aty = 0;
     int xrgb = 0;
     int brief = 0;
+    int data_test = 0;
     int exit_after_ms = 60000;
 
     for (int i = 1; i < argc; i++) {
@@ -1072,6 +1561,8 @@ int main(int argc, char **argv) {
             xrgb = 1;
         } else if (strcmp(argv[i], "--brief") == 0) {
             brief = 1;
+        } else if (strcmp(argv[i], "--data-test") == 0) {
+            data_test = 1;
         } else if (strcmp(argv[i], "--exit-after-ms") == 0 && i + 1 < argc) {
             exit_after_ms = atoi(argv[++i]);
         } else {
@@ -1100,6 +1591,22 @@ int main(int argc, char **argv) {
         int rc = probe_mode(&c, probe);
         close(c.fd);
         for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        return rc;
+    }
+
+    if (data_test) {
+        struct client b;
+        memset(&b, 0, sizeof(b));
+        snprintf(b.name, sizeof(b.name), "%s-target", name);
+        b.next_id = 2;
+        b.fd = make_socket(path);
+        printf("WL-DATA-CONNECTED source=%s target=%s\n", c.name, b.name);
+        fflush(stdout);
+        int rc = data_selftest(&c, &b);
+        close(c.fd);
+        close(b.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        for (int i = 0; i < b.nfds; i++) close(b.pending_fds[i]);
         return rc;
     }
 

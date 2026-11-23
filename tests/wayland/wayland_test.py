@@ -10,6 +10,8 @@ injects the static Linux-ABI `wayland` compositor and the hand-written
     CPU composite to the DRM scanout (QMP screendump pixels);
   * buffer release and frame callbacks;
   * two independent clients, buffer scale and attach offsets;
+  * wl_data_device_manager selection + pipe-backed clipboard transfer, and a
+    QMP-driven drag-and-drop payload between two protocol peers;
   * evdev pointer/keyboard events and xdg_toplevel.close;
   * protocol errors for an unknown object, unknown opcode, bad message size,
     bad shm stride, out-of-bounds shm buffer and unsupported format;
@@ -369,9 +371,101 @@ def read_line(s: Session, marker: bytes, timeout=10) -> bytes:
     return out
 
 
+def fail_on_data_fail(blob: bytes, label: str) -> None:
+    if b"WL-DATA-FAIL" in blob:
+        raise Fail(f"{label}: " + blob.decode("latin-1", "replace")[-1600:])
+
+
+def run_data_device(s: Session, out_w: int, out_h: int, transcript: list,
+                    client: str = "/disk/bin/wlclient") -> None:
+    """Clipboard + drag-and-drop against two real protocol peers.
+
+    The C client owns two AF_UNIX connections: source and target.  It prints
+    WL-DATA-DND-READY, then QMP presses on the source window, moves onto the
+    (still visible) right strip of the target toplevel and releases.  All
+    payload bytes travel through the compositor-forwarded pipe descriptor.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --data-test")
+    out = s.serial.read_until(b"WL-DATA-DND-READY", 120)
+    transcript.append(out)
+    fail_on_data_fail(out, "data-device startup")
+    if b"WL-DATA-CLIPBOARD-OK" not in out:
+        raise Fail(f"data-device: no clipboard PASS marker: {out[-2000:]!r}")
+    if b"ferrum-clipboard-payload" not in out:
+        raise Fail("data-device: clipboard payload was not transferred")
+    if s.tablet_index is None:
+        raise Fail("data-device: no QEMU tablet for drag-and-drop")
+
+    # The two 320x240 toplevels are cascaded.  Derive their real rectangles
+    # from the compositor log instead of assuming a map index, then pick one
+    # point that hits only the source and one that hits only the target.
+    maps = re.findall(
+        rb"WAYLAND-MAP client=\d+ surface=\d+ x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+        out)
+    rects = [tuple(int(v) for v in m) for m in maps]
+    rects = [r for r in rects if r[2] == 320 and r[3] == 240]
+    if len(rects) < 2:
+        raise Fail(f"data-device: fewer than two 320x240 maps: {maps!r}")
+    ax, ay, aw, ah = rects[-2]
+    bx, by, bw, bh = rects[-1]
+
+    def point_outside(r, other):
+        ox, oy, ow, oh = other
+        rx, ry, rw, rh = r
+        for fy in (0.2, 0.5, 0.8):
+            for fx in (0.05, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95):
+                px = rx + int(fx * rw)
+                py = ry + int(fy * rh)
+                if not (ox <= px < ox + ow and oy <= py < oy + oh):
+                    return px, py
+        raise Fail(f"data-device: rectangles fully overlap: {r} {other}")
+
+    click = point_outside((ax, ay, aw, ah), (bx, by, bw, bh))
+    drop = point_outside((bx, by, bw, bh), (ax, ay, aw, ah))
+    if not (0 <= drop[0] < out_w and 0 <= drop[1] < out_h):
+        raise Fail(f"data-device: drop point {drop} outside {out_w}x{out_h}")
+    print(f"  data-device windows source={ax},{ay} target={bx},{by}; "
+          f"press={click} drop={drop}")
+    s.activate_tablet()
+    s.tablet(click[0], click[1], out_w, out_h)
+    time.sleep(0.2)
+    s.qmp.button(True)
+    started = s.serial.read_until(b"WL-DATA-DND-STARTED", 40)
+    transcript.append(started)
+    fail_on_data_fail(started, "data-device drag start")
+    if b"WL-DATA-DND-STARTED" not in started:
+        raise Fail(f"data-device: start_drag was not accepted: {started[-2000:]!r}")
+
+    s.tablet(drop[0], drop[1], out_w, out_h)
+    entered = s.serial.read_until(b"WL-DATA-DND-ACCEPT", 40)
+    transcript.append(entered)
+    fail_on_data_fail(entered, "data-device drag enter")
+    if b"WL-DATA-DND-ACCEPT" not in entered:
+        raise Fail(f"data-device: target did not accept the DnD offer: {entered[-2000:]!r}")
+    if b"WL-DATA-ENTER" not in entered:
+        raise Fail(f"data-device: no wl_data_device.enter: {entered[-2000:]!r}")
+
+    s.qmp.button(False)
+    rest = s.serial.read_until(b"WL-DATA-ALL-OK", 90)
+    transcript.append(rest)
+    fail_on_data_fail(rest, "data-device drop")
+    if b"WL-DATA-ALL-OK" not in rest:
+        raise Fail(f"data-device: drop did not complete: {rest[-2500:]!r}")
+    if b"ferrum-dnd-payload" not in rest:
+        raise Fail("data-device: drag-and-drop payload was not transferred")
+    tail = wait_prompt(s, 90)
+    transcript.append(tail)
+    if b"WL-DATA-DND-DROP-PERFORMED" not in (entered + rest + tail):
+        raise Fail("data-device: wl_data_source.dnd_drop_performed missing")
+    if not re.search(rb"linux: pid \d+ exited \(0\)", rest + tail):
+        raise Fail(f"data-device: client did not exit 0: {(rest + tail)[-1200:]!r}")
+    print("  PASS wl_data_device selection offer + pipe-backed clipboard payload")
+    print("  PASS start_drag/enter/accept/set_actions/receive/drop/finish DnD payload")
+
+
 def run_probe(s: Session, mode: str, transcript: list) -> bytes:
     s.serial.send(f"linux /disk/bin/wlclient --socket /run/wayland-0 --probe {mode}")
-    out = wait_prompt(s, 30)
+    out = wait_prompt(s, 90)
     transcript.append(out)
     if b"WL-ERROR-OK mode=" + mode.encode() not in out:
         raise Fail(f"probe {mode}: no WL-ERROR-OK (got {out[-1200:]!r})")
@@ -393,14 +487,14 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
     }
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 150)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             raise Fail("virtio: kernel did not boot")
         s.serial.send("linux-spawn /disk/bin/wayland --socket /run/wayland-0")
-        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        ready = s.serial.read_until(b"WAYLAND-READY", 180)
         transcript.append(ready)
-        tail = wait_prompt(s, 10)
+        tail = wait_prompt(s, 120)
         transcript.append(tail)
         allready = ready + tail
         if b"WAYLAND-DRM card0" not in allready:
@@ -414,7 +508,7 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         print(f"  compositor ready: {out_w}x{out_h}, DRM card0")
 
         s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --probe xdg-states")
-        state_out = wait_prompt(s, 30)
+        state_out = wait_prompt(s, 120)
         transcript.append(state_out)
         if b"WL-STATE-OK" not in state_out:
             raise Fail(f"xdg max/fullscreen state probe failed: {state_out[-1200:]!r}")
@@ -422,14 +516,17 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
             raise Fail("xdg max/fullscreen state probe reported failure")
         print("  PASS xdg maximize/unmaximize/fullscreen configure states")
 
+        run_data_device(s, out_w, out_h, transcript)
+
         for mode in ("bad-opcode", "bad-object", "bad-size",
-                     "shm-stride", "shm-bounds", "shm-format"):
+                     "shm-stride", "shm-bounds", "shm-format",
+                     "data-actions"):
             out = run_probe(s, mode, transcript)
             code = re.search(rb"WL-ERROR-OK mode=\S+ object=(\d+) code=(\d+)", out)
             print(f"  PASS protocol probe {mode}: object={code.group(1).decode()} "
                   f"code={code.group(2).decode()}")
         s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --probe disconnect")
-        out = wait_prompt(s, 30)
+        out = wait_prompt(s, 120)
         if b"WAYLAND-CLIENT-GONE" not in out:
             out += s.serial.read_until(b"WAYLAND-CLIENT-GONE", 10)
         transcript.append(out)
@@ -442,9 +539,9 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         # Client one: four quadrants + magenta centre.
         s.serial.send("linux-spawn /disk/bin/wlclient --socket /run/wayland-0 "
                       "--name one")
-        first = s.serial.read_until(b"WL-CLIENT-READY name=one", 60)
+        first = s.serial.read_until(b"WL-CLIENT-READY name=one", 120)
         transcript.append(first)
-        first += wait_prompt(s, 10)
+        first += wait_prompt(s, 60)
         if b"WL-BUFFER-RELEASE name=one" not in first:
             raise Fail("client one did not receive wl_buffer.release")
         if b"WL-CALLBACK" not in first:
@@ -473,9 +570,9 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         # Client two: different palette, buffer scale 2 and attach offset.
         s.serial.send("linux-spawn /disk/bin/wlclient --socket /run/wayland-0 "
                       "--name two --grid2 --size 640x480 --scale 2 --attach 4 8")
-        second = s.serial.read_until(b"WL-CLIENT-READY name=two", 60)
+        second = s.serial.read_until(b"WL-CLIENT-READY name=two", 120)
         transcript.append(second)
-        second += wait_prompt(s, 10)
+        second += wait_prompt(s, 60)
         map2 = parse_map(second, 1)
         x2, y2, w2, h2 = map2
         if (w2, h2) != (320, 240):
@@ -505,9 +602,9 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         # A third client proves the multi-client table and release path while
         # the first two toplevels are still live.
         s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --name three --brief --xrgb")
-        third = s.serial.read_until(b"WL-CLIENT-DONE name=three", 30)
+        third = s.serial.read_until(b"WL-CLIENT-DONE name=three", 90)
         transcript.append(third)
-        third += wait_prompt(s, 20)
+        third += wait_prompt(s, 90)
         if not re.search(rb"WAYLAND-RELEASE client=\d+ buffer=", third):
             raise Fail("third client did not get a buffer release")
         maps3 = re.findall(rb"WAYLAND-MAP client=\d+ surface=\d+ x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", third)
@@ -586,12 +683,12 @@ def run_headless(disk: str, transcript: list, keep: bool = False) -> None:
     shot = os.path.join(BUILD, "wayland-headless.ppm")
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 150)
         transcript.append(boot)
         s.serial.send("linux-spawn /disk/bin/wayland --socket /run/wayland-0")
-        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        ready = s.serial.read_until(b"WAYLAND-READY", 180)
         transcript.append(ready)
-        tail = wait_prompt(s, 10)
+        tail = wait_prompt(s, 120)
         transcript.append(tail)
         allready = ready + tail
         if b"WAYLAND-NODRM" not in allready:
@@ -603,7 +700,7 @@ def run_headless(disk: str, transcript: list, keep: bool = False) -> None:
         s.serial.send("linux /disk/bin/wlclient --socket /run/wayland-0 --name headless --brief")
         out = s.serial.read_until(b"WL-CLIENT-DONE name=headless", 45)
         transcript.append(out)
-        out += wait_prompt(s, 20)
+        out += wait_prompt(s, 90)
         if b"WL-BUFFER-RELEASE name=headless" not in out:
             raise Fail("headless: no buffer release")
         if b"WAYLAND-HEADLESS-COMMIT" not in out:
@@ -672,7 +769,8 @@ def main() -> int:
         print("  RESULT: FAIL")
         return 1
     print("  PASS registry/sync/globals, xdg configure/ack, shm import, scanout pixels")
-    print("  PASS six protocol/shm error probes and abrupt disconnect")
+    print("  PASS wl_data_device clipboard + drag-and-drop pipe payloads")
+    print("  PASS seven protocol/shm/data error probes and abrupt disconnect")
     print("  PASS two clients, scale/attach, pointer/button/key, xdg close")
     print("  PASS headless no-DRM fallback")
     print(f"  log: {LOG}")

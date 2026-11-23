@@ -30,6 +30,8 @@ pub const MAX_BUFFER_DIM: i32 = 4096;
 pub const MAX_MESSAGE: usize = wire::MAX_MESSAGE;
 const MAX_CLIENT_BUF: usize = MAX_MESSAGE * 2;
 const MAX_REGION_RECTS: usize = 64;
+const MAX_DATA_MIMES: usize = 16;
+const MAX_MIME_LEN: usize = 255;
 
 const GLOBAL_COMPOSITOR: u32 = 1;
 const GLOBAL_SHM: u32 = 2;
@@ -72,6 +74,20 @@ const SEAT_KEYBOARD: u32 = 2;
 const XDG_STATE_MAXIMIZED: u32 = 1;
 const XDG_STATE_FULLSCREEN: u32 = 2;
 
+// wl_data_device_manager dnd_action bits
+const DND_ACTION_COPY: u32 = 1;
+const DND_ACTION_MOVE: u32 = 2;
+const DND_ACTION_ASK: u32 = 4;
+const DND_ACTION_ALL: u32 = DND_ACTION_COPY | DND_ACTION_MOVE | DND_ACTION_ASK;
+
+// wl_data_offer / wl_data_source error codes
+const DATA_OFFER_INVALID_FINISH: u32 = 0;
+const DATA_OFFER_INVALID_ACTION_MASK: u32 = 1;
+const DATA_OFFER_INVALID_ACTION: u32 = 2;
+const DATA_OFFER_INVALID_OFFER: u32 = 3;
+const DATA_SOURCE_INVALID_ACTION_MASK: u32 = 0;
+const DATA_SOURCE_INVALID_SOURCE: u32 = 1;
+
 #[derive(Clone)]
 struct Surface {
     buffer: Option<u32>,
@@ -93,6 +109,7 @@ struct Surface {
     opaque_region: Option<u32>,
     xdg_surface: Option<u32>,
     toplevel: Option<u32>,
+    dnd_icon: bool,
     damaged: bool,
 }
 
@@ -118,6 +135,7 @@ impl Default for Surface {
             opaque_region: None,
             xdg_surface: None,
             toplevel: None,
+            dnd_icon: false,
             damaged: false,
         }
     }
@@ -206,6 +224,69 @@ struct XdgToplevel {
     fullscreen: bool,
 }
 
+/// Identity of a `wl_data_source` object.  Slot reuse after a disconnect is
+/// safe because every offer holding a source is invalidated when its source
+/// client goes away.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SourceKey {
+    client: usize,
+    object: u32,
+}
+
+#[derive(Clone)]
+struct DataSource {
+    version: u32,
+    mimes: Vec<String>,
+    actions: u32,
+    actions_set: bool,
+    used_for_selection: bool,
+    used_for_drag: bool,
+}
+
+#[derive(Clone)]
+struct DataOffer {
+    version: u32,
+    source: Option<SourceKey>,
+    mimes: Vec<String>,
+    dnd: bool,
+    active: bool,
+    finished: bool,
+    accepted_mime: Option<String>,
+    source_actions: u32,
+    selected_action: u32,
+    /// `wl_data_device` that introduced this offer (for focus invalidation).
+    device: Option<u32>,
+}
+
+struct DataDeviceState {
+    seat: u32,
+    version: u32,
+    selection_gen: u32,
+    selection_offer: Option<u32>,
+}
+
+#[derive(Clone)]
+struct Selection {
+    source: SourceKey,
+    mimes: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+struct DndTarget {
+    client: usize,
+    surface: u32,
+    offer: Option<u32>,
+}
+
+struct Dnd {
+    source: Option<SourceKey>,
+    origin: (usize, u32),
+    icon: Option<(usize, u32)>,
+    actions: u32,
+    target: Option<DndTarget>,
+    dropped: bool,
+}
+
 #[derive(PartialEq, Eq)]
 enum ObjKind {
     Display,
@@ -227,6 +308,9 @@ enum ObjKind {
     XdgPositioner,
     Callback,
     DataDeviceManager,
+    DataSource,
+    DataDevice,
+    DataOffer,
     Ignored,
 }
 
@@ -249,7 +333,10 @@ enum Obj {
     XdgToplevel(XdgToplevel),
     XdgPositioner,
     Callback,
-    DataDeviceManager,
+    DataDeviceManager(u32),
+    DataSource(DataSource),
+    DataDevice(DataDeviceState),
+    DataOffer(DataOffer),
     Ignored,
 }
 
@@ -274,7 +361,10 @@ impl Obj {
             Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
             Obj::XdgPositioner => ObjKind::XdgPositioner,
             Obj::Callback => ObjKind::Callback,
-            Obj::DataDeviceManager => ObjKind::DataDeviceManager,
+            Obj::DataDeviceManager(_) => ObjKind::DataDeviceManager,
+            Obj::DataSource(_) => ObjKind::DataSource,
+            Obj::DataDevice(_) => ObjKind::DataDevice,
+            Obj::DataOffer(_) => ObjKind::DataOffer,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -360,6 +450,9 @@ pub struct Server {
     pending_commits: Vec<(usize, u32)>,
     drm_presented: bool,
     headless_reported: bool,
+    selection: Option<Selection>,
+    selection_gen: u32,
+    dnd: Option<Dnd>,
 }
 
 use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
@@ -423,6 +516,9 @@ impl Server {
             pending_commits: Vec::new(),
             drm_presented: false,
             headless_reported: false,
+            selection: None,
+            selection_gen: 0,
+            dnd: None,
         }
     }
 
@@ -535,6 +631,25 @@ impl Server {
                 e.message
             );
         }
+        if self.selection.as_ref().map(|s| s.source.client) == Some(ci) {
+            self.clear_selection("client-gone");
+        }
+        let dnd_source = self.dnd.as_ref().and_then(|d| d.source).map(|s| s.client) == Some(ci);
+        let dnd_target = self
+            .dnd
+            .as_ref()
+            .and_then(|d| d.target)
+            .map(|t| t.client)
+            == Some(ci);
+        let dnd_icon = self.dnd.as_ref().and_then(|d| d.icon).map(|i| i.0) == Some(ci);
+        if dnd_source {
+            self.cancel_dnd("source-client-gone", false);
+        } else if dnd_target {
+            self.cancel_dnd("target-client-gone", true);
+        } else if dnd_icon {
+            self.cancel_dnd("icon-client-gone", true);
+        }
+        self.invalidate_offers_from(ci);
         for fd in client.pending_fds.drain(..) {
             crate::sys::close(fd);
         }
@@ -752,40 +867,1164 @@ impl Server {
             ObjKind::Callback => {
                 Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "wl_callback has no requests"))
             }
-            ObjKind::DataDeviceManager => self.req_data_device_manager(ci, id, opcode, r),
+            ObjKind::DataDeviceManager => self.req_data_device_manager(ci, id, opcode, r, obj),
+            ObjKind::DataSource => self.req_data_source(ci, id, opcode, r, obj),
+            ObjKind::DataDevice => self.req_data_device(ci, id, opcode, r, obj),
+            ObjKind::DataOffer => self.req_data_offer(ci, id, opcode, r, fds, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
 
-    /// Minimal `wl_data_device_manager`.  GTK4 treats this global as required
-    /// even when no clipboard/DnD payload is exchanged; sources/devices are
-    /// bounded inert objects and carry no selection data.
+    // ---- wl_data_device_manager / selection / drag-and-drop --------------
+    //
+    // The wire protocol is implemented with real payload fds: a receiving
+    // `wl_data_offer.receive` passes the write end of its pipe here and the
+    // compositor forwards that descriptor to the source as
+    // `wl_data_source.send`.  The compositor never manufactures clipboard
+    // bytes and never reads the payload itself.
     fn req_data_device_manager(
         &mut self,
         ci: usize,
         id: u32,
         opcode: u16,
         r: &mut Reader,
+        obj: &mut Obj,
     ) -> PResult<bool> {
+        let Obj::DataDeviceManager(version) = *obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
         match opcode {
             0 => {
                 let new_id = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_data_source trailing data"));
                 }
-                self.add_object(ci, new_id, Obj::Ignored)?;
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::DataSource(DataSource {
+                        version,
+                        mimes: Vec::new(),
+                        actions: 0,
+                        actions_set: false,
+                        used_for_selection: false,
+                        used_for_drag: false,
+                    }),
+                )?;
+                logline!("WAYLAND-DATA-SOURCE client={} id={} version={}", ci, new_id, version);
                 Ok(true)
             }
             1 => {
                 let new_id = r.u32()?;
-                let _seat = r.u32()?;
+                let seat = r.u32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_data_device trailing data"));
                 }
-                self.add_object(ci, new_id, Obj::Ignored)?;
+                if !matches!(
+                    self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&seat)),
+                    Some(Obj::Seat { .. })
+                ) {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "get_data_device without wl_seat"));
+                }
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::DataDevice(DataDeviceState {
+                        seat,
+                        version,
+                        selection_gen: 0,
+                        selection_offer: None,
+                    }),
+                )?;
+                if self.keyboard.focus.map(|f| f.client) == Some(ci) {
+                    self.send_selection_to_device(ci, new_id);
+                }
+                logline!("WAYLAND-DATA-DEVICE client={} id={} seat={} version={}", ci, new_id, seat, version);
                 Ok(true)
             }
             _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_device_manager request")),
+        }
+    }
+
+    fn req_data_source(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::DataSource(ds) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        let key = SourceKey { client: ci, object: id };
+        match opcode {
+            0 => {
+                let mime = r.string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_source.offer trailing data"));
+                }
+                if mime.is_empty() || mime.len() > MAX_MIME_LEN {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "invalid mime type"));
+                }
+                if ds.mimes.len() >= MAX_DATA_MIMES {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data source mime limit"));
+                }
+                if !ds.mimes.iter().any(|m| m == &mime) {
+                    ds.mimes.push(mime.clone());
+                }
+                logline!("WAYLAND-DATA-OFFER-MIME client={} source={} mime=\"{}\"", ci, id, mime);
+                self.data_source_mime_added(key, &mime);
+                Ok(true)
+            }
+            1 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_source.destroy trailing data"));
+                }
+                let selection_owner = self.selection.as_ref().map(|s| s.source) == Some(key);
+                let drag_owner = self.dnd.as_ref().and_then(|d| d.source) == Some(key);
+                if selection_owner {
+                    self.clear_selection("source-destroyed");
+                }
+                if drag_owner {
+                    self.cancel_dnd("source-destroyed", false);
+                }
+                logline!("WAYLAND-DATA-SOURCE-DESTROY client={} id={}", ci, id);
+                Ok(false)
+            }
+            2 => {
+                if ds.version < 3 {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_source request"));
+                }
+                let actions = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_source.set_actions trailing data"));
+                }
+                if actions & !DND_ACTION_ALL != 0 {
+                    return Err(ProtoError::new(id, DATA_SOURCE_INVALID_ACTION_MASK, "invalid dnd action mask"));
+                }
+                if ds.actions_set || ds.used_for_selection {
+                    return Err(ProtoError::new(id, DATA_SOURCE_INVALID_SOURCE, "source is not usable for drag-and-drop"));
+                }
+                ds.actions_set = true;
+                ds.actions = actions;
+                logline!("WAYLAND-DATA-SOURCE-ACTIONS client={} id={} actions={}", ci, id, actions);
+                self.data_source_actions_changed(key, actions);
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_source request")),
+        }
+    }
+
+    fn req_data_device(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::DataDevice(dev) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                let source = r.u32()?;
+                let origin = r.u32()?;
+                let icon = r.u32()?;
+                let serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "start_drag trailing data"));
+                }
+                self.start_drag(ci, id, source, origin, icon, serial)?;
+                Ok(true)
+            }
+            1 => {
+                let source = r.u32()?;
+                let serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_selection trailing data"));
+                }
+                self.set_selection(ci, source, serial)?;
+                Ok(true)
+            }
+            2 => {
+                if dev.version < 2 {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_device request"));
+                }
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_device.release trailing data"));
+                }
+                logline!("WAYLAND-DATA-DEVICE-RELEASE client={} id={}", ci, id);
+                Ok(false)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_device request")),
+        }
+    }
+
+    fn req_data_offer(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        fds: &mut Vec<i32>,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::DataOffer(offer) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                let _serial = r.u32()?;
+                let mime = r.opt_string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_offer.accept trailing data"));
+                }
+                if !offer.active || offer.finished {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_OFFER, "offer is no longer active"));
+                }
+                if let Some(m) = mime.as_ref() {
+                    if !offer.mimes.iter().any(|v| v == m) {
+                        return Err(ProtoError::new(id, DATA_OFFER_INVALID_OFFER, "mime type was not offered"));
+                    }
+                }
+                offer.accepted_mime = mime.clone();
+                if offer.dnd {
+                    if let Some(src) = offer.source {
+                        self.send_data_source_target(src, mime.as_deref());
+                    }
+                    logline!(
+                        "WAYLAND-DND-ACCEPT offer={} mime={}",
+                        id,
+                        mime.as_deref().unwrap_or("(null)")
+                    );
+                } else {
+                    logline!(
+                        "WAYLAND-DATA-ACCEPT offer={} mime={}",
+                        id,
+                        mime.as_deref().unwrap_or("(null)")
+                    );
+                }
+                Ok(true)
+            }
+            1 => {
+                let mime = r.string(id)?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_offer.receive trailing data"));
+                }
+                if !offer.active || offer.finished {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_OFFER, "offer is no longer active"));
+                }
+                if !offer.mimes.iter().any(|m| m == &mime) {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_OFFER, "mime type was not offered"));
+                }
+                let Some(fd) = fds.first().copied() else {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "receive without fd"));
+                };
+                fds.remove(0);
+                let Some(src) = offer.source else {
+                    crate::sys::close(fd);
+                    logline!("WAYLAND-DATA-RECEIVE-NOSOURCE offer={} mime=\"{}\"", id, mime);
+                    return Ok(true);
+                };
+                let source_ok = matches!(
+                    self.clients
+                        .get(src.client)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&src.object)),
+                    Some(Obj::DataSource(_))
+                );
+                if !source_ok {
+                    crate::sys::close(fd);
+                    logline!("WAYLAND-DATA-RECEIVE-STALE offer={} source={}", id, src.object);
+                    return Ok(true);
+                }
+                let mut w = Writer::new(src.object, 1); // wl_data_source.send
+                w.string(&mime);
+                self.emit_fds(src.client, &mut w, &[fd]);
+                crate::sys::close(fd);
+                logline!(
+                    "WAYLAND-DATA-RECEIVE offer={} source_client={} source={} mime=\"{}\"",
+                    id,
+                    src.client,
+                    src.object,
+                    mime
+                );
+                Ok(true)
+            }
+            2 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_offer.destroy trailing data"));
+                }
+                let target_offer = self.dnd.as_ref().and_then(|d| d.target).and_then(|t| t.offer);
+                if target_offer == Some(id) {
+                    self.cancel_dnd("offer-destroyed", true);
+                }
+                let mut del = Writer::new(1, 1); // wl_display.delete_id
+                del.u32(id);
+                self.emit(ci, &mut del);
+                logline!("WAYLAND-DATA-OFFER-DESTROY client={} id={}", ci, id);
+                Ok(false)
+            }
+            3 => {
+                if offer.version < 3 {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_offer request"));
+                }
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_offer.finish trailing data"));
+                }
+                let dropped = self
+                    .dnd
+                    .as_ref()
+                    .map(|d| d.dropped && d.target.and_then(|t| t.offer) == Some(id))
+                    .unwrap_or(false);
+                if !offer.dnd
+                    || !offer.active
+                    || offer.finished
+                    || !dropped
+                    || offer.accepted_mime.is_none()
+                    || offer.selected_action == 0
+                {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_FINISH, "finish is not valid for this offer"));
+                }
+                if let Some(src) = offer.source {
+                    if offer.version >= 3 {
+                        let action = offer.selected_action;
+                        self.send_data_source_action(src, action, true);
+                    }
+                }
+                offer.finished = true;
+                offer.active = false;
+                if let Some(d) = self.dnd.take() {
+                    self.clear_dnd_icon(&d);
+                }
+                logline!("WAYLAND-DND-FINISH offer={} action={}", id, offer.selected_action);
+                Ok(true)
+            }
+            4 => {
+                if offer.version < 3 {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_offer request"));
+                }
+                let actions = r.u32()?;
+                let preferred = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "data_offer.set_actions trailing data"));
+                }
+                if actions & !DND_ACTION_ALL != 0 {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_ACTION_MASK, "invalid dnd action mask"));
+                }
+                if preferred != 0 && (preferred & (preferred.wrapping_sub(1)) != 0 || preferred & !DND_ACTION_ALL != 0) {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_ACTION, "preferred action must be one bit"));
+                }
+                if preferred != 0 && preferred & actions == 0 {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_ACTION, "preferred action is not in the mask"));
+                }
+                if !offer.dnd || !offer.active || offer.finished {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_OFFER, "offer is not an active drag-and-drop offer"));
+                }
+                if preferred != 0 && offer.source_actions != 0 && preferred & offer.source_actions == 0 {
+                    return Err(ProtoError::new(id, DATA_OFFER_INVALID_ACTION, "preferred action is not offered by the source"));
+                }
+                offer.selected_action = preferred;
+                if let Some(src) = offer.source {
+                    self.send_data_source_action(src, preferred, false);
+                }
+                let mut w = Writer::new(id, 2); // wl_data_offer.action
+                w.u32(preferred);
+                self.emit(ci, &mut w);
+                logline!("WAYLAND-DND-ACTIONS offer={} mask={} preferred={}", id, actions, preferred);
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_offer request")),
+        }
+    }
+
+    fn alloc_server_id(&mut self, ci: usize) -> Option<u32> {
+        let client = self.clients.get(ci).and_then(|c| c.as_ref())?;
+        // Server-created Wayland ids live in the 0xff000000.. range so they
+        // cannot collide with the client's own low ids.
+        for n in 0..(MAX_OBJECTS as u32 + 32) {
+            let id = 0xff00_0000u32.wrapping_add(n);
+            if !client.objects.contains_key(&id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn data_device_ids(&self, ci: usize) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (id, obj) in client.objects.iter() {
+                if matches!(obj, Obj::DataDevice(_)) {
+                    out.push(*id);
+                }
+            }
+        }
+        out
+    }
+
+    fn send_selection_to_device(&mut self, ci: usize, dev_id: u32) {
+        let (version, old_gen, old_offer) = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&dev_id))
+        {
+            Some(Obj::DataDevice(d)) => (d.version, d.selection_gen, d.selection_offer),
+            _ => return,
+        };
+        if old_gen == self.selection_gen {
+            return;
+        }
+        if let Some(oid) = old_offer {
+            if let Some(Obj::DataOffer(o)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&oid))
+            {
+                o.active = false;
+            }
+        }
+        let selection = self.selection.clone();
+        match selection {
+            Some(sel) => {
+                let Some(offer_id) = self.alloc_server_id(ci) else {
+                    logline!("WAYLAND-DATA-OFFER-LIMIT client={} device={}", ci, dev_id);
+                    return;
+                };
+                let offer = DataOffer {
+                    version,
+                    source: Some(sel.source),
+                    mimes: sel.mimes.clone(),
+                    dnd: false,
+                    active: true,
+                    finished: false,
+                    accepted_mime: None,
+                    source_actions: 0,
+                    selected_action: 0,
+                    device: Some(dev_id),
+                };
+                if self.add_object(ci, offer_id, Obj::DataOffer(offer)).is_err() {
+                    return;
+                }
+                let mut w = Writer::new(dev_id, 0); // wl_data_device.data_offer
+                w.u32(offer_id);
+                self.emit(ci, &mut w);
+                for mime in sel.mimes.iter() {
+                    let mut m = Writer::new(offer_id, 0); // wl_data_offer.offer
+                    m.string(mime);
+                    self.emit(ci, &mut m);
+                }
+                let mut s = Writer::new(dev_id, 5); // wl_data_device.selection
+                s.u32(offer_id);
+                self.emit(ci, &mut s);
+                if let Some(Obj::DataDevice(d)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&dev_id))
+                {
+                    d.selection_gen = self.selection_gen;
+                    d.selection_offer = Some(offer_id);
+                }
+                logline!(
+                    "WAYLAND-SELECTION-SEND client={} device={} offer={} mimes={} gen={}",
+                    ci,
+                    dev_id,
+                    offer_id,
+                    sel.mimes.len(),
+                    self.selection_gen
+                );
+            }
+            None => {
+                let mut s = Writer::new(dev_id, 5); // wl_data_device.selection(NULL)
+                s.u32(0);
+                self.emit(ci, &mut s);
+                if let Some(Obj::DataDevice(d)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&dev_id))
+                {
+                    d.selection_gen = self.selection_gen;
+                    d.selection_offer = None;
+                }
+                logline!(
+                    "WAYLAND-SELECTION-NULL client={} device={} gen={}",
+                    ci,
+                    dev_id,
+                    self.selection_gen
+                );
+            }
+        }
+    }
+
+    fn send_selection_for_client(&mut self, ci: usize) {
+        for dev in self.data_device_ids(ci) {
+            self.send_selection_to_device(ci, dev);
+        }
+    }
+
+    fn invalidate_selection_for_client(&mut self, ci: usize) {
+        let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+            return;
+        };
+        for obj in client.objects.values_mut() {
+            match obj {
+                Obj::DataDevice(d) => {
+                    d.selection_gen = 0;
+                    d.selection_offer = None;
+                }
+                Obj::DataOffer(o) if !o.dnd => o.active = false,
+                _ => {}
+            }
+        }
+    }
+
+    fn bump_selection_gen(&mut self) {
+        self.selection_gen = self.selection_gen.wrapping_add(1).max(1);
+    }
+
+    fn broadcast_selection_null(&mut self) {
+        let gen = self.selection_gen;
+        for slot in self.clients.iter_mut() {
+            let Some(client) = slot.as_mut() else { continue };
+            for obj in client.objects.values_mut() {
+                if let Obj::DataOffer(o) = obj {
+                    if !o.dnd {
+                        o.active = false;
+                    }
+                }
+            }
+        }
+        for ci in 0..self.clients.len() {
+            for dev in self.data_device_ids(ci) {
+                let version = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&dev))
+                {
+                    Some(Obj::DataDevice(d)) => d.version,
+                    _ => continue,
+                };
+                if let Some(Obj::DataDevice(d)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&dev))
+                {
+                    d.selection_gen = gen;
+                    d.selection_offer = None;
+                }
+                let _ = version;
+                let mut s = Writer::new(dev, 5); // wl_data_device.selection(NULL)
+                s.u32(0);
+                self.emit(ci, &mut s);
+            }
+        }
+    }
+
+    fn clear_selection(&mut self, reason: &str) {
+        if self.selection.take().is_none() {
+            return;
+        }
+        self.bump_selection_gen();
+        self.broadcast_selection_null();
+        logline!("WAYLAND-SELECTION-CLEAR reason={}", reason);
+    }
+
+    fn set_selection(&mut self, ci: usize, source: u32, serial: u32) -> PResult<()> {
+        if source == 0 {
+            logline!("WAYLAND-SELECTION-SET client={} source=null serial={}", ci, serial);
+            self.clear_selection("null");
+            return Ok(());
+        }
+        let mimes = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&source))
+        {
+            Some(Obj::DataSource(ds)) => ds.mimes.clone(),
+            Some(_) => return Err(ProtoError::new(source, DISPLAY_INVALID_OBJECT, "set_selection source is not a data source")),
+            None => return Err(ProtoError::new(source, DISPLAY_INVALID_OBJECT, "set_selection source is unknown")),
+        };
+        if let Some(Obj::DataSource(ds)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&source))
+        {
+            ds.used_for_selection = true;
+        }
+        self.selection = Some(Selection { source: SourceKey { client: ci, object: source }, mimes });
+        self.bump_selection_gen();
+        if let Some(f) = self.keyboard.focus {
+            self.send_selection_for_client(f.client);
+        }
+        logline!(
+            "WAYLAND-SELECTION-SET client={} source={} serial={} gen={}",
+            ci,
+            source,
+            serial,
+            self.selection_gen
+        );
+        Ok(())
+    }
+
+    fn data_source_mime_added(&mut self, key: SourceKey, mime: &str) {
+        let mut selection_changed = false;
+        if let Some(sel) = self.selection.as_mut() {
+            if sel.source == key && !sel.mimes.iter().any(|m| m == mime) && sel.mimes.len() < MAX_DATA_MIMES {
+                sel.mimes.push(String::from(mime));
+                selection_changed = true;
+            }
+        }
+        if selection_changed {
+            self.bump_selection_gen();
+            if let Some(f) = self.keyboard.focus {
+                self.send_selection_for_client(f.client);
+            }
+        }
+        let target = self.dnd.as_ref().and_then(|d| {
+            if d.source == Some(key) {
+                Some((d.target, d.actions))
+            } else {
+                None
+            }
+        });
+        if let Some((Some(t), _actions)) = target {
+            if let Some(offer_id) = t.offer {
+                let add = match self
+                    .clients
+                    .get_mut(t.client)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&offer_id))
+                {
+                    Some(Obj::DataOffer(o)) if !o.mimes.iter().any(|m| m == mime) && o.mimes.len() < MAX_DATA_MIMES => {
+                        o.mimes.push(String::from(mime));
+                        true
+                    }
+                    _ => false,
+                };
+                if add {
+                    let mut w = Writer::new(offer_id, 0); // wl_data_offer.offer
+                    w.string(mime);
+                    self.emit(t.client, &mut w);
+                }
+            }
+        }
+    }
+
+    fn data_source_actions_changed(&mut self, key: SourceKey, actions: u32) {
+        let target = self.dnd.as_ref().and_then(|d| {
+            if d.source == Some(key) {
+                d.target
+            } else {
+                None
+            }
+        });
+        let Some(t) = target else { return };
+        if let Some(d) = self.dnd.as_mut() {
+            d.actions = actions;
+        }
+        let version = match t
+            .offer
+            .and_then(|oid| self.clients.get(t.client).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&oid)))
+        {
+            Some(Obj::DataOffer(o)) => o.version,
+            _ => return,
+        };
+        if version >= 3 {
+            if let Some(oid) = t.offer {
+                if let Some(Obj::DataOffer(o)) = self
+                    .clients
+                    .get_mut(t.client)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&oid))
+                {
+                    o.source_actions = actions;
+                }
+                let mut w = Writer::new(oid, 1); // wl_data_offer.source_actions
+                w.u32(actions);
+                self.emit(t.client, &mut w);
+            }
+        }
+    }
+
+    fn send_data_source_target(&mut self, key: SourceKey, mime: Option<&str>) {
+        let version = match self
+            .clients
+            .get(key.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&key.object))
+        {
+            Some(Obj::DataSource(ds)) => ds.version,
+            _ => return,
+        };
+        let _ = version;
+        let mut w = Writer::new(key.object, 0); // wl_data_source.target
+        w.opt_string(mime);
+        self.emit(key.client, &mut w);
+        logline!(
+            "WAYLAND-DATA-TARGET source_client={} source={} mime={}",
+            key.client,
+            key.object,
+            mime.unwrap_or("(null)")
+        );
+    }
+
+    fn send_data_source_action(&mut self, key: SourceKey, action: u32, finished: bool) {
+        let version = match self
+            .clients
+            .get(key.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&key.object))
+        {
+            Some(Obj::DataSource(ds)) => ds.version,
+            _ => return,
+        };
+        if version >= 3 {
+            let mut w = Writer::new(key.object, 5); // wl_data_source.action
+            w.u32(action);
+            self.emit(key.client, &mut w);
+        }
+        if finished && version >= 3 {
+            let mut f = Writer::new(key.object, 4); // wl_data_source.dnd_finished
+            self.emit(key.client, &mut f);
+            logline!("WAYLAND-DND-FINISHED source_client={} source={}", key.client, key.object);
+        }
+    }
+
+    fn start_drag(
+        &mut self,
+        ci: usize,
+        dev_id: u32,
+        source: u32,
+        origin: u32,
+        icon: u32,
+        serial: u32,
+    ) -> PResult<()> {
+        if !matches!(
+            self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&origin)),
+            Some(Obj::Surface(_))
+        ) {
+            return Err(ProtoError::new(dev_id, DISPLAY_INVALID_OBJECT, "start_drag origin is not a wl_surface"));
+        }
+        if icon != 0 {
+            match self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&icon)) {
+                Some(Obj::Surface(s)) if s.xdg_surface.is_none() && s.toplevel.is_none() && !s.dnd_icon => {}
+                Some(Obj::Surface(_)) => {
+                    return Err(ProtoError::new(dev_id, 0, "drag icon surface already has a role"))
+                }
+                _ => return Err(ProtoError::new(dev_id, DISPLAY_INVALID_OBJECT, "start_drag icon is not a wl_surface")),
+            }
+        }
+        let source_key = if source == 0 {
+            None
+        } else {
+            match self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&source)) {
+                Some(Obj::DataSource(ds)) if !ds.mimes.is_empty() => Some(SourceKey { client: ci, object: source }),
+                Some(Obj::DataSource(_)) => {
+                    logline!("WAYLAND-DND-START-NO-MIMES client={} source={}", ci, source);
+                    None
+                }
+                Some(_) => return Err(ProtoError::new(source, DISPLAY_INVALID_OBJECT, "start_drag source is not a data source")),
+                None => return Err(ProtoError::new(source, DISPLAY_INVALID_OBJECT, "start_drag source is unknown")),
+            }
+        };
+        let actions = if let Some(key) = source_key {
+            match self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&key.object)) {
+                Some(Obj::DataSource(ds)) => ds.actions,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if serial == 0 || (self.pointer.last_serial != 0 && serial != self.pointer.last_serial) {
+            logline!(
+                "WAYLAND-DND-START-REJECT client={} serial={} grab={} reason=serial",
+                ci,
+                serial,
+                self.pointer.last_serial
+            );
+            return Ok(());
+        }
+        if !self.pointer.button_down {
+            logline!("WAYLAND-DND-START-REJECT client={} serial={} reason=no-button", ci, serial);
+            return Ok(());
+        }
+        if self.dnd.is_some() {
+            self.cancel_dnd("replaced", true);
+        }
+        if let Some(key) = source_key {
+            if let Some(Obj::DataSource(ds)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&key.object))
+            {
+                ds.used_for_drag = true;
+            }
+        }
+        let mut icon_surface = None;
+        if icon != 0 {
+            icon_surface = Some((ci, icon));
+        }
+        self.dnd = Some(Dnd {
+            source: source_key,
+            origin: (ci, origin),
+            icon: icon_surface,
+            actions,
+            target: None,
+            dropped: false,
+        });
+        if let Some((ici, iid)) = icon_surface {
+            self.place_dnd_icon(ici, iid);
+        }
+        self.dnd_update_target();
+        logline!(
+            "WAYLAND-DND-START client={} device={} source={} origin={} icon={} serial={} actions={}",
+            ci,
+            dev_id,
+            source,
+            origin,
+            icon,
+            serial,
+            actions
+        );
+        Ok(())
+    }
+
+    fn place_dnd_icon(&mut self, ci: usize, sid: u32) {
+        let (x, y, z) = (self.pointer.x, self.pointer.y, self.next_z);
+        let placed = {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            else {
+                return;
+            };
+            s.dnd_icon = true;
+            s.pos_x = x;
+            s.pos_y = y;
+            s.z = z;
+            true
+        };
+        if placed {
+            self.next_z = self.next_z.wrapping_add(1);
+            self.redraw();
+            logline!("WAYLAND-DND-ICON client={} surface={} x={} y={}", ci, sid, x, y);
+        }
+    }
+
+    fn clear_dnd_icon(&mut self, dnd: &Dnd) {
+        let Some((ci, sid)) = dnd.icon else { return };
+        let mut unmapped = false;
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            s.dnd_icon = false;
+            if s.mapped {
+                s.mapped = false;
+                unmapped = true;
+            }
+        }
+        if unmapped {
+            self.redraw();
+        }
+    }
+
+    fn move_dnd_icon(&mut self) {
+        let Some((ci, sid)) = self.dnd.as_ref().and_then(|d| d.icon) else { return };
+        let (x, y) = (self.pointer.x, self.pointer.y);
+        let moved = {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            else {
+                return;
+            };
+            if s.pos_x == x && s.pos_y == y {
+                false
+            } else {
+                s.pos_x = x;
+                s.pos_y = y;
+                true
+            }
+        };
+        if moved {
+            self.redraw();
+        }
+    }
+
+    fn dnd_current_target(&self) -> Option<Focus> {
+        self.hit_test(self.pointer.x, self.pointer.y)
+    }
+
+    fn dnd_update_target(&mut self) {
+        let Some(dnd) = self.dnd.as_ref() else { return };
+        if dnd.dropped {
+            self.move_dnd_icon();
+            return;
+        }
+        let source = dnd.source;
+        let actions = dnd.actions;
+        let current = dnd.target;
+        let hit = self.dnd_current_target();
+        let same = match (current, hit) {
+            (Some(t), Some(f)) => t.client == f.client && t.surface == f.surface,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            if let Some(t) = current {
+                if let Some(dev) = self.data_device_id(t.client) {
+                    let (x, y) = self
+                        .surface_local(t.client, t.surface, self.pointer.x, self.pointer.y)
+                        .unwrap_or((0, 0));
+                    let time = self.now_ms();
+                    let mut w = Writer::new(dev, 3); // wl_data_device.motion
+                    w.u32(time)
+                        .fixed(crate::wire::fixed_from_int(x))
+                        .fixed(crate::wire::fixed_from_int(y));
+                    self.emit(t.client, &mut w);
+                    logline!("WAYLAND-DND-MOTION client={} surface={} x={} y={}", t.client, t.surface, x, y);
+                }
+            }
+            self.move_dnd_icon();
+            return;
+        }
+        if let Some(t) = current {
+            self.dnd_leave_target(t, source);
+        }
+        if let Some(f) = hit {
+            self.dnd_enter_target(f, source, actions);
+        }
+        self.move_dnd_icon();
+    }
+
+    fn data_device_id(&self, ci: usize) -> Option<u32> {
+        self.data_device_ids(ci).into_iter().next()
+    }
+
+    fn dnd_enter_target(&mut self, f: Focus, source: Option<SourceKey>, actions: u32) {
+        let Some(dev) = self.data_device_id(f.client) else {
+            logline!("WAYLAND-DND-TARGET-NODEVICE client={} surface={}", f.client, f.surface);
+            return;
+        };
+        let version = match self
+            .clients
+            .get(f.client)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&dev))
+        {
+            Some(Obj::DataDevice(d)) => d.version,
+            _ => return,
+        };
+        let mimes = match source {
+            Some(key) => match self
+                .clients
+                .get(key.client)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&key.object))
+            {
+                Some(Obj::DataSource(ds)) => ds.mimes.clone(),
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let offer_id = if source.is_some() {
+            let Some(oid) = self.alloc_server_id(f.client) else {
+                logline!("WAYLAND-DND-OFFER-LIMIT client={}", f.client);
+                return;
+            };
+            let offer = DataOffer {
+                version,
+                source,
+                mimes: mimes.clone(),
+                dnd: true,
+                active: true,
+                finished: false,
+                accepted_mime: None,
+                source_actions: actions,
+                selected_action: 0,
+                device: Some(dev),
+            };
+            if self.add_object(f.client, oid, Obj::DataOffer(offer)).is_err() {
+                return;
+            }
+            let mut w = Writer::new(dev, 0); // wl_data_device.data_offer
+            w.u32(oid);
+            self.emit(f.client, &mut w);
+            for mime in mimes.iter() {
+                let mut m = Writer::new(oid, 0); // wl_data_offer.offer
+                m.string(mime);
+                self.emit(f.client, &mut m);
+            }
+            if version >= 3 {
+                let mut a = Writer::new(oid, 1); // wl_data_offer.source_actions
+                a.u32(actions);
+                self.emit(f.client, &mut a);
+            }
+            Some(oid)
+        } else {
+            None
+        };
+        let serial = self.next_serial();
+        let (x, y) = self
+            .surface_local(f.client, f.surface, self.pointer.x, self.pointer.y)
+            .unwrap_or((0, 0));
+        let mut w = Writer::new(dev, 1); // wl_data_device.enter
+        w.u32(serial).u32(f.surface);
+        w.fixed(crate::wire::fixed_from_int(x));
+        w.fixed(crate::wire::fixed_from_int(y));
+        w.u32(offer_id.unwrap_or(0));
+        self.emit(f.client, &mut w);
+        if let Some(d) = self.dnd.as_mut() {
+            d.target = Some(DndTarget { client: f.client, surface: f.surface, offer: offer_id });
+        }
+        logline!(
+            "WAYLAND-DND-ENTER client={} surface={} offer={} x={} y={} mimes={} actions={}",
+            f.client,
+            f.surface,
+            offer_id.unwrap_or(0),
+            x,
+            y,
+            mimes.len(),
+            actions
+        );
+    }
+
+    fn dnd_leave_target(&mut self, t: DndTarget, source: Option<SourceKey>) {
+        if let Some(dev) = self.data_device_id(t.client) {
+            let mut w = Writer::new(dev, 2); // wl_data_device.leave
+            self.emit(t.client, &mut w);
+        }
+        if let Some(oid) = t.offer {
+            if let Some(Obj::DataOffer(o)) = self
+                .clients
+                .get_mut(t.client)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&oid))
+            {
+                o.active = false;
+            }
+        }
+        if let Some(key) = source {
+            self.send_data_source_target(key, None);
+        }
+        if let Some(d) = self.dnd.as_mut() {
+            if d.target.map(|x| x.client == t.client && x.surface == t.surface) == Some(true) {
+                d.target = None;
+            }
+        }
+        logline!("WAYLAND-DND-LEAVE client={} surface={}", t.client, t.surface);
+    }
+
+    fn dnd_drop(&mut self) {
+        let Some(dnd) = self.dnd.as_ref() else { return };
+        if dnd.dropped {
+            return;
+        }
+        let source = dnd.source;
+        let target = dnd.target;
+        if let Some(t) = target {
+            if let Some(dev) = self.data_device_id(t.client) {
+                let mut w = Writer::new(dev, 4); // wl_data_device.drop
+                self.emit(t.client, &mut w);
+            }
+            if let Some(d) = self.dnd.as_mut() {
+                d.dropped = true;
+            }
+            if let Some(src) = source {
+                let version = match self
+                    .clients
+                    .get(src.client)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&src.object))
+                {
+                    Some(Obj::DataSource(ds)) => ds.version,
+                    _ => 0,
+                };
+                if version >= 3 {
+                    let mut w = Writer::new(src.object, 3); // wl_data_source.dnd_drop_performed
+                    self.emit(src.client, &mut w);
+                }
+            }
+            logline!("WAYLAND-DND-DROP client={} surface={}", t.client, t.surface);
+        } else {
+            self.cancel_dnd("no-target", true);
+        }
+    }
+
+    fn cancel_dnd(&mut self, reason: &str, notify_source: bool) {
+        let Some(dnd) = self.dnd.take() else { return };
+        if let Some(t) = dnd.target {
+            if !dnd.dropped {
+                if let Some(dev) = self.data_device_id(t.client) {
+                    let mut w = Writer::new(dev, 2); // wl_data_device.leave
+                    self.emit(t.client, &mut w);
+                }
+            }
+            if let Some(oid) = t.offer {
+                if let Some(Obj::DataOffer(o)) = self
+                    .clients
+                    .get_mut(t.client)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&oid))
+                {
+                    o.active = false;
+                }
+            }
+        }
+        if notify_source {
+            if let Some(src) = dnd.source {
+                let exists = matches!(
+                    self.clients
+                        .get(src.client)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&src.object)),
+                    Some(Obj::DataSource(_))
+                );
+                if exists {
+                    let mut w = Writer::new(src.object, 2); // wl_data_source.cancelled
+                    self.emit(src.client, &mut w);
+                    logline!(
+                        "WAYLAND-DND-CANCELLED source_client={} source={} reason={}",
+                        src.client,
+                        src.object,
+                        reason
+                    );
+                }
+            }
+        }
+        self.clear_dnd_icon(&dnd);
+        logline!("WAYLAND-DND-CANCEL reason={}", reason);
+    }
+
+    fn invalidate_offers_from(&mut self, gone: usize) {
+        for slot in self.clients.iter_mut() {
+            let Some(client) = slot.as_mut() else { continue };
+            for obj in client.objects.values_mut() {
+                if let Obj::DataOffer(o) = obj {
+                    if o.source.map(|s| s.client) == Some(gone) {
+                        o.active = false;
+                        o.source = None;
+                    }
+                }
+            }
         }
     }
 
@@ -873,7 +2112,7 @@ impl Server {
                 if version > 3 {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_data_device_manager version too high"));
                 }
-                self.add_object(ci, new_id, Obj::DataDeviceManager)?;
+                self.add_object(ci, new_id, Obj::DataDeviceManager(version))?;
             }
             GLOBAL_XDG if interface == "xdg_wm_base" => {
                 if version > XDG_VERSION {
@@ -981,6 +2220,22 @@ impl Server {
         };
         match opcode {
             0 => {
+                let dnd_icon = self.dnd.as_ref().and_then(|d| d.icon) == Some((ci, id));
+                let dnd_origin = self.dnd.as_ref().map(|d| d.origin) == Some((ci, id));
+                let dnd_target = self
+                    .dnd
+                    .as_ref()
+                    .and_then(|d| d.target)
+                    .map(|t| (t.client, t.surface))
+                    == Some((ci, id));
+                if dnd_icon {
+                    if let Some(d) = self.dnd.as_mut() {
+                        d.icon = None;
+                    }
+                }
+                if dnd_origin || dnd_target {
+                    self.cancel_dnd("surface-destroyed", true);
+                }
                 if self.pointer.focus.map(|f| (f.client, f.surface)) == Some((ci, id)) {
                     self.pointer.focus = None;
                 }
@@ -2301,7 +3556,7 @@ impl Server {
             let Some(client) = slot.as_ref() else { continue };
             for (sid, obj) in client.objects.iter() {
                 let Obj::Surface(s) = obj else { continue };
-                if !s.mapped {
+                if !s.mapped || s.dnd_icon {
                     continue;
                 }
                 let sx = s.pos_x.saturating_add(s.attach_x);
@@ -2350,6 +3605,9 @@ impl Server {
                 self.pointer_frame(g.client, p);
             }
             return;
+        }
+        if self.dnd.is_some() {
+            self.dnd_update_target();
         }
         let hit = self.hit_test(x, y);
         let old = self.pointer.focus;
@@ -2417,6 +3675,7 @@ impl Server {
             }
         } else if button == BTN_LEFT {
             self.pointer.button_down = false;
+            self.dnd_drop();
             if let Some(g) = self.pointer.grab.take() {
                 logline!(
                     "WAYLAND-GRAB-END client={} surface={} button={}",
@@ -2627,6 +3886,7 @@ impl Server {
                 w.u32(serial).u32(old.surface);
                 self.emit(old.client, &mut w);
             }
+            self.invalidate_selection_for_client(old.client);
         }
         self.keyboard.focus = Some(f);
         let serial = self.next_serial();
@@ -2634,6 +3894,9 @@ impl Server {
         for k in self.keyboard.keys.iter() {
             keys.extend_from_slice(&(*k as u32).to_le_bytes());
         }
+        // wl_data_device.selection is delivered immediately before keyboard
+        // focus, as required for clipboard offers to become valid.
+        self.send_selection_for_client(f.client);
         if let Some(kb) = self.keyboard_id(f.client) {
             let mut w = Writer::new(kb, 1); // wl_keyboard.enter
             w.u32(serial).u32(f.surface).array(&keys);
