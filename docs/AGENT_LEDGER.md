@@ -150,7 +150,9 @@ coreutils and edge/one-shot epoll work are merged.
 | A123 | SysV IPC + POSIX mqueue | **merged** (`5efd0843`) | Real shm/sem/msg/mq objects with cross-process pages, wait queues/timeouts, IPC_PRIVATE/CREAT/EXCL/RMID, SEM_UNDO, message types/priorities, mqueue notification; 18 calls moved live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | Bounds 64 segments/16 MiB each, 64 sem sets, 64 msg queues, 64 mqueues; no IPC_INFO accounting, SHM_HUGETLB, mqueue fs or SIGEV_THREAD. |
 | A124 | process_vm + splice/tee/copy_file_range | **merged** (`461bd229`) | Real byte movement with partial counts, permission/overlap/errno checks, memfd O_RDWR fix, sendfile short/EAGAIN/EPIPE, splice order preservation, fallocate modes; 5 calls live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | PUNCH_HOLE zero-fills without FFS2 block reclaim; splice/copy are bounded copies not zero-copy; no ptrace/CAP_SYS_PTRACE split; vmsplice remains ENOSYS. |
 | A125 | Real Nocturne PTY terminal | **merged** (`99c4b5aa`) | `/dev/ptmx`+`/dev/pts/N`, `sh -i` with the slave as stdio, setsid/TIOCSCTTY job control, bounded VT100/xterm parser (cursor/erase/SGR/UTF-8→CP437), scrollback, resize→TIOCSWINSZ, Ctrl-C/D, child exit/respawn; fixed `SYS_SPAWN_EX` stdio-install race and zero-pgid `setsid` failure; branch `test-desktop` `DESKTOP: PASS` with real `echo termok` output, `test-shelljobs` PASS; main `test-desktop` PASS (`DESKTOP: PASS`, real `echo termok` output); screenshot `docs/screenshot-terminal.png` | Alternate screen/mouse/bracketed paste/256-color/sixel absent; no full Unicode; PTY text only (no GPU glyphs). |
-| A128 | Vulkan V0 loader + lavapipe enumeration | **verified** (`d69983db` fast-disk) | Host Khronos loader 1.3.275 + lavapipe 25.2.8/LLVM 20.1 closure staged on FerrumFS2; `vkCreateInstance`, one physical device `llvmpipe`, API 1.4.318, clean exit 0; fast-disk boots a kernel-only IDE image and auto-mounts the FFS2 over **virtio-blk DMA** at `/disk`; `make test-vulkan` / `--fast-disk` PASS | V0 loader/ICD only; IDE image stalls at ~100 KiB/s; run used pre-A127 `build/kernel.bin` (post-A127 rerun pending); page cache re-reads 169–236 MB per 143 MB closure; V1 compute host-blocked; no GPU/Venus/WSI |
+| A128 | Vulkan V0 loader + lavapipe enumeration | **verified** (`d69983db` fast-disk) | Host Khronos loader 1.3.275 + lavapipe 25.2.8/LLVM 20.1 closure staged on FerrumFS2; `vkCreateInstance`, one physical device `llvmpipe`, API 1.4.318, clean exit 0; fast-disk boots a kernel-only IDE image and auto-mounts the FFS2 over **virtio-blk DMA** at `/disk`; `make test-vulkan` / `--fast-disk` PASS | V0 loader/ICD only; IDE image stalls at ~100 KiB/s; first run used pre-A127 `build/kernel.bin`; combined A127+userland2+adminabi rerun pending; page cache re-reads 169–236 MB per 143 MB closure; V1 compute host-blocked; no GPU/Venus/WSI |
+| A129 | Shell completeness + transactional pkg | **merged** (`ad9518e1`) | Real `alias`/`unalias` runtime expansion, `getopts`, `local`, `readonly` enforcement, `hash`, `pushd`/`popd`/`dirs`, EXIT `trap`, `type -a`/`-p`, `CDPATH`, literal bracketed-paste scanner; `pkg install`/`upgrade`/`reinstall`/`downgrade` with staged transactions, byte/obsolete backups, rollback, dependency checks, `check` audit, direct FFS2 manifests; `test-shell`, `test-shell-edit` 29×2, `test-bash-plugins`, `test` 36/36, `verify` 21/21 PASS; pkg matrix ffs2:bios / ffs1:bios / ffs2:uefi PASS | No repository/signatures/compression/dependency solver/DB locking; 31-manifest readdir cap; FFS2 readdir hides rename-created names until remount; `trap` EXIT-only; no arrays/`[[`/process substitution; the full 6-boot pkg matrix hit the host TCG limit (individual items pass) |
+| A130 | Administrative/time/mount Linux ABI | **merged** (`93c0347e`) | 21 admin/time/mount calls (itimers, clock discipline, quotactl/statmount/listmount, chroot, mount inquiry, syslog/ioprio/priority/reboot families); combined matrix **286 live / 93 ENOSYS / 221 probe refs / 100 required-headless**; `admin_probe.c` + `linux_abi/admin.rs`; serial post-merge images `verify` 21/21 | Combined `make test`/`test-linux`/`test-pkg` in flight; bounded admin subsets (no module loader/kexec/NUMA/swap accounting/full quota); see `docs/LINUX_ABI.md` |
 | A127 | Linux capabilities, keyrings, fs ids + security ABI | **merged** (`feb847e4`) | Per-thread fsuid/fsgid with VFS effect; `capget`/`capset` v1/v2/v3 and five real per-thread sets, `PR_CAPBSET_*`/`PR_CAP_AMBIENT`; user/keyring keyrings with per-uid quotas, link/cycle/KEYCTL ops and lazy cleanup; seccomp `no_new_privs`/`CAP_SYS_ADMIN` install, `TSYNC`, `GET_NOTIF_SIZES`; honest `ENOSYS`/`EOPNOTSUPP` for perf/BPF/userfaultfd/pkey/Landlock/memfd_secret/LSM/mseal; branch `test-linux`, `test-threads`, `test` 36/36 BIOS+UEFI, `verify` 21/21 PASS; regenerated matrix **265 live / 114 ENOSYS / 163 probe refs / 100 required-headless** | No file capabilities/securebits/user namespaces/LSM; no keyring types/upcall; no seccomp listener; classic DAC still uses `euid == 0`; pkey/mseal/landlock remain absent by design; post-merge main gates pending |
 | A126 | Test-speed controls | **merged** (`1492c105`,`416161d0`) | Bounded QEMU admission (`tools/qemu-slots`, `QEMU_SLOTS`), `-accel tcg,tb-size=256`, `/dev/shm` test workdirs, stale-workdir cleanup (5.4 GiB freed), `tools/worktree-seed.sh` for Boa/TLS/FFS2 tools; measured boot-to-shell 26.38 s → 18.47 s | Virtio-console test control, reflink base images/overlays, `-nodefaults`/smaller RAM and probe batching still outstanding; speed numbers are TCG-only. |
 | K-22 | IOAPIC + NVMe MSI/MSI-X | **merged** (`64dc92d1`) | MADT IOAPIC/GSI overrides, masked init, ISA IRQ1/4/12 routes, single LAPIC EOI; PCI MSI/MSI-X capability walk and NVMe completion vector with hlt wait + bounded polling fallback (`nvme irq on/off`); `irq` diagnostics/self-IPI/reset; `make test-irq` PASS BIOS+UEFI, `nvme_test --lba64` PASS, boot 12/12, Linux ABI/IPC, security K-01..K-04, SMP 4 BIOS/UEFI, verify 20/20 | QEMU TCG only, no physical IRQ routing validation; x2APIC/IOMMU interrupt remapping absent; one vector/queue, no steering/coalescing; AHCI/xHCI still polled; AHCI has no MSI; firmware MTRRs must mark IOAPIC/LAPIC uncached |
@@ -229,7 +231,7 @@ reports but are part of the verified baseline.
 - **Wayland:** A22’s Unix/memfd/PTY is the foundation; DRM/evdev/EGL/GTK and
   a compositor are still missing.
 
-## Merge queue (2026-11-23, main `feb847e4`)
+## Merge queue (2026-11-23, main `93c0347e`)
 
 1. Current main after A127: the post-merge kernel built at 22:12 and a
    serial `make -j1 image` + `verify` are **21/21 both** images.  `make test`
@@ -245,11 +247,10 @@ reports but are part of the verified baseline.
    unchanged). `test-largefile` postconditions all pass (300 MiB file, host
    SHA-256, snapshot COW, free reclamation); its marker capture was fixed in
    `91b0fff5` and the clean rerun is pending. Then `test-ffs2`.
-4. `adminabi`: rebased onto current `ed9bcbc6` (A127).  The admin dispatch
-   block and A127's caps/seccomp entries are both kept, A127's detailed `bpf`
-   note is retained, and the matrix is current; `test-linux` is next.
-   `secabi` is **merged** as `feb847e4` (A127: caps/fsids/keyrings/seccomp,
-   22 calls); the post-A127 `make`/`verify`/`test-linux` are in flight.
+4. `adminabi` is **merged** as `93c0347e` (A130) and the combined matrix is
+   **286 live / 93 ENOSYS / 221 probe refs**.  `secabi` is **merged** as
+   `feb847e4` (A127).  One serial combined build is running; then
+   `make test`, `test-linux` and `test-pkg` are the post-merge gates.
 5. `fileabi`: a first rebase attempt exposed a structural
    IPC/file-ABI block conflict (the merged `linux.rs` had an unclosed
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
@@ -265,11 +266,13 @@ reports but are part of the verified baseline.
    compute path crashes in JIT on dispatch.  The page cache re-reads 169–236
    MB per 143 MB closure; audit P1 #2 remains an optimization, not a V0
    blocker.  See `docs/VULKAN.md`.
-7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
-   `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
+7. `wayland2` (test running), `userland2` **merged** as `ad9518e1` (A129:
+   shell/pkg gates PASS; combined `test-pkg`/`test` pending), `logind`
+   (svcd gate **PASS**, `test-dbus` pending), `storagefix` (persistence test)
+   as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
 
-## Active integration streams (base main `7d87ab15`)
+## Active integration streams (base main `93c0347e`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
@@ -277,14 +280,14 @@ reports but are part of the verified baseline.
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
-| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` (rebased on A127, matrix current) |
+| admin/time/mount ABI | merged `93c0347e` (`/tmp/ferrum-adminabi`) | Linux ABI | combined `test-linux` |
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; post-A127 rerun + V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
-| package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
+| package/shell | merged `ad9518e1` (`/tmp/ferrum-userland2`) | userland completeness | combined `test-pkg`/`test` |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | svcd gate **PASS** (27 markers BIOS+UEFI); `test-dbus` + clean-tree merge pending |
 | storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | `test-fs` |
 
@@ -292,9 +295,11 @@ reports but are part of the verified baseline.
 
 - Firefox/Zen: headless PNG, guest NSS-open, real window, `gfxtest` spawn
   `EOPNOTSUPP`, storage completion; Zen has never run.
-- Linux ABI: 136 ENOSYS. Highest-value missing families are caps/keys/BPF
-  syscall/perf/userfaultfd/pkeys/landlock/memfd_secret/mseal, mount-construction
-  fds, fanotify, ptrace; `adminabi`/`fileabi` cover pan of the time/file slice.
+- Linux ABI: **93 ENOSYS** after A127/A130 (matrix **286 live / 221 probe
+  refs / 100 required-headless**).  Caps/keys/seccomp and the admin slice are
+  merged; `fileabi` still covers the file/AIO slice.  Highest-value missing
+  families now are BPF/perf/userfaultfd/pkey/Landlock/fanotify/ptrace,
+  mount-construction fds and memfd_secret/mseal.
 - FFS2: quotas, LSM labels, >2048-byte xattrs, fsck repair, writable
   snapshots/rollback; FFS1 removal is still a branch.
 - Networking: DHCPv6/RDNSS, fragmentation/reassembly, MLD, IPv4-mapped
