@@ -709,12 +709,15 @@ matching `do_clock_adjtime`.  Every Linux clock path (`clock_gettime`,
 `gettimeofday`, `time`, POSIX timers, timerfd) reads the corrected clock.
 
 **`syslog(103)`** reads the real 16 KiB console dmesg ring:
-`READ_ALL`, `READ_CLEAR`, `READ` (non-blocking, advances a global cursor),
-`SIZE_UNREAD` and `SIZE_BUFFER`.  `CLEAR` and the `CONSOLE_OFF/ON/LEVEL`
-actions are `ENOSYS`: the console ring has no clear or loglevel-filter API,
-and returning success would misreport what the kernel did.  Non-root callers
-may read all messages and ask the buffer size, matching the unrestricted
-`dmesg_restrict=0` policy.
+`READ_ALL`, `READ_CLEAR`, `READ` (non-blocking, advances a cursor over the
+current ring snapshot and does not carry absolute sequence numbers across a
+wrap), `SIZE_UNREAD` and `SIZE_BUFFER`.  `CLEAR` and the
+`CONSOLE_OFF/ON/LEVEL` actions are `ENOSYS`: the console ring has no clear or
+loglevel-filter API, and returning success would misreport what the kernel
+did.  Non-root callers may read all messages and ask the buffer size, matching
+the unrestricted `dmesg_restrict=0` policy.  The ring is the display console's
+dmesg buffer; on a boot with no initialized console (pure serial fallback)
+READ_ALL is empty, as it would be for an empty Linux printk buffer.
 
 **Quotas.** `quotactl(179)` performs the real ABI work: `QCMD(cmd, type)`
 decoding, `type >= MAXQUOTAS` → `EINVAL`, `Q_SYNC` without a device → 0,
@@ -1065,12 +1068,15 @@ python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 Summary after the merged namespace + seccomp/POSIX-timer milestones:
 **243 numbers live**, **136 ENOSYS**, 141 numbers referenced by a probe (raw
 `SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
-the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  One
-checklist call remains absent: `quotactl` (and the namespace surface is a
-documented subset, not full Linux namespaces).  Do not read the 216 as "Linux
+the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  Every
+checklist call now has a handler, but one of them is intentionally
+ABI-correct rather than functional: `quotactl` returns the Linux
+`ENOSYS`-for-`s_qcop == NULL` result because no FerrumOS superblock has a
+quota subsystem (see the administrative section).  The namespace surface is a
+documented subset, not full Linux namespaces.  Do not read the 237 as "Linux
 ABI complete": the live column includes intentional subsets (see the `notes`
 column) and some numbers are absent by design (user/net/cgroup namespaces,
-quotas, NUMA policy, ...).  The matrix is the authority; this prose
+quota accounting, NUMA policy, ...).  The matrix is the authority; this prose
 only highlights the browser/toolkit-relevant pieces.
 
 ### Calls added/corrected in this milestone
@@ -1144,11 +1150,12 @@ Ordered by what blocks real applications first:
    network, cgroup and time namespaces do not.
 2. **Namespaces / sandbox filesystem API** — mount, UTS, PID and IPC
    namespaces now have a bounded implementation (`unshare`/`setns`/`mount`/
-   `umount2`); user, network, cgroup and time namespaces, `pivot_root`,
-   `chroot`, `open_tree`, `move_mount`, `mount_setattr`, `fsopen`/`fsconfig`/
-   `fsmount`, tmpfs/proc/bind mounts and mount propagation are still absent.
-   The exact limits are in the namespace section above.  A container runtime
-   cannot be hosted yet.
+   `umount2`), and `chroot(2)` sets a per-process lexical root; user, network,
+   cgroup and time namespaces, `pivot_root`, `open_tree`, `move_mount`,
+   `mount_setattr`, `fsopen`/`fsconfig`/`fsmount`, tmpfs/proc/bind mounts and
+   mount propagation are still absent.  `statmount`/`listmount` can inspect
+   the existing mount table.  The exact limits are in the namespace section
+   above.  A container runtime cannot be hosted yet.
 3. **Page cache and file-backed mmap maturity** — large libxul/GTK libraries
    need a file-backed page cache, reclaim and MAP_SHARED writeback.  This
    branch deliberately did not touch `mmap`/VMA/page-cache code; that work is
@@ -1184,10 +1191,12 @@ Ordered by what blocks real applications first:
 9. **futex extensions** — legacy futex WAIT/WAKE/BITSET/REQUEUE/CMP_REQUEUE
    work; `futex_waitv`, `futex_wake`, `futex_wait`, `futex_requeue`, PI and
    robust-list handling are absent (`set_robust_list` succeeds as a no-op).
-10. **Scheduling/NUMA** — `sched_setattr`/`sched_getattr`, RT policies, nice
-    weighting, `mbind`, `set_mempolicy`, `get_mempolicy`, `move_pages` and
-    `migrate_pages` are absent.  CPU affinity is accepted but ring-3 tasks are
-    pinned to CPU 0.
+10. **Scheduling/NUMA** — `sched_setattr`/`sched_getattr`, RT policies and nice
+    weighting are absent; `mbind`, `set_mempolicy`, `get_mempolicy`,
+    `move_pages`, `migrate_pages` and `set_mempolicy_home_node` return the
+    Linux single-node `ENOSYS`.  CPU affinity is accepted but ring-3 tasks are
+    pinned to CPU 0; sched policy priority queries and the RR interval query
+    are implemented.
 11. **Filesystem metadata** — no xattrs (`setxattr` family, `*xattrat`), ACLs,
     quotas, `name_to_handle_at`, `open_by_handle_at`, `cachestat`, or
     `readahead`; `statx` returns basic stats without btime/mount-id/DIO
@@ -1224,6 +1233,17 @@ and never migrate or reprioritize a task; `rseq` and the namespace records
 depend on the current BSP-pinning invariant.  The page-cache and `/proc` work
 in other worktrees will need to rebase the matrix
 (`python3 tests/linux/syscall_matrix.py`) if they add dispatch arms.
+
+The administrative batch (this section) changed only `kernel/src/linux.rs`,
+`kernel/src/linux_abi/{admin,mod}.rs`, `tests/linux/{admin_probe.c,abi_test.py,
+syscall_matrix.py,syscall-matrix.tsv}`, `docs/LINUX_ABI.md` and
+`docs/PROCESS_ABI.md`.  It did not touch the VFS/FS drivers, page cache,
+`/proc` streams, net, browser/TLS, Wayland/desktop, audio/USB, D-Bus, SMP or
+io_uring.  `quotactl` deliberately stops at the no-quota superblock result
+because real quota accounting needs VFS/FFS2 write hooks and an on-disk quota
+tree, both outside this scope; `ustat`, modules, kexec, swap, iopl/ioperm,
+NUMA policy and the mount-construction fd API are documented `ENOSYS`
+classifications, not stubs that report success.
 
 ## Browser that does run
 

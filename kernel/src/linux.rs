@@ -11605,7 +11605,17 @@ unsafe fn read_at_path_raw(
     }
     if path[0] == b'/' {
         *absolute = true;
-        return Ok(n);
+        // chroot(2) applies to absolute paths only; relative paths start at
+        // the (possibly outside-root) cwd, matching Linux's fs_struct rules.
+        let mut rooted = [0u8; LINUX_PATH_MAX];
+        let rn = chroot_apply(path, &mut rooted)?;
+        if rn > raw.len() {
+            return Err(ENAMETOOLONG as i64);
+        }
+        for i in 0..rn {
+            raw[i].write(rooted[i]);
+        }
+        return Ok(rn);
     }
     *absolute = false;
     let mut base = [0u8; LINUX_PATH_MAX];
@@ -11658,20 +11668,6 @@ unsafe fn read_at_path_raw(
     }
     joined[pos..pos + n].copy_from_slice(path);
     pos += n;
-    // A process root installed by chroot(2) applies to absolute paths only.
-    // Relative paths start at the (possibly outside-root) cwd, exactly like
-    // Linux's fs_struct resolution.
-    if *absolute {
-        let mut rooted = [0u8; LINUX_PATH_MAX];
-        let rn = chroot_apply(&joined[..pos], &mut rooted)?;
-        if rn > raw.len() {
-            return Err(ENAMETOOLONG as i64);
-        }
-        for i in 0..rn {
-            raw[i].write(rooted[i]);
-        }
-        return Ok(rn);
-    }
     for i in 0..pos {
         raw[i].write(joined[i]);
     }
@@ -20379,18 +20375,28 @@ fn adjtimex_common(pml4: u64, ptr: u64) -> i64 {
     }
 
     let now_ns = linux_realtime_ns().max(0);
-    let st = unsafe { &mut CLOCK_ADJ };
-    let nano = st.status & admin::STA_NANO != 0;
+    let (status, slew_ns, freq, maxerror, esterror, constant, tai) = unsafe {
+        (
+            CLOCK_ADJ.status,
+            CLOCK_ADJ.slew_ns,
+            CLOCK_ADJ.freq,
+            CLOCK_ADJ.maxerror,
+            CLOCK_ADJ.esterror,
+            CLOCK_ADJ.constant,
+            CLOCK_ADJ.tai,
+        )
+    };
+    let nano = status & admin::STA_NANO != 0;
     tx_set_i64(
         &mut out,
         admin::TX_OFFSET,
-        if nano { st.slew_ns } else { st.slew_ns / 1000 },
+        if nano { slew_ns } else { slew_ns / 1000 },
     );
-    tx_set_i64(&mut out, admin::TX_FREQ, st.freq);
-    tx_set_i64(&mut out, admin::TX_MAXERROR, st.maxerror);
-    tx_set_i64(&mut out, admin::TX_ESTERROR, st.esterror);
-    tx_set_u32(&mut out, admin::TX_STATUS, st.status);
-    tx_set_i64(&mut out, admin::TX_CONSTANT, st.constant);
+    tx_set_i64(&mut out, admin::TX_FREQ, freq);
+    tx_set_i64(&mut out, admin::TX_MAXERROR, maxerror);
+    tx_set_i64(&mut out, admin::TX_ESTERROR, esterror);
+    tx_set_u32(&mut out, admin::TX_STATUS, status);
+    tx_set_i64(&mut out, admin::TX_CONSTANT, constant);
     tx_set_i64(&mut out, admin::TX_PRECISION, 1);
     tx_set_i64(&mut out, admin::TX_TOLERANCE, 500);
     tx_set_i64(&mut out, admin::TX_TIME_SEC, now_ns / 1_000_000_000);
@@ -20404,12 +20410,12 @@ fn adjtimex_common(pml4: u64, ptr: u64) -> i64 {
         },
     );
     tx_set_i64(&mut out, admin::TX_TICK, 10_000);
-    tx_set_u32(&mut out, admin::TX_TAI, st.tai as u32);
+    tx_set_u32(&mut out, admin::TX_TAI, tai as u32);
 
     if unsafe { write_user(pml4, ptr, &out) }.is_err() {
         return EFAULT as i64;
     }
-    if st.status & (admin::STA_UNSYNC | admin::STA_CLOCKERR) != 0 {
+    if status & (admin::STA_UNSYNC | admin::STA_CLOCKERR) != 0 {
         admin::TIME_ERROR
     } else {
         admin::TIME_OK
@@ -20584,7 +20590,7 @@ unsafe fn set_current_root(path: &[u8]) -> bool {
 unsafe fn chroot_apply(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Result<usize, i64> {
     let mut root = [0u8; NS_PATH_MAX];
     let root_len = current_root_path(&mut root);
-    if root_len == 0 {
+    if root_len <= 1 {
         if path.len() > out.len() {
             return Err(ENAMETOOLONG as i64);
         }
@@ -20660,7 +20666,7 @@ fn sys_chroot(r: &LinuxRegs) -> i64 {    if current_euid() != 0 {
         return ENOTDIR as i64;
     }
     if nn == 1 {
-        unsafe { set_current_root(b"/") };
+        unsafe { set_current_root(b"") };
     } else if !unsafe { set_current_root(&norm[..nn]) } {
         return ENAMETOOLONG as i64;
     }
@@ -20887,8 +20893,8 @@ unsafe fn syslog_snapshot() -> usize {
 
 fn sys_syslog(r: &LinuxRegs) -> i64 {
     let action = r.rdi as i32 as i64;
-    let len = r.rsi as i32;
-    let user_buf = r.rdx;
+    let user_buf = r.rsi;
+    let len = r.rdx as i32;
     let root = current_euid() == 0;
     // Linux's dmesg_restrict=0 policy: everyone may read the whole buffer and
     // ask its size; every other action needs CAP_SYSLOG.
@@ -21301,6 +21307,10 @@ fn sys_listmount(r: &LinuxRegs) -> i64 {
     let mut count = 0usize;
     for slot in 0..crate::mount::MAX_MOUNTS as u8 {
         if crate::mount::summary(slot).is_none() {
+            continue;
+        }
+        let mut point = [0u8; LINUX_PATH_MAX];
+        if unsafe { mount_view_point(slot, &mut point) }.is_none() {
             continue;
         }
         let id = mount_id_of(slot);

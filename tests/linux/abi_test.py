@@ -1336,6 +1336,7 @@ def main() -> int:
     print("  PASS seccomp: no_new_privs/CAP_SYS_ADMIN gate, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC group install + diverged-TID")
     print("  PASS security ABI: setfsuid/setfsgid VFS effect, capget/capset + bounding/ambient sets, keyring permissions/quota/cleanup, honest ENOSYS/EOPNOTSUPP for perf/bpf/userfaultfd/pkey/landlock/lsm/mseal/memfd_secret")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
+    print("  PASS administrative: getitimer/alarm/setitimer, times, clock discipline/adjtimex, syslog reads, quotactl/quotactl_fd ABI, reboot errno/permission, chroot, ioprio, statmount/listmount, documented ENOSYS facilities")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
     print("  PASS read-only /sys: class/net + block + dev/char/block + devices discovery, readlink/follow, lseek/ENOENT/EISDIR/ENOTDIR, 0444/0555/0777")
     print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")

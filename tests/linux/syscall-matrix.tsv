@@ -104,7 +104,7 @@
 100	times	1	live	sys_times(regs)	admin_probe.c	direct:admin_probe.c	PIT uptime and thread-group cpu_ticks; all ticks reported as utime (no user/kernel split); cutime/cstime not accumulated
 101	ptrace	4	ENOSYS	-	-	-	not implemented
 102	getuid	0	live	sys_getuid(regs)	ipc.c,perm_probe.c,sec_probe.c,seccomp_probe.c	direct:ipc.c,perm_probe.c,sec_probe.c,seccomp_probe.c;required-headless	classic DAC credentials; capability sets exist but do not gate getuid
-103	syslog	3	live	sys_syslog(regs)	admin_probe.c	direct:admin_probe.c	READ/READ_ALL/READ_CLEAR over the 16 KiB console dmesg ring plus SIZE_UNREAD/SIZE_BUFFER; READ is non-blocking; CLEAR and CONSOLE_* ENOSYS (the console ring has no clear/loglevel API)
+103	syslog	3	live	sys_syslog(regs)	admin_probe.c	direct:admin_probe.c	READ/READ_ALL/READ_CLEAR over the 16 KiB console dmesg ring plus SIZE_UNREAD/SIZE_BUFFER; READ is non-blocking with a snapshot cursor; CLEAR and CONSOLE_* ENOSYS (the console ring has no clear/loglevel API); empty on a pure-serial boot
 104	getgid	0	live	sys_getgid(regs)	ipc.c,perm_probe.c,seccomp_probe.c	direct:ipc.c,perm_probe.c,seccomp_probe.c;required-headless	
 105	setuid	1	live	sys_setuid(regs)	-	-	classic DAC set-ID rules (thread-group broadcast); capability sets are reconciled on the euid transition, no securebits/KEEPCAPS
 106	setgid	1	live	sys_setgid(regs)	-	-	

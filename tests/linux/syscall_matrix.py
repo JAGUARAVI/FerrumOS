@@ -138,7 +138,7 @@ NOTES = {
     "setitimer": "real ITIMER_REAL/VIRTUAL/PROF over PIT wall time and thread-group cpu_ticks; no siginfo overrun payload",
     "getitimer": "real remaining/interval for all three itimers; VIRTUAL/PROF use process CPU ticks",
     "times": "PIT uptime and thread-group cpu_ticks; all ticks reported as utime (no user/kernel split); cutime/cstime not accumulated",
-    "syslog": "READ/READ_ALL/READ_CLEAR over the 16 KiB console dmesg ring plus SIZE_UNREAD/SIZE_BUFFER; READ is non-blocking; CLEAR and CONSOLE_* ENOSYS (the console ring has no clear/loglevel API)",
+    "syslog": "READ/READ_ALL/READ_CLEAR over the 16 KiB console dmesg ring plus SIZE_UNREAD/SIZE_BUFFER; READ is non-blocking with a snapshot cursor; CLEAR and CONSOLE_* ENOSYS (the console ring has no clear/loglevel API); empty on a pure-serial boot",
     "uselib": "x86_64 sys_ni_syscall on Linux (ENOSYS)",
     "ustat": "not implemented: VFS stat carries no per-mount st_dev and there is no dev_t-to-superblock lookup; Linux would resolve a mounted device",
     "sysfs": "deprecated SysV sysfs; modern x86_64 builds CONFIG_SYSFS_SYSCALL=n, so Linux returns ENOSYS",

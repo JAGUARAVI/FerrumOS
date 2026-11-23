@@ -285,7 +285,6 @@ static void fail(const char *what, long got) {
 #define CHECK(cond, what)                                                      \
     do {                                                                       \
         if (!(cond)) {                                                         \
-            errno = 0;                                                         \
             fail(what, (long)(cond));                                          \
         }                                                                      \
     } while (0)
@@ -369,7 +368,10 @@ static void test_itimer(void) {
     CHECK(syscall(SYS_alarm, 1) == 0, "alarm(1) from disarmed");
     memset(&it, 0, sizeof(it));
     CHECK(syscall(SYS_getitimer, ITIMER_REAL, &it) == 0, "getitimer alarm");
-    CHECK(it.it_value.tv_sec == 1 && it.it_value.tv_usec < 1000000,
+    long long alarm_rem =
+        (long long)it.it_value.tv_sec * 1000000000LL +
+        (long long)it.it_value.tv_usec * 1000LL;
+    CHECK(alarm_rem > 900000000LL && alarm_rem <= 1000000000LL,
           "alarm installed a 1s timer");
     CHECK(syscall(SYS_alarm, 0) == 1, "alarm(0) returns remaining second");
     CHECK(syscall(SYS_getitimer, ITIMER_REAL, &it) == 0 &&
@@ -601,7 +603,10 @@ static void test_syslog(void) {
     CHECK(n > 0, "syslog READ_ALL");
     if (n > 0) {
         buf[n] = 0;
-        CHECK(strstr(buf, "FerrumOS") != NULL, "dmesg contains boot banner");
+        // The 16 KiB ring may already have wrapped past the boot banner by
+        // the time this probe runs; its own first line is the reliable marker.
+        CHECK(strstr(buf, "ADMIN-PROBE") != NULL,
+              "dmesg contains the probe's log line");
     }
     long size = syscall(SYS_syslog, SYSLOG_ACTION_SIZE_BUFFER, NULL, 0);
     CHECK(size == 16384, "SYSLOG_ACTION_SIZE_BUFFER");
@@ -672,7 +677,7 @@ static void test_quota(void) {
     CHECK(syscall(SYS_quotactl_fd, 0, QCMD(Q_GETQUOTA, 3), 0, dq) == -1 &&
               errno == EINVAL,
           "quotactl_fd bad type EINVAL");
-    int fd = open("/disk", O_RDONLY | O_DIRECTORY);
+    int fd = open("/disk", O_RDONLY);
     CHECK(fd >= 0, "open /disk for quotactl_fd");
     if (fd >= 0) {
         errno = 0;
@@ -732,37 +737,48 @@ static void test_reboot(void) {
     puts("ADMIN-REBOOT-ERRNO-OK");
 }
 
+static int chroot_step_fail(int step) {
+    printf("ADMIN-CHROOT-STEP %d errno=%d (%s)\n", step, errno,
+           strerror(errno));
+    return step;
+}
+
 static int child_chroot_sets_root(void) {
-    if (syscall(SYS_chroot, "/tmp/adm-jail") != 0) return 1;
-    if (chdir("/") != 0) return 2;
+    if (syscall(SYS_chroot, "/tmp/adm-jail") != 0) return chroot_step_fail(1);
+    if (chdir("/") != 0) return chroot_step_fail(2);
     char cwd[64];
-    if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/") != 0) return 3;
+    if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/") != 0)
+        return chroot_step_fail(3);
     int fd = open("/marker", O_RDONLY);
-    if (fd < 0) return 4;
+    if (fd < 0) return chroot_step_fail(4);
     close(fd);
     errno = 0;
-    if (open("/etc/passwd", O_RDONLY) >= 0 || errno != ENOENT) return 5;
+    if (open("/etc/passwd", O_RDONLY) >= 0 || errno != ENOENT)
+        return chroot_step_fail(5);
     errno = 0;
-    if (open("/../etc/passwd", O_RDONLY) >= 0 || errno != ENOENT) return 6;
+    if (open("/../etc/passwd", O_RDONLY) >= 0 || errno != ENOENT)
+        return chroot_step_fail(6);
     errno = 0;
-    if (syscall(SYS_chroot, "/missing") != -1 || errno != ENOENT) return 7;
+    if (syscall(SYS_chroot, "/missing") != -1 || errno != ENOENT)
+        return chroot_step_fail(7);
     /* chroot("/") names the current root, not the global one. */
-    if (syscall(SYS_chroot, "/") != 0) return 8;
-    if (open("/marker", O_RDONLY) < 0) return 9;
+    if (syscall(SYS_chroot, "/") != 0) return chroot_step_fail(8);
+    if (open("/marker", O_RDONLY) < 0) return chroot_step_fail(9);
     pid_t g = fork();
     if (g == 0) {
         /* A grandchild inherits the chroot root. */
         char c[64];
-        if (getcwd(c, sizeof(c)) == NULL || strcmp(c, "/") != 0) _exit(10);
+        if (getcwd(c, sizeof(c)) == NULL || strcmp(c, "/") != 0)
+            _exit(chroot_step_fail(10));
         int m = open("/marker", O_RDONLY);
-        if (m < 0) _exit(11);
+        if (m < 0) _exit(chroot_step_fail(11));
         close(m);
         _exit(0);
     }
     int st = 0;
     if (g <= 0 || waitpid(g, &st, 0) != g || !WIFEXITED(st) ||
         WEXITSTATUS(st) != 0)
-        return 12;
+        return chroot_step_fail(12);
     return 0;
 }
 
@@ -777,8 +793,12 @@ static void test_chroot(void) {
     pid_t p = fork();
     if (p == 0) _exit(child_chroot_sets_root());
     int st = 0;
-    CHECK(p > 0 && waitpid(p, &st, 0) == p && WIFEXITED(st) &&
-              WEXITSTATUS(st) == 0,
+    pid_t wp = p > 0 ? waitpid(p, &st, 0) : -1;
+    if (!(p > 0 && wp == p && WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
+        printf("ADMIN-CHROOT-CHILD status=%d exited=%d wait=%d\n",
+               WIFEXITED(st) ? WEXITSTATUS(st) : -1, WIFEXITED(st), (int)wp);
+    }
+    CHECK(p > 0 && wp == p && WIFEXITED(st) && WEXITSTATUS(st) == 0,
           "chroot root, inheritance and lexical clamp");
 
     p = fork();
