@@ -1,6 +1,6 @@
 // native-fast-bench: native-ABI entry-point microbenchmark for the A13/A17
 // fast-path work.  It is built by tests/perf/run_fast.py with the same flags
-// as user/build.sh and injected into a copy of build/ferrumfs.img, so it can
+// as user/build.sh and injected into a copy of build/ffs2.img, so it can
 // compare three entries in one binary:
 //
 //   * the versioned v2 wrapper (`syscall`, used by the rebuilt userland),

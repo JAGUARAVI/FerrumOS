@@ -130,8 +130,8 @@ linux: pid 2 exited (0)
   private pages so the next fault re-reads the file, and zeroes shared
   anonymous pages in place; `MADV_REMOVE` returns `EINVAL`. `msync` writes
   back dirty `MAP_SHARED` file pages through the VFS page cache (FFS2 uses
-  its native partial-write path; FerrumFS1/FAT32 use a bounded whole-file
-  fallback), and is a no-op for private memory.  `munmap` also flushes dirty
+  its native partial-write path; FAT32 uses a bounded whole-file fallback),
+  and is a no-op for private memory.  `munmap` also flushes dirty
   shared pages, but cannot report an I/O error; there is no writeback daemon.
   Truncate, unlink, rename and `write(2)` invalidate cache entries.  An
   already-present PTE in another address space keeps its old bytes until
@@ -234,8 +234,7 @@ syscalls and `*at`/`openat` dirfds (including mounted filesystems); legacy
 `mkdir`/`rmdir`/`rename` (82–84) wired for static glibc;
 `fcntl(F_SETLK/F_SETLKW/F_GETLK)` byte-range record locks and `flock`
 (shared/exclusive/non-blocking, per-process/per-description ownership,
-release on close/exit), `statfs`/`fstatfs` (tmpfs, FerrumFS1, FAT32, FFS2
-magic/block counts),
+release on close/exit), `statfs`/`fstatfs` (tmpfs, FAT32, FFS2 magic/block counts),
 `fsync`/`fdatasync`/`sync`/`syncfs` (COW filesystems flush synchronously),
 `select`/`pselect6` (three fd_sets, pipe/PTY readiness, EBADF),
 `getdents64`, `mkdir`/`mkdirat`, `rmdir`, `unlink`/`unlinkat`,
@@ -542,8 +541,7 @@ sibling namespaces and the native shell cannot reach the mount through normal
 paths. `umount2(166)` detaches a namespace-owned mount when no other namespace
 references it; otherwise it marks the path hidden in this namespace. The alias
 tree is reserved and absolute user paths beginning `/.ns` are rejected.
-Limits are exact and intentional: block-device sources only (FerrumFS1, FFS2,
-FAT32), `MS_RDONLY` or flags 0, no tmpfs/proc/bind/remount/move-mount, mount
+Limits are exact and intentional: block-device sources only (FFS2, FAT32), `MS_RDONLY` or flags 0, no tmpfs/proc/bind/remount/move-mount, mount
 targets may not be inside an existing private view, absolute symlink targets
 are resolved by the shared VFS (so they do not re-enter the caller's private
 view), `/proc/self/mounts` and `/proc/self/mountinfo` are not namespace-aware,
@@ -606,17 +604,12 @@ come from the mounted filesystem, not from a VFS cache:
 | --- | --- | --- | --- | --- |
 | memfs (`/`, `/tmp`, `/etc`) | RAM | RAM | RAM | in-memory node metadata |
 | initrd files | boot time | boot time | boot time | `EROFS` (embedded image) |
-| FerrumFS1 (`/disk`) | mtime | inode `mtime` | mtime | rewrites the inode table + superblock flush; atime is dropped |
 | FFS2 rw | inode `atime_ns` | inode `mtime_ns` | inode `ctime_ns` | one COW metadata commit (same barriers as every FFS2 write) |
 | FAT32 | DOS write time | DOS write time | DOS write time | rewrites the 32-byte directory entry in place, then flushes; atime/ctime are dropped |
 | devtmpfs (`/dev`) | 0 | 0 | 0 | permission-checked no-op (no backing inode) |
 
 The non-obvious mappings are deliberate and lossy:
 
-* **FerrumFS1** has a single on-disk `mtime` per inode.  `stat` reports it for
-  all three fields; `utimensat` writes only the mtime argument.  A caller that
-  sets atime and mtime to different values will read the mtime value back for
-  both.
 * **FFS2** stores nanoseconds on disk.  `utimensat` takes whole seconds and
   stores them scaled to nanoseconds; `stat`/`statx` report whole seconds with
   `tv_nsec = 0`, so a caller-supplied nanosecond value is not preserved.
@@ -637,8 +630,8 @@ Permission checking mirrors Linux `setattr_prepare`: root bypasses DAC;
 explicit timestamps require ownership (or, for legacy `utime(2)`, write
 permission); `UTIME_NOW`/`UTIME_OMIT` accept the owner or a caller with write
 permission; a read-only mount and initrd files return `EROFS`.  Symlink
-timestamps work with `AT_SYMLINK_NOFOLLOW` on memfs, FerrumFS1 and FFS2 because
-the link inode has its own mtime; following a dangling link returns `ENOENT`.
+timestamps work with `AT_SYMLINK_NOFOLLOW` on memfs and FFS2 because the link
+inode has its own mtime; following a dangling link returns `ENOENT`.
 FAT32 has no symlinks at all.
 
 `utimensat(dirfd, path, times, flags)` (280), `futimens(fd, times)` (the Linux
@@ -651,7 +644,7 @@ is not a regular file/directory is `EINVAL` for `futimens`.
 Proven by `tests/linux/utime_probe.c` (run from `make test-linux`): a fresh
 `/tmp` file has a post-2020 non-zero mtime; `utimensat` sets exact atime/mtime;
 `futimens` with `UTIME_OMIT` + `UTIME_NOW` preserves atime and advances mtime;
-`statx` maps the fields; a `/disk` FerrumFS1 timestamp survives close/re-stat;
+`statx` maps the fields; a `/disk` FFS2 timestamp survives close/re-stat;
 an FFS2 file's timestamps are verified on disk with the independent host
 `ffs2-read` tool after QEMU exits; a FAT32 file's DOS write time is updated in
 place; and `ENOENT`/`EFAULT`/bad-flags errors match the expected errno.

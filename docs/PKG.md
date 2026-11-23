@@ -235,11 +235,10 @@ The honest gaps:
   operations, so a hostile concurrent process that swaps a parent directory
   for a symlink between the check and the write is not fully excluded.  This
   is not a multi-user security boundary yet.
-* FerrumFS1's `rename` path replaces an existing destination by removing it
-  first (the kernel documents this non-atomic edge); the memfs-only fallback
-  under `--force` similarly unlinks then renames.  The temp+rename sequence is
-  the atomic intent, not a crash-durability guarantee.  There is no `fsync`
-  in the native package ABI and no journal.
+* The memfs fallback under `--force` unlinks then renames; FFS2 performs the
+  replacement through its COW metadata path.  The temp+rename sequence is the
+  atomic intent, not a crash-durability guarantee.  There is no `fsync` in the
+  native package ABI and no journal.
 * There is no package signature, hash-of-hashes, transparency log or trust
   root.  A `.fpkg` file is trusted exactly as much as the user who supplied it.
 * There is no database lock; two concurrent `pkg install` runs can race.
@@ -278,10 +277,8 @@ make test-pkg
 * extracts again, runs `hostfs --check`, and proves no installed path or
   escape path exists on disk.
 
-The test is a **local-file** test.  It installs into a FerrumFS1 root and
-checks it with the host FerrumFS checker.  `pkg` itself is VFS-only and uses no
-FerrumFS1-specific operation, so an FFS2 root is expected to work through the
-same mount table, but FFS2 installation is not exercised by this gate.  The
+The test is a **local-file** test.  It installs into an FFS2 root and checks
+it with the host `fsck.ffs2` validator through `hostfs --check`.  The
 test does not and cannot prove a remote repository, signature verification,
 upgrade/rollback, ACL behavior, multi-user isolation, crash consistency or
 apt/rpm compatibility, because none of those are implemented.
@@ -299,7 +296,7 @@ This milestone does **not** provide:
   beyond exact file ownership, upgrades, downgrades, downgrade protection,
   rollback or transactional multi-package installs;
 * ownership/ACL/xattr/quota/setuid policy; file modes are set only where the
-  underlying filesystem persists them (FerrumFS1/FFS2 do; FAT32 does not);
+  underlying filesystem persists them (FFS2 does; FAT32 does not);
 * pre/post-install scripts, hooks, triggers or maintainer scripts;
 * parallel installs, database locking or crash recovery;
 * apt, dpkg, rpm, pacman or Nix parity.

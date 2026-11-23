@@ -37,7 +37,7 @@ honestly rather than fabricating a Linux init process.
 | `/proc/loadavg` | regular, read | **synthetic zeros** for the 1/5/15-minute averages; live runnable/total task counts and last pid |
 | `/proc/mounts`, `/proc/self/mounts` | regular, read | live mount summary (source, mount point, filesystem kind, ro/rw) |
 | `/proc/self/mountinfo` | regular, read | live mount summary in mountinfo field order |
-| `/proc/filesystems` | regular, read | filesystem kinds implemented by this kernel (`proc`, `tmpfs`, `devtmpfs`, FerrumFS1/2, FAT32) |
+| `/proc/filesystems` | regular, read | filesystem kinds implemented by this kernel (`proc`, `tmpfs`, `devtmpfs`, `ferrumfs2`, `fat32`) |
 | `/proc/stat` | regular, read | `cpu` line is a documented zero placeholder; `btime` is the RTC wall clock at read time |
 | `/proc`, any other `/proc/...` | — | `ENOENT` (including `environ`, `auxv`, `smaps`, `task`, `ns`, `sys`, `kcore`, `pagemap`, `net`) |
 

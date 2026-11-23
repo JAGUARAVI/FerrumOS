@@ -172,7 +172,7 @@ python3 tests/zsh/zsh_test.py --mode bios
 The host binaries, headers and stock modules are **not committed**.  Only the
 module source, the harness, this document and the Makefile target are in the
 repository.  The harness copies the host zsh and every `ldd` dependency into
-a disposable image in a temporary directory; `build/ferrumfs.img` is not
+a disposable image in a temporary directory; `build/ffs2.img` is not
 modified.
 
 ## Non-claims

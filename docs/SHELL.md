@@ -456,10 +456,10 @@ struct SpawnReq {
 `O_TRUNC=0x200`, `O_APPEND=0x400`; flags `0` keeps the old read-only
 behaviour.  `SYS_WRITE` accepts a regular-file descriptor and advances the
 shared offset (or re-reads the size for `O_APPEND`).  `O_TRUNC` is implemented
-as an empty replacement write because FerrumFS1 has no truncate primitive.
-In-memory `/tmp`/initrd COW nodes gained write-at support.  FerrumFS2 keeps its
-native `write_at`; FerrumFS1/FAT32 use a read-modify-replace fallback (correct
-but O(file size) for each partial write).  These changes are what make shell
+as an empty replacement write because FAT32 has no truncate primitive.
+In-memory `/tmp`/initrd COW nodes gained write-at support.  FFS2 keeps its
+native `write_at`; FAT32 uses a read-modify-replace fallback (correct but
+O(file size) for each partial write).  These changes are what make shell
 redirection, command substitution scratch files and pipeline intermediates
 work without a Linux ABI.
 

@@ -6,9 +6,9 @@
 # Checks:
 #   * image size is a whole number of MiB, at least 8
 #   * MBR signature 0x55AA at offset 510
-#   * exactly one bootable ESP (type 0xEF) and optionally one data
-#     partition (type 0x99, FerrumFS2 or FerrumFS1) with in-image
-#     non-overlapping extents and a recognised superblock magic
+#   * exactly one bootable ESP (type 0xEF) and optionally one FFS2 data
+#     partition (type 0x99) with in-image non-overlapping extents and a
+#     recognised FerrumFS2 superblock magic
 #   * the FAT32 ESP superblock at the discovered ESP LBA
 #     (with mtools: /EFI/BOOT/BOOTX64.EFI and /kernel.bin, sizes match)
 #   * the stage2 header declares "KERN", load address 0x1000000, and a
@@ -128,8 +128,7 @@ elif [ "$fs_count" -eq 1 ]; then
     fs_magic=$(od -An -tx1 -j$((fs_lba * 512)) -N8 "$img" | tr -d ' \n')
     case "$fs_magic" in
         464653320d0a0000) ok "FerrumFS2 superblock magic at LBA $fs_lba" ;;
-        4645525246533031) ok "FerrumFS1 superblock magic at LBA $fs_lba" ;;
-        *) bad "data partition magic is $fs_magic, expected FFS2/FerrumFS1" ;;
+        *) bad "data partition magic is $fs_magic, expected FFS2" ;;
     esac
 fi
 

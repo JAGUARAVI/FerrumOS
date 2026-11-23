@@ -7,6 +7,10 @@ priority plan is [ROADMAP.md](ROADMAP.md).
 Status: `merged` = in the main git tree and tested; `isolated` = tested in a
 subagent copy but not merged; `running`; `design`; `superseded`.
 
+**Historical note:** rows that mention FerrumFS1/FFS1 record the state at
+their dated milestone.  The FerrumFS1 format and driver have since been
+removed; FFS2 is the only data-partition format.
+
 Active (not yet merged, no ledger row until a tested commit arrives):
 GTK/WebKit/D-Bus/NSS feasibility (`gtk`), native desktop/toolkit (`desktop`),
 HTTP/2 browser transport (`http2`), Rust virtio-blk/virtio-net drivers

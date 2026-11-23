@@ -498,16 +498,15 @@ A38 USB storage, GPT and RTC/NTP):
   length, so a single extent addresses 16 TiB and larger files use multiple
   extents.  The writable-mount metadata caps in `kernel/src/ffs2_rw/mod.rs`
   remain the practical bound (`MAX_EXTENTS = 524288`, `MAX_CHECKSUM_BLOCKS =
-  524288`).  FerrumFS1 remains a 256 MiB, 512-byte-block format; memfs keeps
-  a 64 MiB per-file cap and the Linux `mmap` path a 256 MiB per-map cap.
+  524288`).  memfs keeps a 64 MiB per-file cap and the Linux `mmap` path a
+  256 MiB per-map cap.
 * **Writable-mount caps:** images whose metadata exceeds the caps in
   `kernel/src/ffs2_rw/mod.rs` mount read-only only.
 * **Block layer:** whole 4 KiB blocks; polled ATA/AHCI/NVMe/USB drivers; FFS2
   commits are serialized by the global mount lock.  No discard forwarding
   beyond the `BlockDevice` default.
-* FFS2 **is** auto-mounted at `/disk` by the normal build (FerrumFS1 is
-  auto-mounted only when that image is placed in the type-0x99 partition).
-  Unmounting a non-empty writable or ordinary read-only mount returns
+* FFS2 **is** auto-mounted at `/disk` by the normal build.  Unmounting a
+  non-empty writable or ordinary read-only mount returns
   `EBUSY`; a read-only snapshot mount is the one exception because it hides no
   live tree.
 * FFS2 remains unjournaled; crash safety comes from COW metadata and the

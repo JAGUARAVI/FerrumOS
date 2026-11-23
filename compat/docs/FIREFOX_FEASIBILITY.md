@@ -9,6 +9,10 @@ no current screenshot or NSS DB is produced. Firefox is not a supported browser 
 FerrumOS, no current website/render is claimed, Zen has not been tested, and
 the native desktop/compositor is not Firefox/GTK parity.**
 
+**Historical note:** references to `ATA/FFS1` describe runs on the retired
+FerrumFS1 image format.  FerrumFS1 has been removed; every current image and
+test uses FFS2.  The measurements are preserved as dated evidence.
+
 This document is evidence, not a plan. It separates:
 
 1. **Measured on FerrumOS** under QEMU (the browser ELF bytes execute in ring 3
@@ -67,8 +71,8 @@ These are executable facts from the current tree, not a redesign:
   entries.
 * AF_UNIX `socketpair`, `SCM_RIGHTS`, `memfd_create`, `MAP_SHARED`, blocking
   and polled I/O, `eventfd`/`timerfd`/`signalfd`, epoll, pipes and PTYs.
-* A writable `/disk` (FerrumFS1 in this image; FFS2 is the normal default),
-  `/tmp` heap VFS, `/dev/shm`, `/proc/self/{maps,stat,fd}`, `/dev/urandom`,
+* A writable `/disk` (FFS2), `/tmp` heap VFS, `/dev/shm`,
+  `/proc/self/{maps,stat,fd}`, `/dev/urandom`,
   `getrandom`, `rename`, `unlink`, `mkdir`, `fsync`, `ftruncate`, `statx`,
   `getdents64`, `fcntl` locks and POSIX credentials.
 * A native Wayland compositor/desktop and a native D-Bus M1 broker. Neither is

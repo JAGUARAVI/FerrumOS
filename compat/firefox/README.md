@@ -3,6 +3,10 @@
 Scripts for running the real Mozilla Firefox Linux x86_64 build on FerrumOS.
 The tarball and extracted 331 MiB bundle are **not committed**.
 
+The image is an FFS2 volume (`build/firefox-ffs2.img`), injected with
+`hostfs --put-list`.  Historical `ATA/FFS1` run labels refer to the retired
+FerrumFS1 image format and are not a supported configuration.
+
 ```sh
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 

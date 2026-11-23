@@ -10,8 +10,8 @@
 //! AHCI exposes every port whose `PxSSTS.DET` reported a device; NVMe exposes
 //! namespace 1.  All LBAs — partitions, FAT BPB sectors and FFS2 blocks — are
 //! counted in the device's logical sectors.  512-byte and 4096-byte logical
-//! sectors are supported; FerrumFS1 is 512-byte-only and is refused on 4Kn
-//! volumes rather than being misaddressed.
+//! sectors are supported; FerrumFS2 maps one 4 KiB block per logical sector
+//! on 4Kn volumes, while FAT32 needs a matching 4K BPB.
 
 use crate::ata::{Ata, SECTOR_SIZE};
 

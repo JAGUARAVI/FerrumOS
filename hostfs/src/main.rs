@@ -1,9 +1,9 @@
 //! `hostfs`: offline FerrumFS2 image editor used by the test harness.
 //!
 //! This is the host-side injection/extraction path for the same on-disk
-//! format the kernel mounts at `/disk`.  It deliberately has no FerrumFS1
-//! code: `--put`, `--get`, `--image` and `--check` all operate on FFS2
-//! images produced by `ffs2-mkfs`/`tools/mkffs2.py`.
+//! format the kernel mounts at `/disk`.  `--put`, `--get`, `--image` and
+//! `--check` all operate on FFS2 images produced by
+//! `ffs2-mkfs`/`tools/mkffs2.py`.
 //!
 //! Usage:
 //!   hostfs --image FILE --put HOSTFILE GUESTPATH

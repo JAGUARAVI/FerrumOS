@@ -187,7 +187,7 @@ impl EntryInfo {
 }
 
 /// Type-only mode for directory listings.  File types are shared by the
-/// FerrumFS1 and FFS2 directory codecs (1 = regular, 2 = directory,
+/// FFS2 and FAT32 directory codecs (1 = regular, 2 = directory,
 /// 3 = symlink); permissions are refreshed by `lookup`/`stat`.
 fn entry_type_mode(file_type: u8) -> u16 {
     match file_type {
@@ -1159,8 +1159,8 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
     }
 }
 
-/// True when the mount has a native partial-write primitive.  FerrumFS1 and
-/// FAT32 do not; the VFS falls back to read-modify-replace there.
+/// True when the mount has a native partial-write primitive.  FFS2 does;
+/// FAT32 does not, so the VFS falls back to read-modify-replace there.
 pub fn supports_write_at(mount: u8) -> bool {
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -1512,7 +1512,6 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
 /// that cannot persist a field still accept the call and document the lossy
 /// mapping in [`stat`]:
 ///
-/// * FerrumFS1 stores only mtime; atime updates are dropped.
 /// * FFS2 stores all three (plus btime, which POSIX `utimensat` cannot set);
 ///   the change is one COW metadata transaction.
 /// * FAT32 stores only the DOS write time, at two-second UTC resolution.

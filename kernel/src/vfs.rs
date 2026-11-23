@@ -626,10 +626,10 @@ pub unsafe fn chown_path_nofollow(
 /// owner or a caller with write permission.  `utime_semantics` selects the
 /// legacy rule where write access also permits explicit values.
 ///
-/// FerrumFS1 and FAT32 cannot store all three fields; their `mount::set_times`
+/// FAT32 cannot store all three fields; its `mount::set_times`
 /// implementation documents which field is persisted, and `stat` reports the
 /// same value for the missing ones.  Symlink timestamps are supported on
-/// memfs, FerrumFS1 and FFS2 (the link inode has its own mtime); FAT32 has no
+/// memfs and FFS2 (the link inode has its own mtime); FAT32 has no
 /// symlinks at all.
 pub unsafe fn utimens_node(
     idx: u16,
@@ -1908,9 +1908,9 @@ pub unsafe fn write_node_at_result(
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
-    // FerrumFS1/FAT32 have no partial-write primitive.  Read-modify-replace
+    // FAT32 has no partial-write primitive.  Read-modify-replace
     // the whole file through the normal COW/permission path.  Bounded by the
-    // same 256 MiB native file cap as ftruncate.
+    // 256 MiB native whole-file fallback cap used by ftruncate.
     if mount_id != 0 && !mount::supports_write_at(mount_id) {
         if offset > u32::MAX as u64 || end > 256 * 1024 * 1024 {
             return Err(Error::TooLarge);
@@ -2683,7 +2683,7 @@ const PC_F_REMOVED: u8 = 2;
 const PC_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Readahead beyond the requested page, in pages (bounded 16 KiB).
 const PC_READAHEAD: u64 = 3;
-/// Largest file the whole-file fallback can write back for FerrumFS1/FAT32.
+/// Largest file the whole-file fallback can write back for FAT32.
 const PC_MAX_FALLBACK_WRITEBACK: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -3160,7 +3160,7 @@ pub unsafe fn pagecache_mark_dirty(pa: u64) {
 }
 
 /// Write one dirty page through the mount's native partial-write path, or a
-/// bounded read-modify-replace fallback for FerrumFS1/FAT32.  This never
+/// bounded read-modify-replace fallback for FAT32.  This never
 /// extends a file: msync/munmap durability covers only bytes already in it.
 unsafe fn pc_writeback_page(
     mount_id: u8,

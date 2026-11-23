@@ -19,7 +19,7 @@ python3 tests/perf/compare.py tests/perf/results/baseline \
 `run_bench.py` needs `gcc`, `hostfs` (built automatically), `mkdisk.py`,
 `stage1.bin`/`stage2.bin` and QEMU. It builds the static C benchmark with
 `gcc -static -O2 -no-pie`, injects it and two data files into a copy of
-`build/ferrumfs.img`, and boots one QEMU/TCG guest per run. Raw serial logs
+`build/ffs2.img`, and boots one QEMU/TCG guest per run. Raw serial logs
 and `summary.md`/`summary.json` are written under `results/<tag>/`.
 
 `--quick` reduces counts by 10 for smoke tests. `--kernel PATH` selects a

@@ -97,7 +97,7 @@ def main() -> int:
         if magic != b"FFS2\r\n\0\0":
             raise SystemExit(
                 f"{a.fs}: data partition must be FerrumFS2 (magic {magic!r}); "
-                "FerrumFS1 images are no longer accepted")
+                "no other on-disk data format is accepted")
     fs_lba = FS_LBA
     fs_sectors = (fs_size + SECTOR - 1) // SECTOR
     if fs_size:

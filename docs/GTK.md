@@ -172,7 +172,7 @@ Already demonstrated for a GTK3 window (shipped compositor, real kernel
 | glibc/PIE/ld.so + 69-library GTK closure | proven for GTK3; Firefox's `libxul` is 181.6 MiB and needs demand paging/file cache |
 | Wayland client + `wl_shm`/xdg-shell + toolkit globals | GTK3 and GTK4 proven on the shipped compositor |
 | fontconfig/freetype/DejaVu | proven in the GTK window |
-| profile/writable storage | FerrumFS1/FFS2 writable; Firefox headless already writes a profile/screenshot in `docs/FIREFOX.md` |
+| profile/writable storage | FFS2 writable; Firefox headless already writes a profile/screenshot in `docs/FIREFOX.md` |
 | GTK3 | proven on the shipped compositor |
 | X11 | **absent**; Firefox must use its Wayland/GTK path, not X11 |
 | D-Bus session/logind/portals | **absent**; Firefox can start with sandbox/portal disables but not as a desktop browser |

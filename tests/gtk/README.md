@@ -49,7 +49,7 @@ python3 tests/gtk/gtk_test.py --mode uefi
 ```
 
 `make test-gtk` stages the host GTK closure, fonts, xkb-data and gconv modules
-into a copy of `build/ferrumfs.img`, builds BIOS and UEFI disks, and runs QEMU
+into a copy of `build/ffs2.img`, builds BIOS and UEFI disks, and runs QEMU
 sequentially.  For each firmware it boots the shipped compositor and asserts:
 
 ```text

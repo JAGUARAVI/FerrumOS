@@ -44,7 +44,6 @@ MBR and GPT parsing use the device logical sector size:
 |---|---|---|---|
 | FAT32 | yes | yes | BPB `bytes_per_sector` must equal the device logical sector size. 4Kn images use `mkfs.vfat -S 4096`. |
 | FerrumFS2 (FFS2) | yes (8 sectors/4 KiB block) | yes (1 sector/4 KiB block) | format block remains 4096 bytes. |
-| FerrumFS1 | yes | **refused** | on-disk format stores block numbers as eight 512-byte sectors and has no logical-sector-size field. Mounting on 4Kn would address the wrong bytes. |
 | ext2 | probe only | probe only | no live mount driver. |
 | USB BOT | yes | refused | SCSI BOT path is 512-byte only; a 4Kn USB device is reported and not registered. |
 
@@ -95,7 +94,6 @@ it) an AHCI disk reporting 4096-byte logical sectors is handled by
 ## Remaining gaps
 
 * USB BOT 4Kn remains rejected (SCSI layer is 512-byte-only).
-* FerrumFS1 4Kn is refused; migrating it needs a new on-disk field/version.
 * No 4Kn optical/ATAPI, 4Kn partitioning tools in the guest, or 4Kn boot
   (the boot loaders and embedded images remain 512-byte).
 * QEMU 8.2 cannot create an AHCI 4Kn disk, so AHCI 4Kn is code-complete but

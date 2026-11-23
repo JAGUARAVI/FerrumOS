@@ -296,10 +296,10 @@ The vendored no_std Boa build stages every target `*.rlib`, build-script
 `*.so`, and the host proc-macro dylibs from both
 `target/release/deps/*.so` and
 `target/x86_64-unknown-linux-gnu/release/deps/*.so`.  The freestanding
-`/disk/bin/js` link uses `-C panic=abort -C opt-level=z -C strip=symbols`.
-`build/ferrumfs.img` remains the FerrumFS1 fixture used by `hostfs` and
-explicit FerrumFS1 tests; the booted `/disk` is FFS2 (`docs/FFS2_DEFAULT.md`).
+`/disk/bin/js` link uses `-C panic=abort -C opt-level=z -C strip=symbols`
 and deliberately no fat LTO; without `panic=abort` the sysroot's unwinding
 core pulls in an unwinder that a `-nostdlib` binary cannot link.  If rustc
 reports that `boa_macros` cannot be loaded, rerun
-`third_party/boa/build.sh` and then `make`.
+`third_party/boa/build.sh` and then `make`.  `build/ffs2.img` is the
+deterministic FFS2 fixture used by `hostfs` and the tests; the booted `/disk`
+is FFS2 (`docs/FFS2_DEFAULT.md`).

@@ -174,8 +174,8 @@ disk.
 probed function is registered through the normal `add_device` path as
 `vd0`, `vd1`, ... with its real geometry and read-only flag.  The existing
 `scan_device` path reads LBA 0 through the driver and decodes MBR/GPT; no
-parallel partition parser was added.  The VFS mount table then mounts FFS2,
-FAT32 or FerrumFS1 exactly as for ATA/AHCI/NVMe.
+parallel partition parser was added.  The VFS mount table then mounts FFS2 or
+FAT32 exactly as for ATA/AHCI/NVMe.
 
 The drivers perform one probe read of LBA 0 before registration, so a broken
 descriptor chain cannot look like a zero-capacity disk.  The boot line is:
@@ -407,9 +407,8 @@ These are **not** implemented and must not be claimed:
   `net: virtio-net at PCI ...`; `net` counters and addressing are NIC-agnostic
   and tested.
 * FFS2 is the only filesystem exercised over virtio-blk in these tests.
-  FAT32/FerrumFS1 share the same block-layer `VolumeDevice` path and are
-  covered by `make test-fs` on ATA/AHCI/NVMe, but not over virtio in this
-  milestone.
+  FAT32 shares the same block-layer `VolumeDevice` path and is covered by
+  `make test-fs` on ATA/AHCI/NVMe, but not over virtio in this milestone.
 
 ## 10. Source map
 

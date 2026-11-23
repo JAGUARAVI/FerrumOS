@@ -323,10 +323,9 @@ claim for visible state.
 
 Coverage boundaries:
 
-* **BIOS only.**  The test injects binaries into the FerrumFS1 fixture and
-  builds a BIOS hybrid image.  The UEFI image's `/disk` is FFS2, and `hostfs`
-  does not write FFS2; a UEFI desktop gate would need an ESP/FFS2 injection
-  path, not a shortcut.  The compositor and desktop are otherwise
+* **BIOS only.**  The test injects binaries into the FFS2 fixture
+  (`build/ffs2.img`) and builds a BIOS hybrid image; there is no UEFI desktop
+  gate yet.  The compositor and desktop are otherwise
   ABI/loader-independent.
 * QEMU TCG, one BSP, one seat, one output.  This is not proof on physical
   x86_64 hardware or a GPU.
