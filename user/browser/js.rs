@@ -7,6 +7,8 @@
 //   * var/let/const with lexical scopes and closures
 //   * functions, arguments, recursion, return and this
 //   * object/array literals, prototypes, `new`, instanceof and in
+//   * ES6 class declarations/expressions (constructor/instance/static methods;
+//     no extends/super yet)
 //   * strings, arrays, numbers, Math and JSON.stringify
 //   * if/else, while, do/while, for, for-in, break/continue
 //   * throw/try/catch/finally and runtime TypeError/RangeError values
@@ -14,8 +16,9 @@
 //   * DOM bindings for the native DOM arena (document/element/style/classList)
 //
 // Deliberately absent (and documented): eval, Function(string), regexp,
-// template literals, async/await, generators, BigInt, WebAssembly, JIT,
-// modules, fetch/workers/service workers and SpiderMonkey parity.
+// template literals, class extends/super, async/await, generators, BigInt,
+// WebAssembly, JIT, modules, fetch/workers/service workers and SpiderMonkey
+// parity.
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -236,6 +239,12 @@ struct FuncDef {
     name: Option<String>,
     params: Vec<String>,
     body: Rc<Vec<Stmt>>,
+}
+
+struct ClassDef {
+    name: Option<String>,
+    ctor: Rc<FuncDef>,
+    methods: Vec<(String, Rc<FuncDef>, bool)>, // (name, function, static)
 }
 
 struct Env {
@@ -819,6 +828,7 @@ enum Expr {
     Call(Box<Expr>, Vec<Expr>),
     New(Box<Expr>, Vec<Expr>),
     Member(Box<Expr>, Box<Expr>, bool),
+    Class(Rc<ClassDef>),
     Seq(Vec<Expr>),
 }
 
@@ -836,6 +846,7 @@ enum Stmt {
     Break(Option<String>),
     Continue(Option<String>),
     FunctionDecl(Rc<FuncDef>),
+    ClassDecl(Rc<ClassDef>),
     Throw(Expr),
     Try(Box<Stmt>, Option<(String, Box<Stmt>)>, Option<Box<Stmt>>),
     Switch(Expr, Vec<(Option<Expr>, Vec<Stmt>)>),
@@ -968,6 +979,10 @@ impl Parser {
         if self.at_ident("function") {
             let f = self.parse_function(true)?;
             return Ok(Stmt::FunctionDecl(f));
+        }
+        if self.at_ident("class") {
+            let c = self.parse_class(true)?;
+            return Ok(Stmt::ClassDecl(c));
         }
         if self.eat_ident("if") {
             self.expect_punct(b'(')?;
@@ -1279,6 +1294,89 @@ impl Parser {
         }))
     }
 
+    fn parse_method(&mut self, name: String) -> Result<Rc<FuncDef>, String> {
+        self.expect_punct(b'(')?;
+        let mut params = Vec::new();
+        if !self.at_punct(b')') {
+            loop {
+                params.push(self.expect_ident()?);
+                if !self.eat_punct(b',') {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(b')')?;
+        let body = self.parse_block()?;
+        Ok(Rc::new(FuncDef {
+            name: Some(name),
+            params,
+            body: Rc::new(body),
+        }))
+    }
+
+    fn parse_class(&mut self, decl: bool) -> Result<Rc<ClassDef>, String> {
+        if !self.eat_ident("class") {
+            return Err(String::from("expected class"));
+        }
+        let name = if let Tok::Ident(_) = self.peek() {
+            Some(self.expect_ident()?)
+        } else {
+            None
+        };
+        if decl && name.is_none() {
+            return Err(String::from("class declaration needs a name"));
+        }
+        if self.at_ident("extends") {
+            // The interpreter's function model has no super()/derived-constructor
+            // path yet.  Refuse inheritance instead of silently constructing a
+            // child that never initializes the parent.
+            return Err(String::from("class extends is not supported"));
+        }
+        self.expect_punct(b'{')?;
+        let mut ctor: Option<Rc<FuncDef>> = None;
+        let mut methods = Vec::new();
+        while !self.at_punct(b'}') && !self.at_eof() {
+            if self.eat_punct(b';') {
+                continue;
+            }
+            let is_static = if self.at_ident("static") {
+                self.bump();
+                true
+            } else {
+                false
+            };
+            let mname = match self.bump() {
+                Tok::Ident(s) | Tok::Str(s) => s,
+                Tok::Punct(b'[') => {
+                    return Err(String::from("computed class method names are not supported"));
+                }
+                _ => return Err(String::from("expected class method name")),
+            };
+            let f = self.parse_method(mname.clone())?;
+            if !is_static && mname == "constructor" {
+                if ctor.is_some() {
+                    return Err(String::from("duplicate class constructor"));
+                }
+                ctor = Some(f);
+            } else {
+                methods.push((mname, f, is_static));
+            }
+        }
+        self.expect_punct(b'}')?;
+        let ctor = ctor.unwrap_or_else(|| {
+            Rc::new(FuncDef {
+                name: Some(String::from("constructor")),
+                params: Vec::new(),
+                body: Rc::new(Vec::new()),
+            })
+        });
+        Ok(Rc::new(ClassDef {
+            name,
+            ctor,
+            methods,
+        }))
+    }
+
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let first = self.parse_assign()?;
         if !self.eat_punct(b',') {
@@ -1520,7 +1618,8 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            return Ok(Expr::New(Box::new(callee), args));
+            let e = Expr::New(Box::new(callee), args);
+            return self.parse_postfix(e);
         }
         if self.at_ident("typeof")
             || self.at_ident("void")
@@ -1544,7 +1643,11 @@ impl Parser {
             let e = self.parse_unary()?;
             return Ok(Expr::Update(String::from(op), Box::new(e), true));
         }
-        let mut e = self.parse_primary()?;
+        let e = self.parse_primary()?;
+        self.parse_postfix(e)
+    }
+
+    fn parse_postfix(&mut self, mut e: Expr) -> Result<Expr, String> {
         loop {
             if self.eat_punct(b'.') {
                 let name = self.expect_ident()?;
@@ -1600,6 +1703,10 @@ impl Parser {
                     Ok(Expr::Undef)
                 } else if s == "this" {
                     Ok(Expr::This)
+                } else if s == "class" {
+                    self.p = self.p.saturating_sub(1);
+                    let c = self.parse_class(false)?;
+                    Ok(Expr::Class(c))
                 } else if s == "function" {
                     self.p = self.p.saturating_sub(1);
                     let f = self.parse_function(false)?;
@@ -2057,6 +2164,29 @@ impl<'a> Interp<'a> {
         Value::Obj(id)
     }
 
+    fn eval_class(&mut self, def: &Rc<ClassDef>, env: u32) -> Result<Value, Value> {
+        let ctor = self.make_function(def.ctor.clone(), env);
+        let cid = match ctor {
+            Value::Obj(id) => id,
+            _ => return Err(self.error("RangeError", "object limit")),
+        };
+        let proto = self.rt.alloc_obj(ObjKind::Plain, self.rt.object_proto);
+        if proto == u32::MAX {
+            return Err(self.error("RangeError", "object limit"));
+        }
+        self.rt.prop_set(cid, "prototype", Value::Obj(proto));
+        self.rt.prop_set(proto, "constructor", Value::Obj(cid));
+        for (name, f, is_static) in &def.methods {
+            let val = self.make_function(f.clone(), env);
+            if *is_static {
+                self.rt.prop_set(cid, name, val);
+            } else {
+                self.rt.prop_set(proto, name, val);
+            }
+        }
+        Ok(ctor)
+    }
+
     fn hoist(&mut self, stmts: &[Stmt], env: u32) {
         for st in stmts {
             match st {
@@ -2181,6 +2311,13 @@ impl<'a> Interp<'a> {
                 if let Some(name) = f.name.clone() {
                     let val = self.make_function(f.clone(), env);
                     self.declare_var(env, &name, val, true, true);
+                }
+                Ok(Flow::Normal)
+            }
+            Stmt::ClassDecl(c) => {
+                let val = self.eval_class(c, env)?;
+                if let Some(name) = c.name.clone() {
+                    self.declare_var(env, &name, val, true, false);
                 }
                 Ok(Flow::Normal)
             }
@@ -2351,6 +2488,7 @@ impl<'a> Interp<'a> {
                 .lookup(env, name)
                 .ok_or_else(|| self.error("ReferenceError", &format!("{} is not defined", name))),
             Expr::Function(def) => Ok(self.make_function(def.clone(), env)),
+            Expr::Class(def) => self.eval_class(def, env),
             Expr::Array(items) => {
                 if items.len() > MAX_ARRAY {
                     return Err(self.error("RangeError", "array too large"));

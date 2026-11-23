@@ -1,0 +1,104 @@
+Firefox 160.0.1 NSS/profile proof — browser3, 2026-11-23
+=======================================================
+
+Host: Ubuntu 24.04 x86_64, NSS 3.98 (`certutil`/`modutil`), no /dev/kvm.
+Tree: branch browser3, base main 70a0e539, Firefox harness 7fe27aa4
+cherry-picked.  Bundle: pinned Firefox 160.0.1 (not committed).
+
+1. stage-profile.py output
+--------------------------
+  stage-profile: 23 files at compat/firefox/stage/profile
+  stage-profile: NSS sql DB, empty password, 120 CA roots, trust C,,,
+                 pkcs11 configdir=sql:/disk/firefox-profile/default
+  stage-profile: CA bundle /etc/ssl/certs/ca-certificates.crt
+                 (180744 bytes, sha256 0e4c9a8eb123513b...)
+
+Files:
+  cert9.db        335,872 bytes  NSS SQL certificate store
+  key4.db         217,088 bytes  NSS SQL key store
+  pkcs11.txt          ~468 bytes NSS internal module/token policy
+  ca-bundle.crt   180,744 bytes  host CA bundle verbatim
+  nss-policy.json    ~1,100 bytes NSS 3.98, roots=120, trust C,,
+
+`certutil -L -d sql:<dir>` lists 120 `Ferrum CA: ... C,,` roots before the
+guest configdir rewrite.  `pkcs11.txt` contains
+`parameters=configdir='sql:/disk/firefox-profile/default'` and the normal
+`NSS=Flags=internal,critical ...` policy line.
+
+2. Real Firefox opens the generated DB (host Linux proof)
+---------------------------------------------------------
+The pinned Mozilla `firefox-bin` was run against a copy of the staged profile
+with pkcs11 configdir rewritten to the host copy:
+
+  ./compat/firefox/cache/firefox/firefox-bin --headless --no-remote \
+    --profile /tmp/ff-nss-proof/default \
+    --screenshot /tmp/ff-nss-proof/host.png about:blank
+
+  host_exit=0
+  *** You are running in headless mode.
+  cert9_before=d191e4389585cbeffdeecb822eda1dcde190a8e573f7a0925710f92e939ee073
+  cert9_after =7a8c4b011318ee7561608541fa1c32fc3f1f49d241c2e29eb02442f335e14a58
+  roots=120
+  /tmp/ff-nss-proof/host.png: PNG image data, 1366 x 768, 8-bit/color RGBA
+  png_bytes=5763
+
+A changed cert9.db hash proves Firefox wrote the store; a post-run
+`certutil -L` still lists 120 roots, so the DB is not corrupted.  This is
+host-Linux evidence only: it does not prove that guest Firefox reached NSS,
+because guest headless startup still blocks in the kernel storage path.
+
+3. Guest profile/image staging
+------------------------------
+`compat/firefox/make_image.py` injects the whole profile (including binary
+cert9.db/key4.db) into the FerrumFS partition at /firefox-profile/default and
+requires the NSS files by default (`--allow-no-nss` is the explicit text-only
+escape hatch).  The harness extracts the post-run DB and queries it with host
+`certutil`; a missing/corrupt DB or a root-count mismatch is reported FAIL.
+
+Measured `--stage nss --timeout 60` on build/firefox-bios.img:
+
+  PASS host: Firefox opens seeded NSS DB: host Firefox exit 0, NSS DB written,
+       120 roots readable, blank PNG
+  PASS bios: boot: shell prompt
+  BLOCKED bios: Firefox startup with seeded NSS profile: BLOCKED before shell
+       return (storage/render); profile/NSS evidence extracted after QEMU stop
+  PASS bios: NSS DB queryable after guest run: 120 trusted CA roots (C,,)
+       readable
+  BLOCKED bios: headless nss screenshot: guest did not write ff-nss.png
+  RESULT: PASS
+
+That RESULT is the NSS-store stage, not a guest render: the guest-side
+cert9.db/key4.db/pkcs11.txt survived image injection and still list 120 roots.
+The harness previously passed `/disk/...` paths to hostfs (which addresses the
+image root); `extract_guest` now retries without `/disk`, which is what made
+the post-run DB query work.
+
+`make test-firefox` on the same image reports:
+
+  PASS host: Firefox opens seeded NSS DB: ...
+  PASS bios: boot: shell prompt
+  FAIL bios: firefox-bin --version: no version banner / exit 0
+  FAIL bios: shell after version: no prompt; guest did not return ...
+  PASS bios: NSS DB queryable after guest run: 120 trusted CA roots (C,,)
+  PASS uefi: boot: shell prompt
+  FAIL uefi: firefox-bin --version: no version banner / exit 0
+  FAIL uefi: shell after version: no prompt; guest did not return ...
+  PASS uefi: NSS DB queryable after guest run: 120 trusted CA roots (C,,)
+  RESULT: FAIL
+
+Monitor RIP 0x01045cc9 (BIOS) / 0x01045ca0 (UEFI), RAX=0xd0, RDX=0x3f601f7:
+`ata::Ata::wait_drq` stuck behind a BSY status while reading the FerrumFS1
+partition.  This is the documented storage blocker, not an NSS/profile error.
+The NSS DB query PASS means the seeded store was extracted intact after the
+blocked guest start; it is not a guest-NSS-open claim.
+
+4. Remaining blocker
+--------------------
+Guest Firefox still stops in a polled block completion
+(`ata::Ata::wait_drq`, `virtio::Transport::wait_used`, or
+`ahci::Port::issue`) after `*** You are running in headless mode.`/GTK, before
+a PNG.  Therefore no guest Firefox NSS-open or page-render PASS is claimed.
+Smallest next step remains a kernel/storage fix outside this browser workstream:
+fix the polled completion path, then rerun
+`python3 tests/firefox/firefox_test.py --mode bios --stage nss` and require a
+guest PNG plus an intact 120-root DB.

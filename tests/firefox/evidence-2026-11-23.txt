@@ -1,0 +1,138 @@
+Firefox 160.0.1 on FerrumOS — evidence for 2026-11-23
+====================================================
+
+Host: Ubuntu 24.04 x86_64, QEMU 8.2.2 (TCG; /dev/kvm absent), 2048 MiB guest.
+Tree: branch firefox, base main d6b271c0, final measurements on main 1f20415e.
+Bundle: pinned Firefox 160.0.1, tarball 90,943,956 bytes,
+SHA-256 844d8a77aa4672a08ded949b6206f84d91bb82f6637c090fd58c3126e9d44119;
+extracted 345,977,131 bytes / 51 files; host ldd closure 89 libraries /
+49,807,088 bytes, no missing.
+
+0. Final 1f20415e storage matrix (version result is backend-dependent)
+----------------------------------------------------------------------
+* BIOS + virtio-blk + FerrumFS2: `firefox-bin --version` PASS
+  (`Mozilla Firefox 160.0.1`, `linux: pid 2 exited (0)`); serial boot says
+  `virtio-blk: vd0 ... probe=ok` and `disk: FerrumFS2 mounted at /disk`.
+* BIOS + ATA + FerrumFS1 (1 GiB / 768 MiB image): version stalled in
+  `ata::Ata::wait_drq` (monitor RIP 0x01045ca0/0x01044daa, ATA status 0xd0).
+* UEFI + ATA + FerrumFS1 on c00ffc7d: version PASS (banner, exit 0).
+* UEFI + ATA + FerrumFS1 on 1f20415e: version stalled in ATA read
+  (`kernel/src/ata.rs:310`, RIP 0x01045d04).
+* UEFI + virtio-blk + FerrumFS2 on 1f20415e: kernel #PF at RIP 0x0106fd24,
+  cr2=0xffffc60000400014 (virtio BAR high-window mapping), so no version.
+* AHCI second disk + FFS1 on 1f20415e: version stalled in `ahci::Port::issue`
+  (monitor RIP 0x010467ff, kernel/src/ahci.rs:279).
+The same Firefox bundle/profile is used in every row; the differences are
+below Firefox in the kernel storage stack. The clean final-main version PASS
+is BIOS + virtio-blk + FerrumFS2.
+
+1. Version serial (final main, BIOS, virtio+FFS2)
+-------------------------------------------------
+  ferrum:/# linux /disk/firefox/firefox-bin --version
+  linux: build_stack enter argc=2 envc=12 argv0_len=25
+  linux: build_stack exit sp=0x7fffffffeb80
+  linux: pid 2 started (/disk/firefox/firefox-bin)
+  Mozilla Firefox 160.0.1
+  linux: pid 2 exited (0)
+  ferrum:/#
+
+The 2 GiB default image / ATA+FFS1 path that passed on c00ffc7d is not
+reliably green on 1f20415e.
+
+2. Headless about:blank reaches GTK/content processes then blocks
+------------------------------------------------------------------
+Serial (ATA+FFS1 c00 run; virtio shows the same Firefox-side stage):
+
+  linux /disk/firefox/firefox-bin --headless --no-remote \
+    --profile /disk/firefox-profile/default --screenshot /disk/ff-blank.png about:blank
+  linux: build_stack enter argc=8 envc=12 argv0_len=25
+  linux: build_stack exit sp=0x7fffffffeaf0
+  linux: pid 2 started (/disk/firefox/firefox-bin)
+  *** You are running in headless mode.
+  [2, Main Thread] WARNING: Locale not supported by C library.
+          Using the fallback 'C' locale.: 'glib warning', ...
+  (firefox:2): Gtk-WARNING **: ...: Locale not supported by C library.
+          Using the fallback 'C' locale.
+  [GFX1-]: FireTestProcess failed: Failed to spawn child process
+          /disk/firefox/gfxtest (Operation not supported)
+  linux: build_stack enter argc=18 envc=29 argv0_len=25
+  linux: build_stack exit sp=0x7fffffffe780
+  linux: build_stack enter argc=18 envc=29 argv0_len=25
+  linux: build_stack exit sp=0x7fffffffe780
+
+No `linux: pid 2 exited`, no `/disk/ff-blank.png`, no page render.
+
+Blocker A — ATA (FerrumFS1):
+  monitor: CPL=0, RIP=0x01044daa/0x01045ca0, CR3 user task,
+  RAX=0xd0, RDX=0x3f601f7 (primary status port 0x1f7);
+  addr2line: ata::Ata::wait_drq kernel/src/ata.rs:479/488, inlined in
+  Ata::read_sectors kernel/src/ata.rs:306.
+  QEMU IDE trace last command: `ide_sector_read sector=909240 nsectors=1`.
+  Partition starts at LBA 135168; (909240-135168)/8 = FerrumFS block 96759,
+  which hostfs tree-walking maps to /lib/libxkbcommon.so.0 block 28 (offset
+  114688). qemu-io and direct pread read the same sector correctly.
+
+Blocker B — virtio-blk (FerrumFS2):
+  monitor: RIP=0x01050f2b, CPL=0; addr2line: virtio::Transport::wait_used
+  kernel/src/virtio.rs:668. Reproduced with /tmp profile (not profile writes),
+  with and without QEMU -snapshot, 512-byte logical sectors, FFS2 mounted.
+
+Blocker C — AHCI: RIP=0x010467ff, ahci::Port::issue kernel/src/ahci.rs:279.
+
+Blocker D — UEFI+virtio: kernel #PF rip=0x0106fd24,
+  cr2=0xffffc60000400014, in the virtio BAR high-window mapping.
+
+These are storage/driver blockers, not GTK, NSS, fontconfig, D-Bus or Chrome
+IPC. The separate gfxtest failure is exact: Firefox says `Operation not
+supported` (EOPNOTSUPP); likely clone3(CLONE_PIDFD)/unsupported flags return
+EOPNOTSUPP instead of ENOSYS for a glibc clone fallback.
+
+3. Profile and NSS
+------------------
+After a 120 s headless run (hostfs dump of the stopped image):
+
+  prefs.js                  2946 bytes   Firefox rewrote the staged 1962-byte file
+  compatibility.ini          157 bytes   LastVersion=160.0.1_20261116130455/20261116130455
+  extensions.json           6971 bytes
+  cookies.sqlite               0 bytes
+  lock                        12 bytes
+  .parentlock                  0 bytes
+  .startup-incomplete          0 bytes
+  cert9.db / key4.db / pkcs11.txt  ABSENT
+
+The writable profile is real; NSS softokn never initialized a DB. Nothing was
+seeded or faked, and no HTTPS/trust claim is made.
+
+4. Launcher and harness
+-----------------------
+`linux /disk/firefox/firefox --version` prints `linux: spawn error -8`: the
+Mozilla launcher is ET_EXEC at 0x200000, below the 4 MiB Linux image window.
+
+`make test-firefox` with the bundle cache absent exits 2 and prints:
+
+  == real Firefox 160.0.1 (Linux ABI): SKIP
+     no cached bundle at compat/firefox/cache/firefox
+     run: compat/firefox/fetch.sh
+     then: python3 compat/firefox/stage-libs.py
+
+With the bundle present it boots BIOS/UEFI and requires a real version banner,
+a decoded blank PNG and a non-blank local page; it never reports PASS from a
+skipped/stubbed browser.
+
+Gates on final tree: `make test` 36/36 BIOS and 36/36 UEFI PASS;
+`make test-linux` PASS (Linux ABI + AF_UNIX/SCM_RIGHTS/memfd/PTY/poll IPC);
+`make verify` 21/21 checks on both images.
+
+5. Smallest next step
+---------------------
+Fix the polled block completion paths (`ata::wait_drq`, `virtio::wait_used`,
+`ahci::Port::issue`) and the UEFI virtio BAR high-window #PF so a Firefox
+read/write cannot wedge the kernel. Then re-run:
+
+  python3 tests/firefox/firefox_test.py --mode bios --stage all \
+      --image build/firefox-small3.img --skip-image-build --timeout 600
+
+and require a decoded blank PNG, the local three-color non-blank page, and
+NSS cert9.db/key4.db/pkcs11.txt. Separately make clone3 return ENOSYS for
+unsupported CLONE_PIDFD flags so gfxtest/content-process spawn can fall back
+to clone. Kernel/storage edits are outside this workstream's scope.

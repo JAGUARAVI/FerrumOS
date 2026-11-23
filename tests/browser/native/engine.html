@@ -244,6 +244,25 @@ var c = new Counter(10);
 check("prototype-new-this", c.add(5) === 15 && c.n === 15);
 check("instanceof", c instanceof Counter);
 
+// --- ES6 class syntax (no extends/super yet) --------------------------------
+class Point {
+  constructor(x, y) { this.x = x; this.y = y; }
+  sum() { return this.x + this.y; }
+  move(dx, dy) { this.x = this.x + dx; this.y = this.y + dy; return this; }
+  static origin() { return new Point(0, 0); }
+}
+var p = new Point(2, 3);
+check("class-constructor-method", p.sum() === 5 && p.x === 2 && p.y === 3);
+check("class-instanceof", p instanceof Point && p.constructor === Point);
+check("class-method-chain", p.move(1, 2).sum() === 8);
+check("class-static", Point.origin().sum() === 0);
+check("class-prototype", Point.prototype.sum !== undefined && Point.prototype.constructor === Point);
+var ExprClass = class {
+  constructor(v) { this.v = v; }
+  value() { return this.v; }
+};
+check("class-expression", new ExprClass(42).value() === 42);
+
 // --- exceptions -------------------------------------------------------------
 var caught = "";
 try { throw new Error("boom"); } catch (e) { caught = e.message; } finally { caught = caught + "!"; }
