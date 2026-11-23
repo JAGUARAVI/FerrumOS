@@ -299,6 +299,7 @@ reports but are part of the verified baseline.
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
+| perf networking | `perf-net` / `/tmp/ferrum-perf-net` | TCP window/queue/congestion, RX batching, TX wait | `test-net`/`test-net-sockets`/`test-browser` + throughput A/B |
 | file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | ported to current main, matrix **312 live / 67 ENOSYS**; kernel build in progress; `test-linux` next |
 | perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser-native`/`browser`/`desktop`/`wayland` + A/B |
 
