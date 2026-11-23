@@ -1,6 +1,6 @@
 # Real bash loadable-builtin matrix, run by a real dynamic /bin/bash under the
 # FerrumOS Linux ABI.  Every check prints a marker the host test asserts on.
-# Only bash builtins are used: the FerrumFS image has no grep/cat utilities.
+# Only bash builtins are used: the FFS2 image has no grep/cat utilities.
 echo "BASH-VERSION=$BASH_VERSION"
 echo "BASH-VERSINFO=${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}.${BASH_VERSINFO[2]}"
 

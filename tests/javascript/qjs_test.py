@@ -5,7 +5,7 @@ What this proves:
 
 1. the pinned QuickJS 2024-01-13 build is a static glibc qjs binary;
 2. the same binary runs `tests/javascript/modern.js` on the host (reference);
-3. a temp FerrumFS image gets /bin/qjs + /modern.js injected with hostfs;
+3. a temp FFS2 image gets /bin/qjs + /modern.js injected with hostfs;
 4. a BIOS FerrumOS image boots under QEMU TCG and executes:
 
        linux /disk/bin/qjs /disk/modern.js
@@ -33,7 +33,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -165,7 +165,7 @@ def host_check():
 
 
 def make_disk(hostfs: str, work: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     for host, guest in ((QJS, "/bin/qjs"), (MODERN, "/modern.js")):
         subprocess.run([hostfs, "--image", fs, "--put", host, guest],

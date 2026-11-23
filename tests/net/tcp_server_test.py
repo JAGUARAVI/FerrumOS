@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FerrumOS AF_INET TCP server / UDP bind end-to-end test.
 
-Injects the static glibc `tcp_server_probe` into a copy of the FerrumFS image
+Injects the static glibc `tcp_server_probe` into a copy of the FFS2 image
 and boots the BIOS image with an e1000 NIC.
 
 Two independent checks run in one boot:
@@ -37,7 +37,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -214,7 +214,7 @@ def main() -> int:
             raise RuntimeError(f"probe build failed:\n{r.stderr}")
         notes.append(f"built static glibc probe ({os.path.getsize(probe)} bytes)")
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         r = run([HOSTFS, "--image", fs, "--put", probe, "/bin/tcpserver"])
         if r.returncode != 0:

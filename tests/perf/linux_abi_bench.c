@@ -7,7 +7,7 @@
  * helpers below; no glibc wrapper is inside a timed region.  printf() is only
  * used after a loop has finished, to emit one summary line.
  *
- * /disk probes hit the persistent FerrumFS on the ATA disk; one write costs
+ * /disk probes hit the persistent FFS2 on the ATA disk; one write costs
  * tens of milliseconds under QEMU TCG, so those use few iterations.  /tmp
  * probes use the heap-backed VFS and carry the high iteration counts.
  *

@@ -261,7 +261,7 @@ the 64 MiB native window.
 | 306 | syncfs / 162 sync | no | no-op success |
 
 The current VFS has 256 nodes, 64-byte names, no permissions, no timestamps,
-no symlinks, no rename and no file locks. A separate persistent FerrumFS
+no symlinks, no rename and no file locks. A separate persistent FFS2
 (`diskfs.rs`, ATA PIO) exists, but it is not the POSIX VFS root and caps a
 file at ~4.24 MiB. A real Firefox profile needs the POSIX operations and a
 rootfs that can hold the browser; see §10.
@@ -844,15 +844,15 @@ Measured Firefox 160.0.1 tarball (see `compat/artifacts/firefox-deps.json`):
 
 The current FerrumOS root is an initrd (`build/initrd.img`, ~1.2 MiB in this
 tree) compiled into the kernel. The disk image is 128 MiB. An ATA PIO driver
-and FerrumFS v1 now exist (`kernel/src/ata.rs`, `ferrumfs.rs`, `diskfs.rs`),
-which is real progress, but FerrumFS caps a file at ~4.24 MiB (12 direct + one
+and FFS2 v1 now exist (`kernel/src/ata.rs`, `ferrumfs.rs`, `diskfs.rs`),
+which is real progress, but FFS2 caps a file at ~4.24 MiB (12 direct + one
 indirect block), has 4096 inodes, no journal, no symlinks/permissions/locks,
 and `diskfs` is not the POSIX VFS root. A 331 MiB browser bundle plus a
 glibc/GTK/font/cert rootfs cannot fit the current architecture. Before
 Firefox, the project needs one of:
 
 1. a larger disk image and a filesystem that can hold 181 MiB shared objects
-   (ext4/FAT/FerrumFS with extents or larger indirection), integrated as the
+   (ext4/FAT/FFS2 with extents or larger indirection), integrated as the
    VFS root;
 2. a separate ramdisk loaded by the loader (the boot ABI currently has no
    initrd pointer; the initrd is embedded);

@@ -114,7 +114,7 @@ then blocks in a polled block completion. ATA+FFS1: CPL=0, RIP
 `0x01044daa`/`0x01045ca0`, ATA status `0x1f7` = `0xd0`; `addr2line` maps to
 `ata::Ata::wait_drq` (`kernel/src/ata.rs:479/488`) inlined in
 `Ata::read_sectors` (`:306`). IDE trace last command is a single-sector read
-at LBA 909240; FerrumFS block 96759 is `/lib/libxkbcommon.so.0` offset 114688.
+at LBA 909240; FFS2 block 96759 is `/lib/libxkbcommon.so.0` offset 114688.
 virtio+FFS2: RIP `0x01050f2b`, `virtio::Transport::wait_used`
 (`kernel/src/virtio.rs:668`), even with /tmp profile and with/without
 `-snapshot`. AHCI: `ahci::Port::issue` (`kernel/src/ahci.rs:279`).
@@ -129,7 +129,7 @@ markers), but **no NSS DB** exists; nothing is faked. A23's historical
 1366x768/5763-byte PNG is not this run.
 
 The harness builds one disposable hybrid image (default 2 GiB: 64 MiB FAT32
-ESP plus 1.5 GiB FerrumFS; a 1 GiB/768 MiB reduced image is also supported),
+ESP plus 1.5 GiB FFS2; a 1 GiB/768 MiB reduced image is also supported),
 injects the bundle, flat host closure, text-only profile and local test page,
 then boots BIOS and UEFI sequentially from fresh sparse copies.
 
@@ -174,7 +174,7 @@ lock/startup-incomplete markers) but no `cert9.db`, `key4.db` or `pkcs11.txt`
 exists. The browser stopped in ATA PIO before NSS softokn initialized its DB;
 nothing was faked. This is not a verdict that NSS softokn is broken, and it is
 not an HTTPS/trust pass.
-A failure here is a real NSS/FerrumFS blocker even if `--version` and a blank
+A failure here is a real NSS/FFS2 blocker even if `--version` and a blank
 screenshot work: `--version` does not prove a usable trust database, and an
 empty DB would not make HTTPS work. See `docs/FIREFOX_PROFILE.md`.
 
@@ -193,7 +193,7 @@ empty DB would not make HTTPS work. See `docs/FIREFOX_PROFILE.md`.
    `extensions.json` (6,971 B), zero-byte `cookies.sqlite` and startup lock
    markers. No `cert9.db`/`key4.db`/`pkcs11.txt`.
 4. The kernel then stalls in a polled block completion: ATA `wait_drq` on a
-   traced single-sector read (LBA 909240; FerrumFS block 96759 =
+   traced single-sector read (LBA 909240; FFS2 block 96759 =
    `/lib/libxkbcommon.so.0` offset 114688) or virtio
    `Transport::wait_used` (`kernel/src/virtio.rs:668`). No screenshot, no
    `pid 2 exited`.

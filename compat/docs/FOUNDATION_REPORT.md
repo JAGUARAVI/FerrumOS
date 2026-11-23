@@ -170,7 +170,7 @@ low window is reserved; the virtual Linux-task PML4 is still missing.
 
 Has: single-core preemptive scheduler; ring-3 static ET_EXEC; 64 MiB native
 user window; `int 0x80` native ABI 0..38; framebuffer/PS-2 desktop; initrd VFS
-+ `/tmp`; pipes; ATA PIO + FerrumFS (4096 inodes, 4 KiB blocks, ~4.24 MiB max
++ `/tmp`; pipes; ATA PIO + FFS2 (4096 inodes, 4 KiB blocks, ~4.24 MiB max
 file, no journal); e1000 + ARP/IPv4/ICMP/UDP/DNS/TCP/HTTP; AF_INET TCP/UDP
 socket syscalls; 8 GiB PMM/identity map, 4..16 MiB reserved, slab; SMEP/SMAP/NX.
 
@@ -197,7 +197,7 @@ namespaces; GPU/audio; CSPRNG/ASLR/W^X/KPTI.
 5. **FD model/IPC**: expand 8 slots; dup/fcntl/CLOEXEC; AF_UNIX, socketpair,
    SCM_RIGHTS, epoll, eventfd, timerfd, signalfd, memfd.
 6. **Rootfs/storage**: 331 MiB bundle + 47.5 MiB system libs vs 128 MiB image
-   and ~1.2 MiB initrd; FerrumFS caps a file at ~4.24 MiB, has 4096 inodes, is
+   and ~1.2 MiB initrd; FFS2 caps a file at ~4.24 MiB, has 4096 inodes, is
    not the POSIX VFS root, and the stock Makefile does not wire the partition.
 7. **Display**: no X11 server/Wayland compositor; GTK `gtk_init` fails without
    one. Headless Firefox is the only near-term display-free target.

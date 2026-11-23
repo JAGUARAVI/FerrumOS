@@ -87,7 +87,7 @@ def build_native(src: str, out: str) -> None:
 
 def make_disk(hostfs: str, work: str, kernel: str, native_bin: str | None,
               legacy_bin: str, linux_bin: str | None) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     puts = [(legacy_bin, "/bin/legacy-int80-bench")]
     if native_bin:

@@ -32,7 +32,7 @@ static int check_fs(const char *path, unsigned long want_magic) {
 
 int main(void) {
     if (check_fs("/", 0x01021994)) return 1;          /* tmpfs root */
-    if (check_fs("/disk", 0x4645524d)) return 1;      /* FerrumFS1 */
+    if (check_fs("/disk", 0x46465332)) return 1;      /* FerrumFS2 */
     if (check_fs("/tmp", 0x01021994)) return 1;
 
     struct statfs s;
@@ -44,7 +44,7 @@ int main(void) {
     if (fd < 0) fd = open("/disk", O_RDONLY | O_DIRECTORY);
     if (fd < 0) return fail("open-disk");
     if (fstatfs(fd, &s) != 0) return fail("fstatfs");
-    if ((unsigned long)s.f_type != 0x4645524d) return fail("fstatfs-magic");
+    if ((unsigned long)s.f_type != 0x46465332) return fail("fstatfs-magic");
     if (s.f_bsize == 0) return fail("fstatfs-bsize");
     close(fd);
 

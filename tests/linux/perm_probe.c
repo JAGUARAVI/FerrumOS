@@ -211,7 +211,7 @@ static void root_phase(void) {
     check(setreuid(0, 0) == 0, "setreuid root no-op");
     check(setregid(0, 0) == 0, "setregid root no-op");
 
-    /* FerrumFS1: metadata must reach the on-disk inode and stat it back. */
+    /* FerrumFS2: metadata must reach the on-disk inode and stat it back. */
     unlink("/disk/perm-probe");
     fd = fd_open("/disk/perm-probe", O_CREAT | O_RDWR, 0600);
     if (fd >= 0) {

@@ -2,7 +2,7 @@
 """End-to-end AF_UNIX / memfd / PTY test for the FerrumOS Linux ABI.
 
 Builds tests/linux/ipc.c as a static glibc binary, injects it into a copy of
-the FerrumFS image, boots the BIOS disk image under QEMU (TCG) and runs
+the FFS2 image, boots the BIOS disk image under QEMU (TCG) and runs
 `linux /disk/bin/ipctest`.  The program deliberately uses one process:
 parent/child roles are pthreads sharing the fd table (CLONE_FILES), exactly as
 a real process shares descriptors. Fork/exec are covered separately by
@@ -25,7 +25,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-ipc.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "ipc.c")
@@ -176,7 +176,7 @@ def main() -> int:
             check=True,
         )
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run(

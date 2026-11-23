@@ -40,7 +40,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 import wayland_test as w  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 ESP = os.path.join(BUILD, "efi-fat.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
@@ -56,7 +56,7 @@ LOG = os.path.join(BUILD, "gtk-test.log")
 HOST_LOG = os.path.join(BUILD, "gtk-host.log")
 
 # The shipped compositor opens this absolute path, both in the guest (where
-# the test stages it into FerrumFS) and on the host.  A host baseline is only
+# the test stages it into FFS2) and on the host.  A host baseline is only
 # possible when the same path is already present; the test never creates
 # /disk or edits user/wayland.
 HOST_KEYMAP = "/disk/share/xkb/us.xkb"
@@ -267,7 +267,7 @@ def stage_fs(work: str) -> str:
     require(HOSTFS, "run make hostfs")
     require(SHIPPED, "run make first")
     require(XKB_KEYMAP, "tests/gtk/fixtures/us.xkb is missing")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     entries: list[tuple[str, str]] = []
 
@@ -279,7 +279,7 @@ def stage_fs(work: str) -> str:
         for src, dst in runtime_deps(elf):
             entries.append((src, dst))
 
-    # The probes and the shipped compositor live in the persistent FerrumFS,
+    # The probes and the shipped compositor live in the persistent FFS2,
     # mounted as /disk in the guest.  hostfs paths are partition-root paths,
     # so these are /fonts/... not /disk/fonts/...
     #
@@ -330,7 +330,7 @@ def stage_fs(work: str) -> str:
         n += 1
         if n % 75 == 0:
             out(f"  staged {n} files...")
-    out(f"  staged {n} files into FerrumFS")
+    out(f"  staged {n} files into FFS2")
     return fs
 
 

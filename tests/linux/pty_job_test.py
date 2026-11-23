@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FerrumOS controlling-terminal / job-control gate (static glibc probe).
 
-Builds tests/linux/pty_job_probe.c, injects it into a copy of the FerrumFS
+Builds tests/linux/pty_job_probe.c, injects it into a copy of the FFS2
 image, boots the BIOS image under QEMU (TCG) and runs `linux /disk/bin/ptyjob`.
 
 The probe's parent creates a PTY with forkpty(); the child is the session
@@ -27,7 +27,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-ptyjob.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "pty_job_probe.c")
@@ -182,7 +182,7 @@ def main() -> int:
             check=True,
         )
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run(

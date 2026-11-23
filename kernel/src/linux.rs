@@ -15326,7 +15326,6 @@ fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i6
     match fstype {
         b"" | b"auto" | b"none" => Ok(None),
         b"ferrumfs2" | b"ffs2" => Ok(Some(crate::mount::FsKind::FerrumFs2)),
-        b"ferrumfs" | b"ferrum" => Ok(Some(crate::mount::FsKind::FerrumFs)),
         b"fat32" | b"vfat" | b"fat" => Ok(Some(crate::mount::FsKind::Fat32)),
         _ => Err(ENODEV as i64),
     }

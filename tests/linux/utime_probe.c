@@ -6,7 +6,7 @@
  *   - utimensat(2) sets exact atime/mtime seconds (nanoseconds are not stored);
  *   - futimens(2), including UTIME_OMIT/UTIME_NOW, updates the right field;
  *   - statx(2) maps atime/mtime/ctime into the x86_64 statx layout;
- *   - a FerrumFS1 (/disk) file keeps its timestamp across close/re-stat;
+ *   - a FerrumFS2 (/disk) file keeps its timestamp across close/re-stat;
  *   - an optional mounted FFS2 (/mnt/ffs) and FAT32 (/mnt/fat) follow their
  *     documented timestamp mappings;
  *   - ENOENT and a bad user times pointer return the expected errno.
@@ -326,9 +326,9 @@ int main(void) {
         }
     }
 
-    /* 7. Persistent FerrumFS1: write, set, close, reopen and re-stat.
-     * FerrumFS1 stores only mtime, so use one value for both arguments and
-     * verify that stat mirrors it into atime/ctime. */
+    /* 7. Persistent FerrumFS2: write, set, close, reopen and re-stat.
+     * FFS2 stores atime/mtime/ctime; futimens sets atime+mtime and the
+     * kernel records a fresh ctime. */
     fresh_file("/disk/utime-disk", "DISK");
     {
         int fd = open("/disk/utime-disk", O_RDWR);
@@ -345,12 +345,12 @@ int main(void) {
             close(fd);
             if (stat_path("/disk/utime-disk", &st) == 0) {
                 check_times("UTIME-DISK", &st, FIXED_MTIME, FIXED_MTIME);
-                if (st.st_atime != st.st_mtime || st.st_ctime != st.st_mtime)
+                if (st.st_ctime == 0 || st.st_ctime < FIXED_MTIME)
                     fail("UTIME-DISK",
-                         "FerrumFS1 must mirror mtime into atime/ctime");
+                         "FFS2 must persist a post-set ctime");
                 else
-                    printf("UTIME-DISK-OK mtime=%ld (mirrored to atime/ctime)\n",
-                           (long)st.st_mtime);
+                    printf("UTIME-DISK-OK mtime=%ld ctime=%ld\n",
+                           (long)st.st_mtime, (long)st.st_ctime);
             }
         }
     }

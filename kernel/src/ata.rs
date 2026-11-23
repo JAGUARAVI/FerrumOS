@@ -15,7 +15,6 @@
 //! comfortably.
 
 use crate::block::Deadline;
-use crate::ferrumfs::{BlockDevice, BlockError, BLOCK_SIZE};
 use crate::io::{inb, io_wait, outb};
 use crate::sync::SpinLock;
 use core::arch::asm;
@@ -801,86 +800,3 @@ fn parse_mbr(mbr: &[u8; SECTOR_SIZE], ty: u8) -> Option<(u32, u32)> {
     None
 }
 
-/// Adapt a partition of an [`Ata`] drive to FerrumFS's 4096-byte block
-/// interface (eight 512-byte sectors per block).
-pub struct AtaBlockDevice<'a> {
-    ata: &'a Ata,
-    start_lba: u32,
-    blocks: u32,
-}
-
-impl<'a> AtaBlockDevice<'a> {
-    pub fn new(ata: &'a Ata, start_lba: u32, sectors: u32) -> Option<Self> {
-        if !ata.is_present() || sectors < 8 {
-            return None;
-        }
-        let blocks = sectors / 8;
-        let end = start_lba.checked_add(blocks.checked_mul(8)?)?;
-        if end > ata.sector_count() || end > LBA28_MAX {
-            return None;
-        }
-        Some(AtaBlockDevice {
-            ata,
-            start_lba,
-            blocks,
-        })
-    }
-
-    /// Find the first MBR partition of `ty` and wrap it.
-    pub fn from_partition(ata: &'a Ata, ty: u8) -> Option<Self> {
-        let (start, sectors) = ata.find_partition(ty)?;
-        Self::new(ata, start, sectors)
-    }
-
-    pub fn blocks(&self) -> u32 {
-        self.blocks
-    }
-
-    pub fn start_lba(&self) -> u32 {
-        self.start_lba
-    }
-}
-
-impl BlockDevice for AtaBlockDevice<'_> {
-    fn block_count(&mut self) -> u64 {
-        self.blocks as u64
-    }
-
-    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.blocks as u64 {
-            return Err(BlockError::OutOfRange);
-        }
-        let start = self
-            .start_lba
-            .checked_add((lba as u32).checked_mul(8).ok_or(BlockError::OutOfRange)?)
-            .ok_or(BlockError::OutOfRange)?;
-        self.ata
-            .read_sectors(start, 8, &mut buf[..])
-            .map_err(map_ata_error)
-    }
-
-    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), BlockError> {
-        if lba >= self.blocks as u64 {
-            return Err(BlockError::OutOfRange);
-        }
-        let start = self
-            .start_lba
-            .checked_add((lba as u32).checked_mul(8).ok_or(BlockError::OutOfRange)?)
-            .ok_or(BlockError::OutOfRange)?;
-        self.ata
-            .write_sectors(start, 8, &buf[..])
-            .map_err(map_ata_error)
-    }
-
-    fn flush(&mut self) -> Result<(), BlockError> {
-        self.ata.flush().map_err(map_ata_error)
-    }
-}
-
-#[inline]
-fn map_ata_error(e: AtaError) -> BlockError {
-    match e {
-        AtaError::OutOfRange | AtaError::BadRequest => BlockError::OutOfRange,
-        _ => BlockError::Io,
-    }
-}

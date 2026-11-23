@@ -2408,38 +2408,17 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Boot-time mounts: FerrumFS at `/disk` and the FAT32 ESP read-only at
+/// Boot-time mounts: FerrumFS2 at `/disk` and the FAT32 ESP read-only at
 /// `/esp` when those partitions exist.  Returns true when at least one mount
 /// succeeded.
 pub unsafe fn mount_boot() -> bool {
     crate::block::init();
     let mut any = false;
-    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUMFS) {
-        // Partition type 0x99 marks the data partition; the on-disk magic
-        // decides whether it is FerrumFS1 or FerrumFS2.  The normal build
-        // produces FFS2, while explicit FerrumFS1 images remain mountable.
+    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUM) {
+        // Partition type 0x99 marks the data partition; FerrumFS2 is the only
+        // supported data filesystem.
         let kind = mount::probe_kind(vol);
         match kind {
-            Some(FsKind::FerrumFs) => {
-                match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true, None) {
-                    Ok(m) => {
-                        any = true;
-                        let s = mount::summary(m);
-                        let (free_i, _) = mount::free_inodes(m).unwrap_or((0, 0));
-                        if let Some(s) = s {
-                            crate::kprintln!(
-                                "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
-                                s.total_bytes / 1024 / 1024,
-                                s.free_bytes / crate::ferrumfs::BLOCK_SIZE as u64,
-                                free_i
-                            );
-                        } else {
-                            crate::kprintln!("  disk: FerrumFS mounted at /disk");
-                        }
-                    }
-                    Err(e) => crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e),
-                }
-            }
             Some(FsKind::FerrumFs2) => {
                 match mount_volume(vol, "/disk", Some(FsKind::FerrumFs2), true, None) {
                     Ok(m) => {
@@ -2464,7 +2443,7 @@ pub unsafe fn mount_boot() -> bool {
             None => crate::kprintln!("  disk: type 0x99 partition has no recognised filesystem"),
         }
     } else {
-        crate::kprintln!("  disk: no FerrumFS partition (type 0x99)");
+        crate::kprintln!("  disk: no FerrumFS2 partition (type 0x99)");
     }
     if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FAT) {
         if mount::probe_kind(vol) != Some(FsKind::Fat32) {

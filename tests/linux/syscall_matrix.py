@@ -95,7 +95,7 @@ NOTES = {
     "futex_wake": "not implemented (legacy futex only)",
     "futex_wait": "not implemented (legacy futex only)",
     "futex_requeue": "not implemented (legacy futex only)",
-    "mount": "block-device mount(2) subset: FerrumFS1/FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree",
+    "mount": "block-device mount(2) subset: FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree",
     "umount2": "flags 0 only; private namespaces may hide instead of detach while another namespace references the mount",
     "unshare": "CLONE_NEWNS/NEWUTS/NEWPID/NEWIPC; no user/net/cgroup/time namespaces; CLONE_NEWPID affects children only",
     "setns": "root only; mount/UTS/IPC switch the caller, PID sets the child namespace; synthetic nsfs fds are a bounded static table",

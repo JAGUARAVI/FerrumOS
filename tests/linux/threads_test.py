@@ -2,7 +2,7 @@
 """End-to-end pthread test for the FerrumOS Linux x86_64 ABI.
 
 Builds a static glibc binary from tests/linux/pthreads.c, injects it into a
-copy of the FerrumFS image, boots the BIOS disk image under QEMU (TCG) and
+copy of the FFS2 image, boots the BIOS disk image under QEMU (TCG) and
 runs `linux /disk/bin/pthreads`.  The program creates four threads that share
 an address space and fds through clone(2), synchronise with a pthread
 mutex/condvar (futex), atomically increment a counter 10000 times each, and
@@ -28,7 +28,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-threads.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "pthreads.c")
@@ -146,7 +146,7 @@ def main() -> int:
             check=True,
         )
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run(

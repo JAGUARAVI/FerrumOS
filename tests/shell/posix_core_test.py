@@ -6,7 +6,7 @@ native syscall table) and through dash as a Linux-ABI oracle, comparing stdout
 and exit status.  Also proves real native pipelines/redirections with
 `/bin/shtool`, argv/envp passing (SYS_SPAWN_EX) and dup2.
 
-The FerrumFS image is a copy of build/ferrum-bios.img with:
+The FFS2 image is a copy of build/ferrum-bios.img with:
   * tests/shell/*.sh                    -> /disk/shell/*.sh
   * host dash + ld-linux + libc         -> /disk/bin/dash, /disk/lib64, /disk/lib
   * /bin/sh and /bin/shtool are in the embedded initrd already.

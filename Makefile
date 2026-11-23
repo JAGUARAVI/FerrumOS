@@ -21,9 +21,8 @@ STAGE1       := $(BUILD)/stage1.bin
 STAGE2       := $(BUILD)/stage2.bin
 UEFI_LOADER  := boot/uefi/BOOTX64.EFI
 ESP_IMG      := $(BUILD)/efi-fat.img
-FS_IMG       := $(BUILD)/ferrumfs.img
-# Default data partition: FerrumFS2 (format version 2).  FS_IMG above stays a
-# FerrumFS1 fixture for explicit FerrumFS1 tests and hostfs.
+# Data partition: FerrumFS2 (format version 2).  There is no other
+# on-disk data format; tests and hostfs all use this image.
 FFS2_IMG     := $(BUILD)/ffs2.img
 BIOS_IMG     := $(BUILD)/ferrum-bios.img
 UEFI_IMG     := $(BUILD)/ferrum-uefi.img
@@ -114,7 +113,7 @@ all: image
 	@echo "  boot: make run        (BIOS)"
 	@echo "        make run-uefi   (UEFI)"
 
-image: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) $(FFS2_IMG)
+image: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG)
 
 # ---- userland and initrd -------------------------------------------------
 # user/build.sh compiles user/programs/*.rs into build/user/*.elf and validates
@@ -200,12 +199,7 @@ uefi: $(UEFI_LOADER)
 # The normal build puts FerrumFS2 in MBR partition 2 (type 0x99).  It is
 # written at LBA 135168 (66 MiB); the 64 MiB ESP and the 512 MiB hybrid image
 # leave room for a 384 MiB data partition.  mkdisk copies payloads sparsely,
-# so the images stay small on disk.
-#
-# `ferrumfs.img` is retained as a FerrumFS1 fixture: hostfs (which embeds
-# kernel/src/ferrumfs.rs verbatim) and the explicit FerrumFS1 tests use it.
-# The disk images never reference it; they carry FFS2 unless a test rebuilds
-# them with tools/mkdisk.py --fs.
+# so the images stay small on disk.  FerrumFS2 is the only data format.
 
 $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.rs) \
                      $(wildcard ffs2/writer/src/*.rs) $(wildcard ffs2/reader/src/*.rs) \
@@ -231,14 +225,8 @@ ffs2-inspect: $(FFS2_IMG) ffs2-tools
 	@ffs2/bin/ffs2-read --image $(FFS2_IMG) ls /
 	@ffs2/bin/fsck.ffs2 --check --image $(FFS2_IMG)
 
-$(FS_IMG): tools/mkfs.py $(HOSTFS_BIN) $(JS_ELF)
-	@mkdir -p $(BUILD)
-	@echo "[5c/7] FerrumFS1 fixture ($(FS_MB) MiB) + /disk/bin/js"
-	@python3 tools/mkfs.py $@ --size-mb $(FS_MB)
-	@$(HOSTFS_BIN) --image $@ --put $(JS_ELF) /bin/js
-
-fs: $(FS_IMG) $(FFS2_IMG)
-	@python3 tools/mkfs.py $(FS_IMG) --size-mb $(FS_MB) --self-test
+fs: $(FFS2_IMG)
+	@$(HOSTFS_BIN) --image $(FFS2_IMG) --check
 
 # ---- FAT32 ESP -----------------------------------------------------------
 # 64 MiB FAT32 image with the UEFI loader and the kernel.  The same ESP is
@@ -270,7 +258,7 @@ esp: $(ESP_IMG)
 # LBA 2048 FAT32 ESP (type 0xEF, bootable), LBA 135168 FFS2 data (type 0x99).
 # Both carry the ESP so either one boots on BIOS and UEFI firmware.
 
-$(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG) $(FS_IMG)
+$(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG)
 	@echo "[7/7] BIOS disk image"
 	@set -eu; python3 tools/mkdisk.py \
 	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
@@ -278,7 +266,7 @@ $(BIOS_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG) $(FS_IMG)
 	@set -eu; python3 tests/net/fix_layout.py \
 	    --image "$@" --kernel "$(KERNEL_BIN)" --esp "$(ESP_IMG)" --size-mb "$(DISK_MB)"
 
-$(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG) $(FS_IMG)
+$(UEFI_IMG): $(BOOT_STAMP) $(KERNEL_BIN) $(ESP_IMG) $(FFS2_IMG)
 	@echo "[7/7] UEFI disk image"
 	@set -eu; python3 tools/mkdisk.py \
 	    --stage1 "$(STAGE1)" --stage2 "$(STAGE2)" --kernel "$(KERNEL_BIN)" \
@@ -458,14 +446,14 @@ test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== minimal wl_shm Wayland compositor (q35, virtio-gpu-pci, QMP)"
 	@set -eu; python3 tests/wayland/wayland_test.py
 
-test-libwayland: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
+test-libwayland: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@echo "== real libwayland-client wl_shm test (G7 M1, q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/libwayland_test.py
 
 # Native-ABI compositor: int 0x80 AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev/poll
 # serving both a native Rust wire client and the real libwayland-client, plus
 # the no-DRM headless fallback.  BIOS only (q35, virtio-gpu, virtio-tablet).
-test-wayland-native: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+test-wayland-native: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/native_test.py
 
@@ -473,7 +461,7 @@ test-wayland-native: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLI
 # toolkit/shell client and the default Ferrum Nocturne theme.  QMP pixels
 # prove palette, rounded ARGB chrome, workspace pills, launcher/dock, focus,
 # drag and close; a no-DRM boot proves the fallback.
-test-desktop: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
+test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
 
@@ -487,7 +475,7 @@ $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
 # /disk/share/xkb/us.xkb keymap exists and the host DRM node is not writable;
 # otherwise it is skipped with a reason.  The kernel brk/ld.so guard is real,
 # so no malloc workaround is used.
-test-gtk: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) $(ESP_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
+test-gtk: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) $(ESP_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
 	@echo "== GTK3/GTK4 on the Linux ABI against the shipped compositor (BIOS/UEFI, QMP)"
 	@set -eu; python3 tests/gtk/gtk_test.py
 
@@ -500,7 +488,7 @@ $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLIENT_ELF): $
 	@test -f $@
 
 # Native D-Bus M1 broker, CLI, demo service and protocol selftest.
-test-dbus: $(BIOS_IMG) $(FS_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF) $(HOSTFS_BIN)
+test-dbus: $(BIOS_IMG) $(FFS2_IMG) $(DBUSD_ELF) $(DBUS_ELF) $(DBUS_DEMO_ELF) $(DBUS_SELFTEST_ELF) $(HOSTFS_BIN)
 	@echo "== native D-Bus M1 (q35, BIOS + UEFI serial)"
 	@set -eu; python3 tests/dbus/dbus_test.py
 
@@ -522,7 +510,9 @@ test-security: $(BIOS_IMG) $(HOSTFS_BIN)
 
 hostfs: $(HOSTFS_BIN)
 
-$(HOSTFS_BIN): hostfs/src/main.rs hostfs/Cargo.toml $(KERNEL_DIR)/src/ferrumfs.rs
+$(HOSTFS_BIN): hostfs/src/main.rs hostfs/Cargo.toml \
+                $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/writer/src/*.rs) \
+                $(wildcard ffs2/fsck/src/*.rs) ffs2/Cargo.toml
 	@set -eu; cd hostfs && cargo build --release
 
 # Native Boa runtime: M0 language, M1 CLI/file/promises, M2 timers/fetch/storage.
@@ -587,7 +577,7 @@ bench-pipe: $(BIOS_IMG)
 # Native ABI M1: vDSO v2 clock + SYS_READV/SYS_WRITEV correctness and
 # matched before/after probe.  Set BASE_KERNEL=/path/to/pre-m1/kernel.bin to
 # also boot the baseline and print the two-kernel table.
-test-abi-perf: $(BIOS_IMG) $(FS_IMG) hostfs
+test-abi-perf: $(BIOS_IMG) $(FFS2_IMG) hostfs
 	@echo "== native ABI M1: vDSO clock + readv/writev (BIOS, TCG)"
 	@set -eu; python3 tests/abi/abi_perf_test.py --no-build \
 	    --tag $${ABI_PERF_TAG:-current} \
@@ -729,10 +719,7 @@ test-usb3: $(BIOS_IMG)
 	    --image $(BIOS_IMG) --log $(BUILD)/usb3.log
 
 test-fs: $(BIOS_IMG) hostfs ffs2-tools
-	@echo "== FerrumFS large-file persistence test (pc/IDE)"
-	@set -eu; python3 tests/fs/hostfs_large_test.py
-	@set -eu; python3 tests/fs/persistence_test.py
-	@echo "== native symlink + hard-link test (memfs/FerrumFS1/FFS2)"
+	@echo "== native symlink + hard-link test (memfs/FFS2)"
 	@set -eu; python3 tests/fs/links_test.py
 	@echo "== multi-filesystem mount + FAT32 test (pc/IDE)"
 	@set -eu; python3 tests/fs/mount_fat_test.py
@@ -785,7 +772,7 @@ test-4kn: $(BIOS_IMG) ffs2-tools
 	@echo "== 4Kn logical-sector GPT/MBR + FAT32/FFS2 test (q35 NVMe)"
 	@set -eu; python3 tests/fs/4kn_test.py
 
-test-pkg: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) hostfs
+test-pkg: $(BIOS_IMG) $(UEFI_IMG) $(FFS2_IMG) hostfs
 	@echo "== native pkg manager: .fpkg format, install/list/info/remove (BIOS+UEFI)"
 	@set -eu; python3 tests/pkg/pkg_test.py
 
@@ -922,7 +909,7 @@ help:
 	@echo "  make test-virtio-net virtio 1.0 modern net DHCP/ping/HTTP (BIOS+UEFI)"
 	@echo "  make test-virtio     both virtio driver suites"
 	@echo "  make test-ipv6     IPv6 ::1 ICMPv6/UDP/TCP + AF_INET6 sockets"
-	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
+	@echo "  make test-fs       FFS2 link/mount/FAT32 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
 	@echo "  make test-largefile FerrumFS2 >256 MiB file + snapshot COW/delete test"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
@@ -983,4 +970,4 @@ help:
 	@echo "  make distclean     also remove kernel/target and build/"
 	@echo
 	@echo "Variables: QEMU=$(QEMU)  DISK_MB=$(DISK_MB)  ESP_MB=$(ESP_MB)  FS_MB=$(FS_MB)"
-	@echo "Default /disk: FerrumFS2 ($(FFS2_IMG)); FerrumFS1 fixture: $(FS_IMG)"
+	@echo "Default /disk: FerrumFS2 ($(FFS2_IMG)); no other data format"

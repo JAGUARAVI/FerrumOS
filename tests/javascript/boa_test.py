@@ -10,7 +10,7 @@ The test has three stages:
    destructuring, spread, optional chaining, nullish coalescing, `.at`,
    `Object.hasOwn`, Map/Set, BigInt, RegExp, JSON, generators and async/await
    plus ES2023/2024 extras, and prints `BOA-ES2024-OK`;
-3. copy the binary and script into a temporary 16 MiB FerrumFS image, boot the
+3. copy the binary and script into a temporary 16 MiB FFS2 image, boot the
    BIOS image and run `linux /disk/bin/boa-js`, asserting the same marker and
    a zero exit status on the FerrumOS serial console.
 
@@ -38,10 +38,10 @@ PROJECT = os.path.join(ROOT, "compat", "boa")
 BINARY = os.path.join(PROJECT, "target", "x86_64-unknown-linux-gnu", "release", "boa-js")
 SCRIPT = os.path.join(PROJECT, "modern.js")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "boa-js.log")
-FS_LIMIT = 4_243_456  # 1036 * 4096: FerrumFS 12 direct + 1024 indirect blocks
+FS_LIMIT = 4_243_456  # 1036 * 4096: FFS2 12 direct + 1024 indirect blocks
 
 
 class Qemu:
@@ -124,7 +124,7 @@ def build_binary(log: list[str]) -> bool:
     env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
     # The release profile uses panic="immediate-abort" (Rust 1.100's real
     # panic strategy) and build-std, which keeps the static glibc binary under
-    # FerrumFS's 4,243,456-byte per-file limit.  Both need the unstable cargo
+    # FFS2's 4,243,456-byte per-file limit.  Both need the unstable cargo
     # flags; on stable Rust that means RUSTC_BOOTSTRAP=1.
     env["RUSTC_BOOTSTRAP"] = "1"
     env.pop("RUSTFLAGS", None)  # flags live in .cargo/config.toml
@@ -188,7 +188,7 @@ def build_hostfs() -> str:
 def guest_run(log: list[str], failures: list[str]) -> None:
     work = tempfile.mkdtemp(prefix="ferrum-boa-work-")
     try:
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         for host, guest in ((BINARY, "/bin/boa-js"), (SCRIPT, "/modern.js")):
@@ -304,7 +304,7 @@ def main() -> int:
         failures.append(f"boa-js is not statically linked: {file_out}")
     if size > FS_LIMIT:
         failures.append(
-            f"boa-js {size} bytes exceeds the FerrumFS per-file limit {FS_LIMIT}"
+            f"boa-js {size} bytes exceeds the FFS2 per-file limit {FS_LIMIT}"
         )
 
     host_runs(log, failures)

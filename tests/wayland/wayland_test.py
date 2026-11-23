@@ -3,7 +3,7 @@
 
 Boots a copy of the BIOS image with q35 + virtio-gpu-pci + virtio-tablet-pci,
 injects the static Linux-ABI `wayland` compositor and the hand-written
-`wl_shm` wire client into FerrumFS, then proves:
+`wl_shm` wire client into FFS2, then proves:
 
   * registry globals, sync callbacks and xdg configure/ack;
   * memfd + SCM_RIGHTS shm pool import, ARGB8888 buffer validation and
@@ -45,7 +45,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -337,7 +337,7 @@ def make_disk(work: str) -> str:
     for path in (FS_BASE, COMPOSITOR, CLIENT, KERNEL, STAGE1, STAGE2):
         if not os.path.exists(path):
             raise Fail(f"missing build artifact {path}; run make test-wayland")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
     for src, dst in ((COMPOSITOR, "/bin/wayland"), (CLIENT, "/bin/wlclient")):

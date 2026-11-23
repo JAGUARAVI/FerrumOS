@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""VFS rename test: memfs + FerrumFS shell `mv` and native SYS_RENAME.
+"""VFS rename test: memfs + FFS2 shell `mv` and native SYS_RENAME.
 
 Boots a copy of the standard BIOS image, renames files and directories in
-``/tmp`` (heap-backed memfs) and ``/disk`` (FerrumFS1), runs a native
+``/tmp`` (heap-backed memfs) and ``/disk`` (FerrumFS2), runs a native
 ``/bin/renameprobe`` that exercises SYS_RENAME directly, then reboots the same
-image and reads everything back.  The FerrumFS partition is extracted for
+image and reads everything back.  The FerrumFS2 partition is extracted for
 ``hostfs --get`` so the on-disk directory entries are checked independently.
 
 Evidence goes to ``build/fs-rename.log``.
@@ -26,7 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 IMAGE = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -65,7 +65,7 @@ def fs_partition(image: str):
         if mbr[off + 4] == 0x99:
             lba, sectors = struct.unpack_from("<II", mbr, off + 8)
             return lba, sectors
-    raise RuntimeError("no FerrumFS partition (type 0x99)")
+    raise RuntimeError("no FFS2 partition (type 0x99)")
 
 
 def extract_fs(image: str, out: str) -> None:
@@ -77,7 +77,7 @@ def extract_fs(image: str, out: str) -> None:
         while remaining:
             chunk = fin.read(min(1024 * 1024, remaining))
             if not chunk:
-                raise RuntimeError("short read while extracting FerrumFS")
+                raise RuntimeError("short read while extracting FFS2")
             if any(chunk):
                 fout.write(chunk)
             else:
@@ -87,7 +87,7 @@ def extract_fs(image: str, out: str) -> None:
 
 
 def build_disk(fs_image: str, out: str) -> None:
-    """Build a 512 MiB BIOS image around the FerrumFS1 fixture."""
+    """Build a 512 MiB BIOS image around the FFS2 fixture."""
     for path in (KERNEL, STAGE1, STAGE2, ESP):
         if not os.path.exists(path):
             raise RuntimeError(f"missing {path}; run `make` first")
@@ -191,7 +191,7 @@ def main() -> int:
 
     workdir = tempfile.mkdtemp(prefix="ferrum-rename-work-")
     work_image = os.path.join(workdir, "disk.img")
-    raw_out = os.path.join(workdir, "ferrumfs.img")
+    raw_out = os.path.join(workdir, "ffs2.img")
     notes: list[str] = []
     failures: list[str] = []
     try:
@@ -208,7 +208,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS mounted" not in boot:
+            if "FFS2 mounted" not in boot:
                 failures.append("boot 1 did not mount /disk")
 
             # ---- memfs /tmp -------------------------------------------------
@@ -221,13 +221,13 @@ def main() -> int:
             check(q, "mv /tmp/shell-new /tmp/shell-new2", ["mv:"])
             check(q, "cat /tmp/shell-new2", ["memfs-rename-ok"])
 
-            # ---- FerrumFS same-directory -----------------------------------
+            # ---- FFS2 same-directory -----------------------------------
             check(q, "write /disk/rn-old.txt ferrum-rename-ok", ["write:"])
             check(q, "mv /disk/rn-old.txt /disk/rn-new.txt", ["mv:"])
             check(q, "cat /disk/rn-new.txt", ["ferrum-rename-ok"])
             out = strip(q.send("ls /disk", 60))
             if "rn-old.txt" in out:
-                failures.append("FerrumFS old name still listed")
+                failures.append("FFS2 old name still listed")
 
             # ---- cross-directory file move -------------------------------
             check(q, "mkdir /disk/rndir", ["mkdir:"])
@@ -256,14 +256,14 @@ def main() -> int:
         finally:
             q.stop()
 
-        # ---- host-side verification of the FerrumFS directory entries ----
+        # ---- host-side verification of the FFS2 directory entries ----
         extract_fs(work_image, raw_out)
         for guest, want in (
             ("/rn-new.txt", b"ferrum-rename-ok\n"),
             ("/rndir/moved.txt", b"move-data\n"),
             ("/dirB/f.txt", b"dir-inner\n"),
             ("/one.txt", b"two\n"),
-            ("/renameprobe-new.txt", b"rename-ferrumfs-ok"),
+            ("/renameprobe-new.txt", b"rename-ffs2-ok"),
         ):
             host = os.path.join(workdir, "got-" + guest.replace("/", "_"))
             r = subprocess.run(
@@ -277,20 +277,20 @@ def main() -> int:
                 got = f.read()
             if got != want:
                 failures.append(f"hostfs {guest}: {got!r} != {want!r}")
-        notes.append("hostfs read every renamed path from the FerrumFS image")
+        notes.append("hostfs read every renamed path from the FerrumFS2 image")
 
         # ---- reboot the same image and read everything back --------------
         q = Qemu(work_image)
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS mounted" not in boot:
+            if "FFS2 mounted" not in boot:
                 failures.append("boot 2 did not mount /disk")
             check(q, "cat /disk/rn-new.txt", ["ferrum-rename-ok"])
             check(q, "cat /disk/rndir/moved.txt", ["move-data"])
             check(q, "cat /disk/dirB/f.txt", ["dir-inner"])
             check(q, "cat /disk/one.txt", ["two"])
-            check(q, "cat /disk/renameprobe-new.txt", ["rename-ferrumfs-ok"])
+            check(q, "cat /disk/renameprobe-new.txt", ["rename-ffs2-ok"])
             q.shutdown()
         finally:
             q.stop()
@@ -315,7 +315,7 @@ def main() -> int:
         print("  RESULT: FAIL")
         print(f"  log: {LOG}")
         return 1
-    print("  PASS memfs + FerrumFS mv (same-dir, cross-dir, directory, replace)")
+    print("  PASS memfs + FFS2 mv (same-dir, cross-dir, directory, replace)")
     print("  PASS native SYS_RENAME and hostfs/reboot verification")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")

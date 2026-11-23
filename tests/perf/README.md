@@ -39,7 +39,7 @@ the full 3x run.
 ## Fast-path benchmark (`run_fast.py`)
 
 `run_fast.py` is the entry-point microbenchmark for ABI v2. It injects three
-binaries into a copy of the FerrumFS image:
+binaries into a copy of the FFS2 image:
 
 * `/bin/native-fast-bench` (`native_fast_bench.rs`) - the real v2 userland
   wrappers (vDSO `getpid`/`getppid`/`uptime`/`ticks`), the raw `syscall`
@@ -126,7 +126,7 @@ shared, so use the paired ratio and the range, not a single absolute sample.
 
 * QEMU TCG only on this machine; cycles are guest TSC ticks, not real CPU
   cycles.
-* `/disk` probes are FerrumFS + ATA PIO bound (tens of ms per write sync under
+* `/disk` probes are FFS2 + ATA PIO bound (tens of ms per write sync under
   TCG) and use small iteration counts. `/tmp` probes are heap-backed and carry
   the high counts.
 * The native ABI has no fd write for regular files; native write rows use

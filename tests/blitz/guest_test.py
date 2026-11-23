@@ -8,8 +8,8 @@ This is the runtime half of the Blitz prototype:
     ~13.4 MiB PT_LOAD span cannot fit the 4..16 MiB Linux low window, so the
     ld.so high-arena dlopen path is the only Linux-ABI option.
   * The test injects the launcher, .so, host libc/libm/libgcc_s/ld.so, and
-    tests/blitz/fixture.html into a disposable FerrumFS image, boots QEMU, runs
-    the renderer, extracts `/blitz/out.ppm` from the FerrumFS partition and
+    tests/blitz/fixture.html into a disposable FFS2 image, boots QEMU, runs
+    the renderer, extracts `/blitz/out.ppm` from the FFS2 partition and
     compares it byte-for-byte with the host render.
 
 QEMU runs the FerrumOS kernel; there is no Linux kernel in the guest.
@@ -38,7 +38,7 @@ from blitz_common import (
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 
@@ -162,7 +162,7 @@ def ldd_deps(path: str) -> list[tuple[str, str]]:
 def prepare_disk(work: str, launcher: str, so: str, hostfs: str) -> str:
     if not os.path.exists(FS_BASE):
         raise RuntimeError(f"missing {FS_BASE}; run make")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
 
     puts: list[tuple[str, str]] = [
@@ -213,7 +213,7 @@ def ferrumfs_partition(disk: str) -> tuple[int, int]:
         if entry[4] == 0x99:
             lba, sectors = struct.unpack_from("<II", entry, 8)
             return lba * 512, sectors * 512
-    raise RuntimeError("no FerrumFS (type 0x99) partition in MBR")
+    raise RuntimeError("no FFS2 (type 0x99) partition in MBR")
 
 
 def extract_output(disk: str, work: str, hostfs: str) -> str:

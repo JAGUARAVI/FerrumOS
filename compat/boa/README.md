@@ -18,7 +18,7 @@ ES5-subset interpreter.
 | `.cargo/config.toml` | static + ET_EXEC link flags (`--image-base=0x400000`, lld ICF) |
 | `src/main.rs` | `-e CODE` / `FILE` / no-arg runner, native `print`, `run_jobs()` |
 | `modern.js` | ES2022/ES2023/ES2024 feature probe (prints `BOA-ES2024-OK`) |
-| `build.sh` | reproducible static build + FerrumFS size check |
+| `build.sh` | reproducible static build + FFS2 size check |
 | `../../tests/javascript/boa_test.py` | host + FerrumOS end-to-end test |
 
 ## Build
@@ -60,11 +60,11 @@ with the prebuilt std).  Incremental rebuilds are seconds.
 
 ### Why `build-std` and `panic = "immediate-abort"`
 
-The FerrumFS implementation in this tree has a **4,243,456-byte per-file
+The FFS2 implementation in this tree has a **4,243,456-byte per-file
 limit** (12 direct + 1024 indirect 4 KiB blocks).  A plain static Boa build is
 larger and static-PIE:
 
-| build | size | ELF | fits FerrumFS |
+| build | size | ELF | fits FFS2 |
 | --- | ---: | --- | --- |
 | default `crt-static` | 5,084,672 | static-pie, base 0 | no |
 | `relocation-model=static`, GNU ld | 4,718,112 | ET_EXEC, base 0x200000 | no (and wrong base) |
@@ -77,7 +77,7 @@ uses `-Wl,--image-base=0x400000`.  `panic=immediate-abort` also avoids Rust
 std's startup `MAP_FIXED` stack-guard page, which the FerrumOS mmap would
 reject outside its low/high arenas.
 
-If your tree has the newer 384 MiB FerrumFS with double-indirect blocks
+If your tree has the newer 384 MiB FFS2 with double-indirect blocks
 (256 MiB file limit), the simpler 4.7 MiB non-`build-std` binary is sufficient.
 
 ## Run
@@ -116,8 +116,8 @@ python3 tests/javascript/boa_test.py
 ```
 
 The test builds the binary, verifies it is statically linked and below the
-FerrumFS limit, runs the host `-e` and `modern.js` cases, creates a temporary
-16 MiB FerrumFS image, boots the BIOS image, and asserts:
+FFS2 limit, runs the host `-e` and `modern.js` cases, creates a temporary
+16 MiB FFS2 image, boots the BIOS image, and asserts:
 
 * `BOA-ES2024-OK` and `required-passed=14` on the FerrumOS serial console;
 * `boa-js result: 3` for the in-guest `1+2` script;
@@ -202,7 +202,7 @@ dynamic ET_EXEC, PIE, high mmap) — see `build/linux-abi.log`.
 **Recommendation**
 
 * **(a) Standalone JS runtime on FerrumOS:** QuickJS is the better default:
-  less than half the size, a much larger safety margin under FerrumFS limits,
+  less than half the size, a much larger safety margin under FFS2 limits,
   and a simpler build.  Boa is the better choice only when ES2022+ syntax is
   a hard requirement; it is proven to run there, but its 4.1 MiB image leaves
   only 126 KiB under the 4.05 MiB per-file cap in this tree.

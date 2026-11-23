@@ -2,7 +2,7 @@
 """End-to-end /dev devtmpfs + evdev test for FerrumOS.
 
 Boots the BIOS image with `virtio-tablet-pci`, injects a static glibc probe
-into a copy of the FerrumFS image, runs `linux /disk/bin/evdevprobe`, and
+into a copy of the FFS2 image, runs `linux /disk/bin/evdevprobe`, and
 drives real input through QMP `input-send-event` plus the HMP PS/2 fallback:
 
   * QMP key events -> PS/2 keyboard -> /dev/input/event0 (EV_KEY/EV_SYN)
@@ -27,7 +27,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-evdev.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "evdev_probe.c")
@@ -408,7 +408,7 @@ def main() -> int:
              SOURCE, "-o", probe],
             check=True,
         )
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/evdevprobe"],

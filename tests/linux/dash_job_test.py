@@ -2,7 +2,7 @@
 """FerrumOS interactive `dash -i` job-control test through a real PTY.
 
 Injects a static harness (tests/linux/dash_pty_job.c), the host's dynamic
-`dash` plus the in-tree ld.so/libc.so.6 and BusyBox `sleep` into a FerrumFS
+`dash` plus the in-tree ld.so/libc.so.6 and BusyBox `sleep` into a FFS2
 copy, boots the BIOS image and runs `linux /disk/bin/dashpty`.
 
 The harness creates a PTY, execve()s `dash -i` as the session leader and then
@@ -30,7 +30,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-dash-job.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "dash_pty_job.c")
@@ -143,7 +143,7 @@ def main() -> int:
             ["gcc", "-static", "-O2", "-no-pie", SOURCE, "-o", harness, "-lutil"],
             check=True,
         )
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         puts = [

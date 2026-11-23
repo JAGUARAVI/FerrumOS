@@ -24,6 +24,6 @@ browser's own ES5 interpreter is still what executes page `<script>` tags;
 the value proven here is that the Boa DOM serializer produces valid HTML that
 the browser lays out and paints.
 
-The browser test must use i440fx (`-M pc`) because `/disk` is the ATA/FerrumFS
+The browser test must use i440fx (`-M pc`) because `/disk` is the ATA/FFS2
 mount; the stock `make test-browser` harness stays on q35 and still passes
 unchanged.

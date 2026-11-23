@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native-ABI IPC/device gate (BIOS + UEFI).
 
-Builds a disposable FerrumFS image containing `/disk/bin/nativeabi`, boots it
+Builds a disposable FFS2 image containing `/disk/bin/nativeabi`, boots it
 with q35 + virtio-gpu-pci + virtio-tablet-pci, and runs the freestanding
 native probe.  The probe exercises only `int 0x80`/native `syscall`:
 
@@ -35,7 +35,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 PROBE = os.path.join(BUILD, "user", "nativeabi.elf")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")

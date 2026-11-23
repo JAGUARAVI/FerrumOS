@@ -3,7 +3,7 @@
 
 Builds two static glibc programs (tests/linux/process.c and
 tests/linux/exec_target.c), injects them plus a static BusyBox into a copy of
-the FerrumFS image, boots the BIOS disk image under QEMU (TCG) and drives the
+the FFS2 image, boots the BIOS disk image under QEMU (TCG) and drives the
 FerrumOS shell:
 
     linux /disk/bin/process /disk/bin/exec-target
@@ -34,7 +34,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-process.log")
 
@@ -154,7 +154,7 @@ def main() -> int:
             check=True,
         )
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         puts = [

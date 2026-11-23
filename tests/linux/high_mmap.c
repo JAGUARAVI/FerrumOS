@@ -41,7 +41,7 @@ int main(void) {
     }
     printf("HIGH-ANON-OK %p %llu\n", (void *)anon, sum);
 
-    /* 2 MiB of libc from FerrumFS, read-only and private. */
+    /* 2 MiB of libc from FFS2, read-only and private. */
     int fd = open("/disk/lib/libc.so.6", O_RDONLY);
     if (fd < 0) {
         perror("open /disk/lib/libc.so.6");

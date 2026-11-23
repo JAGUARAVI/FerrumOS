@@ -41,7 +41,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "drm-test.log")
 SOURCE = os.path.join(ROOT, "tests", "drm", "drm_probe.c")
@@ -263,7 +263,7 @@ def build_hostfs() -> str:
 
 
 def make_disk(work: str, probe: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
     subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/drmprobe"],
@@ -394,7 +394,7 @@ def run_fallback(disk: str, transcript: list) -> list:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep", action="store_true",
-                    help="keep the temporary FerrumFS/disk image")
+                    help="keep the temporary FFS2/disk image")
     args = ap.parse_args()
     for path in (BIOS, FS_BASE, KERNEL):
         if not os.path.exists(path):

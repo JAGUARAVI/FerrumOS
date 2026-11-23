@@ -8,7 +8,7 @@ shared objects in tests/plugins/.  A loadable builtin is a real `struct
 builtin` (`<name>_struct`), optionally with `<name>_builtin_load` /
 `<name>_builtin_unload` hooks, matching bash 5.x.
 
-The test boots a disposable FerrumFS image on the BIOS and UEFI paths.  QEMU
+The test boots a disposable FFS2 image on the BIOS and UEFI paths.  QEMU
 runs FerrumOS; there is no Linux kernel in the guest.
 """
 from __future__ import annotations
@@ -27,7 +27,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 PLUGIN_DIR = os.path.join(ROOT, "tests", "plugins")
@@ -202,7 +202,7 @@ def build_plugins(work: str) -> dict[str, str]:
 
 
 def prepare_disk(work: str, plugins: dict[str, str], hostfs: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     bash = host_bash()
     puts: list[tuple[str, str]] = [(bash, "/bin/bash")]

@@ -2,7 +2,7 @@
 """FerrumOS browser JavaScript end-to-end test.
 
 Boots a *copy* of build/ferrum-bios.img under QEMU/TCG, injects
-tests/browser/site/js.html into a copy of the FerrumFS partition with
+tests/browser/site/js.html into a copy of the FFS2 partition with
 hostfs --put, and opens file:///disk/js.html in /bin/browser.
 
 The page's inline script computes values, uses document.write() for visible
@@ -213,12 +213,12 @@ def find_fs_partition(disk: bytes):
             lba, sectors = struct.unpack_from("<II", disk, off + 8)
             if lba and sectors:
                 return lba, sectors
-    raise Fail("no FerrumFS (type 0x99) partition in the BIOS image")
+    raise Fail("no FFS2 (type 0x99) partition in the BIOS image")
 
 
 def inject_page(disk_path: str, host_page: str, work: str):
-    """Replace the FerrumFS partition payload with a copy containing /js.html."""
-    fs_base = os.path.join(BUILD, "ferrumfs.img")
+    """Replace the FFS2 partition payload with a copy containing /js.html."""
+    fs_base = os.path.join(BUILD, "ffs2.img")
     if not os.path.exists(fs_base):
         raise Fail(f"missing {fs_base}; run make")
     hostfs = build_hostfs()
@@ -230,7 +230,7 @@ def inject_page(disk_path: str, host_page: str, work: str):
     lba, sectors = find_fs_partition(disk)
     payload = open(fs, "rb").read()
     if len(payload) > sectors * 512:
-        raise Fail(f"FerrumFS payload {len(payload)} > partition {sectors * 512}")
+        raise Fail(f"FFS2 payload {len(payload)} > partition {sectors * 512}")
     off = lba * 512
     disk[off:off + len(payload)] = payload
     out = os.path.join(work, "disk.img")
@@ -254,7 +254,7 @@ class Session:
     def start(self, disk: str):
         a = self.args
         cmd = [
-            # i440fx: the ATA PIO driver finds the FerrumFS partition here.
+            # i440fx: the ATA PIO driver finds the FFS2 partition here.
             # (q35 may not expose the legacy primary IDE drive.)
             a.qemu, "-M", "pc", "-cpu", "max", "-m", "1024", "-smp", "1",
             "-display", "none", "-no-reboot",
@@ -352,9 +352,9 @@ def run(args) -> int:
 
     sess = Session(args)
     try:
-        note(f"injecting {page} into the FerrumFS partition")
+        note(f"injecting {page} into the FFS2 partition")
         disk, fs_lba = inject_page(os.path.abspath(args.image), page, sess.dir)
-        note(f"  disk: {disk} (FerrumFS at LBA {fs_lba})")
+        note(f"  disk: {disk} (FFS2 at LBA {fs_lba})")
         note(f"booting {args.image} (BIOS, TCG, no network)")
         sess.start(disk)
 
@@ -368,7 +368,7 @@ def run(args) -> int:
         load += sess.serial.read_until(b"\n", timeout=60)
         line = load.decode("latin-1", "replace").strip()
         note("browser log: " + line)
-        check(b"url=file:///disk/js.html" in load, "js.html loaded from the FerrumFS partition")
+        check(b"url=file:///disk/js.html" in load, "js.html loaded from the FFS2 partition")
         check(b"status=file" in load, "page rendered as a local file")
         check(b"title=" + EXPECTED_TITLE in load,
               f"document.title produced {EXPECTED_TITLE.decode()}")

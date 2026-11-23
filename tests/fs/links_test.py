@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native shell/VFS symlink + hard-link test (memfs, FerrumFS1, FFS2).
+"""Native shell/VFS symlink + hard-link test (memfs, FFS2).
 
 Boots a copy of the standard BIOS image and drives the native shell:
 
@@ -7,9 +7,9 @@ Boots a copy of the standard BIOS image and drives the native shell:
   * relative and absolute symlink targets;
   * hard links (`ln`) and `stat` link counts on /tmp and /disk;
   * unlink of one name keeps the other and its bytes;
-  * FerrumFS2 (when the host tools are available) gets the same checks plus
-    strict fsck and independent read-back of the link target;
-  * reboot persistence of a FerrumFS1/FerrumFS2 symlink.
+  * the second FFS2 volume gets long-target, snapshot and strict fsck
+    checks plus independent read-back of the link target;
+  * reboot persistence of an FFS2 symlink.
 
 Evidence is written to build/fs-links.log.
 """
@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 IMAGE = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -72,7 +72,7 @@ def fs_partition(image: str):
         if mbr[off + 4] == 0x99:
             lba, sectors = struct.unpack_from("<II", mbr, off + 8)
             return lba, sectors
-    raise RuntimeError("no FerrumFS partition (type 0x99)")
+    raise RuntimeError("no FFS2 partition (type 0x99)")
 
 
 def extract_fs(image: str, out: str) -> None:
@@ -84,7 +84,7 @@ def extract_fs(image: str, out: str) -> None:
         while remaining:
             chunk = fin.read(min(1024 * 1024, remaining))
             if not chunk:
-                raise RuntimeError("short read while extracting FerrumFS")
+                raise RuntimeError("short read while extracting FFS2")
             if any(chunk):
                 fout.write(chunk)
             else:
@@ -94,12 +94,7 @@ def extract_fs(image: str, out: str) -> None:
 
 
 def build_disk(fs_image: str, out: str) -> None:
-    """Build a 512 MiB BIOS image around an explicit FerrumFS1 payload.
-
-    The default `ferrum-bios.img` now carries FerrumFS2 in partition 2.  This
-    test deliberately exercises the FerrumFS1 link semantics, so it rebuilds
-    the disk around the hostfs-editable `build/ferrumfs.img` fixture.
-    """
+    """Build a 512 MiB BIOS image around the hostfs-editable FFS2 fixture."""
     for path in (KERNEL, STAGE1, STAGE2, ESP):
         if not os.path.exists(path):
             raise RuntimeError(f"missing {path}; run `make` first")
@@ -213,7 +208,7 @@ def main() -> int:
 
     work = tempfile.mkdtemp(prefix="ferrum-links-work-")
     work_image = os.path.join(work, "disk.img")
-    raw_out = os.path.join(work, "ferrumfs.img")
+    raw_out = os.path.join(work, "ffs2.img")
     ffs2_img = os.path.join(work, "ffs2.img")
     notes: list[str] = []
     failures: list[str] = []
@@ -234,7 +229,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS mounted" not in boot:
+            if "FFS2 mounted" not in boot:
                 failures.append("boot 1 did not mount /disk")
 
             # ---- memfs /tmp ------------------------------------------------
@@ -248,7 +243,7 @@ def main() -> int:
             check(q, "rm /tmp/hard", ["rm:"])
             check(q, "stat /tmp/ltarget", ["links=1"])
 
-            # ---- FerrumFS1 -------------------------------------------------
+            # ---- FerrumFS2 (main /disk) -------------------------------------
             check(q, "write /disk/ltarget disk-link-data", ["write:"])
             check(q, "ln -s /disk/ltarget /disk/abslink", ["ln:"])
             check(q, "readlink /disk/abslink", ["/disk/ltarget"])
@@ -270,12 +265,12 @@ def main() -> int:
         finally:
             q.stop()
 
-        # ---- FerrumFS1 persistence across reboot -------------------------
+        # ---- FerrumFS2 persistence across reboot -------------------------
         q = Qemu(work_image)
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS mounted" not in boot:
+            if "FFS2 mounted" not in boot:
                 failures.append("boot 2 did not mount /disk")
             check(q, "readlink /disk/rellink", ["ltarget"])
             check(q, "cat /disk/rellink", ["shared-hard-bytes"])
@@ -286,7 +281,7 @@ def main() -> int:
         finally:
             q.stop()
 
-        # ---- hostfs sees the FerrumFS1 target ----------------------------
+        # ---- hostfs sees the FFS2 target ---------------------------------
         extract_fs(work_image, raw_out)
         host_out = os.path.join(work, "target-copy")
         r = subprocess.run([HOSTFS, "--image", raw_out, "--get", "/ltarget", host_out],
@@ -308,7 +303,7 @@ def main() -> int:
             if data != b"ltarget":
                 failures.append(f"hostfs symlink payload {data!r} != b'ltarget'")
             else:
-                notes.append("hostfs sees the FerrumFS1 symlink target payload")
+                notes.append("hostfs sees the FFS2 symlink target payload")
 
         # ---- FerrumFS2 symlink + hard link -------------------------------
         if have_ffs2:
@@ -406,8 +401,8 @@ def main() -> int:
         print(f"  log: {LOG}")
         return 1
     print("  PASS memfs symlink/readlink/ls -l/hard link")
-    print("  PASS FerrumFS1 symlink (absolute+relative), hard link, unlink, reboot")
-    print("  PASS FFS2 symlink/hard link + fsck.ffs2 + snapshot view")
+    print("  PASS FFS2 /disk symlink (absolute+relative), hard link, unlink, reboot")
+    print("  PASS second FFS2 volume: symlink/hard link + fsck.ffs2 + snapshot view")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

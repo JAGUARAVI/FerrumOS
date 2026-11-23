@@ -24,7 +24,6 @@ mod drm;
 mod elf;
 mod evdev;
 mod fat32;
-mod ferrumfs;
 mod ffs2;
 mod ffs2_rw;
 mod font;

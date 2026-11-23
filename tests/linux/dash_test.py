@@ -3,7 +3,7 @@
 
 Injects the host `/usr/bin/dash` (PIE, PT_INTERP), the in-tree glibc
 ld-linux-x86-64.so.2 and libc.so.6, plus static BusyBox applet copies into a
-FerrumFS image.  A static launcher (tests/linux/exec_dash.c) is the only task
+FFS2 image.  A static launcher (tests/linux/exec_dash.c) is the only task
 started by the FerrumOS shell; it execve()s dash, so the kernel must:
 
   * load a PIE ET_DYN main image through PT_INTERP at the low window,
@@ -28,7 +28,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-dash.log")
 
@@ -134,7 +134,7 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "exec_dash.c"), "-o", launcher],
             check=True,
         )
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         puts = [

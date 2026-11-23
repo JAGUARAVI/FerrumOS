@@ -35,7 +35,7 @@ def main() -> int:
         need = (len(data) + SECTOR - 1) // SECTOR
         total = os.path.getsize(a.image) // SECTOR
         if need > sectors:
-            # make_image reserves 64 MiB after the FerrumFS partition; grow
+            # make_image reserves 64 MiB after the FFS2 partition; grow
             # the loader's sector count in place rather than rebuilding.
             f.seek(446)
             mbr = f.read(64)

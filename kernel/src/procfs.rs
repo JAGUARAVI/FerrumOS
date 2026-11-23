@@ -1182,7 +1182,6 @@ fn emit_filesystems(out: &mut Sink) {
     out.line(format_args!("nodev\tproc\n"));
     out.line(format_args!("nodev\ttmpfs\n"));
     out.line(format_args!("nodev\tdevtmpfs\n"));
-    out.line(format_args!("\tferrumfs\n"));
     out.line(format_args!("\tferrumfs2\n"));
     out.line(format_args!("\tfat32\n"));
 }

@@ -1,7 +1,7 @@
 # QuickJS on FerrumOS
 
 `qjs_test.py` injects a static glibc QuickJS 2024-01-13 `qjs` plus
-`modern.js` into a temporary FerrumFS image, boots the BIOS FerrumOS image
+`modern.js` into a temporary FFS2 image, boots the BIOS FerrumOS image
 under QEMU TCG, and runs both commands through the native Linux x86_64 ABI:
 
 ```text
@@ -111,7 +111,7 @@ browser is a freestanding native FerrumOS ELF and does not embed QuickJS.
    browser is currently in `build/initrd.img` (1.35 MiB, browser ELF 760 KiB),
    embedded with `include_bytes!`.  Adding a ~2.27 MiB QuickJS would push the
    kernel image past the hard `__stack_top <= 0x400000` limit.  Browser assets
-   must move to FerrumFS and be loaded at runtime.
+   must move to FFS2 and be loaded at runtime.
 4. **Raise the 1 MiB native user-ELF cap.**  `user/validate.sh` rejects any
    user ELF over 1 MiB; the browser is already 760 KiB before QuickJS.  A
    statically linked native browser + QuickJS core will exceed this.  Either

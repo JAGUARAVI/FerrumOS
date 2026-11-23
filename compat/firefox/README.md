@@ -18,7 +18,7 @@ python3 compat/firefox/stage-libs.py
 #    (host certutil/modutil; falls back to text-only only with a warning)
 python3 compat/firefox/stage-profile.py
 
-# 4. 2 GiB sparse hybrid image: 64 MiB ESP + 1.5 GiB FerrumFS, kernel after
+# 4. 2 GiB sparse hybrid image: 64 MiB ESP + 1.5 GiB FFS2, kernel after
 #    the FS tail, bundle + libs + profile + local test page
 make kernel bios esp
 python3 compat/firefox/make_image.py
@@ -29,11 +29,11 @@ make test-firefox
 
 `make_image.py` verifies the 16 MiB load address, refreshes the ESP's
 `\kernel.bin` (the UEFI loader reads the FAT copy; the BIOS copy at LBA 128 is
-overlapped by a >960 KiB kernel), writes the kernel after the FerrumFS tail
+overlapped by a >960 KiB kernel), writes the kernel after the FFS2 tail
 (LBA 3280896), and reserves a 64 MiB slot.  It does **not** use
 `tests/net/fix_layout.py`, whose header still carries the old 1 MiB load
 address.  `--extra HOST:GUEST` injects one test file; `--keep-fs` keeps the
-intermediate FerrumFS image.
+intermediate FFS2 image.
 
 The image carries these guest paths:
 

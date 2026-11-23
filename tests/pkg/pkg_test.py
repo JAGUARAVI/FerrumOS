@@ -2,7 +2,7 @@
 """Native `pkg` end-to-end test (BIOS + UEFI).
 
 The test builds small `.fpkg` fixtures on the host, injects them into a
-disposable FerrumFS image together with the freshly built `pkg.elf` (guest
+disposable FFS2 image together with the freshly built `pkg.elf` (guest
 path `/disk/bin/pkg`), boots both firmware paths, and drives the native shell:
 
   boot 1  reject bad CRC / traversal / absolute path / truncation / duplicate
@@ -11,7 +11,7 @@ path `/disk/bin/pkg`), boots both firmware paths, and drives the native shell:
           file is protected without `--force` and that cross-package ownership
           is refused even with `--force`; list/info/verify; check exact bytes,
           modes and manifest;
-  host    extract the FerrumFS partition, run hostfs --check, compare the
+  host    extract the FFS2 partition, run hostfs --check, compare the
           installed bytes and the generated manifest independently;
   boot 2  verify persistence, refuse removal while a dependent exists, remove
           both packages, prove every installed file and manifest is gone;
@@ -39,7 +39,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 BIOS_IMAGE = os.path.join(BUILD, "ferrum-bios.img")
 UEFI_IMAGE = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -96,7 +96,7 @@ def fs_partition(image: str):
         if mbr[off + 4] == 0x99:
             lba, sectors = struct.unpack_from("<II", mbr, off + 8)
             return lba, sectors
-    raise RuntimeError("no FerrumFS partition (type 0x99)")
+    raise RuntimeError("no FFS2 partition (type 0x99)")
 
 
 def extract_fs(image: str, out: str) -> None:
@@ -108,7 +108,7 @@ def extract_fs(image: str, out: str) -> None:
         while remaining:
             chunk = fin.read(min(1024 * 1024, remaining))
             if not chunk:
-                raise RuntimeError("short read while extracting FerrumFS")
+                raise RuntimeError("short read while extracting FFS2")
             if any(chunk):
                 fout.write(chunk)
             else:
@@ -375,7 +375,7 @@ def build_disk(work: str, fixtures: Fixtures) -> str:
 
 def drive_boot1(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FFS2 mounted", "FFS2 mount")], q.mode)
 
     out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["pkg: no packages installed"])
     run_pkg(report, q, "", 1, ["usage:"])
@@ -505,7 +505,7 @@ def host_verify_installed(report: Report, mode: str, image: str, work: str):
 
 def drive_boot2(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FFS2 mounted", "FFS2 mount")], q.mode)
     run_pkg(report, q, f"list --root {TARGET_ROOT}", 0,
             ["libdemo 1.0.0 files=1 deps=0", "demo 1.0.0 files=3 deps=1"])
     run_pkg(report, q, f"verify demo --root {TARGET_ROOT}", 0,
@@ -547,7 +547,7 @@ def host_verify_removed(report: Report, mode: str, image: str, work: str):
     tree = r.stdout
     for path, _ in INSTALLED:
         if path in tree:
-            report.fail(f"{mode}: {path} still present in FerrumFS tree")
+            report.fail(f"{mode}: {path} still present in FFS2 tree")
     for d in ("/pkgtest/bin/", "/pkgtest/etc/", "/pkgtest/lib/"):
         if d in tree:
             report.fail(f"{mode}: package-created directory {d} still present")
@@ -555,7 +555,7 @@ def host_verify_removed(report: Report, mode: str, image: str, work: str):
                 "/pkgtest/var/lib/pkg/libdemo.manifest",
                 "/escape.txt", "/pkgtest/escape.txt", "/pkgtest/tmp/escape.txt"):
         if rel in tree:
-            report.fail(f"{mode}: {rel} still present in FerrumFS tree")
+            report.fail(f"{mode}: {rel} still present in FFS2 tree")
         out = os.path.join(work, "should-not-exist")
         r = run([HOSTFS, "--image", raw, "--get", rel, out])
         if r.returncode == 0:

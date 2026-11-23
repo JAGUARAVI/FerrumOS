@@ -3,7 +3,7 @@
 // auto-created mount point, EBUSY on a non-empty mount, and EROFS writes.
 //
 // Built by tests/fs/mount_fat_test.py with the userland flags and injected
-// into the seed FerrumFS image at /bin/mount_syscall.
+// into the seed FFS2 image at /bin/mount_syscall.
 #![no_std]
 #![no_main]
 

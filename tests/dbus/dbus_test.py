@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FerrumOS native D-Bus M1 gate (BIOS, q35, TCG).
 
-Boots a disposable FerrumFS image with four freestanding native ELFs:
+Boots a disposable FFS2 image with four freestanding native ELFs:
 
   * /bin/dbusd          -- broker (AF_UNIX, SCM_RIGHTS, poll, int 0x80);
   * /bin/dbus           -- busctl-like CLI;
@@ -34,7 +34,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")

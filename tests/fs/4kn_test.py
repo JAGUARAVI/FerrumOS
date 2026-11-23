@@ -63,11 +63,9 @@ FFS2_TYPE = bytes.fromhex("f31e2d3c4b5a69788a9bacbdcedfe099")
 
 FAT4K_MB = 320
 FFS2_MB = 64
-FS1_MB = 64
 DISK_MB = 640
 P1_LBA = 256          # 1 MiB, 4Kn aligned
 P2_LBA = 256 + (FAT4K_MB * MB // SECTOR)
-P3_LBA = P2_LBA + (FFS2_MB * MB // SECTOR)
 
 
 def strip(data: bytes) -> str:
@@ -165,13 +163,6 @@ def make_ffs2(path: str, work: str) -> None:
         raise RuntimeError(f"fixture fsck.ffs2 failed:\n{r.stderr.decode()}")
     if run([READ, "--image", path, "cat", "/hello4k.txt"]).stdout != b"ffs2 4kn read ok\n":
         raise RuntimeError("ffs2-read cannot read the fixture")
-
-
-def make_fs1(path: str) -> None:
-    r = run([sys.executable, os.path.join(ROOT, "tools", "mkfs.py"),
-             path, "--size-mb", str(FS1_MB)])
-    if r.returncode != 0:
-        raise RuntimeError(f"FerrumFS1 mkfs failed:\n{r.stderr.decode()}")
 
 
 def write_at(f, offset: int, data: bytes) -> None:
@@ -433,27 +424,23 @@ def main() -> int:
         fat = os.path.join(work, "fat4k.img")
         bad512 = os.path.join(work, "fat512.img")
         ffs2 = os.path.join(work, "ffs2.img")
-        fs1 = os.path.join(work, "ferrumfs1.img")
         gpt = os.path.join(work, "gpt4k.img")
         gpt_backup = os.path.join(work, "gpt4k-torn-primary.img")
         mbr = os.path.join(work, "mbr4k.img")
         make_fat4k(fat, work)
         make_fat512(bad512, work)
         make_ffs2(ffs2, work)
-        make_fs1(fs1)
         fat_data = open(fat, "rb").read()
         bad_data = open(bad512, "rb").read()
         ffs_data = open(ffs2, "rb").read()
-        fs1_data = open(fs1, "rb").read()
-        notes.append(f"fixtures: FAT32 {FAT4K_MB} MiB with BPB 4096, FFS2 {FFS2_MB} MiB, FerrumFS1 {FS1_MB} MiB")
+        notes.append(f"fixtures: FAT32 {FAT4K_MB} MiB with BPB 4096, FFS2 {FFS2_MB} MiB")
 
         gpt_info = build_gpt(gpt, [
             (P1_LBA, fat_data, ESP_TYPE, bytes.fromhex("00112233445566778899aabbccddeeff")),
             (P2_LBA, ffs_data, FFS2_TYPE, bytes.fromhex("ffeeddccbbaa99887766554433221100")),
-            (P3_LBA, fs1_data, FFS2_TYPE, bytes.fromhex("11223344556677889900aabbccddeeff")),
         ])
         notes.append(f"4Kn GPT: {gpt_info['disk_lbas']} LBAs x 4096 B, "
-                     f"FAT LBA {P1_LBA}, FFS2 LBA {P2_LBA}, FerrumFS1 LBA {P3_LBA}")
+                     f"FAT LBA {P1_LBA}, FFS2 LBA {P2_LBA}")
 
         # ---- main boot: 4Kn GPT FAT32 + FFS2 read/write -------------------
         q = Qemu(gpt)
@@ -463,13 +450,12 @@ def main() -> int:
             if "nvme: QEMU NVMe" not in boot_out or "4096 B LBA" not in boot_out:
                 failures.append("boot did not report the NVMe 4096-byte LBA geometry")
             out = cmd(q, "blk", ["nvme0", "4096 B (4Kn)", "start=256", "type=0xef",
-                                 "start=82176", "type=0x99", "start=98560"],
+                                 "start=82176", "type=0x99"],
                       failures, notes)
             notes.append("block inventory:\n" + out)
             cmd(q, "mkdir /mnt", ["mkdir:"], failures, notes)
             cmd(q, "mkdir /mnt/fat", ["mkdir:"], failures, notes)
             cmd(q, "mkdir /mnt/ffs", ["mkdir:"], failures, notes)
-            cmd(q, "mkdir /mnt/fs1", ["mkdir:"], failures, notes)
             cmd(q, "mount nvme0:1 /mnt/fat", ["fat32"], failures, notes)
             cmd(q, "cat /mnt/fat/HELLO4K.TXT", ["4kn fat read ok"], failures, notes)
             cmd(q, "cat /mnt/fat/LONG4K~1.TXT", ["4kn long name ok"], failures, notes)
@@ -482,16 +468,9 @@ def main() -> int:
             cmd(q, "write /mnt/ffs/new4k.txt ffs2-4kn-write-ok", ["write:"],
                 failures, notes)
             cmd(q, "cat /mnt/ffs/new4k.txt", ["ffs2-4kn-write-ok"], failures, notes)
-            out = q.send("mount ferrumfs nvme0:3 /mnt/fs1")
-            if "FerrumFS1 requires 512-byte logical sectors" not in out:
-                failures.append(f"FerrumFS1 4Kn refusal lacks a clear error: {out[-700:]}")
-            if " on /mnt/fs1" in out:
-                failures.append("FerrumFS1 was mounted on a 4Kn volume")
             out = cmd(q, "mounts", ["/mnt/fat", "fat32", "/mnt/ffs", "ferrumfs2"],
                       failures, notes)
-            if "/mnt/fs1" in out:
-                failures.append("FerrumFS1 refusal still left a mount entry")
-            notes.append("4Kn GPT FAT32 + FFS2 mounted read-write; FerrumFS1 refused explicitly")
+            notes.append("4Kn GPT FAT32 + FFS2 mounted read-write")
             q.shutdown()
         finally:
             q.stop()
