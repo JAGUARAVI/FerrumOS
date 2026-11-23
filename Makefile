@@ -103,7 +103,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk
 
 # ---- primary targets -----------------------------------------------------
 
@@ -480,6 +480,16 @@ test-desktop: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HO
 $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
 	@./user/desktop/build.sh
 	@touch $@
+
+# Requires host libgtk-3-dev + libgtk-4-dev + pkg-config + xkb-data.
+# Runs GTK3 and GTK4 against the shipped compositor on BIOS and UEFI.  The
+# optional host baseline runs only where the compositor's absolute
+# /disk/share/xkb/us.xkb keymap exists and the host DRM node is not writable;
+# otherwise it is skipped with a reason.  The kernel brk/ld.so guard is real,
+# so no malloc workaround is used.
+test-gtk: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) $(ESP_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
+	@echo "== GTK3/GTK4 on the Linux ABI against the shipped compositor (BIOS/UEFI, QMP)"
+	@set -eu; python3 tests/gtk/gtk_test.py
 
 $(WAYLAND_STAMP): $(WAYLAND_SRCS)
 	@mkdir -p $(BUILD)
