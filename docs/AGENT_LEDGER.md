@@ -150,6 +150,7 @@ coreutils and edge/one-shot epoll work are merged.
 | A123 | SysV IPC + POSIX mqueue | **merged** (`5efd0843`) | Real shm/sem/msg/mq objects with cross-process pages, wait queues/timeouts, IPC_PRIVATE/CREAT/EXCL/RMID, SEM_UNDO, message types/priorities, mqueue notification; 18 calls moved live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | Bounds 64 segments/16 MiB each, 64 sem sets, 64 msg queues, 64 mqueues; no IPC_INFO accounting, SHM_HUGETLB, mqueue fs or SIGEV_THREAD. |
 | A124 | process_vm + splice/tee/copy_file_range | **merged** (`461bd229`) | Real byte movement with partial counts, permission/overlap/errno checks, memfd O_RDWR fix, sendfile short/EAGAIN/EPIPE, splice order preservation, fallocate modes; 5 calls live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | PUNCH_HOLE zero-fills without FFS2 block reclaim; splice/copy are bounded copies not zero-copy; no ptrace/CAP_SYS_PTRACE split; vmsplice remains ENOSYS. |
 | A125 | Real Nocturne PTY terminal | **merged** (`99c4b5aa`) | `/dev/ptmx`+`/dev/pts/N`, `sh -i` with the slave as stdio, setsid/TIOCSCTTY job control, bounded VT100/xterm parser (cursor/erase/SGR/UTF-8→CP437), scrollback, resize→TIOCSWINSZ, Ctrl-C/D, child exit/respawn; fixed `SYS_SPAWN_EX` stdio-install race and zero-pgid `setsid` failure; branch `test-desktop` `DESKTOP: PASS` with real `echo termok` output, `test-shelljobs` PASS; main `test-desktop` PASS (`DESKTOP: PASS`, real `echo termok` output); screenshot `docs/screenshot-terminal.png` | Alternate screen/mouse/bracketed paste/256-color/sixel absent; no full Unicode; PTY text only (no GPU glyphs). |
+| A127 | Linux capabilities, keyrings, fs ids + security ABI | **merged** (`feb847e4`) | Per-thread fsuid/fsgid with VFS effect; `capget`/`capset` v1/v2/v3 and five real per-thread sets, `PR_CAPBSET_*`/`PR_CAP_AMBIENT`; user/keyring keyrings with per-uid quotas, link/cycle/KEYCTL ops and lazy cleanup; seccomp `no_new_privs`/`CAP_SYS_ADMIN` install, `TSYNC`, `GET_NOTIF_SIZES`; honest `ENOSYS`/`EOPNOTSUPP` for perf/BPF/userfaultfd/pkey/Landlock/memfd_secret/LSM/mseal; branch `test-linux`, `test-threads`, `test` 36/36 BIOS+UEFI, `verify` 21/21 PASS; regenerated matrix **265 live / 114 ENOSYS / 163 probe refs / 100 required-headless** | No file capabilities/securebits/user namespaces/LSM; no keyring types/upcall; no seccomp listener; classic DAC still uses `euid == 0`; pkey/mseal/landlock remain absent by design; post-merge main gates pending |
 | A126 | Test-speed controls | **merged** (`1492c105`,`416161d0`) | Bounded QEMU admission (`tools/qemu-slots`, `QEMU_SLOTS`), `-accel tcg,tb-size=256`, `/dev/shm` test workdirs, stale-workdir cleanup (5.4 GiB freed), `tools/worktree-seed.sh` for Boa/TLS/FFS2 tools; measured boot-to-shell 26.38 s → 18.47 s | Virtio-console test control, reflink base images/overlays, `-nodefaults`/smaller RAM and probe batching still outstanding; speed numbers are TCG-only. |
 | K-22 | IOAPIC + NVMe MSI/MSI-X | **merged** (`64dc92d1`) | MADT IOAPIC/GSI overrides, masked init, ISA IRQ1/4/12 routes, single LAPIC EOI; PCI MSI/MSI-X capability walk and NVMe completion vector with hlt wait + bounded polling fallback (`nvme irq on/off`); `irq` diagnostics/self-IPI/reset; `make test-irq` PASS BIOS+UEFI, `nvme_test --lba64` PASS, boot 12/12, Linux ABI/IPC, security K-01..K-04, SMP 4 BIOS/UEFI, verify 20/20 | QEMU TCG only, no physical IRQ routing validation; x2APIC/IOMMU interrupt remapping absent; one vector/queue, no steering/coalescing; AHCI/xHCI still polled; AHCI has no MSI; firmware MTRRs must mark IOAPIC/LAPIC uncached |
 | A44 | DRM/KMS virtio-gpu M1 | **merged** (`5e13e1c6`) | Virtio-gpu 1.0 `/dev/dri/card0`, control queue, GETRESOURCES/GETCONNECTOR/GETCRTC/GETENCODER, CREATE/MAP/DESTROY_DUMB, SETCRTC/DIRTYFB/synchronous PAGE_FLIP; QMP screenshot 1280x800 quadrants verified; VBE fallback with card0 ENOENT; `make test-drm` PASS plus boot/Linux/evdev/FS/FFS2/USB/browser/JS/SMP/verify on the rebased source | No GBM/EGL/GLES/Vulkan, Wayland/libinput/libxkbcommon/X11/GTK, DRM master/auth, hotplug or physical-GPU claim; M1 in isolated tree |
@@ -220,7 +221,7 @@ reports but are part of the verified baseline.
 - **Wayland:** A22’s Unix/memfd/PTY is the foundation; DRM/evdev/EGL/GTK and
   a compositor are still missing.
 
-## Merge queue (2026-11-23, main `7d87ab15`)
+## Merge queue (2026-11-23, main `feb847e4`)
 
 1. Current main: `make test` **36/36 BIOS+UEFI** and `verify` **21/21 both**
    PASS on `6815c895`; `test-desktop` PASS with a saved `termok` row.
@@ -237,6 +238,8 @@ reports but are part of the verified baseline.
    `91b0fff5` and the clean rerun is pending. Then `test-ffs2`.
 4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
    kept, matrix regenerated); `test-linux` + matrix check next.
+   `secabi` is **merged** as `feb847e4` (A127: caps/fsids/keyrings/seccomp,
+   22 calls); rerun `test-linux`, `test` 36/36 and `verify` on merged main.
 5. `fileabi`: a first rebase attempt exposed a structural
    IPC/file-ABI block conflict (the merged `linux.rs` had an unclosed
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
@@ -265,7 +268,7 @@ reports but are part of the verified baseline.
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
-| security caps/keys | `secabi` / `/tmp/ferrum-secabi` | Linux LSM-ish caps/keys batch | `test-threads`, `test`, `verify` (its `test-linux` PASS) |
+| security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-merge `test-linux`, `test`, `verify` |
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
 | package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
