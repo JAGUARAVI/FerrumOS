@@ -437,11 +437,13 @@ test-drm: $(BIOS_IMG) hostfs
 	@set -eu; python3 tests/drm/drm_test.py
 
 # Intel HDA playback: codec CORB/RIRB enumeration, one 48 kHz S16LE stereo
-# stream, /dev/audio through the native ABI, and QEMU's WAV backend as the
-# independent capture oracle.  A second boot proves the node disappears when
-# the controller is absent.
+# stream, the bounded software mixer and /dev/audio + /dev/audioctl through the
+# native ABI.  QEMU's WAV backend is the independent capture oracle: three
+# simultaneous clients, pan/mute/master controls, 44.1 kHz mono conversion,
+# underrun and clean close.  A second boot proves both nodes disappear when the
+# controller is absent.
 test-audio: $(BIOS_IMG)
-	@echo "== Intel HDA audio M1 test (q35, intel-hda, WAV capture)"
+	@echo "== Intel HDA software-mixer test (q35, intel-hda, WAV capture)"
 	@set -eu; python3 tests/audio/audio_test.py
 
 test-wayland: $(BIOS_IMG) $(WAYLAND_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
@@ -883,7 +885,7 @@ help:
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
 	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
-	@echo "  make test-audio    Intel HDA M1: /dev/audio tone + QEMU WAV capture"
+	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
 	@echo "  make test-threads  Linux pthreads (clone/futex/TLS)"
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"

@@ -1,14 +1,17 @@
-//! Intel High Definition Audio (HDA) M1 driver: PCI/MMIO bring-up, CORB/RIRB
-//! codec enumeration, one 48 kHz S16LE stereo output stream, and `/dev/audio`.
+//! Intel High Definition Audio (HDA) output driver: PCI/MMIO bring-up,
+//! CORB/RIRB codec enumeration, one 48 kHz S16LE stereo stream, the bounded
+//! software mixer in `audio.rs`, and the `/dev/audio` + `/dev/audioctl`
+//! userspace path.
 //!
 //! Scope and deliberate limits:
 //!   * one Intel HDA controller, one codec, one output converter and one pin
 //!     complex; the first AFG found is used;
 //!   * one stream descriptor (SDO0 == index 4), one stream tag, a fixed
 //!     128 KiB contiguous PCM ring split into sixteen 8 KiB BDL entries;
-//!   * playback only.  There is no capture/microphone path, no mixer, volume
-//!     control, hotplug, HDMI/DP audio, USB audio, isochronous transport,
-//!     ALSA/PulseAudio ABI or real-hardware validation;
+//!   * software-mixed multiple clients (see `audio.rs`); there is no ALSA,
+//!     PulseAudio or OSS ABI, no capture/microphone path, no hardware volume
+//!     mixer control, no hotplug, no HDMI/DP audio, no USB audio and no
+//!     real-hardware validation;
 //!   * the MMIO BAR is kernel-only.  A BAR above the identity-map limit is
 //!     mapped through a private PCD/NX window, never user-accessible.
 //!
@@ -16,9 +19,12 @@
 //! and are addressed through the kernel identity map.  Every hardware wait is
 //! bounded by the calibrated TSC; no wait can spin forever.
 
+#[path = "audio.rs"]
+pub mod audio;
+
 use crate::pci::{self, PciDevice};
 use crate::pmm;
-use crate::sync::SpinLock;
+use crate::sync::IrqSpinLock;
 use crate::vmm;
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, AtomicBool, Ordering};
@@ -105,14 +111,12 @@ const BDL_ENTRIES: usize = PCM_BYTES / PERIOD_BYTES;
 const OUTPUT_STREAM_INDEX: u8 = 4; // SDO0
 const STREAM_TAG: u8 = 1;
 
-const WRITE_WAIT_MS: u64 = 3000;
 const VERB_TIMEOUT_MS: u64 = 100;
 const RESET_TIMEOUT_MS: u64 = 200;
 const CODEC_TIMEOUT_MS: u64 = 500;
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
-static AUDIO_LOCK: SpinLock = SpinLock::new();
-static AUDIO_WRITE_LOCK: SpinLock = SpinLock::new();
+static AUDIO_LOCK: IrqSpinLock = IrqSpinLock::new();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HdaError {
@@ -190,6 +194,7 @@ struct Hda {
     last_lpib: u32,
     running: bool,
     broken: bool,
+    hw_underruns: u64,
 }
 
 impl Hda {
@@ -213,6 +218,7 @@ impl Hda {
             last_lpib: 0,
             running: false,
             broken: false,
+            hw_underruns: 0,
         }
     }
 }
@@ -715,66 +721,66 @@ impl Hda {
         let lpib = r32(self.mmio, Self::stream_base() + SD_LPIB) % PCM_BYTES as u32;
         let delta = (lpib as u64 + PCM_BYTES as u64 - self.last_lpib as u64) % PCM_BYTES as u64;
         if delta != 0 {
+            let queued = self.write_total.saturating_sub(self.played_total);
+            if delta > queued {
+                self.hw_underruns = self.hw_underruns.saturating_add(1);
+            }
             self.played_total = self.played_total.saturating_add(delta);
             self.last_lpib = lpib;
         }
     }
 
-    unsafe fn write_bytes(&mut self, data: &[u8]) -> isize {
-        let mut off = 0usize;
-        while off < data.len() {
-            self.update_played();
-            let occupied = self.write_total.saturating_sub(self.played_total);
-            let free = (PCM_BYTES as u64).saturating_sub(occupied);
-            if free == 0 {
-                let deadline = deadline_ms(WRITE_WAIT_MS);
-                loop {
-                    self.update_played();
-                    let occupied = self.write_total.saturating_sub(self.played_total);
-                    if occupied < PCM_BYTES as u64 {
-                        break;
-                    }
-                    let sts = r8(self.mmio, Self::stream_base() + SD_STS);
-                    if sts & SD_STS_DESE != 0 {
-                        self.broken = true;
-                        self.stop_stream();
-                        return if off == 0 { -5 } else { off as isize };
-                    }
-                    if sts & SD_STS_FIFOE != 0 {
-                        self.broken = true;
-                        self.stop_stream();
-                        return if off == 0 { -5 } else { off as isize };
-                    }
-                    if timed_out(deadline) {
-                        return if off == 0 { -11 } else { off as isize };
-                    }
-                    crate::cpu::pause();
-                }
-                continue;
-            }
+    /// Resynchronize the producer position after the DMA engine has caught up
+    /// with (or passed) the queued data.  `played_total` may exceed
+    /// `write_total` during an idle underrun; the LPIB-derived position stays
+    /// valid modulo the ring, so the next write starts at the read pointer
+    /// instead of placing samples in a stale slot.
+    unsafe fn sync_producer(&mut self) {
+        self.update_played();
+        if self.played_total >= self.write_total {
+            self.write_total = self.played_total;
+        }
+    }
 
-            let n = (data.len() - off).min(free as usize);
-            let pos = (self.write_total % PCM_BYTES as u64) as usize;
-            let first = n.min(PCM_BYTES - pos);
-            let dst = self.pcm_pa as *mut u8;
-            core::ptr::copy_nonoverlapping(data[off..].as_ptr(), dst.add(pos), first);
-            if first < n {
-                core::ptr::copy_nonoverlapping(
-                    data[off + first..].as_ptr(),
-                    dst,
-                    n - first,
-                );
-            }
-            fence(Ordering::SeqCst);
-            self.write_total = self.write_total.saturating_add(n as u64);
-            off += n;
-            if !self.running {
-                if let Err(_) = self.start_stream() {
-                    return if off == 0 { -5 } else { off as isize };
-                }
+    unsafe fn free_bytes(&mut self) -> usize {
+        self.update_played();
+        let occupied = self.write_total.saturating_sub(self.played_total);
+        (PCM_BYTES as u64).saturating_sub(occupied) as usize
+    }
+
+    /// Non-blocking ring push.  Copies as much as fits and returns the byte
+    /// count; the mixer owns the retry policy.  The stream is started by the
+    /// first successful push.
+    unsafe fn push_bytes(&mut self, data: &[u8]) -> usize {
+        if self.broken || data.is_empty() {
+            return 0;
+        }
+        let sts = r8(self.mmio, Self::stream_base() + SD_STS);
+        if sts & SD_STS_DESE != 0 || sts & SD_STS_FIFOE != 0 {
+            self.broken = true;
+            self.stop_stream();
+            return 0;
+        }
+        self.sync_producer();
+        let n = data.len().min(self.free_bytes());
+        if n == 0 {
+            return 0;
+        }
+        let pos = (self.write_total % PCM_BYTES as u64) as usize;
+        let first = n.min(PCM_BYTES - pos);
+        let dst = self.pcm_pa as *mut u8;
+        core::ptr::copy_nonoverlapping(data.as_ptr(), dst.add(pos), first);
+        if first < n {
+            core::ptr::copy_nonoverlapping(data[first..].as_ptr(), dst, n - first);
+        }
+        fence(Ordering::SeqCst);
+        self.write_total = self.write_total.saturating_add(n as u64);
+        if !self.running {
+            if self.start_stream().is_err() {
+                return 0;
             }
         }
-        off as isize
+        n
     }
 }
 
@@ -793,6 +799,7 @@ pub fn init() {
         match unsafe { bring_up(h, dev) } {
             Ok(()) => {
                 PRESENT.store(true, Ordering::Release);
+                let gcap = unsafe { r16(h.mmio, REG_GCAP) };
                 crate::kprintln!(
                     "  hda: Intel HDA {:04x}:{:04x} at {}:{}:{} BAR0 {:#x} mapped={} codec {} dac {} pin {}",
                     dev.vendor,
@@ -807,12 +814,18 @@ pub fn init() {
                     h.pin
                 );
                 crate::kprintln!(
-                    "  hda: /dev/audio ready: S16LE 48kHz stereo, {} KiB ring, {} BDL entries, stream tag {} sdi {}",
+                    "  hda: /dev/audio ready: S16LE 48kHz stereo, {} KiB ring, {} BDL entries, stream tag {} sdi {}; GCAP {:#06x} OSS={} (one converter, software mix)",
                     PCM_BYTES / 1024,
                     BDL_ENTRIES,
                     STREAM_TAG,
-                    OUTPUT_STREAM_INDEX
+                    OUTPUT_STREAM_INDEX,
+                    gcap,
+                    (gcap >> 12) & 0xF
                 );
+                drop(_guard);
+                // Client ring allocations are plain heap memory; the mixer
+                // task itself is created on first use, after `sched::init`.
+                audio::init();
                 return;
             }
             Err(e) => {
@@ -846,50 +859,92 @@ pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
-/// `/dev/audio` poll write-readiness.  The ring can always accept at least a
-/// frame once the stream is running; a broken stream is not writable.
+/// Size of the single hardware PCM ring in bytes.
+pub fn ring_bytes() -> usize {
+    PCM_BYTES
+}
+
+/// True once the DMA stream has been started by a mixer push.
+pub fn output_started() -> bool {
+    if !PRESENT.load(Ordering::Acquire) {
+        return false;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe { (*core::ptr::addr_of_mut!(HDA)).running }
+}
+
+/// Bytes queued in the HDA ring and not yet consumed by the DMA engine.
+pub fn output_occupancy() -> usize {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        h.write_total.saturating_sub(h.played_total) as usize
+    }
+}
+
+/// Free bytes in the HDA ring.
+pub fn output_free() -> usize {
+    if !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.free_bytes()
+    }
+}
+
+/// Diagnostic counters: `(write_total, played_total, lpib, running, broken,
+/// hardware_underruns)`.  Exposed through the mixer statistics ABI.
+pub fn output_debug() -> (u64, u64, u32, bool, bool, u64) {
+    if !PRESENT.load(Ordering::Acquire) {
+        return (0, 0, 0, false, true, 0);
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.update_played();
+        (
+            h.write_total,
+            h.played_total,
+            h.last_lpib,
+            h.running,
+            h.broken,
+            h.hw_underruns,
+        )
+    }
+}
+
+/// Non-blocking push of mixed S16LE 48 kHz stereo bytes.  Returns the number
+/// accepted, which may be short when the ring is full.
+pub fn output_push(data: &[u8]) -> usize {
+    if data.is_empty() || !PRESENT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let _guard = AUDIO_LOCK.lock();
+    unsafe {
+        let h = &mut *core::ptr::addr_of_mut!(HDA);
+        h.push_bytes(data)
+    }
+}
+
+/// `/dev/audio` poll write-readiness.  The mixer accepts bounded writes while
+/// the controller is present; a broken stream is reported by the write path.
 pub fn writable() -> bool {
     PRESENT.load(Ordering::Acquire)
 }
 
-/// Copy user PCM (S16LE, 48 kHz, stereo) into the ring.  This is the shared
-/// devfs entry point for the native and Linux ABIs; the caller's page table is
-/// used only for the `copy_from_user`, never for DMA.
+/// Copy user PCM through the software mixer.  This is the shared devfs entry
+/// point for the native and Linux ABIs; the caller's page table is used only
+/// for `copy_from_user`, never for DMA.
 ///
 /// Returns Linux errno numbering (negative) as devfs expects.
 pub unsafe fn write_user(pml4: u64, ptr: u64, len: usize) -> i64 {
-    if len == 0 {
-        return 0;
-    }
-    if !PRESENT.load(Ordering::Acquire) {
-        return -19; // ENODEV
-    }
-    let want = len.min(1024 * 1024);
-    let _write_guard = AUDIO_WRITE_LOCK.lock();
-    let mut buf = [0u8; 4096];
-    let mut done = 0usize;
-    while done < want {
-        let n = (want - done).min(buf.len());
-        if crate::linux::copy_from_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
-            return if done == 0 { -14 } else { done as i64 };
-        }
-        let written = {
-            let _guard = AUDIO_LOCK.lock();
-            let h = &mut *core::ptr::addr_of_mut!(HDA);
-            if h.broken {
-                return if done == 0 { -5 } else { done as i64 };
-            }
-            h.write_bytes(&buf[..n])
-        };
-        if written <= 0 {
-            return if done == 0 { written as i64 } else { done as i64 };
-        }
-        done += written as usize;
-        if (written as usize) < n {
-            break;
-        }
-    }
-    done as i64
+    audio::write_user(pml4, ptr, len)
 }
 
 /// Stop playback (used by the power-off path and future suspend support).
@@ -897,6 +952,7 @@ pub fn shutdown() {
     if !PRESENT.load(Ordering::Acquire) {
         return;
     }
+    audio::shutdown();
     let _guard = AUDIO_LOCK.lock();
     unsafe {
         let h = &mut *core::ptr::addr_of_mut!(HDA);

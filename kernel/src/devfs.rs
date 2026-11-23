@@ -25,6 +25,7 @@ pub const ROLE_PTMX: u8 = 8;
 pub const ROLE_EVDEV: u8 = 9;
 pub const ROLE_DRM: u8 = 10;
 pub const ROLE_AUDIO: u8 = 11;
+pub const ROLE_AUDIOCTL: u8 = 12;
 
 pub const PARENT_DEV: u8 = 0;
 pub const PARENT_INPUT: u8 = 1;
@@ -49,7 +50,7 @@ pub struct DevInfo {
 
 const NO_EV: u8 = 0xff;
 
-const DEVICES: [DevInfo; 17] = [
+const DEVICES: [DevInfo; 18] = [
     DevInfo { name: "null", parent: PARENT_DEV, major: 1, minor: 3, mode: 0o20666, role: ROLE_NULL, evdev: NO_EV },
     DevInfo { name: "zero", parent: PARENT_DEV, major: 1, minor: 5, mode: 0o20666, role: ROLE_ZERO, evdev: NO_EV },
     DevInfo { name: "full", parent: PARENT_DEV, major: 1, minor: 7, mode: 0o20666, role: ROLE_FULL, evdev: NO_EV },
@@ -69,10 +70,14 @@ const DEVICES: [DevInfo; 17] = [
     // Playback-only raw PCM; the 14:4 number follows the conventional
     // /dev/audio assignment but no OSS ioctl surface is implemented.
     DevInfo { name: "audio", parent: PARENT_DEV, major: 14, minor: 4, mode: 0o20666, role: ROLE_AUDIO, evdev: NO_EV },
+    // FerrumOS-private playback control node (mixer, formats, statistics).
+    // This is deliberately not /dev/dsp or /dev/mixer and implements no OSS
+    // ioctl numbers.
+    DevInfo { name: "audioctl", parent: PARENT_DEV, major: 10, minor: 200, mode: 0o20666, role: ROLE_AUDIOCTL, evdev: NO_EV },
 ];
 
 const _: () = assert!(
-    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 == DEVICES.len()
+    FIRST_EVDEV_ID as usize + EVDEV_COUNT as usize + 1 + 1 + 1 == DEVICES.len()
 );
 
 pub fn info(id: u8) -> Option<&'static DevInfo> {
@@ -142,6 +147,9 @@ pub fn populate() -> Result<(), &'static str> {
         if d.role == ROLE_AUDIO && !crate::hda::present() {
             continue;
         }
+        if d.role == ROLE_AUDIOCTL && !crate::hda::present() {
+            continue;
+        }
         let parent = match d.parent {
             PARENT_INPUT => input,
             PARENT_PTS => pts,
@@ -172,6 +180,7 @@ pub fn readiness(id: u8, offset: u64) -> Option<(bool, bool, bool)> {
         ROLE_EVDEV => (crate::evdev::pending(d.evdev, offset), false, false),
         ROLE_DRM => (false, false, false),
         ROLE_AUDIO => (false, crate::hda::writable(), false),
+        ROLE_AUDIOCTL => (false, true, false),
         _ => (false, false, false),
     })
 }
@@ -331,6 +340,13 @@ pub unsafe fn read(
                 EINVAL
             }
         }
+        ROLE_AUDIOCTL => {
+            if len == 0 {
+                0
+            } else {
+                EINVAL
+            }
+        }
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -355,9 +371,10 @@ pub unsafe fn write(id: u8, acc: u32, pml4: u64, ptr: u64, len: usize) -> i64 {
             if len == 0 {
                 0
             } else {
-                crate::hda::write_user(pml4, ptr, len)
+                crate::hda::audio::write_user(pml4, ptr, len)
             }
         }
+        ROLE_AUDIOCTL => EINVAL,
         ROLE_TTY => ENXIO,
         _ => EINVAL,
     }
@@ -385,6 +402,8 @@ pub unsafe fn ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     match d.role {
         ROLE_EVDEV => crate::evdev::ioctl(d.evdev, cmd, arg, pml4),
         ROLE_DRM => crate::drm::ioctl_dev(id, cmd, arg, pml4),
+        ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
+        ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
         ROLE_CONSOLE => {
             if cmd == TIOCGWINSZ {
                 if arg != 0 {

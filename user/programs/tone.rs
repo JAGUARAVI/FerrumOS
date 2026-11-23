@@ -8,6 +8,33 @@
 
 include!("../userlib.rs");
 
+const AUDIO_IOC_SET_FORMAT: usize = 0x4102;
+const AUDIO_IOC_SET_GAIN: usize = 0x4104;
+const AUDIO_IOC_GET_CLIENT: usize = 0x4105;
+const AUDIO_IOC_GET_STATS: usize = 0x4106;
+const AUDIO_IOC_CLOSE: usize = 0x4107;
+
+#[repr(C)]
+struct Fmt {
+    rate: u32,
+    channels: u32,
+    format: u32,
+    frame_bytes: u32,
+}
+
+#[repr(C)]
+struct Gain {
+    client: u32,
+    left: u32,
+    right: u32,
+    mute: u32,
+}
+
+#[repr(C)]
+struct Info {
+    words: [u64; 26],
+}
+
 // One period of a 64-point sine, scaled to 12000.
 const SINE: [i16; 64] = [
     0, 1176, 2341, 3483, 4592, 5657, 6667, 7613, 8485, 9276, 9978, 10583, 11087, 11483, 11769,
@@ -36,6 +63,33 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         return 1;
     }
     println!("TONE-OPEN-OK fd={}", Dec(fd as i64));
+    let mut id = 0u32;
+    let r = ioctl_ptr(fd as usize, AUDIO_IOC_GET_CLIENT, &mut id);
+    if r < 0 {
+        println!("TONE-CLIENT-FAIL {}", Dec(r as i64));
+        let _ = close(fd as usize);
+        return 1;
+    }
+    let mut fmt = Fmt {
+        rate: RATE,
+        channels: CHANNELS as u32,
+        format: 1,
+        frame_bytes: BYTES_PER_FRAME as u32,
+    };
+    let r = ioctl_ptr(fd as usize, AUDIO_IOC_SET_FORMAT, &mut fmt);
+    if r < 0 {
+        println!("TONE-FORMAT-FAIL {}", Dec(r as i64));
+        let _ = close(fd as usize);
+        return 1;
+    }
+    let mut gain = Gain {
+        client: id,
+        left: 100,
+        right: 100,
+        mute: 0,
+    };
+    let _ = ioctl_ptr(fd as usize, AUDIO_IOC_SET_GAIN, &mut gain);
+    println!("TONE-CLIENT id={}", Dec(id as i64));
 
     let mut buf = [0u8; 4096];
     let mut phase = 0u32;
@@ -95,6 +149,9 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         }
         silent_frames += n as u32;
     }
+    let mut info = Info { words: [0; 26] };
+    let stats = ioctl_ptr(fd as usize, AUDIO_IOC_GET_STATS, &mut info);
+    let _ = ioctl(fd as usize, AUDIO_IOC_CLOSE, 0);
     let _ = close(fd as usize);
     println!(
         "TONE-WRITE-OK bytes={} frames={} channels={} rate=48000",
@@ -107,6 +164,15 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         Dec(silent_bytes as i64),
         Dec(SILENCE_FRAMES as i64)
     );
+    if stats == 0 {
+        println!(
+            "TONE-STATS underruns={} overruns={} mixed={}",
+            Dec(info.words[16] as i64),
+            Dec(info.words[17] as i64),
+            Dec(info.words[18] as i64)
+        );
+    }
+    println!("TONE-CLOSE-OK id={}", Dec(id as i64));
     println!("TONE-OK");
     0
 }
