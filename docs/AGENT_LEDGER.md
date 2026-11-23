@@ -230,11 +230,11 @@ reports but are part of the verified baseline.
 2. `perf2`: rebased clean; `test-nativeapi`, `test-nativeabi`, `test` and
    `verify` PASS; `test-abi-perf` needs a dedicated-slot rerun (it timed out
    at the abi-probe command under load).
-3. `ffs2only`: mount/FAT and links PASS. `test-largefile` postconditions all
-   pass (300 MiB file, host SHA-256, snapshot COW, free reclamation) but the
-   harness lost the `LARGEFILE WRITE ok` marker and the child-exit line; treat
-   as a capture bug to fix/re-run, not a data failure. Then full `test-fs`
-   and `test-ffs2`.
+3. `ffs2only`: full `test-fs` **PASS** (`TESTFS_RC=0`: FFS2 ATA/AHCI/NVMe
+   mounts, malformed-image rejection, FAT32 negative suite, boot-disk SHA-256
+   unchanged). `test-largefile` postconditions all pass (300 MiB file, host
+   SHA-256, snapshot COW, free reclamation); its marker capture was fixed in
+   `91b0fff5` and the clean rerun is pending. Then `test-ffs2`.
 4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
    kept, matrix regenerated); `test-linux` + matrix check next.
 5. `fileabi`: a first rebase attempt exposed a structural
@@ -257,7 +257,7 @@ reports but are part of the verified baseline.
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | marker-capture fix, `test-largefile`, `test-fs`, `test-ffs2` |
+| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | `test-largefile` clean rerun, `test-ffs2` |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
