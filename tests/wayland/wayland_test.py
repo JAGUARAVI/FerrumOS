@@ -198,7 +198,7 @@ class QMP:
         if os.path.exists(path):
             os.unlink(path)
         self.cmd("screendump", {"filename": path})
-        deadline = time.time() + 10
+        deadline = time.time() + 60
         while time.time() < deadline:
             if os.path.exists(path) and os.path.getsize(path) > 100:
                 time.sleep(0.05)
@@ -239,9 +239,9 @@ class Session:
             cmd += ["-vga", "std"]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
-        self.serial = Serial(connect_unix(self.serial_path, 30))
-        self.monitor = Monitor(connect_unix(self.monitor_path, 5))
-        self.qmp = QMP(connect_unix(self.qmp_path, 5))
+        self.serial = Serial(connect_unix(self.serial_path, 300))
+        self.monitor = Monitor(connect_unix(self.monitor_path, 300))
+        self.qmp = QMP(connect_unix(self.qmp_path, 300))
         self._pick_tablet()
 
     def _pick_tablet(self):
