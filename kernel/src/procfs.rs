@@ -53,6 +53,7 @@ const K_ROOT_LINK: u8 = 17;
 const K_MOUNTINFO: u8 = 18;
 const K_FILESYSTEMS: u8 = 19;
 const K_PROC_STAT: u8 = 20;
+const K_PAGECACHE: u8 = 21;
 
 /// Longest `/proc` path this layer accepts.  Linux paths are bounded by the
 /// 4 KiB user path buffer; proc names are much shorter, and a smaller bound
@@ -175,6 +176,7 @@ pub fn resolve(path: &str) -> Option<Entry> {
         "/proc/mounts" => return Some(Entry::new(K_MOUNTS, 0)),
         "/proc/filesystems" => return Some(Entry::new(K_FILESYSTEMS, 0)),
         "/proc/stat" => return Some(Entry::new(K_PROC_STAT, 0)),
+        "/proc/pagecache" => return Some(Entry::new(K_PAGECACHE, 0)),
         _ => {}
     }
     resolve_pid_path(path)
@@ -1043,6 +1045,19 @@ fn emit_meminfo(out: &mut Sink) {
     out.line(format_args!("PageTables:     0 kB\n"));
 }
 
+/// FerrumOS extension used by `tests/linux/pagecache_probe.c`.  Every
+/// counter is read live from the VFS page cache under its lock.
+fn emit_pagecache(out: &mut Sink) {
+    let s = crate::vfs::pagecache_stats();
+    out.line(format_args!(
+        "capacity_pages={} resident_pages={} dirty_pages={} mapped_refs={} \
+         removed_pages={} hits={} misses={} readahead={} evictions={} \
+         invalidations={} writebacks={} write_errors={}\n",
+        s.capacity_pages, s.resident_pages, s.dirty_pages, s.mapped_refs,
+        s.removed_pages, s.hits, s.misses, s.readahead, s.evictions,
+        s.invalidations, s.writebacks, s.write_errors));
+}
+
 fn emit_cpuinfo(out: &mut Sink) {
     let online = crate::smp::online_count().max(1);
     let vendor = crate::cpu::cpu_vendor();
@@ -1222,6 +1237,10 @@ unsafe fn generate(e: Entry, out: &mut Sink) -> Result<(), i64> {
         }
         K_PROC_STAT => {
             emit_proc_stat(out);
+            Ok(())
+        }
+        K_PAGECACHE => {
+            emit_pagecache(out);
             Ok(())
         }
         K_FD_DIR => Err(EISDIR),
