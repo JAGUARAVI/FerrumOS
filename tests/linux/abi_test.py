@@ -846,7 +846,11 @@ def main() -> int:
                 failures.append("permission probe did not exit 0")
 
             q.send("linux /disk/bin/linkprobe")
-            out_link = q.read_until(rb"ferrum:/# ", 240)
+            # Wait for the probe's own final marker; the shell can print a
+            # prompt after starting the child but before its buffered output
+            # reaches the serial (observed under TCG load).
+            out_link = q.read_until(rb"LINK-PROBE-OK", 240)
+            out_link += q.read_until(rb"ferrum:/# ", 30)
             transcript.append(out_link)
             for marker in (b"LINK-DISK-OK", b"LINK-TMP-OK", b"LINK-PROBE-OK"):
                 if marker not in out_link:
