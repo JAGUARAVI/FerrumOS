@@ -7132,6 +7132,15 @@ fn sys_getcwd(r: &LinuxRegs) -> i64 {
             n = rn;
         }
     }
+    // chroot(2) reports paths relative to the process root; a cwd outside the
+    // root keeps its full path (Linux allows the process to retain it).
+    unsafe {
+        let mut stripped = [0u8; LINUX_PATH_MAX];
+        if let Some(sn) = chroot_strip(&buf[..n], &mut stripped) {
+            buf[..sn].copy_from_slice(&stripped[..sn]);
+            n = sn;
+        }
+    }
     if (r.rsi as usize) < n + 1 {
         return ERANGE as i64;
     }
@@ -10970,7 +10979,7 @@ static mut POSIX_TIMER_GEN: u32 = 1;
 fn posix_clock_ms(clockid: u64) -> Option<u64> {
     match clockid {
         // CLOCK_REALTIME / REALTIME_COARSE / REALTIME_ALARM
-        0 | 5 | 8 => Some(crate::rtc::unix_ms()),
+        0 | 5 | 8 => Some(linux_realtime_ms()),
         // CLOCK_MONOTONIC / MONOTONIC_RAW / MONOTONIC_COARSE / BOOTTIME /
         // BOOTTIME_ALARM all use the PIT uptime base.
         1 | 4 | 6 | 7 | 9 => Some(crate::pit::uptime_ms()),
@@ -11308,6 +11317,7 @@ unsafe fn posix_timers_release_process(tgid: u32) {
             POSIX_TIMERS[i] = PosixTimer::new();
         }
     }
+    itimer_release_process(tgid);
 }
 
 fn sys_epoll_create1(r: &LinuxRegs) -> i64 {
@@ -11648,6 +11658,20 @@ unsafe fn read_at_path_raw(
     }
     joined[pos..pos + n].copy_from_slice(path);
     pos += n;
+    // A process root installed by chroot(2) applies to absolute paths only.
+    // Relative paths start at the (possibly outside-root) cwd, exactly like
+    // Linux's fs_struct resolution.
+    if *absolute {
+        let mut rooted = [0u8; LINUX_PATH_MAX];
+        let rn = chroot_apply(&joined[..pos], &mut rooted)?;
+        if rn > raw.len() {
+            return Err(ENAMETOOLONG as i64);
+        }
+        for i in 0..rn {
+            raw[i].write(rooted[i]);
+        }
+        return Ok(rn);
+    }
     for i in 0..pos {
         raw[i].write(joined[i]);
     }
@@ -15163,9 +15187,10 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
 
 fn clock_ms(clockid: u64) -> u64 {
     // CLOCK_REALTIME(0), REALTIME_COARSE(5) and REALTIME_ALARM(8) are wall
-    // time; every other clock this kernel implements is monotonic uptime.
+    // time (including the Linux-visible NTP offset/frequency correction);
+    // every other clock this kernel implements is monotonic uptime.
     match clockid {
-        0 | 5 | 8 => crate::rtc::unix_ms(),
+        0 | 5 | 8 => linux_realtime_ms(),
         _ => crate::pit::uptime_ms(),
     }
 }
@@ -15187,7 +15212,7 @@ fn sys_clock_gettime(r: &LinuxRegs) -> i64 {
 /// gettimeofday(2) reports the CMOS-backed wall clock; the old uptime value
 /// made `Date`, glibc and certificate validity checks believe it was 1970.
 fn sys_gettimeofday(r: &LinuxRegs) -> i64 {
-    let ms = crate::rtc::unix_ms();
+    let ms = linux_realtime_ms();
     let pml4 = unsafe { (*sched::current()).pml4 };
     if r.rdi != 0 {
         let mut tv = [0u8; 16];
@@ -15198,7 +15223,8 @@ fn sys_gettimeofday(r: &LinuxRegs) -> i64 {
         }
     }
     if r.rsi != 0 {
-        if unsafe { write_user(pml4, r.rsi, &[0u8; 8]) }.is_err() {
+        let tz = unsafe { SYS_TZ };
+        if unsafe { write_user(pml4, r.rsi, &tz) }.is_err() {
             return EFAULT as i64;
         }
     }
@@ -15206,7 +15232,7 @@ fn sys_gettimeofday(r: &LinuxRegs) -> i64 {
 }
 
 fn sys_time(r: &LinuxRegs) -> i64 {
-    let secs = crate::rtc::unix_seconds();
+    let secs = linux_realtime_ms() / 1000;
     if r.rdi != 0 {
         let pml4 = unsafe { (*sched::current()).pml4 };
         if unsafe { write_user(pml4, r.rdi, &secs.to_le_bytes()) }.is_err() {
@@ -15855,6 +15881,7 @@ pub fn drain_pty_events() {
     // POSIX timer expirations are deferred work too: fire them on every
     // schedule/syscall boundary, not from the PIT interrupt itself.
     unsafe { posix_timer_poll() };
+    unsafe { itimer_poll() };
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -18365,6 +18392,12 @@ struct NsProc {
     /// PID namespace that `unshare(CLONE_NEWPID)`/`setns` selected for the
     /// next child of this task; 0 means "inherit the current namespace".
     pending_pid: u16,
+    /// `chroot(2)` root as a logical path in this mount namespace.  Zero
+    /// length means "/".  Always read the thread-group leader's record so a
+    /// multithreaded process shares one root, matching Linux's shared
+    /// `fs_struct`.
+    root_len: u8,
+    root: [u8; NS_PATH_MAX],
 }
 
 impl NsProc {
@@ -18384,6 +18417,8 @@ impl NsProc {
             ns_pid: 0,
             ns_ipc: 0,
             pending_pid: 0,
+            root_len: 0,
+            root: [0; NS_PATH_MAX],
         }
     }
 }
@@ -18544,6 +18579,8 @@ unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
     let mut pending = 0u16;
     let mut local_tgid = raw_tgid;
     let local_tid;
+    let mut root_len = 0u8;
+    let mut root = [0u8; NS_PATH_MAX];
 
     if thread {
         // A CLONE_THREAD sibling joins the leader's namespaces and shares the
@@ -18559,6 +18596,8 @@ unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
             ns_ipc = (*l).ns_ipc;
             local_tgid = (*l).local_tgid;
             pending = (*l).pending_pid;
+            root_len = (*l).root_len;
+            root = (*l).root;
         }
         if ns_pid != 0 {
             let mut lt = ns_pid_alloc(ns_pid);
@@ -18584,6 +18623,8 @@ unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
             ns_pid = (*p).ns_pid;
             ns_ipc = (*p).ns_ipc;
             pending = (*p).pending_pid;
+            root_len = (*p).root_len;
+            root = (*p).root;
         }
         if pending != 0 {
             ns_pid = pending;
@@ -18615,6 +18656,8 @@ unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
     (*e).ns_pid = ns_pid;
     (*e).ns_ipc = ns_ipc;
     (*e).pending_pid = pending;
+    (*e).root_len = root_len;
+    (*e).root = root;
     NS_BY_SLOT[slot as usize] = ((e as usize - (&NS_PROC[0] as *const NsProc as usize))
         / core::mem::size_of::<NsProc>()) as i16;
     Some(e)
@@ -19698,6 +19741,1603 @@ fn sys_mq_getsetattr(r: &LinuxRegs) -> i64 {
             Err(e) => e as i64,
         }
     }
+// ===========================================================================
+// Administrative syscalls
+//
+// Interval timers, process times, the clock discipline, quotas, reboot,
+// chroot, I/O priorities, the dmesg stream and mount inquiry.  Calls that need
+// a facility this kernel does not have (module loader, kexec, swap, NUMA,
+// iopl/ioperm, PPS/NTP hardware) are deliberately left on the ENOSYS default
+// and documented in docs/LINUX_ABI.md; none of them returns a fake success.
+// ===========================================================================
+
+use crate::linux_abi::admin;
+
+const SIGALRM: u64 = 14;
+const SIGVTALRM: u64 = 26;
+const SIGPROF: u64 = 27;
+const CLOCK_REALTIME_ID: u64 = 0;
+const ENOTBLK: i32 = -15;
+const EOVERFLOW: i32 = -75;
+
+// ---- interval timers ------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct ItimerState {
+    used: bool,
+    which: u8,
+    _pad: [u8; 2],
+    owner: u32,
+    group_gen: u32,
+    interval_ns: u64,
+    next_ns: u64,
+}
+
+impl ItimerState {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            which: 0,
+            _pad: [0; 2],
+            owner: 0,
+            group_gen: 0,
+            interval_ns: 0,
+            next_ns: 0,
+        }
+    }
+}
+
+/// One `ITIMER_REAL`/`VIRTUAL`/`PROF` slot per task slot.  A process is keyed
+/// by its leader slot and group generation, so a recycled slot can never
+/// inherit a stale timer.
+static mut ITIMERS: [ItimerState; sched::MAX_TASKS * admin::ITIMER_COUNT] =
+    [const { ItimerState::new() }; sched::MAX_TASKS * admin::ITIMER_COUNT];
+
+/// CPU time consumed by one thread group, in 1 ms PIT ticks.  `cpu_ticks`
+/// counts every tick the task was current; FerrumOS does not split user and
+/// kernel time, so this is the process CPU clock used by `times(2)` and
+/// `ITIMER_VIRTUAL`.
+unsafe fn process_cpu_ticks(owner: u32) -> u64 {
+    let mut ticks = 0u64;
+    for i in 0..sched::MAX_TASKS {
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used != 0 && (*t).abi == ABI_LINUX && (*t).tgid == owner {
+            ticks = ticks.saturating_add((*t).cpu_ticks);
+        }
+    }
+    ticks
+}
+
+unsafe fn process_cpu_ns(owner: u32) -> u64 {
+    process_cpu_ticks(owner).saturating_mul(1_000_000)
+}
+
+fn itimer_signal(which: u8) -> u64 {
+    match which {
+        0 => SIGALRM,
+        1 => SIGVTALRM,
+        _ => SIGPROF,
+    }
+}
+
+unsafe fn itimer_clock_ns(owner: u32, which: u8) -> u64 {
+    match which {
+        0 => linux_realtime_ns().max(0) as u64,
+        _ => process_cpu_ns(owner),
+    }
+}
+
+unsafe fn itimer_alive(t: &ItimerState) -> bool {
+    match sched::task_mut(t.owner) {
+        Some(p) => {
+            (*p).used != 0 && (*p).abi == ABI_LINUX && (*p).group_gen == t.group_gen
+        }
+        None => false,
+    }
+}
+
+unsafe fn itimer_read(owner: u32, group_gen: u32, which: u8) -> (u64, u64) {
+    let i = (owner as usize % sched::MAX_TASKS) * admin::ITIMER_COUNT + which as usize;
+    let t = &ITIMERS[i];
+    if t.used && t.owner == owner && t.group_gen == group_gen && t.which == which {
+        (t.interval_ns, t.next_ns)
+    } else {
+        (0, 0)
+    }
+}
+
+unsafe fn itimer_arm(owner: u32, group_gen: u32, which: u8, value_ns: u64, interval_ns: u64) {
+    let i = (owner as usize % sched::MAX_TASKS) * admin::ITIMER_COUNT + which as usize;
+    let t = &mut ITIMERS[i];
+    if value_ns == 0 {
+        *t = ItimerState::new();
+        return;
+    }
+    let now = itimer_clock_ns(owner, which);
+    *t = ItimerState {
+        used: true,
+        which,
+        _pad: [0; 2],
+        owner,
+        group_gen,
+        interval_ns,
+        next_ns: now.saturating_add(value_ns),
+    };
+}
+
+/// Fire expired interval timers.  Runs next to `posix_timer_poll` on every
+/// scheduler tick and syscall return, so a blocked or running process observes
+/// the signal within roughly one quantum.
+unsafe fn itimer_poll() {
+    for i in 0..ITIMERS.len() {
+        let t = &mut ITIMERS[i];
+        if !t.used || t.next_ns == 0 {
+            continue;
+        }
+        if !itimer_alive(t) {
+            *t = ItimerState::new();
+            continue;
+        }
+        let now = itimer_clock_ns(t.owner, t.which);
+        if now < t.next_ns {
+            continue;
+        }
+        if t.interval_ns == 0 {
+            t.next_ns = 0;
+        } else {
+            let n = (now - t.next_ns) / t.interval_ns + 1;
+            t.next_ns = t.next_ns.saturating_add(t.interval_ns.saturating_mul(n));
+        }
+        let sig = itimer_signal(t.which);
+        // A pending signal folds every further expiration into the overrun
+        // count; getitimer cannot read the count back, but Linux's siginfo
+        // overrun semantics are preserved in the signal table.
+        if !posix_signal_pending(t.owner, sig as u32) {
+            let _ = queue_signal(t.owner, sig, false);
+        }
+    }
+}
+
+unsafe fn itimer_release_process(tgid: u32) {
+    for i in 0..ITIMERS.len() {
+        if ITIMERS[i].used && ITIMERS[i].owner == tgid {
+            ITIMERS[i] = ItimerState::new();
+        }
+    }
+}
+
+fn read_itimer_value(pml4: u64, ptr: u64) -> Result<(u64, u64), i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut raw = [0u8; admin::ITIMERVAL_BYTES];
+    if unsafe { copy_from_user(pml4, ptr, &mut raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    let interval = read_timeval_ns(&raw, 0)?;
+    let value = read_timeval_ns(&raw, 16)?;
+    Ok((interval, value))
+}
+
+fn read_timeval_ns(raw: &[u8], off: usize) -> Result<u64, i64> {
+    let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+    let usec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+    if !admin::timeval_valid(sec, usec) {
+        return Err(EINVAL as i64);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add((usec as u64).saturating_mul(1000)))
+}
+
+fn write_itimer_value(
+    pml4: u64,
+    ptr: u64,
+    interval_ns: u64,
+    remaining_ns: u64,
+) -> Result<(), i64> {
+    let mut raw = [0u8; admin::ITIMERVAL_BYTES];
+    for (off, ns) in [(0usize, interval_ns), (16usize, remaining_ns)] {
+        raw[off..off + 8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+        raw[off + 8..off + 16]
+            .copy_from_slice(&(((ns % 1_000_000_000) / 1000) as i64).to_le_bytes());
+    }
+    if unsafe { write_user(pml4, ptr, &raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(())
+}
+
+fn sys_getitimer(r: &LinuxRegs) -> i64 {
+    let which = r.rdi;
+    if which >= admin::ITIMER_COUNT as u64 {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let (interval, next) = itimer_read(owner, group_gen, which as u8);
+        let now = itimer_clock_ns(owner, which as u8);
+        let remaining = if next == 0 { 0 } else { next.saturating_sub(now) };
+        match write_itimer_value(pml4, r.rsi, interval, remaining) {
+            Ok(()) => 0,
+            Err(e) => e,
+        }
+    }
+}
+
+fn sys_setitimer(r: &LinuxRegs) -> i64 {
+    let which = r.rdi;
+    if which >= admin::ITIMER_COUNT as u64 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let (interval, value) = match read_itimer_value(pml4, r.rsi) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        if r.rdx != 0 {
+            let (old_interval, old_next) = itimer_read(owner, group_gen, which as u8);
+            let now = itimer_clock_ns(owner, which as u8);
+            let old_remaining = if old_next == 0 {
+                0
+            } else {
+                old_next.saturating_sub(now)
+            };
+            if let Err(e) = write_itimer_value(pml4, r.rdx, old_interval, old_remaining) {
+                return e;
+            }
+        }
+        itimer_arm(owner, group_gen, which as u8, value, interval);
+    }
+    0
+}
+
+fn sys_alarm(r: &LinuxRegs) -> i64 {
+    let seconds = r.rdi as u32 as u64;
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let (_, old_next) = itimer_read(owner, group_gen, admin::ITIMER_REAL as u8);
+        let now = itimer_clock_ns(owner, admin::ITIMER_REAL as u8);
+        let old_remaining = if old_next == 0 {
+            0
+        } else {
+            old_next.saturating_sub(now)
+        };
+        // Linux returns the remaining seconds rounded up.
+        let old_seconds = old_remaining.div_ceil(1_000_000_000);
+        itimer_arm(
+            owner,
+            group_gen,
+            admin::ITIMER_REAL as u8,
+            seconds.saturating_mul(1_000_000_000),
+            0,
+        );
+        old_seconds as i64
+    }
+}
+
+// ---- times(2) -------------------------------------------------------------
+
+fn sys_times(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let elapsed = crate::pit::uptime_ms() / (1000 / admin::USER_HZ);
+    if r.rdi != 0 {
+        unsafe {
+            let (owner, _) = timer_owner();
+            let utime = process_cpu_ticks(owner) / (1000 / admin::USER_HZ);
+            let mut tms = [0u8; admin::TMS_BYTES];
+            tms[0..8].copy_from_slice(&(utime as i64).to_le_bytes());
+            // stime: FerrumOS counts scheduler ticks without a user/kernel
+            // split, so every tick is reported as user time.
+            // cutime/cstime: reaped children are not accumulated.
+            if write_user(pml4, r.rdi, &tms).is_err() {
+                return EFAULT as i64;
+            }
+        }
+    }
+    elapsed as i64
+}
+
+// ---- sched priority queries ----------------------------------------------
+
+const SCHED_NORMAL: u64 = 0;
+const SCHED_FIFO: u64 = 1;
+const SCHED_RR: u64 = 2;
+const SCHED_BATCH: u64 = 3;
+const SCHED_IDLE: u64 = 5;
+const SCHED_DEADLINE: u64 = 6;
+
+fn sys_sched_get_priority_max(r: &LinuxRegs) -> i64 {
+    match r.rdi {
+        SCHED_FIFO | SCHED_RR => 99,
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => 0,
+        _ => EINVAL as i64,
+    }
+}
+
+fn sys_sched_get_priority_min(r: &LinuxRegs) -> i64 {
+    match r.rdi {
+        SCHED_FIFO | SCHED_RR => 1,
+        SCHED_NORMAL | SCHED_BATCH | SCHED_IDLE | SCHED_DEADLINE => 0,
+        _ => EINVAL as i64,
+    }
+}
+
+fn sys_sched_rr_get_interval(r: &LinuxRegs) -> i64 {
+    if let Err(e) = sched_target(r.rdi as i32) {
+        return e;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    // Only SCHED_OTHER exists, so the round-robin quantum is zero (Linux
+    // reports a zero timespec for a task with no RR class).
+    if unsafe { write_user(pml4, r.rsi, &[0u8; 16]) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+// ---- clock discipline: settimeofday/clock_settime/adjtimex ---------------
+
+struct ClockAdj {
+    initialized: bool,
+    last_ms: u64,
+    applied_ns: i64,
+    /// Remaining slew for ADJ_OFFSET/adjtime, corrected at 500 ppm.
+    slew_ns: i64,
+    /// Frequency correction in scaled ppm (65536 == 1 ppm).
+    freq: i64,
+    status: u32,
+    maxerror: i64,
+    esterror: i64,
+    constant: i64,
+    tai: i32,
+}
+
+static mut CLOCK_ADJ: ClockAdj = ClockAdj {
+    initialized: false,
+    last_ms: 0,
+    applied_ns: 0,
+    slew_ns: 0,
+    freq: 0,
+    status: 0,
+    maxerror: 0,
+    esterror: 0,
+    constant: 2,
+    tai: 0,
+};
+
+static mut SYS_TZ: [u8; 8] = [0; 8];
+
+unsafe fn clock_adj_advance() {
+    let now = crate::rtc::unix_ms();
+    let st = &mut CLOCK_ADJ;
+    if !st.initialized {
+        st.initialized = true;
+        st.last_ms = now;
+        return;
+    }
+    let dt_ms = now.saturating_sub(st.last_ms);
+    st.last_ms = now;
+    if dt_ms == 0 {
+        return;
+    }
+    let dt_ns = (dt_ms as i128) * 1_000_000;
+    let mut delta: i128 = 0;
+    if st.freq != 0 && st.status & admin::STA_FREQHOLD == 0 {
+        delta += dt_ns * st.freq as i128 / (65_536i128 * 1_000_000);
+    }
+    if st.slew_ns != 0 {
+        let max_step = dt_ns / 2000; // 500 ppm
+        if max_step > 0 {
+            let remaining = st.slew_ns as i128;
+            let step = if remaining > 0 {
+                max_step.min(remaining)
+            } else {
+                -(max_step.min(-remaining))
+            };
+            st.slew_ns -= step as i64;
+            delta += step;
+        }
+    }
+    st.applied_ns = st.applied_ns.saturating_add(delta as i64);
+}
+
+/// Wall clock used by every Linux time call.  `rtc::unix_ms` remains the raw
+/// CMOS/PIT base; the NTP-style offset/frequency state in `CLOCK_ADJ` is
+/// applied here so `clock_gettime`, `gettimeofday`, `time`, POSIX timers and
+/// timerfd all observe the same disciplined clock.
+fn linux_realtime_ns() -> i64 {
+    unsafe {
+        clock_adj_advance();
+        let base =
+            (crate::rtc::unix_ms() as i128) * 1_000_000 + CLOCK_ADJ.applied_ns as i128;
+        base.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+    }
+}
+
+fn linux_realtime_ms() -> u64 {
+    let ns = linux_realtime_ns();
+    if ns <= 0 {
+        0
+    } else {
+        (ns / 1_000_000) as u64
+    }
+}
+
+/// Rebase the correction after a clock step.  `subsec_ns` keeps the
+/// sub-second part of a `settimeofday` call that the second-resolution RTC
+/// cannot store.
+unsafe fn clock_adj_rebase(subsec_ns: i64) {
+    clock_adj_advance();
+    CLOCK_ADJ.applied_ns = subsec_ns;
+    CLOCK_ADJ.slew_ns = 0;
+    CLOCK_ADJ.last_ms = crate::rtc::unix_ms();
+}
+
+fn current_euid() -> u32 {
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return u32::MAX;
+        }
+        (*t).cred.euid
+    }
+}
+
+fn sys_settimeofday(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut step: Option<(u64, i64)> = None;
+    if r.rdi != 0 {
+        let mut raw = [0u8; 16];
+        if unsafe { copy_from_user(pml4, r.rdi, &mut raw) }.is_err() {
+            return EFAULT as i64;
+        }
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+        let usec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if !admin::settimeofday_valid(sec, usec) {
+            return EINVAL as i64;
+        }
+        step = Some((sec as u64, usec));
+    }
+    let mut new_tz = None;
+    if r.rsi != 0 {
+        let mut tz = [0u8; 8];
+        if unsafe { copy_from_user(pml4, r.rsi, &mut tz) }.is_err() {
+            return EFAULT as i64;
+        }
+        let minutes = i32::from_le_bytes(tz[0..4].try_into().unwrap());
+        if !(-15 * 60..=15 * 60).contains(&minutes) {
+            return EINVAL as i64;
+        }
+        new_tz = Some(tz);
+    }
+    if current_euid() != 0 {
+        return EPERM as i64;
+    }
+    if let Some((sec, usec)) = step {
+        unsafe {
+            crate::rtc::set_unix(sec);
+            clock_adj_rebase(usec * 1000);
+        }
+    }
+    if let Some(tz) = new_tz {
+        unsafe { SYS_TZ = tz };
+    }
+    0
+}
+
+fn sys_clock_settime(r: &LinuxRegs) -> i64 {
+    // CLOCK_REALTIME is the only settable clock; every other known clock id
+    // has no `clock_set` callback on Linux and reports EINVAL too.
+    if r.rdi != CLOCK_REALTIME_ID {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [0u8; 16];
+    if unsafe { copy_from_user(pml4, r.rsi, &mut raw) }.is_err() {
+        return EFAULT as i64;
+    }
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if !admin::settime_valid(sec, nsec) {
+        return EINVAL as i64;
+    }
+    if current_euid() != 0 {
+        return EPERM as i64;
+    }
+    unsafe {
+        crate::rtc::set_unix(sec as u64);
+        clock_adj_rebase(nsec);
+    }
+    0
+}
+
+fn tx_get_i64(raw: &[u8], off: usize) -> i64 {
+    i64::from_le_bytes(raw[off..off + 8].try_into().unwrap())
+}
+
+fn tx_set_i64(raw: &mut [u8], off: usize, value: i64) {
+    raw[off..off + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn tx_get_u32(raw: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
+}
+
+fn tx_set_u32(raw: &mut [u8], off: usize, value: u32) {
+    raw[off..off + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// `adjtimex(2)` and `clock_adjtime(2)` share one timex implementation.
+/// Offset steps are applied immediately; `ADJ_OFFSET`/`adjtime` slews at
+/// 500 ppm.  There is no PLL, PPS, leap-second or tick reprogramming, and
+/// those mode/status bits are rejected rather than silently accepted.
+fn adjtimex_common(pml4: u64, ptr: u64) -> i64 {
+    if ptr == 0 {
+        return EFAULT as i64;
+    }
+    let mut input = [0u8; admin::TIMEX_BYTES];
+    if unsafe { copy_from_user(pml4, ptr, &mut input) }.is_err() {
+        return EFAULT as i64;
+    }
+    let modes = tx_get_u32(&input, admin::TX_MODES);
+    let read_only = modes == admin::ADJ_OFFSET_READONLY;
+    if modes != 0 && !read_only && current_euid() != 0 {
+        return EPERM as i64;
+    }
+    if modes & !admin::ADJ_SUPPORTED != 0 {
+        return EINVAL as i64;
+    }
+
+    let mut out = [0u8; admin::TIMEX_BYTES];
+    tx_set_u32(&mut out, admin::TX_MODES, modes);
+    unsafe { clock_adj_advance() };
+    let now_before = linux_realtime_ns();
+    {
+        let st = unsafe { &mut CLOCK_ADJ };
+        if !read_only && modes != 0 {
+        if modes & admin::ADJ_STATUS != 0 {
+            let status = tx_get_u32(&input, admin::TX_STATUS);
+            if status & !admin::STA_WRITABLE != 0 {
+                return EINVAL as i64;
+            }
+            st.status =
+                (st.status & !admin::STA_WRITABLE) | (status & admin::STA_WRITABLE);
+        }
+        if modes & admin::ADJ_NANO != 0 {
+            st.status |= admin::STA_NANO;
+        }
+        if modes & admin::ADJ_MICRO != 0 {
+            st.status &= !admin::STA_NANO;
+        }
+        let nano = st.status & admin::STA_NANO != 0;
+
+        if modes & admin::ADJ_SETOFFSET != 0 {
+            let sec = tx_get_i64(&input, admin::TX_TIME_SEC);
+            let frac = tx_get_i64(&input, admin::TX_TIME_USEC);
+            let frac_ns = if nano {
+                if !(0..1_000_000_000).contains(&frac) {
+                    return EINVAL as i64;
+                }
+                frac
+            } else {
+                if !(0..1_000_000).contains(&frac) {
+                    return EINVAL as i64;
+                }
+                frac * 1000
+            };
+            let delta = (sec as i128) * 1_000_000_000 + frac_ns as i128;
+            let now = now_before as i128;
+            if now + delta < 0 {
+                return EINVAL as i64;
+            }
+            st.applied_ns = st.applied_ns.saturating_add(delta as i64);
+        }
+        if modes & admin::ADJ_FREQUENCY != 0 {
+            let freq = tx_get_i64(&input, admin::TX_FREQ);
+            if !(-admin::MAX_FREQ_SCALED..=admin::MAX_FREQ_SCALED).contains(&freq) {
+                return EINVAL as i64;
+            }
+            st.freq = freq;
+        }
+        if modes & admin::ADJ_MAXERROR != 0 {
+            st.maxerror = tx_get_i64(&input, admin::TX_MAXERROR);
+        }
+        if modes & admin::ADJ_ESTERROR != 0 {
+            st.esterror = tx_get_i64(&input, admin::TX_ESTERROR);
+        }
+        if modes & admin::ADJ_TIMECONST != 0 {
+            st.constant = tx_get_i64(&input, admin::TX_CONSTANT).clamp(0, 10);
+        }
+        if modes & admin::ADJ_TAI != 0 {
+            let tai = tx_get_i64(&input, admin::TX_CONSTANT);
+            if !(0..=9999).contains(&tai) {
+                return EINVAL as i64;
+            }
+            st.tai = tai as i32;
+        }
+        if modes & admin::ADJ_OFFSET != 0 {
+            let off = tx_get_i64(&input, admin::TX_OFFSET);
+            let off_ns = if nano { off } else { off.saturating_mul(1000) };
+            st.slew_ns = off_ns;
+        }
+        if modes & admin::ADJ_TICK != 0 {
+            // The PIT divisor is fixed at 1 kHz; accepting a different tick
+            // would claim a reprogrammed clock source.
+            return EINVAL as i64;
+        }
+    }
+    }
+
+    let now_ns = linux_realtime_ns().max(0);
+    let st = unsafe { &mut CLOCK_ADJ };
+    let nano = st.status & admin::STA_NANO != 0;
+    tx_set_i64(
+        &mut out,
+        admin::TX_OFFSET,
+        if nano { st.slew_ns } else { st.slew_ns / 1000 },
+    );
+    tx_set_i64(&mut out, admin::TX_FREQ, st.freq);
+    tx_set_i64(&mut out, admin::TX_MAXERROR, st.maxerror);
+    tx_set_i64(&mut out, admin::TX_ESTERROR, st.esterror);
+    tx_set_u32(&mut out, admin::TX_STATUS, st.status);
+    tx_set_i64(&mut out, admin::TX_CONSTANT, st.constant);
+    tx_set_i64(&mut out, admin::TX_PRECISION, 1);
+    tx_set_i64(&mut out, admin::TX_TOLERANCE, 500);
+    tx_set_i64(&mut out, admin::TX_TIME_SEC, now_ns / 1_000_000_000);
+    tx_set_i64(
+        &mut out,
+        admin::TX_TIME_USEC,
+        if nano {
+            now_ns % 1_000_000_000
+        } else {
+            (now_ns % 1_000_000_000) / 1000
+        },
+    );
+    tx_set_i64(&mut out, admin::TX_TICK, 10_000);
+    tx_set_u32(&mut out, admin::TX_TAI, st.tai as u32);
+
+    if unsafe { write_user(pml4, ptr, &out) }.is_err() {
+        return EFAULT as i64;
+    }
+    if st.status & (admin::STA_UNSYNC | admin::STA_CLOCKERR) != 0 {
+        admin::TIME_ERROR
+    } else {
+        admin::TIME_OK
+    }
+}
+
+fn sys_adjtimex(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    adjtimex_common(pml4, r.rdi)
+}
+
+fn sys_clock_adjtime(r: &LinuxRegs) -> i64 {
+    let clockid = r.rdi as i32;
+    match clockid {
+        0 => {}
+        // Known POSIX clocks without a `clock_adj` callback.
+        1..=11 => return EOPNOTSUPP as i64,
+        _ => return EINVAL as i64,
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    adjtimex_common(pml4, r.rsi)
+}
+
+// ---- reboot(2) ------------------------------------------------------------
+
+fn sys_reboot(r: &LinuxRegs) -> i64 {
+    if r.rdi as u32 != admin::LINUX_REBOOT_MAGIC1
+        || !admin::reboot_magic2_ok(r.rsi as u32)
+    {
+        return EINVAL as i64;
+    }
+    if current_euid() != 0 {
+        return EPERM as i64;
+    }
+    let cmd = r.rdx as u32;
+    match cmd {
+        admin::LINUX_REBOOT_CMD_RESTART
+        | admin::LINUX_REBOOT_CMD_RESTART2
+        | admin::LINUX_REBOOT_CMD_POWER_OFF
+        | admin::LINUX_REBOOT_CMD_HALT => {
+            if cmd == admin::LINUX_REBOOT_CMD_RESTART2 {
+                // The command string names a boot device; this kernel's
+                // reboot path has no firmware-boot-argument interface, but
+                // the pointer is validated like Linux so a bad call is EFAULT
+                // rather than a silent reboot.
+                if r.r10 == 0 {
+                    return EFAULT as i64;
+                }
+                let pml4 = unsafe { (*sched::current()).pml4 };
+                let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+                if unsafe { read_cstr(pml4, r.r10, &mut raw) }.is_err() {
+                    return EFAULT as i64;
+                }
+            }
+            let _ = sys_sync(r);
+            unsafe {
+                if cmd == admin::LINUX_REBOOT_CMD_POWER_OFF {
+                    crate::acpi::poweroff();
+                }
+                if cmd == admin::LINUX_REBOOT_CMD_HALT {
+                    core::arch::asm!("cli", options(nomem, nostack));
+                    loop {
+                        crate::cpu::halt();
+                    }
+                }
+                crate::acpi::reboot();
+            }
+        }
+        admin::LINUX_REBOOT_CMD_CAD_ON | admin::LINUX_REBOOT_CMD_CAD_OFF => {
+            // No keyboard-controller CAD policy or ACPI power-button handler
+            // is installed; pretending the cadence changed would be false.
+            ENOSYS as i64
+        }
+        admin::LINUX_REBOOT_CMD_KEXEC | admin::LINUX_REBOOT_CMD_SW_SUSPEND => {
+            ENOSYS as i64
+        }
+        _ => EINVAL as i64,
+    }
+}
+
+// ---- chroot(2) ------------------------------------------------------------
+
+/// Lexical normalization with `..` clamped at the supplied root.  Unlike
+/// [`ns_norm`] this has no 96-byte namespace limit, so chroot can contain
+/// ordinary PATH_MAX paths.  Symlinks are still resolved by the VFS.
+fn path_norm_into(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    if out.is_empty() || path.is_empty() || path[0] != b'/' {
+        return None;
+    }
+    let mut len = 1usize;
+    out[0] = b'/';
+    let mut i = 1usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        let comp = &path[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            while len > 1 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 1 {
+                len -= 1;
+            }
+            continue;
+        }
+        let need = comp.len() + if len > 1 { 1 } else { 0 };
+        if len + need > out.len() {
+            return None;
+        }
+        if len > 1 {
+            out[len] = b'/';
+            len += 1;
+        }
+        out[len..len + comp.len()].copy_from_slice(comp);
+        len += comp.len();
+    }
+    Some(len)
+}
+
+unsafe fn current_root_path(out: &mut [u8; NS_PATH_MAX]) -> usize {
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return 0;
+    }
+    let leader = if (*t).thread != 0 { (*t).tgid } else { (*t).id };
+    let entry = match ns_lookup_slot(leader) {
+        Some(e) => Some(e),
+        None => ns_ensure_task(leader),
+    };
+    let Some(e) = entry else { return 0 };
+    let n = ((*e).root_len as usize).min(NS_PATH_MAX);
+    let root = &(*e).root;
+    out[..n].copy_from_slice(&root[..n]);
+    n
+}
+
+unsafe fn set_current_root(path: &[u8]) -> bool {
+    let t = sched::current();
+    if t.is_null() {
+        return false;
+    }
+    let leader = if (*t).thread != 0 { (*t).tgid } else { (*t).id };
+    let entry = match ns_lookup_slot(leader) {
+        Some(e) => Some(e),
+        None => ns_ensure_task(leader),
+    };
+    let Some(e) = entry else { return false };
+    if path.len() >= NS_PATH_MAX {
+        return false;
+    }
+    (*e).root_len = path.len() as u8;
+    let root = &mut (*e).root;
+    root.fill(0);
+    root[..path.len()].copy_from_slice(path);
+    true
+}
+
+/// Apply the calling process's chroot root to an absolute logical path.
+/// `..` is clamped at the root, matching Linux; absolute symlink targets are
+/// still resolved by the shared VFS and can leave the tree (documented).
+unsafe fn chroot_apply(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Result<usize, i64> {
+    let mut root = [0u8; NS_PATH_MAX];
+    let root_len = current_root_path(&mut root);
+    if root_len == 0 {
+        if path.len() > out.len() {
+            return Err(ENAMETOOLONG as i64);
+        }
+        out[..path.len()].copy_from_slice(path);
+        return Ok(path.len());
+    }
+    let mut norm = [0u8; LINUX_PATH_MAX];
+    let Some(n) = path_norm_into(path, &mut norm) else {
+        return Err(EINVAL as i64);
+    };
+    if n == 1 {
+        out[..root_len].copy_from_slice(&root[..root_len]);
+        return Ok(root_len);
+    }
+    if root_len + n > out.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    out[..root_len].copy_from_slice(&root[..root_len]);
+    out[root_len..root_len + n].copy_from_slice(&norm[..n]);
+    Ok(root_len + n)
+}
+
+/// Strip the process root prefix from a getcwd path.  A cwd outside the
+/// chroot is reported unchanged (Linux permits that state).
+unsafe fn chroot_strip(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Option<usize> {
+    let mut root = [0u8; NS_PATH_MAX];
+    let root_len = current_root_path(&mut root);
+    if root_len <= 1 || path.len() < root_len || &path[..root_len] != &root[..root_len] {
+        return None;
+    }
+    if path.len() == root_len {
+        out[0] = b'/';
+        return Some(1);
+    }
+    if path[root_len] != b'/' {
+        return None;
+    }
+    let n = path.len() - root_len;
+    out[..n].copy_from_slice(&path[root_len..]);
+    Some(n)
+}
+
+fn sys_chroot(r: &LinuxRegs) -> i64 {    if current_euid() != 0 {
+        return EPERM as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut absolute = false;
+    let n = match unsafe { read_at_path_raw(pml4, AT_FDCWD, r.rdi, &mut raw, &mut absolute) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let _ = absolute;
+    // read_at_path_raw has already applied the old chroot to an absolute
+    // path; normalize the composed path so `/../x` cannot escape lexically.
+    let mut norm = [0u8; LINUX_PATH_MAX];
+    let Some(nn) = path_norm_into(unsafe { path_str(&raw, n) }, &mut norm) else {
+        return EINVAL as i64;
+    };
+    let mut translated = [0u8; LINUX_PATH_MAX];
+    let tn = match unsafe { ns_translate(&norm[..nn], &mut translated) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(&translated[..tn]) else {
+        return EINVAL as i64;
+    };
+    let idx = match unsafe { crate::vfs::lookup_result(path) } {
+        Ok(i) => i,
+        Err(e) => return crate::mount::errno(e),
+    };
+    if !crate::vfs::is_dir(idx) {
+        return ENOTDIR as i64;
+    }
+    if nn == 1 {
+        unsafe { set_current_root(b"/") };
+    } else if !unsafe { set_current_root(&norm[..nn]) } {
+        return ENAMETOOLONG as i64;
+    }
+    0
+}
+
+fn sys_vhangup(_r: &LinuxRegs) -> i64 {
+    if current_euid() != 0 {
+        return EPERM as i64;
+    }
+    unsafe {
+        let t = sched::current();
+        if t.is_null() {
+            return EPERM as i64;
+        }
+        let sid = (*t).session;
+        if sid == 0 || crate::pty::session_ctty(sid).is_none() {
+            return ENXIO as i64;
+        }
+        if crate::pty::hangup_for_session(sid) {
+            0
+        } else {
+            ENXIO as i64
+        }
+    }
+}
+
+// ---- I/O priorities -------------------------------------------------------
+
+/// Per-thread raw `ioprio` value.  There is no block I/O scheduler in
+/// FerrumOS, so this is stored/reported state (like `nice`), not a scheduling
+/// promise; it is not inherited across fork.
+static mut IOPRIO: [i32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+static mut IOPRIO_GEN: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+
+unsafe fn ioprio_slot(t: *mut sched::Task) -> Option<usize> {
+    if t.is_null() {
+        return None;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return None;
+    }
+    if IOPRIO_GEN[slot] != (*t).group_gen {
+        IOPRIO_GEN[slot] = (*t).group_gen;
+        IOPRIO[slot] = 0;
+    }
+    Some(slot)
+}
+
+unsafe fn ioprio_find_task(who: i32) -> Option<*mut sched::Task> {
+    if who == 0 {
+        return Some(sched::current());
+    }
+    let local = who as u32;
+    if let Some((_, _, slot)) = ns_local_to_raw_tid(local) {
+        return sched::task_mut(slot);
+    }
+    linux_task_by_tid(local)
+}
+
+fn ioprio_get_one(t: *mut sched::Task, raw: bool) -> i32 {
+    unsafe {
+        let Some(slot) = ioprio_slot(t) else {
+            return EOPNOTSUPP as i32;
+        };
+        let value = IOPRIO[slot];
+        if raw || admin::ioprio_class(value) != admin::IOPRIO_CLASS_NONE {
+            value
+        } else {
+            admin::ioprio_from_nice((*t).nice)
+        }
+    }
+}
+
+fn sys_ioprio_get(r: &LinuxRegs) -> i64 {
+    let which = r.rdi as i32;
+    let who = r.rsi as i32;
+    unsafe {
+        match which {
+            admin::IOPRIO_WHO_PROCESS => {
+                let Some(t) = ioprio_find_task(who) else {
+                    return ESRCH as i64;
+                };
+                ioprio_get_one(t, true) as i64
+            }
+            admin::IOPRIO_WHO_PGRP => {
+                let target = if who == 0 {
+                    sched::get_pgid(sched::current_tgid())
+                } else {
+                    who as u32
+                };
+                let mut best: Option<i32> = None;
+                let mut found = false;
+                for i in 0..sched::MAX_TASKS {
+                    let Some(t) = sched::task_mut(i as u32) else { continue };
+                    if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).pgid != target {
+                        continue;
+                    }
+                    found = true;
+                    let v = ioprio_get_one(t, false);
+                    best = Some(match best {
+                        None => v,
+                        Some(b) => b.min(v),
+                    });
+                }
+                if !found {
+                    return ESRCH as i64;
+                }
+                best.unwrap_or(0) as i64
+            }
+            admin::IOPRIO_WHO_USER => {
+                let uid = if who == 0 { current_euid() } else { who as u32 };
+                let mut best: Option<i32> = None;
+                let mut found = false;
+                for i in 0..sched::MAX_TASKS {
+                    let Some(t) = sched::task_mut(i as u32) else { continue };
+                    if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).cred.uid != uid {
+                        continue;
+                    }
+                    found = true;
+                    let v = ioprio_get_one(t, false);
+                    best = Some(match best {
+                        None => v,
+                        Some(b) => b.min(v),
+                    });
+                }
+                if !found {
+                    return ESRCH as i64;
+                }
+                best.unwrap_or(0) as i64
+            }
+            _ => EINVAL as i64,
+        }
+    }
+}
+
+unsafe fn ioprio_apply(t: *mut sched::Task, value: i32) -> i64 {
+    let Some(slot) = ioprio_slot(t) else {
+        return ESRCH as i64;
+    };
+    IOPRIO[slot] = value;
+    0
+}
+
+fn sys_ioprio_set(r: &LinuxRegs) -> i64 {
+    let which = r.rdi as i32;
+    let who = r.rsi as i32;
+    let value = r.rdx as i32;
+    if let Err(e) = admin::ioprio_validate(value) {
+        return e.as_i64();
+    }
+    if admin::ioprio_class(value) == admin::IOPRIO_CLASS_RT && current_euid() != 0 {
+        return EPERM as i64;
+    }
+    unsafe {
+        match which {
+            admin::IOPRIO_WHO_PROCESS => {
+                let Some(t) = ioprio_find_task(who) else {
+                    return ESRCH as i64;
+                };
+                ioprio_apply(t, value)
+            }
+            admin::IOPRIO_WHO_PGRP => {
+                let target = if who == 0 {
+                    sched::get_pgid(sched::current_tgid())
+                } else {
+                    who as u32
+                };
+                let mut found = false;
+                for i in 0..sched::MAX_TASKS {
+                    let Some(t) = sched::task_mut(i as u32) else { continue };
+                    if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).pgid != target {
+                        continue;
+                    }
+                    found = true;
+                    let ret = ioprio_apply(t, value);
+                    if ret != 0 {
+                        return ret;
+                    }
+                }
+                if !found {
+                    ESRCH as i64
+                } else {
+                    0
+                }
+            }
+            admin::IOPRIO_WHO_USER => {
+                let uid = if who == 0 { current_euid() } else { who as u32 };
+                let mut found = false;
+                for i in 0..sched::MAX_TASKS {
+                    let Some(t) = sched::task_mut(i as u32) else { continue };
+                    if (*t).used == 0 || (*t).abi != ABI_LINUX || (*t).cred.uid != uid {
+                        continue;
+                    }
+                    found = true;
+                    let ret = ioprio_apply(t, value);
+                    if ret != 0 {
+                        return ret;
+                    }
+                }
+                if !found {
+                    ESRCH as i64
+                } else {
+                    0
+                }
+            }
+            _ => EINVAL as i64,
+        }
+    }
+}
+
+// ---- syslog(2) over the console dmesg ring --------------------------------
+
+static mut SYSLOG_BUF: [u8; admin::SYSLOG_RING_BYTES as usize] =
+    [0u8; admin::SYSLOG_RING_BYTES as usize];
+/// Bytes of the current ring snapshot already consumed by SYSLOG_ACTION_READ.
+static mut SYSLOG_CURSOR: usize = 0;
+
+unsafe fn syslog_snapshot() -> usize {
+    let buf = &mut *core::ptr::addr_of_mut!(SYSLOG_BUF);
+    crate::console::log_copy(buf)
+}
+
+fn sys_syslog(r: &LinuxRegs) -> i64 {
+    let action = r.rdi as i32 as i64;
+    let len = r.rsi as i32;
+    let user_buf = r.rdx;
+    let root = current_euid() == 0;
+    // Linux's dmesg_restrict=0 policy: everyone may read the whole buffer and
+    // ask its size; every other action needs CAP_SYSLOG.
+    if !root
+        && action != admin::SYSLOG_ACTION_READ_ALL
+        && action != admin::SYSLOG_ACTION_SIZE_BUFFER
+    {
+        return EPERM as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        match action {
+            admin::SYSLOG_ACTION_CLOSE | admin::SYSLOG_ACTION_OPEN => 0,
+            admin::SYSLOG_ACTION_READ
+            | admin::SYSLOG_ACTION_READ_ALL
+            | admin::SYSLOG_ACTION_READ_CLEAR => {
+                if user_buf == 0 || len < 0 {
+                    return EINVAL as i64;
+                }
+                if len == 0 {
+                    return 0;
+                }
+                let ring = syslog_snapshot();
+                if action == admin::SYSLOG_ACTION_READ {
+                    let unread = ring.saturating_sub(SYSLOG_CURSOR);
+                    let take = (len as usize).min(unread);
+                    if take == 0 {
+                        return 0;
+                    }
+                    let off = SYSLOG_CURSOR;
+                    SYSLOG_CURSOR += take;
+                    let buf = &*core::ptr::addr_of!(SYSLOG_BUF);
+                    if write_user(pml4, user_buf, &buf[off..off + take]).is_err() {
+                        return EFAULT as i64;
+                    }
+                    return take as i64;
+                }
+                let n = (len as usize).min(ring);
+                let start = ring - n;
+                let buf = &*core::ptr::addr_of!(SYSLOG_BUF);
+                if write_user(pml4, user_buf, &buf[start..start + n]).is_err() {
+                    return EFAULT as i64;
+                }
+                SYSLOG_CURSOR = ring;
+                n as i64
+            }
+            admin::SYSLOG_ACTION_CLEAR => {
+                // The ring is owned by the console and has no clear API; only
+                // the read cursor can be advanced.  Do not claim a clear that
+                // leaves READ_ALL returning the old records.
+                ENOSYS as i64
+            }
+            admin::SYSLOG_ACTION_CONSOLE_OFF
+            | admin::SYSLOG_ACTION_CONSOLE_ON
+            | admin::SYSLOG_ACTION_CONSOLE_LEVEL => {
+                // No console loglevel filter exists; accepting these would be
+                // a no-op success that misleads a logger.
+                ENOSYS as i64
+            }
+            admin::SYSLOG_ACTION_SIZE_UNREAD => {
+                let ring = syslog_snapshot();
+                ring.saturating_sub(SYSLOG_CURSOR) as i64
+            }
+            admin::SYSLOG_ACTION_SIZE_BUFFER => admin::SYSLOG_RING_BYTES,
+            _ => EINVAL as i64,
+        }
+    }
+}
+
+// ---- quotas ---------------------------------------------------------------
+
+/// Resolve the `special` argument of `quotactl(2)`.
+///
+/// Linux resolves a block-device path and then a mounted superblock.  FerrumOS
+/// block volumes are named `ata0s`/`ata1m` rather than exposed as `/dev`
+/// nodes, so both `/dev/ata0s` and the bare volume name are accepted in
+/// addition to real VFS paths.  Anything that exists but is not such a volume
+/// is `ENOTBLK`, a missing path is `ENOENT`, and a known volume that is not
+/// mounted is `ENODEV` — the same order Linux uses.
+unsafe fn quota_mounted_special(src: &[u8]) -> i64 {
+    let Ok(text) = core::str::from_utf8(src) else {
+        return ENOENT as i64;
+    };
+    if text.is_empty() {
+        return ENOENT as i64;
+    }
+    let mut volume_name: Option<&str> = None;
+    if let Some(rest) = text.strip_prefix("/dev/") {
+        if crate::block::source_volume(rest).is_ok() {
+            volume_name = Some(rest);
+        }
+    } else if !text.contains('/') && crate::block::source_volume(text).is_ok() {
+        volume_name = Some(text);
+    }
+    if volume_name.is_none() {
+        return match crate::vfs::lookup_result(text) {
+            Ok(idx) => {
+                let is_block = crate::vfs::stat_info(idx)
+                    .map(|s| s.mode & 0o170000 == 0o060000)
+                    .unwrap_or(false);
+                if is_block {
+                    // A block device node that is not a FerrumOS volume:
+                    // no superblock can be resolved.
+                    ENOSYS as i64
+                } else {
+                    ENOTBLK as i64
+                }
+            }
+            Err(e) => crate::mount::errno(e),
+        };
+    }
+    let name = volume_name.unwrap();
+    let Ok(vi) = crate::block::source_volume(name) else {
+        return ENODEV as i64;
+    };
+    let Some(vol) = crate::block::volume(vi) else {
+        return ENODEV as i64;
+    };
+    let mut mounted = false;
+    for m in 0..crate::mount::MAX_MOUNTS {
+        if let Some((dev, start, sectors)) = crate::mount::volume_of_mount(m as u8) {
+            if dev == vol.dev && start == vol.start_lba && sectors == vol.sectors {
+                mounted = true;
+                break;
+            }
+        }
+    }
+    if mounted {
+        // Valid mounted filesystem, but no `s_qcop`: Linux returns ENOSYS for
+        // every quota command on such a superblock.  FFS2 has no quota tree.
+        ENOSYS as i64
+    } else {
+        ENODEV as i64
+    }
+}
+
+fn sys_quotactl(r: &LinuxRegs) -> i64 {
+    let (cmds, quota_type) = admin::quota_cmd(r.rdi as u32);
+    if quota_type >= admin::MAXQUOTAS {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 {
+        // Q_SYNC may run without a device and is a no-op when no superblock
+        // has quotas enabled; quota_sync_all has no capability check.
+        return if cmds == admin::Q_SYNC {
+            0
+        } else {
+            ENODEV as i64
+        };
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 512];
+    let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    unsafe { quota_mounted_special(path_str(&raw, n)) }
+}
+
+fn sys_quotactl_fd(r: &LinuxRegs) -> i64 {
+    let (_, quota_type) = admin::quota_cmd(r.rsi as u32);
+    if quota_type >= admin::MAXQUOTAS {
+        return EINVAL as i64;
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    unsafe { fdtable::open_put(open) };
+    // The descriptor refers to a FerrumOS mount whose superblock has no quota
+    // operations.
+    ENOSYS as i64
+}
+
+// ---- statmount(2) / listmount(2) -----------------------------------------
+
+fn mount_id_of(slot: u8) -> u64 {
+    slot as u64 + 1
+}
+
+fn mount_slot_of(id: u64) -> Option<u8> {
+    if id == 0 || id > crate::mount::MAX_MOUNTS as u64 {
+        return None;
+    }
+    let slot = (id - 1) as u8;
+    crate::mount::summary(slot).map(|_| slot)
+}
+
+/// Longest proper mount-point prefix, i.e. the parent mount in the mount
+/// tree.  The root entry (slot 0) is the parent of every top-level mount.
+fn mount_parent_slot(slot: u8) -> u8 {
+    if slot == 0 {
+        return 0;
+    }
+    let Some(me) = crate::mount::summary(slot) else {
+        return 0;
+    };
+    let point = &me.point[..me.point_len as usize];
+    let mut best = 0u8;
+    let mut best_len = 0usize;
+    for other in 1..crate::mount::MAX_MOUNTS as u8 {
+        if other == slot {
+            continue;
+        }
+        let Some(m) = crate::mount::summary(other) else {
+            continue;
+        };
+        let p = &m.point[..m.point_len as usize];
+        if p.len() < point.len() && ns_component_match(point, p) && p.len() > best_len {
+            best = other;
+            best_len = p.len();
+        }
+    }
+    best
+}
+
+/// Logical mount point in the caller's mount namespace.  Mounts that live
+/// under another namespace's private `/.ns<N>` alias are not visible here.
+unsafe fn mount_view_point(slot: u8, out: &mut [u8; LINUX_PATH_MAX]) -> Option<usize> {
+    let s = crate::mount::summary(slot)?;
+    let point = &s.point[..s.point_len as usize];
+    let ns = ns_current_mnt();
+    let n = if ns == 0 {
+        point.len()
+    } else {
+        ns_reverse_path(point, out)
+    };
+    if ns == 0 {
+        out[..n].copy_from_slice(point);
+    }
+    if n >= 5 && &out[..5] == b"/.ns" {
+        return None;
+    }
+    Some(n)
+}
+
+fn sys_statmount(r: &LinuxRegs) -> i64 {
+    if r.r10 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut req = [0u8; admin::MNT_ID_REQ_SIZE];
+    if r.rdi == 0 || unsafe { copy_from_user(pml4, r.rdi, &mut req) }.is_err() {
+        return EFAULT as i64;
+    }
+    let size = tx_get_u32(&req, 0) as u64;
+    if size > 4096 {
+        return E2BIG as i64;
+    }
+    if size < admin::MNT_ID_REQ_SIZE as u64 {
+        return EINVAL as i64;
+    }
+    if tx_get_u32(&req, 4) != 0 {
+        return EINVAL as i64;
+    }
+    let id = u64::from_le_bytes(req[8..16].try_into().unwrap());
+    let mask = u64::from_le_bytes(req[16..24].try_into().unwrap());
+    let Some(slot) = mount_slot_of(id) else {
+        return ENOENT as i64;
+    };
+    let Some(summary) = crate::mount::summary(slot) else {
+        return ENOENT as i64;
+    };
+    let bufsize = r.rdx as usize;
+    if r.rsi == 0 && bufsize != 0 {
+        return EFAULT as i64;
+    }
+    let mut header = [0u8; admin::STATMOUNT_SIZE];
+    let mut strings = [0u8; 768];
+    let mut slen = 0usize;
+    let mut written_mask = 0u64;
+    macro_rules! push_string {
+        ($bytes:expr, $field:expr) => {{
+            let off = slen as u32;
+            let bytes = $bytes;
+            if slen + bytes.len() + 1 > strings.len() {
+                return EOVERFLOW as i64;
+            }
+            strings[slen..slen + bytes.len()].copy_from_slice(bytes);
+            slen += bytes.len();
+            strings[slen] = 0;
+            slen += 1;
+            tx_set_u32(&mut header, $field, off);
+        }};
+    }
+    if mask & admin::STATMOUNT_SB_BASIC != 0 {
+        written_mask |= admin::STATMOUNT_SB_BASIC;
+        tx_set_u32(&mut header, admin::SM_SB_DEV_MAJOR, 0);
+        tx_set_u32(&mut header, admin::SM_SB_DEV_MINOR, slot as u32 + 1);
+        tx_set_i64(&mut header, admin::SM_SB_MAGIC, summary.kind.magic() as i64);
+        tx_set_u32(
+            &mut header,
+            admin::SM_SB_FLAGS,
+            if summary.rw { 0 } else { 1 }, // SB_RDONLY
+        );
+    }
+    if mask & admin::STATMOUNT_MNT_BASIC != 0 {
+        written_mask |= admin::STATMOUNT_MNT_BASIC;
+        let parent = mount_parent_slot(slot);
+        tx_set_i64(&mut header, admin::SM_MNT_ID, mount_id_of(slot) as i64);
+        tx_set_i64(
+            &mut header,
+            admin::SM_MNT_PARENT_ID,
+            mount_id_of(parent) as i64,
+        );
+        tx_set_u32(&mut header, admin::SM_MNT_ID_OLD, mount_id_of(slot) as u32);
+        tx_set_u32(
+            &mut header,
+            admin::SM_MNT_PARENT_ID_OLD,
+            mount_id_of(parent) as u32,
+        );
+        let mut attr = 0x20u64; // MOUNT_ATTR_STRICTATIME
+        if !summary.rw {
+            attr |= admin::MOUNT_ATTR_RDONLY;
+        }
+        tx_set_i64(&mut header, admin::SM_MNT_ATTR, attr as i64);
+        tx_set_i64(
+            &mut header,
+            admin::SM_MNT_PROPAGATION,
+            admin::MS_PRIVATE as i64,
+        );
+    }
+    if mask & admin::STATMOUNT_PROPAGATE_FROM != 0 {
+        written_mask |= admin::STATMOUNT_PROPAGATE_FROM;
+        // No shared/slave propagation exists, so nothing can propagate in.
+    }
+    if mask & admin::STATMOUNT_FS_TYPE != 0 {
+        push_string!(summary.kind.name().as_bytes(), admin::SM_FS_TYPE);
+        written_mask |= admin::STATMOUNT_FS_TYPE;
+    }
+    if mask & admin::STATMOUNT_MNT_ROOT != 0 {
+        push_string!(b"/", admin::SM_MNT_ROOT);
+        written_mask |= admin::STATMOUNT_MNT_ROOT;
+    }
+    if mask & admin::STATMOUNT_MNT_POINT != 0 {
+        let mut point = [0u8; LINUX_PATH_MAX];
+        let view = unsafe { mount_view_point(slot, &mut point) };
+        let Some(pn) = view else {
+            return ENOENT as i64;
+        };
+        push_string!(&point[..pn], admin::SM_MNT_POINT);
+        written_mask |= admin::STATMOUNT_MNT_POINT;
+    }
+
+    let total = admin::STATMOUNT_SIZE + slen;
+    if slen != 0 && bufsize < total {
+        return EOVERFLOW as i64;
+    }
+    let header_len = bufsize.min(admin::STATMOUNT_SIZE);
+    let reported = header_len
+        + if header_len == admin::STATMOUNT_SIZE {
+            slen
+        } else {
+            0
+        };
+    tx_set_u32(&mut header, admin::SM_SIZE, reported as u32);
+    tx_set_i64(&mut header, admin::SM_MASK, written_mask as i64);
+    if header_len != 0 && unsafe { write_user(pml4, r.rsi, &header[..header_len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    if header_len == admin::STATMOUNT_SIZE && slen != 0 {
+        if unsafe { write_user(pml4, r.rsi + admin::STATMOUNT_SIZE as u64, &strings[..slen]) }
+            .is_err()
+        {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_listmount(r: &LinuxRegs) -> i64 {
+    if r.r10 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut req = [0u8; admin::MNT_ID_REQ_SIZE];
+    if r.rdi == 0 || unsafe { copy_from_user(pml4, r.rdi, &mut req) }.is_err() {
+        return EFAULT as i64;
+    }
+    let size = tx_get_u32(&req, 0) as u64;
+    if size > 4096 {
+        return E2BIG as i64;
+    }
+    if size < admin::MNT_ID_REQ_SIZE as u64 {
+        return EINVAL as i64;
+    }
+    if tx_get_u32(&req, 4) != 0 {
+        return EINVAL as i64;
+    }
+    let parent_id = u64::from_le_bytes(req[8..16].try_into().unwrap());
+    let last_id = u64::from_le_bytes(req[16..24].try_into().unwrap());
+    if parent_id != admin::LSMT_ROOT && mount_slot_of(parent_id).is_none() {
+        return ENOENT as i64;
+    }
+    let nr = r.rdx as usize;
+    if nr > 65536 {
+        return EFAULT as i64;
+    }
+    if nr == 0 {
+        return 0;
+    }
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    let parent_slot = if parent_id == admin::LSMT_ROOT {
+        None
+    } else {
+        Some((parent_id - 1) as u8)
+    };
+    let mut count = 0usize;
+    for slot in 0..crate::mount::MAX_MOUNTS as u8 {
+        if crate::mount::summary(slot).is_none() {
+            continue;
+        }
+        let id = mount_id_of(slot);
+        if id <= last_id {
+            continue;
+        }
+        if let Some(parent) = parent_slot {
+            if slot == parent {
+                continue;
+            }
+            // Walk the mount tree upwards; only descendants are returned.
+            let mut cur = slot;
+            let mut descendant = false;
+            for _ in 0..crate::mount::MAX_MOUNTS {
+                let p = mount_parent_slot(cur);
+                if p == parent {
+                    descendant = true;
+                    break;
+                }
+                if p == cur {
+                    break;
+                }
+                cur = p;
+            }
+            if !descendant {
+                continue;
+            }
+        }
+        if unsafe { write_user(pml4, r.rsi + (count as u64) * 8, &id.to_le_bytes()) }.is_err() {
+            return EFAULT as i64;
+        }
+        count += 1;
+        if count == nr {
+            break;
+        }
+    }
+    count as i64
 }
 
 #[no_mangle]
@@ -19848,6 +21488,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         150 => sys_munlock(regs),
         151 => sys_mlockall(regs),
         152 => 0,
+        153 => sys_vhangup(regs),
         325 => sys_mlock2(regs),
         56 => sys_clone(regs),
         57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0) },
@@ -19865,9 +21506,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         80 => sys_chdir(regs),
         81 => sys_fchdir(regs),
         35 => sys_nanosleep(regs),
+        36 => sys_getitimer(regs),
+        37 => sys_alarm(regs),
+        38 => sys_setitimer(regs),
         96 => sys_gettimeofday(regs),
         98 => sys_getrusage(regs),
         99 => sys_sysinfo(regs),
+        100 => sys_times(regs),
+        103 => sys_syslog(regs),
         157 => sys_prctl(regs),
         201 => sys_time(regs),
         217 => sys_getdents64(regs),
@@ -19935,6 +21581,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         143 => sys_sched_getparam(regs),
         144 => sys_sched_setscheduler(regs),
         145 => sys_sched_getscheduler(regs),
+        146 => sys_sched_get_priority_max(regs),
+        147 => sys_sched_get_priority_min(regs),
+        148 => sys_sched_rr_get_interval(regs),
         299 => sys_recvmmsg(regs),
         307 => sys_sendmmsg(regs),
         308 => sys_setns(regs),
@@ -19944,6 +21593,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         334 => sys_rseq(regs),
         218 => sys_set_tid_address(regs),
         228 => sys_clock_gettime(regs),
+        227 => sys_clock_settime(regs),
+        305 => sys_clock_adjtime(regs),
+        251 => sys_ioprio_set(regs),
+        252 => sys_ioprio_get(regs),
         232 => sys_epoll_wait(regs),
         233 => sys_epoll_ctl(regs),
         234 => sys_tgkill(regs),
@@ -19972,6 +21625,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         464 => sys_getxattrat(regs),
         465 => sys_listxattrat(regs),
         466 => sys_removexattrat(regs),
+        443 => sys_quotactl_fd(regs),
+        457 => sys_statmount(regs),
+        458 => sys_listmount(regs),
         288 => sys_accept4(regs),
         293 => sys_pipe2(regs),
         302 => sys_prlimit64(regs),
@@ -20007,6 +21663,11 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         460 => sys_lsm_set_self_attr(regs),
         461 => sys_lsm_list_modules(regs),
         462 => sys_mseal(regs),
+        159 => sys_adjtimex(regs),
+        161 => sys_chroot(regs),
+        164 => sys_settimeofday(regs),
+        169 => sys_reboot(regs),
+        179 => sys_quotactl(regs),
         _ => ENOSYS as i64,
         },
     };

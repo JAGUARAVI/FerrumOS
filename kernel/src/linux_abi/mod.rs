@@ -18,6 +18,9 @@
 //!   and pre-handler pointer/length validation;
 //! * [`abi`] — wire-format structures and constants (stat, statx,
 //!   epoll_event, clone_args, sockets, mmap, futex, rseq, ...);
+//! * [`admin`] — administrative wire formats (itimers, `struct timex`,
+//!   quota commands, reboot magic, ioprio, `syslog` actions and the
+//!   `statmount`/`listmount` request/response layout);
 //! * [`elf`] — Linux ELF64 header/program-header validation, including
 //!   `ET_DYN`, `PT_INTERP` and `AT_PHDR` derivation;
 //! * [`auxv`] — `AT_*` keys, vector builder and the initial `argc/argv/envp/
@@ -48,6 +51,7 @@
 #![allow(unused_imports)]
 
 pub mod abi;
+pub mod admin;
 pub mod auxv;
 pub mod caps;
 pub mod dispatcher;

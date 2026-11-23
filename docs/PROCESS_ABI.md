@@ -190,8 +190,34 @@ shell's serial `^C` remains a shell-level kill, not a tty signal.
 
 Missing: `SA_SIGINFO` data (`rsi` is 0), alternate signal stacks
 (`sigaltstack` accepts and ignores), `SA_RESTART`, `sigwait`/`sigtimedwait`,
-stop/continue job control, core dumps, `setitimer`/POSIX timers and FPU state
-in the frame. A SIGSEGV handler that simply returns re-faults, as on Linux.
+stop/continue job control, core dumps, FPU state in the frame and full
+POSIX-timer siginfo payloads. A SIGSEGV handler that simply returns
+re-faults, as on Linux.
+
+## Process clocks, interval timers and process-wide roots
+
+`times(100)` returns PIT uptime in `USER_HZ` and fills `struct tms` from the
+thread group's `cpu_ticks`. There is no user/kernel split, so all ticks are
+reported as `utime` and `stime` is zero; reaped children are not accumulated
+into `cutime`/`cstime`.
+
+`getitimer(36)`, `setitimer(38)` and `alarm(37)` are real process-wide timers
+over the same PIT/CMOS bases as POSIX timers. `ITIMER_REAL` uses wall time and
+`SIGALRM`; `ITIMER_VIRTUAL`/`ITIMER_PROF` use the process CPU tick total and
+`SIGVTALRM`/`SIGPROF` (they report the same total until a kernel/user split
+exists). Timers are not inherited by fork and are cleared on exec and leader
+reap. `tests/linux/admin_probe.c` proves one-shot/interval delivery, alarm
+readback/disarm, CPU-clock delivery and the no-split note.
+
+`chroot(161)` gives a process (and its thread group) a lexical root: absolute
+paths are prefixed with the root, `..` clamps there, fork inherits it and
+exec preserves it. The cwd may remain outside the root, and absolute symlink
+targets are still resolved by the shared VFS, so this is not a security
+boundary. `pivot_root` remains `ENOSYS` (no bind/move of the old root).
+
+`ioprio_set`/`ioprio_get` store and validate a per-thread Linux I/O priority
+class/level, but the kernel has no block I/O scheduler to weight, and the
+value is not inherited across fork.
 
 ## Known gaps / non-claims
 

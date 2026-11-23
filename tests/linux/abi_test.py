@@ -399,6 +399,13 @@ def main() -> int:
              "-o", timerprobe],
             check=True,
         )
+        adminprobe = os.path.join(work, "adminprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "admin_probe.c"),
+             "-o", adminprobe],
+            check=True,
+        )
         procprobe = os.path.join(work, "procprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -477,6 +484,7 @@ def main() -> int:
             (seccompprobe, "/bin/seccompprobe"),
             (secprobe, "/bin/secprobe"),
             (timerprobe, "/bin/timerprobe"),
+            (adminprobe, "/bin/adminprobe"),
             (procprobe, "/bin/procprobe"),
             (sysfsprobe, "/bin/sysfsprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
@@ -1007,6 +1015,29 @@ def main() -> int:
                     + out_timer.decode("utf-8", "replace")[-2400:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_timer):
                 failures.append("timer probe did not exit 0")
+
+            # Administrative syscalls: itimers/alarm, times, clock discipline,
+            # syslog reads, quotactl ABI errors, reboot checks, chroot,
+            # ioprio, mount inquiry and the documented ENOSYS facilities.
+            q.send("linux /disk/bin/adminprobe")
+            out_admin = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_admin)
+            for marker in (
+                b"ADMIN-ITIMER-OK", b"ADMIN-TIMES-OK", b"ADMIN-CLOCK-OK",
+                b"ADMIN-SCHED-OK", b"ADMIN-SYSLOG-OK", b"ADMIN-QUOTA-OK",
+                b"ADMIN-REBOOT-ERRNO-OK", b"ADMIN-CHROOT-OK",
+                b"ADMIN-IOPRIO-OK", b"ADMIN-UNSUPPORTED-OK",
+                b"ADMIN-MOUNTINFO-OK", b"ADMIN-OK"):
+                if marker not in out_admin:
+                    failures.append(
+                        "admin probe: " + marker.decode() + " missing; got:\n"
+                        + out_admin.decode("utf-8", "replace")[-3000:])
+            if b"ADMIN-FAIL" in out_admin:
+                failures.append(
+                    "admin probe reported a failure; got:\n"
+                    + out_admin.decode("utf-8", "replace")[-3000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_admin):
+                failures.append("admin probe did not exit 0")
 
             # Read-only /proc compatibility layer: live status/stat/statm,
             # meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir,

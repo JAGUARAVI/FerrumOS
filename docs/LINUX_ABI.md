@@ -667,10 +667,119 @@ signal.  Notification modes other than those two return `EOPNOTSUPP`.
 count is the number of expirations skipped while a previous signal was still
 pending.  Timers are not inherited by fork, are disassociated by execve, and
 are dropped when the process's last leader slot is reaped.  The 17th live
-timer returns `EAGAIN`.  `alarm`, `getitimer` and `setitimer` remain ENOSYS.
+timer returns `EAGAIN`.  `alarm`, `getitimer` and `setitimer` share the same
+clock bases and signal delivery; see the administrative-syscall section below.
 `tests/linux/timer_probe.c` proves invalid IDs/clocks/notification modes,
 one-shot/interval/absolute delivery, overrun, SIGEV_NONE, fork/exec
 semantics and the bounded table.
+
+### Administrative syscalls
+
+`tests/linux/admin_probe.c` (run by `make test-linux`) covers this surface.
+It asserts both the working state and the exact errno for every deliberately
+absent facility; a call that cannot do its job is never a fake success.
+
+**Interval timers and process times.** `getitimer(36)`, `setitimer(38)` and
+`alarm(37)` are real per-process timers over the same 1 ms PIT/CMOS clock as
+`clock_gettime`.  `ITIMER_REAL` counts wall time and queues `SIGALRM`;
+`ITIMER_VIRTUAL` and `ITIMER_PROF` count the thread group's `cpu_ticks` and
+queue `SIGVTALRM`/`SIGPROF`.  FerrumOS does not split user and kernel time, so
+`ITIMER_PROF` currently observes the same CPU total as `ITIMER_VIRTUAL`; this
+is documented rather than presented as a distinct profile clock.  One-shot
+and interval timers, `setitimer` old-value readback, `alarm()`'s
+rounded-up remaining seconds and zero-value disarm match Linux.  Timers are
+process-owned (not inherited by fork) and cleared on exec and leader reap.
+`times(100)` returns PIT uptime in `USER_HZ` and writes `struct tms`; `utime`
+is the thread group's CPU ticks, `stime` is zero because ticks are not split,
+and `cutime`/`cstime` are not accumulated across reaped children.
+
+**Wall-clock discipline.** `settimeofday(164)` and `clock_settime(227)` set
+the CMOS/PIT wall-clock base (root only, `CLOCK_REALTIME` only); the
+sub-second part is carried in the software correction.  The stored timezone
+is returned by `gettimeofday` but is not used to warp the clock.
+`adjtimex(159)` and `clock_adjtime(305)` implement a bounded software NTP
+clock: `ADJ_SETOFFSET` steps the clock, `ADJ_OFFSET`/adjtime slews at
+500 ppm, `ADJ_FREQUENCY` applies a scaled-ppm rate correction, and
+`ADJ_MAXERROR`/`ADJ_ESTERROR`/`ADJ_STATUS`/`ADJ_TAI`/`ADJ_TIMECONST` are
+stored and reported.  There is no PLL, PPS, leap-second or tick
+reprogramming: those status/mode bits are `EINVAL`, `ADJ_TICK` is `EINVAL`,
+and a non-root time change is `EPERM`.  `clock_adjtime` returns
+`EOPNOTSUPP` for monotonic/CPU clocks and `EINVAL` for unknown clock ids,
+matching `do_clock_adjtime`.  Every Linux clock path (`clock_gettime`,
+`gettimeofday`, `time`, POSIX timers, timerfd) reads the corrected clock.
+
+**`syslog(103)`** reads the real 16 KiB console dmesg ring:
+`READ_ALL`, `READ_CLEAR`, `READ` (non-blocking, advances a global cursor),
+`SIZE_UNREAD` and `SIZE_BUFFER`.  `CLEAR` and the `CONSOLE_OFF/ON/LEVEL`
+actions are `ENOSYS`: the console ring has no clear or loglevel-filter API,
+and returning success would misreport what the kernel did.  Non-root callers
+may read all messages and ask the buffer size, matching the unrestricted
+`dmesg_restrict=0` policy.
+
+**Quotas.** `quotactl(179)` performs the real ABI work: `QCMD(cmd, type)`
+decoding, `type >= MAXQUOTAS` → `EINVAL`, `Q_SYNC` without a device → 0,
+`special` resolution (`ENOENT`/`ENOTBLK`/`ENODEV`), and the per-command
+permission split.  `quotactl_fd(443)` validates the descriptor (`EBADF`) and
+type (`EINVAL`).  Every FerrumOS superblock has no quota operations, so a
+valid mounted device returns `ENOSYS` — exactly what Linux returns when
+`sb->s_qcop == NULL` (before its capability check).  FFS2 has no on-disk
+quota tree; implementing real accounting requires VFS/FFS2 write hooks and an
+on-disk quota record, which are outside this change.  This makes the last
+missing headless-Firefox checklist call ABI-correct while not pretending
+quotas are enforced.
+
+**reboot(169)** validates both magics, requires root (`EPERM`), and implements
+`RESTART`, `RESTART2`, `POWER_OFF` and `HALT` through the real ACPI/8042
+reset and poweroff paths after a filesystem sync.  `CAD_ON/OFF` (no keyboard
+CAD policy hook), `KEXEC` and `SW_SUSPEND` are `ENOSYS`; an unknown command
+is `EINVAL`.
+
+**chroot(161)** installs a per-process lexical root (shared by threads,
+inherited by fork, preserved across exec), applies it to absolute paths,
+clamps `..` at the root and reports `getcwd` relative to it.  It does not
+change the cwd, and the shared VFS still resolves absolute symlink targets
+outside the tree; that escape (plus fd-based escape) is a documented limit,
+not a security boundary.  `pivot_root(155)` stays `ENOSYS`: it needs a
+bind/move of the old root at `put_old` and a mount-tree graft; chroot covers
+only the root-switch half.
+
+**I/O priorities.** `ioprio_set(251)`/`ioprio_get(252)` implement the Linux
+class/level encoding, `PROCESS`/`PGRP`/`USER` selectors, raw-vs-effective
+readback (effective defaults derive from nice as `(nice+20)/5`) and the
+`RT`-class root requirement.  FerrumOS has no block I/O scheduler, so the
+stored value is compatibility state (like `nice`), not a scheduling promise,
+and it is not inherited across fork.
+
+**Mount inquiry.** `statmount(457)` and `listmount(458)` are real read-only
+queries over the mount table: unique slot IDs (`1` is the root mount),
+parent chains, superblock dev/magic/flags, mount attributes, and
+`fs_type`/`mnt_root`/`mnt_point` strings with `EOVERFLOW` when the caller's
+buffer is too small.  `listmount` supports `LSMT_ROOT`, ID ordering and
+resume-after-`param`; private mount namespaces translate points through their
+alias tree.  There are no propagation groups, `mnt_ns_id`/NSFS handles or
+mount-attribute changes.  The mount-construction fd API
+(`fsopen`/`fsconfig`/`fsmount`/`fspick`/`open_tree`/`move_mount`/
+`mount_setattr`) remains `ENOSYS`: there are no filesystem-context or
+detached-mount descriptors, no superblock reconfiguration and no mount-tree
+move/graft.
+
+**Deliberate ENOSYS classifications** (the Linux x86_64 result for a kernel
+built without the facility): `uselib` (sys_ni), old `sysfs`
+(`CONFIG_SYSFS_SYSCALL=n`), `_sysctl` (removed in 5.5, sys_ni), `acct`
+(no BSD process accounting), `swapon`/`swapoff` (no swap subsystem),
+`iopl`/`ioperm` (no I/O bitmap, the `CONFIG_X86_IOPL_IOPERM=n` model),
+`create_module`/`init_module`/`delete_module`/`get_kernel_syms`/
+`query_module`/`finit_module` (no module loader), `kexec_load`/
+`kexec_file_load` (no kexec), `nfsservctl`/`getpmsg`/`putpmsg`/
+`afs_syscall`/`tuxcall`/`security`/`vserver` (sys_ni), and all six NUMA
+calls `mbind`/`set_mempolicy`/`get_mempolicy`/`migrate_pages`/`move_pages`/
+`set_mempolicy_home_node` (single-node `CONFIG_NUMA=n` model).  `ustat(136)`
+is also `ENOSYS` with a narrower blocker: VFS `stat` has no per-mount
+`st_dev` identity and there is no `dev_t`-to-superblock lookup, so pretending
+to resolve the caller's device would be false.  `vhangup(153)` is real over
+the caller's PTY controlling terminal (root only; deferred SIGHUP/SIGCONT)
+and returns `ENXIO` when there is no controlling tty.
+
 
 ### io_uring (425/426/427)
 
