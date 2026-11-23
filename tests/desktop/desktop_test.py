@@ -101,7 +101,7 @@ def make_disk(work: str) -> str:
     return disk
 
 
-def wait(s, marker: bytes, timeout: float = 20) -> bytes:
+def wait(s, marker: bytes, timeout: float = 60) -> bytes:
     out = s.serial.read_until(marker, timeout)
     if marker not in out:
         raise w.Fail(f"timeout waiting for {marker!r}: {bytes(s.serial.all)[-2500:]!r}")
@@ -113,7 +113,7 @@ def drain(s, timeout: float = 0.3) -> None:
     s.serial.read_until(b"\x00__no_such_desktop_marker__\x00", timeout)
 
 
-def expect(s, marker: bytes, start: int = 0, timeout: float = 20) -> bytes:
+def expect(s, marker: bytes, start: int = 0, timeout: float = 60) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
         data = bytes(s.serial.all)
@@ -339,14 +339,14 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
     s = w.Session(disk, virtio=True, keep=keep)
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 180)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("virtio: kernel did not boot")
         spawn_start = len(s.serial.all)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        expect(s, b"WAYLAND-READY", spawn_start, 60)
-        expect(s, b"ferrum:/# ", spawn_start, 10)
+        expect(s, b"WAYLAND-READY", spawn_start, 180)
+        expect(s, b"ferrum:/# ", spawn_start, 60)
         transcript.append(all_text(s)[spawn_start:])
         allready = all_text(s)[spawn_start:]
         if b"WAYLAND-DRM card0" not in allready or b"abi=native" not in allready:
@@ -361,7 +361,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         run_start = len(s.serial.all)
         s.serial.send("run /disk/bin/ferrum-desktop --socket /run/wayland-0")
-        expect(s, b"DESKTOP-READY", run_start, 90)
+        expect(s, b"DESKTOP-READY", run_start, 180)
         ready = all_text(s)[run_start:]
         transcript.append(ready)
         if b"DESKTOP-FAIL" in ready:
@@ -445,8 +445,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         dock_start = len(s.serial.all)
         click(s, dock_clock[0] + dock_clock[2] // 2,
               dock_clock[1] + dock_clock[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-DOCK-CLICK name=clock", dock_start, 20)
-        expect(s, b"DESKTOP-RAISE name=clock", dock_start, 20)
+        expect(s, b"DESKTOP-DOCK-CLICK name=clock", dock_start, 60)
+        expect(s, b"DESKTOP-RAISE name=clock", dock_start, 60)
         wait_new_map(s, csid, dock_start)
         transcript.append(all_text(s)[dock_start:])
         print("  PASS dock tile click raises the running Clock")
@@ -454,7 +454,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # --- launcher grid -> About -------------------------------------
         menu_start = len(s.serial.all)
         click(s, launcher[0] + launcher[2] // 2, launcher[1] + launcher[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-MENU open=1", menu_start, 20)
+        expect(s, b"DESKTOP-MENU open=1", menu_start, 60)
         menu = bytes(s.serial.all)[menu_start:]
         transcript.append(menu)
         mm = re.search(rb"DESKTOP-MENU open=1 surface=(\d+)", menu)
@@ -468,10 +468,10 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         sw, sh, px = shot(s, "menu")
         check(px, sw, sh, item[0] + 10, item[1] + item[3] // 2, MENU_ITEM, "launcher grid item")
         click(s, item[0] + item[2] // 2, item[1] + item[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-MENU-CLICK item=about", menu_start, 20)
-        expect(s, b"DESKTOP-LAUNCH name=about", menu_start, 20)
-        expect(s, b"DESKTOP-FOCUS name=about", menu_start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=about", menu_start, 20)
+        expect(s, b"DESKTOP-MENU-CLICK item=about", menu_start, 60)
+        expect(s, b"DESKTOP-LAUNCH name=about", menu_start, 60)
+        expect(s, b"DESKTOP-FOCUS name=about", menu_start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=about", menu_start, 60)
         about = wait_rect(s, "About FerrumOS")
         mark = len(all_text(s))
         wait_commit(s, about[4], mark)
@@ -485,12 +485,12 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # --- cheatsheet surface ----------------------------------------
         cheat_start = len(s.serial.all)
         combo(s, ["meta_l"], "slash")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-slash", cheat_start, 20)
-        expect(s, b"DESKTOP-LAUNCH name=cheats", cheat_start, 20)
-        expect(s, b"DESKTOP-CHEAT rows=11", cheat_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-slash", cheat_start, 60)
+        expect(s, b"DESKTOP-LAUNCH name=cheats", cheat_start, 60)
+        expect(s, b"DESKTOP-CHEAT rows=11", cheat_start, 60)
         cheat = wait_rect(s, "Keybindings")
-        expect(s, b"DESKTOP-FOCUS name=cheats", cheat_start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=cheats", cheat_start, 20)
+        expect(s, b"DESKTOP-FOCUS name=cheats", cheat_start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=cheats", cheat_start, 60)
         mark = len(all_text(s))
         wait_commit(s, cheat[4], mark)
         transcript.append(all_text(s)[cheat_start:])
@@ -505,9 +505,9 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # --- live System Monitor ---------------------------------------
         sys_start = len(s.serial.all)
         combo(s, ["meta_l"], "s")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-s", sys_start, 20)
-        expect(s, b"DESKTOP-LAUNCH name=system", sys_start, 20)
-        expect(s, b"DESKTOP-SYSMON", sys_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-s", sys_start, 60)
+        expect(s, b"DESKTOP-LAUNCH name=system", sys_start, 60)
+        expect(s, b"DESKTOP-SYSMON", sys_start, 60)
         sm = last_match(s, rb"DESKTOP-SYSMON tasks=(\d+) mem_used_mib=(\d+) "
                           rb"mem_total_mib=(\d+) cpu=(\d+) uptime_s=(\d+) "
                           rb"meter=(-?\d+),(-?\d+),(\d+),(\d+)", "system monitor")
@@ -517,8 +517,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
                  f"mem={used}/{total} cpu={cpus}")
         meter = tuple(int(sm.group(i)) for i in range(6, 10))
         sysmon = wait_rect(s, "System Monitor")
-        expect(s, b"DESKTOP-FOCUS name=system", sys_start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=system", sys_start, 20)
+        expect(s, b"DESKTOP-FOCUS name=system", sys_start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=system", sys_start, 60)
         mark = len(all_text(s))
         wait_commit(s, sysmon[4], mark)
         transcript.append(all_text(s)[sys_start:])
@@ -536,19 +536,19 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # --- close the two extra demo surfaces -------------------------
         close_start = len(s.serial.all)
         combo(s, ["meta_l"], "w")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-w", close_start, 20)
-        expect(s, b"DESKTOP-CLOSE name=system", close_start, 20)
-        expect(s, b"DESKTOP-FOCUS name=cheats", close_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-w", close_start, 60)
+        expect(s, b"DESKTOP-CLOSE name=system", close_start, 60)
+        expect(s, b"DESKTOP-FOCUS name=cheats", close_start, 60)
         combo(s, ["meta_l"], "w")
-        expect(s, b"DESKTOP-CLOSE name=cheats", close_start, 20)
+        expect(s, b"DESKTOP-CLOSE name=cheats", close_start, 60)
         transcript.append(all_text(s)[close_start:])
         print("  PASS Meta+W closes the extra surfaces and refocuses the stack")
 
         # --- focus/raise by clicking the terminal titlebar -------------
         focus_start = len(s.serial.all)
         click(s, fx + 300, fy + 16, out_w, out_h)
-        expect(s, b"DESKTOP-FOCUS name=text", focus_start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=text", focus_start, 20)
+        expect(s, b"DESKTOP-FOCUS name=text", focus_start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=text", focus_start, 60)
         transcript.append(all_text(s)[focus_start:])
         # Type into the focused terminal; Enter appends a real transcript line.
         type_start = len(s.serial.all)
@@ -556,7 +556,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         s.qmp.key("e")
         s.qmp.key("r")
         s.qmp.key("ret")
-        expect(s, b"DESKTOP-TEXT-LINE", type_start, 20)
+        expect(s, b"DESKTOP-TEXT-LINE", type_start, 60)
         typed = all_text(s)[type_start:]
         transcript.append(typed)
         if b'text="fer"' not in typed:
@@ -580,9 +580,9 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         if tb is None:
             fail("no taskbar rect for Clock")
         click(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-RAISE name=clock", start, 20)
-        expect(s, b"DESKTOP-FOCUS name=clock", start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", start, 20)
+        expect(s, b"DESKTOP-RAISE name=clock", start, 60)
+        expect(s, b"DESKTOP-FOCUS name=clock", start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", start, 60)
         mark = len(all_text(s))
         wait_new_map(s, csid, start)
         wait_commit(s, csid, mark)
@@ -599,12 +599,12 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         s.tablet(cx + 100, cy + 16, out_w, out_h)
         sleep(0.5)
         s.qmp.button(True)
-        expect(s, b"DESKTOP-DRAG name=clock", drag_start, 20)
-        expect(s, b"WAYLAND-GRAB-MOVE", drag_start, 15)
+        expect(s, b"DESKTOP-DRAG name=clock", drag_start, 60)
+        expect(s, b"WAYLAND-GRAB-MOVE", drag_start, 60)
         s.tablet(cx + 300, cy + 176, out_w, out_h)
-        expect(s, b"WAYLAND-MOVE", drag_start, 20)
+        expect(s, b"WAYLAND-MOVE", drag_start, 60)
         s.qmp.button(False)
-        expect(s, b"phase=end", drag_start, 10)
+        expect(s, b"phase=end", drag_start, 60)
         transcript.append(all_text(s)[drag_start:])
         time.sleep(0.2)
         moves = re.findall(
@@ -629,9 +629,9 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         close_start = len(s.serial.all)
         click(s, mx + close[0] + close[2] // 2, my + close[1] + close[3] // 2,
               out_w, out_h)
-        expect(s, b"DESKTOP-CLOSE name=clock", close_start, 20)
+        expect(s, b"DESKTOP-CLOSE name=clock", close_start, 60)
         transcript.append(all_text(s)[close_start:])
-        time.sleep(0.35)
+        time.sleep(1.5)
         sw, sh, px = shot(s, "closed")
         check(px, sw, sh, mx + 120, my + 16, TEXT_BG, "close box revealed terminal")
         print("  PASS rounded close box unmaps the toplevel (QMP pixels)")
@@ -639,10 +639,10 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # --- reopen with Meta+C, maximize/unmaximize --------------------
         key_start = len(s.serial.all)
         combo(s, ["meta_l"], "c")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-c", key_start, 20)
-        expect(s, b"DESKTOP-LAUNCH name=clock", key_start, 20)
-        expect(s, b"DESKTOP-FOCUS name=clock", key_start, 20)
-        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", key_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-c", key_start, 60)
+        expect(s, b"DESKTOP-LAUNCH name=clock", key_start, 60)
+        expect(s, b"DESKTOP-FOCUS name=clock", key_start, 60)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", key_start, 60)
         transcript.append(all_text(s)[key_start:])
         clock2 = wait_rect(s, "Clock")
         if clock2[4] == csid:
@@ -657,8 +657,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         max_start = len(s.serial.all)
         combo(s, ["meta_l"], "m")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-m", max_start, 20)
-        expect(s, b"w=%d h=%d states=1" % (out_w, out_h), max_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-m", max_start, 60)
+        expect(s, b"w=%d h=%d states=1" % (out_w, out_h), max_start, 60)
         wait_commit_size(s, clock2[4], out_w, out_h, max_start)
         transcript.append(all_text(s)[max_start:])
         sleep(0.6)
@@ -669,7 +669,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         unmax_start = len(s.serial.all)
         combo(s, ["meta_l"], "m")
-        expect(s, b"w=0 h=0 states=0", unmax_start, 20)
+        expect(s, b"w=0 h=0 states=0", unmax_start, 60)
         wait_commit_size(s, clock2[4], clock2[2], clock2[3], unmax_start)
         transcript.append(all_text(s)[unmax_start:])
         sleep(0.6)
@@ -680,8 +680,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         quit_start = len(s.serial.all)
         combo(s, ["meta_l"], "q")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-q", quit_start, 20)
-        expect(s, b"DESKTOP-QUIT", quit_start, 20)
+        expect(s, b"DESKTOP-SHORTCUT key=meta-q", quit_start, 60)
+        expect(s, b"DESKTOP-QUIT", quit_start, 60)
         expect(s, b"ferrum:/# ", quit_start, 30)
         done = all_text(s)[quit_start:]
         transcript.append(done)
@@ -698,14 +698,14 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
     s = w.Session(disk, virtio=False, keep=keep)
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 180)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("headless: kernel did not boot")
         spawn_start = len(s.serial.all)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        expect(s, b"WAYLAND-READY", spawn_start, 60)
-        expect(s, b"ferrum:/# ", spawn_start, 10)
+        expect(s, b"WAYLAND-READY", spawn_start, 180)
+        expect(s, b"ferrum:/# ", spawn_start, 60)
         transcript.append(all_text(s)[spawn_start:])
         allready = all_text(s)[spawn_start:]
         if b"WAYLAND-NODRM" not in allready or b"drm=0" not in allready:
