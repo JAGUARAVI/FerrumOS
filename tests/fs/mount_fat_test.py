@@ -296,7 +296,7 @@ def main() -> int:
         seed_host = os.path.join(workdir, "host-seed.txt")
         with open(seed_host, "wb") as f:
             f.write(b"host-seeded-ffs2\n")
-        script = "begin\n"
+        script = "begin\nmkdir /bin\nmkdir /host\n"
         for host, guest in ((probe, "/bin/mount_syscall"), (seed_host, "/host/seed.txt")):
             script += f"writefile {guest} 0 {host}\n"
         script += "commit\n"
