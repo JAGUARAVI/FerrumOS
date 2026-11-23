@@ -1,0 +1,326 @@
+diff -ruN patch-a/compositor.rs patch-b/compositor.rs
+--- patch-a/compositor.rs	2026-11-22 19:58:36.763463435 +0000
++++ patch-b/compositor.rs	2026-11-22 19:58:36.770601014 +0000
+@@ -30,6 +30,7 @@
+ const GLOBAL_SEAT: u32 = 3;
+ const GLOBAL_OUTPUT: u32 = 4;
+ const GLOBAL_XDG: u32 = 5;
++const GLOBAL_DATA_DEVICE: u32 = 6;
+ 
+ const COMPOSITOR_VERSION: u32 = 4;
+ const SHM_VERSION: u32 = 1;
+@@ -126,14 +127,34 @@
+ }
+ 
+ struct ShmMap {
+-    ptr: *mut u8,
+-    len: usize,
++    ptr: core::sync::atomic::AtomicUsize,
++    len: core::sync::atomic::AtomicUsize,
++    fd: c_int,
++}
++
++impl ShmMap {
++    fn ptr(&self) -> *mut u8 {
++        self.ptr.load(core::sync::atomic::Ordering::Relaxed) as *mut u8
++    }
++    fn len(&self) -> usize {
++        self.len.load(core::sync::atomic::Ordering::Relaxed)
++    }
++    unsafe fn resize(&self, size: usize) -> bool {
++        let len = (size + 0xfff) & !0xfff;
++        let ptr = mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, self.fd, 0);
++        if ptr == MAP_FAILED { return false; }
++        let old_ptr = self.ptr.swap(ptr as usize, core::sync::atomic::Ordering::Relaxed);
++        let old_len = self.len.swap(len, core::sync::atomic::Ordering::Relaxed);
++        munmap(old_ptr as *mut c_void, old_len);
++        true
++    }
+ }
+ 
+ impl Drop for ShmMap {
+     fn drop(&mut self) {
+         unsafe {
+-            munmap(self.ptr as *mut c_void, self.len);
++            munmap(self.ptr() as *mut c_void, self.len());
++            close(self.fd);
+         }
+     }
+ }
+@@ -189,6 +210,8 @@
+     XdgToplevel,
+     XdgPositioner,
+     Callback,
++    DataDeviceManager,
++    Ignored,
+ }
+ 
+ enum Obj {
+@@ -210,6 +233,8 @@
+     XdgToplevel(XdgToplevel),
+     XdgPositioner,
+     Callback,
++    DataDeviceManager,
++    Ignored,
+ }
+ 
+ impl Obj {
+@@ -233,6 +258,8 @@
+             Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
+             Obj::XdgPositioner => ObjKind::XdgPositioner,
+             Obj::Callback => ObjKind::Callback,
++            Obj::DataDeviceManager => ObjKind::DataDeviceManager,
++            Obj::Ignored => ObjKind::Ignored,
+         }
+     }
+ }
+@@ -301,7 +328,9 @@
+     inputs: Vec<InputDevice>,
+     has_keyboard: bool,
+     has_pointer: bool,
++    no_seat: bool,
+     keymap_fd: c_int,
++    keymap_size: u32,
+     pending_commits: Vec<(usize, u32)>,
+     drm_presented: bool,
+     headless_reported: bool,
+@@ -320,6 +349,7 @@
+     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+     #[link_name = "open"]
+     fn c_open(path: *const i8, flags: c_int, ...) -> c_int;
++    fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+     fn __errno_location() -> *mut c_int;
+ }
+ 
+@@ -337,8 +367,29 @@
+         inputs: Vec<InputDevice>,
+         has_keyboard: bool,
+         has_pointer: bool,
++        no_seat: bool,
+     ) -> Server {
+-        let keymap_fd = unsafe { c_open(b"/dev/null\0".as_ptr() as *const i8, O_RDONLY | O_CLOEXEC) };
++        // Prefer a real XKB v1 keymap when the test image ships one; GTK3
++        // dereferences the default keymap during init and does not cope with
++        // WL_KEYBOARD_KEYMAP_FORMAT_NO_KEYMAP (size 0).
++        let kpath = std::env::var("WAYLAND_KEYMAP")
++            .unwrap_or_else(|_| "/disk/share/xkb/us.xkb".to_string());
++        let mut keymap_fd = unsafe { c_open(b"/dev/null\0".as_ptr() as *const i8, O_RDONLY | O_CLOEXEC) };
++        let mut keymap_size = 0u32;
++        if let Ok(cs) = std::ffi::CString::new(kpath) {
++            let fd = unsafe { c_open(cs.as_ptr(), O_RDONLY | O_CLOEXEC) };
++            if fd >= 0 {
++                let n = unsafe { lseek(fd, 0, 2) }; // SEEK_END
++                if n > 0 && n < 1024 * 1024 {
++                    unsafe { close(keymap_fd); }
++                    keymap_fd = fd;
++                    keymap_size = n as u32;
++                    logline!("WAYLAND-KEYMAP-FILE path={} size={}", cs.to_string_lossy(), n);
++                } else {
++                    unsafe { close(fd); }
++                }
++            }
++        }
+         Server {
+             clients: Vec::new(),
+             kms,
+@@ -364,7 +415,9 @@
+             inputs,
+             has_keyboard,
+             has_pointer,
++            no_seat,
+             keymap_fd,
++            keymap_size,
+             pending_commits: Vec::new(),
+             drm_presented: false,
+             headless_reported: false,
+@@ -404,9 +457,12 @@
+     fn send_all_globals(&mut self, ci: usize, registry: u32) {
+         self.send_global(ci, registry, GLOBAL_COMPOSITOR, "wl_compositor", COMPOSITOR_VERSION);
+         self.send_global(ci, registry, GLOBAL_SHM, "wl_shm", SHM_VERSION);
+-        self.send_global(ci, registry, GLOBAL_SEAT, "wl_seat", SEAT_VERSION);
++        if !self.no_seat {
++            self.send_global(ci, registry, GLOBAL_SEAT, "wl_seat", SEAT_VERSION);
++        }
+         self.send_global(ci, registry, GLOBAL_OUTPUT, "wl_output", OUTPUT_VERSION);
+         self.send_global(ci, registry, GLOBAL_XDG, "xdg_wm_base", XDG_VERSION);
++        self.send_global(ci, registry, GLOBAL_DATA_DEVICE, "wl_data_device_manager", 3);
+     }
+ 
+     fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
+@@ -704,6 +760,34 @@
+             ObjKind::Callback => {
+                 Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "wl_callback has no requests"))
+             }
++            ObjKind::DataDeviceManager => self.req_data_device_manager(ci, id, opcode, r),
++            ObjKind::Ignored => Ok(true),
++        }
++    }
++
++    // Test-fixture-only minimal wl_data_device_manager.  It exposes the
++    // global so GTK4's required-global check passes, but carries no clipboard
++    // or drag-and-drop payloads.
++    fn req_data_device_manager(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
++        match opcode {
++            0 => {
++                let new_id = r.u32()?;
++                if !r.done() {
++                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_data_source trailing data"));
++                }
++                self.add_object(ci, new_id, Obj::Ignored)?;
++                Ok(true)
++            }
++            1 => {
++                let new_id = r.u32()?;
++                let _seat = r.u32()?;
++                if !r.done() {
++                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_data_device trailing data"));
++                }
++                self.add_object(ci, new_id, Obj::Ignored)?;
++                Ok(true)
++            }
++            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_data_device_manager request")),
+         }
+     }
+ 
+@@ -793,6 +877,12 @@
+                 }
+                 self.add_object(ci, new_id, Obj::XdgWmBase)?;
+             }
++            GLOBAL_DATA_DEVICE if interface == "wl_data_device_manager" => {
++                if version > 3 {
++                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_data_device_manager version too high"));
++                }
++                self.add_object(ci, new_id, Obj::DataDeviceManager)?;
++            }
+             _ => {
+                 return Err(ProtoError::new(
+                     id,
+@@ -1084,13 +1174,15 @@
+                 0,
+             )
+         };
+-        unsafe {
+-            close(fd);
+-        }
+         if ptr == MAP_FAILED {
++            unsafe { close(fd); }
+             return Err(ProtoError::new(id, SHM_INVALID_FD, "mmap of shm pool failed"));
+         }
+-        let map = std::sync::Arc::new(ShmMap { ptr: ptr as *mut u8, len });
++        let map = std::sync::Arc::new(ShmMap {
++            ptr: core::sync::atomic::AtomicUsize::new(ptr as usize),
++            len: core::sync::atomic::AtomicUsize::new(len),
++            fd,
++        });
+         self.add_object(ci, new_id, Obj::ShmPool(ShmPool { map, size }))?;
+         logline!("WAYLAND-POOL client={} id={} size={} mmap={}", ci, new_id, size, len);
+         Ok(true)
+@@ -1138,7 +1230,7 @@
+                     Some(v) => v,
+                     None => return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer size overflow")),
+                 };
+-                if need > pool.size || need > pool.map.len as u64 {
++                if need > pool.size || need > pool.map.len() as u64 {
+                     return Err(ProtoError::new(id, SHM_INVALID_FD, "buffer exceeds shm pool"));
+                 }
+                 self.add_object(
+@@ -1175,8 +1267,10 @@
+                 if size == 0 || size > MAX_SHM as u64 {
+                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize out of range"));
+                 }
+-                if size > pool.map.len as u64 {
+-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize beyond mapping"));
++                if size > pool.map.len() as u64 {
++                    if !unsafe { pool.map.resize(size as usize) } {
++                        return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "pool resize remap failed"));
++                    }
+                 }
+                 pool.size = size;
+                 Ok(true)
+@@ -1257,8 +1351,8 @@
+ 
+     fn send_keymap(&mut self, ci: usize, kb: u32, version: u32) {
+         let mut w = Writer::new(kb, 0); // wl_keyboard.keymap
+-        w.u32(0); // NO_KEYMAP
+-        w.u32(0); // size
++        w.u32(if self.keymap_size > 0 { 1 } else { 0 }); // XKB_V1 / NO_KEYMAP
++        w.u32(self.keymap_size);
+         if self.keymap_fd >= 0 {
+             self.emit_fds(ci, &mut w, &[self.keymap_fd]);
+         } else {
+@@ -1266,7 +1360,7 @@
+             // protocol error; /dev/null is normally always present.
+             self.emit(ci, &mut w);
+         }
+-        logline!("WAYLAND-KEYMAP client={} format=no_keymap fd={}", ci, self.keymap_fd);
++        logline!("WAYLAND-KEYMAP client={} format={} size={} fd={}", ci, if self.keymap_size > 0 { 1 } else { 0 }, self.keymap_size, self.keymap_fd);
+         if version >= 4 {
+             let mut r = Writer::new(kb, 5); // wl_keyboard.repeat_info
+             r.i32(25).i32(250);
+@@ -1469,8 +1563,10 @@
+                 if !r.done() {
+                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "ack_configure trailing data"));
+                 }
+-                if xs.configure_serial != 0 && serial != xs.configure_serial {
+-                    return Err(ProtoError::new(id, XDG_INVALID_SERIAL, "ack_configure serial mismatch"));
++                // Test fixture: accept a late ack of an older configure
++                // serial instead of disconnecting on the single-slot check.
++                if serial == 0 {
++                    return Err(ProtoError::new(id, XDG_INVALID_SERIAL, "ack_configure serial 0"));
+                 }
+                 xs.acked = true;
+                 logline!("WAYLAND-ACK client={} xdg={} serial={}", ci, id, serial);
+@@ -1899,8 +1995,8 @@
+                     continue;
+                 };
+                 items.push(DrawItem {
+-                    base: buf.map.ptr as usize,
+-                    len: buf.map.len,
++                    base: buf.map.ptr() as usize,
++                    len: buf.map.len(),
+                     offset: buf.offset as usize,
+                     width: buf.width,
+                     height: buf.height,
+diff -ruN patch-a/main.rs patch-b/main.rs
+--- patch-a/main.rs	2026-11-22 19:58:36.765572018 +0000
++++ patch-b/main.rs	2026-11-22 19:58:36.772647618 +0000
+@@ -75,6 +75,8 @@
+         .unwrap_or_else(|| "/run/wayland-0".to_string());
+     let mut width = 1024i32;
+     let mut height = 768i32;
++    let mut no_input = false;
++    let mut no_seat = false;
+     let args: Vec<String> = std::env::args().collect();
+     let mut i = 1;
+     while i < args.len() {
+@@ -86,6 +88,14 @@
+                 }
+                 socket_path = args[i].clone();
+             }
++            "--no-input" => {
++                no_input = true;
++                i += 1;
++            }
++            "--no-seat" => {
++                no_seat = true;
++                i += 1;
++            }
+             "--width" => {
+                 i += 1;
+                 width = args.get(i).and_then(|v| v.parse().ok()).unwrap_or(0);
+@@ -140,8 +150,13 @@
+         }
+     };
+ 
+-    let (inputs, has_keyboard, has_pointer) = input::probe();
+-    let mut server = compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer);
++    let (inputs, has_keyboard, has_pointer) = if no_input {
++        logline!("WAYLAND-NO-INPUT keyboard=0 pointer=0");
++        (Vec::new(), false, false)
++    } else {
++        input::probe()
++    };
++    let mut server = compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, no_seat);
+ 
+     let fd = unsafe {
+         socket(
