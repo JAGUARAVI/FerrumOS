@@ -603,3 +603,7 @@ Docs index:
 | [docs/INITRD_FORMAT.md](docs/INITRD_FORMAT.md) | initrd archive layout |
 | [tests/README.md](tests/README.md) | harness behaviour and options |
 | [boot/uefi/README.md](boot/uefi/README.md) | UEFI loader internals and quirks |
+
+* **Service supervisor.** `svcd`/`svc` supervise up to 8 native or Linux
+  services with respawn, logs and an AF_UNIX control socket
+  (`make test-svcd`). It is not systemd or PID 1.
