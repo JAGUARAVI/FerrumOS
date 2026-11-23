@@ -24,20 +24,34 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DRM_IOCTL_BASE 'd'
 #define DRM_IOWR(nr, type) _IOWR(DRM_IOCTL_BASE, nr, type)
+#define DRM_IOW(nr, type) _IOW(DRM_IOCTL_BASE, nr, type)
 
 #define DRM_IOCTL_VERSION DRM_IOWR(0x00, struct drm_version)
+#define DRM_IOCTL_GEM_CLOSE DRM_IOW(0x09, struct drm_gem_close)
+#define DRM_IOCTL_GET_CAP DRM_IOWR(0x0C, struct drm_get_cap)
+#define DRM_IOCTL_PRIME_HANDLE_TO_FD DRM_IOWR(0x2D, struct drm_prime_handle)
+#define DRM_IOCTL_PRIME_FD_TO_HANDLE DRM_IOWR(0x2E, struct drm_prime_handle)
 #define DRM_IOCTL_MODE_GETCONNECTOR DRM_IOWR(0xA7, struct drm_mode_get_connector)
 #define DRM_IOCTL_MODE_SETCRTC DRM_IOWR(0xA2, struct drm_mode_crtc)
 #define DRM_IOCTL_MODE_DIRTYFB DRM_IOWR(0xB1, struct drm_mode_fb_dirty_cmd)
 #define DRM_IOCTL_MODE_CREATE_DUMB DRM_IOWR(0xB2, struct drm_mode_create_dumb)
 #define DRM_IOCTL_MODE_MAP_DUMB DRM_IOWR(0xB3, struct drm_mode_map_dumb)
 #define DRM_IOCTL_MODE_DESTROY_DUMB DRM_IOWR(0xB4, struct drm_mode_destroy_dumb)
+#define DRM_IOCTL_SYNCOBJ_CREATE DRM_IOWR(0xBF, struct drm_syncobj_create)
+#define DRM_IOCTL_SYNCOBJ_DESTROY DRM_IOWR(0xC0, struct drm_syncobj_destroy)
+#define DRM_IOCTL_SYNCOBJ_WAIT DRM_IOWR(0xC3, struct drm_syncobj_wait)
+#define DRM_IOCTL_SYNCOBJ_RESET DRM_IOWR(0xC4, struct drm_syncobj_array)
+#define DRM_IOCTL_SYNCOBJ_SIGNAL DRM_IOWR(0xC5, struct drm_syncobj_array)
 
 #define DRM_IOCTL_FERRUM_GPU_INFO DRM_IOWR(0xE0, struct ferrum_gpu_info)
 #define DRM_IOCTL_FERRUM_GEM_CREATE DRM_IOWR(0xE1, struct ferrum_gem_create)
@@ -45,6 +59,13 @@
 #define DRM_IOCTL_FERRUM_GEM_MAP DRM_IOWR(0xE3, struct ferrum_gem_map)
 #define DRM_IOCTL_FERRUM_GEM_DESTROY DRM_IOWR(0xE4, struct ferrum_gem_destroy)
 #define DRM_IOCTL_FERRUM_GPU_3D_CLEAR DRM_IOWR(0xE5, struct ferrum_gpu_clear)
+
+#define DRM_CAP_PRIME 0x5
+#define DRM_CAP_SYNCOBJ 0x13
+#define DRM_PRIME_CAP_IMPORT 0x1
+#define DRM_PRIME_CAP_EXPORT 0x2
+#define DRM_SYNCOBJ_CREATE_SIGNALED (1u << 0)
+#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL (1u << 0)
 
 #define FERRUM_GPU_CAP_KMS (1u << 0)
 #define FERRUM_GPU_CAP_VIRGL_FEATURE (1u << 1)
@@ -61,6 +82,10 @@
 #define FERRUM_GPU_CAP_EDID (1u << 12)
 #define FERRUM_GPU_CAP_RESOURCE_UUID (1u << 13)
 #define FERRUM_GPU_CAP_VERIFIED_PIXELS (1u << 14)
+#define FERRUM_GPU_CAP_RENDER_NODE (1u << 15)
+#define FERRUM_GPU_CAP_PRIME (1u << 16)
+#define FERRUM_GPU_CAP_SYNCOBJ (1u << 17)
+#define FERRUM_GPU_CAP_DMABUF (1u << 18)
 
 #define FERRUM_GPU_3D_ALL \
     (FERRUM_GPU_CAP_3D_CONTEXT | FERRUM_GPU_CAP_3D_RESOURCE | \
@@ -88,6 +113,11 @@ struct drm_version {
     char *date;
     size_t desc_len;
     char *desc;
+};
+
+struct drm_get_cap {
+    uint64_t capability;
+    uint64_t value;
 };
 
 struct drm_mode_modeinfo {
@@ -235,6 +265,46 @@ struct ferrum_gpu_clear {
     uint32_t error;
 };
 
+struct drm_gem_close {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+struct drm_prime_handle {
+    uint32_t handle;
+    uint32_t flags;
+    int32_t fd;
+};
+
+struct drm_syncobj_create {
+    uint32_t handle;
+    uint32_t flags;
+};
+
+struct drm_syncobj_destroy {
+    uint32_t handle;
+    uint32_t pad;
+};
+
+struct drm_syncobj_wait {
+    uint64_t handles;
+    int64_t timeout_nsec;
+    uint32_t count_handles;
+    uint32_t flags;
+    uint32_t first_signaled;
+    uint32_t pad;
+};
+
+struct drm_syncobj_array {
+    uint64_t handles;
+    uint32_t count_handles;
+    uint32_t pad;
+};
+
+_Static_assert(sizeof(struct drm_gem_close) == 8, "gem_close size");
+_Static_assert(sizeof(struct drm_prime_handle) == 12, "prime_handle size");
+_Static_assert(sizeof(struct drm_syncobj_wait) == 32, "syncobj_wait size");
+
 _Static_assert(sizeof(struct ferrum_gpu_info) == 144, "gpu_info size");
 _Static_assert(sizeof(struct ferrum_gem_create) == 48, "gem_create size");
 _Static_assert(sizeof(struct ferrum_gem_info) == 56, "gem_info size");
@@ -308,6 +378,78 @@ static void gem_destroy(int fd, uint32_t handle)
     d.handle = handle;
     if (ioctl(fd, DRM_IOCTL_FERRUM_GEM_DESTROY, &d) != 0)
         fail("GEM_DESTROY", errno);
+}
+
+static int gem_close(int fd, uint32_t handle)
+{
+    struct drm_gem_close c;
+    memset(&c, 0, sizeof(c));
+    c.handle = handle;
+    return ioctl(fd, DRM_IOCTL_GEM_CLOSE, &c);
+}
+
+static int prime_export(int fd, uint32_t handle, uint32_t flags)
+{
+    struct drm_prime_handle p;
+    memset(&p, 0, sizeof(p));
+    p.handle = handle;
+    p.flags = flags;
+    if (ioctl(fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &p) != 0)
+        return -1;
+    return p.fd;
+}
+
+static int prime_import(int fd, int dmabuf, uint32_t *handle)
+{
+    struct drm_prime_handle p;
+    memset(&p, 0, sizeof(p));
+    p.fd = dmabuf;
+    if (ioctl(fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &p) != 0)
+        return -1;
+    *handle = p.handle;
+    return 0;
+}
+
+static int syncobj_create(int fd, uint32_t flags, uint32_t *handle)
+{
+    struct drm_syncobj_create c;
+    memset(&c, 0, sizeof(c));
+    c.flags = flags;
+    if (ioctl(fd, DRM_IOCTL_SYNCOBJ_CREATE, &c) != 0)
+        return -1;
+    *handle = c.handle;
+    return 0;
+}
+
+static int syncobj_destroy(int fd, uint32_t handle)
+{
+    struct drm_syncobj_destroy d;
+    memset(&d, 0, sizeof(d));
+    d.handle = handle;
+    return ioctl(fd, DRM_IOCTL_SYNCOBJ_DESTROY, &d);
+}
+
+static int syncobj_wait_one(int fd, uint32_t handle, int64_t timeout_ns,
+                            uint32_t flags)
+{
+    struct drm_syncobj_wait w;
+    memset(&w, 0, sizeof(w));
+    w.handles = (uint64_t)(uintptr_t)&handle;
+    w.timeout_nsec = timeout_ns;
+    w.count_handles = 1;
+    w.flags = flags;
+    return ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w);
+}
+
+static int syncobj_signal(int fd, const uint32_t *handles, uint32_t count,
+                          int signal)
+{
+    struct drm_syncobj_array a;
+    memset(&a, 0, sizeof(a));
+    a.handles = (uint64_t)(uintptr_t)handles;
+    a.count_handles = count;
+    return ioctl(fd, signal ? DRM_IOCTL_SYNCOBJ_SIGNAL
+                           : DRM_IOCTL_SYNCOBJ_RESET, &a);
 }
 
 static int gpu_info(int fd, struct ferrum_gpu_info *out)
@@ -540,6 +682,502 @@ static void software_gem_tests(int fd)
     printf("GPU-GEM-FORK-OK child mapping released, parent still valid\n");
 }
 
+static uint32_t test_pattern(uint32_t i)
+{
+    return 0xa5a50000u ^ (i * 2654435761u);
+}
+
+static void render_node_tests(void)
+{
+    struct stat st;
+    int fd = open("/dev/dri/renderD128", O_RDWR);
+    if (fd < 0) {
+        fail("open renderD128", errno);
+        return;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISCHR(st.st_mode) ||
+        major(st.st_rdev) != 226 || minor(st.st_rdev) != 128) {
+        fail("renderD128 stat", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    printf("GPU-RENDER-NODE-OK path=/dev/dri/renderD128 major=226 minor=128\n");
+
+    struct drm_version ver;
+    char name[64], date[64], desc[128];
+    memset(&ver, 0, sizeof(ver));
+    memset(name, 0, sizeof(name));
+    memset(date, 0, sizeof(date));
+    memset(desc, 0, sizeof(desc));
+    ver.name = name;
+    ver.name_len = sizeof(name);
+    ver.date = date;
+    ver.date_len = sizeof(date);
+    ver.desc = desc;
+    ver.desc_len = sizeof(desc);
+    if (ioctl(fd, DRM_IOCTL_VERSION, &ver) != 0 || strcmp(name, "ferrum") ||
+        strstr(desc, "render") == NULL) {
+        fail("render DRM_VERSION", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    printf("GPU-RENDER-VERSION-OK %s\n", desc);
+
+    struct drm_get_cap cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.capability = DRM_CAP_PRIME;
+    if (ioctl(fd, DRM_IOCTL_GET_CAP, &cap) != 0 ||
+        cap.value != (DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT)) {
+        fail("render GET_CAP PRIME", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    memset(&cap, 0, sizeof(cap));
+    cap.capability = DRM_CAP_SYNCOBJ;
+    if (ioctl(fd, DRM_IOCTL_GET_CAP, &cap) != 0 || cap.value != 1) {
+        fail("render GET_CAP SYNCOBJ", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+
+    struct ferrum_gpu_info info;
+    if (gpu_info(fd, &info) != 0 ||
+        (info.flags & (FERRUM_GPU_CAP_RENDER_NODE | FERRUM_GPU_CAP_PRIME |
+                       FERRUM_GPU_CAP_SYNCOBJ | FERRUM_GPU_CAP_DMABUF)) !=
+            (FERRUM_GPU_CAP_RENDER_NODE | FERRUM_GPU_CAP_PRIME |
+             FERRUM_GPU_CAP_SYNCOBJ | FERRUM_GPU_CAP_DMABUF)) {
+        fail("render GPU_INFO caps", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    printf("GPU-RENDER-CAPS-OK prime=3 syncobj=1 dmabuf=1\n");
+
+    struct drm_mode_get_connector conn;
+    memset(&conn, 0, sizeof(conn));
+    expect_errno("render KMS GETCONNECTOR", ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR,
+                                                  &conn), EACCES);
+    expect_errno("render unknown ioctl", ioctl(fd, 0xdeadbeef, NULL), ENOTTY);
+    struct drm_mode_create_dumb dumb;
+    memset(&dumb, 0, sizeof(dumb));
+    dumb.width = 16;
+    dumb.height = 16;
+    dumb.bpp = 32;
+    expect_errno("render CREATE_DUMB", ioctl(fd, DRM_IOCTL_MODE_CREATE_DUMB,
+                                             &dumb), EACCES);
+    printf("GPU-RENDER-REJECT-OK kms=EACCES dumb=EACCES unknown=ENOTTY\n");
+
+    /* Standard GEM_CLOSE lifetime, independent of the private destroy. */
+    struct ferrum_gem_create a;
+    if (gem_create(fd, 128, 64, DRM_FORMAT_XRGB8888, FERRUM_GEM_FLAG_RENDER,
+                   0, &a) != 0) {
+        fail("render GEM_CREATE close", errno);
+        close(fd);
+        return;
+    }
+    uint32_t *amap = gem_mmap(fd, a.handle, a.size);
+    if (!amap) {
+        fail("render GEM_MMAP close", errno);
+        close(fd);
+        return;
+    }
+    for (uint32_t i = 0; i < a.size / 4; i++)
+        amap[i] = test_pattern(i);
+    if (gem_close(fd, a.handle) != 0) {
+        fail("GEM_CLOSE", errno);
+        close(fd);
+        return;
+    }
+    struct ferrum_gem_info gi;
+    errno = 0;
+    if (gem_info(fd, a.handle, &gi) != -1 || errno != ENOENT) {
+        fail("GEM_CLOSE handle gone", errno ? errno : EIO);
+        close(fd);
+        return;
+    }
+    expect_errno("GEM_CLOSE twice", gem_close(fd, a.handle), EINVAL);
+    if (amap[123] != test_pattern(123)) {
+        fail("GEM_CLOSE mapping lifetime", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-GEM-CLOSE-OK handle=%u mapping-survives\n", a.handle);
+
+    /* PRIME export/import over one refcounted GEM allocation. */
+    struct ferrum_gem_create b;
+    if (gem_create(fd, 64, 32, DRM_FORMAT_ARGB8888,
+                   FERRUM_GEM_FLAG_RENDER | FERRUM_GEM_FLAG_TEXTURE, 0,
+                   &b) != 0) {
+        fail("PRIME GEM_CREATE", errno);
+        close(fd);
+        return;
+    }
+    if (gem_info(fd, b.handle, &gi) != 0 || gi.refs != 1) {
+        fail("PRIME initial refs", EINVAL);
+        close(fd);
+        return;
+    }
+    expect_errno("PRIME export bad flags", prime_export(fd, b.handle, 1),
+                 EINVAL);
+    int dfd = prime_export(fd, b.handle, 0);
+    if (dfd < 0) {
+        fail("PRIME_HANDLE_TO_FD", errno);
+        close(fd);
+        return;
+    }
+    if (gem_info(fd, b.handle, &gi) != 0 || gi.refs != 2) {
+        fail("PRIME export refs", EIO);
+        close(fd);
+        return;
+    }
+    struct stat dst;
+    if (fstat(dfd, &dst) != 0 || !S_ISREG(dst.st_mode) ||
+        (uint64_t)dst.st_size != b.size) {
+        fail("dmabuf fstat", errno ? errno : EINVAL);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-EXPORT-OK handle=%u fd=%d size=%llu\n", b.handle, dfd,
+           (unsigned long long)b.size);
+
+    uint32_t *bmap = mmap(NULL, b.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                          dfd, 0);
+    if (bmap == MAP_FAILED) {
+        fail("dmabuf mmap", errno);
+        close(fd);
+        return;
+    }
+    for (uint32_t i = 0; i < b.size / 4; i++)
+        bmap[i] = test_pattern(i + 7);
+    if (gem_info(fd, b.handle, &gi) != 0 || gi.refs != 3) {
+        fail("dmabuf mmap refs", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-MMAP-OK fd=%d va=%p refs=%u\n", dfd, (void *)bmap,
+           gi.refs);
+
+    uint8_t rb[256];
+    if (pread(dfd, rb, sizeof(rb), 0) != (ssize_t)sizeof(rb)) {
+        fail("dmabuf pread", errno);
+        close(fd);
+        return;
+    }
+    for (uint32_t i = 0; i < sizeof(rb) / 4; i++) {
+        uint32_t got;
+        memcpy(&got, rb + i * 4, 4);
+        if (got != test_pattern(i + 7)) {
+            fail("dmabuf pread data", EIO);
+            close(fd);
+            return;
+        }
+    }
+    uint32_t marker[16];
+    for (uint32_t i = 0; i < 16; i++)
+        marker[i] = 0xfeed0000u + i;
+    if (pwrite(dfd, marker, sizeof(marker), 128) != (ssize_t)sizeof(marker)) {
+        fail("dmabuf pwrite", errno);
+        close(fd);
+        return;
+    }
+    if (memcmp((uint8_t *)bmap + 128, marker, sizeof(marker)) != 0) {
+        fail("dmabuf pwrite visible", EIO);
+        close(fd);
+        return;
+    }
+    uint32_t seq[64];
+    if (read(dfd, seq, sizeof(seq)) != (ssize_t)sizeof(seq) ||
+        seq[0] != test_pattern(7)) {
+        fail("dmabuf sequential read", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-READ-OK bytes=%zu pwrite-visible=1\n", sizeof(rb));
+
+    uint32_t c_handle = 0;
+    if (prime_import(fd, dfd, &c_handle) != 0) {
+        fail("PRIME_FD_TO_HANDLE", errno);
+        close(fd);
+        return;
+    }
+    struct ferrum_gem_info ci;
+    if (gem_info(fd, c_handle, &ci) != 0 || ci.width != b.width ||
+        ci.height != b.height || ci.size != b.size ||
+        ci.format != b.format || ci.refs != 1) {
+        fail("PRIME import info", EINVAL);
+        close(fd);
+        return;
+    }
+    uint32_t *cmap = gem_mmap(fd, c_handle, ci.size);
+    if (!cmap || cmap[0] != bmap[0]) {
+        fail("PRIME import mmap", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-IMPORT-OK handle=%u refs=%u\n", c_handle, ci.refs);
+
+    if (gem_close(fd, b.handle) != 0) {
+        fail("PRIME close exporter handle", errno);
+        close(fd);
+        return;
+    }
+    if (cmap[0] != bmap[0] || cmap[100] != test_pattern(107)) {
+        fail("PRIME alias after export close", EIO);
+        close(fd);
+        return;
+    }
+    close(dfd);
+    bmap[5] = 0x1234abcd;
+    if (cmap[5] != 0x1234abcd) {
+        fail("PRIME mapping after fd close", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-REFCOUNT-OK exporter-refs=3 alias-refs=2 "
+           "mapping-outlives-handle-and-fd\n");
+
+    /* SCM_RIGHTS proves the descriptor (not just fork inheritance) carries
+     * the GEM reference. */
+    struct ferrum_gem_create d;
+    if (gem_create(fd, 32, 32, DRM_FORMAT_XRGB8888, FERRUM_GEM_FLAG_RENDER,
+                   0, &d) != 0) {
+        fail("SCM GEM_CREATE", errno);
+        close(fd);
+        return;
+    }
+    int sfd = prime_export(fd, d.handle, 0);
+    int sv[2];
+    if (sfd < 0 || socketpair(AF_UNIX, SOCK_DGRAM, 0, sv) != 0) {
+        fail("SCM socketpair", errno);
+        close(fd);
+        return;
+    }
+    char c = 'x';
+    struct iovec iov = { .iov_base = &c, .iov_len = 1 };
+    char cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(cm), &sfd, sizeof(sfd));
+    if (sendmsg(sv[0], &msg, 0) != 1) {
+        fail("SCM sendmsg", errno);
+        close(fd);
+        return;
+    }
+    char rbuf[8];
+    char rcbuf[CMSG_SPACE(sizeof(int))];
+    memset(rcbuf, 0, sizeof(rcbuf));
+    struct iovec riov = { .iov_base = rbuf, .iov_len = sizeof(rbuf) };
+    struct msghdr rmsg;
+    memset(&rmsg, 0, sizeof(rmsg));
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    rmsg.msg_control = rcbuf;
+    rmsg.msg_controllen = sizeof(rcbuf);
+    if (recvmsg(sv[1], &rmsg, 0) != 1) {
+        fail("SCM recvmsg", errno);
+        close(fd);
+        return;
+    }
+    int pfd = -1;
+    for (struct cmsghdr *rc = CMSG_FIRSTHDR(&rmsg); rc;
+         rc = CMSG_NXTHDR(&rmsg, rc)) {
+        if (rc->cmsg_level == SOL_SOCKET && rc->cmsg_type == SCM_RIGHTS)
+            memcpy(&pfd, CMSG_DATA(rc), sizeof(pfd));
+    }
+    close(sfd);
+    uint32_t e_handle = 0;
+    if (pfd < 0 || prime_import(fd, pfd, &e_handle) != 0) {
+        fail("SCM PRIME import", errno ? errno : EBADF);
+        close(fd);
+        return;
+    }
+    uint32_t *emap = gem_mmap(fd, e_handle, d.size);
+    if (!emap) {
+        fail("SCM import mmap", errno);
+        close(fd);
+        return;
+    }
+    emap[0] = 0x5ca1ab1e;
+    close(pfd);
+    if (emap[0] != 0x5ca1ab1e) {
+        fail("SCM mapping lifetime", EIO);
+        close(fd);
+        return;
+    }
+    gem_close(fd, e_handle);
+    close(sv[0]);
+    close(sv[1]);
+    printf("GPU-PRIME-SCM-RIGHTS-OK fd=%d imported=%u\n", pfd, e_handle);
+
+    /* fork: the child imports the inherited dma-buf as its own handle, writes
+     * through it, and the parent observes the shared pages. */
+    struct ferrum_gem_create f;
+    if (gem_create(fd, 64, 16, DRM_FORMAT_XRGB8888, FERRUM_GEM_FLAG_RENDER,
+                   0, &f) != 0) {
+        fail("fork GEM_CREATE", errno);
+        close(fd);
+        return;
+    }
+    int ffd = prime_export(fd, f.handle, 0);
+    uint32_t *fmap = ffd < 0 ? NULL
+                             : mmap(NULL, f.size, PROT_READ | PROT_WRITE,
+                                    MAP_SHARED, ffd, 0);
+    if (!fmap || fmap == MAP_FAILED) {
+        fail("fork dmabuf mmap", errno);
+        close(fd);
+        return;
+    }
+    fmap[0] = 0x11223344;
+    pid_t pid = fork();
+    if (pid < 0) {
+        fail("fork", errno);
+        close(fd);
+        return;
+    }
+    if (pid == 0) {
+        uint32_t v = 0;
+        if (pread(ffd, &v, 4, 0) != 4 || v != 0x11223344)
+            _exit(3);
+        uint32_t child_handle = 0;
+        if (prime_import(fd, ffd, &child_handle) != 0)
+            _exit(4);
+        uint32_t *child_map = gem_mmap(fd, child_handle, f.size);
+        if (!child_map || child_map[0] != 0x11223344)
+            _exit(5);
+        child_map[1] = 0x55667788;
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) {
+        fail("fork child PRIME", EIO);
+        close(fd);
+        return;
+    }
+    if (fmap[1] != 0x55667788) {
+        fail("fork shared pages", EIO);
+        close(fd);
+        return;
+    }
+    close(ffd);
+    gem_close(fd, f.handle);
+    if (fmap[1] != 0x55667788) {
+        fail("fork mapping lifetime", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-PRIME-FORK-OK child-imported=1 shared-pages=1\n");
+
+    /* Binary sync objects: real signaled state and a bounded timed wait. */
+    uint32_t h1 = 0, h2 = 0;
+    if (syncobj_create(fd, 0, &h1) != 0) {
+        fail("SYNCOBJ_CREATE", errno);
+        close(fd);
+        return;
+    }
+    expect_errno("SYNCOBJ wait unsignaled",
+                 syncobj_wait_one(fd, h1, 0, 0), ETIMEDOUT);
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    expect_errno("SYNCOBJ timed wait",
+                 syncobj_wait_one(fd, h1, 20 * 1000 * 1000, 0), ETIMEDOUT);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    long elapsed_ms = (t1.tv_sec - t0.tv_sec) * 1000 +
+                      (t1.tv_nsec - t0.tv_nsec) / 1000000;
+    if (elapsed_ms < 5) {
+        fail("SYNCOBJ timed wait too short", EIO);
+        close(fd);
+        return;
+    }
+    printf("GPU-SYNCOBJ-BOUNDED-OK elapsed_ms=%ld timeout_ms=20\n", elapsed_ms);
+    if (syncobj_signal(fd, &h1, 1, 1) != 0 ||
+        syncobj_wait_one(fd, h1, 0, 0) != 0) {
+        fail("SYNCOBJ signal/wait", errno);
+        close(fd);
+        return;
+    }
+    if (syncobj_signal(fd, &h1, 1, 0) != 0) {
+        fail("SYNCOBJ reset", errno);
+        close(fd);
+        return;
+    }
+    expect_errno("SYNCOBJ reset wait", syncobj_wait_one(fd, h1, 0, 0),
+                 ETIMEDOUT);
+    if (syncobj_create(fd, DRM_SYNCOBJ_CREATE_SIGNALED, &h2) != 0 ||
+        syncobj_wait_one(fd, h2, 0, 0) != 0) {
+        fail("SYNCOBJ create signaled", errno);
+        close(fd);
+        return;
+    }
+    printf("GPU-SYNCOBJ-WAIT-OK handle=%u signaled=1\n", h2);
+    if (syncobj_destroy(fd, h2) != 0) {
+        fail("SYNCOBJ_DESTROY", errno);
+        close(fd);
+        return;
+    }
+
+    uint32_t h3 = 0, h4 = 0;
+    if (syncobj_create(fd, 0, &h3) != 0 || syncobj_create(fd, 0, &h4) != 0) {
+        fail("SYNCOBJ array create", errno);
+        close(fd);
+        return;
+    }
+    uint32_t pair[2] = { h3, h4 };
+    if (syncobj_signal(fd, pair, 2, 1) != 0 ||
+        syncobj_wait_one(fd, h3, 0, 0) != 0 ||
+        syncobj_wait_one(fd, h4, 0, 0) != 0 ||
+        syncobj_signal(fd, pair, 2, 0) != 0) {
+        fail("SYNCOBJ array signal/reset", errno);
+        close(fd);
+        return;
+    }
+    expect_errno("SYNCOBJ array reset wait",
+                 syncobj_wait_one(fd, h3, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL),
+                 ETIMEDOUT);
+    expect_errno("SYNCOBJ unknown handle", syncobj_wait_one(fd, 0xdeadbeefu,
+                                                            0, 0), ENOENT);
+    struct drm_syncobj_wait w;
+    memset(&w, 0, sizeof(w));
+    w.timeout_nsec = 0;
+    expect_errno("SYNCOBJ zero count", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w),
+                 EINVAL);
+    uint32_t many[17];
+    for (uint32_t i = 0; i < 17; i++)
+        many[i] = h3;
+    w.handles = (uint64_t)(uintptr_t)many;
+    w.count_handles = 17;
+    expect_errno("SYNCOBJ too many", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w),
+                 EINVAL);
+    w.handles = (uint64_t)(uintptr_t)&h3;
+    w.count_handles = 1;
+    w.flags = 0x80000000u;
+    expect_errno("SYNCOBJ bad flags", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w),
+                 EINVAL);
+    w.flags = 0;
+    w.pad = 1;
+    expect_errno("SYNCOBJ bad pad", ioctl(fd, DRM_IOCTL_SYNCOBJ_WAIT, &w),
+                 EINVAL);
+    expect_errno("SYNCOBJ destroy unknown", syncobj_destroy(fd, 0xdeadbeefu),
+                 ENOENT);
+    if (syncobj_destroy(fd, h1) != 0 || syncobj_destroy(fd, h3) != 0 ||
+        syncobj_destroy(fd, h4) != 0) {
+        fail("SYNCOBJ destroy", errno);
+        close(fd);
+        return;
+    }
+    printf("GPU-SYNCOBJ-OK create=4 destroy=4 signal=1 reset=1 wait=1\n");
+
+    close(fd);
+}
+
 static int run_3d_clear(int fd, uint32_t handle, uint32_t rgba,
                         struct ferrum_gpu_clear *out)
 {
@@ -564,8 +1202,49 @@ static int verify_solid(const uint32_t *p, uint32_t stride, uint32_t w,
     return 1;
 }
 
+/* Write a yellow marker through a PRIME dma-buf mapping of the KMS source BO.
+ * QMP then verifies that the pixels really reached the scanout. */
+static void dmabuf_kms_marker(int fd, uint32_t handle, uint64_t size,
+                              uint32_t *pix, uint32_t stride, uint32_t w,
+                              uint32_t h)
+{
+    int dfd = prime_export(fd, handle, 0);
+    if (dfd < 0) {
+        fail("KMS PRIME export", errno);
+        return;
+    }
+    uint64_t map_len = (size + 0xfffULL) & ~0xfffULL;
+    uint32_t *m = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED,
+                       dfd, 0);
+    if (m == MAP_FAILED) {
+        fail("KMS dmabuf mmap", errno);
+        close(dfd);
+        return;
+    }
+    uint32_t got = 0;
+    if (pread(dfd, &got, 4, 0) != 4 || got != pix[0]) {
+        fail("KMS dmabuf pixel read", EIO);
+        close(dfd);
+        return;
+    }
+    uint32_t x0 = w / 8, y0 = 3 * h / 8;
+    for (uint32_t y = 0; y < 24 && y0 + y < h; y++)
+        for (uint32_t x = 0; x < 24 && x0 + x < w; x++)
+            m[(uint64_t)(y0 + y) * (stride / 4) + x0 + x] = 0x00ffff00u;
+    if (m[(uint64_t)(y0 + 12) * (stride / 4) + x0 + 12] != 0x00ffff00u ||
+        pix[(uint64_t)(y0 + 12) * (stride / 4) + x0 + 12] != 0x00ffff00u) {
+        fail("KMS dmabuf marker visibility", EIO);
+        close(dfd);
+        return;
+    }
+    printf("GPU-DMABUF-KMS-OK fd=%d x=%u y=%u size=%llu\n", dfd, x0, y0,
+           (unsigned long long)map_len);
+    close(dfd);
+}
+
 int main(int argc, char **argv)
 {
+    setvbuf(stdout, NULL, _IONBF, 0);
     int absent = argc > 1 && !strcmp(argv[1], "--absent");
     int expect_software = argc > 1 && !strcmp(argv[1], "--software");
     int expect_virgl = argc > 1 && !strcmp(argv[1], "--virgl");
@@ -593,11 +1272,11 @@ int main(int argc, char **argv)
         fail("open card0", errno);
         return 1;
     }
-    if (access("/dev/dri/renderD128", F_OK) == 0) {
-        fail("unexpected renderD128", EEXIST);
+    if (access("/dev/dri/renderD128", F_OK) != 0) {
+        fail("missing renderD128", ENOENT);
         return 1;
     }
-    printf("GPU-NO-RENDER-NODE /dev/dri/renderD128 ENOENT\n");
+    printf("GPU-RENDER-NODE-PRESENT /dev/dri/renderD128\n");
 
     struct drm_version ver;
     char name[64], date[64], desc[128];
@@ -638,6 +1317,7 @@ int main(int argc, char **argv)
     printf("GPU-MODE %ux%u\n", mode_w, mode_h);
 
     software_gem_tests(fd);
+    render_node_tests();
 
     if (expect_software && (info.flags & FERRUM_GPU_CAP_VIRGL_FEATURE)) {
         fail("software mode saw VIRGL feature", EINVAL);
@@ -740,6 +1420,9 @@ int main(int argc, char **argv)
                after.stage, after.last_error);
         fill_quadrants(render_pix, r.stride, mode_w, mode_h);
     }
+
+    dmabuf_kms_marker(fd, render_handle, r.size, render_pix, r.stride,
+                      mode_w, mode_h);
 
     uint32_t dumb_handle = 0, dumb_pitch = 0;
     uint64_t dumb_size = 0;

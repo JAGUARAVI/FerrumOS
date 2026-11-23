@@ -37,6 +37,8 @@ pub const FD_DEV: u8 = 13;
 pub const FD_PIDFD: u8 = 14;
 /// Linux signalfd; `pipe` is the signalfd table slot.
 pub const FD_SIGNALFD: u8 = 15;
+/// PRIME/dma-buf descriptor exported from a GEM object; `pipe` is the GEM slot.
+pub const FD_DMABUF: u8 = 0x12;
 pub const FD_INOTIFY: u8 = 12;
 
 /// Per-fd flags stored in `sched::Fd::flags`.

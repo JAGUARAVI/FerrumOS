@@ -234,6 +234,9 @@ pub unsafe fn release_kind(kind: u8, id: u8) {
         pipe::FD_INOTIFY => crate::inotify::release(id),
         pipe::FD_PIDFD => crate::pidfd::release(id),
         pipe::FD_SIGNALFD => crate::linux::signalfd_release(id),
+        pipe::FD_DMABUF => {
+            crate::drm::dmabuf_release(id);
+        }
         _ => {}
     }
 }
@@ -1068,6 +1071,7 @@ pub unsafe fn open_readiness(open: *mut OpenFile) -> Option<(bool, bool, bool)> 
     let id = (*open).pipe;
     match kind {
         pipe::FD_FILE | pipe::FD_MEMFD => Some((true, true, false)),
+        pipe::FD_DMABUF => Some((true, true, false)),
         pipe::FD_DEV => crate::devfs::readiness(id, (*open).offset),
         pipe::FD_PIPE_READ => Some((pipe::readable(id), false, pipe::is_eof(id))),
         pipe::FD_PIPE_WRITE => {
