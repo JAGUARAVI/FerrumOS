@@ -3,6 +3,7 @@
 //!
 //! Usage:
 //!   loginctl [--address PATH] list-sessions|list-users|list-seats|list-inhibitors
+//!   loginctl [--address PATH] create-session PID [SEAT [SERVICE]]
 //!   loginctl [--address PATH] get-session ID | get-user UID | get-seat ID
 //!   loginctl [--address PATH] session-status [ID]
 //!   loginctl [--address PATH] show-session [ID] | show-user UID | show-seat ID
@@ -46,7 +47,7 @@ fn arg_str(argc: usize, argv: *const *const u8, i: usize) -> Option<&'static [u8
 }
 
 fn usage() -> ! {
-    println!("usage: loginctl [--address PATH] list-sessions|list-users|list-seats|list-inhibitors|session-status|show-session|show-user|show-seat|lock-session|unlock-session|activate|terminate-session|kill-session|can-poweroff|can-reboot|can-suspend|poweroff|reboot|suspend|inhibit|exit");
+    println!("usage: loginctl [--address PATH] list-sessions|list-users|list-seats|list-inhibitors|create-session PID [SEAT [SERVICE]]|session-status|show-session|show-user|show-seat|lock-session|unlock-session|activate|terminate-session|kill-session|can-poweroff|can-reboot|can-suspend|poweroff|reboot|suspend|inhibit|exit");
     exit(2)
 }
 
@@ -306,6 +307,72 @@ fn cmd_session_status(c: &mut Conn, id: &str) -> i32 {
     0
 }
 
+fn cmd_create_session(c: &mut Conn, args: &[Vec<u8>]) -> i32 {
+    let Some(pid) = args
+        .first()
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        usage()
+    };
+    let seat = args
+        .get(1)
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .unwrap_or("");
+    let service = args
+        .get(2)
+        .and_then(|v| core::str::from_utf8(v).ok())
+        .unwrap_or("loginctl");
+    let vals = [
+        Value::U32(getuid()),
+        Value::U32(pid),
+        Value::String(service.to_string()),
+        Value::String("unspecified".to_string()),
+        Value::String("user".to_string()),
+        Value::String(String::new()),
+        Value::String(seat.to_string()),
+        Value::U32(0),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::Bool(false),
+        Value::String(String::new()),
+        Value::String(String::new()),
+        Value::String("loginctl".to_string()),
+    ];
+    let sig: String = vals.iter().map(wire::value_signature).collect();
+    let m = match login1::call_manager(c, "CreateSession", &sig, &vals) {
+        Ok(m) if m.kind == wire::TYPE_ERROR => return print_error(&m),
+        Ok(m) => m,
+        Err(e) => {
+            println!("LOGINCTL-ERROR CreateSession {}", e);
+            return 1;
+        }
+    };
+    let vals = match m.values() {
+        Ok(v) => v,
+        Err(e) => {
+            println!("LOGINCTL-ERROR CreateSession reply {}", e.text);
+            return 1;
+        }
+    };
+    if vals.len() != 6 {
+        println!("LOGINCTL-ERROR CreateSession reply shape");
+        return 1;
+    }
+    println!(
+        "LOGINCTL-CREATE-SESSION id={} path={} seat={} existing={}",
+        vals[0].as_str().unwrap_or(""),
+        vals[1].as_str().unwrap_or(""),
+        vals[3].as_str().unwrap_or(""),
+        if vals[5].as_bool().unwrap_or(false) {
+            "true"
+        } else {
+            "false"
+        }
+    );
+    0
+}
+
 fn cmd_show(c: &mut Conn, path: &str, iface: &str, label: &str) -> i32 {
     let props = get_all_or_fail(c, path, iface);
     for (name, value) in &props {
@@ -517,6 +584,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         "list-users" => cmd_list_users(&mut c),
         "list-seats" => cmd_list_seats(&mut c),
         "list-inhibitors" => cmd_list_inhibitors(&mut c),
+        "create-session" => cmd_create_session(&mut c, &rest),
         "session-status" => {
             let id = session_id_arg(&rest, 0);
             cmd_session_status(&mut c, &id)

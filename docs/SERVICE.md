@@ -260,8 +260,8 @@ OK shutdown stops=1 unreaped=0
 ```
 
 Regression gates that must also pass when touching this area:
-`make test-svcd`, `make test`, `make test-shelljobs`, `make test-nativepty`,
-`make test-linux`, `make verify`.
+`make test-svcd`, `make test-dbus`, `make test`, `make test-shelljobs`,
+`make test-nativepty`, `make test-linux`, `make verify`.
 
 ### Supervised `logind` smoke phase
 

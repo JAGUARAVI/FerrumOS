@@ -230,8 +230,13 @@ other property is `PropertyReadOnly`.
 
 Bounds and identity: at most **8 sessions** and **8 inhibitors**; names are
 limited to 64 bytes and free text to 128 bytes.  `CreateSession` requires a
-live native pid (native AF_UNIX exposes no peer pid) and accepts `uid == 0`
-or the caller's own uid.  A session is an account of a caller-declared
+live native pid and a **uid-0 caller** (the standard privileged display-
+manager path).  Native `ps` exposes no process uid, so the service cannot
+verify that the leader belongs to the requested `uid`; permitting an
+unprivileged caller would let it register another user's process and then
+terminate it.  The caller uid itself is the broker's declared `AUTH
+EXTERNAL` uid, not a kernel-verified credential; do not treat this as a
+security boundary.  A session is an account of a caller-declared
 service/type/class/desktop; the `x11`/`wayland`/`web` type strings are stored
 metadata, not proof that a display server exists.  Session leaders that die
 are reaped and removed with `SessionRemoved`/`UserRemoved`.  Seat and user
@@ -245,7 +250,9 @@ and `Reboot` return `NotSupported` unless logind was started with
 they emit `PrepareForShutdown(true)`, reply, and call the real native
 `SYS_SHUTDOWN` path (ACPI poweroff/reboot).  There is no fake success:
 `CanPowerOff`/`CanReboot` answer `"no"` without `--allow-power` and
-`"inhibited"` while a block inhibitor is held.
+`"inhibited"` while a block inhibitor is held.  `make test-dbus` exercises the
+default refusal path and honest `Can*` answers; it does not power off the test
+machine, so the `--allow-power` branch is wired but not covered by that gate.
 
 `Inhibit` creates a real pipe: the caller receives the write end (the
 connection must have negotiated `UNIX_FD`) and logind keeps/polls the read
@@ -254,8 +261,10 @@ end, releasing the inhibitor on `POLLHUP` when the caller closes it.  Modes
 `ListInhibitors` reports pid 0 because peer pid lookup is unavailable.
 `Kill`/`KillSession` accept only `whom="leader"`; `"all"` is
 `NotSupported` because there is no cgroup or process-tree tracking.  For the
-same reason `Terminate*` signals the session leader(s), not every process in
-a session.
+same reason `Terminate*` signals the session leader(s), `GetSessionByPID` /
+`GetUserByPID` match session leaders rather than every process, and
+`User.Kill` signals the leaders of that user's sessions.  Callers that need
+whole-tree control must track their own processes or use process groups.
 
 SIGTERM/SIGINT close the bus connection through the normal exit path
 (`LOGIND-SIGNAL stop`, `LOGIND-EXIT code=0`), so `svc stop`/`svc shutdown` are
@@ -263,10 +272,12 @@ clean.  `org.ferrum.Login1.Exit` (a Ferrum-specific test/admin method) does
 the same.
 
 `loginctl` implements `list-sessions`, `list-users`, `list-seats`,
-`list-inhibitors`, `show-session`/`show-user`/`show-seat`, `session-status`,
-`lock-session`, `unlock-session`, `activate`, `terminate-session`,
-`kill-session` (leader only), `can-poweroff`/`can-reboot`/`can-suspend`,
-`poweroff`/`reboot`/`suspend`, `inhibit` and `exit`.
+`list-inhibitors`, `create-session PID [SEAT [SERVICE]]` (a Ferrum M1 helper;
+the standard CLI has no create verb), `show-session`/`show-user`/`show-seat`,
+`session-status`, `lock-session`, `unlock-session`, `activate`,
+`terminate-session`, `kill-session` (leader only),
+`can-poweroff`/`can-reboot`/`can-suspend`, `poweroff`/`reboot`/`suspend`,
+`inhibit` and `exit`.
 
 `make test-dbus` starts `logind` under `svcd` once (see `docs/SERVICE.md`),
 then runs the protocol selftest and the CLI lifecycle.  The selftest creates
@@ -340,7 +351,7 @@ checks:
 
 The PASS line is `DBUS: PASS` (BIOS + UEFI) and the log is
 `build/dbus-test.log`.  Each individual check is printed by the guest as
-`DBUS-TEST-PASS <name>`; `DBUS-SELFTEST: PASS checks=80` is the guest summary
+`DBUS-TEST-PASS <name>`; `DBUS-SELFTEST: PASS checks=124` is the guest summary
 for M1.  The host prints `PASS native AF_UNIX auth, Hello, names, calls,
 errors, signals, FDs, limits`, `PASS malformed/oversized/short input rejected;
 disconnect cleanup; exit 0` and `DBUS: PASS`.
@@ -363,7 +374,13 @@ image layout checks; they are not D-Bus compatibility tests.
   capabilities, xattrs or ACLs.  A bounded native `org.freedesktop.login1` M1
   exists (above), but there is no D-Bus activation of it and no PAM,
   polkit, seat/VT manager, cgroup/process-tree tracking, user manager,
-  idle/sleep policy or suspend/hibernate support.
+  idle/sleep policy or suspend/hibernate support.  `loginctl inhibit
+  --hold-ms` holds the fd in the foreground; a *spawned* background loginctl
+  currently does not wake from its timed sleep because spawned native
+  sleepers do not receive the sleep-timer wakeup in this kernel revision
+  (pre-existing scheduler limitation, outside the D-Bus milestone).  The
+  inhibitor still disappears when that process is reaped, and the protocol
+  selftest covers a held inhibitor on a live connection.
 * No monitoring/eavesdropping, no arg-based match rules, no namespaces, no
   message limits negotiation.
 * No full D-Bus type coverage, no UNIX_FD on non-negotiated connections, no

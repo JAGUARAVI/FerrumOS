@@ -1036,8 +1036,16 @@ impl Svc {
             Some(u) => u,
             None => return,
         };
-        if caller != 0 && caller != uid {
-            self.reply_error(msg, ERR_ACCESS_DENIED, "uid does not match the caller");
+        // Session creation is privileged: native `ps` does not expose a
+        // process's uid, so the service cannot verify that `pid` really
+        // belongs to `uid`.  Allowing an unprivileged caller would let it
+        // register another user's process and then terminate it.
+        if caller != 0 {
+            self.reply_error(
+                msg,
+                ERR_ACCESS_DENIED,
+                "CreateSession requires uid 0 (leader ownership cannot be verified)",
+            );
             return;
         }
         if pid == 0 || pid_liveness(pid) != Liveness::Alive {

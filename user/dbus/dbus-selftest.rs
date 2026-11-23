@@ -186,7 +186,10 @@ fn create_session(
         Value::String(String::new()),
         Value::String("test".to_string()),
     ];
-    let m = manager_call(c, "CreateSession", "uussssusssbsss", &vals);
+    // Derive the signature from the values so the 14-argument shape cannot
+    // drift from the CreateSession declaration.
+    let sig: String = vals.iter().map(wire::value_signature).collect();
+    let m = manager_call(c, "CreateSession", &sig, &vals);
     if m.kind == wire::TYPE_ERROR {
         return (m, String::new(), String::new(), false);
     }
