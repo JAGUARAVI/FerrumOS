@@ -594,11 +594,12 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         key_down(s, "ret")
         key_up(s, "ret")
         expect(s, b"DESKTOP-TERM-KEY", type_start, 60)
-        typed = all_text(s)[type_start:]
-        transcript.append(typed)
         expect(s, b"DESKTOP-TERM-OUT", type_start, 60)
         drain(s, 0.6)
         typed = all_text(s)[type_start:]
+        # Append only after the output marker has arrived; the old ordering
+        # saved the log before TERM-OUT/termok and made the PASS unprovable.
+        transcript.append(typed)
         m = re.search(rb'DESKTOP-TERM-OUT n=\d+ row=\d+ text="([^"]*)"', typed)
         if not m:
             fail("terminal did not log parsed output: " + repr(typed[-1200:]))

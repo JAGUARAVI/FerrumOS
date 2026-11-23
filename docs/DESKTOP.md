@@ -208,7 +208,9 @@ protocol, no layer-shell, no xdg-decoration and no xdg popup.
   16-color, UTF-8 to CP437 glyphs), with 200 rows of scrollback
   (Shift+PageUp/PageDown), cursor rendering, Enter/Backspace/Tab/arrows/Home/
   End/Insert/Delete/PageUp/PageDown/Ctrl-C and `Configure` → `TIOCSWINSZ`.
-  `DESKTOP-TERM-OPEN/KEY/OUT/RESIZE/EXIT/CLOSE` serial markers prove the path.
+  `DESKTOP-TERM-OPEN/KEY/OUT` are asserted by `make test-desktop`;
+  `RESIZE`/`EXIT`/`CLOSE` are emitted by the shell but are not yet part of that
+  gate.
   Not implemented: alternate screen buffer, mouse reporting, bracketed paste,
   256/truecolor SGR (mapped to 16), sixel/graphics and full Unicode.
 * **About**: `/etc/version`, ABI, protocol, output size, tasks, memory,
