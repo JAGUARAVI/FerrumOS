@@ -200,7 +200,7 @@ class SerialLink:
     """Byte stream from the guest serial port with prompt waiting."""
 
     def __init__(self, sock: socket.socket, prompt: re.Pattern,
-                 settle_quiet: float = 0.10, settle_limit: float = 1.0):
+                 settle_quiet: float = 0.20, settle_limit: float = 3.0):
         self.sock = sock
         self.prompt = prompt
         self.settle_quiet = settle_quiet
@@ -214,8 +214,8 @@ class SerialLink:
 
     @classmethod
     def connect(cls, path: str, prompt: re.Pattern,
-                timeout: float = 10.0, settle_quiet: float = 0.10,
-                settle_limit: float = 1.0) -> "SerialLink":
+                timeout: float = 10.0, settle_quiet: float = 0.20,
+                settle_limit: float = 3.0) -> "SerialLink":
         sock = connect_unix(path, timeout)
         return cls(sock, prompt, settle_quiet, settle_limit)
 
@@ -558,8 +558,8 @@ class QemuSession:
         # start executing the guest until we connect.  Connect it first.
         self.serial = SerialLink.connect(
             self.serial_sock, compile_prompt(self.args.prompt), timeout=15.0,
-            settle_quiet=getattr(self.args, "settle_quiet", 0.10),
-            settle_limit=getattr(self.args, "settle_limit", 1.0))
+            settle_quiet=getattr(self.args, "settle_quiet", 0.20),
+            settle_limit=getattr(self.args, "settle_limit", 3.0))
         self.monitor = Monitor.connect(self.monitor_sock, timeout=15.0)
 
     def alive(self) -> bool:
