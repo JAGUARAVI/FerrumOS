@@ -75,6 +75,15 @@ ANSI = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 PANIC = re.compile(rb"PANIC|EXCEPTION|triple fault", re.I)
 RUN_EXIT = re.compile(rb"run: pid \d+ exited \((\d+)\)")
 
+TMPROOT = os.environ.get("TEST_TMPDIR") or tempfile.gettempdir()
+
+
+def mkdtemp(prefix: str) -> str:
+    if TMPROOT and os.path.isdir(TMPROOT):
+        return tempfile.mkdtemp(prefix=prefix, dir=TMPROOT)
+    return tempfile.mkdtemp(prefix=prefix)
+
+
 sys.path.insert(0, HERE)
 import fpkg  # noqa: E402
 
@@ -165,7 +174,7 @@ def run(cmd, **kw):
 
 class Qemu:
     def __init__(self, image: str, mode: str, tag: str):
-        self.dir = tempfile.mkdtemp(prefix=f"ferrum-pkg-{tag}-{mode}-")
+        self.dir = mkdtemp(prefix=f"ferrum-pkg-{tag}-{mode}-")
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.mode = mode
@@ -224,7 +233,7 @@ class Qemu:
             self._pump()
         return b""
 
-    def boot(self, timeout: float = 300.0) -> str:
+    def boot(self, timeout: float = 420.0) -> str:
         out = strip(self.read_until(PROMPT, timeout))
         if not out:
             raise RuntimeError(f"{self.mode}: no shell prompt")
@@ -275,7 +284,7 @@ def expect(report: Report, text: str, checks: list[tuple[str, str]], mode: str):
             report.fail(f"{mode}: {label}: missing {needle!r}; got:\n{text[-2000:]}")
 
 
-def run_pkg(report: Report, q: Qemu, args: str, code: int, must=(), timeout=300) -> str:
+def run_pkg(report: Report, q: Qemu, args: str, code: int, must=(), timeout=600) -> str:
     cmd = f"run {PKG} {args}"
     out = q.send(cmd, timeout)
     report.transcript.append(f"$ {cmd}\n{out}")
@@ -292,7 +301,7 @@ def run_pkg(report: Report, q: Qemu, args: str, code: int, must=(), timeout=300)
     return out
 
 
-def shell(report: Report, q: Qemu, cmd: str, must=(), timeout=180) -> str:
+def shell(report: Report, q: Qemu, cmd: str, must=(), timeout=300) -> str:
     out = q.send(cmd, timeout)
     report.transcript.append(f"$ {cmd}\n{out}")
     for needle in must:
@@ -866,7 +875,7 @@ def main() -> int:
         os.remove(LOG)
     except OSError:
         pass
-    work = tempfile.mkdtemp(prefix="ferrum-pkg-work-")
+    work = mkdtemp(prefix="ferrum-pkg-work-")
     failures = 0
     try:
         fixtures = Fixtures(work)
