@@ -198,10 +198,14 @@ pub struct Task {
     pub nnp: u8,
     /// Linux dumpable flag (PR_SET_DUMPABLE); inherited by fork/clone.
     pub dumpable: u8,
-    /// 1 = seccomp strict mode; 0 = disabled.  Filter mode is refused until
-    /// a BPF verifier/interpreter exists.
+    /// 0 = disabled, 1 = seccomp strict mode, 2 = seccomp filter mode.
     pub seccomp: u8,
     pub _pad5: [u8; 1],
+    /// Heap pointer to the refcounted classic-BPF filter chain
+    /// (`linux::SeccompChain`), 0 when no filter is installed.  The chain is
+    /// shared by fork/clone and preserved across exec; finalize_reap drops the
+    /// task's reference.
+    pub seccomp_filter: u64,
     /// Linux current working directory as a VFS node (0 = root), plus the
     /// node generation so a stale cwd cannot alias a recycled slot.
     pub cwd: u16,
@@ -279,6 +283,7 @@ impl Task {
             dumpable: 1,
             seccomp: 0,
             _pad5: [0; 1],
+            seccomp_filter: 0,
             cwd: 0,
             cwd_gen: 0,
             sig_state: 0,
@@ -1134,6 +1139,7 @@ unsafe fn init_task(
     (*t).nnp = 0;
     (*t).dumpable = 1;
     (*t).seccomp = 0;
+    (*t).seccomp_filter = 0;
     (*t).sig_state = 0;
     (*t).parent = parent;
     (*t).kill = 0;
@@ -1878,6 +1884,8 @@ unsafe fn finalize_reap(pid: u32) -> bool {
             crate::linux::free_sig_state((*t).sig_state);
             (*t).sig_state = 0;
         }
+        crate::linux::release_task_seccomp(t);
+        crate::linux::release_task_timers(t);
         (*t).used = 0;
         (*t).state = TASK_UNUSED;
         (*t).on_cpu = -1;
