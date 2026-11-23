@@ -296,10 +296,11 @@ def main() -> int:
         seed_host = os.path.join(workdir, "host-seed.txt")
         with open(seed_host, "wb") as f:
             f.write(b"host-seeded-ffs2\n")
-        script = "begin\nmkdir /bin\nmkdir /host\n"
+        script = "mkdir /bin\nmkdir /host\n"
         for host, guest in ((probe, "/bin/mount_syscall"), (seed_host, "/host/seed.txt")):
+            mode = "0755" if guest.endswith("mount_syscall") else "0644"
+            script += f"create {guest} {mode}\n"
             script += f"writefile {guest} 0 {host}\n"
-        script += "commit\n"
         r = run([FFS2_WRITE, "--image", seed_fs, "--quiet"], input=script)
         if r.returncode != 0:
             raise RuntimeError(f"ffs2-write seeding failed: {r.stdout}{r.stderr}")
