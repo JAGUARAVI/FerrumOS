@@ -94,6 +94,36 @@ unsafe fn outw(port: u16, value: u16) {
     );
 }
 
+/// 16-bit PIO block read.  `rep insw` performs one instruction for the whole
+/// 256-word sector instead of 256 separate `in`/memory operations, which is
+/// the dominant cost of ATA PIO under emulation.  DF is explicitly cleared
+/// (the x86-64 ABI requires it on entry, but the instruction is cheap and the
+/// loop must never run backwards).
+#[inline(always)]
+unsafe fn insw(port: u16, dst: *mut u16, words: usize) {
+    asm!(
+        "cld",
+        "rep insw",
+        in("dx") port,
+        inout("rdi") dst => _,
+        inout("rcx") words => _,
+        options(nostack)
+    );
+}
+
+/// 16-bit PIO block write; see [`insw`].
+#[inline(always)]
+unsafe fn outsw(port: u16, src: *const u16, words: usize) {
+    asm!(
+        "cld",
+        "rep outsw",
+        in("dx") port,
+        inout("rsi") src => _,
+        inout("rcx") words => _,
+        options(nostack)
+    );
+}
+
 /// ATA errors.  No variant implies a panic; callers decide whether to retry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtaError {
@@ -369,13 +399,11 @@ impl Ata {
             self.issue(cur, chunk, CMD_READ_PIO)?;
             for _ in 0..chunk {
                 self.wait_drq()?;
-                for _ in 0..(SECTOR_SIZE / 2) {
-                    let word = unsafe { inw(self.io_base + REG_DATA) };
-                    let le = word.to_le_bytes();
-                    out[pos] = le[0];
-                    out[pos + 1] = le[1];
-                    pos += 2;
-                }
+                // The sector buffer is contiguous and sector-aligned; one
+                // rep instruction replaces 256 inw calls.
+                let dst = unsafe { out.as_mut_ptr().add(pos) } as *mut u16;
+                unsafe { insw(self.io_base + REG_DATA, dst, SECTOR_SIZE / 2) };
+                pos += SECTOR_SIZE;
                 self.delay_400ns();
             }
             cur += chunk as u32;
@@ -432,11 +460,9 @@ impl Ata {
             self.issue(cur, chunk, CMD_WRITE_PIO)?;
             for _ in 0..chunk {
                 self.wait_drq()?;
-                for _ in 0..(SECTOR_SIZE / 2) {
-                    let word = (data[pos] as u16) | ((data[pos + 1] as u16) << 8);
-                    unsafe { outw(self.io_base + REG_DATA, word) };
-                    pos += 2;
-                }
+                let src = unsafe { data.as_ptr().add(pos) } as *const u16;
+                unsafe { outsw(self.io_base + REG_DATA, src, SECTOR_SIZE / 2) };
+                pos += SECTOR_SIZE;
                 self.delay_400ns();
             }
             cur += chunk as u32;
