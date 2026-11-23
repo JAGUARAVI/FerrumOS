@@ -607,7 +607,9 @@ uses.  None of them fakes success or allocates a descriptor:
 
 `tests/linux/sec_probe.c` asserts the exact errno for every row, so a future
 implementation that silently accepted one of these calls would fail the
-suite.
+suite.  `tests/linux/secabi_test.py` boots the BIOS image with only that
+probe for a fast focused loop; `make test-linux` runs it inside the full ABI
+suite as well.
 
 ### Sandbox flags and seccomp
 
@@ -903,9 +905,9 @@ change that. The measured dependency and syscall evidence in
 * GTK needs a display server (X11 or Wayland), fontconfig, D-Bus, NSS, a
   writable profile, certificates, locale/timezone data, and a sandbox
   (seccomp filters/namespaces). FerrumOS has strict seccomp and a bounded
-  classic-BPF filter mode, plus bounded mount/UTS/PID/IPC namespaces, but no
-  TSYNC, user notification, user/network/cgroup namespaces, LSM or capability
-  model.
+  classic-BPF filter mode with `TSYNC`, per-thread capability sets and
+  bounded mount/UTS/PID/IPC namespaces, but no user-notification listener,
+  user/network/cgroup namespaces or LSM.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
   images plus a high mmap arena with anonymous demand paging, COW fork and
   32 MiB of bounded file-backed page cache.  Mounted-file `MAP_PRIVATE` and
@@ -925,7 +927,7 @@ change that. The measured dependency and syscall evidence in
   locks and TTY job control now work (see `make test-ptyjob`, `test-threads`
   and `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the
   polling core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter
-  exclusive wakeups), and the syscall gaps above (seccomp TSYNC/user-notif,
+  exclusive wakeups), and the syscall gaps above (seccomp user-notif,
   user/network namespaces, full signal siginfo, page cache) remain real
   blockers for Firefox/GTK.
 

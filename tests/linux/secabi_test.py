@@ -38,23 +38,27 @@ MARKERS = (
 
 
 class Qemu:
-    def __init__(self, image: str):
+    def __init__(self, image: str, extra=()):
         self.dir = tempfile.mkdtemp(prefix="ferrum-secabi-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.image = image
+        self.extra = list(extra)
         self.proc = None
         self.ser = None
         self.buf = b""
 
     def start(self):
+        args = [
+            "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
+            os.environ.get("FERRUM_TEST_MEMORY", "1024"),
+            "-drive", f"file={self.image},format=raw,if=ide,index=0",
+            "-nic", "none", "-display", "none", "-no-reboot",
+            "-serial", f"unix:{self.sock},server=on,wait=on",
+        ]
+        for index, path in self.extra:
+            args.extend(["-drive", f"file={path},format=raw,if=ide,index={index}"])
         self.proc = subprocess.Popen(
-            [
-                "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
-                os.environ.get("FERRUM_TEST_MEMORY", "1024"),
-                "-drive", f"file={self.image},format=raw,if=ide,index=0",
-                "-nic", "none", "-display", "none", "-no-reboot",
-                "-serial", f"unix:{self.sock},server=on,wait=on",
-            ],
+            args,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -168,15 +172,36 @@ def main() -> int:
             ],
             check=True, stdout=subprocess.DEVNULL,
         )
-        q = Qemu(disk)
+        extra = []
+        ffs2 = None
+        if os.environ.get("SECABI_FFS2"):
+            mkfs = os.path.join(ROOT, "build", "ffs2", "target", "release", "ffs2-mkfs")
+            if not os.path.exists(mkfs):
+                mkfs = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
+            ffs2 = os.path.join(work, "pcache.img")
+            subprocess.run([mkfs, "--size-mb", "128", "--label", "PCACHE", "--out", ffs2],
+                           check=True, stdout=subprocess.DEVNULL)
+            extra.append((1, ffs2))
+        q = Qemu(disk, extra)
         q.start()
         boot = q.read_until(rb"ferrum:/# ", 240)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             failures.append("kernel did not boot")
+        if ffs2 is not None:
+            q.send("mkdir /mnt")
+            q.read_until(rb"ferrum:/# ", 60)
+            q.send("mount ffs2 ata0s /mnt/pc")
+            mnt = q.read_until(rb"ferrum:/# ", 120)
+            transcript.append(mnt)
+            if b"ferrumfs2" not in mnt:
+                failures.append("FFS2 pagecache volume did not mount")
         cmd = os.environ.get("SECABI_CMD", "linux " + guest.replace("/bin/", "/disk/bin/"))
+        args = os.environ.get("SECABI_ARGS")
+        if args:
+            cmd += " " + args
         q.send(cmd)
-        out = q.read_until(rb"ferrum:/# ", 300)
+        out = q.read_until(rb"ferrum:/# ", int(os.environ.get("SECABI_TIMEOUT", "300")))
         transcript.append(out)
         default_cmd = "linux " + guest.replace("/bin/", "/disk/bin/")
         for marker in MARKERS if cmd == default_cmd else ():

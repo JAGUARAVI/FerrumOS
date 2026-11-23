@@ -585,7 +585,10 @@ def main() -> int:
                 failures.append("PIE glibc binary did not exit 0")
 
             q.send("linux-dyn /disk/bin/high-mmap")
-            out5 = q.read_until(rb"ferrum:/# ", 120)
+            # 4 GiB anonymous and file-backed mappings under TCG need more
+            # than two minutes when the host is loaded; this only lengthens
+            # the wait, the assertions are unchanged.
+            out5 = q.read_until(rb"ferrum:/# ", 300)
             transcript.append(out5)
             anon = re.search(rb"HIGH-ANON-OK (0x[0-9a-fA-F]+) (\d+)", out5)
             if anon is None:
@@ -686,7 +689,10 @@ def main() -> int:
                     "page cache: FFS2 mount failed; got:\n"
                     + out_pcm.decode("utf-8", "replace")[-700:])
             q.send("linux /disk/bin/pagecache-probe /mnt/pc phase1")
-            out_pc = q.read_until(rb"ferrum:/# ", 900)
+            # 40 MiB of FFS2-backed eviction reads under TCG can exceed the
+            # old 900 s budget when the host is loaded; the markers below are
+            # unchanged.
+            out_pc = q.read_until(rb"ferrum:/# ", 1800)
             transcript.append(out_pc)
             for marker in (
                 b"PC-LAZY-OK", b"PC-MINCORE-OK", b"PC-SHARE-OK",
