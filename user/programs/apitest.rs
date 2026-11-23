@@ -74,19 +74,27 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
         fail += 1;
     }
 
+    // `readdir` returns at most 32 siblings (kernel cap) in sibling order;
+    // /bin now has more than 32 entries, so use /etc and two known names.
+    // This still checks name parsing and a real multi-entry directory
+    // without depending on /bin's insertion order.
     let mut ents = [Dirent::zeroed(); 32];
-    let n = readdir(b"/bin", &mut ents);
-    let mut saw_hello = false;
+    let n = readdir(b"/etc", &mut ents);
+    let mut saw_motd = false;
+    let mut saw_passwd = false;
     if n > 0 {
         for e in &ents[..n as usize] {
-            if e.name_bytes() == b"hello" {
-                saw_hello = true;
+            if e.name_bytes() == b"motd" {
+                saw_motd = true;
+            }
+            if e.name_bytes() == b"passwd" {
+                saw_passwd = true;
             }
         }
     }
-    print_result("readdir /bin", n > 0 && saw_hello);
-    if n > 0 && saw_hello { pass += 1 } else { fail += 1 }
-    println!("  /bin entries: {}", n);
+    print_result("readdir /etc", n >= 2 && saw_motd && saw_passwd);
+    if n >= 2 && saw_motd && saw_passwd { pass += 1 } else { fail += 1 }
+    println!("  /etc entries: {}", n);
 
     let mut st = FsStat { size: 0, kind: 2, _pad: 0 };
     let r = stat_ex(b"/etc/motd", &mut st);

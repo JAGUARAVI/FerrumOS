@@ -238,10 +238,12 @@ terminate it.  The caller uid itself is the broker's declared `AUTH
 EXTERNAL` uid, not a kernel-verified credential; do not treat this as a
 security boundary.  A session is an account of a caller-declared
 service/type/class/desktop; the `x11`/`wayland`/`web` type strings are stored
-metadata, not proof that a display server exists.  Session leaders that die
-are reaped and removed with `SessionRemoved`/`UserRemoved`.  Seat and user
-objects exist only while at least one real session exists; `seat0` advertises
-`CanGraphical=false`, `CanTTY=false` and no VT.
+metadata, not proof that a display server exists.  Dead session leaders are
+noticed on the next service wakeup (normally bus activity) and removed with
+`SessionRemoved`/`UserRemoved`; the idle poll's own timer does not currently
+wake a spawned native task (see the scheduler limitation below).  Seat and
+user objects exist only while at least one real session exists; `seat0`
+advertises `CanGraphical=false`, `CanTTY=false` and no VT.
 
 Power: `CanSuspend` is `"na"` and `Suspend` returns
 `org.freedesktop.login1.NotSupported` (there is no S3/S4 path).  `PowerOff`
@@ -347,7 +349,19 @@ checks:
    non-negotiated rejection, disconnect cleanup/promotion, Peer/Introspectable,
    malformed auth, unknown types, oversized bodies, bad header fields, bad
    body alignment, short messages and a broker-survival check;
-6. demo and broker clean exit 0.
+6. the same selftest's `org.freedesktop.login1` section: introspection,
+   `seat0`, honest `CanPowerOff`/`CanSuspend`, `PowerOff`/`Reboot`/`Suspend`
+   refusal, real `CreateSession` for live tasks, Manager and Session signals,
+   session/seat/user properties, `LockedHint` Set, lock/unlock signals, the
+   8-session bound plus slot reuse, a real Inhibit pipe released on close, and
+   leader termination with reap and empty cleanup;
+7. `logind` started by `svcd` and stopped with SIGTERM in the supervised smoke
+   phase (clean `LOGIND-EXIT`/`SVCD-EXIT`);
+8. `loginctl` list/show/can/refusal, `create-session` for a live leader,
+   `session-status`/`get-session`, `show-user`, `lock`/`unlock` with
+   `LockedHint`, terminate, a foreground inhibitor fd create/close, and clean
+   `Exit`;
+9. demo and broker clean exit 0.
 
 The PASS line is `DBUS: PASS` (BIOS + UEFI) and the log is
 `build/dbus-test.log`.  Each individual check is printed by the guest as
@@ -356,12 +370,12 @@ for M1.  The host prints `PASS native AF_UNIX auth, Hello, names, calls,
 errors, signals, FDs, limits`, `PASS malformed/oversized/short input rejected;
 disconnect cleanup; exit 0` and `DBUS: PASS`.
 
-The companion gates used for this milestone were `make test` (26/26 BIOS and
-26/26 UEFI), `make test-wayland-native` (`WAYLAND-NATIVE: PASS`),
-`make test-linux` (Linux ABI `RESULT: PASS`, Linux IPC `RESULT: PASS`) and
-`make verify` (21/21 checks per image).  Those gates are evidence that the
-native AF_UNIX/D-Bus work did not regress the existing Wayland, Linux ABI or
-image layout checks; they are not D-Bus compatibility tests.
+The companion gates used for this milestone were `make test-svcd`
+(`SVCD: PASS`, 27 markers and lifecycle assertions per firmware), `make test`
+(36/36 BIOS and 36/36 UEFI) and `make verify` (21/21 checks per image).  They
+are evidence that adding `logind`/`loginctl` to the initrd and the D-Bus
+changes did not regress the supervisor, core serial suite or image layout;
+they are not D-Bus compatibility tests.
 
 ## Explicit gaps
 
