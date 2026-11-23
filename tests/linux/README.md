@@ -182,7 +182,8 @@ HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run MOZ_HEADLESS=1 \
 
 Expected: a valid PNG. Required: all of L0–L5, GTK3/fonts/NSS/profile,
 `getrandom` CSPRNG, `statx`, `memfd`, `epoll`, `futex`, `clone`, `execve`,
-`wait4`, `prctl`, `seccomp` probe fallback. This is still **not** a browser UI
+`wait4`, `prctl`, `seccomp` (strict + classic-BPF filters), POSIX timers.
+This is still **not** a browser UI
 and not proof of Firefox on FerrumOS until the transcript exists.
 
 ## Gate L8: Firefox windowed / Zen

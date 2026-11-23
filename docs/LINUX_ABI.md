@@ -243,8 +243,10 @@ magic/block counts),
 (`AT_SYMLINK_NOFOLLOW`), `statx` (`AT_SYMLINK_NOFOLLOW` and `stx_nlink`),
 `faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name, dumpable set/get,
-no_new_privs set/get), `seccomp` (strict mode only), `getrusage`, `sysinfo`,
+no_new_privs set/get), `seccomp` (strict + classic-BPF filter mode),
+`getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
+POSIX `timer_create`/`settime`/`gettime`/`getoverrun`/`delete`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
 `getpid`, `getppid`, `gettid`, `uname`, `arch_prctl`
@@ -430,14 +432,45 @@ the stored value. `seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)` enables Linux
 strict mode: only `read`, `write`, `_exit` and `rt_sigreturn` are dispatched;
 any other syscall kills the offending process with SIGKILL, which `wait4`
 reports as `WIFSIGNALED`. Strict mode is inherited and preserved across exec.
-`SECCOMP_SET_MODE_FILTER` returns `EOPNOTSUPP` because there is no BPF
-verifier/interpreter; a filter is never silently accepted.
+`SECCOMP_SET_MODE_FILTER` installs a real classic-BPF filter after a bounded
+verifier (4096 instructions, forward jumps only, 4-byte aligned loads inside
+the 64-byte `seccomp_data`, 16-word scratch memory).  `ALLOW`, `ERRNO`,
+`KILL_PROCESS`, `KILL_THREAD`, `TRAP`, `TRACE` (ENOSYS without a tracer),
+`LOG` (allow, no audit backend) and `USER_NOTIF` (ENOSYS) are decoded; the
+most restrictive action wins.  A filter install requires
+`PR_SET_NO_NEW_PRIVS` because there is no capability model.  Chains are
+refcounted, inherited by fork/vfork/clone and preserved across exec, with
+copy-on-write nodes so a child install cannot change the parent.  Every
+nonzero flag (including `SECCOMP_FILTER_FLAG_TSYNC`) returns `EINVAL`;
+TSYNC, listener fds, logging and ptrace integration are absent.
 `SECCOMP_GET_ACTION_AVAIL` accepts flags 0 and a user pointer to a `u32`
-action via arg3, returning 0 for `KILL_PROCESS`/`ALLOW` and `EOPNOTSUPP` for
+action via arg3, returning 0 for the enforced actions and `EOPNOTSUPP` for
 anything else (`EINVAL` for nonzero flags, `EFAULT` for a bad pointer).
-`tests/linux/seccomp_probe.c` covers flags, fork inheritance, the SIGKILL
-violation, allowed `write`+`_exit`, and filter refusal. There is no seccomp
-filter, TSYNC, user notification, LSM, capability or namespace interaction.
+`tests/linux/seccomp_probe.c` covers flags, fork/exec inheritance, strict
+mode, BPF allow/errno/kill/trap, arch/argument checks, stacked filters,
+copy-on-write isolation and invalid programs.  See `docs/SECCOMP.md`.
+
+### POSIX timers
+
+`timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/
+`timer_delete` are implemented over a bounded 16-slot, process-owned table.
+The clock base is the same CMOS wall clock / PIT uptime split as
+`clock_gettime`: `CLOCK_REALTIME` (and coarse/alarm variants) uses wall time,
+`CLOCK_MONOTONIC` (and raw/coarse/boottime variants) uses uptime.
+`CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` are `EINVAL`
+because there is no per-task CPU clock.  Resolution is the 1 ms PIT tick.
+
+`SIGEV_SIGNAL` queues the requested standard signal on the process (no
+`siginfo.si_value` payload); `SIGEV_NONE` advances the timer without a
+signal.  Notification modes other than those two return `EOPNOTSUPP`.
+`TIMER_ABSTIME`, one-shot and interval timers are supported; the overrun
+count is the number of expirations skipped while a previous signal was still
+pending.  Timers are not inherited by fork, are disassociated by execve, and
+are dropped when the process's last leader slot is reaped.  The 17th live
+timer returns `EAGAIN`.  `alarm`, `getitimer` and `setitimer` remain ENOSYS.
+`tests/linux/timer_probe.c` proves invalid IDs/clocks/notification modes,
+one-shot/interval/absolute delivery, overrun, SIGEV_NONE, fork/exec
+semantics and the bounded table.
 
 ### Namespaces (mount, UTS, PID, IPC)
 
@@ -631,9 +664,10 @@ change that. The measured dependency and syscall evidence in
   `sendto` and `statx`.
 * GTK needs a display server (X11 or Wayland), fontconfig, D-Bus, NSS, a
   writable profile, certificates, locale/timezone data, and a sandbox
-  (seccomp filters and namespaces). FerrumOS has strict seccomp and bounded
-  mount/UTS/PID/IPC namespaces, but no seccomp BPF, user/network/cgroup
-  namespaces, LSM or capability model.
+  (seccomp filters/namespaces). FerrumOS has strict seccomp and a bounded
+  classic-BPF filter mode, plus bounded mount/UTS/PID/IPC namespaces, but no
+  TSYNC, user notification, user/network/cgroup namespaces, LSM or capability
+  model.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
   images plus a high mmap arena with anonymous demand paging, COW fork and
   32 MiB of bounded file-backed page cache.  Mounted-file `MAP_PRIVATE` and
@@ -649,13 +683,13 @@ change that. The measured dependency and syscall evidence in
   mapping refcounts are released at address-space teardown. Threads, real futex,
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
   wait4, waitid, basic signals, pipes/dup/sendfile, poll, epoll, eventfd,
-  timerfd, `signalfd`, `openat2`, `clone3`, `pidfd_getfd`, file locks and
-  TTY job control now work (see `make test-ptyjob`, `test-threads` and
-  `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the polling
-  core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter exclusive
-  wakeups), and the syscall gaps above (seccomp BPF, user/network namespaces,
-  POSIX timers, full signal siginfo, page cache) remain real blockers for
-  Firefox/GTK.
+  timerfd, POSIX timers, `signalfd`, `openat2`, `clone3`, `pidfd_getfd`, file
+  locks and TTY job control now work (see `make test-ptyjob`, `test-threads`
+  and `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the
+  polling core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter
+  exclusive wakeups), and the syscall gaps above (seccomp TSYNC/user-notif,
+  user/network namespaces, full signal siginfo, page cache) remain real
+  blockers for Firefox/GTK.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (anonymous demand paging, COW fork and a bounded demand-paged file
@@ -679,16 +713,16 @@ python3 tests/linux/syscall_matrix.py           # rewrite the TSV
 python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
-Summary after the namespace milestone: **196 numbers live**, **183 ENOSYS**,
-108 numbers referenced by a probe (raw `SYS_*` or the matching libc wrapper in
-`tests/linux/*.c`), and 100 numbers in the host headless Firefox checklist
-(`tests/linux/required-syscalls.txt`).  One checklist call remains absent:
-`quotactl` (and the namespace surface is a documented subset, not full Linux
-namespaces).  Do not read the 196 as "Linux ABI
-complete": the live column includes intentional subsets (see the `notes`
-column) and some numbers are absent by design (modules, BPF, io_uring, quotas,
-NUMA policy, user/net/cgroup namespaces, ...).  The matrix is the authority;
-this prose only highlights the browser/toolkit-relevant pieces.
+Summary after the merged namespace + seccomp/POSIX-timer milestones:
+**201 numbers live**, **178 ENOSYS**, 114 numbers referenced by a probe (raw
+`SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
+the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  One
+checklist call remains absent: `quotactl` (and the namespace surface is a
+documented subset, not full Linux namespaces).  Do not read the 201 as "Linux
+ABI complete": the live column includes intentional subsets (see the `notes`
+column) and some numbers are absent by design (user/net/cgroup namespaces,
+io_uring, quotas, NUMA policy, ...).  The matrix is the authority; this prose
+only highlights the browser/toolkit-relevant pieces.
 
 ### Calls added/corrected in this milestone
 
@@ -744,18 +778,21 @@ the negative cases.
   pids are outside this kernel's scheduling-control scope and report `ESRCH`,
   negative pids `EINVAL`, and a NULL `sched_param` `EFAULT`.  `sched_getparam`
   and `sched_getscheduler` are on the host Firefox checklist.  There is no
-  nice weighting: `getpriority`/`setpriority` remain ENOSYS rather than
-  pretending to apply a value the scheduler does not honor.
+  nice weighting in the scheduler: `getpriority`/`setpriority` store and report
+  the nice value (see the dedicated section below) but do not change CPU
+  share.
 
 ### Meaningful remaining gaps for GTK / Firefox / toolkits
 
 The browser stack does not run, so none of this is a Firefox parity claim.
 Ordered by what blocks real applications first:
 
-1. **seccomp BPF filters** — only `SECCOMP_SET_MODE_STRICT` and
-   `PR_SET_NO_NEW_PRIVS` exist; `SECCOMP_SET_MODE_FILTER` is refused.  Firefox
-   and Chromium content sandboxes need the BPF verifier and per-task filter
-   chains.
+1. **seccomp maturity** — classic-BPF `SECCOMP_SET_MODE_FILTER`, strict
+   mode and per-task filter chains exist (see `docs/SECCOMP.md`), but TSYNC,
+   user notification/listener fds, an audit log, ptrace tracing and
+   speculative-store filtering are absent.  Firefox/Chromium sandboxes also
+   need namespaces: bounded mount/UTS/PID/IPC namespaces exist, but user,
+   network, cgroup and time namespaces do not.
 2. **Namespaces / sandbox filesystem API** — mount, UTS, PID and IPC
    namespaces now have a bounded implementation (`unshare`/`setns`/`mount`/
    `umount2`); user, network, cgroup and time namespaces, `pivot_root`,
@@ -773,8 +810,11 @@ Ordered by what blocks real applications first:
    `rt_tgsigqueueinfo` and full 128-byte `siginfo` payloads are ENOSYS/partial.
    Firefox's crash reporter and some GLib paths probe these.
 5. **POSIX timers** — `timer_create`/`timer_settime`/`timer_gettime`/
-   `timer_getoverrun`/`timer_delete` are absent; `timerfd` is the supported
-   interface.  `alarm`, `getitimer` and `setitimer` are also absent.
+   `timer_getoverrun`/`timer_delete` now work over a bounded 16-slot
+   process-owned table (`SIGEV_SIGNAL`/`SIGEV_NONE`, one-shot/interval/
+   `TIMER_ABSTIME`, millisecond PIT resolution).  `SIGEV_THREAD`,
+   `SIGEV_THREAD_ID`, `siginfo.si_value` delivery and CPU-clock timers are
+   absent; `alarm`, `getitimer` and `setitimer` remain absent.
 6. **Async/zero-copy file and socket calls** — `splice`, `tee`, `vmsplice`,
    `copy_file_range`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `sendmmsg` and
    `recvmmsg` are absent.  glibc and GLib usually fall back, but large file

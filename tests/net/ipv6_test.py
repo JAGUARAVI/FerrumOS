@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
-"""FerrumOS IPv6 / dual-stack M1 test (BIOS, e1000, TCG).
+"""FerrumOS IPv6 / NDP / SLAAC / external TCP test (BIOS, e1000, TCG).
 
 Builds the static glibc `ipv6_probe`, injects it into a copy of the FerrumFS
-image, assembles a fresh BIOS disk image with the existing parts, boots it, and
-drives the shell:
+image, assembles a fresh BIOS disk image with the existing parts, boots it with
+QEMU user-net IPv6 enabled, and drives the shell:
 
+    net
     ping6 ::1
+    ping6 fe80::2
+    ping6 fec0::2
     ipv6selftest
     linux /disk/bin/ipv6probe loopback
-    net
+    linux /disk/bin/ipv6probe external <host-global-ipv6> <port>
 
 Expected evidence:
-  * `ping6 ::1`: three ICMPv6 echo replies, 0% loss
-  * `ipv6selftest`: every IPV6-SELFTEST-OK line, DONE failures=0, including
-    malformed IPv6, fragment, extension-length, ICMPv6/UDP/TCP checksum and
-    extension-header-walk cases
-  * probe: IPV6-GUEST-OK failures=0 with AF_INET6 bind/connect/sendto/recvfrom/
-    getsockname/getpeername/listen/accept over ::1
-  * `net`: the IPv4 interface is still configured (no IPv4 regression in the
-    same boot)
+  * boot log: link-local fe80::, router fe80::2 and a SLAAC global fec0::
+  * ping6 ::1, fe80::2 and fec0::2: three ICMPv6 echo replies, 0% loss
+  * ipv6selftest: every IPV6-SELFTEST-OK line, DONE failures=0, NDP counters
+    prove RS/RA/NS/NA exchange, and the NDP cache holds both router addresses
+  * loopback probe: IPV6-GUEST-OK failures=0 over ::1
+  * external probe: a real host IPv6 TCP server receives the exact guest
+    payload and returns a reply; IPV6-EXTERNAL-OK failures=0.  If the host has
+    no global IPv6 address that is reported as the environmental blocker and
+    a labelled host-::1/slirp-fec0::2 fallback is used instead.
+  * `net`: the IPv4 interface is still configured (no IPv4 regression)
 
 The full serial transcript is written to build/ipv6-<mode>.log.
 
@@ -35,6 +40,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,6 +63,78 @@ def strip(data: bytes) -> str:
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, check=False, **kw)
+
+
+def host_global_ipv6() -> str | None:
+    """Return a host global IPv6 address usable as an external test target.
+
+    This does not require Internet access: QEMU/slirp connects to the host's
+    own stack.  It does require the host to have a non-link-local IPv6
+    address, which is exactly the environment capability being probed.
+    """
+    out = run(["ip", "-6", "-o", "addr", "show", "scope", "global"])
+    if out.returncode != 0:
+        return None
+    cands = re.findall(r"inet6\s+([0-9a-fA-F:]+)/", out.stdout)
+    for addr in cands:
+        low = addr.lower()
+        if low.startswith("fe80:") or low == "::1":
+            continue
+        return low
+    return None
+
+
+class V6Server:
+    """One-shot IPv6 TCP server that records the accepted peer and payload."""
+
+    def __init__(self, bind_addr: str, expect: bytes, reply: bytes):
+        self.bind_addr = bind_addr
+        self.expect = expect
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind((bind_addr, 0, 0, 0))
+        self.sock.listen(1)
+        self.sock.settimeout(60)
+        self.port = self.sock.getsockname()[1]
+        self.peer: tuple | None = None
+        self.data: bytes | None = None
+        self.error: str | None = None
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        try:
+            conn, peer = self.sock.accept()
+            self.peer = peer
+            conn.settimeout(20)
+            buf = b""
+            while len(buf) < len(self.expect):
+                chunk = conn.recv(len(self.expect) - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            self.data = buf
+            if buf == self.expect:
+                conn.sendall(self.reply)
+            conn.close()
+        except Exception as exc:  # noqa: BLE001 - reported by the test
+            self.error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self.sock.close()
+
+    def start(self) -> "V6Server":
+        self.thread.start()
+        return self
+
+    def wait(self, timeout: float = 40.0) -> bool:
+        self.thread.join(timeout)
+        return not self.thread.is_alive() and self.data is not None
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
 
 
 class Serial:
@@ -151,7 +229,7 @@ def main() -> int:
         sock = os.path.join(work, "serial.sock")
         cmd = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "1024",
                "-smp", "1", "-display", "none", "-no-reboot",
-               "-nic", "user,model=e1000",
+               "-nic", "user,model=e1000,ipv6=on",
                "-serial", f"unix:{sock},server=on,wait=on",
                "-drive", f"file={disk},format=raw,if=ide"]
         if args.mode == "uefi":
@@ -169,6 +247,36 @@ def main() -> int:
         if not boot:
             raise RuntimeError("boot did not reach the shell prompt")
         notes.append(f"{args.mode} boot reached the shell prompt")
+
+        # ---- SLAAC at boot: link-local, router, global address ------------
+        boot_text = strip(boot)
+        im = re.search(
+            r"net: ipv6 link-local=(\S+) router=(\S+) global=(\S+) slaac=(\S+)",
+            boot_text,
+        )
+        ll_addr = global_addr = router_addr = None
+        if not im:
+            failures.append(
+                "boot did not report the IPv6 link-local/SLAAC interface:\n"
+                + boot_text[-2000:])
+        else:
+            ll_addr, router_addr, global_addr, slaac = im.groups()
+            if not ll_addr.startswith("fe80:"):
+                failures.append(f"link-local address is not fe80::/10: {ll_addr}")
+            if router_addr != "fe80::2":
+                failures.append(
+                    f"router is {router_addr}, expected slirp fe80::2")
+            if not global_addr.startswith("fec0:"):
+                failures.append(
+                    f"SLAAC global is {global_addr}, expected the fec0::/64 RA prefix")
+            if slaac != "yes":
+                failures.append(
+                    f"boot SLAAC did not commit a global address (slaac={slaac})")
+            if ll_addr.startswith("fe80:") and global_addr.startswith("fec0:") \
+                    and router_addr == "fe80::2" and slaac == "yes":
+                notes.append(
+                    f"boot SLAAC: link-local {ll_addr}, router {router_addr}, "
+                    f"global {global_addr}")
 
         # ---- IPv4 interface remains configured ---------------------------
         out = ser.send("net", 60)
@@ -191,6 +299,24 @@ def main() -> int:
             failures.append(f"ping6 ::1 statistics wrong:\n{text[-1500:]}")
         if replies == 3:
             notes.append("ping6 ::1: 3/3 ICMPv6 echo replies, 0% loss")
+
+        # ---- NDP + ICMPv6 to the slirp router over the real link ----------
+        for target, label in (("fe80::2", "link-local router"),
+                              ("fec0::2", "SLAAC on-link router")):
+            out = ser.send(f"ping6 {target}", 120)
+            transcript += strip(out)
+            text = strip(out)
+            got = len(re.findall(
+                rf"32 bytes from {re.escape(target)}: icmp6_seq=\d+", text))
+            if got != 3:
+                failures.append(
+                    f"ping6 {target} ({label}) produced {got} replies (want 3):\n"
+                    + text[-1500:])
+            elif f"3 packets transmitted, 3 received, 0% packet loss" not in text:
+                failures.append(f"ping6 {target} statistics wrong:\n{text[-1500:]}")
+            else:
+                notes.append(
+                    f"ping6 {target}: 3/3 after real NDP neighbour resolution ({label})")
 
         # ---- in-kernel malformed-packet / loopback self-test ---------------
         out = ser.send("ipv6selftest", 180)
@@ -224,6 +350,58 @@ def main() -> int:
                 failures.append(f"ipv6selftest missing marker: {marker}")
         if "IPV6-SELFTEST-DONE failures=0" in text and "IPV6-SELFTEST-FAIL" not in text:
             notes.append("ipv6selftest: 26 checks, malformed IPv6 rejected safely")
+
+        # ---- NDP/SLAAC state and counters from the live stack -------------
+        ims = re.findall(
+            r"IPV6-IFACE link-local=(\S+) global=(\S+) prefix=(\S+)/(\d+) router=(\S+)",
+            text)
+        sms = re.findall(
+            r"IPV6-NDP-STATS rs_tx=(\d+) ra_rx=(\d+) ns_tx=(\d+) na_rx=(\d+) "
+            r"na_tx=(\d+) dad_conflicts=(\d+)", text)
+        ndp_lines = re.findall(
+            r"IPV6-NDP ([0-9a-fA-F:]+) ([0-9a-f:]+) router=(\d)", text)
+        if not ims:
+            failures.append("ipv6selftest did not print IPV6-IFACE state")
+        else:
+            i_ll, i_global, i_prefix, i_plen, i_router = ims[-1]
+            if i_ll != ll_addr:
+                failures.append(
+                    f"selftest link-local {i_ll} != boot link-local {ll_addr}")
+            if i_global != global_addr:
+                failures.append(
+                    f"selftest global {i_global} != boot SLAAC {global_addr}")
+            if i_prefix != "fec0::" or i_plen != "64":
+                failures.append(
+                    f"prefix {i_prefix}/{i_plen}, expected fec0::/64 from the RA")
+            if i_router != "fe80::2":
+                failures.append(f"selftest router {i_router}, expected fe80::2")
+        if not sms:
+            failures.append("ipv6selftest did not print IPV6-NDP-STATS")
+        else:
+            rs, ra, ns, na, natx, dad = (int(x) for x in sms[-1])
+            if rs < 1 or ra < 1:
+                failures.append(
+                    f"NDP RS/RA counters rs_tx={rs} ra_rx={ra} (want >=1 each)")
+            if ns < 1 or na < 1:
+                failures.append(
+                    f"NDP NS/NA counters ns_tx={ns} na_rx={na} (want >=1 each)")
+            if natx < 1:
+                failures.append("no Neighbor Advertisement was transmitted")
+            if dad != 0:
+                failures.append(f"unexpected DAD conflicts: {dad}")
+            if rs >= 1 and ra >= 1 and ns >= 1 and na >= 1 and natx >= 1 \
+                    and dad == 0:
+                notes.append(
+                    f"NDP counters: rs_tx={rs} ra_rx={ra} ns_tx={ns} "
+                    f"na_rx={na} na_tx={natx} dad_conflicts=0")
+        seen = {ip.lower(): (mac, int(rtr)) for ip, mac, rtr in ndp_lines}
+        for want in ("fe80::2", "fec0::2"):
+            if want not in seen:
+                failures.append(f"NDP cache has no entry for {want}: {ndp_lines}")
+        if "fe80::2" in seen and "fec0::2" in seen:
+            notes.append(
+                "NDP cache: fe80::2 -> {} (router={}), fec0::2 -> {} (router={})".format(
+                    *seen["fe80::2"], *seen["fec0::2"]))
 
         # ---- Linux ABI AF_INET6 socket probe -------------------------------
         out = ser.send("linux /disk/bin/ipv6probe loopback", 240)
@@ -262,6 +440,88 @@ def main() -> int:
             failures.append("AF_INET6 probe did not exit 0")
         if "IPV6-GUEST-OK failures=0" in text:
             notes.append("AF_INET6 Linux ABI probe: TCP/UDP over ::1 passed")
+
+        # ---- external IPv6 TCP: guest -> NDP router -> slirp -> host stack --
+        ext = host_global_ipv6()
+        external_ok = False
+        if ext is not None:
+            srv = V6Server(ext, b"v6-ext-hello", b"v6-ext-ok").start()
+            try:
+                out = ser.send(
+                    f"linux /disk/bin/ipv6probe external {ext} {srv.port}", 240)
+                transcript += strip(out)
+                text = strip(out)
+                if "IPV6-EXTERNAL-OK failures=0" not in text:
+                    failures.append(
+                        f"external IPv6 TCP to {ext} port {srv.port} "
+                        f"did not pass:\n{text[-2500:]}")
+                if "IPV6-PROBE-FAIL" in text:
+                    failures.append("external IPv6 probe reported FAIL lines")
+                for marker in (
+                    "IPV6-PROBE-OK external-tcp6-socket",
+                    "IPV6-PROBE-OK external-tcp6-connect",
+                    "IPV6-PROBE-OK external-tcp6-getsockname-global",
+                    "IPV6-PROBE-OK external-tcp6-send",
+                    "IPV6-PROBE-OK external-tcp6-recv",
+                ):
+                    if marker not in text:
+                        failures.append(
+                            f"external IPv6 probe missing marker: {marker}")
+                m = re.search(r"IPV6-PROBE-INFO external-source=(\S+)", text)
+                if not m:
+                    failures.append("external probe did not report its source address")
+                else:
+                    src = m.group(1)
+                    if src == "::1" or src.startswith("fe80:"):
+                        failures.append(
+                            f"external source {src} is not the SLAAC global address")
+                    elif not src.startswith("fec0:"):
+                        failures.append(
+                            f"external source {src} is outside the SLAAC prefix")
+                if not re.search(r"linux: pid \d+ exited \(0\)", text):
+                    failures.append("external IPv6 probe did not exit 0")
+                if not srv.wait(10):
+                    failures.append(
+                        "host IPv6 server did not receive the guest payload "
+                        f"(error={srv.error}, peer={srv.peer}, data={srv.data!r})")
+                elif srv.data != b"v6-ext-hello":
+                    failures.append(
+                        f"host IPv6 server received {srv.data!r}, expected v6-ext-hello")
+                elif "IPV6-EXTERNAL-OK failures=0" in text \
+                        and not PANIC.search(text):
+                    external_ok = True
+                    notes.append(
+                        f"external IPv6 TCP: guest {m.group(1) if m else '?'} -> "
+                        f"[{ext}]:{srv.port} -> host server; payload verified "
+                        f"(peer={srv.peer[0]}:{srv.peer[1]})")
+            finally:
+                srv.close()
+        if not external_ok:
+            # Environment fallback: slirp maps fec0::2 to the host's ::1, so a
+            # host loopback server still proves guest NDP/SLAAC/TCP into the
+            # slirp stack.  This is not internet IPv6 and is labelled as such.
+            warnings.append(
+                "no usable host global IPv6 address; external egress not proven")
+            srv = V6Server("::1", b"v6-ext-hello", b"v6-ext-ok").start()
+            try:
+                out = ser.send(
+                    f"linux /disk/bin/ipv6probe external fec0::2 {srv.port}", 240)
+                transcript += strip(out)
+                text = strip(out)
+                if "IPV6-EXTERNAL-OK failures=0" not in text:
+                    failures.append(
+                        "virtual-host IPv6 TCP fallback did not pass:\n"
+                        + text[-2500:])
+                if not srv.wait(10) or srv.data != b"v6-ext-hello":
+                    failures.append(
+                        "host ::1 server did not receive the guest payload "
+                        f"(error={srv.error}, peer={srv.peer}, data={srv.data!r})")
+                elif "IPV6-EXTERNAL-OK failures=0" in text:
+                    notes.append(
+                        "external IPv6 TCP fallback: guest -> fec0::2 -> "
+                        "slirp -> host ::1 server; payload verified")
+            finally:
+                srv.close()
 
         # ---- clean shutdown ------------------------------------------------
         try:

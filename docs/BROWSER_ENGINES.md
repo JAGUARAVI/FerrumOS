@@ -102,9 +102,10 @@ Consequences:
 
 The shipping browser's engine is now a heap-backed native DOM with a forgiving
 HTML tree builder, the CSS selector/cascade engine and a from-scratch JS
-interpreter (closures, prototypes/new/this, objects/arrays/strings, exceptions,
-events, timers).  It executes inline scripts, mutates the live DOM and
-relayouts/paints; `getComputedStyle()` exposes the supported CSSOM subset.
+interpreter (closures, prototypes/new/this, ES6 classes without
+extends/super, objects/arrays/strings, exceptions, events, timers).  It
+executes inline scripts, mutates the live DOM and relayouts/paints;
+`getComputedStyle()` exposes the supported CSSOM subset.
 `make test-browser-native` injects `tests/browser/native/engine.html` into
 FerrumFS and proves DOM, malformed HTML, cascade/box/flex and script/event/
 timer behaviour on serial markers and framebuffer pixels.  It does **not** run

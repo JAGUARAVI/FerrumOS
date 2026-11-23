@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "nativejs"))
 import browser_test as bt  # noqa: E402
 import js_test as jt  # noqa: E402
 
-EXPECTED_PASS = 65
+EXPECTED_PASS = 71
 COLOR_RED = (0xE0, 0x40, 0x40)
 COLOR_GREEN = (0x40, 0xD0, 0x60)
 COLOR_BLUE = (0x40, 0x60, 0xE0)

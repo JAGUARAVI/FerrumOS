@@ -103,7 +103,7 @@ class Qemu:
             start = len(self.buf)
             self.ser.sendall(bytes([ch]))
             want = b"\n" if ch == 0x0a else bytes([ch])
-            deadline = time.time() + 60.0
+            deadline = time.time() + 120.0
             seen = False
             while time.time() < deadline:
                 try:
@@ -118,6 +118,15 @@ class Qemu:
             if not seen:
                 raise RuntimeError(
                     f"serial echo timeout after {text!r} (byte {ch:#x})")
+            if ch == 0x0a:
+                # Drop everything through the echoed command newline.  A
+                # delayed prompt from the previous command can otherwise sit
+                # in self.buf and make the next read_until believe the new
+                # command already finished.  Output produced after the
+                # newline (including a prompt for a fast command) is kept.
+                nl = self.buf.find(b"\n", start)
+                if nl >= 0:
+                    self.buf = self.buf[nl + 1:]
 
     def stop(self):
         try:
@@ -352,6 +361,13 @@ def main() -> int:
              "-o", seccompprobe],
             check=True,
         )
+        timerprobe = os.path.join(work, "timerprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "timer_probe.c"),
+             "-o", timerprobe],
+            check=True,
+        )
         procprobe = os.path.join(work, "procprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -406,6 +422,7 @@ def main() -> int:
             (nss_files, "/lib/libnss_files.so.2"),
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
+            (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
             (nsprobe, "/bin/nsprobe"),
@@ -834,21 +851,52 @@ def main() -> int:
             q.send("linux /disk/bin/seccompprobe")
             out_sec = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(out_sec)
-            for marker in (b"SECCOMP-FLAGS-OK", b"SECCOMP-NNP-INHERIT-OK",
+            for marker in (b"SECCOMP-NNP-REQUIRED-OK", b"SECCOMP-FLAGS-OK",
+                           b"SECCOMP-NNP-INHERIT-OK",
                            b"SECCOMP-STRICT-KILL-OK",
                            b"SECCOMP-STRICT-ALLOWED-OK",
                            b"SECCOMP-ACTION-OK",
-                           b"SECCOMP-FILTER-REFUSED-OK", b"SECCOMP-OK"):
+                           b"SECCOMP-FILTER-INVALID-OK",
+                           b"SECCOMP-FILTER-ERRNO-OK",
+                           b"SECCOMP-FILTER-ARG-OK",
+                           b"SECCOMP-FILTER-ARCH-OK",
+                           b"SECCOMP-FILTER-KILL-OK",
+                           b"SECCOMP-FILTER-TRAP-OK",
+                           b"SECCOMP-FILTER-INHERIT-OK",
+                           b"SECCOMP-FILTER-EXEC-OK",
+                           b"SECCOMP-FILTER-STACK-OK",
+                           b"SECCOMP-FILTER-COW-OK", b"SECCOMP-OK"):
                 if marker not in out_sec:
                     failures.append(
                         "seccomp probe: " + marker.decode() + " missing; got:\n"
-                        + out_sec.decode("utf-8", "replace")[-1800:])
+                        + out_sec.decode("utf-8", "replace")[-2400:])
             if b"SECCOMP-FAIL" in out_sec:
                 failures.append(
                     "seccomp probe reported a failure; got:\n"
-                    + out_sec.decode("utf-8", "replace")[-1800:])
+                    + out_sec.decode("utf-8", "replace")[-2400:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_sec):
                 failures.append("seccomp probe did not exit 0")
+
+            # POSIX timers: create/settime/gettime/getoverrun/delete,
+            # one-shot/interval/absolute, SIGEV_NONE, fork/exec semantics.
+            q.send("linux /disk/bin/timerprobe")
+            out_timer = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_timer)
+            for marker in (b"TIMER-INVALID-OK", b"TIMER-ONE-SHOT-OK",
+                           b"TIMER-INTERVAL-OK", b"TIMER-ABSOLUTE-OK",
+                           b"TIMER-NONE-OK", b"TIMER-OVERRUN-OK",
+                           b"TIMER-FORK-OK", b"TIMER-EXEC-OK",
+                           b"TIMER-BOUNDED-OK", b"TIMER-OK"):
+                if marker not in out_timer:
+                    failures.append(
+                        "timer probe: " + marker.decode() + " missing; got:\n"
+                        + out_timer.decode("utf-8", "replace")[-2400:])
+            if b"TIMER-FAIL" in out_timer:
+                failures.append(
+                    "timer probe reported a failure; got:\n"
+                    + out_timer.decode("utf-8", "replace")[-2400:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_timer):
+                failures.append("timer probe did not exit 0")
 
             # Read-only /proc compatibility layer: live status/stat/statm,
             # meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir,
@@ -1056,7 +1104,8 @@ def main() -> int:
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
-    print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, action/flag validation, filter refusal")
+    print("  PASS seccomp: no_new_privs/dumpable, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC EINVAL")
+    print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
     print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")
     print("  PASS epoll_pwait2: timespec deadline, NULL timeout readiness, tv_nsec/negative EINVAL, EBADF")

@@ -487,7 +487,7 @@ These are real and verified against the code; do not assume otherwise.
   [docs/PROCESS_FILE_API.md](docs/PROCESS_FILE_API.md).
 * **Networking has no external IPv6.** The e1000 driver is polled (no PCI
   IRQ). DHCP and NTP work, but the default user-net address is
-  10.0.2.15/24 with gateway 10.0.2.2 and DNS 10.0.2.3. IPv6 is loopback-only
+  10.0.2.15/24 with gateway 10.0.2.2 and DNS 10.0.2.3. IPv6 has SLAAC/NDP and external TCP over QEMU user-net
   (`::1` ICMPv6/UDP/TCP, `AF_INET6`): there is no NDP/SLAAC/DHCPv6, external
   IPv6, NAT traversal or TCP congestion control; TCP accepts in-order segments
   and retransmits one outstanding segment. DNS is A-record only. Without an

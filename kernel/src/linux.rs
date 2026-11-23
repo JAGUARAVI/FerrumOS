@@ -23,7 +23,7 @@ use crate::pmm;
 use crate::sched;
 use crate::sched::fdtable;
 use crate::vmm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Fallible replacement for `vec![0u8; len]`.  A user can request large
 /// buffers; under PMM pressure the infallible macro calls the alloc error
@@ -8581,6 +8581,395 @@ fn sys_timerfd_gettime(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// POSIX timers (timer_create/settime/gettime/getoverrun/delete)
+// ---------------------------------------------------------------------------
+
+const POSIX_TIMER_MAX: usize = 16;
+const TIMER_ABSTIME: u32 = 1;
+const SIGEV_SIGNAL: u32 = 0;
+const SIGEV_NONE: u32 = 1;
+
+#[derive(Clone, Copy)]
+struct PosixTimer {
+    used: bool,
+    owner: u32,
+    group_gen: u32,
+    id_gen: u32,
+    clockid: u32,
+    signo: u32,
+    notify: u8,
+    _pad: [u8; 3],
+    interval_ns: u64,
+    next_ns: u64,
+    overrun: i32,
+}
+
+impl PosixTimer {
+    const fn new() -> Self {
+        PosixTimer {
+            used: false,
+            owner: 0,
+            group_gen: 0,
+            id_gen: 0,
+            clockid: 0,
+            signo: 0,
+            notify: 0,
+            _pad: [0; 3],
+            interval_ns: 0,
+            next_ns: 0,
+            overrun: 0,
+        }
+    }
+}
+
+static mut POSIX_TIMERS: [PosixTimer; POSIX_TIMER_MAX] =
+    [const { PosixTimer::new() }; POSIX_TIMER_MAX];
+static mut POSIX_TIMER_GEN: u32 = 1;
+
+fn posix_clock_ms(clockid: u64) -> Option<u64> {
+    match clockid {
+        // CLOCK_REALTIME / REALTIME_COARSE / REALTIME_ALARM
+        0 | 5 | 8 => Some(crate::rtc::unix_ms()),
+        // CLOCK_MONOTONIC / MONOTONIC_RAW / MONOTONIC_COARSE / BOOTTIME /
+        // BOOTTIME_ALARM all use the PIT uptime base.
+        1 | 4 | 6 | 7 | 9 => Some(crate::pit::uptime_ms()),
+        // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID need per-task
+        // CPU accounting, which the PIT tick does not provide.
+        _ => None,
+    }
+}
+
+unsafe fn posix_timer_reclaim() {
+    for i in 0..POSIX_TIMER_MAX {
+        let t = &mut POSIX_TIMERS[i];
+        if !t.used {
+            continue;
+        }
+        let alive = match sched::task_mut(t.owner) {
+            Some(p) => (*p).used != 0 && (*p).group_gen == t.group_gen,
+            None => false,
+        };
+        if !alive {
+            POSIX_TIMERS[i] = PosixTimer::new();
+        }
+    }
+}
+
+unsafe fn timer_owner() -> (u32, u32) {
+    let cur = sched::current();
+    let tgid = (*cur).tgid;
+    let leader = sched::task_mut(tgid).unwrap_or(cur);
+    ((*leader).tgid, (*leader).group_gen)
+}
+
+fn timer_id(slot: usize, gen: u32) -> u64 {
+    ((gen as u64 & 0xffff) << 16) | (slot as u64 + 1)
+}
+
+unsafe fn timer_lookup(id: u64, owner: u32, group_gen: u32) -> Option<usize> {
+    let slot = (id & 0xffff) as usize;
+    if slot == 0 || slot > POSIX_TIMER_MAX {
+        return None;
+    }
+    let i = slot - 1;
+    let t = &POSIX_TIMERS[i];
+    if t.used
+        && t.owner == owner
+        && t.group_gen == group_gen
+        && t.id_gen == ((id >> 16) as u32 & 0xffff)
+    {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+unsafe fn read_timespec_ns_user(pml4: u64, p: u64) -> Result<u64, i32> {
+    let mut b = [0u8; 16];
+    copy_from_user(pml4, p, &mut b)?;
+    let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
+unsafe fn write_itimerspec_user(
+    pml4: u64,
+    p: u64,
+    interval_ns: u64,
+    remaining_ns: u64,
+) -> Result<(), i32> {
+    let mut b = [0u8; 32];
+    b[0..8].copy_from_slice(&(interval_ns / 1_000_000_000).to_le_bytes());
+    b[8..16].copy_from_slice(&(interval_ns % 1_000_000_000).to_le_bytes());
+    b[16..24].copy_from_slice(&(remaining_ns / 1_000_000_000).to_le_bytes());
+    b[24..32].copy_from_slice(&(remaining_ns % 1_000_000_000).to_le_bytes());
+    write_user(pml4, p, &b)
+}
+
+unsafe fn posix_timer_remaining_ns(t: &PosixTimer, now_ns: u64) -> u64 {
+    if t.next_ns == 0 {
+        0
+    } else {
+        t.next_ns.saturating_sub(now_ns)
+    }
+}
+
+/// Is the timer's signal still waiting to be consumed?  Used to decide
+/// whether a new expiration is an overrun of the pending signal.
+unsafe fn posix_signal_pending(owner: u32, signo: u32) -> bool {
+    if signo == 0 || signo >= SIG_MAX as u32 {
+        return false;
+    }
+    let Some(t) = sched::task_mut(owner) else { return false };
+    if (*t).sig_state == 0 {
+        return false;
+    }
+    let st = &*((*t).sig_state as *const SigState);
+    st.pending & sig_bit(signo as u64) != 0
+}
+
+fn sys_timer_create(r: &LinuxRegs) -> i64 {
+    let clockid = r.rdi;
+    if posix_clock_ms(clockid).is_none() {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    // Read the whole x86_64 struct sigevent (64 bytes) so an unmapped tail
+    // still reports EFAULT like Linux, even though only the first 16 bytes
+    // (sigev_value/signo/notify) are interpreted.
+    let mut ev = [0u8; 64];
+    if unsafe { copy_from_user(pml4, r.rsi, &mut ev) }.is_err() {
+        return EFAULT as i64;
+    }
+    let signo = u32::from_le_bytes(ev[8..12].try_into().unwrap());
+    let notify = u32::from_le_bytes(ev[12..16].try_into().unwrap());
+    match notify {
+        SIGEV_SIGNAL => {
+            if signo == 0
+                || signo >= SIG_MAX as u32
+                || signo == SIGKILL as u32
+                || signo == SIGSTOP as u32
+            {
+                return EINVAL as i64;
+            }
+        }
+        SIGEV_NONE => {}
+        // SIGEV_THREAD needs a userspace helper thread; SIGEV_THREAD_ID and
+        // every other notification mode are not implemented.
+        _ => return EOPNOTSUPP as i64,
+    }
+    unsafe {
+        posix_timer_reclaim();
+        let mut slot = POSIX_TIMER_MAX;
+        for i in 0..POSIX_TIMER_MAX {
+            if !POSIX_TIMERS[i].used {
+                slot = i;
+                break;
+            }
+        }
+        if slot == POSIX_TIMER_MAX {
+            return EAGAIN as i64;
+        }
+        let mut gen = POSIX_TIMER_GEN;
+        POSIX_TIMER_GEN = if gen >= 0xffff { 1 } else { gen + 1 };
+        if gen == 0 {
+            gen = 1;
+        }
+        let (owner, group_gen) = timer_owner();
+        POSIX_TIMERS[slot] = PosixTimer {
+            used: true,
+            owner,
+            group_gen,
+            id_gen: gen,
+            clockid: clockid as u32,
+            signo: if notify == SIGEV_SIGNAL { signo } else { 0 },
+            notify: notify as u8,
+            _pad: [0; 3],
+            interval_ns: 0,
+            next_ns: 0,
+            overrun: 0,
+        };
+        let id = timer_id(slot, gen);
+        if write_user(pml4, r.rdx, &id.to_le_bytes()).is_err() {
+            POSIX_TIMERS[slot] = PosixTimer::new();
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_timer_settime(r: &LinuxRegs) -> i64 {
+    let flags = r.rsi as u32;
+    if flags & !TIMER_ABSTIME != 0 {
+        return EINVAL as i64;
+    }
+    if r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        let interval_ns = match read_timespec_ns_user(pml4, r.rdx) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let value_ns = match read_timespec_ns_user(pml4, r.rdx + 16) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let clockid = POSIX_TIMERS[i].clockid as u64;
+        let now_ns = match posix_clock_ms(clockid) {
+            Some(ms) => (ms as u64).saturating_mul(1_000_000),
+            None => return EINVAL as i64,
+        };
+        let next_ns = if value_ns == 0 {
+            0
+        } else if flags & TIMER_ABSTIME != 0 {
+            value_ns.max(now_ns)
+        } else {
+            now_ns.saturating_add(value_ns)
+        };
+        if r.r10 != 0 {
+            let old_interval = POSIX_TIMERS[i].interval_ns;
+            let old_remaining = posix_timer_remaining_ns(&POSIX_TIMERS[i], now_ns);
+            if write_itimerspec_user(pml4, r.r10, old_interval, old_remaining).is_err() {
+                return EFAULT as i64;
+            }
+        }
+        let t = &mut POSIX_TIMERS[i];
+        t.interval_ns = interval_ns;
+        t.next_ns = next_ns;
+        t.overrun = 0;
+    }
+    0
+}
+
+fn sys_timer_gettime(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        if r.rsi == 0 {
+            return EFAULT as i64;
+        }
+        let t = &POSIX_TIMERS[i];
+        let now_ns = match posix_clock_ms(t.clockid as u64) {
+            Some(ms) => (ms as u64).saturating_mul(1_000_000),
+            None => return EINVAL as i64,
+        };
+        let remaining = posix_timer_remaining_ns(t, now_ns);
+        if write_itimerspec_user(pml4, r.rsi, t.interval_ns, remaining).is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_timer_getoverrun(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        POSIX_TIMERS[i].overrun as i64
+    }
+}
+
+fn sys_timer_delete(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        POSIX_TIMERS[i] = PosixTimer::new();
+    }
+    0
+}
+
+/// Fire expired POSIX timers.  Called from `drain_pty_events`, which the
+/// scheduler runs on every tick/schedule and every syscall return, so a
+/// blocked or running target sees the signal within roughly one scheduler
+/// quantum.
+unsafe fn posix_timer_poll() {
+    for i in 0..POSIX_TIMER_MAX {
+        let t = &mut POSIX_TIMERS[i];
+        if !t.used || t.next_ns == 0 {
+            continue;
+        }
+        let alive = match sched::task_mut(t.owner) {
+            Some(p) => (*p).used != 0 && (*p).group_gen == t.group_gen,
+            None => false,
+        };
+        if !alive {
+            POSIX_TIMERS[i] = PosixTimer::new();
+            continue;
+        }
+        let Some(now_ms) = posix_clock_ms(t.clockid as u64) else {
+            continue;
+        };
+        let now_ns = (now_ms as u64).saturating_mul(1_000_000);
+        if now_ns < t.next_ns {
+            continue;
+        }
+        let expirations = if t.interval_ns == 0 {
+            t.next_ns = 0;
+            1u64
+        } else {
+            let n = (now_ns - t.next_ns) / t.interval_ns + 1;
+            t.next_ns = t
+                .next_ns
+                .saturating_add(t.interval_ns.saturating_mul(n));
+            n
+        };
+        if t.notify == SIGEV_SIGNAL as u8 {
+            let pending = posix_signal_pending(t.owner, t.signo);
+            if pending {
+                // The previous signal has not been consumed: every elapsed
+                // expiration is an overrun of that pending signal.
+                let extra = expirations.min(i32::MAX as u64) as i32;
+                t.overrun = t.overrun.saturating_add(extra);
+            } else {
+                let extra = expirations.saturating_sub(1).min(i32::MAX as u64) as i32;
+                t.overrun = extra;
+                let _ = queue_signal(t.owner, t.signo as u64, false);
+            }
+        } else if expirations > 1 {
+            let extra = (expirations - 1).min(i32::MAX as u64) as i32;
+            t.overrun = t.overrun.saturating_add(extra);
+        }
+    }
+}
+
+/// Drop a process's timers when its (last) leader slot is reaped.
+pub unsafe fn release_task_timers(t: *mut sched::Task) {
+    if !t.is_null() && (*t).thread == 0 {
+        posix_timers_release_process((*t).tgid);
+    }
+}
+
+/// Delete every timer owned by a process; called on execve and leader reap.
+unsafe fn posix_timers_release_process(tgid: u32) {
+    for i in 0..POSIX_TIMER_MAX {
+        if POSIX_TIMERS[i].used && POSIX_TIMERS[i].owner == tgid {
+            POSIX_TIMERS[i] = PosixTimer::new();
+        }
+    }
+}
+
 fn sys_epoll_create1(r: &LinuxRegs) -> i64 {
     unsafe {
         let Some(id) = epoll_create_obj() else { return EMFILE as i64 };
@@ -9388,13 +9777,568 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     }
 }
 
-/// Linux strict seccomp mode: only read, write, _exit and sigreturn are
-/// permitted.  Filter mode needs a BPF verifier/interpreter and is refused
-/// rather than approximated.
+// ---------------------------------------------------------------------------
+// seccomp filter mode (classic BPF)
+// ---------------------------------------------------------------------------
+
+const SECCOMP_SET_MODE_STRICT: u64 = 0;
+const SECCOMP_SET_MODE_FILTER: u64 = 1;
+const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
+const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
+const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+
+/// Linux `struct seccomp_data` size.  Absolute loads are restricted to this
+/// many bytes, 4-byte aligned, exactly like the kernel's seccomp_check_filter.
+const SECCOMP_DATA_SIZE: usize = 64;
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const SECCOMP_MAX_INSNS: usize = 4096;
+/// Bound on live filter programs (not chains).  A fork shares the parent's
+/// chain; a later filter install does copy-on-write, so this caps kernel heap
+/// use at 32 * 32 KiB.
+const SECCOMP_MAX_PROGRAMS: u32 = 32;
+/// A task may stack this many filter programs.  Linux has no such limit;
+/// returning ENOMEM past it is honest and keeps the eval path bounded.
+const SECCOMP_MAX_CHAIN: usize = 8;
+
+static SECCOMP_PROGRAM_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+/// One verified classic-BPF program.  Immutable after creation; shared by
+/// every task whose filter chain references it.
+struct SeccompProg {
+    refs: AtomicU32,
+    len: u32,
+    insns: *mut SockFilter,
+}
+
+struct SeccompNode {
+    prog: *mut SeccompProg,
+    next: *mut SeccompNode,
+}
+
+/// Refcounted filter chain.  Fork/CLONE_THREAD retain it; a filter install by
+/// one task while another holds the chain clones the nodes (copy-on-write), so
+/// filters stay per-task unless the caller asks for TSYNC (unsupported).
+struct SeccompChain {
+    refs: AtomicU32,
+    head: *mut SeccompNode,
+}
+
+const BPF_LD: u16 = 0x00;
+const BPF_LDX: u16 = 0x01;
+const BPF_ST: u16 = 0x02;
+const BPF_STX: u16 = 0x03;
+const BPF_ALU: u16 = 0x04;
+const BPF_JMP: u16 = 0x05;
+const BPF_RET: u16 = 0x06;
+const BPF_MISC: u16 = 0x07;
+const BPF_W: u16 = 0x00;
+const BPF_IMM: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_MEM: u16 = 0x60;
+const BPF_LEN: u16 = 0x80;
+const BPF_ADD: u16 = 0x00;
+const BPF_SUB: u16 = 0x10;
+const BPF_MUL: u16 = 0x20;
+const BPF_DIV: u16 = 0x30;
+const BPF_OR: u16 = 0x40;
+const BPF_AND: u16 = 0x50;
+const BPF_LSH: u16 = 0x60;
+const BPF_RSH: u16 = 0x70;
+const BPF_NEG: u16 = 0x80;
+const BPF_MOD: u16 = 0x90;
+const BPF_XOR: u16 = 0xa0;
+const BPF_JA: u16 = 0x00;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JGT: u16 = 0x20;
+const BPF_JGE: u16 = 0x30;
+const BPF_JSET: u16 = 0x40;
+const BPF_K: u16 = 0x00;
+const BPF_X: u16 = 0x08;
+const BPF_A: u16 = 0x10;
+const BPF_TAX: u16 = 0x00;
+const BPF_TXA: u16 = 0x80;
+const BPF_MEMWORDS: u32 = 16;
+
+fn bpf_class(code: u16) -> u16 {
+    code & 0x07
+}
+
+fn seccomp_abs_ok(k: u32) -> bool {
+    k as usize % 4 == 0 && (k as usize) + 4 <= SECCOMP_DATA_SIZE
+}
+
+/// Conservative classic-BPF verifier for seccomp programs.  Only forward
+/// jumps are representable in classic BPF, so termination is structural; the
+/// verifier rejects out-of-range targets, unknown opcodes, unaligned or
+/// out-of-range `seccomp_data` loads, memory indices outside 16 words, and a
+/// final instruction that is not `RET`.
+fn seccomp_verify(insns: &[SockFilter]) -> Result<(), i32> {
+    if insns.is_empty() || insns.len() > SECCOMP_MAX_INSNS {
+        return Err(EINVAL);
+    }
+    if bpf_class(insns[insns.len() - 1].code) != BPF_RET {
+        return Err(EINVAL);
+    }
+    for (pc, ins) in insns.iter().enumerate() {
+        let code = ins.code;
+        match bpf_class(code) {
+            BPF_LD => {
+                match code & 0xf8 {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        if !seccomp_abs_ok(ins.k) {
+                            return Err(EINVAL);
+                        }
+                    }
+                    c if c == (BPF_LD | BPF_W | BPF_IMM) => {}
+                    c if c == (BPF_LD | BPF_W | BPF_LEN) => {}
+                    c if c == (BPF_LD | BPF_W | BPF_MEM) => {
+                        if ins.k >= BPF_MEMWORDS {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_LDX => {
+                match code & 0xf8 {
+                    c if c == (BPF_LDX | BPF_W | BPF_ABS) => {
+                        if !seccomp_abs_ok(ins.k) {
+                            return Err(EINVAL);
+                        }
+                    }
+                    c if c == (BPF_LDX | BPF_W | BPF_IMM) => {}
+                    c if c == (BPF_LDX | BPF_W | BPF_LEN) => {}
+                    c if c == (BPF_LDX | BPF_W | BPF_MEM) => {
+                        if ins.k >= BPF_MEMWORDS {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_ST => {
+                if code != BPF_ST || ins.k >= BPF_MEMWORDS {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_STX => {
+                if code != BPF_STX || ins.k >= BPF_MEMWORDS {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_ALU => {
+                let op = code & 0xf0;
+                let src_x = code & BPF_X != 0;
+                match op {
+                    BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_LSH
+                    | BPF_RSH | BPF_XOR => {}
+                    BPF_DIV | BPF_MOD => {
+                        if !src_x && ins.k == 0 {
+                            return Err(EINVAL);
+                        }
+                    }
+                    BPF_NEG => {
+                        if src_x {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_JMP => {
+                if code == BPF_JMP | BPF_JA {
+                    if ins.k == 0 {
+                        return Err(EINVAL);
+                    }
+                    let target = pc as u64 + 1 + ins.k as u64;
+                    if target >= insns.len() as u64 {
+                        return Err(EINVAL);
+                    }
+                } else {
+                    let op = code & 0xf0;
+                    if !matches!(op, BPF_JEQ | BPF_JGT | BPF_JGE | BPF_JSET) {
+                        return Err(EINVAL);
+                    }
+                    if code & !(0xf0 | BPF_X) != BPF_JMP {
+                        return Err(EINVAL);
+                    }
+                    let t1 = pc as u64 + 1 + ins.jt as u64;
+                    let t2 = pc as u64 + 1 + ins.jf as u64;
+                    if t1 >= insns.len() as u64 || t2 >= insns.len() as u64 {
+                        return Err(EINVAL);
+                    }
+                }
+            }
+            BPF_RET => {
+                if code != BPF_RET | BPF_K && code != BPF_RET | BPF_A {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_MISC => {
+                if code != BPF_MISC | BPF_TAX && code != BPF_MISC | BPF_TXA {
+                    return Err(EINVAL);
+                }
+            }
+            _ => return Err(EINVAL),
+        }
+    }
+    Ok(())
+}
+
+/// Classic-BPF interpreter.  A and X start at zero (the kernel's cBPF-to-eBPF
+/// path has the same defined result); division/modulo by zero produces zero.
+unsafe fn seccomp_run(prog: *const SeccompProg, data: &[u8; SECCOMP_DATA_SIZE]) -> u32 {
+    if prog.is_null() {
+        return SECCOMP_RET_KILL_PROCESS;
+    }
+    let len = (*prog).len as usize;
+    let insns = core::slice::from_raw_parts((*prog).insns, len);
+    let mut a: u32 = 0;
+    let mut x: u32 = 0;
+    let mut mem = [0u32; BPF_MEMWORDS as usize];
+    let mut pc: usize = 0;
+    while pc < len {
+        let ins = insns[pc];
+        let code = ins.code;
+        match bpf_class(code) {
+            BPF_LD => {
+                match code & 0xf8 {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        let off = ins.k as usize;
+                        if off + 4 > SECCOMP_DATA_SIZE {
+                            return SECCOMP_RET_KILL_PROCESS;
+                        }
+                        a = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    }
+                    c if c == (BPF_LD | BPF_W | BPF_IMM) => a = ins.k,
+                    c if c == (BPF_LD | BPF_W | BPF_LEN) => a = SECCOMP_DATA_SIZE as u32,
+                    c if c == (BPF_LD | BPF_W | BPF_MEM) => {
+                        a = mem.get(ins.k as usize).copied().unwrap_or(0);
+                    }
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_LDX => {
+                match code & 0xf8 {
+                    c if c == (BPF_LDX | BPF_W | BPF_ABS) => {
+                        let off = ins.k as usize;
+                        if off + 4 > SECCOMP_DATA_SIZE {
+                            return SECCOMP_RET_KILL_PROCESS;
+                        }
+                        x = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    }
+                    c if c == (BPF_LDX | BPF_W | BPF_IMM) => x = ins.k,
+                    c if c == (BPF_LDX | BPF_W | BPF_LEN) => x = SECCOMP_DATA_SIZE as u32,
+                    c if c == (BPF_LDX | BPF_W | BPF_MEM) => {
+                        x = mem.get(ins.k as usize).copied().unwrap_or(0);
+                    }
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_ST => {
+                if let Some(m) = mem.get_mut(ins.k as usize) {
+                    *m = a;
+                }
+                pc += 1;
+            }
+            BPF_STX => {
+                if let Some(m) = mem.get_mut(ins.k as usize) {
+                    *m = x;
+                }
+                pc += 1;
+            }
+            BPF_ALU => {
+                let src = if code & BPF_X != 0 { x } else { ins.k };
+                match code & 0xf0 {
+                    BPF_ADD => a = a.wrapping_add(src),
+                    BPF_SUB => a = a.wrapping_sub(src),
+                    BPF_MUL => a = a.wrapping_mul(src),
+                    BPF_DIV => a = if src == 0 { 0 } else { a / src },
+                    BPF_OR => a |= src,
+                    BPF_AND => a &= src,
+                    BPF_LSH => a = a.wrapping_shl(src & 31),
+                    BPF_RSH => a = a.wrapping_shr(src & 31),
+                    BPF_NEG => a = 0u32.wrapping_sub(a),
+                    BPF_MOD => a = if src == 0 { 0 } else { a % src },
+                    BPF_XOR => a ^= src,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_JMP => {
+                if code == BPF_JMP | BPF_JA {
+                    let target = pc + 1 + ins.k as usize;
+                    if target >= len {
+                        return SECCOMP_RET_KILL_PROCESS;
+                    }
+                    pc = target;
+                    continue;
+                }
+                let src = if code & BPF_X != 0 { x } else { ins.k };
+                let cond = match code & 0xf0 {
+                    BPF_JEQ => a == src,
+                    BPF_JGT => a > src,
+                    BPF_JGE => a >= src,
+                    BPF_JSET => a & src != 0,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                };
+                let off = if cond { ins.jt } else { ins.jf } as usize;
+                let target = pc + 1 + off;
+                if target >= len {
+                    return SECCOMP_RET_KILL_PROCESS;
+                }
+                pc = target;
+            }
+            BPF_RET => {
+                return if code == BPF_RET | BPF_A { a } else { ins.k };
+            }
+            BPF_MISC => {
+                match code {
+                    c if c == BPF_MISC | BPF_TAX => x = a,
+                    c if c == BPF_MISC | BPF_TXA => a = x,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            _ => return SECCOMP_RET_KILL_PROCESS,
+        }
+    }
+    SECCOMP_RET_KILL_PROCESS
+}
+
+unsafe fn seccomp_prog_put(prog: *mut SeccompProg) {
+    if prog.is_null() {
+        return;
+    }
+    if (*prog).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if !(*prog).insns.is_null() {
+            crate::heap::kfree((*prog).insns as *mut u8);
+            (*prog).insns = core::ptr::null_mut();
+        }
+        SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+        crate::heap::kfree(prog as *mut u8);
+    }
+}
+
+unsafe fn seccomp_chain_release(chain: *mut SeccompChain) {
+    if chain.is_null() {
+        return;
+    }
+    if (*chain).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let mut node = (*chain).head;
+        while !node.is_null() {
+            let next = (*node).next;
+            seccomp_prog_put((*node).prog);
+            crate::heap::kfree(node as *mut u8);
+            node = next;
+        }
+        crate::heap::kfree(chain as *mut u8);
+    }
+}
+
+unsafe fn seccomp_chain_clone(src: *const SeccompChain) -> Option<*mut SeccompChain> {
+    let chain = crate::heap::kzalloc(core::mem::size_of::<SeccompChain>()) as *mut SeccompChain;
+    if chain.is_null() {
+        return None;
+    }
+    (*chain).refs = AtomicU32::new(1);
+    (*chain).head = core::ptr::null_mut();
+    let mut tail: *mut SeccompNode = core::ptr::null_mut();
+    let mut node = (*src).head;
+    while !node.is_null() {
+        let copy = crate::heap::kzalloc(core::mem::size_of::<SeccompNode>()) as *mut SeccompNode;
+        if copy.is_null() {
+            seccomp_chain_release(chain);
+            return None;
+        }
+        (*copy).prog = (*node).prog;
+        (*copy).next = core::ptr::null_mut();
+        if !(*copy).prog.is_null() {
+            (*(*copy).prog).refs.fetch_add(1, Ordering::AcqRel);
+        }
+        if tail.is_null() {
+            (*chain).head = copy;
+        } else {
+            (*tail).next = copy;
+        }
+        tail = copy;
+        node = (*node).next;
+    }
+    Some(chain)
+}
+
+/// Fork/clone inheritance: retain the parent's immutable chain.  Filter
+/// installs use copy-on-write, so this cannot fail.
+pub unsafe fn seccomp_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
+    (*dst).seccomp = (*src).seccomp;
+    let chain = (*src).seccomp_filter as *mut SeccompChain;
+    if !chain.is_null() {
+        (*chain).refs.fetch_add(1, Ordering::AcqRel);
+    }
+    (*dst).seccomp_filter = chain as u64;
+}
+
+/// Drop a task's chain reference during slot reaping.
+pub unsafe fn release_task_seccomp(t: *mut sched::Task) {
+    if t.is_null() {
+        return;
+    }
+    let chain = (*t).seccomp_filter as *mut SeccompChain;
+    (*t).seccomp_filter = 0;
+    (*t).seccomp = 0;
+    seccomp_chain_release(chain);
+}
+
+/// Install one verified program on the current task.  Takes ownership of the
+/// program reference on success.
+unsafe fn seccomp_install(prog: *mut SeccompProg) -> Result<(), i32> {
+    let task = sched::current();
+    let old_chain = (*task).seccomp_filter as *mut SeccompChain;
+    let mut chain = old_chain;
+    let mut cloned = false;
+    if !chain.is_null() && (*chain).refs.load(Ordering::Acquire) > 1 {
+        chain = match seccomp_chain_clone(chain) {
+            Some(c) => {
+                cloned = true;
+                c
+            }
+            None => return Err(ENOMEM),
+        };
+    }
+    let mut depth = 0usize;
+    let mut n = if chain.is_null() { core::ptr::null_mut() } else { (*chain).head };
+    while !n.is_null() {
+        depth += 1;
+        n = (*n).next;
+    }
+    if depth >= SECCOMP_MAX_CHAIN {
+        if cloned {
+            seccomp_chain_release(chain);
+        }
+        return Err(ENOMEM);
+    }
+    let node = crate::heap::kzalloc(core::mem::size_of::<SeccompNode>()) as *mut SeccompNode;
+    if node.is_null() {
+        if cloned {
+            seccomp_chain_release(chain);
+        }
+        return Err(ENOMEM);
+    }
+    (*node).prog = prog;
+    (*node).next = core::ptr::null_mut();
+    if chain.is_null() {
+        chain = crate::heap::kzalloc(core::mem::size_of::<SeccompChain>()) as *mut SeccompChain;
+        if chain.is_null() {
+            crate::heap::kfree(node as *mut u8);
+            return Err(ENOMEM);
+        }
+        (*chain).refs = AtomicU32::new(1);
+        (*chain).head = node;
+    } else {
+        (*node).next = (*chain).head;
+        (*chain).head = node;
+    }
+    (*task).seccomp_filter = chain as u64;
+    (*task).seccomp = 2;
+    if cloned {
+        // Drop the task's reference on the shared parent chain now that the
+        // copy-on-write chain is installed.
+        seccomp_chain_release(old_chain);
+    }
+    Ok(())
+}
+
+/// Evaluate every filter in the current task's chain.  Linux selects the
+/// most restrictive action with a signed comparison of the action field, so
+/// KILL_PROCESS (0x80000000, INT_MIN) wins over KILL_THREAD and the rest.
+unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX || (*t).seccomp != 2 {
+        return None;
+    }
+    let chain = (*t).seccomp_filter as *const SeccompChain;
+    if chain.is_null() || (*chain).head.is_null() {
+        return None;
+    }
+    let mut data = [0u8; SECCOMP_DATA_SIZE];
+    data[0..4].copy_from_slice(&(r.nr as i32).to_le_bytes());
+    data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+    data[8..16].copy_from_slice(&r.user_rip.to_le_bytes());
+    let args = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+    for (i, arg) in args.iter().enumerate() {
+        let off = 16 + i * 8;
+        data[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+    }
+    let mut best_action: i32 = SECCOMP_RET_ALLOW as i32;
+    let mut best_ret = SECCOMP_RET_ALLOW;
+    let mut node = (*chain).head;
+    while !node.is_null() {
+        let ret = seccomp_run((*node).prog, &data);
+        let action = (ret & SECCOMP_RET_ACTION_FULL) as i32;
+        if action < best_action {
+            best_action = action;
+            best_ret = ret;
+        }
+        node = (*node).next;
+    }
+    match best_ret & SECCOMP_RET_ACTION_FULL {
+        SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
+        SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
+        SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
+        SECCOMP_RET_TRAP => {
+            let _ = queue_signal((*t).tgid, SIGSYS, false);
+            Some(ENOSYS as i64)
+        }
+        SECCOMP_RET_KILL_THREAD => {
+            sched::kill_current_sig(SIGSYS as u8);
+        }
+        // KILL_PROCESS and unknown actions terminate the whole thread group.
+        _ => {
+            sched::kill_group((*t).tgid, (*t).group_gen, 128 + SIGSYS as i32);
+            sched::kill_current_sig(SIGSYS as u8);
+        }
+    }
+}
+
+fn seccomp_action_available(a: u32) -> bool {
+    matches!(
+        a & SECCOMP_RET_ACTION_FULL,
+        SECCOMP_RET_KILL_PROCESS
+            | SECCOMP_RET_KILL_THREAD
+            | SECCOMP_RET_TRAP
+            | SECCOMP_RET_ERRNO
+            | SECCOMP_RET_TRACE
+            | SECCOMP_RET_LOG
+            | SECCOMP_RET_ALLOW
+    )
+}
+
+/// `seccomp(2)`: strict mode plus a bounded classic-BPF filter mode.
+/// `SECCOMP_FILTER_FLAG_TSYNC` (and every other flag) is refused with EINVAL
+/// because filters are intentionally per-task here; there is no capability
+/// model, so a filter install requires `no_new_privs`, as unprivileged Linux
+/// does.
 fn sys_seccomp(r: &LinuxRegs) -> i64 {
-    const SECCOMP_SET_MODE_STRICT: u64 = 0;
-    const SECCOMP_SET_MODE_FILTER: u64 = 1;
-    const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
     let task = unsafe { sched::current() };
     match r.rdi {
         SECCOMP_SET_MODE_STRICT => {
@@ -9409,7 +10353,82 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
             }
             0
         }
-        SECCOMP_SET_MODE_FILTER => EOPNOTSUPP as i64,
+        SECCOMP_SET_MODE_FILTER => {
+            if r.rsi != 0 {
+                // TSYNC/LOG/NEW_LISTENER/SPEC_ALLOW are not implemented; do
+                // not accept a flag whose semantics would be silently lost.
+                return EINVAL as i64;
+            }
+            unsafe {
+                if (*task).nnp == 0 {
+                    return EACCES as i64;
+                }
+                if (*task).seccomp == 1 {
+                    return EINVAL as i64;
+                }
+                let pml4 = (*task).pml4;
+                let mut fprog = [0u8; 16];
+                if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut fprog).is_err() {
+                    return EFAULT as i64;
+                }
+                let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
+                let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
+                if len == 0 || len > SECCOMP_MAX_INSNS {
+                    return EINVAL as i64;
+                }
+                if fptr == 0 {
+                    return EFAULT as i64;
+                }
+                let bytes = len * core::mem::size_of::<SockFilter>();
+                let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
+                if buf.is_null() {
+                    return ENOMEM as i64;
+                }
+                let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
+                if copy_from_user(pml4, fptr, raw).is_err() {
+                    crate::heap::kfree(buf as *mut u8);
+                    return EFAULT as i64;
+                }
+                let insns = core::slice::from_raw_parts(buf, len);
+                if seccomp_verify(insns).is_err() {
+                    crate::heap::kfree(buf as *mut u8);
+                    return EINVAL as i64;
+                }
+                // Account the program before publishing it.  The budget is
+                // global, so a fork storm cannot multiply heap use.
+                let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
+                loop {
+                    if count >= SECCOMP_MAX_PROGRAMS {
+                        crate::heap::kfree(buf as *mut u8);
+                        return ENOMEM as i64;
+                    }
+                    match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
+                        count,
+                        count + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(cur) => count = cur,
+                    }
+                }
+                let prog = crate::heap::kzalloc(core::mem::size_of::<SeccompProg>())
+                    as *mut SeccompProg;
+                if prog.is_null() {
+                    SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    crate::heap::kfree(buf as *mut u8);
+                    return ENOMEM as i64;
+                }
+                (*prog).refs = AtomicU32::new(1);
+                (*prog).len = len as u32;
+                (*prog).insns = buf;
+                if seccomp_install(prog).is_err() {
+                    seccomp_prog_put(prog);
+                    return ENOMEM as i64;
+                }
+            }
+            0
+        }
         SECCOMP_GET_ACTION_AVAIL => {
             // seccomp(op, flags, args): flags is arg2 and args is a pointer
             // to a u32 action in arg3.  Linux requires flags == 0 and returns
@@ -9424,9 +10443,7 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
                 return EFAULT as i64;
             }
             let a = u32::from_le_bytes(action);
-            // SECCOMP_RET_KILL_PROCESS (0x80000000) and SECCOMP_RET_ALLOW
-            // (0x7fff0000) are the only actions this kernel can guarantee.
-            if a == 0x8000_0000 || a == 0x7fff_0000 { 0 } else { EOPNOTSUPP as i64 }
+            if seccomp_action_available(a) { 0 } else { EOPNOTSUPP as i64 }
         }
         _ => EINVAL as i64,
     }
@@ -10487,6 +11504,7 @@ pub(crate) const SIGTTIN: u64 = 21;
 pub(crate) const SIGTTOU: u64 = 22;
 pub(crate) const SIGURG: u64 = 23;
 pub(crate) const SIGWINCH: u64 = 28;
+pub(crate) const SIGSYS: u64 = 31;
 pub(crate) const SIGQUIT: u64 = 3;
 
 /// Kernel-side `struct sigaction` (x86_64 glibc layout: 32 bytes).
@@ -10716,6 +11734,9 @@ fn pty_background_gate(id: u8, is_write: bool) -> i64 {
 /// Consume deferred PTY hangups.  Called from `sched::schedule` and at the
 /// end of every Linux syscall, always without `SCHED_LOCK` or `PTY_LOCK`.
 pub fn drain_pty_events() {
+    // POSIX timer expirations are deferred work too: fire them on every
+    // schedule/syscall boundary, not from the PIT interrupt itself.
+    unsafe { posix_timer_poll() };
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -11829,7 +12850,7 @@ unsafe fn do_fork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
-        (*c).seccomp = (*cur).seccomp;
+        seccomp_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
@@ -11906,7 +12927,7 @@ unsafe fn do_vfork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
-        (*c).seccomp = (*cur).seccomp;
+        seccomp_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
@@ -12261,6 +13282,9 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         fdtable::put(oldtable);
     }
     let old = (*cur).pml4;
+    // POSIX timers are disassociated on execve (Linux keeps only the filter
+    // chain and no_new_privs).
+    posix_timers_release_process((*cur).tgid);
     (*cur).pml4 = img.pml4;
     (*cur).pcid = new_pcid;
     (*cur).entry = img.entry;
@@ -12614,7 +13638,7 @@ fn sys_clone_common(
             (*child).cred = (*cur).cred;
             (*child).nnp = (*cur).nnp;
             (*child).dumpable = (*cur).dumpable;
-            (*child).seccomp = (*cur).seccomp;
+            seccomp_inherit(child, cur);
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);
@@ -14212,7 +15236,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             sched::kill_current_sig(SIGKILL as u8);
         }
     }
-    let mut ret: i64 = match regs.nr {
+    let mut ret: i64 = match unsafe { seccomp_precheck(regs) } {
+        Some(v) => v,
+        None => match regs.nr {
         0 => sys_read(regs),
         1 => sys_write(regs),
         2 => sys_open(regs),
@@ -14403,6 +15429,11 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         441 => sys_epoll_pwait2(regs),
         282 => sys_signalfd(regs),
         289 => sys_signalfd4(regs),
+        222 => sys_timer_create(regs),
+        223 => sys_timer_settime(regs),
+        224 => sys_timer_gettime(regs),
+        225 => sys_timer_getoverrun(regs),
+        226 => sys_timer_delete(regs),
         283 => sys_timerfd_create(regs),
         286 => sys_timerfd_settime(regs),
         287 => sys_timerfd_gettime(regs),
@@ -14427,6 +15458,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         231 => sys_exit_group(regs),
         158 => sys_arch_prctl(regs),
         _ => ENOSYS as i64,
+        },
     };
     if regs.nr != 15 {
         unsafe {
