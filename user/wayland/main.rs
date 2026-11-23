@@ -147,8 +147,9 @@ fn main() {
         }
     };
 
-    let (inputs, has_keyboard, has_pointer) = input::probe();
-    let mut server = compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer);
+    let (inputs, has_keyboard, has_pointer, has_touch) = input::probe();
+    let mut server =
+        compositor::Server::new(kms, width, height, inputs, has_keyboard, has_pointer, has_touch);
 
     let fd = unsafe {
         socket(
@@ -181,13 +182,14 @@ fn main() {
         std::process::exit(4);
     }
     logline!(
-        "WAYLAND-READY socket={} mode={}x{} drm={} keyboard={} pointer={}",
+        "WAYLAND-READY socket={} mode={}x{} drm={} keyboard={} pointer={} touch={}",
         socket_path,
         width,
         height,
         if server.has_drm() { 1 } else { 0 },
         has_keyboard as u8,
-        has_pointer as u8
+        has_pointer as u8,
+        has_touch as u8
     );
     logline!("WAYLAND-LIMITS clients={} objects={} shm={} message={}", compositor::MAX_CLIENTS, compositor::MAX_OBJECTS, compositor::MAX_SHM, wire::MAX_MESSAGE);
 

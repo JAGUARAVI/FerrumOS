@@ -25,6 +25,11 @@ pub const REL_HWHEEL: u16 = 0x06;
 pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
+pub const ABS_MT_SLOT: u16 = 0x2f;
+pub const ABS_MT_POSITION_X: u16 = 0x35;
+pub const ABS_MT_POSITION_Y: u16 = 0x36;
+pub const ABS_MT_TRACKING_ID: u16 = 0x39;
+pub const BTN_TOUCH: u16 = 0x14a;
 
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
@@ -74,6 +79,11 @@ pub enum DeviceKind {
     Keyboard,
     AbsolutePointer,
     RelativePointer,
+    /// evdev multi-touch node (`ABS_MT_POSITION_X/Y`, `ABS_MT_SLOT`,
+    /// `ABS_MT_TRACKING_ID`).  QEMU's `virtio-tablet-pci` is not one; the
+    /// compositor only advertises `WL_SEAT_CAPABILITY_TOUCH` when this node
+    /// exists, so no touch device is ever invented.
+    Touch,
 }
 
 pub struct InputDevice {
@@ -116,6 +126,9 @@ fn open_node(path: &str) -> Option<InputDevice> {
     let has_rel = read_bits(fd, EV_REL, &mut rel);
     let has_abs = read_bits(fd, EV_ABS, &mut abs);
 
+    let abs_touch = has_abs
+        && bit_set(&abs, ABS_MT_POSITION_X)
+        && bit_set(&abs, ABS_MT_POSITION_Y);
     let abs_pointer = has_abs
         && bit_set(&abs, ABS_X)
         && bit_set(&abs, ABS_Y)
@@ -129,7 +142,9 @@ fn open_node(path: &str) -> Option<InputDevice> {
     let keyboard = has_key && (bit_set(&keys, 30) || bit_set(&keys, KEY_ESC));
 
 
-    let kind = if abs_pointer {
+    let kind = if abs_touch && !abs_pointer {
+        DeviceKind::Touch
+    } else if abs_pointer {
         DeviceKind::AbsolutePointer
     } else if rel_pointer {
         DeviceKind::RelativePointer
@@ -144,6 +159,11 @@ fn open_node(path: &str) -> Option<InputDevice> {
             read_abs(fd, ABS_X).unwrap_or((0, 32767)),
             read_abs(fd, ABS_Y).unwrap_or((0, 32767)),
         )
+    } else if kind == DeviceKind::Touch {
+        (
+            read_abs(fd, ABS_MT_POSITION_X).unwrap_or((0, 32767)),
+            read_abs(fd, ABS_MT_POSITION_Y).unwrap_or((0, 32767)),
+        )
     } else {
         ((0, 0), (0, 0))
     };
@@ -156,10 +176,12 @@ fn open_node(path: &str) -> Option<InputDevice> {
     })
 }
 
-/// Open every event node and return the first keyboard and one pointer.
-/// Absolute pointers (tablets) win over relative mice so QMP absolute input
-/// and the natural absolute coordinate space are both available.
-pub fn probe() -> (Vec<InputDevice>, bool, bool) {
+/// Open every event node and return the first keyboard, every pointer/tablet
+/// and a touch flag.  Absolute pointers (tablets) win over relative mice so
+/// QMP absolute input and the natural absolute coordinate space are both
+/// available.  A multi-touch node is classified as `Touch` and never as a
+/// pointer; `has_touch` is therefore derived only from a real evdev node.
+pub fn probe() -> (Vec<InputDevice>, bool, bool, bool) {
     // Keep every pointer/tablet node, not only the preferred one: QEMU may
     // route absolute motion to the tablet while a button press still arrives
     // through the PS/2 mouse node.  Merging them makes focus/click reliable.
@@ -181,6 +203,7 @@ pub fn probe() -> (Vec<InputDevice>, bool, bool) {
                     DeviceKind::AbsolutePointer => "abs-pointer",
                     DeviceKind::RelativePointer => "rel-pointer",
                     DeviceKind::Keyboard => "keyboard",
+                    DeviceKind::Touch => "touch",
                 },
                 d.path
             );
@@ -192,8 +215,11 @@ pub fn probe() -> (Vec<InputDevice>, bool, bool) {
         devices.push(d);
     }
     let has_keyboard = devices.iter().any(|d| d.kind == DeviceKind::Keyboard);
-    let has_pointer = devices.iter().any(|d| d.kind != DeviceKind::Keyboard);
-    (devices, has_keyboard, has_pointer)
+    let has_pointer = devices
+        .iter()
+        .any(|d| d.kind == DeviceKind::AbsolutePointer || d.kind == DeviceKind::RelativePointer);
+    let has_touch = devices.iter().any(|d| d.kind == DeviceKind::Touch);
+    (devices, has_keyboard, has_pointer, has_touch)
 }
 
 impl InputDevice {

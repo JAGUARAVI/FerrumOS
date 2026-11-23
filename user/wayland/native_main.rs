@@ -174,8 +174,16 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         }
     };
 
-    let (inputs, has_keyboard, has_pointer) = input::probe();
-    let mut server = Server::new(kms, width, height, inputs, has_keyboard, has_pointer);
+    let (inputs, has_keyboard, has_pointer, has_touch) = input::probe();
+    let mut server = Server::new(
+        kms,
+        width,
+        height,
+        inputs,
+        has_keyboard,
+        has_pointer,
+        has_touch,
+    );
 
     let listener = crate::socket(
         crate::AF_UNIX,
@@ -201,13 +209,14 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         return 4;
     }
     logline!(
-        "WAYLAND-READY socket={} mode={}x{} abi=native drm={} keyboard={} pointer={}",
+        "WAYLAND-READY socket={} mode={}x{} abi=native drm={} keyboard={} pointer={} touch={}",
         path_str(&path, path_len),
         width,
         height,
         if server.has_drm() { 1 } else { 0 },
         has_keyboard as u8,
-        has_pointer as u8
+        has_pointer as u8,
+        has_touch as u8
     );
     logline!(
         "WAYLAND-LIMITS clients={} objects={} shm={} message={}",

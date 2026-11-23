@@ -33,6 +33,7 @@ const MAX_REGION_RECTS: usize = 64;
 const MAX_DATA_MIMES: usize = 16;
 const MAX_MIME_LEN: usize = 255;
 const MAX_SUBSURFACE_DEPTH: u32 = 16;
+const MAX_TOUCH_SLOTS: usize = 10;
 
 const GLOBAL_COMPOSITOR: u32 = 1;
 const GLOBAL_SHM: u32 = 2;
@@ -41,6 +42,8 @@ const GLOBAL_OUTPUT: u32 = 4;
 const GLOBAL_XDG: u32 = 5;
 const GLOBAL_DATA_DEVICE: u32 = 6;
 const GLOBAL_SUBCOMPOSITOR: u32 = 7;
+const GLOBAL_VIEWPORTER: u32 = 8;
+const GLOBAL_FRACTIONAL_SCALE: u32 = 9;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
@@ -48,6 +51,8 @@ const SEAT_VERSION: u32 = 5;
 const OUTPUT_VERSION: u32 = 3;
 const XDG_VERSION: u32 = 1;
 const SUBCOMPOSITOR_VERSION: u32 = 1;
+const VIEWPORTER_VERSION: u32 = 1;
+const FRACTIONAL_SCALE_VERSION: u32 = 1;
 
 // wl_display error codes
 const DISPLAY_INVALID_OBJECT: u32 = 0;
@@ -63,8 +68,31 @@ const SHM_INVALID_FD: u32 = 2;
 const SURFACE_INVALID_SCALE: u32 = 0;
 const SURFACE_INVALID_TRANSFORM: u32 = 1;
 
-// xdg_surface error codes
-const XDG_INVALID_SERIAL: u32 = 3;
+// xdg_surface error codes (xdg-shell stable)
+const XDG_INVALID_SERIAL: u32 = 4;
+const XDG_ALREADY_CONSTRUCTED: u32 = 2;
+const XDG_UNCONFIGURED_BUFFER: u32 = 3;
+const XDG_DEFUNCT_ROLE_OBJECT: u32 = 6;
+
+// xdg_wm_base error codes
+const XDG_WM_ROLE: u32 = 0;
+const XDG_WM_NOT_THE_TOPMOST_POPUP: u32 = 2;
+const XDG_WM_INVALID_POPUP_PARENT: u32 = 3;
+const XDG_WM_INVALID_POSITIONER: u32 = 5;
+
+// xdg_positioner / xdg_popup error codes
+const XDG_POSITIONER_INVALID_INPUT: u32 = 0;
+const XDG_POPUP_INVALID_GRAB: u32 = 0;
+
+// wp_viewporter / wp_viewport error codes
+const VIEWPORTER_BAD_SURFACE: u32 = 0;
+const VIEWPORT_BAD_VALUE: u32 = 0;
+const VIEWPORT_BAD_SIZE: u32 = 1;
+const VIEWPORT_OUT_OF_BUFFER: u32 = 2;
+const VIEWPORT_NO_SURFACE: u32 = 3;
+
+// wp_fractional_scale_manager_v1 error code
+const FRACTIONAL_SCALE_EXISTS: u32 = 0;
 
 const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 const WL_SHM_FORMAT_XRGB8888: u32 = 1;
@@ -72,6 +100,7 @@ const WL_SHM_FORMAT_XRGB8888: u32 = 1;
 // wl_seat capability bits
 const SEAT_POINTER: u32 = 1;
 const SEAT_KEYBOARD: u32 = 2;
+const SEAT_TOUCH: u32 = 4;
 
 // xdg_toplevel state bits
 const XDG_STATE_MAXIMIZED: u32 = 1;
@@ -91,6 +120,14 @@ const DATA_OFFER_INVALID_OFFER: u32 = 3;
 const DATA_SOURCE_INVALID_ACTION_MASK: u32 = 0;
 const DATA_SOURCE_INVALID_SOURCE: u32 = 1;
 
+/// Double-buffered wp_viewport crop/scale state.  Source values are 24.8
+/// fixed-point surface-local coordinates; `None` means "unset".
+#[derive(Clone, Copy, Default)]
+struct ViewportState {
+    source: Option<(i32, i32, i32, i32)>,
+    dest: Option<(i32, i32)>,
+}
+
 #[derive(Clone)]
 struct CachedSurface {
     buffer: Option<u32>,
@@ -101,6 +138,7 @@ struct CachedSurface {
     frame_callbacks: Vec<u32>,
     input_region: Option<u32>,
     opaque_region: Option<u32>,
+    viewport: ViewportState,
     damaged: bool,
 }
 
@@ -133,8 +171,13 @@ struct Surface {
     frame_callbacks: Vec<u32>,
     input_region: Option<u32>,
     opaque_region: Option<u32>,
+    viewport: Option<u32>,
+    vp: ViewportState,
+    vp_pending: Option<ViewportState>,
+    fractional_scale: Option<u32>,
     xdg_surface: Option<u32>,
     toplevel: Option<u32>,
+    popup: Option<u32>,
     dnd_icon: bool,
     damaged: bool,
     subsurface: Option<SubsurfaceState>,
@@ -162,8 +205,13 @@ impl Default for Surface {
             frame_callbacks: Vec::new(),
             input_region: None,
             opaque_region: None,
+            viewport: None,
+            vp: ViewportState::default(),
+            vp_pending: None,
+            fractional_scale: None,
             xdg_surface: None,
             toplevel: None,
+            popup: None,
             dnd_icon: false,
             damaged: false,
             subsurface: None,
@@ -242,6 +290,7 @@ struct Buffer {
 struct XdgSurface {
     surface: u32,
     toplevel: Option<u32>,
+    popup: Option<u32>,
     configure_serial: u32,
     pending_serials: Vec<u32>,
     configured: bool,
@@ -254,6 +303,39 @@ struct XdgToplevel {
     app_id: String,
     maximized: bool,
     fullscreen: bool,
+}
+
+/// Copied `xdg_positioner` rules.  `create_positioner` copies nothing; the
+/// rules are snapshotted by `xdg_surface.get_popup`, after which the
+/// positioner may be changed or destroyed without affecting the popup.
+#[derive(Clone)]
+struct Positioner {
+    version: u32,
+    size: Option<(i32, i32)>,
+    anchor_rect: Option<(i32, i32, i32, i32)>,
+    anchor: u32,
+    gravity: u32,
+    constraint: u32,
+    offset: (i32, i32),
+}
+
+struct XdgPopup {
+    version: u32,
+    surface: u32,
+    parent_xdg: u32,
+    parent_surface: u32,
+    rules: Positioner,
+    /// Constrained popup size chosen by the compositor.
+    width: i32,
+    height: i32,
+    /// Position relative to the parent window geometry, as configured.
+    x: i32,
+    y: i32,
+    configured: bool,
+    mapped: bool,
+    grab: bool,
+    grab_serial: u32,
+    done: bool,
 }
 
 struct SubsurfaceObj {
@@ -342,6 +424,7 @@ enum ObjKind {
     XdgWmBase,
     XdgSurface,
     XdgToplevel,
+    XdgPopup,
     XdgPositioner,
     Callback,
     DataDeviceManager,
@@ -350,6 +433,10 @@ enum ObjKind {
     DataOffer,
     Subcompositor,
     Subsurface,
+    Viewporter,
+    Viewport,
+    FractionalScaleManager,
+    FractionalScale,
     Ignored,
 }
 
@@ -370,7 +457,8 @@ enum Obj {
     XdgWmBase,
     XdgSurface(XdgSurface),
     XdgToplevel(XdgToplevel),
-    XdgPositioner,
+    XdgPopup(XdgPopup),
+    XdgPositioner(Positioner),
     Callback,
     DataDeviceManager(u32),
     DataSource(DataSource),
@@ -378,6 +466,10 @@ enum Obj {
     DataOffer(DataOffer),
     Subcompositor,
     Subsurface(SubsurfaceObj),
+    Viewporter,
+    Viewport { surface: u32 },
+    FractionalScaleManager,
+    FractionalScale { surface: u32 },
     Ignored,
 }
 
@@ -400,7 +492,8 @@ impl Obj {
             Obj::XdgWmBase => ObjKind::XdgWmBase,
             Obj::XdgSurface(_) => ObjKind::XdgSurface,
             Obj::XdgToplevel(_) => ObjKind::XdgToplevel,
-            Obj::XdgPositioner => ObjKind::XdgPositioner,
+            Obj::XdgPopup(_) => ObjKind::XdgPopup,
+            Obj::XdgPositioner(_) => ObjKind::XdgPositioner,
             Obj::Callback => ObjKind::Callback,
             Obj::DataDeviceManager(_) => ObjKind::DataDeviceManager,
             Obj::DataSource(_) => ObjKind::DataSource,
@@ -408,6 +501,10 @@ impl Obj {
             Obj::DataOffer(_) => ObjKind::DataOffer,
             Obj::Subcompositor => ObjKind::Subcompositor,
             Obj::Subsurface(_) => ObjKind::Subsurface,
+            Obj::Viewporter => ObjKind::Viewporter,
+            Obj::Viewport { .. } => ObjKind::Viewport,
+            Obj::FractionalScaleManager => ObjKind::FractionalScaleManager,
+            Obj::FractionalScale { .. } => ObjKind::FractionalScale,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -420,6 +517,7 @@ struct Client {
     objects: BTreeMap<u32, Obj>,
     pointer: Option<u32>,
     keyboard: Option<u32>,
+    touch: Option<u32>,
     dead: bool,
 }
 
@@ -460,6 +558,28 @@ struct KeyboardState {
     modifiers: u32,
 }
 
+/// One evdev multi-touch slot.  Raw axis values are mapped to output
+/// coordinates only on `SYN_REPORT`, so a frame is always delivered as one
+/// `wl_touch.frame`.
+#[derive(Clone, Copy, Default)]
+struct TouchSlot {
+    tracking: i32,
+    raw_x: i32,
+    raw_y: i32,
+    start: bool,
+    moved: bool,
+    end: bool,
+}
+
+#[derive(Clone, Copy)]
+struct TouchPoint {
+    id: i32,
+    client: usize,
+    surface: u32,
+    x: i32,
+    y: i32,
+}
+
 #[derive(Clone)]
 struct DrawItem {
     base: usize,
@@ -469,10 +589,15 @@ struct DrawItem {
     height: i32,
     stride: i32,
     format: u32,
-    scale: i32,
     x: i32,
     y: i32,
     z: u64,
+    src_x: i32,
+    src_y: i32,
+    src_w: i32,
+    src_h: i32,
+    dst_w: i32,
+    dst_h: i32,
 }
 
 pub struct Server {
@@ -488,6 +613,7 @@ pub struct Server {
     inputs: Vec<InputDevice>,
     has_keyboard: bool,
     has_pointer: bool,
+    has_touch: bool,
     keymap_fd: c_int,
     keymap_size: u32,
     pending_commits: Vec<(usize, u32)>,
@@ -496,6 +622,11 @@ pub struct Server {
     selection: Option<Selection>,
     selection_gen: u32,
     dnd: Option<Dnd>,
+    /// Topmost mapped popup with an explicit grab: `(client, popup object)`.
+    popup_grab: Option<(usize, u32)>,
+    touch_slot: usize,
+    touch_slots: [TouchSlot; MAX_TOUCH_SLOTS],
+    touch_points: Vec<TouchPoint>,
 }
 
 use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
@@ -508,6 +639,7 @@ impl Server {
         inputs: Vec<InputDevice>,
         has_keyboard: bool,
         has_pointer: bool,
+        has_touch: bool,
     ) -> Server {
         // GTK3 dereferences the default XKB keymap during init and does not
         // accept NO_KEYMAP with size 0.  Prefer the image's compiled keymap;
@@ -554,6 +686,7 @@ impl Server {
             inputs,
             has_keyboard,
             has_pointer,
+            has_touch,
             keymap_fd,
             keymap_size,
             pending_commits: Vec::new(),
@@ -562,6 +695,10 @@ impl Server {
             selection: None,
             selection_gen: 0,
             dnd: None,
+            popup_grab: None,
+            touch_slot: 0,
+            touch_slots: [TouchSlot::default(); MAX_TOUCH_SLOTS],
+            touch_points: Vec::new(),
         }
     }
 
@@ -603,6 +740,14 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_XDG, "xdg_wm_base", XDG_VERSION);
         self.send_global(ci, registry, GLOBAL_DATA_DEVICE, "wl_data_device_manager", 3);
         self.send_global(ci, registry, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", SUBCOMPOSITOR_VERSION);
+        self.send_global(ci, registry, GLOBAL_VIEWPORTER, "wp_viewporter", VIEWPORTER_VERSION);
+        self.send_global(
+            ci,
+            registry,
+            GLOBAL_FRACTIONAL_SCALE,
+            "wp_fractional_scale_manager_v1",
+            FRACTIONAL_SCALE_VERSION,
+        );
     }
 
     fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
@@ -652,6 +797,7 @@ impl Server {
             objects,
             pointer: None,
             keyboard: None,
+            touch: None,
             dead: false,
         });
         logline!("WAYLAND-CLIENT id={} fd={}", slot, fd);
@@ -714,6 +860,10 @@ impl Server {
             self.keyboard.focus = None;
             self.refocus_topmost();
         }
+        if self.popup_grab.map(|(c, _)| c) == Some(ci) {
+            self.popup_grab = None;
+        }
+        self.touch_points.retain(|p| p.client != ci);
         logline!("WAYLAND-CLIENT-GONE id={} reason={}", ci, reason);
     }
 
@@ -907,7 +1057,8 @@ impl Server {
             ObjKind::XdgWmBase => self.req_xdg_wm_base(ci, id, opcode, r),
             ObjKind::XdgSurface => self.req_xdg_surface(ci, id, opcode, r, obj),
             ObjKind::XdgToplevel => self.req_xdg_toplevel(ci, id, opcode, r, obj),
-            ObjKind::XdgPositioner => self.req_xdg_positioner(ci, id, opcode, r),
+            ObjKind::XdgPopup => self.req_xdg_popup(ci, id, opcode, r, obj),
+            ObjKind::XdgPositioner => self.req_xdg_positioner(ci, id, opcode, r, obj),
             ObjKind::Callback => {
                 Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "wl_callback has no requests"))
             }
@@ -917,6 +1068,12 @@ impl Server {
             ObjKind::DataOffer => self.req_data_offer(ci, id, opcode, r, fds, obj),
             ObjKind::Subcompositor => self.req_subcompositor(ci, id, opcode, r),
             ObjKind::Subsurface => self.req_subsurface(ci, id, opcode, r, obj),
+            ObjKind::Viewporter => self.req_viewporter(ci, id, opcode, r),
+            ObjKind::Viewport => self.req_viewport(ci, id, opcode, r, obj),
+            ObjKind::FractionalScaleManager => {
+                self.req_fractional_scale_manager(ci, id, opcode, r)
+            }
+            ObjKind::FractionalScale => self.req_fractional_scale(ci, id, opcode, r, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
@@ -2443,6 +2600,7 @@ impl Server {
                 frame_callbacks: callbacks,
                 input_region: surface.input_region,
                 opaque_region: surface.opaque_region,
+                viewport: surface.vp,
                 damaged: surface.damaged,
             });
             logline!(
@@ -2472,6 +2630,7 @@ impl Server {
             s.frame_callbacks = cached.frame_callbacks;
             s.input_region = cached.input_region;
             s.opaque_region = cached.opaque_region;
+            s.vp = cached.viewport;
             s.damaged = cached.damaged;
             true
         } else {
@@ -2758,6 +2917,300 @@ impl Server {
         }
     }
 
+    // ---- wp_viewporter / wp_fractional_scale_v1 -------------------------
+    fn req_viewporter(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "viewporter destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_viewport trailing data"));
+                }
+                let exists = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(_))
+                );
+                if !exists {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "get_viewport surface is not a wl_surface"));
+                }
+                let already = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(s)) if s.viewport.is_some()
+                );
+                if already {
+                    return Err(ProtoError::new(
+                        id,
+                        VIEWPORTER_BAD_SURFACE,
+                        "surface already has a wp_viewport",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::Viewport { surface })?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.viewport = Some(new_id);
+                }
+                logline!("WAYLAND-VIEWPORT client={} id={} surface={}", ci, new_id, surface);
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wp_viewporter request")),
+        }
+    }
+
+    fn req_viewport(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::Viewport { surface } = *obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        // All requests except destroy require the wl_surface to be alive.
+        if opcode != 0 {
+            let alive = matches!(
+                self.clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&surface)),
+                Some(Obj::Surface(_))
+            );
+            if !alive {
+                return Err(ProtoError::new(id, VIEWPORT_NO_SURFACE, "wp_viewport surface was destroyed"));
+            }
+        }
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "viewport destroy trailing data"));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.viewport = None;
+                    // Removing crop/scale is applied on the next commit.
+                    s.vp_pending = Some(ViewportState::default());
+                }
+                logline!("WAYLAND-VIEWPORT-DESTROY client={} id={} surface={}", ci, id, surface);
+                Ok(false)
+            }
+            1 => {
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_source trailing data"));
+                }
+                let unset = x == -256 && y == -256 && w == -256 && h == -256;
+                if !unset && (x < 0 || y < 0 || w <= 0 || h <= 0) {
+                    return Err(ProtoError::new(
+                        id,
+                        VIEWPORT_BAD_VALUE,
+                        "negative/zero wp_viewport source rectangle",
+                    ));
+                }
+                if w > MAX_BUFFER_DIM * 4 * 256 || h > MAX_BUFFER_DIM * 4 * 256 {
+                    return Err(ProtoError::new(
+                        id,
+                        VIEWPORT_BAD_VALUE,
+                        "wp_viewport source rectangle exceeds the bound",
+                    ));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    let mut vp = s.vp_pending.unwrap_or(s.vp);
+                    vp.source = if unset { None } else { Some((x, y, w, h)) };
+                    s.vp_pending = Some(vp);
+                }
+                logline!(
+                    "WAYLAND-VIEWPORT-SOURCE client={} surface={} x={} y={} w={} h={} unset={}",
+                    ci,
+                    surface,
+                    x,
+                    y,
+                    w,
+                    h,
+                    unset as u8
+                );
+                Ok(true)
+            }
+            2 => {
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_destination trailing data"));
+                }
+                let unset = w == -1 && h == -1;
+                if !unset && (w <= 0 || h <= 0) {
+                    return Err(ProtoError::new(
+                        id,
+                        VIEWPORT_BAD_VALUE,
+                        "negative/zero wp_viewport destination size",
+                    ));
+                }
+                if w > MAX_BUFFER_DIM * 2 || h > MAX_BUFFER_DIM * 2 {
+                    return Err(ProtoError::new(
+                        id,
+                        VIEWPORT_BAD_VALUE,
+                        "wp_viewport destination exceeds the 8192x8192 bound",
+                    ));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    let mut vp = s.vp_pending.unwrap_or(s.vp);
+                    vp.dest = if unset { None } else { Some((w, h)) };
+                    s.vp_pending = Some(vp);
+                }
+                logline!(
+                    "WAYLAND-VIEWPORT-DEST client={} surface={} w={} h={} unset={}",
+                    ci,
+                    surface,
+                    w,
+                    h,
+                    unset as u8
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wp_viewport request")),
+        }
+    }
+
+    fn req_fractional_scale_manager(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+    ) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "fractional manager destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_fractional_scale trailing data"));
+                }
+                let exists = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(_))
+                );
+                if !exists {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_INVALID_OBJECT,
+                        "get_fractional_scale surface is not a wl_surface",
+                    ));
+                }
+                let already = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&surface)),
+                    Some(Obj::Surface(s)) if s.fractional_scale.is_some()
+                );
+                if already {
+                    return Err(ProtoError::new(
+                        id,
+                        FRACTIONAL_SCALE_EXISTS,
+                        "surface already has a wp_fractional_scale_v1",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::FractionalScale { surface })?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.fractional_scale = Some(new_id);
+                }
+                // Output scale is 1 in this core: 120/120 is the honest
+                // preferred scale; no scale is invented per surface.
+                let mut w = Writer::new(new_id, 0); // wp_fractional_scale_v1.preferred_scale
+                w.u32(120);
+                self.emit(ci, &mut w);
+                logline!(
+                    "WAYLAND-FRACTIONAL-SCALE client={} id={} surface={} scale=120",
+                    ci,
+                    new_id,
+                    surface
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(
+                id,
+                DISPLAY_INVALID_METHOD,
+                "unknown wp_fractional_scale_manager_v1 request",
+            )),
+        }
+    }
+
+    fn req_fractional_scale(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::FractionalScale { surface } = *obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wp_fractional_scale_v1 request"));
+        }
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "fractional scale destroy trailing data"));
+        }
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&surface))
+        {
+            s.fractional_scale = None;
+        }
+        logline!("WAYLAND-FRACTIONAL-SCALE-DESTROY client={} id={}", ci, id);
+        Ok(false)
+    }
+
     // ---- wl_display ------------------------------------------------------
     fn req_display(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
@@ -2859,6 +3312,22 @@ impl Server {
                 }
                 self.add_object(ci, new_id, Obj::Subcompositor)?;
             }
+            GLOBAL_VIEWPORTER if interface == "wp_viewporter" => {
+                if version > VIEWPORTER_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wp_viewporter version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Viewporter)?;
+            }
+            GLOBAL_FRACTIONAL_SCALE if interface == "wp_fractional_scale_manager_v1" => {
+                if version > FRACTIONAL_SCALE_VERSION {
+                    return Err(ProtoError::new(
+                        id,
+                        DISPLAY_IMPLEMENTATION,
+                        "wp_fractional_scale_manager_v1 version too high",
+                    ));
+                }
+                self.add_object(ci, new_id, Obj::FractionalScaleManager)?;
+            }
             _ => {
                 return Err(ProtoError::new(
                     id,
@@ -2886,6 +3355,9 @@ impl Server {
         if self.has_keyboard {
             caps |= SEAT_KEYBOARD;
         }
+        if self.has_touch {
+            caps |= SEAT_TOUCH;
+        }
         let mut w = Writer::new(id, 0); // wl_seat.capabilities
         w.u32(caps);
         self.emit(ci, &mut w);
@@ -2894,7 +3366,14 @@ impl Server {
             n.string("seat0");
             self.emit(ci, &mut n);
         }
-        logline!("WAYLAND-SEAT client={} caps={} pointer={} keyboard={}", ci, caps, self.has_pointer, self.has_keyboard);
+        logline!(
+            "WAYLAND-SEAT client={} caps={} pointer={} keyboard={} touch={}",
+            ci,
+            caps,
+            self.has_pointer,
+            self.has_keyboard,
+            self.has_touch
+        );
     }
 
     fn send_output_info(&mut self, ci: usize, id: u32, version: u32) {
@@ -2975,6 +3454,67 @@ impl Server {
                 if dnd_origin || dnd_target {
                     self.cancel_dnd("surface-destroyed", true);
                 }
+                // A surface that still holds the popup role destroys its popup
+                // object state; popups parented to this surface are dismissed.
+                let own_popup = surface.popup;
+                let viewport_obj = surface.viewport;
+                let frac_obj = surface.fractional_scale;
+                surface.viewport = None;
+                surface.fractional_scale = None;
+                if let Some(pid) = own_popup {
+                    surface.popup = None;
+                    if let Some((psurf, _, _)) = self.popup_info(ci, pid) {
+                        let _ = psurf;
+                        let parent_surface = match self
+                            .clients
+                            .get(ci)
+                            .and_then(|c| c.as_ref())
+                            .and_then(|c| c.objects.get(&pid))
+                        {
+                            Some(Obj::XdgPopup(p)) => p.parent_surface,
+                            _ => 0,
+                        };
+                        if self.popup_grab == Some((ci, pid)) {
+                            self.popup_grab = None;
+                            let root = self.owner_root_surface(ci, parent_surface);
+                            self.set_keyboard_focus(Focus { client: ci, surface: root });
+                        }
+                        if let Some(Obj::XdgPopup(p)) = self
+                            .clients
+                            .get_mut(ci)
+                            .and_then(|c| c.as_mut())
+                            .and_then(|c| c.objects.get_mut(&pid))
+                        {
+                            p.done = true;
+                            p.mapped = false;
+                            p.grab = false;
+                        }
+                    }
+                }
+                let children: Vec<u32> = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects
+                            .iter()
+                            .filter_map(|(pid, o)| match o {
+                                Obj::XdgPopup(p) if p.parent_surface == id => Some(*pid),
+                                _ => None,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for child in children {
+                    self.dismiss_popup_tree(ci, child, true);
+                }
+                self.cancel_touches_for_surface(ci, id);
+                if let Some(vp) = viewport_obj {
+                    let _ = vp;
+                }
+                if let Some(fs) = frac_obj {
+                    let _ = fs;
+                }
                 self.detach_subsurface_surface_obj(ci, id, surface);
                 if self.pointer.focus.map(|f| (f.client, f.surface)) == Some((ci, id)) {
                     self.pointer.focus = None;
@@ -3052,6 +3592,68 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "commit trailing data"));
                 }
+                // Crop/scale is double-buffered: the pending wp_viewport state
+                // becomes current at commit and is validated against the
+                // attached buffer here.
+                if let Some(vp) = surface.vp_pending.take() {
+                    surface.vp = vp;
+                }
+                self.validate_surface_viewport(ci, id, surface)?;
+                if let Some(pid) = surface.popup {
+                    // A popup may only map while its parent role is mapped,
+                    // and the first buffer commit must follow the initial
+                    // xdg_popup/xdg_surface configure and ack.
+                    let parent_surface = match self
+                        .clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&pid))
+                    {
+                        Some(Obj::XdgPopup(p)) => Some(p.parent_surface),
+                        _ => None,
+                    };
+                    let parent_mapped = parent_surface
+                        .map(|ps| {
+                            matches!(
+                                self.clients
+                                    .get(ci)
+                                    .and_then(|c| c.as_ref())
+                                    .and_then(|c| c.objects.get(&ps)),
+                                Some(Obj::Surface(ps)) if ps.mapped
+                            )
+                        })
+                        .unwrap_or(false);
+                    if !parent_mapped {
+                        let base = self.xdg_base_id(ci);
+                        return Err(ProtoError::new(
+                            if base != 0 { base } else { id },
+                            XDG_WM_INVALID_POPUP_PARENT,
+                            "popup committed while its parent surface is not mapped",
+                        ));
+                    }
+                    if surface.buffer.is_some() {
+                        let configured = surface
+                            .xdg_surface
+                            .map(|xsid| {
+                                matches!(
+                                    self.clients
+                                        .get(ci)
+                                        .and_then(|c| c.as_ref())
+                                        .and_then(|c| c.objects.get(&xsid)),
+                                    Some(Obj::XdgSurface(xs)) if xs.configured
+                                )
+                            })
+                            .unwrap_or(false);
+                        if !configured {
+                            let xsid = surface.xdg_surface.unwrap_or(id);
+                            return Err(ProtoError::new(
+                                xsid,
+                                XDG_UNCONFIGURED_BUFFER,
+                                "popup surface committed a buffer before configure",
+                            ));
+                        }
+                    }
+                }
                 // A synchronized subsurface caches its committed state until
                 // the parent's next commit applies it.
                 if self.cache_surface_commit(ci, id, surface) {
@@ -3104,6 +3706,48 @@ impl Server {
             Some(Obj::Buffer(b)) => Some(b.clone()),
             _ => None,
         }
+    }
+
+    /// Validate the current wp_viewport state against the buffer that will be
+    /// presented.  Source rectangles are surface-local (24.8 fixed) after
+    /// `wl_surface.set_buffer_scale`, as required by wp_viewporter.
+    fn validate_surface_viewport(&self, ci: usize, sid: u32, surface: &Surface) -> PResult<()> {
+        let Some(vp_id) = surface.viewport else { return Ok(()) };
+        let vp = surface.vp;
+        let Some(src) = vp.source else {
+            if let Some((w, h)) = vp.dest {
+                if w <= 0 || h <= 0 {
+                    return Err(ProtoError::new(vp_id, VIEWPORT_BAD_VALUE, "invalid viewport destination"));
+                }
+            }
+            return Ok(());
+        };
+        if src.0 < 0 || src.1 < 0 || src.2 <= 0 || src.3 <= 0 {
+            return Err(ProtoError::new(vp_id, VIEWPORT_BAD_VALUE, "invalid viewport source rectangle"));
+        }
+        if vp.dest.is_none() && (src.2 % 256 != 0 || src.3 % 256 != 0) {
+            return Err(ProtoError::new(
+                vp_id,
+                VIEWPORT_BAD_SIZE,
+                "fractional viewport source without a destination size",
+            ));
+        }
+        if let Some(buf) = surface.buffer.and_then(|b| self.buffer_meta(ci, b)) {
+            let scale = surface.scale.max(1) as i64;
+            let max_w = buf.width as i64 * 256 / scale;
+            let max_h = buf.height as i64 * 256 / scale;
+            let x1 = src.0 as i64 + src.2 as i64;
+            let y1 = src.1 as i64 + src.3 as i64;
+            if x1 > max_w || y1 > max_h {
+                return Err(ProtoError::new(
+                    vp_id,
+                    VIEWPORT_OUT_OF_BUFFER,
+                    "viewport source rectangle extends outside the buffer",
+                ));
+            }
+        }
+        let _ = sid;
+        Ok(())
     }
 
     // ---- wl_region -------------------------------------------------------
@@ -3348,6 +3992,15 @@ impl Server {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_touch trailing data"));
                 }
                 self.add_object(ci, new_id, Obj::Touch)?;
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    client.touch = Some(new_id);
+                }
+                logline!(
+                    "WAYLAND-TOUCH client={} id={} has_touch={}",
+                    ci,
+                    new_id,
+                    self.has_touch as u8
+                );
                 Ok(true)
             }
             3 => Ok(false),
@@ -3422,15 +4075,25 @@ impl Server {
         }
     }
 
-    fn req_touch(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
-        // wl_touch is advertised indirectly through seat v5, but this build
-        // has no touch device.  Clients may bind it and release it; no events
-        // are ever sent.
-        if opcode == 0 && r.done() {
-            Ok(false)
-        } else {
-            Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_touch is not implemented"))
+    fn req_touch(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        // wl_touch has one request (release).  Events are only ever sent when
+        // a real multi-touch evdev node was opened; QEMU's virtio tablet is
+        // not one, so `WL_SEAT_CAPABILITY_TOUCH` stays clear and no touch
+        // event is synthesized.
+        if opcode != 0 {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_touch request"));
         }
+        if !r.done() {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "touch release trailing data"));
+        }
+        self.cancel_touches_for_client(ci);
+        if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+            if client.touch == Some(id) {
+                client.touch = None;
+            }
+        }
+        logline!("WAYLAND-TOUCH-RELEASE client={} id={}", ci, id);
+        Ok(false)
     }
 
     fn req_output(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
@@ -3452,7 +4115,19 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "create_positioner trailing data"));
                 }
-                self.add_object(ci, new_id, Obj::XdgPositioner)?;
+                self.add_object(
+                    ci,
+                    new_id,
+                    Obj::XdgPositioner(Positioner {
+                        version: XDG_VERSION,
+                        size: None,
+                        anchor_rect: None,
+                        anchor: 0,
+                        gravity: 0,
+                        constraint: 0,
+                        offset: (0, 0),
+                    }),
+                )?;
                 Ok(true)
             }
             2 => {
@@ -3475,6 +4150,7 @@ impl Server {
                     Obj::XdgSurface(XdgSurface {
                         surface,
                         toplevel: None,
+                        popup: None,
                         configure_serial: 0,
                         pending_serials: Vec::new(),
                         configured: false,
@@ -3527,8 +4203,8 @@ impl Server {
                 Ok(false)
             }
             1 => {
-                if xs.toplevel.is_some() {
-                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_surface already has a role"));
+                if xs.toplevel.is_some() || xs.popup.is_some() {
+                    return Err(ProtoError::new(id, XDG_ALREADY_CONSTRUCTED, "xdg_surface already has a role"));
                 }
                 let surface_role_free = matches!(
                     self.clients
@@ -3576,7 +4252,7 @@ impl Server {
                 logline!("WAYLAND-TOPLEVEL client={} id={} surface={} x={} y={}", ci, new_id, xs.surface, px, py);
                 Ok(true)
             }
-            2 => Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg popups are not implemented")),
+            2 => self.get_popup(ci, id, xs, r),
             3 => {
                 let _x = r.i32()?;
                 let _y = r.i32()?;
@@ -3804,46 +4480,671 @@ impl Server {
         }
     }
 
-    fn req_xdg_positioner(&mut self, _ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+    fn req_xdg_positioner(
+        &mut self,
+        _ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::XdgPositioner(pos) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
         match opcode {
-            0 => return Ok(false),
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "positioner destroy trailing data"));
+                }
+                Ok(false)
+            }
             1 => {
-                let _w = r.i32()?;
-                let _h = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_size trailing data"));
+                }
+                if w <= 0 || h <= 0 || w > MAX_BUFFER_DIM * 4 || h > MAX_BUFFER_DIM * 4 {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POSITIONER_INVALID_INPUT,
+                        "positioner size must be positive and bounded",
+                    ));
+                }
+                pos.size = Some((w, h));
+                Ok(true)
             }
             2 => {
-                let _x = r.i32()?;
-                let _y = r.i32()?;
-                let _w = r.i32()?;
-                let _h = r.i32()?;
+                let x = r.i32()?;
+                let y = r.i32()?;
+                let w = r.i32()?;
+                let h = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_anchor_rect trailing data"));
+                }
+                if w <= 0 || h <= 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POSITIONER_INVALID_INPUT,
+                        "positioner anchor rect must be positive",
+                    ));
+                }
+                pos.anchor_rect = Some((x, y, w, h));
+                Ok(true)
             }
-            3 | 4 | 5 => {
-                let _v = r.u32()?;
+            3 => {
+                let anchor = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_anchor trailing data"));
+                }
+                if anchor > 8 {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POSITIONER_INVALID_INPUT,
+                        "invalid xdg_positioner anchor",
+                    ));
+                }
+                pos.anchor = anchor;
+                Ok(true)
+            }
+            4 => {
+                let gravity = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_gravity trailing data"));
+                }
+                if gravity > 8 {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POSITIONER_INVALID_INPUT,
+                        "invalid xdg_positioner gravity",
+                    ));
+                }
+                pos.gravity = gravity;
+                Ok(true)
+            }
+            5 => {
+                let constraint = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_constraint_adjustment trailing data"));
+                }
+                if constraint & !0x3f != 0 {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POSITIONER_INVALID_INPUT,
+                        "invalid constraint adjustment mask",
+                    ));
+                }
+                pos.constraint = constraint;
+                Ok(true)
             }
             6 => {
-                let _x = r.i32()?;
-                let _y = r.i32()?;
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_offset trailing data"));
+                }
+                pos.offset = (x, y);
+                Ok(true)
             }
-            7 => {}
-            8 => {
-                let _w = r.i32()?;
-                let _h = r.i32()?;
-            }
-            9 => {
-                let _serial = r.u32()?;
-            }
-            _ => {
-                return Err(ProtoError::new(
+            7 | 8 | 9 => {
+                // set_reactive / set_parent_size / set_parent_configure are
+                // version 3 requests.  The advertised xdg_wm_base version is 1,
+                // so a compliant client cannot send them; reject rather than
+                // silently accepting state that is never applied.
+                Err(ProtoError::new(
                     id,
                     DISPLAY_INVALID_METHOD,
-                    "unknown xdg_positioner request",
+                    "xdg_positioner request requires version 3",
                 ))
             }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_positioner request")),
         }
+    }
+
+    fn xdg_base_id(&self, ci: usize) -> u32 {
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (id, obj) in client.objects.iter() {
+                if matches!(obj, Obj::XdgWmBase) {
+                    return *id;
+                }
+            }
+        }
+        0
+    }
+
+    fn surface_attach(&self, ci: usize, sid: u32) -> (i32, i32) {
+        match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => (s.attach_x, s.attach_y),
+            _ => (0, 0),
+        }
+    }
+
+    /// `xdg_surface.get_popup(new_id, parent, positioner)`.
+    fn get_popup(&mut self, ci: usize, id: u32, xs: &mut XdgSurface, r: &mut Reader) -> PResult<bool> {
+        let new_id = r.u32()?;
+        let parent_xdg = r.u32()?;
+        let positioner = r.u32()?;
         if !r.done() {
-            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "positioner trailing data"));
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_popup trailing data"));
         }
+        if xs.toplevel.is_some() || xs.popup.is_some() {
+            return Err(ProtoError::new(
+                id,
+                XDG_ALREADY_CONSTRUCTED,
+                "xdg_surface already has a role object",
+            ));
+        }
+        let wm_base = self.xdg_base_id(ci);
+        let fail_obj = if wm_base != 0 { wm_base } else { id };
+        // The popup surface must still be role-free.
+        let role_free = matches!(
+            self.clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&xs.surface)),
+            Some(Obj::Surface(s))
+                if s.xdg_surface == Some(id)
+                    && s.toplevel.is_none()
+                    && s.popup.is_none()
+                    && s.subsurface.is_none()
+                    && !s.dnd_icon
+        );
+        if !role_free {
+            return Err(ProtoError::new(fail_obj, XDG_WM_ROLE, "wl_surface already has a role"));
+        }
+        // The parent argument is an xdg_surface whose role is a toplevel or a
+        // popup, and that parent must be mapped.
+        let parent_surface = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&parent_xdg))
+        {
+            Some(Obj::XdgSurface(p)) => p.surface,
+            _ => {
+                return Err(ProtoError::new(
+                    fail_obj,
+                    XDG_WM_INVALID_POPUP_PARENT,
+                    "popup parent is not an xdg_surface",
+                ))
+            }
+        };
+        let parent_ok = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&parent_surface))
+        {
+            Some(Obj::Surface(ps)) => {
+                (ps.toplevel.is_some() || ps.popup.is_some()) && ps.mapped
+            }
+            _ => false,
+        };
+        if !parent_ok || parent_surface == xs.surface {
+            return Err(ProtoError::new(
+                fail_obj,
+                XDG_WM_INVALID_POPUP_PARENT,
+                "popup parent surface has no mapped xdg role",
+            ));
+        }
+        // Snapshot a complete positioner.
+        let rules = match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&positioner))
+        {
+            Some(Obj::XdgPositioner(p)) => p.clone(),
+            _ => {
+                return Err(ProtoError::new(
+                    fail_obj,
+                    XDG_WM_INVALID_POSITIONER,
+                    "get_popup without a valid xdg_positioner",
+                ))
+            }
+        };
+        let (Some(size), Some(_anchor_rect)) = (rules.size, rules.anchor_rect) else {
+            return Err(ProtoError::new(
+                fail_obj,
+                XDG_WM_INVALID_POSITIONER,
+                "xdg_positioner is incomplete (size and anchor rect required)",
+            ));
+        };
+        let (pax, pay) = self.surface_abs_origin(ci, parent_surface).unwrap_or((0, 0));
+        let (atx, aty) = self.surface_attach(ci, parent_surface);
+        let parent_visible = (pax.saturating_add(atx), pay.saturating_add(aty));
+        let (x, y, width, height) = place_popup(
+            &rules,
+            size,
+            parent_visible,
+            self.width,
+            self.height,
+        );
+        self.add_object(
+            ci,
+            new_id,
+            Obj::XdgPopup(XdgPopup {
+                version: rules.version,
+                surface: xs.surface,
+                parent_xdg,
+                parent_surface,
+                rules,
+                width,
+                height,
+                x,
+                y,
+                configured: false,
+                mapped: false,
+                grab: false,
+                grab_serial: 0,
+                done: false,
+            }),
+        )?;
+        xs.popup = Some(new_id);
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&xs.surface))
+        {
+            s.popup = Some(new_id);
+        }
+        logline!(
+            "WAYLAND-POPUP-CREATE client={} popup={} surface={} parent={} x={} y={} w={} h={}",
+            ci,
+            new_id,
+            xs.surface,
+            parent_surface,
+            x,
+            y,
+            width,
+            height
+        );
         Ok(true)
+    }
+
+    fn popup_info(&self, ci: usize, popup: u32) -> Option<(u32, u32, u32)> {
+        // (surface, parent_surface, parent_xdg)
+        match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&popup))
+        {
+            Some(Obj::XdgPopup(p)) => Some((p.surface, p.parent_surface, p.parent_xdg)),
+            _ => None,
+        }
+    }
+
+    fn popup_for_surface(&self, ci: usize, surface: u32) -> Option<u32> {
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (id, obj) in client.objects.iter() {
+                if let Obj::XdgPopup(p) = obj {
+                    if p.surface == surface {
+                        return Some(*id);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn popup_children(&self, ci: usize, popup: u32) -> Vec<u32> {
+        let Some((surface, _, _)) = self.popup_info(ci, popup) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (id, obj) in client.objects.iter() {
+                if let Obj::XdgPopup(p) = obj {
+                    if p.parent_surface == surface {
+                        out.push(*id);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a pointer/touch focus is inside the popup or one of its
+    /// descendant popups/subsurfaces.
+    fn focus_inside_popup(&self, ci: usize, popup: u32, f: Focus) -> bool {
+        if f.client != ci {
+            return false;
+        }
+        let Some((target, _, _)) = self.popup_info(ci, popup) else {
+            return false;
+        };
+        let mut cur = f.surface;
+        for _ in 0..(MAX_SUBSURFACE_DEPTH + 8) {
+            if cur == target {
+                return true;
+            }
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&cur))
+            else {
+                return false;
+            };
+            if let Some(sub) = s.subsurface.as_ref() {
+                cur = sub.parent;
+            } else if let Some(pop) = s.popup {
+                match self.popup_info(ci, pop) {
+                    Some((_, parent_surface, _)) => cur = parent_surface,
+                    None => return false,
+                }
+            } else {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Root toplevel (or role-less root) of a surface, walking popups as well
+    /// as subsurfaces.  Used for keyboard focus and `xdg_toplevel.close`.
+    fn owner_root_surface(&self, ci: usize, sid: u32) -> u32 {
+        let mut cur = sid;
+        for _ in 0..(MAX_SUBSURFACE_DEPTH + 8) {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&cur))
+            else {
+                return cur;
+            };
+            if let Some(sub) = s.subsurface.as_ref() {
+                cur = sub.parent;
+            } else if let Some(pop) = s.popup {
+                match self.popup_info(ci, pop) {
+                    Some((_, parent_surface, _)) => cur = parent_surface,
+                    None => return cur,
+                }
+            } else {
+                return cur;
+            }
+        }
+        cur
+    }
+
+    fn dismiss_popup_tree(&mut self, ci: usize, popup: u32, notify: bool) {
+        let Some((surface, _, _)) = self.popup_info(ci, popup) else {
+            return;
+        };
+        for child in self.popup_children(ci, popup) {
+            self.dismiss_popup_tree(ci, child, notify);
+        }
+        if notify {
+            let mut w = Writer::new(popup, 1); // xdg_popup.popup_done
+            self.emit(ci, &mut w);
+        }
+        if let Some(Obj::XdgPopup(p)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&popup))
+        {
+            p.mapped = false;
+            p.grab = false;
+            p.done = true;
+        }
+        let mut unmap = false;
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&surface))
+        {
+            if s.mapped {
+                s.mapped = false;
+                unmap = true;
+            }
+        }
+        if self.popup_grab == Some((ci, popup)) {
+            self.popup_grab = None;
+        }
+        if unmap {
+            self.redraw();
+        }
+        logline!("WAYLAND-POPUP-DONE client={} popup={} surface={} notify={}", ci, popup, surface, notify as u8);
+    }
+
+    /// Dismiss the topmost grabbing popup, return the grab to a previously
+    /// grabbing parent popup and restore keyboard focus to the owner window.
+    fn dismiss_popup_grab(&mut self, reason: &str) {
+        let Some((ci, popup)) = self.popup_grab else { return };
+        let Some((_, parent_surface, parent_xdg)) = self.popup_info(ci, popup) else {
+            self.popup_grab = None;
+            return;
+        };
+        let parent_popup = self.popup_for_surface(ci, parent_surface);
+        self.dismiss_popup_tree(ci, popup, true);
+        let mut focus = self.owner_root_surface(ci, parent_surface);
+        if let Some(pp) = parent_popup {
+            let grabs = matches!(
+                self.clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&pp)),
+                Some(Obj::XdgPopup(p)) if p.grab && !p.done && p.mapped
+            );
+            if grabs {
+                self.popup_grab = Some((ci, pp));
+                focus = parent_surface;
+            }
+        }
+        let _ = parent_xdg;
+        self.set_keyboard_focus(Focus { client: ci, surface: focus });
+        self.redraw();
+        logline!("WAYLAND-POPUP-GRAB-DISMISS client={} popup={} reason={}", ci, popup, reason);
+    }
+
+    fn req_xdg_popup(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::XdgPopup(popup) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "popup destroy trailing data"));
+                }
+                let surface = popup.surface;
+                let parent_surface = popup.parent_surface;
+                let was = popup.mapped;
+                let has_children = !self.popup_children(ci, id).is_empty();
+                if has_children {
+                    let base = self.xdg_base_id(ci);
+                    return Err(ProtoError::new(
+                        if base != 0 { base } else { id },
+                        XDG_WM_NOT_THE_TOPMOST_POPUP,
+                        "popup has a child popup; destroy the topmost popup first",
+                    ));
+                }
+                popup.done = true;
+                popup.mapped = false;
+                popup.grab = false;
+                if self.popup_grab == Some((ci, id)) {
+                    self.popup_grab = None;
+                    let root = self.owner_root_surface(ci, parent_surface);
+                    self.set_keyboard_focus(Focus { client: ci, surface: root });
+                }
+                let mut unmap = false;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.popup = None;
+                    if s.mapped {
+                        s.mapped = false;
+                        unmap = true;
+                    }
+                }
+                if unmap {
+                    self.redraw();
+                }
+                logline!(
+                    "WAYLAND-POPUP-DESTROY client={} popup={} surface={} was_mapped={}",
+                    ci,
+                    id,
+                    surface,
+                    was as u8
+                );
+                Ok(false)
+            }
+            1 => {
+                let seat = r.u32()?;
+                let serial = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "popup grab trailing data"));
+                }
+                let seat_ok = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&seat)),
+                    Some(Obj::Seat { .. })
+                );
+                if !seat_ok {
+                    return Err(ProtoError::new(id, XDG_POPUP_INVALID_GRAB, "grab with an invalid seat"));
+                }
+                if popup.mapped || popup.done {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POPUP_INVALID_GRAB,
+                        "grab requested after the popup was mapped",
+                    ));
+                }
+                if serial == 0 || serial != self.pointer.last_serial {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_POPUP_INVALID_GRAB,
+                        "grab serial does not match the current input press",
+                    ));
+                }
+                // A nested popup must have a parent popup that itself holds an
+                // explicit grab.
+                if let Some(parent_popup) = self.popup_for_surface(ci, popup.parent_surface) {
+                    let parent_grabs = matches!(
+                        self.clients
+                            .get(ci)
+                            .and_then(|c| c.as_ref())
+                            .and_then(|c| c.objects.get(&parent_popup)),
+                        Some(Obj::XdgPopup(p)) if p.grab && !p.done
+                    );
+                    if !parent_grabs {
+                        return Err(ProtoError::new(
+                            id,
+                            XDG_POPUP_INVALID_GRAB,
+                            "nested popup parent has no explicit grab",
+                        ));
+                    }
+                }
+                popup.grab = true;
+                popup.grab_serial = serial;
+                self.popup_grab = Some((ci, id));
+                logline!(
+                    "WAYLAND-POPUP-GRAB client={} popup={} surface={} serial={}",
+                    ci,
+                    id,
+                    popup.surface,
+                    serial
+                );
+                Ok(true)
+            }
+            2 => {
+                // xdg_popup.reposition is since version 3; the advertised
+                // xdg_wm_base/xdg_popup version is 1.
+                Err(ProtoError::new(
+                    id,
+                    DISPLAY_INVALID_METHOD,
+                    "xdg_popup.reposition requires version 3",
+                ))
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown xdg_popup request")),
+        }
+    }
+
+    /// Update every popup surface position from its copied positioner rules.
+    /// Called before composition so parent moves/resizes carry popups, and so
+    /// output-bound constraint adjustment is re-evaluated.
+    fn update_popup_positions(&mut self) {
+        let mut list: Vec<(usize, u32, u32, u32)> = Vec::new();
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (id, obj) in client.objects.iter() {
+                if let Obj::XdgPopup(p) = obj {
+                    let mut depth = 0u32;
+                    let mut cur = *id;
+                    while depth < 32 {
+                        let Some(next) = self.popup_for_surface(ci, match self.popup_info(ci, cur) {
+                            Some((_, parent_surface, _)) => parent_surface,
+                            None => break,
+                        }) else {
+                            break;
+                        };
+                        cur = next;
+                        depth += 1;
+                    }
+                    list.push((ci, *id, p.parent_surface, depth));
+                }
+            }
+        }
+        list.sort_by_key(|(_, _, _, d)| *d);
+        for (ci, popup, parent_surface, _) in list {
+            let Some(Obj::XdgPopup(p)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&popup))
+            else {
+                continue;
+            };
+            let rules = p.rules.clone();
+            let orig_size = p.rules.size.unwrap_or((p.width, p.height));
+            let popup_surface = p.surface;
+            let (pax, pay) = self.surface_abs_origin(ci, parent_surface).unwrap_or((0, 0));
+            let (atx, aty) = self.surface_attach(ci, parent_surface);
+            let parent_visible = (pax.saturating_add(atx), pay.saturating_add(aty));
+            // Re-run placement from the original positioner size so a previous
+            // constraint adjustment does not compound.
+            let (x, y, w, h) = place_popup(&rules, orig_size, parent_visible, self.width, self.height);
+            if let Some(Obj::XdgPopup(p)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&popup))
+            {
+                p.x = x;
+                p.y = y;
+                p.width = w;
+                p.height = h;
+            }
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&popup_surface))
+            {
+                s.pos_x = parent_visible.0.saturating_add(x);
+                s.pos_y = parent_visible.1.saturating_add(y);
+            }
+        }
     }
 
     fn send_configure_for_toplevel(
@@ -3912,16 +5213,71 @@ impl Server {
             }
         }
         let Some(xdg_id) = xdg else { return };
-        let (configured, toplevel) = match self
+        let (configured, toplevel, popup) = match self
             .clients
             .get(ci)
             .and_then(|c| c.as_ref())
             .and_then(|c| c.objects.get(&xdg_id))
         {
-            Some(Obj::XdgSurface(xs)) => (xs.configured, xs.toplevel),
+            Some(Obj::XdgSurface(xs)) => (xs.configured, xs.toplevel, xs.popup),
             _ => return,
         };
         if configured {
+            return;
+        }
+        if let Some(popup_id) = popup {
+            // xdg_popup.configure carries the positioner result; the popup
+            // size may have been constrained, so the compositor's choice is
+            // authoritative over the attached buffer size.
+            let (x, y, w, h) = match self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&popup_id))
+            {
+                Some(Obj::XdgPopup(p)) => (p.x, p.y, p.width, p.height),
+                _ => return,
+            };
+            let serial = self.next_serial();
+            let mut pw = Writer::new(popup_id, 0); // xdg_popup.configure
+            pw.i32(x).i32(y).i32(w).i32(h);
+            self.emit(ci, &mut pw);
+            let mut xw = Writer::new(xdg_id, 0); // xdg_surface.configure
+            xw.u32(serial);
+            self.emit(ci, &mut xw);
+            if let Some(Obj::XdgSurface(xs)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&xdg_id))
+            {
+                xs.configure_serial = serial;
+                if xs.pending_serials.len() >= 8 {
+                    xs.pending_serials.remove(0);
+                }
+                xs.pending_serials.push(serial);
+                xs.configured = true;
+                xs.acked = false;
+            }
+            if let Some(Obj::XdgPopup(p)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&popup_id))
+            {
+                p.configured = true;
+            }
+            logline!(
+                "WAYLAND-POPUP-CONFIGURE client={} popup={} xdg={} serial={} x={} y={} {}x{}",
+                ci,
+                popup_id,
+                xdg_id,
+                serial,
+                x,
+                y,
+                w,
+                h
+            );
             return;
         }
         let Some(top_id) = toplevel else { return };
@@ -3997,8 +5353,7 @@ impl Server {
             None => (surface.pos_x, surface.pos_y),
         };
         let scale = surface.scale.max(1);
-        let new_width = (buf.width / scale).max(1);
-        let new_height = (buf.height / scale).max(1);
+        let (new_width, new_height) = surface_logical_size(&surface, &buf);
         let was_mapped = surface.mapped;
         // z is stable across ordinary commits: a clock tick or panel redraw
         // must not raise a surface above application windows.  New maps and
@@ -4032,6 +5387,22 @@ impl Server {
             // A newly mapped toplevel receives keyboard focus.  The shell
             // uses wl_keyboard.enter for its active-window highlight.
             self.set_keyboard_focus(Focus { client: ci, surface: sid });
+        }
+        if !was_mapped {
+            if let Some(pid) = surface.popup {
+                let grabs = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&pid)),
+                    Some(Obj::XdgPopup(p)) if p.grab && !p.done
+                );
+                if grabs {
+                    self.popup_grab = Some((ci, pid));
+                    // The topmost grabbing popup always has keyboard focus.
+                    self.set_keyboard_focus(Focus { client: ci, surface: sid });
+                }
+            }
         }
         self.redraw();
         let serial = self.next_serial();
@@ -4079,6 +5450,10 @@ impl Server {
     }
 
     fn redraw(&mut self) {
+        // Popups are placed relative to their parent's current visible origin;
+        // recompute before every composition so parent moves and output-bound
+        // constraint adjustment are always reflected.
+        self.update_popup_positions();
         // Build the composite list in bottom-to-top compound-window order
         // before borrowing the scanout buffer.
         let order = self.render_order();
@@ -4111,6 +5486,7 @@ impl Server {
             let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
                 continue;
             };
+            let (src_x, src_y, src_w, src_h, dst_w, dst_h) = surface_draw_rect(s, &buf);
             items.push(DrawItem {
                 base: buf.map.ptr() as usize,
                 len: buf.map.len(),
@@ -4119,10 +5495,15 @@ impl Server {
                 height: buf.height,
                 stride: buf.stride,
                 format: buf.format,
-                scale: s.scale.max(1),
                 x: ax.saturating_add(s.attach_x),
                 y: ay.saturating_add(s.attach_y),
                 z: s.z,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
             });
         }
         let Some(kms) = self.kms.as_mut() else {
@@ -4167,7 +5548,13 @@ impl Server {
     }
 
     fn draw_item(pixels: &mut [u8], pitch: usize, width: i32, height: i32, d: &DrawItem) {
-        if d.width <= 0 || d.height <= 0 || d.stride <= 0 || d.scale <= 0 {
+        if d.width <= 0 || d.height <= 0 || d.stride <= 0 {
+            return;
+        }
+        if d.src_w <= 0 || d.src_h <= 0 || d.dst_w <= 0 || d.dst_h <= 0 {
+            return;
+        }
+        if d.src_x < 0 || d.src_y < 0 || d.src_x + d.src_w > d.width || d.src_y + d.src_h > d.height {
             return;
         }
         let src_stride = d.stride as usize;
@@ -4186,26 +5573,24 @@ impl Server {
         if last > d.len {
             return;
         }
-        let dest_w = (d.width / d.scale).max(1);
-        let dest_h = (d.height / d.scale).max(1);
-        for dy in 0..dest_h {
+        for dy in 0..d.dst_h {
             let gy = d.y + dy;
             if gy < 0 || gy >= height {
                 continue;
             }
-            let sy = (dy * d.scale) as usize;
-            let srow = d.base + d.offset + sy * src_stride;
+            let sy = d.src_y + ((dy as i64 * d.src_h as i64) / d.dst_h as i64) as i32;
+            let srow = d.base + d.offset + sy as usize * src_stride;
             let drow = (gy as usize) * pitch;
             if drow + width as usize * 4 > pixels.len() {
                 continue;
             }
-            for dx in 0..dest_w {
+            for dx in 0..d.dst_w {
                 let gx = d.x + dx;
                 if gx < 0 || gx >= width {
                     continue;
                 }
-                let sx = (dx * d.scale) as usize;
-                let so = srow + sx * 4;
+                let sx = d.src_x + ((dx as i64 * d.src_w as i64) / d.dst_w as i64) as i32;
+                let so = srow + sx as usize * 4;
                 if so + 4 > d.base + d.len {
                     continue;
                 }
@@ -4254,8 +5639,51 @@ impl Server {
             EV_SYN => {
                 if ev.code == SYN_REPORT {
                     self.flush_pointer();
+                    if kind == DeviceKind::Touch {
+                        self.flush_touch(index);
+                    }
                 }
             }
+            EV_ABS if kind == DeviceKind::Touch => match ev.code {
+                input::ABS_MT_SLOT => {
+                    self.touch_slot = (ev.value.max(0) as usize).min(MAX_TOUCH_SLOTS - 1);
+                }
+                input::ABS_MT_TRACKING_ID => {
+                    let slot = &mut self.touch_slots[self.touch_slot];
+                    if ev.value >= 0 {
+                        slot.tracking = ev.value;
+                        slot.start = true;
+                        slot.end = false;
+                    } else {
+                        slot.tracking = -1;
+                        slot.end = true;
+                        slot.start = false;
+                    }
+                }
+                input::ABS_MT_POSITION_X => {
+                    let slot = &mut self.touch_slots[self.touch_slot];
+                    slot.raw_x = ev.value;
+                    if !slot.start {
+                        slot.moved = true;
+                    }
+                }
+                input::ABS_MT_POSITION_Y => {
+                    let slot = &mut self.touch_slots[self.touch_slot];
+                    slot.raw_y = ev.value;
+                    if !slot.start {
+                        slot.moved = true;
+                    }
+                }
+                ABS_X | ABS_Y => {
+                    let slot = &mut self.touch_slots[0];
+                    if ev.code == ABS_X {
+                        slot.raw_x = ev.value;
+                    } else {
+                        slot.raw_y = ev.value;
+                    }
+                }
+                _ => {}
+            },
             EV_ABS if kind == DeviceKind::AbsolutePointer => {
                 if ev.code == ABS_X || ev.code == ABS_Y {
                     let (nx, ny) = {
@@ -4294,6 +5722,15 @@ impl Server {
             EV_KEY => {
                 if kind == DeviceKind::Keyboard {
                     self.keyboard_event(ev.code, ev.value);
+                } else if kind == DeviceKind::Touch && ev.code == input::BTN_TOUCH {
+                    let slot = &mut self.touch_slots[0];
+                    if ev.value == 1 {
+                        slot.start = true;
+                        slot.end = false;
+                    } else if ev.value == 0 {
+                        slot.end = true;
+                        slot.start = false;
+                    }
                 } else if is_button(ev.code) {
                     self.pointer.buttons.push((ev.code, ev.value == 1 || ev.value == 2));
                 }
@@ -4331,6 +5768,190 @@ impl Server {
         }
     }
 
+    // ---- wl_touch (evdev multi-touch) -----------------------------------
+    fn touch_id(&self, ci: usize) -> Option<u32> {
+        self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.touch)
+    }
+
+    fn send_touch_event(&mut self, ci: usize, opcode: u16, args: &[(u32, i32)]) {
+        let Some(tid) = self.touch_id(ci) else { return };
+        let mut w = Writer::new(tid, opcode);
+        for (kind, v) in args {
+            match kind {
+                0 => {
+                    w.u32(*v as u32);
+                }
+                1 => {
+                    w.fixed(*v);
+                }
+                _ => {
+                    w.i32(*v);
+                }
+            }
+        }
+        self.emit(ci, &mut w);
+        let mut f = Writer::new(tid, 3); // wl_touch.frame
+        self.emit(ci, &mut f);
+    }
+
+    fn touch_surface_local(&self, ci: usize, sid: u32, sx: i32, sy: i32) -> (i32, i32) {
+        let (ox, oy) = self.surface_abs_origin(ci, sid).unwrap_or((sx, sy));
+        (sx.saturating_sub(ox), sy.saturating_sub(oy))
+    }
+
+    /// Turn the slot state accumulated since the last `SYN_REPORT` into
+    /// `wl_touch.down`/`motion`/`up` plus `wl_touch.frame`.  This path only
+    /// runs for a real evdev `DeviceKind::Touch` node.
+    fn flush_touch(&mut self, index: usize) {
+        if !self.has_touch || self.inputs.get(index).map(|d| d.kind) != Some(DeviceKind::Touch) {
+            for slot in self.touch_slots.iter_mut() {
+                slot.start = false;
+                slot.moved = false;
+                slot.end = false;
+            }
+            return;
+        }
+        for i in 0..MAX_TOUCH_SLOTS {
+            let slot = self.touch_slots[i];
+            if slot.start {
+                let (sx, sy) = {
+                    let d = &self.inputs[index];
+                    d.map_abs(slot.raw_x, slot.raw_y, self.width, self.height)
+                };
+                let id = if slot.tracking >= 0 { slot.tracking } else { i as i32 };
+                let hit = self.hit_test(sx, sy);
+                if let Some((gci, gp)) = self.popup_grab {
+                    let inside = hit
+                        .map(|f| self.focus_inside_popup(gci, gp, f))
+                        .unwrap_or(false);
+                    if !inside {
+                        self.dismiss_popup_grab("touch-outside");
+                    }
+                }
+                if let Some(f) = hit {
+                    let root = self.owner_root_surface(f.client, f.surface);
+                    self.set_keyboard_focus(Focus { client: f.client, surface: root });
+                    let serial = self.next_serial();
+                    let time = self.now_ms();
+                    let (lx, ly) = self.touch_surface_local(f.client, f.surface, sx, sy);
+                    self.touch_points.push(TouchPoint {
+                        id,
+                        client: f.client,
+                        surface: f.surface,
+                        x: lx,
+                        y: ly,
+                    });
+                    self.send_touch_event(
+                        f.client,
+                        0, // wl_touch.down
+                        &[
+                            (0, serial as i32),
+                            (0, time as i32),
+                            (0, f.surface as i32),
+                            (0, id),
+                            (1, crate::wire::fixed_from_int(lx)),
+                            (1, crate::wire::fixed_from_int(ly)),
+                        ],
+                    );
+                    logline!(
+                        "WAYLAND-TOUCH-DOWN client={} surface={} id={} x={} y={}",
+                        f.client,
+                        f.surface,
+                        id,
+                        lx,
+                        ly
+                    );
+                }
+            } else if slot.end {
+                let id = if slot.tracking >= 0 { slot.tracking } else { i as i32 };
+                if let Some(pos) = self.touch_points.iter().position(|p| p.id == id) {
+                    let p = self.touch_points.remove(pos);
+                    let serial = self.next_serial();
+                    let time = self.now_ms();
+                    self.send_touch_event(
+                        p.client,
+                        1, // wl_touch.up
+                        &[(0, serial as i32), (0, time as i32), (0, id)],
+                    );
+                    logline!("WAYLAND-TOUCH-UP client={} id={}", p.client, id);
+                }
+            } else if slot.moved {
+                let id = if slot.tracking >= 0 { slot.tracking } else { i as i32 };
+                if let Some(p) = self.touch_points.iter().find(|p| p.id == id).copied() {
+                    let (sx, sy) = {
+                        let d = &self.inputs[index];
+                        d.map_abs(slot.raw_x, slot.raw_y, self.width, self.height)
+                    };
+                    let (lx, ly) = self.touch_surface_local(p.client, p.surface, sx, sy);
+                    if let Some(tp) = self.touch_points.iter_mut().find(|p| p.id == id) {
+                        tp.x = lx;
+                        tp.y = ly;
+                    }
+                    let time = self.now_ms();
+                    self.send_touch_event(
+                        p.client,
+                        2, // wl_touch.motion
+                        &[
+                            (0, time as i32),
+                            (0, id),
+                            (1, crate::wire::fixed_from_int(lx)),
+                            (1, crate::wire::fixed_from_int(ly)),
+                        ],
+                    );
+                    logline!(
+                        "WAYLAND-TOUCH-MOTION client={} id={} x={} y={}",
+                        p.client,
+                        id,
+                        lx,
+                        ly
+                    );
+                }
+            }
+            let slot = &mut self.touch_slots[i];
+            slot.start = false;
+            slot.moved = false;
+            if slot.end {
+                slot.end = false;
+                slot.tracking = -1;
+            }
+        }
+    }
+
+    /// `wl_touch.cancel` every active touch point of one client (surface
+    /// destroyed, touch object released or seat focus lost).
+    fn cancel_touches_for_client(&mut self, ci: usize) {
+        if !self.touch_points.iter().any(|p| p.client == ci) {
+            return;
+        }
+        if let Some(tid) = self.touch_id(ci) {
+            let mut w = Writer::new(tid, 4); // wl_touch.cancel
+            self.emit(ci, &mut w);
+            let mut f = Writer::new(tid, 3);
+            self.emit(ci, &mut f);
+        }
+        self.touch_points.retain(|p| p.client != ci);
+        logline!("WAYLAND-TOUCH-CANCEL client={}", ci);
+    }
+
+    fn cancel_touches_for_surface(&mut self, ci: usize, sid: u32) {
+        if !self
+            .touch_points
+            .iter()
+            .any(|p| p.client == ci && p.surface == sid)
+        {
+            return;
+        }
+        if let Some(tid) = self.touch_id(ci) {
+            let mut w = Writer::new(tid, 4); // wl_touch.cancel
+            self.emit(ci, &mut w);
+            let mut f = Writer::new(tid, 3);
+            self.emit(ci, &mut f);
+        }
+        self.touch_points
+            .retain(|p| !(p.client == ci && p.surface == sid));
+        logline!("WAYLAND-TOUCH-CANCEL client={} surface={}", ci, sid);
+    }
+
     fn hit_test(&self, x: i32, y: i32) -> Option<Focus> {
         for (ci, sid) in self.render_order().into_iter().rev() {
             let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
@@ -4345,24 +5966,56 @@ impl Server {
             let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
                 continue;
             };
+            // Mapped pixels live at origin + attach offset.
             let lx = x - ax.saturating_add(s.attach_x);
             let ly = y - ay.saturating_add(s.attach_y);
             if lx < 0 || ly < 0 || lx >= s.width || ly >= s.height {
                 continue;
             }
-            let mut allowed = true;
-            if let Some(rid) = s.input_region {
-                allowed = match client.objects.get(&rid) {
-                    Some(Obj::Region(r)) => r.contains(lx, ly),
-                    _ => true,
-                };
-            }
-            if !allowed {
+            if !self.surface_input_allowed(ci, sid, x, y) {
                 continue;
             }
             return Some(Focus { client: ci, surface: sid });
         }
         None
+    }
+
+    /// Effective input shape of a surface in a compound window: a surface's
+    /// own input region (if any), intersected with every subsurface ancestor's
+    /// input region.  A `None` region is infinite; an empty region means the
+    /// surface accepts no input.  Popup parents do not clip their children
+    /// because a popup is a separate window, not part of the parent's surface
+    /// tree.
+    fn surface_input_allowed(&self, ci: usize, sid: u32, gx: i32, gy: i32) -> bool {
+        let mut cur = sid;
+        for _ in 0..=MAX_SUBSURFACE_DEPTH {
+            let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                return false;
+            };
+            let Some(Obj::Surface(s)) = client.objects.get(&cur) else {
+                return false;
+            };
+            if let Some(rid) = s.input_region {
+                let Some(origin) = self.surface_abs_origin(ci, cur) else {
+                    return false;
+                };
+                let lx = gx.saturating_sub(origin.0);
+                let ly = gy.saturating_sub(origin.1);
+                match client.objects.get(&rid) {
+                    Some(Obj::Region(r)) => {
+                        if !r.contains(lx, ly) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            let Some(sub) = s.subsurface.as_ref() else {
+                return true;
+            };
+            cur = sub.parent;
+        }
+        false
     }
 
     fn pointer_motion(&mut self) {
@@ -4443,6 +6096,17 @@ impl Server {
         let serial = self.next_serial();
         let hit = self.hit_test(self.pointer.x, self.pointer.y);
         if pressed {
+            // An explicit xdg_popup grab is dismissed by a press outside the
+            // popup tree; the dismissing press is consumed by the grab.
+            if let Some((gci, gp)) = self.popup_grab {
+                let inside = hit
+                    .map(|f| self.focus_inside_popup(gci, gp, f))
+                    .unwrap_or(false);
+                if !inside {
+                    self.dismiss_popup_grab("click-outside");
+                    return;
+                }
+            }
             if button == BTN_LEFT {
                 self.pointer.button_down = true;
                 self.pointer.last_serial = serial;
@@ -4490,14 +6154,17 @@ impl Server {
     /// Raise one mapped xdg toplevel and leave role-less shell layers at their
     /// fixed z.  This is a policy decision, not a protocol extension.
     fn raise_surface(&mut self, ci: usize, sid: u32) -> bool {
-        let sid = self.root_surface(ci, sid);
+        // Clicking any surface in a compound window (or one of its popups)
+        // raises the whole owner toplevel and then its popup tree in parent-
+        // before-child order, so popups always stay above their parent.
+        let root = self.owner_root_surface(ci, sid);
         let z = self.next_z;
         let raised = {
             let Some(Obj::Surface(s)) = self
                 .clients
                 .get_mut(ci)
                 .and_then(|c| c.as_mut())
-                .and_then(|c| c.objects.get_mut(&sid))
+                .and_then(|c| c.objects.get_mut(&root))
             else {
                 return false;
             };
@@ -4508,12 +6175,58 @@ impl Server {
                 false
             }
         };
-        if raised {
-            self.next_z = self.next_z.wrapping_add(1);
-            logline!("WAYLAND-RAISE client={} surface={} z={}", ci, sid, z);
-            self.redraw();
+        if !raised {
+            return false;
         }
-        raised
+        self.next_z = self.next_z.wrapping_add(1);
+        logline!("WAYLAND-RAISE client={} surface={} z={}", ci, root, z);
+        // Raise descendant popups in depth order.
+        let mut popups: Vec<(u32, u32, u32)> = Vec::new();
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (pid, obj) in client.objects.iter() {
+                let Obj::XdgPopup(p) = obj else { continue };
+                let mut depth = 0u32;
+                let mut cur = p.parent_surface;
+                loop {
+                    if cur == root {
+                        popups.push((depth, *pid, p.surface));
+                        break;
+                    }
+                    let Some(next) = self.popup_for_surface(ci, cur) else { break };
+                    let Some((_, parent_surface, _)) = self.popup_info(ci, next) else { break };
+                    cur = parent_surface;
+                    depth += 1;
+                    if depth > 32 {
+                        break;
+                    }
+                }
+            }
+        }
+        popups.sort_by_key(|(d, _, _)| *d);
+        for (_, pid, psurf) in popups {
+            let z = self.next_z;
+            let mapped = matches!(
+                self.clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&pid)),
+                Some(Obj::XdgPopup(p)) if p.mapped
+            );
+            if !mapped {
+                continue;
+            }
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&psurf))
+            {
+                s.z = z;
+                self.next_z = self.next_z.wrapping_add(1);
+            }
+        }
+        self.redraw();
+        true
     }
 
     fn set_surface_pos(&mut self, ci: usize, sid: u32, x: i32, y: i32) {
@@ -4648,14 +6361,10 @@ impl Server {
     }
 
     fn surface_local(&self, ci: usize, sid: u32, x: i32, y: i32) -> Option<(i32, i32)> {
-        let (sx, sy, sw, sh) = self.surface_rect(ci, sid)?;
-        let lx = x - sx;
-        let ly = y - sy;
-        if lx < 0 || ly < 0 || lx >= sw || ly >= sh {
-            None
-        } else {
-            Some((lx, ly))
-        }
+        let (ox, oy) = self.surface_abs_origin(ci, sid)?;
+        // Surface-local coordinates: the attached buffer's top-left is at
+        // (attach_x, attach_y), not at the surface origin.
+        Some((x.saturating_sub(ox), y.saturating_sub(oy)))
     }
 
     fn set_keyboard_focus(&mut self, f: Focus) {
@@ -4717,6 +6426,12 @@ impl Server {
         let mods_changed = new_mods != self.keyboard.modifiers;
         self.keyboard.modifiers = new_mods;
         if code == KEY_ESC && pressed {
+            // ESC dismisses the topmost grabbing popup; it must not also
+            // close the parent toplevel in the same key press.
+            if self.popup_grab.is_some() {
+                self.dismiss_popup_grab("escape");
+                return;
+            }
             if let Some(f) = self.keyboard.focus {
                 self.close_toplevel_for_surface(f.client, f.surface);
             }
@@ -4750,7 +6465,7 @@ impl Server {
     }
 
     fn close_toplevel_for_surface(&mut self, ci: usize, sid: u32) {
-        let sid = self.root_surface(ci, sid);
+        let sid = self.owner_root_surface(ci, sid);
         let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
             return;
         };
@@ -4829,6 +6544,250 @@ impl Server {
 
 fn is_button(code: u16) -> bool {
     matches!(code, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE | BTN_SIDE | BTN_EXTRA)
+}
+
+fn anchor_x(a: u32) -> i32 {
+    match a {
+        3 | 5 | 6 => 0,
+        4 | 7 | 8 => 1,
+        _ => 0,
+    }
+}
+
+fn gravity_x(g: u32) -> i32 {
+    match g {
+        3 | 5 | 6 => -1,
+        4 | 7 | 8 => 1,
+        _ => 0,
+    }
+}
+
+fn gravity_y(g: u32) -> i32 {
+    match g {
+        1 | 5 | 7 => -1,
+        2 | 6 | 8 => 1,
+        _ => 0,
+    }
+}
+
+fn anchor_point(rect: (i32, i32, i32, i32), anchor: u32) -> (i32, i32) {
+    let (rx, ry, rw, rh) = rect;
+    let ax = match anchor {
+        3 | 5 | 6 => rx,
+        4 | 7 | 8 => rx.saturating_add(rw),
+        _ => rx.saturating_add(rw / 2),
+    };
+    let ay = match anchor {
+        1 | 5 | 7 => ry,
+        2 | 6 | 8 => ry.saturating_add(rh),
+        _ => ry.saturating_add(rh / 2),
+    };
+    (ax, ay)
+}
+
+fn mirror_anchor_x(a: u32) -> u32 {
+    match a {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        7 => 5,
+        6 => 8,
+        8 => 6,
+        _ => a,
+    }
+}
+
+fn mirror_anchor_y(a: u32) -> u32 {
+    match a {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        _ => a,
+    }
+}
+
+fn mirror_gravity_x(g: u32) -> u32 {
+    match g {
+        3 => 4,
+        4 => 3,
+        5 => 7,
+        7 => 5,
+        6 => 8,
+        8 => 6,
+        _ => g,
+    }
+}
+
+fn mirror_gravity_y(g: u32) -> u32 {
+    match g {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        7 => 8,
+        8 => 7,
+        _ => g,
+    }
+}
+
+/// Logical surface size after buffer scale and wp_viewport crop/scale.
+fn surface_logical_size(surface: &Surface, buf: &Buffer) -> (i32, i32) {
+    if let Some((w, h)) = surface.vp.dest {
+        return (w.max(1), h.max(1));
+    }
+    if let Some((_, _, w, h)) = surface.vp.source {
+        return ((w / 256).max(1), (h / 256).max(1));
+    }
+    let scale = surface.scale.max(1);
+    ((buf.width / scale).max(1), (buf.height / scale).max(1))
+}
+
+/// Source rectangle in buffer pixels and destination size in surface-local
+/// pixels for one surface.  Without a viewport this is the whole buffer scaled
+/// by `wl_surface.set_buffer_scale`; with wp_viewport it is the cropped source
+/// scaled to the destination size.
+fn surface_draw_rect(surface: &Surface, buf: &Buffer) -> (i32, i32, i32, i32, i32, i32) {
+    let scale = surface.scale.max(1) as i64;
+    let (dst_w, dst_h) = surface_logical_size(surface, buf);
+    let (mut sx, mut sy, mut sw, mut sh) = if let Some(src) = surface.vp.source {
+        (
+            (src.0 as i64 * scale / 256) as i32,
+            (src.1 as i64 * scale / 256) as i32,
+            ((src.2 as i64 * scale) / 256).max(1) as i32,
+            ((src.3 as i64 * scale) / 256).max(1) as i32,
+        )
+    } else {
+        (0, 0, buf.width.max(1), buf.height.max(1))
+    };
+    sx = sx.clamp(0, (buf.width - 1).max(0));
+    sy = sy.clamp(0, (buf.height - 1).max(0));
+    sw = sw.min(buf.width - sx).max(1);
+    sh = sh.min(buf.height - sy).max(1);
+    (sx, sy, sw, sh, dst_w, dst_h)
+}
+
+/// Apply one `xdg_positioner` rule set and return
+/// `(x, y, width, height)` relative to the parent window geometry.
+///
+/// The work area is the whole output.  Constraints are applied in protocol
+/// order: flip, then slide, then resize.  The popup rules are copied into the
+/// popup at `get_popup`, so later positioner changes never affect placement.
+fn place_popup(
+    rules: &Positioner,
+    size: (i32, i32),
+    parent: (i32, i32),
+    out_w: i32,
+    out_h: i32,
+) -> (i32, i32, i32, i32) {
+    let ow = out_w.max(1);
+    let oh = out_h.max(1);
+    let mut w = size.0.clamp(1, ow.max(1));
+    let mut h = size.1.clamp(1, oh.max(1));
+    let rect = rules.anchor_rect.unwrap_or((0, 0, size.0, size.1));
+    let mut anchor = rules.anchor;
+    let mut gravity = rules.gravity;
+    let (mut ax, mut ay) = anchor_point(rect, anchor);
+    ax = ax.saturating_add(rules.offset.0);
+    ay = ay.saturating_add(rules.offset.1);
+    let mut x = if gravity_x(gravity) < 0 {
+        ax.saturating_sub(w)
+    } else if gravity_x(gravity) > 0 {
+        ax
+    } else {
+        ax.saturating_sub(w / 2)
+    };
+    let mut y = if gravity_y(gravity) < 0 {
+        ay.saturating_sub(h)
+    } else if gravity_y(gravity) > 0 {
+        ay
+    } else {
+        ay.saturating_sub(h / 2)
+    };
+    let abs_ax = parent.0.saturating_add(x);
+    let abs_ay = parent.1.saturating_add(y);
+    x = abs_ax;
+    y = abs_ay;
+    let fits_x = x >= 0 && x.saturating_add(w) <= ow;
+    let fits_y = y >= 0 && y.saturating_add(h) <= oh;
+    if !fits_x && rules.constraint & 4 != 0 {
+        // flip_x: mirror both anchor and gravity on the x axis.
+        let mirrored_anchor = mirror_anchor_x(anchor);
+        let mirrored_gravity = mirror_gravity_x(gravity);
+        let (max, _) = anchor_point(rect, mirrored_anchor);
+        let tx = max.saturating_add(rules.offset.0);
+        let tx = if gravity_x(mirrored_gravity) < 0 {
+            tx.saturating_sub(w)
+        } else if gravity_x(mirrored_gravity) > 0 {
+            tx
+        } else {
+            tx.saturating_sub(w / 2)
+        };
+        let tx = parent.0.saturating_add(tx);
+        if tx >= 0 && tx.saturating_add(w) <= ow {
+            x = tx;
+            anchor = mirrored_anchor;
+            gravity = mirrored_gravity;
+        }
+    }
+    if !fits_y && rules.constraint & 8 != 0 {
+        let mirrored_anchor = mirror_anchor_y(anchor);
+        let mirrored_gravity = mirror_gravity_y(gravity);
+        let (_, may) = anchor_point(rect, mirrored_anchor);
+        let ty = may.saturating_add(rules.offset.1);
+        let ty = if gravity_y(mirrored_gravity) < 0 {
+            ty.saturating_sub(h)
+        } else if gravity_y(mirrored_gravity) > 0 {
+            ty
+        } else {
+            ty.saturating_sub(h / 2)
+        };
+        let ty = parent.1.saturating_add(ty);
+        if ty >= 0 && ty.saturating_add(h) <= oh {
+            y = ty;
+            anchor = mirrored_anchor;
+            gravity = mirrored_gravity;
+        }
+    }
+    let _ = (anchor, gravity);
+    if rules.constraint & 1 != 0 && w <= ow {
+        x = x.clamp(0, ow - w);
+    }
+    if rules.constraint & 2 != 0 && h <= oh {
+        y = y.clamp(0, oh - h);
+    }
+    // Resize is the last adjustment.  Shrink to the output and pull the
+    // popup back inside; the client receives the final size in configure.
+    if rules.constraint & 16 != 0 {
+        if w > ow {
+            w = ow;
+        }
+        if x < 0 {
+            x = 0;
+        }
+        if x.saturating_add(w) > ow {
+            x = ow.saturating_sub(w);
+        }
+    }
+    if rules.constraint & 32 != 0 {
+        if h > oh {
+            h = oh;
+        }
+        if y < 0 {
+            y = 0;
+        }
+        if y.saturating_add(h) > oh {
+            y = oh.saturating_sub(h);
+        }
+    }
+    (
+        x.saturating_sub(parent.0),
+        y.saturating_sub(parent.1),
+        w.max(1),
+        h.max(1),
+    )
 }
 
 fn modifier_bit(code: u16) -> u32 {
