@@ -15,7 +15,9 @@ bring-up, not a claim of desktop GPU acceleration.
 * The in-tree Wayland compositor and desktop still use CPU XRGB composition.
   They do not use this path.
 * No EGL, GLES, Vulkan, wgpu, OpenGL, libgbm or GBM backend is implemented or
-  claimed.  `virtio-gpu-gl-pci` is exercised against QEMU's **software**
+  claimed.  `docs/VULKAN.md` records the host lavapipe capability, the exact
+  kernel/WSI gaps and a staged plan (headless software Vulkan can start now;
+  GPU-backed Vulkan needs a Venus-capable backend or a native driver).  `virtio-gpu-gl-pci` is exercised against QEMU's **software**
   virglrenderer/Mesa (llvmpipe) under Xvfb.  PRIME here is same-device only:
   there is no dma-buf attach/import ioctl, no cross-device dma-buf and no
   dma-fence attached to a render operation.
