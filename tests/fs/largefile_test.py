@@ -257,7 +257,19 @@ class Qemu:
             self._pump()
         return b""
 
+    def sync(self, quiet: float = 0.25) -> None:
+        """Drain stale serial bytes while the shell is idle at a prompt."""
+        end = time.time() + quiet
+        while time.time() < end:
+            self._pump()
+            time.sleep(0.01)
+        self.buf = b""
+
     def send(self, text: str, timeout=120.0):
+        # Clear a prompt left over from the previous command.  Without this
+        # the long `linux ... write` output was discarded and the test saw an
+        # empty capture even though the host proved the file was written.
+        self.sync()
         self.ser.sendall(text.encode() + b"\n")
         return self.read_until(PROMPT, timeout)
 

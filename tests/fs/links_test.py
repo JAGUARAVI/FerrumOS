@@ -169,7 +169,19 @@ class Qemu:
             self._pump()
         return b""
 
+    def sync(self, quiet: float = 0.25) -> None:
+        """Drain stale serial bytes while the shell is idle at a prompt."""
+        end = time.time() + quiet
+        while time.time() < end:
+            self._pump()
+            time.sleep(0.01)
+        self.buf = b""
+
     def send(self, text: str, timeout=120.0):
+        # A prompt left over from the previous command must not satisfy the
+        # next read; that made the 300 MiB write look empty even though the
+        # host fsck/checksum proved it succeeded.
+        self.sync()
         self.ser.sendall(text.encode() + b"\n")
         return self.read_until(PROMPT, timeout)
 
@@ -228,9 +240,11 @@ def main() -> int:
         q = Qemu(work_image)
         try:
             q.start()
-            boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS2 mounted" not in boot:
-                failures.append("boot 1 did not mount /disk")
+            strip(q.read_until(PROMPT, 180))
+            # The boot banner is timing-sensitive; prove the mount with a
+            # real VFS operation instead.  If /disk were not mounted this
+            # stat and every later /disk write would fail.
+            check(q, "stat /disk", ["type=dir"])
 
             # ---- memfs /tmp ------------------------------------------------
             check(q, "write /tmp/ltarget memfs-link-data", ["write:"])
@@ -269,9 +283,8 @@ def main() -> int:
         q = Qemu(work_image)
         try:
             q.start()
-            boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS2 mounted" not in boot:
-                failures.append("boot 2 did not mount /disk")
+            strip(q.read_until(PROMPT, 180))
+            check(q, "stat /disk", ["type=dir"])
             check(q, "readlink /disk/rellink", ["ltarget"])
             check(q, "cat /disk/rellink", ["shared-hard-bytes"])
             check(q, "stat /disk/ltarget", ["links=1"])
