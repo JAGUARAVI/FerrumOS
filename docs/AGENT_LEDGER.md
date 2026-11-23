@@ -237,8 +237,9 @@ reports but are part of the verified baseline.
    and `test-ffs2`.
 4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
    kept, matrix regenerated); `test-linux` + matrix check next.
-5. `fileabi`: rebase aborted because `getdents`/AIO hunks are semantic, not
-   additive. Resolve on a dedicated pass, then `test-linux`.
+5. `fileabi`: rebased cleanly onto `6815c895` after merging the legacy
+   `getdents` path with main's sysfs branch, keeping both file-AIO/vectored
+   blocks and regenerating the matrix; `test-linux` is the next gate.
 6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
    is running; V1 (headless compute) is implemented but the host lavapipe
    compute path crashes in JIT on dispatch, so V1 is not claimed. See
@@ -261,6 +262,7 @@ reports but are part of the verified baseline.
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
+| security caps/keys | `secabi` / `/tmp/ferrum-secabi` | Linux LSM-ish caps/keys batch | `test-threads`, `test`, `verify` (its `test-linux` PASS) |
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
 | package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
