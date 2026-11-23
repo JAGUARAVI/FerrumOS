@@ -74,3 +74,15 @@ make test-blitz           # Linux-ABI reference render
 
 Fresh images and logs are written under `build/`; the committed PNGs are the
 reviewed evidence frames.
+
+## GTK3/GTK4 on the shipped compositor
+
+Real host GTK3 and GTK4 windows rendered on BIOS and UEFI through the shipped
+`user/wayland` compositor (no fixture patch): 480x240 cairo surfaces, XKB_V1
+64,756-byte keymap, `wl_data_device_manager` v3 and `wl_shm_pool.resize`.
+
+![GTK3](screenshot-gtk3.png)
+![GTK4](screenshot-gtk4.png)
+
+Reproduce: `make test-gtk`. This proves toolkit windows, not Firefox/WebKit,
+X11, D-Bus/portals or EGL/GBM.
