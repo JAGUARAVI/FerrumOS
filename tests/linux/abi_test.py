@@ -396,6 +396,13 @@ def main() -> int:
              "-o", nsprobe],
             check=True,
         )
+        uringprobe = os.path.join(work, "io-uring-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "io_uring_probe.c"),
+             "-o", uringprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -434,6 +441,7 @@ def main() -> int:
             (procprobe, "/bin/procprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
             (nsprobe, "/bin/nsprobe"),
+            (uringprobe, "/bin/io-uring-probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -1003,6 +1011,29 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_ns):
                 failures.append("namespace probe did not exit 0")
 
+            # Bounded raw io_uring M1: shared SQ/CQ rings, NOP/READV/WRITEV/
+            # FSYNC/POLL_ADD, registered files/buffers and error paths.
+            q.send("linux /disk/bin/io-uring-probe")
+            out_uring = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_uring)
+            for marker in (
+                b"URING-SETUP-OK", b"URING-NOP-OK", b"URING-ORDER-OK",
+                b"URING-WRITEV-OK", b"URING-READV-OK", b"URING-FSYNC-OK",
+                b"URING-POLL-OK", b"URING-FILES-OK", b"URING-BUFFERS-OK",
+                b"URING-ERROR-OK", b"URING-THREAD-OK", b"URING-EXEC-OK",
+                b"URING-CLOSE-OK", b"URING-OK",
+            ):
+                if marker not in out_uring:
+                    failures.append(
+                        "io_uring probe: " + marker.decode() + " missing; got:\n"
+                        + out_uring.decode("utf-8", "replace")[-2000:])
+            if b"URING-FAIL" in out_uring or b"URING-FAILED" in out_uring:
+                failures.append(
+                    "io_uring probe reported a failure; got:\n"
+                    + out_uring.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_uring):
+                failures.append("io_uring probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -1145,6 +1176,7 @@ def main() -> int:
     print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
     print("  PASS sendmmsg/recvmmsg: 2-message batch, msg_len, EBADF, vlen EINVAL")
     print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
+    print("  PASS io_uring: SINGLE_MMAP rings, NOP/READV/WRITEV/FSYNC/POLL_ADD, registered files/buffers, CQE order/errors, shared-ring threads, teardown")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

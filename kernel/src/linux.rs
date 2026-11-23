@@ -25,6 +25,9 @@ use crate::sched::fdtable;
 use crate::vmm;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+#[path = "io_uring.rs"]
+pub mod io_uring;
+
 /// Fallible replacement for `vec![0u8; len]`.  A user can request large
 /// buffers; under PMM pressure the infallible macro calls the alloc error
 /// handler, which panics and takes the kernel down.  Syscall paths must
@@ -134,6 +137,8 @@ const RLIMIT_NOFILE: u64 = 7;
 /// read/write/poll treat it like other non-data descriptors, and `setns`
 /// decodes the namespace kind/id from `OpenFile.pipe`.
 const FD_NS: u8 = 0x22;
+/// Linux io_uring ring descriptor.  `pipe` is the bounded ring-slot id.
+const FD_IO_URING: u8 = 0x23;
 
 fn fd_err(err: fdtable::FdError) -> i64 {
     use fdtable::FdError;
@@ -1386,6 +1391,10 @@ unsafe fn free_user_pml4_range(pml4: u64, start: u64, end: u64) {
 /// Free a Linux task's private address space.  The supervisor identity pages
 /// and the shared kernel-stack PML4 entry are intentionally left alone.
 pub unsafe fn destroy_low_address_space(pml4: u64) {
+    // The address space is dead and not installed in CR3 (or destruction was
+    // deferred until it was switched away), so a dead ring may release its
+    // pages even though this PML4 still contains SHARED leaves.
+    vma_uring_release_all(pml4);
     vma_clear(pml4);
     crate::drm::release_pml4(pml4);
     crate::memfd::unmap_space(pml4);
@@ -2324,6 +2333,9 @@ const VMA_ANON_SHARED: u8 = 3;
 /// Private memfd mapping.  `node` stores the memfd id (u8) and `size` the
 /// object size; a fault re-reads through `memfd::read`.
 const VMA_MEMFD: u8 = 4;
+/// `io_uring` shared ring/SQE mapping.  `node` is the ring slot; pages are
+/// owned by the ring and only the ring's map reference count frees them.
+const VMA_URING: u8 = 5;
 
 #[derive(Clone, Copy)]
 struct Vma {
@@ -2463,8 +2475,56 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
     }
     nv.extend_from_slice(VMA_SPACES[source].vmas.as_slice());
     for v in nv.iter_mut() { v.pml4 = dst; }
+    // Child page tables share the ring's SHARED leaves; account one mapping
+    // reference per page so either process can unmap/exit independently.
+    for v in nv.iter() {
+        if v.kind == VMA_URING && v.end > v.start {
+            io_uring::map_hold(v.node as u8, ((v.end - v.start) / 4096) as u32);
+        }
+    }
     VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv });
     true
+}
+
+/// Drop ring map references for every `VMA_URING` page overlapping
+/// `[start, end)`.  The caller must remove the PTEs first (or be tearing the
+/// whole address space down); otherwise a dead ring could free pages while a
+/// stale user translation still exists.
+unsafe fn vma_uring_release_range(pml4: u64, start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return };
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.kind != VMA_URING {
+            continue;
+        }
+        let s = v.start.max(start);
+        let e = v.end.min(end);
+        if e > s {
+            io_uring::unmap_pages(v.node as u8, ((e - s) / 4096) as u32);
+        }
+    }
+}
+
+unsafe fn vma_uring_release_all(pml4: u64) {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return };
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.kind == VMA_URING && v.end > v.start {
+            io_uring::unmap_pages(v.node as u8, ((v.end - v.start) / 4096) as u32);
+        }
+    }
+}
+
+unsafe fn vma_uring_present(pml4: u64, start: u64, end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false };
+    VMA_SPACES[si]
+        .vmas
+        .iter()
+        .any(|v| v.kind == VMA_URING && v.end > start && v.start < end)
 }
 
 unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
@@ -2760,7 +2820,7 @@ pub unsafe fn dump_fault_context(va: u64) {
         let n = if v.kind == VMA_FILE { crate::vfs::path_string(v.node, &mut pb) } else { 0 };
         let path = if v.kind == VMA_FILE {
             core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?")
-        } else if v.kind == VMA_ANON_SHARED { "[anon-shared]" } else { "[anon]" };
+        } else if v.kind == VMA_ANON_SHARED { "[anon-shared]" } else if v.kind == VMA_URING { "[io_uring]" } else { "[anon]" };
         crate::kprintln!("linux: fault vma {} file={} fileoff={:#x} read={} writable={} exec={}",
             i, path, v.file_off + (va - v.start), v.readable, v.writable, v.exec);
     }
@@ -2976,6 +3036,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         let mut node = None;
         let mut memfd = None;
         let mut drm_dev = None;
+        let mut ring_dev = None;
         let mut file_size = 0u64;
         let mut keep_file: Option<OpenRef> = None;
         if !anon {
@@ -3010,6 +3071,12 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                         return EINVAL as i64;
                     }
                     drm_dev = Some(id);
+                }
+                FD_IO_URING => {
+                    if flags & MAP_SHARED == 0 {
+                        return EINVAL as i64;
+                    }
+                    ring_dev = Some((*open).pipe);
                 }
                 _ => return EBADF as i64,
             }
@@ -3061,7 +3128,39 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         if fixed {
             // Replacing a dirty MAP_SHARED range must not lose its writes.
             let _ = crate::vfs::pagecache_sync_range((*t).pml4, base, len as usize);
+            if vma_uring_present((*t).pml4, base, end) {
+                // Remove the old SHARED leaves before the ring may drop its
+                // page reference and return them to the PMM.
+                mm_unmap_pages((*t).pml4, base, end);
+            }
+            vma_uring_release_range((*t).pml4, base, end);
             vma_remove_range((*t).pml4, base, end);
+        }
+        if let Some(id) = ring_dev {
+            let end = base + len;
+            if let Err(e) = io_uring::map_pages((*t).pml4, id, base, len, off) {
+                return e as i64;
+            }
+            let tracked = vma_add(Vma {
+                used: true,
+                readable,
+                writable,
+                exec: false,
+                shared: true,
+                kind: VMA_URING,
+                pml4: (*t).pml4,
+                start: base,
+                end,
+                file_off: off,
+                size: len,
+                node: id as u16,
+            });
+            if !tracked {
+                mm_unmap_pages((*t).pml4, base, end);
+                io_uring::unmap_pages(id, (len / 4096) as u32);
+                return ENOMEM as i64;
+            }
+            return base as i64;
         }
         let tracked = if track_file {
             let n = node.unwrap();
@@ -3311,6 +3410,7 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
         // reports durability failures.
         let _ = crate::vfs::pagecache_sync_range(pml4, start, (end - start) as usize);
         mm_unmap_pages(pml4, start, end);
+        vma_uring_release_range(pml4, start, end);
         vma_remove_range(pml4, start, end);
     }
     0
@@ -4463,6 +4563,9 @@ fn sys_close_range(r: &LinuxRegs) -> i64 {
     if table.is_null() {
         return 0;
     }
+    if flags & CLOSE_RANGE_CLOEXEC == 0 {
+        unsafe { release_uring_range(table, first, last) };
+    }
     match unsafe {
         fdtable::close_range(
             table,
@@ -4589,11 +4692,138 @@ fn sys_inotify_rm_watch(r: &LinuxRegs) -> i64 {
     ret
 }
 
+/// One io_uring OpenFile seen while scanning a descriptor table.  The scan
+/// holds one temporary reference per descriptor, so `total == occ + temps`
+/// proves this table is the only remaining owner.  The bound matches the
+/// kernel's small ring table and avoids an unbounded stack array.
+const URING_SCAN_MAX: usize = 32;
+
+#[derive(Clone, Copy)]
+struct UringHold {
+    open: *mut fdtable::OpenFile,
+    id: u8,
+    in_range: u32,
+    outside: u32,
+    temps: u32,
+}
+
+impl UringHold {
+    const fn empty() -> Self {
+        UringHold {
+            open: core::ptr::null_mut(),
+            id: 0,
+            in_range: 0,
+            outside: 0,
+            temps: 0,
+        }
+    }
+}
+
+/// Release ring kernel state for descriptors in `[first, last]` when this
+/// table is the last owner of the shared description.  Used by close,
+/// close_range, execve and task exit.  The caller must not hold the fdtable
+/// lock (each `acquire`/`open_put` takes it).  Rings that survive in a copy or
+/// another process are left alone.
+unsafe fn release_uring_range(table: *mut fdtable::FdTable, first: u32, last: u32) {
+    if table.is_null() {
+        return;
+    }
+    // Fast path for close(2): ordinary descriptors vastly outnumber rings.
+    if first == last {
+        let probe = fdtable::acquire(table, first as i32);
+        if probe.is_null() {
+            return;
+        }
+        let is_ring = (*probe).kind == FD_IO_URING;
+        fdtable::open_put(probe);
+        if !is_ring {
+            return;
+        }
+    }
+    let high = fdtable::high_water(table);
+    if high == 0 {
+        return;
+    }
+    let mut holds = [UringHold::empty(); URING_SCAN_MAX];
+    let mut nholds = 0usize;
+    let mut overflow = false;
+    let mut fd = 0u32;
+    while fd < high {
+        let open = fdtable::acquire(table, fd as i32);
+        if open.is_null() {
+            fd += 1;
+            continue;
+        }
+        if (*open).kind != FD_IO_URING || (*open).pipe as usize >= io_uring::MAX_RINGS {
+            fdtable::open_put(open);
+            fd += 1;
+            continue;
+        }
+        let mut pos = None;
+        for i in 0..nholds {
+            if holds[i].open == open {
+                pos = Some(i);
+                break;
+            }
+        }
+        let i = match pos {
+            Some(i) => i,
+            None => {
+                if nholds == URING_SCAN_MAX {
+                    overflow = true;
+                    fdtable::open_put(open);
+                    fd += 1;
+                    continue;
+                }
+                holds[nholds] = UringHold {
+                    open,
+                    id: (*open).pipe,
+                    ..UringHold::empty()
+                };
+                nholds += 1;
+                nholds - 1
+            }
+        };
+        holds[i].temps += 1;
+        if fd >= first && fd <= last {
+            holds[i].in_range += 1;
+        } else {
+            holds[i].outside += 1;
+        }
+        fd += 1;
+    }
+    if !overflow {
+        for h in holds.iter().take(nholds) {
+            if h.outside != 0 {
+                continue;
+            }
+            let total = fdtable::open_refs(h.open);
+            if total == h.in_range.saturating_add(h.temps) {
+                io_uring::release_fd(h.id);
+            }
+        }
+    }
+    // Drop every temporary reference after the release decision.
+    for h in holds.iter().take(nholds) {
+        // `h.open` appeared `temps` times in the scan, one acquire each.
+        let mut left = h.temps;
+        while left > 0 {
+            fdtable::open_put(h.open);
+            left -= 1;
+        }
+    }
+}
+
 fn sys_close(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let table = unsafe { fd_table_peek() };
     if table.is_null() {
         return if (0..=2).contains(&fd) { 0 } else { EBADF as i64 };
+    }
+    unsafe {
+        // A ring's kernel state is not owned by the VFS; release it before
+        // the descriptor table drops the last description reference.
+        release_uring_range(table, fd as u32, fd as u32);
     }
     match unsafe { fdtable::close(table, fd) } {
         Ok(()) => 0,
@@ -13772,6 +14002,10 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         address_space_release(img.pml4);
         return ENOMEM as i64;
     };
+    // The copy above holds a reference for every non-CLOEXEC descriptor.
+    // Rings absent from it are closed by exec and can release their kernel
+    // state now; rings that survived remain owned by the new table.
+    unsafe { release_uring_range(oldtable, 0, u32::MAX) };
     // Transfer this task's PCID reference from the old image to the new one
     // before mutating any live state.  Failure leaves the old exec image.
     let Some(new_pcid) = crate::vmm::pcid_assign(img.pml4) else {
@@ -14315,6 +14549,22 @@ fn sys_set_tid_address(r: &LinuxRegs) -> i64 {
 
 /// Write 0 to clear_child_tid and futex-wake the joiners before the thread
 /// becomes a zombie.  `exit_group` also kills every sibling.
+/// True when another live task still references this descriptor table
+/// (`CLONE_FILES`).  A ring must survive until the last sibling exits.
+unsafe fn fd_table_shared_by_other(table: *mut fdtable::FdTable, me: *mut sched::Task) -> bool {
+    if table.is_null() {
+        return false;
+    }
+    for i in 0..sched::MAX_TASKS {
+        if let Some(t) = sched::task_mut(i as u32) {
+            if t != me && (*t).used != 0 && (*t).fdtable == table {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 unsafe fn exit_current(code: i32, group: bool) -> ! {
     let t = sched::current();
     let pml4 = (*t).pml4;
@@ -14328,6 +14578,13 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     }
     if group {
         sched::kill_group((*t).tgid, (*t).group_gen, code);
+    }
+    // `sched::task_exit` drops the descriptor-table reference, and its final
+    // open_put has no callback for the synthetic ring kind.  Release ring
+    // state here unless a CLONE_FILES sibling still owns the table.
+    let table = (*t).fdtable;
+    if !fd_table_shared_by_other(table, t) {
+        release_uring_range(table, 0, u32::MAX);
     }
     sched::task_exit(code)
 }
@@ -15832,6 +16089,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         435 => sys_clone3(regs),
         438 => sys_pidfd_getfd(regs),
         424 => sys_pidfd_send_signal(regs),
+        425 => io_uring::sys_setup(regs),
+        426 => io_uring::sys_enter(regs),
+        427 => io_uring::sys_register(regs),
         434 => sys_pidfd_open(regs),
         292 => sys_dup3(regs),
         24 => {
