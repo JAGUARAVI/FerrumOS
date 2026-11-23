@@ -236,6 +236,13 @@ def main() -> int:
              "-o", cowprobe],
             check=True,
         )
+        vmaprobe = os.path.join(work, "vma-fork")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "vma_fork.c"),
+             "-o", vmaprobe],
+            check=True,
+        )
         pagecacheprobe = os.path.join(work, "pagecache-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -402,6 +409,7 @@ def main() -> int:
             (mmprobe, "/bin/mmprobe"),
             (demandprobe, "/bin/demand-mmap"),
             (cowprobe, "/bin/cow-fork"),
+            (vmaprobe, "/bin/vma-fork"),
             (pagecacheprobe, "/bin/pagecache-probe"),
             (pidfdprobe, "/bin/pidfdprobe"),
             (timeprobe, "/bin/timeprobe"),
@@ -592,6 +600,27 @@ def main() -> int:
                 failures.append("cow fork probe reported a failure")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_cow):
                 failures.append("cow fork probe did not exit 0")
+
+            # Dynamic per-address-space VMA table: 7200 mappings, COW fork,
+            # unmap and repeated fork/exit under constant VMA load.  The old
+            # machine-wide 4096-entry table failed this probe at mmap time.
+            q.send("linux /disk/bin/vma-fork")
+            out_vma = q.read_until(rb"ferrum:/# ", 600)
+            transcript.append(out_vma)
+            for marker in (
+                b"VMA-MAPS-OK", b"VMA-COW-OK", b"VMA-UNMAP-OK",
+                b"VMA-CYCLES-OK", b"VMA-LEAK-OK", b"VMA-FORK-OK",
+            ):
+                if marker not in out_vma:
+                    failures.append(
+                        "vma fork probe: " + marker.decode() + " missing; got:\n"
+                        + out_vma.decode("utf-8", "replace")[-2000:])
+            if b"VMA-FAIL" in out_vma:
+                failures.append(
+                    "vma fork probe reported a failure; got:\n"
+                    + out_vma.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_vma):
+                failures.append("vma fork probe did not exit 0")
 
             # File-backed page cache on a dedicated FFS2 volume.  Phase 1
             # proves lazy 64 MiB mappings, page sharing, private COW,
@@ -1095,6 +1124,7 @@ def main() -> int:
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
     print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")
+    print("  PASS dynamic per-process VMA table: 7200 mappings, mprotect splits, COW fork, unmap, 12 leak-free fork cycles")
     print("  PASS PIE brk: heap capped below ld.so, 2 MiB growth, rejected 0xF00000 does not corrupt libc")
     print("  PASS file page cache: PMM-proven 64 MiB lazy mmap, shared pages, private COW, mincore/DONTNEED, EOF, fork, truncate, bounded eviction, msync writeback")
     print("  PASS page cache mount generation: unmount/remount never serves stale file pages")

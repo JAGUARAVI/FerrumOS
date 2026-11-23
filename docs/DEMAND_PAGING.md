@@ -11,9 +11,13 @@ missing.  It does not claim Firefox parity, swap, dirty-page writeback, page
 reclaim or a reverse mapping.  File-backed demand paging and the bounded VFS
 page cache are documented separately in `docs/PAGE_CACHE.md`.
 
-## 1. Address-space metadata: the VMA table
+## 1. Address-space metadata: per-process VMA vectors
 
-`kernel/src/linux.rs` keeps a bounded, fixed table of `Vma` records:
+`kernel/src/linux.rs` keeps one heap-backed, address-sorted `Vma` vector per
+Linux address space (one per PML4; `CLONE_VM` threads share it).  The old
+design was a single machine-wide `[Vma; 4096]`; a Firefox content process with
+~4000 mappings exhausted it before a following shared-`libxul` fork could
+clone the table.  Each address space now grows its own vector on demand:
 
 | field | meaning |
 | --- | --- |
@@ -25,20 +29,24 @@ page cache are documented separately in `docs/PAGE_CACHE.md`.
 
 Limits and properties:
 
-* `VMA_MAX = 4096` entries for the whole machine, protected by the existing
-  single-BSP syscall/fault execution model.  A process typically uses one
-  entry per mmap plus splits from `mprotect`.  Running out of entries makes
-  `mmap`/`fork` fail with ENOMEM instead of creating an untracked mapping.
-* The table is not sorted and lookup is a linear scan.  It is intentionally
-  simple for M1; `rmap`, interval trees and VMA merging are not implemented.
-* `vma_clone` copies the table to a forked child and fails the fork if the
-  table cannot hold the copy.
-* `vma_set_prot` splits and rewrites the table on `mprotect`; `vma_add`
-  removes/replaces overlapping ranges for `MAP_FIXED`.
-* The table is cleared when the last address-space reference is destroyed
-  (`destroy_low_address_space`).
+* The per-process limit is `VMA_MAX_PER_SPACE = 65530` (the scale of Linux's
+  default `vm.max_map_count`), not 4096 entries machine-wide.  Allocation is
+  fallible (`try_reserve`), so heap exhaustion or the cap makes `mmap`/`fork`
+  fail with ENOMEM instead of corrupting or aborting the kernel.
+* Each vector is sorted by `start` and kept non-overlapping, so a fault lookup
+  is a binary search within that process, not a scan of every process.
+* `vma_clone` allocates and copies the child's vector metadata during fork
+  (its data pages still use the COW/REF page-ref path); a failure destroys the
+  half-built child address space.
+* `vma_set_prot` splits and rewrites the vector on `mprotect`; `vma_add`
+  removes/replaces overlapping ranges for `MAP_FIXED`; `vma_remove_range`
+  splits an enclosing VMA for a partial `munmap`.
+* `vma_clear` drops the vector when the last address-space reference destroys
+  the PML4, so process/fork churn cannot leak VMA metadata.  A short
+  `IrqSpinLock` protects the table; `/proc` snapshots it before formatting so
+  a large maps file does not keep interrupts disabled.
 
-The table now tracks:
+The metadata now tracks:
 
 * private anonymous mmap reservations;
 * private VFS-file mappings (previously tracked for fault re-reads);
@@ -210,6 +218,19 @@ reverse-map or page-cache report.
     1 MiB), proving `fork` clones the VMA, not the untouched reservation;
   * 24 fork/exit cycles over a touched 2 MiB region leak neither pages nor
     page-ref entries.
+* `tests/linux/vma_fork.c`:
+  * creates 6000 one-page and 600 two-page `MAP_FIXED` mappings, then
+    `mprotect`-splits every region, for exactly 7200 live VMAs — well past
+    the retired 4096-entry machine-wide table;
+  * `/proc/self/maps` confirms the count, a fork child inherits the same VMA
+    count, reads the parent's 7200 pages, COW-writes and reads them back,
+    and the parent data is unchanged;
+  * `munmap` of every range returns `/proc/self/maps` to the exact pre-map
+    line count (split VMAs are removed, not orphaned);
+  * 13 fork/exit cycles under the 7200-VMA load keep the parent VMA count
+    fixed and PMM free bytes within 2 MiB of the previous cycle.  Each child
+    would leak ~400 KiB of VMA vector and ~28 MiB of PTE pages if teardown
+    were missing, so the loop is a lifetime test, not just a larger constant.
 * The existing `mm_probe.c`, `high_mmap.c`, glibc static/dynamic/PIE and
   pthread tests remain in the same gate.
 
@@ -226,11 +247,16 @@ Concrete serial evidence from the recorded run is in section 7.
   refcounted; there is no shmem object, so it cannot grow lazily or survive
   across address-space teardown other than by the live mappings.
 * **No reverse mapping (`rmap`).**  Reclaim/swap would need one.
-* **Bounded metadata:** 4096 VMAs machine-wide, 128 Ki page-ref slots (roughly
-  65 Ki shared pages at the target load).  A huge fork of many hundred MiB of
-  touched private pages can hit the table and fail ENOMEM rather than corrupt.
-* **No VMA merging and a linear lookup.**  Fault and mprotect costs grow with
-  the number of VMAs; an interval tree is future work.
+* **Bounded metadata:** each address space is capped at 65530 VMAs (the
+  Linux `vm.max_map_count` scale) and the page-ref table at 128 Ki slots
+  (roughly 65 Ki shared pages at the target load).  A huge fork of many
+  hundred MiB of touched private pages can hit page-ref capacity and fail
+  ENOMEM rather than corrupt; the VMA vector itself is heap-backed per
+  process and falls back to ENOMEM if the kernel heap is exhausted.
+* **No VMA merging.**  Lookup is a per-process binary search, but adjacent
+  ranges with identical attributes are not coalesced, so repeated
+  `mprotect` splits grow the vector.  An interval tree/merge pass is future
+  work.
 * **PROT_NONE is enforced only on absent pages.**  Present pages have no
   read-disable bit in x86-64 PTEs, and the implementation does not park them
   behind a not-present PTE plus a side table.  A present PROT_NONE page can
