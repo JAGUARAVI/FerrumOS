@@ -242,7 +242,9 @@ reports but are part of the verified baseline.
 6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
    is running; V1 (headless compute) is implemented but the host lavapipe
    compute path crashes in JIT on dispatch, so V1 is not claimed. See
-   `docs/VULKAN.md`.
+   `docs/VULKAN.md`.  The V0 load is ATA-PIO-bound (127 MiB at ~100 KiB/s);
+   `atafast` (`rep insw/outsw`) has `test-ffs2` PASS and is the next merge
+   after `test-fs`/`test`/`verify`.
 7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
@@ -256,7 +258,8 @@ reports but are part of the verified baseline.
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
 | admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` + matrix check |
-| Vulkan API | `main` (uncommitted) / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
+| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
+| ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |

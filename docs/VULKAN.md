@@ -207,4 +207,3 @@ This document does not claim Vulkan support, GPU acceleration, Vulkan CTS
 conformance, hardware validation, a Vulkan window, Firefox/WebKit GPU use, or
 that lavapipe is a hardware driver.  Lavapipe is a CPU implementation; it is
 useful for API/loader/WSI bring-up and correctness tests, not performance.
-
