@@ -25,6 +25,8 @@
 //! * [`layout`] — the concrete 4..16 MiB low-window PML4 plan, the
 //!   `syscall`-entry MSR contract, TLS/FS base rules and the stack/vDSO
 //!   addresses;
+//! * [`namespace`] — mount/UTS/PID/IPC namespace flags, nsfs path grammar
+//!   and descriptor encoding (the kernel implementation is in `linux.rs`);
 //! * [`signal`] — signal numbers, `rt_sigaction`, `rt_sigprocmask`,
 //!   `sigaltstack` and the x86_64 signal-frame layout;
 //! * [`fd`] — a process-wide fd table model with `dup`, `dup3`, `CLOEXEC`
@@ -46,6 +48,7 @@ pub mod elf;
 pub mod errno;
 pub mod fd;
 pub mod layout;
+pub mod namespace;
 pub mod numbers;
 pub mod proc;
 pub mod signal;

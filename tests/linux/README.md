@@ -30,6 +30,13 @@
 > `tests/linux/syscall-matrix.tsv`, generated from `numbers.rs` + the live
 > dispatch by `python3 tests/linux/syscall_matrix.py`. `make test-linux`
 > runs the generator with `--check`, so the matrix cannot silently go stale.
+>
+> The namespace milestone adds `tests/linux/ns_probe.c`, also run by
+> `make test-linux`: mount/UTS/PID/IPC `unshare`, `setns` through
+> `/proc/<pid>/ns/*`, a private FFS2 mount that the parent cannot see, UTS
+> nodename isolation/inheritance, local PID 1/2 translation, and negative
+> `EINVAL`/`EBADF`/`ENODEV` cases.  It uses the free `ata1m` scratch FFS2
+> volume before the timestamp probe mounts it, and unmounts before exiting.
 
 # Linux ABI integration test plan
 
