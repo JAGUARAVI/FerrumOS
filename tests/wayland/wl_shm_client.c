@@ -13,6 +13,13 @@
  * wl_data_device_manager selection and drag-and-drop payloads: the only
  * clipboard/DnD bytes travel through pipe descriptors forwarded by the
  * compositor.
+ *
+ * `--sub-test` covers wl_subcompositor sync/desync and stacking,
+ * `--popup-test` drives xdg_popup/xdg_positioner placement, grab and
+ * popup_done from real QMP clicks, `--region-test` proves subsurface
+ * input-region inheritance and fall-through, `--viewport-test` checks
+ * wp_viewporter crop/scale plus wp_fractional_scale_v1, and `--touch-test`
+ * proves that no touch capability or event is invented on a non-MT machine.
  */
 
 #define _GNU_SOURCE

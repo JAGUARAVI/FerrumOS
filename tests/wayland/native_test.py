@@ -16,8 +16,10 @@ real `libwayland-client` Linux-ABI client against the same native compositor
 (AF_UNIX and SCM_RIGHTS are kernel-level, so the ABI boundary is real).  It
 then runs the two-connection Linux-ABI data-device client: selection and
 QMP-driven DnD payloads are forwarded by the native compositor.  It also runs
-the Linux-ABI wl_subcompositor/wl_subsurface stage test through the same
-native core.
+the Linux-ABI wl_subcompositor/wl_subsurface stage test, the xdg_popup/
+xdg_positioner grab/dismiss stages, subsurface input-region inheritance,
+wp_viewporter/fractional-scale pixels and the wl_touch no-device honesty
+probe through the same native core.
 
 A second boot with `-vga std` and no virtio-gpu proves the existing no-DRM
 headless fallback in the native binary.

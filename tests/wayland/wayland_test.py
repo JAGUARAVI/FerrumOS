@@ -14,6 +14,13 @@ injects the static Linux-ABI `wayland` compositor and the hand-written
     QMP-driven drag-and-drop payload between two protocol peers;
   * wl_subcompositor/wl_subsurface sync caching, parent/sibling stacks,
     desync commits and destroy, verified by QMP pixels at every stage;
+  * xdg_popup/xdg_positioner anchor/gravity/flip/slide placement, explicit
+    grab, inside-press survival and outside-click popup_done, verified by QMP
+    pixels at the real parent-relative position;
+  * subsurface input-region inheritance and empty-region hit fall-through;
+  * wp_viewporter crop/destination/unset QMP pixels and
+    wp_fractional_scale_v1 preferred_scale 120;
+  * wl_touch no-device honesty on QEMU's non-MT virtio-tablet;
   * evdev pointer/keyboard events and xdg_toplevel.close;
   * protocol errors for an unknown object, unknown opcode, bad message size,
     bad shm stride, out-of-bounds shm buffer and unsupported format;

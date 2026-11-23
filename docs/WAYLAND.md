@@ -112,7 +112,7 @@ payload and oversized message are protocol errors: the server sends
 | `wl_keyboard` | 5 | `release`; `keymap` (`no_keymap` / format 0), `enter`, `leave`, `key`, `modifiers`, `repeat_info` |
 | `wl_output` | 3 | `release`; `geometry`, `mode`, `scale`, `done` |
 | `xdg_wm_base` | 1 | `destroy`, `create_positioner`, `get_xdg_surface`, `pong`; `ping` |
-| `xdg_positioner` | 1 | `destroy` and all `set_*` requests accepted/validated; positioning is not applied to toplevels |
+| `xdg_positioner` | 1 | `destroy`, `set_size`, `set_anchor_rect`, `set_anchor`, `set_gravity`, `set_constraint_adjustment`, `set_offset`; copied by `get_popup` and applied to popup placement |
 | `xdg_surface` | 1 | `destroy`, `get_toplevel`, `get_popup`, `set_window_geometry`, `ack_configure`; `configure` |
 | `xdg_toplevel` | 1 | `destroy`, `set_parent`, `set_title`, `set_app_id`, `show_window_menu`, `move`, `resize`, `set_max_size`, `set_min_size`, `set_maximized`, `unset_maximized`, `set_fullscreen`, `unset_fullscreen`, `set_minimized`; `configure`, `close` |
 | `xdg_popup` | 1 | `destroy`, `grab`; `configure`, `popup_done` (v3 `reposition` is rejected: the global is version 1) |
