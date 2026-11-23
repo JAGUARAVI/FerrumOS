@@ -190,6 +190,14 @@ reports but are part of the verified baseline.
 | L19 | POSIX file locks | `fcntl` F_SETLK/F_SETLKW/F_GETLK byte ranges with same-owner split/merge, `flock` SH/EX/NB/UN per open description, close/exit release; `lock_probe` PASS (conflict, disjoint range, F_GETLK pid, close release, flock conflict); boot 12/12 BIOS+UEFI | No OFD locks (`F_OFD_*`), lease/deadlock detection; blocking wait is a 2 ms retry loop |
 | L18 | Linux statfs/fsync + native df/sync | `statfs`/`fstatfs` (tmpfs 0x01021994, FerrumFS1 0x4645524d, FAT32 0x4d44, FFS2 0x46465332), `fsync`/`fdatasync`/`sync`/`syncfs`; `statfs_probe` PASS; shell `df` reports root+`/disk` and `sync` flushes 2 filesystems |
 
+## Host tooling
+
+- **Agent email** (2026-11-23): the dev agent sends from
+  `ferrumos-devagent@omail.sh` through the OpenMail CLI. Installation,
+  send/read commands, the self-test result and the HTML evidence-reporting
+  policy are in [OPENMAIL.md](OPENMAIL.md). The API key stays in
+  `~/.openmail.env` (mode 600) and is never committed.
+
 ## Cross-cutting findings from reports
 
 - **Kernel size:** A20 solved the immediate 4 MiB pressure (1.16 MiB free).
