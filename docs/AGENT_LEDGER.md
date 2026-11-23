@@ -214,17 +214,31 @@ reports but are part of the verified baseline.
 5. A27/A28 (FFS2 host write/permissions/snapshots) as they return.
 6. A21/A23/A18 as they return.
 
-## Active integration streams (base main 7c796f42)
+## Active integration streams (base main `c45ae341`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| Firefox gdk-pixbuf | `browser3` / `/tmp/ferrum-browser3` | compat/firefox, tests/firefox | real Firefox toplevel/title + non-black QMP |
-| Firefox headless virtio | `storagefix` / `/tmp/ferrum-storagefix` | storage completion | decoded PNG on virtio-blk+FFS2 |
+| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | commit salvaged tree, `test-fs`/`test-ffs2`/`test-largefile`/`test-linux`/browser/GTK |
+| real terminal | `terminal` / `/tmp/ferrum-terminal` | `user/desktop` PTY terminal | `make test-desktop` with `TERM-OK` parsed output |
+| Firefox gdk-pixbuf/window | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | toplevel/title + non-black QMP |
 | ACL enforcement | `ffs2xattr` / `/tmp/ferrum-ffs2xattr` | VFS ACL checks | named-user/group allow/deny probes |
-| io_uring | `uring` / `/tmp/ferrum-uring` | Linux ABI | NOP/READV/WRITEV/FSYNC CQEs |
 | process_vm/splice | `linuxio` / `/tmp/ferrum-linuxio` | Linux ABI | byte/errno probes + matrix |
-| vDSO/registered fds | `perf2` / `/tmp/ferrum-perf2` | native ABI perf | same-workload before/after |
+| SysV IPC/mqueue | `ipcabi` / `/tmp/ferrum-ipcabi` | Linux ABI | real shm/sem/msg/mq probes |
+| file/AIO | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | byte/errno probes + matrix |
+| admin/time/mount | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | quotactl + itimer/mount-API probes |
+| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | xdg_popup/input-region/touch gates |
+| package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction + builtin gates |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | manager/session/CLI tests |
-| render node/dmabuf | `gpu2` / `/tmp/ferrum-gpu2` | DRM | GEM/PRIME/syncobj probe |
 
-Merge order: storage/browser unblocks → ACL → uring/linuxio → perf2 → logind → gpu2, each after rebased gates and followed by `make test`/`verify`.
+Merge order: FFS1 removal (touches `linux.rs`) → terminal (userland) → ACL → linuxio/ipcabi/fileabi/adminabi → wayland2 → userland2 → logind. Each after rebased gates, followed by `make test`/`verify` and a ledger row. Storagefix, perf2, gpu2 and sysfs salvage is listed below.
+
+## Unclaimed gap list (not yet merged, no active worker)
+
+- Firefox/Zen: headless PNG, guest NSS-open, real window, gdk-pixbuf MIME/VMA fault (`/disk/share/xkb/us.xkb`), `gfxtest` spawn `EOPNOTSUPP`.
+- Kernel: FFS1 file-VMA fault path; UEFI virtio BAR; physical-hardware validation.
+- Linux ABI still ENOSYS after A119: remaining families not assigned to the active workers above (security/caps/keys/BPF/perf/pkeys/landlock/memfd_secret/mseal; procfs accounting; sysfs; POSIX AIO extras; xattrat 463–466).
+- Native perf: vDSO TSC extrapolation, registered fds, batched poll, scheduler/page-allocator locks, per-call allocation removal.
+- GPU: render node/PRIME/dmabuf/syncobj, GBM/EGL/GLES/Vulkan.
+- Desktop: clipboard UI in the native shell, IME/accessibility/multi-output, GPU compositor, X11/XWayland.
+- FFS2: quotas, LSM labels, large xattr values, fsck repair, writable snapshots/rollback.
+- Networking: DHCPv6/RDNSS, fragmentation, MLD, IPv4-mapped dual-stack, netlink configuration/neighbour dumps.
