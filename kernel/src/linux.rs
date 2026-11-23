@@ -116,8 +116,11 @@ const ECONNREFUSED: i32 = -111;
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
+const AF_NETLINK: u64 = 16;
+const NETLINK_ROUTE: u64 = 0;
 const SOCK_STREAM: u8 = 1;
 const SOCK_DGRAM: u8 = 2;
+const SOCK_RAW: u8 = 3;
 const ENETDOWN: i32 = -100;
 const SOL_SOCKET: u64 = 1;
 const SOCK_NONBLOCK: u64 = 0x800;
@@ -1880,6 +1883,9 @@ unsafe fn net_send_fd(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     let mut data = alloc::vec![0u8; len];
     if copy_from_user(pml4, ptr, &mut data).is_err() {
         return EFAULT as i64;
+    }
+    if crate::net::socket_family(id) == Some(crate::net::AF_NETLINK) {
+        return crate::net::netlink_send(id, &data) as i64;
     }
     let n = crate::net::socket_send(id, &data);
     if n == 0 {
@@ -6459,6 +6465,26 @@ unsafe fn install_sock(id: u8, nonblock: bool, cloexec: bool) -> i64 {
 }
 
 fn sys_socket(r: &LinuxRegs) -> i64 {
+    if r.rdi == AF_NETLINK {
+        if r.rdx != NETLINK_ROUTE {
+            return EPROTONOSUPPORT as i64;
+        }
+        let base = (r.rsi & 0xf) as u8;
+        if base != SOCK_RAW && base != SOCK_DGRAM {
+            return EINVAL as i64;
+        }
+        let known = SOCK_NONBLOCK | SOCK_CLOEXEC;
+        if r.rsi & !(0xf | known) != 0 {
+            return EINVAL as i64;
+        }
+        let nb = r.rsi & SOCK_NONBLOCK != 0;
+        let ce = r.rsi & SOCK_CLOEXEC != 0;
+        let Some(id) = crate::net::netlink_open(base) else {
+            return ENOMEM as i64;
+        };
+        let status = if nb { fdtable::O_NONBLOCK } else { 0 };
+        return unsafe { install_kind(crate::net::FD_SOCKET, id, 0, status, ce) };
+    }
     let Ok((t, nb, ce)) = socket_type(r.rsi) else { return EINVAL as i64 };
     if r.rdi == AF_UNIX {
         if r.rdx != 0 {
@@ -6685,6 +6711,51 @@ unsafe fn inet6_sockaddr_out(
     Ok(())
 }
 
+/// Parse a Linux `sockaddr_nl` (12 bytes).  The route socket accepts a zero
+/// PID (kernel-assigned) and zero multicast groups only.
+unsafe fn netlink_sockaddr(pml4: u64, ptr: u64, len: u64) -> Result<(u32, u32), i32> {
+    if ptr == 0 || len < 12 {
+        return Err(EINVAL);
+    }
+    let mut b = [0u8; 12];
+    copy_from_user(pml4, ptr, &mut b)?;
+    if u16::from_le_bytes([b[0], b[1]]) != AF_NETLINK as u16 {
+        return Err(EAFNOSUPPORT);
+    }
+    let pid = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let groups = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    Ok((pid, groups))
+}
+
+unsafe fn netlink_sockaddr_out(
+    pml4: u64,
+    ptr: u64,
+    lenptr: u64,
+    pid: u32,
+    groups: u32,
+) -> Result<(), i32> {
+    let mut b = [0u8; 12];
+    b[0..2].copy_from_slice(&(AF_NETLINK as u16).to_le_bytes());
+    b[4..8].copy_from_slice(&pid.to_le_bytes());
+    b[8..12].copy_from_slice(&groups.to_le_bytes());
+    let actual = 12u32;
+    if lenptr != 0 {
+        let mut capb = [0u8; 4];
+        copy_from_user(pml4, lenptr, &mut capb)?;
+        let cap = u32::from_le_bytes(capb) as usize;
+        if ptr != 0 {
+            let n = cap.min(12);
+            if n > 0 {
+                write_user(pml4, ptr, &b[..n])?;
+            }
+        }
+        write_user(pml4, lenptr, &actual.to_le_bytes())?;
+    } else if ptr != 0 {
+        write_user(pml4, ptr, &b)?;
+    }
+    Ok(())
+}
+
 unsafe fn sockaddr_in(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, i32> {
     if ptr == 0 || len < 2 || len > 110 {
         return Err(EINVAL);
@@ -6760,7 +6831,12 @@ fn sys_bind(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let pml4 = (*sched::current()).pml4;
             let id = (*open).pipe;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                match netlink_sockaddr(pml4, r.rsi, r.rdx) {
+                    Ok((pid, groups)) => crate::net::netlink_bind(id, pid, groups) as i64,
+                    Err(e) => e as i64,
+                }
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match inet6_sockaddr(pml4, r.rsi, r.rdx, true) {
                     Ok((addr, port)) => crate::net::socket_bind_v6(id, &addr, port) as i64,
                     Err(e) => e as i64,
@@ -6988,7 +7064,17 @@ fn sys_getsockname(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let id = (*open).pipe;
             let pml4 = (*sched::current()).pml4;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                match crate::net::netlink_names(id) {
+                    Some((pid, groups)) => {
+                        match netlink_sockaddr_out(pml4, r.rsi, r.rdx, pid, groups) {
+                            Ok(()) => 0,
+                            Err(e) => e as i64,
+                        }
+                    }
+                    None => EBADF as i64,
+                }
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match crate::net::socket_names_v6(id) {
                     Some((lip, lp, _, _)) => match inet6_sockaddr_out(pml4, r.rsi, r.rdx, &lip, lp) {
                         Ok(()) => 0,
@@ -7033,7 +7119,9 @@ fn sys_getpeername(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let id = (*open).pipe;
             let pml4 = (*sched::current()).pml4;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                ENOTCONN as i64
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match crate::net::socket_names_v6(id) {
                     Some((_, _, rip, rp)) if rip != [0u8; 16] && rp != 0 => {
                         match inet6_sockaddr_out(pml4, r.rsi, r.rdx, &rip, rp) {
@@ -7105,6 +7193,26 @@ fn sys_sendto(r: &LinuxRegs) -> i64 {
     if unsafe { (*open).kind == crate::net::FD_SOCKET } {
         let pml4 = unsafe { (*sched::current()).pml4 };
         let id = unsafe { (*open).pipe };
+        if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+            if r.r8 != 0 {
+                if let Err(e) = unsafe { netlink_sockaddr(pml4, r.r8, r.r9) } {
+                    unsafe { fdtable::open_put(open) };
+                    return e as i64;
+                }
+            }
+            if r.rdx as usize > 8192 {
+                unsafe { fdtable::open_put(open) };
+                return EMSGSIZE as i64;
+            }
+            let mut data = alloc::vec![0u8; r.rdx as usize];
+            if unsafe { copy_from_user(pml4, r.rsi, &mut data) }.is_err() {
+                unsafe { fdtable::open_put(open) };
+                return EFAULT as i64;
+            }
+            let ret = crate::net::netlink_send(id, &data) as i64;
+            unsafe { fdtable::open_put(open) };
+            return ret;
+        }
         let proto = crate::net::socket_proto(id);
         let is_v6 = crate::net::socket_family(id) == Some(AF_INET6 as u8);
         if r.r8 != 0 {
@@ -7239,7 +7347,9 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
         };
         let n = unsafe { net_recv_fd(id, pml4, r.rsi, r.rdx as usize, nb) };
         if n >= 0 && r.r8 != 0 {
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                let _ = unsafe { netlink_sockaddr_out(pml4, r.r8, r.r9, 0, 0) };
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 let src6 = crate::net::socket_last_sender_v6(id).or_else(|| {
                     crate::net::socket_names_v6(id).and_then(|(_, _, rip, rp)| {
                         if rip != [0u8; 16] && rp != 0 {
@@ -7932,6 +8042,8 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                 SO_TYPE => {
                     let t = if proto == Some(crate::net::SOCK_TCP) {
                         SOCK_STREAM as i32
+                    } else if proto == Some(crate::net::SOCK_RAW) {
+                        SOCK_RAW as i32
                     } else {
                         SOCK_DGRAM as i32
                     };

@@ -12,6 +12,7 @@ QEMU user-net IPv6 enabled, and drives the shell:
     ipv6selftest
     linux /disk/bin/ipv6probe loopback
     linux /disk/bin/ipv6probe external <host-global-ipv6> <port>
+    linux /disk/bin/netlinkprobe
 
 Expected evidence:
   * boot log: link-local fe80::, router fe80::2 and a SLAAC global fec0::
@@ -19,6 +20,8 @@ Expected evidence:
   * ipv6selftest: every IPV6-SELFTEST-OK line, DONE failures=0, NDP counters
     prove RS/RA/NS/NA exchange, and the NDP cache holds both router addresses
   * loopback probe: IPV6-GUEST-OK failures=0 over ::1
+  * netlink probe: NETLINK-GUEST-OK failures=0 with real RTM_GETLINK/GETADDR/
+    GETROUTE dump replies, pid/seq, alignment, DONE, ACK and error checks
   * external probe: a real host IPv6 TCP server receives the exact guest
     payload and returns a reply; IPV6-EXTERNAL-OK failures=0.  If the host has
     no global IPv6 address that is reported as the environmental blocker and
@@ -207,12 +210,23 @@ def main() -> int:
             raise RuntimeError(f"probe build failed:\n{r.stderr}")
         notes.append(f"built static glibc probe ({os.path.getsize(probe)} bytes)")
 
+        netlink_probe = os.path.join(work, "netlinkprobe")
+        r = run(["gcc", "-static", "-O2", "-no-pie",
+                 os.path.join(HERE, "netlink_probe.c"), "-o", netlink_probe])
+        if r.returncode != 0:
+            raise RuntimeError(f"netlink probe build failed:\n{r.stderr}")
+        notes.append(
+            f"built static glibc netlink probe ({os.path.getsize(netlink_probe)} bytes)")
+
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
         r = run([HOSTFS, "--image", fs, "--put", probe, "/bin/ipv6probe"])
         if r.returncode != 0:
             raise RuntimeError(f"hostfs --put: {r.stderr}")
-        notes.append("injected /bin/ipv6probe into a FerrumFS copy")
+        r = run([HOSTFS, "--image", fs, "--put", netlink_probe, "/bin/netlinkprobe"])
+        if r.returncode != 0:
+            raise RuntimeError(f"hostfs --put netlink probe: {r.stderr}")
+        notes.append("injected /bin/ipv6probe and /bin/netlinkprobe into a FerrumFS copy")
 
         disk = os.path.join(work, "disk.img")
         r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -440,6 +454,53 @@ def main() -> int:
             failures.append("AF_INET6 probe did not exit 0")
         if "IPV6-GUEST-OK failures=0" in text:
             notes.append("AF_INET6 Linux ABI probe: TCP/UDP over ::1 passed")
+
+        # ---- NETLINK_ROUTE dumps: link/addr/route --------------------------
+        out = ser.send("linux /disk/bin/netlinkprobe", 240)
+        transcript += strip(out)
+        text = strip(out)
+        if "NETLINK-GUEST-OK failures=0" not in text:
+            failures.append(f"NETLINK_ROUTE probe did not pass:\n{text[-3500:]}")
+        if "NETLINK-PROBE-FAIL" in text:
+            failures.append("NETLINK_ROUTE probe reported FAIL lines")
+        for marker in (
+            "NETLINK-PROBE-OK socket-af-netlink-route",
+            "NETLINK-PROBE-OK bind",
+            "NETLINK-PROBE-OK getsockname-pid",
+            "NETLINK-PROBE-OK so-domain-af-netlink",
+            "NETLINK-PROBE-OK so-type-sock-raw",
+            "NETLINK-PROBE-OK link-eth0",
+            "NETLINK-PROBE-OK link-lo",
+            "NETLINK-PROBE-OK link-dump-done",
+            "NETLINK-PROBE-OK addr-ipv4",
+            "NETLINK-PROBE-OK addr-ipv6-linklocal",
+            "NETLINK-PROBE-OK addr-ipv6-slaac",
+            "NETLINK-PROBE-OK addr-loopback-v4",
+            "NETLINK-PROBE-OK addr-loopback-v6",
+            "NETLINK-PROBE-OK addr-dump-complete",
+            "NETLINK-PROBE-OK addr-slaac-iid-matches-linklocal",
+            "NETLINK-PROBE-OK addr-linklocal-eui64-from-mac",
+            "NETLINK-PROBE-OK route-ipv4-default",
+            "NETLINK-PROBE-OK route-ipv4-connected",
+            "NETLINK-PROBE-OK route-ipv6-default",
+            "NETLINK-PROBE-OK route-ipv6-slaac-prefix",
+            "NETLINK-PROBE-OK route-ipv6-linklocal-prefix",
+            "NETLINK-PROBE-OK route-loopback-v4",
+            "NETLINK-PROBE-OK route-loopback-v6",
+            "NETLINK-PROBE-OK route-dump-complete",
+            "NETLINK-PROBE-OK ack-nondump-getlink",
+            "NETLINK-PROBE-OK error-unsupported-eopnotsupp",
+            "NETLINK-PROBE-OK error-short-header-einval",
+        ):
+            if marker not in text:
+                failures.append(f"NETLINK_ROUTE probe missing marker: {marker}")
+        if not re.search(r"linux: pid \d+ exited \(0\)", text):
+            failures.append("NETLINK_ROUTE probe did not exit 0")
+        if "NETLINK-GUEST-OK failures=0" in text \
+                and "NETLINK-PROBE-FAIL" not in text:
+            notes.append(
+                "NETLINK_ROUTE: link/addr/route dumps, pid/seq, alignment, "
+                "DONE and ACK/error replies verified")
 
         # ---- external IPv6 TCP: guest -> NDP router -> slirp -> host stack --
         ext = host_global_ipv6()
