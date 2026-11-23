@@ -185,6 +185,96 @@ no argument it returns the caller's declared auth uid.  The uid remains
 trust-on-connect, not kernel-verified.  There is still no
 `GetConnectionUnixProcessID` because native AF_UNIX exposes no peer pid.
 
+## logind M1 (`org.freedesktop.login1`)
+
+`user/programs/logind.rs` is a bounded native service on the in-tree broker
+(native ABI only); `user/programs/loginctl.rs` is the matching CLI.  It owns
+real session records derived from live native tasks and deliberately does not
+talk to PAM, a display manager, a VT switcher, systemd, cgroups or polkit.
+
+Objects and interfaces:
+
+* `/org/freedesktop/login1` — `org.freedesktop.login1.Manager`
+* `/org/freedesktop/login1/seat/seat0` — `org.freedesktop.login1.Seat`
+* `/org/freedesktop/login1/session/<id>` — `org.freedesktop.login1.Session`
+* `/org/freedesktop/login1/user/_<uid>` — `org.freedesktop.login1.User`
+* `org.freedesktop.DBus.Peer`, `org.freedesktop.DBus.Introspectable` and
+  `org.freedesktop.DBus.Properties` on all of the above
+
+Manager methods: `GetSession`, `GetSessionByPID`, `GetUser`, `GetUserByPID`,
+`GetSeat`, `ListSessions`, `ListUsers`, `ListSeats`, `ListInhibitors`,
+`CreateSession`, `ReleaseSession`, `ActivateSession`, `LockSession`,
+`UnlockSession`, `LockSessions`, `UnlockSessions`, `KillSession`,
+`TerminateSession`, `TerminateUser`, `TerminateSeat`, `CanPowerOff`,
+`CanReboot`, `CanSuspend`, `PowerOff`, `Reboot`, `Suspend`, `Inhibit`.
+Manager properties: `NCurrentSessions`, `NCurrentInhibitors`,
+`SessionsMax=8`, `InhibitorsMax=8`, `BlockInhibited`, `DelayInhibited`,
+`PreparingForShutdown`, `PreparingForSleep`.
+
+Session methods: `Terminate`, `Activate`, `Lock`, `Unlock`, `SetLockedHint`,
+`Kill`.  Session properties: `Id`, `User`, `Name`, `Timestamp`,
+`TimestampMonotonic`, `VTNr`, `Seat`, `TTY`, `Display`, `Remote`,
+`RemoteHost`, `RemoteUser`, `Service`, `Desktop`, `Scope`, `Leader`, `Audit`,
+`Type`, `Class`, `Active`, `State`, `CanIdle`, `CanLock`, `LockedHint`.
+Seat methods: `Terminate`, `ActivateSession`, `SwitchTo`, `SwitchToNext`,
+`SwitchToPrevious`.  Seat properties: `Id`, `ActiveSession`, `CanTTY`,
+`CanGraphical`, `CanMultiSession`, `Sessions`.  User methods: `Terminate`,
+`Kill`.  User properties: `UID`, `GID`, `Name`, `Timestamp`,
+`TimestampMonotonic`, `RuntimePath`, `Service`, `Slice`, `Display`, `State`,
+`Sessions`, `Linger`.
+
+Signals: Manager `SessionNew`, `SessionRemoved`, `UserNew`, `UserRemoved` and
+`PrepareForShutdown`, Session `Lock`/`Unlock`, and `PropertiesChanged` on the
+objects above.  `Set` is implemented only for `Session.LockedHint`; every
+other property is `PropertyReadOnly`.
+
+Bounds and identity: at most **8 sessions** and **8 inhibitors**; names are
+limited to 64 bytes and free text to 128 bytes.  `CreateSession` requires a
+live native pid (native AF_UNIX exposes no peer pid) and accepts `uid == 0`
+or the caller's own uid.  A session is an account of a caller-declared
+service/type/class/desktop; the `x11`/`wayland`/`web` type strings are stored
+metadata, not proof that a display server exists.  Session leaders that die
+are reaped and removed with `SessionRemoved`/`UserRemoved`.  Seat and user
+objects exist only while at least one real session exists; `seat0` advertises
+`CanGraphical=false`, `CanTTY=false` and no VT.
+
+Power: `CanSuspend` is `"na"` and `Suspend` returns
+`org.freedesktop.login1.NotSupported` (there is no S3/S4 path).  `PowerOff`
+and `Reboot` return `NotSupported` unless logind was started with
+`--allow-power`; with it, for uid 0, and with no block `shutdown` inhibitor,
+they emit `PrepareForShutdown(true)`, reply, and call the real native
+`SYS_SHUTDOWN` path (ACPI poweroff/reboot).  There is no fake success:
+`CanPowerOff`/`CanReboot` answer `"no"` without `--allow-power` and
+`"inhibited"` while a block inhibitor is held.
+
+`Inhibit` creates a real pipe: the caller receives the write end (the
+connection must have negotiated `UNIX_FD`) and logind keeps/polls the read
+end, releasing the inhibitor on `POLLHUP` when the caller closes it.  Modes
+`block`, `delay` and `block-weak` and the standard `what` names are accepted;
+`ListInhibitors` reports pid 0 because peer pid lookup is unavailable.
+`Kill`/`KillSession` accept only `whom="leader"`; `"all"` is
+`NotSupported` because there is no cgroup or process-tree tracking.  For the
+same reason `Terminate*` signals the session leader(s), not every process in
+a session.
+
+SIGTERM/SIGINT close the bus connection through the normal exit path
+(`LOGIND-SIGNAL stop`, `LOGIND-EXIT code=0`), so `svc stop`/`svc shutdown` are
+clean.  `org.ferrum.Login1.Exit` (a Ferrum-specific test/admin method) does
+the same.
+
+`loginctl` implements `list-sessions`, `list-users`, `list-seats`,
+`list-inhibitors`, `show-session`/`show-user`/`show-seat`, `session-status`,
+`lock-session`, `unlock-session`, `activate`, `terminate-session`,
+`kill-session` (leader only), `can-poweroff`/`can-reboot`/`can-suspend`,
+`poweroff`/`reboot`/`suspend`, `inhibit` and `exit`.
+
+`make test-dbus` starts `logind` under `svcd` once (see `docs/SERVICE.md`),
+then runs the protocol selftest and the CLI lifecycle.  The selftest creates
+sessions for real spawned tasks, checks the 8-session bound and slot reuse,
+locks/unlocks with real signals and `LockedHint`, holds a real inhibitor fd
+until close, terminates a leader and verifies it was reaped, and checks
+`PowerOff`/`Reboot`/`Suspend` refusal plus the honest `Can*` answers.
+
 ## Client library and CLI
 
 `conn.rs` is the small native client API used by the CLI, demo and selftest:
@@ -269,8 +359,11 @@ image layout checks; they are not D-Bus compatibility tests.
   bindings.
 * No policy/authorization, credentials beyond `AUTH EXTERNAL`, no kernel peer
   credential check, no SELinux/AppArmor/LSM.
-* No service activation, `.service` files, `/etc/dbus-1`, `logind`, systemd,
-  kdbus, capabilities, xattrs or ACLs.
+* No service activation, `.service` files, `/etc/dbus-1`, systemd, kdbus,
+  capabilities, xattrs or ACLs.  A bounded native `org.freedesktop.login1` M1
+  exists (above), but there is no D-Bus activation of it and no PAM,
+  polkit, seat/VT manager, cgroup/process-tree tracking, user manager,
+  idle/sleep policy or suspend/hibernate support.
 * No monitoring/eavesdropping, no arg-based match rules, no namespaces, no
   message limits negotiation.
 * No full D-Bus type coverage, no UNIX_FD on non-negotiated connections, no

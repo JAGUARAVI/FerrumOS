@@ -10,15 +10,19 @@
 //!   * Manager: GetSession/GetSessionByPID/GetUser/GetUserByPID/GetSeat,
 //!     ListSessions/ListUsers/ListSeats/ListInhibitors, CreateSession,
 //!     ReleaseSession, ActivateSession, Lock/Unlock(Session/Sessions),
-//!     KillSession, TerminateSession/User/Seat, CanPowerOff/Reboot/Suspend,
-//!     PowerOff/Reboot (only with `--allow-power`), Suspend (honest refusal),
-//!     Inhibit;
+//!     KillSession (leader only), TerminateSession/User/Seat,
+//!     CanPowerOff/Reboot/Suspend, PowerOff/Reboot (only with
+//!     `--allow-power`), Suspend (honest refusal), Inhibit;
 //!   * Session objects: Terminate, Activate, Lock, Unlock, SetLockedHint,
-//!     Kill, real Lock/Unlock signals and properties;
+//!     Kill (leader only), real Lock/Unlock signals and properties;
 //!   * Seat `seat0` and per-uid User objects derived from real sessions;
 //!   * org.freedesktop.DBus.Properties Get/GetAll/Set and Introspectable/Peer;
 //!   * Manager signals SessionNew/SessionRemoved/UserNew/UserRemoved and
 //!     PrepareForShutdown, plus PropertiesChanged.
+//!
+//! SIGTERM/SIGINT unwind through the normal exit path so the bus connection
+//! closes cleanly; the service does not track process trees or cgroups, so
+//! Terminate/Kill act on session leaders only.
 //!
 //! Usage: logind [--address PATH] [--allow-power] [--verbose]
 
@@ -45,6 +49,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::conn::{Conn, ConnError, Options};
 use crate::wire::{Message, Value};
@@ -73,6 +78,14 @@ const ERR_OPERATION_IN_PROGRESS: &str = "org.freedesktop.login1.OperationInProgr
 const SESSION_PREFIX: &str = "/org/freedesktop/login1/session/";
 const USER_PREFIX: &str = "/org/freedesktop/login1/user/_";
 const TASK_ZOMBIE: u8 = 5;
+
+// A supervisor stop (SIGTERM) unwinds through the normal exit path so the
+// bus connection is closed and the broker sees an ordinary disconnect.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_term(_sig: u64) {
+    STOP_REQUESTED.store(true, Ordering::Relaxed);
+}
 
 struct Session {
     id: String,
@@ -813,8 +826,16 @@ impl Svc {
         if self.authorized(msg, uid).is_none() {
             return;
         }
-        if whom != "leader" && whom != "all" {
-            self.reply_error(msg, ERR_INVALID_ARGS, "whom must be \"leader\" or \"all\"");
+        if whom == "all" {
+            self.reply_error(
+                msg,
+                ERR_NOT_SUPPORTED,
+                "no session cgroup/process-tree tracking; kill the leader or track processes yourself",
+            );
+            return;
+        }
+        if whom != "leader" {
+            self.reply_error(msg, ERR_INVALID_ARGS, "whom must be \"leader\"");
             return;
         }
         if !(0..=64).contains(&sig) {
@@ -2185,6 +2206,10 @@ impl Svc {
             if self.allow_power { 1 } else { 0 }
         );
         while !self.exit {
+            if STOP_REQUESTED.load(Ordering::Relaxed) {
+                println!("LOGIND-SIGNAL stop");
+                break;
+            }
             self.poll_once();
         }
         for inh in self.inhibitors.drain(..) {
@@ -2226,6 +2251,9 @@ fn connect_bus(address: &[u8]) -> Option<Conn> {
 
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let _ = signal(SIGTERM, on_term as *const () as usize);
+    let _ = signal(SIGINT, on_term as *const () as usize);
+
     let mut address = DEFAULT_ADDRESS.to_vec();
     let mut allow_power = false;
     let mut verbose = false;

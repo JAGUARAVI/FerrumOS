@@ -8,7 +8,7 @@
 //!   loginctl [--address PATH] show-session [ID] | show-user UID | show-seat ID
 //!   loginctl [--address PATH] lock-session [ID] | unlock-session [ID]
 //!   loginctl [--address PATH] activate [ID] | terminate-session [ID]
-//!   loginctl [--address PATH] kill-session ID [SIGNAL] [leader|all]
+//!   loginctl [--address PATH] kill-session ID [SIGNAL] leader
 //!   loginctl [--address PATH] can-poweroff|can-reboot|can-suspend
 //!   loginctl [--address PATH] poweroff|reboot|suspend
 //!   loginctl [--address PATH] inhibit [--what W] [--who W] [--why W]

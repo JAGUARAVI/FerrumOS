@@ -270,9 +270,12 @@ service (`/bin/logind`, see `docs/DBUS.md`) under `svcd` with a one-service
 config (`service logind native respawn /bin/logind --address
 /test/system_bus_socket`), verifies `LOGIND-READY` in
 `/tmp/svcd/logind.log`, `svc status logind` reporting `state=running`, and a
-clean `svc shutdown` (`SVCD-EXIT services=1 zombies=0 live=0`).  This proves
-`logind` is an ordinary supervised native service; the supervisor has no
-session, seat or activation awareness of it.
+clean `svc shutdown` (`LOGIND-SIGNAL stop`, `LOGIND-EXIT code=0`,
+`SVCD-EXIT services=1 zombies=0 live=0`).  `logind` handles SIGTERM/SIGINT
+through its normal exit path, so the supervisor stop is a graceful daemon
+shutdown rather than a killed bus connection.  This proves `logind` is an
+ordinary supervised native service; the supervisor has no session, seat or
+activation awareness of it.
 
 ## Explicit gaps
 

@@ -471,7 +471,7 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
 
         # CLI session lifecycle against a real live leader.  The shell prints
         # the child pid; CreateSession requires a live native task.
-        s.serial.send("spawn /bin/sleep 30")
+        s.serial.send("spawn /bin/sleep 120")
         sp = s.serial.read_until(b"ferrum:/# ", 30)
         transcript.append(sp)
         m = re.search(rb"spawn: pid (\d+)", sp)
@@ -557,7 +557,7 @@ def run_mode(disk: str, mode: str, transcript: list[bytes], keep: bool = False):
         # CLI inhibitor: the process holds the real pipe fd for 3 s.
         s.serial.send(
             f"spawn /bin/loginctl --address {ADDR} inhibit --what shutdown "
-            "--who cli --why test --mode block --hold-ms 3000")
+            "--who cli --why test --mode block --hold-ms 8000")
         ih = s.serial.read_until(b"LOGINCTL-INHIBIT-READY", 30)
         ih += s.serial.read_until(b"ferrum:/# ", 10)
         transcript.append(ih)
