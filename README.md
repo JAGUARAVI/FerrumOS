@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **virtio 1.0 block and network.** `vdN` disks and virtio-net are modern
+  virtio PCI devices with split rings; `make test-virtio` covers 512/4Kn and
+  BIOS/UEFI (see `docs/VIRTIO.md`).
 * **Linux ABI gap coverage.** rseq, epoll_pwait2, faccessat2, fchmodat2 and
   the sched_* family are live; `tests/linux/syscall-matrix.tsv` tracks all 379
   numbers. This is still not a complete Linux ABI (see `docs/LINUX_ABI.md`).

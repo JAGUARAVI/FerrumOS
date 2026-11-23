@@ -356,6 +356,9 @@ The user's explicit steering for this repository:
   layout/format change or they stay at the old size. `make hostfs` builds
   `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit before the
   FerrumFS partition.
+- `virtio-blk`/`virtio-net` (A97) are modern virtio 1.0 PCI drivers on a
+  shared transport; e1000 remains the preferred NIC when present. See
+  `docs/VIRTIO.md` and `make test-virtio`.
 - e1000 is polled, IPv4 only. Boot defaults to QEMU user-net
   (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`); the `dhcp` shell
   command performs a real DISCOVER/OFFER/REQUEST/ACK and replaces the address,
