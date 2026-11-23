@@ -30,6 +30,10 @@ copy_tree() {
     rm -rf "$DEST/$rel"
     cp -a --reflink=auto "$SRC/$rel" "$DEST/$rel" 2>/dev/null \
         || cp -a "$SRC/$rel" "$DEST/$rel"
+    # A worktree checkout stamps every source file with the current time, so
+    # Make would treat the copied artifact as stale and rebuild Boa/TLS/FFS2
+    # (minutes per worker).  Stamp the artifacts after the sources.
+    find "$DEST/$rel" -exec touch {} + 2>/dev/null || true
     echo "seed: $rel"
 }
 

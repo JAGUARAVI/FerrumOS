@@ -115,7 +115,9 @@ class Qemu:
             start = len(self.buf)
             self.ser.sendall(bytes([ch]))
             want = b"\n" if ch == 0x0a else bytes([ch])
-            deadline = time.time() + 120.0
+            # Five concurrent worktrees can starve a TCG guest on a 4-core
+            # host for minutes; 120 s produced false serial-echo failures.
+            deadline = time.time() + 300.0
             seen = False
             while time.time() < deadline:
                 try:
