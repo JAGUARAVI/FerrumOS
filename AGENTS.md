@@ -334,7 +334,6 @@ The user's explicit steering for this repository:
   implemented (A118); hard links/symlinks work. Access-ACL enforcement in
   every VFS check, quotas, LSM labels, fallocate, rollback/writable snapshots
   and kernel fsck repair remain incomplete.
-  implemented.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
 
