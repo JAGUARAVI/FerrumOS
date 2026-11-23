@@ -73,7 +73,7 @@ The user's explicit steering for this repository:
   `make test-nativeabi`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
-  `make test-desktop`, `make test-browser-tls`,
+  `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`,
   `make test-browser-native-abi`, `make test-net-e1000e`,
   `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
