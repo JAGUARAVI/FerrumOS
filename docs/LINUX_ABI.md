@@ -720,22 +720,22 @@ dmesg buffer; on a boot with no initialized console (pure serial fallback)
 READ_ALL is empty, as it would be for an empty Linux printk buffer.
 
 **Quotas.** `quotactl(179)` performs the real ABI work: `QCMD(cmd, type)`
-decoding, `type >= MAXQUOTAS` → `EINVAL`, `Q_SYNC` without a device → 0,
-`special` resolution (`ENOENT`/`ENOTBLK`/`ENODEV`), and the per-command
-permission split.  `quotactl_fd(443)` validates the descriptor (`EBADF`) and
-type (`EINVAL`).  Every FerrumOS superblock has no quota operations, so a
-valid mounted device returns `ENOSYS` — exactly what Linux returns when
-`sb->s_qcop == NULL` (before its capability check).  FFS2 has no on-disk
-quota tree; implementing real accounting requires VFS/FFS2 write hooks and an
-on-disk quota record, which are outside this change.  This makes the last
-missing headless-Firefox checklist call ABI-correct while not pretending
-quotas are enforced.
+decoding, `type >= MAXQUOTAS` → `EINVAL`, `Q_SYNC` without a device → 0, and
+`special` resolution (`ENOENT`/`ENOTBLK`/`ENODEV`).  `quotactl_fd(443)`
+validates the descriptor (`EBADF`) and type (`EINVAL`).  Every FerrumOS
+superblock has no quota operations, so a valid mounted device returns
+`ENOSYS` — exactly what Linux returns when `sb->s_qcop == NULL` (before its
+capability check, so no quota command ever reaches the permission split).
+FFS2 has no on-disk quota tree; implementing real accounting requires VFS/FFS2
+write hooks and an on-disk quota record, which are outside this change.  This
+makes the last missing headless-Firefox checklist call ABI-correct while not
+pretending quotas are enforced.
 
 **reboot(169)** validates both magics, requires root (`EPERM`), and implements
-`RESTART`, `RESTART2`, `POWER_OFF` and `HALT` through the real ACPI/8042
-reset and poweroff paths after a filesystem sync.  `CAD_ON/OFF` (no keyboard
-CAD policy hook), `KEXEC` and `SW_SUSPEND` are `ENOSYS`; an unknown command
-is `EINVAL`.
+`RESTART`, `RESTART2` and `POWER_OFF` through the real ACPI/8042 reset and
+poweroff paths after a filesystem sync; `HALT` disables interrupts and halts
+the CPU.  `CAD_ON/OFF` (no keyboard CAD policy hook), `KEXEC` and
+`SW_SUSPEND` are `ENOSYS`; an unknown command is `EINVAL`.
 
 **chroot(161)** installs a per-process lexical root (shared by threads,
 inherited by fork, preserved across exec), applies it to absolute paths,

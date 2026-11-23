@@ -163,7 +163,7 @@ NOTES = {
     "get_kernel_syms": "ENOSYS: no module loader/CONFIG_MODULES=n",
     "query_module": "ENOSYS: no module loader/CONFIG_MODULES=n",
     "finit_module": "ENOSYS: no module loader (CONFIG_MODULES=n model)",
-    "quotactl": "real ABI validation: qcmd/type, Q_SYNC without a device, device resolution and permissions; every FFS2/FerrumFS/FAT32 superblock has no quota operations, so mounted devices return ENOSYS (the Linux no-s_qcop result); no on-disk quota tree",
+    "quotactl": "real ABI validation: qcmd/type, Q_SYNC without a device, device resolution; every FFS2/FerrumFS/FAT32 superblock has no quota operations, so mounted devices return ENOSYS (the Linux no-s_qcop result, before the capability split); no on-disk quota tree",
     "quotactl_fd": "EBADF/EINVAL validation then ENOSYS: no FerrumOS superblock has quota operations; no on-disk quota tree",
     "nfsservctl": "removed legacy NFS syscall; x86_64 sys_ni_syscall ENOSYS",
     "getpmsg": "x86_64 sys_ni_syscall ENOSYS",

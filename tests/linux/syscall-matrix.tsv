@@ -180,7 +180,7 @@
 176	delete_module	2	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no module loader (CONFIG_MODULES=n model)
 177	get_kernel_syms	1	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no module loader/CONFIG_MODULES=n
 178	query_module	5	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no module loader/CONFIG_MODULES=n
-179	quotactl	4	live	sys_quotactl(regs)	admin_probe.c	direct:admin_probe.c;required-headless	real ABI validation: qcmd/type, Q_SYNC without a device, device resolution and permissions; every FFS2/FerrumFS/FAT32 superblock has no quota operations, so mounted devices return ENOSYS (the Linux no-s_qcop result); no on-disk quota tree
+179	quotactl	4	live	sys_quotactl(regs)	admin_probe.c	direct:admin_probe.c;required-headless	real ABI validation: qcmd/type, Q_SYNC without a device, device resolution; every FFS2/FerrumFS/FAT32 superblock has no quota operations, so mounted devices return ENOSYS (the Linux no-s_qcop result, before the capability split); no on-disk quota tree
 180	nfsservctl	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	removed legacy NFS syscall; x86_64 sys_ni_syscall ENOSYS
 181	getpmsg	5	ENOSYS	-	admin_probe.c	direct:admin_probe.c	x86_64 sys_ni_syscall ENOSYS
 182	putpmsg	5	ENOSYS	-	admin_probe.c	direct:admin_probe.c	x86_64 sys_ni_syscall ENOSYS
