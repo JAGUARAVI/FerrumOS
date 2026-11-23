@@ -50,6 +50,8 @@ pub enum DeviceKind {
     /// AHCI port number stored in `Px` registers (not a disk ordinal).
     Ahci { port: u8 },
     Nvme,
+    /// virtio-blk modern PCI function, index in `virtio_blk::DEVICES`.
+    VirtioBlk { index: u8 },
     /// USB mass storage (BOT) slot in `usb::STORAGE`.
     Usb { index: u8 },
 }
@@ -153,6 +155,16 @@ fn map_usb_error(e: crate::usb::StorageError) -> BlockError {
     }
 }
 
+fn map_virtio_blk_error(e: crate::virtio_blk::Error) -> BlockError {
+    match e {
+        crate::virtio_blk::Error::NoDevice => BlockError::NoDevice,
+        crate::virtio_blk::Error::OutOfRange => BlockError::OutOfRange,
+        crate::virtio_blk::Error::ReadOnly => BlockError::ReadOnly,
+        crate::virtio_blk::Error::Unsupported => BlockError::Unsupported,
+        crate::virtio_blk::Error::Io => BlockError::Io,
+    }
+}
+
 #[inline]
 fn ata_index(channel: u8, drive: u8) -> usize {
     channel as usize * 2 + drive as usize
@@ -196,6 +208,10 @@ impl Device {
                 out[..ss].copy_from_slice(tmp);
                 Ok(())
             }
+            DeviceKind::VirtioBlk { index } => {
+                crate::virtio_blk::read(index as usize, lba, 1, &mut out[..ss])
+                    .map_err(map_virtio_blk_error)
+            }
             DeviceKind::Usb { index } => {
                 if ss != SECTOR_SIZE {
                     return Err(BlockError::Unsupported);
@@ -229,6 +245,12 @@ impl Device {
             DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_read(index as usize, lba, count, &mut out[..bytes])
                     .map_err(map_usb_error)
+            }
+            DeviceKind::VirtioBlk { index } => {
+                // One virtio request chain per driver-sized chunk (64 KiB), not
+                // one request per 512-byte sector.
+                crate::virtio_blk::read(index as usize, lba, count, &mut out[..bytes])
+                    .map_err(map_virtio_blk_error)
             }
             _ => {
                 let mut pos = 0usize;
@@ -267,6 +289,10 @@ impl Device {
             DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_write(index as usize, lba, count, &data[..bytes])
                     .map_err(map_usb_error)
+            }
+            DeviceKind::VirtioBlk { index } => {
+                crate::virtio_blk::write(index as usize, lba, count, &data[..bytes])
+                    .map_err(map_virtio_blk_error)
             }
             _ => {
                 let mut pos = 0usize;
@@ -317,6 +343,10 @@ impl Device {
                 tmp.copy_from_slice(&data[..ss]);
                 crate::nvme::write_sector(lba, tmp).map_err(|_| BlockError::Io)
             }
+            DeviceKind::VirtioBlk { index } => {
+                crate::virtio_blk::write(index as usize, lba, 1, &data[..ss])
+                    .map_err(map_virtio_blk_error)
+            }
             DeviceKind::Usb { index } => {
                 if ss != SECTOR_SIZE {
                     return Err(BlockError::Unsupported);
@@ -338,6 +368,9 @@ impl Device {
             }
             DeviceKind::Ahci { .. } => Ok(()),
             DeviceKind::Nvme => crate::nvme::flush().map_err(|_| BlockError::Io),
+            DeviceKind::VirtioBlk { index } => {
+                crate::virtio_blk::flush(index as usize).map_err(map_virtio_blk_error)
+            }
             DeviceKind::Usb { index } => crate::usb::storage_flush(index as usize)
                 .map_err(map_usb_error),
         }
@@ -568,6 +601,11 @@ pub fn init() -> bool {
         DEVICE_COUNT = 0;
         VOLUME_COUNT = 0;
 
+        // Probe modern virtio-blk PCI functions before enumerating the block
+        // devices.  The driver owns its DMA/queues; registration goes through
+        // the normal `add_device` path below.
+        crate::virtio_blk::init();
+
         // Legacy IDE.  Each probe is bounded; an empty slave bus is normal.
         let mut ata_names = [[0u8; 8]; 4];
         for channel in 0..2u8 {
@@ -606,6 +644,22 @@ pub fn init() -> bool {
         if crate::nvme::sector_count() > 0 {
             let name = "nvme0";
             add_device(DeviceKind::Nvme, crate::nvme::sector_count(), crate::nvme::sector_size() as u16, name);
+        }
+
+        // virtio-blk devices always register as `vdN`; the index is the PCI
+        // probe slot so removal/recovery never renumbers an open volume.
+        for i in 0..crate::virtio_blk::MAX_DEVICES {
+            if let Some((sectors, sector_size, read_only)) = crate::virtio_blk::info(i) {
+                let name = format_two("vd", i, &mut name_buf);
+                if let Some(di) = add_device(
+                    DeviceKind::VirtioBlk { index: i as u8 },
+                    sectors,
+                    sector_size,
+                    name,
+                ) {
+                    DEVICES[di].read_only = read_only;
+                }
+            }
         }
 
         // USB mass storage was probed by usb::init() earlier in boot.  Slots

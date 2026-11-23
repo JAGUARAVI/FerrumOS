@@ -14,8 +14,70 @@
 //! table. It is never held across a sleep; poll/transmit hold it only for the
 //! duration of one MMIO/DMA operation.
 
-use crate::e1000::{E1000, NetError, MAX_FRAME};
+use crate::e1000::{E1000, NetError, NetStats, MAX_FRAME};
 use crate::sync::IrqSpinLock;
+
+/// The network stack is written against this small device interface so the
+/// e1000 and virtio-net backends are interchangeable.  Both are polled.
+enum Nic {
+    E1000(E1000),
+    Virtio(crate::virtio_net::VirtioNet),
+}
+
+impl Nic {
+    const fn empty() -> Self {
+        Nic::E1000(E1000::empty())
+    }
+
+    fn present(&self) -> bool {
+        match self {
+            Nic::E1000(d) => d.present(),
+            Nic::Virtio(d) => d.present(),
+        }
+    }
+
+    fn pci(&self) -> crate::pci::PciDevice {
+        match self {
+            Nic::E1000(d) => d.pci(),
+            Nic::Virtio(d) => d.pci(),
+        }
+    }
+
+    fn link_up(&self) -> bool {
+        match self {
+            Nic::E1000(d) => d.link_up(),
+            Nic::Virtio(d) => d.link_up(),
+        }
+    }
+
+    fn mac_address(&self) -> [u8; 6] {
+        match self {
+            Nic::E1000(d) => d.mac_address(),
+            Nic::Virtio(d) => d.mac_address(),
+        }
+    }
+
+    fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        match self {
+            Nic::E1000(d) => d.poll(out),
+            Nic::Virtio(d) => d.poll(out),
+        }
+    }
+
+    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        match self {
+            Nic::E1000(d) => d.transmit(frame),
+            Nic::Virtio(d) => d.transmit(frame),
+        }
+    }
+
+    fn statistics(&self) -> NetStats {
+        match self {
+            Nic::E1000(d) => d.statistics(),
+            Nic::Virtio(d) => d.statistics(),
+        }
+    }
+}
 
 pub const MAC_BCAST: [u8; 6] = [0xff; 6];
 pub const ETH_ARP: u16 = 0x0806;
@@ -244,7 +306,7 @@ impl Socket {
 }
 
 struct NetState {
-    dev: E1000,
+    dev: Nic,
     present: bool,
     link: bool,
     mac: [u8; 6],
@@ -292,7 +354,7 @@ struct NetState {
 impl NetState {
     const fn empty() -> Self {
         NetState {
-            dev: E1000::empty(),
+            dev: Nic::empty(),
             present: false,
             link: false,
             mac: [0; 6],
@@ -642,52 +704,77 @@ pub fn ipv6_to_string(addr: &[u8; 16], out: &mut [u8]) -> usize {
 /// Probe and initialise the NIC. Returns true when a device is present (the
 /// link may still be down). Never panics; a missing NIC disables networking.
 pub fn init() -> bool {
-    let mut dev = E1000::empty();
-    let res = unsafe { dev.init() };
-    if let Err(e) = res {
-        let reason = match e {
-            NetError::NoDevice => "no e1000 PCI device",
-            NetError::NoBuffers => "out of DMA memory",
-            NetError::Timeout => "device reset timed out",
-            _ => "device init failed",
-        };
-        with_net(|n| {
-            n.present = false;
-            n.link = false;
-        });
-        crate::kprintln!("  net: no usable e1000 NIC ({}) - networking disabled", reason);
-        return false;
+    // Prefer e1000 when both are present (existing tests and real hardware
+    // expect the Intel path); fall back to a modern virtio-net function.
+    let mut nic = Nic::E1000(E1000::empty());
+    let mut err = NetError::NoDevice;
+    if let Nic::E1000(e1000) = &mut nic {
+        if let Err(e) = unsafe { e1000.init() } {
+            err = e;
+        } else {
+            let mac = e1000.mac_address();
+            let link = e1000.link_up();
+            let pci = e1000.pci();
+            with_net(|n| {
+                n.present = true;
+                n.link = link;
+                n.mac = mac;
+                n.ip = ipv4(10, 0, 2, 15);
+                n.mask = ipv4(255, 255, 255, 0);
+                n.gw = ipv4(10, 0, 2, 2);
+                n.dns = ipv4(10, 0, 2, 3);
+                n.dev = nic;
+            });
+            crate::kprintln!(
+                "  net: e1000 at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
+                pci.bus,
+                pci.dev,
+                pci.func,
+                mac[0],
+                mac[1],
+                mac[2],
+                mac[3],
+                mac[4],
+                mac[5],
+                if link { "up" } else { "down" }
+            );
+            crate::kprintln!(
+                "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
+            );
+            return true;
+        }
     }
-    let mac = dev.mac_address();
-    let link = dev.link_up();
-    let pci = dev.pci();
+    let mut virtio = crate::virtio_net::VirtioNet::empty();
+    if unsafe { virtio.init() }.is_ok() {
+        let mac = virtio.mac_address();
+        let link = virtio.link_up();
+        with_net(|n| {
+            n.present = true;
+            n.link = link;
+            n.mac = mac;
+            n.ip = ipv4(10, 0, 2, 15);
+            n.mask = ipv4(255, 255, 255, 0);
+            n.gw = ipv4(10, 0, 2, 2);
+            n.dns = ipv4(10, 0, 2, 3);
+            n.dev = Nic::Virtio(virtio);
+        });
+        crate::kprintln!(
+            "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
+        );
+        return true;
+    }
+    let reason = match err {
+        NetError::NoDevice => "no supported PCI NIC",
+        NetError::NoBuffers => "out of DMA memory",
+        NetError::Timeout => "device reset timed out",
+        _ => "device init failed",
+    };
     with_net(|n| {
-        n.present = true;
-        n.link = link;
-        n.mac = mac;
-        n.ip = ipv4(10, 0, 2, 15);
-        n.mask = ipv4(255, 255, 255, 0);
-        n.gw = ipv4(10, 0, 2, 2);
-        n.dns = ipv4(10, 0, 2, 3);
-        n.dev = dev;
+        n.present = false;
+        n.link = false;
     });
-    crate::kprintln!(
-        "  net: e1000 at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
-        pci.bus,
-        pci.dev,
-        pci.func,
-        mac[0],
-        mac[1],
-        mac[2],
-        mac[3],
-        mac[4],
-        mac[5],
-        if link { "up" } else { "down" }
-    );
-    crate::kprintln!(
-        "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
-    );
-    true
+    crate::kprintln!("  net: no usable PCI NIC ({}) - networking disabled", reason);
+    false
 }
 
 pub fn present() -> bool {

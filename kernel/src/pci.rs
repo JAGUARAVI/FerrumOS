@@ -148,6 +148,37 @@ pub fn bar_size(bus: u8, dev: u8, func: u8, index: usize) -> u32 {
     (!(mask & 0xFFFF_FFF0)).wrapping_add(1)
 }
 
+/// Probe a 64-bit memory BAR as a pair.  The upper half must also be written
+/// with all ones; probing only the lower dword leaves the upper address bits
+/// set and makes the mask read back as `0xFFFFFFFF` (size 0).
+pub fn bar_size64(bus: u8, dev: u8, func: u8, index: usize) -> u32 {
+    if index >= 5 {
+        return 0;
+    }
+    let offset = 0x10 + (index as u8) * 4;
+    let cmd = read16(bus, dev, func, 0x04);
+    let lo = read32(bus, dev, func, offset);
+    let hi = read32(bus, dev, func, offset + 4);
+    write16(bus, dev, func, 0x04, cmd & !(COMMAND_MEM | COMMAND_IO));
+    write32(bus, dev, func, offset, 0xFFFF_FFFF);
+    write32(bus, dev, func, offset + 4, 0xFFFF_FFFF);
+    let mask_lo = read32(bus, dev, func, offset);
+    let mask_hi = read32(bus, dev, func, offset + 4);
+    write32(bus, dev, func, offset + 4, hi);
+    write32(bus, dev, func, offset, lo);
+    write16(bus, dev, func, 0x04, cmd);
+    let mask = ((mask_hi as u64) << 32) | (mask_lo as u64 & 0xFFFF_FFF0);
+    if mask == 0 || mask == u64::MAX {
+        return 0;
+    }
+    let size = (!mask).wrapping_add(1);
+    if size == 0 || size > u32::MAX as u64 {
+        0
+    } else {
+        size as u32
+    }
+}
+
 pub fn write16(bus: u8, dev: u8, func: u8, offset: u8, value: u16) {
     let shift = (offset & 2) * 8;
     let cur = read32(bus, dev, func, offset & !3);
@@ -196,7 +227,7 @@ fn read_bars(dev: &mut PciDevice) {
                 dev.bar_size[i] = 0;
             } else {
                 dev.bar[i] = addr;
-                dev.bar_size[i] = bar_size(dev.bus, dev.dev, dev.func, i);
+                dev.bar_size[i] = bar_size64(dev.bus, dev.dev, dev.func, i);
             }
             dev.bar[i + 1] = 0;
             dev.bar_size[i + 1] = 0;

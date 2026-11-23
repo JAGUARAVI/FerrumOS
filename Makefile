@@ -102,7 +102,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
-        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi
+        test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
+        test-virtio test-virtio-blk test-virtio-net
 
 # ---- primary targets -----------------------------------------------------
 
@@ -558,6 +559,22 @@ test-net: $(BIOS_IMG)
 	    --log $(BUILD)/net-bios.log \
 	    --screenshot $(BUILD)/net-bios.ppm
 
+# virtio 1.0 modern PCI: blk transport, FFS2 mount/read/write, host fsck,
+# persistence and 4Kn logical sectors; BIOS + UEFI.
+test-virtio: test-virtio-blk test-virtio-net
+
+test-virtio-blk: $(BIOS_IMG) $(UEFI_IMG) ffs2-tools
+	@echo "== virtio-blk M1 (q35, modern PCI, FFS2 512/4Kn, BIOS+UEFI, TCG)"
+	@set -eu; python3 tests/virtio/virtio_blk_test.py --mode both \
+	    --log $(BUILD)/virtio-blk.log
+
+# virtio-net: DHCP, ICMP, TCP/HTTP through the existing polled IPv4 stack,
+# IPv6 loopback regression, serial + QMP queue evidence; BIOS + UEFI.
+test-virtio-net: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== virtio-net M1 (q35, modern PCI, DHCP/ping/HTTP, BIOS+UEFI, TCG)"
+	@set -eu; python3 tests/virtio/virtio_net_test.py --mode both \
+	    --log $(BUILD)/virtio-net.log
+
 # IPv6 M1: ping6 ::1, ICMPv6/UDP/TCP over loopback, malformed-packet rejection
 # and AF_INET6 sockets through the Linux ABI.  IPv4 is checked in the same boot.
 test-ipv6: $(BIOS_IMG) hostfs
@@ -835,6 +852,9 @@ help:
 	@echo "  make test-selftest harness selftest against a mock guest"
 	@echo "  make test-net      network end-to-end test (e1000, ping, HTTP, DNS)"
 	@echo "  make test-net-e1000e  network end-to-end test on QEMU 82574L/e1000e"
+	@echo "  make test-virtio-blk virtio 1.0 modern blk + FFS2 512/4Kn (BIOS+UEFI)"
+	@echo "  make test-virtio-net virtio 1.0 modern net DHCP/ping/HTTP (BIOS+UEFI)"
+	@echo "  make test-virtio     both virtio driver suites"
 	@echo "  make test-ipv6     IPv6 ::1 ICMPv6/UDP/TCP + AF_INET6 sockets"
 	@echo "  make test-fs       FerrumFS large-file + mount/FAT32 + FFS2 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
