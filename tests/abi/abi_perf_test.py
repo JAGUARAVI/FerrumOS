@@ -178,17 +178,19 @@ def verify(checks, features, rows, expect_features: bool, require_perf: bool):
             elif r < 1.10:
                 errors.append(f"{lo} not >=1.10x faster than {hi}: {r:.3f}")
     if require_perf and features.get("pollset") == 1:
-        # The pipe row is reported for parity (both sides spend their time in
-        # the same per-descriptor pipe readiness lock).  The gated row is 64
-        # cheap memfd descriptions, where readiness is a constant and the
-        # saved per-descriptor fd-table round trip and user copies are what
-        # registration actually removes.
-        r = ratio(rows, "poll64_cheap", "regpoll64_cheap")
-        if r is None:
-            errors.append("poll64/regpoll64 rows missing")
-        elif r < 1.10:
-            errors.append(
-                f"registered poll(64) not >=1.10x faster than SYS_POLL: {r:.3f}")
+        # Both registered rows are gated.  The 16-pipe row spends most of its
+        # time in the same shared pipe readiness lock on both sides and still
+        # wins on the saved fd-table round trip and copies; the 64-memfd row
+        # isolates those savings because readiness is a constant there.
+        for hi, lo in (("poll16_empty", "regpoll16_empty"),
+                       ("poll64_cheap", "regpoll64_cheap")):
+            r = ratio(rows, hi, lo)
+            if r is None:
+                errors.append(f"{hi}/{lo} rows missing")
+            elif r < 1.10:
+                errors.append(
+                    f"registered poll not >=1.10x faster than SYS_POLL "
+                    f"({lo}): {r:.3f}")
     return errors
 
 
@@ -307,7 +309,7 @@ def main() -> int:
             return 1
         print("PASS: abi-probe correctness ok" +
               ("" if args.allow_missing else
-               "; clock/writev/readv/regpoll(64) thresholds met"))
+               "; clock/writev/readv/regpoll thresholds met"))
         print(f"raw logs + summary: {outdir}")
         return 0
     finally:

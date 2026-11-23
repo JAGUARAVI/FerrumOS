@@ -41,6 +41,7 @@ BASE_KERNEL=/path/to/pre-m2/kernel.bin make test-abi-perf
 The gate thresholds are `clock_mono_trap / clock_mono_vdso >= 3`,
 `write8_memfd / writev8_memfd >= 1.10`,
 `read8_memfd / readv8_memfd >= 1.10` and
+`poll16_empty / regpoll16_empty >= 1.10` and
 `poll64_cheap / regpoll64_cheap >= 1.10`.  The memfd and poll rows are
 measured with **paired per-iteration timing**: variant A and variant B are
 timed inside the same iteration over 1,000-5,000 iterations with the order
@@ -52,13 +53,12 @@ swing from 0.5 to 3x, while separate minimum-per-round timing let one row
 catch a lucky window.  Per-iteration minima with alternating order gave
 reproducible ratios in repeated boots (see `results/m2-final*`).
 
-The pipe rows are reported for profiling but are not gated: pipe per-chunk
-bookkeeping and the shared pipe readiness lock dominate the saved traps, and
-the measured `poll16_empty / regpoll16_empty` ratio is at parity (about
-1.0-1.1x).  The gated `poll64_cheap` row uses 64 descriptors of one memfd
-(`dup2`ed), where readiness is a constant, so it isolates what registration
-removes: one fd-table lookup + refcount pair and 16 bytes of user copy-in/out
-per descriptor.  The registered rows fall back to `SYS_POLL` on a kernel
+The `poll16_empty` row spends most of its time in the same shared pipe
+readiness lock on both sides and still wins on the saved fd-table round trip
+and copies (measured 1.55x, gated).  The `poll64_cheap` row uses 64
+descriptors of one memfd (`dup2`ed), where readiness is a constant, so it
+isolates what registration removes: one fd-table lookup + refcount pair and
+16 bytes of user copy-in/out per descriptor (measured 1.84x, gated).  The registered rows fall back to `SYS_POLL` on a kernel
 without `SYS_POLLSET_*`, so the baseline ratio is ~1 and the candidate ratio
 is the API's measured win.
 

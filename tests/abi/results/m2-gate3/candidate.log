@@ -1,0 +1,214 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x14af000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 7.685 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 82 nodes, /tmp writable
+  initrd: 5716480 bytes from 1479093 embedded (LZ4, crc32c 0x10c13153)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97405 blocks free, 4092 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 217 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/abi-probe
+run: pid 2 started
+ABI-PROBE start
+ABI-CHECK vdso_pid ok
+ABI-CHECK vdso_uid_gid ok
+ABI-CHECK vdso_tsc_hz ok
+ABI-CHECK vdso_v3_seq_even ok
+ABI-CHECK vdso_v3_rate ok
+ABI-CHECK vdso_v3_extrap_cap ok
+ABI-CHECK clock_mono_sane ok
+ABI-DIAG mono_agreement sys=332370679 vds_before=332339615 vds_min=332339615
+ABI-CHECK clock_mono_vdso_not_ahead ok
+ABI-CHECK clock_mono_vdso_lag_bound ok
+ABI-CHECK clock_mono_ring3_nondecreasing ok
+ABI-DIAG submillisecond min_delta=73 max_delta=28318 zeros=0 none=0 seq=10 rate=558846921 cap=100000000 anchor=332368887 tsc0=192344606660 now_tsc=192354106336
+ABI-CHECK clock_vdso_submillisecond ok
+ABI-DIAG extrapolates t0=336446129 t1=339680339 d=3234210 hz=7685409240 target=23056227 spent=26814262 spins=4822
+ABI-CHECK clock_vdso_extrapolates ok
+ABI-CHECK clock_vdso_trap_agreement ok
+ABI-DIAG real_agreement sys=1795465009248549635 vds=1795465009248523522
+ABI-CHECK clock_real_vdso_not_ahead ok
+ABI-CHECK clock_real_vdso_lag_bound ok
+ABI-CHECK clock_real_post_2020 ok
+ABI-CHECK clock_bad_id ok
+ABI-CHECK writev_roundtrip ok
+ABI-CHECK readv_roundtrip ok
+ABI-CHECK writev_bad_fd ok
+ABI-CHECK writev_too_many ok
+ABI-CHECK readv_too_many ok
+ABI-CHECK writev_zero_len ok
+ABI-CHECK pollset_empty ok
+ABI-CHECK pollset_ready ok
+ABI-CHECK pollset_writable ok
+ABI-CHECK pollset_closed_fd ok
+ABI-CHECK pollset_reuse_nval ok
+ABI-CHECK pollset_matches_poll ok
+ABI-CHECK pollset_close_releases ok
+ABI-CHECK pollset_free_releases ok
+ABI-CHECK pollset_bad_handle ok
+ABI-CHECK pollset_short_out ok
+ABI-DIAG pollset_limit h=257 e0=1282 e1=1539 e2=1796 overflow=-2 extra_ok=1
+ABI-CHECK pollset_set_limit ok
+ABI-CHECK pollset_free ok
+ABI-CHECK pollset_after_free ok
+ABI-CHECK pollset_double_free ok
+ABI-CHECK pollset_too_many ok
+ABI-CHECK pollset_bad_fd ok
+ABI-CHECK pollset_zero ok
+ABI-CHECK pollset_bad_flags ok
+ABI-FEATURE vdso_v2=1 vdso_v3=1 clock=1 iovec=1 pollset=1
+NATIVE getpid_uid_gid n=50000 total=2350594 cpo100=4701
+NATIVE clock_mono_vdso n=50000 total=171780414 cpo100=343560
+NATIVE clock_mono_trap n=20000 total=793198660 cpo100=3965993
+NATIVE clock_real_vdso n=20000 total=16213866 cpo100=81069
+NATIVE clock_real_trap n=20000 total=470848100 cpo100=2354240
+NATIVE write4_pipe n=5000 total=3164328488 cpo100=63286569
+NATIVE writev4_pipe n=5000 total=2168266716 cpo100=43365334
+NATIVE read4_pipe n=5000 total=2574936850 cpo100=51498737
+NATIVE readv4_pipe n=5000 total=2389640198 cpo100=47792803
+NATIVE write8_memfd n=1 total=26488 cpo100=2648800
+NATIVE writev8_memfd n=1 total=14220 cpo100=1422000
+NATIVE read8_memfd n=1 total=29546 cpo100=2954600
+NATIVE readv8_memfd n=1 total=17490 cpo100=1749000
+ABI-DIAG bench_poll handle=2049 opened=16 feature=1
+NATIVE poll16_empty n=1 total=19036 cpo100=1903600
+NATIVE regpoll16_empty n=1 total=12300 cpo100=1230000
+NATIVE poll64_cheap n=1 total=42638 cpo100=4263800
+NATIVE regpoll64_cheap n=1 total=23070 cpo100=2307000
+ABI-DIAG bench_poll_cheap handle=2305 opened=64 feature=1
+ABI-CHECK regpoll_spawn_isolated ok
+ABI-PROBE done
+ABI-CHECK regpoll_spawn_child_exit ok
+ABI-CHECK regpoll_spawn_parent_kept ok
+ABI-CHECK regpoll_exec_cleared ok
+ABI-PROBE done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /disk/bin/abi-probe
+run: pid 2 started
+ABI-PROBE start
+ABI-CHECK vdso_pid ok
+ABI-CHECK vdso_uid_gid ok
+ABI-CHECK vdso_tsc_hz ok
+ABI-CHECK vdso_v3_seq_even ok
+ABI-CHECK vdso_v3_rate ok
+ABI-CHECK vdso_v3_extrap_cap ok
+ABI-CHECK clock_mono_sane ok
+ABI-DIAG mono_agreement sys=1675365084 vds_before=1675317177 vds_min=1675317177
+ABI-CHECK clock_mono_vdso_not_ahead ok
+ABI-CHECK clock_mono_vdso_lag_bound ok
+ABI-CHECK clock_mono_ring3_nondecreasing ok
+ABI-DIAG submillisecond min_delta=49 max_delta=19474 zeros=0 none=0 seq=10 rate=558846921 cap=100000000 anchor=1802912506 tsc0=239589196818 now_tsc=239962533664
+ABI-CHECK clock_vdso_submillisecond ok
+ABI-DIAG extrapolates t0=1922522215 t1=1925262298 d=2740083 hz=7685409240 target=23056227 spent=23143432 spins=21686
+ABI-CHECK clock_vdso_extrapolates ok
+ABI-CHECK clock_vdso_trap_agreement ok
+ABI-DIAG real_agreement sys=1795465010506054393 vds=1795465010506035289
+ABI-CHECK clock_real_vdso_not_ahead ok
+ABI-CHECK clock_real_vdso_lag_bound ok
+ABI-CHECK clock_real_post_2020 ok
+ABI-CHECK clock_bad_id ok
+ABI-CHECK writev_roundtrip ok
+ABI-CHECK readv_roundtrip ok
+ABI-CHECK writev_bad_fd ok
+ABI-CHECK writev_too_many ok
+ABI-CHECK readv_too_many ok
+ABI-CHECK writev_zero_len ok
+ABI-CHECK pollset_empty ok
+ABI-CHECK pollset_ready ok
+ABI-CHECK pollset_writable ok
+ABI-CHECK pollset_closed_fd ok
+ABI-CHECK pollset_reuse_nval ok
+ABI-CHECK pollset_matches_poll ok
+ABI-CHECK pollset_close_releases ok
+ABI-CHECK pollset_free_releases ok
+ABI-CHECK pollset_bad_handle ok
+ABI-CHECK pollset_short_out ok
+ABI-DIAG pollset_limit h=3073 e0=4098 e1=4355 e2=4612 overflow=-2 extra_ok=1
+ABI-CHECK pollset_set_limit ok
+ABI-CHECK pollset_free ok
+ABI-CHECK pollset_after_free ok
+ABI-CHECK pollset_double_free ok
+ABI-CHECK pollset_too_many ok
+ABI-CHECK pollset_bad_fd ok
+ABI-CHECK pollset_zero ok
+ABI-CHECK pollset_bad_flags ok
+ABI-FEATURE vdso_v2=1 vdso_v3=1 clock=1 iovec=1 pollset=1
+NATIVE getpid_uid_gid n=50000 total=2433602 cpo100=4867
+NATIVE clock_mono_vdso n=50000 total=33381002 cpo100=66762
+NATIVE clock_mono_trap n=20000 total=603483942 cpo100=3017419
+NATIVE clock_real_vdso n=20000 total=26189582 cpo100=130947
+NATIVE clock_real_trap n=20000 total=234902970 cpo100=1174514
+NATIVE write4_pipe n=5000 total=1407054226 cpo100=28141084
+NATIVE writev4_pipe n=5000 total=1134320890 cpo100=22686417
+NATIVE read4_pipe n=5000 total=1544190410 cpo100=30883808
+NATIVE readv4_pipe n=5000 total=2831871814 cpo100=56637436
+NATIVE write8_memfd n=1 total=26498 cpo100=2649800
+NATIVE writev8_memfd n=1 total=14202 cpo100=1420200
+NATIVE read8_memfd n=1 total=29544 cpo100=2954400
+NATIVE readv8_memfd n=1 total=17472 cpo100=1747200
+ABI-DIAG bench_poll handle=4865 opened=16 feature=1
+NATIVE poll16_empty n=1 total=19452 cpo100=1945200
+NATIVE regpoll16_empty n=1 total=12500 cpo100=1250000
+NATIVE poll64_cheap n=1 total=42864 cpo100=4286400
+NATIVE regpoll64_cheap n=1 total=23168 cpo100=2316800
+ABI-DIAG bench_poll_cheap handle=5121 opened=64 feature=1
+ABI-CHECK regpoll_spawn_isolated ok
+ABI-PROBE done
+ABI-CHECK regpoll_spawn_child_exit ok
+ABI-CHECK regpoll_spawn_parent_kept ok
+ABI-CHECK regpoll_exec_cleared ok
+ABI-PROBE done
+run: pid 2 exited (0)
+ferrum:/# 
