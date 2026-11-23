@@ -5431,6 +5431,10 @@ impl Server {
     }
 
     fn commit_surface(&mut self, ci: usize, sid: u32) {
+        // Popup surfaces are positioned from their copied positioner rules;
+        // refresh before snapshotting the surface so the commit log and
+        // WAYLAND-MAP report the real parent-relative origin.
+        self.update_popup_positions();
         let surface = match self
             .clients
             .get(ci)

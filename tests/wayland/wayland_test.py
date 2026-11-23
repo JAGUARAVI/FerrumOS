@@ -599,7 +599,6 @@ def run_popup(s: Session, out_w: int, out_h: int, transcript: list,
     def open_stage(point, name, want_xywh, color):
         qmp_click(s, px + point[0], py + point[1], out_w, out_h)
         chunk = s.serial.read_until(b"WL-POPUP-CHECK name=" + name.encode(), 60)
-        transcript.append(chunk)
         if b"WL-POPUP-CHECK name=" + name.encode() not in chunk:
             raise Fail(f"popup {name}: no check marker: {chunk[-2500:]!r}")
         chunk += s.serial.read_until(b"\n", 5)
@@ -669,15 +668,25 @@ def run_popup(s: Session, out_w: int, out_h: int, transcript: list,
         time.sleep(0.25)
         s.qmp.screendump(shot)
         sw, sh, pixels = read_ppm(shot)
+        if parent_color is None:
+            bx, by = px + interior[0], py + interior[1]
+            if by < 20:
+                want = (56, 80, 104)
+            elif ((bx // 32) + (by // 32)) & 1 == 0:
+                want = (24, 32, 40)
+            else:
+                want = (32, 40, 48)
+        else:
+            want = parent_color
         check_rgb(pixels, sw, sh, px + interior[0], py + interior[1],
-                  parent_color, f"popup {name} dismissed parent pixel")
+                  want, f"popup {name} dismissed pixel")
         if save_png(shot, shot[:-4] + ".png"):
             print(f"  wrote {shot[:-4]}.png")
 
     # Stage 1: basic anchor/gravity/offset.
     pop = open_stage((300, 380), "basic", (130, 80, 200, 100), (255, 0, 255))
     inside_click(pop[0], pop[1], "basic")
-    dismiss_stage("basic", "flip", (150, 100), (0, 255, 0))
+    dismiss_stage("basic", "flip", (150, 100), (255, 0, 0))
     print("  PASS xdg_popup basic anchor/gravity/offset + grab + inside press + outside dismiss")
 
     # Stage 2: flip_y against the 768-pixel output.
@@ -690,7 +699,7 @@ def run_popup(s: Session, out_w: int, out_h: int, transcript: list,
     slide_x = out_w - 400 - px
     pop = open_stage((340, 420), "slide", (slide_x, 110, 400, 200), (0, 255, 255))
     inside_click(pop[0], pop[1], "slide")
-    dismiss_stage("slide", "", (slide_x + 20, 130), (0, 255, 0), last=True)
+    dismiss_stage("slide", "", (slide_x + 20, 130), None, last=True)
     print("  PASS xdg_positioner constraint slide_x + popup_done + destroy")
 
 

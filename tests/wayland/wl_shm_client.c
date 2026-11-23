@@ -150,10 +150,13 @@ struct client {
     int popup_waiting_open;
     int popup_finished;
     int popup_configured;
+    int popup_xdg_seen;
     int popup_done_seen;
     int popup_inner_seen;
     uint32_t popup_parent_xdg;
     uint32_t popup_surface, popup_xdg, popup_obj, popup_buffer;
+    uint32_t popup_ready_cb;
+    int popup_pending_check;
     int popup_cfg_x, popup_cfg_y, popup_cfg_w, popup_cfg_h;
     uint32_t popup_serial;
 
@@ -409,6 +412,7 @@ static void popup_after_done(struct client *c);
 static const char *popup_stage_name(int stage);
 static int popup_stage_count(void);
 static uint32_t popup_stage_color(int stage);
+static int roundtrip(struct client *c);
 static void region_on_enter(struct client *c, uint32_t surface);
 
 static void handle_event(struct client *c, uint32_t obj, uint16_t op,
@@ -462,6 +466,15 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             }
             if (obj == c->frame_cb) {
                 c->frame_done = 1;
+            }
+            if (c->popup_pending_check && obj == c->popup_ready_cb) {
+                uint32_t col = popup_stage_color(c->popup_stage);
+                printf("WL-POPUP-CHECK name=%s x=%d y=%d w=%d h=%d rgb=%d,%d,%d\n",
+                       popup_stage_name(c->popup_stage), c->popup_cfg_x,
+                       c->popup_cfg_y, c->popup_cfg_w, c->popup_cfg_h,
+                       (col >> 16) & 0xff, (col >> 8) & 0xff, col & 0xff);
+                fflush(stdout);
+                c->popup_pending_check = 0;
             }
         }
         break;
@@ -627,6 +640,9 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
         if (op == 0 && rd_u32(&r, &a) == 0) {
             c->configure_serial = a;
             c->configured = 1;
+            if (obj == c->popup_xdg) {
+                c->popup_xdg_seen = 1;
+            }
             printf("WL-XDG-CONFIGURE serial=%u\n", a);
             fflush(stdout);
             if (c->popup_test && obj == c->popup_xdg && c->popup_configured &&
@@ -648,12 +664,16 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                 send_out(c, &o);
                 out_init(&o, c->popup_surface, 6); /* wl_surface.commit */
                 send_out(c, &o);
-                uint32_t col = popup_stage_color(c->popup_stage);
-                printf("WL-POPUP-CHECK name=%s x=%d y=%d w=%d h=%d rgb=%d,%d,%d\n",
-                       popup_stage_name(c->popup_stage), c->popup_cfg_x,
-                       c->popup_cfg_y, c->popup_cfg_w, c->popup_cfg_h,
-                       (col >> 16) & 0xff, (col >> 8) & 0xff, col & 0xff);
-                fflush(stdout);
+                /* Sync before the harness screenshots: the callback done is
+                   delivered after the popup commit has been presented.  The
+                   CHECK line is printed from the callback handler, never from
+                   inside an event parse (no re-entrant protocol parsing). */
+                c->popup_ready_cb = alloc_id(c);
+                out_init(&o, 1, 0); /* wl_display.sync */
+                put32(&o, c->popup_ready_cb);
+                send_out(c, &o);
+                obj_add(c, c->popup_ready_cb, OT_CALLBACK);
+                c->popup_pending_check = 1;
             }
         }
         break;
@@ -1786,12 +1806,12 @@ static const struct popup_rule popup_rules[] = {
     /* basic: anchor bottom-right of (20,30,100,40), gravity bottom-right,
        offset 10,10 -> parent-relative (130,80). */
     { "basic", 200, 100, 20, 30, 100, 40, 8, 8, 10, 10, 0, 0xFFFF00FFu },
-    /* flip_y: bottom-right would extend below the 1024x768 output; flip the
-       y anchor/gravity to top-right -> (620,150). */
+    /* flip_y: bottom-right would extend below the output bottom; flip the
+       y anchor/gravity to top-right -> (620,150) for every cascade origin. */
     { "flip", 300, 300, 600, 450, 20, 20, 8, 8, 0, 0, 8, 0xFFFFFF00u },
-    /* slide_x: the 400-wide popup at x=700 would leave the output; slide it
-       back so its right edge touches the output edge. */
-    { "slide", 400, 200, 600, 100, 100, 20, 4, 8, 0, 0, 1, 0xFF00FFFFu },
+    /* slide_x: the 400-wide popup anchored at x=1000 would leave the output;
+       slide it back so its right edge touches the output edge. */
+    { "slide", 400, 200, 900, 100, 100, 20, 4, 8, 0, 0, 1, 0xFF00FFFFu },
 };
 
 static int popup_stage_count(void) {
@@ -1920,6 +1940,7 @@ static void popup_open_next(struct client *c) {
         return;
     }
     c->popup_configured = 0;
+    c->popup_xdg_seen = 0;
     out_init(&o, c->popup_surface, 6); /* initial commit: no buffer */
     send_out(c, &o);
     printf("WL-POPUP-OPEN name=%s serial=%u surface=%u xdg=%u popup=%u\n",
@@ -2445,6 +2466,7 @@ static int probe_mode(struct client *c, const char *mode) {
             /* popup A */
             uint32_t as = create_plain_surface(c);
             uint32_t axs = alloc_id(c);
+            c->popup_xdg = axs;
             out_init(&o, c->xdg, 2);
             put32(&o, axs);
             put32(&o, as);
@@ -2460,8 +2482,8 @@ static int probe_mode(struct client *c, const char *mode) {
             obj_add(c, apop, OT_XDG_POPUP);
             out_init(&o, as, 6);
             send_out(c, &o);
-            while (!c->popup_configured) {
-                if (pump(c, 100) < 0) break;
+            for (int spin = 0; spin < 100 && !c->popup_xdg_seen; spin++) {
+                if (pump(c, 50) < 0) break;
             }
             out_init(&o, axs, 4); /* ack */
             put32(&o, c->configure_serial);
@@ -2501,6 +2523,7 @@ static int probe_mode(struct client *c, const char *mode) {
             commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
             uint32_t ps = create_plain_surface(c);
             uint32_t pxs = alloc_id(c);
+            c->popup_xdg = pxs;
             out_init(&o, c->xdg, 2);
             put32(&o, pxs);
             put32(&o, ps);
@@ -2516,8 +2539,8 @@ static int probe_mode(struct client *c, const char *mode) {
             obj_add(c, pop, OT_XDG_POPUP);
             out_init(&o, ps, 6);
             send_out(c, &o);
-            while (!c->popup_configured) {
-                if (pump(c, 100) < 0) break;
+            for (int spin = 0; spin < 100 && !c->popup_xdg_seen; spin++) {
+                if (pump(c, 50) < 0) break;
             }
             out_init(&o, pxs, 4);
             put32(&o, c->configure_serial);
