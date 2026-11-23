@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **Linux ABI gap coverage.** rseq, epoll_pwait2, faccessat2, fchmodat2 and
+  the sched_* family are live; `tests/linux/syscall-matrix.tsv` tracks all 379
+  numbers. This is still not a complete Linux ABI (see `docs/LINUX_ABI.md`).
 * **Read-only `/proc` M1.** Live `meminfo`/`cpuinfo`/`stat`/`uptime`/
   `loadavg`/`mounts` plus per-pid `status`/`stat`/`statm`/`maps`/`limits`
   and `self/fd` links are synthesized per open; see `docs/PROCFS.md`.
