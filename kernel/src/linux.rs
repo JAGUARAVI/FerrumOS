@@ -2091,6 +2091,45 @@ unsafe fn read_proc_open(
     n as i64
 }
 
+/// Read a synthetic `/sys` attribute through a bounded stack buffer.  Each
+/// call generates at most 4 KiB and advances the description offset, so a
+/// short read resumes exactly where the previous one stopped.
+unsafe fn read_sysfs_open(
+    open: *mut fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+    explicit_offset: Option<u64>,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
+        return EBADF as i64;
+    }
+    let want = len.min(crate::sysfs::read_limit());
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    let off = explicit_offset.unwrap_or((*open).offset);
+    let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+    let buf = stack_buf(&mut raw, want);
+    let n = match crate::sysfs::read(entry, off, buf) {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    if n > 0 {
+        if write_user(pml4, ptr, &buf[..n]).is_err() {
+            return EFAULT as i64;
+        }
+        if explicit_offset.is_none() {
+            let Some(next) = off.checked_add(n as u64) else {
+                return EINVAL as i64;
+            };
+            (*open).offset = next;
+        }
+    }
+    n as i64
+}
+
 unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -2101,6 +2140,7 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
         let ret = match (*open).kind {
             crate::pipe::FD_FILE => read_file_open(open, pml4, ptr, len, None),
             crate::procfs::FD_PROCFS => read_proc_open(open, pml4, ptr, len, None),
+            crate::sysfs::FD_SYSFS => read_sysfs_open(open, pml4, ptr, len, None),
             crate::pipe::FD_DEV => dev_read(open, pml4, ptr, len),
             crate::pipe::FD_DMABUF => crate::drm::dmabuf_read(
                 (*open).pipe,
@@ -2248,6 +2288,8 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
         }
     } else if kind == crate::procfs::FD_PROCFS {
         unsafe { read_proc_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
+    } else if kind == crate::sysfs::FD_SYSFS {
+        unsafe { read_sysfs_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
     } else {
         ESPIPE as i64
     };
@@ -3930,6 +3972,50 @@ unsafe fn write_proc_statx(
     0
 }
 
+fn fill_sysfs_stat(st: &mut [u8; 144], s: &crate::sysfs::Stat) {
+    fill_stat(st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
+    // Synthetic sysfs entries have no persistent timestamps.
+    fill_stat_times(st, 0, 0, 0);
+}
+
+unsafe fn write_sysfs_stat(
+    pml4: u64,
+    ptr: u64,
+    entry: crate::sysfs::Entry,
+    follow: bool,
+) -> i64 {
+    let s = crate::sysfs::stat(entry, follow);
+    let mut st = [0u8; 144];
+    fill_sysfs_stat(&mut st, &s);
+    if write_user(pml4, ptr, &st).is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+unsafe fn write_sysfs_statx(
+    pml4: u64,
+    ptr: u64,
+    entry: crate::sysfs::Entry,
+    follow: bool,
+) -> i64 {
+    let s = crate::sysfs::stat(entry, follow);
+    let mut stx = [0u8; 256];
+    stx[0..4].copy_from_slice(&0x7ffu32.to_le_bytes());
+    stx[4..8].copy_from_slice(&4096u32.to_le_bytes());
+    stx[16..20].copy_from_slice(&s.nlink.max(1).to_le_bytes());
+    stx[20..24].copy_from_slice(&s.uid.to_le_bytes());
+    stx[24..28].copy_from_slice(&s.gid.to_le_bytes());
+    stx[28..30].copy_from_slice(&(s.mode as u16).to_le_bytes());
+    stx[32..40].copy_from_slice(&s.ino.to_le_bytes());
+    stx[40..48].copy_from_slice(&s.size.to_le_bytes());
+    stx[48..56].copy_from_slice(&s.size.div_ceil(512).to_le_bytes());
+    if write_user(pml4, ptr, &stx).is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
 const O_CREAT: u64 = 0x40;
 const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;
@@ -4006,6 +4092,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
         }
     }
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
+    if let Some(ret) = open_sysfs_file(pml4, path, flags) { return ret; }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
         let Some(id) = crate::pty::create_master() else { return ENOMEM as i64 };
         let fd = install_kind(crate::pipe::FD_PTY_MASTER, id, 0, status, ce);
@@ -5125,6 +5212,58 @@ unsafe fn open_proc_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
     })
 }
 
+/// Open one synthetic sysfs object.  Directory symlinks are followed at open
+/// time (like the VFS path walk) unless `O_NOFOLLOW` requests the link itself,
+/// which Linux rejects with `ELOOP`.  Attributes are read-only.
+unsafe fn open_sysfs_file(_pml4: u64, path: &str, flags: u64) -> Option<i64> {
+    if !crate::sysfs::is_sys_path(path) {
+        return None;
+    }
+    let Some(entry) = crate::sysfs::resolve(path) else {
+        return Some(ENOENT as i64);
+    };
+    if flags & O_NOFOLLOW != 0 && crate::sysfs::is_link(entry) {
+        return Some(ELOOP as i64);
+    }
+    let access = (flags as u32) & fdtable::O_ACCMODE;
+    if access != 0 {
+        return Some(EACCES as i64);
+    }
+    if flags & O_DIRECTORY != 0 && !crate::sysfs::is_dir(entry) {
+        return Some(ENOTDIR as i64);
+    }
+    if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
+        return Some(EACCES as i64);
+    }
+    let entry = crate::sysfs::follow(entry);
+    let table = fd_table();
+    if table.is_null() {
+        return Some(ENOMEM as i64);
+    }
+    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let open = fdtable::open_new(
+        crate::sysfs::FD_SYSFS,
+        entry.kind,
+        entry.arg,
+        status,
+    );
+    if open.is_null() {
+        return Some(ENOMEM as i64);
+    }
+    let cloexec = if flags & O_CLOEXEC != 0 {
+        fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    Some(match fdtable::alloc(table, open, cloexec, fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(e) => {
+            fdtable::open_put(open);
+            fd_err(e)
+        }
+    })
+}
+
 fn sys_readlink(r: &LinuxRegs) -> i64 {
     readlink_common(r, AT_FDCWD, r.rdi, r.rsi, r.rdx)
 }
@@ -5160,6 +5299,26 @@ fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size:
         }
         let mut target = [0u8; 512];
         let Some(len) = crate::procfs::link_target(entry, &mut target) else {
+            return ENOENT as i64;
+        };
+        if size == 0 {
+            return EINVAL as i64;
+        }
+        let copy = len.min(size as usize);
+        if unsafe { write_user(pml4, buf_ptr, &target[..copy]) }.is_err() {
+            return EFAULT as i64;
+        }
+        return copy as i64;
+    }
+    if crate::sysfs::is_sys_path(path) {
+        let Some(entry) = crate::sysfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        if !crate::sysfs::is_link(entry) {
+            return EINVAL as i64;
+        }
+        let mut target = [0u8; 128];
+        let Some(len) = crate::sysfs::link_target(entry, &mut target) else {
             return ENOENT as i64;
         };
         if size == 0 {
@@ -5241,6 +5400,12 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
             return ENOENT as i64;
         };
         return unsafe { write_proc_stat(pml4, r.rsi, entry, true) };
+    }
+    if crate::sysfs::is_sys_path(path) {
+        let Some(entry) = crate::sysfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        return unsafe { write_sysfs_stat(pml4, r.rsi, entry, true) };
     }
     let idx = match unsafe { crate::vfs::lookup_result(path) } {
         Ok(i) => i,
@@ -5325,6 +5490,11 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                 crate::procfs::FD_PROCFS => {
                     let entry = crate::procfs::entry_of_open((*open).pipe, (*open).node);
                     let s = crate::procfs::stat(entry, false);
+                    fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
+                }
+                crate::sysfs::FD_SYSFS => {
+                    let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+                    let s = crate::sysfs::stat(entry, false);
                     fill_stat(&mut st, s.mode, s.size, s.ino, s.uid, s.gid, s.nlink);
                 }
                 crate::pipe::FD_FILE => {
@@ -6412,6 +6582,13 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
         let follow = r.r10 & AT_SYMLINK_NOFOLLOW == 0;
         return unsafe { write_proc_stat(pml4, r.rdx, entry, follow) };
     }
+    if crate::sysfs::is_sys_path(path) {
+        let Some(entry) = crate::sysfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        let follow = r.r10 & AT_SYMLINK_NOFOLLOW == 0;
+        return unsafe { write_sysfs_stat(pml4, r.rdx, entry, follow) };
+    }
     let idx = match if r.r10 & AT_SYMLINK_NOFOLLOW != 0 {
         unsafe { crate::vfs::lookup_nofollow_result(path) }
     } else {
@@ -6489,6 +6666,12 @@ unsafe fn access_path(path: &str, want: u8, effective: bool, nofollow: bool) -> 
             return ENOENT as i64;
         };
         return crate::procfs::access(entry, want);
+    }
+    if crate::sysfs::is_sys_path(path) {
+        let Some(entry) = crate::sysfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        return crate::sysfs::access(entry, want);
     }
     let looked = if nofollow {
         crate::vfs::lookup_nofollow_result(path)
@@ -6637,6 +6820,36 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
             0 => 0i64,
             1 => cur as i64,
             2 => 0,
+            _ => {
+                unsafe { fdtable::open_put(open) };
+                return EINVAL as i64;
+            }
+        };
+        let next = base.saturating_add(r.rsi as i64);
+        if next < 0 {
+            unsafe { fdtable::open_put(open) };
+            return EINVAL as i64;
+        }
+        unsafe {
+            (*open).offset = next as u64;
+            fdtable::open_put(open);
+        }
+        return next;
+    }
+    if kind == crate::sysfs::FD_SYSFS {
+        // sysfs attributes advertise a page-sized st_size; directories are
+        // zero-sized but still accept the directory stream offset.
+        let entry = unsafe { crate::sysfs::entry_of_open((*open).pipe, (*open).node) };
+        let size = crate::sysfs::seek_size(entry);
+        let cur = unsafe { (*open).offset };
+        if cur > i64::MAX as u64 || size > i64::MAX as u64 {
+            unsafe { fdtable::open_put(open) };
+            return EINVAL as i64;
+        }
+        let base = match r.rdx {
+            0 => 0i64,
+            1 => cur as i64,
+            2 => size as i64,
             _ => {
                 unsafe { fdtable::open_put(open) };
                 return EINVAL as i64;
@@ -6821,6 +7034,7 @@ fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
             crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
             crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
             crate::procfs::FD_PROCFS => Some((true, false, false)),
+            crate::sysfs::FD_SYSFS => Some((true, false, false)),
             FD_EPOLL => Some((false, false, false)),
             _ => fdtable::open_readiness(open),
         }
@@ -11463,6 +11677,13 @@ fn sys_statx(r: &LinuxRegs) -> i64 {
         let follow = r.rdx & AT_SYMLINK_NOFOLLOW == 0;
         return unsafe { write_proc_statx(pml4, r.r8, entry, follow) };
     }
+    if crate::sysfs::is_sys_path(path) {
+        let Some(entry) = crate::sysfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        let follow = r.rdx & AT_SYMLINK_NOFOLLOW == 0;
+        return unsafe { write_sysfs_statx(pml4, r.r8, entry, follow) };
+    }
     let idx = match if r.rdx & AT_SYMLINK_NOFOLLOW != 0 {
         unsafe { crate::vfs::lookup_nofollow_result(path) }
     } else {
@@ -11889,6 +12110,23 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
             let mut out = [0u8; 4096];
             let limit = cap.min(out.len());
             let (used, next) = match crate::procfs::getdents(entry, (*open).offset, &mut out[..limit]) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            (*open).offset = next;
+            if used == 0 {
+                return 0;
+            }
+            if write_user(pml4, ptr, &out[..used]).is_err() {
+                return EFAULT as i64;
+            }
+            return used as i64;
+        }
+        if (*open).kind == crate::sysfs::FD_SYSFS {
+            let entry = crate::sysfs::entry_of_open((*open).pipe, (*open).node);
+            let mut out = [0u8; 4096];
+            let limit = cap.min(out.len());
+            let (used, next) = match crate::sysfs::getdents(entry, (*open).offset, &mut out[..limit]) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
