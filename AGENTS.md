@@ -78,6 +78,12 @@ The user's explicit steering for this repository:
   `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
   Boa, DOM or DRM; run the matching target for the subsystem you changed.
+- In a fresh worktree, run `tools/worktree-seed.sh /tmp/ferrum-<stream>` to
+  reuse `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and
+  `hostfs/target` instead of rebuilding them.  Test workdirs default to
+  `/dev/shm` via `TEST_TMPDIR`; `tools/qemu-slots/qemu-system-x86_64` admits at
+  most `QEMU_SLOTS` (default `nproc`) TCG guests and adds `tb-size=256`, which
+  measured 26.38 s -> 18.47 s boot-to-shell.  See `docs/TEST_PERFORMANCE.md`.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
   and inject the 3.05 MiB `/disk/bin/js` runtime into FerrumFS; they are not
   part of the embedded initrd. The engine build needs the Rust `rust-src`
