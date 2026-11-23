@@ -142,7 +142,7 @@ def main() -> int:
             if "SHELL SELFTEST OK" not in out:
                 failures.append("native sh --selftest did not report OK")
 
-            scripts = ["builtins", "parse", "expand", "redir", "heredoc", "status", "cwd", "control", "source"]
+            scripts = ["builtins", "parse", "expand", "redir", "heredoc", "status", "cwd", "control", "source", "features"]
             for name in scripts:
                 nout = normalize(q.run(f"run /bin/sh /disk/shell/{name}.sh", timeout=600))
                 transcript.append(nout)
@@ -200,6 +200,20 @@ def main() -> int:
                  ["1  echo one", "2  echo two", "3  history"], 0),
                 ("export PS1=\"\\\\w\\\\$ \"; printf \"exit\\n\" | /bin/sh -i",
                  ["~# "], 0),
+                ("trap 'echo trap-ran' EXIT; echo before",
+                 ["before", "trap-ran"], 0),
+                ("trap 'echo trap-exit' EXIT; exit 7",
+                 ["trap-exit"], 7),
+                ("readonly R=one; R=two; echo unreachable",
+                 ["is read only"], 2),
+                ("readonly R=one; unset R; echo unreachable",
+                 ["is read only"], 2),
+                ("alias echo='echo ALIAS'; type -a echo; unalias echo",
+                 ["echo is an alias for 'echo ALIAS'", "echo is a shell builtin"], 0),
+                ("hash /bin/shtool; hash; hash -r; hash",
+                 ["/bin/shtool /bin/shtool"], 0),
+                ("cd /disk; pushd /; dirs; popd; pwd",
+                 ["/ /disk", "/disk"], 0),
             ]
             for script, needles, want in native_cases:
                 cmd = "run /bin/sh -c '" + script.replace("'", "'\\''") + "'"
@@ -212,6 +226,8 @@ def main() -> int:
                 got = exit_status(out, "native")
                 if got != want:
                     failures.append(f"native case {script!r}: status {got} != {want}")
+                if "unreachable" in out:
+                    failures.append(f"native case {script!r}: readonly error did not stop the script")
 
             q.send("shutdown")
             time.sleep(1)

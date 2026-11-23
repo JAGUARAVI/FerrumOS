@@ -1,51 +1,67 @@
 # Native package manager (`pkg`) and the `.fpkg` format
 
-`pkg` is a native FerrumOS user program (`/bin/pkg`) that installs, lists,
-inspects, verifies and removes **local package files**.  It uses only the
-native syscall ABI (`open`/`read`/`write`/`mkdir`/`unlink`/`rename`/`stat`/
-`readlink`/`chmod`) and the VFS, so it works on a writable FerrumFS mount and
-on any other writable VFS root.
+`pkg` is a native FerrumOS user program (`/bin/pkg`) that installs, upgrades,
+downgrades, reinstalls, lists, inspects, verifies, audits and removes **local
+package files**.  It uses only the native syscall ABI (`open`/`read`/`write`/
+`mkdir`/`unlink`/`rename`/`stat`/`readlink`/`chmod`) and the VFS, so it works
+on FFS2, FerrumFS1 and any other writable VFS root.
 
 This is a small, honest package tool, not apt/rpm/dpkg parity.  There is **no
 network access, repository, fetch, signature, trust model, compression,
-dependency solver, upgrade, rollback, ownership/ACL enforcement, install
-script or hook** in this milestone.  Packages are local files; installation
-mutates the filesystem from userland only.
+dependency solver, version constraints, install script or hook**.  Packages
+are local files; installation mutates the filesystem from userland only.
+Version ordering and upgrade/downgrade/rollback *are* implemented and tested.
 
 ## CLI
 
 ```text
-pkg install FILE [--root DIR] [--force]
+pkg install FILE [--root DIR] [--force] [--upgrade|--reinstall|--downgrade]
+pkg upgrade FILE [--root DIR] [--force]
+pkg reinstall FILE [--root DIR] [--force]
+pkg downgrade FILE [--root DIR] [--force]
 pkg list [--root DIR]
 pkg info NAME [--root DIR]
 pkg verify NAME [--root DIR]
+pkg check [--root DIR]
 pkg remove NAME [--root DIR]
 pkg help
 ```
 
 * The default root is `/disk`.  `--root DIR` selects a test or alternate root.
   It must be an absolute, normalized path (no `.`/`..` components).
-* `pkg install` validates the entire package before creating the root, the
-  database or any target file.  It then stages payloads under the package
-  database, writes files through per-file temporary names plus `rename`, and
-  commits the manifest last.  A failure during commit triggers a best-effort
-  rollback of files and directories created by this install.  `--force`
-  overwrites an **untracked regular file**; it never replaces a directory or a
-  symbolic link, and it never allows taking a file owned by another installed
-  package.
-* `pkg remove NAME` refuses while another installed manifest lists `NAME` as a
-  dependency.  Missing files are skipped (reported in the summary) and paths
-  that are now directories are left alone; the manifest is removed last, so an
-  interrupted removal leaves a manifest that can be retried.
+* `pkg install FILE` rejects a package whose name is already installed and
+  tells the user which explicit mode to use.
+* `pkg upgrade FILE` (or `install --upgrade`) requires the candidate version
+  to be **strictly greater** than the installed version.  An equal version
+  says `use --reinstall`; a lower version says `use --downgrade`.
+* `pkg reinstall FILE` (or `install --reinstall`) requires the candidate
+  version to be **equal** to the installed version.  It rewrites every file
+  from the candidate, so a same-version package with different bytes is
+  observable and is not a no-op.
+* `pkg downgrade FILE` (or `install --downgrade`) requires a **strictly
+  lower** candidate version.  This is the package-level rollback path: the
+  previously built `.fpkg` restores the old files and manifest transactionally.
+  `pkg upgrade FILE` on a package that is not installed is a normal fresh
+  install; `--reinstall`/`--downgrade` on an absent package exit 6.
+* `--force` only permits overwriting an **untracked regular file**.  It never
+  replaces a directory or symbolic link, never permits taking a file owned by
+  another installed package, and never bypasses a version check.
+* `pkg remove NAME` refuses while another installed manifest lists `NAME` as
+  a dependency.  Missing files are skipped (reported in the summary) and paths
+  that are now directories are left alone.
 * `pkg verify NAME` re-reads every installed file, checks its size and
-  CRC-32C, and exits non-zero on any mismatch.  It is an extra diagnostic, not
-  a signature check.
-* `pkg list` shows `name version files=N deps=N` for each package in the
-  database.  The native `readdir` syscall returns at most 32 entries per
-  directory and has no offset, so this database is deliberately capped at 31
-  installed manifests and `pkg install` refuses to add the 32nd package.
-  Production package sets need a paged directory API or a richer database;
-  that is a known limitation, not a hidden one.
+  CRC-32C, and exits non-zero on any mismatch.
+* `pkg check` audits the **whole database against the filesystem**: every
+  manifest is parsed and name-checked, duplicate ownership is rejected, every
+  recorded file is read and CRC-checked, every recorded directory exists, and
+  stale `.txn-*`/`.stage-*`/`.tmp-*` transaction names are reported as
+  inconsistent.  It is read-only and prints
+  `pkg: check OK packages=N files=N bytes=N`.
+* `pkg list` shows `name version files=N deps=N` for each package.
+* `--fault POINT[:N]` is a **test-only fault injector** used by
+  `tests/pkg/pkg_test.py` to prove rollback (`backup`, `install`, `manifest`,
+  `unlink`, `remove-manifest`).  It deliberately fails after the chosen point;
+  it is not a feature and cannot fabricate success.
 
 Exit statuses:
 
@@ -53,14 +69,35 @@ Exit statuses:
 | ---: | --- |
 | 0 | success |
 | 1 | command-line usage / invalid name or root |
-| 2 | package rejected (format, CRC, size, truncation, path) or I/O failure |
+| 2 | package rejected (format, CRC, size, truncation, path), I/O failure, or injected fault |
 | 3 | a declared dependency is not installed |
-| 4 | conflict: already installed, cross-package file, directory, symlink or untracked file without `--force` |
-| 5 | installed database is inconsistent, or removal would break a dependency, or verification failed |
+| 4 | conflict: already installed, version-mode mismatch, cross-package file, directory, symlink or untracked file without `--force` |
+| 5 | installed database is inconsistent, removal would break a dependency, stale transaction state or verification failed |
 | 6 | the named package is not installed |
 
 Errors are printed to stderr as `pkg: ...`; normal summaries go to stdout.
 The kernel shell's `run:` line is the authoritative exit status.
+
+## Version ordering
+
+The format carries versions as opaque strings.  `--upgrade`/`--downgrade`/
+`--reinstall` need a total order, so `pkg` implements and tests this exact
+rule (also implemented in `tests/pkg/fpkg.py` for fixture self-checks):
+
+1. Split both versions into maximal runs of ASCII digits and maximal runs of
+   non-digits.
+2. Compare aligned runs.  Two numeric runs compare numerically: leading
+   zeroes are ignored, a longer significant run wins, then byte order.
+   Two non-numeric runs compare bytewise.
+3. When one aligned run is numeric and the other is not, the numeric run is
+   greater when the runs begin at the same position.
+4. An exhausted version sorts before one with more runs (`1.0 < 1.0.0`,
+   `1.0.0 < 1.0.0a`).
+
+Examples: `1.0.10 > 1.0.9`, `2.0.0 > 1.99.99`, `1.01 == 1.1`.  This is not
+dpkg/rpm semantics: there are no epochs, revisions, `~`, architecture
+qualifiers or distribution-specific special cases, and the `.fpkg` grammar
+does not allow those characters anyway.
 
 ## `.fpkg` wire format (version 1)
 
@@ -105,7 +142,7 @@ Limits and validation (version 1):
 | item | limit / rule |
 | --- | --- |
 | package name | 1..48 bytes, `[a-z0-9][a-z0-9._+-]*` |
-| version | 1..32 bytes, `[A-Za-z0-9][A-Za-z0-9._+-]*`; opaque string, no ordering |
+| version | 1..32 bytes, `[A-Za-z0-9][A-Za-z0-9._+-]*`; ordered by the rule above |
 | description | 0..256 printable ASCII bytes (including space, excluding newline/control) |
 | dependencies | 0..16 names, each a valid package name; no version constraints |
 | entries | 0..128 |
@@ -142,30 +179,67 @@ payloads starts:
 The host-side reference builder used by the tests is
 `tests/pkg/fpkg.py`; `docs` and that file must be changed together.
 
-## Installing
+## Transactions: install, upgrade, downgrade and reinstall
 
-1. Parse the package once with no writes: magic, version, flags, bounded
-   name/version/description/deps/entries, path safety, duplicate paths,
-   per-entry and total sizes, then every payload's length and CRC-32C.
-2. Refuse if `<root>/var/lib/pkg/<name>.manifest` already exists, if the
-   database is at its cap, or if any dependency has no readable manifest.
-   This is a direct presence check, not a recursive solver or a verification
-   of the dependency's files.
-3. Preflight every target: reject a final symlink, a symbolic-link parent, an
-   existing directory, a path owned by another manifest, or an untracked file
-   unless `--force` is explicit.
-4. Create the root and `<root>/var/lib/pkg/.stage-<pid>/`, then stream the
-   package a second time into flat staging files, rechecking size and CRC.
-5. For each entry, create missing parent directories (recording only
-   directories this install created), rename the staged file to its final
-   path, and apply the mode with `chmod`.
-6. Write the manifest to a temporary name and `rename` it into place.  Remove
-   the staging directory.
+Every operation uses one transaction directory:
 
-`--force` overwrites untracked regular files without a backup; a later failure
-cannot restore their old bytes.  Cross-package ownership conflicts are never forced.
-Installing the same name/version again is refused; there is no upgrade logic,
-so the user must `pkg remove` first.
+```text
+<root>/var/lib/pkg/.txn-<pid>/
+    f<N>          new payloads staged from the candidate (streamed + CRC-checked)
+    b<N>          byte backup of an installed file replaced by new entry N
+    o<N>          byte backup of an obsolete file from old entry N
+    manifest      pending new manifest (renamed into place last)
+    old.manifest  copy of the manifest being replaced
+```
+
+1. Parse the package once with **no writes**: magic, version, flags, bounded
+   fields, path safety, duplicate paths, sizes, then every payload length and
+   CRC-32C.
+2. Read the installed manifest if present and enforce the explicit version
+   mode.  The candidate name must match the installed name.
+3. Check every candidate dependency against readable installed manifests.  A
+   self-dependency is satisfied only when the package is already installed
+   (the upgrade case).  There is no solver and no version constraint.
+4. Preflight every target before creating the root, database or transaction:
+   reject final symlinks, symbolic-link parents, existing directories, files
+   owned by a different package, and untracked files unless `--force`.
+   Files owned by the same package are legitimate replacement targets.
+5. Preflight files the old version owned but the candidate drops: still
+   owned by this package, not a symlink, not a directory.  Refuse before
+   writing rather than deleting somebody else's data.
+6. Create the transaction, stream the candidate a second time into `f<N>`
+   (rechecking length and CRC), copy the old manifest to `old.manifest`, and
+   carry forward old recorded directories that the candidate still uses.
+7. **Back up** every installed file the transaction will replace (`b<N>`) and
+   every obsolete old file (`o<N>`) before changing the tree.  A failed
+   backup therefore leaves the installed files untouched.
+8. Install each staged file with `rename` (parent directories are created and
+   recorded) and apply its mode with `chmod`.
+9. Remove files that only the old version shipped.  Their bytes remain in
+   `o<N>` until the manifest commit.
+10. Write the new manifest to `manifest`, then `rename` it over the installed
+    manifest.  On a VFS whose rename cannot replace, the documented
+    unlink+rename fallback is used and the saved old manifest is restored if
+    the second rename fails.
+11. Only after a successful manifest commit are obsolete recorded
+    directories removed (`rmdir`; non-empty directories stay) and the
+    transaction directory deleted.
+
+Any failure after step 6 calls the rollback path:
+
+* every replaced file is restored from `b<N>` (mode from the old manifest),
+* every committed new file without a backup is unlinked,
+* every obsolete file that was already removed is restored from `o<N>`,
+* directories created by this transaction are removed deepest-first,
+* the saved old manifest is renamed back if it was replaced,
+* the transaction directory is deleted.
+
+A fresh install rolls back to "nothing installed"; an upgrade, downgrade or
+reinstall rolls back to the previous version's exact bytes and manifest.
+
+`--force` overwrites untracked regular files; their bytes are backed up too,
+but the VFS stat ABI does not expose the original mode, so a rollback restores
+those bytes with the default mode.  This is documented, not hidden.
 
 ## Database and manifest
 
@@ -173,8 +247,7 @@ The database is a directory, not a binary registry:
 
 ```text
 <root>/var/lib/pkg/<name>.manifest
-<root>/var/lib/pkg/.stage-<pid>/f<N>      transient install staging
-<root>/var/lib/pkg/.tmp-<pid>.manifest    transient manifest temp
+<root>/var/lib/pkg/.txn-<pid>/...           transient transaction
 ```
 
 A manifest is deterministic ASCII, at most 64 KiB:
@@ -197,15 +270,33 @@ dir etc
 
 `mode` is octal without a leading zero, `size` decimal, CRC-32C is exactly
 eight lowercase hex digits, and paths are the validated relative package
-paths (no spaces).  `dir` lines list only directories created by that install,
-in creation order; removal walks them in reverse and only `rmdir`s empty
-directories.  There are no timestamps, install reasons, file ownership records,
+paths (no spaces).  `dir` lines list only directories created by that
+install/upgrade, in creation order; removal walks them in reverse and only
+`rmdir`s empty directories.  An upgrade carries forward old recorded
+directories that the new file set still uses, so a later remove still cleans
+them.  There are no timestamps, install reasons, file ownership records,
 scripts or signatures.
 
-`pkg list` ignores staging/temp names and non-`.manifest` entries.  A
+`pkg list`/`check` ignore transaction names and non-`.manifest` entries.  A
 `.manifest` whose stem is not a valid package name is ignored; a readable
 manifest with bad contents makes `list`/ownership/dependency scans fail with
 status 5 rather than guessing.
+
+Removal is also transactional:
+
+1. read and name-check the manifest, refuse while a dependent exists;
+2. validate every recorded path (no symlink parent, not a symlink, directory
+   entries are reported and skipped);
+3. copy every present file into `b<N>` before unlinking the first one;
+4. unlink the files (a failure or injected fault restores all already
+   removed files from the backups);
+5. unlink the manifest last (a failure restores every file);
+6. remove recorded directories deepest-first and delete the transaction.
+
+An interrupted removal leaves a manifest that can be retried: files already
+gone are counted as missing and the operation completes.  There is no
+crash-recovery journal; `pkg check` reports any resulting mismatch instead of
+pretending the database is consistent.
 
 ## Security checks and their limits
 
@@ -217,16 +308,19 @@ Implemented checks:
   spaces/backslashes/NUL and duplicate entries are rejected;
 * the package database path `var/lib/pkg/...` is reserved and cannot be
   installed by a package;
-* every payload size and CRC-32C is verified twice (validation pass and staging
-  pass) before the target tree is touched;
+* every payload size and CRC-32C is verified twice (validation pass and
+  staging pass) before the target tree is touched;
 * an existing target is not overwritten unless it is untracked and `--force`
-  was supplied; files owned by another manifest always conflict;
+  was supplied; files owned by another manifest always conflict, while files
+  owned by the same package are backed up and replaced;
 * parent components are checked with `readlink` and symbolic links are
   refused; existing directories at a file target are refused;
 * removal only touches paths recorded in the manifest, revalidates them, and
   refuses to follow a symbolic-link parent;
 * removal is refused while an installed manifest declares the package as a
-  dependency.
+  dependency;
+* `pkg check` verifies every manifest, every payload CRC, recorded
+  directories, exact duplicate ownership and absent stale transactions.
 
 The honest gaps:
 
@@ -236,55 +330,73 @@ The honest gaps:
   for a symlink between the check and the write is not fully excluded.  This
   is not a multi-user security boundary yet.
 * FerrumFS1's `rename` path replaces an existing destination by removing it
-  first (the kernel documents this non-atomic edge); the memfs-only fallback
-  under `--force` similarly unlinks then renames.  The temp+rename sequence is
-  the atomic intent, not a crash-durability guarantee.  There is no `fsync`
-  in the native package ABI and no journal.
+  first (the kernel documents this non-atomic edge); the memfs fallback
+  similarly unlinks then renames.  The temp+rename sequence is the atomic
+  intent, not a crash-durability guarantee.  There is no `fsync` in the
+  native package ABI and no journal.
 * There is no package signature, hash-of-hashes, transparency log or trust
   root.  A `.fpkg` file is trusted exactly as much as the user who supplied it.
-* There is no database lock; two concurrent `pkg install` runs can race.
+* There is no database lock; two concurrent `pkg` runs can race.
   Single-user, single-shell test usage is the supported scope.
-* The 32-entry `readdir` window caps the database at 31 installed packages.
-  There is no paging API.
+* The 32-entry `readdir` window caps the database at 31 installed manifests
+  and `pkg install` refuses to add the 32nd package.  There is no paging API.
+* Backup copies live in the same filesystem as the installed tree, so an
+  upgrade temporarily needs free space for the new payload plus backups.
+* Removing an untracked file with `--force` is not possible to undo with the
+  original mode because the native `stat` ABI does not return mode bits.
 
 ## Tests and evidence
-
-Host build:
 
 ```sh
 make test-pkg
 ```
 
-`tests/pkg/pkg_test.py`:
+`tests/pkg/pkg_test.py` runs the same guest matrix against **two data
+partitions**:
 
-* builds `libdemo` and `demo` plus negative fixtures with `tests/pkg/fpkg.py`
-  (bad CRC, `../` traversal, absolute path, truncated payload/trailer,
-  duplicate path, oversized 9 MiB claim, reserved `var/lib/pkg` path,
-  cross-package file ownership, missing dependency);
-* injects the freshly built `pkg.elf` as FerrumFS `/bin/pkg` (guest
-  `/disk/bin/pkg`) and `/pkg/*.fpkg` into a disposable 384 MiB FerrumFS image,
+* `ffs2/bios` and `ffs2/uefi`: the default FerrumFS2 format, created with
+  `tools/mkffs2.py`, checked with the independent `ffs2-fsck`, `ffs2-read`
+  and `ffs2-write` host tools;
+* `ffs1/bios` and `ffs1/uefi`: the retained FerrumFS1 fixture, checked with
+  `hostfs --check`.
+
+For each backend/mode the test:
+
+* builds `.fpkg` fixtures with `tests/pkg/fpkg.py` (bad CRC, `../`
+  traversal, absolute path, truncated payload/trailer, duplicate path,
+  oversized 9 MiB claim, reserved `var/lib/pkg` path, cross-package file
+  ownership, missing dependency, demo 1.0.0/1.1.0/1.2.0/0.9.0, a same-name
+  same-version reinstall payload, libdemo 1.0.0/2.0.0);
+* injects `/bin/pkg` and `/pkg/*.fpkg` into a disposable 384 MiB partition,
   then wraps it in a 512 MiB BIOS+UEFI hybrid disk;
-* boots BIOS and UEFI sequentially (QEMU `q35`, TCG on this host);
 * on boot 1 proves every bad package exits non-zero before creating the test
-  root; installs `libdemo`, proves an untracked file is protected without
-  `--force`, installs `demo` with `--force`, checks `list`, `info`, `verify`,
-  exact `cat` bytes, guest `stat` modes (`0o100755`, `0o100600`, `0o100644`),
-  and the generated manifest line by line;
-* shuts down, extracts the FerrumFS partition, runs `hostfs --check`, and
-  independently compares the four installed payloads and both manifests;
-* reboots the same image, verifies persistence, refuses to remove `libdemo`
-  while `demo` depends on it, removes both, and proves every file/manifest is
-  gone and `pkg list` is empty;
-* extracts again, runs `hostfs --check`, and proves no installed path or
-  escape path exists on disk.
+  root; installs `libdemo` and `demo`; proves an untracked file is protected
+  without `--force` and cross-package ownership is refused even with
+  `--force`; proves install-over-installed, equal-version `--upgrade`,
+  mismatched `--reinstall`, upward `--downgrade` and absent-package
+  `--reinstall` fail with the documented status; upgrades 1.0.0 -> 1.1.0,
+  downgrades to 0.9.0, upgrades again, downgrades to 1.0.0 with the
+  reinstall fixture and reinstalls the same version with changed bytes;
+  upgrades libdemo 1.0.0 -> 2.0.0 under a live dependent; injects failures at
+  the backup, install and manifest-commit points and proves `pkg verify` and
+  exact `cat` bytes still report the previous version; upgrades to 1.2.0;
+  injects remove failures at the unlink and manifest points and proves the
+  package is still complete; runs `pkg check` at every stable point and
+  checks exact file modes (`0o100755`, `0o100600`, `0o100640`) and the final
+  manifest line by line;
+* shuts down, extracts the partition, runs the independent checker, and
+  compares every installed payload and both manifests byte-for-byte;
+* reboots the same image, verifies persistence and `pkg check`, removes
+  `demo` then `libdemo`, proves every file, recorded directory and manifest is
+  gone and `pkg check` is clean at `packages=0`, and that the pre-existing
+  untracked directory survived;
+* extracts again, checks the filesystem and proves no installed path or
+  escape path remains.
 
-The test is a **local-file** test.  It installs into a FerrumFS1 root and
-checks it with the host FerrumFS checker.  `pkg` itself is VFS-only and uses no
-FerrumFS1-specific operation, so an FFS2 root is expected to work through the
-same mount table, but FFS2 installation is not exercised by this gate.  The
-test does not and cannot prove a remote repository, signature verification,
-upgrade/rollback, ACL behavior, multi-user isolation, crash consistency or
-apt/rpm compatibility, because none of those are implemented.
+The test does not and cannot prove a remote repository, signature
+verification, ACL behavior, multi-user isolation, crash-durability beyond the
+documented transaction rollback, dependency version constraints or apt/rpm
+compatibility, because none of those are implemented.
 
 ## Explicit non-claims
 
@@ -295,14 +407,14 @@ This milestone does **not** provide:
 * signatures, keys, a trust root, checksum distribution, reproducible-build
   attestation or sandboxing;
 * compression or archive dictionaries;
-* a dependency solver, version constraints, virtual packages, conflicts
-  beyond exact file ownership, upgrades, downgrades, downgrade protection,
-  rollback or transactional multi-package installs;
+* a dependency solver, version constraints in the format, virtual packages,
+  conflicts beyond file ownership, multi-package atomic transactions,
+  automatic dependency upgrades or apt/rpm/dpkg/pacman/Nix parity;
 * ownership/ACL/xattr/quota/setuid policy; file modes are set only where the
   underlying filesystem persists them (FerrumFS1/FFS2 do; FAT32 does not);
 * pre/post-install scripts, hooks, triggers or maintainer scripts;
-* parallel installs, database locking or crash recovery;
-* apt, dpkg, rpm, pacman or Nix parity.
+* parallel installs, database locking or crash-recovery journals;
+* more than 31 installed manifests (native `readdir` window).
 
 Packages are local files and installs are userland-only: the kernel is not
 modified, and nothing here makes untrusted packages safe to install.

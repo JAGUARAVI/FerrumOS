@@ -1,25 +1,40 @@
 #!/usr/bin/env python3
-"""Native `pkg` end-to-end test (BIOS + UEFI).
+"""Native `pkg` end-to-end test: format, transactions, upgrades, FFS2.
 
 The test builds small `.fpkg` fixtures on the host, injects them into a
-disposable FerrumFS image together with the freshly built `pkg.elf` (guest
-path `/disk/bin/pkg`), boots both firmware paths, and drives the native shell:
+disposable image together with the freshly built `pkg.elf` (guest path
+`/disk/bin/pkg`), boots both firmware paths, and drives the native shell.
 
+Filesystems:
+  * `ffs2` runs the full matrix on a real FerrumFS2 data partition (the
+    default `/disk` format) and checks it with the independent `fsck.ffs2`,
+    `ffs2-read` and `ffs2-write` host tools;
+  * `ffs1` runs the same full matrix on the retained FerrumFS1 fixture and
+    checks it with `hostfs`.
+
+Guest matrix per backend:
   boot 1  reject bad CRC / traversal / absolute path / truncation / duplicate
           / oversized / reserved-database-path / missing-dependency packages;
           install a dependency and a package that uses it; prove an untracked
-          file is protected without `--force` and that cross-package ownership
-          is refused even with `--force`; list/info/verify; check exact bytes,
-          modes and manifest;
-  host    extract the FerrumFS partition, run hostfs --check, compare the
-          installed bytes and the generated manifest independently;
-  boot 2  verify persistence, refuse removal while a dependent exists, remove
-          both packages, prove every installed file and manifest is gone;
-  host    extract again, hostfs --check, prove the package tree is absent and
-          the database is empty.
+          file is protected without `--force`; prove cross-package ownership
+          is refused even with `--force`; reject install-over-installed,
+          mismatched `--reinstall`, upward `--downgrade`, downward
+          `--upgrade` and same-version `--upgrade`; upgrade, downgrade,
+          reinstall and downgrade again with exact byte/mode checks; upgrade a
+          dependency under a live dependent; inject failures at the backup,
+          install and manifest commit points and prove rollback restores the
+          previous version and manifest; inject remove failures and prove the
+          package is still complete; then upgrade to the final version and
+          run `pkg check` (database vs filesystem) at every stable point;
+  host    extract the partition, run the independent fsck/checker, compare
+          every installed payload and both generated manifests;
+  boot 2  verify persistence, remove both packages, prove every installed
+          file, recorded directory and manifest is gone and `pkg check` is
+          clean at packages=0;
+  host    extract again, fsck/check, prove the package tree is absent.
 
 QEMU runs sequentially (TCG on this host).  Evidence is written to
-build/pkg-test.log and build/pkg-<mode>.log.
+build/pkg-test.log and build/pkg-<backend>-<mode>.log.
 """
 
 from __future__ import annotations
@@ -39,13 +54,17 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 BIOS_IMAGE = os.path.join(BUILD, "ferrum-bios.img")
 UEFI_IMAGE = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS1_BASE = os.path.join(BUILD, "ferrumfs.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 PKG_ELF = os.path.join(BUILD, "user", "pkg.elf")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
+FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
+FFS2_FSCK = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-fsck")
+MKFFS2 = os.path.join(ROOT, "tools", "mkffs2.py")
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 LOG = os.path.join(BUILD, "pkg-test.log")
@@ -60,12 +79,35 @@ sys.path.insert(0, HERE)
 import fpkg  # noqa: E402
 
 TARGET_ROOT = "/disk/pkgtest"
-INSTALLED = [
-    ("/pkgtest/lib/libdemo.txt", b"libdemo-1.0.0\n"),
-    ("/pkgtest/bin/demo", b"#!/bin/fake\npkg-demo-v1\n"),
-    ("/pkgtest/etc/demo.conf", b"mode=600\nowner=ferrum\n"),
-    ("/pkgtest/share/demo/readme.txt", b"fpkg-readme-exact\nsecond-line\n"),
-]
+
+DEMO_V1 = {
+    "/pkgtest/bin/demo": b"#!/bin/fake\npkg-demo-v1\n",
+    "/pkgtest/etc/demo.conf": b"mode=600\nowner=ferrum\n",
+    "/pkgtest/share/demo/readme.txt": b"fpkg-readme-exact\nsecond-line\n",
+}
+DEMO_V09 = {
+    "/pkgtest/bin/demo": b"#!/bin/fake\npkg-demo-v09\n",
+    "/pkgtest/etc/demo.conf": b"mode=600\nrelease=0.9.0\n",
+    "/pkgtest/share/demo/readme.txt": b"downgrade-readme\n",
+}
+DEMO_V11 = {
+    "/pkgtest/bin/demo": b"#!/bin/fake\npkg-demo-v11\n",
+    "/pkgtest/etc/demo.conf": b"mode=600\nrelease=1.1.0\n",
+    "/pkgtest/share/demo/feature.txt": b"upgrade-adds-file\n",
+}
+DEMO_V12 = {
+    "/pkgtest/bin/demo": b"#!/bin/fake\npkg-demo-v12\n",
+    "/pkgtest/etc/demo.conf": b"mode=600\nrelease=1.2.0\n",
+    "/pkgtest/share/demo/feature.txt": b"upgrade-adds-file-12\n",
+    "/pkgtest/share/demo/extra.txt": b"v12-extra\n",
+}
+DEMO_REINSTALL = {
+    "/pkgtest/bin/demo": b"#!/bin/fake\npkg-demo-reinstalled\n",
+    "/pkgtest/etc/demo.conf": b"mode=600\nreinstalled=yes\n",
+    "/pkgtest/share/demo/readme.txt": b"reinstalled-readme\n",
+}
+LIB_V1 = {"/pkgtest/lib/libdemo.txt": b"libdemo-1.0.0\n"}
+LIB_V2 = {"/pkgtest/lib/libdemo.txt": b"libdemo-2.0.0\n"}
 
 
 def strip(data: bytes) -> str:
@@ -118,12 +160,12 @@ def extract_fs(image: str, out: str) -> None:
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+    return subprocess.run(cmd, capture_output=True, **kw)
 
 
 class Qemu:
-    def __init__(self, image: str, mode: str):
-        self.dir = tempfile.mkdtemp(prefix=f"ferrum-pkg-{mode}-")
+    def __init__(self, image: str, mode: str, tag: str):
+        self.dir = tempfile.mkdtemp(prefix=f"ferrum-pkg-{tag}-{mode}-")
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.image = image
         self.mode = mode
@@ -283,10 +325,20 @@ class Fixtures:
         self.dir = os.path.join(work, "fixtures")
         os.makedirs(self.dir, exist_ok=True)
         self.valid = fpkg.valid_package()
+        self.v11 = fpkg.valid_package_v11()
+        self.v12 = fpkg.valid_package_v12()
+        self.v09 = fpkg.valid_package_v09()
+        self.reinstall = fpkg.reinstall_package()
         self.lib = fpkg.lib_package()
+        self.lib2 = fpkg.lib_package_v2()
         self.files = {
             "demo": self.valid.build(),
+            "demo11": self.v11.build(),
+            "demo12": self.v12.build(),
+            "demo09": self.v09.build(),
+            "demo-reinstall": self.reinstall.build(),
             "libdemo": self.lib.build(),
+            "libdemo2": self.lib2.build(),
         }
         bad = fpkg.Package(
             name="badcrc", version="1.0.0",
@@ -347,42 +399,181 @@ class Fixtures:
                 f.write(data)
 
 
-def build_disk(work: str, fixtures: Fixtures) -> str:
-    for path in (FS_BASE, KERNEL, STAGE1, STAGE2, ESP, PKG_ELF, HOSTFS):
+def build_disk(work: str, fixtures: Fixtures, backend: str) -> str:
+    for path in (FS1_BASE, KERNEL, STAGE1, STAGE2, ESP, PKG_ELF, HOSTFS):
         if not os.path.exists(path):
             raise RuntimeError(f"missing build artifact {path}; run `make` / `make hostfs`")
-    fs = os.path.join(work, "ferrumfs-pkg.img")
-    sparse_copy(FS_BASE, fs)
     puts = [(PKG_ELF, "/bin/pkg")]
     for name in fixtures.files:
         puts.append((os.path.join(fixtures.dir, f"{name}.fpkg"), f"/pkg/{name}.fpkg"))
-    for host, guest in puts:
-        r = run([HOSTFS, "--image", fs, "--put", host, guest])
+
+    if backend == "ffs1":
+        fs = os.path.join(work, "ferrumfs-pkg.img")
+        sparse_copy(FS1_BASE, fs)
+        for host, guest in puts:
+            r = run([HOSTFS, "--image", fs, "--put", host, guest])
+            if r.returncode != 0:
+                raise RuntimeError(
+                    f"hostfs --put {guest}: {r.stdout.decode(errors='replace')}"
+                    f"{r.stderr.decode(errors='replace')}"
+                )
+    elif backend == "ffs2":
+        if not os.path.exists(MKFFS2):
+            raise RuntimeError(f"missing {MKFFS2}")
+        fs = os.path.join(work, "ffs2-pkg.img")
+        cmd = [sys.executable, MKFFS2, "--out", fs, "--size-mb", "384",
+               "--label", "FERRUM"]
+        for host, guest in puts:
+            cmd += ["--put", host, guest]
+        r = run(cmd)
         if r.returncode != 0:
-            raise RuntimeError(f"hostfs --put {guest}: {r.stdout}{r.stderr}")
-    disk = os.path.join(work, "disk-pkg.img")
+            raise RuntimeError(
+                f"mkffs2.py: {r.stdout.decode(errors='replace')}"
+                f"{r.stderr.decode(errors='replace')}"
+            )
+    else:
+        raise RuntimeError(f"unknown backend {backend}")
+
+    disk = os.path.join(work, f"disk-pkg-{backend}.img")
     r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
              "--stage1", STAGE1, "--stage2", STAGE2, "--kernel", KERNEL,
              "--efi", ESP, "--fs", fs, "--out", disk, "--size-mb", "512"])
     if r.returncode != 0:
-        raise RuntimeError(f"mkdisk.py failed: {r.stdout}{r.stderr}")
+        raise RuntimeError(
+            f"mkdisk.py failed: {r.stdout.decode(errors='replace')}"
+            f"{r.stderr.decode(errors='replace')}"
+        )
     r = run([sys.executable, os.path.join(ROOT, "tests", "net", "fix_layout.py"),
              "--image", disk, "--kernel", KERNEL, "--esp", ESP, "--size-mb", "512"])
     if r.returncode != 0:
-        raise RuntimeError(f"fix_layout.py failed: {r.stdout}{r.stderr}")
+        raise RuntimeError(
+            f"fix_layout.py failed: {r.stdout.decode(errors='replace')}"
+            f"{r.stderr.decode(errors='replace')}"
+        )
     return disk
 
+
+# ---------------------------------------------------------------------------
+# host-side independent verification
+# ---------------------------------------------------------------------------
+
+def host_get(backend: str, raw: str, guest: str, out: str) -> bytes | None:
+    if backend == "ffs1":
+        r = run([HOSTFS, "--image", raw, "--get", guest, out])
+        if r.returncode != 0:
+            return None
+        with open(out, "rb") as f:
+            return f.read()
+    r = run([FFS2_READ, "--image", raw, "cat", guest])
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def host_dir_exists(backend: str, raw: str, guest: str) -> bool:
+    if backend == "ffs1":
+        r = run([HOSTFS, "--image", raw])
+        if r.returncode != 0:
+            return False
+        tree = r.stdout.decode("utf-8", "replace")
+        return f"{guest.rstrip('/')}/" in tree
+    r = run([FFS2_READ, "--image", raw, "ls", guest])
+    return r.returncode == 0
+
+
+def host_check(report: Report, backend: str, raw: str, label: str):
+    if backend == "ffs1":
+        r = run([HOSTFS, "--image", raw, "--check"])
+        text = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+        if r.returncode != 0 or not re.search(r"\bPASS\b", text):
+            report.fail(f"{backend}: hostfs --check {label} failed:\n{text}")
+        else:
+            report.note(f"{backend}: hostfs --check PASS {label}")
+    else:
+        r = run([FFS2_FSCK, "--check", "--image", raw])
+        text = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+        if r.returncode != 0:
+            report.fail(f"{backend}: fsck.ffs2 --check {label} failed:\n{text}")
+        else:
+            report.note(f"{backend}: fsck.ffs2 --check PASS {label}")
+
+
+def host_verify_files(
+    report: Report,
+    backend: str,
+    image: str,
+    work: str,
+    label: str,
+    files: dict[str, bytes],
+    manifests: list[tuple[str, bytes]],
+):
+    raw = os.path.join(work, f"{backend}-{label}.img")
+    extract_fs(image, raw)
+    host_check(report, backend, raw, f"after {label}")
+    for path, want in files.items():
+        out = os.path.join(work, f"{backend}-{label}-{path.strip('/').replace('/', '_')}")
+        got = host_get(backend, raw, path, out)
+        if got is None:
+            report.fail(f"{backend}: host read {path} failed after {label}")
+            continue
+        if got != want:
+            report.fail(f"{backend}: {path} bytes differ after {label}: {got!r} != {want!r}")
+    for path in ("/escape.txt", "/pkgtest/escape.txt", "/pkgtest/tmp/escape.txt",
+                 "/pkgtest/share/demo/readme.txt"):
+        got = host_get(backend, raw, path, os.path.join(work, "should-not-exist"))
+        if got is not None:
+            report.fail(f"{backend}: host found stale/escaped path {path} after {label}")
+    for path, want in manifests:
+        out = os.path.join(work, f"{backend}-{label}-{os.path.basename(path)}")
+        got = host_get(backend, raw, path, out)
+        if got is None:
+            report.fail(f"{backend}: missing manifest {path} after {label}")
+            continue
+        if got != want:
+            report.fail(f"{backend}: manifest {path} differs after {label}:\n{got!r}\n!=\n{want!r}")
+    if not report.failures:
+        report.note(f"{backend}: installed bytes and manifests match on the host after {label}")
+
+
+def host_verify_removed(report: Report, backend: str, image: str, work: str, label: str):
+    raw = os.path.join(work, f"{backend}-{label}.img")
+    extract_fs(image, raw)
+    host_check(report, backend, raw, f"after {label}")
+    for path in list(DEMO_V12) + list(LIB_V2):
+        got = host_get(backend, raw, path, os.path.join(work, "should-not-exist"))
+        if got is not None:
+            report.fail(f"{backend}: {path} still present after {label}")
+    for rel in ("/pkgtest/bin", "/pkgtest/etc", "/pkgtest/lib",
+                "/pkgtest/var/lib/pkg/demo.manifest",
+                "/pkgtest/var/lib/pkg/libdemo.manifest"):
+        if host_dir_exists(backend, raw, rel) or host_get(
+            backend, raw, rel, os.path.join(work, "should-not-exist")
+        ) is not None:
+            report.fail(f"{backend}: {rel} still present after {label}")
+    if not host_dir_exists(backend, raw, "/pkgtest/share/demo"):
+        report.fail(f"{backend}: pre-existing untracked /pkgtest/share/demo disappeared")
+    report.note(f"{backend}: installed files and manifests are gone on the host after {label}")
+
+
+# ---------------------------------------------------------------------------
+# guest phases
+# ---------------------------------------------------------------------------
 
 def drive_boot1(report: Report, q: Qemu):
     boot = q.boot()
     expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
+    root = f"--root {TARGET_ROOT}"
 
-    out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["pkg: no packages installed"])
+    run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
     run_pkg(report, q, "", 1, ["usage:"])
     run_pkg(report, q, "info", 1, ["requires a package NAME"])
     run_pkg(report, q, "bogus", 1, ["unknown command bogus"])
     run_pkg(report, q, f"install /disk/pkg/demo.fpkg --root relative", 1,
             ["--root must be a clean absolute path"])
+    run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root} --reinstall", 6,
+            ["not installed"])
+    run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root} --downgrade", 6,
+            ["not installed"])
 
     negatives = [
         ("badcrc", 2, "payload CRC32C mismatch"),
@@ -394,25 +585,24 @@ def drive_boot1(report: Report, q: Qemu):
         ("dbpath", 2, "inside the package database"),
     ]
     for name, code, needle in negatives:
-        run_pkg(report, q, f"install /disk/pkg/{name}.fpkg --root {TARGET_ROOT}", code,
+        run_pkg(report, q, f"install /disk/pkg/{name}.fpkg {root}", code,
                 [f"pkg: rejected /disk/pkg/{name}.fpkg", needle])
-    run_pkg(report, q, f"install /disk/pkg/needsghost.fpkg --root {TARGET_ROOT}", 3,
+    run_pkg(report, q, f"install /disk/pkg/needsghost.fpkg {root}", 3,
             ["missing dependency ghost"])
 
     # Every rejected package failed before the root or database was created.
-    run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["pkg: no packages installed"])
+    run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
     shell(report, q, f"stat {TARGET_ROOT}", ["no such file or directory"])
     for p in ("/disk/escape.txt", "/disk/pkgtest/escape.txt",
               "/disk/pkgtest/tmp/escape.txt"):
         shell(report, q, f"stat {p}", ["no such file or directory"])
 
-    run_pkg(report, q, f"install /disk/pkg/libdemo.fpkg --root {TARGET_ROOT}", 0,
+    run_pkg(report, q, f"install /disk/pkg/libdemo.fpkg {root}", 0,
             ["pkg: installed libdemo 1.0.0 (1 files, 14 bytes)"])
-    out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0,
-                  ["libdemo 1.0.0 files=1 deps=0"])
-    run_pkg(report, q, f"install /disk/pkg/owned.fpkg --root {TARGET_ROOT}", 4,
+    run_pkg(report, q, f"list {root}", 0, ["libdemo 1.0.0 files=1 deps=0"])
+    run_pkg(report, q, f"install /disk/pkg/owned.fpkg {root}", 4,
             ["already owned by package libdemo"])
-    run_pkg(report, q, f"install /disk/pkg/owned.fpkg --root {TARGET_ROOT} --force", 4,
+    run_pkg(report, q, f"install /disk/pkg/owned.fpkg {root} --force", 4,
             ["already owned by package libdemo"])
     shell(report, q, f"cat {TARGET_ROOT}/lib/libdemo.txt", ["libdemo-1.0.0"])
 
@@ -420,160 +610,175 @@ def drive_boot1(report: Report, q: Qemu):
     shell(report, q, f"mkdir {TARGET_ROOT}/share/demo", ["created"])
     shell(report, q, f"write {TARGET_ROOT}/share/demo/readme.txt untracked-original", ["write:"])
     shell(report, q, f"cat {TARGET_ROOT}/share/demo/readme.txt", ["untracked-original"])
-    run_pkg(report, q, f"install /disk/pkg/demo.fpkg --root {TARGET_ROOT}", 4,
+    run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root}", 4,
             ["refusing to overwrite untracked file"])
     shell(report, q, f"cat {TARGET_ROOT}/share/demo/readme.txt", ["untracked-original"])
-    out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["libdemo 1.0.0"])
-    if re.search(r"(?m)^demo 1\.0\.0", out):
-        report.fail(f"{q.mode}: rejected demo install appeared in pkg list")
-    run_pkg(report, q, f"info demo --root {TARGET_ROOT}", 6)
+    run_pkg(report, q, f"list {root}", 0, ["libdemo 1.0.0"])
+    run_pkg(report, q, f"info demo {root}", 6)
 
-    run_pkg(report, q, f"install /disk/pkg/demo.fpkg --root {TARGET_ROOT} --force", 0,
+    run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root} --force", 0,
             ["pkg: installed demo 1.0.0 (3 files, 76 bytes)"])
-    run_pkg(report, q, f"install /disk/pkg/demo.fpkg --root {TARGET_ROOT}", 4,
-            ["already installed"])
+    run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root}", 4,
+            ["already installed", "use --upgrade, --reinstall or --downgrade"])
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=2 files=4 bytes=90"])
 
-    shell(report, q, f"cat {TARGET_ROOT}/share/demo/readme.txt",
-          ["fpkg-readme-exact", "second-line"])
-    shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v1"])
-    shell(report, q, f"cat {TARGET_ROOT}/etc/demo.conf", ["mode=600", "owner=ferrum"])
-    shell(report, q, f"cat {TARGET_ROOT}/lib/libdemo.txt", ["libdemo-1.0.0"])
-    shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["type=file", "mode=0o100755"])
-    shell(report, q, f"stat {TARGET_ROOT}/etc/demo.conf", ["type=file", "mode=0o100600"])
+    for path, text in (
+        (f"{TARGET_ROOT}/share/demo/readme.txt", "fpkg-readme-exact"),
+        (f"{TARGET_ROOT}/bin/demo", "pkg-demo-v1"),
+        (f"{TARGET_ROOT}/etc/demo.conf", "owner=ferrum"),
+        (f"{TARGET_ROOT}/lib/libdemo.txt", "libdemo-1.0.0"),
+    ):
+        shell(report, q, f"cat {path}", [text])
+    shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
+    shell(report, q, f"stat {TARGET_ROOT}/etc/demo.conf", ["mode=0o100600"])
+
+    # ---- version checks and upgrade -------------------------------------
+    run_pkg(report, q, f"install /disk/pkg/demo11.fpkg {root}", 4,
+            ["already installed", "use --upgrade, --reinstall or --downgrade"])
+    run_pkg(report, q, f"upgrade /disk/pkg/demo11.fpkg {root}", 0,
+            ["pkg: upgraded demo 1.0.0 -> 1.1.0 (3 files, 68 bytes)"])
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=2 files=4 bytes=82"])
+    run_pkg(report, q, f"verify demo {root}", 0,
+            ["pkg: verify OK name=demo files=3 bytes=68"])
+    shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v11"])
+    shell(report, q, f"cat {TARGET_ROOT}/share/demo/feature.txt", ["upgrade-adds-file"])
     shell(report, q, f"stat {TARGET_ROOT}/share/demo/readme.txt",
-          ["type=file", "mode=0o100644"])
-    shell(report, q, f"stat {TARGET_ROOT}/lib/libdemo.txt", ["type=file", "mode=0o100644"])
+          ["no such file or directory"])
+    run_pkg(report, q, f"upgrade /disk/pkg/demo11.fpkg {root}", 4,
+            ["already installed", "use --reinstall"])
+    run_pkg(report, q, f"install /disk/pkg/demo11.fpkg {root} --upgrade", 4,
+            ["already installed", "use --reinstall"])
 
-    out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0,
-                  ["libdemo 1.0.0 files=1 deps=0", "demo 1.0.0 files=3 deps=1"])
-    out = run_pkg(report, q, f"info demo --root {TARGET_ROOT}", 0,
-                  ["name: demo", "version: 1.0.0", "deps: libdemo",
-                   "files: 3", "path=bin/demo", "path=etc/demo.conf",
-                   "path=share/demo/readme.txt", "dir path=bin", "dir path=etc"])
-    run_pkg(report, q, f"verify demo --root {TARGET_ROOT}", 0,
-            ["pkg: verify OK name=demo files=3 bytes=76"])
-    run_pkg(report, q, f"verify libdemo --root {TARGET_ROOT}", 0,
-            ["pkg: verify OK name=libdemo files=1 bytes=14"])
+    # ---- downgrade / reinstall ------------------------------------------
+    run_pkg(report, q, f"downgrade /disk/pkg/demo09.fpkg {root}", 0,
+            ["pkg: downgraded demo 1.1.0 -> 0.9.0 (3 files, 66 bytes)"])
+    run_pkg(report, q, f"verify demo {root}", 0,
+            ["pkg: verify OK name=demo files=3 bytes=66"])
+    shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v09"])
+    shell(report, q, f"cat {TARGET_ROOT}/share/demo/readme.txt", ["downgrade-readme"])
+    shell(report, q, f"stat {TARGET_ROOT}/share/demo/feature.txt",
+          ["no such file or directory"])
+    run_pkg(report, q, f"downgrade /disk/pkg/demo11.fpkg {root}", 4,
+            ["refusing to downgrade upward"])
+    run_pkg(report, q, f"reinstall /disk/pkg/demo11.fpkg {root}", 4,
+            ["--reinstall requires the installed version 0.9.0"])
+    run_pkg(report, q, f"upgrade /disk/pkg/demo11.fpkg {root}", 0,
+            ["pkg: upgraded demo 0.9.0 -> 1.1.0 (3 files, 68 bytes)"])
+    run_pkg(report, q, f"reinstall /disk/pkg/demo-reinstall.fpkg {root}", 4,
+            ["--reinstall requires the installed version 1.1.0"])
+
+    run_pkg(report, q, f"downgrade /disk/pkg/demo-reinstall.fpkg {root}", 0,
+            ["pkg: downgraded demo 1.1.0 -> 1.0.0 (3 files, 77 bytes)"])
+    shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-reinstalled"])
+    run_pkg(report, q, f"reinstall /disk/pkg/demo-reinstall.fpkg {root}", 0,
+            ["pkg: reinstalled demo 1.0.0 (3 files, 77 bytes)"])
+    shell(report, q, f"cat {TARGET_ROOT}/etc/demo.conf", ["reinstalled=yes"])
+
+    # Upgrade the dependency while the dependent is installed.
+    run_pkg(report, q, f"upgrade /disk/pkg/libdemo2.fpkg {root}", 0,
+            ["pkg: upgraded libdemo 1.0.0 -> 2.0.0 (1 files, 14 bytes)"])
+    shell(report, q, f"cat {TARGET_ROOT}/lib/libdemo.txt", ["libdemo-2.0.0"])
+    run_pkg(report, q, f"verify demo {root}", 0,
+            ["pkg: verify OK name=demo files=3 bytes=77"])
+
+    # ---- transactional rollback ----------------------------------------
+    for flag in ("--fault backup:1", "--fault install:2", "--fault manifest"):
+        run_pkg(report, q,
+                f"upgrade /disk/pkg/demo12.fpkg {root} {flag}", 2,
+                ["injected test fault"])
+        run_pkg(report, q, f"verify demo {root}", 0,
+                ["pkg: verify OK name=demo files=3 bytes=77"])
+        run_pkg(report, q, f"pkg check {root}", 0,
+                ["pkg: check OK packages=2 files=4 bytes=91"])
+        shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-reinstalled"])
+        shell(report, q, f"stat {TARGET_ROOT}/share/demo/extra.txt",
+              ["no such file or directory"])
+
+    run_pkg(report, q, f"upgrade /disk/pkg/demo12.fpkg {root}", 0,
+            ["pkg: upgraded demo 1.0.0 -> 1.2.0 (4 files, 81 bytes)"])
+    run_pkg(report, q, f"verify demo {root}", 0,
+            ["pkg: verify OK name=demo files=4 bytes=81"])
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=2 files=5 bytes=95"])
+    shell(report, q, f"stat {TARGET_ROOT}/share/demo/extra.txt", ["mode=0o100640"])
+    shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
+
+    for flag in ("--fault unlink:1", "--fault remove-manifest"):
+        run_pkg(report, q, f"remove demo {root} {flag}", 2,
+                ["injected test fault"])
+        run_pkg(report, q, f"verify demo {root}", 0,
+                ["pkg: verify OK name=demo files=4 bytes=81"])
+        run_pkg(report, q, f"pkg check {root}", 0,
+                ["pkg: check OK packages=2 files=5 bytes=95"])
+        shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v12"])
+
+    run_pkg(report, q, f"list {root}", 0,
+            ["demo 1.2.0 files=4 deps=1", "libdemo 2.0.0 files=1 deps=0"])
+    out = run_pkg(report, q, f"info demo {root}", 0,
+                  ["name: demo", "version: 1.2.0", "deps: libdemo",
+                   "files: 4", "path=share/demo/extra.txt", "dir path=bin", "dir path=etc"])
     shell(report, q, f"cat {TARGET_ROOT}/var/lib/pkg/demo.manifest",
-          ["FPMANIFEST 1", "name demo", "dep libdemo", "file 755 24 ",
-           "bin/demo", "dir bin", "dir etc"])
+          ["FPMANIFEST 1", "name demo", "version 1.2.0", "dep libdemo",
+           "file 640 10 ", "share/demo/extra.txt", "dir bin", "dir etc"])
     q.shutdown()
     if q.proc.poll() is None:
         report.fail(f"{q.mode}: shutdown did not stop QEMU after boot 1")
 
 
-def host_verify_installed(report: Report, mode: str, image: str, work: str):
-    raw = os.path.join(work, f"{mode}-installed.img")
-    extract_fs(image, raw)
-    r = run([HOSTFS, "--image", raw, "--check"])
-    if r.returncode != 0 or not re.search(r"\bPASS\b", r.stdout):
-        report.fail(f"{mode}: hostfs --check after install failed:\n{r.stdout}{r.stderr}")
-    else:
-        report.note(f"{mode}: hostfs --check PASS after install")
-    r = run([HOSTFS, "--image", raw])
-    if r.returncode != 0:
-        report.fail(f"{mode}: hostfs inspect failed: {r.stderr}")
-    for path, want in INSTALLED:
-        out = os.path.join(work, f"{mode}-{path.strip('/').replace('/', '_')}")
-        r = run([HOSTFS, "--image", raw, "--get", path, out])
-        if r.returncode != 0:
-            report.fail(f"{mode}: hostfs --get {path}: {r.stdout}{r.stderr}")
-            continue
-        got = open(out, "rb").read()
-        if got != want:
-            report.fail(f"{mode}: {path} bytes differ: {got!r} != {want!r}")
-    for rel in ("escape.txt", "pkgtest/escape.txt", "pkgtest/tmp/escape.txt"):
-        out = os.path.join(work, "should-not-exist")
-        r = run([HOSTFS, "--image", raw, "--get", f"/{rel}", out])
-        if r.returncode == 0:
-            report.fail(f"{mode}: hostfs found escaped path /{rel}")
-    for rel, source, dirs in (
-        ("/pkgtest/var/lib/pkg/libdemo.manifest", fpkg.lib_package(), ["lib"]),
-        ("/pkgtest/var/lib/pkg/demo.manifest", fpkg.valid_package(), ["bin", "etc"]),
-    ):
-        out = os.path.join(work, f"{mode}-{os.path.basename(rel)}")
-        r = run([HOSTFS, "--image", raw, "--get", rel, out])
-        if r.returncode != 0:
-            report.fail(f"{mode}: missing manifest {rel}: {r.stdout}{r.stderr}")
-            continue
-        got = open(out, "rb").read()
-        want = expected_manifest(source, dirs)
-        if got != want:
-            report.fail(f"{mode}: manifest {rel} differs:\n{got!r}\n!=\n{want!r}")
-    report.note(f"{mode}: installed bytes and manifests match on the host")
-
-
 def drive_boot2(report: Report, q: Qemu):
     boot = q.boot()
     expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
-    run_pkg(report, q, f"list --root {TARGET_ROOT}", 0,
-            ["libdemo 1.0.0 files=1 deps=0", "demo 1.0.0 files=3 deps=1"])
-    run_pkg(report, q, f"verify demo --root {TARGET_ROOT}", 0,
-            ["pkg: verify OK name=demo files=3 bytes=76"])
+    root = f"--root {TARGET_ROOT}"
+    run_pkg(report, q, f"list {root}", 0,
+            ["demo 1.2.0 files=4 deps=1", "libdemo 2.0.0 files=1 deps=0"])
+    run_pkg(report, q, f"verify demo {root}", 0,
+            ["pkg: verify OK name=demo files=4 bytes=81"])
+    run_pkg(report, q, f"verify libdemo {root}", 0,
+            ["pkg: verify OK name=libdemo files=1 bytes=14"])
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=2 files=5 bytes=95"])
     shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
     shell(report, q, f"stat {TARGET_ROOT}/etc/demo.conf", ["mode=0o100600"])
-    run_pkg(report, q, f"remove libdemo --root {TARGET_ROOT}", 5,
+
+    run_pkg(report, q, f"remove libdemo {root}", 5,
             ["required by demo"])
-    run_pkg(report, q, f"verify libdemo --root {TARGET_ROOT}", 0,
-            ["pkg: verify OK name=libdemo files=1 bytes=14"])
-    run_pkg(report, q, f"remove demo --root {TARGET_ROOT}", 0,
-            ["pkg: removed demo 1.0.0 (3 files)"])
-    for p in (f"{TARGET_ROOT}/bin/demo", f"{TARGET_ROOT}/etc/demo.conf",
-              f"{TARGET_ROOT}/share/demo/readme.txt"):
+    run_pkg(report, q, f"remove demo {root}", 0,
+            ["pkg: removed demo 1.2.0 (4 files)"])
+    for p in list(DEMO_V12):
         shell(report, q, f"stat {p}", ["no such file or directory"])
     shell(report, q, f"stat {TARGET_ROOT}/var/lib/pkg/demo.manifest",
           ["no such file or directory"])
-    run_pkg(report, q, f"info demo --root {TARGET_ROOT}", 6)
-    run_pkg(report, q, f"verify demo --root {TARGET_ROOT}", 6)
-    run_pkg(report, q, f"remove libdemo --root {TARGET_ROOT}", 0,
-            ["pkg: removed libdemo 1.0.0 (1 files)"])
+    run_pkg(report, q, f"info demo {root}", 6)
+    run_pkg(report, q, f"verify demo {root}", 6)
+    run_pkg(report, q, f"remove demo {root}", 6)
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=1 files=1 bytes=14"])
+    run_pkg(report, q, f"remove libdemo {root}", 0,
+            ["pkg: removed libdemo 2.0.0 (1 files)"])
     shell(report, q, f"stat {TARGET_ROOT}/lib/libdemo.txt", ["no such file or directory"])
-    run_pkg(report, q, f"verify libdemo --root {TARGET_ROOT}", 6)
-    run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["pkg: no packages installed"])
+    run_pkg(report, q, f"verify libdemo {root}", 6)
+    run_pkg(report, q, f"pkg check {root}", 0,
+            ["pkg: check OK packages=0 files=0 bytes=0"])
+    run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
     q.shutdown()
     if q.proc.poll() is None:
         report.fail(f"{q.mode}: shutdown did not stop QEMU after boot 2")
 
 
-def host_verify_removed(report: Report, mode: str, image: str, work: str):
-    raw = os.path.join(work, f"{mode}-removed.img")
-    extract_fs(image, raw)
-    r = run([HOSTFS, "--image", raw, "--check"])
-    if r.returncode != 0 or not re.search(r"\bPASS\b", r.stdout):
-        report.fail(f"{mode}: hostfs --check after removal failed:\n{r.stdout}{r.stderr}")
-    else:
-        report.note(f"{mode}: hostfs --check PASS after removal")
-    r = run([HOSTFS, "--image", raw])
-    tree = r.stdout
-    for path, _ in INSTALLED:
-        if path in tree:
-            report.fail(f"{mode}: {path} still present in FerrumFS tree")
-    for d in ("/pkgtest/bin/", "/pkgtest/etc/", "/pkgtest/lib/"):
-        if d in tree:
-            report.fail(f"{mode}: package-created directory {d} still present")
-    for rel in ("/pkgtest/var/lib/pkg/demo.manifest",
-                "/pkgtest/var/lib/pkg/libdemo.manifest",
-                "/escape.txt", "/pkgtest/escape.txt", "/pkgtest/tmp/escape.txt"):
-        if rel in tree:
-            report.fail(f"{mode}: {rel} still present in FerrumFS tree")
-        out = os.path.join(work, "should-not-exist")
-        r = run([HOSTFS, "--image", raw, "--get", rel, out])
-        if r.returncode == 0:
-            report.fail(f"{mode}: hostfs --get {rel} succeeded after removal")
-    report.note(f"{mode}: installed files and manifests are gone on the host")
-
-
-def run_mode(mode: str, pristine: str, work: str) -> int:
+def run_one(backend: str, mode: str, pristine: str, work: str) -> int:
     report = Report()
-    image = os.path.join(work, f"disk-{mode}.img")
+    tag = f"{backend}-{mode}"
+    image = os.path.join(work, f"disk-{tag}.img")
     sparse_copy(pristine, image)
-    log = os.path.join(BUILD, f"pkg-{mode}.log")
-    q = Qemu(image, mode)
+    log = os.path.join(BUILD, f"pkg-{tag}.log")
+    q = Qemu(image, mode, backend)
     try:
         q.start()
         drive_boot1(report, q)
     except Exception as exc:  # noqa: BLE001 - report the exact harness failure
-        report.fail(f"{mode}: boot 1 exception: {exc}")
+        report.fail(f"{tag}: boot 1 exception: {exc}")
     finally:
         try:
             with open(log, "wb") as f:
@@ -584,16 +789,25 @@ def run_mode(mode: str, pristine: str, work: str) -> int:
 
     if not report.failures:
         try:
-            host_verify_installed(report, mode, image, work)
+            host_verify_files(
+                report, backend, image, work, "upgraded",
+                {**DEMO_V12, **LIB_V2},
+                [
+                    (f"{TARGET_ROOT}/var/lib/pkg/demo.manifest",
+                     expected_manifest(fpkg.valid_package_v12(), ["bin", "etc"])),
+                    (f"{TARGET_ROOT}/var/lib/pkg/libdemo.manifest",
+                     expected_manifest(fpkg.lib_package_v2(), ["lib"])),
+                ],
+            )
         except Exception as exc:  # noqa: BLE001
-            report.fail(f"{mode}: host verification after install: {exc}")
+            report.fail(f"{tag}: host verification after boot 1: {exc}")
 
-    q = Qemu(image, mode)
+    q = Qemu(image, mode, backend)
     try:
         q.start()
         drive_boot2(report, q)
     except Exception as exc:  # noqa: BLE001
-        report.fail(f"{mode}: boot 2 exception: {exc}")
+        report.fail(f"{tag}: boot 2 exception: {exc}")
     finally:
         try:
             with open(log, "ab") as f:
@@ -605,13 +819,13 @@ def run_mode(mode: str, pristine: str, work: str) -> int:
 
     if not report.failures:
         try:
-            host_verify_removed(report, mode, image, work)
+            host_verify_removed(report, backend, image, work, "removed")
         except Exception as exc:  # noqa: BLE001
-            report.fail(f"{mode}: host verification after removal: {exc}")
+            report.fail(f"{tag}: host verification after boot 2: {exc}")
 
     try:
         with open(LOG, "a") as lf:
-            lf.write(f"===== {mode} =====\n")
+            lf.write(f"===== {tag} =====\n")
             for t in report.transcript:
                 lf.write(t)
                 if not t.endswith("\n"):
@@ -626,21 +840,24 @@ def run_mode(mode: str, pristine: str, work: str) -> int:
         for f in report.failures:
             print(f"FAIL {f}")
         return 1
-    print(f"pkg test: {mode}: PASS")
+    print(f"pkg test: {tag}: PASS")
     return 0
 
 
 def main() -> int:
-    for path in (BIOS_IMAGE, UEFI_IMAGE, FS_BASE, KERNEL, STAGE1, STAGE2, ESP,
-                 PKG_ELF, HOSTFS):
+    for path in (BIOS_IMAGE, UEFI_IMAGE, FS1_BASE, KERNEL, STAGE1, STAGE2, ESP,
+                 PKG_ELF, HOSTFS, FFS2_READ, FFS2_WRITE, FFS2_FSCK):
         if not os.path.exists(path):
-            print(f"missing {path}; run `make test-pkg`")
+            print(f"missing {path}; run `make`")
             return 2
     if not (os.path.exists(OVMF_CODE) and os.path.exists(OVMF_VARS)):
         print("OVMF firmware missing; install ovmf/edk2-ovmf")
         return 2
     for name in ("fpkg.py",):
-        r = run([sys.executable, os.path.join(HERE, name)])
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, name)],
+            capture_output=True, text=True,
+        )
         if r.returncode != 0:
             print(f"{name} self-check failed:\n{r.stdout}{r.stderr}")
             return 2
@@ -654,16 +871,27 @@ def main() -> int:
     try:
         fixtures = Fixtures(work)
         fixtures.write()
-        pristine = build_disk(work, fixtures)
-        modes = [m.strip() for m in
-                 os.environ.get("PKG_MODES", "bios,uefi").split(",") if m.strip()]
-        for mode in modes:
-            failures += run_mode(mode, pristine, work)
+        matrix = os.environ.get("PKG_MATRIX", "ffs2:bios,ffs2:uefi,ffs1:bios,ffs1:uefi")
+        pairs = []
+        for item in matrix.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            backend, _, mode = item.partition(":")
+            if not backend or not mode:
+                print(f"bad PKG_MATRIX item {item!r}")
+                return 2
+            pairs.append((backend, mode))
+        pristine: dict[str, str] = {}
+        for backend, mode in pairs:
+            if backend not in pristine:
+                pristine[backend] = build_disk(work, fixtures, backend)
+        for backend, mode in pairs:
+            failures += run_one(backend, mode, pristine[backend], work)
         if failures:
-            print(f"pkg test: FAIL ({failures} mode(s))")
+            print(f"pkg test: FAIL ({failures} matrix item(s))")
             return 1
-        print("pkg test: PASS (BIOS+UEFI)" if "bios" in modes and "uefi" in modes
-              else f"pkg test: PASS ({','.join(modes)})")
+        print(f"pkg test: PASS ({', '.join(f'{b}/{m}' for b, m in pairs)})")
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)

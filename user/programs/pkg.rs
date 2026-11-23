@@ -196,6 +196,135 @@ fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// version ordering
+// ---------------------------------------------------------------------------
+//
+// Versions are the opaque byte strings carried by the package format.  The
+// package manager needs a total order for --upgrade/--downgrade/--reinstall,
+// so `version_cmp` defines one and docs/PKG.md specifies exactly the same
+// rule:
+//
+//   * split both strings into maximal runs of ASCII digits and maximal runs
+//     of non-digits;
+//   * compare aligned numeric runs by numeric value (leading zeroes ignored,
+//     a longer significant run wins);
+//   * compare aligned non-numeric runs bytewise;
+//   * when one run is numeric and the other is not, the numeric run is
+//     greater;
+//   * an exhausted version sorts before a version with more runs.
+//
+// This makes 1.0.10 > 1.0.9, 1.0.0 > 1.0, and 1.0.0a > 1.0.0.  It is not
+// dpkg/rpm version semantics: there are no epochs, revisions, `~` or
+// distribution-specific special cases, and the `.fpkg` grammar does not
+// allow those characters anyway.
+
+fn num_run_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    let mut ai = 0usize;
+    while ai + 1 < a.len() && a[ai] == b'0' {
+        ai += 1;
+    }
+    let mut bi = 0usize;
+    while bi + 1 < b.len() && b[bi] == b'0' {
+        bi += 1;
+    }
+    let an = &a[ai..];
+    let bn = &b[bi..];
+    if an.len() != bn.len() {
+        return an.len().cmp(&bn.len());
+    }
+    an.cmp(bn)
+}
+
+fn version_cmp(a: &[u8], b: &[u8]) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < a.len() || ib < b.len() {
+        if ia >= a.len() {
+            return Ordering::Less;
+        }
+        if ib >= b.len() {
+            return Ordering::Greater;
+        }
+        let na = a[ia].is_ascii_digit();
+        let nb = b[ib].is_ascii_digit();
+        let sa = ia;
+        while ia < a.len() && a[ia].is_ascii_digit() == na {
+            ia += 1;
+        }
+        let sb = ib;
+        while ib < b.len() && b[ib].is_ascii_digit() == nb {
+            ib += 1;
+        }
+        let ra = &a[sa..ia];
+        let rb = &b[sb..ib];
+        let ord = match (na, nb) {
+            (true, true) => num_run_cmp(ra, rb),
+            (false, false) => ra.cmp(rb),
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+// ---------------------------------------------------------------------------
+// explicit install/remove mode and test fault injection
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    Fresh,
+    Upgrade,
+    Reinstall,
+    Downgrade,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// Fail after N backups were copied.
+    Backup(usize),
+    /// Fail after N new files were committed.
+    Install(usize),
+    /// Fail immediately before the new manifest replaces the old one.
+    Manifest,
+    /// Fail after N files were unlinked during removal.
+    Unlink(usize),
+    /// Fail immediately before the manifest is removed.
+    RemoveManifest,
+}
+
+fn parse_fault(b: &[u8]) -> Option<Fault> {
+    let (name, n) = match b.iter().position(|&c| c == b':') {
+        Some(p) => (&b[..p], parse_dec(&b[p + 1..])? as usize),
+        None => (b, 0),
+    };
+    match name {
+        b"backup" => Some(Fault::Backup(n)),
+        b"install" => Some(Fault::Install(n)),
+        b"manifest" => Some(Fault::Manifest),
+        b"unlink" => Some(Fault::Unlink(n)),
+        b"remove-manifest" => Some(Fault::RemoveManifest),
+        _ => None,
+    }
+}
+
+fn fault_hit(f: Fault, point: Fault, _n: usize) -> bool {
+    match (f, point) {
+        (Fault::Backup(want), Fault::Backup(now)) => now >= want.max(1),
+        (Fault::Install(want), Fault::Install(now)) => now >= want.max(1),
+        (Fault::Unlink(want), Fault::Unlink(now)) => now >= want.max(1),
+        (Fault::Manifest, Fault::Manifest) => true,
+        (Fault::RemoveManifest, Fault::RemoveManifest) => true,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // fixed path builder
 // ---------------------------------------------------------------------------
 
@@ -800,25 +929,30 @@ fn manifest_path(root: &Path, name: &[u8], out: &mut Path) -> bool {
     out.push(b".manifest")
 }
 
-fn temp_manifest_path(root: &Path, pid: usize, out: &mut Path) -> bool {
+/// One install/remove transaction lives in `<root>/var/lib/pkg/.txn-<pid>/`.
+/// `f<N>` are staged new payloads, `b<N>` backups of replaced new entries,
+/// `o<N>` backups of obsolete old entries, `manifest` is the pending new
+/// manifest and `old.manifest` is a copy of the manifest being replaced.
+fn txn_dir_path(root: &Path, pid: usize, out: &mut Path) -> bool {
     let mut db = Path::new();
     if !db_dir(root, &mut db) {
         return false;
     }
     out.clear();
-    out.push(db.as_bytes())
-        && out.push(b"/.tmp-")
-        && out.push_dec(pid as u64)
-        && out.push(b".manifest")
+    out.push(db.as_bytes()) && out.push(b"/.txn-") && out.push_dec(pid as u64)
 }
 
-fn stage_dir_path(root: &Path, pid: usize, out: &mut Path) -> bool {
-    let mut db = Path::new();
-    if !db_dir(root, &mut db) {
-        return false;
-    }
+fn txn_path(txn: &Path, prefix: &[u8], idx: usize, out: &mut Path) -> bool {
     out.clear();
-    out.push(db.as_bytes()) && out.push(b"/.stage-") && out.push_dec(pid as u64)
+    out.push(txn.as_bytes())
+        && out.push(b"/")
+        && out.push(prefix)
+        && out.push_dec(idx as u64)
+}
+
+fn txn_named(txn: &Path, name: &[u8], out: &mut Path) -> bool {
+    out.clear();
+    out.push(txn.as_bytes()) && out.push(b"/") && out.push(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,18 +1479,6 @@ fn dependent_of(root: &Path, target: &[u8], out: &mut [u8; 64]) -> Result<Option
 // install helpers
 // ---------------------------------------------------------------------------
 
-fn clean_stage(stage: &Path, entries: usize) {
-    let mut i = 0usize;
-    while i < entries && i < MAX_ENTRIES {
-        let mut p = Path::from_bytes(stage.as_bytes()).unwrap_or_else(Path::new);
-        if p.push(b"/f") && p.push_dec(i as u64) {
-            unlink(p.as_bytes());
-        }
-        i += 1;
-    }
-    rmdir(stage.as_bytes());
-}
-
 fn record_dir(pkg: &mut Pkg, rel: &[u8]) -> bool {
     for i in 0..pkg.dir_count {
         if pkg.dir_path(i) == rel {
@@ -1433,26 +1555,138 @@ fn ensure_parent_dirs(root: &Path, rel: &[u8], pkg: &mut Pkg) -> Result<(), &'st
     Ok(())
 }
 
-fn rollback_install(root: &Path, pkg: &Pkg, committed: usize) {
-    let mut i = committed;
-    while i > 0 {
-        i -= 1;
-        let mut full = Path::new();
-        if join_path(root, pkg.entry_path(i), &mut full) {
-            unlink(full.as_bytes());
+/// Copy a regular file in bounded chunks.  Used for transaction backups and
+/// for the old manifest; callers keep the source in place, so an interrupted
+/// backup never loses the installed file.
+fn copy_file(src: &[u8], dst: &[u8]) -> Result<(), &'static str> {
+    let s = open(src, O_RDONLY);
+    if s < 0 {
+        return Err("cannot open backup source");
+    }
+    let s = s as usize;
+    let d = open(dst, O_WRONLY | O_CREAT | O_TRUNC);
+    if d < 0 {
+        close(s);
+        return Err("cannot create backup");
+    }
+    let d = d as usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        let r = read(s, &mut buf);
+        if r == EINTR {
+            continue;
+        }
+        if r < 0 {
+            close(s);
+            close(d);
+            return Err("cannot read backup source");
+        }
+        if r == 0 {
+            break;
+        }
+        if !write_full(d, &buf[..r as usize]) {
+            close(s);
+            close(d);
+            return Err("cannot write backup");
         }
     }
-    let mut d = pkg.dir_count;
-    while d > 0 {
-        d -= 1;
-        let mut full = Path::new();
-        if join_path(root, pkg.dir_path(d), &mut full) {
-            rmdir(full.as_bytes());
-        }
+    close(s);
+    if close(d) < 0 {
+        return Err("cannot close backup");
     }
+    Ok(())
 }
 
-fn preflight_entry(root: &Path, rel: &[u8], force: bool, e: &mut Entry) -> Result<(), i32> {
+/// Remove a transaction directory and every name this package manager can
+/// have created in it.  Missing names are expected and ignored.
+fn cleanup_txn(txn: &Path, new_entries: usize, old_entries: usize) {
+    let mut n = 0usize;
+    while n < new_entries && n < MAX_ENTRIES {
+        let mut p = Path::new();
+        if txn_path(txn, b"f", n, &mut p) {
+            unlink(p.as_bytes());
+        }
+        if txn_path(txn, b"b", n, &mut p) {
+            unlink(p.as_bytes());
+        }
+        n += 1;
+    }
+    let mut o = 0usize;
+    while o < old_entries && o < MAX_ENTRIES {
+        let mut p = Path::new();
+        if txn_path(txn, b"o", o, &mut p) {
+            unlink(p.as_bytes());
+        }
+        o += 1;
+    }
+    for name in [&b"manifest"[..], &b"old.manifest"[..]] {
+        let mut p = Path::new();
+        if txn_named(txn, name, &mut p) {
+            unlink(p.as_bytes());
+        }
+    }
+    rmdir(txn.as_bytes());
+}
+
+/// Restore one backed-up regular file over its final path.  `rename` replaces
+/// an existing destination on FerrumFS/FFS2; the memfs fallback unlinks first
+/// (the same non-atomic edge documented for --force).
+fn restore_backup(backup: &Path, dst: &Path, mode: u32) -> bool {
+    let mut r = rename(backup.as_bytes(), dst.as_bytes());
+    if r < 0 && path_exists(dst.as_bytes()) {
+        unlink(dst.as_bytes());
+        r = rename(backup.as_bytes(), dst.as_bytes());
+    }
+    if r < 0 {
+        return false;
+    }
+    if mode != 0 && chmod(dst.as_bytes(), mode) < 0 {
+        return false;
+    }
+    true
+}
+
+fn entry_in_pkg(pkg: &Pkg, rel: &[u8]) -> bool {
+    (0..pkg.entry_count).any(|i| pkg.entry_path(i) == rel)
+}
+
+fn dir_in_pkg(pkg: &Pkg, rel: &[u8]) -> bool {
+    (0..pkg.dir_count).any(|i| pkg.dir_path(i) == rel)
+}
+
+/// True when `rel` is a strict path prefix of some directory or file in the
+/// new package, i.e. the old directory must stay because the new version
+/// still installs something below it.
+fn dir_needed_by(pkg: &Pkg, rel: &[u8]) -> bool {
+    let mut pref = [0u8; MAX_PATH + 1];
+    if rel.len() + 1 > pref.len() {
+        return false;
+    }
+    pref[..rel.len()].copy_from_slice(rel);
+    pref[rel.len()] = b'/';
+    let p = &pref[..rel.len() + 1];
+    for i in 0..pkg.entry_count {
+        let path = pkg.entry_path(i);
+        if path.len() > p.len() && &path[..p.len()] == p {
+            return true;
+        }
+    }
+    for i in 0..pkg.dir_count {
+        let path = pkg.dir_path(i);
+        if path.len() > p.len() && &path[..p.len()] == p {
+            return true;
+        }
+    }
+    false
+}
+
+fn preflight_entry(
+    root: &Path,
+    rel: &[u8],
+    force: bool,
+    self_name: &[u8],
+    e: &mut Entry,
+) -> Result<(), i32> {
     let mut full = Path::new();
     if !join_path(root, rel, &mut full) {
         eprintln!("pkg: target path too long: {}", as_str(rel));
@@ -1477,12 +1711,29 @@ fn preflight_entry(root: &Path, rel: &[u8], force: bool, e: &mut Entry) -> Resul
         }
     };
     if let Some(n) = owner_len {
-        eprintln!(
-            "pkg: {} is already owned by package {}",
-            as_str(rel),
-            core::str::from_utf8(&owner[..n]).unwrap_or("?")
-        );
-        return Err(EXIT_CONFLICT);
+        let owned = &owner[..n];
+        if owned != self_name {
+            eprintln!(
+                "pkg: {} is already owned by package {}",
+                as_str(rel),
+                core::str::from_utf8(owned).unwrap_or("?")
+            );
+            return Err(EXIT_CONFLICT);
+        }
+        // A file owned by the package being upgraded/reinstalled is a
+        // legitimate replacement target; it is backed up before the
+        // transaction commits.
+        e.existed = true;
+        let mut st = FsStat {
+            size: 0,
+            kind: 2,
+            _pad: 0,
+        };
+        if stat_ex(full.as_bytes(), &mut st) < 0 || st.kind != 0 {
+            eprintln!("pkg: tracked path {} is not a regular file", as_str(rel));
+            return Err(EXIT_DB);
+        }
+        return Ok(());
     }
 
     let mut st = FsStat {
@@ -1526,47 +1777,232 @@ fn depends_on(root: &Path, dep: &[u8]) -> Result<bool, i32> {
     }
 }
 
-fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
+fn old_mode_for(old: &Pkg, rel: &[u8]) -> u32 {
+    for i in 0..old.entry_count {
+        if old.entry_path(i) == rel {
+            return old.entries[i].mode;
+        }
+    }
+    0
+}
+
+/// Undo a half-committed install/upgrade.  Every replaced file has a byte
+/// backup in the transaction directory; newly created files are unlinked.
+/// Directories created by this transaction are removed deepest-first.
+fn install_rollback(
+    root: &Path,
+    txn: &Path,
+    pkg: &Pkg,
+    old: &Pkg,
+    backed: &[bool; MAX_ENTRIES],
+    old_backed: &[bool; MAX_ENTRIES],
+    old_removed: &[bool; MAX_ENTRIES],
+    committed: usize,
+    dirs_start: usize,
+) {
+    for i in 0..pkg.entry_count {
+        let mut dst = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut dst) {
+            continue;
+        }
+        if backed[i] {
+            let mut b = Path::new();
+            if txn_path(txn, b"b", i, &mut b) {
+                let mode = old_mode_for(old, pkg.entry_path(i));
+                if !restore_backup(&b, &dst, mode) {
+                    eprintln!(
+                        "pkg: rollback could not restore {}",
+                        as_str(pkg.entry_path(i))
+                    );
+                }
+            }
+        } else if i < committed {
+            unlink(dst.as_bytes());
+        }
+    }
+    for j in 0..old.entry_count {
+        if !old_removed[j] || !old_backed[j] {
+            continue;
+        }
+        let mut dst = Path::new();
+        if !join_path(root, old.entry_path(j), &mut dst) {
+            continue;
+        }
+        let mut b = Path::new();
+        if txn_path(txn, b"o", j, &mut b) && !restore_backup(&b, &dst, old.entries[j].mode) {
+            eprintln!(
+                "pkg: rollback could not restore {}",
+                as_str(old.entry_path(j))
+            );
+        }
+    }
+    let mut d = pkg.dir_count;
+    while d > dirs_start {
+        d -= 1;
+        let mut full = Path::new();
+        if join_path(root, pkg.dir_path(d), &mut full) {
+            rmdir(full.as_bytes());
+        }
+    }
+}
+
+fn restore_old_manifest(root: &Path, txn: &Path, mpath: &Path) -> Result<(), ()> {
+    let mut saved = Path::new();
+    if !txn_named(txn, b"old.manifest", &mut saved) {
+        return Err(());
+    }
+    let mut r = rename(saved.as_bytes(), mpath.as_bytes());
+    if r < 0 && path_exists(mpath.as_bytes()) {
+        unlink(mpath.as_bytes());
+        r = rename(saved.as_bytes(), mpath.as_bytes());
+    }
+    if r < 0 {
+        // Last resort: copy the saved manifest back into place.
+        let _ = root;
+        return copy_file(saved.as_bytes(), mpath.as_bytes()).map_err(|_| ());
+    }
+    Ok(())
+}
+
+fn install_package(
+    root: &Path,
+    file: &[u8],
+    force: bool,
+    requested: Op,
+    fault: Fault,
+    pid: usize,
+) -> i32 {
     let mut pkg = Pkg::empty();
     if let Err(e) = parse_package(file, &mut pkg, None, pid) {
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
     }
+    let mut name = [0u8; MAX_NAME];
+    name[..pkg.name_len].copy_from_slice(&pkg.name[..pkg.name_len]);
+    let name_bytes = &name[..pkg.name_len];
 
-    let name = {
-        let mut n = [0u8; MAX_NAME];
-        n[..pkg.name_len].copy_from_slice(&pkg.name[..pkg.name_len]);
-        n
-    };
     let mut mpath = Path::new();
-    if !manifest_path(root, pkg.name_bytes(), &mut mpath) {
+    if !manifest_path(root, name_bytes, &mut mpath) {
         eprintln!("pkg: manifest path too long");
         return EXIT_BAD_PKG;
     }
-    if path_exists(mpath.as_bytes()) {
-        eprintln!(
-            "pkg: {} {} is already installed (remove it first; upgrades are not implemented)",
-            as_str(&name[..pkg.name_len]),
-            as_str(pkg.version_bytes())
-        );
-        return EXIT_CONFLICT;
-    }
-    match list_manifests(root) {
-        Ok(n) if n.count >= MAX_PACKAGES - 1 || n.truncated => {
-            eprintln!("pkg: package database is full (32-entry native readdir window)");
+    let mut old = Pkg::empty();
+    let installed = path_exists(mpath.as_bytes());
+    let mut old_version = [0u8; MAX_VERSION];
+    let mut old_version_len = 0usize;
+    let op;
+    if installed {
+        match read_manifest(mpath.as_bytes(), &mut old) {
+            Ok(()) => {}
+            Err(e) => {
+                eprintln!("pkg: cannot read installed manifest: {}", e);
+                return EXIT_DB;
+            }
+        }
+        if old.name_bytes() != name_bytes {
+            eprintln!("pkg: installed manifest name does not match {}", as_str(name_bytes));
             return EXIT_DB;
         }
-        Ok(_) => {}
-        Err(e) => {
-            eprintln!("pkg: {}", e);
-            return EXIT_DB;
+        old_version_len = old.version_len;
+        old_version[..old_version_len].copy_from_slice(&old.version[..old_version_len]);
+        let cmp = version_cmp(pkg.version_bytes(), old.version_bytes());
+        match requested {
+            Op::Fresh => {
+                eprintln!(
+                    "pkg: {} {} is already installed (use --upgrade, --reinstall or --downgrade)",
+                    as_str(name_bytes),
+                    as_str(pkg.version_bytes())
+                );
+                return EXIT_CONFLICT;
+            }
+            Op::Upgrade => match cmp {
+                core::cmp::Ordering::Greater => op = Op::Upgrade,
+                core::cmp::Ordering::Equal => {
+                    eprintln!(
+                        "pkg: {} {} is already installed (use --reinstall)",
+                        as_str(name_bytes),
+                        as_str(pkg.version_bytes())
+                    );
+                    return EXIT_CONFLICT;
+                }
+                core::cmp::Ordering::Less => {
+                    eprintln!(
+                        "pkg: refusing to downgrade {} from {} to {} (use --downgrade)",
+                        as_str(name_bytes),
+                        as_str(old.version_bytes()),
+                        as_str(pkg.version_bytes())
+                    );
+                    return EXIT_CONFLICT;
+                }
+            },
+            Op::Reinstall => {
+                if cmp != core::cmp::Ordering::Equal {
+                    eprintln!(
+                        "pkg: --reinstall requires the installed version {} (candidate is {})",
+                        as_str(old.version_bytes()),
+                        as_str(pkg.version_bytes())
+                    );
+                    return EXIT_CONFLICT;
+                }
+                op = Op::Reinstall;
+            }
+            Op::Downgrade => match cmp {
+                core::cmp::Ordering::Less => op = Op::Downgrade,
+                core::cmp::Ordering::Equal => {
+                    eprintln!(
+                        "pkg: {} {} is already installed (use --reinstall)",
+                        as_str(name_bytes),
+                        as_str(pkg.version_bytes())
+                    );
+                    return EXIT_CONFLICT;
+                }
+                core::cmp::Ordering::Greater => {
+                    eprintln!(
+                        "pkg: refusing to downgrade upward from {} to {} (use --upgrade)",
+                        as_str(old.version_bytes()),
+                        as_str(pkg.version_bytes())
+                    );
+                    return EXIT_CONFLICT;
+                }
+            },
+        }
+    } else {
+        match requested {
+            Op::Reinstall | Op::Downgrade => {
+                eprintln!(
+                    "pkg: {} is not installed (use install)",
+                    as_str(name_bytes)
+                );
+                return EXIT_NOT_INSTALLED;
+            }
+            Op::Fresh | Op::Upgrade => op = Op::Fresh,
         }
     }
 
-    // Dependency existence: local manifests only, no solver and no version
-    // constraints (the format does not carry them).
+    if !installed {
+        match list_manifests(root) {
+            Ok(n) if n.count >= MAX_PACKAGES - 1 || n.truncated => {
+                eprintln!("pkg: package database is full (32-entry native readdir window)");
+                return EXIT_DB;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("pkg: {}", e);
+                return EXIT_DB;
+            }
+        }
+    }
+
+    // Dependency existence for the candidate.  The format has no version
+    // constraints; an upgrade keeps the same package name so reverse
+    // dependencies are unaffected and only the new manifest's deps matter.
     for d in 0..pkg.dep_count {
         let dep = &pkg.deps[d][..pkg.dep_lens[d]];
+        if dep == name_bytes {
+            if installed {
+                continue;
+            }
+        }
         match depends_on(root, dep) {
             Ok(true) => {}
             Ok(false) => {
@@ -1586,8 +2022,86 @@ fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
         let mut rel = [0u8; MAX_PATH];
         let rel_len = pkg.entries[i].path_len;
         rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
-        if let Err(code) = preflight_entry(root, &rel[..rel_len], force, &mut pkg.entries[i]) {
+        if let Err(code) = preflight_entry(
+            root,
+            &rel[..rel_len],
+            force,
+            name_bytes,
+            &mut pkg.entries[i],
+        ) {
             return code;
+        }
+    }
+
+    // Files that the old version owned but the new version does not must be
+    // removable: still owned by this package, not a symlink, not a directory
+    // that somebody else put in its place.
+    for j in 0..old.entry_count {
+        if entry_in_pkg(&pkg, old.entry_path(j)) {
+            continue;
+        }
+        let mut full = Path::new();
+        if !join_path(root, old.entry_path(j), &mut full) {
+            eprintln!("pkg: obsolete path too long");
+            return EXIT_DB;
+        }
+        let mut owner = [0u8; 64];
+        match find_owner(root, old.entry_path(j), &mut owner) {
+            Ok(Some(n)) if &owner[..n] == name_bytes => {}
+            Ok(Some(_)) => {
+                eprintln!(
+                    "pkg: obsolete path {} is owned by another package",
+                    as_str(old.entry_path(j))
+                );
+                return EXIT_DB;
+            }
+            Ok(None) => {
+                eprintln!(
+                    "pkg: obsolete path {} is no longer tracked",
+                    as_str(old.entry_path(j))
+                );
+                return EXIT_DB;
+            }
+            Err(_) => {
+                eprintln!("pkg: installed package database is corrupt");
+                return EXIT_DB;
+            }
+        }
+        let mut parent = Path::new();
+        if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
+            eprintln!(
+                "pkg: refusing to remove {} through a symbolic-link parent",
+                as_str(old.entry_path(j))
+            );
+            return EXIT_CONFLICT;
+        }
+        if is_symlink(full.as_bytes()) {
+            eprintln!(
+                "pkg: refusing to replace symbolic link {}",
+                as_str(old.entry_path(j))
+            );
+            return EXIT_CONFLICT;
+        }
+        let mut st = FsStat {
+            size: 0,
+            kind: 2,
+            _pad: 0,
+        };
+        let r = stat_ex(full.as_bytes(), &mut st);
+        if r == 0 && st.kind != 0 {
+            eprintln!(
+                "pkg: obsolete path {} is now a directory",
+                as_str(old.entry_path(j))
+            );
+            return EXIT_CONFLICT;
+        }
+        if r < 0 && r != ENOENT {
+            eprintln!(
+                "pkg: cannot inspect {}: {}",
+                as_str(old.entry_path(j)),
+                err_text(r)
+            );
+            return EXIT_DB;
         }
     }
 
@@ -1621,23 +2135,106 @@ fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
         return EXIT_BAD_PKG;
     }
 
-    let mut stage = Path::new();
-    if !stage_dir_path(root, pid, &mut stage) {
-        eprintln!("pkg: staging path too long");
+    let mut txn = Path::new();
+    if !txn_dir_path(root, pid, &mut txn) {
+        eprintln!("pkg: transaction path too long");
         return EXIT_BAD_PKG;
     }
-    // Remove stale staging files from an earlier interrupted install with
-    // the same pid before reusing this directory name.
-    clean_stage(&stage, MAX_ENTRIES);
-    if mkdir(stage.as_bytes()) < 0 {
-        eprintln!("pkg: cannot create staging directory");
+    cleanup_txn(&txn, MAX_ENTRIES, old.entry_count);
+    if mkdir(txn.as_bytes()) < 0 {
+        eprintln!("pkg: cannot create transaction directory");
         return EXIT_BAD_PKG;
     }
 
-    if let Err(e) = parse_package(file, &mut pkg, Some(stage.as_bytes()), pid) {
-        cleanup_stage(&stage, &pkg);
+    if let Err(e) = parse_package(file, &mut pkg, Some(txn.as_bytes()), pid) {
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         eprintln!("pkg: rejected {}: {}", as_str(file), e);
         return EXIT_BAD_PKG;
+    }
+
+    if installed {
+        let mut saved = Path::new();
+        let mut src = Path::new();
+        if !txn_named(&txn, b"old.manifest", &mut saved) || !src.push(mpath.as_bytes()) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: transaction path too long");
+            return EXIT_BAD_PKG;
+        }
+        if let Err(e) = copy_file(src.as_bytes(), saved.as_bytes()) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: cannot save old manifest: {}", e);
+            return EXIT_BAD_PKG;
+        }
+    }
+
+    // Carry forward directories the old version created when the new version
+    // still installs files below them, so a later remove can clean them up.
+    for j in 0..old.dir_count {
+        let rel = old.dir_path(j);
+        if !dir_needed_by(&pkg, rel) {
+            continue;
+        }
+        let mut full = Path::new();
+        if join_path(root, rel, &mut full) && path_is_dir(full.as_bytes()) {
+            record_dir(&mut pkg, rel);
+        }
+    }
+    let dirs_start = pkg.dir_count;
+
+    let mut backed = [false; MAX_ENTRIES];
+    let mut old_backed = [false; MAX_ENTRIES];
+    let mut old_removed = [false; MAX_ENTRIES];
+    let mut backup_count = 0usize;
+
+    for i in 0..pkg.entry_count {
+        if !pkg.entries[i].existed {
+            continue;
+        }
+        let mut dst = Path::new();
+        let mut bpath = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut dst)
+            || !txn_path(&txn, b"b", i, &mut bpath)
+        {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: transaction path too long");
+            return EXIT_BAD_PKG;
+        }
+        if let Err(e) = copy_file(dst.as_bytes(), bpath.as_bytes()) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: cannot back up {}: {}", as_str(pkg.entry_path(i)), e);
+            return EXIT_BAD_PKG;
+        }
+        backed[i] = true;
+        backup_count += 1;
+        if fault_hit(fault, Fault::Backup(backup_count), backup_count) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: injected test fault after {} backup(s)", backup_count);
+            return EXIT_BAD_PKG;
+        }
+    }
+
+    for j in 0..old.entry_count {
+        if entry_in_pkg(&pkg, old.entry_path(j)) {
+            continue;
+        }
+        let mut dst = Path::new();
+        let mut bpath = Path::new();
+        if !join_path(root, old.entry_path(j), &mut dst)
+            || !txn_path(&txn, b"o", j, &mut bpath)
+        {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: transaction path too long");
+            return EXIT_BAD_PKG;
+        }
+        if !path_exists(dst.as_bytes()) {
+            continue;
+        }
+        if let Err(e) = copy_file(dst.as_bytes(), bpath.as_bytes()) {
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            eprintln!("pkg: cannot back up obsolete {}: {}", as_str(old.entry_path(j)), e);
+            return EXIT_BAD_PKG;
+        }
+        old_backed[j] = true;
     }
 
     let mut committed = 0usize;
@@ -1647,22 +2244,31 @@ fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
         rel[..rel_len].copy_from_slice(&pkg.entries[i].path[..rel_len]);
         if let Err(e) = ensure_parent_dirs(root, &rel[..rel_len], &mut pkg) {
             eprintln!("pkg: {}: {}", as_str(&rel[..rel_len]), e);
-            rollback_install(root, &pkg, committed);
-            cleanup_stage(&stage, &pkg);
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
             return EXIT_CONFLICT;
         }
         let mut src = Path::new();
-        if !src.push(stage.as_bytes()) || !src.push(b"/f") || !src.push_dec(i as u64) {
-            eprintln!("pkg: staging path too long");
-            rollback_install(root, &pkg, committed);
-            cleanup_stage(&stage, &pkg);
+        if !txn_path(&txn, b"f", i, &mut src) {
+            eprintln!("pkg: transaction path too long");
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
             return EXIT_BAD_PKG;
         }
         let mut dst = Path::new();
         if !join_path(root, pkg.entry_path(i), &mut dst) {
             eprintln!("pkg: target path too long");
-            rollback_install(root, &pkg, committed);
-            cleanup_stage(&stage, &pkg);
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
             return EXIT_BAD_PKG;
         }
         let mut r = rename(src.as_bytes(), dst.as_bytes());
@@ -1679,8 +2285,11 @@ fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
                 as_str(pkg.entry_path(i)),
                 err_text(r)
             );
-            rollback_install(root, &pkg, committed);
-            cleanup_stage(&stage, &pkg);
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
             return EXIT_BAD_PKG;
         }
         if pkg.entries[i].mode != 0 {
@@ -1692,57 +2301,161 @@ fn install_package(root: &Path, file: &[u8], force: bool, pid: usize) -> i32 {
                     err_text(c)
                 );
                 unlink(dst.as_bytes());
-                rollback_install(root, &pkg, committed);
-                cleanup_stage(&stage, &pkg);
+                install_rollback(
+                    root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                    dirs_start,
+                );
+                cleanup_txn(&txn, pkg.entry_count, old.entry_count);
                 return EXIT_BAD_PKG;
             }
         }
-        committed += 1;
+        committed = i + 1;
+        if fault_hit(fault, Fault::Install(committed), committed) {
+            eprintln!("pkg: injected test fault after {} installed file(s)", committed);
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            return EXIT_BAD_PKG;
+        }
+    }
+
+    // Remove files that only the old version shipped.  Their bytes are in
+    // the transaction backup until the manifest commit succeeds.
+    for j in 0..old.entry_count {
+        if entry_in_pkg(&pkg, old.entry_path(j)) || !old_backed[j] {
+            continue;
+        }
+        let mut dst = Path::new();
+        if !join_path(root, old.entry_path(j), &mut dst) {
+            continue;
+        }
+        let u = unlink(dst.as_bytes());
+        if u < 0 && u != ENOENT {
+            eprintln!(
+                "pkg: cannot remove obsolete {}: {}",
+                as_str(old.entry_path(j)),
+                err_text(u)
+            );
+            install_rollback(
+                root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+                dirs_start,
+            );
+            cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+            return EXIT_BAD_PKG;
+        }
+        old_removed[j] = true;
     }
 
     let mut tmp = Path::new();
-    if !temp_manifest_path(root, pid, &mut tmp) {
+    if !txn_named(&txn, b"manifest", &mut tmp) {
+        install_rollback(
+            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+            dirs_start,
+        );
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         eprintln!("pkg: manifest path too long");
-        rollback_install(root, &pkg, committed);
-        cleanup_stage(&stage, &pkg);
         return EXIT_BAD_PKG;
     }
     if let Err(e) = write_manifest(&pkg, tmp.as_bytes()) {
         eprintln!("pkg: {}", e);
-        unlink(tmp.as_bytes());
-        rollback_install(root, &pkg, committed);
-        cleanup_stage(&stage, &pkg);
+        install_rollback(
+            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+            dirs_start,
+        );
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         return EXIT_BAD_PKG;
     }
-    let r = rename(tmp.as_bytes(), mpath.as_bytes());
+    if fault_hit(fault, Fault::Manifest, 0) {
+        eprintln!("pkg: injected test fault before manifest commit");
+        install_rollback(
+            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+            dirs_start,
+        );
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+        return EXIT_BAD_PKG;
+    }
+    let mut r = rename(tmp.as_bytes(), mpath.as_bytes());
+    if r < 0 && path_exists(mpath.as_bytes()) {
+        unlink(mpath.as_bytes());
+        r = rename(tmp.as_bytes(), mpath.as_bytes());
+    }
     if r < 0 {
         eprintln!("pkg: cannot commit manifest: {}", err_text(r));
-        unlink(tmp.as_bytes());
-        rollback_install(root, &pkg, committed);
-        cleanup_stage(&stage, &pkg);
+        if installed {
+            if restore_old_manifest(root, &txn, &mpath).is_err() {
+                eprintln!("pkg: rollback could not restore the old manifest");
+            }
+        }
+        install_rollback(
+            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
+            dirs_start,
+        );
+        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         return EXIT_BAD_PKG;
     }
-    cleanup_stage(&stage, &pkg);
 
-    println!(
-        "pkg: installed {} {} ({} files, {} bytes)",
-        as_str(pkg.name_bytes()),
-        as_str(pkg.version_bytes()),
-        Dec(pkg.entry_count as i64),
-        Dec(pkg.total_size as i64)
-    );
+    // Directories the old version owned that the new manifest no longer
+    // needs are removed only after the commit; a non-empty directory is left
+    // in place (the user put something there).
+    if installed {
+        let mut d = old.dir_count;
+        while d > 0 {
+            d -= 1;
+            let rel = old.dir_path(d);
+            if dir_in_pkg(&pkg, rel) || dir_needed_by(&pkg, rel) {
+                continue;
+            }
+            let mut full = Path::new();
+            if join_path(root, rel, &mut full) {
+                rmdir(full.as_bytes());
+            }
+        }
+    }
+
+    cleanup_txn(&txn, pkg.entry_count, old.entry_count);
+
+    match op {
+        Op::Fresh => println!(
+            "pkg: installed {} {} ({} files, {} bytes)",
+            as_str(pkg.name_bytes()),
+            as_str(pkg.version_bytes()),
+            Dec(pkg.entry_count as i64),
+            Dec(pkg.total_size as i64)
+        ),
+        Op::Upgrade => println!(
+            "pkg: upgraded {} {} -> {} ({} files, {} bytes)",
+            as_str(pkg.name_bytes()),
+            as_str(&old_version[..old_version_len]),
+            as_str(pkg.version_bytes()),
+            Dec(pkg.entry_count as i64),
+            Dec(pkg.total_size as i64)
+        ),
+        Op::Reinstall => println!(
+            "pkg: reinstalled {} {} ({} files, {} bytes)",
+            as_str(pkg.name_bytes()),
+            as_str(pkg.version_bytes()),
+            Dec(pkg.entry_count as i64),
+            Dec(pkg.total_size as i64)
+        ),
+        Op::Downgrade => println!(
+            "pkg: downgraded {} {} -> {} ({} files, {} bytes)",
+            as_str(pkg.name_bytes()),
+            as_str(&old_version[..old_version_len]),
+            as_str(pkg.version_bytes()),
+            Dec(pkg.entry_count as i64),
+            Dec(pkg.total_size as i64)
+        ),
+    }
     EXIT_OK
-}
-
-fn cleanup_stage(stage: &Path, pkg: &Pkg) {
-    clean_stage(stage, pkg.entry_count);
 }
 
 // ---------------------------------------------------------------------------
 // remove / verify / info / list
 // ---------------------------------------------------------------------------
 
-fn remove_package(root: &Path, name: &[u8]) -> i32 {
+fn remove_package(root: &Path, name: &[u8], fault: Fault, pid: usize) -> i32 {
     let mut pkg = Pkg::empty();
     match read_manifest_by_name(root, name, &mut pkg) {
         Ok(()) => {}
@@ -1773,7 +2486,8 @@ fn remove_package(root: &Path, name: &[u8]) -> i32 {
         }
     }
 
-    let mut removed = 0usize;
+    // Validate every manifest entry before touching anything.
+    let mut present = [false; MAX_ENTRIES];
     let mut missing = 0usize;
     for i in 0..pkg.entry_count {
         let mut full = Path::new();
@@ -1785,6 +2499,13 @@ fn remove_package(root: &Path, name: &[u8]) -> i32 {
         if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
             eprintln!(
                 "pkg: refusing to remove {} through a symbolic-link parent",
+                as_str(pkg.entry_path(i))
+            );
+            return EXIT_DB;
+        }
+        if is_symlink(full.as_bytes()) {
+            eprintln!(
+                "pkg: refusing to remove symbolic link {}",
                 as_str(pkg.entry_path(i))
             );
             return EXIT_DB;
@@ -1808,20 +2529,170 @@ fn remove_package(root: &Path, name: &[u8]) -> i32 {
             return EXIT_BAD_PKG;
         }
         if st.kind == 1 {
-            eprintln!("pkg: warning: {} is now a directory; left in place", as_str(pkg.entry_path(i)));
+            eprintln!(
+                "pkg: warning: {} is now a directory; left in place",
+                as_str(pkg.entry_path(i))
+            );
             missing += 1;
             continue;
         }
+        present[i] = true;
+    }
+
+    let mut db = Path::new();
+    if !db_dir(root, &mut db) {
+        eprintln!("pkg: database path too long");
+        return EXIT_DB;
+    }
+    let mut txn = Path::new();
+    if !txn_dir_path(root, pid, &mut txn) {
+        eprintln!("pkg: transaction path too long");
+        return EXIT_DB;
+    }
+    cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+    if mkdir(txn.as_bytes()) < 0 {
+        eprintln!("pkg: cannot create transaction directory");
+        return EXIT_BAD_PKG;
+    }
+
+    // Copy every file into the transaction before unlinking the first one.
+    // The installed tree is therefore never modified by a failed backup.
+    let mut backed = [false; MAX_ENTRIES];
+    let mut backup_count = 0usize;
+    for i in 0..pkg.entry_count {
+        if !present[i] {
+            continue;
+        }
+        let mut full = Path::new();
+        let mut bpath = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut full)
+            || !txn_path(&txn, b"b", i, &mut bpath)
+        {
+            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            eprintln!("pkg: transaction path too long");
+            return EXIT_BAD_PKG;
+        }
+        if let Err(e) = copy_file(full.as_bytes(), bpath.as_bytes()) {
+            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            eprintln!("pkg: cannot back up {}: {}", as_str(pkg.entry_path(i)), e);
+            return EXIT_BAD_PKG;
+        }
+        backed[i] = true;
+        backup_count += 1;
+        if fault_hit(fault, Fault::Backup(backup_count), backup_count) {
+            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            eprintln!("pkg: injected test fault after {} remove backup(s)", backup_count);
+            return EXIT_BAD_PKG;
+        }
+    }
+
+    let mut removed = 0usize;
+    let mut unlinked = [false; MAX_ENTRIES];
+    for i in 0..pkg.entry_count {
+        if !backed[i] {
+            continue;
+        }
+        let mut full = Path::new();
+        if !join_path(root, pkg.entry_path(i), &mut full) {
+            continue;
+        }
         let u = unlink(full.as_bytes());
-        if u < 0 {
+        if u < 0 && u != ENOENT {
             eprintln!(
                 "pkg: cannot remove {}: {}",
                 as_str(pkg.entry_path(i)),
                 err_text(u)
             );
+            for j in 0..pkg.entry_count {
+                if !unlinked[j] {
+                    continue;
+                }
+                let mut dst = Path::new();
+                let mut b = Path::new();
+                if join_path(root, pkg.entry_path(j), &mut dst)
+                    && txn_path(&txn, b"b", j, &mut b)
+                {
+                    if !restore_backup(&b, &dst, pkg.entries[j].mode) {
+                        eprintln!(
+                            "pkg: rollback could not restore {}",
+                            as_str(pkg.entry_path(j))
+                        );
+                    }
+                }
+            }
+            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
             return EXIT_BAD_PKG;
         }
+        unlinked[i] = true;
         removed += 1;
+        if fault_hit(fault, Fault::Unlink(removed), removed) {
+            eprintln!("pkg: injected test fault after {} removed file(s)", removed);
+            for j in 0..pkg.entry_count {
+                if !unlinked[j] {
+                    continue;
+                }
+                let mut dst = Path::new();
+                let mut b = Path::new();
+                if join_path(root, pkg.entry_path(j), &mut dst)
+                    && txn_path(&txn, b"b", j, &mut b)
+                {
+                    if !restore_backup(&b, &dst, pkg.entries[j].mode) {
+                        eprintln!(
+                            "pkg: rollback could not restore {}",
+                            as_str(pkg.entry_path(j))
+                        );
+                    }
+                }
+            }
+            cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+            return EXIT_BAD_PKG;
+        }
+    }
+
+    // Remove the manifest only after every payload is gone.  If this fails,
+    // restore the files from the transaction backups and leave the package
+    // installed and retryable.
+    let mut mpath = Path::new();
+    if !manifest_path(root, name, &mut mpath) {
+        eprintln!("pkg: manifest path too long");
+        return EXIT_DB;
+    }
+    if fault_hit(fault, Fault::RemoveManifest, 0) {
+        eprintln!("pkg: injected test fault before manifest removal");
+        for i in 0..pkg.entry_count {
+            if !unlinked[i] {
+                continue;
+            }
+            let mut dst = Path::new();
+            let mut b = Path::new();
+            if join_path(root, pkg.entry_path(i), &mut dst)
+                && txn_path(&txn, b"b", i, &mut b)
+                && !restore_backup(&b, &dst, pkg.entries[i].mode)
+            {
+                eprintln!("pkg: rollback could not restore {}", as_str(pkg.entry_path(i)));
+            }
+        }
+        cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+        return EXIT_BAD_PKG;
+    }
+    let u = unlink(mpath.as_bytes());
+    if u < 0 {
+        eprintln!("pkg: cannot remove manifest: {}", err_text(u));
+        for i in 0..pkg.entry_count {
+            if !unlinked[i] {
+                continue;
+            }
+            let mut dst = Path::new();
+            let mut b = Path::new();
+            if join_path(root, pkg.entry_path(i), &mut dst)
+                && txn_path(&txn, b"b", i, &mut b)
+                && !restore_backup(&b, &dst, pkg.entries[i].mode)
+            {
+                eprintln!("pkg: rollback could not restore {}", as_str(pkg.entry_path(i)));
+            }
+        }
+        cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
+        return EXIT_BAD_PKG;
     }
 
     // Remove only directories this package created, deepest first (the
@@ -1839,17 +2710,8 @@ fn remove_package(root: &Path, name: &[u8]) -> i32 {
             rmdir(full.as_bytes());
         }
     }
+    cleanup_txn(&txn, MAX_ENTRIES, pkg.entry_count);
 
-    let mut mpath = Path::new();
-    if !manifest_path(root, name, &mut mpath) {
-        eprintln!("pkg: manifest path too long");
-        return EXIT_DB;
-    }
-    let u = unlink(mpath.as_bytes());
-    if u < 0 {
-        eprintln!("pkg: cannot remove manifest: {}", err_text(u));
-        return EXIT_BAD_PKG;
-    }
     println!(
         "pkg: removed {} {} ({} files{})",
         as_str(pkg.name_bytes()),
@@ -1860,6 +2722,181 @@ fn remove_package(root: &Path, name: &[u8]) -> i32 {
         } else {
             ""
         }
+    );
+    EXIT_OK
+}
+
+/// Audit the whole package database against the filesystem.  This is the
+/// consistency command: it is read-only, verifies every manifest and every
+/// installed payload (size + CRC-32C), rejects duplicate ownership and
+/// reports leftover transaction/staging names.
+fn check_package(root: &Path) -> i32 {
+    let names = match list_manifests(root) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("pkg: {}", e);
+            return EXIT_DB;
+        }
+    };
+    if names.truncated {
+        eprintln!("pkg: check FAIL: package database is truncated at 32 entries");
+        return EXIT_DB;
+    }
+    let mut checked = 0usize;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for i in 0..names.count {
+        let mut pkg = Pkg::empty();
+        match read_manifest_by_name(root, names.name(i), &mut pkg) {
+            Ok(()) if pkg.name_bytes() == names.name(i) => {}
+            Ok(()) => {
+                eprintln!(
+                    "pkg: check FAIL: manifest {} has a mismatched name",
+                    as_str(names.name(i))
+                );
+                return EXIT_DB;
+            }
+            Err(e) => {
+                eprintln!("pkg: check FAIL: {}: {}", as_str(names.name(i)), e);
+                return EXIT_DB;
+            }
+        }
+        // Exact duplicate ownership is a database inconsistency.  Compare
+        // against earlier manifests by re-reading them: the 32-entry readdir
+        // window keeps this bounded, and one Pkg fits on the stack.
+        for j in 0..i {
+            let mut prior = Pkg::empty();
+            if read_manifest_by_name(root, names.name(j), &mut prior).is_err() {
+                eprintln!(
+                    "pkg: check FAIL: cannot re-read manifest {}",
+                    as_str(names.name(j))
+                );
+                return EXIT_DB;
+            }
+            for e in 0..pkg.entry_count {
+                if entry_in_pkg(&prior, pkg.entry_path(e)) {
+                    eprintln!(
+                        "pkg: check FAIL: {} is owned by both {} and {}",
+                        as_str(pkg.entry_path(e)),
+                        as_str(names.name(j)),
+                        as_str(names.name(i))
+                    );
+                    return EXIT_DB;
+                }
+            }
+        }
+        for e in 0..pkg.entry_count {
+            let mut full = Path::new();
+            if !join_path(root, pkg.entry_path(e), &mut full) {
+                eprintln!("pkg: check FAIL: manifest path too long");
+                return EXIT_DB;
+            }
+            let mut parent = Path::new();
+            if !parent_path(&full, &mut parent) || no_symlink_components(parent.as_bytes()).is_err() {
+                eprintln!(
+                    "pkg: check FAIL {}: symbolic-link parent",
+                    as_str(pkg.entry_path(e))
+                );
+                return EXIT_DB;
+            }
+            if is_symlink(full.as_bytes()) {
+                eprintln!(
+                    "pkg: check FAIL {}: file was replaced by a symbolic link",
+                    as_str(pkg.entry_path(e))
+                );
+                return EXIT_DB;
+            }
+            let fd = open(full.as_bytes(), O_RDONLY);
+            if fd < 0 {
+                eprintln!(
+                    "pkg: check FAIL {}: {}",
+                    as_str(pkg.entry_path(e)),
+                    err_text(fd)
+                );
+                return EXIT_DB;
+            }
+            let fd = fd as usize;
+            let mut crc_state = Crc32c::new();
+            let mut actual = 0u64;
+            let mut buf = [0u8; 4096];
+            let mut bad = false;
+            loop {
+                let r = read(fd, &mut buf);
+                if r == EINTR {
+                    continue;
+                }
+                if r < 0 {
+                    bad = true;
+                    break;
+                }
+                if r == 0 {
+                    break;
+                }
+                let n = r as usize;
+                actual += n as u64;
+                if actual > pkg.entries[e].size {
+                    bad = true;
+                    break;
+                }
+                crc_state.update(&buf[..n]);
+            }
+            close(fd);
+            if bad || actual != pkg.entries[e].size || crc_state.finish() != pkg.entries[e].crc {
+                eprintln!(
+                    "pkg: check FAIL {}: size={} expected={} crc32c={} expected={}",
+                    as_str(pkg.entry_path(e)),
+                    Dec(actual as i64),
+                    Dec(pkg.entries[e].size as i64),
+                    Hex(crc_state.finish() as u64),
+                    Hex(pkg.entries[e].crc as u64)
+                );
+                return EXIT_DB;
+            }
+            files += 1;
+            bytes += actual;
+        }
+        for d in 0..pkg.dir_count {
+            let mut full = Path::new();
+            if !join_path(root, pkg.dir_path(d), &mut full) {
+                continue;
+            }
+            if !path_is_dir(full.as_bytes()) {
+                eprintln!(
+                    "pkg: check FAIL {}: recorded directory is missing",
+                    as_str(pkg.dir_path(d))
+                );
+                return EXIT_DB;
+            }
+        }
+        checked += 1;
+    }
+
+    let mut db = Path::new();
+    if db_dir(root, &mut db) {
+        let mut entries = [Dirent::zeroed(); 32];
+        let r = readdir(db.as_bytes(), &mut entries);
+        if r > 0 {
+            for i in 0..r as usize {
+                let n = entries[i].name_bytes();
+                if n.starts_with(b".txn-")
+                    || n.starts_with(b".stage-")
+                    || n.starts_with(b".tmp-")
+                {
+                    eprintln!(
+                        "pkg: check FAIL: stale transaction entry {}",
+                        as_str(n)
+                    );
+                    return EXIT_DB;
+                }
+            }
+        }
+    }
+
+    println!(
+        "pkg: check OK packages={} files={} bytes={}",
+        Dec(checked as i64),
+        Dec(files as i64),
+        Dec(bytes as i64)
     );
     EXIT_OK
 }
@@ -2044,29 +3081,56 @@ fn list_packages(root: &Path) -> i32 {
 
 fn usage() {
     println!("usage:");
-    println!("  pkg install FILE [--root DIR] [--force]");
+    println!("  pkg install FILE [--root DIR] [--force] [--upgrade|--reinstall|--downgrade]");
+    println!("  pkg upgrade FILE [--root DIR] [--force]");
+    println!("  pkg reinstall FILE [--root DIR] [--force]");
+    println!("  pkg downgrade FILE [--root DIR] [--force]");
     println!("  pkg list [--root DIR]");
     println!("  pkg info NAME [--root DIR]");
     println!("  pkg verify NAME [--root DIR]");
+    println!("  pkg check [--root DIR]");
     println!("  pkg remove NAME [--root DIR]");
     println!("  pkg help");
     println!();
     println!("Local .fpkg files only; there is no repository, network fetch or signature.");
-    println!("Default root is /disk.  See docs/PKG.md for format and exit statuses.");
+    println!("Version ordering is the run-based rule in docs/PKG.md; there are no version");
+    println!("constraints in the format.  Default root is /disk.");
 }
 
 struct Args {
     root: Path,
     force: bool,
+    op: Op,
+    fault: Fault,
     positional: Option<[u8; MAX_PATH]>,
     positional_len: usize,
 }
 
-fn parse_args(argc: usize, argv: *const *const u8, start: usize, allow_force: bool) -> Result<Args, i32> {
+fn set_mode(op: &mut Op, want: Op, explicit: &mut bool) -> Result<(), i32> {
+    if *explicit && *op != want {
+        eprintln!("pkg: conflicting install mode flags");
+        return Err(EXIT_USAGE);
+    }
+    *op = want;
+    *explicit = true;
+    Ok(())
+}
+
+fn parse_args(
+    argc: usize,
+    argv: *const *const u8,
+    start: usize,
+    allow_force: bool,
+    allow_mode: bool,
+    allow_fault: bool,
+) -> Result<Args, i32> {
     let mut root_raw: [u8; MAX_PATH] = [0; MAX_PATH];
     let mut root_len = 5usize;
     root_raw[..5].copy_from_slice(b"/disk");
     let mut force = false;
+    let mut op = Op::Fresh;
+    let mut explicit_mode = false;
+    let mut fault = Fault::None;
     let mut pos = [0u8; MAX_PATH];
     let mut pos_len = 0usize;
     let mut have_pos = false;
@@ -2098,6 +3162,32 @@ fn parse_args(argc: usize, argv: *const *const u8, start: usize, allow_force: bo
         } else if allow_force && a == b"--force" {
             force = true;
             i += 1;
+        } else if allow_mode && a == b"--upgrade" {
+            set_mode(&mut op, Op::Upgrade, &mut explicit_mode)?;
+            i += 1;
+        } else if allow_mode && a == b"--reinstall" {
+            set_mode(&mut op, Op::Reinstall, &mut explicit_mode)?;
+            i += 1;
+        } else if allow_mode && a == b"--downgrade" {
+            set_mode(&mut op, Op::Downgrade, &mut explicit_mode)?;
+            i += 1;
+        } else if allow_fault && a == b"--fault" {
+            if i + 1 >= argc {
+                eprintln!("pkg: --fault requires a point");
+                return Err(EXIT_USAGE);
+            }
+            let v = match unsafe { argv_get(argc, argv, i + 1) } {
+                Some(v) => v,
+                None => return Err(EXIT_USAGE),
+            };
+            fault = match parse_fault(v) {
+                Some(f) => f,
+                None => {
+                    eprintln!("pkg: unknown --fault point {}", as_str(v));
+                    return Err(EXIT_USAGE);
+                }
+            };
+            i += 2;
         } else if !have_pos {
             if a.len() >= MAX_PATH {
                 eprintln!("pkg: argument too long");
@@ -2124,6 +3214,8 @@ fn parse_args(argc: usize, argv: *const *const u8, start: usize, allow_force: bo
     Ok(Args {
         root,
         force,
+        op,
+        fault,
         positional: if have_pos {
             let mut p = [0u8; MAX_PATH];
             p[..pos_len].copy_from_slice(&pos[..pos_len]);
@@ -2152,27 +3244,48 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         usage();
         return EXIT_OK;
     }
-    if cmd == b"install" {
-        let args = match parse_args(argc, argv, 2, true) {
+    let pid = getpid().max(0) as usize;
+    if cmd == b"install"
+        || cmd == b"upgrade"
+        || cmd == b"reinstall"
+        || cmd == b"downgrade"
+    {
+        let args = match parse_args(argc, argv, 2, true, true, true) {
             Ok(a) => a,
             Err(c) => return c,
         };
+        let mut op = args.op;
+        let mode = if cmd == b"upgrade" {
+            Op::Upgrade
+        } else if cmd == b"reinstall" {
+            Op::Reinstall
+        } else if cmd == b"downgrade" {
+            Op::Downgrade
+        } else {
+            op
+        };
+        if cmd != b"install" {
+            if op != Op::Fresh && op != mode {
+                eprintln!("pkg: {} does not accept a conflicting install mode", as_str(cmd));
+                return EXIT_USAGE;
+            }
+            op = mode;
+        }
         let file = match positional_bytes(&args) {
             Some(v) if !v.is_empty() => v,
             _ => {
-                eprintln!("pkg: install requires a FILE");
+                eprintln!("pkg: {} requires a FILE", as_str(cmd));
                 return EXIT_USAGE;
             }
         };
-        return install_package(&args.root, file, args.force, getpid().max(0) as usize);
+        return install_package(&args.root, file, args.force, op, args.fault, pid);
     }
-    if cmd == b"list" || cmd == b"info" || cmd == b"verify" || cmd == b"remove" {
-        let args = match parse_args(argc, argv, 2, false) {
+    if cmd == b"list" || cmd == b"info" || cmd == b"verify" || cmd == b"remove" || cmd == b"check" {
+        let allow_fault = cmd == b"remove";
+        let args = match parse_args(argc, argv, 2, false, false, allow_fault) {
             Ok(a) => a,
             Err(c) => return c,
         };
-        let force = false;
-        let _ = force;
         let pos = positional_bytes(&args);
         if cmd == b"list" {
             if pos.is_some() {
@@ -2180,6 +3293,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
                 return EXIT_USAGE;
             }
             return list_packages(&args.root);
+        }
+        if cmd == b"check" {
+            if pos.is_some() {
+                eprintln!("pkg: check takes no name");
+                return EXIT_USAGE;
+            }
+            return check_package(&args.root);
         }
         let name = match pos {
             Some(v) if !v.is_empty() => v,
@@ -2198,7 +3318,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         if cmd == b"verify" {
             return verify_package(&args.root, name);
         }
-        return remove_package(&args.root, name);
+        return remove_package(&args.root, name, args.fault, pid);
     }
     eprintln!("pkg: unknown command {}", as_str(cmd));
     usage();
