@@ -266,10 +266,10 @@ reports but are part of the verified baseline.
    compute path crashes in JIT on dispatch.  The page cache re-reads 169–236
    MB per 143 MB closure; audit P1 #2 remains an optimization, not a V0
    blocker.  See `docs/VULKAN.md`.
-7. `wayland2` (test running), `userland2` **merged** as `ad9518e1` (A129:
-   shell/pkg gates PASS; combined `test-pkg`/`test` pending), `logind`
-   (svcd gate **PASS**, `test-dbus` pending), `storagefix` (persistence test)
-   as their gates turn green.
+7. `wayland2` **`test-wayland` PASS** (`final-wayland.log`; popup/viewport/
+   touch + headless fallback; merge/`test-desktop` pending), `userland2`
+   **merged** as `ad9518e1` (A129), `logind` (svcd gate **PASS**, `test-dbus`
+   pending), `storagefix` (persistence test) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
 
 ## Active integration streams (base main `93c0347e`)
@@ -286,7 +286,7 @@ reports but are part of the verified baseline.
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
 | process ABI | `procabi` / `/tmp/ferrum-procabi` | Linux process/syscall ABI | clockid fix/build; `test-linux` |
-| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | `test-wayland` running (popup/viewport/touch) |
+| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | `test-wayland` **PASS**; merge/`test-desktop` pending |
 | package/shell | merged `ad9518e1` (`/tmp/ferrum-userland2`) | userland completeness | combined `test-pkg`/`test` |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | svcd gate **PASS** (27 markers BIOS+UEFI); `test-dbus` + clean-tree merge pending |
 | storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | persistence test running |
