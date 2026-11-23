@@ -239,7 +239,9 @@ reports but are part of the verified baseline.
    kept, matrix regenerated); `test-linux` + matrix check next.
 5. `fileabi`: rebased cleanly onto `6815c895` after merging the legacy
    `getdents` path with main's sysfs branch, keeping both file-AIO/vectored
-   blocks and regenerating the matrix; `test-linux` is the next gate.
+   blocks and regenerating the matrix.  Static validation passes (no conflict
+   markers, `syscall_matrix.py --check` current, probe/test syntax parses);
+   kernel build + `test-linux` are the next gates.
 6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
    is running; V1 (headless compute) is implemented but the host lavapipe
    compute path crashes in JIT on dispatch, so V1 is not claimed. See
