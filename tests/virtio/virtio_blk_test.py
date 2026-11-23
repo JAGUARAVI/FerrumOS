@@ -309,6 +309,17 @@ def boot_and_check(
                 re.search(r"linux: pid \d+ exited \(0\)", out) is not None,
                 f"virtio-blk {label} {mode}: Linux large-read probe exited 0",
             )
+            # A 4 KiB synchronous driver must not need its timeout/recovery
+            # path for an 8 MiB sequential read.  A timeout here means the
+            # completion bound is too tight or the queue wedged, and must not
+            # be hidden behind a retry that still passes.
+            serial = q.serial.text() if q.serial else ""
+            expect(
+                res,
+                "virtio-blk: vd req timeout" not in serial
+                and "virtio-blk: vd offline" not in serial,
+                f"virtio-blk {label} {mode}: no request timeout or device offline during the Linux read",
+            )
 
         payload = expected.decode("utf-8", "replace").strip()
         out = q.run(f"write /mnt/vd/virtio.txt {payload}")

@@ -16,7 +16,7 @@ physical-hardware validation.
 | Split rings | descriptor/avail/used, 4 KiB PMM pages, used-ring polling | blk + net |
 | virtio-blk | read/write/flush, 512 B and 4 Kn logical sectors, `vd0` | FFS2 mount/read/write/persistence |
 | virtio-net | RX/TX queues, MAC, link status, polled stack integration | DHCP, ICMP, TCP/HTTP, IPv6 loopback |
-| Recovery | full device reset + bounded re-init (max 2) | code path only, not fault-injected |
+| Recovery | full device reset + bounded re-init (max 2), one re-issue, offline on failed reset | normal path + no-timeout assertion; not fault-injected |
 | Interrupts | **none** — polled, no MSI/MSI-X vector requested | QMP shows no vector use |
 | Hotplug | **none** | — |
 
@@ -202,6 +202,26 @@ cache command to send (AHCI behaves the same in this block layer).  A device
 that offers `VIRTIO_BLK_F_RO` is registered read-only and writes are rejected
 with `BlockError::ReadOnly` before a request is built.
 
+### 5.5 Timeout, reset and bounded re-issue
+
+A completion is bounded by `REQUEST_MS` (10 s wall clock, PIT primary and a
+clamped TSC fallback).  On timeout the driver logs the request LBA/count/type
+together with the live used/last/avail indices, queue size and device status,
+then runs a full reset/feature/queue handshake before any descriptor is
+reused.
+
+If that handshake succeeds, the same request is re-issued **once** with the
+same LBA and payload (reads, writes and flushes are idempotent at this layer).
+A second timeout is reported to the block layer instead of looping.  If any
+step of the recovery handshake fails (reset, feature negotiation, queue
+setup), the device is marked offline and its queue is emptied: a
+half-programmed device with freed ring pages must never be used for another
+request, which previously could fault on the null avail ring or wait forever
+on a disabled queue.  The consecutive-recovery budget is two, and any
+successful request clears it, so a long browser run cannot be disconnected by
+two unrelated transient timeouts.  `make test-virtio` asserts that an 8 MiB
+sequential Linux read needs neither the timeout nor the offline path.
+
 ## 6. virtio-net
 
 ### 6.1 Queues and frames
@@ -245,12 +265,15 @@ tree (no NDP/SLAAC/external IPv6) and is unaffected by the NIC wrapper.
 `Transport::begin` performs a full device reset.  On a device-reported
 `NEEDS_RESET`/`FAILED` status, or a TX timeout, the net driver re-runs the
 reset/feature/queue handshake and re-posts all RX buffers, up to two times per
-boot.  The block driver has the same path and resets before reusing a
-descriptor after a timeout.  The old queue pages are not freed during a
-recovery (the code is deliberately bounded to two recoveries per device), so a
-pathological device cannot cause unbounded memory growth.  This path is
-implemented but **not fault-injected** by the tests; the tests prove the
-normal DRIVER_OK path and QMP reports `broken: false`.
+boot.  The block driver has the same path, resets before reusing a descriptor
+after a timeout, re-issues the timed-out request once after a successful
+reset, and marks the device offline when the reset handshake itself fails (see
+5.5).  The old queue pages are released and reprogrammed during a block
+recovery; the net queue pages are not freed during a recovery (the code is
+deliberately bounded to two recoveries per device), so a pathological device
+cannot cause unbounded memory growth.  This path is implemented but **not
+fault-injected** by the tests; the tests prove the normal DRIVER_OK path, the
+absence of timeouts during an 8 MiB read, and QMP reports `broken: false`.
 
 ## 7. Tests and evidence
 
