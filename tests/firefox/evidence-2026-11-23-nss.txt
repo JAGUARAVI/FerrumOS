@@ -79,14 +79,18 @@ the post-run DB query work.
   PASS bios: boot: shell prompt
   FAIL bios: firefox-bin --version: no version banner / exit 0
   FAIL bios: shell after version: no prompt; guest did not return ...
+  PASS bios: NSS DB queryable after guest run: 120 trusted CA roots (C,,)
   PASS uefi: boot: shell prompt
   FAIL uefi: firefox-bin --version: no version banner / exit 0
   FAIL uefi: shell after version: no prompt; guest did not return ...
+  PASS uefi: NSS DB queryable after guest run: 120 trusted CA roots (C,,)
   RESULT: FAIL
 
 Monitor RIP 0x01045cc9 (BIOS) / 0x01045ca0 (UEFI), RAX=0xd0, RDX=0x3f601f7:
 `ata::Ata::wait_drq` stuck behind a BSY status while reading the FerrumFS1
 partition.  This is the documented storage blocker, not an NSS/profile error.
+The NSS DB query PASS means the seeded store was extracted intact after the
+blocked guest start; it is not a guest-NSS-open claim.
 
 4. Remaining blocker
 --------------------
