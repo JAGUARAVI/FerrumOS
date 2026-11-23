@@ -17,8 +17,7 @@ over the serial console.  The guest:
   * reboots and reads every persisted file back.
 
 Afterwards the FAT image must pass `fsck.vfat -n`, `mdir`/`mtype` must show the
-guest-created files, and hostfs (the FFS2 host tool) must extract the
-FerrumFS2 files.  Evidence is written to build/fs-mount-fat.log.
+guest-created files, and ffs2-read must extract the FerrumFS2 files.  Evidence is written to build/fs-mount-fat.log.
 """
 
 import os
@@ -39,9 +38,9 @@ KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
-HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
+FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
 TEST_SRC = os.path.join(HERE, "mount_syscall.rs")
 LOG = os.path.join(BUILD, "fs-mount-fat.log")
 PROMPT = rb"ferrum:[^\r\n]*# "
@@ -261,21 +260,18 @@ def host_verify(fat: str, fs2: str, workdir: str, notes, failures):
         failures.append(f"mdir NEWDIR did not show INNER2.TXT:\n{md.stdout}{md.stderr}")
 
     for guest, want in (("/persist.txt", FS2_PERSIST), ("/persistdir/nested.txt", FS2_NESTED)):
-        host = os.path.join(workdir, "got-" + guest.replace("/", "_"))
-        r = run([HOSTFS, "--image", fs2, "--get", guest, host])
+        r = run([FFS2_READ, "--image", fs2, "cat", guest])
         if r.returncode != 0:
-            failures.append(f"hostfs --get {guest} failed: {r.stderr.strip()}")
+            failures.append(f"ffs2-read cat {guest} failed: {r.stderr.strip()}")
             continue
-        with open(host, "rb") as f:
-            got = f.read()
-        if got != want:
-            failures.append(f"hostfs {guest} mismatch: {got!r} != {want!r}")
+        if r.stdout != want:
+            failures.append(f"ffs2-read {guest} mismatch: {r.stdout!r} != {want!r}")
 
 
 def main() -> int:
-    for path in (BIOS_IMAGE, KERNEL, HOSTFS):
+    for path in (BIOS_IMAGE, KERNEL, FFS2_MKFS, FFS2_WRITE, FFS2_READ):
         if not os.path.exists(path):
-            print(f"missing {path}; run `make` and `make hostfs`")
+            print(f"missing {path}; run `make` and `make ffs2-tools`")
             return 2
     for tool in ("mkfs.vfat", "mcopy", "mdir", "mtype", "fsck.vfat"):
         if shutil.which(tool) is None:
@@ -300,10 +296,13 @@ def main() -> int:
         seed_host = os.path.join(workdir, "host-seed.txt")
         with open(seed_host, "wb") as f:
             f.write(b"host-seeded-ffs2\n")
+        script = "begin\n"
         for host, guest in ((probe, "/bin/mount_syscall"), (seed_host, "/host/seed.txt")):
-            r = run([HOSTFS, "--image", seed_fs, "--put", host, guest])
-            if r.returncode != 0:
-                raise RuntimeError(f"hostfs --put {guest} failed: {r.stdout}{r.stderr}")
+            script += f"writefile {guest} 0 {host}\n"
+        script += "commit\n"
+        r = run([FFS2_WRITE, "--image", seed_fs, "--quiet"], input=script)
+        if r.returncode != 0:
+            raise RuntimeError(f"ffs2-write seeding failed: {r.stdout}{r.stderr}")
         build_disk(seed_fs, boot_image)
         notes.append("built a temporary 512 MiB BIOS image around a seeded 384 MiB FerrumFS2")
 
