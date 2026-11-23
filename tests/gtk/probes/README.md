@@ -1,8 +1,8 @@
-# GTK blocker probes
+# Historical GTK bring-up probes
 
 These are small, host-buildable diagnostics used while bringing up GTK.  They
-are not part of `make test-gtk` (except that the test builds the real GTK
-probes separately); keep them for future bisects.
+are **not** part of `make test-gtk` and are not pass criteria; keep them for
+future bisects of loader, symbol, xkbcommon or GLib logging behaviour.
 
 Build examples (from the repo root):
 
@@ -20,11 +20,15 @@ gcc -O2 -Wall -Wextra tests/gtk/probes/glog_probe.c -o build/diskbin/glog-probe 
 ```
 
 Then inject with `hostfs --put HOST /bin/NAME` and `tools/mkdisk.py`, and run
-`linux /disk/bin/NAME` in the guest.  `brk_probe` is the important one: it
-prints `initial=0x404000`, grows brk to `0x704000` and faults at a `0x60xxxx`
-RIP because the kernel maps the heap over `ld-linux` at `0x600000`.
+`linux /disk/bin/NAME` in the guest.
+
+`brk_probe` records the **old** collision: the in-tree ld.so used to live at
+`0x600000`, a PIE main image started `brk` near `0x404000`, and a large glibc
+heap overwrote the loader.  The current kernel maps ld.so at `0xE00000` and
+caps `brk` below `0xDFF000`; `tests/linux/brk_probe.c` is the current
+regression test.  This directory's copy is historical and may no longer fault.
 
 The other probes established that the guest `g_module_symbol`, xkbcommon
-mmap parsing and GLib critical logging paths work in isolation; the GTK
+mmap parsing and GLib critical logging paths work in isolation; the old GTK
 failures were not a missing `gtk_progress_get_type` symbol (GTK probes that
 symbol on purpose to reject GTK2 modules), but heap/loader corruption.

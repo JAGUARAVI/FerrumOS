@@ -482,12 +482,13 @@ $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
 	@touch $@
 
 # Requires host libgtk-3-dev + libgtk-4-dev + pkg-config + xkb-data.
-# The fixture compositor is a test-only extension of user/wayland; the test
-# also asserts the shipped G6 wl_shm_pool.resize / wl_data_device_manager
-# blockers.  The kernel brk/ld.so guard is now real, so no malloc workaround
-# is used.
+# Runs GTK3 and GTK4 against the shipped compositor on BIOS and UEFI.  The
+# optional host baseline runs only where the compositor's absolute
+# /disk/share/xkb/us.xkb keymap exists and the host DRM node is not writable;
+# otherwise it is skipped with a reason.  The kernel brk/ld.so guard is real,
+# so no malloc workaround is used.
 test-gtk: $(BIOS_IMG) $(UEFI_IMG) $(FS_IMG) $(ESP_IMG) $(WAYLAND_ELF) $(HOSTFS_BIN)
-	@echo "== GTK3/GTK4 on the Linux ABI (host baseline, BIOS, UEFI, QMP)"
+	@echo "== GTK3/GTK4 on the Linux ABI against the shipped compositor (BIOS/UEFI, QMP)"
 	@set -eu; python3 tests/gtk/gtk_test.py
 
 $(WAYLAND_STAMP): $(WAYLAND_SRCS)

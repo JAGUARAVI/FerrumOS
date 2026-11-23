@@ -1,11 +1,12 @@
-/* Linux-ABI brk/loader collision probe.
+/* Historical Linux-ABI brk/loader collision probe.
  *
- * FerrumOS maps the dynamic loader at a fixed low address (0x600000) and lets
- * Linux `brk` grow to 16 MiB without checking that range.  A PIE main image
- * starts its brk just above 0x400000, so a heap of more than ~2 MiB can
- * overwrite the loader's code/data.  This probe prints the initial brk, the
- * loader base from dl_iterate_phdr(), and the result of growing brk past the
- * loader.  It is evidence for tests/gtk/README.md and docs/GTK.md.
+ * This records the old bug: FerrumOS mapped the dynamic loader at 0x600000
+ * and let Linux `brk` grow to 16 MiB without checking that range, so a large
+ * glibc heap could overwrite the loader's code/data.  The current kernel maps
+ * ld.so at 0xE00000 and caps brk below 0xDFF000; tests/linux/brk_probe.c is
+ * the live regression.  This copy is retained only for bisect history and
+ * may no longer fault.  It prints the initial brk, the loader base from
+ * dl_iterate_phdr(), and the result of growing brk.
  */
 #define _GNU_SOURCE
 #include <errno.h>

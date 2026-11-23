@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
-"""GTK3/GTK4 on the FerrumOS Linux ABI: reproducible feasibility test.
+"""GTK3/GTK4 on the FerrumOS Linux ABI, against the shipped compositor.
 
-The test has three independent parts:
+The test has two independent parts:
 
-  host     build the real GTK probes, run them against the test-fixture
-           Wayland compositor on the host (fast protocol baseline);
-  bios     boot FerrumOS (q35 + virtio-gpu), run the same GTK3/GTK4 probes
-           against the fixture compositor, verify QMP scanout pixels, then
-           demonstrate the shipped G6 compositor blockers on a second socket;
-  uefi     repeat the fixture GTK3 window proof under OVMF.
+  host     optional baseline: build the real GTK probes and run them against
+           the shipped compositor on the host.  The shipped compositor opens
+           the absolute guest path /disk/share/xkb/us.xkb for its XKB_V1
+           keymap, so this part runs only when that path is already staged on
+           the host and the host DRM node is not writable.  Otherwise it is
+           skipped with an explicit reason; the guest runs are authoritative;
+  bios     boot FerrumOS (q35 + virtio-gpu), run GTK3 and GTK4 against
+           /disk/bin/wayland-shipped, verify the real XKB keymap and
+           wl_data_device_manager, check QMP scanout pixels, then exit;
+  uefi     repeat the same GTK3/GTK4 window proof under OVMF.
 
-The fixture compositor is a *test-only* extension of user/wayland: it adds
-wl_shm_pool resize, a minimal wl_data_device_manager, a real XKB_V1 keymap
-file, and late ack_configure handling.  It is not the shipped compositor.
-The shipped G6 blockers are reported separately and are expected to fail.
+There is no fixture compositor and no test-only patch: both guest modes run
+the shipped binary that `make test-wayland` exercises.  The guest image
+stages the keymap at /disk/share/xkb/us.xkb, which is exactly the path the
+shipped compositor opens.
 
 No VM, Linux kernel or reimplementation is used.  QEMU TCG executes the
 FerrumOS kernel; the GTK binaries are the host's real dynamically-linked
@@ -36,10 +40,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 import wayland_test as w  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
-GTK_DIR = os.path.join(BUILD, "gtk")
 FS_BASE = os.path.join(BUILD, "ferrumfs.img")
-BIOS = os.path.join(BUILD, "ferrum-bios.img")
-UEFI = os.path.join(BUILD, "ferrum-uefi.img")
 ESP = os.path.join(BUILD, "efi-fat.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
@@ -49,12 +50,16 @@ SHIPPED = os.path.join(BUILD, "diskbin", "wayland")
 GTK3 = os.path.join(BUILD, "diskbin", "gtk3-hello")
 GTK4 = os.path.join(BUILD, "diskbin", "gtk4-hello")
 LAUNCH = os.path.join(BUILD, "diskbin", "gtk-launch")
-FIXTURE = os.path.join(GTK_DIR, "wayland-fixture")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
-FIXTURE_PATCH = os.path.join(ROOT, "tests", "gtk", "wayland-fixture.patch")
+XKB_SIZE = os.path.getsize(XKB_KEYMAP)
 LOG = os.path.join(BUILD, "gtk-test.log")
 HOST_LOG = os.path.join(BUILD, "gtk-host.log")
-BLOCKER_LOG = os.path.join(BUILD, "gtk-blocker.log")
+
+# The shipped compositor opens this absolute path, both in the guest (where
+# the test stages it into FerrumFS) and on the host.  A host baseline is only
+# possible when the same path is already present; the test never creates
+# /disk or edits user/wayland.
+HOST_KEYMAP = "/disk/share/xkb/us.xkb"
 
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
@@ -87,6 +92,20 @@ def require(path: str, hint: str = "") -> None:
         raise Fail(f"missing {path}" + (f" ({hint})" if hint else ""))
 
 
+def expect(blob: bytes, needle: bytes, label: str) -> None:
+    if needle not in blob:
+        raise Fail(f"{label}: missing {needle.decode(errors='replace')}:\n"
+                   + blob.decode(errors="replace")[-6000:])
+
+
+def expect_re(blob: bytes, pattern: bytes, label: str) -> re.Match:
+    m = re.search(pattern, blob)
+    if not m:
+        raise Fail(f"{label}: no match for {pattern.decode(errors='replace')}:\n"
+                   + blob.decode(errors="replace")[-6000:])
+    return m
+
+
 def pkg_libs(pkg: str) -> list[str]:
     r = subprocess.run(["pkg-config", "--libs", pkg], capture_output=True, text=True)
     if r.returncode != 0:
@@ -95,7 +114,7 @@ def pkg_libs(pkg: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Build the real GTK probes, launcher, and test-fixture compositor
+# Build the real GTK probes and the static launcher
 # ---------------------------------------------------------------------------
 
 def build_probes() -> None:
@@ -117,38 +136,8 @@ def build_probes() -> None:
          os.path.join(ROOT, "tests/gtk/gtk_launch.c"), "-o", LAUNCH])
 
 
-def build_fixture() -> None:
-    src = os.path.join(GTK_DIR, "wayland-src")
-    if os.path.isdir(src):
-        shutil.rmtree(src)
-    shutil.copytree(os.path.join(ROOT, "user", "wayland"), src)
-    run(["patch", "-p1", "-i", FIXTURE_PATCH], cwd=src, quiet=True)
-    out("  build test-fixture Wayland compositor")
-    run(["rustc", "--edition", "2021", "-O",
-         "-C", "target-feature=+crt-static", "-C", "relocation-model=static",
-         "-C", "linker=cc", "-C", "link-arg=-fuse-ld=bfd",
-         "-C", "link-arg=-no-pie",
-         "-C", "link-arg=-Wl,-Ttext-segment=0x400000",
-         "-C", "link-arg=-Wl,--build-id=none", "-C", "strip=symbols",
-         os.path.join(src, "main.rs"), "-o", FIXTURE],
-        timeout=300, quiet=True)
-    r = subprocess.run(["readelf", "-lW", FIXTURE], capture_output=True, text=True)
-    if "INTERP" in r.stdout:
-        raise Fail("fixture compositor is not static")
-    loads = []
-    for line in r.stdout.splitlines():
-        p = line.split()
-        if p and p[0] == "LOAD":
-            loads.append((int(p[2], 16), int(p[5], 16)))
-    lo = min(v for v, _ in loads)
-    hi = max(v + n for v, n in loads)
-    if lo < 0x400000 or hi > 0x1000000:
-        raise Fail(f"fixture LOAD range {lo:#x}..{hi:#x} outside 4..16 MiB")
-    out(f"  fixture static ET_EXEC LOAD {lo:#x}..{hi:#x} OK")
-
-
 # ---------------------------------------------------------------------------
-# Host baseline: real GTK against the fixture compositor, no QEMU
+# Optional host baseline: real GTK against the shipped compositor, no QEMU
 # ---------------------------------------------------------------------------
 
 def host_env(sock: str, hold: str = "2") -> dict:
@@ -172,41 +161,73 @@ def host_env(sock: str, hold: str = "2") -> dict:
     return e
 
 
-def run_host() -> None:
-    out("== host GTK baseline against the test-fixture compositor")
+def host_baseline_reason() -> str | None:
+    """Return None when the host can safely run the shipped compositor."""
+    if not os.path.isfile(HOST_KEYMAP):
+        return (f"the shipped compositor opens {HOST_KEYMAP}, which is not "
+                "staged on this host and cannot be created without root")
+    if not (0 < os.path.getsize(HOST_KEYMAP) < 1024 * 1024):
+        return f"{HOST_KEYMAP} is not a plausible keymap"
+    if os.access("/dev/dri/card0", os.R_OK | os.W_OK):
+        return ("the shipped compositor would take over the host "
+                "/dev/dri/card0; no --headless flag exists")
+    return None
+
+
+def run_host() -> bool:
+    out("== host GTK baseline against the shipped compositor (optional)")
+    reason = host_baseline_reason()
+    if reason:
+        out(f"  SKIP host baseline: {reason}.")
+        out("       No fixture patch and no root/user-namespace mount is used.")
+        out("       The BIOS/UEFI guest runs are the authoritative proof.")
+        return False
+
+    host_size = os.path.getsize(HOST_KEYMAP)
     work = tempfile.mkdtemp(prefix="ferrum-gtk-host-")
     sock = os.path.join(work, "wayland-0")
+    open(HOST_LOG, "wb").close()
+    comp_log = open(HOST_LOG, "ab", buffering=0)
     env = dict(os.environ)
-    env["WAYLAND_KEYMAP"] = XKB_KEYMAP
-    proc = subprocess.Popen([FIXTURE, "--socket", sock, "--width", "800",
+    env["XDG_RUNTIME_DIR"] = work
+    proc = subprocess.Popen([SHIPPED, "--socket", sock, "--width", "800",
                              "--height", "600"], env=env,
-                            stdout=open(HOST_LOG, "w"), stderr=subprocess.STDOUT)
+                            stdout=comp_log, stderr=subprocess.STDOUT)
     try:
         deadline = time.time() + 15
         while time.time() < deadline and not os.path.exists(sock):
             if proc.poll() is not None:
-                raise Fail("host fixture compositor exited during startup")
+                raise Fail("host shipped compositor exited during startup")
             time.sleep(0.05)
         if not os.path.exists(sock):
-            raise Fail("host fixture socket did not appear")
+            raise Fail("host shipped compositor socket did not appear")
         for name, elf, marker in (("GTK3", GTK3, "GTK3-MAIN-EXIT"),
                                   ("GTK4", GTK4, "GTK4-MAIN-EXIT")):
             r = subprocess.run([elf], env=host_env(sock), capture_output=True,
                                text=True, timeout=60)
-            with open(HOST_LOG, "a") as f:
-                f.write(f"\n--- {name} ---\n{r.stdout}\n{r.stderr}\n")
+            with open(HOST_LOG, "ab") as f:
+                f.write(f"\n--- {name} ---\n{r.stdout}\n{r.stderr}\n".encode())
             if r.returncode != 0:
                 raise Fail(f"host {name} exited {r.returncode}:\n"
                            f"{r.stdout[-3000:]}\n{r.stderr[-3000:]}")
             if marker not in r.stdout or "-MAP-OK" not in r.stdout:
                 raise Fail(f"host {name} did not map/exit:\n{r.stdout[-3000:]}")
             out(f"  PASS host {name}: window mapped, cairo draw, clean exit")
+
+        blob = open(HOST_LOG, "rb").read()
+        expect(blob, f"WAYLAND-KEYMAP-FILE path={HOST_KEYMAP} size={host_size}".encode(),
+               "host shipped compositor keymap file")
+        expect_re(blob, rb"WAYLAND-KEYMAP client=\d+ format=1 size=%d\b" % host_size,
+                  "host shipped compositor keymap delivery")
+        out("  PASS host shipped compositor: XKB_V1 keymap delivered")
+        return True
     finally:
         proc.terminate()
         try:
             proc.wait(5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        comp_log.close()
 
 
 # ---------------------------------------------------------------------------
@@ -244,7 +265,7 @@ def hostfs_put(image: str, src: str, dst: str) -> None:
 def stage_fs(work: str) -> str:
     require(FS_BASE, "run make first")
     require(HOSTFS, "run make hostfs")
-    require(SHIPPED, "run make test-wayland first")
+    require(SHIPPED, "run make first")
     require(XKB_KEYMAP, "tests/gtk/fixtures/us.xkb is missing")
     fs = os.path.join(work, "ferrumfs.img")
     shutil.copyfile(FS_BASE, fs)
@@ -253,15 +274,17 @@ def stage_fs(work: str) -> str:
     for elf, guest in ((GTK3, "/bin/gtk3-hello"),
                        (GTK4, "/bin/gtk4-hello"),
                        (LAUNCH, "/bin/gtk-launch"),
-                       (FIXTURE, "/bin/wayland-fixture"),
                        (SHIPPED, "/bin/wayland-shipped")):
         entries.append((elf, guest))
         for src, dst in runtime_deps(elf):
             entries.append((src, dst))
 
-    # The probes and compositor live in the persistent FerrumFS, mounted as
-    # /disk in the guest.  hostfs paths are partition-root paths, so these
-    # are /fonts/... not /disk/fonts/...
+    # The probes and the shipped compositor live in the persistent FerrumFS,
+    # mounted as /disk in the guest.  hostfs paths are partition-root paths,
+    # so these are /fonts/... not /disk/fonts/...
+    #
+    # /share/xkb/us.xkb is the path the shipped compositor opens for its
+    # XKB_V1 keymap; no patch or fixture compositor is involved.
     entries += [
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
         ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/fonts/DejaVuSans.ttf"),
@@ -279,7 +302,7 @@ def stage_fs(work: str) -> str:
 
     # GTK3 calls xkb_keymap_new_from_names("evdev","pc105","us") at display
     # init, before the compositor's keymap event.  Stage the xkb-data tree so
-    # that default keymap is valid even before the fixture keymap arrives.
+    # that default keymap is valid even before the XKB_V1 keymap arrives.
     xkb = "/usr/share/X11/xkb"
     require(xkb, "install xkb-data")
     for dp, _, fns in os.walk(xkb):
@@ -448,38 +471,82 @@ def finish_gtk(g: Guest, program: str, mapped: bool,
     return g.prompt(timeout)
 
 
-def check_window_pixels(g: Guest, ppm: str, label: str) -> None:
+def window_rect(blob: bytes, label: str) -> tuple[int, int, int, int]:
+    rects = []
+    for m in re.finditer(
+            rb"WAYLAND-MAP client=\d+ surface=\d+ x=(-?\d+) y=(-?\d+) "
+            rb"w=(\d+) h=(\d+) scale=\d+", blob):
+        x, y, ww, hh = (int(v) for v in m.groups())
+        # Ignore cursor/panel-sized surfaces; the GTK toplevel is 480x240.
+        if ww >= 400 and hh >= 200:
+            rects.append((x, y, ww, hh))
+    if not rects:
+        raise Fail(f"{label}: no mapped toplevel in WAYLAND-MAP:\n"
+                   + blob.decode(errors="replace")[-5000:])
+    return rects[-1]
+
+
+def check_window_pixels(ppm: str, rect: tuple[int, int, int, int],
+                        label: str) -> None:
     sw, sh, px = w.read_ppm(ppm)
     if (sw, sh) != (1280, 800):
         raise Fail(f"{label}: scanout {sw}x{sh}, expected 1280x800")
-    # Window is mapped by the fixture at 16,16.  The colour bands start below
-    # a small label (GTK3 ~26 px, GTK4 ~18 px); y=76 is inside both.
-    for x, want, name in ((66, (255, 0, 0), "red"),
-                          (256, (0, 255, 0), "green"),
-                          (446, (0, 0, 255), "blue")):
-        w.check_rgb(px, sw, sh, x, 76, want, f"{label} {name}")
+    x, y, ww, hh = rect
+    if x < 0 or y < 0 or x + ww > sw or y + hh > sh:
+        raise Fail(f"{label}: window {ww}x{hh} at {x},{y} outside {sw}x{sh}")
+    # The toplevel has a small top label; sample the three cairo bands well
+    # below it in the drawing area, then search the centre for the magenta
+    # square (the drawing area is not necessarily centred in the 480x240
+    # window because of the label row).
+    by = y + (hh * 7) // 10
+    for num, den, want, name in ((1, 6, (255, 0, 0), "red"),
+                                 (1, 2, (0, 255, 0), "green"),
+                                 (5, 6, (0, 0, 255), "blue")):
+        bx = x + (ww * num) // den
+        w.check_rgb(px, sw, sh, bx, by, want, f"{label} {name}")
     found = False
-    # GTK4 adds a small client-side shadow/content offset even with
-    # decorated=false, so search a rectangle rather than assuming the exact
-    # 480x240 buffer origin.
-    for y in range(110, 220):
-        for x in range(220, 350):
-            r, gg, b = w.pixel(px, sw, x, y)
+    for cy in range(y + (hh * 2) // 5, y + (hh * 4) // 5, 2):
+        for cx in range(x + (ww * 2) // 5, x + (ww * 3) // 5, 2):
+            r, gg, b = w.pixel(px, sw, cx, cy)
             if abs(r - 255) <= 16 and abs(gg - 0) <= 16 and abs(b - 255) <= 16:
                 found = True
                 break
         if found:
             break
     if not found:
-        raise Fail(f"{label}: no magenta centre square in x=220..349,y=110..219")
+        raise Fail(f"{label}: no magenta centre square inside window "
+                   f"{ww}x{hh} at {x},{y}")
     if w.save_png(ppm, ppm[:-4] + ".png"):
         out(f"  wrote {ppm[:-4]}.png")
 
 
-def run_fixture(uefi: bool, fs: str, work: str) -> None:
+def read_commit(g: Guest, blob: bytes, timeout: float = 120) -> bytes:
+    """Return the bytes needed to complete a WAYLAND-COMMIT/RELEASE pair.
+
+    The compositor logs the commit line and then immediately the release; the
+    release marker guarantees the whole commit line (including 480x240) is in
+    the captured bytes rather than split at the next read boundary.
+    """
+    if b"WAYLAND-COMMIT" not in blob or b"WAYLAND-RELEASE" not in blob:
+        return g.serial.read_until(b"WAYLAND-RELEASE", timeout)
+    return b""
+
+
+def expect_no_old_blockers(blob: bytes, label: str) -> None:
+    for bad in (b"pool resize beyond mapping", b"pool resize remap failed",
+                b"ack_configure serial mismatch",
+                b"does not provide one or more of the required interfaces",
+                b"WAYLAND-ERROR"):
+        if bad in blob:
+            raise Fail(f"{label}: shipped compositor still reports "
+                       f"{bad.decode(errors='replace')}:\n"
+                       + blob.decode(errors="replace")[-6000:])
+
+
+def run_windows(uefi: bool, fs: str, work: str) -> None:
     tag = "UEFI" if uefi else "BIOS"
-    out(f"== {tag} fixture compositor: real GTK3/GTK4 windows")
-    fwork = os.path.join(work, "fixture")
+    out(f"== {tag} shipped compositor: real GTK3/GTK4 windows")
+    fwork = os.path.join(work, tag.lower())
     os.makedirs(fwork, exist_ok=True)
     disk = make_disk(fwork, fs, uefi)
     g = Guest(disk, uefi, virtio=True)
@@ -488,12 +555,19 @@ def run_fixture(uefi: bool, fs: str, work: str) -> None:
     try:
         boot = g.serial.read_until(b"ferrum:/# ", 600)
         transcript += boot
-        if b"FerrumOS" not in boot:
-            raise Fail(f"{tag}: kernel did not boot")
+        expect(boot, b"FerrumOS", f"{tag} boot")
         g.prompt(1)
-        transcript += start_compositor(g, "/disk/bin/wayland-fixture",
-                                       "/run/wayland-0")
+        start = start_compositor(g, "/disk/bin/wayland-shipped",
+                                 "/run/wayland-0")
+        transcript += start
+        expect(start, b"WAYLAND-READY socket=/run/wayland-0", f"{tag} ready")
+        expect(start,
+               f"WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size={XKB_SIZE}".encode(),
+               f"{tag} shipped keymap file")
+        out(f"  PASS {tag} shipped compositor: loaded "
+            f"/disk/share/xkb/us.xkb ({XKB_SIZE} bytes)")
 
+        # ---- GTK3 ------------------------------------------------------
         first = start_gtk(g, "/run/wayland-0", "gtk3-hello", "45",
                           "GTK3-MAP-OK")
         transcript += first
@@ -501,20 +575,33 @@ def run_fixture(uefi: bool, fs: str, work: str) -> None:
             raise Fail(f"{tag}: GTK3 did not map:\n"
                        + first.decode(errors="replace")[-6000:])
         if b"GTK3-DRAW-OK" not in first:
-            more = g.serial.read_until(b"GTK3-DRAW-OK", 30)
+            more = g.serial.read_until(b"GTK3-DRAW-OK", 60)
             first += more
             transcript += more
+        more = read_commit(g, first)
+        first += more
+        transcript += more
+        expect(first, b"GTK3-MAP-OK", f"{tag} GTK3 map")
+        expect(first, b"GTK3-DRAW-OK", f"{tag} GTK3 draw")
+        expect(first, b"GTK3-INIT-OK display=/run/wayland-0 type=GdkWaylandDisplay",
+               f"{tag} GTK3 init")
+        expect_re(first, rb"WAYLAND-KEYMAP client=\d+ format=1 size=%d\b" % XKB_SIZE,
+                  f"{tag} GTK3 keymap delivery")
+        expect_re(first, rb"WAYLAND-COMMIT client=\d+ surface=\d+ buffer=\d+ "
+                          rb"480x240 attach=-?\d+,-?\d+ pos=-?\d+,-?\d+ z=\d+ serial=\d+",
+                  f"{tag} GTK3 commit")
+        rect3 = window_rect(first, f"{tag} GTK3")
         ppm = os.path.join(BUILD, f"gtk3-{tag.lower()}.ppm")
         time.sleep(1.0)
         g.qmp.screendump(ppm)
-        check_window_pixels(g, ppm, f"{tag} GTK3")
+        check_window_pixels(ppm, rect3, f"{tag} GTK3")
         second = finish_gtk(g, "gtk3-hello", True)
         transcript += second
-        if b"GTK3-MAIN-EXIT" not in second:
-            raise Fail(f"{tag}: GTK3 did not exit cleanly:\n"
-                       + second.decode(errors="replace")[-4000:])
-        out(f"  PASS {tag} GTK3: window mapped, 480x240 surface committed, pixels OK")
+        expect(second, b"GTK3-MAIN-EXIT", f"{tag} GTK3 exit")
+        out(f"  PASS {tag} GTK3: shipped XKB_V1 keymap, window mapped, "
+            f"480x240 surface committed, pixels OK")
 
+        # ---- GTK4 ------------------------------------------------------
         first4 = start_gtk(g, "/run/wayland-0", "gtk4-hello", "45",
                            "GTK4-MAP-OK")
         transcript += first4
@@ -522,97 +609,54 @@ def run_fixture(uefi: bool, fs: str, work: str) -> None:
             raise Fail(f"{tag}: GTK4 did not map:\n"
                        + first4.decode(errors="replace")[-6000:])
         if b"GTK4-DRAW-OK" not in first4:
-            more = g.serial.read_until(b"GTK4-DRAW-OK", 30)
-            first4 += more
-            transcript += more
+            more4 = g.serial.read_until(b"GTK4-DRAW-OK", 60)
+            first4 += more4
+            transcript += more4
+        more4 = read_commit(g, first4)
+        first4 += more4
+        transcript += more4
+        expect(first4, b"GTK4-MAP-OK", f"{tag} GTK4 map")
+        expect(first4, b"GTK4-DRAW-OK", f"{tag} GTK4 draw")
+        expect(first4, b"GTK4-INIT-OK display=/run/wayland-0 type=GdkWaylandDisplay",
+               f"{tag} GTK4 init")
+        expect_re(first4, rb"WAYLAND-KEYMAP client=\d+ format=1 size=%d\b" % XKB_SIZE,
+                  f"{tag} GTK4 keymap delivery")
+        expect_re(first4,
+                  rb"WAYLAND-BIND client=\d+ name=\d+ "
+                  rb"interface=wl_data_device_manager version=3 id=\d+",
+                  f"{tag} GTK4 wl_data_device_manager bind")
+        out(f"  PASS {tag} GTK4: saw wl_data_device_manager version=3")
+        expect_re(first4, rb"WAYLAND-COMMIT client=\d+ surface=\d+ buffer=\d+ "
+                           rb"480x240 attach=-?\d+,-?\d+ pos=-?\d+,-?\d+ z=\d+ serial=\d+",
+                  f"{tag} GTK4 commit")
+        rect4 = window_rect(first4, f"{tag} GTK4")
         ppm4 = os.path.join(BUILD, f"gtk4-{tag.lower()}.ppm")
         time.sleep(1.0)
         g.qmp.screendump(ppm4)
-        check_window_pixels(g, ppm4, f"{tag} GTK4")
+        check_window_pixels(ppm4, rect4, f"{tag} GTK4")
         second4 = finish_gtk(g, "gtk4-hello", True)
         transcript += second4
-        if b"GTK4-MAIN-EXIT" not in second4:
-            raise Fail(f"{tag}: GTK4 did not exit cleanly:\n"
-                       + second4.decode(errors="replace")[-4000:])
-        out(f"  PASS {tag} GTK4: window mapped, cairo render, pixels OK")
+        expect(second4, b"GTK4-MAIN-EXIT", f"{tag} GTK4 exit")
+        out(f"  PASS {tag} GTK4: wl_data_device_manager, XKB_V1 keymap, "
+            f"window mapped, cairo render, pixels OK")
+
+        expect_no_old_blockers(bytes(transcript), f"{tag} shipped compositor")
     finally:
         try:
             g.prompt(5)
         except Exception:
             pass
         g.stop()
-        with open(os.path.join(BUILD, f"gtk-{tag.lower()}.log"), "wb") as f:
+        log = os.path.join(BUILD, f"gtk-{tag.lower()}.log")
+        with open(log, "wb") as f:
             f.write(bytes(transcript))
-        out(f"  log: {os.path.join(BUILD, f'gtk-{tag.lower()}.log')}")
-
-
-def run_blocker(fs: str, work: str) -> None:
-    out("== BIOS shipped G6 compositor: expected GTK blockers")
-    bwork = os.path.join(work, "blocker")
-    os.makedirs(bwork, exist_ok=True)
-    disk = make_disk(bwork, fs, False)
-    g = Guest(disk, False, virtio=False)
-    g.start()
-    transcript = bytearray()
-    try:
-        boot = g.serial.read_until(b"ferrum:/# ", 600)
-        transcript += boot
-        if b"FerrumOS" not in boot:
-            raise Fail("blocker: kernel did not boot")
-        g.prompt(1)
-        transcript += start_compositor(g, "/disk/bin/wayland-shipped",
-                                       "/run/wayland-0")
-
-        # GTK4 fails during gtk_init_check and exits, so run it first.
-        g.send("linux /disk/bin/gtk-launch /disk/bin/gtk4-hello wayland "
-               "plain 10 /run/wayland-0")
-        b4 = g.serial.read_until(b"required interfaces", 600)
-        b4b = finish_gtk(g, "gtk4-hello", False, 120)
-        transcript += b4 + b4b
-        with open(BLOCKER_LOG, "ab") as f:
-            f.write(b4 + b4b)
-        if b"required interfaces" not in (b4 + b4b):
-            raise Fail("shipped G6 did not reproduce the GTK4 "
-                       "required-interface blocker:\n"
-                       + (b4 + b4b).decode(errors="replace")[-4000:])
-        out("  PASS shipped G6 blocker: GTK4 requires wl_data_device_manager")
-
-        # GTK3 may stay in its main loop after the compositor drops the
-        # connection.  Capture the protocol error and stop QEMU; do not wait
-        # for a shell prompt.
-        g.send("linux /disk/bin/gtk-launch /disk/bin/gtk3-hello wayland "
-               "plain 10 /run/wayland-0")
-        b3 = g.serial.read_until(b"pool resize beyond mapping", 600)
-        b3 += g.serial.read_until(b"GTK3-INIT-OK", 20)
-        transcript += b3
-        with open(BLOCKER_LOG, "ab") as f:
-            f.write(b3)
-        if b"pool resize beyond mapping" not in b3:
-            raise Fail("shipped G6 did not reproduce the shm resize blocker:\n"
-                       + b3.decode(errors="replace")[-4000:])
-        if b"GTK3-MAP-OK" in b3:
-            raise Fail("GTK3 unexpectedly mapped on shipped G6")
-        out("  PASS shipped G6 blocker: GTK3 stopped at wl_shm_pool.resize "
-            "(pool resize beyond mapping)")
-    finally:
-        try:
-            g.prompt(5)
-        except Exception:
-            pass
-        g.stop()
-        with open(os.path.join(BUILD, "gtk-blocker.log"), "wb") as f:
-            f.write(bytes(transcript))
-        out(f"  log: {os.path.join(BUILD, 'gtk-blocker.log')}")
+        out(f"  log: {log}")
 
 
 def run_guest(uefi: bool) -> None:
-    tag = "UEFI" if uefi else "BIOS"
-    out(f"== {tag} GTK guest run")
-    work = tempfile.mkdtemp(prefix=f"ferrum-gtk-{tag.lower()}-")
+    work = tempfile.mkdtemp(prefix=f"ferrum-gtk-{('uefi' if uefi else 'bios')}-")
     fs = stage_fs(work)
-    run_fixture(uefi, fs, work)
-    if not uefi:
-        run_blocker(fs, work)
+    run_windows(uefi, fs, work)
 
 
 def main() -> int:
@@ -621,18 +665,24 @@ def main() -> int:
                     default="all")
     a = ap.parse_args()
     open(LOG, "w").close()
-    open(BLOCKER_LOG, "w").close()
+    host_ran = False
     try:
-        out("== build GTK probes, launcher and test-fixture compositor")
+        out("== build GTK3/GTK4 probes and static launcher")
         build_probes()
-        build_fixture()
         if a.mode in ("all", "host"):
-            run_host()
+            host_ran = run_host()
         if a.mode in ("all", "bios"):
             run_guest(False)
         if a.mode in ("all", "uefi"):
             run_guest(True)
-        out("\nGTK-TEST: PASS (host + guest fixture; shipped blockers reproduced)")
+        if a.mode == "host" and not host_ran:
+            out("\nGTK-TEST: PASS (host baseline skipped; no guest mode requested)")
+        elif host_ran:
+            out("\nGTK-TEST: PASS (shipped compositor; host baseline + "
+                "BIOS/UEFI GTK3/GTK4 windows)")
+        else:
+            out("\nGTK-TEST: PASS (shipped compositor; BIOS/UEFI GTK3/GTK4 "
+                "windows, host baseline skipped)")
         return 0
     except Fail as e:
         out(f"\nGTK-TEST: FAIL: {e}")
