@@ -1822,7 +1822,7 @@ int main(int argc, char **argv) {
     int brief = 0;
     int data_test = 0;
     int sub_test = 0;
-    int exit_after_ms = 60000;
+    int exit_after_ms = 300000;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
