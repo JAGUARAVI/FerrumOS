@@ -375,7 +375,7 @@ def build_disk(work: str, fixtures: Fixtures) -> str:
 
 def drive_boot1(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FFS2 mounted", "FFS2 mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS2 mounted", "FFS2 mount")], q.mode)
 
     out = run_pkg(report, q, f"list --root {TARGET_ROOT}", 0, ["pkg: no packages installed"])
     run_pkg(report, q, "", 1, ["usage:"])
@@ -505,7 +505,7 @@ def host_verify_installed(report: Report, mode: str, image: str, work: str):
 
 def drive_boot2(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FFS2 mounted", "FFS2 mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS2 mounted", "FFS2 mount")], q.mode)
     run_pkg(report, q, f"list --root {TARGET_ROOT}", 0,
             ["libdemo 1.0.0 files=1 deps=0", "demo 1.0.0 files=3 deps=1"])
     run_pkg(report, q, f"verify demo --root {TARGET_ROOT}", 0,

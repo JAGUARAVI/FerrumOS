@@ -320,7 +320,7 @@ def main() -> int:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
             for marker in (
-                "FFS2 mounted at /disk",
+                "FerrumFS2 mounted at /disk",
                 "FAT32 mounted read-only at /esp",
             ):
                 if marker not in boot:
@@ -386,7 +386,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FFS2 mounted at /disk" not in boot:
+            if "FerrumFS2 mounted at /disk" not in boot:
                 failures.append("boot 2 did not mount /disk")
             def cmd2(text, expects, timeout=120):
                 out = strip(q.send(text, timeout))

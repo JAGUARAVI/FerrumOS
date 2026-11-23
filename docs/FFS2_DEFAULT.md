@@ -23,8 +23,8 @@ data-partition format; FAT32 remains the ESP/interchange format.  Explicit
 `tools/mkffs2.py` (deterministic `ffs2-mkfs` plus an `/bin/js` transaction).
 `hostfs` reads and writes that image directly, and the FS, Linux-ABI,
 browser, GTK and Firefox tests copy it before injecting their payloads.  It is
-not placed in `build/ferrum-*.img` by default, but both hybrid images carry a
-partition with the same format.
+kept as a separate raw image; both hybrid images embed a partition of the same
+format.
 
 Host inspection of the default FFS2 image:
 
@@ -35,9 +35,9 @@ ffs2/bin/ffs2-read --image build/ffs2.img cat /hello.txt
 ffs2/bin/fsck.ffs2 --check --image build/ffs2.img
 ```
 
-`tests/nativejs/prepare_image.py` verifies the partition magic and injects
-files with `ffs2-write`, so `make test-nativejs`, `make test-dom` and
-`make test-shell` keep working.
+`tests/nativejs/prepare_image.py` verifies the FFS2 magic and injects files
+with `hostfs`, so `make test-nativejs`, `make test-dom` and `make test-shell`
+keep working.
 
 ## File-size limits
 

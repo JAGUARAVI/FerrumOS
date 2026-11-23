@@ -229,7 +229,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FFS2 mounted" not in boot:
+            if "FerrumFS2 mounted" not in boot:
                 failures.append("boot 1 did not mount /disk")
 
             # ---- memfs /tmp ------------------------------------------------
@@ -270,7 +270,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FFS2 mounted" not in boot:
+            if "FerrumFS2 mounted" not in boot:
                 failures.append("boot 2 did not mount /disk")
             check(q, "readlink /disk/rellink", ["ltarget"])
             check(q, "cat /disk/rellink", ["shared-hard-bytes"])
