@@ -1,10 +1,12 @@
-# FerrumOS Wayland: bounded `wl_shm` + `wl_data_device_manager` core
+# FerrumOS Wayland: bounded `wl_shm` + data-device + subcompositor core
 
 This document describes the **bounded `wl_shm` compositor core** in
 `user/wayland/` and the wire-level clients in `tests/wayland/`.  The core now
-also implements a real `wl_data_device_manager` version 3 M1: selection
-offers, pipe-backed clipboard transfers and drag-and-drop with data offers.
-It is still a minimal Wayland wire implementation, not a desktop.
+also implements a real `wl_data_device_manager` version 3 M1 (selection
+offers, pipe-backed clipboard transfers, drag-and-drop with data offers) and
+`wl_subcompositor`/`wl_subsurface` M1 (synchronized/desynchronized child
+surfaces, parent/sibling stacking and parent-relative composition).  It is
+still a minimal Wayland wire implementation, not a desktop.
 
 **It is not Weston, Sway, Hyprland, GNOME, KDE, GTK or X11.** The compositor
 does not link libwayland, libdrm, libinput, libxkbcommon, GBM/EGL/GLES/Vulkan;
@@ -108,13 +110,16 @@ payload and oversized message are protocol errors: the server sends
 | `xdg_positioner` | 1 | `destroy` and all `set_*` requests accepted/validated; positioning is not applied to toplevels |
 | `xdg_surface` | 1 | `destroy`, `get_toplevel`, `set_window_geometry`, `ack_configure`; `configure` |
 | `xdg_toplevel` | 1 | `destroy`, `set_parent`, `set_title`, `set_app_id`, `show_window_menu`, `move`, `resize`, `set_max_size`, `set_min_size`, `set_maximized`, `unset_maximized`, `set_fullscreen`, `unset_fullscreen`, `set_minimized`; `configure`, `close` |
+| `wl_subcompositor` | 1 | `destroy`, `get_subsurface`; `bad_surface`, `bad_parent` |
+| `wl_subsurface` | 1 | `destroy`, `set_position`, `place_above`, `place_below`, `set_sync`, `set_desync`; `bad_surface` |
 | `wl_data_device_manager` | 3 | `create_data_source`, `get_data_device`; `dnd_action` enum values copy/move/ask |
 | `wl_data_source` | 3 | `offer`, `destroy`, `set_actions`; `target`, `send`, `cancelled`, `dnd_drop_performed`, `dnd_finished`, `action` |
 | `wl_data_device` | 3 | `start_drag`, `set_selection`, `release`; `data_offer`, `enter`, `leave`, `motion`, `drop`, `selection` |
 | `wl_data_offer` | 3 | `accept`, `receive`, `destroy`, `finish`, `set_actions`; `offer`, `source_actions`, `action` |
 
 `xdg_surface.get_popup` is deliberately rejected with an implementation
-error: subsurfaces/popups are not implemented.
+error: xdg popups are not implemented.  Child surfaces use the separate
+`wl_subcompositor`/`wl_subsurface` role described below.
 
 ### Serial / configure flow
 
@@ -169,6 +174,42 @@ routing:
   agents, DnD timeouts and drag icons with hotspots are not implemented.
   Selection delivery follows keyboard focus; the serial argument to
   `set_selection` is logged but not matched to an implicit grab.
+
+## Subcompositor M1
+
+`wl_subcompositor` exposes `get_subsurface(child, parent)` with real role and
+tree validation:
+
+* the child must be a `wl_surface` with no xdg, toplevel, drag-icon or existing
+  subsurface role (`bad_surface` 0);
+* the parent must be a different `wl_surface` and must not be one of the
+  child's descendants (`bad_parent` 1); adding an edge that would exceed the
+  16-level tree bound is rejected;
+* the new association starts synchronized and is double-buffered: it enters
+  the parent's pending stack and becomes visible on the parent's next commit.
+
+`wl_subsurface.set_position` stores a pending parent-relative offset that is
+adopted by the next parent commit. `place_above`/`place_below` edit a pending
+copy of the parent's stack; the sibling must be the parent or a direct sibling
+of the same parent (`bad_surface` 0). Stack and offset changes are independent
+of the child's sync mode, as required by the protocol.
+
+A synchronized child's `wl_surface.commit` snapshots buffer, attach offset,
+scale, transform, regions and frame callbacks instead of presenting; the
+parent commit applies the cached state immediately and then recursively
+applies grandchildren. `set_desync` makes later child commits immediate (when
+no ancestor is synchronized) and applies an existing cache immediately; frame
+callbacks and `wl_buffer.release` follow the applied state. `destroy` removes
+the role and parent-stack entry and unmaps the child immediately.
+
+Composition walks each compound window's stack bottom-to-top, so a child can
+be below or above its parent and siblings. Child coordinates are parent
+origin + `set_position` offset + attach offset; they are not clipped to the
+parent. Hit testing follows the same stack, and a parent move/raise/maximize
+carries its whole subtree because positions are computed from the root.
+Subsurfaces are counted by the normal 512-object, 8-client bounds; nesting is
+capped at 16. This is single-level shm composition: no dmabuf, YUV overlay,
+popup, viewporter, input-region inheritance or hardware plane is claimed.
 
 ## Rendering
 
@@ -235,6 +276,8 @@ grab, no hotplug, no multiple seats and no keyboard repeat timer.
 | string / array argument | 4096 bytes |
 | data-source MIME types | 16, each at most 255 bytes |
 | data offers | counted in the 512-object client cap; no unbounded hidden queue |
+| subsurface tree depth | 16 (parent + descendants); `get_subsurface` rejects deeper trees |
+| subsurface stack | bounded by the 512-object cap; pending stack is a `Vec` bounded by parent children |
 
 There are no locks in the compositor event loop; all state is single-threaded
 BSP userspace. Malformed/truncated messages are rejected without panics.
@@ -262,25 +305,34 @@ q35 + `virtio-gpu-pci` + `virtio-tablet-pci`, injects
    compositor; then QMP presses on A, calls `start_drag`, enters B, negotiates
    `copy`, receives `ferrum-dnd-payload`, drops, finishes and reaches
    `WL-DATA-DND-FINISHED`;
-5. a second client with a different palette, buffer scale 2 and attach offset
+5. `/bin/wlclient --sub-test` maps a 640x480 xdg parent plus two 64x64 shm
+   children. QMP checks prove: synchronized child cached until the parent
+   commit, parent-relative position then move, child below/above the parent,
+   second-child top stacking, sibling `place_above`/`place_below`,
+   `set_desync` buffer commit without a parent commit, and immediate unmap on
+   `wl_subsurface.destroy`; each stage round-trips before the screenshot;
+6. a second client with a different palette, buffer scale 2 and attach offset
    4,8, plus the first client still visible outside the overlap;
-6. evdev pointer enter/motion/button, `KEY_A` through `wl_keyboard`, ESC ->
+7. evdev pointer enter/motion/button, `KEY_A` through `wl_keyboard`, ESC ->
    `xdg_toplevel.close`, clean client exit and server survival;
-7. seven protocol/shm/data probes (unknown object, unknown opcode, bad message
-   size, bad stride, out-of-bounds buffer, unsupported format, invalid DnD
-   action mask) with expected `wl_display.error` object/code values; and an
-   xdg states probe;
-8. abrupt client disconnect followed by a third client on the same server;
-9. a second boot with `-vga std` and no virtio-gpu: `WAYLAND-NODRM`,
-   headless commit, buffer release, client exit 0, VBE console still renders.
+8. ten protocol/shm/data/subsurface probes (unknown object, unknown opcode,
+   bad message size, bad stride, out-of-bounds buffer, unsupported format,
+   invalid DnD action mask, xdg role on a subsurface child, self-parent,
+   non-sibling stack reference) with expected `wl_display.error` object/code
+   values; and an xdg states probe;
+9. abrupt client disconnect followed by a third client on the same server;
+10. a second boot with `-vga std` and no virtio-gpu: `WAYLAND-NODRM`,
+    headless commit, buffer release, client exit 0, VBE console still renders.
 
 Evidence is written to `build/wayland-client1.{ppm,png}`,
 `build/wayland-client2.{ppm,png}`, `build/wayland-client3.{ppm,png}`,
-`build/wayland-headless.ppm` and `build/wayland-test.log`.  The log records
-`WL-DATA-CLIPBOARD-OK`, `WL-DATA-DND-ENTER`, `WL-DATA-DND-ACCEPT`,
-`WL-DATA-PAYLOAD`, `WL-DATA-DND-FINISHED` and `WL-DATA-ALL-OK`, plus the
-compositor's `WAYLAND-DATA-*`/`WAYLAND-DND-*` routing lines; no payload is
-accepted from a log-only assertion.
+`build/wayland-subsurface-*.{ppm,png}`, `build/wayland-headless.ppm` and
+`build/wayland-test.log`.  The log records `WL-DATA-CLIPBOARD-OK`,
+`WL-DATA-DND-ENTER`, `WL-DATA-DND-ACCEPT`, `WL-DATA-PAYLOAD`,
+`WL-DATA-DND-FINISHED`, `WL-DATA-ALL-OK` and every `WL-SUB-CHECK`/
+`WL-SUB-ALL-OK`, plus the compositor's `WAYLAND-DATA-*`/`WAYLAND-DND-*` and
+`WAYLAND-SUBSURFACE-*` lines; no payload or pixel is accepted from a log-only
+assertion.
 
 ### Native ABI test: `make test-wayland-native`
 
@@ -308,13 +360,17 @@ then boots BIOS q35 with `virtio-gpu-pci` and `virtio-tablet-pci`.  It proves:
 7. the native compositor also serves the static Linux-ABI two-connection
    data-device client: clipboard and QMP-driven DnD payloads flow through
    native `int 0x80` `SCM_RIGHTS` forwarding;
-8. a second boot with `-vga std` and no virtio-gpu prints `WAYLAND-NODRM`,
+8. the same native compositor serves `--sub-test` and the QMP sub-surface
+   stage checks (sync cache, parent/sibling stack, desync, destroy);
+9. a second boot with `-vga std` and no virtio-gpu prints `WAYLAND-NODRM`,
    serves the native client headlessly (`WAYLAND-HEADLESS-COMMIT`), releases
    the buffer, exits 0, and the VBE console still renders.
 
 Evidence: `build/wayland-native-client.{ppm,png}`,
 `build/wayland-native-libwayland.{ppm,png}`,
-`build/wayland-native-headless.ppm` and `build/wayland-native-test.log`.
+`build/wayland-native-headless.ppm`, the
+`build/wayland-subsurface-*.{ppm,png}` captures and
+`build/wayland-native-test.log`.
 
 One observed native-ABI gap: `SYS_OPEN` (8) still returns Linux `ENOENT`
 (-2) for a missing VFS path, which shares the native `ENOMEM` value instead of
@@ -325,14 +381,15 @@ kernel translation is not fixed by this change.
 **Explicit non-claims for the native build:** it is still the same bounded
 minimal `wl_shm`/xdg-shell core.  It is not Weston, Sway, Hyprland, GNOME,
 KDE, GTK or X11, does not run those binaries, and has no GBM/EGL/GLES/Vulkan,
-dmabuf/PRIME, explicit sync/fences, page-flip events, subsurfaces, popups,
-layer-shell, xdg-decoration, fractional scale, primary selection, IME,
-touch, multiple seats/outputs, hotplug, DRM master/auth, decorations or
-window-management policy.  The data-device M1 is selection + one DnD
-operation with fd payload forwarding, not a clipboard manager.  All
-composition is CPU-side into one XRGB8888 dumb buffer.  The libwayland proof
-is one client library, not arbitrary toolkit compatibility; QEMU is the test
-machine, not a physical-GPU claim.
+dmabuf/PRIME, explicit sync/fences, page-flip events, popups, layer-shell,
+xdg-decoration, fractional scale, primary selection, IME, touch, multiple
+seats/outputs, hotplug, DRM master/auth, decorations or window-management
+policy.  Subsurface M1 is shm-only, depth-bounded and has no dmabuf/YUV
+offload.  The data-device M1 is selection + one DnD operation with fd payload
+forwarding, not a clipboard manager.  All composition is CPU-side into one
+XRGB8888 dumb buffer.  The libwayland proof is one client library, not
+arbitrary toolkit compatibility; QEMU is the test machine, not a
+physical-GPU claim.
 
 ## G7 M1: real libwayland-client
 
@@ -356,9 +413,11 @@ Weston/Sway/GTK/Hyprland or arbitrary toolkit compatibility.
   protocol stubs and toolkit clients are not tested.
 * No GBM, EGL, GLES, Vulkan, virgl, GPU acceleration or zero-copy.
 * No dmabuf, PRIME, explicit sync, fences, deadlines or page-flip events.
-* No subsurfaces, popups, layer-shell, xdg-decoration, fractional scale,
-  viewporter, pointer constraints, relative pointer, tablet protocols or
-  presentation-time.
+* Subsurface M1 exists for shm parent/child stacks (sync/desync, stack,
+  position, destroy).  There are no xdg popups, layer-shell, xdg-decoration,
+  fractional scale, viewporter, pointer constraints, relative pointer,
+  tablet protocols or presentation-time; subsurface windows are not
+  automatically clipped or given independent input regions.
 * Data-device M1 exists (selection, DnD, fd forwarding) but there is no
   clipboard manager/history, primary selection, MIME conversion, input
   method, text-input or accessibility protocol.  The native Ferrum desktop

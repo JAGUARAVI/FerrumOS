@@ -168,11 +168,12 @@ native-ABI and Linux-ABI compositor builds.
    toplevels; users move windows with `xdg_toplevel.move`.
 
 The compositor also implements `wl_data_device_manager` v3 (selection, DnD,
-pipe-backed payloads) as a separate protocol milestone.  The native shell here
-does not yet create data sources/offers or expose copy/paste UI; its About
-window deliberately still reports no clipboard support for *this shell*.
-There is no custom shell protocol, no layer-shell, no xdg-decoration and no
-popup/subsurface.
+pipe-backed payloads) and `wl_subcompositor`/`wl_subsurface` (sync/desync,
+parent/sibling stacks, parent-relative shm composition) as separate protocol
+milestones.  The native shell here does not yet create data sources/offers,
+expose copy/paste UI or use subsurface children; its About window deliberately
+still reports no clipboard support for *this shell*.  There is no custom shell
+protocol, no layer-shell, no xdg-decoration and no xdg popup.
 
 ## Shell behaviour
 
@@ -336,9 +337,10 @@ Coverage boundaries:
   toolkit compatibility.
 * No X11 or XWayland; no Wayland protocol other than the bounded
   `wl_compositor`/`wl_shm`/`wl_seat`/`wl_output`/xdg-shell surface.
-* No layer-shell, xdg-decoration, server-side decorations, subsurfaces,
-  popups, xdg-activation, foreign-toplevel, screencopy, viewporter or
-  fractional-scale protocol.
+* No layer-shell, xdg-decoration, server-side decorations, xdg popups,
+  xdg-activation, foreign-toplevel, screencopy, viewporter or fractional-scale
+  protocol.  The compositor has a shm subsurface M1, but this shell does not
+  use child surfaces.
 * The shared compositor has a data-device M1 (selection, drag-and-drop, fd
   payload forwarding; see [WAYLAND.md](WAYLAND.md)).  This native shell still
   has no clipboard UI, no primary selection, no DnD source/target handling,

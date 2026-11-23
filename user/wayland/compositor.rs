@@ -32,6 +32,7 @@ const MAX_CLIENT_BUF: usize = MAX_MESSAGE * 2;
 const MAX_REGION_RECTS: usize = 64;
 const MAX_DATA_MIMES: usize = 16;
 const MAX_MIME_LEN: usize = 255;
+const MAX_SUBSURFACE_DEPTH: u32 = 16;
 
 const GLOBAL_COMPOSITOR: u32 = 1;
 const GLOBAL_SHM: u32 = 2;
@@ -39,12 +40,14 @@ const GLOBAL_SEAT: u32 = 3;
 const GLOBAL_OUTPUT: u32 = 4;
 const GLOBAL_XDG: u32 = 5;
 const GLOBAL_DATA_DEVICE: u32 = 6;
+const GLOBAL_SUBCOMPOSITOR: u32 = 7;
 
 const COMPOSITOR_VERSION: u32 = 4;
 const SHM_VERSION: u32 = 1;
 const SEAT_VERSION: u32 = 5;
 const OUTPUT_VERSION: u32 = 3;
 const XDG_VERSION: u32 = 1;
+const SUBCOMPOSITOR_VERSION: u32 = 1;
 
 // wl_display error codes
 const DISPLAY_INVALID_OBJECT: u32 = 0;
@@ -89,6 +92,29 @@ const DATA_SOURCE_INVALID_ACTION_MASK: u32 = 0;
 const DATA_SOURCE_INVALID_SOURCE: u32 = 1;
 
 #[derive(Clone)]
+struct CachedSurface {
+    buffer: Option<u32>,
+    attach_x: i32,
+    attach_y: i32,
+    scale: i32,
+    transform: i32,
+    frame_callbacks: Vec<u32>,
+    input_region: Option<u32>,
+    opaque_region: Option<u32>,
+    damaged: bool,
+}
+
+#[derive(Clone)]
+struct SubsurfaceState {
+    parent: u32,
+    x: i32,
+    y: i32,
+    sync: bool,
+    pending: Option<CachedSurface>,
+    pending_pos: Option<(i32, i32)>,
+}
+
+#[derive(Clone)]
 struct Surface {
     buffer: Option<u32>,
     attach_x: i32,
@@ -111,6 +137,9 @@ struct Surface {
     toplevel: Option<u32>,
     dnd_icon: bool,
     damaged: bool,
+    subsurface: Option<SubsurfaceState>,
+    sub_stack: Vec<u32>,
+    sub_stack_pending: Option<Vec<u32>>,
 }
 
 impl Default for Surface {
@@ -137,6 +166,9 @@ impl Default for Surface {
             toplevel: None,
             dnd_icon: false,
             damaged: false,
+            subsurface: None,
+            sub_stack: Vec::new(),
+            sub_stack_pending: None,
         }
     }
 }
@@ -222,6 +254,11 @@ struct XdgToplevel {
     app_id: String,
     maximized: bool,
     fullscreen: bool,
+}
+
+struct SubsurfaceObj {
+    surface: u32,
+    parent: u32,
 }
 
 /// Identity of a `wl_data_source` object.  Slot reuse after a disconnect is
@@ -311,6 +348,8 @@ enum ObjKind {
     DataSource,
     DataDevice,
     DataOffer,
+    Subcompositor,
+    Subsurface,
     Ignored,
 }
 
@@ -337,6 +376,8 @@ enum Obj {
     DataSource(DataSource),
     DataDevice(DataDeviceState),
     DataOffer(DataOffer),
+    Subcompositor,
+    Subsurface(SubsurfaceObj),
     Ignored,
 }
 
@@ -365,6 +406,8 @@ impl Obj {
             Obj::DataSource(_) => ObjKind::DataSource,
             Obj::DataDevice(_) => ObjKind::DataDevice,
             Obj::DataOffer(_) => ObjKind::DataOffer,
+            Obj::Subcompositor => ObjKind::Subcompositor,
+            Obj::Subsurface(_) => ObjKind::Subsurface,
             Obj::Ignored => ObjKind::Ignored,
         }
     }
@@ -559,6 +602,7 @@ impl Server {
         self.send_global(ci, registry, GLOBAL_OUTPUT, "wl_output", OUTPUT_VERSION);
         self.send_global(ci, registry, GLOBAL_XDG, "xdg_wm_base", XDG_VERSION);
         self.send_global(ci, registry, GLOBAL_DATA_DEVICE, "wl_data_device_manager", 3);
+        self.send_global(ci, registry, GLOBAL_SUBCOMPOSITOR, "wl_subcompositor", SUBCOMPOSITOR_VERSION);
     }
 
     fn add_object(&mut self, ci: usize, id: u32, obj: Obj) -> PResult<()> {
@@ -871,6 +915,8 @@ impl Server {
             ObjKind::DataSource => self.req_data_source(ci, id, opcode, r, obj),
             ObjKind::DataDevice => self.req_data_device(ci, id, opcode, r, obj),
             ObjKind::DataOffer => self.req_data_offer(ci, id, opcode, r, fds, obj),
+            ObjKind::Subcompositor => self.req_subcompositor(ci, id, opcode, r),
+            ObjKind::Subsurface => self.req_subsurface(ci, id, opcode, r, obj),
             ObjKind::Ignored => Ok(true),
         }
     }
@@ -2028,6 +2074,690 @@ impl Server {
         }
     }
 
+    // ---- wl_subcompositor / wl_subsurface --------------------------------
+    fn req_subcompositor(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "subcompositor.destroy trailing data"));
+                }
+                Ok(false)
+            }
+            1 => {
+                let new_id = r.u32()?;
+                let surface = r.u32()?;
+                let parent = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_subsurface trailing data"));
+                }
+                let (child_role, parent_ok) = {
+                    let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                        return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "client gone"));
+                    };
+                    let child_role = match client.objects.get(&surface) {
+                        Some(Obj::Surface(s)) => Some((
+                            s.xdg_surface.is_some(),
+                            s.toplevel.is_some(),
+                            s.subsurface.is_some(),
+                            s.dnd_icon,
+                        )),
+                        _ => None,
+                    };
+                    let parent_ok = matches!(client.objects.get(&parent), Some(Obj::Surface(_)));
+                    (child_role, parent_ok)
+                };
+                let Some((has_xdg, has_toplevel, has_sub, is_icon)) = child_role else {
+                    return Err(ProtoError::new(id, 0, "get_subsurface child is not a wl_surface"));
+                };
+                if !parent_ok {
+                    return Err(ProtoError::new(id, 1, "get_subsurface parent is not a wl_surface"));
+                }
+                if surface == parent {
+                    return Err(ProtoError::new(id, 1, "get_subsurface parent equals child"));
+                }
+                if has_xdg || has_toplevel || has_sub || is_icon {
+                    return Err(ProtoError::new(id, 0, "get_subsurface child already has a role"));
+                }
+                // Reject cycles before touching either surface.
+                let mut cur = parent;
+                for _ in 0..=MAX_SUBSURFACE_DEPTH {
+                    let next = match self
+                        .clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&cur))
+                    {
+                        Some(Obj::Surface(s)) => s.subsurface.as_ref().map(|sub| sub.parent),
+                        _ => None,
+                    };
+                    if cur == surface {
+                        return Err(ProtoError::new(id, 1, "get_subsurface would create a cycle"));
+                    }
+                    match next {
+                        Some(p) => cur = p,
+                        None => break,
+                    }
+                }
+                let parent_depth = self.surface_depth(ci, parent);
+                let child_height = self.subtree_height(ci, surface, MAX_SUBSURFACE_DEPTH);
+                if parent_depth.saturating_add(child_height) > MAX_SUBSURFACE_DEPTH {
+                    return Err(ProtoError::new(id, 1, "subsurface tree depth limit"));
+                }
+                self.add_object(ci, new_id, Obj::Subsurface(SubsurfaceObj { surface, parent }))?;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    s.subsurface = Some(SubsurfaceState {
+                        parent,
+                        x: 0,
+                        y: 0,
+                        sync: true,
+                        pending: None,
+                        pending_pos: None,
+                    });
+                    // The association is double-buffered with the parent.
+                    // New children start top-most; keep them pending until
+                    // the next parent commit.
+                }
+                self.sub_stack_add_pending(ci, parent, surface);
+                logline!(
+                    "WAYLAND-SUBSURFACE client={} id={} surface={} parent={} depth={}",
+                    ci,
+                    new_id,
+                    surface,
+                    parent,
+                    parent_depth
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_subcompositor request")),
+        }
+    }
+
+    fn req_subsurface(
+        &mut self,
+        ci: usize,
+        id: u32,
+        opcode: u16,
+        r: &mut Reader,
+        obj: &mut Obj,
+    ) -> PResult<bool> {
+        let Obj::Subsurface(sub) = obj else {
+            return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "object type mismatch"));
+        };
+        let (surface, parent) = (sub.surface, sub.parent);
+        let role_ok = matches!(
+            self.clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&surface)),
+            Some(Obj::Surface(s))
+                if s.subsurface.as_ref().map(|x| x.parent) == Some(parent)
+        );
+        if !role_ok {
+            return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "subsurface surface or role is gone"));
+        }
+        match opcode {
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "subsurface.destroy trailing data"));
+                }
+                self.detach_subsurface_from_table(ci, surface, parent);
+                logline!("WAYLAND-SUBSURFACE-DESTROY client={} id={} surface={} parent={}", ci, id, surface, parent);
+                Ok(false)
+            }
+            1 => {
+                let x = r.i32()?;
+                let y = r.i32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_position trailing data"));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    if let Some(sub) = s.subsurface.as_mut() {
+                        sub.pending_pos = Some((x, y));
+                    }
+                }
+                logline!("WAYLAND-SUBSURFACE-POS client={} surface={} x={} y={}", ci, surface, x, y);
+                Ok(true)
+            }
+            2 | 3 => {
+                let sibling = r.u32()?;
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "place sibling trailing data"));
+                }
+                if sibling == surface {
+                    return Err(ProtoError::new(id, 0, "subsurface cannot be placed relative to itself"));
+                }
+                let valid = sibling == parent
+                    || matches!(
+                        self.clients
+                            .get(ci)
+                            .and_then(|c| c.as_ref())
+                            .and_then(|c| c.objects.get(&sibling)),
+                        Some(Obj::Surface(s))
+                            if s.subsurface.as_ref().map(|x| x.parent) == Some(parent)
+                    );
+                if !valid {
+                    return Err(ProtoError::new(id, 0, "sibling is not the parent or a sibling"));
+                }
+                let above = opcode == 2;
+                let mut stack = match self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&parent))
+                {
+                    Some(Obj::Surface(s)) => s
+                        .sub_stack_pending
+                        .clone()
+                        .unwrap_or_else(|| {
+                            let mut v = s.sub_stack.clone();
+                            if v.is_empty() {
+                                v.push(parent);
+                            }
+                            v
+                        }),
+                    _ => return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "subsurface parent is gone")),
+                };
+                if !stack.contains(&parent) {
+                    stack.insert(0, parent);
+                }
+                stack.retain(|v| *v != surface);
+                let Some(pos) = stack.iter().position(|v| *v == sibling) else {
+                    return Err(ProtoError::new(id, 0, "sibling is not in the parent stack"));
+                };
+                let at = if above { pos + 1 } else { pos };
+                stack.insert(at, surface);
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&parent))
+                {
+                    s.sub_stack_pending = Some(stack);
+                }
+                logline!(
+                    "WAYLAND-SUBSURFACE-STACK client={} surface={} sibling={} above={}",
+                    ci,
+                    surface,
+                    sibling,
+                    above as u8
+                );
+                Ok(true)
+            }
+            4 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_sync trailing data"));
+                }
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    if let Some(sub) = s.subsurface.as_mut() {
+                        sub.sync = true;
+                    }
+                }
+                logline!("WAYLAND-SUBSURFACE-SYNC client={} surface={} sync=1", ci, surface);
+                Ok(true)
+            }
+            5 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_desync trailing data"));
+                }
+                let parent_sync = self.effective_sync(ci, parent);
+                let mut cached = None;
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&surface))
+                {
+                    if let Some(sub) = s.subsurface.as_mut() {
+                        sub.sync = false;
+                        if !parent_sync {
+                            cached = sub.pending.take();
+                        }
+                    }
+                }
+                if let Some(cached) = cached {
+                    self.apply_cached_to_table_surface(ci, surface, cached);
+                    self.commit_surface(ci, surface);
+                }
+                logline!(
+                    "WAYLAND-SUBSURFACE-SYNC client={} surface={} sync=0 parent_sync={}",
+                    ci,
+                    surface,
+                    parent_sync as u8
+                );
+                Ok(true)
+            }
+            _ => Err(ProtoError::new(id, DISPLAY_INVALID_METHOD, "unknown wl_subsurface request")),
+        }
+    }
+
+    fn surface_depth(&self, ci: usize, mut sid: u32) -> u32 {
+        for depth in 0..=MAX_SUBSURFACE_DEPTH {
+            let next = match self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+            {
+                Some(Obj::Surface(s)) => s.subsurface.as_ref().map(|sub| sub.parent),
+                _ => None,
+            };
+            match next {
+                Some(p) => sid = p,
+                None => return depth,
+            }
+        }
+        MAX_SUBSURFACE_DEPTH
+    }
+
+    fn subtree_height(&self, ci: usize, sid: u32, limit: u32) -> u32 {
+        if limit == 0 {
+            return 0;
+        }
+        let mut best = 1u32;
+        if let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) {
+            for (oid, obj) in client.objects.iter() {
+                if let Obj::Surface(s) = obj {
+                    if s.subsurface.as_ref().map(|sub| sub.parent) == Some(sid) {
+                        let h = self.subtree_height(ci, *oid, limit - 1);
+                        best = best.max(h.saturating_add(1));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn effective_sync_parent(&self, ci: usize, mut sid: u32) -> bool {
+        for _ in 0..=MAX_SUBSURFACE_DEPTH {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+            else {
+                return false;
+            };
+            match s.subsurface.as_ref() {
+                Some(sub) => {
+                    if sub.sync {
+                        return true;
+                    }
+                    sid = sub.parent;
+                }
+                None => return false,
+            }
+        }
+        true
+    }
+
+    fn effective_sync(&self, ci: usize, sid: u32) -> bool {
+        match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => match s.subsurface.as_ref() {
+                Some(sub) => sub.sync || self.effective_sync_parent(ci, sub.parent),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn cache_surface_commit(&mut self, ci: usize, sid: u32, surface: &mut Surface) -> bool {
+        let sync = match surface.subsurface.as_ref() {
+            Some(sub) => sub.sync || self.effective_sync_parent(ci, sub.parent),
+            None => false,
+        };
+        if !sync {
+            return false;
+        }
+        let mut callbacks = core::mem::take(&mut surface.frame_callbacks);
+        if let Some(sub) = surface.subsurface.as_mut() {
+            if let Some(mut old) = sub.pending.take() {
+                old.frame_callbacks.append(&mut callbacks);
+                callbacks = old.frame_callbacks;
+            }
+            sub.pending = Some(CachedSurface {
+                buffer: surface.buffer,
+                attach_x: surface.attach_x,
+                attach_y: surface.attach_y,
+                scale: surface.scale,
+                transform: surface.transform,
+                frame_callbacks: callbacks,
+                input_region: surface.input_region,
+                opaque_region: surface.opaque_region,
+                damaged: surface.damaged,
+            });
+            logline!(
+                "WAYLAND-SUBSURFACE-CACHE client={} surface={} buffer={} callbacks={}",
+                ci,
+                sid,
+                surface.buffer.unwrap_or(0),
+                sub.pending.as_ref().map(|c| c.frame_callbacks.len()).unwrap_or(0)
+            );
+            return true;
+        }
+        false
+    }
+
+    fn apply_cached_to_table_surface(&mut self, ci: usize, sid: u32, cached: CachedSurface) -> bool {
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&sid))
+        {
+            s.buffer = cached.buffer;
+            s.attach_x = cached.attach_x;
+            s.attach_y = cached.attach_y;
+            s.scale = cached.scale;
+            s.transform = cached.transform;
+            s.frame_callbacks = cached.frame_callbacks;
+            s.input_region = cached.input_region;
+            s.opaque_region = cached.opaque_region;
+            s.damaged = cached.damaged;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Adopt a pending stack entry for a new child and keep it double-buffered
+    /// until the parent's next commit.
+    fn sub_stack_add_pending(&mut self, ci: usize, parent: u32, child: u32) {
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&parent))
+        {
+            let mut stack = s
+                .sub_stack_pending
+                .clone()
+                .unwrap_or_else(|| {
+                    let mut v = s.sub_stack.clone();
+                    if v.is_empty() {
+                        v.push(parent);
+                    }
+                    v
+                });
+            if !stack.contains(&parent) {
+                stack.insert(0, parent);
+            }
+            if !stack.contains(&child) {
+                stack.push(child);
+            }
+            s.sub_stack_pending = Some(stack);
+        }
+    }
+
+    fn detach_subsurface_from_table(&mut self, ci: usize, surface: u32, parent: u32) {
+        let abs = self.surface_abs_origin(ci, surface);
+        let mut was_mapped = false;
+        if let Some(Obj::Surface(s)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&surface))
+        {
+            was_mapped = s.mapped;
+            s.subsurface = None;
+            s.mapped = false;
+            if let Some((x, y)) = abs {
+                s.pos_x = x;
+                s.pos_y = y;
+            }
+        }
+        if let Some(Obj::Surface(p)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&parent))
+        {
+            p.sub_stack.retain(|v| *v != surface);
+            if let Some(stack) = p.sub_stack_pending.as_mut() {
+                stack.retain(|v| *v != surface);
+            }
+        }
+        if was_mapped {
+            self.redraw();
+        }
+    }
+
+    fn detach_subsurface_surface_obj(&mut self, ci: usize, sid: u32, surface: &mut Surface) {
+        let Some(parent) = surface.subsurface.as_ref().map(|s| s.parent) else {
+            return;
+        };
+        let parent_abs = self.surface_abs_origin(ci, parent).unwrap_or((0, 0));
+        let (x, y) = surface
+            .subsurface
+            .as_ref()
+            .map(|s| (parent_abs.0 + s.x, parent_abs.1 + s.y))
+            .unwrap_or((surface.pos_x, surface.pos_y));
+        let was_mapped = surface.mapped;
+        surface.subsurface = None;
+        surface.mapped = false;
+        surface.pos_x = x;
+        surface.pos_y = y;
+        if let Some(Obj::Surface(p)) = self
+            .clients
+            .get_mut(ci)
+            .and_then(|c| c.as_mut())
+            .and_then(|c| c.objects.get_mut(&parent))
+        {
+            p.sub_stack.retain(|v| *v != sid);
+            if let Some(stack) = p.sub_stack_pending.as_mut() {
+                stack.retain(|v| *v != sid);
+            }
+        }
+        if was_mapped {
+            self.redraw();
+        }
+    }
+
+    fn apply_pending_subsurface_state(&mut self, ci: usize, parent: u32, depth: u32) {
+        if depth > MAX_SUBSURFACE_DEPTH {
+            logline!("WAYLAND-SUBSURFACE-DEPTH-LIMIT client={} parent={}", ci, parent);
+            return;
+        }
+        let (stack, adopted) = {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&parent))
+            else {
+                return;
+            };
+            match s.sub_stack_pending.clone() {
+                Some(st) => (st, true),
+                None => (s.sub_stack.clone(), false),
+            }
+        };
+        if adopted {
+            if let Some(Obj::Surface(s)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&parent))
+            {
+                s.sub_stack = stack.clone();
+                s.sub_stack_pending = None;
+            }
+        }
+        let mut changed = adopted;
+        for sid in stack {
+            if sid == parent {
+                continue;
+            }
+            let (pending_pos, cached) = match self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&sid))
+            {
+                Some(Obj::Surface(s)) => match s.subsurface.as_mut() {
+                    Some(sub) => (sub.pending_pos.take(), sub.pending.take()),
+                    None => (None, None),
+                },
+                _ => (None, None),
+            };
+            if let Some((x, y)) = pending_pos {
+                if let Some(Obj::Surface(s)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&sid))
+                {
+                    if let Some(sub) = s.subsurface.as_mut() {
+                        sub.x = x;
+                        sub.y = y;
+                    }
+                }
+                changed = true;
+            }
+            if let Some(cached) = cached {
+                if self.apply_cached_to_table_surface(ci, sid, cached) {
+                    self.commit_surface(ci, sid);
+                }
+            }
+        }
+        if changed {
+            self.redraw();
+        }
+    }
+
+    /// Root (main) surface of a compound window.  Keyboard focus and
+    /// `xdg_toplevel.close` operate on this surface, not a child.
+    fn root_surface(&self, ci: usize, mut sid: u32) -> u32 {
+        for _ in 0..=MAX_SUBSURFACE_DEPTH {
+            let next = match self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+            {
+                Some(Obj::Surface(s)) => s.subsurface.as_ref().map(|sub| sub.parent),
+                _ => None,
+            };
+            match next {
+                Some(p) => sid = p,
+                None => return sid,
+            }
+        }
+        sid
+    }
+
+    /// Absolute origin of a surface, walking subsurface parents.  `None` means
+    /// the parent chain is broken (e.g. the parent surface was destroyed).
+    fn surface_abs_origin(&self, ci: usize, sid: u32) -> Option<(i32, i32)> {
+        self.surface_abs_origin_depth(ci, sid, 0)
+    }
+
+    fn surface_abs_origin_depth(&self, ci: usize, sid: u32, depth: u32) -> Option<(i32, i32)> {
+        if depth > MAX_SUBSURFACE_DEPTH {
+            return None;
+        }
+        match self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        {
+            Some(Obj::Surface(s)) => match s.subsurface.as_ref() {
+                Some(sub) => {
+                    let (px, py) = self.surface_abs_origin_depth(ci, sub.parent, depth + 1)?;
+                    Some((px.saturating_add(sub.x), py.saturating_add(sub.y)))
+                }
+                None => Some((s.pos_x, s.pos_y)),
+            },
+            _ => None,
+        }
+    }
+
+    /// Bottom-to-top visual order of mapped surfaces, following the
+    /// subsurface stack of every compound window.
+    fn render_order(&self) -> Vec<(usize, u32)> {
+        let mut roots: Vec<(u64, usize, u32)> = Vec::new();
+        for (ci, slot) in self.clients.iter().enumerate() {
+            let Some(client) = slot.as_ref() else { continue };
+            for (sid, obj) in client.objects.iter() {
+                if let Obj::Surface(s) = obj {
+                    if s.mapped && s.subsurface.is_none() {
+                        roots.push((s.z, ci, *sid));
+                    }
+                }
+            }
+        }
+        roots.sort_by_key(|(z, _, _)| *z);
+        let mut out = Vec::new();
+        for (_, ci, sid) in roots {
+            self.push_render_subtree(ci, sid, 0, &mut out);
+        }
+        out
+    }
+
+    fn push_render_subtree(&self, ci: usize, sid: u32, depth: u32, out: &mut Vec<(usize, u32)>) {
+        if depth > MAX_SUBSURFACE_DEPTH {
+            return;
+        }
+        let Some(Obj::Surface(s)) = self
+            .clients
+            .get(ci)
+            .and_then(|c| c.as_ref())
+            .and_then(|c| c.objects.get(&sid))
+        else {
+            return;
+        };
+        if !s.mapped {
+            return;
+        }
+        if s.sub_stack.is_empty() {
+            out.push((ci, sid));
+            return;
+        }
+        let stack = s.sub_stack.clone();
+        let mut saw_self = false;
+        for entry in stack {
+            if entry == sid {
+                saw_self = true;
+                out.push((ci, sid));
+            } else {
+                let valid = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&entry)),
+                    Some(Obj::Surface(cs))
+                        if cs.subsurface.as_ref().map(|sub| sub.parent) == Some(sid)
+                );
+                if valid {
+                    self.push_render_subtree(ci, entry, depth + 1, out);
+                }
+            }
+        }
+        if !saw_self {
+            out.push((ci, sid));
+        }
+    }
+
     // ---- wl_display ------------------------------------------------------
     fn req_display(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
@@ -2039,6 +2769,9 @@ impl Server {
                 if new_id < 2 || self.object_exists(ci, new_id) {
                     return Err(ProtoError::new(new_id, DISPLAY_INVALID_OBJECT, "bad callback id"));
                 }
+                // Surface commits are coalesced per poll iteration; a sync
+                // must observe their presentation before its done event.
+                self.process_commits();
                 let serial = self.next_serial();
                 let mut w = Writer::new(new_id, 0); // wl_callback.done
                 w.u32(serial);
@@ -2119,6 +2852,12 @@ impl Server {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_wm_base version too high"));
                 }
                 self.add_object(ci, new_id, Obj::XdgWmBase)?;
+            }
+            GLOBAL_SUBCOMPOSITOR if interface == "wl_subcompositor" => {
+                if version > SUBCOMPOSITOR_VERSION {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_subcompositor version too high"));
+                }
+                self.add_object(ci, new_id, Obj::Subcompositor)?;
             }
             _ => {
                 return Err(ProtoError::new(
@@ -2236,6 +2975,7 @@ impl Server {
                 if dnd_origin || dnd_target {
                     self.cancel_dnd("surface-destroyed", true);
                 }
+                self.detach_subsurface_surface_obj(ci, id, surface);
                 if self.pointer.focus.map(|f| (f.client, f.surface)) == Some((ci, id)) {
                     self.pointer.focus = None;
                 }
@@ -2311,6 +3051,11 @@ impl Server {
             6 => {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "commit trailing data"));
+                }
+                // A synchronized subsurface caches its committed state until
+                // the parent's next commit applies it.
+                if self.cache_surface_commit(ci, id, surface) {
+                    return Ok(true);
                 }
                 // Coalesce repeated commits of the same surface and bound the
                 // per-poll backlog.  Surface state is already applied above,
@@ -2716,11 +3461,13 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "get_xdg_surface trailing data"));
                 }
-                if !matches!(
+                let role_free = matches!(
                     self.clients.get(ci).and_then(|c| c.as_ref()).and_then(|c| c.objects.get(&surface)),
-                    Some(Obj::Surface(_))
-                ) {
-                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without wl_surface"));
+                    Some(Obj::Surface(s))
+                        if s.xdg_surface.is_none() && s.subsurface.is_none() && !s.dnd_icon
+                );
+                if !role_free {
+                    return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "xdg_surface without a role-free wl_surface"));
                 }
                 self.add_object(
                     ci,
@@ -2782,6 +3529,16 @@ impl Server {
             1 => {
                 if xs.toplevel.is_some() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "xdg_surface already has a role"));
+                }
+                let surface_role_free = matches!(
+                    self.clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&xs.surface)),
+                    Some(Obj::Surface(s)) if s.subsurface.is_none() && !s.dnd_icon
+                );
+                if !surface_role_free {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wl_surface already has a role"));
                 }
                 let new_id = r.u32()?;
                 if !r.done() {
@@ -3226,10 +3983,18 @@ impl Server {
             if surface.xdg_surface.is_some() {
                 self.maybe_configure_surface(ci, sid);
             }
+            self.apply_pending_subsurface_state(ci, sid, 0);
             return;
         };
         let Some(buf) = self.buffer_meta(ci, buffer_id) else {
             return;
+        };
+        let abs = match surface.subsurface.as_ref() {
+            Some(sub) => self
+                .surface_abs_origin(ci, sub.parent)
+                .map(|(px, py)| (px.saturating_add(sub.x), py.saturating_add(sub.y)))
+                .unwrap_or((surface.pos_x, surface.pos_y)),
+            None => (surface.pos_x, surface.pos_y),
         };
         let scale = surface.scale.max(1);
         let new_width = (buf.width / scale).max(1);
@@ -3281,8 +4046,8 @@ impl Server {
             new_height,
             surface.attach_x,
             surface.attach_y,
-            surface.pos_x,
-            surface.pos_y,
+            abs.0,
+            abs.1,
             z,
             serial
         );
@@ -3291,8 +4056,8 @@ impl Server {
                 "WAYLAND-MAP client={} surface={} x={} y={} w={} h={} scale={}",
                 ci,
                 sid,
-                surface.pos_x + surface.attach_x,
-                surface.pos_y + surface.attach_y,
+                abs.0.saturating_add(surface.attach_x),
+                abs.1.saturating_add(surface.attach_y),
                 new_width,
                 new_height,
                 scale
@@ -3310,9 +4075,56 @@ impl Server {
             }
         }
         logline!("WAYLAND-RELEASE client={} buffer={} serial={}", ci, buffer_id, serial);
+        self.apply_pending_subsurface_state(ci, sid, 0);
     }
 
     fn redraw(&mut self) {
+        // Build the composite list in bottom-to-top compound-window order
+        // before borrowing the scanout buffer.
+        let order = self.render_order();
+        let mut items = Vec::new();
+        for (ci, sid) in order {
+            let Some(Obj::Surface(s)) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+            else {
+                continue;
+            };
+            if !s.mapped {
+                continue;
+            }
+            let Some(bid) = s.buffer else { continue };
+            let Some(buf) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&bid))
+                .and_then(|o| match o {
+                    Obj::Buffer(b) => Some(b.clone()),
+                    _ => None,
+                })
+            else {
+                continue;
+            };
+            let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
+                continue;
+            };
+            items.push(DrawItem {
+                base: buf.map.ptr() as usize,
+                len: buf.map.len(),
+                offset: buf.offset as usize,
+                width: buf.width,
+                height: buf.height,
+                stride: buf.stride,
+                format: buf.format,
+                scale: s.scale.max(1),
+                x: ax.saturating_add(s.attach_x),
+                y: ay.saturating_add(s.attach_y),
+                z: s.z,
+            });
+        }
         let Some(kms) = self.kms.as_mut() else {
             if !self.headless_reported {
                 self.headless_reported = true;
@@ -3342,37 +4154,6 @@ impl Server {
                 px.copy_from_slice(&c.to_le_bytes());
             }
         }
-        let mut items = Vec::new();
-        for (_ci, slot) in self.clients.iter().enumerate() {
-            let Some(client) = slot.as_ref() else { continue };
-            for (_sid, obj) in client.objects.iter() {
-                let Obj::Surface(s) = obj else { continue };
-                if !s.mapped {
-                    continue;
-                }
-                let Some(bid) = s.buffer else { continue };
-                let Some(buf) = client.objects.get(&bid).and_then(|o| match o {
-                    Obj::Buffer(b) => Some(b.clone()),
-                    _ => None,
-                }) else {
-                    continue;
-                };
-                items.push(DrawItem {
-                    base: buf.map.ptr() as usize,
-                    len: buf.map.len(),
-                    offset: buf.offset as usize,
-                    width: buf.width,
-                    height: buf.height,
-                    stride: buf.stride,
-                    format: buf.format,
-                    scale: s.scale.max(1),
-                    x: s.pos_x.saturating_add(s.attach_x),
-                    y: s.pos_y.saturating_add(s.attach_y),
-                    z: s.z,
-                });
-            }
-        }
-        items.sort_by_key(|d| d.z);
         for d in items {
             Self::draw_item(pixels, pitch, width, height, &d);
         }
@@ -3551,37 +4332,37 @@ impl Server {
     }
 
     fn hit_test(&self, x: i32, y: i32) -> Option<Focus> {
-        let mut best: Option<(u64, Focus)> = None;
-        for (ci, slot) in self.clients.iter().enumerate() {
-            let Some(client) = slot.as_ref() else { continue };
-            for (sid, obj) in client.objects.iter() {
-                let Obj::Surface(s) = obj else { continue };
-                if !s.mapped || s.dnd_icon {
-                    continue;
-                }
-                let sx = s.pos_x.saturating_add(s.attach_x);
-                let sy = s.pos_y.saturating_add(s.attach_y);
-                let lx = x - sx;
-                let ly = y - sy;
-                if lx < 0 || ly < 0 || lx >= s.width || ly >= s.height {
-                    continue;
-                }
-                let mut allowed = true;
-                if let Some(rid) = s.input_region {
-                    allowed = match client.objects.get(&rid) {
-                        Some(Obj::Region(r)) => r.contains(lx, ly),
-                        _ => true,
-                    };
-                }
-                if !allowed {
-                    continue;
-                }
-                if best.map(|(z, _)| s.z > z).unwrap_or(true) {
-                    best = Some((s.z, Focus { client: ci, surface: *sid }));
-                }
+        for (ci, sid) in self.render_order().into_iter().rev() {
+            let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                continue;
+            };
+            let Some(Obj::Surface(s)) = client.objects.get(&sid) else {
+                continue;
+            };
+            if !s.mapped || s.dnd_icon {
+                continue;
             }
+            let Some((ax, ay)) = self.surface_abs_origin(ci, sid) else {
+                continue;
+            };
+            let lx = x - ax.saturating_add(s.attach_x);
+            let ly = y - ay.saturating_add(s.attach_y);
+            if lx < 0 || ly < 0 || lx >= s.width || ly >= s.height {
+                continue;
+            }
+            let mut allowed = true;
+            if let Some(rid) = s.input_region {
+                allowed = match client.objects.get(&rid) {
+                    Some(Obj::Region(r)) => r.contains(lx, ly),
+                    _ => true,
+                };
+            }
+            if !allowed {
+                continue;
+            }
+            return Some(Focus { client: ci, surface: sid });
         }
-        best.map(|(_, f)| f)
+        None
     }
 
     fn pointer_motion(&mut self) {
@@ -3667,7 +4448,10 @@ impl Server {
                 self.pointer.last_serial = serial;
             }
             if let Some(f) = hit {
-                self.set_keyboard_focus(f);
+                // Keyboard focus belongs to the compound window's root, not a
+                // subsurface child; pointer focus stays on the hit surface.
+                let root = self.root_surface(f.client, f.surface);
+                self.set_keyboard_focus(Focus { client: f.client, surface: root });
                 // Click-to-raise is the compositor's minimal window policy;
                 // only xdg toplevels are raised, so clicking the shell's
                 // wallpaper/panel layers cannot hide application windows.
@@ -3706,6 +4490,7 @@ impl Server {
     /// Raise one mapped xdg toplevel and leave role-less shell layers at their
     /// fixed z.  This is a policy decision, not a protocol extension.
     fn raise_surface(&mut self, ci: usize, sid: u32) -> bool {
+        let sid = self.root_surface(ci, sid);
         let z = self.next_z;
         let raised = {
             let Some(Obj::Surface(s)) = self
@@ -3794,7 +4579,7 @@ impl Server {
             let Some(client) = slot.as_ref() else { continue };
             for (sid, obj) in client.objects.iter() {
                 let Obj::Surface(s) = obj else { continue };
-                if !s.mapped {
+                if !s.mapped || s.subsurface.is_some() {
                     continue;
                 }
                 if best.map(|(z, _)| s.z > z).unwrap_or(true) {
@@ -3849,12 +4634,15 @@ impl Server {
             .and_then(|c| c.as_ref())
             .and_then(|c| c.objects.get(&sid))
         {
-            Some(Obj::Surface(s)) => Some((
-                s.pos_x.saturating_add(s.attach_x),
-                s.pos_y.saturating_add(s.attach_y),
-                s.width,
-                s.height,
-            )),
+            Some(Obj::Surface(s)) => {
+                let (ax, ay) = self.surface_abs_origin(ci, sid)?;
+                Some((
+                    ax.saturating_add(s.attach_x),
+                    ay.saturating_add(s.attach_y),
+                    s.width,
+                    s.height,
+                ))
+            }
             _ => None,
         }
     }
@@ -3962,6 +4750,7 @@ impl Server {
     }
 
     fn close_toplevel_for_surface(&mut self, ci: usize, sid: u32) {
+        let sid = self.root_surface(ci, sid);
         let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
             return;
         };
