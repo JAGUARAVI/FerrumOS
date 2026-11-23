@@ -194,6 +194,13 @@ reports but are part of the verified baseline.
 
 ## Host tooling
 
+- **Disk reclamation** (2026-11-23): removed 44 registered worktrees that were
+  clean and fully merged, old test images/logs and apt caches.  `/` went from
+  299 GiB used / 11 GiB free (97%) to 199 GiB used / 111 GiB free (65%);
+  `/tmp` 285→183 GiB, `/dev/shm` 1.1 GiB→443 MiB.  Branch refs were retained;
+  dirty/unmerged worktrees (adminabi, atafast, browser3, fileabi, ffs2only,
+  perf2, secabi until its gates were done, the active test worktrees) were
+  left in place.  This is a test-throughput fix, not a code change.
 - **Agent email** (2026-11-23): the dev agent sends from
   `ferrumos-devagent@omail.sh` through the OpenMail CLI. Installation,
   send/read commands, the self-test result and the HTML evidence-reporting
