@@ -14,6 +14,7 @@
 use crate::heap;
 use crate::mount::{self, Error, FsKind};
 use crate::sync::IrqSpinLock;
+use ffs2_core::acl::{PosixAcl, ACL_XATTR_MAX_SIZE};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -47,6 +48,12 @@ pub struct Node {
     pub _pad_mode: u16,
     pub uid: u32,
     pub gid: u32,
+    /// `system.posix_acl_access` cache: 0 unloaded, 1 absent, 2 present,
+    /// 3 unreadable/corrupt.  Loaded lazily by the permission check without
+    /// holding the mount lock across user copies.
+    pub acl_state: u8,
+    pub _pad_acl: [u8; 3],
+    pub acl_access: PosixAcl,
     /// Memfs hard-link count (0/1 = one name).  Mounted filesystems report
     /// their own count through `stat_info`.
     pub nlink: u16,
@@ -100,6 +107,9 @@ impl Node {
             _pad_mode: 0,
             uid: 0,
             gid: 0,
+            acl_state: ACL_UNLOADED,
+            _pad_acl: [0; 3],
+            acl_access: PosixAcl::empty(),
             nlink: 0,
             link_next: NO_NODE,
             mount_id: 0,
@@ -288,6 +298,99 @@ pub const MAY_READ: u8 = 4;
 pub const MAY_WRITE: u8 = 2;
 pub const MAY_EXEC: u8 = 1;
 
+const ACL_UNLOADED: u8 = 0;
+const ACL_ABSENT: u8 = 1;
+const ACL_PRESENT: u8 = 2;
+const ACL_BAD: u8 = 3;
+
+/// Load the cached access ACL for a node. Mounted FFS2 nodes fetch
+/// `system.posix_acl_access`; FFS1/FAT/memfs nodes have no ACL and fall back
+/// to mode bits. A corrupt/unreadable ACL is reported as `Err(())` so a
+/// permission check fails closed instead of silently weakening to mode bits.
+///
+/// The mount lock is held only inside `mount::xattr_get` (a bounded xattr
+/// lookup); no VFS/user-copy operation runs while it is held.
+fn node_acl(idx: u16) -> Result<Option<PosixAcl>, ()> {
+    unsafe {
+        if idx as usize >= MAX_NODES || !nodes_at![idx as usize].used {
+            return Err(());
+        }
+        match nodes_at![idx as usize].acl_state {
+            ACL_PRESENT => return Ok(Some(nodes_at![idx as usize].acl_access)),
+            ACL_ABSENT => return Ok(None),
+            ACL_BAD => return Err(()),
+            _ => {}
+        }
+        let (mount_id, file_id, dev) = {
+            let n = &nodes_at![idx as usize];
+            (n.mount_id, n.file_id, n.dev)
+        };
+        if mount_id == 0 || dev != 0 {
+            nodes_at![idx as usize].acl_state = ACL_ABSENT;
+            return Ok(None);
+        }
+        let mut buf = [0u8; ACL_XATTR_MAX_SIZE];
+        match mount::xattr_get(
+            mount_id,
+            file_id,
+            b"system.posix_acl_access",
+            &mut buf,
+        ) {
+            Ok(Some(n)) if n <= ACL_XATTR_MAX_SIZE => {
+                match PosixAcl::decode(&buf[..n]) {
+                    Ok(acl) => {
+                        nodes_at![idx as usize].acl_access = acl;
+                        nodes_at![idx as usize].acl_state = ACL_PRESENT;
+                        Ok(Some(acl))
+                    }
+                    Err(_) => {
+                        nodes_at![idx as usize].acl_state = ACL_BAD;
+                        Err(())
+                    }
+                }
+            }
+            Ok(Some(_)) => {
+                nodes_at![idx as usize].acl_state = ACL_BAD;
+                Err(())
+            }
+            Ok(None) | Err(Error::Unsupported) | Err(Error::NotFound) => {
+                nodes_at![idx as usize].acl_state = ACL_ABSENT;
+                Ok(None)
+            }
+            Err(_) => {
+                nodes_at![idx as usize].acl_state = ACL_BAD;
+                Err(())
+            }
+        }
+    }
+}
+
+unsafe fn invalidate_acl_for(mount_id: u8, file_id: u64) {
+    for i in 0..MAX_NODES {
+        if nodes_at![i].used
+            && nodes_at![i].mount_id == mount_id
+            && nodes_at![i].file_id == file_id
+        {
+            nodes_at![i].acl_state = ACL_UNLOADED;
+        }
+    }
+}
+
+/// Refresh cached mode/uid/gid and invalidate the ACL after an xattr mutation.
+/// The ACL is always invalidated: a successful `chmod`/`setxattr` changes it,
+/// and a stale cached grant/deny must never survive the mutation.
+unsafe fn refresh_node_meta(idx: u16) {
+    let Some(n) = node(idx) else { return };
+    if n.mount_id == 0 {
+        return;
+    }
+    let (mount_id, file_id) = (n.mount_id, n.file_id);
+    invalidate_acl_for(mount_id, file_id);
+    if let Ok(st) = mount::stat(mount_id, file_id) {
+        cache_set_meta(mount_id, file_id, st.mode, st.uid, st.gid);
+    }
+}
+
 const S_ISUID: u16 = 0o4000;
 const S_ISGID: u16 = 0o2000;
 const S_ISVTX: u16 = 0o1000;
@@ -316,6 +419,9 @@ fn class_bits(n: &Node, c: &crate::cred::Cred) -> u16 {
 
 /// Linux DAC decision.  Root bypasses read/write and may search any
 /// directory, but executing a regular file still needs at least one x bit.
+/// When `system.posix_acl_access` is present (and valid), the ACL decides the
+/// non-owner named-user/named-group/mask/other classes; mode bits are only the
+/// fallback when no ACL is stored.
 pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
     let Some(n) = node(idx) else { return false };
     if want & !(MAY_READ | MAY_WRITE | MAY_EXEC) != 0 {
@@ -327,7 +433,15 @@ pub fn may_access_node(idx: u16, c: &crate::cred::Cred, want: u8) -> bool {
         }
         return true;
     }
-    class_bits(n, c) & want as u16 == want as u16
+    match node_acl(idx) {
+        Ok(Some(acl)) => {
+            let groups = &c.groups[..c.ngroups as usize];
+            acl.permits(n.uid, n.gid, c.fsuid, c.fsgid, groups, want as u16)
+        }
+        Ok(None) => class_bits(n, c) & want as u16 == want as u16,
+        // A corrupt ACL must not silently grant mode-class access.
+        Err(()) => false,
+    }
 }
 
 pub fn check_node_access(idx: u16, want: u8) -> Result<(), Error> {
@@ -488,14 +602,24 @@ pub fn xattr_set(idx: u16, full_name: &[u8], value: &[u8], flags: u32) -> Result
             }
         }
     }
-    mount::xattr_set(m, n.file_id, full_name, value, flags)
+    let r = mount::xattr_set(m, n.file_id, full_name, value, flags);
+    if r.is_ok() {
+        // An access ACL changes the inode mode; refresh the cache and drop
+        // every hard-link alias' cached ACL.
+        unsafe { refresh_node_meta(idx) };
+    }
+    r
 }
 
 pub fn xattr_remove(idx: u16, full_name: &[u8]) -> Result<(), Error> {
     xattr_policy(idx, full_name, true)?;
     let m = xattr_mount(idx)?;
     let n = node(idx).ok_or(Error::NotFound)?;
-    mount::xattr_remove(m, n.file_id, full_name)
+    let r = mount::xattr_remove(m, n.file_id, full_name);
+    if r.is_ok() {
+        unsafe { refresh_node_meta(idx) };
+    }
+    r
 }
 
 /// Update the cached in-memory node metadata after a successful filesystem
@@ -509,6 +633,9 @@ unsafe fn cache_set_meta(mount_id: u8, file_id: u64, mode: u16, uid: u32, gid: u
             nodes_at![i].mode = mode & 0o7777;
             nodes_at![i].uid = uid;
             nodes_at![i].gid = gid;
+            // chmod on FFS2 rewrites an attached access ACL in the same
+            // transaction; drop every cached ACL for this inode.
+            nodes_at![i].acl_state = ACL_UNLOADED;
         }
     }
 }
@@ -1464,8 +1591,11 @@ unsafe fn mkdir_step_mode(cur: u16, comp: &[u8], requested: u16) -> Result<u16, 
                 let (mode, uid, gid) = new_child_meta_mode(cur, true, requested);
                 let id = mount::create_entry(m, parent_id, comp, true, mode, uid, gid)?;
                 let ro = mount::is_read_only(m);
-                create_fs_node(cur, m, id, comp, true, 0, !ro, mode, uid, gid)
-                    .ok_or(Error::NoSpace)
+                let node = create_fs_node(cur, m, id, comp, true, 0, !ro, mode, uid, gid)
+                    .ok_or(Error::NoSpace)?;
+                // Default-ACL inheritance may clamp the mode after creation.
+                refresh_node_meta(node);
+                Ok(node)
             }
             Err(e) => Err(e),
         }
@@ -1562,8 +1692,10 @@ unsafe fn mkdir_one(parent: u16, name: &[u8], requested: u16) -> Result<u16, Err
             gid,
         )?;
         let ro = mount::is_read_only(m);
-        create_fs_node(parent, m, id, name, true, 0, !ro, mode, uid, gid)
-            .ok_or(Error::NoSpace)
+        let node = create_fs_node(parent, m, id, name, true, 0, !ro, mode, uid, gid)
+            .ok_or(Error::NoSpace)?;
+        refresh_node_meta(node);
+        Ok(node)
     } else {
         let created = create_node_meta(parent, name, true, mode, uid, gid)
             .ok_or(Error::NoSpace)?;
@@ -1621,6 +1753,7 @@ pub unsafe fn create_file_mode_result(path: &str, requested: u16) -> Result<u16,
         let ro = mount::is_read_only(m);
         let node = create_fs_node(parent, m, id, &name, false, 0, !ro, mode, uid, gid)
             .ok_or(Error::NoSpace)?;
+        refresh_node_meta(node);
         crate::inotify::notify(parent, crate::inotify::IN_CREATE, 0, &name);
         Ok(node)
     } else {

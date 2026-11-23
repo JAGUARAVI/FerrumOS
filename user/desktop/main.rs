@@ -30,6 +30,7 @@ mod font {
 }
 
 mod shell;
+mod term;
 mod theme;
 mod toolkit;
 mod ui;

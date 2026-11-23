@@ -18,14 +18,18 @@ this path and are unchanged when the device is absent.
   `RESOURCE_ATTACH_BACKING` (one contiguous backing entry),
   `SET_SCANOUT`, `TRANSFER_TO_HOST_2D`, `RESOURCE_FLUSH` and
   `RESOURCE_UNREF`.
-* Synthetic devtmpfs node `/dev/dri/card0` (char major 226, minor 0), created
-  only when the GPU is present.  The existing `/dev` VFS snapshot still has no
-  hotplug, udev or netlink.
+* Synthetic devtmpfs nodes `/dev/dri/card0` (char major 226, minor 0) and
+  `/dev/dri/renderD128` (226:128), created only when the GPU is present.  The
+  existing `/dev` VFS snapshot still has no hotplug, udev or netlink.
 * One virtual connector (`0x30`), encoder (`0x20`) and CRTC (`0x10`); the mode
   comes from the device display info and is advertised as preferred.
 * Linux DRM ioctls:
   * `DRM_IOCTL_VERSION`
-  * `DRM_IOCTL_GET_CAP` (`DUMB_BUFFER`, `DUMB_PREFERRED_DEPTH`)
+  * `DRM_IOCTL_GEM_CLOSE`
+  * `DRM_IOCTL_GET_CAP` (`DUMB_BUFFER`, `DUMB_PREFERRED_DEPTH`, `PRIME`,
+    `SYNCOBJ`)
+  * `DRM_IOCTL_PRIME_HANDLE_TO_FD` / `PRIME_FD_TO_HANDLE`
+  * `DRM_IOCTL_SYNCOBJ_CREATE` / `DESTROY` / `WAIT` / `RESET` / `SIGNAL`
   * `DRM_IOCTL_MODE_GETRESOURCES`
   * `DRM_IOCTL_MODE_GETCONNECTOR`
   * `DRM_IOCTL_MODE_GETCRTC`
@@ -37,6 +41,10 @@ this path and are unchanged when the device is absent.
   * `DRM_IOCTL_MODE_SETCRTC` (synchronous; `fb_id = 0` disables scanout)
   * `DRM_IOCTL_MODE_PAGE_FLIP` with `flags == 0` only (synchronous commit, no
     vblank/event delivery); `EVENT`/`ASYNC` return `EINVAL`
+* The render node (`renderD128`) accepts the generic/render ioctls above but
+  rejects `MODE_*` and dumb-buffer requests with `EACCES`, matching the Linux
+  render-node permission rule.  Unknown requests return `ENOTTY` on both
+  nodes.
 * `mmap(fd, dumb_offset, size, PROT_READ|PROT_WRITE, MAP_SHARED)` maps the
   dumb buffer's PMM pages into the high Linux arena.  Pages are marked
   `SHARED`, so address-space teardown never frees them behind the buffer's
@@ -67,18 +75,20 @@ this path and are unchanged when the device is absent.
 ## Explicit non-goals
 
 No GBM, EGL, GLES, Vulkan, llvmpipe, general GPU 3D/virgl (only the measured
-clear path in `docs/GRAPHICS_GPU.md`), asynchronous fences, GEM prime/dmabuf,
-DRM master/auth/lease, hotplug, cursor plane, multiple CRTCs/connectors,
-vblank events, hardware GPU drivers, physical-GPU claim, Wayland compositor,
-libinput/libxkbcommon, X11/XWayland, udev netlink, or session manager.  The
-native console still uses VBE and does not present through virtio-gpu.
+clear path in `docs/GRAPHICS_GPU.md`), cross-device PRIME/dma-buf, dma-fence,
+syncobj timeline, DRM master/auth/lease, hotplug, cursor plane, multiple
+CRTCs/connectors, vblank events, hardware GPU drivers, physical-GPU claim,
+Wayland compositor, libinput/libxkbcommon, X11/XWayland, udev netlink, or
+session manager.  The native console still uses VBE and does not present
+through virtio-gpu.
 
 The separate GPU M1 work in `docs/GRAPHICS_GPU.md` adds a feature/capset
-probe, a software GBM-like linear GEM allocator and one measured virgl clear
-path (with a synchronous virtio-gpu command fence and transfer readback) on
-top of this KMS front end.  It still has no GBM/EGL/GLES/Vulkan API, no
-render node, no dmabuf/PRIME, no asynchronous fences and no compositor
-integration; it does not change this document's 2D KMS limits.
+probe, a software GBM-like linear GEM allocator, a bounded
+`/dev/dri/renderD128` UAPI subset (GEM close, PRIME handle<->fd, binary sync
+objects) and one measured virgl clear path (with a synchronous virtio-gpu
+command fence and transfer readback) on top of this KMS front end.  It still
+has no GBM/EGL/GLES/Vulkan API, no cross-device dma-buf, no dma-fence and no
+compositor integration; it does not change this document's 2D KMS limits.
 
 ## Test
 
@@ -105,13 +115,15 @@ bench; this does not establish physical GPU support.
 ## GPU M1 additions (separate document)
 
 `docs/GRAPHICS_GPU.md` describes the GPU feature/capset probe, the private
-`FERRUM_GEM_*` / `FERRUM_GPU_3D_CLEAR` ioctl subset on `card0`, the bounded
-software GBM-like GEM allocator and the measured virgl clear + fence +
-`TRANSFER_FROM_HOST_3D` pixel-verification path.  Run it with:
+`FERRUM_GEM_*` / `FERRUM_GPU_3D_CLEAR` ioctl subset, the bounded software
+GBM-like GEM allocator, the render node `/dev/dri/renderD128`, PRIME
+handle<->fd export/import with refcounted GEM allocations, binary sync
+objects, and the measured virgl clear + fence + `TRANSFER_FROM_HOST_3D`
+pixel-verification path.  Run it with:
 
 ```
 make test-gpu
 ```
 
-There is still no `/dev/dri/renderD128`, GBM/EGL/GLES/Vulkan API, dmabuf/PRIME,
-asynchronous fence object or compositor integration.
+There is still no GBM/EGL/GLES/Vulkan API, no cross-device dma-buf, no
+dma-fence/syncobj-fd/timeline object and no compositor integration.

@@ -29,6 +29,7 @@ FS_BASE = os.path.join(BUILD, "ferrumfs.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-ipc.log")
 SOURCE = os.path.join(ROOT, "tests", "linux", "ipc.c")
+SYSV_SOURCE = os.path.join(ROOT, "tests", "linux", "sysv_ipc_probe.c")
 
 
 class Qemu:
@@ -155,6 +156,43 @@ REQUIRED = [
     (rb"IPC-OK POLL-BLOCKING-WAKE", "blocking poll was not woken"),
     (rb"IPC-RESULT failures=0", "reported failures"),
 ]
+# Multi-process SysV IPC / POSIX mqueue probe.  The marker names intentionally
+# include the cross-process assertions: a single-process stub cannot pass
+# SHM-CROSS-PROCESS-READ, SEM-CHILD-WOKE, MSG-FULL-CHILD-WOKE or MQ-CHILD-WOKE.
+SYSV_REQUIRED = [
+    (rb"SYSV-GATE", "sysv probe did not start"),
+    (rb"SYSV-OK SHM-CREATE", "shmget failed"),
+    (rb"SYSV-OK SHM-CROSS-PROCESS-READ", "child's shared-memory write not visible in the parent"),
+    (rb"SYSV-OK SHM-CHILD2-SAW-PARENT-WRITE", "second child did not see the parent's page write"),
+    (rb"SYSV-OK SHM-PARENT-SAW-CHILD2-WRITE", "parent did not see the second child's page write"),
+    (rb"SYSV-OK SHM-STAT-NATTCH-ONE", "shm_nattch accounting is wrong"),
+    (rb"SYSV-OK SHM-RDONLY-READ", "SHM_RDONLY attach did not read the shared data"),
+    (rb"SYSV-OK SHM-SET-MODE", "shmctl IPC_SET mode did not persist"),
+    (rb"SYSV-OK SHM-RMID", "shmctl IPC_RMID failed"),
+    (rb"SYSV-OK SEM-CREATE", "semget failed"),
+    (rb"SYSV-OK SEM-CHILD-WOKE", "blocked semop was not woken by the parent"),
+    (rb"SYSV-OK SEM-TIMEDOP-EAGAIN", "semtimedop did not time out with EAGAIN"),
+    (rb"SYSV-OK SEM-UNDO-RESTORED", "SEM_UNDO was not applied on process exit"),
+    (rb"SYSV-OK SEM2-GETALL-VALUES", "SETALL/GETALL values mismatch"),
+    (rb"SYSV-OK MSG-CREATE", "msgget failed"),
+    (rb"SYSV-OK MSG-TYPE-NEGATIVE", "negative msgtyp selection is wrong"),
+    (rb"SYSV-OK MSG-TYPE-ZERO", "FIFO msgtyp=0 selection is wrong"),
+    (rb"SYSV-OK MSG-EXCEPT", "MSG_EXCEPT selection is wrong"),
+    (rb"SYSV-OK MSG-NOERROR", "MSG_NOERROR truncation is wrong"),
+    (rb"SYSV-OK MSG-CHILD-RECEIVED", "blocked msgrcv was not woken by the parent"),
+    (rb"SYSV-OK MSG-FULL-CHILD-WOKE", "blocked msgsnd was not woken by a receive"),
+    (rb"SYSV-OK MQ-OPEN", "mq_open failed"),
+    (rb"SYSV-OK MQ-PRIORITY-FIRST", "highest-priority message not dequeued first"),
+    (rb"SYSV-OK MQ-PRIORITY-FIFO", "equal-priority messages are not FIFO"),
+    (rb"SYSV-OK MQ-RECV-TIMEOUT", "mq_timedreceive did not time out with ETIMEDOUT"),
+    (rb"SYSV-OK MQ-SEND-TIMEOUT", "mq_timedsend did not time out with ETIMEDOUT"),
+    (rb"SYSV-OK MQ-CHILD-WOKE", "blocked mq_receive was not woken by the parent"),
+    (rb"SYSV-OK MQ-NOTIFY-SIGNAL", "mq_notify did not deliver SIGUSR1"),
+    (rb"SYSV-OK MQ-NOTIFY-ONCE", "mq_notify fired more than once"),
+    (rb"SYSV-OK MQ-UNLINK", "mq_unlink failed"),
+    (rb"SYSV-OK MQ-SEND-AFTER-UNLINK", "unlinked queue descriptor stopped working"),
+    (rb"SYSV-RESULT failures=0", "SysV IPC / mqueue probe reported failures"),
+]
 
 
 def main() -> int:
@@ -175,14 +213,20 @@ def main() -> int:
             ["gcc", "-static", "-O2", "-pthread", SOURCE, "-o", exe],
             check=True,
         )
+        sysvex = os.path.join(work, "sysvipc")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-pthread", SYSV_SOURCE, "-o", sysvex],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
-        subprocess.run(
-            [hostfs, "--image", fs, "--put", exe, "/bin/ipctest"],
-            check=True, stdout=subprocess.DEVNULL,
-        )
+        for host, guest in ((exe, "/bin/ipctest"), (sysvex, "/bin/sysvipc")):
+            subprocess.run(
+                [hostfs, "--image", fs, "--put", host, guest],
+                check=True, stdout=subprocess.DEVNULL,
+            )
 
         disk = os.path.join(work, "disk.img")
         subprocess.run(
@@ -216,6 +260,19 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out):
                 failures.append("ipctest did not exit 0")
 
+            q.send("linux /disk/bin/sysvipc")
+            out2 = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out2)
+            for pattern, why in SYSV_REQUIRED:
+                if not re.search(pattern, out2):
+                    failures.append(why)
+            if re.search(rb"SYSV-FAIL", out2):
+                for line in out2.splitlines():
+                    if b"SYSV-FAIL" in line:
+                        failures.append(line.decode("utf-8", "replace"))
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out2):
+                failures.append("sysvipc did not exit 0")
+
             q.send("shutdown")
             time.sleep(1)
         finally:
@@ -242,6 +299,10 @@ def main() -> int:
     print("  PASS SOCK_DGRAM/SOCK_SEQPACKET boundaries and shutdown/EOF")
     print("  PASS PTY master/slave, termios, winsize, echo and canonical line")
     print("  PASS pipe2, fcntl(O_NONBLOCK) and poll readiness/timeout")
+    print("  PASS SysV shm shared pages, nattch, SHM_RDONLY, IPC_SET/RMID")
+    print("  PASS SysV sem wait/wake, IPC_NOWAIT, semtimedop EAGAIN, SEM_UNDO")
+    print("  PASS SysV msg type selection, MSG_EXCEPT/NOERROR, full-queue wake")
+    print("  PASS POSIX mqueue priority/FIFO, timed send/receive, SIGEV_SIGNAL")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

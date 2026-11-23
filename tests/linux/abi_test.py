@@ -56,7 +56,9 @@ class Qemu:
             "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
             os.environ.get("FERRUM_TEST_MEMORY", "1024"),
             "-drive", f"file={self.image},format=raw,if=ide,index=0",
-            "-nic", "none", "-display", "none", "-no-reboot",
+            # e1000 is the kernel's preferred NIC and gives the sysfs probe a
+            # live eth0 alongside the always-present loopback interface.
+            "-nic", "user,model=e1000", "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
         ]
         for index, path in self.extra_drives:
@@ -382,6 +384,13 @@ def main() -> int:
              "-o", procprobe],
             check=True,
         )
+        sysfsprobe = os.path.join(work, "sysfsprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "sysfs_probe.c"),
+             "-o", sysfsprobe],
+            check=True,
+        )
         gapprobe = os.path.join(work, "abi-gap-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -394,6 +403,13 @@ def main() -> int:
             ["gcc", "-static", "-O2", "-no-pie",
              os.path.join(ROOT, "tests", "linux", "ns_probe.c"),
              "-o", nsprobe],
+            check=True,
+        )
+        dmprobe = os.path.join(work, "data-movement-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "data_movement_probe.c"),
+             "-o", dmprobe],
             check=True,
         )
         uringprobe = os.path.join(work, "io-uring-probe")
@@ -439,7 +455,9 @@ def main() -> int:
             (seccompprobe, "/bin/seccompprobe"),
             (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
+            (sysfsprobe, "/bin/sysfsprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
+            (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (uringprobe, "/bin/io-uring-probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
@@ -828,7 +846,11 @@ def main() -> int:
                 failures.append("permission probe did not exit 0")
 
             q.send("linux /disk/bin/linkprobe")
-            out_link = q.read_until(rb"ferrum:/# ", 240)
+            # Wait for the probe's own final marker; the shell can print a
+            # prompt after starting the child but before its buffered output
+            # reaches the serial (observed under TCG load).
+            out_link = q.read_until(rb"LINK-PROBE-OK", 240)
+            out_link += q.read_until(rb"ferrum:/# ", 30)
             transcript.append(out_link)
             for marker in (b"LINK-DISK-OK", b"LINK-TMP-OK", b"LINK-PROBE-OK"):
                 if marker not in out_link:
@@ -963,6 +985,32 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_proc):
                 failures.append("proc probe did not exit 0")
 
+            # Read-only /sys compatibility layer: live net/block/dev/DRM
+            # discovery, directory reads, readlink/follow, lseek, permissions,
+            # ENOENT/EISDIR/ENOTDIR semantics.
+            q.send("linux /disk/bin/sysfsprobe")
+            out_sysfs = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_sysfs)
+            for marker in (
+                b"SYSFS-OSRELEASE-OK", b"SYSFS-DIRS-OK", b"SYSFS-NET-OK",
+                b"SYSFS-NET-ETH-OK", b"SYSFS-BLOCK-OK", b"SYSFS-CHAR-OK",
+                b"SYSFS-ERRORS-OK", b"SYSFS-OK",
+            ):
+                if marker not in out_sysfs:
+                    failures.append(
+                        "sysfs probe: " + marker.decode() + " missing; got:\n"
+                        + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if b"SYSFS-DRM-OK" not in out_sysfs and b"SYSFS-DRM-SKIP" not in out_sysfs:
+                failures.append(
+                    "sysfs probe: no DRM result marker; got:\n"
+                    + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if b"SYSFS-FAIL" in out_sysfs:
+                failures.append(
+                    "sysfs probe reported a failure; got:\n"
+                    + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sysfs):
+                failures.append("sysfs probe did not exit 0")
+
             # linuxabi3 gap probe: rseq, epoll_pwait2, faccessat2, fchmodat2
             # and the sched_* introspection family with positive/negative cases.
             q.send("linux /disk/bin/abi-gap-probe")
@@ -983,6 +1031,44 @@ def main() -> int:
                     + out_gap.decode("utf-8", "replace")[-2000:])
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
                 failures.append("ABI gap probe did not exit 0")
+
+            # Data movement: process_vm_readv/writev, splice/tee,
+            # copy_file_range, fallocate modes and sendfile offsets.  The
+            # FFS2 scratch volume is remounted so copy/fallocate run on the
+            # default on-disk format rather than only the FerrumFS1 fixture.
+            q.send("mount ffs2 ata0s /mnt/pc")
+            out_dmm = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_dmm)
+            if b"ferrumfs2" not in out_dmm:
+                failures.append(
+                    "data movement: FFS2 mount failed; got:\n"
+                    + out_dmm.decode("utf-8", "replace")[-700:])
+            q.send("linux /disk/bin/data-movement-probe /mnt/pc")
+            out_dm = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_dm)
+            for marker in (
+                b"DM-SENDFILE-OK", b"DM-SPLICE-OK", b"DM-COPY-RANGE-OK",
+                b"DM-FALLOCATE-OK", b"DM-PROCESS-VM-OK", b"DM-OK",
+            ):
+                if marker not in out_dm:
+                    failures.append(
+                        "data movement probe: " + marker.decode()
+                        + " missing; got:\n"
+                        + out_dm.decode("utf-8", "replace")[-2500:])
+            if b"DM-FAIL" in out_dm or b"DM-FAILED" in out_dm or \
+                    b"DM-WANTERR" in out_dm:
+                failures.append(
+                    "data movement probe reported a failure; got:\n"
+                    + out_dm.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_dm):
+                failures.append("data movement probe did not exit 0")
+            q.send("umount /mnt/pc")
+            out_dmu = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_dmu)
+            if b"detached" not in out_dmu:
+                failures.append(
+                    "data movement: FFS2 umount failed; got:\n"
+                    + out_dmu.decode("utf-8", "replace")[-700:])
 
             # Namespace milestone: UTS/mount/PID/IPC unshare, setns, private
             # mount views, nodename isolation and PID translation.
@@ -1168,6 +1254,7 @@ def main() -> int:
     print("  PASS seccomp: no_new_privs/dumpable, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC EINVAL")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
+    print("  PASS read-only /sys: class/net + block + dev/char/block + devices discovery, readlink/follow, lseek/ENOENT/EISDIR/ENOTDIR, 0444/0555/0777")
     print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")
     print("  PASS epoll_pwait2: timespec deadline, NULL timeout readiness, tv_nsec/negative EINVAL, EBADF")
     print("  PASS faccessat2: flags 0/AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH, real-vs-effective IDs, EINVAL/ENOENT")
@@ -1175,6 +1262,7 @@ def main() -> int:
     print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
     print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
     print("  PASS sendmmsg/recvmmsg: 2-message batch, msg_len, EBADF, vlen EINVAL")
+    print("  PASS data movement: sendfile/splice/tee/copy_file_range/fallocate/process_vm real bytes, offsets, short counts and errno on FFS2")
     print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
     print("  PASS io_uring: SINGLE_MMAP rings, NOP/READV/WRITEV/FSYNC/POLL_ADD, registered files/buffers, CQE order/errors, shared-ring threads, teardown")
     print("  RESULT: PASS")

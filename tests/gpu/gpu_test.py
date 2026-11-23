@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""FerrumOS GPU / software-GBM / virgl end-to-end test.
+"""FerrumOS GPU / software-GBM / render-node / virgl end-to-end test.
 
 The harness builds the static glibc ``tests/gpu/gpu_probe.c`` raw-UAPI client,
 injects it into a copy of the FerrumFS image and boots a q35 QEMU three times:
 
   1. ``virtio-gpu-pci`` (2D only): the guest must report VIRGL absent, test
      the software GBM-like GEM allocator (format/modifier/stride/lifetime/
-     fork), reject the 3D ioctl with EOPNOTSUPP, and present a CPU-painted GEM
-     through KMS.  A QMP screendump checks the quadrants.
+     fork), the render node ``/dev/dri/renderD128`` (GEM create/map/info/
+     close, PRIME handle<->fd with dma-buf mmap/read/pwrite, refcounts,
+     SCM_RIGHTS, fork and syncobj state), reject 3D with EOPNOTSUPP, and
+     present a CPU-painted GEM through KMS.  A QMP screendump checks the
+     quadrants and a yellow marker written through a dma-buf mapping.
   2. ``virtio-gpu-gl-pci`` under Xvfb + Mesa software GL: the guest must
      negotiate VIRTIO_GPU_F_VIRGL, read a VIRGL capset, create a 3D context
      and resource, submit a virgl clear with a virtio-gpu fence, transfer the
-     resource back to guest memory and verify the pixels.  The same pixels are
-     then presented through a dumb buffer for a second QMP screendump.
+     resource back to guest memory and verify the pixels.  The same render
+     node/PRIME/syncobj matrix runs, then the pixels are presented through a
+     dumb buffer for a second QMP screendump (magenta + dma-buf marker).
   3. no virtio-gpu: card0/renderD128 must be absent and VBE text must render.
 
 A host matrix first records QEMU's actual virgl backend behaviour:
@@ -462,6 +466,8 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
         if mode in ("software", "virgl"):
             if b"virtio-gpu: KMS card0" not in boot:
                 failures.append(f"{mode}: no virtio-gpu KMS line")
+            if b"virtio-gpu: renderD128" not in boot:
+                failures.append(f"{mode}: no virtio-gpu render-node line")
             if mode == "software" and b"virgl=off" not in boot:
                 failures.append("software: feature probe did not report virgl=off")
             if mode == "virgl":
@@ -497,6 +503,18 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
                 failures.append(f"{mode}: no GEM lifetime marker")
             if b"GPU-GEM-FORK-OK" not in out:
                 failures.append(f"{mode}: no GEM fork marker")
+            for marker in (
+                b"GPU-RENDER-NODE-OK", b"GPU-RENDER-CAPS-OK",
+                b"GPU-RENDER-REJECT-OK", b"GPU-GEM-CLOSE-OK",
+                b"GPU-PRIME-EXPORT-OK", b"GPU-PRIME-MMAP-OK",
+                b"GPU-PRIME-READ-OK", b"GPU-PRIME-IMPORT-OK",
+                b"GPU-PRIME-REFCOUNT-OK", b"GPU-PRIME-SCM-RIGHTS-OK",
+                b"GPU-PRIME-FORK-OK", b"GPU-SYNCOBJ-OK",
+                b"GPU-SYNCOBJ-WAIT-OK", b"GPU-SYNCOBJ-BOUNDED-OK",
+                b"GPU-DMABUF-KMS-OK",
+            ):
+                if marker not in out:
+                    failures.append(f"{mode}: missing {marker.decode()}")
             if mode == "software":
                 if b"GPU-3D-UNAVAILABLE" not in out:
                     failures.append("software: 3D did not report EOPNOTSUPP")
@@ -520,15 +538,21 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
                     # The GPU-rendered BO is solid magenta; allow the window
                     # fallback's different root size.
                     hits = 0
+                    yellow = 0
                     for y in range(0, h, 4):
                         for x in range(0, w, 4):
                             r, g, b = pixel(px, w, x, y)
                             if r > 230 and g < 30 and b > 230:
                                 hits += 1
+                            if r > 230 and g > 230 and b < 30:
+                                yellow += 1
                     total = (h // 4 + 1) * (w // 4 + 1)
                     if hits < max(500, total // 20):
                         failures.append(
                             f"virgl: screenshot has only {hits} magenta samples")
+                    if yellow < 8:
+                        failures.append(
+                            f"virgl: screenshot has only {yellow} dmabuf yellow samples")
                 else:
                     check_rgb(px, w, h, w // 4, h // 4, (255, 0, 0),
                               "top-left quadrant")
@@ -540,6 +564,8 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
                               (255, 255, 255), "bottom-right quadrant")
                     check_rgb(px, w, h, w // 2, h // 2, (255, 0, 255),
                               "centre marker")
+                    check_rgb(px, w, h, w // 8 + 12, 3 * h // 8 + 12,
+                              (255, 255, 0), "dmabuf yellow marker")
                 png = shot_ppm[:-4] + ".png"
                 if save_png(shot_ppm, png):
                     print(f"  wrote {png}")
@@ -586,7 +612,10 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
                     "PASS software GBM-like GEM: format/modifier/stride/size/info/reject",
                     "PASS GEM mmap pattern, handle lifetime and fork mapping lifetime",
                     "PASS 3D ioctl refused with EOPNOTSUPP and no VERIFIED_PIXELS",
-                    "PASS software GEM -> KMS dumb present, QMP quadrants match",
+                    "PASS renderD128: GEM create/map/info/close, KMS+dumb rejected EACCES",
+                    "PASS PRIME handle->fd->handle, dmabuf mmap/read/pwrite, refcounts, SCM_RIGHTS, fork",
+                    "PASS syncobj create/destroy/signal/reset and bounded timed wait",
+                    "PASS software GEM -> KMS dumb present, QMP quadrants + dmabuf marker",
                 ]
             elif mode == "virgl":
                 pass_lines += [
@@ -594,7 +623,10 @@ def run_session(disk: str, image_label: str, mode: str, xvfb: Xvfb,
                     "PASS 3D context, 3D resource and attach resource created",
                     "PASS SUBMIT_3D virgl clear + virtio-gpu fence completed",
                     "PASS TRANSFER_FROM_HOST_3D readback pixels verified in guest",
-                    "PASS GPU-rendered BO presented through KMS, QMP magenta",
+                    "PASS renderD128: GEM create/map/info/close, KMS+dumb rejected EACCES",
+                    "PASS PRIME handle->fd->handle, dmabuf mmap/read/pwrite, refcounts, SCM_RIGHTS, fork",
+                    "PASS syncobj create/destroy/signal/reset and bounded timed wait",
+                    "PASS GPU-rendered BO presented through KMS, QMP magenta + dmabuf marker",
                 ]
             else:
                 pass_lines += [
@@ -642,6 +674,8 @@ def run_uefi(disk: str, transcript: list[bytes | str]) -> list[str]:
             failures.append("uefi: kernel did not boot")
         if b"virtio-gpu: KMS card0" not in boot:
             failures.append("uefi: no virtio-gpu KMS line")
+        if b"virtio-gpu: renderD128" not in boot:
+            failures.append("uefi: no virtio-gpu render-node line")
         serial.send("linux /disk/bin/gpuprobe --software")
         out = serial.read_until_any(
             [b"GPU-RESULT-OK", b"GPU-RESULT-FAIL", b"ferrum:/# "], 150)
@@ -650,6 +684,11 @@ def run_uefi(disk: str, transcript: list[bytes | str]) -> list[str]:
             failures.append("uefi: software 3D reject missing")
         if b"GPU-GEM-FORK-OK" not in out:
             failures.append("uefi: GEM fork lifetime missing")
+        for marker in (b"GPU-RENDER-NODE-OK", b"GPU-PRIME-REFCOUNT-OK",
+                       b"GPU-PRIME-SCM-RIGHTS-OK", b"GPU-SYNCOBJ-OK",
+                       b"GPU-DMABUF-KMS-OK"):
+            if marker not in out:
+                failures.append(f"uefi: missing {marker.decode()}")
         if b"GPU-RESULT-OK" not in out:
             failures.append("uefi: no GPU-RESULT-OK")
         end = serial.read_until_any(
@@ -745,7 +784,7 @@ def main() -> int:
             else:
                 failures += f
                 if not f:
-                    passes.append("PASS UEFI: virtio-gpu-pci software GEM + KMS probe exit 0")
+                    passes.append("PASS UEFI: virtio-gpu-pci software GEM/PRIME/syncobj + KMS probe exit 0")
 
         if args.keep:
             print(f"  kept work dir {work}")

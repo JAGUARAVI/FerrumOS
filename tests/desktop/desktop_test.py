@@ -288,6 +288,38 @@ def click(s, x: int, y: int, out_w: int, out_h: int) -> None:
     sleep(0.45)
 
 
+# QMP qcodes for the ASCII text this test types (US layout).
+_QCODES = {
+    " ": "spc", "-": "minus", ".": "dot", "/": "slash", "_": "underscore",
+    "=": "equal", ",": "comma", ";": "semicolon", "'": "apostrophe",
+}
+
+def term_echo_wait(s, ch: str, start: int, timeout: float = 2.0) -> bool:
+    pat = f"DESKTOP-TERM-ECHO ch={ord(ch)}".encode()
+    end = time.time() + timeout
+    while time.time() < end:
+        if pat in bytes(s.serial.all)[start:]:
+            return True
+        drain(s, 0.05)
+    return False
+
+
+def type_text(s, text: str) -> None:
+    for ch in text:
+        if ch.isalpha() or ch.isdigit():
+            q = ch.lower()
+        else:
+            q = _QCODES.get(ch)
+        if q is None:
+            raise w.Fail(f"no qcode for {ch!r}")
+        # One key at a time with a wide settle.  The earlier retry loop
+        # duplicated chars when a delayed echo marker arrived after a resend.
+        key_down(s, q)
+        time.sleep(0.30)
+        key_up(s, q)
+        time.sleep(0.30)
+
+
 def check(px, sw, sh, x, y, color, label) -> None:
     w.check_rgb(px, sw, sh, x, y, color, label)
 
@@ -550,24 +582,37 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         expect(s, b"DESKTOP-FOCUS name=text", focus_start, 60)
         expect(s, b"DESKTOP-FOCUS-FLUSH name=text", focus_start, 60)
         transcript.append(all_text(s)[focus_start:])
-        # Type into the focused terminal; Enter appends a real transcript line.
+        # Type into the focused terminal.  This is a real PTY: the native
+        # /bin/sh reads the characters, echoes them through the kernel line
+        # discipline, runs echo(1), and the desktop's VT parser logs the
+        # resulting rows.
+        # The compositor's evdev queue can drop the first key if it arrives in
+        # the same tick as the focus change; settle before typing.
+        sleep(0.8)
         type_start = len(s.serial.all)
-        s.qmp.key("f")
-        s.qmp.key("e")
-        s.qmp.key("r")
-        s.qmp.key("ret")
-        expect(s, b"DESKTOP-TEXT-LINE", type_start, 60)
+        type_text(s, "echo termok")
+        key_down(s, "ret")
+        key_up(s, "ret")
+        expect(s, b"DESKTOP-TERM-KEY", type_start, 60)
         typed = all_text(s)[type_start:]
         transcript.append(typed)
-        if b'text="fer"' not in typed:
-            fail("terminal did not receive keyboard input: " + repr(typed[-800:]))
-        mark = len(all_text(s))
-        wait_commit(s, fsid, mark)
+        expect(s, b"DESKTOP-TERM-OUT", type_start, 60)
+        drain(s, 0.6)
+        typed = all_text(s)[type_start:]
+        m = re.search(rb'DESKTOP-TERM-OUT n=\d+ row=\d+ text="([^"]*)"', typed)
+        if not m:
+            fail("terminal did not log parsed output: " + repr(typed[-1200:]))
+        # The command-echo row plus the program's output row are both parsed.
+        if b"termok" not in typed:
+            fail("terminal output did not contain termok: " + repr(typed[-1500:]))
+        # Any terminal repaint since typing (including the output commit) is
+        # what we need; the post-drain mark would miss it.
+        wait_commit(s, fsid, type_start, timeout=180)
         sleep(0.25)
         sw, sh, px = shot(s, "raise")
         check(px, sw, sh, fx + 250, fy + 16, TITLE_ON, "terminal focused titlebar")
         check(px, sw, sh, cx + 250, cy + 16, TEXT_BG, "terminal raised above Clock")
-        print("  PASS click focus/raise + terminal typing (QMP pixels)")
+        print("  PASS click focus/raise + real PTY shell command/output (QMP pixels)")
 
         # --- taskbar remap raise ----------------------------------------
         start = len(s.serial.all)

@@ -12,8 +12,18 @@
 //! verification.  It activates only when `VIRTIO_GPU_F_VIRGL` is offered and
 //! negotiated; otherwise 3D calls return `EOPNOTSUPP`.
 //!
-//! Deliberate limits: no libgbm/EGL/GLES/Vulkan/wgpu, no render node, no
-//! dmabuf/PRIME, no asynchronous dma-fence/syncobj, no shaders or draw calls,
+//! The render-node M1 (`/dev/dri/renderD128`) exposes a bounded subset of the
+//! Linux DRM UAPI: GEM handles (`GEM_CLOSE` plus the Ferrum GEM create/map/info
+//! ioctls), PRIME handle<->fd export/import over refcounted GEM allocations,
+//! and binary sync objects with real signaled/unsignaled state and a bounded
+//! `SYNCOBJ_WAIT`.  A dma-buf fd is a first-class descriptor kind: it can be
+//! mmap'ed, read/written, duplicated, forked and passed over `SCM_RIGHTS`, and
+//! dropping the last descriptor releases its GEM reference.  There is still no
+//! cross-device PRIME, no dma-fence attached to rendering, no syncobj fd or
+//! timeline, and no GBM/EGL/GLES/Vulkan.
+//!
+//! Deliberate limits: no libgbm/EGL/GLES/Vulkan/wgpu, no cross-device dmabuf,
+//! no dma-fence or syncobj timeline/fd, no shaders or draw calls,
 //! no GPU compute, no direct 3D scanout, no DRM master/auth/lease, no hotplug,
 //! no cursor plane, no multiple CRTCs, no vblank events, no demand paging and
 //! no compositor integration.  A dumb-buffer handle doubles as the KMS
@@ -31,8 +41,17 @@
 //!   holds a lifetime reference so its pages outlive a destroyed handle;
 //! * leaked dumb handles/pages are never freed implicitly on process exit, so
 //!   a leaked handle consumes a bounded slot rather than becoming a dangling
-//!   page table entry; GEM pages are freed when the last mapping reference is
-//!   dropped at address-space teardown.
+//!   page table entry; GEM pages are freed when the last handle, dmabuf fd,
+//!   mapping or imported alias reference is dropped;
+//! * one physical GEM allocation may back several per-process handles (PRIME
+//!   import); the allocation is freed only when its last object goes away, and
+//!   per-object references still gate handle/mapping/fd lifetime;
+//! * the render node rejects KMS/mode and dumb-buffer ioctls with `EACCES`
+//!   (matching the Linux render-node permission rule) and only accepts the
+//!   generic/render ioctl subset;
+//! * syncobj waits are bounded at five seconds even for an infinite timeout so
+//!   a missed signal cannot wedge the BSP, and they re-check real state after
+//!   every sleep rather than returning a canned success.
 
 use crate::pci::{self, PciDevice};
 use crate::pmm;
@@ -131,10 +150,18 @@ const GEM_STRIDE_ALIGN: u32 = 64;
 const GEM_HANDLE_BASE: u32 = 0x1000_0000;
 const GEM_OFFSET_BASE: u64 = 0x0000_0200_0000_0000;
 const GEM_OFFSET_STRIDE: u64 = 0x0000_0010_0000_0000;
+const GEM_ALLOC_NONE: u16 = 0xffff;
 const MAP_KIND_DUMB: u8 = 0;
 const MAP_KIND_GEM: u8 = 1;
 const MAX_CAPSET_BYTES: u32 = 4000;
 const GPU_3D_TIMEOUT_HZ: u64 = 10; // seconds of TSC budget for one 3D command
+
+const MAX_SYNCOBJS: usize = 16;
+const SYNCOBJ_HANDLE_BASE: u32 = 0x2000_0000;
+const SYNCOBJ_CREATE_SIGNALED: u32 = 1 << 0;
+const SYNCOBJ_WAIT_ALL: u32 = 1 << 0;
+const SYNCOBJ_WAIT_MAX_NS: u64 = 5_000_000_000; // bounded blocking wait
+const DRM_CLOEXEC: u32 = 0o2000000;
 
 // Virtio-gpu 2D formats are byte-order names, not DRM fourcc values.
 // DRM_FORMAT_XRGB8888 (little-endian bytes B,G,R,X) is
@@ -143,7 +170,10 @@ const VIRTIO_GPU_FORMAT_XRGB8888: u32 = 2;
 
 const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_IOCTL_VERSION: u8 = 0x00;
+const DRM_IOCTL_GEM_CLOSE: u8 = 0x09;
 const DRM_IOCTL_GET_CAP: u8 = 0x0c;
+const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
+const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
 const DRM_IOCTL_MODE_GETCRTC: u8 = 0xa1;
 const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
@@ -154,7 +184,12 @@ const DRM_IOCTL_MODE_DIRTYFB: u8 = 0xb1;
 const DRM_IOCTL_MODE_CREATE_DUMB: u8 = 0xb2;
 const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u8 = 0xb4;
-// Ferrum private GPU ioctls on /dev/dri/card0 (no /dev/dri/renderD128 yet).
+const DRM_IOCTL_SYNCOBJ_CREATE: u8 = 0xbf;
+const DRM_IOCTL_SYNCOBJ_DESTROY: u8 = 0xc0;
+const DRM_IOCTL_SYNCOBJ_WAIT: u8 = 0xc3;
+const DRM_IOCTL_SYNCOBJ_RESET: u8 = 0xc4;
+const DRM_IOCTL_SYNCOBJ_SIGNAL: u8 = 0xc5;
+// Ferrum private GPU ioctls, accepted on card0 and renderD128.
 const DRM_IOCTL_FERRUM_GPU_INFO: u8 = 0xe0;
 const DRM_IOCTL_FERRUM_GEM_CREATE: u8 = 0xe1;
 const DRM_IOCTL_FERRUM_GEM_INFO: u8 = 0xe2;
@@ -179,6 +214,10 @@ const FERRUM_GPU_CAP_CONTEXT_INIT: u32 = 1 << 11;
 const FERRUM_GPU_CAP_EDID: u32 = 1 << 12;
 const FERRUM_GPU_CAP_RESOURCE_UUID: u32 = 1 << 13;
 const FERRUM_GPU_CAP_VERIFIED_PIXELS: u32 = 1 << 14;
+const FERRUM_GPU_CAP_RENDER_NODE: u32 = 1 << 15;
+const FERRUM_GPU_CAP_PRIME: u32 = 1 << 16;
+const FERRUM_GPU_CAP_SYNCOBJ: u32 = 1 << 17;
+const FERRUM_GPU_CAP_DMABUF: u32 = 1 << 18;
 
 const FERRUM_GPU_STAGE_NONE: u32 = 0;
 const FERRUM_GPU_STAGE_FEATURE: u32 = 1;
@@ -201,6 +240,8 @@ const FERRUM_GEM_FLAGS_ALL: u32 = FERRUM_GEM_FLAG_SCANOUT
 
 const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
 const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 0x3;
+const DRM_CAP_PRIME: u64 = 0x5;
+const DRM_CAP_SYNCOBJ: u64 = 0x13;
 
 const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
@@ -216,7 +257,9 @@ const CONNECTOR_ID: u32 = 0x30;
 
 const ENOENT: i32 = -2;
 const EIO: i32 = -5;
+const EBADF: i32 = -9;
 const ENOMEM: i32 = -12;
+const EACCES: i32 = -13;
 const EFAULT: i32 = -14;
 const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
@@ -224,6 +267,12 @@ const EINVAL: i32 = -22;
 const ENOTTY: i32 = -25;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
+
+const DRM_NODE_CARD: u8 = 0;
+const DRM_NODE_RENDER: u8 = 1;
+
+const DMABUF_ACC_RDWR: u32 = 2;
+const MAX_DMABUF_IO_BYTES: usize = 1024 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -493,6 +542,7 @@ struct GpuState {
     verified_handle: u32,
     next_3d_resource: u32,
     next_gem_handle: u32,
+    next_syncobj_handle: u32,
     gem_total_bytes: u64,
 }
 
@@ -531,6 +581,7 @@ impl GpuState {
             verified_handle: 0,
             next_3d_resource: 1,
             next_gem_handle: GEM_HANDLE_BASE,
+            next_syncobj_handle: SYNCOBJ_HANDLE_BASE,
             gem_total_bytes: 0,
         }
     }
@@ -596,6 +647,8 @@ struct Gem {
     pa: u64,
     pages: usize,
     refs: u32,
+    /// Shared physical-allocation slot (`GEM_ALLOC_NONE` when unused).
+    alloc: u16,
 }
 
 impl Gem {
@@ -615,6 +668,54 @@ impl Gem {
             pa: 0,
             pages: 0,
             refs: 0,
+            alloc: GEM_ALLOC_NONE,
+        }
+    }
+}
+
+/// One physical GEM allocation.  Several per-process `Gem` objects (the
+/// exporter's handle and each PRIME import) share an allocation, so pages are
+/// freed only after the last object releases it.  `refs` counts objects, not
+/// handles/mappings; those are counted by `Gem::refs`.
+#[derive(Clone, Copy)]
+struct GemAlloc {
+    used: bool,
+    pa: u64,
+    pages: usize,
+    size: u64,
+    refs: u32,
+}
+
+impl GemAlloc {
+    const fn empty() -> Self {
+        GemAlloc {
+            used: false,
+            pa: 0,
+            pages: 0,
+            size: 0,
+            refs: 0,
+        }
+    }
+}
+
+/// Binary DRM sync object.  State is real (not a wait that always succeeds):
+/// create leaves it unsignaled unless `DRM_SYNCOBJ_CREATE_SIGNALED` is set,
+/// `SIGNAL`/`RESET` flip it, and `WAIT` observes that state.
+#[derive(Clone, Copy)]
+struct SyncObj {
+    used: bool,
+    handle: u32,
+    owner: u32,
+    signaled: bool,
+}
+
+impl SyncObj {
+    const fn empty() -> Self {
+        SyncObj {
+            used: false,
+            handle: 0,
+            owner: 0,
+            signaled: false,
         }
     }
 }
@@ -905,11 +1006,67 @@ struct FerrumGpuClear {
     error: u32,
 }
 
+// ---- Standard DRM UAPI structures (x86_64) --------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmGemClose {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmPrimeHandle {
+    handle: u32,
+    flags: u32,
+    fd: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmSyncObjCreate {
+    handle: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmSyncObjDestroy {
+    handle: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmSyncObjWait {
+    handles: u64,
+    timeout_nsec: i64,
+    count_handles: u32,
+    flags: u32,
+    first_signaled: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmSyncObjArray {
+    handles: u64,
+    count_handles: u32,
+    pad: u32,
+}
+
 const _: () = assert!(core::mem::size_of::<FerrumGpuInfo>() == 144);
 const _: () = assert!(core::mem::size_of::<FerrumGemCreate>() == 48);
 const _: () = assert!(core::mem::size_of::<FerrumGemInfo>() == 56);
 const _: () = assert!(core::mem::size_of::<FerrumGemMap>() == 16);
 const _: () = assert!(core::mem::size_of::<FerrumGpuClear>() == 40);
+const _: () = assert!(core::mem::size_of::<DrmGemClose>() == 8);
+const _: () = assert!(core::mem::size_of::<DrmPrimeHandle>() == 12);
+const _: () = assert!(core::mem::size_of::<DrmSyncObjCreate>() == 8);
+const _: () = assert!(core::mem::size_of::<DrmSyncObjDestroy>() == 8);
+const _: () = assert!(core::mem::size_of::<DrmSyncObjWait>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmSyncObjArray>() == 16);
 
 const _: () = assert!(core::mem::size_of::<DrmVersion>() == 64);
 const _: () = assert!(core::mem::size_of::<DrmGetCap>() == 16);
@@ -937,6 +1094,8 @@ static DRM_LOCK: IrqSpinLock = IrqSpinLock::new();
 static mut GPU: GpuState = GpuState::empty();
 static mut BUFFERS: [Buffer; MAX_BUFFERS] = [Buffer::empty(); MAX_BUFFERS];
 static mut GEMS: [Gem; MAX_GEMS] = [Gem::empty(); MAX_GEMS];
+static mut GEM_ALLOCS: [GemAlloc; MAX_GEMS] = [GemAlloc::empty(); MAX_GEMS];
+static mut SYNCOBJS: [SyncObj; MAX_SYNCOBJS] = [SyncObj::empty(); MAX_SYNCOBJS];
 static mut MAPPINGS: [Mapping; MAX_MAPPINGS] = [Mapping::empty(); MAX_MAPPINGS];
 
 // ---- MMIO helpers ---------------------------------------------------------
@@ -1555,6 +1714,11 @@ pub fn init() {
                     if g.virgl_negotiated { "on" } else { "off" },
                     g.cap_count
                 );
+                crate::kprintln!(
+                    "  virtio-gpu: renderD128 GEM/PRIME/syncobj ({}x{})",
+                    g.display_w,
+                    g.display_h
+                );
                 return;
             }
             Err(e) => {
@@ -1754,7 +1918,10 @@ unsafe fn gem_add_ref(index: usize) -> bool {
     true
 }
 
-/// Drop one reference; free pages when the last handle/mapping ref goes away.
+/// Drop one reference on one GEM object.  When the object's last handle,
+/// mapping or dmabuf-fd reference goes away the object slot is released; the
+/// shared physical allocation is freed only when no other PRIME alias object
+/// still references it.
 unsafe fn gem_release_ref(index: usize) -> bool {
     let gpu = &mut *ptr::addr_of_mut!(GPU);
     let gems = &mut *ptr::addr_of_mut!(GEMS);
@@ -1768,13 +1935,68 @@ unsafe fn gem_release_ref(index: usize) -> bool {
     if gem.refs != 0 {
         return false;
     }
-    let pa = gem.pa;
-    let pages = gem.pages;
-    let size = gem.size;
+    let alloc = gem.alloc;
     *gem = Gem::empty();
-    pmm::free_pages(pa, pages);
-    gpu.gem_total_bytes = gpu.gem_total_bytes.saturating_sub(size);
+    let allocs = &mut *ptr::addr_of_mut!(GEM_ALLOCS);
+    if let Some(a) = allocs.get_mut(alloc as usize) {
+        if a.used {
+            a.refs = a.refs.saturating_sub(1);
+            if a.refs == 0 {
+                let pa = a.pa;
+                let pages = a.pages;
+                let size = a.size;
+                *a = GemAlloc::empty();
+                pmm::free_pages(pa, pages);
+                gpu.gem_total_bytes = gpu.gem_total_bytes.saturating_sub(size);
+            }
+        }
+    }
     true
+}
+
+/// Create a new per-process handle for an existing GEM object.  Used by
+/// `PRIME_FD_TO_HANDLE`: the physical allocation and its geometry are shared,
+/// while handle lifetime, owner and refcount are per object.
+unsafe fn gem_import_locked(src_index: usize) -> Result<usize, i32> {
+    let gems = &*ptr::addr_of!(GEMS);
+    let Some(src) = gems.get(src_index).copied().filter(|g| g.used && g.refs != 0) else {
+        return Err(ENOENT);
+    };
+    let Some(index) = gems.iter().position(|g| !g.used) else {
+        return Err(ENOMEM);
+    };
+    let alloc = src.alloc;
+    let allocs = &*ptr::addr_of!(GEM_ALLOCS);
+    let Some(a) = allocs.get(alloc as usize).copied().filter(|a| a.used) else {
+        return Err(ENOENT);
+    };
+    let gpu = &mut *ptr::addr_of_mut!(GPU);
+    if gpu.next_gem_handle < GEM_HANDLE_BASE {
+        gpu.next_gem_handle = GEM_HANDLE_BASE;
+    }
+    let handle = gpu.next_gem_handle;
+    gpu.next_gem_handle = gpu.next_gem_handle.wrapping_add(1);
+    let allocs = &mut *ptr::addr_of_mut!(GEM_ALLOCS);
+    allocs[alloc as usize].refs = allocs[alloc as usize].refs.saturating_add(1);
+    let gems = &mut *ptr::addr_of_mut!(GEMS);
+    gems[index] = Gem {
+        used: true,
+        handle,
+        handle_live: true,
+        owner: owner(),
+        width: src.width,
+        height: src.height,
+        format: src.format,
+        flags: src.flags,
+        stride: src.stride,
+        size: src.size,
+        modifier: src.modifier,
+        pa: a.pa,
+        pages: a.pages,
+        refs: 1,
+        alloc,
+    };
+    Ok(index)
 }
 
 unsafe fn gem_create_locked(
@@ -1805,6 +2027,10 @@ unsafe fn gem_create_locked(
     let Some(index) = gems.iter().position(|g| !g.used) else {
         return Err(ENOMEM);
     };
+    let allocs = &*ptr::addr_of!(GEM_ALLOCS);
+    let Some(alloc) = allocs.iter().position(|a| !a.used) else {
+        return Err(ENOMEM);
+    };
     let gpu = &mut *ptr::addr_of_mut!(GPU);
     if gpu.gem_total_bytes.saturating_add(size) > MAX_GEM_TOTAL_BYTES {
         return Err(ENOMEM);
@@ -1819,6 +2045,14 @@ unsafe fn gem_create_locked(
     let handle = gpu.next_gem_handle;
     gpu.next_gem_handle = gpu.next_gem_handle.wrapping_add(1);
     gpu.gem_total_bytes += size;
+    let allocs = &mut *ptr::addr_of_mut!(GEM_ALLOCS);
+    allocs[alloc] = GemAlloc {
+        used: true,
+        pa,
+        pages,
+        size,
+        refs: 1,
+    };
     let gems = &mut *ptr::addr_of_mut!(GEMS);
     gems[index] = Gem {
         used: true,
@@ -1835,8 +2069,240 @@ unsafe fn gem_create_locked(
         pa,
         pages,
         refs: 1,
+        alloc: alloc as u16,
     };
     Ok(index)
+}
+
+// ---- dma-buf (PRIME) descriptor ------------------------------------------
+
+/// Install one GEM reference as a `FD_DMABUF` descriptor.  Consumes the
+/// reference on both success and failure.  Must be called without `DRM_LOCK`:
+/// the failure path drops the description, whose release callback takes the
+/// lock.
+unsafe fn install_dmabuf_fd(slot: usize, cloexec: bool) -> i64 {
+    let table = crate::sched::task_fdtable(crate::sched::current());
+    if table.is_null() {
+        gem_release_ref(slot);
+        return ENOMEM as i64;
+    }
+    let open = crate::sched::fdtable::open_new(
+        crate::pipe::FD_DMABUF,
+        slot as u8,
+        0,
+        DMABUF_ACC_RDWR,
+    );
+    if open.is_null() {
+        gem_release_ref(slot);
+        return ENOMEM as i64;
+    }
+    let flags = if cloexec {
+        crate::sched::fdtable::FD_CLOEXEC
+    } else {
+        0
+    };
+    match crate::sched::fdtable::alloc(table, open, flags, crate::sched::fdtable::FD_MIN_ALLOC) {
+        Ok(fd) => fd as i64,
+        Err(_) => {
+            // `open_put` runs the FD_DMABUF release hook.
+            crate::sched::fdtable::open_put(open);
+            ENOMEM as i64
+        }
+    }
+}
+
+/// Drop the GEM reference owned by a closing dma-buf descriptor.
+pub unsafe fn dmabuf_release(id: u8) -> bool {
+    if !present() {
+        return false;
+    }
+    let _g = DRM_LOCK.lock();
+    gem_release_ref(id as usize)
+}
+
+unsafe fn dmabuf_object(id: u8) -> Option<Gem> {
+    let gems = &*ptr::addr_of!(GEMS);
+    gems
+        .get(id as usize)
+        .copied()
+        .filter(|g| g.used && g.refs != 0)
+}
+
+pub unsafe fn dmabuf_size(id: u8) -> u64 {
+    let _g = DRM_LOCK.lock();
+    dmabuf_object(id).map(|g| g.size).unwrap_or(0)
+}
+
+/// `read(2)` on a PRIME/dma-buf descriptor.  Copies from the shared GEM
+/// allocation at the description's offset; the bound keeps one syscall small.
+pub unsafe fn dmabuf_read(
+    id: u8,
+    offset: &mut u64,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let _g = DRM_LOCK.lock();
+    let Some(gem) = dmabuf_object(id) else {
+        return EBADF as i64;
+    };
+    if *offset >= gem.size {
+        return 0;
+    }
+    let want = (gem.size - *offset)
+        .min(len as u64)
+        .min(MAX_DMABUF_IO_BYTES as u64) as usize;
+    let src = core::slice::from_raw_parts(
+        (vmm::phys_to_virt(gem.pa) + *offset) as *const u8,
+        want,
+    );
+    if crate::linux::write_user(pml4, ptr, src).is_err() {
+        return EFAULT as i64;
+    }
+    *offset = offset.saturating_add(want as u64);
+    want as i64
+}
+
+/// `write(2)` on a PRIME/dma-buf descriptor.
+pub unsafe fn dmabuf_write(
+    id: u8,
+    offset: &mut u64,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    if len == 0 {
+        return 0;
+    }
+    let _g = DRM_LOCK.lock();
+    let Some(gem) = dmabuf_object(id) else {
+        return EBADF as i64;
+    };
+    if *offset >= gem.size {
+        return 0;
+    }
+    let want = (gem.size - *offset)
+        .min(len as u64)
+        .min(MAX_DMABUF_IO_BYTES as u64) as usize;
+    let dst = core::slice::from_raw_parts_mut(
+        (vmm::phys_to_virt(gem.pa) + *offset) as *mut u8,
+        want,
+    );
+    if crate::linux::copy_from_user(pml4, ptr, dst).is_err() {
+        return EFAULT as i64;
+    }
+    *offset = offset.saturating_add(want as u64);
+    want as i64
+}
+
+/// Map a dma-buf descriptor's GEM pages into `pml4`.  This is the same
+/// lifetime model as a token-based GEM mapping: the mapping record takes an
+/// object reference, so closing the descriptor does not invalidate the map.
+pub unsafe fn mmap_dmabuf(
+    pml4: u64,
+    id: u8,
+    va: u64,
+    len: u64,
+    off: u64,
+    writable: bool,
+) -> i64 {
+    if !present() {
+        return ENODEV as i64;
+    }
+    if len == 0 || len & 0xfff != 0 || va & 0xfff != 0 || off & 0xfff != 0 {
+        return EINVAL as i64;
+    }
+    let _g = DRM_LOCK.lock();
+    let Some(gem) = dmabuf_object(id) else {
+        return EBADF as i64;
+    };
+    if off >= gem.size {
+        return EINVAL as i64;
+    }
+    let map_bytes = (gem.pages as u64) * 4096;
+    if off.checked_add(len).map_or(true, |e| e > map_bytes) {
+        return EINVAL as i64;
+    }
+    let maps = &mut *ptr::addr_of_mut!(MAPPINGS);
+    let Some(mslot) = maps.iter().position(|m| !m.used) else {
+        return ENOMEM as i64;
+    };
+    if !gem_add_ref(id as usize) {
+        return EINVAL as i64;
+    }
+    let flags = vmm::PRESENT
+        | vmm::USER
+        | vmm::NX
+        | vmm::SHARED
+        | if writable { vmm::WRITE } else { 0 };
+    let pages = (len / 4096) as usize;
+    let mut mapped = 0usize;
+    while mapped < pages {
+        let dest = va + mapped as u64 * 4096;
+        let pa = gem.pa + off + mapped as u64 * 4096;
+        if !vmm::map_page(pml4, dest, pa, flags, || pmm::alloc_zeroed_page()) {
+            let mut undo = 0usize;
+            while undo < mapped {
+                vmm::unmap_page(pml4, va + undo as u64 * 4096);
+                undo += 1;
+            }
+            gem_release_ref(id as usize);
+            return ENOMEM as i64;
+        }
+        mapped += 1;
+    }
+    maps[mslot] = Mapping {
+        used: true,
+        pml4,
+        va,
+        len,
+        slot: id,
+        kind: MAP_KIND_GEM,
+    };
+    va as i64
+}
+
+// ---- Binary sync objects --------------------------------------------------
+
+unsafe fn find_syncobj(handle: u32) -> Option<usize> {
+    let objs = &*ptr::addr_of!(SYNCOBJS);
+    objs.iter()
+        .position(|s| s.used && s.handle == handle && s.owner == owner())
+}
+
+unsafe fn syncobj_create(flags: u32) -> Result<u32, i32> {
+    if flags & !SYNCOBJ_CREATE_SIGNALED != 0 {
+        return Err(EINVAL);
+    }
+    let objs = &mut *ptr::addr_of_mut!(SYNCOBJS);
+    let Some(index) = objs.iter().position(|s| !s.used) else {
+        return Err(ENOMEM);
+    };
+    let gpu = &mut *ptr::addr_of_mut!(GPU);
+    if gpu.next_syncobj_handle < SYNCOBJ_HANDLE_BASE {
+        gpu.next_syncobj_handle = SYNCOBJ_HANDLE_BASE;
+    }
+    let handle = gpu.next_syncobj_handle;
+    gpu.next_syncobj_handle = gpu.next_syncobj_handle.wrapping_add(1);
+    objs[index] = SyncObj {
+        used: true,
+        handle,
+        owner: owner(),
+        signaled: flags & SYNCOBJ_CREATE_SIGNALED != 0,
+    };
+    Ok(handle)
+}
+
+unsafe fn syncobj_set(handle: u32, signaled: bool) -> Result<(), i32> {
+    let Some(index) = find_syncobj(handle) else {
+        return Err(ENOENT);
+    };
+    let objs = &mut *ptr::addr_of_mut!(SYNCOBJS);
+    objs[index].signaled = signaled;
+    Ok(())
 }
 
 // ---- Minimal virgl 3D clear/readback --------------------------------------
@@ -2166,8 +2632,8 @@ unsafe fn gpu_3d_clear(handle: u32, rgba: u32) -> Result<FerrumGpuClear, i32> {
 
 fn ioctl_version(pml4: u64, arg: u64) -> i64 {
     const NAME: &[u8] = b"ferrum";
-    const DATE: &[u8] = b"20261122";
-    const DESC: &[u8] = b"FerrumOS virtio-gpu KMS M1";
+    const DATE: &[u8] = b"20261123";
+    const DESC: &[u8] = b"FerrumOS virtio-gpu KMS/render M1";
     let mut v: DrmVersion = match unsafe { read_struct(pml4, arg) } {
         Ok(v) => v,
         Err(e) => return e as i64,
@@ -2212,6 +2678,8 @@ fn ioctl_get_cap(pml4: u64, arg: u64) -> i64 {
     c.value = match c.capability {
         DRM_CAP_DUMB_BUFFER => 1,
         DRM_CAP_DUMB_PREFERRED_DEPTH => 24,
+        DRM_CAP_PRIME => 3, // DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT
+        DRM_CAP_SYNCOBJ => 1,
         _ => return EINVAL as i64,
     };
     match unsafe { write_struct(pml4, arg, &c) } {
@@ -2577,7 +3045,11 @@ fn ioctl_gpu_info(pml4: u64, arg: u64) -> i64 {
     };
     let g = unsafe { &*ptr::addr_of!(GPU) };
     info.abi = FERRUM_GPU_ABI;
-    info.flags = g.gpu3d_flags;
+    info.flags = g.gpu3d_flags
+        | FERRUM_GPU_CAP_RENDER_NODE
+        | FERRUM_GPU_CAP_PRIME
+        | FERRUM_GPU_CAP_SYNCOBJ
+        | FERRUM_GPU_CAP_DMABUF;
     info.device_features_lo = g.device_features as u32;
     info.device_features_hi = (g.device_features >> 32) as u32;
     info.negotiated_lo = g.negotiated_features as u32;
@@ -2731,19 +3203,274 @@ fn ioctl_gpu_3d_clear(pml4: u64, arg: u64) -> i64 {
     }
 }
 
-fn ioctl(enabled: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
-    if enabled == 0 {
-        return ENOTTY as i64;
+fn ioctl_gem_close(pml4: u64, arg: u64) -> i64 {
+    let c: DrmGemClose = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if c.pad != 0 {
+        return EINVAL as i64;
     }
-    let dir = (cmd >> 30) & 3;
+    let index = match unsafe { find_gem(c.handle) } {
+        Some(i) => i,
+        None => return EINVAL as i64,
+    };
+    unsafe {
+        let gems = &mut *ptr::addr_of_mut!(GEMS);
+        gems[index].handle_live = false;
+        gem_release_ref(index);
+    }
+    0
+}
+
+/// `DRM_IOCTL_PRIME_HANDLE_TO_FD`.  Called without `DRM_LOCK` because the
+/// failure path drops a freshly installed descriptor, whose release hook takes
+/// the lock.  The lock only covers the handle lookup and the extra reference.
+fn ioctl_prime_handle_to_fd(pml4: u64, arg: u64) -> i64 {
+    let mut p: DrmPrimeHandle = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    // `fd` is an output field here; libdrm initializes it to -1, and the
+    // kernel overwrites it, so only the flags are validated.
+    if p.flags & !DRM_CLOEXEC != 0 {
+        return EINVAL as i64;
+    }
+    let index = {
+        let _g = DRM_LOCK.lock();
+        match unsafe { find_gem(p.handle) } {
+            Some(i) if unsafe { gem_add_ref(i) } => i,
+            _ => return ENOENT as i64,
+        }
+    };
+    let fd = unsafe { install_dmabuf_fd(index, p.flags & DRM_CLOEXEC != 0) };
+    if fd < 0 {
+        return fd;
+    }
+    p.fd = fd as i32;
+    if let Err(e) = unsafe { write_struct(pml4, arg, &p) } {
+        unsafe {
+            let table = crate::sched::task_fdtable(crate::sched::current());
+            if !table.is_null() {
+                let _ = crate::sched::fdtable::close(table, fd as i32);
+            }
+        }
+        return e as i64;
+    }
+    0
+}
+
+/// `DRM_IOCTL_PRIME_FD_TO_HANDLE`: import a dma-buf descriptor as a new GEM
+/// handle owned by the caller.  The imported handle shares the exporter's
+/// physical allocation through the `GemAlloc` refcount.
+fn ioctl_prime_fd_to_handle(pml4: u64, arg: u64) -> i64 {
+    let mut p: DrmPrimeHandle = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if p.flags != 0 || p.fd < 0 {
+        return EINVAL as i64;
+    }
+    let (kind, id) = unsafe {
+        let open = crate::sched::fdtable::acquire(
+            crate::sched::task_fdtable(crate::sched::current()),
+            p.fd,
+        );
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let kind = (*open).kind;
+        let id = (*open).pipe;
+        crate::sched::fdtable::open_put(open);
+        (kind, id)
+    };
+    if kind != crate::pipe::FD_DMABUF {
+        return EINVAL as i64;
+    }
+    let handle = {
+        let _g = DRM_LOCK.lock();
+        match unsafe { gem_import_locked(id as usize) } {
+            Ok(index) => unsafe { (*ptr::addr_of!(GEMS))[index].handle },
+            Err(e) => return e as i64,
+        }
+    };
+    p.handle = handle;
+    if let Err(e) = unsafe { write_struct(pml4, arg, &p) } {
+        unsafe {
+            let _g = DRM_LOCK.lock();
+            if let Some(index) = find_gem(handle) {
+                let gems = &mut *ptr::addr_of_mut!(GEMS);
+                gems[index].handle_live = false;
+                gem_release_ref(index);
+            }
+        }
+        return e as i64;
+    }
+    0
+}
+
+fn ioctl_syncobj_create(pml4: u64, arg: u64) -> i64 {
+    let mut c: DrmSyncObjCreate = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if c.handle != 0 {
+        return EINVAL as i64;
+    }
+    let handle = match unsafe { syncobj_create(c.flags) } {
+        Ok(h) => h,
+        Err(e) => return e as i64,
+    };
+    c.handle = handle;
+    if let Err(e) = unsafe { write_struct(pml4, arg, &c) } {
+        unsafe {
+            if let Some(index) = find_syncobj(handle) {
+                (*ptr::addr_of_mut!(SYNCOBJS))[index] = SyncObj::empty();
+            }
+        }
+        return e as i64;
+    }
+    0
+}
+
+fn ioctl_syncobj_destroy(pml4: u64, arg: u64) -> i64 {
+    let d: DrmSyncObjDestroy = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if d.pad != 0 {
+        return EINVAL as i64;
+    }
+    let Some(index) = (unsafe { find_syncobj(d.handle) }) else {
+        return ENOENT as i64;
+    };
+    unsafe {
+        (*ptr::addr_of_mut!(SYNCOBJS))[index] = SyncObj::empty();
+    }
+    0
+}
+
+fn copy_syncobj_handles(pml4: u64, ptr: u64, count: u32, out: &mut [u32; MAX_SYNCOBJS]) -> Result<(), i32> {
+    if count == 0 || count as usize > MAX_SYNCOBJS || ptr == 0 {
+        return Err(EINVAL);
+    }
+    let bytes = unsafe {
+        core::slice::from_raw_parts_mut(
+            out.as_mut_ptr() as *mut u8,
+            count as usize * core::mem::size_of::<u32>(),
+        )
+    };
+    unsafe { crate::linux::copy_from_user(pml4, ptr, bytes) }
+}
+
+fn ioctl_syncobj_wait(pml4: u64, arg: u64) -> i64 {
+    let mut w: DrmSyncObjWait = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if w.pad != 0 || w.flags & !SYNCOBJ_WAIT_ALL != 0 {
+        return EINVAL as i64;
+    }
+    let mut handles = [0u32; MAX_SYNCOBJS];
+    if let Err(e) = copy_syncobj_handles(pml4, w.handles, w.count_handles, &mut handles) {
+        return e as i64;
+    }
+    let count = w.count_handles as usize;
+    let all_mode = w.flags & SYNCOBJ_WAIT_ALL != 0;
+    let max_ticks = if w.timeout_nsec < 0 {
+        5_000u64
+    } else if w.timeout_nsec == 0 {
+        0
+    } else {
+        let ms = ((w.timeout_nsec as u64).saturating_add(999_999)) / 1_000_000;
+        ms.max(1).min(SYNCOBJ_WAIT_MAX_NS / 1_000_000)
+    };
+    let deadline = crate::pit::ticks().saturating_add(max_ticks);
+    loop {
+        let (all, first) = {
+            let _g = DRM_LOCK.lock();
+            let mut all = true;
+            let mut first = None;
+            for (i, handle) in handles[..count].iter().enumerate() {
+                let Some(index) = (unsafe { find_syncobj(*handle) }) else {
+                    return ENOENT as i64;
+                };
+                let signaled = unsafe { (*ptr::addr_of!(SYNCOBJS))[index].signaled };
+                if signaled {
+                    if first.is_none() {
+                        first = Some(i as u32);
+                    }
+                } else {
+                    all = false;
+                }
+            }
+            (all, first)
+        };
+        let done = if all_mode { all } else { first.is_some() };
+        if done {
+            w.first_signaled = if all_mode { 0 } else { first.unwrap_or(0) };
+            return match unsafe { write_struct(pml4, arg, &w) } {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            };
+        }
+        if w.timeout_nsec == 0 || crate::pit::ticks() >= deadline {
+            return ETIMEDOUT as i64;
+        }
+        if crate::linux::signal_pending() {
+            return -4; // EINTR
+        }
+        crate::linux::block_ticks(1);
+    }
+}
+
+fn ioctl_syncobj_array(pml4: u64, arg: u64, signal: bool) -> i64 {
+    let a: DrmSyncObjArray = match unsafe { read_struct(pml4, arg) } {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if a.pad != 0 {
+        return EINVAL as i64;
+    }
+    let mut handles = [0u32; MAX_SYNCOBJS];
+    if let Err(e) = copy_syncobj_handles(pml4, a.handles, a.count_handles, &mut handles) {
+        return e as i64;
+    }
+    let count = a.count_handles as usize;
+    let _g = DRM_LOCK.lock();
+    // Validate the whole array first so a bad handle cannot partially apply.
+    for handle in &handles[..count] {
+        if unsafe { find_syncobj(*handle) }.is_none() {
+            return ENOENT as i64;
+        }
+    }
+    for handle in &handles[..count] {
+        if let Some(index) = unsafe { find_syncobj(*handle) } {
+            unsafe {
+                (*ptr::addr_of_mut!(SYNCOBJS))[index].signaled = signal;
+            }
+        }
+    }
+    0
+}
+
+
+fn ioctl(node: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     let typ = (cmd >> 8) & 0xff;
-    if dir != 3 || typ != DRM_IOCTL_BASE as u32 {
+    if typ != DRM_IOCTL_BASE as u32 {
         return ENOTTY as i64;
     }
     let nr = (cmd & 0xff) as u8;
+    if node == DRM_NODE_RENDER && (0xa0..=0xb4).contains(&nr) {
+        // Linux render nodes reject primary-node/KMS ioctls with EACCES.
+        return EACCES as i64;
+    }
     match nr {
         DRM_IOCTL_VERSION => ioctl_version(pml4, arg),
+        DRM_IOCTL_GEM_CLOSE => ioctl_gem_close(pml4, arg),
         DRM_IOCTL_GET_CAP => ioctl_get_cap(pml4, arg),
+        DRM_IOCTL_PRIME_HANDLE_TO_FD => ioctl_prime_handle_to_fd(pml4, arg),
+        DRM_IOCTL_PRIME_FD_TO_HANDLE => ioctl_prime_fd_to_handle(pml4, arg),
         DRM_IOCTL_MODE_GETRESOURCES => ioctl_getresources(pml4, arg),
         DRM_IOCTL_MODE_GETCRTC => ioctl_getcrtc(pml4, arg),
         DRM_IOCTL_MODE_SETCRTC => ioctl_setcrtc(pml4, arg),
@@ -2754,6 +3481,11 @@ fn ioctl(enabled: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
         DRM_IOCTL_MODE_CREATE_DUMB => ioctl_create_dumb(pml4, arg),
         DRM_IOCTL_MODE_MAP_DUMB => ioctl_map_dumb(pml4, arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => ioctl_destroy_dumb(pml4, arg),
+        DRM_IOCTL_SYNCOBJ_CREATE => ioctl_syncobj_create(pml4, arg),
+        DRM_IOCTL_SYNCOBJ_DESTROY => ioctl_syncobj_destroy(pml4, arg),
+        DRM_IOCTL_SYNCOBJ_WAIT => ioctl_syncobj_wait(pml4, arg),
+        DRM_IOCTL_SYNCOBJ_RESET => ioctl_syncobj_array(pml4, arg, false),
+        DRM_IOCTL_SYNCOBJ_SIGNAL => ioctl_syncobj_array(pml4, arg, true),
         DRM_IOCTL_FERRUM_GPU_INFO => ioctl_gpu_info(pml4, arg),
         DRM_IOCTL_FERRUM_GEM_CREATE => ioctl_gem_create(pml4, arg),
         DRM_IOCTL_FERRUM_GEM_INFO => ioctl_gem_info(pml4, arg),
@@ -2764,13 +3496,31 @@ fn ioctl(enabled: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     }
 }
 
-/// Entry point from the Linux ABI device ioctl path.
-pub fn ioctl_dev(_dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
+/// Entry point from the Linux ABI device ioctl path.  `dev_id` selects the
+/// card or render node; PRIME export runs outside `DRM_LOCK` because its
+/// descriptor-install failure path re-enters the release hook.
+pub fn ioctl_dev(dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     if !present() {
         return ENODEV as i64;
     }
+    let node = match crate::devfs::info(dev_id).map(|d| d.role) {
+        Some(crate::devfs::ROLE_DRM_RENDER) => DRM_NODE_RENDER,
+        _ => DRM_NODE_CARD,
+    };
+    let nr = (cmd & 0xff) as u8;
+    let self_locking = matches!(
+        nr,
+        DRM_IOCTL_PRIME_HANDLE_TO_FD
+            | DRM_IOCTL_PRIME_FD_TO_HANDLE
+            | DRM_IOCTL_SYNCOBJ_WAIT
+            | DRM_IOCTL_SYNCOBJ_RESET
+            | DRM_IOCTL_SYNCOBJ_SIGNAL
+    );
+    if (cmd >> 8) & 0xff == DRM_IOCTL_BASE as u32 && self_locking {
+        return ioctl(node, cmd, arg, pml4);
+    }
     let _g = DRM_LOCK.lock();
-    ioctl(1, cmd, arg, pml4)
+    ioctl(node, cmd, arg, pml4)
 }
 
 /// Map one dumb buffer or GEM object into `pml4` at `va`.
@@ -2781,19 +3531,22 @@ pub fn ioctl_dev(_dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
 /// group.  Only page-aligned MAP_SHARED mappings of at most the rounded
 /// object size are accepted.  A GEM mapping takes one lifetime reference: the
 /// pages stay alive after GEM_DESTROY until the address space is torn down.
-pub unsafe fn mmap(pml4: u64, _dev_id: u8, va: u64, len: u64, off: u64, writable: bool) -> i64 {
+pub unsafe fn mmap(pml4: u64, dev_id: u8, va: u64, len: u64, off: u64, writable: bool) -> i64 {
     if !present() {
         return ENODEV as i64;
     }
     if len == 0 || len & 0xfff != 0 || va & 0xfff != 0 {
         return EINVAL as i64;
     }
+    let render = crate::devfs::info(dev_id)
+        .map(|d| d.role == crate::devfs::ROLE_DRM_RENDER)
+        .unwrap_or(false);
     let _g = DRM_LOCK.lock();
     let mut kind = 0xffu8;
     let mut index = 0usize;
     let mut base_pa = 0u64;
     let mut map_pages = 0usize;
-    {
+    if !render {
         let bufs = &*ptr::addr_of!(BUFFERS);
         for (i, b) in bufs.iter().enumerate() {
             if !b.used || b.owner != owner() {

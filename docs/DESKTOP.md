@@ -34,7 +34,7 @@ GPU/EGL/clipboard/X11 support.*
 | Theme | yes: named `ferrum-nocturne` palette/layout/typography in `user/desktop/theme.rs`; see [DESKTOP_THEME.md](DESKTOP_THEME.md) |
 | Toolkit | yes: bounded `no_std` + `alloc` client, software drawing, ARGB windows/layers, input, focus, configure/resize, damage/commit |
 | Shell | yes: wallpaper, floating ARGB top bar with 5 workspace pills/clock/status, bottom dock, centred launcher grid, taskbar window chips, two startup apps |
-| Demo apps | yes: live Clock, `/etc/motd` terminal with editable input line, live About, live SYS_INFO System Monitor, keybind cheatsheet |
+| Demo apps | yes: live Clock, **real PTY-backed terminal** (`/bin/sh` on `/dev/ptmx`, VT100/xterm subset, scrollback, resize, Ctrl-C), live About, live SYS_INFO System Monitor, keybind cheatsheet |
 | Compositor policy | yes: multiple xdg toplevels, click-to-raise, focus-on-map/focus fallback, titlebar move grab, maximize/unmaximize configure, close |
 | Workspaces | yes, **client-side only**: tag/unmap/remap this shell's toplevels; no workspace protocol |
 | Clipboard / DnD | **compositor M1 yes** (selection + DnD fd payloads, `make test-wayland`); **shell UI no** |
@@ -198,8 +198,19 @@ protocol, no layer-shell, no xdg-decoration and no xdg popup.
   8px ARGB shadow margin.  Each has rounded chrome, per-app accent, close and
   maximize circles, and a content area.
 * **Clock**: live RTC time/date plus uptime, task count and free memory.
-* **Terminal**: reads `/etc/motd`; keyboard characters edit a bounded input
-  line, Enter appends a line, Backspace edits.
+* **Terminal**: a real PTY, not a text widget.  Opening it allocates
+  `/dev/ptmx` (`TIOCGPTN`/`TIOCSPTLCK`), opens `/dev/pts/N`, sets
+  `TIOCSWINSZ`, and spawns the native `/bin/sh` with the slave as
+  stdin/stdout/stderr.  `sh` calls `setsid()` + `TIOCSCTTY`, so the child owns
+  a session, controlling terminal and foreground process group; Ctrl-C/Ctrl-Z
+  and job control use the kernel PTY path.  Output is parsed by a bounded VT100/
+  xterm subset (cursor motion, erase, insert/delete, scroll regions, SGR
+  16-color, UTF-8 to CP437 glyphs), with 200 rows of scrollback
+  (Shift+PageUp/PageDown), cursor rendering, Enter/Backspace/Tab/arrows/Home/
+  End/Insert/Delete/PageUp/PageDown/Ctrl-C and `Configure` → `TIOCSWINSZ`.
+  `DESKTOP-TERM-OPEN/KEY/OUT/RESIZE/EXIT/CLOSE` serial markers prove the path.
+  Not implemented: alternate screen buffer, mouse reporting, bracketed paste,
+  256/truecolor SGR (mapped to 16), sixel/graphics and full Unicode.
 * **About**: `/etc/version`, ABI, protocol, output size, tasks, memory,
   uptime, clock, and an explicit `CPU-only · no GPU/EGL · no clipboard` line.
   That line is about this shell's UI: the shared compositor supports

@@ -273,6 +273,73 @@ descriptor and multiplexing semantics (fork/vfork, execve, wait4, signals,
 pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
 [`PROCESS_ABI.md`](PROCESS_ABI.md).
 
+### Data-movement calls
+
+`tests/linux/data_movement_probe.c` is a static glibc raw-syscall probe run by
+`make test-linux`.  It verifies bytes, offsets, short counts and errno values
+(not just success markers) for the calls below.
+
+* `sendfile` (40): regular-file input only; output may be a regular file,
+  pipe, AF_INET/AF_UNIX socket, memfd or the console.  An explicit
+  `loff_t *` updates in place and leaves the shared file offset alone; a NULL
+  pointer advances it.  Short counts at EOF, on a full non-blocking pipe, or
+  when a socket accepts only part of a chunk are returned without discarding
+  the unwritten tail: the input offset advances only by bytes the output
+  accepted.  `in_fd == out_fd` and an `O_APPEND` destination are EINVAL; an
+  unsupported destination type (for example a pipe read end) is EINVAL.
+* `splice` (275): at least one end must be a pipe.  Pipe↔file, pipe↔memfd,
+  pipe↔pipe and pipe↔socket are supported through a bounded kernel buffer
+  (4 KiB chunks, 64 MiB per call), with explicit offset pointers accepted only
+  for regular files and memfds (ESPIPE otherwise).  `SPLICE_F_MOVE`,
+  `SPLICE_F_NONBLOCK`, `SPLICE_F_MORE` and `SPLICE_F_GIFT` are accepted;
+  unknown flag bits, both ends non-pipes, the same descriptor on both sides
+  and a pipe write end used as input are EINVAL.  If the output accepts only
+  part of a chunk read from a pipe, the unwritten tail is restored ahead of
+  the bytes still queued (order-preserving) instead of being dropped.  This is
+  byte-preserving copy semantics, not a zero-copy page handoff.
+* `tee` (276): pipe read end → pipe write end only.  It preserves the source
+  contents and order with a bounded read/write-back of the queued bytes and
+  returns a short count rather than duplicating more than one queue's worth.
+  Only `SPLICE_F_NONBLOCK` is accepted; every other flag bit is EINVAL.
+  `vmsplice` remains ENOSYS.
+* `copy_file_range` (326): regular files on FFS2, FerrumFS1, FAT32 and memfds,
+  with explicit or NULL in/out offsets.  `flags` must be 0 (EINVAL);
+  same-object overlapping ranges are EINVAL; an `O_APPEND` destination is
+  EINVAL; the copy stops at input EOF and returns the real byte count.  The
+  copy is a bounded kernel-buffer loop (4 KiB chunks, 64 MiB per call), not a
+  reflink.
+* `fallocate` (285): FFS2 files and memfds.  Mode 0 grows sparsely and never
+  shrinks.  `PUNCH_HOLE|KEEP_SIZE` zeroes the range without changing the file
+  size; `ZERO_RANGE` (optionally with `KEEP_SIZE`) zeroes the range and,
+  without `KEEP_SIZE`, extends to the end offset; `COLLAPSE_RANGE` shifts the
+  tail left and shrinks the file.  These modes write zeroes through the
+  normal VFS path and do **not** promise sparse block deallocation or
+  guarantee future allocation.  `KEEP_SIZE` alone succeeds only when the
+  requested range already lies inside the file (no growth is needed);
+  extending preallocation without changing the size, `INSERT_RANGE`,
+  `UNSHARE_RANGE` and unknown bits return EOPNOTSUPP; `PUNCH_HOLE` without
+  `KEEP_SIZE` and zero length return EINVAL.  A read-only descriptor is
+  EBADF, a pipe is ESPIPE and any other non-regular object is ENODEV.
+* `process_vm_readv` (310) / `process_vm_writev` (311): both iovec arrays are
+  read from the caller; only data buffers named by the remote array are
+  mapped in the target.  Both arrays are validated before the pid lookup, so
+  a malformed iovec is EFAULT/EINVAL even when the pid is unknown.  The pid
+  is resolved in the caller's PID namespace; 0 is ESRCH and a negative pid is
+  EINVAL.  Targets sharing the caller's address space (threads) bypass the
+  credential check as in Linux's `task->mm == current->mm` path; otherwise
+  permission is root or matching uid **and** gid families including
+  fsuid/fsgid with a dumpable target (the bounded equivalent of
+  `PTRACE_MODE_ATTACH_REALCREDS`).  There is no yama/LSM, `ptrace` stop or
+  `CAP_SYS_PTRACE` split.  `iovcnt` is capped at 1024, each call at 64 MiB,
+  and a fault part-way through a remote range returns the bytes already
+  transferred instead of EFAULT.  Unknown/zombie/non-Linux targets are
+  ESRCH; a denied target is EPERM.  The iovec walk is allocation-free: the
+  common one-iovec call does not touch the heap.
+
+All six entry points are in `kernel/src/linux.rs`; the matrix generator
+(`tests/linux/syscall_matrix.py`) records their handlers and direct probe
+references.
+
 ## Modern ABI additions: signalfd4, openat2, clone3, pidfd_getfd
 
 These calls are implemented in `kernel/src/linux.rs` and exercised in the same
@@ -554,9 +621,11 @@ other threads), so a multithreaded process can observe per-thread views unlike
 Linux's normal shared behavior.
 
 **IPC.** `CLONE_NEWIPC` allocates a real namespace identity, visible through
-`/proc/self/ns/ipc`. There are no System V `shmget`/`semget`/`msgget` objects
-yet, so isolation is currently vacuous; the record exists so future IPC
-objects have a namespace key rather than being silently global.
+`/proc/self/ns/ipc`. System V shared-memory segments, semaphore sets and
+message queues are keyed inside that identity, so `unshare(CLONE_NEWIPC)`
+gives a process a fresh SysV namespace (existing objects remain in the old
+one). POSIX message queues are named, not namespace-keyed. See
+[`IPC.md`](IPC.md) for the implemented semantics and limits.
 
 `tests/linux/ns_probe.c` (run by `make test-linux`) covers positive and
 negative `unshare`/`setns` results, UTS child/parent isolation and inheritance,
@@ -669,9 +738,19 @@ the IPC layer end to end:
 * `memfd_create`, `ftruncate`, two shared views, seals and `msync`;
 * `/dev/ptmx` + `/dev/pts/N`, `TCGETS`/`TCSETS`, `TIOCGWINSZ`,
   canonical line input, echo and `isatty`;
-* `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup.
+* `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup;
+* real multi-process System V IPC: `shmget`/`shmat`/`shmdt`/`shmctl`
+  (shared physical pages, `IPC_PRIVATE`/`IPC_CREAT`/`IPC_EXCL`/`IPC_RMID`,
+  `nattch`, `SHM_RDONLY`), `semget`/`semop`/`semctl`/`semtimedop` (blocking
+  wait queues, `IPC_NOWAIT`, timeouts, `SEM_UNDO`) and
+  `msgget`/`msgsnd`/`msgrcv`/`msgctl` (typed/prioritised messages,
+  `MSG_NOERROR`/`MSG_EXCEPT`/`MSG_COPY`, full-queue blocking);
+* POSIX message queues: `mq_open`/`mq_unlink`/`mq_timedsend`/
+  `mq_timedreceive`/`mq_notify`/`mq_getsetattr`, priority ordering, timed
+  waits, `SIGEV_SIGNAL` notification and descriptor lifetime across `fork`.
 
-See [`IPC_ABI.md`](IPC_ABI.md) for the exact limits and gaps. Process/exec/
+See [`IPC.md`](IPC.md) for the exact SysV/mqueue semantics, bounds and gaps.
+[`IPC_ABI.md`](IPC_ABI.md) remains the AF_UNIX/memfd/PTY reference. Process/exec/
 signal/epoll support now exists and real PIE `dash` runs pipelines through the
 in-tree ld.so, but terminal job control and termios-driven signal delivery
 (`VINTR` → SIGINT) are still absent, so an interactive PTY shell is not yet
@@ -845,13 +924,17 @@ Ordered by what blocks real applications first:
    `TIMER_ABSTIME`, millisecond PIT resolution).  `SIGEV_THREAD`,
    `SIGEV_THREAD_ID`, `siginfo.si_value` delivery and CPU-clock timers are
    absent; `alarm`, `getitimer` and `setitimer` remain absent.
-6. **Async/zero-copy file and socket calls** — `splice`, `tee`, `vmsplice`,
-   `copy_file_range`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `sendmmsg` and
-   `recvmmsg` are absent.  glibc and GLib usually fall back, but large file
-   copies and DNS batching lose their fast paths.
-7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`,
-   `ptrace`, `kcmp`, `perf_event_open`, `pidfd` thread-specific semantics
-   (`PIDFD_THREAD`), `process_madvise` and `process_mrelease` are absent.
+6. **Async/zero-copy file and socket calls** — `splice`, `tee`,
+   `copy_file_range` and `sendfile` (regular file → socket/pipe) now work
+   with bounded kernel-buffer copies (see the data-movement section), but
+   there is no zero-copy page handoff, reflink, `vmsplice`, `preadv`/
+   `pwritev`/`preadv2`/`pwritev2`, and `sendmmsg`/`recvmmsg` remain limited to
+   their existing loop forms.  Large copies and DNS batching therefore do not
+   get Linux's fast paths.
+7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`
+   implement the same-uid/gid attach check with partial counts, but `ptrace`,
+   `kcmp`, `perf_event_open`, `process_madvise`, `process_mrelease` and
+   pidfd thread-specific semantics (`PIDFD_THREAD`) are absent.
 8. **io_uring maturity** — `setup`/`enter`/`register` now implement a bounded
    shared-ring M1 (NOP/READV/WRITEV/FSYNC/READ_FIXED/WRITE_FIXED/POLL_ADD,
    registered files/buffers).  SQPOLL/IOPOLL, worker offload, linked chains,
@@ -989,6 +1072,39 @@ path, has no writable sysctls/namespaces/cgroups, and no
 live.  See `docs/PROCFS.md` for the full matrix, placeholders and gaps.
 `tests/linux/proc_probe.c` (static glibc, injected by `abi_test.py`) prints
 `PROC-OK` and per-area markers in `make test-linux`.
+
+## Read-only `/sys` compatibility layer
+
+Linux tasks also resolve a bounded, synthetic, read-only `/sys` (M1) without
+creating VFS nodes or mounting sysfs.  Implemented discovery paths:
+
+* `/sys/kernel/osrelease`
+* `/sys/class/net/<iface>/{address,operstate,ifindex,type,mtu,uevent}`, with
+  `lo` always present and `eth0` only when `net::present()`; the class entry
+  is a symlink to `/sys/devices/virtual/net/<iface>`
+* `/sys/class/drm/card0/{dev,uevent}` and
+  `card0-Virtual-1/status`, only when virtio-gpu created the card
+* `/sys/block/<dev>/{size,dev,ro,uevent}` for every live block-layer device,
+  linked to `/sys/devices/virtual/block/<dev>`
+* `/sys/dev/char/MAJ:MIN` and `/sys/dev/block/MAJ:MIN` symlinks for visible
+  devtmpfs character nodes and live block devices
+* `/sys/devices/virtual/{net,block,drm,char}/...` as the link targets
+
+Attributes are generated on every read from the network stack
+(`net::netinfo()`), block layer (`block::device()`), DRM presence and the
+devtmpfs table; no device is fabricated if the backing subsystem does not
+report it.  Attribute files are `0444` with `st_size = 4096`, directories are
+`0555`, and class/device aliases are `0777` symlinks.  `stat`/`statx` follow
+aliases unless `AT_SYMLINK_NOFOLLOW` is set, `O_NOFOLLOW` returns `ELOOP`,
+read-only opens are enforced, directory reads return `EISDIR`, `getdents64`
+on a file returns `ENOTDIR`, and unknown `/sys` paths return `ENOENT`.
+Block `dev` numbers use the locally administered major 240 plus the block
+layer's stable device index; that is a FerrumOS allocation, not Linux driver
+numbering.  There is no writable sysfs, `uevent` trigger, hotplug netlink,
+partition/class-block tree or PCI/platform hierarchy, so this is discovery
+support rather than udev parity.  See `docs/SYSFS.md` for the full matrix and
+gaps.  `tests/linux/sysfs_probe.c` (static glibc, injected by `abi_test.py`)
+prints `SYSFS-OK` plus per-area markers in `make test-linux`.
 
 ## Reproduce
 

@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""QEMU launcher that bounds concurrent TCG guests and enlarges the TB cache.
+
+Every FerrumOS test boots a full guest under QEMU TCG.  Running one guest per
+test process is correct, but running a dozen of them on a four-vCPU host makes
+each guest slower than running them in a queue, and the serial harnesses start
+timing out.  This wrapper keeps every test and every boot, but admits at most
+`QEMU_SLOTS` guests at a time (default: min(4, nproc)).
+
+It also adds `-accel tcg,tb-size=256` when the caller did not choose an
+accelerator, which reduces translation-block churn for the long FFS2 and
+Linux-ABI workloads.  Set `QEMU_NO_SLOT=1` to bypass the slot gate (debugging)
+or `QEMU_SLOTS=N` to change the admission count.
+"""
+import fcntl
+import os
+import sys
+import time
+
+REAL = os.environ.get("QEMU_REAL", "/usr/bin/qemu-system-x86_64")
+SLOTS = int(os.environ.get("QEMU_SLOTS", str(min(4, os.cpu_count() or 1))))
+LOCKDIR = os.environ.get("QEMU_SLOT_DIR", "/tmp/ferrum-qemu-slots")
+
+
+def add_accel(args):
+    if os.environ.get("QEMU_NO_ACCEL"):
+        return args
+    if any(a == "-accel" or a.startswith("-accel=") or a == "-enable-kvm" for a in args):
+        return args
+    if any("accel=" in a for a in args):
+        return args
+    return ["-accel", "tcg,tb-size=256"] + args
+
+
+def main():
+    if not os.path.isfile(REAL):
+        sys.stderr.write(f"qemu-slots: real QEMU not found at {REAL}\n")
+        return 127
+    args = add_accel(sys.argv[1:])
+    if os.environ.get("QEMU_NO_SLOT") == "1" or SLOTS <= 1:
+        os.execv(REAL, [REAL] + args)
+
+    os.makedirs(LOCKDIR, exist_ok=True)
+    while True:
+        for i in range(SLOTS):
+            path = os.path.join(LOCKDIR, f"slot{i}.lock")
+            f = open(path, "a+")
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                f.close()
+                continue
+            # Keep the open file description (and therefore the flock) alive
+            # across exec; closing it would release the slot immediately.
+            os.set_inheritable(f.fileno(), True)
+            os.execv(REAL, [REAL] + args)
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
