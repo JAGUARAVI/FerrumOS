@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **Default desktop theme `ferrum-nocturne`.** Floating top bar, dock,
+  launcher, workspaces, live system monitor and a keybind cheatsheet in the
+  native Wayland desktop (`make test-desktop`).
 * **Multi-client audio mixer.** `/dev/audio` accepts up to 8 mixed clients
   with 44.1 kHz resampling, per-client/master gain and mute, and
   `/dev/audioctl` stats (`make test-audio`). Not ALSA/Pulse/PipeWire.
