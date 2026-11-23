@@ -63,12 +63,17 @@ class Qemu:
         ]
         for index, path in self.extra_drives:
             args.extend(["-drive", f"file={path},format=raw,if=ide,index={index}"])
+        # The qemu-slots wrapper may wait for a free slot before exec'ing the
+        # real QEMU.  A 20 s socket deadline killed *queued* guests and looked
+        # like a QEMU launch failure; 300 s covers slot admission under load.
+        self.err_path = os.path.join(self.dir, "qemu.err")
+        self.err = open(self.err_path, "wb")
         self.proc = subprocess.Popen(
             args,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=self.err,
         )
-        deadline = time.time() + 20
+        deadline = time.time() + 300
         while time.time() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -78,7 +83,12 @@ class Qemu:
                 return
             except OSError:
                 time.sleep(0.05)
-        raise RuntimeError("QEMU serial socket did not appear")
+        try:
+            self.err.flush()
+            tail = open(self.err_path, "rb").read()[-800:].decode("utf-8", "replace")
+        except OSError:
+            tail = ""
+        raise RuntimeError(f"QEMU serial socket did not appear: {tail}")
 
     def read_until(self, pattern, timeout=30.0):
         buf = self.buf
@@ -139,6 +149,11 @@ class Qemu:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
         finally:
+            try:
+                if self.err:
+                    self.err.close()
+            except OSError:
+                pass
             shutil.rmtree(self.dir, ignore_errors=True)
 
 
