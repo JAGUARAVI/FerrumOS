@@ -6,7 +6,9 @@
 > `tests/linux/demand_mmap.c` (PMM-proven lazy anonymous mmap, zero faults,
 > mincore/mprotect/mremap/madvise and `/proc/self/maps`),
 > `tests/linux/cow_fork.c` (COW isolation, memfd/shared-anon isolation,
-> leak-free fork cycles; `docs/DEMAND_PAGING.md`) and
+> leak-free fork cycles; `docs/DEMAND_PAGING.md`),
+> `tests/linux/vma_fork.c` (7200 live VMAs, mprotect splits, COW fork,
+> unmap and 12 leak-free fork cycles past the retired 4096-entry table) and
 > `tests/linux/ipc_test.py` (129 IPC checks: AF_UNIX, SCM_RIGHTS, memfd,
 > MAP_SHARED, PTY/termios, pipe2/poll; `docs/IPC_ABI.md`).
 >
@@ -30,6 +32,13 @@
 > `tests/linux/syscall-matrix.tsv`, generated from `numbers.rs` + the live
 > dispatch by `python3 tests/linux/syscall_matrix.py`. `make test-linux`
 > runs the generator with `--check`, so the matrix cannot silently go stale.
+>
+> The namespace milestone adds `tests/linux/ns_probe.c`, also run by
+> `make test-linux`: mount/UTS/PID/IPC `unshare`, `setns` through
+> `/proc/<pid>/ns/*`, a private FFS2 mount that the parent cannot see, UTS
+> nodename isolation/inheritance, local PID 1/2 translation, and negative
+> `EINVAL`/`EBADF`/`ENODEV` cases.  It uses the free `ata1m` scratch FFS2
+> volume before the timestamp probe mounts it, and unmounts before exiting.
 
 # Linux ABI integration test plan
 
@@ -175,7 +184,8 @@ HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run MOZ_HEADLESS=1 \
 
 Expected: a valid PNG. Required: all of L0–L5, GTK3/fonts/NSS/profile,
 `getrandom` CSPRNG, `statx`, `memfd`, `epoll`, `futex`, `clone`, `execve`,
-`wait4`, `prctl`, `seccomp` probe fallback. This is still **not** a browser UI
+`wait4`, `prctl`, `seccomp` (strict + classic-BPF filters), POSIX timers.
+This is still **not** a browser UI
 and not proof of Firefox on FerrumOS until the transcript exists.
 
 ## Gate L8: Firefox windowed / Zen

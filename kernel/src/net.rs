@@ -93,10 +93,20 @@ pub const IP_ICMPV6: u8 = 58;
 /// use the Linux numbers so `SO_DOMAIN` can echo the value back directly.
 pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
+/// Linux `AF_NETLINK`; this milestone exposes only `NETLINK_ROUTE` (protocol
+/// 0) with bounded read-only dumps.
+pub const AF_NETLINK: u8 = 16;
 
 pub const IPV6_HDR: usize = 40;
 pub const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 const IPV6_UNSPECIFIED: [u8; 16] = [0; 16];
+/// NDP link-scope multicast destinations (RFC 4291 / RFC 4861).  These are
+/// the only multicast addresses the stack accepts; the Ethernet mapping is
+/// `33:33:<last four bytes>`.
+pub const IPV6_ALL_NODES: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+pub const IPV6_ALL_ROUTERS: [u8; 16] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+const IPV6_SOLICITED_NODE: [u8; 13] = [0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff];
+const IPV6_LINK_LOCAL_PREFIX: [u8; 8] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0];
 /// Extension headers we understand well enough to skip.  Fragment headers are
 /// rejected: this stack has no reassembly, and silently treating a fragment as
 /// a whole datagram would be wrong.
@@ -114,6 +124,8 @@ const IPV6_MAX_PAYLOAD: usize = MAX_FRAME - 14 - IPV6_HDR;
 
 pub const SOCK_TCP: u8 = 1;
 pub const SOCK_UDP: u8 = 2;
+/// Linux `SOCK_RAW`, used to request `AF_NETLINK`/`NETLINK_ROUTE` datagrams.
+pub const SOCK_RAW: u8 = 3;
 
 /// File-descriptor kind for a socket, stored in `sched::Fd::kind`; the socket
 /// table index lives in `sched::Fd::pipe`.
@@ -135,6 +147,21 @@ const MAX_SOCKETS: usize = 64;
 const MAX_BACKLOG: usize = 4;
 pub const ARP_ENTRIES: usize = 8;
 const ARP_TTL_MS: u32 = 60_000;
+/// Bounded NDP neighbour cache.  Eight neighbours is enough for one router,
+/// the QEMU user-net host/DNS pair and a handful of on-link peers; an evicted
+/// entry is re-solicited on the next send rather than growing the table.
+pub const NDP_ENTRIES: usize = 8;
+const NDP_REACHABLE_MS: u32 = 30_000;
+/// NDP control packets are small; this is the receive buffer for options.
+const NDP_PKT_MAX: usize = 128;
+const ICMP6_RS: u8 = 133;
+const ICMP6_RA: u8 = 134;
+const ICMP6_NS: u8 = 135;
+const ICMP6_NA: u8 = 136;
+const NDP_OPT_SOURCE_LL: u8 = 1;
+const NDP_OPT_TARGET_LL: u8 = 2;
+const NDP_OPT_PREFIX: u8 = 3;
+const NDP_OPT_RDNSS: u8 = 25;
 const TCP_MSS: usize = 1200;
 const TCP_RETRANSMIT_MS: u32 = 1000;
 const TCP_SYN_RETRY_MS: u32 = 1000;
@@ -195,6 +222,29 @@ impl ArpEntry {
     }
 }
 
+/// One IPv6 neighbour-cache entry.  `router` records the NDP Router flag so
+/// the default route can be invalidated when a router stops advertising.
+#[derive(Clone, Copy)]
+struct NdpEntry {
+    valid: bool,
+    ip: [u8; 16],
+    mac: [u8; 6],
+    router: bool,
+    stamp: u32,
+}
+
+impl NdpEntry {
+    const fn empty() -> Self {
+        NdpEntry {
+            valid: false,
+            ip: IPV6_UNSPECIFIED,
+            mac: [0; 6],
+            router: false,
+            stamp: 0,
+        }
+    }
+}
+
 /// One socket. TCP is deliberately simple: in-order receive only, one
 /// outstanding unacknowledged segment tracked for retransmission, no
 /// congestion control and no TIME_WAIT.
@@ -215,6 +265,10 @@ struct Socket {
     local_port: u16,
     local_ip: u32,
     local_ip6: [u8; 16],
+    /// `AF_NETLINK` port ID and multicast-group subscription.  The port ID is
+    /// assigned on first bind/send and echoed in every reply header.
+    nl_pid: u32,
+    nl_groups: u32,
     remote_port: u16,
     remote_ip: u32,
     remote_ip6: [u8; 16],
@@ -266,6 +320,8 @@ impl Socket {
             local_port: 0,
             local_ip: 0,
             local_ip6: IPV6_UNSPECIFIED,
+            nl_pid: 0,
+            nl_groups: 0,
             remote_port: 0,
             remote_ip: 0,
             remote_ip6: IPV6_UNSPECIFIED,
@@ -318,6 +374,34 @@ struct NetState {
     ip_id: u16,
     arp: [ArpEntry; ARP_ENTRIES],
     arp_next: usize,
+    /// IPv6 interface state.  The link-local address is derived from the MAC
+    /// at init; the global address is formed from the first /64 prefix in a
+    /// Router Advertisement (SLAAC) after a bounded duplicate-address check.
+    ipv6_ll: [u8; 16],
+    ipv6_ll_valid: bool,
+    ipv6_global: [u8; 16],
+    ipv6_global_valid: bool,
+    ipv6_tentative: [u8; 16],
+    ipv6_tentative_valid: bool,
+    ipv6_prefix: [u8; 16],
+    ipv6_prefix_len: u8,
+    ipv6_prefix_valid: bool,
+    ipv6_prefix_valid_lt: u32,
+    ipv6_prefix_pref_lt: u32,
+    ipv6_router: [u8; 16],
+    ipv6_router_valid: bool,
+    ipv6_router_lifetime: u16,
+    ipv6_ra_ms: u32,
+    ipv6_dad_active: bool,
+    ipv6_dad_conflict: bool,
+    ndp: [NdpEntry; NDP_ENTRIES],
+    ndp_next: usize,
+    ndp_rs_tx: u64,
+    ndp_ra_rx: u64,
+    ndp_ns_tx: u64,
+    ndp_na_rx: u64,
+    ndp_na_tx: u64,
+    ndp_dad_conflicts: u64,
     sockets: [Socket; MAX_SOCKETS],
     dns_port: u16,
     dns_id: u16,
@@ -366,6 +450,31 @@ impl NetState {
             ip_id: 1,
             arp: [ArpEntry::empty(); ARP_ENTRIES],
             arp_next: 0,
+            ipv6_ll: IPV6_UNSPECIFIED,
+            ipv6_ll_valid: false,
+            ipv6_global: IPV6_UNSPECIFIED,
+            ipv6_global_valid: false,
+            ipv6_tentative: IPV6_UNSPECIFIED,
+            ipv6_tentative_valid: false,
+            ipv6_prefix: IPV6_UNSPECIFIED,
+            ipv6_prefix_len: 0,
+            ipv6_prefix_valid: false,
+            ipv6_prefix_valid_lt: 0,
+            ipv6_prefix_pref_lt: 0,
+            ipv6_router: IPV6_UNSPECIFIED,
+            ipv6_router_valid: false,
+            ipv6_router_lifetime: 0,
+            ipv6_ra_ms: 0,
+            ipv6_dad_active: false,
+            ipv6_dad_conflict: false,
+            ndp: [NdpEntry::empty(); NDP_ENTRIES],
+            ndp_next: 0,
+            ndp_rs_tx: 0,
+            ndp_ra_rx: 0,
+            ndp_ns_tx: 0,
+            ndp_na_rx: 0,
+            ndp_na_tx: 0,
+            ndp_dad_conflicts: 0,
             sockets: [const { Socket::empty() }; MAX_SOCKETS],
             dns_port: 0,
             dns_id: 0,
@@ -531,12 +640,158 @@ fn ipv6_is_unspecified(addr: &[u8; 16]) -> bool {
     *addr == IPV6_UNSPECIFIED
 }
 
-/// Destination addresses delivered to this node.  M1 has only the mandatory
-/// loopback address; external IPv6 needs NDP/SLAAC/DHCPv6 (documented
-/// non-claims), so packets to anything else are dropped rather than faked.
 #[inline]
-fn ipv6_is_local(addr: &[u8; 16]) -> bool {
+fn ipv6_is_multicast(addr: &[u8; 16]) -> bool {
+    addr[0] == 0xff
+}
+
+/// `::ffff:0:0/96` is an IPv4-mapped address.  This stack has no dual-stack
+/// mapping (IPV6_V6ONLY is fixed at 1), so routing it as a plain IPv6
+/// destination would silently connect to a different host.  Callers reject it
+/// with ENETUNREACH/EADDRNOTAVAIL rather than pretending Linux semantics.
+#[inline]
+fn ipv6_is_v4_mapped(addr: &[u8; 16]) -> bool {
+    addr[..10].iter().all(|b| *b == 0) && addr[10] == 0xff && addr[11] == 0xff
+}
+
+#[inline]
+fn ipv6_is_link_local(addr: &[u8; 16]) -> bool {
+    addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80
+}
+
+/// RFC 4291 multicast mapping to Ethernet: 33:33 followed by the low 32 bits.
+fn ipv6_multicast_mac(addr: &[u8; 16]) -> [u8; 6] {
+    [0x33, 0x33, addr[12], addr[13], addr[14], addr[15]]
+}
+
+fn ipv6_solicited_node(target: &[u8; 16]) -> [u8; 16] {
+    let mut m = [0u8; 16];
+    m[..13].copy_from_slice(&IPV6_SOLICITED_NODE);
+    m[13..].copy_from_slice(&target[13..]);
+    m
+}
+
+/// True when `addr` is one of the addresses this interface owns.  Loopback is
+/// always present; the link-local and SLAAC global addresses appear only
+/// after `ipv6_init`/`ipv6_autoconf`.
+fn ipv6_is_local(n: &NetState, addr: &[u8; 16]) -> bool {
     ipv6_is_loopback(addr)
+        || (n.ipv6_ll_valid && *addr == n.ipv6_ll)
+        || (n.ipv6_global_valid && *addr == n.ipv6_global)
+}
+
+/// True when `addr` is on-link: a link-local address or inside the advertised
+/// SLAAC prefix.  Off-link destinations go through the NDP router.
+fn ipv6_is_onlink(n: &NetState, addr: &[u8; 16]) -> bool {
+    if ipv6_is_link_local(addr) {
+        return true;
+    }
+    if !n.ipv6_prefix_valid || n.ipv6_prefix_len == 0 {
+        return false;
+    }
+    let bits = n.ipv6_prefix_len as usize;
+    let whole = bits / 8;
+    let rem = bits % 8;
+    if addr[..whole] != n.ipv6_prefix[..whole] {
+        return false;
+    }
+    if rem != 0 {
+        let mask = 0xffu8 << (8 - rem);
+        if (addr[whole] & mask) != (n.ipv6_prefix[whole] & mask) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Router lifetime is finite; an expired advertisement must not leave a
+/// stale default route behind.
+fn ipv6_router_alive(n: &NetState) -> bool {
+    n.ipv6_router_valid
+        && n.ipv6_router_lifetime != 0
+        && now_ms().wrapping_sub(n.ipv6_ra_ms)
+            < (n.ipv6_router_lifetime as u32).saturating_mul(1000)
+}
+
+/// Source-address selection for a destination.  Loopback stays loopback,
+/// link-local destinations use the link-local address, and everything else
+/// needs the SLAAC global address (a link-local source would not be routable).
+fn ipv6_source_for(n: &NetState, dst: &[u8; 16]) -> Option<[u8; 16]> {
+    if ipv6_is_loopback(dst) {
+        return Some(IPV6_LOOPBACK);
+    }
+    if ipv6_is_link_local(dst) {
+        if n.ipv6_ll_valid {
+            return Some(n.ipv6_ll);
+        }
+        return None;
+    }
+    if n.ipv6_global_valid {
+        Some(n.ipv6_global)
+    } else {
+        None
+    }
+}
+
+fn ipv6_next_hop(n: &NetState, dst: &[u8; 16]) -> Option<[u8; 16]> {
+    if ipv6_is_multicast(dst) {
+        return Some(*dst);
+    }
+    if ipv6_is_onlink(n, dst) {
+        return Some(*dst);
+    }
+    if ipv6_router_alive(n) {
+        return Some(n.ipv6_router);
+    }
+    None
+}
+
+fn ndp_lookup(n: &NetState, ip: &[u8; 16]) -> Option<[u8; 6]> {
+    for e in n.ndp.iter() {
+        if e.valid
+            && e.ip == *ip
+            && now_ms().wrapping_sub(e.stamp) < NDP_REACHABLE_MS
+        {
+            return Some(e.mac);
+        }
+    }
+    None
+}
+
+fn ndp_store(n: &mut NetState, ip: &[u8; 16], mac: [u8; 6], router: bool) {
+    if *ip == IPV6_UNSPECIFIED || ipv6_is_multicast(ip) {
+        return;
+    }
+    for e in n.ndp.iter_mut() {
+        if e.valid && e.ip == *ip {
+            e.mac = mac;
+            e.router = router;
+            e.stamp = now_ms();
+            return;
+        }
+    }
+    let idx = n.ndp_next % NDP_ENTRIES;
+    n.ndp_next = (idx + 1) % NDP_ENTRIES;
+    n.ndp[idx] = NdpEntry {
+        valid: true,
+        ip: *ip,
+        mac,
+        router,
+        stamp: now_ms(),
+    };
+}
+
+fn ndp_snapshot(out: &mut [([u8; 16], [u8; 6], bool); NDP_ENTRIES]) -> usize {
+    with_net(|n| {
+        let mut count = 0;
+        for e in n.ndp.iter() {
+            if e.valid {
+                out[count] = (e.ip, e.mac, e.router);
+                count += 1;
+            }
+        }
+        count
+    })
 }
 
 fn parse_ipv6_group(s: &str) -> Option<u16> {
@@ -741,6 +996,7 @@ pub fn init() -> bool {
             crate::kprintln!(
                 "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
             );
+            ipv6_init(mac);
             return true;
         }
     }
@@ -761,6 +1017,7 @@ pub fn init() -> bool {
         crate::kprintln!(
             "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
         );
+        ipv6_init(mac);
         return true;
     }
     let reason = match err {
@@ -852,6 +1109,176 @@ pub fn netinfo() -> NetInfo {
             tx_bytes: n.tx_bytes,
         }
     })
+}
+
+// ---------------------------------------------------------------------------
+// IPv6 interface bring-up: link-local, RS/RA, SLAAC, DAD
+// ---------------------------------------------------------------------------
+
+/// RFC 4291 modified EUI-64 interface identifier from a 48-bit MAC.
+fn eui64_iid(mac: &[u8; 6]) -> [u8; 8] {
+    [
+        mac[0] ^ 0x02,
+        mac[1],
+        mac[2],
+        0xff,
+        0xfe,
+        mac[3],
+        mac[4],
+        mac[5],
+    ]
+}
+
+fn ipv6_link_local_for(mac: &[u8; 6]) -> [u8; 16] {
+    let mut a = [0u8; 16];
+    a[..8].copy_from_slice(&IPV6_LINK_LOCAL_PREFIX);
+    a[8..].copy_from_slice(&eui64_iid(mac));
+    a
+}
+
+/// Busy wait used only during early boot (before the scheduler exists).  The
+/// PIT is already running; `poll()` drives the NIC without interrupts.
+fn boot_delay_ms(ms: u32) {
+    let start = now_ms();
+    while now_ms().wrapping_sub(start) < ms {
+        core::hint::spin_loop();
+    }
+}
+
+fn format_ipv6(addr: &[u8; 16], out: &mut [u8]) -> usize {
+    ipv6_to_string(addr, out)
+}
+
+/// Initialise IPv6 on an already-probed NIC.  Builds the link-local address,
+/// sends a Router Solicitation and runs one bounded SLAAC/DAD attempt so a
+/// network with a router (including QEMU user-net) has a usable global address
+/// by the time the shell starts.  No RA simply leaves link-local only.
+pub fn ipv6_init(mac: [u8; 6]) -> bool {
+    if !present() {
+        return false;
+    }
+    let ll = ipv6_link_local_for(&mac);
+    with_net(|n| {
+        n.ipv6_ll = ll;
+        n.ipv6_ll_valid = true;
+        n.ipv6_global = IPV6_UNSPECIFIED;
+        n.ipv6_global_valid = false;
+        n.ipv6_tentative = IPV6_UNSPECIFIED;
+        n.ipv6_tentative_valid = false;
+        n.ipv6_prefix = IPV6_UNSPECIFIED;
+        n.ipv6_prefix_len = 0;
+        n.ipv6_prefix_valid = false;
+        n.ipv6_router = IPV6_UNSPECIFIED;
+        n.ipv6_router_valid = false;
+        n.ipv6_router_lifetime = 0;
+        n.ipv6_ra_ms = 0;
+        n.ipv6_dad_active = false;
+        n.ipv6_dad_conflict = false;
+        for e in n.ndp.iter_mut() {
+            *e = NdpEntry::empty();
+        }
+        n.ndp_next = 0;
+        let _ = ndp_send_rs(n);
+    });
+    let ok = ipv6_autoconf(700);
+    let mut llt = [0u8; 64];
+    let lln = format_ipv6(&ll, &mut llt);
+    let (g, router) = with_net(|n| (n.ipv6_global, n.ipv6_router));
+    let mut gt = [0u8; 64];
+    let mut rt = [0u8; 64];
+    let gn = if with_net(|n| n.ipv6_global_valid) {
+        format_ipv6(&g, &mut gt)
+    } else {
+        0
+    };
+    let rn = format_ipv6(&router, &mut rt);
+    crate::kprintln!(
+        "  net: ipv6 link-local={} router={} global={} slaac={}",
+        core::str::from_utf8(&llt[..lln]).unwrap_or("?"),
+        core::str::from_utf8(&rt[..rn]).unwrap_or("?"),
+        if gn > 0 {
+            core::str::from_utf8(&gt[..gn]).unwrap_or("?")
+        } else {
+            "none"
+        },
+        if ok { "yes" } else { "no-ra" }
+    );
+    ok
+}
+
+/// Bounded Router Solicitation / SLAAC / Duplicate Address Detection cycle.
+/// Returns true when a global SLAAC address was committed.  Safe to call from
+/// boot (busy-waits on the PIT) and from the shell.
+pub fn ipv6_autoconf(timeout_ms: u32) -> bool {
+    if !present() {
+        return false;
+    }
+    let have_ll = with_net(|n| n.ipv6_ll_valid);
+    if !have_ll {
+        return false;
+    }
+    with_net(|n| {
+        let _ = ndp_send_rs(n);
+    });
+    let start = now_ms();
+    let mut dad_start = 0u32;
+    loop {
+        poll();
+        let (tentative, global, dad_active, conflict) = with_net(|n| {
+            (
+                n.ipv6_tentative_valid,
+                n.ipv6_global_valid,
+                n.ipv6_dad_active,
+                n.ipv6_dad_conflict,
+            )
+        });
+        if global {
+            return true;
+        }
+        if tentative && !dad_active && !conflict {
+            let target = with_net(|n| n.ipv6_tentative);
+            with_net(|n| {
+                n.ipv6_dad_active = true;
+                let _ = ndp_send_ns(n, &target, &IPV6_UNSPECIFIED);
+            });
+            dad_start = now_ms();
+        } else if tentative && dad_active && now_ms().wrapping_sub(dad_start) >= 250 {
+            if conflict {
+                with_net(|n| {
+                    n.ipv6_tentative_valid = false;
+                    n.ipv6_dad_active = false;
+                });
+                return false;
+            }
+            let target = with_net(|n| n.ipv6_tentative);
+            with_net(|n| {
+                n.ipv6_global = target;
+                n.ipv6_global_valid = true;
+                n.ipv6_tentative_valid = false;
+                n.ipv6_dad_active = false;
+            });
+            // Announce the new address to all-nodes so an on-link peer (and
+            // QEMU's slirp NAT) learns its link-layer binding immediately.
+            with_net(|n| {
+                let _ = ndp_send_na(
+                    n,
+                    &target,
+                    &IPV6_ALL_NODES,
+                    ipv6_multicast_mac(&IPV6_ALL_NODES),
+                    false,
+                );
+            });
+            return true;
+        }
+        if now_ms().wrapping_sub(start) >= timeout_ms {
+            with_net(|n| {
+                n.ipv6_tentative_valid = false;
+                n.ipv6_dad_active = false;
+            });
+            return false;
+        }
+        boot_delay_ms(5);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,6 +1968,7 @@ pub enum PingError {
     NotReady,
     LinkDown,
     ArpTimeout,
+    NdpTimeout,
     Timeout,
     NoRoute,
 }
@@ -1551,8 +1979,9 @@ impl PingError {
             PingError::NotReady => "networking disabled (no e1000 NIC)",
             PingError::LinkDown => "network link is down",
             PingError::ArpTimeout => "no ARP reply from the destination",
+            PingError::NdpTimeout => "no NDP neighbour advertisement",
             PingError::Timeout => "no ICMP echo reply",
-            PingError::NoRoute => "no IPv6 route (only ::1 is configured)",
+            PingError::NoRoute => "no IPv6 source/route configured",
         }
     }
 }
@@ -1622,22 +2051,316 @@ pub fn ping(ip: u32, count: u32) -> (u32, u32) {
 // IPv6 / ICMPv6
 // ---------------------------------------------------------------------------
 
-fn ipv6_header(buf: &mut [u8], src: &[u8; 16], dst: &[u8; 16], next: u8, payload_len: usize) -> usize {
+fn ipv6_header_with_hop(
+    buf: &mut [u8],
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    next: u8,
+    payload_len: usize,
+    hop: u8,
+) -> usize {
     buf[0] = 0x60; // version 6, traffic class 0
     buf[1] = 0;
     buf[2] = 0;
     buf[3] = 0; // flow label
     wr16(buf, 4, payload_len as u16);
     buf[6] = next;
-    buf[7] = 64; // hop limit
+    buf[7] = hop;
     buf[8..24].copy_from_slice(src);
     buf[24..40].copy_from_slice(dst);
     40
 }
 
-/// Transmit an IPv6 packet.  Only `::1` is a configured destination in M1, so
-/// non-loopback traffic is rejected with `NotReady` instead of being sent on a
-/// link with no NDP/SLAAC address and pretending to work.
+fn ipv6_header(buf: &mut [u8], src: &[u8; 16], dst: &[u8; 16], next: u8, payload_len: usize) -> usize {
+    ipv6_header_with_hop(buf, src, dst, next, payload_len, 64)
+}
+
+/// Transmit one NDP datagram directly on the link.  NDP packets must not go
+/// through neighbour resolution (the solicitation itself is the resolution),
+/// so the caller supplies the Ethernet destination.
+fn send_ndp_to(
+    n: &mut NetState,
+    dst_mac: [u8; 6],
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    data: &mut [u8],
+    len: usize,
+) -> Result<(), NetError> {
+    if len > NDP_PKT_MAX || len < 8 || len > IPV6_MAX_PAYLOAD {
+        return Err(NetError::FrameTooLarge);
+    }
+    wr16(data, 2, 0);
+    let c = pseudo_checksum6(src, dst, IP_ICMPV6, len as u32, &data[..len]);
+    wr16(data, 2, c);
+    let mut frame = [0u8; MAX_FRAME];
+    frame[0..6].copy_from_slice(&dst_mac);
+    frame[6..12].copy_from_slice(&n.mac);
+    wr16(&mut frame, 12, ETH_IPV6);
+    let hlen = ipv6_header_with_hop(&mut frame[14..], src, dst, IP_ICMPV6, len, 255);
+    frame[14 + hlen..14 + hlen + len].copy_from_slice(&data[..len]);
+    let total = 14 + hlen + len;
+    n.dev.transmit(&frame[..total])?;
+    n.ipv6_tx += 1;
+    n.tx_packets += 1;
+    n.tx_bytes += total as u64;
+    Ok(())
+}
+
+/// Router Solicitation: ask for an RA immediately instead of waiting for the
+/// router's periodic advertisement (QEMU/slirp advertises every 200-600 s).
+fn ndp_send_rs(n: &mut NetState) -> Result<(), NetError> {
+    if !n.ipv6_ll_valid || !n.present {
+        return Err(NetError::NotReady);
+    }
+    let src = n.ipv6_ll;
+    let mut p = [0u8; 16];
+    p[0] = ICMP6_RS;
+    p[8] = NDP_OPT_SOURCE_LL;
+    p[9] = 1;
+    p[10..16].copy_from_slice(&n.mac);
+    let r = send_ndp_to(
+        n,
+        ipv6_multicast_mac(&IPV6_ALL_ROUTERS),
+        &src,
+        &IPV6_ALL_ROUTERS,
+        &mut p,
+        16,
+    );
+    if r.is_ok() {
+        n.ndp_rs_tx += 1;
+    }
+    r
+}
+
+/// Neighbour Solicitation.  An unspecified source is used for Duplicate
+/// Address Detection; a real source address is used for normal resolution and
+/// the Source Link-Layer option is included only when the source is set.
+fn ndp_send_ns(n: &mut NetState, target: &[u8; 16], src: &[u8; 16]) -> Result<(), NetError> {
+    let mut p = [0u8; 32];
+    p[0] = ICMP6_NS;
+    p[8..24].copy_from_slice(target);
+    let len = if ipv6_is_unspecified(src) {
+        24
+    } else {
+        p[24] = NDP_OPT_SOURCE_LL;
+        p[25] = 1;
+        p[26..32].copy_from_slice(&n.mac);
+        32
+    };
+    let dst = ipv6_solicited_node(target);
+    let r = send_ndp_to(n, ipv6_multicast_mac(&dst), src, &dst, &mut p, len);
+    if r.is_ok() {
+        n.ndp_ns_tx += 1;
+    }
+    r
+}
+
+/// Neighbour Advertisement.  `solicited` controls the S flag; unsolicited
+/// advertisements (S=0) are sent to all-nodes so peers learn a freshly
+/// configured SLAAC address without first asking for it.
+fn ndp_send_na(
+    n: &mut NetState,
+    target: &[u8; 16],
+    dst: &[u8; 16],
+    dst_mac: [u8; 6],
+    solicited: bool,
+) -> Result<(), NetError> {
+    let mut p = [0u8; 32];
+    p[0] = ICMP6_NA;
+    p[4] = (if solicited { 0x40 } else { 0x00 }) | 0x20; // S flag, O flag
+    p[8..24].copy_from_slice(target);
+    p[24] = NDP_OPT_TARGET_LL;
+    p[25] = 1;
+    p[26..32].copy_from_slice(&n.mac);
+    let r = send_ndp_to(n, dst_mac, target, dst, &mut p, 32);
+    if r.is_ok() {
+        n.ndp_na_tx += 1;
+    }
+    r
+}
+
+/// Walk the NDP option list, returning the first option of `want` and its
+/// body.  Malformed lengths terminate the walk; they never index past `data`.
+fn ndp_option(data: &[u8], want: u8) -> Option<&[u8]> {
+    let mut off = match data[0] {
+        ICMP6_RS => 8,
+        ICMP6_RA => 16,
+        ICMP6_NS | ICMP6_NA => 24,
+        _ => return None,
+    };
+    while off + 2 <= data.len() {
+        let typ = data[off];
+        let units = data[off + 1] as usize;
+        if units == 0 {
+            return None;
+        }
+        let len = units * 8;
+        if off + len > data.len() {
+            return None;
+        }
+        if typ == want {
+            return Some(&data[off..off + len]);
+        }
+        off += len;
+    }
+    None
+}
+
+fn ndp_opt_mac(data: &[u8], want: u8) -> Option<[u8; 6]> {
+    let opt = ndp_option(data, want)?;
+    if opt.len() < 8 {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    mac.copy_from_slice(&opt[2..8]);
+    Some(mac)
+}
+
+fn handle_ndp(
+    n: &mut NetState,
+    src: &[u8; 16],
+    hlim: u8,
+    frame_src: [u8; 6],
+    data: &[u8],
+) {
+    // RFC 4861 requires hop limit 255 on every NDP message; accepting a
+    // forwarded advertisement would let an off-link attacker install routes.
+    if hlim != 255 || data.len() < 8 || data[1] != 0 {
+        n.ipv6_drops += 1;
+        return;
+    }
+    match data[0] {
+        ICMP6_RS => {}
+        ICMP6_RA => {
+            if data.len() < 16 || !ipv6_is_link_local(src) {
+                n.ipv6_drops += 1;
+                return;
+            }
+            let lifetime = rd16(data, 6);
+            let mut prefix: Option<[u8; 16]> = None;
+            let mut prefix_len = 0u8;
+            let mut valid_lt = 0u32;
+            let mut pref_lt = 0u32;
+            let mut router_mac = None;
+            let mut off = 16usize;
+            while off + 2 <= data.len() {
+                let typ = data[off];
+                let units = data[off + 1] as usize;
+                if units == 0 {
+                    break;
+                }
+                let len = units * 8;
+                if off + len > data.len() {
+                    break;
+                }
+                if typ == NDP_OPT_SOURCE_LL && len >= 8 {
+                    let mut m = [0u8; 6];
+                    m.copy_from_slice(&data[off + 2..off + 8]);
+                    router_mac = Some(m);
+                } else if typ == NDP_OPT_PREFIX && len >= 32 {
+                    let plen = data[off + 2];
+                    let flags = data[off + 3];
+                    // On-link + autonomous, 64-bit prefix: the only form this
+                    // stack can turn into an EUI-64 SLAAC address.
+                    if plen == 64 && flags & 0xc0 == 0xc0 && prefix.is_none() {
+                        let mut p = [0u8; 16];
+                        p.copy_from_slice(&data[off + 16..off + 32]);
+                        prefix = Some(p);
+                        prefix_len = plen;
+                        valid_lt = rd32(data, off + 4);
+                        pref_lt = rd32(data, off + 8);
+                    }
+                } else if typ == NDP_OPT_RDNSS && len >= 24 {
+                    // Parsed for well-formedness only; this milestone has no
+                    // IPv6 DNS resolver, so the option is not installed.
+                }
+                off += len;
+            }
+            n.ndp_ra_rx += 1;
+            n.ipv6_router = *src;
+            n.ipv6_router_lifetime = lifetime;
+            n.ipv6_ra_ms = now_ms();
+            n.ipv6_router_valid = lifetime != 0;
+            let mac = router_mac.unwrap_or(frame_src);
+            ndp_store(n, src, mac, true);
+            if let Some(p) = prefix {
+                n.ipv6_prefix = p;
+                n.ipv6_prefix_len = prefix_len;
+                n.ipv6_prefix_valid = true;
+                n.ipv6_prefix_valid_lt = valid_lt;
+                n.ipv6_prefix_pref_lt = pref_lt;
+                let mut addr = p;
+                addr[8..16].copy_from_slice(&n.ipv6_ll[8..16]);
+                if !n.ipv6_global_valid || n.ipv6_global != addr {
+                    if n.ipv6_global_valid && n.ipv6_global != addr {
+                        // Prefix changed: the old SLAAC address is no longer
+                        // valid.  A fresh DAD runs in `ipv6_autoconf`.
+                        n.ipv6_global_valid = false;
+                        n.ipv6_global = IPV6_UNSPECIFIED;
+                    }
+                    // A duplicate RA for the address already under DAD must
+                    // not restart the probe or erase a detected conflict.
+                    if !n.ipv6_tentative_valid || n.ipv6_tentative != addr {
+                        n.ipv6_tentative = addr;
+                        n.ipv6_tentative_valid = true;
+                        n.ipv6_dad_active = false;
+                        n.ipv6_dad_conflict = false;
+                    }
+                }
+            }
+        }
+        ICMP6_NS => {
+            if data.len() < 24 {
+                n.ipv6_drops += 1;
+                return;
+            }
+            let mut target = [0u8; 16];
+            target.copy_from_slice(&data[8..24]);
+            let mac = ndp_opt_mac(data, NDP_OPT_SOURCE_LL).unwrap_or(frame_src);
+            if !ipv6_is_unspecified(src) {
+                ndp_store(n, src, mac, false);
+            }
+            let tentative = n.ipv6_tentative_valid && target == n.ipv6_tentative;
+            if ipv6_is_local(n, &target) || tentative {
+                if ipv6_is_unspecified(src) {
+                    // DAD probe for an address we are still checking.
+                    if tentative && mac != n.mac {
+                        n.ipv6_dad_conflict = true;
+                        n.ndp_dad_conflicts += 1;
+                    }
+                } else if !ipv6_is_unspecified(src) && ipv6_is_local(n, &target) {
+                    let _ = ndp_send_na(n, &target, src, mac, true);
+                }
+            }
+        }
+        ICMP6_NA => {
+            if data.len() < 24 {
+                n.ipv6_drops += 1;
+                return;
+            }
+            let mut target = [0u8; 16];
+            target.copy_from_slice(&data[8..24]);
+            let mac = ndp_opt_mac(data, NDP_OPT_TARGET_LL).unwrap_or(frame_src);
+            let router = data[4] & 0x80 != 0;
+            n.ndp_na_rx += 1;
+            if n.ipv6_tentative_valid && target == n.ipv6_tentative && mac != n.mac {
+                n.ipv6_dad_conflict = true;
+                n.ndp_dad_conflicts += 1;
+                return;
+            }
+            ndp_store(n, &target, mac, router);
+            if router && target == n.ipv6_router {
+                n.ipv6_router_valid = n.ipv6_router_lifetime != 0;
+                n.ipv6_ra_ms = now_ms();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Transmit an IPv6 packet.  Loopback/local destinations are delivered
+/// through `handle_ipv6`; external traffic resolves the next hop through the
+/// NDP cache and asks the link layer to transmit a real Ethernet frame.
 fn send_ipv6(
     n: &mut NetState,
     src: &[u8; 16],
@@ -1648,28 +2371,119 @@ fn send_ipv6(
     if payload.len() > IPV6_MAX_PAYLOAD || payload.len() > u16::MAX as usize {
         return Err(NetError::FrameTooLarge);
     }
-    if !ipv6_is_local(dst) {
+    if ipv6_is_local(n, dst) {
+        if !ipv6_is_local(n, src) {
+            // A source address that the node does not own would be spoofing.
+            return Err(NetError::NotReady);
+        }
+        let mut pkt = [0u8; MAX_FRAME - 14];
+        let hlen = ipv6_header(&mut pkt, src, dst, next, payload.len());
+        pkt[hlen..hlen + payload.len()].copy_from_slice(payload);
+        let total = hlen + payload.len();
+        n.ipv6_tx += 1;
+        let mac = n.mac;
+        handle_ipv6(n, &pkt[..total], mac);
+        return Ok(());
+    }
+    if ipv6_is_multicast(dst) {
+        // Normal traffic to a multicast group is not emitted by this stack;
+        // NDP control packets use `send_ndp_to` with an explicit destination.
         return Err(NetError::NotReady);
     }
-    if !ipv6_is_local(src) {
-        // A source address that the node does not own would be spoofing even
-        // on loopback.
+    if !ipv6_is_local(n, src) {
         return Err(NetError::NotReady);
     }
-    let mut pkt = [0u8; MAX_FRAME - 14];
-    let hlen = ipv6_header(&mut pkt, src, dst, next, payload.len());
-    pkt[hlen..hlen + payload.len()].copy_from_slice(payload);
-    let total = hlen + payload.len();
+    let Some(hop) = ipv6_next_hop(n, dst) else {
+        return Err(NetError::NotReady);
+    };
+    let dst_mac = match ndp_lookup(n, &hop) {
+        Some(m) => m,
+        None => {
+            // Kick off resolution; the caller's retransmit/poll retries after
+            // the advertisement arrives.
+            let _ = ndp_send_ns(n, &hop, src);
+            return Err(NetError::NoBuffers);
+        }
+    };
+    let mut frame = [0u8; MAX_FRAME];
+    frame[0..6].copy_from_slice(&dst_mac);
+    frame[6..12].copy_from_slice(&n.mac);
+    wr16(&mut frame, 12, ETH_IPV6);
+    let hlen = ipv6_header(&mut frame[14..], src, dst, next, payload.len());
+    frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
+    let total = 14 + hlen + payload.len();
+    n.dev.transmit(&frame[..total])?;
     n.ipv6_tx += 1;
-    handle_ipv6(n, &pkt[..total]);
+    n.tx_packets += 1;
+    n.tx_bytes += total as u64;
     Ok(())
+}
+
+/// Resolve `dst` (or its router) through NDP.  Callers are scheduler context;
+/// this sleeps between solicitation attempts and never holds the net lock.
+fn ndp_ensure_mac(dst: &[u8; 16], timeout_ms: u32) -> Result<[u8; 6], NetError> {
+    if !present() {
+        return Err(NetError::NoDevice);
+    }
+    if ipv6_is_multicast(dst) {
+        return Ok(ipv6_multicast_mac(dst));
+    }
+    // Destinations owned by this node are delivered internally by
+    // `send_ipv6`; no neighbour exists for them.
+    if let Some(mac) = with_net(|n| if ipv6_is_local(n, dst) { Some(n.mac) } else { None }) {
+        return Ok(mac);
+    }
+    let Some(hop) = with_net(|n| ipv6_next_hop(n, dst)) else {
+        return Err(NetError::NotReady);
+    };
+    let src = with_net(|n| {
+        if ipv6_is_onlink(n, &hop) && ipv6_is_link_local(&hop) {
+            if n.ipv6_ll_valid {
+                n.ipv6_ll
+            } else {
+                IPV6_UNSPECIFIED
+            }
+        } else if n.ipv6_global_valid {
+            n.ipv6_global
+        } else if n.ipv6_ll_valid {
+            n.ipv6_ll
+        } else {
+            IPV6_UNSPECIFIED
+        }
+    });
+    let start = now_ms();
+    let mut last_ns = start.wrapping_sub(200);
+    loop {
+        if let Some(mac) = with_net(|n| ndp_lookup(n, &hop)) {
+            return Ok(mac);
+        }
+        let link = with_net(|n| n.present && n.link);
+        if !link {
+            return Err(NetError::LinkDown);
+        }
+        let now = now_ms();
+        if now.wrapping_sub(last_ns) >= 200 {
+            with_net(|n| {
+                let _ = ndp_send_ns(n, &hop, &src);
+            });
+            last_ns = now;
+        }
+        poll();
+        if let Some(mac) = with_net(|n| ndp_lookup(n, &hop)) {
+            return Ok(mac);
+        }
+        if now_ms().wrapping_sub(start) >= timeout_ms {
+            return Err(NetError::Timeout);
+        }
+        crate::sched::sleep_ms(2);
+    }
 }
 
 /// Parse one IPv6 packet (header plus payloads, no Ethernet header).  Extension
 /// headers are walked with strict length checks; fragments and unsupported
 /// extension headers are dropped because there is no reassembly path.  Every
 /// malformed case returns without touching socket state.
-fn handle_ipv6(n: &mut NetState, packet: &[u8]) {
+fn handle_ipv6(n: &mut NetState, packet: &[u8], frame_src: [u8; 6]) {
     if packet.len() < IPV6_HDR || packet[0] >> 4 != 6 {
         n.ipv6_drops += 1;
         return;
@@ -1687,6 +2501,7 @@ fn handle_ipv6(n: &mut NetState, packet: &[u8]) {
     let mut dst = [0u8; 16];
     src.copy_from_slice(&packet[8..24]);
     dst.copy_from_slice(&packet[24..40]);
+    let hlim = packet[7];
     let mut next = packet[6];
     let mut off = IPV6_HDR;
     let mut walked = 0usize;
@@ -1731,21 +2546,41 @@ fn handle_ipv6(n: &mut NetState, packet: &[u8]) {
         n.ipv6_drops += 1;
         return;
     }
-    if !ipv6_is_local(&dst) {
+    if ipv6_is_multicast(&dst) {
+        // Only link-scope multicast is meaningful here; RS/NS/RA/NA are the
+        // only multicast traffic this stack accepts.
+        if dst[0] != 0xff || dst[1] != 0x02 || next != IP_ICMPV6 {
+            n.ipv6_drops += 1;
+            return;
+        }
+        n.ipv6_rx += 1;
+        let payload = &packet[off..end];
+        handle_icmp6(n, &src, &dst, hlim, frame_src, payload);
+        return;
+    }
+    let tentative = n.ipv6_tentative_valid && dst == n.ipv6_tentative;
+    if !ipv6_is_local(n, &dst) && !(tentative && next == IP_ICMPV6) {
         n.ipv6_drops += 1;
         return;
     }
     n.ipv6_rx += 1;
     let payload = &packet[off..end];
     match next {
-        IP_ICMPV6 => handle_icmp6(n, &src, &dst, payload),
+        IP_ICMPV6 => handle_icmp6(n, &src, &dst, hlim, frame_src, payload),
         IP_UDP => handle_udp6(n, &src, &dst, payload),
         IP_TCP => handle_tcp6(n, &src, &dst, payload),
         _ => {}
     }
 }
 
-fn handle_icmp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+fn handle_icmp6(
+    n: &mut NetState,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    hlim: u8,
+    frame_src: [u8; 6],
+    data: &[u8],
+) {
     if data.len() < 8 || data.len() > 576 {
         return;
     }
@@ -1775,29 +2610,50 @@ fn handle_icmp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
             n.icmp6_seq = rd16(data, 6);
             n.icmp6_last_ms = now_ms();
         }
+        ICMP6_RS | ICMP6_RA | ICMP6_NS | ICMP6_NA => {
+            handle_ndp(n, src, hlim, frame_src, data);
+        }
         _ => {}
     }
 }
 
-/// Send one ICMPv6 echo request and wait for its reply.  M1 has no external
-/// IPv6 address, so any destination other than `::1` is an unreachable route.
+/// Send one ICMPv6 echo request and wait for its reply.  `::1` stays on the
+/// guest-internal loopback path; any other destination requires a configured
+/// source address and an NDP-resolvable next hop.
 pub fn ping6_echo(addr: &[u8; 16], seq: u16, timeout_ms: u32) -> Result<u32, PingError> {
     if !present() {
         return Err(PingError::NotReady);
     }
-    if !ipv6_is_loopback(addr) {
+    let link = with_net(|n| {
+        n.link = n.dev.link_up();
+        n.link
+    });
+    if !link {
+        return Err(PingError::LinkDown);
+    }
+    if ipv6_is_multicast(addr) || ipv6_is_v4_mapped(addr) {
         return Err(PingError::NoRoute);
     }
+    if !ipv6_is_loopback(addr) {
+        let src = with_net(|n| ipv6_source_for(n, addr));
+        if src.is_none() {
+            return Err(PingError::NoRoute);
+        }
+        if ndp_ensure_mac(addr, 1000).is_err() {
+            return Err(PingError::NdpTimeout);
+        }
+    }
+    let src = with_net(|n| ipv6_source_for(n, addr)).ok_or(PingError::NoRoute)?;
     let mut pkt = [0u8; 32];
     pkt[0] = 128;
     wr16(&mut pkt, 4, 0x1234);
     wr16(&mut pkt, 6, seq);
     pkt[8..16].copy_from_slice(b"FerrumOS");
-    let c = pseudo_checksum6(&IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_ICMPV6, pkt.len() as u32, &pkt);
+    let c = pseudo_checksum6(&src, addr, IP_ICMPV6, pkt.len() as u32, &pkt);
     wr16(&mut pkt, 2, c);
     with_net(|n| {
         n.icmp6_seq = 0;
-        let _ = send_ipv6(n, &IPV6_LOOPBACK, &IPV6_LOOPBACK, IP_ICMPV6, &pkt);
+        let _ = send_ipv6(n, &src, addr, IP_ICMPV6, &pkt);
     });
     let start = now_ms();
     loop {
@@ -2084,11 +2940,8 @@ fn send_tcp_seg(
 fn socket_src_ip6(n: &NetState, s: &Socket, dst: &[u8; 16]) -> [u8; 16] {
     if !ipv6_is_unspecified(&s.local_ip6) {
         s.local_ip6
-    } else if ipv6_is_loopback(dst) {
-        IPV6_LOOPBACK
     } else {
-        let _ = n;
-        IPV6_UNSPECIFIED
+        ipv6_source_for(n, dst).unwrap_or(IPV6_UNSPECIFIED)
     }
 }
 
@@ -2639,7 +3492,7 @@ fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
                     let ls = &n.sockets[l];
                     let ip = if !ipv6_is_unspecified(&ls.local_ip6) {
                         ls.local_ip6
-                    } else if ipv6_is_local(dst) {
+                    } else if ipv6_is_local(n, dst) {
                         *dst
                     } else {
                         IPV6_UNSPECIFIED
@@ -2823,7 +3676,9 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
     }
     if ethertype == ETH_IPV6 {
         if frame.len() > 14 {
-            handle_ipv6(n, &frame[14..]);
+            let mut src_mac = [0u8; 6];
+            src_mac.copy_from_slice(&frame[6..12]);
+            handle_ipv6(n, &frame[14..], src_mac);
         }
         return;
     }
@@ -3429,7 +4284,7 @@ pub fn socket_bind_v6(id: u8, addr: &[u8; 16], port: u16) -> i32 {
         if bound || state != SOCK_CLOSED || remote_port != 0 {
             return EINVAL;
         }
-        if !ipv6_is_unspecified(addr) && !ipv6_is_loopback(addr) {
+        if !ipv6_is_unspecified(addr) && (!ipv6_is_local(n, addr) || ipv6_is_v4_mapped(addr)) {
             return EADDRNOTAVAIL;
         }
         let chosen = if port == 0 {
@@ -3804,7 +4659,18 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
     if state == SOCK_LISTEN || state == SOCK_SYN_RCVD || state == SOCK_SYN_SENT {
         return EINVAL;
     }
-    if !ipv6_is_loopback(addr) {
+    if ipv6_is_multicast(addr) {
+        return ENETUNREACH;
+    }
+    if ipv6_is_v4_mapped(addr) {
+        return ENETUNREACH;
+    }
+    let Some(src_ip6) = with_net(|net| ipv6_source_for(net, addr)) else {
+        return ENETUNREACH;
+    };
+    if !ipv6_is_loopback(addr) && ndp_ensure_mac(addr, 1000).is_err() {
+        // No source address, no router, or no NDP answer: report an
+        // unreachable network rather than pretending a connection started.
         return ENETUNREACH;
     }
     if proto == SOCK_UDP {
@@ -3816,7 +4682,7 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
             s.remote_ip6 = *addr;
             s.remote_port = port;
             if ipv6_is_unspecified(&s.local_ip6) {
-                s.local_ip6 = IPV6_LOOPBACK;
+                s.local_ip6 = src_ip6;
             }
             s.bound = true;
             s.state = SOCK_ESTABLISHED;
@@ -3833,7 +4699,7 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
         s.remote_ip6 = *addr;
         s.remote_port = port;
         if ipv6_is_unspecified(&s.local_ip6) {
-            s.local_ip6 = IPV6_LOOPBACK;
+            s.local_ip6 = src_ip6;
         }
         s.bound = true;
         s.seq = entropy32();
@@ -3874,10 +4740,17 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
 /// Send bytes. Returns the number accepted (0 if the socket is not ready or
 /// the link/ARP failed). UDP datagrams are split at 1400-byte boundaries.
 pub fn socket_send(id: u8, data: &[u8]) -> usize {
-    if !present() || (id as usize) >= MAX_SOCKETS || data.is_empty() {
+    if (id as usize) >= MAX_SOCKETS || data.is_empty() {
         return 0;
     }
     let family = with_net(|n| n.sockets[id as usize].family);
+    if family == AF_NETLINK {
+        let r = netlink_send(id, data);
+        return if r > 0 { r as usize } else { 0 };
+    }
+    if !present() {
+        return 0;
+    }
     if family == AF_INET6 {
         return socket_send6(id, data);
     }
@@ -3978,11 +4851,11 @@ fn socket_send6(id: u8, data: &[u8]) -> usize {
     if !used {
         return 0;
     }
-    if !ipv6_is_loopback(&remote_ip6) {
-        return 0;
-    }
     if proto == SOCK_UDP {
         if remote_port == 0 {
+            return 0;
+        }
+        if !ipv6_is_loopback(&remote_ip6) && ndp_ensure_mac(&remote_ip6, 1000).is_err() {
             return 0;
         }
         with_net(|n| n.sockets[id as usize].bound = true);
@@ -4133,10 +5006,8 @@ pub fn socket_send_to_v6(id: u8, addr: &[u8; 16], port: u16, data: &[u8]) -> i64
         let s = &n.sockets[id as usize];
         let src = if !ipv6_is_unspecified(&s.local_ip6) {
             s.local_ip6
-        } else if ipv6_is_loopback(addr) {
-            IPV6_LOOPBACK
         } else {
-            IPV6_UNSPECIFIED
+            ipv6_source_for(n, addr).unwrap_or(IPV6_UNSPECIFIED)
         };
         (s.used, s.family, s.proto, s.local_port, src)
     });
@@ -4157,7 +5028,10 @@ pub fn socket_send_to_v6(id: u8, addr: &[u8; 16], port: u16, data: &[u8]) -> i64
             ENOTSOCK as i64
         };
     }
-    if !ipv6_is_loopback(addr) {
+    if ipv6_is_multicast(addr) || ipv6_is_unspecified(&src_ip6) || ipv6_is_v4_mapped(addr) {
+        return ENETUNREACH as i64;
+    }
+    if !ipv6_is_loopback(addr) && ndp_ensure_mac(addr, 1000).is_err() {
         return ENETUNREACH as i64;
     }
     if data.is_empty() {
@@ -4221,12 +5095,21 @@ pub fn socket_last_sender_v6(id: u8) -> Option<([u8; 16], u16)> {
 /// UDP sockets never report EOF from connection state; only a real reset /
 /// listener misuse does.
 pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
-    if !present() || (id as usize) >= MAX_SOCKETS || out.is_empty() {
+    if (id as usize) >= MAX_SOCKETS || out.is_empty() {
+        return -1;
+    }
+    let is_netlink = with_net(|n| {
+        let s = &n.sockets[id as usize];
+        s.used && s.family == AF_NETLINK
+    });
+    if !is_netlink && !present() {
         return -1;
     }
     let start = now_ms();
     loop {
-        poll();
+        if !is_netlink {
+            poll();
+        }
         let r = with_net(|n| {
             let s = &mut n.sockets[id as usize];
             if !s.used {
@@ -4269,6 +5152,9 @@ pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
         let s = &n.sockets[id as usize];
         if !s.used {
             return None;
+        }
+        if s.family == AF_NETLINK {
+            return Some((s.rx_count > 0, true, false));
         }
         match s.proto {
             SOCK_TCP => {
@@ -4411,6 +5297,778 @@ pub fn socket_is_eof(id: u8) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// NETLINK_ROUTE M1: bounded read-only RTM_GETLINK/GETADDR/GETROUTE dumps
+// ---------------------------------------------------------------------------
+
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_MULTI: u16 = 0x2;
+const NLM_F_ACK: u16 = 0x4;
+const NLM_F_DUMP: u16 = 0x300;
+const RTM_NEWLINK: u16 = 16;
+const RTM_GETLINK: u16 = 18;
+const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
+const ARPHRD_ETHER: u16 = 1;
+const ARPHRD_LOOPBACK: u16 = 772;
+const IFF_UP: u32 = 0x1;
+const IFF_BROADCAST: u32 = 0x2;
+const IFF_LOOPBACK: u32 = 0x8;
+const IFF_RUNNING: u32 = 0x40;
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const IFLA_OPERSTATE: u16 = 16;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFA_LABEL: u16 = 3;
+const IFA_BROADCAST: u16 = 4;
+const IFA_CACHEINFO: u16 = 6;
+const IFA_FLAGS: u16 = 8;
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_KERNEL: u8 = 2;
+const RTPROT_BOOT: u8 = 3;
+const RTPROT_RA: u8 = 9;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_SCOPE_LINK: u8 = 253;
+const RT_SCOPE_HOST: u8 = 254;
+const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+const RTA_PREFSRC: u16 = 7;
+const IF_INDEX_ETH: u32 = 1;
+const IF_INDEX_LO: u32 = 2;
+const IF_MTU_ETH: u32 = 1500;
+const IF_MTU_LO: u32 = 65536;
+const NETLINK_PID_BASE: u32 = 0x4000_0000;
+/// One netlink dump is capped so the existing 8 KiB socket RX ring always
+/// holds a complete reply (data messages + NLMSG_DONE).
+const NETLINK_REPLY_MAX: usize = 4096;
+const NETLINK_REQ_MAX: usize = 8192;
+const NETLINK_MAX_BATCH: usize = 8;
+
+fn nl16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_ne_bytes());
+}
+fn nl32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+}
+fn nlr16(buf: &[u8], off: usize) -> u16 {
+    u16::from_ne_bytes([buf[off], buf[off + 1]])
+}
+fn nlr32(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn nl_start(
+    buf: &mut [u8],
+    typ: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    payload: usize,
+) -> Option<usize> {
+    let total = 16usize.checked_add(payload)?;
+    if total > buf.len() {
+        return None;
+    }
+    for b in buf[..total].iter_mut() {
+        *b = 0;
+    }
+    nl16(buf, 0, total as u16);
+    nl16(buf, 4, typ);
+    nl16(buf, 6, flags);
+    nl32(buf, 8, seq);
+    nl32(buf, 12, pid);
+    Some(16)
+}
+
+fn nl_finish(buf: &mut [u8], end: usize) -> usize {
+    nl16(buf, 0, end as u16);
+    end
+}
+
+fn nl_attr(buf: &mut [u8], pos: &mut usize, typ: u16, val: &[u8]) -> bool {
+    let len = 4 + val.len();
+    let aligned = (len + 3) & !3;
+    if *pos + aligned > buf.len() {
+        return false;
+    }
+    nl16(buf, *pos, len as u16);
+    nl16(buf, *pos + 2, typ);
+    buf[*pos + 4..*pos + 4 + val.len()].copy_from_slice(val);
+    for b in buf[*pos + len..*pos + aligned].iter_mut() {
+        *b = 0;
+    }
+    *pos += aligned;
+    true
+}
+
+fn nl_attr_u8(buf: &mut [u8], pos: &mut usize, typ: u16, v: u8) -> bool {
+    nl_attr(buf, pos, typ, &[v])
+}
+
+fn nl_attr_u32(buf: &mut [u8], pos: &mut usize, typ: u16, v: u32) -> bool {
+    nl_attr(buf, pos, typ, &v.to_ne_bytes())
+}
+
+fn nl_append(out: &mut [u8], pos: &mut usize, msg: &[u8]) -> bool {
+    let aligned = (msg.len() + 3) & !3;
+    if *pos + aligned > out.len() {
+        return false;
+    }
+    out[*pos..*pos + msg.len()].copy_from_slice(msg);
+    for b in out[*pos + msg.len()..*pos + aligned].iter_mut() {
+        *b = 0;
+    }
+    *pos += aligned;
+    true
+}
+
+fn nl_build_error(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    err: i32,
+    req: &[u8],
+) -> bool {
+    let mut b = [0u8; 64];
+    let Some(mut p) = nl_start(&mut b, NLMSG_ERROR, 0, seq, pid, 20) else {
+        return false;
+    };
+    b[p..p + 4].copy_from_slice(&err.to_ne_bytes());
+    p += 4;
+    if req.len() >= 16 {
+        b[p..p + 16].copy_from_slice(&req[..16]);
+    }
+    p += 16;
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_done(out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) -> bool {
+    let mut b = [0u8; 32];
+    let Some(mut p) = nl_start(&mut b, NLMSG_DONE, 0, seq, pid, 4) else {
+        return false;
+    };
+    b[p..p + 4].copy_from_slice(&0i32.to_ne_bytes());
+    p += 4;
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_link(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    index: u32,
+    name: &[u8],
+    mac: Option<&[u8; 6]>,
+    mtu: u32,
+    flags: u32,
+    kind: u16,
+    oper: u8,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWLINK, NLM_F_MULTI, seq, pid, 16) else {
+        return false;
+    };
+    b[p + 2..p + 4].copy_from_slice(&kind.to_ne_bytes());
+    b[p + 4..p + 8].copy_from_slice(&index.to_ne_bytes());
+    b[p + 8..p + 12].copy_from_slice(&flags.to_ne_bytes());
+    p += 16;
+    let mut label = [0u8; 16];
+    label[..name.len()].copy_from_slice(name);
+    let _ = nl_attr(&mut b, &mut p, IFLA_IFNAME, &label[..name.len() + 1]);
+    let _ = nl_attr_u32(&mut b, &mut p, IFLA_MTU, mtu);
+    let _ = nl_attr_u8(&mut b, &mut p, IFLA_OPERSTATE, oper);
+    if let Some(m) = mac {
+        let _ = nl_attr(&mut b, &mut p, IFLA_ADDRESS, m);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_addr(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    family: u8,
+    prefix: u8,
+    scope: u8,
+    index: u32,
+    addr: &[u8],
+    label: &[u8],
+    broadcast: Option<&[u8]>,
+    cache: Option<(u32, u32)>,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWADDR, NLM_F_MULTI, seq, pid, 8) else {
+        return false;
+    };
+    b[p] = family;
+    b[p + 1] = prefix;
+    b[p + 2] = 0;
+    b[p + 3] = scope;
+    b[p + 4..p + 8].copy_from_slice(&index.to_ne_bytes());
+    p += 8;
+    let _ = nl_attr(&mut b, &mut p, IFA_ADDRESS, addr);
+    let _ = nl_attr(&mut b, &mut p, IFA_LOCAL, addr);
+    let mut lab = [0u8; 16];
+    lab[..label.len()].copy_from_slice(label);
+    let _ = nl_attr(&mut b, &mut p, IFA_LABEL, &lab[..label.len() + 1]);
+    let _ = nl_attr_u32(&mut b, &mut p, IFA_FLAGS, 0);
+    if let Some(bc) = broadcast {
+        let _ = nl_attr(&mut b, &mut p, IFA_BROADCAST, bc);
+    }
+    if let Some((pref, valid)) = cache {
+        let mut ci = [0u8; 16];
+        ci[0..4].copy_from_slice(&pref.to_ne_bytes());
+        ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+        let _ = nl_attr(&mut b, &mut p, IFA_CACHEINFO, &ci);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nl_build_route(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    family: u8,
+    dst_len: u8,
+    proto: u8,
+    scope: u8,
+    rtype: u8,
+    dst: Option<&[u8]>,
+    gateway: Option<&[u8]>,
+    oif: u32,
+    prefsrc: Option<&[u8]>,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWROUTE, NLM_F_MULTI, seq, pid, 12) else {
+        return false;
+    };
+    b[p] = family;
+    b[p + 1] = dst_len;
+    b[p + 2] = 0;
+    b[p + 3] = 0;
+    b[p + 4] = RT_TABLE_MAIN;
+    b[p + 5] = proto;
+    b[p + 6] = scope;
+    b[p + 7] = rtype;
+    p += 12;
+    if let Some(d) = dst {
+        let _ = nl_attr(&mut b, &mut p, RTA_DST, d);
+    }
+    if let Some(g) = gateway {
+        let _ = nl_attr(&mut b, &mut p, RTA_GATEWAY, g);
+    }
+    let _ = nl_attr_u32(&mut b, &mut p, RTA_OIF, oif);
+    if let Some(s) = prefsrc {
+        let _ = nl_attr(&mut b, &mut p, RTA_PREFSRC, s);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn ipv4_prefix_len(mask: u32) -> u8 {
+    let mut n = 0u8;
+    for b in mask.to_be_bytes() {
+        let mut bit = 0x80u8;
+        while bit != 0 && b & bit != 0 {
+            n = n.saturating_add(1);
+            bit >>= 1;
+        }
+        if b != 0xff {
+            break;
+        }
+    }
+    n
+}
+
+fn nl_dump_links(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present {
+        let mut flags = IFF_UP | IFF_BROADCAST;
+        if n.link {
+            flags |= IFF_RUNNING;
+        }
+        let _ = nl_build_link(
+            out,
+            pos,
+            seq,
+            pid,
+            IF_INDEX_ETH,
+            b"eth0",
+            Some(&n.mac),
+            IF_MTU_ETH,
+            flags,
+            ARPHRD_ETHER,
+            if n.link { 6 } else { 2 }, // IF_OPER_UP / IF_OPER_DOWN
+        );
+    }
+    let _ = nl_build_link(
+        out,
+        pos,
+        seq,
+        pid,
+        IF_INDEX_LO,
+        b"lo",
+        None,
+        IF_MTU_LO,
+        IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
+        ARPHRD_LOOPBACK,
+        6,
+    );
+}
+
+fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present && n.ip != 0 {
+        let prefix = ipv4_prefix_len(n.mask);
+        let bc = (n.ip & n.mask) | !n.mask;
+        let mut a = [0u8; 4];
+        a.copy_from_slice(&n.ip.to_be_bytes());
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&bc.to_be_bytes());
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            2,
+            prefix,
+            RT_SCOPE_UNIVERSE,
+            IF_INDEX_ETH,
+            &a,
+            b"eth0",
+            Some(&b),
+            None,
+        );
+    }
+    let lo4 = [127u8, 0, 0, 1];
+    let _ = nl_build_addr(
+        out,
+        pos,
+        seq,
+        pid,
+        2,
+        8,
+        RT_SCOPE_HOST,
+        IF_INDEX_LO,
+        &lo4,
+        b"lo",
+        None,
+        None,
+    );
+    if n.ipv6_ll_valid {
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            64,
+            RT_SCOPE_LINK,
+            IF_INDEX_ETH,
+            &n.ipv6_ll,
+            b"eth0",
+            None,
+            Some((u32::MAX, u32::MAX)),
+        );
+    }
+    if n.ipv6_global_valid {
+        let pref = if n.ipv6_prefix_pref_lt != 0 {
+            n.ipv6_prefix_pref_lt
+        } else {
+            u32::MAX
+        };
+        let valid = if n.ipv6_prefix_valid_lt != 0 {
+            n.ipv6_prefix_valid_lt
+        } else {
+            u32::MAX
+        };
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            if n.ipv6_prefix_len != 0 {
+                n.ipv6_prefix_len
+            } else {
+                64
+            },
+            RT_SCOPE_UNIVERSE,
+            IF_INDEX_ETH,
+            &n.ipv6_global,
+            b"eth0",
+            None,
+            Some((pref, valid)),
+        );
+    }
+    let _ = nl_build_addr(
+        out,
+        pos,
+        seq,
+        pid,
+        10,
+        128,
+        RT_SCOPE_HOST,
+        IF_INDEX_LO,
+        &IPV6_LOOPBACK,
+        b"lo",
+        None,
+        Some((u32::MAX, u32::MAX)),
+    );
+}
+
+fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present && n.ip != 0 {
+        let pfx = ipv4_prefix_len(n.mask);
+        let net = (n.ip & n.mask).to_be_bytes();
+        let src = n.ip.to_be_bytes();
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            2,
+            pfx,
+            RTPROT_KERNEL,
+            RT_SCOPE_LINK,
+            RTN_UNICAST,
+            Some(&net),
+            None,
+            IF_INDEX_ETH,
+            Some(&src),
+        );
+        if n.gw != 0 {
+            let gw = n.gw.to_be_bytes();
+            let _ = nl_build_route(
+                out,
+                pos,
+                seq,
+                pid,
+                2,
+                0,
+                RTPROT_BOOT,
+                RT_SCOPE_UNIVERSE,
+                RTN_UNICAST,
+                None,
+                Some(&gw),
+                IF_INDEX_ETH,
+                None,
+            );
+        }
+    }
+    let lo4 = [127u8, 0, 0, 0];
+    let lo4_src = [127u8, 0, 0, 1];
+    let _ = nl_build_route(
+        out,
+        pos,
+        seq,
+        pid,
+        2,
+        8,
+        RTPROT_KERNEL,
+        RT_SCOPE_HOST,
+        RTN_LOCAL,
+        Some(&lo4),
+        None,
+        IF_INDEX_LO,
+        Some(&lo4_src),
+    );
+    if n.ipv6_ll_valid {
+        let mut pfx6 = [0u8; 16];
+        pfx6[0] = 0xfe;
+        pfx6[1] = 0x80;
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            64,
+            RTPROT_KERNEL,
+            RT_SCOPE_LINK,
+            RTN_UNICAST,
+            Some(&pfx6),
+            None,
+            IF_INDEX_ETH,
+            Some(&n.ipv6_ll),
+        );
+    }
+    if n.ipv6_global_valid && n.ipv6_prefix_valid {
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            n.ipv6_prefix_len,
+            RTPROT_RA,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            Some(&n.ipv6_prefix),
+            None,
+            IF_INDEX_ETH,
+            Some(&n.ipv6_global),
+        );
+    }
+    if n.ipv6_global_valid && ipv6_router_alive(n) {
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            0,
+            RTPROT_RA,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            None,
+            Some(&n.ipv6_router),
+            IF_INDEX_ETH,
+            None,
+        );
+    }
+    let _ = nl_build_route(
+        out,
+        pos,
+        seq,
+        pid,
+        10,
+        128,
+        RTPROT_KERNEL,
+        RT_SCOPE_HOST,
+        RTN_LOCAL,
+        Some(&IPV6_LOOPBACK),
+        None,
+        IF_INDEX_LO,
+        Some(&IPV6_LOOPBACK),
+    );
+}
+
+/// Build the reply for one or more netlink requests.  Returns the reply length
+/// and the number of request bytes consumed, or a negative errno.
+fn nl_build_replies(n: &NetState, req: &[u8], out: &mut [u8], sock_pid: u32) -> (i32, usize) {
+    let mut off = 0usize;
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while off + 16 <= req.len() && count < NETLINK_MAX_BATCH {
+        let len = nlr32(req, off) as usize;
+        let typ = nlr16(req, off + 4);
+        let flags = nlr16(req, off + 6);
+        let seq = nlr32(req, off + 8);
+        let req_pid = nlr32(req, off + 12);
+        let pid = if req_pid != 0 { req_pid } else { sock_pid };
+        if len < 16 || off + len > req.len() {
+            let err_req = &req[off..req.len().min(off + 16)];
+            let _ = nl_build_error(out, &mut pos, seq, pid, -22, err_req);
+            return (pos as i32, off);
+        }
+        let msg = &req[off..off + len];
+        let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+        match typ {
+            RTM_GETLINK => {
+                if dump {
+                    let limit = out.len().saturating_sub(32);
+                    nl_dump_links(n, &mut out[..limit], &mut pos, seq, pid);
+                    let _ = nl_build_done(out, &mut pos, seq, pid);
+                } else {
+                    let index = if len >= 32 { nlr32(msg, 20) } else { 0 };
+                    let ok = if index == IF_INDEX_ETH {
+                        if n.present {
+                            let mut one = [0u8; 256];
+                            let mut p = 0usize;
+                            let mut f = IFF_UP | IFF_BROADCAST;
+                            if n.link {
+                                f |= IFF_RUNNING;
+                            }
+                            let _ = nl_build_link(
+                                &mut one,
+                                &mut p,
+                                seq,
+                                pid,
+                                IF_INDEX_ETH,
+                                b"eth0",
+                                Some(&n.mac),
+                                IF_MTU_ETH,
+                                f,
+                                ARPHRD_ETHER,
+                                if n.link { 6 } else { 2 },
+                            );
+                            let _ = nl_append(out, &mut pos, &one[..p]);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if index == IF_INDEX_LO {
+                        let mut one = [0u8; 256];
+                        let mut p = 0usize;
+                        let _ = nl_build_link(
+                            &mut one,
+                            &mut p,
+                            seq,
+                            pid,
+                            IF_INDEX_LO,
+                            b"lo",
+                            None,
+                            IF_MTU_LO,
+                            IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
+                            ARPHRD_LOOPBACK,
+                            6,
+                        );
+                        let _ = nl_append(out, &mut pos, &one[..p]);
+                        true
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        let _ = nl_build_error(out, &mut pos, seq, pid, -19, msg);
+                    }
+                    if flags & NLM_F_ACK != 0 {
+                        let _ = nl_build_error(out, &mut pos, seq, pid, 0, msg);
+                    }
+                }
+            }
+            RTM_GETADDR if dump => {
+                let limit = out.len().saturating_sub(32);
+                nl_dump_addrs(n, &mut out[..limit], &mut pos, seq, pid);
+                let _ = nl_build_done(out, &mut pos, seq, pid);
+            }
+            RTM_GETROUTE if dump => {
+                let limit = out.len().saturating_sub(32);
+                nl_dump_routes(n, &mut out[..limit], &mut pos, seq, pid);
+                let _ = nl_build_done(out, &mut pos, seq, pid);
+            }
+            _ => {
+                let _ = nl_build_error(out, &mut pos, seq, pid, -95, msg);
+            }
+        }
+        off += (len + 3) & !3;
+        count += 1;
+    }
+    if pos == 0 {
+        let _ = nl_build_error(out, &mut pos, 0, sock_pid, -22, &[]);
+    }
+    (pos as i32, off)
+}
+
+/// Create an `AF_NETLINK`/`NETLINK_ROUTE` socket.  `proto` is `SOCK_RAW` or
+/// `SOCK_DGRAM`; both behave as datagram request/reply sockets here.
+pub fn netlink_open(proto: u8) -> Option<u8> {
+    if proto != SOCK_RAW && proto != SOCK_UDP {
+        return None;
+    }
+    with_net(|n| {
+        for i in 0..MAX_SOCKETS {
+            if !n.sockets[i].used {
+                let s = &mut n.sockets[i];
+                *s = Socket::empty();
+                s.used = true;
+                s.family = AF_NETLINK;
+                s.proto = proto;
+                s.state = SOCK_ESTABLISHED;
+                s.nl_pid = NETLINK_PID_BASE | (i as u32 + 1);
+                return Some(i as u8);
+            }
+        }
+        None
+    })
+}
+
+/// Bind a netlink socket.  A zero `pid` keeps the kernel-assigned port ID;
+/// a requested PID must be unique.  Multicast groups are not implemented, so
+/// only `groups == 0` is accepted.
+pub fn netlink_bind(id: u8, pid: u32, groups: u32) -> i32 {
+    if (id as usize) >= MAX_SOCKETS {
+        return -88; // ENOTSOCK
+    }
+    if groups != 0 {
+        return -22; // EINVAL
+    }
+    with_net(|n| {
+        let idx = id as usize;
+        if !n.sockets[idx].used || n.sockets[idx].family != AF_NETLINK {
+            return -88;
+        }
+        if n.sockets[idx].bound {
+            return -22;
+        }
+        if pid != 0 {
+            for (i, s) in n.sockets.iter().enumerate() {
+                if i != idx && s.used && s.family == AF_NETLINK && s.bound && s.nl_pid == pid {
+                    return -98; // EADDRINUSE
+                }
+            }
+            n.sockets[idx].nl_pid = pid;
+        }
+        n.sockets[idx].nl_groups = 0;
+        n.sockets[idx].bound = true;
+        0
+    })
+}
+
+/// `(pid, groups)` reported by getsockname.
+pub fn netlink_names(id: u8) -> Option<(u32, u32)> {
+    if (id as usize) >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if s.used && s.family == AF_NETLINK {
+            Some((if s.bound { s.nl_pid } else { 0 }, s.nl_groups))
+        } else {
+            None
+        }
+    })
+}
+
+/// Process one netlink request datagram and queue the bounded reply on the
+/// socket.  Returns bytes consumed or a negative errno.
+pub fn netlink_send(id: u8, data: &[u8]) -> i32 {
+    if (id as usize) >= MAX_SOCKETS || data.is_empty() {
+        return -22;
+    }
+    if data.len() > NETLINK_REQ_MAX {
+        return -90; // EMSGSIZE
+    }
+    with_net(|n| {
+        let idx = id as usize;
+        if !n.sockets[idx].used || n.sockets[idx].family != AF_NETLINK {
+            return -88;
+        }
+        if !n.sockets[idx].bound {
+            n.sockets[idx].bound = true;
+        }
+        let sock_pid = n.sockets[idx].nl_pid;
+        let mut out = [0u8; NETLINK_REPLY_MAX];
+        let (rlen, _used) = nl_build_replies(n, data, &mut out, sock_pid);
+        if rlen <= 0 {
+            return -22;
+        }
+        let s = &mut n.sockets[idx];
+        if (SOCK_RX - s.rx_count as usize) < rlen as usize {
+            return -105; // ENOBUFS: never split a netlink datagram
+        }
+        if push_rx(s, &out[..rlen as usize]) != rlen as usize {
+            return -105;
+        }
+        data.len() as i32
+    })
+}
+
+// ---------------------------------------------------------------------------
 // IPv6 self-test (guest probe; driven by the shell `ipv6selftest` command)
 // ---------------------------------------------------------------------------
 
@@ -4530,6 +6188,90 @@ fn st_report(name: &str, ok: bool, fails: &mut u32) {
     }
 }
 
+/// Print the live IPv6 interface, router and neighbour cache.  The external
+/// test parses these lines; they are diagnostics, not assertions, because a
+/// legitimate boot without an IPv6 router must still run `ipv6selftest`.
+fn ipv6_print_state() {
+    let (ll, llv, global, gv, prefix, plen, pv, router, rv) = with_net(|n| {
+        (
+            n.ipv6_ll,
+            n.ipv6_ll_valid,
+            n.ipv6_global,
+            n.ipv6_global_valid,
+            n.ipv6_prefix,
+            n.ipv6_prefix_len,
+            n.ipv6_prefix_valid,
+            n.ipv6_router,
+            n.ipv6_router_valid,
+        )
+    });
+    let mut a = [0u8; 64];
+    let mut b = [0u8; 64];
+    let mut c = [0u8; 64];
+    let mut d = [0u8; 64];
+    let an = if llv { ipv6_to_string(&ll, &mut a) } else { 0 };
+    let bn = if gv { ipv6_to_string(&global, &mut b) } else { 0 };
+    let cn = if pv { ipv6_to_string(&prefix, &mut c) } else { 0 };
+    let dn = if rv { ipv6_to_string(&router, &mut d) } else { 0 };
+    crate::kprintln!(
+        "IPV6-IFACE link-local={} global={} prefix={}/{} router={}",
+        if an > 0 { core::str::from_utf8(&a[..an]).unwrap_or("?") } else { "none" },
+        if bn > 0 { core::str::from_utf8(&b[..bn]).unwrap_or("?") } else { "none" },
+        if cn > 0 { core::str::from_utf8(&c[..cn]).unwrap_or("?") } else { "none" },
+        plen,
+        if dn > 0 { core::str::from_utf8(&d[..dn]).unwrap_or("?") } else { "none" }
+    );
+    let (rs, ra, ns, na, natx, dad) = with_net(|n| {
+        (
+            n.ndp_rs_tx,
+            n.ndp_ra_rx,
+            n.ndp_ns_tx,
+            n.ndp_na_rx,
+            n.ndp_na_tx,
+            n.ndp_dad_conflicts,
+        )
+    });
+    crate::kprintln!(
+        "IPV6-NDP-STATS rs_tx={} ra_rx={} ns_tx={} na_rx={} na_tx={} dad_conflicts={}",
+        rs,
+        ra,
+        ns,
+        na,
+        natx,
+        dad
+    );
+    let mut entries = [([0u8; 16], [0u8; 6], false); NDP_ENTRIES];
+    let count = ndp_snapshot(&mut entries);
+    for (ip, mac, router) in entries.iter().take(count) {
+        let mut e = [0u8; 64];
+        let en = ipv6_to_string(ip, &mut e);
+        crate::kprintln!(
+            "IPV6-NDP {} {} router={}",
+            core::str::from_utf8(&e[..en]).unwrap_or("?"),
+            mac_str(mac),
+            if *router { 1 } else { 0 }
+        );
+    }
+}
+
+fn mac_str(mac: &[u8; 6]) -> FmtMac<'_> {
+    FmtMac { mac }
+}
+
+struct FmtMac<'a> {
+    mac: &'a [u8; 6],
+}
+
+impl core::fmt::Display for FmtMac<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
+        )
+    }
+}
+
 fn st_socket_count() -> usize {
     with_net(|n| n.sockets.iter().filter(|s| s.used).count())
 }
@@ -4545,6 +6287,7 @@ pub fn ipv6_selftest() -> u32 {
     const TCP_L: u16 = 65402;
     const TCP_BAD: u16 = 65403;
     let mut fails = 0u32;
+    ipv6_print_state();
 
     let loopback = parse_ipv6("::1");
     st_report(
@@ -4772,6 +6515,7 @@ pub fn ipv6_selftest() -> u32 {
         st_socket_count() == 0,
         &mut fails,
     );
+    ipv6_print_state();
     fails
 }
 

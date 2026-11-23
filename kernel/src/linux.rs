@@ -18,11 +18,12 @@
 
 use crate::cpu;
 use crate::linux_abi::elf::{self, LoadPolicy, LoadSegment, PF_W, PF_X};
+use crate::linux_abi::namespace as nsabi;
 use crate::pmm;
 use crate::sched;
 use crate::sched::fdtable;
 use crate::vmm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Fallible replacement for `vec![0u8; len]`.  A user can request large
 /// buffers; under PMM pressure the infallible macro calls the alloc error
@@ -116,8 +117,11 @@ const ECONNREFUSED: i32 = -111;
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
+const AF_NETLINK: u64 = 16;
+const NETLINK_ROUTE: u64 = 0;
 const SOCK_STREAM: u8 = 1;
 const SOCK_DGRAM: u8 = 2;
+const SOCK_RAW: u8 = 3;
 const ENETDOWN: i32 = -100;
 const SOL_SOCKET: u64 = 1;
 const SOCK_NONBLOCK: u64 = 0x800;
@@ -125,6 +129,11 @@ const SOCK_CLOEXEC: u64 = 0x80000;
 const MAP_SHARED: u64 = 0x01;
 
 const RLIMIT_NOFILE: u64 = 7;
+
+/// Synthetic `nsfs` descriptor kind.  It uses an unused `OpenFile.kind` byte;
+/// read/write/poll treat it like other non-data descriptors, and `setns`
+/// decodes the namespace kind/id from `OpenFile.pipe`.
+const FD_NS: u8 = 0x22;
 
 fn fd_err(err: fdtable::FdError) -> i64 {
     use fdtable::FdError;
@@ -1049,6 +1058,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
         // Anonymous mmap grows down from the high arena; thread stacks and
         // TLS blocks fit comfortably there.
@@ -1132,6 +1142,7 @@ unsafe fn create_linux_task(
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
         (*t).mmap_next = HIGH_END;
@@ -1310,6 +1321,7 @@ pub unsafe fn spawn_dynamic_ex(
         None => { cpu::restore_flags(flags); address_space_release(pml4); return Err(ENOMEM); }
     };
     sched::set_abi(pid, ABI_LINUX);
+    ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
         (*t).mmap_next = HIGH_END;
         (*t).mm_held = 1;
@@ -1881,6 +1893,9 @@ unsafe fn net_send_fd(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     if copy_from_user(pml4, ptr, &mut data).is_err() {
         return EFAULT as i64;
     }
+    if crate::net::socket_family(id) == Some(crate::net::AF_NETLINK) {
+        return crate::net::netlink_send(id, &data) as i64;
+    }
     let n = crate::net::socket_send(id, &data);
     if n == 0 {
         EPIPE as i64
@@ -2319,77 +2334,184 @@ struct Vma {
     kind: u8, pml4: u64,
     start: u64, end: u64, file_off: u64, size: u64, node: u16,
 }
-const VMA_MAX: usize = 4096;
-static mut VMAS: [Vma; VMA_MAX] = [Vma { used: false, readable: false,
-    writable: false, exec: false, shared: false, kind: 0,
-    pml4: 0, start: 0, end: 0, file_off: 0, size: 0, node: 0 }; VMA_MAX];
+/// Per-address-space VMA metadata, heap-backed and sorted by `start`.
+///
+/// The old design used one machine-wide `[Vma; 4096]`; a single Firefox
+/// content process with ~4000 mappings then exhausted it and `fork` failed
+/// before the child could clone the table.  Each address space now owns its
+/// own growable vector, so the limit is per process (the Linux
+/// `vm.max_map_count` scale, 65530) instead of machine-wide, and a fork only
+/// needs heap for its child table.  `vma_clear` drops the vector together
+/// with the last address-space reference, so process churn cannot leak VMA
+/// metadata.  The vector is kept sorted and non-overlapping so a fault
+/// lookup is a binary search rather than a machine-wide linear scan.
+const VMA_MAX_PER_SPACE: usize = 65530;
 
-unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) {
-    for i in 0..VMA_MAX {
-        if !VMAS[i].used || VMAS[i].pml4 != pml4 { continue; }
-        let old = VMAS[i];
-        if old.end <= start || old.start >= end { continue; }
-        if old.start < start && old.end > end {
-            VMAS[i].end = start;
-            let suffix = Vma { start: end, end: old.end,
-                file_off: old.file_off + (end - old.start), ..old };
-            for j in 0..VMA_MAX { if !VMAS[j].used { VMAS[j] = suffix; break; } }
-        } else if old.start < start { VMAS[i].end = start; }
-        else if old.end > end {
-            VMAS[i].start = end;
-            VMAS[i].file_off = old.file_off + (end - old.start);
-        } else { VMAS[i].used = false; }
-    }
+struct VmaSpace {
+    pml4: u64,
+    vmas: alloc::vec::Vec<Vma>,
 }
-unsafe fn vma_add(v: Vma) -> bool {
-    let mut used = 0usize;
-    for i in 0..VMA_MAX { if VMAS[i].used { used += 1; } }
-    if used >= VMA_MAX {
-        crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
-        return false;
+
+static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+static mut VMA_SPACES: alloc::vec::Vec<VmaSpace> = alloc::vec::Vec::new();
+
+impl VmaSpace {
+    fn find(&self, va: u64) -> Option<Vma> {
+        let i = self.vmas.partition_point(|v| v.start <= va);
+        if i == 0 { return None; }
+        let v = self.vmas[i - 1];
+        if va < v.end { Some(v) } else { None }
     }
-    vma_remove_range(v.pml4, v.start, v.end);
-    for i in 0..VMA_MAX {
-        if !VMAS[i].used { VMAS[i] = v; VMAS[i].used = true; return true; }
-    }
-    crate::kprintln!("linux: VMA table full ({} entries)", VMA_MAX);
-    false
-}
-unsafe fn vma_clone(src: u64, dst: u64) -> bool {
-    vma_clear(dst);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used || v.pml4 != src { continue; }
-        let mut nv = v; nv.pml4 = dst;
-        let mut placed = false;
-        for j in 0..VMA_MAX {
-            if !VMAS[j].used { VMAS[j] = nv; placed = true; break; }
+
+    /// Remove `[start, end)` from this space, splitting an enclosing VMA in
+    /// two.  Capacity for splits is reserved before any mutation so an
+    /// allocation failure leaves the table intact.
+    fn remove_range(&mut self, start: u64, end: u64) -> bool {
+        if end <= start { return true; }
+        let mut splits = 0usize;
+        for v in self.vmas.iter() {
+            if v.start < start && v.end > end { splits += 1; }
         }
-        if !placed {
-            crate::kprintln!("linux: fork VMA table full ({} entries)", VMA_MAX);
+        if splits != 0 && self.vmas.try_reserve(splits).is_err() {
             return false;
         }
+        let mut i = 0usize;
+        while i < self.vmas.len() {
+            let old = self.vmas[i];
+            if old.end <= start || old.start >= end { i += 1; continue; }
+            if old.start < start && old.end > end {
+                self.vmas[i].end = start;
+                let suffix = Vma { start: end, end: old.end,
+                    file_off: old.file_off + (end - old.start), ..old };
+                self.vmas.insert(i + 1, suffix);
+                i += 2;
+            } else if old.start < start {
+                self.vmas[i].end = start;
+                i += 1;
+            } else if old.end > end {
+                self.vmas[i].start = end;
+                self.vmas[i].file_off = old.file_off + (end - old.start);
+                i += 1;
+            } else {
+                self.vmas.remove(i);
+            }
+        }
+        true
     }
-    true
+
+    fn insert(&mut self, v: Vma) -> bool {
+        if self.vmas.len() >= VMA_MAX_PER_SPACE {
+            crate::kprintln!("linux: VMA per-process limit ({} entries)", VMA_MAX_PER_SPACE);
+            return false;
+        }
+        if self.vmas.try_reserve(1).is_err() {
+            crate::kprintln!("linux: VMA metadata ENOMEM");
+            return false;
+        }
+        let i = self.vmas.partition_point(|x| x.start < v.start);
+        self.vmas.insert(i, v);
+        true
+    }
 }
-unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if v.used && v.pml4 == pml4 && va >= v.start && va < v.end { return Some(v); }
+
+unsafe fn vma_space_pos(pml4: u64) -> Option<usize> {
+    for (i, s) in VMA_SPACES.iter().enumerate() {
+        if s.pml4 == pml4 { return Some(i); }
     }
     None
 }
-unsafe fn vma_clear(pml4: u64) {
-    for i in 0..VMA_MAX { if VMAS[i].pml4 == pml4 { VMAS[i].used = false; } }
+
+/// Find or create the VMA vector for an address space.  Called while the VMA
+/// lock is held.
+unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
+    if let Some(i) = vma_space_pos(pml4) { return Some(i); }
+    if VMA_SPACES.try_reserve(1).is_err() {
+        crate::kprintln!("linux: VMA space table ENOMEM");
+        return None;
+    }
+    VMA_SPACES.push(VmaSpace { pml4, vmas: alloc::vec::Vec::new() });
+    Some(VMA_SPACES.len() - 1)
 }
+
+unsafe fn vma_remove_range(pml4: u64, start: u64, end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return true; };
+    let ok = VMA_SPACES[si].remove_range(start, end);
+    if !ok { crate::kprintln!("linux: VMA split ENOMEM"); }
+    ok
+}
+
+unsafe fn vma_add(v: Vma) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_ensure(v.pml4) else { return false; };
+    if !VMA_SPACES[si].remove_range(v.start, v.end) { return false; }
+    VMA_SPACES[si].insert(v)
+}
+
+unsafe fn vma_clone(src: u64, dst: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    // A freshly built PML4 has no table; tolerate a stale one from a reused
+    // physical address by replacing it wholesale.
+    if let Some(si) = vma_space_pos(dst) { VMA_SPACES.swap_remove(si); }
+    let Some(source) = vma_space_pos(src) else { return true; };
+    let n = VMA_SPACES[source].vmas.len();
+    if VMA_SPACES.try_reserve(1).is_err() { return false; }
+    let mut nv: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    if nv.try_reserve_exact(n).is_err() {
+        crate::kprintln!("linux: fork VMA metadata ENOMEM ({} entries)", n);
+        return false;
+    }
+    nv.extend_from_slice(VMA_SPACES[source].vmas.as_slice());
+    for v in nv.iter_mut() { v.pml4 = dst; }
+    VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv });
+    true
+}
+
+unsafe fn vma_find(pml4: u64, va: u64) -> Option<Vma> {
+    let _g = VMA_LOCK.lock();
+    let si = vma_space_pos(pml4)?;
+    VMA_SPACES[si].find(va)
+}
+
+unsafe fn vma_clear(pml4: u64) {
+    let _g = VMA_LOCK.lock();
+    if let Some(si) = vma_space_pos(pml4) { VMA_SPACES.swap_remove(si); }
+}
+
+/// Extend the exact VMA `[start, old_end)` to `new_end`.  Used by an
+/// in-place `mremap` grow; the caller has already proved the tail is free.
+unsafe fn vma_extend(pml4: u64, start: u64, old_end: u64, new_end: u64) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return false; };
+    let vmas = &mut VMA_SPACES[si].vmas;
+    let i = vmas.partition_point(|v| v.start < start);
+    if i < vmas.len() && vmas[i].start == start && vmas[i].end == old_end {
+        vmas[i].end = new_end;
+        true
+    } else {
+        false
+    }
+}
+
 unsafe fn vma_set_prot(
     pml4: u64, start: u64, end: u64, readable: bool, writable: bool, exec: bool,
-) {
-    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::with_capacity(VMA_MAX);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used { continue; }
-        if v.pml4 != pml4 || v.end <= start || v.start >= end { out.push(v); continue; }
+) -> bool {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return true; };
+    let old_len = VMA_SPACES[si].vmas.len();
+    let mut overlaps = 0usize;
+    for v in VMA_SPACES[si].vmas.iter() {
+        if v.end > start && v.start < end { overlaps += 1; }
+    }
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    if out.try_reserve_exact(old_len + overlaps * 2).is_err() {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < old_len {
+        let v = VMA_SPACES[si].vmas[i];
+        i += 1;
+        if v.end <= start || v.start >= end { out.push(v); continue; }
         let ov_start = v.start.max(start);
         let ov_end = v.end.min(end);
         let mut mid = v;
@@ -2412,12 +2534,31 @@ unsafe fn vma_set_prot(
             out.push(right);
         }
     }
-    if out.len() > VMA_MAX {
-        crate::kprintln!("linux: VMA overflow in mprotect: {}", out.len());
-        out.truncate(VMA_MAX);
+    if out.len() > VMA_MAX_PER_SPACE {
+        crate::kprintln!("linux: VMA per-process limit in mprotect: {}", out.len());
+        return false;
     }
-    for (i, v) in out.iter().enumerate() { VMAS[i] = *v; }
-    for i in out.len()..VMA_MAX { VMAS[i].used = false; }
+    VMA_SPACES[si].vmas = out;
+    true
+}
+
+/// Copy one address space's VMAs for `/proc`/diagnostics without holding the
+/// VMA lock while formatting (a large maps file must not keep IRQs off).
+unsafe fn vma_snapshot(pml4: u64) -> alloc::vec::Vec<Vma> {
+    let _g = VMA_LOCK.lock();
+    let mut out: alloc::vec::Vec<Vma> = alloc::vec::Vec::new();
+    let Some(si) = vma_space_pos(pml4) else { return out; };
+    let n = VMA_SPACES[si].vmas.len();
+    if out.try_reserve_exact(n).is_err() { return alloc::vec::Vec::new(); }
+    out.extend_from_slice(VMA_SPACES[si].vmas.as_slice());
+    out
+}
+
+unsafe fn vma_total_count() -> usize {
+    let _g = VMA_LOCK.lock();
+    let mut n = 0usize;
+    for s in VMA_SPACES.iter() { n += s.vmas.len(); }
+    n
 }
 
 unsafe fn vma_read_page(v: &Vma, page: u64, pa: u64) -> bool {
@@ -2608,13 +2749,13 @@ pub unsafe fn dump_fault_context(va: u64) {
         core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(LINUX_EXE_PATH) as *const u8, LINUX_EXE_PATH_LEN)).unwrap_or("?")
     } else { "?" };
     let pml4 = (*t).pml4;
-    let mut n_own = 0usize;
-    let mut n_all = 0usize;
-    for i in 0..VMA_MAX { if VMAS[i].used { n_all += 1; if VMAS[i].pml4 == pml4 { n_own += 1; } } }
+    let snapshot = vma_snapshot(pml4);
+    let n_own = snapshot.len();
+    let n_all = vma_total_count();
     crate::kprintln!("linux: fault task pid={} tgid={} comm={} exe={} vmas={}/{}", (*t).id, (*t).tgid, comm, exe, n_own, n_all);
-    for i in 0..VMA_MAX {
-        let v = VMAS[i];
-        if !v.used || v.pml4 != pml4 || va < v.start || va >= v.end { continue; }
+    for (i, v) in snapshot.iter().enumerate() {
+        let v = *v;
+        if va < v.start || va >= v.end { continue; }
         let mut pb = [0u8; 192];
         let n = if v.kind == VMA_FILE { crate::vfs::path_string(v.node, &mut pb) } else { 0 };
         let path = if v.kind == VMA_FILE {
@@ -2717,7 +2858,9 @@ fn sys_mprotect_inner(r: &LinuxRegs) -> i64 {
         // VMA permissions drive demand paging and fork clones.  A PROT_NONE
         // reservation later mprotect'ed to R/RX must not leave a stale
         // non-executable VMA behind, or a fork child faults on first fetch.
-        vma_set_prot(pml4, addr, end, readable, writable, exec);
+        if !vma_set_prot(pml4, addr, end, readable, writable, exec) {
+            return ENOMEM as i64;
+        }
         let mut va = addr;
         while va < end {
             if let Some(pte) = user_pte_ptr(pml4, va) {
@@ -3239,17 +3382,9 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
                 // Extend the reservation only.  The new tail faults zero for
                 // anonymous memory or re-reads the file for a private file
                 // mapping; no physical page is allocated here.
-                let mut done = false;
-                for i in 0..VMA_MAX {
-                    if VMAS[i].used && VMAS[i].pml4 == pml4
-                        && VMAS[i].start == v.start && VMAS[i].end == v.end
-                    {
-                        VMAS[i].end = grow_end;
-                        done = true;
-                        break;
-                    }
+                if !vma_extend(pml4, v.start, v.end, grow_end) {
+                    return ENOMEM as i64;
                 }
-                if !done { return ENOMEM as i64; }
             } else {
                 // Legacy non-VMA memory (stack/brk): keep the old eager path.
                 let pte = vmm::walk(pml4, src_start);
@@ -3349,21 +3484,10 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
         if new_len < old_len {
             mm_unmap_pages(pml4, move_end, src_end);
         }
-        if let Some(v) = vma_src {
-            // A move may consume only a prefix; leave the tail's VMA.
-            for i in 0..VMA_MAX {
-                if VMAS[i].used && VMAS[i].pml4 == pml4
-                    && VMAS[i].start == v.start && VMAS[i].end == v.end
-                {
-                    if v.end > src_end {
-                        VMAS[i].start = src_end;
-                        VMAS[i].file_off += src_end - v.start;
-                    } else {
-                        VMAS[i].used = false;
-                    }
-                    break;
-                }
-            }
+        if vma_src.is_some() {
+            // A move may consume only a prefix; removing the moved source
+            // range trims the tail (with its file offset) or drops it.
+            let _ = vma_remove_range(pml4, src_start, src_end);
         }
         if vma_src.is_none() && new_len > old_len {
             let pte = vmm::walk(pml4, dst);
@@ -3726,6 +3850,11 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
             };
         }
         return ENOENT as i64;
+    }
+    if path.starts_with("/proc/") {
+        if let Some(ret) = unsafe { ns_open_file(path.as_bytes(), flags) } {
+            return ret;
+        }
     }
     if let Some(ret) = open_proc_file(pml4, path, flags) { return ret; }
     if path == "/dev/ptmx" || path == "/dev/pts/ptmx" {
@@ -4577,10 +4706,12 @@ pub(crate) fn proc_exe_path() -> &'static [u8] {
 pub(crate) fn proc_vm_size(pml4: u64) -> u64 {
     let mut total = 0u64;
     unsafe {
-        for i in 0..VMA_MAX {
-            let v = VMAS[i];
-            if v.used && v.pml4 == pml4 && v.end > v.start {
-                total = total.saturating_add(v.end - v.start);
+        let _g = VMA_LOCK.lock();
+        if let Some(si) = vma_space_pos(pml4) {
+            for v in VMA_SPACES[si].vmas.iter() {
+                if v.end > v.start {
+                    total = total.saturating_add(v.end - v.start);
+                }
             }
         }
     }
@@ -4610,61 +4741,49 @@ pub(crate) fn proc_emit_maps(
             HIGH_END - 0x1000
         ));
     }
-    // Report the tracked VMAs in address order.  This is not a page-cache or
-    // reverse-map walk: it is the same bounded table the fault path uses,
-    // which keeps `/proc/self/maps` coherent with demand paging.
-    let mut order = [0u16; VMA_MAX];
-    let mut n = 0usize;
-    unsafe {
-        for i in 0..VMA_MAX {
-            let v = VMAS[i];
-            if !v.used || v.pml4 != pml4 {
-                continue;
-            }
-            // The synthetic [stack] line above is authoritative and glibc
-            // relies on its exact location.
-            if linux_mm
-                && v.start == STACK_MAP_BASE
-                && v.end == STACK_MAP_BASE + STACK_SIZE
-            {
-                continue;
-            }
-            order[n] = i as u16;
-            n += 1;
+    // Report the tracked VMAs in address order.  The per-space vector is
+    // already sorted; snapshot it under the VMA lock and format outside the
+    // lock so a 65530-entry maps file does not keep interrupts disabled.
+    let snapshot = unsafe { vma_snapshot(pml4) };
+    for v in snapshot.iter() {
+        let v = *v;
+        // The synthetic [stack] line above is authoritative and glibc
+        // relies on its exact location.
+        if linux_mm
+            && v.start == STACK_MAP_BASE
+            && v.end == STACK_MAP_BASE + STACK_SIZE
+        {
+            continue;
         }
-        order[..n].sort_unstable_by_key(|&i| unsafe { VMAS[i as usize].start });
-        for &i in order[..n].iter() {
-            let v = VMAS[i as usize];
-            // Stop formatting once the caller's fixed response buffer is
-            // full; the read loop resumes at this logical stream offset.
-            if out.is_full() {
-                break;
-            }
-            let r = if v.readable { 'r' } else { '-' };
-            let w = if v.writable { 'w' } else { '-' };
-            let x = if v.exec { 'x' } else { '-' };
-            let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
-            let mut pb = [0u8; 192];
-            let name: &str = if v.kind == VMA_FILE {
-                let n = crate::vfs::path_string(v.node, &mut pb);
-                core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
-            } else if v.kind == VMA_MEMFD {
-                "[memfd]"
-            } else if v.kind == VMA_ANON_SHARED {
-                "[anon-shared]"
-            } else {
-                "[anon]"
-            };
-            let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
-                v.file_off
-            } else {
-                0
-            };
-            out.line(format_args!(
-                "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
-                v.start, v.end, r, w, x, p, off, name
-            ));
+        // Stop formatting once the caller's fixed response buffer is
+        // full; the read loop resumes at this logical stream offset.
+        if out.is_full() {
+            break;
         }
+        let r = if v.readable { 'r' } else { '-' };
+        let w = if v.writable { 'w' } else { '-' };
+        let x = if v.exec { 'x' } else { '-' };
+        let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
+        let mut pb = [0u8; 192];
+        let name: &str = if v.kind == VMA_FILE {
+            let n = crate::vfs::path_string(v.node, &mut pb);
+            core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
+        } else if v.kind == VMA_MEMFD {
+            "[memfd]"
+        } else if v.kind == VMA_ANON_SHARED {
+            "[anon-shared]"
+        } else {
+            "[anon]"
+        };
+        let off = if v.kind == VMA_FILE || v.kind == VMA_MEMFD {
+            v.file_off
+        } else {
+            0
+        };
+        out.line(format_args!(
+            "{:x}-{:x} {}{}{}{} {:08x} 00:00 0 {}\n",
+            v.start, v.end, r, w, x, p, off, name
+        ));
     }
 }
 
@@ -4740,6 +4859,19 @@ fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size:
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
     let n = match unsafe { read_at_path(pml4, dirfd, path_ptr, &mut raw) } { Ok(n)=>n, Err(e)=>return e as i64 };
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else { return EINVAL as i64; };
+    if path.starts_with("/proc/") {
+        let mut nst = [0u8; 64];
+        if let Some(len) = unsafe { ns_readlink(path.as_bytes(), &mut nst) } {
+            if size == 0 {
+                return EINVAL as i64;
+            }
+            let copy = len.min(size as usize);
+            if unsafe { write_user(pml4, buf_ptr, &nst[..copy]) }.is_err() {
+                return EFAULT as i64;
+            }
+            return copy as i64;
+        }
+    }
     if crate::procfs::is_proc_path(path) {
         let Some(entry) = crate::procfs::resolve(path) else {
             return ENOENT as i64;
@@ -4872,9 +5004,22 @@ fn sys_stat_path(r: &LinuxRegs) -> i64 {
 
 fn sys_uname(r: &LinuxRegs) -> i64 {
     let mut buf = [0u8; 6 * 65];
-    let fields: [&[u8]; 6] = [b"Linux", b"ferrum", b"0.1.0", b"FerrumOS", b"x86_64", b"(none)"];
+    let mut node = [0u8; 65];
+    let mut domain = [0u8; 65];
+    unsafe {
+        ns_uname_nodename(&mut node);
+        ns_uname_domain(&mut domain);
+    }
+    let fields: [&[u8]; 6] = [
+        b"Linux",
+        &node,
+        b"0.1.0",
+        b"FerrumOS",
+        b"x86_64",
+        &domain,
+    ];
     for (i, f) in fields.iter().enumerate() {
-        let n = f.len().min(64);
+        let n = f.iter().position(|&b| b == 0).unwrap_or(f.len()).min(64);
         buf[i * 65..i * 65 + n].copy_from_slice(&f[..n]);
     }
     let pml4 = unsafe { (*sched::current()).pml4 };
@@ -6086,7 +6231,7 @@ fn sys_lseek(r: &LinuxRegs) -> i64 {
 fn sys_getcwd(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut buf = [0u8; LINUX_PATH_MAX];
-    let n = unsafe {
+    let mut n = unsafe {
         let t = sched::current();
         if t.is_null() {
             return EBADF as i64;
@@ -6110,6 +6255,14 @@ fn sys_getcwd(r: &LinuxRegs) -> i64 {
             }
         }
     };
+    if n > 0 {
+        let mut rev = [0u8; LINUX_PATH_MAX];
+        let rn = unsafe { ns_reverse_path(&buf[..n], &mut rev) };
+        if rn > 0 {
+            buf[..rn].copy_from_slice(&rev[..rn]);
+            n = rn;
+        }
+    }
     if (r.rsi as usize) < n + 1 {
         return ERANGE as i64;
     }
@@ -6750,6 +6903,26 @@ unsafe fn install_sock(id: u8, nonblock: bool, cloexec: bool) -> i64 {
 }
 
 fn sys_socket(r: &LinuxRegs) -> i64 {
+    if r.rdi == AF_NETLINK {
+        if r.rdx != NETLINK_ROUTE {
+            return EPROTONOSUPPORT as i64;
+        }
+        let base = (r.rsi & 0xf) as u8;
+        if base != SOCK_RAW && base != SOCK_DGRAM {
+            return EINVAL as i64;
+        }
+        let known = SOCK_NONBLOCK | SOCK_CLOEXEC;
+        if r.rsi & !(0xf | known) != 0 {
+            return EINVAL as i64;
+        }
+        let nb = r.rsi & SOCK_NONBLOCK != 0;
+        let ce = r.rsi & SOCK_CLOEXEC != 0;
+        let Some(id) = crate::net::netlink_open(base) else {
+            return ENOMEM as i64;
+        };
+        let status = if nb { fdtable::O_NONBLOCK } else { 0 };
+        return unsafe { install_kind(crate::net::FD_SOCKET, id, 0, status, ce) };
+    }
     let Ok((t, nb, ce)) = socket_type(r.rsi) else { return EINVAL as i64 };
     if r.rdi == AF_UNIX {
         if r.rdx != 0 {
@@ -6976,6 +7149,51 @@ unsafe fn inet6_sockaddr_out(
     Ok(())
 }
 
+/// Parse a Linux `sockaddr_nl` (12 bytes).  The route socket accepts a zero
+/// PID (kernel-assigned) and zero multicast groups only.
+unsafe fn netlink_sockaddr(pml4: u64, ptr: u64, len: u64) -> Result<(u32, u32), i32> {
+    if ptr == 0 || len < 12 {
+        return Err(EINVAL);
+    }
+    let mut b = [0u8; 12];
+    copy_from_user(pml4, ptr, &mut b)?;
+    if u16::from_le_bytes([b[0], b[1]]) != AF_NETLINK as u16 {
+        return Err(EAFNOSUPPORT);
+    }
+    let pid = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    let groups = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+    Ok((pid, groups))
+}
+
+unsafe fn netlink_sockaddr_out(
+    pml4: u64,
+    ptr: u64,
+    lenptr: u64,
+    pid: u32,
+    groups: u32,
+) -> Result<(), i32> {
+    let mut b = [0u8; 12];
+    b[0..2].copy_from_slice(&(AF_NETLINK as u16).to_le_bytes());
+    b[4..8].copy_from_slice(&pid.to_le_bytes());
+    b[8..12].copy_from_slice(&groups.to_le_bytes());
+    let actual = 12u32;
+    if lenptr != 0 {
+        let mut capb = [0u8; 4];
+        copy_from_user(pml4, lenptr, &mut capb)?;
+        let cap = u32::from_le_bytes(capb) as usize;
+        if ptr != 0 {
+            let n = cap.min(12);
+            if n > 0 {
+                write_user(pml4, ptr, &b[..n])?;
+            }
+        }
+        write_user(pml4, lenptr, &actual.to_le_bytes())?;
+    } else if ptr != 0 {
+        write_user(pml4, ptr, &b)?;
+    }
+    Ok(())
+}
+
 unsafe fn sockaddr_in(pml4: u64, ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, i32> {
     if ptr == 0 || len < 2 || len > 110 {
         return Err(EINVAL);
@@ -7051,7 +7269,12 @@ fn sys_bind(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let pml4 = (*sched::current()).pml4;
             let id = (*open).pipe;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                match netlink_sockaddr(pml4, r.rsi, r.rdx) {
+                    Ok((pid, groups)) => crate::net::netlink_bind(id, pid, groups) as i64,
+                    Err(e) => e as i64,
+                }
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match inet6_sockaddr(pml4, r.rsi, r.rdx, true) {
                     Ok((addr, port)) => crate::net::socket_bind_v6(id, &addr, port) as i64,
                     Err(e) => e as i64,
@@ -7279,7 +7502,17 @@ fn sys_getsockname(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let id = (*open).pipe;
             let pml4 = (*sched::current()).pml4;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                match crate::net::netlink_names(id) {
+                    Some((pid, groups)) => {
+                        match netlink_sockaddr_out(pml4, r.rsi, r.rdx, pid, groups) {
+                            Ok(()) => 0,
+                            Err(e) => e as i64,
+                        }
+                    }
+                    None => EBADF as i64,
+                }
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match crate::net::socket_names_v6(id) {
                     Some((lip, lp, _, _)) => match inet6_sockaddr_out(pml4, r.rsi, r.rdx, &lip, lp) {
                         Ok(()) => 0,
@@ -7324,7 +7557,9 @@ fn sys_getpeername(r: &LinuxRegs) -> i64 {
         if (*open).kind == crate::net::FD_SOCKET {
             let id = (*open).pipe;
             let pml4 = (*sched::current()).pml4;
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                ENOTCONN as i64
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 match crate::net::socket_names_v6(id) {
                     Some((_, _, rip, rp)) if rip != [0u8; 16] && rp != 0 => {
                         match inet6_sockaddr_out(pml4, r.rsi, r.rdx, &rip, rp) {
@@ -7396,6 +7631,26 @@ fn sys_sendto(r: &LinuxRegs) -> i64 {
     if unsafe { (*open).kind == crate::net::FD_SOCKET } {
         let pml4 = unsafe { (*sched::current()).pml4 };
         let id = unsafe { (*open).pipe };
+        if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+            if r.r8 != 0 {
+                if let Err(e) = unsafe { netlink_sockaddr(pml4, r.r8, r.r9) } {
+                    unsafe { fdtable::open_put(open) };
+                    return e as i64;
+                }
+            }
+            if r.rdx as usize > 8192 {
+                unsafe { fdtable::open_put(open) };
+                return EMSGSIZE as i64;
+            }
+            let mut data = alloc::vec![0u8; r.rdx as usize];
+            if unsafe { copy_from_user(pml4, r.rsi, &mut data) }.is_err() {
+                unsafe { fdtable::open_put(open) };
+                return EFAULT as i64;
+            }
+            let ret = crate::net::netlink_send(id, &data) as i64;
+            unsafe { fdtable::open_put(open) };
+            return ret;
+        }
         let proto = crate::net::socket_proto(id);
         let is_v6 = crate::net::socket_family(id) == Some(AF_INET6 as u8);
         if r.r8 != 0 {
@@ -7530,7 +7785,9 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
         };
         let n = unsafe { net_recv_fd(id, pml4, r.rsi, r.rdx as usize, nb) };
         if n >= 0 && r.r8 != 0 {
-            if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                let _ = unsafe { netlink_sockaddr_out(pml4, r.r8, r.r9, 0, 0) };
+            } else if crate::net::socket_family(id) == Some(AF_INET6 as u8) {
                 let src6 = crate::net::socket_last_sender_v6(id).or_else(|| {
                     crate::net::socket_names_v6(id).and_then(|(_, _, rip, rp)| {
                         if rip != [0u8; 16] && rp != 0 {
@@ -8223,6 +8480,8 @@ fn sys_getsockopt(r: &LinuxRegs) -> i64 {
                 SO_TYPE => {
                     let t = if proto == Some(crate::net::SOCK_TCP) {
                         SOCK_STREAM as i32
+                    } else if proto == Some(crate::net::SOCK_RAW) {
+                        SOCK_RAW as i32
                     } else {
                         SOCK_DGRAM as i32
                     };
@@ -8824,6 +9083,395 @@ fn sys_timerfd_gettime(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// POSIX timers (timer_create/settime/gettime/getoverrun/delete)
+// ---------------------------------------------------------------------------
+
+const POSIX_TIMER_MAX: usize = 16;
+const TIMER_ABSTIME: u32 = 1;
+const SIGEV_SIGNAL: u32 = 0;
+const SIGEV_NONE: u32 = 1;
+
+#[derive(Clone, Copy)]
+struct PosixTimer {
+    used: bool,
+    owner: u32,
+    group_gen: u32,
+    id_gen: u32,
+    clockid: u32,
+    signo: u32,
+    notify: u8,
+    _pad: [u8; 3],
+    interval_ns: u64,
+    next_ns: u64,
+    overrun: i32,
+}
+
+impl PosixTimer {
+    const fn new() -> Self {
+        PosixTimer {
+            used: false,
+            owner: 0,
+            group_gen: 0,
+            id_gen: 0,
+            clockid: 0,
+            signo: 0,
+            notify: 0,
+            _pad: [0; 3],
+            interval_ns: 0,
+            next_ns: 0,
+            overrun: 0,
+        }
+    }
+}
+
+static mut POSIX_TIMERS: [PosixTimer; POSIX_TIMER_MAX] =
+    [const { PosixTimer::new() }; POSIX_TIMER_MAX];
+static mut POSIX_TIMER_GEN: u32 = 1;
+
+fn posix_clock_ms(clockid: u64) -> Option<u64> {
+    match clockid {
+        // CLOCK_REALTIME / REALTIME_COARSE / REALTIME_ALARM
+        0 | 5 | 8 => Some(crate::rtc::unix_ms()),
+        // CLOCK_MONOTONIC / MONOTONIC_RAW / MONOTONIC_COARSE / BOOTTIME /
+        // BOOTTIME_ALARM all use the PIT uptime base.
+        1 | 4 | 6 | 7 | 9 => Some(crate::pit::uptime_ms()),
+        // CLOCK_PROCESS_CPUTIME_ID / CLOCK_THREAD_CPUTIME_ID need per-task
+        // CPU accounting, which the PIT tick does not provide.
+        _ => None,
+    }
+}
+
+unsafe fn posix_timer_reclaim() {
+    for i in 0..POSIX_TIMER_MAX {
+        let t = &mut POSIX_TIMERS[i];
+        if !t.used {
+            continue;
+        }
+        let alive = match sched::task_mut(t.owner) {
+            Some(p) => (*p).used != 0 && (*p).group_gen == t.group_gen,
+            None => false,
+        };
+        if !alive {
+            POSIX_TIMERS[i] = PosixTimer::new();
+        }
+    }
+}
+
+unsafe fn timer_owner() -> (u32, u32) {
+    let cur = sched::current();
+    let tgid = (*cur).tgid;
+    let leader = sched::task_mut(tgid).unwrap_or(cur);
+    ((*leader).tgid, (*leader).group_gen)
+}
+
+fn timer_id(slot: usize, gen: u32) -> u64 {
+    ((gen as u64 & 0xffff) << 16) | (slot as u64 + 1)
+}
+
+unsafe fn timer_lookup(id: u64, owner: u32, group_gen: u32) -> Option<usize> {
+    let slot = (id & 0xffff) as usize;
+    if slot == 0 || slot > POSIX_TIMER_MAX {
+        return None;
+    }
+    let i = slot - 1;
+    let t = &POSIX_TIMERS[i];
+    if t.used
+        && t.owner == owner
+        && t.group_gen == group_gen
+        && t.id_gen == ((id >> 16) as u32 & 0xffff)
+    {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+unsafe fn read_timespec_ns_user(pml4: u64, p: u64) -> Result<u64, i32> {
+    let mut b = [0u8; 16];
+    copy_from_user(pml4, p, &mut b)?;
+    let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    Ok((sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(nsec as u64))
+}
+
+unsafe fn write_itimerspec_user(
+    pml4: u64,
+    p: u64,
+    interval_ns: u64,
+    remaining_ns: u64,
+) -> Result<(), i32> {
+    let mut b = [0u8; 32];
+    b[0..8].copy_from_slice(&(interval_ns / 1_000_000_000).to_le_bytes());
+    b[8..16].copy_from_slice(&(interval_ns % 1_000_000_000).to_le_bytes());
+    b[16..24].copy_from_slice(&(remaining_ns / 1_000_000_000).to_le_bytes());
+    b[24..32].copy_from_slice(&(remaining_ns % 1_000_000_000).to_le_bytes());
+    write_user(pml4, p, &b)
+}
+
+unsafe fn posix_timer_remaining_ns(t: &PosixTimer, now_ns: u64) -> u64 {
+    if t.next_ns == 0 {
+        0
+    } else {
+        t.next_ns.saturating_sub(now_ns)
+    }
+}
+
+/// Is the timer's signal still waiting to be consumed?  Used to decide
+/// whether a new expiration is an overrun of the pending signal.
+unsafe fn posix_signal_pending(owner: u32, signo: u32) -> bool {
+    if signo == 0 || signo >= SIG_MAX as u32 {
+        return false;
+    }
+    let Some(t) = sched::task_mut(owner) else { return false };
+    if (*t).sig_state == 0 {
+        return false;
+    }
+    let st = &*((*t).sig_state as *const SigState);
+    st.pending & sig_bit(signo as u64) != 0
+}
+
+fn sys_timer_create(r: &LinuxRegs) -> i64 {
+    let clockid = r.rdi;
+    if posix_clock_ms(clockid).is_none() {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    // Read the whole x86_64 struct sigevent (64 bytes) so an unmapped tail
+    // still reports EFAULT like Linux, even though only the first 16 bytes
+    // (sigev_value/signo/notify) are interpreted.
+    let mut ev = [0u8; 64];
+    if unsafe { copy_from_user(pml4, r.rsi, &mut ev) }.is_err() {
+        return EFAULT as i64;
+    }
+    let signo = u32::from_le_bytes(ev[8..12].try_into().unwrap());
+    let notify = u32::from_le_bytes(ev[12..16].try_into().unwrap());
+    match notify {
+        SIGEV_SIGNAL => {
+            if signo == 0
+                || signo >= SIG_MAX as u32
+                || signo == SIGKILL as u32
+                || signo == SIGSTOP as u32
+            {
+                return EINVAL as i64;
+            }
+        }
+        SIGEV_NONE => {}
+        // SIGEV_THREAD needs a userspace helper thread; SIGEV_THREAD_ID and
+        // every other notification mode are not implemented.
+        _ => return EOPNOTSUPP as i64,
+    }
+    unsafe {
+        posix_timer_reclaim();
+        let mut slot = POSIX_TIMER_MAX;
+        for i in 0..POSIX_TIMER_MAX {
+            if !POSIX_TIMERS[i].used {
+                slot = i;
+                break;
+            }
+        }
+        if slot == POSIX_TIMER_MAX {
+            return EAGAIN as i64;
+        }
+        let mut gen = POSIX_TIMER_GEN;
+        POSIX_TIMER_GEN = if gen >= 0xffff { 1 } else { gen + 1 };
+        if gen == 0 {
+            gen = 1;
+        }
+        let (owner, group_gen) = timer_owner();
+        POSIX_TIMERS[slot] = PosixTimer {
+            used: true,
+            owner,
+            group_gen,
+            id_gen: gen,
+            clockid: clockid as u32,
+            signo: if notify == SIGEV_SIGNAL { signo } else { 0 },
+            notify: notify as u8,
+            _pad: [0; 3],
+            interval_ns: 0,
+            next_ns: 0,
+            overrun: 0,
+        };
+        let id = timer_id(slot, gen);
+        if write_user(pml4, r.rdx, &id.to_le_bytes()).is_err() {
+            POSIX_TIMERS[slot] = PosixTimer::new();
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_timer_settime(r: &LinuxRegs) -> i64 {
+    let flags = r.rsi as u32;
+    if flags & !TIMER_ABSTIME != 0 {
+        return EINVAL as i64;
+    }
+    if r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        let interval_ns = match read_timespec_ns_user(pml4, r.rdx) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let value_ns = match read_timespec_ns_user(pml4, r.rdx + 16) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        let clockid = POSIX_TIMERS[i].clockid as u64;
+        let now_ns = match posix_clock_ms(clockid) {
+            Some(ms) => (ms as u64).saturating_mul(1_000_000),
+            None => return EINVAL as i64,
+        };
+        let next_ns = if value_ns == 0 {
+            0
+        } else if flags & TIMER_ABSTIME != 0 {
+            value_ns.max(now_ns)
+        } else {
+            now_ns.saturating_add(value_ns)
+        };
+        if r.r10 != 0 {
+            let old_interval = POSIX_TIMERS[i].interval_ns;
+            let old_remaining = posix_timer_remaining_ns(&POSIX_TIMERS[i], now_ns);
+            if write_itimerspec_user(pml4, r.r10, old_interval, old_remaining).is_err() {
+                return EFAULT as i64;
+            }
+        }
+        let t = &mut POSIX_TIMERS[i];
+        t.interval_ns = interval_ns;
+        t.next_ns = next_ns;
+        t.overrun = 0;
+    }
+    0
+}
+
+fn sys_timer_gettime(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        if r.rsi == 0 {
+            return EFAULT as i64;
+        }
+        let t = &POSIX_TIMERS[i];
+        let now_ns = match posix_clock_ms(t.clockid as u64) {
+            Some(ms) => (ms as u64).saturating_mul(1_000_000),
+            None => return EINVAL as i64,
+        };
+        let remaining = posix_timer_remaining_ns(t, now_ns);
+        if write_itimerspec_user(pml4, r.rsi, t.interval_ns, remaining).is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+fn sys_timer_getoverrun(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        POSIX_TIMERS[i].overrun as i64
+    }
+}
+
+fn sys_timer_delete(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let (owner, group_gen) = timer_owner();
+        let Some(i) = timer_lookup(r.rdi, owner, group_gen) else {
+            return EINVAL as i64;
+        };
+        POSIX_TIMERS[i] = PosixTimer::new();
+    }
+    0
+}
+
+/// Fire expired POSIX timers.  Called from `drain_pty_events`, which the
+/// scheduler runs on every tick/schedule and every syscall return, so a
+/// blocked or running target sees the signal within roughly one scheduler
+/// quantum.
+unsafe fn posix_timer_poll() {
+    for i in 0..POSIX_TIMER_MAX {
+        let t = &mut POSIX_TIMERS[i];
+        if !t.used || t.next_ns == 0 {
+            continue;
+        }
+        let alive = match sched::task_mut(t.owner) {
+            Some(p) => (*p).used != 0 && (*p).group_gen == t.group_gen,
+            None => false,
+        };
+        if !alive {
+            POSIX_TIMERS[i] = PosixTimer::new();
+            continue;
+        }
+        let Some(now_ms) = posix_clock_ms(t.clockid as u64) else {
+            continue;
+        };
+        let now_ns = (now_ms as u64).saturating_mul(1_000_000);
+        if now_ns < t.next_ns {
+            continue;
+        }
+        let expirations = if t.interval_ns == 0 {
+            t.next_ns = 0;
+            1u64
+        } else {
+            let n = (now_ns - t.next_ns) / t.interval_ns + 1;
+            t.next_ns = t
+                .next_ns
+                .saturating_add(t.interval_ns.saturating_mul(n));
+            n
+        };
+        if t.notify == SIGEV_SIGNAL as u8 {
+            let pending = posix_signal_pending(t.owner, t.signo);
+            if pending {
+                // The previous signal has not been consumed: every elapsed
+                // expiration is an overrun of that pending signal.
+                let extra = expirations.min(i32::MAX as u64) as i32;
+                t.overrun = t.overrun.saturating_add(extra);
+            } else {
+                let extra = expirations.saturating_sub(1).min(i32::MAX as u64) as i32;
+                t.overrun = extra;
+                let _ = queue_signal(t.owner, t.signo as u64, false);
+            }
+        } else if expirations > 1 {
+            let extra = (expirations - 1).min(i32::MAX as u64) as i32;
+            t.overrun = t.overrun.saturating_add(extra);
+        }
+    }
+}
+
+/// Drop a process's timers when its (last) leader slot is reaped.
+pub unsafe fn release_task_timers(t: *mut sched::Task) {
+    if !t.is_null() && (*t).thread == 0 {
+        posix_timers_release_process((*t).tgid);
+    }
+}
+
+/// Delete every timer owned by a process; called on execve and leader reap.
+unsafe fn posix_timers_release_process(tgid: u32) {
+    for i in 0..POSIX_TIMER_MAX {
+        if POSIX_TIMERS[i].used && POSIX_TIMERS[i].owner == tgid {
+            POSIX_TIMERS[i] = PosixTimer::new();
+        }
+    }
+}
+
 fn sys_epoll_create1(r: &LinuxRegs) -> i64 {
     unsafe {
         let Some(id) = epoll_create_obj() else { return EMFILE as i64 };
@@ -9093,11 +9741,14 @@ const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
 const AT_EACCESS: u64 = 0x200;
 
-unsafe fn read_at_path(
+/// Build the absolute path for `dirfd/path` without applying the mount
+/// namespace translation.  `mount`/`umount2` need the caller's logical path.
+unsafe fn read_at_path_raw(
     pml4: u64,
     dirfd: i32,
     ptr: u64,
     raw: &mut [core::mem::MaybeUninit<u8>],
+    absolute: &mut bool,
 ) -> Result<usize, i64> {
     let n = read_cstr(pml4, ptr, raw).map_err(|e| e as i64)?;
     let path = path_str(raw, n);
@@ -9105,8 +9756,10 @@ unsafe fn read_at_path(
         return Err(ENOENT as i64);
     }
     if path[0] == b'/' {
+        *absolute = true;
         return Ok(n);
     }
+    *absolute = false;
     let mut base = [0u8; LINUX_PATH_MAX];
     let blen = if dirfd == AT_FDCWD {
         let t = sched::current();
@@ -9138,14 +9791,13 @@ unsafe fn read_at_path(
         len
     };
     let mut joined = [0u8; LINUX_PATH_MAX];
-    let mut pos = 0usize;
-    if blen == 0 {
+    let mut pos = if blen == 0 {
         joined[0] = b'/';
-        pos = 1;
+        1
     } else {
         joined[..blen].copy_from_slice(&base[..blen]);
-        pos = blen;
-    }
+        blen
+    };
     if pos == 0 || joined[pos - 1] != b'/' {
         if pos >= joined.len() {
             return Err(ENAMETOOLONG as i64);
@@ -9162,6 +9814,112 @@ unsafe fn read_at_path(
         raw[i].write(joined[i]);
     }
     Ok(pos)
+}
+
+/// Resolve a path argument to a namespace-translated absolute path.
+unsafe fn read_at_path(
+    pml4: u64,
+    dirfd: i32,
+    ptr: u64,
+    raw: &mut [core::mem::MaybeUninit<u8>],
+) -> Result<usize, i64> {
+    let mut absolute = false;
+    let n = read_at_path_raw(pml4, dirfd, ptr, raw, &mut absolute)?;
+    let path = path_str(raw, n);
+    // The private alias tree is an implementation detail.  A user-supplied
+    // absolute path may never address it; relative paths that start from a
+    // cwd inside the tree are allowed because the VFS path was already
+    // translated when the cwd was entered.
+    if absolute
+        && path.starts_with(b"/.ns")
+        && path
+            .get(4)
+            .map_or(false, |&b| b == b'/' || b.is_ascii_digit())
+    {
+        return Err(ENOENT as i64);
+    }
+    let mut out = [0u8; LINUX_PATH_MAX];
+    let tn = ns_translate(path, &mut out)?;
+    if tn > raw.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    for i in 0..tn {
+        raw[i].write(out[i]);
+    }
+    Ok(tn)
+}
+
+fn sys_unshare(r: &LinuxRegs) -> i64 {
+    unsafe { ns_unshare(r.rdi) }
+}
+
+fn sys_setns(r: &LinuxRegs) -> i64 {
+    unsafe { ns_setns(r.rdi as i32, r.rsi) }
+}
+
+fn sys_sethostname(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let len = r.rsi as usize;
+    if len > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let mut buf = [0u8; nsabi::UTS_LEN];
+    if len > 0 && unsafe { copy_from_user(pml4, r.rdi, &mut buf[..len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    unsafe { ns_sethostname(&buf[..len], false) }
+}
+
+fn sys_setdomainname(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let len = r.rsi as usize;
+    if len > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let mut buf = [0u8; nsabi::UTS_LEN];
+    if len > 0 && unsafe { copy_from_user(pml4, r.rdi, &mut buf[..len]) }.is_err() {
+        return EFAULT as i64;
+    }
+    unsafe { ns_sethostname(&buf[..len], true) }
+}
+
+fn sys_mount(r: &LinuxRegs) -> i64 {
+    const LINUX_STR_MAX: usize = 512;
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut sraw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_STR_MAX];
+    let sn = match unsafe { read_cstr(pml4, r.rdi, &mut sraw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let mut fraw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_STR_MAX];
+    let fn_ = match unsafe { read_cstr(pml4, r.rdx, &mut fraw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let mut traw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut tabs = false;
+    let tn = match unsafe { read_at_path_raw(pml4, AT_FDCWD, r.rsi, &mut traw, &mut tabs) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let source = unsafe { path_str(&sraw, sn) };
+    let _ = tabs;
+    let fstype = unsafe { path_str(&fraw, fn_) };
+    let target = unsafe { path_str(&traw, tn) };
+    unsafe { ns_mount(source, target, fstype, r.r10) }
+}
+
+fn sys_umount2(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut traw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let mut tabs = false;
+    let tn = match unsafe { read_at_path_raw(pml4, AT_FDCWD, r.rdi, &mut traw, &mut tabs) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let target = unsafe { path_str(&traw, tn) };
+    let _ = tabs;
+    unsafe { ns_umount(target, r.rsi) }
 }
 
 fn str_of(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> Result<&str, i64> {
@@ -9521,13 +10279,568 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     }
 }
 
-/// Linux strict seccomp mode: only read, write, _exit and sigreturn are
-/// permitted.  Filter mode needs a BPF verifier/interpreter and is refused
-/// rather than approximated.
+// ---------------------------------------------------------------------------
+// seccomp filter mode (classic BPF)
+// ---------------------------------------------------------------------------
+
+const SECCOMP_SET_MODE_STRICT: u64 = 0;
+const SECCOMP_SET_MODE_FILTER: u64 = 1;
+const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
+
+const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+const SECCOMP_RET_KILL_THREAD: u32 = 0x0000_0000;
+const SECCOMP_RET_TRAP: u32 = 0x0003_0000;
+const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+const SECCOMP_RET_USER_NOTIF: u32 = 0x7fc0_0000;
+const SECCOMP_RET_TRACE: u32 = 0x7ff0_0000;
+const SECCOMP_RET_LOG: u32 = 0x7ffc_0000;
+const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+const SECCOMP_RET_ACTION_FULL: u32 = 0xffff_0000;
+const SECCOMP_RET_DATA: u32 = 0x0000_ffff;
+
+/// Linux `struct seccomp_data` size.  Absolute loads are restricted to this
+/// many bytes, 4-byte aligned, exactly like the kernel's seccomp_check_filter.
+const SECCOMP_DATA_SIZE: usize = 64;
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const SECCOMP_MAX_INSNS: usize = 4096;
+/// Bound on live filter programs (not chains).  A fork shares the parent's
+/// chain; a later filter install does copy-on-write, so this caps kernel heap
+/// use at 32 * 32 KiB.
+const SECCOMP_MAX_PROGRAMS: u32 = 32;
+/// A task may stack this many filter programs.  Linux has no such limit;
+/// returning ENOMEM past it is honest and keeps the eval path bounded.
+const SECCOMP_MAX_CHAIN: usize = 8;
+
+static SECCOMP_PROGRAM_COUNT: AtomicU32 = AtomicU32::new(0);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+/// One verified classic-BPF program.  Immutable after creation; shared by
+/// every task whose filter chain references it.
+struct SeccompProg {
+    refs: AtomicU32,
+    len: u32,
+    insns: *mut SockFilter,
+}
+
+struct SeccompNode {
+    prog: *mut SeccompProg,
+    next: *mut SeccompNode,
+}
+
+/// Refcounted filter chain.  Fork/CLONE_THREAD retain it; a filter install by
+/// one task while another holds the chain clones the nodes (copy-on-write), so
+/// filters stay per-task unless the caller asks for TSYNC (unsupported).
+struct SeccompChain {
+    refs: AtomicU32,
+    head: *mut SeccompNode,
+}
+
+const BPF_LD: u16 = 0x00;
+const BPF_LDX: u16 = 0x01;
+const BPF_ST: u16 = 0x02;
+const BPF_STX: u16 = 0x03;
+const BPF_ALU: u16 = 0x04;
+const BPF_JMP: u16 = 0x05;
+const BPF_RET: u16 = 0x06;
+const BPF_MISC: u16 = 0x07;
+const BPF_W: u16 = 0x00;
+const BPF_IMM: u16 = 0x00;
+const BPF_ABS: u16 = 0x20;
+const BPF_MEM: u16 = 0x60;
+const BPF_LEN: u16 = 0x80;
+const BPF_ADD: u16 = 0x00;
+const BPF_SUB: u16 = 0x10;
+const BPF_MUL: u16 = 0x20;
+const BPF_DIV: u16 = 0x30;
+const BPF_OR: u16 = 0x40;
+const BPF_AND: u16 = 0x50;
+const BPF_LSH: u16 = 0x60;
+const BPF_RSH: u16 = 0x70;
+const BPF_NEG: u16 = 0x80;
+const BPF_MOD: u16 = 0x90;
+const BPF_XOR: u16 = 0xa0;
+const BPF_JA: u16 = 0x00;
+const BPF_JEQ: u16 = 0x10;
+const BPF_JGT: u16 = 0x20;
+const BPF_JGE: u16 = 0x30;
+const BPF_JSET: u16 = 0x40;
+const BPF_K: u16 = 0x00;
+const BPF_X: u16 = 0x08;
+const BPF_A: u16 = 0x10;
+const BPF_TAX: u16 = 0x00;
+const BPF_TXA: u16 = 0x80;
+const BPF_MEMWORDS: u32 = 16;
+
+fn bpf_class(code: u16) -> u16 {
+    code & 0x07
+}
+
+fn seccomp_abs_ok(k: u32) -> bool {
+    k as usize % 4 == 0 && (k as usize) + 4 <= SECCOMP_DATA_SIZE
+}
+
+/// Conservative classic-BPF verifier for seccomp programs.  Only forward
+/// jumps are representable in classic BPF, so termination is structural; the
+/// verifier rejects out-of-range targets, unknown opcodes, unaligned or
+/// out-of-range `seccomp_data` loads, memory indices outside 16 words, and a
+/// final instruction that is not `RET`.
+fn seccomp_verify(insns: &[SockFilter]) -> Result<(), i32> {
+    if insns.is_empty() || insns.len() > SECCOMP_MAX_INSNS {
+        return Err(EINVAL);
+    }
+    if bpf_class(insns[insns.len() - 1].code) != BPF_RET {
+        return Err(EINVAL);
+    }
+    for (pc, ins) in insns.iter().enumerate() {
+        let code = ins.code;
+        match bpf_class(code) {
+            BPF_LD => {
+                match code & 0xf8 {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        if !seccomp_abs_ok(ins.k) {
+                            return Err(EINVAL);
+                        }
+                    }
+                    c if c == (BPF_LD | BPF_W | BPF_IMM) => {}
+                    c if c == (BPF_LD | BPF_W | BPF_LEN) => {}
+                    c if c == (BPF_LD | BPF_W | BPF_MEM) => {
+                        if ins.k >= BPF_MEMWORDS {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_LDX => {
+                match code & 0xf8 {
+                    c if c == (BPF_LDX | BPF_W | BPF_ABS) => {
+                        if !seccomp_abs_ok(ins.k) {
+                            return Err(EINVAL);
+                        }
+                    }
+                    c if c == (BPF_LDX | BPF_W | BPF_IMM) => {}
+                    c if c == (BPF_LDX | BPF_W | BPF_LEN) => {}
+                    c if c == (BPF_LDX | BPF_W | BPF_MEM) => {
+                        if ins.k >= BPF_MEMWORDS {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_ST => {
+                if code != BPF_ST || ins.k >= BPF_MEMWORDS {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_STX => {
+                if code != BPF_STX || ins.k >= BPF_MEMWORDS {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_ALU => {
+                let op = code & 0xf0;
+                let src_x = code & BPF_X != 0;
+                match op {
+                    BPF_ADD | BPF_SUB | BPF_MUL | BPF_OR | BPF_AND | BPF_LSH
+                    | BPF_RSH | BPF_XOR => {}
+                    BPF_DIV | BPF_MOD => {
+                        if !src_x && ins.k == 0 {
+                            return Err(EINVAL);
+                        }
+                    }
+                    BPF_NEG => {
+                        if src_x {
+                            return Err(EINVAL);
+                        }
+                    }
+                    _ => return Err(EINVAL),
+                }
+            }
+            BPF_JMP => {
+                if code == BPF_JMP | BPF_JA {
+                    if ins.k == 0 {
+                        return Err(EINVAL);
+                    }
+                    let target = pc as u64 + 1 + ins.k as u64;
+                    if target >= insns.len() as u64 {
+                        return Err(EINVAL);
+                    }
+                } else {
+                    let op = code & 0xf0;
+                    if !matches!(op, BPF_JEQ | BPF_JGT | BPF_JGE | BPF_JSET) {
+                        return Err(EINVAL);
+                    }
+                    if code & !(0xf0 | BPF_X) != BPF_JMP {
+                        return Err(EINVAL);
+                    }
+                    let t1 = pc as u64 + 1 + ins.jt as u64;
+                    let t2 = pc as u64 + 1 + ins.jf as u64;
+                    if t1 >= insns.len() as u64 || t2 >= insns.len() as u64 {
+                        return Err(EINVAL);
+                    }
+                }
+            }
+            BPF_RET => {
+                if code != BPF_RET | BPF_K && code != BPF_RET | BPF_A {
+                    return Err(EINVAL);
+                }
+            }
+            BPF_MISC => {
+                if code != BPF_MISC | BPF_TAX && code != BPF_MISC | BPF_TXA {
+                    return Err(EINVAL);
+                }
+            }
+            _ => return Err(EINVAL),
+        }
+    }
+    Ok(())
+}
+
+/// Classic-BPF interpreter.  A and X start at zero (the kernel's cBPF-to-eBPF
+/// path has the same defined result); division/modulo by zero produces zero.
+unsafe fn seccomp_run(prog: *const SeccompProg, data: &[u8; SECCOMP_DATA_SIZE]) -> u32 {
+    if prog.is_null() {
+        return SECCOMP_RET_KILL_PROCESS;
+    }
+    let len = (*prog).len as usize;
+    let insns = core::slice::from_raw_parts((*prog).insns, len);
+    let mut a: u32 = 0;
+    let mut x: u32 = 0;
+    let mut mem = [0u32; BPF_MEMWORDS as usize];
+    let mut pc: usize = 0;
+    while pc < len {
+        let ins = insns[pc];
+        let code = ins.code;
+        match bpf_class(code) {
+            BPF_LD => {
+                match code & 0xf8 {
+                    c if c == (BPF_LD | BPF_W | BPF_ABS) => {
+                        let off = ins.k as usize;
+                        if off + 4 > SECCOMP_DATA_SIZE {
+                            return SECCOMP_RET_KILL_PROCESS;
+                        }
+                        a = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    }
+                    c if c == (BPF_LD | BPF_W | BPF_IMM) => a = ins.k,
+                    c if c == (BPF_LD | BPF_W | BPF_LEN) => a = SECCOMP_DATA_SIZE as u32,
+                    c if c == (BPF_LD | BPF_W | BPF_MEM) => {
+                        a = mem.get(ins.k as usize).copied().unwrap_or(0);
+                    }
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_LDX => {
+                match code & 0xf8 {
+                    c if c == (BPF_LDX | BPF_W | BPF_ABS) => {
+                        let off = ins.k as usize;
+                        if off + 4 > SECCOMP_DATA_SIZE {
+                            return SECCOMP_RET_KILL_PROCESS;
+                        }
+                        x = u32::from_le_bytes(data[off..off + 4].try_into().unwrap());
+                    }
+                    c if c == (BPF_LDX | BPF_W | BPF_IMM) => x = ins.k,
+                    c if c == (BPF_LDX | BPF_W | BPF_LEN) => x = SECCOMP_DATA_SIZE as u32,
+                    c if c == (BPF_LDX | BPF_W | BPF_MEM) => {
+                        x = mem.get(ins.k as usize).copied().unwrap_or(0);
+                    }
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_ST => {
+                if let Some(m) = mem.get_mut(ins.k as usize) {
+                    *m = a;
+                }
+                pc += 1;
+            }
+            BPF_STX => {
+                if let Some(m) = mem.get_mut(ins.k as usize) {
+                    *m = x;
+                }
+                pc += 1;
+            }
+            BPF_ALU => {
+                let src = if code & BPF_X != 0 { x } else { ins.k };
+                match code & 0xf0 {
+                    BPF_ADD => a = a.wrapping_add(src),
+                    BPF_SUB => a = a.wrapping_sub(src),
+                    BPF_MUL => a = a.wrapping_mul(src),
+                    BPF_DIV => a = if src == 0 { 0 } else { a / src },
+                    BPF_OR => a |= src,
+                    BPF_AND => a &= src,
+                    BPF_LSH => a = a.wrapping_shl(src & 31),
+                    BPF_RSH => a = a.wrapping_shr(src & 31),
+                    BPF_NEG => a = 0u32.wrapping_sub(a),
+                    BPF_MOD => a = if src == 0 { 0 } else { a % src },
+                    BPF_XOR => a ^= src,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            BPF_JMP => {
+                if code == BPF_JMP | BPF_JA {
+                    let target = pc + 1 + ins.k as usize;
+                    if target >= len {
+                        return SECCOMP_RET_KILL_PROCESS;
+                    }
+                    pc = target;
+                    continue;
+                }
+                let src = if code & BPF_X != 0 { x } else { ins.k };
+                let cond = match code & 0xf0 {
+                    BPF_JEQ => a == src,
+                    BPF_JGT => a > src,
+                    BPF_JGE => a >= src,
+                    BPF_JSET => a & src != 0,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                };
+                let off = if cond { ins.jt } else { ins.jf } as usize;
+                let target = pc + 1 + off;
+                if target >= len {
+                    return SECCOMP_RET_KILL_PROCESS;
+                }
+                pc = target;
+            }
+            BPF_RET => {
+                return if code == BPF_RET | BPF_A { a } else { ins.k };
+            }
+            BPF_MISC => {
+                match code {
+                    c if c == BPF_MISC | BPF_TAX => x = a,
+                    c if c == BPF_MISC | BPF_TXA => a = x,
+                    _ => return SECCOMP_RET_KILL_PROCESS,
+                }
+                pc += 1;
+            }
+            _ => return SECCOMP_RET_KILL_PROCESS,
+        }
+    }
+    SECCOMP_RET_KILL_PROCESS
+}
+
+unsafe fn seccomp_prog_put(prog: *mut SeccompProg) {
+    if prog.is_null() {
+        return;
+    }
+    if (*prog).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if !(*prog).insns.is_null() {
+            crate::heap::kfree((*prog).insns as *mut u8);
+            (*prog).insns = core::ptr::null_mut();
+        }
+        SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+        crate::heap::kfree(prog as *mut u8);
+    }
+}
+
+unsafe fn seccomp_chain_release(chain: *mut SeccompChain) {
+    if chain.is_null() {
+        return;
+    }
+    if (*chain).refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let mut node = (*chain).head;
+        while !node.is_null() {
+            let next = (*node).next;
+            seccomp_prog_put((*node).prog);
+            crate::heap::kfree(node as *mut u8);
+            node = next;
+        }
+        crate::heap::kfree(chain as *mut u8);
+    }
+}
+
+unsafe fn seccomp_chain_clone(src: *const SeccompChain) -> Option<*mut SeccompChain> {
+    let chain = crate::heap::kzalloc(core::mem::size_of::<SeccompChain>()) as *mut SeccompChain;
+    if chain.is_null() {
+        return None;
+    }
+    (*chain).refs = AtomicU32::new(1);
+    (*chain).head = core::ptr::null_mut();
+    let mut tail: *mut SeccompNode = core::ptr::null_mut();
+    let mut node = (*src).head;
+    while !node.is_null() {
+        let copy = crate::heap::kzalloc(core::mem::size_of::<SeccompNode>()) as *mut SeccompNode;
+        if copy.is_null() {
+            seccomp_chain_release(chain);
+            return None;
+        }
+        (*copy).prog = (*node).prog;
+        (*copy).next = core::ptr::null_mut();
+        if !(*copy).prog.is_null() {
+            (*(*copy).prog).refs.fetch_add(1, Ordering::AcqRel);
+        }
+        if tail.is_null() {
+            (*chain).head = copy;
+        } else {
+            (*tail).next = copy;
+        }
+        tail = copy;
+        node = (*node).next;
+    }
+    Some(chain)
+}
+
+/// Fork/clone inheritance: retain the parent's immutable chain.  Filter
+/// installs use copy-on-write, so this cannot fail.
+pub unsafe fn seccomp_inherit(dst: *mut sched::Task, src: *mut sched::Task) {
+    (*dst).seccomp = (*src).seccomp;
+    let chain = (*src).seccomp_filter as *mut SeccompChain;
+    if !chain.is_null() {
+        (*chain).refs.fetch_add(1, Ordering::AcqRel);
+    }
+    (*dst).seccomp_filter = chain as u64;
+}
+
+/// Drop a task's chain reference during slot reaping.
+pub unsafe fn release_task_seccomp(t: *mut sched::Task) {
+    if t.is_null() {
+        return;
+    }
+    let chain = (*t).seccomp_filter as *mut SeccompChain;
+    (*t).seccomp_filter = 0;
+    (*t).seccomp = 0;
+    seccomp_chain_release(chain);
+}
+
+/// Install one verified program on the current task.  Takes ownership of the
+/// program reference on success.
+unsafe fn seccomp_install(prog: *mut SeccompProg) -> Result<(), i32> {
+    let task = sched::current();
+    let old_chain = (*task).seccomp_filter as *mut SeccompChain;
+    let mut chain = old_chain;
+    let mut cloned = false;
+    if !chain.is_null() && (*chain).refs.load(Ordering::Acquire) > 1 {
+        chain = match seccomp_chain_clone(chain) {
+            Some(c) => {
+                cloned = true;
+                c
+            }
+            None => return Err(ENOMEM),
+        };
+    }
+    let mut depth = 0usize;
+    let mut n = if chain.is_null() { core::ptr::null_mut() } else { (*chain).head };
+    while !n.is_null() {
+        depth += 1;
+        n = (*n).next;
+    }
+    if depth >= SECCOMP_MAX_CHAIN {
+        if cloned {
+            seccomp_chain_release(chain);
+        }
+        return Err(ENOMEM);
+    }
+    let node = crate::heap::kzalloc(core::mem::size_of::<SeccompNode>()) as *mut SeccompNode;
+    if node.is_null() {
+        if cloned {
+            seccomp_chain_release(chain);
+        }
+        return Err(ENOMEM);
+    }
+    (*node).prog = prog;
+    (*node).next = core::ptr::null_mut();
+    if chain.is_null() {
+        chain = crate::heap::kzalloc(core::mem::size_of::<SeccompChain>()) as *mut SeccompChain;
+        if chain.is_null() {
+            crate::heap::kfree(node as *mut u8);
+            return Err(ENOMEM);
+        }
+        (*chain).refs = AtomicU32::new(1);
+        (*chain).head = node;
+    } else {
+        (*node).next = (*chain).head;
+        (*chain).head = node;
+    }
+    (*task).seccomp_filter = chain as u64;
+    (*task).seccomp = 2;
+    if cloned {
+        // Drop the task's reference on the shared parent chain now that the
+        // copy-on-write chain is installed.
+        seccomp_chain_release(old_chain);
+    }
+    Ok(())
+}
+
+/// Evaluate every filter in the current task's chain.  Linux selects the
+/// most restrictive action with a signed comparison of the action field, so
+/// KILL_PROCESS (0x80000000, INT_MIN) wins over KILL_THREAD and the rest.
+unsafe fn seccomp_precheck(r: &LinuxRegs) -> Option<i64> {
+    let t = sched::current();
+    if t.is_null() || (*t).abi != ABI_LINUX || (*t).seccomp != 2 {
+        return None;
+    }
+    let chain = (*t).seccomp_filter as *const SeccompChain;
+    if chain.is_null() || (*chain).head.is_null() {
+        return None;
+    }
+    let mut data = [0u8; SECCOMP_DATA_SIZE];
+    data[0..4].copy_from_slice(&(r.nr as i32).to_le_bytes());
+    data[4..8].copy_from_slice(&AUDIT_ARCH_X86_64.to_le_bytes());
+    data[8..16].copy_from_slice(&r.user_rip.to_le_bytes());
+    let args = [r.rdi, r.rsi, r.rdx, r.r10, r.r8, r.r9];
+    for (i, arg) in args.iter().enumerate() {
+        let off = 16 + i * 8;
+        data[off..off + 8].copy_from_slice(&arg.to_le_bytes());
+    }
+    let mut best_action: i32 = SECCOMP_RET_ALLOW as i32;
+    let mut best_ret = SECCOMP_RET_ALLOW;
+    let mut node = (*chain).head;
+    while !node.is_null() {
+        let ret = seccomp_run((*node).prog, &data);
+        let action = (ret & SECCOMP_RET_ACTION_FULL) as i32;
+        if action < best_action {
+            best_action = action;
+            best_ret = ret;
+        }
+        node = (*node).next;
+    }
+    match best_ret & SECCOMP_RET_ACTION_FULL {
+        SECCOMP_RET_ALLOW | SECCOMP_RET_LOG => None,
+        SECCOMP_RET_ERRNO => Some(-((best_ret & SECCOMP_RET_DATA) as i64)),
+        SECCOMP_RET_TRACE | SECCOMP_RET_USER_NOTIF => Some(ENOSYS as i64),
+        SECCOMP_RET_TRAP => {
+            let _ = queue_signal((*t).tgid, SIGSYS, false);
+            Some(ENOSYS as i64)
+        }
+        SECCOMP_RET_KILL_THREAD => {
+            sched::kill_current_sig(SIGSYS as u8);
+        }
+        // KILL_PROCESS and unknown actions terminate the whole thread group.
+        _ => {
+            sched::kill_group((*t).tgid, (*t).group_gen, 128 + SIGSYS as i32);
+            sched::kill_current_sig(SIGSYS as u8);
+        }
+    }
+}
+
+fn seccomp_action_available(a: u32) -> bool {
+    matches!(
+        a & SECCOMP_RET_ACTION_FULL,
+        SECCOMP_RET_KILL_PROCESS
+            | SECCOMP_RET_KILL_THREAD
+            | SECCOMP_RET_TRAP
+            | SECCOMP_RET_ERRNO
+            | SECCOMP_RET_TRACE
+            | SECCOMP_RET_LOG
+            | SECCOMP_RET_ALLOW
+    )
+}
+
+/// `seccomp(2)`: strict mode plus a bounded classic-BPF filter mode.
+/// `SECCOMP_FILTER_FLAG_TSYNC` (and every other flag) is refused with EINVAL
+/// because filters are intentionally per-task here; there is no capability
+/// model, so a filter install requires `no_new_privs`, as unprivileged Linux
+/// does.
 fn sys_seccomp(r: &LinuxRegs) -> i64 {
-    const SECCOMP_SET_MODE_STRICT: u64 = 0;
-    const SECCOMP_SET_MODE_FILTER: u64 = 1;
-    const SECCOMP_GET_ACTION_AVAIL: u64 = 2;
     let task = unsafe { sched::current() };
     match r.rdi {
         SECCOMP_SET_MODE_STRICT => {
@@ -9542,7 +10855,82 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
             }
             0
         }
-        SECCOMP_SET_MODE_FILTER => EOPNOTSUPP as i64,
+        SECCOMP_SET_MODE_FILTER => {
+            if r.rsi != 0 {
+                // TSYNC/LOG/NEW_LISTENER/SPEC_ALLOW are not implemented; do
+                // not accept a flag whose semantics would be silently lost.
+                return EINVAL as i64;
+            }
+            unsafe {
+                if (*task).nnp == 0 {
+                    return EACCES as i64;
+                }
+                if (*task).seccomp == 1 {
+                    return EINVAL as i64;
+                }
+                let pml4 = (*task).pml4;
+                let mut fprog = [0u8; 16];
+                if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut fprog).is_err() {
+                    return EFAULT as i64;
+                }
+                let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
+                let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
+                if len == 0 || len > SECCOMP_MAX_INSNS {
+                    return EINVAL as i64;
+                }
+                if fptr == 0 {
+                    return EFAULT as i64;
+                }
+                let bytes = len * core::mem::size_of::<SockFilter>();
+                let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
+                if buf.is_null() {
+                    return ENOMEM as i64;
+                }
+                let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
+                if copy_from_user(pml4, fptr, raw).is_err() {
+                    crate::heap::kfree(buf as *mut u8);
+                    return EFAULT as i64;
+                }
+                let insns = core::slice::from_raw_parts(buf, len);
+                if seccomp_verify(insns).is_err() {
+                    crate::heap::kfree(buf as *mut u8);
+                    return EINVAL as i64;
+                }
+                // Account the program before publishing it.  The budget is
+                // global, so a fork storm cannot multiply heap use.
+                let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
+                loop {
+                    if count >= SECCOMP_MAX_PROGRAMS {
+                        crate::heap::kfree(buf as *mut u8);
+                        return ENOMEM as i64;
+                    }
+                    match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
+                        count,
+                        count + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(cur) => count = cur,
+                    }
+                }
+                let prog = crate::heap::kzalloc(core::mem::size_of::<SeccompProg>())
+                    as *mut SeccompProg;
+                if prog.is_null() {
+                    SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+                    crate::heap::kfree(buf as *mut u8);
+                    return ENOMEM as i64;
+                }
+                (*prog).refs = AtomicU32::new(1);
+                (*prog).len = len as u32;
+                (*prog).insns = buf;
+                if seccomp_install(prog).is_err() {
+                    seccomp_prog_put(prog);
+                    return ENOMEM as i64;
+                }
+            }
+            0
+        }
         SECCOMP_GET_ACTION_AVAIL => {
             // seccomp(op, flags, args): flags is arg2 and args is a pointer
             // to a u32 action in arg3.  Linux requires flags == 0 and returns
@@ -9557,9 +10945,7 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
                 return EFAULT as i64;
             }
             let a = u32::from_le_bytes(action);
-            // SECCOMP_RET_KILL_PROCESS (0x80000000) and SECCOMP_RET_ALLOW
-            // (0x7fff0000) are the only actions this kernel can guarantee.
-            if a == 0x8000_0000 || a == 0x7fff_0000 { 0 } else { EOPNOTSUPP as i64 }
+            if seccomp_action_available(a) { 0 } else { EOPNOTSUPP as i64 }
         }
         _ => EINVAL as i64,
     }
@@ -10620,6 +12006,7 @@ pub(crate) const SIGTTIN: u64 = 21;
 pub(crate) const SIGTTOU: u64 = 22;
 pub(crate) const SIGURG: u64 = 23;
 pub(crate) const SIGWINCH: u64 = 28;
+pub(crate) const SIGSYS: u64 = 31;
 pub(crate) const SIGQUIT: u64 = 3;
 
 /// Kernel-side `struct sigaction` (x86_64 glibc layout: 32 bytes).
@@ -10849,6 +12236,9 @@ fn pty_background_gate(id: u8, is_write: bool) -> i64 {
 /// Consume deferred PTY hangups.  Called from `sched::schedule` and at the
 /// end of every Linux syscall, always without `SCHED_LOCK` or `PTY_LOCK`.
 pub fn drain_pty_events() {
+    // POSIX timer expirations are deferred work too: fire them on every
+    // schedule/syscall boundary, not from the PIT interrupt itself.
+    unsafe { posix_timer_poll() };
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -11473,7 +12863,8 @@ fn sys_pidfd_open(r: &LinuxRegs) -> i64 {
     let pid = r.rdi as u32;
     if r.rsi != 0 { return EINVAL as i64; }
     if pid == 0 { return EINVAL as i64; }
-    let Some(id) = crate::pidfd::create(pid) else { return ESRCH as i64; };
+    let Some(raw) = (unsafe { ns_local_to_raw_pid(pid) }) else { return ESRCH as i64 };
+    let Some(id) = crate::pidfd::create(raw) else { return ESRCH as i64; };
     unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) }
 }
 
@@ -11567,7 +12958,10 @@ fn sys_kill(r: &LinuxRegs) -> i64 {
             return EINVAL as i64;
         }
         if pid > 0 {
-            return queue_signal(pid as u32, sig, false);
+            let Some(raw) = ns_local_to_raw_pid(pid as u32) else {
+                return ESRCH as i64;
+            };
+            return queue_signal(raw, sig, false);
         }
         let me = sched::current();
         let my_pgid = (*sig_owner()).pgid;
@@ -11605,11 +12999,26 @@ fn sys_tgkill(r: &LinuxRegs) -> i64 {
     let tid = r.rsi as u32;
     let sig = r.rdx;
     unsafe {
-        let Some(t) = sched::task_mut(tid) else { return ESRCH as i64 };
+        if ns_current_pidns() != 0 {
+            let Some((raw_tid, raw_tgid, raw_slot)) = ns_local_to_raw_tid(tid) else {
+                return ESRCH as i64;
+            };
+            if ns_local_to_raw_pid(tgid) != Some(raw_tgid) {
+                return ESRCH as i64;
+            }
+            let Some(t) = sched::task_mut(raw_slot) else { return ESRCH as i64 };
+            if (*t).tid != raw_tid || (*t).tgid != raw_tgid || (*t).abi != ABI_LINUX {
+                return ESRCH as i64;
+            }
+            return queue_signal(raw_slot, sig, false);
+        }
+        // Initial PID namespace: resolve clone-sibling TIDs that are above the
+        // scheduler's slot range instead of treating every TID as a slot.
+        let Some(t) = linux_task_by_tid(tid) else { return ESRCH as i64 };
         if (*t).tgid != tgid || (*t).abi != ABI_LINUX {
             return ESRCH as i64;
         }
-        queue_signal(tid, sig, false)
+        queue_signal((*t).id, sig, false)
     }
 }
 
@@ -11923,6 +13332,9 @@ unsafe fn do_fork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    ns_register_task(pid);
+    let local_pid = ns_local_tid_of(pid);
+    let caller_pid = ns_child_id_in_caller(pid);
     rseq_inherit(pid, (*cur).id);
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
@@ -11940,13 +13352,13 @@ unsafe fn do_fork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
-        (*c).seccomp = (*cur).seccomp;
+        seccomp_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         let fs = if f & CLONE_SETTLS != 0 { tls } else { (*cur).fs_base };
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
-        let tidb = pid.to_le_bytes();
+        let tidb = local_pid.to_le_bytes();
         if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
             let _ = write_user(dst, child_tid, &tidb);
         }
@@ -11955,7 +13367,7 @@ unsafe fn do_fork(
         }
     }
     if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-        let tidb = pid.to_le_bytes();
+        let tidb = caller_pid.to_le_bytes();
         if write_user(src, parent_tid, &tidb).is_err() {
             sched::terminate(pid, SIGKILL as u8);
             cpu::restore_flags(flags);
@@ -11963,7 +13375,7 @@ unsafe fn do_fork(
         }
     }
     cpu::restore_flags(flags);
-    pid as i64
+    caller_pid as i64
 }
 
 unsafe fn do_vfork(
@@ -11995,8 +13407,12 @@ unsafe fn do_vfork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    ns_register_task(pid);
+    let local_pid = ns_local_tid_of(pid);
+    let caller_pid = ns_child_id_in_caller(pid);
     rseq_clear(pid);
-    let pid_bytes = pid.to_le_bytes();
+    let pid_bytes = local_pid.to_le_bytes();
+    let caller_bytes = caller_pid.to_le_bytes();
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
             sched::terminate(pid, SIGKILL as u8);
@@ -12013,7 +13429,7 @@ unsafe fn do_vfork(
         (*c).cred = (*cur).cred;
         (*c).nnp = (*cur).nnp;
         (*c).dumpable = (*cur).dumpable;
-        (*c).seccomp = (*cur).seccomp;
+        seccomp_inherit(c, cur);
         crate::sched::copy_fpu_state(c, cur);
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
@@ -12026,7 +13442,7 @@ unsafe fn do_vfork(
         }
     }
     if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-        if write_user(pml4, parent_tid, &pid_bytes).is_err() {
+        if write_user(pml4, parent_tid, &caller_bytes).is_err() {
             sched::terminate(pid, SIGKILL as u8);
             cpu::restore_flags(flags);
             return EFAULT as i64;
@@ -12049,7 +13465,7 @@ unsafe fn do_vfork(
             sched::sleep_ms(2);
         }
     }
-    pid as i64
+    caller_pid as i64
 }
 
 unsafe fn read_str_array(pml4: u64, ptr: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
@@ -12368,6 +13784,9 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         fdtable::put(oldtable);
     }
     let old = (*cur).pml4;
+    // POSIX timers are disassociated on execve (Linux keeps only the filter
+    // chain and no_new_privs).
+    posix_timers_release_process((*cur).tgid);
     (*cur).pml4 = img.pml4;
     (*cur).pcid = new_pcid;
     (*cur).entry = img.entry;
@@ -12419,7 +13838,7 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
 
 fn sys_waitid(r: &LinuxRegs) -> i64 {
     let idtype = r.rdi as u32;
-    let id = r.rsi as u32;
+    let mut id = r.rsi as u32;
     let infop = r.rdx;
     let options = r.r10 as u32;
     const P_ALL: u32 = 0; const P_PID: u32 = 1; const P_PGID: u32 = 2;
@@ -12429,6 +13848,12 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
+        if idtype == P_PID && ns_current_pidns() != 0 {
+            let Some(raw) = ns_local_to_raw_pid(id) else {
+                return ECHILD as i64;
+            };
+            id = raw;
+        }
         let pidfd_target: u32 = if idtype == P_PIDFD {
             let open = fd_open(id as i32);
             if open.is_null() { return EBADF as i64; }
@@ -12468,7 +13893,7 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
                         ),
                     };
                     si[8..12].copy_from_slice(&code.to_le_bytes());
-                    si[16..20].copy_from_slice(&(ev.pid as u32).to_le_bytes());
+                    si[16..20].copy_from_slice(&ns_raw_to_local_pid(ev.pid as u32).to_le_bytes());
                     si[24..28].copy_from_slice(&status.to_le_bytes());
                     if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
                 }
@@ -12493,12 +13918,18 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
     const WNOHANG: u64 = 1;
     const WUNTRACED: u64 = 2;
     const WCONTINUED: u64 = 8;
-    let pid = r.rdi as i32;
+    let mut pid = r.rdi as i32;
     let status_ptr = r.rsi;
     let options = r.rdx as u64;
     unsafe {
         let me = sched::current();
         let tgid = (*me).tgid;
+        if pid > 0 && ns_current_pidns() != 0 {
+            let Some(raw) = ns_local_to_raw_pid(pid as u32) else {
+                return ECHILD as i64;
+            };
+            pid = raw as i32;
+        }
         let pgid = sched::get_pgid(tgid);
         let want_pgid: i32 = if pid == 0 {
             pgid as i32
@@ -12534,9 +13965,11 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
                     }
                 }
                 if ev.kind == sched::WAIT_EVENT_EXIT {
+                    let local = ns_raw_to_local_pid(ev.pid as u32);
                     sched::reap(ev.pid);
+                    return local as i64;
                 }
-                return ev.pid as i64;
+                return ns_raw_to_local_pid(ev.pid as u32) as i64;
             }
             if !sched::has_live_child(tgid, pid, want_pgid) {
                 return ECHILD as i64;
@@ -12636,20 +14069,7 @@ fn sys_clone_common(
         let tgid = (*cur).tgid;
         let parent = (*cur).parent;
         let new_tid = sched::alloc_tid();
-        let tid_bytes = new_tid.to_le_bytes();
 
-        // parent_tid/child_tid are visible in the shared address space, so
-        // publish the TID before the child can run.
-        if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
-            if write_user(pml4, parent_tid, &tid_bytes).is_err() {
-                return EFAULT as i64;
-            }
-        }
-        if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
-            if write_user(pml4, child_tid, &tid_bytes).is_err() {
-                return EFAULT as i64;
-            }
-        }
         let clear_tid = if f & CLONE_CHILD_CLEARTID != 0 {
             child_tid
         } else {
@@ -12682,6 +14102,24 @@ fn sys_clone_common(
         sched::set_linux_ids(pid, tgid, new_tid);
         sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
+        ns_register_task(pid);
+        let local_tid = ns_local_tid_of(pid);
+        let tid_bytes = local_tid.to_le_bytes();
+        // A clone sibling's parent_tid/child_tid are in the shared address
+        // space.  Publish the namespace-local TID after the task exists but
+        // before it can be scheduled.
+        if f & CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+            if write_user(pml4, parent_tid, &tid_bytes).is_err() {
+                sched::kill(pid, SIGKILL as i32);
+                return EFAULT as i64;
+            }
+        }
+        if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+            if write_user(pml4, child_tid, &tid_bytes).is_err() {
+                sched::kill(pid, SIGKILL as i32);
+                return EFAULT as i64;
+            }
+        }
         rseq_clear(pid);
         sched::set_fs_base(pid, child_fs);
         sched::set_gs_base(pid, (*cur).gs_base);
@@ -12702,7 +14140,7 @@ fn sys_clone_common(
             (*child).cred = (*cur).cred;
             (*child).nnp = (*cur).nnp;
             (*child).dumpable = (*cur).dumpable;
-            (*child).seccomp = (*cur).seccomp;
+            seccomp_inherit(child, cur);
             // A clone child inherits the caller's live FPU state (saving it
             // first if lazy switching has not captured it yet).
             crate::sched::copy_fpu_state(child, cur);
@@ -12711,7 +14149,7 @@ fn sys_clone_common(
             sched::kill(pid, ENOMEM);
             return ENOMEM as i64;
         }
-        new_tid as i64
+        local_tid as i64
     }
 }
 
@@ -13139,6 +14577,1145 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Namespaces (mount, UTS, PID, IPC)
+//
+// This is a deliberately bounded M1.  UTS is a real per-namespace copy of the
+// nodename/domainname.  PID namespaces allocate local PIDs and translate
+// getpid/getppid/gettid/wait4/kill/tgkill inside the namespace.  Mount
+// namespaces have a private mount table; mounts that a non-initial namespace
+// creates are placed in an internal alias tree (/.ns<N>/...) and are mapped
+// back to the process's logical paths at the syscall boundary.  IPC records
+// exist as an identity namespace, but no System V IPC syscall is implemented
+// yet, so there are no objects to isolate.
+//
+// There is no user namespace, network namespace or cgroup namespace.  Namespace
+// records are a fixed static table and are never reclaimed; a stale nsfs fd can
+// therefore keep an old record addressable until reboot.  Linux tasks (and all
+// calls into this code) are BSP-pinned, so no namespace lock is needed.
+// ---------------------------------------------------------------------------
+
+const NS_PATH_MAX: usize = 96;
+const NS_REAL_MAX: usize = 128;
+const NS_PROC_MAX: usize = 160;
+const NS_TASK_SLOTS: usize = sched::MAX_TASKS;
+
+#[derive(Clone, Copy)]
+struct UtsNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    nodename: [u8; nsabi::UTS_LEN + 1],
+    domainname: [u8; nsabi::UTS_LEN + 1],
+}
+
+impl UtsNs {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            _pad: [0; 1],
+            refs: 0,
+            nodename: [0; nsabi::UTS_LEN + 1],
+            domainname: [0; nsabi::UTS_LEN + 1],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IpcNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+}
+
+impl IpcNs {
+    const fn new() -> Self {
+        Self { used: false, _pad: [0; 1], refs: 0 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PidNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    parent: u16,
+    level: u16,
+    next_pid: u32,
+}
+
+impl PidNs {
+    const fn new() -> Self {
+        Self { used: false, _pad: [0; 1], refs: 0, parent: 0, level: 0, next_pid: 1 }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NsMountEntry {
+    used: bool,
+    owned: bool,
+    hide: bool,
+    point_len: u8,
+    real_len: u8,
+    _pad: [u8; 1],
+    point: [u8; NS_PATH_MAX],
+    real: [u8; NS_REAL_MAX],
+}
+
+impl NsMountEntry {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            owned: false,
+            hide: false,
+            point_len: 0,
+            real_len: 0,
+            _pad: [0; 1],
+            point: [0; NS_PATH_MAX],
+            real: [0; NS_REAL_MAX],
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MountNs {
+    used: bool,
+    _pad: [u8; 1],
+    refs: u16,
+    entries: [NsMountEntry; nsabi::MAX_NS_MOUNTS],
+}
+
+impl MountNs {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            _pad: [0; 1],
+            refs: 0,
+            entries: [NsMountEntry::new(); nsabi::MAX_NS_MOUNTS],
+        }
+    }
+}
+
+/// One task's namespace membership and PID-namespace translation.
+#[derive(Clone, Copy)]
+struct NsProc {
+    used: bool,
+    thread: bool,
+    _pad: [u8; 2],
+    raw_slot: u32,
+    raw_tid: u32,
+    raw_tgid: u32,
+    gen: u32,
+    local_tid: u32,
+    local_tgid: u32,
+    ns_mnt: u16,
+    ns_uts: u16,
+    ns_pid: u16,
+    ns_ipc: u16,
+    /// PID namespace that `unshare(CLONE_NEWPID)`/`setns` selected for the
+    /// next child of this task; 0 means "inherit the current namespace".
+    pending_pid: u16,
+}
+
+impl NsProc {
+    const fn new() -> Self {
+        Self {
+            used: false,
+            thread: false,
+            _pad: [0; 2],
+            raw_slot: 0,
+            raw_tid: 0,
+            raw_tgid: 0,
+            gen: 0,
+            local_tid: 0,
+            local_tgid: 0,
+            ns_mnt: 0,
+            ns_uts: 0,
+            ns_pid: 0,
+            ns_ipc: 0,
+            pending_pid: 0,
+        }
+    }
+}
+
+static mut UTS_NS: [UtsNs; nsabi::MAX_NS] = [UtsNs::new(); nsabi::MAX_NS];
+static mut MNT_NS: [MountNs; nsabi::MAX_NS] = [MountNs::new(); nsabi::MAX_NS];
+static mut PID_NS: [PidNs; nsabi::MAX_NS] = [PidNs::new(); nsabi::MAX_NS];
+static mut IPC_NS: [IpcNs; nsabi::MAX_NS] = [IpcNs::new(); nsabi::MAX_NS];
+static mut NS_PROC: [NsProc; NS_PROC_MAX] = [NsProc::new(); NS_PROC_MAX];
+static mut NS_BY_SLOT: [i16; NS_TASK_SLOTS] = [-1; NS_TASK_SLOTS];
+static NS_INIT: AtomicBool = AtomicBool::new(false);
+
+unsafe fn ns_init() {
+    if NS_INIT.load(Ordering::Acquire) {
+        return;
+    }
+    UTS_NS[0].used = true;
+    UTS_NS[0].refs = 1;
+    let name = nsabi::DEFAULT_NODENAME;
+    UTS_NS[0].nodename[..name.len()].copy_from_slice(name);
+    MNT_NS[0].used = true;
+    MNT_NS[0].refs = 1;
+    PID_NS[0].used = true;
+    PID_NS[0].refs = 1;
+    PID_NS[0].next_pid = 1;
+    IPC_NS[0].used = true;
+    IPC_NS[0].refs = 1;
+    NS_INIT.store(true, Ordering::Release);
+}
+
+unsafe fn ns_alloc_uts() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !UTS_NS[i].used {
+            UTS_NS[i] = UtsNs::new();
+            UTS_NS[i].used = true;
+            UTS_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_mnt() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !MNT_NS[i].used {
+            MNT_NS[i] = MountNs::new();
+            MNT_NS[i].used = true;
+            MNT_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_pid() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !PID_NS[i].used {
+            PID_NS[i] = PidNs::new();
+            PID_NS[i].used = true;
+            PID_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_ipc() -> Option<u16> {
+    for i in 1..nsabi::MAX_NS {
+        if !IPC_NS[i].used {
+            IPC_NS[i] = IpcNs::new();
+            IPC_NS[i].used = true;
+            IPC_NS[i].refs = 1;
+            return Some(i as u16);
+        }
+    }
+    None
+}
+
+unsafe fn ns_entry_valid(e: &NsProc) -> bool {
+    if !e.used {
+        return false;
+    }
+    let Some(t) = sched::task_mut(e.raw_slot) else { return false };
+    (*t).used != 0
+        && (*t).abi == ABI_LINUX
+        && (*t).group_gen == e.gen
+        && (*t).tid == e.raw_tid
+}
+
+unsafe fn ns_lookup_slot(slot: u32) -> Option<*mut NsProc> {
+    if slot as usize >= NS_TASK_SLOTS {
+        return None;
+    }
+    let cached = NS_BY_SLOT[slot as usize];
+    if cached >= 0 {
+        let e = &mut NS_PROC[cached as usize] as *mut NsProc;
+        if ns_entry_valid(&*e) && (*e).raw_slot == slot {
+            return Some(e);
+        }
+        NS_BY_SLOT[slot as usize] = -1;
+    }
+    for i in 0..NS_PROC_MAX {
+        if ns_entry_valid(&NS_PROC[i]) {
+            if NS_PROC[i].raw_slot == slot {
+                NS_BY_SLOT[slot as usize] = i as i16;
+                return Some(&mut NS_PROC[i] as *mut NsProc);
+            }
+        }
+    }
+    None
+}
+
+unsafe fn ns_alloc_proc() -> Option<*mut NsProc> {
+    for i in 0..NS_PROC_MAX {
+        if !NS_PROC[i].used || !ns_entry_valid(&NS_PROC[i]) {
+            NS_PROC[i] = NsProc::new();
+            NS_PROC[i].used = true;
+            return Some(&mut NS_PROC[i] as *mut NsProc);
+        }
+    }
+    None
+}
+
+unsafe fn ns_pid_alloc(ns: u16) -> u32 {
+    if ns as usize >= nsabi::MAX_NS || !PID_NS[ns as usize].used {
+        return 0;
+    }
+    let mut v = PID_NS[ns as usize].next_pid;
+    if v == 0 {
+        v = 1;
+    }
+    PID_NS[ns as usize].next_pid = v.wrapping_add(1);
+    if PID_NS[ns as usize].next_pid == 0 {
+        PID_NS[ns as usize].next_pid = 1;
+    }
+    v
+}
+
+unsafe fn ns_ensure_task(slot: u32) -> Option<*mut NsProc> {
+    ns_init();
+    if let Some(e) = ns_lookup_slot(slot) {
+        return Some(e);
+    }
+    let Some(t) = sched::task_mut(slot) else { return None };
+    if (*t).used == 0 || (*t).abi != ABI_LINUX {
+        return None;
+    }
+    let raw_tid = (*t).tid;
+    let raw_tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    let thread = (*t).thread != 0;
+    let parent = (*t).parent;
+
+    let mut ns_mnt = 0u16;
+    let mut ns_uts = 0u16;
+    let mut ns_pid = 0u16;
+    let mut ns_ipc = 0u16;
+    let mut pending = 0u16;
+    let mut local_tgid = raw_tgid;
+    let local_tid;
+
+    if thread {
+        // A CLONE_THREAD sibling joins the leader's namespaces and shares the
+        // leader's local TGID; it receives its own local TID.
+        let leader = match ns_lookup_slot(raw_tgid) {
+            Some(e) => Some(e),
+            None => ns_ensure_task(raw_tgid),
+        };
+        if let Some(l) = leader {
+            ns_mnt = (*l).ns_mnt;
+            ns_uts = (*l).ns_uts;
+            ns_pid = (*l).ns_pid;
+            ns_ipc = (*l).ns_ipc;
+            local_tgid = (*l).local_tgid;
+            pending = (*l).pending_pid;
+        }
+        if ns_pid != 0 {
+            let mut lt = ns_pid_alloc(ns_pid);
+            if lt == 0 {
+                lt = raw_tid;
+            }
+            local_tid = lt;
+        } else {
+            local_tid = raw_tid;
+        }
+    } else {
+        let parent_entry = if parent != 0 && parent != slot {
+            match ns_lookup_slot(parent) {
+                Some(e) => Some(e),
+                None => ns_ensure_task(parent),
+            }
+        } else {
+            None
+        };
+        if let Some(p) = parent_entry {
+            ns_mnt = (*p).ns_mnt;
+            ns_uts = (*p).ns_uts;
+            ns_pid = (*p).ns_pid;
+            ns_ipc = (*p).ns_ipc;
+            pending = (*p).pending_pid;
+        }
+        if pending != 0 {
+            ns_pid = pending;
+        }
+        if ns_pid != 0 {
+            let mut lt = ns_pid_alloc(ns_pid);
+            if lt == 0 {
+                lt = raw_tid;
+            }
+            local_tid = lt;
+            local_tgid = local_tid;
+        } else {
+            local_tid = raw_tid;
+            local_tgid = raw_tgid;
+        }
+    }
+
+    let e = ns_alloc_proc()?;
+    (*e).used = true;
+    (*e).thread = thread;
+    (*e).raw_slot = slot;
+    (*e).raw_tid = raw_tid;
+    (*e).raw_tgid = raw_tgid;
+    (*e).gen = gen;
+    (*e).local_tid = local_tid;
+    (*e).local_tgid = local_tgid;
+    (*e).ns_mnt = ns_mnt;
+    (*e).ns_uts = ns_uts;
+    (*e).ns_pid = ns_pid;
+    (*e).ns_ipc = ns_ipc;
+    (*e).pending_pid = pending;
+    NS_BY_SLOT[slot as usize] = ((e as usize - (&NS_PROC[0] as *const NsProc as usize))
+        / core::mem::size_of::<NsProc>()) as i16;
+    Some(e)
+}
+
+/// Called after a Linux fork/clone/vfork or a native->Linux spawn has installed
+/// all identity fields.  Registering eagerly keeps wait4/PID translation
+/// correct even if the child exits before its first syscall.
+pub unsafe fn ns_register_task(pid: u32) {
+    let _ = ns_ensure_task(pid);
+}
+
+unsafe fn ns_current_proc() -> Option<*mut NsProc> {
+    let t = sched::current();
+    if t.is_null() {
+        return None;
+    }
+    if (*t).abi != ABI_LINUX {
+        return None;
+    }
+    ns_ensure_task((*t).id)
+}
+
+unsafe fn ns_current_mnt() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_mnt).unwrap_or(0)
+}
+
+unsafe fn ns_current_uts() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_uts).unwrap_or(0)
+}
+
+unsafe fn ns_current_pidns() -> u16 {
+    ns_current_proc().map(|e| (*e).ns_pid).unwrap_or(0)
+}
+
+fn ns_copy(src: &[u8], dst: &mut [u8]) -> usize {
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    n
+}
+
+fn ns_component_match(path: &[u8], point: &[u8]) -> bool {
+    path.len() >= point.len()
+        && &path[..point.len()] == point
+        && (path.len() == point.len() || path[point.len()] == b'/')
+}
+
+/// Lexically normalize an absolute path.  Namespace mount points are compared
+/// this way; ordinary path resolution still lets the VFS resolve symlinks and
+/// `..` with POSIX semantics.
+fn ns_norm(path: &[u8], out: &mut [u8; NS_PATH_MAX]) -> Result<usize, i64> {
+    if path.is_empty() || path[0] != b'/' {
+        return Err(EINVAL as i64);
+    }
+    let mut len = 1usize;
+    out[0] = b'/';
+    let mut i = 1usize;
+    while i < path.len() {
+        while i < path.len() && path[i] == b'/' {
+            i += 1;
+        }
+        if i >= path.len() {
+            break;
+        }
+        let start = i;
+        while i < path.len() && path[i] != b'/' {
+            i += 1;
+        }
+        let comp = &path[start..i];
+        if comp == b"." {
+            continue;
+        }
+        if comp == b".." {
+            while len > 1 && out[len - 1] != b'/' {
+                len -= 1;
+            }
+            if len > 1 {
+                len -= 1;
+            }
+            continue;
+        }
+        let need = comp.len() + if len > 1 { 1 } else { 0 };
+        if len + need >= out.len() {
+            return Err(ENAMETOOLONG as i64);
+        }
+        if len > 1 {
+            out[len] = b'/';
+            len += 1;
+        }
+        out[len..len + comp.len()].copy_from_slice(comp);
+        len += comp.len();
+    }
+    Ok(len)
+}
+
+fn ns_write_root(id: u16, out: &mut [u8; 16]) -> usize {
+    // "/.ns" + decimal id, e.g. "/.ns7".  The initial namespace has no alias
+    // root and never calls this with id 0.
+    let mut buf = [0u8; 16];
+    buf[0] = b'/';
+    buf[1] = b'.';
+    buf[2] = b'n';
+    buf[3] = b's';
+    let mut pos = 4usize;
+    if id >= 10 {
+        buf[pos] = b'0' + (id / 10) as u8;
+        pos += 1;
+    }
+    buf[pos] = b'0' + (id % 10) as u8;
+    pos += 1;
+    out[..pos].copy_from_slice(&buf[..pos]);
+    pos
+}
+
+/// Translate a logical path into the VFS path for the calling mount namespace.
+unsafe fn ns_translate(path: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> Result<usize, i64> {
+    let Some(cur) = ns_current_proc() else {
+        return Ok(ns_copy(path, out));
+    };
+    let ns = (*cur).ns_mnt;
+    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+        return Ok(ns_copy(path, out));
+    }
+    let mut best: Option<&NsMountEntry> = None;
+    let mut best_len = 0usize;
+    for e in MNT_NS[ns as usize].entries.iter() {
+        if !e.used {
+            continue;
+        }
+        let point = &e.point[..e.point_len as usize];
+        if ns_component_match(path, point) && point.len() > best_len {
+            best = Some(e);
+            best_len = point.len();
+        }
+    }
+    let Some(e) = best else {
+        return Ok(ns_copy(path, out));
+    };
+    if e.hide {
+        return Err(ENOENT as i64);
+    }
+    let real_len = e.real_len as usize;
+    let suffix = &path[best_len..];
+    if real_len + suffix.len() > out.len() {
+        return Err(ENAMETOOLONG as i64);
+    }
+    out[..real_len].copy_from_slice(&e.real[..real_len]);
+    out[real_len..real_len + suffix.len()].copy_from_slice(suffix);
+    Ok(real_len + suffix.len())
+}
+
+/// Reverse of [`ns_translate`] for getcwd and proc-facing path reporting.
+unsafe fn ns_reverse_path(real: &[u8], out: &mut [u8; LINUX_PATH_MAX]) -> usize {
+    let Some(cur) = ns_current_proc() else {
+        return ns_copy(real, out);
+    };
+    let ns = (*cur).ns_mnt;
+    if ns == 0 || ns as usize >= nsabi::MAX_NS {
+        return ns_copy(real, out);
+    }
+    let mut best: Option<&NsMountEntry> = None;
+    let mut best_len = 0usize;
+    for e in MNT_NS[ns as usize].entries.iter() {
+        if !e.used || e.hide {
+            continue;
+        }
+        let r = &e.real[..e.real_len as usize];
+        if ns_component_match(real, r) && r.len() > best_len {
+            best = Some(e);
+            best_len = r.len();
+        }
+    }
+    if let Some(e) = best {
+        let point = &e.point[..e.point_len as usize];
+        let suffix = &real[best_len..];
+        if point.len() + suffix.len() <= out.len() {
+            out[..point.len()].copy_from_slice(point);
+            out[point.len()..point.len() + suffix.len()].copy_from_slice(suffix);
+            return point.len() + suffix.len();
+        }
+    }
+    let mut root = [0u8; 16];
+    let root_len = ns_write_root(ns, &mut root);
+    if ns_component_match(real, &root[..root_len]) {
+        let suffix = &real[root_len..];
+        if suffix.is_empty() {
+            out[0] = b'/';
+            return 1;
+        }
+        if suffix.len() <= out.len() {
+            out[..suffix.len()].copy_from_slice(suffix);
+            return suffix.len();
+        }
+    }
+    ns_copy(real, out)
+}
+
+fn ns_namespace_name(kind: nsabi::NsKind, id: u16, out: &mut [u8; 32]) -> usize {
+    let name = kind.name().as_bytes();
+    let mut pos = ns_copy(name, out);
+    if pos + 3 <= out.len() {
+        out[pos] = b':';
+        pos += 1;
+        out[pos] = b'[';
+        pos += 1;
+        let mut tmp = [0u8; 8];
+        let mut n = 0usize;
+        let mut v = id;
+        if v == 0 {
+            tmp[0] = b'0';
+            n = 1;
+        } else {
+            while v > 0 {
+                tmp[n] = b'0' + (v % 10) as u8;
+                n += 1;
+                v /= 10;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            if pos < out.len() {
+                out[pos] = tmp[n];
+                pos += 1;
+            }
+        }
+        if pos < out.len() {
+            out[pos] = b']';
+            pos += 1;
+        }
+    }
+    pos
+}
+
+/// Namespace index for a task, or None when the task is not a Linux task.
+unsafe fn ns_task_ns(pid: u32, kind: nsabi::NsKind) -> Option<u16> {
+    let e = ns_ensure_task(pid)?;
+    Some(match kind {
+        nsabi::NsKind::Mnt => (*e).ns_mnt,
+        nsabi::NsKind::Uts => (*e).ns_uts,
+        nsabi::NsKind::Pid => (*e).ns_pid,
+        nsabi::NsKind::Ipc => (*e).ns_ipc,
+    })
+}
+
+fn ns_sys_root() -> bool {
+    crate::cred::current().euid == 0
+}
+
+unsafe fn ns_clone_mounts(from: u16, to: u16) {
+    if from as usize >= nsabi::MAX_NS || to as usize >= nsabi::MAX_NS {
+        return;
+    }
+    MNT_NS[to as usize].entries = MNT_NS[from as usize].entries;
+    for e in MNT_NS[to as usize].entries.iter_mut() {
+        // Inherited mount objects are still owned by the namespace that
+        // created them.  A later unmount in this namespace must not detach
+        // them underneath the parent.
+        e.owned = false;
+    }
+}
+
+unsafe fn ns_clone_uts(from: u16, to: u16) {
+    if from as usize >= nsabi::MAX_NS || to as usize >= nsabi::MAX_NS {
+        return;
+    }
+    UTS_NS[to as usize].nodename = UTS_NS[from as usize].nodename;
+    UTS_NS[to as usize].domainname = UTS_NS[from as usize].domainname;
+}
+
+unsafe fn ns_unshare(flags: u64) -> i64 {
+    if flags & !nsabi::SUPPORTED_UNSHARE != 0 {
+        return EINVAL as i64;
+    }
+    if flags == 0 {
+        return 0;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    if flags & nsabi::CLONE_NEWNS != 0 {
+        let Some(id) = ns_alloc_mnt() else { return ENOSPC as i64 };
+        ns_clone_mounts((*cur).ns_mnt, id);
+        (*cur).ns_mnt = id;
+    }
+    if flags & nsabi::CLONE_NEWUTS != 0 {
+        let Some(id) = ns_alloc_uts() else { return ENOSPC as i64 };
+        ns_clone_uts((*cur).ns_uts, id);
+        (*cur).ns_uts = id;
+    }
+    if flags & nsabi::CLONE_NEWIPC != 0 {
+        let Some(id) = ns_alloc_ipc() else { return ENOSPC as i64 };
+        (*cur).ns_ipc = id;
+    }
+    if flags & nsabi::CLONE_NEWPID != 0 {
+        let Some(id) = ns_alloc_pid() else { return ENOSPC as i64 };
+        let parent = (*cur).ns_pid;
+        PID_NS[id as usize].parent = parent;
+        PID_NS[id as usize].level = if (parent as usize) < nsabi::MAX_NS {
+            PID_NS[parent as usize].level.saturating_add(1)
+        } else {
+            1
+        };
+        PID_NS[id as usize].next_pid = 1;
+        (*cur).pending_pid = id;
+    }
+    0
+}
+
+unsafe fn ns_setns(fd: i32, nstype: u64) -> i64 {
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    if nstype != 0
+        && nstype != nsabi::CLONE_NEWNS
+        && nstype != nsabi::CLONE_NEWUTS
+        && nstype != nsabi::CLONE_NEWIPC
+        && nstype != nsabi::CLONE_NEWPID
+    {
+        return EINVAL as i64;
+    }
+    let open = fd_open(fd);
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let raw = (*open).pipe as u8;
+    let kind_ok = (*open).kind == FD_NS;
+    fdtable::open_put(open);
+    if !kind_ok {
+        return EINVAL as i64;
+    }
+    let Some((kind, id)) = nsabi::decode_fd(raw) else { return EINVAL as i64 };
+    if nstype != 0 && nstype != kind.flag() {
+        return EINVAL as i64;
+    }
+    if id as usize >= nsabi::MAX_NS {
+        return EINVAL as i64;
+    }
+    let valid = match kind {
+        nsabi::NsKind::Mnt => MNT_NS[id as usize].used,
+        nsabi::NsKind::Uts => UTS_NS[id as usize].used,
+        nsabi::NsKind::Pid => PID_NS[id as usize].used,
+        nsabi::NsKind::Ipc => IPC_NS[id as usize].used,
+    };
+    if !valid {
+        return EINVAL as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    match kind {
+        nsabi::NsKind::Mnt => (*cur).ns_mnt = id as u16,
+        nsabi::NsKind::Uts => (*cur).ns_uts = id as u16,
+        nsabi::NsKind::Pid => (*cur).pending_pid = id as u16,
+        nsabi::NsKind::Ipc => (*cur).ns_ipc = id as u16,
+    }
+    0
+}
+
+fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i64> {
+    match fstype {
+        b"" | b"auto" | b"none" => Ok(None),
+        b"ferrumfs2" | b"ffs2" => Ok(Some(crate::mount::FsKind::FerrumFs2)),
+        b"ferrumfs" | b"ferrum" => Ok(Some(crate::mount::FsKind::FerrumFs)),
+        b"fat32" | b"vfat" | b"fat" => Ok(Some(crate::mount::FsKind::Fat32)),
+        _ => Err(ENODEV as i64),
+    }
+}
+
+unsafe fn ns_mount(
+    source: &[u8],
+    target: &[u8],
+    fstype: &[u8],
+    flags: u64,
+) -> i64 {
+    const MS_RDONLY: u64 = 1;
+    if flags & !MS_RDONLY != 0 {
+        return EINVAL as i64;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let mut norm = [0u8; NS_PATH_MAX];
+    let Ok(tlen) = ns_norm(target, &mut norm) else { return EINVAL as i64 };
+    let target = &norm[..tlen];
+    if target == b"/" {
+        return EINVAL as i64;
+    }
+    if target.starts_with(b"/proc") || target.starts_with(b"/dev") || target.starts_with(b"/.ns") {
+        return EINVAL as i64;
+    }
+    // Never mount on top of a private view: the alias tree would no longer
+    // correspond to a single logical path and unmount would be ambiguous.
+    let mut translated = [0u8; LINUX_PATH_MAX];
+    let Ok(tn) = ns_translate(target, &mut translated) else { return ENOENT as i64 };
+    if &translated[..tn] != target {
+        return EINVAL as i64;
+    }
+    let Some((src, snapshot)) = split_snapshot(source) else { return EINVAL as i64 };
+    if src.is_empty() {
+        return ENODEV as i64;
+    }
+    let Ok(src_str) = core::str::from_utf8(src) else { return EINVAL as i64 };
+    if src_str == "none" {
+        return ENODEV as i64;
+    }
+    let Ok(kind) = ns_kind_from_fstype(fstype) else { return ENODEV as i64 };
+    let volume = match crate::block::source_volume(src_str) {
+        Ok(v) => v,
+        Err(_) => return ENODEV as i64,
+    };
+    let rw = flags & MS_RDONLY == 0;
+    let cur_ns = ns_current_mnt();
+    let mut real = [0u8; NS_REAL_MAX];
+    let real_n;
+    if cur_ns == 0 {
+        if tn >= real.len() {
+            return ENAMETOOLONG as i64;
+        }
+        real[..tn].copy_from_slice(&translated[..tn]);
+        real_n = tn;
+    } else {
+        let mut root = [0u8; 16];
+        let rl = ns_write_root(cur_ns, &mut root);
+        if rl + tn >= real.len() {
+            return ENAMETOOLONG as i64;
+        }
+        real[..rl].copy_from_slice(&root[..rl]);
+        real[rl..rl + tn].copy_from_slice(&translated[..tn]);
+        real_n = rl + tn;
+    }
+    let Ok(real_str) = core::str::from_utf8(&real[..real_n]) else { return EINVAL as i64 };
+    // Materialize the mount point and any private alias parents first.
+    if unsafe { crate::vfs::mkdir_result(real_str) }.is_err() {
+        return ENOENT as i64;
+    }
+    let result = unsafe {
+        crate::vfs::mount_volume(volume, real_str, kind, rw, snapshot)
+    };
+    match result {
+        Ok(_) => {
+            if cur_ns != 0 {
+                if let Some(slot) = ns_free_mount_entry(cur_ns) {
+                    let e = &mut MNT_NS[cur_ns as usize].entries[slot];
+                    e.used = true;
+                    e.owned = true;
+                    e.hide = false;
+                    e.point_len = tlen as u8;
+                    e.point[..tlen].copy_from_slice(target);
+                    e.real_len = real_n as u8;
+                    e.real[..real_n].copy_from_slice(&real[..real_n]);
+                } else {
+                    let _ = unsafe { crate::vfs::umount(real_str) };
+                    return ENOSPC as i64;
+                }
+            }
+            0
+        }
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+fn split_snapshot(source: &[u8]) -> Option<(&[u8], Option<&str>)> {
+    if let Some(at) = source.iter().position(|&b| b == b'@') {
+        let base = &source[..at];
+        let name = core::str::from_utf8(&source[at + 1..]).ok()?;
+        if name.is_empty() || name.contains('/') {
+            return None;
+        }
+        Some((base, Some(name)))
+    } else {
+        Some((source, None))
+    }
+}
+
+unsafe fn ns_free_mount_entry(ns: u16) -> Option<usize> {
+    for (i, e) in MNT_NS[ns as usize].entries.iter().enumerate() {
+        if !e.used {
+            return Some(i);
+        }
+    }
+    None
+}
+
+unsafe fn ns_umount(target: &[u8], flags: u64) -> i64 {
+    if flags != 0 {
+        return EINVAL as i64;
+    }
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    let mut norm = [0u8; NS_PATH_MAX];
+    let Ok(tlen) = ns_norm(target, &mut norm) else { return EINVAL as i64 };
+    let target = &norm[..tlen];
+    let cur_ns = ns_current_mnt();
+    if cur_ns == 0 {
+        let Ok(s) = core::str::from_utf8(target) else { return EINVAL as i64 };
+        return match unsafe { crate::vfs::umount(s) } {
+            Ok(()) => 0,
+            Err(e) => crate::mount::errno(e),
+        };
+    }
+    let mut found: Option<usize> = None;
+    for (i, e) in MNT_NS[cur_ns as usize].entries.iter().enumerate() {
+        if e.used && !e.hide && &e.point[..e.point_len as usize] == target {
+            found = Some(i);
+            break;
+        }
+    }
+    let Some(i) = found else { return EINVAL as i64 };
+    // A nested private mount would become unreachable when its parent is
+    // hidden; Linux reports EBUSY for the same shape.
+    for e in MNT_NS[cur_ns as usize].entries.iter() {
+        if e.used && !e.hide {
+            let p = &e.point[..e.point_len as usize];
+            if p.len() > tlen && p.starts_with(target) && p[tlen] == b'/' {
+                return EBUSY as i64;
+            }
+        }
+    }
+    let e = MNT_NS[cur_ns as usize].entries[i];
+    let real_n = e.real_len as usize;
+    let mut shared = false;
+    for ns in 0..nsabi::MAX_NS {
+        if ns as u16 == cur_ns {
+            continue;
+        }
+        for other in MNT_NS[ns].entries.iter() {
+            if other.used && !other.hide && other.real_len as usize == real_n
+                && &other.real[..real_n] == &e.real[..real_n]
+            {
+                shared = true;
+                break;
+            }
+        }
+        if shared {
+            break;
+        }
+    }
+    if !e.owned || shared {
+        // Hiding is the only honest operation while another namespace still
+        // references the same underlying VFS mount.  The underlying directory
+        // is not exposed (this is not Linux's "reveal the covered directory").
+        MNT_NS[cur_ns as usize].entries[i].hide = true;
+        MNT_NS[cur_ns as usize].entries[i].owned = false;
+        return 0;
+    }
+    let Ok(real_str) = core::str::from_utf8(&e.real[..real_n]) else { return EINVAL as i64 };
+    match unsafe { crate::vfs::umount(real_str) } {
+        Ok(()) => {
+            MNT_NS[cur_ns as usize].entries[i] = NsMountEntry::new();
+            0
+        }
+        Err(err) => crate::mount::errno(err),
+    }
+}
+
+/// Open `/proc/<pid>/ns/<kind>` as a synthetic namespace handle.
+unsafe fn ns_open_file(path: &[u8], flags: u64) -> Option<i64> {
+    let Some((pid, kind)) = nsabi::parse_proc_ns_path(path) else { return None };
+    if flags as u32 & fdtable::O_ACCMODE != 0 {
+        return Some(EACCES as i64);
+    }
+    if flags & (O_CREAT | O_EXCL | O_TRUNC) != 0 {
+        return Some(EACCES as i64);
+    }
+    let target = if pid == nsabi::SELF_PID {
+        let t = sched::current();
+        if t.is_null() {
+            return Some(ESRCH as i64);
+        }
+        (*t).id
+    } else {
+        pid
+    };
+    let Some(id) = ns_task_ns(target, kind) else { return Some(ESRCH as i64) };
+    if id as usize >= nsabi::MAX_NS {
+        return Some(ENOENT as i64);
+    }
+    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let ce = flags & O_CLOEXEC != 0;
+    Some(install_kind(FD_NS, nsabi::encode_fd(kind, id as u8), 0, status, ce))
+}
+
+unsafe fn ns_readlink(path: &[u8], out: &mut [u8]) -> Option<usize> {
+    let (pid, kind) = nsabi::parse_proc_ns_path(path)?;
+    let target = if pid == nsabi::SELF_PID {
+        let t = sched::current();
+        if t.is_null() {
+            return None;
+        }
+        (*t).id
+    } else {
+        pid
+    };
+    let id = ns_task_ns(target, kind)?;
+    let mut name = [0u8; 32];
+    let n = ns_namespace_name(kind, id, &mut name);
+    let copy = n.min(out.len());
+    out[..copy].copy_from_slice(&name[..copy]);
+    Some(copy)
+}
+
+unsafe fn ns_sethostname(value: &[u8], domain: bool) -> i64 {
+    if !ns_sys_root() {
+        return EPERM as i64;
+    }
+    if value.len() > nsabi::UTS_LEN {
+        return EINVAL as i64;
+    }
+    let Some(cur) = ns_current_proc() else { return EINVAL as i64 };
+    let id = (*cur).ns_uts as usize;
+    if id >= nsabi::MAX_NS || !UTS_NS[id].used {
+        return EINVAL as i64;
+    }
+    if domain {
+        let field = &mut UTS_NS[id].domainname;
+        for b in field.iter_mut() {
+            *b = 0;
+        }
+        field[..value.len()].copy_from_slice(value);
+    } else {
+        let field = &mut UTS_NS[id].nodename;
+        for b in field.iter_mut() {
+            *b = 0;
+        }
+        field[..value.len()].copy_from_slice(value);
+    }
+    0
+}
+
+unsafe fn ns_getpid() -> i64 {
+    match ns_current_proc() {
+        Some(e) => (*e).local_tgid as i64,
+        None => sched::current_tgid() as i64,
+    }
+}
+
+unsafe fn ns_gettid() -> i64 {
+    match ns_current_proc() {
+        Some(e) => (*e).local_tid as i64,
+        None => sched::current_tid() as i64,
+    }
+}
+
+unsafe fn ns_getppid() -> i64 {
+    let t = sched::current();
+    if t.is_null() {
+        return 0;
+    }
+    let raw = (*t).parent;
+    if raw == 0 {
+        return 0;
+    }
+    let cur_ns = ns_current_pidns();
+    if let Some(p) = ns_lookup_slot(raw) {
+        if (*p).ns_pid == cur_ns {
+            return (*p).local_tgid as i64;
+        }
+        if cur_ns != 0 {
+            return 0;
+        }
+    }
+    if cur_ns == 0 {
+        raw as i64
+    } else {
+        0
+    }
+}
+
+/// Translate a pid in the caller's PID namespace to a raw task slot.
+unsafe fn ns_local_to_raw_pid(local: u32) -> Option<u32> {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return Some(local);
+    }
+    for e in NS_PROC.iter() {
+        if ns_entry_valid(e)
+            && !e.thread
+            && e.ns_pid == ns
+            && e.local_tgid == local
+        {
+            return Some(e.raw_tgid);
+        }
+    }
+    None
+}
+
+/// Translate a raw task slot to a pid in the caller's PID namespace.
+/// Local PID/TID for a just-created task slot.  Fork-like children and clone
+/// siblings return the local ID, not the raw scheduler slot.
+unsafe fn ns_local_tid_of(raw_slot: u32) -> u32 {
+    match ns_lookup_slot(raw_slot) {
+        Some(e) => (*e).local_tid,
+        None => raw_slot,
+    }
+}
+
+/// The ID of a just-created child as seen in the caller's PID namespace.
+/// A caller that unshared CLONE_NEWPID remains in its old namespace and sees
+/// the child's raw slot (the initial-namespace PID); a caller already in the
+/// same namespace sees the child's local ID.
+unsafe fn ns_child_id_in_caller(raw_slot: u32) -> u32 {
+    let cur = ns_current_pidns();
+    match ns_lookup_slot(raw_slot) {
+        Some(e) if (*e).ns_pid == cur => (*e).local_tid,
+        _ => raw_slot,
+    }
+}
+
+unsafe fn ns_raw_to_local_pid(raw: u32) -> u32 {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return raw;
+    }
+    if let Some(e) = ns_lookup_slot(raw) {
+        if (*e).ns_pid == ns {
+            return (*e).local_tgid;
+        }
+    }
+    raw
+}
+
+/// Translate a local thread id to `(raw tid, raw tgid, raw task slot)`.
+unsafe fn ns_local_to_raw_tid(local: u32) -> Option<(u32, u32, u32)> {
+    let ns = ns_current_pidns();
+    if ns == 0 {
+        return None;
+    }
+    for e in NS_PROC.iter() {
+        if ns_entry_valid(e) && e.ns_pid == ns && e.local_tid == local {
+            return Some((e.raw_tid, e.raw_tgid, e.raw_slot));
+        }
+    }
+    None
+}
+
+unsafe fn ns_uname_nodename(out: &mut [u8; 65]) {
+    let id = ns_current_uts() as usize;
+    if id < nsabi::MAX_NS && UTS_NS[id].used {
+        out.copy_from_slice(&UTS_NS[id].nodename);
+    } else {
+        out[..nsabi::DEFAULT_NODENAME.len()].copy_from_slice(nsabi::DEFAULT_NODENAME);
+    }
+}
+
+unsafe fn ns_uname_domain(out: &mut [u8; 65]) {
+    let id = ns_current_uts() as usize;
+    if id < nsabi::MAX_NS && UTS_NS[id].used {
+        out.copy_from_slice(&UTS_NS[id].domainname);
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // ABI gate: native tasks may not reach the Linux table, even though
@@ -13161,7 +15738,9 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
             sched::kill_current_sig(SIGKILL as u8);
         }
     }
-    let mut ret: i64 = match regs.nr {
+    let mut ret: i64 = match unsafe { seccomp_precheck(regs) } {
+        Some(v) => v,
+        None => match regs.nr {
         0 => sys_read(regs),
         1 => sys_write(regs),
         2 => sys_open(regs),
@@ -13183,6 +15762,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         40 => sys_sendfile(regs),
         23 => sys_select(regs),
         270 => sys_pselect6(regs),
+        272 => sys_unshare(regs),
         22 => {
             let saved = regs.rsi;
             regs.rsi = 0;
@@ -13219,6 +15799,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         138 => sys_fstatfs(regs),
         162 => sys_sync(regs),
         306 => sys_syncfs(regs),
+        165 => sys_mount(regs),
+        166 => sys_umount2(regs),
+        170 => sys_sethostname(regs),
+        171 => sys_setdomainname(regs),
         90 => sys_chmod(regs),
         91 => sys_fchmod(regs),
         92 => sys_chown(regs),
@@ -13307,19 +15891,19 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         9 => sys_mmap(regs),
         10 => sys_mprotect(regs),
         12 => sys_brk(regs),
-        39 => sched::current_tgid() as i64, // getpid
+        39 => unsafe { ns_getpid() }, // getpid
         63 => sys_uname(regs),
         221 => sys_fadvise(regs),
         247 => sys_waitid(regs),
         285 => sys_fallocate(regs),
         109 => sys_setpgid(regs),
-        110 => unsafe { (*sched::current()).parent as i64 }, // getppid
+        110 => unsafe { ns_getppid() }, // getppid
         111 => unsafe { sched::get_pgid(sched::current_tgid()) as i64 },
         112 => sys_setsid(regs),
         121 => sys_getpgid(regs),
         124 => sys_getsid(regs),
         131 => sys_sigaltstack(regs),
-        186 => sched::current_tid() as i64, // gettid
+        186 => unsafe { ns_gettid() }, // gettid
         188 => sys_setxattr_common(regs, true),
         189 => sys_setxattr_common(regs, false),
         190 => sys_fsetxattr(regs),
@@ -13343,6 +15927,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         145 => sys_sched_getscheduler(regs),
         299 => sys_recvmmsg(regs),
         307 => sys_sendmmsg(regs),
+        308 => sys_setns(regs),
         309 => sys_getcpu(regs),
         324 => sys_membarrier(regs),
         332 => sys_statx(regs),
@@ -13358,6 +15943,11 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         441 => sys_epoll_pwait2(regs),
         282 => sys_signalfd(regs),
         289 => sys_signalfd4(regs),
+        222 => sys_timer_create(regs),
+        223 => sys_timer_settime(regs),
+        224 => sys_timer_gettime(regs),
+        225 => sys_timer_getoverrun(regs),
+        226 => sys_timer_delete(regs),
         283 => sys_timerfd_create(regs),
         286 => sys_timerfd_settime(regs),
         287 => sys_timerfd_gettime(regs),
@@ -13382,6 +15972,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         231 => sys_exit_group(regs),
         158 => sys_arch_prctl(regs),
         _ => ENOSYS as i64,
+        },
     };
     if regs.nr != 15 {
         unsafe {

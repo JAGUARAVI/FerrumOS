@@ -106,8 +106,9 @@ linux: pid 2 exited (0)
   reserves a high range and then remaps pieces of it. Per-map limits are
   256 MiB for file-backed mappings, 16 GiB for anonymous mappings and 64 GiB
   for `PROT_NONE` reservations. Anonymous private mappings are demand-paged:
-  `mmap` records a bounded VMA and the first read/write/execute fault
-  allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`,
+  `mmap` records a per-process VMA (heap-backed vector, capped at 65530
+  entries; see `docs/DEMAND_PAGING.md`) and the first read/write/execute
+  fault allocates a zeroed page. `MAP_POPULATE`, the stack, `brk`,
   shared-anonymous mappings and ELF segments stay eager.
   **Mounted-file mappings (private and `MAP_SHARED`, all sizes) are
   demand-paged through a bounded 32 MiB VFS page cache**: the fault maps the
@@ -243,8 +244,10 @@ magic/block counts),
 (`AT_SYMLINK_NOFOLLOW`), `statx` (`AT_SYMLINK_NOFOLLOW` and `stx_nlink`),
 `faccessat`
 (AT_FDCWD and absolute paths), `prctl` (name, dumpable set/get,
-no_new_privs set/get), `seccomp` (strict mode only), `getrusage`, `sysinfo`,
+no_new_privs set/get), `seccomp` (strict + classic-BPF filter mode),
+`getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
+POSIX `timer_create`/`settime`/`gettime`/`getoverrun`/`delete`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
 `getpid`, `getppid`, `gettid`, `uname`, `arch_prctl`
@@ -430,14 +433,108 @@ the stored value. `seccomp(SECCOMP_SET_MODE_STRICT, 0, 0)` enables Linux
 strict mode: only `read`, `write`, `_exit` and `rt_sigreturn` are dispatched;
 any other syscall kills the offending process with SIGKILL, which `wait4`
 reports as `WIFSIGNALED`. Strict mode is inherited and preserved across exec.
-`SECCOMP_SET_MODE_FILTER` returns `EOPNOTSUPP` because there is no BPF
-verifier/interpreter; a filter is never silently accepted.
+`SECCOMP_SET_MODE_FILTER` installs a real classic-BPF filter after a bounded
+verifier (4096 instructions, forward jumps only, 4-byte aligned loads inside
+the 64-byte `seccomp_data`, 16-word scratch memory).  `ALLOW`, `ERRNO`,
+`KILL_PROCESS`, `KILL_THREAD`, `TRAP`, `TRACE` (ENOSYS without a tracer),
+`LOG` (allow, no audit backend) and `USER_NOTIF` (ENOSYS) are decoded; the
+most restrictive action wins.  A filter install requires
+`PR_SET_NO_NEW_PRIVS` because there is no capability model.  Chains are
+refcounted, inherited by fork/vfork/clone and preserved across exec, with
+copy-on-write nodes so a child install cannot change the parent.  Every
+nonzero flag (including `SECCOMP_FILTER_FLAG_TSYNC`) returns `EINVAL`;
+TSYNC, listener fds, logging and ptrace integration are absent.
 `SECCOMP_GET_ACTION_AVAIL` accepts flags 0 and a user pointer to a `u32`
-action via arg3, returning 0 for `KILL_PROCESS`/`ALLOW` and `EOPNOTSUPP` for
+action via arg3, returning 0 for the enforced actions and `EOPNOTSUPP` for
 anything else (`EINVAL` for nonzero flags, `EFAULT` for a bad pointer).
-`tests/linux/seccomp_probe.c` covers flags, fork inheritance, the SIGKILL
-violation, allowed `write`+`_exit`, and filter refusal. There is no seccomp
-filter, TSYNC, user notification, LSM, capability or namespace interaction.
+`tests/linux/seccomp_probe.c` covers flags, fork/exec inheritance, strict
+mode, BPF allow/errno/kill/trap, arch/argument checks, stacked filters,
+copy-on-write isolation and invalid programs.  See `docs/SECCOMP.md`.
+
+### POSIX timers
+
+`timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/
+`timer_delete` are implemented over a bounded 16-slot, process-owned table.
+The clock base is the same CMOS wall clock / PIT uptime split as
+`clock_gettime`: `CLOCK_REALTIME` (and coarse/alarm variants) uses wall time,
+`CLOCK_MONOTONIC` (and raw/coarse/boottime variants) uses uptime.
+`CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` are `EINVAL`
+because there is no per-task CPU clock.  Resolution is the 1 ms PIT tick.
+
+`SIGEV_SIGNAL` queues the requested standard signal on the process (no
+`siginfo.si_value` payload); `SIGEV_NONE` advances the timer without a
+signal.  Notification modes other than those two return `EOPNOTSUPP`.
+`TIMER_ABSTIME`, one-shot and interval timers are supported; the overrun
+count is the number of expirations skipped while a previous signal was still
+pending.  Timers are not inherited by fork, are disassociated by execve, and
+are dropped when the process's last leader slot is reaped.  The 17th live
+timer returns `EAGAIN`.  `alarm`, `getitimer` and `setitimer` remain ENOSYS.
+`tests/linux/timer_probe.c` proves invalid IDs/clocks/notification modes,
+one-shot/interval/absolute delivery, overrun, SIGEV_NONE, fork/exec
+semantics and the bounded table.
+
+### Namespaces (mount, UTS, PID, IPC)
+
+`unshare(272)` accepts `CLONE_NEWNS` (`0x0002_0000`), `CLONE_NEWUTS`
+(`0x0400_0000`), `CLONE_NEWIPC` (`0x0800_0000`) and `CLONE_NEWPID`
+(`0x2000_0000`). `setns(308)` accepts a synthetic `/proc/<pid>/ns/{mnt,uts,pid,ipc}`
+descriptor and joins that namespace. Both calls require `euid == 0`; there is
+no user namespace, so no unprivileged namespace creation exists. User, net,
+cgroup and time namespace flags return `EINVAL` instead of pretending to
+isolate. Namespace records live in a fixed 12-entry table per kind
+(`ENOSPC` when exhausted) and are never reclaimed, so a stale `nsfs`
+descriptor can keep an old record addressable until reboot.
+
+**UTS.** `unshare(CLONE_NEWUTS)` copies the current nodename/domainname, and
+`sethostname(170)`/`setdomainname(171)` update only the calling namespace
+(0..64 bytes, root only, `EINVAL` above 64). `uname(63)` reports the
+namespace's nodename and domainname. Children inherit the UTS namespace.
+There is no `/proc/sys/kernel/hostname` and no sysctl surface.
+
+**PID.** `unshare(CLONE_NEWPID)` follows Linux's rule that the caller does not
+move: it records the new namespace for subsequent children. The first child is
+local PID 1, later children and threads receive monotonically increasing local
+IDs, and `getpid`, `getppid`/`gettid`, `wait4`/`waitid`, `kill`, `tgkill` and
+`pidfd_open` translate between the caller's local IDs and raw scheduler slots.
+A child whose parent lives outside its PID namespace observes `getppid() ==
+0`. This is **not a full PID namespace**: there is no namespace-init reaping or
+kill-on-init-exit, `/proc` still exposes global task IDs and is not per-PID-
+namespace, process groups/sessions/pgids remain global, ancestor-to-descendant
+signalling by the descendant's local PID is not implemented, and `CLONE_NEWPID`
+via `clone3`/`clone` is still refused. The probe checks local PIDs 1 and 2,
+`getppid` 0/1, local `wait4`, self-`kill`, `ESRCH` for an unmapped PID, and
+that the parent keeps its own ID space.
+
+**Mount.** Each task has a mount namespace with a private table of up to
+8 overrides. The initial namespace is the native VFS mount table. A
+non-initial namespace maps its logical paths through an internal alias tree
+`/.ns<N>/...`: `mount(165)` materializes the target below that tree, so
+sibling namespaces and the native shell cannot reach the mount through normal
+paths. `umount2(166)` detaches a namespace-owned mount when no other namespace
+references it; otherwise it marks the path hidden in this namespace. The alias
+tree is reserved and absolute user paths beginning `/.ns` are rejected.
+Limits are exact and intentional: block-device sources only (FerrumFS1, FFS2,
+FAT32), `MS_RDONLY` or flags 0, no tmpfs/proc/bind/remount/move-mount, mount
+targets may not be inside an existing private view, absolute symlink targets
+are resolved by the shared VFS (so they do not re-enter the caller's private
+view), `/proc/self/mounts` and `/proc/self/mountinfo` are not namespace-aware,
+`/proc/self/exe` and recorded exec paths can expose the internal alias for a
+binary executed from a private mount, and detached mounts do not reveal the
+covered directory. `setns(CLONE_NEWNS)` switches the calling task's view (not
+other threads), so a multithreaded process can observe per-thread views unlike
+Linux's normal shared behavior.
+
+**IPC.** `CLONE_NEWIPC` allocates a real namespace identity, visible through
+`/proc/self/ns/ipc`. There are no System V `shmget`/`semget`/`msgget` objects
+yet, so isolation is currently vacuous; the record exists so future IPC
+objects have a namespace key rather than being silently global.
+
+`tests/linux/ns_probe.c` (run by `make test-linux`) covers positive and
+negative `unshare`/`setns` results, UTS child/parent isolation and inheritance,
+a private FFS2 mount that the parent cannot see, joining the child's mount and
+UTS namespaces through `/proc/<pid>/ns/*`, mount cleanup, IPC identity change,
+PID 1/2 translation, local `wait4`/`kill`, and the documented `EINVAL`/`EBADF`/
+`ENODEV` refusals.
 
 ### epoll, EPOLLET and EPOLLONESHOT
 
@@ -568,8 +665,10 @@ change that. The measured dependency and syscall evidence in
   `sendto` and `statx`.
 * GTK needs a display server (X11 or Wayland), fontconfig, D-Bus, NSS, a
   writable profile, certificates, locale/timezone data, and a sandbox
-  (seccomp filters/namespaces). FerrumOS has strict seccomp only, but no
-  filter BPF, namespaces, LSM or capability model.
+  (seccomp filters/namespaces). FerrumOS has strict seccomp and a bounded
+  classic-BPF filter mode, plus bounded mount/UTS/PID/IPC namespaces, but no
+  TSYNC, user notification, user/network/cgroup namespaces, LSM or capability
+  model.
 * The current Linux layer supports static, dynamic ET_EXEC and PIE main
   images plus a high mmap arena with anonymous demand paging, COW fork and
   32 MiB of bounded file-backed page cache.  Mounted-file `MAP_PRIVATE` and
@@ -585,12 +684,13 @@ change that. The measured dependency and syscall evidence in
   mapping refcounts are released at address-space teardown. Threads, real futex,
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
   wait4, waitid, basic signals, pipes/dup/sendfile, poll, epoll, eventfd,
-  timerfd, `signalfd`, `openat2`, `clone3`, `pidfd_getfd`, file locks and
-  TTY job control now work (see `make test-ptyjob`, `test-threads` and
-  `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the polling
-  core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter exclusive
-  wakeups), and the syscall gaps above (seccomp BPF, namespaces, POSIX timers,
-  full signal siginfo, page cache) remain real blockers for Firefox/GTK.
+  timerfd, POSIX timers, `signalfd`, `openat2`, `clone3`, `pidfd_getfd`, file
+  locks and TTY job control now work (see `make test-ptyjob`, `test-threads`
+  and `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the
+  polling core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter
+  exclusive wakeups), and the syscall gaps above (seccomp TSYNC/user-notif,
+  user/network namespaces, full signal siginfo, page cache) remain real
+  blockers for Firefox/GTK.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (anonymous demand paging, COW fork and a bounded demand-paged file
@@ -614,14 +714,14 @@ python3 tests/linux/syscall_matrix.py           # rewrite the TSV
 python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
-Summary at the time of this audit: **186 numbers live**, **193 ENOSYS**, 97
-numbers referenced by a probe (raw `SYS_*` or the matching libc wrapper in
-`tests/linux/*.c`), and 100 numbers in the host headless Firefox checklist
-(`tests/linux/required-syscalls.txt`).  Five checklist calls
-were still absent after this milestone: `getpriority`, `setpriority`,
-`sendmmsg`, `quotactl` and `unshare`.  Do not read the 186 as "Linux ABI
-complete": the live column includes intentional subsets (see the `notes`
-column) and some numbers are absent by design (modules, BPF, namespaces,
+Summary after the merged namespace + seccomp/POSIX-timer milestones:
+**201 numbers live**, **178 ENOSYS**, 114 numbers referenced by a probe (raw
+`SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
+the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  One
+checklist call remains absent: `quotactl` (and the namespace surface is a
+documented subset, not full Linux namespaces).  Do not read the 201 as "Linux
+ABI complete": the live column includes intentional subsets (see the `notes`
+column) and some numbers are absent by design (user/net/cgroup namespaces,
 io_uring, quotas, NUMA policy, ...).  The matrix is the authority; this prose
 only highlights the browser/toolkit-relevant pieces.
 
@@ -679,22 +779,28 @@ the negative cases.
   pids are outside this kernel's scheduling-control scope and report `ESRCH`,
   negative pids `EINVAL`, and a NULL `sched_param` `EFAULT`.  `sched_getparam`
   and `sched_getscheduler` are on the host Firefox checklist.  There is no
-  nice weighting: `getpriority`/`setpriority` remain ENOSYS rather than
-  pretending to apply a value the scheduler does not honor.
+  nice weighting in the scheduler: `getpriority`/`setpriority` store and report
+  the nice value (see the dedicated section below) but do not change CPU
+  share.
 
 ### Meaningful remaining gaps for GTK / Firefox / toolkits
 
 The browser stack does not run, so none of this is a Firefox parity claim.
 Ordered by what blocks real applications first:
 
-1. **seccomp BPF filters** — only `SECCOMP_SET_MODE_STRICT` and
-   `PR_SET_NO_NEW_PRIVS` exist; `SECCOMP_SET_MODE_FILTER` is refused.  Firefox
-   and Chromium content sandboxes need the BPF verifier and per-task filter
-   chains.
-2. **Namespaces / sandbox filesystem API** — `unshare`, `setns`, `mount`,
-   `umount2`, `open_tree`, `move_mount`, `fsopen`/`fsconfig`/`fsmount` are
-   ENOSYS.  There is no mount namespace or user namespace to build a sandbox
-   in, and no `pivot_root`/`chroot`.
+1. **seccomp maturity** — classic-BPF `SECCOMP_SET_MODE_FILTER`, strict
+   mode and per-task filter chains exist (see `docs/SECCOMP.md`), but TSYNC,
+   user notification/listener fds, an audit log, ptrace tracing and
+   speculative-store filtering are absent.  Firefox/Chromium sandboxes also
+   need namespaces: bounded mount/UTS/PID/IPC namespaces exist, but user,
+   network, cgroup and time namespaces do not.
+2. **Namespaces / sandbox filesystem API** — mount, UTS, PID and IPC
+   namespaces now have a bounded implementation (`unshare`/`setns`/`mount`/
+   `umount2`); user, network, cgroup and time namespaces, `pivot_root`,
+   `chroot`, `open_tree`, `move_mount`, `mount_setattr`, `fsopen`/`fsconfig`/
+   `fsmount`, tmpfs/proc/bind mounts and mount propagation are still absent.
+   The exact limits are in the namespace section above.  A container runtime
+   cannot be hosted yet.
 3. **Page cache and file-backed mmap maturity** — large libxul/GTK libraries
    need a file-backed page cache, reclaim and MAP_SHARED writeback.  This
    branch deliberately did not touch `mmap`/VMA/page-cache code; that work is
@@ -705,8 +811,11 @@ Ordered by what blocks real applications first:
    `rt_tgsigqueueinfo` and full 128-byte `siginfo` payloads are ENOSYS/partial.
    Firefox's crash reporter and some GLib paths probe these.
 5. **POSIX timers** — `timer_create`/`timer_settime`/`timer_gettime`/
-   `timer_getoverrun`/`timer_delete` are absent; `timerfd` is the supported
-   interface.  `alarm`, `getitimer` and `setitimer` are also absent.
+   `timer_getoverrun`/`timer_delete` now work over a bounded 16-slot
+   process-owned table (`SIGEV_SIGNAL`/`SIGEV_NONE`, one-shot/interval/
+   `TIMER_ABSTIME`, millisecond PIT resolution).  `SIGEV_THREAD`,
+   `SIGEV_THREAD_ID`, `siginfo.si_value` delivery and CPU-clock timers are
+   absent; `alarm`, `getitimer` and `setitimer` remain absent.
 6. **Async/zero-copy file and socket calls** — `splice`, `tee`, `vmsplice`,
    `copy_file_range`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `sendmmsg` and
    `recvmmsg` are absent.  glibc and GLib usually fall back, but large file
@@ -737,8 +846,8 @@ Ordered by what blocks real applications first:
     PTY, evdev, DRM/KMS, audio) and does not cover the full DRM/GBM/EGL ioctl
     range; there is no `/dev/dri` render-node parity claim.
 14. **Networking** — the e1000 path is IPv4 with IPv6 loopback only; there is
-    no external IPv6/NDP, VLAN or link-state event surface, and no `sendmmsg`
-    batching.
+    no external IPv6/NDP, VLAN or link-state event surface.  `sendmmsg`/
+    `recvmmsg` are sendmsg/recvmsg loops, not kernel batched I/O.
 15. **Bounded kernel tables** — `eventfd` and `timerfd` each have 8 slots and
     `epoll` now has 32 (raised from 4 during this milestone because the ABI
     suite legitimately exhausted it).  Closing a descriptor does not yet
@@ -750,14 +859,15 @@ Ordered by what blocks real applications first:
 
 ### Scope/overlap note
 
-This milestone changed only `kernel/src/linux.rs`, constants in
-`kernel/src/linux_abi/numbers.rs`, `tests/linux/`, `docs/LINUX_ABI.md` and the
-Makefile.  It did not touch the VFS/FS drivers, page cache, `/proc` streams,
-browser/TLS, Wayland/desktop, net/virtio, audio/USB, D-Bus, SMP or scheduler
-internals.  The `sched_*` calls read the existing task table and never migrate
-or reprioritize a task; `rseq` depends on the current BSP-pinning invariant.
-The page-cache and `/proc` work in other worktrees will need to rebase the
-matrix (`python3 tests/linux/syscall_matrix.py`) if they add dispatch arms.
+This milestone changed only `kernel/src/linux.rs`, the pure constants/parser
+in `kernel/src/linux_abi/namespace.rs`, `tests/linux/`, `docs/LINUX_ABI.md` and
+`docs/PROCESS_ABI.md`.  It did not touch the VFS/FS drivers, page cache,
+`/proc` streams, browser/TLS, Wayland/desktop, net/virtio, audio/USB, D-Bus,
+SMP or scheduler internals.  The `sched_*` calls read the existing task table
+and never migrate or reprioritize a task; `rseq` and the namespace records
+depend on the current BSP-pinning invariant.  The page-cache and `/proc` work
+in other worktrees will need to rebase the matrix
+(`python3 tests/linux/syscall_matrix.py`) if they add dispatch arms.
 
 ## Browser that does run
 

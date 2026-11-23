@@ -10,10 +10,10 @@
 
 use crate::pci::{self, PciDevice};
 use crate::pmm;
-use crate::sync::IrqSpinLock;
+use crate::sync::{IrqSpinLock, SpinLock};
 use crate::vmm;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU8, AtomicU64, Ordering};
 
 /// Allocate a zeroed DMA page usable by this controller.  A CAP.S64=0 HBA
 /// cannot address physical memory above 4 GiB; refuse rather than program a
@@ -117,43 +117,40 @@ impl AhciError {
     }
 }
 
-/// Bounded polling helper.  TSC milliseconds are the primary limit; the spin
-/// count only matters if the TSC was never calibrated.
+/// Bounded polling helper.  The PIT wall clock is primary; the TSC fallback is
+/// frequency-clamped so a bad TCG calibration cannot stretch a timeout into a
+/// multi-minute hang.  A spin cap only matters if both clocks are frozen.
 struct Waiter {
-    start_tsc: u64,
-    limit_ms: u64,
-    spins: u64,
+    deadline: crate::block::Deadline,
 }
 
 impl Waiter {
     fn new(limit_ms: u64) -> Self {
         Waiter {
-            start_tsc: crate::pit::tsc(),
-            limit_ms,
-            spins: 0,
+            deadline: crate::block::Deadline::new(limit_ms),
         }
     }
 
     fn expired(&mut self) -> bool {
-        self.spins = self.spins.wrapping_add(1);
-        // The spin cap only matters if the TSC was never calibrated.
-        if self.spins > 4_000_000_000 {
-            return true;
-        }
-        let hz = crate::pit::tsc_hz();
-        if hz == 0 {
-            return false;
-        }
-        // Divide instead of multiplying by 1000 so a large TSC delta cannot
-        // overflow.  The TSC keeps running while IRQs are masked (network
-        // bring-up in this kernel can leave IF clear until sched::start).
-        let per_ms = (hz / 1000).max(1);
-        crate::pit::tsc()
-            .wrapping_sub(self.start_tsc)
-            / per_ms
-            > self.limit_ms
+        self.deadline.expired()
     }
 }
+
+/// One lock serialises access to the one command slot, command table and DMA
+/// bounce page.  Linux threads can issue concurrent reads through the VFS, and
+/// without this lock two callers overwrite each other's PRDT/command header
+/// while both wait on PxCI.  `SpinLock` (not IrqSpinLock) keeps the PIT and the
+/// scheduler alive during a device timeout; no IRQ handler touches AHCI.
+static AHCI_IO_LOCK: SpinLock = SpinLock::new();
+static AHCI_ERROR_LOGS: AtomicU32 = AtomicU32::new(0);
+static AHCI_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static AHCI_RECOVERIES: AtomicU32 = AtomicU32::new(0);
+static AHCI_LAST_IS: AtomicU32 = AtomicU32::new(0);
+static AHCI_LAST_TFD: AtomicU32 = AtomicU32::new(0);
+static AHCI_LAST_SERR: AtomicU32 = AtomicU32::new(0);
+static AHCI_LAST_LBA: AtomicU64 = AtomicU64::new(0);
+static AHCI_LAST_PORT: AtomicU8 = AtomicU8::new(0xFF);
+const MAX_AHCI_ERROR_LOGS: u32 = 8;
 
 /// One implemented SATA port with a disk.  All fields are immutable after
 /// `probe`; commands reuse one command slot and one DMA bounce page.
@@ -197,7 +194,9 @@ impl Port {
     }
 
     /// Build the command FIS/PRDT for one DMA transfer and wait for the port
-    /// to clear PxCI.  Only command slot 0 is used.
+    /// to clear PxCI.  Only command slot 0 is used, and callers hold
+    /// `AHCI_IO_LOCK`, so the command table/DMA page cannot be overwritten by
+    /// a concurrent request.
     fn issue(
         &self,
         command: u8,
@@ -209,8 +208,23 @@ impl Port {
         if bytes > vmm::PAGE_SIZE as usize {
             return Err(AhciError::BadRequest);
         }
+        // A completion from a request that timed out just before the caller's
+        // deadline may still clear PxCI.  Wait briefly and reuse that state
+        // instead of immediately declaring the port broken.
         if self.rd(PX_CI) & 1 != 0 {
-            return Err(AhciError::Timeout);
+            let mut stale = Waiter::new(2_000);
+            while self.rd(PX_CI) & 1 != 0 {
+                if stale.expired() {
+                    let is = self.rd(PX_IS);
+                    let tfd = self.rd(PX_TFD);
+                    let serr = self.rd(PX_SERR);
+                    self.diag_error("busy", lba, is, tfd, serr);
+                    self.recover();
+                    return Err(AhciError::Timeout);
+                }
+                crate::block::poll_yield();
+            }
+            self.clear_errors();
         }
 
         // Command table: CFIS is 64 bytes, PRDT starts at 0x80.
@@ -279,7 +293,9 @@ impl Port {
             let ci = self.rd(PX_CI);
             let is = self.rd(PX_IS);
             if is & PXIS_TFES != 0 {
-                let _ = self.rd(PX_TFD);
+                let tfd = self.rd(PX_TFD);
+                let serr = self.rd(PX_SERR);
+                self.diag_error("task-file", lba, is, tfd, serr);
                 self.clear_errors();
                 self.recover();
                 return Err(AhciError::DeviceError);
@@ -288,25 +304,75 @@ impl Port {
                 break;
             }
             if wait.expired() {
+                let tfd = self.rd(PX_TFD);
+                let serr = self.rd(PX_SERR);
+                self.diag_error("timeout", lba, is, tfd, serr);
                 self.clear_errors();
                 self.recover();
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
 
         let tfd = self.rd(PX_TFD);
         let is = self.rd(PX_IS);
         self.wr(PX_IS, 0xFFFF_FFFF);
         if tfd & TFD_ERR != 0 || is & PXIS_TFES != 0 {
+            self.diag_error("complete-err", lba, is, tfd, self.rd(PX_SERR));
             self.recover();
             return Err(AhciError::DeviceError);
         }
         if tfd & TFD_DF != 0 {
+            self.diag_error("fault", lba, is, tfd, self.rd(PX_SERR));
             self.recover();
             return Err(AhciError::DeviceFault);
         }
         Ok(())
+    }
+
+    /// Record the port state for a failed command and log it (bounded) so a
+    /// recovered error is visible rather than silently retried.
+    fn diag_error(&self, kind: &str, lba: u64, is: u32, tfd: u32, serr: u32) {
+        AHCI_LAST_IS.store(is, Ordering::Relaxed);
+        AHCI_LAST_TFD.store(tfd, Ordering::Relaxed);
+        AHCI_LAST_SERR.store(serr, Ordering::Relaxed);
+        AHCI_LAST_LBA.store(lba, Ordering::Relaxed);
+        AHCI_LAST_PORT.store(self.index, Ordering::Relaxed);
+        if kind == "timeout" || kind == "busy" {
+            AHCI_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+        AHCI_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+        let n = AHCI_ERROR_LOGS.fetch_add(1, Ordering::Relaxed);
+        if n < MAX_AHCI_ERROR_LOGS {
+            crate::kprintln!(
+                "  ahci: port {} {} lba={} is={:#010x} tfd={:#06x} serr={:#010x} ci={:#x}{}",
+                self.index,
+                kind,
+                lba,
+                is,
+                tfd,
+                serr,
+                self.rd(PX_CI),
+                if n + 1 == MAX_AHCI_ERROR_LOGS {
+                    " (further reports suppressed)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+
+    /// Public counters for diagnostics/tests:
+    /// `(timeouts, recoveries, last_port, last_lba, last_is, last_tfd)`.
+    pub fn error_stats() -> (u32, u32, u8, u64, u32, u32) {
+        (
+            AHCI_TIMEOUTS.load(Ordering::Relaxed),
+            AHCI_RECOVERIES.load(Ordering::Relaxed),
+            AHCI_LAST_PORT.load(Ordering::Relaxed),
+            AHCI_LAST_LBA.load(Ordering::Relaxed),
+            AHCI_LAST_IS.load(Ordering::Relaxed),
+            AHCI_LAST_TFD.load(Ordering::Relaxed),
+        )
     }
 
     fn clear_errors(&self) {
@@ -324,7 +390,7 @@ impl Port {
             if wait.expired() {
                 break;
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         self.clear_errors();
         let cmd = self.rd(PX_CMD);
@@ -334,7 +400,7 @@ impl Port {
             if wait.expired() {
                 break;
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         self.wr(PX_CMD, self.rd(PX_CMD) | PXCMD_ST);
         wait = Waiter::new(500);
@@ -342,7 +408,7 @@ impl Port {
             if wait.expired() {
                 break;
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         self.wr(PX_IS, 0xFFFF_FFFF);
     }
@@ -352,20 +418,81 @@ impl Port {
             return Err(AhciError::OutOfRange);
         }
         let bytes = self.sector_size as usize;
-        if self.lba48 || lba >= 0x1000_0000 {
-            self.issue(ATA_READ_DMA_EXT, lba, 1, false, bytes)
+        let (command, count) = if self.lba48 || lba >= 0x1000_0000 {
+            (ATA_READ_DMA_EXT, 1)
         } else {
-            self.issue(ATA_READ_DMA, lba, 1, false, bytes)
+            (ATA_READ_DMA, 1)
+        };
+        let mut attempt = 0u32;
+        loop {
+            match self.issue(command, lba, count, false, bytes) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    // `issue` already recovered the port (stop/restart) on
+                    // every error path; retry once more after that restart so
+                    // a single lost completion does not surface as EIO.
+                    if attempt >= 1 || !retryable(e) {
+                        return Err(e);
+                    }
+                    attempt += 1;
+                    self.recover();
+                    let mut settle = Waiter::new(10);
+                    while !settle.expired() {
+                        crate::block::poll_yield();
+                    }
+                }
+            }
         }
     }
 
     /// Read one sector into a caller buffer (block-layer adapter).
     pub fn read_sector_into(&self, lba: u64, out: &mut [u8]) -> Result<(), AhciError> {
-        let bytes = self.sector_size as usize;
+        self.read_sectors_into(lba, 1, out)
+    }
+
+    /// Read up to one DMA page (`count * sector_size <= 4096`) with a single
+    /// AHCI command.  The block layer issues 4 KiB FFS2 blocks; one command
+    /// per block instead of one per 512-byte sector removes most of the
+    /// command overhead on large sequential reads.
+    pub fn read_sectors_into(
+        &self,
+        lba: u64,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), AhciError> {
+        let bytes = self.sector_size as usize * count;
+        if count == 0 || bytes > vmm::PAGE_SIZE as usize {
+            return Err(AhciError::BadRequest);
+        }
         if out.len() < bytes {
             return Err(AhciError::BadRequest);
         }
-        self.read_lba(lba)?;
+        let end = lba.checked_add(count as u64).ok_or(AhciError::OutOfRange)?;
+        if end > self.sectors {
+            return Err(AhciError::OutOfRange);
+        }
+        let command = if self.lba48 || lba >= 0x1000_0000 {
+            ATA_READ_DMA_EXT
+        } else {
+            ATA_READ_DMA
+        };
+        let mut attempt = 0u32;
+        loop {
+            match self.issue(command, lba, count as u16, false, bytes) {
+                Ok(()) => break,
+                Err(e) => {
+                    if attempt >= 1 || !retryable(e) {
+                        return Err(e);
+                    }
+                    attempt += 1;
+                    self.recover();
+                    let mut settle = Waiter::new(10);
+                    while !settle.expired() {
+                        crate::block::poll_yield();
+                    }
+                }
+            }
+        }
         unsafe {
             core::ptr::copy_nonoverlapping(self.dma_pa as *const u8, out.as_mut_ptr(), bytes);
         }
@@ -374,9 +501,59 @@ impl Port {
 
     /// Write one sector from a caller buffer (block-layer adapter).
     pub fn write_sector_from(&self, lba: u64, data: &[u8]) -> Result<(), AhciError> {
-        self.write_lba(lba, data)
+        self.write_sectors_from(lba, 1, data)
     }
 
+    /// Write up to one DMA page with a single AHCI command.
+    pub fn write_sectors_from(
+        &self,
+        lba: u64,
+        count: usize,
+        data: &[u8],
+    ) -> Result<(), AhciError> {
+        // LBA 0 is never written, even if a caller asks for it.
+        if count == 0 || lba == 0 {
+            return Err(AhciError::OutOfRange);
+        }
+        let bytes = self.sector_size as usize * count;
+        if bytes > vmm::PAGE_SIZE as usize || data.len() < bytes {
+            return Err(AhciError::BadRequest);
+        }
+        let end = lba.checked_add(count as u64).ok_or(AhciError::OutOfRange)?;
+        if end > self.sectors {
+            return Err(AhciError::OutOfRange);
+        }
+        let command = if self.lba48 || lba >= 0x1000_0000 {
+            ATA_WRITE_DMA_EXT
+        } else {
+            ATA_WRITE_DMA
+        };
+        let mut attempt = 0u32;
+        loop {
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), self.dma_pa as *mut u8, bytes);
+            }
+            match self.issue(command, lba, count as u16, true, bytes) {
+                Ok(()) => break,
+                Err(e) => {
+                    if attempt >= 1 || !retryable(e) {
+                        return Err(e);
+                    }
+                    attempt += 1;
+                    self.recover();
+                    let mut settle = Waiter::new(10);
+                    while !settle.expired() {
+                        crate::block::poll_yield();
+                    }
+                }
+            }
+        }
+        let _ = self.issue(ATA_FLUSH_CACHE_EXT, 0, 0, false, 0);
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    #[allow(dead_code)]
     fn write_lba(&self, lba: u64, data: &[u8]) -> Result<(), AhciError> {
         // LBA 0 is never written, even if a caller asks for it.
         if lba == 0 || lba >= self.sectors {
@@ -386,20 +563,35 @@ impl Port {
         if data.len() < bytes {
             return Err(AhciError::BadRequest);
         }
-        unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), self.dma_pa as *mut u8, bytes);
-        }
-        let r = if self.lba48 || lba >= 0x1000_0000 {
-            self.issue(ATA_WRITE_DMA_EXT, lba, 1, true, bytes)
+        let (command, count) = if self.lba48 || lba >= 0x1000_0000 {
+            (ATA_WRITE_DMA_EXT, 1)
         } else {
-            self.issue(ATA_WRITE_DMA, lba, 1, true, bytes)
+            (ATA_WRITE_DMA, 1)
         };
+        let mut attempt = 0u32;
+        loop {
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), self.dma_pa as *mut u8, bytes);
+            }
+            match self.issue(command, lba, count, true, bytes) {
+                Ok(()) => break,
+                Err(e) => {
+                    if attempt >= 1 || !retryable(e) {
+                        return Err(e);
+                    }
+                    attempt += 1;
+                    self.recover();
+                    let mut settle = Waiter::new(10);
+                    while !settle.expired() {
+                        crate::block::poll_yield();
+                    }
+                }
+            }
+        }
         // Best effort durability for host-side verification.  A drive that
         // rejects FLUSH CACHE EXT still completed the write itself.
-        if r.is_ok() {
-            let _ = self.issue(ATA_FLUSH_CACHE_EXT, 0, 0, false, 0);
-        }
-        r
+        let _ = self.issue(ATA_FLUSH_CACHE_EXT, 0, 0, false, 0);
+        Ok(())
     }
 
     fn identify(&mut self) -> Result<(), AhciError> {
@@ -416,7 +608,7 @@ impl Port {
                     // A just-spun-up real drive can need a moment to answer.
                     let mut settle = Waiter::new(10);
                     while !settle.expired() {
-                        core::hint::spin_loop();
+                        crate::block::poll_yield();
                     }
                     if e == AhciError::DeviceFault {
                         return Err(e);
@@ -557,7 +749,7 @@ impl Controller {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         self.wr(GHC, GHC_AE | GHC_HR);
         wait = Waiter::new(2000);
@@ -565,7 +757,7 @@ impl Controller {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         // HR clears AE on many implementations; restore it before touching
         // any port register.
@@ -575,7 +767,7 @@ impl Controller {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         self.wr(GHC, self.rd(GHC) & !GHC_IE); // polled driver
         self.wr(IS, 0xFFFF_FFFF);
@@ -645,7 +837,7 @@ impl Port {
                 if wait.expired() || (det == 0 && empty_wait.expired()) {
                     return Ok(None);
                 }
-                core::hint::spin_loop();
+                crate::block::poll_yield();
                 ssts = p.rd(PX_SSTS);
             }
         }
@@ -670,7 +862,7 @@ impl Port {
             if wait.expired() {
                 return Ok(None);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
 
         // Stop the port and its FIS engine before reprogramming addresses.
@@ -681,7 +873,7 @@ impl Port {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         let cmd = p.rd(PX_CMD);
         p.wr(PX_CMD, cmd & !PXCMD_FRE);
@@ -690,7 +882,7 @@ impl Port {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
 
         let clb_pa = dma_page(s64)?;
@@ -716,7 +908,7 @@ impl Port {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
         p.wr(PX_CMD, p.rd(PX_CMD) | PXCMD_ST);
         wait = Waiter::new(500);
@@ -724,7 +916,7 @@ impl Port {
             if wait.expired() {
                 return Err(AhciError::Timeout);
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
 
         // PxSIG is only valid once the FIS receive engine is running; the
@@ -993,17 +1185,44 @@ pub fn disk_count() -> usize {
     n
 }
 
+/// A single lost completion or task-file error is retryable after a port
+/// restart; a reported device fault or a bad request is not.
+fn retryable(e: AhciError) -> bool {
+    matches!(e, AhciError::Timeout | AhciError::DeviceError)
+}
+
 /// One sector through the AHCI DMA path.  `port` is the Px port number.
 pub fn read_port_sector(port: usize, lba: u64, out: &mut [u8]) -> Result<(), AhciError> {
+    read_port_sectors(port, lba, 1, out)
+}
+
+/// Up to one DMA page of sectors in a single AHCI command.
+pub fn read_port_sectors(
+    port: usize,
+    lba: u64,
+    count: usize,
+    out: &mut [u8],
+) -> Result<(), AhciError> {
+    let _io = AHCI_IO_LOCK.lock();
     let c = snapshot().ok_or(AhciError::NoController)?;
     let p = c.port(port).ok_or(AhciError::NoDisk)?;
-    p.read_sector_into(lba, out)
+    p.read_sectors_into(lba, count, out)
 }
 
 pub fn write_port_sector(port: usize, lba: u64, data: &[u8]) -> Result<(), AhciError> {
+    write_port_sectors(port, lba, 1, data)
+}
+
+pub fn write_port_sectors(
+    port: usize,
+    lba: u64,
+    count: usize,
+    data: &[u8],
+) -> Result<(), AhciError> {
+    let _io = AHCI_IO_LOCK.lock();
     let c = snapshot().ok_or(AhciError::NoController)?;
     let p = c.port(port).ok_or(AhciError::NoDisk)?;
-    p.write_sector_from(lba, data)
+    p.write_sectors_from(lba, count, data)
 }
 
 /// `ahci info`: controller and per-port disk identity.

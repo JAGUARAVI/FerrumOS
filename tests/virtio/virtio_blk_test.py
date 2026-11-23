@@ -24,6 +24,7 @@ import argparse
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -33,6 +34,7 @@ from virtio_testlib import (  # noqa: E402
     PANIC_RE,
     Qemu,
     ROOT,
+    TOOLS,
     TestError,
     ensure_tools,
     extract_range,
@@ -51,6 +53,8 @@ IMAGE_UEFI = os.path.join(BUILD, "ferrum-uefi.img")
 WORK = os.path.join(BUILD, "virtio-blk")
 PART_BYTES = 64 * 1024 * 1024
 DISK_MB = 128
+LARGE_MB = 8
+PROBE_SRC = os.path.join(ROOT, "tests", "fs", "largefile.c")
 
 
 class Result:
@@ -90,10 +94,73 @@ def expect(res: Result, condition: bool, message: str) -> None:
         res.fail(message)
 
 
-def build_disk(path: str, part_lba: int, part_sectors: int) -> str:
+def build_linux_probe(work: str) -> str:
+    gcc = shutil.which("gcc")
+    if not gcc:
+        raise TestError("gcc not found (needed for the static Linux FFS2 read probe)")
+    out = os.path.join(work, "largefile")
+    r = subprocess.run(
+        [gcc, "-static", "-O2", "-no-pie", PROBE_SRC, "-o", out],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        raise TestError(f"gcc failed building the Linux probe:\n{r.stdout}{r.stderr}")
+    return out
+
+
+def write_pattern(path: str, size: int) -> None:
+    """Write the same deterministic pattern as tests/fs/largefile.c."""
+    period = bytes((((i * 131 + 17) & ((1 << 64) - 1)) >> 3) & 0xFF
+                   for i in range(2048))
+    with open(path, "wb") as f:
+        off = 0
+        while off < size:
+            n = min(1024 * 1024, size - off)
+            f.write((period * ((n + 2047) // 2048))[:n])
+            off += n
+
+
+def make_linux_fixture(work: str) -> list[tuple[str, str]]:
+    """Return `(guest_path, host_path)` pairs for an absolute-path Linux probe.
+
+    The probe is a static glibc ELF, so it does not need the host loader or
+    libc closure.  `/large.bin` is read through FFS2 by the Linux task itself,
+    which is what exercises the virtio BAR mapping in a Linux PML4 (native
+    shell I/O runs in the kernel PML4 and missed the old UEFI #PF).
+    """
+    os.makedirs(work, exist_ok=True)
+    probe = build_linux_probe(work)
+    large = os.path.join(work, "large.bin")
+    write_pattern(large, LARGE_MB * 1024 * 1024)
+    return [("/bin/largefile", probe), ("/large.bin", large)]
+
+
+def build_disk(
+    path: str,
+    part_lba: int,
+    part_sectors: int,
+    extra: list[tuple[str, str]] | None = None,
+) -> str:
     os.makedirs(WORK, exist_ok=True)
     fs = path + ".ffs2"
     mkfs_ffs2(64, "VIRTIOBLK", fs)
+    if extra:
+        script = path + ".script"
+        with open(script, "w") as f:
+            f.write("mkdir /bin\n")
+            for guest, host in extra:
+                mode = "0755" if guest.startswith("/bin/") else "0644"
+                f.write(f"create {guest} {mode}\n")
+                f.write(f"writefile {guest} 0 {host}\n")
+            f.write("verify\n")
+        r = subprocess.run(
+            [TOOLS["write"], "--image", fs, "--script", script, "--quiet"],
+            capture_output=True,
+            text=True,
+        )
+        if r.returncode != 0:
+            raise TestError(f"ffs2-write rejected the Linux fixture:\n{r.stdout}{r.stderr}")
     make_partitioned_disk(
         path,
         DISK_MB,
@@ -116,6 +183,7 @@ def boot_and_check(
     part_lba: int,
     expected: bytes,
     expect_persistence: bool = False,
+    linux_read: bool = False,
 ) -> None:
     image = IMAGE_UEFI if mode == "uefi" else IMAGE_BIOS
     if not os.path.exists(image):
@@ -159,6 +227,26 @@ def boot_and_check(
                 "virtio: high BAR" in boot,
                 f"virtio-blk {label} uefi: BAR mapped through the supervisor PCD/NX high window",
             )
+            # The window must live in a PML4 slot copied into every Linux
+            # address space (linux.rs copies 384..=394).  The old C6 base
+            # (index 396) faulted at common-config +0x14 on the first Linux
+            # task block request.
+            m = re.search(
+                r"virtio: high BAR4 0x[0-9a-f]+\+0x[0-9a-f]+ mapped at (0x[0-9a-f]+)",
+                boot,
+            )
+            if m:
+                va = int(m.group(1), 16)
+                slot = (va >> 39) & 0x1FF
+                expect(
+                    res,
+                    384 <= slot <= 394,
+                    f"virtio-blk {label} uefi: BAR window slot {slot} is copied into Linux PML4s",
+                )
+            else:
+                res.fail(
+                    f"virtio-blk {label} uefi: high BAR mapping address not in boot log"
+                )
         if expect_persistence:
             out = q.run("mount ffs2 vd0:1 /mnt/vd")
             res.record("\n### mount (persistence)\n" + out)
@@ -201,6 +289,26 @@ def boot_and_check(
             "Hello, FerrumFS2!" in out,
             f"virtio-blk {label} {mode}: read prepared host file",
         )
+
+        if linux_read:
+            # Static glibc probe through the Linux ABI.  This is the UEFI
+            # regression: a Linux task's PML4 must contain the virtio BAR
+            # window before the first block request reads its status byte.
+            out = q.run(
+                f"linux /mnt/vd/bin/largefile verify /mnt/vd/large.bin {LARGE_MB}",
+                timeout=420,
+            )
+            res.record("\n### linux large read\n" + out)
+            expect(
+                res,
+                f"LARGEFILE VERIFY ok size={LARGE_MB * 1024 * 1024} fnv=" in out,
+                f"virtio-blk {label} {mode}: Linux task read {LARGE_MB} MiB sequentially through FFS2",
+            )
+            expect(
+                res,
+                re.search(r"linux: pid \d+ exited \(0\)", out) is not None,
+                f"virtio-blk {label} {mode}: Linux large-read probe exited 0",
+            )
 
         payload = expected.decode("utf-8", "replace").strip()
         out = q.run(f"write /mnt/vd/virtio.txt {payload}")
@@ -289,14 +397,15 @@ def boot_and_check(
         res.fail(f"virtio-blk {label} {mode}: host verification failed: {exc}")
 
 
-def scenario_512(res: Result) -> str:
+def scenario_512(res: Result, fixture: list[tuple[str, str]]) -> str:
     disk = os.path.join(WORK, "disk-512.img")
     if os.path.exists(disk):
         os.unlink(disk)
-    build_disk(disk, 2048, PART_BYTES // 512)
+    build_disk(disk, 2048, PART_BYTES // 512, fixture)
     expected = b"VIRTIO-BLK-512-OK\n"
     boot_and_check(
-        res, "bios", disk, "512", 512, DISK_MB * 2048, 2048, expected
+        res, "bios", disk, "512", 512, DISK_MB * 2048, 2048, expected,
+        linux_read=True,
     )
     # Same disk, fresh boot: the file must still be there.
     boot_and_check(
@@ -330,7 +439,7 @@ def scenario_4kn(res: Result) -> None:
     )
 
 
-def scenario_uefi(res: Result) -> None:
+def scenario_uefi(res: Result, fixture: list[tuple[str, str]]) -> None:
     if not os.path.exists(IMAGE_UEFI):
         res.fail("virtio-blk UEFI: build/ferrum-uefi.img missing")
         return
@@ -340,7 +449,7 @@ def scenario_uefi(res: Result) -> None:
     disk = os.path.join(WORK, "disk-uefi.img")
     if os.path.exists(disk):
         os.unlink(disk)
-    build_disk(disk, 2048, PART_BYTES // 512)
+    build_disk(disk, 2048, PART_BYTES // 512, fixture)
     boot_and_check(
         res,
         "uefi",
@@ -350,6 +459,7 @@ def scenario_uefi(res: Result) -> None:
         DISK_MB * 2048,
         2048,
         b"VIRTIO-BLK-UEFI-OK\n",
+        linux_read=True,
     )
 
 
@@ -362,11 +472,12 @@ def main() -> int:
     ensure_tools()
     res = Result(args.log)
     try:
+        fixture = make_linux_fixture(WORK)
         if args.mode in ("bios", "both"):
-            scenario_512(res)
+            scenario_512(res, fixture)
             scenario_4kn(res)
         if args.mode in ("uefi", "both"):
-            scenario_uefi(res)
+            scenario_uefi(res, fixture)
     except TestError as exc:
         res.fail(str(exc))
     except KeyboardInterrupt:

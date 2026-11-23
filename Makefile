@@ -103,7 +103,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox
 
 # ---- primary targets -----------------------------------------------------
 
@@ -667,6 +667,24 @@ test-browser-http2: $(BIOS_IMG)
 test-browser-img: $(BIOS_IMG) hostfs
 	@echo "== browser PNG image test (BIOS, i440fx/FerrumFS + e1000, TCG)"
 	@set -eu; python3 tests/browser/img_test.py
+
+# Real Mozilla Firefox 160.0.1 through FerrumOS's Linux x86_64 ABI, not a
+# browser reimplementation.  Never fetches automatically: without the pinned
+# cached bundle it prints the exact fetch command and exits nonzero.  The
+# 2 GiB disposable image carries the bundle, host library closure, a writable
+# profile and a local HTML page; BIOS + UEFI run sequentially with TCG.
+test-firefox:
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== real Firefox 160.0.1 (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@$(MAKE) --no-print-directory $(BIOS_IMG) $(ESP_IMG) hostfs
+	@echo "== real Firefox 160.0.1 through the Linux ABI (BIOS + UEFI, TCG)"
+	@set -eu; python3 tests/firefox/firefox_test.py --mode both --stage all \
+	    --image "$${FIREFOX_IMAGE:-}" --timeout "$${FIREFOX_TIMEOUT:-900}"
 
 # Experimental, not part of the OS image: a pinned upstream Blitz build that
 # parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and

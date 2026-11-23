@@ -68,11 +68,25 @@ const CAP_DEVICE: u8 = 4;
 /// 256 entries fill exactly one 4 KiB page.
 pub const MAX_QUEUE: u16 = 256;
 
-/// Kernel-only MMIO windows.  Each virtio device gets a 16 MiB slot.  The
-/// PML4 slots C0..CA are copied into every Linux address space (see
-/// `linux.rs`); C6 is otherwise unused.
-pub const WINDOW_BASE: u64 = 0xFFFF_C600_0000_0000;
+/// Kernel-only MMIO windows.  Each virtio device gets a 16 MiB slot and the
+/// driver table uses a 4 GiB stride per device index.  The Linux PML4 builder
+/// copies PML4 slots 384..=394 (`0xFFFF_C000_0000_0000` ..= `0xFFFF_C5FF...`)
+/// into every Linux address space; slot 385 (`0xFFFF_C080...`) is unused by
+/// the other drivers (e1000 384, xHCI 386, NVMe 388, AHCI 390, virtio-gpu 392,
+/// HDA 394), so it is the only safe range.  The old C6 base
+/// (`0xFFFF_C600...`, PML4 index 396) was outside that copy and faulted at
+/// common-config offset 0x14 as soon as a Linux task issued block I/O.
+pub const WINDOW_BASE: u64 = 0xFFFF_C080_0000_0000;
 pub const WINDOW_STRIDE: u64 = 0x0000_0001_0000_0000;
+
+/// The device windows must stay inside the range copied into Linux PML4s.
+/// `virtio_net` uses slot 8; check both ends at compile time so a future base
+/// move cannot silently reintroduce the UEFI Linux-task #PF.
+const WINDOW_FIRST_PML4: usize = ((WINDOW_BASE >> 39) & 0x1FF) as usize;
+const WINDOW_LAST_PML4: usize =
+    (((WINDOW_BASE + 8 * WINDOW_STRIDE) >> 39) & 0x1FF) as usize;
+const _: () = assert!(WINDOW_FIRST_PML4 >= 384);
+const _: () = assert!(WINDOW_LAST_PML4 <= 394);
 
 #[derive(Clone, Copy, Default)]
 struct Cap {
@@ -377,7 +391,13 @@ impl Transport {
             // are mapped PCD/NX below.
             return Some(bar);
         }
-        let pages = size.div_ceil(4096);
+        // A BAR is not necessarily page-aligned.  Map every page touched by
+        // [bar, bar+size), not just ceil(size/4096) pages starting at the
+        // aligned base: the last page of an offset BAR would otherwise be
+        // left unmapped.
+        let phys = bar & !0xfff;
+        let end_page = end.checked_add(0xfff)? & !0xfff;
+        let pages = (end_page - phys) / 4096;
         let base = self
             .window
             .checked_add(index as u64 * BAR_SLOT)?;
@@ -393,7 +413,6 @@ impl Transport {
             );
             return None;
         }
-        let phys = bar & !0xfff;
         let mut mapped = 0u64;
         while mapped < pages {
             let pa = phys.checked_add(mapped * 4096)?;
@@ -428,6 +447,35 @@ impl Transport {
             mapped += 1;
         }
         vmm::flush_tlb();
+        // Verify the live page tables really expose the intended physical
+        // pages.  A silent map_page failure used to surface much later as a
+        // kernel #PF at common-config offset 0x14; fail the probe instead.
+        for page in 0..pages {
+            let va = base + page * 4096;
+            let want = phys + page * 4096;
+            match unsafe { vmm::translate(vmm::kernel_pml4_phys(), va) } {
+                Some(pa) if pa & !0xfff == want => {}
+                _ => {
+                    crate::kprintln!(
+                        "  virtio: high BAR{} verify failed va={:#x} want={:#x}",
+                        index,
+                        va,
+                        want
+                    );
+                    let mut q = 0;
+                    while q < pages {
+                        if let Some(old) =
+                            vmm::unmap_page(vmm::kernel_pml4_phys(), base + q * 4096)
+                        {
+                            pmm::free_page(old);
+                        }
+                        q += 1;
+                    }
+                    vmm::flush_tlb();
+                    return None;
+                }
+            }
+        }
         crate::kprintln!(
             "  virtio: high BAR{} {:#x}+{:#x} mapped at {:#x}",
             index,
@@ -464,7 +512,7 @@ impl Transport {
             if elapsed_ms(start, 100) {
                 return false;
             }
-            core::hint::spin_loop();
+            crate::block::poll_yield();
         }
     }
 
@@ -662,16 +710,67 @@ impl Transport {
     }
 
     /// Wait for one used-ring element, bounded by `timeout_ms`.
+    ///
+    /// The PIT wall clock is the primary bound.  The TSC fallback is
+    /// frequency-clamped: TCG has reported 6..87 GHz for a host TSC below
+    /// 4 GHz, and using that value would stretch the caller's timeout into
+    /// minutes.  A fixed spin cap only matters if both clocks are frozen.
     pub fn wait_used(&self, q: &mut Queue, timeout_ms: u64) -> Option<(u32, u32)> {
         let start = crate::pit::tsc();
+        let start_ms = crate::pit::uptime_ms();
+        let mut spins: u64 = 0;
         loop {
             if let Some(e) = self.pop_used(q) {
                 return Some(e);
             }
-            if elapsed_ms(start, timeout_ms) {
+            spins = spins.wrapping_add(1);
+            if spins >= 2_000_000_000 {
                 return None;
             }
-            core::hint::spin_loop();
+            if crate::pit::uptime_ms().wrapping_sub(start_ms) >= timeout_ms
+                || elapsed_ms(start, timeout_ms)
+            {
+                // One last look: the device may have completed between the
+                // pop above and the clock check.  Do not reset a queue whose
+                // completion is already visible.
+                if let Some(e) = self.pop_used(q) {
+                    return Some(e);
+                }
+                return None;
+            }
+            crate::block::poll_yield();
+        }
+    }
+
+    /// Queue diagnostics for a timeout: `(used_idx, last_used, avail_idx,
+    /// queue_size, device_status)`.
+    pub fn queue_state(&self, q: &Queue) -> (u16, u16, u16, u16, u8) {
+        let avail = if q.avail_va != 0 {
+            unsafe { rd16(q.avail_va + 2) }
+        } else {
+            0
+        };
+        (
+            q.used_index(),
+            q.last_used,
+            avail,
+            q.size,
+            self.status(),
+        )
+    }
+
+    /// Destroy a split virtqueue after a device reset: disable it first so a
+    /// late DMA cannot target freed pages, then return all three rings.
+    pub fn release_queue(&self, q: &Queue) {
+        if q.size != 0 && self.common != 0 {
+            self.select_queue(q.index);
+            unsafe { wr16(self.common + 0x1C, 0) };
+            fence(Ordering::SeqCst);
+        }
+        for pa in [q.desc_va, q.avail_va, q.used_va] {
+            if pa != 0 {
+                pmm::free_page(pa);
+            }
         }
     }
 
@@ -731,20 +830,21 @@ impl Transport {
 }
 
 /// Milliseconds since `start`, using the calibrated TSC.  Before the PIT has
-/// calibrated the TSC, fall back to a conservative loop budget so a broken
-/// device cannot hang boot.
+/// calibrated the TSC, fall back to a conservative frequency so a broken
+/// device cannot hang boot.  The measured frequency is clamped to a plausible
+/// x86_64 range: TCG has reported 6..87 GHz for a host TSC below 4 GHz, which
+/// would turn a 10 s timeout into several minutes.
 pub fn elapsed_ms(start: u64, limit_ms: u64) -> bool {
     let hz = crate::pit::tsc_hz();
-    if hz == 0 {
-        // No TSC calibration yet: bound by a fixed spin budget.  The caller's
-        // loop checks this once per poll; 1e6 iterations is well under a
-        // second on TCG and never reached on working hardware.
-        return false;
-    }
+    let hz = if hz == 0 {
+        1_000_000_000
+    } else {
+        hz.clamp(100_000_000, 4_000_000_000)
+    };
+    let per_ms = (hz / 1000).max(1);
     crate::pit::tsc()
         .wrapping_sub(start)
-        .wrapping_mul(1000)
-        / hz
+        / per_ms
         >= limit_ms
 }
 

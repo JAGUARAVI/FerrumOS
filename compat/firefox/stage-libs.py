@@ -19,6 +19,8 @@ uses.  It avoids needing a bind-mounted host root.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -28,6 +30,8 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_BUNDLE = os.path.join(ROOT, "compat", "firefox", "cache", "firefox")
 DEFAULT_STAGE = os.path.join(ROOT, "compat", "firefox", "stage")
+DEFAULT_MANIFEST = os.path.join(DEFAULT_STAGE, "manifest.json")
+TARBALL = os.path.join(ROOT, "compat", "firefox", "cache", "firefox-160.0.1.tar.xz")
 
 
 def ldd_closure(bundle: str) -> tuple[list[str], list[str]]:
@@ -60,13 +64,35 @@ def ldd_closure(bundle: str) -> tuple[list[str], list[str]]:
     return sorted(uniq.items()), missing
 
 
+def sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree_facts(root: str) -> tuple[int, int]:
+    count = total = 0
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            path = os.path.join(dirpath, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                count += 1
+                total += os.path.getsize(path)
+    return count, total
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--bundle", default=DEFAULT_BUNDLE)
     ap.add_argument("--stage", default=DEFAULT_STAGE)
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--link", action="store_true",
                     help="symlink the Firefox bundle instead of copying 331 MiB")
     ap.add_argument("--skip-libs", action="store_true")
+    ap.add_argument("--skip-hash", action="store_true",
+                    help="omit per-library SHA-256 (much faster, less evidence)")
     a = ap.parse_args()
 
     if not os.path.isfile(os.path.join(a.bundle, "libxul.so")):
@@ -79,6 +105,8 @@ def main() -> int:
     os.makedirs(libdir, exist_ok=True)
     ffdir = os.path.join(a.stage, "firefox")
 
+    closure: list[dict] = []
+    missing: list[str] = []
     if not a.skip_libs:
         libs, missing = ldd_closure(a.bundle)
         total = 0
@@ -87,14 +115,20 @@ def main() -> int:
             if os.path.islink(dst) or os.path.exists(dst):
                 os.unlink(dst)
             shutil.copy2(src, dst)
-            total += os.path.getsize(dst)
+            size = os.path.getsize(dst)
+            total += size
+            closure.append({
+                "name": name,
+                "host_path": src,
+                "size": size,
+                "sha256": None if a.skip_hash else sha256(dst),
+            })
         ld = os.path.realpath("/lib64/ld-linux-x86-64.so.2")
         os.makedirs(os.path.join(a.stage, "lib64"), exist_ok=True)
         shutil.copy2(ld, os.path.join(a.stage, "lib64", "ld-linux-x86-64.so.2"))
         print(f"stage-libs: {len(libs)} system libraries, {total / 1048576:.1f} MiB")
         if missing:
             print("stage-libs: MISSING: " + ", ".join(missing), file=sys.stderr)
-            return 1
 
     if os.path.islink(ffdir):
         os.unlink(ffdir)
@@ -105,7 +139,41 @@ def main() -> int:
     else:
         shutil.copytree(a.bundle, ffdir, symlinks=True)
     print(f"stage-libs: bundle staged at {ffdir}")
-    return 0
+
+    files, bundle_bytes = tree_facts(a.bundle)
+    ld = os.path.join(a.stage, "lib64", "ld-linux-x86-64.so.2")
+    manifest = {
+        "firefox_version": "160.0.1",
+        "tarball": {
+            "path": TARBALL,
+            "exists": os.path.isfile(TARBALL),
+            "size": os.path.getsize(TARBALL) if os.path.isfile(TARBALL) else 0,
+            "sha256": sha256(TARBALL) if os.path.isfile(TARBALL) and not a.skip_hash else None,
+        },
+        "bundle": {
+            "path": os.path.abspath(a.bundle),
+            "files": files,
+            "bytes": bundle_bytes,
+        },
+        "interpreter": {
+            "path": ld,
+            "size": os.path.getsize(ld) if os.path.isfile(ld) else 0,
+            "sha256": sha256(ld) if os.path.isfile(ld) and not a.skip_hash else None,
+        },
+        "closure": {
+            "count": len(closure),
+            "bytes": sum(e["size"] for e in closure),
+            "missing": missing,
+            "libraries": closure,
+        },
+    }
+    os.makedirs(os.path.dirname(a.manifest), exist_ok=True)
+    with open(a.manifest, "w") as f:
+        json.dump(manifest, f, indent=1, sort_keys=True)
+        f.write("\n")
+    print(f"stage-libs: manifest {a.manifest} "
+          f"({files} bundle files, {len(closure)} libs)")
+    return 1 if missing else 0
 
 
 if __name__ == "__main__":

@@ -107,6 +107,10 @@ A native recursive-descent interpreter, not an embedded external engine:
 * `var`/`let`/`const` with function and block scopes, closures and recursion.
 * functions, `arguments`, `return`, `this`, function expressions/declarations,
   `new`, prototypes and `instanceof`.
+* ES6 class declarations and expressions: `constructor`, instance methods,
+  static methods, `new`, `instanceof`, `constructor` and prototype methods.
+  `extends`/`super` are deliberately rejected (`class extends is not
+  supported`) rather than silently constructing an uninitialized parent.
 * objects/array literals, property access, arrays, `length`, `push/pop/shift/
   unshift/join/slice/indexOf/map/forEach/filter/reduce/concat/reverse/sort`.
 * string indexing and `length`, `charAt`, `charCodeAt`, `indexOf`,
@@ -180,9 +184,9 @@ make verify
 The native suite injects `tests/browser/native/engine.html` into FerrumFS and
 opens it as `file:///disk/engine.html`.  The page logs `NATIVE PASS <name>`
 markers through the native `console.log`, sets `document.title` to
-`NATIVE-OK 65`, and the test verifies:
+`NATIVE-OK 71`, and the test verifies:
 
-* 65/65 DOM/CSS/JS checks and zero `[browserjs] errors`;
+* 71/71 DOM/CSS/JS checks and zero `[browserjs] errors`;
 * malformed HTML implicit closes, raw `<script>` text, comments and EOF;
 * computed cascade (`#id` vs `.class`, `!important`, inline, inheritance),
   descendant/child/adjacent/attribute selectors and flex direction;
@@ -190,6 +194,7 @@ markers through the native `console.log`, sets `document.title` to
 * form values and programmatic `input`/`key`/`click`/`submit` events;
 * closures, `new`/prototype/`this`, `instanceof`, try/catch/finally, arrays,
   strings, `Object.keys` and `JSON.stringify`;
+* ES6 class constructor/instance/static methods and class expressions;
 * 0 ms and delayed `setTimeout` callbacks, with a real QMP tablet click on an
   anchor whose listener calls `preventDefault()` (no navigation);
 * framebuffer pixels for the red/green/blue flex row and the painted box.
@@ -200,9 +205,9 @@ Evidence is written to `build/browser-native.png`,
 Representative PASS lines from the native suite:
 
 ```text
-  PASS  page title is NATIVE-OK 65
+  PASS  page title is NATIVE-OK 71
   PASS  native engine executed both inline scripts with zero errors
-  PASS  native checks 65/65 passed
+  PASS  native checks 71/71 passed
   PASS  delayed timer executed after the initial paint
   PASS  flex row places items left-to-right
   PASS  flex row items share a row
@@ -222,8 +227,8 @@ navigation.
 
 * No SpiderMonkey/V8/Boa/QuickJS embedding; this is not Firefox parity.  No
   `eval`, `Function(string)`, WebAssembly, JIT, regexp literals, template
-  literals, destructuring, spread, classes, async/await, generators, BigInt,
-  modules or `fetch`/workers/service workers.
+  literals, destructuring, spread, `class extends`/`super`, async/await,
+  generators, BigInt, modules or `fetch`/workers/service workers.
 * No full HTML5 tree-construction adoption agency, foster parenting,
   `<template>` content, form submission encoding or external scripts/styles.
 * No full CSS: no fontconfig/font shaping/CJK, no `@media`, `@supports`,
