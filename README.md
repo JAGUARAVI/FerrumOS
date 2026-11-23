@@ -536,8 +536,10 @@ These are real and verified against the code; do not assume otherwise.
   `docs/NATIVE_API_PERF.md` (TCG numbers only).
 * **GPU M1.** virtio-gpu feature/capset probing, a bounded GEM allocator,
   KMS scanout and one verified virgl 3D clear path (`make test-gpu`). The render node,
-  PRIME and software syncobj exist; there is no GBM/EGL/GLES/Vulkan API yet
-  ([docs/VULKAN.md](docs/VULKAN.md)).
+  PRIME and software syncobj exist; there is no GBM/EGL/GLES/Vulkan API yet.
+  Vulkan V0 is verified: the real Khronos loader enumerates the lavapipe CPU
+  device through the Linux ABI (`make test-vulkan`), with no GPU, WSI or Venus
+  claim ([docs/VULKAN.md](docs/VULKAN.md)).
 * **Wayland subcompositors and clipboard.** `wl_subcompositor`/`wl_subsurface`
   stacks, desync and destroy, plus real `wl_data_device` clipboard/DnD
   payloads (`make test-wayland`).
