@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **Native ABI vDSO v2.** Ring-3 monotonic/realtime clocks, uid/gid, plus
+  native `clock_gettime`/`readv`/`writev` with measured results in
+  `docs/NATIVE_API_PERF.md` (TCG numbers only).
 * **GPU M1.** virtio-gpu feature/capset probing, a bounded GEM allocator,
   KMS scanout and one verified virgl 3D clear path (`make test-gpu`). There is
   no GBM/EGL/GLES/Vulkan API or render node yet.

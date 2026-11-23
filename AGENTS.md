@@ -138,7 +138,7 @@ The user's explicit steering for this repository:
   BSP-pinned.  No x2APIC/NUMA/hotplug/load-balancing/Linux-task SMP and no
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
-  (numbers in `kernel/src/syscall.rs`, current 0-76; 66 retired); Linux tasks use
+  (numbers in `kernel/src/syscall.rs`, current 0-79; 66 retired); Linux tasks use
   `syscall`/`sysret` (`kernel/src/linux_abi/numbers.rs`). Do not mix tables.
 - Native user ELFs are static ET_EXEC at `0x10000400000` (1 TiB + 4 MiB);
   `user.ld` emits one R+W+X `PT_LOAD` and the build caps size at 1 MiB.
