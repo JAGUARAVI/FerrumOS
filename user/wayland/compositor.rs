@@ -627,6 +627,7 @@ pub struct Server {
     touch_slot: usize,
     touch_slots: [TouchSlot; MAX_TOUCH_SLOTS],
     touch_points: Vec<TouchPoint>,
+    last_user_serial: u32,
 }
 
 use crate::sys::{O_CLOEXEC, O_RDONLY, PROT_READ};
@@ -699,6 +700,7 @@ impl Server {
             touch_slot: 0,
             touch_slots: [TouchSlot::default(); MAX_TOUCH_SLOTS],
             touch_points: Vec::new(),
+            last_user_serial: 0,
         }
     }
 
@@ -5121,7 +5123,9 @@ impl Server {
                         "grab requested after the popup was mapped",
                     ));
                 }
-                if serial == 0 || serial != self.pointer.last_serial {
+                if serial == 0
+                    || (serial != self.last_user_serial && serial != self.pointer.last_serial)
+                {
                     // The compositor may deny a grab.  A denied grab
                     // immediately dismisses the popup (popup_done) rather
                     // than raising a protocol error: the serial is not a
@@ -5152,7 +5156,7 @@ impl Server {
                         ci,
                         id,
                         serial,
-                        self.pointer.last_serial
+                        self.last_user_serial
                     );
                     return Ok(true);
                 }
@@ -5716,12 +5720,30 @@ impl Server {
         if last > d.len {
             return;
         }
+        // Integer nearest-neighbour scaling.  The common no-viewport case has
+        // an integral source/destination ratio (buffer scale), so keep the
+        // inner loop division-free: the full-screen compositor redraw is the
+        // hot path on TCG as well as on real hardware.
+        let step_x = if d.dst_w > 0 && d.src_w % d.dst_w == 0 {
+            d.src_w / d.dst_w
+        } else {
+            0
+        };
+        let step_y = if d.dst_h > 0 && d.src_h % d.dst_h == 0 {
+            d.src_h / d.dst_h
+        } else {
+            0
+        };
         for dy in 0..d.dst_h {
             let gy = d.y + dy;
             if gy < 0 || gy >= height {
                 continue;
             }
-            let sy = d.src_y + ((dy as i64 * d.src_h as i64) / d.dst_h as i64) as i32;
+            let sy = if step_y != 0 {
+                d.src_y + dy * step_y
+            } else {
+                d.src_y + ((dy as i64 * d.src_h as i64) / d.dst_h as i64) as i32
+            };
             let srow = d.base + d.offset + sy as usize * src_stride;
             let drow = (gy as usize) * pitch;
             if drow + width as usize * 4 > pixels.len() {
@@ -5732,7 +5754,11 @@ impl Server {
                 if gx < 0 || gx >= width {
                     continue;
                 }
-                let sx = d.src_x + ((dx as i64 * d.src_w as i64) / d.dst_w as i64) as i32;
+                let sx = if step_x != 0 {
+                    d.src_x + dx * step_x
+                } else {
+                    d.src_x + ((dx as i64 * d.src_w as i64) / d.dst_w as i64) as i32
+                };
                 let so = srow + sx as usize * 4;
                 if so + 4 > d.base + d.len {
                     continue;
@@ -5975,6 +6001,7 @@ impl Server {
                     let root = self.owner_root_surface(f.client, f.surface);
                     self.set_keyboard_focus(Focus { client: f.client, surface: root });
                     let serial = self.next_serial();
+                    self.last_user_serial = serial;
                     let time = self.now_ms();
                     let (lx, ly) = self.touch_surface_local(f.client, f.surface, sx, sy);
                     self.touch_points.push(TouchPoint {
@@ -6245,9 +6272,10 @@ impl Server {
                     return;
                 }
             }
+            self.last_user_serial = serial;
+            self.pointer.last_serial = serial;
             if button == BTN_LEFT {
                 self.pointer.button_down = true;
-                self.pointer.last_serial = serial;
             }
             if let Some(f) = hit {
                 // Keyboard focus belongs to the compound window's root, not a
@@ -6499,10 +6527,14 @@ impl Server {
     }
 
     fn surface_local(&self, ci: usize, sid: u32, x: i32, y: i32) -> Option<(i32, i32)> {
-        let (ox, oy) = self.surface_abs_origin(ci, sid)?;
-        // Surface-local coordinates: the attached buffer's top-left is at
-        // (attach_x, attach_y), not at the surface origin.
-        Some((x.saturating_sub(ox), y.saturating_sub(oy)))
+        let (sx, sy, sw, sh) = self.surface_rect(ci, sid)?;
+        let lx = x - sx;
+        let ly = y - sy;
+        if lx < 0 || ly < 0 || lx >= sw || ly >= sh {
+            None
+        } else {
+            Some((lx, ly))
+        }
     }
 
     fn set_keyboard_focus(&mut self, f: Focus) {
@@ -6579,6 +6611,9 @@ impl Server {
         };
         if let Some(kb) = self.keyboard_id(f.client) {
             let serial = self.next_serial();
+            if pressed {
+                self.last_user_serial = serial;
+            }
             let time = self.now_ms();
             let mut w = Writer::new(kb, 3); // wl_keyboard.key
             w.u32(serial)
