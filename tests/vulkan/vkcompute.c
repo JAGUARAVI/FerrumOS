@@ -360,7 +360,9 @@ int main(int argc, char **argv) {
     if (vr != VK_SUCCESS) FAIL("vkBeginCommandBuffer(B)", vr);
     vkCmdBindPipeline(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pipe_b);
     vkCmdBindDescriptorSets(cbs[1], VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &set, 0, NULL);
-    vkCmdDispatch(cbs[1], COUNT / 2, 1, 1);
+    /* Pattern B uses a 32-invocation workgroup (see spirv_compute.py
+     * --local-size 32), so one group touches exactly words 0..31. */
+    vkCmdDispatch(cbs[1], 1, 1, 1);
     vr = vkEndCommandBuffer(cbs[1]);
     if (vr != VK_SUCCESS) FAIL("vkEndCommandBuffer(B)", vr);
     si.pCommandBuffers = &cbs[1];

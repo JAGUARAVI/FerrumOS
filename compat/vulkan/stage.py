@@ -196,8 +196,12 @@ def main() -> int:
     if r.returncode != 0:
         die(f"compute probe build failed:\n{r.stdout}{r.stderr}")
 
-    for name, seed in (("compute_a.spv", SEED_A), ("compute_b.spv", SEED_B)):
+    for name, seed, local_size in (
+        ("compute_a.spv", SEED_A, 64),
+        ("compute_b.spv", SEED_B, 32),
+    ):
         r = subprocess.run([sys.executable, SPV_GEN, "--seed", hex(seed),
+                            "--local-size", str(local_size),
                             "--out", os.path.join(out, "vulkan", name)],
                            capture_output=True, text=True)
         if r.returncode != 0:

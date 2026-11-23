@@ -91,15 +91,17 @@ def string_words(s: str) -> list[int]:
     return list(struct.unpack(f"<{len(data) // 4}I", data))
 
 
-def emit(seed: int, k: int = 2654435761) -> bytes:
+def emit(seed: int, k: int = 2654435761, local_size: int = 64) -> bytes:
     seed &= 0xFFFFFFFF
     k &= 0xFFFFFFFF
+    if local_size <= 0 or local_size > 1024:
+        raise ValueError("local_size must be 1..1024")
     words: list[int] = [MAGIC, VERSION, GENERATOR, BOUND, 0]
 
     words += inst(CAPABILITY, 1)              # Shader
     words += inst(MEMORY_MODEL, 0, 1)         # Logical, GLSL450
     words += inst(ENTRY_POINT, GL_COMPUTE, MAIN, *string_words("main"), GID)
-    words += inst(EXECUTION_MODE, MAIN, LOCAL_SIZE, 64, 1, 1)
+    words += inst(EXECUTION_MODE, MAIN, LOCAL_SIZE, local_size, 1, 1)
 
     words += inst(DECORATE, RTARR, DECOR_ARRAY_STRIDE, 4)
     words += inst(MEMBER_DECORATE, BLOCK, 0, DECOR_OFFSET, 0)
@@ -141,10 +143,11 @@ def emit(seed: int, k: int = 2654435761) -> bytes:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=lambda s: int(s, 0), required=True)
+    ap.add_argument("--local-size", type=int, default=64)
     ap.add_argument("--out", required=True)
     ap.add_argument("--print-words", action="store_true")
     args = ap.parse_args()
-    blob = emit(args.seed)
+    blob = emit(args.seed, local_size=args.local_size)
     with open(args.out, "wb") as f:
         f.write(blob)
     if args.print_words:
