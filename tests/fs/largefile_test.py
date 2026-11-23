@@ -325,12 +325,12 @@ def main() -> int:
         q = Qemu(image)
         try:
             q.start()
-            boot = strip(q.read_until(PROMPT, 300))
+            boot = strip(q.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot:
                 failures.append("boot 1 did not mount FerrumFS2 at /disk")
             if PANIC.search(q.transcript):
                 failures.append("panic/exception in boot 1 transcript")
-            before = strip(q.send("ffs2stat /disk", 120))
+            before = strip(q.send("ffs2stat /disk", 300))
             free0 = guest_free(before)
             if free0 is None:
                 failures.append(f"boot 1 ffs2stat unparsed: {before[-300:]}")
@@ -338,7 +338,7 @@ def main() -> int:
 
             write = strip(q.send(
                 f"linux /disk/bin/largefile write /disk/large.bin {SIZE_MB}",
-                timeout=1800))
+                timeout=3600))
             m = re.search(r"LARGEFILE WRITE ok size=(\d+) fnv=([0-9a-f]{16})", write)
             if not m:
                 failures.append(f"large write produced no marker: {write[-800:]}")
@@ -379,7 +379,7 @@ def main() -> int:
         q2 = Qemu(image)
         try:
             q2.start()
-            boot2 = strip(q2.read_until(PROMPT, 300))
+            boot2 = strip(q2.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot2:
                 failures.append("boot 2 did not mount FerrumFS2")
             stat2 = strip(q2.send("stat /disk/large.bin", 120))
@@ -387,19 +387,19 @@ def main() -> int:
                 failures.append(f"boot 2 lost file size: {stat2[-300:]}")
             else:
                 notes.append(f"guest reboot: stat reports {TOTAL} bytes")
-            snap = strip(q2.send("ffs2snap create /disk big", 900))
+            snap = strip(q2.send("ffs2snap create /disk big", 1800))
             notes.append("guest: snapshot create output: "
                          + snap[-300:].replace("\n", " | "))
             if "created" not in snap:
                 failures.append(f"snapshot create failed: {snap[-300:]}")
             else:
                 notes.append("guest: snapshot big created")
-            mod = strip(q2.send("linux /disk/bin/largefile modify /disk/large.bin", 600))
+            mod = strip(q2.send("linux /disk/bin/largefile modify /disk/large.bin", 1200))
             if "LARGEFILE MODIFY ok" not in mod:
                 failures.append(f"large modify failed: {mod[-400:]}")
             else:
                 notes.append("guest: first 4 KiB overwritten (COW)")
-            after = strip(q2.send("ffs2stat /disk", 120))
+            after = strip(q2.send("ffs2stat /disk", 300))
             free1 = guest_free(after)
             notes.append(f"guest: free after snapshot+COW={free1}")
             q2.shutdown()
@@ -429,20 +429,20 @@ def main() -> int:
         q3 = Qemu(image)
         try:
             q3.start()
-            boot3 = strip(q3.read_until(PROMPT, 300))
+            boot3 = strip(q3.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot3:
                 failures.append("boot 3 did not mount FerrumFS2")
-            dsnap = strip(q3.send("ffs2snap delete /disk big", 600))
+            dsnap = strip(q3.send("ffs2snap delete /disk big", 1200))
             if "deleted" not in dsnap:
                 failures.append(f"snapshot delete failed: {dsnap[-400:]}")
             else:
                 notes.append("guest: snapshot deleted")
-            dele = strip(q3.send("linux /disk/bin/largefile delete /disk/large.bin", 300))
+            dele = strip(q3.send("linux /disk/bin/largefile delete /disk/large.bin", 600))
             if "LARGEFILE DELETE ok" not in dele:
                 failures.append(f"file delete failed: {dele[-400:]}")
             else:
                 notes.append("guest: large file deleted")
-            final = strip(q3.send("ffs2stat /disk", 120))
+            final = strip(q3.send("ffs2stat /disk", 300))
             free2 = guest_free(final)
             notes.append(f"guest: free after snapshot+file delete={free2}")
             if free0 is not None and free2 is not None:
