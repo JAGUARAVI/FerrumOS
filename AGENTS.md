@@ -184,9 +184,10 @@ The user's explicit steering for this repository:
   synthesizes live process/system files per open without VFS nodes. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
   wait4, basic signals, pipes/poll, epoll (level, edge and one-shot),
   eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
-  PTY/job-control are implemented; strict seccomp and
-  `PR_SET_NO_NEW_PRIVS` exist, but filter BPF, namespaces, X11/GTK and a
-  file-backed page cache are absent. Firefox 160.0.1 `firefox-bin --version` and profile/NSS
+  PTY/job-control are implemented; strict seccomp with classic-BPF filters,
+  `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4 toolkit
+  windows and a bounded file-backed page cache are implemented; X11 and
+  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` and profile/NSS
   initialization now pass on BIOS and UEFI ATA; no Firefox page, window or
   Zen run is claimed. Current blockers are headless `gfxtest`/gdk-pixbuf and
   content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
