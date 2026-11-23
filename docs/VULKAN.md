@@ -173,6 +173,14 @@ auto-mounts the virtio FFS2 at `/disk`, so the 137 MiB closure is paged in
 over DMA instead of PIO.  This is a TCG test-bench fix, not a hardware or
 performance claim; real hardware still uses the ATA/AHCI paths.
 
+The first fast-disk run booted, auto-mounted the virtio FFS2 at `/disk`, and
+reached `vkprobe`.  At 3:41 QEMU had read 169 MB, *more* than the 143 MB
+closure, because the 32 MiB page cache is evicting and re-reading mapped
+pages.  The remaining V0 wall is therefore the page-cache capacity/eviction
+path (ledger audit P1 #2), not the disk.  The probe did not print a marker in
+that window; a PA hash + eviction list (or a larger cache) is the next kernel
+change to test, separately from the V0 gate itself.
+
 **Guest result (2026-11-23):** the guest booted and the kernel logged
 `linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no probe marker appeared
 within 3600 s and the child did not exit.  The loader never reached `main`:

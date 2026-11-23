@@ -245,16 +245,16 @@ reports but are part of the verified baseline.
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
    verified commit `8e1156e9`.  It needs a dedicated merge pass with block-level
    review, not a blind keep-both; `test-linux` follows.
-6. Vulkan: V0 (loader + lavapipe enumeration) reaches the guest: the kernel
-   logs `linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no marker appears
-   within 3600 s because the 137 MiB lavapipe/LLVM closure pages in at
-   ~100 KiB/s on IDE PIO.  The `atafast` A/B (`rep insw/outsw`) still moved
-   only 19 MB in 3:41 because QEMU emulates each PIO word, so it is not the
-   TCG fix; V0 now has a `--fast-disk` variant that boots a kernel-only IDE
-   image and mounts the FFS2 over **virtio-blk DMA** at `/disk`.  V1 (headless
-   compute) is implemented but the host lavapipe compute path crashes in JIT
-   on dispatch.  `atafast` remains a real-hardware PIO optimization; its
-   `test-ffs2` PASS.  See `docs/VULKAN.md`.
+6. Vulkan: V0 reaches the guest but has not printed a marker.  IDE PIO moves
+   ~100 KiB/s; the `atafast` A/B still moved only 19 MB in 3:41 because QEMU
+   emulates each PIO word.  The `--fast-disk` variant boots a kernel-only IDE
+   image and auto-mounts the FFS2 over **virtio-blk DMA** at `/disk`; it
+   reached `vkprobe`, but QEMU read 169 MB in 3:41 (> the 143 MB closure), so
+   the 32 MiB page cache is evicting/re-reading pages.  Next kernel change:
+   page-cache PA hash + eviction list (audit P1 #2) or a larger capacity.
+   V1 (headless compute) is implemented but the host lavapipe compute path
+   crashes in JIT on dispatch.  `atafast` remains a real-hardware PIO
+   optimization; its `test-ffs2` PASS.  See `docs/VULKAN.md`.
 7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
