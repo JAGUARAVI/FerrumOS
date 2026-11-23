@@ -1,8 +1,9 @@
 # Vulkan on FerrumOS: feasibility, prerequisites and staged plan
 
-Status: **no Vulkan API is implemented or claimed.**  This document records the
-measured host/guest state, the exact kernel and userland gaps, and a staged
-program with a first milestone that can start immediately.
+Status: **V0 loader/ICD enumeration is verified through the Linux ABI.**
+FerrumOS itself still has no Vulkan API or GPU driver, and V1 compute is
+host-blocked.  This document records the measured state, exact gaps and the
+staged program.
 
 ## 1. What exists today
 
@@ -160,43 +161,40 @@ against the host ICD prints `VK-PROBE-LOADER 1.3.275`,
 `api=1.4.318`, `type=CPU` and exits 0.
 
 The guest gate requires exactly that enumeration inside FerrumOS, with the
-kernel reporting `linux-dyn: pid N exited (0)`.  Until that log exists, V0 is
-**not** passed.
+kernel reporting `linux-dyn: pid N exited (0)`.
 
-**Fast-disk V0 (DMA data disk).** The normal V0 image embeds the FFS2 closure
-on the IDE disk.  QEMU's IDE PIO emulation moves only about 100 KiB/s of guest
-data even after the `atafast` kernel replaces 256 `inw`s per sector with
-`rep insw` (measured 19 MB in 3:41 via QEMU `rchar`).  The test therefore has
-a `--fast-disk` variant: boot a kernel-only 64 MiB IDE image and attach the
-existing hybrid image as a second **virtio-blk** drive.  The kernel's boot scan
-auto-mounts the virtio FFS2 at `/disk`, so the 137 MiB closure is paged in
-over DMA instead of PIO.  This is a TCG test-bench fix, not a hardware or
-performance claim; real hardware still uses the ATA/AHCI paths.
+**V0 PASS (2026-11-23, fast-disk).** The IDE-embedded FFS2 image is too slow
+under QEMU: IDE PIO emulation moves about 100 KiB/s even with the `atafast`
+kernel's `rep insw` (19 MB in 3:41), because QEMU emulates each PIO word.  The
+`--fast-disk` variant boots a kernel-only 64 MiB IDE image and attaches the
+existing hybrid image as a second **virtio-blk** drive; the kernel's boot scan
+auto-mounts the FFS2 at `/disk` over DMA.  The guest then printed:
 
-The first fast-disk run booted, auto-mounted the virtio FFS2 at `/disk`, and
-reached `vkprobe`.  At 3:41 QEMU had read 169 MB, *more* than the 143 MB
-closure, because the 32 MiB page cache is evicting and re-reading mapped
-pages.  The remaining V0 wall is therefore the page-cache capacity/eviction
-path (ledger audit P1 #2), not the disk.  The probe did not print a marker in
-that window; a PA hash + eviction list (or a larger cache) is the next kernel
-change to test, separately from the V0 gate itself.
+```
+virtio-blk: vd0 at PCI 00:04.0 1572864 sectors x 512 B, flush=1 ro=0 probe=ok
+disk: FerrumFS2 mounted at /disk (512 MiB, 82008 blocks free)
+linux-dyn: pid 2 started (/disk/bin/vkprobe)
+VK-PROBE-LOADER 1.3.275
+VK-PROBE-INSTANCE result=0
+VK-PROBE-DEVICES count=1 result=0
+VK-PROBE-DEV 0 name="llvmpipe (LLVM 20.1.2, 128 bits)" type=CPU api=1.4.318 driver=104865800
+VK-PROBE-OK devices=1 name="llvmpipe (LLVM 20.1.2, 128 bits)" api=1.4.318 type=CPU
+linux-dyn: pid 2 exited (0)
+```
 
-**Guest result (2026-11-23):** the guest booted and the kernel logged
-`linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no probe marker appeared
-within 3600 s and the child did not exit.  The loader never reached `main`:
-the 137 MiB lavapipe/LLVM closure was still being paged in (127 MiB read in
-about 20 minutes, ~100 KiB/s) on the single-word ATA PIO path.  This is a
-load-throughput blocker, not an ICD/loader rejection.  The `atafast` branch
-(`rep insw/outsw`) has `test-ffs2` PASS; the A/B rerun uses
-`FERRUM_VULKAN_KERNEL=<atafast>/build/kernel.bin`.
+The gate printed `VULKAN-V0: PASS`.  The run used the existing
+`build/kernel.bin` (20:41, before the A127 security merge); the Vulkan path
+does not depend on A127, and a post-A127 rebuild/rerun is the remaining
+current-main confirmation.  This is loader/ICD enumeration only: no Vulkan
+device, queue, swapchain, shader, pixel, GPU or Venus claim.
 
-**Measured load cost (2026-11-23):** the first guest run read 127 MiB of the
-137 MiB closure in about 20 minutes (~100 KiB/s) on the single-word ATA PIO
-path, before relocation processing.  The `atafast` branch replaces the 256
-port instructions per sector with `rep insw/outsw`; `tests/vulkan/vk_test.py`
-honours `FERRUM_VULKAN_KERNEL=<path>` so the same guest image can be A/B-tested
-against that kernel.  The default probe timeout is 3600 s and the gate writes
-its transcript even on failure.
+**Load cost / page cache.** At 3:41 the fast-disk run had read 169 MB (later
+236 MB) for a 143 MB closure, because the 32 MiB page cache evicts and
+re-reads mapped pages.  The audit P1 #2 PA-hash/eviction-list remains a
+worthwhile kernel optimization, but it is no longer a V0 blocker: the gate
+passes in a few minutes.  The IDE baseline read 127 MiB in about 20 minutes
+and produced no marker in 3600 s; `atafast` remains a real-hardware PIO
+optimization, not a TCG fix.
 
 ## 8. V1 (headless compute): implemented, host-blocked
 

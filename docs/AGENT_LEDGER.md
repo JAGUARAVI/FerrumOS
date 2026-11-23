@@ -150,6 +150,7 @@ coreutils and edge/one-shot epoll work are merged.
 | A123 | SysV IPC + POSIX mqueue | **merged** (`5efd0843`) | Real shm/sem/msg/mq objects with cross-process pages, wait queues/timeouts, IPC_PRIVATE/CREAT/EXCL/RMID, SEM_UNDO, message types/priorities, mqueue notification; 18 calls moved live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | Bounds 64 segments/16 MiB each, 64 sem sets, 64 msg queues, 64 mqueues; no IPC_INFO accounting, SHM_HUGETLB, mqueue fs or SIGEV_THREAD. |
 | A124 | process_vm + splice/tee/copy_file_range | **merged** (`461bd229`) | Real byte movement with partial counts, permission/overlap/errno checks, memfd O_RDWR fix, sendfile short/EAGAIN/EPIPE, splice order preservation, fallocate modes; 5 calls live; branch `test-linux`/`test-threads`/`test` 36/36/`verify` 21/21 PASS | PUNCH_HOLE zero-fills without FFS2 block reclaim; splice/copy are bounded copies not zero-copy; no ptrace/CAP_SYS_PTRACE split; vmsplice remains ENOSYS. |
 | A125 | Real Nocturne PTY terminal | **merged** (`99c4b5aa`) | `/dev/ptmx`+`/dev/pts/N`, `sh -i` with the slave as stdio, setsid/TIOCSCTTY job control, bounded VT100/xterm parser (cursor/erase/SGR/UTF-8→CP437), scrollback, resize→TIOCSWINSZ, Ctrl-C/D, child exit/respawn; fixed `SYS_SPAWN_EX` stdio-install race and zero-pgid `setsid` failure; branch `test-desktop` `DESKTOP: PASS` with real `echo termok` output, `test-shelljobs` PASS; main `test-desktop` PASS (`DESKTOP: PASS`, real `echo termok` output); screenshot `docs/screenshot-terminal.png` | Alternate screen/mouse/bracketed paste/256-color/sixel absent; no full Unicode; PTY text only (no GPU glyphs). |
+| A128 | Vulkan V0 loader + lavapipe enumeration | **verified** (`d69983db` fast-disk) | Host Khronos loader 1.3.275 + lavapipe 25.2.8/LLVM 20.1 closure staged on FerrumFS2; `vkCreateInstance`, one physical device `llvmpipe`, API 1.4.318, clean exit 0; fast-disk boots a kernel-only IDE image and auto-mounts the FFS2 over **virtio-blk DMA** at `/disk`; `make test-vulkan` / `--fast-disk` PASS | V0 loader/ICD only; IDE image stalls at ~100 KiB/s; run used pre-A127 `build/kernel.bin` (post-A127 rerun pending); page cache re-reads 169–236 MB per 143 MB closure; V1 compute host-blocked; no GPU/Venus/WSI |
 | A127 | Linux capabilities, keyrings, fs ids + security ABI | **merged** (`feb847e4`) | Per-thread fsuid/fsgid with VFS effect; `capget`/`capset` v1/v2/v3 and five real per-thread sets, `PR_CAPBSET_*`/`PR_CAP_AMBIENT`; user/keyring keyrings with per-uid quotas, link/cycle/KEYCTL ops and lazy cleanup; seccomp `no_new_privs`/`CAP_SYS_ADMIN` install, `TSYNC`, `GET_NOTIF_SIZES`; honest `ENOSYS`/`EOPNOTSUPP` for perf/BPF/userfaultfd/pkey/Landlock/memfd_secret/LSM/mseal; branch `test-linux`, `test-threads`, `test` 36/36 BIOS+UEFI, `verify` 21/21 PASS; regenerated matrix **265 live / 114 ENOSYS / 163 probe refs / 100 required-headless** | No file capabilities/securebits/user namespaces/LSM; no keyring types/upcall; no seccomp listener; classic DAC still uses `euid == 0`; pkey/mseal/landlock remain absent by design; post-merge main gates pending |
 | A126 | Test-speed controls | **merged** (`1492c105`,`416161d0`) | Bounded QEMU admission (`tools/qemu-slots`, `QEMU_SLOTS`), `-accel tcg,tb-size=256`, `/dev/shm` test workdirs, stale-workdir cleanup (5.4 GiB freed), `tools/worktree-seed.sh` for Boa/TLS/FFS2 tools; measured boot-to-shell 26.38 s → 18.47 s | Virtio-console test control, reflink base images/overlays, `-nodefaults`/smaller RAM and probe batching still outstanding; speed numbers are TCG-only. |
 | K-22 | IOAPIC + NVMe MSI/MSI-X | **merged** (`64dc92d1`) | MADT IOAPIC/GSI overrides, masked init, ISA IRQ1/4/12 routes, single LAPIC EOI; PCI MSI/MSI-X capability walk and NVMe completion vector with hlt wait + bounded polling fallback (`nvme irq on/off`); `irq` diagnostics/self-IPI/reset; `make test-irq` PASS BIOS+UEFI, `nvme_test --lba64` PASS, boot 12/12, Linux ABI/IPC, security K-01..K-04, SMP 4 BIOS/UEFI, verify 20/20 | QEMU TCG only, no physical IRQ routing validation; x2APIC/IOMMU interrupt remapping absent; one vector/queue, no steering/coalescing; AHCI/xHCI still polled; AHCI has no MSI; firmware MTRRs must mark IOAPIC/LAPIC uncached |
@@ -245,16 +246,16 @@ reports but are part of the verified baseline.
    delimiter around `sys_mq_getsetattr`), so the branch was restored to its
    verified commit `8e1156e9`.  It needs a dedicated merge pass with block-level
    review, not a blind keep-both; `test-linux` follows.
-6. Vulkan: V0 reaches the guest but has not printed a marker.  IDE PIO moves
-   ~100 KiB/s; the `atafast` A/B still moved only 19 MB in 3:41 because QEMU
-   emulates each PIO word.  The `--fast-disk` variant boots a kernel-only IDE
-   image and auto-mounts the FFS2 over **virtio-blk DMA** at `/disk`; it
-   reached `vkprobe`, but QEMU read 169 MB in 3:41 (> the 143 MB closure), so
-   the 32 MiB page cache is evicting/re-reading pages.  Next kernel change:
-   page-cache PA hash + eviction list (audit P1 #2) or a larger capacity.
-   V1 (headless compute) is implemented but the host lavapipe compute path
-   crashes in JIT on dispatch.  `atafast` remains a real-hardware PIO
-   optimization; its `test-ffs2` PASS.  See `docs/VULKAN.md`.
+6. Vulkan: V0 **PASSED** (`A128`, fast-disk): the guest printed loader
+   1.3.275, `vkCreateInstance` success, one `llvmpipe` device (API 1.4.318),
+   and exited 0.  The normal IDE image stalls at ~100 KiB/s; the fast-disk
+   variant boots a kernel-only IDE image and auto-mounts the FFS2 over
+   **virtio-blk DMA** at `/disk`.  The run used the pre-A127
+   `build/kernel.bin`; rerun on the post-A127 build is the current-main
+   confirmation.  V1 (headless compute) is implemented but the host lavapipe
+   compute path crashes in JIT on dispatch.  The page cache re-reads 169–236
+   MB per 143 MB closure; audit P1 #2 remains an optimization, not a V0
+   blocker.  See `docs/VULKAN.md`.
 7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
@@ -268,7 +269,7 @@ reports but are part of the verified baseline.
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
 | admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` + matrix check |
-| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
+| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; post-A127 rerun + V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-merge `test-linux`, `test`, `verify` |
