@@ -143,6 +143,7 @@ coreutils and edge/one-shot epoll work are merged.
 | A116 | desktop3 subcompositor/clipboard | **reverted** (`26495697`) | Branch added wl_subcompositor/wl_subsurface and real clipboard/DnD and passed on its branch, but merged main reproducibly lost pointer enter/motion and dock click; reverted to keep main green; worker is debugging input routing before resubmission | Not on main. |
 | A117 | desktop3 resubmission: subcompositor + clipboard | **merged** (`5d55ca7b`) | wl_subcompositor/wl_subsurface M1 (sync/desync, parent/sibling stacks, bounded 16-level trees, QMP stages) and real wl_data_device selection/DnD payloads; prior merge failure diagnosed as interactive-client 60 s and desktop 10/15/20 s TCG deadlines, now 300 s/60 s with no assertions weakened; `test-wayland`, `test-wayland-native`, `test-desktop`, `test-gtk`, `test` 36/36, `verify` 21/21 PASS | Subsurface is shm-only (no dmabuf/YUV), no xdg popups/input-region inheritance, snapshot sync cache; native shell has no clipboard UI; Firefox still blocks on gdk-pixbuf before a toplevel. |
 | A118 | FFS2 xattrs + ACL storage/inheritance | **merged** (`8e6fff11`) | Optional tree-4 `FFX1` v1 xattrs (CRC32C, 2048 B cap, refcount/free/snapshot/COW), host read/write/fsck, VFS + Linux xattr syscalls 188–199 incl. namespace/flags/ERANGE/ENODATA; POSIX ACL access/default payloads, chmod mode sync, create/mkdir default-ACL inheritance; crash/truncation/corruption tests; deterministic mkfs unchanged; `test-ffs2` 17+9+53 PASS, `test-fs`, `test-linux`, `test` 36/36, `verify` 21/21 PASS | Access ACLs are stored/inherited but not yet enforced in every VFS permission check; 2048-byte value cap; no xattrat 463–466, quotas, LSM/security labels or large-value extents. |
+| A119 | Linux io_uring M1 | **merged** (`dd3cb647`) | Bounded shared SQ/CQ + SQE rings (2..4096 entries, SINGLE_MMAP layout, 16 rings, 96 ring pages), `io_uring_setup/enter/register`, NOP/READV/WRITEV/READ_FIXED/WRITE_FIXED/FSYNC/POLL_ADD, registered files (64) and buffers (16), CQE user_data/result ordering, fork-shared rings, exec/close teardown, bounded 60 s enter wait; raw probe 649 lines with two threads/fork/exec/20 setup cycles; `make test-linux`, `test` 36/36 BIOS+UEFI, `verify` 21/21 PASS | No SQPOLL/IOPOLL/worker offload/linked or drained chains/cancellation/timeouts/signal masks/overflow CQEs (back-pressure)/provided buffers/fixed-file updates/personalities/restrictions; `io_uring_test.py` extra harness not wired into a Make target. |
 | K-22 | IOAPIC + NVMe MSI/MSI-X | **merged** (`64dc92d1`) | MADT IOAPIC/GSI overrides, masked init, ISA IRQ1/4/12 routes, single LAPIC EOI; PCI MSI/MSI-X capability walk and NVMe completion vector with hlt wait + bounded polling fallback (`nvme irq on/off`); `irq` diagnostics/self-IPI/reset; `make test-irq` PASS BIOS+UEFI, `nvme_test --lba64` PASS, boot 12/12, Linux ABI/IPC, security K-01..K-04, SMP 4 BIOS/UEFI, verify 20/20 | QEMU TCG only, no physical IRQ routing validation; x2APIC/IOMMU interrupt remapping absent; one vector/queue, no steering/coalescing; AHCI/xHCI still polled; AHCI has no MSI; firmware MTRRs must mark IOAPIC/LAPIC uncached |
 | A44 | DRM/KMS virtio-gpu M1 | **merged** (`5e13e1c6`) | Virtio-gpu 1.0 `/dev/dri/card0`, control queue, GETRESOURCES/GETCONNECTOR/GETCRTC/GETENCODER, CREATE/MAP/DESTROY_DUMB, SETCRTC/DIRTYFB/synchronous PAGE_FLIP; QMP screenshot 1280x800 quadrants verified; VBE fallback with card0 ENOENT; `make test-drm` PASS plus boot/Linux/evdev/FS/FFS2/USB/browser/JS/SMP/verify on the rebased source | No GBM/EGL/GLES/Vulkan, Wayland/libinput/libxkbcommon/X11/GTK, DRM master/auth, hotplug or physical-GPU claim; M1 in isolated tree |
 | A43 | devtmpfs + evdev | **merged** (`2114fb5e`) | `d514d713` rebased to `2114fb5e`: `/dev` synthetic devtmpfs (`null/zero/full/random/urandom/tty/console/ptmx/pts`), `/dev/input/event0..5` PS/2 + virtio + USB HID, EVIOCG* ioctls, per-open sequence cursors, poll/FIONREAD/EAGAIN; `make test-evdev` PASS both virtio-tablet and xHCI boots; PML4 supervisor MMIO window fix for Linux tasks; rebased onto permissions/inotify/cwd/locks/4Kn; boot 12/12 BIOS+UEFI, Linux ABI/IPC, FS `MOUNTTEST 18/18`, FFS2 RW 17/17 + snapshots 53/53, USB storage, browser, Boa, DOM, SMP 1/2/4+UEFI 4 and `make verify` 20/20 PASS | No udev/netlink hotplug, libinput, DRM, GTK; `/dev/tty` ENXIO (no controlling terminal); fixed 0666 modes; USB devices aggregated per class |
@@ -212,3 +213,32 @@ reports but are part of the verified baseline.
 4. A26 (kernel relocation) — reconcile VMM/PML4/loaders.
 5. A27/A28 (FFS2 host write/permissions/snapshots) as they return.
 6. A21/A23/A18 as they return.
+
+## Active integration streams (base main `c45ae341`)
+
+| stream | branch/worktree | scope | next gate |
+|---|---|---|---|
+| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | commit salvaged tree, `test-fs`/`test-ffs2`/`test-largefile`/`test-linux`/browser/GTK |
+| real terminal | `terminal` / `/tmp/ferrum-terminal` | `user/desktop` PTY terminal | `make test-desktop` with `TERM-OK` parsed output |
+| Firefox gdk-pixbuf/window | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | toplevel/title + non-black QMP |
+| ACL enforcement | `ffs2xattr` / `/tmp/ferrum-ffs2xattr` | VFS ACL checks | named-user/group allow/deny probes |
+| process_vm/splice | `linuxio` / `/tmp/ferrum-linuxio` | Linux ABI | byte/errno probes + matrix |
+| SysV IPC/mqueue | `ipcabi` / `/tmp/ferrum-ipcabi` | Linux ABI | real shm/sem/msg/mq probes |
+| file/AIO | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | byte/errno probes + matrix |
+| admin/time/mount | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | quotactl + itimer/mount-API probes |
+| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | xdg_popup/input-region/touch gates |
+| package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction + builtin gates |
+| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | manager/session/CLI tests |
+
+Merge order: FFS1 removal (touches `linux.rs`) → terminal (userland) → ACL → linuxio/ipcabi/fileabi/adminabi → wayland2 → userland2 → logind. Each after rebased gates, followed by `make test`/`verify` and a ledger row. Storagefix, perf2, gpu2 and sysfs salvage is listed below.
+
+## Unclaimed gap list (not yet merged, no active worker)
+
+- Firefox/Zen: headless PNG, guest NSS-open, real window, gdk-pixbuf MIME/VMA fault (`/disk/share/xkb/us.xkb`), `gfxtest` spawn `EOPNOTSUPP`.
+- Kernel: FFS1 file-VMA fault path; UEFI virtio BAR; physical-hardware validation.
+- Linux ABI still ENOSYS after A119: remaining families not assigned to the active workers above (security/caps/keys/BPF/perf/pkeys/landlock/memfd_secret/mseal; procfs accounting; sysfs; POSIX AIO extras; xattrat 463–466).
+- Native perf: vDSO TSC extrapolation, registered fds, batched poll, scheduler/page-allocator locks, per-call allocation removal.
+- GPU: render node/PRIME/dmabuf/syncobj, GBM/EGL/GLES/Vulkan.
+- Desktop: clipboard UI in the native shell, IME/accessibility/multi-output, GPU compositor, X11/XWayland.
+- FFS2: quotas, LSM labels, large xattr values, fsck repair, writable snapshots/rollback.
+- Networking: DHCPv6/RDNSS, fragmentation, MLD, IPv4-mapped dual-stack, netlink configuration/neighbour dumps.
