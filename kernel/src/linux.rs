@@ -1801,6 +1801,13 @@ unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
         let ret = match (*open).kind {
             crate::pipe::FD_FILE => write_file_open(open, pml4, ptr, len),
             crate::pipe::FD_DEV => dev_write(open, pml4, ptr, len),
+            crate::pipe::FD_DMABUF => crate::drm::dmabuf_write(
+                (*open).pipe,
+                &mut (*open).offset,
+                pml4,
+                ptr,
+                len,
+            ),
             crate::pipe::FD_PIPE_WRITE => {
                 let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
                 pipe_write((*open).pipe, pml4, ptr, len, nb)
@@ -2095,6 +2102,13 @@ unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
             crate::pipe::FD_FILE => read_file_open(open, pml4, ptr, len, None),
             crate::procfs::FD_PROCFS => read_proc_open(open, pml4, ptr, len, None),
             crate::pipe::FD_DEV => dev_read(open, pml4, ptr, len),
+            crate::pipe::FD_DMABUF => crate::drm::dmabuf_read(
+                (*open).pipe,
+                &mut (*open).offset,
+                pml4,
+                ptr,
+                len,
+            ),
             crate::pipe::FD_PIPE_READ => {
                 let nb = (*open).flags & fdtable::O_NONBLOCK != 0;
                 pipe_read((*open).pipe, pml4, ptr, len, nb)
@@ -2221,6 +2235,17 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
         }
     } else if kind == crate::pipe::FD_FILE {
         unsafe { read_file_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
+    } else if kind == crate::pipe::FD_DMABUF {
+        let mut off = r.r10;
+        unsafe {
+            crate::drm::dmabuf_read(
+                (*open).pipe,
+                &mut off,
+                pml4,
+                r.rsi,
+                r.rdx as usize,
+            )
+        }
     } else if kind == crate::procfs::FD_PROCFS {
         unsafe { read_proc_open(open, pml4, r.rsi, r.rdx as usize, Some(r.r10)) }
     } else {
@@ -2237,7 +2262,16 @@ fn sys_pwrite64(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_MEMFD {
+        if (*open).kind == crate::pipe::FD_DMABUF {
+            let mut off = r.r10;
+            crate::drm::dmabuf_write(
+                (*open).pipe,
+                &mut off,
+                (*sched::current()).pml4,
+                r.rsi,
+                r.rdx as usize,
+            )
+        } else if (*open).kind != crate::pipe::FD_MEMFD {
             ESPIPE as i64
         } else {
             let len = (r.rdx as usize).min(64 * 1024);
@@ -3035,6 +3069,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         };
         let mut node = None;
         let mut memfd = None;
+        let mut dmabuf = None;
         let mut drm_dev = None;
         let mut ring_dev = None;
         let mut file_size = 0u64;
@@ -3059,12 +3094,21 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                     memfd = Some((*open).pipe);
                     file_size = crate::memfd::size((*open).pipe);
                 }
+                crate::pipe::FD_DMABUF => {
+                    if flags & MAP_SHARED == 0 {
+                        return EINVAL as i64;
+                    }
+                    dmabuf = Some((*open).pipe);
+                }
                 crate::pipe::FD_DEV => {
                     let id = (*open).pipe;
                     let Some(d) = crate::devfs::info(id) else {
                         return ENODEV as i64;
                     };
-                    if d.role != crate::devfs::ROLE_DRM || !crate::drm::present() {
+                    if (d.role != crate::devfs::ROLE_DRM
+                        && d.role != crate::devfs::ROLE_DRM_RENDER)
+                        || !crate::drm::present()
+                    {
                         return ENODEV as i64;
                     }
                     if flags & MAP_SHARED == 0 {
@@ -3119,6 +3163,11 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         // MAP_SHARED anonymous mapping stays eager (there is no shared anon
         // object/pager yet) but is still tracked so fork refcounts it.
         let lazy_anon = anon && !anon_shared && flags & MAP_POPULATE == 0;
+        if let Some(id) = dmabuf {
+            let r = unsafe { crate::drm::mmap_dmabuf((*t).pml4, id, base, len, off, writable) };
+            drop(keep_file);
+            return r;
+        }
         if let Some(id) = drm_dev {
             let r = unsafe { crate::drm::mmap((*t).pml4, id, base, len, off, writable) };
             drop(keep_file);
@@ -5292,6 +5341,9 @@ fn sys_fstat(r: &LinuxRegs) -> i64 {
                 }
                 crate::pipe::FD_MEMFD => {
                     fill_stat(&mut st, 0o100755, crate::memfd::size(id), id as u64, 0, 0, 1);
+                }
+                crate::pipe::FD_DMABUF => {
+                    fill_stat(&mut st, 0o100600, crate::drm::dmabuf_size(id), id as u64, 0, 0, 1);
                 }
                 crate::pipe::FD_UNIX => {
                     fill_stat(&mut st, 0o140777, 0, id as u64, 0, 0, 1);
