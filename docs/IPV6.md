@@ -196,8 +196,9 @@ Not implemented:
 - ICMPv6 error generation (Destination Unreachable, Packet Too Big, Time
   Exceeded) and redirect handling
 - NAT64, 464XLAT, IPv6-in-IPv4 tunnels, or IPv4-in-IPv6 tunnels
-- Netlink route/address/link discovery (`NETLINK_ROUTE`); not implemented in
-  this milestone
+- Netlink route/address/link discovery (`NETLINK_ROUTE`): the bounded
+  read-only dump milestone is documented in `docs/NETLINK.md`; configuration,
+  neighbour/rule dumps and udev/generic netlink are not implemented
 - scope IDs other than zero, multiple IPv6 interfaces, policy routing,
   privacy/temporary addresses, or prefix delegation
 - IPv6 TCP congestion control, SACK, window scaling, TIME_WAIT; the TCP state

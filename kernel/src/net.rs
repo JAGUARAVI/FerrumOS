@@ -93,6 +93,9 @@ pub const IP_ICMPV6: u8 = 58;
 /// use the Linux numbers so `SO_DOMAIN` can echo the value back directly.
 pub const AF_INET: u8 = 2;
 pub const AF_INET6: u8 = 10;
+/// Linux `AF_NETLINK`; this milestone exposes only `NETLINK_ROUTE` (protocol
+/// 0) with bounded read-only dumps.
+pub const AF_NETLINK: u8 = 16;
 
 pub const IPV6_HDR: usize = 40;
 pub const IPV6_LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -121,6 +124,8 @@ const IPV6_MAX_PAYLOAD: usize = MAX_FRAME - 14 - IPV6_HDR;
 
 pub const SOCK_TCP: u8 = 1;
 pub const SOCK_UDP: u8 = 2;
+/// Linux `SOCK_RAW`, used to request `AF_NETLINK`/`NETLINK_ROUTE` datagrams.
+pub const SOCK_RAW: u8 = 3;
 
 /// File-descriptor kind for a socket, stored in `sched::Fd::kind`; the socket
 /// table index lives in `sched::Fd::pipe`.
@@ -260,6 +265,10 @@ struct Socket {
     local_port: u16,
     local_ip: u32,
     local_ip6: [u8; 16],
+    /// `AF_NETLINK` port ID and multicast-group subscription.  The port ID is
+    /// assigned on first bind/send and echoed in every reply header.
+    nl_pid: u32,
+    nl_groups: u32,
     remote_port: u16,
     remote_ip: u32,
     remote_ip6: [u8; 16],
@@ -311,6 +320,8 @@ impl Socket {
             local_port: 0,
             local_ip: 0,
             local_ip6: IPV6_UNSPECIFIED,
+            nl_pid: 0,
+            nl_groups: 0,
             remote_port: 0,
             remote_ip: 0,
             remote_ip6: IPV6_UNSPECIFIED,
@@ -4729,10 +4740,17 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
 /// Send bytes. Returns the number accepted (0 if the socket is not ready or
 /// the link/ARP failed). UDP datagrams are split at 1400-byte boundaries.
 pub fn socket_send(id: u8, data: &[u8]) -> usize {
-    if !present() || (id as usize) >= MAX_SOCKETS || data.is_empty() {
+    if (id as usize) >= MAX_SOCKETS || data.is_empty() {
         return 0;
     }
     let family = with_net(|n| n.sockets[id as usize].family);
+    if family == AF_NETLINK {
+        let r = netlink_send(id, data);
+        return if r > 0 { r as usize } else { 0 };
+    }
+    if !present() {
+        return 0;
+    }
     if family == AF_INET6 {
         return socket_send6(id, data);
     }
@@ -5077,12 +5095,21 @@ pub fn socket_last_sender_v6(id: u8) -> Option<([u8; 16], u16)> {
 /// UDP sockets never report EOF from connection state; only a real reset /
 /// listener misuse does.
 pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
-    if !present() || (id as usize) >= MAX_SOCKETS || out.is_empty() {
+    if (id as usize) >= MAX_SOCKETS || out.is_empty() {
+        return -1;
+    }
+    let is_netlink = with_net(|n| {
+        let s = &n.sockets[id as usize];
+        s.used && s.family == AF_NETLINK
+    });
+    if !is_netlink && !present() {
         return -1;
     }
     let start = now_ms();
     loop {
-        poll();
+        if !is_netlink {
+            poll();
+        }
         let r = with_net(|n| {
             let s = &mut n.sockets[id as usize];
             if !s.used {
@@ -5125,6 +5152,9 @@ pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
         let s = &n.sockets[id as usize];
         if !s.used {
             return None;
+        }
+        if s.family == AF_NETLINK {
+            return Some((s.rx_count > 0, true, false));
         }
         match s.proto {
             SOCK_TCP => {
@@ -5263,6 +5293,778 @@ pub fn socket_is_eof(id: u8) -> bool {
             && (n.sockets[id as usize].state == SOCK_CLOSE_WAIT
                 || n.sockets[id as usize].state == SOCK_CLOSED)
             && n.sockets[id as usize].rx_count == 0
+    })
+}
+
+// ---------------------------------------------------------------------------
+// NETLINK_ROUTE M1: bounded read-only RTM_GETLINK/GETADDR/GETROUTE dumps
+// ---------------------------------------------------------------------------
+
+const NLMSG_ERROR: u16 = 2;
+const NLMSG_DONE: u16 = 3;
+const NLM_F_MULTI: u16 = 0x2;
+const NLM_F_ACK: u16 = 0x4;
+const NLM_F_DUMP: u16 = 0x300;
+const RTM_NEWLINK: u16 = 16;
+const RTM_GETLINK: u16 = 18;
+const RTM_NEWADDR: u16 = 20;
+const RTM_GETADDR: u16 = 22;
+const RTM_NEWROUTE: u16 = 24;
+const RTM_GETROUTE: u16 = 26;
+const ARPHRD_ETHER: u16 = 1;
+const ARPHRD_LOOPBACK: u16 = 772;
+const IFF_UP: u32 = 0x1;
+const IFF_BROADCAST: u32 = 0x2;
+const IFF_LOOPBACK: u32 = 0x8;
+const IFF_RUNNING: u32 = 0x40;
+const IFLA_ADDRESS: u16 = 1;
+const IFLA_IFNAME: u16 = 3;
+const IFLA_MTU: u16 = 4;
+const IFLA_OPERSTATE: u16 = 16;
+const IFA_ADDRESS: u16 = 1;
+const IFA_LOCAL: u16 = 2;
+const IFA_LABEL: u16 = 3;
+const IFA_BROADCAST: u16 = 4;
+const IFA_CACHEINFO: u16 = 6;
+const IFA_FLAGS: u16 = 8;
+const RT_TABLE_MAIN: u8 = 254;
+const RTPROT_KERNEL: u8 = 2;
+const RTPROT_BOOT: u8 = 3;
+const RTPROT_RA: u8 = 9;
+const RT_SCOPE_UNIVERSE: u8 = 0;
+const RT_SCOPE_LINK: u8 = 253;
+const RT_SCOPE_HOST: u8 = 254;
+const RTN_UNICAST: u8 = 1;
+const RTN_LOCAL: u8 = 2;
+const RTA_DST: u16 = 1;
+const RTA_OIF: u16 = 4;
+const RTA_GATEWAY: u16 = 5;
+const RTA_PREFSRC: u16 = 7;
+const IF_INDEX_ETH: u32 = 1;
+const IF_INDEX_LO: u32 = 2;
+const IF_MTU_ETH: u32 = 1500;
+const IF_MTU_LO: u32 = 65536;
+const NETLINK_PID_BASE: u32 = 0x4000_0000;
+/// One netlink dump is capped so the existing 8 KiB socket RX ring always
+/// holds a complete reply (data messages + NLMSG_DONE).
+const NETLINK_REPLY_MAX: usize = 4096;
+const NETLINK_REQ_MAX: usize = 8192;
+const NETLINK_MAX_BATCH: usize = 8;
+
+fn nl16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_ne_bytes());
+}
+fn nl32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+}
+fn nlr16(buf: &[u8], off: usize) -> u16 {
+    u16::from_ne_bytes([buf[off], buf[off + 1]])
+}
+fn nlr32(buf: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
+fn nl_start(
+    buf: &mut [u8],
+    typ: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    payload: usize,
+) -> Option<usize> {
+    let total = 16usize.checked_add(payload)?;
+    if total > buf.len() {
+        return None;
+    }
+    for b in buf[..total].iter_mut() {
+        *b = 0;
+    }
+    nl16(buf, 0, total as u16);
+    nl16(buf, 4, typ);
+    nl16(buf, 6, flags);
+    nl32(buf, 8, seq);
+    nl32(buf, 12, pid);
+    Some(16)
+}
+
+fn nl_finish(buf: &mut [u8], end: usize) -> usize {
+    nl16(buf, 0, end as u16);
+    end
+}
+
+fn nl_attr(buf: &mut [u8], pos: &mut usize, typ: u16, val: &[u8]) -> bool {
+    let len = 4 + val.len();
+    let aligned = (len + 3) & !3;
+    if *pos + aligned > buf.len() {
+        return false;
+    }
+    nl16(buf, *pos, len as u16);
+    nl16(buf, *pos + 2, typ);
+    buf[*pos + 4..*pos + 4 + val.len()].copy_from_slice(val);
+    for b in buf[*pos + len..*pos + aligned].iter_mut() {
+        *b = 0;
+    }
+    *pos += aligned;
+    true
+}
+
+fn nl_attr_u8(buf: &mut [u8], pos: &mut usize, typ: u16, v: u8) -> bool {
+    nl_attr(buf, pos, typ, &[v])
+}
+
+fn nl_attr_u32(buf: &mut [u8], pos: &mut usize, typ: u16, v: u32) -> bool {
+    nl_attr(buf, pos, typ, &v.to_ne_bytes())
+}
+
+fn nl_append(out: &mut [u8], pos: &mut usize, msg: &[u8]) -> bool {
+    let aligned = (msg.len() + 3) & !3;
+    if *pos + aligned > out.len() {
+        return false;
+    }
+    out[*pos..*pos + msg.len()].copy_from_slice(msg);
+    for b in out[*pos + msg.len()..*pos + aligned].iter_mut() {
+        *b = 0;
+    }
+    *pos += aligned;
+    true
+}
+
+fn nl_build_error(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    err: i32,
+    req: &[u8],
+) -> bool {
+    let mut b = [0u8; 64];
+    let Some(mut p) = nl_start(&mut b, NLMSG_ERROR, 0, seq, pid, 20) else {
+        return false;
+    };
+    b[p..p + 4].copy_from_slice(&err.to_ne_bytes());
+    p += 4;
+    if req.len() >= 16 {
+        b[p..p + 16].copy_from_slice(&req[..16]);
+    }
+    p += 16;
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_done(out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) -> bool {
+    let mut b = [0u8; 32];
+    let Some(mut p) = nl_start(&mut b, NLMSG_DONE, 0, seq, pid, 4) else {
+        return false;
+    };
+    b[p..p + 4].copy_from_slice(&0i32.to_ne_bytes());
+    p += 4;
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_link(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    index: u32,
+    name: &[u8],
+    mac: Option<&[u8; 6]>,
+    mtu: u32,
+    flags: u32,
+    kind: u16,
+    oper: u8,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWLINK, NLM_F_MULTI, seq, pid, 16) else {
+        return false;
+    };
+    b[p + 2..p + 4].copy_from_slice(&kind.to_ne_bytes());
+    b[p + 4..p + 8].copy_from_slice(&index.to_ne_bytes());
+    b[p + 8..p + 12].copy_from_slice(&flags.to_ne_bytes());
+    p += 16;
+    let mut label = [0u8; 16];
+    label[..name.len()].copy_from_slice(name);
+    let _ = nl_attr(&mut b, &mut p, IFLA_IFNAME, &label[..name.len() + 1]);
+    let _ = nl_attr_u32(&mut b, &mut p, IFLA_MTU, mtu);
+    let _ = nl_attr_u8(&mut b, &mut p, IFLA_OPERSTATE, oper);
+    if let Some(m) = mac {
+        let _ = nl_attr(&mut b, &mut p, IFLA_ADDRESS, m);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn nl_build_addr(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    family: u8,
+    prefix: u8,
+    scope: u8,
+    index: u32,
+    addr: &[u8],
+    label: &[u8],
+    broadcast: Option<&[u8]>,
+    cache: Option<(u32, u32)>,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWADDR, NLM_F_MULTI, seq, pid, 8) else {
+        return false;
+    };
+    b[p] = family;
+    b[p + 1] = prefix;
+    b[p + 2] = 0;
+    b[p + 3] = scope;
+    b[p + 4..p + 8].copy_from_slice(&index.to_ne_bytes());
+    p += 8;
+    let _ = nl_attr(&mut b, &mut p, IFA_ADDRESS, addr);
+    let _ = nl_attr(&mut b, &mut p, IFA_LOCAL, addr);
+    let mut lab = [0u8; 16];
+    lab[..label.len()].copy_from_slice(label);
+    let _ = nl_attr(&mut b, &mut p, IFA_LABEL, &lab[..label.len() + 1]);
+    let _ = nl_attr_u32(&mut b, &mut p, IFA_FLAGS, 0);
+    if let Some(bc) = broadcast {
+        let _ = nl_attr(&mut b, &mut p, IFA_BROADCAST, bc);
+    }
+    if let Some((pref, valid)) = cache {
+        let mut ci = [0u8; 16];
+        ci[0..4].copy_from_slice(&pref.to_ne_bytes());
+        ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+        let _ = nl_attr(&mut b, &mut p, IFA_CACHEINFO, &ci);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nl_build_route(
+    out: &mut [u8],
+    pos: &mut usize,
+    seq: u32,
+    pid: u32,
+    family: u8,
+    dst_len: u8,
+    proto: u8,
+    scope: u8,
+    rtype: u8,
+    dst: Option<&[u8]>,
+    gateway: Option<&[u8]>,
+    oif: u32,
+    prefsrc: Option<&[u8]>,
+) -> bool {
+    let mut b = [0u8; 256];
+    let Some(mut p) = nl_start(&mut b, RTM_NEWROUTE, NLM_F_MULTI, seq, pid, 12) else {
+        return false;
+    };
+    b[p] = family;
+    b[p + 1] = dst_len;
+    b[p + 2] = 0;
+    b[p + 3] = 0;
+    b[p + 4] = RT_TABLE_MAIN;
+    b[p + 5] = proto;
+    b[p + 6] = scope;
+    b[p + 7] = rtype;
+    p += 12;
+    if let Some(d) = dst {
+        let _ = nl_attr(&mut b, &mut p, RTA_DST, d);
+    }
+    if let Some(g) = gateway {
+        let _ = nl_attr(&mut b, &mut p, RTA_GATEWAY, g);
+    }
+    let _ = nl_attr_u32(&mut b, &mut p, RTA_OIF, oif);
+    if let Some(s) = prefsrc {
+        let _ = nl_attr(&mut b, &mut p, RTA_PREFSRC, s);
+    }
+    let end = nl_finish(&mut b, p);
+    nl_append(out, pos, &b[..end])
+}
+
+fn ipv4_prefix_len(mask: u32) -> u8 {
+    let mut n = 0u8;
+    for b in mask.to_be_bytes() {
+        let mut bit = 0x80u8;
+        while bit != 0 && b & bit != 0 {
+            n = n.saturating_add(1);
+            bit >>= 1;
+        }
+        if b != 0xff {
+            break;
+        }
+    }
+    n
+}
+
+fn nl_dump_links(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present {
+        let mut flags = IFF_UP | IFF_BROADCAST;
+        if n.link {
+            flags |= IFF_RUNNING;
+        }
+        let _ = nl_build_link(
+            out,
+            pos,
+            seq,
+            pid,
+            IF_INDEX_ETH,
+            b"eth0",
+            Some(&n.mac),
+            IF_MTU_ETH,
+            flags,
+            ARPHRD_ETHER,
+            if n.link { 6 } else { 2 }, // IF_OPER_UP / IF_OPER_DOWN
+        );
+    }
+    let _ = nl_build_link(
+        out,
+        pos,
+        seq,
+        pid,
+        IF_INDEX_LO,
+        b"lo",
+        None,
+        IF_MTU_LO,
+        IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
+        ARPHRD_LOOPBACK,
+        6,
+    );
+}
+
+fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present && n.ip != 0 {
+        let prefix = ipv4_prefix_len(n.mask);
+        let bc = (n.ip & n.mask) | !n.mask;
+        let mut a = [0u8; 4];
+        a.copy_from_slice(&n.ip.to_be_bytes());
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&bc.to_be_bytes());
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            2,
+            prefix,
+            RT_SCOPE_UNIVERSE,
+            IF_INDEX_ETH,
+            &a,
+            b"eth0",
+            Some(&b),
+            None,
+        );
+    }
+    let lo4 = [127u8, 0, 0, 1];
+    let _ = nl_build_addr(
+        out,
+        pos,
+        seq,
+        pid,
+        2,
+        8,
+        RT_SCOPE_HOST,
+        IF_INDEX_LO,
+        &lo4,
+        b"lo",
+        None,
+        None,
+    );
+    if n.ipv6_ll_valid {
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            64,
+            RT_SCOPE_LINK,
+            IF_INDEX_ETH,
+            &n.ipv6_ll,
+            b"eth0",
+            None,
+            Some((u32::MAX, u32::MAX)),
+        );
+    }
+    if n.ipv6_global_valid {
+        let pref = if n.ipv6_prefix_pref_lt != 0 {
+            n.ipv6_prefix_pref_lt
+        } else {
+            u32::MAX
+        };
+        let valid = if n.ipv6_prefix_valid_lt != 0 {
+            n.ipv6_prefix_valid_lt
+        } else {
+            u32::MAX
+        };
+        let _ = nl_build_addr(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            if n.ipv6_prefix_len != 0 {
+                n.ipv6_prefix_len
+            } else {
+                64
+            },
+            RT_SCOPE_UNIVERSE,
+            IF_INDEX_ETH,
+            &n.ipv6_global,
+            b"eth0",
+            None,
+            Some((pref, valid)),
+        );
+    }
+    let _ = nl_build_addr(
+        out,
+        pos,
+        seq,
+        pid,
+        10,
+        128,
+        RT_SCOPE_HOST,
+        IF_INDEX_LO,
+        &IPV6_LOOPBACK,
+        b"lo",
+        None,
+        Some((u32::MAX, u32::MAX)),
+    );
+}
+
+fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
+    if n.present && n.ip != 0 {
+        let pfx = ipv4_prefix_len(n.mask);
+        let net = (n.ip & n.mask).to_be_bytes();
+        let src = n.ip.to_be_bytes();
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            2,
+            pfx,
+            RTPROT_KERNEL,
+            RT_SCOPE_LINK,
+            RTN_UNICAST,
+            Some(&net),
+            None,
+            IF_INDEX_ETH,
+            Some(&src),
+        );
+        if n.gw != 0 {
+            let gw = n.gw.to_be_bytes();
+            let _ = nl_build_route(
+                out,
+                pos,
+                seq,
+                pid,
+                2,
+                0,
+                RTPROT_BOOT,
+                RT_SCOPE_UNIVERSE,
+                RTN_UNICAST,
+                None,
+                Some(&gw),
+                IF_INDEX_ETH,
+                None,
+            );
+        }
+    }
+    let lo4 = [127u8, 0, 0, 0];
+    let lo4_src = [127u8, 0, 0, 1];
+    let _ = nl_build_route(
+        out,
+        pos,
+        seq,
+        pid,
+        2,
+        8,
+        RTPROT_KERNEL,
+        RT_SCOPE_HOST,
+        RTN_LOCAL,
+        Some(&lo4),
+        None,
+        IF_INDEX_LO,
+        Some(&lo4_src),
+    );
+    if n.ipv6_ll_valid {
+        let mut pfx6 = [0u8; 16];
+        pfx6[0] = 0xfe;
+        pfx6[1] = 0x80;
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            64,
+            RTPROT_KERNEL,
+            RT_SCOPE_LINK,
+            RTN_UNICAST,
+            Some(&pfx6),
+            None,
+            IF_INDEX_ETH,
+            Some(&n.ipv6_ll),
+        );
+    }
+    if n.ipv6_global_valid && n.ipv6_prefix_valid {
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            n.ipv6_prefix_len,
+            RTPROT_RA,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            Some(&n.ipv6_prefix),
+            None,
+            IF_INDEX_ETH,
+            Some(&n.ipv6_global),
+        );
+    }
+    if n.ipv6_global_valid && ipv6_router_alive(n) {
+        let _ = nl_build_route(
+            out,
+            pos,
+            seq,
+            pid,
+            10,
+            0,
+            RTPROT_RA,
+            RT_SCOPE_UNIVERSE,
+            RTN_UNICAST,
+            None,
+            Some(&n.ipv6_router),
+            IF_INDEX_ETH,
+            None,
+        );
+    }
+    let _ = nl_build_route(
+        out,
+        pos,
+        seq,
+        pid,
+        10,
+        128,
+        RTPROT_KERNEL,
+        RT_SCOPE_HOST,
+        RTN_LOCAL,
+        Some(&IPV6_LOOPBACK),
+        None,
+        IF_INDEX_LO,
+        Some(&IPV6_LOOPBACK),
+    );
+}
+
+/// Build the reply for one or more netlink requests.  Returns the reply length
+/// and the number of request bytes consumed, or a negative errno.
+fn nl_build_replies(n: &NetState, req: &[u8], out: &mut [u8], sock_pid: u32) -> (i32, usize) {
+    let mut off = 0usize;
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while off + 16 <= req.len() && count < NETLINK_MAX_BATCH {
+        let len = nlr32(req, off) as usize;
+        let typ = nlr16(req, off + 4);
+        let flags = nlr16(req, off + 6);
+        let seq = nlr32(req, off + 8);
+        let req_pid = nlr32(req, off + 12);
+        let pid = if req_pid != 0 { req_pid } else { sock_pid };
+        if len < 16 || off + len > req.len() {
+            let err_req = &req[off..req.len().min(off + 16)];
+            let _ = nl_build_error(out, &mut pos, seq, pid, -22, err_req);
+            return (pos as i32, off);
+        }
+        let msg = &req[off..off + len];
+        let dump = flags & NLM_F_DUMP == NLM_F_DUMP;
+        match typ {
+            RTM_GETLINK => {
+                if dump {
+                    let limit = out.len().saturating_sub(32);
+                    nl_dump_links(n, &mut out[..limit], &mut pos, seq, pid);
+                    let _ = nl_build_done(out, &mut pos, seq, pid);
+                } else {
+                    let index = if len >= 32 { nlr32(msg, 20) } else { 0 };
+                    let ok = if index == IF_INDEX_ETH {
+                        if n.present {
+                            let mut one = [0u8; 256];
+                            let mut p = 0usize;
+                            let mut f = IFF_UP | IFF_BROADCAST;
+                            if n.link {
+                                f |= IFF_RUNNING;
+                            }
+                            let _ = nl_build_link(
+                                &mut one,
+                                &mut p,
+                                seq,
+                                pid,
+                                IF_INDEX_ETH,
+                                b"eth0",
+                                Some(&n.mac),
+                                IF_MTU_ETH,
+                                f,
+                                ARPHRD_ETHER,
+                                if n.link { 6 } else { 2 },
+                            );
+                            let _ = nl_append(out, &mut pos, &one[..p]);
+                            true
+                        } else {
+                            false
+                        }
+                    } else if index == IF_INDEX_LO {
+                        let mut one = [0u8; 256];
+                        let mut p = 0usize;
+                        let _ = nl_build_link(
+                            &mut one,
+                            &mut p,
+                            seq,
+                            pid,
+                            IF_INDEX_LO,
+                            b"lo",
+                            None,
+                            IF_MTU_LO,
+                            IFF_UP | IFF_LOOPBACK | IFF_RUNNING,
+                            ARPHRD_LOOPBACK,
+                            6,
+                        );
+                        let _ = nl_append(out, &mut pos, &one[..p]);
+                        true
+                    } else {
+                        false
+                    };
+                    if !ok {
+                        let _ = nl_build_error(out, &mut pos, seq, pid, -19, msg);
+                    }
+                    if flags & NLM_F_ACK != 0 {
+                        let _ = nl_build_error(out, &mut pos, seq, pid, 0, msg);
+                    }
+                }
+            }
+            RTM_GETADDR if dump => {
+                let limit = out.len().saturating_sub(32);
+                nl_dump_addrs(n, &mut out[..limit], &mut pos, seq, pid);
+                let _ = nl_build_done(out, &mut pos, seq, pid);
+            }
+            RTM_GETROUTE if dump => {
+                let limit = out.len().saturating_sub(32);
+                nl_dump_routes(n, &mut out[..limit], &mut pos, seq, pid);
+                let _ = nl_build_done(out, &mut pos, seq, pid);
+            }
+            _ => {
+                let _ = nl_build_error(out, &mut pos, seq, pid, -95, msg);
+            }
+        }
+        off += (len + 3) & !3;
+        count += 1;
+    }
+    if pos == 0 {
+        let _ = nl_build_error(out, &mut pos, 0, sock_pid, -22, &[]);
+    }
+    (pos as i32, off)
+}
+
+/// Create an `AF_NETLINK`/`NETLINK_ROUTE` socket.  `proto` is `SOCK_RAW` or
+/// `SOCK_DGRAM`; both behave as datagram request/reply sockets here.
+pub fn netlink_open(proto: u8) -> Option<u8> {
+    if proto != SOCK_RAW && proto != SOCK_UDP {
+        return None;
+    }
+    with_net(|n| {
+        for i in 0..MAX_SOCKETS {
+            if !n.sockets[i].used {
+                let s = &mut n.sockets[i];
+                *s = Socket::empty();
+                s.used = true;
+                s.family = AF_NETLINK;
+                s.proto = proto;
+                s.state = SOCK_ESTABLISHED;
+                s.nl_pid = NETLINK_PID_BASE | (i as u32 + 1);
+                return Some(i as u8);
+            }
+        }
+        None
+    })
+}
+
+/// Bind a netlink socket.  A zero `pid` keeps the kernel-assigned port ID;
+/// a requested PID must be unique.  Multicast groups are not implemented, so
+/// only `groups == 0` is accepted.
+pub fn netlink_bind(id: u8, pid: u32, groups: u32) -> i32 {
+    if (id as usize) >= MAX_SOCKETS {
+        return -88; // ENOTSOCK
+    }
+    if groups != 0 {
+        return -22; // EINVAL
+    }
+    with_net(|n| {
+        let idx = id as usize;
+        if !n.sockets[idx].used || n.sockets[idx].family != AF_NETLINK {
+            return -88;
+        }
+        if n.sockets[idx].bound {
+            return -22;
+        }
+        if pid != 0 {
+            for (i, s) in n.sockets.iter().enumerate() {
+                if i != idx && s.used && s.family == AF_NETLINK && s.bound && s.nl_pid == pid {
+                    return -98; // EADDRINUSE
+                }
+            }
+            n.sockets[idx].nl_pid = pid;
+        }
+        n.sockets[idx].nl_groups = 0;
+        n.sockets[idx].bound = true;
+        0
+    })
+}
+
+/// `(pid, groups)` reported by getsockname.
+pub fn netlink_names(id: u8) -> Option<(u32, u32)> {
+    if (id as usize) >= MAX_SOCKETS {
+        return None;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        if s.used && s.family == AF_NETLINK {
+            Some((if s.bound { s.nl_pid } else { 0 }, s.nl_groups))
+        } else {
+            None
+        }
+    })
+}
+
+/// Process one netlink request datagram and queue the bounded reply on the
+/// socket.  Returns bytes consumed or a negative errno.
+pub fn netlink_send(id: u8, data: &[u8]) -> i32 {
+    if (id as usize) >= MAX_SOCKETS || data.is_empty() {
+        return -22;
+    }
+    if data.len() > NETLINK_REQ_MAX {
+        return -90; // EMSGSIZE
+    }
+    with_net(|n| {
+        let idx = id as usize;
+        if !n.sockets[idx].used || n.sockets[idx].family != AF_NETLINK {
+            return -88;
+        }
+        if !n.sockets[idx].bound {
+            n.sockets[idx].bound = true;
+        }
+        let sock_pid = n.sockets[idx].nl_pid;
+        let mut out = [0u8; NETLINK_REPLY_MAX];
+        let (rlen, _used) = nl_build_replies(n, data, &mut out, sock_pid);
+        if rlen <= 0 {
+            return -22;
+        }
+        let s = &mut n.sockets[idx];
+        if (SOCK_RX - s.rx_count as usize) < rlen as usize {
+            return -105; // ENOBUFS: never split a netlink datagram
+        }
+        if push_rx(s, &out[..rlen as usize]) != rlen as usize {
+            return -105;
+        }
+        data.len() as i32
     })
 }
 
