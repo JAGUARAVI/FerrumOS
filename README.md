@@ -257,7 +257,7 @@ kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000
   src/syscall.rs      the syscall table
   src/elf.rs user.rs  address spaces and ELF loading
   src/vfs.rs pipe.rs  filesystem and IPC
-  src/ferrumfs.rs ata.rs diskfs.rs   persistent filesystem
+  src/ffs2.rs ffs2_rw/ ata.rs diskfs.rs  persistent FFS2 filesystem
   src/e1000.rs net.rs pci.rs         networking
   src/linux.rs linux_abi/            native Linux ABI layer
   src/console.rs font.rs serial.rs keyboard.rs mouse.rs input.rs

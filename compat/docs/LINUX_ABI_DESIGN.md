@@ -842,14 +842,15 @@ Measured Firefox 160.0.1 tarball (see `compat/artifacts/firefox-deps.json`):
 * required symbol versions: `GLIBC_2.17` max, `GLIBCXX_3.4.19`,
   `CXXABI_1.3.7`; a glibc/libstdc++ at least that new is required.
 
-The current FerrumOS root is an initrd (`build/initrd.img`, ~1.2 MiB in this
-tree) compiled into the kernel. The disk image is 128 MiB. An ATA PIO driver
-and FFS2 v1 now exist (`kernel/src/ata.rs`, `ferrumfs.rs`, `diskfs.rs`),
-which is real progress, but FFS2 caps a file at ~4.24 MiB (12 direct + one
-indirect block), has 4096 inodes, no journal, no symlinks/permissions/locks,
-and `diskfs` is not the POSIX VFS root. A 331 MiB browser bundle plus a
-glibc/GTK/font/cert rootfs cannot fit the current architecture. Before
-Firefox, the project needs one of:
+The current FerrumOS root is an initrd compiled into the kernel. The data
+disk is a 384 MiB FFS2 partition (`build/ffs2.img`; 4 KiB blocks, `u64`
+sizes, extents, COW metadata, >256 MiB files, snapshots, DAC permissions and
+symlinks/hard links) behind ATA/AHCI/NVMe/virtio-blk, with FAT32 for the ESP
+and memfs for the initrd/heap (`kernel/src/ffs2.rs`, `ffs2_rw/`,
+`mount.rs`, `diskfs.rs`). It is still not a POSIX-complete root or a journaled
+filesystem. A 331 MiB browser bundle plus a glibc/GTK/font/cert rootfs would
+fit the 384 MiB partition only with little headroom, and the Firefox blockers
+remain the display/sandbox stack. Before Firefox, the project needs one of:
 
 1. a larger disk image and a filesystem that can hold 181 MiB shared objects
    (ext4/FAT/FFS2 with extents or larger indirection), integrated as the

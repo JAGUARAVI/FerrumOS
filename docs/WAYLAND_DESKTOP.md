@@ -80,9 +80,10 @@ an EGL implementation.
 
 These are only the small shim libraries. Mesa's DRI/GBM/EGL drivers,
 fontconfig/freetype, Pango/Cairo, D-Bus and the compositor itself add hundreds
-of megabytes, which is why the old 16 MiB FerrumFS image was a blocker. The
-filesystem is now 384 MiB with a 256 MiB per-file cap, so storage is no longer
-the first-order wall; the missing kernel/display stack still is.
+of megabytes, which is why the old 16 MiB image was a blocker. The data
+filesystem is now a 384 MiB FFS2 partition without the old 256 MiB per-file
+cap, so storage is no longer the first-order wall; the missing kernel/display
+stack still is.
 
 ### Sway / Weston
 
