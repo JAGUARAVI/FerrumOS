@@ -264,8 +264,10 @@ def host_verify(fat: str, fs2: str, workdir: str, notes, failures):
         if r.returncode != 0:
             failures.append(f"ffs2-read cat {guest} failed: {r.stderr.strip()}")
             continue
-        if r.stdout != want:
-            failures.append(f"ffs2-read {guest} mismatch: {r.stdout!r} != {want!r}")
+        # run() is text-mode; compare the exact bytes.
+        got = r.stdout.encode() if isinstance(r.stdout, str) else r.stdout
+        if got != want:
+            failures.append(f"ffs2-read {guest} mismatch: {got!r} != {want!r}")
 
 
 def main() -> int:
