@@ -178,8 +178,9 @@ The user's explicit steering for this repository:
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
   demand-paged with zero-fill faults and COW `fork` (A66,
-  `docs/DEMAND_PAGING.md`); file-backed maps stay eager and there is no page
-  cache yet. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
+  `docs/DEMAND_PAGING.md`); file-backed maps are cache-backed/lazy via the
+  bounded 32 MiB page cache (A94, `docs/PAGE_CACHE.md`), but the ELF loader
+  remains eager. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
   wait4, basic signals, pipes/poll, epoll (level, edge and one-shot),
   eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
   PTY/job-control are implemented; strict seccomp and

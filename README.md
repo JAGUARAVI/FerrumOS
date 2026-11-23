@@ -530,8 +530,10 @@ These are real and verified against the code; do not assume otherwise.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
 * **No ASLR, no swap.** Native mappings are eager; Linux anonymous private
-  mappings are demand-paged and `fork` is copy-on-write (see
-  `docs/DEMAND_PAGING.md`). There is no page reclaim or page cache.
+  mappings are demand-paged, `fork` is copy-on-write and mounted-file maps use
+  a bounded 32 MiB page cache (see `docs/DEMAND_PAGING.md`,
+  `docs/PAGE_CACHE.md`). There is no swap or reclaim-to-disk, and the ELF
+  loader is still eager.
 * **Secure Boot must be off.** The images are unsigned.
 * **The native desktop is an M1, not GNOME/KDE.** The legacy `gui` and the
   native Wayland shell move, focus, raise, resize, maximize and close windows;
