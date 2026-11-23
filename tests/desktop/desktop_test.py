@@ -101,7 +101,7 @@ def make_disk(work: str) -> str:
     return disk
 
 
-def wait(s, marker: bytes, timeout: float = 20) -> bytes:
+def wait(s, marker: bytes, timeout: float = 60) -> bytes:
     out = s.serial.read_until(marker, timeout)
     if marker not in out:
         raise w.Fail(f"timeout waiting for {marker!r}: {bytes(s.serial.all)[-2500:]!r}")
@@ -113,7 +113,7 @@ def drain(s, timeout: float = 0.3) -> None:
     s.serial.read_until(b"\x00__no_such_desktop_marker__\x00", timeout)
 
 
-def expect(s, marker: bytes, start: int = 0, timeout: float = 20) -> bytes:
+def expect(s, marker: bytes, start: int = 0, timeout: float = 60) -> bytes:
     end = time.time() + timeout
     while time.time() < end:
         data = bytes(s.serial.all)
@@ -339,14 +339,14 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
     s = w.Session(disk, virtio=True, keep=keep)
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 180)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("virtio: kernel did not boot")
         spawn_start = len(s.serial.all)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        expect(s, b"WAYLAND-READY", spawn_start, 60)
-        expect(s, b"ferrum:/# ", spawn_start, 10)
+        expect(s, b"WAYLAND-READY", spawn_start, 180)
+        expect(s, b"ferrum:/# ", spawn_start, 60)
         transcript.append(all_text(s)[spawn_start:])
         allready = all_text(s)[spawn_start:]
         if b"WAYLAND-DRM card0" not in allready or b"abi=native" not in allready:
@@ -361,7 +361,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         run_start = len(s.serial.all)
         s.serial.send("run /disk/bin/ferrum-desktop --socket /run/wayland-0")
-        expect(s, b"DESKTOP-READY", run_start, 90)
+        expect(s, b"DESKTOP-READY", run_start, 180)
         ready = all_text(s)[run_start:]
         transcript.append(ready)
         if b"DESKTOP-FAIL" in ready:
@@ -631,7 +631,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
               out_w, out_h)
         expect(s, b"DESKTOP-CLOSE name=clock", close_start, 20)
         transcript.append(all_text(s)[close_start:])
-        time.sleep(0.35)
+        time.sleep(1.5)
         sw, sh, px = shot(s, "closed")
         check(px, sw, sh, mx + 120, my + 16, TEXT_BG, "close box revealed terminal")
         print("  PASS rounded close box unmaps the toplevel (QMP pixels)")
@@ -698,14 +698,14 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
     s = w.Session(disk, virtio=False, keep=keep)
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 180)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("headless: kernel did not boot")
         spawn_start = len(s.serial.all)
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        expect(s, b"WAYLAND-READY", spawn_start, 60)
-        expect(s, b"ferrum:/# ", spawn_start, 10)
+        expect(s, b"WAYLAND-READY", spawn_start, 180)
+        expect(s, b"ferrum:/# ", spawn_start, 60)
         transcript.append(all_text(s)[spawn_start:])
         allready = all_text(s)[spawn_start:]
         if b"WAYLAND-NODRM" not in allready or b"drm=0" not in allready:

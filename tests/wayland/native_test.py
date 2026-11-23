@@ -15,7 +15,9 @@ evdev pointer/keyboard and ESC -> xdg_toplevel.close, then serves the existing
 real `libwayland-client` Linux-ABI client against the same native compositor
 (AF_UNIX and SCM_RIGHTS are kernel-level, so the ABI boundary is real).  It
 then runs the two-connection Linux-ABI data-device client: selection and
-QMP-driven DnD payloads are forwarded by the native compositor.
+QMP-driven DnD payloads are forwarded by the native compositor.  It also runs
+the Linux-ABI wl_subcompositor/wl_subsurface stage test through the same
+native core.
 
 A second boot with `-vga std` and no virtio-gpu proves the existing no-DRM
 headless fallback in the native binary.
@@ -268,6 +270,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         # selection transfer, then QMP drives a real drag-and-drop payload.
         w.run_data_device(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
         print("  PASS native compositor wl_data_device clipboard + DnD payloads")
+        w.run_subsurface(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor wl_subcompositor/wl_subsurface stacks")
 
         if b"kernel panic" in bytes(s.serial.all).lower():
             fail("virtio: kernel panic in transcript")
@@ -365,6 +369,7 @@ def main() -> int:
     print("  PASS native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev/poll compositor")
     print("  PASS native wire client + real libwayland-client; QMP pixels; no-DRM fallback")
     print("  PASS native wl_data_device clipboard + DnD pipe payloads")
+    print("  PASS native wl_subcompositor sync/stack/desync/destroy (QMP)")
     print(f"  log: {LOG}")
     print("WAYLAND-NATIVE: PASS")
     return 0

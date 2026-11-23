@@ -65,6 +65,8 @@ enum {
     OT_DATA_SOURCE,
     OT_DATA_DEVICE,
     OT_DATA_OFFER,
+    OT_SUBCOMPOSITOR,
+    OT_SUBSURFACE,
 };
 
 struct object {
@@ -128,6 +130,12 @@ struct client {
     int transfer_len;
     int transfer_done;
     char transfer_expect[128];
+
+    /* wl_subcompositor M1 test state. */
+    uint32_t subcompositor;
+    uint32_t sub_parent_obj, sub_child, sub_child2;
+    uint32_t sub_obj, sub_obj2;
+    int sub_test;
 };
 
 struct out {
@@ -1364,6 +1372,253 @@ static int data_selftest(struct client *a, struct client *b) {
     return 0;
 }
 
+static uint32_t create_plain_surface(struct client *c) {
+    uint32_t id = alloc_id(c);
+    struct out o;
+    out_init(&o, c->compositor, 0); /* wl_compositor.create_surface */
+    put32(&o, id);
+    send_out(c, &o);
+    obj_add(c, id, OT_SURFACE);
+    return id;
+}
+
+static void bind_subcompositor(struct client *c) {
+    bind_global(c, "wl_subcompositor", 1, OT_SUBCOMPOSITOR, &c->subcompositor);
+}
+
+static uint32_t get_subsurface(struct client *c, uint32_t child, uint32_t parent) {
+    uint32_t id = alloc_id(c);
+    struct out o;
+    out_init(&o, c->subcompositor, 1); /* wl_subcompositor.get_subsurface */
+    put32(&o, id);
+    put32(&o, child);
+    put32(&o, parent);
+    send_out(c, &o);
+    obj_add(c, id, OT_SUBSURFACE);
+    return id;
+}
+
+static void sub_set_position(struct client *c, uint32_t sub, int32_t x, int32_t y) {
+    struct out o;
+    out_init(&o, sub, 1); /* wl_subsurface.set_position */
+    put32(&o, (uint32_t)x);
+    put32(&o, (uint32_t)y);
+    send_out(c, &o);
+}
+
+static void sub_place(struct client *c, uint32_t sub, uint32_t sibling, int above) {
+    struct out o;
+    out_init(&o, sub, above ? 2 : 3); /* place_above / place_below */
+    put32(&o, sibling);
+    send_out(c, &o);
+}
+
+static void sub_set_desync(struct client *c, uint32_t sub) {
+    struct out o;
+    out_init(&o, sub, 5); /* wl_subsurface.set_desync */
+    send_out(c, &o);
+}
+
+static int roundtrip(struct client *c) {
+    uint32_t cb = alloc_id(c);
+    struct out o;
+    out_init(&o, 1, 0); /* wl_display.sync */
+    put32(&o, cb);
+    if (send_out(c, &o) < 0) {
+        return -1;
+    }
+    obj_add(c, cb, OT_CALLBACK);
+    c->wait_cb = cb;
+    c->wait_done = 0;
+    if (wait_until(c, pred_sync, 10000) != 1) {
+        return -1;
+    }
+    return 0;
+}
+
+static int solid_commit(struct client *c, uint32_t surface, int width, int height,
+                        uint32_t argb) {
+    size_t stride = (size_t)width * 4;
+    size_t size = stride * (size_t)height;
+    int mfd = (int)syscall(SYS_memfd_create, "wl-sub-shm", MFD_CLOEXEC);
+    if (mfd < 0) {
+        return -1;
+    }
+    if (ftruncate(mfd, (off_t)size) != 0) {
+        close(mfd);
+        return -1;
+    }
+    uint32_t *pix = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (pix == MAP_FAILED) {
+        close(mfd);
+        return -1;
+    }
+    for (size_t i = 0; i < size / 4; i++) {
+        pix[i] = argb;
+    }
+    munmap(pix, size);
+
+    struct out o;
+    uint32_t pool = alloc_id(c);
+    out_init(&o, c->shm, 0); /* wl_shm.create_pool */
+    put32(&o, pool);
+    put32(&o, (uint32_t)size);
+    o.fds[o.nfds++] = mfd;
+    if (send_out(c, &o) < 0) {
+        close(mfd);
+        return -1;
+    }
+    close(mfd);
+    obj_add(c, pool, OT_POOL);
+
+    uint32_t buffer = alloc_id(c);
+    out_init(&o, pool, 0); /* wl_shm_pool.create_buffer */
+    put32(&o, buffer);
+    put32(&o, 0);
+    put32(&o, (uint32_t)width);
+    put32(&o, (uint32_t)height);
+    put32(&o, (uint32_t)stride);
+    put32(&o, 0); /* ARGB8888 */
+    send_out(c, &o);
+    obj_add(c, buffer, OT_BUFFER);
+
+    out_init(&o, surface, 1); /* wl_surface.attach */
+    put32(&o, buffer);
+    put32(&o, 0);
+    put32(&o, 0);
+    send_out(c, &o);
+    out_init(&o, surface, 2); /* wl_surface.damage */
+    put32(&o, 0);
+    put32(&o, 0);
+    put32(&o, (uint32_t)width);
+    put32(&o, (uint32_t)height);
+    send_out(c, &o);
+    out_init(&o, surface, 6); /* wl_surface.commit */
+    send_out(c, &o);
+    return 0;
+}
+
+static int sub_hold(struct client *c, int ms) {
+    uint32_t end = now_ms() + (uint32_t)ms;
+    while ((int32_t)(end - now_ms()) > 0) {
+        if (pump(c, 50) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int sub_check(struct client *c, const char *name, int x, int y,
+                     int r, int g, int b) {
+    printf("WL-SUB-CHECK name=%s x=%d y=%d rgb=%d,%d,%d\n", name, x, y, r, g, b);
+    fflush(stdout);
+    if (sub_hold(c, 3000) < 0) {
+        printf("WL-SUB-FAIL hold %s\n", name);
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * One real parent xdg toplevel plus two child wl_surfaces.  Each step is
+ * committed and round-tripped before the QMP check, so the screenshot asserts
+ * the state the compositor actually applied rather than a log claim.
+ */
+static int sub_test_run(struct client *c) {
+    initial_registry(c);
+    bind_core(c, 0);
+    bind_subcompositor(c);
+    create_toplevel(c, 640, 480);
+    commit_buffer(c, 640, 480, 1, 1, 0, 0, 0);
+    printf("WL-SUB-PARENT surface=%u\n", (unsigned)c->surface);
+    fflush(stdout);
+
+    c->sub_child = create_plain_surface(c);
+    c->sub_obj = get_subsurface(c, c->sub_child, c->surface);
+    sub_set_position(c, c->sub_obj, 100, 50);
+    if (solid_commit(c, c->sub_child, 64, 64, 0xff00ff00u) != 0) {
+        printf("WL-SUB-FAIL child buffer\n");
+        return 5;
+    }
+    struct out o;
+    out_init(&o, c->surface, 6); /* parent commit applies the sync child */
+    send_out(c, &o);
+    if (roundtrip(c) != 0) {
+        printf("WL-SUB-FAIL initial roundtrip\n");
+        return 5;
+    }
+    if (sub_check(c, "child-above", 120, 70, 0, 255, 0) != 0) {
+        return 5;
+    }
+
+    sub_set_position(c, c->sub_obj, 200, 60);
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "child-moved", 220, 80, 0, 255, 0) != 0) return 5;
+    if (sub_check(c, "moved-old", 120, 70, 255, 0, 0) != 0) return 5;
+
+    sub_place(c, c->sub_obj, c->surface, 0); /* below parent */
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "below-parent", 220, 80, 255, 0, 0) != 0) return 5;
+
+    sub_place(c, c->sub_obj, c->surface, 1); /* above parent */
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "above-parent", 220, 80, 0, 255, 0) != 0) return 5;
+
+    c->sub_child2 = create_plain_surface(c);
+    c->sub_obj2 = get_subsurface(c, c->sub_child2, c->surface);
+    sub_set_position(c, c->sub_obj2, 200, 60);
+    if (solid_commit(c, c->sub_child2, 64, 64, 0xffff0000u) != 0) {
+        printf("WL-SUB-FAIL second child buffer\n");
+        return 5;
+    }
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "second-top", 220, 80, 255, 0, 0) != 0) return 5;
+
+    sub_place(c, c->sub_obj, c->sub_child2, 1); /* green above red */
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "green-above-red", 220, 80, 0, 255, 0) != 0) return 5;
+
+    sub_set_desync(c, c->sub_obj);
+    if (solid_commit(c, c->sub_child, 64, 64, 0xff0000ffu) != 0) {
+        printf("WL-SUB-FAIL desync buffer\n");
+        return 5;
+    }
+    roundtrip(c);
+    if (sub_check(c, "desync-blue", 220, 80, 0, 0, 255) != 0) return 5;
+
+    sub_place(c, c->sub_obj, c->sub_child2, 0); /* green below red */
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "green-below-red", 220, 80, 255, 0, 0) != 0) return 5;
+
+    sub_place(c, c->sub_obj, c->sub_child2, 1); /* green above red again */
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    if (sub_check(c, "blue-again", 220, 80, 0, 0, 255) != 0) return 5;
+
+    out_init(&o, c->sub_obj, 0); /* wl_subsurface.destroy */
+    send_out(c, &o);
+    obj_remove(c, c->sub_obj);
+    roundtrip(c);
+    if (sub_check(c, "destroyed", 220, 80, 255, 0, 0) != 0) return 5;
+
+    printf("WL-SUB-ALL-OK checks=11\n");
+    fflush(stdout);
+    return 0;
+}
+
 static int probe_mode(struct client *c, const char *mode) {
     struct out o;
     if (strcmp(mode, "disconnect") == 0) {
@@ -1439,6 +1694,32 @@ static int probe_mode(struct client *c, const char *mode) {
         out_init(&so, src, 2); /* wl_data_source.set_actions */
         put32(&so, 8); /* invalid: not one of copy|move|ask */
         send_out(c, &so);
+    } else if (strncmp(mode, "sub-", 4) == 0) {
+        initial_registry(c);
+        bind_core(c, 0);
+        bind_subcompositor(c);
+        uint32_t parent = create_plain_surface(c);
+        uint32_t child = create_plain_surface(c);
+        if (strcmp(mode, "sub-self") == 0) {
+            get_subsurface(c, parent, parent);
+        } else if (strcmp(mode, "sub-role") == 0) {
+            uint32_t xid = alloc_id(c);
+            out_init(&o, c->xdg, 2); /* xdg_wm_base.get_xdg_surface */
+            put32(&o, xid);
+            put32(&o, child);
+            send_out(c, &o);
+            obj_add(c, xid, OT_XDG_SURFACE);
+            get_subsurface(c, child, parent);
+        } else if (strcmp(mode, "sub-sibling") == 0) {
+            uint32_t child2 = create_plain_surface(c);
+            uint32_t rogue = create_plain_surface(c);
+            uint32_t sub1 = get_subsurface(c, child, parent);
+            get_subsurface(c, child2, parent);
+            sub_place(c, sub1, rogue, 1);
+        } else {
+            fprintf(stderr, "unknown probe %s\n", mode);
+            return 2;
+        }
     } else if (strncmp(mode, "shm-", 4) == 0) {
         initial_registry(c);
         bind_global(c, "wl_shm", 1, OT_SHM, &c->shm);
@@ -1506,6 +1787,9 @@ static int probe_mode(struct client *c, const char *mode) {
     else if (strcmp(mode, "shm-bounds") == 0) want = 2;
     else if (strcmp(mode, "shm-format") == 0) want = 0;
     else if (strcmp(mode, "data-actions") == 0) want = 0;
+    else if (strcmp(mode, "sub-role") == 0) want = 0;
+    else if (strcmp(mode, "sub-self") == 0) want = 1;
+    else if (strcmp(mode, "sub-sibling") == 0) want = 0;
     if (c->err_code != want) {
         printf("WL-PROBE-FAIL mode=%s code=%u want=%u\n", mode, c->err_code, want);
         return 4;
@@ -1537,6 +1821,7 @@ int main(int argc, char **argv) {
     int xrgb = 0;
     int brief = 0;
     int data_test = 0;
+    int sub_test = 0;
     int exit_after_ms = 60000;
 
     for (int i = 1; i < argc; i++) {
@@ -1563,6 +1848,8 @@ int main(int argc, char **argv) {
             brief = 1;
         } else if (strcmp(argv[i], "--data-test") == 0) {
             data_test = 1;
+        } else if (strcmp(argv[i], "--sub-test") == 0) {
+            sub_test = 1;
         } else if (strcmp(argv[i], "--exit-after-ms") == 0 && i + 1 < argc) {
             exit_after_ms = atoi(argv[++i]);
         } else {
@@ -1589,6 +1876,13 @@ int main(int argc, char **argv) {
 
     if (probe) {
         int rc = probe_mode(&c, probe);
+        close(c.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        return rc;
+    }
+
+    if (sub_test) {
+        int rc = sub_test_run(&c);
         close(c.fd);
         for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
         return rc;

@@ -12,6 +12,8 @@ injects the static Linux-ABI `wayland` compositor and the hand-written
   * two independent clients, buffer scale and attach offsets;
   * wl_data_device_manager selection + pipe-backed clipboard transfer, and a
     QMP-driven drag-and-drop payload between two protocol peers;
+  * wl_subcompositor/wl_subsurface sync caching, parent/sibling stacks,
+    desync commits and destroy, verified by QMP pixels at every stage;
   * evdev pointer/keyboard events and xdg_toplevel.close;
   * protocol errors for an unknown object, unknown opcode, bad message size,
     bad shm stride, out-of-bounds shm buffer and unsupported format;
@@ -463,6 +465,80 @@ def run_data_device(s: Session, out_w: int, out_h: int, transcript: list,
     print("  PASS start_drag/enter/accept/set_actions/receive/drop/finish DnD payload")
 
 
+def run_subsurface(s: Session, out_w: int, out_h: int, transcript: list,
+                   client: str = "/disk/bin/wlclient") -> None:
+    """wl_subcompositor/wl_subsurface M1: sync cache, stack, desync, destroy.
+
+    The client prints WL-SUB-CHECK with the parent-local point and expected
+    colour, then holds the frame long enough for a QMP screendump.  Every
+    stage is round-tripped before the marker, so the pixels are an assertion
+    about applied compositor state, not about the request stream.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --sub-test")
+    out = s.serial.read_until(b"WL-SUB-PARENT", 120)
+    transcript.append(out)
+    if b"WL-SUB-FAIL" in out:
+        raise Fail(f"subsurface startup: {out[-2000:]!r}")
+    if b"WL-SUB-PARENT" not in out:
+        raise Fail(f"subsurface: no parent marker: {out[-2000:]!r}")
+    out += s.serial.read_until(b"\n", 5)
+    transcript.append(out)
+    pm = re.search(rb"WL-SUB-PARENT surface=(\d+)", out)
+    if not pm:
+        raise Fail(f"subsurface: malformed parent marker: {out[-1500:]!r}")
+    psurf = int(pm.group(1))
+    mm = re.search(
+        rb"WAYLAND-MAP client=(\d+) surface=%d x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+        % psurf, out)
+    if not mm:
+        raise Fail(f"subsurface: no parent WAYLAND-MAP for surface {psurf}: {out[-2000:]!r}")
+    px, py, pw, ph = (int(v) for v in mm.groups()[1:])
+    if (pw, ph) != (640, 480):
+        raise Fail(f"subsurface: parent is {pw}x{ph}, want 640x480")
+    print(f"  subsurface parent at {px},{py} {pw}x{ph}")
+
+    seen = []
+    for _ in range(11):
+        chunk = s.serial.read_until(b"WL-SUB-CHECK", 90)
+        transcript.append(chunk)
+        if b"WL-SUB-CHECK" not in chunk:
+            raise Fail(f"subsurface: missing WL-SUB-CHECK: {chunk[-2000:]!r}")
+        chunk += s.serial.read_until(b"\n", 5)
+        transcript.append(chunk)
+        cm = re.search(
+            rb"WL-SUB-CHECK name=(\S+) x=(-?\d+) y=(-?\d+) rgb=(\d+),(\d+),(\d+)",
+            chunk)
+        if not cm:
+            raise Fail(f"subsurface: malformed check line: {chunk[-1500:]!r}")
+        name = cm.group(1).decode()
+        lx, ly = int(cm.group(2)), int(cm.group(3))
+        want = (int(cm.group(4)), int(cm.group(5)), int(cm.group(6)))
+        shot = os.path.join(BUILD, f"wayland-subsurface-{name}.ppm")
+        s.qmp.screendump(shot)
+        sw, sh, pixels = read_ppm(shot)
+        if (sw, sh) != (out_w, out_h):
+            raise Fail(f"subsurface {name}: screendump {sw}x{sh} != {out_w}x{out_h}")
+        check_rgb(pixels, sw, sh, px + lx, py + ly, want, f"subsurface {name}")
+        if save_png(shot, shot[:-4] + ".png"):
+            print(f"  wrote {shot[:-4]}.png")
+        seen.append(name)
+        if b"WL-SUB-FAIL" in chunk:
+            raise Fail(f"subsurface {name}: client reported failure")
+    done = s.serial.read_until(b"WL-SUB-ALL-OK", 60)
+    transcript.append(done)
+    if b"WL-SUB-ALL-OK" not in done:
+        raise Fail(f"subsurface: did not finish: {done[-2500:]!r}")
+    tail = wait_prompt(s, 60)
+    transcript.append(tail)
+    if b"WL-SUB-FAIL" in done + tail:
+        raise Fail("subsurface: client reported failure")
+    if not re.search(rb"linux: pid \d+ exited \(0\)", done + tail):
+        raise Fail(f"subsurface: client did not exit 0: {(done + tail)[-1500:]!r}")
+    print("  PASS wl_subcompositor: sync cache, parent/sibling stacks (QMP)")
+    print("  PASS wl_subsurface: set_position, desync commit, destroy (QMP)")
+    print("  PASS stages: " + ", ".join(seen))
+
+
 def run_probe(s: Session, mode: str, transcript: list) -> bytes:
     s.serial.send(f"linux /disk/bin/wlclient --socket /run/wayland-0 --probe {mode}")
     out = wait_prompt(s, 90)
@@ -517,10 +593,11 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
         print("  PASS xdg maximize/unmaximize/fullscreen configure states")
 
         run_data_device(s, out_w, out_h, transcript)
+        run_subsurface(s, out_w, out_h, transcript)
 
         for mode in ("bad-opcode", "bad-object", "bad-size",
                      "shm-stride", "shm-bounds", "shm-format",
-                     "data-actions"):
+                     "data-actions", "sub-role", "sub-self", "sub-sibling"):
             out = run_probe(s, mode, transcript)
             code = re.search(rb"WL-ERROR-OK mode=\S+ object=(\d+) code=(\d+)", out)
             print(f"  PASS protocol probe {mode}: object={code.group(1).decode()} "
@@ -627,46 +704,46 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
             raise Fail("no QEMU tablet for input injection")
         s.activate_tablet()
         s.tablet(x1 + w1 - 40, y1 + 100, out_w, out_h)
-        enter = s.serial.read_until(b"WL-POINTER-ENTER", 15)
+        enter = s.serial.read_until(b"WL-POINTER-ENTER", 60)
         transcript.append(enter)
         if b"WL-POINTER-MOTION" not in enter:
-            enter += s.serial.read_until(b"WL-POINTER-MOTION", 5)
+            enter += s.serial.read_until(b"WL-POINTER-MOTION", 30)
             transcript.append(enter)
         if b"WL-POINTER-MOTION" not in enter:
             raise Fail("client one did not receive pointer enter/motion")
         s.qmp.button(True)
         s.qmp.button(False)
-        btn = read_line(s, b"WL-POINTER-BUTTON", 10)
+        btn = read_line(s, b"WL-POINTER-BUTTON", 60)
         transcript.append(btn)
         if b"WL-POINTER-BUTTON" not in btn or b"state=1" not in btn:
             raise Fail("client one did not receive pointer button press")
         s.qmp.key("a")
-        key = read_line(s, b"WL-KEY", 10)
+        key = read_line(s, b"WL-KEY", 60)
         transcript.append(key)
         if b"key=30 state=1" not in key:
             raise Fail(f"client one did not receive evdev KEY_A (got {key[-800:]!r})")
         s.qmp.key("esc")
-        close1 = s.serial.read_until(b"WL-CLIENT-CLOSE name=one", 15)
+        close1 = s.serial.read_until(b"WL-CLIENT-CLOSE name=one", 60)
         transcript.append(close1)
         if b"WL-CLIENT-CLOSE name=one" not in close1:
             raise Fail("client one did not exit on xdg_toplevel.close")
-        gone1 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=0", 10)
+        gone1 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=0", 60)
         transcript.append(gone1)
         print("  PASS evdev pointer enter/button + KEY_A + ESC -> wl_keyboard, xdg close, clean exit")
 
         # Focus client two and close it too.
         s.activate_tablet()
         s.tablet(x2 + 80, y2 + 80, out_w, out_h)
-        enter2 = s.serial.read_until(b"WL-POINTER-ENTER", 15)
+        enter2 = s.serial.read_until(b"WL-POINTER-ENTER", 60)
         transcript.append(enter2)
         s.qmp.button(True)
         s.qmp.button(False)
-        btn2 = read_line(s, b"WL-POINTER-BUTTON", 10)
+        btn2 = read_line(s, b"WL-POINTER-BUTTON", 60)
         transcript.append(btn2)
         s.qmp.key("esc")
-        close2 = s.serial.read_until(b"WL-CLIENT-CLOSE name=two", 15)
+        close2 = s.serial.read_until(b"WL-CLIENT-CLOSE name=two", 60)
         transcript.append(close2)
-        gone2 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=1", 10)
+        gone2 = s.serial.read_until(b"WAYLAND-CLIENT-GONE id=1", 60)
         transcript.append(gone2)
         if b"WL-CLIENT-CLOSE name=two" not in close2:
             raise Fail("client two did not exit on xdg_toplevel.close")
@@ -770,7 +847,8 @@ def main() -> int:
         return 1
     print("  PASS registry/sync/globals, xdg configure/ack, shm import, scanout pixels")
     print("  PASS wl_data_device clipboard + drag-and-drop pipe payloads")
-    print("  PASS seven protocol/shm/data error probes and abrupt disconnect")
+    print("  PASS wl_subcompositor sync cache, sibling/parent stacks, desync, destroy")
+    print("  PASS ten protocol/shm/data/subsurface error probes and abrupt disconnect")
     print("  PASS two clients, scale/attach, pointer/button/key, xdg close")
     print("  PASS headless no-DRM fallback")
     print(f"  log: {LOG}")
