@@ -28,6 +28,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[path = "io_uring.rs"]
 pub mod io_uring;
 
+#[path = "sysv_ipc.rs"]
+pub mod sysv_ipc;
+
+#[path = "mqueue.rs"]
+pub mod mqueue;
+
 /// Fallible replacement for `vec![0u8; len]`.  A user can request large
 /// buffers; under PMM pressure the infallible macro calls the alloc error
 /// handler, which panics and takes the kernel down.  Syscall paths must
@@ -1394,6 +1400,7 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
     // The address space is dead and not installed in CR3 (or destruction was
     // deferred until it was switched away), so a dead ring may release its
     // pages even though this PML4 still contains SHARED leaves.
+    sysv_ipc::release_space(pml4);
     vma_uring_release_all(pml4);
     vma_clear(pml4);
     crate::drm::release_pml4(pml4);
@@ -3501,6 +3508,7 @@ fn sys_munmap(r: &LinuxRegs) -> i64 {
         // reports durability failures.
         let _ = crate::vfs::pagecache_sync_range(pml4, start, (end - start) as usize);
         mm_unmap_pages(pml4, start, end);
+        sysv_ipc::munmap_range(pml4, start, end);
         vma_uring_release_range(pml4, start, end);
         vma_remove_range(pml4, start, end);
     }
@@ -14012,6 +14020,10 @@ unsafe fn do_fork(
         destroy_low_address_space(dst);
         return ENOMEM as i64;
     }
+    if !sysv_ipc::fork_space(src, dst) {
+        destroy_low_address_space(dst);
+        return ENOMEM as i64;
+    }
     if !address_space_register(dst) {
         crate::kprintln!("linux: fork address_space_register failed (free={} KiB)", crate::pmm::free_bytes() / 1024);
         destroy_low_address_space(dst);
@@ -16443,6 +16455,340 @@ unsafe fn ns_uname_domain(out: &mut [u8; 65]) {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// System V IPC / POSIX message queue syscall entry points
+// ---------------------------------------------------------------------------
+
+/// IPC namespace of the calling Linux task.  Objects are created and looked up
+/// inside this index, so `unshare(CLONE_NEWIPC)` gives a fresh SysV namespace.
+pub(crate) fn ipc_namespace() -> u16 {
+    unsafe { ns_current_proc().map(|e| (*e).ns_ipc).unwrap_or(0) }
+}
+
+/// Install a memfd-backed mqueue descriptor.  `install_kind` already drops
+/// the memfd reference if descriptor allocation fails.
+pub(crate) unsafe fn ipc_install_memfd_fd(id: u8, nonblock: bool, cloexec: bool) -> i64 {
+    let status = if nonblock { fdtable::O_NONBLOCK } else { 0 };
+    install_kind(crate::pipe::FD_MEMFD, id, 0, status, cloexec)
+}
+
+/// Deliver an `mq_notify(SIGEV_SIGNAL)` notification.  Runs outside the
+/// mqueue lock; a dead target is reported by `queue_signal` and ignored.
+pub(crate) fn ipc_notify_signal(pid: u32, sig: u32) {
+    unsafe {
+        let _ = queue_signal(pid, sig as u64, false);
+    }
+}
+
+fn ipc_result(r: Result<i32, i32>) -> i64 {
+    match r {
+        Ok(v) => v as i64,
+        Err(e) => e as i64,
+    }
+}
+
+fn sys_shmget(r: &LinuxRegs) -> i64 {
+    ipc_result(sysv_ipc::shmget(r.rdi as u32, r.rsi, r.rdx as u32))
+}
+
+fn sys_shmat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    match sysv_ipc::shmat(pml4, r.rdi as i32, r.rsi, r.rdx as u32) {
+        Ok(v) => v as i64,
+        Err(e) => e as i64,
+    }
+}
+
+fn sys_shmdt(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::shmdt(pml4, r.rdi))
+}
+
+fn sys_shmctl(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::shmctl(pml4, r.rdi as i32, r.rsi as u32, r.rdx))
+}
+
+fn sys_semget(r: &LinuxRegs) -> i64 {
+    ipc_result(sysv_ipc::semget(r.rdi as u32, r.rsi as i32, r.rdx as u32))
+}
+
+const IPC_SEMOPM: usize = 32;
+
+fn sys_semop_common(r: &LinuxRegs, deadline: Option<u64>) -> i64 {
+    let nsops = r.rdx as usize;
+    if nsops == 0 {
+        return EINVAL as i64;
+    }
+    if nsops > IPC_SEMOPM {
+        return E2BIG as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut ops = [0u8; IPC_SEMOPM * 6];
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    if unsafe { copy_from_user(pml4, r.rsi, &mut ops[..nsops * 6]) }.is_err() {
+        return EFAULT as i64;
+    }
+    ipc_result(sysv_ipc::semop(pml4, r.rdi as i32, &ops[..nsops * 6], nsops, deadline))
+}
+
+fn sys_semop(r: &LinuxRegs) -> i64 {
+    sys_semop_common(r, None)
+}
+
+fn sys_semtimedop(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let deadline = match sysv_ipc::parse_timeout(pml4, r.r10) {
+        Ok(d) => d,
+        Err(e) => return e as i64,
+    };
+    sys_semop_common(r, deadline)
+}
+
+fn sys_semctl(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::semctl(
+        pml4,
+        r.rdi as i32,
+        r.rsi as i32,
+        r.rdx as u32,
+        r.r10,
+    ))
+}
+
+fn sys_msgget(r: &LinuxRegs) -> i64 {
+    ipc_result(sysv_ipc::msgget(r.rdi as u32, r.rsi as u32))
+}
+
+fn sys_msgsnd(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::msgsnd(
+        pml4,
+        r.rdi as i32,
+        r.rsi,
+        r.rdx as usize,
+        r.r10 as u32,
+    ))
+}
+
+fn sys_msgrcv(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::msgrcv(
+        pml4,
+        r.rdi as i32,
+        r.rsi,
+        r.rdx as usize,
+        r.r10 as i64,
+        r.r8 as u32,
+    ))
+}
+
+fn sys_msgctl(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    ipc_result(sysv_ipc::msgctl(pml4, r.rdi as i32, r.rsi as u32, r.rdx))
+}
+
+fn sys_mq_open(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 260];
+    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let name = unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const u8, n) };
+    let mut attr = [0u8; 64];
+    let attr_ptr = if r.r10 != 0 {
+        if unsafe { copy_from_user(pml4, r.r10, &mut attr) }.is_err() {
+            return EFAULT as i64;
+        }
+        Some(&attr)
+    } else {
+        None
+    };
+    ipc_result(mqueue::open(name, r.rsi as u32, r.rdx as u32, attr_ptr))
+}
+
+fn sys_mq_unlink(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 260];
+    let n = match unsafe { read_cstr(pml4, r.rdi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    let name = unsafe { core::slice::from_raw_parts(raw.as_ptr() as *const u8, n) };
+    ipc_result(mqueue::unlink(name))
+}
+
+/// Resolve an mqueue descriptor and hand the memfd id to `f`.  The temporary
+/// `OpenRef` keeps the memfd (and therefore the queue association) alive
+/// across a blocking receive/send.
+unsafe fn with_mq_fd<F>(fd: i32, f: F) -> i64
+where
+    F: FnOnce(u8, bool) -> i64,
+{
+    let open = fd_open(fd);
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let _guard = OpenRef(open);
+    if (*open).kind != crate::pipe::FD_MEMFD {
+        return EBADF as i64;
+    }
+    let id = (*open).pipe;
+    let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
+    f(id, nonblock)
+}
+
+/// POSIX mqueue timeouts are absolute `CLOCK_REALTIME` timespecs (unlike
+/// `semtimedop`'s relative timeout).  Convert to an absolute PIT-tick
+/// deadline; an already-expired time becomes "now" and the syscall reports
+/// ETIMEDOUT without sleeping.
+fn mq_deadline(pml4: u64, ptr: u64) -> Result<Option<u64>, i32> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut b = [0u8; 16];
+    unsafe { copy_from_user(pml4, ptr, &mut b) }?;
+    let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+    if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+        return Err(EINVAL);
+    }
+    let abs_ms = (sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((nsec as u64).saturating_add(999_999) / 1_000_000);
+    let mut now_real = crate::rtc::unix_ms();
+    if now_real == 0 {
+        now_real = crate::pit::uptime_ms();
+    }
+    let now_ticks = crate::pit::ticks();
+    Ok(Some(if abs_ms <= now_real {
+        now_ticks
+    } else {
+        now_ticks.saturating_add(abs_ms - now_real)
+    }))
+}
+
+fn sys_mq_timedsend(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let deadline = match mq_deadline(pml4, r.r8) {
+        Ok(d) => d,
+        Err(e) => return e as i64,
+    };
+    unsafe {
+        with_mq_fd(r.rdi as i32, |id, nonblock| {
+            match mqueue::send(
+                pml4,
+                id,
+                r.rsi,
+                r.rdx as usize,
+                r.r10 as u32,
+                nonblock,
+                deadline,
+            ) {
+                Ok(Some(n)) => {
+                    ipc_notify_signal(n.pid, n.sig);
+                    0
+                }
+                Ok(None) => 0,
+                Err(e) => e as i64,
+            }
+        })
+    }
+}
+
+fn sys_mq_timedreceive(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let deadline = match mq_deadline(pml4, r.r8) {
+        Ok(d) => d,
+        Err(e) => return e as i64,
+    };
+    unsafe {
+        with_mq_fd(r.rdi as i32, |id, nonblock| {
+            match mqueue::receive(
+                pml4,
+                id,
+                r.rsi,
+                r.rdx as usize,
+                r.r10,
+                nonblock,
+                deadline,
+            ) {
+                Ok(n) => n as i64,
+                Err(e) => e as i64,
+            }
+        })
+    }
+}
+
+fn sys_mq_notify(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let ev = if r.rsi == 0 {
+        None
+    } else {
+        let mut raw = [0u8; 64];
+        if unsafe { copy_from_user(pml4, r.rsi, &mut raw) }.is_err() {
+            return EFAULT as i64;
+        }
+        match mqueue::parse_sigevent(&raw) {
+            Ok(None) => None,
+            Ok(Some((_, sig))) => Some((sched::current_pid(), sig)),
+            Err(e) => return e as i64,
+        }
+    };
+    unsafe {
+        with_mq_fd(r.rdi as i32, |id, _| ipc_result(mqueue::notify(id, ev)))
+    }
+}
+
+fn sys_mq_getsetattr(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut newattr = [0u8; 64];
+    let newflags = if r.rsi != 0 {
+        if unsafe { copy_from_user(pml4, r.rsi, &mut newattr) }.is_err() {
+            return EFAULT as i64;
+        }
+        Some(i64::from_le_bytes(newattr[0..8].try_into().unwrap()))
+    } else {
+        None
+    };
+    unsafe {
+        let open = fd_open(r.rdi as i32);
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let _guard = OpenRef(open);
+        if (*open).kind != crate::pipe::FD_MEMFD {
+            return EBADF as i64;
+        }
+        let id = (*open).pipe;
+        let oldflags = if (*open).flags & fdtable::O_NONBLOCK != 0 {
+            fdtable::O_NONBLOCK as i32
+        } else {
+            0
+        };
+        match mqueue::getsetattr(id, newflags, oldflags) {
+            Ok((out, flags)) => {
+                let mut of = (*open).flags & !fdtable::O_NONBLOCK;
+                if flags & fdtable::O_NONBLOCK as i32 != 0 {
+                    of |= fdtable::O_NONBLOCK;
+                }
+                (*open).flags = of;
+                if r.rdx != 0 {
+                    if write_user(pml4, r.rdx, &out).is_err() {
+                        return EFAULT as i64;
+                    }
+                }
+                0
+            }
+            Err(e) => e as i64,
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // ABI gate: native tasks may not reach the Linux table, even though
@@ -16500,6 +16846,24 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         26 => sys_msync(regs),
         25 => sys_mremap(regs),
         27 => sys_mincore(regs),
+        29 => sys_shmget(regs),
+        30 => sys_shmat(regs),
+        31 => sys_shmctl(regs),
+        64 => sys_semget(regs),
+        65 => sys_semop(regs),
+        66 => sys_semctl(regs),
+        67 => sys_shmdt(regs),
+        68 => sys_msgget(regs),
+        69 => sys_msgsnd(regs),
+        70 => sys_msgrcv(regs),
+        71 => sys_msgctl(regs),
+        220 => sys_semtimedop(regs),
+        240 => sys_mq_open(regs),
+        241 => sys_mq_unlink(regs),
+        242 => sys_mq_timedsend(regs),
+        243 => sys_mq_timedreceive(regs),
+        244 => sys_mq_notify(regs),
+        245 => sys_mq_getsetattr(regs),
         32 => sys_dup(regs),
         33 => sys_dup2(regs),
         41 => sys_socket(regs),

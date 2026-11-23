@@ -554,9 +554,11 @@ other threads), so a multithreaded process can observe per-thread views unlike
 Linux's normal shared behavior.
 
 **IPC.** `CLONE_NEWIPC` allocates a real namespace identity, visible through
-`/proc/self/ns/ipc`. There are no System V `shmget`/`semget`/`msgget` objects
-yet, so isolation is currently vacuous; the record exists so future IPC
-objects have a namespace key rather than being silently global.
+`/proc/self/ns/ipc`. System V shared-memory segments, semaphore sets and
+message queues are keyed inside that identity, so `unshare(CLONE_NEWIPC)`
+gives a process a fresh SysV namespace (existing objects remain in the old
+one). POSIX message queues are named, not namespace-keyed. See
+[`IPC.md`](IPC.md) for the implemented semantics and limits.
 
 `tests/linux/ns_probe.c` (run by `make test-linux`) covers positive and
 negative `unshare`/`setns` results, UTS child/parent isolation and inheritance,
@@ -669,9 +671,19 @@ the IPC layer end to end:
 * `memfd_create`, `ftruncate`, two shared views, seals and `msync`;
 * `/dev/ptmx` + `/dev/pts/N`, `TCGETS`/`TCSETS`, `TIOCGWINSZ`,
   canonical line input, echo and `isatty`;
-* `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup.
+* `pipe2`, `fcntl` `O_NONBLOCK` and `poll` readiness/timeout/wakeup;
+* real multi-process System V IPC: `shmget`/`shmat`/`shmdt`/`shmctl`
+  (shared physical pages, `IPC_PRIVATE`/`IPC_CREAT`/`IPC_EXCL`/`IPC_RMID`,
+  `nattch`, `SHM_RDONLY`), `semget`/`semop`/`semctl`/`semtimedop` (blocking
+  wait queues, `IPC_NOWAIT`, timeouts, `SEM_UNDO`) and
+  `msgget`/`msgsnd`/`msgrcv`/`msgctl` (typed/prioritised messages,
+  `MSG_NOERROR`/`MSG_EXCEPT`/`MSG_COPY`, full-queue blocking);
+* POSIX message queues: `mq_open`/`mq_unlink`/`mq_timedsend`/
+  `mq_timedreceive`/`mq_notify`/`mq_getsetattr`, priority ordering, timed
+  waits, `SIGEV_SIGNAL` notification and descriptor lifetime across `fork`.
 
-See [`IPC_ABI.md`](IPC_ABI.md) for the exact limits and gaps. Process/exec/
+See [`IPC.md`](IPC.md) for the exact SysV/mqueue semantics, bounds and gaps.
+[`IPC_ABI.md`](IPC_ABI.md) remains the AF_UNIX/memfd/PTY reference. Process/exec/
 signal/epoll support now exists and real PIE `dash` runs pipelines through the
 in-tree ld.so, but terminal job control and termios-driven signal delivery
 (`VINTR` → SIGINT) are still absent, so an interactive PTY shell is not yet
