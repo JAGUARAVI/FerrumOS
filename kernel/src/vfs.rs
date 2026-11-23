@@ -377,16 +377,17 @@ unsafe fn invalidate_acl_for(mount_id: u8, file_id: u64) {
 }
 
 /// Refresh cached mode/uid/gid and invalidate the ACL after an xattr mutation.
+/// The ACL is always invalidated: a successful `chmod`/`setxattr` changes it,
+/// and a stale cached grant/deny must never survive the mutation.
 unsafe fn refresh_node_meta(idx: u16) {
     let Some(n) = node(idx) else { return };
     if n.mount_id == 0 {
         return;
     }
     let (mount_id, file_id) = (n.mount_id, n.file_id);
+    invalidate_acl_for(mount_id, file_id);
     if let Ok(st) = mount::stat(mount_id, file_id) {
         cache_set_meta(mount_id, file_id, st.mode, st.uid, st.gid);
-    } else {
-        invalidate_acl_for(mount_id, file_id);
     }
 }
 
