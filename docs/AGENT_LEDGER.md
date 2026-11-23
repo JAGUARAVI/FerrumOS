@@ -296,6 +296,7 @@ reports but are part of the verified baseline.
 | perf entry/timer | `perf-entry` / `/tmp/ferrum-perf-entry` | timer gating, vDSO PA cache, priority, kstack reuse | build + `test`/`test-linux`/`test-threads` |
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
+| perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
 | perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser-native`/`browser`/`desktop`/`wayland` + A/B |
 
 ## Unclaimed gap list
