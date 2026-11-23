@@ -319,6 +319,29 @@ def check_rgb(px, w, h, x, y, want, label):
         raise Fail(f"{label} at ({x},{y}) is ({r},{g},{b}), want {want}")
 
 
+def wait_rgb(s, shot, x, y, want, label, timeout=5.0):
+    """Wait for a compositor frame, then assert the pixel is correct.
+
+    TCG under host load can take longer than a fixed sleep to present the
+    frame after popup destruction.  This does not accept a wrong final state:
+    the gate still fails if the pixel never reaches `want`.
+    """
+    end = time.time() + timeout
+    last = None
+    while time.time() < end:
+        s.qmp.screendump(shot)
+        sw, sh, px = read_ppm(shot)
+        if x < 0 or y < 0 or x >= sw or y >= sh:
+            raise Fail(f"{label}: point ({x},{y}) outside {sw}x{sh}")
+        last = pixel(px, sw, x, y)
+        wr, wg, wb = want
+        if (abs(last[0] - wr) <= 16 and abs(last[1] - wg) <= 16
+                and abs(last[2] - wb) <= 16):
+            return sw, sh, px
+        time.sleep(0.1)
+    raise Fail(f"{label} at ({x},{y}) stayed {last}, want {want}")
+
+
 def save_png(ppm: str, png: str) -> bool:
     try:
         from PIL import Image
@@ -685,8 +708,8 @@ def run_popup(s: Session, out_w: int, out_h: int, transcript: list,
                 want = (32, 40, 48)
         else:
             want = parent_color
-        check_rgb(pixels, sw, sh, px + interior[0], py + interior[1],
-                  want, f"popup {name} dismissed pixel")
+        wait_rgb(s, shot, px + interior[0], py + interior[1],
+                 want, f"popup {name} dismissed pixel")
         if save_png(shot, shot[:-4] + ".png"):
             print(f"  wrote {shot[:-4]}.png")
 
