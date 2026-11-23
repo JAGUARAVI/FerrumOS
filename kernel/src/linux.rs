@@ -19737,6 +19737,8 @@ fn sys_mq_getsetattr(r: &LinuxRegs) -> i64 {
             Err(e) => e as i64,
         }
     }
+}
+
 // ===========================================================================
 // Administrative syscalls
 //
