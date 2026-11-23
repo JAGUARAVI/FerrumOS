@@ -102,6 +102,14 @@ const SYS_MEMFD_CREATE: u64 = 74;
 const SYS_MMAP_FD: u64 = 75;
 /// `poll(pollfd*, nfds, timeout_ms)`.
 const SYS_POLL: u64 = 76;
+// Native ABI M1 additions (keep the Linux ABI table untouched).
+/// `clock_gettime(clockid, timespec*)`; clockid 0 = realtime, 1 = monotonic.
+const SYS_CLOCK_GETTIME: u64 = 77;
+/// `readv(fd, iovec*, count)`; at most eight iovecs of 16 bytes each.
+const SYS_READV: u64 = 78;
+/// `writev(fd, iovec*, count)`; at most eight iovecs of 16 bytes each.
+const SYS_WRITEV: u64 = 79;
+const NATIVE_IOV_MAX: usize = 8;
 
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
@@ -487,6 +495,9 @@ unsafe fn dispatch_raw(
             SYS_MEMFD_CREATE => sys_memfd_create(a, b as usize, c),
             SYS_MMAP_FD => sys_mmap_fd(a as i32, b as usize, c as u32, d as u32, e),
             SYS_POLL => sys_poll(a, b as usize, c as i64),
+            SYS_CLOCK_GETTIME => sys_clock_gettime(a, b),
+            SYS_READV => sys_readv(a as i32, b, c as usize),
+            SYS_WRITEV => sys_writev(a as i32, b, c as usize),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -658,6 +669,35 @@ unsafe fn socket_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     done as i64
 }
 
+/// Write through an already-acquired descriptor description.  `sys_write`
+/// and `SYS_WRITEV` share this so a batched call acquires the fd table once.
+unsafe fn write_open(
+    open: *mut sched::fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    match (*open).kind {
+        sched::fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
+        crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
+        crate::net::FD_SOCKET => socket_write((*open).pipe, pml4, ptr, len),
+        crate::pipe::FD_FILE => file_write(open, pml4, ptr, len),
+        crate::pipe::FD_UNIX => unix_write(
+            (*open).pipe,
+            pml4,
+            ptr,
+            len,
+            (*open).flags & sched::fdtable::O_NONBLOCK != 0,
+        ),
+        crate::pipe::FD_MEMFD => memfd_write(open, pml4, ptr, len),
+        crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
+            pty_write_native(open, pml4, ptr, len)
+        }
+        crate::pipe::FD_DEV => dev_write(open, pml4, ptr, len),
+        _ => EBADF,
+    }
+}
+
 unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -669,25 +709,7 @@ unsafe fn sys_write(fd: i32, ptr: u64, len: usize) -> i64 {
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     if !open.is_null() {
-        let ret = match (*open).kind {
-            sched::fdtable::FD_CONSOLE_OUT => console_write(pml4, ptr, len),
-            crate::pipe::FD_PIPE_WRITE => pipe_write((*open).pipe, pml4, ptr, len),
-            crate::net::FD_SOCKET => socket_write((*open).pipe, pml4, ptr, len),
-            crate::pipe::FD_FILE => file_write(open, pml4, ptr, len),
-            crate::pipe::FD_UNIX => unix_write(
-                (*open).pipe,
-                pml4,
-                ptr,
-                len,
-                (*open).flags & sched::fdtable::O_NONBLOCK != 0,
-            ),
-            crate::pipe::FD_MEMFD => memfd_write(open, pml4, ptr, len),
-            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
-                pty_write_native(open, pml4, ptr, len)
-            }
-            crate::pipe::FD_DEV => dev_write(open, pml4, ptr, len),
-            _ => EBADF,
-        };
+        let ret = write_open(open, pml4, ptr, len);
         sched::fdtable::open_put(open);
         return ret;
     }
@@ -1026,6 +1048,35 @@ unsafe fn pty_write_native(
     map_pty_result(unsafe { crate::pty::write(id, master, &buf[..n], nonblock) })
 }
 
+/// Read through an already-acquired descriptor description.  `sys_read` and
+/// `SYS_READV` share this so a batched call acquires the fd table once.
+unsafe fn read_open(
+    open: *mut sched::fdtable::OpenFile,
+    pml4: u64,
+    ptr: u64,
+    len: usize,
+) -> i64 {
+    match (*open).kind {
+        sched::fdtable::FD_CONSOLE_IN => console_read(pml4, ptr, len),
+        crate::pipe::FD_PIPE_READ => pipe_read((*open).pipe, pml4, ptr, len),
+        crate::net::FD_SOCKET => socket_read((*open).pipe, pml4, ptr, len),
+        crate::pipe::FD_FILE => file_read(open, pml4, ptr, len),
+        crate::pipe::FD_UNIX => unix_read(
+            (*open).pipe,
+            pml4,
+            ptr,
+            len,
+            (*open).flags & sched::fdtable::O_NONBLOCK != 0,
+        ),
+        crate::pipe::FD_MEMFD => memfd_read(open, pml4, ptr, len),
+        crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
+            pty_read_native(open, pml4, ptr, len)
+        }
+        crate::pipe::FD_DEV => dev_read(open, pml4, ptr, len),
+        _ => EBADF,
+    }
+}
+
 unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     if len == 0 {
         return 0;
@@ -1037,25 +1088,7 @@ unsafe fn sys_read(fd: i32, ptr: u64, len: usize) -> i64 {
     let table = sched::peek_fdtable(sched::current());
     let open = sched::fdtable::acquire(table, fd);
     if !open.is_null() {
-        let ret = match (*open).kind {
-            sched::fdtable::FD_CONSOLE_IN => console_read(pml4, ptr, len),
-            crate::pipe::FD_PIPE_READ => pipe_read((*open).pipe, pml4, ptr, len),
-            crate::net::FD_SOCKET => socket_read((*open).pipe, pml4, ptr, len),
-            crate::pipe::FD_FILE => file_read(open, pml4, ptr, len),
-            crate::pipe::FD_UNIX => unix_read(
-                (*open).pipe,
-                pml4,
-                ptr,
-                len,
-                (*open).flags & sched::fdtable::O_NONBLOCK != 0,
-            ),
-            crate::pipe::FD_MEMFD => memfd_read(open, pml4, ptr, len),
-            crate::pipe::FD_PTY_MASTER | crate::pipe::FD_PTY_SLAVE => {
-                pty_read_native(open, pml4, ptr, len)
-            }
-            crate::pipe::FD_DEV => dev_read(open, pml4, ptr, len),
-            _ => EBADF,
-        };
+        let ret = read_open(open, pml4, ptr, len);
         sched::fdtable::open_put(open);
         return ret;
     }
@@ -1926,6 +1959,166 @@ unsafe fn sys_time(ptr: u64, len: usize) -> i64 {
         return EFAULT;
     }
     n as i64
+}
+
+unsafe fn sys_clock_gettime(clockid: u64, ts_ptr: u64) -> i64 {
+    if ts_ptr == 0 {
+        return EFAULT;
+    }
+    // Keep the syscall's resolution identical to the Linux ABI's
+    // clock_gettime: both derive from the PIT millisecond counter.  The
+    // native vDSO v2 is the high-resolution/ring-3 path.
+    let ms = match clockid {
+        0 => crate::rtc::unix_ms(),
+        1 => crate::pit::uptime_ms(),
+        _ => return EINVAL,
+    };
+    let mut ts = [0u8; 16];
+    ts[0..8].copy_from_slice(&((ms / 1000) as i64).to_le_bytes());
+    ts[8..16].copy_from_slice(&(((ms % 1000) * 1_000_000) as i64).to_le_bytes());
+    let pml4 = (*sched::current()).pml4;
+    if user::copy_to_user(pml4, ts_ptr, &ts).is_err() {
+        return EFAULT;
+    }
+    0
+}
+
+/// Copy and validate the whole native iovec array once.  A batched call
+/// should not walk the user page tables once per 16-byte descriptor.
+unsafe fn parse_iovs(pml4: u64, iov_ptr: u64, count: usize) -> Result<[(u64, u64); NATIVE_IOV_MAX], i64> {
+    let mut raw = [0u8; NATIVE_IOV_MAX * 16];
+    let bytes = count * 16;
+    if user::read_user(pml4, iov_ptr, &mut raw[..bytes]).is_err() {
+        return Err(EFAULT);
+    }
+    let mut out = [(0u64, 0u64); NATIVE_IOV_MAX];
+    for (i, slot) in out.iter_mut().enumerate().take(count) {
+        let base = u64::from_le_bytes(raw[i * 16..i * 16 + 8].try_into().unwrap());
+        let len = u64::from_le_bytes(raw[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+        if len > 1024 * 1024 {
+            return Err(EINVAL);
+        }
+        if len != 0
+            && (base < user::USER_BASE
+                || base
+                    .checked_add(len)
+                    .map_or(true, |end| end > user::USER_LIMIT))
+        {
+            return Err(EFAULT);
+        }
+        *slot = (base, len);
+    }
+    Ok(out)
+}
+
+unsafe fn sys_writev(fd: i32, iov_ptr: u64, count: usize) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if count > NATIVE_IOV_MAX || iov_ptr == 0 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let iovs = match parse_iovs(pml4, iov_ptr, count) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    let mut total = 0i64;
+    if open.is_null() {
+        // Preserve `sys_write`'s implicit console for a null table.
+        if !(table.is_null() && (fd == 1 || fd == 2)) {
+            return EBADF;
+        }
+        for &(base, len) in &iovs[..count] {
+            let mut done = 0u64;
+            while done < len {
+                let w = console_write(pml4, base + done, (len - done) as usize);
+                if w < 0 {
+                    return if total > 0 { total } else { w };
+                }
+                if w == 0 {
+                    break;
+                }
+                done += w as u64;
+                total += w;
+            }
+        }
+        return total;
+    }
+    for &(base, len) in &iovs[..count] {
+        let mut done = 0u64;
+        while done < len {
+            let w = write_open(open, pml4, base + done, (len - done) as usize);
+            if w < 0 {
+                sched::fdtable::open_put(open);
+                return if total > 0 { total } else { w };
+            }
+            if w == 0 {
+                break;
+            }
+            done += w as u64;
+            total += w;
+        }
+    }
+    sched::fdtable::open_put(open);
+    total
+}
+
+unsafe fn sys_readv(fd: i32, iov_ptr: u64, count: usize) -> i64 {
+    if count == 0 {
+        return 0;
+    }
+    if count > NATIVE_IOV_MAX || iov_ptr == 0 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let iovs = match parse_iovs(pml4, iov_ptr, count) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        if !(table.is_null() && fd == 0) {
+            return EBADF;
+        }
+        let mut total = 0i64;
+        for &(base, len) in &iovs[..count] {
+            if len == 0 {
+                continue;
+            }
+            let n = console_read(pml4, base, len as usize);
+            if n < 0 {
+                return if total > 0 { total } else { n };
+            }
+            total += n;
+            if (n as u64) < len {
+                break;
+            }
+        }
+        return total;
+    }
+    let mut total = 0i64;
+    for &(base, len) in &iovs[..count] {
+        if len == 0 {
+            continue;
+        }
+        let n = read_open(open, pml4, base, len as usize);
+        if n < 0 {
+            sched::fdtable::open_put(open);
+            return if total > 0 { total } else { n };
+        }
+        total += n;
+        // A short read means the stream is momentarily empty (or at EOF);
+        // do not touch the next iovec.
+        if (n as u64) < len {
+            break;
+        }
+    }
+    sched::fdtable::open_put(open);
+    total
 }
 
 unsafe fn sys_info(ptr: u64) -> i64 {

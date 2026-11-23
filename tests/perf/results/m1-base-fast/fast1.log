@@ -1,0 +1,164 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x136c000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 39.671 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 75 nodes, /tmp writable
+  initrd: 3960256 bytes from 1200895 embedded (LZ4, crc32c 0xd0b3387f)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4090 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 254 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/legacy-int80-bench
+run: pid 2 started
+LEGACY-INT80-BENCH start
+NATIVE spin_control n=1000000 total=398374196 cpo100=39837
+NATIVE getpid_int80only n=100000 total=4545460248 cpo100=4545460
+NATIVE getppid_int80only n=100000 total=3257069520 cpo100=3257069
+NATIVE uptime_int80only n=100000 total=1957536180 cpo100=1957536
+NATIVE ticks_int80only n=100000 total=3406541568 cpo100=3406541
+NATIVE yield_int80only n=10000 total=13023429692 cpo100=130234296
+LEGACY-INT80-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /disk/bin/native-fast-bench
+run: pid 2 started
+NATIVE-FAST-BENCH start
+NATIVE spin_control n=1000000 total=21516680 cpo100=2151
+NATIVE getpid n=100000 total=137760102 cpo100=137760
+NATIVE getpid_syscall n=100000 total=1040337728 cpo100=1040337
+NATIVE getpid_int80 n=100000 total=4160942298 cpo100=4160942
+NATIVE getppid n=100000 total=2691316 cpo100=2691
+NATIVE getppid_syscall n=100000 total=1212428264 cpo100=1212428
+NATIVE getppid_int80 n=100000 total=3193515426 cpo100=3193515
+NATIVE uptime n=100000 total=16603244 cpo100=16603
+NATIVE uptime_syscall n=100000 total=2839106966 cpo100=2839106
+NATIVE uptime_int80 n=100000 total=3521808820 cpo100=3521808
+NATIVE ticks n=100000 total=8631966 cpo100=8631
+NATIVE ticks_syscall n=100000 total=2423928138 cpo100=2423928
+NATIVE ticks_int80 n=100000 total=1173473572 cpo100=1173473
+NATIVE read1_syscall n=4000 total=154290070 cpo100=3857251
+NATIVE read1_int80 n=4000 total=859479008 cpo100=21486975
+NATIVE yield_syscall n=10000 total=15618979198 cpo100=156189791
+NATIVE yield_int80 n=10000 total=13801285268 cpo100=138012852
+NATIVE-FAST-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/fast-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffffffed30
+linux: pid 2 started (/disk/bin/fast-linux)
+LINUX-FAST-BENCH start
+LINUX spin_control n=1000000 total=370080230 cpo100=37008
+LINUX getpid n=100000 total=3212649110 cpo100=3212649
+LINUX getppid n=100000 total=4561362702 cpo100=4561362
+LINUX clock_gettime n=100000 total=4061039214 cpo100=4061039
+LINUX ticks_rdtsc n=100000 total=568860660 cpo100=568860
+LINUX read1 n=4000 total=231392302 cpo100=5784807
+LINUX yield n=10000 total=17562245030 cpo100=175622450
+LINUX-FAST-BENCH done sink=-6699505105251783482
+linux: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /disk/bin/legacy-int80-bench
+run: pid 2 started
+LEGACY-INT80-BENCH start
+NATIVE spin_control n=1000000 total=1036690342 cpo100=103669
+NATIVE getpid_int80only n=100000 total=5030471730 cpo100=5030471
+NATIVE getppid_int80only n=100000 total=3948779472 cpo100=3948779
+NATIVE uptime_int80only n=100000 total=1220155566 cpo100=1220155
+NATIVE ticks_int80only n=100000 total=4608691366 cpo100=4608691
+NATIVE yield_int80only n=10000 total=13131131902 cpo100=131311319
+LEGACY-INT80-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /disk/bin/native-fast-bench
+run: pid 2 started
+NATIVE-FAST-BENCH start
+NATIVE spin_control n=1000000 total=126438772 cpo100=12643
+NATIVE getpid n=100000 total=11519192 cpo100=11519
+NATIVE getpid_syscall n=100000 total=3031908076 cpo100=3031908
+NATIVE getpid_int80 n=100000 total=4136675256 cpo100=4136675
+NATIVE getppid n=100000 total=2654196 cpo100=2654
+NATIVE getppid_syscall n=100000 total=2793117160 cpo100=2793117
+NATIVE getppid_int80 n=100000 total=4935224592 cpo100=4935224
+NATIVE uptime n=100000 total=13216310 cpo100=13216
+NATIVE uptime_syscall n=100000 total=2989812096 cpo100=2989812
+NATIVE uptime_int80 n=100000 total=5442771488 cpo100=5442771
+NATIVE ticks n=100000 total=620475836 cpo100=620475
+NATIVE ticks_syscall n=100000 total=2826288960 cpo100=2826288
+NATIVE ticks_int80 n=100000 total=6201568582 cpo100=6201568
+NATIVE read1_syscall n=4000 total=204427816 cpo100=5110695
+NATIVE read1_int80 n=4000 total=40553054 cpo100=1013826
+NATIVE yield_syscall n=10000 total=19453034086 cpo100=194530340
+NATIVE yield_int80 n=10000 total=18997838110 cpo100=189978381
+NATIVE-FAST-BENCH done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/fast-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffffffed30
+linux: pid 2 started (/disk/bin/fast-linux)
+LINUX-FAST-BENCH start
+LINUX spin_control n=1000000 total=166219534 cpo100=16621
+LINUX getpid n=100000 total=1570591308 cpo100=1570591
+LINUX getppid n=100000 total=2021918404 cpo100=2021918
+LINUX clock_gettime n=100000 total=2811790368 cpo100=2811790
+LINUX ticks_rdtsc n=100000 total=17014442 cpo100=17014
+LINUX read1 n=4000 total=412110660 cpo100=10302766
+LINUX yield n=10000 total=12970891746 cpo100=129708917
+LINUX-FAST-BENCH done sink=-6658817242482579104
+linux: pid 2 exited (0)
+ferrum:/# 

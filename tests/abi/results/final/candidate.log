@@ -1,0 +1,136 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x136d000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.491 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 75 nodes, /tmp writable
+  initrd: 3964576 bytes from 1202411 embedded (LZ4, crc32c 0xee2b275f)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable e1000 NIC (no e1000 PCI device) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97413 blocks free, 4092 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 220 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/abi-probe
+run: pid 2 started
+ABI-PROBE start
+ABI-CHECK vdso_pid ok
+ABI-CHECK vdso_uid_gid ok
+ABI-CHECK vdso_tsc_hz ok
+ABI-CHECK clock_mono_sane ok
+ABI-CHECK clock_mono_vdso_not_ahead ok
+ABI-CHECK clock_mono_vdso_lag_bound ok
+ABI-CHECK clock_mono_ring3_nondecreasing ok
+ABI-CHECK clock_real_vdso_not_ahead ok
+ABI-CHECK clock_real_vdso_lag_bound ok
+ABI-CHECK clock_real_post_2020 ok
+ABI-CHECK clock_bad_id ok
+ABI-CHECK writev_roundtrip ok
+ABI-CHECK readv_roundtrip ok
+ABI-CHECK writev_bad_fd ok
+ABI-CHECK writev_too_many ok
+ABI-CHECK readv_too_many ok
+ABI-CHECK writev_zero_len ok
+ABI-FEATURE vdso_v2=1 clock=1 iovec=1
+NATIVE getpid_uid_gid n=100000 total=3360662 cpo100=3360
+NATIVE clock_mono_vdso n=100000 total=4588070 cpo100=4588
+NATIVE clock_mono_trap n=20000 total=44712370 cpo100=223561
+NATIVE clock_real_vdso n=20000 total=469712 cpo100=2348
+NATIVE clock_real_trap n=20000 total=41823540 cpo100=209117
+NATIVE write4_pipe n=5000 total=419592174 cpo100=8391843
+NATIVE writev4_pipe n=5000 total=395192216 cpo100=7903844
+NATIVE read4_pipe n=5000 total=600213674 cpo100=12004273
+NATIVE readv4_pipe n=5000 total=442742002 cpo100=8854840
+NATIVE write8_memfd n=5000 total=203188274 cpo100=4063765
+NATIVE writev8_memfd n=5000 total=76356972 cpo100=1527139
+NATIVE read8_memfd n=5000 total=398732758 cpo100=7974655
+NATIVE readv8_memfd n=5000 total=177962462 cpo100=3559249
+NATIVE poll16_empty n=2000 total=134380426 cpo100=6719021
+ABI-PROBE done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+run /disk/bin/abi-probe
+run: pid 2 started
+ABI-PROBE start
+ABI-CHECK vdso_pid ok
+ABI-CHECK vdso_uid_gid ok
+ABI-CHECK vdso_tsc_hz ok
+ABI-CHECK clock_mono_sane ok
+ABI-CHECK clock_mono_vdso_not_ahead ok
+ABI-CHECK clock_mono_vdso_lag_bound ok
+ABI-CHECK clock_mono_ring3_nondecreasing ok
+ABI-CHECK clock_real_vdso_not_ahead ok
+ABI-CHECK clock_real_vdso_lag_bound ok
+ABI-CHECK clock_real_post_2020 ok
+ABI-CHECK clock_bad_id ok
+ABI-CHECK writev_roundtrip ok
+ABI-CHECK readv_roundtrip ok
+ABI-CHECK writev_bad_fd ok
+ABI-CHECK writev_too_many ok
+ABI-CHECK readv_too_many ok
+ABI-CHECK writev_zero_len ok
+ABI-FEATURE vdso_v2=1 clock=1 iovec=1
+NATIVE getpid_uid_gid n=100000 total=4026962 cpo100=4026
+NATIVE clock_mono_vdso n=100000 total=87471372 cpo100=87471
+NATIVE clock_mono_trap n=20000 total=155555144 cpo100=777775
+NATIVE clock_real_vdso n=20000 total=809512 cpo100=4047
+NATIVE clock_real_trap n=20000 total=168560204 cpo100=842801
+NATIVE write4_pipe n=5000 total=703951802 cpo100=14079036
+NATIVE writev4_pipe n=5000 total=776882858 cpo100=15537657
+NATIVE read4_pipe n=5000 total=642637456 cpo100=12852749
+NATIVE readv4_pipe n=5000 total=425340944 cpo100=8506818
+NATIVE write8_memfd n=5000 total=232703358 cpo100=4654067
+NATIVE writev8_memfd n=5000 total=80544136 cpo100=1610882
+NATIVE read8_memfd n=5000 total=281581964 cpo100=5631639
+NATIVE readv8_memfd n=5000 total=185559702 cpo100=3711194
+NATIVE poll16_empty n=2000 total=135746310 cpo100=6787315
+ABI-PROBE done
+run: pid 2 exited (0)
+ferrum:/# 

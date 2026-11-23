@@ -1,0 +1,169 @@
+{
+  "tag": "final",
+  "baseline": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 100000,
+        "total": 2268448,
+        "cpo100": 2268
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 100000,
+        "total": 757267434,
+        "cpo100": 757267
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 170288508,
+        "cpo100": 851442
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 924262914,
+        "cpo100": 18485258
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 807090832,
+        "cpo100": 16141816
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 391312584,
+        "cpo100": 7826251
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 392723340,
+        "cpo100": 7854466
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 64675864,
+        "cpo100": 3233793
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true
+    },
+    "features": {
+      "vdso_v2": 0,
+      "clock": 0,
+      "iovec": 0
+    }
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 100000,
+        "total": 3360662,
+        "cpo100": 3360
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 100000,
+        "total": 4588070,
+        "cpo100": 4588
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 44712370,
+        "cpo100": 223561
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 469712,
+        "cpo100": 2348
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 41823540,
+        "cpo100": 209117
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 419592174,
+        "cpo100": 8391843
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 395192216,
+        "cpo100": 7903844
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 600213674,
+        "cpo100": 12004273
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 425340944,
+        "cpo100": 8506818
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 203188274,
+        "cpo100": 4063765
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 76356972,
+        "cpo100": 1527139
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 281581964,
+        "cpo100": 5631639
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 177962462,
+        "cpo100": 3559249
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 134380426,
+        "cpo100": 6719021
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "clock": 1,
+      "iovec": 1
+    }
+  }
+}

@@ -1,0 +1,169 @@
+{
+  "tag": "m1-abi3",
+  "baseline": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 100000,
+        "total": 4671466,
+        "cpo100": 4671
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 100000,
+        "total": 1234863214,
+        "cpo100": 1234863
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 187484706,
+        "cpo100": 937423
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 1410801872,
+        "cpo100": 28216037
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 881120542,
+        "cpo100": 17622410
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 613043888,
+        "cpo100": 12260877
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 583859808,
+        "cpo100": 11677196
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 211371634,
+        "cpo100": 10568581
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true
+    },
+    "features": {
+      "vdso_v2": 0,
+      "clock": 0,
+      "iovec": 0
+    }
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 100000,
+        "total": 2387390,
+        "cpo100": 2387
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 100000,
+        "total": 1498602,
+        "cpo100": 1498
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 161489194,
+        "cpo100": 807445
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 792350,
+        "cpo100": 3961
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 71908604,
+        "cpo100": 359543
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 819688770,
+        "cpo100": 16393775
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 1379573126,
+        "cpo100": 27591462
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 1359024366,
+        "cpo100": 27180487
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 1403299548,
+        "cpo100": 28065990
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 587709064,
+        "cpo100": 11754181
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 378586250,
+        "cpo100": 7571725
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 613559570,
+        "cpo100": 12271191
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 396298964,
+        "cpo100": 7925979
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 218375914,
+        "cpo100": 10918795
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "clock": 1,
+      "iovec": 1
+    }
+  }
+}

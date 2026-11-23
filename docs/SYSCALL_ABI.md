@@ -62,30 +62,39 @@ missing page is never a valid state: spawn fails with `ENOMEM` instead.
 
 ```c
 struct NativeVdso {             // 120 bytes used of a 4096-byte page
-    u64 magic_version;          // 0x0000_0001_4653_5246 ("FRSF", version 1)
+    u64 magic_version;          // 0x0000_0002_4653_5246 ("FRSF", version 2)
     u32 pid;
     u32 ppid;
-    u32 uid;                    // currently 0 in the vDSO; use getuid(2)
-    u32 gid;                    // currently 0 in the vDSO; use getgid(2)
-    u64 uptime_ms;              // PIT milliseconds since boot
+    u32 uid;                    // effective uid (cred.euid)
+    u32 gid;                    // effective gid (cred.egid)
+    u64 uptime_ms;              // anchor-derived monotonic milliseconds
     u64 ticks;                  // PIT ticks since boot (HZ = 1000)
     u64 tsc_hz;                 // calibrated TSC frequency
-    u64 tsc_at_update;          // TSC snapshot at the last refresh
-    u64 _reserved[8];
+    u64 tsc_at_update;          // TSC sample paired with the two bases below
+    u64 mono_ns_at_update;      // monotonic ns at tsc_at_update
+    u64 real_ns_at_update;      // wall-clock ns at tsc_at_update
+    u64 _reserved[6];
 };
 ```
 
-Fields are written by `user::vdso_refresh()`:
+The page is filled at task creation (`user::spawn`/`exec` -> `publish_vdso`)
+and refreshed by `user::vdso_refresh()` on every context switch.  The
+nanosecond fields are PIT/RTC milliseconds scaled by 1,000,000, so they share
+the Linux ABI's time source and a ring-3 read never needs a trap.  Between
+switches the value is a snapshot (accuracy is one scheduling quantum, the
+same order as the 1 kHz PIT); `tsc_at_update`/`tsc_hz` are published for
+callers that choose to extrapolate, but `userlib` does not: under QEMU TCG a
+host preemption advances the TSC while PIT ticks are lost, so TSC
+extrapolation would run ahead of the kernel clock.  `pid`/`ppid`/`uid`/`gid`
+are fixed for the lifetime of a native task; `exec` re-publishes the page and
+version 1 pages remain readable.  New binaries fall back to
+`SYS_TICKS`/`SYS_CLOCK_GETTIME` when the magic is not version 2.
 
-* at task creation (`user::spawn` -> `publish_vdso`),
-* on every context switch (`linux::set_kernel_stack`, which runs after
-  `sched::CURRENT` is updated), and
-* on every PIT tick (1000 Hz, `idt::irq` case 0).
-
-`getpid`, `getppid` and `uptime` in `user/userlib.rs` read this page and
-validate `magic_version` first; a page with an unknown magic falls back to
-the trap syscall. `getuid`/`getgid` read the always-zero fields directly and
-`tsc_hz` reads the calibration field. The `ticks()` wrapper returns a raw
+`getpid`, `getppid`, `getuid`, `getgid`, `uptime`, `clock_monotonic_ns` and
+`clock_realtime_ns` in `user/userlib.rs` read this page and validate
+`magic_version` first; a page with an unknown magic falls back to the trap
+syscall.  `uid`/`gid` are the task's effective credentials (version 2; the
+version 1 page always carried zero).  The `ticks()` wrapper returns a raw
 ring-3 `rdtsc` (exactly the value `SYS_TICKS` returns) and only reads the
 page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 `tsc_hz` lets programs convert TSC deltas to time without `SYS_INFO`.
@@ -171,6 +180,9 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 74 | memfd_create | name, name_len, flags | fd >= 3 / negative errno |
 | 75 | mmap_fd | fd, len, prot, flags, offset | user VA / negative errno |
 | 76 | poll | `pollfd*`, nfds, timeout_ms | ready count / negative errno |
+| 77 | clock_gettime | clockid (0=realtime, 1=monotonic), `timespec*` (16 bytes) | 0 / negative errno |
+| 78 | readv | fd, `iovec*` (16 bytes each), count (max 8) | bytes / negative errno |
+| 79 | writev | fd, `iovec*` (16 bytes each), count (max 8) | bytes / negative errno |
 
 `ioctl` is one syscall (58).  It dispatches on the descriptor kind: PTY
 termios/job-control commands, `EVIOC*` for `/dev/input/event*`, the bounded
@@ -180,6 +192,16 @@ for sockets/pipes/memfds.  There is no separate device ioctl number.
 dispatches on fd kind.  Wire layouts, common structs, the capability matrix
 and non-claims are in `docs/NATIVE_IPC.md`; terminal structs and job control
 are in `docs/NATIVE_TERMINAL.md`.
+
+`clock_gettime` (77), `readv` (78) and `writev` (79) are native-table
+additions; the Linux ABI table is unchanged and Linux `readv`/`writev` (19/20)
+keep their own implementation.  Native `iovec` is `{ u64 base; u64 len; }`;
+the kernel validates every base/len against the native user window, accepts
+at most eight vectors and 1 MiB per vector.  `writev` writes each vector to
+completion unless an error occurs; `readv` stops after a short read, matching
+POSIX stream semantics.  `clock_gettime` reports the PIT/RTC millisecond
+value (the vDSO is the high-resolution path); `tv_nsec` is therefore always a
+multiple of 1,000,000.
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_NOCTTY=0x100`, `O_TRUNC=0x200`,

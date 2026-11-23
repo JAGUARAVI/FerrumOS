@@ -1,0 +1,106 @@
+{
+  "tag": "gate2",
+  "baseline": {
+    "rows": {},
+    "checks": {},
+    "features": {}
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 100000,
+        "total": 5258280,
+        "cpo100": 5258
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 100000,
+        "total": 1587588,
+        "cpo100": 1587
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 181788782,
+        "cpo100": 908943
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 752714,
+        "cpo100": 3763
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 83776254,
+        "cpo100": 418881
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 1053101396,
+        "cpo100": 21062027
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 1175414268,
+        "cpo100": 23508285
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 1174110972,
+        "cpo100": 23482219
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 1001972108,
+        "cpo100": 20039442
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 462759222,
+        "cpo100": 9255184
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 342262096,
+        "cpo100": 6845241
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 660418648,
+        "cpo100": 13208372
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 412396740,
+        "cpo100": 8247934
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 178102028,
+        "cpo100": 8905101
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "clock": 1,
+      "iovec": 1
+    }
+  }
+}

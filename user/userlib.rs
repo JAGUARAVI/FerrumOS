@@ -48,7 +48,8 @@ pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 /// kernel at `USER_BASE + 64 MiB - 4 KiB` in every native task, above the
 /// anonymous mmap window and below the hard user limit.
 pub const USER_VDSO_BASE: usize = USER_BASE as usize + 0x03FF_F000;
-pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0001_4653_5246; // "FRSF", v1
+pub const VDSO_MAGIC_V1: u64 = 0x0000_0001_4653_5246; // "FRSF", v1
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0002_4653_5246; // "FRSF", v2
 
 /// `repr(C)` mirror of `kernel/src/user.rs::Vdso`.
 #[repr(C)]
@@ -62,7 +63,9 @@ pub struct NativeVdso {
     pub ticks: u64,
     pub tsc_hz: u64,
     pub tsc_at_update: u64,
-    pub _reserved: [u64; 8],
+    pub mono_ns_at_update: u64,
+    pub real_ns_at_update: u64,
+    pub _reserved: [u64; 6],
 }
 
 #[inline(always)]
@@ -73,8 +76,8 @@ fn vdso_ptr() -> *const NativeVdso {
 #[inline(always)]
 fn vdso_present() -> bool {
     unsafe {
-        core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).magic_version))
-            == VDSO_MAGIC_VERSION
+        let m = core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).magic_version));
+        m == VDSO_MAGIC_VERSION || m == VDSO_MAGIC_V1
     }
 }
 
@@ -87,6 +90,21 @@ fn rdtsc_now() -> u64 {
              options(nostack, preserves_flags));
     }
     ((hi as u64) << 32) | lo as u64
+}
+
+/// Convert a TSC delta to nanoseconds with a quotient/remainder split, so no
+/// intermediate exceeds 64 bits and no `__udivti3` is required.  `hz` is the
+/// calibrated TSC frequency published by the vDSO.
+#[inline(always)]
+fn tsc_delta_ns(delta: u64, hz: u64) -> u64 {
+    if hz < 1000 {
+        return 0;
+    }
+    let ticks_per_ms = hz / 1000;
+    let ms = delta / ticks_per_ms;
+    let rem = delta % ticks_per_ms;
+    ms.saturating_mul(1_000_000)
+        .saturating_add(rem.saturating_mul(1_000_000) / ticks_per_ms)
 }
 
 pub const O_RDONLY: usize = 0;
@@ -326,9 +344,7 @@ pub fn exit(code: usize) -> ! {
 pub fn getpid() -> isize {
     let p = vdso_ptr();
     unsafe {
-        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_VERSION
-        {
+        if vdso_present() {
             core::ptr::read_volatile(core::ptr::addr_of!((*p).pid)) as isize
         } else {
             syscall0(SYS_GETPID)
@@ -339,9 +355,7 @@ pub fn getpid() -> isize {
 pub fn getppid() -> isize {
     let p = vdso_ptr();
     unsafe {
-        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_VERSION
-        {
+        if vdso_present() {
             core::ptr::read_volatile(core::ptr::addr_of!((*p).ppid)) as isize
         } else {
             syscall0(SYS_GETPPID)
@@ -349,8 +363,9 @@ pub fn getppid() -> isize {
     }
 }
 
-/// Effective uid/gid as published in the native vDSO.  FerrumOS has no user
-/// database yet; both are 0, matching the native `ps` notion of user tasks.
+/// Effective uid/gid as published in the native vDSO.  Version 2 publishes
+/// the task's real credential (`cred.euid`/`cred.egid`), so a native task
+/// created by a privileged context sees the same values as the Linux ABI.
 pub fn getuid() -> u32 {
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).uid)) }
 }
@@ -383,9 +398,10 @@ pub fn sleep(ms: u64) -> isize {
 pub fn uptime() -> u64 {
     let p = vdso_ptr();
     unsafe {
-        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_VERSION
-        {
+        let magic = core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version));
+        if magic == VDSO_MAGIC_VERSION {
+            clock_monotonic_ns() / 1_000_000
+        } else if magic == VDSO_MAGIC_V1 {
             core::ptr::read_volatile(core::ptr::addr_of!((*p).uptime_ms))
         } else {
             let v = syscall0(SYS_UPTIME);
@@ -396,6 +412,116 @@ pub fn uptime() -> u64 {
             }
         }
     }
+}
+
+/// Monotonic nanoseconds since boot, read entirely in ring 3 from the vDSO.
+/// The kernel refreshes the PIT-derived value on every context switch, so a
+/// reader gets the same time base as `SYS_CLOCK_GETTIME` without a trap.
+/// Falls back to `SYS_TICKS` plus the published TSC frequency on a kernel
+/// without the v2 page.
+pub fn clock_monotonic_ns() -> u64 {
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
+            == VDSO_MAGIC_VERSION
+        {
+            return core::ptr::read_volatile(core::ptr::addr_of!((*p).mono_ns_at_update));
+        }
+        let hz = core::ptr::read_volatile(core::ptr::addr_of!((*p).tsc_hz));
+        tsc_delta_ns(syscall0(SYS_TICKS) as u64, hz)
+    }
+}
+
+/// Wall-clock nanoseconds since the Unix epoch.  The vDSO publishes the
+/// RTC-backed PIT/RTC pair; `SYS_CLOCK_GETTIME(CLOCK_REALTIME)` is the
+/// fallback on kernels without v2.
+pub fn clock_realtime_ns() -> u64 {
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
+            == VDSO_MAGIC_VERSION
+        {
+            return core::ptr::read_volatile(core::ptr::addr_of!((*p).real_ns_at_update));
+        }
+    }
+    let mut ts = Timespec::zeroed();
+    if clock_gettime(CLOCK_REALTIME, &mut ts) == 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+/// Native `clock_gettime`.  Returns 0 or a negative native errno.
+pub fn clock_gettime(clockid: usize, ts: &mut Timespec) -> isize {
+    unsafe { syscall2(SYS_CLOCK_GETTIME, clockid, ts as *mut Timespec as usize) }
+}
+
+/// Batched scatter read.  On a kernel without `SYS_READV` this falls back to
+/// the same sequence of `SYS_READ` calls, so the wrapper is safe to use with
+/// an older kernel.
+pub fn readv(fd: usize, iov: &[Iovec]) -> isize {
+    let r = unsafe { syscall3(SYS_READV, fd, iov.as_ptr() as usize, iov.len()) };
+    if r != ENOSYS {
+        return r;
+    }
+    let mut total = 0isize;
+    for iv in iov {
+        if iv.len == 0 {
+            continue;
+        }
+        let mut done = 0usize;
+        while done < iv.len {
+            let buf = unsafe {
+                core::slice::from_raw_parts_mut((iv.base + done) as *mut u8, iv.len - done)
+            };
+            let n = read(fd, buf);
+            if n < 0 {
+                return if total > 0 { total } else { n };
+            }
+            total = total.saturating_add(n);
+            if n == 0 || (n as usize) < iv.len - done {
+                return total;
+            }
+            done += n as usize;
+        }
+    }
+    total
+}
+
+/// Batched scatter write.  On a kernel without `SYS_WRITEV` this falls back
+/// to one `SYS_WRITE` per iovec and keeps writing each iovec to completion.
+pub fn writev(fd: usize, iov: &[Iovec]) -> isize {
+    let r = unsafe { syscall3(SYS_WRITEV, fd, iov.as_ptr() as usize, iov.len()) };
+    if r != ENOSYS {
+        return r;
+    }
+    let mut total = 0isize;
+    for iv in iov {
+        let mut done = 0usize;
+        while done < iv.len {
+            let buf = unsafe {
+                core::slice::from_raw_parts((iv.base + done) as *const u8, iv.len - done)
+            };
+            let n = write_raw(fd, buf);
+            if n < 0 {
+                return if total > 0 { total } else { n };
+            }
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n);
+            done += n as usize;
+        }
+    }
+    total
+}
+
+#[inline(always)]
+fn write_raw(fd: usize, buf: &[u8]) -> isize {
+    unsafe { syscall3(SYS_WRITE, fd, buf.as_ptr() as usize, buf.len()) }
 }
 
 /// Raw TSC, exactly the value `SYS_TICKS` returns, but read in ring 3: no
@@ -1939,6 +2065,45 @@ pub const SYS_RECVMSG: usize = 73;
 pub const SYS_MEMFD_CREATE: usize = 74;
 pub const SYS_MMAP_FD: usize = 75;
 pub const SYS_POLL: usize = 76;
+/// `clock_gettime(clockid, struct Timespec*)`; added in native ABI M1.
+pub const SYS_CLOCK_GETTIME: usize = 77;
+/// `readv(fd, struct Iovec*, count)`; added in native ABI M1.
+pub const SYS_READV: usize = 78;
+/// `writev(fd, struct Iovec*, count)`; added in native ABI M1.
+pub const SYS_WRITEV: usize = 79;
+
+pub const CLOCK_REALTIME: usize = 0;
+pub const CLOCK_MONOTONIC: usize = 1;
+/// Maximum iovec count accepted by `SYS_READV`/`SYS_WRITEV`.
+pub const NATIVE_IOV_MAX: usize = 8;
+
+/// `struct timespec` for `SYS_CLOCK_GETTIME`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+impl Timespec {
+    pub const fn zeroed() -> Self {
+        Timespec { tv_sec: 0, tv_nsec: 0 }
+    }
+}
+
+/// Scatter/gather element, layout-compatible with Linux `struct iovec`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Iovec {
+    pub base: usize,
+    pub len: usize,
+}
+
+impl Iovec {
+    pub const fn new(base: usize, len: usize) -> Self {
+        Iovec { base, len }
+    }
+}
 
 pub const AF_UNIX: u16 = 1;
 pub const SOCK_SEQPACKET: usize = 5;

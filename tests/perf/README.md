@@ -83,6 +83,14 @@ reports whether PCID/INVPCID are available; on QEMU TCG they are not and the
 `pcid` rows execute the flush fallback.  The x87 row is self-checking and
 prints `fpu state: FAIL` if a saved value was lost or crossed tasks.
 
+## Native ABI M1 gate (`tests/abi/`)
+
+`tests/abi/abi_perf_test.py` injects `native_abi_probe.rs` and checks the
+vDSO v2 clock/uid/gid and `SYS_READV`/`SYS_WRITEV` correctness plus the
+within-boot performance ratios.  `make test-abi-perf` runs the gate; set
+`BASE_KERNEL=/path/to/pre-m1/kernel.bin` to also boot the baseline and print
+the before/after table.  See `docs/NATIVE_API_PERF.md`.
+
 ## Files
 
 * `linux_abi_bench.c` - Linux side of the standard suite; raw `syscall`

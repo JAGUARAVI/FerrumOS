@@ -28,10 +28,18 @@ pub const EXEC_MAX_STRING_LEN: usize = 4096;
 /// it.  The `syscall`/`int 0x80` fast wrappers in `user/userlib.rs`
 /// read pid/ppid/uptime from here without trapping.
 pub const USER_VDSO_BASE: u64 = USER_BASE + 0x03FF_F000;
-pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0001_4653_5246; // "FRSF", version 1
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0002_4653_5246; // "FRSF", version 2
 
 /// Layout shared with `user/userlib.rs` (`NativeVdso`).  Keep the two
 /// definitions and `docs/SYSCALL_ABI.md` in sync.
+///
+/// Version 2 publishes the real effective uid/gid and the PIT/RTC clock in
+/// nanoseconds.  The nanosecond fields are refreshed with `uptime_ms` on
+/// every context switch (the PIT is the time source the Linux ABI also uses),
+/// so a ring-3 read never needs a trap.  A TSC anchor is published for
+/// callers that want sub-tick extrapolation, but the kernel does not require
+/// it: TCG host preemption advances the TSC while PIT ticks are lost, so the
+/// PIT pair is the authoritative value for both ABIs.
 #[repr(C)]
 pub struct Vdso {
     pub magic_version: u64,
@@ -43,31 +51,36 @@ pub struct Vdso {
     pub ticks: u64,
     pub tsc_hz: u64,
     pub tsc_at_update: u64,
-    pub _reserved: [u64; 8],
+    pub mono_ns_at_update: u64,
+    pub real_ns_at_update: u64,
+    pub _reserved: [u64; 6],
 }
 
-unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32) {
+unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) {
     // `pa` is a physical page reached through the kernel identity map, so it
     // is writable even though the user PTE is read-only (CR0.WP applies to
     // the PTE actually used, and the user mapping is a different one).
     let v = pa as *mut Vdso;
+    let mono_ms = crate::pit::uptime_ms();
     (*v).magic_version = VDSO_MAGIC_VERSION;
     (*v).pid = pid;
     (*v).ppid = ppid;
-    (*v).uid = 0;
-    (*v).gid = 0;
-    (*v).uptime_ms = crate::pit::uptime_ms();
+    (*v).uid = uid;
+    (*v).gid = gid;
+    (*v).uptime_ms = mono_ms;
     (*v).ticks = crate::pit::ticks();
     (*v).tsc_hz = crate::pit::tsc_hz();
     (*v).tsc_at_update = crate::cpu::read_tsc();
+    (*v).mono_ns_at_update = mono_ms.saturating_mul(1_000_000);
+    (*v).real_ns_at_update = crate::rtc::unix_ms().saturating_mul(1_000_000);
     for r in (*v)._reserved.iter_mut() {
         *r = 0;
     }
 }
 
 /// Refresh the current native task's vDSO fields.  Called from the context
-/// switch path and from the PIT tick so `uptime` and `ticks` never need a
-/// trap.  No-op for kernel and Linux tasks.
+/// switch path (`linux::set_kernel_stack`, after `sched::CURRENT` is
+/// updated); no-op for kernel and Linux tasks.
 ///
 /// The physical page is resolved from the task's own page tables on every
 /// refresh instead of caching it in a per-pid array: a pid slot can be reused
@@ -79,7 +92,13 @@ pub fn vdso_refresh() {
             return;
         }
         if let Some(pa) = vmm::translate((*t).pml4, USER_VDSO_BASE) {
-            vdso_fill(pa & !0xfff, (*t).id, (*t).parent);
+            vdso_fill(
+                pa & !0xfff,
+                (*t).id,
+                (*t).parent,
+                (*t).cred.euid,
+                (*t).cred.egid,
+            );
         }
     }
 }
@@ -98,7 +117,11 @@ unsafe fn map_vdso(pml4: u64) -> Result<u64, i32> {
 /// zero and the userlib wrappers fall back to the trap syscall until the
 /// next refresh writes the real values.
 unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
-    vdso_fill(pa, pid, ppid);
+    let (uid, gid) = match sched::task_mut(pid) {
+        Some(t) => ((*t).cred.euid, (*t).cred.egid),
+        None => (0, 0),
+    };
+    vdso_fill(pa, pid, ppid, uid, gid);
 }
 
 pub const EFAULT: i32 = -5;

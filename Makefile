@@ -103,7 +103,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf
 
 # ---- primary targets -----------------------------------------------------
 
@@ -567,6 +567,15 @@ bench-pipe: $(BIOS_IMG)
 	@set -eu; python3 tests/perf/pipe_waitq_bench.py --runs 3 --lat 500 \
 	    --thr 4194304 --no-build --tag latest
 
+# Native ABI M1: vDSO v2 clock + SYS_READV/SYS_WRITEV correctness and
+# matched before/after probe.  Set BASE_KERNEL=/path/to/pre-m1/kernel.bin to
+# also boot the baseline and print the two-kernel table.
+test-abi-perf: $(BIOS_IMG) $(FS_IMG) hostfs
+	@echo "== native ABI M1: vDSO clock + readv/writev (BIOS, TCG)"
+	@set -eu; python3 tests/abi/abi_perf_test.py --no-build \
+	    --tag $${ABI_PERF_TAG:-current} \
+	    $(if $(BASE_KERNEL),--baseline-kernel $(BASE_KERNEL))
+
 test-net: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/net_test.py \
@@ -901,6 +910,7 @@ help:
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
+	@echo "  make test-abi-perf native ABI M1: vDSO clock + readv/writev (BIOS)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
 	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
 	@echo "  make bench-pipe    3x interleaved pipe latency/throughput benchmark"

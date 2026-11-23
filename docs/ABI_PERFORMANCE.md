@@ -42,6 +42,32 @@ Two generations are documented:
 * We do **not** claim native is globally faster than Linux. The measured
   claims are the rows above, under TCG.
 
+## Native API M1 (vDSO v2 clock + readv/writev)
+
+A follow-up native-only milestone added `SYS_CLOCK_GETTIME` (77),
+`SYS_READV` (78), `SYS_WRITEV` (79) and a version-2 vDSO page.  The vDSO
+publishes the real effective uid/gid and PIT/RTC nanoseconds, refreshed on
+the existing context-switch path; `userlib` reads them with no trap.  The
+Linux ABI table and dispatch are untouched.
+
+Controlled evidence is the same-boot probe in `tests/abi/` (one binary run
+on a pre-M1 kernel and the candidate kernel, minimum of two executions).
+Across three candidate boots (`m1-abi3`, `gate2`, `final`):
+
+* trap `clock_gettime` / vDSO clock: **0.759-1.124 on the baseline kernel**
+  (the new call is `ENOSYS` and the wrapper falls back to a trap) versus
+  **48.7-538.8 on the candidate kernel**; the ring-3 clock itself was
+  15-46 cycles/op versus thousands for the trap.
+* 8 scalar writes / `writev`(8) on a memfd: **1.352-2.661x**; the matched
+  reads are **1.548-1.601x**.  The wide range is host-induced trap cost, not
+  an unstable ring-3 value.
+* The 4x64 B pipe rows are not a claim: pipe wakeup bookkeeping dominates
+  the saved traps and the ratio moved 0.59-1.41 across boots.
+
+The full table, TCG caveats, ranked backlog and non-goals are in
+`docs/NATIVE_API_PERF.md`.  `make test-abi-perf` runs the correctness and
+performance gate; set `BASE_KERNEL=` to include the before/after table.
+
 ## A17 changes
 
 1. **Dedicated `int 0x80` trap entry** (`kernel/src/isr.s`, `syscall.rs`).
@@ -66,7 +92,9 @@ Two generations are documented:
    on every context switch and on every PIT tick (1 kHz). `getpid`,
    `getppid`, `uptime` check the magic and fall back to the trap syscall;
    `getuid`, `getgid` and `tsc_hz` read their compiled-in/zero-initialised
-   fields directly (`uid`/`gid` are always 0, `tsc_hz` is 0 before
+   fields directly (`uid`/`gid` are always 0 in the A17 page; native API M1
+   later added a version-2 page with the real effective ids, see above, and
+   `tsc_hz` is 0 before
    calibration). `ticks` validates the page and returns a
    raw ring-3 `rdtsc`, exactly the value `SYS_TICKS` produces. The page layout
    and VA reservation are specified in `docs/SYSCALL_ABI.md`.
