@@ -330,8 +330,10 @@ The user's explicit steering for this repository:
   write/truncate/create/mkdir/rename/unlink/rmdir, strict writable mount
   validation, a power-cut matrix, `ffs2snap create|list|delete`, read-only
   `mount ffs2 ata1s@NAME /mnt/snap ro` with generation pinning; see
-  `docs/FFS2_KERNEL.md`. Permissions/ACLs, hard links/symlinks, fallocate,
-  mmap, rollback/writable snapshots and kernel fsck repair are **not**
+  `docs/FFS2_KERNEL.md`. Xattrs and POSIX ACL storage/inheritance are
+  implemented (A118); hard links/symlinks work. Access-ACL enforcement in
+  every VFS check, quotas, LSM labels, fallocate, rollback/writable snapshots
+  and kernel fsck repair remain incomplete.
   implemented.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
