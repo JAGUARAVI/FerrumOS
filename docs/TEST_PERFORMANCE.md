@@ -64,3 +64,36 @@ QEMU_SLOTS=4 make test-linux
 # Debug one guest without admission:
 QEMU_NO_SLOT=1 make test-desktop
 ```
+
+### 4. Seed expensive build artifacts into new worktrees
+
+`tools/worktree-seed.sh DEST` copies `build/boa`, `build/tls`,
+`build/diskbin`, `ffs2/target` and `hostfs/target` from the main tree into a
+fresh worktree.  This removes the 3-5 minute vendored-engine/tool rebuild that
+every parallel stream otherwise pays before its first test.  The kernel and
+userland are deliberately not copied; they are rebuilt from the branch.
+`--images` also copies the base disk images, only for branches that do not
+change the kernel/loaders/userland.
+
+### 5. Measured TCG translation-cache effect
+
+Single BIOS boot to `ferrum:/#` on the same host, same image, under the same
+load:
+
+| TCG `tb-size` | boot-to-shell |
+| --- | ---: |
+| 32 MiB (QEMU default) | 26.38 s |
+| 256 MiB | **18.47 s** |
+
+That is the accelerator added by `tools/qemu-slots/qemu-system-x86_64`.
+
+### 6. Remaining ideas (not yet implemented)
+
+- Virtio-console for test control, with the 16550 path as fallback.  This is
+  the right fix for the per-byte echo bottleneck and is a real OS driver, not
+  a test shortcut.
+- Prebuilt base image + `cp --reflink=auto` overlays for every harness (some
+  harnesses still call `shutil.copyfile`, which expands sparse images).
+- `-nodefaults` and smaller RAM for serial-only boots, after verifying the
+  BIOS/VBE and IDE/AHCI paths still work.
+- Batch several probe programs into one guest boot where the suite allows it.

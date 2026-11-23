@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Seed a fresh FerrumOS worktree with expensive prebuilt artifacts.
+#
+# Every worker worktree otherwise rebuilds Boa (~2-3 min), rustls/TLS (~1 min)
+# and the FFS2 host tools (~1 min) before it can run a single test.  These
+# artifacts are branch-independent enough to copy; the kernel and userland
+# binaries are not, so they are rebuilt from the worktree's own sources.
+#
+# Usage:
+#   tools/worktree-seed.sh /tmp/ferrum-newbranch
+#   tools/worktree-seed.sh /tmp/ferrum-newbranch --images
+#
+# --images also copies the current base images.  Only use it when the branch
+# does not change the kernel, loaders or userland: make sees a copied image as
+# newer than an older kernel and may skip rebuilding it.
+set -euo pipefail
+
+DEST=${1:?usage: tools/worktree-seed.sh DEST [--images]}
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+SRC=${SRC:-$HERE}
+IMAGES=0
+[ "${2:-}" = "--images" ] && IMAGES=1
+
+[ -d "$DEST" ] || { echo "seed: $DEST does not exist" >&2; exit 1; }
+
+copy_tree() {
+    local rel=$1
+    [ -e "$SRC/$rel" ] || return 0
+    mkdir -p "$DEST/$(dirname "$rel")"
+    rm -rf "$DEST/$rel"
+    cp -a --reflink=auto "$SRC/$rel" "$DEST/$rel" 2>/dev/null \
+        || cp -a "$SRC/$rel" "$DEST/$rel"
+    echo "seed: $rel"
+}
+
+# Expensive, branch-shaped-but-reusable dependencies.
+copy_tree build/boa
+copy_tree build/tls
+copy_tree build/diskbin
+copy_tree ffs2/target
+copy_tree hostfs/target
+
+if [ "$IMAGES" = 1 ]; then
+    for rel in build/ferrumfs.img build/ferrum-bios.img build/ferrum-uefi.img build/efi-fat.img; do
+        copy_tree "$rel"
+    done
+    echo "seed: images copied; rebuild if this branch changes the kernel/userland"
+fi
+
+echo "seed: done ($DEST from $SRC)"
