@@ -231,11 +231,12 @@ reports but are part of the verified baseline.
 
 ## Merge queue (2026-11-23, main `feb847e4`)
 
-1. Current main: `make test` **36/36 BIOS+UEFI** and `verify` **21/21 both**
-   PASS on `6815c895`; `test-desktop` PASS with a saved `termok` row.
-   `test-shelljobs`/`test-linux` must be rerun once host load drops; their last
-   attempt died at QEMU launch (`serial socket did not appear`), not on a
-   kernel assertion.
+1. Current main after A127: the post-merge kernel built at 22:12 and a
+   serial `make -j1 image` + `verify` are **21/21 both** images.  `make test`
+   and `test-linux` post-A127 are the remaining gates; the earlier
+   `test-shelljobs`/`test-linux` failures were QEMU-launch/slot timeouts, not
+   kernel assertions.  Build images serially: `make -j2` can race the ESP and
+   BIOS/UEFI steps and produce the `kernel overlaps the ESP` verify failure.
 2. `perf2`: rebased clean; `test-nativeapi`, `test-nativeabi`, `test` and
    `verify` PASS; `test-abi-perf` needs a dedicated-slot rerun (it timed out
    at the abi-probe command under load).
@@ -280,7 +281,7 @@ reports but are part of the verified baseline.
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; post-A127 rerun + V1 host-blocked |
 | ATA PIO string I/O | `atafast` / `/tmp/ferrum-atafast` | `rep insw/outsw` per sector | `test-fs`, `test`, `verify`; direct V0 load bottleneck |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
-| security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-merge `test-linux`, `test`, `verify` |
+| security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
 | package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |

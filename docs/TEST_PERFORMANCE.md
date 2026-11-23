@@ -97,3 +97,8 @@ That is the accelerator added by `tools/qemu-slots/qemu-system-x86_64`.
 - `-nodefaults` and smaller RAM for serial-only boots, after verifying the
   BIOS/VBE and IDE/AHCI paths still work.
 - Batch several probe programs into one guest boot where the suite allows it.
+- Build the BIOS/UEFI images serially (`make -j1 image` or plain `make`).
+  `make -j2` can interleave the ESP and disk-image steps; the resulting
+  `ferrum-bios.img` fails `make verify` with `kernel overlaps the ESP` and
+  `kernel bytes at LBA 128 differ`.  A serial rebuild restores 21/21.  The
+  kernel itself can still be built with `-j2`; serialize the image targets.
