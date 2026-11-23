@@ -187,9 +187,9 @@ The user's explicit steering for this repository:
   PTY/job-control are implemented; strict seccomp with classic-BPF filters,
   `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4 toolkit
   windows and a bounded file-backed page cache are implemented; X11 and
-  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` and profile/NSS
-  initialization now pass on BIOS and UEFI ATA; no Firefox page, window or
-  Zen run is claimed. Current blockers are headless `gfxtest`/gdk-pixbuf and
+  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on BIOS and
+  UEFI ATA and Firefox writes a profile; the NSS SQL DB is staged and
+  queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven. Current blockers are headless `gfxtest`/gdk-pixbuf and
   content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
