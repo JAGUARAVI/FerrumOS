@@ -1349,12 +1349,12 @@ pub unsafe fn create_user(
         };
         let t = init_task(slot, name, priority, quantum, parent, true);
         // Native children inherit their parent's process group and session.
-        // Linux spawn overrides these with a fresh session while interrupts
-        // are disabled; this branch is what makes `setsid` usable by a native
-        // shell child (a fresh slot is otherwise its own group leader).
+        // Preserve a zero pgid instead of forcing the child to be a group
+        // leader: `setsid()` fails with EPERM for a group leader, which made
+        // a desktop-spawned `sh -i` stop on its first tty read.
         if let Some(p) = task_mut(parent) {
             if (*p).abi == 0 {
-                (*t).pgid = if (*p).pgid != 0 { (*p).pgid } else { slot as u32 };
+                (*t).pgid = (*p).pgid;
                 (*t).session = (*p).session;
             }
         }

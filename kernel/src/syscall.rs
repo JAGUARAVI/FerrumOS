@@ -1690,9 +1690,24 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         Err(e) => return e as i64,
     };
     let parent = sched::current_pid();
+    // Create the child and install its stdio as one non-preemptible step.
+    // `create_user` enqueues a READY task immediately; without this gate the
+    // child can run before `install_child_std` and see the parent's serial
+    // descriptors instead of the PTY (observed as a silent `sh -i` terminal).
+    // Native ring-3 tasks are BSP-pinned, so disabling interrupts on the BSP
+    // is sufficient to keep the child from being scheduled here.
+    let ints = crate::cpu::interrupts_enabled();
+    if ints {
+        crate::cpu::cli();
+    }
     let pid = match user::spawn_env(path, &av, &ev, parent) {
         Ok(p) => p,
-        Err(e) => return e as i64,
+        Err(e) => {
+            if ints {
+                crate::cpu::sti();
+            }
+            return e as i64;
+        }
     };
     {
         let parent_task = sched::current();
@@ -1707,10 +1722,16 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
     ] {
         if src >= 0 {
             if let Err(e) = install_child_std(pid, src, dst) {
+                if ints {
+                    crate::cpu::sti();
+                }
                 sched::kill(pid, 125);
                 return e;
             }
         }
+    }
+    if ints {
+        crate::cpu::sti();
     }
     pid as i64
 }
