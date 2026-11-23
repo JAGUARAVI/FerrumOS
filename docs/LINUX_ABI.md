@@ -584,11 +584,13 @@ change that. The measured dependency and syscall evidence in
   pages with COW/REF/cache accounting; shared-file cache pages and memfd
   mapping refcounts are released at address-space teardown. Threads, real futex,
   descriptor passing, fork/vfork, execve (including PIE through ld.so),
-  wait4, basic signals, pipes/dup/sendfile, poll, epoll, eventfd, timerfd,
-  `signalfd`, `openat2`, `clone3` and `pidfd_getfd` now work. There is still
-  no tty job control or termios signal delivery, no `EPOLLEXCLUSIVE` (the
-  polling core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter
-  exclusive wakeups), no rusage/waitid, and no file locks.
+  wait4, waitid, basic signals, pipes/dup/sendfile, poll, epoll, eventfd,
+  timerfd, `signalfd`, `openat2`, `clone3`, `pidfd_getfd`, file locks and
+  TTY job control now work (see `make test-ptyjob`, `test-threads` and
+  `tests/linux/lock_probe.c`). `EPOLLEXCLUSIVE` is still refused (the polling
+  core supports `EPOLLET`/`EPOLLONESHOT` but not cross-waiter exclusive
+  wakeups), and the syscall gaps above (seccomp BPF, namespaces, POSIX timers,
+  full signal siginfo, page cache) remain real blockers for Firefox/GTK.
 
 Running the real Firefox binary therefore requires a much wider syscall/VM
 layer (anonymous demand paging, COW fork and a bounded demand-paged file
@@ -599,6 +601,163 @@ into a filesystem large enough. FFS2 supports files over 256 MiB but the
 default `/disk` is 384 MiB; the 331 MiB Firefox bundle plus ~47.5 MiB of
 system libraries does not leave room for normal OS data, so storage sizing
 remains a real constraint. None of that is claimed here.
+
+## Syscall coverage audit (linuxabi3, 2026-11)
+
+`tests/linux/syscall-matrix.tsv` is the complete, generated matrix of every
+number in `kernel/src/linux_abi/numbers.rs` (379 rows) against the live
+dispatch in `kernel/src/linux.rs` and the direct probe references in
+`tests/linux/*.c`.  Regenerate it with:
+
+```sh
+python3 tests/linux/syscall_matrix.py           # rewrite the TSV
+python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
+```
+
+Summary at the time of this audit: **186 numbers live**, **193 ENOSYS**, 97
+numbers referenced by a probe (raw `SYS_*` or the matching libc wrapper in
+`tests/linux/*.c`), and 100 numbers in the host headless Firefox checklist
+(`tests/linux/required-syscalls.txt`).  Five checklist calls
+were still absent after this milestone: `getpriority`, `setpriority`,
+`sendmmsg`, `quotactl` and `unshare`.  Do not read the 186 as "Linux ABI
+complete": the live column includes intentional subsets (see the `notes`
+column) and some numbers are absent by design (modules, BPF, namespaces,
+io_uring, quotas, NUMA policy, ...).  The matrix is the authority; this prose
+only highlights the browser/toolkit-relevant pieces.
+
+### Calls added/corrected in this milestone
+
+All of these are in `kernel/src/linux.rs` with probes in
+`tests/linux/abi_gap_probe.c`; `make test-linux` asserts both the positive and
+the negative cases.
+
+* **`rseq(334)`** — `long rseq(struct rseq *area, uint32_t len, int flags,
+  uint32_t sig)`.  Registration accepts `flags == 0`, `32 <= len <= 4096`, a
+  32-byte aligned user pointer below `0x8000_0000_0000`, and writes
+  `cpu_id_start = cpu_id = 0` (Linux ring-3 tasks are BSP-pinned to CPU 0).
+  Unregistration accepts `RSEQ_FLAG_UNREGISTER` with either the legacy
+  `(NULL, 0)` form or the registered `(area, len)` form and returns `EINVAL`
+  for an unregistered task, a wrong area/length, a misaligned pointer, a short
+  length or unknown flags.  A second registration replaces the first (Linux
+  returns `EBUSY`; glibc registers once per thread, so this is not observable
+  to it).  There is no restartable-sequence handler, no `rseq_cs` preemption
+  abort and no migration update; if Linux tasks ever become migratable this
+  call must update `cpu_id` on context switch or revert to `ENOSYS`.
+  A plain `fork` child inherits the parent's registration (pointer into the
+  COW image, CPU 0); a `CLONE_VM` thread/vfork child and `execve` clear it,
+  matching Linux.  glibc 2.35+ uses the call for `sched_getcpu()`.
+* **`epoll_pwait2(441)`** — `int epoll_pwait2(int epfd, struct epoll_event
+  *events, int maxevents, const struct timespec *timeout, const sigset_t
+  *sigmask)`.  A NULL timeout means "infinite" but the polling core caps it at
+  600,000 ticks (10 minutes).  `tv_sec < 0`, `tv_nsec < 0` and `tv_nsec >=
+  1e9` are `EINVAL`; sub-millisecond timeouts round up to one tick; a bad
+  timeout pointer is `EFAULT`.  The sigmask is accepted and ignored, exactly
+  like the existing `epoll_pwait`; pending signals are checked between polls.
+* **`faccessat2(439)`** — `int faccessat2(int dirfd, const char *path, int
+  mode, int flags)`.  Supports `AT_EACCESS` (effective uid/gid),
+  `AT_SYMLINK_NOFOLLOW` (checks the link itself) and `AT_EMPTY_PATH` (empty
+  path plus a real file descriptor).  `mode` bits outside 0..7 and unknown
+  flags are `EINVAL`; an empty path without `AT_EMPTY_PATH` is `ENOENT`.
+  The legacy `faccessat(269)` ignores the fourth register (Linux's
+  three-argument ABI) and uses real IDs; `access(21)` was also corrected to
+  use real IDs instead of the VFS fsuid.  Devfs/PTY paths remain always
+  accessible.
+* **`fchmodat2(452)`** — `int fchmodat2(int dirfd, const char *path, mode_t
+  mode, int flags)`.  Supports flags 0, `AT_SYMLINK_NOFOLLOW` and
+  `AT_EMPTY_PATH`; unknown flags are `EINVAL`.  Chmod on a symlink itself
+  returns `EOPNOTSUPP` (VFS symlink modes are immutable); `AT_EMPTY_PATH`
+  operates on the descriptor's node.  The legacy `fchmodat(268)` ignores the
+  fourth register, matching Linux.  glibc 2.39 uses `fchmodat2` for
+  `fchmodat(..., AT_SYMLINK_NOFOLLOW)`.
+* **`sched_setparam(142)`, `sched_getparam(143)`, `sched_setscheduler(144)`,
+  `sched_getscheduler(145)`** — `struct sched_param` is the 4-byte
+  `sched_priority` field.  FerrumOS implements only `SCHED_OTHER` (0) with
+  priority 0.  `sched_setscheduler` with FIFO/RR/BATCH/IDLE/DEADLINE returns
+  `EPERM` (the unprivileged-Linux result for RT), an unknown policy returns
+  `EINVAL`, and a non-zero SCHED_OTHER priority is `EINVAL`.  The `pid`
+  argument may be 0 or any TID/TGID in the caller's thread group; other live
+  pids are outside this kernel's scheduling-control scope and report `ESRCH`,
+  negative pids `EINVAL`, and a NULL `sched_param` `EFAULT`.  `sched_getparam`
+  and `sched_getscheduler` are on the host Firefox checklist.  There is no
+  nice weighting: `getpriority`/`setpriority` remain ENOSYS rather than
+  pretending to apply a value the scheduler does not honor.
+
+### Meaningful remaining gaps for GTK / Firefox / toolkits
+
+The browser stack does not run, so none of this is a Firefox parity claim.
+Ordered by what blocks real applications first:
+
+1. **seccomp BPF filters** — only `SECCOMP_SET_MODE_STRICT` and
+   `PR_SET_NO_NEW_PRIVS` exist; `SECCOMP_SET_MODE_FILTER` is refused.  Firefox
+   and Chromium content sandboxes need the BPF verifier and per-task filter
+   chains.
+2. **Namespaces / sandbox filesystem API** — `unshare`, `setns`, `mount`,
+   `umount2`, `open_tree`, `move_mount`, `fsopen`/`fsconfig`/`fsmount` are
+   ENOSYS.  There is no mount namespace or user namespace to build a sandbox
+   in, and no `pivot_root`/`chroot`.
+3. **Page cache and file-backed mmap maturity** — large libxul/GTK libraries
+   need a file-backed page cache, reclaim and MAP_SHARED writeback.  This
+   branch deliberately did not touch `mmap`/VMA/page-cache code; that work is
+   active in other worktrees.  `memfd` seals, `memfd_secret` and
+   `MADV_HUGEPAGE`/`MADV_COLLAPSE` are absent.
+4. **Signals** — basic signals, signalfd and SIGCHLD siginfo work, but
+   `rt_sigtimedwait`, `rt_sigsuspend`, `rt_sigpending`, `rt_sigqueueinfo`,
+   `rt_tgsigqueueinfo` and full 128-byte `siginfo` payloads are ENOSYS/partial.
+   Firefox's crash reporter and some GLib paths probe these.
+5. **POSIX timers** — `timer_create`/`timer_settime`/`timer_gettime`/
+   `timer_getoverrun`/`timer_delete` are absent; `timerfd` is the supported
+   interface.  `alarm`, `getitimer` and `setitimer` are also absent.
+6. **Async/zero-copy file and socket calls** — `splice`, `tee`, `vmsplice`,
+   `copy_file_range`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, `sendmmsg` and
+   `recvmmsg` are absent.  glibc and GLib usually fall back, but large file
+   copies and DNS batching lose their fast paths.
+7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`,
+   `ptrace`, `kcmp`, `perf_event_open`, `pidfd` thread-specific semantics
+   (`PIDFD_THREAD`), `process_madvise` and `process_mrelease` are absent.
+8. **io_uring** — setup/enter/register are ENOSYS.  Nothing in glibc/GTK
+   requires it, but modern servers and some runtimes probe it.
+9. **futex extensions** — legacy futex WAIT/WAKE/BITSET/REQUEUE/CMP_REQUEUE
+   work; `futex_waitv`, `futex_wake`, `futex_wait`, `futex_requeue`, PI and
+   robust-list handling are absent (`set_robust_list` succeeds as a no-op).
+10. **Scheduling/NUMA** — `sched_setattr`/`sched_getattr`, RT policies, nice
+    weighting, `mbind`, `set_mempolicy`, `get_mempolicy`, `move_pages` and
+    `migrate_pages` are absent.  CPU affinity is accepted but ring-3 tasks are
+    pinned to CPU 0.
+11. **Filesystem metadata** — no xattrs (`setxattr` family, `*xattrat`), ACLs,
+    quotas, `name_to_handle_at`, `open_by_handle_at`, `cachestat`, or
+    `readahead`; `statx` returns basic stats without btime/mount-id/DIO
+    alignment.  `truncate` (the path-based call) and `creat` are absent even
+    though `ftruncate`/`open(O_TRUNC)` work; glibc/coreutils normally avoid
+    them.
+12. **Security/VM hardening** — no KPTI, no ASLR (ELF images and mmap arenas
+    are deterministic), no `landlock`, no `memfd_secret`, no protection keys
+    (`pkey_*`), no `mseal`, no CET shadow stacks (`map_shadow_stack`),
+    no `userfaultfd`.
+13. **Device/GPU surface** — `ioctl` is a driver-specific subset (console,
+    PTY, evdev, DRM/KMS, audio) and does not cover the full DRM/GBM/EGL ioctl
+    range; there is no `/dev/dri` render-node parity claim.
+14. **Networking** — the e1000 path is IPv4 with IPv6 loopback only; there is
+    no external IPv6/NDP, VLAN or link-state event surface, and no `sendmmsg`
+    batching.
+15. **Bounded kernel tables** — `eventfd` and `timerfd` each have 8 slots and
+    `epoll` now has 32 (raised from 4 during this milestone because the ABI
+    suite legitimately exhausted it).  Closing a descriptor does not yet
+    return the slot: the slot is tied to the global table, not to the last
+    `OpenFile` reference.  This is fine for the measured Firefox/GTK probes
+    (one or two epoll instances) but is a real long-running leak, and the
+    correct fix belongs in the fd-table/OpenFile teardown outside this
+    branch's scope.
+
+### Scope/overlap note
+
+This milestone changed only `kernel/src/linux.rs`, constants in
+`kernel/src/linux_abi/numbers.rs`, `tests/linux/`, `docs/LINUX_ABI.md` and the
+Makefile.  It did not touch the VFS/FS drivers, page cache, `/proc` streams,
+browser/TLS, Wayland/desktop, net/virtio, audio/USB, D-Bus, SMP or scheduler
+internals.  The `sched_*` calls read the existing task table and never migrate
+or reprioritize a task; `rseq` depends on the current BSP-pinning invariant.
+The page-cache and `/proc` work in other worktrees will need to rebase the
+matrix (`python3 tests/linux/syscall_matrix.py`) if they add dispatch arms.
 
 ## Browser that does run
 

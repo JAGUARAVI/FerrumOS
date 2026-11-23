@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Generate the Linux x86_64 syscall coverage matrix for FerrumOS.
+
+The matrix is derived from executable sources, not prose:
+
+  * `kernel/src/linux_abi/numbers.rs` is the x86_64 syscall table;
+  * `kernel/src/linux.rs` is the live dispatch (`linux_syscall_dispatch`);
+  * `tests/linux/*.c` supplies direct syscall-number references;
+  * `tests/linux/required-syscalls.txt` is the 100-call host headless Firefox
+    checklist (a lower bound observed with strace on a real Linux host).
+
+Usage:
+    python3 tests/linux/syscall_matrix.py            # write the TSV
+    python3 tests/linux/syscall_matrix.py --check    # fail if it is stale
+    python3 tests/linux/syscall_matrix.py --stdout   # print it
+"""
+from __future__ import annotations
+
+import os
+import re
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+NUMBERS = os.path.join(ROOT, "kernel", "src", "linux_abi", "numbers.rs")
+LINUX = os.path.join(ROOT, "kernel", "src", "linux.rs")
+TESTS = os.path.join(ROOT, "tests", "linux")
+OUT = os.path.join(TESTS, "syscall-matrix.tsv")
+
+# Hand-maintained notes for calls whose implementation is narrower than the
+# Linux contract.  Keep this list short and exact; the code is authoritative.
+NOTES = {
+    "ioctl": "driver-specific subset (console/PTY/evdev/drm/audio); no generic TTY ioctl coverage",
+    "seccomp": "strict mode + no_new_privs only; SECCOMP_SET_MODE_FILTER is refused (no BPF)",
+    "futex": "WAIT/WAKE/WAIT_BITSET/WAKE_BITSET/REQUEUE/CMP_REQUEUE; no PI/robust/Waitv",
+    "madvise": "subset (NORMAL/RANDOM/SEQUENTIAL/WILLNEED/DONTNEED/FREE/...); no HUGEPAGE/COLLAPSE",
+    "mremap": "MREMAP_MAYMOVE/FIXED/MAYMOVE|FIXED subset; no MREMAP_DONTUNMAP",
+    "mmap": "private/shared anon+file, MAP_FIXED; no MAP_HUGETLB/MAP_SYNC/memfd sealing",
+    "mlock": "modeled (accounting/no-op); no forced physical residency guarantee",
+    "mlock2": "same as mlock; MLOCK_ONFAULT accepted as a no-op? see sys_mlock2",
+    "mlockall": "modeled (accounting); no physical residency guarantee",
+    "sched_setaffinity": "accepts the mask but ring-3 tasks stay BSP-pinned (CPU 0)",
+    "sched_getaffinity": "reports the single CPU 0 mask",
+    "sched_getparam": "SCHED_OTHER priority 0 only",
+    "sched_setparam": "SCHED_OTHER priority 0 only; other priorities EINVAL",
+    "sched_setscheduler": "SCHED_OTHER only; FIFO/RR/BATCH/IDLE/DEADLINE return EPERM",
+    "sched_getscheduler": "always SCHED_OTHER",
+    "getcpu": "always CPU 0, node 0 (ring-3 tasks are BSP-pinned)",
+    "membarrier": "QUERY reports 0; all other commands ENOSYS",
+    "rseq": "registration + CPU 0; no restartable-sequence or migration handling",
+    "prctl": "PDEATHSIG/dumpable/name/no_new_privs/capbset subset; no speculation controls",
+    "epoll_pwait": "sigmask ignored; pending signals checked between polls",
+    "epoll_pwait2": "timespec deadline real; sigmask ignored; no absolute-clock variant",
+    "eventfd2": "fixed 8-slot kernel table; slots are not reclaimed on close",
+    "timerfd_create": "fixed 8-slot kernel table; slots are not reclaimed on close",
+    "epoll_create1": "fixed 32-slot kernel table; slots are not reclaimed on close",
+    "signalfd": "deprecated form; signalfd4 carries flags",
+    "signalfd4": "standard signals and SIGCHLD siginfo; no RT siginfo payloads",
+    "statx": "basic stats; no btime/mount-id/DIO alignment attributes",
+    "getrlimit": "RLIMIT_NOFILE live, RLIMIT_STACK fixed 8 MiB; others EINVAL",
+    "setrlimit": "RLIMIT_NOFILE only; RLIMIT_STACK is a no-op success",
+    "prlimit64": "RLIMIT_NOFILE; RLIMIT_STACK query only; other resources EINVAL",
+    "access": "real-ID DAC via VFS fsuid translation; no per-directory search audit",
+    "faccessat": "legacy form; flags-bearing calls use faccessat2",
+    "faccessat2": "AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH; mode bits 0..7 only",
+    "fchmodat": "legacy form; ignores the fourth register (Linux does too)",
+    "fchmodat2": "flags 0/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH; symlink chmod EOPNOTSUPP",
+    "clone": "CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK",
+    "clone3": "version-0 args; set_tid/pidfd/cgroup unsupported; exit_signal SIGCHLD only",
+    "wait4": "WNOHANG/WUNTRACED/WCONTINUED subset",
+    "waitid": "WEXITED/WNOHANG/WNOWAIT subset",
+    "kill": "process/group/session signalling subset",
+    "sigaltstack": "alternate stack installed; SA_ONSTACK delivery is partial",
+    "poll": "poll/ppoll/pselect6/select over pipes/sockets/tty/evdev/timerfd/signalfd",
+    "select": "fd_set subset over the same pollable objects",
+    "getrandom": "kernel CSPRNG; GRND_NONBLOCK handled; GRND_RANDOM treated as urandom",
+    "memfd_create": "MFD_CLOEXEC/MFD_ALLOW_SEALING subset; F_ADD_SEALS not implemented",
+    "sendfile": "file/pipe/socket subset",
+    "splice": "not implemented",
+    "process_madvise": "not implemented (remote address-space walk absent)",
+    "pidfd_open": "process/TID handles; no PIDFD_THREAD distinction",
+    "pidfd_send_signal": "siginfo must be NULL, flags 0",
+    "pidfd_getfd": "same-euid/root only; no ptrace/LSM/yama checks",
+    "openat2": "open_how + resolve subset; RESOLVE_CACHED returns ENOSYS",
+    "close_range": "CLOSE_RANGE_CLOEXEC/unshare subset",
+    "finit_module": "not implemented",
+    "init_module": "not implemented",
+    "bpf": "not implemented (no BPF verifier/VM)",
+    "io_uring_setup": "not implemented",
+    "io_uring_enter": "not implemented",
+    "io_uring_register": "not implemented",
+    "userfaultfd": "not implemented",
+    "mseal": "not implemented (no VMA seal state)",
+    "map_shadow_stack": "not implemented (no CET shadow stacks)",
+    "futex_waitv": "not implemented",
+    "futex_wake": "not implemented (legacy futex only)",
+    "futex_wait": "not implemented (legacy futex only)",
+    "futex_requeue": "not implemented (legacy futex only)",
+    "mount": "not implemented as a syscall; mounts use the native shell/mount table",
+    "umount2": "not implemented as a syscall",
+    "unshare": "not implemented (no namespaces)",
+    "setns": "not implemented (no namespaces)",
+    "chroot": "not implemented",
+    "pivot_root": "not implemented",
+    "quotactl": "not implemented (no quota subsystem)",
+    "getpriority": "not implemented (no nice value carried by the scheduler)",
+    "setpriority": "not implemented (no nice value carried by the scheduler)",
+    "sendmmsg": "not implemented (sendmsg/recvmsg only)",
+    "recvmmsg": "not implemented",
+    "timer_create": "not implemented (timerfd is the supported timer API)",
+    "timer_settime": "not implemented",
+    "timer_gettime": "not implemented",
+    "timer_getoverrun": "not implemented",
+    "timer_delete": "not implemented",
+    "alarm": "not implemented (nanosleep/timerfd instead)",
+    "setitimer": "not implemented",
+    "getitimer": "not implemented",
+    "pause": "not implemented (ppoll/a blocking syscall instead)",
+    "tee": "not implemented",
+    "vmsplice": "not implemented",
+    "copy_file_range": "not implemented (read/write fallback in glibc/toolkits)",
+    "preadv": "not implemented; glibc falls back to pread64",
+    "pwritev": "not implemented; glibc falls back to pwrite64",
+    "preadv2": "not implemented; glibc falls back",
+    "pwritev2": "not implemented; glibc falls back",
+    "statfs": "VFS/memfs/FFS/FAT32 subset",
+    "fstatfs": "VFS/memfs/FFS/FAT32 subset",
+    "syncfs": "syncs the file's mount",
+    "sync": "syncs every mounted filesystem",
+    "fsync": "file/FFS/FAT32 flush",
+    "fdatasync": "alias of fsync on FerrumOS",
+    "truncate": "not implemented (ftruncate/open O_TRUNC work)",
+    "creat": "not implemented (glibc uses openat)",
+    "getdents": "not implemented (getdents64 only)",
+    "epoll_create": "not implemented (epoll_create1 only)",
+    "eventfd": "not implemented (eventfd2 only)",
+    "dup2": "implemented; dup3 carries CLOEXEC",
+    "getuid": "classic DAC credentials only (no capabilities/ACLs)",
+    "setuid": "classic DAC set-ID rules; no capabilities/securebits",
+    "capget": "not implemented (capabilities are not modeled)",
+    "capset": "not implemented (capabilities are not modeled)",
+    "tkill": "not implemented (tgkill used by glibc)",
+    "rt_sigtimedwait": "not implemented",
+    "rt_sigsuspend": "not implemented",
+    "rt_sigpending": "not implemented",
+    "rt_sigqueueinfo": "not implemented",
+    "rt_tgsigqueueinfo": "not implemented",
+    "sigsuspend": "not implemented",
+    "sigpending": "not implemented",
+    "process_vm_readv": "not implemented",
+    "process_vm_writev": "not implemented",
+    "ptrace": "not implemented",
+    "perf_event_open": "not implemented",
+    "kcmp": "not implemented",
+    "mbind": "not implemented (single NUMA node model)",
+    "set_mempolicy": "not implemented",
+    "get_mempolicy": "not implemented",
+    "move_pages": "not implemented",
+    "migrate_pages": "not implemented",
+    "set_mempolicy_home_node": "not implemented",
+    "pkey_mprotect": "not implemented (no protection keys)",
+    "pkey_alloc": "not implemented (no protection keys)",
+    "pkey_free": "not implemented (no protection keys)",
+    "memfd_secret": "not implemented",
+    "landlock_create_ruleset": "not implemented",
+    "landlock_add_rule": "not implemented",
+    "landlock_restrict_self": "not implemented",
+    "lsm_get_self_attr": "not implemented",
+    "lsm_set_self_attr": "not implemented",
+    "lsm_list_modules": "not implemented",
+    "cachestat": "not implemented (no page cache)",
+    "fadvise64": "accepted as a no-op",
+    "readahead": "not implemented",
+    "sync_file_range": "not implemented",
+    "remap_file_pages": "not implemented (deprecated on Linux)",
+    "name_to_handle_at": "not implemented",
+    "open_by_handle_at": "not implemented",
+    "mount_setattr": "not implemented",
+    "open_tree": "not implemented",
+    "move_mount": "not implemented",
+    "fsopen": "not implemented",
+    "fsconfig": "not implemented",
+    "fsmount": "not implemented",
+    "fspick": "not implemented",
+    "statmount": "not implemented",
+    "listmount": "not implemented",
+}
+
+
+# Libc wrapper names whose source-level reference in a probe is meaningful
+# evidence even though the call is not written as a raw SYS_<name>.  Keep this
+# list to names that unambiguously mean the Linux syscall entry (not English
+# words such as "read" or "open").
+LIBC_NAMES = {
+    "access", "arch_prctl", "bind", "brk", "clock_gettime", "clock_nanosleep",
+    "clone", "close", "connect", "dup", "dup2", "dup3", "epoll_create1",
+    "epoll_ctl", "epoll_wait", "eventfd", "execve", "faccessat", "fchmodat",
+    "fcntl", "fstat", "fstatfs", "fsync", "ftruncate", "futex", "getcwd",
+    "getdents64", "getegid", "geteuid", "getgid", "getpeername", "getpid",
+    "getrandom", "getresgid", "getresuid", "getrusage", "getsockname",
+    "getsockopt", "gettid", "getuid", "ioctl", "kill", "lseek", "lstat",
+    "madvise", "memfd_create", "mkdir", "mmap", "mprotect", "munmap",
+    "newfstatat", "openat", "pipe2", "poll", "prctl", "pread64", "pwrite64",
+    "read", "readlink", "recvfrom", "recvmsg", "rename", "rmdir",
+    "rt_sigaction", "rt_sigprocmask", "rseq", "sched_getaffinity",
+    "sched_getparam", "sched_getscheduler", "sched_setaffinity",
+    "sched_setparam", "sched_setscheduler", "sched_yield", "select",
+    "seccomp", "sendfile", "sendmsg", "sendto", "setsockopt", "shutdown",
+    "sigaltstack", "signalfd", "socket", "socketpair", "stat", "statfs",
+    "statx", "symlink", "sysinfo", "time", "timerfd_create", "umask",
+    "uname", "unlink", "wait4", "waitid", "write", "writev",
+}
+
+
+def parse_table():
+    text = open(NUMBERS).read()
+    rows = []
+    for m in re.finditer(r'sc!\((\d+),\s*"([^"]+)",\s*(\d+)\)', text):
+        rows.append((int(m.group(1)), m.group(2), int(m.group(3))))
+    return rows
+
+
+def parse_dispatch():
+    text = open(LINUX).read()
+    start = text.index('pub extern "C" fn linux_syscall_dispatch')
+    body = text[start:]
+    arms = {}
+    for m in re.finditer(r'^\s{8}([\d\s|]+)=>\s*([^\n]+)', body, re.M):
+        expr = m.group(2).strip()
+        for p in m.group(1).split("|"):
+            p = p.strip()
+            if p.isdigit():
+                arms[int(p)] = expr
+    return arms
+
+
+def normalise(expr):
+    expr = expr.split("//")[0].strip().rstrip(",").strip()
+    if expr.startswith("ENOSYS") or expr == "ENOSYS as i64":
+        return "ENOSYS"
+    return expr
+
+
+def direct_probes():
+    """Map syscall name -> sorted list of test files with a direct reference."""
+    refs = {}
+    number_to_name = {nr: name for nr, name, _ in parse_table()}
+    for fn in sorted(os.listdir(TESTS)):
+        if not fn.endswith(".c"):
+            continue
+        text = open(os.path.join(TESTS, fn), errors="replace").read()
+        for m in re.finditer(r"\bSYS_([a-z0-9_]+)\b", text):
+            name = m.group(1)
+            if name in number_to_name.values():
+                refs.setdefault(name, set()).add(fn)
+        for m in re.finditer(r"\bsyscall\s*\(\s*(\d+)\b", text):
+            nr = int(m.group(1))
+            if nr in number_to_name:
+                refs.setdefault(number_to_name[nr], set()).add(fn)
+        # Explicit "#define SYS_<name> <nr>" aliases are handled by the SYS_
+        # regex above; numeric literals are handled by the syscall regex.
+        for name in LIBC_NAMES:
+            if re.search(r"\b" + re.escape(name) + r"\s*\(", text):
+                refs.setdefault(name, set()).add(fn)
+    return {k: sorted(v) for k, v in refs.items()}
+
+
+def required_set():
+    path = os.path.join(TESTS, "required-syscalls.txt")
+    return {line.strip() for line in open(path) if line.strip()}
+
+
+def build():
+    table = parse_table()
+    arms = parse_dispatch()
+    probes = direct_probes()
+    required = required_set()
+    lines = [
+        "# FerrumOS Linux x86_64 syscall matrix (generated by syscall_matrix.py)",
+        "# columns: nr\tname\tnargs\tdispatch\thandler\tprobe\tevidence\tnotes",
+    ]
+    live = enosys = tested = 0
+    for nr, name, nargs in table:
+        expr = arms.get(nr)
+        if expr is None:
+            dispatch = "ENOSYS"
+            handler = "-"
+            enosys += 1
+        else:
+            handler = normalise(expr)
+            dispatch = "ENOSYS" if handler == "ENOSYS" else "live"
+            if dispatch == "live":
+                live += 1
+            else:
+                enosys += 1
+        files = probes.get(name, [])
+        if files:
+            tested += 1
+        evidence_parts = []
+        if files:
+            evidence_parts.append("direct:" + ",".join(files))
+        if name in required:
+            evidence_parts.append("required-headless")
+        evidence = ";".join(evidence_parts) if evidence_parts else "-"
+        lines.append(
+            f"{nr}\t{name}\t{nargs}\t{dispatch}\t{handler}\t"
+            f"{','.join(files) if files else '-'}\t{evidence}\t{NOTES.get(name, '')}"
+        )
+    summary = (
+        f"# summary: {len(table)} table entries, {live} live, {enosys} ENOSYS, "
+        f"{tested} with a direct probe reference, {len(required)} required-headless calls"
+    )
+    lines.insert(1, summary)
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    data = build()
+    if "--stdout" in sys.argv:
+        sys.stdout.write(data)
+        return 0
+    if "--check" in sys.argv:
+        try:
+            current = open(OUT).read()
+        except FileNotFoundError:
+            print(f"missing {OUT}; run syscall_matrix.py")
+            return 1
+        if current != data:
+            print(f"stale {OUT}; regenerate it with syscall_matrix.py")
+            return 1
+        print(f"syscall matrix is current ({OUT})")
+        return 0
+    with open(OUT, "w") as f:
+        f.write(data)
+    print(f"wrote {OUT}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

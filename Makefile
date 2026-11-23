@@ -362,6 +362,7 @@ test-uefi: $(UEFI_IMG)
 # console. TCG is fine; this target never needs KVM.
 test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux x86_64 ABI test (static ET_EXEC + static glibc)"
+	@set -eu; python3 tests/linux/syscall_matrix.py --check
 	@set -eu; python3 tests/linux/abi_test.py
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py

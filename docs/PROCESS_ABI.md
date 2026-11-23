@@ -1,5 +1,14 @@
 # Linux process, signal and multiplexing ABI
 
+> **linuxabi3 note (2026-11):** parts of this document predate the A66 demand
+> paging/COW work and the later epoll/PTY/waitid changes. Where it says "no COW
+> or demand paging", "epoll is level-triggered only", "no rusage/waitid" or "no
+> tty job control", `docs/LINUX_ABI.md`, `docs/DEMAND_PAGING.md` and the tests
+> are current. This milestone adds `rseq(334)` registration and the
+> SCHED_OTHER-only `sched_getparam(143)`/`sched_getscheduler(145)`/
+> `sched_setparam(142)`/`sched_setscheduler(144)` family; the exact contracts
+> and limits are in `docs/LINUX_ABI.md`.
+
 This documents the process model added on top of the A26 relocated kernel and
 the A30 dynamic, refcounted fd table. It is explicit about what is tested and
 what remains missing.

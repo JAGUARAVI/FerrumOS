@@ -48,6 +48,7 @@ class Qemu:
         self.image = image
         self.proc = None
         self.ser = None
+        self.buf = b""
         self.extra_drives = list(extra_drives)
 
     def start(self):
@@ -78,7 +79,8 @@ class Qemu:
         raise RuntimeError("QEMU serial socket did not appear")
 
     def read_until(self, pattern, timeout=30.0):
-        buf = b""
+        buf = self.buf
+        self.buf = b""
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -92,7 +94,30 @@ class Qemu:
         return buf
 
     def send(self, text):
-        self.ser.sendall(text.encode() + b"\n")
+        # Wait for the guest to echo each byte before sending the next one.
+        # A TCG guest can be starved by host load for hundreds of ms; sending a
+        # whole line in one burst then overruns the 16550 FIFO and drops the
+        # command prefix.  Echo synchronisation makes the harness independent of
+        # host scheduling at the cost of one round trip per character.
+        for ch in (text + "\n").encode():
+            start = len(self.buf)
+            self.ser.sendall(bytes([ch]))
+            want = b"\n" if ch == 0x0a else bytes([ch])
+            deadline = time.time() + 60.0
+            seen = False
+            while time.time() < deadline:
+                try:
+                    d = self.ser.recv(65536)
+                except socket.timeout:
+                    continue
+                if d:
+                    self.buf += d
+                    if want in self.buf[start:]:
+                        seen = True
+                        break
+            if not seen:
+                raise RuntimeError(
+                    f"serial echo timeout after {text!r} (byte {ch:#x})")
 
     def stop(self):
         try:
@@ -334,6 +359,13 @@ def main() -> int:
              "-o", procprobe],
             check=True,
         )
+        gapprobe = os.path.join(work, "abi-gap-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "abi_gap_probe.c"),
+             "-o", gapprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ferrumfs.img")
         shutil.copyfile(FS_BASE, fs)
@@ -368,6 +400,7 @@ def main() -> int:
             (modernprobe, "/bin/modernprobe"),
             (seccompprobe, "/bin/seccompprobe"),
             (procprobe, "/bin/procprobe"),
+            (gapprobe, "/bin/abi-gap-probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -413,7 +446,7 @@ def main() -> int:
                                      (3, fat_img)])
         try:
             q.start()
-            boot = q.read_until(rb"ferrum:/# ", 30)
+            boot = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(boot)
             if b"FerrumOS" not in boot:
                 failures.append("kernel did not boot")
@@ -837,6 +870,26 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_proc):
                 failures.append("proc probe did not exit 0")
 
+            # linuxabi3 gap probe: rseq, epoll_pwait2, faccessat2, fchmodat2
+            # and the sched_* introspection family with positive/negative cases.
+            q.send("linux /disk/bin/abi-gap-probe")
+            out_gap = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_gap)
+            for marker in (b"GAP-RSEQ-OK", b"GAP-EPOLL-PWAIT2-OK",
+                           b"GAP-FACCESSAT2-OK", b"GAP-FCHMODAT2-OK",
+                           b"GAP-SCHED-OK", b"GAP-OK"):
+                if marker not in out_gap:
+                    failures.append(
+                        "ABI gap probe: " + marker.decode() + " missing; got:\n"
+                        + out_gap.decode("utf-8", "replace")[-2000:])
+            if b"GAP-FAIL" in out_gap or b"GAP-MISMATCH" in out_gap or \
+                    b"GAP-FAILED" in out_gap:
+                failures.append(
+                    "ABI gap probe reported a failure; got:\n"
+                    + out_gap.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_gap):
+                failures.append("ABI gap probe did not exit 0")
+
             # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -969,6 +1022,11 @@ def main() -> int:
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  PASS seccomp: no_new_privs inheritance, dumpable, strict SIGKILL/write+exit, action/flag validation, filter refusal")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
+    print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")
+    print("  PASS epoll_pwait2: timespec deadline, NULL timeout readiness, tv_nsec/negative EINVAL, EBADF")
+    print("  PASS faccessat2: flags 0/AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH, real-vs-effective IDs, EINVAL/ENOENT")
+    print("  PASS fchmodat2: mode change, AT_SYMLINK_NOFOLLOW EOPNOTSUPP, AT_EMPTY_PATH, glibc fchmodat")
+    print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

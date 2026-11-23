@@ -23,6 +23,13 @@
 > The "Pending" markers below are the original gate plan and are kept for the
 > remaining work. Firefox/Zen still do not run; see `docs/LINUX_ABI.md` and
 > `docs/PROCESS_ABI.md`.
+>
+> The linuxabi3 audit added `tests/linux/abi_gap_probe.c` (rseq,
+> epoll_pwait2, faccessat2, fchmodat2, sched_getparam/getscheduler/
+> setparam/setscheduler) to `make test-linux`, plus
+> `tests/linux/syscall-matrix.tsv`, generated from `numbers.rs` + the live
+> dispatch by `python3 tests/linux/syscall_matrix.py`. `make test-linux`
+> runs the generator with `--check`, so the matrix cannot silently go stale.
 
 # Linux ABI integration test plan
 

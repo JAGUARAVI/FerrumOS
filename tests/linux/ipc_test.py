@@ -38,6 +38,7 @@ class Qemu:
         self.image = image
         self.proc = None
         self.ser = None
+        self.buf = b""
 
     def start(self):
         self.proc = subprocess.Popen(
@@ -63,7 +64,8 @@ class Qemu:
         raise RuntimeError("QEMU serial socket did not appear")
 
     def read_until(self, pattern, timeout=120.0):
-        buf = b""
+        buf = self.buf
+        self.buf = b""
         end = time.time() + timeout
         while time.time() < end:
             try:
@@ -77,7 +79,27 @@ class Qemu:
         return buf
 
     def send(self, text):
-        self.ser.sendall(text.encode() + b"\n")
+        # Echo-synchronised input: a starved TCG guest drops a burst that
+        # overruns the 16550 FIFO.  Wait for each byte's echo before the next.
+        for ch in (text + "\n").encode():
+            start = len(self.buf)
+            self.ser.sendall(bytes([ch]))
+            want = b"\n" if ch == 0x0a else bytes([ch])
+            deadline = time.time() + 60.0
+            seen = False
+            while time.time() < deadline:
+                try:
+                    d = self.ser.recv(65536)
+                except socket.timeout:
+                    continue
+                if d:
+                    self.buf += d
+                    if want in self.buf[start:]:
+                        seen = True
+                        break
+            if not seen:
+                raise RuntimeError(
+                    f"serial echo timeout after {text!r} (byte {ch:#x})")
 
     def stop(self):
         try:
@@ -176,7 +198,7 @@ def main() -> int:
         q = Qemu(disk)
         try:
             q.start()
-            boot = q.read_until(rb"ferrum:/# ", 90)
+            boot = q.read_until(rb"ferrum:/# ", 180)
             transcript.append(boot)
             if b"FerrumOS" not in boot:
                 failures.append("kernel did not boot")

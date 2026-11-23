@@ -5024,6 +5024,9 @@ fn sys_fchmod(r: &LinuxRegs) -> i64 {
     ret
 }
 
+/// `fchmodat(dirfd, path, mode)`: the legacy three-argument entry point.  Linux
+/// ignores a fourth register here; glibc's flag-bearing wrapper uses
+/// `fchmodat2` when it is available and `/proc/self/fd` otherwise.
 fn sys_fchmodat(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -5034,13 +5037,68 @@ fn sys_fchmodat(r: &LinuxRegs) -> i64 {
     let Ok(path) = str_of(&raw, n) else {
         return EINVAL as i64;
     };
-    if r.r10 & !0x100 != 0 {
-        return EINVAL as i64;
-    }
     if unsafe { path_is_pty(path) } {
         return 0;
     }
-    let ret = if r.r10 & AT_SYMLINK_NOFOLLOW != 0 {
+    match unsafe { crate::vfs::chmod_path(path, r.rdx as u16) } {
+        Ok(()) => 0,
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
+/// `fchmodat2(dirfd, path, mode, flags)`: implements the flags glibc 2.39
+/// probes (`AT_SYMLINK_NOFOLLOW`, `AT_EMPTY_PATH`).  Unknown flags are EINVAL;
+/// a symlink's own mode is not changeable, so `AT_SYMLINK_NOFOLLOW` on a
+/// symlink reports EOPNOTSUPP exactly like Linux's VFS.
+fn sys_fchmodat2(r: &LinuxRegs) -> i64 {
+    let flags = r.r10;
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if n == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let fd = r.rdi as i32;
+        if fd == AT_FDCWD {
+            return EBADF as i64;
+        }
+        let open = unsafe { fd_open(fd) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let ret = unsafe {
+            if (*open).kind != crate::pipe::FD_FILE {
+                EBADF as i64
+            } else {
+                match crate::vfs::chmod_node((*open).node, r.rdx as u16) {
+                    Ok(()) => 0,
+                    Err(e) => crate::mount::errno(e),
+                }
+            }
+        };
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    // Re-read through read_at_path so a relative pathname is resolved against
+    // dirfd (and empty names keep their ENOENT semantics).
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Ok(path) = str_of(&raw, n) else {
+        return EINVAL as i64;
+    };
+    if unsafe { path_is_pty(path) } {
+        return 0;
+    }
+    let ret = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         unsafe { crate::vfs::chmod_path_nofollow(path, r.rdx as u16) }
     } else {
         unsafe { crate::vfs::chmod_path(path, r.rdx as u16) }
@@ -5498,6 +5556,65 @@ fn sys_fstatat(r: &LinuxRegs) -> i64 {
     0
 }
 
+/// DAC check on an already-resolved node.  `effective` selects effective
+/// uid/gid (`faccessat2` with `AT_EACCESS`) instead of the real uid/gid that
+/// `access(2)` and plain `faccessat(2)` use.  The VFS DAC engine only looks at
+/// `fsuid`/`fsgid`, so this is where the real/effective distinction is made.
+fn access_node(idx: u16, want: u8, effective: bool) -> i64 {
+    if want & !7 != 0 {
+        return EINVAL as i64;
+    }
+    if want == 0 {
+        return 0;
+    }
+    let mut c = crate::cred::current();
+    if effective {
+        c.fsuid = c.euid;
+        c.fsgid = c.egid;
+    } else {
+        c.fsuid = c.uid;
+        c.fsgid = c.gid;
+    }
+    if crate::vfs::may_access_node(idx, &c, want) {
+        0
+    } else {
+        EACCES as i64
+    }
+}
+
+/// Shared `access`/`faccessat`/`faccessat2` path walk.  Device nodes are not
+/// VFS inodes; the devfs table is authoritative for them (and PTYs are
+/// synthesized).  `nofollow` selects the final symlink itself.
+unsafe fn access_path(path: &str, want: u8, effective: bool, nofollow: bool) -> i64 {
+    if crate::procfs::is_proc_path(path) {
+        let Some(entry) = crate::procfs::resolve(path) else {
+            return ENOENT as i64;
+        };
+        return crate::procfs::access(entry, want);
+    }
+    let looked = if nofollow {
+        crate::vfs::lookup_nofollow_result(path)
+    } else {
+        crate::vfs::lookup_result(path)
+    };
+    match looked {
+        Ok(idx) => {
+            if crate::devfs::stat_node(idx).is_some() {
+                return 0;
+            }
+            access_node(idx, want, effective)
+        }
+        Err(crate::mount::Error::NotFound) => {
+            if crate::devfs::stat_path(path).is_some() {
+                0
+            } else {
+                ENOENT as i64
+            }
+        }
+        Err(e) => crate::mount::errno(e),
+    }
+}
+
 fn sys_access(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -5508,16 +5625,78 @@ fn sys_access(r: &LinuxRegs) -> i64 {
     let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
         return EINVAL as i64;
     };
-    let want = r.rsi as u8 & 7;
-    if crate::procfs::is_proc_path(path) {
-        let Some(entry) = crate::procfs::resolve(path) else {
-            return ENOENT as i64;
-        };
-        return crate::procfs::access(entry, want);
+    unsafe { access_path(path, r.rsi as u8, false, false) }
+}
+
+fn sys_faccessat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
+        return EINVAL as i64;
+    };
+    // The legacy faccessat(2) entry point has no flags: Linux ignores the
+    // fourth register.  glibc routes flag-bearing calls to faccessat2.
+    unsafe { access_path(path, r.rdx as u8, false, false) }
+}
+
+/// `faccessat2(dirfd, path, mode, flags)`: the flags-bearing form glibc uses
+/// when an application passes `AT_EACCESS`, `AT_SYMLINK_NOFOLLOW` or
+/// `AT_EMPTY_PATH`.  Unknown flags and mode bits outside 0..7 are rejected
+/// instead of silently ignored.
+fn sys_faccessat2(r: &LinuxRegs) -> i64 {
+    let flags = r.r10;
+    if flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return EINVAL as i64;
     }
-    match unsafe { crate::vfs::check_path_access(path, want) } {
-        Ok(()) => 0,
-        Err(e) => crate::mount::errno(e),
+    if r.rdx & !7 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = match unsafe { read_cstr(pml4, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e as i64,
+    };
+    if n == 0 {
+        if flags & AT_EMPTY_PATH == 0 {
+            return ENOENT as i64;
+        }
+        let fd = r.rdi as i32;
+        if fd == AT_FDCWD {
+            return EBADF as i64;
+        }
+        let open = unsafe { fd_open(fd) };
+        if open.is_null() {
+            return EBADF as i64;
+        }
+        let ret = unsafe {
+            if (*open).kind != crate::pipe::FD_FILE {
+                EBADF as i64
+            } else {
+                access_node((*open).node, r.rdx as u8, flags & AT_EACCESS != 0)
+            }
+        };
+        unsafe { fdtable::open_put(open) };
+        return ret;
+    }
+    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
+        Ok(n) => n,
+        Err(e) => return e,
+    };
+    let Ok(path) = core::str::from_utf8(unsafe { path_str(&raw, n) }) else {
+        return EINVAL as i64;
+    };
+    unsafe {
+        access_path(
+            path,
+            r.rdx as u8,
+            flags & AT_EACCESS != 0,
+            flags & AT_SYMLINK_NOFOLLOW != 0,
+        )
     }
 }
 
@@ -8049,7 +8228,7 @@ unsafe fn timerfd_poll(id: u8) -> u64 {
     t.expirations
 }
 
-const EPOLL_MAX: usize = 4;
+const EPOLL_MAX: usize = 32;
 const EPOLL_ENTRIES: usize = 16;
 
 #[derive(Clone, Copy)]
@@ -8441,6 +8620,33 @@ fn sys_epoll_pwait(r: &LinuxRegs) -> i64 {
     epoll_wait_common(r.rdi as i32, r.rsi, r.rdx as i32, r.r10 as i32 as i64)
 }
 
+/// `epoll_pwait2(epfd, events, maxevents, timeout, sigmask)` with the real
+/// Linux timespec timeout.  A NULL timeout means wait indefinitely.  The
+/// sigmask pointer is accepted and ignored, like `epoll_pwait`: pending
+/// signals are checked between polls.  Sub-millisecond timeouts round up to
+/// one PIT tick so the call does not spin.
+fn sys_epoll_pwait2(r: &LinuxRegs) -> i64 {
+    let timeout_ms = if r.r10 == 0 {
+        -1
+    } else {
+        let pml4 = unsafe { (*sched::current()).pml4 };
+        let mut b = [0u8; 16];
+        if unsafe { copy_from_user(pml4, r.r10, &mut b) }.is_err() {
+            return EFAULT as i64;
+        }
+        let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+        if sec < 0 || nsec < 0 || nsec >= 1_000_000_000 {
+            return EINVAL as i64;
+        }
+        let ms = (sec as u64)
+            .saturating_mul(1000)
+            .saturating_add(((nsec as u64) + 999_999) / 1_000_000);
+        ms.min(i64::MAX as u64) as i64
+    };
+    epoll_wait_common(r.rdi as i32, r.rsi, r.rdx as i32, timeout_ms)
+}
+
 fn sys_pipe2(r: &LinuxRegs) -> i64 {
     let flags = r.rsi;
     let Some(id) = crate::pipe::create() else { return ENFILE as i64 };
@@ -8482,6 +8688,7 @@ const AT_FDCWD: i32 = -100;
 const AT_REMOVEDIR: u64 = 0x200;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_SYMLINK_FOLLOW: u64 = 0x400;
+const AT_EACCESS: u64 = 0x200;
 
 unsafe fn read_at_path(
     pml4: u64,
@@ -8843,35 +9050,6 @@ fn do_renameat(r: &LinuxRegs, flags: u64) -> i64 {
     }
 }
 
-fn sys_faccessat(r: &LinuxRegs) -> i64 {
-    let pml4 = unsafe { (*sched::current()).pml4 };
-    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-    let n = match unsafe { read_at_path(pml4, r.rdi as i32, r.rsi, &mut raw) } {
-        Ok(n) => n,
-        Err(e) => return e,
-    };
-    let path = match str_of(&raw, n) {
-        Ok(p) => p,
-        Err(e) => return e,
-    };
-    if crate::devfs::stat_path(path).is_some() {
-        return 0;
-    }
-    if let Ok(idx) = unsafe { crate::vfs::lookup_result(path) } {
-        if crate::devfs::stat_node(idx).is_some() {
-            return 0;
-        }
-    }
-    if r.r10 & !0x200 != 0 {
-        return EINVAL as i64;
-    }
-    let want = r.rdx as u8 & 7;
-    match unsafe { crate::vfs::check_path_access(path, want) } {
-        Ok(()) => 0,
-        Err(e) => crate::mount::errno(e),
-    }
-}
-
 fn sys_prctl(r: &LinuxRegs) -> i64 {
     const PR_SET_PDEATHSIG: u64 = 1;
     const PR_GET_PDEATHSIG: u64 = 2;
@@ -9100,6 +9278,106 @@ fn sys_membarrier(r: &LinuxRegs) -> i64 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// rseq: per-thread CPU-id area registration
+// ---------------------------------------------------------------------------
+
+const RSEQ_FLAG_UNREGISTER: u64 = 1;
+const RSEQ_MIN_LEN: u64 = 32;
+const RSEQ_MAX_LEN: u64 = 4096;
+
+#[derive(Clone, Copy)]
+struct RseqReg {
+    used: bool,
+    ptr: u64,
+    len: u32,
+    sig: u32,
+}
+
+static mut RSEQ_REGS: [RseqReg; sched::MAX_TASKS] = [RseqReg {
+    used: false,
+    ptr: 0,
+    len: 0,
+    sig: 0,
+}; sched::MAX_TASKS];
+
+/// Drop a task's registration.  A `CLONE_VM` child (thread or vfork) does not
+/// inherit the parent's rseq area; Linux resets it there and on execve.  A
+/// stale slot left by an exited task must not leak into the next user of the
+/// same task id.
+unsafe fn rseq_clear(pid: u32) {
+    if (pid as usize) < sched::MAX_TASKS {
+        RSEQ_REGS[pid as usize].used = false;
+    }
+}
+
+/// A plain fork child inherits the parent's registration: the pointer refers
+/// to the COW-copied address space and Linux keeps the (CPU 0) IDs on fork.
+/// Only the registration bookkeeping is copied; no user write is needed.
+unsafe fn rseq_inherit(child: u32, parent: u32) {
+    if (child as usize) < sched::MAX_TASKS && (parent as usize) < sched::MAX_TASKS {
+        RSEQ_REGS[child as usize] = RSEQ_REGS[parent as usize];
+    }
+}
+
+/// `rseq(area, len, flags, sig)`: glibc 2.35+ registers a 32-byte per-thread
+/// area at startup and then implements `sched_getcpu()` by reading
+/// `cpu_id_start`/`cpu_id`.  FerrumOS pins Linux tasks to the BSP (CPU 0), so
+/// writing 0 to both fields is correct for the lifetime of the task; there is
+/// no preemption or migration to invalidate a restartable sequence.
+///
+/// The kernel stores the area pointer only so a later unregister can be tied
+/// to the registering task.  It never dereferences the area after the initial
+/// zero write.  A second registration replaces the first (Linux returns
+/// EBUSY); glibc registers exactly once per thread, so this is not observable
+/// to it.  Both the legacy `(NULL, 0, UNREGISTER)` form and the pointer/len
+/// form accepted by newer kernels are supported.
+fn sys_rseq(r: &LinuxRegs) -> i64 {
+    let flags = r.rdx;
+    if flags & !RSEQ_FLAG_UNREGISTER != 0 {
+        return EINVAL as i64;
+    }
+    let pid = sched::current_pid();
+    let slot = pid as usize;
+    if slot >= sched::MAX_TASKS {
+        return ESRCH as i64;
+    }
+    unsafe {
+        if flags == RSEQ_FLAG_UNREGISTER {
+            let reg = RSEQ_REGS[slot];
+            if !reg.used {
+                return EINVAL as i64;
+            }
+            let legacy = r.rdi == 0 && r.rsi == 0;
+            let modern = r.rdi == reg.ptr && r.rsi as u32 == reg.len;
+            if !legacy && !modern {
+                return EINVAL as i64;
+            }
+            RSEQ_REGS[slot].used = false;
+            return 0;
+        }
+        if r.rdi == 0 || r.rsi < RSEQ_MIN_LEN || r.rsi > RSEQ_MAX_LEN {
+            return EINVAL as i64;
+        }
+        // Linux requires a 32-byte aligned writable area.
+        if r.rdi & 31 != 0 || r.rdi >= USER_SPACE_LIMIT {
+            return EINVAL as i64;
+        }
+        let pml4 = (*sched::current()).pml4;
+        // cpu_id_start = 0, cpu_id = 0 (BSP-pinned ring-3 task).
+        if write_user(pml4, r.rdi, &[0u8; 8]).is_err() {
+            return EFAULT as i64;
+        }
+        RSEQ_REGS[slot] = RseqReg {
+            used: true,
+            ptr: r.rdi,
+            len: r.rsi as u32,
+            sig: r.r10 as u32,
+        };
+    }
+    0
+}
+
 fn sys_sched_setaffinity(r: &LinuxRegs) -> i64 {
     if r.rdi != 0 && r.rdi != sched::current_tid() as u64 {
         return EINVAL as i64;
@@ -9110,6 +9388,111 @@ fn sys_sched_setaffinity(r: &LinuxRegs) -> i64 {
     // Ring-3 tasks are pinned to CPU 0 by the A18 scheduler.  Accepting a mask
     // is best-effort; do not pretend a migration happened.
     0
+}
+
+/// Validate the `pid` argument of the sched_*(2) family.  FerrumOS has no
+/// cross-process scheduling controls: a caller may inspect or adjust itself or
+/// a thread in its own thread group and gets ESRCH for anything else.  TIDs
+/// are allocated separately from task slots, so match `tid`/`tgid` rather than
+/// indexing the task table with the user-supplied number.  Negative pids are
+/// EINVAL, as on Linux.
+fn sched_target(pid: i32) -> Result<(), i64> {
+    if pid == 0 {
+        return Ok(());
+    }
+    if pid < 0 {
+        return Err(EINVAL as i64);
+    }
+    let p = pid as u32;
+    let tgid = sched::current_tgid();
+    unsafe {
+        for i in 0..sched::MAX_TASKS {
+            let Some(t) = sched::task_mut(i as u32) else { continue };
+            if (*t).used == 0 {
+                continue;
+            }
+            if (*t).tid == p || (*t).tgid == p {
+                if (*t).tgid == tgid {
+                    return Ok(());
+                }
+                return Err(ESRCH as i64);
+            }
+        }
+    }
+    Err(ESRCH as i64)
+}
+
+/// Read a `struct sched_param { int sched_priority; }` from user memory.
+fn read_sched_param(pml4: u64, ptr: u64) -> Result<i32, i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut raw = [0u8; 4];
+    if unsafe { copy_from_user(pml4, ptr, &mut raw) }.is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(i32::from_le_bytes(raw))
+}
+
+/// `sched_getparam(pid, param)`: the running policy is always SCHED_OTHER, so
+/// the only honest priority is 0.
+fn sys_sched_getparam(r: &LinuxRegs) -> i64 {
+    if let Err(e) = sched_target(r.rdi as i32) {
+        return e;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if r.rsi == 0 {
+        return EFAULT as i64;
+    }
+    if unsafe { write_user(pml4, r.rsi, &0i32.to_le_bytes()) }.is_err() {
+        return EFAULT as i64;
+    }
+    0
+}
+
+/// `sched_getscheduler(pid)`: FerrumOS only implements the CFS-like
+/// SCHED_OTHER class (`SCHED_NORMAL`, value 0).
+fn sys_sched_getscheduler(r: &LinuxRegs) -> i64 {
+    match sched_target(r.rdi as i32) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `sched_setscheduler(pid, policy, param)`: SCHED_OTHER with priority 0 is a
+/// no-op success.  Real-time/batch/idle/deadline policies are not implemented
+/// and report EPERM (the same error an unprivileged Linux caller sees for RT);
+/// unknown policy numbers are EINVAL.
+fn sys_sched_setscheduler(r: &LinuxRegs) -> i64 {
+    if let Err(e) = sched_target(r.rdi as i32) {
+        return e;
+    }
+    match r.rsi {
+        0 => {
+            let pml4 = unsafe { (*sched::current()).pml4 };
+            match read_sched_param(pml4, r.rdx) {
+                Ok(0) => 0,
+                Ok(_) => EINVAL as i64,
+                Err(e) => e,
+            }
+        }
+        1 | 2 | 3 | 5 | 6 => EPERM as i64, // FIFO, RR, BATCH, IDLE, DEADLINE
+        _ => EINVAL as i64,
+    }
+}
+
+/// `sched_setparam(pid, param)`: only a zero priority is valid for
+/// SCHED_OTHER.
+fn sys_sched_setparam(r: &LinuxRegs) -> i64 {
+    if let Err(e) = sched_target(r.rdi as i32) {
+        return e;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    match read_sched_param(pml4, r.rsi) {
+        Ok(0) => 0,
+        Ok(_) => EINVAL as i64,
+        Err(e) => e,
+    }
 }
 
 fn sys_getdents64(r: &LinuxRegs) -> i64 {
@@ -11013,6 +11396,7 @@ unsafe fn do_fork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    rseq_inherit(pid, (*cur).id);
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
             sched::terminate(pid, SIGKILL as u8);
@@ -11084,6 +11468,7 @@ unsafe fn do_vfork(
     };
     sched::set_abi(pid, ABI_LINUX);
     sched::set_thread_flags(pid, false, true);
+    rseq_clear(pid);
     let pid_bytes = pid.to_le_bytes();
     if let Some(c) = sched::task_mut(pid) {
         if !sched::fork_fd_table(group, c) {
@@ -11482,6 +11867,7 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     crate::vmm::pcid_release(old);
     address_space_release(old);
     flush_pending_mm();
+    rseq_clear((*cur).id);
     r.rdi = 0;
     r.rsi = 0;
     r.rdx = 0;
@@ -11769,6 +12155,7 @@ fn sys_clone_common(
         sched::set_linux_ids(pid, tgid, new_tid);
         sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
+        rseq_clear(pid);
         sched::set_fs_base(pid, child_fs);
         sched::set_gs_base(pid, (*cur).gs_base);
         sched::set_clear_tid(pid, clear_tid);
@@ -12385,7 +12772,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         267 => sys_readlinkat(regs),
         269 => sys_faccessat(regs),
         316 => sys_renameat2(regs),
-        439 => sys_faccessat(regs),
+        439 => sys_faccessat2(regs),
         229 => sys_clock_getres(regs),
         230 => sys_clock_nanosleep(regs),
         9 => sys_mmap(regs),
@@ -12407,10 +12794,14 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         202 => sys_futex(regs),
         203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
+        142 => sys_sched_setparam(regs),
+        143 => sys_sched_getparam(regs),
+        144 => sys_sched_setscheduler(regs),
+        145 => sys_sched_getscheduler(regs),
         309 => sys_getcpu(regs),
         324 => sys_membarrier(regs),
         332 => sys_statx(regs),
-        334 => ENOSYS as i64, // rseq registration: glibc falls back
+        334 => sys_rseq(regs),
         218 => sys_set_tid_address(regs),
         228 => sys_clock_gettime(regs),
         232 => sys_epoll_wait(regs),
@@ -12419,6 +12810,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         271 => sys_ppoll(regs),
         273 => 0, // set_robust_list
         281 => sys_epoll_pwait(regs),
+        441 => sys_epoll_pwait2(regs),
         282 => sys_signalfd(regs),
         289 => sys_signalfd4(regs),
         283 => sys_timerfd_create(regs),
@@ -12430,6 +12822,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         260 => sys_fchownat(regs),
         262 => sys_fstatat(regs),
         268 => sys_fchmodat(regs),
+        452 => sys_fchmodat2(regs),
         288 => sys_accept4(regs),
         293 => sys_pipe2(regs),
         302 => sys_prlimit64(regs),
