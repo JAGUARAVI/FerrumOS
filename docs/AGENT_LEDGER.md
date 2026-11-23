@@ -237,11 +237,11 @@ reports but are part of the verified baseline.
    and `test-ffs2`.
 4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
    kept, matrix regenerated); `test-linux` + matrix check next.
-5. `fileabi`: rebased cleanly onto `6815c895` after merging the legacy
-   `getdents` path with main's sysfs branch, keeping both file-AIO/vectored
-   blocks and regenerating the matrix.  Static validation passes (no conflict
-   markers, `syscall_matrix.py --check` current, probe/test syntax parses);
-   kernel build + `test-linux` are the next gates.
+5. `fileabi`: a first rebase attempt exposed a structural
+   IPC/file-ABI block conflict (the merged `linux.rs` had an unclosed
+   delimiter around `sys_mq_getsetattr`), so the branch was restored to its
+   verified commit `8e1156e9`.  It needs a dedicated merge pass with block-level
+   review, not a blind keep-both; `test-linux` follows.
 6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
    is running; V1 (headless compute) is implemented but the host lavapipe
    compute path crashes in JIT on dispatch, so V1 is not claimed. See
