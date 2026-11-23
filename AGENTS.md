@@ -180,7 +180,8 @@ The user's explicit steering for this repository:
   demand-paged with zero-fill faults and COW `fork` (A66,
   `docs/DEMAND_PAGING.md`); file-backed maps are cache-backed/lazy via the
   bounded 32 MiB page cache (A94, `docs/PAGE_CACHE.md`), but the ELF loader
-  remains eager. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
+  remains eager. A bounded read-only `/proc` M1 (A95, `docs/PROCFS.md`)
+  synthesizes live process/system files per open without VFS nodes. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
   wait4, basic signals, pipes/poll, epoll (level, edge and one-shot),
   eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
   PTY/job-control are implemented; strict seccomp and

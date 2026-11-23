@@ -529,6 +529,9 @@ These are real and verified against the code; do not assume otherwise.
   `U/S=1`, kernel pages `U/S=0`), so Meltdown-style attacks are not mitigated.
   SMEP/SMAP/NX are enabled, and user copies go through explicit page-table
   walks with range and permission checks.
+* **Read-only `/proc` M1.** Live `meminfo`/`cpuinfo`/`stat`/`uptime`/
+  `loadavg`/`mounts` plus per-pid `status`/`stat`/`statm`/`maps`/`limits`
+  and `self/fd` links are synthesized per open; see `docs/PROCFS.md`.
 * **No ASLR, no swap.** Native mappings are eager; Linux anonymous private
   mappings are demand-paged, `fork` is copy-on-write and mounted-file maps use
   a bounded 32 MiB page cache (see `docs/DEMAND_PAGING.md`,
