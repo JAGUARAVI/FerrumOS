@@ -1221,6 +1221,7 @@ def main() -> int:
     print("  PASS sched: getparam/getscheduler SCHED_OTHER, setparam/setscheduler, EINVAL/EPERM/ESRCH/EFAULT")
     print("  PASS getpriority/setpriority: Linux 20-nice, clamping, EINVAL/ESRCH")
     print("  PASS sendmmsg/recvmmsg: 2-message batch, msg_len, EBADF, vlen EINVAL")
+    print("  PASS data movement: sendfile/splice/tee/copy_file_range/fallocate/process_vm real bytes, offsets, short counts and errno on FFS2")
     print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
     print("  PASS io_uring: SINGLE_MMAP rings, NOP/READV/WRITEV/FSYNC/POLL_ADD, registered files/buffers, CQE order/errors, shared-ring threads, teardown")
     print("  RESULT: PASS")
