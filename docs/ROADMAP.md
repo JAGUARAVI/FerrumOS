@@ -1,3 +1,10 @@
+> **Status note (2026-11-23):** this file is a historical plan.  The authoritative
+> implemented/verified state is `docs/AGENT_LEDGER.md`.  Several items below that
+> say "remaining" have since merged: native D-Bus M1, GTK3/GTK4 demo windows,
+> the bounded page cache, IOAPIC/MSI, ACLs/xattrs, and Unix sockets/
+> `SCM_RIGHTS`/memfd/PTY.  Firefox/Zen, X11/EGL, quotas/fsck repair and Linux-
+> task SMP remain open.
+
 # FerrumOS roadmap and remaining work
 
 This is the living plan. It is based on the user's direction (a mature

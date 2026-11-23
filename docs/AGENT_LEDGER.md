@@ -212,40 +212,49 @@ reports but are part of the verified baseline.
 - **Wayland:** A22’s Unix/memfd/PTY is the foundation; DRM/evdev/EGL/GTK and
   a compositor are still missing.
 
-## Merge queue (next)
+## Merge queue (2026-11-23, main `2c0097d9`)
 
-1. A14 (mount/FAT32/block) — user-visible FS maturity.
-2. A22 (IPC/PTY) — adapt to A25 fd table during/after.
-3. A25 (dynamic fd table) — then A21/A22 rebase.
-4. A26 (kernel relocation) — reconcile VMM/PML4/loaders.
-5. A27/A28 (FFS2 host write/permissions/snapshots) as they return.
-6. A21/A23/A18 as they return.
+1. Restore a green current main: `make test` 36/36 BIOS+UEFI,
+   `make test-desktop` with a saved `termok` row, `make test-linux`, `make verify`.
+2. `perf2`: rebased clean; run `test-abi-perf`, `test-nativeapi`,
+   `test-nativeabi`, `test`, `verify`, then merge.
+3. `ffs2only`: `test-fs` (mount/FAT and links already PASS), `test-largefile`
+   300 MiB COW, `test-ffs2`; then merge.
+4. `adminabi` and `fileabi`: rebase onto current main, `test-linux` PASS and
+   regenerated matrix; then merge.
+5. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
+   `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
+6. Firefox headless/window remains blocked; do not merge as a render claim.
 
-## Active integration streams (base main `c45ae341`)
+## Active integration streams (base main `2c0097d9`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | commit salvaged tree, `test-fs`/`test-ffs2`/`test-largefile`/`test-linux`/browser/GTK |
-| real terminal | `terminal` / `/tmp/ferrum-terminal` | `user/desktop` PTY terminal | `make test-desktop` with `TERM-OK` parsed output |
-| Firefox gdk-pixbuf/window | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | toplevel/title + non-black QMP |
-| ACL enforcement | `ffs2xattr` / `/tmp/ferrum-ffs2xattr` | VFS ACL checks | named-user/group allow/deny probes |
-| process_vm/splice | `linuxio` / `/tmp/ferrum-linuxio` | Linux ABI | byte/errno probes + matrix |
-| SysV IPC/mqueue | `ipcabi` / `/tmp/ferrum-ipcabi` | Linux ABI | real shm/sem/msg/mq probes |
-| file/AIO | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | byte/errno probes + matrix |
-| admin/time/mount | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | quotactl + itimer/mount-API probes |
-| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | xdg_popup/input-region/touch gates |
-| package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction + builtin gates |
-| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | manager/session/CLI tests |
+| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | `test-largefile`, full `test-fs`, `test-ffs2` |
+| native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | rebased native/perf/boot gates |
+| Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
+| file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | rebase + `test-linux` |
+| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | rebase + `test-linux` |
+| Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
+| package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
+| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | `test-dbus`/svcd |
+| storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | `test-fs` |
 
-Merge order: FFS1 removal (touches `linux.rs`) → terminal (userland) → ACL → linuxio/ipcabi/fileabi/adminabi → wayland2 → userland2 → logind. Each after rebased gates, followed by `make test`/`verify` and a ledger row. Storagefix, perf2, gpu2 and sysfs salvage is listed below.
+## Unclaimed gap list
 
-## Unclaimed gap list (not yet merged, no active worker)
-
-- Firefox/Zen: headless PNG, guest NSS-open, real window, gdk-pixbuf MIME/VMA fault (`/disk/share/xkb/us.xkb`), `gfxtest` spawn `EOPNOTSUPP`.
-- Kernel: FFS1 file-VMA fault path; UEFI virtio BAR; physical-hardware validation.
-- Linux ABI still ENOSYS after A119: remaining families not assigned to the active workers above (security/caps/keys/BPF/perf/pkeys/landlock/memfd_secret/mseal; procfs accounting; sysfs; POSIX AIO extras; xattrat 463–466).
-- Native perf: vDSO TSC extrapolation, registered fds, batched poll, scheduler/page-allocator locks, per-call allocation removal.
-- GPU: render node/PRIME/dmabuf/syncobj, GBM/EGL/GLES/Vulkan.
-- Desktop: clipboard UI in the native shell, IME/accessibility/multi-output, GPU compositor, X11/XWayland.
-- FFS2: quotas, LSM labels, large xattr values, fsck repair, writable snapshots/rollback.
-- Networking: DHCPv6/RDNSS, fragmentation, MLD, IPv4-mapped dual-stack, netlink configuration/neighbour dumps.
+- Firefox/Zen: headless PNG, guest NSS-open, real window, `gfxtest` spawn
+  `EOPNOTSUPP`, storage completion; Zen has never run.
+- Linux ABI: 136 ENOSYS. Highest-value missing families are caps/keys/BPF
+  syscall/perf/userfaultfd/pkeys/landlock/memfd_secret/mseal, mount-construction
+  fds, fanotify, ptrace; `adminabi`/`fileabi` cover pan of the time/file slice.
+- FFS2: quotas, LSM labels, >2048-byte xattrs, fsck repair, writable
+  snapshots/rollback; FFS1 removal is still a branch.
+- Networking: DHCPv6/RDNSS, fragmentation/reassembly, MLD, IPv4-mapped
+  dual-stack, netlink configuration, WiFi.
+- Desktop: X11/XWayland, GBM/EGL/GLES/Vulkan, clipboard UI, IME/accessibility,
+  multi-output, GPU compositor, logind/session.
+- GPU: GBM/EGL/GLES/Vulkan, cross-device PRIME, compositor integration.
+- Kernel/hardware: physical-hardware validation, ATA bus-master DMA, IOMMU,
+  x2APIC, Linux-task SMP, suspend/resume.
+- Userland/system: PID 1/login/PAM/shadow, writable homes, remote package
+  repository/signatures, cgroup/resource control.
