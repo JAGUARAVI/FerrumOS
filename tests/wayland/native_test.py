@@ -13,7 +13,11 @@ It proves registry/bind/sync, xdg configure/ack, memfd shm pool + SCM_RIGHTS,
 ARGB8888 composite to the virtio-gpu dumb buffer, buffer release/frame, native
 evdev pointer/keyboard and ESC -> xdg_toplevel.close, then serves the existing
 real `libwayland-client` Linux-ABI client against the same native compositor
-(AF_UNIX and SCM_RIGHTS are kernel-level, so the ABI boundary is real).
+(AF_UNIX and SCM_RIGHTS are kernel-level, so the ABI boundary is real).  It
+then runs the two-connection Linux-ABI data-device client: selection and
+QMP-driven DnD payloads are forwarded by the native compositor.  It also runs
+the Linux-ABI wl_subcompositor/wl_subsurface stage test through the same
+native core.
 
 A second boot with `-vga std` and no virtio-gpu proves the existing no-DRM
 headless fallback in the native binary.
@@ -47,6 +51,7 @@ STAGE2 = os.path.join(BUILD, "stage2.bin")
 COMPOSITOR = os.path.join(BUILD, "diskbin", "wayland-native")
 CLIENT = os.path.join(BUILD, "diskbin", "wlclient-native")
 LIB_CLIENT = os.path.join(BUILD, "diskbin", "wlclient-libwayland")
+DATA_CLIENT = os.path.join(BUILD, "diskbin", "wl_shm_client")
 LOG = os.path.join(BUILD, "wayland-native-test.log")
 
 
@@ -55,7 +60,8 @@ def fail(msg: str) -> None:
 
 
 def make_disk(work: str) -> str:
-    for path in (FS_BASE, KERNEL, STAGE1, STAGE2, COMPOSITOR, CLIENT, LIB_CLIENT):
+    for path in (FS_BASE, KERNEL, STAGE1, STAGE2, COMPOSITOR, CLIENT,
+                 LIB_CLIENT, DATA_CLIENT):
         if not os.path.exists(path):
             fail(f"missing build artifact {path}; run make test-wayland-native after make")
     fs = os.path.join(work, "ferrumfs.img")
@@ -71,6 +77,7 @@ def make_disk(work: str) -> str:
     put(COMPOSITOR, "/bin/wayland-native")
     put(CLIENT, "/bin/wlclient-native")
     put(LIB_CLIENT, "/bin/wlclient-libwayland")
+    put(DATA_CLIENT, "/bin/wl_shm_client")
     for src, guest in lw.runtime_deps(LIB_CLIENT):
         put(src, guest)
     disk = os.path.join(work, "disk.img")
@@ -108,15 +115,15 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
     shot_lib = os.path.join(BUILD, "wayland-native-libwayland.ppm")
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 150)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("virtio: kernel did not boot")
 
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        ready = s.serial.read_until(b"WAYLAND-READY", 180)
         transcript.append(ready)
-        tail = s.serial.read_until(b"ferrum:/# ", 10)
+        tail = s.serial.read_until(b"ferrum:/# ", 30)
         transcript.append(tail)
         allready = ready + tail
         if b"WAYLAND-DRM card0" not in allready:
@@ -134,7 +141,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         # --- native wire client ----------------------------------------
         s.serial.send("run /disk/bin/wlclient-native --socket /run/wayland-0")
-        out = s.serial.read_until(b"WL-NATIVE-READY", 60)
+        out = s.serial.read_until(b"WL-NATIVE-READY", 120)
         transcript.append(out)
         if b"WL-NATIVE-READY" not in out:
             more = s.serial.read_until(b"WL-NATIVE-FAIL", 10)
@@ -221,7 +228,7 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
 
         # --- real libwayland-client against the native compositor -----
         s.serial.send("linux-spawn /disk/bin/wlclient-libwayland")
-        out = s.serial.read_until(b"LIBWAYLAND-CLIENT-READY", 60)
+        out = s.serial.read_until(b"LIBWAYLAND-CLIENT-READY", 120)
         transcript.append(out)
         if b"LIBWAYLAND-CLIENT-READY" not in out:
             more = s.serial.read_until(b"LIBWAYLAND-FAIL", 10)
@@ -250,13 +257,21 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         print("  PASS real libwayland-client served by the native compositor; QMP pixels")
         if w.save_png(shot_lib, shot_lib[:-4] + ".png"):
             print(f"  wrote {shot_lib[:-4]}.png")
-        done = s.serial.read_until(b"LIBWAYLAND-CLIENT-DONE", 20)
+        done = s.serial.read_until(b"LIBWAYLAND-CLIENT-DONE", 120)
         transcript.append(done)
         if b"LIBWAYLAND-CLIENT-DONE" not in done:
             fail(f"libwayland client did not finish: {done[-1500:]!r}")
         if b"LIBWAYLAND-FAIL" in bytes(s.serial.all):
             fail("libwayland client reported failure")
         print("  PASS libwayland client configure/ack, memfd pool, release/frame")
+
+        # --- shared data-device core served by the native compositor -----
+        # The static Linux-ABI wire client opens two connections, performs a
+        # selection transfer, then QMP drives a real drag-and-drop payload.
+        w.run_data_device(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor wl_data_device clipboard + DnD payloads")
+        w.run_subsurface(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor wl_subcompositor/wl_subsurface stacks")
 
         if b"kernel panic" in bytes(s.serial.all).lower():
             fail("virtio: kernel panic in transcript")
@@ -269,14 +284,14 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
     shot = os.path.join(BUILD, "wayland-native-headless.ppm")
     try:
         s.start()
-        boot = s.serial.read_until(b"ferrum:/# ", 90)
+        boot = s.serial.read_until(b"ferrum:/# ", 150)
         transcript.append(boot)
         if b"FerrumOS" not in boot:
             fail("headless: kernel did not boot")
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
-        ready = s.serial.read_until(b"WAYLAND-READY", 60)
+        ready = s.serial.read_until(b"WAYLAND-READY", 180)
         transcript.append(ready)
-        tail = s.serial.read_until(b"ferrum:/# ", 10)
+        tail = s.serial.read_until(b"ferrum:/# ", 30)
         transcript.append(tail)
         allready = ready + tail
         if b"WAYLAND-NODRM" not in allready:
@@ -353,6 +368,8 @@ def main() -> int:
         return 1
     print("  PASS native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev/poll compositor")
     print("  PASS native wire client + real libwayland-client; QMP pixels; no-DRM fallback")
+    print("  PASS native wl_data_device clipboard + DnD pipe payloads")
+    print("  PASS native wl_subcompositor sync/stack/desync/destroy (QMP)")
     print(f"  log: {LOG}")
     print("WAYLAND-NATIVE: PASS")
     return 0

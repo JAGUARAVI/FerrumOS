@@ -219,6 +219,17 @@ impl Writer {
         self
     }
 
+    /// Encode a nullable Wayland string: `None` is wire length 0.
+    pub fn opt_string(&mut self, s: Option<&str>) -> &mut Self {
+        match s {
+            Some(v) => self.string(v),
+            None => {
+                self.u32(0);
+                self
+            }
+        }
+    }
+
     pub fn array(&mut self, bytes: &[u8]) -> &mut Self {
         self.u32(bytes.len() as u32);
         self.buf.extend_from_slice(bytes);
@@ -260,8 +271,19 @@ impl<'a> Reader<'a> {
     }
 
     pub fn string(&mut self, object: u32) -> PResult<String> {
+        match self.opt_string(object)? {
+            Some(s) => Ok(s),
+            None => Err(ProtoError::new(object, 3, "unexpected null string")),
+        }
+    }
+
+    /// Decode a nullable Wayland string: wire length 0 is `None`.
+    pub fn opt_string(&mut self, object: u32) -> PResult<Option<String>> {
         let len = self.u32()? as usize;
-        if len == 0 || len > MAX_STRING || self.off + len > self.data.len() {
+        if len == 0 {
+            return Ok(None);
+        }
+        if len > MAX_STRING || self.off + len > self.data.len() {
             return Err(ProtoError::new(object, 3, "invalid string length"));
         }
         let raw = &self.data[self.off..self.off + len];
@@ -274,7 +296,7 @@ impl<'a> Reader<'a> {
         if self.off > self.data.len() {
             return Err(ProtoError::new(object, 3, "truncated string padding"));
         }
-        Ok(String::from(s))
+        Ok(Some(String::from(s)))
     }
 
     /// Read one Wayland array and return its bytes (padding excluded).

@@ -37,7 +37,7 @@ GPU/EGL/clipboard/X11 support.*
 | Demo apps | yes: live Clock, `/etc/motd` terminal with editable input line, live About, live SYS_INFO System Monitor, keybind cheatsheet |
 | Compositor policy | yes: multiple xdg toplevels, click-to-raise, focus-on-map/focus fallback, titlebar move grab, maximize/unmaximize configure, close |
 | Workspaces | yes, **client-side only**: tag/unmap/remap this shell's toplevels; no workspace protocol |
-| Clipboard / IME / DnD | **no** |
+| Clipboard / DnD | **compositor M1 yes** (selection + DnD fd payloads, `make test-wayland`); **shell UI no** |
 | GPU / EGL / dmabuf / blur | **no**; CPU XRGB8888/ARGB8888 composition into one DRM dumb buffer |
 | Test | `make test-desktop` (BIOS q35, virtio-gpu, QMP), plus a no-DRM headless self-test |
 | UEFI desktop gate | **not added** (see [Coverage and evidence](#coverage-and-evidence)) |
@@ -167,9 +167,13 @@ native-ABI and Linux-ABI compositor builds.
    `(16 + 32*i, 48 + 32*i)` for `i % 4`.  xdg-shell has no client-positioned
    toplevels; users move windows with `xdg_toplevel.move`.
 
-The protocol is still only `wl_shm`, `wl_seat` and xdg-shell.  There is **no**
-custom shell protocol, no layer-shell, no xdg-decoration, no popup/subsurface
-and no data-device.
+The compositor also implements `wl_data_device_manager` v3 (selection, DnD,
+pipe-backed payloads) and `wl_subcompositor`/`wl_subsurface` (sync/desync,
+parent/sibling stacks, parent-relative shm composition) as separate protocol
+milestones.  The native shell here does not yet create data sources/offers,
+expose copy/paste UI or use subsurface children; its About window deliberately
+still reports no clipboard support for *this shell*.  There is no custom shell
+protocol, no layer-shell, no xdg-decoration and no xdg popup.
 
 ## Shell behaviour
 
@@ -198,6 +202,8 @@ and no data-device.
   line, Enter appends a line, Backspace edits.
 * **About**: `/etc/version`, ABI, protocol, output size, tasks, memory,
   uptime, clock, and an explicit `CPU-only · no GPU/EGL · no clipboard` line.
+  That line is about this shell's UI: the shared compositor supports
+  `wl_data_device_manager` selection/DnD, but the toolkit does not yet opt in.
 * **System Monitor**: memory meter and rows for tasks, CPUs, uptime, display,
   TSC and ABI, all from live `SYS_INFO`; serial `DESKTOP-SYSMON` records the
   same values.
@@ -331,11 +337,14 @@ Coverage boundaries:
   toolkit compatibility.
 * No X11 or XWayland; no Wayland protocol other than the bounded
   `wl_compositor`/`wl_shm`/`wl_seat`/`wl_output`/xdg-shell surface.
-* No layer-shell, xdg-decoration, server-side decorations, subsurfaces,
-  popups, xdg-activation, foreign-toplevel, screencopy, viewporter or
-  fractional-scale protocol.
-* No clipboard, primary selection, data-device, drag-and-drop, input method,
-  text-input or accessibility (AT-SPI) stack.
+* No layer-shell, xdg-decoration, server-side decorations, xdg popups,
+  xdg-activation, foreign-toplevel, screencopy, viewporter or fractional-scale
+  protocol.  The compositor has a shm subsurface M1, but this shell does not
+  use child surfaces.
+* The shared compositor has a data-device M1 (selection, drag-and-drop, fd
+  payload forwarding; see [WAYLAND.md](WAYLAND.md)).  This native shell still
+  has no clipboard UI, no primary selection, no DnD source/target handling,
+  no input method, no text-input and no accessibility (AT-SPI) stack.
 * No GPU, EGL, GLES, Vulkan, GBM, dmabuf/PRIME, explicit sync, page-flip
   events, cursor plane or hardware overlay.
 * No animations/frame pacing, no blur/transparency shaders, no damage
