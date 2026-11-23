@@ -77,7 +77,7 @@ struct NativeVdso {             // 160 bytes used of a 4096-byte page
     u64 ns_per_tsc_q32;         // Q32 ns per TSC tick = (1e9 << 32) / tsc_hz
     u64 slew_q32;               // Q32 rate multiplier = (1e6 + ppm) << 32 / 1e6
     i64 slew_ppm;               // signed rate correction in ppm (diagnostic)
-    u64 extrap_max_ns;          // per-read extrapolation cap (20 ms)
+    u64 extrap_max_ns;          // per-read extrapolation cap (100 ms)
     u64 lead_max_ns;            // anchor-vs-PIT lead cap (100 ms)
     u64 seq;                    // seqlock: odd while a refresh is in flight
     u64 _reserved[4];
@@ -85,28 +85,49 @@ struct NativeVdso {             // 160 bytes used of a 4096-byte page
 ```
 
 The page is filled at task creation (`user::spawn`/`exec` -> `publish_vdso`)
-and refreshed by `user::vdso_refresh()` on every context switch.  Version 3
-publishes an **anchor plus a rate** instead of a frozen snapshot:
+and refreshed by `user::vdso_refresh()` on every context switch.  Native
+time and identity syscalls (`SYS_CLOCK_GETTIME`, `SYS_GETPID`, `SYS_GETPPID`,
+`SYS_UPTIME`, `SYS_TICKS`) also re-anchor it at most once per 2 ms
+(`vdso_tick`), which keeps a task the scheduler keeps re-electing refreshed
+without adding work to the hot read/write/poll paths.  Version 3 publishes an
+**anchor plus a rate** instead of a frozen snapshot:
 
 ```
 mono_ns = mono_ns_at_update
-        + min( (rdtsc - tsc_at_update) * ns_per_tsc_q32 * slew_q32 >> 64,
-               extrap_max_ns )
+        + (rdtsc - tsc_at_update) * ns_per_tsc_q32 * slew_q32 >> 64
 real_ns = real_ns_at_update + the same TSC delta
 ```
 
-`mono_ns_at_update` is advanced by the TSC delta at each refresh, clamped so
-it never regresses and never lags the PIT clock, and capped at
-`pit_ns + lead_max_ns` so a TCG host pause cannot make the native clock
-diverge arbitrarily from the kernel's own PIT time base.  `real_ns_at_update`
-is re-anchored to the RTC/PIT wall clock at each refresh (so an explicit
-`ntp` step is visible).  `slew_ppm` is a bounded rate correction derived from
-the measured PIT-vs-TSC interval: it is clamped to +/-5 % and changes by at
-most 0.1 % per refresh, which keeps the clock effectively non-decreasing.
+`mono_ns_at_update` is advanced by the TSC delta scaled by the *previous*
+slew at each refresh.  That is exactly the value a ring-3 reader could have
+observed just before the refresh, so a refresh never moves the clock
+backwards.  It is also floored at the PIT value and capped at
+`pit_ns + lead_max_ns`: when the cap would regress, the anchor holds instead
+of stepping back.  `real_ns_at_update` is re-anchored to the CMOS RTC on a
+full refresh (so an explicit `ntp` step is visible) and advanced by the same
+TSC interval on the syscall-entry re-anchor.
+
+`slew_ppm` is a bounded rate correction derived from the measured PIT-vs-TSC
+interval.  It is clamped to +/-50 % and moves by at most 2 % per sample.  The
+wide bound exists because QEMU TCG calibrates the TSC once at boot and that
+single sample can be tens of percent off under host load; the correction
+converges over a few tens of milliseconds and is then a normal oscillator
+trim.  On silicon the measured error is tiny and the correction stays near
+zero.  The lead cap is the hard bound on divergence from the PIT time base.
+
 `seq` is a seqlock (odd while updating), so a ring-3 reader retries instead
-of consuming a torn anchor/rate pair.  The result has TSC resolution
-(sub-millisecond, typically tens of nanoseconds) between context switches,
-while `SYS_CLOCK_GETTIME` reads the same page and formula.
+of consuming a torn anchor/rate pair; the writer disables interrupts around
+the update, so two context switches cannot interleave two writers.  The
+result has TSC resolution (sub-millisecond, typically tens of nanoseconds)
+between refreshes, while `SYS_CLOCK_GETTIME` reads the same page and formula
+after re-anchoring.
+
+If a task runs entirely in ring 3 and does not call a time syscall for the
+whole `extrap_max_ns` window (100 ms), `clock_monotonic_ns`/
+`clock_realtime_ns` take one `SYS_CLOCK_GETTIME` trap.  That trap re-anchors
+the page and returns a fresh value, so the clock never freezes; the cost is
+one trap per 100 ms of pure ring-3 execution.  A program that makes any time
+or identity syscall never pays it.
 
 `pid`/`ppid`/`uid`/`gid` are fixed for the lifetime of a native task; `exec`
 re-publishes the page.  Version 2 pages remain readable (they stop at
@@ -237,17 +258,29 @@ without a published v3 page falls back to the PIT/RTC millisecond value.
 `SYS_POLL` (76) snapshots the whole `pollfd` array once at entry and writes
 `revents` back in 64-entry chunks; a blocking call does not re-read user
 memory on every wakeup.  `pollset_register` (80) takes the same 8-byte
-`pollfd` layout with `1..=64` descriptors, resolves each descriptor once and
-returns a per-address-space handle carrying a generation token.  Handles are
-not inherited by `spawn` and are destroyed by `exec` and task exit (the
-address space owns them); a handle presented by another process is `EINVAL`.
-`pollset_wait` (81) evaluates the registered descriptors and writes one
-little-endian `u16` per entry; a descriptor closed or reused after
-registration reports `POLLNVAL` (the kernel stores the open-file generation,
-not just the descriptor number).  `pollset_free` (82) releases the slot; a
-stale handle returns `EINVAL`.  Four sets per process is the current bound;
-`pollset_register` returns `ENOMEM` when all are in use.  The native poll
-path is independent of Linux `poll`/`epoll`.
+`pollfd` layout with `1..=64` descriptors, resolves each descriptor once,
+takes a reference on its open-file description and returns a
+per-address-space handle carrying a generation token.  The reference pins the
+description, so `pollset_wait` evaluates it without a per-descriptor
+fd-table lookup or refcount pair; the fd table is only consulted again by
+`close`/`dup2` invalidation.
+
+`close` or the replacement half of `dup2` marks every registered entry that
+names the descriptor stale and drops its pin immediately (so a closed pipe
+end still reports HUP to its peer).  A stale entry reports `POLLNVAL` and
+never follows a reopened descriptor that reused the number; the rest of the
+set keeps its readiness results.  `pollset_wait` (81) writes one
+little-endian `u16` per entry.  `pollset_free` (82) releases the slot and
+every pin; a stale handle returns `EINVAL`.  Handles are not inherited by
+`spawn` and are destroyed by `exec` and task exit (the address space owns
+them); a handle presented by another process is `EINVAL`.  Four sets per
+process is the current bound; `pollset_register` returns `ENOMEM` when all
+are in use.  The native poll path is independent of Linux `poll`/`epoll`.
+
+Registered sets pin at most `4 x 64` descriptions; a set that is never freed
+keeps those descriptions alive until `exec` or exit (the descriptors may be
+closed and then report `POLLNVAL`, in which case the pin is already gone).
+Registration is therefore a resource commitment, not a free cache.
 
 `open` flags (rdx, third argument): `O_RDONLY=0`, `O_WRONLY=1`,
 `O_RDWR=2`, `O_CREAT=0x40`, `O_NOCTTY=0x100`, `O_TRUNC=0x200`,

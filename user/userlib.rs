@@ -110,8 +110,11 @@ fn mul_q32(value: u64, q32: u64) -> u64 {
 }
 
 /// Ring-3 extrapolation of a v3 vDSO clock.  Returns `None` when the page is
-/// not version 3 or a refresh could not be read consistently; callers then
-/// fall back to the v2 snapshot or a trap.
+/// not version 3, a refresh could not be read consistently, or the TSC delta
+/// has reached the published extrapolation cap.  The last case is deliberate:
+/// a task that makes no syscall for the whole cap window takes one
+/// `SYS_CLOCK_GETTIME` trap, which re-anchors the page, instead of reading a
+/// frozen clock forever.
 #[inline(always)]
 fn vdso_clock(clockid: usize) -> Option<u64> {
     let p = vdso_ptr();
@@ -138,8 +141,14 @@ fn vdso_clock(clockid: usize) -> Option<u64> {
             if s1 != s2 {
                 continue;
             }
+            if cap == 0 || rate == 0 {
+                return None;
+            }
             let dt = rdtsc_now().wrapping_sub(tsc0);
-            let ns = mul_q32(mul_q32(dt, rate), slew).min(cap);
+            let ns = mul_q32(mul_q32(dt, rate), slew);
+            if ns >= cap {
+                return None;
+            }
             return Some(anchor.saturating_add(ns));
         }
         None
@@ -470,12 +479,16 @@ pub fn uptime() -> u64 {
 
 /// Monotonic nanoseconds since boot, read entirely in ring 3 from the vDSO.
 ///
-/// Version 3 returns `anchor + min(dt_tsc * rate * slew, 20 ms)`: the anchor
-/// is re-derived from the PIT at every context switch, and the TSC delta
-/// supplies sub-millisecond resolution between switches.  The native
-/// `SYS_CLOCK_GETTIME` uses the same page and formula, so the two paths
-/// agree.  Version 2 kernels return their PIT snapshot; a kernel without a
-/// vDSO falls back to `SYS_TICKS` plus the published TSC frequency.
+/// Version 3 returns `anchor + dt_tsc * rate * slew`: the anchor is
+/// re-derived from the PIT at every context switch and native time/identity
+/// syscall, and the TSC delta supplies sub-millisecond resolution between
+/// refreshes.
+/// The kernel's `SYS_CLOCK_GETTIME` uses the same page and formula, so the
+/// two paths agree.  If a ring-3-only loop exhausts the published
+/// extrapolation window, this takes one trap (which re-anchors the page)
+/// rather than returning a frozen value.  Version 2 kernels return their
+/// PIT snapshot; a kernel without a vDSO falls back to `SYS_TICKS` plus the
+/// published TSC frequency.
 pub fn clock_monotonic_ns() -> u64 {
     if let Some(ns) = vdso_clock(CLOCK_MONOTONIC) {
         return ns;

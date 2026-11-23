@@ -1,0 +1,262 @@
+{
+  "tag": "m2-final2",
+  "baseline": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 50000,
+        "total": 3644602,
+        "cpo100": 7289
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 50000,
+        "total": 39054836,
+        "cpo100": 78109
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 79133448,
+        "cpo100": 395667
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 16730630,
+        "cpo100": 83653
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 82853514,
+        "cpo100": 414267
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 597944322,
+        "cpo100": 11958886
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 497820848,
+        "cpo100": 9956416
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 609198282,
+        "cpo100": 12183965
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 545172868,
+        "cpo100": 10903457
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 321980918,
+        "cpo100": 6439618
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 141166982,
+        "cpo100": 2823339
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 359508554,
+        "cpo100": 7190171
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 224227578,
+        "cpo100": 4484551
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 99714296,
+        "cpo100": 4985714
+      },
+      "NATIVE/regpoll16_empty": {
+        "n": 2000,
+        "total": 91725048,
+        "cpo100": 4586252
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "vdso_v3_seq_even": true,
+      "vdso_v3_rate": true,
+      "vdso_v3_extrap_cap": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_vdso_submillisecond": true,
+      "clock_vdso_extrapolates": true,
+      "clock_vdso_trap_agreement": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true,
+      "pollset_empty": true,
+      "pollset_ready": true,
+      "pollset_writable": true,
+      "pollset_closed_fd": true,
+      "pollset_reuse_nval": true,
+      "pollset_matches_poll": true,
+      "pollset_close_releases": true,
+      "pollset_free_releases": true,
+      "pollset_bad_handle": true,
+      "pollset_short_out": true,
+      "pollset_free": true,
+      "pollset_after_free": true,
+      "pollset_double_free": true,
+      "pollset_too_many": true,
+      "pollset_bad_fd": true,
+      "regpoll_spawn_child_exit": true,
+      "regpoll_spawn_parent_kept": true,
+      "regpoll_exec_cleared": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "vdso_v3": 0,
+      "clock": 1,
+      "iovec": 1,
+      "pollset": 0
+    }
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 50000,
+        "total": 2795364,
+        "cpo100": 5590
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 50000,
+        "total": 36356572,
+        "cpo100": 72713
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 115689578,
+        "cpo100": 578447
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 14017422,
+        "cpo100": 70087
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 104941026,
+        "cpo100": 524705
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 523361586,
+        "cpo100": 10467231
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 578243614,
+        "cpo100": 11564872
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 693468034,
+        "cpo100": 13869360
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 552887116,
+        "cpo100": 11057742
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 286105340,
+        "cpo100": 5722106
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 204405176,
+        "cpo100": 4088103
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 322218218,
+        "cpo100": 6444364
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 209560144,
+        "cpo100": 4191202
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 102940812,
+        "cpo100": 5147040
+      },
+      "NATIVE/regpoll16_empty": {
+        "n": 2000,
+        "total": 78165972,
+        "cpo100": 3908298
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "vdso_v3_seq_even": true,
+      "vdso_v3_rate": true,
+      "vdso_v3_extrap_cap": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_vdso_submillisecond": true,
+      "clock_vdso_extrapolates": true,
+      "clock_vdso_trap_agreement": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true,
+      "pollset_empty": true,
+      "pollset_ready": true,
+      "pollset_writable": true,
+      "pollset_closed_fd": true,
+      "pollset_reuse_nval": true,
+      "pollset_matches_poll": true,
+      "pollset_close_releases": true,
+      "pollset_free_releases": true,
+      "pollset_bad_handle": true,
+      "pollset_short_out": true,
+      "pollset_free": true,
+      "pollset_after_free": true,
+      "pollset_double_free": true,
+      "pollset_too_many": true,
+      "pollset_bad_fd": true,
+      "regpoll_spawn_isolated": true,
+      "regpoll_spawn_child_exit": true,
+      "regpoll_spawn_parent_kept": true,
+      "regpoll_exec_cleared": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "vdso_v3": 1,
+      "clock": 1,
+      "iovec": 1,
+      "pollset": 1
+    }
+  }
+}
