@@ -248,10 +248,13 @@ reports but are part of the verified baseline.
 6. Vulkan: V0 (loader + lavapipe enumeration) reaches the guest: the kernel
    logs `linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no marker appears
    within 3600 s because the 137 MiB lavapipe/LLVM closure pages in at
-   ~100 KiB/s on single-word ATA PIO.  V1 (headless compute) is implemented
-   but the host lavapipe compute path crashes in JIT on dispatch.  `atafast`
-   (`rep insw/outsw`) has `test-ffs2` PASS and is the immediate V0 A/B and
-   merge candidate.  See `docs/VULKAN.md`.
+   ~100 KiB/s on IDE PIO.  The `atafast` A/B (`rep insw/outsw`) still moved
+   only 19 MB in 3:41 because QEMU emulates each PIO word, so it is not the
+   TCG fix; V0 now has a `--fast-disk` variant that boots a kernel-only IDE
+   image and mounts the FFS2 over **virtio-blk DMA** at `/disk`.  V1 (headless
+   compute) is implemented but the host lavapipe compute path crashes in JIT
+   on dispatch.  `atafast` remains a real-hardware PIO optimization; its
+   `test-ffs2` PASS.  See `docs/VULKAN.md`.
 7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.

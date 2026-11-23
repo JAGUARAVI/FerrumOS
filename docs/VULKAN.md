@@ -163,6 +163,16 @@ The guest gate requires exactly that enumeration inside FerrumOS, with the
 kernel reporting `linux-dyn: pid N exited (0)`.  Until that log exists, V0 is
 **not** passed.
 
+**Fast-disk V0 (DMA data disk).** The normal V0 image embeds the FFS2 closure
+on the IDE disk.  QEMU's IDE PIO emulation moves only about 100 KiB/s of guest
+data even after the `atafast` kernel replaces 256 `inw`s per sector with
+`rep insw` (measured 19 MB in 3:41 via QEMU `rchar`).  The test therefore has
+a `--fast-disk` variant: boot a kernel-only 64 MiB IDE image and attach the
+existing hybrid image as a second **virtio-blk** drive.  The kernel's boot scan
+auto-mounts the virtio FFS2 at `/disk`, so the 137 MiB closure is paged in
+over DMA instead of PIO.  This is a TCG test-bench fix, not a hardware or
+performance claim; real hardware still uses the ATA/AHCI paths.
+
 **Guest result (2026-11-23):** the guest booted and the kernel logged
 `linux-dyn: pid 2 started (/disk/bin/vkprobe)`, but no probe marker appeared
 within 3600 s and the child did not exit.  The loader never reached `main`:
