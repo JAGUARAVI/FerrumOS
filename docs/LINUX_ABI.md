@@ -247,6 +247,7 @@ magic/block counts),
 no_new_privs set/get), `seccomp` (strict + classic-BPF filter mode),
 `getrusage`, `sysinfo`,
 `epoll_wait`/`epoll_pwait`, `eventfd2`, `timerfd_create`/`settime`/`gettime`,
+`io_uring_setup`/`enter`/`register` (bounded shared-ring M1),
 POSIX `timer_create`/`settime`/`gettime`/`getoverrun`/`delete`,
 `futex` (WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with timeouts),
 `sched_yield`, `sched_getaffinity`,
@@ -526,6 +527,34 @@ timer returns `EAGAIN`.  `alarm`, `getitimer` and `setitimer` remain ENOSYS.
 one-shot/interval/absolute delivery, overrun, SIGEV_NONE, fork/exec
 semantics and the bounded table.
 
+### io_uring (425/426/427)
+
+`io_uring_setup`, `io_uring_enter` and `io_uring_register` implement a
+bounded M1 shared-ring subset.  `setup` accepts 2..4096 SQ entries (rounded
+to a power of two) plus an optional `IORING_SETUP_CQSIZE`; `SQPOLL`, `IOPOLL`
+and all other setup flags are `EINVAL`.  `IORING_FEAT_SINGLE_MMAP` is
+advertised: offset 0 maps the SQ ring, CQ ring and CQE array, and
+`IORING_OFF_SQES` maps the SQE array.  `enter` consumes published SQEs and
+supports `IORING_ENTER_GETEVENTS`; when the CQ ring is full it applies
+back-pressure instead of dropping a CQE.  `register` implements registered
+files (64) and buffers (16); other register opcodes are `EINVAL`.
+
+Supported SQEs are `NOP`, `READV`, `WRITEV`, `FSYNC`, `READ_FIXED`,
+`WRITE_FIXED` and `POLL_ADD`.  `IOSQE_FIXED_FILE` is the only SQE flag.
+CQEs carry the SQE `user_data`, the byte count or negative errno in `res`,
+and zero flags, in submission order for synchronous opcodes.  There is no
+SQPOLL/IOPOLL, linked/drained chain, async worker offload, EXT_ARG timeout or
+signal mask, cancellation, provided-buffer selection, personality,
+restriction, eventfd registration or registered-buffer page pinning.
+Queued `POLL_ADD` requests are bounded at 64 per ring and can only be dropped
+by closing the ring.  Ring pages are PMM-backed contiguous allocations shared
+through `PTE.SHARED`; fd close/exec/exit teardown and munmap are reference
+counted separately so a mapping can outlive its descriptor.  See
+`docs/IO_URING.md`; `tests/linux/io_uring_probe.c`,
+`tests/linux/io_uring_test.py` and `make test-linux` exercise real file I/O,
+CQE ordering, error paths, registered files/buffers, shared-ring threads,
+fork inheritance and close-on-exec teardown.
+
 ### Namespaces (mount, UTS, PID, IPC)
 
 `unshare(272)` accepts `CLONE_NEWNS` (`0x0002_0000`), `CLONE_NEWUTS`
@@ -768,14 +797,14 @@ python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
 Summary after the merged namespace + seccomp/POSIX-timer milestones:
-**201 numbers live**, **178 ENOSYS**, 114 numbers referenced by a probe (raw
+**216 numbers live**, **163 ENOSYS**, 117 numbers referenced by a probe (raw
 `SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
 the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  One
 checklist call remains absent: `quotactl` (and the namespace surface is a
-documented subset, not full Linux namespaces).  Do not read the 201 as "Linux
+documented subset, not full Linux namespaces).  Do not read the 216 as "Linux
 ABI complete": the live column includes intentional subsets (see the `notes`
 column) and some numbers are absent by design (user/net/cgroup namespaces,
-io_uring, quotas, NUMA policy, ...).  The matrix is the authority; this prose
+quotas, NUMA policy, ...).  The matrix is the authority; this prose
 only highlights the browser/toolkit-relevant pieces.
 
 ### Calls added/corrected in this milestone
@@ -869,18 +898,23 @@ Ordered by what blocks real applications first:
    `TIMER_ABSTIME`, millisecond PIT resolution).  `SIGEV_THREAD`,
    `SIGEV_THREAD_ID`, `siginfo.si_value` delivery and CPU-clock timers are
    absent; `alarm`, `getitimer` and `setitimer` remain absent.
-6. **Async/zero-copy file and socket calls** — `splice`, `tee` and
-   `copy_file_range` now work with bounded kernel-buffer copies (see the
-   data-movement section), but there is no zero-copy page handoff, reflink,
-   `vmsplice`, `preadv`/`pwritev`/`preadv2`/`pwritev2`, and `sendmmsg`/
-   `recvmmsg` remain limited to their existing loop forms.  Large copies and
-   DNS batching therefore do not get Linux's fast paths.
+6. **Async/zero-copy file and socket calls** — `splice`, `tee`,
+   `copy_file_range` and `sendfile` (regular file → socket/pipe) now work
+   with bounded kernel-buffer copies (see the data-movement section), but
+   there is no zero-copy page handoff, reflink, `vmsplice`, `preadv`/
+   `pwritev`/`preadv2`/`pwritev2`, and `sendmmsg`/`recvmmsg` remain limited to
+   their existing loop forms.  Large copies and DNS batching therefore do not
+   get Linux's fast paths.
 7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`
    implement the same-uid/gid attach check with partial counts, but `ptrace`,
    `kcmp`, `perf_event_open`, `process_madvise`, `process_mrelease` and
    pidfd thread-specific semantics (`PIDFD_THREAD`) are absent.
-8. **io_uring** — setup/enter/register are ENOSYS.  Nothing in glibc/GTK
-   requires it, but modern servers and some runtimes probe it.
+8. **io_uring maturity** — `setup`/`enter`/`register` now implement a bounded
+   shared-ring M1 (NOP/READV/WRITEV/FSYNC/READ_FIXED/WRITE_FIXED/POLL_ADD,
+   registered files/buffers).  SQPOLL/IOPOLL, worker offload, linked chains,
+   EXT_ARG timeouts, cancellation and provided-buffer selection remain absent.
+   Nothing in glibc/GTK requires io_uring, but servers and some runtimes probe
+   it; see `docs/IO_URING.md` for the exact limits.
 9. **futex extensions** — legacy futex WAIT/WAKE/BITSET/REQUEUE/CMP_REQUEUE
    work; `futex_waitv`, `futex_wake`, `futex_wait`, `futex_requeue`, PI and
    robust-list handling are absent (`set_robust_list` succeeds as a no-op).

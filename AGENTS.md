@@ -187,9 +187,9 @@ The user's explicit steering for this repository:
   PTY/job-control are implemented; strict seccomp with classic-BPF filters,
   `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4 toolkit
   windows and a bounded file-backed page cache are implemented; X11 and
-  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` and profile/NSS
-  initialization now pass on BIOS and UEFI ATA; no Firefox page, window or
-  Zen run is claimed. Current blockers are headless `gfxtest`/gdk-pixbuf and
+  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on BIOS and
+  UEFI ATA and Firefox writes a profile; the NSS SQL DB is staged and
+  queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven. Current blockers are headless `gfxtest`/gdk-pixbuf and
   content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
@@ -330,9 +330,10 @@ The user's explicit steering for this repository:
   write/truncate/create/mkdir/rename/unlink/rmdir, strict writable mount
   validation, a power-cut matrix, `ffs2snap create|list|delete`, read-only
   `mount ffs2 ata1s@NAME /mnt/snap ro` with generation pinning; see
-  `docs/FFS2_KERNEL.md`. Permissions/ACLs, hard links/symlinks, fallocate,
-  mmap, rollback/writable snapshots and kernel fsck repair are **not**
-  implemented.
+  `docs/FFS2_KERNEL.md`. Xattrs and POSIX ACL storage/inheritance are
+  implemented (A118); hard links/symlinks work. Access-ACL enforcement in
+  every VFS check, quotas, LSM labels, fallocate, rollback/writable snapshots
+  and kernel fsck repair remain incomplete.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
 
