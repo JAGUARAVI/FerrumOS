@@ -23,8 +23,8 @@ The test needs `PIL` only to write PNG copies of the PPM screenshots.
   after `GTK_HOLD` seconds.
 * `gtk_launch.c` — a tiny static Linux-ABI launcher.  The kernel shell has no
   per-command environment, so this sets the documented env and `execve`s the
-  GTK binary.  It also applies the current kernel workaround
-  (`MALLOC_MMAP_THRESHOLD_=0`), which is called out in `docs/GTK.md`.
+  GTK binary.  It deliberately does **not** override glibc malloc: the kernel
+  `brk` cap below ld.so at `0xE00000` is the real fix.
 * `wayland-fixture.patch` — test-only extensions to `user/wayland`:
   `wl_shm_pool.resize`, a minimal `wl_data_device_manager`, an XKB_V1 keymap
   file, late `ack_configure` handling, and `--no-seat`/`--no-input` flags.

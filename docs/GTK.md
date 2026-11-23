@@ -87,16 +87,12 @@ same fault at a `0x60xxxx` RIP.)  Before this probe, the GTK3 guest runs showed
 (sysmalloc)` assertion, or a jump to `0x20`, depending on which loader/heap
 bytes were overwritten.  All three are the same collision.
 
-**Workaround in `tests/gtk`:** the launcher sets
-`MALLOC_MMAP_THRESHOLD_=0` and `MALLOC_TRIM_THRESHOLD_=0`, forcing glibc's
-allocator to use `mmap` instead of growing `brk` into ld.so.  The GTK window
-proof depends on this workaround.  It is not a fix and is deliberately
-visible in `tests/gtk/gtk_launch.c`.
-
-**Smallest kernel next step:** make `sys_brk` refuse to map over
-`[brk_start, LD_BASE)`, or move `LD_BASE`/dynamic-loader mappings above the
-brk growth limit (and add a `brk`-past-2-MiB regression to `make test-linux`).
-Do not claim a general dynamic-binary heap until this is fixed.
+**Fixed in the kernel (A93, `23487b49`):** the in-tree ld.so moved from
+`0x600000` to `0xE00000`, `brk` is capped at `0xDFF000`, and
+`tests/linux/brk_probe.c` rejects `brk(0xF00000)`, proves the old break is
+unchanged, grows a normal 2 MiB heap and writes it.  `make test-linux`
+passes.  The GTK launcher no longer overrides `MALLOC_MMAP_THRESHOLD_`; the
+GTK window proof now uses the real loader/heap layout.
 
 ### 2. The shipped G6 compositor lacks four toolkit-facing features
 
@@ -150,8 +146,9 @@ compositor.
 
 The guest uses a static test launcher because the kernel shell has no
 per-command environment; it sets `WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`,
-`HOME`, `FONTCONFIG_FILE`, `XKB_CONFIG_ROOT`, `GCONV_PATH` and the malloc
-workaround, then `execve`s the real GTK binary.
+`HOME`, `FONTCONFIG_FILE`, `XKB_CONFIG_ROOT`, `GCONV_PATH` and the documented
+environment, then `execve`s the real GTK binary.  No malloc/mm->mmap
+workaround is used; the kernel `brk`/ld.so cap is the real fix.
 
 ## WebKitGTK (WebKit2) assessment
 
@@ -182,7 +179,8 @@ Inspected on the host, not run on FerrumOS:
 
 ## Firefox / Zen prerequisite list
 
-Already demonstrated for a GTK3 window (with the fixture/workaround):
+Already demonstrated for a GTK3 window (with the fixture compositor and the
+real kernel `brk` fix; no malloc workaround):
 
 | prerequisite | state |
 |---|---|
@@ -190,7 +188,7 @@ Already demonstrated for a GTK3 window (with the fixture/workaround):
 | Wayland client + `wl_shm`/xdg-shell | GTK3 proven against fixture; G6 needs the four fixes above |
 | fontconfig/freetype/DejaVu | proven in the GTK window |
 | profile/writable storage | FerrumFS1/FFS2 writable; Firefox headless already writes a profile/screenshot in `docs/FIREFOX.md` |
-| GTK3 | proven (fixture + brk workaround) |
+| GTK3 | proven (fixture), real brk/ld.so heap fix |
 | X11 | **absent**; Firefox must use its Wayland/GTK path, not X11 |
 | D-Bus session/logind/portals | **absent**; Firefox can start with sandbox/portal disables but not as a desktop browser |
 | NSS CA store/certificates | **not provided**; a real profile needs a writable NSS DB and CA bundle |
@@ -253,6 +251,5 @@ not treated as success unless those pixels are present.
 * No X11/XWayland, Broadway server, D-Bus session, logind or portal.
 * No EGL/GBM/GL; cairo software rendering only.
 * No WebKitGTK or Firefox window; no Zen.
-* The `MALLOC_MMAP_THRESHOLD_=0` workaround is a benchmark/test crutch, not a
-  production memory policy.  A real OS fix belongs in the kernel brk/VMA
-  layer.
+* The old `MALLOC_MMAP_THRESHOLD_=0` crutch is no longer used.  The kernel
+  caps `brk` below ld.so; full VMA/ASLR protection is still absent.

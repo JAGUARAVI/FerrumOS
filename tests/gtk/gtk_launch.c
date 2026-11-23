@@ -74,12 +74,8 @@ int main(int argc, char **argv)
     put("GSK_RENDERER", "cairo");
     put("LIBGL_ALWAYS_SOFTWARE", "1");
     put("GTK_THEME", "Adwaita");
-    /* Workaround for the current FerrumOS brk/loader collision (0x600000):
-     * force glibc malloc to use mmap for every allocation instead of growing
-     * brk into ld.so.  Remove once sys_brk bounds or LD_BASE placement is
-     * fixed in the kernel. */
-    put("MALLOC_MMAP_THRESHOLD_", "0");
-    put("MALLOC_TRIM_THRESHOLD_", "0");
+    /* The kernel now places ld.so at 0xE00000 and caps brk below it, so a
+     * normal glibc heap is safe; no malloc/mm->mmap workaround is needed. */
     {
         const char *hold = argc > 4 ? argv[4] : "30";
         put("GTK_HOLD", hold);
