@@ -1,0 +1,470 @@
+{
+ "bundle": {
+  "bytes": 345977131,
+  "files": 51
+ },
+ "closure": {
+  "bytes": 49807088,
+  "count": 89,
+  "libraries": [
+   {
+    "name": "ld-linux-x86-64.so.2",
+    "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+    "size": 236616
+   },
+   {
+    "name": "libX11-xcb.so.1",
+    "sha256": "941ab0ca78131e168817049d4c9935bb0e29b584cf05b58c47e3071f1fa81cf8",
+    "size": 14024
+   },
+   {
+    "name": "libX11.so.6",
+    "sha256": "edd2ddf6e00a81c40b8645f7dbb6d6603c6a0a78d583bdbe7491d8a84de6e3b6",
+    "size": 1302184
+   },
+   {
+    "name": "libXau.so.6",
+    "sha256": "8040da3f8516c1acfe39f04ff022480cdb273705ba5e7a4ca70bbdb1527cd67a",
+    "size": 18696
+   },
+   {
+    "name": "libXcomposite.so.1",
+    "sha256": "675c78d8d5b088a59ad4f8eb15419d0842b17caca3317a5e9f68573171ec5d61",
+    "size": 14464
+   },
+   {
+    "name": "libXcursor.so.1",
+    "sha256": "09bd5941a53ee7fb06898fa066709cf098df8e33a45042e065d2f8461d92672c",
+    "size": 43464
+   },
+   {
+    "name": "libXdamage.so.1",
+    "sha256": "6ff910fbde851ede163b9066671e1740e374df414591015d90770b99d5b3de4a",
+    "size": 14488
+   },
+   {
+    "name": "libXdmcp.so.6",
+    "sha256": "667d97d6da16016400ab10de9f83ef4ab209ceb6adf68ff9650225ec13e723b0",
+    "size": 26776
+   },
+   {
+    "name": "libXext.so.6",
+    "sha256": "2907e6a996465de5b32a0dd10534d4416b87f1dee5670aaa7b19301a1fc93f44",
+    "size": 77512
+   },
+   {
+    "name": "libXfixes.so.3",
+    "sha256": "89e5897f438456013d2297850a7558cd28c9ad1f6978447197568949fb6a0fd9",
+    "size": 26800
+   },
+   {
+    "name": "libXi.so.6",
+    "sha256": "a51348c921ce1a35123fa7c99dc59bfd3e815be6829874fe15ae55172901d3e4",
+    "size": 76320
+   },
+   {
+    "name": "libXinerama.so.1",
+    "sha256": "dceff724f4f74c420116fa6a11ece62894af4fc0e74a2254c923ccc215e1a041",
+    "size": 14616
+   },
+   {
+    "name": "libXrandr.so.2",
+    "sha256": "bc6120a734d52e7f5e3611334e9f3cff0b3ce1b129bb20b6412ce8f0f62c049d",
+    "size": 47504
+   },
+   {
+    "name": "libXrender.so.1",
+    "sha256": "250977e0e004b6c0556144c3e683487063b4582dc83d205196ec3aa65d54e2c6",
+    "size": 43600
+   },
+   {
+    "name": "libasound.so.2",
+    "sha256": "ff4c69ef420f2d0ab92c813d2222d097c6a7eafe3b13952aed069e2bb0204f55",
+    "size": 1084144
+   },
+   {
+    "name": "libatk-1.0.so.0",
+    "sha256": "d312f3dbed8f19037bf4d8581f0e41ddfe53796dc7abbc9b7f253495d472a923",
+    "size": 170064
+   },
+   {
+    "name": "libatk-bridge-2.0.so.0",
+    "sha256": "366fcd2f2cd9a77767855a7c25b00ffce57e6b55109a2bf800872f0337a28415",
+    "size": 243912
+   },
+   {
+    "name": "libatspi.so.0",
+    "sha256": "4af877d2d235b7eaab015abe6d81b82c82fe506a5d71403b9bbdfcbce99e8141",
+    "size": 235904
+   },
+   {
+    "name": "libblkid.so.1",
+    "sha256": "9c3860ffab5422410ff9e073d3e82267f00bc68ff1248cbb191640ee2ff045bc",
+    "size": 236592
+   },
+   {
+    "name": "libbrotlicommon.so.1",
+    "sha256": "f8cd338ec62f719333abd5cba29a6e0bdb4597dfdffed000ffb868b47e02f2e9",
+    "size": 141640
+   },
+   {
+    "name": "libbrotlidec.so.1",
+    "sha256": "d5060475e7259904af3600d01e809710305b296441815bcaa540119a66530a70",
+    "size": 51512
+   },
+   {
+    "name": "libbsd.so.0",
+    "sha256": "e86cd4f0019f42c2ba5e60602e0edc8694d2948377d98c3654d0f6bddb5254bb",
+    "size": 80888
+   },
+   {
+    "name": "libbz2.so.1.0",
+    "sha256": "cc08c9f50a8009ffd6391e0116a100369b11ca9238fa52392c019e6645b122a1",
+    "size": 78944
+   },
+   {
+    "name": "libc.so.6",
+    "sha256": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
+    "size": 2129424
+   },
+   {
+    "name": "libcairo-gobject.so.2",
+    "sha256": "61b4b6cb475c8c2c4622fd1618981d466b716b11903255b68975830fa20d982c",
+    "size": 42920
+   },
+   {
+    "name": "libcairo.so.2",
+    "sha256": "3144bd5935aee427d6c191b6b6d0ebf9010fb6320295a7f73edd276bc6993f2d",
+    "size": 1321832
+   },
+   {
+    "name": "libcap.so.2",
+    "sha256": "6ac6abc86ac891c6e13486470e26f1d939f47fda9e6b5d5508a7f5ec881adc84",
+    "size": 51536
+   },
+   {
+    "name": "libdatrie.so.1",
+    "sha256": "507f33edbbc19b80637d6d66f8e3f62fac097d0b4e9ee6f6f23f535ecea26a61",
+    "size": 30792
+   },
+   {
+    "name": "libdbus-1.so.3",
+    "sha256": "a6ae7b4ef48562b40d7b9ba8efd2e49f6528b7cc6364bea382dcee4b473b5413",
+    "size": 317752
+   },
+   {
+    "name": "libdl.so.2",
+    "sha256": "4dbcca3c01ca84d092b5b7b2610f5835b55fc70a0288dd9d766b40ac9386e2d9",
+    "size": 14408
+   },
+   {
+    "name": "libepoxy.so.0",
+    "sha256": "5fc7dd1ea433bfe5f1fd9854e66246bdb44e0cbf148707121c5f4c99fe11be29",
+    "size": 1189616
+   },
+   {
+    "name": "libexpat.so.1",
+    "sha256": "286682ecbc5e59a638963b1a4e6351e65eb32fcf4bdcb9cb7569b6a61fe06a8d",
+    "size": 186624
+   },
+   {
+    "name": "libffi.so.8",
+    "sha256": "00f593fe192f2851b8ce23b25cec2488d769beb5a8f63e8c9e563071e1075153",
+    "size": 47672
+   },
+   {
+    "name": "libfontconfig.so.1",
+    "sha256": "a94b4059b27766f563894c8f7e61762b6f6b2e25c59ef36b730164d4b75c6c98",
+    "size": 325712
+   },
+   {
+    "name": "libfreetype.so.6",
+    "sha256": "992dac80abe3a3854f3eb2668da4207c029664ceca5f122ddb46e2a8169e9499",
+    "size": 833608
+   },
+   {
+    "name": "libfribidi.so.0",
+    "sha256": "550020af7ff4f77e3f05500e71051b676ee76f530479c2a836dfe899fcaf8395",
+    "size": 121144
+   },
+   {
+    "name": "libgcc_s.so.1",
+    "sha256": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
+    "size": 183024
+   },
+   {
+    "name": "libgcrypt.so.20",
+    "sha256": "6ad6d7007ee1ad8319eb18ba9a512cf09dda49396a303774c68b47477020bad4",
+    "size": 1345072
+   },
+   {
+    "name": "libgdk-3.so.0",
+    "sha256": "0b52fb8111e4baf38d469d1fa0b0c49f166faa41bbcde1494221232302829dea",
+    "size": 1022416
+   },
+   {
+    "name": "libgdk_pixbuf-2.0.so.0",
+    "sha256": "f9f51980f9d8978507c3637fa5d4e89f9910d01d74c91905f27158efca27279d",
+    "size": 186744
+   },
+   {
+    "name": "libgio-2.0.so.0",
+    "sha256": "373801faa40cd4eb46a40ce02bd0945b4905160a59894b600636e0fadfb78f2b",
+    "size": 1887632
+   },
+   {
+    "name": "libgkcodecs.so",
+    "sha256": "0e15c3a3aca5ac93cbc4125be57854dd8dba70d58d2e7300892a5dc367b08e76",
+    "size": 9360168
+   },
+   {
+    "name": "libglib-2.0.so.0",
+    "sha256": "448d9d271e77a7f6c4d057336df40c34b02c794f551caf8fa03b5122f25e601b",
+    "size": 1343056
+   },
+   {
+    "name": "libgmodule-2.0.so.0",
+    "sha256": "1d3459ce2cd1a1fd276b08f75aa191597ece3e44bbe12ddd6bf0fe1dc8c27181",
+    "size": 22736
+   },
+   {
+    "name": "libgobject-2.0.so.0",
+    "sha256": "2bf396b14b469ca2eed46a785b3bc0bd1fd979261c6bf505bc4debdcd0a6870a",
+    "size": 399752
+   },
+   {
+    "name": "libgpg-error.so.0",
+    "sha256": "6cb18a007bfcb623029f4528a36b46578fea7dc34c2b505b8e6e0d99e6348cd1",
+    "size": 149760
+   },
+   {
+    "name": "libgraphite2.so.3",
+    "sha256": "fcfaf843b25b58b88319ced52f826fc8213a661f3693c916f88641eddffe05b8",
+    "size": 149776
+   },
+   {
+    "name": "libgtk-3.so.0",
+    "sha256": "0611fd19d1354a39a7cfafceffa3bdf4289d4c497c7f69ff337f86e99cf37d93",
+    "size": 8156632
+   },
+   {
+    "name": "libharfbuzz.so.0",
+    "sha256": "4562cfcfd18935324ba3ac74a944898b867ab87a56e925ab3e351ba773f1513e",
+    "size": 1101752
+   },
+   {
+    "name": "libjpeg.so.8",
+    "sha256": "ac09f2cd6f8a3b8e3cb123999ce275f9bcbe31c6cf9e20212c8f297772591d15",
+    "size": 534592
+   },
+   {
+    "name": "liblgpllibs.so",
+    "sha256": "3010ee90f44d1b8d93e19e1acddcbde3e275fd842bdfa703c9c1358acbb55f12",
+    "size": 152552
+   },
+   {
+    "name": "liblz4.so.1",
+    "sha256": "40bffd0a098387368b16b992abd5f7cf43c0fa2f05cabe5a6d483719554adfda",
+    "size": 137440
+   },
+   {
+    "name": "liblzma.so.5",
+    "sha256": "26b37d25f7ca2a2d348de8ecabacda12e921cd933b21fa069a179760db77219d",
+    "size": 202904
+   },
+   {
+    "name": "libm.so.6",
+    "sha256": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+    "size": 952616
+   },
+   {
+    "name": "libmd.so.0",
+    "sha256": "423e18586b6ea740f4465afd64f7a9a4cb7264ed979c8e7256f9085af5345fef",
+    "size": 55536
+   },
+   {
+    "name": "libmount.so.1",
+    "sha256": "7472255ae5799059b37ddd544788f5665dbd3e1cb78259f52180293039efc2a5",
+    "size": 309960
+   },
+   {
+    "name": "libmozgtk.so",
+    "sha256": "9ab5efb4e9cdf5281494cdb24f4fec4618602ffbb02baf62922a65cd3cf87e8d",
+    "size": 4576
+   },
+   {
+    "name": "libmozsandbox.so",
+    "sha256": "0b0a8cc92e5332b894d71adab5a2123ff551caf8eb4519212b1d391e19999f15",
+    "size": 242264
+   },
+   {
+    "name": "libmozsqlite3.so",
+    "sha256": "999d988a4d2ed4548b8f8d7e6996b51a7860d0bff4256a1b4ba7980f5d3eb4f8",
+    "size": 1559808
+   },
+   {
+    "name": "libmozwayland.so",
+    "sha256": "5f7128d7baf328602ba6c5ab75c4babce3692cfc16ef4891db4aace210541b2e",
+    "size": 13392
+   },
+   {
+    "name": "libnspr4.so",
+    "sha256": "d7f5054df283bdf5af55934105e58fec806ff1609c55491b43870545b75c50cf",
+    "size": 219648
+   },
+   {
+    "name": "libnss3.so",
+    "sha256": "e3dd7c957f56db20c0facc8b00d8257680efdc20a02cb8743b6c437f10747ca6",
+    "size": 830560
+   },
+   {
+    "name": "libnssutil3.so",
+    "sha256": "77dfa58c327f0e4adcccb07a7c0687424804508e36264f88ba01afea1e7888dc",
+    "size": 196408
+   },
+   {
+    "name": "libpango-1.0.so.0",
+    "sha256": "44fbb30ec8f9b2621095bad0d27cc15cec39245133124a44e8abc45193cbb493",
+    "size": 433912
+   },
+   {
+    "name": "libpangocairo-1.0.so.0",
+    "sha256": "229b50cdc7e7675000815e18338189db6f03fd564baaa4d0f257dbbe34f14652",
+    "size": 67712
+   },
+   {
+    "name": "libpangoft2-1.0.so.0",
+    "sha256": "cfcd528cfb737212719b3273b433b7fe35b6528acbb08c2223a486449314d629",
+    "size": 108536
+   },
+   {
+    "name": "libpcre2-8.so.0",
+    "sha256": "6075a70c30fd7216b9214ae50f2def0ce835092b034088ed9bd64c6a376c740f",
+    "size": 625344
+   },
+   {
+    "name": "libpixman-1.so.0",
+    "sha256": "73aa0daeedb7228754d798b194e2ff69c8b82a689b9aa4f1d8ab32a8763b0cc5",
+    "size": 710832
+   },
+   {
+    "name": "libplc4.so",
+    "sha256": "7d72c4ca794aabd42541fd91ccd9673159932d5b75c194109baf5cfc8c98fdd2",
+    "size": 16360
+   },
+   {
+    "name": "libplds4.so",
+    "sha256": "a5edae88dc87d99bb908ec14d6492682a85f3adffdf0d01c6e2da124ca9e7947",
+    "size": 12424
+   },
+   {
+    "name": "libpng16.so.16",
+    "sha256": "89c0c6569a8c00480d451401ad4c0a74942e62dc57f229a970592fdc5adb29e8",
+    "size": 223304
+   },
+   {
+    "name": "libpthread.so.0",
+    "sha256": "cd34f895c9d2aa669d5d2654bed6b71210fc9003c3a1e96bb5311a40feb86039",
+    "size": 14408
+   },
+   {
+    "name": "libresolv.so.2",
+    "sha256": "4dcb01645dbeea5d17f28fd96a730430a808d828b3b7d6a097cfbc311501f69f",
+    "size": 64008
+   },
+   {
+    "name": "librt.so.1",
+    "sha256": "5a00236da5864e8d1123d74e616713110708d6e3e604188f4f256dab4c6941d4",
+    "size": 14624
+   },
+   {
+    "name": "libselinux.so.1",
+    "sha256": "0ec0843463f90e227b0e138e1f379774f50b5514bd7f5dbd4c8a87aca0aa6670",
+    "size": 174472
+   },
+   {
+    "name": "libsmime3.so",
+    "sha256": "9d8b1751b93947b721d8433b49046dbb233ee148b7ec898abfc3cbfb38fe025a",
+    "size": 182000
+   },
+   {
+    "name": "libssl3.so",
+    "sha256": "90e819b1e66c776bacbbcf58b44c0ea8414f2a50f59e9ed76c86217c2a2790de",
+    "size": 491464
+   },
+   {
+    "name": "libstdc++.so.6",
+    "sha256": "1fd75fe70354a416d75aef22bcae68c47bd25d20e2d0568c30b1a9838cf62f11",
+    "size": 2592224
+   },
+   {
+    "name": "libsystemd.so.0",
+    "sha256": "b10be60fc80ea6910df1b253658e638bd29f3d1aeeb3798006fc66972366cb94",
+    "size": 910592
+   },
+   {
+    "name": "libthai.so.0",
+    "sha256": "1a72e318418dc0ee6014401de9d9976516fe127358c07c305e1198b9814e2b31",
+    "size": 41152
+   },
+   {
+    "name": "libwayland-client.so.0",
+    "sha256": "1c22abb422953442aa12822ea51ac76d1c8be92ed143e0159e0f830776cde2b2",
+    "size": 64776
+   },
+   {
+    "name": "libwayland-cursor.so.0",
+    "sha256": "bcb52f21ed9a07af67795de01143fc5562939e584b5945ebbec60c054660e9f5",
+    "size": 35352
+   },
+   {
+    "name": "libwayland-egl.so.1",
+    "sha256": "f62e5dae4e63cb43e0210f08ef74dd379f0cd87eafbe569998fe6e1c4a820a10",
+    "size": 14344
+   },
+   {
+    "name": "libxcb-render.so.0",
+    "sha256": "35fdef7a90d7f44a0ad9cb259c9ee22f04a48cb064ceb1fc7d17be815acab327",
+    "size": 55528
+   },
+   {
+    "name": "libxcb-shm.so.0",
+    "sha256": "ad78a7b22409685ca82e54346c2b9465d697f303e69e74a9c1693bb206e319df",
+    "size": 14552
+   },
+   {
+    "name": "libxcb.so.1",
+    "sha256": "7958a0136b121bdc4c708968569ad152a9ed208ab026e2537b1005dde64ca440",
+    "size": 162392
+   },
+   {
+    "name": "libxkbcommon.so.0",
+    "sha256": "3eb6c7315985803a7c72cb81aa3293b763e6cfc907b70b7b2f641c2827cd90f9",
+    "size": 293432
+   },
+   {
+    "name": "libz.so.1",
+    "sha256": "f61677c7bdb7c2aa2a243ea781bfd16afcb361cede7b4ef76127a9d8eb9a5242",
+    "size": 113000
+   },
+   {
+    "name": "libzstd.so.1",
+    "sha256": "0a2128bc10841fb29e76d08d945864dfb0b6a66da5df6df5d8299197439e54bb",
+    "size": 755864
+   }
+  ],
+  "missing": []
+ },
+ "firefox_version": "160.0.1",
+ "interpreter": {
+  "name": "ld-linux-x86-64.so.2",
+  "sha256": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+  "size": 236616
+ },
+ "note": "Generated from compat/firefox/stage/manifest.json by stage-libs.py. Hashes describe the host closure used in this record; regenerate for a different host.",
+ "recorded_on": "Ubuntu 24.04 x86_64, glibc 2.39 (host test bench only)",
+ "tarball": {
+  "sha256": "844d8a77aa4672a08ded949b6206f84d91bb82f6637c090fd58c3126e9d44119",
+  "size": 90943956
+ }
+}
