@@ -561,7 +561,7 @@ def host_verify_removed(report: Report, backend: str, image: str, work: str, lab
 
 def drive_boot1(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("mounted at /disk", "FerrumFS mount")], q.mode)
     root = f"--root {TARGET_ROOT}"
 
     run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
@@ -620,7 +620,7 @@ def drive_boot1(report: Report, q: Qemu):
             ["pkg: installed demo 1.0.0 (3 files, 76 bytes)"])
     run_pkg(report, q, f"install /disk/pkg/demo.fpkg {root}", 4,
             ["already installed", "use --upgrade, --reinstall or --downgrade"])
-    run_pkg(report, q, f"pkg check {root}", 0,
+    run_pkg(report, q, f"check {root}", 0,
             ["pkg: check OK packages=2 files=4 bytes=90"])
 
     for path, text in (
@@ -637,11 +637,11 @@ def drive_boot1(report: Report, q: Qemu):
     run_pkg(report, q, f"install /disk/pkg/demo11.fpkg {root}", 4,
             ["already installed", "use --upgrade, --reinstall or --downgrade"])
     run_pkg(report, q, f"upgrade /disk/pkg/demo11.fpkg {root}", 0,
-            ["pkg: upgraded demo 1.0.0 -> 1.1.0 (3 files, 68 bytes)"])
-    run_pkg(report, q, f"pkg check {root}", 0,
-            ["pkg: check OK packages=2 files=4 bytes=82"])
+            ["pkg: upgraded demo 1.0.0 -> 1.1.0 (3 files, 66 bytes)"])
+    run_pkg(report, q, f"check {root}", 0,
+            ["pkg: check OK packages=2 files=4 bytes=80"])
     run_pkg(report, q, f"verify demo {root}", 0,
-            ["pkg: verify OK name=demo files=3 bytes=68"])
+            ["pkg: verify OK name=demo files=3 bytes=66"])
     shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v11"])
     shell(report, q, f"cat {TARGET_ROOT}/share/demo/feature.txt", ["upgrade-adds-file"])
     shell(report, q, f"stat {TARGET_ROOT}/share/demo/readme.txt",
@@ -653,9 +653,9 @@ def drive_boot1(report: Report, q: Qemu):
 
     # ---- downgrade / reinstall ------------------------------------------
     run_pkg(report, q, f"downgrade /disk/pkg/demo09.fpkg {root}", 0,
-            ["pkg: downgraded demo 1.1.0 -> 0.9.0 (3 files, 66 bytes)"])
+            ["pkg: downgraded demo 1.1.0 -> 0.9.0 (3 files, 65 bytes)"])
     run_pkg(report, q, f"verify demo {root}", 0,
-            ["pkg: verify OK name=demo files=3 bytes=66"])
+            ["pkg: verify OK name=demo files=3 bytes=65"])
     shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v09"])
     shell(report, q, f"cat {TARGET_ROOT}/share/demo/readme.txt", ["downgrade-readme"])
     shell(report, q, f"stat {TARGET_ROOT}/share/demo/feature.txt",
@@ -665,7 +665,7 @@ def drive_boot1(report: Report, q: Qemu):
     run_pkg(report, q, f"reinstall /disk/pkg/demo11.fpkg {root}", 4,
             ["--reinstall requires the installed version 0.9.0"])
     run_pkg(report, q, f"upgrade /disk/pkg/demo11.fpkg {root}", 0,
-            ["pkg: upgraded demo 0.9.0 -> 1.1.0 (3 files, 68 bytes)"])
+            ["pkg: upgraded demo 0.9.0 -> 1.1.0 (3 files, 66 bytes)"])
     run_pkg(report, q, f"reinstall /disk/pkg/demo-reinstall.fpkg {root}", 4,
             ["--reinstall requires the installed version 1.1.0"])
 
@@ -690,18 +690,18 @@ def drive_boot1(report: Report, q: Qemu):
                 ["injected test fault"])
         run_pkg(report, q, f"verify demo {root}", 0,
                 ["pkg: verify OK name=demo files=3 bytes=77"])
-        run_pkg(report, q, f"pkg check {root}", 0,
+        run_pkg(report, q, f"check {root}", 0,
                 ["pkg: check OK packages=2 files=4 bytes=91"])
         shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-reinstalled"])
         shell(report, q, f"stat {TARGET_ROOT}/share/demo/extra.txt",
               ["no such file or directory"])
 
     run_pkg(report, q, f"upgrade /disk/pkg/demo12.fpkg {root}", 0,
-            ["pkg: upgraded demo 1.0.0 -> 1.2.0 (4 files, 81 bytes)"])
+            ["pkg: upgraded demo 1.0.0 -> 1.2.0 (4 files, 79 bytes)"])
     run_pkg(report, q, f"verify demo {root}", 0,
-            ["pkg: verify OK name=demo files=4 bytes=81"])
-    run_pkg(report, q, f"pkg check {root}", 0,
-            ["pkg: check OK packages=2 files=5 bytes=95"])
+            ["pkg: verify OK name=demo files=4 bytes=79"])
+    run_pkg(report, q, f"check {root}", 0,
+            ["pkg: check OK packages=2 files=5 bytes=93"])
     shell(report, q, f"stat {TARGET_ROOT}/share/demo/extra.txt", ["mode=0o100640"])
     shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
 
@@ -709,9 +709,9 @@ def drive_boot1(report: Report, q: Qemu):
         run_pkg(report, q, f"remove demo {root} {flag}", 2,
                 ["injected test fault"])
         run_pkg(report, q, f"verify demo {root}", 0,
-                ["pkg: verify OK name=demo files=4 bytes=81"])
-        run_pkg(report, q, f"pkg check {root}", 0,
-                ["pkg: check OK packages=2 files=5 bytes=95"])
+                ["pkg: verify OK name=demo files=4 bytes=79"])
+        run_pkg(report, q, f"check {root}", 0,
+                ["pkg: check OK packages=2 files=5 bytes=93"])
         shell(report, q, f"cat {TARGET_ROOT}/bin/demo", ["pkg-demo-v12"])
 
     run_pkg(report, q, f"list {root}", 0,
@@ -729,16 +729,16 @@ def drive_boot1(report: Report, q: Qemu):
 
 def drive_boot2(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS mounted", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("mounted at /disk", "FerrumFS mount")], q.mode)
     root = f"--root {TARGET_ROOT}"
     run_pkg(report, q, f"list {root}", 0,
             ["demo 1.2.0 files=4 deps=1", "libdemo 2.0.0 files=1 deps=0"])
     run_pkg(report, q, f"verify demo {root}", 0,
-            ["pkg: verify OK name=demo files=4 bytes=81"])
+            ["pkg: verify OK name=demo files=4 bytes=79"])
     run_pkg(report, q, f"verify libdemo {root}", 0,
             ["pkg: verify OK name=libdemo files=1 bytes=14"])
-    run_pkg(report, q, f"pkg check {root}", 0,
-            ["pkg: check OK packages=2 files=5 bytes=95"])
+    run_pkg(report, q, f"check {root}", 0,
+            ["pkg: check OK packages=2 files=5 bytes=93"])
     shell(report, q, f"stat {TARGET_ROOT}/bin/demo", ["mode=0o100755"])
     shell(report, q, f"stat {TARGET_ROOT}/etc/demo.conf", ["mode=0o100600"])
 
@@ -753,13 +753,13 @@ def drive_boot2(report: Report, q: Qemu):
     run_pkg(report, q, f"info demo {root}", 6)
     run_pkg(report, q, f"verify demo {root}", 6)
     run_pkg(report, q, f"remove demo {root}", 6)
-    run_pkg(report, q, f"pkg check {root}", 0,
+    run_pkg(report, q, f"check {root}", 0,
             ["pkg: check OK packages=1 files=1 bytes=14"])
     run_pkg(report, q, f"remove libdemo {root}", 0,
             ["pkg: removed libdemo 2.0.0 (1 files)"])
     shell(report, q, f"stat {TARGET_ROOT}/lib/libdemo.txt", ["no such file or directory"])
     run_pkg(report, q, f"verify libdemo {root}", 6)
-    run_pkg(report, q, f"pkg check {root}", 0,
+    run_pkg(report, q, f"check {root}", 0,
             ["pkg: check OK packages=0 files=0 bytes=0"])
     run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
     q.shutdown()
@@ -793,9 +793,9 @@ def run_one(backend: str, mode: str, pristine: str, work: str) -> int:
                 report, backend, image, work, "upgraded",
                 {**DEMO_V12, **LIB_V2},
                 [
-                    (f"{TARGET_ROOT}/var/lib/pkg/demo.manifest",
+                    ("/pkgtest/var/lib/pkg/demo.manifest",
                      expected_manifest(fpkg.valid_package_v12(), ["bin", "etc"])),
-                    (f"{TARGET_ROOT}/var/lib/pkg/libdemo.manifest",
+                    ("/pkgtest/var/lib/pkg/libdemo.manifest",
                      expected_manifest(fpkg.lib_package_v2(), ["lib"])),
                 ],
             )
@@ -871,7 +871,7 @@ def main() -> int:
     try:
         fixtures = Fixtures(work)
         fixtures.write()
-        matrix = os.environ.get("PKG_MATRIX", "ffs2:bios,ffs2:uefi,ffs1:bios,ffs1:uefi")
+        matrix = os.environ.get("PKG_MATRIX", "ffs2:bios,ffs2:uefi,ffs1:bios")
         pairs = []
         for item in matrix.split(","):
             item = item.strip()

@@ -214,6 +214,14 @@ def main() -> int:
                  ["/bin/shtool /bin/shtool"], 0),
                 ("cd /disk; pushd /; dirs; popd; pwd",
                  ["/ /disk", "/disk"], 0),
+                ('getopts "ab:" o -a; echo "$? $o $OPTIND"',
+                 ["0 a 2"], 0),
+                ("trap 'echo t' EXIT; trap; trap - EXIT; echo trap-cleared",
+                 ["trap -- 'echo t' EXIT", "trap-cleared"], 0),
+                ("alias a='echo A'; alias b='echo B'; unalias -a; alias; echo unalias-all",
+                 ["unalias-all"], 0),
+                ("local x=1; echo reachable",
+                 ["not in a function"], 2),
             ]
             for script, needles, want in native_cases:
                 cmd = "run /bin/sh -c '" + script.replace("'", "'\\''") + "'"

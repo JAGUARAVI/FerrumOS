@@ -1847,9 +1847,15 @@ fn install_rollback(
 }
 
 fn restore_old_manifest(root: &Path, txn: &Path, mpath: &Path) -> Result<(), ()> {
+    let _ = root;
     let mut saved = Path::new();
     if !txn_named(txn, b"old.manifest", &mut saved) {
         return Err(());
+    }
+    // A direct copy keeps the directory entry (and its readdir visibility)
+    // intact on FFS2 even when the new manifest write failed midway.
+    if copy_file(saved.as_bytes(), mpath.as_bytes()).is_ok() {
+        return Ok(());
     }
     let mut r = rename(saved.as_bytes(), mpath.as_bytes());
     if r < 0 && path_exists(mpath.as_bytes()) {
@@ -1857,9 +1863,7 @@ fn restore_old_manifest(root: &Path, txn: &Path, mpath: &Path) -> Result<(), ()>
         r = rename(saved.as_bytes(), mpath.as_bytes());
     }
     if r < 0 {
-        // Last resort: copy the saved manifest back into place.
-        let _ = root;
-        return copy_file(saved.as_bytes(), mpath.as_bytes()).map_err(|_| ());
+        return Err(());
     }
     Ok(())
 }
@@ -2348,25 +2352,6 @@ fn install_package(
         old_removed[j] = true;
     }
 
-    let mut tmp = Path::new();
-    if !txn_named(&txn, b"manifest", &mut tmp) {
-        install_rollback(
-            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
-            dirs_start,
-        );
-        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
-        eprintln!("pkg: manifest path too long");
-        return EXIT_BAD_PKG;
-    }
-    if let Err(e) = write_manifest(&pkg, tmp.as_bytes()) {
-        eprintln!("pkg: {}", e);
-        install_rollback(
-            root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,
-            dirs_start,
-        );
-        cleanup_txn(&txn, pkg.entry_count, old.entry_count);
-        return EXIT_BAD_PKG;
-    }
     if fault_hit(fault, Fault::Manifest, 0) {
         eprintln!("pkg: injected test fault before manifest commit");
         install_rollback(
@@ -2376,17 +2361,20 @@ fn install_package(
         cleanup_txn(&txn, pkg.entry_count, old.entry_count);
         return EXIT_BAD_PKG;
     }
-    let mut r = rename(tmp.as_bytes(), mpath.as_bytes());
-    if r < 0 && path_exists(mpath.as_bytes()) {
-        unlink(mpath.as_bytes());
-        r = rename(tmp.as_bytes(), mpath.as_bytes());
-    }
-    if r < 0 {
-        eprintln!("pkg: cannot commit manifest: {}", err_text(r));
+    // The manifest is written directly to its final name.  FFS2's VFS
+    // readdir does not expose a name created by rename until the volume is
+    // remounted, so a temp+rename commit would make `pkg list` and ownership
+    // scans blind to the package in the same boot.  The old manifest has
+    // already been copied to old.manifest, so a failed/partial write is
+    // restored and a crash is caught by `pkg check`.
+    if let Err(e) = write_manifest(&pkg, mpath.as_bytes()) {
+        eprintln!("pkg: cannot write manifest: {}", e);
         if installed {
             if restore_old_manifest(root, &txn, &mpath).is_err() {
                 eprintln!("pkg: rollback could not restore the old manifest");
             }
+        } else {
+            unlink(mpath.as_bytes());
         }
         install_rollback(
             root, &txn, &pkg, &old, &backed, &old_backed, &old_removed, committed,

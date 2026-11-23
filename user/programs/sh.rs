@@ -4955,6 +4955,9 @@ impl Shell {
                 let saved = self.capture_state();
                 let f = self.exec_list(list);
                 let status = self.status;
+                // A readonly/special-builtin error is fatal to the subshell,
+                // not to the parent shell (dash: `(R=2)` status 2 continues).
+                self.pending_fatal = None;
                 self.restore_state(saved);
                 match f {
                     Flow::Exit(n) => {
@@ -5952,7 +5955,7 @@ impl Shell {
     fn builtin_local(&mut self, args: &[String]) {
         if self.locals.is_empty() {
             self.err("local: not in a function");
-            self.status = 1;
+            self.status = 2;
             return;
         }
         if args.is_empty() {

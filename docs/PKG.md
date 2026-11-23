@@ -188,8 +188,7 @@ Every operation uses one transaction directory:
     f<N>          new payloads staged from the candidate (streamed + CRC-checked)
     b<N>          byte backup of an installed file replaced by new entry N
     o<N>          byte backup of an obsolete file from old entry N
-    manifest      pending new manifest (renamed into place last)
-    old.manifest  copy of the manifest being replaced
+    old.manifest  copy of the manifest being replaced (upgrade only)
 ```
 
 1. Parse the package once with **no writes**: magic, version, flags, bounded
@@ -217,10 +216,15 @@ Every operation uses one transaction directory:
    recorded) and apply its mode with `chmod`.
 9. Remove files that only the old version shipped.  Their bytes remain in
    `o<N>` until the manifest commit.
-10. Write the new manifest to `manifest`, then `rename` it over the installed
-    manifest.  On a VFS whose rename cannot replace, the documented
-    unlink+rename fallback is used and the saved old manifest is restored if
-    the second rename fails.
+10. Write the new manifest **directly** to its final `<name>.manifest` path
+    after the old one has been copied to `old.manifest`.  A failed or partial
+    write is restored from that copy (fresh installs unlink the partial
+    file).  This is deliberate: FFS2's VFS `readdir` does not expose a name
+    created by `rename` until the volume is remounted, so a temp+rename
+    manifest would make `pkg list`, ownership checks and the dependency scan
+    blind to the package in the same boot.  A crash during this direct write
+    can leave a partial manifest; `pkg check` reports it and the old copy is
+    still in the transaction directory.
 11. Only after a successful manifest commit are obsolete recorded
     directories removed (`rmdir`; non-empty directories stay) and the
     transaction directory deleted.
@@ -331,9 +335,16 @@ The honest gaps:
   is not a multi-user security boundary yet.
 * FerrumFS1's `rename` path replaces an existing destination by removing it
   first (the kernel documents this non-atomic edge); the memfs fallback
-  similarly unlinks then renames.  The temp+rename sequence is the atomic
-  intent, not a crash-durability guarantee.  There is no `fsync` in the
-  native package ABI and no journal.
+  similarly unlinks then renames.  Payload files still use staged
+  `rename`; the manifest is written directly for the FFS2 `readdir` reason
+  above.  Neither path is a crash-durability guarantee: there is no `fsync`
+  in the native package ABI and no journal.
+* FFS2 `readdir` does not list payload names created by `rename` until the
+  volume is remounted.  `pkg` itself uses `stat`/`open` and the directly
+  written manifest, so install/list/verify/remove work in the same boot, but
+  the kernel shell's `ls` may not show a freshly installed payload until the
+  next mount.  That is a kernel FFS2 directory-cache limitation tracked
+  outside this package-manager change, not hidden by `pkg`.
 * There is no package signature, hash-of-hashes, transparency log or trust
   root.  A `.fpkg` file is trusted exactly as much as the user who supplied it.
 * There is no database lock; two concurrent `pkg` runs can race.
@@ -357,8 +368,10 @@ partitions**:
 * `ffs2/bios` and `ffs2/uefi`: the default FerrumFS2 format, created with
   `tools/mkffs2.py`, checked with the independent `ffs2-fsck`, `ffs2-read`
   and `ffs2-write` host tools;
-* `ffs1/bios` and `ffs1/uefi`: the retained FerrumFS1 fixture, checked with
-  `hostfs --check`.
+* `ffs1/bios`: the retained FerrumFS1 fixture, checked with
+  `hostfs --check`.  `PKG_MATRIX=ffs1:bios,ffs1:uefi` adds the UEFI/FerrumFS1
+  combination when desired; the default matrix keeps the gate's TCG wall time
+  bounded.
 
 For each backend/mode the test:
 
