@@ -94,7 +94,8 @@ linux: pid 2 exited (0)
 * Kernel registers are cleared before the first `iretq`; leaking the kernel's
   `CR4` value into user `RAX` previously corrupted glibc's exit-handler
   pointer guard.
-* Dynamic support maps the interpreter at `0x600000`. Non-PIE `ET_EXEC`
+* Dynamic support maps the interpreter at `0xE00000`; `brk` is capped at
+  `0xDFF000` so a PIE heap cannot overwrite ld.so. Non-PIE `ET_EXEC`
   main images stay at `0x400000`; PIE (`ET_DYN`) main images load at
   `0x400000` with `AT_PHDR`/`AT_ENTRY` biased by that base. `AT_BASE` is the
   interpreter base, and execution starts at the interpreter's entry.

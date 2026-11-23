@@ -56,7 +56,12 @@ pub const HIGH_END: u64 = 0x0000_7f00_0000_0000;
 pub const HIGH_START: u64 = 0x0000_4000_0000_0000;
 /// Per-mapping limit.  Pages are still allocated eagerly for now.
 pub const MMAP_MAX: u64 = 256 * 1024 * 1024;
-pub const LD_BASE: u64 = 0x0060_0000;
+/// In-tree dynamic loader base.  The PIE main image and its brk heap live
+/// below this; the loader is deliberately near the top of the 4..16 MiB user
+/// window so a normal heap can grow without overwriting ld.so.  `brk` is
+/// capped one guard page below it.
+pub const LD_BASE: u64 = 0x00E0_0000;
+pub const BRK_LIMIT: u64 = LD_BASE - 0x1000;
 pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 pub const STACK_SIZE: u64 = 2 * 1024 * 1024;
 /// The last 2 MiB page before 0x8000_0000_0000 (PD entry 511).
@@ -2187,7 +2192,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
         if req == 0 {
             return old as i64;
         }
-        if req < (*t).brk_start || req > LOW_END {
+        if req < (*t).brk_start || req > BRK_LIMIT {
             return old as i64;
         }
         let pml4 = (*t).pml4;

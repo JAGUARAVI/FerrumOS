@@ -169,6 +169,13 @@ def main() -> int:
         subprocess.run(["gcc", "-O2", "-no-pie", src, "-o", dyn], check=True)
         pie = os.path.join(work, "hello-pie")
         subprocess.run(["gcc", "-O2", src, "-o", pie], check=True)
+        brkprobe = os.path.join(work, "brk-probe")
+        subprocess.run(
+            ["gcc", "-O2", "-fPIE", "-pie",
+             os.path.join(ROOT, "tests", "linux", "brk_probe.c"),
+             "-o", brkprobe],
+            check=True,
+        )
         high = os.path.join(work, "high-mmap")
         subprocess.run(
             ["gcc", "-O2", "-no-pie",
@@ -321,6 +328,7 @@ def main() -> int:
             (exe, "/bin/hello-glibc"),
             (dyn, "/bin/hello-dyn"),
             (pie, "/bin/hello-pie"),
+            (brkprobe, "/bin/brk-probe"),
             (high, "/bin/high-mmap"),
             (mmprobe, "/bin/mmprobe"),
             (demandprobe, "/bin/demand-mmap"),
@@ -422,6 +430,17 @@ def main() -> int:
                 failures.append("PIE glibc banner missing")
             if b"pid=" not in out4 or b"uid=0" not in out4:
                 failures.append("PIE glibc printf output missing")
+
+            # PIE heap must not overwrite ld.so at LD_BASE.
+            q.send("linux /disk/bin/brk-probe")
+            out_brk = q.read_until(rb"ferrum:/# ", 60)
+            transcript.append(out_brk)
+            if b"BRK-OK" not in out_brk or b"BRK-FAIL" in out_brk:
+                failures.append(
+                    "PIE brk/loader guard failed; got:\n"
+                    + out_brk.decode("utf-8", "replace")[-1200:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_brk):
+                failures.append("PIE brk probe did not exit 0")
             if not re.search(rb"linux-dyn: pid \d+ exited \(0\)", out4):
                 failures.append("PIE glibc binary did not exit 0")
 
@@ -822,6 +841,7 @@ def main() -> int:
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
     print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")
+    print("  PASS PIE brk: heap capped below ld.so, 2 MiB growth, rejected 0xF00000 does not corrupt libc")
     print("  PASS fd table: 200 fds, dup/dup2/dup3, close_range, CLOEXEC, EMFILE, pthread sharing")
     print("  PASS signalfd/signalfd4: SIGUSR1/SIGCHLD siginfo, mask update, poll/epoll, EAGAIN/EINVAL/EBADF")
     print("  PASS openat2: open_how decode, O_CREAT relative dirfd, size/tail/resolve validation")

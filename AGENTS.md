@@ -162,7 +162,8 @@ The user's explicit steering for this repository:
 
 - `make test-linux` proves a static ET_EXEC at `0x400000`, a static glibc
   hello, dynamic ET_EXEC and PIE glibc hellos through the in-tree ld.so at
-  `0x600000`, and high mmap; `make test-threads` proves glibc pthreads
+  `0xE00000` with `brk` capped below `0xDFF000`, and high mmap;
+  `make test-threads` proves glibc pthreads
   (clone/futex/TLS/condvar/timedwait) natively. Host-only ABI models live in
   `kernel/src/linux_abi/`
   (`dispatcher`, `fd`, `auxv`, `signal`, `proc`); only `linux_abi::elf`
