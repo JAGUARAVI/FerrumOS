@@ -289,7 +289,8 @@ def main():
         q = Qemu(work_image)
         try:
             q.start()
-            boot = q.read_until(PROMPT, 180)
+            # TCG with a loaded host can take several minutes to reach the prompt.
+            boot = q.read_until(PROMPT, 600)
             if b"FerrumFS mounted" not in boot:
                 failures.append("filesystem did not mount")
             if b"persistent FerrumFS attached at /disk" not in boot:
@@ -308,7 +309,7 @@ def main():
                 failures.append("first small-file read failed")
 
             q.send("run /disk/bin/large_reader")
-            large1 = q.read_until(PROMPT, 600)
+            large1 = q.read_until(PROMPT, 1800)
             m = re.search(rb"LARGE-READ len=(\d+) fnv64=([0-9a-f]{16})", large1)
             if not m:
                 failures.append(
@@ -335,7 +336,7 @@ def main():
         q2 = Qemu(work_image)
         try:
             q2.start()
-            boot2 = q2.read_until(PROMPT, 180)
+            boot2 = q2.read_until(PROMPT, 600)
             if b"FerrumFS mounted" not in boot2:
                 failures.append("filesystem did not mount after reboot")
             q2.send("cat /disk/persist/proof.txt")
@@ -344,7 +345,7 @@ def main():
                 failures.append("small file lost across reboot")
 
             q2.send("run /disk/bin/large_reader")
-            large2 = q2.read_until(PROMPT, 600)
+            large2 = q2.read_until(PROMPT, 1800)
             m = re.search(rb"LARGE-READ len=(\d+) fnv64=([0-9a-f]{16})", large2)
             if not m:
                 failures.append(

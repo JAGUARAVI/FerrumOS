@@ -47,13 +47,16 @@ prefetchable, 16 KiB) at `0xfe000000`, inside the 64 GiB identity map.  Under
 OVMF/UEFI the same BAR is placed at `0xc000000000` (768 GiB), so the UEFI
 tests exercise the high-window path, not just the identity path.  The
 transport maps such a BAR page by page into the kernel-only window at
-`0xFFFF_C600_0000_0000` (PML4 slot C6), with `PRESENT|WRITE|PCD|NX`
+`0xFFFF_C080_0000_0000` (PML4 slot 385), with `PRESENT|WRITE|PCD|NX`
 supervisor PTEs.  Each BAR gets a 1 MiB sub-slot inside the 16 MiB per-device
 window, so six BARs cannot overlap the next device; BARs larger than 1 MiB are
-rejected.  Slot C6 is copied into every Linux task PML4 by the existing
-`linux.rs` window copy.  C0..C5 are used by
-e1000/xHCI/NVMe/AHCI/virtio-gpu/input/HDA; virtio uses C6 with a 16 MiB stride
-per device (block devices 0..3, net at slot 8).
+rejected.  Slot 385 is inside the 384..=394 range copied into every Linux task
+PML4 by `linux.rs`; the previous C6 base (`0xFFFF_C600...`, PML4 index 396)
+was outside that copy and faulted at common-config offset `0x14` when a Linux
+task issued block I/O under UEFI.  e1000/xHCI/NVMe/AHCI/virtio-gpu/input/HDA
+use slots 384/386/388/390/392/394; virtio uses the free slot 385 with a 4 GiB
+stride per device (block devices 0..3, net at slot 8).  The first and last
+window PML4 indexes are asserted at compile time.
 
 Both mappings are covered by the tests: BIOS uses the identity map (BAR at
 `0xfe000000`), UEFI uses the high PCD/NX mapping (BAR at `0xc000000000`).
