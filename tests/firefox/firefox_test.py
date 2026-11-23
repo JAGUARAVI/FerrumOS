@@ -7,6 +7,7 @@ Linux kernel, VM or Firefox reimplementation in the path.
 
 Required real-run stages:
   version  `linux /disk/firefox/firefox-bin --version`
+  nss      host Firefox opens the seeded SQL store; guest profile/DB extracted
   blank    `--headless --screenshot /disk/ff-blank.png about:blank`
   page     `--headless --screenshot /disk/ff-page.png file:///disk/firefox-test.html`
 
@@ -230,8 +231,9 @@ def ensure_artifacts(skip_image_build: bool = False, force_image: bool = False) 
                                                      "stage-libs.py"), "--link"],
                        check=True)
     prof = os.path.join(STAGE, "profile", "default", "prefs.js")
-    if not os.path.isfile(prof):
-        print("firefox_test: generating deterministic M1 profile")
+    nss_marker = os.path.join(STAGE, "profile", "default", "nss-policy.json")
+    if not os.path.isfile(prof) or not os.path.isfile(nss_marker):
+        print("firefox_test: generating deterministic M1 profile with NSS store")
         subprocess.run([sys.executable, os.path.join(ROOT, "compat", "firefox",
                                                      "stage-profile.py")], check=True)
 
@@ -305,18 +307,26 @@ def hostfs() -> str:
 
 
 def extract_guest(image: str, guest: str, outdir: str) -> str | None:
-    """Extract one guest file; return the host path or None if absent."""
+    """Extract one guest file; return the host path or None if absent.
+
+    hostfs addresses the FerrumFS image root, not the guest mount point, so
+    strip the kernel's `/disk` prefix when callers pass a mounted path.
+    """
     fs = os.path.join(outdir, "fs.img")
     if not os.path.exists(fs):
         if not extract_fs(image, fs):
             return None
     name = guest.strip("/").replace("/", "_") or "root"
     dest = os.path.join(outdir, name)
-    r = subprocess.run([hostfs(), "--image", fs, "--get", guest, dest],
-                       capture_output=True, text=True)
-    if r.returncode != 0 or not os.path.exists(dest):
-        return None
-    return dest
+    candidates = [guest]
+    if guest.startswith("/disk/"):
+        candidates.append(guest[len("/disk"):])
+    for path in candidates:
+        r = subprocess.run([hostfs(), "--image", fs, "--get", path, dest],
+                           capture_output=True, text=True)
+        if r.returncode == 0 and os.path.exists(dest):
+            return dest
+    return None
 
 
 # ---- QEMU -----------------------------------------------------------------
@@ -542,13 +552,111 @@ def parse_profile_listing(text: str) -> dict[str, int]:
     return files
 
 
+def nss_db_summary(dbdir: str) -> dict:
+    """Query an extracted NSS SQL DB with the host certutil tool."""
+    certutil = shutil.which("certutil")
+    if not certutil:
+        return {"ok": False, "note": "host certutil not installed"}
+    out: dict = {"ok": False, "dbdir": dbdir, "certutil": certutil}
+    r = subprocess.run([certutil, "-L", "-d", f"sql:{dbdir}"],
+                       capture_output=True, text=True)
+    out["exit"] = r.returncode
+    out["stdout_head"] = "\n".join(r.stdout.splitlines()[:8])
+    if r.returncode != 0:
+        out["note"] = (r.stderr or r.stdout).strip()[:400]
+        return out
+    roots = [line for line in r.stdout.splitlines() if line.rstrip().endswith("C,,")]
+    out["roots"] = len(roots)
+    out["ok"] = True
+    out["note"] = f"{len(roots)} trusted CA roots (C,,) readable"
+    return out
+
+
+def staged_nss_policy() -> dict | None:
+    path = os.path.join(STAGE, "profile", "default", "nss-policy.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        return json.load(open(path))
+    except (OSError, ValueError):
+        return None
+
+
+def host_firefox_nss_proof(timeout: float = 90.0) -> dict:
+    """Run the same Mozilla binary on the host against a copy of the profile.
+
+    This is *host Linux* evidence, not FerrumOS execution: it proves that the
+    host-generated NSS SQL store is one Firefox itself opens, trusts (120 C,,
+    roots) and writes.  The guest run is reported separately; this proof is
+    never used to claim a FerrumOS page render.
+    """
+    src = os.path.join(STAGE, "profile")
+    binary = os.path.join(BUNDLE, "firefox-bin")
+    out: dict = {"ok": False, "kind": "host-linux-proof"}
+    if not os.path.isfile(binary):
+        out["note"] = "no cached firefox-bin"
+        return out
+    if not os.path.isfile(os.path.join(src, "default", "cert9.db")):
+        out["note"] = "no staged NSS DB"
+        return out
+    work = tempfile.mkdtemp(prefix="ferrum-ff-host-nss-")
+    try:
+        prof = os.path.join(work, "profile")
+        shutil.copytree(src, prof)
+        pkcs11 = os.path.join(prof, "default", "pkcs11.txt")
+        text = open(pkcs11, "r", encoding="utf-8", errors="replace").read()
+        text = re.sub(r"configdir='[^']*'",
+                      "configdir='sql:%s'" % os.path.join(prof, "default"),
+                      text)
+        open(pkcs11, "w").write(text)
+        before = file_sha256(os.path.join(prof, "default", "cert9.db"))
+        shot = os.path.join(work, "shot.png")
+        r = subprocess.run(
+            [binary, "--headless", "--no-remote",
+             "--profile", os.path.join(prof, "default"),
+             "--screenshot", shot, "about:blank"],
+            capture_output=True, text=True, timeout=timeout,
+            env=dict(os.environ, MOZ_HEADLESS="1"))
+        out["exit"] = r.returncode
+        out["log_tail"] = "\n".join((r.stdout + r.stderr).splitlines()[-6:])
+        if r.returncode != 0:
+            out["note"] = f"host Firefox exited {r.returncode}"
+            return out
+        if not os.path.isfile(shot) or not open(shot, "rb").read(8) == b"\x89PNG\r\n\x1a\n":
+            out["note"] = "host Firefox produced no PNG"
+            return out
+        after = file_sha256(os.path.join(prof, "default", "cert9.db"))
+        out["cert9_before"] = before
+        out["cert9_after"] = after
+        out["cert9_written"] = before != after
+        summary = nss_db_summary(os.path.join(prof, "default"))
+        out["nss"] = summary
+        saved = os.path.join(BUILD, "firefox-host-nss.png")
+        shutil.copyfile(shot, saved)
+        out["screenshot"] = saved
+        out["screenshot_bytes"] = os.path.getsize(saved)
+        out["ok"] = bool(summary.get("ok") and out["cert9_written"]
+                         and summary.get("roots", 0) >= 100)
+        out["note"] = (
+            f"host Firefox exit 0, NSS DB written, "
+            f"{summary.get('roots', 0)} roots readable, blank PNG"
+            if out["ok"] else
+            f"host Firefox opened but NSS evidence incomplete: {summary}")
+        return out
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        out["note"] = f"{type(e).__name__}: {e}"
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=None)
     ap.add_argument("--mode", choices=("bios", "uefi", "both"), default="both")
     ap.add_argument("--memory", type=int, default=2048)
     ap.add_argument("--timeout", type=float, default=900.0)
-    ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "all"),
+    ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
     ap.add_argument("--json", default=os.path.join(BUILD, "firefox-report.json"))
@@ -578,6 +686,7 @@ def main() -> int:
         "image_bytes": os.path.getsize(image),
         "image_sha256": file_sha256(image),
         "profile": PROFILE,
+        "staged_nss": staged_nss_policy(),
         "mode": modes,
         "stage": a.stage,
         "runs": [],
@@ -586,6 +695,16 @@ def main() -> int:
     all_errors: dict[str, list[str]] = {}
     transcript_all: list[bytes] = []
     results: list[tuple[str, bool | None, str]] = []
+
+    # The generated NSS store is exercised by the same Mozilla binary on host
+    # Linux.  This isolates "is this a real Firefox-openable DB?" from the
+    # separate FerrumOS storage/render blockers.
+    if a.stage in ("nss", "all"):
+        host_proof = host_firefox_nss_proof()
+        report["host_nss_proof"] = host_proof
+        results.append(("host: Firefox opens seeded NSS DB",
+                        True if host_proof.get("ok") else False,
+                        host_proof.get("note", "")))
 
     for mode in modes:
         run_dir = tempfile.mkdtemp(prefix=f"ferrum-ff-{mode}-")
@@ -656,6 +775,23 @@ def main() -> int:
                 else:
                     mode_results.append(("firefox --version (Mozilla launcher)",
                                          False, "launcher did not reach a version banner"))
+
+            if not blocked and a.stage == "nss":
+                cmd = (f"linux /disk/firefox/firefox-bin --headless --no-remote "
+                       f"--profile {PROFILE} --screenshot /disk/ff-nss.png about:blank")
+                out = run_case(q, cmd, min(a.timeout, 180.0))
+                transcript.append(out)
+                pngs["nss"] = "/disk/ff-nss.png"
+                returned = re.search(SHELL_PROMPT, out, re.MULTILINE) is not None
+                mode_results.append((
+                    "Firefox startup with seeded NSS profile",
+                    None if not returned else True,
+                    "shell returned; screenshot checked below" if returned
+                    else "BLOCKED before shell return (storage/render); "
+                         "profile/NSS evidence extracted after QEMU stop"))
+                if not returned:
+                    blocked = True
+                    run.setdefault("monitor", {})["nss"] = q.hmp("info registers")
 
             if not blocked and a.stage in ("headless", "all"):
                 cmd = (f"linux /disk/firefox/firefox-bin --headless --no-remote "
@@ -741,13 +877,49 @@ def main() -> int:
                         if name.endswith(".txt") else None,
                     }
 
+            # Query the extracted NSS SQL store with the host certutil.  This
+            # proves the bytes survived injection and the guest filesystem, not
+            # that a blocked guest startup opened them.  The host Firefox proof
+            # above is what proves the store is genuinely Firefox-openable.
+            nssdir = os.path.join(run_dir, "nss")
+            os.makedirs(nssdir, exist_ok=True)
+            got_any = False
+            for name in ("cert9.db", "key4.db", "pkcs11.txt"):
+                got = extract_guest(run_image, f"{PROFILE}/{name}", run_dir)
+                if got:
+                    shutil.copyfile(got, os.path.join(nssdir, name))
+                    got_any = True
+            if got_any:
+                ns = nss_db_summary(nssdir)
+                run["nss_db"] = ns
+                staged = staged_nss_policy() or {}
+                staged_roots = staged.get("roots_imported")
+                if ns.get("ok") and staged_roots is not None:
+                    ns["staged_roots"] = staged_roots
+                    ns["roots_match"] = ns.get("roots") == staged_roots
+                    if not ns["roots_match"]:
+                        ns["ok"] = False
+                        ns["note"] += (f" (staged {staged_roots}); DB changed "
+                                       "or root set is incomplete")
+                mode_results.append((
+                    "NSS DB queryable after guest run",
+                    True if ns.get("ok") else False, ns.get("note", "")))
+                run["stages"].append({"name": "nss-db", "ok": ns.get("ok"),
+                                      "note": ns.get("note", "")})
+
         # Extract and validate the screenshots from the *copy* that QEMU ran.
         if pngs:
             for tag, guest in pngs.items():
                 host = extract_guest(run_image, guest, run_dir)
                 entry: dict = {"tag": tag, "guest": guest}
                 if not host:
-                    entry.update({"ok": False, "note": f"no {guest}"})
+                    if tag == "nss":
+                        entry.update({"ok": None,
+                                      "note": "BLOCKED: guest did not write "
+                                              "ff-nss.png; the extracted NSS DB "
+                                              "is the stage evidence"})
+                    else:
+                        entry.update({"ok": False, "note": f"no {guest}"})
                 else:
                     data = open(host, "rb").read()
                     save = os.path.join(BUILD, f"firefox-{mode}-{tag}.png")
@@ -757,7 +929,7 @@ def main() -> int:
                         stats = png_stats(data)
                         entry.update(stats)
                         entry["host_path"] = save
-                        if tag == "blank":
+                        if tag in ("blank", "nss"):
                             # about:blank is expected to be white.  A real PNG
                             # with the right dimensions is the evidence; do not
                             # claim rendered content.
@@ -836,6 +1008,13 @@ def main() -> int:
         if a.stage in ("headless", "all") and f"{mode}: headless blank screenshot" not in names:
             required_ok = False
         if a.stage in ("page", "all") and f"{mode}: headless page screenshot" not in names:
+            required_ok = False
+        if a.stage == "nss" and f"{mode}: NSS DB queryable after guest run" not in names:
+            required_ok = False
+    if a.stage in ("nss", "all"):
+        host = next((ok for n, ok, _note in results
+                     if n == "host: Firefox opens seeded NSS DB"), None)
+        if host is not True:
             required_ok = False
     if all_errors:
         print("\n  Classified blockers/errors (full text:" + a.errors + ")")

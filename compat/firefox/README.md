@@ -14,7 +14,8 @@ compat/firefox/fetch.sh
 python3 compat/firefox/stage-libs.py
 #    path-free host record: compat/firefox/closure-ubuntu2404-160.0.1.json
 
-# 3. deterministic text-only profile under stage/profile/ (no cert DB)
+# 3. real empty-password NSS SQL store + host CA bundle under stage/profile/
+#    (host certutil/modutil; falls back to text-only only with a warning)
 python3 compat/firefox/stage-profile.py
 
 # 4. 2 GiB sparse hybrid image: 64 MiB ESP + 1.5 GiB FerrumFS, kernel after
@@ -46,20 +47,26 @@ The image carries these guest paths:
 /disk/etc/fonts.conf             fontconfig dirs + /tmp/fc-cache
 ```
 
-`stage/profile` contains only `prefs.js`, `user.js`, `profiles.ini` and empty
-cache/storage directories.  NSS `cert9.db`, `key4.db` and `pkcs11.txt` are
-created by Firefox/NSS at runtime if FerrumFS semantics allow it; the harness
-reports whether that happened.  No certificate store is faked.
+`stage/profile` contains `prefs.js`, `user.js`, `profiles.ini`, empty
+cache/storage directories and a real NSS SQL store: `cert9.db`, `key4.db`,
+`pkcs11.txt`, `ca-bundle.crt` and `nss-policy.json`.  The DB is generated with
+host `certutil -N --empty-password`; 120 host CA roots are imported with the
+explicit `C,,` TLS-server trust policy.  `make_image.py` requires those files
+by default (`--allow-no-nss` accepts a text-only fallback).  The harness never
+fakes a certificate store and reports whether the extracted DB is still
+queryable.
 
-Current measured status (2026-11-23, main `1f20415e`): `firefox-bin --version`
-passes on BIOS with virtio-blk+FFS2 and passed on `c00ffc7d` with ATA/FFS1 on
-BIOS+UEFI; the final ATA/FFS1 version path can stall in `ata::Ata::wait_drq`.
-Headless reaches GLib/GTK but then blocks in a polled block completion
-(`ata::wait_drq` or `virtio::Transport::wait_used`), so no current PNG/page is
-produced; the profile is written but NSS creates no cert9.db/key4.db/
-pkcs11.txt.  Exact monitor RIP/status, IDE trace sector and
-the historical A23 PASS are in `tests/firefox/evidence-2026-11-23.txt` and
-`docs/FIREFOX.md`.
+Current measured status (2026-11-23, main `70a0e539` + Firefox harness
+`7fe27aa4`): `firefox-bin --version` passes on BIOS with virtio-blk+FFS2 and
+passed on `c00ffc7d` with ATA/FFS1 on BIOS+UEFI; the final ATA/FFS1 version
+path can stall in `ata::Ata::wait_drq`.  Headless reaches GLib/GTK but then
+blocks in a polled block completion (`ata::wait_drq` or
+`virtio::Transport::wait_used`), so no current guest PNG/page is produced.
+The seeded NSS DB is real: host Firefox opens it, writes it, keeps 120 roots
+readable and produces a 1366x768 about:blank PNG.  Guest NSS open is blocked
+with the guest render.  Exact monitor RIP/status, IDE trace sector, NSS hashes
+and the historical A23 PASS are in `tests/firefox/evidence-2026-11-23.txt`,
+`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/FIREFOX.md`.
 
 `patch_kernel.py` updates only the kernel payload in an existing image; it can
 grow the loader sector count inside the reserved tail.  `fetch.sh`,

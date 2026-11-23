@@ -14,7 +14,7 @@ harness never downloads them.
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 compat/firefox/fetch.sh                 # pinned SHA-256; ~87 MiB download
 python3 compat/firefox/stage-libs.py    # host ldd closure -> stage/lib
-python3 compat/firefox/stage-profile.py # deterministic text profile -> stage/profile
+python3 compat/firefox/stage-profile.py # NSS SQL store + host CA bundle -> stage/profile
 ```
 
 `stage/lib` is the host `ldd libxul.so` closure (89 libraries).  `stage/lib64`
@@ -35,16 +35,19 @@ under QEMU TCG.  Each firmware path boots from a fresh sparse copy of the image,
 so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 `FIREFOX_TIMEOUT=<seconds>` allow a focused run without changing the default.
 
-Current measured status (2026-11-23, main `1f20415e`): `--version` passes on
-BIOS with virtio-blk+FFS2 (and passed on `c00ffc7d` with ATA/FFS1 on BIOS and
-UEFI).  On final main the ATA/FFS1 version path can stall in
-`ata::Ata::wait_drq`; headless reaches `*** You are running in headless mode.`
-and GLib/GTK, then blocks in a polled block completion (`ata::wait_drq` or
-`virtio::Transport::wait_used`).  No current PNG/page is produced.  The profile
-is written (prefs/compatibility/extensions) but NSS creates no
-cert9.db/key4.db/pkcs11.txt.  See `tests/firefox/evidence-2026-11-23.txt` and
-`docs/FIREFOX.md`.  `--stage all` marks remaining stages BLOCKED/not attempted
-instead of queuing commands behind an unresponsive shell.
+Current measured status (2026-11-23, main `70a0e539` + Firefox harness
+`7fe27aa4`): `--version` passes on BIOS with virtio-blk+FFS2 (and passed on
+`c00ffc7d` with ATA/FFS1 on BIOS and UEFI).  On final main the ATA/FFS1 version
+path can stall in `ata::Ata::wait_drq`; headless reaches
+`*** You are running in headless mode.` and GLib/GTK, then blocks in a polled
+block completion (`ata::wait_drq` or `virtio::Transport::wait_used`).  No
+current guest PNG/page is produced.  The profile now carries a real
+empty-password NSS SQL store (120 `C,,` CA roots, host CA bundle); host Firefox
+opens/writes it and the harness extracts/querying the guest copy.  Guest NSS
+open remains blocked with guest startup.  See
+`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/FIREFOX_PROFILE.md`.
+`--stage all` marks remaining stages BLOCKED/not attempted instead of queuing
+commands behind an unresponsive shell.
 
 Diagnostic QEMU knobs used for the evidence matrix (not needed for the default
 run): `FERRUM_QEMU_MACHINE=q35`, `FERRUM_QEMU_VIRTIO_BLK=...`,
@@ -55,6 +58,7 @@ Focused invocations:
 
 ```sh
 python3 tests/firefox/firefox_test.py --mode bios --stage version
+python3 tests/firefox/firefox_test.py --mode bios --stage nss
 python3 tests/firefox/firefox_test.py --mode bios --stage page
 python3 tests/firefox/firefox_test.py --mode both --stage all
 ```
@@ -66,6 +70,7 @@ python3 tests/firefox/firefox_test.py --mode both --stage all
 | boot | shell prompt | prompt appears |
 | version | `firefox-bin --version` | `Mozilla Firefox 160.0.1` and `linux: pid N exited (0)`; PASS on BIOS+UEFI |
 | wrapper | `firefox --version` | informational; known ET_EXEC-at-0x200000 blocker is `BLOCKED`, not PASS |
+| nss | host Firefox opens a profile copy, guest boots with seeded DB, DB extracted | host Firefox exit 0 + `cert9.db` written + 120 roots readable; guest DB still queryable with same root count. Guest startup may be BLOCKED. |
 | headless blank | `--screenshot /disk/ff-blank.png about:blank` | real PNG decodes, dimensions >= 320x240, expected white page (currently blocked after GTK by ATA PIO) |
 | headless page | `--screenshot /disk/ff-page.png file:///disk/firefox-test.html` | real PNG decodes and contains non-background red/green/blue paint |
 
@@ -83,8 +88,11 @@ build/firefox-errors.log                         classified blockers/errors
 build/firefox-report.json                        sizes, hashes, PNG metrics, profile files
 build/firefox-<mode>-blank.png                   about:blank screenshot
 build/firefox-<mode>-page.png                    local-page screenshot
+build/firefox-host-nss.png                       host-Firefox NSS proof (white blank)
 ```
 
-The harness also reports the writable profile contents and whether NSS created
-`cert9.db`, `key4.db` and `pkcs11.txt` on FerrumFS.  It never seeds or fakes a
-certificate store.  See `docs/FIREFOX_PROFILE.md` and `docs/FIREFOX.md`.
+The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,
+SHA-256s), the host-Firefox open/write proof, and the extracted guest
+`cert9.db`/`key4.db`/`pkcs11.txt` with a `certutil -L` root count.  It never
+fakes a certificate store and never turns a blocked guest start into a
+page-render PASS.  See `docs/FIREFOX_PROFILE.md` and `docs/FIREFOX.md`.
