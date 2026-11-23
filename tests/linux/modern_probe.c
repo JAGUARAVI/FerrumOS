@@ -458,8 +458,10 @@ static void test_clone3(void) {
               "clone3 set_tid unsupported");
     memset(&bad, 0, sizeof(bad));
     bad.flags = 0x1000; /* CLONE_PIDFD */
-    CHECK_ERR(syscall(SYS_clone3, &bad, sizeof(bad)), EOPNOTSUPP,
-              "clone3 CLONE_PIDFD unsupported");
+    /* ENOSYS is deliberate: glibc/Firefox fall back to clone(2) only on
+       ENOSYS, and FerrumOS does not create pidfds through clone3. */
+    CHECK_ERR(syscall(SYS_clone3, &bad, sizeof(bad)), ENOSYS,
+              "clone3 CLONE_PIDFD ENOSYS fallback");
 }
 
 /* --------------------------------------------------------------------- */

@@ -12532,8 +12532,11 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
     if flags & CLONE_THREAD == 0 && exit_signal != 0 && exit_signal != SIGCHLD {
         return EOPNOTSUPP as i64;
     }
+    // Firefox/glibc probe clone3 with CLONE_PIDFD and fall back to clone(2)
+    // only on ENOSYS.  We do not create pidfds here, so report ENOSYS rather
+    // than an unsupported-feature error that suppresses the fallback.
     if flags & CLONE_PIDFD != 0 {
-        return EOPNOTSUPP as i64;
+        return ENOSYS as i64;
     }
     // Like Linux, ignore a non-NULL `pidfd` pointer unless CLONE_PIDFD was
     // requested: glibc fills the field unconditionally for pthread_create.
