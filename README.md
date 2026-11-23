@@ -348,9 +348,9 @@ host has no `/dev/kvm`):
 
 | Suite | Result |
 |-------|--------|
-| BIOS (`ferrum-bios.img`) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
-| UEFI (`ferrum-uefi.img`, OVMF) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
-| FFS2 persistence (`make test-fs`) | PASS 8 MiB double-indirect file, reboot, hostfs sha256 |
+| BIOS (`ferrum-bios.img`) | 36 passed, 0 failed, 0 skipped — RESULT: PASS |
+| UEFI (`ferrum-uefi.img`, OVMF) | 36 passed, 0 failed, 0 skipped — RESULT: PASS |
+| FFS2 persistence (`make test-ffs2`) | PASS read-write COW, crash matrix, snapshots, host-write-back |
 | NVMe (`tests/nvme/nvme_test.py`) | PASS info/selftest/write, 64-bit LBA, no-device boot |
 | AHCI SATA (`tests/ahci/ahci_test.py`) | PASS IDENTIFY/read/write, host-side LBA 2 verification |
 | Network (`make test-net`) | PASS ping, HTTP `FERUM-NET-OK`, DNS A |

@@ -41,6 +41,7 @@ STAGE2 = os.path.join(BUILD, "stage2.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
+FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
 TEST_SRC = os.path.join(HERE, "mount_syscall.rs")
 LOG = os.path.join(BUILD, "fs-mount-fat.log")
 PROMPT = rb"ferrum:[^\r\n]*# "
@@ -310,6 +311,13 @@ def main() -> int:
                  "--out", fs2])
         if r.returncode != 0:
             raise RuntimeError(f"mkfs.ffs2 second volume failed: {r.stdout}{r.stderr}")
+        # mkfs seeds hello.txt/data.bin/sub for the FFS2 read tests.  The
+        # mount-syscall probe mounts this volume's root and expects to be able
+        # to unmount it after removing its own proof file, so clear the seeds.
+        r = run([FFS2_WRITE, "--image", fs2, "--quiet"],
+                input="unlink /hello.txt\nunlink /data.bin\nrmdir /sub\n")
+        if r.returncode != 0:
+            raise RuntimeError(f"clearing second FFS2 root failed: {r.stdout}{r.stderr}")
         make_fat_image(fat, workdir)
         make_fat_image(fat_ro, workdir, "ro")
         notes.append("host FAT32 images: rw with HELLO/LFN/SUBDIR, ro for the syscall probe")
