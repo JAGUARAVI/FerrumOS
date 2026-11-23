@@ -5,6 +5,13 @@ with. Numbers are labelled **measured** (a real run, output pasted below) or
 **estimated** (derived arithmetic, stated as such). Nothing is copied from a
 datasheet or a different kernel.
 
+> **Target architecture:** `docs/PERFORMANCE_ARCHITECTURE.md` is the
+> research/design companion to this measurement log.  It identifies the
+> structural ceilings (single-core user space, IRQ-off I/O locks, static
+> capacity tables, split/eager VM, polling waits) and the phased target
+> design for both the Linux and native ABIs.  It is a design document, not a
+> measurement.
+
 ## Measurement setup
 
 | Item | Value |
