@@ -73,7 +73,7 @@ The user's explicit steering for this repository:
   `make test-nativeabi`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
-  `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`,
+  `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
   `make test-browser-native-abi`, `make test-net-e1000e`,
   `make test-browser-img`.
   `make test` does NOT cover FS, networking, Linux ABI, browser, desktop, USB,
@@ -230,7 +230,8 @@ The user's explicit steering for this repository:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. The shipping browser is
   **100% native ABI Rust** (`int 0x80`/native ABI v2) with its own DOM/HTML/
-  CSS/JS. `make test-browser-native-abi` enforces a static native ELF with no
+  CSS/JS (DOM arena, forgiving HTML, flex/box CSS, closures/prototypes/
+  timers/events; `make test-browser-native`). `make test-browser-native-abi` enforces a static native ELF with no
   interpreter/dynamic libraries/undefined symbols and no Blitz/GTK/WebKit/
   ld.so/Linux-spawn hooks. Blitz (A71) is a headless Linux-ABI reference
   renderer only and is never linked or invoked by `/bin/browser`. HTTPS uses

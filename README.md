@@ -190,7 +190,7 @@ sync
 | Native Wayland desktop M1 | working — `/bin/desktop` on the native `wl_shm`/xdg-shell compositor: panel, clock, menu, taskbar, three toplevels, drag/focus/raise/resize/maximize, keyboard; `make test-desktop` |
 | Desktop IPC | native D-Bus M1 broker/client (`dbusd`/`dbus`), EXTERNAL auth, names, routed calls/errors, signals, matches and UNIX_FD; `make test-dbus` (80 checks BIOS+UEFI); not libdbus/GLib/logind |
 | Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |
-| Graphical browser (HTML/CSS, file://, http://, https://, HTTP/2, links, scroll, ES5-subset JS) | working — `run /bin/browser`; rustls/WebPKI HTTPS (`test-browser-tls`) and native HTTP/2/HPACK with ALPN fallback (`test-browser-http2`) |
+| Graphical browser (native DOM/HTML/CSS/JS, file://, HTTP/1.1, HTTPS, HTTP/2) | working — `run /bin/browser`; own DOM arena, forgiving HTML/CSS flex engine and Rust JS (closures/prototypes/timers/events); rustls/WebPKI HTTPS; native HTTP/2/HPACK with ALPN fallback; `test-browser-native`, `test-browser-tls`, `test-browser-http2` |
 | SMP | M1 working — xAPIC AP bring-up (up to 4 APs), per-CPU GDT/TSS/LAPIC/idle, global run queue, IPI/TLB shootdown, `-smp 1/4` BIOS+UEFI tested; ring-3 BSP-pinned |
 | Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk` by default, >256 MiB files, COW snapshots; FerrumFS1/FAT32 also mount |
 | Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
@@ -375,7 +375,8 @@ make test-desktop    # native Wayland desktop: QMP pixels/input
 make test-wayland-native  # native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll
 make test-libwayland      # real Linux-ABI libwayland-client
 make test-browser-tls     # rustls HTTPS certificate matrix
-make test-browser-http2   # native HTTP/2 framing/HPACK, ALPN/fallback, QEMU |
+make test-browser-http2   # native HTTP/2 framing/HPACK, ALPN/fallback, QEMU
+make test-browser-native  # native DOM/CSS/JS engine + ABI guard |
 make test-browser-native-abi  # static native ABI, no Blitz/GTK/Linux deps
 make test-largefile       # 300 MiB FFS2 file + host fsck/persistence
 make test-audio           # Intel HDA WAV capture
