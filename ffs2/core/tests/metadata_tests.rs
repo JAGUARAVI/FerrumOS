@@ -820,6 +820,14 @@ fn acl_linux_encoding_evaluation_and_inheritance() {
     assert_eq!(&buf[12..20], &[0x02, 0x00, 0x06, 0x00, 0xD0, 0x07, 0x00, 0x00]);
     assert_eq!(PosixAcl::decode(&buf[..n]).unwrap(), extended);
     assert_eq!(extended.mode_perm_bits(), 0o640);
+    // chmod assigns the group class to the mask (not a clamp), so 0600
+    // revokes and a later 0644 restores a named-user grant.
+    let revoked = extended.with_mode(0o600).unwrap();
+    assert_eq!(revoked.mode_perm_bits(), 0o600);
+    assert!(!revoked.permits(1000, 100, 2000, 200, &[], 4));
+    let restored = revoked.with_mode(0o644).unwrap();
+    assert_eq!(restored.mode_perm_bits(), 0o644);
+    assert!(restored.permits(1000, 100, 2000, 200, &[], 4));
 
     // Evaluation: owner, named user, owner group, supplementary group, other,
     // and the mask limiting the group class.

@@ -210,5 +210,6 @@ Exact numbers, hashes and command timings are in
 * **Optional tree 4 (xattrs).** FFS2 remains format version 2; existing
   images (bit-identical mkfs fixture included) mount unchanged.  The first
   xattr commit adds a tree-4 root and `FFX1` value records; `fsck.ffs2`
-  validates them.  Values are limited to 2048 bytes and ACL permission
-  enforcement is partial (see `docs/FFS2_KERNEL.md`).
+  validates them.  Values are limited to 2048 bytes.  Access ACLs are enforced
+  by the VFS permission path (including directory search) through a per-node
+  cache; quotas and LSM labels remain absent (see `docs/FFS2_KERNEL.md`).

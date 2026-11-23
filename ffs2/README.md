@@ -33,9 +33,10 @@ dependencies and never uses the heap. The optional `std` feature only adds a
 
 ## What is deliberately not implemented
 
-Quota enforcement, per-block generation reclamation, ACL permission checks on
-every open path, B-tree delete/merge, orphan cleanup, compression, encryption,
-in-place fsck repair, scrub and TRIM are not implemented.  The host writer
+Quota enforcement, per-block generation reclamation, LSM labels, B-tree
+delete/merge, orphan cleanup, compression, encryption, in-place fsck repair,
+scrub and TRIM are not implemented.  Access ACLs are enforced by the VFS
+permission path (including directory search).  The host writer
 refuses snapshot volumes; the kernel supports persistent snapshot
 create/list/delete and read-only snapshot mounts.  Extended attributes are
 limited to 2048-byte values in one B-tree node.  See `docs/FFS2_KERNEL.md` for

@@ -125,6 +125,19 @@ pub struct PosixAcl {
 }
 
 impl PosixAcl {
+    /// An empty slot for `Node`-style caches. It is not a valid ACL (three
+    /// entries are the minimum); accessors must check [`Self::is_empty`].
+    pub const fn empty() -> Self {
+        PosixAcl {
+            entries: [AclEntry {
+                tag: 0,
+                perm: 0,
+                id: ACL_UNDEFINED_ID,
+            }; ACL_MAX_ENTRIES],
+            len: 0,
+        }
+    }
+
     pub fn from_entries(entries: &[AclEntry]) -> Result<PosixAcl> {
         if entries.len() < 3 {
             return Err(Error::InvalidArgument("ACL has fewer than 3 entries"));
@@ -301,10 +314,12 @@ impl PosixAcl {
         Ok(acl)
     }
 
-    /// Apply a `chmod` to the ACL (Linux `posix_acl_chmod` shape): user_obj is
-    /// clamped by the owner class, `mask` (or `group_obj` for a minimal ACL) by
-    /// the group class, and other by the other class. Named entries keep their
-    /// permissions; the mask still limits them.
+    /// Apply a `chmod` to the ACL (Linux `posix_acl_chmod` shape): the owner
+    /// class is assigned to `user_obj`, the group class to `mask` (or
+    /// `group_obj` for a minimal ACL), and the other class to `other`. Named
+    /// entries keep their permissions; the assigned mask limits them. This is
+    /// an assignment, not a clamp, so `chmod 0600` then `chmod 0644` restores
+    /// a named-user grant through the mask.
     pub fn with_mode(&self, mode: u16) -> Result<PosixAcl> {
         let mut acl = *self;
         let user_bits = (mode >> 6) & 7;
@@ -313,10 +328,10 @@ impl PosixAcl {
         let has_mask = acl.mask().is_some();
         for entry in acl.entries.iter_mut().take(acl.len as usize) {
             match entry.tag {
-                ACL_USER_OBJ => entry.perm &= user_bits,
-                ACL_MASK => entry.perm &= group_bits,
-                ACL_OTHER => entry.perm &= other_bits,
-                ACL_GROUP_OBJ if !has_mask => entry.perm &= group_bits,
+                ACL_USER_OBJ => entry.perm = user_bits,
+                ACL_MASK => entry.perm = group_bits,
+                ACL_OTHER => entry.perm = other_bits,
+                ACL_GROUP_OBJ if !has_mask => entry.perm = group_bits,
                 _ => {}
             }
         }
