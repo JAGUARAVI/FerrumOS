@@ -5306,19 +5306,21 @@ fn sys_fallocate(r: &LinuxRegs) -> i64 {
     }
     let ret = unsafe {
         let kind = (*open).kind;
+        if kind == crate::pipe::FD_PIPE_READ || kind == crate::pipe::FD_PIPE_WRITE {
+            fdtable::open_put(open);
+            return ESPIPE as i64;
+        }
         if kind != crate::pipe::FD_FILE && kind != crate::pipe::FD_MEMFD {
             fdtable::open_put(open);
-            return EINVAL as i64;
+            return ENODEV as i64;
         }
-        if kind == crate::pipe::FD_FILE {
-            if !fdtable::file_node_valid(open) {
-                fdtable::open_put(open);
-                return ESTALE as i64;
-            }
-            if (*open).flags & fdtable::O_ACCMODE == 0 {
-                fdtable::open_put(open);
-                return EBADF as i64;
-            }
+        if (*open).flags & fdtable::O_ACCMODE == 0 {
+            fdtable::open_put(open);
+            return EBADF as i64;
+        }
+        if kind == crate::pipe::FD_FILE && !fdtable::file_node_valid(open) {
+            fdtable::open_put(open);
+            return ESTALE as i64;
         }
         let size = if kind == crate::pipe::FD_MEMFD {
             crate::memfd::size((*open).pipe)
@@ -7124,15 +7126,20 @@ unsafe fn fd_read_kernel(
                 Err(e) => crate::mount::errno(e),
             }
         }
-        crate::pipe::FD_MEMFD => match crate::memfd::read(id, off, buf) {
-            Ok(n) => {
-                if advance && n > 0 {
-                    (*open).offset = off.saturating_add(n as u64);
-                }
-                n as i64
+        crate::pipe::FD_MEMFD => {
+            if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
+                return EBADF as i64;
             }
-            Err(e) => e as i64,
-        },
+            match crate::memfd::read(id, off, buf) {
+                Ok(n) => {
+                    if advance && n > 0 {
+                        (*open).offset = off.saturating_add(n as u64);
+                    }
+                    n as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
         crate::pipe::FD_PIPE_READ => {
             let deadline = crate::pit::ticks().saturating_add(60_000);
             let slot = sched::current_pid();
@@ -7171,6 +7178,9 @@ unsafe fn fd_read_kernel(
             }
         }
         crate::pipe::FD_UNIX => {
+            // Never ask for more than the caller's buffer can hold: a
+            // datagram larger than the slice would otherwise be truncated
+            // silently by the copy below.
             let want = buf.len().min(64 * 1024);
             match crate::unix_socket::recv(id, want, nonblock) {
                 Ok(Some(seg)) => {
@@ -7227,15 +7237,20 @@ unsafe fn fd_write_kernel(
                 Err(e) => crate::mount::errno(e),
             }
         }
-        crate::pipe::FD_MEMFD => match crate::memfd::write(id, off, data) {
-            Ok(n) => {
-                if advance {
-                    (*open).offset = off.saturating_add(n as u64);
-                }
-                n as i64
+        crate::pipe::FD_MEMFD => {
+            if (*open).flags & fdtable::O_ACCMODE == 0 {
+                return EBADF as i64;
             }
-            Err(e) => e as i64,
-        },
+            match crate::memfd::write(id, off, data) {
+                Ok(n) => {
+                    if advance {
+                        (*open).offset = off.saturating_add(n as u64);
+                    }
+                    n as i64
+                }
+                Err(e) => e as i64,
+            }
+        }
         crate::pipe::FD_PIPE_WRITE => {
             let start = crate::pit::ticks();
             let slot = sched::current_pid();
@@ -7288,65 +7303,74 @@ unsafe fn fd_write_kernel(
     }
 }
 
-/// Write kernel-owned bytes to a Linux descriptor (sendfile/splice target).
-unsafe fn write_kernel_bytes(fd: i32, data: &[u8], _pml4: u64) -> i64 {
-    let open = fdtable::acquire(fd_table_peek(), fd);
-    if open.is_null() {
-        return EBADF as i64;
-    }
-    let nonblock = (*open).flags & fdtable::O_NONBLOCK != 0;
-    let ret = fd_write_kernel(open, (*open).offset, true, data, nonblock);
-    fdtable::open_put(open);
-    ret
-}
-
 /// sendfile(out_fd, in_fd, offset *, count).  Regular files only on the input
 /// side; output may be a regular file, pipe, AF_INET/AF_UNIX socket, memfd or
 /// the console.  A short count is returned at EOF, on a non-blocking pipe, or
-/// when the output accepts only part of a chunk.
+/// when the output accepts only part of a chunk.  The input offset advances
+/// only by the bytes the output actually accepted, so a short write never
+/// discards the unwritten tail.
 fn sys_sendfile(r: &LinuxRegs) -> i64 {
     let out_fd = r.rdi as i32;
     let in_fd = r.rsi as i32;
     let off_ptr = r.rdx;
-    let count = r.r10 as usize;
+    let count = (r.r10 as usize).min(DATA_MOVE_MAX);
     if in_fd == out_fd {
         return EINVAL as i64;
     }
     unsafe {
-        let open = fd_open(in_fd);
-        if open.is_null() {
+        let in_ref = OpenRef(fd_open(in_fd));
+        if in_ref.0.is_null() {
             return EBADF as i64;
         }
-        if (*open).kind != crate::pipe::FD_FILE {
-            fdtable::open_put(open);
+        let out_ref = OpenRef(fd_open(out_fd));
+        if out_ref.0.is_null() {
+            return EBADF as i64;
+        }
+        let in_open = in_ref.0;
+        let out_open = out_ref.0;
+        if (*in_open).kind != crate::pipe::FD_FILE {
             return EINVAL as i64;
         }
-        if !fdtable::file_node_valid(open) {
-            fdtable::open_put(open);
+        if !fdtable::file_node_valid(in_open) {
             return ESTALE as i64;
         }
-        if (*open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
-            fdtable::open_put(open);
+        if (*in_open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY {
             return EBADF as i64;
         }
-        let node = (*open).node;
+        let out_kind = (*out_open).kind;
+        if out_kind == crate::pipe::FD_PIPE_READ
+            || !matches!(
+                out_kind,
+                crate::pipe::FD_FILE
+                    | crate::pipe::FD_MEMFD
+                    | crate::pipe::FD_PIPE_WRITE
+                    | crate::net::FD_SOCKET
+                    | crate::pipe::FD_UNIX
+                    | fdtable::FD_CONSOLE_OUT
+            )
+        {
+            return EINVAL as i64;
+        }
+        // Linux has never supported an O_APPEND sendfile destination: the
+        // offset bookkeeping would be ambiguous.
+        if (*out_open).flags & fdtable::O_APPEND != 0 {
+            return EINVAL as i64;
+        }
         let pml4 = (*sched::current()).pml4;
+        let node = (*in_open).node;
         let mut off = if off_ptr != 0 {
             match read_offset_ptr(pml4, off_ptr) {
                 Ok(v) => v,
-                Err(e) => {
-                    fdtable::open_put(open);
-                    return e as i64;
-                }
+                Err(e) => return e as i64,
             }
         } else {
-            (*open).offset
+            (*in_open).offset
         };
         let size = crate::vfs::size(node);
-        let limit = count.min(DATA_MOVE_MAX);
+        let nonblock = (*out_open).flags & fdtable::O_NONBLOCK != 0;
         let mut total = 0usize;
-        while total < limit && off < size {
-            let n = (limit - total).min(4096).min((size - off) as usize);
+        while total < count && off < size {
+            let n = (count - total).min(4096).min((size - off) as usize);
             let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
             let buf = stack_buf(&mut raw, n);
             let k = match crate::vfs::read_at_result(node, off, buf) {
@@ -7355,26 +7379,30 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
                     if total > 0 {
                         break;
                     }
-                    fdtable::open_put(open);
                     return crate::mount::errno(e);
                 }
             };
             if k == 0 {
                 break;
             }
-            let w = write_kernel_bytes(out_fd, &buf[..k], pml4);
+            let w = fd_write_kernel(out_open, (*out_open).offset, true, &buf[..k], nonblock);
             if w < 0 {
                 if total > 0 {
                     break;
                 }
-                fdtable::open_put(open);
                 return w;
             }
             if w == 0 {
+                if total == 0 {
+                    if matches!(out_kind, crate::net::FD_SOCKET | crate::pipe::FD_UNIX) {
+                        return sigpipe_and_epipe();
+                    }
+                    if nonblock && out_kind == crate::pipe::FD_PIPE_WRITE {
+                        return EAGAIN as i64;
+                    }
+                }
                 break;
             }
-            // Advance only by the bytes the destination accepted: a partial
-            // pipe/socket write must not silently discard the tail.
             off = off.saturating_add(w as u64);
             total += w as usize;
             if (w as usize) < k {
@@ -7383,14 +7411,47 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
         }
         if off_ptr != 0 {
             if write_offset_ptr(pml4, off_ptr, off).is_err() {
-                fdtable::open_put(open);
                 return EFAULT as i64;
             }
         } else {
-            (*open).offset = off;
+            (*in_open).offset = off;
         }
-        fdtable::open_put(open);
         total as i64
+    }
+}
+
+/// Put back the unwritten tail of a pipe chunk after a short or failed
+/// output write.  The bytes still queued in the pipe are drained first so the
+/// restored prefix stays ahead of them, preserving the exact byte order.  The
+/// combined length cannot exceed one pipe buffer because the chunk and the
+/// remainder were both in the pipe before the read.
+unsafe fn pipe_restore_short(id: u8, chunk: &[u8], written: usize) {
+    if written >= chunk.len() {
+        return;
+    }
+    let prefix = &chunk[written..];
+    let mut buf = [0u8; crate::pipe::PIPE_SIZE];
+    buf[..prefix.len()].copy_from_slice(prefix);
+    let mut rest = 0usize;
+    while prefix.len() + rest < buf.len() {
+        match crate::pipe::read(id, &mut buf[prefix.len() + rest..]) {
+            Some(0) | None => break,
+            Some(n) => {
+                rest += n;
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let end = prefix.len() + rest;
+    let mut done = 0usize;
+    while done < end {
+        let w = crate::pipe::write(id, &buf[done..end]);
+        if w == 0 {
+            break;
+        }
+        done += w;
     }
 }
 
@@ -7398,7 +7459,8 @@ fn sys_sendfile(r: &LinuxRegs) -> i64 {
 /// must be a pipe.  This is a bounded kernel-buffer copy, not a zero-copy
 /// page handoff; pipe-to-file/memfd, file/memfd-to-pipe and pipe-to-pipe all
 /// preserve byte order and return a partial count at EOF or when a
-/// non-blocking pipe is full.
+/// non-blocking pipe is full.  A short output write puts the unconsumed pipe
+/// bytes back so a failed splice does not silently drop data.
 fn sys_splice(r: &LinuxRegs) -> i64 {
     let in_fd = r.rdi as i32;
     let in_off_ptr = r.rsi;
@@ -7427,6 +7489,43 @@ fn sys_splice(r: &LinuxRegs) -> i64 {
             fdtable::open_put(in_open);
             fdtable::open_put(out_open);
             return EINVAL as i64;
+        }
+        if in_fd == out_fd {
+            fdtable::open_put(in_open);
+            fdtable::open_put(out_open);
+            return EINVAL as i64;
+        }
+        // Only byte-oriented data sources/sinks are spliceable.  A pipe write
+        // end on the input side or a pipe read end on the output side is an
+        // argument error, not EBADF from a lower layer.
+        let in_ok = in_pipe
+            || matches!(
+                in_kind,
+                crate::pipe::FD_FILE | crate::pipe::FD_MEMFD | crate::net::FD_SOCKET | crate::pipe::FD_UNIX
+            );
+        let out_ok = out_pipe
+            || matches!(
+                out_kind,
+                crate::pipe::FD_FILE | crate::pipe::FD_MEMFD | crate::net::FD_SOCKET | crate::pipe::FD_UNIX
+            );
+        if !in_ok || !out_ok {
+            fdtable::open_put(in_open);
+            fdtable::open_put(out_open);
+            return EINVAL as i64;
+        }
+        if matches!(in_kind, crate::pipe::FD_FILE | crate::pipe::FD_MEMFD)
+            && (*in_open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY
+        {
+            fdtable::open_put(in_open);
+            fdtable::open_put(out_open);
+            return EBADF as i64;
+        }
+        if matches!(out_kind, crate::pipe::FD_FILE | crate::pipe::FD_MEMFD)
+            && (*out_open).flags & fdtable::O_ACCMODE == 0
+        {
+            fdtable::open_put(in_open);
+            fdtable::open_put(out_open);
+            return EBADF as i64;
         }
         if in_pipe && out_pipe && (*in_open).pipe == (*out_open).pipe {
             fdtable::open_put(in_open);
@@ -7522,11 +7621,27 @@ fn sys_splice(r: &LinuxRegs) -> i64 {
             }
             let w = fd_write_kernel(out_open, out_off, !use_out_ptr, &buf[..n as usize], nonblock);
             if w < 0 {
+                // The pipe read already consumed this chunk; restore it in
+                // order so a failed splice is byte-transparent.
+                if in_pipe {
+                    pipe_restore_short((*in_open).pipe, &buf[..n as usize], 0);
+                }
                 fdtable::open_put(in_open);
                 fdtable::open_put(out_open);
                 return if total > 0 { total as i64 } else { w };
             }
             if w == 0 {
+                if in_pipe {
+                    pipe_restore_short((*in_open).pipe, &buf[..n as usize], 0);
+                }
+                if total == 0 {
+                    if matches!(out_kind, crate::net::FD_SOCKET | crate::pipe::FD_UNIX) {
+                        return sigpipe_and_epipe();
+                    }
+                    if nonblock && out_kind == crate::pipe::FD_PIPE_WRITE {
+                        return EAGAIN as i64;
+                    }
+                }
                 break;
             }
             total += w as usize;
@@ -7541,6 +7656,13 @@ fn sys_splice(r: &LinuxRegs) -> i64 {
                 out_off = out_off.saturating_add(w as u64);
             }
             if (w as i64) < n {
+                if in_pipe {
+                    pipe_restore_short(
+                        (*in_open).pipe,
+                        &buf[..n as usize],
+                        w as usize,
+                    );
+                }
                 break;
             }
         }
@@ -7569,7 +7691,9 @@ fn sys_tee(r: &LinuxRegs) -> i64 {
     let out_fd = r.rsi as i32;
     let len = (r.rdx as usize).min(DATA_MOVE_MAX);
     let flags = r.r10 as u32;
-    if flags & !SPLICE_FLAG_MASK != 0 {
+    // tee(2) only gives SPLICE_F_NONBLOCK a meaning.  Linux rejects every
+    // other splice flag bit for this call rather than ignoring it.
+    if flags & !SPLICE_F_NONBLOCK != 0 {
         return EINVAL as i64;
     }
     unsafe {
@@ -7679,8 +7803,10 @@ fn sys_tee(r: &LinuxRegs) -> i64 {
 }
 
 /// copy_file_range(fd_in, off_in *, fd_out, off_out *, len, flags).  Regular
-/// files only; data is copied through a bounded kernel buffer.  Same-file
-/// overlapping ranges are rejected with EINVAL, matching Linux.
+/// files and memfds; data is copied through a bounded kernel buffer.
+/// Same-file overlapping ranges are rejected with EINVAL, matching Linux, and
+/// an O_APPEND destination is refused because the destination offset would be
+/// ambiguous.  The copy stops at input EOF and returns the real byte count.
 fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
     let in_fd = r.rdi as i32;
     let in_off_ptr = r.rsi;
@@ -7692,33 +7818,35 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
         return EINVAL as i64;
     }
     unsafe {
-        let in_open = fd_open(in_fd);
-        if in_open.is_null() {
+        let in_ref = OpenRef(fd_open(in_fd));
+        if in_ref.0.is_null() {
             return EBADF as i64;
         }
-        let out_open = fd_open(out_fd);
-        if out_open.is_null() {
-            fdtable::open_put(in_open);
+        let out_ref = OpenRef(fd_open(out_fd));
+        if out_ref.0.is_null() {
             return EBADF as i64;
         }
+        let in_open = in_ref.0;
+        let out_open = out_ref.0;
         let in_kind = (*in_open).kind;
         let out_kind = (*out_open).kind;
-        if in_kind != crate::pipe::FD_FILE || out_kind != crate::pipe::FD_FILE {
-            fdtable::open_put(in_open);
-            fdtable::open_put(out_open);
+        if !matches!(in_kind, crate::pipe::FD_FILE | crate::pipe::FD_MEMFD)
+            || !matches!(out_kind, crate::pipe::FD_FILE | crate::pipe::FD_MEMFD)
+        {
             return EINVAL as i64;
         }
-        if !fdtable::file_node_valid(in_open) || !fdtable::file_node_valid(out_open) {
-            fdtable::open_put(in_open);
-            fdtable::open_put(out_open);
+        if (in_kind == crate::pipe::FD_FILE && !fdtable::file_node_valid(in_open))
+            || (out_kind == crate::pipe::FD_FILE && !fdtable::file_node_valid(out_open))
+        {
             return ESTALE as i64;
         }
         if (*in_open).flags & fdtable::O_ACCMODE == fdtable::O_WRONLY
             || (*out_open).flags & fdtable::O_ACCMODE == 0
         {
-            fdtable::open_put(in_open);
-            fdtable::open_put(out_open);
             return EBADF as i64;
+        }
+        if (*out_open).flags & fdtable::O_APPEND != 0 {
+            return EINVAL as i64;
         }
         let pml4 = (*sched::current()).pml4;
         let use_in_ptr = in_off_ptr != 0;
@@ -7726,11 +7854,7 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
         let mut in_off = if use_in_ptr {
             match read_offset_ptr(pml4, in_off_ptr) {
                 Ok(v) => v,
-                Err(e) => {
-                    fdtable::open_put(in_open);
-                    fdtable::open_put(out_open);
-                    return e as i64;
-                }
+                Err(e) => return e as i64,
             }
         } else {
             (*in_open).offset
@@ -7738,75 +7862,73 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
         let mut out_off = if use_out_ptr {
             match read_offset_ptr(pml4, out_off_ptr) {
                 Ok(v) => v,
-                Err(e) => {
-                    fdtable::open_put(in_open);
-                    fdtable::open_put(out_open);
-                    return e as i64;
-                }
+                Err(e) => return e as i64,
             }
         } else {
             (*out_open).offset
         };
-        let in_node = (*in_open).node;
-        let out_node = (*out_open).node;
-        let mut limit = len;
-        if in_node == out_node {
-            let in_end = in_off.saturating_add(limit as u64);
-            let out_end = out_off.saturating_add(limit as u64);
+        let same_object = match (in_kind, out_kind) {
+            (crate::pipe::FD_FILE, crate::pipe::FD_FILE) => {
+                (*in_open).node == (*out_open).node
+            }
+            (crate::pipe::FD_MEMFD, crate::pipe::FD_MEMFD) => {
+                (*in_open).pipe == (*out_open).pipe
+            }
+            _ => false,
+        };
+        if same_object && len != 0 {
+            let in_end = in_off.saturating_add(len as u64);
+            let out_end = out_off.saturating_add(len as u64);
             if in_off < out_end && out_off < in_end {
-                fdtable::open_put(in_open);
-                fdtable::open_put(out_open);
                 return EINVAL as i64;
             }
         }
-        let in_size = crate::vfs::size(in_node);
-        if in_off >= in_size {
-            limit = 0;
+        let in_size = if in_kind == crate::pipe::FD_MEMFD {
+            crate::memfd::size((*in_open).pipe)
         } else {
-            limit = limit.min((in_size - in_off) as usize);
-        }
+            crate::vfs::size((*in_open).node)
+        };
+        let limit = if in_off >= in_size {
+            0
+        } else {
+            len.min((in_size - in_off) as usize)
+        };
         let mut total = 0usize;
         let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
         while total < limit {
             let n = (limit - total).min(raw.len());
             let buf = stack_buf(&mut raw, n);
-            let k = match crate::vfs::read_at_result(in_node, in_off, buf) {
-                Ok(k) => k,
-                Err(e) => {
-                    if total > 0 {
-                        break;
-                    }
-                    fdtable::open_put(in_open);
-                    fdtable::open_put(out_open);
-                    return crate::mount::errno(e);
-                }
-            };
-            if k == 0 {
-                break;
-            }
-            if let Err(e) = crate::vfs::write_node_at_result(out_node, out_off, &buf[..k]) {
+            let k = fd_read_kernel(in_open, in_off, false, buf, true);
+            if k < 0 {
                 if total > 0 {
                     break;
                 }
-                fdtable::open_put(in_open);
-                fdtable::open_put(out_open);
-                return crate::mount::errno(e);
+                return k;
             }
-            in_off = in_off.saturating_add(k as u64);
-            out_off = out_off.saturating_add(k as u64);
-            total += k;
-            if k < n {
+            if k == 0 {
+                break;
+            }
+            let w = fd_write_kernel(out_open, out_off, false, &buf[..k as usize], true);
+            if w < 0 {
+                if total > 0 {
+                    break;
+                }
+                return w;
+            }
+            if w == 0 {
+                break;
+            }
+            in_off = in_off.saturating_add(w as u64);
+            out_off = out_off.saturating_add(w as u64);
+            total += w as usize;
+            if w < k {
                 break;
             }
         }
         if use_in_ptr && write_offset_ptr(pml4, in_off_ptr, in_off).is_err() {
-            fdtable::open_put(in_open);
-            fdtable::open_put(out_open);
             return EFAULT as i64;
         }
         if use_out_ptr && write_offset_ptr(pml4, out_off_ptr, out_off).is_err() {
-            fdtable::open_put(in_open);
-            fdtable::open_put(out_open);
             return EFAULT as i64;
         }
         if !use_in_ptr {
@@ -7815,70 +7937,105 @@ fn sys_copy_file_range(r: &LinuxRegs) -> i64 {
         if !use_out_ptr {
             (*out_open).offset = out_off;
         }
-        fdtable::open_put(in_open);
-        fdtable::open_put(out_open);
         total as i64
     }
 }
 
 /// Permission check shared by process_vm_readv/writev.  This is the bounded
 /// equivalent of PTRACE_MODE_ATTACH_REALCREDS: root (the only modelled
-/// capability) or matching uid *and* gid families plus a dumpable target.
-/// There is no yama/LSM and no ptrace-stop interaction.
+/// capability) or matching uid *and* gid families (including fsuid/fsgid)
+/// plus a dumpable target.  There is no yama/LSM and no ptrace-stop
+/// interaction.  Callers sharing the target's address space skip this, as in
+/// Linux's `task->mm == current->mm` fast path.
 unsafe fn process_vm_allowed(target: *mut sched::Task) -> bool {
     let me = sched::current();
     if me.is_null() || target.is_null() {
         return false;
     }
-    let a = (*me).cred;
-    let b = (*target).cred;
-    if a.euid == 0 {
+    if (*me).cred.euid == 0 {
         return true;
     }
     if (*target).dumpable == 0 {
         return false;
     }
+    let a = (*me).cred;
+    let b = (*target).cred;
     a.uid == b.uid
         && a.euid == b.euid
         && a.suid == b.suid
+        && a.fsuid == b.fsuid
         && a.gid == b.gid
         && a.egid == b.egid
         && a.sgid == b.sgid
+        && a.fsgid == b.fsgid
 }
 
-unsafe fn read_iovecs(
+/// Read one `struct iovec` from a user array.  `base + len` is checked so a
+/// wrapping range can never turn into a kernel pointer.
+unsafe fn iov_entry(pml4: u64, iov: u64, idx: u64) -> Result<(u64, usize), i32> {
+    let va = idx
+        .checked_mul(16)
+        .and_then(|d| iov.checked_add(d))
+        .ok_or(EFAULT)?;
+    let mut b = [0u8; 16];
+    copy_from_user(pml4, va, &mut b)?;
+    let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let len = usize::try_from(len).map_err(|_| EINVAL)?;
+    if base.checked_add(len as u64).is_none() {
+        return Err(EINVAL);
+    }
+    Ok((base, len))
+}
+
+/// Streaming cursor over a user-space iovec array.  The one-iovec case needs
+/// no heap allocation; the array is validated once up front so a bad entry
+/// fails before any byte is moved (Linux imports both arrays first too).
+struct IovCursor {
     pml4: u64,
     iov: u64,
     cnt: u64,
-    max_total: usize,
-) -> Result<alloc::vec::Vec<(u64, usize)>, i32> {
-    if cnt > IOV_MAX as u64 {
-        return Err(EINVAL);
-    }
-    if cnt != 0 && iov == 0 {
-        return Err(EFAULT);
-    }
-    let mut out: alloc::vec::Vec<(u64, usize)> = alloc::vec::Vec::new();
-    let mut total = 0usize;
-    for i in 0..cnt {
-        let Some(va) = iov.checked_add(i.saturating_mul(16)) else {
+    idx: u64,
+    off: usize,
+}
+
+impl IovCursor {
+    unsafe fn new(pml4: u64, iov: u64, cnt: u64, max_total: usize) -> Result<Self, i32> {
+        if cnt > IOV_MAX as u64 {
+            return Err(EINVAL);
+        }
+        if cnt != 0 && iov == 0 {
             return Err(EFAULT);
-        };
-        let mut b = [0u8; 16];
-        copy_from_user(pml4, va, &mut b)?;
-        let base = u64::from_le_bytes(b[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
-        let len_usize = usize::try_from(len).map_err(|_| EINVAL)?;
-        if base.checked_add(len).is_none() {
-            return Err(EINVAL);
         }
-        total = total.checked_add(len_usize).ok_or(EINVAL)?;
-        if total > max_total {
-            return Err(EINVAL);
+        let mut total = 0usize;
+        for i in 0..cnt {
+            let (_, len) = iov_entry(pml4, iov, i)?;
+            total = total.checked_add(len).ok_or(EINVAL)?;
+            if total > max_total {
+                return Err(EINVAL);
+            }
         }
-        out.push((base, len_usize));
+        Ok(Self {
+            pml4,
+            iov,
+            cnt,
+            idx: 0,
+            off: 0,
+        })
     }
-    Ok(out)
+
+    /// Current non-empty iovec, skipping exhausted or zero-length entries.
+    unsafe fn current(&mut self) -> Result<Option<(u64, usize)>, i32> {
+        while self.idx < self.cnt {
+            let (base, len) = iov_entry(self.pml4, self.iov, self.idx)?;
+            if self.off < len {
+                return Ok(Some((base, len)));
+            }
+            self.idx += 1;
+            self.off = 0;
+        }
+        Ok(None)
+    }
 }
 
 /// process_vm_readv (write == false) / process_vm_writev (write == true).
@@ -7886,20 +8043,39 @@ unsafe fn process_vm_common(r: &LinuxRegs, write: bool) -> i64 {
     if r.r9 != 0 {
         return EINVAL as i64;
     }
-    let pid = r.rdi as u32;
-    let local_iov = r.rsi;
+    // pid_t is a 32-bit signed type in the syscall ABI: a variadic caller may
+    // pass -1 with only the low 32 bits defined, so truncate before the sign
+    // check (Linux's prototype does the same).
+    let pid_i = r.rdi as i32;
+    if pid_i < 0 {
+        return EINVAL as i64;
+    }
+    let pid = pid_i as u32;
     let local_cnt = r.rdx;
-    let remote_iov = r.r10;
     let remote_cnt = r.r8;
     if local_cnt > IOV_MAX as u64 || remote_cnt > IOV_MAX as u64 {
         return EINVAL as i64;
     }
     let pml4 = (*sched::current()).pml4;
-    let local = match read_iovecs(pml4, local_iov, local_cnt, DATA_MOVE_MAX) {
+    // Both iovec arrays live in the caller; only the data buffers named by
+    // the remote array are interpreted in the target address space.  Import
+    // both before the task lookup so a malformed array reports EFAULT/EINVAL
+    // even when the pid is unknown, matching Linux's argument order.
+    let mut local = match IovCursor::new(pml4, r.rsi, local_cnt, DATA_MOVE_MAX) {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let Some(target) = sched::task_mut(pid) else {
+    let mut remote = match IovCursor::new(pml4, r.r10, remote_cnt, DATA_MOVE_MAX) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    if pid == 0 {
+        return ESRCH as i64;
+    }
+    let Some(raw_pid) = ns_local_to_raw_pid(pid) else {
+        return ESRCH as i64;
+    };
+    let Some(target) = sched::task_mut(raw_pid) else {
         return ESRCH as i64;
     };
     if (*target).used == 0
@@ -7909,64 +8085,52 @@ unsafe fn process_vm_common(r: &LinuxRegs, write: bool) -> i64 {
     {
         return ESRCH as i64;
     }
-    if !process_vm_allowed(target) {
+    let target_pml4 = (*target).pml4;
+    if target_pml4 != pml4 && !process_vm_allowed(target) {
         return EPERM as i64;
     }
-    let target_pml4 = (*target).pml4;
-    // Both iovec arrays live in the caller; only the buffers named by the
-    // remote array are interpreted in the target address space.
-    let remote = match read_iovecs(pml4, remote_iov, remote_cnt, DATA_MOVE_MAX) {
-        Ok(v) => v,
-        Err(e) => return e as i64,
-    };
     let mut total = 0usize;
-    let mut ri = 0usize;
-    let mut roff = 0usize;
-    let mut buf = [0u8; 4096];
-    for (lbase, llen) in local {
-        let mut loff = 0usize;
-        while loff < llen {
-            while ri < remote.len() && roff >= remote[ri].1 {
-                ri += 1;
-                roff = 0;
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4096];
+    loop {
+        let Some((lbase, llen)) = (match local.current() {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total as i64 } else { e as i64 },
+        }) else {
+            break;
+        };
+        let Some((rbase, rlen)) = (match remote.current() {
+            Ok(v) => v,
+            Err(e) => return if total > 0 { total as i64 } else { e as i64 },
+        }) else {
+            break;
+        };
+        let lrem = llen - local.off;
+        let rrem = rlen - remote.off;
+        let n = lrem
+            .min(rrem)
+            .min(raw.len())
+            .min(4096 - ((rbase + remote.off as u64) & 0xfff) as usize);
+        if n == 0 {
+            break;
+        }
+        let rav = rbase.saturating_add(remote.off as u64);
+        let lav = lbase.saturating_add(local.off as u64);
+        let chunk = stack_buf(&mut raw, n);
+        let res = if write {
+            copy_from_user(pml4, lav, chunk)
+                .and_then(|_| write_user(target_pml4, rav, chunk))
+        } else {
+            copy_from_user(target_pml4, rav, chunk)
+                .and_then(|_| write_user(pml4, lav, chunk))
+        };
+        match res {
+            Ok(()) => {
+                total += n;
+                local.off += n;
+                remote.off += n;
             }
-            if ri >= remote.len() {
-                return total as i64;
-            }
-            let (rbase, rlen) = remote[ri];
-            let lrem = llen - loff;
-            let rrem = rlen - roff;
-            let n = lrem
-                .min(rrem)
-                .min(buf.len())
-                .min(4096 - ((rbase + roff as u64) & 0xfff) as usize);
-            if n == 0 {
-                if rrem == 0 {
-                    ri += 1;
-                    roff = 0;
-                    continue;
-                }
-                return total as i64;
-            }
-            let rav = rbase.saturating_add(roff as u64);
-            let lav = lbase.saturating_add(loff as u64);
-            let chunk = &mut buf[..n];
-            let res = if write {
-                copy_from_user(pml4, lav, chunk)
-                    .and_then(|_| write_user(target_pml4, rav, chunk))
-            } else {
-                copy_from_user(target_pml4, rav, chunk)
-                    .and_then(|_| write_user(pml4, lav, chunk))
-            };
-            match res {
-                Ok(()) => {
-                    total += n;
-                    loff += n;
-                    roff += n;
-                }
-                Err(e) => {
-                    return if total > 0 { total as i64 } else { e as i64 };
-                }
+            Err(e) => {
+                return if total > 0 { total as i64 } else { e as i64 };
             }
         }
     }
@@ -9845,7 +10009,9 @@ fn sys_memfd_create(r: &LinuxRegs) -> i64 {
     let allow = flags & crate::memfd::MFD_ALLOW_SEALING != 0;
     let Some(id) = crate::memfd::create(flags, allow) else { return ENOMEM as i64 };
     let ce = flags & crate::memfd::MFD_CLOEXEC != 0;
-    unsafe { install_kind(crate::pipe::FD_MEMFD, id, 0, 0, ce) }
+    // Linux creates memfds read/write.  The access-mode bits matter: fallocate,
+    // copy_file_range and splice consult them, and fcntl(F_GETFL) reports them.
+    unsafe { install_kind(crate::pipe::FD_MEMFD, id, 0, 2, ce) }
 }
 
 fn fill_statfs(st: &mut [u8; 120], fs: &crate::mount::StatFs) {

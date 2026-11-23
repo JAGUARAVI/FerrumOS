@@ -53,6 +53,10 @@
 #define FALLOC_FL_ZERO_RANGE     0x10
 #define FALLOC_FL_INSERT_RANGE   0x20
 
+#ifndef SPLICE_F_NONBLOCK
+#define SPLICE_F_NONBLOCK 0x2
+#endif
+
 static int failures;
 static char test_dir[96] = "/disk";
 
@@ -171,6 +175,62 @@ static void test_sendfile(void)
     off_t same = 0;
     CHECK_ERR(syscall(SYS_sendfile, fd, fd, &same, 1), EINVAL,
               "sendfile same fd EINVAL");
+
+    /* memfd destination and O_APPEND destination refusal. */
+    int mfd = (int)syscall(SYS_memfd_create, "dm-sendfile", 0);
+    if (mfd < 0) {
+        fail("sendfile memfd_create", -1, 0, errno);
+    } else {
+        off_t moff = 0;
+        errno = 0;
+        n = syscall(SYS_sendfile, mfd, fd, &moff, 6);
+        CHECK_RET(n, 6, "sendfile file->memfd count");
+        CHECK(moff == 6, "sendfile memfd offset");
+        memset(buf, 0, sizeof(buf));
+        CHECK_RET(pread(mfd, buf, 6, 0), 6, "sendfile memfd payload read");
+        CHECK(memcmp(buf, "abcdef", 6) == 0, "sendfile memfd payload bytes");
+        close(mfd);
+    }
+    int afd = open("/tmp/dm-sendfile-append", O_CREAT | O_TRUNC | O_WRONLY |
+                   O_APPEND, 0600);
+    if (afd < 0) {
+        fail("sendfile append open", -1, 0, errno);
+    } else {
+        CHECK_ERR(syscall(SYS_sendfile, afd, fd, NULL, 1), EINVAL,
+                  "sendfile O_APPEND output EINVAL");
+        close(afd);
+        unlink("/tmp/dm-sendfile-append");
+    }
+
+    /* A non-blocking pipe with three free bytes accepts a short count and
+       advances the input offset by exactly those bytes. */
+    int np[2];
+    CHECK_RET(pipe(np), 0, "sendfile partial pipe");
+    (void)fcntl(np[1], F_SETFL, O_NONBLOCK);
+    char filler[4093];
+    memset(filler, 'Q', sizeof(filler));
+    CHECK_RET(write_all(np[1], filler, sizeof(filler)), 0,
+              "sendfile partial pipe fill");
+    off_t poff = 0;
+    CHECK_RET(lseek(fd, 0, SEEK_SET), 0, "sendfile partial rewind");
+    errno = 0;
+    n = syscall(SYS_sendfile, np[1], fd, &poff, 10);
+    CHECK_RET(n, 3, "sendfile partial pipe count");
+    CHECK(poff == 3, "sendfile partial pipe offset");
+    char drain[4096];
+    memset(drain, 0, sizeof(drain));
+    CHECK_RET(read_exact(np[0], drain, sizeof(drain)), 0,
+              "sendfile partial pipe drain");
+    int filler_ok = 1;
+    for (int i = 0; i < 4093; i++)
+        if (drain[i] != 'Q')
+            filler_ok = 0;
+    CHECK(filler_ok, "sendfile partial pipe filler intact");
+    CHECK(memcmp(drain + 4093, "abc", 3) == 0,
+          "sendfile partial pipe tail bytes");
+    close(np[0]);
+    close(np[1]);
+
     close(sv[0]);
     close(sv[1]);
     close(p[0]);
@@ -263,20 +323,57 @@ static void test_splice(void)
         close(mfd);
     }
 
+    /* Socket endpoints: pipe -> AF_UNIX stream and stream -> pipe. */
+    int sv[2];
+    CHECK_RET(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0,
+              "splice socketpair");
+    CHECK_RET(write_all(p[1], "SOCK", 4), 0, "splice socket pipe fill");
+    errno = 0;
+    n = syscall(SYS_splice, p[0], NULL, sv[0], NULL, 4, 0);
+    CHECK_RET(n, 4, "splice pipe->socket count");
+    memset(buf, 0, sizeof(buf));
+    CHECK_RET(read_exact(sv[1], buf, 4), 0, "splice socket payload read");
+    CHECK(memcmp(buf, "SOCK", 4) == 0, "splice socket payload bytes");
+    CHECK_RET(write_all(sv[0], "BACK", 4), 0, "splice socket send");
+    errno = 0;
+    n = syscall(SYS_splice, sv[1], NULL, p[1], NULL, 4, 0);
+    CHECK_RET(n, 4, "splice socket->pipe count");
+    memset(buf, 0, sizeof(buf));
+    CHECK_RET(read_exact(p[0], buf, 4), 0, "splice socket->pipe payload read");
+    CHECK(memcmp(buf, "BACK", 4) == 0, "splice socket->pipe payload bytes");
+    close(sv[0]);
+    close(sv[1]);
+
+    /* An empty pipe with no writers is EOF, not EAGAIN. */
+    int eofp[2];
+    CHECK_RET(pipe(eofp), 0, "splice eof pipe");
+    close(eofp[1]);
+    off_t eof_out = 0;
+    errno = 0;
+    n = syscall(SYS_splice, eofp[0], NULL, file, &eof_out, 10, 0);
+    CHECK_RET(n, 0, "splice empty pipe EOF count");
+    close(eofp[0]);
+
     /* Error cases. */
+    off_t o1 = 0, o2 = 0;
+    CHECK_ERR(syscall(SYS_splice, file, &o1, file, &o2, 1, 0), EINVAL,
+              "splice same fd EINVAL");
     CHECK_ERR(syscall(SYS_splice, p[0], NULL, file, &out_off, 1, 0x100), EINVAL,
               "splice bad flags EINVAL");
     off_t pipe_off = 0;
     CHECK_ERR(syscall(SYS_splice, p[0], &pipe_off, file, &out_off, 1, 0), ESPIPE,
               "splice pipe offset ESPIPE");
     int other = open(path, O_RDWR);
-    off_t o1 = 0, o2 = 0;
     CHECK_ERR(syscall(SYS_splice, file, &o1, other, &o2, 1, 0), EINVAL,
               "splice neither pipe EINVAL");
     if (other >= 0)
         close(other);
     CHECK_ERR(syscall(SYS_tee, file, b[1], 1, 0), EINVAL,
               "tee non-pipe EINVAL");
+    CHECK_ERR(syscall(SYS_tee, a[0], b[1], 1, 1), EINVAL,
+              "tee MOVE flag EINVAL");
+    CHECK_ERR(syscall(SYS_tee, a[0], b[1], 1, SPLICE_F_NONBLOCK), EAGAIN,
+              "tee NONBLOCK flag accepted");
     close(a[0]);
     close(a[1]);
     close(b[0]);
@@ -347,6 +444,56 @@ static void test_copy_file_range(void)
               EINVAL, "cfr pipe input EINVAL");
     close(p[0]);
     close(p[1]);
+
+    /* Same file, non-overlapping ranges are legal. */
+    off_t self_in = 0, self_out = 100;
+    errno = 0;
+    n = syscall(SYS_copy_file_range, dst, &self_in, dst, &self_out, 2, 0);
+    CHECK_RET(n, 2, "cfr same-file nonoverlap count");
+    CHECK(self_in == 2 && self_out == 102, "cfr same-file offsets");
+    memset(buf, 0, sizeof(buf));
+    CHECK_RET(pread(dst, buf, 2, 100), 2, "cfr same-file payload read");
+    CHECK(memcmp(buf, "89", 2) == 0, "cfr same-file payload bytes");
+
+    /* Access-mode and O_APPEND refusals. */
+    int ro = open(dstp, O_RDONLY);
+    if (ro >= 0) {
+        CHECK_ERR(syscall(SYS_copy_file_range, src, NULL, ro, NULL, 1, 0),
+                  EBADF, "cfr read-only dst EBADF");
+        close(ro);
+    }
+    int adst = open(dstp, O_WRONLY | O_APPEND);
+    if (adst >= 0) {
+        off_t ai = 0;
+        CHECK_ERR(syscall(SYS_copy_file_range, src, &ai, adst, NULL, 1, 0),
+                  EINVAL, "cfr O_APPEND dst EINVAL");
+        close(adst);
+    }
+
+    /* memfd source and destination, explicit offsets and overlap. */
+    int ms = (int)syscall(SYS_memfd_create, "cfr-src", 0);
+    int md = (int)syscall(SYS_memfd_create, "cfr-dst", 0);
+    if (ms < 0 || md < 0) {
+        fail("cfr memfd_create", -1, 0, errno);
+    } else {
+        CHECK_RET(write_all(ms, "MEMCPY", 6), 0, "cfr memfd fill");
+        off_t mi = 0, mo = 4096;
+        errno = 0;
+        n = syscall(SYS_copy_file_range, ms, &mi, md, &mo, 6, 0);
+        CHECK_RET(n, 6, "cfr memfd count");
+        CHECK(mi == 6 && mo == 4102, "cfr memfd offsets");
+        memset(buf, 0, sizeof(buf));
+        CHECK_RET(pread(md, buf, 6, 4096), 6, "cfr memfd payload read");
+        CHECK(memcmp(buf, "MEMCPY", 6) == 0, "cfr memfd payload bytes");
+        CHECK_ERR(syscall(SYS_copy_file_range, md, &mo, md, &mo, 1, 0),
+                  EINVAL, "cfr memfd overlap EINVAL");
+        (void)fcntl(md, F_SETFL, O_APPEND);
+        mi = 0;
+        CHECK_ERR(syscall(SYS_copy_file_range, ms, &mi, md, &mo, 1, 0),
+                  EINVAL, "cfr memfd O_APPEND EINVAL");
+        close(ms);
+        close(md);
+    }
     close(src);
     close(dst);
     unlink(srcp);
@@ -465,10 +612,22 @@ static void test_fallocate(void)
         CHECK_ERR(syscall(SYS_fallocate, fd, FALLOC_FL_COLLAPSE_RANGE, 0, 0),
                   EINVAL, "fallocate zero length EINVAL");
         close(fd);
+        fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            CHECK_ERR(syscall(SYS_fallocate, fd, 0, 0, 4096), EBADF,
+                      "fallocate read-only EBADF");
+            close(fd);
+        }
+        int fp[2];
+        CHECK_RET(pipe(fp), 0, "fallocate pipe");
+        CHECK_ERR(syscall(SYS_fallocate, fp[0], 0, 0, 4096), ESPIPE,
+                  "fallocate pipe ESPIPE");
+        close(fp[0]);
+        close(fp[1]);
         unlink(path);
     }
 
-    /* memfd fallocate: sparse grow and zero range. */
+    /* memfd fallocate: sparse grow, zero range and hole punch. */
     int mfd = (int)syscall(SYS_memfd_create, "dm-falloc", 0);
     if (mfd < 0) {
         fail("fallocate memfd_create", -1, 0, errno);
@@ -479,12 +638,28 @@ static void test_fallocate(void)
         memset(buf, 0xff, sizeof(buf));
         CHECK_RET(pread(mfd, buf, 16, 0), 16, "fallocate memfd read");
         CHECK(all_zero(buf, 16), "fallocate memfd zeros");
+        CHECK_RET(lseek(mfd, 0, SEEK_SET), 0, "fallocate memfd rewind");
         CHECK_RET(write(mfd, "WXYZ", 4), 4, "fallocate memfd write");
+        memset(buf, 0, sizeof(buf));
+        CHECK_RET(pread(mfd, buf, 4, 0), 4, "fallocate memfd write read");
+        CHECK(memcmp(buf, "WXYZ", 4) == 0, "fallocate memfd write bytes");
         CHECK_RET(syscall(SYS_fallocate, mfd, FALLOC_FL_ZERO_RANGE, 0, 4), 0,
                   "fallocate memfd zero");
         memset(buf, 0xff, sizeof(buf));
         CHECK_RET(pread(mfd, buf, 4, 0), 4, "fallocate memfd zero read");
         CHECK(all_zero(buf, 4), "fallocate memfd zero bytes");
+        CHECK_RET(lseek(mfd, 0, SEEK_END), 8192,
+                  "fallocate memfd size after zero");
+        CHECK_RET(lseek(mfd, 0, SEEK_SET), 0, "fallocate memfd punch rewind");
+        CHECK_RET(write(mfd, "HOLE", 4), 4, "fallocate memfd punch write");
+        CHECK_RET(syscall(SYS_fallocate, mfd,
+                          FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4), 0,
+                  "fallocate memfd punch");
+        memset(buf, 0xff, sizeof(buf));
+        CHECK_RET(pread(mfd, buf, 4, 0), 4, "fallocate memfd punch read");
+        CHECK(all_zero(buf, 4), "fallocate memfd punch bytes");
+        CHECK_RET(lseek(mfd, 0, SEEK_END), 8192,
+                  "fallocate memfd punch keeps size");
         close(mfd);
     }
     printf("DM-FALLOCATE-OK\n");
@@ -516,6 +691,10 @@ static void test_process_vm(void)
               EINVAL, "pvm flags EINVAL");
     CHECK_ERR(syscall(SYS_process_vm_readv, 0x7fffffff, &sli, 1, &sri, 1, 0),
               ESRCH, "pvm bad pid ESRCH");
+    CHECK_ERR(syscall(SYS_process_vm_readv, -1, &sli, 1, &sri, 1, 0),
+              EINVAL, "pvm negative pid EINVAL");
+    CHECK_ERR(syscall(SYS_process_vm_readv, 0x7fffffff, (void *)8, 1, &sri, 1, 0),
+              EFAULT, "pvm malformed local iovec EFAULT");
     struct iovec many[1] = { { local, 1 } };
     CHECK_ERR(syscall(SYS_process_vm_readv, getpid(), many, 1025, many, 1, 0),
               EINVAL, "pvm iovcnt EINVAL");
@@ -549,7 +728,7 @@ static void test_process_vm(void)
         char ok = 1;
         if (memcmp((const void *)child_buf, "parent-wrote", 12) != 0)
             ok = 0;
-        if (memcmp(map, "PPPPPPPP", 8) != 0)
+        if (memcmp(map, "QQQQQQQQ", 8) != 0)
             ok = 0;
         (void)!write(rp[1], &ok, 1);
         _exit(0);
@@ -583,6 +762,16 @@ static void test_process_vm(void)
     n = syscall(SYS_process_vm_readv, child, &pli, 1, &pri, 1, 0);
     CHECK_RET(n, 4096, "pvm partial read count");
     CHECK(memcmp(part, "PPPPPPPP", 8) == 0, "pvm partial read bytes");
+
+    /* One valid page followed by an unmapped page on the write side: the
+       first page is written and the partial count is 4096. */
+    char qpart[8192];
+    memset(qpart, 'Q', sizeof(qpart));
+    struct iovec qli = { qpart, 8192 };
+    struct iovec qri = { (void *)(uintptr_t)remote_map, 8192 };
+    errno = 0;
+    n = syscall(SYS_process_vm_writev, child, &qli, 1, &qri, 1, 0);
+    CHECK_RET(n, 4096, "pvm partial write count");
 
     CHECK_RET(write_all(down[1], "g", 1), 0, "pvm release child");
     char ok = 0;

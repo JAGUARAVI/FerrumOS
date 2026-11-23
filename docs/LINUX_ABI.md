@@ -284,23 +284,30 @@ pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
   `loff_t *` updates in place and leaves the shared file offset alone; a NULL
   pointer advances it.  Short counts at EOF, on a full non-blocking pipe, or
   when a socket accepts only part of a chunk are returned without discarding
-  the unwritten tail.  `in_fd == out_fd` is EINVAL.
+  the unwritten tail: the input offset advances only by bytes the output
+  accepted.  `in_fd == out_fd` and an `O_APPEND` destination are EINVAL; an
+  unsupported destination type (for example a pipe read end) is EINVAL.
 * `splice` (275): at least one end must be a pipe.  Pipe↔file, pipe↔memfd,
   pipe↔pipe and pipe↔socket are supported through a bounded kernel buffer
   (4 KiB chunks, 64 MiB per call), with explicit offset pointers accepted only
   for regular files and memfds (ESPIPE otherwise).  `SPLICE_F_MOVE`,
   `SPLICE_F_NONBLOCK`, `SPLICE_F_MORE` and `SPLICE_F_GIFT` are accepted;
-  unknown flag bits are EINVAL.  This is byte-preserving copy semantics, not
-  a zero-copy page handoff.
+  unknown flag bits, both ends non-pipes, the same descriptor on both sides
+  and a pipe write end used as input are EINVAL.  If the output accepts only
+  part of a chunk read from a pipe, the unwritten tail is restored ahead of
+  the bytes still queued (order-preserving) instead of being dropped.  This is
+  byte-preserving copy semantics, not a zero-copy page handoff.
 * `tee` (276): pipe read end → pipe write end only.  It preserves the source
   contents and order with a bounded read/write-back of the queued bytes and
   returns a short count rather than duplicating more than one queue's worth.
+  Only `SPLICE_F_NONBLOCK` is accepted; every other flag bit is EINVAL.
   `vmsplice` remains ENOSYS.
-* `copy_file_range` (326): regular files on FFS2, FerrumFS1, FAT32 or memfd
-  (`FD_FILE` only), with explicit or NULL in/out offsets.  `flags` must be 0
-  (EINVAL); same-file overlapping ranges are EINVAL; the copy stops at input
-  EOF and returns the real byte count.  The copy is a bounded kernel-buffer
-  loop (4 KiB chunks, 64 MiB per call), not a reflink.
+* `copy_file_range` (326): regular files on FFS2, FerrumFS1, FAT32 and memfds,
+  with explicit or NULL in/out offsets.  `flags` must be 0 (EINVAL);
+  same-object overlapping ranges are EINVAL; an `O_APPEND` destination is
+  EINVAL; the copy stops at input EOF and returns the real byte count.  The
+  copy is a bounded kernel-buffer loop (4 KiB chunks, 64 MiB per call), not a
+  reflink.
 * `fallocate` (285): FFS2 files and memfds.  Mode 0 grows sparsely and never
   shrinks.  `PUNCH_HOLE|KEEP_SIZE` zeroes the range without changing the file
   size; `ZERO_RANGE` (optionally with `KEEP_SIZE`) zeroes the range and,
@@ -311,16 +318,23 @@ pipe SIGPIPE, sendfile, epoll/eventfd/timerfd) are documented in
   requested range already lies inside the file (no growth is needed);
   extending preallocation without changing the size, `INSERT_RANGE`,
   `UNSHARE_RANGE` and unknown bits return EOPNOTSUPP; `PUNCH_HOLE` without
-  `KEEP_SIZE` and zero length return EINVAL.
+  `KEEP_SIZE` and zero length return EINVAL.  A read-only descriptor is
+  EBADF, a pipe is ESPIPE and any other non-regular object is ENODEV.
 * `process_vm_readv` (310) / `process_vm_writev` (311): both iovec arrays are
   read from the caller; only data buffers named by the remote array are
-  mapped in the target.  Permission is root or matching uid **and** gid
-  families with a dumpable target (the bounded equivalent of
-  `PTRACE_MODE_ATTACH_REALCREDS`); there is no yama/LSM, `ptrace` stop or
+  mapped in the target.  Both arrays are validated before the pid lookup, so
+  a malformed iovec is EFAULT/EINVAL even when the pid is unknown.  The pid
+  is resolved in the caller's PID namespace; 0 is ESRCH and a negative pid is
+  EINVAL.  Targets sharing the caller's address space (threads) bypass the
+  credential check as in Linux's `task->mm == current->mm` path; otherwise
+  permission is root or matching uid **and** gid families including
+  fsuid/fsgid with a dumpable target (the bounded equivalent of
+  `PTRACE_MODE_ATTACH_REALCREDS`).  There is no yama/LSM, `ptrace` stop or
   `CAP_SYS_PTRACE` split.  `iovcnt` is capped at 1024, each call at 64 MiB,
   and a fault part-way through a remote range returns the bytes already
   transferred instead of EFAULT.  Unknown/zombie/non-Linux targets are
-  ESRCH; a denied target is EPERM.
+  ESRCH; a denied target is EPERM.  The iovec walk is allocation-free: the
+  common one-iovec call does not touch the heap.
 
 All six entry points are in `kernel/src/linux.rs`; the matrix generator
 (`tests/linux/syscall_matrix.py`) records their handlers and direct probe
