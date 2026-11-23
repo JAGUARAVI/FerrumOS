@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""FerrumOS native desktop M1 gate (BIOS, q35, virtio-gpu, QMP).
+"""FerrumOS native desktop — Ferrum Nocturne gate (BIOS, q35, virtio-gpu, QMP).
 
 Boots a disposable FerrumFS image with:
 
   * /bin/wayland-native -- the native-ABI wl_shm/xdg-shell compositor;
-  * /bin/ferrum-desktop -- the native toolkit + desktop shell client.
+  * /bin/ferrum-desktop -- the native toolkit + Ferrum Nocturne shell client.
 
 It proves, with real QMP pixels and injected pointer/keyboard events:
 
-  1. a full-screen wallpaper layer and a top panel drawn by the desktop
-     client (not the compositor fallback and not the kernel framebuffer);
-  2. two real xdg toplevels (Clock and Ferrum Text Console) with live clock,
-     `/etc/motd` text and client-side titlebars;
-  3. a launcher menu, a third About window, taskbar window list;
-  4. titlebar drag through `xdg_toplevel.move`, click-to-raise, focus
-     highlight, taskbar remap raise and close-box teardown;
-  5. keyboard text input and Meta (Super) shortcuts, clean exit 0;
-  6. maximize/unmaximize xdg configure + shm buffer resize;
+  1. the named default theme palette and layout: floating rounded ARGB top
+     bar with workspace pills, centred clock, status chips and launcher;
+  2. a bottom dock and a centred 5-app launcher grid;
+  3. two real xdg toplevels (Clock and Ferrum Terminal) with rounded ARGB
+     chrome, drop shadow, live clock and `/etc/motd` terminal text;
+  4. workspace switching by unmapping/remapping this client's toplevels;
+  5. the keybind cheatsheet and the live SYS_INFO System Monitor surface;
+  6. click focus/raise, taskbar remap raise, titlebar drag, close box,
+     Meta shortcuts, maximize/unmaximize and clean exit 0;
   7. a second boot with no virtio-gpu: `WAYLAND-NODRM`, headless commits and
      `--self-test` exit 0.
 
-QEMU is the test machine.  This is not a physical-hardware, GTK/Qt, X11 or
-Weston/Sway claim.
+QEMU is the test machine.  This is not a physical-hardware, GTK/Qt, X11,
+Hyprland, Waybar or wofi claim.
 
 Usage: tests/desktop/desktop_test.py [--keep]
 """
@@ -50,16 +50,23 @@ COMPOSITOR = os.path.join(BUILD, "diskbin", "wayland-native")
 DESKTOP = os.path.join(BUILD, "diskbin", "ferrum-desktop")
 LOG = os.path.join(BUILD, "desktop-test.log")
 
-# Palette contract shared with user/desktop/{toolkit,shell}.rs.
-ACCENT = (232, 163, 61)
-PANEL = (18, 23, 34)
-TITLE_ON = (42, 51, 70)
-TITLE_OFF = (26, 32, 43)
-CLOCK_BG = (14, 20, 32)
-TEXT_BG = (11, 14, 20)
-TEXT_STATUS = (23, 53, 42)
-ABOUT_BG = (17, 24, 39)
-MENU_ITEM = (34, 44, 63)
+# Palette contract shared with user/desktop/theme.rs.
+ACCENT = (0x8A, 0xA9, 0xFF)
+ACCENT_DIM = (0x3D, 0x4F, 0x80)
+SURFACE0 = (0x16, 0x1B, 0x28)
+SURFACE1 = (0x1D, 0x23, 0x33)
+SURFACE2 = (0x26, 0x2E, 0x42)
+TITLE_ON = (0x1D, 0x24, 0x36)
+TITLE_OFF = (0x15, 0x1A, 0x25)
+CLOCK_BG = (0x0F, 0x14, 0x20)
+TEXT_BG = (0x0C, 0x0F, 0x16)
+STATUS_BG = (0x16, 0x34, 0x27)
+ABOUT_BG = (0x12, 0x18, 0x27)
+SYSTEM_BG = (0x0F, 0x16, 0x22)
+CHEAT_BG = (0x10, 0x14, 0x20)
+MENU_ITEM = (0x1D, 0x24, 0x36)
+CYAN = (0x8E, 0xDC, 0xFF)
+PANEL_H = 44
 
 
 def fail(msg: str) -> None:
@@ -98,23 +105,15 @@ def wait(s, marker: bytes, timeout: float = 20) -> bytes:
     out = s.serial.read_until(marker, timeout)
     if marker not in out:
         raise w.Fail(f"timeout waiting for {marker!r}: {bytes(s.serial.all)[-2500:]!r}")
-    # Consume the rest of the line so later byte-level parsing of
-    # s.serial.all sees complete records.
     out += s.serial.read_until(b"\n", 2)
     return out
 
 
 def drain(s, timeout: float = 0.3) -> None:
-    """Read whatever is buffered without requiring a marker."""
     s.serial.read_until(b"\x00__no_such_desktop_marker__\x00", timeout)
 
 
 def expect(s, marker: bytes, start: int = 0, timeout: float = 20) -> bytes:
-    """Wait until `marker` appears at or after byte offset `start`.
-
-    Unlike `wait`, this never consumes the marker, so several ordered or
-    slightly reordered log records can be checked independently.
-    """
     end = time.time() + timeout
     while time.time() < end:
         data = bytes(s.serial.all)
@@ -129,9 +128,21 @@ def sleep(sec: float = 0.45) -> None:
     time.sleep(sec)
 
 
+def all_text(s) -> bytes:
+    return bytes(s.serial.all)
+
+
+def last_match(s, pattern: bytes, what: str):
+    m = None
+    for m in re.finditer(pattern, all_text(s)):
+        pass
+    if m is None:
+        raise w.Fail(f"no {what} log record")
+    return m
+
+
 def window_rects(s) -> dict[str, tuple[int, int, int, int, int]]:
-    """title -> (x, y, w, h, surface) from paired desktop + compositor logs."""
-    text = bytes(s.serial.all)
+    text = all_text(s)
     maps = {}
     for m in re.finditer(
         rb"WAYLAND-MAP client=\d+ surface=(\d+) x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
@@ -155,10 +166,7 @@ def window_rects(s) -> dict[str, tuple[int, int, int, int, int]]:
 def wait_rect(s, title: str, timeout: float = 15) -> tuple[int, int, int, int, int]:
     end = time.time() + timeout
     while time.time() < end:
-        text = bytes(s.serial.all)
-        # Take the most recent DESKTOP-WINDOW record for this title.  A
-        # reopened app has the same title but a new surface id; matching an
-        # older map with the same title would be racy.
+        text = all_text(s)
         latest = None
         for m in re.finditer(
             rb'DESKTOP-WINDOW id=\d+ name="([^"]+)" surface=(\d+) w=(\d+) h=(\d+)',
@@ -180,29 +188,72 @@ def wait_rect(s, title: str, timeout: float = 15) -> tuple[int, int, int, int, i
     raise w.Fail(f"no mapped window {title!r}; windows={window_rects(s)!r}")
 
 
+def chrome_for_surface(s, sid: int):
+    m = None
+    for m in re.finditer(
+        rb'DESKTOP-WINDOW id=(\d+) name="[^"]+" surface=(\d+)',
+        all_text(s),
+    ):
+        if int(m.group(2)) == sid:
+            wid = int(m.group(1))
+            break
+    else:
+        fail(f"no window id for surface {sid}")
+    m = last_match(
+        s,
+        rb"DESKTOP-CHROME id=%d frame=(\d+) title_h=(\d+) close=(-?\d+),(-?\d+),(\d+),(\d+)"
+        % wid,
+        "chrome",
+    )
+    frame, title_h, cx, cy, cw, ch = (int(v) for v in m.groups())
+    return frame, title_h, (cx, cy, cw, ch)
+
+
+def wait_commit_dims(s, width: int, height: int, start: int,
+                     timeout: float = 20) -> None:
+    end = time.time() + timeout
+    pat = rb"WAYLAND-COMMIT client=\d+ surface=\d+ buffer=\d+ %dx%d " % (width, height)
+    while time.time() < end:
+        if re.search(pat, all_text(s)[start:]):
+            return
+        drain(s, 0.2)
+    raise w.Fail(f"no {width}x{height} layer commit after {start}: "
+                 f"{all_text(s)[start:][-1500:]!r}")
+
+
+def wait_commit(s, sid: int, start: int, timeout: float = 20) -> None:
+    end = time.time() + timeout
+    pat = rb"WAYLAND-COMMIT client=\d+ surface=%d buffer=\d+ " % sid
+    while time.time() < end:
+        if re.search(pat, all_text(s)[start:]):
+            return
+        drain(s, 0.2)
+    raise w.Fail(f"no commit for surface {sid} after {start}: "
+                 f"{all_text(s)[start:][-1500:]!r}")
+
+
 def wait_commit_size(s, sid: int, width: int, height: int, start: int,
                      timeout: float = 20) -> None:
     end = time.time() + timeout
     pat = (rb"WAYLAND-COMMIT client=\d+ surface=%d buffer=\d+ %dx%d "
            % (sid, width, height))
     while time.time() < end:
-        if re.search(pat, bytes(s.serial.all)[start:]):
+        if re.search(pat, all_text(s)[start:]):
             return
         drain(s, 0.2)
     raise w.Fail(f"no {width}x{height} commit for surface {sid}: "
-                 f"{bytes(s.serial.all)[start:][-1500:]!r}")
+                 f"{all_text(s)[start:][-1500:]!r}")
 
 
 def wait_new_map(s, sid: int, start: int, timeout: float = 20) -> None:
-    """Wait for a WAYLAND-MAP for `sid` occurring after byte offset `start`."""
     end = time.time() + timeout
     pat = rb"WAYLAND-MAP client=\d+ surface=%d " % sid
     while time.time() < end:
-        if re.search(pat, bytes(s.serial.all)[start:]):
+        if re.search(pat, all_text(s)[start:]):
             return
         drain(s, 0.2)
     raise w.Fail(f"no new WAYLAND-MAP for surface {sid}: "
-                 f"{bytes(s.serial.all)[start:][-1500:]!r}")
+                 f"{all_text(s)[start:][-1500:]!r}")
 
 
 def key_down(s, qcode: str) -> None:
@@ -241,6 +292,40 @@ def check(px, sw, sh, x, y, color, label) -> None:
     w.check_rgb(px, sw, sh, x, y, color, label)
 
 
+def pixel(px, sw, x, y):
+    return w.pixel(px, sw, x, y)
+
+
+def luma(rgb) -> int:
+    return (rgb[0] * 30 + rgb[1] * 59 + rgb[2] * 11) // 100
+
+
+def check_not(px, sw, sh, x, y, color, label, tol=10) -> None:
+    r, g, b = pixel(px, sw, x, y)
+    if (abs(r - color[0]) <= tol and abs(g - color[1]) <= tol
+            and abs(b - color[2]) <= tol):
+        fail(f"{label} at ({x},{y}) is still {color}, got ({r},{g},{b})")
+
+
+def check_dark(px, sw, sh, x, y, label) -> None:
+    r, g, b = pixel(px, sw, x, y)
+    if r > 48 or g > 56 or b > 92:
+        fail(f"{label} at ({x},{y}) is not a dark wallpaper pixel: ({r},{g},{b})")
+
+
+def check_shadow(px, sw, sh, sx, sy, rx, ry, label) -> None:
+    s = pixel(px, sw, sx, sy)
+    r = pixel(px, sw, rx, ry)
+    if luma(s) + 6 >= luma(r):
+        fail(f"{label}: shadow {s} luma {luma(s)} not darker than wallpaper "
+             f"{r} luma {luma(r)}")
+
+
+def rect(s, pattern: bytes, what: str):
+    m = last_match(s, pattern, what)
+    return tuple(int(v) for v in m.groups())
+
+
 def shot(s, name: str) -> tuple[int, int, bytes]:
     path = os.path.join(BUILD, f"desktop-{name}.ppm")
     s.qmp.screendump(path)
@@ -262,8 +347,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
         expect(s, b"WAYLAND-READY", spawn_start, 60)
         expect(s, b"ferrum:/# ", spawn_start, 10)
-        transcript.append(bytes(s.serial.all)[spawn_start:])
-        allready = bytes(s.serial.all)[spawn_start:]
+        transcript.append(all_text(s)[spawn_start:])
+        allready = all_text(s)[spawn_start:]
         if b"WAYLAND-DRM card0" not in allready or b"abi=native" not in allready:
             fail("virtio: native compositor/DRM not ready: " + repr(allready[-1200:]))
         m = re.search(rb"mode=(\d+)x(\d+)", allready)
@@ -277,181 +362,332 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         run_start = len(s.serial.all)
         s.serial.send("run /disk/bin/ferrum-desktop --socket /run/wayland-0")
         expect(s, b"DESKTOP-READY", run_start, 90)
-        ready = bytes(s.serial.all)[run_start:]
+        ready = all_text(s)[run_start:]
         transcript.append(ready)
         if b"DESKTOP-FAIL" in ready:
             fail("desktop reported failure: " + repr(ready[-2000:]))
         if b"protocol=xdg-shell+wl_shm" not in ready:
-            fail("desktop did not report the xdg-shell+wl_shm protocol: " + repr(ready[-500:]))
+            fail("desktop did not report xdg-shell+wl_shm: " + repr(ready[-500:]))
+        if b"DESKTOP-THEME name=ferrum-nocturne" not in ready:
+            fail("desktop did not report the Ferrum Nocturne theme")
+        if b"DESKTOP-FOCUS-FLUSH name=clock" not in ready:
+            fail("desktop did not render the initial focused batch")
         clock = wait_rect(s, "Clock")
-        ftext = wait_rect(s, "Ferrum Text Console")
-        print(f"  Clock window at {clock[:4]}, text window at {ftext[:4]}")
+        term = wait_rect(s, "Ferrum Terminal")
+        print(f"  Clock at {clock[:4]}, terminal at {term[:4]}")
+        bar = rect(s, rb"DESKTOP-BAR x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "bar")
+        pill1 = rect(s, rb"DESKTOP-PILL n=1 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "pill1")
+        pill2 = rect(s, rb"DESKTOP-PILL n=2 x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "pill2")
+        dock = rect(s, rb"DESKTOP-DOCK x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "dock")
+        dock_text = rect(s, rb"DESKTOP-DOCK-ITEM name=text x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "dock text")
+        dock_clock = rect(s, rb"DESKTOP-DOCK-ITEM name=clock x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "dock clock")
+        launcher = rect(s, rb"DESKTOP-LAUNCHER x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)", "launcher")
+        cx, cy, cw, ch, csid = clock
+        fx, fy, fw, fh, fsid = term
+        # The very last focus-batch repaint may still be in flight when the
+        # READY line is printed; wait for a Clock commit before sampling.
+        mark = len(all_text(s))
+        wait_commit(s, csid, mark)
+        sleep(0.2)
 
-        # --- initial desktop pixels -----------------------------------
+        # --- initial desktop pixels: palette, bar, dock, chrome ----------
         sw, sh, px = shot(s, "initial")
         if (sw, sh) != (out_w, out_h):
             fail(f"initial screendump {sw}x{sh} != mode {out_w}x{out_h}")
-        check(px, sw, sh, out_w // 2, out_h - 56, ACCENT, "wallpaper horizon")
-        check(px, sw, sh, out_w // 2, 10, PANEL, "top panel")
-        check(px, sw, sh, 2, 16, ACCENT, "panel accent")
-        cx, cy, cw, ch, csid = clock
-        fx, fy, fw, fh, fsid = ftext
-        check(px, sw, sh, cx + 100, cy + 10, TITLE_ON, "Clock active titlebar")
-        check(px, sw, sh, cx + 20, cy + 120, CLOCK_BG, "Clock content")
-        check(px, sw, sh, fx + 300, fy + 10, TITLE_OFF, "Text inactive titlebar")
-        check(px, sw, sh, fx + 250, fy + fh - 10, TEXT_STATUS, "Text status bar")
-        print("  PASS wallpaper + panel + two live xdg toplevels (QMP pixels)")
+        check(px, sw, sh, bar[0] + 20, bar[1] + bar[3] - 3, SURFACE0, "floating top bar")
+        check(px, sw, sh, pill1[0] + 3, pill1[1] + 12, ACCENT, "active workspace pill")
+        check(px, sw, sh, pill2[0] + 3, pill2[1] + 12, SURFACE1, "inactive workspace pill")
+        check(px, sw, sh, dock[0] + 10, dock[1] + 12, SURFACE0, "floating dock body")
+        check(px, sw, sh, dock_text[0] + 3, dock_text[1] + 27, SURFACE2, "dock terminal tile active")
+        check(px, sw, sh, dock_clock[0] + 3, dock_clock[1] + 27, SURFACE2, "dock clock tile active")
+        check(px, sw, sh, cx + 120, cy + 16, TITLE_ON, "Clock focused titlebar")
+        check(px, sw, sh, fx + 250, fy + 16, TITLE_OFF, "terminal inactive titlebar")
+        check(px, sw, sh, cx + 20, cy + ch - 30, CLOCK_BG, "Clock content")
+        check(px, sw, sh, fx + 300, fy + fh - 12, STATUS_BG, "terminal status strip")
+        check_dark(px, sw, sh, 20, out_h - 140, "wallpaper")
+        check_not(px, sw, sh, cx + 2, cy + 2, TITLE_ON, "rounded window corner")
+        check_shadow(px, sw, sh, fx + fw - 6, fy + fh - 40,
+                     fx + fw + 20, fy + fh - 40, "window drop shadow")
+        print("  PASS Ferrum Nocturne palette, rounded floating bar/dock and ARGB chrome (QMP pixels)")
 
-        # --- launcher menu + About window -----------------------------
-        start = len(s.serial.all)
-        click(s, 42, 16, out_w, out_h)
-        expect(s, b"DESKTOP-MENU open=1", start, 20)
-        menu = bytes(s.serial.all)[start:]
+        # --- workspace pills: hide + restore real toplevels -------------
+        ws_start = len(s.serial.all)
+        click(s, pill2[0] + pill2[2] // 2, pill2[1] + pill2[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-WORKSPACE n=2 visible=0 hidden=2", ws_start, 25)
+        mark = len(all_text(s))
+        wait_commit_dims(s, out_w, PANEL_H, mark)
+        transcript.append(all_text(s)[ws_start:])
+        sleep(1.2)
+        sw, sh, px = shot(s, "workspace2")
+        check(px, sw, sh, pill2[0] + 3, pill2[1] + 12, ACCENT, "workspace 2 active pill")
+        check(px, sw, sh, pill1[0] + 3, pill1[1] + 12, SURFACE1, "workspace 1 inactive pill")
+        check_not(px, sw, sh, fx + 300, fy + fh - 12, STATUS_BG,
+                  "workspace 2 hid the terminal", tol=8)
+        ws_start = len(s.serial.all)
+        click(s, pill1[0] + pill1[2] // 2, pill1[1] + pill1[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-WORKSPACE n=1 visible=2", ws_start, 25)
+        mark = len(all_text(s))
+        wait_commit_dims(s, out_w, PANEL_H, mark)
+        expect(s, b"DESKTOP-FOCUS name=clock", ws_start, 25)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", ws_start, 25)
+        wait_new_map(s, fsid, ws_start)
+        wait_new_map(s, csid, ws_start)
+        mark = len(all_text(s))
+        wait_commit(s, csid, mark)
+        transcript.append(all_text(s)[ws_start:])
+        sleep(0.25)
+        sw, sh, px = shot(s, "workspace1-restored")
+        check(px, sw, sh, cx + 120, cy + 16, TITLE_ON, "restored Clock titlebar")
+        check(px, sw, sh, fx + 300, fy + fh - 12, STATUS_BG, "restored terminal status")
+        print("  PASS workspace pills unmap/remap real toplevels (QMP pixels)")
+
+        # --- dock tile activates/raises a running app -------------------
+        dock_start = len(s.serial.all)
+        click(s, dock_clock[0] + dock_clock[2] // 2,
+              dock_clock[1] + dock_clock[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-DOCK-CLICK name=clock", dock_start, 20)
+        expect(s, b"DESKTOP-RAISE name=clock", dock_start, 20)
+        wait_new_map(s, csid, dock_start)
+        transcript.append(all_text(s)[dock_start:])
+        print("  PASS dock tile click raises the running Clock")
+
+        # --- launcher grid -> About -------------------------------------
+        menu_start = len(s.serial.all)
+        click(s, launcher[0] + launcher[2] // 2, launcher[1] + launcher[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-MENU open=1", menu_start, 20)
+        menu = bytes(s.serial.all)[menu_start:]
         transcript.append(menu)
         mm = re.search(rb"DESKTOP-MENU open=1 surface=(\d+)", menu)
         if not mm:
             fail("menu log has no surface id")
         menu_sid = int(mm.group(1))
-        wait_new_map(s, menu_sid, start)
+        wait_new_map(s, menu_sid, menu_start)
+        item = rect(s, rb"DESKTOP-MENU-ITEM name=about x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+                    "about menu item")
         sleep(0.25)
         sw, sh, px = shot(s, "menu")
-        check(px, sw, sh, 210, 100, MENU_ITEM, "launcher menu")
-        click(s, 100, 140, out_w, out_h)
-        expect(s, b"DESKTOP-MENU-CLICK item=about", start, 20)
-        expect(s, b"DESKTOP-LAUNCH name=about", start, 20)
+        check(px, sw, sh, item[0] + 10, item[1] + item[3] // 2, MENU_ITEM, "launcher grid item")
+        click(s, item[0] + item[2] // 2, item[1] + item[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-MENU-CLICK item=about", menu_start, 20)
+        expect(s, b"DESKTOP-LAUNCH name=about", menu_start, 20)
+        expect(s, b"DESKTOP-FOCUS name=about", menu_start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=about", menu_start, 20)
         about = wait_rect(s, "About FerrumOS")
+        mark = len(all_text(s))
+        wait_commit(s, about[4], mark)
+        sleep(0.25)
         sw, sh, px = shot(s, "about")
         ax, ay, aw, ah, asid = about
-        check(px, sw, sh, ax + 300, ay + 12, TITLE_ON, "About active titlebar")
-        check(px, sw, sh, ax + aw - 20, ay + ah - 20, ABOUT_BG, "About content")
-        print("  PASS launcher menu click -> About toplevel (QMP pixels)")
+        check(px, sw, sh, ax + 200, ay + 16, TITLE_ON, "About active titlebar")
+        check(px, sw, sh, ax + aw - 30, ay + ah - 30, ABOUT_BG, "About content")
+        print("  PASS floating launcher grid -> About toplevel (QMP pixels)")
 
-        # --- titlebar drag (xdg_toplevel.move) ------------------------
+        # --- cheatsheet surface ----------------------------------------
+        cheat_start = len(s.serial.all)
+        combo(s, ["meta_l"], "slash")
+        expect(s, b"DESKTOP-SHORTCUT key=meta-slash", cheat_start, 20)
+        expect(s, b"DESKTOP-LAUNCH name=cheats", cheat_start, 20)
+        expect(s, b"DESKTOP-CHEAT rows=11", cheat_start, 20)
+        cheat = wait_rect(s, "Keybindings")
+        expect(s, b"DESKTOP-FOCUS name=cheats", cheat_start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=cheats", cheat_start, 20)
+        mark = len(all_text(s))
+        wait_commit(s, cheat[4], mark)
+        transcript.append(all_text(s)[cheat_start:])
+        cap = rect(s, rb"DESKTOP-CHEAT rows=\d+ keycap=(-?\d+),(-?\d+),(\d+),(\d+)", "cheat keycap")
+        sleep(0.25)
+        sw, sh, px = shot(s, "cheatsheet")
+        hx, hy, hw, hh, hsid = cheat
+        check(px, sw, sh, hx + hw - 30, hy + hh - 30, CHEAT_BG, "cheatsheet content")
+        check(px, sw, sh, hx + cap[0] + 5, hy + cap[1] + 10, SURFACE2, "keycap")
+        print("  PASS keybind cheatsheet toplevel with keycaps (QMP pixels)")
+
+        # --- live System Monitor ---------------------------------------
+        sys_start = len(s.serial.all)
+        combo(s, ["meta_l"], "s")
+        expect(s, b"DESKTOP-SHORTCUT key=meta-s", sys_start, 20)
+        expect(s, b"DESKTOP-LAUNCH name=system", sys_start, 20)
+        expect(s, b"DESKTOP-SYSMON", sys_start, 20)
+        sm = last_match(s, rb"DESKTOP-SYSMON tasks=(\d+) mem_used_mib=(\d+) "
+                          rb"mem_total_mib=(\d+) cpu=(\d+) uptime_s=(\d+) "
+                          rb"meter=(-?\d+),(-?\d+),(\d+),(\d+)", "system monitor")
+        tasks, used, total, cpus = (int(sm.group(i)) for i in range(1, 5))
+        if tasks < 1 or total < 1 or cpus < 1 or used > total:
+            fail(f"System Monitor real data implausible: tasks={tasks} "
+                 f"mem={used}/{total} cpu={cpus}")
+        meter = tuple(int(sm.group(i)) for i in range(6, 10))
+        sysmon = wait_rect(s, "System Monitor")
+        expect(s, b"DESKTOP-FOCUS name=system", sys_start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=system", sys_start, 20)
+        mark = len(all_text(s))
+        wait_commit(s, sysmon[4], mark)
+        transcript.append(all_text(s)[sys_start:])
+        sleep(0.25)
+        sw, sh, px = shot(s, "sysmon")
+        sx, sy, swin, shin, ssid = sysmon
+        check(px, sw, sh, sx + 30, sy + shin - 12, SYSTEM_BG, "system monitor content")
+        pct = used * 100 // total
+        if pct >= 3:
+            check(px, sw, sh, sx + meter[0] + 4, sy + meter[1] + 6, CYAN,
+                  "memory meter fill")
+        print(f"  PASS System Monitor live SYS_INFO tasks={tasks} cpus={cpus} "
+              f"mem={used}/{total} MiB")
+
+        # --- close the two extra demo surfaces -------------------------
+        close_start = len(s.serial.all)
+        combo(s, ["meta_l"], "w")
+        expect(s, b"DESKTOP-SHORTCUT key=meta-w", close_start, 20)
+        expect(s, b"DESKTOP-CLOSE name=system", close_start, 20)
+        expect(s, b"DESKTOP-FOCUS name=cheats", close_start, 20)
+        combo(s, ["meta_l"], "w")
+        expect(s, b"DESKTOP-CLOSE name=cheats", close_start, 20)
+        transcript.append(all_text(s)[close_start:])
+        print("  PASS Meta+W closes the extra surfaces and refocuses the stack")
+
+        # --- focus/raise by clicking the terminal titlebar -------------
+        focus_start = len(s.serial.all)
+        click(s, fx + 300, fy + 16, out_w, out_h)
+        expect(s, b"DESKTOP-FOCUS name=text", focus_start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=text", focus_start, 20)
+        transcript.append(all_text(s)[focus_start:])
+        # Type into the focused terminal; Enter appends a real transcript line.
+        type_start = len(s.serial.all)
+        s.qmp.key("f")
+        s.qmp.key("e")
+        s.qmp.key("r")
+        s.qmp.key("ret")
+        expect(s, b"DESKTOP-TEXT-LINE", type_start, 20)
+        typed = all_text(s)[type_start:]
+        transcript.append(typed)
+        if b'text="fer"' not in typed:
+            fail("terminal did not receive keyboard input: " + repr(typed[-800:]))
+        mark = len(all_text(s))
+        wait_commit(s, fsid, mark)
+        sleep(0.25)
+        sw, sh, px = shot(s, "raise")
+        check(px, sw, sh, fx + 250, fy + 16, TITLE_ON, "terminal focused titlebar")
+        check(px, sw, sh, cx + 250, cy + 16, TEXT_BG, "terminal raised above Clock")
+        print("  PASS click focus/raise + terminal typing (QMP pixels)")
+
+        # --- taskbar remap raise ----------------------------------------
+        start = len(s.serial.all)
+        tb = None
+        for m in re.finditer(
+            rb"DESKTOP-TASKBAR name=clock x=(\d+) y=(\d+) w=(\d+) h=(\d+)",
+            all_text(s),
+        ):
+            tb = tuple(int(v) for v in m.groups())
+        if tb is None:
+            fail("no taskbar rect for Clock")
+        click(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2, out_w, out_h)
+        expect(s, b"DESKTOP-RAISE name=clock", start, 20)
+        expect(s, b"DESKTOP-FOCUS name=clock", start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", start, 20)
+        mark = len(all_text(s))
+        wait_new_map(s, csid, start)
+        wait_commit(s, csid, mark)
+        transcript.append(all_text(s)[start:])
+        sleep(0.25)
+        sw, sh, px = shot(s, "raise-taskbar")
+        check(px, sw, sh, cx + 250, cy + 16, TITLE_ON, "taskbar raised Clock titlebar")
+        check(px, sw, sh, fx + 250, fy + 16, TITLE_OFF, "terminal inactive after raise")
+        print("  PASS taskbar click -> remap raise -> Clock on top (QMP pixels)")
+
+        # --- titlebar drag (xdg_toplevel.move) -------------------------
         drag_start = len(s.serial.all)
         s.activate_tablet()
-        s.tablet(cx + 80, cy + 12, out_w, out_h)
+        s.tablet(cx + 100, cy + 16, out_w, out_h)
         sleep(0.5)
         s.qmp.button(True)
         expect(s, b"DESKTOP-DRAG name=clock", drag_start, 20)
         expect(s, b"WAYLAND-GRAB-MOVE", drag_start, 15)
-        s.tablet(cx + 280, cy + 172, out_w, out_h)
+        s.tablet(cx + 300, cy + 176, out_w, out_h)
         expect(s, b"WAYLAND-MOVE", drag_start, 20)
         s.qmp.button(False)
         expect(s, b"phase=end", drag_start, 10)
-        transcript.append(bytes(s.serial.all)[drag_start:])
+        transcript.append(all_text(s)[drag_start:])
         time.sleep(0.2)
-        text = bytes(s.serial.all)
         moves = re.findall(
-            rb"WAYLAND-MOVE client=\d+ surface=%d x=(-?\d+) y=(-?\d+)" % csid, text)
+            rb"WAYLAND-MOVE client=\d+ surface=%d x=(-?\d+) y=(-?\d+)" % csid,
+            all_text(s))
         if not moves:
             fail("no WAYLAND-MOVE for the dragged Clock toplevel")
         mx, my = (int(v) for v in moves[-1])
         if abs(mx - (cx + 200)) > 4 or abs(my - (cy + 160)) > 4:
             fail(f"Clock moved to {mx},{my}, want ~{cx + 200},{cy + 160}")
+        sleep(0.2)
         sw, sh, px = shot(s, "drag")
-        check(px, sw, sh, mx + 100, my + 10, TITLE_ON, "dragged Clock titlebar")
-        check(px, sw, sh, mx + 20, my + 120, CLOCK_BG, "dragged Clock content")
-        print(f"  PASS titlebar drag -> xdg_toplevel.move ({cx},{cy} -> {mx},{my})")
+        check(px, sw, sh, mx + 120, my + 16, TITLE_ON, "dragged Clock titlebar")
+        check(px, sw, sh, mx + 20, my + ch - 30, CLOCK_BG, "dragged Clock content")
+        check_not(px, sw, sh, mx + 2, my + 2, TITLE_ON, "dragged rounded corner")
+        check_shadow(px, sw, sh, mx + cw - 6, my + ch - 40,
+                     mx + cw + 20, my + ch - 40, "dragged window shadow")
+        print(f"  PASS titlebar drag -> xdg_toplevel.move ({cx},{cy} -> {mx},{my}) + shadow")
 
-        # --- focus/raise by clicking Text, then taskbar raise ---------
-        focus_start = len(s.serial.all)
-        click(s, fx + 300, fy + 12, out_w, out_h)
-        expect(s, b"DESKTOP-FOCUS name=text", focus_start, 20)
-        transcript.append(bytes(s.serial.all)[focus_start:])
-        # The shell redraws titlebars and the compositor copies the scanout.
-        sleep(0.3)
-        sw, sh, px = shot(s, "raise")
-        check(px, sw, sh, 300, 340, TEXT_STATUS, "Text raised above Clock")
-        check(px, sw, sh, fx + 300, fy + 10, TITLE_ON, "Text focused titlebar")
-        print("  PASS click focus/raise (QMP pixels)")
-
-        # Type into the focused text window; Enter appends a log line.
-        s.qmp.key("f")
-        s.qmp.key("e")
-        s.qmp.key("r")
-        s.qmp.key("ret")
-        type_start = len(s.serial.all)
-        expect(s, b'DESKTOP-TEXT-LINE', type_start, 20)
-        typed = bytes(s.serial.all)[type_start:]
-        transcript.append(typed)
-        if b'text="fer"' not in typed:
-            fail("text window did not receive keyboard input: " + repr(typed[-800:]))
-        print("  PASS keyboard input into the text toplevel")
-
-        start = len(s.serial.all)
-        tb = re.findall(
-            rb"DESKTOP-TASKBAR name=clock x=(\d+) y=(\d+) w=(\d+) h=(\d+)",
-            bytes(s.serial.all))
-        if not tb:
-            fail("no taskbar rect for Clock")
-        tx, ty, tw, th = (int(v) for v in tb[-1])
-        click(s, tx + tw // 2, ty + th // 2, out_w, out_h)
-        expect(s, b"DESKTOP-RAISE name=clock", start, 20)
-        wait_new_map(s, csid, start)
-        transcript.append(bytes(s.serial.all)[start:])
-        sleep(0.3)
-        sw, sh, px = shot(s, "raise-taskbar")
-        check(px, sw, sh, 300, 340, CLOCK_BG, "taskbar remap raised Clock")
-        print("  PASS taskbar click -> remap raise -> Clock content on top")
-
-        # --- close box, keyboard reopen, shortcut quit ----------------
+        # --- close box --------------------------------------------------
+        _f, _th, close = chrome_for_surface(s, csid)
         close_start = len(s.serial.all)
-        click(s, mx + 300 - 16, my + 14, out_w, out_h)
+        click(s, mx + close[0] + close[2] // 2, my + close[1] + close[3] // 2,
+              out_w, out_h)
         expect(s, b"DESKTOP-CLOSE name=clock", close_start, 20)
-        transcript.append(bytes(s.serial.all)[close_start:])
+        transcript.append(all_text(s)[close_start:])
         time.sleep(0.35)
         sw, sh, px = shot(s, "closed")
-        check(px, sw, sh, 300, 340, TEXT_STATUS, "Clock close revealed Text")
-        print("  PASS close box unmaps the toplevel (QMP pixels)")
+        check(px, sw, sh, mx + 120, my + 16, TEXT_BG, "close box revealed terminal")
+        print("  PASS rounded close box unmaps the toplevel (QMP pixels)")
 
+        # --- reopen with Meta+C, maximize/unmaximize --------------------
         key_start = len(s.serial.all)
-        combo(s, ["meta_l"], "1")
-        expect(s, b"DESKTOP-SHORTCUT key=meta-1", key_start, 20)
+        combo(s, ["meta_l"], "c")
+        expect(s, b"DESKTOP-SHORTCUT key=meta-c", key_start, 20)
         expect(s, b"DESKTOP-LAUNCH name=clock", key_start, 20)
-        transcript.append(bytes(s.serial.all)[key_start:])
+        expect(s, b"DESKTOP-FOCUS name=clock", key_start, 20)
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", key_start, 20)
+        transcript.append(all_text(s)[key_start:])
         clock2 = wait_rect(s, "Clock")
         if clock2[4] == csid:
             fail("reopened Clock reused the old surface")
-        sleep(0.2)
+        mark = len(all_text(s))
+        wait_commit(s, clock2[4], mark)
+        sleep(0.25)
         sw, sh, px = shot(s, "reopen")
-        check(px, sw, sh, clock2[0] + 100, clock2[1] + 10, TITLE_ON,
+        check(px, sw, sh, clock2[0] + 120, clock2[1] + 16, TITLE_ON,
               "reopened Clock titlebar")
-        print("  PASS Meta+1 reopened a new Clock toplevel")
+        print("  PASS Meta+C reopened a new Clock toplevel")
 
-        # --- maximize/unmaximize: xdg configure + shm buffer resize -----
         max_start = len(s.serial.all)
         combo(s, ["meta_l"], "m")
         expect(s, b"DESKTOP-SHORTCUT key=meta-m", max_start, 20)
         expect(s, b"w=%d h=%d states=1" % (out_w, out_h), max_start, 20)
         wait_commit_size(s, clock2[4], out_w, out_h, max_start)
-        transcript.append(bytes(s.serial.all)[max_start:])
-        sleep(0.3)
+        transcript.append(all_text(s)[max_start:])
+        sleep(0.6)
         sw, sh, px = shot(s, "maximize")
         check(px, sw, sh, 100, 10, TITLE_ON, "maximized Clock titlebar")
         check(px, sw, sh, 50, 100, CLOCK_BG, "maximized Clock content")
-        print(f"  PASS Meta+M configure -> {out_w}x{out_h} shm resize")
+        print(f"  PASS Meta+M configure -> {out_w}x{out_h} ARGB resize")
 
         unmax_start = len(s.serial.all)
         combo(s, ["meta_l"], "m")
         expect(s, b"w=0 h=0 states=0", unmax_start, 20)
         wait_commit_size(s, clock2[4], clock2[2], clock2[3], unmax_start)
-        transcript.append(bytes(s.serial.all)[unmax_start:])
-        sleep(0.3)
+        transcript.append(all_text(s)[unmax_start:])
+        sleep(0.6)
         sw, sh, px = shot(s, "unmaximize")
-        check(px, sw, sh, clock2[0] + 100, clock2[1] + 10, TITLE_ON,
+        check(px, sw, sh, clock2[0] + 120, clock2[1] + 16, TITLE_ON,
               "restored Clock titlebar")
-        print("  PASS unmaximize restored the base size and position")
+        print("  PASS unmaximize restored the floating size and position")
 
         quit_start = len(s.serial.all)
         combo(s, ["meta_l"], "q")
         expect(s, b"DESKTOP-SHORTCUT key=meta-q", quit_start, 20)
         expect(s, b"DESKTOP-QUIT", quit_start, 20)
         expect(s, b"ferrum:/# ", quit_start, 30)
-        done = bytes(s.serial.all)[quit_start:]
+        done = all_text(s)[quit_start:]
         transcript.append(done)
         if not re.search(rb"run: pid \d+ exited \(0\)", done):
             fail("desktop did not exit 0: " + repr(done[-1500:]))
-        if b"kernel panic" in bytes(s.serial.all).lower():
+        if b"kernel panic" in all_text(s).lower():
             fail("virtio: kernel panic in transcript")
         print("  PASS Meta+Q clean exit 0")
     finally:
@@ -470,8 +706,8 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
         s.serial.send("spawn /disk/bin/wayland-native --socket /run/wayland-0")
         expect(s, b"WAYLAND-READY", spawn_start, 60)
         expect(s, b"ferrum:/# ", spawn_start, 10)
-        transcript.append(bytes(s.serial.all)[spawn_start:])
-        allready = bytes(s.serial.all)[spawn_start:]
+        transcript.append(all_text(s)[spawn_start:])
+        allready = all_text(s)[spawn_start:]
         if b"WAYLAND-NODRM" not in allready or b"drm=0" not in allready:
             fail("headless: compositor did not select the no-DRM fallback")
         print("  PASS native compositor no-DRM fallback")
@@ -483,10 +719,14 @@ def run_headless(disk: str, transcript: list[bytes], keep: bool = False) -> None
         transcript.append(rest)
         if b"WAYLAND-HEADLESS-COMMIT" not in out + rest:
             fail("headless: no WAYLAND-HEADLESS-COMMIT")
+        if b"dock=1" not in out:
+            fail("headless: self-test did not report the dock layer")
+        if b"theme=ferrum-nocturne" not in out:
+            fail("headless: self-test did not report the named theme")
         if not re.search(rb"run: pid \d+ exited \(0\)", out + rest):
             fail("headless: desktop self-test did not exit 0")
-        print("  PASS desktop --self-test configure/commit/release, exit 0")
-        if b"kernel panic" in bytes(s.serial.all).lower():
+        print("  PASS desktop --self-test theme/dock/configure/commit/release, exit 0")
+        if b"kernel panic" in all_text(s).lower():
             fail("headless: kernel panic in transcript")
     finally:
         s.stop()
@@ -508,7 +748,7 @@ def main() -> int:
     try:
         disk = make_disk(work)
         if not args.headless_only:
-            print("== native desktop: compositor + shell + QMP input/pixels ==")
+            print("== Ferrum Nocturne desktop: compositor + shell + QMP input/pixels ==")
             try:
                 run_virtio(disk, transcript, args.keep)
             except Exception as exc:
@@ -533,10 +773,10 @@ def main() -> int:
         print(f"  log: {LOG}")
         print("DESKTOP: FAIL")
         return 1
-    print("  PASS native wallpaper/panel/clock + two xdg toplevels (QMP pixels)")
-    print("  PASS launcher menu, About window, taskbar list")
-    print("  PASS titlebar drag, click focus/raise, taskbar remap raise, close")
-    print("  PASS text input, Meta shortcuts, maximize/unmaximize, clean exit 0")
+    print("  PASS Ferrum Nocturne palette/chrome + floating bar/dock (QMP pixels)")
+    print("  PASS workspace pills hide/restore real toplevels")
+    print("  PASS launcher grid, About, cheatsheet, live System Monitor")
+    print("  PASS focus/raise, taskbar remap, drag, close, maximize, clean exit 0")
     print("  PASS no-DRM headless self-test")
     print(f"  log: {LOG}")
     print("DESKTOP: PASS")

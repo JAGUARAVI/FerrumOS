@@ -24,6 +24,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_int;
 
+use crate::theme;
 use crate::ui::{Canvas, Rect};
 use crate::wire::{Reader, Writer};
 
@@ -31,8 +32,8 @@ pub const MAX_OBJECTS: usize = 256;
 pub const MAX_GLOBALS: usize = 16;
 pub const MAX_FDS: usize = 8;
 pub const RX_CAP: usize = 256 * 1024;
-pub const MAX_WINDOWS: usize = 4;
-pub const MAX_LAYERS: usize = 3;
+pub const MAX_WINDOWS: usize = 6;
+pub const MAX_LAYERS: usize = 6;
 pub const MAX_EVENTS: usize = 256;
 pub const MAX_SHM_POOL: usize = 16 * 1024 * 1024;
 pub const MAX_DIM: i32 = 4096;
@@ -59,40 +60,7 @@ const OT_REGION: u8 = 14;
 const BTN_LEFT: u32 = 0x110;
 const XDG_STATE_MAXIMIZED: u32 = 1;
 
-pub const TITLE_H: i32 = 28;
-const CLOSE_W: i32 = 20;
-
-pub mod theme {
-    use crate::ui::Color;
-
-    pub const ACCENT: Color = 0xe8a33d;
-    pub const ACCENT_HI: Color = 0xf7c46b;
-    pub const PANEL: Color = 0x121722;
-    pub const PANEL_LINE: Color = 0x2b3444;
-    pub const PANEL_TEXT: Color = 0xd9e2f2;
-    pub const PANEL_MUTED: Color = 0x8c97ab;
-    pub const TASKBAR_ITEM: Color = 0x1a2130;
-    pub const TASKBAR_ACTIVE: Color = 0x3a2f1d;
-    pub const WINDOW_BG: Color = 0x10141d;
-    pub const TITLE_ON: Color = 0x2a3346;
-    pub const TITLE_OFF: Color = 0x1a202b;
-    pub const TITLE_LINE: Color = 0x3a4458;
-    pub const BORDER: Color = 0x39445a;
-    pub const INK: Color = 0xe9eef7;
-    pub const INK_MUTED: Color = 0x9aa5b9;
-    pub const INK_FAINT: Color = 0x667187;
-    pub const CLOSE_BG: Color = 0x6d2b33;
-    pub const CLOSE_X: Color = 0xffd7d7;
-    pub const MENU_BG: Color = 0x1a2232;
-    pub const MENU_ITEM: Color = 0x222c3f;
-    pub const MENU_TEXT: Color = 0xe9eef7;
-    pub const TEXT_BG: Color = 0x0b0e14;
-    pub const TEXT_FG: Color = 0xd3dae8;
-    pub const TEXT_PROMPT: Color = 0xe8a33d;
-    pub const TEXT_OK: Color = 0x7ec699;
-    pub const ABOUT_BG: Color = 0x111827;
-    pub const CLOCK_BG: Color = 0x0e1420;
-}
+pub const TITLE_H: i32 = theme::chrome::TITLE_H;
 
 fn now_ms() -> u32 {
     (crate::uptime() & 0xffff_ffff) as u32
@@ -828,66 +796,216 @@ pub struct Window {
     pub released: bool,
     pub released_once: bool,
     pub close_requested: bool,
+    pub mapped: bool,
+    pub maximized: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
     Title,
     Close,
+    Max,
     Content,
 }
 
 impl Window {
+    pub fn frame(&self) -> i32 {
+        if self.maximized {
+            0
+        } else {
+            theme::chrome::FRAME
+        }
+    }
+
+    pub fn body_rect(&self) -> Rect {
+        let f = self.frame();
+        Rect::new(f, f, (self.w - f * 2).max(0), (self.h - f * 2).max(0))
+    }
+
     pub fn content_rect(&self) -> Rect {
-        Rect::new(1, TITLE_H, (self.w - 2).max(0), (self.h - TITLE_H - 1).max(0))
+        let body = self.body_rect();
+        let inner = body.inset(1);
+        Rect::new(
+            inner.x,
+            inner.y + TITLE_H,
+            inner.w.max(0),
+            (inner.h - TITLE_H).max(0),
+        )
+    }
+
+    fn button_center(&self, which: u8) -> (i32, i32) {
+        let body = self.body_rect();
+        let inner = body.inset(1);
+        let y = inner.y + TITLE_H / 2;
+        let close_x = inner.right() - 16;
+        let max_x = close_x - 22;
+        if which == 0 {
+            (close_x, y)
+        } else {
+            (max_x, y)
+        }
     }
 
     pub fn close_rect(&self) -> Rect {
-        Rect::new(self.w - CLOSE_W - 6, 4, CLOSE_W, CLOSE_W)
+        let (cx, cy) = self.button_center(0);
+        Rect::new(cx - 9, cy - 9, 20, 20)
+    }
+
+    pub fn max_rect(&self) -> Rect {
+        let (cx, cy) = self.button_center(1);
+        Rect::new(cx - 9, cy - 9, 20, 20)
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Hit {
         if self.close_rect().contains(x, y) {
             Hit::Close
-        } else if y < TITLE_H {
-            Hit::Title
+        } else if self.max_rect().contains(x, y) {
+            Hit::Max
         } else {
-            Hit::Content
+            let f = self.frame();
+            if x >= f
+                && x < self.w - f
+                && y >= f
+                && y < f + TITLE_H
+            {
+                Hit::Title
+            } else {
+                Hit::Content
+            }
         }
     }
 
-    fn draw_chrome(canvas: &mut Canvas, title: &str, w: i32, h: i32, focused: bool) {
-        canvas.fill(Rect::new(0, 0, w, h), theme::BORDER);
-        canvas.fill(Rect::new(1, 1, w - 2, h - 2), theme::WINDOW_BG);
-        let titlebar = if focused { theme::TITLE_ON } else { theme::TITLE_OFF };
-        canvas.fill(Rect::new(1, 1, w - 2, TITLE_H - 1), titlebar);
-        canvas.fill(Rect::new(1, TITLE_H - 1, w - 2, 1), theme::TITLE_LINE);
-        if focused {
-            canvas.fill(Rect::new(1, 1, 3, TITLE_H - 2), theme::ACCENT);
+    fn draw_chrome(
+        canvas: &mut Canvas,
+        title: &str,
+        w: i32,
+        h: i32,
+        focused: bool,
+        accent: u32,
+        maximized: bool,
+    ) {
+        let f = if maximized { 0 } else { theme::chrome::FRAME };
+        let rad = if maximized { 0 } else { theme::chrome::RADIUS };
+        let body = Rect::new(f, f, (w - f * 2).max(0), (h - f * 2).max(0));
+        // The ARGB surface carries a transparent shadow margin around a
+        // rounded body.  The compositor blends it over wallpaper and any
+        // window below; no compositor-side shadow protocol is involved.
+        if f > 0 {
+            for i in 0..5 {
+                let spread = 7 - i;
+                let alpha = 60 + i as u32 * 30;
+                let rr = Rect::new(
+                    body.x - spread,
+                    body.y - spread + 2,
+                    body.w + spread * 2,
+                    body.h + spread * 2,
+                );
+                canvas.round_rect(
+                    rr,
+                    rad + spread,
+                    crate::ui::with_alpha(theme::color::SHADOW, alpha as u8),
+                );
+            }
         }
-        canvas.text_clipped(10, 7, title, (w - CLOSE_W - 28).max(16), theme::INK, 1);
-        let cb = Rect::new(w - CLOSE_W - 6, 4, CLOSE_W, CLOSE_W);
-        canvas.fill(cb, theme::CLOSE_BG);
-        canvas.line(cb.x + 5, cb.y + 5, cb.right() - 6, cb.bottom() - 6, theme::CLOSE_X);
-        canvas.line(cb.right() - 6, cb.y + 5, cb.x + 5, cb.bottom() - 6, theme::CLOSE_X);
+        let border = if focused {
+            theme::color::ACCENT_DIM
+        } else {
+            theme::color::BORDER_SOFT
+        };
+        canvas.round_rect(body, rad, border);
+        let inner = body.inset(1);
+        canvas.round_rect(inner, (rad - 1).max(0), theme::color::WINDOW);
+
+        let title_fill = if focused {
+            theme::color::TITLE_ON
+        } else {
+            theme::color::TITLE_OFF
+        };
+        canvas.round_rect(
+            Rect::new(inner.x, inner.y, inner.w, TITLE_H + (rad - 1).max(0)),
+            (rad - 1).max(0),
+            title_fill,
+        );
+        canvas.fill(
+            Rect::new(
+                inner.x,
+                inner.y + (rad - 1).max(0),
+                inner.w,
+                TITLE_H - (rad - 1).max(0),
+            ),
+            title_fill,
+        );
+        canvas.fill(
+            Rect::new(inner.x, inner.y + TITLE_H - 1, inner.w, 1),
+            if focused { accent } else { theme::color::BORDER_SOFT },
+        );
+        if focused {
+            canvas.fill(Rect::new(inner.x + 12, inner.y + 9, 3, 12), accent);
+        }
+        canvas.text_clipped(
+            inner.x + 22,
+            inner.y + 7,
+            title,
+            (inner.w - 100).max(16),
+            if focused { theme::color::TEXT } else { theme::color::SUBTEXT },
+            1,
+        );
+
+        let (ccx, ccy) = (
+            inner.right() - 16,
+            inner.y + TITLE_H / 2,
+        );
+        canvas.circle(ccx, ccy, 8, theme::color::CLOSE_BG);
+        canvas.line(ccx - 3, ccy - 3, ccx + 3, ccy + 3, theme::color::RED);
+        canvas.line(ccx + 3, ccy - 3, ccx - 3, ccy + 3, theme::color::RED);
+        let (mcx, mcy) = (ccx - 22, ccy);
+        canvas.circle(mcx, mcy, 8, theme::color::MAX_BG);
+        canvas.stroke(
+            Rect::new(mcx - 3, mcy - 3, 7, 7),
+            if focused { accent } else { theme::color::MUTED },
+            1,
+        );
     }
 
     fn render<F>(&mut self, f: F) -> bool
     where
         F: FnOnce(&mut Canvas),
     {
-        let (w, h, focused, title) = (self.w, self.h, self.focused, self.title.clone());
+        let (w, h, focused, title, app, maximized) = (
+            self.w,
+            self.h,
+            self.focused,
+            self.title.clone(),
+            self.app_id.clone(),
+            self.maximized,
+        );
         let content = self.content_rect();
+        let accent = theme::app_accent(&app);
         let Some(buf) = self.buf.as_mut() else { return false };
         let stride = buf.px_stride();
         let pixels = buf.pixels();
-        let mut canvas = Canvas::new(pixels, w, h, stride);
-        Window::draw_chrome(&mut canvas, &title, w, h, focused);
+        let mut canvas = Canvas::new_argb(pixels, w, h, stride);
+        canvas.clear(0);
+        Window::draw_chrome(&mut canvas, &title, w, h, focused, accent, maximized);
         canvas.set_clip(content);
         f(&mut canvas);
+        if !maximized {
+            canvas.set_clip(Rect::new(0, 0, w, h));
+            let body = Rect::new(
+                theme::chrome::FRAME,
+                theme::chrome::FRAME,
+                (w - theme::chrome::FRAME * 2).max(0),
+                (h - theme::chrome::FRAME * 2).max(0),
+            );
+            canvas.mask_round_corners(
+                body.inset(1),
+                (theme::chrome::RADIUS - 1).max(0),
+            );
+        }
         true
     }
 }
+
 
 pub struct Layer {
     pub surface: u32,
@@ -895,6 +1013,10 @@ pub struct Layer {
     pub region: u32,
     pub w: i32,
     pub h: i32,
+    /// wl_surface.attach offset (surface-local placement for role-less shell
+    /// layers; there is no layer-shell protocol).
+    pub x: i32,
+    pub y: i32,
 }
 
 impl Layer {
@@ -904,8 +1026,13 @@ impl Layer {
     {
         let (w, h) = (self.w, self.h);
         let stride = self.buf.px_stride();
+        let argb = self.buf.format == FORMAT_ARGB8888;
         let pixels = self.buf.pixels();
-        let mut canvas = Canvas::new(pixels, w, h, stride);
+        let mut canvas = if argb {
+            Canvas::new_argb(pixels, w, h, stride)
+        } else {
+            Canvas::new(pixels, w, h, stride)
+        };
         f(&mut canvas);
     }
 }
@@ -920,11 +1047,13 @@ pub enum Event {
     Motion { window: Option<usize>, x: i32, y: i32 },
     Button { window: Option<usize>, x: i32, y: i32, button: u32, pressed: bool },
     PanelButton { x: i32, y: i32, pressed: bool },
+    DockButton { x: i32, y: i32, pressed: bool },
     MenuButton { x: i32, y: i32, pressed: bool },
     BackgroundButton { x: i32, y: i32, pressed: bool },
     Key { key: u32, pressed: bool, mods: u32 },
     Focus { window: Option<usize> },
     Configure { window: usize, width: i32, height: i32, states: u32 },
+    Maximize { window: usize },
     Close { window: usize },
     Drag { window: usize },
     DragEnd { window: usize },
@@ -937,6 +1066,7 @@ pub struct Desktop {
     pub height: i32,
     pub background: Option<Layer>,
     pub panel: Option<Layer>,
+    pub dock: Option<Layer>,
     pub menu: Option<Layer>,
     pub menu_rect: Rect,
     pub windows: Vec<Window>,
@@ -966,6 +1096,7 @@ impl Desktop {
             height,
             background: None,
             panel: None,
+            dock: None,
             menu: None,
             menu_rect: Rect::empty(),
             windows: Vec::new(),
@@ -1029,7 +1160,7 @@ impl Desktop {
             return None;
         }
         let buf = SurfaceBuffer::alloc(&mut self.conn, w, h, format)?;
-        Some(Layer { surface, buf, region: 0, w, h })
+        Some(Layer { surface, buf, region: 0, w, h, x: 0, y: 0 })
     }
 
     pub fn create_background(&mut self, format: u32) -> bool {
@@ -1048,16 +1179,29 @@ impl Desktop {
         true
     }
 
+    /// A bottom dock is an ARGB role-less shell layer attached at the bottom
+    /// edge with the standard `wl_surface.attach` offset.  No layer-shell or
+    /// compositor-specific placement request is used.
+    pub fn create_dock(&mut self, h: i32, format: u32) -> bool {
+        let Some(mut layer) = self.create_layer(self.width, h, format) else {
+            return false;
+        };
+        layer.x = 0;
+        layer.y = self.height - h;
+        self.dock = Some(layer);
+        true
+    }
+
     pub fn render_background<F>(&mut self, f: F) -> bool
     where
         F: FnOnce(&mut Canvas),
     {
-        let (surface, buffer, w, h) = {
+        let (surface, buffer, w, h, x, y) = {
             let Some(layer) = self.background.as_mut() else { return false };
             layer.render(f);
-            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+            (layer.surface, layer.buf.buffer, layer.w, layer.h, layer.x, layer.y)
         };
-        self.present_layer_surface(surface, buffer, w, h);
+        self.present_layer_surface(surface, buffer, x, y, w, h);
         true
     }
 
@@ -1065,17 +1209,30 @@ impl Desktop {
     where
         F: FnOnce(&mut Canvas),
     {
-        let (surface, buffer, w, h) = {
+        let (surface, buffer, w, h, x, y) = {
             let Some(layer) = self.panel.as_mut() else { return false };
             layer.render(f);
-            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+            (layer.surface, layer.buf.buffer, layer.w, layer.h, layer.x, layer.y)
         };
-        self.present_layer_surface(surface, buffer, w, h);
+        self.present_layer_surface(surface, buffer, x, y, w, h);
         true
     }
 
-    fn present_layer_surface(&mut self, surface: u32, buffer: u32, w: i32, h: i32) {
-        self.conn.request(surface, 1, &[buffer, 0, 0]); // attach
+    pub fn render_dock<F>(&mut self, f: F) -> bool
+    where
+        F: FnOnce(&mut Canvas),
+    {
+        let (surface, buffer, w, h, x, y) = {
+            let Some(layer) = self.dock.as_mut() else { return false };
+            layer.render(f);
+            (layer.surface, layer.buf.buffer, layer.w, layer.h, layer.x, layer.y)
+        };
+        self.present_layer_surface(surface, buffer, x, y, w, h);
+        true
+    }
+
+    fn present_layer_surface(&mut self, surface: u32, buffer: u32, x: i32, y: i32, w: i32, h: i32) {
+        self.conn.request(surface, 1, &[buffer, x as u32, y as u32]); // attach
         self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]); // damage_buffer
         self.conn.request(surface, 6, &[]); // commit
     }
@@ -1085,7 +1242,12 @@ impl Desktop {
             crate::dlog!("DESKTOP-FAIL window-limit {}", MAX_WINDOWS);
             return None;
         }
-        if w <= 0 || h <= 0 || w > MAX_DIM || h > MAX_DIM {
+        // `w`/`h` are the application's logical body size; the surface adds a
+        // transparent shadow margin on every side.
+        let f = theme::chrome::FRAME;
+        let total_w = w + f * 2;
+        let total_h = h + f * 2;
+        if w <= 0 || h <= 0 || total_w > MAX_DIM || total_h > MAX_DIM {
             return None;
         }
         let id = self.next_window_id;
@@ -1126,10 +1288,10 @@ impl Desktop {
             toplevel,
             buf: None,
             retired: Vec::new(),
-            w,
-            h,
-            base_w: w,
-            base_h: h,
+            w: total_w,
+            h: total_h,
+            base_w: total_w,
+            base_h: total_h,
             configured: false,
             cfg_serial: 0,
             cfg_w: 0,
@@ -1141,6 +1303,8 @@ impl Desktop {
             released: false,
             released_once: false,
             close_requested: false,
+            mapped: false,
+            maximized: false,
         };
         self.windows.push(win);
 
@@ -1166,9 +1330,9 @@ impl Desktop {
         let serial = self.windows[idx].cfg_serial;
         self.conn.request(xdg_surface, 4, &[serial]); // ack_configure
 
-        let want_w = if cfg_w > 0 { cfg_w } else { w };
-        let want_h = if cfg_h > 0 { cfg_h } else { h };
-        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, want_w, want_h, FORMAT_XRGB8888)
+        let want_w = if cfg_w > 0 { cfg_w } else { total_w };
+        let want_h = if cfg_h > 0 { cfg_h } else { total_h };
+        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, want_w, want_h, FORMAT_ARGB8888)
         else {
             crate::dlog!("DESKTOP-FAIL window-buffer id={}", id);
             return None;
@@ -1179,10 +1343,18 @@ impl Desktop {
             win.h = want_h;
             win.buf = Some(buf);
             win.ready = true;
+            win.mapped = false;
         }
+        let close = self.windows[idx].close_rect();
+        let max = self.windows[idx].max_rect();
         crate::dlog!(
-            "DESKTOP-WINDOW id={} name=\"{}\" surface={} w={} h={} serial={}",
-            id, title, surface, self.windows[idx].w, self.windows[idx].h, serial
+            "DESKTOP-WINDOW id={} name=\"{}\" surface={} w={} h={} logical={}x{} frame={} serial={}",
+            id, title, surface, self.windows[idx].w, self.windows[idx].h,
+            w, h, f, serial
+        );
+        crate::dlog!(
+            "DESKTOP-CHROME id={} frame={} title_h={} close={},{},{},{} max={},{},{},{}",
+            id, f, TITLE_H, close.x, close.y, close.w, close.h, max.x, max.y, max.w, max.h
         );
         // Drop the synthetic Configure event that arrived during creation;
         // the window already has its final initial size.
@@ -1217,6 +1389,7 @@ impl Desktop {
                 return;
             };
             win.released = false;
+            win.mapped = true;
             core::mem::take(&mut win.retired)
         };
         for mut old in retired {
@@ -1246,7 +1419,7 @@ impl Desktop {
         if self.windows[idx].w == bw && self.windows[idx].h == bh {
             return true;
         }
-        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, bw, bh, FORMAT_XRGB8888) else {
+        let Some(buf) = SurfaceBuffer::alloc(&mut self.conn, bw, bh, FORMAT_ARGB8888) else {
             crate::dlog!("DESKTOP-FAIL resize-buffer id={} {}x{}", id, bw, bh);
             return false;
         };
@@ -1296,7 +1469,55 @@ impl Desktop {
         self.conn.request(surface, 1, &[buffer, 0, 0]);
         self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]);
         self.conn.request(surface, 6, &[]);
+        if let Some(win) = self.windows.iter_mut().find(|w| w.id == id) {
+            win.mapped = true;
+        }
         true
+    }
+
+    /// Client-side workspace visibility: unmap a toplevel with an attach-NULL
+    /// commit and wait for the compositor to consume it, so the old pixels do
+    /// not linger.  The surface and its buffer stay alive for a later remap.
+    pub fn unmap_window(&mut self, id: usize) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        if !self.windows[idx].mapped {
+            return true;
+        }
+        let surface = self.windows[idx].surface;
+        self.conn.request(surface, 1, &[0, 0, 0]); // attach NULL
+        self.conn.request(surface, 6, &[]); // commit
+        if !self.conn.sync_wait(2000) {
+            return false;
+        }
+        self.windows[idx].mapped = false;
+        true
+    }
+
+    /// Remap a hidden toplevel using its existing shm buffer.  The compositor
+    /// treats this as a normal new map (raise + keyboard focus).
+    pub fn map_window(&mut self, id: usize) -> bool {
+        let Some(idx) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        if self.windows[idx].mapped {
+            return true;
+        }
+        let (surface, buffer, w, h) = {
+            let win = &self.windows[idx];
+            let Some(buf) = win.buf.as_ref() else { return false };
+            (win.surface, buf.buffer, win.w, win.h)
+        };
+        self.conn.request(surface, 1, &[buffer, 0, 0]);
+        self.conn.request(surface, 9, &[0, 0, w as u32, h as u32]);
+        self.conn.request(surface, 6, &[]);
+        self.windows[idx].mapped = true;
+        true
+    }
+
+    pub fn window_mapped(&self, id: usize) -> bool {
+        self.window(id).map(|w| w.mapped).unwrap_or(false)
     }
 
     pub fn close_window(&mut self, id: usize) -> bool {
@@ -1361,12 +1582,12 @@ impl Desktop {
     where
         F: FnOnce(&mut Canvas),
     {
-        let (surface, buffer, w, h) = {
+        let (surface, buffer, w, h, x, y) = {
             let Some(layer) = self.menu.as_mut() else { return false };
             layer.render(f);
-            (layer.surface, layer.buf.buffer, layer.w, layer.h)
+            (layer.surface, layer.buf.buffer, layer.w, layer.h, layer.x, layer.y)
         };
-        self.present_layer_surface(surface, buffer, w, h);
+        self.present_layer_surface(surface, buffer, x, y, w, h);
         true
     }
 
@@ -1419,8 +1640,11 @@ impl Desktop {
                 self.pointer_surface = surface;
                 self.pointer_x = x;
                 self.pointer_y = y;
-                self.pointer_window = self.window_index_for_surface(surface);
-                self.push(Event::PointerEnter { window: self.pointer_window, x, y });
+                let wid = self
+                    .window_index_for_surface(surface)
+                    .map(|i| self.windows[i].id);
+                self.pointer_window = wid;
+                self.push(Event::PointerEnter { window: wid, x, y });
             }
             RawEvent::PointerLeave { surface } => {
                 if self.pointer_surface == surface {
@@ -1447,6 +1671,11 @@ impl Desktop {
                                     self.push(Event::Close { window: id });
                                 }
                             }
+                            Hit::Max => {
+                                if button == BTN_LEFT {
+                                    self.push(Event::Maximize { window: id });
+                                }
+                            }
                             Hit::Title => {
                                 if button == BTN_LEFT {
                                     let toplevel = self.windows[wi].toplevel;
@@ -1467,6 +1696,8 @@ impl Desktop {
                         }
                     } else if Some(surface) == self.panel.as_ref().map(|l| l.surface) {
                         self.push(Event::PanelButton { x, y, pressed: true });
+                    } else if Some(surface) == self.dock.as_ref().map(|l| l.surface) {
+                        self.push(Event::DockButton { x, y, pressed: true });
                     } else if Some(surface) == self.menu.as_ref().map(|l| l.surface) {
                         self.push(Event::MenuButton { x, y, pressed: true });
                     } else {
@@ -1504,7 +1735,12 @@ impl Desktop {
                 for w in self.windows.iter_mut() {
                     w.focused = w.surface == surface;
                 }
-                self.push(Event::Focus { window: self.window_index_for_surface(surface) });
+                // Events carry stable window ids, never Vec indices: windows
+                // can be removed/reopened, so an index is not a shell model id.
+                let wid = self
+                    .window_index_for_surface(surface)
+                    .map(|i| self.windows[i].id);
+                self.push(Event::Focus { window: wid });
             }
             RawEvent::KeyboardLeave { surface } => {
                 if self.keyboard_surface == surface {
@@ -1520,6 +1756,12 @@ impl Desktop {
                     self.windows[wi].cfg_w = width;
                     self.windows[wi].cfg_h = height;
                     self.windows[wi].cfg_states = states;
+                    if states & XDG_STATE_MAXIMIZED != 0 {
+                        self.windows[wi].maximized = true;
+                    } else if width == 0 && height == 0 {
+                        // Unmaximize configure: restore the floating frame.
+                        self.windows[wi].maximized = false;
+                    }
                 }
             }
             RawEvent::XdgConfigure { xdg_surface, serial } => {
@@ -1565,7 +1807,12 @@ impl Desktop {
     pub fn quit(&mut self) {
         self.close_menu();
         self.windows.clear();
-        for layer in [self.menu.take(), self.panel.take(), self.background.take()] {
+        for layer in [
+            self.menu.take(),
+            self.dock.take(),
+            self.panel.take(),
+            self.background.take(),
+        ] {
             if let Some(mut l) = layer {
                 l.buf.destroy(&mut self.conn);
                 self.conn.request(l.surface, 0, &[]);
@@ -1582,6 +1829,10 @@ impl Desktop {
             if self.background.is_some() { 1 } else { 0 },
             if self.panel.is_some() { 1 } else { 0 },
         )
+    }
+
+    pub fn has_dock(&self) -> bool {
+        self.dock.is_some()
     }
 
     /// Translate a screen point through the compositor's placement policy?

@@ -30,8 +30,10 @@ mod font {
 }
 
 mod shell;
+mod theme;
 mod toolkit;
 mod ui;
+mod widgets;
 
 /// Atomically formatted log line (one `write` syscall) for reliable serial
 /// markers shared with the compositor.

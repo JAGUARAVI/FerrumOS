@@ -461,11 +461,12 @@ test-wayland-native: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_CLI
 	@echo "== native ABI wl_shm Wayland compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/native_test.py
 
-# Native desktop M1: the same compositor plus the freestanding toolkit/shell
-# client.  QMP pixels prove wallpaper/panel/two toplevels, launcher, focus,
-# titlebar drag, taskbar raise and close; a no-DRM boot proves the fallback.
+# Native desktop theme: the same compositor plus the freestanding
+# toolkit/shell client and the default Ferrum Nocturne theme.  QMP pixels
+# prove palette, rounded ARGB chrome, workspace pills, launcher/dock, focus,
+# drag and close; a no-DRM boot proves the fallback.
 test-desktop: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
-	@echo "== native desktop: toolkit/shell + xdg compositor (q35, virtio-gpu, QMP)"
+	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
 
 $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)

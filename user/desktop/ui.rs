@@ -109,12 +109,31 @@ pub struct Canvas<'a> {
     pub height: i32,
     pub stride: i32,
     clip: Rect,
+    /// ARGB layers need every normal paint op to be opaque unless the caller
+    /// supplied an explicit alpha (shadows/backdrops).  The palette constants
+    /// are `0x00RRGGBB`, so forcing alpha here keeps window content opaque
+    /// while preserving intentional translucent layers.
+    force_opaque: bool,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(px: &'a mut [u32], width: i32, height: i32, stride: i32) -> Canvas<'a> {
         let clip = Rect::new(0, 0, width, height);
-        Canvas { px, width, height, stride, clip }
+        Canvas { px, width, height, stride, clip, force_opaque: false }
+    }
+
+    pub fn new_argb(px: &'a mut [u32], width: i32, height: i32, stride: i32) -> Canvas<'a> {
+        let clip = Rect::new(0, 0, width, height);
+        Canvas { px, width, height, stride, clip, force_opaque: true }
+    }
+
+    #[inline]
+    fn paint(&self, c: u32) -> u32 {
+        if self.force_opaque && (c >> 24) == 0 {
+            c | 0xff00_0000
+        } else {
+            c
+        }
     }
 
     pub fn clip(&self) -> Rect {
@@ -144,6 +163,7 @@ impl<'a> Canvas<'a> {
         if x < 0 || y < 0 || x >= self.width || y >= self.height {
             return;
         }
+        let c = self.paint(c);
         let off = y as usize * self.stride as usize + x as usize;
         if off < self.px.len() {
             self.px[off] = c;
@@ -163,6 +183,7 @@ impl<'a> Canvas<'a> {
         if r.is_empty() {
             return;
         }
+        let c = self.paint(c);
         for y in r.y..r.bottom() {
             let row = y as usize * self.stride as usize;
             let x0 = r.x as usize;
@@ -171,6 +192,75 @@ impl<'a> Canvas<'a> {
                 for p in &mut self.px[row + x0..row + x1] {
                     *p = c;
                 }
+            }
+        }
+    }
+
+    /// Fill a rectangle with a vertical RGB gradient (top -> bottom).  The
+    /// alpha byte is ignored: this is used by opaque XRGB shell layers.
+    pub fn fill_vgradient(&mut self, r: Rect, top: Color, bottom: Color) {
+        let r = r.intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        for y in r.y..r.bottom() {
+            let t = (y - r.y) as u32;
+            let d = (r.h.max(1) - 1) as u32;
+            let mix = |a: u32, b: u32| -> u32 {
+                if d == 0 {
+                    a
+                } else {
+                    (a * (d - t) + b * t) / d
+                }
+            };
+            let col = (mix((top >> 16) & 0xff, (bottom >> 16) & 0xff) << 16)
+                | (mix((top >> 8) & 0xff, (bottom >> 8) & 0xff) << 8)
+                | mix(top & 0xff, bottom & 0xff);
+            self.fill(Rect::new(r.x, y, r.w, 1), col);
+        }
+    }
+
+    /// Set every pixel in `r` to fully transparent.  Used by ARGB windows for
+    /// the transparent shadow margin/rounded corner mask.
+    pub fn clear_rect(&mut self, r: Rect) {
+        let r = r.intersect(self.clip);
+        if r.is_empty() {
+            return;
+        }
+        for y in r.y..r.bottom() {
+            let row = y as usize * self.stride as usize;
+            let x0 = r.x as usize;
+            let x1 = r.right() as usize;
+            if row + x1 <= self.px.len() {
+                for p in &mut self.px[row + x0..row + x1] {
+                    *p = 0;
+                }
+            }
+        }
+    }
+
+    /// Erase pixels outside the rounded rectangle's four corner arcs.  The
+    /// window body is drawn separately; this restores the transparent margin
+    /// after an application content closure has filled the content rect.
+    pub fn mask_round_corners(&mut self, r: Rect, radius: i32) {
+        let rad = radius.clamp(0, r.w / 2).clamp(0, r.h / 2);
+        if rad <= 1 {
+            return;
+        }
+        let rad2 = (rad as i64) * (rad as i64);
+        for dy in 0..rad {
+            let d = (rad - 1 - dy) as i64;
+            let inset = rad - isqrt((rad2 - d * d).max(0) as u64);
+            if inset <= 0 {
+                continue;
+            }
+            let top = r.y + dy;
+            let bottom = r.bottom() - 1 - dy;
+            self.clear_rect(Rect::new(r.x, top, inset, 1));
+            self.clear_rect(Rect::new(r.right() - inset, top, inset, 1));
+            if bottom != top {
+                self.clear_rect(Rect::new(r.x, bottom, inset, 1));
+                self.clear_rect(Rect::new(r.right() - inset, bottom, inset, 1));
             }
         }
     }
@@ -240,6 +330,44 @@ impl<'a> Canvas<'a> {
         self.fill(Rect::new(r.x, r.bottom() - t, r.w, t), c);
         self.fill(Rect::new(r.x, r.y, t, r.h), c);
         self.fill(Rect::new(r.right() - t, r.y, t, r.h), c);
+    }
+
+    /// Filled circle via one scanline per row (no floating point).
+    pub fn circle(&mut self, cx: i32, cy: i32, radius: i32, c: u32) {
+        let rad = radius.max(0);
+        if rad == 0 {
+            self.put(cx, cy, c);
+            return;
+        }
+        let rad2 = (rad as i64) * (rad as i64);
+        for dy in -rad..=rad {
+            let d = dy as i64;
+            let half = isqrt((rad2 - d * d).max(0) as u64);
+            self.fill(Rect::new(cx - half, cy + dy, half * 2 + 1, 1), c);
+        }
+    }
+
+    /// Circle outline of thickness `t`.
+    pub fn ring(&mut self, cx: i32, cy: i32, radius: i32, t: i32, c: u32) {
+        let rad = radius.max(1);
+        let inner = (rad - t.max(1)).max(0);
+        let rad2 = (rad as i64) * (rad as i64);
+        let in2 = (inner as i64) * (inner as i64);
+        for dy in -rad..=rad {
+            let d = (dy as i64) * (dy as i64);
+            let half = isqrt((rad2 - d).max(0) as u64);
+            let ih = if inner > 0 {
+                isqrt((in2 - d).max(0) as u64)
+            } else {
+                0
+            };
+            if inner > 0 && half > ih {
+                self.fill(Rect::new(cx - half, cy + dy, half - ih, 1), c);
+                self.fill(Rect::new(cx + ih + 1, cy + dy, half - ih, 1), c);
+            } else if inner == 0 {
+                self.fill(Rect::new(cx - half, cy + dy, half * 2 + 1, 1), c);
+            }
+        }
     }
 
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, c: u32) {
@@ -319,6 +447,30 @@ impl<'a> Canvas<'a> {
             cx += FONT_WIDTH as i32 * scale;
         }
         cx
+    }
+
+    /// Like `text` but inserts `track` extra pixels between glyphs.  Used for
+    /// the tracked uppercase labels in the top bar.
+    pub fn text_tracked(&mut self, x: i32, y: i32, s: &str, c: u32, scale: i32, track: i32) -> i32 {
+        let scale = scale.clamp(1, 4);
+        let mut cx = x;
+        for b in s.bytes() {
+            if b == b'\n' {
+                cx = x;
+                continue;
+            }
+            self.glyph(cx, y, b, c, scale);
+            cx += FONT_WIDTH as i32 * scale + track;
+        }
+        cx - track
+    }
+
+    pub fn tracked_width(s: &str, scale: i32, track: i32) -> i32 {
+        let scale = scale.clamp(1, 4);
+        if s.is_empty() {
+            return 0;
+        }
+        s.bytes().count() as i32 * (FONT_WIDTH as i32 * scale + track) - track
     }
 
     pub fn text_height(scale: i32) -> i32 {

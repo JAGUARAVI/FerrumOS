@@ -1,15 +1,18 @@
-//! FerrumOS native Wayland desktop shell (M1).
+//! FerrumOS native Wayland desktop shell — **Ferrum Nocturne**.
 //!
 //! The shell is a normal native-ABI Wayland client: a full-screen wallpaper
-//! layer, a top panel layer (live RTC clock, launcher and taskbar) and real
-//! xdg toplevels for the demo applications.  It never opens `/dev/fb0`,
-//! `/dev/dri/card0` or the GUI syscall; all pixels reach the compositor
-//! through `wl_shm` buffers and all input arrives through `wl_seat`.
+//! layer, a floating ARGB top bar, a floating bottom dock, a centred launcher
+//! grid and real xdg toplevels for the demo applications.  It never opens
+//! `/dev/fb0`, `/dev/dri/card0` or the GUI syscall; all pixels reach the
+//! compositor through `wl_shm` buffers and all input arrives through
+//! `wl_seat`.
 //!
-//! The demo windows are intentionally real content, not screenshots: the
-//! clock reads `SYS_TIME`, the text window reads `/etc/motd`, the About window
-//! reads `/etc/version` and live `SYS_INFO` counters, and typing into the
-//! text window edits an input line.
+//! Everything visible is real content: the clock reads `SYS_TIME`, the
+//! terminal reads `/etc/motd`, About reads `/etc/version`, the system monitor
+//! reads live `SYS_INFO` counters, and the cheatsheet documents the actual
+//! key bindings handled below.  Workspaces are a bounded client-side model:
+//! switching unmaps/remaps this client's xdg toplevels (no workspace protocol
+//! exists).
 
 #![allow(dead_code)]
 
@@ -17,15 +20,25 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::toolkit::{
-    theme, Desktop, Event, FORMAT_XRGB8888, TITLE_H,
-};
-use crate::ui::{with_alpha, Canvas, Rect};
+use crate::theme::{self, color, layout, radius, space};
+use crate::toolkit::{Desktop, Event, FORMAT_ARGB8888, FORMAT_XRGB8888, TITLE_H};
+use crate::ui::{Canvas, Rect};
+use crate::widgets::{self, Icon};
 
-const PANEL_H: i32 = 32;
-const LAUNCHER: Rect = Rect::new(6, 4, 72, 24);
-const MENU: Rect = Rect::new(6, 36, 224, 126);
-const MENU_ITEM_H: i32 = 32;
+const PANEL_H: i32 = layout::PANEL_H;
+const BAR_H: i32 = layout::BAR_H;
+const DOCK_H: i32 = layout::DOCK_LAYER_H;
+const DOCK_BAR_H: i32 = layout::DOCK_BAR_H;
+const DOCK_TILE: i32 = layout::DOCK_TILE;
+const DOCK_GAP: i32 = layout::DOCK_GAP;
+
+const LAUNCHER: Rect = Rect::new(10, 9, 34, 26);
+const PILL_X0: i32 = 126;
+const PILL_W: i32 = 26;
+const PILL_GAP: i32 = 4;
+const PILL_Y: i32 = 10;
+const PILL_H: i32 = 24;
+const TASKBAR_X0: i32 = 284;
 
 const KEY_ESC: u32 = 1;
 const KEY_BACKSPACE: u32 = 14;
@@ -35,21 +48,27 @@ const KEY_W: u32 = 17;
 const KEY_T: u32 = 20;
 const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
+const KEY_S: u32 = 31;
 const KEY_C: u32 = 46;
+const KEY_M: u32 = 50;
+const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
 const KEY_F1: u32 = 59;
-const KEY_M: u32 = 50;
-const KEY_DOT: u32 = 52;
 
 const MOD_SHIFT: u32 = 1;
 const MOD_CTRL: u32 = 4;
 const MOD_ALT: u32 = 8;
+const MOD_META: u32 = 64;
+
+const WORKSPACES: u8 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Clock,
     Text,
     About,
+    System,
+    Cheats,
 }
 
 impl Kind {
@@ -58,14 +77,28 @@ impl Kind {
             Kind::Clock => "clock",
             Kind::Text => "text",
             Kind::About => "about",
+            Kind::System => "system",
+            Kind::Cheats => "cheats",
         }
     }
 
     fn title(self) -> &'static str {
         match self {
             Kind::Clock => "Clock",
-            Kind::Text => "Ferrum Text Console",
+            Kind::Text => "Ferrum Terminal",
             Kind::About => "About FerrumOS",
+            Kind::System => "System Monitor",
+            Kind::Cheats => "Keybindings",
+        }
+    }
+
+    fn short(self) -> &'static str {
+        match self {
+            Kind::Clock => "CLOCK",
+            Kind::Text => "TERM",
+            Kind::About => "ABOUT",
+            Kind::System => "SYSTEM",
+            Kind::Cheats => "KEYS",
         }
     }
 
@@ -74,21 +107,63 @@ impl Kind {
             Kind::Clock => "ferrum.clock",
             Kind::Text => "ferrum.text",
             Kind::About => "ferrum.about",
+            Kind::System => "ferrum.system",
+            Kind::Cheats => "ferrum.cheats",
         }
     }
 
     fn size(self) -> (i32, i32) {
         match self {
-            Kind::Clock => (300, 200),
-            Kind::Text => (460, 300),
-            Kind::About => (380, 250),
+            Kind::Clock => (320, 214),
+            Kind::Text => (520, 330),
+            Kind::About => (430, 286),
+            Kind::System => (450, 300),
+            Kind::Cheats => (500, 380),
         }
     }
+
+    fn icon(self) -> Icon {
+        match self {
+            Kind::Clock => Icon::Clock,
+            Kind::Text => Icon::Terminal,
+            Kind::About => Icon::Info,
+            Kind::System => Icon::Monitor,
+            Kind::Cheats => Icon::Keyboard,
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            Kind::Clock => "Super C",
+            Kind::Text => "Super Return",
+            Kind::About => "Super A",
+            Kind::System => "Super S",
+            Kind::Cheats => "Super /",
+        }
+    }
+
+    fn menu_title(self) -> &'static str {
+        match self {
+            Kind::Clock => "Clock",
+            Kind::Text => "Terminal",
+            Kind::About => "About",
+            Kind::System => "System",
+            Kind::Cheats => "Keybindings",
+        }
+    }
+
+    fn accent(self) -> u32 {
+        theme::app_accent(self.app_id())
+    }
 }
+
+const MENU_APPS: [Kind; 5] = [Kind::Clock, Kind::Text, Kind::About, Kind::System, Kind::Cheats];
+const DOCK_APPS: [Kind; 5] = [Kind::Text, Kind::Clock, Kind::About, Kind::System, Kind::Cheats];
 
 struct Model {
     id: usize,
     kind: Kind,
+    workspace: u8,
     input: String,
     lines: Vec<String>,
 }
@@ -97,8 +172,14 @@ pub struct Shell {
     desktop: Desktop,
     models: Vec<Model>,
     panel_hits: Vec<(usize, Rect)>,
+    dock_hits: Vec<(Kind, Rect)>,
+    workspace_hits: Vec<(u8, Rect)>,
+    workspace: u8,
     last_clock: String,
     last_uptime_s: u64,
+    menu_rect: Rect,
+    focus_dirty: bool,
+    last_focus: Option<usize>,
     quit: bool,
     quit_reason: &'static str,
     self_test: bool,
@@ -152,12 +233,82 @@ fn clock_parts() -> (String, String) {
     (hhmmss, date)
 }
 
+fn info_or_zero() -> crate::SysInfo {
+    let mut info = crate::SysInfo::zeroed();
+    let _ = crate::info(&mut info);
+    info
+}
+
+fn human_uptime(ms: u64) -> String {
+    let s = ms / 1000;
+    let h = s / 3600;
+    let m = (s % 3600) / 60;
+    let sec = s % 60;
+    if h > 0 {
+        format!("{}h {:02}m", h, m)
+    } else if m > 0 {
+        format!("{}m {:02}s", m, sec)
+    } else {
+        format!("{}s", sec)
+    }
+    .to_string()
+}
+
 fn draw_lines(canvas: &mut Canvas, x: i32, y: i32, line_h: i32, lines: &[String], color: u32) {
     let mut cy = y;
     for line in lines {
         canvas.text_clipped(x, cy, line, canvas.clip().w - 8, color, 1);
         cy += line_h;
     }
+}
+
+fn bar_rect(width: i32) -> Rect {
+    Rect::new(layout::BAR_X, layout::BAR_Y, width - layout::BAR_X * 2, BAR_H)
+}
+
+fn pill_rect(n: u8) -> Rect {
+    Rect::new(
+        PILL_X0 + (n as i32 - 1) * (PILL_W + PILL_GAP),
+        PILL_Y,
+        PILL_W,
+        PILL_H,
+    )
+}
+
+fn menu_rect(width: i32, height: i32) -> Rect {
+    let mw = layout::MENU_W.min(width - 48);
+    let mh = layout::MENU_H.min(height - 96);
+    Rect::new((width - mw) / 2, (height - mh) / 2, mw, mh)
+}
+
+fn menu_item_rect(menu: Rect, idx: usize) -> Rect {
+    Rect::new(
+        menu.x + 20 + (idx as i32 % 3) * (layout::MENU_TILE_W + layout::MENU_GAP),
+        menu.y + 66 + (idx as i32 / 3) * (layout::MENU_TILE_H + layout::MENU_GAP),
+        layout::MENU_TILE_W,
+        layout::MENU_TILE_H,
+    )
+}
+
+fn dock_bar(width: i32) -> Rect {
+    let w = DOCK_APPS.len() as i32 * DOCK_TILE
+        + (DOCK_APPS.len() as i32 - 1) * DOCK_GAP
+        + 24;
+    Rect::new((width - w) / 2, layout::DOCK_BAR_Y, w, DOCK_BAR_H)
+}
+
+fn dock_tile_rects(width: i32) -> [Rect; 5] {
+    let bar = dock_bar(width);
+    let mut out = [Rect::empty(); 5];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = Rect::new(
+            bar.x + 12 + i as i32 * (DOCK_TILE + DOCK_GAP),
+            bar.y + 6,
+            DOCK_TILE,
+            DOCK_TILE,
+        );
+    }
+    out
 }
 
 impl Shell {
@@ -168,29 +319,40 @@ impl Shell {
             return None;
         }
         draw_wallpaper(&mut desktop);
-        if !desktop.create_panel(PANEL_H, FORMAT_XRGB8888) {
+        // The bar and dock are ARGB role-less layers: transparent outside
+        // their floating rounded bodies, so the wallpaper shows through.
+        if !desktop.create_panel(PANEL_H, FORMAT_ARGB8888) {
             crate::dlog!("DESKTOP-FAIL panel");
+            return None;
+        }
+        if !desktop.create_dock(DOCK_H, FORMAT_ARGB8888) {
+            crate::dlog!("DESKTOP-FAIL dock");
             return None;
         }
         let mut shell = Shell {
             desktop,
             models: Vec::new(),
             panel_hits: Vec::new(),
+            dock_hits: Vec::new(),
+            workspace_hits: Vec::new(),
+            workspace: 1,
             last_clock: String::new(),
             last_uptime_s: u64::MAX,
+            menu_rect: Rect::empty(),
+            focus_dirty: false,
+            last_focus: None,
             quit: false,
             quit_reason: "",
             self_test,
         };
         shell.render_panel();
-        // Create the larger text console first, then the Clock on top: both
-        // demo windows stay visibly readable in the initial cascade.
+        shell.render_dock();
+        // Create the larger terminal first, then the Clock on top: both demo
+        // windows stay readable in the initial cascade.
         shell.open_model(Kind::Text);
         shell.open_model(Kind::Clock);
-        // Apply the focus/output events generated while the initial toplevels
-        // configured and mapped.  Without this the first frame can show the
-        // last-mapped window with an inactive titlebar until the main loop
-        // wakes up.
+        // Process the configure/focus events generated while the initial
+        // toplevels mapped, so the first screenshot has the right highlights.
         for _ in 0..3 {
             let _ = shell.desktop.pump(20);
             let evs = shell.desktop.take_events();
@@ -198,26 +360,43 @@ impl Shell {
                 shell.handle(ev);
             }
         }
+        shell.flush_focus();
         shell.tick(true);
+        shell.log_layout();
         crate::dlog!(
-            "DESKTOP-LAYOUT w={} h={} panel_h={} launcher={},{},{},{} menu={},{},{},{}",
+            "DESKTOP-THEME name={} accent=0x{:06x} surface=0x{:06x} text=0x{:06x} radius={} spacing={}",
+            theme::NAME,
+            color::ACCENT,
+            color::SURFACE0,
+            color::TEXT,
+            radius::MD,
+            space::MD
+        );
+        crate::dlog!(
+            "DESKTOP-LAYOUT w={} h={} panel_h={} bar={},{},{},{} dock={},{},{},{} menu={},{},{},{}",
             shell.desktop.width,
             shell.desktop.height,
             PANEL_H,
-            LAUNCHER.x,
-            LAUNCHER.y,
-            LAUNCHER.w,
-            LAUNCHER.h,
-            MENU.x,
-            MENU.y,
-            MENU.w,
-            MENU.h
+            layout::BAR_X,
+            layout::BAR_Y,
+            shell.desktop.width - layout::BAR_X * 2,
+            BAR_H,
+            0,
+            shell.desktop.height - DOCK_H,
+            shell.desktop.width,
+            DOCK_H,
+            shell.menu_rect.x,
+            shell.menu_rect.y,
+            shell.menu_rect.w,
+            shell.menu_rect.h
         );
         crate::dlog!(
-            "DESKTOP-READY w={} h={} windows={} abi=native protocol=xdg-shell+wl_shm",
+            "DESKTOP-READY w={} h={} windows={} workspace={} theme={} abi=native protocol=xdg-shell+wl_shm",
             shell.desktop.width,
             shell.desktop.height,
-            shell.models.len()
+            shell.models.len(),
+            shell.workspace,
+            theme::NAME
         );
         Some(shell)
     }
@@ -234,19 +413,31 @@ impl Shell {
         self.models.iter().find(|m| m.kind == kind)
     }
 
-    fn focused_model(&self) -> Option<&Model> {
+    fn kind_open(&self, kind: Kind) -> bool {
+        self.models.iter().any(|m| m.kind == kind)
+    }
+
+    fn workspace_occupied(&self, n: u8) -> bool {
+        self.models.iter().any(|m| m.workspace == n)
+    }
+
+    fn focused_visible_model(&self) -> Option<&Model> {
         let fid = self.desktop.focused_window()?;
-        self.model(fid)
+        self.models
+            .iter()
+            .find(|m| m.id == fid && m.workspace == self.workspace && m.id != usize::MAX)
+            .filter(|m| self.desktop.window_mapped(m.id))
     }
 
     fn open_model(&mut self, kind: Kind) {
         if let Some(existing) = self.model_for_kind(kind) {
-            let id = existing.id;
-            let name = kind.name();
-            if self.desktop.raise_window(id) {
-                crate::dlog!("DESKTOP-RAISE name={} id={} via=remap", name, id);
-            } else {
-                crate::dlog!("DESKTOP-FAIL raise name={}", name);
+            let (id, ws) = (existing.id, existing.workspace);
+            if ws != self.workspace {
+                self.last_focus = Some(id);
+                self.switch_workspace(ws);
+            } else if self.desktop.raise_window(id) {
+                self.last_focus = Some(id);
+                crate::dlog!("DESKTOP-RAISE name={} id={} via=remap", kind.name(), id);
             }
             return;
         }
@@ -257,10 +448,10 @@ impl Shell {
         };
         let lines = match kind {
             Kind::Text => read_file(b"/etc/motd", 4096)
-                .map(|s| split_lines(&s, 10))
+                .map(|s| split_lines(&s, 9))
                 .unwrap_or_else(|| {
                     let mut v = Vec::new();
-                    v.push(String::from("FerrumOS native text console"));
+                    v.push(String::from("FerrumOS native terminal"));
                     v.push(String::from("no /etc/motd available"));
                     v
                 }),
@@ -269,18 +460,40 @@ impl Shell {
         self.models.push(Model {
             id,
             kind,
+            workspace: self.workspace,
             input: String::new(),
             lines,
         });
+        self.last_focus = Some(id);
         self.render_window(id);
         self.render_panel();
+        self.render_dock();
         self.log_taskbar();
         crate::dlog!(
-            "DESKTOP-LAUNCH name={} id={} windows={}",
+            "DESKTOP-LAUNCH name={} id={} windows={} workspace={}",
             kind.name(),
             id,
-            self.models.len()
+            self.models.len(),
+            self.workspace
         );
+    }
+
+    fn activate_model(&mut self, kind: Kind) {
+        if let Some(existing) = self.model_for_kind(kind) {
+            let (id, ws) = (existing.id, existing.workspace);
+            if ws != self.workspace {
+                self.last_focus = Some(id);
+                self.switch_workspace(ws);
+            } else if !self.desktop.raise_window(id) {
+                crate::dlog!("DESKTOP-FAIL raise name={}", kind.name());
+            } else {
+                self.last_focus = Some(id);
+                crate::dlog!("DESKTOP-RAISE name={} id={} via=activate", kind.name(), id);
+            }
+            self.render_dock();
+        } else {
+            self.open_model(kind);
+        }
     }
 
     fn close_model(&mut self, id: usize) {
@@ -294,12 +507,94 @@ impl Shell {
         }
         self.models.remove(pos);
         self.render_panel();
+        self.render_dock();
         self.log_taskbar();
         crate::dlog!(
             "DESKTOP-CLOSE name={} id={} windows={}",
             kind.name(),
             id,
             self.models.len()
+        );
+    }
+
+    fn switch_workspace(&mut self, n: u8) {
+        if n == 0 || n > WORKSPACES || n == self.workspace {
+            return;
+        }
+        self.close_menu();
+        self.workspace = n;
+        let mut hidden = 0;
+        let mut to_map: Vec<usize> = Vec::new();
+        let ids: Vec<(usize, u8)> = self.models.iter().map(|m| (m.id, m.workspace)).collect();
+        for (id, ws) in ids.iter() {
+            if *ws != n {
+                if self.desktop.window_mapped(*id) && self.desktop.unmap_window(*id) {
+                    hidden += 1;
+                }
+            } else {
+                to_map.push(*id);
+            }
+        }
+        // Map the window that had keyboard focus last, so it gets focus and
+        // the highest z within the remapped set.  Clicking a workspace pill
+        // moves compositor keyboard focus to the role-less panel first; track
+        // the last *window* focus separately instead of trusting the focus at
+        // the instant of the click.
+        let target = self
+            .last_focus
+            .filter(|id| to_map.iter().any(|m| m == id))
+            .or_else(|| to_map.last().copied());
+        if let Some(f) = target {
+            self.last_focus = Some(f);
+            if let Some(pos) = to_map.iter().position(|id| *id == f) {
+                let id = to_map.remove(pos);
+                to_map.push(id);
+            }
+        }
+        let mut mapped = 0;
+        for id in to_map.iter() {
+            if self.desktop.map_window(*id) {
+                mapped += 1;
+            }
+        }
+        // Let the compositor deliver the focus burst caused by the panel
+        // click and the remap, then do one protocol-clean remap raise of the
+        // remembered window.  A workspace pill click focuses the role-less
+        // panel before the windows exist, so without this final raise the
+        // restored workspace can end with an inactive titlebar even though
+        // its windows are mapped.
+        if let Some(target) = target {
+            if self.desktop.window_mapped(target) && self.desktop.raise_window(target) {
+                if let Some(m) = self.model(target) {
+                    crate::dlog!(
+                        "DESKTOP-RAISE name={} id={} via=workspace",
+                        m.kind.name(),
+                        target
+                    );
+                }
+            }
+        }
+        let visible_ids: Vec<usize> = self
+            .models
+            .iter()
+            .filter(|m| m.workspace == n)
+            .map(|m| m.id)
+            .collect();
+        for id in visible_ids {
+            self.render_window(id);
+        }
+        self.render_panel();
+        self.render_dock();
+        self.log_layout();
+        crate::dlog!(
+            "DESKTOP-WORKSPACE n={} visible={} hidden={} windows={} target={}",
+            n,
+            mapped,
+            hidden,
+            self.models.len(),
+            target
+                .and_then(|id| self.model(id).map(|m| m.kind.name()))
+                .unwrap_or("none")
         );
     }
 
@@ -311,166 +606,429 @@ impl Shell {
         let input = self.models[pos].input.clone();
         let lines = self.models[pos].lines.clone();
         let (clock, date) = clock_parts();
-        let mut info = crate::SysInfo::zeroed();
-        let _ = crate::info(&mut info);
+        let info = info_or_zero();
         let version = read_file(b"/etc/version", 256).unwrap_or_else(|| String::from("FerrumOS"));
         let uptime = info.uptime_ms / 1000;
         let out_w = self.desktop.width;
         let out_h = self.desktop.height;
         self.desktop.render_window(id, |c| {
+            let clip = c.clip();
             match kind {
                 Kind::Clock => {
-                    c.fill(c.clip(), theme::CLOCK_BG);
-                    c.fill(Rect::new(c.clip().x, c.clip().y, c.clip().w, 3), theme::ACCENT);
+                    c.fill(clip, color::CLOCK_BG);
                     c.text_centered(
-                        c.clip().x + c.clip().w / 2,
-                        c.clip().y + 36,
+                        clip.x + clip.w / 2,
+                        clip.y + 18,
                         &clock,
-                        theme::INK,
-                        2,
+                        color::TEXT,
+                        theme::type_scale::DISPLAY,
                     );
                     c.text_centered(
-                        c.clip().x + c.clip().w / 2,
-                        c.clip().y + 80,
+                        clip.x + clip.w / 2,
+                        clip.y + 78,
                         &date,
-                        theme::INK_MUTED,
+                        color::SUBTEXT,
+                        theme::type_scale::BODY,
+                    );
+                    widgets::separator(c, clip.x + 20, clip.y + 104, clip.w - 40);
+                    let stats = format!(
+                        "uptime {}   tasks {}   {} MiB free",
+                        human_uptime(info.uptime_ms),
+                        info.tasks,
+                        info.free_mem / (1024 * 1024)
+                    );
+                    c.text_centered(
+                        clip.x + clip.w / 2,
+                        clip.y + 118,
+                        &stats,
+                        color::MUTED,
                         1,
                     );
                     c.text_centered(
-                        c.clip().x + c.clip().w / 2,
-                        c.clip().y + 112,
-                        "FerrumOS native desktop",
-                        theme::INK_FAINT,
-                        1,
-                    );
-                    let up = format!("uptime {}s  tasks {}", uptime, info.tasks);
-                    c.text_centered(
-                        c.clip().x + c.clip().w / 2,
-                        c.clip().y + 136,
-                        &up,
-                        theme::INK_FAINT,
+                        clip.x + clip.w / 2,
+                        clip.y + 142,
+                        "native ABI  |  wl_shm  |  xdg-shell",
+                        color::FAINT,
                         1,
                     );
                 }
                 Kind::Text => {
-                    c.fill(c.clip(), theme::TEXT_BG);
-                    let mut y = c.clip().y + 8;
-                    c.text(c.clip().x + 8, y, "ferrum:/# cat /etc/motd", theme::TEXT_PROMPT, 1);
+                    c.fill(clip, color::TEXT_BG);
+                    let mut y = clip.y + 8;
+                    let prompt = format!("ferrum@nocturne:~$ cat /etc/motd");
+                    c.text(clip.x + 8, y, &prompt, color::GREEN, 1);
                     y += 20;
-                    draw_lines(c, c.clip().x + 8, y, 18, &lines, theme::TEXT_FG);
-                    // Bottom console status strip.  Its solid colour is part
-                    // of the desktop test's pixel contract for z-order.
-                    let status = Rect::new(
-                        c.clip().x,
-                        c.clip().bottom() - 22,
-                        c.clip().w,
-                        22,
+                    draw_lines(c, clip.x + 8, y, 18, &lines, color::TEXT);
+                    let status = Rect::new(clip.x, clip.bottom() - 24, clip.w, 24);
+                    c.fill(status, color::STATUS_BG);
+                    c.fill(Rect::new(status.x, status.y, status.w, 1), color::GREEN);
+                    c.text(
+                        status.x + 10,
+                        status.y + 4,
+                        "native ABI  |  term m1",
+                        color::GREEN,
+                        1,
                     );
-                    c.fill(status, 0x17352a);
-                    c.fill(Rect::new(status.x, status.y, status.w, 1), theme::TEXT_OK);
-                    c.text(status.x + 8, status.y + 4, "native ABI  M1", theme::TEXT_OK, 1);
+                    c.text(
+                        status.right() - 112,
+                        status.y + 4,
+                        "workspace 1-5",
+                        color::MUTED,
+                        1,
+                    );
                     let y = status.y - 24;
-                    c.fill(Rect::new(c.clip().x, y + 20, c.clip().w, 1), theme::TITLE_LINE);
-                    c.text(c.clip().x + 8, y, "ferrum:/#", theme::TEXT_PROMPT, 1);
-                    let x = c.clip().x + 8 + 10 * 8;
-                    c.text_clipped(x, y, &input, status.w - 110, theme::TEXT_OK, 1);
+                    c.fill(Rect::new(clip.x, y + 20, clip.w, 1), color::BORDER_SOFT);
+                    c.text(clip.x + 8, y, "ferrum@nocturne:~$", color::GREEN, 1);
+                    let x = clip.x + 8 + 18 * 8;
+                    c.text_clipped(x, y, &input, status.w - 140, color::TEXT, 1);
                     let caret = x + input.len() as i32 * 8;
-                    c.fill(Rect::new(caret + 1, y, 2, 16), theme::ACCENT);
+                    c.fill(Rect::new(caret + 1, y, 2, 16), color::ACCENT);
                 }
                 Kind::About => {
-                    c.fill(c.clip(), theme::ABOUT_BG);
-                    c.text(c.clip().x + 12, c.clip().y + 10, &version, theme::ACCENT, 1);
+                    c.fill(clip, color::ABOUT_BG);
+                    let logo = Rect::new(clip.x + 16, clip.y + 16, 42, 42);
+                    c.round_rect(logo, 12, color::SURFACE2);
+                    widgets::icon(
+                        c,
+                        logo.x + logo.w / 2,
+                        logo.y + logo.h / 2,
+                        24,
+                        Icon::Info,
+                        color::LAVENDER,
+                    );
+                    c.text(clip.x + 70, clip.y + 18, "FERRUM OS", color::TEXT, 1);
+                    c.text(clip.x + 70, clip.y + 38, &version, color::LAVENDER, 1);
+                    widgets::separator(c, clip.x + 16, clip.y + 72, clip.w - 32);
                     let rows = [
-                        format!("ABI      native (int 0x80 / syscall)"),
-                        format!("Wayland  xdg-shell + wl_shm"),
-                        format!("Display  {}x{} CPU composite", out_w, out_h),
-                        format!("Tasks    {}", info.tasks),
-                        format!("Memory   {} MiB free / {} MiB", info.free_mem / (1024 * 1024), info.total_mem / (1024 * 1024)),
-                        format!("Uptime   {} s", uptime),
-                        format!("Clock    {} {}", date, clock),
-                        String::from("No GPU/EGL, clipboard or X11."),
+                        ("ABI", String::from("native / int 0x80")),
+                        ("Compositor", String::from("wl_shm + xdg-shell")),
+                        ("Display", format!("{}x{} CPU composite", out_w, out_h)),
+                        ("Tasks", format!("{}", info.tasks)),
+                        (
+                            "Memory",
+                            format!(
+                                "{} / {} MiB",
+                                info.used_mem / (1024 * 1024),
+                                info.total_mem / (1024 * 1024)
+                            ),
+                        ),
+                        ("Uptime", human_uptime(info.uptime_ms)),
+                        ("Clock", format!("{} {}", date, clock)),
                     ];
-                    let mut y = c.clip().y + 34;
-                    for row in rows.iter() {
-                        c.text_clipped(c.clip().x + 12, y, row, c.clip().w - 20, theme::INK, 1);
-                        y += 18;
+                    let mut y = clip.y + 84;
+                    for (k, v) in rows.iter() {
+                        widgets::row(c, clip.x + 16, y, clip.w - 32, k, v, color::TEXT);
+                        y += 20;
+                    }
+                    c.text(
+                        clip.x + 16,
+                        clip.bottom() - 24,
+                        "CPU-only | no GPU/EGL | no clipboard",
+                        color::FAINT,
+                        1,
+                    );
+                }
+                Kind::System => {
+                    c.fill(clip, color::SYSTEM_BG);
+                    c.text_tracked(
+                        clip.x + 16,
+                        clip.y + 14,
+                        "SYSTEM MONITOR",
+                        color::CYAN,
+                        1,
+                        1,
+                    );
+                    c.text(
+                        clip.x + 16,
+                        clip.y + 34,
+                        "live SYS_INFO counters",
+                        color::MUTED,
+                        1,
+                    );
+                    let pct = if info.total_mem > 0 {
+                        ((info.used_mem * 100) / info.total_mem) as u32
+                    } else {
+                        0
+                    };
+                    let label = format!(
+                        "Memory   {} / {} MiB   {}%",
+                        info.used_mem / (1024 * 1024),
+                        info.total_mem / (1024 * 1024),
+                        pct
+                    );
+                    c.text(clip.x + 16, clip.y + 62, &label, color::TEXT, 1);
+                    let meter = Rect::new(clip.x + 16, clip.y + 82, clip.w - 32, 12);
+                    widgets::meter(c, meter, pct, color::CYAN, color::SURFACE1);
+                    let rows = [
+                        ("Tasks", format!("{}", info.tasks)),
+                        ("CPUs", format!("{}", info.cpu_count)),
+                        ("Uptime", human_uptime(info.uptime_ms)),
+                        ("Display", format!("{}x{}", out_w, out_h)),
+                        ("TSC", format!("{} MHz", info.tsc_hz / 1_000_000)),
+                        ("ABI", String::from("native int 0x80")),
+                        ("Renderer", String::from("CPU XRGB/ARGB, no GPU")),
+                    ];
+                    let mut y = clip.y + 108;
+                    for (k, v) in rows.iter() {
+                        widgets::row(c, clip.x + 16, y, clip.w - 32, k, v, color::TEXT);
+                        y += 20;
+                    }
+                    crate::dlog!(
+                        "DESKTOP-SYSMON tasks={} mem_used_mib={} mem_total_mib={} cpu={} uptime_s={} meter={},{},{},{}",
+                        info.tasks,
+                        info.used_mem / (1024 * 1024),
+                        info.total_mem / (1024 * 1024),
+                        info.cpu_count,
+                        uptime,
+                        meter.x,
+                        meter.y,
+                        meter.w,
+                        meter.h
+                    );
+                }
+                Kind::Cheats => {
+                    c.fill(clip, color::CHEAT_BG);
+                    c.text_tracked(
+                        clip.x + 16,
+                        clip.y + 14,
+                        "KEYBINDINGS",
+                        color::YELLOW,
+                        1,
+                        1,
+                    );
+                    c.text(
+                        clip.x + 16,
+                        clip.y + 34,
+                        "Super = Meta. Chords are handled by this shell.",
+                        color::MUTED,
+                        1,
+                    );
+                    widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
+                    let rows: [(&str, &str); 11] = [
+                        ("Super 1..5", "switch workspace"),
+                        ("Super Return", "terminal"),
+                        ("Super Space", "launcher grid"),
+                        ("Super C", "clock"),
+                        ("Super A", "about this system"),
+                        ("Super S", "system monitor"),
+                        ("Super /", "this cheatsheet"),
+                        ("Super Tab", "cycle focus"),
+                        ("Super M", "maximize / restore"),
+                        ("Super W", "close window"),
+                        ("Super Q", "quit desktop"),
+                    ];
+                    let mut y = clip.y + 66;
+                    let mut first_key: Option<Rect> = None;
+                    for (i, (key, desc)) in rows.iter().enumerate() {
+                        let cap = Rect::new(clip.x + 16, y, 112, 20);
+                        widgets::keycap(c, cap, key);
+                        c.text(clip.x + 142, y + 2, desc, color::SUBTEXT, 1);
+                        if i == 0 {
+                            first_key = Some(cap);
+                        }
+                        y += 23;
+                    }
+                    if let Some(cap) = first_key {
+                        crate::dlog!(
+                            "DESKTOP-CHEAT rows={} keycap={},{},{},{}",
+                            rows.len(),
+                            cap.x,
+                            cap.y,
+                            cap.w,
+                            cap.h
+                        );
                     }
                 }
             }
         });
     }
 
+    fn taskbar_layout(&self, width: i32) -> Vec<(usize, Rect)> {
+        let mut layout = Vec::new();
+        let mut x = TASKBAR_X0;
+        let max_x = width / 2 - 50;
+        for m in self.models.iter().filter(|m| m.workspace == self.workspace) {
+            let w = (Canvas::text_width(m.kind.short(), 1) + 18).clamp(44, 72);
+            if x + w > max_x {
+                break;
+            }
+            layout.push((m.id, Rect::new(x, 9, w, 26)));
+            x += w + 4;
+        }
+        layout
+    }
+
     fn render_panel(&mut self) {
         let width = self.desktop.width;
         let focused = self.desktop.focused_window();
-        let clock = clock_parts().0;
+        let (clock, date) = clock_parts();
+        let hhmm = clock.get(0..5).unwrap_or("--:--").to_string();
+        let info = info_or_zero();
         let menu_open = self.desktop.menu_open();
-        let models: Vec<(usize, Kind, bool)> = self
+        let ws = self.workspace;
+        let models: Vec<(usize, Kind, bool, u8)> = self
             .models
             .iter()
-            .map(|m| (m.id, m.kind, Some(m.id) == focused))
+            .map(|m| (m.id, m.kind, Some(m.id) == focused, m.workspace))
             .collect();
-        let mut layout: Vec<(usize, Rect)> = Vec::new();
-        let mut x = 196i32;
-        for (id, kind, _active) in models.iter() {
-            let tw = Canvas::text_width(kind.title(), 1);
-            let w = (tw + 24).clamp(64, 150);
-            if x + w > width - 120 {
+        let layout_hits = self.taskbar_layout(width);
+        let occupied: Vec<bool> = (1..=WORKSPACES)
+            .map(|n| self.models.iter().any(|m| m.workspace == n))
+            .collect();
+        let mem_pct = if info.total_mem > 0 {
+            ((info.used_mem * 100) / info.total_mem) as u32
+        } else {
+            0
+        };
+        let pill_hits: Vec<(u8, Rect)> = (1..=WORKSPACES).map(|n| (n, pill_rect(n))).collect();
+        let tw = Canvas::text_width(&hhmm, theme::type_scale::LARGE);
+        let chips = [
+            (date.clone(), color::SUBTEXT, color::SURFACE1),
+            (
+                format!("MEM {:>2}%", mem_pct),
+                if mem_pct > 80 { color::YELLOW } else { color::CYAN },
+                color::SURFACE1,
+            ),
+            (format!("T {:>2}", info.tasks), color::GREEN, color::SURFACE1),
+            (
+                format!("UP {}", human_uptime(info.uptime_ms)),
+                color::SUBTEXT,
+                color::SURFACE1,
+            ),
+        ];
+        // Status chip positions are needed both to draw and to keep the
+        // right edge from colliding with the centred clock.
+        let mut chip_rects: Vec<Rect> = Vec::new();
+        let mut cx = width - 16;
+        for (label, _, _) in chips.iter().rev() {
+            let w = Canvas::text_width(label, 1) + 16;
+            let r = Rect::new(cx - w, 10, w, 24);
+            if r.x < width / 2 + 80 {
                 break;
             }
-            layout.push((*id, Rect::new(x, 4, w, 24)));
-            x += w + 6;
+            chip_rects.push(r);
+            cx -= w + 6;
         }
+        chip_rects.reverse();
+        self.workspace_hits = pill_hits.clone();
         self.desktop.render_panel(|c| {
-            c.clear(theme::PANEL);
-            c.fill(Rect::new(0, PANEL_H - 2, width, 1), theme::PANEL_LINE);
-            c.fill(Rect::new(0, 0, 5, PANEL_H), theme::ACCENT);
-            c.round_rect(
-                LAUNCHER,
-                6,
-                if menu_open { theme::ACCENT } else { theme::TASKBAR_ITEM },
-            );
-            c.text(
-                LAUNCHER.x + 10,
-                LAUNCHER.y + 4,
-                "MENU",
-                if menu_open { 0x1a1408 } else { theme::PANEL_TEXT },
-                1,
-            );
-            c.text(88, 8, "FERRUM", theme::ACCENT_HI, 1);
-            for (id, r) in layout.iter() {
-                let (_, kind, active) = models
-                    .iter()
-                    .find(|(mid, _, _)| mid == id)
-                    .copied()
-                    .unwrap_or((*id, Kind::Clock, false));
-                c.round_rect(
-                    *r,
-                    4,
-                    if active { theme::TASKBAR_ACTIVE } else { theme::TASKBAR_ITEM },
-                );
-                if active {
-                    c.fill(Rect::new(r.x + 4, r.y + r.h - 3, r.w - 8, 2), theme::ACCENT);
-                }
-                c.text_clipped(
-                    r.x + 10,
-                    r.y + 4,
-                    kind.title(),
-                    r.w - 16,
-                    if active { theme::ACCENT_HI } else { theme::PANEL_TEXT },
+            c.clear(0);
+            let bar = bar_rect(width);
+            widgets::floating(c, bar, layout::BAR_RADIUS, color::SURFACE0, color::BORDER);
+            c.fill(
+                Rect::new(
+                    bar.x + layout::BAR_RADIUS,
+                    bar.bottom() - 1,
+                    bar.w - layout::BAR_RADIUS * 2,
                     1,
+                ),
+                color::ACCENT_DIM,
+            );
+            let btn = LAUNCHER;
+            c.round_rect(
+                btn,
+                radius::SM,
+                if menu_open { color::ACCENT } else { color::SURFACE1 },
+            );
+            if !menu_open {
+                c.stroke(btn, color::BORDER_SOFT, 1);
+            }
+            widgets::launcher_glyph(
+                c,
+                btn.x + 8,
+                btn.y + 7,
+                if menu_open { color::BASE } else { color::ACCENT },
+            );
+            c.text_tracked(52, 8, "FERRUM", color::TEXT, 1, 1);
+            c.text(53, 22, "NOCTURNE", color::MUTED, 1);
+            for (n, r) in pill_hits.iter() {
+                widgets::workspace_pill(
+                    c,
+                    *r,
+                    *n as u32,
+                    *n == ws,
+                    occupied[(*n - 1) as usize],
                 );
             }
-            let cw = Canvas::text_width(&clock, 1);
+            for (id, r) in layout_hits.iter() {
+                let (_, kind, active, _) = models
+                    .iter()
+                    .find(|(mid, _, _, _)| mid == id)
+                    .copied()
+                    .unwrap_or((*id, Kind::Clock, false, ws));
+                c.round_rect(
+                    *r,
+                    radius::SM,
+                    if active { color::SURFACE2 } else { color::SURFACE1 },
+                );
+                c.circle(r.x + 8, r.y + r.h / 2, 2, kind.accent());
+                c.text_clipped(
+                    r.x + 14,
+                    r.y + 5,
+                    kind.short(),
+                    r.w - 16,
+                    if active { color::TEXT } else { color::SUBTEXT },
+                    1,
+                );
+                if active {
+                    c.fill(Rect::new(r.x + 6, r.bottom() - 3, r.w - 12, 2), kind.accent());
+                }
+            }
+            // Centred clock: larger type, precise centre of the output.
             c.text(
-                width - cw - 14,
-                8,
-                &clock,
-                theme::PANEL_TEXT,
-                1,
+                width / 2 - tw / 2,
+                bar.y + 2,
+                &hhmm,
+                color::TEXT,
+                theme::type_scale::LARGE,
             );
+            c.circle(width / 2 - tw / 2 - 10, bar.y + 17, 2, color::ACCENT);
+            c.circle(width / 2 + tw / 2 + 9, bar.y + 17, 2, color::ACCENT);
+            for (r, (label, ink, fill)) in chip_rects.iter().zip(chips.iter()) {
+                widgets::chip(c, *r, *fill, color::BORDER_SOFT);
+                c.text(r.x + 8, r.y + 4, label, *ink, 1);
+            }
+            widgets::status_dot(c, cx - 6, 22, color::GREEN);
         });
-        self.panel_hits = layout;
+        self.panel_hits = layout_hits;
+    }
+
+    fn render_dock(&mut self) {
+        let width = self.desktop.width;
+        let height = self.desktop.height;
+        let tile_rects = dock_tile_rects(width);
+        let bar = dock_bar(width);
+        self.dock_hits = DOCK_APPS
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                (
+                    *k,
+                    tile_rects[i].translate(0, height - DOCK_H),
+                )
+            })
+            .collect();
+        let open: Vec<Kind> = self.models.iter().map(|m| m.kind).collect();
+        self.desktop.render_dock(|c| {
+            c.clear(0);
+            widgets::floating(c, bar, radius::XL, color::SURFACE0, color::BORDER);
+            c.fill(
+                Rect::new(bar.x + radius::XL, bar.y, bar.w - radius::XL * 2, 1),
+                color::ACCENT_DIM,
+            );
+            for (i, kind) in DOCK_APPS.iter().enumerate() {
+                let r = tile_rects[i];
+                let active = open.iter().any(|k| *k == *kind);
+                widgets::dock_tile(
+                    c,
+                    r,
+                    kind.icon(),
+                    kind.short(),
+                    kind.accent(),
+                    active,
+                );
+            }
+        });
     }
 
     fn log_taskbar(&self) {
@@ -488,58 +1046,150 @@ impl Shell {
         }
     }
 
+    fn log_layout(&self) {
+        let width = self.desktop.width;
+        let bar = bar_rect(width);
+        crate::dlog!(
+            "DESKTOP-BAR x={} y={} w={} h={}",
+            bar.x,
+            bar.y,
+            bar.w,
+            bar.h
+        );
+        for n in 1..=WORKSPACES {
+            let r = pill_rect(n);
+            crate::dlog!(
+                "DESKTOP-PILL n={} x={} y={} w={} h={} active={}",
+                n,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                (n == self.workspace) as u8
+            );
+        }
+        let bar = dock_bar(width);
+        crate::dlog!(
+            "DESKTOP-DOCK x={} y={} w={} h={}",
+            bar.x,
+            bar.y + self.desktop.height - DOCK_H,
+            bar.w,
+            bar.h
+        );
+        for (i, kind) in DOCK_APPS.iter().enumerate() {
+            let r = dock_tile_rects(width)[i].translate(0, self.desktop.height - DOCK_H);
+            crate::dlog!(
+                "DESKTOP-DOCK-ITEM name={} x={} y={} w={} h={}",
+                kind.name(),
+                r.x,
+                r.y,
+                r.w,
+                r.h
+            );
+        }
+        crate::dlog!(
+            "DESKTOP-WORKSPACE-PILLS count={} x0={} y={} w={} h={} gap={}",
+            WORKSPACES,
+            PILL_X0,
+            PILL_Y,
+            PILL_W,
+            PILL_H,
+            PILL_GAP
+        );
+        crate::dlog!(
+            "DESKTOP-LAUNCHER x={} y={} w={} h={}",
+            LAUNCHER.x,
+            LAUNCHER.y,
+            LAUNCHER.w,
+            LAUNCHER.h
+        );
+        self.log_taskbar();
+    }
+
     fn open_menu(&mut self) {
-        if self.desktop.open_menu(MENU) {
-            let item_ids = [Kind::Clock, Kind::Text, Kind::About];
+        let rect = menu_rect(self.desktop.width, self.desktop.height);
+        if self.desktop.open_menu(rect) {
+            self.menu_rect = rect;
+            let width = self.desktop.width;
+            let height = self.desktop.height;
+            let apps = MENU_APPS;
             self.desktop.render_menu(|c| {
                 c.clear(0);
-                c.blend(
-                    Rect::new(MENU.x + 4, MENU.y + 4, MENU.w, MENU.h),
-                    0x000000,
-                    110,
-                );
-                c.round_rect(
-                    MENU,
-                    6,
-                    with_alpha(theme::MENU_BG, 255),
-                );
-                c.stroke(MENU, with_alpha(theme::BORDER, 255), 1);
-                c.text(
-                    MENU.x + 12,
-                    MENU.y + 7,
+                // Dim the desktop behind the launcher; the input region is
+                // restricted to the launcher panel, so outside clicks still
+                // reach the shell/windows to dismiss it.
+                c.blend(Rect::new(0, 0, width, height), 0x000000, 116);
+                widgets::floating(c, rect, radius::XL, color::MENU_BG, color::BORDER);
+                c.text_tracked(
+                    rect.x + 20,
+                    rect.y + 16,
                     "APPLICATIONS",
-                    with_alpha(theme::PANEL_MUTED, 255),
+                    color::ACCENT_HI,
+                    1,
                     1,
                 );
-                for (i, kind) in item_ids.iter().enumerate() {
-                    let r = Rect::new(
-                        MENU.x + 6,
-                        MENU.y + 26 + i as i32 * MENU_ITEM_H,
-                        MENU.w - 12,
-                        MENU_ITEM_H - 4,
-                    );
-                    c.round_rect(r, 4, with_alpha(theme::MENU_ITEM, 255));
-                    c.fill(
-                        Rect::new(r.x + 8, r.y + 8, 14, 14),
-                        with_alpha(theme::ACCENT, 255),
-                    );
-                    c.text(
-                        r.x + 30,
-                        r.y + 6,
-                        kind.title(),
-                        with_alpha(theme::MENU_TEXT, 255),
-                        1,
+                c.text(
+                    rect.x + 20,
+                    rect.y + 36,
+                    "Ferrum Nocturne | native wl_shm/xdg-shell",
+                    color::MUTED,
+                    1,
+                );
+                c.text(
+                    rect.right() - 96,
+                    rect.y + 16,
+                    "SUPER+SPACE",
+                    color::FAINT,
+                    1,
+                );
+                widgets::separator(c, rect.x + 20, rect.y + 56, rect.w - 40);
+                for (i, kind) in apps.iter().enumerate() {
+                    let r = menu_item_rect(rect, i);
+                    widgets::menu_tile(
+                        c,
+                        r,
+                        kind.icon(),
+                        kind.menu_title(),
+                        kind.hint(),
+                        kind.accent(),
                     );
                 }
+                c.text(
+                    rect.x + 20,
+                    rect.bottom() - 26,
+                    "F1 / Super+Space  toggle    Esc  close",
+                    color::MUTED,
+                    1,
+                );
+                c.text(
+                    rect.right() - 132,
+                    rect.bottom() - 26,
+                    "5 apps | native ABI",
+                    color::FAINT,
+                    1,
+                );
             });
+            self.render_panel();
+            self.render_dock();
             crate::dlog!(
                 "DESKTOP-MENU open=1 surface={} rect={},{},{},{}",
                 self.desktop.menu.as_ref().map(|l| l.surface).unwrap_or(0),
-                MENU.x,
-                MENU.y,
-                MENU.w,
-                MENU.h
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h
             );
+            for (i, kind) in apps.iter().enumerate() {
+                let r = menu_item_rect(rect, i);
+                crate::dlog!(
+                    "DESKTOP-MENU-ITEM name={} x={} y={} w={} h={}",
+                    kind.name(),
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h
+                );
+            }
         } else {
             crate::dlog!("DESKTOP-FAIL menu-open");
         }
@@ -548,7 +1198,9 @@ impl Shell {
     fn close_menu(&mut self) {
         if self.desktop.menu_open() {
             self.desktop.close_menu();
+            self.menu_rect = Rect::empty();
             self.render_panel();
+            self.render_dock();
             crate::dlog!("DESKTOP-MENU open=0");
         }
     }
@@ -562,18 +1214,11 @@ impl Shell {
     }
 
     fn menu_item_at(&self, x: i32, y: i32) -> Option<Kind> {
-        if !MENU.contains(x, y) {
+        if !self.menu_rect.contains(x, y) {
             return None;
         }
-        let items = [Kind::Clock, Kind::Text, Kind::About];
-        for (i, kind) in items.iter().enumerate() {
-            let r = Rect::new(
-                MENU.x + 6,
-                MENU.y + 26 + i as i32 * MENU_ITEM_H,
-                MENU.w - 12,
-                MENU_ITEM_H - 4,
-            );
-            if r.contains(x, y) {
+        for (i, kind) in MENU_APPS.iter().enumerate() {
+            if menu_item_rect(self.menu_rect, i).contains(x, y) {
                 return Some(*kind);
             }
         }
@@ -587,18 +1232,44 @@ impl Shell {
             .map(|(id, _)| *id)
     }
 
+    fn workspace_at(&self, x: i32, y: i32) -> Option<u8> {
+        self.workspace_hits
+            .iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(n, _)| *n)
+    }
+
+    fn dock_at(&self, x: i32, y: i32) -> Option<Kind> {
+        // wl_pointer coordinates are surface-local.  The dock surface is
+        // attached at the bottom edge, while `dock_hits` stores screen-space
+        // rectangles for the serial log.  Translate before hit testing.
+        let screen_y = y + self.desktop.height - DOCK_H;
+        self.dock_hits
+            .iter()
+            .find(|(_, r)| r.contains(x, screen_y))
+            .map(|(k, _)| *k)
+    }
+
     fn cycle_focus(&mut self) {
-        if self.models.is_empty() {
+        let visible: Vec<usize> = self
+            .models
+            .iter()
+            .filter(|m| m.workspace == self.workspace)
+            .map(|m| m.id)
+            .collect();
+        if visible.is_empty() {
             return;
         }
         let focused = self.desktop.focused_window();
-        let pos = self
-            .models
+        let pos = visible
             .iter()
-            .position(|m| Some(m.id) == focused)
-            .map(|p| (p + 1) % self.models.len())
+            .position(|id| Some(*id) == focused)
+            .map(|p| (p + 1) % visible.len())
             .unwrap_or(0);
-        let (id, name) = (self.models[pos].id, self.models[pos].kind.name());
+        let (id, name) = (
+            visible[pos],
+            self.model(visible[pos]).map(|m| m.kind.name()).unwrap_or("?"),
+        );
         if self.desktop.raise_window(id) {
             crate::dlog!("DESKTOP-RAISE name={} id={} via=cycle", name, id);
         }
@@ -618,7 +1289,7 @@ impl Shell {
             38 => Some('l'),
             44 => Some('z'), 45 => Some('x'), 46 => Some('c'), 47 => Some('v'),
             48 => Some('b'), 49 => Some('n'), 50 => Some('m'),
-            52 => Some('.'),
+            52 => Some('.'), 53 => Some('/'),
             57 => Some(' '),
             _ => None,
         };
@@ -636,14 +1307,14 @@ impl Shell {
     fn text_enter(&mut self, id: usize) -> bool {
         let Some(model) = self.model_mut(id) else { return false };
         let line = core::mem::take(&mut model.input);
-        if model.lines.len() >= 10 {
+        if model.lines.len() >= 9 {
             model.lines.remove(0);
         }
-        model.lines.push(format!("ferrum:/# {}", line));
-        if model.lines.len() >= 10 {
+        model.lines.push(format!("ferrum@nocturne:~$ {}", line));
+        if model.lines.len() >= 9 {
             model.lines.remove(0);
         }
-        model.lines.push(String::from("ok: native ABI command queue is M1"));
+        model.lines.push(String::from("ok: command queue is bounded in M1"));
         crate::dlog!("DESKTOP-TEXT-LINE id={} text=\"{}\"", id, line);
         true
     }
@@ -654,38 +1325,63 @@ impl Shell {
         true
     }
 
+    fn handle_panel(&mut self, x: i32, y: i32) {
+        if LAUNCHER.contains(x, y) {
+            self.toggle_menu();
+            return;
+        }
+        let menu_was_open = self.desktop.menu_open();
+        if menu_was_open {
+            self.close_menu();
+        }
+        if let Some(n) = self.workspace_at(x, y) {
+            if n != self.workspace {
+                self.switch_workspace(n);
+            }
+            return;
+        }
+        if let Some(id) = self.taskbar_at(x, y) {
+            if let Some(m) = self.model(id) {
+                let name = m.kind.name();
+                if self.desktop.raise_window(id) {
+                    crate::dlog!("DESKTOP-RAISE name={} id={} via=taskbar", name, id);
+                }
+            }
+        }
+    }
+
     fn handle(&mut self, ev: Event) {
         match ev {
             Event::Output { width, height } => {
-                // No output hotplug/scale in M1; record and keep the layers
-                // at their initial size.
                 crate::dlog!("DESKTOP-OUTPUT-CHANGE {}x{} (ignored)", width, height);
             }
             Event::PointerEnter { window, x, y } => {
                 if let Some(id) = window {
                     if let Some(m) = self.model(id) {
-                        crate::dlog!("DESKTOP-POINTER-ENTER name={} x={} y={}", m.kind.name(), x, y);
+                        crate::dlog!(
+                            "DESKTOP-POINTER-ENTER name={} x={} y={}",
+                            m.kind.name(),
+                            x,
+                            y
+                        );
                     }
                 }
             }
             Event::PanelButton { x, y, pressed } => {
-                if !pressed {
-                    return;
+                if pressed {
+                    self.handle_panel(x, y);
                 }
-                if LAUNCHER.contains(x, y) {
-                    self.toggle_menu();
+            }
+            Event::DockButton { x, y, pressed } => {
+                if !pressed {
                     return;
                 }
                 if self.desktop.menu_open() {
                     self.close_menu();
                 }
-                if let Some(id) = self.taskbar_at(x, y) {
-                    if let Some(m) = self.model(id) {
-                        let name = m.kind.name();
-                        if self.desktop.raise_window(id) {
-                            crate::dlog!("DESKTOP-RAISE name={} id={} via=taskbar", name, id);
-                        }
-                    }
+                if let Some(kind) = self.dock_at(x, y) {
+                    crate::dlog!("DESKTOP-DOCK-CLICK name={}", kind.name());
+                    self.activate_model(kind);
                 }
             }
             Event::MenuButton { x, y, pressed } => {
@@ -695,7 +1391,7 @@ impl Shell {
                 if let Some(kind) = self.menu_item_at(x, y) {
                     crate::dlog!("DESKTOP-MENU-CLICK item={}", kind.name());
                     self.close_menu();
-                    self.open_model(kind);
+                    self.activate_model(kind);
                 }
             }
             Event::BackgroundButton { pressed, .. } => {
@@ -717,37 +1413,69 @@ impl Shell {
                 }
                 let ctrl = mods & MOD_CTRL != 0;
                 let alt = mods & MOD_ALT != 0;
-                let meta = mods & 64 != 0;
-                if key == KEY_F1 && !ctrl && !alt {
+                let meta = mods & MOD_META != 0;
+                if key == KEY_F1 && !ctrl && !alt && !meta {
                     self.toggle_menu();
                     return;
                 }
-                if key == KEY_ESC {
+                if key == KEY_ESC && !ctrl && !alt && !meta {
                     self.close_menu();
                     return;
                 }
                 if meta && !ctrl {
+                    // Super+1..5 select a workspace.  Unlike app shortcuts
+                    // these do not open a window.
+                    if (2..=6).contains(&key) {
+                        let n = (key - 1) as u8;
+                        self.switch_workspace(n);
+                        crate::dlog!(
+                            "DESKTOP-SHORTCUT key=meta-{} action=workspace n={}",
+                            n,
+                            n
+                        );
+                        return;
+                    }
                     match key {
-                        2 => {
+                        KEY_C => {
                             self.close_menu();
-                            self.open_model(Kind::Clock);
-                            crate::dlog!("DESKTOP-SHORTCUT key=meta-1 action=clock");
+                            self.activate_model(Kind::Clock);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-c action=clock");
                             return;
                         }
-                        3 => {
+                        KEY_T | KEY_ENTER => {
                             self.close_menu();
-                            self.open_model(Kind::Text);
-                            crate::dlog!("DESKTOP-SHORTCUT key=meta-2 action=text");
+                            self.activate_model(Kind::Text);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-return action=text");
                             return;
                         }
-                        4 => {
+                        KEY_A => {
                             self.close_menu();
-                            self.open_model(Kind::About);
-                            crate::dlog!("DESKTOP-SHORTCUT key=meta-3 action=about");
+                            self.activate_model(Kind::About);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-a action=about");
+                            return;
+                        }
+                        KEY_S => {
+                            self.close_menu();
+                            self.activate_model(Kind::System);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-s action=system");
+                            return;
+                        }
+                        KEY_SLASH => {
+                            self.close_menu();
+                            self.activate_model(Kind::Cheats);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-slash action=cheats");
+                            return;
+                        }
+                        KEY_SPACE => {
+                            self.toggle_menu();
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-space action=launcher");
                             return;
                         }
                         KEY_W => {
-                            if let Some(id) = self.desktop.focused_window() {
+                            if let Some(id) = self
+                                .focused_visible_model()
+                                .map(|m| m.id)
+                            {
                                 self.close_model(id);
                                 crate::dlog!("DESKTOP-SHORTCUT key=meta-w action=close");
                             }
@@ -765,9 +1493,12 @@ impl Shell {
                             return;
                         }
                         KEY_M => {
-                            if let Some(id) = self.desktop.focused_window() {
+                            if let Some(id) = self.focused_visible_model().map(|m| m.id) {
                                 if self.desktop.toggle_maximize(id) {
-                                    crate::dlog!("DESKTOP-SHORTCUT key=meta-m action=maximize id={}", id);
+                                    crate::dlog!(
+                                        "DESKTOP-SHORTCUT key=meta-m action=maximize id={}",
+                                        id
+                                    );
                                 }
                             }
                             return;
@@ -775,13 +1506,12 @@ impl Shell {
                         _ => {}
                     }
                 }
-                if let Some(id) = self.desktop.focused_window() {
+                if let Some(id) = self.focused_visible_model().map(|m| m.id) {
                     if let Some(model) = self.model(id) {
                         if model.kind == Kind::Text && !ctrl && !alt && !meta {
                             let handled = match key {
                                 KEY_ENTER => self.text_enter(id),
                                 KEY_BACKSPACE => self.text_backspace(id),
-                                KEY_SPACE => self.text_key(id, key, mods),
                                 _ => self.text_key(id, key, mods),
                             };
                             if handled {
@@ -792,14 +1522,27 @@ impl Shell {
                 }
             }
             Event::Focus { window } => {
-                self.render_panel();
-                let ids: Vec<usize> = self.models.iter().map(|m| m.id).collect();
-                for id in ids {
-                    self.render_window(id);
-                }
+                // Focus changes often arrive as an enter/leave burst (for
+                // example remapping several workspace windows).  Mark the
+                // view dirty and render once after the whole event batch so
+                // an intermediate inactive titlebar cannot overwrite the
+                // final focused one.
+                self.focus_dirty = true;
                 if let Some(id) = window {
-                    if let Some(m) = self.model(id) {
-                        crate::dlog!("DESKTOP-FOCUS name={} id={}", m.kind.name(), id);
+                    // Only a mapped window on the current workspace counts as
+                    // the restore focus target.  Unmap/focus bursts can name
+                    // a hidden surface; remembering that would make the next
+                    // workspace switch raise the wrong window.
+                    let ws_match = self
+                        .model(id)
+                        .map(|m| m.workspace == self.workspace)
+                        .unwrap_or(false);
+                    let name = self.model(id).map(|m| m.kind.name());
+                    if ws_match && self.desktop.window_mapped(id) {
+                        self.last_focus = Some(id);
+                    }
+                    if let Some(name) = name {
+                        crate::dlog!("DESKTOP-FOCUS name={} id={}", name, id);
                     }
                 } else {
                     crate::dlog!("DESKTOP-FOCUS name=none");
@@ -814,6 +1557,14 @@ impl Shell {
                 if self.desktop.resize_window(window, width, height) {
                     self.render_window(window);
                     self.render_panel();
+                }
+            }
+            Event::Maximize { window } => {
+                if let Some(m) = self.model(window) {
+                    let name = m.kind.name();
+                    if self.desktop.toggle_maximize(window) {
+                        crate::dlog!("DESKTOP-MAXIMIZE name={} via=button id={}", name, window);
+                    }
                 }
             }
             Event::Close { window } => {
@@ -837,33 +1588,61 @@ impl Shell {
         }
     }
 
+    fn render_visible(&mut self, id: usize) {
+        let active = self
+            .model(id)
+            .map(|m| m.workspace == self.workspace)
+            .unwrap_or(false);
+        if active && self.desktop.window_mapped(id) {
+            self.render_window(id);
+        }
+    }
+
+    fn flush_focus(&mut self) {
+        if !self.focus_dirty {
+            return;
+        }
+        self.focus_dirty = false;
+        self.render_panel();
+        self.render_dock();
+        let ids: Vec<usize> = self.models.iter().map(|m| m.id).collect();
+        for id in ids {
+            self.render_visible(id);
+        }
+        let focus = self
+            .desktop
+            .focused_window()
+            .and_then(|id| self.model(id))
+            .map(|m| m.kind.name())
+            .unwrap_or("none");
+        crate::dlog!("DESKTOP-FOCUS-FLUSH name={}", focus);
+    }
+
     fn tick(&mut self, force: bool) {
         let now = (crate::uptime() / 1000) as u64;
         let (clock, _) = clock_parts();
         if force || clock != self.last_clock {
             self.last_clock = clock;
             self.render_panel();
+            self.render_dock();
             let ids: Vec<(usize, Kind)> =
                 self.models.iter().map(|m| (m.id, m.kind)).collect();
             for (id, kind) in ids {
-                if kind == Kind::Clock || kind == Kind::About {
-                    self.render_window(id);
+                if kind == Kind::Clock || kind == Kind::About || kind == Kind::System {
+                    self.render_visible(id);
                 }
             }
         }
         if force || now != self.last_uptime_s {
             self.last_uptime_s = now;
-            if let Some(model) = self.model_for_kind(Kind::About) {
+            if let Some(model) = self.model_for_kind(Kind::System) {
                 let id = model.id;
-                self.render_window(id);
+                self.render_visible(id);
             }
         }
     }
 
     fn self_test(&mut self) -> i32 {
-        // Wait until every window has received its first wl_buffer.release,
-        // which proves the compositor consumed a shm buffer.  The headless
-        // compositor path still releases buffers (there is no scanout).
         let deadline = (crate::uptime() + 8000) as u64;
         loop {
             let done = self
@@ -895,11 +1674,16 @@ impl Shell {
             for ev in evs {
                 self.handle(ev);
             }
+            self.flush_focus();
         }
         let (wins, bg, panel) = self.desktop.layering_stats();
         crate::dlog!(
-            "DESKTOP-SELFTEST-OK windows={} background={} panel={} abi=native",
-            wins, bg, panel
+            "DESKTOP-SELFTEST-OK windows={} background={} panel={} dock={} theme={} abi=native",
+            wins,
+            bg,
+            panel,
+            self.desktop.has_dock() as u8,
+            theme::NAME
         );
         self.desktop.quit();
         0
@@ -924,6 +1708,7 @@ impl Shell {
             if self.quit {
                 break;
             }
+            self.flush_focus();
             self.tick(false);
         }
         self.desktop.quit();
@@ -933,54 +1718,71 @@ impl Shell {
 }
 
 // ---------------------------------------------------------------------------
-// wallpaper / panel content
+// wallpaper
 // ---------------------------------------------------------------------------
 
 fn draw_wallpaper(desktop: &mut Desktop) {
     let width = desktop.width;
     let height = desktop.height;
     desktop.render_background(|c| {
-        // Vertical two-colour gradient with a subtle iron grid.  This is the
-        // wallpaper layer itself, not the compositor's fallback background.
-        for y in 0..height {
-            let t = (y * 255 / height.max(1)) as u32;
-            let r = 10 + t * 10 / 255;
-            let g = 16 + t * 16 / 255;
-            let b = 30 + t * 22 / 255;
-            let base = (r << 16) | (g << 8) | b;
-            c.fill(Rect::new(0, y, width, 1), base);
-        }
-        let mut x = 0;
-        while x < width {
-            c.fill(Rect::new(x, 0, 1, height), 0x1b2740);
-            x += 64;
-        }
-        let mut y = 32;
-        while y < height {
-            c.fill(Rect::new(0, y, width, 1), 0x1a2438);
-            y += 64;
-        }
-        // A large, low-contrast wordmark and an amber horizon line.
-        c.text(
-            width / 2 - Canvas::text_width("FERRUM", 3) / 2,
-            height / 2 - 60,
-            "FERRUM",
-            0x2b3e60,
-            3,
+        c.fill_vgradient(
+            Rect::new(0, 0, width, height),
+            0x080b13,
+            0x121828,
         );
-        c.text_centered(
-            width / 2,
-            height / 2 + 10,
-            "native ABI  |  wl_shm  |  xdg-shell",
-            0x4b5f83,
+        // Aurora glows: blue from upper-left, lavender from the lower-right,
+        // a faint cyan wash at the top.  Integer falloff, no GPU shader.
+        widgets::glow(c, width * 24 / 100, height * 34 / 100, 360, color::ACCENT, 40);
+        widgets::glow(c, width * 78 / 100, height * 64 / 100, 420, color::LAVENDER, 28);
+        widgets::glow(c, width * 58 / 100, height * 12 / 100, 250, color::CYAN, 18);
+        // Very low-contrast dot matrix, offset per row so it does not look
+        // like a debug grid.
+        let mut y = 40;
+        let mut row = 0;
+        while y < height - DOCK_H {
+            let mut x = 24 + (row % 2) * 16;
+            while x < width {
+                c.fill(Rect::new(x, y, 1, 1), 0x1a2338);
+                c.fill(Rect::new(x + 1, y, 1, 1), 0x101724);
+                x += 48;
+            }
+            y += 40;
+            row += 1;
+        }
+        // A large thin ring gives the wallpaper depth behind floating windows.
+        c.ring(width * 74 / 100, height * 44 / 100, 188, 1, 0x1c2741);
+        c.ring(width * 74 / 100, height * 44 / 100, 189, 1, 0x101828);
+        c.ring(width * 20 / 100, height * 70 / 100, 96, 1, 0x1a2440);
+        // Wordmark, intentionally low contrast.
+        let word = "FERRUM";
+        let ww = Canvas::text_width(word, theme::type_scale::DISPLAY + 1);
+        c.text(
+            width / 2 - ww / 2,
+            height * 26 / 100,
+            word,
+            0x202b46,
+            theme::type_scale::DISPLAY + 1,
+        );
+        let sub = "N O C T U R N E";
+        let sw = Canvas::text_width(sub, 1);
+        c.text(
+            width / 2 - sw / 2,
+            height * 26 / 100 + 64,
+            sub,
+            0x2d3a5c,
             1,
         );
-        c.fill(Rect::new(0, height - 56, width, 2), theme::ACCENT);
-        c.fill(Rect::new(0, height - 54, width, 1), 0x6c4f22);
+        // Thin accent horizon above the dock.
+        c.fill(Rect::new(0, height - DOCK_H - 26, width, 1), 0x1b2844);
+        c.fill(Rect::new(width / 2 - 90, height - DOCK_H - 27, 180, 2), color::ACCENT_DIM);
+        c.fill_vgradient(
+            Rect::new(0, height - DOCK_H - 24, width, DOCK_H + 24),
+            0x0a0d15,
+            0x070910,
+        );
     });
 }
 
-// `TITLE_H` is re-exported for the test/doc layout contract.
 pub const WINDOW_TITLE_H: i32 = TITLE_H;
 
 pub fn run(path: &[u8], self_test: bool) -> i32 {
