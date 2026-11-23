@@ -21,9 +21,11 @@ Extended attributes are now stored end to end: tree 4 value records carry a
 versioned FFX1 header and an inner CRC32C, the VFS has get/set/list/remove
 entry points, and Linux xattr syscalls 188..199 are wired.  The Linux
 `system.posix_acl_access`/`default` payloads are validated, access ACLs update
-the inode mode class, default ACLs are inherited on create/mkdir, and a chmod
-updates an attached access ACL in the same COW transaction.  ACL *permission
-enforcement* on every open is still partial; see "ACLs and xattrs" below.
+the inode mode class, default ACLs are inherited on create/mkdir, a chmod
+updates an attached access ACL in the same COW transaction, and the VFS
+enforces access ACLs (named users/groups/mask/other and directory search) with
+a lock-safe per-node cache.  Linux `xattrat` 463..466 is wired.  Quotas and
+LSM labels remain absent; see "ACLs and xattrs" below.
 
 Still absent: rollback/writable snapshots, host snapshot creation and host
 write-back of snapshot volumes, quota enforcement, fallocate block
@@ -250,9 +252,14 @@ and that the inode exists.
   `chmod` rewrites the access ACL's user/mask/other entries in the same COW
   transaction; setting a default ACL requires a directory.  `create`/`mkdir`
   read the parent default ACL, clamp the requested mode, store the child's
-  access ACL and (for a directory) copy the default ACL.  ACL **permission
-  evaluation on open** remains mode-class based; named users/groups are stored
-  and returned but not consulted by every VFS check yet.
+  access ACL and (for a directory) copy the default ACL.  The VFS evaluates
+  `system.posix_acl_access` for open/read/write/execute and directory search
+  through a per-`Node` cache; named users, named groups, the mask and other
+  are consulted, and mode bits are used only when no ACL exists.  The cache is
+  invalidated on chmod/chown/xattr changes across hard-link aliases; a corrupt
+  ACL denies rather than falling back.  Linux `xattrat` syscalls 463..466
+  (`setxattrat`/`getxattrat`/`listxattrat`/`removexattrat`) support dirfd,
+  `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` with the 16-byte `xattr_args`.
 
 ## Persistent snapshots (M2)
 
@@ -475,11 +482,17 @@ A38 USB storage, GPT and RTC/NTP):
   and `system.posix_acl_default` use the Linux v2 encoding; access ACLs update
   the mode class, chmod rewrites the access ACL in the same transaction, and
   create/mkdir apply a parent default ACL (requested mode clamps the ACL, and a
-  new directory also inherits the default ACL).  **Gap:** open/read/write
-  permission checks still evaluate the mode class only; a named-user/
-  named-group ACL is stored and mode-synced but not consulted for every
-  operation.  `trusted`/`security` are root-only and non-ACL `system` names are
-  root-only for writes.  Quotas are not enforced.  Classic DAC permissions are:
+  new directory also inherits the default ACL).  `system.posix_acl_access` is
+  enforced by the VFS permission path (open/read/write/execute and directory
+  search): a per-`Node` ACL cache is loaded lazily under the mount lock, then
+  `PosixAcl::permits` evaluates named-user/named-group/mask/other; mode bits
+  remain the fallback when no ACL exists.  The cache is invalidated by
+  chmod/chown and xattr changes for every hard-link alias, and a corrupt ACL
+  fails closed rather than silently granting mode-class access.  `chmod`
+  assigns the owner/mask/other classes (Linux `posix_acl_chmod`), so 0600 then
+  0644 revokes and restores a named-user mask grant.  `trusted`/`security` are
+  root-only and non-ACL `system` names are root-only for writes.  Quotas and
+  LSM labels are not enforced.  Classic DAC permissions are:
   inode `mode`/`uid`/`gid` are stored by the A28 inode codec, returned by
   `stat`, checked by the VFS and updated by `chmod`/`chown` through the COW
   writer.  The 16-group supplementary list and setuid transition rules are

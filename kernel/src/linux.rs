@@ -5417,6 +5417,186 @@ fn sys_fremovexattr(r: &LinuxRegs) -> i64 {
     }
 }
 
+/// `xattr_args` from Linux 6.13: the 6-argument syscall passes the value
+/// pointer, size and XATTR_* flags through one extensible structure.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XattrArgs {
+    value: u64,
+    size: u32,
+    flags: u32,
+}
+
+const XATTR_ARGS_SIZE: u64 = core::mem::size_of::<XattrArgs>() as u64;
+
+unsafe fn xattr_path_index_at(
+    pml4: u64,
+    dirfd: i32,
+    ptr: u64,
+    at_flags: u64,
+) -> Result<u16, i64> {
+    if at_flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(EINVAL as i64);
+    }
+    let mut probe = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = read_cstr(pml4, ptr, &mut probe).map_err(|e| e as i64)?;
+    if n == 0 {
+        if at_flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT as i64);
+        }
+        if dirfd == AT_FDCWD {
+            return Err(EBADF as i64);
+        }
+        return xattr_fd(dirfd);
+    }
+    let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
+    let n = read_at_path(pml4, dirfd, ptr, &mut raw)?;
+    let Ok(path) = core::str::from_utf8(path_str(&raw, n)) else {
+        return Err(EINVAL as i64);
+    };
+    let r = if at_flags & AT_SYMLINK_NOFOLLOW != 0 {
+        crate::vfs::lookup_nofollow_result(path)
+    } else {
+        crate::vfs::lookup_result(path)
+    };
+    r.map_err(|e| crate::mount::errno(e))
+}
+
+unsafe fn read_xattr_args(pml4: u64, ptr: u64, size: u64) -> Result<XattrArgs, i64> {
+    if size != XATTR_ARGS_SIZE {
+        return Err(EINVAL as i64);
+    }
+    let mut raw = [0u8; core::mem::size_of::<XattrArgs>()];
+    copy_from_user(pml4, ptr, &mut raw).map_err(|e| e as i64)?;
+    Ok(XattrArgs {
+        value: u64::from_ne_bytes(raw[0..8].try_into().unwrap()),
+        size: u32::from_ne_bytes(raw[8..12].try_into().unwrap()),
+        flags: u32::from_ne_bytes(raw[12..16].try_into().unwrap()),
+    })
+}
+
+fn sys_setxattrat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let at_flags = r.rdx;
+    let idx = match unsafe { xattr_path_index_at(pml4, r.rdi as i32, r.rsi, at_flags) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let args = match unsafe { read_xattr_args(pml4, r.r8, r.r9) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let (value, value_len) = match unsafe {
+        xattr_read_value(pml4, args.value, args.size as u64)
+    } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_set(idx, &name[..name_len], &value[..value_len], args.flags) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
+fn sys_getxattrat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index_at(pml4, r.rdi as i32, r.rsi, r.rdx) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let args = match unsafe { read_xattr_args(pml4, r.r8, r.r9) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    if args.flags != 0 {
+        return EINVAL as i64;
+    }
+    let mut value = [0u8; XATTR_VALUE_MAX];
+    let n = match crate::vfs::xattr_get(idx, &name[..name_len], &mut value) {
+        Ok(Some(n)) => n,
+        Ok(None) => return ENODATA as i64,
+        Err(e) => return xattr_errno(e),
+    };
+    if args.size == 0 {
+        return n as i64;
+    }
+    if (args.size as usize) < n {
+        return ERANGE as i64;
+    }
+    if unsafe { write_user(pml4, args.value, &value[..n]) }.is_err() {
+        return EFAULT as i64;
+    }
+    n as i64
+}
+
+fn listxattr_idx(pml4: u64, idx: u16, list_ptr: u64, size: usize) -> i64 {
+    let mut total = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        total = total.saturating_add(full.len() + 1);
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    if size == 0 {
+        return total as i64;
+    }
+    if size < total {
+        return ERANGE as i64;
+    }
+    let mut out = match try_zeroed_vec(total) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let mut off = 0usize;
+    if let Err(e) = crate::vfs::xattr_list(idx, &mut |full, _| {
+        if off + full.len() + 1 > out.len() {
+            return Err(crate::mount::Error::NoSpace);
+        }
+        out[off..off + full.len()].copy_from_slice(full);
+        off += full.len() + 1;
+        Ok(())
+    }) {
+        return xattr_errno(e);
+    }
+    if unsafe { write_user(pml4, list_ptr, &out[..off]) }.is_err() {
+        return EFAULT as i64;
+    }
+    off as i64
+}
+
+fn sys_listxattrat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index_at(pml4, r.rdi as i32, r.rsi, r.rdx) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    listxattr_idx(pml4, idx, r.r10, r.r8 as usize)
+}
+
+fn sys_removexattrat(r: &LinuxRegs) -> i64 {
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let idx = match unsafe { xattr_path_index_at(pml4, r.rdi as i32, r.rsi, r.rdx) } {
+        Ok(idx) => idx,
+        Err(e) => return e,
+    };
+    let (name, name_len) = match unsafe { xattr_name(pml4, r.r10) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match crate::vfs::xattr_remove(idx, &name[..name_len]) {
+        Ok(()) => 0,
+        Err(e) => xattr_errno(e),
+    }
+}
+
 fn sys_chmod(r: &LinuxRegs) -> i64 {
     let pml4 = unsafe { (*sched::current()).pml4 };
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
@@ -15958,6 +16138,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         262 => sys_fstatat(regs),
         268 => sys_fchmodat(regs),
         452 => sys_fchmodat2(regs),
+        463 => sys_setxattrat(regs),
+        464 => sys_getxattrat(regs),
+        465 => sys_listxattrat(regs),
+        466 => sys_removexattrat(regs),
         288 => sys_accept4(regs),
         293 => sys_pipe2(regs),
         302 => sys_prlimit64(regs),

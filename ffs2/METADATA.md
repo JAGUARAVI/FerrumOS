@@ -5,8 +5,9 @@ persists xattrs and Linux POSIX ACLs.** `FORMAT.md` defines tree 4's `FFX1`
 value record; trees 9/10 remain format-reserved.  `ffs2_core::metadata` remains
 an opt-in read-only view, while `Volume`, `ffs2-read`, `ffs2-write` and
 `fsck.ffs2` validate tree 4 when present.  The kernel VFS exposes xattr
-get/list/set/remove and Linux syscalls 188..199; see `docs/FFS2_KERNEL.md` for
-the exact ACL enforcement gap.
+get/list/set/remove, Linux syscalls 188..199 and xattrat 463..466, and enforces
+`system.posix_acl_access` for open/read/write/execute and directory search;
+see `docs/FFS2_KERNEL.md` for the remaining quota/LSM gaps.
 
 The new code lives in:
 
@@ -254,8 +255,8 @@ cleanup.
 | immutable/append-only | flags | write/unlink/truncate policy | **no** |
 | DAC owner/group/other | mode | 0755/0644, root, groups | **no** |
 | directory search/sticky | mode | search/create/unlink/rename | **no** |
-| xattr tree + namespaces | `FFX1` record + CRC32C | host + kernel get/list/set/remove, syscalls 188..199 | **yes** |
-| access ACL | Linux v2 | encode/decode/evaluate, mode sync | **storage + mode** |
+| xattr tree + namespaces | `FFX1` record + CRC32C | host + kernel get/list/set/remove, syscalls 188..199 + xattrat 463..466 | **yes** |
+| access ACL | Linux v2 | encode/decode/evaluate, mode sync, VFS permits cache | **yes** |
 | default ACL | Linux v2 | inheritance on create/mkdir | **storage + create** |
 | quotas (bytes/inodes/grace) | 64-byte record | accounting tests | **no allocator hook** |
 | project IDs | inode field | quota subject test | **no** |
@@ -263,20 +264,14 @@ cleanup.
 | snapshots/reflink/GC | record/model | see `SNAPSHOTS.md` | **no** |
 | compression/encryption/casefold | flags | refused | refused |
 
-## 8. What the kernel/VFS still needs
+## 8. Remaining VFS/kernel work
 
-1. A `Stat`/`Node` ABI that carries mode/uid/gid/nlink/project_id and all four
-   nanosecond timestamps; task credentials injected into every operation.
-2. Open/read/write/truncate/link/unlink/rename/chmod/chown paths that call the
-   `perm` helpers, including the sticky and immutable/append-only rules.
-3. ACL loading on open and on mode changes, default ACL application on
-   create/mkdir, and atomic ACL+mode commits.
-4. xattr syscalls and a namespace policy (at minimum root-only
-   `trusted`/`security`, DAC-write `user`).
-5. Quota mount options, reservation-before-write, and project-ID inheritance.
-6. Optional-tree read support in the kernel mount (or a deliberate read-only
-   fallback), plus fsck passes for xattr/ACL/quota/orphan/snapshot trees.
-7. Mount options `ro`, `relatime`/`noatime`/`strictatime`, `usrquota`/`grpquota`/
+1. Quota mount options, reservation-before-write, and project-ID inheritance.
+2. LSM/security-label policy; `trusted`/`security` currently use root-only
+   checks.
+3. Immutable/append-only inode-flag enforcement in the VFS.
+4. Mount options `relatime`/`noatime`/`strictatime`, `usrquota`/`grpquota`/
    `prjquota`, and `snapshot=`.
-8. The COW/write transaction layer. Until it lands, every feature above is a
+5. Per-block generation reclamation, kernel fsck repair and orphan cleanup.
+6. The COW/write transaction layer. Until it lands, every feature above is a
    host codec/policy model, not a mounted filesystem claim.
