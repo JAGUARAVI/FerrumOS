@@ -11,6 +11,18 @@
 
 SHELL := /bin/bash
 
+# ---- test acceleration ---------------------------------------------------
+# Test workdirs hold 384-512 MiB sparse images; /dev/shm keeps them off the
+# nearly-full root filesystem.  Every test still runs and still boots.
+TEST_TMPDIR     ?= /dev/shm
+export TMPDIR   := $(TEST_TMPDIR)
+QEMU_SLOT_DIR   ?= /tmp/ferrum-qemu-slots
+export QEMU_SLOT_DIR
+# Admit at most nproc QEMU guests at once.  Ten single-vCPU TCG guests on a
+# four-vCPU host starve each other and turn into serial timeouts; queuing them
+# lowers total wall time without dropping a test.  QEMU_SLOTS overrides.
+export PATH := $(CURDIR)/tools/qemu-slots:$(PATH)
+
 # ---- configuration -------------------------------------------------------
 BUILD        := build
 KERNEL_DIR   := kernel
