@@ -127,20 +127,84 @@ and is not scheduled.
 - **Not yet:** GPU-accelerated Vulkan.  It needs a Venus-capable host
   (QEMU/virglrenderer) or a native hardware driver; neither is present.
 
-## 7. First concrete task
+## 7. V0 implementation
 
-1. `compat/vulkan/stage.sh`: stage `libvulkan.so.1`, `libvulkan_lvp.so`,
-   `lvp_icd.json` (guest paths) and the `ldd` closure under `/disk/vulkan`.
-2. `tests/vulkan/vkprobe.c`: the instance/device enumeration probe, built
-   dynamically for the Linux ABI.
-3. `tests/vulkan/vk_test.py`: boot BIOS, run
-   `LD_LIBRARY_PATH=/disk/vulkan/lib VK_ICD_FILENAMES=/disk/vulkan/lvp_icd.json /disk/vulkan/vkprobe`,
-   require `devices=1` and `llvmpipe`, and a clean exit.
-4. Only then add the compute shader and the byte comparison.
+V0 is now implemented (the guest gate is the remaining evidence):
 
-## 8. Non-claims
+| Artifact | Purpose |
+|---|---|
+| `compat/vulkan/stage.py` (wrapper `stage.sh`) | resolves the real `ldd` closure of `libvulkan.so.1` + `libvulkan_lvp.so`, copies it under SONAME names into a cached stage tree, rewrites `lvp_icd.json` to guest paths, builds the probe |
+| `tests/vulkan/vkprobe.c` | dynamic Linux-ABI probe: loader version, instance, physical-device enumeration, name/type/API markers |
+| `tests/vulkan/vk_test.py` | creates a dedicated 512 MiB FerrumFS2 `/disk` from the stage tree, wraps it into `build/vulkan-bios.img`, boots BIOS, runs `linux-dyn /disk/bin/vkprobe`, asserts the markers and clean exit |
+| `make test-vulkan` | the gate |
+
+Guest layout (the stage tree maps 1:1 onto `/disk`):
+
+```
+/disk/bin/vkprobe
+/disk/lib/libc.so.6
+/disk/lib64/ld-linux-x86-64.so.2
+/disk/usr/lib/x86_64-linux-gnu/<loader + lavapipe + SONAME closure>
+/disk/vulkan/lvp_icd.json
+/disk/usr/share/vulkan/icd.d/lvp_icd.json
+```
+
+The probe sets `VK_DRIVER_FILES`/`VK_ICD_FILENAMES` itself, so the gate does
+not depend on guest shell environment support.  The image is cached by a hash
+of the closure metadata, probe source, ICD manifest and compiler version; the
+190.2 MiB stage is 33 libraries.
+
+Host-side validation (not guest evidence): running the staged loader and probe
+against the host ICD prints `VK-PROBE-LOADER 1.3.275`,
+`VK-PROBE-DEVICES count=1 result=0`, `name="llvmpipe (LLVM 20.1.2, 256 bits)"`,
+`api=1.4.318`, `type=CPU` and exits 0.
+
+The guest gate requires exactly that enumeration inside FerrumOS, with the
+kernel reporting `linux-dyn: pid N exited (0)`.  Until that log exists, V0 is
+**not** passed.
+
+**Measured load cost (2026-11-23):** the first guest run read 127 MiB of the
+137 MiB closure in about 20 minutes (~100 KiB/s) on the single-word ATA PIO
+path, before relocation processing.  The `atafast` branch replaces the 256
+port instructions per sector with `rep insw/outsw`; `tests/vulkan/vk_test.py`
+honours `FERRUM_VULKAN_KERNEL=<path>` so the same guest image can be A/B-tested
+against that kernel.  The default probe timeout is 3600 s and the gate writes
+its transcript even on failure.
+
+## 8. V1 (headless compute): implemented, host-blocked
+
+V1 is implemented but **not passed**:
+
+| Artifact | Purpose |
+|---|---|
+| `tests/vulkan/spirv_compute.py` | checked-in SPIR-V 1.0 assembler (no host glslang needed); `spirv-val` clean |
+| `tests/vulkan/vkcompute.c` | instance/device/queue, host-visible storage buffer, descriptor set, compute pipeline, two dispatches, fence, exact u32 verification |
+| `tests/vulkan/vk_test.py --compute` | V1 gate (same staged image as V0) |
+| `make test-vulkan-compute` | the gate |
+
+The probe checks two patterns (`i * 2654435761 + seed`) and that the second
+32-invocation dispatch leaves words 32..63 of the first pattern unchanged.
+
+**Host-side blocker (2026-11-23):** lavapipe 25.2.8 / LLVM 20.1.2 crashes in a
+JIT worker thread on the first dispatch with a write fault at a page
+boundary.  Reproduced with our validated module, a
+`glslangValidator`-generated reference module, and the trivial
+`data[gl_global_invocation_id.x] = 7u` shader.  `LP_NUM_THREADS=0/1`,
+`LP_NATIVE_VECTOR_WIDTH=64/128`, `LP_DEBUG=nopt`, a disabled Mesa shader
+cache and unmapping the buffer during dispatch do not change it.  Instance,
+device, buffer, shader module and compute pipeline creation all succeed; the
+fault occurs at the first fence wait.  SwiftShader is not installed and the
+Ubuntu archive used here has no package for it.
+
+Therefore the V1 guest gate is **not run/claimed** until a working software
+ICD is available.  Smallest next step: stage SwiftShader (or a newer/older
+Mesa lavapipe) and rerun `make test-vulkan-compute`.  The guest itself does not
+need a kernel change for V1.
+
+## 9. Non-claims
 
 This document does not claim Vulkan support, GPU acceleration, Vulkan CTS
 conformance, hardware validation, a Vulkan window, Firefox/WebKit GPU use, or
 that lavapipe is a hardware driver.  Lavapipe is a CPU implementation; it is
 useful for API/loader/WSI bring-up and correctness tests, not performance.
+

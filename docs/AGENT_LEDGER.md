@@ -220,29 +220,45 @@ reports but are part of the verified baseline.
 - **Wayland:** A22’s Unix/memfd/PTY is the foundation; DRM/evdev/EGL/GTK and
   a compositor are still missing.
 
-## Merge queue (2026-11-23, main `2c0097d9`)
+## Merge queue (2026-11-23, main `7d87ab15`)
 
-1. Restore a green current main: `make test` 36/36 BIOS+UEFI,
-   `make test-desktop` with a saved `termok` row, `make test-linux`, `make verify`.
-2. `perf2`: rebased clean; run `test-abi-perf`, `test-nativeapi`,
-   `test-nativeabi`, `test`, `verify`, then merge.
-3. `ffs2only`: `test-fs` (mount/FAT and links already PASS), `test-largefile`
-   300 MiB COW, `test-ffs2`; then merge.
-4. `adminabi` and `fileabi`: rebase onto current main, `test-linux` PASS and
-   regenerated matrix; then merge.
-5. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
+1. Current main: `make test` **36/36 BIOS+UEFI** and `verify` **21/21 both**
+   PASS on `6815c895`; `test-desktop` PASS with a saved `termok` row.
+   `test-shelljobs`/`test-linux` must be rerun once host load drops; their last
+   attempt died at QEMU launch (`serial socket did not appear`), not on a
+   kernel assertion.
+2. `perf2`: rebased clean; `test-nativeapi`, `test-nativeabi`, `test` and
+   `verify` PASS; `test-abi-perf` needs a dedicated-slot rerun (it timed out
+   at the abi-probe command under load).
+3. `ffs2only`: mount/FAT and links PASS. `test-largefile` postconditions all
+   pass (300 MiB file, host SHA-256, snapshot COW, free reclamation) but the
+   harness lost the `LARGEFILE WRITE ok` marker and the child-exit line; treat
+   as a capture bug to fix/re-run, not a data failure. Then full `test-fs`
+   and `test-ffs2`.
+4. `adminabi`: rebased onto `6815c895` cleanly (A123 IPC + admin blocks both
+   kept, matrix regenerated); `test-linux` + matrix check next.
+5. `fileabi`: rebase aborted because `getdents`/AIO hunks are semantic, not
+   additive. Resolve on a dedicated pass, then `test-linux`.
+6. Vulkan: V0 (loader + lavapipe enumeration) implemented and its guest gate
+   is running; V1 (headless compute) is implemented but the host lavapipe
+   compute path crashes in JIT on dispatch, so V1 is not claimed. See
+   `docs/VULKAN.md`.
+7. `wayland2` (popup probe currently fails), `userland2` (pkg gate),
    `logind` (svcd gate), `storagefix` (fs gate) as their gates turn green.
-6. Firefox headless/window remains blocked; do not merge as a render claim.
+8. Firefox headless/window remains blocked; do not merge as a render claim.
 
-## Active integration streams (base main `2c0097d9`)
+## Active integration streams (base main `7d87ab15`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | `test-largefile`, full `test-fs`, `test-ffs2` |
-| native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | rebased native/perf/boot gates |
+| FFS1 removal | `ffs2only` / `/tmp/ferrum-ffs2only` | FFS2-only images/tools/kernel | marker-capture fix, `test-largefile`, `test-fs`, `test-ffs2` |
+| native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
-| file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | rebase + `test-linux` |
-| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | rebase + `test-linux` |
+| file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
+| admin/time/mount ABI | `adminabi` / `/tmp/ferrum-adminabi` | Linux ABI | `test-linux` + matrix check |
+| Vulkan API | `main` (uncommitted) / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 guest enumeration; V1 host-blocked |
+| agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
+
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
 | package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | `test-dbus`/svcd |

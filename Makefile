@@ -115,7 +115,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute
 
 # ---- primary targets -----------------------------------------------------
 
@@ -786,6 +786,18 @@ test-ffs2-snap: $(BIOS_IMG) ffs2-tools
 test-largefile: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 >256 MiB file + snapshot COW test (BIOS, TCG)"
 	@set -eu; python3 tests/fs/largefile_test.py
+
+# Vulkan V0: stage the host loader + lavapipe (software Vulkan) closure into a
+# dedicated FFS2 disk and prove loader/ICD discovery + device enumeration under
+# the Linux ABI.  This is API/loader evidence only: no device, queue,
+# swapchain, shader, rendered pixel, GPU or Venus path is claimed.
+test-vulkan: $(BIOS_IMG) ffs2-tools
+	@echo "== Vulkan V0 loader + lavapipe enumeration (BIOS, TCG)"
+	@set -eu; python3 tests/vulkan/vk_test.py
+
+test-vulkan-compute: $(BIOS_IMG) ffs2-tools
+	@echo "== Vulkan V1 headless compute + exact byte check (BIOS, TCG)"
+	@set -eu; python3 tests/vulkan/vk_test.py --compute
 
 test-fs-ahci: $(BIOS_IMG) hostfs
 	@echo "== AHCI/NVMe scratch mount test (q35)"
