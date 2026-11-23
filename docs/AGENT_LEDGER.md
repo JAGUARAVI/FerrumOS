@@ -284,7 +284,7 @@ reports but are part of the verified baseline.
 
 | Wayland popups/touch | `wayland2` / `/tmp/ferrum-wayland2` | compositor protocol | popup `WL-ERROR-OK` |
 | package/shell | `userland2` / `/tmp/ferrum-userland2` | userland completeness | pkg transaction gate |
-| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | `test-dbus`/svcd |
+| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | svcd gate **PASS** (27 markers BIOS+UEFI); `test-dbus` + clean-tree merge pending |
 | storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | `test-fs` |
 
 ## Unclaimed gap list
