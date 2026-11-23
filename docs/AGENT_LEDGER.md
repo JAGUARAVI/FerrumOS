@@ -212,3 +212,18 @@ reports but are part of the verified baseline.
 4. A26 (kernel relocation) — reconcile VMM/PML4/loaders.
 5. A27/A28 (FFS2 host write/permissions/snapshots) as they return.
 6. A21/A23/A18 as they return.
+
+## Active integration streams (base main 7c796f42)
+
+| stream | branch/worktree | scope | next gate |
+|---|---|---|---|
+| Firefox gdk-pixbuf | `browser3` / `/tmp/ferrum-browser3` | compat/firefox, tests/firefox | real Firefox toplevel/title + non-black QMP |
+| Firefox headless virtio | `storagefix` / `/tmp/ferrum-storagefix` | storage completion | decoded PNG on virtio-blk+FFS2 |
+| ACL enforcement | `ffs2xattr` / `/tmp/ferrum-ffs2xattr` | VFS ACL checks | named-user/group allow/deny probes |
+| io_uring | `uring` / `/tmp/ferrum-uring` | Linux ABI | NOP/READV/WRITEV/FSYNC CQEs |
+| process_vm/splice | `linuxio` / `/tmp/ferrum-linuxio` | Linux ABI | byte/errno probes + matrix |
+| vDSO/registered fds | `perf2` / `/tmp/ferrum-perf2` | native ABI perf | same-workload before/after |
+| logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | manager/session/CLI tests |
+| render node/dmabuf | `gpu2` / `/tmp/ferrum-gpu2` | DRM | GEM/PRIME/syncobj probe |
+
+Merge order: storage/browser unblocks → ACL → uring/linuxio → perf2 → logind → gpu2, each after rebased gates and followed by `make test`/`verify`.
