@@ -67,6 +67,13 @@ enum {
     OT_DATA_OFFER,
     OT_SUBCOMPOSITOR,
     OT_SUBSURFACE,
+    OT_XDG_POSITIONER,
+    OT_XDG_POPUP,
+    OT_VIEWPORTER,
+    OT_VIEWPORT,
+    OT_FRACTIONAL_MANAGER,
+    OT_FRACTIONAL,
+    OT_TOUCH,
 };
 
 struct object {
@@ -136,6 +143,35 @@ struct client {
     uint32_t sub_parent_obj, sub_child, sub_child2;
     uint32_t sub_obj, sub_obj2;
     int sub_test;
+
+    /* xdg_popup / xdg_positioner test state. */
+    int popup_test;
+    int popup_stage;
+    int popup_waiting_open;
+    int popup_finished;
+    int popup_configured;
+    int popup_done_seen;
+    int popup_inner_seen;
+    uint32_t popup_parent_xdg;
+    uint32_t popup_surface, popup_xdg, popup_obj, popup_buffer;
+    int popup_cfg_x, popup_cfg_y, popup_cfg_w, popup_cfg_h;
+    uint32_t popup_serial;
+
+    /* input-region inheritance test state. */
+    int region_test;
+    int region_step;
+    uint32_t region_parent, region_child;
+
+    /* wp_viewporter / wp_fractional_scale_v1 test state. */
+    int viewport_test;
+    uint32_t viewporter, viewport, frac_mgr, frac_scale;
+    int frac_scale_seen;
+
+    /* wl_touch honesty test state. */
+    int touch_test;
+    uint32_t touch;
+    int seat_caps;
+    int touch_seen;
 };
 
 struct out {
@@ -368,6 +404,13 @@ static void print_fixed(const char *label, int32_t v) {
     printf("%s=%d.%02d", label, v / 256, abs(v % 256));
 }
 
+static void popup_open_next(struct client *c);
+static void popup_after_done(struct client *c);
+static const char *popup_stage_name(int stage);
+static int popup_stage_count(void);
+static uint32_t popup_stage_color(int stage);
+static void region_on_enter(struct client *c, uint32_t surface);
+
 static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                          const uint8_t *payload, size_t len) {
     struct rd r = { .p = payload, .len = len, .off = 0 };
@@ -429,7 +472,9 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
         break;
     case OT_SEAT:
         if (op == 0 && rd_u32(&r, &a) == 0) {
+            c->seat_caps = (int)a;
             printf("WL-SEAT-CAPS caps=%u\n", a);
+            fflush(stdout);
         } else if (op == 1 && rd_string(&r, s1, sizeof(s1)) == 0) {
             printf("WL-SEAT-NAME name=%s\n", s1);
         }
@@ -466,7 +511,13 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                 print_fixed("x", ia);
                 print_fixed(" y", ib);
                 printf("\n");
-                fflush(stdout);
+                if (c->region_test) {
+                    printf("WL-REGION-ENTER surface=%u step=%d\n", surface, c->region_step);
+                    fflush(stdout);
+                    region_on_enter(c, surface);
+                } else {
+                    fflush(stdout);
+                }
             }
         } else if (op == 1) {
             uint32_t serial, surface;
@@ -496,6 +547,17 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                 printf("WL-POINTER-BUTTON serial=%u button=%u state=%u\n",
                        serial, button, state);
                 fflush(stdout);
+                if (c->popup_test && c->popup_waiting_open && button == 0x110 &&
+                    state == 1) {
+                    c->popup_serial = serial;
+                    c->popup_waiting_open = 0;
+                    popup_open_next(c);
+                } else if (c->popup_test && !c->popup_waiting_open &&
+                           button == 0x110 && state == 1) {
+                    printf("WL-POPUP-INNER name=%s surface=%u\n",
+                           popup_stage_name(c->popup_stage), c->popup_surface);
+                    fflush(stdout);
+                }
             }
         } else if (op == 4) {
             uint32_t time, axis;
@@ -567,6 +629,55 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             c->configured = 1;
             printf("WL-XDG-CONFIGURE serial=%u\n", a);
             fflush(stdout);
+            if (c->popup_test && obj == c->popup_xdg && c->popup_configured &&
+                c->popup_buffer) {
+                struct out o;
+                out_init(&o, obj, 4); /* xdg_surface.ack_configure */
+                put32(&o, a);
+                send_out(c, &o);
+                out_init(&o, c->popup_surface, 1); /* wl_surface.attach */
+                put32(&o, c->popup_buffer);
+                put32(&o, 0);
+                put32(&o, 0);
+                send_out(c, &o);
+                out_init(&o, c->popup_surface, 2); /* wl_surface.damage */
+                put32(&o, 0);
+                put32(&o, 0);
+                put32(&o, (uint32_t)c->popup_cfg_w);
+                put32(&o, (uint32_t)c->popup_cfg_h);
+                send_out(c, &o);
+                out_init(&o, c->popup_surface, 6); /* wl_surface.commit */
+                send_out(c, &o);
+                uint32_t col = popup_stage_color(c->popup_stage);
+                printf("WL-POPUP-CHECK name=%s x=%d y=%d w=%d h=%d rgb=%d,%d,%d\n",
+                       popup_stage_name(c->popup_stage), c->popup_cfg_x,
+                       c->popup_cfg_y, c->popup_cfg_w, c->popup_cfg_h,
+                       (col >> 16) & 0xff, (col >> 8) & 0xff, col & 0xff);
+                fflush(stdout);
+            }
+        }
+        break;
+    case OT_XDG_POPUP:
+        if (op == 0) {
+            int32_t px, py, pwid, phei;
+            if (rd_i32(&r, &px) == 0 && rd_i32(&r, &py) == 0 &&
+                rd_i32(&r, &pwid) == 0 && rd_i32(&r, &phei) == 0) {
+                c->popup_cfg_x = px;
+                c->popup_cfg_y = py;
+                c->popup_cfg_w = pwid;
+                c->popup_cfg_h = phei;
+                c->popup_configured = 1;
+                printf("WL-POPUP-CONFIGURE name=%s x=%d y=%d w=%d h=%d\n",
+                       popup_stage_name(c->popup_stage), px, py, pwid, phei);
+                fflush(stdout);
+            }
+        } else if (op == 1) {
+            printf("WL-POPUP-DONE name=%s\n", popup_stage_name(c->popup_stage));
+            fflush(stdout);
+            c->popup_done_seen++;
+            if (c->popup_test) {
+                popup_after_done(c);
+            }
         }
         break;
     case OT_XDG_TOPLEVEL:
@@ -716,6 +827,45 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
                 c->dnd_action = a;
                 printf("WL-DATA-SELECTED-ACTION offer=%u action=%u\n", obj, a);
             }
+        }
+        break;
+    case OT_FRACTIONAL:
+        if (op == 0 && rd_u32(&r, &a) == 0) {
+            c->frac_scale_seen = 1;
+            printf("WL-FRACTIONAL-SCALE scale=%u\n", a);
+            fflush(stdout);
+        }
+        break;
+    case OT_TOUCH:
+        if (op == 0) {
+            uint32_t serial, time, surface, tid;
+            int32_t tx, ty;
+            if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &time) == 0 &&
+                rd_u32(&r, &surface) == 0 && rd_u32(&r, &tid) == 0 &&
+                rd_i32(&r, &tx) == 0 && rd_i32(&r, &ty) == 0) {
+                c->touch_seen++;
+                printf("WL-TOUCH-DOWN serial=%u surface=%u id=%u x=%d y=%d\n",
+                       serial, surface, tid, tx, ty);
+                fflush(stdout);
+            }
+        } else if (op == 1) {
+            uint32_t serial, time, tid;
+            if (rd_u32(&r, &serial) == 0 && rd_u32(&r, &time) == 0 &&
+                rd_u32(&r, &tid) == 0) {
+                printf("WL-TOUCH-UP serial=%u id=%u\n", serial, tid);
+            }
+        } else if (op == 2) {
+            uint32_t time, tid;
+            int32_t tx, ty;
+            if (rd_u32(&r, &time) == 0 && rd_u32(&r, &tid) == 0 &&
+                rd_i32(&r, &tx) == 0 && rd_i32(&r, &ty) == 0) {
+                printf("WL-TOUCH-MOTION id=%u x=%d y=%d\n", tid, tx, ty);
+            }
+        } else if (op == 3) {
+            printf("WL-TOUCH-FRAME\n");
+        } else if (op == 4) {
+            printf("WL-TOUCH-CANCEL\n");
+            fflush(stdout);
         }
         break;
     case OT_BUFFER:
@@ -1619,6 +1769,497 @@ static int sub_test_run(struct client *c) {
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* xdg_popup / xdg_positioner M1 test                                   */
+
+struct popup_rule {
+    const char *name;
+    int w, h;
+    int rx, ry, rw, rh;
+    int anchor, gravity;
+    int ox, oy;
+    int constraint;
+    uint32_t color;
+};
+
+static const struct popup_rule popup_rules[] = {
+    /* basic: anchor bottom-right of (20,30,100,40), gravity bottom-right,
+       offset 10,10 -> parent-relative (130,80). */
+    { "basic", 200, 100, 20, 30, 100, 40, 8, 8, 10, 10, 0, 0xFFFF00FFu },
+    /* flip_y: bottom-right would extend below the 1024x768 output; flip the
+       y anchor/gravity to top-right -> (620,150). */
+    { "flip", 300, 300, 600, 450, 20, 20, 8, 8, 0, 0, 8, 0xFFFFFF00u },
+    /* slide_x: the 400-wide popup at x=700 would leave the output; slide it
+       back so its right edge touches the output edge. */
+    { "slide", 400, 200, 600, 100, 100, 20, 4, 8, 0, 0, 1, 0xFF00FFFFu },
+};
+
+static int popup_stage_count(void) {
+    return (int)(sizeof(popup_rules) / sizeof(popup_rules[0]));
+}
+
+static const char *popup_stage_name(int stage) {
+    if (stage >= 0 && stage < popup_stage_count()) {
+        return popup_rules[stage].name;
+    }
+    return "?";
+}
+
+static uint32_t popup_stage_color(int stage) {
+    if (stage >= 0 && stage < popup_stage_count()) {
+        return popup_rules[stage].color;
+    }
+    return 0;
+}
+
+/* Create a solid shm buffer without attaching it. */
+static uint32_t solid_buffer(struct client *c, int width, int height, uint32_t argb) {
+    size_t stride = (size_t)width * 4;
+    size_t size = stride * (size_t)height;
+    int mfd = (int)syscall(SYS_memfd_create, "wl-solid", MFD_CLOEXEC);
+    if (mfd < 0) {
+        return 0;
+    }
+    if (ftruncate(mfd, (off_t)size) != 0) {
+        close(mfd);
+        return 0;
+    }
+    uint32_t *pix = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (pix == MAP_FAILED) {
+        close(mfd);
+        return 0;
+    }
+    for (size_t i = 0; i < size / 4; i++) {
+        pix[i] = argb;
+    }
+    munmap(pix, size);
+    struct out o;
+    uint32_t pool = alloc_id(c);
+    out_init(&o, c->shm, 0);
+    put32(&o, pool);
+    put32(&o, (uint32_t)size);
+    o.fds[o.nfds++] = mfd;
+    send_out(c, &o);
+    close(mfd);
+    obj_add(c, pool, OT_POOL);
+    uint32_t buffer = alloc_id(c);
+    out_init(&o, pool, 0);
+    put32(&o, buffer);
+    put32(&o, 0);
+    put32(&o, (uint32_t)width);
+    put32(&o, (uint32_t)height);
+    put32(&o, (uint32_t)stride);
+    put32(&o, 0);
+    send_out(c, &o);
+    obj_add(c, buffer, OT_BUFFER);
+    return buffer;
+}
+
+static uint32_t make_positioner(struct client *c, const struct popup_rule *r) {
+    uint32_t pid = alloc_id(c);
+    struct out o;
+    out_init(&o, c->xdg, 1); /* xdg_wm_base.create_positioner */
+    put32(&o, pid);
+    send_out(c, &o);
+    obj_add(c, pid, OT_XDG_POSITIONER);
+    out_init(&o, pid, 1); /* set_size */
+    put32(&o, (uint32_t)r->w);
+    put32(&o, (uint32_t)r->h);
+    send_out(c, &o);
+    out_init(&o, pid, 2); /* set_anchor_rect */
+    put32(&o, (uint32_t)r->rx);
+    put32(&o, (uint32_t)r->ry);
+    put32(&o, (uint32_t)r->rw);
+    put32(&o, (uint32_t)r->rh);
+    send_out(c, &o);
+    out_init(&o, pid, 3);
+    put32(&o, (uint32_t)r->anchor);
+    send_out(c, &o);
+    out_init(&o, pid, 4);
+    put32(&o, (uint32_t)r->gravity);
+    send_out(c, &o);
+    out_init(&o, pid, 5);
+    put32(&o, (uint32_t)r->constraint);
+    send_out(c, &o);
+    out_init(&o, pid, 6);
+    put32(&o, (uint32_t)r->ox);
+    put32(&o, (uint32_t)r->oy);
+    send_out(c, &o);
+    return pid;
+}
+
+static void popup_open_next(struct client *c) {
+    int stage = c->popup_stage;
+    if (stage < 0 || stage >= popup_stage_count()) {
+        return;
+    }
+    const struct popup_rule *r = &popup_rules[stage];
+    c->popup_surface = create_plain_surface(c);
+    c->popup_xdg = alloc_id(c);
+    struct out o;
+    out_init(&o, c->xdg, 2); /* xdg_wm_base.get_xdg_surface */
+    put32(&o, c->popup_xdg);
+    put32(&o, c->popup_surface);
+    send_out(c, &o);
+    obj_add(c, c->popup_xdg, OT_XDG_SURFACE);
+    uint32_t pid = make_positioner(c, r);
+    c->popup_obj = alloc_id(c);
+    out_init(&o, c->popup_xdg, 2); /* xdg_surface.get_popup */
+    put32(&o, c->popup_obj);
+    put32(&o, c->popup_parent_xdg);
+    put32(&o, pid);
+    send_out(c, &o);
+    obj_add(c, c->popup_obj, OT_XDG_POPUP);
+    out_init(&o, c->popup_obj, 1); /* xdg_popup.grab */
+    put32(&o, c->seat);
+    put32(&o, c->popup_serial);
+    send_out(c, &o);
+    c->popup_buffer = solid_buffer(c, r->w, r->h, r->color);
+    if (c->popup_buffer == 0) {
+        printf("WL-POPUP-FAIL name=%s no buffer\n", r->name);
+        return;
+    }
+    c->popup_configured = 0;
+    out_init(&o, c->popup_surface, 6); /* initial commit: no buffer */
+    send_out(c, &o);
+    printf("WL-POPUP-OPEN name=%s serial=%u surface=%u xdg=%u popup=%u\n",
+           r->name, c->popup_serial, c->popup_surface, c->popup_xdg, c->popup_obj);
+    fflush(stdout);
+}
+
+static void popup_after_done(struct client *c) {
+    struct out o;
+    out_init(&o, c->popup_obj, 0); /* xdg_popup.destroy */
+    send_out(c, &o);
+    obj_remove(c, c->popup_obj);
+    out_init(&o, c->popup_surface, 0); /* wl_surface.destroy */
+    send_out(c, &o);
+    obj_remove(c, c->popup_surface);
+    out_init(&o, c->popup_xdg, 0); /* xdg_surface.destroy */
+    send_out(c, &o);
+    obj_remove(c, c->popup_xdg);
+    printf("WL-POPUP-DISMISSED name=%s\n", popup_stage_name(c->popup_stage));
+    c->popup_stage++;
+    if (c->popup_stage < popup_stage_count()) {
+        c->popup_waiting_open = 1;
+        printf("WL-POPUP-NEXT name=%s\n", popup_stage_name(c->popup_stage));
+    } else {
+        printf("WL-POPUP-ALL-OK stages=%d\n", popup_stage_count());
+        c->popup_finished = 1;
+    }
+    fflush(stdout);
+}
+
+static int popup_setup(struct client *c) {
+    initial_registry(c);
+    bind_core(c, 1);
+    create_toplevel(c, 640, 480);
+    commit_buffer(c, 640, 480, 1, 1, 0, 0, 0);
+    c->popup_test = 1;
+    c->popup_stage = 0;
+    c->popup_waiting_open = 1;
+    c->popup_parent_xdg = c->xdg_surface;
+    printf("WL-POPUP-PARENT surface=%u xdg=%u\n", c->surface, c->xdg_surface);
+    printf("WL-POPUP-WAIT name=basic\n");
+    fflush(stdout);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Input-region inheritance test                                        */
+
+static uint32_t make_region(struct client *c, int x, int y, int w, int h) {
+    uint32_t rid = alloc_id(c);
+    struct out o;
+    out_init(&o, c->compositor, 1); /* wl_compositor.create_region */
+    put32(&o, rid);
+    send_out(c, &o);
+    obj_add(c, rid, OT_REGION);
+    if (w > 0 && h > 0) {
+        out_init(&o, rid, 1); /* wl_region.add */
+        put32(&o, (uint32_t)x);
+        put32(&o, (uint32_t)y);
+        put32(&o, (uint32_t)w);
+        put32(&o, (uint32_t)h);
+        send_out(c, &o);
+    }
+    return rid;
+}
+
+static void set_input_region(struct client *c, uint32_t surface, uint32_t region) {
+    struct out o;
+    out_init(&o, surface, 5); /* wl_surface.set_input_region */
+    put32(&o, region);
+    send_out(c, &o);
+    if (region) {
+        /* The compositor must copy the rectangle list: this object is
+           destroyed before the next commit is even sent. */
+        out_init(&o, region, 0); /* wl_region.destroy */
+        send_out(c, &o);
+        obj_remove(c, region);
+    }
+}
+
+static void region_on_enter(struct client *c, uint32_t surface) {
+    if (!c->region_test) {
+        return;
+    }
+    if (c->region_step == 1 && surface == c->region_parent) {
+        uint32_t r = make_region(c, 0, 0, 400, 300);
+        set_input_region(c, c->region_parent, r);
+        struct out o;
+        out_init(&o, c->region_parent, 6);
+        send_out(c, &o);
+        c->region_step = 2;
+        printf("WL-REGION-STEP step=2 parent-full\n");
+    } else if (c->region_step == 2 && surface == c->region_child) {
+        uint32_t r = make_region(c, 0, 0, 0, 0); /* empty: no input */
+        set_input_region(c, c->region_child, r);
+        struct out o;
+        out_init(&o, c->region_child, 6);
+        send_out(c, &o);
+        c->region_step = 3;
+        printf("WL-REGION-STEP step=3 child-empty\n");
+    } else if (c->region_step == 3 && surface == c->region_parent) {
+        printf("WL-REGION-ALL-OK steps=3\n");
+        c->close_requested = 1;
+    }
+    fflush(stdout);
+}
+
+static int region_setup(struct client *c) {
+    initial_registry(c);
+    bind_core(c, 1);
+    bind_subcompositor(c);
+    create_toplevel(c, 400, 300);
+    commit_buffer(c, 400, 300, 1, 1, 0, 0, 0);
+    c->region_parent = c->surface;
+    c->region_child = create_plain_surface(c);
+    uint32_t sub = get_subsurface(c, c->region_child, c->region_parent);
+    sub_set_desync(c, sub);
+    sub_set_position(c, sub, 250, 50);
+    struct out pc;
+    out_init(&pc, c->region_parent, 6); /* parent commit adopts the position */
+    send_out(c, &pc);
+    if (solid_commit(c, c->region_child, 200, 200, 0xFFFF0000u) != 0) {
+        printf("WL-REGION-FAIL child buffer\n");
+        return 5;
+    }
+    uint32_t r = make_region(c, 0, 0, 200, 300); /* left half only */
+    set_input_region(c, c->region_parent, r);
+    struct out o;
+    out_init(&o, c->region_parent, 6);
+    send_out(c, &o);
+    /* Round-trip so the compositor log (WAYLAND-MAP for the child) precedes
+       the marker the harness waits for. */
+    roundtrip(c);
+    c->region_test = 1;
+    c->region_step = 1;
+    printf("WL-REGION-PARENT surface=%u child=%u step=1 parent-left-only\n",
+           c->region_parent, c->region_child);
+    fflush(stdout);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* wp_viewporter / wp_fractional_scale_v1 test                          */
+
+static uint32_t half_buffer(struct client *c, int width, int height) {
+    size_t stride = (size_t)width * 4;
+    size_t size = stride * (size_t)height;
+    int mfd = (int)syscall(SYS_memfd_create, "wl-half", MFD_CLOEXEC);
+    if (mfd < 0 || ftruncate(mfd, (off_t)size) != 0) {
+        return 0;
+    }
+    uint32_t *pix = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+    if (pix == MAP_FAILED) {
+        close(mfd);
+        return 0;
+    }
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            pix[(size_t)y * (size_t)width + (size_t)x] =
+                (x < width / 2) ? 0xFFFF0000u : 0xFF00FF00u;
+        }
+    }
+    munmap(pix, size);
+    struct out o;
+    uint32_t pool = alloc_id(c);
+    out_init(&o, c->shm, 0);
+    put32(&o, pool);
+    put32(&o, (uint32_t)size);
+    o.fds[o.nfds++] = mfd;
+    send_out(c, &o);
+    close(mfd);
+    obj_add(c, pool, OT_POOL);
+    uint32_t buffer = alloc_id(c);
+    out_init(&o, pool, 0);
+    put32(&o, buffer);
+    put32(&o, 0);
+    put32(&o, (uint32_t)width);
+    put32(&o, (uint32_t)height);
+    put32(&o, (uint32_t)stride);
+    put32(&o, 0);
+    send_out(c, &o);
+    obj_add(c, buffer, OT_BUFFER);
+    return buffer;
+}
+
+static void viewport_attach_commit(struct client *c, uint32_t buffer) {
+    struct out o;
+    out_init(&o, c->surface, 1);
+    put32(&o, buffer);
+    put32(&o, 0);
+    put32(&o, 0);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+}
+
+static void viewport_check(struct client *c, const char *name, int x, int y,
+                           int r, int g, int b) {
+    (void)c;
+    printf("WL-VIEWPORT-CHECK name=%s x=%d y=%d rgb=%d,%d,%d\n",
+           name, x, y, r, g, b);
+}
+
+static void viewport_outside(struct client *c, const char *name, int x, int y,
+                             int r, int g, int b) {
+    (void)c;
+    printf("WL-VIEWPORT-OUTSIDE name=%s x=%d y=%d rgb=%d,%d,%d\n",
+           name, x, y, r, g, b);
+}
+
+static int viewport_run(struct client *c) {
+    initial_registry(c);
+    bind_core(c, 0);
+    bind_global(c, "wp_viewporter", 1, OT_VIEWPORTER, &c->viewporter);
+    bind_global(c, "wp_fractional_scale_manager_v1", 1, OT_FRACTIONAL_MANAGER,
+                &c->frac_mgr);
+    create_toplevel(c, 640, 480);
+    printf("WL-VIEWPORT-SURFACE surface=%u\n", c->surface);
+    fflush(stdout);
+    uint32_t buffer = half_buffer(c, 200, 200);
+    if (buffer == 0) {
+        printf("WL-VIEWPORT-FAIL no buffer\n");
+        return 5;
+    }
+    viewport_attach_commit(c, buffer);
+    c->viewport = alloc_id(c);
+    struct out o;
+    out_init(&o, c->viewporter, 1); /* get_viewport */
+    put32(&o, c->viewport);
+    put32(&o, c->surface);
+    send_out(c, &o);
+    obj_add(c, c->viewport, OT_VIEWPORT);
+    out_init(&o, c->viewport, 1); /* set_source 0,0,100,100 */
+    put32(&o, 0);
+    put32(&o, 0);
+    put32(&o, 100 * 256);
+    put32(&o, 100 * 256);
+    send_out(c, &o);
+    out_init(&o, c->viewport, 2); /* set_destination 300x200 */
+    put32(&o, 300);
+    put32(&o, 200);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    if (roundtrip(c) != 0) {
+        printf("WL-VIEWPORT-FAIL roundtrip crop\n");
+        return 5;
+    }
+    viewport_check(c, "crop", 10, 10, 255, 0, 0);
+    viewport_check(c, "crop-scale", 290, 190, 255, 0, 0);
+    viewport_outside(c, "crop-outside", 310, 100, 0, 255, 0);
+    fflush(stdout);
+    if (sub_hold(c, 3000) < 0) return 5;
+
+    out_init(&o, c->viewport, 2); /* destination 200x100 only */
+    put32(&o, 200);
+    put32(&o, 100);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    viewport_check(c, "dest", 190, 90, 255, 0, 0);
+    viewport_outside(c, "dest-outside", 210, 90, 0, 255, 0);
+    fflush(stdout);
+    if (sub_hold(c, 3000) < 0) return 5;
+
+    out_init(&o, c->viewport, 1); /* source unset */
+    put32(&o, (uint32_t)-256);
+    put32(&o, (uint32_t)-256);
+    put32(&o, (uint32_t)-256);
+    put32(&o, (uint32_t)-256);
+    send_out(c, &o);
+    out_init(&o, c->viewport, 2); /* destination unset */
+    put32(&o, (uint32_t)-1);
+    put32(&o, (uint32_t)-1);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6);
+    send_out(c, &o);
+    roundtrip(c);
+    viewport_check(c, "full-left", 50, 10, 255, 0, 0);
+    viewport_check(c, "full-right", 150, 10, 0, 255, 0);
+    viewport_outside(c, "full-outside", 210, 10, 0, 255, 0);
+    fflush(stdout);
+    if (sub_hold(c, 3000) < 0) return 5;
+
+    c->frac_scale = alloc_id(c);
+    out_init(&o, c->frac_mgr, 1); /* get_fractional_scale */
+    put32(&o, c->frac_scale);
+    put32(&o, c->surface);
+    send_out(c, &o);
+    obj_add(c, c->frac_scale, OT_FRACTIONAL);
+    if (roundtrip(c) != 0 || !c->frac_scale_seen) {
+        printf("WL-VIEWPORT-FAIL fractional preferred_scale\n");
+        return 5;
+    }
+    printf("WL-VIEWPORT-ALL-OK stages=3\n");
+    fflush(stdout);
+    return 0;
+}
+
+static int touch_run(struct client *c) {
+    initial_registry(c);
+    bind_global(c, "wl_seat", 5, OT_SEAT, &c->seat);
+    if (roundtrip(c) != 0) {
+        printf("WL-TOUCH-FAIL seat bind\n");
+        return 5;
+    }
+    c->touch = alloc_id(c);
+    struct out o;
+    out_init(&o, c->seat, 2); /* wl_seat.get_touch */
+    put32(&o, c->touch);
+    send_out(c, &o);
+    obj_add(c, c->touch, OT_TOUCH);
+    int has_touch = (c->seat_caps & 4) != 0;
+    printf("WL-TOUCH-CAPS caps=%d has_touch=%d\n", c->seat_caps, has_touch);
+    /* Wait 1 s of compositor frames: a compositor without a touch device
+       must not invent one, so no wl_touch event may arrive. */
+    uint32_t end = now_ms() + 1000;
+    while ((int32_t)(end - now_ms()) > 0) {
+        if (pump(c, 50) < 0) {
+            break;
+        }
+    }
+    if (c->touch_seen) {
+        printf("WL-TOUCH-FAIL unsolicited events=%d\n", c->touch_seen);
+        return 5;
+    }
+    out_init(&o, c->touch, 0); /* wl_touch.release */
+    send_out(c, &o);
+    obj_remove(c, c->touch);
+    if (has_touch) {
+        printf("WL-TOUCH-HW-PRESENT caps=%d\n", c->seat_caps);
+    } else {
+        printf("WL-TOUCH-NONE caps=%d object_accepted=1 events=0\n", c->seat_caps);
+    }
+    printf("WL-TOUCH-OK\n");
+    fflush(stdout);
+    return 0;
+}
+
 static int probe_mode(struct client *c, const char *mode) {
     struct out o;
     if (strcmp(mode, "disconnect") == 0) {
@@ -1694,6 +2335,275 @@ static int probe_mode(struct client *c, const char *mode) {
         out_init(&so, src, 2); /* wl_data_source.set_actions */
         put32(&so, 8); /* invalid: not one of copy|move|ask */
         send_out(c, &so);
+    } else if (strncmp(mode, "popup-", 6) == 0 ||
+               strcmp(mode, "positioner-v3") == 0 ||
+               strncmp(mode, "viewport-", 9) == 0 ||
+               strcmp(mode, "fractional-exists") == 0 ||
+               strcmp(mode, "touch-request") == 0 ||
+               strcmp(mode, "xdg-ack") == 0) {
+        /* xdg_popup/xdg_positioner, wp_viewporter, fractional-scale and
+           wl_touch error paths.  Each mode sends exactly one request that the
+           compositor must reject with the protocol error asserted by
+           probe_mode(). */
+        struct popup_rule rule = { "probe", 80, 60, 10, 10, 20, 20, 8, 8, 0, 0, 0,
+                                   0xFFFF00FFu };
+        if (strcmp(mode, "popup-size") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t pid = make_positioner(c, &rule);
+            /* make_positioner already sent a valid size; overwrite with 0. */
+            out_init(&o, pid, 1);
+            put32(&o, 0);
+            put32(&o, 10);
+            send_out(c, &o);
+        } else if (strcmp(mode, "popup-anchor") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t pid = make_positioner(c, &rule);
+            out_init(&o, pid, 3);
+            put32(&o, 9);
+            send_out(c, &o);
+        } else if (strcmp(mode, "positioner-v3") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t pid = make_positioner(c, &rule);
+            out_init(&o, pid, 7); /* set_reactive is version 3 */
+            send_out(c, &o);
+        } else if (strcmp(mode, "popup-incomplete") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            create_toplevel(c, 320, 240);
+            commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+            uint32_t psurf = create_plain_surface(c);
+            uint32_t pxs = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, pxs);
+            put32(&o, psurf);
+            send_out(c, &o);
+            obj_add(c, pxs, OT_XDG_SURFACE);
+            uint32_t pid = alloc_id(c);
+            out_init(&o, c->xdg, 1);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, pid, OT_XDG_POSITIONER);
+            out_init(&o, pid, 2); /* anchor rect only, no set_size */
+            put32(&o, 0);
+            put32(&o, 0);
+            put32(&o, 10);
+            put32(&o, 10);
+            send_out(c, &o);
+            uint32_t pop = alloc_id(c);
+            out_init(&o, pxs, 2);
+            put32(&o, pop);
+            put32(&o, c->xdg_surface);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, pop, OT_XDG_POPUP);
+        } else if (strcmp(mode, "popup-parent") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            uint32_t psurf = create_plain_surface(c);
+            uint32_t pxs = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, pxs);
+            put32(&o, psurf);
+            send_out(c, &o);
+            obj_add(c, pxs, OT_XDG_SURFACE);
+            uint32_t ps = create_plain_surface(c);
+            uint32_t pxs2 = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, pxs2);
+            put32(&o, ps);
+            send_out(c, &o);
+            obj_add(c, pxs2, OT_XDG_SURFACE);
+            uint32_t pid = make_positioner(c, &rule);
+            uint32_t pop = alloc_id(c);
+            out_init(&o, pxs2, 2);
+            put32(&o, pop);
+            put32(&o, pxs);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, pop, OT_XDG_POPUP);
+        } else if (strcmp(mode, "popup-role") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            create_toplevel(c, 320, 240);
+            commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+            uint32_t pid = make_positioner(c, &rule);
+            uint32_t pop = alloc_id(c);
+            out_init(&o, c->xdg_surface, 2);
+            put32(&o, pop);
+            put32(&o, c->xdg_surface);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, pop, OT_XDG_POPUP);
+        } else if (strcmp(mode, "popup-topmost") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            create_toplevel(c, 320, 240);
+            commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+            /* popup A */
+            uint32_t as = create_plain_surface(c);
+            uint32_t axs = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, axs);
+            put32(&o, as);
+            send_out(c, &o);
+            obj_add(c, axs, OT_XDG_SURFACE);
+            uint32_t apid = make_positioner(c, &rule);
+            uint32_t apop = alloc_id(c);
+            out_init(&o, axs, 2);
+            put32(&o, apop);
+            put32(&o, c->xdg_surface);
+            put32(&o, apid);
+            send_out(c, &o);
+            obj_add(c, apop, OT_XDG_POPUP);
+            out_init(&o, as, 6);
+            send_out(c, &o);
+            while (!c->popup_configured) {
+                if (pump(c, 100) < 0) break;
+            }
+            out_init(&o, axs, 4); /* ack */
+            put32(&o, c->configure_serial);
+            send_out(c, &o);
+            uint32_t abuf = solid_buffer(c, 80, 60, 0xFFFF00FFu);
+            out_init(&o, as, 1);
+            put32(&o, abuf);
+            put32(&o, 0);
+            put32(&o, 0);
+            send_out(c, &o);
+            out_init(&o, as, 6);
+            send_out(c, &o);
+            pump(c, 100);
+            /* popup B parented to popup A; A is not the topmost popup while
+               B exists, so destroying A is an error. */
+            uint32_t bs = create_plain_surface(c);
+            uint32_t bxs = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, bxs);
+            put32(&o, bs);
+            send_out(c, &o);
+            obj_add(c, bxs, OT_XDG_SURFACE);
+            uint32_t bpid = make_positioner(c, &rule);
+            uint32_t bpop = alloc_id(c);
+            out_init(&o, bxs, 2);
+            put32(&o, bpop);
+            put32(&o, axs);
+            put32(&o, bpid);
+            send_out(c, &o);
+            obj_add(c, bpop, OT_XDG_POPUP);
+            out_init(&o, apop, 0); /* xdg_popup.destroy A */
+            send_out(c, &o);
+        } else if (strcmp(mode, "popup-grab-late") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            create_toplevel(c, 320, 240);
+            commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+            uint32_t ps = create_plain_surface(c);
+            uint32_t pxs = alloc_id(c);
+            out_init(&o, c->xdg, 2);
+            put32(&o, pxs);
+            put32(&o, ps);
+            send_out(c, &o);
+            obj_add(c, pxs, OT_XDG_SURFACE);
+            uint32_t pid = make_positioner(c, &rule);
+            uint32_t pop = alloc_id(c);
+            out_init(&o, pxs, 2);
+            put32(&o, pop);
+            put32(&o, c->xdg_surface);
+            put32(&o, pid);
+            send_out(c, &o);
+            obj_add(c, pop, OT_XDG_POPUP);
+            out_init(&o, ps, 6);
+            send_out(c, &o);
+            while (!c->popup_configured) {
+                if (pump(c, 100) < 0) break;
+            }
+            out_init(&o, pxs, 4);
+            put32(&o, c->configure_serial);
+            send_out(c, &o);
+            uint32_t buf = solid_buffer(c, 80, 60, 0xFFFF00FFu);
+            out_init(&o, ps, 1);
+            put32(&o, buf);
+            put32(&o, 0);
+            put32(&o, 0);
+            send_out(c, &o);
+            out_init(&o, ps, 6);
+            send_out(c, &o);
+            pump(c, 200);
+            out_init(&o, pop, 1); /* grab after map */
+            put32(&o, c->seat);
+            put32(&o, 0);
+            send_out(c, &o);
+        } else if (strcmp(mode, "viewport-exists") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            bind_global(c, "wp_viewporter", 1, OT_VIEWPORTER, &c->viewporter);
+            c->surface = create_plain_surface(c);
+            uint32_t v1 = alloc_id(c);
+            out_init(&o, c->viewporter, 1);
+            put32(&o, v1);
+            put32(&o, c->surface);
+            send_out(c, &o);
+            obj_add(c, v1, OT_VIEWPORT);
+            uint32_t v2 = alloc_id(c);
+            out_init(&o, c->viewporter, 1);
+            put32(&o, v2);
+            put32(&o, c->surface);
+            send_out(c, &o);
+            obj_add(c, v2, OT_VIEWPORT);
+        } else if (strcmp(mode, "viewport-bad") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            bind_global(c, "wp_viewporter", 1, OT_VIEWPORTER, &c->viewporter);
+            c->surface = create_plain_surface(c);
+            uint32_t v = alloc_id(c);
+            out_init(&o, c->viewporter, 1);
+            put32(&o, v);
+            put32(&o, c->surface);
+            send_out(c, &o);
+            obj_add(c, v, OT_VIEWPORT);
+            out_init(&o, v, 2);
+            put32(&o, 0);
+            put32(&o, 10);
+            send_out(c, &o);
+        } else if (strcmp(mode, "fractional-exists") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            bind_global(c, "wp_fractional_scale_manager_v1", 1,
+                        OT_FRACTIONAL_MANAGER, &c->frac_mgr);
+            c->surface = create_plain_surface(c);
+            uint32_t f1 = alloc_id(c);
+            out_init(&o, c->frac_mgr, 1);
+            put32(&o, f1);
+            put32(&o, c->surface);
+            send_out(c, &o);
+            obj_add(c, f1, OT_FRACTIONAL);
+            uint32_t f2 = alloc_id(c);
+            out_init(&o, c->frac_mgr, 1);
+            put32(&o, f2);
+            put32(&o, c->surface);
+            send_out(c, &o);
+            obj_add(c, f2, OT_FRACTIONAL);
+        } else if (strcmp(mode, "touch-request") == 0) {
+            initial_registry(c);
+            bind_global(c, "wl_seat", 5, OT_SEAT, &c->seat);
+            uint32_t t = alloc_id(c);
+            out_init(&o, c->seat, 2);
+            put32(&o, t);
+            send_out(c, &o);
+            obj_add(c, t, OT_TOUCH);
+            out_init(&o, t, 9); /* no such wl_touch request */
+            send_out(c, &o);
+        } else if (strcmp(mode, "xdg-ack") == 0) {
+            initial_registry(c);
+            bind_core(c, 0);
+            create_toplevel(c, 320, 240);
+            commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+            out_init(&o, c->xdg_surface, 4); /* ack_configure */
+            put32(&o, 0xDEADBEEFu);
+            send_out(c, &o);
+        }
     } else if (strncmp(mode, "sub-", 4) == 0) {
         initial_registry(c);
         bind_core(c, 0);
@@ -1790,6 +2700,19 @@ static int probe_mode(struct client *c, const char *mode) {
     else if (strcmp(mode, "sub-role") == 0) want = 0;
     else if (strcmp(mode, "sub-self") == 0) want = 1;
     else if (strcmp(mode, "sub-sibling") == 0) want = 0;
+    else if (strcmp(mode, "popup-size") == 0) want = 0;
+    else if (strcmp(mode, "popup-anchor") == 0) want = 0;
+    else if (strcmp(mode, "positioner-v3") == 0) want = 1;
+    else if (strcmp(mode, "popup-incomplete") == 0) want = 5;
+    else if (strcmp(mode, "popup-parent") == 0) want = 3;
+    else if (strcmp(mode, "popup-role") == 0) want = 2;
+    else if (strcmp(mode, "popup-topmost") == 0) want = 2;
+    else if (strcmp(mode, "popup-grab-late") == 0) want = 0;
+    else if (strcmp(mode, "viewport-exists") == 0) want = 0;
+    else if (strcmp(mode, "viewport-bad") == 0) want = 0;
+    else if (strcmp(mode, "fractional-exists") == 0) want = 0;
+    else if (strcmp(mode, "touch-request") == 0) want = 1;
+    else if (strcmp(mode, "xdg-ack") == 0) want = 4;
     if (c->err_code != want) {
         printf("WL-PROBE-FAIL mode=%s code=%u want=%u\n", mode, c->err_code, want);
         return 4;
@@ -1822,6 +2745,10 @@ int main(int argc, char **argv) {
     int brief = 0;
     int data_test = 0;
     int sub_test = 0;
+    int popup_test = 0;
+    int region_test = 0;
+    int viewport_test = 0;
+    int touch_test = 0;
     int exit_after_ms = 300000;
 
     for (int i = 1; i < argc; i++) {
@@ -1850,6 +2777,14 @@ int main(int argc, char **argv) {
             data_test = 1;
         } else if (strcmp(argv[i], "--sub-test") == 0) {
             sub_test = 1;
+        } else if (strcmp(argv[i], "--popup-test") == 0) {
+            popup_test = 1;
+        } else if (strcmp(argv[i], "--region-test") == 0) {
+            region_test = 1;
+        } else if (strcmp(argv[i], "--viewport-test") == 0) {
+            viewport_test = 1;
+        } else if (strcmp(argv[i], "--touch-test") == 0) {
+            touch_test = 1;
         } else if (strcmp(argv[i], "--exit-after-ms") == 0 && i + 1 < argc) {
             exit_after_ms = atoi(argv[++i]);
         } else {
@@ -1904,14 +2839,40 @@ int main(int argc, char **argv) {
         return rc;
     }
 
-    initial_registry(&c);
-    bind_core(&c, 1);
-    create_toplevel(&c, width, height);
-    printf("WL-CLIENT-CONFIGURED name=%s serial=%u\n", c.name, c.configure_serial);
-    commit_buffer(&c, width, height, variant, scale, atx, aty, xrgb);
-    printf("WL-CLIENT-READY name=%s w=%d h=%d scale=%d attach=%d,%d variant=%d format=%s\n",
-           c.name, width, height, scale, atx, aty, variant, xrgb ? "xrgb8888" : "argb8888");
-    fflush(stdout);
+    if (touch_test) {
+        int rc = touch_run(&c);
+        close(c.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        return rc;
+    }
+    if (viewport_test) {
+        int rc = viewport_run(&c);
+        close(c.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        return rc;
+    }
+    if (popup_test) {
+        int rc = popup_setup(&c);
+        if (rc != 0) {
+            close(c.fd);
+            return rc;
+        }
+    } else if (region_test) {
+        int rc = region_setup(&c);
+        if (rc != 0) {
+            close(c.fd);
+            return rc;
+        }
+    } else {
+        initial_registry(&c);
+        bind_core(&c, 1);
+        create_toplevel(&c, width, height);
+        printf("WL-CLIENT-CONFIGURED name=%s serial=%u\n", c.name, c.configure_serial);
+        commit_buffer(&c, width, height, variant, scale, atx, aty, xrgb);
+        printf("WL-CLIENT-READY name=%s w=%d h=%d scale=%d attach=%d,%d variant=%d format=%s\n",
+               c.name, width, height, scale, atx, aty, variant, xrgb ? "xrgb8888" : "argb8888");
+        fflush(stdout);
+    }
 
     if (brief) {
         printf("WL-CLIENT-DONE name=%s\n", c.name);
@@ -1921,7 +2882,7 @@ int main(int argc, char **argv) {
     }
 
     uint32_t deadline = now_ms() + (uint32_t)exit_after_ms;
-    while (!c.close_requested) {
+    while (!c.close_requested && !c.popup_finished) {
         int left = (int)(deadline - now_ms());
         if ((int32_t)left <= 0) {
             printf("WL-CLIENT-TIMEOUT name=%s\n", c.name);
@@ -1941,7 +2902,11 @@ int main(int argc, char **argv) {
             return 5;
         }
     }
-    printf("WL-CLIENT-CLOSE name=%s\n", c.name);
+    if (c.popup_finished) {
+        printf("WL-POPUP-CLIENT-DONE name=%s\n", c.name);
+    } else {
+        printf("WL-CLIENT-CLOSE name=%s\n", c.name);
+    }
     fflush(stdout);
     close(c.fd);
     for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);

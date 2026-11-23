@@ -136,8 +136,8 @@ struct CachedSurface {
     scale: i32,
     transform: i32,
     frame_callbacks: Vec<u32>,
-    input_region: Option<u32>,
-    opaque_region: Option<u32>,
+    input_region: Option<Region>,
+    opaque_region: Option<Region>,
     viewport: ViewportState,
     damaged: bool,
 }
@@ -169,8 +169,8 @@ struct Surface {
     saved_y: i32,
     saved_valid: bool,
     frame_callbacks: Vec<u32>,
-    input_region: Option<u32>,
-    opaque_region: Option<u32>,
+    input_region: Option<Region>,
+    opaque_region: Option<Region>,
     viewport: Option<u32>,
     vp: ViewportState,
     vp_pending: Option<ViewportState>,
@@ -2598,8 +2598,8 @@ impl Server {
                 scale: surface.scale,
                 transform: surface.transform,
                 frame_callbacks: callbacks,
-                input_region: surface.input_region,
-                opaque_region: surface.opaque_region,
+                input_region: surface.input_region.clone(),
+                opaque_region: surface.opaque_region.clone(),
                 viewport: surface.vp,
                 damaged: surface.damaged,
             });
@@ -3577,7 +3577,21 @@ impl Server {
                 if region != 0 && !self.region_exists(ci, region) {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "opaque region unknown"));
                 }
-                surface.opaque_region = if region == 0 { None } else { Some(region) };
+                // Copy the rectangle list: wl_region may be destroyed right
+                // after set_opaque_region, and the surface keeps its shape.
+                surface.opaque_region = if region == 0 {
+                    None
+                } else {
+                    match self
+                        .clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&region))
+                    {
+                        Some(Obj::Region(r)) => Some(r.clone()),
+                        _ => None,
+                    }
+                };
                 Ok(true)
             }
             5 => {
@@ -3585,7 +3599,19 @@ impl Server {
                 if region != 0 && !self.region_exists(ci, region) {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "input region unknown"));
                 }
-                surface.input_region = if region == 0 { None } else { Some(region) };
+                surface.input_region = if region == 0 {
+                    None
+                } else {
+                    match self
+                        .clients
+                        .get(ci)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| c.objects.get(&region))
+                    {
+                        Some(Obj::Region(r)) => Some(r.clone()),
+                        _ => None,
+                    }
+                };
                 Ok(true)
             }
             6 => {
@@ -4109,7 +4135,30 @@ impl Server {
     // ---- xdg_wm_base -----------------------------------------------------
     fn req_xdg_wm_base(&mut self, ci: usize, id: u32, opcode: u16, r: &mut Reader) -> PResult<bool> {
         match opcode {
-            0 => Ok(false),
+            0 => {
+                if !r.done() {
+                    return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "wm_base destroy trailing data"));
+                }
+                let children = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects.iter().any(|(_, o)| {
+                            matches!(
+                                o,
+                                Obj::XdgSurface(_) | Obj::XdgToplevel(_) | Obj::XdgPopup(_)
+                            )
+                        })
+                    })
+                    .unwrap_or(false);
+                if children {
+                    // defunct_surfaces: children created by this wm_base are
+                    // still alive.
+                    return Err(ProtoError::new(id, 1, "xdg_wm_base destroyed before its surfaces"));
+                }
+                Ok(false)
+            }
             1 => {
                 let new_id = r.u32()?;
                 if !r.done() {
@@ -4191,6 +4240,13 @@ impl Server {
         };
         match opcode {
             0 => {
+                if xs.toplevel.is_some() || xs.popup.is_some() {
+                    return Err(ProtoError::new(
+                        id,
+                        XDG_DEFUNCT_ROLE_OBJECT,
+                        "xdg_surface destroyed before its role object",
+                    ));
+                }
                 if let Some(Obj::Surface(s)) = self
                     .clients
                     .get_mut(ci)
@@ -4199,6 +4255,7 @@ impl Server {
                 {
                     s.xdg_surface = None;
                     s.toplevel = None;
+                    s.popup = None;
                 }
                 Ok(false)
             }
@@ -4925,7 +4982,23 @@ impl Server {
             return;
         };
         let parent_popup = self.popup_for_surface(ci, parent_surface);
+        let old_pointer = self.pointer.focus;
+        let pointer_inside = old_pointer
+            .map(|f| self.focus_inside_popup(ci, popup, f))
+            .unwrap_or(false);
         self.dismiss_popup_tree(ci, popup, true);
+        if pointer_inside {
+            if let Some(f) = old_pointer {
+                if let Some(p) = self.pointer_id(f.client) {
+                    let serial = self.next_serial();
+                    let mut w = Writer::new(p, 1); // wl_pointer.leave
+                    w.u32(serial).u32(f.surface);
+                    self.emit(f.client, &mut w);
+                    self.pointer_frame(f.client, p);
+                }
+            }
+            self.pointer.focus = None;
+        }
         let mut focus = self.owner_root_surface(ci, parent_surface);
         if let Some(pp) = parent_popup {
             let grabs = matches!(
@@ -4965,7 +5038,16 @@ impl Server {
                 let surface = popup.surface;
                 let parent_surface = popup.parent_surface;
                 let was = popup.mapped;
-                let has_children = !self.popup_children(ci, id).is_empty();
+                let has_children = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .map(|c| {
+                        c.objects.iter().any(|(_, o)| {
+                            matches!(o, Obj::XdgPopup(p) if p.parent_surface == surface)
+                        })
+                    })
+                    .unwrap_or(false);
                 if has_children {
                     let base = self.xdg_base_id(ci);
                     return Err(ProtoError::new(
@@ -4983,6 +5065,15 @@ impl Server {
                     self.set_keyboard_focus(Focus { client: ci, surface: root });
                 }
                 let mut unmap = false;
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    for (_, o) in client.objects.iter_mut() {
+                        if let Obj::XdgSurface(xs) = o {
+                            if xs.popup == Some(id) {
+                                xs.popup = None;
+                            }
+                        }
+                    }
+                }
                 if let Some(Obj::Surface(s)) = self
                     .clients
                     .get_mut(ci)
@@ -5031,11 +5122,39 @@ impl Server {
                     ));
                 }
                 if serial == 0 || serial != self.pointer.last_serial {
-                    return Err(ProtoError::new(
+                    // The compositor may deny a grab.  A denied grab
+                    // immediately dismisses the popup (popup_done) rather
+                    // than raising a protocol error: the serial is not a
+                    // protocol violation, it is a stale user action.
+                    let surface = popup.surface;
+                    popup.done = true;
+                    popup.mapped = false;
+                    popup.grab = false;
+                    let mut w = Writer::new(id, 1); // xdg_popup.popup_done
+                    self.emit(ci, &mut w);
+                    let mut unmap = false;
+                    if let Some(Obj::Surface(s)) = self
+                        .clients
+                        .get_mut(ci)
+                        .and_then(|c| c.as_mut())
+                        .and_then(|c| c.objects.get_mut(&surface))
+                    {
+                        if s.mapped {
+                            s.mapped = false;
+                            unmap = true;
+                        }
+                    }
+                    if unmap {
+                        self.redraw();
+                    }
+                    logline!(
+                        "WAYLAND-POPUP-GRAB-DENY client={} popup={} serial={} last={}",
+                        ci,
                         id,
-                        XDG_POPUP_INVALID_GRAB,
-                        "grab serial does not match the current input press",
-                    ));
+                        serial,
+                        self.pointer.last_serial
+                    );
+                    return Ok(true);
                 }
                 // A nested popup must have a parent popup that itself holds an
                 // explicit grab.
@@ -5331,6 +5450,16 @@ impl Server {
             {
                 s.mapped = false;
             }
+            if let Some(pid) = surface.popup {
+                if let Some(Obj::XdgPopup(p)) = self
+                    .clients
+                    .get_mut(ci)
+                    .and_then(|c| c.as_mut())
+                    .and_then(|c| c.objects.get_mut(&pid))
+                {
+                    p.mapped = false;
+                }
+            }
             if was_mapped {
                 // An unmap (attach NULL + commit, or a closed menu layer)
                 // must remove the old pixels immediately.
@@ -5380,6 +5509,16 @@ impl Server {
         } else {
             return;
         };
+        if let Some(pid) = surface.popup {
+            if let Some(Obj::XdgPopup(p)) = self
+                .clients
+                .get_mut(ci)
+                .and_then(|c| c.as_mut())
+                .and_then(|c| c.objects.get_mut(&pid))
+            {
+                p.mapped = true;
+            }
+        }
         if surface.xdg_surface.is_some() {
             self.maybe_configure_surface(ci, sid);
         }
@@ -5995,19 +6134,14 @@ impl Server {
             let Some(Obj::Surface(s)) = client.objects.get(&cur) else {
                 return false;
             };
-            if let Some(rid) = s.input_region {
+            if let Some(region) = s.input_region.as_ref() {
                 let Some(origin) = self.surface_abs_origin(ci, cur) else {
                     return false;
                 };
                 let lx = gx.saturating_sub(origin.0);
                 let ly = gy.saturating_sub(origin.1);
-                match client.objects.get(&rid) {
-                    Some(Obj::Region(r)) => {
-                        if !r.contains(lx, ly) {
-                            return false;
-                        }
-                    }
-                    _ => return false,
+                if !region.contains(lx, ly) {
+                    return false;
                 }
             }
             let Some(sub) = s.subsurface.as_ref() else {

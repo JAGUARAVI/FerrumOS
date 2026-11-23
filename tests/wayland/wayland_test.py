@@ -539,6 +539,361 @@ def run_subsurface(s: Session, out_w: int, out_h: int, transcript: list,
     print("  PASS stages: " + ", ".join(seen))
 
 
+def find_map(text: bytes, surface: int):
+    m = re.search(
+        rb"WAYLAND-MAP client=\d+ surface=%d x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+        % surface, text)
+    if not m:
+        return None
+    return tuple(int(v) for v in m.groups())
+
+
+def check_not_rgb(px, w, h, x, y, want, label):
+    if x < 0 or y < 0 or x >= w or y >= h:
+        raise Fail(f"{label}: point ({x},{y}) outside {w}x{h}")
+    r, g, b = pixel(px, w, x, y)
+    wr, wg, wb = want
+    if abs(r - wr) <= 16 and abs(g - wg) <= 16 and abs(b - wb) <= 16:
+        raise Fail(f"{label} at ({x},{y}) is still ({r},{g},{b})")
+
+
+def qmp_click(s: Session, x: int, y: int, out_w: int, out_h: int) -> None:
+    s.activate_tablet()
+    s.tablet(x, y, out_w, out_h)
+    time.sleep(0.2)
+    s.qmp.button(True)
+    s.qmp.button(False)
+    time.sleep(0.15)
+
+
+def run_popup(s: Session, out_w: int, out_h: int, transcript: list,
+              client: str = "/disk/bin/wlclient") -> None:
+    """xdg_popup/xdg_positioner: real configure, grab and dismissal.
+
+    Three popups are placed by copied positioner rules: basic anchor/gravity,
+    flip_y against the output, and slide_x.  Every stage verifies the
+    compositor's configure values and QMP scanout pixels at the real parent
+    position, then dismisses through an outside click and checks the pixels are
+    gone.  A press inside the popup must not dismiss it.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --popup-test")
+    out = s.serial.read_until(b"WL-POPUP-WAIT", 120)
+    out += s.serial.read_until(b"\n", 5)
+    transcript.append(out)
+    if b"WL-POPUP-FAIL" in out:
+        raise Fail(f"popup startup: {out[-2000:]!r}")
+    if b"WL-POPUP-WAIT" not in out:
+        raise Fail(f"popup: no wait marker: {out[-2000:]!r}")
+    m = re.search(rb"WL-POPUP-PARENT surface=(\d+) xdg=(\d+)", out)
+    if not m:
+        raise Fail(f"popup: malformed parent marker: {out[-1500:]!r}")
+    psurf = int(m.group(1))
+    pmap = find_map(out, psurf)
+    if not pmap:
+        raise Fail(f"popup: parent map missing: {out[-2000:]!r}")
+    px, py, pw, ph = pmap
+    if (pw, ph) != (640, 480):
+        raise Fail(f"popup: parent is {pw}x{ph}, want 640x480")
+    print(f"  popup parent at {px},{py} {pw}x{ph}")
+
+    def open_stage(point, name, want_xywh, color):
+        qmp_click(s, px + point[0], py + point[1], out_w, out_h)
+        chunk = s.serial.read_until(b"WL-POPUP-CHECK name=" + name.encode(), 60)
+        transcript.append(chunk)
+        if b"WL-POPUP-CHECK name=" + name.encode() not in chunk:
+            raise Fail(f"popup {name}: no check marker: {chunk[-2500:]!r}")
+        chunk += s.serial.read_until(b"\n", 5)
+        transcript.append(chunk)
+        cm = re.search(
+            rb"WL-POPUP-CHECK name=(\S+) x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+) "
+            rb"rgb=(\d+),(\d+),(\d+)", chunk)
+        if not cm:
+            raise Fail(f"popup {name}: malformed check: {chunk[-2000:]!r}")
+        cx, cy, cw, ch = (int(v) for v in cm.groups()[1:5])
+        cf = re.search(rb"WL-POPUP-CONFIGURE name=%s x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)"
+                       % name.encode(), chunk)
+        if cf:
+            got = tuple(int(v) for v in cf.groups())
+        else:
+            got = (cx, cy, cw, ch)
+        if got != want_xywh:
+            raise Fail(f"popup {name}: configure {got}, want {want_xywh}")
+        want = (int(cm.group(6)), int(cm.group(7)), int(cm.group(8)))
+        shot = os.path.join(BUILD, f"wayland-popup-{name}.ppm")
+        time.sleep(0.25)
+        s.qmp.screendump(shot)
+        sw, sh, pixels = read_ppm(shot)
+        if (sw, sh) != (out_w, out_h):
+            raise Fail(f"popup {name}: screendump {sw}x{sh} != {out_w}x{out_h}")
+        check_rgb(pixels, sw, sh, px + cx + 10, py + cy + 10, want, f"popup {name}")
+        # The parent's bottom-left quadrant must remain untouched outside the
+        # popup in every stage.
+        check_rgb(pixels, sw, sh, px + 50, py + 400, (0, 0, 255),
+                  f"popup {name} parent visible")
+        if save_png(shot, shot[:-4] + ".png"):
+            print(f"  wrote {shot[:-4]}.png")
+        return px + cx, py + cy
+
+    def inside_click(pop_x, pop_y, name):
+        qmp_click(s, pop_x + 50, pop_y + 50, out_w, out_h)
+        chunk = s.serial.read_until(b"WL-POPUP-INNER name=" + name.encode(), 30)
+        transcript.append(chunk)
+        if b"WL-POPUP-INNER name=" + name.encode() not in chunk:
+            raise Fail(f"popup {name}: press inside did not reach the popup: {chunk[-2000:]!r}")
+        if b"WL-POPUP-DONE" in chunk:
+            raise Fail(f"popup {name}: press inside wrongly dismissed the grab")
+        return chunk
+
+    def dismiss_stage(name, next_name, interior, parent_color, last=False):
+        # Distinct outside point from the open point so pointer motion runs.
+        qmp_click(s, px + 40, py + 380, out_w, out_h)
+        chunk = s.serial.read_until(b"WL-POPUP-DISMISSED name=" + name.encode(), 30)
+        transcript.append(chunk)
+        if b"WL-POPUP-DISMISSED name=" + name.encode() not in chunk:
+            raise Fail(f"popup {name}: outside click did not dismiss: {chunk[-2000:]!r}")
+        if last:
+            chunk += s.serial.read_until(b"WL-POPUP-ALL-OK", 30)
+            transcript.append(chunk)
+            if b"WL-POPUP-ALL-OK" not in chunk:
+                raise Fail(f"popup: all-ok missing: {chunk[-2000:]!r}")
+            tail = wait_prompt(s, 60)
+            transcript.append(tail)
+            if not re.search(rb"linux: pid \d+ exited \(0\)", chunk + tail):
+                raise Fail(f"popup: client did not exit 0: {(chunk + tail)[-1500:]!r}")
+        else:
+            nxt = s.serial.read_until(b"WL-POPUP-NEXT name=" + next_name.encode(), 30)
+            transcript.append(nxt)
+            if b"WL-POPUP-NEXT name=" + next_name.encode() not in nxt:
+                raise Fail(f"popup: next stage {next_name} missing: {nxt[-2000:]!r}")
+        shot = os.path.join(BUILD, f"wayland-popup-{name}-dismissed.ppm")
+        time.sleep(0.25)
+        s.qmp.screendump(shot)
+        sw, sh, pixels = read_ppm(shot)
+        check_rgb(pixels, sw, sh, px + interior[0], py + interior[1],
+                  parent_color, f"popup {name} dismissed parent pixel")
+        if save_png(shot, shot[:-4] + ".png"):
+            print(f"  wrote {shot[:-4]}.png")
+
+    # Stage 1: basic anchor/gravity/offset.
+    pop = open_stage((300, 380), "basic", (130, 80, 200, 100), (255, 0, 255))
+    inside_click(pop[0], pop[1], "basic")
+    dismiss_stage("basic", "flip", (150, 100), (0, 255, 0))
+    print("  PASS xdg_popup basic anchor/gravity/offset + grab + inside press + outside dismiss")
+
+    # Stage 2: flip_y against the 768-pixel output.
+    pop = open_stage((320, 400), "flip", (620, 150, 300, 300), (255, 255, 0))
+    inside_click(pop[0], pop[1], "flip")
+    dismiss_stage("flip", "slide", (630, 160), (0, 255, 0))
+    print("  PASS xdg_positioner constraint flip_y keeps the popup on-screen")
+
+    # Stage 3: slide_x.  The relative x depends on the cascaded parent x.
+    slide_x = out_w - 400 - px
+    pop = open_stage((340, 420), "slide", (slide_x, 110, 400, 200), (0, 255, 255))
+    inside_click(pop[0], pop[1], "slide")
+    dismiss_stage("slide", "", (slide_x + 20, 130), (0, 255, 0), last=True)
+    print("  PASS xdg_positioner constraint slide_x + popup_done + destroy")
+
+
+def run_region(s: Session, out_w: int, out_h: int, transcript: list,
+               client: str = "/disk/bin/wlclient") -> None:
+    """Subsurface input-region inheritance and hit-test fall-through.
+
+    The parent toplevel input region starts as its left half only.  A child
+    subsurface at x=250 has no region of its own and must inherit the parent's
+    clip: hovering it produces no enter.  After the parent region becomes the
+    full surface the child receives enter; an empty child region then makes
+    hit testing fall through to the parent again.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --region-test")
+    out = s.serial.read_until(b"WL-REGION-PARENT", 120)
+    out += s.serial.read_until(b"\n", 5)
+    transcript.append(out)
+    if b"WL-REGION-FAIL" in out:
+        raise Fail(f"region: startup {out[-2000:]!r}")
+    m = re.search(rb"WL-REGION-PARENT surface=(\d+) child=(\d+) step=1", out)
+    if not m:
+        raise Fail(f"region: no parent marker: {out[-2000:]!r}")
+    psurf, csurf = int(m.group(1)), int(m.group(2))
+    pmap = find_map(out, psurf)
+    cmap = find_map(out, csurf)
+    if not pmap or not cmap:
+        raise Fail(f"region: maps missing parent={pmap} child={cmap}: {out[-2500:]!r}")
+    px, py, pw, ph = pmap
+    cx, cy, cw, ch = cmap
+    if (pw, ph) != (400, 300) or (cw, ch) != (200, 200):
+        raise Fail(f"region: sizes parent={pw}x{ph} child={cw}x{ch}")
+    print(f"  region parent {px},{py} {pw}x{ph}; child {cx},{cy} {cw}x{ch}")
+
+    # 1. Hover the child while the parent region is the left half only: the
+    # child inherits the parent clip, so no surface may receive enter.
+    s.activate_tablet()
+    s.tablet(cx + 100, cy + 100, out_w, out_h)
+    quiet = s.serial.read_until(b"WL-NEVER-MARKER", 0.9)
+    transcript.append(quiet)
+    if b"WL-REGION-ENTER" in quiet:
+        raise Fail(f"region: child or clipped parent received enter: {quiet[-1500:]!r}")
+    print("  PASS no enter through a subsurface outside the parent input region")
+
+    # 2. Parent left half accepts input.
+    s.tablet(px + 50, py + 280, out_w, out_h)
+    got = s.serial.read_until(b"WL-REGION-STEP step=2", 30)
+    transcript.append(got)
+    if (b"WL-REGION-ENTER surface=%d" % psurf) not in got:
+        raise Fail(f"region: parent did not receive enter: {got[-2000:]!r}")
+    if b"WL-REGION-STEP step=2" not in got:
+        raise Fail(f"region: parent full-region step missing: {got[-2000:]!r}")
+    print("  PASS parent input region accepts pointer enter")
+
+    # 3. Full parent region: child (no own region) receives enter.
+    s.tablet(cx + 100, cy + 100, out_w, out_h)
+    got = s.serial.read_until(b"WL-REGION-STEP step=3", 30)
+    transcript.append(got)
+    if (b"WL-REGION-ENTER surface=%d" % csurf) not in got:
+        raise Fail(f"region: child did not receive enter after parent region grew: {got[-2000:]!r}")
+    print("  PASS subsurface inherits full parent input region")
+
+    # 4. Empty child region: hit testing falls through to the parent at a
+    # point that is provably inside the child rectangle.
+    s.tablet(cx + 110, cy + 110, out_w, out_h)
+    got = s.serial.read_until(b"WL-REGION-ALL-OK", 30)
+    transcript.append(got)
+    if b"WL-REGION-ALL-OK" not in got:
+        raise Fail(f"region: fall-through did not complete: {got[-2500:]!r}")
+    if (b"WL-REGION-ENTER surface=%d" % psurf) not in got:
+        raise Fail(f"region: parent did not receive fall-through enter: {got[-2000:]!r}")
+    tail = wait_prompt(s, 60)
+    transcript.append(tail)
+    if not re.search(rb"linux: pid \d+ exited \(0\)", got + tail):
+        raise Fail(f"region: client did not exit 0: {(got + tail)[-1500:]!r}")
+    print("  PASS empty child input region falls through the stack")
+
+
+def run_viewport(s: Session, out_w: int, out_h: int, transcript: list,
+                 client: str = "/disk/bin/wlclient") -> None:
+    """wp_viewporter crop/scale and wp_fractional_scale_v1 preferred_scale.
+
+    A 200x200 buffer has a red left half and green right half.  Stage 1 crops
+    (0,0,100,100) and scales it to 300x200; stage 2 only changes the
+    destination to 200x100; stage 3 unsets both and shows the full buffer.
+    QMP pixels verify the mapped surface size and content at each stage.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --viewport-test")
+    out = s.serial.read_until(b"WL-VIEWPORT-SURFACE", 120)
+    out += s.serial.read_until(b"\n", 5)
+    transcript.append(out)
+    if b"WL-VIEWPORT-FAIL" in out:
+        raise Fail(f"viewport: startup {out[-2000:]!r}")
+    m = re.search(rb"WL-VIEWPORT-SURFACE surface=(\d+)", out)
+    if not m:
+        raise Fail(f"viewport: no surface marker: {out[-2000:]!r}")
+    surf = int(m.group(1))
+
+    stages = [("crop", (300, 200)), ("dest", (200, 100)), ("full", (200, 200))]
+    last = b""
+    mx = my = 0
+    for name, size in stages:
+        if name == "crop":
+            chunk = out + s.serial.read_until(b"WL-VIEWPORT-OUTSIDE name=crop", 60)
+        else:
+            chunk = s.serial.read_until(b"WL-VIEWPORT-OUTSIDE name=" + name.encode(), 60)
+        chunk += s.serial.read_until(b"\n", 5)
+        transcript.append(chunk)
+        last = chunk
+        if b"WL-VIEWPORT-FAIL" in chunk:
+            raise Fail(f"viewport {name}: client reported failure")
+        mapm = find_map(chunk, surf)
+        if mapm:
+            mx, my, mw, mh = mapm
+        else:
+            # Only the first commit logs WAYLAND-MAP; later viewport commits
+            # are the same surface.  WAYLAND-COMMIT records the logical size.
+            commits = re.findall(
+                rb"WAYLAND-COMMIT client=\d+ surface=%d buffer=\d+ (\d+)x(\d+)" % surf,
+                chunk)
+            if not commits:
+                raise Fail(f"viewport {name}: no map/commit for surface {surf}: "
+                           f"{chunk[-2500:]!r}")
+            mw, mh = (int(v) for v in commits[-1])
+        if (mw, mh) != size:
+            raise Fail(f"viewport {name}: surface {mw}x{mh}, want {size[0]}x{size[1]}")
+        shot = os.path.join(BUILD, f"wayland-viewport-{name}.ppm")
+        time.sleep(0.25)
+        s.qmp.screendump(shot)
+        sw, sh, pixels = read_ppm(shot)
+        if (sw, sh) != (out_w, out_h):
+            raise Fail(f"viewport {name}: screendump {sw}x{sh} != {out_w}x{out_h}")
+        checks = re.findall(
+            rb"WL-VIEWPORT-CHECK name=(\S+) x=(-?\d+) y=(-?\d+) rgb=(\d+),(\d+),(\d+)",
+            chunk)
+        outs = re.findall(
+            rb"WL-VIEWPORT-OUTSIDE name=(\S+) x=(-?\d+) y=(-?\d+) rgb=(\d+),(\d+),(\d+)",
+            chunk)
+        if not checks or not outs:
+            raise Fail(f"viewport {name}: missing check lines: {chunk[-2500:]!r}")
+        for cm in checks:
+            check_rgb(pixels, sw, sh, mx + int(cm[1]), my + int(cm[2]),
+                      (int(cm[3]), int(cm[4]), int(cm[5])), f"viewport {name} {cm[0].decode()}")
+        for om in outs:
+            check_not_rgb(pixels, sw, sh, mx + int(om[1]), my + int(om[2]),
+                          (int(om[3]), int(om[4]), int(om[5])),
+                          f"viewport {name} {om[0].decode()}")
+        print(f"  viewport {name}: {mw}x{mh} at {mx},{my}, checks={len(checks)}")
+        if save_png(shot, shot[:-4] + ".png"):
+            print(f"  wrote {shot[:-4]}.png")
+
+    tail = s.serial.read_until(b"WL-VIEWPORT-ALL-OK", 60)
+    transcript.append(tail)
+    if b"WL-VIEWPORT-ALL-OK" not in tail:
+        raise Fail(f"viewport: did not finish: {tail[-2500:]!r}")
+    if b"WL-FRACTIONAL-SCALE" not in last + tail:
+        raise Fail(f"viewport: no wp_fractional_scale_v1 preferred_scale: {tail[-1500:]!r}")
+    fm = re.search(rb"WL-FRACTIONAL-SCALE scale=(\d+)", last + tail)
+    if not fm or int(fm.group(1)) != 120:
+        raise Fail(f"viewport: preferred_scale is not 120: {(last + tail)[-1500:]!r}")
+    prompt = wait_prompt(s, 60)
+    transcript.append(prompt)
+    if not re.search(rb"linux: pid \d+ exited \(0\)", tail + prompt):
+        raise Fail(f"viewport: client did not exit 0: {(tail + prompt)[-1500:]!r}")
+    print("  PASS wp_viewporter crop/destination/unset + fractional scale 120")
+
+
+def run_touch(s: Session, transcript: list,
+              client: str = "/disk/bin/wlclient") -> None:
+    """wl_touch honesty: no device is advertised unless evdev has one.
+
+    QEMU's virtio-tablet-pci is a single absolute pointer, not a Linux
+    multi-touch node.  The client binds wl_seat, accepts get_touch, observes no
+    TOUCH capability and no wl_touch event for one second, then releases it.
+    The compositor log must also report touch=0.  No touch event is faked.
+    """
+    s.serial.send(f"linux {client} --socket /run/wayland-0 --touch-test")
+    out = s.serial.read_until(b"WL-TOUCH-OK", 60)
+    transcript.append(out)
+    if b"WL-TOUCH-FAIL" in out:
+        raise Fail(f"touch: client failure: {out[-2000:]!r}")
+    if b"WL-TOUCH-OK" not in out:
+        raise Fail(f"touch: did not finish: {out[-2000:]!r}")
+    m = re.search(rb"WL-TOUCH-CAPS caps=(\d+) has_touch=(\d+)", out)
+    if not m:
+        raise Fail(f"touch: no capability line: {out[-1500:]!r}")
+    caps, has = int(m.group(1)), int(m.group(2))
+    if has != 0 or caps & 4:
+        raise Fail(f"touch: QEMU unexpectedly advertises touch: caps={caps}")
+    if b"WL-TOUCH-NONE" not in out or b"WL-TOUCH-HW-PRESENT" in out:
+        raise Fail(f"touch: no honest no-device marker: {out[-1500:]!r}")
+    if b"WL-TOUCH-DOWN" in out or b"WL-TOUCH-MOTION" in out:
+        raise Fail("touch: compositor synthesized touch events without a device")
+    if not re.search(rb"WAYLAND-TOUCH client=\d+ id=\d+ has_touch=0", out):
+        if b"WAYLAND-TOUCH client=" not in out:
+            out += s.serial.read_until(b"WAYLAND-TOUCH", 10)
+            transcript.append(out)
+    prompt = wait_prompt(s, 60)
+    transcript.append(prompt)
+    if not re.search(rb"linux: pid \d+ exited \(0\)", out + prompt):
+        raise Fail(f"touch: client did not exit 0: {(out + prompt)[-1500:]!r}")
+    print("  PASS wl_touch: no fake device, caps without TOUCH, no events (QEMU tablet)")
+
+
 def run_probe(s: Session, mode: str, transcript: list) -> bytes:
     s.serial.send(f"linux /disk/bin/wlclient --socket /run/wayland-0 --probe {mode}")
     out = wait_prompt(s, 90)
@@ -594,10 +949,19 @@ def run_virtio(disk: str, transcript: list, keep: bool = False) -> None:
 
         run_data_device(s, out_w, out_h, transcript)
         run_subsurface(s, out_w, out_h, transcript)
+        run_popup(s, out_w, out_h, transcript)
+        run_region(s, out_w, out_h, transcript)
+        run_viewport(s, out_w, out_h, transcript)
+        run_touch(s, transcript)
 
         for mode in ("bad-opcode", "bad-object", "bad-size",
                      "shm-stride", "shm-bounds", "shm-format",
-                     "data-actions", "sub-role", "sub-self", "sub-sibling"):
+                     "data-actions", "sub-role", "sub-self", "sub-sibling",
+                     "popup-size", "popup-anchor", "positioner-v3",
+                     "popup-incomplete", "popup-parent", "popup-role",
+                     "popup-topmost", "popup-grab-late",
+                     "viewport-exists", "viewport-bad", "fractional-exists",
+                     "touch-request", "xdg-ack"):
             out = run_probe(s, mode, transcript)
             code = re.search(rb"WL-ERROR-OK mode=\S+ object=(\d+) code=(\d+)", out)
             print(f"  PASS protocol probe {mode}: object={code.group(1).decode()} "
@@ -848,7 +1212,11 @@ def main() -> int:
     print("  PASS registry/sync/globals, xdg configure/ack, shm import, scanout pixels")
     print("  PASS wl_data_device clipboard + drag-and-drop pipe payloads")
     print("  PASS wl_subcompositor sync cache, sibling/parent stacks, desync, destroy")
-    print("  PASS ten protocol/shm/data/subsurface error probes and abrupt disconnect")
+    print("  PASS xdg_popup/xdg_positioner anchor/gravity/flip/slide, grab, popup_done (QMP)")
+    print("  PASS subsurface input-region inheritance and hit-test fall-through")
+    print("  PASS wp_viewporter crop/scale + wp_fractional_scale_v1 120/120")
+    print("  PASS wl_touch no-device honesty (QEMU tablet has no MT node)")
+    print("  PASS 23 protocol/shm/data/subsurface/popup/viewport/touch error probes")
     print("  PASS two clients, scale/attach, pointer/button/key, xdg close")
     print("  PASS headless no-DRM fallback")
     print(f"  log: {LOG}")

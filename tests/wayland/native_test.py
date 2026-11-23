@@ -272,6 +272,14 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         print("  PASS native compositor wl_data_device clipboard + DnD payloads")
         w.run_subsurface(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
         print("  PASS native compositor wl_subcompositor/wl_subsurface stacks")
+        w.run_popup(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor xdg_popup/xdg_positioner grab/dismiss (QMP)")
+        w.run_region(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor subsurface input-region inheritance")
+        w.run_viewport(s, out_w, out_h, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor wp_viewporter + fractional scale")
+        w.run_touch(s, transcript, "/disk/bin/wl_shm_client")
+        print("  PASS native compositor wl_touch no-device honesty")
 
         if b"kernel panic" in bytes(s.serial.all).lower():
             fail("virtio: kernel panic in transcript")
@@ -370,6 +378,8 @@ def main() -> int:
     print("  PASS native wire client + real libwayland-client; QMP pixels; no-DRM fallback")
     print("  PASS native wl_data_device clipboard + DnD pipe payloads")
     print("  PASS native wl_subcompositor sync/stack/desync/destroy (QMP)")
+    print("  PASS native xdg_popup/positioner, input-region inheritance, viewporter")
+    print("  PASS native wl_touch honesty: QEMU tablet is not a multi-touch node")
     print(f"  log: {LOG}")
     print("WAYLAND-NATIVE: PASS")
     return 0
