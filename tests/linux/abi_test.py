@@ -56,7 +56,9 @@ class Qemu:
             "qemu-system-x86_64", "-M", "pc", "-cpu", "max", "-m",
             os.environ.get("FERRUM_TEST_MEMORY", "1024"),
             "-drive", f"file={self.image},format=raw,if=ide,index=0",
-            "-nic", "none", "-display", "none", "-no-reboot",
+            # e1000 is the kernel's preferred NIC and gives the sysfs probe a
+            # live eth0 alongside the always-present loopback interface.
+            "-nic", "user,model=e1000", "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
         ]
         for index, path in self.extra_drives:
@@ -382,6 +384,13 @@ def main() -> int:
              "-o", procprobe],
             check=True,
         )
+        sysfsprobe = os.path.join(work, "sysfsprobe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "sysfs_probe.c"),
+             "-o", sysfsprobe],
+            check=True,
+        )
         gapprobe = os.path.join(work, "abi-gap-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie", "-pthread",
@@ -432,6 +441,7 @@ def main() -> int:
             (seccompprobe, "/bin/seccompprobe"),
             (timerprobe, "/bin/timerprobe"),
             (procprobe, "/bin/procprobe"),
+            (sysfsprobe, "/bin/sysfsprobe"),
             (gapprobe, "/bin/abi-gap-probe"),
             (nsprobe, "/bin/nsprobe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
@@ -955,6 +965,32 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_proc):
                 failures.append("proc probe did not exit 0")
 
+            # Read-only /sys compatibility layer: live net/block/dev/DRM
+            # discovery, directory reads, readlink/follow, lseek, permissions,
+            # ENOENT/EISDIR/ENOTDIR semantics.
+            q.send("linux /disk/bin/sysfsprobe")
+            out_sysfs = q.read_until(rb"ferrum:/# ", 240)
+            transcript.append(out_sysfs)
+            for marker in (
+                b"SYSFS-OSRELEASE-OK", b"SYSFS-DIRS-OK", b"SYSFS-NET-OK",
+                b"SYSFS-NET-ETH-OK", b"SYSFS-BLOCK-OK", b"SYSFS-CHAR-OK",
+                b"SYSFS-ERRORS-OK", b"SYSFS-OK",
+            ):
+                if marker not in out_sysfs:
+                    failures.append(
+                        "sysfs probe: " + marker.decode() + " missing; got:\n"
+                        + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if b"SYSFS-DRM-OK" not in out_sysfs and b"SYSFS-DRM-SKIP" not in out_sysfs:
+                failures.append(
+                    "sysfs probe: no DRM result marker; got:\n"
+                    + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if b"SYSFS-FAIL" in out_sysfs:
+                failures.append(
+                    "sysfs probe reported a failure; got:\n"
+                    + out_sysfs.decode("utf-8", "replace")[-2000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_sysfs):
+                failures.append("sysfs probe did not exit 0")
+
             # linuxabi3 gap probe: rseq, epoll_pwait2, faccessat2, fchmodat2
             # and the sched_* introspection family with positive/negative cases.
             q.send("linux /disk/bin/abi-gap-probe")
@@ -1137,6 +1173,7 @@ def main() -> int:
     print("  PASS seccomp: no_new_privs/dumpable, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC EINVAL")
     print("  PASS POSIX timers: create/settime/gettime/getoverrun/delete, one-shot/interval/absolute, SIGEV_NONE, overrun, fork/exec, bounded EAGAIN")
     print("  PASS read-only /proc: live status/stat/statm/maps, meminfo/cpuinfo/version/uptime/loadavg/mounts/limits, fd dir + readlink/open-through, lseek/ENOENT")
+    print("  PASS read-only /sys: class/net + block + dev/char/block + devices discovery, readlink/follow, lseek/ENOENT/EISDIR/ENOTDIR, 0444/0555/0777")
     print("  PASS rseq: registration/unregistration, ALIGN/len/flags validation, sched_getcpu CPU 0")
     print("  PASS epoll_pwait2: timespec deadline, NULL timeout readiness, tv_nsec/negative EINVAL, EBADF")
     print("  PASS faccessat2: flags 0/AT_EACCESS/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH, real-vs-effective IDs, EINVAL/ENOENT")

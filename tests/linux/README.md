@@ -39,6 +39,12 @@
 > nodename isolation/inheritance, local PID 1/2 translation, and negative
 > `EINVAL`/`EBADF`/`ENODEV` cases.  It uses the free `ata1m` scratch FFS2
 > volume before the timestamp probe mounts it, and unmounts before exiting.
+>
+> The sysfs milestone adds `tests/linux/sysfs_probe.c`, also run by
+> `make test-linux`: synthetic `/sys` directory traversal, live network,
+> block, character-device and DRM discovery, `/sys/dev/{char,block}` links,
+> `stat`/`lstat`/`statx` follow/no-follow, `lseek`/short reads, and
+> `ENOENT`/`EISDIR`/`ENOTDIR` plus read-only permission checks.
 
 # Linux ABI integration test plan
 

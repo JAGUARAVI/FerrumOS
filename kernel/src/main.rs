@@ -58,6 +58,7 @@ mod pipe;
 mod pidfd;
 mod pmm;
 mod procfs;
+mod sysfs;
 mod pty;
 mod pageref;
 mod random;

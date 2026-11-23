@@ -957,6 +957,39 @@ live.  See `docs/PROCFS.md` for the full matrix, placeholders and gaps.
 `tests/linux/proc_probe.c` (static glibc, injected by `abi_test.py`) prints
 `PROC-OK` and per-area markers in `make test-linux`.
 
+## Read-only `/sys` compatibility layer
+
+Linux tasks also resolve a bounded, synthetic, read-only `/sys` (M1) without
+creating VFS nodes or mounting sysfs.  Implemented discovery paths:
+
+* `/sys/kernel/osrelease`
+* `/sys/class/net/<iface>/{address,operstate,ifindex,type,mtu,uevent}`, with
+  `lo` always present and `eth0` only when `net::present()`; the class entry
+  is a symlink to `/sys/devices/virtual/net/<iface>`
+* `/sys/class/drm/card0/{dev,uevent}` and
+  `card0-Virtual-1/status`, only when virtio-gpu created the card
+* `/sys/block/<dev>/{size,dev,ro,uevent}` for every live block-layer device,
+  linked to `/sys/devices/virtual/block/<dev>`
+* `/sys/dev/char/MAJ:MIN` and `/sys/dev/block/MAJ:MIN` symlinks for visible
+  devtmpfs character nodes and live block devices
+* `/sys/devices/virtual/{net,block,drm,char}/...` as the link targets
+
+Attributes are generated on every read from the network stack
+(`net::netinfo()`), block layer (`block::device()`), DRM presence and the
+devtmpfs table; no device is fabricated if the backing subsystem does not
+report it.  Attribute files are `0444` with `st_size = 4096`, directories are
+`0555`, and class/device aliases are `0777` symlinks.  `stat`/`statx` follow
+aliases unless `AT_SYMLINK_NOFOLLOW` is set, `O_NOFOLLOW` returns `ELOOP`,
+read-only opens are enforced, directory reads return `EISDIR`, `getdents64`
+on a file returns `ENOTDIR`, and unknown `/sys` paths return `ENOENT`.
+Block `dev` numbers use the locally administered major 240 plus the block
+layer's stable device index; that is a FerrumOS allocation, not Linux driver
+numbering.  There is no writable sysfs, `uevent` trigger, hotplug netlink,
+partition/class-block tree or PCI/platform hierarchy, so this is discovery
+support rather than udev parity.  See `docs/SYSFS.md` for the full matrix and
+gaps.  `tests/linux/sysfs_probe.c` (static glibc, injected by `abi_test.py`)
+prints `SYSFS-OK` plus per-area markers in `make test-linux`.
+
 ## Reproduce
 
 ```sh
