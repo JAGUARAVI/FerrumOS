@@ -79,7 +79,7 @@ def make_image(kernel, probe, work, tag):
     fs = work / f"{tag}-ffs2.img"
     shutil.copyfile(BUILD / "ffs2.img", fs)
     h = hostfs()
-    r = run([str(h), "--image", str(fs), "--put", str(probe), "/" + PROBE_NAME],
+    r = run([str(h), "--image", str(fs), "--put", str(probe), "/bin/" + PROBE_NAME],
             capture_output=True, text=True)
     if r.returncode != 0:
         fail(f"hostfs put failed:\n{r.stdout}{r.stderr}")
@@ -99,7 +99,7 @@ def make_image(kernel, probe, work, tag):
 def run_probe(disk, work, tag, timeout):
     commands = work / f"{tag}-commands.txt"
     commands.write_text(
-        f"linux /disk/{PROBE_NAME}\n"
+        f"linux /disk/bin/{PROBE_NAME}\n"
         "expect:FRAMEDB-OK\n"
         "shutdown\n",
         encoding="ascii",

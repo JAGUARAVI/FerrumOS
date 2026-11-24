@@ -1,7 +1,7 @@
 /*
  * framedb_probe: fork/COW, teardown, exec and munmap timing for the dense
  * frame-database A/B.  Static glibc, Linux ABI, run as
- * `linux /disk/framedb-probe` from the guest shell.
+ * `linux /disk/bin/framedb-probe` from the guest shell.
  *
  * Each scenario prints one `FRAMEDB key=value` line.  The probe does not
  * itself claim a speedup; tests/perf/framedb_ab.py compares the same probe
