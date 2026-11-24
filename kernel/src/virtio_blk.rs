@@ -26,6 +26,12 @@ const BOUNCE_BYTES: usize = 64 * 1024;
 const BOUNCE_PAGES: usize = BOUNCE_BYTES / 4096;
 const REQUEST_MS: u64 = 10_000;
 const MAX_RECOVERIES: u32 = 2;
+/// One in-flight request may be re-issued after a timeout *and* a successful
+/// device reset.  A timeout under host load is usually starvation, not a
+/// device error; a second failure is reported to the filesystem instead of
+/// looping.  Re-issuing the same LBA is idempotent for reads, writes and
+/// flushes.
+const REQUEST_RETRIES: u32 = 1;
 
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
@@ -114,28 +120,45 @@ impl BlkDev {
     /// successful request clears the consecutive count, so a long-running
     /// browser cannot be permanently disconnected by two unrelated transient
     /// errors.
+    ///
+    /// Every failure path marks the device offline: a half-programmed device
+    /// with a freed/empty queue must never be used for another request (that
+    /// would either fault on the null avail ring or wait forever on a disabled
+    /// queue).
     fn recover(&mut self) -> bool {
         if self.recoveries >= MAX_RECOVERIES {
+            self.offline("recovery budget exhausted");
             return false;
         }
         self.recoveries += 1;
         self.total_recoveries = self.total_recoveries.saturating_add(1);
         if !self.transport.reset() {
+            self.offline("device reset did not complete");
             return false;
         }
         // The device is reset: the old queue is no longer reachable by DMA.
         self.transport.release_queue(&self.queue);
         self.queue = Queue::empty();
         if !self.transport.begin(WANT_LO, 0) {
+            self.offline("feature negotiation failed after reset");
             return false;
         }
         let Some(q) = self.transport.setup_queue(0, QUEUE_SIZE) else {
             self.transport.fail();
+            self.offline("queue setup failed after reset");
             return false;
         };
         self.queue = q;
         self.transport.finish();
         true
+    }
+
+    fn offline(&mut self, why: &str) {
+        if self.used {
+            crate::kprintln!("  virtio-blk: vd offline: {}", why);
+        }
+        self.used = false;
+        self.queue = Queue::empty();
     }
 
     fn check_health(&mut self) -> Result<(), Error> {
@@ -187,75 +210,89 @@ impl BlkDev {
             .checked_mul((self.sector_size / 512) as u64)
             .ok_or(Error::OutOfRange)?;
 
-        unsafe {
-            write_volatile(
-                self.req_pa as *mut BlkReq,
-                BlkReq {
-                    type_,
-                    reserved: 0,
-                    sector,
-                },
-            );
-            write_volatile(self.status_pa as *mut u8, 0xFF);
-            if count != 0 {
-                if write {
-                    core::ptr::copy_nonoverlapping(data, self.bounce_pa as *mut u8, bytes);
-                } else {
-                    // Do not expose stale bounce data to the caller if the
-                    // device returns fewer bytes than requested.
-                    core::ptr::write_bytes(self.bounce_pa as *mut u8, 0, bytes);
+        let mut attempt = 0u32;
+        let id = 'issue: loop {
+            unsafe {
+                write_volatile(
+                    self.req_pa as *mut BlkReq,
+                    BlkReq {
+                        type_,
+                        reserved: 0,
+                        sector,
+                    },
+                );
+                write_volatile(self.status_pa as *mut u8, 0xFF);
+                if count != 0 {
+                    if write {
+                        core::ptr::copy_nonoverlapping(data, self.bounce_pa as *mut u8, bytes);
+                    } else {
+                        // Do not expose stale bounce data to the caller if the
+                        // device returns fewer bytes than requested.
+                        core::ptr::write_bytes(self.bounce_pa as *mut u8, 0, bytes);
+                    }
                 }
             }
-        }
 
-        let q = self.queue;
-        let t = self.transport;
-        t.write_desc(&q, 0, self.req_pa, 16, virtio::VIRTQ_DESC_F_NEXT, 1);
-        if count == 0 {
-            t.write_desc(
-                &q,
-                1,
-                self.status_pa,
-                1,
-                virtio::VIRTQ_DESC_F_WRITE,
-                0,
-            );
-        } else {
-            let flags = virtio::VIRTQ_DESC_F_NEXT
-                | if write { 0 } else { virtio::VIRTQ_DESC_F_WRITE };
-            t.write_desc(&q, 1, self.bounce_pa, bytes as u32, flags, 2);
-            t.write_desc(
-                &q,
-                2,
-                self.status_pa,
-                1,
-                virtio::VIRTQ_DESC_F_WRITE,
-                0,
-            );
-        }
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        t.add_avail(&q, 0);
-        self.requests += 1;
-        let Some((id, _len)) = t.wait_used(&mut self.queue, REQUEST_MS) else {
-            self.errors += 1;
-            self.timeouts += 1;
-            // The descriptor may still be owned by the device.  Report the
-            // visible queue/device state, then reset before any reuse so a
-            // late completion cannot scribble over the next request.
-            let (used, last, avail, qsize, status) = t.queue_state(&self.queue);
-            crate::kprintln!(
-                "  virtio-blk: vd req timeout lba={} count={} type={} used={} last={} avail={} qsize={} status={:#04x}; reset",
-                lba,
-                count,
-                type_,
-                used,
-                last,
-                avail,
-                qsize,
-                status
-            );
-            let _ = self.recover();
-            return Err(Error::Io);
+            let q = self.queue;
+            let t = self.transport;
+            t.write_desc(&q, 0, self.req_pa, 16, virtio::VIRTQ_DESC_F_NEXT, 1);
+            if count == 0 {
+                t.write_desc(
+                    &q,
+                    1,
+                    self.status_pa,
+                    1,
+                    virtio::VIRTQ_DESC_F_WRITE,
+                    0,
+                );
+            } else {
+                let flags = virtio::VIRTQ_DESC_F_NEXT
+                    | if write { 0 } else { virtio::VIRTQ_DESC_F_WRITE };
+                t.write_desc(&q, 1, self.bounce_pa, bytes as u32, flags, 2);
+                t.write_desc(
+                    &q,
+                    2,
+                    self.status_pa,
+                    1,
+                    virtio::VIRTQ_DESC_F_WRITE,
+                    0,
+                );
+            }
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            t.add_avail(&q, 0);
+            self.requests += 1;
+            let Some((id, _len)) = t.wait_used(&mut self.queue, REQUEST_MS) else {
+                self.errors += 1;
+                self.timeouts += 1;
+                // The descriptor may still be owned by the device.  Report the
+                // visible queue/device state, then reset before any reuse so a
+                // late completion cannot scribble over the next request.
+                let (used, last, avail, qsize, status) = t.queue_state(&self.queue);
+                crate::kprintln!(
+                    "  virtio-blk: vd req timeout lba={} count={} type={} used={} last={} avail={} qsize={} status={:#04x}; reset",
+                    lba,
+                    count,
+                    type_,
+                    used,
+                    last,
+                    avail,
+                    qsize,
+                    status
+                );
+                if self.recover() && attempt < REQUEST_RETRIES {
+                    attempt += 1;
+                    crate::kprintln!(
+                        "  virtio-blk: vd re-issue lba={} count={} type={} after reset (attempt {})",
+                        lba,
+                        count,
+                        type_,
+                        attempt
+                    );
+                    continue;
+                }
+                return Err(Error::Io);
+            };
+            break 'issue id;
         };
         if id != 0 {
             self.errors += 1;
