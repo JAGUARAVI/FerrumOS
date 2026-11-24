@@ -35,7 +35,7 @@ with the remaining GPU/EGL/X11 gaps.*
 | Toolkit | yes: bounded `no_std` + `alloc` client, software drawing, ARGB windows/layers, input, focus, configure/resize, damage/commit |
 | Shell | yes: wallpaper, floating ARGB top bar with 5 workspace pills/clock/status, bottom dock, centred launcher grid, taskbar window chips, two startup apps |
 | Demo apps | yes: live Clock, **real PTY-backed terminal** (`/bin/sh` on `/dev/ptmx`, VT100/xterm subset, scrollback, resize, Ctrl-C), live About, live SYS_INFO System Monitor, keybind cheatsheet |
-| Compositor policy | yes: multiple xdg toplevels, click-to-raise, focus-on-map/focus fallback, titlebar move grab, maximize/unmaximize configure, close |
+| Compositor policy | yes: multiple xdg toplevels, click-to-raise, focus-on-map/focus fallback, titlebar move grab, maximize/unmaximize configure, server-side Super+arrow snap left/right/maximize/restore, close |
 | Workspaces | yes, **client-side only**: tag/unmap/remap this shell's toplevels; no workspace protocol |
 | Clipboard | **text selection M1 yes**: compositor `wl_data_device_manager` v3, toolkit `wl_data_source`/`wl_data_offer`, `Clipboard Notes` Ctrl+A/C/V (`make test-wayland-clipboard`); no DnD UI, primary selection, images or external toolkit |
 | GPU / EGL / dmabuf / blur | **no**; CPU XRGB8888/ARGB8888 composition into one DRM dumb buffer |
@@ -55,7 +55,7 @@ with the remaining GPU/EGL/X11 gaps.*
   |  wire.rs / compositor.rs / drm.rs / input.rs                  |
   |  - wl_display/registry/compositor/shm/seat/output/xdg_wm_base |
   |  - wl_shm pools from SCM_RIGHTS memfds                        |
-  |  - stable z-order, click-to-raise, focus, move grab, maximize |
+  |  - stable z-order, click-to-raise, focus, move grab, maximize, snap  |
   |  - CPU composite -> virtio-gpu dumb buffer -> DIRTYFB         |
   +-------------------------------^--------------------------------+
                                   | AF_UNIX /run/wayland-0
@@ -118,6 +118,9 @@ The toolkit is deliberately explicit rather than a generic widget framework.
 * `resize_window(id, w, h)` allocates a new ARGB shm buffer when a nonzero
   configure size arrives; `w == h == 0` restores the window's base floating
   size.  A maximized configure uses the full output with square chrome.
+  The xdg maximized state bit, not `w == h == 0`, is authoritative for
+  chrome: a compositor snap restore may send the saved nonzero floating size
+  with no maximized state.
 * `raise_window(id)` unmaps and remaps the toplevel through `wl_surface`
   commits, then relies on the compositor's normal new-map raise/focus policy.
   No private raise protocol exists.  `unmap_window`/`map_window` expose the
@@ -168,12 +171,26 @@ native-ABI and Linux-ABI compositor builds.
 5. **Maximize/unmaximize/fullscreen.**  The compositor saves the old position,
    moves the toplevel to `(0,0)`, sends the output-size configure with the
    standard state bit, and restores the saved position on unset with a
-   `0,0` configure.  There is no server-side decoration, resize grab or
-   tiling policy.
-6. **Unmap redraw.**  Attach-NULL + commit removes pixels immediately; a
+   `0,0` configure.  There is no server-side decoration or edge-resize grab.
+6. **Server-side snapping.**  On the focused mapped xdg_toplevel the
+   compositor consumes only `Super+Left`, `Super+Right`, `Super+Up` and
+   `Super+Down`.  Left/Right save the floating rectangle, move to
+   `(0,0)`/`(output_w/2,0)` and configure `output_w/2 x output_h` with no
+   maximized state; Up configures the full output with
+   `XDG_STATE_MAXIMIZED`; Down restores the saved position and nonzero
+   floating size with no states.  One `snap_saved` rectangle and one
+   `SnapState` are kept per toplevel; the rectangle is also retained across
+   Left/Right/Up so Down returns to the pre-snap floating window.  An
+   interactive `move` (and a client `resize` request, although there is no
+   edge-resize grab) clears the snap state.  All non-arrow Super chords and
+   all other keys are still forwarded to the focused client; the arrow press
+   and matching release are both swallowed so the client never receives an
+   unmatched arrow.  The existing xdg configure/serial/ack path is used and
+   the client's xdg maximized state bit is the chrome authority.
+7. **Unmap redraw.**  Attach-NULL + commit removes pixels immediately; a
    destroyed buffer and a destroyed/reset surface no longer leave stale
    scanout content.  This is required for close boxes and the launcher menu.
-7. **Placement.**  Initial toplevel placement reserves the top 48 logical
+8. **Placement.**  Initial toplevel placement reserves the top 48 logical
    pixels for a shell panel and cascades at
    `(16 + 32*i, 48 + 32*i)` for `i % 4`.  xdg-shell has no client-positioned
    toplevels; users move windows with `xdg_toplevel.move`.
@@ -209,7 +226,7 @@ xdg popup.
   panel.  It is a 3x2 tile grid with title, keybind hint and OPEN label.  It is
   a client-drawn overlay, not an xdg popup or layer-shell surface.
 * **Windows**: Clock (320x214), Ferrum Terminal (520x330), About (430x286),
-  System Monitor (450x300), Keybindings (500x380) logical bodies, plus the
+  System Monitor (450x300), Keybindings (520x450) logical bodies, plus the
   8px ARGB shadow margin.  Each has rounded chrome, per-app accent, close and
   maximize circles, and a content area.
 * **Clock**: live RTC time/date plus uptime, task count and free memory.
@@ -244,7 +261,8 @@ xdg popup.
 * **System Monitor**: memory meter and rows for tasks, CPUs, uptime, display,
   TSC and ABI, all from live `SYS_INFO`; serial `DESKTOP-SYSMON` records the
   same values.
-* **Keybindings**: 11 keycap rows documenting the real bindings below.
+* **Keybindings**: 15 keycap rows documenting the real bindings below,
+  including the compositor-side snap arrows.
 * **Launcher**: Clock, Terminal, About, System Monitor, Keybindings.  Choosing
   an app already open raises it (switching workspace first if needed);
   otherwise it creates a new toplevel (maximum six windows).
@@ -258,14 +276,21 @@ xdg popup.
   closes the focused visible window; `xdg_toplevel.close` (including the
   compositor's ESC policy) does the same.
 * **Drag**: pointer press on a titlebar calls `xdg_toplevel.move`; the
-  compositor owns the move grab until release.  Maximize circle or `Meta+M`
-  toggles xdg maximize; `Meta+Tab` cycles visible windows.
+  compositor owns the move grab until release and clears any saved snap
+  rectangle.  Maximize circle or `Meta+M` toggles xdg maximize; `Meta+Tab`
+  cycles visible windows.
+* **Snapping**: `Meta+Left`/`Meta+Right` tile the focused toplevel to the left
+  or right half of the output, `Meta+Up` fills the output (maximized state),
+  and `Meta+Down` restores the pre-snap floating position and size.  This is
+  compositor policy in `user/wayland/compositor.rs`; the client never sets
+  its own toplevel position.  There is no drag-to-edge snap or multi-output
+  placement yet.
 * **Keyboard**: `Meta+1..5` workspaces, `Meta+Return`/`Meta+T` terminal,
   `Meta+Space`/`F1` launcher, `Meta+C` clock, `Meta+A` About, `Meta+S` System
   Monitor, `Meta+/` cheatsheet, `Meta+M` maximize, `Meta+Tab` cycle,
-  `Meta+W` close, `Meta+Q` quit.  Only Meta chords are bound: Ctrl+Alt is
-  deliberately not used because Ctrl+C is also the kernel console's SIGINT key
-  in this test environment.
+  `Meta+Left/Right/Up/Down` snap, `Meta+W` close, `Meta+Q` quit.  Only Meta
+  chords are bound: Ctrl+Alt is deliberately not used because Ctrl+C is also
+  the kernel console's SIGINT key in this test environment.
 
 ## Bounds
 
@@ -324,6 +349,7 @@ PASS Ferrum Nocturne palette/chrome + floating bar/dock (QMP pixels)
 PASS workspace pills hide/restore real toplevels
 PASS launcher grid, About, cheatsheet, live System Monitor
 PASS focus/raise, taskbar remap, drag, close, maximize, clean exit 0
+PASS server-side Super+arrow snap left/right/maximize/restore (QMP pixels)
 PASS no-DRM headless self-test
 DESKTOP: PASS
 ```
@@ -331,7 +357,9 @@ DESKTOP: PASS
 The test also prints per-feature `PASS ...` lines for palette samples,
 rounded corners/shadows, workspace hide/remap, launcher grid, About,
 cheatsheet keycaps, live System Monitor values, focus/z-order, drag
-coordinates, close, reopen, maximize configure/resize and exit 0.  The exact
+coordinates, close, reopen, maximize configure/resize, the four snap
+configure/commit sizes, restore geometry and move-clears-snap state, and
+exit 0.  The exact
 palette/layout/keybind/evidence contract is in
 [DESKTOP_THEME.md](DESKTOP_THEME.md).  Evidence is written under `build/`:
 
@@ -342,7 +370,7 @@ palette/layout/keybind/evidence contract is in
 | `build/desktop-workspace1-restored.{ppm,png}` | both toplevels remapped after switching back |
 | `build/desktop-menu.{ppm,png}` | dimmed 6-app launcher grid above windows |
 | `build/desktop-about.{ppm,png}` | About toplevel with lavender identity |
-| `build/desktop-cheatsheet.{ppm,png}` | 11-row keybind cheatsheet with keycaps |
+| `build/desktop-cheatsheet.{ppm,png}` | 15-row keybind cheatsheet with keycaps |
 | `build/desktop-sysmon.{ppm,png}` | live memory meter/tasks/CPUs/uptime |
 | `build/desktop-raise.{ppm,png}` | Terminal raised above Clock by click |
 | `build/desktop-raise-taskbar.{ppm,png}` | taskbar remap raised Clock |
@@ -351,13 +379,17 @@ palette/layout/keybind/evidence contract is in
 | `build/desktop-reopen.{ppm,png}` | `Meta+C` created a new Clock surface |
 | `build/desktop-maximize.{ppm,png}` | full-output ARGB Clock after configure/resize |
 | `build/desktop-unmaximize.{ppm,png}` | restored floating size/position |
+| `build/desktop-snap-left.{ppm,png}` | `Super+Left` Clock in a `w/2 x h` left half |
+| `build/desktop-snap-right.{ppm,png}` | `Super+Right` Clock in the right half |
+| `build/desktop-snap-maximized.{ppm,png}` | `Super+Up` full-output maximized Clock |
+| `build/desktop-snap-restore.{ppm,png}` | `Super+Down` floating geometry and rounded chrome |
 | `build/desktop-test.log` | full serial transcript for both boots |
 
 QMP input used by the gate: absolute tablet motion, left button down/up,
 launcher/dock/workspace/taskbar/close clicks, titlebar drag, keyboard
-`f`/`e`/`r`/Return and Meta+Space/Slash/S/W/C/M/Q.  QMP `screendump` P6 pixels
-are checked with `wayland_test.check_rgb`; the test does not accept a log-only
-claim for visible state.
+`f`/`e`/`r`/Return, Meta+Space/Slash/S/W/C/M/Q and Meta+Left/Right/Up/Down.
+QMP `screendump` P6 pixels are checked with `wayland_test.check_rgb`; the test
+does not accept a log-only claim for visible state.
 
 Coverage boundaries:
 
@@ -391,8 +423,11 @@ Coverage boundaries:
   poll iteration (see WAYLAND.md "Rendering").  There is no client-side
   sub-surface damage list, no multi-output/hotplug, no session manager, no
   logind/D-Bus and no per-user session.
-* No window edge-resize grab, tiling/snapping, compositor workspace protocol,
-  window menus or taskbar thumbnails.  Workspaces are a client-side
+* No window edge-resize grab, drag-to-edge snap, multi-output snap
+  placement, compositor workspace protocol, window menus or taskbar
+  thumbnails.  Keyboard `Super+Left/Right/Up/Down` snapping is implemented
+  as compositor policy for the single output; there is no pointer-edge
+  gesture and no cross-output move.  Workspaces are a client-side
   unmapping model for this shell's own windows only.  The panel/dock/taskbar
   are normal z-ordered role-less surfaces, not layer-shell: dragging a window
   over the top strip covers it until the window is moved away or the bar is
