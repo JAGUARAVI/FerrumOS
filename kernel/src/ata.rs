@@ -1,24 +1,38 @@
-//! ATA PIO driver for the primary IDE bus (ports 0x1F0-0x1F7 / 0x3F6).
+//! ATA PIO + PCI bus-master DMA driver for the legacy IDE buses
+//! (ports 0x1F0-0x1F7 / 0x3F6 and 0x170-0x177 / 0x376).
 //!
-//! Implements LBA28 single- and multi-sector reads and writes, IDENTIFY, drive
-//! presence probing, and MBR partition lookup.  All waits poll BSY/DRQ with a
-//! bounded timeout; a missing or non-ATA device makes [`Ata::init`] return
-//! `None` instead of panicking.
+//! Implements LBA28 and LBA48 single- and multi-sector reads and writes,
+//! IDENTIFY, drive presence probing, and MBR partition lookup.  The normal
+//! path uses the controller's bus-master engine (`READ DMA`/`WRITE DMA`) with
+//! one PRDT page and a 64 KiB bounce buffer allocated below 4 GiB; the
+//! bus-master PRDT address register is only 32 bits wide.  Every transfer is
+//! bounded to 128 sectors / 16 PRDT entries.
 //!
 //! The driver is polled and single-request at a time; [`SpinLock`] protects
-//! the register sequence so it can live in a kernel global and be reached from
-//! several tasks.  Keeping interrupts enabled lets the PIT advance and lets
-//! QEMU process the block AIO completion while a PIO wait yields.  Every wait has a wall-clock bound, and a stuck BSY/DRQ or a
-//! task-file error is recovered with an ATA software reset before the failed
-//! command is retried (bounded).  There is no DMA, no LBA48 and no secondary
-//! channel: the boot disk is a small MBR image, which LBA28 addresses
-//! comfortably.
+//! the register sequence, plus a per-channel lock for the bus-master registers
+//! shared by master and slave.  Interrupts stay enabled (`nIEN` is set) and no
+//! IRQ handler is installed: completion is `BMIDEA=0`, and errors come from
+//! `BMIDEE` plus the task-file `ERR`/`DF` bits.  Keeping interrupts enabled
+//! lets the PIT advance and lets QEMU process the block AIO completion while a
+//! wait yields.  Every wait has a wall-clock bound, and a stuck BSY/DRQ or a
+//! task-file error is recovered with an ATA software reset.
+//!
+//! A failed or unsupported DMA request is stopped, reset and retried through
+//! the validated PIO path for the whole request; a read copies out of the
+//! bounce pages only after a command succeeds, and a failed write is rewritten
+//! from the caller's buffer.  After three DMA failures the drive stays on PIO.
+//! There is no DMA for 4Kn logical sectors (the block layer never registers a
+//! non-512-byte ATA disk), no transfer-mode negotiation, no IRQ/MSI/NCQ and no
+//! secondary-controller-specific tuning.
+
 
 use crate::block::Deadline;
 use crate::io::{inb, io_wait, outb};
+use crate::pci::{self, PciDevice, COMMAND_BUS_MASTER, COMMAND_IO};
+use crate::pmm;
 use crate::sync::SpinLock;
 use core::arch::asm;
-use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU8, Ordering};
 
 pub const SECTOR_SIZE: usize = 512;
 pub const PRIMARY_IO: u16 = 0x1F0;
@@ -50,6 +64,50 @@ const CMD_READ_PIO: u8 = 0x20;
 const CMD_WRITE_PIO: u8 = 0x30;
 const CMD_FLUSH: u8 = 0xE7;
 const CMD_IDENTIFY: u8 = 0xEC;
+
+// LBA48 variants.
+const CMD_READ_PIO_EXT: u8 = 0x24;
+const CMD_WRITE_PIO_EXT: u8 = 0x34;
+const CMD_FLUSH_EXT: u8 = 0xEA;
+
+// Bus-master DMA variants.
+const CMD_READ_DMA: u8 = 0xC8;
+const CMD_WRITE_DMA: u8 = 0xCA;
+const CMD_READ_DMA_EXT: u8 = 0x25;
+const CMD_WRITE_DMA_EXT: u8 = 0x35;
+
+// Legacy Bus Master IDE registers, relative to the channel's 8-byte window.
+const BM_COMMAND: u16 = 0;
+const BM_STATUS: u16 = 2;
+const BM_PRDT: u16 = 4;
+
+const BM_CMD_START: u8 = 0x01;
+const BM_CMD_WRITE: u8 = 0x08;
+const BM_ST_ACTIVE: u8 = 0x01;
+const BM_ST_ERROR: u8 = 0x02;
+const BM_ST_IRQ: u8 = 0x04;
+const BM_ST_CLEAR: u8 = BM_ST_ERROR | BM_ST_IRQ;
+
+/// The bus-master PRDT base register is 32 bits on legacy IDE, so every DMA
+/// page and the PRDT itself must be below 4 GiB.
+const DMA_LIMIT: u64 = 0x1_0000_0000;
+const DMA_PAGE_BYTES: usize = 4096;
+const DMA_DATA_PAGES: usize = 16;
+/// 16 pages of 4 KiB = 64 KiB = 128 sectors, the largest single command.
+const DMA_MAX_SECTORS: usize = DMA_DATA_PAGES * (DMA_PAGE_BYTES / SECTOR_SIZE);
+const DMA_FAILURE_LIMIT: u32 = 3;
+
+/// Test-only compile-time switch used by `tests/fs/ata_dma_test.py`.  Normal
+/// builds never set it; runtime discovery/fallback handles devices without
+/// bus-master DMA.
+const FORCE_PIO: bool = option_env!("FERRUM_ATA_FORCE_PIO").is_some();
+
+/// Test-only fault injection: the first accepted DMA command reports a
+/// timeout after the drive asserts DRQ and before the engine starts.  This
+/// exercises the real abort/reset/PIO-fallback path without a failing disk.
+const DMA_FAIL_ONCE: bool = option_env!("FERRUM_ATA_DMA_FAIL_ONCE").is_some();
+
+static DMA_FAIL_INJECTED: AtomicU8 = AtomicU8::new(0);
 
 /// Upper bound for one PIO sector/register handshake.  QEMU and real drives
 /// complete a sector in well under a millisecond; 10 s only catches a wedged
@@ -89,6 +147,17 @@ unsafe fn outw(port: u16, value: u16) {
         "out dx, ax",
         in("dx") port,
         in("ax") value,
+        options(nomem, nostack, preserves_flags)
+    );
+}
+
+/// 32-bit port write, used by the legacy IDE bus-master PRDT address register.
+#[inline(always)]
+unsafe fn outl(port: u16, value: u32) {
+    asm!(
+        "out dx, eax",
+        in("dx") port,
+        in("eax") value,
         options(nomem, nostack, preserves_flags)
     );
 }
@@ -188,11 +257,32 @@ pub struct Ata {
     retries: AtomicU32,
     error_logs: AtomicU32,
     last_status: AtomicU8,
+    // Bus-master DMA.  Pages are allocated once at probe time and live for the
+    // kernel's lifetime; only the counters change after init.
+    bm_base: u16,
+    dma_pages: [u64; DMA_DATA_PAGES],
+    dma_prdt: u64,
+    dma_ok: bool,
+    dma_failures: AtomicU32,
+    dma_first_read: AtomicU8,
+    dma_first_write: AtomicU8,
+    dma_first_lba48: AtomicU8,
 }
 
 // After `init` every field except the lock is immutable; the lock serialises
 // register access, so sharing an `Ata` between tasks is sound.
 unsafe impl Sync for Ata {}
+
+/// One lock per IDE channel.  The bus-master command/status registers and the
+/// PRDT base are shared by the master and slave on a channel, so per-drive
+/// locking alone is not enough once DMA is enabled.  PIO takes it too, which
+/// also removes the old theoretical interleave between the two drives.
+static CHANNEL_LOCKS: [SpinLock; 2] = [SpinLock::new(), SpinLock::new()];
+
+#[inline]
+fn channel_lock(channel: u8) -> &'static SpinLock {
+    &CHANNEL_LOCKS[(channel & 1) as usize]
+}
 
 impl Ata {
     /// Probe the primary master.  Returns `None` when there is no (P)ATA
@@ -230,6 +320,14 @@ impl Ata {
             retries: AtomicU32::new(0),
             error_logs: AtomicU32::new(0),
             last_status: AtomicU8::new(0),
+            bm_base: 0,
+            dma_pages: [0; DMA_DATA_PAGES],
+            dma_prdt: 0,
+            dma_ok: false,
+            dma_failures: AtomicU32::new(0),
+            dma_first_read: AtomicU8::new(0),
+            dma_first_write: AtomicU8::new(0),
+            dma_first_lba48: AtomicU8::new(0),
         };
 
         // The driver polls; mask the drive's IRQ14/15 line so a completed
@@ -282,15 +380,29 @@ impl Ata {
         }
 
         let lba_supported = id[49] & (1 << 9) != 0;
-        let raw_sectors = (id[60] as u32) | ((id[61] as u32) << 16);
-        if raw_sectors == 0 || !lba_supported {
+        let dma_supported = id[49] & (1 << 8) != 0;
+        let raw28 = (id[60] as u32) | ((id[61] as u32) << 16);
+        let raw48 = (id[100] as u64)
+            | ((id[101] as u64) << 16)
+            | ((id[102] as u64) << 32)
+            | ((id[103] as u64) << 48);
+        let lba48_hw = (id[83] & (1 << 10) != 0)
+            && (id[86] & (1 << 10) != 0)
+            && raw48 != 0;
+        if !lba_supported || (raw28 == 0 && !lba48_hw) {
             return None;
         }
-        // LBA28 can address sectors 0..=0x0FFF_FFFF.
-        let sectors = raw_sectors.min(LBA28_MAX + 1);
-        let lba48 = (id[83] & (1 << 10) != 0)
-            && (id[86] & (1 << 10) != 0)
-            && ((id[100] as u32) | ((id[101] as u32) << 16) != 0);
+        // LBA28 addresses 2^28 sectors.  An LBA48 drive reports its real
+        // capacity in words 100..103; the public sector API is u32, so cap a
+        // very large drive at 2^32-1 sectors (2 TiB) rather than truncating.
+        let (sectors, lba48) = if lba48_hw {
+            (raw48.min(u32::MAX as u64) as u32, true)
+        } else {
+            (raw28.min(LBA28_MAX + 1), false)
+        };
+        if sectors == 0 {
+            return None;
+        }
 
         let mut model = [0u8; 41];
         ata_word_string(&id, 27, 20, &mut model);
@@ -303,6 +415,7 @@ impl Ata {
         ata.lba48 = lba48;
         ata.model = model;
         ata.serial = serial;
+        ata.setup_dma(dma_supported);
         Some(ata)
     }
 
@@ -338,6 +451,119 @@ impl Ata {
         })
     }
 
+    /// Bring up the PCI bus-master path if the drive, controller and low
+    /// memory all allow it.  Any failure is logged and leaves the drive fully
+    /// usable through PIO; it never fails the probe.
+    fn setup_dma(&mut self, dma_supported: bool) {
+        let ch = self.channel;
+        let dm = if self.drive == 0 { 'm' } else { 's' };
+        if FORCE_PIO {
+            crate::kprintln!("  ata{}{}: DMA disabled at build time (PIO only)", ch, dm);
+            return;
+        }
+        if !dma_supported {
+            crate::kprintln!("  ata{}{}: DMA unsupported by drive; PIO only", ch, dm);
+            return;
+        }
+        let Some((dev, bm_base)) = find_ide_bm(ch) else {
+            crate::kprintln!(
+                "  ata{}{}: DMA unavailable (no PCI bus-master BAR); PIO only",
+                ch,
+                dm
+            );
+            return;
+        };
+        if !self.alloc_dma_pages() {
+            crate::kprintln!(
+                "  ata{}{}: DMA unavailable (no <4 GiB pages); PIO only",
+                ch,
+                dm
+            );
+            return;
+        }
+
+        // The firmware normally leaves the controller decoded; make I/O and
+        // bus mastering explicit and verify the bit, because a controller that
+        // refuses it would let the engine start silently and never complete.
+        let cmd = pci::command(&dev);
+        pci::set_command(&dev, cmd | COMMAND_IO | COMMAND_BUS_MASTER);
+        if pci::command(&dev) & COMMAND_BUS_MASTER == 0 {
+            self.free_dma_pages();
+            crate::kprintln!(
+                "  ata{}{}: DMA unavailable (PCI bus mastering refused); PIO only",
+                ch,
+                dm
+            );
+            return;
+        }
+
+        // Stop a stale firmware/previous-boot engine and clear the latches.
+        unsafe {
+            outb(bm_base + BM_COMMAND, 0);
+            outb(bm_base + BM_STATUS, BM_ST_CLEAR);
+        }
+        self.bm_base = bm_base;
+        self.dma_ok = true;
+        crate::kprintln!(
+            "  ata{}{}: bus-master DMA enabled (BAR {:#06x}, {} KiB bounce, {})",
+            ch,
+            dm,
+            bm_base,
+            (DMA_DATA_PAGES * (DMA_PAGE_BYTES / 1024)) as u32,
+            if self.lba48 { "LBA48" } else { "LBA28" }
+        );
+    }
+
+    fn alloc_dma_pages(&mut self) -> bool {
+        let mut n = 0usize;
+        while n < DMA_DATA_PAGES + 1 {
+            match pmm::alloc_zeroed_page_below(DMA_LIMIT) {
+                Some(pa) if pa < DMA_LIMIT => {
+                    if n < DMA_DATA_PAGES {
+                        self.dma_pages[n] = pa;
+                    } else {
+                        self.dma_prdt = pa;
+                    }
+                    n += 1;
+                }
+                _ => {
+                    for i in 0..n {
+                        let pa = if i < DMA_DATA_PAGES {
+                            self.dma_pages[i]
+                        } else {
+                            self.dma_prdt
+                        };
+                        if pa != 0 {
+                            pmm::free_page(pa);
+                        }
+                    }
+                    self.dma_pages = [0; DMA_DATA_PAGES];
+                    self.dma_prdt = 0;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn free_dma_pages(&mut self) {
+        for i in 0..DMA_DATA_PAGES {
+            if self.dma_pages[i] != 0 {
+                pmm::free_page(self.dma_pages[i]);
+                self.dma_pages[i] = 0;
+            }
+        }
+        if self.dma_prdt != 0 {
+            pmm::free_page(self.dma_prdt);
+            self.dma_prdt = 0;
+        }
+    }
+
+    #[inline]
+    fn dma_ready(&self) -> bool {
+        self.dma_ok && self.dma_failures.load(Ordering::Relaxed) < DMA_FAILURE_LIMIT
+    }
+
     /// Read one 512-byte sector.
     pub fn read_sector(&self, lba: u32, out: &mut [u8; SECTOR_SIZE]) -> Result<(), AtaError> {
         self.read_sectors(lba, 1, &mut out[..])
@@ -349,7 +575,9 @@ impl Ata {
     }
 
     /// Read `count` consecutive sectors into `out` (which must hold
-    /// `count * 512` bytes).  Uses PIO, at most 128 sectors per command.
+    /// `count * 512` bytes).  Uses bus-master DMA when available, in bounded
+    /// 128-sector commands, and falls back to the validated PIO path for the
+    /// whole request after any DMA error.
     ///
     /// A timeout or task-file error resets the channel with SRST and retries
     /// the whole request up to [`MAX_RETRIES`] times; the error is returned
@@ -363,11 +591,32 @@ impl Ata {
             return Err(AtaError::BadRequest);
         }
         let end = lba as u64 + count as u64;
-        if end > self.sectors as u64 || lba > LBA28_MAX {
+        if end > self.sectors as u64 {
+            return Err(AtaError::OutOfRange);
+        }
+        if !self.lba48 && end > LBA28_MAX as u64 + 1 {
             return Err(AtaError::OutOfRange);
         }
 
+        // The bus-master PRDT base and command/status registers are shared by
+        // the master and slave on one channel, so the whole request holds the
+        // channel lock before the per-drive task-file lock.
+        let _chan = channel_lock(self.channel).lock();
         let _guard = self.lock.lock();
+        if self.dma_ready() {
+            match self.read_sectors_dma_locked(lba, count, out) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.report_dma_failure("dma read", lba, count, e);
+                    self.abort_dma_locked();
+                    if self.reset_locked().is_err() {
+                        return Err(e);
+                    }
+                    // A failed read has copied nothing out of the bounce
+                    // pages; the PIO loop below rewrites the whole range.
+                }
+            }
+        }
         let mut attempt = 0u32;
         loop {
             match self.read_sectors_locked(lba, count, out) {
@@ -395,7 +644,7 @@ impl Ata {
         let mut remaining = count;
         while remaining > 0 {
             let chunk = remaining.min(128) as u8; // 1..=128, never zero
-            self.issue(cur, chunk, CMD_READ_PIO)?;
+            self.issue(cur, chunk, false)?;
             for _ in 0..chunk {
                 self.wait_drq()?;
                 // The sector buffer is contiguous and sector-aligned; one
@@ -411,12 +660,16 @@ impl Ata {
         Ok(())
     }
 
-    /// Write `count` consecutive sectors from `data`.  The drive's write cache
-    /// is *not* flushed here: a barrier is a property of the caller's commit
-    /// protocol, not of every transfer.  FFS2 issues explicit `flush()` calls
-    /// between its data, metadata and superblock phases (see
-    /// `ffs2_rw/commit.rs`), so a per-write flush only multiplied the device
-    /// cache round trips without adding durability.
+    /// Write `count` consecutive sectors from `data`.  Uses bus-master DMA
+    /// when available and falls back to PIO for the whole request after a DMA
+    /// failure; a failed write is safe to rewrite because the same bytes go to
+    /// the same sectors.
+    ///
+    /// The drive's write cache is *not* flushed here: a barrier is a property
+    /// of the caller's commit protocol, not of every transfer.  FFS2 issues
+    /// explicit `flush()` calls between its data, metadata and superblock
+    /// phases (see `ffs2_rw/commit.rs`), so a per-write flush only multiplied
+    /// the device cache round trips without adding durability.
     pub fn write_sectors(&self, lba: u32, count: usize, data: &[u8]) -> Result<(), AtaError> {
         if !self.present || count == 0 {
             return if count == 0 { Ok(()) } else { Err(AtaError::NotPresent) };
@@ -426,11 +679,29 @@ impl Ata {
             return Err(AtaError::BadRequest);
         }
         let end = lba as u64 + count as u64;
-        if end > self.sectors as u64 || lba > LBA28_MAX {
+        if end > self.sectors as u64 {
+            return Err(AtaError::OutOfRange);
+        }
+        if !self.lba48 && end > LBA28_MAX as u64 + 1 {
             return Err(AtaError::OutOfRange);
         }
 
+        let _chan = channel_lock(self.channel).lock();
         let _guard = self.lock.lock();
+        if self.dma_ready() {
+            match self.write_sectors_dma_locked(lba, count, data) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    self.report_dma_failure("dma write", lba, count, e);
+                    self.abort_dma_locked();
+                    if self.reset_locked().is_err() {
+                        return Err(e);
+                    }
+                    // Rewrite the whole request through PIO; the caller's
+                    // buffer is unchanged and the same sectors are rewritten.
+                }
+            }
+        }
         let mut attempt = 0u32;
         loop {
             match self.write_sectors_locked(lba, count, data) {
@@ -458,7 +729,7 @@ impl Ata {
         let mut remaining = count;
         while remaining > 0 {
             let chunk = remaining.min(128) as u8;
-            self.issue(cur, chunk, CMD_WRITE_PIO)?;
+            self.issue(cur, chunk, true)?;
             for _ in 0..chunk {
                 self.wait_drq()?;
                 let src = unsafe { data.as_ptr().add(pos) } as *const u16;
@@ -478,6 +749,7 @@ impl Ata {
         if !self.present {
             return Err(AtaError::NotPresent);
         }
+        let _chan = channel_lock(self.channel).lock();
         let _guard = self.lock.lock();
         let mut attempt = 0u32;
         loop {
@@ -539,7 +811,7 @@ impl Ata {
     fn flush_locked(&self) -> Result<(), AtaError> {
         self.select(if self.drive == 0 { 0xA0 } else { 0xB0 });
         self.wait_not_busy()?;
-        self.write_command(CMD_FLUSH);
+        self.write_command(if self.lba48 { CMD_FLUSH_EXT } else { CMD_FLUSH });
         self.wait_not_busy()?;
         let st = self.status();
         if st & ST_ERR != 0 {
@@ -715,29 +987,62 @@ impl Ata {
         0xE0 | ((self.drive & 1) << 4) | ((lba >> 24) as u8 & 0x0F)
     }
 
-    /// Program the task file and issue a read/write command.
+    /// Program the task file and issue a read/write command.  The LBA48 task
+    /// file is selected only when the drive supports it and the request needs
+    /// more than 28 address bits.
     ///
     /// Device/Head is only written after the currently selected device is no
     /// longer BSY; writing it during a transfer is illegal in ATA and QEMU can
     /// drop the following command, leaving BSY set forever.  If the bus reads
     /// as absent (0x00/0xFF), select the target first so a slave probe does
     /// not make a present master unreachable.
-    fn issue(&self, lba: u32, count: u8, command: u8) -> Result<(), AtaError> {
-        if lba > LBA28_MAX || count == 0 {
+    fn issue(&self, lba: u32, count: u8, write: bool) -> Result<(), AtaError> {
+        if count == 0 {
             return Err(AtaError::BadRequest);
+        }
+        let lba64 = lba as u64;
+        let lba48 = self.lba48 && (lba64 + count as u64) > (LBA28_MAX as u64 + 1);
+        if !self.lba48 && (lba64 + count as u64) > (LBA28_MAX as u64 + 1) {
+            return Err(AtaError::OutOfRange);
         }
         let st = self.status();
         if st != 0 && st != 0xFF && st & ST_BSY != 0 {
             self.wait_not_busy_probe()?;
         }
-        self.select(self.drive_head(lba));
+        self.select(if lba48 {
+            0x40 | ((self.drive & 1) << 4)
+        } else {
+            self.drive_head(lba)
+        });
         self.wait_not_busy_probe()?;
-        self.write_reg(REG_FEATURES, 0);
-        self.write_reg(REG_SECTOR_COUNT, count);
-        self.write_reg(REG_LBA0, lba as u8);
-        self.write_reg(REG_LBA1, (lba >> 8) as u8);
-        self.write_reg(REG_LBA2, (lba >> 16) as u8);
-        self.write_command(command);
+        if lba48 {
+            // ATA-6 6.20: high-order bytes first, then the low bytes.  Each
+            // write to a task-file register shifts the previous value into the
+            // HOB, so this order leaves LBA3..5/count-high visible to the
+            // command.
+            self.write_reg(REG_FEATURES, 0);
+            self.write_reg(REG_SECTOR_COUNT, 0); // HOB count high; chunks <= 128
+            self.write_reg(REG_LBA0, (lba64 >> 24) as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 32) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 40) as u8);
+            self.write_reg(REG_FEATURES, 0);
+            self.write_reg(REG_SECTOR_COUNT, count);
+            self.write_reg(REG_LBA0, lba64 as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 8) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 16) as u8);
+        } else {
+            self.write_reg(REG_FEATURES, 0);
+            self.write_reg(REG_SECTOR_COUNT, count);
+            self.write_reg(REG_LBA0, lba64 as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 8) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 16) as u8);
+        }
+        self.write_command(match (write, lba48) {
+            (false, false) => CMD_READ_PIO,
+            (true, false) => CMD_WRITE_PIO,
+            (false, true) => CMD_READ_PIO_EXT,
+            (true, true) => CMD_WRITE_PIO_EXT,
+        });
         self.delay_400ns();
         // Catch immediate errors (e.g. out-of-range LBA) before data transfer.
         let st = self.status();
@@ -752,6 +1057,317 @@ impl Ata {
         }
         Ok(())
     }
+
+    // -- bus-master DMA ----------------------------------------------------
+
+    fn read_sectors_dma_locked(
+        &self,
+        lba: u32,
+        count: usize,
+        out: &mut [u8],
+    ) -> Result<(), AtaError> {
+        let mut cur = lba;
+        let mut pos = 0usize;
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(DMA_MAX_SECTORS);
+            let bytes = chunk * SECTOR_SIZE;
+            let entries = self.fill_prdt(bytes);
+            self.dma_command(cur, chunk, false, entries)?;
+            // Only copy after a successful command: a failed DMA read must
+            // never leave partial engine data looking like valid output.
+            unsafe {
+                let mut dst = out.as_mut_ptr().add(pos);
+                let mut left = bytes;
+                for i in 0..entries {
+                    let n = left.min(DMA_PAGE_BYTES);
+                    core::ptr::copy_nonoverlapping(
+                        self.dma_pages[i] as *const u8,
+                        dst,
+                        n,
+                    );
+                    dst = dst.add(n);
+                    left -= n;
+                }
+            }
+            cur += chunk as u32;
+            pos += bytes;
+            remaining -= chunk;
+        }
+        Ok(())
+    }
+
+    fn write_sectors_dma_locked(
+        &self,
+        lba: u32,
+        count: usize,
+        data: &[u8],
+    ) -> Result<(), AtaError> {
+        let mut cur = lba;
+        let mut pos = 0usize;
+        let mut remaining = count;
+        while remaining > 0 {
+            let chunk = remaining.min(DMA_MAX_SECTORS);
+            let bytes = chunk * SECTOR_SIZE;
+            self.load_bounce(&data[pos..pos + bytes], bytes);
+            let entries = self.fill_prdt(bytes);
+            self.dma_command(cur, chunk, true, entries)?;
+            cur += chunk as u32;
+            pos += bytes;
+            remaining -= chunk;
+        }
+        // No cache flush: durability is the caller's barrier (see
+        // `write_sectors`).  FFS2 flushes between its commit phases.
+        Ok(())
+    }
+
+    fn load_bounce(&self, src: &[u8], bytes: usize) {
+        let mut off = 0usize;
+        let mut left = bytes;
+        let mut page = 0usize;
+        while left > 0 {
+            let n = left.min(DMA_PAGE_BYTES);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(off),
+                    self.dma_pages[page] as *mut u8,
+                    n,
+                );
+            }
+            off += n;
+            left -= n;
+            page += 1;
+        }
+    }
+
+    /// Fill the PRDT for `bytes` (<= 64 KiB), one 4 KiB page per entry.
+    ///
+    /// Legacy BMIDE PRD entries carry the actual byte count (0 means 64 KiB),
+    /// not AHCI's `length - 1`; bit 0 is reserved.  Every entry here is a whole
+    /// page or a bounded tail, so no entry crosses a 64 KiB boundary.
+    fn fill_prdt(&self, bytes: usize) -> usize {
+        let entries = (bytes + DMA_PAGE_BYTES - 1) / DMA_PAGE_BYTES;
+        debug_assert!(entries <= DMA_DATA_PAGES && entries > 0);
+        let prdt = self.dma_prdt as *mut u8;
+        let mut left = bytes;
+        for i in 0..entries {
+            let n = left.min(DMA_PAGE_BYTES);
+            let eot = if i + 1 == entries { 1u32 << 31 } else { 0 };
+            unsafe {
+                core::ptr::write_volatile(
+                    prdt.add(i * 8) as *mut u32,
+                    self.dma_pages[i] as u32,
+                );
+                core::ptr::write_volatile(
+                    prdt.add(i * 8 + 4) as *mut u32,
+                    (n as u32 & 0xFFFF) | eot,
+                );
+            }
+            left -= n;
+        }
+        entries
+    }
+
+    fn dma_command(
+        &self,
+        lba: u32,
+        count: usize,
+        write: bool,
+        entries: usize,
+    ) -> Result<(), AtaError> {
+        if count == 0
+            || count > DMA_MAX_SECTORS
+            || entries == 0
+            || entries > DMA_DATA_PAGES
+        {
+            return Err(AtaError::BadRequest);
+        }
+        let lba64 = lba as u64;
+        let lba48 = self.lba48 && (lba64 + count as u64) > (LBA28_MAX as u64 + 1);
+        let head = if lba48 {
+            0x40 | ((self.drive & 1) << 4)
+        } else {
+            self.drive_head(lba)
+        };
+        let st = self.status();
+        if st != 0 && st != 0xFF && st & ST_BSY != 0 {
+            self.wait_not_busy_probe()?;
+        }
+        self.select(head);
+        self.wait_not_busy_probe()?;
+
+        // Program the PRDT and direction while the engine is stopped.  The
+        // start bit is set only after the ATA command has asserted DRQ: that
+        // makes the "engine observed active" and "device busy" states
+        // unambiguous and avoids treating a not-yet-started command as a
+        // completed transfer.
+        let dir = if write { BM_CMD_WRITE } else { 0 };
+        unsafe {
+            outl(self.bm_base + BM_PRDT, self.dma_prdt as u32);
+            outb(self.bm_base + BM_STATUS, BM_ST_CLEAR);
+            outb(self.bm_base + BM_COMMAND, dir);
+        }
+        fence(Ordering::SeqCst);
+
+        self.write_reg(REG_FEATURES, 0);
+        if lba48 {
+            self.write_reg(REG_SECTOR_COUNT, (count >> 8) as u8);
+            self.write_reg(REG_LBA0, (lba64 >> 24) as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 32) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 40) as u8);
+            self.write_reg(REG_FEATURES, 0);
+            self.write_reg(REG_SECTOR_COUNT, count as u8);
+            self.write_reg(REG_LBA0, lba64 as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 8) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 16) as u8);
+        } else {
+            self.write_reg(REG_SECTOR_COUNT, count as u8);
+            self.write_reg(REG_LBA0, lba64 as u8);
+            self.write_reg(REG_LBA1, (lba64 >> 8) as u8);
+            self.write_reg(REG_LBA2, (lba64 >> 16) as u8);
+        }
+        self.write_command(match (write, lba48) {
+            (false, false) => CMD_READ_DMA,
+            (true, false) => CMD_WRITE_DMA,
+            (false, true) => CMD_READ_DMA_EXT,
+            (true, true) => CMD_WRITE_DMA_EXT,
+        });
+        self.delay_400ns();
+
+        let mut st = self.status();
+        if st == 0 || st == 0xFF {
+            return Err(AtaError::NotPresent);
+        }
+        if st & ST_ERR != 0 {
+            return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
+        }
+        if st & ST_DF != 0 {
+            return Err(AtaError::DeviceFault);
+        }
+
+        // A DMA command must assert DRQ (or at least BSY) before the engine is
+        // started; otherwise there is nothing to transfer and starting would
+        // leave the engine waiting until the timeout.
+        let mut deadline = Deadline::new(IO_TIMEOUT_MS);
+        while st & (ST_BSY | ST_DRQ) == 0 {
+            if deadline.expired() {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::Timeout);
+            }
+            crate::block::poll_yield();
+            let st2 = self.status();
+            if st2 == 0 || st2 == 0xFF {
+                return Err(AtaError::NotPresent);
+            }
+            if st2 & ST_ERR != 0 {
+                return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
+            }
+            if st2 & ST_DF != 0 {
+                return Err(AtaError::DeviceFault);
+            }
+            st = st2;
+        }
+
+        if DMA_FAIL_ONCE && DMA_FAIL_INJECTED.swap(1, Ordering::Relaxed) == 0 {
+            // Test-only: the drive has accepted the command and is waiting
+            // for DMA.  Report a controller timeout so the caller runs the
+            // real abort + SRST + PIO fallback against a live command.
+            self.last_status.store(st, Ordering::Relaxed);
+            return Err(AtaError::Timeout);
+        }
+
+        fence(Ordering::SeqCst);
+        unsafe { outb(self.bm_base + BM_COMMAND, dir | BM_CMD_START) };
+
+        while {
+            let bm = unsafe { inb(self.bm_base + BM_STATUS) };
+            let st = self.status();
+            if bm & BM_ST_ERROR != 0 {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
+            }
+            if st == 0 || st == 0xFF {
+                return Err(AtaError::NotPresent);
+            }
+            if deadline.expired() {
+                self.last_status.store(st, Ordering::Relaxed);
+                return Err(AtaError::Timeout);
+            }
+            // Completion: the engine is idle and the drive has released both
+            // BSY and DRQ.  EOT on the last PRDT entry is what clears BMIDEA.
+            bm & BM_ST_ACTIVE != 0 || st & (ST_BSY | ST_DRQ) != 0
+        } {
+            crate::block::poll_yield();
+        }
+
+        // Stop the engine and clear error/interrupt latches; EOT on the last
+        // PRDT entry is what made the engine clear BMIDEA above.
+        unsafe {
+            outb(self.bm_base + BM_COMMAND, 0);
+            outb(self.bm_base + BM_STATUS, BM_ST_CLEAR);
+        }
+        fence(Ordering::SeqCst);
+
+        let st = self.status();
+        if st & ST_ERR != 0 {
+            return Err(AtaError::DeviceError(self.read_reg(REG_ERROR)));
+        }
+        if st & ST_DF != 0 {
+            return Err(AtaError::DeviceFault);
+        }
+
+        let flag = if write {
+            &self.dma_first_write
+        } else {
+            &self.dma_first_read
+        };
+        if flag.swap(1, Ordering::Relaxed) == 0 {
+            crate::kprintln!(
+                "  ata{}{}: first DMA {} ok (lba={}, {} sectors)",
+                self.channel,
+                if self.drive == 0 { 'm' } else { 's' },
+                if write { "write" } else { "read" },
+                lba,
+                count
+            );
+        }
+        if lba48 && self.dma_first_lba48.swap(1, Ordering::Relaxed) == 0 {
+            crate::kprintln!(
+                "  ata{}{}: first LBA48 DMA {} ok (lba={}, {} sectors)",
+                self.channel,
+                if self.drive == 0 { 'm' } else { 's' },
+                if write { "write" } else { "read" },
+                lba,
+                count
+            );
+        }
+        Ok(())
+    }
+
+    /// Stop the engine and clear its latches after a failed command.
+    fn abort_dma_locked(&self) {
+        if !self.dma_ok {
+            return;
+        }
+        unsafe {
+            outb(self.bm_base + BM_COMMAND, 0);
+            outb(self.bm_base + BM_STATUS, BM_ST_CLEAR);
+        }
+    }
+
+    fn report_dma_failure(&self, op: &str, lba: u32, count: usize, e: AtaError) {
+        self.report_error(op, lba, count, e);
+        let n = self.dma_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == DMA_FAILURE_LIMIT {
+            crate::kprintln!(
+                "  ata{}{}: DMA failed {} times; continuing with PIO only",
+                self.channel,
+                if self.drive == 0 { 'm' } else { 's' },
+                DMA_FAILURE_LIMIT
+            );
+        }
+    }
+
 
     fn wait_not_busy_probe(&self) -> Result<(), AtaError> {
         let mut deadline = Deadline::new(PROBE_TIMEOUT_MS);
@@ -770,6 +1386,60 @@ impl Ata {
             crate::block::poll_yield();
         }
     }
+}
+
+/// Find the legacy IDE controller's PCI bus-master function.
+///
+/// The controller normally sits on bus 0 (PIIX3/ICH), but scanning buses 0..3
+/// also covers one bridge level without the cost of a full 256-bus walk.
+/// PIIX3-class controllers expose the bus-master BAR4 even when the legacy
+/// command BARs read as zero, so a matching command BAR is a preference, not a
+/// requirement.  Returns the device and the channel's 8-byte register window.
+fn find_ide_bm(channel: u8) -> Option<(PciDevice, u16)> {
+    let mut fallback: Option<(PciDevice, u16)> = None;
+    let cmd_bar = if channel == 0 { 0 } else { 2 };
+    for bus in 0..=3u8 {
+        for dev in 0..32u8 {
+            for func in 0..8u8 {
+                let vendor = pci::read16(bus, dev, func, 0x00);
+                if vendor == 0xFFFF {
+                    continue;
+                }
+                let class = pci::read8(bus, dev, func, 0x0B);
+                let subclass = pci::read8(bus, dev, func, 0x0A);
+                let prog_if = pci::read8(bus, dev, func, 0x09);
+                if class != 0x01 || subclass != 0x01 || prog_if & 0x80 == 0 {
+                    continue;
+                }
+                let mut d = PciDevice::empty();
+                d.bus = bus;
+                d.dev = dev;
+                d.func = func;
+                d.vendor = vendor;
+                d.device = pci::read16(bus, dev, func, 0x02);
+                d.class = class;
+                d.subclass = subclass;
+                d.prog_if = prog_if;
+                let Some(bm_port) = pci::io_bar(&d, 4) else {
+                    continue;
+                };
+                // BAR4 is a 16-byte window (two 8-byte channels); reject a
+                // port whose second channel would wrap the 16-bit I/O space.
+                if bm_port > 0xFFFF - 16 {
+                    continue;
+                }
+                let bm_base = bm_port + channel as u16 * 8;
+                let matches_legacy = pci::io_bar(&d, cmd_bar) == Some(if channel == 0 { 0x1F0 } else { 0x170 });
+                if matches_legacy {
+                    return Some((d, bm_base));
+                }
+                if fallback.is_none() {
+                    fallback = Some((d, bm_base));
+                }
+            }
+        }
+    }
+    fallback
 }
 
 /// A device error/timeout may be transient; a device fault or an absent drive
