@@ -154,12 +154,12 @@ Current build facts from the linked ELF:
 
 ```text
 __kernel_start = 0x01000000
-__kernel_end   = 0x01c8e000
-__stack_top    = 0x01d0e000
-build/kernel.bin = 11,946,432 bytes
+__kernel_end   = 0x01c91000
+__stack_top    = 0x01d11000
+build/kernel.bin = 11,957,264 bytes
 ```
 
-The image, BSS, and 512 KiB boot stack occupy 13.05 MiB of the 64 MiB growth
+The image, BSS, and 512 KiB boot stack occupy 13.07 MiB of the 64 MiB growth
 bound. The linker asserts `__kernel_start == 0x01000000` and
 `__stack_top <= __kernel_start + 0x04000000`; both pass.
 
@@ -524,6 +524,11 @@ at 256 MiB. `fork`/`vfork`/`execve`, glibc pthreads, demand-paged anonymous
 mappings with zero-fill faults, COW `fork`, file-backed `mmap` through the
 page cache and the high arena are implemented; the ELF loader itself is eager.
 
+Linux exec ASLR M1 randomizes the initial stack base, high-mmap cursor, PIE/
+`ET_DYN` bias and `ld.so` base within bounded ranges; static `ET_EXEC` stays at
+`0x400000`, `ADDR_NO_RANDOMIZE` selects the deterministic layout, and native
+images remain fixed. See [SECURITY.md](SECURITY.md) and [LINUX_ABI.md](LINUX_ABI.md).
+
 Native anonymous mappings and stacks are eager zeroed pages
 (`user::map_range`). Linux anonymous mappings are demand-paged; file-backed
 mappings use the bounded 32 MiB page cache. See [MEMORY.md](MEMORY.md) and
@@ -586,7 +591,7 @@ identity window live at `0xFFFF_C000_0000_0000` upward, one PML4 slot per
 
 | Subsystem | Files | Coverage | Gate / limits |
 |-----------|-------|----------|---------------|
-| Block | `ata.rs`, `ahci.rs`, `nvme.rs` | ATA PIO (LBA28/48), AHCI port DMA, NVMe single queue + namespace 1 with MSI-X/MSI or polled fallback | `make test-fs`, `tests/nvme`, `make test-irq`; all polled except the NVMe completion vector |
+| Block | `ata.rs`, `ahci.rs`, `nvme.rs` | ATA bus-master DMA/PIO (LBA28/48), AHCI port DMA, NVMe single queue + namespace 1 with MSI-X/MSI or polled fallback | `make test-fs`, `tests/nvme`, `make test-irq`; all polled except the NVMe completion vector |
 | virtio-blk/net | `virtio.rs`, `virtio_blk.rs`, `virtio_net.rs` | modern virtio 1.0 PCI transport | `make test-virtio` |
 | USB | `usb.rs`, `usb_hid.rs` | xHCI root ports and USB 2.0 hubs, boot HID, BOT storage | `make test-usb`, `test-usb-hub`, `test-usb-storage`; PIT-polled |
 | Network | `e1000.rs`, `virtio_net.rs`, `net.rs` | IPv4, ARP/ICMP/UDP/TCP/DNS/DHCP, loopback IPv6, sockets | `make test-net`; no external IPv6/NDP |
@@ -680,7 +685,7 @@ The kernel enforces the following boundaries:
 | Seccomp | Bounded | strict and classic-BPF filter modes, TSYNC install path; `SECCOMP_RET_USER_NOTIF` returns `ENOSYS` |
 | W^X for native user images | Implemented | `user.ld` R+X/R+W segments, `validate.sh` rejects W+X |
 | SMP isolation | Bounded | ring-3 and the shell are BSP-pinned; kernel threads may run on APs |
-| ASLR / stack canaries | Not implemented | fixed native and Linux anchors; no canaries |
+| ASLR / stack canaries | Bounded (Linux) / none (native) | Linux ASLR M1 randomizes stack/mmap/PIE/ld.so; static ET_EXEC and native images fixed; no canaries/KASLR |
 | Physical-hardware hardening | Not verified | QEMU TCG only; no IOMMU or firmware-hardening claim |
 
 Important honest limits:

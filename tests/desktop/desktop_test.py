@@ -288,6 +288,25 @@ def click(s, x: int, y: int, out_w: int, out_h: int) -> None:
     sleep(0.45)
 
 
+def click_expect(s, x: int, y: int, out_w: int, out_h: int,
+                 marker: bytes, start: int, timeout: float = 20.0,
+                 attempts: int = 2) -> None:
+    """Click and require the resulting marker, retrying a dropped input.
+
+    The evdev/tablet queue can drop an event while the guest is busy.  The
+    retry still requires the real compositor/shell marker, so a taskbar or
+    focus regression cannot pass by luck.
+    """
+    for _ in range(attempts):
+        click(s, x, y, out_w, out_h)
+        end = time.time() + timeout
+        while time.time() < end:
+            if marker in bytes(s.serial.all)[start:]:
+                return
+            drain(s, 0.2)
+    expect(s, marker, start, 0.5)
+
+
 # QMP qcodes for the ASCII text this test types (US layout).
 _QCODES = {
     " ": "spc", "-": "minus", ".": "dot", "/": "slash", "_": "underscore",
@@ -394,6 +413,9 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         run_start = len(s.serial.all)
         s.serial.send("run /disk/bin/ferrum-desktop --socket /run/wayland-0")
         expect(s, b"DESKTOP-READY", run_start, 180)
+        # DESKTOP-READY is printed before the first focus batch repaint; wait
+        # for that flush instead of assuming both lines arrived in one read.
+        expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", run_start, 30)
         ready = all_text(s)[run_start:]
         transcript.append(ready)
         if b"DESKTOP-FAIL" in ready:
@@ -519,12 +541,14 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         combo(s, ["meta_l"], "slash")
         expect(s, b"DESKTOP-SHORTCUT key=meta-slash", cheat_start, 60)
         expect(s, b"DESKTOP-LAUNCH name=cheats", cheat_start, 60)
-        expect(s, b"DESKTOP-CHEAT rows=11", cheat_start, 60)
+        expect(s, b"DESKTOP-CHEAT rows=15", cheat_start, 60)
         cheat = wait_rect(s, "Keybindings")
         expect(s, b"DESKTOP-FOCUS name=cheats", cheat_start, 60)
         expect(s, b"DESKTOP-FOCUS-FLUSH name=cheats", cheat_start, 60)
-        mark = len(all_text(s))
-        wait_commit(s, cheat[4], mark)
+        # The creation render and focus flush can both land before the
+        # harness reads the marker; wait from the launch point so a commit
+        # that arrived in the same serial chunk is not missed.
+        wait_commit(s, cheat[4], cheat_start)
         transcript.append(all_text(s)[cheat_start:])
         cap = rect(s, rb"DESKTOP-CHEAT rows=\d+ keycap=(-?\d+),(-?\d+),(\d+),(\d+)", "cheat keycap")
         sleep(0.25)
@@ -625,8 +649,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
             tb = tuple(int(v) for v in m.groups())
         if tb is None:
             fail("no taskbar rect for Clock")
-        click(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-RAISE name=clock", start, 60)
+        click_expect(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2,
+                     out_w, out_h, b"DESKTOP-RAISE name=clock", start)
         expect(s, b"DESKTOP-FOCUS name=clock", start, 60)
         expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", start, 60)
         mark = len(all_text(s))
@@ -723,6 +747,126 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
         check(px, sw, sh, clock2[0] + 120, clock2[1] + 16, TITLE_ON,
               "restored Clock titlebar")
         print("  PASS unmaximize restored the floating size and position")
+
+        # --- server-side Super+arrow snapping ---------------------------
+        # The compositor owns toplevel placement (xdg-shell has no
+        # client-positioned toplevels), so it consumes Super+Left/Right/Up/
+        # Down on the focused normal toplevel, saves the floating rectangle
+        # and reconfigures through the existing xdg configure/ack path.
+        half = out_w // 2
+        right_w = out_w - half
+        snap_start = len(s.serial.all)
+        combo(s, ["meta_l"], "left")
+        expect(s, b"target=left", snap_start, 60)
+        log = all_text(s)[snap_start:]
+        m = re.search(
+            rb"WAYLAND-SNAP target=left x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+            log)
+        if not m:
+            fail("no left snap geometry log: " + repr(log[-1500:]))
+        lx, ly, lw, lh = (int(v) for v in m.groups())
+        if (lx, ly, lw, lh) != (0, 0, half, out_h):
+            fail(f"left snap geometry {lx},{ly},{lw},{lh} != 0,0,{half},{out_h}")
+        wait_commit_size(s, clock2[4], half, out_h, snap_start)
+        transcript.append(log)
+        sleep(0.3)
+        sw, sh, px = shot(s, "snap-left")
+        check(px, sw, sh, lx + 120, ly + 16, TITLE_ON, "left-snapped Clock titlebar")
+        check(px, sw, sh, lx + 20, ly + 100, CLOCK_BG, "left-snapped Clock content")
+        check_not(px, sw, sh, half + 24, 16, TITLE_ON,
+                  "left snap stops at the output midpoint")
+        print(f"  PASS Super+Left configure -> {half}x{out_h} left half (QMP pixels)")
+
+        right_start = len(s.serial.all)
+        combo(s, ["meta_l"], "right")
+        expect(s, b"target=right", right_start, 60)
+        log = all_text(s)[right_start:]
+        m = re.search(
+            rb"WAYLAND-SNAP target=right x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+            log)
+        if not m:
+            fail("no right snap geometry log: " + repr(log[-1500:]))
+        rx, ry, rw, rh = (int(v) for v in m.groups())
+        if (rx, ry, rw, rh) != (half, 0, right_w, out_h):
+            fail(f"right snap geometry {rx},{ry},{rw},{rh} != {half},0,{right_w},{out_h}")
+        wait_commit_size(s, clock2[4], right_w, out_h, right_start)
+        transcript.append(log)
+        sleep(0.3)
+        sw, sh, px = shot(s, "snap-right")
+        check(px, sw, sh, rx + 120, ry + 16, TITLE_ON, "right-snapped Clock titlebar")
+        check(px, sw, sh, rx + 20, ry + 100, CLOCK_BG, "right-snapped Clock content")
+        check_not(px, sw, sh, half - 24, 16, TITLE_ON,
+                  "right snap leaves the left half uncovered")
+        print(f"  PASS Super+Right configure -> {right_w}x{out_h} right half (QMP pixels)")
+
+        up_start = len(s.serial.all)
+        combo(s, ["meta_l"], "up")
+        expect(s, b"target=maximized", up_start, 60)
+        log = all_text(s)[up_start:]
+        if not re.search(
+                rb"WAYLAND-SNAP target=maximized x=0 y=0 w=%d h=%d"
+                % (out_w, out_h), log):
+            fail("no maximized snap geometry log: " + repr(log[-1500:]))
+        expect(s, b"w=%d h=%d states=1" % (out_w, out_h), up_start, 60)
+        wait_commit_size(s, clock2[4], out_w, out_h, up_start)
+        transcript.append(log)
+        sleep(0.4)
+        sw, sh, px = shot(s, "snap-maximized")
+        check(px, sw, sh, 100, 10, TITLE_ON, "Super+Up maximized Clock titlebar")
+        check(px, sw, sh, 50, 100, CLOCK_BG, "Super+Up maximized Clock content")
+        print(f"  PASS Super+Up configure -> {out_w}x{out_h} + maximized state (QMP pixels)")
+
+        down_start = len(s.serial.all)
+        combo(s, ["meta_l"], "down")
+        expect(s, b"target=restore", down_start, 60)
+        log = all_text(s)[down_start:]
+        m = re.search(
+            rb"WAYLAND-SNAP target=restore x=(-?\d+) y=(-?\d+) w=(\d+) h=(\d+)",
+            log)
+        if not m:
+            fail("no snap restore geometry log: " + repr(log[-1500:]))
+        dx, dy, dw, dh = (int(v) for v in m.groups())
+        if (dx, dy, dw, dh) != (clock2[0], clock2[1], clock2[2], clock2[3]):
+            fail(f"snap restore {dx},{dy},{dw}x{dh} != floating {clock2[:4]}")
+        expect(s, b"DESKTOP-CONFIGURE", down_start, 60)
+        if not re.search(
+                rb"DESKTOP-CONFIGURE id=\d+ name=clock w=%d h=%d states=0"
+                % (clock2[2], clock2[3]), log):
+            fail("client did not receive a clearing configure for the restored Clock")
+        wait_commit_size(s, clock2[4], clock2[2], clock2[3], down_start)
+        transcript.append(log)
+        sleep(0.4)
+        sw, sh, px = shot(s, "snap-restore")
+        check(px, sw, sh, clock2[0] + 120, clock2[1] + 16, TITLE_ON,
+              "restored Clock titlebar after snap")
+        check_not(px, sw, sh, clock2[0] + 2, clock2[1] + 2, TITLE_ON,
+                  "restored Clock has rounded floating chrome")
+        print("  PASS Super+Down cleared maximized and restored the floating "
+              f"{clock2[2]}x{clock2[3]} geometry (QMP pixels)")
+
+        # A user move after snapping ends the saved snap state, so a later
+        # Super+Down has no pre-snap rectangle to restore.
+        clear_start = len(s.serial.all)
+        combo(s, ["meta_l"], "left")
+        expect(s, b"target=left", clear_start, 60)
+        wait_commit_size(s, clock2[4], half, out_h, clear_start)
+        sleep(0.3)
+        s.activate_tablet()
+        s.tablet(lx + 120, ly + 16, out_w, out_h)
+        sleep(0.45)
+        s.qmp.button(True)
+        expect(s, b"DESKTOP-DRAG name=clock", clear_start, 60)
+        expect(s, b"WAYLAND-SNAP-CLEAR", clear_start, 60)
+        if not re.search(
+                rb"WAYLAND-SNAP-CLEAR client=\d+ toplevel=\d+ reason=move",
+                all_text(s)[clear_start:]):
+            fail("move did not report a snap-state clear")
+        s.tablet(lx + 260, ly + 180, out_w, out_h)
+        expect(s, b"WAYLAND-MOVE", clear_start, 60)
+        s.qmp.button(False)
+        expect(s, b"phase=end", clear_start, 60)
+        transcript.append(all_text(s)[clear_start:])
+        print("  PASS interactive move clears the saved snap rectangle")
 
         quit_start = len(s.serial.all)
         combo(s, ["meta_l"], "q")

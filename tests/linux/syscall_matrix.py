@@ -70,7 +70,7 @@ NOTES = {
     "fchmodat": "legacy form; ignores the fourth register (Linux does too)",
     "fchmodat2": "flags 0/AT_SYMLINK_NOFOLLOW/AT_EMPTY_PATH; symlink chmod EOPNOTSUPP",
     "clone": "CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK",
-    "clone3": "version-0 args; CLONE_PIDFD leader pidfds; set_tid/cgroup unsupported; exit_signal SIGCHLD only",
+    "clone3": "version-0 args; CLONE_PIDFD leader pidfds; CLONE_CLEAR_SIGHAND; set_tid/cgroup unsupported; exit_signal SIGCHLD only",
     "wait4": "WNOHANG/WUNTRACED/WCONTINUED subset",
     "waitid": "WEXITED/WNOHANG/WNOWAIT subset",
     "kill": "process/group/session signalling subset",

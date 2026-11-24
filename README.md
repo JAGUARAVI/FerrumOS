@@ -24,7 +24,7 @@ panel, launcher, taskbar, live terminal and application windows. Captured by
 | Boot | BIOS MBR + stage2 and UEFI `BOOTX64.EFI` produce the same 128-byte handoff for a kernel linked at physical `0x01000000` (16 MiB) with a 64 MiB image+stack bound. |
 | Kernel | Monolithic SMP kernel, 4 CPUs tested; buddy PMM (orders 0–24, per-CPU caches, 64 GiB design ceiling), slab heap, preemptive scheduler, GDT/IDT/TSS, LAPIC/PIT, ACPI. |
 | Native ABI | `syscall` v2 (preferred) and `int 0x80` v1; numbers 0–82 (66 retired); vDSO v3 clock/identity page, batched `readv`/`writev`, registered poll sets. |
-| Linux ABI | `syscall`/`sysret`, private PML4; static, dynamic and PIE glibc, in-tree `ld.so`, pthreads/futex/TLS, fork/exec/wait4/signals, demand-paged anonymous memory, COW fork, page cache, `/proc` and `/sys`, seccomp, io_uring, namespaces, PTY job control, QuickJS/Boa. |
+| Linux ABI | `syscall`/`sysret`, private PML4; static, dynamic and PIE glibc, in-tree `ld.so`, pthreads/futex/TLS, fork/exec/wait4/signals, demand-paged anonymous memory, COW fork, page cache, `/proc` and `/sys`, seccomp, io_uring, namespaces, PTY job control, bounded ASLR, QuickJS/Boa. |
 | Storage | FerrumFS2 is the persistent `/disk` filesystem: COW metadata, crash-tested writes, snapshots, xattrs/ACLs, 300 MiB file test; ATA, AHCI, NVMe and virtio-blk; MBR/GPT including backup recovery; 512-byte and 4Kn sectors. |
 | Networking | e1000 and virtio-net; ARP, IPv4, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; IPv6 loopback/link-local with NDP/SLAAC and a bounded external slirp path; native and Linux sockets; read-only netlink route dumps. |
 | USB and input | xHCI HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x SuperSpeed ports, BOT/SCSI storage and hotplug; PS/2 and virtio-tablet input. |
@@ -33,7 +33,7 @@ panel, launcher, taskbar, live terminal and application windows. Captured by
 | Browser | In-tree native-ABI browser with its own DOM, HTML/CSS engine and JS interpreter; rustls HTTPS, HTTP/2/HPACK, PNG. Blitz is a separate headless Linux-ABI reference renderer, not linked into the browser. |
 | Fonts | Spleen 8x16 CP437 bitmap for the kernel console and native renderers (BSD-2-Clause); DejaVu/Noto/Droid scalable families staged under `/disk/fonts` with fontconfig aliases for GTK/Firefox. |
 | Shell/userland | Native `sh` with pipelines, redirection, functions and interactive job control; real dash/BusyBox/bash/zsh through the Linux ABI; `svcd`/`svc`, `pkg`, coreutils-style programs. |
-| Security | Classic DAC credentials and ACL-aware VFS checks, Linux capabilities, seccomp strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP, ABI gates. No KPTI/ASLR/IOMMU/verified boot. |
+| Security | Classic DAC credentials and ACL-aware VFS checks, Linux capabilities, seccomp strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP, ABI gates, Linux ASLR M1. No KPTI, native ASLR/KASLR, IOMMU or verified boot. |
 
 The detailed scope, limits and evidence for each area are in
 [docs/README.md](docs/README.md).
@@ -139,6 +139,7 @@ Makefile              build and test orchestration
 make test          # harness selftest + BIOS + UEFI serial suites
 make test-linux    # static/dynamic/PIE glibc, fdtable, IPC, memory probes
 make test-threads  # glibc pthreads, clone/futex/TLS
+make test-aslr     # Linux stack/mmap/PIE/ld.so randomization
 make test-fs       # FFS2/FFS2 mount, FAT32, AHCI/NVMe
 make test-ffs2     # FFS2 read-only + kernel COW write/crash + snapshots
 make test-net      # e1000, ping, HTTP, DNS
@@ -156,7 +157,8 @@ workspace has no `/dev/kvm`.
 
 ## Current limits
 
-- No KPTI, ASLR, stack canaries, IOMMU or verified boot. Secure Boot is off.
+- No KPTI, native ASLR/KASLR, stack canaries, IOMMU or verified boot. Linux
+  ASLR M1 is bounded; Secure Boot is off.
 - No swap or reclaim-to-disk; the ELF loader is eager and the page cache is
   bounded at 32 MiB.
 - Ring-3 tasks are pinned to the BSP; Linux-task SMP and scheduler
@@ -174,8 +176,10 @@ workspace has no `/dev/kvm`.
   X11/XWayland, GBM/EGL, dmabuf, IME, accessibility and multi-output are
   absent.
 - Firefox `firefox-bin --version` runs on the tested BIOS + virtio-blk + FFS2
-  path; ATA/UEFI startup, a real page, a window and guest NSS-open are not
-  proven. Zen has not run. The browser is not Firefox/SpiderMonkey.
+  and BIOS + ATA paths; a real page, a window and guest NSS-open are not
+  proven. ATA bus-master DMA removed the old PIO stall; the latest page
+  command timed out in FFS2 commit/refcount metadata work. Zen has not run.
+  The browser is not Firefox/SpiderMonkey.
 - The serial console and kernel shell are an unauthenticated root console.
   Do not run untrusted binaries where data matters.
 

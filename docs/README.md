@@ -80,7 +80,7 @@ Run the matching gate for the area you change:
 | Memory/SMP/IRQ | `make test-pmm`, `make test-pmm-ab`, `make test-smp`, `make test-irq` |
 | Filesystems | `make test-fs`, `make test-ffs2`, `make test-ffs2-rw`, `make test-ffs2-snap`, `make test-largefile`, `make test-4kn`, `tests/ffs2/run.sh` |
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
-| Linux ABI | `make test-linux`, `make test-threads`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
+| Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg`, `make test-bash-plugins`, `make test-zsh-module` |
 | Desktop/Wayland | `make test-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |

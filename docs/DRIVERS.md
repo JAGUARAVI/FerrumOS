@@ -17,7 +17,7 @@ The interrupt machinery behind NVMe and the ISA routes is in
 
 | Subsystem | Device | Completion | User-visible |
 |---|---|---|---|
-| Block | ATA PIO (legacy IDE) | polled | `ata0m`…`ata1s` block names, VFS mount |
+| Block | ATA PIO + bus-master DMA (legacy IDE) | polled | `ata0m`…`ata1s` block names, VFS mount |
 | Block | AHCI/SATA | polled | `ahciN`, VFS mount, `ahci` shell |
 | Block | NVMe | MSI-X/MSI or polled | `nvme0`, VFS mount, `nvme` shell |
 | Block | virtio-blk 1.0 | polled | `vdN`, VFS mount |
@@ -73,35 +73,45 @@ read-only flag chosen at mount time.
 * **Limits:** no hotplug for ATA/AHCI/NVMe/virtio-blk; only USB storage can
   appear or disappear at runtime. The boot image's data partition is reached
   through whichever controller firmware exposes it: the q35 test path mounts
-  it as `ahci0:2`, while `-M pc` filesystem suites exercise the ATA PIO path.
+  it as `ahci0:2`, while `-M pc` filesystem suites exercise the ATA bus-master/PIO path.
 
 Evidence: `kernel/src/block.rs` (`MAX_DEVICES`, `MAX_VOLUMES`,
 `valid_sector_size`, `scan_device`, `add_device`, `flush`), `kernel/src/vfs.rs`
 (`mount_boot`), `docs/FILESYSTEM.md`.
 
-## ATA PIO
+## ATA PIO and bus-master DMA
 
 **Implemented, Bounded.** `kernel/src/ata.rs` drives the four legacy IDE
 positions (primary/secondary × master/slave) through `0x1F0`/`0x170` and the
 control ports.
 
-* 16-bit PIO with `rep insw`/`rep outsw`; no DMA, no interrupt, no bus-master
-  programming. IRQ14/15 are never enabled and the block layer never waits on
-  an ATA interrupt.
-* `IDENTIFY` is mandatory and must report LBA support. The driver records
-  whether the drive advertises LBA48, but every read and write is LBA28:
-  `lba > 0x0FFF_FFFF` is rejected, so the addressable ceiling is 128 GiB
-  (2^28 × 512 B) regardless of the drive's real capacity.
-* One command moves at most 128 sectors (64 KiB); larger requests are split by
-  the caller or the driver loop.
-* Sector size is fixed at 512 bytes. 4Kn ATA is not supported by this path.
-* Timeouts are 10 s per command with 4 retries on retryable errors; each retry
-  resets the channel. `flush()` issues `FLUSH CACHE`.
+* The preferred path is PCI bus-master DMA: the driver finds the IDE
+  controller's bus-master function, enables `COMMAND_BUS_MASTER`, allocates a
+  PRDT page plus 16 data pages below 4 GiB, and issues `READ DMA`/`WRITE DMA`
+  with polled `BMIDEA`/`BMIDEE` and device status. There is no ATA IRQ
+  handler; IRQ14/15 are never enabled.
+* Transfers are bounded at 128 sectors / 64 KiB per command and 16 PRDT
+  entries. Any DMA error/timeout stops the engine, resets the channel and
+  retries the whole request through the byte-identical PIO path; three
+  failures disable DMA for that drive.
+* `IDENTIFY` must report LBA support and DMA capability. LBA28 covers the
+  low 128 GiB; LBA48 is used for a drive that advertises it and needs the high
+  range. The block layer still refuses non-512-byte ATA media.
+* Timeouts are 10 s per command with bounded retries. `flush()` issues
+  `FLUSH CACHE` (`0xE7`, or `0xEA` on an LBA48 drive); writes do not flush per
+  transfer because FFS2 orders its own data/metadata/superblock barriers.
 * The block layer probes all four positions; an empty slave is normal.
+* The DMA path is verified on QEMU i440fx PIIX3 by
+  `tests/fs/ata_dma_test.py` (not a `make` target). It compares DMA and
+  `FERRUM_ATA_FORCE_PIO=1` kernels on the same FFS2 image and requires
+  byte-identical data and fsck-clean media; it does not claim a speedup.
+  LBA48 high-offset and injected-failure phases are opt-in and were not
+  executed on the final host run. No physical-hardware or UDMA-mode
+  negotiation claim is made.
 
-Evidence: `kernel/src/ata.rs` (`LBA28_MAX`, `MAX_RETRIES`,
-`read_sectors_locked`, `write_sectors_locked`, `flush`), `tests/fs/*` with
-`-M pc`.
+Evidence: `kernel/src/ata.rs` (`setup_dma`, `dma_ok`, bus-master probe, PRDT setup,
+`read_sectors_locked`, `write_sectors_locked`, `flush`),
+`kernel/src/block.rs`, `tests/fs/ata_dma_test.py`, `tests/fs/ata_dma.c`.
 
 ## AHCI/SATA
 
@@ -413,7 +423,7 @@ and tests, not for normal use.
 * No MSI/MSI-X outside NVMe. USB, AHCI, ATA, virtio, HDA, DRM and networking
   never request a vector; their queue state is drained by polling.
 * No performance claim. The 64 KiB bounce windows, one-command-at-a-time BOT
-  state machine, PIO ATA and polled completion favour bounded memory and
+  state machine, ATA DMA/PIO and polled completion favour bounded memory and
   correctness over throughput.
 
 ## Tests
@@ -421,6 +431,7 @@ and tests, not for normal use.
 | Target | Scope |
 |---|---|
 | `make test-fs` | mount/FAT32, AHCI/NVMe scratch mounts, large FFS2 file on `-M pc` |
+| `tests/fs/ata_dma_test.py` (manual) | ATA DMA vs `FERRUM_ATA_FORCE_PIO` identical bytes, fsck-clean, regression bound |
 | `make test-4kn` | NVMe 4Kn GPT/MBR, FAT32 and FFS2, backup GPT recovery |
 | `make test-irq` | NVMe MSI-X, polled fallback, IOAPIC ISA routes (BIOS+UEFI) |
 | `make test-virtio-blk` | modern virtio-blk 512/4Kn, FFS2, host fsck (BIOS+UEFI) |

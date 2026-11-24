@@ -221,7 +221,7 @@ All remaining drivers are polled:
 |---|---|---|
 | virtio-tablet | PIT, every tick | queue drained and refilled, no MSI-X |
 | USB xHCI | PIT, every tick | root ports every 10 ticks, hubs every 200 |
-| ATA PIO | caller polling | IRQ14/15 never enabled |
+| ATA DMA/PIO | caller polling of `BMIDEA`/status | IRQ14/15 never enabled |
 | AHCI | caller polling, `SpinLock` | no MSI, PIT/scheduler stay alive |
 | virtio-blk/net | caller used-ring polling | queue MSI-X vector written `0xffff` |
 | Intel HDA | `audiomix` task every 5 ticks | no interrupt completion |

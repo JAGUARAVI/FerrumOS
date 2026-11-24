@@ -11,7 +11,7 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end` about
-  `0x1c8e000` and `__stack_top` about `0x1d0e000` (11.9 MiB kernel binary).
+  `0x1c91000` and `__stack_top` `0x1d11000` (11.9 MiB kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
 - Native ABI numbers 0..82 (66 retired), with vDSO v3, batched I/O and
@@ -22,7 +22,7 @@ At the tree used for this consolidation:
 - FFS2 is the `/disk` filesystem: 384 MiB partition in a 512 MiB image,
   read-only and read-write kernel mounts, COW commits, power-cut matrix,
   persistent snapshots, xattrs/ACLs and a 300 MiB file test.
-- ATA, AHCI, NVMe and virtio-blk storage; FAT32 on the ESP and scratch
+- ATA (bus-master DMA with PIO fallback), AHCI, NVMe and virtio-blk storage; FAT32 on the ESP and scratch
   volumes; MBR/GPT including backup-header recovery; 512-byte and 4Kn sectors.
 - e1000 and virtio-net, IPv4 client/server, DHCP/DNS/NTP, IPv6 loopback and
   link-local/NDP/SLAAC paths (see [NETWORKING.md](NETWORKING.md) for the exact
@@ -32,7 +32,8 @@ At the tree used for this consolidation:
 - Native desktop and minimal Wayland compositor, in-tree native browser with
   TLS/HTTP2, Firefox `--version`, GTK3/GTK4 windows.
 - Security: DAC/credentials, ACL-aware VFS checks, capabilities, seccomp
-  strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP. No KPTI, ASLR,
+  strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP and Linux ASLR
+  M1 (bounded stack/mmap/PIE/ld.so randomization). No KPTI, native ASLR/KASLR,
   IOMMU or verified boot.
 
 These are test-machine results under QEMU TCG. They are not physical-hardware
@@ -51,10 +52,12 @@ validation.
 
 ## P1 — Firefox and Zen
 
-- Firefox 160.0.1 `firefox-bin --version` runs on the tested BIOS + virtio-blk
-  + FFS2 path; ATA/UEFI startup, a real page, a window and guest NSS-open are
-  still blockers. The wrapper launcher and content-process startup are
-  separate failures.
+- Firefox 160.0.1 `firefox-bin --version` runs on the tested BIOS +
+  virtio-blk + FFS2 and BIOS + ATA paths; a real page, a window and guest
+  NSS-open are still blockers. ATA bus-master DMA removed the old PIO stall;
+  the latest page command timed out in FFS2 commit/refcount metadata work and
+  `gfxtest` still returns EOPNOTSUPP. The wrapper launcher and content-process
+  startup are separate failures.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
   X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
@@ -88,8 +91,9 @@ contract, not a score.
   consistency are not proven.
 - VFS: 1024 nodes, 64-byte names and fixed per-path limits remain; the page
   cache is bounded at 32 MiB.
-- Block: ATA bus-master DMA, hotplug/rescan beyond USB, multipath/RAID and
-  device removal while mounted.
+- Block: hotplug/rescan beyond USB, multipath/RAID, device removal while
+  mounted and broader ATA DMA coverage (LBA48 high-offset and injected-failure
+  phases are opt-in/untested on the final host run).
 
 ## P4 — desktop and Wayland
 
@@ -118,11 +122,12 @@ contract, not a score.
 ## P6 — kernel and hardware
 
 - Physical-hardware validation beyond the BIOS/UEFI boot paths.
-- ATA bus-master DMA, IOMMU, x2APIC, MSI steering, interrupt coalescing.
+- IOMMU, x2APIC, MSI steering, interrupt coalescing, and broader ATA DMA
+  coverage on physical hardware.
 - Linux-task SMP and scheduler load balancing; ring-3 tasks are BSP-pinned.
 - Suspend/resume, CPU hotplug, NUMA.
 - More than 64 GiB is untested; high memory above 12 GiB is unproven.
-- Kernel hardening: KPTI, ASLR, stack canaries, a strict W^X kernel mapping
+- Kernel hardening: KPTI, native ASLR/KASLR, stack canaries, a strict W^X kernel mapping
   and an audit of the remaining infallible allocations.
 
 ## P7 — userland and system
@@ -137,7 +142,8 @@ contract, not a score.
 
 ## P8 — security
 
-- KPTI and ASLR; fixed native and Linux load addresses remain.
+- KPTI, native ASLR/KASLR and full Linux `mmap_rnd_bits` parity; static
+  `ET_EXEC` and native load addresses remain fixed.
 - Quotas, OOM policy, audit and LSM labels.
 - File capabilities, user namespaces and a general capability check for DAC.
 - IOMMU and verified boot; unsigned images require Secure Boot off.
@@ -150,6 +156,7 @@ make test
 make verify
 make test-linux
 make test-threads
+make test-aslr
 make test-fs
 make test-ffs2
 make test-pmm

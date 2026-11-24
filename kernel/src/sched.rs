@@ -143,6 +143,10 @@ pub struct Task {
     pub user_stack: u64,
     pub brk_start: u64,
     pub brk: u64,
+    /// Highest address `brk(2)` may reach.  A dynamic Linux image maps its
+    /// interpreter near the top of the 4..16 MiB window, so the heap ceiling
+    /// is per address space instead of the fixed pre-ASLR `BRK_LIMIT`.
+    pub brk_limit: u64,
     pub exit_code: i32,
     pub fb_mapped: bool,
     pub _pad3: [u8; 3],
@@ -265,6 +269,7 @@ impl Task {
             user_stack: 0,
             brk_start: 0,
             brk: 0,
+            brk_limit: 0,
             exit_code: 0,
             fb_mapped: false,
             _pad3: [0; 3],

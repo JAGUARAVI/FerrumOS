@@ -43,12 +43,30 @@ review, a browser/JS sandbox, and multi-tenant isolation on real hardware.
 - A user fault does not hold the IRQ lock across `kill_current()`/`schedule()`;
   two consecutive `/bin/crash` runs leave the shell alive.
 
+**Linux ASLR M1**
+
+Linux exec paths randomize the initial stack base, the high-mmap cursor, the
+PIE/`ET_DYN` main-image bias and the `ld.so` base from the kernel ChaCha20
+CSPRNG. The ranges are bounded and preserve the low-window/high-arena
+invariants: stack in the last 1 GiB below `STACK_TOP`, mmap up to 8 GiB below
+`HIGH_END`, PIE within 4 MiB of `0x400000`, and `ld.so` up to 1 MiB below
+`0xE00000`. `personality(ADDR_NO_RANDOMIZE)` selects the deterministic
+pre-ASLR layout; `fork`/`vfork`/thread clone inherit the parent layout and
+`exec` re-randomizes. Static `ET_EXEC` images stay at `0x400000` by Linux
+semantics. This is not KPTI, not kernel-stack/vDSO randomization, and not
+full Linux `mmap_rnd_bits` parity; native FerrumOS images remain at fixed
+addresses.
+
+Evidence: `kernel/src/linux.rs` (exec/stack/mmap/PIE/ld.so pickers,
+`personality`), `tests/linux/aslr_probe.c`, `tests/linux/aslr_test.py`,
+`make test-aslr`.
+
 **Absent or incomplete**
 
 - No KPTI: the kernel is mapped in every Linux address space. The kernel's own
   identity map is writable/executable; only Linux task PML4s split it.
-- No ASLR. Native images link at a fixed base; Linux low images use the fixed
-  `4..16 MiB` window and the high arena is deterministic. No stack canaries.
+- Native images link at fixed addresses; Linux ASLR is the bounded M1 above.
+  No stack canaries, no KASLR, no vDSO/kernel-stack randomization.
 - No IOMMU, no verified/measured boot, unsigned boot images.
 - The `mprotect`/`munmap` VMA model is real (it is not a no-op), but it is not
   a hardened W^X enforcement boundary for arbitrary Linux mappings; the ELF
@@ -180,7 +198,7 @@ Evidence: `tests/security/build_checks.py` (host-only), `make verify`.
 
 | Area | Gap |
 |---|---|
-| Isolation | No KPTI, no ASLR, no stack canaries, kernel identity map RWX in the kernel's own PML4 |
+| Isolation | No KPTI, no native ASLR/KASLR, no stack canaries, kernel identity map RWX in the kernel's own PML4; Linux ASLR M1 is bounded |
 | Memory | No swap/reclaim-to-disk; no per-process memory quotas or OOM-kill policy; some bounded IPC/driver allocations are infallible |
 | Privilege | No file capabilities, user namespaces, securebits, LSM/audit, immutable flags or login/PAM |
 | Filesystems | No quotas, fsck repair, encrypted volumes, verified snapshots or full ACL matrix |
@@ -194,10 +212,10 @@ Evidence: `tests/security/build_checks.py` (host-only), `make verify`.
 - Do not run untrusted native or Linux binaries where data matters.
 - Do not expose the serial console; it is root.
 - Do not treat the browser, Boa, or any JS runtime as a security boundary.
-- Do not store secrets on a system without KPTI/ASLR and with an unauthenticated
-  console.
-- Run `make test-security`, `python3 tests/security/build_checks.py` and
-  `make test-linux` before merging changes to syscall entry, user copies,
+- Do not store secrets on a system without KPTI, with only bounded Linux ASLR
+  and an unauthenticated console.
+- Run `make test-security`, `python3 tests/security/build_checks.py`,
+  `make test-linux` and `make test-aslr` before merging changes to syscall entry, user copies,
   credentials, the ELF loader, the VFS permission helper or the scheduler.
 
 **A test that was not run is not evidence.** The QEMU suites prove the paths

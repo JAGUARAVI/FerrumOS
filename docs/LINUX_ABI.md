@@ -133,6 +133,23 @@ reclaim, no reverse map and no writeback daemon; an already-present PTE in anoth
 keeps its old bytes after a file change until it is unmapped. Those limits are expanded in
 `MEMORY.md`.
 
+### ASLR (M1)
+
+Linux execs randomize four bounded regions from the kernel ChaCha20 CSPRNG:
+the initial stack mapping base (last 1 GiB below `STACK_TOP`), the high-mmap
+cursor (up to 8 GiB below `HIGH_END`), the PIE/`ET_DYN` main-image bias (up to
+4 MiB above `0x400000`), and the `ld.so` base (up to 1 MiB below `0xE00000`).
+Static `ET_EXEC` images stay at `0x400000`; native FerrumOS images are not
+randomized. The bounds preserve the `4..16 MiB` low window, the high arena and
+PML4[255]. `personality(ADDR_NO_RANDOMIZE)` selects the deterministic pre-ASLR
+layout; `fork`/`vfork`/thread clone inherit the parent layout and `exec`
+re-randomizes. This is not KPTI, not kernel-stack/vDSO randomization, and not
+full Linux `mmap_rnd_bits` parity.
+
+Evidence: `kernel/src/linux.rs` (stack/mmap/PIE/`ld.so` pickers,
+`personality`, `sys_execve`), `tests/linux/aslr_probe.c`,
+`tests/linux/aslr_test.py`, `make test-aslr`.
+
 Evidence: `kernel/src/linux.rs:60-80`, `838-936`, `1281-1310`, `3191-3240`, `19798-20010`,
 `tests/linux/high_mmap.c`, `tests/linux/mm_probe.c`, `tests/linux/demand_mmap.c`,
 `tests/linux/cow_fork.c`, `tests/linux/vma_fork.c`, `tests/linux/pagecache_probe.c` (all through
@@ -157,7 +174,9 @@ address with the caller's general registers and `RAX = 0`, which glibc's clone3 
 `clone3` takes the 88-byte `clone_args` structure. `size < 64` is `EINVAL`; a `size > 88` is
 accepted only with an all-zero tail (`E2BIG` otherwise, scan bounded to 4 KiB). Bits 0..7 of `flags`
 are reserved, the exit signal must be in `exit_signal`, and the supported set is the clone set above
-plus `CLONE_PIDFD`. `set_tid`/`set_tid_size` and `cgroup` are `EOPNOTSUPP`. `CLONE_PTRACE`,
+plus `CLONE_PIDFD` and `CLONE_CLEAR_SIGHAND` (the latter is mutually exclusive
+with `CLONE_SIGHAND` and resets inherited handlers in the child). `set_tid`/`set_tid_size`
+and `cgroup` are `EOPNOTSUPP`. `CLONE_PTRACE`,
 `CLONE_PARENT`, `CLONE_UNTRACED` and the namespace flags are `EOPNOTSUPP`; unknown bits are
 `EINVAL`. `CLONE_THREAD` requires `exit_signal == 0`; a fork-like clone accepts 0 or `SIGCHLD`, and
 any other exit signal is `EOPNOTSUPP`. `stack`/`stack_size` must both be zero or both nonzero; a
@@ -823,7 +842,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    link-local NDP/SLAAC and a bounded external slirp path, but no DHCPv6/MLD/AAAA/dual-stack.
    There are no VLANs or link-state events, 64 sockets and backlog 4, no raw/packet sockets,
    and netlink is read-only `NETLINK_ROUTE`. `recvmmsg` ignores its timeout. See `NETWORKING.md`.
-9. **Security posture.** No KPTI, no ASLR (images and mmap arenas are deterministic), no file
+9. **Security posture.** No KPTI. Linux ASLR M1 randomizes stack/mmap/PIE/`ld.so`
+   within bounded ranges; native images stay fixed and static `ET_EXEC` stays at `0x400000`.
+   No stack canaries, KASLR, vDSO randomization or full `mmap_rnd_bits` parity. No file
    capabilities, no set-ID exec transition, no securebits, no LSM, no login/PAM/shadow, no user
    namespaces. Keyrings are a subset. See `SECURITY.md`.
 10. **ABI surface.** The 47 `ENOSYS` numbers above and the partial arms in §12; `ioctl` is a
@@ -836,6 +857,7 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
 | --- | --- |
 | `make test-linux` | matrix `--check`, `abi_test.py` (fixture, static/dynamic/PIE glibc, ld.so, mm/COW/VMA/page cache, pidfd, time, statx, select, inotify, cwd, locks, statfs, getrandom, fdtable, modern ABI, seccomp, credentials/caps/keys, timers, admin, proc, sysfs, ABI gaps, data movement, file ABI, namespaces, io_uring, process control, timestamps, NSS) and `ipc_test.py` |
 | `make test-threads` | glibc pthreads: clone3/clone, futex, TLS, mutex/condvar, timedwait, four distinct TIDs |
+| `make test-aslr` | Linux ASLR M1: stack/mmap/PIE/ld.so variation and `ADDR_NO_RANDOMIZE` fixed layouts |
 | `make test-ptyjob` | controlling terminal, foreground pgrp, SIGTTIN/TTOU/INT/TSTP/CONT, SIGWINCH, hangup |
 | `make test-dash-job` | interactive `dash -i` prompt, background job, `jobs`, `kill %1` |
 | `make test-nativepty` | native ABI PTY/termios/job-control (contrast, not Linux ABI) |

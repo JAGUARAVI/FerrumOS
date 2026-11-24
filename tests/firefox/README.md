@@ -39,19 +39,31 @@ under QEMU TCG.  Each firmware path boots from a fresh sparse copy of the image,
 so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 `FIREFOX_TIMEOUT=<seconds>` allow a focused run without changing the default.
 
-Current measured status (2026-11-23, main `70a0e539` + Firefox harness
-`7fe27aa4`): `--version` passes on BIOS with virtio-blk+FFS2 (and passed on
-`c00ffc7d` with ATA/FFS1 on BIOS and UEFI).  On final main the ATA/FFS1 version
-path can stall in `ata::Ata::wait_drq`; headless reaches
-`*** You are running in headless mode.` and GLib/GTK, then blocks in a polled
-block completion (`ata::wait_drq` or `virtio::Transport::wait_used`).  No
-current guest PNG/page is produced.  The profile now carries a real
-empty-password NSS SQL store (120 `C,,` CA roots, host CA bundle); host Firefox
-opens/writes it and the harness extracts/querying the guest copy.  Guest NSS
-open remains blocked with guest startup.  See
+Current measured status (2026-11-24, merged ATA DMA/ASLR/font main):
+`--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
+is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old
+`ata::Ata::wait_drq`/`ata::insw` PIO stall is gone.  The headless page command
+still timed out at 1200 s with no `/disk/ff-page.png`; its serial transcript
+shows 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms,
+with hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree
+B-tree work.  The disk driver is not the bottleneck.  `gfxtest` still returns
+EOPNOTSUPP.  No current guest PNG/page is claimed.
+The profile carries a real empty-password NSS SQL store (120 `C,,` CA roots,
+host CA bundle); host Firefox opens/writes it and the harness extracts/queries
+the guest copy.  Guest NSS open remains unproven.  See
 `tests/firefox/evidence-2026-11-23-nss.txt` and `docs/COMPAT.md`.
 `--stage all` marks remaining stages BLOCKED/not attempted instead of queuing
 commands behind an unresponsive shell.
+
+To isolate profile writes from FFS2 commit cost, boot the same image and run
+the screenshot with an empty memfs profile (the PNG still lands on `/disk`):
+
+```sh
+mkdir /tmp/.mozilla
+linux /disk/firefox/firefox-bin --headless --no-remote   --profile /tmp/.mozilla --screenshot /disk/ff-tmp.png   file:///disk/firefox-test.html
+```
+
+This is a diagnostic, not a replacement for the seeded-profile gate.
 
 Diagnostic QEMU knobs used for the evidence matrix (not needed for the default
 run): `FERRUM_QEMU_MACHINE=q35`, `FERRUM_QEMU_VIRTIO_BLK=...`,
@@ -99,4 +111,4 @@ The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,
 SHA-256s), the host-Firefox open/write proof, and the extracted guest
 `cert9.db`/`key4.db`/`pkcs11.txt` with a `certutil -L` root count.  It never
 fakes a certificate store and never turns a blocked guest start into a
-page-render PASS.  See `docs/COMPAT.md`.
+page-render PASS.  See `docs/COMPAT.md` and `docs/COMPAT.md`.

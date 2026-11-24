@@ -110,7 +110,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -396,6 +396,13 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@set -eu; python3 tests/linux/abi_test.py
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
+
+# ASLR M1: five independent execs per probe shape, plus personality
+# ADDR_NO_RANDOMIZE execs that must pin the layout.  Separate from
+# test-linux because it injects host ld.so/libc into a scratch FFS2 image.
+test-aslr: $(BIOS_IMG) $(HOSTFS_BIN)
+	@echo "== Linux ABI ASLR M1 (stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE)"
+	@set -eu; python3 tests/linux/aslr_test.py
 
 # Real dynamic host bash + real ELF loadable builtins through `enable -f`
 # (glibc dlopen/dlsym/dlclose) under the FerrumOS Linux ABI, BIOS and UEFI.
@@ -991,6 +998,7 @@ help:
 	@echo "  make test-irq      IOAPIC ISA routes + NVMe MSI-X + polled fallback (BIOS/UEFI)"
 	@echo "  make test-smp      SMP M1: -smp 1/$(SMP_CPUS) BIOS+UEFI, IPI/TLB evidence, 1-CPU regressions"
 	@echo "  make test-linux    native static Linux ELF + glibc ABI test"
+	@echo "  make test-aslr     Linux ASLR M1: stack/mmap/PIE/ld.so + ADDR_NO_RANDOMIZE"
 	@echo "  make test-bash-plugins real dynamic bash + ELF loadable builtin (BIOS/UEFI)"
 	@echo "  make test-zsh-module real zsh 5.9 + zmodload ELF module (BIOS/UEFI)"
 	@echo "  make test-ptyjob   controlling terminal + job control (PTY, BIOS)"

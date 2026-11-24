@@ -47,8 +47,9 @@ The image carries these guest paths:
 /disk/lib64/ld-linux-x86-64.so.2
 /disk/firefox-profile/           profiles.ini + writable default/ profile
 /disk/firefox-test.html          local three-color render test page
-/disk/fonts/DejaVuSans.ttf       optional host font (recorded in build log)
-/disk/etc/fonts.conf             fontconfig dirs + /tmp/fc-cache
+/disk/fonts/*.ttf                DejaVu/Noto/Droid collection
+/disk/fonts/licenses/            per-family licenses
+/disk/etc/fonts.conf             fontconfig dirs + aliases
 ```
 
 `stage/profile` contains `prefs.js`, `user.js`, `profiles.ini`, empty

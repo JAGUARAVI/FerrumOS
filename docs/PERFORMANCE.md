@@ -220,7 +220,8 @@ the poll-set lifetime rules.
 
 `tests/perf/run_bench.py` boots `/bin/abibench` (freestanding native ABI) and a
 static glibc binary that issues raw Linux `syscall` instructions in every timed
-loop. Both write to `/tmp` (heap-backed VFS) and `/disk` (FFS2 over ATA PIO).
+loop. Both write to `/tmp` (heap-backed VFS) and `/disk` (FFS2 over ATA;
+those recorded rows predate the bus-master DMA merge).
 
 Three cautions apply:
 
@@ -258,8 +259,8 @@ call allocates one page and one PTE while Linux creates and tracks a VMA. One-ta
 `sched_yield` is parity; the two-task row is scheduler-bound. `/tmp` open+close
 and 1-byte read straddle 1 (the read is at parity or faster, the open+close is
 mixed). The ATA-bound `/disk` rows are not ABI-dominated: the native read is
-0.36-0.83x of Linux and the disk open 0.80-1.20x, and one ATA PIO transaction
-costs milliseconds under TCG.
+0.36-0.83x of Linux and the disk open 0.80-1.20x, and one ATA transaction
+costs milliseconds under TCG in those runs.
 
 The native ABI is therefore **not uniformly faster**. Its measured advantages
 are the vDSO, the 4 KiB `mmap` and the 1-byte read; open+close is mixed and the
@@ -411,8 +412,10 @@ Reading the table: commit counts are exact (superblock sequence deltas),
 cycles/op are guest TSC and vary with host load, and host ms/op is wall clock.
 The FFS2 saves record TSC calibrations from 2.6 to 40.7 GHz, so the derived
 `ns/op` and `MiB/s` columns are not portable; quote commit count and host
-milliseconds. The `/disk` throughput is ATA PIO on a 384 MiB partition, not a
-storage-device benchmark.
+milliseconds. The `/disk` throughput was measured with the pre-DMA ATA path on a 384 MiB
+partition and is not a storage-device benchmark; ATA bus-master DMA now
+provides a byte-identical path with a PIO fallback, but this document does not
+claim a DMA speedup.
 
 Not measured here: NVMe, AHCI and virtio-blk throughput or IOPS; 4Kn
 performance; concurrent writers; fsync/close durability as a separate row.

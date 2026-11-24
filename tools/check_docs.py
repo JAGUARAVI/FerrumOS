@@ -4,15 +4,16 @@ import os, re, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOCS = os.path.join(ROOT, "docs")
-removed = {p[:-3] for p in os.listdir(DOCS) if p.endswith(".md")} - {
+keep = {
     "README", "ARCHITECTURE", "BUILDING", "SYSCALL_ABI", "LINUX_ABI",
     "FILESYSTEM", "MEMORY", "SMP", "IRQ", "NETWORKING", "DRIVERS",
     "GRAPHICS", "DESKTOP", "BROWSER", "COMPAT", "SHELL", "USERLAND",
     "SECURITY", "PERFORMANCE", "ROADMAP",
 }
+removed = set()
 bad = []
 for base, dirs, files in os.walk(ROOT):
-    dirs[:] = [d for d in dirs if d not in (".git", "target", "build")]
+    dirs[:] = [d for d in dirs if d not in (".git", "target", "build", "third_party")]
     for name in files:
         if not name.endswith((".md", ".rs", ".c", ".h", ".S", ".py", ".sh")):
             continue
@@ -21,9 +22,9 @@ for base, dirs, files in os.walk(ROOT):
             text = open(path, encoding="utf-8").read()
         except (UnicodeDecodeError, OSError):
             continue
-        for m in re.finditer(r"docs/([A-Za-z0-9_]+)\.md", text):
+        for m in re.finditer(r"(?<!compat/)docs/([A-Za-z0-9_]+)\.md", text):
             stem = m.group(1)
-            if stem in removed:
+            if stem not in keep:
                 bad.append((path, "removed-doc", stem))
         if path.startswith(DOCS) or path == os.path.join(ROOT, "README.md"):
             for m in re.finditer(r"\]\(([^)#]+\.md)(?:#[^)]*)?\)", text):

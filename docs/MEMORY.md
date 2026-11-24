@@ -265,8 +265,8 @@ page, which is why each task gets private low page tables.
 |---|---|---|
 | User base | 1 TiB (`USER_BASE`) | low window 4–16 MiB; high arena 64–127 TiB |
 | Per-process extent | 64 MiB (`USER_LIMIT`) | high arena `HIGH_START..HIGH_END` |
-| Stack | 2 MiB below 30 MiB | 2 MiB at the top of user space |
-| `mmap` | 32–64 MiB, eager, grows upward | high arena, grows downward, demand-paged |
+| Stack | 2 MiB below 30 MiB | 2 MiB near the top of user space, randomized by ASLR M1 |
+| `mmap` | 32–64 MiB, eager, grows upward | high arena, randomized start, demand-paged |
 | Page fault | no user demand path; faults become signals | `handle_user_page_fault` backs or COWs |
 | Fork/COW | no COW fork | 4 KiB COW `fork` |
 | File mapping | `SYS_MMAP_FD` maps eagerly | lazy through the page cache |
@@ -301,8 +301,10 @@ or the cap fails `mmap`/`fork` with ENOMEM rather than aborting the kernel.
 needs.  `/proc/self/statm` reports `size` as VMA bytes/4 KiB and `rss` as
 present user pages; the rest is zero.  Mappings live in the low image window
 `0x0040_0000..0x0100_0000`, the high arena
-`0x4000_0000_0000..0x7f00_0000_0000`, and the fixed 2 MiB stack window below
-`0x8000_0000_0000`.  `munmap` outside them is rejected; `mprotect` accepts any
+`0x4000_0000_0000..0x7f00_0000_0000`, and a 2 MiB stack mapping in the last
+1 GiB below `0x8000_0000_0000`. ASLR M1 randomizes the stack base, the initial
+high-arena cursor, the PIE bias and the `ld.so` base; `ADDR_NO_RANDOMIZE`
+restores the fixed pre-ASLR values.  `munmap` outside them is rejected; `mprotect` accepts any
 range below `0x8000_0000_0000` but only rewrites user PTEs or VMA-backed
 ranges, returning ENOMEM for a page with neither.
 
@@ -334,7 +336,10 @@ cache page with `CACHE`, plus `COW` for a private writable mapping or
 page, reads file/memfd bytes if needed, and installs it with VMA permissions.
 A `PROT_NONE` reservation is rejected instead of silently backed.
 
-Pages are always 4 KiB; there are no user huge leaves or THP.  Mounted-file
+Linux exec ASLR M1 selects a randomized stack mapping base, high-mmap
+cursor, PIE/`ET_DYN` bias and `ld.so` base within the bounds described in
+`LINUX_ABI.md`; the pages and VMA machinery below are unchanged. Pages are
+always 4 KiB; there are no user huge leaves or THP.  Mounted-file
 mappings are lazy for private and shared mappings; `MAP_POPULATE` makes them
 resident.  `memfd` mappings re-read the memfd object; `MAP_SHARED` anonymous
 memory is eager and refcounted because there is no shared-anonymous pager.

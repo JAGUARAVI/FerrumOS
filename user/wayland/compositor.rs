@@ -11,8 +11,8 @@
 use crate::drm::{Kms, FORMAT_XRGB8888};
 use crate::input::{
     self, DeviceKind, InputDevice, InputEvent, BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT,
-    BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_ESC, SYN_REPORT, ABS_X, ABS_Y,
-    REL_WHEEL, REL_X, REL_Y,
+    BTN_SIDE, EV_ABS, EV_KEY, EV_REL, EV_SYN, KEY_DOWN, KEY_ESC, KEY_LEFT,
+    KEY_RIGHT, KEY_UP, SYN_REPORT, ABS_X, ABS_Y, REL_WHEEL, REL_X, REL_Y,
 };
 use crate::logline;
 use crate::wire::{self, ProtoError, PResult, Reader, Writer};
@@ -297,12 +297,38 @@ struct XdgSurface {
     acked: bool,
 }
 
+/// Server-side tiling/snapping state for one xdg_toplevel.  A toplevel is in
+/// at most one state; `Maximized` is used when Super+Up drives the
+/// output-filling configure.  `snap_saved` keeps the floating geometry to
+/// restore on Super+Down.  Client-requested maximize/unmaximize (Super+M,
+/// titlebar) still uses the older `Surface.saved_*` position path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapState {
+    None,
+    Left,
+    Right,
+    Maximized,
+}
+
+/// Floating geometry captured before a snap/maximize transition.  `w`/`h`
+/// may be zero when the pre-snap state was already maximized/fullscreen: the
+/// client's own floating size is then requested with a `0,0` configure.
+#[derive(Clone, Copy)]
+struct SavedGeometry {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 struct XdgToplevel {
     surface: u32,
     title: String,
     app_id: String,
     maximized: bool,
     fullscreen: bool,
+    snap: SnapState,
+    snap_saved: Option<SavedGeometry>,
 }
 
 /// Copied `xdg_positioner` rules.  `create_positioner` copies nothing; the
@@ -557,6 +583,9 @@ struct KeyboardState {
     focus: Option<Focus>,
     keys: Vec<u16>,
     modifiers: u32,
+    /// Arrow keys consumed by a Super+arrow snap chord.  Their releases must
+    /// be swallowed too, or the focused client would see an unmatched release.
+    consumed: Vec<u16>,
 }
 
 /// One evdev multi-touch slot.  Raw axis values are mapped to output
@@ -757,7 +786,12 @@ impl Server {
                 last_serial: 0,
                 grab: None,
             },
-            keyboard: KeyboardState { focus: None, keys: Vec::new(), modifiers: 0 },
+            keyboard: KeyboardState {
+                focus: None,
+                keys: Vec::new(),
+                modifiers: 0,
+                consumed: Vec::new(),
+            },
             inputs,
             has_keyboard,
             has_pointer,
@@ -886,10 +920,9 @@ impl Server {
             return;
         };
         if let Some(e) = error {
-            let mut w = Writer::new(1, 0); // wl_display.error
-            w.u32(e.object).u32(e.code).string(&e.message);
-            let (data, _) = w.finish();
-            let _ = wire::send_msg(client.fd, &data, &[]);
+            // Log before waking the client: the peer can consume the error
+            // and exit before this task runs again, which made the harness
+            // miss the compositor-side evidence under TCG scheduling.
             logline!(
                 "WAYLAND-ERROR client={} object={} code={} msg=\"{}\"",
                 ci,
@@ -897,6 +930,10 @@ impl Server {
                 e.code,
                 e.message
             );
+            let mut w = Writer::new(1, 0); // wl_display.error
+            w.u32(e.object).u32(e.code).string(&e.message);
+            let (data, _) = w.finish();
+            let _ = wire::send_msg(client.fd, &data, &[]);
         }
         if self.selection.as_ref().map(|s| s.source.client) == Some(ci) {
             self.clear_selection("client-gone");
@@ -4464,6 +4501,8 @@ impl Server {
                         app_id: String::new(),
                         maximized: false,
                         fullscreen: false,
+                        snap: SnapState::None,
+                        snap_saved: None,
                     }),
                 )?;
                 if let Some(Obj::Surface(s)) = self
@@ -4618,6 +4657,20 @@ impl Server {
                     dx: self.pointer.x - sx,
                     dy: self.pointer.y - sy,
                 });
+                // The dispatcher removes the current xdg_toplevel object
+                // from the object table while this request is handled, so
+                // clear the snap fields directly instead of looking the
+                // object up again.
+                let was_snapped = top.snap != SnapState::None || top.snap_saved.is_some();
+                top.snap = SnapState::None;
+                top.snap_saved = None;
+                if was_snapped {
+                    logline!(
+                        "WAYLAND-SNAP-CLEAR client={} toplevel={} reason=move",
+                        ci,
+                        id
+                    );
+                }
                 logline!(
                     "WAYLAND-GRAB-MOVE client={} toplevel={} surface={} anchor={},{} offset={},{}",
                     ci,
@@ -4637,6 +4690,26 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "resize trailing data"));
                 }
+                // There is no resize grab in this M1 compositor, but a
+                // client-requested interactive resize still ends the snap.
+                // As with move, the dispatcher has temporarily removed the
+                // current toplevel object, so edit `top` directly.
+                let was_snapped = top.snap != SnapState::None || top.snap_saved.is_some();
+                top.snap = SnapState::None;
+                top.snap_saved = None;
+                if was_snapped {
+                    logline!(
+                        "WAYLAND-SNAP-CLEAR client={} toplevel={} reason=resize",
+                        ci,
+                        id
+                    );
+                }
+                logline!(
+                    "WAYLAND-GRAB-RESIZE client={} toplevel={} surface={} unsupported",
+                    ci,
+                    id,
+                    top.surface
+                );
                 Ok(true)
             }
             7 | 8 => {
@@ -6889,6 +6962,22 @@ impl Server {
         }
         let mods_changed = new_mods != self.keyboard.modifiers;
         self.keyboard.modifiers = new_mods;
+        // A release of a snap chord key consumed on press must not leak to
+        // the focused client.  Modifier state above is still updated.
+        if self.keyboard.consumed.contains(&code) {
+            if !pressed {
+                self.keyboard.consumed.retain(|k| *k != code);
+            }
+            return;
+        }
+        if pressed && new_mods & 64 != 0 && matches!(code, KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN) {
+            if self.super_arrow(code) {
+                if self.keyboard.consumed.len() < 8 {
+                    self.keyboard.consumed.push(code);
+                }
+                return;
+            }
+        }
         if code == KEY_ESC && pressed {
             // ESC dismisses the topmost grabbing popup; it must not also
             // close the parent toplevel in the same key press.
@@ -6928,6 +7017,213 @@ impl Server {
                 if pressed { 1 } else { 0 },
                 self.keyboard.modifiers
             );
+        }
+    }
+
+    /// Resolve keyboard focus to a mapped, normal xdg_toplevel.  Role-less
+    /// shell surfaces and popups deliberately do not participate in snap
+    /// chords.
+    fn focused_toplevel(&self, f: Focus) -> Option<(u32, u32)> {
+        let client = self.clients.get(f.client).and_then(|c| c.as_ref())?;
+        let surface = match client.objects.get(&f.surface)? {
+            Obj::Surface(s) => s,
+            _ => return None,
+        };
+        if !surface.mapped || surface.subsurface.is_some() {
+            return None;
+        }
+        let top_id = surface.toplevel?;
+        match client.objects.get(&top_id) {
+            Some(Obj::XdgToplevel(t)) if t.surface == f.surface => Some((top_id, f.surface)),
+            _ => None,
+        }
+    }
+
+    /// Capture the floating geometry before the first snap/maximize
+    /// transition.  A client-maximized or fullscreen toplevel has no useful
+    /// pre-max size in this M1 compositor, so `0,0` is remembered and the
+    /// client restores its own base size.
+    fn capture_saved_geometry(
+        &mut self,
+        ci: usize,
+        top_id: u32,
+        sid: u32,
+    ) -> Option<SavedGeometry> {
+        let client = self.clients.get_mut(ci).and_then(|c| c.as_mut())?;
+        let (maximized, fullscreen, existing) = match client.objects.get(&top_id) {
+            Some(Obj::XdgToplevel(t)) => (t.maximized, t.fullscreen, t.snap_saved),
+            _ => return None,
+        };
+        if let Some(g) = existing {
+            return Some(g);
+        }
+        let geom = {
+            let s = match client.objects.get(&sid) {
+                Some(Obj::Surface(s)) if s.mapped => s,
+                _ => return None,
+            };
+            if maximized || fullscreen {
+                let (x, y) = if s.saved_valid {
+                    (s.saved_x, s.saved_y)
+                } else {
+                    (s.pos_x, s.pos_y)
+                };
+                SavedGeometry { x, y, w: 0, h: 0 }
+            } else {
+                SavedGeometry {
+                    x: s.pos_x,
+                    y: s.pos_y,
+                    w: s.width.max(1),
+                    h: s.height.max(1),
+                }
+            }
+        };
+        if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) {
+            t.snap_saved = Some(geom);
+        }
+        Some(geom)
+    }
+
+    fn snap_toplevel(&mut self, ci: usize, top_id: u32, sid: u32, target: SnapState) {
+        let Some(saved) = self.capture_saved_geometry(ci, top_id, sid) else {
+            return;
+        };
+        let mut states = Vec::new();
+        let (x, y, w, h) = match target {
+            SnapState::Left => {
+                let w = (self.width / 2).max(1);
+                (0, 0, w, self.height.max(1))
+            }
+            SnapState::Right => {
+                let lw = (self.width / 2).max(1);
+                let rw = (self.width - lw).max(1);
+                (lw, 0, rw, self.height.max(1))
+            }
+            SnapState::Maximized => {
+                states.push(XDG_STATE_MAXIMIZED);
+                (0, 0, self.width.max(1), self.height.max(1))
+            }
+            SnapState::None => return,
+        };
+        {
+            let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) else {
+                return;
+            };
+            let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) else {
+                return;
+            };
+            t.snap = target;
+            t.maximized = target == SnapState::Maximized;
+            t.fullscreen = false;
+            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
+                s.saved_valid = false;
+                s.pos_x = x;
+                s.pos_y = y;
+            }
+        }
+        self.send_configure_for_toplevel(ci, top_id, w, h, &states);
+        self.redraw_full();
+        // Keep this line short: the kernel serial console can drop bytes
+        // under TCG load, and the test parses it.  The saved rectangle and
+        // maximized state are verified through the configure/client logs.
+        logline!(
+            "WAYLAND-SNAP target={} x={} y={} w={} h={} saved_w={} saved_h={}",
+            match target {
+                SnapState::Left => "left",
+                SnapState::Right => "right",
+                SnapState::Maximized => "maximized",
+                SnapState::None => "none",
+            },
+            x,
+            y,
+            w,
+            h,
+            saved.w,
+            saved.h
+        );
+    }
+
+    /// Super+Down: restore the pre-snap floating geometry.  A toplevel that
+    /// was maximized by the client (Super+M/titlebar) has no snap metadata;
+    /// fall back to the existing maximize restore path and a `0,0` configure.
+    fn restore_snap(&mut self, ci: usize, top_id: u32, sid: u32) -> bool {
+        let (snap, saved, maximized, fullscreen) = {
+            let Some(client) = self.clients.get(ci).and_then(|c| c.as_ref()) else {
+                return false;
+            };
+            match client.objects.get(&top_id) {
+                Some(Obj::XdgToplevel(t)) => (t.snap, t.snap_saved, t.maximized, t.fullscreen),
+                _ => return false,
+            }
+        };
+        if snap == SnapState::None && !maximized && !fullscreen {
+            return false;
+        }
+        let restore = saved.map(|g| {
+            if g.w > 0 && g.h > 0 {
+                let w = g.w.min(self.width.max(1));
+                let h = g.h.min(self.height.max(1));
+                let x = g.x.clamp(0, (self.width - w).max(0));
+                let y = g.y.clamp(0, (self.height - h).max(0));
+                (x, y, w, h)
+            } else {
+                (g.x.max(0), g.y.max(0), 0, 0)
+            }
+        });
+        let (x, y, w, h) = restore.unwrap_or((0, 0, 0, 0));
+        if saved.is_none() {
+            // Keep the historical maximize/unmaximize position restore.  The
+            // saved size is unknown, so the client returns to its base size.
+            self.restore_position(sid);
+        } else if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+            if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
+                s.pos_x = x;
+                s.pos_y = y;
+                s.saved_valid = false;
+            }
+        }
+        if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+            if let Some(Obj::XdgToplevel(t)) = client.objects.get_mut(&top_id) {
+                t.snap = SnapState::None;
+                t.snap_saved = None;
+                t.maximized = false;
+                t.fullscreen = false;
+            }
+        }
+        self.send_configure_for_toplevel(ci, top_id, w, h, &[]);
+        self.redraw_full();
+        logline!(
+            "WAYLAND-SNAP target=restore x={} y={} w={} h={}",
+            x,
+            y,
+            w,
+            h
+        );
+        true
+    }
+
+    fn super_arrow(&mut self, code: u16) -> bool {
+        let Some(f) = self.keyboard.focus else {
+            return false;
+        };
+        let Some((top_id, sid)) = self.focused_toplevel(f) else {
+            return false;
+        };
+        match code {
+            KEY_LEFT => {
+                self.snap_toplevel(f.client, top_id, sid, SnapState::Left);
+                true
+            }
+            KEY_RIGHT => {
+                self.snap_toplevel(f.client, top_id, sid, SnapState::Right);
+                true
+            }
+            KEY_UP => {
+                self.snap_toplevel(f.client, top_id, sid, SnapState::Maximized);
+                true
+            }
+            KEY_DOWN => self.restore_snap(f.client, top_id, sid),
+            _ => false,
         }
     }
 

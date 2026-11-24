@@ -152,7 +152,7 @@ whole disk) and carrying the mount-time read-only flag.
 |---|---|
 | Devices / mountable volumes | 8 / 32 |
 | Logical sector size | 512 or 4096 bytes |
-| ATA PIO | 512-byte sectors, LBA28 only (max 0x0FFF_FFFF) |
+| ATA DMA/PIO | 512-byte sectors, LBA28 plus LBA48 when advertised; DMA with PIO fallback |
 | AHCI | 512/4096 from IDENTIFY words 106/117/118, 48-bit LBA |
 | NVMe | 512/4096 from active LBA format (`LBADS` 9 or 12), 64-bit LBA |
 | USB BOT | 512-byte sectors only; 4Kn not registered |
@@ -179,7 +179,7 @@ but no Linux filesystem driver is linked; ext2 is detected by superblock magic a
 rather than misidentified.  There is no general partition-table rescan after boot; USB hotplug rescans the
 new device.  There is no `/etc/fstab`, automounter, UUID/LABEL lookup or online resize.
 
-`flush()` is separate: ATA PIO issues `FLUSH CACHE`, AHCI `FLUSH CACHE (EXT)`, NVMe `FLUSH`, virtio-blk
+`flush()` is separate: ATA (DMA or PIO) issues `FLUSH CACHE`/`FLUSH CACHE EXT`, AHCI `FLUSH CACHE (EXT)`, NVMe `FLUSH`, virtio-blk
 `VIRTIO_BLK_T_FLUSH` when offered. Transfers do not flush per sector or per block; FFS2 places its three
 barriers explicitly.
 
@@ -510,7 +510,7 @@ filesystem as 512-byte.
 
 * `blk` prints geometry and labels 4096-byte devices `(4Kn)`.
 * AHCI takes the sector size from IDENTIFY words 117/118 when word 106 advertises them; NVMe takes it from
-  `LBADS`; legacy ATA PIO and USB BOT are 512-byte transports.  USB BOT 4Kn devices are reported and not
+  `LBADS`; legacy ATA (DMA/PIO) and USB BOT are 512-byte transports.  USB BOT 4Kn devices are reported and not
   registered.
 * MBR `start_lba`/`sector_count` are logical sectors.  GPT headers are read at LBA 1 / last LBA; header CRC
   covers `header_size` bytes; `my_lba` must match; the entry array is CRC'd as the exact `entry_count *
@@ -615,7 +615,7 @@ transactions.
 | Mount table / point / source | 8 entries / 96 / 24 bytes |
 | `MountInfo` | 112 bytes (point 64, source 24) |
 | Block devices / volumes / sector size | 8 / 32 / 512 or 4096 |
-| ATA PIO | LBA28, max 0x0FFF_FFFF |
+| ATA DMA/PIO | 512-byte; LBA28 plus LBA48 when advertised; 64 KiB per DMA command |
 | memfs per-file cap | 64 MiB |
 | FAT32 clusters / VFS whole-file fallback / size field | 65,525 min / 256 MiB / `u32` |
 | FFS2 block / minimum / group | 4096 / 2048 blocks / 32,768 blocks |
@@ -695,5 +695,5 @@ Known gaps:
 * **Host editor boundaries.**  `hostfs` has no `readlink`, snapshot creation, directory removal or
   mode-preserving extraction; `ffs2-read --snapshot` supports only `ls`, `cat` and `stat`.
 
-**Evidence:** `Makefile`, `tests/fs/*.py`, `tests/ffs2/*`, `ffs2/README.md`, `hostfs/src/main.rs`,
+**Evidence:** `Makefile`, `tests/fs/*.py` (including `ata_dma_test.py`), `tests/ffs2/*`, `ffs2/README.md`, `hostfs/src/main.rs`,
 `tools/verify_image.sh`; host test results above were produced by the commands named.

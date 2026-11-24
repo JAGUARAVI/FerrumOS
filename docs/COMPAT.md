@@ -24,8 +24,8 @@ claimed.
 
 | Target | State | Gate |
 |---|---|---|
-| Firefox 160.0.1 `--version` | Partial: recorded pass on one backend, storage-dependent on others | `make test-firefox` (`version` stage) |
-| Firefox headless page/PNG | Blocked after GTK/content-process startup in recorded evidence | `make test-firefox` (`headless`, `page`) |
+| Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2 and BIOS ATA; UEFI not in the latest sample | `make test-firefox` (`version` stage) |
+| Firefox headless page/PNG | Blocked in FFS2 commit/refcount metadata after GTK/content-process startup | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -98,16 +98,16 @@ PASS requires both `Mozilla Firefox 160.0.1` on the serial console and
 | Recorded backend | Result |
 |---|---|
 | BIOS + virtio-blk + FFS2 | **PASS** — banner and exit 0 |
-| BIOS/UEFI + ATA + FerrumFS1 (older tree) | version passed on the older commit; on the final recorded tree the ATA path stalled in `ata::Ata::wait_drq` |
-| UEFI + ATA + FerrumFS1 | stalled in the ATA read path on the final recorded tree |
-| UEFI + virtio-blk + FFS2 | kernel #PF in the virtio BAR high-window mapping |
-| AHCI second disk (FFS1) | stalled in `ahci::Port::issue` |
+| BIOS + ATA + FFS2, current tree | **PASS** — `ata0m: bus-master DMA enabled`, first DMA read ok, banner and exit 0 |
+| UEFI + ATA + FerrumFS1 (older tree) | version passed on an older commit; not re-run in the latest sample |
+| UEFI + virtio-blk + FFS2 (older tree) | kernel #PF in the virtio BAR high-window mapping; not re-run in the latest sample |
+| AHCI second disk (FFS1, older tree) | historical stall in `ahci::Port::issue`; not part of the current FFS2 path |
 
-The Firefox bytes and profile are identical across those rows; the failures are
-in the kernel storage/driver path below Firefox.  The default harness attaches
-the image with `if=ide`, so a current BIOS/UEFI run must be judged by its own
-serial log; the clearest recorded final-tree version pass is BIOS +
-virtio-blk + FFS2.  This is not an unconditional "Firefox runs" claim.
+The older ATA PIO stall is gone: the current ATA path uses bus-master DMA with
+a byte-identical PIO fallback.  UEFI is not re-verified in the latest sample;
+the default `make test-firefox` harness runs both firmware paths, so a pass
+must be read from that run's own serial log.  This is not an unconditional
+"Firefox runs" claim.
 
 Evidence: `tests/firefox/firefox_test.py` (`version` stage),
 `tests/firefox/evidence-2026-11-23.txt`, `compat/firefox/closure-ubuntu2404-160.0.1.json`.
@@ -124,14 +124,14 @@ WARNING: Locale not supported by C library. Using the fallback 'C' locale.
 linux: build_stack enter argc=18 envc=29
 ```
 
-It then blocks in a polled block completion (`ata::Ata::wait_drq`,
-`virtio::Transport::wait_used` or `ahci::Port::issue`, depending on backend)
-before writing a screenshot.  No `linux: pid 2 exited`, no `/disk/ff-blank.png`
-and no page render are produced.  The separate `gfxtest` failure is a spawn
-failure reported by Firefox as `Operation not supported` (EOPNOTSUPP); the
-clone3 path returns that code for unsupported fields/flags, so a fallback to
-`clone` may be required.  The exact failing clone3 field was not re-traced for
-this document.
+The latest page command then timed out at 1200 s.  Its serial transcript shows
+84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms, with
+hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree B-tree
+work.  ATA bus-master DMA is active, so the disk driver is no longer the
+blocker; the cost is FFS2 commit metadata.  No `/disk/ff-page.png`, `linux: pid
+2 exited` or page render is produced.  `gfxtest` still returns `EOPNOTSUPP`
+on its spawn path.  The exact failing clone3 field was not re-traced for this
+document.
 
 The harness does not treat a blocked startup as a pass:
 
@@ -143,8 +143,8 @@ The harness does not treat a blocked startup as a pass:
   or version result is missing.
 
 Consequently, on the recorded evidence, `make test-firefox` cannot be a green
-gate: the version stage is backend-dependent and the headless blank/page stages
-are blocked.
+gate: version passes on the tested BIOS paths but not every backend, and the
+headless blank/page stages are blocked in FFS2 commit metadata.
 There is no Firefox window, X11/Wayland surface, tabs, cookies, certificates
 from a rendered page, Zen run or site compatibility claim.
 

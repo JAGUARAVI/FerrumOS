@@ -66,16 +66,121 @@ pub const HIGH_END: u64 = 0x0000_7f00_0000_0000;
 pub const HIGH_START: u64 = 0x0000_4000_0000_0000;
 /// Per-mapping limit.  Pages are still allocated eagerly for now.
 pub const MMAP_MAX: u64 = 256 * 1024 * 1024;
-/// In-tree dynamic loader base.  The PIE main image and its brk heap live
-/// below this; the loader is deliberately near the top of the 4..16 MiB user
-/// window so a normal heap can grow without overwriting ld.so.  `brk` is
-/// capped one guard page below it.
+/// In-tree dynamic loader base.  A dynamic image's interpreter is mapped in
+/// the upper part of the 4..16 MiB user window at a per-exec randomized base
+/// inside `[LD_BASE - LD_RANDOM_SPAN, LD_BASE]`; the heap ceiling is the page
+/// below the selected base.  See `docs/LINUX_ABI.md`.
 pub const LD_BASE: u64 = 0x00E0_0000;
+/// Pre-ASLR fixed heap ceiling, retained for static images and for code that
+/// has no interpreter mapping.
 pub const BRK_LIMIT: u64 = LD_BASE - 0x1000;
 pub const STACK_TOP: u64 = 0x0000_7fff_ffff_f000;
 pub const STACK_SIZE: u64 = 2 * 1024 * 1024;
-/// The last 2 MiB page before 0x8000_0000_0000 (PD entry 511).
-const STACK_MAP_BASE: u64 = STACK_TOP & !(2 * 1024 * 1024 - 1);
+
+/// Per-exec ASLR policy (M1).  Every range is a bounded fraction of the
+/// static layout: the low 4..16 MiB window, the kernel boundary and the
+/// stack's PML4[255] region remain invariant.
+///
+/// * `STACK_RANDOM_SPAN`: stack base moves at 4 KiB granularity in the last
+///   1 GiB below `STACK_TOP` (the full 2 MiB mapping stays below the top).
+/// * `MMAP_RANDOM_SPAN`: the downward high-arena cursor starts within 8 GiB
+///   below `HIGH_END` (the pre-ASLR cursor).
+/// * `PIE_BIAS_SPAN`: a PIE/ET_DYN main image load bias below 4 MiB, further
+///   clamped so the image and heap stay below the interpreter.
+/// * `LD_RANDOM_SPAN`: the interpreter base moves at 4 KiB granularity in the
+///   1 MiB below `LD_BASE`; the heap ceiling tracks it.
+const ADDR_NO_RANDOMIZE: u32 = 0x0004_0000;
+const STACK_RANDOM_SPAN: u64 = 1024 * 1024 * 1024;
+const STACK_RANDOM_MIN: u64 = STACK_TOP - STACK_RANDOM_SPAN;
+const MMAP_RANDOM_SPAN: u64 = 8 * 1024 * 1024 * 1024;
+const PIE_BIAS_SPAN: u64 = 4 * 1024 * 1024;
+const LD_RANDOM_SPAN: u64 = 1024 * 1024;
+
+/// One random page offset in `[0, span)`.  A zero (or sub-page) span is the
+/// deterministic fallback: the caller gets the pre-ASLR address.  The kernel
+/// CSPRNG (`random::fill`) always has a keystream (it self-seeds from RDRAND
+/// and the TSC), so the fallback is reached by ADDR_NO_RANDOMIZE or by an
+/// image that leaves no room, not by a failed generator.
+fn random_page_offset(span: u64) -> u64 {
+    let span = span & !0xfff;
+    if span == 0 {
+        return 0;
+    }
+    let pages = span >> 12;
+    let mut b = [0u8; 8];
+    crate::random::fill(&mut b);
+    (u64::from_le_bytes(b) % pages) << 12
+}
+
+/// Initial stack mapping base for a fresh exec.  The 2 MiB mapping is placed
+/// page-granularly in `[STACK_RANDOM_MIN, STACK_TOP - STACK_SIZE]`.
+fn pick_stack_base(randomize: bool) -> u64 {
+    if !randomize {
+        return STACK_TOP - STACK_SIZE;
+    }
+    STACK_TOP - STACK_SIZE - random_page_offset(STACK_RANDOM_SPAN - STACK_SIZE)
+}
+
+/// Initial downward cursor for non-fixed `mmap(2)`.  `mmap` still validates
+/// MAP_FIXED destinations against the invariant `HIGH_START..HIGH_END`.
+fn pick_mmap_next(randomize: bool) -> u64 {
+    if !randomize {
+        return HIGH_END;
+    }
+    HIGH_END - random_page_offset(MMAP_RANDOM_SPAN)
+}
+
+/// PIE/ET_DYN main-image load bias.  `load_max` is the image's highest
+/// relative segment end and `limit` is one past the last usable image byte
+/// (the heap ceiling for a static PIE, or the interpreter guard for a
+/// dynamic PIE).  ET_EXEC callers pass `base = 0` and never call this.
+fn pick_pie_base(load_max: u64, limit: u64, randomize: bool) -> u64 {
+    let Some(hard_max) = limit.checked_sub(load_max) else {
+        return LOW_START;
+    };
+    if hard_max <= LOW_START {
+        return LOW_START;
+    }
+    let bounded_max = hard_max.min(LOW_START + PIE_BIAS_SPAN);
+    let span = bounded_max - LOW_START;
+    if !randomize {
+        return LOW_START;
+    }
+    LOW_START + random_page_offset(span)
+}
+
+/// Dynamic interpreter base.  It is placed in the upper 1 MiB of the low
+/// window, always above the main image plus a guard page, so the heap ceiling
+/// (`ld_base - 0x1000`) can never overlap the loader.  The historical fixed
+/// base is used when a large image leaves no room.
+fn pick_ld_base(main_end: u64, ld_load_max: u64, randomize: bool) -> u64 {
+    let guard_end = main_end.checked_add(0x1000).unwrap_or(u64::MAX);
+    if guard_end > LD_BASE {
+        return LD_BASE;
+    }
+    let span = LD_BASE - guard_end;
+    let span = span.min(LD_RANDOM_SPAN);
+    let mut base = if randomize {
+        LD_BASE - random_page_offset(span)
+    } else {
+        LD_BASE
+    };
+    if base < guard_end {
+        base = guard_end;
+    }
+    if base.checked_add(ld_load_max).map_or(true, |e| e > LOW_END) {
+        return LD_BASE;
+    }
+    base
+}
+
+/// True when a task's personality has ASLR enabled.  Native tasks have no
+/// personality entry (zero); `ADDR_NO_RANDOMIZE` is the Linux flag that
+/// `personality(2)` stores for a Linux task and that `execve` preserves.
+unsafe fn aslr_enabled(slot: u32) -> bool {
+    let i = slot as usize;
+    i >= sched::MAX_TASKS || PERSONALITY[i] & ADDR_NO_RANDOMIZE == 0
+}
 
 const ENOENT: i32 = -2;
 const ENOMEM: i32 = -12;
@@ -641,69 +746,35 @@ unsafe fn load_segment_at(
     Ok(())
 }
 
-unsafe fn load_segment(pml4: u64, file: &[u8], seg: &LoadSegment) -> Result<(), i32> {
-    load_segment_at(pml4, file, seg, 0, true)
-}
-
-/// Map the Linux initial stack: the last 2 MiB before 0x8000_0000_0000,
-/// backed by 512 real 4 KiB pages (RW, NX).  A guard is left below it.
-unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
-    let p4 = table(pml4);
-    let pdpt = if p4.entries[255] & vmm::PRESENT == 0 {
-        let p = match alloc_table() {
-            Some(p) => p,
-            None => { crate::kprintln!("linux: map_stack: pdpt alloc fail"); return Err(ENOMEM); }
-        };
-        p4.entries[255] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
-        p
-    } else {
-        p4.entries[255] & 0x000F_FFFF_FFFF_F000
-    };
-    let pp = table(pdpt);
-    let pd = if pp.entries[511] & vmm::PRESENT == 0 {
-        let p = match alloc_table() {
-            Some(p) => p,
-            None => { crate::kprintln!("linux: map_stack: pd alloc fail"); return Err(ENOMEM); }
-        };
-        pp.entries[511] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
-        p
-    } else {
-        pp.entries[511] & 0x000F_FFFF_FFFF_F000
-    };
-    let pdl = table(pd);
-    if pdl.entries[511] & vmm::HUGE != 0 {
-        return Err(ENOMEM);
+/// Map the Linux initial stack as `STACK_SIZE` bytes at `base` (page
+/// granular, below `STACK_TOP`), backed by real 4 KiB pages (RW, NX).  The
+/// caller chooses `base` from `pick_stack_base`; the pre-ASLR layout is
+/// `STACK_TOP - STACK_SIZE`.
+unsafe fn map_stack(pml4: u64, base: u64) -> Result<(), i32> {
+    if base & 0xfff != 0 || base < STACK_RANDOM_MIN || base + STACK_SIZE > STACK_TOP {
+        return Err(EINVAL);
     }
-    let pt_pa = if pdl.entries[511] & vmm::PRESENT == 0 {
-        let p = match alloc_table() {
-            Some(p) => p,
-            None => { crate::kprintln!("linux: map_stack: pt alloc fail"); return Err(ENOMEM); }
-        };
-        pdl.entries[511] = p | vmm::PRESENT | vmm::WRITE | vmm::USER;
-        p
-    } else {
-        pdl.entries[511] & 0x000F_FFFF_FFFF_F000
-    };
-    let pt = table(pt_pa);
-    for i in 0..512 {
+    let mut va = base;
+    while va < base + STACK_SIZE {
         let pa = match pmm::alloc_zeroed_page() {
             Some(p) => p,
             None => { crate::kprintln!("linux: map_stack: stack page alloc fail"); return Err(ENOMEM); }
         };
-        pt.entries[i] = pa
-            | vmm::PRESENT
-            | vmm::WRITE
-            | vmm::USER
-            | vmm::NX;
+        if !map_user_page(pml4, va, pa, true, false) {
+            pmm::free_page(pa);
+            return Err(ENOMEM);
+        }
+        va += 4096;
     }
     // The stack is an eager mapping, but it still needs a VMA: after fork its
     // pages are COW and a child write fault must see that the range is
-    // writable.  `/proc/self/maps` synthesizes the `[stack]` line itself, so
-    // the reporting path skips this exact range.
+    // writable.  `VMA_STACK` lets `/proc/self/maps` report the exact
+    // randomized range as `[stack]`; glibc's pthread_getattr_np locates the
+    // initial thread stack through that line.
     if !vma_add(Vma {
         used: true, readable: true, writable: true, exec: false, shared: false,
-        kind: VMA_ANON,
-        pml4, start: STACK_MAP_BASE, end: STACK_MAP_BASE + STACK_SIZE,
+        kind: VMA_STACK,
+        pml4, start: base, end: base + STACK_SIZE,
         file_off: 0, size: 0, node: 0, ra_flags: 0,
     }) {
         return Err(ENOMEM);
@@ -860,6 +931,7 @@ const AT_MINSIGSTKSZ: u64 = 51;
 /// the dynamic-loader base (0 for a static image).
 unsafe fn build_stack(
     pml4: u64,
+    stack_top: u64,
     entry: u64,
     phdr: u64,
     phent: u64,
@@ -868,7 +940,10 @@ unsafe fn build_stack(
     argv: &[&[u8]],
     envp: &[&[u8]],
 ) -> Result<u64, i32> {
-    let mut sp = STACK_TOP - 0x100;
+    if stack_top < 0x100 + 64 * 4096 || stack_top > STACK_TOP || stack_top & 0xf != 0 {
+        return Err(EINVAL);
+    }
+    let mut sp = stack_top - 0x100;
     let argc = argv.len().min(64);
     let envc = envp.len().min(64);
     crate::kprintln!(
@@ -1009,22 +1084,36 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         flags: 0,
         align: 1,
     }; 16];
-    let (image, n) = elf::load_segments(file, &LoadPolicy::FERRUM_LOW_WINDOW, &mut segs)
+    // `spawn` handles a static PIE too: the probe above only routes images
+    // with a PT_INTERP to the dynamic path, while a static PIE is ET_DYN with
+    // no interpreter and still needs a load bias.
+    let mut policy = LoadPolicy::FERRUM_LOW_WINDOW;
+    policy.allow_dyn = true;
+    let (image, n) = elf::load_segments(file, &policy, &mut segs)
         .map_err(|_| ENOEXEC)?;
+    let randomize = aslr_enabled(parent);
+    let base = if image.e_type == elf::ET_DYN {
+        pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+    } else {
+        0
+    };
+    let stack_base = pick_stack_base(randomize);
+    let mmap_next = pick_mmap_next(randomize);
     let pml4 = build_low_pml4().ok_or(ENOMEM)?;
     for seg in segs[..n].iter() {
-        if let Err(e) = load_segment(pml4, file, seg) {
+        if let Err(e) = load_segment_at(pml4, file, seg, base, true) {
             destroy_low_address_space(pml4);
             return Err(e);
         }
     }
-    if let Err(e) = map_stack(pml4) {
+    if let Err(e) = map_stack(pml4, stack_base) {
         destroy_low_address_space(pml4);
         return Err(e);
     }
-    let phdr = image
-        .phdr_vaddr
-        .unwrap_or_else(|| image.load_min + image.phoff);
+    let phdr = base
+        + image
+            .phdr_vaddr
+            .unwrap_or_else(|| image.load_min + image.phoff);
     // Forward the shell's words as argv so an interpreter can receive a
     // script path or `-e EXPR`.  Before this, Linux tasks only saw the
     // executable path.
@@ -1037,9 +1126,11 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
             argv[i].as_bytes()
         };
     }
+    let entry = base + image.entry;
     let rsp = match build_stack(
         pml4,
-        image.entry,
+        stack_base + STACK_SIZE,
+        entry,
         phdr,
         image.phentsize as u64,
         image.phnum as u64,
@@ -1053,7 +1144,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
             return Err(e);
         }
     };
-    let brk = (image.load_max + 0xfff) & !0xfff;
+    let brk = (base + image.load_max + 0xfff) & !0xfff;
     // Register before the task can be scheduled, and keep interrupts off
     // until its mmap cursor is initialised.  Otherwise a timer tick between
     // create_user and these stores can run a task with the native
@@ -1063,7 +1154,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         return Err(ENOMEM);
     }
     let flags = cpu::save_and_disable();
-    let pid = match sched::create_user(name, pml4, image.entry, rsp, brk, 10, 20, parent, 1, 0) {
+    let pid = match sched::create_user(name, pml4, entry, rsp, brk, 10, 20, parent, 1, 0) {
         Some(p) => p,
         None => {
             cpu::restore_flags(flags);
@@ -1072,11 +1163,13 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    inherit_personality(pid, parent);
     ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
-        // Anonymous mmap grows down from the high arena; thread stacks and
-        // TLS blocks fit comfortably there.
-        (*t).mmap_next = HIGH_END;
+        // Anonymous mmap grows down from the randomized high-arena cursor;
+        // thread stacks and TLS blocks fit comfortably there.
+        (*t).mmap_next = mmap_next;
+        (*t).brk_limit = BRK_LIMIT;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -1156,10 +1249,12 @@ unsafe fn create_linux_task(
         }
     };
     sched::set_abi(pid, ABI_LINUX);
+    inherit_personality(pid, parent);
     ns_register_task(pid);
     let mut err: Option<i32> = None;
     if let Some(t) = sched::task_mut(pid) {
-        (*t).mmap_next = HIGH_END;
+        (*t).mmap_next = img.mmap_next;
+        (*t).brk_limit = img.brk_limit;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -1252,7 +1347,8 @@ pub unsafe fn spawn_ex_io(
             return Err(e);
         }
     };
-    let img = match build_exec_image(file, path.as_bytes(), &owned_argv, &owned_env) {
+    let img = match build_exec_image(file, path.as_bytes(), &owned_argv, &owned_env,
+                                     aslr_enabled(parent)) {
         Ok(img) => img,
         Err(e) => {
             for o in opens {
@@ -1277,8 +1373,10 @@ pub unsafe fn spawn_ex(
 }
 
 /// Load a dynamically linked Linux ET_EXEC: map the main image low, map the
-/// interpreter at `LD_BASE` (also in the 4..16 MiB window), and start at the
-/// interpreter with AT_BASE/AT_PHDR/AT_ENTRY set.
+/// interpreter in the upper part of the 4..16 MiB user window, and start at
+/// the interpreter with AT_BASE/AT_PHDR/AT_ENTRY set.  The interpreter base
+/// and the PIE main-image bias are randomized per exec unless the parent
+/// carries `ADDR_NO_RANDOMIZE`.
 pub unsafe fn spawn_dynamic_ex(
     file: &[u8], path: &str, ld_path: &str,
     argv: &[&[u8]], env: &[&[u8]], parent: u32,
@@ -1291,7 +1389,14 @@ pub unsafe fn spawn_dynamic_ex(
     let (image, n) = elf::load_segments(file, &main_policy, &mut segs).map_err(|_| ENOEXEC)?;
     if image.interp.is_none() { return Err(ENOEXEC); }
     record_exe_path(path);
-    let main_base = if image.e_type == elf::ET_DYN { LOW_START } else { 0 };
+    let randomize = aslr_enabled(parent);
+    let main_base = if image.e_type == elf::ET_DYN {
+        pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+    } else {
+        0
+    };
+    let stack_base = pick_stack_base(randomize);
+    let mmap_next = pick_mmap_next(randomize);
     let pml4 = build_low_pml4().ok_or(ENOMEM)?;
     for seg in segs[..n].iter() {
         if let Err(e) = load_segment_at(pml4, file, seg, main_base, true) {
@@ -1313,31 +1418,37 @@ pub unsafe fn spawn_dynamic_ex(
         Ok(v) => v,
         Err(_) => { destroy_low_address_space(pml4); return Err(ENOEXEC); }
     };
+    let main_end = main_base + image.load_max;
+    let ld_base = pick_ld_base(main_end, ldimg.load_max, randomize);
     for seg in ldsegs[..ln].iter() {
-        if let Err(e) = load_segment_at(pml4, &ld, seg, LD_BASE, true) {
+        if let Err(e) = load_segment_at(pml4, &ld, seg, ld_base, true) {
             destroy_low_address_space(pml4); return Err(e);
         }
     }
-    if let Err(e) = map_stack(pml4) { destroy_low_address_space(pml4); return Err(e); }
+    if let Err(e) = map_stack(pml4, stack_base) { destroy_low_address_space(pml4); return Err(e); }
     let phdr = main_base + image.phdr_vaddr.unwrap_or_else(|| image.load_min + image.phoff);
     let at_entry = main_base + image.entry;
     let default_env: &[&[u8]] = &[b"LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/x86_64-linux-gnu"];
     let use_env = if env.is_empty() { default_env } else { env };
-    let rsp = match build_stack(pml4, at_entry, phdr, image.phentsize as u64, image.phnum as u64, LD_BASE, argv, use_env) {
+    let rsp = match build_stack(pml4, stack_base + STACK_SIZE, at_entry, phdr,
+                                image.phentsize as u64, image.phnum as u64,
+                                ld_base, argv, use_env) {
         Ok(sp) => sp,
         Err(e) => { destroy_low_address_space(pml4); return Err(e); }
     };
-    let brk = (main_base + image.load_max + 0xfff) & !0xfff;
+    let brk = (main_end + 0xfff) & !0xfff;
     if !address_space_register(pml4) { destroy_low_address_space(pml4); return Err(ENOMEM); }
     let flags = cpu::save_and_disable();
-    let pid = match sched::create_user("linux-dyn", pml4, ldimg.entry + LD_BASE, rsp, brk, 10, 20, parent, 1, 0) {
+    let pid = match sched::create_user("linux-dyn", pml4, ldimg.entry + ld_base, rsp, brk, 10, 20, parent, 1, 0) {
         Some(p) => p,
         None => { cpu::restore_flags(flags); address_space_release(pml4); return Err(ENOMEM); }
     };
     sched::set_abi(pid, ABI_LINUX);
+    inherit_personality(pid, parent);
     ns_register_task(pid);
     if let Some(t) = sched::task_mut(pid) {
-        (*t).mmap_next = HIGH_END;
+        (*t).mmap_next = mmap_next;
+        (*t).brk_limit = ld_base - 0x1000;
         (*t).mm_held = 1;
         (*t).pgid = pid;
         (*t).session = pid;
@@ -1452,28 +1563,10 @@ pub unsafe fn destroy_low_address_space(pml4: u64) {
     }
     // High mmap arena: PML4[128..=254] by construction.
     free_user_pml4_range(pml4, HIGH_START, HIGH_END);
-    // Stack tree in PML4[255]: one PT with 512 private pages.
-    let stack_pdpt = p4.entries[255] & 0x000F_FFFF_FFFF_F000;
-    if stack_pdpt != 0 {
-        let pp = table(stack_pdpt);
-        let pd = pp.entries[511] & 0x000F_FFFF_FFFF_F000;
-        if pd != 0 {
-            let pdl = table(pd);
-            let e = pdl.entries[511];
-            if e & vmm::PRESENT != 0 && e & vmm::HUGE == 0 {
-                let pt_pa = e & 0x000F_FFFF_FFFF_F000;
-                let pt = table(pt_pa);
-                for entry in pt.entries.iter() {
-                    if *entry & vmm::PRESENT != 0 {
-                        release_user_page(*entry & 0x000F_FFFF_FFFF_F000, *entry);
-                    }
-                }
-                pmm::free_page(pt_pa);
-            }
-            pmm::free_page(pd);
-        }
-        pmm::free_page(stack_pdpt);
-    }
+    // Stack tree in PML4[255]: the per-exec randomized 2 MiB mapping lives
+    // somewhere in the last 1 GiB below STACK_TOP (possibly spanning a PD
+    // boundary), so free every present user page in that bounded window.
+    free_user_pml4_range(pml4, STACK_RANDOM_MIN, STACK_TOP);
     pmm::free_page(pml4);
 }
 
@@ -2352,7 +2445,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
         if req == 0 {
             return old as i64;
         }
-        if req < (*t).brk_start || req > BRK_LIMIT {
+        if req < (*t).brk_start || req > (*t).brk_limit {
             return old as i64;
         }
         let pml4 = (*t).pml4;
@@ -2423,6 +2516,10 @@ const VMA_MEMFD: u8 = 4;
 /// `io_uring` shared ring/SQE mapping.  `node` is the ring slot; pages are
 /// owned by the ring and only the ring's map reference count frees them.
 const VMA_URING: u8 = 5;
+/// The per-exec randomized initial stack.  Behaves like anonymous memory for
+/// faults/COW; the distinct kind makes `/proc/self/maps` print `[stack]` at
+/// the real mapping instead of a synthesized fixed address.
+const VMA_STACK: u8 = 6;
 
 /// `madvise(MADV_RANDOM)`: disable speculative reads for this mapping.
 const VMA_RA_RANDOM: u8 = 1 << 0;
@@ -3577,7 +3674,9 @@ fn mm_page_range(addr: u64, len: u64) -> Option<(u64, u64)> {
 fn mm_user_window(start: u64, end: u64) -> bool {
     let low = start >= LOW_START && end <= LOW_END;
     let high = start >= HIGH_START && end <= HIGH_END;
-    let stack = start >= STACK_MAP_BASE && end <= STACK_MAP_BASE + STACK_SIZE;
+    // The initial stack base is randomized page-granularly in this window;
+    // no other user mapping is placed there.
+    let stack = start >= STACK_RANDOM_MIN && end <= STACK_TOP;
     low || high || stack
 }
 
@@ -5326,14 +5425,12 @@ pub(crate) fn proc_emit_maps(
     out: &mut crate::procfs::Sink,
 ) {
     if linux_mm {
-        // glibc 2.39 pthread_getattr_np finds the initial thread's stack by
-        // locating the /proc/self/maps line that contains __libc_stack_end
-        // (the initial %rsp, inherited by fork children).  The real stack
-        // VMA is the fixed 2 MiB window below TASK_SIZE; reporting the
-        // current task's live %rsp makes a forked child's lookups fail.
-        let lo = STACK_MAP_BASE;
-        let hi = STACK_MAP_BASE + STACK_SIZE;
-        out.line(format_args!("{:x}-{:x} rw-p 00000000 00:00 0 [stack]\n", lo, hi));
+        // The initial stack VMA is a real `VMA_STACK` entry recorded by
+        // `map_stack` at its per-exec randomized base, so it is emitted with
+        // the rest of the VMA list below.  glibc 2.39 pthread_getattr_np
+        // finds the initial thread's stack by locating the `/proc/self/maps`
+        // line that contains __libc_stack_end (the initial %rsp, inherited by
+        // fork children), and the real range satisfies that lookup.
         out.line(format_args!(
             "{:x}-{:x} r-xp 00000000 00:00 0 [vdso]\n",
             HIGH_END - 0x2000,
@@ -5346,14 +5443,6 @@ pub(crate) fn proc_emit_maps(
     let snapshot = unsafe { vma_snapshot(pml4) };
     for v in snapshot.iter() {
         let v = *v;
-        // The synthetic [stack] line above is authoritative and glibc
-        // relies on its exact location.
-        if linux_mm
-            && v.start == STACK_MAP_BASE
-            && v.end == STACK_MAP_BASE + STACK_SIZE
-        {
-            continue;
-        }
         // Stop formatting once the caller's fixed response buffer is
         // full; the read loop resumes at this logical stream offset.
         if out.is_full() {
@@ -5364,7 +5453,9 @@ pub(crate) fn proc_emit_maps(
         let x = if v.exec { 'x' } else { '-' };
         let p = if v.kind == VMA_ANON_SHARED { 's' } else { 'p' };
         let mut pb = [0u8; 192];
-        let name: &str = if v.kind == VMA_FILE {
+        let name: &str = if v.kind == VMA_STACK {
+            "[stack]"
+        } else if v.kind == VMA_FILE {
             let n = crate::vfs::path_string(v.node, &mut pb);
             core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("[file]")
         } else if v.kind == VMA_MEMFD {
@@ -19376,6 +19467,7 @@ unsafe fn do_fork(
     child_tid: u64,
     tls: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID
         | CLONE_CHILD_CLEARTID | CLONE_PIDFD;
@@ -19415,6 +19507,7 @@ unsafe fn do_fork(
         return ENOMEM as i64;
     };
     sched::set_abi(pid, ABI_LINUX);
+    inherit_personality(pid, (*cur).id);
     sched::set_thread_flags(pid, false, true);
     ns_register_task(pid);
     let local_pid = ns_local_tid_of(pid);
@@ -19428,6 +19521,7 @@ unsafe fn do_fork(
         }
         (*c).brk_start = (*group).brk_start;
         (*c).brk = (*group).brk;
+        (*c).brk_limit = (*group).brk_limit;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
         (*c).session = (*group).session;
@@ -19443,6 +19537,10 @@ unsafe fn do_fork(
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        if clear_sighand && (*c).sig_state != 0 {
+            let st = &mut *((*c).sig_state as *mut SigState);
+            st.actions = [KSigAction::new(); SIG_MAX];
+        }
         let tidb = local_pid.to_le_bytes();
         if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
             let _ = write_user(dst, child_tid, &tidb);
@@ -19475,6 +19573,7 @@ unsafe fn do_vfork(
     parent_tid: u64,
     child_stack: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID
         | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_SETTLS | CLONE_PIDFD;
@@ -19498,6 +19597,7 @@ unsafe fn do_vfork(
         return ENOMEM as i64;
     };
     sched::set_abi(pid, ABI_LINUX);
+    inherit_personality(pid, (*cur).id);
     sched::set_thread_flags(pid, false, true);
     ns_register_task(pid);
     let local_pid = ns_local_tid_of(pid);
@@ -19513,6 +19613,7 @@ unsafe fn do_vfork(
         }
         (*c).brk_start = (*group).brk_start;
         (*c).brk = (*group).brk;
+        (*c).brk_limit = (*group).brk_limit;
         (*c).mmap_next = (*group).mmap_next;
         (*c).pgid = (*group).pgid;
         (*c).session = (*group).session;
@@ -19527,6 +19628,10 @@ unsafe fn do_vfork(
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        if clear_sighand && (*c).sig_state != 0 {
+            let st = &mut *((*c).sig_state as *mut SigState);
+            st.actions = [KSigAction::new(); SIG_MAX];
+        }
         if f & CLONE_CHILD_SETTID != 0 && r.r10 != 0 {
             let _ = write_user(pml4, r.r10, &pid_bytes);
         }
@@ -19647,6 +19752,8 @@ struct NewImage {
     entry: u64,
     rsp: u64,
     brk: u64,
+    brk_limit: u64,
+    mmap_next: u64,
 }
 
 unsafe fn build_exec_image(
@@ -19654,6 +19761,7 @@ unsafe fn build_exec_image(
     path: &[u8],
     argv: &[alloc::vec::Vec<u8>],
     envp: &[alloc::vec::Vec<u8>],
+    randomize: bool,
 ) -> Result<NewImage, i32> {
     let hdr = elf::parse_header(file).map_err(|_| ENOEXEC)?;
     let interp = elf_interp_path(file);
@@ -19664,6 +19772,8 @@ unsafe fn build_exec_image(
             return Err(ENOMEM);
         }
     };
+    let stack_base = pick_stack_base(randomize);
+    let mmap_next = pick_mmap_next(randomize);
     let mut av: alloc::vec::Vec<&[u8]> = alloc::vec::Vec::new();
     if argv.is_empty() {
         av.push(path);
@@ -19676,7 +19786,7 @@ unsafe fn build_exec_image(
     for e in envp {
         ev.push(e.as_slice());
     }
-    let result = (|| -> Result<(u64, u64, u64), i32> {
+    let result = (|| -> Result<(u64, u64, u64, u64), i32> {
         if let Some(ipath) = interp {
             let mut pol = LoadPolicy::FERRUM_LOW_WINDOW;
             pol.allow_dyn = true;
@@ -19692,7 +19802,11 @@ unsafe fn build_exec_image(
                     return Err(ENOEXEC);
                 }
             };
-            let base = if image.e_type == elf::ET_DYN { LOW_START } else { 0 };
+            let base = if image.e_type == elf::ET_DYN {
+                pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+            } else {
+                0
+            };
             for seg in segs[..n].iter() {
                 if let Err(e) = load_segment_at(pml4, file, seg, base, true) {
                     crate::kprintln!(
@@ -19727,8 +19841,10 @@ unsafe fn build_exec_image(
                     return Err(ENOEXEC);
                 }
             };
+            let main_end = base + image.load_max;
+            let ld_base = pick_ld_base(main_end, ldimg.load_max, randomize);
             for seg in lsegs[..ln].iter() {
-                if let Err(e) = load_segment_at(pml4, &ld, seg, LD_BASE, true) {
+                if let Err(e) = load_segment_at(pml4, &ld, seg, ld_base, true) {
                     crate::kprintln!(
                         "linux: exec image: ld seg vaddr={:#x} memsz={:#x} err {}",
                         seg.vaddr, seg.memsz, e
@@ -19736,7 +19852,7 @@ unsafe fn build_exec_image(
                     return Err(e);
                 }
             }
-            if let Err(e) = map_stack(pml4) {
+            if let Err(e) = map_stack(pml4, stack_base) {
                 crate::kprintln!("linux: exec image: map_stack err {}", e);
                 return Err(e);
             }
@@ -19747,11 +19863,12 @@ unsafe fn build_exec_image(
                 + image.phdr_vaddr.unwrap_or_else(|| image.load_min + image.phoff);
             let at_entry = base + image.entry;
             let rsp = build_stack(
-                pml4, at_entry, phdr, image.phentsize as u64, image.phnum as u64,
-                LD_BASE, &av, &ev,
+                pml4, stack_base + STACK_SIZE, at_entry, phdr,
+                image.phentsize as u64, image.phnum as u64,
+                ld_base, &av, &ev,
             )?;
-            let brk = (base + image.load_max + 0xfff) & !0xfff;
-            Ok((ldimg.entry + LD_BASE, rsp, brk))
+            let brk = (main_end + 0xfff) & !0xfff;
+            Ok((ldimg.entry + ld_base, rsp, brk, ld_base - 0x1000))
         } else {
             let mut pol = LoadPolicy::FERRUM_LOW_WINDOW;
             pol.allow_dyn = true;
@@ -19761,31 +19878,36 @@ unsafe fn build_exec_image(
             }; 16];
             let (image, n) = elf::load_segments(file, &pol, &mut segs)
                 .map_err(|_| ENOEXEC)?;
-            let base = if image.e_type == elf::ET_DYN { LOW_START } else { 0 };
+            let base = if image.e_type == elf::ET_DYN {
+                pick_pie_base(image.load_max, BRK_LIMIT, randomize)
+            } else {
+                0
+            };
             for seg in segs[..n].iter() {
                 load_segment_at(pml4, file, seg, base, true)?;
             }
-            map_stack(pml4)?;
+            map_stack(pml4, stack_base)?;
             let phdr = base
                 + image.phdr_vaddr.unwrap_or_else(|| image.load_min + image.phoff);
             let entry = base + image.entry;
             let rsp = build_stack(
-                pml4, entry, phdr, image.phentsize as u64, image.phnum as u64,
+                pml4, stack_base + STACK_SIZE, entry, phdr,
+                image.phentsize as u64, image.phnum as u64,
                 0, &av, &ev,
             )?;
             let brk = (base + image.load_max + 0xfff) & !0xfff;
-            Ok((entry, rsp, brk))
+            Ok((entry, rsp, brk, BRK_LIMIT))
         }
     })();
     match result {
-        Ok((entry, rsp, brk)) => {
+        Ok((entry, rsp, brk, brk_limit)) => {
             // Record the image path for /proc/self/exe.  This common builder
             // covers static spawn and execve; spawn_dynamic_ex records its
             // own path before mapping the interpreter.
             if let Ok(p) = core::str::from_utf8(path) {
                 record_exe_path(p);
             }
-            Ok(NewImage { pml4, entry, rsp, brk })
+            Ok(NewImage { pml4, entry, rsp, brk, brk_limit, mmap_next })
         }
         Err(e) => {
             crate::kprintln!("linux: build_exec_image inner result err {}", e);
@@ -19847,7 +19969,8 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         }
         argv = nargv;
     }
-    let img = match build_exec_image(&file, path, &argv, &envp) {
+    let img = match build_exec_image(&file, path, &argv, &envp,
+                                     aslr_enabled((*cur).id)) {
         Ok(v) => v,
         Err(e) => {
             crate::kprintln!("linux: execve image error {}", e);
@@ -19896,7 +20019,8 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     (*cur).user_stack = img.rsp;
     (*cur).brk_start = img.brk;
     (*cur).brk = img.brk;
-    (*cur).mmap_next = HIGH_END;
+    (*cur).brk_limit = img.brk_limit;
+    (*cur).mmap_next = img.mmap_next;
     (*cur).fs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
@@ -20163,7 +20287,7 @@ const USER_SPACE_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// clone(2): thread (`CLONE_VM|CLONE_THREAD`), fork (no `CLONE_VM`) and
 /// vfork (`CLONE_VM|CLONE_VFORK`) forms.
 fn sys_clone(r: &mut LinuxRegs) -> i64 {
-    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8, 0)
+    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8, 0, false)
 }
 
 /// Shared clone body.  `r` is the untouched syscall register image: the child
@@ -20181,6 +20305,7 @@ fn sys_clone_common(
     child_tid: u64,
     tls: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     let sig = flags & 0xff;
     let f = flags & !0xff;
@@ -20207,11 +20332,16 @@ fn sys_clone_common(
     if f & CLONE_VM == 0 {
         let _ = sig;
         return unsafe {
-            do_fork(r, f, child_stack, parent_tid, child_tid, tls, pidfd_user)
+            do_fork(r, f, child_stack, parent_tid, child_tid, tls, pidfd_user, clear_sighand)
         };
     }
     if f & CLONE_THREAD == 0 {
-        return unsafe { do_vfork(r, f, parent_tid, child_stack, pidfd_user) };
+        return unsafe { do_vfork(r, f, parent_tid, child_stack, pidfd_user, clear_sighand) };
+    }
+    if clear_sighand {
+        // CLONE_CLEAR_SIGHAND is incompatible with CLONE_SIGHAND, which the
+        // thread path requires.
+        return EINVAL as i64;
     }
     if sig != 0 || f & CLONE_SIGHAND == 0 || f & CLONE_FILES == 0 {
         return EINVAL as i64;
@@ -20266,6 +20396,7 @@ fn sys_clone_common(
             return ENOMEM as i64;
         };
         sched::set_abi(pid, ABI_LINUX);
+        inherit_personality(pid, (*cur).id);
         sched::set_linux_ids(pid, tgid, new_tid);
         sched::set_group_gen(pid, (*group).group_gen);
         sched::set_thread_flags(pid, true, true);
@@ -20299,6 +20430,7 @@ fn sys_clone_common(
                 return ENOMEM as i64;
             }
             (*child).brk_start = (*group).brk_start;
+            (*child).brk_limit = (*group).brk_limit;
             (*child).pgid = (*group).pgid;
             (*child).session = (*group).session;
             (*child).mmap_next = (*group).mmap_next;
@@ -20357,7 +20489,6 @@ const CLONE3_KNOWN_UNSUPPORTED: u64 = 0x0000_2000 // CLONE_PTRACE
     | 0x2000_0000 // CLONE_NEWPID
     | 0x4000_0000 // CLONE_NEWNET
     | 0x8000_0000 // CLONE_IO
-    | CLONE_CLEAR_SIGHAND
     | CLONE_INTO_CGROUP;
 
 fn sys_clone3(r: &mut LinuxRegs) -> i64 {
@@ -20437,6 +20568,11 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
             return EFAULT as i64;
         }
     }
+    let clear_sighand = flags & CLONE_CLEAR_SIGHAND != 0;
+    if clear_sighand && flags & CLONE_SIGHAND != 0 {
+        return EINVAL as i64;
+    }
+    let flags = flags & !CLONE_CLEAR_SIGHAND;
     if flags & CLONE3_KNOWN_UNSUPPORTED != 0 {
         return EOPNOTSUPP as i64;
     }
@@ -20488,6 +20624,7 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
         child_tid,
         tls,
         if want_pidfd { pidfd } else { 0 },
+        clear_sighand,
     )
 }
 
@@ -23397,6 +23534,17 @@ static mut PERSONALITY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 static mut SCHED_POLICY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 static mut SCHED_FLAGS: [u64; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 
+/// Linux `personality` is per task and inherited by clone/fork; exec keeps
+/// the calling task's flags.  The ASLR decision reads this table, so a child
+/// must not silently regain randomization when its parent disabled it.
+unsafe fn inherit_personality(child: u32, parent: u32) {
+    let c = child as usize;
+    let p = parent as usize;
+    if c < sched::MAX_TASKS && p < sched::MAX_TASKS {
+        PERSONALITY[c] = PERSONALITY[p];
+    }
+}
+
 unsafe fn read_user_u64(pml4: u64, va: u64) -> Option<u64> {
     let mut b = [0u8; 8];
     copy_from_user(pml4, va, &mut b).ok()?;
@@ -26299,8 +26447,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         153 => sys_vhangup(regs),
         325 => sys_mlock2(regs),
         56 => sys_clone(regs),
-        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0) },
-        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0) },
+        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0, false) },
+        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0, false) },
         59 => {
             let a = regs.rdi;
             let b = regs.rsi;

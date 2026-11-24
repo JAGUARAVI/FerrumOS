@@ -65,7 +65,7 @@ The user's explicit steering for this repository:
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 36/36 each),
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
-  `make test-threads`, `make test-browser`, `make test-usb`,
+  `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
   `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  ~0x1d0e000 and `__kernel_end` ~0x1c8e000 (11.9 MiB kernel binary). Do not
+  `0x1d11000` and `__kernel_end` `0x1c91000` (11.9 MiB kernel binary). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -202,6 +202,14 @@ The user's explicit steering for this repository:
   group leader, and an address-space refcount; futex wait can block.  Linux
   and native ring-3 tasks are BSP-pinned while `sched.rs` uses per-CPU
   current/idle state; the syscall entry path is not cross-CPU reentrant.
+- Linux ASLR M1 is implemented: per-exec randomized stack base, high-mmap
+  cursor, PIE/ET_DYN load bias and ld.so base, bounded within the low-window
+  and high-arena invariants. `personality(ADDR_NO_RANDOMIZE)` and the
+  deterministic fallback are honored through exec/fork/clone. `make test-aslr`
+  proves variation for static/PIE/dynamic shapes and fixed layouts under
+  `ADDR_NO_RANDOMIZE`. Static ET_EXEC stays at `0x400000`; there is no KPTI,
+  kernel-stack/vDSO randomization, full Linux `mmap_rnd_bits` parity or
+  hardware evidence.
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are
   demand-paged with zero-fill faults and COW `fork`; file-backed maps are
@@ -214,12 +222,15 @@ The user's explicit steering for this repository:
   PTY/job-control are implemented; seccomp strict and classic-BPF filter
   modes, `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4
   toolkit windows and a bounded file-backed page cache are implemented; X11
-  and Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on the tested clean BIOS +
-  virtio-blk + FFS2 path and Firefox gets a writable profile; the NSS SQL DB
-  is staged and host-queryable, but ATA/UEFI startup, guest NSS-open, pages,
-  windows and Zen are unproven. Current blockers are the polled storage path,
-  headless `gfxtest`/gdk-pixbuf and content-process/startup readiness; see
-  `docs/COMPAT.md` and `tests/firefox/README.md`.
+  and Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version`
+  passes on the tested BIOS + virtio-blk + FFS2 and BIOS + ATA paths and
+  Firefox gets a writable profile; the NSS SQL DB is staged and
+  host-queryable, but guest NSS-open, pages, windows and Zen are unproven.
+  ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
+  read ok); the old PIO stall is gone. The latest headless page command still
+  timed out in FFS2 commit/refcount metadata work, and `gfxtest` remains
+  EOPNOTSUPP. No page/window/PNG is claimed. See `docs/COMPAT.md` and
+  `tests/firefox/README.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
@@ -326,7 +337,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~11.9 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  ~0x1d0e000 in this worktree). Check `nm` after drivers and keep large
+  0x1d11000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
@@ -376,9 +387,11 @@ The user's explicit steering for this repository:
   then `hostfs --image IMG --put HOST GUEST`, `--get GUEST HOST`,
   `--ls PATH` or `--check` edits/inspects **FFS2** images. It takes a raw
   FFS2 image, not the partitioned disk image: copy `build/ffs2.img` first.
-  Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for the host FFS2 core. `make test-fs` uses `-M pc` because the ATA
-  PIO driver needs the i440fx primary IDE; the q35 `make run` path may not
-  expose a drive. `make clean` removes `build/ffs2.img` and both hybrid
+  Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for the host FFS2 core. The legacy
+  ATA driver uses PCI bus-master DMA with a PIO fallback
+  (`tests/fs/ata_dma_test.py`); `make test-fs` uses `-M pc` because the i440fx
+  primary IDE is the validated ATA path; the q35 `make run` path may not expose
+  a drive. `make clean` removes `build/ffs2.img` and both hybrid
   images; delete them manually after an FS layout/format change if you are
   not running `make clean`, or they stay at the old size. `make hostfs`
   builds `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit
