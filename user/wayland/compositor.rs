@@ -920,10 +920,9 @@ impl Server {
             return;
         };
         if let Some(e) = error {
-            let mut w = Writer::new(1, 0); // wl_display.error
-            w.u32(e.object).u32(e.code).string(&e.message);
-            let (data, _) = w.finish();
-            let _ = wire::send_msg(client.fd, &data, &[]);
+            // Log before waking the client: the peer can consume the error
+            // and exit before this task runs again, which made the harness
+            // miss the compositor-side evidence under TCG scheduling.
             logline!(
                 "WAYLAND-ERROR client={} object={} code={} msg=\"{}\"",
                 ci,
@@ -931,6 +930,10 @@ impl Server {
                 e.code,
                 e.message
             );
+            let mut w = Writer::new(1, 0); // wl_display.error
+            w.u32(e.object).u32(e.code).string(&e.message);
+            let (data, _) = w.finish();
+            let _ = wire::send_msg(client.fd, &data, &[]);
         }
         if self.selection.as_ref().map(|s| s.source.client) == Some(ci) {
             self.clear_selection("client-gone");
