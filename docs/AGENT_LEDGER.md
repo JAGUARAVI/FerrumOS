@@ -281,12 +281,12 @@ reports but are part of the verified baseline.
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits) + harness cleanup `6b13003c`; `ffs2.rs`/mkfs.py deleted, secabi/pkg/seed converted; build + `test-fs`/`test-ffs2`/`test-largefile` pending. Stale pre-ATA largefile run stopped after 44 CPU-min with no host I/O. |
+| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits) + harness cleanup `6b13003c`; kernel LTO build running; `test-fs`/`test-ffs2`/`test-largefile` next. Stale pre-ATA largefile run stopped after 44 CPU-min with no host I/O. |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
 | admin/time/mount ABI | merged `93c0347e` (`/tmp/ferrum-adminabi`) | Linux ABI | combined `test-linux` |
-| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; combined-main rerun; V1 host-blocked |
+| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport absent (documented) |
 | ATA PIO string I/O | merged `e86a641f` (`/tmp/ferrum-atafast`) | `rep insw/outsw` per sector | post-merge `test` 36/36 + `verify` 21/21 PASS |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
@@ -300,7 +300,7 @@ reports but are part of the verified baseline.
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
 | perf networking | `perf-net` / `/tmp/ferrum-perf-net` | TCP window/queue/congestion, RX batching, TX wait | `test-net`/`test-net-sockets`/`test-browser` + throughput A/B |
-| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | ported to current main, matrix **312 live / 67 ENOSYS**; kernel build in progress; `test-linux` next |
+| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased onto main, matrix **312 live / 67 ENOSYS**, LTO kernel built; focused `fileabi-probe` **all 14 markers + exit 0**; full `test-linux` running |
 | perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser-native`/`browser`/`desktop`/`wayland` + A/B |
 
 ## Unclaimed gap list
