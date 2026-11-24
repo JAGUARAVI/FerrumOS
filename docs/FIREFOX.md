@@ -181,8 +181,9 @@ Guest contents:
 /disk/lib64/ld-linux-x86-64.so.2
 /disk/firefox-profile/           profiles.ini + writable default/ profile
 /disk/firefox-test.html          local three-color HTML test page
-/disk/fonts/DejaVuSans.ttf       optional host font
-/disk/etc/fonts.conf             fontconfig dirs + /tmp/fc-cache
+/disk/fonts/*.ttf                DejaVu/Noto/Droid system font collection
+/disk/fonts/licenses/            per-family font licenses
+/disk/etc/fonts.conf             fontconfig dirs + generic-family aliases
 ```
 
 ## Gates

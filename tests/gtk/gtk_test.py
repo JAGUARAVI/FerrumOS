@@ -52,6 +52,7 @@ GTK4 = os.path.join(BUILD, "diskbin", "gtk4-hello")
 LAUNCH = os.path.join(BUILD, "diskbin", "gtk-launch")
 XKB_KEYMAP = os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb")
 XKB_SIZE = os.path.getsize(XKB_KEYMAP)
+SYSTEM_FONTS = os.path.join(ROOT, "system", "fonts")
 LOG = os.path.join(BUILD, "gtk-test.log")
 HOST_LOG = os.path.join(BUILD, "gtk-host.log")
 
@@ -287,17 +288,35 @@ def stage_fs(work: str) -> str:
     # XKB_V1 keymap; no patch or fixture compositor is involved.
     entries += [
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
-        ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/fonts/DejaVuSans.ttf"),
         ("/usr/share/glib-2.0/schemas/gschemas.compiled",
          "/share/glib-2.0/schemas/gschemas.compiled"),
     ]
 
+    # Ship the whole curated collection, not just one face.  The guest sees
+    # the FFS2 partition at /disk, so partition path /fonts/... is
+    # /disk/fonts/... at runtime.
+    if os.path.isdir(SYSTEM_FONTS):
+        for name in sorted(os.listdir(SYSTEM_FONTS)):
+            path = os.path.join(SYSTEM_FONTS, name)
+            if os.path.isfile(path) and name.lower().endswith((".ttf", ".otf")):
+                entries.append((path, "/fonts/" + name))
+        licdir = os.path.join(SYSTEM_FONTS, "licenses")
+        if os.path.isdir(licdir):
+            for name in sorted(os.listdir(licdir)):
+                path = os.path.join(licdir, name)
+                if os.path.isfile(path):
+                    entries.append((path, "/fonts/licenses/" + name))
+
     fonts_conf = os.path.join(work, "fonts.conf")
-    with open(fonts_conf, "w") as f:
-        f.write('<?xml version="1.0"?>\n'
-                '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n'
-                '<fontconfig><dir>/disk/fonts</dir>'
-                '<cachedir>/tmp/cache/fontconfig</cachedir></fontconfig>\n')
+    source_conf = os.path.join(SYSTEM_FONTS, "fonts.conf")
+    if os.path.isfile(source_conf):
+        shutil.copyfile(source_conf, fonts_conf)
+    else:
+        with open(fonts_conf, "w") as f:
+            f.write('<?xml version="1.0"?>\n'
+                    '<!DOCTYPE fontconfig SYSTEM "fonts.dtd">\n'
+                    '<fontconfig><dir>/disk/fonts</dir>'
+                    '<cachedir>/tmp/cache/fontconfig</cachedir></fontconfig>\n')
     entries.append((fonts_conf, "/etc/fonts/fonts.conf"))
 
     # GTK3 calls xkb_keymap_new_from_names("evdev","pc105","us") at display

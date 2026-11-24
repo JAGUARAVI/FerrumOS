@@ -98,7 +98,9 @@ Supported declaration groups:
   `align-items: start|center|end|stretch` (stretch is treated as start for
   auto-height items) and `flex-grow` (used to share free row width).
 * unknown at-rules (`@media`, `@font-face`, …), selectors and declarations are
-  skipped safely.  There is no external font stack, fontconfig or network CSS.
+  skipped safely.  The native browser has no external font stack or network
+  CSS; it uses the embedded Spleen 8x16 bitmap.  GTK/Firefox use the separate
+  fontconfig collection.
 
 ## JavaScript (`js.rs`)
 
@@ -234,7 +236,8 @@ navigation.
 * No full CSS: no fontconfig/font shaping/CJK, no `@media`, `@supports`,
   `@font-face`, grid, absolute/fixed positioning, transforms, animations,
   gradients, `calc()`, `em` relative to the current font, or percentage
-  padding/margins.  The renderer is an 8x16 bitmap font at integer scales.
+  padding/margins.  The renderer is the embedded Spleen 8x16 CP437 bitmap at
+  integer scales.
 * Flex is deliberately bounded: row/column with gap/justify/align/grow; no
   wrap, `flex-basis:auto` intrinsic sizing, nested flex measurement pass,
   reverse directions or order.
