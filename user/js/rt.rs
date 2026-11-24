@@ -233,11 +233,25 @@ pub fn rtc_string(buf: &mut [u8]) -> usize {
 // ---------------------------------------------------------------------------
 // memory intrinsics (the sysroot core is built with unwinding + libc calls)
 // ---------------------------------------------------------------------------
+// 8-byte chunks plus a byte tail; `rep movsq` keeps LLVM from recognising the
+// forward copy as `llvm.memcpy` and lowering it into a call to itself.
+// FERRUM-MEMOPS-BEGIN
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(d: *mut u8, s: *const u8, n: usize) -> *mut u8 {
     unsafe {
-        asm!("rep movsb", inout("rcx") n => _, inout("rdi") d => _, inout("rsi") s => _,
-             options(nostack, preserves_flags));
+        asm!(
+            "mov rcx, rdx",
+            "shr rcx, 3",
+            "rep movsq",
+            "mov rcx, rdx",
+            "and rcx, 7",
+            "rep movsb",
+            inout("rdi") d => _,
+            inout("rsi") s => _,
+            in("rdx") n,
+            lateout("rcx") _,
+            options(nostack)
+        );
     }
     d
 }
@@ -247,10 +261,32 @@ pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 
     if (d as usize) <= (s as usize) || (d as usize) >= (s as usize).wrapping_add(n) {
         return unsafe { memcpy(d, s, n) };
     }
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        unsafe { core::ptr::write_volatile(d.add(i), core::ptr::read_volatile(s.add(i))) };
+    unsafe {
+        asm!(
+            "cmp rcx, 8",
+            "jb 3f",
+            "2:",
+            "sub rcx, 8",
+            "mov r8, [rsi + rcx]",
+            "mov [rdi + rcx], r8",
+            "cmp rcx, 8",
+            "jae 2b",
+            "3:",
+            "test rcx, rcx",
+            "jz 4f",
+            "5:",
+            "sub rcx, 1",
+            "mov r8b, [rsi + rcx]",
+            "mov [rdi + rcx], r8b",
+            "test rcx, rcx",
+            "jnz 5b",
+            "4:",
+            inout("rdi") d => _,
+            inout("rsi") s => _,
+            inout("rcx") n => _,
+            lateout("r8") _,
+            options(nostack)
+        );
     }
     d
 }
@@ -258,8 +294,23 @@ pub unsafe extern "C" fn memmove(d: *mut u8, s: *const u8, n: usize) -> *mut u8 
 #[no_mangle]
 pub unsafe extern "C" fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8 {
     unsafe {
-        asm!("rep stosb", inout("rcx") n => _, inout("rdi") d => _, in("al") c as u8,
-             options(nostack, preserves_flags));
+        asm!(
+            "movzx eax, al",
+            "mov r8, 0x0101010101010101",
+            "imul rax, r8",
+            "mov rcx, rdx",
+            "shr rcx, 3",
+            "rep stosq",
+            "mov rcx, rdx",
+            "and rcx, 7",
+            "rep stosb",
+            inout("rdi") d => _,
+            inout("rax") c as u64 => _,
+            in("rdx") n,
+            lateout("rcx") _,
+            lateout("r8") _,
+            options(nostack)
+        );
     }
     d
 }
@@ -267,9 +318,18 @@ pub unsafe extern "C" fn memset(d: *mut u8, c: i32, n: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     let mut i = 0;
+    while i + 8 <= n {
+        let x = unsafe { core::ptr::read_unaligned(a.add(i) as *const u64) };
+        let y = unsafe { core::ptr::read_unaligned(b.add(i) as *const u64) };
+        if x != y {
+            let byte = ((x ^ y).trailing_zeros() / 8) as usize;
+            return unsafe { *a.add(i + byte) as i32 - *b.add(i + byte) as i32 };
+        }
+        i += 8;
+    }
     while i < n {
-        let x = unsafe { core::ptr::read_volatile(a.add(i)) };
-        let y = unsafe { core::ptr::read_volatile(b.add(i)) };
+        let x = unsafe { *a.add(i) };
+        let y = unsafe { *b.add(i) };
         if x != y {
             return x as i32 - y as i32;
         }
@@ -282,6 +342,27 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     unsafe { memcmp(a, b, n) }
 }
+
+/// Page-safe word-at-a-time `strlen`.
+#[no_mangle]
+pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+    let mut p = s;
+    while (p as usize) & 7 != 0 {
+        if unsafe { *p } == 0 {
+            return p as usize - s as usize;
+        }
+        p = unsafe { p.add(1) };
+    }
+    loop {
+        let w = unsafe { core::ptr::read_unaligned(p as *const u64) };
+        let zero = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if zero != 0 {
+            return p as usize - s as usize + (zero.trailing_zeros() / 8) as usize;
+        }
+        p = unsafe { p.add(8) };
+    }
+}
+// FERRUM-MEMOPS-END
 
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}

@@ -38,6 +38,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tests", "nativejs"))
 import browser_test as bt  # noqa: E402
 import js_test as jt  # noqa: E402
+import memops_test as mo  # noqa: E402
 
 EXPECTED_PASS = 71
 COLOR_RED = (0xE0, 0x40, 0x40)
@@ -124,6 +125,20 @@ def main() -> int:
     def note(msg):
         print(msg, flush=True)
         log.append(msg)
+
+    # Host-side preflight: the live userlib/rt memops blocks must pass the
+    # exhaustive equality/overlap/page-boundary gate before QEMU is booted.
+    try:
+        rc = mo.run(quiet=True)
+    except Exception as exc:  # noqa: BLE001
+        note(f"  FAIL  host memops preflight: {type(exc).__name__}: {exc}")
+        failures.append("host memops preflight")
+    else:
+        if rc == 0:
+            note("  PASS  host memops (memcpy/memmove/memset/memcmp/strlen, both copies)")
+        else:
+            note("  FAIL  host memops preflight")
+            failures.append("host memops preflight")
 
     def check(cond, msg):
         if cond:

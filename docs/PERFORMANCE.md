@@ -255,6 +255,118 @@ legacy 1000 lines ranged from 43.2 to 105.8 Gcycles, fast print from 30.6 to
   mismatched cells out of 6,144** (and its expected text was not on screen),
   while the new image produces **0** mismatches.
 
+## Measured: userland and presentation quick wins (Phase 0, TCG, no KVM)
+
+This milestone implements the userland/presentation slice of
+`docs/PERFORMANCE_ARCHITECTURE.md` Phase 0:
+
+* `user/userlib.rs` and `user/js/rt.rs` now use 8-byte chunks for
+  `memcpy`/`memmove`/`memset`, word-at-a-time `memcmp` and a page-safe
+  word-at-a-time `strlen`.  `memmove` keeps the backward-overlap path in a
+  hand-written asm loop (no `std`, no libc); `strlen` aligns its head before
+  the word loop so a load never crosses a page boundary.
+* The browser composes the whole scene only into its existing back buffer.
+  A frame carries a screen-space damage rectangle: `draw()` clips every
+  primitive to it, skips layout commands outside it, and `blit_rect()` copies
+  only that rectangle to the live framebuffer.  Pointer motion without a
+  hover change damages only the old and new cursor cells; the status clock
+  and URL caret damage their own rectangles.
+* The browser's fixed 40 ms `SYS_INPUT` call became a frame/timer deadline:
+  the wait is the minimum of the next clock update, caret blink and
+  `setTimeout`/`setInterval` due time.  Input arrivals still wake the
+  syscall immediately.
+* The shared Wayland compositor (`user/wayland/compositor.rs`, used by both
+  the Linux-ABI and native builds and by the native desktop) coalesces commits
+  per poll iteration and presents once.  Ordinary commits damage only the
+  committed surface rectangle (plus the old rectangle for a resize); new
+  maps, popups, raises and moves keep the full-output path because they
+  change stacking or move pixels outside the surface.  Every primitive is
+  clipped to the damage rectangle, including the scaled/alpha `draw_item`
+  path, and the wallpaper fill walks whole 32x32 cells.
+* Native desktop text (`user/desktop/ui.rs`) and the browser font path
+  (`user/browser/gfx.rs`) render glyph runs span-by-span and merge contiguous
+  runs from adjacent glyphs, instead of one clipped rectangle per lit pixel.
+
+`memops` correctness is gated on the host by
+`tests/browser/memops_test.py` (run automatically as a preflight of
+`make test-browser-native`).  It extracts the live `FERRUM-MEMOPS-BEGIN/END`
+blocks from both files, compiles them, and compares every result against a
+reference model: all lengths 0..256, every overlapping `memmove` offset, guard
+bytes, the first differing byte and sign of `memcmp`, every `strlen`
+alignment, and a NUL in the last byte before a `PROT_NONE` page.  Result:
+**74,316 checks, 0 failures, for each of the two copies**.
+
+Guest CPU is read from `/proc/<qemu>/stat` around the measured window; all
+numbers are QEMU TCG guest seconds on the same kernel/rootfs, with the
+before and after binaries injected into copies of the same image.  Host load
+was 13-16 during these runs, so medians/ranges are reported, not a single
+sample.
+
+### Browser pointer/motion (1024x768, `-M pc`, TCG)
+
+`tests/browser/perf_test.py` opens a link-free solid page, moves the virtio
+tablet through 12 positions and back to the start, and requires the final
+frame to be pixel-identical outside the status clock.
+
+| Workload | Before | After | Change |
+|---|---|---|---|
+| 13 pointer moves, guest CPU (three pairs) | 0.72, 0.86, 0.65 s | 0.19, 0.15, 0.38 s | 1.7x-4.6x less (median 3.8x) |
+| Idle 8 s, guest CPU (three pairs) | 0.51, 0.55, 0.54 s | 0.30, 0.47, 0.55 s | no clear change |
+| Frame diff after move-and-return | 0 px | 0 px | exact (all 8 runs) |
+
+The spread is host contention, not a code path: the 1.7x pair was measured
+while eight other TCG guests were running.  The three interleaved pairs all
+used the same image, kernel and tablet path.
+
+The idle figure does **not** show a clean win.  `SYS_INPUT` sleeps in 2 ms
+chunks inside the kernel (`syscall.rs::sys_input`), so a longer timeout moves
+the poll from 25 calls/s to 2 calls/s but keeps the same ~500
+wakeups/s; that path is outside this stream's file scope.  The deadline wait
+still removes the 40 ms cap on JS timer servicing (the engine re-arms
+intervals from the actual callback time), and the clock/caret frames now copy
+only their rectangles instead of 3 MiB.
+
+### Minimal Wayland compositor: 120 wl_shm commits (1280x800 output)
+
+`tests/wayland/perf_test.py` runs the native wire client with `--frames 120`:
+it re-commits one released 640x480 ARGB shm buffer and waits for each
+`wl_surface.frame` callback, so the client does no painting in the loop.
+
+| Metric | Before | After | Change |
+|---|---|---|---|
+| Client-measured frame time | 38.8 / 15.8 ms | 19.6 / 7.2 ms | 2.0-2.2x faster |
+| QEMU guest CPU for 120 frames | 10.96 / 12.71 s | 5.58 / 8.87 s | -30% to -49% |
+| Wall time | 15.15 / 52.23 s | 9.28 / 32.49 s | -38% to -39% |
+
+Each column is two interleaved runs measured under different host load; the
+ratios are consistent even though absolute TCG seconds are not.
+
+The compositor still calls `DIRTYFB` once per present and this tree's DRM
+ioctl has no clip list, so the host transfer remains full-scanout; the win is
+the CPU-side background/surface composition.
+
+### Native desktop startup (1280x800, q35+virtio-gpu)
+
+`tests/desktop/perf_test.py` measures guest CPU from `run ferrum-desktop` to
+`DESKTOP-READY` (panel/dock/background maps, two toplevels, chrome, text and
+the first focus flush):
+
+| Run | Before | After |
+|---|---|---|
+| startup guest CPU / wall | 5.03 s / 16.75 s | 2.41 s / 5.75 s |
+| startup guest CPU / wall (repeat) | 4.37 s / 11.23 s | 2.17 s / 3.84 s |
+
+That is ~2.1x less guest CPU and ~2.9x less wall time.  The idle desktop
+(10 s, four 1 Hz surface commits) is **not** improved in these runs: before
+3.59 s / 4.11 s, after 4.70 s / 4.01 s.  Both the compositor `poll(20)` and
+the desktop `poll(100)` sleep in the same 2 ms kernel poll loop, which
+dominates idle; the commit damage changes the pixels per commit but not the
+wakeup floor.  `make test-desktop` remains the pixel/protocol gate.
+
+Glyph span rendering preserved the rendered pixels: the desktop gate's
+palette/chrome/text/terminal pixel checks pass unchanged, and the browser
+pointer test's full-frame diff is 0.
+
 ## Measured: huge-page heap (O6, TCG)
 
 O6 added a 2 MiB-aligned large-allocation path (`heap::alloc_huge`,

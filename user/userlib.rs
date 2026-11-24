@@ -653,16 +653,29 @@ pub unsafe fn argv_get(argc: usize, argv: *const *const u8, i: usize) -> Option<
 // ---------------------------------------------------------------------------
 //
 // core/compiler_builtins may emit calls to these.  They are implemented with
-// string instructions so LLVM cannot turn them into recursive libcalls.
+// 8-byte (qword) chunks plus a byte tail so LLVM cannot turn them into
+// recursive libcalls.  The forward qword copy uses `rep movsq` because a
+// plain Rust loop is recognised as `llvm.memcpy` and lowered back into a call
+// to this very function.
+//
+// `strlen` is word-at-a-time and page-safe: the head is byte-scanned until the
+// pointer is 8-byte aligned, so an 8-byte load never crosses a page boundary.
 
+// FERRUM-MEMOPS-BEGIN
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(dst: *mut u8, src: *const u8, n: usize) -> *mut u8 {
     asm!(
+        "mov rcx, rdx",
+        "shr rcx, 3",
+        "rep movsq",
+        "mov rcx, rdx",
+        "and rcx, 7",
         "rep movsb",
-        inout("rcx") n => _,
         inout("rdi") dst => _,
         inout("rsi") src => _,
-        options(nostack, preserves_flags)
+        in("rdx") n,
+        lateout("rcx") _,
+        options(nostack)
     );
     dst
 }
@@ -672,22 +685,54 @@ pub unsafe extern "C" fn memmove(dst: *mut u8, src: *const u8, n: usize) -> *mut
     if (dst as usize) <= (src as usize) || (dst as usize) >= (src as usize).wrapping_add(n) {
         return memcpy(dst, src, n);
     }
-    let mut i = n;
-    while i > 0 {
-        i -= 1;
-        core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
-    }
+    // Overlapping tail copy, highest byte first.  A hand-written asm loop
+    // avoids both the libcall idiom and the byte-at-a-time volatile cost.
+    asm!(
+        "cmp rcx, 8",
+        "jb 3f",
+        "2:",
+        "sub rcx, 8",
+        "mov r8, [rsi + rcx]",
+        "mov [rdi + rcx], r8",
+        "cmp rcx, 8",
+        "jae 2b",
+        "3:",
+        "test rcx, rcx",
+        "jz 4f",
+        "5:",
+        "sub rcx, 1",
+        "mov r8b, [rsi + rcx]",
+        "mov [rdi + rcx], r8b",
+        "test rcx, rcx",
+        "jnz 5b",
+        "4:",
+        inout("rdi") dst => _,
+        inout("rsi") src => _,
+        inout("rcx") n => _,
+        lateout("r8") _,
+        options(nostack)
+    );
     dst
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
     asm!(
+        "movzx eax, al",
+        "mov r8, 0x0101010101010101",
+        "imul rax, r8",
+        "mov rcx, rdx",
+        "shr rcx, 3",
+        "rep stosq",
+        "mov rcx, rdx",
+        "and rcx, 7",
         "rep stosb",
-        inout("rcx") n => _,
         inout("rdi") dst => _,
-        in("al") c as u8,
-        options(nostack, preserves_flags)
+        inout("rax") c as u64 => _,
+        in("rdx") n,
+        lateout("rcx") _,
+        lateout("r8") _,
+        options(nostack)
     );
     dst
 }
@@ -695,9 +740,20 @@ pub unsafe extern "C" fn memset(dst: *mut u8, c: i32, n: usize) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     let mut i = 0usize;
+    while i + 8 <= n {
+        let x = core::ptr::read_unaligned(a.add(i) as *const u64);
+        let y = core::ptr::read_unaligned(b.add(i) as *const u64);
+        if x != y {
+            // x86_64 is little-endian: the lowest differing byte is the
+            // lowest set bit of the xor.
+            let byte = ((x ^ y).trailing_zeros() / 8) as usize;
+            return *a.add(i + byte) as i32 - *b.add(i + byte) as i32;
+        }
+        i += 8;
+    }
     while i < n {
-        let x = core::ptr::read_volatile(a.add(i));
-        let y = core::ptr::read_volatile(b.add(i));
+        let x = *a.add(i);
+        let y = *b.add(i);
         if x != y {
             return x as i32 - y as i32;
         }
@@ -710,6 +766,28 @@ pub unsafe extern "C" fn memcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
 pub unsafe extern "C" fn bcmp(a: *const u8, b: *const u8, n: usize) -> i32 {
     memcmp(a, b, n)
 }
+
+/// Length of a NUL-terminated string, 8 bytes at a time.  Reads never cross a
+/// page boundary because the head is aligned before the word loop.
+#[no_mangle]
+pub unsafe extern "C" fn strlen(s: *const u8) -> usize {
+    let mut p = s;
+    while (p as usize) & 7 != 0 {
+        if *p == 0 {
+            return p as usize - s as usize;
+        }
+        p = p.add(1);
+    }
+    loop {
+        let w = core::ptr::read_unaligned(p as *const u64);
+        let zero = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if zero != 0 {
+            return p as usize - s as usize + (zero.trailing_zeros() / 8) as usize;
+        }
+        p = p.add(8);
+    }
+}
+// FERRUM-MEMOPS-END
 
 // The precompiled `core` in the host sysroot is built with unwinding support,
 // so fmt/panic paths reference the personality routine even when the final

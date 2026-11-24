@@ -417,52 +417,123 @@ impl<'a> Canvas<'a> {
         let scale = scale.clamp(1, 4);
         let glyph = &FONT[ch as usize];
         for (row, bits) in glyph.iter().enumerate() {
+            if *bits == 0 {
+                continue;
+            }
+            // Emit horizontal runs, not one rect per lit pixel: terminal
+            // cells and labels are the hottest text path in the shell.
             let mut col = 0;
             while col < FONT_WIDTH {
-                if bits & (0x80 >> col) != 0 {
-                    self.fill(
-                        Rect::new(
-                            x + col as i32 * scale,
-                            y + row as i32 * scale,
-                            scale,
-                            scale,
-                        ),
-                        c,
-                    );
+                if bits & (0x80 >> col) == 0 {
+                    col += 1;
+                    continue;
                 }
-                col += 1;
+                let start = col;
+                while col < FONT_WIDTH && bits & (0x80 >> col) != 0 {
+                    col += 1;
+                }
+                self.fill(
+                    Rect::new(
+                        x + start as i32 * scale,
+                        y + row as i32 * scale,
+                        (col - start) as i32 * scale,
+                        scale,
+                    ),
+                    c,
+                );
             }
         }
     }
 
+    /// Render a whole string row by row, merging contiguous runs from
+    /// adjacent glyphs into one span.  `track` is the extra inter-glyph
+    /// spacing used by the tracked uppercase shell labels.
+    fn text_run(&mut self, x: i32, y: i32, s: &str, c: u32, scale: i32, track: i32) -> i32 {
+        let scale = scale.clamp(1, 4);
+        let per = FONT_WIDTH as i32 * scale + track;
+        let bytes = s.as_bytes();
+        let mut placed = 0i32;
+        for row in 0..FONT_HEIGHT {
+            let sy = y + row as i32 * scale;
+            let mut pending: Option<(i32, i32)> = None;
+            let mut gx = x;
+            for &b in bytes {
+                let bits = FONT[b as usize][row];
+                if bits != 0 {
+                    let mut col = 0;
+                    while col < FONT_WIDTH {
+                        if bits & (0x80 >> col) == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let start = col;
+                        while col < FONT_WIDTH && bits & (0x80 >> col) != 0 {
+                            col += 1;
+                        }
+                        let xa = gx + start as i32 * scale;
+                        let xb = gx + col as i32 * scale;
+                        match pending {
+                            Some((pa, pb)) if pa <= xa && xa <= pb => {
+                                pending = Some((pa, pb.max(xb)));
+                            }
+                            Some((pa, pb)) => {
+                                self.fill(Rect::new(pa, sy, pb - pa, scale), c);
+                                pending = Some((xa, xb));
+                            }
+                            None => pending = Some((xa, xb)),
+                        }
+                    }
+                }
+                gx += per;
+                if row == 0 {
+                    placed += 1;
+                }
+            }
+            if let Some((pa, pb)) = pending {
+                self.fill(Rect::new(pa, sy, pb - pa, scale), c);
+            }
+        }
+        if placed == 0 {
+            return x;
+        }
+        x + placed * per - track
+    }
+
     pub fn text(&mut self, x: i32, y: i32, s: &str, c: u32, scale: i32) -> i32 {
         let scale = scale.clamp(1, 4);
-        let mut cx = x;
-        for b in s.bytes() {
-            if b == b'\n' {
-                cx = x;
-                continue;
+        if s.as_bytes().contains(&b'\n') {
+            // Rare multi-line labels keep the historical newline semantics.
+            let mut cx = x;
+            for b in s.bytes() {
+                if b == b'\n' {
+                    cx = x;
+                    continue;
+                }
+                self.glyph(cx, y, b, c, scale);
+                cx += FONT_WIDTH as i32 * scale;
             }
-            self.glyph(cx, y, b, c, scale);
-            cx += FONT_WIDTH as i32 * scale;
+            return cx;
         }
-        cx
+        self.text_run(x, y, s, c, scale, 0)
     }
 
     /// Like `text` but inserts `track` extra pixels between glyphs.  Used for
     /// the tracked uppercase labels in the top bar.
     pub fn text_tracked(&mut self, x: i32, y: i32, s: &str, c: u32, scale: i32, track: i32) -> i32 {
         let scale = scale.clamp(1, 4);
-        let mut cx = x;
-        for b in s.bytes() {
-            if b == b'\n' {
-                cx = x;
-                continue;
+        if s.as_bytes().contains(&b'\n') {
+            let mut cx = x;
+            for b in s.bytes() {
+                if b == b'\n' {
+                    cx = x;
+                    continue;
+                }
+                self.glyph(cx, y, b, c, scale);
+                cx += FONT_WIDTH as i32 * scale + track;
             }
-            self.glyph(cx, y, b, c, scale);
-            cx += FONT_WIDTH as i32 * scale + track;
+            return cx - track;
         }
-        cx - track
+        self.text_run(x, y, s, c, scale, track)
     }
 
     pub fn tracked_width(s: &str, scale: i32, track: i32) -> i32 {

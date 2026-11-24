@@ -307,18 +307,27 @@ top of the core per-surface input-region state, not a new wire request.
 * `wl_surface.attach` stores the buffer and attach offset. On `commit` the
   compositor computes the logical size from the buffer scale and the applied
   `wp_viewport` destination/source (`destination` if set, else the source
-  rectangle size, else `buffer_width/scale`), assigns a monotonically
-  increasing z-order, and redraws the whole scanout (background + all mapped
-  surfaces). Damage is accepted as a hint but M1 treats every commit as
-  full-surface damage.  Composition uses a nearest-neighbour source-to-
-  destination blit; the common integer buffer-scale ratio stays in the
-  multiplication-only fast path.
+  rectangle size, else `buffer_width/scale`) and assigns a monotonically
+  increasing z-order on the first map.
+* Commits are coalesced per poll iteration and the server presents **once**.
+  An ordinary commit adds the union of the old and new surface rectangles to
+  a screen-space damage region; the wallpaper and every mapped surface that
+  intersects that region are recomposited bottom-to-top, and pixels outside
+  it are left untouched. New maps/unmaps, raises, popup placement changes and
+  interactive moves mark the whole output because they change stacking or can
+  move pixels outside the surface rectangle. `wl_surface.damage` and
+  `damage_buffer` are validated and currently coalesced to the committed
+  surface's rectangle (M1 does not yet apply sub-surface damage rectangles).
+  Composition uses a nearest-neighbour source-to-destination blit, honours
+  alpha for ARGB8888, applies surface offsets and buffer scale, and a clipped
+  item starts its source mapping at the clipped destination index.
 * The scanout is one XRGB8888 dumb buffer created through
   `/dev/dri/card0` (`CREATE_DUMB`, `MAP_DUMB`, `mmap(MAP_SHARED)`,
-  `SETCRTC`). Each commit copies pixels with the CPU, honouring alpha for
-  ARGB8888, nearest-neighbour scale and surface offsets, then calls
-  `DIRTYFB`; `SETCRTC` binds the initial framebuffer. There is no page-flip
-  event, fence, dmabuf or GPU command stream.
+  `SETCRTC`). Each present calls `DIRTYFB`; `SETCRTC` binds the initial
+  framebuffer. The DRM UAPI call has no clip list in this tree, so DIRTYFB
+  still transfers the whole scanout buffer to the host even when only the
+  damage rectangle was recomposited on the CPU. There is no page-flip event,
+  fence, dmabuf or GPU command stream.
 * After the copy the server sends `wl_buffer.release` and completes pending
   `wl_surface.frame` callbacks. Release is immediate because the copy is
   synchronous and CPU-side.

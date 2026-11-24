@@ -159,6 +159,84 @@ pub fn reset_clip() {
     }
 }
 
+/// Intersect the current clip window with another rectangle.
+pub fn clip_with(x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        CX0 = CX0.max(x).min(W);
+        CY0 = CY0.max(y).min(H);
+        CX1 = CX1.min(x + w).min(W).max(CX0);
+        CY1 = CY1.min(y + h).min(H).max(CY0);
+    }
+}
+
+/// A screen-space damage rectangle, `x1`/`y1` exclusive.  Frames are clipped
+/// to it and only that rectangle is copied to the live framebuffer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Damage {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl Damage {
+    pub const NONE: Damage = Damage { x0: 0, y0: 0, x1: 0, y1: 0 };
+
+    pub fn full() -> Damage {
+        Damage { x0: 0, y0: 0, x1: width(), y1: height() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.x1 <= self.x0 || self.y1 <= self.y0
+    }
+
+    /// Add a rectangle, clipped to the live screen.
+    pub fn add(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let sw = width();
+        let sh = height();
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(sw);
+        let y1 = (y + h).min(sh);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        if self.is_empty() {
+            *self = Damage { x0, y0, x1, y1 };
+        } else {
+            self.x0 = self.x0.min(x0);
+            self.y0 = self.y0.min(y0);
+            self.x1 = self.x1.max(x1);
+            self.y1 = self.y1.max(y1);
+        }
+    }
+
+    pub fn union(mut self, o: Damage) -> Damage {
+        if o.is_empty() {
+            return self;
+        }
+        if self.is_empty() {
+            return o;
+        }
+        self.x0 = self.x0.min(o.x0);
+        self.y0 = self.y0.min(o.y0);
+        self.x1 = self.x1.max(o.x1);
+        self.y1 = self.y1.max(o.y1);
+        self
+    }
+
+    pub fn w(&self) -> i32 {
+        (self.x1 - self.x0).max(0)
+    }
+
+    pub fn h(&self) -> i32 {
+        (self.y1 - self.y0).max(0)
+    }
+}
+
 pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
     if w <= 0 || h <= 0 {
         return;
@@ -476,7 +554,31 @@ pub fn arc(cx: i32, cy: i32, r: i32, from: u32, to: u32, t: i32, color: u32) {
 // text (8x16 bitmap font, integer scaling)
 // ---------------------------------------------------------------------------
 
-/// Draw one glyph; returns the advance.
+/// Fill one horizontal span.  The caller has already reduced the span to a
+/// single scanline; this only clips horizontally and writes one row slice,
+/// which is much cheaper than a general `fill_rect` per glyph run.
+#[inline]
+fn span(x0: i32, x1: i32, y: i32, color: u32) {
+    unsafe {
+        if y < CY0 || y >= CY1 || x1 <= x0 {
+            return;
+        }
+        if BACK == 0 || W <= 0 {
+            return;
+        }
+        let a = x0.max(CX0);
+        let b = x1.min(CX1);
+        if b <= a {
+            return;
+        }
+        let off = y as usize * W as usize + a as usize;
+        let row = core::slice::from_raw_parts_mut((BACK as *mut u32).add(off), (b - a) as usize);
+        row.fill(color);
+    }
+}
+
+/// Draw one glyph; returns the advance.  Runs are emitted per scanline, one
+/// span each, instead of one clipped rectangle per lit pixel.
 pub fn glyph(x: i32, y: i32, ch: u8, color: u32, scale: i32) -> i32 {
     let g = &FONT[(ch as usize) & 0xff];
     let s = scale.max(1);
@@ -485,9 +587,7 @@ pub fn glyph(x: i32, y: i32, ch: u8, color: u32, scale: i32) -> i32 {
         if bits == 0 {
             continue;
         }
-        // Emit horizontal runs instead of one rect per lit pixel: under TCG
-        // this is the difference between a redraw taking seconds and a frame
-        // taking milliseconds.
+        let sy = y + row as i32 * s;
         let mut col = 0i32;
         while col < FONT_WIDTH as i32 {
             let mask = 0x80u8 >> col;
@@ -499,29 +599,100 @@ pub fn glyph(x: i32, y: i32, ch: u8, color: u32, scale: i32) -> i32 {
             while col < FONT_WIDTH as i32 && bits & (0x80u8 >> col) != 0 {
                 col += 1;
             }
-            fill_rect(x + start * s, y + row as i32 * s, (col - start) * s, s, color);
+            span(x + start * s, x + col * s, sy, color);
+            if s > 1 {
+                // Vertical scaling: repeat the same run for the extra rows.
+                for k in 1..s {
+                    span(x + start * s, x + col * s, sy + k, color);
+                }
+            }
         }
     }
     FONT_WIDTH as i32 * s
 }
 
-/// Draw a byte string (no newline handling); returns the x advance.
-pub fn text(x: i32, y: i32, s: &[u8], color: u32, scale: i32) -> i32 {
-    let mut cx = x;
+/// Render a whole byte string row by row and merge contiguous runs from
+/// adjacent glyphs into one span.  `skew` is the italic shear in pixels added
+/// to each row (0 for upright text); `bold_off` draws a second pass shifted
+/// right by that many pixels (0 for regular weight).
+fn text_run(x: i32, y: i32, s: &[u8], color: u32, scale: i32, italic: bool, bold_off: i32) {
     let scl = scale.max(1);
-    for &b in s {
-        if b == b'\n' || b == b'\r' {
-            continue;
+    let adv = FONT_WIDTH as i32 * scl;
+    let passes = if bold_off > 0 { 2 } else { 1 };
+    for pass in 0..passes {
+        let ox = if pass == 0 { 0 } else { bold_off };
+        let cx = x + ox;
+        for row in 0..FONT_HEIGHT {
+            let sy = y + row as i32 * scl;
+            let skew = if italic {
+                (FONT_HEIGHT as i32 - 1 - row as i32) / 4
+            } else {
+                0
+            };
+            let mut pending: Option<(i32, i32)> = None;
+            let mut gx = cx;
+            for &b in s {
+                if b == b'\n' || b == b'\r' {
+                    continue;
+                }
+                let bits = FONT[(b as usize) & 0xff][row];
+                if bits != 0 {
+                    let base = gx + skew * scl;
+                    let mut col = 0i32;
+                    while col < FONT_WIDTH as i32 {
+                        let mask = 0x80u8 >> col;
+                        if bits & mask == 0 {
+                            col += 1;
+                            continue;
+                        }
+                        let start = col;
+                        while col < FONT_WIDTH as i32 && bits & (0x80u8 >> col) != 0 {
+                            col += 1;
+                        }
+                        let xa = base + start * scl;
+                        let xb = base + col * scl;
+                        match pending {
+                            Some((pa, pb)) if pa <= xa && xa <= pb => {
+                                pending = Some((pa, pb.max(xb)));
+                            }
+                            Some((pa, pb)) => {
+                                for k in 0..scl {
+                                    span(pa, pb, sy + k, color);
+                                }
+                                pending = Some((xa, xb));
+                            }
+                            None => pending = Some((xa, xb)),
+                        }
+                    }
+                }
+                gx += adv;
+            }
+            if let Some((pa, pb)) = pending {
+                for k in 0..scl {
+                    span(pa, pb, sy + k, color);
+                }
+            }
         }
-        cx += glyph(cx, y, b, color, scl);
     }
-    cx
 }
 
-/// Text with a fake-bold pass (a second glyph shifted 1px right).
+/// Draw a byte string (no newline handling); returns the x advance.
+pub fn text(x: i32, y: i32, s: &[u8], color: u32, scale: i32) -> i32 {
+    let scl = scale.max(1);
+    let mut n = 0i32;
+    for &b in s {
+        if b != b'\n' && b != b'\r' {
+            n += 1;
+        }
+    }
+    text_run(x, y, s, color, scl, false, 0);
+    x + n * FONT_WIDTH as i32 * scl
+}
+
+/// Text with a fake-bold pass (a second glyph shifted right).
 pub fn text_bold(x: i32, y: i32, s: &[u8], color: u32, scale: i32) {
-    text(x, y, s, color, scale);
-    text(x + (scale.max(1)), y, s, color, scale);
+    let scl = scale.max(1);
+    text_run(x, y, s, color, scl, false, scl);
 }
 
 pub fn text_len(s: &[u8], scale: i32) -> i32 {
@@ -538,6 +709,7 @@ pub fn glyph_italic(x: i32, y: i32, ch: u8, color: u32, scale: i32) -> i32 {
             continue;
         }
         let skew = (FONT_HEIGHT as i32 - 1 - row as i32) / 4;
+        let sy = y + row as i32 * s;
         let mut col = 0i32;
         while col < FONT_WIDTH as i32 {
             let mask = 0x80u8 >> col;
@@ -549,52 +721,38 @@ pub fn glyph_italic(x: i32, y: i32, ch: u8, color: u32, scale: i32) -> i32 {
             while col < FONT_WIDTH as i32 && bits & (0x80u8 >> col) != 0 {
                 col += 1;
             }
-            fill_rect(
-                x + (start + skew) * s,
-                y + row as i32 * s,
-                (col - start) * s,
-                s,
-                color,
-            );
+            for k in 0..s {
+                span(x + (start + skew) * s, x + (col + skew) * s, sy + k, color);
+            }
         }
     }
     FONT_WIDTH as i32 * s
 }
 
 pub fn text_italic(x: i32, y: i32, s: &[u8], color: u32, scale: i32) -> i32 {
-    let mut cx = x;
+    let scl = scale.max(1);
+    let mut n = 0i32;
     for &b in s {
-        if b == b'\n' || b == b'\r' {
-            continue;
+        if b != b'\n' && b != b'\r' {
+            n += 1;
         }
-        cx += glyph_italic(cx, y, b, color, scale);
     }
-    cx
+    text_run(x, y, s, color, scl, true, 0);
+    x + n * FONT_WIDTH as i32 * scl
 }
 
 /// Text with style flags (bit0 bold, bit1 italic); returns the advance.
 pub fn text_styled(x: i32, y: i32, s: &[u8], color: u32, scale: i32, bold: bool, italic: bool) -> i32 {
-    let mut cx = x;
     let scl = scale.max(1);
     let off = if bold { (scl / 2).max(1) } else { 0 };
+    let mut n = 0i32;
     for &b in s {
-        if b == b'\n' || b == b'\r' {
-            continue;
+        if b != b'\n' && b != b'\r' {
+            n += 1;
         }
-        if italic {
-            glyph_italic(cx, y, b, color, scl);
-            if bold {
-                glyph_italic(cx + off, y, b, color, scl);
-            }
-        } else {
-            glyph(cx, y, b, color, scl);
-            if bold {
-                glyph(cx + off, y, b, color, scl);
-            }
-        }
-        cx += FONT_WIDTH as i32 * scl;
     }
-    cx
+    text_run(x, y, s, color, scl, italic, off);
+    x + n * FONT_WIDTH as i32 * scl
 }
 
 // ---------------------------------------------------------------------------
@@ -710,16 +868,30 @@ pub fn cursor(x: i32, y: i32) {
 // ---------------------------------------------------------------------------
 
 pub fn blit() {
+    blit_rect(Damage::full());
+}
+
+/// Copy only `d` from the backbuffer to the live framebuffer.  Double
+/// buffering stays unchanged (`BACK` is always fully composed); the damage
+/// rectangle only bounds the front-buffer copy.
+pub fn blit_rect(d: Damage) {
     unsafe {
-        if FB == 0 || BACK == 0 || W <= 0 || H <= 0 {
+        if FB == 0 || BACK == 0 || W <= 0 || H <= 0 || d.is_empty() {
             return;
         }
-        let row_bytes = W as usize * 4;
+        let x0 = d.x0.max(0).min(W) as usize;
+        let x1 = d.x1.max(0).min(W) as usize;
+        let y0 = d.y0.max(0).min(H) as usize;
+        let y1 = d.y1.max(0).min(H) as usize;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let row_bytes = (x1 - x0) * 4;
         let dst_base = FB as *mut u8;
         let src_base = BACK as *const u8;
-        for y in 0..H as usize {
-            let src = src_base.add(y * row_bytes);
-            let dst = dst_base.add(y * PITCH);
+        for y in y0..y1 {
+            let src = src_base.add(y * W as usize * 4 + x0 * 4);
+            let dst = dst_base.add(y * PITCH + x0 * 4);
             ptr::copy_nonoverlapping(src, dst, row_bytes);
         }
     }

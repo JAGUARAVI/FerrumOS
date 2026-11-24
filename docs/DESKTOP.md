@@ -359,9 +359,12 @@ Coverage boundaries:
   no input method, no text-input and no accessibility (AT-SPI) stack.
 * No GPU, EGL, GLES, Vulkan, GBM, dmabuf/PRIME, explicit sync, page-flip
   events, cursor plane or hardware overlay.
-* No animations/frame pacing, no blur/transparency shaders, no damage
-  tracking beyond full-surface commit, no multi-output/hotplug, no session
-  manager, no logind/D-Bus and no per-user session.
+* No animations/frame pacing, no blur/transparency shaders.  The toolkit
+  still damages a whole `wl_surface` per commit; the shared compositor now
+  recomposites only the committed surface rectangles and presents once per
+  poll iteration (see WAYLAND.md "Rendering").  There is no client-side
+  sub-surface damage list, no multi-output/hotplug, no session manager, no
+  logind/D-Bus and no per-user session.
 * No window edge-resize grab, tiling/snapping, compositor workspace protocol,
   window menus or taskbar thumbnails.  Workspaces are a client-side
   unmapping model for this shell's own windows only.  The panel/dock/taskbar

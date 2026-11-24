@@ -598,6 +598,7 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let mut path_len = b"/run/wayland-0".len();
     path[..path_len].copy_from_slice(b"/run/wayland-0");
     let mut brief = false;
+    let mut frames = 0usize;
 
     let mut i = 1usize;
     while i < argc {
@@ -617,6 +618,19 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
             path_len = v.len();
         } else if a == b"--brief" {
             brief = true;
+        } else if a == b"--frames" {
+            i += 1;
+            let Some(v) = (unsafe { argv_bytes(argc, argv, i) }) else {
+                break;
+            };
+            let mut n = 0usize;
+            for &b in v {
+                if !b.is_ascii_digit() || n > 100_000 {
+                    die("bad-frames", 0);
+                }
+                n = n * 10 + (b - b'0') as usize;
+            }
+            frames = n;
         } else {
             println!("wlclient-native: unknown argument");
             return 2;
@@ -813,6 +827,42 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         c.release_count,
         c.frame_done as u8
     );
+
+    if frames > 0 {
+        // Presentation-only loop: the buffer content is unchanged, so the
+        // measurement isolates commit/composite/frame-callback cost rather
+        // than client-side shm painting.  A real client reuses a released
+        // buffer the same way.
+        let t0 = crate::uptime();
+        let mut n = 0usize;
+        while n < frames {
+            c.frame_done = false;
+            let cb = c.alloc_id();
+            let mut w = Writer::new(surface, 3); // wl_surface.frame
+            w.u32(cb);
+            if !c.send(&mut w) {
+                return 2;
+            }
+            c.add_object(cb, OT_CALLBACK);
+            c.frame_cb = cb;
+            c.request(surface, 2, &[0, 0, WIDTH as u32, HEIGHT as u32]); // damage
+            c.request(surface, 6, &[]); // commit
+            if !c.wait_until(|c| c.frame_done, 20000) {
+                die("bench-frame", 0);
+            }
+            n += 1;
+        }
+        let dt = crate::uptime().saturating_sub(t0);
+        println!(
+            "WL-NATIVE-BENCH frames={} ms={} us_per_frame={} released={}",
+            frames,
+            dt,
+            if frames > 0 { dt * 1000 / frames as u64 } else { 0 },
+            c.release_count
+        );
+        let _ = crate::close(fd as usize);
+        return 0;
+    }
 
     if brief {
         println!("WL-NATIVE-DONE brief=1");
