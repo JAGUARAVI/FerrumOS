@@ -240,8 +240,10 @@ through evdev and `wl_seat`; screenshots are QMP `screendump` P6 images.
   `wl_data_device_manager` selection and DnD; see [WAYLAND.md](WAYLAND.md).
 * **No multi-output, hotplug, fractional scaling, per-output bars or
   session manager.**  One seat, one output, BSP-pinned ring-3.
-* **ASCII-only 8x16 font**; no shaping, fallback, bold face or icon font.
-  Glyphs are drawn with rectangles/lines.
+* **Spleen 8x16 CP437 bitmap**; ASCII, box-drawing and the CP437 repertoire
+  are covered, but there is no scalable shaping, bold face, CJK fallback or
+  icon font in the native toolkit.  Glyphs are drawn with rectangles/lines.
+  GTK/Firefox use the scalable system collection instead.
 * **QEMU only.**  The gate runs BIOS q35 + virtio-gpu under TCG; there is no
   physical-hardware, UEFI desktop, suspend/resume or multi-GPU claim.
 * **Client-side workspaces are bounded**: six toplevels per desktop, five

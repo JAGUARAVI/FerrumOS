@@ -1,23 +1,25 @@
 #!/usr/bin/env python3
-"""Generate kernel/src/font.rs from a Linux console PSF font.
+"""Generate kernel/src/font.rs from a console PSF or BDF font.
 
 FerrumOS renders its console with a fixed 8x16 bitmap font.  This tool reads a
-PSF1 or PSF2 console font (optionally gzip-compressed) and emits a
-self-contained Rust source file::
+PSF1/PSF2 console font (optionally gzip-compressed) or a BDF bitmap font and
+emits a self-contained Rust source file::
 
     pub const FONT_WIDTH: usize = 8;
     pub const FONT_HEIGHT: usize = 16;
     pub static FONT: [[u8; 16]; 256] = [ ... ];
 
 Glyph bit layout is standard PSF: bit 7 is the leftmost pixel, i.e. row byte
-0x80 lights the first column.  PSF unicode tables are ignored; only the raw
-glyph order is used.  Indices beyond the font's glyph count are filled with
-zero rows so the array is always exactly 256 entries.
+0x80 lights the first column.  For BDF, the font bounding box and each glyph's
+BBX are mapped into the 8x16 cell, and ENCODING values select the 256 CP437
+slots.  PSF unicode tables are ignored; only the raw glyph order is used.
+Indices beyond the font's glyph count are filled with zero rows so the array
+is always exactly 256 entries.
 
 Usage:
     tools/font2rs.py                     # regenerate kernel/src/font.rs
     tools/font2rs.py --check             # verify kernel/src/font.rs is current
-    tools/font2rs.py --font PATH         # use a specific PSF/PSF.GZ font
+    tools/font2rs.py --font PATH         # use a specific PSF/PSF.GZ/BDF font
     tools/font2rs.py --preview out.ppm   # render a sanity-check preview
 
 The output is deterministic: the same font always produces byte-identical
@@ -35,6 +37,7 @@ import sys
 
 PSF1_MAGIC = b"\x36\x04"
 PSF2_MAGIC = b"\x72\xb5\x4a\x86"
+BDF_MAGIC = b"STARTFONT "
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_OUT = os.path.join(REPO_ROOT, "kernel", "src", "font.rs")
@@ -47,6 +50,10 @@ FONT_WIDTH = 8
 # The note is informational only; `--license` overrides it and unknown fonts
 # get an explicit "verify" marker rather than a guessed license.
 _LICENSE_NOTES = {
+    "spleen-8x16-ibm-437.bdf": "Spleen 8x16 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
+    "spleen-12x24-ibm-437.bdf": "Spleen 12x24 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
+    "spleen-16x32-ibm-437.bdf": "Spleen 16x32 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
+    "spleen-32x64-ibm-437.bdf": "Spleen 32x64 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
     "default8x16.psfu": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
     "default8x16.psf": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
     "default8x16": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
@@ -57,6 +64,10 @@ _LICENSE_NOTES = {
 }
 
 DEFAULT_FONT_CANDIDATES = (
+    os.path.join(REPO_ROOT, "system", "fonts", "spleen-8x16-ibm-437.bdf"),
+    "/usr/share/kbd/consolefonts/spleen-8x16-ibm-437.bdf",
+    "/usr/share/kbd/consolefonts/spleen-8x16.psfu.gz",
+    "/usr/share/kbd/consolefonts/spleen-8x16.psf.gz",
     "/usr/share/kbd/consolefonts/default8x16.psfu.gz",
     "/usr/share/kbd/consolefonts/default8x16.psf.gz",
     "/usr/share/kbd/consolefonts/default8x16.psfu",
@@ -100,9 +111,12 @@ def parse_psf(data: bytes, path: str) -> tuple[list[bytes], str]:
     if data[:4] == PSF2_MAGIC:
         return _parse_psf2(data, path)
 
+    if data[:len(BDF_MAGIC)] == BDF_MAGIC:
+        return _parse_bdf(data, path)
+
     raise FontError(
-        f"{path}: not a PSF1/PSF2 font (magic {data[:4].hex()}); "
-        "expected 3604 (PSF1) or 72b54a86 (PSF2)"
+        f"{path}: not a PSF1/PSF2/BDF font (magic {data[:4].hex()}); "
+        "expected 3604 (PSF1), 72b54a86 (PSF2) or STARTFONT (BDF)"
     )
 
 
@@ -172,6 +186,90 @@ def _parse_psf2(data: bytes, path: str) -> tuple[list[bytes], str]:
         start = header_size + idx * charsize
         glyphs.append(bytes(data[start:start + charsize]))
     return glyphs, "PSF2"
+
+
+def _parse_bdf(data: bytes, path: str) -> tuple[list[bytes], str]:
+    """Parse a BDF font and map its glyphs into CP437 8x16 cells."""
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise FontError(f"{path}: BDF is not ASCII: {exc}") from exc
+    lines = text.splitlines()
+    font_w = font_h = None
+    font_yoff = 0
+    glyphs: list[bytearray | None] = [None] * GLYPH_COUNT
+    seen = 0
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        if line.startswith("FONTBOUNDINGBOX "):
+            parts = line.split()
+            if len(parts) >= 5:
+                font_w, font_h, _font_xoff, font_yoff = (
+                    int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4]))
+        elif line.startswith("STARTCHAR"):
+            encoding = None
+            bbx = None
+            bitmap: list[str] = []
+            i += 1
+            while i < len(lines):
+                item = lines[i].strip()
+                if item.startswith("ENCODING "):
+                    encoding = int(item.split()[1])
+                elif item.startswith("BBX "):
+                    parts = item.split()
+                    if len(parts) >= 5:
+                        bbx = tuple(int(x) for x in parts[1:5])
+                elif item == "BITMAP":
+                    i += 1
+                    while i < len(lines) and lines[i].strip() != "ENDCHAR":
+                        if lines[i].strip():
+                            bitmap.append(lines[i].strip())
+                        i += 1
+                    break
+                elif item == "ENDCHAR":
+                    break
+                i += 1
+            if (encoding is None or bbx is None
+                    or encoding < 0 or encoding >= GLYPH_COUNT):
+                i += 1
+                continue
+            gw, gh, bx, by = bbx
+            if gw <= 0 or gh <= 0 or gw > 8:
+                i += 1
+                continue
+            cell = bytearray(FONT_HEIGHT)
+            # BDF's y axis points up.  Align the glyph's top edge with the
+            # font cell's top edge; this keeps ascenders, descenders and
+            # box-drawing glyphs on the same baseline as the old PSF face.
+            font_top = (font_yoff + font_h) if font_h is not None else FONT_HEIGHT
+            row0 = font_top - (by + gh)
+            for ry, hexrow in enumerate(bitmap[:gh]):
+                try:
+                    raw = bytes.fromhex(hexrow)
+                except ValueError:
+                    continue
+                for gx in range(gw):
+                    byte = gx // 8
+                    bit = 7 - (gx % 8)
+                    if byte >= len(raw) or not (raw[byte] & (1 << bit)):
+                        continue
+                    dx = bx + gx
+                    dy = row0 + ry
+                    if 0 <= dx < FONT_WIDTH and 0 <= dy < FONT_HEIGHT:
+                        cell[dy] |= 0x80 >> dx
+            glyphs[encoding] = cell
+            seen += 1
+        i += 1
+
+    if font_w != FONT_WIDTH or font_h != FONT_HEIGHT:
+        raise FontError(
+            f"{path}: font bounding box is {font_w}x{font_h}, FerrumOS "
+            f"requires {FONT_WIDTH}x{FONT_HEIGHT}")
+    if seen == 0:
+        raise FontError(f"{path}: BDF contains no encodable glyphs")
+    return [bytes(g if g is not None else bytes(FONT_HEIGHT))
+            for g in glyphs], "BDF"
 
 
 def normalize_glyphs(glyphs: list[bytes], path: str) -> list[bytes]:
@@ -431,12 +529,12 @@ def cmd_check(font_path: str, out_path: str, license_override: str | None) -> in
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Generate kernel/src/font.rs from a PSF console font.",
+        description="Generate kernel/src/font.rs from a PSF/BDF console font.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Usage:", 1)[1] if "Usage:" in __doc__ else None,
     )
     p.add_argument("--font", metavar="PATH",
-                   help="PSF1/PSF2 font file (may be gzip-compressed)")
+                   help="PSF1/PSF2/BDF font file (PSF may be gzip-compressed)")
     p.add_argument("--out", metavar="PATH", default=DEFAULT_OUT,
                    help="output Rust file (default: kernel/src/font.rs)")
     p.add_argument("--license", metavar="TEXT",

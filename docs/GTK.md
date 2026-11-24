@@ -123,8 +123,9 @@ launcher uses a normal glibc heap.
 * GTK3/GTK4's **cairo** rendering path over `wl_shm`; no EGL/GBM/GL is
   needed for the proven window.  `GDK_GL=disable` and `GSK_RENDERER=cairo`
   are set by the launcher.
-* fontconfig + freetype + DejaVu Sans, staged under `/disk/fonts`, with a
-  minimal `/disk/etc/fonts/fonts.conf`.
+* fontconfig + freetype + the curated DejaVu/Noto/Droid collection, staged
+  under `/disk/fonts`, with `/disk/etc/fonts/fonts.conf` aliases for
+  sans-serif, serif, monospace and system-ui.
 * xkb-data for GTK3's initial `xkb_keymap_new_from_names("evdev","pc105","us")`,
   plus the compositor's real XKB_V1 keymap.
 * glibc gconv modules for the log/iconv path (`GCONV_PATH=/disk/lib/gconv`).
@@ -171,7 +172,7 @@ Already demonstrated for a GTK3 window (shipped compositor, real kernel
 |---|---|
 | glibc/PIE/ld.so + 69-library GTK closure | proven for GTK3; Firefox's `libxul` is 181.6 MiB and needs demand paging/file cache |
 | Wayland client + `wl_shm`/xdg-shell + toolkit globals | GTK3 and GTK4 proven on the shipped compositor |
-| fontconfig/freetype/DejaVu | proven in the GTK window |
+| fontconfig/freetype/DejaVu+Noto+Droid | proven in the GTK window; six families plus CJK fallback |
 | profile/writable storage | FFS2 writable; Firefox headless already writes a profile/screenshot in `docs/FIREFOX.md` |
 | GTK3 | proven on the shipped compositor |
 | X11 | **absent**; Firefox must use its Wayland/GTK path, not X11 |

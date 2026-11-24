@@ -165,7 +165,7 @@ and bytes, FAT32 signature, `/EFI`, `BOOTX64.EFI`, `/kernel.bin`).
 | another QEMU binary | `make run QEMU=/usr/local/bin/qemu-system-x86_64` |
 | more/fewer user programs | add/remove `user/programs/<name>.rs`, rebuild; `mkinitrd` picks up every `*.elf` |
 | edit the message of the day | `python3 tools/mkinitrd.py --motd my-motd.txt` (or `write /etc/motd …` at the shell, in-memory only) |
-| different console font | replace the PSF source and regenerate: `python3 tools/font2rs.py <font.psfu> kernel/src/font.rs` (see the licence note in `LICENSE`) |
+| different console font | edit/select the vendored BDF and regenerate: `python3 tools/font2rs.py --font system/fonts/spleen-8x16-ibm-437.bdf --out kernel/src/font.rs` (see `system/fonts/README.md` and `LICENSE`) |
 | different OVMF firmware | override `OVMF_CODE`/`OVMF_VARS` in the Makefile or edit `tools/test_qemu.py` |
 | boot without a graphical window | `qemu-system-x86_64 … -display none -serial stdio` (drop `-serial stdio` if you want no console) |
 

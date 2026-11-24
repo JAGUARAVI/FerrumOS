@@ -36,6 +36,8 @@ ESP_IMG      := $(BUILD)/efi-fat.img
 # Data partition: FerrumFS2 (format version 2).  There is no other
 # on-disk data format; tests and hostfs all use this image.
 FFS2_IMG     := $(BUILD)/ffs2.img
+SYSTEM_FONT_FILES := $(wildcard system/fonts/*.ttf system/fonts/*.otf system/fonts/*.bdf)
+SYSTEM_FONT_LICENSES := $(wildcard system/fonts/licenses/*)
 BIOS_IMG     := $(BUILD)/ferrum-bios.img
 UEFI_IMG     := $(BUILD)/ferrum-uefi.img
 BOOT_STAMP   := $(BUILD)/.boot-stamp
@@ -222,11 +224,17 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@cargo build --release --manifest-path ffs2/Cargo.toml
 	@touch $@
 
-$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF)
+$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
+             $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
+             system/fonts/fonts.conf system/fonts/README.md
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js"
+	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
-	    --put $(JS_ELF) /bin/js
+	    --put $(JS_ELF) /bin/js \
+	    --put system/fonts/fonts.conf /etc/fonts/fonts.conf \
+	    --put system/fonts/README.md /fonts/README.md \
+	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
+	    $(foreach f,$(SYSTEM_FONT_LICENSES),--put $(f) /fonts/licenses/$(notdir $(f)))
 
 ffs2-image: $(FFS2_IMG) ffs2-tools
 	@truth=$$(ffs2/bin/ffs2-read --image $(FFS2_IMG) super | sed -n 's/^magic: //p'); \
@@ -434,6 +442,9 @@ test-nativeapi: $(BIOS_IMG) $(UEFI_IMG)
 
 # Native IPC/device ABI: AF_UNIX + SCM_RIGHTS, memfd MAP_SHARED, evdev/DRM/PTY
 # open+ioctl+poll, all through int 0x80 / native syscall (abi=0).
+test-fonts:
+	@python3 tests/fonts/font_test.py
+
 test-nativeabi: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native IPC/device ABI (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeabi/nativeabi_test.py
@@ -989,6 +1000,7 @@ help:
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
+	@echo "  make test-fonts    font licenses, families and fontconfig aliases (host)"
 	@echo "  make test-abi-perf native ABI M1: vDSO clock + readv/writev (BIOS)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
 	@echo "  make test-native-linux native parent -> Linux child bridge (BIOS+UEFI)"
