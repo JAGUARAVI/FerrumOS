@@ -112,9 +112,10 @@ IPC. A23's historical PNG is not a current result.
 
 `gfxtest` is a PIE with `/lib64/ld-linux-x86-64.so.2`. Firefox reports
 `Failed to spawn child process /disk/firefox/gfxtest (Operation not supported)`
-(EOPNOTSUPP). The likely Linux ABI gap is `clone3(CLONE_PIDFD)`/unsupported
-flags returning EOPNOTSUPP instead of ENOSYS so glibc can retry `clone`; this
-is separate from the storage stall.
+(EOPNOTSUPP). `clone3(CLONE_PIDFD)` is now a real leader-pidfd path, so the
+remaining gap is another unsupported clone3 flag/field or a different syscall;
+trace the exact call instead of blaming CLONE_PIDFD. This is separate from the
+storage stall.
 
 The Mozilla launcher `firefox` is `ET_EXEC` at `0x200000`, below the
 `0x400000..0x1000000` Linux main-image window; invoking it prints
@@ -237,8 +238,9 @@ timeout, content IPC errors and the launcher low-window blocker.
    wedge the kernel; the ATA single-sector and virtio used-ring evidence is in
    `tests/firefox/evidence-2026-11-23.txt`. Also fix the UEFI virtio BAR
    high-window #PF.
-2. Make `clone3` return ENOSYS for unsupported `CLONE_PIDFD` flags so
-   `gfxtest`/content-process spawn can fall back to `clone`.
+2. Trace the remaining `clone3` EOPNOTSUPP (set_tid/cgroup/namespace flags,
+   not `CLONE_PIDFD`, which is now implemented) so `gfxtest`/content-process
+   spawn can fall back to `clone`.
 3. Then rerun the headless blank and local three-color page, require decoded
    PNGs, and verify that guest Firefox leaves the seeded NSS store readable
    (`certutil -L` after extraction). The seeded store itself is already
