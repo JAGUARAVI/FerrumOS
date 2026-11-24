@@ -281,6 +281,33 @@ cycles/op, 1-byte read `/tmp` 1,713, `clock_gettime` 975.
 rows; `user/programs/abibench.rs`, `tests/perf/linux_abi_bench.c`; native fd
 path in `kernel/src/syscall.rs` (`write_open`, `file_write`).
 
+### 4.1 Native image load shapes (dynamic M1)
+
+The native dynamic M1 gate (`make test-nativedyn`) measures static `ET_EXEC`,
+static-PIE `ET_DYN` and `ET_DYN` + `PT_INTERP=/bin/ld-ferrum` in the same TCG
+boot.  These are same-boot minima from `build/nativedyn-bench.json` across 54
+samples; absolute cycles move by several times with host preemption, so they
+are not a stable cross-run ranking.
+
+| Image shape | Kernel cycles (min) | GOT/indirect call (min, cycles/100) | Loader cycles (min) |
+|---|---:|---:|---:|
+| static `ET_EXEC` | 25.9M | 6,665 | none |
+| static-PIE `ET_DYN` | 29.6M | 6,846 | none (kernel RELATIVE pass) |
+| dynamic eager | 33.1M | 6,843 | 41.9M |
+| dynamic lazy | 187.0M | 6,840 | 30.7M |
+
+The forced native PLT shape measured 9,462 cycles/100 versus a glibc PLT
+control at 7,037 in the same-boot minima; the first lazy PLT call is ~0.6M
+cycles.  **No native-vs-Linux speedup is claimed.**  The honest reading is that
+static-PIE is the low-loader dynamic path, PT_INTERP adds one interpreter image
+plus a bounded userland loader (2 mapped pages, 27-29 relocations), and the
+default native GOT call is at parity with the static indirect call on this
+machine.  The dynamic loader is not a fast path until the planned
+`SYS_MMAP_AT`/`SYS_MPROTECT`/VFS-page-cache mapping work lands.
+
+**Evidence:** `tests/nativeabi/nativedyn_test.py`, `tests/nativeabi/dyn/*`,
+`user/native_ld/*`, `build/nativedyn-bench.json`, `make test-nativedyn`.
+
 ## 5. Batched I/O and registered poll sets
 
 The native ABI has two batching interfaces, both exercised by
