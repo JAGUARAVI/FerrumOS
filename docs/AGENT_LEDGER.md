@@ -410,10 +410,11 @@ Interim isolated evidence (not merge evidence yet):
   4 KiB reads: first pass 328 hits / 3,768 misses (3.98 s), later passes
   4,096 hits / 0 misses (2.15/2.22 s).  This is an isolated branch result; the
   merge and regression gates are still pending.
-- FFS2 commit stage4 (same workload): 64 commits **1,752 ms total**, `+meta=8`,
-  one 1,177 ms host-load outlier, fsck clean.  Stage3 was 1,841 ms with max
-  59 ms and slow=0.  The main baseline remains 20,564 ms / `+meta=145` /
-  slow=39.  The branch replaces the full derived-tree rebuild with incremental
+- FFS2 commit final-r1 (same workload): 64 commits **543 ms total**, max
+  **25 ms**, `+meta=8`, `slow=0`, host fsck clean.  Stage5 was 1,715 ms, stage4
+  1,752 ms (one 1,177 ms host-load outlier), stage3 1,841 ms with max 59 ms.
+  The main baseline remains 20,564 ms / max 978 ms / `+meta=145` / slow=39.
+  The final run is ~38x lower total commit time on the same 1536 MiB image.  The branch replaces the full derived-tree rebuild with incremental
   path-copy of dirty checksum windows and changed free/refcount ranges.
 - Page-cache candidate design: runtime `CLAMP(usable_ram_pages / 8, 8192,
   32768)` pages (32-128 MiB), hash slots sized for the maximum, and AIMD
