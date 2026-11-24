@@ -38,6 +38,18 @@ def main() -> int:
     if not shutil.which("fc-scan") or not shutil.which("fc-match"):
         fail("fontconfig host tools (fc-scan/fc-match) are required")
 
+    tracked = run(["git", "-C", ROOT, "ls-files", "-s"])
+    if tracked.returncode != 0:
+        fail("git ls-files failed; cannot audit tracked symlinks")
+    for line in tracked.stdout.splitlines():
+        meta, _, path = line.partition("\t")
+        if not meta.startswith("120000 ") or not path:
+            continue
+        target = os.readlink(os.path.join(ROOT, path))
+        if target.startswith("/"):
+            fail(f"absolute tracked symlink {path} -> {target}")
+    ok("no absolute tracked symlinks")
+
     sys.path.insert(0, os.path.join(ROOT, "tools"))
     import font2rs
 
