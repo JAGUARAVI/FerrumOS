@@ -793,7 +793,11 @@ What is **not** there, and should not be implied:
 * **No KPTI** — the kernel and user share page tables, so Meltdown-class
   attacks against this kernel are not mitigated (SMEP/SMAP/NX do not help
   there). This is a deliberate simplicity trade-off.
-* **No ASLR**, no stack canaries in either kernel or userland.
+* **Bounded Linux ASLR M1 only** — Linux execs randomize the stack base, the
+  high-mmap cursor, PIE/ET_DYN load bias and the ld.so base (honoring
+  `ADDR_NO_RANDOMIZE`); native static images stay at their fixed base and
+  there is no kernel-stack/vDSO randomization or full `mmap_rnd_bits` parity.
+  No stack canaries in either kernel or userland.
 * **W^X for user images**: `user/user.ld` emits a page-aligned R+X text/rodata
   segment and an RW data/BSS segment; `validate.sh` rejects a W+X image.
 * **No hardened allocator**: the slab validates magic and alignment and guards

@@ -1387,8 +1387,11 @@ Ordered by what blocks real applications first:
     alignment.  `truncate` (the path-based call) and `creat` are absent even
     though `ftruncate`/`open(O_TRUNC)` work; glibc/coreutils normally avoid
     them.
-12. **Security/VM hardening** — no KPTI, no ASLR (ELF images and mmap arenas
-    are deterministic), no `landlock`, no `memfd_secret`, no protection keys
+12. **Security/VM hardening** — no KPTI; ASLR is the bounded M1 subset only
+    (per-exec stack base, high-mmap cursor, PIE/ET_DYN load bias and ld.so
+    base, honoring `ADDR_NO_RANDOMIZE`) with no kernel-stack/vDSO
+    randomization and no full `mmap_rnd_bits` parity; native images and
+    kernel virtual layouts stay deterministic.  No `landlock`, no `memfd_secret`, no protection keys
     (`pkey_*`), no `mseal`, no CET shadow stacks (`map_shadow_stack`),
     no `userfaultfd`.
 13. **Device/GPU surface** — `ioctl` is a driver-specific subset (console,

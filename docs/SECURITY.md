@@ -145,6 +145,8 @@ preserved.
   no user/permission boundary.
 - Do not expose the serial console; it is root.
 - Do not treat the browser/Boa engines as sandboxes.
-- Do not use FerrumOS for secrets: randomness and lack of KPTI/ASLR remain.
+- Do not use FerrumOS for secrets: CSPRNG maturity, lack of KPTI, and the
+  bounded scope of Linux ASLR M1 (no kernel-stack/vDSO randomization, native
+  images deterministic) remain.
 - Run `make test-security` plus the matching subsystem suites before merging
   syscall-entry, user-copy, scheduler or ELF-loader changes.

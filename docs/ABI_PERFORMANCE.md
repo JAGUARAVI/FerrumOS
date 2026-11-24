@@ -375,9 +375,11 @@ programs.
 * Everything else matched: 4 KiB `mmap`, 32 MiB `mmap`, page touching and a
   two-runnable-task `sched_yield` are within the noise band (native control
   medians 0.87-1.06). A single-runnable-task `yield` is 3x cheaper on Linux.
-* `/disk` open/write/read probes are dominated by FerrumFS + ATA PIO (about
+* `/disk` open/write/read probes are dominated by FerrumFS + ATA (about
   1.5-17 ms per call under TCG), not by the ABI; they are reported separately
-  and are not used as evidence for ABI claims.
+  and are not used as evidence for ABI claims. These A-series numbers were
+  measured on the PIO-era kernel; ATA now uses bus-master DMA with a PIO
+  fallback, so current storage timings are not directly comparable.
 * The native ABI has no fd-based regular-file write, so the write rows compare
   `SYS_WRITE_FILE` (path-based, native) with `write(2)` on an open fd (Linux),
   not identical work. The before/after write improvement is still valid
@@ -552,7 +554,8 @@ constant":
   table, resolve the VFS node, walk user page tables in `copy_from_user`/
   `write_user`, and (for files) call into FerrumFS.
 * Path syscalls copy the user string, run `vfs::lookup` (and for `/disk`, the
-  FerrumFS directory/inode reads through ATA PIO), then scan fds 3..7.
+  FerrumFS directory/inode reads through the ATA driver, bus-master DMA with
+  a PIO fallback), then scan fds 3..7.
 * `mmap` allocates and zeroes every 4 KiB page eagerly (`alloc_zeroed_page`),
   walks/creates page tables, and for the high arena runs above 4 GiB with
   separate PML4s. A 32 MiB map is ~8k pages; ~0.1 s of guest time in this
@@ -631,8 +634,9 @@ within a few points is the strongest A13 evidence.
   ns/op uses its own TSC; cycles/op are unaffected.
 * **Single BSP.** No SMP, no parallel syscall load, no cross-CPU TLB
   shootdowns.
-* **`/disk` is ATA-bound.** A FerrumFS `write` syncs through the polled PIO
-  driver; one call is about 15 ms of guest time.
+* **`/disk` is ATA-bound.** A FerrumFS `write` syncs through the block layer
+  (now bus-master DMA with a PIO fallback); the ~15 ms figure was measured on
+  the PIO-era kernel and is historical.
 * **Writes are not matched.** The native ABI has `SYS_WRITE` for console,
   pipe and socket fds only; its regular-file write is the path-based
   `SYS_WRITE_FILE`. The native write rows therefore include a path lookup and
