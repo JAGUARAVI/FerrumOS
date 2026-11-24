@@ -60,6 +60,14 @@ Chromium pipe error is gone.  This is still a local fixture screenshot, not a
 window, network page or Firefox/Zen parity claim.  Proof artifacts are in
 `evidence-2026-11-24/` (`page-local-epipe.log/.json`).
 
+Current-main headless retest (2026-11-24, after native dynamic, shell UX and
+epoll refs): `--stage headless --timeout 1200` is **RESULT: PASS** on BIOS.
+The blank PNG is the same 1366x768/5,763-byte image (sha256 `6d46b98e...`),
+Firefox exits 0, the shell returns and the NSS query reads 120 roots.  The
+earlier 600 s retries reached content-process startup but timed out under
+heavy multi-agent TCG load; that was not a browser regression.  Artifacts:
+`evidence-2026-11-24/headless-current.log/.json` and `blank-current.png`.
+
 Earlier measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
 is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old

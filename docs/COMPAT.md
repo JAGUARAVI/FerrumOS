@@ -25,7 +25,7 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless page render | **BIOS guest-proven on the combined page-cache+FFS2 build**: about:blank PASS (exit 0) and local three-colour page PASS (1366x768, 8.6% non-background, exit 0, shell returned, NSS 120); one non-fatal AF_UNIX EPIPE warning after the peer-close fix; no window/network | `make test-firefox` (`headless`, `page`) |
+| Firefox headless page render | **BIOS guest-proven**: about:blank PASS on current main (1366x768, exit 0, shell returned, NSS 120) and local three-colour page PASS on the combined build; no window/network | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
