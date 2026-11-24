@@ -819,14 +819,18 @@ unsafe fn file_write(
     let append = (*open).flags & sched::fdtable::O_APPEND != 0;
     let mut off = if append { vfs::size(node) } else { (*open).offset };
     let mut done = 0usize;
-    let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
+    // One VFS/FFS2 transaction per 64 KiB instead of one per 2 KiB.  The
+    // old loop issued 32 COW commits for a 64 KiB native write; the heap
+    // buffer is bounded and matches the Linux write path's materialization.
+    let want = len.min(64 * 1024);
+    let mut buf = alloc::vec![0u8; want];
     while done < len {
-        let chunk = (len - done).min(raw.len());
-        let buf = init_prefix(&mut raw, chunk);
-        if user::read_user(pml4, ptr + done as u64, buf).is_err() {
+        let chunk = (len - done).min(want);
+        let dst = &mut buf[..chunk];
+        if user::read_user(pml4, ptr + done as u64, dst).is_err() {
             return EFAULT;
         }
-        match vfs::write_node_at_result(node, off, buf) {
+        match vfs::write_node_at_result(node, off, dst) {
             Ok(()) => {}
             Err(e) => return crate::mount::errno(e),
         }
