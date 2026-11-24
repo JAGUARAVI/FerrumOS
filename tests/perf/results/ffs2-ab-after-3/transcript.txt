@@ -1,0 +1,16 @@
+===== linux/w1 ===== wall_ms=53505
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w1 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+FFS2PERF w1 bytes=1 n=50 total_cyc=53852426280 per_cyc=1077048525
+linux: pid 2 exited (0)
+ferrum:/# 
+===== linux/w64k ===== wall_ms=15288
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w64k 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+FFS2PERF w64k bytes=65536 n=20 total_cyc=34407716534 per_cyc=1720385826
+linux: pid 2 exited (0)
+ferrum:/# 

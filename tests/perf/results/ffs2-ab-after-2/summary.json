@@ -1,0 +1,42 @@
+{
+  "tag": "ab-after-2",
+  "tsc_mhz": 28195.0,
+  "rows": [
+    {
+      "abi": "linux",
+      "row": "w1",
+      "bytes": 1,
+      "n": 50,
+      "total_cyc": 86400006054,
+      "per_cyc": 1728000121,
+      "commits": 51,
+      "wall_ms": 54717.63873100281,
+      "wall_ms_per_op": 1094.3527746200562,
+      "wall_ms_per_commit": 1072.8948770784864
+    },
+    {
+      "abi": "linux",
+      "row": "w64k",
+      "bytes": 65536,
+      "n": 20,
+      "total_cyc": 67163773254,
+      "per_cyc": 3358188662,
+      "commits": 21,
+      "wall_ms": 30089.670658111572,
+      "wall_ms_per_op": 1504.4835329055786,
+      "wall_ms_per_commit": 1432.841459910075
+    }
+  ],
+  "notes": [
+    "disk: /dev/shm/ab-after.img",
+    "scratch: /dev/shm/ferrum-ffs2perf-work-t328nif4",
+    "tsc_mhz=28195.000",
+    "start gen=82 seq=81",
+    "end gen=154 seq=153 commits=72"
+  ],
+  "failures": [],
+  "seq_deltas": {
+    "linux/w1": 51,
+    "linux/w64k": 21
+  }
+}

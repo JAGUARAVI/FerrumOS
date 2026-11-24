@@ -1,0 +1,78 @@
+{
+  "tag": "baseline-idle",
+  "tsc_mhz": 2724.0,
+  "rows": [
+    {
+      "abi": "linux",
+      "row": "w1",
+      "bytes": 1,
+      "n": 50,
+      "total_cyc": 5255675598,
+      "per_cyc": 105113511,
+      "commits": 52,
+      "wall_ms": 3276.8423557281494,
+      "wall_ms_per_op": 65.53684711456299,
+      "wall_ms_per_commit": 63.016199148618256
+    },
+    {
+      "abi": "linux",
+      "row": "w2k",
+      "bytes": 2048,
+      "n": 50,
+      "total_cyc": 5304929346,
+      "per_cyc": 106098586,
+      "commits": 51,
+      "wall_ms": 2575.1869678497314,
+      "wall_ms_per_op": 51.50373935699463,
+      "wall_ms_per_commit": 50.49386211470062
+    },
+    {
+      "abi": "linux",
+      "row": "w64k",
+      "bytes": 65536,
+      "n": 20,
+      "total_cyc": 2955320462,
+      "per_cyc": 147766023,
+      "commits": 21,
+      "wall_ms": 1485.9917163848877,
+      "wall_ms_per_op": 74.29958581924438,
+      "wall_ms_per_commit": 70.76151030404228
+    },
+    {
+      "abi": "native",
+      "row": "nw64k",
+      "bytes": 65536,
+      "n": 10,
+      "total_cyc": 46394818946,
+      "per_cyc": 4639481894,
+      "commits": 321,
+      "wall_ms": 18867.20299720764,
+      "wall_ms_per_op": 1886.7202997207642,
+      "wall_ms_per_commit": 58.7763333246344
+    }
+  ],
+  "notes": [
+    "disk: /dev/shm/ferrum-ffs2perf-work-u6fq4gia/disk.img",
+    "scratch: /dev/shm/ferrum-ffs2perf-work-u6fq4gia",
+    "saved image: /dev/shm/ab-base.img",
+    "tsc_mhz=2724.000",
+    "start gen=9 seq=8",
+    "linux/w1: kernel commit lines=52 ms p50=8 min=5 max=56",
+    "linux/w2k: kernel commit lines=51 ms p50=9 min=7 max=67",
+    "linux/w64k: kernel commit lines=21 ms p50=9 min=7 max=37",
+    "native/nw64k: kernel commit lines=321 ms p50=11 min=7 max=72",
+    "end gen=454 seq=453 commits=445",
+    "host fsck: fsck.ffs2: clean"
+  ],
+  "failures": [],
+  "seq_deltas": {
+    "linux/w1": 52,
+    "linux/w1_commit_lines": 52,
+    "linux/w2k": 51,
+    "linux/w2k_commit_lines": 51,
+    "linux/w64k": 21,
+    "linux/w64k_commit_lines": 21,
+    "native/nw64k": 321,
+    "native/nw64k_commit_lines": 321
+  }
+}

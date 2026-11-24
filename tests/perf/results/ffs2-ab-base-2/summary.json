@@ -1,0 +1,46 @@
+{
+  "tag": "ab-base-2",
+  "tsc_mhz": 39889.0,
+  "rows": [
+    {
+      "abi": "linux",
+      "row": "w1",
+      "bytes": 1,
+      "n": 50,
+      "total_cyc": 136252735614,
+      "per_cyc": 2725054712,
+      "commits": 51,
+      "wall_ms": 76571.52342796326,
+      "wall_ms_per_op": 1531.4304685592651,
+      "wall_ms_per_commit": 1501.4024201561424
+    },
+    {
+      "abi": "linux",
+      "row": "w64k",
+      "bytes": 65536,
+      "n": 20,
+      "total_cyc": 79800188564,
+      "per_cyc": 3990009428,
+      "commits": 21,
+      "wall_ms": 36306.65898323059,
+      "wall_ms_per_op": 1815.3329491615295,
+      "wall_ms_per_commit": 1728.8885230109804
+    }
+  ],
+  "notes": [
+    "disk: /dev/shm/ab-base.img",
+    "scratch: /dev/shm/ferrum-ffs2perf-work-t90ep85h",
+    "tsc_mhz=39889.000",
+    "start gen=82 seq=81",
+    "linux/w1: kernel commit lines=51 ms p50=25 min=0 max=245",
+    "linux/w64k: kernel commit lines=21 ms p50=24 min=0 max=165",
+    "end gen=154 seq=153 commits=72"
+  ],
+  "failures": [],
+  "seq_deltas": {
+    "linux/w1": 51,
+    "linux/w1_commit_lines": 51,
+    "linux/w64k": 21,
+    "linux/w64k_commit_lines": 21
+  }
+}

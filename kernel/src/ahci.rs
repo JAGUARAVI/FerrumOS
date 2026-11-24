@@ -84,7 +84,23 @@ const ATA_READ_DMA: u8 = 0x20;
 const ATA_WRITE_DMA: u8 = 0x30;
 const ATA_READ_DMA_EXT: u8 = 0x25;
 const ATA_WRITE_DMA_EXT: u8 = 0x35;
+const ATA_FLUSH_CACHE: u8 = 0xE7;
 const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
+
+/// Largest single AHCI transfer the driver issues.  One PRDT entry can
+/// describe 4 MiB, but a 64 KiB DMA keeps a single command's completion
+/// bounded on slow real hardware while still amortising the command setup
+/// over 128 sectors.  Bigger requests are split by the block-layer adapter.
+const AHCI_MAX_TRANSFER: usize = 64 * 1024;
+
+/// Per-port DMA bounce window.  Every transfer is copied through this buffer:
+/// a caller's buffer is a *virtual* address, and per-task kernel stacks live in
+/// the high half, so a stack `Block` temporary is not a physical address even
+/// though the kernel heap is identity-mapped.  virtio-blk has always bounced
+/// for the same reason; AHCI/NVMe used a 4 KiB bounce page before the
+/// multi-sector work.
+const BOUNCE_BYTES: usize = 64 * 1024;
+const BOUNCE_PAGES: usize = BOUNCE_BYTES / 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AhciError {
@@ -161,6 +177,9 @@ pub struct Port {
     clb_pa: u64,
     ct_pa: u64,
     dma_pa: u64,
+    /// DMA-visible bounce window (`bounce_len` bytes, at least one page).
+    bounce_pa: u64,
+    bounce_len: usize,
     pub model: [u8; 41],
     pub serial: [u8; 21],
     pub sectors: u64,
@@ -195,17 +214,22 @@ impl Port {
 
     /// Build the command FIS/PRDT for one DMA transfer and wait for the port
     /// to clear PxCI.  Only command slot 0 is used, and callers hold
-    /// `AHCI_IO_LOCK`, so the command table/DMA page cannot be overwritten by
-    /// a concurrent request.
+    /// `AHCI_IO_LOCK`, so the command table cannot be overwritten by a
+    /// concurrent request.  `dma` is the physical address of the transfer
+    /// buffer: the IDENTIFY/legacy helpers point at the internal bounce page,
+    /// the block-layer extent path points straight at the caller's buffer
+    /// (kernel memory is identity-mapped, so the virtual address is the
+    /// physical address and the HBA can DMA into it directly).
     fn issue(
         &self,
         command: u8,
         lba: u64,
         count: u16,
         write: bool,
+        dma: u64,
         bytes: usize,
     ) -> Result<(), AhciError> {
-        if bytes > vmm::PAGE_SIZE as usize {
+        if bytes > AHCI_MAX_TRANSFER || (bytes != 0 && dma == 0) {
             return Err(AhciError::BadRequest);
         }
         // A completion from a request that timed out just before the caller's
@@ -264,8 +288,8 @@ impl Port {
                 // PRDT entry 0.  A zero-length command (FLUSH CACHE EXT) must
                 // leave PRDTL=0 so the HBA never performs a stray DMA.
                 let prdt = ct.add(0x80) as *mut u32;
-                write_volatile(prdt.add(0), self.dma_pa as u32);
-                write_volatile(prdt.add(1), (self.dma_pa >> 32) as u32);
+                write_volatile(prdt.add(0), dma as u32);
+                write_volatile(prdt.add(1), (dma >> 32) as u32);
                 write_volatile(prdt.add(2), 0);
                 write_volatile(
                     prdt.add(3),
@@ -425,7 +449,7 @@ impl Port {
         };
         let mut attempt = 0u32;
         loop {
-            match self.issue(command, lba, count, false, bytes) {
+            match self.issue(command, lba, count, false, self.dma_pa, bytes) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     // `issue` already recovered the port (stop/restart) on
@@ -450,51 +474,66 @@ impl Port {
         self.read_sectors_into(lba, 1, out)
     }
 
-    /// Read up to one DMA page (`count * sector_size <= 4096`) with a single
-    /// AHCI command.  The block layer issues 4 KiB FFS2 blocks; one command
-    /// per block instead of one per 512-byte sector removes most of the
-    /// command overhead on large sequential reads.
+    /// Read a sector run into the caller's buffer.
+    ///
+    /// One AHCI command covers up to [`AHCI_MAX_TRANSFER`] bytes through the
+    /// port's DMA bounce window (the caller's address is a virtual address:
+    /// kernel stacks are mapped in the high half, so it must never be handed
+    /// to the HBA).  Longer requests are split into windows, so an FFS2 4 KiB
+    /// block, a FAT cluster or a page-cache readahead run costs one command
+    /// per 64 KiB instead of one per sector.
     pub fn read_sectors_into(
         &self,
         lba: u64,
         count: usize,
         out: &mut [u8],
     ) -> Result<(), AhciError> {
-        let bytes = self.sector_size as usize * count;
-        if count == 0 || bytes > vmm::PAGE_SIZE as usize {
-            return Err(AhciError::BadRequest);
-        }
-        if out.len() < bytes {
+        let ss = self.sector_size as usize;
+        let bytes = ss * count;
+        if count == 0 || out.len() < bytes {
             return Err(AhciError::BadRequest);
         }
         let end = lba.checked_add(count as u64).ok_or(AhciError::OutOfRange)?;
         if end > self.sectors {
             return Err(AhciError::OutOfRange);
         }
-        let command = if self.lba48 || lba >= 0x1000_0000 {
-            ATA_READ_DMA_EXT
-        } else {
-            ATA_READ_DMA
-        };
-        let mut attempt = 0u32;
-        loop {
-            match self.issue(command, lba, count as u16, false, bytes) {
-                Ok(()) => break,
-                Err(e) => {
-                    if attempt >= 1 || !retryable(e) {
-                        return Err(e);
-                    }
-                    attempt += 1;
-                    self.recover();
-                    let mut settle = Waiter::new(10);
-                    while !settle.expired() {
-                        crate::block::poll_yield();
+        let window = (AHCI_MAX_TRANSFER.min(self.bounce_len) / ss).max(1);
+        let mut done = 0usize;
+        while done < count {
+            let n = (count - done).min(window);
+            let cur = lba + done as u64;
+            let chunk = n * ss;
+            let command = if self.lba48 || cur >= 0x1000_0000 {
+                ATA_READ_DMA_EXT
+            } else {
+                ATA_READ_DMA
+            };
+            let dma = self.bounce_pa;
+            let mut attempt = 0u32;
+            loop {
+                match self.issue(command, cur, n as u16, false, dma, chunk) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if attempt >= 1 || !retryable(e) {
+                            return Err(e);
+                        }
+                        attempt += 1;
+                        self.recover();
+                        let mut settle = Waiter::new(10);
+                        while !settle.expired() {
+                            crate::block::poll_yield();
+                        }
                     }
                 }
             }
-        }
-        unsafe {
-            core::ptr::copy_nonoverlapping(self.dma_pa as *const u8, out.as_mut_ptr(), bytes);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.bounce_pa as *const u8,
+                    out.as_mut_ptr().add(done * ss),
+                    chunk,
+                );
+            }
+            done += n;
         }
         Ok(())
     }
@@ -504,7 +543,10 @@ impl Port {
         self.write_sectors_from(lba, 1, data)
     }
 
-    /// Write up to one DMA page with a single AHCI command.
+    /// Write a sector run from the caller's buffer, one command per
+    /// [`AHCI_MAX_TRANSFER`] window, staged through the port bounce window.
+    /// There is no cache flush here: FFS2's commit protocol owns the
+    /// data/metadata/superblock barriers and calls `flush_port` at each one.
     pub fn write_sectors_from(
         &self,
         lba: u64,
@@ -515,26 +557,67 @@ impl Port {
         if count == 0 || lba == 0 {
             return Err(AhciError::OutOfRange);
         }
-        let bytes = self.sector_size as usize * count;
-        if bytes > vmm::PAGE_SIZE as usize || data.len() < bytes {
+        let ss = self.sector_size as usize;
+        let bytes = ss * count;
+        if data.len() < bytes {
             return Err(AhciError::BadRequest);
         }
         let end = lba.checked_add(count as u64).ok_or(AhciError::OutOfRange)?;
         if end > self.sectors {
             return Err(AhciError::OutOfRange);
         }
-        let command = if self.lba48 || lba >= 0x1000_0000 {
-            ATA_WRITE_DMA_EXT
+        let window = (AHCI_MAX_TRANSFER.min(self.bounce_len) / ss).max(1);
+        let mut done = 0usize;
+        while done < count {
+            let n = (count - done).min(window);
+            let cur = lba + done as u64;
+            let chunk = n * ss;
+            let command = if self.lba48 || cur >= 0x1000_0000 {
+                ATA_WRITE_DMA_EXT
+            } else {
+                ATA_WRITE_DMA
+            };
+            let dma = self.bounce_pa;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(done * ss),
+                    self.bounce_pa as *mut u8,
+                    chunk,
+                );
+            }
+            let mut attempt = 0u32;
+            loop {
+                match self.issue(command, cur, n as u16, true, dma, chunk) {
+                    Ok(()) => break,
+                    Err(e) => {
+                        if attempt >= 1 || !retryable(e) {
+                            return Err(e);
+                        }
+                        attempt += 1;
+                        self.recover();
+                        let mut settle = Waiter::new(10);
+                        while !settle.expired() {
+                            crate::block::poll_yield();
+                        }
+                    }
+                }
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// Flush the drive write cache (the FFS2 commit barrier).
+    fn flush_cache(&self) -> Result<(), AhciError> {
+        let command = if self.lba48 {
+            ATA_FLUSH_CACHE_EXT
         } else {
-            ATA_WRITE_DMA
+            ATA_FLUSH_CACHE
         };
         let mut attempt = 0u32;
         loop {
-            unsafe {
-                core::ptr::copy_nonoverlapping(data.as_ptr(), self.dma_pa as *mut u8, bytes);
-            }
-            match self.issue(command, lba, count as u16, true, bytes) {
-                Ok(()) => break,
+            match self.issue(command, 0, 0, false, 0, 0) {
+                Ok(()) => return Ok(()),
                 Err(e) => {
                     if attempt >= 1 || !retryable(e) {
                         return Err(e);
@@ -548,8 +631,6 @@ impl Port {
                 }
             }
         }
-        let _ = self.issue(ATA_FLUSH_CACHE_EXT, 0, 0, false, 0);
-        Ok(())
     }
 
     #[allow(dead_code)]
@@ -573,7 +654,7 @@ impl Port {
             unsafe {
                 core::ptr::copy_nonoverlapping(data.as_ptr(), self.dma_pa as *mut u8, bytes);
             }
-            match self.issue(command, lba, count, true, bytes) {
+            match self.issue(command, lba, count, true, self.dma_pa, bytes) {
                 Ok(()) => break,
                 Err(e) => {
                     if attempt >= 1 || !retryable(e) {
@@ -588,9 +669,8 @@ impl Port {
                 }
             }
         }
-        // Best effort durability for host-side verification.  A drive that
-        // rejects FLUSH CACHE EXT still completed the write itself.
-        let _ = self.issue(ATA_FLUSH_CACHE_EXT, 0, 0, false, 0);
+        // No cache flush here: the caller's barrier (FFS2 commit phase) is
+        // the durability point for a run of writes.
         Ok(())
     }
 
@@ -600,7 +680,7 @@ impl Port {
             unsafe {
                 core::ptr::write_bytes(self.dma_pa as *mut u8, 0, SECTOR_SIZE);
             }
-            match self.issue(ATA_IDENTIFY, 0, 0, false, SECTOR_SIZE) {
+            match self.issue(ATA_IDENTIFY, 0, 0, false, self.dma_pa, SECTOR_SIZE) {
                 Ok(()) => break,
                 Err(e) if attempt < 2 => {
                     attempt += 1;
@@ -815,6 +895,8 @@ impl Port {
             clb_pa: 0,
             ct_pa: 0,
             dma_pa: 0,
+            bounce_pa: 0,
+            bounce_len: 0,
             model: [0; 41],
             serial: [0; 21],
             sectors: 0,
@@ -892,6 +974,20 @@ impl Port {
         p.clb_pa = clb_pa;
         p.ct_pa = ct_pa;
         p.dma_pa = dma_pa;
+        // Prefer a 64 KiB contiguous window; fall back to the single page.
+        let big = pmm::alloc_contig(BOUNCE_PAGES).unwrap_or(0);
+        let big_ok = big != 0 && (s64 || big < 0x1_0000_0000);
+        if big_ok {
+            p.bounce_pa = big;
+            p.bounce_len = BOUNCE_BYTES;
+        } else {
+            if big != 0 {
+                // Cannot be addressed by a 32-bit HBA; hand it back.
+                pmm::free_pages(big, BOUNCE_PAGES);
+            }
+            p.bounce_pa = dma_pa;
+            p.bounce_len = vmm::PAGE_SIZE as usize;
+        }
 
         p.wr(PX_CLB, clb_pa as u32);
         p.wr(PX_CLBU, if s64 { (clb_pa >> 32) as u32 } else { 0 });
@@ -1196,7 +1292,7 @@ pub fn read_port_sector(port: usize, lba: u64, out: &mut [u8]) -> Result<(), Ahc
     read_port_sectors(port, lba, 1, out)
 }
 
-/// Up to one DMA page of sectors in a single AHCI command.
+/// Read a sector run (one command per 64 KiB window) through the DMA path.
 pub fn read_port_sectors(
     port: usize,
     lba: u64,
@@ -1223,6 +1319,16 @@ pub fn write_port_sectors(
     let c = snapshot().ok_or(AhciError::NoController)?;
     let p = c.port(port).ok_or(AhciError::NoDisk)?;
     p.write_sectors_from(lba, count, data)
+}
+
+/// Flush one port's drive write cache.  This is the block layer's `flush()`
+/// primitive for AHCI and therefore the FFS2 commit barrier; before this
+/// existed the block layer reported success without flushing anything.
+pub fn flush_port(port: usize) -> Result<(), AhciError> {
+    let _io = AHCI_IO_LOCK.lock();
+    let c = snapshot().ok_or(AhciError::NoController)?;
+    let p = c.port(port).ok_or(AhciError::NoDisk)?;
+    p.flush_cache()
 }
 
 /// `ahci info`: controller and per-port disk identity.

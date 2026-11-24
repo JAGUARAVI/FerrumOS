@@ -350,7 +350,10 @@ impl Device {
                 ata.read_sectors(lba as u32, count as usize, &mut out[..bytes])
                     .map_err(|_| BlockError::Io)
             }
-            DeviceKind::Ahci { port } if bytes <= crate::vmm::PAGE_SIZE as usize => {
+            DeviceKind::Ahci { port } => {
+                // The AHCI driver issues one command per 64 KiB window with the
+                // caller's buffer as the PRDT source, so a 1 MiB FFS2 run is
+                // 16 commands instead of 2048 per-sector commands.
                 crate::ahci::read_port_sectors(port as usize, lba, count as usize, &mut out[..bytes])
                     .map_err(|_| BlockError::Io)
             }
@@ -359,6 +362,14 @@ impl Device {
                 // one request per 512-byte sector.
                 crate::virtio_blk::read(index as usize, lba, count, &mut out[..bytes])
                     .map_err(map_virtio_blk_error)
+            }
+            DeviceKind::Nvme => {
+                // One NVMe command per contiguous run (bounded by MDTS and the
+                // driver's DMA window) instead of one command and one Vec per
+                // 512-byte sector.  The driver stages the transfer through its
+                // own DMA window, so no per-sector allocation happens here.
+                crate::nvme::read_sectors(lba, count, &mut out[..bytes])
+                    .map_err(|_| BlockError::Io)
             }
             _ => {
                 let mut pos = 0usize;
@@ -409,13 +420,17 @@ impl Device {
                 ata.write_sectors(lba as u32, count as usize, &data[..bytes])
                     .map_err(|_| BlockError::Io)
             }
-            DeviceKind::Ahci { port } if bytes <= crate::vmm::PAGE_SIZE as usize => {
+            DeviceKind::Ahci { port } => {
                 crate::ahci::write_port_sectors(port as usize, lba, count as usize, &data[..bytes])
                     .map_err(|_| BlockError::Io)
             }
             DeviceKind::VirtioBlk { index } => {
                 crate::virtio_blk::write(index as usize, lba, count, &data[..bytes])
                     .map_err(map_virtio_blk_error)
+            }
+            DeviceKind::Nvme => {
+                crate::nvme::write_sectors(lba, count, &data[..bytes])
+                    .map_err(|_| BlockError::Io)
             }
             _ => {
                 let mut pos = 0usize;
@@ -489,7 +504,11 @@ impl Device {
                 .ok_or(BlockError::NoDevice)?;
                 ata.flush().map_err(|_| BlockError::Io)
             }
-            DeviceKind::Ahci { .. } => Ok(()),
+            DeviceKind::Ahci { port } => {
+                // A flush that always succeeds is a durability hole: the FFS2
+                // commit barrier relied on this and got nothing.
+                crate::ahci::flush_port(port as usize).map_err(|_| BlockError::Io)
+            }
             DeviceKind::Nvme => crate::nvme::flush().map_err(|_| BlockError::Io),
             DeviceKind::VirtioBlk { index } => {
                 crate::virtio_blk::flush(index as usize).map_err(map_virtio_blk_error)

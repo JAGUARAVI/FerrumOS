@@ -216,14 +216,31 @@ discard freed blocks (hint, non-fatal)
 * Kernel memory is bounded: item caps are checked while loading, and every
   on-disk key/value/offset/CRC is validated by the shared core before use.
 
-The kernel logs one line per commit, for example:
+The three `flush` calls are the *only* durability barriers.  The block layer
+and every driver (ATA PIO, AHCI, NVMe, virtio-blk) submit a transfer without a
+device cache flush; `flush()` is a separate primitive that ATA maps to
+`FLUSH CACHE (EXT)`, AHCI to `FLUSH CACHE (EXT)`, NVMe to `FLUSH` and
+virtio-blk to `VIRTIO_BLK_T_FLUSH`.  Before this split, ATA flushed after every
+4 KiB transfer and NVMe issued a `FLUSH` per sector, so one commit paid a cache
+round trip per block on top of the three that matter.  AHCI's block-layer
+`flush()` used to return `Ok(())` without issuing anything, which made the
+metadata barrier a no-op; it now issues the real command.
+
+A commit no longer prints a serial line.  At 115200 baud one
+`ffs2: commit gen=...` line costs ~7 ms, i.e. a large fraction of the latency
+it reports, and the write path commits once per mutation.  Per-commit
+telemetry is kept in bounded counters (`COMMIT_COUNT`, `COMMIT_TOTAL_MS`,
+`COMMIT_MAX_MS`, `SLOW_COMMIT_COUNT` in `ffs2_rw/commit.rs`) and only a commit
+that exceeds `SLOW_COMMIT_MS` (250 ms) prints:
 
 ```text
-ffs2: commit gen=10 seq=9 slot=1 +meta=6 -freed=7 free=16108 ms=0
+ffs2: slow commit gen=10 seq=9 +meta=6 -freed=7 free=16108 ms=412
 ```
 
 (`+meta` is newly allocated metadata blocks, `-freed` is the size of the
-deferred-free set realized by this commit, `ms` is TSC-measured.)
+deferred-free set realized by this commit, `ms` is TSC-measured using the PIT
+calibration — under QEMU TCG that calibration is only indicative; use the
+guest `rdtsc` harness in `tests/fs/ffs2_perf_test.py` for A/B numbers.)
 
 The VFS calls one transaction per mutation.  A failed operation before commit
 is discarded by reloading the published state; an I/O failure during commit
@@ -445,6 +462,13 @@ Evidence (2026-11-22, TCG, no KVM):
 * Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
   18/18 checks, including the new short-aligned partial-block regression.
   The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
+* Write-path performance (`tests/fs/ffs2_perf_test.py`, TCG, fresh 96 MiB
+  fixture, idle host): removing the per-write cache flush and the per-commit
+  serial line took a 1-byte write (one metadata commit) from 65.5 ms to
+  17.7 ms (4.9x), a 2048-byte write from 51.5 ms to 16.4 ms (3.2x), a 64 KiB
+  single-transaction write from 74.3 ms to 42.4 ms (1.9x), and a native 64 KiB
+  write (still 32 chunk commits) from 1887 ms to 427 ms (4.5x).  See
+  `docs/PERFORMANCE.md` for the commands and the loaded-host numbers.
 * Kernel bounds: `__kernel_start = 0x01000000`, `__kernel_end = 0x011b2000`,
   `__stack_top = 0x01232000` (2.20 MiB above the base, far below the 64 MiB
   image+stack bound; `kernel.bin` 1,619,408 bytes).
