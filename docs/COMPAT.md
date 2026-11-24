@@ -57,7 +57,8 @@ All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; 
 
 `kernel/src/linux.rs` gives programs whose name contains `firefox` a fixed test
 environment: `LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64`, `HOME=/tmp`,
-`XDG_RUNTIME_DIR=/tmp`, `MOZ_HEADLESS=1`, `LANG=C.UTF-8`,
+`XDG_RUNTIME_DIR=/tmp`, `MOZ_HEADLESS=1` only when the command line contains
+`--headless`, `LANG=C.UTF-8`,
 `FONTCONFIG_FILE=/disk/etc/fonts.conf` and sandbox/GPU/e10s disables.  Other
 programs get the default `LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/
 x86_64-linux-gnu` from the dynamic spawn path.

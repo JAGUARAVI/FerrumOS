@@ -1039,9 +1039,25 @@ unsafe fn interpreter_path(file: &[u8], off: u64, len: u64) -> Result<&'static s
     } else { Err(ENOEXEC) }
 }
 
-fn firefox_env(name: &str) -> &'static [&'static [u8]] {
+fn firefox_env(name: &str, argv: &[&str]) -> &'static [&'static [u8]] {
     if !name.contains("firefox") { return &[]; }
-    const ENV: [&[u8]; 12] = [
+    // The headless harness passes `--headless`; a normal launch must be able
+    // to create a Wayland toplevel, so only the explicit headless form gets
+    // MOZ_HEADLESS.  Callers choose GDK_BACKEND/MOZ_ENABLE_WAYLAND.
+    const NORMAL: [&[u8]; 11] = [
+        b"LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64",
+        b"HOME=/tmp",
+        b"XDG_RUNTIME_DIR=/tmp",
+        b"MOZ_DISABLE_CONTENT_SANDBOX=1",
+        b"MOZ_DISABLE_GPU_SANDBOX=1",
+        b"MOZ_DISABLE_GPU_PROCESS=1",
+        b"MOZ_CRASHREPORTER_DISABLE=1",
+        b"MOZ_FORCE_DISABLE_E10S=1",
+        b"LANG=C.UTF-8",
+        b"PATH=/disk/firefox:/bin",
+        b"FONTCONFIG_FILE=/disk/etc/fonts.conf",
+    ];
+    const HEADLESS: [&[u8]; 12] = [
         b"LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64",
         b"HOME=/tmp",
         b"XDG_RUNTIME_DIR=/tmp",
@@ -1055,7 +1071,7 @@ fn firefox_env(name: &str) -> &'static [&'static [u8]] {
         b"PATH=/disk/firefox:/bin",
         b"FONTCONFIG_FILE=/disk/etc/fonts.conf",
     ];
-    &ENV
+    if argv.iter().any(|a| *a == "--headless") { &HEADLESS } else { &NORMAL }
 }
 
 pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Result<u32, i32> {
@@ -1072,7 +1088,7 @@ pub unsafe fn spawn(file: &[u8], name: &str, argv: &[&str], parent: u32) -> Resu
             for i in 0..argc {
                 argv_buf[i] = if argv.is_empty() { name.as_bytes() } else { argv[i].as_bytes() };
             }
-            return spawn_dynamic_ex(file, name, &ld_path, &argv_buf[..argc], &firefox_env(name), parent);
+            return spawn_dynamic_ex(file, name, &ld_path, &argv_buf[..argc], &firefox_env(name, argv), parent);
         }
     }
 
@@ -11542,6 +11558,20 @@ unsafe fn timerfd_create() -> Option<u8> {
     None
 }
 
+pub(crate) unsafe fn eventfd_release(id: u8) {
+    let i = id as usize;
+    if i < EVENTFD_MAX {
+        EVENTFDS[i] = EventFd { used: false, sema: false, count: 0 };
+    }
+}
+
+pub(crate) unsafe fn timerfd_release(id: u8) {
+    let i = id as usize;
+    if i < TIMERFD_MAX {
+        TIMERFDS[i] = TimerFd { used: false, next: 0, interval: 0, expirations: 0 };
+    }
+}
+
 unsafe fn timerfd_poll(id: u8) -> u64 {
     if (id as usize) >= TIMERFD_MAX || !TIMERFDS[id as usize].used {
         return 0;
@@ -11619,6 +11649,13 @@ unsafe fn epoll_create_obj() -> Option<u8> {
         }
     }
     None
+}
+
+pub(crate) unsafe fn epoll_release(id: u8) {
+    let i = id as usize;
+    if i < EPOLL_MAX {
+        EPOLLS[i] = Epoll::new();
+    }
 }
 
 /// Build a timespec millisecond value from a user pointer.

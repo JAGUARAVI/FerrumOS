@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -551,6 +552,22 @@ static void test_eventfd_epoll(void) {
     }
     CHECK_ERR(syscall(SYS_epoll_ctl_old, 0, 0, 0, 0), ENOSYS,
               "epoll_ctl_old ENOSYS");
+    /* Closed eventfd/timerfd/epoll objects must return their fixed slots. */
+    for (int i = 0; i < 24; i++) {
+        int e = (int)syscall(SYS_eventfd, 0);
+        if (e < 0) { CHECK(0, "eventfd slot reclaim"); break; }
+        close(e);
+    }
+    for (int i = 0; i < 24; i++) {
+        int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+        if (t < 0) { CHECK(0, "timerfd slot reclaim"); break; }
+        close(t);
+    }
+    for (int i = 0; i < 48; i++) {
+        int e = epoll_create1(0);
+        if (e < 0) { CHECK(0, "epoll slot reclaim"); break; }
+        close(e);
+    }
     CHECK_ERR(syscall(SYS_epoll_wait_old, 0, 0, 0, 0), ENOSYS,
               "epoll_wait_old ENOSYS");
     CHECK_ERR(syscall(SYS_lookup_dcookie, 0, 0, 0), ENOSYS,
