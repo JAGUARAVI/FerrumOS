@@ -350,17 +350,48 @@ the host was saturated; the dedicated rerun passed.  SACK/out-of-order
 reassembly, window scaling, TIME_WAIT, zero-copy RX and MSI/offloads remain
 open.
 
+## 2026-11-24 merge consolidation
+
+Merged into `main` in this consolidation (local repository, QEMU TCG only):
+
+| Merge | Commit | Evidence |
+|---|---|---|
+| file/AIO ABI | `59f6bbf7` | `make test-linux` **PASS**; matrix **332 live / 47 ENOSYS**; `FILEABI-OK` and IPC **109/109** |
+| Wayland clipboard | `890f2c3b` | clean merge; branch build PASS; Wayland/desktop/clipboard QEMU gates **pending** |
+| Linux IPC batching | `b9b36bcd` | `make test-linux` **PASS**, IPC **109/109**; getdents64 allocation-free with corrected offset retry |
+| virtio-blk recovery | `c9d3d6c2` | `make test-virtio` **PASS**: blk **53/53**, net **31/31**, BIOS+UEFI |
+| native ABI M2 | `53e6720c` | `make test-abi-perf` **PASS** all thresholds; `make test-nativeabi` **PASS BIOS+UEFI** |
+
+Branches deliberately **not** merged because their content is already in main
+or would regress newer work: `msi-m1`/`drm-m1` (main has newer MSI/IOAPIC and
+DRM render-node code), `zsh-modules`/`bash-plugins`/`shell-heap-fix` (identical
+gates/fix already present), `framedb`/`framedb2`/`framedb3` (frame-DB merge is
+newer; the branch `frame.rs` would remove the `pmm::reserve` metadata
+reservation), `perf-cache` (main’s frame-owner PA lookup and intrusive LRU),
+`ffs2merge` (FFS2-only conversion already landed; only small harness cleanup
+remains), and `browser3`/`firefox`/`firefox2` (FFS1-era `compat/firefox`
+builders would regress main’s FFS2 image path; evidence kept on the branches).
+`fileabi`, `storagefix`, `ata-dma`/`ata-merge` are source branches whose tested
+content is represented by the merge commits above; `ata-dma-merge2` is the
+current isolated ATA merge under test.
+
+Pending: the ATA DMA and compositor-snapping subagents, the Linux ASLR M1
+stream, the current-main Firefox headless page gate, and a final serial G0 run
+(`verify`, `test`, `test-linux`, `test-threads`, `test-fs`, `test-ffs2`,
+`test-pmm`, `test-smp`, `test-net`, `test-wayland`, `test-desktop`, `test-gtk`,
+browser native/TLS/HTTP2). No push or physical-hardware claim is made.
+
 ## Unclaimed gap list
 
 - Firefox/Zen: headless PNG, guest NSS-open, real window, `gfxtest` spawn
   `EOPNOTSUPP`, storage completion; Zen has never run.
-- Linux ABI: **93 ENOSYS** after A127/A130 (matrix **286 live / 221 probe
-  refs / 100 required-headless**).  Caps/keys/seccomp and the admin slice are
-  merged; `fileabi` still covers the file/AIO slice.  Highest-value missing
-  families now are BPF/perf/userfaultfd/pkey/Landlock/fanotify/ptrace,
-  mount-construction fds and memfd_secret/mseal.
-- FFS2: quotas, LSM labels, >2048-byte xattrs, fsck repair, writable
-  snapshots/rollback; FFS1 removal is still a branch.
+- Linux ABI: **47 ENOSYS** after the file/AIO and IPC merges (matrix
+  **332 live / 276 direct-probe refs / 100 required-headless**).
+  Caps/keys/seccomp, admin/time/mount and the file/AIO slice are merged.
+  Highest-value missing families now are BPF/perf/userfaultfd/pkey/Landlock/
+  fanotify/ptrace, mount-construction fds and memfd_secret/mseal.
+- FFS2: quotas, LSM labels, >2048-byte xattrs, kernel fsck repair/orphan
+  cleanup, writable snapshots/rollback and reflink.
 - Networking: DHCPv6/RDNSS, fragmentation/reassembly, MLD, IPv4-mapped
   dual-stack, netlink configuration, WiFi.
 - Desktop: X11/XWayland, GBM/EGL/GLES/Vulkan, clipboard UI, IME/accessibility,
