@@ -306,11 +306,24 @@ def hostfs() -> str:
     return path
 
 
+def ffs2_read() -> str | None:
+    """The FFS2 reader for the shipped /disk format.
+
+    hostfs is the FFS1 reader; the Firefox image and the default /disk are
+    FFS2, so a hostfs-only extractor silently misses every file.  Keep this
+    optional so FFS1 fixtures still use the hostfs fallback.
+    """
+    path = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
+    return path if os.path.exists(path) else None
+
+
 def extract_guest(image: str, guest: str, outdir: str) -> str | None:
     """Extract one guest file; return the host path or None if absent.
 
     hostfs addresses the FFS2 image root, not the guest mount point, so
     strip the kernel's `/disk` prefix when callers pass a mounted path.
+    The shipped `/disk` is FFS2, so try `ffs2-read` before the FFS1 hostfs
+    fallback; a failure on non-FFS2 media simply falls through.
     """
     fs = os.path.join(outdir, "fs.img")
     if not os.path.exists(fs):
@@ -321,7 +334,15 @@ def extract_guest(image: str, guest: str, outdir: str) -> str | None:
     candidates = [guest]
     if guest.startswith("/disk/"):
         candidates.append(guest[len("/disk"):])
+    reader = ffs2_read()
     for path in candidates:
+        if reader:
+            r = subprocess.run([reader, "--image", fs, "cat", path],
+                               capture_output=True)
+            if r.returncode == 0:
+                with open(dest, "wb") as f:
+                    f.write(r.stdout)
+                return dest
         r = subprocess.run([hostfs(), "--image", fs, "--get", path, dest],
                            capture_output=True, text=True)
         if r.returncode == 0 and os.path.exists(dest):
