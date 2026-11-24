@@ -17,7 +17,7 @@ use crate::png;
 use crate::util::{eq_ci, trim};
 
 pub const MAX_IMAGES: usize = 8;
-pub const ARENA_BYTES: usize = 16 * 1024 * 1024;
+pub const ARENA_BYTES: usize = 8 * 1024 * 1024;
 pub const FETCH_BYTES: usize = png::MAX_COMPRESSED + 4096;
 const NODE_TABLE: usize = 1024;
 

@@ -462,7 +462,7 @@ class Session:
                 )
                 nic = f"user,model=e1000,host=10.0.2.254,{fw}"
             else:
-                nic = "user,model=e1000,host=10.0.2.254"
+                nic = "user,model=e1000"
             cmd += ["-nic", nic]
         else:
             cmd += ["-nic", "none"]

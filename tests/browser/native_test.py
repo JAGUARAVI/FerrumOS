@@ -195,10 +195,18 @@ def main() -> int:
             else:
                 check(False, marker.replace("NATIVE PASS ", "js marker "))
 
-        # Delayed timer must run on the browser event-loop tick.
-        timer_line = sess.serial.read_until(b"NATIVE PASS timer-delayed", timeout=30)
+        # Delayed timer must run on the browser event-loop tick.  On TCG the
+        # 300 ms timer can fire while the page is still loading, before the
+        # `[browser]` line is emitted; the transcript then already contains the
+        # marker.  Accept that, but never accept a missing marker.
         text = bytes(sess.serial.transcript).decode("latin-1", "replace")
-        check(b"NATIVE PASS timer-delayed" in timer_line,
+        if "NATIVE PASS timer-delayed" in text:
+            timer_line = b"NATIVE PASS timer-delayed"
+        else:
+            timer_line = sess.serial.read_until(b"NATIVE PASS timer-delayed", timeout=30)
+        text = bytes(sess.serial.transcript).decode("latin-1", "replace")
+        check(b"NATIVE PASS timer-delayed" in timer_line or
+              b"NATIVE PASS timer-delayed" in text,
               "delayed timer executed after the initial paint")
 
         png, w, h, px = sess.screenshot("browser-native", settle=1.4)

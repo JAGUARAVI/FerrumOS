@@ -64,6 +64,7 @@ TLS_SRCS    := third_party/tls/build.sh third_party/tls/Cargo.toml \
                third_party/tls/ferrum-heap/Cargo.toml
 BOA_SRCS    := $(shell find third_party/boa/boa third_party/boa/std -type f \( -name '*.rs' -o -name 'Cargo.toml' \) | LC_ALL=C sort)
 JS_ELF      := $(BUILD)/diskbin/js
+BROWSER_BOA_ELF := $(BUILD)/diskbin/browser-boa
 WAYLAND_STAMP := $(BUILD)/.wayland-stamp
 WAYLAND_ELF := $(BUILD)/diskbin/wayland
 WL_CLIENT_ELF := $(BUILD)/diskbin/wl_shm_client
@@ -165,6 +166,9 @@ $(USER_STAMP): $(USER_SRCS) $(BOA_STAMP) $(TLS_STAMP)
 $(JS_ELF): $(USER_STAMP)
 	@test -f $@
 
+$(BROWSER_BOA_ELF): $(USER_STAMP)
+	@test -f $@
+
 $(INITRD): $(USER_STAMP) tools/mkinitrd.py
 	@mkdir -p $(BUILD)
 	@python3 tools/mkinitrd.py -o $@
@@ -225,13 +229,14 @@ $(FFS2_TOOLS_STAMP): $(wildcard ffs2/core/src/*.rs) $(wildcard ffs2/mkfs/src/*.r
 	@cargo build --release --manifest-path ffs2/Cargo.toml
 	@touch $@
 
-$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) \
+$(FFS2_IMG): tools/mkffs2.py $(FFS2_TOOLS_STAMP) $(JS_ELF) $(BROWSER_BOA_ELF) \
              $(SYSTEM_FONT_FILES) $(SYSTEM_FONT_LICENSES) \
              system/fonts/fonts.conf system/fonts/README.md
 	@mkdir -p $(BUILD)
-	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + system fonts"
+	@echo "[5b/7] FerrumFS2 image ($(FS_MB) MiB) + /disk/bin/js + browser-boa + system fonts"
 	@python3 tools/mkffs2.py --out $@ --size-mb $(FS_MB) --label FERRUM \
 	    --put $(JS_ELF) /bin/js \
+	    --put $(BROWSER_BOA_ELF) /bin/browser-boa \
 	    --put system/fonts/fonts.conf /etc/fonts/fonts.conf \
 	    --put system/fonts/README.md /fonts/README.md \
 	    $(foreach f,$(SYSTEM_FONT_FILES),--put $(f) /fonts/$(notdir $(f))) \
@@ -520,6 +525,13 @@ test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
 
+# Native browser as an external xdg_toplevel launched from the desktop
+# launcher: wl_shm map/configure/resize, pointer/keyboard/wheel input, close
+# and child reap.  QMP pixels are required; a log-only map is not evidence.
+test-browser-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(USER_STAMP) $(HOSTFS_BIN)
+	@echo "== native browser Wayland toplevel from the desktop (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/desktop/browser_test.py
+
 # Bounded Wayland text clipboard M1: two-client ownership handoff/cancellation,
 # native desktop Notes Ctrl+A/C/V through the compositor, and independent
 # Linux-ABI readers/owners against the native compositor.
@@ -717,6 +729,13 @@ test-browser-tls: $(BIOS_IMG)
 test-browser-native: test-browser-native-abi $(BIOS_IMG) hostfs
 	@echo "== native browser engine DOM/HTML/CSS/JS suite (BIOS, i440fx, TCG)"
 	@set -eu; python3 tests/browser/native_test.py
+
+# Boa-linked browser variant staged at /disk/bin/browser-boa: same 71-check
+# page as test-browser-native, but page scripts run through the no_std Boa
+# engine and its native DOM bridge.  Static native ABI only.
+test-browser-boa: $(BIOS_IMG) $(USER_STAMP) hostfs
+	@echo "== Boa page scripting in the native browser (BIOS, i440fx, TCG)"
+	@set -eu; python3 tests/browser/boa_test.py
 
 test-browser-native-abi: $(USER_STAMP)
 	@echo "== native browser ABI guard (host-only)"
