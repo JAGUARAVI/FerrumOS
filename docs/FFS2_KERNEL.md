@@ -217,7 +217,7 @@ discard freed blocks (hint, non-fatal)
   on-disk key/value/offset/CRC is validated by the shared core before use.
 
 The three `flush` calls are the *only* durability barriers.  The block layer
-and every driver (ATA PIO, AHCI, NVMe, virtio-blk) submit a transfer without a
+and every driver (ATA DMA/PIO, AHCI, NVMe, virtio-blk) submit a transfer without a
 device cache flush; `flush()` is a separate primitive that ATA maps to
 `FLUSH CACHE (EXT)`, AHCI to `FLUSH CACHE (EXT)`, NVMe to `FLUSH` and
 virtio-blk to `VIRTIO_BLK_T_FLUSH`.  Before this split, ATA flushed after every

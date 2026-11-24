@@ -644,7 +644,7 @@ based; there are no wait queues per pipe.
 | VGA text | `console.rs` | fallback when no linear framebuffer |
 | Framebuffer | `console.rs` | 32-bpp, channel masks, 8x16 font, ANSI subset |
 | ACPI | `acpi.rs` | RSDP/XSDT/FADT/MADT/DSDT, S5 poweroff, reset |
-| ATA PIO | `ata.rs` | primary/secondary IDE, LBA28/LBA48 identify; block layer scans MBR and GPT |
+| ATA DMA/PIO | `ata.rs` | primary/secondary IDE, LBA28/LBA48 identify, bus-master READ/WRITE DMA with bounded PIO fallback; block layer scans MBR and GPT |
 | PCI | `pci.rs` | config-space enumeration, BAR sizing, e1000 probe |
 | e1000 | `e1000.rs` | poll-mode legacy descriptors, EEPROM MAC, link |
 | IPv4/IPv6 | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client/server, socket table; IPv6 `::1` ICMPv6/UDP/TCP with extension-header validation, no external IPv6 |

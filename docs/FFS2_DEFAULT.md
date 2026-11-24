@@ -79,8 +79,9 @@ then calls `vfs::write_node_at_result`.  For FFS2 that dispatches directly to
 2. allocates one physical run for the new data (falling back to per-block
    allocation when the free tree cannot satisfy a run);
 3. writes the interior full data blocks as one device-level
-   `write_block_range` run (one ATA PIO transfer per up-to-128-sector chunk,
-   not one command per 4 KiB block), writes at most two partial edge blocks
+   `write_block_range` run (one ATA transfer per up-to-128-sector chunk --
+   bus-master DMA when available, PIO otherwise -- not one command per 4 KiB
+   block), writes at most two partial edge blocks
    separately, and updates the checksum tree;
 4. inserts/merges extents;
 5. commits one COW metadata transaction (data barrier, metadata barrier,

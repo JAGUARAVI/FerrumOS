@@ -228,9 +228,13 @@ run in the measured session.
 
 The default kernel is exercised by `make test-fs`, `make test-ffs2` and
 `make test-largefile`, all of which boot `-M pc` with `if=ide` disks and mount
-FerrumFS/FFS2/FAT32 through the ATA driver.  `make test-bios`/`make test-uefi`
-use q35, where the disk is attached to AHCI; those gates cover boot integrity,
-not this driver.
+FFS2/FAT32 through the ATA driver.  On the merged tree (2026-11-24)
+`test-fs` returned 0, `test-ffs2` passed the read-only 7/7, RW/crash 17/17,
+xattr/ACL 9/9 and snapshot 53/53 groups, and the 300 MiB `test-largefile`
+write/read/fsync plus snapshot COW, reboot persistence and delete passed with
+`fsck.ffs2` clean at every host check.  `make test-bios` passed 36/36 on the
+same tree.  `make test-bios`/`make test-uefi` use q35, where the disk is
+attached to AHCI; those gates cover boot integrity, not this driver.
 
 ## Non-claims
 

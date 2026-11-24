@@ -222,9 +222,9 @@ box, plus a dock and a top bar showing live RAM, CPU and the clock.
 
 ## Storage, network, power
 
-* **Storage:** the kernel has an ATA PIO block driver and mounts a FerrumFS
-  partition at `/disk` when the firmware exposes the disk through legacy IDE
-  ports. Native AHCI and NVMe drivers are now present and tested for
+* **Storage:** the kernel has an ATA block driver (bus-master READ/WRITE
+  DMA with a bounded PIO fallback) and mounts a FerrumFS2 partition at
+  `/disk` when the firmware exposes the disk through legacy IDE ports. Native AHCI and NVMe drivers are now present and tested for
   IDENTIFY/read/write and 48/64-bit LBA, but they are exposed through the
   `ahci`/`nvme` shell commands and are **not** mounted as `/disk` yet. On a
   real NVMe laptop, `/disk` may still be absent; use `nvme info` /
@@ -257,7 +257,7 @@ box, plus a dock and a top bar showing live RAM, CPU and the clock.
 | EHCI USB 2 / UHCI USB 1.1 | none | not implemented |
 | USB mass storage | none | not implemented |
 | I²C HID touchpad/keyboard | none | not implemented; needs ACPI I²C/GPIO enumeration |
-| ATA PIO disk | `ata.rs` | working on legacy IDE ports |
+| ATA DMA/PIO disk | `ata.rs` | working on legacy IDE ports; bus-master DMA with PIO fallback |
 | AHCI SATA | `ahci.rs` | working — polled IDENTIFY/read/write, `ahci` shell command |
 | NVMe SSD | `nvme.rs` | working — polled admin/I-O queues, `nvme` shell command |
 | Intel e1000 NIC | `e1000.rs` | working |
