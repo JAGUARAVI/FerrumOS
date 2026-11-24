@@ -398,6 +398,13 @@ test-linux: $(BIOS_IMG) ffs2-tools
 	@echo "== Linux IPC test (AF_UNIX / memfd / PTY / poll)"
 	@set -eu; python3 tests/linux/ipc_test.py
 
+# Focused repeated-read A/B for the RAM-derived page-cache bound.  The same
+# static probe runs on this kernel and (via --kernel/--fs) a baseline kernel
+# with the old fixed 32 MiB cache; pass-2 misses and wall time are printed.
+test-pagecache-bench: $(BIOS_IMG) ffs2-tools $(HOSTFS_BIN)
+	@echo "== page-cache repeated-read benchmark (BIOS, TCG)"
+	@set -eu; python3 tests/linux/pagecache_bench.py --expect retained
+
 # ASLR M1: five independent execs per probe shape, plus personality
 # ADDR_NO_RANDOMIZE execs that must pin the layout.  Separate from
 # test-linux because it injects host ld.so/libc into a scratch FFS2 image.

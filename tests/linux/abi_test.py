@@ -551,9 +551,12 @@ def main() -> int:
         )
 
         # Dedicated writable FFS2 volume for the page-cache probe (ata0s).
+        # The runtime cache is RAM-derived (up to 128 MiB), so the eviction
+        # file is capacity + 16 MiB and the bench file is 96 MiB; 512 MiB
+        # leaves room for both plus the 64 MiB mapping fixture.
         pagecache_img = os.path.join(work, "pagecache-ffs2.img")
         subprocess.run(
-            [build_ffs2_mkfs(), "--size-mb", "128", "--label", "PCACHE",
+            [build_ffs2_mkfs(), "--size-mb", "512", "--label", "PCACHE",
              "--out", pagecache_img],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
@@ -728,8 +731,8 @@ def main() -> int:
             out_pc = q.read_until(rb"ferrum:/# ", 3600)
             transcript.append(out_pc)
             for marker in (
-                b"PC-LAZY-OK", b"PC-MINCORE-OK", b"PC-SHARE-OK",
-                b"PC-COW-OK", b"PC-DONTNEED-OK", b"PC-EOF-OK",
+                b"PC-CAPACITY-OK", b"PC-LAZY-OK", b"PC-MINCORE-OK",
+                b"PC-SHARE-OK", b"PC-COW-OK", b"PC-DONTNEED-OK", b"PC-EOF-OK",
                 b"PC-FORK-OK", b"PC-TRUNC-OK", b"PC-SHARED-WRITE-OK",
                 b"PC-EVICT-OK", b"PC-RELOAD-OK", b"PC-PHASE1-OK",
             ):

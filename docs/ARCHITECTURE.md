@@ -156,7 +156,7 @@ Current build facts from the linked ELF:
 __kernel_start = 0x01000000
 __kernel_end   = 0x01ca8000
 __stack_top    = 0x01d28000
-build/kernel.bin = 12,031,216 bytes
+build/kernel.bin = 12,489,984 bytes
 ```
 
 The image, BSS, and 512 KiB boot stack occupy 13.16 MiB of the 64 MiB growth
@@ -531,7 +531,7 @@ images remain fixed. See [SECURITY.md](SECURITY.md) and [LINUX_ABI.md](LINUX_ABI
 
 Native anonymous mappings and stacks are eager zeroed pages
 (`user::map_range`). Linux anonymous mappings are demand-paged; file-backed
-mappings use the bounded 32 MiB page cache. See [MEMORY.md](MEMORY.md) and
+mappings use the bounded RAM-derived 32–128 MiB page cache. See [MEMORY.md](MEMORY.md) and
 [LINUX_ABI.md](LINUX_ABI.md).
 
 Evidence: `kernel/src/user.rs` (`USER_*`, `new_address_space`,

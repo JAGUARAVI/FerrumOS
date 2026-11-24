@@ -5,9 +5,12 @@
  *   linux /disk/bin/pagecache-probe /mnt/pc phase1
  *   (harness: umount /mnt/pc; mount ffs2 ata0s /mnt/pc)
  *   linux /disk/bin/pagecache-probe /mnt/pc phase2
+ *   linux /disk/bin/pagecache-probe bench /mnt/pc 96 3
  *
  * Phase 1 proves with PMM free-byte counts from sysinfo(2) and the kernel's
  * /proc/pagecache counters that:
+ *   - the runtime capacity is RAM-derived, between the 32 MiB floor and the
+ *     128 MiB ceiling (never the old hard-coded 8192 pages);
  *   - a 64 MiB file mapping is a reservation, not a 64 MiB eager copy;
  *   - two private read-only mappings share one cache page per file page;
  *   - a private write COWs and never mutates the cache page;
@@ -15,9 +18,11 @@
  *   - pages beyond EOF read as zero;
  *   - fork + COW over cache pages leaks neither pages nor cache references;
  *   - truncate invalidates pages at/after the new EOF;
- *   - a sequential read larger than the 32 MiB cache evicts clean pages and
- *     a later read re-fills the correct on-disk bytes;
- *   - the cache never exceeds its fixed capacity.
+ *   - a sequential read of (runtime capacity + 16 MiB) unique file pages
+ *     evicts clean pages, the cache never exceeds the reported capacity, and
+ *     a later read of an evicted page misses and re-fills the on-disk bytes;
+ *   - repeated reads of a working set that fits the runtime capacity but not
+ *     the old fixed 32 MiB cache are measured in `bench` mode.
  * Phase 2 runs after unmount + remount and proves the new mount generation
  * does not serve phase 1's cached file/inode pages.
  */
@@ -31,14 +36,28 @@
 #include <sys/mman.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PAGE 4096UL
 #define MIB (1024UL * 1024UL)
 #define FILE_LEN (64UL * MIB)
-/* Just over the kernel's 32 MiB cache, so eviction is forced without making
- * the TCG run unnecessarily long. */
-#define EVICT_LEN (34UL * MIB)
+/* The kernel clamps its RAM-derived capacity to these page counts.  Keep the
+ * constants in sync with kernel/src/vfs.rs: a mismatch is a probe failure,
+ * not a silent assumption. */
+#define PC_MIN_CAPACITY_PAGES 8192ULL
+#define PC_MAX_CAPACITY_PAGES 32768ULL
+/* Read past the reported capacity, so eviction is forced even at 128 MiB
+ * without making the sparse TCG scan longer than necessary. */
+#define EVICT_EXTRA (16UL * MIB)
+#define BENCH_DEFAULT_MIB 96
+#define BENCH_PASSES 3
+/* Random-phase size: 16384 4 KiB reads over the 96 MiB file touch ~64 MiB of
+ * unique pages.  With readahead disabled this is a direct page-cache
+ * hit/miss measurement: a 32 MiB baseline cache holds about half of that
+ * working set, while the runtime 128 MiB bound holds all of it. */
+#define BENCH_RAND_READS 16384
+#define BENCH_RAND_PASSES 3
 
 struct pc_stats {
     unsigned long long capacity_pages;
@@ -55,6 +74,10 @@ struct pc_stats {
     unsigned long long write_errors;
 };
 
+/* Bounded scan/bench buffer: 64 KiB keeps the 136 MiB pressure scan to a few
+ * thousand pread calls instead of 35 thousand 4 KiB round trips. */
+static unsigned char scan_buf[64 * 1024];
+
 static int fail(const char *what, long v)
 {
     printf("PC-FAIL %s (%ld, errno=%d)\n", what, v, errno);
@@ -68,6 +91,14 @@ static unsigned long long free_bytes(void)
     if (sysinfo(&si) != 0)
         return 0;
     return (unsigned long long)si.freeram * (si.mem_unit ? si.mem_unit : 1);
+}
+
+static unsigned long long total_ram_bytes(void)
+{
+    struct sysinfo si;
+    if (sysinfo(&si) != 0)
+        return 0;
+    return (unsigned long long)si.totalram * (si.mem_unit ? si.mem_unit : 1);
 }
 
 static int pc_read(struct pc_stats *s)
@@ -99,6 +130,49 @@ static ssize_t write_at(int fd, const void *buf, size_t len, off_t off)
     if (lseek(fd, off, SEEK_SET) != off)
         return -1;
     return write(fd, buf, len);
+}
+
+/* Validate the RAM-derived bound without assuming the exact usable-RAM
+ * figure firmware leaves behind.  The kernel computes
+ *
+ *   clamp(usable_ram_pages / 8, 8192, 32768)
+ *
+ * and usable RAM is at most sysinfo.totalram and, for these guests, within a
+ * few MiB of it.  A 2 GiB guest therefore reports the 32768-page ceiling and
+ * a 1 GiB guest reports roughly 1/8 of RAM, never the old literal 8192. */
+static int check_capacity(const struct pc_stats *s)
+{
+    unsigned long long total_pages = total_ram_bytes() / PAGE;
+    unsigned long long cap = s->capacity_pages;
+    if (cap < PC_MIN_CAPACITY_PAGES || cap > PC_MAX_CAPACITY_PAGES)
+        return fail("capacity outside 32..128 MiB", (long)cap);
+    if (total_pages == 0)
+        return fail("sysinfo totalram", 0);
+    if (cap == PC_MAX_CAPACITY_PAGES) {
+        /* The ceiling is selected when RAM/8 reaches it (a 1 GiB guest has
+         * ~262111 usable pages, just under 32768*8, so allow 8 MiB). */
+        if (total_pages + 2048 < cap * 8)
+            return fail("128 MiB cap on too little RAM",
+                        (long)(total_pages / 1024));
+    } else if (cap > PC_MIN_CAPACITY_PAGES) {
+        /* RAM/8 selected the bound: allow 8 MiB for firmware/reserved holes. */
+        if (cap * 8 > total_pages + 2048)
+            return fail("capacity exceeds installed RAM/8",
+                        (long)(cap * 8 - total_pages));
+        if (cap * 8 + 2048 < total_pages)
+            return fail("capacity ignored installed RAM",
+                        (long)(total_pages - cap * 8));
+    } else {
+        /* Floor selected: this must be a small guest, not a hard-coded 8192
+         * on a machine that could afford more. */
+        if (total_pages > (PC_MIN_CAPACITY_PAGES + 2048) * 8)
+            return fail("32 MiB floor on a large-RAM guest",
+                        (long)(total_pages / 1024));
+    }
+    printf("PC-CAPACITY-OK capacity=%llu totalram_pages=%llu min=%llu max=%llu\n",
+           cap, total_pages, PC_MIN_CAPACITY_PAGES, PC_MAX_CAPACITY_PAGES);
+    fflush(stdout);
+    return 0;
 }
 
 static int make_file(const char *path, unsigned long long size)
@@ -152,6 +226,8 @@ static int phase1(const char *dir)
     clean_fixtures(dir);
     if (pc_read(&base) != 0)
         return fail("proc pagecache", 0);
+    if (check_capacity(&base) != 0)
+        return 1;
 
     int fd = make_file(main_path, FILE_LEN);
     if (fd < 0)
@@ -200,10 +276,10 @@ static int phase1(const char *dir)
         return fail("touched pages cost too much", (long)touch_drop);
     if (pc_read(&st) != 0)
         return fail("stats after touch", 0);
-    if (st.resident_pages < 4 || st.capacity_pages != 8192)
+    if (st.resident_pages < 4)
         return fail("unexpected cache shape", (long)st.resident_pages);
-    printf("PC-LAZY-OK map_drop=%llu touch_drop=%llu cache_pages=%llu\n",
-           map_drop, touch_drop, st.resident_pages);
+    printf("PC-LAZY-OK map_drop=%llu touch_drop=%llu cache_pages=%llu capacity=%llu\n",
+           map_drop, touch_drop, st.resident_pages, st.capacity_pages);
     fflush(stdout);
 
     if (mincore_resident(p, 8 * PAGE) != 2)
@@ -385,13 +461,34 @@ static int phase1(const char *dir)
         return fail("munmap MAP_SHARED", -1);
 
     /* ---- eviction under pressure, then reload from disk ---- */
+    /* Drop the earlier mappings first: their PTE references would otherwise
+     * protect pages (including page 0) from the clean-LRU reclaim this phase
+     * is meant to exercise. */
+    if (munmap(p, FILE_LEN) != 0 || munmap(q, 8 * PAGE) != 0)
+        return fail("munmap before eviction", -1);
     if (pc_read(&st) != 0)
         return fail("stats before eviction", 0);
     unsigned long long ev_before = st.evictions;
     unsigned long long free_before = free_bytes();
-    unsigned long long off = PAGE;
-    while (off < 1 * MIB + EVICT_LEN) {
-        ssize_t n = pread(fd, buf, sizeof(buf), (off_t)off);
+    /* Read runtime-capacity + 16 MiB unique sparse pages.  FFS2 hole reads
+     * still allocate and fill a cache page, so this forces the cache to its
+     * exact bound independent of how much data is physically on disk. */
+    unsigned long long evict_len = st.capacity_pages * PAGE + EVICT_EXTRA;
+    char big_path[512];
+    snprintf(big_path, sizeof(big_path), "%s/pcbig", dir);
+    int bfd = make_file(big_path, evict_len);
+    if (bfd < 0)
+        return fail("create capacity+16 MiB file", 0);
+    memset(buf, 'E', sizeof(buf));
+    if (write_at(bfd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf))
+        return fail("write evict page0", 0);
+    memset(buf, 'F', sizeof(buf));
+    if (write_at(bfd, buf, sizeof(buf), (off_t)(evict_len - PAGE)) !=
+        (ssize_t)sizeof(buf))
+        return fail("write evict last page", 0);
+    unsigned long long off = 0;
+    while (off < evict_len) {
+        ssize_t n = pread(bfd, scan_buf, sizeof(scan_buf), (off_t)off);
         if (n <= 0)
             return fail("sequential pread", (long)n);
         off += (unsigned long long)n;
@@ -406,9 +503,9 @@ static int phase1(const char *dir)
         return fail("cache did not fill to capacity", (long)after.resident_pages);
     unsigned long long free_after = free_bytes();
     printf("PC-EVICT-OK resident=%llu capacity=%llu evictions=%llu "
-           "free_before=%llu free_after=%llu\n",
+           "evict_len=%llu free_before=%llu free_after=%llu\n",
            after.resident_pages, after.capacity_pages, after.evictions,
-           free_before, free_after);
+           evict_len, free_before, free_after);
     fflush(stdout);
 
     unsigned long long misses_before = after.misses;
@@ -425,6 +522,11 @@ static int phase1(const char *dir)
         return fail("reload 2 MiB", -1);
     if (buf[0] != 'D')
         return fail("reload 2 MiB from disk", buf[0]);
+    memset(buf, 0, sizeof(buf));
+    if (pread(bfd, buf, sizeof(buf), 0) != (ssize_t)sizeof(buf))
+        return fail("reload evict page0", -1);
+    if (buf[0] != 'E')
+        return fail("reload evict page0 content", buf[0]);
     struct pc_stats reload;
     if (pc_read(&reload) != 0)
         return fail("stats after reload", 0);
@@ -433,9 +535,10 @@ static int phase1(const char *dir)
                     (long)(reload.misses - misses_before));
     printf("PC-RELOAD-OK misses_delta=%llu\n", reload.misses - misses_before);
     fflush(stdout);
+    close(bfd);
+    if (unlink(big_path) != 0)
+        return fail("unlink evict file", -1);
 
-    if (munmap(p, FILE_LEN) != 0 || munmap(q, 8 * PAGE) != 0)
-        return fail("munmap main", -1);
     close(fd);
     if (unlink(main_path) != 0)
         return fail("unlink main", -1);
@@ -499,11 +602,209 @@ static int phase2(const char *dir)
     return 0;
 }
 
+static unsigned long long now_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (unsigned long long)ts.tv_sec * 1000ULL +
+           (unsigned long long)ts.tv_nsec / 1000000ULL;
+}
+
+static int pread_full(int fd, void *buf, size_t len, off_t off)
+{
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = pread(fd, (char *)buf + done, len - done, off + (off_t)done);
+        if (n <= 0)
+            return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
+/* Repeated sequential reads of a working set that fits the RAM-derived cache
+ * but not the old fixed 32 MiB cache.  The same binary is run against the
+ * baseline kernel (8192 pages) and this branch; pass 1 is cold in both, and
+ * pass 2/3 report the misses and wall time the larger bound actually bought.
+ *
+ * The file is written once with 8 MiB chunks whose first byte identifies the
+ * chunk, so every read is checked without an O(size) checksum that would hide
+ * the disk saving on this TCG guest. */
+static unsigned long long xorshift64(unsigned long long *state)
+{
+    unsigned long long x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static int bench(const char *dir, unsigned long long size_mib, int passes)
+{
+    if (size_mib < 8 || size_mib > 256)
+        return fail("bench size outside 8..256 MiB", (long)size_mib);
+    if (passes < 2 || passes > 8)
+        return fail("bench passes outside 2..8", passes);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pcbench", dir);
+    struct pc_stats st;
+    if (pc_read(&st) != 0)
+        return fail("proc pagecache", 0);
+
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0)
+        return fail("bench create", 0);
+    unsigned long long size = size_mib * MIB;
+    if (ftruncate(fd, (off_t)size) != 0)
+        return fail("bench ftruncate", -1);
+
+    unsigned char *fill = malloc(8 * MIB);
+    if (!fill)
+        return fail("bench malloc", 0);
+    unsigned long long fill_ms = now_ms();
+    for (unsigned long long off = 0; off < size; off += 8 * MIB) {
+        unsigned long long chunk = off / (8 * MIB);
+        memset(fill, (unsigned char)(chunk * 37 + 11), 8 * MIB);
+        if (write_at(fd, fill, 8 * MIB, (off_t)off) != (ssize_t)(8 * MIB))
+            return fail("bench fill write", (long)chunk);
+    }
+    free(fill);
+    if (fsync(fd) != 0)
+        return fail("bench fsync", -1);
+    fill_ms = now_ms() - fill_ms;
+    printf("PC-BENCH-CAPACITY capacity=%llu size_mib=%llu passes=%d fill_ms=%llu\n",
+           st.capacity_pages, size_mib, passes, fill_ms);
+    fflush(stdout);
+
+    unsigned long long first_misses = 0, last_misses = 0, first_ms = 0, last_ms = 0;
+    unsigned long long first_ra = 0, last_ra = 0;
+    for (int pass = 1; pass <= passes; pass++) {
+        struct pc_stats before, after;
+        if (pc_read(&before) != 0)
+            return fail("bench stats before", pass);
+        unsigned long long t0 = now_ms();
+        for (unsigned long long off = 0; off < size; off += sizeof(scan_buf)) {
+            if (pread_full(fd, scan_buf, sizeof(scan_buf), (off_t)off) != 0)
+                return fail("bench pread", (long)(off / MIB));
+            unsigned char want =
+                (unsigned char)((off / (8 * MIB)) * 37 + 11);
+            if (scan_buf[0] != want ||
+                scan_buf[sizeof(scan_buf) - 1] != want)
+                return fail("bench data mismatch", (long)(off / MIB));
+        }
+        unsigned long long ms = now_ms() - t0;
+        if (pc_read(&after) != 0)
+            return fail("bench stats after", pass);
+        unsigned long long hits = after.hits - before.hits;
+        unsigned long long misses = after.misses - before.misses;
+        unsigned long long ra = after.readahead - before.readahead;
+        unsigned long long ev = after.evictions - before.evictions;
+        unsigned long long rate_x10 = ms ? (size_mib * 10000ULL) / ms : 0;
+        printf("PC-BENCH-PASS pass=%d ms=%llu mib_s=%llu.%llu hits=%llu "
+               "misses=%llu readahead=%llu evictions=%llu resident=%llu\n",
+               pass, ms, rate_x10 / 10, rate_x10 % 10, hits, misses, ra,
+               ev, after.resident_pages);
+        fflush(stdout);
+        if (pass == 1) {
+            first_misses = misses;
+            first_ms = ms;
+            first_ra = ra;
+        }
+        last_misses = misses;
+        last_ms = ms;
+        last_ra = ra;
+    }
+
+    /* ---- random 4 KiB reads with readahead disabled ---- */
+    /* Drop the sequential working set first: fadvise DONTNEED is bounded to
+     * 8192 pages per call, so walk the file in 32 MiB windows. */
+    for (unsigned long long off = 0; off < size; off += 32 * MIB) {
+        unsigned long long len = size - off;
+        if (len > 32 * MIB)
+            len = 32 * MIB;
+        if (posix_fadvise(fd, (off_t)off, (off_t)len,
+                          POSIX_FADV_DONTNEED) != 0)
+            return fail("bench fadvise dontneed", (long)(off / MIB));
+    }
+    if (posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM) != 0)
+        return fail("bench fadvise random", -1);
+    unsigned long long file_pages = size / PAGE;
+    unsigned long long rfirst_misses = 0, rlast_misses = 0;
+    unsigned long long rfirst_ra = 0, rlast_ra = 0;
+    unsigned long long rfirst_ms = 0, rlast_ms = 0;
+    for (int pass = 1; pass <= BENCH_RAND_PASSES; pass++) {
+        struct pc_stats before, after;
+        if (pc_read(&before) != 0)
+            return fail("bench random stats before", pass);
+        unsigned long long rng = 0x9E3779B97F4A7C15ULL;
+        unsigned long long t0 = now_ms();
+        for (int i = 0; i < BENCH_RAND_READS; i++) {
+            off_t off = (off_t)((xorshift64(&rng) % file_pages) * PAGE);
+            if (pread_full(fd, scan_buf, PAGE, off) != 0)
+                return fail("bench random pread", (long)i);
+            unsigned char want =
+                (unsigned char)((off / (off_t)(8 * MIB)) * 37 + 11);
+            if (scan_buf[0] != want || scan_buf[PAGE - 1] != want)
+                return fail("random data mismatch", (long)i);
+        }
+        unsigned long long ms = now_ms() - t0;
+        if (pc_read(&after) != 0)
+            return fail("bench random stats after", pass);
+        unsigned long long hits = after.hits - before.hits;
+        unsigned long long misses = after.misses - before.misses;
+        unsigned long long ra = after.readahead - before.readahead;
+        printf("PC-BENCH-RAND-PASS pass=%d ms=%llu reads=%d hits=%llu "
+               "misses=%llu readahead=%llu\n",
+               pass, ms, BENCH_RAND_READS, hits, misses, ra);
+        fflush(stdout);
+        if (pass == 1) {
+            rfirst_misses = misses;
+            rfirst_ra = ra;
+            rfirst_ms = ms;
+        }
+        rlast_misses = misses;
+        rlast_ra = ra;
+        rlast_ms = ms;
+    }
+    close(fd);
+    unlink(path);
+    printf("PC-BENCH-SUMMARY capacity=%llu size_mib=%llu first_misses=%llu "
+           "last_misses=%llu first_readahead=%llu last_readahead=%llu "
+           "first_ms=%llu last_ms=%llu\n",
+           st.capacity_pages, size_mib, first_misses, last_misses,
+           first_ra, last_ra, first_ms, last_ms);
+    printf("PC-BENCH-RAND-SUMMARY reads=%d first_misses=%llu last_misses=%llu "
+           "first_readahead=%llu last_readahead=%llu first_ms=%llu "
+           "last_ms=%llu\n",
+           BENCH_RAND_READS, rfirst_misses, rlast_misses, rfirst_ra,
+           rlast_ra, rfirst_ms, rlast_ms);
+    printf("PC-BENCH-OK\n");
+    fflush(stdout);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <dir> phase1|phase2\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s <dir> phase1|phase2\n"
+                "       %s bench <dir> [size_mib] [passes]\n",
+                argv[0], argv[0]);
         return 2;
+    }
+    if (strcmp(argv[1], "bench") == 0) {
+        if (argc < 3) {
+            fprintf(stderr, "usage: %s bench <dir> [size_mib] [passes]\n",
+                    argv[0]);
+            return 2;
+        }
+        unsigned long long size_mib =
+            argc > 3 ? strtoull(argv[3], NULL, 0) : BENCH_DEFAULT_MIB;
+        int passes = argc > 4 ? atoi(argv[4]) : BENCH_PASSES;
+        return bench(argv[2], size_mib, passes);
     }
     if (strcmp(argv[2], "phase1") == 0)
         return phase1(argv[1]);

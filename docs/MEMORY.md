@@ -436,10 +436,33 @@ RAM.
 
 | Item | Value |
 |---|---:|
-| hash slots / capacity | 16,384 slots / 8,192 pages = 32 MiB |
+| hash slots / capacity | 65,536 slots / runtime `clamp(usable_ram_pages / 8, 8192, 32768)` pages = 32–128 MiB |
 | entry | 40 bytes: key, PA, refs, tick, state/flags |
-| metadata | 640 KiB table, 32 KiB PA hints, per-slot generations, two 32 KiB LRU arrays |
+| metadata | 2.5 MiB entry table, 128 KiB generations, 256 KiB PA hints (2.9 MiB `.bss`) plus 512 KiB `.data` for two u32 LRU arrays |
 | allocation / eviction | PMM pages on fill; intrusive LRU tail, clean unreferenced only |
+
+The bound is derived at `vfs::init` from `pmm::stats().total`:
+`clamp(usable_ram_pages / 8, 8192, 32768)`.  The floor is the old fixed
+32 MiB; the ceiling is 128 MiB.  Observed capacities: 512 MiB BIOS 16,367
+pages (63.9 MiB), 1 GiB BIOS 32,751 (127.9 MiB), 1 GiB UEFI 29,107
+(113.7 MiB; firmware leaves less usable RAM) and 2 GiB BIOS 32,768 (128 MiB).
+`/proc/pagecache` reports the live `capacity_pages`; boot prints
+`pagecache: capacity ...`.  The hash is sized for the ceiling (50% maximum
+load), so a boot-time resize cannot fail.
+
+`tests/linux/pagecache_probe.c` validates the formula
+(`PC-CAPACITY-OK`), fills `capacity + 16 MiB` sparse pages
+(`PC-EVICT-OK`, `resident <= capacity`) and reloads evicted pages
+(`PC-RELOAD-OK`).  `make test-pagecache-bench` runs a 96 MiB sequential and
+a 16,384-read random 4 KiB A/B against the fixed 32 MiB baseline on the
+same 1 GiB guest: sequential pass-2/3 disk fills and evictions fall
+**24,575/24,576 -> 0/0**; random last-pass misses fall **10,931 -> 0**
+(14,506 -> 12,701 ms; pass-2/3 average 14.6 -> 12.0 s, with 12% candidate
+run-to-run variation).  Sequential wall time is flat, so no sequential
+speedup is claimed: the measured win is eliminated re-reads.  Plain LRU is
+still scan-hostile for cyclic working sets larger than the bound; there is
+no swap, reclaim-to-disk, dirty-page writeback daemon, THP or physical-
+hardware claim.
 
 Each cached page is a PMM page owned by the cache; `refs` counts live mappings
 plus transient copy pins, and entries with `refs != 0` are never evicted.

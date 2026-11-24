@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1d29000` and `__kernel_end` `0x1ca9000` (12,031,216 bytes). Do not
+  `0x1fc9000` and `__kernel_end` `0x1f49000` (12,489,984 bytes). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -213,7 +213,7 @@ The user's explicit steering for this repository:
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are
   demand-paged with zero-fill faults and COW `fork`; file-backed maps are
-  cache-backed/lazy via the bounded 32 MiB page cache, but the ELF loader
+  cache-backed/lazy via the bounded RAM-derived 32–128 MiB page cache, but the ELF loader
   remains eager. A bounded read-only `/proc` layer synthesizes live
   process/system files per open without VFS nodes. See `docs/MEMORY.md` and
   `docs/LINUX_ABI.md`. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
@@ -339,7 +339,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1d29000 in this worktree). Check `nm` after drivers and keep large
+  0x1fc9000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
