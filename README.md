@@ -168,7 +168,7 @@ sync
 | UEFI boot (BOOTX64.EFI, GOP, RSDP, EBS) | working |
 | 64 GiB identity map (2 MiB pages below 8 GiB, 1 GiB above), high-half kernel stacks | working |
 | NX, SMEP, SMAP, WP | working |
-| Physical memory: dynamic bitmap PMM, 64 GiB design ceiling (12 GiB tested), 4–16 MiB Linux window reserved | working |
+| Physical memory: buddy PMM (orders 0–24, per-CPU page caches), 64 GiB design ceiling (12 GiB tested), 4–16 MiB Linux window reserved | working |
 | Kernel heap: 8 slab caches + contiguous large allocations | working |
 | GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
 | Preemptive scheduler, 32 priorities, O(1) selection | working |

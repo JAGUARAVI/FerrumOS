@@ -200,10 +200,13 @@ usage even when the CPU has it, so a CR3 switch flushes more than necessary.
 
 ## Physical memory
 
-`kernel/src/pmm.rs`. A **dynamic bitmap**, one bit per 4 KiB page, covering
-usable RAM up to a 64 GiB design ceiling (12 GiB tested). The bitmap is placed
-below 8 GiB while the high identity map is built, so its size depends on the
-machine rather than a fixed `.bss` reservation.
+`kernel/src/pmm.rs`. An **order-based buddy allocator** with per-CPU
+order-0 caches, backed by an exact allocation bitmap, one bit per 4 KiB page,
+covering usable RAM up to a 64 GiB design ceiling (12 GiB tested).  The bitmap
+and the per-page state/order metadata are placed below 8 GiB while the high
+identity map is built, so their size depends on the machine rather than a
+fixed `.bss` reservation.  Metadata is ~22 MiB at 64 GiB and ~356 KiB at
+1 GiB; see [PMM.md](PMM.md).
 
 Initialisation starts with every page marked used, then frees every page in
 each `MEM_USABLE` range, then re-reserves:
@@ -215,22 +218,26 @@ each `MEM_USABLE` range, then re-reserves:
 * the framebuffer range (`pitch × height`) when `fb_present != 0`;
 * physical `4..16 MiB`, the low virtual window reserved for Linux ELF images
   (see [LINUX_ABI.md](LINUX_ABI.md)). The kernel image and boot stack live at
-  16 MiB and above; the linker asserts they stay below 16 MiB + 64 MiB.
+  16 MiB and above; the linker asserts they stay below 16 MiB + 64 MiB;
+* the PMM bitmap, per-page state bytes and per-order block bitmaps.
 
-Allocation walks from a rotating **hint** word-at-a-time (`!BITMAP[w]`,
-`trailing_zeros`), wrapping once, so the common case is a single 64-bit test
-and one bit set: effectively **O(1)**, and it keeps allocations clustered.
-`alloc_contig(pages)` scans for a run of free bits (two passes, hint-wrapped)
-and is capped at 65,536 pages (256 MiB); `alloc_contig_aligned` adds 2 MiB
-alignment for huge-page heap allocations. Freeing clears bits and pulls the
-hint back if the freed page is below it.
+After reservations, every remaining free run is decomposed into naturally
+aligned buddy blocks.  `alloc_page` pops from the current CPU's order-0 cache
+and refills it from the buddy order bitmaps; `alloc_page_below/above` split a
+block inside the requested window.  `alloc_contig(pages)` drains every cache
+first (so cached pages can coalesce), allocates a power-of-two block and
+returns the unused tail; it is capped at 65,536 pages (256 MiB), and
+`alloc_contig_aligned` also allocates at least the requested alignment.
+Freeing coalesces buddies in O(1) using the order bitmaps.
 
 Consequences worth knowing:
 
 * all usable RAM up to 64 GiB is managed (1 GiB identity pages above 8 GiB);
 * with less than ~1 MiB of usable RAM the kernel cannot boot;
-* the bitmap size follows the managed range (12 GiB tested);
-* there is no page refcount: freeing a page that is still mapped is a bug.
+* the bitmap/state metadata size follows the managed range (12 GiB tested);
+* there is no page refcount: freeing a page that is still mapped is a bug;
+* `free_page` refuses reserved pages and reports double frees explicitly via
+  `pmm::faults()`/`Stats`, but a double free is still a caller bug.
 
 ---
 

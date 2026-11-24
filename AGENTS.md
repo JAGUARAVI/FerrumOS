@@ -129,14 +129,17 @@ The user's explicit steering for this repository:
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
   range into supervisor 4 KiB pages, text RX, rodata R+NX, data/BSS/stack
   RW+NX. Never mark kernel pages USER. Keep large tables on the heap.
-- PMM manages all usable RAM up to a 64 GiB design ceiling (12 GiB tested),
-  with a dynamically placed bitmap. It reserves physical `4..16 MiB` for the
-  Linux low window and the 16..80 MiB kernel window. Kernel objects must never
-  be placed in the Linux window. The kernel identity map is 0..8 GiB with
+- PMM manages all usable RAM up to a 64 GiB design ceiling (12 GiB tested)
+  with an order-based buddy allocator (orders 0..24) and per-CPU order-0
+  caches, backed by a dynamically placed allocation bitmap plus per-page state
+  and per-order block bitmaps. It reserves physical `4..16 MiB` for the Linux
+  low window and the 16..80 MiB kernel window. Kernel objects must never be
+  placed in the Linux window. The kernel identity map is 0..8 GiB with
   2 MiB pages plus 8..64 GiB with 1 GiB pages (2 MiB fallback) and
   `phys_to_virt(pa)==pa`; Linux task PML4s are separate and currently map only
   0..8 GiB supervisor (extend before high allocations for Linux tasks).
-  `pmm::free_pages` does not re-check reservations; never free a reserved PA.
+  `pmm::free_pages` refuses and counts reserved pages/double frees; never free
+  a reserved PA. See `docs/PMM.md` and `make test-pmm`.
 - SMP M1: the BSP brings up up to four APs from MADT with INIT-SIPI-SIPI
   (xAPIC only, AP trampoline at physical 0x8000).  Each CPU has its own
   GDT/TSS, kernel stack, GS-based `PerCpu`, LAPIC timer and idle task.  One
