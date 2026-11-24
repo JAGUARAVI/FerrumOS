@@ -2233,6 +2233,106 @@ pub const SYS_POLLSET_WAIT: usize = 81;
 /// `pollset_free(handle)`; native ABI M2.
 pub const SYS_POLLSET_FREE: usize = 82;
 
+// Native process/thread block (additive native ABI entries; never Linux
+// numbers).
+/// `fork()`: child pid in the parent, 0 in the child.
+pub const SYS_FORK: usize = 83;
+/// `thread_create(entry, arg, stack_top, tls_base)` -> tid.
+pub const SYS_THREAD_CREATE: usize = 84;
+/// `thread_join(tid, i32 *status)` -> 0.
+pub const SYS_THREAD_JOIN: usize = 85;
+/// `thread_detach(tid)` -> 0.
+pub const SYS_THREAD_DETACH: usize = 86;
+/// `gettid()`.
+pub const SYS_GETTID: usize = 87;
+/// `set_tls(base)`.
+pub const SYS_SET_TLS: usize = 88;
+/// `get_tls()`.
+pub const SYS_GET_TLS: usize = 89;
+
+/// Native `fork`.  The child resumes at the same instruction with the same
+/// registers except `rax == 0`; pages are shared copy-on-write.
+pub fn fork() -> isize {
+    unsafe { syscall0(SYS_FORK) }
+}
+
+pub fn gettid() -> isize {
+    unsafe { syscall0(SYS_GETTID) }
+}
+
+/// Install the caller's IA32_FS_BASE.  TLS data is user-owned; the kernel only
+/// stores the base and restores it on every context switch.
+pub fn set_tls(base: usize) -> isize {
+    unsafe { syscall1(SYS_SET_TLS, base) }
+}
+
+pub fn get_tls() -> isize {
+    unsafe { syscall0(SYS_GET_TLS) }
+}
+
+pub type ThreadFn = extern "C" fn(usize) -> i32;
+
+#[repr(C)]
+struct ThreadStart {
+    func: ThreadFn,
+    arg: usize,
+}
+
+/// First ring-3 code of a native thread.  The kernel enters it with
+/// `rdi = *ThreadStart`; it calls the user function and exits the thread with
+/// that return value as the join status.
+extern "C" fn thread_trampoline(start: *const ThreadStart) -> ! {
+    let (f, a) = unsafe { ((*start).func, (*start).arg) };
+    let code = f(a);
+    exit(code as usize)
+}
+
+/// Create a native thread that shares the caller's address space and fd table.
+/// The stack is allocated with `mmap` and intentionally retained until process
+/// exit (there is no per-thread stack-free syscall in M1).  `tls_base` is
+/// installed as IA32_FS_BASE; pass 0 for none.
+pub fn thread_create(func: ThreadFn, arg: usize, stack_size: usize, tls_base: usize) -> isize {
+    let size = if stack_size < 16 * 1024 { 16 * 1024 } else { stack_size };
+    let size = (size + 4095) & !4095;
+    let stack = mmap(size, PROT_READ | PROT_WRITE);
+    if stack < 0 {
+        return stack;
+    }
+    let top = ((stack as usize) + size) & !15usize;
+    let start_ptr = (top - core::mem::size_of::<ThreadStart>() - 8) as *mut ThreadStart;
+    unsafe {
+        core::ptr::write(start_ptr, ThreadStart { func, arg });
+    }
+    let tid = unsafe {
+        syscall4(
+            SYS_THREAD_CREATE,
+            thread_trampoline as usize,
+            start_ptr as usize,
+            start_ptr as usize,
+            tls_base,
+        )
+    };
+    if tid < 0 {
+        let _ = munmap(stack as usize, size);
+    }
+    tid
+}
+
+/// Join a native thread and reap its slot.  Writes the thread's i32 return
+/// value when `status` is provided.
+pub fn thread_join(tid: usize, status: Option<&mut i32>) -> isize {
+    let ptr = match status {
+        Some(s) => s as *mut i32 as usize,
+        None => 0,
+    };
+    unsafe { syscall2(SYS_THREAD_JOIN, tid, ptr) }
+}
+
+/// Detach a native thread; its slot is reaped automatically when it exits.
+pub fn thread_detach(tid: usize) -> isize {
+    unsafe { syscall1(SYS_THREAD_DETACH, tid) }
+}
+
 /// Maximum descriptors in one registered poll set.
 pub const POLLSET_MAX_FDS: usize = 64;
 

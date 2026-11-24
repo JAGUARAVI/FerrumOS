@@ -178,6 +178,10 @@ pub struct Task {
     /// 1 for a CLONE_THREAD sibling: it borrows the leader's fd table and is
     /// reaped automatically once it is a zombie.
     pub thread: u8,
+    /// Native thread that is not joinable (detached).  A detached zombie is
+    /// reaped by the scheduler; a joinable native thread stays a zombie until
+    /// `SYS_THREAD_JOIN` or its process exits.
+    pub detached: u8,
     /// 1 while this task holds a reference on its Linux address space.
     pub mm_held: u8,
     /// PCID tag for this task's PML4 (0 = kernel/none, or PCID unavailable).
@@ -287,6 +291,7 @@ impl Task {
             gs_base: 0,
             clear_tid: 0,
             thread: 0,
+            detached: 0,
             mm_held: 0,
             pcid: 0,
             fpu_live: 0,
@@ -1231,6 +1236,7 @@ unsafe fn init_task(
     (*t).gs_base = 0;
     (*t).clear_tid = 0;
     (*t).thread = 0;
+    (*t).detached = 0;
     (*t).mm_held = 0;
     (*t).pcid = 0;
     (*t).fpu_live = 0;
@@ -1341,10 +1347,10 @@ pub unsafe fn set_group_gen(pid: u32, gen: u32) {
     }
 }
 
-/// True while any CLONE_THREAD sibling of `tgid` still occupies a slot.  A
-/// leader slot is kept until these are gone so `tgid` cannot be reused while
-/// a stale sibling still refers to it.
-unsafe fn group_has_threads(tgid: u32) -> bool {
+/// True while any `CLONE_THREAD` sibling (Linux) or native thread of `tgid`
+/// still occupies a slot.  A leader slot is kept until these are gone so
+/// `tgid` cannot be reused while a stale sibling still refers to it.
+pub unsafe fn group_has_threads(tgid: u32) -> bool {
     for t in TASKS.iter() {
         if t.used != 0 && t.thread != 0 && t.tgid == tgid {
             return true;
@@ -1362,6 +1368,77 @@ pub unsafe fn set_gs_base(pid: u32, base: u64) {
     if let Some(t) = task_mut(pid) {
         (*t).gs_base = base;
     }
+}
+
+/// Install a new FS base for the running task and the live MSR.  Used by the
+/// native `SYS_SET_TLS`; the context switch restores `Task.fs_base` later.
+pub unsafe fn set_fs_base_current(base: u64) {
+    let t = current();
+    if !t.is_null() {
+        (*t).fs_base = base;
+    }
+    cpu::wrmsr(MSR_FS_BASE, base);
+}
+
+pub unsafe fn fs_base_current() -> u64 {
+    let t = current();
+    if t.is_null() {
+        0
+    } else {
+        (*t).fs_base
+    }
+}
+
+/// Native thread state as observed by `SYS_THREAD_JOIN`/`SYS_THREAD_DETACH`.
+#[derive(Clone, Copy)]
+pub struct NativeThreadInfo {
+    /// Scheduler slot (the value `reap` takes).
+    pub slot: u32,
+    pub zombie: bool,
+    pub detached: bool,
+    pub code: i32,
+}
+
+pub unsafe fn native_thread_info(tgid: u32, tid: u32) -> Option<NativeThreadInfo> {
+    let _g = SCHED_LOCK.lock();
+    for i in 0..MAX_TASKS {
+        let t = &TASKS[i];
+        if t.used != 0
+            && t.abi == 0
+            && t.thread != 0
+            && t.tgid == tgid
+            && t.tid == tid
+        {
+            return Some(NativeThreadInfo {
+                slot: i as u32,
+                zombie: t.state == TASK_ZOMBIE,
+                detached: t.detached != 0,
+                code: t.exit_code,
+            });
+        }
+    }
+    None
+}
+
+/// Mark `tid` detached.  Returns `Some((slot, zombie))` when the thread
+/// exists; the caller reaps `slot` immediately when `zombie` is true.
+pub unsafe fn detach_native_thread(tgid: u32, tid: u32) -> Option<(u32, bool)> {
+    let _g = SCHED_LOCK.lock();
+    for i in 0..MAX_TASKS {
+        let t = &mut TASKS[i] as *mut Task;
+        if (*t).used == 0
+            || (*t).abi != 0
+            || (*t).thread == 0
+            || (*t).tgid != tgid
+            || (*t).tid != tid
+            || (*t).detached != 0
+        {
+            continue;
+        }
+        (*t).detached = 1;
+        return Some((i as u32, (*t).state == TASK_ZOMBIE));
+    }
+    None
 }
 
 pub unsafe fn set_clear_tid(pid: u32, addr: u64) {
@@ -1644,6 +1721,211 @@ pub unsafe fn create_user_frame(
     Some(slot as u32)
 }
 
+/// Write the initial kernel-stack frame for a user task that resumes with a
+/// full register image.  Returns the saved `%rsp` for `Task.rsp`.
+unsafe fn write_user_regs_frame(top: u64, regs: &UserRegs) -> u64 {
+    let sp = top - 27 * 8;
+    for i in 0..6 {
+        *((sp + i * 8) as *mut u64) = 0;
+    }
+    *((sp + 6 * 8) as *mut u64) = task_start_user_regs as *const () as u64;
+    let base = sp + 7 * 8;
+    let order: [u64; 15] = [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.r11, regs.r10, regs.r9,
+        regs.r8, regs.rbp, regs.rdi, regs.rsi, regs.rdx, regs.rcx, regs.rbx,
+        regs.rax,
+    ];
+    for (i, v) in order.iter().enumerate() {
+        *((base + (i * 8) as u64) as *mut u64) = *v;
+    }
+    *((base + 15 * 8) as *mut u64) = regs.rip;
+    *((base + 16 * 8) as *mut u64) = (gdt::USER_CS | 3) as u64;
+    *((base + 17 * 8) as *mut u64) = regs.rflags | 0x200;
+    *((base + 18 * 8) as *mut u64) = regs.rsp;
+    *((base + 19 * 8) as *mut u64) = (gdt::USER_DS | 3) as u64;
+    sp
+}
+
+/// Create a native `fork` child.
+///
+/// The address space, vDSO page and registers are prepared by the syscall
+/// layer before this call; everything that can fail (slot, kernel stack,
+/// PCID, descriptor table) is resolved before the child becomes visible.  The
+/// child is enqueued only after every inherited field is in place, so a timer
+/// interrupt cannot observe a half-initialised task.
+pub unsafe fn create_native_fork(
+    src: *mut Task,
+    pml4: u64,
+    vdso_pa: u64,
+    regs: &UserRegs,
+) -> Option<u32> {
+    if src.is_null() {
+        return None;
+    }
+    let table = if (*src).fdtable.is_null() {
+        fdtable::create()
+    } else {
+        fdtable::copy_for_fork((*src).fdtable)
+    };
+    let table = table?;
+    let slot;
+    {
+        let _g = SCHED_LOCK.lock();
+        let Some(s) = alloc_slot() else {
+            fdtable::put(table);
+            return None;
+        };
+        slot = s;
+        let Some((kslot, top)) = alloc_kstack() else {
+            fdtable::put(table);
+            return None;
+        };
+        let Some(pcid) = vmm::pcid_assign(pml4) else {
+            discard_kstack(kslot);
+            fdtable::put(table);
+            return None;
+        };
+        let t = init_task(slot, "", (*src).priority, (*src).quantum, (*src).id, true);
+        // Inherit the process identity and every per-process limit.
+        (*t).nice = (*src).nice;
+        (*t).brk_start = (*src).brk_start;
+        (*t).brk = (*src).brk;
+        (*t).brk_limit = (*src).brk_limit;
+        (*t).mmap_next = (*src).mmap_next;
+        (*t).fb_mapped = (*src).fb_mapped;
+        (*t).cred = (*src).cred;
+        (*t).pgid = (*src).pgid;
+        (*t).session = (*src).session;
+        (*t).fs_base = (*src).fs_base;
+        (*t).gs_base = (*src).gs_base;
+        (*t).vdso_pa = vdso_pa;
+        (*t).vdso_uid = (*src).vdso_uid;
+        (*t).vdso_gid = (*src).vdso_gid;
+        (*t).vdso_mono_ms = (*src).vdso_mono_ms;
+        (*t).vdso_real_ms = (*src).vdso_real_ms;
+        (*t).name = (*src).name;
+        (*t).kstack_slot = kslot as u16;
+        (*t).kernel_stack_top = top;
+        (*t).pml4 = pml4;
+        (*t).pcid = pcid;
+        (*t).entry = regs.rip;
+        (*t).user_stack = regs.rsp;
+        (*t).pinned_cpu = 0;
+        (*t).fdtable = table;
+        copy_fpu_state(t, src);
+        (*t).rsp = write_user_regs_frame(top, regs);
+        (*t).state = TASK_READY;
+        enqueue_locked(t);
+    }
+    smp::kick_idle_cpus();
+    Some(slot as u32)
+}
+
+/// Create a native thread: same PML4 and descriptor table, new task slot,
+/// kernel stack, TID and FS base.  `stack_top` and `entry` are user virtual
+/// addresses; the caller maps the stack in the shared address space.
+pub unsafe fn create_native_thread(
+    src: *mut Task,
+    entry: u64,
+    arg: u64,
+    stack_top: u64,
+    tls_base: u64,
+) -> Option<u32> {
+    if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
+        return None;
+    }
+    let pml4 = (*src).pml4;
+    let tgid = (*src).tgid;
+    let table = if (*src).fdtable.is_null() {
+        fdtable::create()
+    } else {
+        let t = (*src).fdtable;
+        fdtable::retain(t);
+        Some(t)
+    };
+    let table = table?;
+    let slot;
+    let tid;
+    {
+        let _g = SCHED_LOCK.lock();
+        let Some(s) = alloc_slot() else {
+            fdtable::put(table);
+            return None;
+        };
+        slot = s;
+        let Some((kslot, top)) = alloc_kstack() else {
+            fdtable::put(table);
+            return None;
+        };
+        let Some(pcid) = vmm::pcid_assign(pml4) else {
+            discard_kstack(kslot);
+            fdtable::put(table);
+            return None;
+        };
+        // One address-space reference for this thread.  The last task to be
+        // reaped drops it and destroys the page tables.
+        if !crate::frame::ref_add(pml4) {
+            vmm::pcid_release(pml4);
+            discard_kstack(kslot);
+            fdtable::put(table);
+            return None;
+        }
+        let t = init_task(slot, "", (*src).priority, (*src).quantum, (*src).parent, true);
+        (*t).nice = (*src).nice;
+        (*t).tgid = tgid;
+        tid = alloc_tid();
+        (*t).tid = tid;
+        (*t).thread = 1;
+        (*t).group_gen = (*src).group_gen;
+        (*t).brk_start = (*src).brk_start;
+        (*t).brk = (*src).brk;
+        (*t).brk_limit = (*src).brk_limit;
+        (*t).mmap_next = (*src).mmap_next;
+        (*t).fb_mapped = (*src).fb_mapped;
+        (*t).cred = (*src).cred;
+        (*t).pgid = (*src).pgid;
+        (*t).session = (*src).session;
+        (*t).fs_base = tls_base;
+        (*t).vdso_pa = (*src).vdso_pa;
+        (*t).vdso_uid = (*src).vdso_uid;
+        (*t).vdso_gid = (*src).vdso_gid;
+        (*t).name = (*src).name;
+        (*t).kstack_slot = kslot as u16;
+        (*t).kernel_stack_top = top;
+        (*t).pml4 = pml4;
+        (*t).pcid = pcid;
+        (*t).entry = entry;
+        (*t).user_stack = stack_top;
+        (*t).pinned_cpu = 0;
+        (*t).fdtable = table;
+        let regs = UserRegs {
+            rax: 0,
+            rbx: 0,
+            rcx: 0,
+            rdx: 0,
+            rsi: 0,
+            rdi: arg,
+            rbp: 0,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r11: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rip: entry,
+            rsp: stack_top,
+            rflags: 0x202,
+        };
+        (*t).rsp = write_user_regs_frame(top, &regs);
+        (*t).state = TASK_READY;
+        enqueue_locked(t);
+    }
+    smp::kick_idle_cpus();
+    Some(tid)
+}
+
 pub unsafe fn init() {
     for i in 0..MAX_TASKS {
         TASKS[i].used = 0;
@@ -1778,21 +2060,71 @@ pub extern "C" fn kthread_bootstrap() -> ! {
     unsafe { task_exit(0) }
 }
 
+/// Mark every *other* native task in `[tgid, gen]` as a non-joinable zombie.
+/// The caller must not hold `SCHED_LOCK`.  Used when a native thread group
+/// exits (POSIX: process exit terminates every thread).
+unsafe fn abandon_native_group(tgid: u32, gen: u32, except: *mut Task, code: i32, sig: u8) -> usize {
+    let mut n = 0;
+    {
+        let _g = SCHED_LOCK.lock();
+        for i in 0..MAX_TASKS {
+            let t = &mut TASKS[i] as *mut Task;
+            if (*t).used == 0
+                || t == except
+                || (*t).abi != 0
+                || (*t).tgid != tgid
+                || (*t).group_gen != gen
+                || (*t).state == TASK_ZOMBIE
+            {
+                continue;
+            }
+            remove_from_queues_locked(t);
+            if t != current() {
+                close_task_fds(t);
+            }
+            (*t).state = TASK_ZOMBIE;
+            (*t).exit_code = code;
+            (*t).exit_sig = sig;
+            (*t).wait_kind = WAIT_NONE;
+            (*t).vfork_done = 1;
+            // The process is gone; nobody can join this sibling.
+            (*t).detached = 1;
+            crate::pipe::forget_task((*t).id);
+            DEAD_THREADS.store(true, Ordering::Relaxed);
+            n += 1;
+        }
+    }
+    n
+}
+
 pub unsafe fn task_exit(code: i32) -> ! {
     let t = current();
+    // A native process exit terminates its whole thread group.  This runs
+    // before the leader's own descriptor-table reference is dropped so the
+    // other threads can release theirs while the table still exists.
+    if (*t).abi == 0 {
+        if (*t).thread == 0 {
+            abandon_native_group((*t).tgid, (*t).group_gen, t, code, 0);
+        } else if (*t).detached != 0 {
+            DEAD_THREADS.store(true, Ordering::Relaxed);
+        }
+    }
     // A session leader's controlling terminal is hung up before the
     // descriptor table (and with it a PTY master) is torn down.  The deferred
     // event is signalled by the scheduler's PTY drain.  `on_task_exit` is a
     // no-op for non-leaders and tasks without a session (native and Linux).
-    crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
-    // POSIX record locks die with the thread group.  flock descriptions are
-    // released by their final open_put below.
-    crate::locks::release_task((*t).tgid);
+    // A native thread exit is not a process exit and must not hang up the
+    // controlling terminal.
+    if (*t).abi != 0 || (*t).thread == 0 {
+        crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
+        // POSIX record locks die with the process, not with one thread.
+        crate::locks::release_task((*t).tgid);
+    }
     // Every task owns one descriptor-table reference.  A CLONE_FILES sibling
     // only drops its reference; the table survives until the last thread.
     close_task_fds(t);
     crate::pipe::forget_task((*t).id);
-    if (*t).thread != 0 {
+    if (*t).thread != 0 && (*t).abi != 0 {
         DEAD_THREADS.store(true, Ordering::Relaxed);
     }
     {
@@ -1805,6 +2137,9 @@ pub unsafe fn task_exit(code: i32) -> ! {
     if (*t).thread == 0 {
         let parent = (*t).parent;
         wake_parent(parent);
+    } else if (*t).abi == 0 {
+        // Wake the group leader if it is blocked in SYS_THREAD_JOIN.
+        let _ = wake_sleeper((*t).tgid);
     }
     schedule();
     loop {
@@ -1866,6 +2201,12 @@ unsafe fn reap_dead_threads() {
         {
             continue;
         }
+        // A joinable native thread is reaped by SYS_THREAD_JOIN; only a
+        // detached native thread (or a group-exit sibling, which is marked
+        // detached) is collected here.
+        if (*t).abi == 0 && (*t).detached == 0 {
+            continue;
+        }
         if (*t).pml4 == cr3 {
             pending = true;
             continue;
@@ -1885,12 +2226,24 @@ unsafe fn reap_dead_threads() {
 pub fn kill_current(code: i32) -> ! {
     unsafe {
         let t = current();
+        if (*t).abi == 0 && ((*t).thread != 0 || group_has_threads((*t).tgid)) {
+            abandon_native_group((*t).tgid, (*t).group_gen, t, code, (*t).exit_sig);
+        }
         crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
         {
             let _g = SCHED_LOCK.lock();
             (*t).state = TASK_ZOMBIE;
             (*t).exit_code = code;
             (*t).wait_kind = WAIT_NONE;
+            if (*t).thread != 0 && (*t).abi == 0 {
+                (*t).detached = 1;
+                DEAD_THREADS.store(true, Ordering::Relaxed);
+            }
+        }
+        if (*t).thread == 0 {
+            wake_parent((*t).parent);
+        } else if (*t).abi == 0 {
+            let _ = wake_sleeper((*t).tgid);
         }
         schedule();
         loop {
@@ -1906,6 +2259,9 @@ pub fn kill_current_sig(sig: u8) -> ! {
     unsafe {
         let t = current();
         (*t).exit_sig = sig;
+        if (*t).abi == 0 && ((*t).thread != 0 || group_has_threads((*t).tgid)) {
+            abandon_native_group((*t).tgid, (*t).group_gen, t, 128 + sig as i32, sig);
+        }
     }
     kill_current(128 + sig as i32)
 }
@@ -1929,6 +2285,18 @@ fn kill_inner(pid: u32, code: i32, sig: u8) -> bool {
         let t = &mut TASKS[pid as usize] as *mut Task;
         let parent;
         let mut hook: Option<(u32, u32, u8)> = None;
+        // Native signal/exit semantics: killing a group leader terminates the
+        // whole thread group; a TID targets that one thread.  Linux tasks keep
+        // their existing single-slot path (the Linux dispatcher owns group
+        // signal semantics).
+        if (*t).used != 0
+            && (*t).abi == 0
+            && ((*t).thread == 0 && group_has_threads((*t).tgid))
+            && (*t).state != TASK_ZOMBIE
+            && t != current()
+        {
+            abandon_native_group((*t).tgid, (*t).group_gen, t, code, sig);
+        }
         {
             let _g = SCHED_LOCK.lock();
             if (*t).used == 0
@@ -1973,10 +2341,10 @@ pub fn reap(pid: u32) -> bool {
             {
                 return false;
             }
-            // A Linux group leader is not released while a CLONE_THREAD
-            // sibling still occupies a slot: tgid is a slot index.
-            if (*t).abi == crate::linux::ABI_LINUX
-                && (*t).thread == 0
+            // A thread-group leader is not released while a sibling still
+            // occupies a slot: tgid is a slot index.  Applies to Linux
+            // CLONE_THREAD groups and native threads alike.
+            if (*t).thread == 0
                 && (*t).tgid == (*t).id
                 && group_has_threads((*t).tgid)
             {
@@ -2016,7 +2384,13 @@ unsafe fn finalize_reap(pid: u32) -> bool {
                     crate::linux::address_space_release((*t).pml4);
                 }
             } else {
-                crate::user::destroy_address_space((*t).pml4);
+                // Native threads share one PML4.  The dense frame database
+                // counts task references (a plain process page starts
+                // untracked, i.e. one implicit reference), so only the last
+                // thread to be reaped destroys the page tables.
+                if crate::frame::ref_drop((*t).pml4) {
+                    crate::user::destroy_address_space((*t).pml4);
+                }
             }
         }
         let s = (*t).kstack_slot as usize;
@@ -2537,6 +2911,7 @@ pub fn reap_zombies(parent: u32) -> usize {
                 && TASKS[i].id != current_pid()
                 && (TASKS[i].parent == parent || TASKS[i].parent == 0)
                 && TASKS[i].user != 0
+                && !(TASKS[i].abi == 0 && TASKS[i].thread != 0)
             {
                 if reap(i as u32) {
                     n += 1;

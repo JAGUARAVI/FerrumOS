@@ -119,6 +119,24 @@ const SYS_POLLSET_REGISTER: u64 = 80;
 const SYS_POLLSET_WAIT: u64 = 81;
 /// `pollset_free(handle)`.
 const SYS_POLLSET_FREE: u64 = 82;
+
+// Native process/thread block (ABI v2 addendum).  Additive native-table
+// entries only: the Linux syscall table is a separate dispatcher and is never
+// reachable from these numbers.
+/// `fork()`: returns the child pid in the parent, 0 in the child.
+const SYS_FORK: u64 = 83;
+/// `thread_create(entry, arg, stack_top, tls_base)` -> tid.
+const SYS_THREAD_CREATE: u64 = 84;
+/// `thread_join(tid, i32 *status)` -> 0.
+const SYS_THREAD_JOIN: u64 = 85;
+/// `thread_detach(tid)` -> 0.
+const SYS_THREAD_DETACH: u64 = 86;
+/// `gettid()` -> unique thread id (== pid for a single-threaded process).
+const SYS_GETTID: u64 = 87;
+/// `set_tls(base)`: install the caller's IA32_FS_BASE immediately.
+const SYS_SET_TLS: u64 = 88;
+/// `get_tls()` -> the caller's IA32_FS_BASE.
+const SYS_GET_TLS: u64 = 89;
 /// One registered set holds at most 64 descriptors (8 bytes of input each).
 const NATIVE_POLLSET_FDS: usize = 64;
 /// Per-address-space registered sets.  Small on purpose: a process that needs
@@ -388,6 +406,10 @@ pub unsafe extern "C" fn dispatch_native_frame(frame: *mut NativeRegs) -> i64 {
     let f = &mut *frame;
     let ret = if f.rax == SYS_SIGRETURN {
         crate::native_sig::sigreturn(f)
+    } else if f.rax == SYS_FORK {
+        // Fork needs the caller's full register image; it is handled here
+        // rather than in `dispatch_raw`, which has no saved user frame.
+        sys_fork(f)
     } else {
         dispatch_raw(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, 0, frame)
     };
@@ -429,7 +451,7 @@ unsafe fn dispatch_raw(
                 // that never calls one is covered by the ring-3 cap
                 // fallback in userlib (one clock trap per window).
                 user::vdso_tick();
-                sched::current_pid() as i64
+                sched::current_tgid() as i64
             }
             SYS_YIELD => {
                 sched::yield_now();
@@ -505,13 +527,24 @@ unsafe fn dispatch_raw(
                 }
             }
             SYS_WAIT => {
-                let parent = sched::current_pid();
+                let parent = sched::current_tgid();
                 let code = sched::wait_pid(a as u32, parent);
                 if code >= 0 {
                     sched::reap(a as u32);
                 }
                 code
             }
+            // Fork is handled in `dispatch_native_frame`.
+            SYS_FORK => EINVAL,
+            SYS_THREAD_CREATE => sys_thread_create(a, b, c, d),
+            SYS_THREAD_JOIN => sys_thread_join(a as u32, b),
+            SYS_THREAD_DETACH => sys_thread_detach(a as u32),
+            SYS_GETTID => sched::current_tid() as i64,
+            SYS_SET_TLS => {
+                sched::set_fs_base_current(a);
+                0
+            }
+            SYS_GET_TLS => sched::fs_base_current() as i64,
             SYS_WAIT_STATUS => sys_wait_status(a as i32, b as u32, c),
             SYS_IOCTL => sys_ioctl(a as i32, b as u32, c),
             SYS_SETSID => sys_setsid(),
@@ -1534,13 +1567,189 @@ unsafe fn sys_close(fd: i32) -> i64 {
     }
 }
 
+/// Address-space owner for process-wide fields (`brk`, mmap cursor,
+/// framebuffer flag).  Native threads share the leader's address space, so a
+/// thread syscall must update the leader's copy or two threads can allocate
+/// overlapping mmap ranges.
+#[inline]
+unsafe fn mm_task() -> *mut sched::Task {
+    let t = sched::current();
+    if !t.is_null() && (*t).abi == 0 && (*t).thread != 0 {
+        if let Some(leader) = sched::task_mut((*t).tgid) {
+            if (*leader).used != 0 {
+                return leader;
+            }
+        }
+    }
+    t
+}
+
+/// Build the full user register image for a fork child from the parent's
+/// saved syscall frame.  The child resumes at the same instruction with
+/// `rax = 0`.
+unsafe fn fork_child_regs(f: &NativeRegs) -> sched::UserRegs {
+    sched::UserRegs {
+        rax: 0,
+        rbx: f.rbx,
+        rcx: f.rcx,
+        rdx: f.rdx,
+        rsi: f.rsi,
+        rdi: f.rdi,
+        rbp: f.rbp,
+        r8: f.r8,
+        r9: f.r9,
+        r10: f.r10,
+        r11: f.r11,
+        r12: f.r12,
+        r13: f.r13,
+        r14: f.r14,
+        r15: f.r15,
+        rip: f.user_rip,
+        rsp: f.user_rsp,
+        rflags: f.rflags,
+    }
+}
+
+/// `SYS_FORK` (83): COW clone of the calling native process.
+///
+/// Failure is atomic: the child address space, task slot, kernel stack and
+/// descriptor table are all acquired before the child is enqueued.  On
+/// success the parent returns the child pid and the child returns 0 from the
+/// same syscall.  Native threads may not fork (EINVAL); that keeps the child's
+/// register image and process identity unambiguous.
+unsafe fn sys_fork(f: &mut NativeRegs) -> i64 {
+    let src = sched::current();
+    if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
+        return EINVAL;
+    }
+    if (*src).thread != 0 {
+        return EINVAL;
+    }
+    // A DRM shared mapping has no per-address-space clone hook: the buffer's
+    // ownership record belongs to the parent, so a forked child could outlive
+    // the pages.  Refuse instead of corrupting the buffer.
+    if crate::drm::pml4_has_mappings((*src).pml4) {
+        return ENODEV;
+    }
+    let space = match crate::vmm::fork_address_space((*src).pml4) {
+        Some(s) => s,
+        None => return ENOMEM,
+    };
+    if !crate::memfd::clone_space_refs((*src).pml4, space.pml4) {
+        crate::user::destroy_address_space(space.pml4);
+        return ENOMEM;
+    }
+    let regs = fork_child_regs(f);
+    let Some(pid) = sched::create_native_fork(src, space.pml4, space.vdso_pa, &regs) else {
+        // destroy_address_space releases the memfd references and COW frames.
+        crate::user::destroy_address_space(space.pml4);
+        return ENOMEM;
+    };
+    crate::user::publish_vdso(pid, space.vdso_pa, (*src).id);
+    pid as i64
+}
+
+/// `SYS_THREAD_CREATE` (84): create a native thread sharing the caller's
+/// address space and descriptor table.  `stack_top` must point into the
+/// native user window; the kernel starts the thread at `entry` with
+/// `rdi = arg`, `rsp = (stack_top & !15) - 8` and `fs_base = tls_base`.
+unsafe fn sys_thread_create(entry: u64, arg: u64, stack_top: u64, tls_base: u64) -> i64 {
+    let src = sched::current();
+    if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
+        return EINVAL;
+    }
+    if entry < user::USER_BASE || entry >= user::USER_LIMIT {
+        return EINVAL;
+    }
+    if stack_top <= user::USER_BASE + 64 || stack_top >= user::USER_LIMIT {
+        return EINVAL;
+    }
+    let rsp = (stack_top & !15) - 8;
+    if tls_base != 0 && tls_base >= user::USER_LIMIT {
+        return EINVAL;
+    }
+    match sched::create_native_thread(src, entry, arg, rsp, tls_base) {
+        Some(tid) => tid as i64,
+        None => ENOMEM,
+    }
+}
+
+/// `SYS_THREAD_JOIN` (85): block until `tid` exits, write its i32 exit code
+/// (when `status_ptr != 0`) and reap the thread slot.  Only a thread of the
+/// caller's own process can be joined, once.
+unsafe fn sys_thread_join(tid: u32, status_ptr: u64) -> i64 {
+    let src = sched::current();
+    if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
+        return EINVAL;
+    }
+    if (*src).thread != 0 {
+        // Only the group leader owns the joinable-thread table and the
+        // process-level status word; joining from a sibling would need a
+        // second reaper.  Keep it well-defined and simple.
+        return EINVAL;
+    }
+    let tgid = (*src).tgid;
+    loop {
+        match sched::native_thread_info(tgid, tid) {
+            None => return ENOENT,
+            Some(info) => {
+                if info.detached {
+                    return EINVAL;
+                }
+                if info.zombie {
+                    if status_ptr != 0 {
+                        let pml4 = (*src).pml4;
+                        if user::copy_to_user(
+                            pml4,
+                            status_ptr,
+                            &info.code.to_le_bytes(),
+                        )
+                        .is_err()
+                        {
+                            return EFAULT;
+                        }
+                    }
+                    sched::reap(info.slot);
+                    return 0;
+                }
+            }
+        }
+        if crate::native_sig::pending() {
+            return EINTR;
+        }
+        sched::sleep_ms(1);
+    }
+}
+
+/// `SYS_THREAD_DETACH` (86): detach a thread so its slot is reaped when it
+/// exits.  A join on a detached thread returns EINVAL.
+unsafe fn sys_thread_detach(tid: u32) -> i64 {
+    let src = sched::current();
+    if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
+        return EINVAL;
+    }
+    let tgid = (*src).tgid;
+    match sched::detach_native_thread(tgid, tid) {
+        Some((slot, zombie)) => {
+            if zombie {
+                sched::reap(slot);
+            }
+            0
+        }
+        None => ENOENT,
+    }
+}
+
 unsafe fn sys_brk(addr: u64) -> i64 {
-    let t = &mut *sched::current();
-    let old = t.brk;
+    let t = mm_task();
+    if t.is_null() {
+        return EINVAL;
+    }
+    let old = (*t).brk;
     if addr == 0 {
         return old as i64;
     }
-    if addr < t.brk_start {
+    if addr < (*t).brk_start {
         return EINVAL;
     }
     if addr > user::USER_HEAP_LIMIT {
@@ -1550,11 +1759,11 @@ unsafe fn sys_brk(addr: u64) -> i64 {
         let start = (old + 4095) & !4095;
         let end = (addr + 4095) & !4095;
         if end > start {
-            if user::map_range(t.pml4, start, end - start, true, false).is_err() {
+            if user::map_range((*t).pml4, start, end - start, true, false).is_err() {
                 return ENOMEM;
             }
         }
-        t.brk = addr;
+        (*t).brk = addr;
         return addr as i64;
     }
     if addr < old {
@@ -1562,13 +1771,10 @@ unsafe fn sys_brk(addr: u64) -> i64 {
         let end = (old + 4095) & !4095;
         let mut p = start;
         while p < end {
-            if let Some(pa) = crate::vmm::unmap_page(t.pml4, p) {
-                crate::pmm::free_page(pa);
-                crate::vmm::flush_page(p);
-            }
+            crate::vmm::release_user_page((*t).pml4, p);
             p += 4096;
         }
-        t.brk = addr;
+        (*t).brk = addr;
         return addr as i64;
     }
     old as i64
@@ -1594,7 +1800,7 @@ unsafe fn sys_spawn(path_ptr: u64, path_len: usize, stdout_fd: i32) -> i64 {
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
-    let parent = sched::current_pid();
+    let parent = sched::current_tgid();
     let pid = match user::spawn(path, &[], parent) {
         Ok(p) => p,
         Err(e) => return e as i64,
@@ -1816,7 +2022,7 @@ unsafe fn sys_spawn_ex(req_ptr: u64) -> i64 {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let parent = sched::current_pid();
+    let parent = sched::current_tgid();
     // Create the child and install its stdio as one non-preemptible step.
     // `create_user` enqueues a READY task immediately; without this gate the
     // child can run before `install_child_std` and see the parent's serial
@@ -1926,6 +2132,13 @@ unsafe fn sys_exec(req_ptr: u64, frame: *mut NativeRegs) -> i64 {
     if frame.is_null() {
         // The legacy interrupt_dispatch path has no saved user frame to
         // rewrite; native user code always reaches exec through syscall/int80.
+        return EINVAL;
+    }
+    // exec replaces the whole address space, including pages other native
+    // threads are running on.  Reject a live thread group instead of freeing
+    // a PML4 that a sibling still uses.
+    let cur = sched::current();
+    if cur.is_null() || (*cur).thread != 0 || sched::group_has_threads((*cur).tgid) {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
@@ -2330,8 +2543,11 @@ unsafe fn sys_fb_info(ptr: u64) -> i64 {
 }
 
 unsafe fn sys_fb_map() -> i64 {
-    let t = &mut *sched::current();
-    if t.fb_mapped {
+    let t = mm_task();
+    if t.is_null() {
+        return EINVAL;
+    }
+    if (*t).fb_mapped {
         return user::USER_FB_BASE as i64;
     }
     let (addr, _, h, pitch, _, _, _, _, present) = console::fb_geometry();
@@ -2339,10 +2555,10 @@ unsafe fn sys_fb_map() -> i64 {
         return EINVAL;
     }
     let size = pitch as u64 * h as u64;
-    if user::map_phys_range(t.pml4, user::USER_FB_BASE, addr, size).is_err() {
+    if user::map_phys_range((*t).pml4, user::USER_FB_BASE, addr, size).is_err() {
         return ENOMEM;
     }
-    t.fb_mapped = true;
+    (*t).fb_mapped = true;
     user::USER_FB_BASE as i64
 }
 
@@ -2376,15 +2592,18 @@ unsafe fn sys_mmap(len: usize, prot: u32) -> i64 {
         return EINVAL;
     }
     let len = (len + 4095) & !4095;
-    let t = &mut *sched::current();
-    let addr = t.mmap_next;
+    let t = mm_task();
+    if t.is_null() {
+        return EINVAL;
+    }
+    let addr = (*t).mmap_next;
     if addr + len as u64 > user::USER_MMAP_LIMIT {
         return ENOMEM;
     }
-    if user::map_range(t.pml4, addr, len as u64, prot & 1 != 0 || prot == 0, prot & 2 != 0).is_err() {
+    if user::map_range((*t).pml4, addr, len as u64, prot & 1 != 0 || prot == 0, prot & 2 != 0).is_err() {
         return ENOMEM;
     }
-    t.mmap_next = addr + len as u64;
+    (*t).mmap_next = addr + len as u64;
     addr as i64
 }
 
@@ -2392,21 +2611,16 @@ unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {
     if addr < user::USER_MMAP_BASE || addr >= user::USER_MMAP_LIMIT || len == 0 {
         return EINVAL;
     }
-    let t = &mut *sched::current();
+    let t = mm_task();
+    if t.is_null() {
+        return EINVAL;
+    }
     let end = (addr + len as u64 + 4095) & !4095;
     let mut p = addr & !4095;
     while p < end && p < user::USER_MMAP_LIMIT {
-        // A `SHARED` leaf belongs to a memfd, the file page cache or a DRM
-        // dumb buffer: unmap the PTE but never return the page to the PMM.
-        let shared = crate::vmm::walk(t.pml4, p)
-            .map(|e| e & crate::vmm::SHARED != 0)
-            .unwrap_or(false);
-        if let Some(pa) = crate::vmm::unmap_page(t.pml4, p) {
-            if !shared {
-                crate::pmm::free_page(pa);
-            }
-            crate::vmm::flush_page(p);
-        }
+        // COW/COW_RO leaves drop a frame reference; SHARED leaves belong to a
+        // memfd/file/DRM object and are only unmapped.
+        crate::vmm::release_user_page((*t).pml4, p);
         p += 4096;
     }
     0
@@ -2958,7 +3172,7 @@ unsafe fn sys_wait_status(pid: i32, options: u32, status_ptr: u64) -> i64 {
         // Only "one child" and "any child" are supported in M1.
         return EINVAL;
     }
-    let parent = sched::current_pid();
+    let parent = sched::current_tgid();
     let pml4 = (*sched::current()).pml4;
     let want_stop = options & WUNTRACED != 0;
     let want_cont = options & WCONTINUED != 0;
@@ -4077,8 +4291,11 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
     if shared == private || flags & !(MAP_SHARED | MAP_PRIVATE) != 0 {
         return EINVAL;
     }
-    let pml4 = (*sched::current()).pml4;
-    let t = sched::current();
+    let t = mm_task();
+    if t.is_null() {
+        return EINVAL;
+    }
+    let pml4 = (*t).pml4;
     let base = (*t).mmap_next;
     let Some(end) = base.checked_add(len as u64) else {
         return ENOMEM;
@@ -4196,15 +4413,7 @@ unsafe fn sys_mmap_fd(fd: i32, len: usize, prot: u32, flags: u32, offset: u64) -
 unsafe fn native_unmap_range(pml4: u64, start: u64, end: u64) {
     let mut p = start;
     while p < end {
-        let shared = crate::vmm::walk(pml4, p)
-            .map(|e| e & crate::vmm::SHARED != 0)
-            .unwrap_or(false);
-        if let Some(pa) = crate::vmm::unmap_page(pml4, p) {
-            if !shared {
-                crate::pmm::free_page(pa);
-            }
-            crate::vmm::flush_page(p);
-        }
+        crate::vmm::release_user_page(pml4, p);
         p += 4096;
     }
 }

@@ -3682,6 +3682,21 @@ pub fn fork_pml4(src: u64, dst: u64) -> bool {
 /// stay owned by the DRM buffer (a leaked handle must never become a dangling
 /// PTE); a GEM mapping reference is released and the pages are freed only when
 /// the last handle/mapping reference disappears.
+/// True when `pml4` owns at least one live DRM mapping record.  Native fork
+/// refuses such a process because the buffer-ownership record has no
+/// per-address-space clone hook; sharing the PTEs without duplicating the
+/// record could outlive the pages.
+pub fn pml4_has_mappings(pml4: u64) -> bool {
+    if !present() {
+        return false;
+    }
+    let _g = DRM_LOCK.lock();
+    unsafe {
+        let maps = &*ptr::addr_of!(MAPPINGS);
+        maps.iter().any(|m| m.used && m.pml4 == pml4)
+    }
+}
+
 pub fn release_pml4(pml4: u64) {
     if !present() {
         return;

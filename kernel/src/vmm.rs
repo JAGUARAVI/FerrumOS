@@ -37,7 +37,33 @@ pub const REF: u64 = 1 << 11;
 /// safe low software bit (9..11).  Bits 12..51 are physical address bits, so
 /// an earlier draft's `1<<12` silently added 4 KiB to every cache PTE.
 pub const CACHE: u64 = 1 << 52;
+/// Software bit: a private *read-only* page shared by native `fork`.  Teardown
+/// drops one frame reference like [`COW`], but a write fault is a genuine
+/// protection violation (there is no writable copy to break).  Separating the
+/// two states is what lets text segments be shared without ever becoming
+/// writable through the COW fault path.
+pub const COW_RO: u64 = 1 << 53;
 pub const NX: u64 = 1 << 63;
+
+const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+/// Result of cloning a native address space for `fork`.  Every value is
+/// measured, so probes can prove the clone shared pages instead of copying
+/// them.
+#[derive(Clone, Copy)]
+pub struct ForkSpace {
+    pub pml4: u64,
+    /// Fresh vDSO page owned by the child (the identity fields differ).
+    pub vdso_pa: u64,
+    /// Writable private leaves now shared copy-on-write.
+    pub pages_cow: u64,
+    /// Read-only private leaves shared by reference.
+    pub pages_ro: u64,
+    /// Leaves whose physical page belongs to an object (memfd/DRM/page cache).
+    pub pages_shared: u64,
+    /// Newly allocated intermediate page-table pages (not data pages).
+    pub tables: u64,
+}
 
 /// Design ceiling for the identity map and the PMM: 64 GiB.
 pub const PHYS_MAX: u64 = 64 * 1024 * 1024 * 1024;
@@ -682,6 +708,280 @@ pub unsafe fn translate(pml4_phys: u64, va: u64) -> Option<u64> {
         Some((e & 0x000F_FFFF_FFFF_F000) | (va & 0xFFF))
     }
 }
+
+/// Pointer to the live leaf PTE for `va` in a user PML4.  Returns `None` for
+/// an absent hierarchy, a supervisor-only entry, or a huge leaf: native user
+/// address spaces only use 4 KiB user leaves, and rewriting a page-table entry
+/// in place is what makes the COW break a single 8-byte store.
+pub unsafe fn leaf_pte_ptr(pml4_phys: u64, va: u64) -> Option<*mut u64> {
+    let pml4 = &mut *(phys_to_virt(pml4_phys) as *mut PageTable);
+    let e4 = pml4.entries[pml4_index(va)];
+    if e4 & PRESENT == 0 || e4 & USER == 0 || e4 & HUGE != 0 {
+        return None;
+    }
+    let pdpt = &mut *(phys_to_virt(e4 & ADDR_MASK) as *mut PageTable);
+    let e3 = pdpt.entries[pdpt_index(va)];
+    if e3 & PRESENT == 0 || e3 & USER == 0 || e3 & HUGE != 0 {
+        return None;
+    }
+    let pd = &mut *(phys_to_virt(e3 & ADDR_MASK) as *mut PageTable);
+    let e2 = pd.entries[pd_index(va)];
+    if e2 & PRESENT == 0 || e2 & USER == 0 || e2 & HUGE != 0 {
+        return None;
+    }
+    let pt = &mut *(phys_to_virt(e2 & ADDR_MASK) as *mut PageTable);
+    Some(&mut pt.entries[pt_index(va)] as *mut u64)
+}
+
+/// Break one native COW leaf: allocate a private page, copy the old contents
+/// and install it writable.  Returns false when the entry is not a writable
+/// COW page (a read-only [`COW_RO`] share or a genuine protection fault).
+///
+/// This runs in the page-fault path and from the kernel copy helpers, so it
+/// takes no scheduler lock and allocates at most one page.  The old page is
+/// released with `frame::ref_drop`, which frees it only when this mapping was
+/// the last one.
+pub unsafe fn break_cow_page(pml4_phys: u64, va: u64) -> bool {
+    let Some(pte) = leaf_pte_ptr(pml4_phys, va & !0xfff) else {
+        return false;
+    };
+    let old = *pte;
+    if old & PRESENT == 0 || old & COW == 0 || old & WRITE != 0 {
+        return false;
+    }
+    let old_pa = old & ADDR_MASK;
+    let Some(new_pa) = pmm::alloc_zeroed_page() else {
+        return false;
+    };
+    core::ptr::copy_nonoverlapping(
+        phys_to_virt(old_pa) as *const u8,
+        phys_to_virt(new_pa) as *mut u8,
+        PAGE_SIZE as usize,
+    );
+    // Preserve every permission/software bit except COW; the page becomes a
+    // normal writable private page.  ACCESSED/DIRTY describe the new page.
+    *pte = new_pa | ((old & !ADDR_MASK & !COW & !DIRTY) | WRITE | PRESENT);
+    cpu::invlpg(va);
+    if crate::frame::ref_drop(old_pa) {
+        pmm::free_page(old_pa);
+    }
+    true
+}
+
+/// Native `#PF` handler for copy-on-write and shared-page teardown.  Called
+/// from the exception path before the Linux handler; returns false for any
+/// fault that is not a native writable-COW break, including a native thread's
+/// write to a shared read-only [`COW_RO`] text page.
+pub fn handle_native_cow_fault(va: u64, error: u64) -> bool {
+    // Present + write is the only fault this handler owns.
+    if error & 3 != 3 {
+        return false;
+    }
+    unsafe {
+        let t = crate::sched::current();
+        if t.is_null() || (*t).abi != 0 || (*t).user == 0 || (*t).pml4 == 0 {
+            return false;
+        }
+        break_cow_page((*t).pml4, va)
+    }
+}
+
+/// Release one native user leaf (munmap, brk shrink, mmap rollback).  A COW or
+/// COW_RO leaf drops one frame reference; a `SHARED`/`REF` leaf belongs to an
+/// object and is only unmapped.  Returns the physical address that was
+/// unmapped, or `None` when the leaf was absent.
+pub unsafe fn release_user_page(pml4_phys: u64, va: u64) -> Option<u64> {
+    let e = walk(pml4_phys, va & !0xfff)?;
+    if e & PRESENT == 0 || e & USER == 0 {
+        return None;
+    }
+    let pa = e & ADDR_MASK;
+    let shared_ref = e & (COW | COW_RO) != 0;
+    let object = e & (SHARED | REF) != 0;
+    let removed = unmap_page(pml4_phys, va & !0xfff);
+    if removed.is_some() {
+        if shared_ref {
+            if crate::frame::ref_drop(pa) {
+                pmm::free_page(pa);
+            }
+        } else if !object {
+            pmm::free_page(pa);
+        }
+    }
+    removed
+}
+
+/// Clone a native user address space for `fork`.
+///
+/// The child gets fresh PML4/PDPT/PD/PT pages but shares every private data
+/// page with the parent: writable leaves become read-only [`COW`] in both
+/// spaces, read-only leaves become [`COW_RO`], object-backed (`SHARED`/`REF`)
+/// leaves and the framebuffer (`PML4[4]`) stay shared as-is.  No data page is
+/// copied, and the only per-page cost is one refcount bump plus two PTE
+/// stores.
+///
+/// The vDSO page is the exception: it carries pid/ppid identity and must not
+/// be shared, so the child gets a fresh copy.
+///
+/// `memfd::clone_space_refs` is called by the caller (the syscall layer owns
+/// the object-reference rollback); DRM shared mappings are rejected before
+/// this function runs.
+pub unsafe fn fork_address_space(src_pml4: u64) -> Option<ForkSpace> {
+    let dst_pml4 = pmm::alloc_zeroed_page()?;
+    let mut out = ForkSpace {
+        pml4: dst_pml4,
+        vdso_pa: 0,
+        pages_cow: 0,
+        pages_ro: 0,
+        pages_shared: 0,
+        tables: 0,
+    };
+    {
+        let k = &*(phys_to_virt(kernel_pml4_phys()) as *const PageTable);
+        let d = &mut *(phys_to_virt(dst_pml4) as *mut PageTable);
+        for i in 0..512 {
+            d.entries[i] = k.entries[i];
+        }
+        // USER_BASE (PML4[2]) and USER_FB_BASE (PML4[4]) are the only native
+        // user windows.  Everything else is the shared kernel map.
+        for idx in [2usize, 4usize] {
+            d.entries[idx] = 0;
+            if !clone_user_subtree(src_pml4, dst_pml4, idx, idx == 4, &mut out) {
+                // The child tree may be partially built.  Its destructor
+                // drops the frame references the clone took; the parent's
+                // pages stay COW, which is functionally correct (the next
+                // write breaks them) and bounded to one failed fork.
+                crate::user::destroy_address_space(dst_pml4);
+                return None;
+            }
+        }
+    }
+    if out.vdso_pa == 0 || out.pml4 == 0 {
+        crate::user::destroy_address_space(dst_pml4);
+        return None;
+    }
+    // One full flush covers every parent PTE that lost WRITE.  Per-leaf
+    // invlpg would be correct but strictly slower for the same effect.
+    flush_tlb();
+    Some(out)
+}
+
+unsafe fn clone_user_subtree(
+    src_pml4: u64,
+    dst_pml4: u64,
+    idx: usize,
+    is_fb: bool,
+    out: &mut ForkSpace,
+) -> bool {
+    let src = &*(phys_to_virt(src_pml4) as *const PageTable);
+    let se = src.entries[idx];
+    if se & PRESENT == 0 {
+        return true;
+    }
+    if se & HUGE != 0 {
+        return false;
+    }
+    let Some(pdpt_pa) = pmm::alloc_zeroed_page() else {
+        return false;
+    };
+    out.tables += 1;
+    {
+        let dst = &mut *(phys_to_virt(dst_pml4) as *mut PageTable);
+        dst.entries[idx] = pdpt_pa | PRESENT | WRITE | USER;
+    }
+    let s3 = &*(phys_to_virt(se & ADDR_MASK) as *const PageTable);
+    let d3 = &mut *(phys_to_virt(pdpt_pa) as *mut PageTable);
+    for i in 0..512 {
+        let e3 = s3.entries[i];
+        if e3 & PRESENT == 0 {
+            continue;
+        }
+        if e3 & HUGE != 0 {
+            return false;
+        }
+        let Some(pd_pa) = pmm::alloc_zeroed_page() else {
+            return false;
+        };
+        out.tables += 1;
+        d3.entries[i] = pd_pa | PRESENT | WRITE | USER;
+        let s2 = &*(phys_to_virt(e3 & ADDR_MASK) as *const PageTable);
+        let d2 = &mut *(phys_to_virt(pd_pa) as *mut PageTable);
+        for j in 0..512 {
+            let e2 = s2.entries[j];
+            if e2 & PRESENT == 0 {
+                continue;
+            }
+            if e2 & HUGE != 0 {
+                return false;
+            }
+            let Some(pt_pa) = pmm::alloc_zeroed_page() else {
+                return false;
+            };
+            out.tables += 1;
+            d2.entries[j] = pt_pa | PRESENT | WRITE | USER;
+            let s1 = &mut *(phys_to_virt(e2 & ADDR_MASK) as *mut PageTable);
+            let d1 = &mut *(phys_to_virt(pt_pa) as *mut PageTable);
+            for k in 0..512 {
+                let pte = s1.entries[k];
+                if pte & PRESENT == 0 || pte & USER == 0 {
+                    continue;
+                }
+                let va = ((idx as u64) << 39)
+                    | ((i as u64) << 30)
+                    | ((j as u64) << 21)
+                    | ((k as u64) << 12);
+                if is_fb {
+                    // Device memory: the page belongs to the framebuffer, not
+                    // the PMM.  Share the PTE verbatim and never refcount it.
+                    d1.entries[k] = pte;
+                    out.pages_shared += 1;
+                    continue;
+                }
+                if va == crate::user::USER_VDSO_BASE {
+                    let old_pa = pte & ADDR_MASK;
+                    let Some(new_pa) = pmm::alloc_zeroed_page() else {
+                        return false;
+                    };
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(old_pa) as *const u8,
+                        phys_to_virt(new_pa) as *mut u8,
+                        PAGE_SIZE as usize,
+                    );
+                    // The vDSO is a read-only user page in both spaces.
+                    d1.entries[k] = new_pa
+                        | (pte & !ADDR_MASK & !(WRITE | COW | COW_RO | SHARED | REF | DIRTY))
+                        | PRESENT;
+                    out.vdso_pa = new_pa;
+                    continue;
+                }
+                if pte & (SHARED | REF) != 0 || pte & CACHE != 0 {
+                    // Object-owned pages keep their permissions; the object
+                    // tracks the mapping reference, not the frame database.
+                    d1.entries[k] = pte;
+                    out.pages_shared += 1;
+                    continue;
+                }
+                let pa = pte & ADDR_MASK;
+                if !crate::frame::ref_add(pa) {
+                    return false;
+                }
+                if pte & WRITE != 0 {
+                    let shared = (pte & !WRITE & !COW_RO) | COW;
+                    s1.entries[k] = shared;
+                    d1.entries[k] = shared;
+                    out.pages_cow += 1;
+                } else {
+                    let shared = pte | COW_RO;
+                    s1.entries[k] = shared;
+                    d1.entries[k] = shared;
+                    out.pages_ro += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
 
 pub unsafe fn zero_phys_page(pa: u64) {
     core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize);

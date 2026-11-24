@@ -314,6 +314,9 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         0
     };
     if f.is_user() {
+        if vector == 14 && crate::vmm::handle_native_cow_fault(cr2, f.error) {
+            return;
+        }
         if vector == 14 && crate::linux::handle_user_page_fault(cr2, f.error) {
             return;
         }

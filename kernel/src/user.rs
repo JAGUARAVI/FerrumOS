@@ -428,8 +428,10 @@ unsafe fn map_vdso(pml4: u64) -> Result<u64, i32> {
 /// Fill the freshly mapped page before the new task is published.  If a
 /// preempting timer lets the child run first, its `magic_version` is still
 /// zero and the userlib wrappers fall back to the trap syscall until the
-/// next refresh writes the real values.
-unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
+/// next refresh writes the real values.  Public so the native fork path can
+/// publish the child's fresh vDSO page (the identity fields differ from the
+/// parent's).
+pub unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
     let (uid, gid) = match sched::task_mut(pid) {
         Some(t) => ((*t).cred.euid, (*t).cred.egid),
         None => (0, 0),
@@ -510,11 +512,21 @@ pub unsafe fn copy_to_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i32> {
         if cur < USER_BASE || cur >= USER_LIMIT {
             return Err(EFAULT);
         }
-        let e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
+        let page = cur & !0xfff;
+        let mut e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
+        // A native `fork` leaves the parent's writable pages read-only COW.
+        // A kernel copy into such a page (a syscall result written to the
+        // user stack, a signal frame) must give this address space its own
+        // copy instead of writing through to the other process.
+        if e & vmm::COW != 0 && e & vmm::SHARED == 0 {
+            if !vmm::break_cow_page(pml4, page) {
+                return Err(EFAULT);
+            }
+            e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
+        }
         if e & vmm::PRESENT == 0 || e & vmm::USER == 0 || e & vmm::WRITE == 0 {
             return Err(EFAULT);
         }
-        let page = cur & !0xfff;
         let in_page = (cur & 0xfff) as usize;
         let n = (4096 - in_page).min(data.len() - done);
         let pa = (e & page_mask()) | in_page as u64;
@@ -582,8 +594,19 @@ unsafe fn free_user_tree(pml4: u64, idx: usize, free_leaves: bool) {
                     // `SHARED` leaves belong to a memfd, the file page cache
                     // or a DRM dumb buffer.  Their object owns the page; the
                     // address space only owns the PTE.
-                    if free_leaves && pte & vmm::SHARED == 0 {
-                        pmm::free_page(pte & mask);
+                    if free_leaves && pte & (vmm::SHARED | vmm::REF) == 0 {
+                        let pa = pte & mask;
+                        // Native fork shares private pages: COW (writable)
+                        // and COW_RO (read-only) leaves hold one frame
+                        // reference each and are freed only by the last
+                        // mapping.
+                        if pte & (vmm::COW | vmm::COW_RO) != 0 {
+                            if crate::frame::ref_drop(pa) {
+                                pmm::free_page(pa);
+                            }
+                        } else {
+                            pmm::free_page(pa);
+                        }
                     }
                     (*pt).entries[k] = 0;
                 }
