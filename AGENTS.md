@@ -64,7 +64,7 @@ The user's explicit steering for this repository:
   `/usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd`.
 - Core suites: `make test` (mock selftest + BIOS + UEFI, 36/36 each),
   `make test-smp`, `make test-fs`, `make test-4kn`, `make test-net`, `make test-linux`,
-  `make test-threads`, `make test-browser`, `make test-usb`,
+  `make test-threads`, `make test-aslr`, `make test-browser`, `make test-usb`,
   `make test-usb-storage`, `make test-usb-hub`, `make test-net-sockets`,
   `make test-irq`, `make test-nativejs`,
   `make test-dom`, `make test-drm`, `make test-wayland`,
@@ -193,6 +193,14 @@ The user's explicit steering for this repository:
   group leader, and an address-space refcount; futex wait can block.  Linux
   and native ring-3 tasks are BSP-pinned while `sched.rs` uses per-CPU
   current/idle state; the syscall entry path is not cross-CPU reentrant.
+- Linux ASLR M1 is implemented (`docs/ASLR.md`): per-exec randomized stack
+  base, high-mmap cursor, PIE/ET_DYN load bias and ld.so base, bounded within
+  the existing low-window/high-arena invariants.  `personality(ADDR_NO_RANDOMIZE)`
+  and the deterministic fallback are honored through exec/fork/clone.
+  `make test-aslr` proves variation for static/PIE/dynamic shapes and fixed
+  layouts under `ADDR_NO_RANDOMIZE`.  This is not KPTI, kernel-stack/vDSO
+  randomization, full Linux `mmap_rnd_bits` parity or hardware evidence.
+
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
   `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
   demand-paged with zero-fill faults and COW `fork` (A66,
@@ -207,8 +215,11 @@ The user's explicit steering for this repository:
   windows and a bounded file-backed page cache are implemented; X11 and
   Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on BIOS and
   UEFI ATA and Firefox writes a profile; the NSS SQL DB is staged and
-  queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven. Current blockers are headless `gfxtest`/gdk-pixbuf and
-  content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
+  queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven.
+  The latest headless trace produced no EOPNOTSUPP; its stall resolves to
+  `ferrum_kernel::ata::insw` on the 2 GiB FFS2 image.  ATA bus-master DMA with
+  PIO fallback is merged for the retest.  See `tests/firefox/README.md` and
+  `docs/FIREFOX.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
@@ -364,9 +375,11 @@ The user's explicit steering for this repository:
   then `hostfs --image IMG --put HOST GUEST`, `--get GUEST HOST`,
   `--ls PATH` or `--check` edits/inspects **FFS2** images. It takes a raw
   FFS2 image, not the partitioned disk image: copy `build/ffs2.img` first.
-  Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for the host FFS2 core. `make test-fs` uses `-M pc` because the ATA
-  PIO driver needs the i440fx primary IDE; the q35 `make run` path may not
-  expose a drive. `make clean` removes `build/ffs2.img` and both hybrid
+  Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for the host FFS2 core.  The
+  legacy ATA driver uses PCI bus-master DMA with a PIO fallback
+  (`docs/ATA_DMA.md`; `python3 tests/fs/ata_dma_test.py`).  `make test-fs`
+  uses `-M pc` because the i440fx primary IDE is the validated ATA path; the
+  q35 `make run` path may not expose a drive. `make clean` removes `build/ffs2.img` and both hybrid
   images; delete them manually after an FS layout/format change if you are
   not running `make clean`, or they stay at the old size. `make hostfs`
   builds `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit
