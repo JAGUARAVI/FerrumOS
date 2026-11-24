@@ -25,7 +25,35 @@ pub const USER_STACK_TOP: u64 = USER_BASE + 0x01E0_0000; // 30 MiB
 pub const USER_STACK_SIZE: u64 = 0x20_0000; // 2 MiB (Boa parser/VM recursion)
 pub const USER_HEAP_LIMIT: u64 = USER_STACK_TOP - USER_STACK_SIZE - 0x1000;
 pub const USER_MMAP_BASE: u64 = USER_BASE + 0x01FF_F000; // 32 MiB - 4 KiB (32 MiB window up to vDSO)
-pub const USER_MMAP_LIMIT: u64 = USER_VDSO_BASE; // reserve the vDSO page
+
+/// Native image layout (all inside the 64 MiB user window):
+///
+/// ```text
+///   4 MiB  static ET_EXEC / static-PIE / PT_INTERP interpreter
+///   8 MiB  ET_DYN executable that carries PT_INTERP
+///  26 MiB  static TLS block (PT_TLS), thread pointer at its end
+///  28 MiB  stack (2 MiB)
+///  32 MiB  anonymous mmap arena
+///  64 MiB - 8 KiB   PT_INTERP startup handoff page (RW+NX, mapped only
+///                   for a dynamic executable)
+///  64 MiB - 4 KiB   vDSO
+/// ```
+///
+/// Splitting the static and dynamic executable bases lets `/bin/ld-ferrum`
+/// stay a plain ET_EXEC at the historical 4 MiB load address (so the normal
+/// initrd validator and mkinitrd accept it) while a dynamic executable it
+/// relocates starts one image window higher.
+pub const USER_IMAGE_BASE: u64 = USER_BASE + 0x0040_0000; // 4 MiB
+pub const USER_DYN_BASE: u64 = USER_BASE + 0x0080_0000; // 8 MiB
+pub const USER_INTERP_BASE: u64 = USER_BASE + 0x0040_0000; // 4 MiB
+/// The interpreter image must end below the dynamic executable's base.
+pub const USER_INTERP_LIMIT: u64 = USER_DYN_BASE;
+/// Static TLS block.  Its end is the thread pointer (x86_64 variant II), so
+/// the block lives at negative offsets from TP.  Bounded to 64 KiB.
+pub const USER_TLS_BASE: u64 = USER_BASE + 0x01A0_0000; // 26 MiB
+pub const USER_TLS_MAX: u64 = 0x1_0000;
+
+pub const USER_MMAP_LIMIT: u64 = USER_STARTUP_BASE; // reserve startup + vDSO pages
 pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
 
 /// Native `SYS_EXEC`/`SYS_SPAWN_LINUX` request limits.  These are also the
@@ -34,12 +62,91 @@ pub const USER_FB_BASE: u64 = 0x0000_0200_0000_0000; // 2 TiB, PML4 index 4
 pub const EXEC_MAX_STRINGS: usize = 64;
 pub const EXEC_MAX_STRING_LEN: usize = 4096;
 
+/// Auxiliary-vector tags published on the native initial stack.  Only the
+/// standard tags a native program can meaningfully use are emitted; the
+/// native ABI has no `AT_RANDOM`/`AT_HWCAP` consumer yet.  The private
+/// `AT_FERRUM_LOAD_TSC` tag is a measurement hook: it is the TSC sampled at
+/// the start of the spawn/exec, so a native program can report the exact
+/// kernel+loader cycles before its first instruction without an extra trap.
+pub const AT_NULL: u64 = 0;
+pub const AT_PHDR: u64 = 3;
+pub const AT_PHENT: u64 = 4;
+pub const AT_PHNUM: u64 = 5;
+pub const AT_PAGESZ: u64 = 6;
+pub const AT_BASE: u64 = 7;
+pub const AT_FLAGS: u64 = 8;
+pub const AT_ENTRY: u64 = 9;
+pub const AT_UID: u64 = 11;
+pub const AT_EUID: u64 = 12;
+pub const AT_GID: u64 = 13;
+pub const AT_EGID: u64 = 14;
+pub const AT_SECURE: u64 = 23;
+pub const AT_FERRUM_LOAD_TSC: u64 = 0x4653_0001;
+/// TSC cycles the kernel spent inside `build_native_image` (mapping, static
+/// PIE relocation, TLS, interpreter mapping, auxv/stack prep).  This is the
+/// clean load-work metric: it excludes scheduler wait and shell work, so a
+/// static, static-PIE and PT_INTERP spawn can be compared directly.
+pub const AT_FERRUM_KERNEL_CYCLES: u64 = 0x4653_0002;
+
+/// `PT_INTERP` handoff record written at [`USER_STARTUP_BASE`] before a
+/// dynamic native task is made runnable.  The native loader reads it once;
+/// it is the only kernel/user contract added for dynamic linking.  The
+/// loader mirrors this struct in `user/native_ld/ld.rs`; keep both and
+/// `docs/SYSCALL_ABI.md` in sync.
+#[repr(C)]
+pub struct NativeStartup {
+    /// "FERRUMDL" (little endian).
+    pub magic: u64,
+    pub version: u64,
+    pub flags: u64,
+    /// TSC sampled at the start of spawn/exec (same value as the auxv tag).
+    pub load_tsc: u64,
+    pub tsc_hz: u64,
+    /// Absolute load bias added to every link-time vaddr of the executable.
+    pub main_bias: u64,
+    pub main_base: u64,
+    pub main_end: u64,
+    pub main_entry: u64,
+    pub main_phdr: u64,
+    pub main_phnum: u64,
+    pub main_phentsize: u64,
+    pub main_dynamic: u64,
+    pub main_argc: u64,
+    pub main_argv: u64,
+    pub main_rsp: u64,
+    pub main_brk: u64,
+    pub interp_base: u64,
+    pub interp_entry: u64,
+    pub stack_top: u64,
+    pub stack_size: u64,
+    pub vdso: u64,
+    /// Thread pointer installed by the kernel for the main executable's
+    /// PT_TLS (0 when the executable has no TLS).
+    pub tls_tp: u64,
+    pub tls_size: u64,
+    pub _reserved: [u64; 4],
+}
+
+pub const NATIVE_STARTUP_MAGIC: u64 = u64::from_le_bytes(*b"FERRUMDL");
+pub const NATIVE_STARTUP_VERSION: u64 = 1;
+
+/// x86_64 FS.base MSR.  `sched.rs` owns the task field and restores FS.base
+/// from it on every switch; the exec path in this file must also update the
+/// live MSR because the exec'd image starts before any context switch.
+const MSR_FS_BASE: u32 = 0xC000_0100;
+
 /// Read-only native vDSO page, mapped at `USER_BASE + 64 MiB - 4 KiB` in
 /// every native task.  The stack ends at 30 MiB and mmap grows from 32 MiB up
 /// to (but not including) this page, so neither `brk` nor `mmap` can return
 /// it.  The `syscall`/`int 0x80` fast wrappers in `user/userlib.rs`
 /// read pid/ppid/uptime from here without trapping.
 pub const USER_VDSO_BASE: u64 = USER_BASE + 0x03FF_F000;
+/// PT_INTERP handoff page, one page below the vDSO.  Mapped RW+NX only for
+/// native ET_DYN executables that carry `PT_INTERP`; static programs never
+/// see it.  There is no native mprotect, and the page contains no secret:
+/// the loader validates the magic/version before using it.  `user/native_ld`
+/// mirrors this address and the struct below.
+pub const USER_STARTUP_BASE: u64 = USER_VDSO_BASE - 0x1000;
 pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0003_4653_5246; // "FRSF", version 3
 
 /// Longest ring-3 extrapolation from one anchor.  A native task re-anchors
@@ -655,6 +762,13 @@ pub struct NativeImage {
     pub vdso_pa: u64,
     pub argc: u64,
     pub argv_base: u64,
+    /// x86_64 variant-II thread pointer for the executable's PT_TLS (0 when
+    /// the image has no TLS).  Installed in the task with `sched::set_fs_base`
+    /// and, on the exec path where the task is already running, the live
+    /// FS.base MSR too.
+    pub tls_tp: u64,
+    pub tls_size: u64,
+    pub load_tsc: u64,
 }
 
 /// Copy an executable from the VFS into a kernel heap buffer.  Files may live
@@ -704,17 +818,20 @@ unsafe fn read_image_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
 /// Build the native initial stack.  The layout is
 ///
 /// ```text
-/// [argc][argv0..argvN-1][NULL][envp0..envpM-1][NULL][strings...]
+/// [argc][argv0..argvN-1][NULL][envp0..envpM-1][NULL][auxv pairs][strings...]
 /// ```
 ///
 /// This is the historical argc/argv layout plus an envp vector between the
 /// argv NULL terminator and the strings.  Old binaries that only walk argv
 /// keep working because they stop at the first NULL; `env_get` in
-/// `user/userlib.rs` starts after that NULL.
+/// `user/userlib.rs` starts after that NULL.  The auxv pairs sit between the
+/// envp NULL terminator and the strings, so the old envp scan stops before
+/// them; `user_enter` never needs to know they exist.
 unsafe fn build_native_stack(
     pml4: u64,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    auxv: &[u64],
 ) -> Result<(u64, u64, u64), i32> {
     let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
     let argc = argv.len().min(EXEC_MAX_STRINGS);
@@ -757,6 +874,21 @@ unsafe fn build_native_stack(
     }
 
     sp &= !15u64;
+    if auxv.len() % 2 != 0 {
+        return Err(EINVAL);
+    }
+    let aux_bytes = (auxv.len() * 8) as u64;
+    sp = match sp.checked_sub(aux_bytes) {
+        Some(v) => v,
+        None => return Err(EINVAL),
+    };
+    if sp < stack_bottom {
+        return Err(EINVAL);
+    }
+    for (i, v) in auxv.iter().enumerate() {
+        copy_to_user(pml4, sp + (i * 8) as u64, &v.to_le_bytes())?;
+    }
+
     let zero8 = [0u8; 8];
     sp -= 8;
     copy_to_user(pml4, sp, &zero8)?; // envp NULL terminator
@@ -777,6 +909,131 @@ unsafe fn build_native_stack(
     Ok((sp, argv_base, argc as u64))
 }
 
+/// Build the auxv pairs for a native initial stack.  Returns the flattened
+/// tag/value list (always terminated by AT_NULL/0).
+fn native_auxv(
+    loaded: &elf::Loaded,
+    interp_base: u64,
+    load_tsc: u64,
+    kernel_cycles: u64,
+    uid: u32,
+    gid: u32,
+) -> ([u64; 32], usize) {
+    let mut a = [0u64; 32];
+    let mut n = 0usize;
+    let mut push = |tag: u64, val: u64| {
+        if n + 2 <= a.len() {
+            a[n] = tag;
+            a[n + 1] = val;
+            n += 2;
+        }
+    };
+    push(AT_PAGESZ, 4096);
+    if loaded.phdr != 0 {
+        push(AT_PHDR, loaded.phdr);
+        push(AT_PHENT, loaded.phentsize as u64);
+        push(AT_PHNUM, loaded.phnum as u64);
+    }
+    push(AT_BASE, interp_base);
+    push(AT_ENTRY, loaded.entry);
+    push(AT_FLAGS, 0);
+    push(AT_UID, uid as u64);
+    push(AT_EUID, uid as u64);
+    push(AT_GID, gid as u64);
+    push(AT_EGID, gid as u64);
+    push(AT_SECURE, 0);
+    push(AT_FERRUM_LOAD_TSC, load_tsc);
+    push(AT_FERRUM_KERNEL_CYCLES, kernel_cycles);
+    push(AT_NULL, 0);
+    (a, n)
+}
+
+/// Map and initialise the executable's static TLS block.  x86_64 variant II:
+/// the thread pointer points at the end of the (page-rounded) block, so a
+/// variable whose link-time TLS offset is `o` lives at `TP - size + o`.
+/// Returns `(tp, size)`; pages are zero-filled by `map_range`, and only the
+/// PT_TLS initialisation image is copied over the block's first `filesz`
+/// bytes.
+unsafe fn map_tls(
+    pml4: u64,
+    tls: &elf::TlsInfo,
+    file: &[u8],
+) -> Result<(u64, u64), i32> {
+    let align = tls.align.max(1);
+    let block = (tls.memsz as u64 + align - 1) & !(align - 1);
+    if block == 0 || block > USER_TLS_MAX - 0x1000 {
+        return Err(ENOEXEC);
+    }
+    // One TCB page after the block keeps TP page-aligned (and therefore
+    // aligned for every PT_TLS alignment up to 4096).
+    let area = ((block + 0x1000 + 0xfff) & !0xfff) as u64;
+    if area > USER_TLS_MAX {
+        return Err(ENOEXEC);
+    }
+    map_range(pml4, USER_TLS_BASE, area, true, false)?;
+    let tp = USER_TLS_BASE + area;
+    let block_start = tp - block;
+    if tls.filesz != 0 {
+        let bytes = file
+            .get(tls.offset..tls.offset + tls.filesz)
+            .ok_or(ENOEXEC)?;
+        copy_to_user(pml4, block_start, bytes)?;
+    }
+    if block_start < USER_TLS_BASE || tp > USER_TLS_BASE + USER_TLS_MAX {
+        return Err(ENOEXEC);
+    }
+    Ok((tp, block))
+}
+
+/// Write the PT_INTERP handoff page.  The page is writable only while it is
+/// being filled; there is no mprotect in the native ABI, so it stays RW+NX.
+/// Nothing security-sensitive lives there.
+unsafe fn publish_startup(
+    pml4: u64,
+    loaded: &elf::Loaded,
+    interp: &elf::Loaded,
+    rsp: u64,
+    argc: u64,
+    argv_base: u64,
+    tls_tp: u64,
+    tls_size: u64,
+    load_tsc: u64,
+) -> Result<(), i32> {
+    map_range(pml4, USER_STARTUP_BASE, 4096, true, false)?;
+    let s = NativeStartup {
+        magic: NATIVE_STARTUP_MAGIC,
+        version: NATIVE_STARTUP_VERSION,
+        flags: 0,
+        load_tsc,
+        tsc_hz: crate::pit::tsc_hz(),
+        main_bias: loaded.bias,
+        main_base: loaded.image_base,
+        main_end: loaded.image_end,
+        main_entry: loaded.entry,
+        main_phdr: loaded.phdr,
+        main_phnum: loaded.phnum as u64,
+        main_phentsize: loaded.phentsize as u64,
+        main_dynamic: loaded.dynamic,
+        main_argc: argc,
+        main_argv: argv_base,
+        main_rsp: rsp,
+        main_brk: loaded.brk,
+        interp_base: interp.image_base,
+        interp_entry: interp.entry,
+        stack_top: USER_STACK_TOP,
+        stack_size: USER_STACK_SIZE,
+        vdso: USER_VDSO_BASE,
+        tls_tp,
+        tls_size,
+        _reserved: [0; 4],
+    };
+    let bytes = core::slice::from_raw_parts(
+        &s as *const NativeStartup as *const u8,
+        core::mem::size_of::<NativeStartup>(),
+    );
+    copy_to_user(pml4, USER_STARTUP_BASE, bytes)
+}
+
 /// Load a native ET_EXEC into a fresh native address space using the same
 /// rules as `spawn`.  No task state is changed and no old address space is
 /// touched; the caller owns `NativeImage::pml4` on success and must destroy
@@ -788,13 +1045,18 @@ pub unsafe fn build_native_image(
     envp: &[&[u8]],
 ) -> Result<NativeImage, i32> {
     let pml4 = new_address_space().ok_or(ENOMEM)?;
-    let loaded = match elf::load(pml4, file) {
+    let load_tsc = crate::cpu::read_tsc();
+    let loaded = match elf::load_image(pml4, file, USER_IMAGE_BASE, USER_DYN_BASE) {
         Ok(l) => l,
         Err(e) => {
             destroy_address_space(pml4);
             return Err(e);
         }
     };
+    if loaded.image_base < USER_IMAGE_BASE || loaded.image_end > USER_TLS_BASE {
+        destroy_address_space(pml4);
+        return Err(ENOEXEC);
+    }
     let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
     if let Err(e) = map_range(pml4, stack_bottom, USER_STACK_SIZE, true, false) {
         destroy_address_space(pml4);
@@ -807,22 +1069,103 @@ pub unsafe fn build_native_image(
             return Err(e);
         }
     };
-    let (rsp, argv_base, argc) = match build_native_stack(pml4, argv, envp) {
+    let (tls_tp, tls_size) = match loaded.tls {
+        Some(ref t) => match map_tls(pml4, t, file) {
+            Ok(v) => v,
+            Err(e) => {
+                destroy_address_space(pml4);
+                return Err(e);
+            }
+        },
+        None => (0, 0),
+    };
+
+    // PT_INTERP: map the native loader at its fixed static base and hand
+    // control to it.  The kernel must NOT relocate the executable in this
+    // case: the loader owns the dynamic process's relocation table.
+    let mut entry = loaded.entry;
+    let mut interp_loaded: Option<elf::Loaded> = None;
+    if let Some(interp) = loaded.interp {
+        if loaded.image_base < USER_DYN_BASE {
+            destroy_address_space(pml4);
+            return Err(ENOEXEC);
+        }
+        let ipath = match core::str::from_utf8(&interp.path[..interp.len]) {
+            Ok(s) => s,
+            Err(_) => {
+                destroy_address_space(pml4);
+                return Err(ENOEXEC);
+            }
+        };
+        let ifile = match read_image_file(ipath) {
+            Ok(f) => f,
+            Err(e) => {
+                destroy_address_space(pml4);
+                return Err(e);
+            }
+        };
+        let il = match elf::load_image(pml4, &ifile, USER_INTERP_BASE, 0) {
+            Ok(l) => l,
+            Err(e) => {
+                destroy_address_space(pml4);
+                return Err(e);
+            }
+        };
+        if il.et_dyn
+            || il.interp.is_some()
+            || il.image_base < USER_INTERP_BASE
+            || il.image_end > USER_INTERP_LIMIT
+            || (il.image_base < loaded.image_end && loaded.image_base < il.image_end)
+        {
+            destroy_address_space(pml4);
+            return Err(ENOEXEC);
+        }
+        entry = il.entry;
+        interp_loaded = Some(il);
+    }
+
+    let kernel_cycles = crate::cpu::read_tsc().wrapping_sub(load_tsc);
+    let cur = sched::current();
+    let (uid, gid) = if cur.is_null() {
+        (0, 0)
+    } else {
+        ((*cur).cred.euid, (*cur).cred.egid)
+    };
+    let (auxv, auxn) = native_auxv(
+        &loaded,
+        interp_loaded.as_ref().map_or(0, |l| l.image_base),
+        load_tsc,
+        kernel_cycles,
+        uid,
+        gid,
+    );
+    let (rsp, argv_base, argc) = match build_native_stack(pml4, argv, envp, &auxv[..auxn]) {
         Ok(v) => v,
         Err(e) => {
             destroy_address_space(pml4);
             return Err(e);
         }
     };
+    if let Some(ref il) = interp_loaded {
+        if let Err(e) = publish_startup(
+            pml4, &loaded, il, rsp, argc, argv_base, tls_tp, tls_size, load_tsc,
+        ) {
+            destroy_address_space(pml4);
+            return Err(e);
+        }
+    }
     let _ = path;
     Ok(NativeImage {
         pml4,
-        entry: loaded.entry,
+        entry,
         rsp,
         brk: loaded.brk,
         vdso_pa,
         argc,
         argv_base,
+        tls_tp,
+        tls_size,
+        load_tsc,
     })
 }
 
@@ -859,6 +1202,11 @@ pub unsafe fn spawn_env(
             return Err(ENOMEM);
         }
     };
+    // init_task starts with fs_base 0; install the executable's static TLS
+    // block before the child can run.  The scheduler writes FS.base from the
+    // task field on the first switch, so no MSR write is needed here (and a
+    // write here would corrupt the *parent's* live FS.base).
+    sched::set_fs_base(pid, img.tls_tp);
     publish_vdso(pid, img.vdso_pa, parent);
     Ok(pid)
 }
@@ -927,7 +1275,13 @@ pub unsafe fn exec_current(
     (*cur).brk = img.brk;
     (*cur).mmap_next = USER_MMAP_BASE;
     (*cur).fb_mapped = false;
-    (*cur).fs_base = 0;
+    // A native task is executing in this address space right now, so setting
+    // the task field alone would defer the new FS.base to the next context
+    // switch.  Install the executable's TLS thread pointer in the live MSR
+    // as well; native ring-3 tasks are BSP-pinned, so this is the CPU the
+    // syscall is running on.  Linux tasks use their own arch_prctl path.
+    (*cur).fs_base = img.tls_tp;
+    crate::cpu::wrmsr(MSR_FS_BASE, img.tls_tp);
     (*cur).gs_base = 0;
     (*cur).clear_tid = 0;
     (*cur).exit_sig = 0;
