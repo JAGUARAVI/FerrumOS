@@ -1125,6 +1125,61 @@ pub fn alloc_contig(pages: usize) -> Option<u64> {
     alloc_contig_order(pages, order)
 }
 
+/// Allocate `pages` physically contiguous pages whose whole range lies below
+/// `limit`.  Legacy 32-bit DMA devices (RTL8139) cannot address memory above
+/// 4 GiB even when the machine has more RAM, so their rings must be requested
+/// through this path rather than `alloc_contig`, which may hand back any
+/// managed page.
+pub fn alloc_contig_below(pages: usize, limit: u64) -> Option<u64> {
+    if pages == 0 || pages > MAX_CONTIG_PAGES {
+        return None;
+    }
+    let cap = MANAGED_BYTES.load(Ordering::Relaxed);
+    let max_page = ((limit.min(cap)) / PAGE) as usize;
+    if max_page == 0 {
+        return None;
+    }
+    let order = ceil_log2(pages);
+    if order > MAX_ORDER {
+        return None;
+    }
+    let _g = PMM_LOCK.lock();
+    unsafe {
+        drain_caches_locked();
+        for k in order..=MAX_ORDER {
+            if ORDER_COUNT[k].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let block_pages = 1usize << k;
+            if block_pages > max_page {
+                continue;
+            }
+            // Number of block-start indexes whose whole block ends at or
+            // below `max_page`.
+            let hi = ((max_page - block_pages) >> k) + 1;
+            let Some(bit) = obit_find_range(k, 0, hi) else {
+                continue;
+            };
+            obit_clear(k, bit);
+            ORDER_HINT[k].store((bit + 1) as u64, Ordering::Relaxed);
+            let base = split_block(bit << k, k, order);
+            let alloc_pages = 1usize << order;
+            for i in 0..alloc_pages {
+                state_set(base + i, STATE_ALLOC);
+            }
+            let (bm, _) = bitmap();
+            bitmap_set_range(bm, base, alloc_pages, true);
+            FREE_PAGES.fetch_sub(alloc_pages as u64, Ordering::Relaxed);
+            if pages < alloc_pages {
+                free_range(base + pages, alloc_pages - pages);
+            }
+            HINT.store((base + pages) as u64, Ordering::Relaxed);
+            return Some(base as u64 * PAGE);
+        }
+    }
+    None
+}
+
 fn alloc_contig_order(pages: usize, order: usize) -> Option<u64> {
     if order > MAX_ORDER {
         return None;

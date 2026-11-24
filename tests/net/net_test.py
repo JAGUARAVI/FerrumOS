@@ -236,11 +236,15 @@ def build_qemu_cmd(args, image: str, serial_path: str, monitor_path: str,
         "-smp", "1",
         "-display", "none",
         "-no-reboot",
-        "-nic", "user,model=" + os.environ.get("FERRUM_NIC_MODEL", "e1000"),
         "-vga", "std",
         "-serial", f"unix:{serial_path},server=on,wait=on",
         "-monitor", f"unix:{monitor_path},server=on,wait=off",
     ]
+    if args.nic_device:
+        cmd += ["-netdev", f"user,id={args.netdev_id}",
+                "-device", f"{args.nic_device},netdev={args.netdev_id}"]
+    else:
+        cmd += ["-nic", "user,model=" + os.environ.get("FERRUM_NIC_MODEL", "e1000")]
     if args.mode == "uefi":
         if not os.path.exists(OVMF_CODE) or not os.path.exists(OVMF_VARS):
             raise TestError("OVMF firmware not found (install ovmf/edk2-ovmf)")
@@ -272,6 +276,14 @@ def main(argv=None) -> int:
     p.add_argument("--cmd-timeout", type=float, default=60.0)
     p.add_argument("--require-dns", action="store_true",
                    help="fail if resolve example.com has no answer")
+    p.add_argument("--expect-driver", default=os.environ.get("FERRUM_EXPECT_DRIVER", "e1000"),
+                   help="expected native driver name in boot/net output")
+    p.add_argument("--nic-device", default=None,
+                   help="use -netdev user,id=... -device MODEL,netdev=... instead of -nic")
+    p.add_argument("--netdev-id", default="net0",
+                   help="netdev id used with --nic-device (default net0)")
+    p.add_argument("--link-flap", default=None,
+                   help="QEMU monitor/netdev name for a down/up link-state check")
     p.add_argument("--keep", action="store_true", help="keep the temp workdir")
     args = p.parse_args(argv)
 
@@ -366,16 +378,20 @@ def main(argv=None) -> int:
         panic = PANIC_RE.search(boot)
         if panic:
             raise TestError(f"kernel panic during boot: {panic.group(0)}")
-        if "net: e1000" not in boot:
-            failures.append("boot log has no 'net: e1000' line")
+        if f"net: {args.expect_driver}" not in boot:
+            failures.append(
+                f"boot log has no 'net: {args.expect_driver}' line")
         if not MAC_RE.search(boot):
             failures.append("boot log has no QEMU MAC address")
 
         # ---- net -------------------------------------------------------------
         out = serial.run("net", args.cmd_timeout)
         transcript.append("\n### command: net\n" + out)
-        if not re.search(r"link up", out):
+        if not re.search(r"^net: .*, link up$", out, re.MULTILINE):
             failures.append("net: link is not up")
+        if f"net: {args.expect_driver}" not in out:
+            failures.append(
+                f"net: driver label '{args.expect_driver}' missing")
         if "10.0.2.15" not in out:
             failures.append("net: static IP 10.0.2.15 missing")
         if "10.0.2.2" not in out or "10.0.2.3" not in out:
@@ -384,6 +400,57 @@ def main(argv=None) -> int:
             failures.append("net: MAC address missing")
         if not re.search(r"rx\s+\d+ packets", out) or not re.search(r"tx\s+\d+ packets", out):
             failures.append("net: counters missing")
+
+        # ---- QMP/monitor link flap and recovery -----------------------------
+        if args.link_flap:
+            monitor.command(f"set_link {args.link_flap} off")
+            out = serial.run("net", args.cmd_timeout)
+            transcript.append("\n### command: net (link forced down)\n" + out)
+            if "link down" not in out:
+                failures.append("link flap: net did not report link down")
+            m = re.search(r"link changes (\d+)", out)
+            down_changes = int(m.group(1)) if m else -1
+            out_ping = serial.run("ping 10.0.2.2", args.cmd_timeout)
+            transcript.append(
+                "\n### command: ping 10.0.2.2 (link down)\n" + out_ping)
+            if "network link is down" not in out_ping:
+                failures.append("link flap: ping did not fail with link down")
+            if "3 packets transmitted, 0 received" not in out_ping:
+                failures.append("link flap: ping unexpectedly reported replies")
+
+            monitor.command(f"set_link {args.link_flap} on")
+            out = ""
+            for _ in range(12):
+                out = serial.run("net", args.cmd_timeout)
+                if re.search(r"^net: .*, link up$", out, re.MULTILINE):
+                    break
+                time.sleep(0.25)
+            transcript.append("\n### command: net (link forced up)\n" + out)
+            if not re.search(r"^net: .*, link up$", out, re.MULTILINE):
+                failures.append("link flap: net did not recover to link up")
+            m = re.search(r"link changes (\d+)", out)
+            up_changes = int(m.group(1)) if m else -1
+            if up_changes < down_changes + 1:
+                failures.append(
+                    f"link flap: changes {down_changes}->{up_changes}, "
+                    "expected down and up edges")
+            # The M1a link-up hook must re-acquire/renew DHCP.  netd may have
+            # already done it, so sample a few times instead of assuming the
+            # first `net` command wins the race.
+            leased = "dhcp leased" in out
+            for _ in range(12):
+                if leased:
+                    break
+                time.sleep(0.25)
+                out_lease = serial.run("net", args.cmd_timeout)
+                leased = "dhcp leased" in out_lease
+            if not leased:
+                failures.append("link flap: no DHCP lease after link up")
+            out_ping = serial.run("ping 10.0.2.2", args.cmd_timeout)
+            transcript.append(
+                "\n### command: ping 10.0.2.2 (after link up)\n" + out_ping)
+            if not re.search(r"3 packets transmitted, 3 received", out_ping):
+                failures.append("link flap: ping did not recover after link up")
 
         # ---- dhcp ------------------------------------------------------------
         out = serial.run("dhcp", args.cmd_timeout)

@@ -1,116 +1,25 @@
 //! FerrumOS network stack: Ethernet/ARP/IPv4/ICMP/UDP/DNS/TCP + sockets.
 //!
-//! The e1000 driver is polled (no PCI IRQ). Every blocking network operation
-//! polls the NIC and sleeps between attempts, so the scheduler and timer keep
-//! running for other tasks.
+//! The e1000, virtio-net and RTL8139 drivers are polled (no PCI IRQ). Every
+//! blocking network operation polls the NIC and sleeps between attempts, so
+//! the scheduler and timer keep running for other tasks.
 //!
 //! Boot defaults to QEMU user-mode networking (guest 10.0.2.15/24, gateway
 //! 10.0.2.2, DNS 10.0.2.3) so the test image works without extra setup.  The
 //! `dhcp` shell command performs a real DHCP DISCOVER/OFFER/REQUEST/ACK cycle
 //! and replaces those addresses at runtime; that is the path used on physical
-//! hardware or any network with a DHCP server.
+//! hardware or any network with a DHCP server.  A post-boot down->up link
+//! transition also queues the same bounded DHCP path for the shell to run
+//! (see `service_link_events`); the boot configuration itself stays static.
 //!
 //! Concurrency: a single `IrqSpinLock` protects the device and the socket
 //! table. It is never held across a sleep; poll/transmit hold it only for the
-//! duration of one MMIO/DMA operation.
+//! duration of one MMIO/DMA/port-I/O operation.
 
-use crate::e1000::{E1000, NetError, NetStats, MAX_FRAME};
+use crate::e1000::{E1000, NetError, MAX_FRAME};
+use crate::netdev::{LinkTracker, Nic};
+use crate::rtl8139::Rtl8139;
 use crate::sync::IrqSpinLock;
-
-/// The network stack is written against this small device interface so the
-/// e1000 and virtio-net backends are interchangeable.  Both are polled.
-enum Nic {
-    E1000(E1000),
-    Virtio(crate::virtio_net::VirtioNet),
-}
-
-impl Nic {
-    const fn empty() -> Self {
-        Nic::E1000(E1000::empty())
-    }
-
-    fn present(&self) -> bool {
-        match self {
-            Nic::E1000(d) => d.present(),
-            Nic::Virtio(d) => d.present(),
-        }
-    }
-
-    fn pci(&self) -> crate::pci::PciDevice {
-        match self {
-            Nic::E1000(d) => d.pci(),
-            Nic::Virtio(d) => d.pci(),
-        }
-    }
-
-    fn link_up(&self) -> bool {
-        match self {
-            Nic::E1000(d) => d.link_up(),
-            Nic::Virtio(d) => d.link_up(),
-        }
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        match self {
-            Nic::E1000(d) => d.mac_address(),
-            Nic::Virtio(d) => d.mac_address(),
-        }
-    }
-
-    fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        match self {
-            Nic::E1000(d) => d.poll(out),
-            Nic::Virtio(d) => d.poll(out),
-        }
-    }
-
-    /// Drain up to `max` completed RX frames into `out` at `stride` spacing,
-    /// recording each frame length in `lens`.  Returns the frame count.
-    fn poll_batch(
-        &mut self,
-        out: &mut [u8],
-        stride: usize,
-        max: usize,
-        lens: &mut [usize],
-    ) -> usize {
-        match self {
-            Nic::E1000(d) => d.poll_batch(out, stride, max, lens),
-            Nic::Virtio(d) => d.poll_batch(out, stride, max, lens),
-        }
-    }
-
-    fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
-        match self {
-            Nic::E1000(d) => d.transmit(frame),
-            Nic::Virtio(d) => d.transmit(frame),
-        }
-    }
-
-    /// Copy the header/payload pieces once into the NIC's DMA buffer and post
-    /// one frame.  Avoids the old assemble-then-copy double copy.
-    fn transmit_parts(&mut self, parts: &[&[u8]]) -> Result<(), NetError> {
-        match self {
-            Nic::E1000(d) => d.transmit_parts(parts),
-            Nic::Virtio(d) => d.transmit_parts(parts),
-        }
-    }
-
-    fn statistics(&self) -> NetStats {
-        match self {
-            Nic::E1000(d) => d.statistics(),
-            Nic::Virtio(d) => d.statistics(),
-        }
-    }
-
-    /// `(missed_packets, rx_no_buffers)` hardware counters; virtio has no
-    /// equivalent, so it reports zeros and the stack-side counters still apply.
-    fn rx_missed(&self) -> (u32, u32) {
-        match self {
-            Nic::E1000(d) => (d.missed_packets(), d.rx_no_buffers()),
-            Nic::Virtio(_) => (0, 0),
-        }
-    }
-}
 
 pub const MAC_BCAST: [u8; 6] = [0xff; 6];
 pub const ETH_ARP: u16 = 0x0806;
@@ -830,6 +739,21 @@ struct NetState {
     dev: Nic,
     present: bool,
     link: bool,
+    /// Bounded, poll-based link transition reporting.  `link_changes` counts
+    /// observed down/up edges; `link_up_pending` is the one-shot DHCP hook
+    /// queued by a post-boot up edge.
+    link_changes: u32,
+    link_last_change_ms: u32,
+    link_up_since_ms: u32,
+    link_up_pending: bool,
+    /// Monotonic up-edge generations prevent a second DHCP attempt for the
+    /// same carrier event if more than one caller observes the pending flag.
+    link_event_gen: u32,
+    link_dhcp_gen: u32,
+    link_dhcp_busy: bool,
+    dhcp_on_link_up: bool,
+    link_service_armed: bool,
+    link_tracker: LinkTracker,
     mac: [u8; 6],
     ip: u32,
     mask: u32,
@@ -914,6 +838,16 @@ impl NetState {
             dev: Nic::empty(),
             present: false,
             link: false,
+            link_changes: 0,
+            link_last_change_ms: 0,
+            link_up_since_ms: 0,
+            link_up_pending: false,
+            link_event_gen: 0,
+            link_dhcp_gen: 0,
+            link_dhcp_busy: false,
+            dhcp_on_link_up: true,
+            link_service_armed: false,
+            link_tracker: LinkTracker::new(),
             mac: [0; 6],
             ip: 0,
             mask: 0,
@@ -1023,6 +957,50 @@ fn with_net<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
 #[inline]
 fn now_ms() -> u32 {
     crate::pit::uptime_ms() as u32
+}
+
+/// Sample the NIC link bit through the shared two-sample debouncer and
+/// record a bounded transition event.  Called only with `NET_LOCK` held.
+/// The initial state is seeded by `init` and never counts as a change.
+fn refresh_link_locked(n: &mut NetState) -> bool {
+    if !n.present {
+        n.link = false;
+        return false;
+    }
+    let raw_up = n.dev.link_up();
+    let now = now_ms();
+    if !n.link_tracker.initialized() {
+        n.link_tracker.seed(raw_up, now);
+        n.link = raw_up;
+        n.link_changes = 0;
+        n.link_last_change_ms = now;
+        n.link_up_since_ms = if raw_up { now } else { 0 };
+        return raw_up;
+    }
+    if let Some(up) = n
+        .link_tracker
+        .sample(raw_up, now, crate::netdev::LINK_DEBOUNCE_SAMPLES)
+    {
+        n.link = up;
+        n.link_changes = n.link_tracker.changes();
+        n.link_last_change_ms = n.link_tracker.last_change_ms();
+        n.link_up_since_ms = n.link_tracker.up_since_ms();
+        if up {
+            n.link_event_gen = n.link_event_gen.wrapping_add(1);
+            if n.link_service_armed {
+                n.link_up_pending = true;
+            }
+        } else {
+            // A down edge cancels an unconsumed up hook and invalidates the
+            // neighbour cache: a replacement link may be a different L2.
+            n.link_up_pending = false;
+            for a in n.arp.iter_mut() {
+                a.valid = false;
+            }
+        }
+    }
+    n.link = n.link_tracker.up();
+    n.link
 }
 
 #[inline]
@@ -1501,8 +1479,10 @@ pub fn ipv6_to_string(addr: &[u8; 16], out: &mut [u8]) -> usize {
 /// Probe and initialise the NIC. Returns true when a device is present (the
 /// link may still be down). Never panics; a missing NIC disables networking.
 pub fn init() -> bool {
-    // Prefer e1000 when both are present (existing tests and real hardware
-    // expect the Intel path); fall back to a modern virtio-net function.
+    // Prefer e1000 when present (existing tests and real hardware expect the
+    // Intel path), then modern virtio-net, then legacy RTL8139.  The order is
+    // fixed so a machine exposing more than one NIC keeps a deterministic
+    // backend.
     let mut nic = Nic::E1000(E1000::empty());
     let mut err = NetError::NoDevice;
     if let Nic::E1000(e1000) = &mut nic {
@@ -1512,9 +1492,12 @@ pub fn init() -> bool {
             let mac = e1000.mac_address();
             let link = e1000.link_up();
             let pci = e1000.pci();
+            let name = e1000.driver_name();
             with_net(|n| {
                 n.present = true;
                 n.link = link;
+                n.link_up_since_ms = if link { now_ms() } else { 0 };
+                n.link_tracker.seed(link, now_ms());
                 n.mac = mac;
                 n.ip = ipv4(10, 0, 2, 15);
                 n.mask = ipv4(255, 255, 255, 0);
@@ -1523,7 +1506,8 @@ pub fn init() -> bool {
                 n.dev = nic;
             });
             crate::kprintln!(
-                "  net: e1000 at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
+                "  net: {} at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
+                name,
                 pci.bus,
                 pci.dev,
                 pci.func,
@@ -1549,6 +1533,8 @@ pub fn init() -> bool {
         with_net(|n| {
             n.present = true;
             n.link = link;
+            n.link_up_since_ms = if link { now_ms() } else { 0 };
+            n.link_tracker.seed(link, now_ms());
             n.mac = mac;
             n.ip = ipv4(10, 0, 2, 15);
             n.mask = ipv4(255, 255, 255, 0);
@@ -1556,6 +1542,46 @@ pub fn init() -> bool {
             n.dns = ipv4(10, 0, 2, 3);
             n.dev = Nic::Virtio(virtio);
         });
+        crate::kprintln!(
+            "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
+        );
+        ipv6_init(mac);
+        return true;
+    }
+    // Legacy 32-bit PCI NIC fallback.  It is deliberately probed last so
+    // existing e1000- and virtio-net-based tests keep the same device.
+    let mut rtl = Rtl8139::empty();
+    if unsafe { rtl.init() }.is_ok() {
+        let mac = rtl.mac_address();
+        let link = rtl.link_up();
+        let pci = rtl.pci();
+        let io = rtl.io_base();
+        with_net(|n| {
+            n.present = true;
+            n.link = link;
+            n.link_up_since_ms = if link { now_ms() } else { 0 };
+            n.link_tracker.seed(link, now_ms());
+            n.mac = mac;
+            n.ip = ipv4(10, 0, 2, 15);
+            n.mask = ipv4(255, 255, 255, 0);
+            n.gw = ipv4(10, 0, 2, 2);
+            n.dns = ipv4(10, 0, 2, 3);
+            n.dev = Nic::Rtl8139(rtl);
+        });
+        crate::kprintln!(
+            "  net: rtl8139 at PCI {:02x}:{:02x}.{} iobase {:#06x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
+            pci.bus,
+            pci.dev,
+            pci.func,
+            io,
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5],
+            if link { "up" } else { "down" }
+        );
         crate::kprintln!(
             "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
         );
@@ -1582,16 +1608,188 @@ pub fn present() -> bool {
 
 /// A NIC exists and the link is up. Socket creation requires this.
 pub fn ready() -> bool {
-    with_net(|n| n.present && n.link)
+    with_net(|n| refresh_link_locked(n) && n.present)
 }
 
 pub fn link_up() -> bool {
+    with_net(|n| refresh_link_locked(n) && n.present)
+}
+
+/// Driver name for `net`/`ifconfig` and boot diagnostics.
+pub fn driver_name() -> &'static str {
+    with_net(|n| if n.present { n.dev.name() } else { "none" })
+}
+
+/// Poll-based link-state snapshot.  `changes` counts observed edges since
+/// boot (the initial state is not an edge); `last_change_age_ms` is only
+/// meaningful when `changes != 0`.
+#[derive(Clone, Copy)]
+pub struct LinkInfo {
+    pub up: bool,
+    pub changes: u32,
+    pub last_change_ms: u32,
+    pub last_change_age_ms: u32,
+    pub up_ms: u32,
+    pub auto_dhcp: bool,
+    pub armed: bool,
+}
+
+pub fn link_info() -> LinkInfo {
     with_net(|n| {
-        if n.present {
-            n.link = n.dev.link_up();
+        refresh_link_locked(n);
+        let now = now_ms();
+        LinkInfo {
+            up: n.present && n.link,
+            changes: n.link_changes,
+            last_change_ms: n.link_last_change_ms,
+            last_change_age_ms: now.wrapping_sub(n.link_last_change_ms),
+            up_ms: if n.link { now.wrapping_sub(n.link_up_since_ms) } else { 0 },
+            auto_dhcp: n.dhcp_on_link_up,
+            armed: n.link_service_armed,
         }
-        n.present && n.link
     })
+}
+
+/// Arm the post-boot link service.  Called once when the shell starts so a
+/// cable inserted during boot cannot silently replace the documented static
+/// QEMU default before the first prompt; after arming, a down->up transition
+/// queues exactly one bounded DHCP attempt.
+pub fn link_service_arm() {
+    with_net(|n| n.link_service_armed = true);
+}
+
+pub fn set_dhcp_on_link_up(on: bool) {
+    with_net(|n| {
+        n.dhcp_on_link_up = on;
+        if !on {
+            n.link_up_pending = false;
+        }
+    });
+}
+
+/// Run a queued post-boot link-up DHCP attempt.  Must be called from a
+/// schedulable task context (shell or `netd`), never from poll/IRQ context:
+/// DHCP uses `sched::sleep_ms`.  Returns true when a lease was acquired or
+/// renewed.
+pub fn service_link_events() -> bool {
+    let (run, had_lease) = with_net(|n| {
+        // One DHCP exchange at a time; a second up edge stays pending and is
+        // handled by a later service call.
+        if n.link_dhcp_busy {
+            return (false, n.dhcp_lease);
+        }
+        if !n.present || !n.link {
+            n.link_up_pending = false;
+            return (false, false);
+        }
+        if !n.link_up_pending || n.link_dhcp_gen == n.link_event_gen {
+            n.link_up_pending = false;
+            return (false, n.dhcp_lease);
+        }
+        n.link_up_pending = false;
+        if !n.link_service_armed || !n.dhcp_on_link_up {
+            return (false, n.dhcp_lease);
+        }
+        n.link_dhcp_gen = n.link_event_gen;
+        n.link_dhcp_busy = true;
+        (true, n.dhcp_lease)
+    });
+    if !run {
+        return false;
+    }
+    crate::kprintln!("  net: link up - DHCP on link-up");
+    // Renew a still-valid lease first; fall back to a full acquisition when
+    // the server or subnet changed across the link event.  Both are bounded.
+    let result = if had_lease {
+        dhcp_renew(3000).or_else(|_| dhcp(3000))
+    } else {
+        dhcp(3000)
+    };
+    with_net(|n| n.link_dhcp_busy = false);
+    match result {
+        Ok((ip, mask, gw, dns)) => {
+            let mut ib = [0u8; 16];
+            let mut gb = [0u8; 16];
+            let mut db = [0u8; 16];
+            let il = ip_to_string(ip, &mut ib);
+            let gl = ip_to_string(gw, &mut gb);
+            let dl = ip_to_string(dns, &mut db);
+            crate::kprintln!(
+                "  net: link-up DHCP-OK ip {} mask {:#010x} gw {} dns {}",
+                core::str::from_utf8(&ib[..il]).unwrap_or("?"),
+                mask,
+                core::str::from_utf8(&gb[..gl]).unwrap_or("?"),
+                core::str::from_utf8(&db[..dl]).unwrap_or("?")
+            );
+            true
+        }
+        Err(e) => {
+            crate::kprintln!("  net: link-up DHCP failed: {} (static config retained)", e);
+            false
+        }
+    }
+}
+
+/// Last link-change counter reported by `netd`.  `netd` is a single BSP task,
+/// so a plain static is sufficient; all packet/state access still takes
+/// `NET_LOCK`.
+static mut NETD_LAST_CHANGES: u32 = 0;
+
+/// One bounded `netd` iteration: drain RX, reclaim TX, sample/debounce link
+/// state, log carrier edges and let the link-up hook run DHCP.  Called from
+/// the low-priority `netd` kernel task; never from IRQ context.
+pub fn netd_tick() {
+    if !present() {
+        return;
+    }
+    // poll() drains at most POLL_BUDGET frames and retransmits.
+    poll();
+    let (changes, link, driver, state) = with_net(|n| {
+        if n.present {
+            n.dev.reclaim_tx();
+        }
+        refresh_link_locked(n);
+        (
+            n.link_changes,
+            n.link,
+            n.dev.name(),
+            n.dev.link_state(),
+        )
+    });
+    let last = unsafe { NETD_LAST_CHANGES };
+    if changes != last {
+        unsafe {
+            NETD_LAST_CHANGES = changes;
+        }
+        if state.speed_mbps != 0 {
+            crate::kprintln!(
+                "  net: link {} (driver {}, change {}, speed {} Mbps)",
+                if link { "up" } else { "down" },
+                driver,
+                changes,
+                state.speed_mbps
+            );
+        } else {
+            crate::kprintln!(
+                "  net: link {} (driver {}, change {}, speed unknown)",
+                if link { "up" } else { "down" },
+                driver,
+                changes
+            );
+        }
+        if link {
+            service_link_events();
+        }
+    }
+}
+
+/// Low-priority polled network task.  BSP-pinned like the rest of the
+/// non-SMP-safe driver state; 250 ms carrier sampling and RX/TX maintenance.
+pub extern "C" fn netd_main() -> ! {
+    loop {
+        netd_tick();
+        crate::sched::sleep_ms(crate::netdev::LINK_POLL_MS);
+    }
 }
 
 #[repr(C)]
@@ -1634,9 +1832,7 @@ impl NetInfo {
 
 pub fn netinfo() -> NetInfo {
     with_net(|n| {
-        if n.present {
-            n.link = n.dev.link_up();
-        }
+        refresh_link_locked(n);
         NetInfo {
             mac: n.mac,
             link: (n.present && n.link) as u8,
@@ -1655,7 +1851,8 @@ pub fn netinfo() -> NetInfo {
 
 /// Driver-side counters that are not part of the stable `NetInfo` ABI:
 /// `(rx_errors, tx_errors, missed_packets, rx_no_buffers)`.  The last two are
-/// e1000 hardware counters that expose RX-ring overruns.
+/// Hardware counters that expose RX-ring overruns (e1000 MPC/RNBC, RTL8139
+/// accumulated RxMissed; virtio has no equivalent and reports zeros).
 pub fn net_diag() -> (u64, u64, u32, u32) {
     with_net(|n| {
         if !n.present {
@@ -2036,7 +2233,7 @@ fn is_loopback(ip: u32) -> bool {
     (ip >> 24) as u8 == 127
 }
 
-/// True when `dst` is delivered internally instead of to the e1000.
+/// True when `dst` is delivered internally instead of to the NIC.
 #[inline]
 fn is_local_dst(n: &NetState, dst: u32) -> bool {
     dst == n.ip || is_loopback(dst)
@@ -2422,7 +2619,7 @@ fn dhcp_wait(
 /// lease. Returns `(ip, mask, gateway, dns)` as big-endian IPv4 words.
 pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
     if !present() {
-        return Err("networking disabled (no e1000 NIC)");
+        return Err("networking disabled (no supported NIC)");
     }
     if !link_up() {
         return Err("network link is down");
@@ -2506,7 +2703,7 @@ pub fn dhcp_lease_info() -> Option<(u32, u32, u32)> {
 /// full acquisition when there is no usable lease/server.
 pub fn dhcp_renew(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
     if !present() {
-        return Err("networking disabled (no e1000 NIC)");
+        return Err("networking disabled (no supported NIC)");
     }
     if !link_up() {
         return Err("network link is down");
@@ -2693,7 +2890,7 @@ pub enum PingError {
 impl PingError {
     pub fn as_str(&self) -> &'static str {
         match self {
-            PingError::NotReady => "networking disabled (no e1000 NIC)",
+            PingError::NotReady => "networking disabled (no supported NIC)",
             PingError::LinkDown => "network link is down",
             PingError::ArpTimeout => "no ARP reply from the destination",
             PingError::NdpTimeout => "no NDP neighbour advertisement",
@@ -2725,10 +2922,7 @@ pub fn ping_echo_sized(
     if !(8..=IPV4_MAX_PAYLOAD).contains(&payload_len) {
         return Err(PingError::TooLarge);
     }
-    let link = with_net(|n| {
-        n.link = n.dev.link_up();
-        n.link
-    });
+    let link = with_net(|n| refresh_link_locked(n));
     if !link {
         return Err(PingError::LinkDown);
     }
@@ -3387,10 +3581,7 @@ pub fn ping6_echo(addr: &[u8; 16], seq: u16, timeout_ms: u32) -> Result<u32, Pin
     if !present() {
         return Err(PingError::NotReady);
     }
-    let link = with_net(|n| {
-        n.link = n.dev.link_up();
-        n.link
-    });
+    let link = with_net(|n| refresh_link_locked(n));
     if !link {
         return Err(PingError::LinkDown);
     }
@@ -5369,7 +5560,7 @@ pub fn poll() {
             if !n.present {
                 return 0usize;
             }
-            n.link = n.dev.link_up();
+            refresh_link_locked(n);
             let flat = unsafe {
                 core::slice::from_raw_parts_mut(
                     bufs.as_mut_ptr() as *mut u8,
@@ -5398,7 +5589,7 @@ pub fn poll() {
     with_net(|n| {
         reasm_expire(n);
         if n.present {
-            n.link = n.dev.link_up();
+            refresh_link_locked(n);
             maybe_retransmit(n);
         }
     });
@@ -5412,7 +5603,7 @@ pub fn poll() {
 /// shell; on a machine without DNS connectivity it names the exact failure.
 pub fn resolve(host: &str) -> Result<u32, &'static str> {
     if !present() {
-        return Err("networking disabled (no e1000 NIC)");
+        return Err("networking disabled (no supported NIC)");
     }
     if !ready() {
         return Err("network link is down");
