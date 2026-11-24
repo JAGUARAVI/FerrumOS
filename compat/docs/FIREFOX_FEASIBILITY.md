@@ -221,9 +221,13 @@ Known blockers and their exact shape:
   workstream's kernel scope.
 * **`gfxtest` spawn `EOPNOTSUPP`.** Firefox reports
   `Failed to spawn child process /disk/firefox/gfxtest (Operation not
-  supported)`. The likely Linux ABI gap is `clone3(CLONE_PIDFD)` returning
-  EOPNOTSUPP instead of ENOSYS for a glibc fallback; confirm and fix or
-  document the gfxtest failure as non-fatal once the screenshot path works.
+  supported)`. The `clone3(CLONE_PIDFD)` case is **already handled**: live
+  `kernel/src/linux.rs` checks `CLONE_PIDFD` before its known-unsupported mask
+  and returns `ENOSYS`, exactly as glibc's fallback requires. The remaining
+  `EOPNOTSUPP` therefore comes from a different clone3 flag (for example
+  `CLONE_CLEAR_SIGHAND`, namespace flags or `CLONE_INTO_CGROUP`) or another
+  syscall; capture a guest syscall trace with the rejected flags before
+  implementing a fix. Do not repeat the old CLONE_PIDFD diagnosis.
 * **Mozilla launcher `firefox`.** It is an `ET_EXEC` at virtual `0x200000`,
   below FerrumOS's `0x400000..0x1000000` Linux main-image window. Invoking it
   prints `linux: spawn error -8` (`ENOEXEC`). `firefox-bin` (the real PIE)
