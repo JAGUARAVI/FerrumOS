@@ -4366,7 +4366,10 @@ unsafe fn write_sysfs_statx(
 
 const O_CREAT: u64 = 0x40;
 const O_PATH: u64 = 0x200000;
-const O_TMPFILE: u64 = 0x410000;
+/// `O_TMPFILE` is `__O_TMPFILE | O_DIRECTORY`; the `O_DIRECTORY` bit alone is
+/// shared with every directory open (including `O_PATH | O_DIRECTORY`).
+const __O_TMPFILE: u64 = 0x400000;
+const O_TMPFILE: u64 = __O_TMPFILE | O_DIRECTORY;
 const O_DIRECT: u64 = 0x4000;
 const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;
@@ -4696,12 +4699,19 @@ fn sys_openat2(r: &LinuxRegs) -> i64 {
         | O_CLOEXEC
         | O_SYNC
         | O_PATH;
-    let unsupported = flags & (O_TMPFILE | O_DIRECT);
-    let unknown = flags & !(allowed | O_PATH | O_TMPFILE | O_DIRECT);
+    // `O_TMPFILE` is the full `__O_TMPFILE | O_DIRECTORY` combination, not
+    // either bit alone: `O_PATH | O_DIRECTORY` also carries O_DIRECTORY.
+    let unknown = flags & !(allowed | __O_TMPFILE | O_DIRECT);
     if unknown != 0 {
         return EINVAL as i64;
     }
-    if unsupported != 0 {
+    if flags & __O_TMPFILE != 0 {
+        if flags & O_TMPFILE != O_TMPFILE {
+            return EINVAL as i64;
+        }
+        return EOPNOTSUPP as i64;
+    }
+    if flags & O_DIRECT != 0 {
         return EOPNOTSUPP as i64;
     }
     if mode & !0o7777 != 0 {

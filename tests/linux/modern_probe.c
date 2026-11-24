@@ -51,6 +51,12 @@
 #ifndef P_PIDFD
 #define P_PIDFD 3
 #endif
+#ifndef O_TMPFILE
+#define O_TMPFILE 020200000
+#endif
+#ifndef O_DIRECT
+#define O_DIRECT 040000
+#endif
 
 #ifndef SFD_NONBLOCK
 #define SFD_NONBLOCK O_NONBLOCK
@@ -308,13 +314,26 @@ static void test_openat2(void) {
     memset(&how, 0, sizeof(how));
     how.flags = O_PATH | O_DIRECTORY;
     fd = syscall(SYS_openat2, AT_FDCWD, dir, &how, sizeof(how));
-    if (fd < 0) printf("OPENAT2-O-PATH fd=%ld errno=%d (%s)\n", (long)fd, errno, strerror(errno));
     CHECK(fd >= 0, "openat2 O_PATH directory");
     if (fd >= 0) {
         char c;
         CHECK_ERR(read(fd, &c, 1), EBADF, "openat2 O_PATH read EBADF");
         close(fd);
     }
+    /* O_TMPFILE is __O_TMPFILE|O_DIRECTORY, and neither O_TMPFILE nor
+       O_DIRECT is supported.  O_PATH|O_DIRECTORY above must not alias it. */
+    memset(&how, 0, sizeof(how));
+    how.flags = O_RDONLY | O_TMPFILE;
+    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, dir, &how, sizeof(how)),
+              EOPNOTSUPP, "openat2 O_TMPFILE unsupported");
+    memset(&how, 0, sizeof(how));
+    how.flags = O_RDONLY | 0x400000;
+    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, dir, &how, sizeof(how)), EINVAL,
+              "openat2 bare __O_TMPFILE EINVAL");
+    memset(&how, 0, sizeof(how));
+    how.flags = O_RDONLY | O_DIRECT;
+    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)),
+              EOPNOTSUPP, "openat2 O_DIRECT unsupported");
     memset(&how, 0, sizeof(how));
     how.flags = O_RDONLY;
     how.resolve = 1ULL << 63;
