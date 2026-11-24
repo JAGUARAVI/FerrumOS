@@ -41,7 +41,7 @@ QEMU 8.2.2, 2048 MiB guest, BIOS and UEFI sequential under TCG.
 | `firefox-bin --version` (BIOS/UEFI, ATA+FFS1, browser3 70a0e539) | **BLOCKED** — monitor RIP `0x01045cc9`/`0x01045ca0`, `RAX=0xd0`; `ata::wait_drq` BSY spin |
 | `firefox-bin --version` (UEFI, virtio+FFS2, final 1f20415e) | **KERNEL #PF** — virtio BAR high mapping (`cr2=0xffffc60000400014`) |
 | `firefox --version` (Mozilla launcher) | **BLOCKED** — `linux: spawn error -8`; `ET_EXEC` at `0x200000` is below the 4 MiB window |
-| headless `--screenshot ... about:blank` | **BLOCKED** — reaches headless/GTK/`gfxtest`/children, then polled storage `wait_used`/`wait_drq`; no PNG |
+| headless `--screenshot ... about:blank` | **BLOCKED** — reaches headless mode, then the kernel stalls in the storage path (`ata::insw` on the current trace); no PNG |
 | headless local three-color page | **NOT REACHED** — blank attempt blocks first |
 | writable profile/NSS | **PASS (store)** — host-generated `cert9.db`/`key4.db`/`pkcs11.txt`, empty password, 120 `C,,` roots; host Firefox opens/writes it. Guest startup still blocks before a render. |
 
@@ -89,7 +89,13 @@ linux: build_stack exit sp=0x7fffffffe780
 
 Then the kernel blocks in the polled block path. Observed variants:
 
-* **ATA + FerrumFS1:** QEMU monitor CPL=0, RIP=`0x01044daa`/`0x01045ca0`,
+* **Current headless trace (ATA, 2 GiB FFS2 image):** the guest reaches
+  `linux: pid 2 started` and then stalls; no `EOPNOTSUPP` lines appear.
+  The sampled CPL=0 RIP `0x104d02a` resolves to `ferrum_kernel::ata::insw`
+  (`kernel/src/ata.rs:103`), i.e. a PIO data-in wait, not a GTK/NSS error.
+  ATA bus-master DMA with PIO fallback is merged (`docs/ATA_DMA.md`); the
+  headless page rerun over DMA is not yet evidence.
+* **Earlier ATA + FerrumFS1:** QEMU monitor CPL=0, RIP=`0x01044daa`/`0x01045ca0`,
   ATA status `0x1f7` = `0xd0` (BSY set, DRQ clear);
   `addr2line` = `ata::Ata::wait_drq` (`kernel/src/ata.rs:479/488`) inlined in
   `Ata::read_sectors` (`:306`). IDE trace last command: single-sector
@@ -110,12 +116,12 @@ IPC. A23's historical PNG is not a current result.
 
 ## `gfxtest` and launcher
 
-`gfxtest` is a PIE with `/lib64/ld-linux-x86-64.so.2`. Firefox reports
+`gfxtest` is a PIE with `/lib64/ld-linux-x86-64.so.2`. Earlier runs reported
 `Failed to spawn child process /disk/firefox/gfxtest (Operation not supported)`
-(EOPNOTSUPP). `clone3(CLONE_PIDFD)` is now a real leader-pidfd path, so the
-remaining gap is another unsupported clone3 flag/field or a different syscall;
-trace the exact call instead of blaming CLONE_PIDFD. This is separate from the
-storage stall.
+(EOPNOTSUPP). That line is absent from the current headless trace, whose only
+observed stall is the ATA PIO data-in wait. If the message returns after the
+DMA fix, trace the exact clone3 flag/field; `clone3(CLONE_PIDFD)` is already a
+real leader-pidfd path. This is separate from the storage stall.
 
 The Mozilla launcher `firefox` is `ET_EXEC` at `0x200000`, below the
 `0x400000..0x1000000` Linux main-image window; invoking it prints
@@ -234,13 +240,12 @@ timeout, content IPC errors and the launcher low-window blocker.
 
 ## Smallest next steps
 
-1. Fix the polled block completion paths (`ata::wait_drq`,
-   `virtio::wait_used`, `ahci::Port::issue`) so a Firefox read/write cannot
-   wedge the kernel; the ATA single-sector and virtio used-ring evidence is in
-   `tests/firefox/evidence-2026-11-23.txt`. Also fix the UEFI virtio BAR
-   high-window #PF.
-2. Trace the remaining `clone3` EOPNOTSUPP (set_tid/cgroup/namespace flags,
-   not `CLONE_PIDFD`, which is now implemented) so `gfxtest`/content-process
+1. Retest the headless page on the merged ATA bus-master DMA path; if the
+   stall moves, inspect `ata::wait_drq`/`virtio::wait_used`/`ahci::Port::issue`
+   as before (evidence in `tests/firefox/evidence-2026-11-23.txt`). Also fix
+   the UEFI virtio BAR high-window #PF.
+2. If `gfxtest` EOPNOTSUPP reappears after the storage retest, trace the exact
+   `clone3` flag/field (not `CLONE_PIDFD`, which is implemented) so child
    spawn can fall back to `clone`.
 3. Then rerun the headless blank and local three-color page, require decoded
    PNGs, and verify that guest Firefox leaves the seeded NSS store readable
