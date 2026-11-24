@@ -410,3 +410,29 @@ browser native/TLS/HTTP2). No push or physical-hardware claim is made.
   x2APIC, Linux-task SMP, suspend/resume.
 - Userland/system: PID 1/login/PAM/shadow, writable homes, remote package
   repository/signatures, cgroup/resource control.
+
+## 2026-11-24 system font stack
+
+- `kernel/src/font.rs` is now generated from vendored Spleen 8x16 IBM CP437
+  (`system/fonts/spleen-8x16-ibm-437.bdf`, BSD-2-Clause) through BDF support
+  in `tools/font2rs.py`; merge `136e39f1`, no-GPL-fallback guard `9dbde5db`.
+  The old `default8x16.psfu` GPL console data and its combined-work notice are
+  gone.
+- `system/fonts/` ships 12 scalable faces across DejaVu Sans, DejaVu Serif,
+  DejaVu Sans Mono, Noto Sans Mono, Noto Mono and Droid Sans Fallback, plus
+  complete license files and `fonts.conf` aliases for sans-serif/system-ui,
+  serif and monospace.  The default FFS2 image and the Firefox/GTK builders
+  stage them under `/disk/fonts` with `/disk/etc/fonts/fonts.conf`.
+- Evidence: `make test-fonts` **PASS** (6 families/12 faces, aliases,
+  licenses, no GPL notice), 53 native programs build, release kernel builds,
+  console render **PASS**, and `ffs2-read` lists all faces/licenses/config.
+  The first full-image run was interrupted by an accidentally tracked
+  `ffs2/target` symlink; `72ec4660` removes/ignores it and the FFS2 tools were
+  rebuilt.  Final main image gates are still pending.
+- Firefox page evidence moved on: the trace run produced no EOPNOTSUPP and
+  RIP `0x104d02a` resolves to `ferrum_kernel::ata::insw`; the ATA bus-master
+  DMA merge `2790c8bf` is conflict-free and ready for the Firefox rerun.
+- Compositor snapping commit `8a514d34` is merged into the isolated
+  `desktop-snap-merge` worktree; the clipboard/cheatsheet conflict is
+  resolved and its 53-program userland build passed.  Its full image and
+  desktop/Wayland gates remain pending.
