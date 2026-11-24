@@ -87,6 +87,34 @@ pub fn info(id: u8) -> Option<&'static DevInfo> {
     DEVICES.get(id as usize)
 }
 
+/// Allocate per-open driver state for a new `FD_DEV` description.
+///
+/// Only DRM nodes currently need it: the returned token is stored in
+/// `OpenFile::offset` and shared by dup/fork.  Returns `None` when the
+/// bounded DRM client table is full so the open fails instead of silently
+/// sharing another client's master/auth identity.
+pub fn open_desc(kind: u8, id: u8) -> Option<u64> {
+    if kind != crate::pipe::FD_DEV {
+        return Some(0);
+    }
+    match info(id).map(|d| d.role) {
+        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_open(),
+        _ => Some(0),
+    }
+}
+
+/// Release per-open driver state when the last reference to an `FD_DEV`
+/// description goes away (close, `close_range`, or process teardown).
+pub fn release_desc(kind: u8, id: u8, token: u64) {
+    if kind != crate::pipe::FD_DEV {
+        return;
+    }
+    match info(id).map(|d| d.role) {
+        Some(ROLE_DRM) | Some(ROLE_DRM_RENDER) => crate::drm::client_release(token),
+        _ => {}
+    }
+}
+
 pub fn encode_rdev(major: u16, minor: u16) -> u32 {
     // Linux new_encode_dev / glibc gnu_dev_makedev for values below 4096:256.
     (minor as u32 & 0xff)
@@ -408,8 +436,8 @@ pub unsafe fn ioctl(id: u8, offset: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     }
     match d.role {
         ROLE_EVDEV => crate::evdev::ioctl(d.evdev, cmd, arg, pml4),
-        ROLE_DRM => crate::drm::ioctl_dev(id, cmd, arg, pml4),
-        ROLE_DRM_RENDER => crate::drm::ioctl_dev(id, cmd, arg, pml4),
+        ROLE_DRM => crate::drm::ioctl_dev(id, offset, cmd, arg, pml4),
+        ROLE_DRM_RENDER => crate::drm::ioctl_dev(id, offset, cmd, arg, pml4),
         ROLE_AUDIO => crate::hda::audio::ioctl_audio(cmd, arg, pml4),
         ROLE_AUDIOCTL => crate::hda::audio::ioctl_control(cmd, arg, pml4),
         ROLE_CONSOLE => {

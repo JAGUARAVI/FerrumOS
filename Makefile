@@ -485,7 +485,7 @@ test-native-linux: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 	@set -eu; python3 tests/exec/native_linux_test.py
 
 test-drm: $(BIOS_IMG) hostfs
-	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
+	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, master/auth, planes, QMP)"
 	@set -eu; python3 tests/drm/drm_test.py
 
 # GPU M1: raw feature/capset probe, software GBM-like GEM allocator, and a
@@ -1048,7 +1048,7 @@ help:
 	@echo "  make test-nativepty native PTY/termios/job control (BIOS+UEFI)"
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
-	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
+	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"
