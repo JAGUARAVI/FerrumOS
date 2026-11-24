@@ -489,6 +489,20 @@ Evidence: `kernel/src/unix_socket.rs:20-27`, `kernel/src/memfd.rs:24-40`,
 SCM_RIGHTS, memfd seals, PTY, SysV, mqueue), `tests/linux/data_movement_probe.c`,
 `tests/linux/fileabi_probe.c`, `tests/linux/io_uring_probe.c`.
 
+### 5.8 AF_INET/AF_INET6 message I/O
+
+`sendmsg`/`recvmsg` support AF_INET and AF_INET6 sockets in addition to
+AF_UNIX and the `NETLINK_ROUTE` socket in §7.4. They gather or scatter up to
+64 iovecs (64 KiB total), preserve one UDP datagram per send, fill `msg_name`
+with the sender's `sockaddr_in`/`sockaddr_in6`, and set `msg_controllen` to 0
+on receive. A non-empty send control buffer returns `EINVAL`: IP ancillary
+messages such as `IP_PKTINFO` are not implemented. `getaddrinfo`'s route probe
+uses the netlink receive path.
+
+Evidence: `kernel/src/linux.rs` (`sys_sendmsg`/`sys_recvmsg`),
+`tests/linux/socket_poll_probe.c` (`SENDMSG`, `RECVMSG namelen=16 family=2`)
+and `tests/net/socket_poll_test.py` (hosts and DNS resolution).
+
 ## 6. Terminals, PTYs and job control
 
 `/dev/ptmx` and `/dev/pts/N` create up to 8 pseudo-terminals. Each direction has a 4096-byte queue
