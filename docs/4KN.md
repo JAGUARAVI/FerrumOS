@@ -21,7 +21,10 @@ volumes:
 
 AHCI takes the logical sector size from IDENTIFY words 117/118 (when word 106
 advertises them); NVMe takes it from the active LBA format's `LBADS`.  The
-legacy ATA PIO and USB BOT paths remain 512-byte transports.
+legacy ATA transport (both PIO and the bus-master DMA path in
+[ATA_DMA.md](ATA_DMA.md)) and USB BOT remain 512-byte-only.  A 4096-byte-LBA
+device attached to legacy IDE is not registered by the block layer; use
+AHCI/NVMe for 4Kn media.
 
 ## Partitions
 
@@ -94,6 +97,8 @@ it) an AHCI disk reporting 4096-byte logical sectors is handled by
 ## Remaining gaps
 
 * USB BOT 4Kn remains rejected (SCSI layer is 512-byte-only).
+* Legacy ATA 4Kn is not supported: PIO and DMA are 512-byte transports and the
+  block layer never registers a non-512-byte ATA disk.
 * No 4Kn optical/ATAPI, 4Kn partitioning tools in the guest, or 4Kn boot
   (the boot loaders and embedded images remain 512-byte).
 * QEMU 8.2 cannot create an AHCI 4Kn disk, so AHCI 4Kn is code-complete but
