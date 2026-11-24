@@ -304,7 +304,7 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | **merged `b21c30b4`** (`/tmp/ferrum-ffs2only`) | FFS2-only images/tools/kernel | branch gates **PASS** (`tests/ffs2/run.sh`, `test-ffs2` 17/17+9/9+53/53, `test-fs`, `test-linux`, `test-browser`, `test-browser-native`, `test-gtk`, `make test` 36/36, `verify` 21/21); merged-tree build PASS, `verify` **21/21**, BIOS **36/36**, UEFI **36/36**, FFS2 read-only mount suite **PASS**; RW/COW and net merged-tree reruns running; largefile serial capture hardened |
+| FFS1 removal | **merged `b21c30b4`** (`/tmp/ferrum-ffs2only`) | FFS2-only images/tools/kernel | branch gates **PASS** (`tests/ffs2/run.sh`, `test-ffs2` 17/17+9/9+53/53, `test-fs`, `test-linux`, `test-browser`, `test-browser-native`, `test-gtk`, `make test` 36/36, `verify` 21/21); merged-tree build PASS, `verify` **21/21**, BIOS **36/36**, UEFI **36/36**, FFS2 read-only mount **PASS**, FFS2 RW/COW + power-cut matrix **PASS (rc=0)**; net/UI merged-tree reruns pending; largefile serial capture hardened |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
