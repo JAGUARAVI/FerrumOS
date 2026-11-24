@@ -38,6 +38,18 @@ def main() -> int:
     if not shutil.which("fc-scan") or not shutil.which("fc-match"):
         fail("fontconfig host tools (fc-scan/fc-match) are required")
 
+    sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import font2rs
+
+    if not font2rs.DEFAULT_FONT_CANDIDATES:
+        fail("font2rs has no default console font")
+    if not font2rs.DEFAULT_FONT_CANDIDATES[0].endswith("spleen-8x16-ibm-437.bdf"):
+        fail("font2rs default is not the vendored Spleen 8x16 BDF")
+    if any("default8x16" in p or "terminus" in p.lower()
+           for p in font2rs.DEFAULT_FONT_CANDIDATES):
+        fail("font2rs still falls back to the old GPL/ambiguous console font")
+    ok("font2rs defaults only to the vendored BSD Spleen face")
+
     generated = run([sys.executable, os.path.join(ROOT, "tools", "font2rs.py"),
                      "--check"])
     if generated.returncode != 0:

@@ -68,13 +68,6 @@ DEFAULT_FONT_CANDIDATES = (
     "/usr/share/kbd/consolefonts/spleen-8x16-ibm-437.bdf",
     "/usr/share/kbd/consolefonts/spleen-8x16.psfu.gz",
     "/usr/share/kbd/consolefonts/spleen-8x16.psf.gz",
-    "/usr/share/kbd/consolefonts/default8x16.psfu.gz",
-    "/usr/share/kbd/consolefonts/default8x16.psf.gz",
-    "/usr/share/kbd/consolefonts/default8x16.psfu",
-    "/usr/share/kbd/consolefonts/default8x16.psf",
-    "/usr/share/kbd/consolefonts/Lat2-Terminus16.psfu.gz",
-    "/usr/share/kbd/consolefonts/Lat2-Terminus16.psf.gz",
-    "/usr/share/kbd/consolefonts/Lat2-Terminus16.psf",
 )
 
 
