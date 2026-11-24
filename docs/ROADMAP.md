@@ -82,6 +82,37 @@ The 47 remaining `ENOSYS` entries are the short list. Highest-value families:
 Do not add a syscall number just to remove an `ENOSYS` row; the matrix is a
 contract, not a score.
 
+## P2.5 — native ABI completion (planned)
+
+The native ABI still accepts only static `ET_EXEC` at `0x10000400000`; it has
+no native fork, threads or shared objects.  The 2026-11-24 research audit
+(`/tmp/ferrum-native-research/NATIVE_ABI_PLAN.md`) reviewed the isolated
+prototypes and recommends a land-and-harden order:
+
+- Fork first: COW address space, fd-table copy, fresh vDSO, wait status.  The
+  prototype measured 4 MiB COW fork at ~1.52x the Linux control, with the
+  5 ms wait poll as a first-order cost; replace it with a blocking child-exit
+  wait queue and inherit signal dispositions/blocked mask and cwd.
+- Threads next: explicit `SYS_THREAD_EXIT`, group-aware signals/fatal faults,
+  per-thread blocked mask, any-thread join with a wait queue, guard-page
+  stacks, then native futex wait/wake/requeue.  The prototype create/join path
+  measured ~0.309x the Linux control; no SMP speedup is claimed while native
+  ring-3 stays BSP-pinned.
+- Dynamic images last: legacy static `ET_EXEC`; static PIE `ET_DYN` with
+  kernel `R_X86_64_RELATIVE`; dynamic `ET_DYN` + `PT_INTERP=/bin/ld-ferrum`
+  with a native loader, SysV/GNU hash, RELA and `NONE/RELATIVE/64/GLOB_DAT/
+  JUMP_SLOT` only.  Eager binding is the default; add `SYS_MMAP_AT` +
+  `SYS_MPROTECT` for page-congruent DSO segments, VFS page-cache text and
+  RELRO before claiming standard rustc DSO support.
+- Proposed numbering: freeze prototype 83-90 (`fork`, `thread_create`,
+  `thread_join`, `thread_detach`, `gettid`, `set_tls`, `get_tls`,
+  `mmap_lazy`); reserve 91 `thread_exit`, 92 `futex`, 93 `mmap_at`,
+  94 `mprotect`, 95 `pread64`, 96 `msync`, 97-127 reserved.  Never reuse 66.
+- Acceptance: matched native-vs-Linux fork/thread benchmarks, BIOS+UEFI
+  native suites, `make test`, `test-smp`, `test-pmm`, `verify`; no Linux
+  ld.so/glibc/`dlopen`/DSO-TLS parity, native ASLR, native SMP scaling or
+  physical-hardware claim.
+
 ## P3 — filesystem maturity
 
 - FFS2: quotas, project IDs, LSM labels, online fsck/repair and orphan cleanup,
