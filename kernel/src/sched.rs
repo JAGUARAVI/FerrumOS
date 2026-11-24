@@ -1865,19 +1865,12 @@ unsafe fn reap_dead_threads() {
             pending = true;
             continue;
         }
-        let tgid = (*t).tgid;
+        // Reap only the dead thread slot here.  A zombie group leader is the
+        // waitable object; finalizing it before the parent's wait4/read of
+        // exit_code loses the status (observed as `exited (-1)` after a
+        // threaded Firefox).  wait4, the shell's reap_zombies(), or parent
+        // exit releases the leader.
         reap(i as u32);
-        if (tgid as usize) < MAX_TASKS {
-            let l = &mut TASKS[tgid as usize] as *mut Task;
-            if (*l).used != 0
-                && (*l).state == TASK_ZOMBIE
-                && (*l).thread == 0
-                && l != me
-                && !group_has_threads(tgid)
-            {
-                finalize_reap(tgid);
-            }
-        }
     }
     if pending {
         DEAD_THREADS.store(true, Ordering::Relaxed);
