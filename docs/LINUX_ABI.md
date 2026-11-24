@@ -391,9 +391,11 @@ segments and up to 200 passed descriptors per message (the compiled limits in
 its data and `SCM_RIGHTS` descriptors together so datagram and seqpacket message boundaries survive;
 stream sockets consume from the front of the same queue. `SCM_RIGHTS`,
 `SO_PEERCRED`, `SO_PASSCRED` and `SCM_CREDENTIALS` are implemented; a peer that closes the last
-descriptor frees the endpoint and drops descriptors still queued in its messages. Blocking
-sends/receives sleep with a 60 s bound and are woken by the peer; nonblocking operations return
-`EAGAIN`.
+descriptor frees the endpoint and drops descriptors still queued in its messages. After a connected
+peer closes, stream/seqpacket `send`/`sendmsg` returns `EPIPE`, datagram returns `ECONNREFUSED`, and
+a never-connected stream send returns `ENOTCONN`, matching host Linux (`test_peer_close` in
+`tests/linux/ipc.c`). Blocking sends/receives sleep with a 60 s bound and are woken by the peer;
+nonblocking operations return `EAGAIN`.
 
 ### 5.2 memfd and shared memory objects
 
