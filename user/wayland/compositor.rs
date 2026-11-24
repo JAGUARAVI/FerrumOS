@@ -600,6 +600,78 @@ struct DrawItem {
     dst_h: i32,
 }
 
+/// Accumulated screen-space damage between two composites.  Commit paths add
+/// the affected surface rectangles; state changes that reorder or move
+/// surfaces mark the whole output.  `redraw` repaints only the union and
+/// leaves every pixel outside it untouched, which is valid because those
+/// pixels still represent the same scene.
+#[derive(Clone, Copy)]
+struct Damage {
+    full: bool,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Damage {
+    const NONE: Damage = Damage { full: false, x0: 0, y0: 0, x1: 0, y1: 0 };
+
+    fn clear(&mut self) {
+        *self = Damage::NONE;
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.full && (self.x1 <= self.x0 || self.y1 <= self.y0)
+    }
+
+    fn add_full(&mut self) {
+        self.full = true;
+    }
+
+    fn add(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        let x1 = x.saturating_add(w);
+        let y1 = y.saturating_add(h);
+        if self.is_empty() {
+            self.x0 = x;
+            self.y0 = y;
+            self.x1 = x1;
+            self.y1 = y1;
+        } else {
+            self.x0 = self.x0.min(x);
+            self.y0 = self.y0.min(y);
+            self.x1 = self.x1.max(x1);
+            self.y1 = self.y1.max(y1);
+        }
+    }
+
+    /// Consume the accumulated damage as a clipped `(x0, y0, x1, y1)`.
+    fn take(&mut self, width: i32, height: i32) -> Option<(i32, i32, i32, i32)> {
+        let full = self.full;
+        let (x0, y0, x1, y1) = (self.x0, self.y0, self.x1, self.y1);
+        self.clear();
+        if full {
+            return Some((0, 0, width, height));
+        }
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let x0 = x0.max(0);
+        let y0 = y0.max(0);
+        let x1 = x1.min(width);
+        let y1 = y1.min(height);
+        if x1 <= x0 || y1 <= y0 {
+            None
+        } else {
+            Some((x0, y0, x1, y1))
+        }
+    }
+}
+
+
 pub struct Server {
     clients: Vec<Option<Client>>,
     kms: Option<Kms>,
@@ -617,6 +689,7 @@ pub struct Server {
     keymap_fd: c_int,
     keymap_size: u32,
     pending_commits: Vec<(usize, u32)>,
+    damage: Damage,
     drm_presented: bool,
     headless_reported: bool,
     selection: Option<Selection>,
@@ -691,6 +764,7 @@ impl Server {
             keymap_fd,
             keymap_size,
             pending_commits: Vec::new(),
+            damage: Damage::NONE,
             drm_presented: false,
             headless_reported: false,
             selection: None,
@@ -1924,7 +1998,7 @@ impl Server {
         };
         if placed {
             self.next_z = self.next_z.wrapping_add(1);
-            self.redraw();
+            self.redraw_full();
             logline!("WAYLAND-DND-ICON client={} surface={} x={} y={}", ci, sid, x, y);
         }
     }
@@ -1945,7 +2019,7 @@ impl Server {
             }
         }
         if unmapped {
-            self.redraw();
+            self.redraw_full();
         }
     }
 
@@ -1970,7 +2044,7 @@ impl Server {
             }
         };
         if moved {
-            self.redraw();
+            self.redraw_full();
         }
     }
 
@@ -2491,6 +2565,7 @@ impl Server {
                 if let Some(cached) = cached {
                     self.apply_cached_to_table_surface(ci, surface, cached);
                     self.commit_surface(ci, surface);
+                    self.redraw();
                 }
                 logline!(
                     "WAYLAND-SUBSURFACE-SYNC client={} surface={} sync=0 parent_sync={}",
@@ -2698,7 +2773,7 @@ impl Server {
             }
         }
         if was_mapped {
-            self.redraw();
+            self.redraw_full();
         }
     }
 
@@ -2729,7 +2804,7 @@ impl Server {
             }
         }
         if was_mapped {
-            self.redraw();
+            self.redraw_full();
         }
     }
 
@@ -2764,6 +2839,7 @@ impl Server {
             }
         }
         let mut changed = adopted;
+        let mut presented = false;
         for sid in stack {
             if sid == parent {
                 continue;
@@ -2797,10 +2873,13 @@ impl Server {
             if let Some(cached) = cached {
                 if self.apply_cached_to_table_surface(ci, sid, cached) {
                     self.commit_surface(ci, sid);
+                    presented = true;
                 }
             }
         }
         if changed {
+            self.redraw_full();
+        } else if presented {
             self.redraw();
         }
     }
@@ -3978,7 +4057,7 @@ impl Server {
             }
         }
         if redraw {
-            self.redraw();
+            self.redraw_full();
         }
     }
 
@@ -4526,7 +4605,7 @@ impl Server {
                     (0, 0, Vec::new())
                 };
                 self.send_configure_for_toplevel(ci, id, w, h, &states);
-                self.redraw();
+                self.redraw_full();
                 Ok(true)
             }
             13 => {
@@ -4970,7 +5049,7 @@ impl Server {
             self.popup_grab = None;
         }
         if unmap {
-            self.redraw();
+            self.redraw_full();
         }
         logline!("WAYLAND-POPUP-DONE client={} popup={} surface={} notify={}", ci, popup, surface, notify as u8);
     }
@@ -5017,7 +5096,7 @@ impl Server {
         }
         let _ = parent_xdg;
         self.set_keyboard_focus(Focus { client: ci, surface: focus });
-        self.redraw();
+        self.redraw_full();
         logline!("WAYLAND-POPUP-GRAB-DISMISS client={} popup={} reason={}", ci, popup, reason);
     }
 
@@ -5089,7 +5168,7 @@ impl Server {
                     }
                 }
                 if unmap {
-                    self.redraw();
+                    self.redraw_full();
                 }
                 logline!(
                     "WAYLAND-POPUP-DESTROY client={} popup={} surface={} was_mapped={}",
@@ -5149,7 +5228,7 @@ impl Server {
                         }
                     }
                     if unmap {
-                        self.redraw();
+                        self.redraw_full();
                     }
                     logline!(
                         "WAYLAND-POPUP-GRAB-DENY client={} popup={} serial={} last={}",
@@ -5432,6 +5511,10 @@ impl Server {
         for (ci, sid) in pending {
             self.commit_surface(ci, sid);
         }
+        // One composite per poll iteration, limited to the union of the
+        // committed surface rectangles.  Coalescing repeated commits of the
+        // same surface is already done at request time.
+        self.redraw();
     }
 
     fn commit_surface(&mut self, ci: usize, sid: u32) {
@@ -5447,6 +5530,21 @@ impl Server {
         {
             Some(Obj::Surface(s)) => s.clone(),
             _ => return,
+        };
+        // Old screen rectangle, used to erase the surface if the commit
+        // shrinks/moves/replaces it.  Ordinary repaints only damage the new
+        // rectangle.
+        let old_rect = if surface.mapped {
+            self.surface_abs_origin(ci, sid).map(|(ax, ay)| {
+                (
+                    ax.saturating_add(surface.attach_x),
+                    ay.saturating_add(surface.attach_y),
+                    surface.width.max(1),
+                    surface.height.max(1),
+                )
+            })
+        } else {
+            None
         };
         let Some(buffer_id) = surface.buffer else {
             let was_mapped = surface.mapped;
@@ -5471,7 +5569,7 @@ impl Server {
             if was_mapped {
                 // An unmap (attach NULL + commit, or a closed menu layer)
                 // must remove the old pixels immediately.
-                self.redraw();
+                self.redraw_full();
             }
             if surface.xdg_surface.is_some() {
                 self.maybe_configure_surface(ci, sid);
@@ -5517,6 +5615,25 @@ impl Server {
         } else {
             return;
         };
+        // New maps, popups and unmap-adjacent transitions keep the historical
+        // ordering: composite before release/frame callbacks and before the
+        // WAYLAND-MAP log, so a client or test that observes the map already
+        // has the pixels.  Ordinary commits only add damage; the poll loop
+        // presents them once at the end of process_commits.
+        if !was_mapped || surface.popup.is_some() {
+            self.damage.add_full();
+            self.redraw();
+        } else {
+            if let Some((x, y, w, h)) = old_rect {
+                self.damage.add(x, y, w, h);
+            }
+            self.damage.add(
+                abs.0.saturating_add(surface.attach_x),
+                abs.1.saturating_add(surface.attach_y),
+                new_width.max(1),
+                new_height.max(1),
+            );
+        }
         if let Some(pid) = surface.popup {
             if let Some(Obj::XdgPopup(p)) = self
                 .clients
@@ -5551,7 +5668,6 @@ impl Server {
                 }
             }
         }
-        self.redraw();
         let serial = self.next_serial();
         let mut rel = Writer::new(buffer_id, 0); // wl_buffer.release
         self.emit(ci, &mut rel);
@@ -5596,7 +5712,19 @@ impl Server {
         self.apply_pending_subsurface_state(ci, sid, 0);
     }
 
+    /// Repaint the whole output.  Used for stacking, mapping and move
+    /// transitions, where surface-local damage cannot describe the change.
+    fn redraw_full(&mut self) {
+        self.damage.add_full();
+        self.redraw();
+    }
+
     fn redraw(&mut self) {
+        let width = self.width;
+        let height = self.height;
+        let Some((dx0, dy0, dx1, dy1)) = self.damage.take(width, height) else {
+            return;
+        };
         // Popups are placed relative to their parent's current visible origin;
         // recompute before every composition so parent moves and output-bound
         // constraint adjustment are always reflected.
@@ -5660,30 +5788,38 @@ impl Server {
             }
             return;
         };
-        let width = self.width;
-        let height = self.height;
         let pitch = kms.pitch as usize;
         let pixels = kms.pixels();
-        // Opaque desktop background.
-        for y in 0..height as usize {
-            let row = (y * pitch) as usize;
+        // Opaque desktop background, only inside the damage rectangle.  The
+        // checkerboard is constant per 32x32 cell, so fill whole cells.
+        for y in dy0 as usize..dy1 as usize {
+            let row = y * pitch;
             if row + width as usize * 4 > pixels.len() {
                 break;
             }
-            let out = &mut pixels[row..row + width as usize * 4];
-            for (x, px) in out.chunks_exact_mut(4).enumerate() {
+            let mut x = dx0;
+            while x < dx1 {
+                let cell_end = ((x / 32) + 1) * 32;
+                let end = cell_end.min(dx1);
                 let c = if y < 20 {
                     0x0038_5068u32
-                } else if ((x / 32) + (y / 32)) & 1 == 0 {
+                } else if ((x / 32) + (y / 32) as i32) & 1 == 0 {
                     0x0018_2028
                 } else {
                     0x0020_2830
                 };
-                px.copy_from_slice(&c.to_le_bytes());
+                let off = row + x as usize * 4;
+                let n = (end - x) as usize * 4;
+                let out = &mut pixels[off..off + n];
+                let bytes = c.to_le_bytes();
+                for px in out.chunks_exact_mut(4) {
+                    px.copy_from_slice(&bytes);
+                }
+                x = end;
             }
         }
         for d in items {
-            Self::draw_item(pixels, pitch, width, height, &d);
+            Self::draw_item(pixels, pitch, width, height, &d, (dx0, dy0, dx1, dy1));
         }
         if !self.drm_presented {
             self.drm_presented = true;
@@ -5694,7 +5830,14 @@ impl Server {
         }
     }
 
-    fn draw_item(pixels: &mut [u8], pitch: usize, width: i32, height: i32, d: &DrawItem) {
+    fn draw_item(
+        pixels: &mut [u8],
+        pitch: usize,
+        width: i32,
+        height: i32,
+        d: &DrawItem,
+        clip: (i32, i32, i32, i32),
+    ) {
         if d.width <= 0 || d.height <= 0 || d.stride <= 0 {
             return;
         }
@@ -5734,11 +5877,19 @@ impl Server {
         } else {
             0
         };
-        for dy in 0..d.dst_h {
-            let gy = d.y + dy;
-            if gy < 0 || gy >= height {
-                continue;
-            }
+        // Restrict the blit to the intersection of this item with the
+        // damage rectangle.  Source coordinates are derived from the
+        // destination index, so a clipped destination is still sampled at
+        // the same source pixels.
+        let gx0 = d.x.max(clip.0).max(0);
+        let gy0 = d.y.max(clip.1).max(0);
+        let gx1 = d.x.saturating_add(d.dst_w).min(clip.2).min(width);
+        let gy1 = d.y.saturating_add(d.dst_h).min(clip.3).min(height);
+        if gx1 <= gx0 || gy1 <= gy0 {
+            return;
+        }
+        for gy in gy0..gy1 {
+            let dy = gy - d.y;
             let sy = if step_y != 0 {
                 d.src_y + dy * step_y
             } else {
@@ -5749,11 +5900,8 @@ impl Server {
             if drow + width as usize * 4 > pixels.len() {
                 continue;
             }
-            for dx in 0..d.dst_w {
-                let gx = d.x + dx;
-                if gx < 0 || gx >= width {
-                    continue;
-                }
+            for gx in gx0..gx1 {
+                let dx = gx - d.x;
                 let sx = if step_x != 0 {
                     d.src_x + dx * step_x
                 } else {
@@ -5784,7 +5932,9 @@ impl Server {
                         (r << 16) | (g << 8) | b
                     }
                 };
-                pixels[dst_off..dst_off + 4].copy_from_slice(&out.to_le_bytes());
+                unsafe {
+                    core::ptr::write_unaligned(pixels.as_mut_ptr().add(dst_off) as *mut u32, out);
+                }
             }
         }
     }
@@ -6391,12 +6541,16 @@ impl Server {
                 self.next_z = self.next_z.wrapping_add(1);
             }
         }
-        self.redraw();
+        self.redraw_full();
         true
     }
 
     fn set_surface_pos(&mut self, ci: usize, sid: u32, x: i32, y: i32) {
-        let moved = {
+        // A plain toplevel move only changes two screen rectangles: the area
+        // it leaves (repaint what was behind it) and the area it enters.  Any
+        // surface with children, a popup role or a DnD icon can move pixels
+        // outside those two rectangles, so those keep the full-output path.
+        let (moved, old_rect, simple) = {
             let Some(Obj::Surface(s)) = self
                 .clients
                 .get_mut(ci)
@@ -6406,20 +6560,59 @@ impl Server {
                 return;
             };
             if s.pos_x == x && s.pos_y == y {
-                false
+                (false, (0, 0, 0, 0), true)
             } else {
+                let old = (
+                    s.pos_x.saturating_add(s.attach_x),
+                    s.pos_y.saturating_add(s.attach_y),
+                    s.width.max(1),
+                    s.height.max(1),
+                );
+                let simple = s.subsurface.is_none()
+                    && !s.dnd_icon
+                    && s.sub_stack.is_empty()
+                    && s.sub_stack_pending.is_none();
                 s.pos_x = x;
                 s.pos_y = y;
-                true
+                (true, old, simple)
             }
         };
         if moved {
+            let has_popups = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .map(|c| {
+                    c.objects.values().any(|o| {
+                        matches!(o, Obj::XdgPopup(p)
+                            if p.parent_surface == sid && p.mapped)
+                    })
+                })
+                .unwrap_or(false);
+            let (ax, ay) = self
+                .clients
+                .get(ci)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&sid))
+                .and_then(|o| match o {
+                    Obj::Surface(s) => Some((s.attach_x, s.attach_y)),
+                    _ => None,
+                })
+                .unwrap_or((0, 0));
             logline!("WAYLAND-MOVE client={} surface={} x={} y={}", ci, sid, x, y);
-            self.redraw();
+            if simple && !has_popups {
+                let (ox, oy, ow, oh) = old_rect;
+                self.damage.add(ox, oy, ow, oh);
+                self.damage.add(x.saturating_add(ax), y.saturating_add(ay), ow, oh);
+                self.redraw();
+            } else {
+                self.redraw_full();
+            }
         }
     }
 
     fn save_and_place(&mut self, sid: u32, x: i32, y: i32) {
+        let mut moved = false;
         for slot in self.clients.iter_mut() {
             let Some(client) = slot.as_mut() else { continue };
             if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
@@ -6428,24 +6621,36 @@ impl Server {
                     s.saved_y = s.pos_y;
                     s.saved_valid = true;
                 }
+                moved = s.pos_x != x || s.pos_y != y;
                 s.pos_x = x;
                 s.pos_y = y;
-                return;
+                break;
             }
+        }
+        // Maximize/fullscreen placement moves the surface without a commit;
+        // the whole output must be recomposited because the old floating
+        // rectangle is now behind other windows.
+        if moved {
+            self.redraw_full();
         }
     }
 
     fn restore_position(&mut self, sid: u32) {
+        let mut moved = false;
         for slot in self.clients.iter_mut() {
             let Some(client) = slot.as_mut() else { continue };
             if let Some(Obj::Surface(s)) = client.objects.get_mut(&sid) {
                 if s.saved_valid {
+                    moved = s.pos_x != s.saved_x || s.pos_y != s.saved_y;
                     s.pos_x = s.saved_x;
                     s.pos_y = s.saved_y;
                     s.saved_valid = false;
                 }
-                return;
+                break;
             }
+        }
+        if moved {
+            self.redraw_full();
         }
     }
 

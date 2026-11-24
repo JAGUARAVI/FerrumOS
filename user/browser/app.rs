@@ -138,6 +138,12 @@ pub struct Browser {
     last_clock: u64,
     last_blink: u64,
 
+    /// Last cursor position that was presented, for damage tracking.
+    presented_cx: i32,
+    presented_cy: i32,
+    /// Non-full damage accumulated between frames (cursor, clock, caret).
+    partial: gfx::Damage,
+
     dirty: bool,
     pub quit: bool,
 }
@@ -193,6 +199,9 @@ impl Browser {
             clock_len: 0,
             last_clock: 0,
             last_blink: 0,
+            presented_cx: -1000,
+            presented_cy: -1000,
+            partial: gfx::Damage::NONE,
             dirty: true,
             quit: false,
         }
@@ -223,7 +232,19 @@ impl Browser {
             dy: 0,
         }; 48];
         loop {
-            let n = crate::input(&mut events, 40);
+            // Sleep until the next visual deadline (clock second, caret blink,
+            // JS timer) instead of a fixed 40 ms poll.  Input arrivals wake
+            // the syscall immediately, so this changes idle cost and timer
+            // latency, not pointer latency.  A pending frame is drained and
+            // drawn first: under TCG the 500 ms idle wait can stretch well
+            // past its deadline, and the first paint must not wait for it.
+            let frame_due = self.dirty
+                || !self.partial.is_empty()
+                || self.cx != self.presented_cx
+                || self.cy != self.presented_cy;
+            let wait = if frame_due { 0 } else { self.next_wait_ms() };
+            let n = crate::input(&mut events, wait);
+            let mut dmg = gfx::Damage::NONE;
             if n > 0 {
                 for ev in events.iter().take(n as usize) {
                     self.handle(ev);
@@ -232,18 +253,58 @@ impl Browser {
             if self.quit {
                 return 0;
             }
-            let ticked = self.tick_clock(false);
+            dmg = dmg.union(self.tick_clock(false));
             if let Some(dom) = self.dom.as_mut() {
                 let _ = js::tick(dom, crate::uptime());
             }
             if js::take_dirty() {
                 self.relayout();
             }
-            if self.dirty || ticked {
-                self.draw();
+            if self.dirty {
+                dmg = gfx::Damage::full();
                 self.dirty = false;
+                self.partial = gfx::Damage::NONE;
+            } else {
+                dmg = dmg.union(self.partial);
+                self.partial = gfx::Damage::NONE;
+                let moved = self.cx != self.presented_cx || self.cy != self.presented_cy;
+                if moved {
+                    // Redraw the old cursor cell from the scene and paint the
+                    // new one; both rectangles must reach the front buffer.
+                    self.cursor_rect(self.presented_cx, self.presented_cy, &mut dmg);
+                    self.cursor_rect(self.cx, self.cy, &mut dmg);
+                }
             }
+            if !dmg.is_empty() {
+                self.draw(dmg);
+            }
+            self.presented_cx = self.cx;
+            self.presented_cy = self.cy;
         }
+    }
+
+    fn cursor_rect(&self, x: i32, y: i32, d: &mut gfx::Damage) {
+        // The cursor sprite is 12x19; one pixel of slack covers the outline.
+        d.add(x - 1, y - 1, 14, 21);
+    }
+
+    /// Milliseconds until the next thing this loop must do.  Input always
+    /// interrupts the wait early; this only bounds idle wakeups.
+    fn next_wait_ms(&self) -> u64 {
+        let now = crate::uptime();
+        let mut wait = 1000u64;
+        // The status clock refreshes its text on a 500 ms check.
+        let since = now.saturating_sub(self.last_clock);
+        wait = wait.min(500 - since.min(500));
+        // The URL caret blinks at 2 Hz while the field is focused.
+        if self.url_focus && !self.url_selected {
+            let phase = now % 500;
+            wait = wait.min(500 - phase);
+        }
+        if let Some(due) = js::next_due() {
+            wait = wait.min(due.saturating_sub(now));
+        }
+        wait.max(1)
     }
 
     // -----------------------------------------------------------------------
@@ -1161,14 +1222,19 @@ impl Browser {
                 self.dragging_scroll = false;
             }
             self.last_buttons = ev.buttons;
-            self.update_hover();
-            self.dirty = true;
+            let hover_changed = self.update_hover();
+            // A pure pointer move only changes the cursor sprite; the frame
+            // loop keeps the pre-move position and damages both rectangles.
+            // Hover, press and scrollbar-drag transitions repaint the scene.
+            if left != was || self.dragging_scroll || hover_changed {
+                self.dirty = true;
+            }
         } else if ev.kind == crate::EV_KEY && ev.pressed != 0 {
             self.key(ev.code, ev.scancode);
         }
     }
 
-    fn update_hover(&mut self) {
+    fn update_hover(&mut self) -> bool {
         let sw = gfx::width();
         let old_btn = self.hover_btn;
         let old_link = self.hover_link;
@@ -1189,9 +1255,7 @@ impl Browser {
         } else {
             self.link_at(self.cx, self.cy)
         };
-        if old_btn != self.hover_btn || old_link != self.hover_link {
-            self.dirty = true;
-        }
+        old_btn != self.hover_btn || old_link != self.hover_link
     }
 
     fn press(&mut self) {
@@ -1632,9 +1696,18 @@ impl Browser {
         self.dirty = true;
     }
 
-    fn tick_clock(&mut self, force: bool) -> bool {
+    fn clock_rect(&self) -> (i32, i32, i32, i32) {
+        let sw = gfx::width();
+        let sh = gfx::height();
+        let n = self.clock_len.max(8) as i32;
+        (sw - 14 - n * 8 - 2, sh - STATUS_H + 3, n * 8 + 4, 20)
+    }
+
+    /// Refresh the status-bar clock and caret phase.  Returns the damage
+    /// rectangle for whatever actually changed (empty when nothing did).
+    fn tick_clock(&mut self, force: bool) -> gfx::Damage {
         let now = crate::uptime();
-        let mut changed = false;
+        let mut dmg = gfx::Damage::NONE;
         if force || now.saturating_sub(self.last_clock) >= 500 {
             self.last_clock = now;
             let mut buf = [0u8; 64];
@@ -1650,28 +1723,32 @@ impl Browser {
                     self.clock[..n.min(12)].copy_from_slice(&buf[..n.min(12)]);
                     self.clock_len = n.min(12);
                 }
-                changed = true;
+                let (x, y, w, h) = self.clock_rect();
+                dmg.add(x, y, w, h);
             }
         }
         let phase = (now / 500) & 1;
         if phase != self.last_blink {
             self.last_blink = phase;
-            if self.url_focus {
-                changed = true;
+            if self.url_focus && !self.url_selected {
+                let sw = gfx::width();
+                let (ux, uy, uw, uh) = self.url_rect(sw);
+                dmg.add(ux, uy, uw, uh);
             }
         }
-        changed
+        dmg
     }
 
     // -----------------------------------------------------------------------
     // drawing
     // -----------------------------------------------------------------------
 
-    fn draw(&self) {
-        if !gfx::ready() {
+    fn draw(&self, dmg: gfx::Damage) {
+        if !gfx::ready() || dmg.is_empty() {
             return;
         }
         let (_, vy, vw, vh, left, cw) = self.geometry();
+        gfx::set_clip(dmg.x0, dmg.y0, dmg.w(), dmg.h());
         gfx::fill_rect(0, 0, gfx::width(), gfx::height(), gfx::c(C_BG));
 
         // page colour (body background when the page declares one)
@@ -1683,7 +1760,9 @@ impl Browser {
             }
         }
         gfx::fill_rect(0, vy, vw, vh, page_bg);
-        gfx::set_clip(0, vy, vw, vh);
+        // The page viewport clips on top of the frame damage, so a partial
+        // frame never paints outside the region it will present.
+        gfx::clip_with(0, vy, vw, vh);
         let cmds = layout::cmds();
         let text = texts();
         let d = attrs();
@@ -1692,9 +1771,13 @@ impl Browser {
             if sy + cmd.h < vy || sy > vy + vh {
                 continue;
             }
+            let x1 = cmd.x + cmd.w.max(2);
+            if x1 < dmg.x0 || cmd.x > dmg.x1 {
+                continue;
+            }
             self.draw_cmd(cmd, cmd.x, sy, text, d);
         }
-        gfx::reset_clip();
+        gfx::set_clip(dmg.x0, dmg.y0, dmg.w(), dmg.h());
         let _ = (left, cw);
 
         self.draw_scrollbar();
@@ -1702,7 +1785,8 @@ impl Browser {
         self.draw_pagebar();
         self.draw_status();
         gfx::cursor(self.cx, self.cy);
-        gfx::blit();
+        gfx::reset_clip();
+        gfx::blit_rect(dmg);
     }
 
     fn draw_cmd(&self, cmd: &Cmd, x: i32, y: i32, text: &[u8], d: &[u8]) {

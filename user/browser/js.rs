@@ -5131,6 +5131,23 @@ pub fn take_dirty() -> bool {
     d
 }
 
+/// Earliest pending `setTimeout`/`setInterval` deadline, if any.  The browser
+/// frame loop uses this to sleep until the next visual event instead of
+/// polling on a fixed 40 ms tick.
+pub fn next_due() -> Option<u64> {
+    let rt = runtime();
+    let mut out: Option<u64> = None;
+    for t in &rt.timers {
+        if t.alive {
+            out = Some(match out {
+                Some(v) => v.min(t.due),
+                None => t.due,
+            });
+        }
+    }
+    out
+}
+
 pub fn title_override() -> bool {
     runtime().title_override
 }
