@@ -119,6 +119,27 @@ const SYS_POLLSET_REGISTER: u64 = 80;
 const SYS_POLLSET_WAIT: u64 = 81;
 /// `pollset_free(handle)`.
 const SYS_POLLSET_FREE: u64 = 82;
+/// Native credential/authority block (users/permissions M1a).  These four
+/// numbers are reserved in the native table; the Linux table is untouched.
+/// 83 = `cred` (GET/SET/DERIVE/REVOKE/LIST), 84 = `session` (JOIN/LEAVE/GET),
+/// 85 = `audit` (APPEND/READ), 86 = `peercred`.
+const SYS_CRED: u64 = 83;
+const SYS_SESSION: u64 = 84;
+const SYS_AUDIT: u64 = 85;
+const SYS_PEERCRED: u64 = 86;
+
+const CRED_GET: u64 = 0;
+const CRED_SET: u64 = 1;
+const CRED_DERIVE: u64 = 2;
+const CRED_REVOKE: u64 = 3;
+const CRED_LIST: u64 = 4;
+
+const SESSION_JOIN: u64 = 0;
+const SESSION_LEAVE: u64 = 1;
+const SESSION_GET: u64 = 2;
+
+const AUDIT_APPEND: u64 = 0;
+const AUDIT_READ: u64 = 1;
 /// One registered set holds at most 64 descriptors (8 bytes of input each).
 const NATIVE_POLLSET_FDS: usize = 64;
 /// Per-address-space registered sets.  Small on purpose: a process that needs
@@ -533,6 +554,10 @@ unsafe fn dispatch_raw(
             SYS_POLLSET_REGISTER => sys_pollset_register(a, b as usize, c),
             SYS_POLLSET_WAIT => sys_pollset_wait(a, b, c as usize, d as i64),
             SYS_POLLSET_FREE => sys_pollset_free(a),
+            SYS_CRED => sys_cred(a, b, c, d, e),
+            SYS_SESSION => sys_session(a, b, c, d, e),
+            SYS_AUDIT => sys_audit(a, b, c, d, e),
+            SYS_PEERCRED => sys_peercred(a as i32, b, c as usize),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -2103,6 +2128,218 @@ unsafe fn sys_stat(path_ptr: u64, path_len: usize, out: u64) -> i64 {
         return EFAULT;
     }
     0
+}
+
+/// Copy one fixed-size native ABI struct out of user memory.
+unsafe fn read_user_struct<T: Copy>(ptr: u64) -> Result<T, i64> {
+    if ptr == 0 {
+        return Err(EFAULT);
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut v = MaybeUninit::<T>::uninit();
+    let bytes =
+        core::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, core::mem::size_of::<T>());
+    if user::read_user(pml4, ptr, bytes).is_err() {
+        return Err(EFAULT);
+    }
+    Ok(v.assume_init())
+}
+
+/// `SYS_CRED` (83).  Native-table only; the Linux ABI has no equivalent
+/// number and cannot see these handles.
+unsafe fn sys_cred(op: u64, ptr: u64, arg: u64, extra: u64, auth: u64) -> i64 {
+    use crate::cred::authority::{NativeAuthorityV1, AUTHORITY_SLOTS};
+    use crate::cred::{NativeCredV1, NATIVE_CRED_SIZE, NATIVE_CRED_VERSION};
+    match op {
+        CRED_GET => match crate::cred::native_get() {
+            Ok(out) => {
+                if copy_struct(ptr, &out).is_err() {
+                    EFAULT
+                } else {
+                    0
+                }
+            }
+            Err(e) => e as i64,
+        },
+        CRED_SET => {
+            let req: NativeCredV1 = match read_user_struct(ptr) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if req.version != NATIVE_CRED_VERSION || req.size != NATIVE_CRED_SIZE {
+                return EINVAL;
+            }
+            match crate::cred::native_set(&req, auth as u32) {
+                Ok(()) => 0,
+                Err(e) => e as i64,
+            }
+        }
+        CRED_DERIVE => {
+            let mut req: NativeAuthorityV1 = match read_user_struct(ptr) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if req.version != crate::cred::authority::NATIVE_AUTHORITY_VERSION
+                || req.size != crate::cred::authority::NATIVE_AUTHORITY_SIZE
+            {
+                return EINVAL;
+            }
+            match crate::cred::native_derive(&mut req) {
+                Ok(handle) => {
+                    if copy_struct(ptr, &req).is_err() {
+                        EFAULT
+                    } else {
+                        handle as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        CRED_REVOKE => match crate::cred::native_revoke(extra as u32, arg as u32) {
+            Ok(n) => n as i64,
+            Err(e) => e as i64,
+        },
+        CRED_LIST => {
+            let mut list = [NativeAuthorityV1::zeroed(); AUTHORITY_SLOTS];
+            let cap = (arg as usize).min(AUTHORITY_SLOTS);
+            match crate::cred::native_list(&mut list[..cap]) {
+                Ok(n) => {
+                    if n == 0 {
+                        return 0;
+                    }
+                    let pml4 = (*sched::current()).pml4;
+                    let bytes = core::slice::from_raw_parts(
+                        list.as_ptr() as *const u8,
+                        n * core::mem::size_of::<NativeAuthorityV1>(),
+                    );
+                    if user::copy_to_user(pml4, ptr, bytes).is_err() {
+                        EFAULT
+                    } else {
+                        n as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        _ => EINVAL,
+    }
+}
+
+/// `SYS_SESSION` (84).
+unsafe fn sys_session(op: u64, ptr: u64, _arg: u64, _extra: u64, auth: u64) -> i64 {
+    use crate::cred::session::{
+        NativeSessionV1, NATIVE_SESSION_SIZE, NATIVE_SESSION_VERSION,
+    };
+    match op {
+        SESSION_JOIN => {
+            let mut req: NativeSessionV1 = match read_user_struct(ptr) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if req.version != NATIVE_SESSION_VERSION || req.size != NATIVE_SESSION_SIZE {
+                return EINVAL;
+            }
+            match crate::cred::native_session_join(&mut req, auth as u32) {
+                Ok(()) => {
+                    if copy_struct(ptr, &req).is_err() {
+                        EFAULT
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        SESSION_LEAVE => match crate::cred::native_session_leave() {
+            Ok(()) => 0,
+            Err(e) => e as i64,
+        },
+        SESSION_GET => {
+            let mut out = NativeSessionV1::zeroed();
+            match crate::cred::native_session_get(&mut out) {
+                Ok(()) => {
+                    if copy_struct(ptr, &out).is_err() {
+                        EFAULT
+                    } else {
+                        0
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        _ => EINVAL,
+    }
+}
+
+/// `SYS_AUDIT` (85).
+unsafe fn sys_audit(op: u64, ptr: u64, arg: u64, extra: u64, auth: u64) -> i64 {
+    use crate::cred::audit::{
+        NativeAuditEventV1, AUDIT_EVENTS, NATIVE_AUDIT_SIZE, NATIVE_AUDIT_VERSION,
+    };
+    match op {
+        AUDIT_APPEND => {
+            let mut ev: NativeAuditEventV1 = match read_user_struct(ptr) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            if ev.version != NATIVE_AUDIT_VERSION || ev.size != NATIVE_AUDIT_SIZE {
+                return EINVAL;
+            }
+            match crate::cred::native_audit_append(&mut ev, auth as u32) {
+                Ok(seq) => {
+                    if copy_struct(ptr, &ev).is_err() {
+                        EFAULT
+                    } else {
+                        seq as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        AUDIT_READ => {
+            let cap = (arg as usize).min(AUDIT_EVENTS);
+            let mut out = [NativeAuditEventV1::zeroed(); AUDIT_EVENTS];
+            match crate::cred::native_audit_read(&mut out[..cap], extra, auth as u32) {
+                Ok(n) => {
+                    if n == 0 {
+                        return 0;
+                    }
+                    let pml4 = (*sched::current()).pml4;
+                    let bytes = core::slice::from_raw_parts(
+                        out.as_ptr() as *const u8,
+                        n * core::mem::size_of::<NativeAuditEventV1>(),
+                    );
+                    if user::copy_to_user(pml4, ptr, bytes).is_err() {
+                        EFAULT
+                    } else {
+                        n as i64
+                    }
+                }
+                Err(e) => e as i64,
+            }
+        }
+        _ => EINVAL,
+    }
+}
+
+/// `SYS_PEERCRED` (86).  Native AF_UNIX descriptors exist, but
+/// `kernel/src/unix_socket.rs` keeps the creator pid/uid/gid in a private
+/// `Endpoint` and exposes no peer-credential query; that file is outside this
+/// milestone's scope.  Return a precise `ENOSYS` for a valid Unix socket
+/// instead of fabricating a principal, and `EBADF`/`EINVAL` for a bad or
+/// non-socket descriptor.
+unsafe fn sys_peercred(fd: i32, _ptr: u64, _len: usize) -> i64 {
+    let table = sched::peek_fdtable(sched::current());
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return EBADF;
+    }
+    let kind = (*open).kind;
+    sched::fdtable::open_put(open);
+    if kind != crate::pipe::FD_UNIX {
+        return EINVAL;
+    }
+    ENOSYS
 }
 
 unsafe fn sys_time(ptr: u64, len: usize) -> i64 {
