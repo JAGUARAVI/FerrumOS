@@ -390,9 +390,19 @@ were source-audited: pins are dropped on `close`, `dup2` replacement, explicit
 `pollset_free`, and address-space destruction, outside `POLLSET_LOCK`.
 
 Running in isolation: FFS2 commit-performance work (`/tmp/ferrum-ffs2-commit`,
-branch `ffs2-commit-perf`) targeting the per-commit derived-tree rebuild, and
-IPv4 fragmentation/reassembly (`/tmp/ferrum-ipv4-frag`, branch `ipv4-frag`).
-Neither is merged; both must return focused + regression evidence.
+branch `ffs2-commit-perf`) targeting the per-commit derived-tree rebuild,
+IPv4 fragmentation/reassembly (`/tmp/ferrum-ipv4-frag`, branch `ipv4-frag`),
+and a RAM-scaled page cache (`/tmp/ferrum-pagecache`, branch
+`pagecache-sizing`). None is merged; all must return focused + regression
+evidence.
+
+The compositor-snapping/clipboard branch (`desktop-snap-merge`) passed its
+`test-desktop` rerun on the serial-drain/taskbar-retry harness
+(`DESKTOP: PASS`: palette/chrome, workspaces, launcher/About/cheatsheet,
+focus/raise, taskbar remap, drag, maximize, headless self-test). `test-wayland`
+/`test-wayland-native`/`test-wayland-clipboard` were rerunning. GTK passed
+BIOS GTK3+GTK4 and UEFI GTK3, but UEFI GTK4 did not complete before the
+one-hour wrapper limit; do not claim UEFI GTK4.
 
 Pending: the compositor-snapping gates, the merged ATA/ASLR/font G0 run,
 the current-main Firefox headless page gate, and a final serial G0 run
