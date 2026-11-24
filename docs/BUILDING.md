@@ -56,7 +56,7 @@ Evidence: `Makefile`, `kernel/Cargo.toml`, `kernel/.cargo/config.toml`,
 
 | Step | Command | Output |
 |---|---|---|
-| 1 | `./user/build.sh` (after Boa and TLS staging) | `build/user/*.elf`; each ELF is validated as static ET_EXEC at `USER_BASE + 4 MiB`, no interpreter and at most 1 MiB. |
+| 1 | `./user/build.sh` (after Boa and TLS staging) | `build/user/*.elf`; each ELF is validated as static ET_EXEC at `USER_BASE + 4 MiB` (default mode), no interpreter and at most 1 MiB. The same script builds `/bin/ld-ferrum` and `build/nativedyn/` (native loader, `libferrumdemo.so`, static baseline, static-PIE and dynamic probes). |
 | 2 | `python3 tools/mkinitrd.py -o build/initrd.img` | Deterministic FINITRD2/LZ4 initrd, embedded in the kernel with `include_bytes!`. |
 | 3 | `cargo build --release` + `objcopy -O binary` | `build/kernel.bin`, linked at physical `0x01000000` (16 MiB) with a 64 MiB image+stack growth bound. |
 | 4 | `./tools/build_boot.sh` | `build/stage1.bin` (512-byte MBR) and `build/stage2.bin` (64 sectors). |
@@ -242,6 +242,7 @@ matching subsystem target for a change in that area:
 | Networking | `test-net`, `test-net-e1000e`, `test-virtio-net`, `test-net-sockets`, `test-tcp-server`, `test-tcp-m4`, `test-ipv6`, `test-ipv4-frag` |
 | Linux ABI and processes | `test-linux`, `test-threads`, `test-exec`, `test-native-linux`, `test-ptyjob`, `test-shelljobs` |
 | Native ABI and shell | `test-nativeapi`, `test-nativeabi`, `test-nativepty`, `test-shell`, `test-shell-edit`, `test-security` |
+| Native dynamic linking / static-PIE | `test-nativedyn` (= `python3 tests/nativeabi/nativedyn_test.py --uefi`; `NATIVEDYN_MODES`/`NATIVEDYN_REPS` tune it) |
 | Browser and JS | `test-browser`, `test-browser-tls`, `test-browser-http2`, `test-browser-native`, `test-browser-img`, `test-nativejs`, `test-dom` |
 | Graphics, desktop, audio | `test-drm`, `test-gpu`, `test-wayland`, `test-wayland-native`, `test-desktop`, `test-gtk`, `test-gui`, `test-audio`, `test-vulkan` |
 | Devices and SMP | `test-usb`, `test-usb-storage`, `test-usb-hub`, `test-usb3`, `test-irq`, `test-smp`, `test-pmm` |
@@ -412,6 +413,53 @@ Evidence: `system/fonts/README.md`, `system/fonts/fonts.conf`,
 `system/fonts/licenses/`, `kernel/src/font.rs`, `tools/font2rs.py`,
 `tests/fonts/font_test.py`, `Makefile` (`test-fonts`, font staging).
 
+
+## Native dynamic-linking build and test
+
+`user/native_ld/` owns the native shared-library and static-PIE toolchain.
+`user/build.sh` invokes `user/native_ld/build.sh`, which produces:
+
+| Artifact | Shape |
+|---|---|
+| `build/user/ld-ferrum.elf` | static ET_EXEC loader, packed into the initrd as `/bin/ld-ferrum` |
+| `build/nativedyn/libferrumdemo.so` | `ET_DYN` shared object, two page-aligned LOADs, SysV hash |
+| `build/nativedyn/statichello.elf` | static ET_EXEC baseline for the loader/ABI benchmark |
+| `build/nativedyn/piehello.elf` | static-PIE (`ET_DYN`, no `PT_INTERP`); kernel applies relative relocations |
+| `build/nativedyn/dynhello.elf` | `ET_DYN` + `PT_INTERP=/bin/ld-ferrum` + `DT_NEEDED=libferrumdemo.so` |
+
+`user/validate.sh` takes `--mode static|pie|dso|interp` (default `static`) and
+enforces the matching shape, W^X, page alignment, relocation allowlist and
+SysV hash requirement. `mkinitrd.py` still rejects dynamic images, so the
+shared object, the two PIE probes and the negative fixtures live outside
+`build/user/` and `tests/nativeabi/nativedyn_test.py` injects them into a
+disposable FFS2 image with `hostfs`. The focused test boots BIOS (add
+`--uefi` or `NATIVEDYN_MODES=bios,uefi` for both) and checks:
+
+* static, static-PIE and dynamic spawn, TLS, auxv and initial stack;
+* shared-library `DT_NEEDED` mapping and two-way symbol resolution;
+* eager and lazy JUMP_SLOT binding (`run /disk/bin/dynhello lazy`);
+* static -> dynamic and dynamic -> static-PIE `SYS_EXEC`;
+* a missing `PT_INTERP` fails with `ENOENT` and a truncated ELF with
+  `ENOEXEC`, before any user code runs;
+* the load-cycle and call-cycle benchmark rows (written to
+  `build/nativedyn-bench.json`), plus a glibc/ld.so control using the Linux
+  ABI (`linux-dyn /disk/bin/linuxbench`) when host gcc, ld.so and libc exist.
+
+Commands (one guest at a time):
+
+```sh
+export PATH=$HOME/.cargo/bin:$PATH:/usr/sbin
+export QEMU_SLOTS=1 QEMU_SLOT_DIR=/tmp/ferrum-native-dyn-slots
+./user/build.sh
+python3 tools/mkinitrd.py -o build/initrd.img
+make -j4
+python3 tests/nativeabi/nativedyn_test.py --uefi
+```
+
+The benchmark is QEMU TCG only. Host preemption contaminates `rdtsc`
+deltas, so the harness records every sample and reports both the median and
+the minimum; cite minima for ABI call cost and treat loader/load-cycle
+absolute values as indicative, not as a hardware claim.
 
 ## Troubleshooting
 

@@ -17,6 +17,7 @@ PHDRS
 {
     text PT_LOAD FLAGS(5);   /* R+X */
     data PT_LOAD FLAGS(6);   /* R+W */
+    tls PT_TLS FLAGS(4);     /* static TLS init image, not a LOAD */
 }
 
 SECTIONS
@@ -35,6 +36,12 @@ SECTIONS
         *(.data.rel.ro .data.rel.ro.*)
         *(.gcc_except_table .gcc_except_table.*)
     } :text
+
+    /* Static TLS (x86_64 variant II).  The kernel allocates the runtime
+     * block and points FS.base at its end; the linker computes @TPOFF from
+     * p_memsz/p_align, so no section is mapped here. */
+    .tdata : ALIGN(16) { *(.tdata .tdata.*) } :tls
+    .tbss : ALIGN(16) { *(.tbss .tbss.*) } :tls
 
     .data : ALIGN(0x1000) {
         /* A program with no data would otherwise get an empty PT_LOAD at the

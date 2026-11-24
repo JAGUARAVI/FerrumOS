@@ -56,23 +56,113 @@ VFS: `-5 EIO`, `-16 EBUSY`, `-17 EEXIST`, `-28 ENOSPC`, `-30 EROFS`,
 
 ## User address space
 
-`USER_BASE = 0x0000_0100_0000_0000` (1 TiB). Native images are static
-`ET_EXEC` linked at `USER_BASE + 4 MiB`; they must use the large code model.
+`USER_BASE = 0x0000_0100_0000_0000` (1 TiB). Native images use one of three
+shapes, all large-code-model:
+
+* **static `ET_EXEC`** linked at `USER_BASE + 4 MiB` (absolute `p_vaddr`, the
+  historical form);
+* **static-PIE `ET_DYN`** linked at virtual address 0 with no `PT_INTERP`; the
+  kernel maps it at `USER_BASE + 4 MiB` and applies its `R_X86_64_RELATIVE`
+  relocations in place;
+* **dynamically linked `ET_DYN`** linked at 0 with `PT_INTERP=/bin/ld-ferrum`;
+  the kernel maps it at `USER_BASE + 8 MiB`, maps the native loader at
+  `USER_BASE + 4 MiB` and runs the loader.
 
 | Range | Use |
 |---|---|
-| `USER_BASE + 4 MiB` | ELF image (`p_vaddr` is absolute) |
+| `USER_BASE + 4 MiB` | static image, static-PIE image or the `PT_INTERP` loader |
+| `USER_BASE + 8 MiB` .. `< +26 MiB` | `PT_INTERP` executable image |
+| `USER_BASE + 26 MiB` | static TLS block (`PT_TLS`), thread pointer at its end |
 | `USER_BASE + 28 MiB .. +30 MiB` | initial stack (2 MiB, guard below); `USER_STACK_TOP = USER_BASE + 30 MiB` |
-| image end .. `USER_BASE + 28 MiB - 4 KiB` | `brk` heap |
-| `USER_BASE + 32 MiB - 4 KiB` .. vDSO | anonymous `mmap` window |
+| image end .. `USER_BASE + 26 MiB` | `brk` heap |
+| `USER_BASE + 32 MiB - 4 KiB` .. startup page | anonymous `mmap` window |
+| `USER_BASE + 64 MiB - 8 KiB` | `PT_INTERP` startup handoff page (one page, dynamic images only) |
 | `USER_BASE + 64 MiB - 4 KiB` | read-only vDSO page |
 | `USER_BASE + 64 MiB` | hard user-VA limit (`USER_LIMIT`) |
 | `0x2000_0000_0000` (2 TiB) | framebuffer mapping from `fb_map` |
 
 `munmap` rejects addresses below the mmap base, and `brk`/`mmap` stop below the
-vDSO, so the vDSO page cannot be unmapped through the native ABI. User pages
-are NX except executable image pages; SMEP/SMAP/NX are enabled when the CPU
-advertises them.
+startup page, so neither the handoff page nor the vDSO can be unmapped through
+the native ABI. User pages are NX except executable image pages; SMEP/SMAP/NX
+are enabled when the CPU advertises them.
+
+## Initial stack and auxiliary vector
+
+The native initial stack is, from the lowest address:
+
+```text
+[argc][argv0..argvN-1][NULL][envp0..envpM-1][NULL][auxv pairs...][strings...]
+```
+
+`RDI=argc` and `RSI=&argv[0]` at entry, and `RSP` points at `argc`.
+`user/userlib.rs` stops the envp scan at the NULL terminator, so the auxv pairs
+are invisible to programs that predate them. The native auxv currently emits
+`AT_PAGESZ`, `AT_PHDR/AT_PHENT/AT_PHNUM` (only when the ELF header is inside
+the first `PT_LOAD`, i.e. the ET_DYN shapes), `AT_BASE` (loader base, 0 for
+static images), `AT_ENTRY`, `AT_FLAGS`, `AT_UID`, `AT_EUID`, `AT_GID`,
+`AT_EGID`, `AT_SECURE`, `AT_FERRUM_LOAD_TSC` (private, TSC at spawn start) and
+`AT_FERRUM_KERNEL_CYCLES` (private, kernel load cycles), terminated by
+`AT_NULL/0`.
+
+## Native static TLS
+
+A native image may carry one `PT_TLS`. The kernel allocates
+`align_up(p_memsz, p_align)` bytes at `USER_TLS_BASE`, copies `p_filesz` from
+the file, zero-fills the rest, and sets `FS.base` to the end of the block
+(x86_64 variant II: a variable at TLS offset `o` is at `TP - block + o`).
+`@TPOFF` is resolved by the linker for static ET_EXEC and static-PIE images.
+Shared objects with `PT_TLS`, and TLS relocations in a shared object, are
+rejected in this milestone; there is no dynamic TLS (`__tls_get_addr`) yet.
+`exec` installs the new image's `FS.base` in the live MSR because the exec'd
+entry runs before any context switch.
+
+## Native dynamic linking (`ET_DYN` + `PT_INTERP`)
+
+The native loader is `/bin/ld-ferrum`, an ordinary static native `ET_EXEC`
+that uses only the native syscall table. The kernel maps it at
+`USER_BASE + 4 MiB` and, for a dynamic executable, writes a
+`NativeStartup` record at `USER_BASE + 64 MiB - 8 KiB`:
+
+```c
+struct NativeStartup {
+    u64 magic;              /* "FERRUMDL" little endian */
+    u64 version;            /* 1 */
+    u64 flags;
+    u64 load_tsc;           /* TSC at spawn start */
+    u64 tsc_hz;
+    u64 main_bias;          /* added to every link-time vaddr */
+    u64 main_base, main_end;
+    u64 main_entry;
+    u64 main_phdr, main_phnum, main_phentsize;
+    u64 main_dynamic;       /* absolute DT_DYNAMIC address */
+    u64 main_argc, main_argv, main_rsp, main_brk;
+    u64 interp_base, interp_entry;
+    u64 stack_top, stack_size, vdso;
+    u64 tls_tp, tls_size;
+    u64 _reserved[4];
+};
+```
+
+The loader reads the executable's `.dynamic`, maps each `DT_NEEDED` shared
+object with native `open` + `mmap_fd` (text `MAP_SHARED|PROT_EXEC` through the
+page cache, data `MAP_PRIVATE|PROT_WRITE`), applies relocations, and jumps to
+`main_entry` with `RDI=argc`, `RSI=argv` and the kernel-built `RSP`. Search
+order for a needed name is `/lib`, `/disk/lib`, `/bin`, `/disk/bin`.
+
+Supported shared objects are `ET_DYN` linked at 0 with at most two
+page-aligned `PT_LOAD`s (text then data), a SysV `DT_HASH`, `DT_RELA`, and
+`R_X86_64_RELATIVE`, `R_X86_64_64`, `R_X86_64_GLOB_DAT` and
+`R_X86_64_JUMP_SLOT` relocations. `DT_NEEDED` recursion is bounded to 8
+objects. `R_X86_64_JUMP_SLOT` is resolved eagerly by default; passing `lazy`
+as the executable's `argv[1]` leaves PLT slots unresolved until first call,
+where the loader's `native_lazy_resolver` patches the slot and tail-jumps to
+the target. `R_X86_64_COPY`, `IRELATIVE`, `TEXTREL`, `REL` (not `RELA`), GNU
+hash, DSO TLS and constructors are not implemented. `mkinitrd.py` still only
+packs static ET_EXEC programs, so dynamic/static-PIE images are injected into
+FFS2 by tests in this milestone.
+
+Evidence: `kernel/src/elf.rs`, `kernel/src/user.rs`, `user/native_ld/`,
+`user/validate.sh`, `tests/nativeabi/nativedyn_test.py`.
 
 ## vDSO page (version 3)
 

@@ -95,6 +95,8 @@ KVM_OK := $(shell test -r /dev/kvm -a -w /dev/kvm && echo yes)
 USER_SRCS   := $(wildcard user/programs/*.rs) $(wildcard user/gui/*.rs) \
                $(wildcard user/js/*.rs) $(wildcard user/js/*.js) \
                $(wildcard user/browser/*.rs) $(wildcard user/userlib.rs) \
+               $(wildcard user/native_ld/*.rs) $(wildcard user/native_ld/*.ld) \
+               user/native_ld/build.sh \
                user/build.sh user/validate.sh user/user.ld tools/mkinitrd.py
 KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/src/*) \
                $(wildcard $(KERNEL_DIR)/src/ffs2_rw/*) \
@@ -115,7 +117,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
@@ -463,6 +465,13 @@ test-fonts:
 test-nativeabi: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native IPC/device ABI (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeabi/nativeabi_test.py
+
+# Native dynamic linking: static-PIE kernel relocation, ET_DYN+PT_INTERP with
+# a native shared object, eager/lazy binding, auxv/TLS, dynamic exec and
+# malformed-image rejection (BIOS + UEFI).
+test-nativedyn: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native dynamic linking (BIOS + UEFI)"
+	@set -eu; python3 tests/nativeabi/nativedyn_test.py --uefi
 
 # Native in-place SYS_EXEC: failure atomicity, argv/envp, fd CLOEXEC handling.
 test-exec: $(BIOS_IMG) $(UEFI_IMG)
@@ -1043,6 +1052,7 @@ help:
 	@echo "  make test-pipe     pipe wait-queue gate + legacy/waitq benchmark"
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
+	@echo "  make test-nativedyn native static-PIE/shared-library loader + ABI benchmark (BIOS+UEFI)"
 	@echo "  make test-fonts    font licenses, families and fontconfig aliases (host)"
 	@echo "  make test-abi-perf native ABI M1: vDSO clock + readv/writev (BIOS)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"

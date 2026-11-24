@@ -138,4 +138,13 @@ if [ "$status" -ne 0 ]; then
     exit 1
 fi
 
+# Native dynamic-linking artifacts: /bin/ld-ferrum (static loader) plus the
+# shared library and the three dynamic/static-PIE probe images.  The loader is
+# installed in the initrd like any other program; the DSO and probes are
+# injected into FFS2 by tests/nativeabi/nativedyn_test.py.
+if ! "$ROOT/user/native_ld/build.sh"; then
+    echo "user build: FAILED (native_ld)" >&2
+    exit 1
+fi
+
 echo "user build: ${#programs[@]} programs OK -> $OUT"
