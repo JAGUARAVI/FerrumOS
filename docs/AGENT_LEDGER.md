@@ -398,7 +398,9 @@ and a RAM-scaled page cache (`/tmp/ferrum-pagecache`, branch
 evidence.
 
 The compositor-snapping/clipboard branch (`desktop-snap-merge`) is **merged**
-into main as `7ebdf5af` after its rerun. It passed its
+into main as `7ebdf5af` after its rerun. The merged tree passes `make verify`
+21/21 and `make test-fonts`; `make test-wayland` is running on the rebuilt
+merged compositor. It passed its
 `test-desktop` rerun on the serial-drain/taskbar-retry harness
 (`DESKTOP: PASS`: palette/chrome, workspaces, launcher/About/cheatsheet,
 focus/raise, taskbar remap, drag, maximize, headless self-test). `test-wayland` was killed as a stuck harness after its QEMU disappeared under the earlier six-guest load (RC 143, not a protocol assertion); `test-wayland-native` **PASS** (compositor, real libwayland client, clipboard/DnD, subsurfaces, popups/positioner, viewporter, touch honesty, no-DRM fallback) and `test-wayland-clipboard` **PASS** (two-client selection ownership, Notes Ctrl+A/C/V, QMP pixel, exit 0). The branch is merged into main as `7ebdf5af`; `make test-wayland` is running on the merged tree because the earlier run lost its QEMU under load. GTK passed
