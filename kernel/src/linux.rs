@@ -18214,33 +18214,62 @@ unsafe fn queue_signal_info(
 }
 
 /// `pidfd_open(pid, flags)`: stable process handle for poll/waitid/signal.
+/// Like Linux, opening the handle itself requires no signal permission; the
+/// pid must be visible in the caller's PID namespace and name a Linux
+/// thread-group leader.  The descriptor is always close-on-exec.
 fn sys_pidfd_open(r: &LinuxRegs) -> i64 {
-    let pid = r.rdi as u32;
-    if r.rsi != 0 { return EINVAL as i64; }
-    if pid == 0 { return EINVAL as i64; }
-    let Some(raw) = (unsafe { ns_local_to_raw_pid(pid) }) else { return ESRCH as i64 };
-    let Some(id) = crate::pidfd::create(raw) else { return ESRCH as i64; };
-    unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) }
+    let pid = r.rdi as i32;
+    if r.rsi != 0 || pid <= 0 {
+        return EINVAL as i64;
+    }
+    let Some(raw) = (unsafe { ns_local_to_raw_pid(pid as u32) }) else { return ESRCH as i64 };
+    match crate::pidfd::create(raw) {
+        Ok(id) => unsafe { install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true) },
+        Err(crate::pidfd::CreateError::NoTask) => ESRCH as i64,
+        Err(crate::pidfd::CreateError::TableFull) => ENFILE as i64,
+    }
 }
 
-/// `pidfd_send_signal(pidfd, sig, siginfo, flags)`: the siginfo form is not
-/// implemented; a NULL siginfo and flags==0 map onto `queue_signal`.
+/// `pidfd_send_signal(pidfd, sig, siginfo, flags)`: flags must be 0.  A NULL
+/// siginfo behaves like `kill(2)` (SI_USER); a non-NULL siginfo must be a
+/// readable 128-byte record with a positive `si_code`, matching Linux's
+/// rejection of SI_USER/SI_QUEUE for this call.  The payload is ignored: the
+/// bounded signal queue always synthesizes the kernel-side record.  The send
+/// uses the same `may_signal` check and `queue_signal` path as `kill(2)`, and
+/// the captured group generation makes a reaped/reused target ESRCH.
 fn sys_pidfd_send_signal(r: &LinuxRegs) -> i64 {
-    if r.rdx != 0 || r.r10 != 0 { return EINVAL as i64; }
-    let open = unsafe { fd_open(r.rdi as i32) };
-    if open.is_null() { return EBADF as i64; }
-    let ret = unsafe {
-        if (*open).kind != crate::pipe::FD_PIDFD {
-            EINVAL as i64
-        } else {
-            match crate::pidfd::pid((*open).pipe) {
-                Some(pid) => queue_signal(pid, r.rsi, false),
-                None => ESRCH as i64,
-            }
+    let sig = r.rsi;
+    if r.r10 != 0 || sig >= SIG_MAX as u64 {
+        return EINVAL as i64;
+    }
+    if r.rdx != 0 {
+        let pml4 = unsafe { (*sched::current()).pml4 };
+        match unsafe { read_siginfo_user(pml4, r.rdx, sig) } {
+            Ok(info) if info.code > 0 => {}
+            Ok(_) => return EINVAL as i64,
+            Err(e) => return e,
         }
-    };
+    }
+    let open = unsafe { fd_open(r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
     unsafe { fdtable::open_put(open) };
-    ret
+    if kind != crate::pipe::FD_PIDFD {
+        return EBADF as i64;
+    }
+    unsafe {
+        let Some(target) = crate::pidfd::task(id) else { return ESRCH as i64 };
+        if !may_signal(target, sig) {
+            return EPERM as i64;
+        }
+        if sig == 0 {
+            return 0;
+        }
+        queue_signal((*target).id, sig, false)
+    }
 }
 
 /// `pidfd_getfd(pidfd, targetfd, flags)`: duplicate a descriptor from the
@@ -18250,7 +18279,8 @@ fn sys_pidfd_send_signal(r: &LinuxRegs) -> i64 {
 /// `PTRACE_MODE_ATTACH_REALCREDS`: the caller must be root or have the same
 /// effective uid as the target.  There is no yama/LSM, dumpable, seccomp or
 /// `no_new_privs` interaction.  The new descriptor is close-on-exec, like
-/// Linux.  A pidfd whose task was reaped or whose pid was reused is ESRCH.
+/// Linux.  A pidfd whose task was reaped or whose pid was reused is ESRCH;
+/// a non-pidfd first argument is EBADF (Linux `pidfd_getfd` semantics).
 fn sys_pidfd_getfd(r: &LinuxRegs) -> i64 {
     if r.rdx != 0 {
         return EINVAL as i64;
@@ -18263,15 +18293,11 @@ fn sys_pidfd_getfd(r: &LinuxRegs) -> i64 {
     let id = unsafe { (*open).pipe };
     unsafe { fdtable::open_put(open) };
     if kind != crate::pipe::FD_PIDFD {
-        return EINVAL as i64;
+        return EBADF as i64;
     }
-    if unsafe { crate::pidfd::exited(id) } {
-        return ESRCH as i64;
-    }
-    let Some(pid) = crate::pidfd::pid(id) else { return EBADF as i64 };
     unsafe {
-        let Some(target) = sched::task_mut(pid) else { return ESRCH as i64 };
-        if (*target).used == 0 || (*target).state == sched::TASK_ZOMBIE {
+        let Some(target) = crate::pidfd::task(id) else { return ESRCH as i64 };
+        if (*target).state == sched::TASK_ZOMBIE {
             return ESRCH as i64;
         }
         let me = sched::current();
@@ -19266,11 +19292,15 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
         let pidfd_target: u32 = if idtype == P_PIDFD {
             let open = fd_open(id as i32);
             if open.is_null() { return EBADF as i64; }
-            let p = if (*open).kind == crate::pipe::FD_PIDFD {
+            let kind = (*open).kind;
+            let p = if kind == crate::pipe::FD_PIDFD {
                 crate::pidfd::pid((*open).pipe)
             } else { None };
             fdtable::open_put(open);
-            match p { Some(p) => p, None => return EINVAL as i64 }
+            if kind != crate::pipe::FD_PIDFD { return EINVAL as i64; }
+            // A reaped or reused target is no longer a child: Linux waitid
+            // reports ECHILD, never a retargeted replacement process.
+            match p { Some(p) => p, None => return ECHILD as i64 }
         } else { 0 };
         let want_pid: i32 = match idtype {
             P_ALL => -1,
@@ -23755,14 +23785,9 @@ unsafe fn pidfd_task(pidfd: i32, allow_zombie: bool) -> Result<*mut sched::Task,
     let ret = if (*open).kind != crate::pipe::FD_PIDFD {
         Err(EBADF as i64)
     } else {
-        match crate::pidfd::pid((*open).pipe) {
-            Some(pid) => match sched::task_mut(pid) {
-                Some(t) if (*t).used != 0 && ((*t).state != sched::TASK_ZOMBIE || allow_zombie) => {
-                    Ok(t)
-                }
-                _ => Err(ESRCH as i64),
-            },
-            None => Err(ESRCH as i64),
+        match crate::pidfd::task((*open).pipe) {
+            Some(t) if (*t).state != sched::TASK_ZOMBIE || allow_zombie => Ok(t),
+            _ => Err(ESRCH as i64),
         }
     };
     fdtable::open_put(open);

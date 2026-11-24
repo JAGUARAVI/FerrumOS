@@ -498,8 +498,8 @@ static void test_pidfd_getfd(void) {
                   "pidfd_getfd bad target fd");
         CHECK_ERR(syscall(SYS_pidfd_getfd, -1, fd, 0), EBADF,
                   "pidfd_getfd bad pidfd");
-        /* A non-pidfd descriptor is EINVAL even if it is open. */
-        CHECK_ERR(syscall(SYS_pidfd_getfd, fd, fd, 0), EINVAL,
+        /* Linux pidfd_getfd: a non-pidfd descriptor is EBADF. */
+        CHECK_ERR(syscall(SYS_pidfd_getfd, fd, fd, 0), EBADF,
                   "pidfd_getfd non-pidfd");
         close(pidfd);
     }
