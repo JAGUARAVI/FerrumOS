@@ -133,7 +133,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  ~0x1d0e000 (frame-DB/file-AIO/native-ABI build). Do not move the base without updating both
+  0x1d11000 (ATA-DMA/ASLR/font build). Do not move the base without updating both
   loaders, `tools/mkdisk.py`, and the Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
   range into supervisor 4 KiB pages, text RX, rodata R+NX, data/BSS/stack
@@ -324,7 +324,7 @@ The user's explicit steering for this repository:
 - The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the current kernel
   binary is ~11.9 MiB and is linked at 16 MiB with a 64 MiB bound
-  (`__stack_top` ~0x1d0e000 in this worktree). Check `nm` after drivers and
+  (`__stack_top` 0x1d11000 in this worktree). Check `nm` after drivers and
   keep large tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
