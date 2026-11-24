@@ -3292,7 +3292,13 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
         }
         let mut va = base;
         let mut shared_pages = 0u32;
-        while va < end {
+        // A non-fixed lazy mapping (PROT_NONE reservation, private anonymous
+        // or file-backed demand mapping) has no leaf to install and, without
+        // MAP_FIXED, no old leaf to replace: the VMA registered above is the
+        // whole operation.  Skip the per-4 KiB walk, which made a 64 GiB
+        // PROT_NONE reservation 16.7M iterations with interrupts disabled.
+        let skip_leaf_walk = !fixed && (no_access || lazy_file || lazy_anon);
+        while !skip_leaf_walk && va < end {
             // MAP_FIXED may replace an existing leaf (glibc remaps the range
             // it just reserved), so drop the old page instead of leaking it.
             // Shared pages belong to an object and must never be freed here.
@@ -10976,6 +10982,27 @@ static mut POSIX_TIMERS: [PosixTimer; POSIX_TIMER_MAX] =
     [const { PosixTimer::new() }; POSIX_TIMER_MAX];
 static mut POSIX_TIMER_GEN: u32 = 1;
 
+/// Monotonic generation bumped whenever any timer slot changes and may now
+/// be armed (setitimer/alarm, timer_create/timer_settime/timer_delete, and
+/// process release).  `TIMER_IDLE_SEQ` records the generation a full poll
+/// observed after finding nothing armed; while the two are equal,
+/// `drain_pty_events` skips both table scans.  The arm path publishes the
+/// slot before the generation bump (Release) and the poll re-reads the
+/// generation after scanning (Acquire), so a concurrent arm can only make
+/// the gate re-scan, never hide a live timer.
+static TIMER_ARM_SEQ: AtomicU64 = AtomicU64::new(1);
+static TIMER_IDLE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn timer_arm_changed() {
+    TIMER_ARM_SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
+#[inline]
+fn timers_maybe_armed() -> bool {
+    TIMER_ARM_SEQ.load(Ordering::Acquire) != TIMER_IDLE_SEQ.load(Ordering::Relaxed)
+}
+
 fn posix_clock_ms(clockid: u64) -> Option<u64> {
     match clockid {
         // CLOCK_REALTIME / REALTIME_COARSE / REALTIME_ALARM
@@ -11150,8 +11177,10 @@ fn sys_timer_create(r: &LinuxRegs) -> i64 {
         let id = timer_id(slot, gen);
         if write_user(pml4, r.rdx, &id.to_le_bytes()).is_err() {
             POSIX_TIMERS[slot] = PosixTimer::new();
+            timer_arm_changed();
             return EFAULT as i64;
         }
+        timer_arm_changed();
     }
     0
 }
@@ -11201,6 +11230,7 @@ fn sys_timer_settime(r: &LinuxRegs) -> i64 {
         t.interval_ns = interval_ns;
         t.next_ns = next_ns;
         t.overrun = 0;
+        timer_arm_changed();
     }
     0
 }
@@ -11245,6 +11275,7 @@ fn sys_timer_delete(r: &LinuxRegs) -> i64 {
             return EINVAL as i64;
         };
         POSIX_TIMERS[i] = PosixTimer::new();
+        timer_arm_changed();
     }
     0
 }
@@ -11252,8 +11283,10 @@ fn sys_timer_delete(r: &LinuxRegs) -> i64 {
 /// Fire expired POSIX timers.  Called from `drain_pty_events`, which the
 /// scheduler runs on every tick/schedule and every syscall return, so a
 /// blocked or running target sees the signal within roughly one scheduler
-/// quantum.
-unsafe fn posix_timer_poll() {
+/// quantum.  Returns true when at least one slot still has a deadline, which
+/// is what keeps the generation gate open.
+unsafe fn posix_timer_poll() -> bool {
+    let mut armed = false;
     for i in 0..POSIX_TIMER_MAX {
         let t = &mut POSIX_TIMERS[i];
         if !t.used || t.next_ns == 0 {
@@ -11267,6 +11300,7 @@ unsafe fn posix_timer_poll() {
             POSIX_TIMERS[i] = PosixTimer::new();
             continue;
         }
+        armed = true;
         let Some(now_ms) = posix_clock_ms(t.clockid as u64) else {
             continue;
         };
@@ -11301,6 +11335,7 @@ unsafe fn posix_timer_poll() {
             t.overrun = t.overrun.saturating_add(extra);
         }
     }
+    armed
 }
 
 /// Drop a process's timers when its (last) leader slot is reaped.
@@ -11318,6 +11353,7 @@ unsafe fn posix_timers_release_process(tgid: u32) {
         }
     }
     itimer_release_process(tgid);
+    timer_arm_changed();
 }
 
 fn sys_epoll_create1(r: &LinuxRegs) -> i64 {
@@ -15002,6 +15038,15 @@ fn sys_setpriority(r: &LinuxRegs) -> i64 {
                 continue;
             }
             (*t).nice = nice;
+            // nice is a real scheduling class for user tasks: re-bucket a
+            // queued task so the change takes effect at the next pick, not
+            // only at its next enqueue.  Kernel tasks (the shell, idle) are
+            // excluded: they share uid 0 in this kernel but are not Linux
+            // processes, and PRIO_USER/0 would otherwise let a caller push
+            // the shell into a user priority class.
+            if (*t).user != 0 {
+                sched::set_task_priority(t, sched::priority_for_nice(nice));
+            }
         }
         if matched == 0 {
             return ESRCH as i64;
@@ -15874,10 +15919,18 @@ fn pty_background_gate(id: u8, is_write: bool) -> i64 {
 /// Consume deferred PTY hangups.  Called from `sched::schedule` and at the
 /// end of every Linux syscall, always without `SCHED_LOCK` or `PTY_LOCK`.
 pub fn drain_pty_events() {
-    // POSIX timer expirations are deferred work too: fire them on every
-    // schedule/syscall boundary, not from the PIT interrupt itself.
-    unsafe { posix_timer_poll() };
-    unsafe { itimer_poll() };
+    // POSIX/interval timer expirations are deferred work too: fire them on
+    // every schedule/syscall boundary, not from the PIT interrupt itself.
+    // The generation gate keeps the unarmed common case at two atomic loads;
+    // it is only closed after a full poll finds no slot with a deadline.
+    if timers_maybe_armed() {
+        let seq = TIMER_ARM_SEQ.load(Ordering::Acquire);
+        let mut armed = unsafe { posix_timer_poll() };
+        armed |= unsafe { itimer_poll() };
+        if !armed && TIMER_ARM_SEQ.load(Ordering::Acquire) == seq {
+            TIMER_IDLE_SEQ.store(seq, Ordering::Release);
+        }
+    }
     if !crate::pty::hangup_pending() {
         return;
     }
@@ -19848,6 +19901,7 @@ unsafe fn itimer_arm(owner: u32, group_gen: u32, which: u8, value_ns: u64, inter
     let t = &mut ITIMERS[i];
     if value_ns == 0 {
         *t = ItimerState::new();
+        timer_arm_changed();
         return;
     }
     let now = itimer_clock_ns(owner, which);
@@ -19860,12 +19914,15 @@ unsafe fn itimer_arm(owner: u32, group_gen: u32, which: u8, value_ns: u64, inter
         interval_ns,
         next_ns: now.saturating_add(value_ns),
     };
+    timer_arm_changed();
 }
 
 /// Fire expired interval timers.  Runs next to `posix_timer_poll` on every
 /// scheduler tick and syscall return, so a blocked or running process observes
-/// the signal within roughly one quantum.
-unsafe fn itimer_poll() {
+/// the signal within roughly one quantum.  Returns true while any slot still
+/// has a deadline.
+unsafe fn itimer_poll() -> bool {
+    let mut armed = false;
     for i in 0..ITIMERS.len() {
         let t = &mut ITIMERS[i];
         if !t.used || t.next_ns == 0 {
@@ -19875,6 +19932,7 @@ unsafe fn itimer_poll() {
             *t = ItimerState::new();
             continue;
         }
+        armed = true;
         let now = itimer_clock_ns(t.owner, t.which);
         if now < t.next_ns {
             continue;
@@ -19893,6 +19951,7 @@ unsafe fn itimer_poll() {
             let _ = queue_signal(t.owner, sig, false);
         }
     }
+    armed
 }
 
 unsafe fn itimer_release_process(tgid: u32) {
@@ -19901,6 +19960,7 @@ unsafe fn itimer_release_process(tgid: u32) {
             ITIMERS[i] = ItimerState::new();
         }
     }
+    timer_arm_changed();
 }
 
 fn read_itimer_value(pml4: u64, ptr: u64) -> Result<(u64, u64), i64> {

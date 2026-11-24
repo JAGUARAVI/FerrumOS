@@ -1,0 +1,40 @@
+{
+  "tag": "entry-ab",
+  "smp": 1,
+  "baseline_rows": {
+    "LINUX/thread_cj": 16608832.416666666,
+    "LINUX/reserve64g": 1370184138.0,
+    "LINUX/reserve4k": 41050.0
+  },
+  "candidate_rows": {
+    "LINUX/thread_cj": 8783704.0,
+    "LINUX/reserve64g": 357074.0,
+    "LINUX/reserve4k": 49988.0
+  },
+  "baseline_checks": {
+    "default-priority": true,
+    "default-nice": true,
+    "sleep-keeps-priority": false,
+    "no-priority-drift": false,
+    "nice19-raw": true,
+    "nice19-priority": false,
+    "nice-20-raw": true,
+    "nice-20-priority": false,
+    "nice-order": false,
+    "restore": false,
+    "nice19-runs": false
+  },
+  "candidate_checks": {
+    "default-priority": true,
+    "default-nice": true,
+    "sleep-keeps-priority": true,
+    "no-priority-drift": true,
+    "nice19-raw": true,
+    "nice19-priority": true,
+    "nice-20-raw": true,
+    "nice-20-priority": true,
+    "nice-order": true,
+    "restore": true,
+    "nice19-runs": true
+  }
+}

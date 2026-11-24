@@ -555,6 +555,130 @@ The guest reports `pcid=false invpcid=false`, `PCID=off`; there is no
 The fallback is what all tests and benchmarks exercised.  Validating PCID
 requires hardware (or an emulator) that reports both PCID and INVPCID.
 
+## A133: entry/timer/lifecycle quick wins (TCG)
+
+`docs/PERFORMANCE_ARCHITECTURE.md` §0.1 item 10 lists per-call costs that every
+syscall and every context switch paid.  This milestone removes four of them
+and one VM edge case, without changing the ABI:
+
+1. **Timer-scan gating.**  `drain_pty_events` (called at the end of every
+   native syscall, every Linux syscall and every `schedule`) ran
+   `posix_timer_poll` (16 slots) and `itimer_poll` (128 task slots x 3 timers
+   = 384 slots) unconditionally.  A monotonic generation (`TIMER_ARM_SEQ`) is
+   now bumped by `setitimer`/`alarm`, `timer_create`/`timer_settime`/
+   `timer_delete` and process timer release; a full poll that finds no slot
+   with a deadline records that generation as idle, and `drain_pty_events`
+   skips both scans while the two are equal.  An arm racing with a poll can
+   only force a re-scan (the poll re-reads the generation after scanning), so
+   a live timer can never be hidden.  Behaviour while armed is unchanged:
+   signals, overrun accounting and the poll's placement are identical.
+2. **Native vDSO page cache.**  `Task` stores the vDSO physical page
+   (`vdso_pa`), plus the PIT/RTC milliseconds and the uid/gid last written.
+   `publish_vdso` seeds them; the context-switch refresh no longer walks the
+   page tables and only rewrites the time fields when the PIT millisecond or
+   the wall-clock millisecond changed.  The RTC was already read once at boot
+   (`rtc::unix_ms` advances with the PIT), so no CMOS access happens per
+   switch; an NTP/wall-clock update changes `unix_ms` and is picked up by the
+   next refresh.  `SYS_CLOCK_GETTIME` still calls `rtc::unix_ms`/`pit::
+   uptime_ms` directly and is unaffected.
+3. **Priority stability.**  `sleep_ms` decremented `Task.priority`
+   permanently on every call, so `nanosleep` (10 ms chunks), the network
+   poller and the PTY paths slowly outranked the shell.  The decrement is
+   gone.  `setpriority`/`nice` now map to a scheduler class
+   (`priority_for_nice`: 5 nice units per queue level, clamped to 7..=13), and
+   a queued task is re-bucketed immediately.  Nice 0 keeps the historical
+   user priority 10.
+4. **Kernel-stack reuse.**  Reaping a task used to unmap 15 kernel-stack
+   pages and broadcast a TLB shootdown (6.4 ms of TCG guest time in
+   `docs/SMP.md`), then return the pages to the PMM.  Each CPU now keeps a
+   LIFO cache of up to eight mapped slots; `alloc_kstack` pops a slot and
+   clears its 60 KiB (isolation: the previous task's frames are gone), and
+   `finalize_reap` pushes the slot back without touching the PTEs.  Because
+   the virtual address keeps mapping the same physical page, no stale TLB
+   entry can alias a different mapping; that is why reuse needs no shootdown.
+   When a CPU's cache is full the historical unmap + shootdown + PMM-free
+   path still runs, which bounds resident stacks (at most 8 per CPU cached).
+5. **Lazy reservation is O(1).**  The `mmap` leaf loop walked the whole range
+   even when `PROT_NONE`/private-anonymous-lazy installed no PTE; a 64 GiB
+   `PROT_NONE` reservation was 16.7M iterations with interrupts disabled.
+   A non-`MAP_FIXED` lazy mapping now skips the walk after registering the
+   VMA.  `MAP_FIXED` still walks (it must drop replaced leaves).
+
+### Measured A/B
+
+Host: 4-core workspace, no `/dev/kvm`, QEMU TCG.  Sibling agents were running
+several test guests throughout (load average ~25), so absolute cycles are
+inflated 2-4x versus the quiet-host A33 numbers; every row below is the *same
+guest workload* on the two kernels, booted back-to-back from the same image
+and probe binaries.  `run_fast.py` rows are the minimum cycles/op over three
+100,000-call repetitions inside one boot; the `spin`/`rdtsc`/vDSO control
+rows moved by less than 15% between the two boots, which is the noise floor
+for the syscall rows.
+
+```
+# main e86a641f vs perf-entry (fixed build), same image, same probes.
+# Run the pair twice, alternating; the table takes each row's minimum over
+# the two boots (per-boot summaries: results/fast-{base,opt}{,-1}).
+python3 tests/perf/run_fast.py --runs 1 --reps 3 --no-build --kernel /tmp/perf-entry-base/kernel.bin --tag fast-base
+python3 tests/perf/run_fast.py --runs 1 --reps 3 --no-build --kernel /tmp/perf-entry-opt/kernel.bin  --tag fast-opt
+python3 tests/perf/entry_regression.py --kernel /tmp/perf-entry-opt/kernel.bin \
+    --baseline-kernel /tmp/perf-entry-base/kernel.bin --tag entry-ab
+```
+
+| workload (guest TSC cycles/op, min of 2 boots) | main | perf-entry | ratio |
+|---|---:|---:|---:|
+| native `getpid`, vDSO page (control) | 33.7 | 29.0 | 1.16x |
+| native `getpid`, raw v2 `syscall` | 44,018 | 4,480 | **9.8x** |
+| native `getpid`, `int 0x80` | 51,921 | 16,542 | **3.1x** |
+| native `uptime` (`SYS_CLOCK_GETTIME`) | 52,043 | 3,893 | **13.4x** |
+| native `ticks` (raw v2 `syscall`) | 56,158 | 4,726 | **11.9x** |
+| native `rdtsc` control | 113.2 | 80.9 | 1.40x |
+| Linux `getpid` (`syscall`) | 65,806 | 10,032 | **6.6x** |
+| Linux `getppid` | 80,321 | 28,432 | **2.8x** |
+| Linux `clock_gettime` | 58,200 | 11,767 | **4.9x** |
+
+The second boot pair reproduced the same direction (native `getpid` 7.4x,
+Linux `getpid` 7.8x, Linux `clock_gettime` 4.9x, native `uptime` 15.0x); the
+`rdtsc` control's 1.4x spread across the four boots bounds how much of the
+ratio can be host drift.  The remaining cost is the syscall entry/exit itself
+plus real work; the unarmed-timer scan (a fixed ~400-slot walk) is gone from
+all of them.  The within-boot `make test-abi-perf` gate corroborates the native clock split on
+the candidate build: `clock_mono_trap` 9,646 vs `clock_mono_vdso` 30
+cycles/op (322x), with `vdso_v2=1 clock=1 iovec=1`.
+
+`tests/perf/entry_regression.py` (Linux ABI probes, one boot per kernel):
+
+| workload (guest TSC cycles) | main | perf-entry | ratio |
+|---|---:|---:|---:|
+| pthread create+join, 24 threads, shared mm (total) | 16,608,832 | 8,783,704 | **1.89x** |
+| 64 GiB `PROT_NONE` private reservation | 1,370,184,138 | 357,074 | **3,837x** |
+| 4 KiB reservation (control) | 41,050 | 49,988 | 0.82x |
+| priority checks passed (11 total) | 4/11 | 11/11 | - |
+| priority after 40 x 2 ms `nanosleep` | 1 (FAIL) | 10 (ok) | - |
+| scheduler priority for nice 19 / -20 | 1 / 1 (FAIL) | 13 / 7 (ok) | - |
+
+The 64 GiB row is the per-4 KiB validation loop: 16.7M iterations before,
+none after.  The thread row is create+join of *concurrent* threads, so the
+eight-slot per-CPU cache absorbs the steady state but a 24-release burst
+still overflows it; the sequential create/exit case reuses every stack.
+
+Kernel-stack reaping, measured from the 4-CPU serial heartbeat after the boot
+stress task creates, kills and reaps four workers
+(`tools/test_qemu.py`-style boot, `-smp 4`):
+
+| -smp 4, t=2000 ms | main | perf-entry |
+|---|---:|---:|
+| `tlb s` (shootdowns) | 5 | 1 (the explicit boot round) |
+| `tlb a` (acknowledgements) | 15 | 3 |
+
+Gates on the candidate build: BIOS and UEFI serial 36/36; the full Linux ABI
+suite (static/dynamic/PIE glibc, POSIX timers, itimers, priority, fds, IPC,
+seccomp, io_uring, namespaces, /proc, /sys) PASS, where the timer probes alone
+print `TIMER-OK` and `ADMIN-ITIMER-OK`/`ADMIN-OK`; glibc pthreads PASS; Linux
+IPC PASS (109 checks); native ABI perf PASS; SMP 1 and 4 CPUs BIOS+UEFI PASS;
+`make verify` 21/21 on both images.
+
+
 ## Where the time goes
 
 ### Boot

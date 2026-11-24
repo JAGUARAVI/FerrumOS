@@ -121,10 +121,10 @@ pub struct Task {
     pub user: u8,
     pub wait_kind: u8,
     pub priority: u8,
-    /// Linux nice value (-20..19); 0 is the default.  Stored per task and
-    /// reported by getpriority/setpriority.  The CFS-like scheduler does not
-    /// yet weight by nice, so this is compatibility state, not a claim of
-    /// Linux scheduling parity.
+    /// Linux nice value (-20..19); 0 is the default.  Stored per task,
+    /// reported by getpriority/setpriority, and mapped to the scheduler
+    /// priority through `priority_for_nice` (5 nice units per queue level,
+    /// clamped so a user task cannot outrank the kernel/shell classes).
     pub nice: i8,
     pub id: u32,
     pub parent: u32,
@@ -147,6 +147,18 @@ pub struct Task {
     pub fb_mapped: bool,
     pub _pad3: [u8; 3],
     pub mmap_next: u64,
+    /// Physical page backing this native task's read-only vDSO mapping (0
+    /// until `user::publish_vdso` records it).  Cached here so the
+    /// context-switch time refresh does not walk the page tables.
+    pub vdso_pa: u64,
+    /// PIT/RTC milliseconds of the last vDSO time write.  Equal values mean
+    /// the page already carries this millisecond's time and the refresh can
+    /// skip the store; a wall-clock (NTP) update changes `vdso_real_ms`.
+    pub vdso_mono_ms: u64,
+    pub vdso_real_ms: u64,
+    /// Effective uid/gid last written to the vDSO page.
+    pub vdso_uid: u32,
+    pub vdso_gid: u32,
     pub entry_fn: u64,
     /// 0 = native FerrumOS ABI, 1 = Linux x86_64 ABI.
     pub abi: u8,
@@ -257,6 +269,11 @@ impl Task {
             fb_mapped: false,
             _pad3: [0; 3],
             mmap_next: crate::user::USER_MMAP_BASE,
+            vdso_pa: 0,
+            vdso_mono_ms: 0,
+            vdso_real_ms: 0,
+            vdso_uid: 0,
+            vdso_gid: 0,
             entry_fn: 0,
             abi: 0,
             tgid: 0,
@@ -300,7 +317,27 @@ impl Task {
 }
 
 static mut TASKS: [Task; MAX_TASKS] = [const { Task::new() }; MAX_TASKS];
-static mut KSTACK_USED: [bool; MAX_TASKS] = [false; MAX_TASKS];
+/// Kernel-stack slot bookkeeping.
+///
+/// `KSTACK_MAPPED[i]`: the slot's 15 stack PTEs exist in the shared kernel
+/// page tables.  A cached slot keeps its mapping, which is what removes the
+/// per-reap TLB shootdown: the PTEs never change, so no CPU can hold a stale
+/// translation for a *different* mapping of that virtual address.
+///
+/// `KSTACK_OWNED[i]`: a live task owns the slot and may be using it.
+static mut KSTACK_MAPPED: [bool; MAX_TASKS] = [false; MAX_TASKS];
+static mut KSTACK_OWNED: [bool; MAX_TASKS] = [false; MAX_TASKS];
+/// LIFO per-CPU cache of reusable kernel-stack slots.  Bounded so the
+/// resident stack set stays bounded: at most `KSTACK_CACHE_LEN` per CPU;
+/// when a CPU's cache is full the historical unmap+shootdown path runs.
+const KSTACK_CACHE_LEN: usize = 8;
+static mut KSTACK_CACHE: [[u16; KSTACK_CACHE_LEN]; smp::MAX_CPUS] =
+    [[0; KSTACK_CACHE_LEN]; smp::MAX_CPUS];
+static mut KSTACK_CACHE_N: [u8; smp::MAX_CPUS] = [0; smp::MAX_CPUS];
+/// Slot is present in exactly one per-CPU cache.  Belt-and-braces: a double
+/// release would hand the same kernel stack to two live tasks.
+static mut KSTACK_CACHED: [bool; MAX_TASKS] = [false; MAX_TASKS];
+
 static mut QUEUE_HEAD: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS];
 static mut QUEUE_TAIL: [*mut Task; PRIO_LEVELS] = [ptr::null_mut(); PRIO_LEVELS];
 static READY_BITMAP: AtomicU32 = AtomicU32::new(0);
@@ -993,9 +1030,12 @@ pub fn sleep_ms(ms: u64) {
                 let _g = SCHED_LOCK.lock();
                 (*t).wake_tick = target;
                 (*t).state = TASK_SLEEPING;
-                if (*t).priority > 1 {
-                    (*t).priority -= 1;
-                }
+                // Sleeping must not change the scheduling priority.  The
+                // historical one-level decrement per call was permanent, so
+                // any task that polled or slept in a loop (nanosleep chunks a
+                // request into 10 ms sleeps, the network and PTY paths sleep
+                // every 2-5 ms) eventually outranked the shell: a priority
+                // inversion, not fairness.
                 (*t).ticks_left = (*t).quantum;
             }
             schedule();
@@ -1092,14 +1132,77 @@ unsafe fn alloc_slot() -> Option<usize> {
 }
 
 unsafe fn alloc_kstack() -> Option<(usize, u64)> {
+    // Prefer this CPU's cache: the slot's PTEs are already mapped, so reuse
+    // costs one clear (60 KiB) instead of 15 page allocations, 15 PTE stores
+    // and a later TLB shootdown.  The clear is the isolation step: a reused
+    // stack must never expose the previous task's syscall frames.
+    let cpu = smp::cpu_index();
+    if cpu < smp::MAX_CPUS {
+        let n = KSTACK_CACHE_N[cpu] as usize;
+        if n > 0 && n <= KSTACK_CACHE_LEN {
+            let slot = KSTACK_CACHE[cpu][n - 1] as usize;
+            KSTACK_CACHE_N[cpu] = (n - 1) as u8;
+            if slot < MAX_TASKS
+                && KSTACK_MAPPED[slot]
+                && KSTACK_CACHED[slot]
+                && !KSTACK_OWNED[slot]
+            {
+                KSTACK_CACHED[slot] = false;
+                KSTACK_OWNED[slot] = true;
+                vmm::kstack_clear(slot);
+                return Some((slot, vmm::kstack_top(slot)));
+            }
+        }
+    }
     for i in 0..MAX_TASKS {
-        if !KSTACK_USED[i] {
-            KSTACK_USED[i] = true;
+        if !KSTACK_MAPPED[i] {
             let top = vmm::map_kstack(i, &mut || pmm::alloc_zeroed_page())?;
+            KSTACK_MAPPED[i] = true;
+            KSTACK_OWNED[i] = true;
             return Some((i, top));
         }
     }
     None
+}
+
+/// Return a kernel stack to this CPU's cache without touching its PTEs.
+/// Returns false when the cache is full, in which case the caller must run
+/// the unmap + `smp::tlb_shootdown` path to keep resident stacks bounded.
+/// Caller holds `SCHED_LOCK`.
+unsafe fn release_kstack_cached(slot: usize) -> bool {
+    if slot >= MAX_TASKS || !KSTACK_MAPPED[slot] {
+        return false;
+    }
+    KSTACK_OWNED[slot] = false;
+
+    if KSTACK_CACHED[slot] {
+        // Already cached (should not happen): treat as handled so the slot is
+        // never mapped twice.
+        return true;
+    }
+    let cpu = smp::cpu_index();
+    if cpu < smp::MAX_CPUS {
+        let n = KSTACK_CACHE_N[cpu] as usize;
+        if n < KSTACK_CACHE_LEN {
+            KSTACK_CACHE[cpu][n] = slot as u16;
+            KSTACK_CACHE_N[cpu] = (n + 1) as u8;
+            KSTACK_CACHED[slot] = true;
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop a stack that was mapped but never handed to a live task (a create
+/// failure after `alloc_kstack`).  Prefers the per-CPU cache; the caller
+/// holds `SCHED_LOCK`, so the unmap fallback is serialised.
+unsafe fn discard_kstack(slot: usize) {
+    if release_kstack_cached(slot) {
+        return;
+    }
+    vmm::unmap_kstack(slot, |pa| pmm::free_page(pa));
+    KSTACK_MAPPED[slot] = false;
+    KSTACK_CACHED[slot] = false;
 }
 
 unsafe fn init_task(
@@ -1156,6 +1259,11 @@ unsafe fn init_task(
     (*t).exit_code = 0;
     (*t).fb_mapped = false;
     (*t).mmap_next = crate::user::USER_MMAP_BASE;
+    (*t).vdso_pa = 0;
+    (*t).vdso_mono_ms = 0;
+    (*t).vdso_real_ms = 0;
+    (*t).vdso_uid = 0;
+    (*t).vdso_gid = 0;
     (*t).entry_fn = 0;
     (*t).abi = 0;
     (*t).next = ptr::null_mut();
@@ -1174,6 +1282,40 @@ unsafe fn init_task(
 pub unsafe fn set_abi(pid: u32, abi: u8) {
     if let Some(t) = task_mut(pid) {
         (*t).abi = abi;
+    }
+}
+
+/// Scheduler priority for a Linux nice value.
+///
+/// Nice 0 keeps the historical user class (10).  The range maps to 7..=13 so
+/// a user task can never enter the kernel/shell classes (1..=6) or idle (31),
+/// while a negative nice still measurably outranks a positive one.  The
+/// mapping is coarse (one queue level per 5 nice units) because the run queue
+/// has 32 FIFO buckets, not CFS weights; it is a real scheduling effect, not
+/// a stored-only value.
+pub fn priority_for_nice(nice: i8) -> u8 {
+    (10i16 + (nice as i16) / 5).clamp(7, 13) as u8
+}
+
+/// Re-bucket a task after an external priority change (setpriority).  Must be
+/// called without `SCHED_LOCK` held.  A queued task keeps its remaining
+/// quantum; only the bucket changes.
+pub unsafe fn set_task_priority(t: *mut Task, priority: u8) {
+    if t.is_null() {
+        return;
+    }
+    let prio = priority.clamp(1, PRIO_LEVELS as u8 - 1);
+    let _g = SCHED_LOCK.lock();
+    if (*t).priority == prio {
+        return;
+    }
+    let queued = (*t).on_rq != 0;
+    if queued {
+        remove_from_queues_locked(t);
+    }
+    (*t).priority = prio;
+    if queued {
+        enqueue_locked(t);
     }
 }
 
@@ -1343,8 +1485,7 @@ pub unsafe fn create_user(
         // Shared CLONE_VM address spaces bump the PCID refcount; a new PML4
         // gets a fresh nonzero tag.  A failure is a resource limit.
         let Some(pcid) = vmm::pcid_assign(pml4) else {
-            vmm::unmap_kstack(kslot, |pa| pmm::free_page(pa));
-            KSTACK_USED[kslot] = false;
+            discard_kstack(kslot);
             return None;
         };
         let t = init_task(slot, name, priority, quantum, parent, true);
@@ -1457,8 +1598,7 @@ pub unsafe fn create_user_frame(
     slot = alloc_slot()?;
     let (kslot, top) = alloc_kstack()?;
     let Some(pcid) = vmm::pcid_assign(pml4) else {
-        vmm::unmap_kstack(kslot, |pa| pmm::free_page(pa));
-        KSTACK_USED[kslot] = false;
+        discard_kstack(kslot);
         return None;
     };
     let t = init_task(slot, name, priority, quantum, parent, true);
@@ -1506,7 +1646,12 @@ pub unsafe fn init() {
         TASKS[i].next = ptr::null_mut();
         TASKS[i].on_rq = 0;
         TASKS[i].on_cpu = -1;
-        KSTACK_USED[i] = false;
+        KSTACK_MAPPED[i] = false;
+        KSTACK_OWNED[i] = false;
+        KSTACK_CACHED[i] = false;
+    }
+    for i in 0..smp::MAX_CPUS {
+        KSTACK_CACHE_N[i] = 0;
     }
     for i in 0..PRIO_LEVELS {
         QUEUE_HEAD[i] = ptr::null_mut();
@@ -1877,7 +2022,7 @@ unsafe fn finalize_reap(pid: u32) -> bool {
             }
         }
         let s = (*t).kstack_slot as usize;
-        if s < MAX_TASKS && KSTACK_USED[s] && (*t).kstack_slot != IDLE_KSTACK {
+        if s < MAX_TASKS && KSTACK_OWNED[s] && (*t).kstack_slot != IDLE_KSTACK {
             kslot = Some(s);
         }
         if (*t).sig_state != 0 {
@@ -1900,26 +2045,36 @@ unsafe fn finalize_reap(pid: u32) -> bool {
         (*t).cont_unreported = 0;
     }
 
-    // Kernel-stack PTEs are not global: unmap under the scheduler lock, then
-    // shoot down stale TLB entries before returning the pages to the PMM.
+    // Kernel-stack reuse: a cached slot keeps its PTEs, so the common reap
+    // path has no unmap and no TLB shootdown (a broadcast that measured
+    // ~6.4 ms under TCG).  Only when this CPU's cache is full does the
+    // historical unmap + shootdown + PMM free path run, which keeps the
+    // number of resident stacks bounded.
     if let Some(slot) = kslot {
-        let mut pages = [0u64; 16];
-        let mut n = 0usize;
+        let cached;
         {
             let _g = SCHED_LOCK.lock();
-            vmm::unmap_kstack(slot, |pa| {
-                if n < pages.len() {
-                    pages[n] = pa;
-                    n += 1;
-                }
-            });
+            cached = release_kstack_cached(slot);
         }
-        smp::tlb_shootdown();
-        for &pa in pages[..n].iter() {
-            pmm::free_page(pa);
+        if !cached {
+            let mut pages = [0u64; 16];
+            let mut n = 0usize;
+            {
+                let _g = SCHED_LOCK.lock();
+                vmm::unmap_kstack(slot, |pa| {
+                    if n < pages.len() {
+                        pages[n] = pa;
+                        n += 1;
+                    }
+                });
+                KSTACK_MAPPED[slot] = false;
+                KSTACK_CACHED[slot] = false;
+            }
+            smp::tlb_shootdown();
+            for &pa in pages[..n].iter() {
+                pmm::free_page(pa);
+            }
         }
-        let _g = SCHED_LOCK.lock();
-        KSTACK_USED[slot] = false;
     }
     true
 }

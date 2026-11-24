@@ -687,6 +687,27 @@ pub unsafe fn zero_phys_page(pa: u64) {
     core::ptr::write_bytes(phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE as usize);
 }
 
+/// Initial `%rsp` of kernel-stack slot `slot`: one past the slot's last
+/// mapped page.  (`KSTACK_BASE + slot * KSTACK_SLOT` is the slot base, i.e.
+/// the guard page, and must not be handed to a task.)
+pub fn kstack_top(slot: usize) -> u64 {
+    KSTACK_BASE + (slot as u64 + 1) * KSTACK_SLOT
+}
+
+/// Clear a mapped kernel-stack slot.  Page 0 of the slot is the guard page
+/// and is never mapped.  Used before a cached slot is handed to a new task:
+/// the PTEs stay in place (no TLB shootdown), but the previous task's frames
+/// must not be readable by the new one.  The caller serialises the slot (the
+/// scheduler lock) and must not clear a stack that a CPU is running on.
+pub unsafe fn kstack_clear(slot: usize) {
+    let base = KSTACK_BASE + slot as u64 * KSTACK_SLOT;
+    core::ptr::write_bytes(
+        (base + PAGE_SIZE) as *mut u8,
+        0,
+        (KSTACK_SLOT - PAGE_SIZE) as usize,
+    );
+}
+
 /// Map a kernel stack slot. The first page is a guard page.
 pub unsafe fn map_kstack<F: FnMut() -> Option<u64>>(
     slot: usize,
