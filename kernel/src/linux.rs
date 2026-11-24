@@ -634,7 +634,7 @@ unsafe fn load_segment_at(
     // mprotect on text/data split the region instead of leaving stale state.
     if !vma_add(Vma {
         used: true, readable: true, writable, exec, shared: false, kind: VMA_ANON,
-        pml4, start, end, file_off: 0, size: 0, node: 0,
+        pml4, start, end, file_off: 0, size: 0, node: 0, ra_flags: 0,
     }) {
         return Err(ENOMEM);
     }
@@ -704,7 +704,7 @@ unsafe fn map_stack(pml4: u64) -> Result<(), i32> {
         used: true, readable: true, writable: true, exec: false, shared: false,
         kind: VMA_ANON,
         pml4, start: STACK_MAP_BASE, end: STACK_MAP_BASE + STACK_SIZE,
-        file_off: 0, size: 0, node: 0,
+        file_off: 0, size: 0, node: 0, ra_flags: 0,
     }) {
         return Err(ENOMEM);
     }
@@ -2393,7 +2393,7 @@ fn sys_brk(r: &LinuxRegs) -> i64 {
             let ok = vma_add(Vma {
                 used: true, readable: true, writable: true, exec: false,
                 shared: false, kind: VMA_ANON, pml4, start: brk_start, end,
-                file_off: 0, size: 0, node: 0,
+                file_off: 0, size: 0, node: 0, ra_flags: 0,
             });
             if !ok {
                 mm_unmap_pages(pml4, old_end, end);
@@ -2423,6 +2423,15 @@ const VMA_MEMFD: u8 = 4;
 /// owned by the ring and only the ring's map reference count frees them.
 const VMA_URING: u8 = 5;
 
+/// `madvise(MADV_RANDOM)`: disable speculative reads for this mapping.
+const VMA_RA_RANDOM: u8 = 1 << 0;
+/// `madvise(MADV_SEQUENTIAL)`: grow the readahead window eagerly.
+const VMA_RA_SEQ: u8 = 1 << 1;
+/// Linux's default fault-around cluster: 16 pages = 64 KiB.
+const FAULT_AROUND_PAGES: u64 = 16;
+/// Stop speculative mmap clusters after this many consecutive empty ones.
+const MMAP_LOTSAMISS: u32 = 100;
+
 #[derive(Clone, Copy)]
 struct Vma {
     used: bool, readable: bool, writable: bool, exec: bool,
@@ -2431,6 +2440,8 @@ struct Vma {
     shared: bool,
     kind: u8, pml4: u64,
     start: u64, end: u64, file_off: u64, size: u64, node: u16,
+    /// `VMA_RA_*` advice; advisory and applied to the whole VMA.
+    ra_flags: u8,
 }
 /// Per-address-space VMA metadata, heap-backed and sorted by `start`.
 ///
@@ -2448,6 +2459,11 @@ const VMA_MAX_PER_SPACE: usize = 65530;
 struct VmaSpace {
     pml4: u64,
     vmas: alloc::vec::Vec<Vma>,
+    /// Consecutive file faults whose 16-page cluster had no cached page.
+    /// Linux uses the same per-mm counter to stop read-around on random maps.
+    mmap_miss: u32,
+    /// Last file-fault page; a nearby next fault is a sequential stream.
+    last_fault_page: u64,
 }
 
 static VMA_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
@@ -2527,7 +2543,7 @@ unsafe fn vma_space_ensure(pml4: u64) -> Option<usize> {
         crate::kprintln!("linux: VMA space table ENOMEM");
         return None;
     }
-    VMA_SPACES.push(VmaSpace { pml4, vmas: alloc::vec::Vec::new() });
+    VMA_SPACES.push(VmaSpace { pml4, vmas: alloc::vec::Vec::new(), mmap_miss: 0, last_fault_page: u64::MAX });
     Some(VMA_SPACES.len() - 1)
 }
 
@@ -2568,7 +2584,7 @@ unsafe fn vma_clone(src: u64, dst: u64) -> bool {
             io_uring::map_hold(v.node as u8, ((v.end - v.start) / 4096) as u32);
         }
     }
-    VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv });
+    VMA_SPACES.push(VmaSpace { pml4: dst, vmas: nv, mmap_miss: 0, last_fault_page: u64::MAX });
     true
 }
 
@@ -2887,6 +2903,98 @@ unsafe fn fault_in_page(pml4: u64, va: u64, writable: bool) -> bool {
     if !install_fault_page(pml4, &v, page, pa) { pmm::free_page(pa); return false; }
     true
 }
+/// Update the per-address-space mmap miss counter.  Linux uses a single
+/// `mm->mmap_miss`: a cold cluster increments it, a hit decrements it, and a
+/// random mapping that keeps missing stops speculative clusters.
+unsafe fn vma_mmap_miss_take(pml4: u64, page: u64, cold: bool) -> u32 {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return 0; };
+    let s = &mut VMA_SPACES[si];
+    // Fault-around maps a whole cluster, so the next fault in a sequential
+    // stream is up to 16 pages later.  Treat that as sequential instead of
+    // counting every new cluster as a random miss.
+    let sequential = s.last_fault_page != u64::MAX
+        && page <= s.last_fault_page.saturating_add(FAULT_AROUND_PAGES);
+    if sequential {
+        s.mmap_miss = s.mmap_miss.saturating_sub(1);
+    } else if cold {
+        s.mmap_miss = s.mmap_miss.saturating_add(1);
+    }
+    s.last_fault_page = page;
+    s.mmap_miss
+}
+
+/// Map the already-cached pages in a 16-page cluster around `page`, and
+/// batch-read the missing cluster when it is cold.
+///
+/// The faulting page was served by the caller first, so this never delays the
+/// fault.  Best effort: pages outside the VMA, past EOF, already mapped, or
+/// inadmissible are skipped.  `MADV_RANDOM` disables the I/O but still maps
+/// cached pages; `MADV_SEQUENTIAL` bypasses the miss threshold.
+unsafe fn fault_around_file(pml4: u64, v: &Vma, page: u64) -> bool {
+    if v.kind != VMA_FILE
+        || v.file_off & 4095 != 0
+        || !crate::vfs::node_cacheable(v.node)
+    {
+        return false;
+    }
+    let first_va = page & !((FAULT_AROUND_PAGES * 4096) - 1);
+    let start = first_va.max(v.start);
+    let end = (first_va + FAULT_AROUND_PAGES * 4096).min(v.end);
+    if end <= start || v.size == 0 {
+        return false;
+    }
+    let file_pages = (v.size + 4095) / 4096;
+    let first_file = ((v.file_off + (start - v.start)) / 4096).min(file_pages);
+    let end_file = ((v.file_off + (end - v.start) + 4095) / 4096).min(file_pages);
+    if first_file >= end_file {
+        return false;
+    }
+    let random = v.ra_flags & VMA_RA_RANDOM != 0;
+    let seq = v.ra_flags & VMA_RA_SEQ != 0;
+    // Map the pages that are already resident.  This is the 16x fault
+    // reduction and is cheap even when readahead is disabled.
+    let mut present = 0u32;
+    let mut mapped = 0u32;
+    for fp in first_file..end_file {
+        if !crate::vfs::pagecache_present(v.node, fp) {
+            continue;
+        }
+        present += 1;
+        let va = v.start + (fp * 4096 - v.file_off);
+        if va >= v.start && va < v.end && vmm::walk(pml4, va).is_none()
+            && map_file_cache_page(
+                pml4, va, v.node, fp * 4096, v.writable, v.exec, v.shared,
+            )
+        {
+            mapped += 1;
+        }
+    }
+    if random {
+        return mapped != 0;
+    }
+    let miss = vma_mmap_miss_take(pml4, page, present <= 1);
+    if present == 0 && !seq && miss > MMAP_LOTSAMISS {
+        return mapped != 0;
+    }
+    let (inserted, _) =
+        crate::vfs::pagecache_readahead(v.node, first_file, end_file - first_file, v.size);
+    if inserted != 0 {
+        for fp in first_file..end_file {
+            let va = v.start + (fp * 4096 - v.file_off);
+            if va < v.start || va >= v.end || vmm::walk(pml4, va).is_some() {
+                continue;
+            }
+            if map_file_cache_page(
+                pml4, va, v.node, fp * 4096, v.writable, v.exec, v.shared,
+            ) {
+                mapped += 1;
+            }
+        }
+    }
+    mapped != 0
+}
+
 pub unsafe fn dump_fault_context(va: u64) {
     let t = sched::current();
     if t.is_null() { return; }
@@ -2948,6 +3056,7 @@ pub fn handle_user_page_fault(va: u64, error: u64) -> bool {
                 if error & 2 != 0 && !v.shared {
                     return break_cow_page(pml4, page);
                 }
+                let _ = fault_around_file(pml4, &v, page);
                 return true;
             }
             if v.shared {
@@ -3255,6 +3364,7 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
                 file_off: off,
                 size: len,
                 node: id as u16,
+                ra_flags: 0,
             });
             if !tracked {
                 mm_unmap_pages((*t).pml4, base, end);
@@ -3268,22 +3378,22 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             vma_add(Vma { used: true, readable, writable, exec,
                 shared: flags & MAP_SHARED != 0, kind: VMA_FILE,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: n })
+                file_off: off, size: file_size, node: n, ra_flags: 0 })
         } else if track_memfd {
             let id = memfd.unwrap();
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_MEMFD,
                 pml4: (*t).pml4, start: base, end,
-                file_off: off, size: file_size, node: id as u16 })
+                file_off: off, size: file_size, node: id as u16, ra_flags: 0 })
         } else if anon_shared {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON_SHARED, pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0 })
+                file_off: 0, size: 0, node: 0, ra_flags: 0 })
         } else if anon {
             vma_add(Vma { used: true, readable, writable, exec, shared: false,
                 kind: VMA_ANON,
                 pml4: (*t).pml4, start: base, end,
-                file_off: 0, size: 0, node: 0 })
+                file_off: 0, size: 0, node: 0, ra_flags: 0 })
         } else {
             true
         };
@@ -3320,7 +3430,14 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             if cacheable_file && !lazy_file {
                 // MAP_POPULATE still goes through the page cache: it makes
                 // the pages resident but does not make a private copy.
+                // Fill in 2 MiB batches so a large populate issues large
+                // reads instead of one 4 KiB mount call per page.
                 let n = node.unwrap();
+                if (va - base) % (512 * 4096) == 0 {
+                    let first = file_off / 4096;
+                    let count = ((end - va) / 4096).min(512);
+                    crate::vfs::pagecache_readahead(n, first, count, file_size);
+                }
                 if !map_file_cache_page(
                     (*t).pml4, va, n, file_off, writable, exec,
                     flags & MAP_SHARED != 0,
@@ -3643,7 +3760,7 @@ fn sys_mremap(r: &LinuxRegs) -> i64 {
             used: true, readable: new_read, writable: new_write, exec: new_exec,
             shared: vma_src.map(|v| v.shared).unwrap_or(false),
             kind: new_kind, pml4, start: dst, end: dst + new_len,
-            file_off, size, node,
+            file_off, size, node, ra_flags: 0,
         });
         if !vma_ok {
             return ENOMEM as i64;
@@ -3773,6 +3890,45 @@ fn sys_mlockall(r: &LinuxRegs) -> i64 {
     0
 }
 
+/// Apply `MADV_RANDOM`/`MADV_SEQUENTIAL`/`MADV_NORMAL` advice to every VMA
+/// overlapping `[start, end)`.  The flag applies to the whole VMA: advice is
+/// advisory, and splitting a VMA just to hold a hint would cost more than the
+/// coarse flag.
+unsafe fn vma_apply_ra_flags(pml4: u64, start: u64, end: u64, set: u8, clear: u8) {
+    let _g = VMA_LOCK.lock();
+    let Some(si) = vma_space_pos(pml4) else { return; };
+    for v in VMA_SPACES[si].vmas.iter_mut() {
+        if v.start < end && v.end > start {
+            v.ra_flags = (v.ra_flags & !clear) | set;
+        }
+    }
+}
+
+/// `MADV_WILLNEED`: batch-fill the file ranges behind the advised VMAs.
+/// Never faults or maps pages; the caller's later fault still owns that.
+unsafe fn madvise_willneed(pml4: u64, start: u64, end: u64) {
+    let snapshot = vma_snapshot(pml4);
+    for v in snapshot {
+        if v.kind != VMA_FILE || v.end <= start || v.start >= end {
+            continue;
+        }
+        let lo = start.max(v.start);
+        let hi = end.min(v.end);
+        if hi <= lo || v.size == 0 {
+            continue;
+        }
+        let file_pages = (v.size + 4095) / 4096;
+        let first = ((v.file_off + (lo - v.start)) / 4096).min(file_pages);
+        let last = ((v.file_off + (hi - v.start) + 4095) / 4096).min(file_pages);
+        let mut p = first;
+        while p < last {
+            let n = (last - p).min(512);
+            crate::vfs::pagecache_readahead(v.node, p, n, v.size);
+            p += n;
+        }
+    }
+}
+
 fn sys_madvise(r: &LinuxRegs) -> i64 {
     let Some((start, end)) = mm_page_range(r.rdi, r.rsi) else {
         return EINVAL as i64;
@@ -3780,10 +3936,43 @@ fn sys_madvise(r: &LinuxRegs) -> i64 {
     if !mm_user_window(start, end) { return EINVAL as i64; }
     let advice = r.rdx;
     match advice {
-        // Known and harmless: NORMAL/RANDOM/SEQUENTIAL/WILLNEED, DONTFORK,
-        // DOFORK, MERGEABLE/UNMERGEABLE, HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP,
-        // WIPEONFORK/KEEPONFORK, COLD/PAGEOUT, POPULATE_READ/WRITE.
-        0 | 1 | 2 | 3 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
+        // NORMAL: clear both stream hints; the next read starts a fresh
+        // adaptive window.
+        0 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, 0, VMA_RA_RANDOM | VMA_RA_SEQ);
+            }
+            0
+        }
+        // RANDOM: disable speculative clusters/readahead for the mapping.
+        1 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, VMA_RA_RANDOM, VMA_RA_SEQ);
+            }
+            0
+        }
+        // SEQUENTIAL: grow the window and ignore the mmap miss threshold.
+        2 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                vma_apply_ra_flags(pml4, start, end, VMA_RA_SEQ, VMA_RA_RANDOM);
+            }
+            0
+        }
+        // WILLNEED: batch the backing file range into the page cache.
+        3 => {
+            unsafe {
+                let pml4 = (*group_task()).pml4;
+                madvise_willneed(pml4, start, end);
+            }
+            0
+        }
+        // Known and harmless: DONTFORK, DOFORK, MERGEABLE/UNMERGEABLE,
+        // HUGEPAGE/NOHUGEPAGE, DONTDUMP/DODUMP, WIPEONFORK/KEEPONFORK,
+        // COLD/PAGEOUT, POPULATE_READ/WRITE.
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
         | 20 | 21 | 22 | 23 => 0,
         4 | 8 => {
             unsafe {
@@ -5028,7 +5217,12 @@ unsafe fn read_file_open(
             return EINVAL as i64;
         };
         let buf = stack_buf(&mut raw, chunk);
-        let n = match crate::vfs::read_at(node, cur, buf) {
+        let n = match crate::vfs::read_at_ra(
+            node,
+            cur,
+            buf,
+            &mut (*open).ra,
+        ) {
             Ok(n) => n,
             Err(_) => return EIO as i64,
         };
@@ -5367,7 +5561,106 @@ fn readlink_common(r: &LinuxRegs, dirfd: i32, path_ptr: u64, buf_ptr: u64, size:
     copy as i64
 }
 
-fn sys_fadvise(_r: &LinuxRegs) -> i64 { 0 }
+/// `fadvise64(2)`: stream advice plus explicit WILLNEED/DONTNEED.  The
+/// adaptive window lives in the open file description, so it is shared by
+/// dup/fork exactly like the offset.
+fn sys_fadvise(r: &LinuxRegs) -> i64 {
+    let advice = r.r10 as u32;
+    if advice > 5 {
+        return EINVAL as i64;
+    }
+    let fd = r.rdi as i32;
+    let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let out = unsafe {
+        let kind = (*open).kind;
+        if kind == crate::pipe::FD_MEMFD {
+            // memfd pages already live in RAM; the advice is a no-op.
+            0
+        } else if kind != crate::pipe::FD_FILE {
+            ESPIPE as i64
+        } else if !fdtable::file_node_valid(open) {
+            ESTALE as i64
+        } else {
+            let node = (*open).node;
+            let size = crate::vfs::size(node) as u64;
+            let off = r.rsi;
+            let end = if r.rdx == 0 { size } else { off.saturating_add(r.rdx) };
+            match advice {
+                0 => {
+                    (*open).ra.flags &= !(fdtable::RA_F_RANDOM | fdtable::RA_F_SEQUENTIAL);
+                }
+                1 => {
+                    (*open).ra.flags =
+                        ((*open).ra.flags | fdtable::RA_F_RANDOM) & !fdtable::RA_F_SEQUENTIAL;
+                    (*open).ra.size = 0;
+                }
+                2 => {
+                    (*open).ra.flags =
+                        ((*open).ra.flags | fdtable::RA_F_SEQUENTIAL) & !fdtable::RA_F_RANDOM;
+                }
+                3 => {
+                    let file_pages = (size + 4095) / 4096;
+                    let first = (off / 4096).min(file_pages);
+                    let last = ((end + 4095) / 4096).min(file_pages);
+                    let mut p = first;
+                    while p < last {
+                        let n = (last - p).min(512);
+                        crate::vfs::pagecache_readahead(node, p, n, size);
+                        p += n;
+                    }
+                }
+                4 => {
+                    let first = off / 4096;
+                    let pages = ((end.saturating_sub(off) + 4095) / 4096).min(8192);
+                    crate::vfs::pagecache_drop_clean(node, first, pages);
+                }
+                5 => {}
+                _ => {}
+            }
+            0
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    out
+}
+
+/// `readahead(2)`: explicitly batch a file range into the page cache.  The
+/// range is capped per call so one process cannot pin the whole cache; pages
+/// are inserted unreferenced and remain evictable.
+fn sys_readahead(r: &LinuxRegs) -> i64 {
+    let open = unsafe { fdtable::acquire(fd_table_peek(), r.rdi as i32) };
+    if open.is_null() {
+        return EBADF as i64;
+    }
+    let out = unsafe {
+        if (*open).kind != crate::pipe::FD_FILE {
+            EINVAL as i64
+        } else if !fdtable::file_node_valid(open) {
+            ESTALE as i64
+        } else {
+            let node = (*open).node;
+            let size = crate::vfs::size(node) as u64;
+            let file_pages = (size + 4095) / 4096;
+            let off = r.rsi;
+            let first = (off / 4096).min(file_pages);
+            let last = (off.saturating_add(r.rdx).saturating_add(4095) / 4096)
+                .min(file_pages);
+            let mut p = first;
+            while p < last {
+                let n = (last - p).min(512);
+                crate::vfs::pagecache_readahead(node, p, n, size);
+                p += n;
+            }
+            0
+        }
+    };
+    unsafe { fdtable::open_put(open) };
+    out
+}
+
 
 /// Resize a regular file/memfd held by an open description.
 unsafe fn falloc_truncate(open: *mut fdtable::OpenFile, len: u64) -> i64 {
@@ -24106,6 +24399,7 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         12 => sys_brk(regs),
         39 => unsafe { ns_getpid() }, // getpid
         63 => sys_uname(regs),
+        187 => sys_readahead(regs),
         221 => sys_fadvise(regs),
         247 => sys_waitid(regs),
         275 => sys_splice(regs),

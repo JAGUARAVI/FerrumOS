@@ -790,7 +790,7 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     let buf = init_prefix(&mut raw, want);
     let node = (*open).node;
     let off = (*open).offset;
-    match vfs::read_at(node, off, buf) {
+    match vfs::read_at_ra(node, off, buf, &mut (*open).ra) {
         Ok(n) => {
             if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
                 return EFAULT;

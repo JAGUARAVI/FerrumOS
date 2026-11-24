@@ -2814,8 +2814,14 @@ const PC_TOMBSTONE: u8 = 2;
 const PC_F_DIRTY: u8 = 1;
 const PC_F_REMOVED: u8 = 2;
 const PC_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-/// Readahead beyond the requested page, in pages (bounded 16 KiB).
-const PC_READAHEAD: u64 = 3;
+/// Default read() window cap: 64 pages = 256 KiB.  The page cache is a fixed
+/// 32 MiB, so a larger speculative window would evict the working set before
+/// the dynamic cache exists.
+const PC_RA_DEFAULT_MAX: u32 = 64;
+/// Smallest window the AIMD guard will shrink to.
+const PC_RA_MIN: u32 = 2;
+/// Largest single batch fill.  Also bounds one contiguous PMM allocation.
+const PC_RA_BATCH_PAGES: u64 = 64;
 /// Largest file the whole-file fallback can write back for FAT32.
 const PC_MAX_FALLBACK_WRITEBACK: u64 = 8 * 1024 * 1024;
 
@@ -3182,6 +3188,16 @@ pub unsafe fn pagecache_get_page_sized(
     result
 }
 
+/// True when a page is resident in the bounded cache.  Does not pin or fill;
+/// used by fault-around to map a cluster cheaply.
+pub unsafe fn pagecache_present(idx: u16, page: u64) -> bool {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else {
+        return false;
+    };
+    let _g = PC_LOCK.lock();
+    pc_locate(mount_id, mount_gen, file_id, page).0.is_some()
+}
+
 /// Pin an already-resident page for a kernel copy.  Misses do not fill.
 pub unsafe fn pagecache_pin(idx: u16, page: u64) -> Option<u64> {
     let (mount_id, mount_gen, file_id) = pc_key(idx)?;
@@ -3200,44 +3216,140 @@ pub unsafe fn pagecache_pin(idx: u16, page: u64) -> Option<u64> {
     Some(e.pa)
 }
 
-/// Fill up to `PC_READAHEAD` following pages.  Readahead pages are inserted
-/// unreferenced, so normal clock eviction can discard them immediately under
-/// pressure.  Only whole pages that are already aligned are prefetched.
-pub unsafe fn pagecache_prefetch(idx: u16, first_page: u64, pages: u64, file_size: u64) {
-    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else { return };
-    for n in 0..pages.min(PC_READAHEAD) {
-        let page = first_page.saturating_add(n);
-        if page.saturating_mul(PC_PAGE_SIZE) >= file_size {
-            break;
-        }
-        {
-            let _g = PC_LOCK.lock();
-            if pc_locate(mount_id, mount_gen, file_id, page).0.is_some() {
-                continue;
-            }
-        }
-        let Some(pa) = pc_read_backing(mount_id, mount_gen, file_id, page, file_size) else {
-            break;
-        };
-        let mut victim = None;
-        let mut inserted = false;
-        {
-            let _g = PC_LOCK.lock();
-            if pc_locate(mount_id, mount_gen, file_id, page).0.is_none() {
-                if let Ok((_, v)) = pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
+/// Insert one freshly filled page with `refs = 0` (evict-first).  Frees the
+/// page when a racing fill already owns the slot or the cache is full of
+/// referenced/dirty pages.  Returns true when the page was inserted.
+unsafe fn pc_insert_unreferenced(
+    mount_id: u8,
+    mount_gen: u32,
+    file_id: u64,
+    page: u64,
+    pa: u64,
+) -> bool {
+    let mut victim = None;
+    let mut inserted = false;
+    {
+        let _g = PC_LOCK.lock();
+        if pc_locate(mount_id, mount_gen, file_id, page).0.is_none() {
+            match pc_insert_locked(mount_id, mount_gen, file_id, page, pa) {
+                Ok((_, v)) => {
                     victim = v;
                     inserted = true;
                     PC_READAHEAD_PAGES = PC_READAHEAD_PAGES.wrapping_add(1);
                 }
+                Err(()) => {}
             }
         }
-        if !inserted {
-            crate::pmm::free_page(pa);
-        }
-        if let Some(v) = victim {
-            crate::pmm::free_page(v);
-        }
     }
+    if let Some(v) = victim {
+        crate::pmm::free_page(v);
+    }
+    inserted
+}
+
+/// Batch-fill `pages` pages starting at `first_page`.
+///
+/// Pages are read from the backing mount into one physically contiguous run
+/// (when the PMM can supply it), inserted unreferenced so normal clock
+/// eviction can discard them immediately, and never pinned.  Returns
+/// `(inserted, attempted)` so the caller's AIMD guard can react to a cache
+/// that is full of referenced/dirty pages.  Bounded by `PC_RA_BATCH_PAGES`
+/// and the file size; callers must not pass a range outside the file.
+pub unsafe fn pagecache_readahead(
+    idx: u16,
+    first_page: u64,
+    pages: u64,
+    file_size: u64,
+) -> (u64, u64) {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else {
+        return (0, 0);
+    };
+    if pages == 0 || file_size == 0 {
+        return (0, 0);
+    }
+    let file_pages = (file_size + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE;
+    let end = first_page.saturating_add(pages).min(file_pages);
+    if first_page >= end {
+        return (0, 0);
+    }
+    let mut page = first_page;
+    let mut inserted = 0u64;
+    let mut attempted = 0u64;
+    while page < end {
+        // Find the next run of missing pages (bounded by the batch cap).
+        let mut run = 0u64;
+        {
+            let _g = PC_LOCK.lock();
+            while page + run < end && run < PC_RA_BATCH_PAGES {
+                if pc_locate(mount_id, mount_gen, file_id, page + run).0.is_some() {
+                    break;
+                }
+                run += 1;
+            }
+        }
+        if run == 0 {
+            page += 1;
+            continue;
+        }
+        attempted += run;
+        let mut done = 0u64;
+        if run > 1 {
+            if let Some(base) = crate::pmm::alloc_contig(run as usize) {
+                let bytes = run as usize * PC_PAGE_SIZE as usize;
+                let buf = core::slice::from_raw_parts_mut(
+                    crate::vmm::phys_to_virt(base) as *mut u8,
+                    bytes,
+                );
+                buf.fill(0);
+                let off = page * PC_PAGE_SIZE;
+                let want = (file_size - off).min(bytes as u64) as usize;
+                match mount::read_at(mount_id, file_id, off, &mut buf[..want]) {
+                    Ok(n) if mount::generation(mount_id) == Some(mount_gen) => {
+                        let filled = ((n as u64 + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE)
+                            .min(run) as u64;
+                        for i in 0..run {
+                            let pa = base + i * PC_PAGE_SIZE;
+                            if i < filled
+                                && pc_insert_unreferenced(
+                                    mount_id, mount_gen, file_id, page + i, pa,
+                                )
+                            {
+                                inserted += 1;
+                            } else {
+                                crate::pmm::free_page(pa);
+                            }
+                        }
+                        done = run;
+                    }
+                    _ => {
+                        crate::pmm::free_pages(base, run as usize);
+                    }
+                }
+            }
+        }
+        if done == 0 {
+            // Fall back to one page at a time when a contiguous run is not
+            // available or the batch read failed.
+            for i in 0..run {
+                let p = page + i;
+                if let Some(pa) = pc_read_backing(mount_id, mount_gen, file_id, p, file_size) {
+                    if pc_insert_unreferenced(mount_id, mount_gen, file_id, p, pa) {
+                        inserted += 1;
+                    } else {
+                        crate::pmm::free_page(pa);
+                    }
+                }
+            }
+        }
+        page += run;
+    }
+    (inserted, attempted)
+}
+
+/// Fill up to `pages` following pages.  Compatibility wrapper for callers
+/// that only want a conservative fixed lookahead.
+pub unsafe fn pagecache_prefetch(idx: u16, first_page: u64, pages: u64, file_size: u64) {
+    let _ = pagecache_readahead(idx, first_page, pages.min(PC_RA_BATCH_PAGES), file_size);
 }
 
 /// Drop one transient or mapping reference.  A removed entry is returned to
@@ -3425,6 +3537,43 @@ pub unsafe fn pagecache_sync_range(pml4: u64, addr: u64, len: usize) -> Result<(
     if bad { Err(EIO) } else { Ok(()) }
 }
 
+/// Drop clean, unreferenced pages for a file range.  Dirty pages and pages
+/// with live mappings are kept: this is the safe subset of `FADV_DONTNEED`.
+/// Returns the number of pages returned to the PMM.
+pub unsafe fn pagecache_drop_clean(idx: u16, first_page: u64, pages: u64) -> u64 {
+    let Some((mount_id, mount_gen, file_id)) = pc_key(idx) else {
+        return 0;
+    };
+    let end = first_page.saturating_add(pages);
+    let mut free: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
+    {
+        let _g = PC_LOCK.lock();
+        for i in 0..PC_SLOTS {
+            let e = pc_get(i);
+            if e.state != PC_LIVE
+                || e.flags & (PC_F_DIRTY | PC_F_REMOVED) != 0
+                || e.refs != 0
+                || e.mount_id != mount_id
+                || e.mount_gen != mount_gen
+                || e.file_id != file_id
+                || e.page < first_page
+                || e.page >= end
+            {
+                continue;
+            }
+            if let Some(pa) = pc_remove_locked(i) {
+                free.push(pa);
+                PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
+            }
+        }
+    }
+    let n = free.len() as u64;
+    for pa in free {
+        crate::pmm::free_page(pa);
+    }
+    n
+}
+
 /// Invalidate all pages for a node (write/unlink/rename content hazard).
 /// Pages with live mappings are marked removed and freed by the last put.
 pub unsafe fn pagecache_invalidate_node(idx: u16) {
@@ -3574,11 +3723,121 @@ pub fn pagecache_stats() -> PageCacheStats {
     s
 }
 
-/// Cached read path.  Full pages are copied from the cache; a miss fills the
-/// page and prefetches at most three following pages when the read starts at a
-/// page boundary.  If the bounded cache cannot admit a page (all entries are
-/// mapped or dirty) the mount is read directly into the caller's buffer.
-unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+/// Linux-style initial window: 4x the request up to a quarter of the cap,
+/// then 2x, then the cap.  `req` is in pages.
+fn get_init_ra_size(req: u32, max: u32) -> u32 {
+    let mut n = req.max(1).next_power_of_two();
+    if n <= max / 32 {
+        n = n.saturating_mul(4);
+    } else if n <= max / 4 {
+        n = n.saturating_mul(2);
+    } else {
+        n = max;
+    }
+    n.min(max).max(1)
+}
+
+/// Linux-style growth: 4x until max/16, 2x until max/2, then the cap.
+fn get_next_ra_size(cur: u32, max: u32) -> u32 {
+    let n = if cur < max / 16 {
+        cur.saturating_mul(4)
+    } else if cur <= max / 2 {
+        cur.saturating_mul(2)
+    } else {
+        max
+    };
+    n.min(max).max(1)
+}
+
+/// Update the per-file readahead window after a read has been served.
+///
+/// The trigger follows Linux: the next window is fetched when the reader
+/// reaches the async marker, so the request that starts a stream never pays
+/// for lookahead before its own bytes, and sequential readers grow from
+/// `get_init_ra_size` to the 256 KiB cap.  A window that cannot be admitted
+/// because the cache is full halves the cap (AIMD) instead of thrashing.
+unsafe fn pagecache_ra_after_read(
+    idx: u16,
+    offset: u64,
+    done: usize,
+    ra: &mut crate::sched::fdtable::RaState,
+    file_size: u64,
+) {
+    if done == 0 || ra.flags & crate::sched::fdtable::RA_F_RANDOM != 0 {
+        return;
+    }
+    let max = if ra.max_pages == 0 {
+        PC_RA_DEFAULT_MAX
+    } else {
+        ra.max_pages.min(PC_RA_DEFAULT_MAX)
+    };
+    if max < PC_RA_MIN {
+        return;
+    }
+    let end = offset.saturating_add(done as u64);
+    let next_page = (end + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE;
+    let file_pages = (file_size + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE;
+    if next_page >= file_pages {
+        return;
+    }
+    let sequential = ra.size != 0 && offset == ra.prev_pos;
+    ra.prev_pos = end;
+    let in_window = ra.size != 0
+        && next_page >= ra.start
+        && next_page < ra.start + ra.size as u64;
+    if sequential && in_window {
+        let marker = ra.start + ra.size.saturating_sub(ra.async_size) as u64;
+        if next_page < marker {
+            return;
+        }
+    }
+    let (start, size) = if sequential && in_window {
+        // Grow from the page the reader is on.  Advancing `start` to the old
+        // window end would put the state ahead of the reader; the next page
+        // would then look like a seek and reset the window (the warm-read
+        // regression).  Starting at `next_page` keeps the reader inside the
+        // new window and still grows 4x/2x to the cap.
+        (next_page, get_next_ra_size(ra.size, max))
+    } else {
+        let req = ((done as u64 + PC_PAGE_SIZE - 1) / PC_PAGE_SIZE).max(1) as u32;
+        (next_page, get_init_ra_size(req, max))
+    };
+    if start >= file_pages {
+        return;
+    }
+    let size = size.min((file_pages - start).min(u32::MAX as u64) as u32).max(1);
+    let (inserted, attempted) = pagecache_readahead(idx, start, size as u64, file_size);
+    if attempted != 0 {
+        if inserted.saturating_mul(2) < attempted {
+            ra.misses = ra.misses.saturating_add(1);
+            ra.hits = 0;
+            if ra.misses >= 2 {
+                ra.max_pages = (max / 2).max(PC_RA_MIN);
+                ra.misses = 0;
+            }
+        } else {
+            ra.hits = ra.hits.saturating_add(1);
+            ra.misses = 0;
+            if ra.hits >= 8 {
+                ra.max_pages = (max.saturating_mul(2)).min(PC_RA_DEFAULT_MAX);
+                ra.hits = 0;
+            }
+        }
+    }
+    ra.start = start;
+    ra.size = size;
+    ra.async_size = (size / 2).max(1);
+}
+
+/// Cached read path.  The requested pages are filled and copied first; the
+/// per-open-file lookahead runs only afterwards.  Kernel-internal callers
+/// that pass `None` get no speculative I/O.
+unsafe fn read_at_cached_inner(
+    idx: u16,
+    offset: u64,
+    out: &mut [u8],
+    ra: Option<&mut crate::sched::fdtable::RaState>,
+) -> Result<usize, Error> {
     let Some((mount_id, _, file_id)) = pc_key(idx) else {
         // Unlinked-but-open (or otherwise non-cacheable) mounted node: read
         // the filesystem directly instead of failing the descriptor.
@@ -3591,42 +3850,70 @@ unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize,
     }
     let want = out.len().min((file_size - offset) as usize);
     let mut done = 0usize;
-    let mut did_readahead = false;
     while done < want {
         let cur = offset + done as u64;
         let page = cur / PC_PAGE_SIZE;
         let page_off = (cur % PC_PAGE_SIZE) as usize;
         let chunk = (PC_PAGE_SIZE as usize - page_off).min(want - done);
-        if !did_readahead && done == 0 && cur % PC_PAGE_SIZE == 0 && want >= PC_PAGE_SIZE as usize {
-            pagecache_prefetch(idx, page + 1, PC_READAHEAD, file_size);
-            did_readahead = true;
-        }
-        let pa = match pagecache_pin(idx, page) {
-            Some(pa) => Some(pa),
-            None => pagecache_get_page_sized(idx, page, file_size),
-        };
-        if let Some(pa) = pa {
-            let src = core::slice::from_raw_parts(
-                crate::vmm::phys_to_virt(pa) as *const u8,
-                PC_PAGE_SIZE as usize,
-            );
-            out[done..done + chunk].copy_from_slice(&src[page_off..page_off + chunk]);
-            pagecache_put(pa);
-            done += chunk;
-            continue;
-        }
-        match mount::read_at(mount_id, file_id, cur, &mut out[done..done + chunk]) {
-            Ok(0) => break,
-            Ok(n) => {
-                done += n;
-                if n < chunk {
-                    break;
+        let pa = match pagecache_get_page_sized(idx, page, file_size) {
+            Some(pa) => pa,
+            None => {
+                // The bounded cache could not admit the page (full of mapped
+                // or dirty pages): serve this chunk straight from the mount.
+                match mount::read_at(mount_id, file_id, cur, &mut out[done..done + chunk]) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        done += n;
+                        if n < chunk {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 }
             }
-            Err(e) => return Err(e),
-        }
+        };
+        let src = core::slice::from_raw_parts(
+            crate::vmm::phys_to_virt(pa) as *const u8,
+            PC_PAGE_SIZE as usize,
+        );
+        out[done..done + chunk].copy_from_slice(&src[page_off..page_off + chunk]);
+        pagecache_put(pa);
+        done += chunk;
+    }
+    if let Some(ra) = ra {
+        pagecache_ra_after_read(idx, offset, done, ra, file_size);
     }
     Ok(done)
+}
+
+unsafe fn read_at_cached(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
+    read_at_cached_inner(idx, offset, out, None)
+}
+
+/// Read through the page cache with per-open-file adaptive readahead.
+/// Used by the Linux `read`/`pread64` file path; `dup`/`fork` share `ra`
+/// because they share the open file description.
+pub unsafe fn read_at_ra(
+    idx: u16,
+    offset: u64,
+    out: &mut [u8],
+    ra: &mut crate::sched::fdtable::RaState,
+) -> Result<usize, Error> {
+    let n = node(idx).ok_or(Error::NotFound)?;
+    if n.is_dir {
+        return Err(Error::IsDirectory);
+    }
+    if n.dev != 0 {
+        return Err(Error::NoDevice);
+    }
+    if n.mount_id != 0 {
+        return read_at_cached_inner(idx, offset, out, Some(ra));
+    }
+    // memfs/initrd reads are direct copies.  Drop any mounted-file window so
+    // a later seek cannot inherit a stale sequential run.
+    ra.size = 0;
+    read_at_result(idx, offset, out)
 }
 
 pub unsafe fn read_at(idx: u16, offset: u64, out: &mut [u8]) -> Result<usize, &'static str> {

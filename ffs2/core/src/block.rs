@@ -13,6 +13,31 @@ pub trait BlockDevice {
     fn read_block(&mut self, lba: u64, buf: &mut Block) -> core::result::Result<(), IoError>;
     fn write_block(&mut self, lba: u64, buf: &Block) -> core::result::Result<(), IoError>;
 
+    /// Read a contiguous run of 4 KiB blocks.  The default implementation
+    /// loops over `read_block`; adapters that can issue a larger transfer
+    /// (ATA PIO, virtio-blk, host `pread`) override it.  `out.len()` must be
+    /// a multiple of [`BLOCK_SIZE`].  This is the primitive that turns a
+    /// 64 KiB readahead window into one device command instead of sixteen.
+    fn read_block_range(
+        &mut self,
+        lba: u64,
+        out: &mut [u8],
+    ) -> core::result::Result<(), IoError> {
+        if out.len() % BLOCK_SIZE != 0 {
+            return Err(IoError::new("read", lba, 22));
+        }
+        let blocks = (out.len() / BLOCK_SIZE) as u64;
+        if lba.checked_add(blocks).map_or(true, |end| end > self.block_count()) {
+            return Err(IoError::new("read", lba, 34));
+        }
+        let mut block: Block = [0u8; BLOCK_SIZE];
+        for (i, chunk) in out.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+            self.read_block(lba + i as u64, &mut block)?;
+            chunk.copy_from_slice(&block);
+        }
+        Ok(())
+    }
+
     /// Write a contiguous run of 4 KiB blocks.  The default implementation
     /// loops over `write_block`; adapters that can issue a larger transfer
     /// (ATA PIO, host `pwrite`) override it.  `data.len()` must be a multiple
