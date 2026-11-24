@@ -1,8 +1,9 @@
 //! PCI bus enumeration over the legacy configuration mechanism
 //! (`0xCF8` address / `0xCFC` data), BAR sizing and command-register setup.
 //!
-//! Only what the NIC driver needs is implemented: type-0/1 header discovery,
-//! a fixed table of devices and 32/64-bit memory BAR probing.
+//! Only what the NIC and legacy-IDE drivers need is implemented: type-0/1
+//! header discovery, a fixed table of devices, 32/64-bit memory BAR probing
+//! and a raw I/O-BAR helper for the IDE bus-master window.
 
 use core::arch::asm;
 
@@ -243,6 +244,28 @@ fn read_bars(dev: &mut PciDevice) {
 
 pub fn command(dev: &PciDevice) -> u16 {
     dev.read32(0x04) as u16
+}
+
+/// Raw I/O-space BAR as a 16-bit x86 port.
+///
+/// [`read_bars`] deliberately drops I/O BARs (it only records memory BARs),
+/// so a driver that needs a legacy PCI I/O window -- the IDE bus-master BAR4
+/// is the motivating case -- reads the raw dword here.  Returns `None` for a
+/// memory BAR, an unassigned BAR, or an address that does not fit the 16-bit
+/// `in`/`out` port space.
+pub fn io_bar(dev: &PciDevice, index: usize) -> Option<u16> {
+    if index >= 6 {
+        return None;
+    }
+    let raw = dev.read32(0x10 + (index as u8) * 4);
+    if raw & 1 == 0 {
+        return None;
+    }
+    let port = raw & 0xFFFF_FFFC;
+    if port == 0 || port > 0xFFFF {
+        return None;
+    }
+    Some(port as u16)
 }
 
 /// Enable memory decoding and bus-master DMA, which an e1000 needs for its
