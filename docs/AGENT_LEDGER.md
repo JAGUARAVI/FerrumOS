@@ -296,7 +296,7 @@ loader 1.3.275 guest run reached `vkCreateInstance=0`, but enumeration was
 vendor/device/class attributes, and the rerun is pending.  **No guest GPU,
 Venus physical device, queue, pipeline or compute claim is made yet.**
 
-## Active integration streams (base main `439fc9b2`)
+## Active integration streams (base main `e9271460`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
@@ -319,9 +319,21 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
-| perf networking | `perf-net` / `/tmp/ferrum-perf-net` | TCP window/queue/congestion, RX batching, TX wait | `test-net`/`test-net-sockets`/`test-browser` + throughput A/B |
+| perf networking | **merged `e9271460`** (`/tmp/ferrum-perf-net`) | 32 KiB TCP window, 24 KiB send queue, Reno/RTO, batched RX/TX | branch `test-net`/`test-browser`/`test-ipv6`/`test-tcp-server`/`test-virtio-net`/`test-net-e1000e` PASS; 2 MiB down 804/649 ms (was stalled at 53 KiB); post-merge `make test`/`verify` running; `test-net-sockets` netlink failure pre-existing |
 | file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased onto main, matrix **312 live / 67 ENOSYS**, LTO kernel built; focused `fileabi-probe` **all 14 markers + exit 0**; full `test-linux` blocked by QEMU serial-socket starvation (not an assertion); dedicated-slot rerun pending |
 | perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser` gate **FAIL** (3 about-page colour checks) on the worker branch; do not merge until fixed; desktop/wayland/A-B pending |
+
+### Networking M3 (2026-11-24, merged `e9271460`)
+
+The TCP path now advertises a real 32 KiB receive window, has a 24 KiB
+multi-segment send queue, 4-MSS slow start, Reno AIMD, 3-dup-ACK fast
+retransmit, RFC 6298 RTO and batched multi-frame RX/TX.  On a QEMU TCG e1000
+slirp bench a 2 MiB download that stalled at 53,190 bytes before now completes
+in 804 ms (2,608 KiB/s; second run 649 ms, 3,231 KiB/s), and a 2 MiB upload
+completes in 1,350/1,044 ms.  The branch gates passed; post-merge
+`make test`/`verify` are the remaining evidence.  SACK/out-of-order
+reassembly, window scaling, TIME_WAIT, zero-copy RX and MSI/offloads remain
+open.
 
 ## Unclaimed gap list
 
