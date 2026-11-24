@@ -2938,6 +2938,14 @@ unsafe fn fault_around_file(pml4: u64, v: &Vma, page: u64) -> bool {
     {
         return false;
     }
+    // A shared writable PTE has no hardware dirty bit in this kernel:
+    // map_file_cache_page() marks a page dirty when it maps it.  Mapping a
+    // speculative cluster would dirty pages the process never writes and
+    // make msync leave dirty pages outside the requested range.  Serve only
+    // the faulting page for shared writable mappings.
+    if v.shared && v.writable {
+        return false;
+    }
     let first_va = page & !((FAULT_AROUND_PAGES * 4096) - 1);
     let start = first_va.max(v.start);
     let end = (first_va + FAULT_AROUND_PAGES * 4096).min(v.end);
