@@ -10,7 +10,7 @@ Source tree for the original 32 frames: main `49ddb5f6` (Firefox proof
 commit), rebuilt `make` output: kernel 12,518,656 bytes, `__kernel_end
 0x1f50000`, `__stack_top 0x1fd0000`, BIOS and UEFI images regenerated at
 13:53 UTC.  `browser-external-css` was added later on main `8f0fc560`
-(kernel 12,522,752 bytes at that capture; current kernel is 12,551,424 bytes after dynamic linking).  All captures are
+(kernel 12,522,752 bytes at that capture; current kernel is 12,559,616 bytes after shell UX).  All captures are
 `QEMU_SLOTS=1`, QEMU TCG.  Files live in `evidence-2026-11-24/` with
 `SHA256SUMS`.
 

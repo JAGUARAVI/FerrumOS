@@ -154,12 +154,12 @@ Current build facts from the linked ELF:
 
 ```text
 __kernel_start = 0x01000000
-__kernel_end   = 0x01f58000
-__stack_top    = 0x01fd8000
-build/kernel.bin = 12,551,424 bytes
+__kernel_end   = 0x01f5a000
+__stack_top    = 0x01fda000
+build/kernel.bin = 12,559,616 bytes
 ```
 
-The image, BSS, and boot stack span 15.84 MiB of the 64 MiB growth
+The image, BSS, and boot stack span 15.85 MiB of the 64 MiB growth
 bound. The linker asserts `__kernel_start == 0x01000000` and
 `__stack_top <= __kernel_start + 0x04000000`; both pass.
 

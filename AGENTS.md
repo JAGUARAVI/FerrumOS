@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1fd8000` and `__kernel_end` `0x1f58000` (12,551,424 bytes). Do not
+  `0x1fda000` and `__kernel_end` `0x1f5a000` (12,559,616 bytes). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -353,7 +353,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1fd8000 in this worktree). Check `nm` after drivers and keep large
+  0x1fda000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
