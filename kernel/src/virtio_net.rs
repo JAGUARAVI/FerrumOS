@@ -272,7 +272,7 @@ impl VirtioNet {
 
     /// Reap completed TX descriptors.  Out-of-order completion is handled by
     /// marking the individual descriptor id free.
-    fn reclaim_tx(&mut self) {
+    pub fn reclaim_tx(&mut self) {
         let q = self.tx;
         let mut guard = 0usize;
         while guard < q.size as usize {

@@ -2158,6 +2158,12 @@ pub unsafe fn init() {
     // (created below) are allowed to run on application processors.
     let _ = create_kernel_on("ksh", crate::shell::run, 5, 10, 0)
         .expect("shell task");
+    // Low-priority, BSP-pinned polled network task: RX drain, TX reclaim,
+    // 250 ms link sampling/debounce and the post-boot link-up DHCP hook.
+    if crate::net::present() {
+        let _ = create_kernel_on("netd", crate::net::netd_main, 18, 10, 0)
+            .expect("netd task");
+    }
     if smp::online_count() > 1 {
         let _ = create_kernel("smpstress", smp::stress_task, 15, 10)
             .expect("SMP stress task");

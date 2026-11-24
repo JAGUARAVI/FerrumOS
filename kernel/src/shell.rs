@@ -23,10 +23,17 @@ pub extern "C" fn run() -> ! {
     crate::kprintln!("\x1b[1;37mWelcome to the FerrumOS shell.\x1b[0m");
     crate::kprintln!("Try \x1b[1;33mhelp\x1b[0m, \x1b[1;33mrun /bin/hello\x1b[0m, \x1b[1;33mbench\x1b[0m, or \x1b[1;33mselftest\x1b[0m.");
     crate::kprintln!();
+    // Do not let a cable that came up during boot replace the documented
+    // static QEMU default before the first prompt; arm link-driven DHCP only
+    // once the interactive shell exists.
+    crate::net::link_service_arm();
 
     let mut line = [0u8; MAX_LINE];
     loop {
         sched::reap_zombies(sched::current_pid());
+        // Bounded poll of a queued down->up transition; DHCP itself only runs
+        // after the service is armed and only in this schedulable context.
+        crate::net::service_link_events();
         crate::kprint!("{}", PROMPT);
         let n = read_line(&mut line);
         if n == 0 {
@@ -575,6 +582,7 @@ fn execute(text: &str) {
         }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
+        "pci" => pci_cmd(),
         "sockstat" => sockstat_cmd(),
         "tcpselftest" => {
             let failures = crate::net::tcp_selftest();
@@ -1787,6 +1795,74 @@ fn print_ip(label: &str, ip: u32) {
     crate::kprintln!("  {:<4} {}", label, text);
 }
 
+/// Read-only PCI inventory: location, IDs, class, IRQ, BARs and the
+/// capability list (MSI = 0x05, MSI-X = 0x11).  Bounded by the PCI layer's
+/// 64-device table and a 16-entry capability walk.
+fn pci_cmd() {
+    let mut devices = [crate::pci::PciDevice::empty(); crate::pci::MAX_DEVICES];
+    let count = crate::pci::list(&mut devices);
+    crate::kprintln!(
+        "pci: {} device(s), legacy 0xCF8/0xCFC config space",
+        count
+    );
+    for d in devices[..count].iter() {
+        let label = crate::netdev::driver_for(d.vendor, d.device)
+            .map(|e| e.name)
+            .unwrap_or("-");
+        crate::kprintln!(
+            "  {:02x}:{:02x}.{} {:04x}:{:04x} class {:02x}:{:02x} irq {} driver {}",
+            d.bus,
+            d.dev,
+            d.func,
+            d.vendor,
+            d.device,
+            d.class,
+            d.subclass,
+            d.irq,
+            label
+        );
+        for i in 0..6usize {
+            if d.bar[i] != 0 {
+                crate::kprintln!(
+                    "      bar{} mem {:#012x} size {:#x}",
+                    i,
+                    d.bar[i],
+                    d.bar_size[i]
+                );
+            } else if let Some(port) = crate::pci::io_bar(d, i) {
+                crate::kprintln!("      bar{} io {:#06x}", i, port);
+            }
+        }
+        let mut caps = [0u8; 16];
+        let n = crate::pci::capability_ids(d, &mut caps);
+        if n != 0 {
+            let mut line = [0u8; 96];
+            let mut pos = 0usize;
+            for &cap in caps[..n].iter() {
+                if pos + 4 > line.len() {
+                    break;
+                }
+                line[pos] = b'0';
+                line[pos + 1] = b'x';
+                let hex = b"0123456789abcdef";
+                line[pos + 2] = hex[(cap >> 4) as usize];
+                line[pos + 3] = hex[(cap & 0xf) as usize];
+                pos += 4;
+                if pos < line.len() {
+                    line[pos] = b' ';
+                    pos += 1;
+                }
+            }
+            let text = core::str::from_utf8(&line[..pos]).unwrap_or("?");
+            if let Some(vectors) = crate::pci::msix_vectors(d) {
+                crate::kprintln!("      caps {}msix_vectors {}", text, vectors);
+            } else {
+                crate::kprintln!("      caps {}", text);
+            }
+        }
+    }
+}
+
 fn net_cmd(n: usize, args: &[&str; 16]) {
     if n >= 2 && args[1] == "arp" {
         if n >= 3 && args[2] == "flush" {
@@ -1833,7 +1909,7 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
             0
         };
         if !crate::net::set_static(ip, mask, gw, dns) {
-            crate::kprintln!("net set: networking disabled (no e1000 NIC)");
+            crate::kprintln!("net set: networking disabled (no supported NIC)");
             return;
         }
         crate::kprintln!("net: static configuration applied");
@@ -1856,14 +1932,20 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
 
 fn net_info() {
     crate::net::poll();
+    // Run a queued post-boot link-up DHCP attempt before printing state, so
+    // `net` is a deterministic place to observe the link hook.  This never
+    // runs during boot; the shell arms the service at startup.
+    crate::net::service_link_events();
     let info = crate::net::netinfo();
     if !crate::net::present() {
-        crate::kprintln!("net: no e1000 NIC - networking disabled");
-        crate::kprintln!("     boot QEMU with: -nic user,model=e1000");
+        crate::kprintln!("net: no supported NIC - networking disabled");
+        crate::kprintln!("     boot QEMU with: -nic user,model=e1000 (or rtl8139/virtio-net)");
         return;
     }
+    let link = crate::net::link_info();
     crate::kprintln!(
-        "net: e1000, link {}",
+        "net: {}, link {}",
+        crate::net::driver_name(),
         if info.link != 0 { "up" } else { "down" }
     );
     crate::kprintln!(
@@ -1874,6 +1956,21 @@ fn net_info() {
         info.mac[3],
         info.mac[4],
         info.mac[5]
+    );
+    if link.changes == 0 {
+        crate::kprintln!("  link changes 0 (no transition since boot)");
+    } else {
+        crate::kprintln!(
+            "  link changes {}, last {} ms ago, up for {} ms",
+            link.changes,
+            link.last_change_age_ms,
+            link.up_ms
+        );
+    }
+    crate::kprintln!(
+        "  dhcp-on-link-up {} ({})",
+        if link.auto_dhcp { "on" } else { "off" },
+        if link.armed { "armed" } else { "disarmed until shell start" }
     );
     print_ip("ip", info.ip);
     print_ip("mask", info.mask);
@@ -1991,7 +2088,7 @@ fn sockstat_cmd() {
 
 fn dhcp_cmd(n: usize, args: &[&str; 16]) {
     if !crate::net::present() {
-        crate::kprintln!("dhcp: networking disabled (no e1000 NIC)");
+        crate::kprintln!("dhcp: networking disabled (no supported NIC)");
         return;
     }
     let renew = n > 1 && args[1] == "renew";
@@ -2036,7 +2133,7 @@ fn ping_cmd(arg: &str, size_arg: Option<&str>) {
         },
     };
     if !crate::net::present() {
-        crate::kprintln!("ping: networking disabled (no e1000 NIC)");
+        crate::kprintln!("ping: networking disabled (no supported NIC)");
         return;
     }
     let mut buf = [0u8; 16];
@@ -2073,7 +2170,7 @@ fn ping6_cmd(arg: &str) {
         return;
     };
     if !crate::net::present() {
-        crate::kprintln!("ping6: networking disabled (no e1000 NIC)");
+        crate::kprintln!("ping6: networking disabled (no supported NIC)");
         return;
     }
     let mut buf = [0u8; 64];
@@ -2105,7 +2202,7 @@ fn ping6_cmd(arg: &str) {
 
 fn resolve_cmd(host: &str) {
     if !crate::net::present() {
-        crate::kprintln!("resolve: networking disabled (no e1000 NIC)");
+        crate::kprintln!("resolve: networking disabled (no supported NIC)");
         return;
     }
     match crate::net::resolve(host) {
@@ -2131,7 +2228,7 @@ fn find_bytes(hay: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn http_cmd(url: &str) {
     if !crate::net::present() {
-        crate::kprintln!("http: networking disabled (no e1000 NIC)");
+        crate::kprintln!("http: networking disabled (no supported NIC)");
         return;
     }
     match crate::net::http_get(url) {

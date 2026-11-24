@@ -438,6 +438,17 @@ impl E1000 {
         self.dev
     }
 
+    /// Marketing family name for the shell and boot log.  The register-level
+    /// driver is shared, but an 82574L/I219 is an e1000e part and must not be
+    /// labelled e1000.
+    pub fn driver_name(&self) -> &'static str {
+        match self.dev.device {
+            0x10D3 | 0x10D5 | 0x10D6 | 0x150C | 0x153A | 0x153B | 0x15A0
+            | 0x15A1 | 0x15A2 | 0x15A3 | 0x15B8 | 0x15D8 | 0x15E3 => "e1000e",
+            _ => "e1000",
+        }
+    }
+
     /// Read one TX descriptor status bit.  Volatile: the NIC sets DD by DMA
     /// and the compiler must not hoist the read out of a wait loop.
     #[inline]
@@ -447,7 +458,7 @@ impl E1000 {
 
     /// Return completed TX descriptors to the free pool.  Never waits: a
     /// descriptor whose DD bit is clear is still owned by the device.
-    fn reclaim_tx(&mut self) {
+    pub fn reclaim_tx(&mut self) {
         if !self.present {
             return;
         }
@@ -594,6 +605,13 @@ impl E1000 {
 
     pub fn link_up(&self) -> bool {
         self.present && self.link
+    }
+
+    /// Live STATUS.LU sample, used by the stack's link debouncer.  `link_up`
+    /// reports the value latched at probe/refresh; this method never hides a
+    /// cable change behind that cache.
+    pub fn current_link(&self) -> bool {
+        self.present && self.reg_read(STATUS) & 0x2 != 0
     }
 
     pub fn mac_address(&self) -> [u8; 6] {

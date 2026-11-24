@@ -5,10 +5,14 @@ ICMP, UDP, TCP, DNS A, DHCP, SNTP and a bounded IPv6 path with NDP and SLAAC.
 The stack serves the kernel shell, native programs (native ABI `syscall` v2 or
 legacy `int 0x80`) and Linux-ABI programs.
 
-Status: **Implemented and tested under QEMU TCG** with emulated e1000, e1000e
-or modern virtio-net. No physical NIC or Internet-scale validation is
+Status: **Implemented and tested under QEMU TCG** with emulated e1000, e1000e,
+modern virtio-net or RTL8139. No physical NIC or Internet-scale validation is
 recorded in this tree. The stack is bounded: there is no WiFi, VLAN, raw IP,
 IPsec, SACK, TCP timestamps, or general routing/firewall subsystem.
+
+NET-M1a adds a bounded driver model, a low-priority polled `netd` task,
+two-sample carrier debounce and truthful down/up reporting. It does not add
+MSI-X, multi-queue, VLAN, offloads or a second interface.
 
 ## Driver layer
 
@@ -40,13 +44,47 @@ packed rings are deliberately not negotiated. Completion is polled from the
 used rings; no interrupt or MSI vector is requested. A legacy-only device is
 rejected.
 
-`net::init()` tries e1000 first and falls back to virtio-net. If neither is
-present, networking is disabled: socket creation returns `ENETDOWN` and the
-shell commands explain the missing NIC.
+### RTL8139 (legacy fallback)
+
+`kernel/src/rtl8139.rs` drives the conventional-PCI Realtek RTL8139
+(vendor `0x10EC`, device `0x8139`) through its 256-byte I/O BAR. It uses a
+64 KiB receive ring with split header/payload reads across the ring end, four
+2 KiB transmit buffers, 32-bit bus-master DMA and polled completion. Both DMA
+rings are allocated with `pmm::alloc_contig_below(..., 4 GiB)`, because the
+chip cannot address memory above 4 GiB. Link state is the Media Status
+register's inverse LINKB bit. The driver masks interrupts (`IMR=0`) and does
+not implement C+ descriptor mode, MSI/MSI-X, offloads, VLAN, jumbo frames or
+multiple queues.
+
+### Driver model and `netd`
+
+`kernel/src/netdev.rs` owns the single-interface `Nic` dispatcher, the
+bounded `NetDevice` trait, `LinkState` (up/speed/duplex; speed is reported
+unknown until M1b) and `LinkTracker`. `LinkTracker` requires two consecutive
+samples before a carrier edge becomes visible. `net::init()` keeps the fixed
+preference order e1000/e1000e, then modern virtio-net, then RTL8139, so a
+machine exposing more than one NIC has deterministic behaviour.
+
+`netd` is a BSP-pinned kernel task at scheduler priority 18 (the shell is 5)
+created by `sched::init`. Every 250 ms it drains at most the normal poll budget
+(32 RX frames), reclaims TX completion, samples/debounces link state, logs
+`net: link down` / `net: link up` changes and runs one bounded DHCP attempt
+after a post-boot up edge. Packet and protocol processing never run in IRQ
+context. `net`/`ifconfig` print the actual driver name and link-change
+counters; `pci` lists vendor/device/class/BARs and capability IDs including
+MSI (0x05) and MSI-X (0x11) vector counts.
+
+Boot remains on the static QEMU-user-net configuration. The link-up DHCP hook
+is armed only when the interactive shell starts, so a cable that arrives
+during boot cannot silently replace the documented static default before the
+first prompt. DHCP on a later down/up edge renews an existing lease or runs a
+full DISCOVER/OFFER/REQUEST/ACK, bounded to 3 s and never in IRQ context.
 
 Evidence: `kernel/src/e1000.rs`, `kernel/src/pci.rs`, `kernel/src/virtio.rs`,
-`kernel/src/virtio_net.rs`, `kernel/src/net.rs` (`init`, `netinfo`,
-`net_diag`), `tests/virtio/virtio_net_test.py`.
+`kernel/src/virtio_net.rs`, `kernel/src/rtl8139.rs`, `kernel/src/netdev.rs`,
+`kernel/src/net.rs` (`init`, `netd_tick`, `service_link_events`, `link_info`),
+`kernel/src/sched.rs`, `tests/virtio/virtio_net_test.py`,
+`tests/net/net_link_test.py`, `tests/net/rtl8139_test.py`.
 
 ## Interface, ARP and link layer
 
@@ -55,9 +93,11 @@ MTU 1500 (`MAX_FRAME` 1518), MAC from the NIC.
 At boot the stack installs a QEMU-user-net-compatible static configuration:
 `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, and an IPv6 link-local
 derived from the MAC with a modified EUI-64 IID. DHCP is **not** run at boot;
-`dhcp` replaces the static configuration. There is no link-state event queue,
-cable-change notification, VLAN tagging, bonding/bridging or promiscuous-mode
-control. ARP is a fixed 8-entry cache with a 60-second TTL; `net arp` prints it
+`dhcp` replaces the static configuration. A post-boot down/up edge is
+debounced by two samples, increments a bounded change counter, flushes the
+link state and runs the link-up DHCP hook (renew, else full acquisition).
+There is no netlink carrier-event group, VLAN tagging, bonding/bridging or
+promiscuous-mode control. ARP is a fixed 8-entry cache with a 60-second TTL; `net arp` prints it
 and `net arp flush` clears it.
 
 Guest-internal IPv4 loopback is real packet processing: traffic to
@@ -384,7 +424,8 @@ Evidence: `kernel/src/syscall.rs` (`SYS_SOCKET`…`SYS_NETINFO`,
 
 | Commands | Purpose |
 |---|---|
-| `net` / `net show`, `net set`, `net dhcp [renew]`, `dhcp`, `net arp [flush]` | Link/MAC/IPv4/DNS/lease/counters, static configuration, lease acquisition/renewal, ARP print/clear. |
+| `net` / `ifconfig`, `net set`, `net dhcp [renew]`, `dhcp`, `net arp [flush]` | Actual driver name, link up/down and change counters, MAC/IPv4/DNS/lease/counters, static configuration, lease acquisition/renewal, ARP print/clear. |
+| `pci` | Read-only PCI inventory: BDF, vendor:device, class, IRQ, memory/I/O BARs, capability IDs (MSI 0x05, MSI-X 0x11) and MSI-X vector count. |
 | `ping`, `ping6`, `resolve`, `ntp`, `http` | Echo tests, DNS A lookup, SNTP/RTC sync, minimal HTTP/1.1 client (4 KiB response cap, 1024 body bytes shown). |
 | `sockstat` | TCP rows: state, tuple, `ws`, scales, both windows, RX bytes, orphan flag, TIME_WAIT age. |
 | `tcpselftest`, `ipv6selftest` | Loopback window-scale/TIME_WAIT self-test; IPv6 parser/checksum/NDP/socket self-test. |
@@ -402,13 +443,13 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 | Item | Limit |
 |---|---|
 | Sockets | 64 total (TCP/UDP/netlink), each TCP socket 96 KiB RX + 24 KiB TX |
-| Link | Ethernet MTU/frame 1500/1518; no jumbo frames, VLAN, bonding/bridging, PPPoE, 802.1X or link-state events |
+| Link | Ethernet MTU/frame 1500/1518; debounced driver-side link reporting only; no jumbo frames, VLAN, bonding/bridging, PPPoE, 802.1X or asynchronous link-state notifications to userspace |
 | IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
 | TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
 | IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
-| Driver | one queue, polled, no MSI/MSI-X, checksum/TSO offload or multi-queue; no WiFi or other NIC drivers |
+| Driver | one queue per NIC, polled `netd` (250 ms link sampling), no MSI/MSI-X, checksum/TSO offload, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; no WiFi |
 | Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
 
 **Not claimed:** Linux TCP parity, hardware NIC validation, Internet-scale
@@ -419,7 +460,9 @@ TCG in this workspace (no `/dev/kvm`).
 
 | Target | Evidence |
 |---|---|
-| `make test-net`, `test-net-e1000e` | BIOS e1000 (and QEMU 82574L/e1000e): boot `net`, DHCP + renew, static set, 3/3 ping, ARP inspect/flush, HTTP 200, native `nettest` socket path three times, DNS A (when the host resolver is available). |
+| `make test-net`, `test-net-e1000e` | BIOS e1000 (and QEMU 82574L/e1000e): actual driver label, boot `net`, DHCP + renew, static set, 3/3 ping, ARP inspect/flush, HTTP 200, native `nettest` socket path three times, DNS A (when the host resolver is available). |
+| `make test-net-rtl8139` | BIOS+UEFI RTL8139 via explicit `-netdev user,id=net0 -device rtl8139,netdev=net0`: driver label, DHCP/ping/HTTP, native socket path, QEMU-monitor link down/up recovery and DHCP-on-link-up. |
+| `make test-net-link` | BIOS+UEFI e1000e and virtio-net: QMP `set_link` down/up transcript, debounced `link down`/`link up`, TX failure while down, DHCP recovery and 3/3 ping after up. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |

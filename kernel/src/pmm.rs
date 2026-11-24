@@ -442,16 +442,28 @@ unsafe fn record_reserved(start: u64, end: u64) {
     }
 }
 
-#[allow(dead_code)]
-fn is_reserved(pa: u64) -> bool {
+/// True when any byte in `[start, end)` falls inside a recorded reserved
+/// range.  The bitmap/free lists exclude those pages as well; contiguous
+/// allocation consults this helper before handing out a block so the
+/// kernel-window, Linux-window, BootInfo/memmap, framebuffer and PMM metadata
+/// reservations are enforced through the same table.
+fn range_is_reserved(start: u64, end: u64) -> bool {
+    if end <= start {
+        return false;
+    }
     let n = RESERVED_COUNT.load(Ordering::Relaxed) as usize;
     for i in 0..n {
-        let (start, end) = unsafe { RESERVED_RANGES[i] };
-        if pa >= start && pa < end {
+        let (rstart, rend) = unsafe { RESERVED_RANGES[i] };
+        if start < rend && rstart < end {
             return true;
         }
     }
     false
+}
+
+#[allow(dead_code)]
+fn is_reserved(pa: u64) -> bool {
+    range_is_reserved(pa, pa.saturating_add(1))
 }
 
 /// Boot-time reservation: only the bitmap and counters are updated.  The
@@ -1167,6 +1179,84 @@ pub fn alloc_contig(pages: usize) -> Option<u64> {
     }
     let order = ceil_log2(pages);
     alloc_contig_order(pages, order)
+}
+
+/// Allocate `pages` physically contiguous pages whose whole range lies below
+/// `limit`.  Legacy 32-bit DMA devices (RTL8139) cannot address memory above
+/// 4 GiB even when the machine has more RAM, so their rings must be requested
+/// through this path rather than `alloc_contig`, which may hand back any
+/// managed page.
+///
+/// Free lists are built after boot reservations and only contain blocks whose
+/// pages are all free, so the kernel 16..80 MiB window, Linux 4..16 MiB
+/// window, BootInfo/memmap, framebuffer and this allocator's metadata are
+/// already excluded.  `range_is_reserved` re-checks the chosen block against
+/// the same reserved-range table before it is handed out, so a future
+/// reservation path that forgot to split a buddy block cannot leak a reserved
+/// page to a DMA ring.
+pub fn alloc_contig_below(pages: usize, limit: u64) -> Option<u64> {
+    if pages == 0 || pages > MAX_CONTIG_PAGES {
+        return None;
+    }
+    let cap = MANAGED_BYTES.load(Ordering::Relaxed);
+    let max_page = ((limit.min(cap)) / PAGE) as usize;
+    if max_page == 0 || max_page < pages {
+        return None;
+    }
+    let order = ceil_log2(pages);
+    if order > MAX_ORDER {
+        return None;
+    }
+    let _g = PMM_LOCK.lock();
+    unsafe {
+        drain_caches_locked();
+        for k in order..=MAX_ORDER {
+            if ORDER_COUNT[k].load(Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let block_pages = 1usize << k;
+            if block_pages > max_page {
+                continue;
+            }
+            // Block-start indexes whose whole block ends at or below
+            // `max_page`.
+            let hi = ((max_page - block_pages) >> k) + 1;
+            let mut lo = 0usize;
+            loop {
+                let Some(bit) = obit_find_range(k, lo, hi) else {
+                    break;
+                };
+                let block_start = bit << k;
+                let block_end = block_start + block_pages;
+                if range_is_reserved(
+                    block_start as u64 * PAGE,
+                    block_end as u64 * PAGE,
+                ) {
+                    // Invariant violation: a reserved page must never appear
+                    // in a free block.  Skip it rather than return DMA memory
+                    // that aliases kernel metadata or a user window.
+                    lo = bit + 1;
+                    continue;
+                }
+                obit_clear(k, bit);
+                ORDER_HINT[k].store((bit + 1) as u64, Ordering::Relaxed);
+                let base = split_block(block_start, k, order);
+                let alloc_pages = 1usize << order;
+                for i in 0..alloc_pages {
+                    state_set(base + i, STATE_ALLOC);
+                }
+                let (bm, _) = bitmap();
+                bitmap_set_range(bm, base, alloc_pages, true);
+                FREE_PAGES.fetch_sub(alloc_pages as u64, Ordering::Relaxed);
+                if pages < alloc_pages {
+                    free_range(base + pages, alloc_pages - pages);
+                }
+                HINT.store((base + pages) as u64, Ordering::Relaxed);
+                return Some(base as u64 * PAGE);
+            }
+        }
+    }
+    None
 }
 
 fn alloc_contig_order(pages: usize, order: usize) -> Option<u64> {

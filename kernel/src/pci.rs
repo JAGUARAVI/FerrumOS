@@ -352,6 +352,79 @@ fn is_e1000(d: &PciDevice) -> bool {
     )
 }
 
+/// Locate a Realtek RTL8139 PCI Fast Ethernet controller.  It is a legacy
+/// I/O-BAR device with 32-bit DMA, so the driver uses `io_bar(0)` and keeps
+/// its rings below 4 GiB.  The same two-pass scan as `find_e1000` keeps the
+/// common bus-0 case cheap and still finds a card behind a bridge.
+pub fn find_rtl8139() -> Option<PciDevice> {
+    let mut devices = [PciDevice::empty(); MAX_DEVICES];
+    let mut n = enumerate_range(0, 1, &mut devices);
+    if !devices[..n].iter().any(is_rtl8139) {
+        n += enumerate_range(2, 255, &mut devices[n..]);
+    }
+    devices[..n].iter().find(|d| is_rtl8139(d)).copied()
+}
+
+fn is_rtl8139(d: &PciDevice) -> bool {
+    d.vendor == 0x10EC && d.device == 0x8139
+}
+
+/// Walk the PCI capability list (bounded to 16 entries and the 256-byte
+/// legacy config space).  Returns capability IDs in list order.  Read-only;
+/// used by the shell `pci` command to show MSI (0x05) / MSI-X (0x11).
+pub fn capability_ids(dev: &PciDevice, out: &mut [u8]) -> usize {
+    if out.is_empty() || dev.read32(0x00) == 0xFFFF_FFFF {
+        return 0;
+    }
+    let status = read16(dev.bus, dev.dev, dev.func, 0x06);
+    if status & 0x10 == 0 {
+        return 0;
+    }
+    let mut ptr = read8(dev.bus, dev.dev, dev.func, 0x34) & 0xFC;
+    let mut n = 0usize;
+    let mut guard = 0usize;
+    while ptr >= 0x40 && n < out.len() && guard < 16 {
+        guard += 1;
+        let id = read8(dev.bus, dev.dev, dev.func, ptr);
+        out[n] = id;
+        n += 1;
+        let next = read8(dev.bus, dev.dev, dev.func, ptr + 1) & 0xFC;
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+    }
+    n
+}
+
+/// MSI-X vector count from the Message Control word, if the device exposes a
+/// well-formed MSI-X capability.  Returns `None` for malformed pointers.
+pub fn msix_vectors(dev: &PciDevice) -> Option<u16> {
+    if dev.read32(0x00) == 0xFFFF_FFFF {
+        return None;
+    }
+    let status = read16(dev.bus, dev.dev, dev.func, 0x06);
+    if status & 0x10 == 0 {
+        return None;
+    }
+    let mut ptr = read8(dev.bus, dev.dev, dev.func, 0x34) & 0xFC;
+    let mut guard = 0usize;
+    while ptr >= 0x40 && guard < 16 {
+        guard += 1;
+        let id = read8(dev.bus, dev.dev, dev.func, ptr);
+        if id == 0x11 {
+            let ctrl = read16(dev.bus, dev.dev, dev.func, ptr + 2);
+            return Some((ctrl & 0x07FF) + 1);
+        }
+        let next = read8(dev.bus, dev.dev, dev.func, ptr + 1) & 0xFC;
+        if next == 0 || next == ptr {
+            break;
+        }
+        ptr = next;
+    }
+    None
+}
+
 /// Every device present, for the boot log / shell diagnostics.
 pub fn list(out: &mut [PciDevice]) -> usize {
     enumerate(out)

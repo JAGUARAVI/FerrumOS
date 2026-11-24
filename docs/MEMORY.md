@@ -72,14 +72,13 @@ the high identity map, so the allocator must not write to them.  Order bitmaps
 make every free block a testable bit and allow O(1) split/coalesce.
 
 Placement is first-fit from `BITMAP_PREFERRED_PHYS` (32 MiB) with a minimum of
-16 MiB.  It avoids `BootInfo`, the memory map and the framebuffer, but not the
-16–80 MiB kernel reservation, and does not enforce an 8 GiB upper bound even
-though `pmm::init` precedes `init_high`.  The 16 MiB fallback is also the
-kernel load address and is not excluded, so a guest where the 32 MiB first-fit
-fails can place metadata on the kernel image.  On the usual guest the bitmap
-lands at 32 MiB, typically above the image and stack but inside the kernel
-window.  The linker permits image+stack growth to 80 MiB, so an image past the
-metadata address would collide at boot; keep large tables on the heap.
+16 MiB, but every candidate is rejected when it intersects the linked
+`__kernel_start..__stack_top` range or the loader's full 16–80 MiB
+`kernel_size` reservation.  `BootInfo`, the memory map and the framebuffer are
+excluded too, and `init` fails if the chosen region still overlaps the kernel
+window.  On the usual guest the metadata therefore lands at 80 MiB, not
+32 MiB.  The linker permits image+stack growth to 80 MiB, so keep large
+tables on the heap rather than growing the image into the metadata.
 
 **Evidence:** `kernel/src/pmm.rs` (`BITMAP_PREFERRED_PHYS`,
 `BITMAP_MIN_PHYS`, `find_bitmap_region`, `init`, `metadata_bytes`),
@@ -98,7 +97,13 @@ even/odd sequence counter.  `drain_caches()` is the barrier.
 from the largest order down, split and republish buddies.
 `alloc_contig(pages)` drains all caches, allocates `ceil(log2(pages))`, returns
 the base and republishes the tail; if no single buddy block fits it falls back
-to an unaligned page-by-page scan.  `alloc_contig_aligned` asks for a
+to an unaligned page-by-page scan.  `alloc_contig_below(pages, limit)` is the
+32-bit-DMA variant used by the RTL8139 driver: it only considers block starts
+whose whole block ends below `limit` (4 GiB for that chip) and re-checks the
+candidate against the recorded reserved ranges, so a DMA ring can never alias
+the 16–80 MiB kernel window, the 4–16 MiB Linux window, `BootInfo`/the memory
+map, the framebuffer, the PMM metadata or a runtime reservation.
+`alloc_contig_aligned` asks for a
 `max(pages, align)` block, so alignment normally follows from buddy
 alignment; the fallback is not alignment-checked, and the heap's huge path
 verifies 2 MiB identity coverage before using the result.
