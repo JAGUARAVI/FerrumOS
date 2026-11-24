@@ -123,6 +123,13 @@ mapped a blank `xdg_toplevel`; QMP scanout pixels exist inside the mapped
 rectangle.  This is **not** a page-render, network, input, NSS-trust, Zen,
 GTK-desktop or GPU claim.
 
+**Merged-main status (2026-11-24):** this PASS was captured on the isolated
+`firefox-window` branch. After merging it onto current main with the
+XSAVE/exec-string changes, a TCG retry connected Firefox and bound the
+compositor globals but then timed out waiting for the `xdg_toplevel` map.
+Treat the window gate as **pending on merged main** until it is rerun; the
+committed QMP evidence remains branch evidence, not a merged-main claim.
+
 Exact evidence command (BIOS-only; `QEMU_SLOTS=1`, private work dirs):
 
 ```sh
