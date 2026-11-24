@@ -93,6 +93,15 @@ const ATA_FLUSH_CACHE_EXT: u8 = 0xEA;
 /// over 128 sectors.  Bigger requests are split by the block-layer adapter.
 const AHCI_MAX_TRANSFER: usize = 64 * 1024;
 
+/// Per-port DMA bounce window.  Every transfer is copied through this buffer:
+/// a caller's buffer is a *virtual* address, and per-task kernel stacks live in
+/// the high half, so a stack `Block` temporary is not a physical address even
+/// though the kernel heap is identity-mapped.  virtio-blk has always bounced
+/// for the same reason; AHCI/NVMe used a 4 KiB bounce page before the
+/// multi-sector work.
+const BOUNCE_BYTES: usize = 64 * 1024;
+const BOUNCE_PAGES: usize = BOUNCE_BYTES / 4096;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AhciError {
     NoController,
@@ -168,6 +177,9 @@ pub struct Port {
     clb_pa: u64,
     ct_pa: u64,
     dma_pa: u64,
+    /// DMA-visible bounce window (`bounce_len` bytes, at least one page).
+    bounce_pa: u64,
+    bounce_len: usize,
     pub model: [u8; 41],
     pub serial: [u8; 21],
     pub sectors: u64,
@@ -462,13 +474,14 @@ impl Port {
         self.read_sectors_into(lba, 1, out)
     }
 
-    /// Read a sector run straight into the caller's buffer.
+    /// Read a sector run into the caller's buffer.
     ///
-    /// One AHCI command covers up to [`AHCI_MAX_TRANSFER`] bytes (a single
-    /// PRDT entry, no bounce copy: kernel memory is identity-mapped so the
-    /// caller's address is the DMA address).  Longer requests are split into
-    /// windows, so an FFS2 4 KiB block, a FAT cluster or a page-cache
-    /// readahead run costs one command per 64 KiB instead of one per sector.
+    /// One AHCI command covers up to [`AHCI_MAX_TRANSFER`] bytes through the
+    /// port's DMA bounce window (the caller's address is a virtual address:
+    /// kernel stacks are mapped in the high half, so it must never be handed
+    /// to the HBA).  Longer requests are split into windows, so an FFS2 4 KiB
+    /// block, a FAT cluster or a page-cache readahead run costs one command
+    /// per 64 KiB instead of one per sector.
     pub fn read_sectors_into(
         &self,
         lba: u64,
@@ -484,10 +497,10 @@ impl Port {
         if end > self.sectors {
             return Err(AhciError::OutOfRange);
         }
-        let per_cmd = (AHCI_MAX_TRANSFER / ss).max(1);
+        let window = (AHCI_MAX_TRANSFER.min(self.bounce_len) / ss).max(1);
         let mut done = 0usize;
         while done < count {
-            let n = (count - done).min(per_cmd);
+            let n = (count - done).min(window);
             let cur = lba + done as u64;
             let chunk = n * ss;
             let command = if self.lba48 || cur >= 0x1000_0000 {
@@ -495,7 +508,7 @@ impl Port {
             } else {
                 ATA_READ_DMA
             };
-            let dma = unsafe { out.as_mut_ptr().add(done * ss) } as u64;
+            let dma = self.bounce_pa;
             let mut attempt = 0u32;
             loop {
                 match self.issue(command, cur, n as u16, false, dma, chunk) {
@@ -513,6 +526,13 @@ impl Port {
                     }
                 }
             }
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.bounce_pa as *const u8,
+                    out.as_mut_ptr().add(done * ss),
+                    chunk,
+                );
+            }
             done += n;
         }
         Ok(())
@@ -524,9 +544,9 @@ impl Port {
     }
 
     /// Write a sector run from the caller's buffer, one command per
-    /// [`AHCI_MAX_TRANSFER`] window.  There is no cache flush here: FFS2's
-    /// commit protocol owns the data/metadata/superblock barriers and calls
-    /// `flush_port` at each one.
+    /// [`AHCI_MAX_TRANSFER`] window, staged through the port bounce window.
+    /// There is no cache flush here: FFS2's commit protocol owns the
+    /// data/metadata/superblock barriers and calls `flush_port` at each one.
     pub fn write_sectors_from(
         &self,
         lba: u64,
@@ -546,10 +566,10 @@ impl Port {
         if end > self.sectors {
             return Err(AhciError::OutOfRange);
         }
-        let per_cmd = (AHCI_MAX_TRANSFER / ss).max(1);
+        let window = (AHCI_MAX_TRANSFER.min(self.bounce_len) / ss).max(1);
         let mut done = 0usize;
         while done < count {
-            let n = (count - done).min(per_cmd);
+            let n = (count - done).min(window);
             let cur = lba + done as u64;
             let chunk = n * ss;
             let command = if self.lba48 || cur >= 0x1000_0000 {
@@ -557,7 +577,14 @@ impl Port {
             } else {
                 ATA_WRITE_DMA
             };
-            let dma = unsafe { data.as_ptr().add(done * ss) } as u64;
+            let dma = self.bounce_pa;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    data.as_ptr().add(done * ss),
+                    self.bounce_pa as *mut u8,
+                    chunk,
+                );
+            }
             let mut attempt = 0u32;
             loop {
                 match self.issue(command, cur, n as u16, true, dma, chunk) {
@@ -868,6 +895,8 @@ impl Port {
             clb_pa: 0,
             ct_pa: 0,
             dma_pa: 0,
+            bounce_pa: 0,
+            bounce_len: 0,
             model: [0; 41],
             serial: [0; 21],
             sectors: 0,
@@ -945,6 +974,20 @@ impl Port {
         p.clb_pa = clb_pa;
         p.ct_pa = ct_pa;
         p.dma_pa = dma_pa;
+        // Prefer a 64 KiB contiguous window; fall back to the single page.
+        let big = pmm::alloc_contig(BOUNCE_PAGES).unwrap_or(0);
+        let big_ok = big != 0 && (s64 || big < 0x1_0000_0000);
+        if big_ok {
+            p.bounce_pa = big;
+            p.bounce_len = BOUNCE_BYTES;
+        } else {
+            if big != 0 {
+                // Cannot be addressed by a 32-bit HBA; hand it back.
+                pmm::free_pages(big, BOUNCE_PAGES);
+            }
+            p.bounce_pa = dma_pa;
+            p.bounce_len = vmm::PAGE_SIZE as usize;
+        }
 
         p.wr(PX_CLB, clb_pa as u32);
         p.wr(PX_CLBU, if s64 { (clb_pa >> 32) as u32 } else { 0 });

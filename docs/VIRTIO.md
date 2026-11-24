@@ -198,9 +198,15 @@ vd0:1 /mnt/vd` mounts it.  No separate `virtio` shell command was added.
 
 `VIRTIO_BLK_F_FLUSH` is negotiated; `sync` reaches a real flush request.  If a
 device does not offer the feature, `flush` returns success because there is no
-cache command to send (AHCI behaves the same in this block layer).  A device
-that offers `VIRTIO_BLK_F_RO` is registered read-only and writes are rejected
-with `BlockError::ReadOnly` before a request is built.
+cache command to send.  A device that offers `VIRTIO_BLK_F_RO` is registered
+read-only and writes are rejected with `BlockError::ReadOnly` before a request
+is built.
+
+A virtio-blk write is *not* followed by an implicit flush: `flush()` is the
+block layer's only barrier primitive, and FFS2 calls it at its data, metadata
+and superblock phases.  ATA PIO, AHCI (`FLUSH CACHE EXT`) and NVMe (`FLUSH`)
+implement the same split; before that split each driver flushed per transfer
+(virtio-blk already did not), and AHCI's `flush()` silently did nothing.
 
 ## 6. virtio-net
 

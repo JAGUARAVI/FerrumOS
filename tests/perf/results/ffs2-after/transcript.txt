@@ -1,0 +1,34 @@
+===== linux/w1 ===== wall_ms=17511
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w1 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+FFS2PERF w1 bytes=1 n=50 total_cyc=26566455920 per_cyc=531329118
+linux: pid 2 exited (0)
+ferrum:/# 
+===== linux/w2k ===== wall_ms=35758
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w2k 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+ffs2: slow commit gen=111 seq=110 +meta=6 -freed=6 free=24081 ms=259
+FFS2PERF w2k bytes=2048 n=50 total_cyc=83518680486 per_cyc=1670373609
+linux: pid 2 exited (0)
+ferrum:/# 
+===== linux/w64k ===== wall_ms=39259
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w64k 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+ffs2: slow commit gen=119 seq=118 +meta=6 -freed=6 free=24010 ms=295
+FFS2PERF w64k bytes=65536 n=20 total_cyc=87941053232 per_cyc=4397052661
+linux: pid 2 exited (0)
+ferrum:/# 
+===== native/nw64k ===== wall_ms=124587
+run /disk/bin/ffs2perf-native nw64k 1
+run: pid 2 started
+ffs2: slow commit gen=156 seq=155 +meta=6 -freed=7 free=23775 ms=370
+ffs2: slow commit gen=343 seq=342 +meta=6 -freed=6 free=23681 ms=302
+FFS2PERF-NATIVE nw64k bytes=65536 n=10 total_cyc=302535733314 per_cyc=30253573331
+run: pid 2 exited (0)
+ferrum:/# 

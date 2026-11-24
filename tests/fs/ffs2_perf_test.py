@@ -234,6 +234,12 @@ def main() -> int:
     ap.add_argument("--scale", type=int, default=1)
     ap.add_argument("--out", default=None)
     ap.add_argument("--image", default=None, help="reuse a built BIOS disk image")
+    ap.add_argument("--rows", default="w1,w2k,w64k,nw1,nw2k,nw64k",
+                    help="comma-separated row selection")
+    ap.add_argument("--workdir", default=None,
+                    help="scratch dir (default: $TEST_TMPDIR or /dev/shm)")
+    ap.add_argument("--save-image", default=None,
+                    help="copy the generated BIOS disk here for later --image runs")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
 
@@ -245,7 +251,10 @@ def main() -> int:
     outdir = args.out or os.path.join(ROOT, "tests", "perf", "results",
                                       f"ffs2-{args.tag}")
     os.makedirs(outdir, exist_ok=True)
-    work = tempfile.mkdtemp(prefix="ferrum-ffs2perf-work-")
+    base = args.workdir or os.environ.get("TEST_TMPDIR") or "/dev/shm"
+    if not os.path.isdir(base):
+        base = "/tmp"
+    work = tempfile.mkdtemp(prefix="ferrum-ffs2perf-work-", dir=base)
     rows = []
     notes = []
     failures = []
@@ -260,6 +269,10 @@ def main() -> int:
             linux_bin, native_bin = build_probes(work)
             disk, fs_img = build_image(work, linux_bin, native_bin)
         notes.append(f"disk: {disk}")
+        notes.append(f"scratch: {work}")
+        if args.save_image:
+            shutil.copyfile(disk, args.save_image)
+            notes.append(f"saved image: {args.save_image}")
 
         q = Qemu(disk)
         try:
@@ -332,11 +345,16 @@ def main() -> int:
                     failures.append(f"panic marker after {name}")
                 transcript.append(f"===== {name} ===== wall_ms={wall_ms:.0f}\n{out}")
 
+            want = [r.strip() for r in args.rows.split(",") if r.strip()]
             for row in ("w1", "w2k", "w64k"):
-                bench("linux", row,
-                      f"linux /disk/bin/ffs2perf /disk/linux-bench.bin {row}")
+                if row in want:
+                    bench("linux", row,
+                          f"linux /disk/bin/ffs2perf /disk/linux-bench.bin {row} "
+                          f"{args.scale}")
             for row in ("nw1", "nw2k", "nw64k"):
-                bench("native", row, f"run /disk/bin/ffs2perf-native {row}")
+                if row in want:
+                    bench("native", row,
+                          f"run /disk/bin/ffs2perf-native {row} {args.scale}")
 
             g1, s1 = stats()
             notes.append(f"end gen={g1} seq={s1} commits={s1 - s0}")

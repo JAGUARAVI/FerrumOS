@@ -1,0 +1,70 @@
+{
+  "tag": "after",
+  "tsc_mhz": 23035.0,
+  "rows": [
+    {
+      "abi": "linux",
+      "row": "w1",
+      "bytes": 1,
+      "n": 50,
+      "total_cyc": 26566455920,
+      "per_cyc": 531329118,
+      "commits": 52,
+      "wall_ms": 17510.804414749146,
+      "wall_ms_per_op": 350.2160882949829,
+      "wall_ms_per_commit": 336.7462387451759
+    },
+    {
+      "abi": "linux",
+      "row": "w2k",
+      "bytes": 2048,
+      "n": 50,
+      "total_cyc": 83518680486,
+      "per_cyc": 1670373609,
+      "commits": 51,
+      "wall_ms": 35757.58624076843,
+      "wall_ms_per_op": 715.1517248153687,
+      "wall_ms_per_commit": 701.1291419758517
+    },
+    {
+      "abi": "linux",
+      "row": "w64k",
+      "bytes": 65536,
+      "n": 20,
+      "total_cyc": 87941053232,
+      "per_cyc": 4397052661,
+      "commits": 21,
+      "wall_ms": 39258.98575782776,
+      "wall_ms_per_op": 1962.949287891388,
+      "wall_ms_per_commit": 1869.4755122775123
+    },
+    {
+      "abi": "native",
+      "row": "nw64k",
+      "bytes": 65536,
+      "n": 10,
+      "total_cyc": 302535733314,
+      "per_cyc": 30253573331,
+      "commits": 321,
+      "wall_ms": 124586.97819709778,
+      "wall_ms_per_op": 12458.697819709778,
+      "wall_ms_per_commit": 388.121427405289
+    }
+  ],
+  "notes": [
+    "disk: /dev/shm/ferrum-ffs2perf-work-t3kz80h2/disk.img",
+    "scratch: /dev/shm/ferrum-ffs2perf-work-t3kz80h2",
+    "saved image: /dev/shm/ab-after.img",
+    "tsc_mhz=23035.000",
+    "start gen=9 seq=8",
+    "end gen=454 seq=453 commits=445",
+    "host fsck: fsck.ffs2: clean"
+  ],
+  "failures": [],
+  "seq_deltas": {
+    "linux/w1": 52,
+    "linux/w2k": 51,
+    "linux/w64k": 21,
+    "native/nw64k": 321
+  }
+}

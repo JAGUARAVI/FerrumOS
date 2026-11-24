@@ -1,0 +1,89 @@
+===== linux/w1 ===== wall_ms=89047
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w1 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+ffs2: commit gen=10 seq=9 slot=1 +meta=6 -freed=6 free=24106 ms=48
+ffs2: commit gen=11 seq=10 slot=2 +meta=5 -freed=5 free=24106 ms=5
+ffs2: commit gen=12 seq=11 slot=3 +meta=5 -freed=5 free=24106 ms=19
+ffs2: commit gen=13 seq=12 slot=0 +meta=5 -freed=5 free=24106 ms=14
+ffs2: commit gen=14 seq=13 slot=1 +meta=5 -freed=5 free=24106 ms=0
+ffs2: commit gen=15 seq=14 slot=2 +meta=5 -freed=5 free=24106 ms=0
+ffs2: commit gen=16 seq=15 slot=3 +meta=5 -freed=5 free=24106 ms=38
+ffs2: commit gen=17 seq=16 slot=0 +meta=5 -freed=5 free=24106 ms=25
+ffs2: commit gen=18 seq=17 slot=1 +meta=5 -freed=5 free=24106 ms=118
+ffs2: commit gen=19 seq=18 slot=2 +meta=5 -freed=5 free=24106 ms=34
+ffs2: commit gen=20 seq=19 slot=3 +meta=5 -freed=5 free=24106 ms=87
+ffs2: commit gen=21 seq=20 slot=0 +meta=5 -freed=5 free=24106 ms=147
+ffs2: commit gen=22 seq=21 slot=1 +meta=5 -freed=5 free=24106 ms=1
+ffs2: commit gen=23 seq=22 slot=2 +meta=5 -freed=5 free=24106 ms=135
+ffs2: commit gen=24 seq=23 slot=3 +meta=5 -freed=5 free=24106 ms=182
+ffs2: commit gen=25 seq=24 slot=0 +meta=5 -freed=5 free=24106 ms=43
+ffs2: commit gen=26 seq=25 slot=1 +meta=5 -freed=5 free=24106 ms=24
+ffs2: commit gen=27 seq=26 slot=2 +meta=5 -freed=5 free=24106 ms=37
+ffs2: commit gen=28 seq=27 slot=3 +meta=5 -freed=5 free=24106 ms=5
+ffs2: commit gen=29 seq=28 slot=0 +meta=5 -freed=5 free=24106 ms=34
+ffs2: commit gen=30 seq=29 slot=1 +meta=5 -freed=5 free=24106 ms=94
+ffs2: commit gen=31 seq=30 slot=2 +meta=5 -freed=5 free=24106 ms=123
+ffs2: commit gen=32 seq=31 slot=3 +meta=5 -freed=5 free=24106 ms=54
+ffs2: commit gen=33 seq=32 slot=0 +meta=5 -freed=5 free=24106 ms=181
+ffs2: commit gen=34 seq=33 slot=1 +meta=5 -freed=5 free=24106 ms=259
+ffs2: commit gen=35 seq=34 slot=2 +meta=5 -freed=5 free=24106 ms=14
+ffs2: commit gen=36 seq=35 slot=3 +meta=5 -freed=5 free=24106 ms=44
+ffs2: commit gen=37 seq=36 slot=0 +meta=5 -freed=5 free=24106 ms=58
+ffs2: commit gen=38 seq=37 slot=1 +meta=5 -freed=5 free=24106 ms=49
+ffs2: commit gen=39 seq=38 slot=2 +meta=5 -freed=5 free=24106 ms=5
+ffs2: commit gen=40 seq=39 slot=3 +meta=5 -freed=5 free=24106 ms=75
+ffs2: commit gen=41 seq=40 slot=0 +meta=5 -freed=5 free=24106 ms=73
+ffs2: commit gen=42 seq=41 slot=1 +meta=5 -freed=5 free=24106 ms=5
+ffs2: commit gen=43 seq=42 slot=2 +meta=5 -freed=5 free=24106 ms=15
+ffs2: commit gen=44 seq=43 slot=3 +meta=5 -freed=5 free=24106 ms=13
+ffs2: commit gen=45 seq=44 slot=0 +meta=5 -freed=5 free=24106 ms=19
+ffs2: commit gen=46 seq=45 slot=1 +meta=5 -freed=5 free=24106 ms=1
+ffs2: commit gen=47 seq=46 slot=2 +meta=5 -freed=5 free=24106 ms=152
+ffs2: commit gen=48 seq=47 slot=3 +meta=5 -freed=5 free=24106 ms=14
+ffs2: commit gen=49 seq=48 slot=0 +meta=5 -freed=5 free=24106 ms=13
+ffs2: commit gen=50 seq=49 slot=1 +meta=5 -freed=5 free=24106 ms=81
+ffs2: commit gen=51 seq=50 slot=2 +meta=5 -freed=5 free=24106 ms=5
+ffs2: commit gen=52 seq=51 slot=3 +meta=5 -freed=5 free=24106 ms=83
+ffs2: commit gen=53 seq=52 slot=0 +meta=5 -freed=5 free=24106 ms=20
+ffs2: commit gen=54 seq=53 slot=1 +meta=5 -freed=5 free=24106 ms=34
+ffs2: commit gen=55 seq=54 slot=2 +meta=5 -freed=5 free=24106 ms=19
+ffs2: commit gen=56 seq=55 slot=3 +meta=5 -freed=5 free=24106 ms=38
+ffs2: commit gen=57 seq=56 slot=0 +meta=5 -freed=5 free=24106 ms=0
+ffs2: commit gen=58 seq=57 slot=1 +meta=5 -freed=5 free=24106 ms=0
+ffs2: commit gen=59 seq=58 slot=2 +meta=5 -freed=5 free=24106 ms=29
+ffs2: commit gen=60 seq=59 slot=3 +meta=5 -freed=5 free=24106 ms=29
+ffs2: commit gen=61 seq=60 slot=0 +meta=5 -freed=5 free=24106 ms=2
+FFS2PERF w1 bytes=1 n=50 total_cyc=159154045584 per_cyc=3183080911
+linux: pid 2 exited (0)
+ferrum:/# 
+===== linux/w64k ===== wall_ms=19275
+linux /disk/bin/ffs2perf /disk/linux-bench.bin w64k 1
+linux: build_stack enter argc=4 envc=0 argv0_len=18
+linux: build_stack exit sp=0x7fffffffed00
+linux: pid 2 started (/disk/bin/ffs2perf)
+ffs2: commit gen=62 seq=61 slot=1 +meta=5 -freed=5 free=24106 ms=10
+ffs2: commit gen=63 seq=62 slot=2 +meta=6 -freed=6 free=24090 ms=3
+ffs2: commit gen=64 seq=63 slot=3 +meta=6 -freed=6 free=24074 ms=3
+ffs2: commit gen=65 seq=64 slot=0 +meta=6 -freed=6 free=24058 ms=0
+ffs2: commit gen=66 seq=65 slot=1 +meta=6 -freed=6 free=24042 ms=25
+ffs2: commit gen=67 seq=66 slot=2 +meta=6 -freed=6 free=24026 ms=14
+ffs2: commit gen=68 seq=67 slot=3 +meta=6 -freed=6 free=24010 ms=4
+ffs2: commit gen=69 seq=68 slot=0 +meta=6 -freed=6 free=23994 ms=54
+ffs2: commit gen=70 seq=69 slot=1 +meta=6 -freed=6 free=23978 ms=0
+ffs2: commit gen=71 seq=70 slot=2 +meta=6 -freed=6 free=23962 ms=0
+ffs2: commit gen=72 seq=71 slot=3 +meta=6 -freed=6 free=23946 ms=0
+ffs2: commit gen=73 seq=72 slot=0 +meta=6 -freed=6 free=23930 ms=25
+ffs2: commit gen=74 seq=73 slot=1 +meta=6 -freed=6 free=23914 ms=5
+ffs2: commit gen=75 seq=74 slot=2 +meta=6 -freed=6 free=23898 ms=10
+ffs2: commit gen=76 seq=75 slot=3 +meta=6 -freed=6 free=23882 ms=5
+ffs2: commit gen=77 seq=76 slot=0 +meta=6 -freed=6 free=23866 ms=0
+ffs2: commit gen=78 seq=77 slot=1 +meta=6 -freed=6 free=23850 ms=0
+ffs2: commit gen=79 seq=78 slot=2 +meta=6 -freed=6 free=23834 ms=43
+ffs2: commit gen=80 seq=79 slot=3 +meta=6 -freed=6 free=23818 ms=39
+ffs2: commit gen=81 seq=80 slot=0 +meta=6 -freed=6 free=23802 ms=23
+ffs2: commit gen=82 seq=81 slot=1 +meta=6 -freed=6 free=23786 ms=22
+FFS2PERF w64k bytes=65536 n=20 total_cyc=44074511406 per_cyc=2203725570
+linux: pid 2 exited (0)
+ferrum:/# 

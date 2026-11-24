@@ -365,22 +365,12 @@ impl Device {
                     .map_err(map_virtio_blk_error)
             }
             DeviceKind::Nvme => {
-                // One NVMe command for the whole contiguous run instead of one
-                // command (and one Vec) per 512-byte sector.  A kernel buffer
-                // is identity-mapped, so the driver can use it as the PRP
-                // source directly; a misaligned caller still gets an aligned
-                // bounce buffer, but only one per extent.
-                let ptr = out.as_ptr() as u64;
-                if ptr & 3 == 0 {
-                    crate::nvme::read_sectors(lba, count, &mut out[..bytes])
-                        .map_err(|_| BlockError::Io)
-                } else {
-                    let mut raw = alloc::vec![0u8; bytes + 64];
-                    let tmp = aligned_sector(&mut raw, bytes).ok_or(BlockError::Io)?;
-                    crate::nvme::read_sectors(lba, count, tmp).map_err(|_| BlockError::Io)?;
-                    out[..bytes].copy_from_slice(tmp);
-                    Ok(())
-                }
+                // One NVMe command per contiguous run (bounded by MDTS and the
+                // driver's DMA window) instead of one command and one Vec per
+                // 512-byte sector.  The driver stages the transfer through its
+                // own DMA window, so no per-sector allocation happens here.
+                crate::nvme::read_sectors(lba, count, &mut out[..bytes])
+                    .map_err(|_| BlockError::Io)
             }
             _ => {
                 let mut pos = 0usize;
@@ -440,17 +430,8 @@ impl Device {
                     .map_err(map_virtio_blk_error)
             }
             DeviceKind::Nvme => {
-                let ptr = data.as_ptr() as u64;
-                if ptr & 3 == 0 {
-                    crate::nvme::write_sectors(lba, count, &data[..bytes])
-                        .map_err(|_| BlockError::Io)
-                } else {
-                    let mut raw = alloc::vec![0u8; bytes + 64];
-                    let tmp = aligned_sector(&mut raw, bytes).ok_or(BlockError::Io)?;
-                    tmp.copy_from_slice(&data[..bytes]);
-                    crate::nvme::write_sectors(lba, count, tmp)
-                        .map_err(|_| BlockError::Io)
-                }
+                crate::nvme::write_sectors(lba, count, &data[..bytes])
+                    .map_err(|_| BlockError::Io)
             }
             _ => {
                 let mut pos = 0usize;

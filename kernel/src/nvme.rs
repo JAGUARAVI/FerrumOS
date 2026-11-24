@@ -31,6 +31,11 @@ const ADMIN_QID: u16 = 0;
 const IO_QID: u16 = 1;
 const DEFAULT_QUEUE_DEPTH: u16 = 16;
 const MAX_IO_BYTES: usize = 1024 * 1024;
+/// DMA bounce window for caller buffers.  Kernel stacks are mapped in the high
+/// half, so a caller's virtual address is not always a physical address and
+/// must never be handed to the controller as a PRP.
+const BOUNCE_BYTES: usize = 64 * 1024;
+const BOUNCE_PAGES: usize = BOUNCE_BYTES / 4096;
 const IO_TIMEOUT_MS: u32 = 10_000;
 
 // Controller registers (BAR0 offsets).
@@ -355,6 +360,9 @@ struct Nvme {
     max_io_bytes: u32,
     identify_phys: u64,
     prp_list_phys: u64,
+    /// DMA bounce window for caller buffers (see [`read_sectors`]).
+    bounce_pa: u64,
+    bounce_bytes: usize,
     model: [u8; 40],
     model_len: usize,
     serial: [u8; 20],
@@ -395,6 +403,8 @@ impl Nvme {
             max_io_bytes: 0,
             identify_phys: 0,
             prp_list_phys: 0,
+            bounce_pa: 0,
+            bounce_bytes: 0,
             model: [0; 40],
             model_len: 0,
             serial: [0; 20],
@@ -561,6 +571,18 @@ impl Nvme {
 
         self.identify_phys = pmm::alloc_zeroed_page().ok_or(NvmeError::NoMemory)?;
         self.prp_list_phys = pmm::alloc_zeroed_page().ok_or(NvmeError::NoMemory)?;
+        // Caller buffers are virtual addresses (kernel stacks are high-half
+        // mapped), so every transfer is staged through this DMA window.  A
+        // 64 KiB contiguous run keeps one command per 128 sectors; fall back
+        // to one page when the PMM cannot provide it.
+        let big = pmm::alloc_contig(BOUNCE_PAGES).unwrap_or(0);
+        if big != 0 {
+            self.bounce_pa = big;
+            self.bounce_bytes = BOUNCE_BYTES;
+        } else {
+            self.bounce_pa = pmm::alloc_zeroed_page().ok_or(NvmeError::NoMemory)?;
+            self.bounce_bytes = PAGE as usize;
+        }
 
         self.reg_write32(
             REG_AQA,
@@ -1409,22 +1431,27 @@ pub fn write_sector(lba: u64, data: &[u8]) -> Result<(), NvmeError> {
 }
 
 /// Read a contiguous sector run with one command per controller transfer
-/// (`max_io_bytes`, bounded by MDTS), not one command per 512-byte sector.
-/// The caller's buffer is used as the PRP source, so a 4 KiB FFS2 block is a
-/// single read command with no bounce allocation.
+/// (`max_io_bytes`, bounded by MDTS and the bounce window), not one command per
+/// 512-byte sector.  The transfer is staged through the controller's DMA
+/// bounce window because a caller's pointer is a virtual address.
 pub fn read_sectors(lba: u64, count: u32, out: &mut [u8]) -> Result<(), NvmeError> {
     with_dev(|d| {
         let ss = d.lba_size.max(1) as u64;
-        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000) as u32;
+        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000);
+        let win = cap.min((d.bounce_bytes as u64 / ss).max(1)) as u32;
         let mut done = 0u32;
         while done < count {
-            let n = (count - done).min(cap);
+            let n = (count - done).min(win);
             let pos = done as usize * ss as usize;
             let end = pos + n as usize * ss as usize;
-            if end > out.len() {
+            if end > out.len() || d.bounce_pa == 0 {
                 return Err(NvmeError::BadRequest);
             }
-            unsafe { d.read(lba + done as u64, n, &mut out[pos..end])? };
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(d.bounce_pa as *mut u8, n as usize * ss as usize)
+            };
+            unsafe { d.read(lba + done as u64, n, dst)? };
+            out[pos..end].copy_from_slice(dst);
             done += n;
         }
         Ok(())
@@ -1437,16 +1464,21 @@ pub fn read_sectors(lba: u64, count: u32, out: &mut [u8]) -> Result<(), NvmeErro
 pub fn write_sectors(lba: u64, count: u32, data: &[u8]) -> Result<(), NvmeError> {
     with_dev(|d| {
         let ss = d.lba_size.max(1) as u64;
-        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000) as u32;
+        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000);
+        let win = cap.min((d.bounce_bytes as u64 / ss).max(1)) as u32;
         let mut done = 0u32;
         while done < count {
-            let n = (count - done).min(cap);
+            let n = (count - done).min(win);
             let pos = done as usize * ss as usize;
             let end = pos + n as usize * ss as usize;
-            if end > data.len() {
+            if end > data.len() || d.bounce_pa == 0 {
                 return Err(NvmeError::BadRequest);
             }
-            unsafe { d.write(lba + done as u64, n, &data[pos..end])? };
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(d.bounce_pa as *mut u8, n as usize * ss as usize)
+            };
+            dst.copy_from_slice(&data[pos..end]);
+            unsafe { d.write(lba + done as u64, n, dst)? };
             done += n;
         }
         Ok(())

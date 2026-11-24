@@ -562,3 +562,118 @@ they do.
   still missing because QEMU cannot provide it.
 * **Initrd is searched linearly** in the VFS (linked-list children), which is
   irrelevant at 14 nodes and would not scale.
+
+## Storage: FFS2 commit and block write path (measured 2026-11-24)
+
+Environment: QEMU TCG, no `/dev/kvm`, 4 host cores shared with other build and
+test streams (load average 10-21 during these runs), FFS2 image on `/dev/shm`.
+The guest's `rdtsc` counts host time, and the kernel's PIT-calibrated TSC
+frequency is not trustworthy under TCG, so **cycles/op from the guest are the
+comparison metric**; host wall-clock is reported only to show the noise. Every
+number below comes from `tests/fs/ffs2_perf_test.py`, which builds a private
+96 MiB FFS2 image, injects a static glibc Linux-ABI probe and a freestanding
+native probe, runs each timed row as its own guest command, and checks
+`fsck.ffs2 --check` on the extracted partition afterwards.
+
+### What was charged per commit
+
+A commit is `write data blocks / flush / write metadata nodes / flush / write
+superblock pair / flush`.  Before this change every one of those 4 KiB block
+transfers *also* flushed the device cache, and NVMe issued one `FLUSH` command
+per 512-byte sector:
+
+* `ata.rs` flushed after every `write_sectors` call (one per 4 KiB block);
+* `ahci.rs` issued `FLUSH CACHE EXT` after every DMA write **and**
+  `block::Device::flush()` returned `Ok(())` without issuing anything, so the
+  FFS2 metadata/commit barrier was a no-op on AHCI;
+* `nvme.rs` called `FLUSH` after every `write` command, and the block layer
+  issued one NVMe command plus one `alloc::vec!` per 512-byte sector;
+* `ffs2_rw/commit.rs` printed `ffs2: commit gen=... ms=...` on every commit.
+  At 115200 baud that line costs about 7 ms, i.e. a large fraction of the
+  latency it reports.
+
+A temporary phase-instrumented build (not committed) attributed a commit on
+this image to 8 block writes (32 KiB of metadata + the superblock pair), 2
+block reads and 3 flushes; the tree-building code itself was a small fraction
+next to the device transfers.  A 4 KiB ATA PIO write costs ~12 ms on the idle
+host and 0.16G guest cycles under load, so the per-block flush was pure
+overhead on top of an already PIO-bound path.
+
+### Before/after
+
+Workloads: `w1` = one `write(2)` of 1 byte (the inode is inline, so this is a
+pure metadata commit), `w64k` = one `write(2)` of 64 KiB (one transaction, 16
+data blocks), `nw64k` = one **native** `write(2)` of 64 KiB, which the native
+dispatch copies in 2048-byte chunks (32 transactions).
+
+Three interleaved rounds on the same two prebuilt disk images (baseline
+`e86a641f` vs this work), guest rdtsc cycles per operation:
+
+| row | baseline (3 rounds) | after (3 rounds) | median ratio |
+|---|---|---|---|
+| `w1` (1 commit) | 3183M, 2725M, 2328M (median 2725M) | 728M, 1728M, 1077M (median 1077M) | **2.53x faster** |
+| `w64k` (1 commit) | 2204M, 3990M, 2500M (median 2500M) | 1780M, 3358M, 1720M (median 1780M) | **1.40x faster** |
+
+The direction was consistent in every round (after < baseline for both rows);
+the spread is host contention, not measurement error in the harness.  In the
+same session, the 32-transaction native row went from 84.5G to 30.3G cycles
+per 64 KiB write (2.79x), with the commit count unchanged at 32.1 per write and
+the per-commit host time dropping from 1064 ms to 388 ms.
+
+Reproduce:
+
+```sh
+python3 tests/fs/ffs2_perf_test.py --tag after --save-image /dev/shm/ab-after.img \
+    --rows w1,w2k,w64k,nw64k
+python3 tests/fs/ffs2_perf_test.py --tag base-b --image /dev/shm/ab-base.img \
+    --rows w1,w64k
+```
+
+Each probe prints `FFS2PERF[-(NATIVE)] <row> bytes=.. n=.. total_cyc=.. per_cyc=..`
+and the harness records the superblock sequence delta as the commit count, so
+"one commit per 64 KiB write" and "32 commits per native 64 KiB write" are
+measured, not assumed.
+
+### A trap found on the way: DMA from a kernel virtual address
+
+The first version of the multi-sector AHCI/NVMe change handed the caller's
+buffer to the HBA as the PRDT/PRP address, on the assumption that kernel
+memory is identity-mapped.  That is true for the heap (and for the boot
+stack), but **per-task kernel stacks are mapped in the high half**
+(`vmm::map_kstack`), and the FFS2 core reads and writes B-tree nodes through
+stack `Block` temporaries (`ffs2/core/src/btree.rs:42,410`,
+`volume.rs:127,155,232`).  Mounting a second FFS2 volume from the shell
+therefore read metadata into a bogus physical address and failed with
+`Corrupt`, while the same mount at boot succeeded.
+
+Both drivers now stage every transfer through a 64 KiB DMA bounce window
+(`AHCI` per port, `NVMe` per controller, falling back to one page), which is
+what `virtio_blk` has always done.  A caller's virtual address is never given
+to a device.  The cost is one `memcpy` per command window, which is noise next
+to the command itself; the multi-sector win (1 command per 64 KiB instead of
+1 per sector) is unchanged.
+
+### Gaps (exact blockers)
+
+* **The native 64 KiB write is still 32 commits.**  The 2048-byte copy loop is
+  `syscall.rs` `file_write` (`raw: [MaybeUninit<u8>; 2048]`), and the single
+  commit trigger is `Fs2::with_writer` in `kernel/src/ffs2.rs`.  Neither file
+  is in this stream's scope.  Batching at the mount layer alone cannot be
+  crash-safe here: `close()` does not sync, `SYS_SHUTDOWN` calls
+  `acpi::poweroff()` directly, and a deferred tail would be lost on poweroff
+  and on the existing `ffs2_rw`/`largefile` write-then-shutdown scenarios.
+  The safe sequence is: raise the native chunk to 64 KiB (or add a dirty-range
+  `writev`-style API in `mount.rs`), then make `fsync`/`close`/`poweroff`
+  flush.  Measured cost of not doing it: 32.1 commits/op, 30.3G cycles vs
+  0.44G for the same 64 KiB written as one transaction in this build.
+* **ATA PIO is the per-block floor.**  ~12 ms per 4 KiB block on an idle host
+  (8 sectors x 256 `outsw` + per-sector status polling).  Bus-master IDE DMA is
+  the fix; it is a new driver path (PRD table, BMIDE registers), not a tweak.
+* **Derived trees are rebuilt every commit** (checksum/free/refcount/root), so
+  commit I/O grows with allocated blocks.  Path-copying the packed checksum
+  tree (32 blocks per item, 16-byte keys) is the next structural step; it
+  needs the same COW-node accounting and an fsck/fixture round trip.
+* **AHCI/NVMe are untested on real hardware here.**  The QEMU evidence is
+  `make test-fs` (AHCI/NVMe FAT32 mounts), `make test-4kn`, `make test-ffs2`,
+  and the driver suites in `tests/nvme/` and `tests/ahci/`; no physical SATA or
+  NVMe device was exercised.

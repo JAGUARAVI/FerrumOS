@@ -46,6 +46,11 @@ fn report(name: &[u8], len: usize, n: usize, cycles: u64) {
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let path: &[u8] = b"/disk/ffs2perf-native.bin";
     let only = unsafe { argv_get(argc, argv, 1) }.unwrap_or(b"all");
+    let scale = unsafe { argv_get(argc, argv, 2) }
+        .and_then(|s| core::str::from_utf8(s).ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
     let buf = unsafe { &mut *core::ptr::addr_of_mut!(BUF) };
     let mut i = 0usize;
     while i < BIG {
@@ -55,9 +60,9 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
     let _ = unlink(path);
 
     for &(name, len, n) in &[
-        (&b"nw1"[..], 1usize, 30usize),
-        (&b"nw2k"[..], MID, 30),
-        (&b"nw64k"[..], BIG, 10),
+        (&b"nw1"[..], 1usize, 30 * scale),
+        (&b"nw2k"[..], MID, 30 * scale),
+        (&b"nw64k"[..], BIG, 10 * scale),
     ] {
         if only != b"all" && only != name {
             continue;
