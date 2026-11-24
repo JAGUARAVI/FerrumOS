@@ -54,7 +54,7 @@ Core utilities:
 | Program | Behavior |
 |---|---|
 | `sh` | native POSIX-style shell; see [SHELL.md](SHELL.md) |
-| `cat`, `head`, `tail`, `wc`, `grep` | file filters; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
+| `cat`, `head`, `tail`, `wc`, `grep`, `ls` | file filters; `ls [-a] [-l] [path...]` lists the native 32-entry readdir window; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
 | `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
 | `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, hostname, uptime/task count, environment, initrd/argv demos |
 | `df`, `free`, `ps` | mounts/free space, physical-memory accounting, task list |

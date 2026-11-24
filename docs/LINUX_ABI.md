@@ -358,6 +358,18 @@ id, VFS node, offset, file-status flags, refcount); they never allocate. Descrip
 (`CLOEXEC`) are per entry; offset and status flags live in the description. The table lock is held
 only for bookkeeping, never across blocking I/O.
 
+`O_PATH` (`0o10000000`, tracked as `fdtable::O_PATH` in the shared file-status word) is a path
+descriptor for an existing regular file or directory. `open`/`openat` and `openat2` accept it;
+`O_NOFOLLOW|O_PATH` opens the symlink node itself instead of returning `ELOOP`, and an `O_PATH`
+directory descriptor is a valid `openat` dirfd. The open skips read/write/truncate access checks,
+while `read`/`write`/`pread64`/`pwrite64`, file `mmap`, `fchmod` and `fchown` on the description
+return `EBADF`. In `openat2`, `O_TMPFILE` is recognized only as the full
+`__O_TMPFILE|O_DIRECTORY` combination (`0x410000`), so `O_PATH|O_DIRECTORY` (`0x210000`) is a
+valid directory path open; `O_TMPFILE` and `O_DIRECT` remain `EOPNOTSUPP`, and a bare
+`__O_TMPFILE` bit is `EINVAL`. Limits: this names a VFS node, not Linux's full `struct path`;
+`readlinkat` with an empty path/`AT_EMPTY_PATH` is not implemented, so an `O_PATH` descriptor on
+a symlink is limited to `fstat` metadata, and `O_PATH|O_CREAT` is not separately rejected.
+
 `dup`, `dup2`, `dup3`, `fcntl` (`F_DUPFD`, `F_DUPFD_CLOEXEC`, `F_GETFD`, `F_SETFD`, `F_GETFL`,
 `F_SETFL`, `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_ADD_SEALS`, `F_GET_SEALS`), `close_range` (including
 `CLOSE_RANGE_CLOEXEC`), `RLIMIT_NOFILE` via `getrlimit`/`setrlimit`/`prlimit64`, and `CLONE_FILES`
@@ -377,7 +389,8 @@ destination table locks are never nested.
 
 Evidence: `kernel/src/fdtable.rs:35-60, 278-320`, `tests/linux/fdtable.c`
 (`FD-OPEN-OK 200`, `FD-RLIMIT-OK soft=1024 hard=65536`, `FD-THREAD-OK`),
-`tests/security/security_test.py`, `tests/linux/modern_probe.c` (`PIDFD-GETFD-OK`).
+`tests/security/security_test.py`, `tests/linux/modern_probe.c` (`PIDFD-GETFD-OK`; `O_PATH`
+regular/dir/openat2 checks with `OPENAT2-OK`/`MODERN-OK`), `make test-linux`.
 
 ## 5. Inter-process communication
 
@@ -391,9 +404,11 @@ segments and up to 200 passed descriptors per message (the compiled limits in
 its data and `SCM_RIGHTS` descriptors together so datagram and seqpacket message boundaries survive;
 stream sockets consume from the front of the same queue. `SCM_RIGHTS`,
 `SO_PEERCRED`, `SO_PASSCRED` and `SCM_CREDENTIALS` are implemented; a peer that closes the last
-descriptor frees the endpoint and drops descriptors still queued in its messages. Blocking
-sends/receives sleep with a 60 s bound and are woken by the peer; nonblocking operations return
-`EAGAIN`.
+descriptor frees the endpoint and drops descriptors still queued in its messages. After a connected
+peer closes, stream/seqpacket `send`/`sendmsg` returns `EPIPE`, datagram returns `ECONNREFUSED`, and
+a never-connected stream send returns `ENOTCONN`, matching host Linux (`test_peer_close` in
+`tests/linux/ipc.c`). Blocking sends/receives sleep with a 60 s bound and are woken by the peer;
+nonblocking operations return `EAGAIN`.
 
 ### 5.2 memfd and shared memory objects
 
@@ -417,6 +432,10 @@ reports one event per readiness transition, `EPOLLONESHOT` disarms until `EPOLL_
 and accepts but ignores the signal mask. `eventfd` supports the semaphore mode. `timerfd` supports
 one-shot and interval timers with absolute/relative time; expiration counts are readable. `signalfd`
 is described in §3.3. All of these are pollable, and a closed descriptor is `EBADF` in `epoll_ctl`.
+The fixed eventfd/timerfd/epoll tables (8/8/32) are not yet safe to reuse while
+an epoll object still watches a raw descriptor number; slot reclamation is
+deferred until epoll holds open-file-description references.  No reuse is
+claimed.
 
 ### 5.4 System V IPC
 
@@ -851,8 +870,9 @@ Ordered by what blocks real applications first. None of these is a Linux parity 
    `SCM_PIDFD` or credential namespace mapping.
 7. **Filesystem metadata.** xattrs and POSIX ACLs are FFS2-only; the syscall layer caps names at
    255 B and values at 2048 B; FAT32/memfs have no xattr backend. No quotas, file
-   handles/exportfs, fanotify, dnotify or `O_PATH`/`O_TMPFILE`/`O_DIRECT`. `statx` has no
-   btime/mount-id/DIO-alignment attributes. `truncate`/`creat` and `mknod` exist, but `mknod`
+   handles/exportfs, fanotify or dnotify; `O_PATH` is bounded as described in §4, and
+   `O_TMPFILE`/`O_DIRECT` are not supported. `statx` has no btime/mount-id/DIO-alignment
+   attributes. `truncate`/`creat` and `mknod` exist, but `mknod`
    only creates regular files (no device/FIFO/socket inodes).
 8. **Networking.** IPv4 is the primary external family; IPv6 has loopback,
    link-local NDP/SLAAC and a bounded external slirp path, but no DHCPv6/MLD/AAAA/dual-stack.

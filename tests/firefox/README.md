@@ -41,14 +41,24 @@ so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 
 Page-cache build (2026-11-24, kernel 7c3b4c58): `--stage headless --timeout 600` **PASSED** on BIOS — Firefox printed `*** You are running in headless mode.`, exited 0, and wrote `/disk/ff-blank.png` (1366x768, 5,763 bytes, sha256 `6d46b98e...`); the host NSS query read 120 trusted roots from the guest profile.  No `gfxtest`/`EOPNOTSUPP` line appeared.  This is about:blank only; no real page/window/network/Zen claim.
 
-The `page` stage on the same image rendered the local three-colour fixture as a
-1366x768 PNG (13,480 bytes, sha256 `3c99cae9...`, 8.6% non-background,
-red/green/blue 2.75/2.75/2.75%), but the shell did not return after the
-screenshot: the kernel logged `linux: sendmsg FAIL fd=60 data=112 fds=0
-ctrl=0x0 -> -107` (AF_UNIX ENOTCONN) and Firefox logged a Chromium pipe error.
-The harness screenshot check reports PASS while its `shell after page` result is
-false.  The page pixels are real; a clean page-stage exit and content-process
-IPC after the screenshot are still open.
+The `page` stage on the page-cache-only image rendered the local three-colour
+fixture (1366x768, 13,480 bytes, sha256 `3c99cae9...`, 8.6% non-background,
+red/green/blue 2.75/2.75/2.75%) but did not return: the kernel logged an AF_UNIX
+`sendmsg` ENOTCONN and Firefox a Chromium pipe error.  That is the T9 history.
+
+On the combined page-cache+FFS2 kernel (`5ca08cfe`) the same page stage
+**PASSED**: the same 1366x768/13,480-byte page PNG, shell prompt returned,
+`linux: pid 2 exited (0)`, and the NSS query read 120 roots.  Two AF_UNIX
+`sendmsg` ENOTCONN/Chromium pipe warnings remained in that log but did not
+block exit.
+
+After the AF_UNIX peer-close errno fix (`3d41e1e9`) the page stage was rerun on
+a fresh 2 GiB image: **RESULT: PASS**, same PNG/sha256, exit 0 and shell
+returned.  The old warnings collapsed to one non-fatal
+`linux: sendmsg FAIL fd=57 data=112 fds=0 ctrl=0x0 -> -32` (EPIPE), and the
+Chromium pipe error is gone.  This is still a local fixture screenshot, not a
+window, network page or Firefox/Zen parity claim.  Proof artifacts are in
+`evidence-2026-11-24/` (`page-local-epipe.log/.json`).
 
 Earlier measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA

@@ -301,7 +301,9 @@ cannot silently fall back to Linux syscalls.
 
 `wl_surface` supports attach offsets, `damage_buffer`, `frame`, opaque and
 input regions, buffer scale and the normal commit lifecycle. There is no
-`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane.
+`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane; the
+compositor draws a software arrow (or a client `set_cursor` surface) into the
+CPU scanout.
 
 `xdg_popup` placement uses copied positioner rules: anchor rect, anchor,
 gravity, offset, flip and slide constraints, explicit grab, inside-press
@@ -360,8 +362,8 @@ The compositor opens `/dev/dri/card0` and uses raw DRM UAPI ioctls:
 connector's preferred mode, creates one 32-bpp XRGB8888 dumb buffer at that
 mode, maps it, binds it to the CRTC, and paints the whole scene into it on the
 CPU. `DIRTYFB` is synchronous; there is no page-flip event, ADD_FB object
-layer, GEM handle path in the compositor, DRM master/auth/lease, cursor plane,
-overlay plane or hotplug.
+layer, GEM handle path in the compositor, DRM master/auth/lease, hardware cursor/overlay
+plane or hotplug; the compositor cursor is software.
 
 Composition is 32-bit integer alpha blending for ARGB and opaque copy for
 XRGB; client buffers are never scanned out directly. Shadows and glows are
@@ -498,4 +500,4 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   part of this desktop; see [COMPAT.md](COMPAT.md).
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

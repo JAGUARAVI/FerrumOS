@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1fd0000` and `__kernel_end` `0x1f50000` (12,518,656 bytes). Do not
+  `0x1fd1000` and `__kernel_end` `0x1f51000` (12,522,752 bytes). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -229,13 +229,15 @@ The user's explicit steering for this repository:
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
   read ok); the old PIO stall is gone. A page-cache build passed the headless
   about:blank stage on BIOS: 1366x768 blank PNG, exit 0, 120 NSS roots, and no
-  `gfxtest`/EOPNOTSUPP line. The page stage rendered a 1366x768 three-colour
-  local fixture (8.6% non-background), but the shell did not return: the log
-  shows an AF_UNIX `sendmsg` ENOTCONN and a Chromium pipe error. That is real
-  page pixels, not a window or render-parity claim. The 1200 s pre-page-cache
+  `gfxtest`/EOPNOTSUPP line. The combined page-cache+FFS2 build then passed the
+  local three-colour page stage: 1366x768, 8.6% non-background, exit 0, shell
+  returned, 120 NSS roots. Two AF_UNIX `sendmsg` ENOTCONN/Chromium pipe
+  warnings remain but did not block exit. That is real page pixels, not a
+  window or network/render-parity claim. The 1200 s pre-page-cache
   page command still timed out in FFS2 commit/refcount work; a 180 s run never
   reached userspace. No window/network-page or render-parity claim. See
-  `docs/COMPAT.md` and `tests/firefox/README.md`.
+  `docs/COMPAT.md`, `tests/firefox/README.md` and
+  `tests/firefox/evidence-2026-11-24/`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
@@ -342,7 +344,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1fd0000 in this worktree). Check `nm` after drivers and keep large
+  0x1fd1000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`

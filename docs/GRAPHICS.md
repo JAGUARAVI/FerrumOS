@@ -76,8 +76,8 @@ A legacy-only device is not driven through an I/O BAR.
 * The mode comes from `GET_DISPLAY_INFO`; when that fails the driver falls
   back to 1024x768 with scanout disabled. One virtual connector (`0x30`),
   encoder (`0x20`) and CRTC (`0x10`) are advertised as a single preferred
-  60 Hz mode. There are no multiple CRTCs/connectors, cursor plane, atomic
-  modeset or vblank events.
+  60 Hz mode. There are no multiple CRTCs/connectors, hardware cursor plane, atomic
+  modeset or vblank events; the compositor draws a software cursor overlay.
 * The device is optional. Without it `/dev/dri/card0` and
   `/dev/dri/renderD128` do not exist and the firmware console path is
   unchanged.
@@ -286,12 +286,20 @@ Evidence: `user/wayland/drm.rs`, `user/wayland/compositor.rs`,
 ## Screenshot evidence
 
 All captures are real QEMU framebuffer/QMP captures from automated gates, not
-mock-ups. Committed frames live under `docs/` as `screenshot.png` (BIOS boot
-console), `screenshot-gui.png` / `screenshot-gui-bios.png` (legacy desktop),
-`screenshot-desktop.png`, `screenshot-desktop-about.png`,
-`screenshot-desktop-maximize.png` (native desktop/compositor) and
+mock-ups.  The dated 2026-11-24 gallery (32 PNGs with `SHA256SUMS`, rebuilt
+from main `49ddb5f6`) is in
+[`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/);
+see [`tests/screenshots/README.md`](../tests/screenshots/README.md) for the
+per-gate manifest.  Selected frames live under `docs/` as `screenshot.png`
+(BIOS boot console), `screenshot-gui.png` / `screenshot-gui-bios.png` (legacy
+desktop), `screenshot-desktop.png`, `screenshot-desktop-about.png`,
+`screenshot-desktop-maximize.png`, `screenshot-terminal.png` (native
+desktop/compositor), `screenshot-browser.png` / `screenshot-browser-tls.png`,
 `screenshot-wayland-native.png` / `screenshot-wayland-subsurface.png`
-(compositor clients).
+(compositor clients), `screenshot-gtk3.png` / `screenshot-gtk4.png`
+(host-toolkit windows over the shipped compositor) and
+`screenshot-drm-virtio.png` / `screenshot-drm-fallback.png` (KMS dumb-buffer
+scanout and the no-GPU VBE fallback).
 
 Graphics-specific gates write:
 
@@ -339,8 +347,8 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   work.
 * **The render node is a bounded UAPI subset**, not a full DRM render node:
   no DRM master/auth/lease, GPU scheduler, per-file DRM context, reset,
-  hotplug, multiple CRTCs, cursor planes, vblank/event delivery or atomic
-  modesetting.
+  hotplug, multiple CRTCs, hardware cursor planes, vblank/event delivery or
+  atomic modesetting; the CPU compositor has a software cursor overlay.
 * **3D scope is one clear.** No shader/pipeline, draw, vertex/index buffer,
   texture sampling, multiple render targets, compute, blit, query or resource
   sharing. Blob resources, context-init and EDID are detected, not used.

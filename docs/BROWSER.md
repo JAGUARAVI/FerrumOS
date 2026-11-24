@@ -166,14 +166,19 @@ the box has a resolvable basis; and bounded flex (`flex-direction: row|column`,
 
 Bounds: at most 2048 rules, 8192 declarations and 4096 matched declarations
 per resolution.  Unknown at-rules, selectors and declarations are skipped; there
-is no `@media`, `@supports`, `@font-face`, `@import` or external stylesheet
-loading.  There is no CSS grid, absolute/fixed positioning, transforms,
+is no `@media`, `@supports`, `@font-face` or `@import`.  External
+`<link rel=stylesheet href>` files are fetched synchronously from `file://` or
+HTTP(S) before scripts and the first cascade, then parsed as author-origin CSS;
+a failed fetch is logged to serial and leaves the page without that sheet.
+There is no CSS grid, absolute/fixed positioning, transforms,
 transitions, animations, gradients, `calc()`, `object-fit`, `box-shadow` or
 responsive rule evaluation.
 
-Evidence: `user/browser/css.rs`, `user/browser/style.rs`;
-`tests/browser/native/engine.html` (cascade and box/flex checks) and
-`tests/browser/native_test.py`.
+Evidence: `user/browser/css.rs`, `user/browser/style.rs`,
+`user/browser/dom.rs` (`external_stylesheets`) and `user/browser/app.rs`
+(`inline_external_stylesheets`); `tests/browser/native/engine.html` (cascade
+and box/flex checks), `tests/browser/native_test.py`, and
+`make test-browser-css` (`tests/browser/site/css.html` + `style.css`).
 
 ## Layout and painting
 
@@ -425,7 +430,9 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 ## Test map
 
 `make test-browser` covers `about:ferrum`, `file://`, Back, PageDown, a clean
-HTTPS failure, an HTTP 200 page and Ctrl+Q.  `make test-browser-native` runs the 71-check DOM/HTML/CSS/JS suite plus timers,
+HTTPS failure, an HTTP 200 page and Ctrl+Q.  `make test-browser-css` checks a
+synchronous external `<link rel=stylesheet>` fetch and cascade.
+`make test-browser-native` runs the 71-check DOM/HTML/CSS/JS suite plus timers,
 a real click and flex pixels, and
 `make test-browser-native-abi` checks the static ELF.  `make test-browser-tls`
 and `make test-browser-http2` cover the TLS and HTTP/2 matrices;

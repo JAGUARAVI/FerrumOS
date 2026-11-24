@@ -1,0 +1,126 @@
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x007fee0000 type=1
+  e820 base=0x007ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 2047 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1eec000
+frame: dense DB 524256 frames x 16 B = 8192 KiB @ 0x7f000000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 64 KiB @ 0x2000000
+  pmm: 2047 MiB usable, 1962 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 2047 MiB usable, 1962 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 2.581 GHz
+  usb: no xHCI controller
+pagecache: capacity 32768 pages = 131072 KiB (RAM 2047 MiB / 8, slots 65536)
+  vfs: initrd mounted, 85 nodes, /tmp writable
+  initrd: 6185576 bytes from 1686996 embedded (LZ4, crc32c 0xe0632d1d)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  ata0m: bus-master DMA enabled (BAR 0xc000, 64 KiB bounce, LBA48)
+  ata0m: first DMA read ok (lba=0, 1 sectors)
+  disk: FerrumFS2 mounted at /disk (1536 MiB, 293742 blocks free)
+  esp: FAT32 mounted read-only at /esp (62 MiB, 51 MiB free)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 281 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- mode ---
+mkdir /tmp/.mozilla
+mkdir: created /tmp/.mozilla
+ferrum:/# 
+--- mode ---
+linux /disk/firefox/firefox-bin --headless --no-remote --profile /disk/firefox-profile/default --screenshot /disk/ff-blank.png about:blank
+linux: build_stack enter argc=8 envc=12 argv0_len=25
+linux: build_stack exit sp=0x7fffe5accaf0
+linux: pid 2 started (/disk/firefox/firefox-bin)
+*** You are running in headless mode.
+[2, Main Thread] WARNING: Locale not supported by C library.
+	Using the fallback 'C' locale.: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:244
+
+(firefox:2): Gtk-WARNING **: 13:14:15.269: Locale not supported by C library.
+	Using the fallback 'C' locale.
+  ata0m: first DMA write ok (lba=135232, 8 sectors)
+linux: build_stack enter argc=4 envc=19 argv0_len=21
+linux: build_stack exit sp=0x7fffdf999a00
+linux: build_stack enter argc=18 envc=29 argv0_len=25
+linux: build_stack exit sp=0x7fffe33d6780
+linux: build_stack enter argc=18 envc=29 argv0_len=25
+linux: build_stack exit sp=0x7fffc265e780
+ffs2: slow commit gen=633 seq=632 +meta=148 -freed=148 free=293595 ms=341 n=1
+linux: pid 2 exited (0)
+ferrum:/# 
+--- mode ---
+ls -l /disk/firefox-profile/default
+sessionCheckpoints.json       204 bytes
+addonStartup.json.lz4        3837 bytes
+bounce-tracking-protection.sqlite        0 bytes
+nss-policy.json              1095 bytes
+features/
+ca-bundle.crt              180744 bytes
+saved-telemetry-pings/
+ferrum-profile.json           132 bytes
+extension-preferences.json     1073 bytes
+addons.json                    24 bytes
+extensions.json              9768 bytes
+datareporting/
+chrome/
+extension-store/
+sessionstore-backups/
+times.json                     38 bytes
+permissions.sqlite              0 bytes
+security_state/
+key4.db                    217088 bytes
+cert9.db                   335872 bytes
+pkcs11.txt                    440 bytes
+storage.sqlite                  0 bytes
+storage/
+extensions/
+cookies.sqlite                  0 bytes
+cookies.sqlite.bak              0 bytes
+cache2/
+user.js                       770 bytes
+prefs.js                     4371 bytes
+startupCache/
+compatibility.ini             157 bytes
+crashes/
+minidumps/
+lrwxrwxrwx lock             -> 10.0.2.15:+2
+.parentlock                     0 bytes
+ferrum:/# 

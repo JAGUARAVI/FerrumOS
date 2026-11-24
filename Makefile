@@ -715,6 +715,10 @@ test-browser: $(BIOS_IMG)
 	@echo "== browser end-to-end test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/browser_test.py
 
+test-browser-css: $(BIOS_IMG) hostfs
+	@echo "== browser external stylesheet test (BIOS, TCG)"
+	@set -eu; python3 tests/browser/js_test.py --page css.html --title 'CSS-OK 42424' --writes 0 --extra style.css
+
 test-browser-tls: $(BIOS_IMG)
 	@echo "== browser HTTPS/TLS test (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/browser/tls_test.py
@@ -1078,6 +1082,7 @@ help:
 	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
+	@echo "  make test-browser-css  external <link rel=stylesheet> fetch + cascade"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"
 	@echo "  make test-browser-native  native DOM/CSS/JS engine + flex/events/timers (BIOS)"
 	@echo "  make test-browser-native-abi  static native ELF, no Blitz/GTK/Linux deps"

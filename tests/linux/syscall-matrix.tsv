@@ -6,7 +6,7 @@
 2	open	3	live	sys_open(regs)	-	-	
 3	close	1	live	sys_close(regs)	abi_gap_probe.c,admin_probe.c,aslr_probe.c,cow_fork.c,cwd_probe.c,dash_pty_job.c,data_movement_probe.c,demand_mmap.c,evdev_probe.c,fdtable.c,fileabi_probe.c,high_mmap.c,inotify_probe.c,io_uring_probe.c,ipc.c,link_probe.c,lock_probe.c,mm_probe.c,modern_probe.c,ns_probe.c,pagecache_probe.c,perm_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pty_job_probe.c,random_probe.c,sec_probe.c,seccomp_probe.c,select_probe.c,socket_poll_probe.c,statfs_probe.c,sysfs_probe.c,sysv_ipc_probe.c,unlink_open_probe.c,utime_probe.c,vma_fork.c	direct:abi_gap_probe.c,admin_probe.c,aslr_probe.c,cow_fork.c,cwd_probe.c,dash_pty_job.c,data_movement_probe.c,demand_mmap.c,evdev_probe.c,fdtable.c,fileabi_probe.c,high_mmap.c,inotify_probe.c,io_uring_probe.c,ipc.c,link_probe.c,lock_probe.c,mm_probe.c,modern_probe.c,ns_probe.c,pagecache_probe.c,perm_probe.c,pidfd_probe.c,proc_probe.c,procabi_probe.c,process.c,pty_job_probe.c,random_probe.c,sec_probe.c,seccomp_probe.c,select_probe.c,socket_poll_probe.c,statfs_probe.c,sysfs_probe.c,sysv_ipc_probe.c,unlink_open_probe.c,utime_probe.c,vma_fork.c;required-headless	
 4	stat	2	live	sys_stat_path(regs)	abi_gap_probe.c,cwd_probe.c,evdev_probe.c,fileabi_probe.c,link_probe.c,ns_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,utime_probe.c	direct:abi_gap_probe.c,cwd_probe.c,evdev_probe.c,fileabi_probe.c,link_probe.c,ns_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,utime_probe.c;required-headless	
-5	fstat	2	live	sys_fstat(regs)	data_movement_probe.c,evdev_probe.c,fileabi_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c,utime_probe.c	direct:data_movement_probe.c,evdev_probe.c,fileabi_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c,utime_probe.c;required-headless	
+5	fstat	2	live	sys_fstat(regs)	data_movement_probe.c,evdev_probe.c,fileabi_probe.c,modern_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c,utime_probe.c	direct:data_movement_probe.c,evdev_probe.c,fileabi_probe.c,modern_probe.c,perm_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c,utime_probe.c;required-headless	
 6	lstat	2	live	sys_stat_path(regs)	link_probe.c,proc_probe.c,sysfs_probe.c	direct:link_probe.c,proc_probe.c,sysfs_probe.c;required-headless	
 7	poll	3	live	sys_poll(regs)	dash_pty_job.c,evdev_probe.c,inotify_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c,socket_poll_probe.c	direct:dash_pty_job.c,evdev_probe.c,inotify_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c,socket_poll_probe.c;required-headless	poll/ppoll/pselect6/select over pipes/sockets/tty/evdev/timerfd/signalfd
 8	lseek	3	live	sys_lseek(regs)	data_movement_probe.c,evdev_probe.c,fdtable.c,fileabi_probe.c,pagecache_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c	direct:data_movement_probe.c,evdev_probe.c,fdtable.c,fileabi_probe.c,pagecache_probe.c,proc_probe.c,sysfs_probe.c,unlink_open_probe.c;required-headless	
@@ -258,7 +258,7 @@
 254	inotify_add_watch	3	live	sys_inotify_add_watch(regs)	-	-	
 255	inotify_rm_watch	2	live	sys_inotify_rm_watch(regs)	-	-	
 256	migrate_pages	4	ENOSYS	-	admin_probe.c	direct:admin_probe.c	not implemented
-257	openat	4	live	sys_openat(regs)	cwd_probe.c,link_probe.c	direct:cwd_probe.c,link_probe.c;required-headless	
+257	openat	4	live	sys_openat(regs)	cwd_probe.c,link_probe.c,modern_probe.c	direct:cwd_probe.c,link_probe.c,modern_probe.c;required-headless	
 258	mkdirat	3	live	sys_mkdirat(regs)	-	-	
 259	mknodat	4	live	sys_mknodat(regs)	fileabi_probe.c	direct:fileabi_probe.c	same as mknod; AT_FDCWD/dirfd paths; no flags argument
 260	fchownat	5	live	sys_fchownat(regs)	-	-	
@@ -284,7 +284,7 @@
 280	utimensat	4	live	sys_utimensat(regs)	utime_probe.c	direct:utime_probe.c	
 281	epoll_pwait	6	live	sys_epoll_pwait(regs)	-	-	sigmask ignored; pending signals checked between polls
 282	signalfd	3	live	sys_signalfd(regs)	modern_probe.c	direct:modern_probe.c	deprecated form; signalfd4 carries flags; 128-byte siginfo from the bounded queue
-283	timerfd_create	2	live	sys_timerfd_create(regs)	process.c	direct:process.c	fixed 8-slot kernel table; slots are not reclaimed on close
+283	timerfd_create	2	live	sys_timerfd_create(regs)	fileabi_probe.c,process.c	direct:fileabi_probe.c,process.c	fixed 8-slot kernel table; slots are not reclaimed on close
 284	eventfd	1	live	sys_eventfd(regs)	fileabi_probe.c,process.c	direct:fileabi_probe.c,process.c	alias of eventfd2 with flags 0
 285	fallocate	4	live	sys_fallocate(regs)	data_movement_probe.c	direct:data_movement_probe.c;required-headless	FFS2/memfd: mode 0, PUNCH_HOLE|KEEP_SIZE, ZERO_RANGE, COLLAPSE_RANGE; zero-fill through VFS (no sparse dealloc); KEEP_SIZE within EOF only; INSERT/UNSHARE EOPNOTSUPP; pipe ESPIPE, non-regular ENODEV, read-only EBADF
 286	timerfd_settime	4	live	sys_timerfd_settime(regs)	-	-	
@@ -292,7 +292,7 @@
 288	accept4	4	live	sys_accept4(regs)	-	-	
 289	signalfd4	4	live	sys_signalfd4(regs)	modern_probe.c	direct:modern_probe.c	standard/RT siginfo payloads and SI_CHLD; no SI_TIMER/fault detail
 290	eventfd2	2	live	sys_eventfd2(regs)	fileabi_probe.c	direct:fileabi_probe.c;required-headless	fixed 8-slot kernel table; slots are not reclaimed on close
-291	epoll_create1	1	live	sys_epoll_create1(regs)	abi_gap_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	fixed 32-slot kernel table; slots are not reclaimed on close
+291	epoll_create1	1	live	sys_epoll_create1(regs)	abi_gap_probe.c,fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	fixed 32-slot kernel table; slots are not reclaimed on close
 292	dup3	3	live	sys_dup3(regs)	fdtable.c	direct:fdtable.c	
 293	pipe2	2	live	sys_pipe2(regs)	ipc.c,process.c	direct:ipc.c,process.c;required-headless	
 294	inotify_init1	1	live	sys_inotify_init1(regs)	-	-	

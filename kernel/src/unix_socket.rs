@@ -60,6 +60,9 @@ struct Endpoint {
     listening: bool,
     connected: bool,
     peer: u16,
+    /// True once the connected peer endpoint has gone away.  Linux reports
+    /// `EPIPE` for stream/seqpacket sends after that, not `ENOTCONN`.
+    peer_closed: bool,
     /// Destination installed by `connect` on an unconnected datagram socket.
     dgram_peer: u16,
     backlog: u8,
@@ -111,6 +114,7 @@ pub fn create(sock_type: u8) -> Option<u8> {
                     listening: false,
                     connected: false,
                     peer: NONE,
+                    peer_closed: false,
                     dgram_peer: NONE,
                     backlog: 0,
                     pending: VecDeque::new(),
@@ -172,6 +176,7 @@ pub fn release(id: u8) {
                 if let Some(Some(p)) = unsafe { ENDPOINTS.get_mut(e.peer as usize) } {
                     if p.used {
                         p.peer = NONE;
+                        p.peer_closed = true;
                         wake_r = p.rwait;
                         wake_w = p.wwait;
                         p.rwait = 0;
@@ -184,12 +189,14 @@ pub fn release(id: u8) {
                     if s.used && s.peer != NONE {
                         if let Some(Some(c)) = unsafe { ENDPOINTS.get_mut(s.peer as usize) } {
                             c.peer = NONE;
+                            c.peer_closed = true;
                             if wake_r == 0 {
                                 wake_r = c.rwait;
                             }
                             c.rwait = 0;
                         }
                         s.peer = NONE;
+                        s.peer_closed = true;
                     }
                 }
             }
@@ -265,10 +272,12 @@ pub fn pair(a: u8, b: u8) -> Result<(), i32> {
     if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(a as usize) } {
         e.peer = b as u16;
         e.connected = true;
+        e.peer_closed = false;
     }
     if let Some(Some(e)) = unsafe { ENDPOINTS.get_mut(b as usize) } {
         e.peer = a as u16;
         e.connected = true;
+        e.peer_closed = false;
     }
     Ok(())
 }
@@ -365,11 +374,13 @@ pub fn connect(id: u8, name: &[u8]) -> Result<(), i32> {
             s.pid = crate::sched::current_tgid();
             s.peer = id as u16;
             s.connected = true;
+            s.peer_closed = false;
         }
         {
             let c = unsafe { ENDPOINTS[id as usize].as_mut().unwrap() };
             c.peer = server as u16;
             c.connected = true;
+            c.peer_closed = false;
             c.dgram_peer = NONE;
         }
         {
@@ -395,6 +406,7 @@ fn alloc_locked() -> Option<u8> {
                     listening: false,
                     connected: false,
                     peer: NONE,
+                    peer_closed: false,
                     dgram_peer: NONE,
                     backlog: 0,
                     pending: VecDeque::new(),
@@ -578,18 +590,24 @@ pub fn send(
         let mut retry = false;
         let res = {
             let _g = SOCK_LOCK.lock();
-            let (sock_type, target, shut_wr, from, from_len) = {
+            let (sock_type, target, shut_wr, peer_closed, from, from_len) = {
                 let e = match unsafe { ENDPOINTS.get_mut(id as usize) } {
                     Some(Some(e)) if e.used => e,
                     _ => return Err(EBADF),
                 };
                 let target = target_of(e, dest);
-                (e.sock_type, target, e.shut_wr, e.name, e.namelen)
+                (e.sock_type, target, e.shut_wr, e.peer_closed, e.name, e.namelen)
             };
             if shut_wr {
                 Err(EPIPE)
             } else if target == NONE {
-                Err(if sock_type == SOCK_DGRAM { ECONNREFUSED } else { ENOTCONN })
+                Err(if sock_type == SOCK_DGRAM {
+                    ECONNREFUSED
+                } else if peer_closed {
+                    EPIPE
+                } else {
+                    ENOTCONN
+                })
             } else {
                 let t = match unsafe { ENDPOINTS.get_mut(target as usize) } {
                     Some(Some(t)) if t.used && !t.listening => t,

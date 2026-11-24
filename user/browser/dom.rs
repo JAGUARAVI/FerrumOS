@@ -16,9 +16,19 @@ use alloc::vec::Vec;
 use crate::html;
 use crate::html::Node;
 use crate::style::{Style, DISPLAY_NONE};
+use crate::util::eq_ci;
 
 pub type NodeId = u32;
 pub const NONE_ID: NodeId = u32::MAX;
+
+fn is_stylesheet(n: &DomNode) -> bool {
+    n.attr("rel")
+        .map(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| eq_ci(token.as_bytes(), b"stylesheet"))
+        })
+        .unwrap_or(false)
+}
 
 pub const KIND_DOCUMENT: u8 = 0;
 pub const KIND_ELEMENT: u8 = 1;
@@ -781,6 +791,13 @@ impl Dom {
                 out.push(self.text_content(id));
                 continue;
             }
+            if n.kind == KIND_ELEMENT && n.tag == html::T_LINK && is_stylesheet(n) {
+                let text = self.text_content(id);
+                if !text.trim().is_empty() {
+                    out.push(text);
+                }
+                continue;
+            }
             let mut kids = Vec::new();
             let mut c = n.first;
             let mut guard = 0usize;
@@ -864,6 +881,50 @@ impl Dom {
     /// Removing `src` lets the existing JS document runner execute it.
     pub fn inline_script(&mut self, id: NodeId, source: &str) {
         self.remove_attr(id, "src");
+        self.set_text_content(id, source);
+    }
+
+    /// Stylesheet links with a non-empty `href`, in document order.  The
+    /// browser fetches these synchronously before scripts and the first
+    /// cascade, matching its single-shot page model.
+    pub fn external_stylesheets(&self) -> Vec<(NodeId, String)> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        stack.push(self.document);
+        while let Some(id) = stack.pop() {
+            let n = match self.node(id) {
+                Some(n) => n,
+                None => continue,
+            };
+            if n.kind == KIND_ELEMENT && n.tag == html::T_LINK {
+                if is_stylesheet(n) {
+                    if let Some(href) = n.attr("href") {
+                        if !href.trim().is_empty() {
+                            out.push((id, href.to_string()));
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut kids = Vec::new();
+            let mut c = n.first;
+            let mut guard = 0usize;
+            while c != NONE_ID && guard < MAX_NODES {
+                kids.push(c);
+                c = self.node(c).map(|x| x.next).unwrap_or(NONE_ID);
+                guard += 1;
+            }
+            for &k in kids.iter().rev() {
+                stack.push(k);
+            }
+        }
+        out
+    }
+
+    /// Store fetched CSS on the link node.  Dropping `href` marks it as
+    /// resolved; `style_sources()` then contributes the link's text content.
+    pub fn inline_stylesheet(&mut self, id: NodeId, source: &str) {
+        self.remove_attr(id, "href");
         self.set_text_content(id, source);
     }
 

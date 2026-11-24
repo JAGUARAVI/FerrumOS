@@ -806,6 +806,38 @@ static void test_poll_batch(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Peer-close errno semantics: after the connected endpoint goes away,
+// stream/seqpacket send must report EPIPE (Linux), datagram ECONNREFUSED,
+// and a never-connected stream socket ENOTCONN.
+// ---------------------------------------------------------------------------
+static void test_peer_close(void) {
+    int kinds[] = {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM};
+    const char *names[] = {"PEER-CLOSE-STREAM", "PEER-CLOSE-SEQPACKET",
+                           "PEER-CLOSE-DGRAM"};
+    for (int i = 0; i < 3; i++) {
+        int sv[2];
+        if (socketpair(AF_UNIX, kinds[i], 0, sv) != 0) {
+            check(0, "PEER-CLOSE-SOCKETPAIR");
+            continue;
+        }
+        close(sv[1]);
+        errno = 0;
+        ssize_t n = send(sv[0], "x", 1, MSG_NOSIGNAL);
+        int want = kinds[i] == SOCK_DGRAM ? ECONNREFUSED : EPIPE;
+        check(n == -1 && errno == want, names[i]);
+        close(sv[0]);
+    }
+
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s >= 0) {
+        errno = 0;
+        ssize_t n = send(s, "x", 1, MSG_NOSIGNAL);
+        check(n == -1 && errno == ENOTCONN, "PEER-CLOSE-UNCONNECTED-STREAM");
+        close(s);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("IPC-GATE start pid=%d\n", (int)getpid());
@@ -816,6 +848,7 @@ int main(void) {
     test_abstract();
     test_dgram_connected();
     test_dgram_seqpacket();
+    test_peer_close();
     test_passcred();
     test_pty();
     test_poll();

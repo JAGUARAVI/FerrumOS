@@ -649,6 +649,60 @@ impl Browser {
         self.log_load();
     }
 
+    /// Fetch and inline external `<link rel=stylesheet href>` resources before
+    /// scripts and the first cascade.  This browser has no async event loop,
+    /// so parse-time synchronous loading is the whole model; `@import` inside
+    /// the fetched CSS is not followed.
+    fn inline_external_stylesheets(&mut self) {
+        let mut base = [0u8; 512];
+        let n = self.current_len.min(512);
+        base[..n].copy_from_slice(&self.current[..n]);
+        let links = match self.dom.as_ref() {
+            Some(dom) => dom.external_stylesheets(),
+            None => return,
+        };
+        for (id, href) in links {
+            let mut url = Buf::<512>::new();
+            if !resolve_image_url(&base[..n], href.as_bytes(), &mut url) {
+                crate::write_all(1, b"[css] external stylesheet: invalid URL\n");
+                continue;
+            }
+            let text = if prefix_ci(url.as_bytes(), b"file://") {
+                let mut path = Buf::<512>::new();
+                file_path(url.as_bytes(), &mut path);
+                let len = {
+                    let d = bulk();
+                    crate::fs::read_file(path.as_bytes(), d)
+                };
+                if len < 0 {
+                    crate::write_all(1, b"[css] external stylesheet: file error\n");
+                    continue;
+                }
+                core::str::from_utf8(&bulk()[..len as usize]).ok().map(|s| s.to_string())
+            } else if prefix_ci(url.as_bytes(), b"http://")
+                || prefix_ci(url.as_bytes(), b"https://")
+            {
+                let res = {
+                    let d = bulk();
+                    crate::net::http_get(url.as_bytes(), d)
+                };
+                if res.err != 0 || res.body_len == 0 || res.status >= 400 {
+                    crate::write_all(1, b"[css] external stylesheet: fetch error\n");
+                    continue;
+                }
+                let d = bulk();
+                core::str::from_utf8(&d[..res.body_len]).ok().map(|s| s.to_string())
+            } else {
+                None
+            };
+            if let Some(text) = text {
+                if let Some(dom) = self.dom.as_mut() {
+                    dom.inline_stylesheet(id, &text);
+                }
+            }
+        }
+    }
+
     /// Fetch and inline external `<script src>` resources before the JS
     /// document runs.  This browser has no event loop; parse-time synchronous
     /// loading matches its existing single-shot script model.
@@ -716,6 +770,7 @@ impl Browser {
                 html::parse(&d[..len], dom)
             };
         }
+        self.inline_external_stylesheets();
         self.inline_external_scripts();
         let stats = {
             let dom = self.dom.as_mut().unwrap();
