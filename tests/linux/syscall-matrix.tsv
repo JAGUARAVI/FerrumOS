@@ -60,7 +60,7 @@
 56	clone	5	live	sys_clone(regs)	process.c	direct:process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
 57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0, false) }	-	-	
 58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0, false) }	-	-	
-59	execve	3	live	{	dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c	direct:dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c;required-headless	
+59	execve	3	live	{	argexec_probe.c,dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c	direct:argexec_probe.c,dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c;required-headless	
 60	exit	1	live	sys_exit_thread(regs)	modern_probe.c,seccomp_probe.c	direct:modern_probe.c,seccomp_probe.c	
 61	wait4	4	live	sys_wait4(regs)	process.c,pty_job_probe.c	direct:process.c,pty_job_probe.c;required-headless	WNOHANG/WUNTRACED/WCONTINUED subset
 62	kill	2	live	sys_kill(regs)	dash_pty_job.c,modern_probe.c,ns_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c	direct:dash_pty_job.c,modern_probe.c,ns_probe.c,pidfd_probe.c,procabi_probe.c,process.c,pty_job_probe.c;required-headless	process/group/session signalling subset

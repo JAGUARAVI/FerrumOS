@@ -361,6 +361,13 @@ def main() -> int:
              os.path.join(ROOT, "tests", "linux", "perm_probe.c"), "-o", permprobe],
             check=True,
         )
+        argexecprobe = os.path.join(work, "argexec-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-no-pie",
+             os.path.join(ROOT, "tests", "linux", "argexec_probe.c"),
+             "-o", argexecprobe],
+            check=True,
+        )
         linkprobe = os.path.join(work, "linkprobe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-no-pie",
@@ -500,6 +507,7 @@ def main() -> int:
             (cwdprobe, "/bin/cwdprobe"),
             (inotifyprobe, "/bin/inotifyprobe"),
             (permprobe, "/bin/permprobe"),
+            (argexecprobe, "/bin/argexec-probe"),
             (linkprobe, "/bin/linkprobe"),
             (utimeprobe, "/bin/utimeprobe"),
             (passwdprobe, "/bin/passwdprobe"),
@@ -589,6 +597,16 @@ def main() -> int:
                 failures.append("glibc printf output missing")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out2):
                 failures.append("glibc binary did not exit 0")
+
+            # execve argv/envp values are not path buffers: an 8 KiB value
+            # must survive the self-exec and the child's exit status is 42.
+            q.send("linux /disk/bin/argexec-probe")
+            out_execenv = q.read_until(rb"ferrum:/# ", 90)
+            transcript.append(out_execenv)
+            if b"ARGEXEC-OK 8191" not in out_execenv:
+                failures.append("8 KiB exec environment value did not survive")
+            if not re.search(rb"linux: pid \d+ exited \(42\)", out_execenv):
+                failures.append("argexec probe did not exit 42")
 
             q.send("linux-dyn /disk/bin/hello-dyn")
             out3 = q.read_until(rb"ferrum:/# ", 45)
