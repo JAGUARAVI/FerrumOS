@@ -420,12 +420,20 @@ Interim isolated evidence (not merge evidence yet):
   32768)` pages (32-128 MiB), hash slots sized for the maximum, and AIMD
   readahead; the 1,024 MiB guest selected `capacity=32751`.  The 96 MiB file
   then stayed resident with zero evictions.
-- IPv4-frag branch (commit **`6b7cba92`**): 1,023-line `kernel/src/net.rs`
-  fragmentation/reassembly plus shell/syscall helpers, `user/programs/fragtest.rs`
-  and a 307-line `tests/net/ipv4_frag_test.py`; `test-bios` 36/36 and
-  `test-uefi` 36/36 **PASS**.  The merge-tree with main is clean, but the docs
-  are still uncommitted and the focused fragmentation/reassembly report has
-  not been collected, so it is not merged.
+- IPv4-frag branch **merged** as `ac0c7785` (branch tip `6e8f27fd`): outbound
+  UDP/ICMP fragmentation (1480-byte MTU-aligned, shared IP ID, MF/offset and
+  per-fragment checksum), inbound bounded reassembly (4 datagrams, 32 KiB,
+  8192-byte cap, 30 s expiry, strict non-overlap, UDP/ICMP only), one UDP
+  write preserved as one datagram, shell `net` counters / `ipv4fragselftest`
+  / `ping <ip> [bytes]`, native `fragtest` and a focused BIOS/UEFI harness.
+  Focused **6/6**; 4000-byte ICMP 3/3 with 3 fragments out and reassembled,
+  4000-byte UDP host echo saw exactly one 4000-byte datagram; drop counters
+  exercised; `test-net`, `test-ipv6`, `test-bios` 36/36, `test-uefi` 36/36,
+  `test-tcp-server`, `test-tcp-m4`, `test-virtio-net` 31 PASS, `test-browser`,
+  `test-aslr` and `verify` 21/21 pass.  `test-net-sockets` fails on the
+  unmodified base too: glibc netlink `getaddrinfo` returns `AF_NETLINK` error
+  88; that is a pre-existing, separate gap.  No PMTUD/ICMP-frag-needed, no
+  IPv6 fragments, 8192-byte datagram cap, no fragmented TCP, TCG only.
 
 The compositor-snapping/clipboard branch (`desktop-snap-merge`) is **merged**
 into main as `7ebdf5af` after its rerun. The merged tree passes `make verify`
