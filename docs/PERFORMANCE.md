@@ -594,10 +594,12 @@ per 512-byte sector:
 
 A temporary phase-instrumented build (not committed) attributed a commit on
 this image to 8 block writes (32 KiB of metadata + the superblock pair), 2
-block reads and 3 flushes; the tree-building code itself was a small fraction
-next to the device transfers.  A 4 KiB ATA PIO write costs ~12 ms on the idle
-host and 0.16G guest cycles under load, so the per-block flush was pure
-overhead on top of an already PIO-bound path.
+block reads and 3 flushes.  Its `trees` phase (path-copy, derived-tree rebuild
+and the node writes) was dominated by those block writes; the in-memory tree
+construction was a small fraction.  A 4 KiB ATA PIO write costs ~2.7M guest
+cycles (~1 ms) on an idle host in this measurement and ~0.16G cycles when the
+host is oversubscribed, so removing the per-block flush removed overhead that
+sat on top of an already PIO-bound path rather than the path itself.
 
 ### Before/after
 
