@@ -96,6 +96,10 @@ pub fn init() {
     unsafe {
         core::ptr::write_bytes(pa as *mut u8, 0, meta_bytes);
     }
+    // The array is boot metadata, not a cache: convert the freshly allocated
+    // buddy run to STATE_RESERVED so `free_page(s)` refuses it and `mem`/`free`
+    // account for it.  The run stays *outside* .bss and the kernel image.
+    crate::pmm::reserve(pa, pa + meta_bytes as u64);
     DB_PA.store(pa, Ordering::Release);
     DB_PAGES.store(pages as u64, Ordering::Release);
     DB_READY.store(true, Ordering::Release);
