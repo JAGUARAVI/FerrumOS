@@ -234,19 +234,19 @@ The user's explicit steering for this repository:
   and Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version`
   passes on the tested BIOS + virtio-blk + FFS2 and BIOS + ATA paths and
   Firefox gets a writable profile; the NSS SQL DB is staged and
-  host-queryable, but guest NSS-open, pages, windows and Zen are unproven.
+  host-queryable, but guest NSS-open assertions, windows and Zen are absent.
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
-  read ok); the old PIO stall is gone. A page-cache build passed the headless
-  about:blank stage on BIOS: 1366x768 blank PNG, exit 0, 120 NSS roots, and no
-  `gfxtest`/EOPNOTSUPP line. The combined page-cache+FFS2 build then passed the
-  local three-colour page stage: 1366x768, 8.6% non-background, exit 0, shell
-  returned, 120 NSS roots. Two AF_UNIX `sendmsg` ENOTCONN/Chromium pipe
-  warnings remain but did not block exit. That is real page pixels, not a
-  window or network/render-parity claim. The 1200 s pre-page-cache
-  page command still timed out in FFS2 commit/refcount work; a 180 s run never
-  reached userspace. No window/network-page or render-parity claim. See
-  `docs/COMPAT.md`, `tests/firefox/README.md` and
-  `tests/firefox/evidence-2026-11-24/`.
+  read ok); the old PIO stall is gone. Current main (native dynamic + shell UX
+  + epoll refs) passes the headless about:blank stage on BIOS with a 1200 s
+  timeout: 1366x768 blank PNG, exit 0, shell returned, 120 NSS roots. The
+  combined page-cache+FFS2 build passed the local three-colour page stage:
+  1366x768, 8.6% non-background, exit 0, shell returned. The AF_UNIX peer-close
+  fix reduces the old warnings to one non-fatal EPIPE line; no Chromium pipe
+  error remains. That is real page pixels, not a window or network/render-parity
+  claim. A 1200 s pre-page-cache page command still timed out in FFS2
+  commit/refcount work; a 180 s run never reached userspace. No
+  window/network-page or render-parity claim. See `docs/COMPAT.md`,
+  `tests/firefox/README.md` and `tests/firefox/evidence-2026-11-24/`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
@@ -287,8 +287,11 @@ The user's explicit steering for this repository:
   The Linux ABI has fork-like `clone`, `execve`, `wait4`, signals, epoll/
   eventfd/timerfd and `sendfile` on the dynamic fd table. Native PTY/session/signal
   and interactive job control (`jobs`/`fg`/`bg`/`kill %n`, Ctrl-Z,
-  `wait_status`) and the TTY line editor/persistent history are implemented;
-  arrays/`[[`, process substitution and traps remain. Shell details:
+  `wait_status`) and the TTY line editor/persistent history are implemented.
+  The native `sh` default prompt is `ferrum:\u@\h:\w\$ ` (desktop PTY shows
+  `ferrum:root@ferrum:<cwd>#`) and it has `help`/`clear` builtins; the
+  low-level kernel monitor prompt remains `ferrum:/#` for harness compatibility.
+  Arrays/`[[`, process substitution and traps remain. Shell details:
   `docs/SHELL.md`; process ABI: `docs/LINUX_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
