@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -514,6 +515,57 @@ static void test_utimes(void) {
     printf("FILEABI-UTIMES-OK\n");
 }
 
+static int system_eventfd(void) {
+    return (int)syscall(SYS_eventfd2, 0, EFD_NONBLOCK);
+}
+
+/* Closing a watched eventfd must not let a reused eventfd slot retarget the
+ * epoll entry. */
+static void test_epoll_refs(void) {
+    int e1 = eventfd(0, EFD_NONBLOCK);
+    int ep = epoll_create1(0);
+    CHECK(e1 >= 0 && ep >= 0, "EPOLL-REF setup");
+    if (e1 >= 0 && ep >= 0) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.events = EPOLLIN;
+        ev.data.u64 = 0x5151;
+        CHECK(epoll_ctl(ep, EPOLL_CTL_ADD, e1, &ev) == 0, "EPOLL-REF add");
+        close(e1);
+        int e2 = eventfd(0, EFD_NONBLOCK);
+        CHECK(e2 >= 0, "EPOLL-REF reusable eventfd");
+        if (e2 >= 0) {
+            uint64_t one = 1;
+            CHECK(write(e2, &one, sizeof(one)) == 8, "EPOLL-REF write new fd");
+            struct epoll_event out;
+            CHECK(epoll_wait(ep, &out, 1, 0) == 0,
+                  "EPOLL-REF closed target did not watch reused slot");
+            close(e2);
+        }
+        close(ep);
+    } else {
+        if (e1 >= 0) close(e1);
+        if (ep >= 0) close(ep);
+    }
+
+    /* Closed objects must return their fixed slots. */
+    for (int i = 0; i < 24; i++) {
+        int e = system_eventfd();
+        if (e < 0) { CHECK(0, "eventfd slot reclaim"); break; }
+        close(e);
+    }
+    for (int i = 0; i < 24; i++) {
+        int t = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK);
+        if (t < 0) { CHECK(0, "timerfd slot reclaim"); break; }
+        close(t);
+    }
+    for (int i = 0; i < 48; i++) {
+        int e = epoll_create1(0);
+        if (e < 0) { CHECK(0, "epoll slot reclaim"); break; }
+        close(e);
+    }
+}
+
 static void test_eventfd_epoll(void) {
     errno = 0;
     long efd = syscall(SYS_eventfd, 0);
@@ -976,6 +1028,7 @@ int main(void) {
     test_getdents();
     test_readahead_sync();
     test_utimes();
+    test_epoll_refs();
     test_eventfd_epoll();
     test_vmsplice();
     test_vectored();
