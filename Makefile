@@ -480,7 +480,7 @@ test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(
 # Bounded Wayland text clipboard M1: two-client ownership handoff/cancellation,
 # native desktop Notes Ctrl+A/C/V through the compositor, and independent
 # Linux-ABI readers/owners against the native compositor.
-test-wayland-clipboard: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+test-wayland-clipboard: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
 	@echo "== Wayland clipboard/data-device M1 (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/wayland/clipboard_test.py
 
