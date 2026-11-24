@@ -320,7 +320,7 @@ class Qemu:
         seen = False
         while time.time() < end:
             self._pump()
-            if not seen and re.search(done, self.buf):
+            if not seen and re.search(done.encode(), self.buf):
                 seen = True
             if seen:
                 m = re.search(PROMPT, self.buf)
@@ -410,7 +410,7 @@ def main() -> int:
 
             write = strip(q.send_capture(
                 f"linux /disk/bin/largefile write /disk/large.bin {SIZE_MB}",
-                r"linux-dyn: pid \d+ exited \(\d+\)",
+                r"linux: pid \d+ exited \(\d+\)",
                 timeout=14400))
             m = re.search(r"LARGEFILE WRITE ok size=(\d+) fnv=([0-9a-f]{16})", write)
             if not m:
@@ -470,7 +470,7 @@ def main() -> int:
                 notes.append("guest: snapshot big created")
             mod = strip(q2.send_capture(
                 "linux /disk/bin/largefile modify /disk/large.bin",
-                r"linux-dyn: pid \d+ exited \(\d+\)", 1200))
+                r"linux: pid \d+ exited \(\d+\)", 1200))
             if "LARGEFILE MODIFY ok" not in mod:
                 failures.append(f"large modify failed: {mod[-400:]}")
             else:
@@ -516,7 +516,7 @@ def main() -> int:
                 notes.append("guest: snapshot deleted")
             dele = strip(q3.send_capture(
                 "linux /disk/bin/largefile delete /disk/large.bin",
-                r"linux-dyn: pid \d+ exited \(\d+\)", 600))
+                r"linux: pid \d+ exited \(\d+\)", 600))
             if "LARGEFILE DELETE ok" not in dele:
                 failures.append(f"file delete failed: {dele[-400:]}")
             else:

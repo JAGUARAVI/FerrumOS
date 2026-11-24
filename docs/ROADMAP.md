@@ -11,7 +11,7 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end` about
-  `0x1c91000` and `__stack_top` `0x1d11000` (11.9 MiB kernel binary).
+  `0x1ca8000` and `__stack_top` `0x1d28000` (12,027,120-byte kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
 - Native ABI numbers 0..82 (66 retired), with vDSO v3, batched I/O and
@@ -24,7 +24,8 @@ At the tree used for this consolidation:
   persistent snapshots, xattrs/ACLs and a 300 MiB file test.
 - ATA (bus-master DMA with PIO fallback), AHCI, NVMe and virtio-blk storage; FAT32 on the ESP and scratch
   volumes; MBR/GPT including backup-header recovery; 512-byte and 4Kn sectors.
-- e1000 and virtio-net, IPv4 client/server, DHCP/DNS/NTP, IPv6 loopback and
+- e1000 and virtio-net, IPv4 client/server with bounded UDP/ICMP
+  fragmentation/reassembly, DHCP/DNS/NTP, IPv6 loopback and
   link-local/NDP/SLAAC paths (see [NETWORKING.md](NETWORKING.md) for the exact
   external-IPv6 claim).
 - xHCI HID/hubs/3.x/BOT storage, HDA playback with a bounded mixer, virtio-gpu
@@ -92,8 +93,8 @@ contract, not a score.
 - VFS: 1024 nodes, 64-byte names and fixed per-path limits remain; the page
   cache is bounded at 32 MiB.
 - Block: hotplug/rescan beyond USB, multipath/RAID, device removal while
-  mounted and broader ATA DMA coverage (LBA48 high-offset and injected-failure
-  phases are opt-in/untested on the final host run).
+  mounted and physical-hardware/UDMA-mode ATA coverage; the LBA48 high-offset
+  and injected-failure gates passed on QEMU.
 
 ## P4 — desktop and Wayland
 
@@ -111,8 +112,9 @@ contract, not a score.
 - IPv6: extend and harden the bounded external SLAAC/NDP path; MLD,
   DHCPv6/RDNSS, AAAA DNS, IPv4-mapped dual-stack sockets and Internet-scale
   routing are open.
-- IPv4: fragmentation/reassembly, SACK, SYN cookies, full congestion control
-  and a complete TCP state machine (the current stack is bounded).
+- IPv4: bounded UDP/ICMP fragmentation and reassembly are implemented (8192
+  bytes, four slots, strict overlap policy). PMTUD/DF, SACK, SYN cookies, full
+  congestion control and a complete TCP state machine remain open.
 - Netlink: read-only route dumps; no configuration, wireless or link-state
   events.
 - WiFi, VLANs and multiple NIC failover are absent.
@@ -162,6 +164,7 @@ make test-ffs2
 make test-pmm
 make test-smp
 make test-net
+make test-ipv4-frag
 make test-wayland
 make test-desktop
 make test-browser-native

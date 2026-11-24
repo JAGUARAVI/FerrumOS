@@ -113,6 +113,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
+        test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -673,6 +674,14 @@ test-ipv6: $(BIOS_IMG) hostfs
 	@echo "== IPv6 M1: ::1 ICMPv6/UDP/TCP + AF_INET6 ABI (BIOS, e1000, TCG)"
 	@set -eu; python3 tests/net/ipv6_test.py --mode bios
 
+# IPv4 fragmentation/reassembly: the in-kernel fragment-path self-test plus a
+# real 4000-byte ICMP exchange through QEMU slirp.  The guest must emit
+# fragments on transmit, slirp must reassemble them, and the guest must
+# reassemble slirp's fragmented 4000-byte reply; counters prove both directions.
+test-ipv4-frag: $(BIOS_IMG)
+	@echo "== IPv4 fragmentation/reassembly (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/ipv4_frag_test.py --image $(BIOS_IMG) --mode bios
+
 test-net-e1000e: $(BIOS_IMG)
 	@echo "== network end-to-end test (BIOS, 82574L/e1000e, TCG)"
 	@set -eu; FERRUM_NIC_MODEL=e1000e python3 tests/net/net_test.py \
@@ -987,6 +996,7 @@ help:
 	@echo "  make test-virtio-net virtio 1.0 modern net DHCP/ping/HTTP (BIOS+UEFI)"
 	@echo "  make test-virtio     both virtio driver suites"
 	@echo "  make test-ipv6     IPv6 ::1 ICMPv6/UDP/TCP + AF_INET6 sockets"
+	@echo "  make test-ipv4-frag IPv4 fragment/reassembly self-test + 4000-byte slirp ping"
 	@echo "  make test-fs       FFS2 link/mount/FAT32 + AHCI/NVMe tests"
 	@echo "  make test-ffs2     FerrumFS2 read-only + kernel read-write/crash tests"
 	@echo "  make test-largefile FerrumFS2 >256 MiB file + snapshot COW/delete test"

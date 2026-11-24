@@ -70,19 +70,46 @@ Evidence: `kernel/src/net.rs` (`arp_lookup`, `arp_store`, `handle_arp`,
 
 ## IPv4, ICMP and UDP
 
-The IPv4 receive path accepts only a 20-byte header (IHL 5), validates the
-checksum and total length, and rejects the MF bit or a non-zero fragment
-offset. There is no IPv4 reassembly, IP option parsing, source routing, IGMP or
-multicast group management. ICMP echo requests are answered; other ICMP types
-are ignored, so Destination Unreachable, Time Exceeded and Redirect are not
-generated.
+The IPv4 receive path validates version, IHL, total length, the reserved flag
+and the header checksum. Atomic datagrams take the normal UDP/ICMP path;
+non-atomic fragments go through bounded reassembly.
+
+### IPv4 fragmentation and reassembly (M1)
+
+Outbound UDP and ICMP datagrams up to 8192 bytes (including the protocol
+header) are split at a 1480-byte payload boundary, which is 8-byte aligned.
+Fragments share one IP ID, set MF on every non-final part, carry the byte
+offset divided by eight, clear DF, and compute a fresh header checksum. TCP is
+not fragmented here: it advertises and obeys `TCP_MSS = 1200` and refuses a
+segment that does not fit instead of silently fragmenting it. Native and Linux
+UDP writes keep one application datagram per `send`/`sendto`; the IP layer,
+not the socket layer, preserves the datagram boundary. `ping <ip> [bytes]`
+accepts 8..8192 payload bytes and verifies the returned length and FNV-1a tag.
+
+Inbound reassembly keys on `(src, dst, protocol, IP ID)` and accepts first,
+middle and last fragments in any order. Only UDP and ICMP fragments are
+reassembled; TCP fragments are dropped. Non-local destinations are dropped
+except the first fragment of a DHCP reply to port 68. The policy is strict:
+overlap (including an identical duplicate), conflicting total lengths,
+non-final payloads not a multiple of 8, out-of-cap offsets, oversized
+datagrams and zero-length fragments all drop the whole datagram. There are
+four concurrent datagrams, 32 KiB of fixed buffers (4 x 8192), an 8192-byte
+datagram cap and a 30-second expiry; slot pressure drops the new datagram
+rather than allocating. Completed payloads are delivered through the existing
+`handle_udp`/`handle_icmp` paths with checksums validated over the reassembled
+bytes.
+
+`net` reports transmit/receive fragment counters, reassemblies, active
+entries, bytes and drop reasons. `ipv4fragselftest` drives synthetic fragment
+lists through `handle_frame`; `make test-ipv4-frag` also exchanges a real
+4000-byte ICMP echo through QEMU slirp and one 4000-byte native UDP datagram
+with a host echo server. No PMTUD/DF probing, IPv6 fragmentation, IP-option
+preservation or 65,535-byte datagram support is implemented.
 
 UDP uses the shared socket table. `sendto` on a bound-but-unconnected socket
 keeps the local port and does not connect it, so a UDP server can answer many
-clients; `recvfrom` reports the actual source. Payloads are split at 1400-byte
-boundaries by the socket layer rather than by IP fragmentation, so a larger
-datagram becomes several UDP datagrams. Checksums are computed in software;
-there is no checksum offload.
+clients; `recvfrom` reports the actual source. Checksums are computed in
+software; there is no checksum offload.
 
 Evidence: `kernel/src/net.rs` (`handle_frame`, `handle_icmp`, `handle_udp`,
 `socket_send_to`, `socket_last_sender`), `kernel/src/linux.rs`
@@ -372,7 +399,7 @@ Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
 |---|---|
 | Sockets | 64 total (TCP/UDP/netlink), each TCP socket 96 KiB RX + 24 KiB TX |
 | Link | Ethernet MTU/frame 1500/1518; no jumbo frames, VLAN, bonding/bridging, PPPoE, 802.1X or link-state events |
-| IPv4 | no fragments/reassembly, options, raw sockets, multicast groups or ICMP errors |
+| IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
 | TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
 | IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
@@ -396,4 +423,4 @@ TCG in this workspace (no `/dev/kvm`).
 
 Evidence: `tests/net/`, `tests/virtio/virtio_net_test.py`,
 `tests/linux/socket_poll_probe.c`, `tests/linux/getaddrinfo_probe.c`,
-`tests/net/ipv6_test.py`, `tests/net/netlink_probe.c`, `Makefile` recipes.
+`tests/net/ipv6_test.py`, `tests/net/ipv4_frag_test.py`, `user/programs/fragtest.rs`, `tests/net/netlink_probe.c`, `Makefile` recipes.

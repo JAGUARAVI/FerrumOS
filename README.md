@@ -26,7 +26,7 @@ panel, launcher, taskbar, live terminal and application windows. Captured by
 | Native ABI | `syscall` v2 (preferred) and `int 0x80` v1; numbers 0–82 (66 retired); vDSO v3 clock/identity page, batched `readv`/`writev`, registered poll sets. |
 | Linux ABI | `syscall`/`sysret`, private PML4; static, dynamic and PIE glibc, in-tree `ld.so`, pthreads/futex/TLS, fork/exec/wait4/signals, demand-paged anonymous memory, COW fork, page cache, `/proc` and `/sys`, seccomp, io_uring, namespaces, PTY job control, bounded ASLR, QuickJS/Boa. |
 | Storage | FerrumFS2 is the persistent `/disk` filesystem: COW metadata, crash-tested writes, snapshots, xattrs/ACLs, 300 MiB file test; ATA, AHCI, NVMe and virtio-blk; MBR/GPT including backup recovery; 512-byte and 4Kn sectors. |
-| Networking | e1000 and virtio-net; ARP, IPv4, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; IPv6 loopback/link-local with NDP/SLAAC and a bounded external slirp path; native and Linux sockets; read-only netlink route dumps. |
+| Networking | e1000 and virtio-net; ARP, IPv4, ICMP, UDP, DNS, DHCP, NTP, TCP client/server; IPv4 UDP/ICMP fragmentation and bounded reassembly; IPv6 loopback/link-local with NDP/SLAAC and a bounded external slirp path; native and Linux sockets; read-only netlink route dumps. |
 | USB and input | xHCI HID keyboard/mouse/tablet, USB 2.0 hubs, USB 3.x SuperSpeed ports, BOT/SCSI storage and hotplug; PS/2 and virtio-tablet input. |
 | Graphics/audio | Framebuffer console; virtio-gpu KMS, dumb buffers, GEM/PRIME, virgl clear; bounded Vulkan loader/ICD probe; Intel HDA playback with a small software mixer. |
 | Desktop | Native Rust toolkit and shell on a bounded Wayland `wl_shm`/xdg-shell compositor, with a real `libwayland-client` proof; native D-Bus broker; clipboard. Not GNOME/KDE/Hyprland parity. |
@@ -143,6 +143,7 @@ make test-aslr     # Linux stack/mmap/PIE/ld.so randomization
 make test-fs       # FFS2/FFS2 mount, FAT32, AHCI/NVMe
 make test-ffs2     # FFS2 read-only + kernel COW write/crash + snapshots
 make test-net      # e1000, ping, HTTP, DNS
+make test-ipv4-frag # IPv4 fragment/reassembly self-test + slirp
 make test-smp      # AP bring-up and -smp 1/4
 make test-fonts    # console table, font licenses, families and aliases
 make test-desktop  # desktop toolkit/shell, QMP pixels and input
@@ -167,8 +168,9 @@ workspace has no `/dev/kvm`.
   pkeys, Landlock, fanotify, ptrace and the new mount API.
 - FFS2 lacks quotas, LSM labels, online fsck/repair, writable snapshots and
   reflink; VFS is capped at 1024 nodes and 64-byte names.
-- IPv6 external routing, MLD, DHCPv6/RDNSS and IPv4 fragmentation are
-  incomplete; the network stack is IPv4-first and polled.
+- IPv4 fragmentation/reassembly is bounded to 8192 bytes and four slots; no
+  PMTUD/DF. IPv6 external routing, MLD and DHCPv6/RDNSS are incomplete; the
+  network stack is IPv4-first and polled.
 - USB/AHCI/NVMe/GPU coverage is QEMU-first; there is no physical-hardware
   validation claim.
 - The desktop is a native M1, not GNOME/KDE/Hyprland. Native desktop/browser

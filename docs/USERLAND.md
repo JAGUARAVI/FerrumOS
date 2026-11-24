@@ -19,7 +19,8 @@ Evidence: `user/build.sh`, `user/validate.sh`, `user/user.ld`,
 ## Image placement and startup
 
 `make` packs validated programs into the read-only embedded initrd as
-`/bin/<name>` (52 binaries; `js` is the exception) plus this `/etc` set. The
+`/bin/<name>` (53 binaries in the current source tree; `js` is built
+separately for `/disk/bin/js`) plus this `/etc` set. The
 initrd is a compressed FINITRD2/LZ4 container with at most 128 entries,
 63-byte names and a 16 MiB decompressed cap.
 
@@ -69,13 +70,15 @@ Services and larger tools:
 | `svcd`, `svc` | initrd | service supervisor and control CLI |
 | `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI |
 | `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
-| `desktop` | initrd | native desktop shell; `gui` starts `/bin/desktop` |
+| `desktop` | initrd | legacy framebuffer desktop; `gui` starts `/bin/desktop` |
+| `ferrum-desktop` | `/disk/bin/ferrum-desktop` | native Wayland toolkit/shell client on the shipped compositor |
 | `js` | `/disk/bin/js` | native Boa-based JavaScript runtime, too large for the initrd |
 | `tone`, `audiotone`, `audiocontrol` | initrd | HDA playback smoke client, configurable PCM client, mixer control |
 | `bench`, `abibench` | initrd | syscall/memory benchmark and matched native-ABI workload timer |
 
 Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
-`nativeabi`, `nettest`, PTY/shell/security probes) ship in the initrd but are
+`nativeabi`, `nettest`, `fragtest`, PTY/shell/security probes) ship in the
+initrd but are
 not a stable CLI.
 
 Evidence: first doc comment and argument parsing of each

@@ -79,7 +79,7 @@ Run the matching gate for the area you change:
 | Core boot, images, fonts | `make test`, `make test-selftest`, `make verify`, `make test-fonts`, `python3 tools/font2rs.py --check` |
 | Memory/SMP/IRQ | `make test-pmm`, `make test-pmm-ab`, `make test-smp`, `make test-irq` |
 | Filesystems | `make test-fs`, `make test-ffs2`, `make test-ffs2-rw`, `make test-ffs2-snap`, `make test-largefile`, `make test-4kn`, `tests/ffs2/run.sh` |
-| Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
+| Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-ipv4-frag`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg`, `make test-bash-plugins`, `make test-zsh-module` |

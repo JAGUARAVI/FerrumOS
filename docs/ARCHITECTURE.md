@@ -154,12 +154,12 @@ Current build facts from the linked ELF:
 
 ```text
 __kernel_start = 0x01000000
-__kernel_end   = 0x01c91000
-__stack_top    = 0x01d11000
-build/kernel.bin = 11,957,264 bytes
+__kernel_end   = 0x01ca8000
+__stack_top    = 0x01d28000
+build/kernel.bin = 12,027,120 bytes
 ```
 
-The image, BSS, and 512 KiB boot stack occupy 13.07 MiB of the 64 MiB growth
+The image, BSS, and 512 KiB boot stack occupy 13.16 MiB of the 64 MiB growth
 bound. The linker asserts `__kernel_start == 0x01000000` and
 `__stack_top <= __kernel_start + 0x04000000`; both pass.
 
@@ -589,12 +589,13 @@ layer, VFS devtmpfs, network stack or input layer. MMIO BARs above the low
 identity window live at `0xFFFF_C000_0000_0000` upward, one PML4 slot per
 512 GiB.
 
+
 | Subsystem | Files | Coverage | Gate / limits |
 |-----------|-------|----------|---------------|
 | Block | `ata.rs`, `ahci.rs`, `nvme.rs` | ATA bus-master DMA/PIO (LBA28/48), AHCI port DMA, NVMe single queue + namespace 1 with MSI-X/MSI or polled fallback | `make test-fs`, `tests/nvme`, `make test-irq`; all polled except the NVMe completion vector |
 | virtio-blk/net | `virtio.rs`, `virtio_blk.rs`, `virtio_net.rs` | modern virtio 1.0 PCI transport | `make test-virtio` |
 | USB | `usb.rs`, `usb_hid.rs` | xHCI root ports and USB 2.0 hubs, boot HID, BOT storage | `make test-usb`, `test-usb-hub`, `test-usb-storage`; PIT-polled |
-| Network | `e1000.rs`, `virtio_net.rs`, `net.rs` | IPv4, ARP/ICMP/UDP/TCP/DNS/DHCP, loopback IPv6, sockets | `make test-net`; no external IPv6/NDP |
+| Network | `e1000.rs`, `virtio_net.rs`, `net.rs` | IPv4 (incl. bounded UDP/ICMP fragmentation/reassembly), ARP/ICMP/UDP/TCP/DNS/DHCP, IPv6 loopback/link-local/NDP/SLAAC with a bounded external slirp path, sockets | `make test-net`, `test-ipv6`, `test-ipv4-frag` |
 | Audio | `hda.rs` | Intel HDA playback, CORB/RIRB, 16-entry BDL, `/dev/audio` | `make test-audio`; no capture/mixer/hotplug |
 | Graphics | `drm.rs`, `virtio.rs` | virtio-gpu KMS/GEM/PRIME subset, framebuffer console | `make test-drm`; see [GRAPHICS.md](GRAPHICS.md) |
 | Input | `keyboard.rs`, `mouse.rs`, `usb_hid.rs`, `virtio_input.rs`, `evdev.rs` | PS/2 and USB HID, structured input events, evdev | `make test-usb`, browser/GUI tests |
@@ -604,8 +605,8 @@ identity window live at `0xFFFF_C000_0000_0000` upward, one PML4 slot per
 The xHCI path supports boot keyboards, boot mice, absolute HID tablets,
 USB 2.0 hubs (single-TT alt 0 for multi-TT) and Bulk-Only Transport storage.
 There is no EHCI/UHCI, SuperSpeed hub support, UAS, isochronous transfer,
-multiple LUNs, or USB 4Kn. Network is polled; the e1000 driver is IPv4 only
-and the virtio-net path shares the same stack. The in-tree browser, TLS and
+multiple LUNs, or USB 4Kn. Network is polled; e1000 and virtio-net share the
+same IPv4/IPv6 stack. The in-tree browser, TLS and
 desktop consume these interfaces; driver-specific limits are in
 [DRIVERS.md](DRIVERS.md), [NETWORKING.md](NETWORKING.md) and
 [GRAPHICS.md](GRAPHICS.md).

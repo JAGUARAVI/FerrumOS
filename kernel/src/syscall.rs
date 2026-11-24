@@ -681,7 +681,33 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     done as i64
 }
 
+/// One UDP write is one datagram.  Copy the whole payload in a single bounded
+/// buffer and let the IPv4 layer fragment it; chunking here would silently turn
+/// one 4000-byte datagram into several smaller ones.
+unsafe fn udp_write_one(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    const EMSGSIZE: i64 = -90;
+    if len == 0 {
+        return 0;
+    }
+    if len > crate::net::UDP_MAX_PAYLOAD {
+        return EMSGSIZE;
+    }
+    let mut buf = [0u8; crate::net::UDP_MAX_PAYLOAD];
+    if user::read_user(pml4, ptr, &mut buf[..len]).is_err() {
+        return EFAULT;
+    }
+    let w = crate::net::socket_send(id, &buf[..len]);
+    if w == 0 {
+        EAGAIN
+    } else {
+        w as i64
+    }
+}
+
 unsafe fn socket_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
+    if crate::net::socket_is_udp(id) {
+        return udp_write_one(id, pml4, ptr, len);
+    }
     let mut buf = [0u8; 2048];
     let mut done = 0usize;
     while done < len {
@@ -3286,6 +3312,9 @@ unsafe fn do_send(sid: u8, ptr: u64, len: usize) -> i64 {
         return EINVAL;
     }
     let pml4 = (*sched::current()).pml4;
+    if crate::net::socket_is_udp(sid) {
+        return udp_write_one(sid, pml4, ptr, len);
+    }
     let mut buf = [0u8; 2048];
     let mut done = 0usize;
     while done < len {

@@ -105,9 +105,10 @@ control ports.
   `tests/fs/ata_dma_test.py` (not a `make` target). It compares DMA and
   `FERRUM_ATA_FORCE_PIO=1` kernels on the same FFS2 image and requires
   byte-identical data and fsck-clean media; it does not claim a speedup.
-  LBA48 high-offset and injected-failure phases are opt-in and were not
-  executed on the final host run. No physical-hardware or UDMA-mode
-  negotiation claim is made.
+  The opt-in LBA48 high-offset and injected-failure phases both passed on the
+  merged tree: high-LBA reads/writes used `READ/WRITE DMA EXT`, and an injected
+  post-DRQ timeout recovered through PIO and resumed DMA. No physical-hardware
+  or UDMA-mode negotiation claim is made.
 
 Evidence: `kernel/src/ata.rs` (`setup_dma`, `dma_ok`, bus-master probe, PRDT setup,
 `read_sectors_locked`, `write_sectors_locked`, `flush`),

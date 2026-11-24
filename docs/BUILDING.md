@@ -239,7 +239,7 @@ matching subsystem target for a change in that area:
 | Filesystems and storage | `test-fs`, `test-ffs2`, `test-ffs2-rw`, `test-ffs2-snap`, `test-largefile`, `test-4kn`, `test-fs-ahci` |
 | Fonts and rendering assets | `test-fonts`, `tools/font2rs.py --check` |
 | Linux ABI security | `test-aslr`, `test-security` |
-| Networking | `test-net`, `test-net-e1000e`, `test-virtio-net`, `test-net-sockets`, `test-tcp-server`, `test-tcp-m4`, `test-ipv6` |
+| Networking | `test-net`, `test-net-e1000e`, `test-virtio-net`, `test-net-sockets`, `test-tcp-server`, `test-tcp-m4`, `test-ipv6`, `test-ipv4-frag` |
 | Linux ABI and processes | `test-linux`, `test-threads`, `test-exec`, `test-native-linux`, `test-ptyjob`, `test-shelljobs` |
 | Native ABI and shell | `test-nativeapi`, `test-nativeabi`, `test-nativepty`, `test-shell`, `test-shell-edit`, `test-security` |
 | Browser and JS | `test-browser`, `test-browser-tls`, `test-browser-http2`, `test-browser-native`, `test-browser-img`, `test-nativejs`, `test-dom` |

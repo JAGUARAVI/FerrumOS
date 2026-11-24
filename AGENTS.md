@@ -71,7 +71,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
+  `make test-nativeabi`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`, `make test-ipv4-frag`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1d11000` and `__kernel_end` `0x1c91000` (11.9 MiB kernel binary). Do not
+  `0x1d28000` and `__kernel_end` `0x1ca8000` (12,027,120 bytes). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -336,8 +336,8 @@ The user's explicit steering for this repository:
   `0xFFFF_C100_0000_0000`.
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
-  ~11.9 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1d11000 in this worktree). Check `nm` after drivers and keep large
+  ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  0x1d28000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
@@ -409,7 +409,10 @@ The user's explicit steering for this repository:
   ports advance monotonically through 49152..65535 so a closed connection is
   not immediately reused while the peer still has it in TIME_WAIT. `ntp
   <server[:port]>` performs an SNTP request and updates the cached RTC/PIT
-  wall clock. IPv6 has loopback, link-local, NDP and SLAAC paths plus Linux
+  wall clock. IPv4 UDP/ICMP fragmentation and reassembly are bounded to
+  8192-byte datagrams, four slots and a strict overlap policy; TCP uses
+  `TCP_MSS = 1200` and is not fragmented. Run `make test-ipv4-frag`. IPv6 has
+  loopback, link-local, NDP and SLAAC paths plus Linux
   `AF_INET6`, with a bounded external QEMU-slirp TCP path tested when the host
   has a global address; DHCPv6, MLD, AAAA DNS and a general Internet-scale
   IPv6 claim remain absent. There are no VLANs or link-state events. See `docs/NETWORKING.md`.
