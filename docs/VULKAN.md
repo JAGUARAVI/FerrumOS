@@ -226,6 +226,42 @@ ICD is available.  Smallest next step: stage SwiftShader (or a newer/older
 Mesa lavapipe) and rerun `make test-vulkan-compute`.  The guest itself does not
 need a kernel change for V1.
 
+## 8.1 Host RTX 4060 Vulkan baseline (2026-11-24)
+
+The real-GPU laptop is reachable at `jaguar@100.116.115.73` over Tailscale
+(`zephyrus-g14-cachyos`).  It has an RTX 4060 Laptop GPU (driver 615.78.08),
+KVM, QEMU 11.1.2, virglrenderer 1.3.0 with the Venus protocol, and the NVIDIA
+Vulkan ICD (`api_version` 1.4.351).  This is a **host** Vulkan baseline, not
+FerrumOS guest Vulkan.
+
+Host probe and compute results, using the checked-in
+`tests/vulkan/vkprobe.c` and `vkcompute.c` against
+`/usr/share/vulkan/icd.d/nvidia_icd.json`:
+
+```text
+VK-PROBE-LOADER 1.4.363
+VK-PROBE-DEV 0 name="NVIDIA GeForce RTX 4060 Laptop GPU" type=DISCRETE_GPU api=1.4.351
+VK-COMPUTE-DEVICE name="NVIDIA GeForce RTX 4060 Laptop GPU" type=DISCRETE_GPU api=1.4.351
+VK-COMPUTE-OK pattern=A count=64 seed=12345678
+VK-COMPUTE-OK pattern=B count=32 seed=9e3779b9
+VK-COMPUTE-TAIL-OK unchanged=32
+VK-COMPUTE-PASS
+```
+
+This exposed a real probe bug: the V1 code dispatched pattern B as `COUNT/2`
+(32) workgroups of 64 invocations, so words 32..63 were overwritten.  The
+fix (commit `69fc0a6c`) dispatches one 32-invocation workgroup; the SPIR-V
+also validates with `spirv-val`.  The same corrected probe now passes on the
+RTX 4060.
+
+**Guest blocker:** FerrumOS has a bounded virtio-gpu KMS driver but no
+Venus context, no virtio-gpu Vulkan transport, no blob-resource/fence path and
+no guest Vulkan ICD; `docs/DRM_KMS.md` lists no GBM/EGL/GLES/Vulkan.  The V0/V1
+guest tests therefore still exercise lavapipe (CPU llvmpipe), not the RTX
+4060.  No guest GPU/Venus/WSI claim is made.  The next real-GPU step is the
+Venus transport (`VIRGL_RENDER_MODE_VENUS`, blob resources/fences, guest ICD)
+and then a guest compute test on this laptop over KVM.
+
 ## 9. Non-claims
 
 This document does not claim Vulkan support, GPU acceleration, Vulkan CTS
