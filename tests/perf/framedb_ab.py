@@ -51,7 +51,11 @@ def ensure_probe(work):
 
 
 def hostfs():
-    for p in (BUILD / "hostfs", ROOT / "hostfs" / "target" / "release" / "hostfs"):
+    for p in (
+        BUILD / "hostfs",
+        ROOT / "hostfs" / "target" / "release" / "hostfs",
+        pathlib.Path("/home/ubuntu/my_own_os/hostfs/target/release/hostfs"),
+    ):
         if p.is_file():
             return p
     fail("hostfs binary missing; run make hostfs")
@@ -95,7 +99,7 @@ def make_image(kernel, probe, work, tag):
 def run_probe(disk, work, tag, timeout):
     commands = work / f"{tag}-commands.txt"
     commands.write_text(
-        f"run linux /disk/{PROBE_NAME}\n"
+        f"linux /disk/{PROBE_NAME}\n"
         "expect:FRAMEDB-OK\n"
         "shutdown\n",
         encoding="ascii",
@@ -166,7 +170,8 @@ def main():
     print("\nFRAMEDB A/B (median ns; ratio = baseline/candidate, >1 candidate faster)")
     print(f"{'metric':16} {'baseline':>12} {'candidate':>12} {'ratio':>8}")
     for k in METRICS:
-        b, c = med["baseline"][k], med["candidate"][k]
+        b = int(med["baseline"][k])
+        c = int(med["candidate"][k])
         ratio = (b / c) if c else 0.0
         print(f"{k:16} {b:12d} {c:12d} {ratio:8.3f}x")
     print(f"\nfail counts: baseline={fails['baseline']} candidate={fails['candidate']}")
