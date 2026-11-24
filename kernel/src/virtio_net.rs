@@ -25,7 +25,10 @@ const BUF_SIZE: usize = 2048;
 const HDR_LEN: usize = 12;
 const RX_PAGES: usize = QUEUE_SIZE as usize * BUF_SIZE / 4096;
 const TX_PAGES: usize = QUEUE_SIZE as usize * BUF_SIZE / 4096;
-const TX_TIMEOUT_MS: u64 = 250;
+/// Bound for waiting on a specific TX descriptor.  Completion is tracked per
+/// descriptor and reclaimed opportunistically, so this is only reached when
+/// the whole ring is in flight.
+const TX_TIMEOUT_MS: u64 = 5;
 const MAX_RECOVERIES: u32 = 2;
 
 const VIRTIO_NET_F_MAC: u32 = 1 << 5;
@@ -45,6 +48,10 @@ pub struct VirtioNet {
     rx_pa: u64,
     tx_pa: u64,
     tx_next: u16,
+    /// `tx_done[i]` is true when descriptor `i` is free for reuse.  Used-ring
+    /// completions can arrive out of order, so a plain outstanding counter is
+    /// not enough to prove a *specific* buffer is safe to overwrite.
+    tx_done: [bool; QUEUE_SIZE as usize],
     stats: NetStats,
     recoveries: u32,
     pci: PciDevice,
@@ -63,6 +70,7 @@ impl VirtioNet {
             rx_pa: 0,
             tx_pa: 0,
             tx_next: 0,
+            tx_done: [true; QUEUE_SIZE as usize],
             stats: NetStats::empty(),
             recoveries: 0,
             pci: PciDevice::empty(),
@@ -159,6 +167,7 @@ impl VirtioNet {
             rx_pa,
             tx_pa,
             tx_next: 0,
+            tx_done: [true; QUEUE_SIZE as usize],
             stats: NetStats::empty(),
             recoveries: 0,
             pci: *dev,
@@ -261,15 +270,45 @@ impl VirtioNet {
         }
     }
 
-    /// Drain one received frame.  The virtio-net header is consumed; the
-    /// caller gets a bare Ethernet frame.
-    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
-        if !self.present {
-            return None;
-        }
-        self.health()?;
+    /// Reap completed TX descriptors.  Out-of-order completion is handled by
+    /// marking the individual descriptor id free.
+    fn reclaim_tx(&mut self) {
+        let q = self.tx;
         let mut guard = 0usize;
-        loop {
+        while guard < q.size as usize {
+            guard += 1;
+            match self.transport.pop_used(&mut self.tx) {
+                Some((id, _)) => {
+                    let i = id as usize;
+                    if i < self.tx_done.len() {
+                        self.tx_done[i] = true;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Drain up to `max` received frames.  The virtio-net header is consumed;
+    /// `out[i * stride ..]` gets a bare Ethernet frame.  Returns the count.
+    pub fn poll_batch(
+        &mut self,
+        out: &mut [u8],
+        stride: usize,
+        max: usize,
+        lens: &mut [usize],
+    ) -> usize {
+        if !self.present || stride > BUF_SIZE || out.len() < stride * max {
+            return 0;
+        }
+        if self.health().is_none() {
+            return 0;
+        }
+        self.reclaim_tx();
+        let mut got = 0usize;
+        let mut released = 0usize;
+        let mut guard = 0usize;
+        while got < max {
             guard += 1;
             if guard > self.rx.size as usize * 2 {
                 break;
@@ -277,6 +316,7 @@ impl VirtioNet {
             let Some((id, len)) = self.transport.pop_used(&mut self.rx) else {
                 break;
             };
+            released += 1;
             let id16 = id as u16;
             let len = len as usize;
             if id16 >= self.rx.size {
@@ -286,41 +326,53 @@ impl VirtioNet {
             let mut frame_len = 0usize;
             if len > HDR_LEN && len <= BUF_SIZE {
                 frame_len = len - HDR_LEN;
-                if frame_len <= out.len() {
+                if frame_len <= stride {
                     unsafe {
                         core::ptr::copy_nonoverlapping(
                             (self.rx_pa + id16 as u64 * BUF_SIZE as u64 + HDR_LEN as u64)
                                 as *const u8,
-                            out.as_mut_ptr(),
+                            out.as_mut_ptr().add(got * stride),
                             frame_len,
                         );
                     }
                     self.stats.rx_packets += 1;
                     self.stats.rx_bytes += frame_len as u64;
+                    lens[got] = frame_len;
+                    got += 1;
                 } else {
                     self.stats.rx_errors += 1;
-                    frame_len = 0;
                 }
             } else {
                 self.stats.rx_errors += 1;
             }
             self.rearm_rx(id16);
-            if frame_len != 0 {
-                self.transport.notify(&self.rx);
-                return Some(frame_len);
-            }
         }
-        // Re-arm batching may have published descriptors; notify once even if
-        // no frame was returned (all consumed descriptors were dropped).
-        self.transport.notify(&self.rx);
-        None
+        if released > 0 {
+            self.transport.notify(&self.rx);
+        }
+        got
     }
 
-    pub fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+    /// Single-frame compatibility wrapper.
+    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        let mut lens = [0usize; 1];
+        if self.poll_batch(out, out.len().min(BUF_SIZE), 1, &mut lens) == 1 {
+            Some(lens[0])
+        } else {
+            None
+        }
+    }
+
+    /// Copy the header/payload pieces once into one TX buffer and post it.
+    /// The specific descriptor is only reused after its own used-ring
+    /// completion has been observed; when the whole ring is in flight the wait
+    /// is bounded to `TX_TIMEOUT_MS` and no global lock is held by the driver.
+    pub fn transmit_parts(&mut self, parts: &[&[u8]]) -> Result<(), NetError> {
         if !self.present {
             return Err(NetError::NoDevice);
         }
-        if frame.len() > MAX_FRAME || frame.len() + HDR_LEN > BUF_SIZE {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total == 0 || total > MAX_FRAME || total + HDR_LEN > BUF_SIZE {
             return Err(NetError::FrameTooLarge);
         }
         if !self.link_up() {
@@ -331,47 +383,54 @@ impl VirtioNet {
         if !self.present {
             return Err(NetError::NoDevice);
         }
+        self.reclaim_tx();
         let q = self.tx;
         let idx = self.tx_next % q.size;
+        if !self.tx_done[idx as usize] {
+            let start = crate::pit::tsc();
+            loop {
+                self.reclaim_tx();
+                if self.tx_done[idx as usize] {
+                    break;
+                }
+                if crate::virtio::elapsed_ms(start, TX_TIMEOUT_MS) {
+                    self.stats.tx_errors += 1;
+                    return Err(NetError::Timeout);
+                }
+                core::hint::spin_loop();
+            }
+        }
         let buf = self.tx_pa + idx as u64 * BUF_SIZE as u64;
         unsafe {
             // Header: flags/gso_type/hdr_len/gso_size/csum_start/
             // csum_offset/num_buffers.  All zero: no offloads were
             // negotiated and MRG_RXBUF is off, so num_buffers is unused.
             core::ptr::write_bytes(buf as *mut u8, 0, HDR_LEN);
-            core::ptr::copy_nonoverlapping(
-                frame.as_ptr(),
-                (buf + HDR_LEN as u64) as *mut u8,
-                frame.len(),
-            );
+            let mut dst = (buf + HDR_LEN as u64) as *mut u8;
+            for p in parts {
+                core::ptr::copy_nonoverlapping(p.as_ptr(), dst, p.len());
+                dst = dst.add(p.len());
+            }
         }
         self.transport.write_desc(
             &q,
             idx,
             buf,
-            (HDR_LEN + frame.len()) as u32,
+            (HDR_LEN + total) as u32,
             0,
             0,
         );
+        self.tx_done[idx as usize] = false;
         self.transport.add_avail(&q, idx);
-        match self.transport.wait_used(&mut self.tx, TX_TIMEOUT_MS) {
-            Some((id, _)) => {
-                if id as u16 != idx {
-                    self.stats.tx_errors += 1;
-                    return Err(NetError::Timeout);
-                }
-                self.tx_next = (idx + 1) % q.size;
-                self.stats.tx_packets += 1;
-                self.stats.tx_bytes += frame.len() as u64;
-                Ok(())
-            }
-            None => {
-                self.stats.tx_errors += 1;
-                // A wedged TX queue is not reused without a reset.
-                let _ = self.recover();
-                Err(NetError::Timeout)
-            }
-        }
+        self.tx_next = (idx + 1) % q.size;
+        self.stats.tx_packets += 1;
+        self.stats.tx_bytes += total as u64;
+        Ok(())
+    }
+
+    /// Single-buffer form used by ARP/NDP and the `NetDevice` trait.
+    pub fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        self.transmit_parts(&[frame])
     }
 
     pub fn statistics(&self) -> NetStats {
@@ -419,6 +478,7 @@ impl VirtioNet {
         self.rx = rx;
         self.tx = tx;
         self.tx_next = 0;
+        self.tx_done = [true; QUEUE_SIZE as usize];
         self.post_rx_all();
         self.refresh_link();
         crate::kprintln!(

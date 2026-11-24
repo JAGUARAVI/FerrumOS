@@ -14,6 +14,11 @@ pub const RX_RING: usize = 32;
 pub const TX_RING: usize = 32;
 pub const BUFFER_SIZE: usize = 2048;
 pub const MAX_FRAME: usize = 1518;
+/// Only a completely full TX ring waits, and only this long.  Completion is
+/// reclaimed lazily (on the next poll/transmit), so the normal path posts the
+/// descriptor and returns instead of spinning for the DD bit under the global
+/// network lock.
+const TX_FULL_WAIT_MS: u64 = 2;
 
 const DEVICE_WINDOW: u64 = 0xFFFF_C000_0000_0000;
 
@@ -156,6 +161,10 @@ pub struct E1000 {
     tx_buf_phys: u64,
     rx_cur: usize,
     tx_cur: usize,
+    /// Oldest descriptor whose completion has not been reclaimed yet, and the
+    /// number of descriptors currently owned by the device.
+    tx_head: usize,
+    tx_count: usize,
     stats: NetStats,
     dev: PciDevice,
     present: bool,
@@ -174,6 +183,8 @@ impl E1000 {
             tx_buf_phys: 0,
             rx_cur: 0,
             tx_cur: 0,
+            tx_head: 0,
+            tx_count: 0,
             stats: NetStats::empty(),
             dev: PciDevice::empty(),
             present: false,
@@ -190,11 +201,11 @@ impl E1000 {
         unsafe { write_volatile(self.mmio.add(offset as usize) as *mut u32, value) }
     }
 
-    fn rx_desc(&mut self, i: usize) -> *mut RxDesc {
+    fn rx_desc(&self, i: usize) -> *mut RxDesc {
         unsafe { (self.rx_ring_phys as *mut RxDesc).add(i) }
     }
 
-    fn tx_desc(&mut self, i: usize) -> *mut TxDesc {
+    fn tx_desc(&self, i: usize) -> *mut TxDesc {
         unsafe { (self.tx_ring_phys as *mut TxDesc).add(i) }
     }
 
@@ -345,6 +356,8 @@ impl E1000 {
         self.reg_write(TDH, 0);
         self.reg_write(TDT, 0);
         self.tx_cur = 0;
+        self.tx_head = 0;
+        self.tx_count = 0;
         self.reg_write(TCTL, TCTL_EN | TCTL_PSP | TCTL_CT | TCTL_COLD);
 
         // Link up (QEMU's emulated PHY links immediately, but give the
@@ -418,39 +431,77 @@ impl E1000 {
         self.dev
     }
 
-    /// Drain completed RX descriptors into `out`, returning the first frame.
-    /// Frames that arrive while the caller is not looking are simply lost once
-    /// the ring wraps, which is acceptable for this polling stack.
-    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+    /// Read one TX descriptor status bit.  Volatile: the NIC sets DD by DMA
+    /// and the compiler must not hoist the read out of a wait loop.
+    #[inline]
+    fn tx_status(&self, i: usize) -> u8 {
+        unsafe { read_volatile(&(*self.tx_desc(i)).status) }
+    }
+
+    /// Return completed TX descriptors to the free pool.  Never waits: a
+    /// descriptor whose DD bit is clear is still owned by the device.
+    fn reclaim_tx(&mut self) {
         if !self.present {
-            return None;
+            return;
         }
-        let mut found = None;
-        let mut guard = 0;
-        while guard < RX_RING * 2 {
+        while self.tx_count > 0 {
+            if self.tx_status(self.tx_head) & TX_STATUS_DD == 0 {
+                break;
+            }
+            unsafe {
+                (*self.tx_desc(self.tx_head)).status = 0;
+            }
+            self.tx_head = (self.tx_head + 1) % TX_RING;
+            self.tx_count -= 1;
+        }
+    }
+
+    /// Drain up to `max` completed RX frames.  Each frame is copied to
+    /// `out[i * stride ..]` and its length stored in `lens[i]`; the return
+    /// value is the number of frames.  Descriptors that do not hold a whole
+    /// in-range frame are released and counted as errors, never silently
+    /// dropped while a later frame in the same ring pass is discarded.
+    pub fn poll_batch(
+        &mut self,
+        out: &mut [u8],
+        stride: usize,
+        max: usize,
+        lens: &mut [usize],
+    ) -> usize {
+        if !self.present || stride > BUFFER_SIZE || out.len() < stride * max {
+            return 0;
+        }
+        self.reclaim_tx();
+        let mut got = 0usize;
+        let mut guard = 0usize;
+        while guard < RX_RING * 2 && got < max {
             guard += 1;
             let d = self.rx_desc(self.rx_cur);
-            let status = unsafe { (*d).status };
+            let status = unsafe { read_volatile(&(*d).status) };
             if status & RX_STATUS_DD == 0 {
                 break;
             }
-            let len = unsafe { (*d).length } as usize;
-            if found.is_none() && status & RX_STATUS_EOP != 0 && len <= out.len() && len <= BUFFER_SIZE && len > 0 {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        self.rx_buffer(self.rx_cur) as *const u8,
-                        out.as_mut_ptr(),
-                        len,
-                    );
-                }
-                found = Some(len);
-                self.stats.rx_packets += 1;
-                self.stats.rx_bytes += len as u64;
-            } else if len > 0 {
+            let len = unsafe { read_volatile(&(*d).length) } as usize;
+            if len > 0 {
                 self.stats.rx_packets += 1;
                 self.stats.rx_bytes += len as u64;
             }
-            if unsafe { (*d).errors } != 0 {
+            if status & RX_STATUS_EOP != 0 && len > 0 && len <= stride && len <= BUFFER_SIZE {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        self.rx_buffer(self.rx_cur) as *const u8,
+                        out.as_mut_ptr().add(got * stride),
+                        len,
+                    );
+                }
+                lens[got] = len;
+                got += 1;
+            } else if len > 0 {
+                // Multi-descriptor or oversized frame: the stack has no
+                // reassembly, so account it as an error and continue.
+                self.stats.rx_errors += 1;
+            }
+            if unsafe { read_volatile(&(*d).errors) } != 0 {
                 self.stats.rx_errors += 1;
             }
             unsafe {
@@ -462,28 +513,59 @@ impl E1000 {
             self.reg_write(RDT, self.rx_cur as u32);
             self.rx_cur = (self.rx_cur + 1) % RX_RING;
         }
-        found
+        got
     }
 
-    /// Transmit one frame, waiting for the descriptor's DD bit. QEMU raises
-    /// it immediately; the timeout protects against a wedged ring.
-    pub fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+    /// Single-frame compatibility wrapper used by `NetDevice::recv_frame`.
+    pub fn poll(&mut self, out: &mut [u8]) -> Option<usize> {
+        let mut lens = [0usize; 1];
+        if self.poll_batch(out, out.len().min(BUFFER_SIZE), 1, &mut lens) == 1 {
+            Some(lens[0])
+        } else {
+            None
+        }
+    }
+
+    /// Copy header/payload pieces into one TX buffer and post it.  Payload is
+    /// copied exactly once and the completion is not waited for; the ring is
+    /// reclaimed on the next transmit/poll, and only a completely full ring
+    /// waits (bounded) for the oldest descriptor.
+    pub fn transmit_parts(&mut self, parts: &[&[u8]]) -> Result<(), NetError> {
         if !self.present {
             return Err(NetError::NoDevice);
         }
-        if frame.len() > MAX_FRAME || frame.len() > BUFFER_SIZE {
+        let total: usize = parts.iter().map(|p| p.len()).sum();
+        if total == 0 || total > MAX_FRAME || total > BUFFER_SIZE {
             return Err(NetError::FrameTooLarge);
         }
         if !self.link {
             return Err(NetError::LinkDown);
         }
+        self.reclaim_tx();
+        if self.tx_count == TX_RING {
+            let start = crate::pit::tsc();
+            loop {
+                self.reclaim_tx();
+                if self.tx_count < TX_RING {
+                    break;
+                }
+                if tsc_elapsed_ms(start) > TX_FULL_WAIT_MS {
+                    self.stats.tx_errors += 1;
+                    return Err(NetError::Timeout);
+                }
+                core::hint::spin_loop();
+            }
+        }
         let idx = self.tx_cur;
         unsafe {
-            let dst = self.tx_buffer(idx) as *mut u8;
-            core::ptr::copy_nonoverlapping(frame.as_ptr(), dst, frame.len());
+            let mut dst = self.tx_buffer(idx) as *mut u8;
+            for p in parts {
+                core::ptr::copy_nonoverlapping(p.as_ptr(), dst, p.len());
+                dst = dst.add(p.len());
+            }
             let d = self.tx_desc(idx);
             (*d).addr = self.tx_buffer(idx);
-            (*d).length = frame.len() as u16;
+            (*d).length = total as u16;
             (*d).cso = 0;
             (*d).cmd = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
             (*d).status = 0;
@@ -491,26 +573,16 @@ impl E1000 {
             (*d).special = 0;
         }
         self.reg_write(TDT, ((idx + 1) % TX_RING) as u32);
-        let start = crate::pit::tsc();
-        loop {
-            let status = unsafe { (*self.tx_desc(idx)).status };
-            if status & TX_STATUS_DD != 0 {
-                break;
-            }
-            if tsc_elapsed_ms(start) > 10 {
-                self.stats.tx_errors += 1;
-                // Reclaim the descriptor so a stuck ring can be reused.
-                unsafe {
-                    (*self.tx_desc(idx)).status = TX_STATUS_DD;
-                }
-                return Err(NetError::Timeout);
-            }
-            core::hint::spin_loop();
-        }
         self.tx_cur = (idx + 1) % TX_RING;
+        self.tx_count += 1;
         self.stats.tx_packets += 1;
-        self.stats.tx_bytes += frame.len() as u64;
+        self.stats.tx_bytes += total as u64;
         Ok(())
+    }
+
+    /// Single-buffer form used by ARP/NDP and the `NetDevice` trait.
+    pub fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
+        self.transmit_parts(&[frame])
     }
 
     pub fn link_up(&self) -> bool {
@@ -525,11 +597,14 @@ impl E1000 {
         self.stats
     }
 
-    /// Re-read the link bit; QEMU user networking comes up after boot.
+    /// Re-read the link bit; QEMU user networking comes up after boot.  Also
+    /// reaps completed TX descriptors so the ring does not stay full while the
+    /// stack is idle.
     pub fn refresh_link(&mut self) -> bool {
         if !self.present {
             return false;
         }
+        self.reclaim_tx();
         let status = self.reg_read(STATUS);
         self.link = status & 0x2 != 0;
         self.link

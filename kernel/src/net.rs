@@ -64,10 +64,34 @@ impl Nic {
         }
     }
 
+    /// Drain up to `max` completed RX frames into `out` at `stride` spacing,
+    /// recording each frame length in `lens`.  Returns the frame count.
+    fn poll_batch(
+        &mut self,
+        out: &mut [u8],
+        stride: usize,
+        max: usize,
+        lens: &mut [usize],
+    ) -> usize {
+        match self {
+            Nic::E1000(d) => d.poll_batch(out, stride, max, lens),
+            Nic::Virtio(d) => d.poll_batch(out, stride, max, lens),
+        }
+    }
+
     fn transmit(&mut self, frame: &[u8]) -> Result<(), NetError> {
         match self {
             Nic::E1000(d) => d.transmit(frame),
             Nic::Virtio(d) => d.transmit(frame),
+        }
+    }
+
+    /// Copy the header/payload pieces once into the NIC's DMA buffer and post
+    /// one frame.  Avoids the old assemble-then-copy double copy.
+    fn transmit_parts(&mut self, parts: &[&[u8]]) -> Result<(), NetError> {
+        match self {
+            Nic::E1000(d) => d.transmit_parts(parts),
+            Nic::Virtio(d) => d.transmit_parts(parts),
         }
     }
 
@@ -131,7 +155,6 @@ pub const SOCK_RAW: u8 = 3;
 /// table index lives in `sched::Fd::pipe`.
 pub const FD_SOCKET: u8 = 4;
 
-const SOCK_RX: usize = 8192;
 /// Listening sockets, half-open children and accepted connections all live in
 /// this fixed table.  The old value (8) left no room for a listener plus a few
 /// concurrent clients, so a server could not accept more than a handful of
@@ -163,6 +186,30 @@ const NDP_OPT_TARGET_LL: u8 = 2;
 const NDP_OPT_PREFIX: u8 = 3;
 const NDP_OPT_RDNSS: u8 = 25;
 const TCP_MSS: usize = 1200;
+/// Per-socket TCP receive ring and advertised receive window.  No window
+/// scaling is negotiated, so the advertised value must fit the 16-bit header
+/// field; 32 KiB is a bounded step up from the old 8 KiB and is what the peer
+/// may keep in flight before it must wait for an ACK.
+const SOCK_RX: usize = 32 * 1024;
+/// Unacknowledged TCP send queue.  `send(2)` accepts data while this much is
+/// queued and reports a short write beyond it; the rows are retransmitted from
+/// here, so no separate retransmit buffer is needed.
+const TCP_SNDBUF: usize = 24 * 1024;
+/// Segment records covering the send queue.  A record describes a transmitted
+/// byte range; the payload itself stays in `Socket::snd_buf`.
+const TCP_SND_SEGS: usize = TCP_SNDBUF / TCP_MSS + 4;
+/// RFC 6928-style bounded initial window (4 segments).
+const TCP_INIT_CWND: u32 = 4 * TCP_MSS as u32;
+const TCP_INIT_SSTHRESH: u32 = 64 * 1024;
+const TCP_MAX_CWND: u32 = TCP_SNDBUF as u32;
+const TCP_RTO_INIT_MS: u32 = 1000;
+const TCP_RTO_MIN_MS: u32 = 200;
+const TCP_RTO_MAX_MS: u32 = 3000;
+const TCP_RTO_MAX_BACKOFF: u8 = 5;
+/// Consecutive timeout recoveries without an ACK advance before the
+/// connection is aborted.  Together with `TCP_ORPHAN_MS` this bounds how long
+/// a dead peer can hold a socket slot.
+const TCP_MAX_RTO_EVENTS: u8 = 10;
 const TCP_RETRANSMIT_MS: u32 = 1000;
 const TCP_SYN_RETRY_MS: u32 = 1000;
 const TCP_SYN_MAX_RETRIES: u32 = 4;
@@ -171,6 +218,10 @@ const TCP_HALF_OPEN_MS: u32 = 30_000;
 /// An fd-less closing socket keeps retransmitting until its FIN (and any final
 /// payload) is acknowledged, or this long.
 const TCP_ORPHAN_MS: u32 = 15_000;
+/// Bound on `send(2)` waiting for send-queue space.  Sockets have no wait
+/// queues yet, so this polls the NIC in 2 ms steps; a dead peer aborts the
+/// connection (`TCP_MAX_RTO_EVENTS`) and ends the wait earlier.
+const TCP_SEND_WAIT_MS: u32 = 10_000;
 const HTTP_BUF: usize = 4096;
 /// Sentinel for `Socket::parent` meaning "not owned by a listener".
 const NO_PARENT: u8 = 0xff;
@@ -245,9 +296,90 @@ impl NdpEntry {
     }
 }
 
-/// One socket. TCP is deliberately simple: in-order receive only, one
-/// outstanding unacknowledged segment tracked for retransmission, no
-/// congestion control and no TIME_WAIT.
+/// One transmitted TCP segment that has not been cumulatively acknowledged.
+/// The payload bytes stay in `Socket::snd_buf`; this record only tracks the
+/// sequence range, the transmit time and whether it was already retransmitted
+/// (Karn's algorithm: a retransmitted segment's ACK does not sample the RTT).
+#[derive(Clone, Copy)]
+struct TxSeg {
+    seq: u32,
+    len: u16,
+    flags: u8,
+    time: u32,
+    retrans: bool,
+}
+
+impl TxSeg {
+    const fn empty() -> Self {
+        TxSeg {
+            seq: 0,
+            len: 0,
+            flags: 0,
+            time: 0,
+            retrans: false,
+        }
+    }
+}
+
+/// 16-bit checksum accumulator that accepts disjoint byte slices.  It lets a
+/// TCP segment be checksummed from its header plus payload pieces without
+/// first assembling the whole segment in one buffer.  Odd-length pieces carry
+/// their last byte into the next call.
+struct Csum {
+    acc: u32,
+    odd: u8,
+    has_odd: bool,
+}
+
+impl Csum {
+    const fn new() -> Self {
+        Csum {
+            acc: 0,
+            odd: 0,
+            has_odd: false,
+        }
+    }
+
+    fn add(&mut self, data: &[u8]) {
+        let mut i = 0usize;
+        if self.has_odd {
+            if let Some(&b) = data.first() {
+                self.acc += ((self.odd as u32) << 8) | b as u32;
+                i = 1;
+                self.has_odd = false;
+            } else {
+                return;
+            }
+        }
+        while i + 1 < data.len() {
+            self.acc += ((data[i] as u32) << 8) | data[i + 1] as u32;
+            i += 2;
+        }
+        if i < data.len() {
+            self.odd = data[i];
+            self.has_odd = true;
+        }
+    }
+
+    fn add_u16(&mut self, v: u16) {
+        self.add(&v.to_be_bytes());
+    }
+
+    fn finish(mut self) -> u16 {
+        if self.has_odd {
+            self.acc += (self.odd as u32) << 8;
+        }
+        while self.acc > 0xffff {
+            self.acc = (self.acc & 0xffff) + (self.acc >> 16);
+        }
+        !(self.acc as u16)
+    }
+}
+
+/// One socket. TCP keeps an in-order receive ring and a bounded send queue.
+/// Sequence space: `seq` is the next byte to transmit, `snd_una` the first
+/// unacknowledged byte and `snd_end` the end of the data the application has
+/// queued; `ack` is the next byte expected from the peer.
 ///
 /// A listening socket owns no receive data: `local_port` is the bound port and
 /// `queue` holds the socket-table indices of established children waiting for
@@ -274,15 +406,45 @@ struct Socket {
     remote_ip6: [u8; 16],
     seq: u32,
     ack: u32,
+    /// First unacknowledged byte and end of queued data.
+    snd_una: u32,
+    snd_end: u32,
+    /// Peer-advertised send window and its RFC 793 update gate.
+    snd_wnd: u32,
+    snd_wl1: u32,
+    snd_wl2: u32,
+    /// Congestion state (bytes).  `cwnd` is bounded by `TCP_SNDBUF`.
+    cwnd: u32,
+    ssthresh: u32,
+    srtt: u32,
+    rttvar: u32,
+    rto: u32,
+    dupacks: u8,
+    rto_backoff: u8,
+    rto_events: u8,
+    /// Start of the single retransmission timer for [snd_una, seq).  Restarted
+    /// on every ACK that advances `snd_una`, so a segment that is already
+    /// acknowledged cannot make an older record look expired.
+    rto_start: u32,
+    /// Set between an RTO/fast-retransmit and the next ACK advance.  Segments
+    /// sent in this window are retransmissions and must not feed the RTT
+    /// estimator (Karn's algorithm).
+    retrans_mode: bool,
+    /// Segment records for [snd_una, seq) in FIFO order.
+    seg_head: u8,
+    seg_count: u8,
+    segs: [TxSeg; TCP_SND_SEGS],
+    /// Window advertised by the last ACK we sent, used to decide when a
+    /// window update is needed after the application drains the ring.
+    rcv_wnd: u16,
+    /// Re-entrancy guard: a loopback ACK can arrive while `tcp_output` is
+    /// still emitting, and must not recurse into it.
+    in_output: bool,
+    output_again: bool,
+    probe_time: u32,
     rx_head: u16,
     rx_tail: u16,
     rx_count: u16,
-    unacked_len: u16,
-    unacked_valid: bool,
-    unacked_flags: u8,
-    unacked_seq: u32,
-    unacked_time: u32,
-    retransmits: u32,
     parent: u8,
     backlog: u8,
     q_head: u8,
@@ -292,6 +454,7 @@ struct Socket {
     last_src_ip6: [u8; 16],
     last_src_port: u16,
     syn_time: u32,
+    retransmits: u32,
     shut_rd: bool,
     shut_wr: bool,
     reuseaddr: bool,
@@ -301,12 +464,16 @@ struct Socket {
     /// `TCP_ORPHAN_MS`.
     orphan: bool,
     orphan_time: u32,
+    /// FIN state.  `fin_seq` is the sequence number the FIN occupies (one past
+    /// the last data byte).  A FIN is only emitted once every queued data byte
+    /// has been transmitted, which `fin_pending` records.
+    fin_pending: bool,
     fin_seq: u32,
     fin_time: u32,
     fin_retries: u8,
     fin_valid: bool,
-    unacked: [u8; TCP_MSS],
     rx: [u8; SOCK_RX],
+    snd_buf: [u8; TCP_SNDBUF],
 }
 
 impl Socket {
@@ -327,15 +494,31 @@ impl Socket {
             remote_ip6: IPV6_UNSPECIFIED,
             seq: 0,
             ack: 0,
+            snd_una: 0,
+            snd_end: 0,
+            snd_wnd: 0,
+            snd_wl1: 0,
+            snd_wl2: 0,
+            cwnd: TCP_INIT_CWND,
+            ssthresh: TCP_INIT_SSTHRESH,
+            srtt: 0,
+            rttvar: 0,
+            rto: TCP_RTO_INIT_MS,
+            dupacks: 0,
+            rto_backoff: 0,
+            rto_events: 0,
+            rto_start: 0,
+            retrans_mode: false,
+            seg_head: 0,
+            seg_count: 0,
+            segs: [TxSeg::empty(); TCP_SND_SEGS],
+            rcv_wnd: 0,
+            in_output: false,
+            output_again: false,
+            probe_time: 0,
             rx_head: 0,
             rx_tail: 0,
             rx_count: 0,
-            unacked_len: 0,
-            unacked_valid: false,
-            unacked_flags: 0,
-            unacked_seq: 0,
-            unacked_time: 0,
-            retransmits: 0,
             parent: NO_PARENT,
             backlog: 0,
             q_head: 0,
@@ -345,19 +528,89 @@ impl Socket {
             last_src_ip6: IPV6_UNSPECIFIED,
             last_src_port: 0,
             syn_time: 0,
+            retransmits: 0,
             shut_rd: false,
             shut_wr: false,
             reuseaddr: false,
             reuseport: false,
             orphan: false,
             orphan_time: 0,
+            fin_pending: false,
             fin_seq: 0,
             fin_time: 0,
             fin_retries: 0,
             fin_valid: false,
-            unacked: [0; TCP_MSS],
             rx: [0; SOCK_RX],
+            snd_buf: [0; TCP_SNDBUF],
         }
+    }
+
+    /// Reset every metadata field in place.  `rx`/`snd_buf` are deliberately
+    /// left alone: their contents only matter up to `rx_count` and
+    /// `snd_end - snd_una`, and a ~56 KiB `Socket::empty()` temporary on a
+    /// 64 KiB kernel stack is not an option.  New children always start from
+    /// zeroed counters, so no stale payload is observable.
+    fn reset(&mut self) {
+        self.used = false;
+        self.proto = 0;
+        self.family = AF_INET;
+        self.state = SOCK_CLOSED;
+        self.bound = false;
+        self.local_port = 0;
+        self.local_ip = 0;
+        self.local_ip6 = IPV6_UNSPECIFIED;
+        self.nl_pid = 0;
+        self.nl_groups = 0;
+        self.remote_port = 0;
+        self.remote_ip = 0;
+        self.remote_ip6 = IPV6_UNSPECIFIED;
+        self.seq = 0;
+        self.ack = 0;
+        self.snd_una = 0;
+        self.snd_end = 0;
+        self.snd_wnd = 0;
+        self.snd_wl1 = 0;
+        self.snd_wl2 = 0;
+        self.cwnd = TCP_INIT_CWND;
+        self.ssthresh = TCP_INIT_SSTHRESH;
+        self.srtt = 0;
+        self.rttvar = 0;
+        self.rto = TCP_RTO_INIT_MS;
+        self.dupacks = 0;
+        self.rto_backoff = 0;
+        self.rto_events = 0;
+        self.rto_start = 0;
+        self.retrans_mode = false;
+        self.seg_head = 0;
+        self.seg_count = 0;
+        self.rcv_wnd = 0;
+        self.in_output = false;
+        self.output_again = false;
+        self.probe_time = 0;
+        self.rx_head = 0;
+        self.rx_tail = 0;
+        self.rx_count = 0;
+        self.parent = NO_PARENT;
+        self.backlog = 0;
+        self.q_head = 0;
+        self.q_count = 0;
+        self.queue = [0; MAX_BACKLOG];
+        self.last_src_ip = 0;
+        self.last_src_ip6 = IPV6_UNSPECIFIED;
+        self.last_src_port = 0;
+        self.syn_time = 0;
+        self.retransmits = 0;
+        self.shut_rd = false;
+        self.shut_wr = false;
+        self.reuseaddr = false;
+        self.reuseport = false;
+        self.orphan = false;
+        self.orphan_time = 0;
+        self.fin_pending = false;
+        self.fin_seq = 0;
+        self.fin_time = 0;
+        self.fin_retries = 0;
+        self.fin_valid = false;
     }
 }
 
@@ -628,6 +881,52 @@ fn pseudo_checksum6(
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// IPv4 pseudo-header checksum over a header plus disjoint payload pieces.
+/// `tcp_emit` uses this so a TCP segment's payload never has to be copied into
+/// one contiguous buffer just for checksumming.
+fn pseudo_checksum_parts(
+    src: u32,
+    dst: u32,
+    proto: u8,
+    len: u16,
+    parts: &[&[u8]],
+) -> u16 {
+    let mut c = Csum::new();
+    c.add_u16((src >> 16) as u16);
+    c.add_u16(src as u16);
+    c.add_u16((dst >> 16) as u16);
+    c.add_u16(dst as u16);
+    c.add_u16(proto as u16);
+    c.add_u16(len);
+    for p in parts {
+        c.add(p);
+    }
+    c.finish()
+}
+
+/// IPv6 pseudo-header checksum over disjoint pieces (see `pseudo_checksum6`).
+fn pseudo_checksum6_parts(
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    proto: u8,
+    len: u32,
+    parts: &[&[u8]],
+) -> u16 {
+    let mut c = Csum::new();
+    c.add(src);
+    c.add(dst);
+    c.add_u16((len >> 16) as u16);
+    c.add_u16(len as u16);
+    c.add_u16(proto as u16);
+    for p in parts {
+        c.add(p);
+    }
+    let v = c.finish();
+    // Unlike IPv4, a computed IPv6 upper-layer checksum of zero must be sent
+    // as 0xffff: zero means "no checksum" for UDP (and is invalid for TCP).
+    if v == 0 { 0xffff } else { v }
 }
 
 #[inline]
@@ -1470,26 +1769,39 @@ fn socket_src_ip(n: &NetState, s: &Socket, dst: u32) -> u32 {
     }
 }
 
-/// Transmit an IPv4 packet from `src`.  Traffic addressed to the guest's own
-/// address or to 127.0.0.0/8 is fed straight back through the receive path
-/// (guest-internal loopback) instead of being handed to the NIC.
-fn send_ip_from(
+/// Transmit an IPv4 packet whose payload is split across `parts` from `src`.
+/// Traffic addressed to the guest's own address or to 127.0.0.0/8 is fed
+/// straight back through the receive path (guest-internal loopback) instead of
+/// being handed to the NIC.  External frames are copied once from the parts
+/// into the NIC's DMA buffer; no intermediate assembled frame is built.
+fn send_ip_parts_from(
     n: &mut NetState,
     src: u32,
     dst: u32,
     proto: u8,
-    payload: &[u8],
+    parts: &[&[u8]],
 ) -> Result<(), NetError> {
+    let payload_len: usize = parts.iter().map(|p| p.len()).sum();
     if is_local_dst(n, dst) {
+        // Loopback delivery needs one contiguous packet.
+        let mut buf = [0u8; MAX_FRAME - 14];
+        if payload_len > buf.len() {
+            return Err(NetError::FrameTooLarge);
+        }
+        let mut off = 0usize;
+        for p in parts {
+            buf[off..off + p.len()].copy_from_slice(p);
+            off += p.len();
+        }
         match proto {
-            IP_ICMP => handle_icmp(n, src, payload),
-            IP_UDP => handle_udp(n, src, dst, payload),
-            IP_TCP => handle_tcp(n, src, dst, payload),
+            IP_ICMP => handle_icmp(n, src, &buf[..payload_len]),
+            IP_UDP => handle_udp(n, src, dst, &buf[..payload_len]),
+            IP_TCP => handle_tcp(n, src, dst, &buf[..payload_len]),
             _ => {}
         }
         return Ok(());
     }
-    if payload.len() + 34 > MAX_FRAME {
+    if payload_len + 34 > MAX_FRAME {
         return Err(NetError::FrameTooLarge);
     }
     let next_hop = if (dst & n.mask) == (n.ip & n.mask) { dst } else { n.gw };
@@ -1497,17 +1809,36 @@ fn send_ip_from(
         arp_send(n, next_hop);
         return Err(NetError::NoBuffers);
     };
-    let mut frame = [0u8; MAX_FRAME];
-    frame[0..6].copy_from_slice(&dst_mac);
-    frame[6..12].copy_from_slice(&n.mac);
-    wr16(&mut frame, 12, ETH_IP);
-    let hlen = ip_header(n, &mut frame[14..], src, dst, proto, payload.len());
-    frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
-    let total = 14 + hlen + payload.len();
-    n.dev.transmit(&frame[..total])?;
+    let mut hdr = [0u8; 34];
+    hdr[0..6].copy_from_slice(&dst_mac);
+    hdr[6..12].copy_from_slice(&n.mac);
+    wr16(&mut hdr, 12, ETH_IP);
+    let hlen = ip_header(n, &mut hdr[14..], src, dst, proto, payload_len);
+    let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
+    let mut count = 1usize;
+    for p in parts {
+        if count == all.len() {
+            return Err(NetError::FrameTooLarge);
+        }
+        all[count] = p;
+        count += 1;
+    }
+    let total = 34 + payload_len;
+    n.dev.transmit_parts(&all[..count])?;
     n.tx_packets += 1;
     n.tx_bytes += total as u64;
     Ok(())
+}
+
+/// Single-buffer form used by ARP/UDP/ICMP/DHCP callers.
+fn send_ip_from(
+    n: &mut NetState,
+    src: u32,
+    dst: u32,
+    proto: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    send_ip_parts_from(n, src, dst, proto, &[payload])
 }
 
 fn send_ip(n: &mut NetState, dst: u32, proto: u8, payload: &[u8]) -> Result<(), NetError> {
@@ -2361,14 +2692,15 @@ fn handle_ndp(
 /// Transmit an IPv6 packet.  Loopback/local destinations are delivered
 /// through `handle_ipv6`; external traffic resolves the next hop through the
 /// NDP cache and asks the link layer to transmit a real Ethernet frame.
-fn send_ipv6(
+fn send_ipv6_parts(
     n: &mut NetState,
     src: &[u8; 16],
     dst: &[u8; 16],
     next: u8,
-    payload: &[u8],
+    parts: &[&[u8]],
 ) -> Result<(), NetError> {
-    if payload.len() > IPV6_MAX_PAYLOAD || payload.len() > u16::MAX as usize {
+    let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+    if payload_len > IPV6_MAX_PAYLOAD || payload_len > u16::MAX as usize {
         return Err(NetError::FrameTooLarge);
     }
     if ipv6_is_local(n, dst) {
@@ -2377,12 +2709,15 @@ fn send_ipv6(
             return Err(NetError::NotReady);
         }
         let mut pkt = [0u8; MAX_FRAME - 14];
-        let hlen = ipv6_header(&mut pkt, src, dst, next, payload.len());
-        pkt[hlen..hlen + payload.len()].copy_from_slice(payload);
-        let total = hlen + payload.len();
+        let hlen = ipv6_header(&mut pkt, src, dst, next, payload_len);
+        let mut off = hlen;
+        for p in parts {
+            pkt[off..off + p.len()].copy_from_slice(p);
+            off += p.len();
+        }
         n.ipv6_tx += 1;
         let mac = n.mac;
-        handle_ipv6(n, &pkt[..total], mac);
+        handle_ipv6(n, &pkt[..off], mac);
         return Ok(());
     }
     if ipv6_is_multicast(dst) {
@@ -2405,18 +2740,36 @@ fn send_ipv6(
             return Err(NetError::NoBuffers);
         }
     };
-    let mut frame = [0u8; MAX_FRAME];
-    frame[0..6].copy_from_slice(&dst_mac);
-    frame[6..12].copy_from_slice(&n.mac);
-    wr16(&mut frame, 12, ETH_IPV6);
-    let hlen = ipv6_header(&mut frame[14..], src, dst, next, payload.len());
-    frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
-    let total = 14 + hlen + payload.len();
-    n.dev.transmit(&frame[..total])?;
+    let mut hdr = [0u8; 14 + IPV6_HDR];
+    hdr[0..6].copy_from_slice(&dst_mac);
+    hdr[6..12].copy_from_slice(&n.mac);
+    wr16(&mut hdr, 12, ETH_IPV6);
+    let hlen = ipv6_header(&mut hdr[14..], src, dst, next, payload_len);
+    let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
+    let mut count = 1usize;
+    for p in parts {
+        if count == all.len() {
+            return Err(NetError::FrameTooLarge);
+        }
+        all[count] = p;
+        count += 1;
+    }
+    let total = 14 + hlen + payload_len;
+    n.dev.transmit_parts(&all[..count])?;
     n.ipv6_tx += 1;
     n.tx_packets += 1;
     n.tx_bytes += total as u64;
     Ok(())
+}
+
+fn send_ipv6(
+    n: &mut NetState,
+    src: &[u8; 16],
+    dst: &[u8; 16],
+    next: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    send_ipv6_parts(n, src, dst, next, &[payload])
 }
 
 /// Resolve `dst` (or its router) through NDP.  Callers are scheduler context;
@@ -2703,42 +3056,6 @@ fn find_udp(n: &NetState, dport: u16, dst: u32) -> Option<usize> {
     None
 }
 
-/// Exact 4-tuple match for an existing TCP connection.  Listening sockets are
-/// excluded: their children share `local_port` and are distinguished by the
-/// remote address/port.
-fn find_tcp_conn(n: &NetState, dport: u16, src: u32, sport: u16) -> Option<usize> {
-    for (i, s) in n.sockets.iter().enumerate() {
-        if s.used
-            && s.family == AF_INET
-            && s.proto == SOCK_TCP
-            && s.state != SOCK_LISTEN
-            && s.local_port == dport
-            && s.remote_ip == src
-            && s.remote_port == sport
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-/// Find a listener for `dport`.  A listener bound to a concrete address only
-/// accepts packets sent to that address; `0.0.0.0` accepts any local address.
-fn find_listener(n: &NetState, dport: u16, dst: u32) -> Option<usize> {
-    for (i, s) in n.sockets.iter().enumerate() {
-        if s.used
-            && s.family == AF_INET
-            && s.proto == SOCK_TCP
-            && s.state == SOCK_LISTEN
-            && s.local_port == dport
-            && (s.local_ip == 0 || s.local_ip == dst)
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
 /// IPv6 counterparts.  They intentionally scan the same bounded table, but a
 /// v6 socket never matches a v4 packet and vice versa.
 fn find_udp6(n: &NetState, dport: u16, dst: &[u8; 16]) -> Option<usize> {
@@ -2748,37 +3065,6 @@ fn find_udp6(n: &NetState, dport: u16, dst: &[u8; 16]) -> Option<usize> {
             && s.proto == SOCK_UDP
             && s.local_port == dport
             && (s.bound || s.remote_port != 0)
-            && (ipv6_is_unspecified(&s.local_ip6) || s.local_ip6 == *dst)
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn find_tcp_conn6(n: &NetState, dport: u16, src: &[u8; 16], sport: u16) -> Option<usize> {
-    for (i, s) in n.sockets.iter().enumerate() {
-        if s.used
-            && s.family == AF_INET6
-            && s.proto == SOCK_TCP
-            && s.state != SOCK_LISTEN
-            && s.local_port == dport
-            && s.remote_ip6 == *src
-            && s.remote_port == sport
-        {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn find_listener6(n: &NetState, dport: u16, dst: &[u8; 16]) -> Option<usize> {
-    for (i, s) in n.sockets.iter().enumerate() {
-        if s.used
-            && s.family == AF_INET6
-            && s.proto == SOCK_TCP
-            && s.state == SOCK_LISTEN
-            && s.local_port == dport
             && (ipv6_is_unspecified(&s.local_ip6) || s.local_ip6 == *dst)
         {
             return Some(i);
@@ -2806,27 +3092,36 @@ fn listener_enqueue(n: &mut NetState, listener: usize, child: usize) -> bool {
 }
 
 fn push_rx(s: &mut Socket, data: &[u8]) -> usize {
-    let mut accepted = 0usize;
-    for &b in data {
-        if (s.rx_count as usize) < SOCK_RX {
-            s.rx[s.rx_head as usize] = b;
-            s.rx_head = ((s.rx_head as usize + 1) % SOCK_RX) as u16;
-            s.rx_count += 1;
-            accepted += 1;
-        }
+    let free = SOCK_RX - s.rx_count as usize;
+    let take = data.len().min(free);
+    if take == 0 {
+        return 0;
     }
-    accepted
+    let head = s.rx_head as usize;
+    let first = take.min(SOCK_RX - head);
+    s.rx[head..head + first].copy_from_slice(&data[..first]);
+    if first < take {
+        s.rx[..take - first].copy_from_slice(&data[first..take]);
+    }
+    s.rx_head = ((head + take) % SOCK_RX) as u16;
+    s.rx_count += take as u16;
+    take
 }
 
 fn pop_rx(s: &mut Socket, out: &mut [u8]) -> usize {
-    let mut n = 0;
-    while n < out.len() && s.rx_count > 0 {
-        out[n] = s.rx[s.rx_tail as usize];
-        s.rx_tail = ((s.rx_tail as usize + 1) % SOCK_RX) as u16;
-        s.rx_count -= 1;
-        n += 1;
+    let take = out.len().min(s.rx_count as usize);
+    if take == 0 {
+        return 0;
     }
-    n
+    let tail = s.rx_tail as usize;
+    let first = take.min(SOCK_RX - tail);
+    out[..first].copy_from_slice(&s.rx[tail..tail + first]);
+    if first < take {
+        out[first..take].copy_from_slice(&s.rx[..take - first]);
+    }
+    s.rx_tail = ((tail + take) % SOCK_RX) as u16;
+    s.rx_count -= take as u16;
+    take
 }
 
 fn send_udp_from(
@@ -2887,53 +3182,95 @@ fn send_udp6(
     send_ipv6(n, src, dst, IP_UDP, &udp[..len])
 }
 
-fn send_tcp_seg(
+/// Advertised receive window: the free space in the socket's receive ring.
+/// No window scaling is negotiated, so this saturates at 65535.
+#[inline]
+fn tcp_window(s: &Socket) -> u16 {
+    (SOCK_RX - s.rx_count as usize).min(65535) as u16
+}
+
+/// Build and transmit one TCP segment.  `parts` are the payload pieces in
+/// order; the TCP header is built on the stack and the checksum is accumulated
+/// across pseudo-header, header and payload without assembling a contiguous
+/// segment.  The advertised window always reflects the real free space in the
+/// receive ring.
+fn tcp_emit(
     n: &mut NetState,
     sock_idx: usize,
     seq: u32,
     ack: u32,
     flags: u8,
-    payload: &[u8],
+    parts: &[&[u8]],
 ) -> Result<(), NetError> {
     if sock_idx >= MAX_SOCKETS || !n.sockets[sock_idx].used {
         return Err(NetError::NotReady);
     }
-    if payload.len() > TCP_MSS {
+    let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+    if payload_len > TCP_MSS {
         return Err(NetError::FrameTooLarge);
     }
-    let (local_port, remote_port, remote_ip, src_ip) = {
-        let s = &n.sockets[sock_idx];
-        (
-            s.local_port,
-            s.remote_port,
-            s.remote_ip,
-            socket_src_ip(n, s, s.remote_ip),
-        )
-    };
-    let mut tcp = [0u8; 1500];
+    let family = n.sockets[sock_idx].family;
+    let local_port = n.sockets[sock_idx].local_port;
+    let remote_port = n.sockets[sock_idx].remote_port;
+    let win = tcp_window(&n.sockets[sock_idx]);
+    n.sockets[sock_idx].rcv_wnd = win;
+
+    let mut hdr = [0u8; 24];
     let hlen = 20 + if flags & TCP_SYN != 0 { 4 } else { 0 };
-    wr16(&mut tcp, 0, local_port);
-    wr16(&mut tcp, 2, remote_port);
-    wr32(&mut tcp, 4, seq);
-    wr32(&mut tcp, 8, ack);
-    tcp[12] = (hlen as u8 / 4) << 4;
-    tcp[13] = flags;
-    wr16(&mut tcp, 14, 8192); // receive window
-    wr16(&mut tcp, 16, 0); // checksum
-    wr16(&mut tcp, 18, 0); // urgent pointer
+    wr16(&mut hdr, 0, local_port);
+    wr16(&mut hdr, 2, remote_port);
+    wr32(&mut hdr, 4, seq);
+    wr32(&mut hdr, 8, ack);
+    hdr[12] = (hlen as u8 / 4) << 4;
+    hdr[13] = flags;
+    wr16(&mut hdr, 14, win);
+    wr16(&mut hdr, 16, 0); // checksum placeholder
+    wr16(&mut hdr, 18, 0); // urgent pointer
     if flags & TCP_SYN != 0 {
         // MSS option: kind 2, length 4, value.
-        tcp[20] = 2;
-        tcp[21] = 4;
-        wr16(&mut tcp, 22, TCP_MSS as u16);
+        hdr[20] = 2;
+        hdr[21] = 4;
+        wr16(&mut hdr, 22, TCP_MSS as u16);
     }
-    if !payload.is_empty() {
-        tcp[hlen..hlen + payload.len()].copy_from_slice(payload);
+
+    if parts.len() + 1 > 8 {
+        return Err(NetError::FrameTooLarge);
     }
-    let seg_len = hlen + payload.len();
-    let c = pseudo_checksum(src_ip, remote_ip, IP_TCP, seg_len as u16, &tcp[..seg_len]);
-    wr16(&mut tcp, 16, c);
-    send_ip_from(n, src_ip, remote_ip, IP_TCP, &tcp[..seg_len])
+    let count = parts.len() + 1;
+
+    if family == AF_INET6 {
+        let remote = n.sockets[sock_idx].remote_ip6;
+        let src = socket_src_ip6(n, &n.sockets[sock_idx], &remote);
+        let csum = {
+            let mut tmp: [&[u8]; 8] = [&hdr[..hlen], &[], &[], &[], &[], &[], &[], &[]];
+            for (i, p) in parts.iter().enumerate() {
+                tmp[i + 1] = p;
+            }
+            pseudo_checksum6_parts(&src, &remote, IP_TCP, (hlen + payload_len) as u32, &tmp[..count])
+        };
+        wr16(&mut hdr, 16, csum);
+        let mut all: [&[u8]; 8] = [&hdr[..hlen], &[], &[], &[], &[], &[], &[], &[]];
+        for (i, p) in parts.iter().enumerate() {
+            all[i + 1] = p;
+        }
+        return send_ipv6_parts(n, &src, &remote, IP_TCP, &all[..count]);
+    }
+
+    let remote = n.sockets[sock_idx].remote_ip;
+    let src = socket_src_ip(n, &n.sockets[sock_idx], remote);
+    let csum = {
+        let mut tmp: [&[u8]; 8] = [&hdr[..hlen], &[], &[], &[], &[], &[], &[], &[]];
+        for (i, p) in parts.iter().enumerate() {
+            tmp[i + 1] = p;
+        }
+        pseudo_checksum_parts(src, remote, IP_TCP, (hlen + payload_len) as u16, &tmp[..count])
+    };
+    wr16(&mut hdr, 16, csum);
+    let mut all: [&[u8]; 8] = [&hdr[..hlen], &[], &[], &[], &[], &[], &[], &[]];
+    for (i, p) in parts.iter().enumerate() {
+        all[i + 1] = p;
+    }
+    send_ip_parts_from(n, src, remote, IP_TCP, &all[..count])
 }
 
 #[inline]
@@ -2945,6 +3282,17 @@ fn socket_src_ip6(n: &NetState, s: &Socket, dst: &[u8; 16]) -> [u8; 16] {
     }
 }
 
+fn send_tcp_seg(
+    n: &mut NetState,
+    sock_idx: usize,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Result<(), NetError> {
+    tcp_emit(n, sock_idx, seq, ack, flags, &[payload])
+}
+
 fn send_tcp_seg6(
     n: &mut NetState,
     sock_idx: usize,
@@ -2953,47 +3301,10 @@ fn send_tcp_seg6(
     flags: u8,
     payload: &[u8],
 ) -> Result<(), NetError> {
-    if sock_idx >= MAX_SOCKETS || !n.sockets[sock_idx].used {
+    if sock_idx >= MAX_SOCKETS || n.sockets[sock_idx].family != AF_INET6 {
         return Err(NetError::NotReady);
     }
-    if n.sockets[sock_idx].family != AF_INET6 {
-        return Err(NetError::NotReady);
-    }
-    if payload.len() > TCP_MSS {
-        return Err(NetError::FrameTooLarge);
-    }
-    let (local_port, remote_port, remote_ip6, src_ip6) = {
-        let s = &n.sockets[sock_idx];
-        (
-            s.local_port,
-            s.remote_port,
-            s.remote_ip6,
-            socket_src_ip6(n, s, &s.remote_ip6),
-        )
-    };
-    let mut tcp = [0u8; 1500];
-    let hlen = 20 + if flags & TCP_SYN != 0 { 4 } else { 0 };
-    wr16(&mut tcp, 0, local_port);
-    wr16(&mut tcp, 2, remote_port);
-    wr32(&mut tcp, 4, seq);
-    wr32(&mut tcp, 8, ack);
-    tcp[12] = (hlen as u8 / 4) << 4;
-    tcp[13] = flags;
-    wr16(&mut tcp, 14, 8192);
-    wr16(&mut tcp, 16, 0);
-    wr16(&mut tcp, 18, 0);
-    if flags & TCP_SYN != 0 {
-        tcp[20] = 2;
-        tcp[21] = 4;
-        wr16(&mut tcp, 22, TCP_MSS as u16);
-    }
-    if !payload.is_empty() {
-        tcp[hlen..hlen + payload.len()].copy_from_slice(payload);
-    }
-    let seg_len = hlen + payload.len();
-    let c = pseudo_checksum6(&src_ip6, &remote_ip6, IP_TCP, seg_len as u32, &tcp[..seg_len]);
-    wr16(&mut tcp, 16, c);
-    send_ipv6(n, &src_ip6, &remote_ip6, IP_TCP, &tcp[..seg_len])
+    tcp_emit(n, sock_idx, seq, ack, flags, &[payload])
 }
 
 /// Send with the socket's current sequence/acknowledge numbers.
@@ -3024,11 +3335,7 @@ fn send_socket_tcp_seg(
     if sock_idx >= MAX_SOCKETS {
         return Err(NetError::NotReady);
     }
-    if n.sockets[sock_idx].family == AF_INET6 {
-        send_tcp_seg6(n, sock_idx, seq, ack, flags, payload)
-    } else {
-        send_tcp_seg(n, sock_idx, seq, ack, flags, payload)
-    }
+    tcp_emit(n, sock_idx, seq, ack, flags, &[payload])
 }
 
 fn send_tcp_flags(
@@ -3047,9 +3354,170 @@ fn send_tcp_flags(
     send_tcp_seg(n, sock_idx, seq, ack, flags, payload)
 }
 
-/// Send FIN once and remember its sequence number for retransmission.  The
-/// socket slot stays allocated (possibly as an orphan after `close`) until the
-/// peer acknowledges it or the bounded linger expires.
+// ---------------------------------------------------------------------------
+// TCP send queue and congestion control
+// ---------------------------------------------------------------------------
+
+/// Reset the retransmission records (the payload stays in the send ring).
+#[inline]
+fn tcp_seg_clear(s: &mut Socket) {
+    s.seg_head = 0;
+    s.seg_count = 0;
+}
+
+#[inline]
+fn tcp_seg_slot(s: &Socket, back: usize) -> usize {
+    (s.seg_head as usize + back) % TCP_SND_SEGS
+}
+
+/// Record a transmitted segment.  Returns false when the metadata ring is
+/// full, which cannot happen while the queue is bounded by `TCP_SNDBUF`.
+fn tcp_seg_push(s: &mut Socket, seq: u32, len: u16, flags: u8, now: u32) -> bool {
+    if s.seg_count as usize >= TCP_SND_SEGS {
+        return false;
+    }
+    let slot = tcp_seg_slot(s, s.seg_count as usize);
+    if s.seg_count == 0 {
+        s.rto_start = now;
+    }
+    s.segs[slot] = TxSeg {
+        seq,
+        len,
+        flags,
+        time: now,
+        retrans: s.retrans_mode,
+    };
+    s.seg_count += 1;
+    true
+}
+
+/// Effective retransmission timeout: RFC 6298 SRTT/RTTVAR with exponential
+/// backoff for repeated timeouts, clamped so TCG and slirp jitter do not turn
+/// one lost ACK into a minute-long stall.
+fn tcp_rto_ms(s: &Socket) -> u32 {
+    let base = if s.rto == 0 { TCP_RTO_INIT_MS } else { s.rto };
+    let shift = s.rto_backoff.min(TCP_RTO_MAX_BACKOFF) as u32;
+    base.saturating_mul(1u32 << shift).clamp(TCP_RTO_MIN_MS, 60_000)
+}
+
+/// Update the RTT estimators from one ACK sample (Karn: only segments that
+/// were never retransmitted feed this).
+fn tcp_rtt_update(s: &mut Socket, sample_ms: u32) {
+    let r = sample_ms.clamp(1, 60_000);
+    if s.srtt == 0 {
+        s.srtt = r;
+        s.rttvar = r / 2;
+    } else {
+        let diff = if s.srtt > r { s.srtt - r } else { r - s.srtt };
+        s.rttvar = (3 * s.rttvar + diff) / 4;
+        s.srtt = (7 * s.srtt + r) / 8;
+    }
+    s.rto = (s.srtt + 4 * s.rttvar).clamp(TCP_RTO_MIN_MS, TCP_RTO_MAX_MS);
+}
+
+/// True when the peer of this socket is the guest itself: congestion control
+/// is meaningless there (no loss, no queueing on a directly delivered packet),
+/// so the loopback path uses the send-queue bound instead of `cwnd`.
+fn tcp_is_loopback(s: &Socket) -> bool {
+    if s.family == AF_INET6 {
+        ipv6_is_loopback(&s.remote_ip6)
+    } else {
+        is_loopback(s.remote_ip)
+    }
+}
+
+/// One pass over the send queue: transmit as much queued data as the
+/// congestion window and the peer's advertised window allow.  Payload is read
+/// from `snd_buf` (one copy into the TCP segment) and recorded in the segment
+/// ring *before* the frame is handed to the device, so a synchronous loopback
+/// ACK cannot acknowledge an unrecorded segment.
+fn tcp_output_pass(n: &mut NetState, i: usize) -> usize {
+    let mut sent = 0usize;
+    loop {
+        let (state, local, seq, end, una, cwnd, wnd) = {
+            let s = &n.sockets[i];
+            if !s.used || s.proto != SOCK_TCP {
+                break;
+            }
+            (
+                s.state,
+                tcp_is_loopback(s),
+                s.seq,
+                s.snd_end,
+                s.snd_una,
+                s.cwnd,
+                s.snd_wnd,
+            )
+        };
+        if state != SOCK_ESTABLISHED && state != SOCK_CLOSE_WAIT && state != SOCK_FIN_WAIT {
+            break;
+        }
+        let limit = if local {
+            wnd.min(TCP_SNDBUF as u32)
+        } else {
+            cwnd.min(wnd).min(TCP_SNDBUF as u32)
+        };
+        let queued = end.wrapping_sub(seq);
+        if queued == 0 || limit == 0 {
+            break;
+        }
+        let flight = seq.wrapping_sub(una);
+        if flight >= limit {
+            break;
+        }
+        let room = (limit - flight) as usize;
+        let mut chunk = (queued as usize).min(TCP_MSS);
+        if room < chunk {
+            // Avoid tiny segments while data is in flight: wait for the ACK
+            // that reopens the window instead of sending a runt.
+            if flight > 0 {
+                break;
+            }
+            chunk = room;
+        }
+        if chunk == 0 {
+            break;
+        }
+        let start = (seq as usize) % TCP_SNDBUF;
+        let first = chunk.min(TCP_SNDBUF - start);
+        let mut payload = [0u8; TCP_MSS];
+        {
+            let s = &n.sockets[i];
+            payload[..first].copy_from_slice(&s.snd_buf[start..start + first]);
+            if first < chunk {
+                payload[first..chunk].copy_from_slice(&s.snd_buf[..chunk - first]);
+            }
+        }
+        let now = now_ms();
+        {
+            let s = &mut n.sockets[i];
+            if !tcp_seg_push(s, seq, chunk as u16, TCP_ACK | TCP_PSH, now) {
+                break;
+            }
+            s.seq = seq.wrapping_add(chunk as u32);
+            s.probe_time = now;
+        }
+        let ack = n.sockets[i].ack;
+        if send_socket_tcp_seg(n, i, seq, ack, TCP_ACK | TCP_PSH, &payload[..chunk]).is_err() {
+            // The device or ARP path refused the frame.  Drop the record and
+            // rewind so the next poll retries immediately instead of waiting
+            // a full RTO for data the peer never saw.
+            let s = &mut n.sockets[i];
+            if s.seg_count > 0 {
+                s.seg_count -= 1;
+            }
+            s.seq = seq;
+            break;
+        }
+        sent += chunk;
+    }
+    sent
+}
+
+/// Close the write direction: no more application data, and emit the FIN once
+/// all queued bytes have been transmitted.  The socket slot stays allocated
+/// (possibly as an orphan after `close`) until the peer acknowledges the FIN
+/// or the bounded linger expires.
 fn tcp_send_fin(n: &mut NetState, sock_idx: usize) {
     if sock_idx >= MAX_SOCKETS || !n.sockets[sock_idx].used {
         return;
@@ -3057,21 +3525,218 @@ fn tcp_send_fin(n: &mut NetState, sock_idx: usize) {
     if n.sockets[sock_idx].shut_wr {
         return;
     }
-    let (seq, ack) = {
-        let s = &n.sockets[sock_idx];
-        (s.seq, s.ack)
-    };
-    let now = now_ms();
     {
         let s = &mut n.sockets[sock_idx];
-        s.seq = seq.wrapping_add(1);
         s.shut_wr = true;
+        s.fin_pending = true;
+        s.fin_seq = s.snd_end;
+    }
+    tcp_output(n, sock_idx);
+    tcp_try_send_fin(n, sock_idx);
+}
+
+/// Emit a pending FIN once every queued byte has been transmitted.  The FIN
+/// occupies the sequence number one past the last data byte, so it must never
+/// overtake unsent data.
+fn tcp_try_send_fin(n: &mut NetState, i: usize) {
+    let (seq, ack, ready) = {
+        let s = &n.sockets[i];
+        (
+            s.seq,
+            s.ack,
+            s.fin_pending && !s.fin_valid && s.shut_wr && s.seq == s.snd_end,
+        )
+    };
+    if !ready {
+        return;
+    }
+    let now = now_ms();
+    {
+        let s = &mut n.sockets[i];
+        s.fin_pending = false;
+        s.fin_valid = true;
         s.fin_seq = seq;
         s.fin_time = now;
         s.fin_retries = 0;
-        s.fin_valid = true;
     }
-    let _ = send_socket_tcp_seg(n, sock_idx, seq, ack, TCP_FIN | TCP_ACK, &[]);
+    let _ = send_socket_tcp_seg(n, i, seq, ack, TCP_FIN | TCP_ACK, &[]);
+}
+
+/// Transmit queued data and then a pending FIN.  Re-entrant calls (a loopback
+/// ACK arriving while this function is emitting) set `output_again` instead of
+/// recursing, which bounds kernel stack use.
+fn tcp_output(n: &mut NetState, i: usize) -> usize {
+    if i >= MAX_SOCKETS || !n.sockets[i].used {
+        return 0;
+    }
+    if n.sockets[i].in_output {
+        n.sockets[i].output_again = true;
+        return 0;
+    }
+    n.sockets[i].in_output = true;
+    let mut total = 0usize;
+    for _ in 0..64 {
+        n.sockets[i].output_again = false;
+        let sent = tcp_output_pass(n, i);
+        total += sent;
+        tcp_try_send_fin(n, i);
+        if !n.sockets[i].output_again {
+            break;
+        }
+    }
+    n.sockets[i].in_output = false;
+    total
+}
+
+/// Handle an ACK for a connection in ESTABLISHED/FIN_WAIT/CLOSE_WAIT:
+/// cumulative acknowledgement of the send queue, RTT sampling, slow
+/// start/AIMD growth, duplicate-ACK fast retransmit and window updates.
+fn tcp_input_ack(
+    n: &mut NetState,
+    i: usize,
+    seg_seq: u32,
+    ackno: u32,
+    win: u16,
+    pure_ack: bool,
+) {
+    let now = now_ms();
+    let mut fast_retransmit = false;
+    let mut advanced = false;
+    let mut window_update = false;
+    {
+        let s = &mut n.sockets[i];
+        // RFC 793 send-window update gate.
+        let old_wnd = s.snd_wnd;
+        if s.snd_wl1 == 0
+            || (seg_seq.wrapping_sub(s.snd_wl1) as i32) > 0
+            || (seg_seq == s.snd_wl1 && (ackno.wrapping_sub(s.snd_wl2) as i32) >= 0)
+        {
+            s.snd_wnd = win as u32;
+            s.snd_wl1 = seg_seq;
+            s.snd_wl2 = ackno;
+            window_update = old_wnd != win as u32;
+        }
+
+        // A FIN acknowledgement consumes one sequence number past snd_end.
+        let data_ack = if s.fin_valid && ackno == s.fin_seq.wrapping_add(1) {
+            s.fin_valid = false;
+            s.fin_seq
+        } else {
+            ackno
+        };
+
+        if data_ack.wrapping_sub(s.snd_una) as i32 > 0
+            && data_ack.wrapping_sub(s.snd_end) as i32 <= 0
+        {
+            let acked = data_ack.wrapping_sub(s.snd_una);
+            let mut sample = None;
+            while s.seg_count > 0 {
+                let seg = s.segs[s.seg_head as usize];
+                if seg.seq.wrapping_add(seg.len as u32).wrapping_sub(data_ack) as i32 > 0 {
+                    break;
+                }
+                if !seg.retrans && seg.len > 0 {
+                    sample = Some(now.wrapping_sub(seg.time));
+                }
+                s.seg_head = ((s.seg_head as usize + 1) % TCP_SND_SEGS) as u8;
+                s.seg_count -= 1;
+            }
+            s.snd_una = data_ack;
+            if (s.seq.wrapping_sub(s.snd_una) as i32) < 0 {
+                s.seq = s.snd_una;
+            }
+            // Slow start doubles per RTT; congestion avoidance adds about one
+            // MSS per RTT (Reno AIMD).
+            if s.cwnd < s.ssthresh {
+                s.cwnd = (s.cwnd + acked).min(TCP_MAX_CWND);
+            } else {
+                let inc = (TCP_MSS as u32 * TCP_MSS as u32) / s.cwnd.max(1);
+                s.cwnd = (s.cwnd + inc.max(1)).min(TCP_MAX_CWND);
+            }
+            if let Some(r) = sample {
+                tcp_rtt_update(s, r);
+            }
+            if s.seg_count > 0 {
+                s.rto_start = now;
+            }
+            s.dupacks = 0;
+            s.rto_backoff = 0;
+            s.rto_events = 0;
+            s.retrans_mode = false;
+            advanced = true;
+        } else if pure_ack
+            && ackno == s.snd_una
+            && s.seg_count > 0
+            && !window_update
+            && win as u32 > 0
+        {
+            // A re-advertised window is not a duplicate ACK: counting it would
+            // trigger a spurious fast retransmit when the peer reopens a
+            // closed window.
+            s.dupacks = s.dupacks.saturating_add(1);
+            if s.dupacks >= 3 {
+                fast_retransmit = true;
+            }
+        }
+    }
+    if fast_retransmit {
+        let flight = {
+            let s = &n.sockets[i];
+            s.seq.wrapping_sub(s.snd_una)
+        };
+        {
+            let s = &mut n.sockets[i];
+            s.ssthresh = (flight / 2).max(2 * TCP_MSS as u32).min(TCP_MAX_CWND);
+            s.cwnd = s.ssthresh;
+            s.dupacks = 0;
+            s.retrans_mode = true;
+            tcp_seg_clear(s);
+            s.seq = s.snd_una;
+        }
+        tcp_output(n, i);
+    } else if advanced || window_update {
+        // An ACK may have reopened the congestion or peer window.
+        tcp_output(n, i);
+    }
+}
+
+/// Queue `data` on the socket's send ring and transmit what the windows allow.
+/// Returns the number of bytes accepted (a short write past the queue bound is
+/// legal for SOCK_STREAM).  Bounded retry polls for space.
+fn tcp_queue_send(n: &mut NetState, i: usize, data: &[u8]) -> usize {
+    let mut off = 0usize;
+    while off < data.len() {
+        let room = {
+            let s = &n.sockets[i];
+            if !s.used || s.proto != SOCK_TCP {
+                break;
+            }
+            if s.state != SOCK_ESTABLISHED && s.state != SOCK_CLOSE_WAIT {
+                break;
+            }
+            if s.shut_wr {
+                break;
+            }
+            TCP_SNDBUF.saturating_sub(s.snd_end.wrapping_sub(s.snd_una) as usize)
+        };
+        if room == 0 {
+            break;
+        }
+        let take = room.min(data.len() - off);
+        let start = (n.sockets[i].snd_end as usize) % TCP_SNDBUF;
+        let first = take.min(TCP_SNDBUF - start);
+        {
+            let s = &mut n.sockets[i];
+            s.snd_buf[start..start + first].copy_from_slice(&data[off..off + first]);
+            if first < take {
+                s.snd_buf[..take - first].copy_from_slice(&data[off + first..off + take]);
+            }
+            s.snd_end = s.snd_end.wrapping_add(take as u32);
+        }
+        off += take;
+        tcp_output(n, i);
+    }
+    off
 }
 
 fn handle_udp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
@@ -3228,11 +3893,96 @@ fn send_tcp_reset6(
     let _ = send_ipv6(n, dst, src, IP_TCP, &tcp);
 }
 
-/// Handle an incoming TCP segment.  Exact 4-tuple matches service existing
-/// connections; a bare SYN for a listening port creates a half-open child and
-/// answers SYN-ACK.  Accepted children live in the same socket table and are
-/// fully independent of the listener.
-fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
+/// Endpoint address for the shared TCP state machine.  Keeping IPv4 and IPv6
+/// in one enum means the ACK/send-queue/congestion/window logic exists once:
+/// the old file had two near-identical copies that could (and did) drift.
+#[derive(Clone, Copy)]
+enum TcpAddr {
+    V4(u32),
+    V6([u8; 16]),
+}
+
+fn tcp_find_conn(
+    n: &NetState,
+    family: u8,
+    dport: u16,
+    remote: TcpAddr,
+    sport: u16,
+) -> Option<usize> {
+    for (i, s) in n.sockets.iter().enumerate() {
+        if !s.used
+            || s.family != family
+            || s.proto != SOCK_TCP
+            || s.state == SOCK_LISTEN
+            || s.local_port != dport
+            || s.remote_port != sport
+        {
+            continue;
+        }
+        let same = match remote {
+            TcpAddr::V4(ip) => s.remote_ip == ip,
+            TcpAddr::V6(ip) => s.remote_ip6 == ip,
+        };
+        if same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn tcp_find_listener(n: &NetState, family: u8, dport: u16, local: TcpAddr) -> Option<usize> {
+    for (i, s) in n.sockets.iter().enumerate() {
+        if !s.used
+            || s.family != family
+            || s.proto != SOCK_TCP
+            || s.state != SOCK_LISTEN
+            || s.local_port != dport
+        {
+            continue;
+        }
+        let wildcard = match local {
+            TcpAddr::V4(_) => s.local_ip == 0,
+            TcpAddr::V6(_) => ipv6_is_unspecified(&s.local_ip6),
+        };
+        let same = match local {
+            TcpAddr::V4(ip) => s.local_ip == ip,
+            TcpAddr::V6(ip) => s.local_ip6 == ip,
+        };
+        if wildcard || same {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Send a reset for a segment that matched no connection.  The v4/v6 builders
+/// stay separate (different pseudo-headers); this only chooses the family.
+fn tcp_reject(
+    n: &mut NetState,
+    family: u8,
+    src: TcpAddr,
+    dst: TcpAddr,
+    sport: u16,
+    dport: u16,
+    seq: u32,
+    ackno: u32,
+    flags: u8,
+    payload_len: usize,
+) {
+    match (src, dst) {
+        (TcpAddr::V4(s), TcpAddr::V4(d)) if family == AF_INET => {
+            send_tcp_reset(n, s, d, sport, dport, seq, ackno, flags, payload_len)
+        }
+        (TcpAddr::V6(s), TcpAddr::V6(d)) if family == AF_INET6 => {
+            send_tcp_reset6(n, &s, &d, sport, dport, seq, ackno, flags, payload_len)
+        }
+        _ => {}
+    }
+}
+
+/// Shared IPv4/IPv6 TCP input.  The caller has already validated the header
+/// length and the pseudo-header checksum.
+fn tcp_receive(n: &mut NetState, family: u8, src: TcpAddr, dst: TcpAddr, data: &[u8]) {
     if data.len() < 20 {
         return;
     }
@@ -3245,17 +3995,15 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
         return;
     }
     let flags = data[13];
-    if pseudo_checksum(src, dst, IP_TCP, data.len() as u16, data) != 0 {
-        return;
-    }
+    let win = rd16(data, 14);
     let payload = &data[doff..];
 
-    let Some(i) = find_tcp_conn(n, dport, src, sport) else {
+    let Some(i) = tcp_find_conn(n, family, dport, src, sport) else {
         // No connection: only a fresh SYN can start one.  A SYN to a port
         // with no listener (or a listener whose queue is full) is dropped by
         // the listener path below; everything else gets a reset.
         if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
-            if let Some(l) = find_listener(n, dport, dst) {
+            if let Some(l) = tcp_find_listener(n, family, dport, dst) {
                 let capacity = {
                     let s = &n.sockets[l];
                     (s.backlog as usize).min(MAX_BACKLOG)
@@ -3264,47 +4012,65 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
                 if n.sockets[l].q_count as usize >= capacity {
                     return; // bounded accept queue: drop, peer retries
                 }
-                let (local_ip, local_port, parent) = {
-                    let ls = &n.sockets[l];
-                    let ip = if ls.local_ip != 0 {
-                        ls.local_ip
-                    } else if is_loopback(dst) || dst == n.ip {
-                        dst
-                    } else {
-                        0
-                    };
-                    (ip, ls.local_port, l)
+                let (local_port, parent) = (n.sockets[l].local_port, l as u8);
+                let (local_ip, local_ip6) = match (family, dst) {
+                    (AF_INET, TcpAddr::V4(ip)) => {
+                        let ls = &n.sockets[l];
+                        let ip = if ls.local_ip != 0 {
+                            ls.local_ip
+                        } else if is_loopback(ip) || ip == n.ip {
+                            ip
+                        } else {
+                            0
+                        };
+                        (ip, IPV6_UNSPECIFIED)
+                    }
+                    (AF_INET6, TcpAddr::V6(ip)) => {
+                        let ls = &n.sockets[l];
+                        let ip6 = if !ipv6_is_unspecified(&ls.local_ip6) {
+                            ls.local_ip6
+                        } else if ipv6_is_local(n, &ip) {
+                            ip
+                        } else {
+                            IPV6_UNSPECIFIED
+                        };
+                        (0, ip6)
+                    }
+                    _ => return,
                 };
                 let iss = entropy32();
                 {
                     let s = &mut n.sockets[child];
-                    *s = Socket::empty();
+                    s.reset();
                     s.used = true;
+                    s.family = family;
                     s.proto = SOCK_TCP;
                     s.state = SOCK_SYN_RCVD;
                     s.bound = true;
                     s.local_port = local_port;
                     s.local_ip = local_ip;
-                    s.remote_ip = src;
+                    s.local_ip6 = local_ip6;
+                    match src {
+                        TcpAddr::V4(ip) => s.remote_ip = ip,
+                        TcpAddr::V6(ip) => s.remote_ip6 = ip,
+                    }
                     s.remote_port = sport;
                     s.seq = iss;
+                    s.snd_una = iss;
+                    s.snd_end = iss;
                     s.ack = seq.wrapping_add(1);
-                    s.parent = parent as u8;
+                    s.snd_wnd = win as u32;
+                    s.snd_wl1 = seq;
+                    s.snd_wl2 = ackno;
+                    s.parent = parent;
                     s.syn_time = now_ms();
                 }
-                let _ = send_tcp_seg(
-                    n,
-                    child,
-                    iss,
-                    seq.wrapping_add(1),
-                    TCP_SYN | TCP_ACK,
-                    &[],
-                );
+                let _ = send_socket_tcp_seg(n, child, iss, seq.wrapping_add(1), TCP_SYN | TCP_ACK, &[]);
                 return;
             }
         }
-        if flags & TCP_RST == 0 && find_listener(n, dport, dst).is_none() {
-            send_tcp_reset(n, src, dst, sport, dport, seq, ackno, flags, payload.len());
+        if flags & TCP_RST == 0 && tcp_find_listener(n, family, dport, dst).is_none() {
+            tcp_reject(n, family, src, dst, sport, dport, seq, ackno, flags, payload.len());
         }
         return;
     };
@@ -3316,14 +4082,16 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
         // connection.  SYN_SENT/SYN_RCVD require ACK of our SYN; established
         // connections require the RST sequence to match the next byte.
         let acceptable = match state {
-            SOCK_SYN_SENT => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
-            SOCK_SYN_RCVD => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
+            SOCK_SYN_SENT | SOCK_SYN_RCVD => {
+                flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1)
+            }
             _ => seq.wrapping_sub(n.sockets[i].ack) < 1024,
         };
         if acceptable {
             let s = &mut n.sockets[i];
             s.state = SOCK_CLOSED;
-            s.unacked_valid = false;
+            tcp_seg_clear(s);
+            s.fin_pending = false;
             s.fin_valid = false;
             s.shut_rd = true;
             s.shut_wr = true;
@@ -3346,10 +4114,15 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
                 let s = &mut n.sockets[i];
                 s.ack = seq.wrapping_add(1);
                 s.seq = s.seq.wrapping_add(1);
+                s.snd_una = s.seq;
+                s.snd_end = s.seq;
+                s.snd_wnd = win as u32;
+                s.snd_wl1 = seq;
+                s.snd_wl2 = ackno;
                 s.state = SOCK_ESTABLISHED;
-                s.unacked_valid = false;
+                tcp_seg_clear(s);
             }
-            let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
         }
         return;
     }
@@ -3358,7 +4131,7 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
         if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
             // SYN retransmission: resend SYN-ACK.
             let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
-            let _ = send_tcp_seg(n, i, sseq, sack, TCP_SYN | TCP_ACK, &[]);
+            let _ = send_socket_tcp_seg(n, i, sseq, sack, TCP_SYN | TCP_ACK, &[]);
             return;
         }
         if flags & TCP_ACK == 0 || ackno != n.sockets[i].seq.wrapping_add(1) {
@@ -3367,9 +4140,14 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
         {
             let s = &mut n.sockets[i];
             s.seq = s.seq.wrapping_add(1);
+            s.snd_una = s.seq;
+            s.snd_end = s.seq;
             s.ack = seq;
+            s.snd_wnd = win as u32;
+            s.snd_wl1 = seq;
+            s.snd_wl2 = ackno;
             s.state = SOCK_ESTABLISHED;
-            s.unacked_valid = false;
+            tcp_seg_clear(s);
         }
         let parent = n.sockets[i].parent;
         if parent != NO_PARENT && (parent as usize) < MAX_SOCKETS {
@@ -3377,7 +4155,7 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
                 // Queue full despite the SYN gate (concurrent completions):
                 // reset this child rather than silently overfilling.
                 let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
-                let _ = send_tcp_seg(n, i, sseq, sack, TCP_RST | TCP_ACK, &[]);
+                let _ = send_socket_tcp_seg(n, i, sseq, sack, TCP_RST | TCP_ACK, &[]);
                 let s = &mut n.sockets[i];
                 s.used = false;
                 s.state = SOCK_CLOSED;
@@ -3394,39 +4172,35 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
         return;
     }
     if flags & TCP_ACK != 0 {
-        let s = &mut n.sockets[i];
-        if s.unacked_valid && ackno.wrapping_sub(s.unacked_seq) >= s.unacked_len as u32 {
-            s.unacked_valid = false;
-        }
-        if s.fin_valid && ackno == s.fin_seq.wrapping_add(1) {
-            s.fin_valid = false;
-        }
+        let pure_ack = payload.is_empty() && flags & (TCP_SYN | TCP_FIN) == 0;
+        tcp_input_ack(n, i, seq, ackno, win, pure_ack);
     }
     if !payload.is_empty() {
         let expected = n.sockets[i].ack;
         if seq == expected && !n.sockets[i].shut_rd {
-            let n_accepted = {
+            let accepted = {
                 let s = &mut n.sockets[i];
-                let n_accepted = push_rx(s, payload);
+                let accepted = push_rx(s, payload);
                 // Only acknowledge bytes that actually entered the receive
-                // buffer.  The old code ACKed the full payload even when
-                // push_rx dropped it, permanently desynchronising the peer.
-                s.ack = seq.wrapping_add(n_accepted as u32);
-                n_accepted
+                // buffer: acknowledging dropped bytes desynchronises the peer
+                // and stalls the connection permanently.
+                s.ack = seq.wrapping_add(accepted as u32);
+                accepted
             };
-            let _ = n_accepted;
-            let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
+            let _ = accepted;
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
         } else {
             // Duplicate or out-of-order data: ACK what we have so the peer
-            // retransmits the missing bytes. This stack only accepts in-order.
-            let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
+            // retransmits the missing bytes.  This stack only accepts
+            // in-order data (no SACK, no reassembly queue).
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
         }
     }
     if flags & TCP_FIN != 0 {
         let expected = n.sockets[i].ack;
         if seq.wrapping_add(payload.len() as u32) == expected {
             n.sockets[i].ack = expected.wrapping_add(1);
-            let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
             if n.sockets[i].state == SOCK_FIN_WAIT && n.sockets[i].fin_valid {
                 // Peer FIN received; stay in FIN_WAIT until our FIN is ACKed
                 // so the orphan slot can retransmit if needed.
@@ -3437,12 +4211,13 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
             }
             n.sockets[i].shut_rd = true;
         } else {
-            let _ = send_tcp_flags(n, i, TCP_ACK, &[]);
+            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
         }
     }
     if n.sockets[i].orphan
         && !n.sockets[i].fin_valid
-        && !n.sockets[i].unacked_valid
+        && !n.sockets[i].fin_pending
+        && n.sockets[i].seg_count == 0
         && n.sockets[i].state != SOCK_ESTABLISHED
     {
         let s = &mut n.sockets[i];
@@ -3453,218 +4228,31 @@ fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     }
 }
 
-/// IPv6 TCP input.  It mirrors `handle_tcp` deliberately: the connection state
-/// machine is shared in spirit but the address fields and pseudo-header are
-/// different, and keeping the v4 path untouched is the safest way to preserve
-/// its tested behaviour.
-fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+/// IPv4 entry point: header sanity plus the v4 pseudo-header checksum.
+fn handle_tcp(n: &mut NetState, src: u32, dst: u32, data: &[u8]) {
     if data.len() < 20 {
         return;
     }
-    let sport = rd16(data, 0);
-    let dport = rd16(data, 2);
-    let seq = rd32(data, 4);
-    let ackno = rd32(data, 8);
-    let doff = ((data[12] >> 4) as usize) * 4;
-    if doff < 20 || doff > data.len() {
+    if pseudo_checksum(src, dst, IP_TCP, data.len() as u16, data) != 0 {
+        return;
+    }
+    tcp_receive(n, AF_INET, TcpAddr::V4(src), TcpAddr::V4(dst), data);
+}
+
+/// IPv6 entry point.  Bad checksums are counted as IPv6 drops, matching the
+/// previous v6 path.
+fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
+    if data.len() < 20 {
         n.ipv6_drops += 1;
         return;
     }
-    let flags = data[13];
     if pseudo_checksum6(src, dst, IP_TCP, data.len() as u32, data) != 0 {
         n.ipv6_drops += 1;
         return;
     }
-    let payload = &data[doff..];
-
-    let Some(i) = find_tcp_conn6(n, dport, src, sport) else {
-        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
-            if let Some(l) = find_listener6(n, dport, dst) {
-                let capacity = {
-                    let s = &n.sockets[l];
-                    (s.backlog as usize).min(MAX_BACKLOG)
-                };
-                let Some(child) = find_free_socket(n) else { return };
-                if n.sockets[l].q_count as usize >= capacity {
-                    return;
-                }
-                let (local_ip6, local_port, parent) = {
-                    let ls = &n.sockets[l];
-                    let ip = if !ipv6_is_unspecified(&ls.local_ip6) {
-                        ls.local_ip6
-                    } else if ipv6_is_local(n, dst) {
-                        *dst
-                    } else {
-                        IPV6_UNSPECIFIED
-                    };
-                    (ip, ls.local_port, l)
-                };
-                let iss = entropy32();
-                {
-                    let s = &mut n.sockets[child];
-                    *s = Socket::empty();
-                    s.used = true;
-                    s.family = AF_INET6;
-                    s.proto = SOCK_TCP;
-                    s.state = SOCK_SYN_RCVD;
-                    s.bound = true;
-                    s.local_port = local_port;
-                    s.local_ip6 = local_ip6;
-                    s.remote_ip6 = *src;
-                    s.remote_port = sport;
-                    s.seq = iss;
-                    s.ack = seq.wrapping_add(1);
-                    s.parent = parent as u8;
-                    s.syn_time = now_ms();
-                }
-                let _ = send_tcp_seg6(
-                    n,
-                    child,
-                    iss,
-                    seq.wrapping_add(1),
-                    TCP_SYN | TCP_ACK,
-                    &[],
-                );
-                return;
-            }
-        }
-        if flags & TCP_RST == 0 && find_listener6(n, dport, dst).is_none() {
-            send_tcp_reset6(n, src, dst, sport, dport, seq, ackno, flags, payload.len());
-        }
-        return;
-    };
-
-    let state = n.sockets[i].state;
-
-    if flags & TCP_RST != 0 {
-        let acceptable = match state {
-            SOCK_SYN_SENT => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
-            SOCK_SYN_RCVD => flags & TCP_ACK != 0 && ackno == n.sockets[i].seq.wrapping_add(1),
-            _ => seq.wrapping_sub(n.sockets[i].ack) < 1024,
-        };
-        if acceptable {
-            let s = &mut n.sockets[i];
-            s.state = SOCK_CLOSED;
-            s.unacked_valid = false;
-            s.fin_valid = false;
-            s.shut_rd = true;
-            s.shut_wr = true;
-            if s.orphan {
-                s.used = false;
-                s.parent = NO_PARENT;
-                s.rx_count = 0;
-            }
-        }
-        return;
-    }
-
-    if state == SOCK_SYN_SENT {
-        if flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) {
-            if ackno != n.sockets[i].seq.wrapping_add(1) {
-                return;
-            }
-            {
-                let s = &mut n.sockets[i];
-                s.ack = seq.wrapping_add(1);
-                s.seq = s.seq.wrapping_add(1);
-                s.state = SOCK_ESTABLISHED;
-                s.unacked_valid = false;
-            }
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
-        }
-        return;
-    }
-
-    if state == SOCK_SYN_RCVD {
-        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
-            let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
-            let _ = send_tcp_seg6(n, i, sseq, sack, TCP_SYN | TCP_ACK, &[]);
-            return;
-        }
-        if flags & TCP_ACK == 0 || ackno != n.sockets[i].seq.wrapping_add(1) {
-            return;
-        }
-        {
-            let s = &mut n.sockets[i];
-            s.seq = s.seq.wrapping_add(1);
-            s.ack = seq;
-            s.state = SOCK_ESTABLISHED;
-            s.unacked_valid = false;
-        }
-        let parent = n.sockets[i].parent;
-        if parent != NO_PARENT && (parent as usize) < MAX_SOCKETS {
-            if !listener_enqueue(n, parent as usize, i) {
-                let (sseq, sack) = (n.sockets[i].seq, n.sockets[i].ack);
-                let _ = send_tcp_seg6(n, i, sseq, sack, TCP_RST | TCP_ACK, &[]);
-                let s = &mut n.sockets[i];
-                s.used = false;
-                s.state = SOCK_CLOSED;
-                return;
-            }
-        }
-    }
-
-    let state = n.sockets[i].state;
-    if state != SOCK_ESTABLISHED && state != SOCK_FIN_WAIT && state != SOCK_CLOSE_WAIT {
-        return;
-    }
-    if flags & TCP_ACK != 0 {
-        let s = &mut n.sockets[i];
-        if s.unacked_valid && ackno.wrapping_sub(s.unacked_seq) >= s.unacked_len as u32 {
-            s.unacked_valid = false;
-        }
-        if s.fin_valid && ackno == s.fin_seq.wrapping_add(1) {
-            s.fin_valid = false;
-        }
-    }
-    if !payload.is_empty() {
-        let expected = n.sockets[i].ack;
-        if seq == expected && !n.sockets[i].shut_rd {
-            let accepted = {
-                let s = &mut n.sockets[i];
-                let accepted = push_rx(s, payload);
-                s.ack = seq.wrapping_add(accepted as u32);
-                accepted
-            };
-            let _ = accepted;
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
-        } else {
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
-        }
-    }
-    if flags & TCP_FIN != 0 {
-        let expected = n.sockets[i].ack;
-        if seq.wrapping_add(payload.len() as u32) == expected {
-            n.sockets[i].ack = expected.wrapping_add(1);
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
-            if n.sockets[i].state == SOCK_FIN_WAIT && n.sockets[i].fin_valid {
-                // Keep retransmitting our FIN until it is acknowledged.
-            } else if n.sockets[i].state == SOCK_FIN_WAIT {
-                n.sockets[i].state = SOCK_CLOSED;
-            } else {
-                n.sockets[i].state = SOCK_CLOSE_WAIT;
-            }
-            n.sockets[i].shut_rd = true;
-        } else {
-            let _ = send_socket_tcp_flags(n, i, TCP_ACK, &[]);
-        }
-    }
-    if n.sockets[i].orphan
-        && !n.sockets[i].fin_valid
-        && !n.sockets[i].unacked_valid
-        && n.sockets[i].state != SOCK_ESTABLISHED
-    {
-        let s = &mut n.sockets[i];
-        s.used = false;
-        s.state = SOCK_CLOSED;
-        s.rx_count = 0;
-        s.parent = NO_PARENT;
-    }
+    tcp_receive(n, AF_INET6, TcpAddr::V6(*src), TcpAddr::V6(*dst), data);
 }
 
-// ---------------------------------------------------------------------------
-// Frame dispatch / polling
-// ---------------------------------------------------------------------------
 fn handle_frame(n: &mut NetState, frame: &[u8]) {
     if frame.len() < 14 {
         return;
@@ -3720,21 +4308,49 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
     }
 }
 
+/// Abort a connection whose retransmissions were never acknowledged.  The
+/// peer gets a reset, the queue and FIN records are dropped and a reader sees
+/// EOF (or `recv` returns 0) instead of hanging forever.
+fn tcp_abort(n: &mut NetState, i: usize) {
+    let (seq, orphan) = {
+        let s = &n.sockets[i];
+        (s.seq, s.orphan)
+    };
+    let _ = send_socket_tcp_seg(n, i, seq, 0, TCP_RST | TCP_ACK, &[]);
+    let s = &mut n.sockets[i];
+    s.state = SOCK_CLOSED;
+    tcp_seg_clear(s);
+    s.fin_pending = false;
+    s.fin_valid = false;
+    s.shut_rd = true;
+    s.shut_wr = true;
+    s.rx_count = 0;
+    if orphan {
+        s.used = false;
+        s.parent = NO_PARENT;
+    }
+}
+
+/// Bounded retransmission and teardown, called from every poll.  Congestion
+/// windows are explicitly *not* treated as timeouts here: only the oldest
+/// unacknowledged segment's RTO advances the backoff.
 fn maybe_retransmit(n: &mut NetState) {
     let now = now_ms();
     for i in 0..MAX_SOCKETS {
         if !n.sockets[i].used {
             continue;
         }
-        let syn_pending = {
-            let s = &n.sockets[i];
-            s.used && s.proto == SOCK_TCP && s.state == SOCK_SYN_RCVD
-        };
-        if syn_pending {
-            let (syn_time, retries) = {
-                let s = &n.sockets[i];
-                (s.syn_time, s.retransmits)
-            };
+        let (is_tcp, state) = (n.sockets[i].proto == SOCK_TCP, n.sockets[i].state);
+        if !is_tcp {
+            continue;
+        }
+
+        if state == SOCK_SYN_SENT {
+            continue;
+        }
+
+        if state == SOCK_SYN_RCVD {
+            let (syn_time, retries) = (n.sockets[i].syn_time, n.sockets[i].retransmits);
             if now.wrapping_sub(syn_time) >= TCP_HALF_OPEN_MS {
                 // A half-open child that never completed must not pin a slot.
                 let s = &mut n.sockets[i];
@@ -3749,10 +4365,7 @@ fn maybe_retransmit(n: &mut NetState) {
                     s.state = SOCK_CLOSED;
                     continue;
                 }
-                let (seq, ack) = {
-                    let s = &n.sockets[i];
-                    (s.seq, s.ack)
-                };
+                let (seq, ack) = (n.sockets[i].seq, n.sockets[i].ack);
                 if send_socket_tcp_seg(n, i, seq, ack, TCP_SYN | TCP_ACK, &[]).is_ok() {
                     let s = &mut n.sockets[i];
                     s.syn_time = now;
@@ -3761,55 +4374,75 @@ fn maybe_retransmit(n: &mut NetState) {
             }
             continue;
         }
-        let need = {
-            let s = &n.sockets[i];
-            s.used
-                && s.proto == SOCK_TCP
-                && s.unacked_valid
-                && now.wrapping_sub(s.unacked_time) >= TCP_RETRANSMIT_MS
-        };
-        if need {
-            let (seq, ack, len) = {
-                let s = &n.sockets[i];
-                (s.unacked_seq, s.ack, s.unacked_len as usize)
-            };
-            if len == 0 || len > TCP_MSS {
-                n.sockets[i].unacked_valid = false;
-            } else {
-                let mut tmp = [0u8; TCP_MSS];
-                tmp[..len].copy_from_slice(&n.sockets[i].unacked[..len]);
-                if send_socket_tcp_seg(n, i, seq, ack, TCP_ACK | TCP_PSH, &tmp[..len]).is_ok() {
-                    let s = &mut n.sockets[i];
-                    s.unacked_time = now;
-                    s.retransmits += 1;
+
+        if state == SOCK_ESTABLISHED || state == SOCK_CLOSE_WAIT || state == SOCK_FIN_WAIT {
+            let seg_count = n.sockets[i].seg_count;
+            if seg_count > 0 {
+                let rto = tcp_rto_ms(&n.sockets[i]);
+                if now.wrapping_sub(n.sockets[i].rto_start) >= rto {
+                    // Reno timeout: halve the threshold, collapse the window to
+                    // one segment, rewind the send pointer and retransmit from
+                    // snd_una.  Rewinding needs no payload copy: the bytes are
+                    // still in snd_buf.
+                    let flight = {
+                        let s = &n.sockets[i];
+                        s.seq.wrapping_sub(s.snd_una)
+                    };
+                    {
+                        let s = &mut n.sockets[i];
+                        s.ssthresh = (flight / 2)
+                            .max(2 * TCP_MSS as u32)
+                            .min(TCP_MAX_CWND);
+                        s.cwnd = TCP_MSS as u32;
+                        s.dupacks = 0;
+                        tcp_seg_clear(s);
+                        s.seq = s.snd_una;
+                        s.rto_backoff = s.rto_backoff.saturating_add(1);
+                        s.rto_events = s.rto_events.saturating_add(1);
+                        s.retrans_mode = true;
+                    }
+                    if n.sockets[i].rto_events > TCP_MAX_RTO_EVENTS {
+                        tcp_abort(n, i);
+                        continue;
+                    }
+                    tcp_output(n, i);
                 }
+            } else if n.sockets[i].snd_wnd == 0
+                && n.sockets[i].snd_end != n.sockets[i].snd_una
+                && now.wrapping_sub(n.sockets[i].probe_time) >= TCP_RETRANSMIT_MS
+            {
+                // Zero-window probe: a bare ACK asking the peer to re-advertise
+                // its window.  Without it a lost window update would stall the
+                // connection until the peer's own timer.
+                n.sockets[i].probe_time = now;
+                let (seq, ack) = (n.sockets[i].seq, n.sockets[i].ack);
+                let _ = send_socket_tcp_seg(n, i, seq, ack, TCP_ACK, &[]);
+            } else if n.sockets[i].seq != n.sockets[i].snd_end {
+                // The peer window may have reopened without an ACK we could
+                // parse as an advance; let the queue make progress.
+                tcp_output(n, i);
             }
+            tcp_try_send_fin(n, i);
         }
 
-        let (orphan, orphan_time, fin_valid, fin_time, fin_retries, fin_seq, ack, unacked) = {
-            let s = &n.sockets[i];
-            (
-                s.orphan,
-                s.orphan_time,
-                s.fin_valid,
-                s.fin_time,
-                s.fin_retries,
-                s.fin_seq,
-                s.ack,
-                s.unacked_valid,
-            )
-        };
+        let (orphan, orphan_time) = (n.sockets[i].orphan, n.sockets[i].orphan_time);
         if orphan && now.wrapping_sub(orphan_time) >= TCP_ORPHAN_MS {
             let s = &mut n.sockets[i];
             s.used = false;
             s.state = SOCK_CLOSED;
             continue;
         }
-        if fin_valid && now.wrapping_sub(fin_time) >= TCP_RETRANSMIT_MS {
+        let (fin_valid, fin_time, fin_retries, fin_seq, ack) = {
+            let s = &n.sockets[i];
+            (s.fin_valid, s.fin_time, s.fin_retries, s.fin_seq, s.ack)
+        };
+        if fin_valid
+            && now.wrapping_sub(fin_time) >= tcp_rto_ms(&n.sockets[i]).max(TCP_RETRANSMIT_MS)
+        {
             if fin_retries >= TCP_FIN_MAX_RETRIES as u8 {
                 let s = &mut n.sockets[i];
                 s.fin_valid = false;
-                if s.orphan && !s.unacked_valid {
+                if s.orphan && s.seg_count == 0 {
                     s.used = false;
                     s.state = SOCK_CLOSED;
                 }
@@ -3821,7 +4454,11 @@ fn maybe_retransmit(n: &mut NetState) {
                 s.fin_retries += 1;
             }
         }
-        if orphan && !fin_valid && !unacked {
+        if n.sockets[i].orphan
+            && !n.sockets[i].fin_valid
+            && !n.sockets[i].fin_pending
+            && n.sockets[i].seg_count == 0
+        {
             let s = &mut n.sockets[i];
             s.used = false;
             s.state = SOCK_CLOSED;
@@ -3829,29 +4466,51 @@ fn maybe_retransmit(n: &mut NetState) {
     }
 }
 
-/// Drain up to a bounded number of RX frames. Safe to call from anywhere;
-/// never sleeps while holding the network lock.
+/// Bounded RX batches per poll.  The driver returns every completed frame in
+/// the batch (the old single-frame path drained the descriptor ring and threw
+/// away all but the first frame), and `POLL_BUDGET` caps how many frames one
+/// poll services so timers and input still run.
+const RX_BATCH: usize = 4;
+const POLL_BUDGET: usize = 32;
+
+/// Drain a bounded number of RX frames. Safe to call from anywhere; never
+/// sleeps while holding the network lock, and the lock is held only for one
+/// batch's MMIO/DMA work plus one frame's protocol handling.
 pub fn poll() {
-    let mut frames = 0;
-    loop {
-        let mut buf = [0u8; MAX_FRAME];
-        let got = with_net(|n| {
+    let mut frames = 0usize;
+    // One batch buffer per poll, not per iteration: zeroing 6 KiB per batch
+    // would cost more than the copy it protects.
+    let mut bufs = [[0u8; MAX_FRAME]; RX_BATCH];
+    let mut lens = [0usize; RX_BATCH];
+    'outer: while frames < POLL_BUDGET {
+        let batch = with_net(|n| {
             if !n.present {
-                return None;
+                return 0usize;
             }
             n.link = n.dev.link_up();
-            let r = n.dev.poll(&mut buf);
-            if let Some(len) = r {
+            let flat = unsafe {
+                core::slice::from_raw_parts_mut(
+                    bufs.as_mut_ptr() as *mut u8,
+                    RX_BATCH * MAX_FRAME,
+                )
+            };
+            let got = n.dev.poll_batch(flat, MAX_FRAME, RX_BATCH, &mut lens);
+            for i in 0..got {
                 n.rx_packets += 1;
-                n.rx_bytes += len as u64;
+                n.rx_bytes += lens[i] as u64;
             }
-            r
+            got
         });
-        let Some(len) = got else { break };
-        with_net(|n| handle_frame(n, &buf[..len]));
-        frames += 1;
-        if frames >= 32 {
+        if batch == 0 {
             break;
+        }
+        for i in 0..batch {
+            let len = lens[i];
+            with_net(|n| handle_frame(n, &bufs[i][..len]));
+            frames += 1;
+            if frames >= POLL_BUDGET {
+                break 'outer;
+            }
         }
     }
     with_net(|n| {
@@ -4161,11 +4820,15 @@ fn alloc_socket(n: &mut NetState, proto: u8, family: u8) -> Option<usize> {
     for i in 0..MAX_SOCKETS {
         if !n.sockets[i].used {
             let port = alloc_ephemeral_port(n)?;
-            n.sockets[i] = Socket::empty();
-            n.sockets[i].used = true;
-            n.sockets[i].family = family;
-            n.sockets[i].proto = proto;
-            n.sockets[i].local_port = port;
+            // In-place reset, never `= Socket::empty()`: a ~56 KiB temporary
+            // on a 64 KiB kernel stack overflows it (observed as a corrupted
+            // AF_NETLINK socket in the getaddrinfo probe).
+            let s = &mut n.sockets[i];
+            s.reset();
+            s.used = true;
+            s.family = family;
+            s.proto = proto;
+            s.local_port = port;
             return Some(i);
         }
     }
@@ -4491,7 +5154,8 @@ pub fn socket_close(id: u8) {
                 s.used = false;
                 s.state = SOCK_CLOSED;
                 s.rx_count = 0;
-                s.unacked_valid = false;
+                tcp_seg_clear(s);
+                s.fin_pending = false;
                 s.fin_valid = false;
                 s.parent = NO_PARENT;
             }
@@ -4519,7 +5183,7 @@ pub fn socket_close(id: u8) {
             s.orphan_time = now_ms();
             s.rx_count = 0;
             s.parent = NO_PARENT;
-            if !s.fin_valid && !s.unacked_valid {
+            if !s.fin_valid && !s.fin_pending && s.seg_count == 0 {
                 s.used = false;
                 s.state = SOCK_CLOSED;
             }
@@ -4529,7 +5193,8 @@ pub fn socket_close(id: u8) {
         s.used = false;
         s.state = SOCK_CLOSED;
         s.rx_count = 0;
-        s.unacked_valid = false;
+        tcp_seg_clear(s);
+        s.fin_pending = false;
         s.fin_valid = false;
         s.parent = NO_PARENT;
         s.q_count = 0;
@@ -4585,8 +5250,26 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
         s.bound = true;
         s.seq = entropy32();
         s.ack = 0;
+        s.snd_una = s.seq;
+        s.snd_end = s.seq;
+        s.snd_wnd = 0;
+        s.snd_wl1 = 0;
+        s.snd_wl2 = 0;
+        s.cwnd = TCP_INIT_CWND;
+        s.ssthresh = TCP_INIT_SSTHRESH;
+        s.srtt = 0;
+        s.rttvar = 0;
+        s.rto = TCP_RTO_INIT_MS;
+        s.dupacks = 0;
+        s.rto_backoff = 0;
+        s.rto_events = 0;
+        s.rto_start = 0;
+        s.retrans_mode = false;
+        s.probe_time = 0;
+        tcp_seg_clear(s);
+        s.fin_pending = false;
+        s.fin_valid = false;
         s.state = SOCK_SYN_SENT;
-        s.unacked_valid = false;
         s.shut_rd = false;
         s.shut_wr = false;
         true
@@ -4704,8 +5387,26 @@ pub fn socket_connect_v6(id: u8, addr: &[u8; 16], port: u16, timeout_ms: u32) ->
         s.bound = true;
         s.seq = entropy32();
         s.ack = 0;
+        s.snd_una = s.seq;
+        s.snd_end = s.seq;
+        s.snd_wnd = 0;
+        s.snd_wl1 = 0;
+        s.snd_wl2 = 0;
+        s.cwnd = TCP_INIT_CWND;
+        s.ssthresh = TCP_INIT_SSTHRESH;
+        s.srtt = 0;
+        s.rttvar = 0;
+        s.rto = TCP_RTO_INIT_MS;
+        s.dupacks = 0;
+        s.rto_backoff = 0;
+        s.rto_events = 0;
+        s.rto_start = 0;
+        s.retrans_mode = false;
+        s.probe_time = 0;
+        tcp_seg_clear(s);
+        s.fin_pending = false;
+        s.fin_valid = false;
         s.state = SOCK_SYN_SENT;
-        s.unacked_valid = false;
         s.shut_rd = false;
         s.shut_wr = false;
         true
@@ -4806,31 +5507,26 @@ pub fn socket_send(id: u8, data: &[u8]) -> usize {
     if (state != SOCK_ESTABLISHED && state != SOCK_CLOSE_WAIT) || shut_wr {
         return 0;
     }
-    let mut sent = 0;
-    while sent < data.len() {
-        let n = (data.len() - sent).min(TCP_MSS);
-        let (seq, ack) = with_net(|net| {
-            let s = &net.sockets[id as usize];
-            (s.seq, s.ack)
-        });
-        let ok = with_net(|net| {
-            send_socket_tcp_seg(net, id as usize, seq, ack, TCP_ACK | TCP_PSH, &data[sent..sent + n])
-                .is_ok()
-        });
-        if !ok {
+    let mut sent = with_net(|n| tcp_queue_send(n, id as usize, data));
+    // Bounded wait for send-queue space: the socket layer has no wait queue
+    // yet, so poll the NIC and let the peer's ACKs drain the queue.  A short
+    // write is still a valid SOCK_STREAM result.
+    let start = now_ms();
+    while sent == 0 && now_ms().wrapping_sub(start) < TCP_SEND_WAIT_MS {
+        poll();
+        sent = with_net(|n| tcp_queue_send(n, id as usize, data));
+        if sent > 0 {
             break;
         }
-        with_net(|net| {
-            let s = &mut net.sockets[id as usize];
-            s.seq = seq.wrapping_add(n as u32);
-            s.unacked_seq = seq;
-            s.unacked_len = n as u16;
-            s.unacked_flags = TCP_ACK | TCP_PSH;
-            s.unacked_time = now_ms();
-            s.unacked[..n].copy_from_slice(&data[sent..sent + n]);
-            s.unacked_valid = true;
-        });
-        sent += n;
+        if with_net(|n| {
+            let s = &n.sockets[id as usize];
+            !s.used
+                || s.shut_wr
+                || (s.state != SOCK_ESTABLISHED && s.state != SOCK_CLOSE_WAIT)
+        }) {
+            break;
+        }
+        crate::sched::sleep_ms(2);
     }
     sent
 }
@@ -4885,31 +5581,23 @@ fn socket_send6(id: u8, data: &[u8]) -> usize {
     if (state != SOCK_ESTABLISHED && state != SOCK_CLOSE_WAIT) || shut_wr {
         return 0;
     }
-    let mut sent = 0;
-    while sent < data.len() {
-        let n = (data.len() - sent).min(TCP_MSS);
-        let (seq, ack) = with_net(|net| {
-            let s = &net.sockets[id as usize];
-            (s.seq, s.ack)
-        });
-        let ok = with_net(|net| {
-            send_tcp_seg6(net, id as usize, seq, ack, TCP_ACK | TCP_PSH, &data[sent..sent + n])
-                .is_ok()
-        });
-        if !ok {
+    let mut sent = with_net(|n| tcp_queue_send(n, id as usize, data));
+    let start = now_ms();
+    while sent == 0 && now_ms().wrapping_sub(start) < TCP_SEND_WAIT_MS {
+        poll();
+        sent = with_net(|n| tcp_queue_send(n, id as usize, data));
+        if sent > 0 {
             break;
         }
-        with_net(|net| {
-            let s = &mut net.sockets[id as usize];
-            s.seq = seq.wrapping_add(n as u32);
-            s.unacked_seq = seq;
-            s.unacked_len = n as u16;
-            s.unacked_flags = TCP_ACK | TCP_PSH;
-            s.unacked_time = now_ms();
-            s.unacked[..n].copy_from_slice(&data[sent..sent + n]);
-            s.unacked_valid = true;
-        });
-        sent += n;
+        if with_net(|n| {
+            let s = &n.sockets[id as usize];
+            !s.used
+                || s.shut_wr
+                || (s.state != SOCK_ESTABLISHED && s.state != SOCK_CLOSE_WAIT)
+        }) {
+            break;
+        }
+        crate::sched::sleep_ms(2);
     }
     sent
 }
@@ -5110,6 +5798,7 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
         if !is_netlink {
             poll();
         }
+        let mut window_update = false;
         let r = with_net(|n| {
             let s = &mut n.sockets[id as usize];
             if !s.used {
@@ -5119,7 +5808,15 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
                 return Some(-1);
             }
             if s.rx_count > 0 {
-                Some(pop_rx(s, out) as i64)
+                let got = pop_rx(s, out) as i64;
+                // The application freed ring space.  If the last advertised
+                // window was nearly closed, tell the peer it may send again:
+                // without this one lost window update would stall the stream.
+                window_update = s.proto == SOCK_TCP
+                    && s.state != SOCK_LISTEN
+                    && (s.rcv_wnd as usize) < 2 * TCP_MSS
+                    && (SOCK_RX - s.rx_count as usize) >= 2 * TCP_MSS;
+                Some(got)
             } else if s.shut_rd {
                 Some(0)
             } else if s.proto == SOCK_TCP
@@ -5130,6 +5827,13 @@ pub fn socket_recv(id: u8, out: &mut [u8], timeout_ms: u32) -> i64 {
                 None
             }
         });
+        if window_update {
+            with_net(|n| {
+                let idx = id as usize;
+                let (seq, ack) = (n.sockets[idx].seq, n.sockets[idx].ack);
+                let _ = send_socket_tcp_seg(n, idx, seq, ack, TCP_ACK, &[]);
+            });
+        }
         if let Some(v) = r {
             return v;
         }
@@ -5169,8 +5873,12 @@ pub fn socket_poll(id: u8) -> Option<(bool, bool, bool)> {
                     || s.shut_rd
                     || s.state == SOCK_CLOSE_WAIT
                     || s.state == SOCK_CLOSED;
+                // Writable means the send queue has space; a full queue makes
+                // poll/select wait instead of reporting a write that would
+                // immediately short-write.
                 let writable = (s.state == SOCK_ESTABLISHED || s.state == SOCK_CLOSE_WAIT)
-                    && !s.shut_wr;
+                    && !s.shut_wr
+                    && s.snd_end.wrapping_sub(s.snd_una) < TCP_SNDBUF as u32;
                 let hup = s.state == SOCK_CLOSED
                     || (s.state == SOCK_CLOSE_WAIT && s.rx_count == 0);
                 Some((readable, writable, hup))
@@ -5345,8 +6053,8 @@ const IF_INDEX_LO: u32 = 2;
 const IF_MTU_ETH: u32 = 1500;
 const IF_MTU_LO: u32 = 65536;
 const NETLINK_PID_BASE: u32 = 0x4000_0000;
-/// One netlink dump is capped so the existing 8 KiB socket RX ring always
-/// holds a complete reply (data messages + NLMSG_DONE).
+/// One netlink dump is capped so the socket RX ring always holds a complete
+/// reply (data messages + NLMSG_DONE).
 const NETLINK_REPLY_MAX: usize = 4096;
 const NETLINK_REQ_MAX: usize = 8192;
 const NETLINK_MAX_BATCH: usize = 8;
@@ -5974,7 +6682,7 @@ pub fn netlink_open(proto: u8) -> Option<u8> {
         for i in 0..MAX_SOCKETS {
             if !n.sockets[i].used {
                 let s = &mut n.sockets[i];
-                *s = Socket::empty();
+                s.reset();
                 s.used = true;
                 s.family = AF_NETLINK;
                 s.proto = proto;
