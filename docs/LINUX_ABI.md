@@ -1226,8 +1226,8 @@ python3 tests/linux/syscall_matrix.py           # rewrite the TSV
 python3 tests/linux/syscall_matrix.py --check   # what test-linux runs
 ```
 
-Summary after the merged namespace, security (A127) and administrative (A130) milestones:
-**286 numbers live**, **93 ENOSYS**, 221 numbers referenced by a probe (raw
+Summary after the merged namespace/security/administrative milestones and the file-AIO completion batch:
+**312 numbers live**, **67 ENOSYS**, 252 numbers referenced by a probe (raw
 `SYS_*` or the matching libc wrapper in `tests/linux/*.c`), and 100 numbers in
 the host headless Firefox checklist (`tests/linux/required-syscalls.txt`).  Every
 checklist call now has a handler, but one of them is intentionally
@@ -1533,6 +1533,81 @@ partition/class-block tree or PCI/platform hierarchy, so this is discovery
 support rather than udev parity.  See `docs/SYSFS.md` for the full matrix and
 gaps.  `tests/linux/sysfs_probe.c` (static glibc, injected by `abi_test.py`)
 prints `SYSFS-OK` plus per-area markers in `make test-linux`.
+## File-ABI completion batch (fileabi, 2026-11)
+
+This batch closes a contiguous slice of the file syscall table that glibc,
+POSIX AIO users and older toolkits still probe.  It is implemented in
+`kernel/src/linux.rs` with byte-level probes in
+`tests/linux/fileabi_probe.c`; `make test-linux` runs it natively.
+
+| Number | Call | Status |
+| --- | --- | --- |
+| 76 | `truncate` | live: path truncate, real shrink/grow and zero fill; `EISDIR`, trailing-slash `ENOTDIR`, mount `EFBIG`/`ENOSPC` |
+| 78 | `getdents` | live: legacy `linux_dirent` (18-byte header, `d_type` in the last record byte) over VFS and `/proc` |
+| 85 | `creat` | live: `open(O_CREAT|O_WRONLY|O_TRUNC, mode)` |
+| 133/259 | `mknod`/`mknodat` | `S_IFREG` real create; device/FIFO/socket nodes `EPERM` (no special inode types in the VFS); type validation `EINVAL`, existing `EEXIST`, missing parent `ENOENT` |
+| 187 | `readahead` | live: page-cache prefetch for cacheable files; memfd no-op; pipe `EINVAL`, write-only `EBADF`, negative offset `EINVAL` |
+| 206-210, 333 | POSIX AIO | bounded model, see below |
+| 212 | `lookup_dcookie` | `ENOSYS` (no OProfile/dcookie registry; the same result as Linux built without `CONFIG_PROFILING`) |
+| 213 | `epoll_create` | live: `size <= 0` is `EINVAL`, otherwise `epoll_create1(0)` |
+| 214/215 | `epoll_ctl_old`/`epoll_wait_old` | `ENOSYS` (`sys_ni_syscall` on modern Linux) |
+| 216 | `remap_file_pages` | live deprecated emulation for `MAP_SHARED` file VMAs |
+| 235/261 | `utimes`/`futimesat` | live: real timestamp metadata, `usec` validated then truncated, legacy write-permission rule, fd form for `futimesat(fd, NULL)` |
+| 277 | `sync_file_range` | live: flag validation, dirty page-cache writeback in range when `WRITE` is set; `WAIT_*` implicit (writeback is synchronous) |
+| 278 | `vmsplice` | live pipe ingest by copy (no zero-copy claim): data/order/partial counts/blocking, `SPLICE_F_MOVE`/`GIFT` hints ignored |
+| 284 | `eventfd` | correct alias of `eventfd2` with flags 0 |
+| 295/296/327/328 | `preadv`/`pwritev`/`preadv2`/`pwritev2` | live positioned vectored I/O over regular files, memfd and `/proc`; `ESPIPE` on pipes; positioned calls leave the shared file offset alone; `RWF_APPEND`/`DSYNC`/`SYNC` honored |
+| 300/301 | `fanotify_init`/`fanotify_mark` | `ENOSYS`, exactly like Linux with `CONFIG_FANOTIFY=n`; no fake watch state |
+| 303/304 | `name_to_handle_at`/`open_by_handle_at` | `EOPNOTSUPP`: no exportfs handle encoder/decoder. Path/flag/pointer errors are real, and `open_by_handle_at` performs the Linux order `EBADF -> EPERM(non-root) -> EINVAL(handle) -> EOPNOTSUPP` |
+| 451 | `cachestat` | live `nr_cache` from resident page-cache pages (zero `len` = to EOF, flags must be 0); dirty/writeback/evicted counters are not exported and stay 0; memfd and pipe report 0 pages |
+
+### POSIX AIO model
+
+`io_setup(206)` creates one of four bounded contexts, each with a 256-event
+completion queue and an id carrying a generation, owned by the creating
+address space (`pml4`).  `io_setup(0)` is `EINVAL`, larger requests and an
+exhausted table are `EAGAIN`, and a bad `ctxp` is `EFAULT`.  `io_submit(209)`
+accepts only `IOCB_CMD_PREAD`, `PWRITE`, `PREADV` and `PWRITEV`, validates the
+descriptor mode and offset, executes each request synchronously through the
+same VFS/memfd read-write path as `read`/`write`, and queues a real
+`struct io_event { data, obj, res, res2 }`.  A user-buffer failure is reported
+as `res = -EFAULT` in the event; a partial batch returns the number already
+submitted.  `io_getevents(208)` and `io_pgetevents(333)` implement
+`min_nr`/`nr`, a relative timespec timeout, `EINTR`, and FIFO delivery; the
+`io_pgetevents` sigmask is accepted and ignored.  `io_cancel(210)` always
+returns `EINVAL` because no request is ever in flight when `io_submit`
+returns.  Contexts are destroyed by `io_destroy(207)`, at exec/exit when the
+last address-space reference drops, and are not usable from a `fork` child.
+There is no mmap-able AIO ring, no eventfd notification, no `IOCB_CMD_POLL`,
+no cancellation and no asynchronous I/O completion interrupt: this is a
+synchronous-completion implementation with real queue semantics, not Linux's
+`aio` worker model.
+
+### remap_file_pages limits
+
+The call validates `prot == 0`, a non-zero page-rounded range that stays
+inside one `MAP_SHARED` file VMA, and a non-overflowing `pgoff`.  It then
+remaps the range through the page cache at the new offset (flags are ignored,
+as on Linux).  A range beyond EOF is zero-filled rather than delivered as
+`SIGBUS`; private and anonymous mappings return `EINVAL`, matching Linux.
+
+### Deliberately absent facilities
+
+`fanotify`, d-cookies, file-handle exportfs, special inode types (device,
+FIFO, socket) and dirty/eviction `cachestat` counters have no kernel
+subsystem behind them.  They return the errno Linux returns when the facility
+is compiled out or unsupported (`ENOSYS`/`EOPNOTSUPP`/`EPERM`) instead of a
+fake success.  `tests/linux/syscall_matrix.py` records the exact limitation
+in the notes column for every one of them.
+
+Bounds worth knowing: `readahead` prefetches at most 4 MiB per call (Linux
+also caps its readahead window); `sync_file_range` walks only pages below EOF
+and `cachestat` scans at most 1 GiB per call, so an adversarial multi-terabyte
+range cannot pin the CPU, at the cost of not auditing sparse pages beyond that
+window in a single call.  `cachestat`'s `nr_dirty`/`nr_writeback`/`nr_evicted`
+fields are zero because the bounded page cache does not expose per-page flags
+to this layer, and memfd residency is likewise not queryable without allocating
+pages, so memfd reports zero.
 
 ## Reproduce
 

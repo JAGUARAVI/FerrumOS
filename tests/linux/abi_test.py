@@ -451,6 +451,13 @@ def main() -> int:
              "-o", dmprobe],
             check=True,
         )
+        fileabiprobe = os.path.join(work, "fileabi-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2",
+             os.path.join(ROOT, "tests", "linux", "fileabi_probe.c"),
+             "-o", fileabiprobe],
+            check=True,
+        )
         uringprobe = os.path.join(work, "io-uring-probe")
         subprocess.run(
             ["gcc", "-static", "-O2", "-pthread",
@@ -507,6 +514,7 @@ def main() -> int:
             (gapprobe, "/bin/abi-gap-probe"),
             (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
+            (fileabiprobe, "/bin/fileabi-probe"),
             (uringprobe, "/bin/io-uring-probe"),
             (procabiprobe, "/bin/procabi-probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
@@ -1178,6 +1186,32 @@ def main() -> int:
                 failures.append(
                     "data movement: FFS2 umount failed; got:\n"
                     + out_dmu.decode("utf-8", "replace")[-700:])
+            # File-ABI completion: truncate/creat/mknod/getdents, legacy
+            # eventfd/epoll, utimes/futimesat, readahead/sync_file_range,
+            # vmsplice, preadv/pwritev, remap_file_pages, cachestat, handles
+            # and bounded POSIX AIO.
+            q.send("linux /disk/bin/fileabi-probe")
+            out_fileabi = q.read_until(rb"ferrum:/# ", 300)
+            transcript.append(out_fileabi)
+            for marker in (
+                b"FILEABI-TRUNCATE-OK", b"FILEABI-MKNOD-OK",
+                b"FILEABI-GETDENTS-OK", b"FILEABI-ADVICE-OK",
+                b"FILEABI-UTIMES-OK", b"FILEABI-EVENTFD-OK",
+                b"FILEABI-VMSPLICE-OK", b"FILEABI-VECTORED-OK",
+                b"FILEABI-REMAP-OK", b"FILEABI-CACHESTAT-OK",
+                b"FILEABI-HANDLES-OK", b"FILEABI-AIO-OK",
+                b"FILEABI-PERM-OK", b"FILEABI-OK",
+            ):
+                if marker not in out_fileabi:
+                    failures.append(
+                        "file ABI probe: " + marker.decode() + " missing; got:\n"
+                        + out_fileabi.decode("utf-8", "replace")[-2500:])
+            if b"FILEABI-FAIL" in out_fileabi or b"FILEABI-MISMATCH" in out_fileabi:
+                failures.append(
+                    "file ABI probe reported a failure; got:\n"
+                    + out_fileabi.decode("utf-8", "replace")[-2500:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_fileabi):
+                failures.append("file ABI probe did not exit 0")
 
             # Namespace milestone: UTS/mount/PID/IPC unshare, setns, private
             # mount views, nodename isolation and PID translation.
