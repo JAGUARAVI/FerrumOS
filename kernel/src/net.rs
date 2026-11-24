@@ -122,6 +122,24 @@ pub const IP_TCP: u8 = 6;
 /// ICMPv6 is its own IP protocol number (58), not ICMP with a new header.
 pub const IP_ICMPV6: u8 = 58;
 
+/// Ethernet MTU: IPv4 header + payload must fit in a 1500-byte frame.
+pub const IPV4_MTU: usize = 1500;
+/// Largest IPv4 payload carried by one non-final fragment.  1480 is 8-byte
+/// aligned, so every fragment offset is expressible in the 13-bit field.
+pub const IPV4_FRAG_PAYLOAD: usize = (IPV4_MTU - 20) & !7;
+/// Sane cap for one IPv4 datagram payload (UDP/ICMP header included).  Both
+/// the outbound fragmenter and inbound reassembly enforce it, so a malicious
+/// or buggy peer cannot make the kernel buffer arbitrarily large data.
+pub const IPV4_MAX_PAYLOAD: usize = 8192;
+/// Largest UDP application payload carried by one IPv4 datagram.
+pub const UDP_MAX_PAYLOAD: usize = IPV4_MAX_PAYLOAD - 8;
+/// Maximum fragments an `IPV4_MAX_PAYLOAD` datagram can produce.
+pub const IPV4_MAX_FRAGMENTS: usize = (IPV4_MAX_PAYLOAD + IPV4_FRAG_PAYLOAD - 1) / IPV4_FRAG_PAYLOAD;
+/// Bounded concurrent reassembly and a time limit for incomplete datagrams.
+pub const REASM_SLOTS: usize = 4;
+const REASM_BYTES_CAP: usize = 32 * 1024;
+const REASM_TIMEOUT_MS: u32 = 30_000;
+
 /// Address families used by the socket table.  The native and Linux ABI both
 /// use the Linux numbers so `SO_DOMAIN` can echo the value back directly.
 pub const AF_INET: u8 = 2;
@@ -691,6 +709,123 @@ impl Socket {
     }
 }
 
+/// IPv4 fragmentation/reassembly counters.  They are diagnostics only; the
+/// `net` shell command and `ipv4fragselftest` print them so a test can prove a
+/// datagram actually crossed the fragment path instead of a happy-path send.
+#[derive(Clone, Copy)]
+pub struct FragStats {
+    pub tx_datagrams: u64,
+    pub tx_fragments: u64,
+    pub tx_drops: u64,
+    pub rx_fragments: u64,
+    pub reasm_ok: u64,
+    pub reasm_bytes: u64,
+    pub reasm_active: u32,
+    pub drop_bad: u64,
+    pub drop_header: u64,
+    pub drop_overlap: u64,
+    pub drop_expired: u64,
+    pub drop_nospace: u64,
+    pub drop_oversize: u64,
+    pub drop_conflict: u64,
+    pub drop_foreign: u64,
+    pub drop_proto: u64,
+}
+
+impl FragStats {
+    const fn empty() -> Self {
+        FragStats {
+            tx_datagrams: 0,
+            tx_fragments: 0,
+            tx_drops: 0,
+            rx_fragments: 0,
+            reasm_ok: 0,
+            reasm_bytes: 0,
+            reasm_active: 0,
+            drop_bad: 0,
+            drop_header: 0,
+            drop_overlap: 0,
+            drop_expired: 0,
+            drop_nospace: 0,
+            drop_oversize: 0,
+            drop_conflict: 0,
+            drop_foreign: 0,
+            drop_proto: 0,
+        }
+    }
+
+    pub fn drops(&self) -> u64 {
+        self.drop_bad
+            + self.drop_header
+            + self.drop_overlap
+            + self.drop_expired
+            + self.drop_nospace
+            + self.drop_oversize
+            + self.drop_conflict
+            + self.drop_foreign
+            + self.drop_proto
+    }
+}
+
+/// One in-progress inbound IPv4 datagram.  The byte bitmap makes overlap and
+/// completeness checks exact without trusting the peer's byte count.  The
+/// policy is strict: any overlapping byte drops the whole datagram, even if
+/// the duplicate content matches (a deterministic fail-closed choice).
+#[derive(Clone, Copy)]
+struct ReasmSlot {
+    active: bool,
+    src: u32,
+    dst: u32,
+    proto: u8,
+    id: u16,
+    start_ms: u32,
+    /// Total payload length once the final fragment (MF=0) was seen; 0 means
+    /// unknown.  A zero-length datagram is rejected, so 0 is unambiguous.
+    total_len: u16,
+    have: u16,
+    seen: [u8; IPV4_MAX_PAYLOAD / 8],
+    buf: [u8; IPV4_MAX_PAYLOAD],
+}
+
+impl ReasmSlot {
+    const fn empty() -> Self {
+        ReasmSlot {
+            active: false,
+            src: 0,
+            dst: 0,
+            proto: 0,
+            id: 0,
+            start_ms: 0,
+            total_len: 0,
+            have: 0,
+            seen: [0; IPV4_MAX_PAYLOAD / 8],
+            buf: [0; IPV4_MAX_PAYLOAD],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.src = 0;
+        self.dst = 0;
+        self.proto = 0;
+        self.id = 0;
+        self.start_ms = 0;
+        self.total_len = 0;
+        self.have = 0;
+        self.seen = [0; IPV4_MAX_PAYLOAD / 8];
+    }
+
+    #[inline]
+    fn byte_seen(&self, off: usize) -> bool {
+        self.seen[off / 8] & (1 << (off % 8)) != 0
+    }
+
+    #[inline]
+    fn mark_byte(&mut self, off: usize) {
+        self.seen[off / 8] |= 1 << (off % 8);
+    }
+}
+
 struct NetState {
     dev: Nic,
     present: bool,
@@ -702,6 +837,9 @@ struct NetState {
     dns: u32,
     next_port: u16,
     ip_id: u16,
+    /// Bounded IPv4 fragment reassembly and diagnostics.
+    reasm: [ReasmSlot; REASM_SLOTS],
+    frag: FragStats,
     arp: [ArpEntry; ARP_ENTRIES],
     arp_next: usize,
     /// IPv6 interface state.  The link-local address is derived from the MAC
@@ -746,6 +884,11 @@ struct NetState {
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
+    /// Length and FNV-1a tag of the last echo reply payload.  `ping` checks
+    /// both, so a reassembled request cannot be "proven" by a short reply.
+    icmp_reply_len: u16,
+    icmp_reply_tag: u32,
+    icmp_drops: u64,
     /// ICMPv6 echo statistics.  `icmp6_requests` counts echo requests this
     /// node answered, which the in-kernel malformed-packet self-test uses to
     /// prove that a well-formed request reached the responder.
@@ -778,6 +921,8 @@ impl NetState {
             dns: 0,
             next_port: 49152,
             ip_id: 1,
+            reasm: [ReasmSlot::empty(); REASM_SLOTS],
+            frag: FragStats::empty(),
             arp: [ArpEntry::empty(); ARP_ENTRIES],
             arp_next: 0,
             ipv6_ll: IPV6_UNSPECIFIED,
@@ -819,6 +964,9 @@ impl NetState {
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
+            icmp_reply_len: 0,
+            icmp_reply_tag: 0,
+            icmp_drops: 0,
             icmp6_replies: 0,
             icmp6_requests: 0,
             icmp6_seq: 0,
@@ -859,6 +1007,13 @@ fn entropy16_nonzero() -> u16 {
     if v == 0 { 1 } else { v }
 }
 static mut NET: NetState = NetState::empty();
+
+/// Scratch buffers kept out of the 64 KiB kernel stacks.  All are protected by
+/// `NET_LOCK`; the reentrant ICMP path only reuses them after the original
+/// bytes have been consumed.
+static mut REASM_DELIVER: [u8; IPV4_MAX_PAYLOAD] = [0; IPV4_MAX_PAYLOAD];
+static mut ICMP_OUT: [u8; IPV4_MAX_PAYLOAD] = [0; IPV4_MAX_PAYLOAD];
+static mut LOCAL_BIG: [u8; IPV4_MAX_PAYLOAD] = [0; IPV4_MAX_PAYLOAD];
 
 fn with_net<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
     let _g = NET_LOCK.lock();
@@ -905,6 +1060,17 @@ fn checksum(data: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+/// FNV-1a tag used to prove an ICMP echo reply carries exactly the payload
+/// that was sent (important once a request/reply spans fragments).
+fn payload_tag(data: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for &b in data {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 fn pseudo_checksum(src: u32, dst: u32, proto: u8, len: u16, payload: &[u8]) -> u16 {
@@ -1501,6 +1667,18 @@ pub fn net_diag() -> (u64, u64, u32, u32) {
     })
 }
 
+/// IPv4 fragmentation/reassembly counters plus the current active-datagram
+/// count.  The snapshot also runs the expiry sweep so diagnostics show the
+/// same bounded state the next packet would see.
+pub fn frag_stats() -> FragStats {
+    with_net(|n| {
+        reasm_expire(n);
+        let mut s = n.frag;
+        s.reasm_active = n.reasm.iter().filter(|r| r.active).count() as u32;
+        s
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IPv6 interface bring-up: link-local, RS/RA, SLAAC, DAD
 // ---------------------------------------------------------------------------
@@ -1818,14 +1996,21 @@ fn ensure_mac(ip: u32, timeout_ms: u32) -> Result<[u8; 6], NetError> {
 // IPv4 / ICMP
 // ---------------------------------------------------------------------------
 
-fn ip_header(n: &mut NetState, buf: &mut [u8], src: u32, dst: u32, proto: u8, payload_len: usize) -> usize {
+fn ip_header_with(
+    buf: &mut [u8],
+    src: u32,
+    dst: u32,
+    proto: u8,
+    payload_len: usize,
+    id: u16,
+    flags_off: u16,
+) -> usize {
     let total = 20 + payload_len;
     buf[0] = 0x45;
     buf[1] = 0;
     wr16(buf, 2, total as u16);
-    wr16(buf, 4, n.ip_id);
-    n.ip_id = n.ip_id.wrapping_add(1);
-    wr16(buf, 6, 0x4000); // DF: the driver never fragments
+    wr16(buf, 4, id);
+    wr16(buf, 6, flags_off);
     buf[8] = 64;
     buf[9] = proto;
     wr16(buf, 10, 0);
@@ -1834,6 +2019,15 @@ fn ip_header(n: &mut NetState, buf: &mut [u8], src: u32, dst: u32, proto: u8, pa
     let c = checksum(&buf[..20]);
     wr16(buf, 10, c);
     20
+}
+
+/// Build the header for one whole, unfragmented IPv4 datagram.  DF is kept for
+/// the historical single-packet path; `ip_header_with` is used by the
+/// fragmenter with MF/offset instead.
+fn ip_header(n: &mut NetState, buf: &mut [u8], src: u32, dst: u32, proto: u8, payload_len: usize) -> usize {
+    let id = n.ip_id;
+    n.ip_id = n.ip_id.wrapping_add(1);
+    ip_header_with(buf, src, dst, proto, payload_len, id, 0x4000)
 }
 
 /// True for 127.0.0.0/8 (network-order word).
@@ -1860,11 +2054,36 @@ fn socket_src_ip(n: &NetState, s: &Socket, dst: u32) -> u32 {
     }
 }
 
+/// Copy `len` bytes starting at byte `off` of the logical concatenation of
+/// `parts` into `dst`.  Used by the fragmenter so a datagram can be built from
+/// header+payload pieces without first assembling a large contiguous copy.
+fn copy_parts_range(parts: &[&[u8]], mut off: usize, len: usize, dst: &mut [u8]) {
+    let mut written = 0usize;
+    for p in parts {
+        if written == len {
+            break;
+        }
+        if off >= p.len() {
+            off -= p.len();
+            continue;
+        }
+        let take = (p.len() - off).min(len - written);
+        dst[written..written + take].copy_from_slice(&p[off..off + take]);
+        written += take;
+        off = 0;
+    }
+}
+
 /// Transmit an IPv4 packet whose payload is split across `parts` from `src`.
 /// Traffic addressed to the guest's own address or to 127.0.0.0/8 is fed
 /// straight back through the receive path (guest-internal loopback) instead of
 /// being handed to the NIC.  External frames are copied once from the parts
 /// into the NIC's DMA buffer; no intermediate assembled frame is built.
+///
+/// Datagrams that exceed the 1500-byte Ethernet MTU are fragmented when the
+/// protocol is UDP or ICMP.  TCP keeps its DF/MSS contract: a TCP segment that
+/// does not fit is refused instead of being fragmented by this layer, because
+/// the peer negotiated an MSS and PMTUD/DF semantics are TCP's responsibility.
 fn send_ip_parts_from(
     n: &mut NetState,
     src: u32,
@@ -1873,12 +2092,35 @@ fn send_ip_parts_from(
     parts: &[&[u8]],
 ) -> Result<(), NetError> {
     let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+    if payload_len > IPV4_MAX_PAYLOAD {
+        n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+        return Err(NetError::FrameTooLarge);
+    }
     if is_local_dst(n, dst) {
-        // Loopback delivery needs one contiguous packet.
-        let mut buf = [0u8; MAX_FRAME - 14];
-        if payload_len > buf.len() {
+        // Loopback delivery needs one contiguous packet.  Large datagrams are
+        // copied through the shared scratch buffer instead of an 8 KiB stack
+        // frame; TCP never reaches this size because its MSS keeps segments
+        // below the small-buffer bound.
+        if payload_len <= MAX_FRAME - 14 {
+            let mut buf = [0u8; MAX_FRAME - 14];
+            let mut off = 0usize;
+            for p in parts {
+                buf[off..off + p.len()].copy_from_slice(p);
+                off += p.len();
+            }
+            match proto {
+                IP_ICMP => handle_icmp(n, src, &buf[..payload_len]),
+                IP_UDP => handle_udp(n, src, dst, &buf[..payload_len]),
+                IP_TCP => handle_tcp(n, src, dst, &buf[..payload_len]),
+                _ => {}
+            }
+            return Ok(());
+        }
+        if proto != IP_UDP && proto != IP_ICMP {
+            n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
             return Err(NetError::FrameTooLarge);
         }
+        let buf = unsafe { &mut *core::ptr::addr_of_mut!(LOCAL_BIG) };
         let mut off = 0usize;
         for p in parts {
             buf[off..off + p.len()].copy_from_slice(p);
@@ -1887,37 +2129,74 @@ fn send_ip_parts_from(
         match proto {
             IP_ICMP => handle_icmp(n, src, &buf[..payload_len]),
             IP_UDP => handle_udp(n, src, dst, &buf[..payload_len]),
-            IP_TCP => handle_tcp(n, src, dst, &buf[..payload_len]),
             _ => {}
         }
         return Ok(());
-    }
-    if payload_len + 34 > MAX_FRAME {
-        return Err(NetError::FrameTooLarge);
     }
     let next_hop = if (dst & n.mask) == (n.ip & n.mask) { dst } else { n.gw };
     let Some(dst_mac) = arp_lookup(n, next_hop) else {
         arp_send(n, next_hop);
         return Err(NetError::NoBuffers);
     };
-    let mut hdr = [0u8; 34];
-    hdr[0..6].copy_from_slice(&dst_mac);
-    hdr[6..12].copy_from_slice(&n.mac);
-    wr16(&mut hdr, 12, ETH_IP);
-    let hlen = ip_header(n, &mut hdr[14..], src, dst, proto, payload_len);
-    let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
-    let mut count = 1usize;
-    for p in parts {
-        if count == all.len() {
+    if 20 + payload_len <= IPV4_MTU {
+        if payload_len + 34 > MAX_FRAME {
+            n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
             return Err(NetError::FrameTooLarge);
         }
-        all[count] = p;
-        count += 1;
+        let mut hdr = [0u8; 34];
+        hdr[0..6].copy_from_slice(&dst_mac);
+        hdr[6..12].copy_from_slice(&n.mac);
+        wr16(&mut hdr, 12, ETH_IP);
+        let hlen = ip_header(n, &mut hdr[14..], src, dst, proto, payload_len);
+        let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
+        let mut count = 1usize;
+        for p in parts {
+            if count == all.len() {
+                n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+                return Err(NetError::FrameTooLarge);
+            }
+            all[count] = p;
+            count += 1;
+        }
+        let total = 34 + payload_len;
+        n.dev.transmit_parts(&all[..count])?;
+        n.tx_packets += 1;
+        n.tx_bytes += total as u64;
+        return Ok(());
     }
-    let total = 34 + payload_len;
-    n.dev.transmit_parts(&all[..count])?;
-    n.tx_packets += 1;
-    n.tx_bytes += total as u64;
+    if proto != IP_UDP && proto != IP_ICMP {
+        // TCP and unknown protocols are never fragmented here.
+        n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+        return Err(NetError::FrameTooLarge);
+    }
+
+    // One IP ID for every fragment of this datagram; `n.ip_id` advances once,
+    // preserving the historical one-increment-per-datagram behaviour.
+    let id = n.ip_id;
+    n.ip_id = n.ip_id.wrapping_add(1);
+    n.frag.tx_datagrams = n.frag.tx_datagrams.saturating_add(1);
+    let mut off = 0usize;
+    while off < payload_len {
+        let end = (off + IPV4_FRAG_PAYLOAD).min(payload_len);
+        let len = end - off;
+        let last = end == payload_len;
+        let flags_off = if last { 0 } else { 0x2000 } | ((off / 8) as u16);
+        let mut frame = [0u8; MAX_FRAME];
+        frame[0..6].copy_from_slice(&dst_mac);
+        frame[6..12].copy_from_slice(&n.mac);
+        wr16(&mut frame, 12, ETH_IP);
+        let hlen = ip_header_with(&mut frame[14..], src, dst, proto, len, id, flags_off);
+        copy_parts_range(parts, off, len, &mut frame[14 + hlen..14 + hlen + len]);
+        let total = 14 + hlen + len;
+        if n.dev.transmit(&frame[..total]).is_err() {
+            n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+            return Err(NetError::Timeout);
+        }
+        n.tx_packets += 1;
+        n.tx_bytes += total as u64;
+        n.frag.tx_fragments = n.frag.tx_fragments.saturating_add(1);
+        off = end;
+    }
     Ok(())
 }
 
@@ -2360,20 +2639,33 @@ pub fn arp_flush() {
 
 fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
     if data.len() < 8 {
+        n.icmp_drops = n.icmp_drops.saturating_add(1);
+        return;
+    }
+    // RFC 792: the checksum covers the whole ICMP message.  Validate it
+    // before acting on the type, including messages rebuilt from fragments.
+    if checksum(data) != 0 {
+        n.icmp_drops = n.icmp_drops.saturating_add(1);
         return;
     }
     match data[0] {
         8 => {
-            // Echo request -> echo reply.
-            let mut out = [0u8; 576];
-            let len = data.len().min(out.len());
-            out[..len].copy_from_slice(&data[..len]);
+            // Echo request -> echo reply.  The full (possibly reassembled)
+            // payload is preserved up to the datagram cap; the old 576-byte
+            // scratch silently truncated large requests.
+            if data.len() > IPV4_MAX_PAYLOAD {
+                n.icmp_drops = n.icmp_drops.saturating_add(1);
+                return;
+            }
+            let out = unsafe { &mut *core::ptr::addr_of_mut!(ICMP_OUT) };
+            let len = data.len();
+            out[..len].copy_from_slice(data);
             out[0] = 0;
             out[1] = 0;
             out[2] = 0;
             out[3] = 0;
             let c = checksum(&out[..len]);
-            wr16(&mut out, 2, c);
+            wr16(out, 2, c);
             let _ = send_ip(n, src, IP_ICMP, &out[..len]);
         }
         0 => {
@@ -2381,6 +2673,8 @@ fn handle_icmp(n: &mut NetState, src: u32, data: &[u8]) {
             n.icmp_replies += 1;
             n.icmp_seq = rd16(data, 6);
             n.icmp_last_ms = now_ms();
+            n.icmp_reply_len = data.len() as u16;
+            n.icmp_reply_tag = payload_tag(&data[8..]);
         }
         _ => {}
     }
@@ -2393,6 +2687,7 @@ pub enum PingError {
     NdpTimeout,
     Timeout,
     NoRoute,
+    TooLarge,
 }
 
 impl PingError {
@@ -2404,15 +2699,31 @@ impl PingError {
             PingError::NdpTimeout => "no NDP neighbour advertisement",
             PingError::Timeout => "no ICMP echo reply",
             PingError::NoRoute => "no IPv6 source/route configured",
+            PingError::TooLarge => "requested payload exceeds the IPv4 datagram cap",
         }
     }
 }
 
-/// Send one echo request and wait for its reply. Returns the round-trip time
-/// in milliseconds. `seq` must be non-zero.
+/// Send one 32-byte echo request and wait for its reply.  Returns the
+/// round-trip time in milliseconds. `seq` must be non-zero.
 pub fn ping_echo(ip: u32, seq: u16, timeout_ms: u32) -> Result<u32, PingError> {
+    ping_echo_sized(ip, seq, timeout_ms, 32)
+}
+
+/// Send one echo request with `payload_len` bytes of ICMP data.  Requests over
+/// the Ethernet MTU are fragmented by the IPv4 layer; the reply must reassemble
+/// to exactly the same length and payload tag before it counts.
+pub fn ping_echo_sized(
+    ip: u32,
+    seq: u16,
+    timeout_ms: u32,
+    payload_len: usize,
+) -> Result<u32, PingError> {
     if !present() {
         return Err(PingError::NotReady);
+    }
+    if !(8..=IPV4_MAX_PAYLOAD).contains(&payload_len) {
+        return Err(PingError::TooLarge);
     }
     let link = with_net(|n| {
         n.link = n.dev.link_up();
@@ -2424,23 +2735,31 @@ pub fn ping_echo(ip: u32, seq: u16, timeout_ms: u32) -> Result<u32, PingError> {
     if ensure_mac(ip, 1000).is_err() {
         return Err(PingError::ArpTimeout);
     }
-    let mut pkt = [0u8; 32];
+    let mut pkt = [0u8; IPV4_MAX_PAYLOAD];
     pkt[0] = 8;
     wr16(&mut pkt, 4, 0x1234);
     wr16(&mut pkt, 6, seq);
-    pkt[8..16].copy_from_slice(b"FerrumOS");
-    let c = checksum(&pkt);
+    for (i, b) in pkt[8..payload_len].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    let tag = payload_tag(&pkt[8..payload_len]);
+    let c = checksum(&pkt[..payload_len]);
     wr16(&mut pkt, 2, c);
 
     with_net(|n| {
         n.icmp_seq = 0;
-        let _ = send_ip(n, ip, IP_ICMP, &pkt);
+        n.icmp_reply_len = 0;
+        n.icmp_reply_tag = 0;
+        let _ = send_ip(n, ip, IP_ICMP, &pkt[..payload_len]);
     });
     let start = now_ms();
     loop {
         poll();
         let hit = with_net(|n| {
-            if n.icmp_seq == seq {
+            if n.icmp_seq == seq
+                && n.icmp_reply_len as usize == payload_len
+                && n.icmp_reply_tag == tag
+            {
                 Some(n.icmp_last_ms)
             } else {
                 None
@@ -3223,16 +3542,18 @@ fn send_udp_from(
     dport: u16,
     payload: &[u8],
 ) -> Result<(), NetError> {
-    if payload.len() > 1400 {
+    // The datagram cap is IP payload minus the UDP header.  A datagram larger
+    // than the link MTU is fragmented by `send_ip_parts_from` (IPv4 UDP only).
+    if payload.len() > IPV4_MAX_PAYLOAD - 8 {
+        n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
         return Err(NetError::FrameTooLarge);
     }
-    let mut udp = [0u8; 1420];
+    let mut udp = [0u8; 8];
     wr16(&mut udp, 0, sport);
     wr16(&mut udp, 2, dport);
     wr16(&mut udp, 4, (8 + payload.len()) as u16);
     wr16(&mut udp, 6, 0); // checksum optional for IPv4
-    udp[8..8 + payload.len()].copy_from_slice(payload);
-    send_ip_from(n, src, dst, IP_UDP, &udp[..8 + payload.len()])
+    send_ip_parts_from(n, src, dst, IP_UDP, &[&udp, payload])
 }
 
 fn send_udp(
@@ -4609,6 +4930,161 @@ fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
     tcp_receive(n, AF_INET6, TcpAddr::V6(*src), TcpAddr::V6(*dst), data);
 }
 
+fn reasm_find(n: &NetState, src: u32, dst: u32, proto: u8, id: u16) -> Option<usize> {
+    n.reasm
+        .iter()
+        .position(|r| r.active && r.src == src && r.dst == dst && r.proto == proto && r.id == id)
+}
+
+/// Expire incomplete datagrams older than `REASM_TIMEOUT_MS`.  Called on every
+/// fragment and from `poll`, so an idle queue is still reclaimed.
+fn reasm_expire(n: &mut NetState) {
+    let now = now_ms();
+    for i in 0..REASM_SLOTS {
+        if n.reasm[i].active && now.wrapping_sub(n.reasm[i].start_ms) >= REASM_TIMEOUT_MS {
+            n.reasm[i].reset();
+            n.frag.drop_expired = n.frag.drop_expired.saturating_add(1);
+        }
+    }
+}
+
+/// Feed one IPv4 fragment into the bounded reassembly table.  The frame header
+/// has already been validated (version/IHL/total length/header checksum).  On
+/// completion the original protocol payload is handed to the normal UDP/ICMP
+/// handler, so upper layers see one datagram with the original src/dst/proto.
+fn handle_ipv4_fragment(
+    n: &mut NetState,
+    src: u32,
+    dst: u32,
+    proto: u8,
+    id: u16,
+    flags_off: u16,
+    payload: &[u8],
+) {
+    n.frag.rx_fragments = n.frag.rx_fragments.saturating_add(1);
+    if flags_off & 0x8000 != 0 || payload.is_empty() {
+        n.frag.drop_bad = n.frag.drop_bad.saturating_add(1);
+        return;
+    }
+    if proto != IP_UDP && proto != IP_ICMP {
+        // TCP keeps its DF/MSS contract; other protocols are out of scope.
+        // Dropping them is honest and keeps the reassembly buffer protocol
+        // handling small.  A TCP fragment cannot be delivered as a segment.
+        n.frag.drop_proto = n.frag.drop_proto.saturating_add(1);
+        return;
+    }
+    let mf = flags_off & 0x2000 != 0;
+    let offset = (flags_off & 0x1fff) as usize * 8;
+    if offset > IPV4_MAX_PAYLOAD {
+        n.frag.drop_oversize = n.frag.drop_oversize.saturating_add(1);
+        return;
+    }
+    if mf && payload.len() % 8 != 0 {
+        n.frag.drop_bad = n.frag.drop_bad.saturating_add(1);
+        return;
+    }
+    let Some(end) = offset.checked_add(payload.len()) else {
+        n.frag.drop_oversize = n.frag.drop_oversize.saturating_add(1);
+        return;
+    };
+    if end > IPV4_MAX_PAYLOAD {
+        if let Some(i) = reasm_find(n, src, dst, proto, id) {
+            n.reasm[i].reset();
+        }
+        n.frag.drop_oversize = n.frag.drop_oversize.saturating_add(1);
+        return;
+    }
+    reasm_expire(n);
+    let existing = reasm_find(n, src, dst, proto, id);
+    let local_dst = dst == n.ip || dst == 0xffff_ffff;
+    if !local_dst && existing.is_none() {
+        // A first DHCP fragment may target the address being offered, which is
+        // not `n.ip` yet.  Other off-link destinations never start an entry.
+        let dhcp_first =
+            offset == 0 && proto == IP_UDP && payload.len() >= 8 && rd16(payload, 2) == DHCP_CLIENT_PORT;
+        if !dhcp_first {
+            n.frag.drop_foreign = n.frag.drop_foreign.saturating_add(1);
+            return;
+        }
+    }
+    let idx = match existing {
+        Some(i) => i,
+        None => {
+            let Some(i) = (0..REASM_SLOTS).find(|&i| !n.reasm[i].active) else {
+                n.frag.drop_nospace = n.frag.drop_nospace.saturating_add(1);
+                return;
+            };
+            if (0..REASM_SLOTS).filter(|&j| n.reasm[j].active).count() * IPV4_MAX_PAYLOAD
+                >= REASM_BYTES_CAP
+            {
+                n.frag.drop_nospace = n.frag.drop_nospace.saturating_add(1);
+                return;
+            }
+            let slot = &mut n.reasm[i];
+            slot.reset();
+            slot.active = true;
+            slot.src = src;
+            slot.dst = dst;
+            slot.proto = proto;
+            slot.id = id;
+            slot.start_ms = now_ms();
+            i
+        }
+    };
+
+    let slot = &mut n.reasm[idx];
+    if !mf {
+        if slot.total_len != 0 && slot.total_len as usize != end {
+            slot.reset();
+            n.frag.drop_conflict = n.frag.drop_conflict.saturating_add(1);
+            return;
+        }
+        if end == 0 {
+            slot.reset();
+            n.frag.drop_bad = n.frag.drop_bad.saturating_add(1);
+            return;
+        }
+        slot.total_len = end as u16;
+    } else if slot.total_len != 0 && end > slot.total_len as usize {
+        slot.reset();
+        n.frag.drop_conflict = n.frag.drop_conflict.saturating_add(1);
+        return;
+    }
+    // Strict non-overlap policy: any byte already present drops the datagram.
+    for off in offset..end {
+        if slot.byte_seen(off) {
+            slot.reset();
+            n.frag.drop_overlap = n.frag.drop_overlap.saturating_add(1);
+            return;
+        }
+    }
+    slot.buf[offset..end].copy_from_slice(payload);
+    for off in offset..end {
+        slot.mark_byte(off);
+    }
+    slot.have = slot.have.saturating_add(payload.len() as u16);
+    let total = slot.total_len as usize;
+    if total == 0 || slot.have as usize != total {
+        return;
+    }
+
+    // Complete datagram.  Copy it out while the table lock is held, release
+    // the slot, then hand the contiguous payload to the normal receive path.
+    // The scratch buffer is a static so this path does not consume 8 KiB of
+    // the 64 KiB kernel stack on every reassembly.
+    let assembled = unsafe { &mut *core::ptr::addr_of_mut!(REASM_DELIVER) };
+    assembled[..total].copy_from_slice(&slot.buf[..total]);
+    slot.reset();
+    n.frag.reasm_ok = n.frag.reasm_ok.saturating_add(1);
+    n.frag.reasm_bytes = n.frag.reasm_bytes.saturating_add(total as u64);
+    let data = &assembled[..total];
+    match proto {
+        IP_UDP => handle_udp(n, src, dst, data),
+        IP_ICMP => handle_icmp(n, src, data),
+        _ => {}
+    }
+}
+
 fn handle_frame(n: &mut NetState, frame: &[u8]) {
     if frame.len() < 14 {
         return;
@@ -4630,36 +5106,49 @@ fn handle_frame(n: &mut NetState, frame: &[u8]) {
         return;
     }
     let ip = &frame[14..];
-    if ip[0] >> 4 != 4 || (ip[0] & 0xf) != 5 {
+    let ihl = ((ip[0] & 0xf) as usize) * 4;
+    if ip[0] >> 4 != 4 || ihl < 20 || ihl > ip.len() {
+        n.frag.drop_header = n.frag.drop_header.saturating_add(1);
         return;
     }
-    if checksum(&ip[..20]) != 0 {
+    if checksum(&ip[..ihl]) != 0 {
+        n.frag.drop_header = n.frag.drop_header.saturating_add(1);
         return;
     }
     let total = rd16(ip, 2) as usize;
-    if total < 20 || total > ip.len() {
+    if total < ihl || total > ip.len() {
+        n.frag.drop_header = n.frag.drop_header.saturating_add(1);
         return;
     }
-    if rd16(ip, 6) & 0x3fff != 0 {
-        return; // fragmented packet: unsupported
+    let flags_off = rd16(ip, 6);
+    if flags_off & 0x8000 != 0 {
+        n.frag.drop_header = n.frag.drop_header.saturating_add(1);
+        return; // reserved flag
     }
+    let mf = flags_off & 0x2000 != 0;
+    let frag_off = flags_off & 0x1fff;
+    let src = rd32(ip, 12);
     let dst = rd32(ip, 16);
+    let proto = ip[9];
+    if mf || frag_off != 0 {
+        handle_ipv4_fragment(n, src, dst, proto, rd16(ip, 4), flags_off, &ip[ihl..total]);
+        return;
+    }
     // DHCP replies may be broadcast or unicast to the address being offered,
     // which is not `n.ip` yet; accept UDP port 68 in that case and let the
     // transaction ID / chaddr checks reject other clients' leases.
-    let udp_dport = if ip[9] == IP_UDP && total >= 28 {
-        rd16(ip, 22)
+    let udp_dport = if proto == IP_UDP && total >= ihl + 8 {
+        rd16(ip, ihl + 2)
     } else {
         0
     };
     if dst != n.ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
         return;
     }
-    let src = rd32(ip, 12);
-    match ip[9] {
-        IP_ICMP => handle_icmp(n, src, &ip[20..total]),
-        IP_UDP => handle_udp(n, src, dst, &ip[20..total]),
-        IP_TCP => handle_tcp(n, src, dst, &ip[20..total]),
+    match proto {
+        IP_ICMP => handle_icmp(n, src, &ip[ihl..total]),
+        IP_UDP => handle_udp(n, src, dst, &ip[ihl..total]),
+        IP_TCP => handle_tcp(n, src, dst, &ip[ihl..total]),
         _ => {}
     }
 }
@@ -4907,6 +5396,7 @@ pub fn poll() {
         }
     }
     with_net(|n| {
+        reasm_expire(n);
         if n.present {
             n.link = n.dev.link_up();
             maybe_retransmit(n);
@@ -5238,6 +5728,19 @@ fn alloc_socket(n: &mut NetState, proto: u8, family: u8) -> Option<usize> {
 /// DNS) keep using this entry point and therefore keep their IPv4 behaviour.
 pub fn socket_open(proto: u8) -> Option<u8> {
     socket_open_family(AF_INET, proto)
+}
+
+/// True when the socket slot is a live UDP socket.  Datagram writes must not be
+/// split into multiple `send` chunks by the syscall layer: each write is one
+/// UDP datagram, even when IP fragments it on the wire.
+pub fn socket_is_udp(id: u8) -> bool {
+    if (id as usize) >= MAX_SOCKETS {
+        return false;
+    }
+    with_net(|n| {
+        let s = &n.sockets[id as usize];
+        s.used && s.proto == SOCK_UDP && s.family == AF_INET
+    })
 }
 
 /// Create a socket in `family` (`AF_INET` or `AF_INET6`).
@@ -5932,27 +6435,18 @@ pub fn socket_send(id: u8, data: &[u8]) -> usize {
         if ensure_mac(remote_ip, 1000).is_err() {
             return 0;
         }
-        with_net(|n| n.sockets[id as usize].bound = true);
-        let mut sent = 0;
-        while sent < data.len() {
-            let n = (data.len() - sent).min(1400);
-            let ok = with_net(|net| {
-                send_udp_from(
-                    net,
-                    src_ip,
-                    remote_ip,
-                    local_port,
-                    remote_port,
-                    &data[sent..sent + n],
-                )
-                .is_ok()
-            });
-            if !ok {
-                break;
-            }
-            sent += n;
+        // A UDP send is one datagram.  The IP layer fragments it when it is
+        // larger than the Ethernet MTU; it must not be split into multiple
+        // datagrams here (that would change the application-visible message
+        // boundaries).
+        if data.len() > IPV4_MAX_PAYLOAD - 8 {
+            return 0;
         }
-        return sent;
+        with_net(|n| n.sockets[id as usize].bound = true);
+        let ok = with_net(|net| {
+            send_udp_from(net, src_ip, remote_ip, local_port, remote_port, data).is_ok()
+        });
+        return if ok { data.len() } else { 0 };
     }
 
     let state = with_net(|n| n.sockets[id as usize].state);
@@ -6109,18 +6603,14 @@ pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
         return EDESTADDRREQ as i64;
     }
     with_net(|n| n.sockets[id as usize].bound = true);
-    let mut sent = 0usize;
-    while sent < data.len() {
-        let n = (data.len() - sent).min(1400);
-        let ok = with_net(|net| {
-            send_udp_from(net, src_ip, ip, local_port, port, &data[sent..sent + n]).is_ok()
-        });
-        if !ok {
-            break;
-        }
-        sent += n;
+    // One sendto call is one UDP datagram; IP fragmentation preserves that.
+    if data.len() > IPV4_MAX_PAYLOAD - 8 {
+        return -90; // EMSGSIZE
     }
-    sent as i64
+    let ok = with_net(|net| {
+        send_udp_from(net, src_ip, ip, local_port, port, data).is_ok()
+    });
+    if ok { data.len() as i64 } else { 0 }
 }
 
 /// `sendto` for an AF_INET6 datagram socket.  The peer is not changed; a bound
@@ -8102,6 +8592,369 @@ pub fn tcp_selftest() -> u32 {
         tw_left,
         TCP_TIME_WAIT_MAX
     );
+    fails
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 fragmentation/reassembly self-test (`ipv4fragselftest`)
+// ---------------------------------------------------------------------------
+
+fn frag_st_report(name: &str, ok: bool, fails: &mut u32) {
+    if ok {
+        crate::kprintln!("IPV4-FRAG-SELFTEST-OK {}", name);
+    } else {
+        crate::kprintln!("IPV4-FRAG-SELFTEST-FAIL {}", name);
+        *fails += 1;
+    }
+}
+
+/// Build one complete Ethernet+IPv4 frame carrying `payload` with the supplied
+/// fragmentation fields.  The IP header checksum is always recomputed.
+fn frag_st_frame(
+    frame: &mut [u8; 1600],
+    src: u32,
+    dst: u32,
+    proto: u8,
+    id: u16,
+    flags_off: u16,
+    payload: &[u8],
+) -> usize {
+    frame[0..6].copy_from_slice(&MAC_BCAST);
+    frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x44]);
+    wr16(frame, 12, ETH_IP);
+    let hlen = ip_header_with(&mut frame[14..], src, dst, proto, payload.len(), id, flags_off);
+    frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
+    14 + hlen + payload.len()
+}
+
+fn frag_st_feed(src: u32, dst: u32, proto: u8, id: u16, flags_off: u16, payload: &[u8]) {
+    let mut frame = [0u8; 1600];
+    let len = frag_st_frame(&mut frame, src, dst, proto, id, flags_off, payload);
+    with_net(|n| handle_frame(n, &frame[..len]));
+}
+
+fn frag_st_udp(buf: &mut [u8], src: u32, dst: u32, sport: u16, dport: u16, payload: &[u8]) -> usize {
+    let ulen = 8 + payload.len();
+    wr16(buf, 0, sport);
+    wr16(buf, 2, dport);
+    wr16(buf, 4, ulen as u16);
+    wr16(buf, 6, 0);
+    buf[8..ulen].copy_from_slice(payload);
+    let mut c = pseudo_checksum(src, dst, IP_UDP, ulen as u16, &buf[..ulen]);
+    if c == 0 {
+        c = 0xffff; // zero would mean "no checksum" for IPv4 UDP
+    }
+    wr16(buf, 6, c);
+    ulen
+}
+
+fn frag_st_icmp(buf: &mut [u8], seq: u16, data_len: usize) -> usize {
+    let len = 8 + data_len;
+    buf[0] = 8;
+    buf[1] = 0;
+    wr16(buf, 4, 0x4567);
+    wr16(buf, 6, seq);
+    for (i, b) in buf[8..len].iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(13).wrapping_add(5);
+    }
+    let c = checksum(&buf[..len]);
+    wr16(buf, 2, c);
+    len
+}
+
+fn frag_st_clear() {
+    with_net(|n| {
+        for s in n.reasm.iter_mut() {
+            s.reset();
+        }
+    });
+}
+
+fn frag_st_active() -> u32 {
+    with_net(|n| n.reasm.iter().filter(|r| r.active).count() as u32)
+}
+
+/// Feed a complete datagram as IPv4 fragments, in the given offset order.
+/// Returns the number of fragments emitted.
+fn frag_st_send_split(
+    src: u32,
+    dst: u32,
+    proto: u8,
+    id: u16,
+    datagram: &[u8],
+    order: &[usize],
+) -> usize {
+    let mut count = 0usize;
+    for &off in order {
+        let end = (off + IPV4_FRAG_PAYLOAD).min(datagram.len());
+        let mf = end != datagram.len();
+        let flags_off = if mf { 0x2000 } else { 0 } | ((off / 8) as u16);
+        frag_st_feed(src, dst, proto, id, flags_off, &datagram[off..end]);
+        count += 1;
+    }
+    count
+}
+
+/// Bounded, repeatable IPv4 fragment test driven by the shell command
+/// `ipv4fragselftest`.  Every frame goes through the same `handle_frame` entry
+/// point as the NIC, so UDP delivery, ICMP echo handling and counters are the
+/// live kernel path, not a model.
+pub fn ipv4_frag_selftest() -> u32 {
+    const UDP_PORT: u16 = 65521;
+    let mut fails = 0u32;
+    if !present() {
+        crate::kprintln!("IPV4-FRAG-SELFTEST-SKIP no network device");
+        return 0;
+    }
+    let my_ip = with_net(|n| n.ip);
+    frag_st_report("have-ipv4-address", my_ip != 0, &mut fails);
+    if my_ip == 0 {
+        crate::kprintln!("IPV4-FRAG-SELFTEST-DONE failures={}", fails);
+        return fails;
+    }
+    frag_st_clear();
+
+    let Some(us) = socket_open(SOCK_UDP) else {
+        frag_st_report("open-udp-receiver", false, &mut fails);
+        crate::kprintln!("IPV4-FRAG-SELFTEST-DONE failures={}", fails);
+        return fails;
+    };
+    let bound = socket_bind(us, 0, UDP_PORT) == 0;
+    frag_st_report("bind-udp-receiver", bound, &mut fails);
+    if !bound {
+        socket_close(us);
+        crate::kprintln!("IPV4-FRAG-SELFTEST-DONE failures={}", fails);
+        return fails;
+    }
+
+    // ---- Out-of-order UDP reassembly ------------------------------------
+    let mut payload = [0u8; 3000];
+    for (i, b) in payload.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(7).wrapping_add(11);
+    }
+    let mut datagram = [0u8; 4000];
+    let dlen = frag_st_udp(&mut datagram, my_ip, my_ip, 9, UDP_PORT, &payload);
+    let before = frag_stats();
+    let order = [1480usize, 2960, 0];
+    let sent = frag_st_send_split(my_ip, my_ip, IP_UDP, 0x2201, &datagram[..dlen], &order);
+    let mut rbuf = [0u8; 4096];
+    let got = socket_recv(us, &mut rbuf, 0);
+    let after = frag_stats();
+    if got != 3000 || rbuf[..3000] != payload[..] {
+        crate::kprintln!(
+            "IPV4-FRAG-DBG udp got={} dlen={} csum_zero={} rx={:02x?}",
+            got,
+            dlen,
+            pseudo_checksum(my_ip, my_ip, IP_UDP, dlen as u16, &datagram[..dlen]) == 0,
+            &rbuf[..8]
+        );
+    }
+    frag_st_report(
+        "udp-out-of-order-reassembly",
+        sent == 3 && got == 3000 && rbuf[..3000] == payload[..],
+        &mut fails,
+    );
+    frag_st_report(
+        "udp-reassembly-counters",
+        after.reasm_ok == before.reasm_ok + 1
+            && after.rx_fragments >= before.rx_fragments + 3
+            && after.reasm_active == 0
+            && after.drop_overlap == before.drop_overlap,
+        &mut fails,
+    );
+
+    // ---- Fragmented ICMP echo request/reply (full payload) --------------
+    let mut icmp = [0u8; 3000];
+    let ilen = frag_st_icmp(&mut icmp, 0x0099, 2492);
+    let before = with_net(|n| (n.icmp_replies, n.icmp_reply_len, n.icmp_reply_tag));
+    let tag = payload_tag(&icmp[8..ilen]);
+    let order = [0usize, 1480];
+    let sent = frag_st_send_split(my_ip, my_ip, IP_ICMP, 0x2202, &icmp[..ilen], &order);
+    let after = with_net(|n| (n.icmp_replies, n.icmp_reply_len, n.icmp_reply_tag, n.icmp_seq));
+    frag_st_report(
+        "icmp-fragmented-request-replied",
+        sent == 2
+            && after.0 == before.0 + 1
+            && after.1 as usize == ilen
+            && after.2 == tag
+            && after.3 == 0x0099,
+        &mut fails,
+    );
+
+    // ---- Malformed headers are rejected before reassembly ---------------
+    let before = frag_stats();
+    let mut frame = [0u8; 1600];
+    let len = frag_st_frame(&mut frame, my_ip, my_ip, IP_UDP, 0x2203, 0x2000, &[0u8; 16]);
+    frame[14 + 10] ^= 0x5a; // IPv4 header checksum
+    with_net(|n| handle_frame(n, &frame[..len]));
+    let after = frag_stats();
+    frag_st_report(
+        "reject-bad-ip-checksum",
+        after.drop_header == before.drop_header + 1 && after.rx_fragments == before.rx_fragments,
+        &mut fails,
+    );
+
+    // Non-final fragment whose payload is not a multiple of 8 bytes.
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2204, 0x2000, &[0u8; 1479]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-unaligned-mf-fragment",
+        after.drop_bad == before.drop_bad + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // Offset beyond the bounded datagram cap.
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2205, 0x2000 | 0x1fff, &[0u8; 8]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-offset-beyond-cap",
+        after.drop_oversize == before.drop_oversize + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // A TCP fragment is not reassembled into a segment, and a fragment for a
+    // foreign destination never starts a table entry.
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_TCP, 0x2601, 0x2000, &[0u8; 16]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-tcp-fragment",
+        after.drop_proto == before.drop_proto + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+    let before = frag_stats();
+    frag_st_feed(ipv4(192, 0, 2, 1), ipv4(198, 51, 100, 2), IP_UDP, 0x2602, 0x2000, &[0u8; 16]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-foreign-destination-fragment",
+        after.drop_foreign == before.drop_foreign + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // ---- Overlap policy: any overlap drops the datagram ------------------
+    let mut ov = [0u8; 4000];
+    for (i, b) in ov.iter_mut().enumerate() {
+        *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+    }
+    frag_st_clear();
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2206, 0x2000, &ov[..1480]);
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2206, 0x2000 | (1440 / 8), &ov[1440..2000]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-overlapping-fragment",
+        after.drop_overlap == before.drop_overlap + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+    frag_st_report(
+        "overlap-no-delivery",
+        socket_recv(us, &mut rbuf, 0) == -2,
+        &mut fails,
+    );
+
+    // A duplicate fragment is an overlap too.
+    frag_st_clear();
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2207, 0x2000, &ov[..1480]);
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2207, 0x2000, &ov[..1480]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-duplicate-fragment",
+        after.drop_overlap == before.drop_overlap + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // ---- Conflicting total lengths drop the datagram ---------------------
+    frag_st_clear();
+    let before = frag_stats();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2208, 0x2000, &ov[..1480]);
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2208, (2960 / 8) as u16, &ov[2960..3060]);
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2208, (1480 / 8) as u16, &ov[1480..1580]);
+    let after = frag_stats();
+    frag_st_report(
+        "reject-conflicting-total-length",
+        after.drop_conflict == before.drop_conflict + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // ---- Bounded concurrent datagrams -----------------------------------
+    frag_st_clear();
+    let before = frag_stats();
+    for k in 0..REASM_SLOTS as u16 {
+        frag_st_feed(my_ip, my_ip, IP_UDP, 0x2300 + k, 0x2000, &[0u8; 16]);
+    }
+    let full = frag_st_active();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2399, 0x2000, &[0u8; 16]);
+    let after = frag_stats();
+    frag_st_report(
+        "bounded-concurrent-datagrams",
+        full == REASM_SLOTS as u32
+            && after.drop_nospace == before.drop_nospace + 1
+            && frag_st_active() == REASM_SLOTS as u32,
+        &mut fails,
+    );
+    frag_st_clear();
+
+    // ---- Incomplete datagrams expire ------------------------------------
+    frag_st_clear();
+    frag_st_feed(my_ip, my_ip, IP_UDP, 0x2401, 0x2000, &[0u8; 16]);
+    let before = frag_stats();
+    with_net(|n| {
+        let now = now_ms();
+        for s in n.reasm.iter_mut() {
+            if s.active {
+                s.start_ms = now.wrapping_sub(REASM_TIMEOUT_MS + 1);
+            }
+        }
+        reasm_expire(n);
+    });
+    let after = frag_stats();
+    frag_st_report(
+        "incomplete-datagram-expires",
+        after.drop_expired == before.drop_expired + 1 && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    // ---- Reassembly still enforces the UDP checksum ----------------------
+    frag_st_clear();
+    let mut bad = [0u8; 4000];
+    let blen = frag_st_udp(&mut bad, my_ip, my_ip, 9, UDP_PORT, &payload);
+    bad[6] ^= 0xff; // UDP checksum
+    let before = frag_stats();
+    let order = [0usize, 1480, 2960];
+    frag_st_send_split(my_ip, my_ip, IP_UDP, 0x2501, &bad[..blen], &order);
+    let after = frag_stats();
+    frag_st_report(
+        "reassembled-udp-bad-checksum-dropped",
+        after.reasm_ok == before.reasm_ok + 1
+            && socket_recv(us, &mut rbuf, 0) == -2
+            && frag_st_active() == 0,
+        &mut fails,
+    );
+
+    socket_close(us);
+    frag_st_clear();
+    let s = frag_stats();
+    crate::kprintln!(
+        "IPV4-FRAG-STATS tx_datagrams={} tx_fragments={} rx_fragments={} reasm_ok={} active={} drop_bad={} drop_header={} drop_overlap={} drop_expired={} drop_nospace={} drop_oversize={} drop_conflict={} drop_foreign={} drop_proto={}",
+        s.tx_datagrams,
+        s.tx_fragments,
+        s.rx_fragments,
+        s.reasm_ok,
+        s.reasm_active,
+        s.drop_bad,
+        s.drop_header,
+        s.drop_overlap,
+        s.drop_expired,
+        s.drop_nospace,
+        s.drop_oversize,
+        s.drop_conflict,
+        s.drop_foreign,
+        s.drop_proto
+    );
+    crate::kprintln!("IPV4-FRAG-SELFTEST-DONE failures={}", fails);
     fails
 }
 
