@@ -117,7 +117,7 @@ pub mod layout {
     pub const DOCK_GAP: i32 = 8;
 
     pub const MENU_W: i32 = 560;
-    pub const MENU_H: i32 = 326;
+    pub const MENU_H: i32 = 420;
     pub const MENU_TILE_W: i32 = 168;
     pub const MENU_TILE_H: i32 = 92;
     pub const MENU_GAP: i32 = 8;

@@ -113,7 +113,12 @@
     }
     get nodeType() {
       const t = tagOf(this.__id);
-      return t === "#document" ? 9 : t === "#text" ? 3 : 1;
+      if (t === "#document") return 9;
+      if (t === "#text") return 3;
+      if (t === "#comment") return 8;
+      if (t === "#doctype") return 10;
+      if (t === "#document-fragment") return 11;
+      return 1;
     }
     get nodeName() {
       const t = tagOf(this.__id);
@@ -149,9 +154,10 @@
       return child;
     }
     insertBefore(child, before) {
+      if (!child || child.__id === undefined) throw new TypeError("insertBefore: not a Node");
       if (!before) return this.appendChild(child);
-      __domAppend(this.__id, child.__id);
-      // Keep a stable order by rebuilding the child list through removals.
+      if (typeof __domInsertBefore === "function") __domInsertBefore(this.__id, child.__id, before.__id);
+      else __domAppend(this.__id, child.__id);
       return child;
     }
     removeChild(child) {
@@ -163,6 +169,11 @@
       this.insertBefore(newChild, oldChild);
       this.removeChild(oldChild);
       return oldChild;
+    }
+    cloneNode(deep) {
+      if (typeof __domClone !== "function") return null;
+      const id = __domClone(this.__id, !!deep);
+      return id === null ? null : wrap(id);
     }
     contains(other) {
       let n = other;
@@ -252,10 +263,23 @@
     get outerHTML() { return __domSerialize(this.__id); }
     get innerText() { return this.textContent; }
     set innerText(v) { this.textContent = v; }
-    get value() { const v = __domGetAttr(this.__id, "value"); return v === null ? "" : v; }
-    set value(v) { __domSetAttr(this.__id, "value", String(v)); }
-    get checked() { return this.hasAttribute("checked"); }
-    set checked(v) { if (v) this.setAttribute("checked", ""); else this.removeAttribute("checked"); }
+    get value() {
+      if (typeof __domValue === "function") { const v = __domValue(this.__id); return v === null ? "" : v; }
+      const v = __domGetAttr(this.__id, "value");
+      return v === null ? "" : v;
+    }
+    set value(v) {
+      if (typeof __domSetValue === "function") __domSetValue(this.__id, String(v));
+      else __domSetAttr(this.__id, "value", String(v));
+    }
+    get checked() {
+      if (typeof __domChecked === "function") return __domChecked(this.__id);
+      return this.hasAttribute("checked");
+    }
+    set checked(v) {
+      if (typeof __domSetChecked === "function") __domSetChecked(this.__id, !!v);
+      else if (v) this.setAttribute("checked", ""); else this.removeAttribute("checked");
+    }
     get href() { return this.getAttribute("href") || ""; }
     set href(v) { this.setAttribute("href", String(v)); }
     get src() { return this.getAttribute("src") || ""; }
@@ -362,6 +386,15 @@
     createElement(tag) { return wrap(__domCreate(String(tag).toLowerCase())); }
     createElementNS(ns, tag) { return this.createElement(tag); }
     createTextNode(text) { return wrap(__domCreateText(String(text))); }
+    createDocumentFragment() {
+      if (typeof __domCreateFragment === "function") return wrap(__domCreateFragment());
+      return this.createElement("div");
+    }
+    get doctype() {
+      if (typeof __domDoctype !== "function") return null;
+      const id = __domDoctype();
+      return id === null ? null : wrap(id);
+    }
     getElementById(id) { return wrap(__domById(this.__id, String(id))); }
     querySelector(sel) { const r = __domQuery(this.__id, String(sel)); return r.length ? wrap(r[0]) : null; }
     querySelectorAll(sel) { return __domQuery(this.__id, String(sel)).map(wrap); }
@@ -375,11 +408,15 @@
       let t = this.querySelector("title");
       if (!t) { t = this.createElement("title"); this.head.appendChild(t); }
       t.textContent = String(v);
+      if (typeof __domNoteTitle === "function") __domNoteTitle();
     }
     get readyState() { return "complete"; }
     get URL() { return location.href; }
     get documentURI() { return location.href; }
-    write(html) { parseHTML(String(html), this.body); }
+    write(html) {
+      if (typeof __domNoteWrite === "function") __domNoteWrite();
+      parseHTML(String(html), this.body);
+    }
     writeln(html) { this.write(String(html) + "\n"); }
     close() {}
     open() { return this; }
@@ -420,6 +457,14 @@
     if (l) for (const fn of l.slice()) fn.call(globalThis, ev);
     return !ev.defaultPrevented;
   };
+  globalThis.__ferrumDispatch = function (id, type, key) {
+    const ev = new Event(type, { bubbles: true, cancelable: true });
+    if (key !== undefined && key !== null) ev.key = String(key);
+    const node = wrap(id);
+    if (!node) return false;
+    node.dispatchEvent(ev);
+    return !ev.defaultPrevented;
+  };
   globalThis.__ferrumFireLoad = function () {
     document.dispatchEvent(new Event("DOMContentLoaded", { bubbles: false }));
     globalThis.dispatchEvent(new Event("load", { bubbles: false }));
@@ -434,7 +479,7 @@
   };
 
   globalThis.location = {
-    href: "ferrum://dom/",
+    href: (typeof __ferrumUrl === "string" && __ferrumUrl) ? __ferrumUrl : "ferrum://dom/",
     protocol: "ferrum:",
     host: "dom",
     hostname: "dom",
@@ -457,7 +502,22 @@
     back: function () {}, forward: function () {}, go: function () {},
   };
 
-  globalThis.getComputedStyle = function (el) { return el ? el.style : {}; };
+  globalThis.getComputedStyle = function (el) {
+    if (!el || el.__id === undefined) return {};
+    if (typeof __domComputed !== "function") return el.style;
+    const kebab = function (name) { return String(name).replace(/[A-Z]/g, function (m) { return "-" + m.toLowerCase(); }); };
+    const value = function (name) { return __domComputed(el.__id, kebab(name)); };
+    const out = { getPropertyValue: value };
+    const props = ["color", "backgroundColor", "background", "display", "fontSize", "fontWeight",
+      "fontStyle", "textAlign", "lineHeight", "marginTop", "marginBottom", "marginLeft",
+      "marginRight", "paddingTop", "paddingBottom", "paddingLeft", "paddingRight",
+      "width", "height", "borderWidth", "borderRadius", "flexDirection", "gap",
+      "opacity", "visibility"];
+    for (const p of props) {
+      Object.defineProperty(out, p, { get: function () { return value(p); }, enumerable: true });
+    }
+    return out;
+  };
   globalThis.requestAnimationFrame = function (fn) { return setTimeout(function () { fn(performance.now()); }, 16); };
   globalThis.cancelAnimationFrame = function (id) { clearTimeout(id); };
 })();

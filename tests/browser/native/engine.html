@@ -68,6 +68,8 @@ body .desc { color:#ffcc00; }
 <script>
 var pass = 0;
 var fail = 0;
+// Exercise document.write through both engines without adding a counted check.
+document.write("<span id=\"docwrite\">D</span>");
 function check(name, cond) {
   if (cond) { pass = pass + 1; console.log("NATIVE PASS " + name); }
   else { fail = fail + 1; console.log("NATIVE FAIL " + name); }

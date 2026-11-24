@@ -30,6 +30,30 @@ The two Firefox PNGs are copies of `tests/firefox/evidence-2026-11-24/`.
 `gtk3-bios`/`gtk3-uefi` and `gtk4-bios`/`gtk4-uefi` are pixel-identical because
 the guest toolkit renders the same window on both firmware paths.
 
+## 2026-11-24 browser/Wayland gallery
+
+`evidence-2026-11-24-browser/` holds the frames from the `browser-desktop`
+milestone (commit `6f6c6a05` plus the configure-relayout fix), kernel
+12,522,752 bytes.  All captures are
+`QEMU_SLOTS=1`, QEMU TCG, 1024x768 framebuffer or 1280x800 compositor output;
+`SHA256SUMS` is in the directory.
+
+| Group | Files | Gate (all PASS) |
+|---|---|---|
+| Wayland browser | `browser-wayland`, `browser-wayland-max`, `browser-wayland-restore`, `browser-wayland-scroll` | `make test-browser-desktop` |
+| Desktop launcher | `browser-launcher` | `make test-desktop` / `tests/desktop/browser_test.py` |
+| Boa page engine | `browser-boa-engine` | `make test-browser-boa` |
+| Web mirror | `web-wikipedia-top`, `web-wikipedia-article`, `web-wikipedia-footer`, `web-react-static-top`, `web-react-static-content` | manual probes against the local `/tmp/bd-web` mirror over guestfwd; not part of `make test` |
+
+The web frames are **offline mirror evidence**, not a live-Internet or
+modern-web claim.  Wikipedia is served from a saved `en.wikipedia.org/wiki/
+Ferrum` HTML document; React is the prerendered `react.dev` HTML with its
+script elements removed, because the dynamic Next.js bundle could not be
+fetched/executed in time (see the probe logs and `docs/BROWSER.md`).  The
+screenshots show real engine pixels, including the known partial CSS/SVG
+support and the dark default background.  They are not layout or visual parity
+with the sites in Chrome/Firefox.
+
 Selected frames are also copied to `docs/` (`screenshot-browser.png`,
 `screenshot-browser-tls.png`, `screenshot-desktop*.png`,
 `screenshot-terminal.png`, `screenshot-wayland*.png`, `screenshot-gtk3.png`,
@@ -42,6 +66,8 @@ Selected frames are also copied to `docs/` (`screenshot-browser.png`,
 export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
 make
 QEMU_SLOTS=1 make test-browser
+QEMU_SLOTS=1 make test-browser-boa
+QEMU_SLOTS=1 make test-browser-desktop
 QEMU_SLOTS=1 make test-desktop
 QEMU_SLOTS=1 make test-wayland
 QEMU_SLOTS=1 make test-wayland-native

@@ -14,6 +14,10 @@ pub static mut H: i32 = 0;
 static mut FB: usize = 0;
 static mut PITCH: usize = 0;
 static mut BACK: usize = 0;
+// Backbuffer row stride in 32-bit pixels.  It normally equals W, but the
+// native Wayland path allocates one maximum-size backbuffer and changes only
+// the logical W/H on configure, so rows must use this stride.
+static mut BSTRIDE: i32 = 0;
 
 #[derive(Clone, Copy)]
 struct Chan {
@@ -133,12 +137,76 @@ pub fn init() -> bool {
             return false;
         }
         BACK = back as usize;
+        BSTRIDE = W;
     }
     true
 }
 
 pub fn ready() -> bool {
     unsafe { BACK != 0 && FB != 0 && W > 0 && H > 0 }
+}
+
+/// Initialise the compositor-backed path: one maximum-size backbuffer and a
+/// caller-owned front buffer (a mapped `wl_shm` buffer) selected per frame.
+/// There is no SYS_FB_MAP here; the kernel scanout is not the browser UI.
+pub fn init_external(w: i32, h: i32, max_w: i32, max_h: i32) -> bool {
+    if w <= 0 || h <= 0 || max_w < w || max_h < h || max_w > 4096 || max_h > 4096 {
+        return false;
+    }
+    let bytes = (max_w as usize) * (max_h as usize) * 4;
+    let back = unsafe { crate::mmap(bytes, 3) };
+    if back < 0 {
+        return false;
+    }
+    unsafe {
+        RCH = Chan { shift: 16, max: 255 };
+        GCH = Chan { shift: 8, max: 255 };
+        BCH = Chan { shift: 0, max: 255 };
+        W = w;
+        H = h;
+        BSTRIDE = max_w;
+        FB = 0;
+        PITCH = (w * 4) as usize;
+        BACK = back as usize;
+        CX0 = 0;
+        CY0 = 0;
+        CX1 = W;
+        CY1 = H;
+    }
+    true
+}
+
+/// Point the damage copy at the current compositor buffer.
+pub fn set_target(addr: usize, pitch: usize) {
+    unsafe {
+        FB = addr;
+        PITCH = pitch;
+    }
+}
+
+/// Change only the logical size (Wayland configure).  The backbuffer is the
+/// maximum size allocated by [`init_external`], so this cannot fail.
+pub fn resize_logical(w: i32, h: i32) -> bool {
+    unsafe {
+        if BACK == 0 || w <= 0 || h <= 0 || w > BSTRIDE {
+            return false;
+        }
+        // The maximum height is implied by the one allocation; calls are
+        // bounded by the compositor's output size below the 4096 cap.
+        W = w;
+        H = h;
+        PITCH = (w * 4) as usize;
+        CX0 = 0;
+        CY0 = 0;
+        CX1 = W;
+        CY1 = H;
+    }
+    true
+}
+
+#[inline]
+fn bstride() -> usize {
+    unsafe { BSTRIDE.max(0) as usize }
 }
 
 pub fn set_clip(x: i32, y: i32, w: i32, h: i32) {
@@ -251,7 +319,7 @@ pub fn fill_rect(x: i32, y: i32, w: i32, h: i32, color: u32) {
         }
         let n = (x1 - x0) as usize;
         for yy in y0..y1 {
-            let off = yy as usize * W as usize + x0 as usize;
+            let off = yy as usize * bstride() + x0 as usize;
             let row = core::slice::from_raw_parts_mut((BACK as *mut u32).add(off), n);
             row.fill(color);
         }
@@ -263,7 +331,7 @@ pub fn pixel(x: i32, y: i32, color: u32) {
         if x < CX0 || y < CY0 || x >= CX1 || y >= CY1 {
             return;
         }
-        let off = y as usize * W as usize + x as usize;
+        let off = y as usize * bstride() + x as usize;
         ptr::write_unaligned((BACK as *mut u32).add(off), color);
     }
 }
@@ -289,7 +357,7 @@ pub fn blit_rgba(x: i32, y: i32, w: i32, h: i32, rgba: &[u8], iw: i32, ih: i32) 
         return;
     }
     unsafe {
-        if BACK == 0 || W <= 0 {
+        if BACK == 0 || W <= 0 || bstride() == 0 {
             return;
         }
         let x0 = x.max(CX0);
@@ -306,7 +374,7 @@ pub fn blit_rgba(x: i32, y: i32, w: i32, h: i32, rgba: &[u8], iw: i32, ih: i32) 
         for dy in y0..y1 {
             let sy = (((dy - y) as i64 * ih64) / h64).clamp(0, ih64 - 1) as usize;
             let srow = sy * iw as usize * 4;
-            let drow = dy as usize * W as usize;
+            let drow = dy as usize * bstride();
             for dx in x0..x1 {
                 let sx = (((dx - x) as i64 * iw64) / w64).clamp(0, iw64 - 1) as usize;
                 let o = srow + sx * 4;
@@ -563,7 +631,7 @@ fn span(x0: i32, x1: i32, y: i32, color: u32) {
         if y < CY0 || y >= CY1 || x1 <= x0 {
             return;
         }
-        if BACK == 0 || W <= 0 {
+        if BACK == 0 || W <= 0 || bstride() == 0 {
             return;
         }
         let a = x0.max(CX0);
@@ -571,7 +639,7 @@ fn span(x0: i32, x1: i32, y: i32, color: u32) {
         if b <= a {
             return;
         }
-        let off = y as usize * W as usize + a as usize;
+        let off = y as usize * bstride() + a as usize;
         let row = core::slice::from_raw_parts_mut((BACK as *mut u32).add(off), (b - a) as usize);
         row.fill(color);
     }
@@ -890,7 +958,7 @@ pub fn blit_rect(d: Damage) {
         let dst_base = FB as *mut u8;
         let src_base = BACK as *const u8;
         for y in y0..y1 {
-            let src = src_base.add(y * W as usize * 4 + x0 * 4);
+            let src = src_base.add(y * bstride() * 4 + x0 * 4);
             let dst = dst_base.add(y * PITCH + x0 * 4);
             ptr::copy_nonoverlapping(src, dst, row_bytes);
         }
