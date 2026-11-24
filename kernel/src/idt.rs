@@ -323,7 +323,7 @@ fn exception(vector: u64, f: &mut TrapFrame) {
         if sig != 0 && crate::linux::deliver_user_fault(f, sig) {
             return;
         }
-        unsafe { crate::linux::dump_fault_context(cr2); }
+        unsafe { crate::linux::dump_fault_context(cr2, f.rip); }
         crate::console::_print(format_args!(
             "\n[user fault] {} error={:#x} rip={:#x} cr2={:#x} cr3={:#x} cr4={:#x} efer={:#x} cs={:#x}\n",
             name, f.error, f.rip, cr2,
@@ -331,6 +331,10 @@ fn exception(vector: u64, f: &mut TrapFrame) {
             unsafe { crate::cpu::read_cr4() },
             unsafe { crate::cpu::rdmsr(0xC000_0080) },
             f.cs
+        ));
+        crate::console::_print(format_args!(
+            "  rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} rbx={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}\n",
+            f.rsi, f.rdi, f.rbp, f.rsp, f.rbx, f.r12, f.r13, f.r14, f.r15
         ));
         // `kill_current` schedules away and never returns; taking IRQ_LOCK
         // here would leak the guard (its task is a zombie and never resumed),

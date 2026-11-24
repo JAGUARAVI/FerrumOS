@@ -3135,7 +3135,7 @@ unsafe fn fault_around_file(pml4: u64, v: &Vma, page: u64) -> bool {
     mapped != 0
 }
 
-pub unsafe fn dump_fault_context(va: u64) {
+pub unsafe fn dump_fault_context(va: u64, ip: u64) {
     let t = sched::current();
     if t.is_null() { return; }
     let comm = core::str::from_utf8(&(*t).name).unwrap_or("?");
@@ -3149,14 +3149,31 @@ pub unsafe fn dump_fault_context(va: u64) {
     crate::kprintln!("linux: fault task pid={} tgid={} comm={} exe={} vmas={}/{}", (*t).id, (*t).tgid, comm, exe, n_own, n_all);
     for (i, v) in snapshot.iter().enumerate() {
         let v = *v;
-        if va < v.start || va >= v.end { continue; }
+        let in_va = va >= v.start && va < v.end;
+        let in_ip = ip >= v.start && ip < v.end;
+        if !in_va && !in_ip { continue; }
+        let hit = if in_va { va } else { ip };
         let mut pb = [0u8; 192];
         let n = if v.kind == VMA_FILE { crate::vfs::path_string(v.node, &mut pb) } else { 0 };
         let path = if v.kind == VMA_FILE {
             core::str::from_utf8(&pb[..n.min(pb.len())]).unwrap_or("?")
         } else if v.kind == VMA_ANON_SHARED { "[anon-shared]" } else if v.kind == VMA_URING { "[io_uring]" } else { "[anon]" };
-        crate::kprintln!("linux: fault vma {} file={} fileoff={:#x} read={} writable={} exec={}",
-            i, path, v.file_off + (va - v.start), v.readable, v.writable, v.exec);
+        crate::kprintln!("linux: fault vma {} which={} file={} fileoff={:#x} read={} writable={} exec={}",
+            i, if in_va { "addr" } else { "ip" }, path, v.file_off + (hit - v.start),
+            v.readable, v.writable, v.exec);
+    }
+    if ip != 0 {
+        let mut ib = [0u8; 16];
+        if copy_from_user(pml4, ip, &mut ib).is_ok() {
+            let w0 = u32::from_le_bytes(ib[0..4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(ib[4..8].try_into().unwrap());
+            let w2 = u32::from_le_bytes(ib[8..12].try_into().unwrap());
+            let w3 = u32::from_le_bytes(ib[12..16].try_into().unwrap());
+            crate::kprintln!(
+                "linux: fault ip={:#x} bytes={:08x} {:08x} {:08x} {:08x}",
+                ip, w0, w1, w2, w3
+            );
+        }
     }
 }
 
@@ -4219,6 +4236,15 @@ unsafe fn path_str(raw: &[core::mem::MaybeUninit<u8>], n: usize) -> &[u8] {
 /// is 4096 but the VFS here rejects longer paths anyway; 512 matches the old
 /// `read_cstr(.., 512)` cap.
 const LINUX_PATH_MAX: usize = 512;
+
+/// Linux caps one argv/envp string at 32 pages (128 KiB).  Exec arguments are
+/// not paths, so they must not inherit `LINUX_PATH_MAX`; Firefox's
+/// `MOZ_DEFAULT_PREFS` is one example of a legitimate multi-kilobyte value.
+const LINUX_ARG_STRING_MAX: usize = 128 * 1024;
+
+/// Bound the total argv+envp bytes copied for one exec.  This is below the
+/// Linux 2 MiB ARG_MAX but keeps the transient kernel allocation bounded.
+const LINUX_ARG_TOTAL_MAX: usize = 1024 * 1024;
 
 pub unsafe fn read_vfs_file(path: &str) -> Result<alloc::vec::Vec<u8>, i32> {
     let idx = match crate::vfs::lookup_result(path) {
@@ -20062,7 +20088,11 @@ unsafe fn do_vfork(
     caller_pid as i64
 }
 
-unsafe fn read_str_array(pml4: u64, ptr: u64) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
+unsafe fn read_str_array(
+    pml4: u64,
+    ptr: u64,
+    total: &mut usize,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, i32> {
     let mut out = alloc::vec::Vec::new();
     if ptr == 0 {
         return Ok(out);
@@ -20074,10 +20104,28 @@ unsafe fn read_str_array(pml4: u64, ptr: u64) -> Result<alloc::vec::Vec<alloc::v
         if p == 0 {
             break;
         }
-        let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); LINUX_PATH_MAX];
-        let n = read_cstr(pml4, p, &mut raw)?;
+        let remaining = LINUX_ARG_TOTAL_MAX.saturating_sub(*total);
+        if remaining == 0 {
+            return Err(E2BIG);
+        }
+        let cap = remaining.min(LINUX_ARG_STRING_MAX);
+        let mut raw: alloc::vec::Vec<core::mem::MaybeUninit<u8>> = alloc::vec::Vec::new();
+        if raw.try_reserve_exact(cap).is_err() {
+            return Err(ENOMEM);
+        }
+        // MaybeUninit does not require initialization; read_cstr writes the
+        // prefix and returns its NUL-terminated length.
+        raw.set_len(cap);
+        let n = match read_cstr(pml4, p, &mut raw) {
+            Ok(n) => n,
+            Err(ENAMETOOLONG) => return Err(E2BIG),
+            Err(e) => return Err(e),
+        };
         let s = core::slice::from_raw_parts(raw.as_ptr() as *const u8, n);
-        out.push(s.to_vec());
+        let mut v = try_vec_capacity(n)?;
+        v.extend_from_slice(s);
+        *total = total.saturating_add(n + 1);
+        out.push(v);
     }
     Ok(out)
 }
@@ -20319,11 +20367,12 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
         Err(e) => return e,
     };
     let path = core::slice::from_raw_parts(raw.as_ptr() as *const u8, n);
-    let mut argv = match read_str_array(pml4, argv_ptr) {
+    let mut arg_bytes = 0usize;
+    let mut argv = match read_str_array(pml4, argv_ptr, &mut arg_bytes) {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
-    let envp = match read_str_array(pml4, envp_ptr) {
+    let envp = match read_str_array(pml4, envp_ptr, &mut arg_bytes) {
         Ok(v) => v,
         Err(e) => return e as i64,
     };
