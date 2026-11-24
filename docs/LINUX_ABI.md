@@ -83,27 +83,38 @@ linux: pid 2 exited (0)
   * `4..16 MiB` private user 4 KiB pages for low ET_EXEC images,
   * `16 MiB..8 GiB` supervisor identity (heap, page tables, MMIO),
   * PML4[256] shared for kernel stacks,
-  * PML4[255] user stack with real 4 KiB pages,
+  * PML4[255] user stack with real 4 KiB pages at a per-exec randomized base
+    in the last 1 GiB below `0x0000_7fff_ffff_f000`,
   * global TLB entries are flushed on every address-space switch.
 * `SYSCALL`/`SYSRET` use `STAR`, `LSTAR`, `FMASK` and `EFER.SCE`; the entry
   path switches from the user stack to the task's kernel stack before touching
   kernel memory.
 * The initial stack has `argc`, `argv`, **two** NULL terminators (argv and
   envp), then an ordered auxv ending in `AT_NULL`, with `AT_PHDR` pointing at
-  the mapped program headers.
+  the mapped program headers. The initial `%rsp` starts near the top of the
+  2 MiB stack mapping at the per-exec randomized base (`build_stack` keeps the
+  16-byte process-entry alignment).
+* ASLR M1 (`docs/ASLR.md`) randomizes the initial stack base, the high mmap
+  cursor, PIE/`ET_DYN` main-image load bias and the interpreter base from the
+  kernel CSPRNG. `personality(ADDR_NO_RANDOMIZE)` is per task, inherited by
+  clone/fork and preserved by `execve`; the M1 ranges are bounded to the low
+  window and PML4[255]. Static `ET_EXEC` stays at `0x400000`.
+* Dynamic support maps the interpreter in the upper part of the low window
+  (`LD_BASE - 1 MiB .. LD_BASE`, default `0xE00000`); `brk` is capped one page
+  below the selected interpreter base so a PIE heap cannot overwrite ld.so.
+  Non-PIE `ET_EXEC` main images stay at `0x400000`; PIE (`ET_DYN`) main images
+  load at `0x400000 + bias` with `AT_PHDR`/`AT_ENTRY` biased by that base.
+  `AT_BASE` is the interpreter base, and execution starts at the interpreter's
+  entry.
 * Kernel registers are cleared before the first `iretq`; leaking the kernel's
   `CR4` value into user `RAX` previously corrupted glibc's exit-handler
   pointer guard.
-* Dynamic support maps the interpreter at `0xE00000`; `brk` is capped at
-  `0xDFF000` so a PIE heap cannot overwrite ld.so. Non-PIE `ET_EXEC`
-  main images stay at `0x400000`; PIE (`ET_DYN`) main images load at
-  `0x400000` with `AT_PHDR`/`AT_ENTRY` biased by that base. `AT_BASE` is the
-  interpreter base, and execution starts at the interpreter's entry.
 * Linux `mmap` has two arenas: the original low `4..16 MiB` window used by
   the in-tree loader, and a high arena from `0x4000_0000_0000` to
-  `0x7f00_0000_0000` that grows downward. Non-`MAP_FIXED` mappings use the
-  high arena; `MAP_FIXED` is accepted in either arena because glibc's ld.so
-  reserves a high range and then remaps pieces of it. Per-map limits are
+  `0x7f00_0000_0000` that grows downward. The non-fixed cursor starts within
+  8 GiB below the arena top; `MAP_FIXED` is still validated against the fixed
+  `0x4000_0000_0000..0x7f00_0000_0000` bounds because glibc's ld.so reserves
+  a high range and then remaps pieces of it. Per-map limits are
   256 MiB for file-backed mappings, 16 GiB for anonymous mappings and 64 GiB
   for `PROT_NONE` reservations. Anonymous private mappings are demand-paged:
   `mmap` records a per-process VMA (heap-backed vector, capped at 65530
