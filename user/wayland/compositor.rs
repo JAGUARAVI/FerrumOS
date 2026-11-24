@@ -572,6 +572,14 @@ struct PointerState {
 }
 
 #[derive(Clone, Copy)]
+struct CursorState {
+    client: usize,
+    surface: u32,
+    hot_x: i32,
+    hot_y: i32,
+}
+
+#[derive(Clone, Copy)]
 struct MoveGrab {
     client: usize,
     surface: u32,
@@ -711,6 +719,7 @@ pub struct Server {
     next_z: u64,
     map_count: u32,
     pointer: PointerState,
+    cursor: Option<CursorState>,
     keyboard: KeyboardState,
     inputs: Vec<InputDevice>,
     has_keyboard: bool,
@@ -786,6 +795,7 @@ impl Server {
                 last_serial: 0,
                 grab: None,
             },
+            cursor: None,
             keyboard: KeyboardState {
                 focus: None,
                 keys: Vec::new(),
@@ -4275,15 +4285,20 @@ impl Server {
             0 => {
                 let _serial = r.u32()?;
                 let surface = r.u32()?;
-                let _hx = r.i32()?;
-                let _hy = r.i32()?;
+                let hx = r.i32()?;
+                let hy = r.i32()?;
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_cursor trailing data"));
                 }
                 if surface != 0 && !self.object_exists(ci, surface) {
                     return Err(ProtoError::new(id, DISPLAY_INVALID_OBJECT, "cursor surface unknown"));
                 }
-                // No cursor plane in M1; the request is accepted and ignored.
+                self.cursor = if surface == 0 {
+                    None
+                } else {
+                    Some(CursorState { client: ci, surface, hot_x: hx, hot_y: hy })
+                };
+                self.damage.add_full();
                 Ok(true)
             }
             1 => Ok(false),
@@ -5943,6 +5958,41 @@ impl Server {
                 dst_h,
             });
         }
+        let cursor_item = self.cursor.and_then(|c| {
+            let client = self.clients.get(c.client)?.as_ref()?;
+            let s = match client.objects.get(&c.surface)? {
+                Obj::Surface(s) => s,
+                _ => return None,
+            };
+            let bid = s.buffer?;
+            let buf = match client.objects.get(&bid)? {
+                Obj::Buffer(b) => b,
+                _ => return None,
+            };
+            let (src_x, src_y, src_w, src_h, dst_w, dst_h) = surface_draw_rect(s, buf);
+            Some(DrawItem {
+                base: buf.map.ptr() as usize,
+                len: buf.map.len(),
+                offset: buf.offset as usize,
+                width: buf.width,
+                height: buf.height,
+                stride: buf.stride,
+                format: buf.format,
+                x: self.pointer.x - c.hot_x,
+                y: self.pointer.y - c.hot_y,
+                z: u64::MAX,
+                src_x,
+                src_y,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+            })
+        });
+        let has_cursor_item = cursor_item.is_some();
+        if let Some(item) = cursor_item {
+            items.push(item);
+        }
         let Some(kms) = self.kms.as_mut() else {
             if !self.headless_reported {
                 self.headless_reported = true;
@@ -5982,6 +6032,17 @@ impl Server {
         }
         for d in items {
             Self::draw_item(pixels, pitch, width, height, &d, (dx0, dy0, dx1, dy1));
+        }
+        if !has_cursor_item {
+            draw_arrow_cursor(
+                pixels,
+                pitch,
+                width,
+                height,
+                self.pointer.x,
+                self.pointer.y,
+                (dx0, dy0, dx1, dy1),
+            );
         }
         if !self.drm_presented {
             self.drm_presented = true;
@@ -6235,6 +6296,8 @@ impl Server {
                 self.pointer.y = (self.pointer.y + dy).clamp(0, self.height - 1);
             }
             self.pointer_motion();
+            self.damage.add_full();
+            self.redraw();
         }
         for (button, pressed) in core::mem::take(&mut self.pointer.buttons) {
             self.pointer_button(button, pressed);
@@ -7412,6 +7475,70 @@ fn surface_logical_size(surface: &Surface, buf: &Buffer) -> (i32, i32) {
 /// pixels for one surface.  Without a viewport this is the whole buffer scaled
 /// by `wl_surface.set_buffer_scale`; with wp_viewport it is the cropped source
 /// scaled to the destination size.
+/// Software cursor fallback.  The compositor is CPU-composited, so a small
+/// black/white arrow is drawn directly into the scanout when the client has
+/// not supplied a cursor surface (or before its first commit).
+fn draw_arrow_cursor(
+    pixels: &mut [u8],
+    pitch: usize,
+    width: i32,
+    height: i32,
+    px: i32,
+    py: i32,
+    clip: (i32, i32, i32, i32),
+) {
+    const ROWS: [&[u8]; 18] = [
+        b"X...........",
+        b"XX..........",
+        b"XWX.........",
+        b"XWWX........",
+        b"XWWWX.......",
+        b"XWWWWX......",
+        b"XWWWWWX.....",
+        b"XWWWWWWX....",
+        b"XWWWWWWWX...",
+        b"XWWWWWWWWX..",
+        b"XWWWWWWWWWX.",
+        b"XWWWWWXXXXX.",
+        b"XWWXWWX.....",
+        b"XWX.XWWX....",
+        b"XX..XWWX....",
+        b"X....XWWX...",
+        b".....XWWX...",
+        b"......XX....",
+    ];
+    let gx0 = clip.0.max(0);
+    let gy0 = clip.1.max(0);
+    let gx1 = clip.2.min(width);
+    let gy1 = clip.3.min(height);
+    for (ry, row) in ROWS.iter().enumerate() {
+        let y = py + ry as i32;
+        if y < gy0 || y >= gy1 {
+            continue;
+        }
+        for (rx, &ch) in row.iter().enumerate() {
+            if ch == b'.' {
+                continue;
+            }
+            let x = px + rx as i32;
+            if x < gx0 || x >= gx1 {
+                continue;
+            }
+            let off = y as usize * pitch + x as usize * 4;
+            if off + 4 > pixels.len() {
+                continue;
+            }
+            let color = if ch == b'W' { 0x00ff_ffffu32 } else { 0x0000_0000u32 };
+            unsafe {
+                core::ptr::write_unaligned(
+                    pixels.as_mut_ptr().add(off) as *mut u32,
+                    color,
+                );
+            }
+        }
+    }
+}
+
 fn surface_draw_rect(surface: &Surface, buf: &Buffer) -> (i32, i32, i32, i32, i32, i32) {
     let scale = surface.scale.max(1) as i64;
     let (dst_w, dst_h) = surface_logical_size(surface, buf);

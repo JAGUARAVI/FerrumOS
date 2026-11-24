@@ -301,7 +301,9 @@ cannot silently fall back to Linux syscalls.
 
 `wl_surface` supports attach offsets, `damage_buffer`, `frame`, opaque and
 input regions, buffer scale and the normal commit lifecycle. There is no
-`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane.
+`linux-dmabuf`, explicit sync, hardware cursor plane or overlay plane; the
+compositor draws a software arrow (or a client `set_cursor` surface) into the
+CPU scanout.
 
 `xdg_popup` placement uses copied positioner rules: anchor rect, anchor,
 gravity, offset, flip and slide constraints, explicit grab, inside-press
@@ -360,8 +362,8 @@ The compositor opens `/dev/dri/card0` and uses raw DRM UAPI ioctls:
 connector's preferred mode, creates one 32-bpp XRGB8888 dumb buffer at that
 mode, maps it, binds it to the CRTC, and paints the whole scene into it on the
 CPU. `DIRTYFB` is synchronous; there is no page-flip event, ADD_FB object
-layer, GEM handle path in the compositor, DRM master/auth/lease, cursor plane,
-overlay plane or hotplug.
+layer, GEM handle path in the compositor, DRM master/auth/lease, hardware cursor/overlay
+plane or hotplug; the compositor cursor is software.
 
 Composition is 32-bit integer alpha blending for ARGB and opaque copy for
 XRGB; client buffers are never scanned out directly. Shadows and glows are

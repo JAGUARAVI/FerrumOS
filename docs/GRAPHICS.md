@@ -76,8 +76,8 @@ A legacy-only device is not driven through an I/O BAR.
 * The mode comes from `GET_DISPLAY_INFO`; when that fails the driver falls
   back to 1024x768 with scanout disabled. One virtual connector (`0x30`),
   encoder (`0x20`) and CRTC (`0x10`) are advertised as a single preferred
-  60 Hz mode. There are no multiple CRTCs/connectors, cursor plane, atomic
-  modeset or vblank events.
+  60 Hz mode. There are no multiple CRTCs/connectors, hardware cursor plane, atomic
+  modeset or vblank events; the compositor draws a software cursor overlay.
 * The device is optional. Without it `/dev/dri/card0` and
   `/dev/dri/renderD128` do not exist and the firmware console path is
   unchanged.
@@ -347,8 +347,8 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   work.
 * **The render node is a bounded UAPI subset**, not a full DRM render node:
   no DRM master/auth/lease, GPU scheduler, per-file DRM context, reset,
-  hotplug, multiple CRTCs, cursor planes, vblank/event delivery or atomic
-  modesetting.
+  hotplug, multiple CRTCs, hardware cursor planes, vblank/event delivery or
+  atomic modesetting; the CPU compositor has a software cursor overlay.
 * **3D scope is one clear.** No shader/pipeline, draw, vertex/index buffer,
   texture sampling, multiple render targets, compute, blit, query or resource
   sharing. Blob resources, context-init and EDID are detected, not used.

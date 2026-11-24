@@ -17,7 +17,7 @@ commit), rebuilt `make` output: kernel 12,518,656 bytes, `__kernel_end
 | Group | Files | Gate (all PASS) |
 |---|---|---|
 | Browser | `browser-about`, `browser-file`, `browser-scroll`, `browser-tls`, `browser-http`, `browser-shell`, `browser-external-css`, `browser-img-*` | `make test-browser`, `test-browser-tls`, `test-browser-css`, `test-browser-img` |
-| Desktop | `desktop-initial`, `desktop-menu`, `desktop-about`, `desktop-cheatsheet`, `desktop-sysmon`, `desktop-terminal`, `desktop-drag`, `desktop-maximize`, `desktop-snap-left`, `desktop-snap-right`, `desktop-workspace2` | `make test-desktop` |
+| Desktop | `desktop-initial`, `desktop-cursor`, `desktop-menu`, `desktop-about`, `desktop-cheatsheet`, `desktop-sysmon`, `desktop-terminal`, `desktop-drag`, `desktop-maximize`, `desktop-snap-left`, `desktop-snap-right`, `desktop-workspace2` | `make test-desktop` |
 | Wayland core | `wayland-client1`, `wayland-client2`, `wayland-subsurface`, `wayland-popup`, `wayland-viewport` | `make test-wayland` |
 | Wayland native | `wayland-native`, `wayland-libwayland` | `make test-wayland-native` |
 | GTK3/GTK4 | `gtk3-bios`, `gtk3-uefi`, `gtk4-bios`, `gtk4-uefi` | `make test-gtk` |
