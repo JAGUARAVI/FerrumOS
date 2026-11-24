@@ -2887,6 +2887,12 @@ static mut PC_PA_MAP: [u16; PC_SLOTS] = [0; PC_SLOTS];
 /// Per-slot generation for the frame owner tag.  Never zero; incremented on
 /// slot reuse so a stale owner cannot resolve to an unrelated page.
 static mut PC_GEN: [u16; PC_SLOTS] = [0; PC_SLOTS];
+/// Intrusive LRU list over cache slots; 0xffff is the null link.
+const PC_LRU_NONE: u16 = u16::MAX;
+static mut PC_LRU_PREV: [u16; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
+static mut PC_LRU_NEXT: [u16; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
+static mut PC_LRU_HEAD: u16 = PC_LRU_NONE;
+static mut PC_LRU_TAIL: u16 = PC_LRU_NONE;
 static mut PC_USED: usize = 0;
 static mut PC_TICK: u32 = 0;
 static mut PC_HITS: u64 = 0;
@@ -2941,6 +2947,66 @@ unsafe fn pc_clear_owner(idx: usize, pa: u64) {
 }
 
 #[inline]
+unsafe fn pc_lru_prev(idx: usize) -> u16 {
+    core::ptr::read(core::ptr::addr_of!(PC_LRU_PREV).cast::<u16>().add(idx))
+}
+
+#[inline]
+unsafe fn pc_lru_next(idx: usize) -> u16 {
+    core::ptr::read(core::ptr::addr_of!(PC_LRU_NEXT).cast::<u16>().add(idx))
+}
+
+#[inline]
+unsafe fn pc_lru_set_prev(idx: usize, v: u16) {
+    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_PREV).cast::<u16>().add(idx), v);
+}
+
+#[inline]
+unsafe fn pc_lru_set_next(idx: usize, v: u16) {
+    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_NEXT).cast::<u16>().add(idx), v);
+}
+
+unsafe fn pc_lru_unlink(idx: usize) {
+    let p = pc_lru_prev(idx);
+    let n = pc_lru_next(idx);
+    // An unlinked slot has no neighbours.  Do not confuse it with a
+    // single-element list (where the head itself has prev=next=NONE).
+    if PC_LRU_HEAD != idx as u16 && p == PC_LRU_NONE && n == PC_LRU_NONE {
+        return;
+    }
+    if p != PC_LRU_NONE {
+        pc_lru_set_next(p as usize, n);
+    } else {
+        PC_LRU_HEAD = n;
+    }
+    if n != PC_LRU_NONE {
+        pc_lru_set_prev(n as usize, p);
+    } else {
+        PC_LRU_TAIL = p;
+    }
+    pc_lru_set_prev(idx, PC_LRU_NONE);
+    pc_lru_set_next(idx, PC_LRU_NONE);
+}
+
+unsafe fn pc_lru_push_front(idx: usize) {
+    pc_lru_unlink(idx);
+    let head = PC_LRU_HEAD;
+    pc_lru_set_prev(idx, PC_LRU_NONE);
+    pc_lru_set_next(idx, head);
+    if head != PC_LRU_NONE {
+        pc_lru_set_prev(head as usize, idx as u16);
+    } else {
+        PC_LRU_TAIL = idx as u16;
+    }
+    PC_LRU_HEAD = idx as u16;
+}
+
+#[inline]
+unsafe fn pc_lru_touch(idx: usize) {
+    pc_lru_push_front(idx);
+}
+
+#[inline]
 fn pc_hash(mount_id: u8, mount_gen: u32, file_id: u64, page: u64) -> usize {
     let mut h = file_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     h ^= page.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
@@ -2984,9 +3050,10 @@ unsafe fn pc_locate(
 }
 
 /// Find an entry by physical page.  Removed entries stay reachable until their
-/// last mapping drops.
+/// last mapping drops.  The dense frame owner is the primary path; the PA hint
+/// is a bounded fallback for a stale owner tag.  There is deliberately no
+/// 16 Ki-slot scan here.
 unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
-    // Dense owner tag: O(1), no hash probe and no table scan.
     if let Some((slot, gen)) = crate::frame::owner(pa) {
         let idx = slot as usize;
         if idx < PC_SLOTS && pc_gen(idx) == gen {
@@ -2996,21 +3063,10 @@ unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
             }
         }
     }
-    // Migration fallback for entries inserted before their frame owner was
-    // tagged (and for a stale owner tag).  Once found, install the tag so the
-    // next lookup is O(1).
     let hint = (pa >> 12) as usize & PC_MASK;
     let cand = core::ptr::read(core::ptr::addr_of!(PC_PA_MAP).cast::<u16>().add(hint)) as usize;
     if cand != 0 {
         let idx = cand - 1;
-        let e = pc_get(idx);
-        if e.state == PC_LIVE && e.pa == pa {
-            let gen = if pc_gen(idx) == 0 { pc_gen_bump(idx) } else { pc_gen(idx) };
-            let _ = crate::frame::set_owner(pa, idx as u16, gen);
-            return Some(idx);
-        }
-    }
-    for idx in 0..PC_SLOTS {
         let e = pc_get(idx);
         if e.state == PC_LIVE && e.pa == pa {
             let gen = if pc_gen(idx) == 0 { pc_gen_bump(idx) } else { pc_gen(idx) };
@@ -3027,8 +3083,13 @@ unsafe fn pc_remove_locked(idx: usize) -> Option<u64> {
     if e.state != PC_LIVE {
         return None;
     }
+    pc_lru_unlink(idx);
     if e.pa != 0 {
         pc_clear_owner(idx, e.pa);
+        crate::frame::clear_flags(
+            e.pa,
+            crate::frame::FLAG_CACHE | crate::frame::FLAG_DIRTY | crate::frame::FLAG_REMOVED,
+        );
     }
     pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
     if PC_USED > 0 {
@@ -3041,29 +3102,28 @@ unsafe fn pc_remove_locked(idx: usize) -> Option<u64> {
     }
 }
 
-/// Evict the oldest clean, unreferenced entry.  A full table scan is
-/// deliberate: a hash-slot clock sweep is cheaper but does not guarantee that
-/// an early page is reclaimed after many insertions, which makes eviction
-/// tests nondeterministic.  16 Ki comparisons per eviction is acceptable for
-/// an M1 cache and preserves the hard capacity bound.
+/// Evict the oldest clean, unreferenced entry.  The LRU tail is O(1); dirty,
+/// referenced or removed entries are skipped backwards, which keeps eviction
+/// deterministic without a 16 Ki table scan.
 unsafe fn pc_evict_locked() -> Option<u64> {
-    let mut best: Option<(u32, usize)> = None;
-    for idx in 0..PC_SLOTS {
+    let mut cur = PC_LRU_TAIL;
+    while cur != PC_LRU_NONE {
+        let idx = cur as usize;
+        let prev = pc_lru_prev(idx);
         let e = pc_get(idx);
-        if e.state != PC_LIVE || e.refs != 0 || e.flags & (PC_F_DIRTY | PC_F_REMOVED) != 0 {
-            continue;
+        if e.state == PC_LIVE
+            && e.refs == 0
+            && e.flags & (PC_F_DIRTY | PC_F_REMOVED) == 0
+        {
+            let pa = pc_remove_locked(idx);
+            if pa.is_some() {
+                PC_EVICTIONS = PC_EVICTIONS.wrapping_add(1);
+            }
+            return pa;
         }
-        match best {
-            Some((tick, _)) if tick <= e.tick => {}
-            _ => best = Some((e.tick, idx)),
-        }
+        cur = prev;
     }
-    let (_, idx) = best?;
-    let pa = pc_remove_locked(idx);
-    if pa.is_some() {
-        PC_EVICTIONS = PC_EVICTIONS.wrapping_add(1);
-    }
-    pa
+    None
 }
 
 /// Insert a freshly filled page with `refs = 0`.  The caller has verified the
@@ -3120,6 +3180,8 @@ unsafe fn pc_insert_locked(
     pc_put(idx, e);
     let gen = pc_gen_bump(idx);
     let _ = crate::frame::set_owner(pa, idx as u16, gen);
+    crate::frame::set_flags(pa, crate::frame::FLAG_CACHE);
+    pc_lru_push_front(idx);
     core::ptr::write(
         core::ptr::addr_of_mut!(PC_PA_MAP).cast::<u16>().add((pa >> 12) as usize & PC_MASK),
         (idx + 1) as u16,
@@ -3200,6 +3262,7 @@ pub unsafe fn pagecache_get_page_sized(
             PC_TICK = PC_TICK.wrapping_add(1);
             e.tick = PC_TICK;
             pc_put(slot, e);
+            pc_lru_touch(slot);
             PC_HITS = PC_HITS.wrapping_add(1);
             return Some(e.pa);
         }
@@ -3419,7 +3482,14 @@ pub unsafe fn pagecache_put(pa: u64) {
                 e.refs -= 1;
             }
             if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_lru_unlink(idx);
                 pc_clear_owner(idx, pa);
+                crate::frame::clear_flags(
+                    pa,
+                    crate::frame::FLAG_CACHE
+                        | crate::frame::FLAG_DIRTY
+                        | crate::frame::FLAG_REMOVED,
+                );
                 pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
                 if PC_USED > 0 {
                     PC_USED -= 1;
@@ -3456,6 +3526,7 @@ pub unsafe fn pagecache_mark_dirty(pa: u64) {
         if e.state == PC_LIVE && e.flags & PC_F_REMOVED == 0 {
             e.flags |= PC_F_DIRTY;
             pc_put(idx, e);
+            crate::frame::set_flags(pa, crate::frame::FLAG_DIRTY);
         }
     }
 }
@@ -3533,6 +3604,7 @@ pub unsafe fn pagecache_sync_pa(pa: u64) -> Result<(), ()> {
             match &res {
                 Ok(()) => {
                     e.flags &= !PC_F_DIRTY;
+                    crate::frame::clear_flags(pa, crate::frame::FLAG_DIRTY);
                     PC_WRITEBACKS = PC_WRITEBACKS.wrapping_add(1);
                 }
                 Err(()) => {
@@ -3543,7 +3615,14 @@ pub unsafe fn pagecache_sync_pa(pa: u64) -> Result<(), ()> {
                 e.refs -= 1;
             }
             if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_lru_unlink(idx);
                 pc_clear_owner(idx, pa);
+                crate::frame::clear_flags(
+                    pa,
+                    crate::frame::FLAG_CACHE
+                        | crate::frame::FLAG_DIRTY
+                        | crate::frame::FLAG_REMOVED,
+                );
                 pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
                 if PC_USED > 0 {
                     PC_USED -= 1;
@@ -3688,6 +3767,8 @@ pub unsafe fn pagecache_truncate_node(idx: u16, new_size: u64) {
             if e.page > keep_page || (e.page == keep_page && tail == 0) {
                 e.flags |= PC_F_REMOVED;
                 e.flags &= !PC_F_DIRTY;
+                crate::frame::set_flags(e.pa, crate::frame::FLAG_REMOVED);
+                crate::frame::clear_flags(e.pa, crate::frame::FLAG_DIRTY);
                 PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
                 pc_put(i, e);
                 if e.refs == 0 {

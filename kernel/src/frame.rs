@@ -113,13 +113,28 @@ pub fn init() {
 
     // Bounded boot self-test; a failure is visible before Linux starts.
     if let Some(test_pa) = crate::pmm::alloc_zeroed_page() {
-        let ok = refs(test_pa) == 1
+        let refs_ok = refs(test_pa) == 1
             && ref_add(test_pa)
             && refs(test_pa) == 2
             && !ref_drop(test_pa)
             && refs(test_pa) == 1
             && ref_drop(test_pa)
             && refs(test_pa) == 1;
+        let owner_ok = set_owner(test_pa, 7, 3)
+            && owner(test_pa) == Some((7, 3))
+            && {
+                set_flags(test_pa, FLAG_CACHE | FLAG_DIRTY);
+                flags(test_pa) == (FLAG_CACHE | FLAG_DIRTY)
+            }
+            && {
+                clear_flags(test_pa, FLAG_CACHE | FLAG_DIRTY);
+                flags(test_pa) == 0
+            }
+            && {
+                clear_owner(test_pa);
+                owner(test_pa).is_none()
+            };
+        let ok = refs_ok && owner_ok;
         crate::pmm::free_page(test_pa);
         crate::sprintln!("frame: selftest {}", if ok { "ok" } else { "FAILED" });
     }
@@ -204,6 +219,29 @@ pub fn owner(pa: u64) -> Option<(u16, u16)> {
 pub fn clear_owner(pa: u64) {
     if let Some(pfn) = pfn_of(pa) {
         unsafe { meta(pfn) }.owner.store(0, Ordering::Release);
+    }
+}
+
+pub const FLAG_CACHE: u32 = 1 << 0;
+pub const FLAG_DIRTY: u32 = 1 << 1;
+pub const FLAG_REMOVED: u32 = 1 << 2;
+
+pub fn flags(pa: u64) -> u32 {
+    match pfn_of(pa) {
+        Some(pfn) => unsafe { meta(pfn) }.flags.load(Ordering::Acquire),
+        None => 0,
+    }
+}
+
+pub fn set_flags(pa: u64, bits: u32) {
+    if let Some(pfn) = pfn_of(pa) {
+        unsafe { meta(pfn) }.flags.fetch_or(bits, Ordering::AcqRel);
+    }
+}
+
+pub fn clear_flags(pa: u64, bits: u32) {
+    if let Some(pfn) = pfn_of(pa) {
+        unsafe { meta(pfn) }.flags.fetch_and(!bits, Ordering::AcqRel);
     }
 }
 

@@ -74,6 +74,37 @@ the direct VM gains are expected to be roughly 1.05–1.3×, not 2×.
 - Gate: dedicated reclaim/swap/THP tests plus the full suite; physical
   hardware/OOM claims only with measured evidence.
 
+## Phase 4 concrete interfaces
+
+- `FrameMeta.aux` is a bounded head index into a reverse-map side table.
+- Side table entry: `RmapEntry { frame: u32, pml4: u64, va: u64, next: u32,
+  flags: u16 }`; one table for user mappings, with a per-CPU free list and a
+  documented hard cap.  `next = RMAP_NONE` terminates a frame's list.
+- Hooks: `vmm::map_page`/`unmap_page` register/unregister USER leaves;
+  fork/COW register the new mapping and drop the old one; page-cache
+  invalidation/truncate calls `rmap_zap_frame(pa)` to clear PTEs.
+- Page-cache v2: the frame owner tag (slot+generation) is authoritative;
+  `PcEntry` keeps the file key but no longer owns a separate PA scan.  Dirty/
+  writeback/LRU state is mirrored in frame flags and the LRU side list.
+  `pc_find_pa` has no full-table fallback; the PA hint is only a debug aid.
+- Reclaim prerequisite: the LRU can find a clean frame, `rmap_zap_frame`
+  unmaps every user PTE, then the page is freed/written back.  No reclaim
+  claim until a truncate/reclaim probe proves the zaps.
+- Gate: page-cache eviction, truncate/unmap, fork/COW, `test-largefile`,
+  `test-fs`, `test-linux`, and a deliberate rmap-stress probe.
+
+## Phase 5 concrete prerequisites
+
+- Compound metadata: order/head/tail in `FrameMeta.flags`/side table; the
+  frame DB must describe a 2 MiB compound page as one record plus subpages.
+- PMD COW requires rmap entries that identify a PMD, not only a PTE; do not
+  enable it before the PTE rmap is leak-free.
+- Reclaim: anonymous LRU + file page-cache LRU, writeback bounded to a
+  dedicated worker/slot, OOM only after reclaim fails.  zram/disk swap uses
+  a bounded slot table and a block device with real flush barriers.
+- THP/PMD COW, reclaim and swap each get independent gates; a frame database
+  alone does not make them safe.
+
 ## Costs and traps
 
 - Metadata memory: 0.4–1.5% of RAM at 16/32/64 B entries; reserve at boot.
