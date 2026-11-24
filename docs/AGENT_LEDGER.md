@@ -388,6 +388,11 @@ failure; heavy gates must run with `TEST_TMPDIR=/tmp`. Registered poll sets
 were source-audited: pins are dropped on `close`, `dup2` replacement, explicit
 `pollset_free`, and address-space destruction, outside `POLLSET_LOCK`.
 
+Running in isolation: FFS2 commit-performance work (`/tmp/ferrum-ffs2-commit`,
+branch `ffs2-commit-perf`) targeting the per-commit derived-tree rebuild, and
+IPv4 fragmentation/reassembly (`/tmp/ferrum-ipv4-frag`, branch `ipv4-frag`).
+Neither is merged; both must return focused + regression evidence.
+
 Pending: the compositor-snapping gates, the merged ATA/ASLR/font G0 run,
 the current-main Firefox headless page gate, and a final serial G0 run
 (`verify`, `test`, `test-linux`, `test-threads`, `test-fs`, `test-ffs2`,
