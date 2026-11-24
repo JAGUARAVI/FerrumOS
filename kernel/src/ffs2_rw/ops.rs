@@ -818,7 +818,7 @@ impl Writer {
             .copy_from_slice(&inode.inline_data[..inode.inline_len as usize]);
         write_block(dev, block_no, &block).map_err(|_| WError::Io)?;
         let crc = crc32c_seeded(self.seed(), &block);
-        self.checksums.insert(block_no, crc);
+        self.set_checksum(block_no, crc);
         self.insert_new_extent(ino, 0, block_no, 1, 0, crc)?;
         {
             let inode = self.inodes.get_mut(&ino).ok_or(WError::Corrupt)?;
@@ -962,7 +962,7 @@ impl Writer {
             block[local_start..local_end].copy_from_slice(&data[src_start..src_end]);
             write_block(dev, physical[i], &block).map_err(|_| WError::Io)?;
             let crc = crc32c_seeded(seed, &block);
-            self.checksums.insert(physical[i], crc);
+            self.set_checksum(physical[i], crc);
             if i == 0 {
                 crc_first = crc;
             }
@@ -976,7 +976,7 @@ impl Writer {
             for j in 0..nblocks {
                 let start = data_off + j * BLOCK_SIZE;
                 let crc = crc32c_seeded(seed, &data[start..start + BLOCK_SIZE]);
-                self.checksums.insert(physical[base + j], crc);
+                self.set_checksum(physical[base + j], crc);
                 if base + j == 0 {
                     crc_first = crc;
                 }

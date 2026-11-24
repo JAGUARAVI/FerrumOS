@@ -1,0 +1,89 @@
+{
+  "tag": "ab-base-1",
+  "tsc_mhz": 2551.0,
+  "rows": [
+    {
+      "round": 0,
+      "row": "w4k",
+      "bytes": 4096,
+      "n": 24,
+      "total_cyc": 35598855730,
+      "per_cyc": 1483285655,
+      "med_cyc": 1397712104,
+      "max_cyc": 2741659160,
+      "med_ms": 547.9075280282242,
+      "commits": 26,
+      "commits_per_op": 1.0833333333333333,
+      "commit_ms_sum": 14755,
+      "commit_ms_per_op": 614.7916666666666,
+      "max_ms": 1068,
+      "last_meta": 145,
+      "last_freed": 145,
+      "free_delta": 24,
+      "wall_ms": 16898.69213104248,
+      "wall_ms_per_op": 704.11217212677
+    },
+    {
+      "round": 0,
+      "row": "w4kov",
+      "bytes": 4096,
+      "n": 24,
+      "total_cyc": 27484457850,
+      "per_cyc": 1145185743,
+      "med_cyc": 1075213744,
+      "max_cyc": 2425961634,
+      "med_ms": 421.48715954527637,
+      "commits": 25,
+      "commits_per_op": 1.0416666666666667,
+      "commit_ms_sum": 10526,
+      "commit_ms_per_op": 438.5833333333333,
+      "max_ms": 1068,
+      "last_meta": 145,
+      "last_freed": 146,
+      "free_delta": -16,
+      "wall_ms": 11851.768732070923,
+      "wall_ms_per_op": 493.82369716962177
+    },
+    {
+      "round": 0,
+      "row": "w4kfs",
+      "bytes": 4096,
+      "n": 12,
+      "total_cyc": 8381859724,
+      "per_cyc": 698488310,
+      "med_cyc": 703348308,
+      "max_cyc": 1078577776,
+      "med_ms": 275.7147424539396,
+      "commits": 13,
+      "commits_per_op": 1.0833333333333333,
+      "commit_ms_sum": 3434,
+      "commit_ms_per_op": 286.1666666666667,
+      "max_ms": 1068,
+      "last_meta": 145,
+      "last_freed": 145,
+      "free_delta": 4,
+      "wall_ms": 4198.481798171997,
+      "wall_ms_per_op": 349.87348318099976
+    }
+  ],
+  "notes": [
+    "pristine image: /tmp/ferrum-ffs2c-bench/ffs2-1536.img",
+    "working image: /dev/shm/ferrum-ffs2commit-work-y1m4bfz2/ffs2.img (1536 MiB)",
+    "tsc_mhz=2551.000",
+    "start gen=5 seq=4 free=294308 commits=0",
+    "end gen=69 seq=68 free=294296 commits=64 total_ms=28715 max_ms=1068 slow=54",
+    "host fsck: fsck.ffs2: clean"
+  ],
+  "failures": [
+    "w4k: commit rewrote 145 metadata blocks (bound 32); derived-tree incremental path-copy regressed",
+    "w4kov: commit rewrote 145 metadata blocks (bound 32); derived-tree incremental path-copy regressed",
+    "w4kfs: commit rewrote 145 metadata blocks (bound 32); derived-tree incremental path-copy regressed"
+  ],
+  "slow_commits": [
+    "w4k: +meta=145 -freed=145 free=294308 ms=712",
+    "w4k: +meta=143 -freed=143 free=294308 ms=328",
+    "w4k: +meta=145 -freed=145 free=294307 ms=314"
+  ],
+  "fs_mb": 1536,
+  "fill_mb": 384
+}

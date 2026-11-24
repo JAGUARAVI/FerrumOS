@@ -24,6 +24,7 @@ use ffs2_core::root::RootEntry;
 use ffs2_core::superblock::{FLAG_CLEAN, LOW_RESERVED_BLOCKS};
 
 use super::free_map::FreeSpaceMap;
+use super::ref_runs::RefcountRuns;
 use super::ring;
 use super::state::{StateOps, Writer};
 use super::tree::{self, Change, Item};
@@ -40,6 +41,12 @@ pub static COMMIT_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static COMMIT_TOTAL_MS: AtomicU64 = AtomicU64::new(0);
 pub static COMMIT_MAX_MS: AtomicU64 = AtomicU64::new(0);
 pub static SLOW_COMMIT_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Last commit's shape: newly allocated metadata blocks, deferred-free set
+/// size and generation.  The write-path benchmark reads these through
+/// `ffs2stat` so a commit can be compared by shape, not only by wall time.
+pub static LAST_META_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+pub static LAST_FREED_BLOCKS: AtomicU64 = AtomicU64::new(0);
+pub static LAST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CommitStats {
@@ -69,7 +76,12 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     }
     let generation = state.commit_generation()?;
     let seed = state.seed();
-    if state.final_free().range_count() > super::MAX_FREE_RANGES {
+    if state
+        .free
+        .merged_range_count(&state.pending_free)
+        .map_err(|_| WError::Corrupt)?
+        > super::MAX_FREE_RANGES
+    {
         return Err(WError::NoSpace);
     }
     let mut stats = CommitStats {
@@ -100,6 +112,8 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         let mut ops = StateOps {
             state,
             allocated: 0,
+            new_nodes: Vec::new(),
+            freed_nodes: Vec::new(),
         };
         let new_root = tree::apply_changes(dev, id, &root, &sorted, generation, seed, &mut ops)?;
         stats.meta_allocated += ops.allocated;
@@ -131,6 +145,8 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
                 let mut ops = StateOps {
                     state,
                     allocated: 0,
+                    new_nodes: Vec::new(),
+                    freed_nodes: Vec::new(),
                 };
                 let new_root = tree::apply_changes(
                     dev,
@@ -194,6 +210,8 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
                 let mut ops = StateOps {
                     state,
                     allocated: 0,
+                    new_nodes: Vec::new(),
+                    freed_nodes: Vec::new(),
                 };
                 let new_root =
                     tree::apply_changes(dev, TREE_SNAPSHOT, &root, &sorted, generation, seed, &mut ops)?;
@@ -230,52 +248,147 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
         state.tree_blocks.insert(TREE_SNAPSHOT, blocks);
     }
 
-    // 4. Free the old nodes of every tree rebuilt from scratch.
-    for id in [TREE_CHECKSUM, TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
+    // 4. Free the old nodes of every tree still rebuilt from scratch.  The
+    //    checksum tree is now path-copied, so its replaced nodes are freed by
+    //    `apply_changes` (through `StateOps::free_node`) instead.
+    for id in [TREE_FREE, TREE_REFCOUNT, TREE_ROOT] {
         let blocks = state.tree_blocks.get(&id).cloned().unwrap_or_default();
         for b in blocks {
             state.free_meta(b)?;
         }
     }
 
-    // 4. Rebuild the packed checksum tree from the live data checksums.
-    let cs_items = checksum_items(&state.checksums, state.backup_start())?;
-    let cs_nodes = tree::required_nodes(&cs_items)?;
-    let cs_blocks = state.alloc_meta(cs_nodes as u64)?;
-    stats.meta_allocated += cs_nodes as u64;
-    let cs_root = tree::build_tree(dev, TREE_CHECKSUM, &cs_items, &cs_blocks, generation, seed)?;
+    // 4b. Recompute the packed checksum item list for the dirty windows, then
+    //     either path-copy only the leaves whose key/value changed or rebuild
+    //     the tree from scratch for a large change.  A 1-byte write on a
+    //     99k-block volume changes one checksum window out of ~6k; rebuilding
+    //     the whole tree rewrote ~130 nodes (~520 KiB) and was the dominant
+    //     commit cost.  A large delete (whole file or snapshot GC) instead
+    //     takes the from-scratch path so the tree keeps its minimal shape.
+    let mut cs_items: Option<Vec<Item>> = None;
+    let mut cs_changes: Option<Vec<Change>> = None;
+    if state.checksum_canonical {
+        match local_checksum_update(state)? {
+            Some(changes) => cs_changes = Some(changes),
+            None => {
+                cs_items = Some(checksum_items(&state.checksums, state.backup_start())?);
+            }
+        }
+    } else {
+        // The mounted checksum tree was not the canonical greedy packing.
+        cs_items = Some(checksum_items(&state.checksums, state.backup_start())?);
+    }
+    let force_full = cs_items.is_some()
+        || cs_changes
+            .as_ref()
+            .map(|c| c.len() > CS_MAX_PATHCOPY_CHANGES)
+            .unwrap_or(false)
+        || (state.published_checksums.len() <= CS_COLLAPSE_AT_ITEMS
+            && state.roots.checksum.level > 0);
+    let cs_root = if force_full {
+        let items = match cs_items {
+            Some(items) => items,
+            // `local_checksum_update` already spliced the new canonical list
+            // into `published_checksums`; take it without a clone.
+            None => core::mem::take(&mut state.published_checksums),
+        };
+        if let Some(blocks) = state.tree_blocks.remove(&TREE_CHECKSUM) {
+            for b in blocks {
+                state.free_meta(b)?;
+            }
+        }
+        let nodes = tree::required_nodes(&items)?;
+        let blocks = state.alloc_meta(nodes as u64)?;
+        stats.meta_allocated += nodes as u64;
+        let root = tree::build_tree(dev, TREE_CHECKSUM, &items, &blocks, generation, seed)?;
+        state.tree_blocks.insert(TREE_CHECKSUM, blocks);
+        state.published_checksums = items;
+        state.checksum_canonical = true;
+        root
+    } else {
+        let changes = cs_changes.unwrap_or_default();
+        if changes.is_empty() {
+            state.roots.checksum
+        } else {
+            let old_root = state.roots.checksum;
+            let mut ops = StateOps {
+                state,
+                allocated: 0,
+                new_nodes: Vec::new(),
+                freed_nodes: Vec::new(),
+            };
+            let root = tree::apply_changes(
+                dev,
+                TREE_CHECKSUM,
+                &old_root,
+                &changes,
+                generation,
+                seed,
+                &mut ops,
+            )?;
+            stats.meta_allocated += ops.allocated;
+            let new_nodes = core::mem::take(&mut ops.new_nodes);
+            let freed_nodes = core::mem::take(&mut ops.freed_nodes);
+            drop(ops);
+            update_tree_blocks(state, TREE_CHECKSUM, &new_nodes, &freed_nodes);
+            root
+        }
+    };
+    state.roots.checksum = cs_root;
 
     // 5. Reserve the single root-tree node before the free tree.
     let root_block = state.alloc_meta_one()?;
     stats.meta_allocated += 1;
 
     // 6. Reserve refcount-tree and free-tree nodes as one coupled fixed point.
+    //    Each derived item list is rebuilt at most once per mutation revision
+    //    and then reused for both the node count and `build_tree`; the old
+    //    loop walked `refs` and cloned the merged free map two or three times
+    //    per iteration, and ran an extra post-loop pass.
     let mut ref_blocks: Vec<u64> = Vec::new();
     let mut free_blocks_vec: Vec<u64> = Vec::new();
+    let mut ref_items: Option<Vec<Item>> = None;
+    let mut ref_items_rev = u64::MAX;
+    let mut ref_nodes = 0usize;
+    let mut free_items: Option<Vec<Item>> = None;
+    let mut free_items_rev = u64::MAX;
+    let mut free_nodes = 0usize;
     let mut converged = false;
     for _ in 0..64 {
-        let ref_need = tree::required_nodes(&refcount_items(&state.refs))?;
-        if ref_need != ref_blocks.len() {
-            adjust_meta(state, &mut ref_blocks, ref_need, &mut stats)?;
+        if ref_items_rev != state.refs_rev {
+            let items = refcount_items(&state.ref_runs)?;
+            ref_nodes = tree::required_nodes(&items)?;
+            ref_items = Some(items);
+            ref_items_rev = state.refs_rev;
+        }
+        if ref_nodes != ref_blocks.len() {
+            adjust_meta(state, &mut ref_blocks, ref_nodes, &mut stats)?;
             continue;
         }
-        let free_need = tree::required_nodes(&state.final_free().items())?;
-        if free_need != free_blocks_vec.len() {
-            adjust_meta(state, &mut free_blocks_vec, free_need, &mut stats)?;
+        if free_items_rev != state.free_rev {
+            let items = state
+                .free
+                .merged_items(&state.pending_free)
+                .map_err(|_| WError::Corrupt)?;
+            free_nodes = tree::required_nodes(&items)?;
+            free_items = Some(items);
+            free_items_rev = state.free_rev;
+        }
+        if free_nodes != free_blocks_vec.len() {
+            adjust_meta(state, &mut free_blocks_vec, free_nodes, &mut stats)?;
             continue;
         }
-        let ref_again = tree::required_nodes(&refcount_items(&state.refs))?;
-        let free_again = tree::required_nodes(&state.final_free().items())?;
-        if ref_again == ref_blocks.len() && free_again == free_blocks_vec.len() {
-            converged = true;
-            break;
-        }
+        // Both caches were rebuilt after the last mutation that touched them
+        // and both counts match their reservations: this is the same fixed
+        // point the previous double re-check established.
+        converged = true;
+        break;
     }
     if !converged {
         return Err(WError::Corrupt);
     }
-    let free_items = state.final_free().items();
-    let ref_items = refcount_items(&state.refs);
+    let free_items = free_items.ok_or(WError::Corrupt)?;
+    let ref_items = ref_items.ok_or(WError::Corrupt)?;
     if tree::required_nodes(&free_items)? != free_blocks_vec.len()
         || tree::required_nodes(&ref_items)? != ref_blocks.len()
     {
@@ -381,7 +494,6 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     state.roots.refcount = ref_root;
     state.roots.checksum = cs_root;
     state.root = new_root;
-    state.tree_blocks.insert(TREE_CHECKSUM, cs_blocks);
     state.tree_blocks.insert(TREE_FREE, free_blocks_vec);
     state.tree_blocks.insert(TREE_REFCOUNT, ref_blocks);
     state.tree_blocks.insert(TREE_ROOT, alloc::vec![new_root.block]);
@@ -401,6 +513,9 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);
     COMMIT_TOTAL_MS.fetch_add(stats.latency_ms, Ordering::Relaxed);
     COMMIT_MAX_MS.fetch_max(stats.latency_ms, Ordering::Relaxed);
+    LAST_META_ALLOCATED.store(stats.meta_allocated, Ordering::Relaxed);
+    LAST_FREED_BLOCKS.store(stats.freed_blocks, Ordering::Relaxed);
+    LAST_GENERATION.store(stats.generation, Ordering::Relaxed);
     if stats.latency_ms >= SLOW_COMMIT_MS {
         // A slow commit is a stall worth reporting, but a desktop workload
         // (Firefox profile writes) can produce hundreds in a row.  Log the
@@ -441,18 +556,76 @@ fn adjust_meta(
     Ok(())
 }
 
+/// Keep the cached live-node list of a path-copied derived tree accurate.
+/// Replaced nodes are dropped from the live list (a snapshot-pinned one stays
+/// allocated but is no longer part of this tree), and newly written nodes are
+/// appended.
+fn update_tree_blocks(state: &mut Writer, id: u8, new_nodes: &[u64], freed: &[u64]) {
+    let Some(list) = state.tree_blocks.get_mut(&id) else {
+        return;
+    };
+    if !freed.is_empty() {
+        list.retain(|b| !freed.contains(b));
+    }
+    list.extend_from_slice(new_nodes);
+}
+
+/// Diff two canonical, `cmp_keys`-sorted item lists into a minimal change set.
+/// Equal keys with equal values produce no change, so an unchanged checksum
+/// window never rewrites its leaf.
+fn item_changes(tree_id: u8, old: &[Item], new: &[Item]) -> Vec<Change> {
+    let mut out = Vec::new();
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < old.len() && j < new.len() {
+        match cmp_keys(tree_id, &old[i].0, &new[j].0) {
+            core::cmp::Ordering::Less => {
+                out.push(Change::Del(old[i].0.clone()));
+                i += 1;
+            }
+            core::cmp::Ordering::Greater => {
+                out.push(Change::Put(new[j].0.clone(), new[j].1.clone()));
+                j += 1;
+            }
+            core::cmp::Ordering::Equal => {
+                if old[i].1 != new[j].1 {
+                    out.push(Change::Put(new[j].0.clone(), new[j].1.clone()));
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    while i < old.len() {
+        out.push(Change::Del(old[i].0.clone()));
+        i += 1;
+    }
+    while j < new.len() {
+        out.push(Change::Put(new[j].0.clone(), new[j].1.clone()));
+        j += 1;
+    }
+    out
+}
+
 pub fn checksum_items(
     checksums: &alloc::collections::BTreeMap<u64, u32>,
     backup_start: u64,
 ) -> WResult<Vec<Item>> {
-    let blocks: Vec<u64> = checksums.keys().copied().collect();
-    if blocks.is_empty() {
-        return Ok(Vec::new());
-    }
+    // Direct iteration over the sorted map: the old version first copied all
+    // ~99k keys into a `Vec<u64>` and then re-looked every block up with
+    // `checksums[&b]` (an O(log n) tree walk per block).
+    checksum_windows(checksums.iter(), backup_start)
+}
+
+/// Pack a sorted `(physical, crc)` stream into canonical checksum windows.
+/// `checksum_items` uses the whole map; the incremental commit path feeds a
+/// bounded `range(lo..hi)`.
+fn checksum_windows<'a, I>(iter: I, backup_start: u64) -> WResult<Vec<Item>>
+where
+    I: Iterator<Item = (&'a u64, &'a u32)>,
+{
     let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < blocks.len() {
-        let first = blocks[i];
+    let mut iter = iter.peekable();
+    while let Some((&first, &first_crc)) = iter.next() {
         let start = if first < LOW_RESERVED_BLOCKS {
             LOW_RESERVED_BLOCKS
         } else if first
@@ -469,15 +642,23 @@ pub fn checksum_items(
         }
         let mut crcs = [0u32; CHECKSUM_BLOCKS];
         let mut bitmap = 0u16;
-        while i < blocks.len() {
-            let b = blocks[i];
-            if b < start || b >= start + CHECKSUM_BLOCKS as u64 {
+        if first < start || first >= start + CHECKSUM_BLOCKS as u64 {
+            return Err(WError::Corrupt);
+        }
+        let bit = (first - start) as usize;
+        crcs[bit] = first_crc;
+        bitmap |= 1 << bit;
+        while let Some(&(&b, &crc)) = iter.peek() {
+            if b < start {
+                return Err(WError::Corrupt);
+            }
+            if b >= start + CHECKSUM_BLOCKS as u64 {
                 break;
             }
             let bit = (b - start) as usize;
-            crcs[bit] = checksums[&b];
+            crcs[bit] = crc;
             bitmap |= 1 << bit;
-            i += 1;
+            iter.next();
         }
         if bitmap == 0 {
             return Err(WError::Corrupt);
@@ -489,37 +670,176 @@ pub fn checksum_items(
         item.encode_value(&mut value)?;
         out.push((key[..kl].to_vec(), value[..item.value_len()].to_vec()));
     }
-    out.sort_by(|a, b| cmp_keys(TREE_CHECKSUM, &a.0, &b.0));
+    // Keys are emitted in ascending physical order, which is the canonical
+    // checksum-tree key order; no second sort is needed.
     Ok(out)
 }
 
-pub fn refcount_items(refs: &alloc::collections::BTreeMap<u64, u32>) -> Vec<Item> {
-    let mut out = Vec::new();
-    let mut iter = refs.iter().peekable();
-    while let Some((&start, &count)) = iter.next() {
-        let mut len = 1u64;
-        while let Some(&(&next, &next_count)) = iter.peek() {
-            if next == start + len && next_count == count && len < u32::MAX as u64 {
-                len += 1;
-                iter.next();
-            } else {
+/// Start block encoded in a checksum-tree item key.
+fn checksum_item_start(key: &[u8]) -> WResult<u64> {
+    Ok(ffs2_core::key::decode_checksum_key(key)?.0)
+}
+
+/// Number of dirty checksum blocks that still uses the local path.  Beyond
+/// this (a whole-file truncate or snapshot GC) a full canonical rebuild is
+/// both simpler and cheaper than tracking hundreds of separate clusters.
+const CS_LOCAL_MAX_DIRTY: usize = 512;
+const CS_LOCAL_MAX_CLUSTERS: usize = 32;
+/// Above this many Del/Put changes a from-scratch canonical build is cheaper
+/// than path-copying (and guarantees the minimal tree shape; a path-copied
+/// tree can keep an internal level after most of its leaves were deleted).
+const CS_MAX_PATHCOPY_CHANGES: usize = 64;
+/// A near-empty tree should never stay taller than a single leaf.
+const CS_COLLAPSE_AT_ITEMS: usize = 64;
+/// Dirty blocks closer than this many blocks belong to one recompute cluster.
+const CS_LOCAL_CLUSTER_GAP: u64 = 64;
+
+/// First index whose checksum window starts at or after `block`.
+fn first_index_ge(items: &[Item], block: u64) -> WResult<Option<usize>> {
+    let mut left = 0usize;
+    let mut right = items.len();
+    while left < right {
+        let mid = left + (right - left) / 2;
+        if checksum_item_start(&items[mid].0)? < block {
+            left = mid + 1;
+        } else {
+            right = mid;
+        }
+    }
+    Ok(if left < items.len() { Some(left) } else { None })
+}
+
+/// First published window start at or after `block`.
+fn first_start_ge(items: &[Item], block: u64) -> WResult<Option<u64>> {
+    match first_index_ge(items, block)? {
+        Some(i) => Ok(Some(checksum_item_start(&items[i].0)?)),
+        None => Ok(None),
+    }
+}
+
+/// Latest published window start at or before `block`.
+fn last_start_le(items: &[Item], block: u64) -> WResult<Option<u64>> {
+    let next = block.checked_add(1);
+    let idx = match next {
+        Some(n) => first_index_ge(items, n)?.unwrap_or(items.len()),
+        None => items.len(),
+    };
+    if idx == 0 {
+        return Ok(None);
+    }
+    Ok(Some(checksum_item_start(&items[idx - 1].0)?))
+}
+
+/// Recompute only the checksum windows touched by `state.dirty_checksums`.
+///
+/// A window `[start, start+16)` can only change if it contains a dirty block
+/// or if a dirty block creates/shifts a window within 16 blocks.  Dirty blocks
+/// are clustered; each cluster boundary is snapped to an existing published
+/// window start, so the local packing is identical to the global packing:
+/// a window starting before `lo` can never reach a block at or after `lo`.
+/// The published item vector is spliced in place (no per-item clones) and the
+/// returned changes are the minimal Del/Put set for `apply_changes`.
+///
+/// Returns `None` when the dirty set is too large or too scattered, in which
+/// case the caller does the full canonical rebuild.
+fn local_checksum_update(state: &mut Writer) -> WResult<Option<Vec<Change>>> {
+    let dirty = &state.dirty_checksums;
+    if dirty.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if dirty.len() > CS_LOCAL_MAX_DIRTY {
+        return Ok(None);
+    }
+    let backup_start = state.backup_start();
+
+    // Cluster the dirty blocks.
+    let mut clusters: Vec<(u64, u64)> = Vec::new();
+    let mut iter = dirty.iter().copied().peekable();
+    while let Some(b) = iter.next() {
+        let mut hi = b;
+        while let Some(&next) = iter.peek() {
+            if next > hi.saturating_add(CS_LOCAL_CLUSTER_GAP) {
                 break;
             }
+            hi = next;
+            iter.next();
         }
+        clusters.push((b, hi));
+        if clusters.len() > CS_LOCAL_MAX_CLUSTERS {
+            return Ok(None);
+        }
+    }
+
+    // Map each cluster to a safe [lo, hi) recompute interval snapped to
+    // published window starts, then merge intervals that touch.  Published
+    // starts can be sparse (large free runs), so two clusters that are far
+    // apart in block numbers can still select overlapping published ranges.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &(cmin, cmax) in &clusters {
+        // `lo`: the published window containing cmin, or the preceding one
+        // when cmin falls in a gap.  Any window starting before `lo` ends at
+        // or before it, so blocks at/after `lo` cannot belong to it.
+        let lo = match last_start_le(&state.published_checksums, cmin)? {
+            Some(s) => s,
+            None => LOW_RESERVED_BLOCKS,
+        };
+        // `hi`: first published window start at or after cmax+32.  A window
+        // created by the dirty block ends by cmax+16, so nothing at/after
+        // `hi` can change.
+        let want_hi = cmax.saturating_add(2 * CHECKSUM_BLOCKS as u64);
+        let hi = match first_start_ge(&state.published_checksums, want_hi)? {
+            Some(s) => s,
+            None => backup_start,
+        };
+        if hi <= lo {
+            return Ok(None);
+        }
+        match ranges.last_mut() {
+            Some((_plo, phi)) if lo <= *phi => {
+                *phi = (*phi).max(hi);
+            }
+            _ => ranges.push((lo, hi)),
+        }
+    }
+
+    let mut changes: Vec<Change> = Vec::new();
+    // Process from the end so earlier indices stay valid for the splice.
+    for &(lo, hi) in ranges.iter().rev() {
+        let a = first_index_ge(&state.published_checksums, lo)?.unwrap_or(0);
+        let b = first_index_ge(&state.published_checksums, hi)?
+            .unwrap_or(state.published_checksums.len());
+        if a > b {
+            return Ok(None);
+        }
+        let new_items = checksum_windows(state.checksums.range(lo..hi), backup_start)?;
+        // A window produced here must not start before the boundary.
+        if let Some(first) = new_items.first() {
+            if checksum_item_start(&first.0)? < lo {
+                return Ok(None);
+            }
+        }
+        changes.extend(item_changes(
+            TREE_CHECKSUM,
+            &state.published_checksums[a..b],
+            &new_items,
+        ));
+        state.published_checksums.splice(a..b, new_items);
+    }
+    changes.sort_by(|x, y| cmp_keys(TREE_CHECKSUM, x.key(), y.key()));
+    Ok(Some(changes))
+}
+
+pub fn refcount_items(runs: &RefcountRuns) -> WResult<Vec<Item>> {
+    let mut out = Vec::with_capacity(runs.run_count());
+    for (start, len, count) in runs.runs() {
         let mut key = [0u8; ffs2_core::key::MAX_KEY_LEN];
-        let kl = match make_refcount_key(start, len as u32, &mut key) {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        let rc = match Refcount::new(start, len as u32, count) {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
+        let kl = make_refcount_key(start, len, &mut key)?;
+        let rc = Refcount::new(start, len, count)?;
         let mut value = [0u8; ffs2_core::refcount::REFCOUNT_VALUE_SIZE];
         rc.encode_value(&mut value);
         out.push((key[..kl].to_vec(), value.to_vec()));
     }
-    out
+    Ok(out)
 }
 
 pub fn block_bytes() -> u64 {

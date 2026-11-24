@@ -37,7 +37,8 @@ use ffs2_core::superblock::{
 use ffs2_core::volume::TreeRoots;
 
 use super::free_map::{AllocPolicy, FreeSpaceMap};
-use super::tree::{self, Change, TreeOps};
+use super::ref_runs::RefcountRuns;
+use super::tree::{self, Change, Item, TreeOps};
 use super::{
     metadata_reserve, WError, WResult, MAX_CHECKSUM_BLOCKS, MAX_DIRENTS, MAX_EXTENTS,
     MAX_FREE_RANGES, MAX_INODES, MAX_REFCOUNT_BLOCKS, MAX_TREE_NODES, MAX_XATTRS,
@@ -103,7 +104,14 @@ pub struct Writer {
     /// Blocks freed by this transaction; not allocatable until commit lands.
     pub pending_free: FreeSpaceMap,
     pub refs: BTreeMap<u64, u32>,
+    /// Coalesced runs derived from `refs`; kept in sync by
+    /// [`Writer::refs_inc`]/[`Writer::refs_dec`].
+    pub ref_runs: RefcountRuns,
     pub checksums: BTreeMap<u64, u32>,
+    /// Data blocks whose checksum entry changed since the last published
+    /// commit.  The commit path recomputes only the packed windows that
+    /// contain them instead of walking every checksum in the volume.
+    pub dirty_checksums: BTreeSet<u64>,
     pub free_inodes: BTreeSet<u64>,
     pub max_ino: u64,
     pub dirty_inodes: BTreeSet<u64>,
@@ -121,6 +129,21 @@ pub struct Writer {
     pub pinned_written: BTreeSet<u64>,
     pub tree_blocks: BTreeMap<u8, Vec<u64>>,
     pub metadata_reserve: u64,
+    /// Canonical on-disk item list of the published checksum tree.  Commits
+    /// diff the live checksums against this list and path-copy only the
+    /// changed windows instead of rebuilding all ~130 nodes.
+    pub published_checksums: Vec<Item>,
+    /// True when `published_checksums` is already the canonical greedy packed
+    /// window list.  A non-canonical image (for example two items covering the
+    /// same 16-block window with disjoint bitmaps) still mounts, but its first
+    /// commit takes the full canonical rebuild before the incremental path is
+    /// enabled.
+    pub checksum_canonical: bool,
+    /// Monotonic revisions for the two inputs of the derived free/refcount
+    /// tree fixed point.  `commit` caches each item list by revision so one
+    /// commit does not walk the same map several times per loop iteration.
+    pub refs_rev: u64,
+    pub free_rev: u64,
 }
 
 fn cap(count: usize, max: usize) -> WResult<()> {
@@ -296,6 +319,10 @@ impl Writer {
         })?;
 
         let mut checksums: BTreeMap<u64, u32> = BTreeMap::new();
+        // The exact published item list is captured here (the tree walk below
+        // already decodes every item) so a later commit can diff against it
+        // and path-copy only changed windows.
+        let mut published_checksums: Vec<Item> = Vec::new();
         btree::iterate(
             dev,
             TREE_CHECKSUM,
@@ -304,6 +331,7 @@ impl Writer {
             &mut |key, value| {
                 let (physical, _count, _bitmap) = decode_checksum_key(key)?;
                 let item = ChecksumItem::decode(key, value)?;
+                published_checksums.push((key.to_vec(), value.to_vec()));
                 let window_end = physical
                     .checked_add(CHECKSUM_BLOCKS as u64)
                     .ok_or(ffs2_core::Error::Corrupt("checksum window"))?;
@@ -439,6 +467,14 @@ impl Writer {
         }
 
         let max_ino = inodes.keys().next_back().copied().unwrap_or(0);
+        let ref_runs = RefcountRuns::from_refs(refs.iter().map(|(&b, &c)| (b, c)));
+        // Confirm the captured item list is in canonical greedy-window order.
+        // Normal host/kernel images always are; a hand-edited image can still
+        // mount, and its first commit then takes the full rebuild path.
+        let checksum_canonical =
+            super::commit::checksum_items(&checksums, backup_start)
+                .map(|items| items == published_checksums)
+                .unwrap_or(false);
         let mut w = Writer {
             sb,
             roots,
@@ -450,7 +486,9 @@ impl Writer {
             free,
             pending_free: FreeSpaceMap::new(),
             refs,
+            ref_runs,
             checksums,
+            dirty_checksums: BTreeSet::new(),
             free_inodes: BTreeSet::new(),
             max_ino,
             dirty_inodes: BTreeSet::new(),
@@ -465,6 +503,10 @@ impl Writer {
             pinned_written,
             tree_blocks,
             metadata_reserve: metadata_reserve(sb.total_blocks),
+            published_checksums,
+            checksum_canonical,
+            refs_rev: 1,
+            free_rev: 1,
         };
         w.validate_semantics(backup_start)?;
         Ok(w)
@@ -677,6 +719,7 @@ impl Writer {
             + self.dirty_dirs.len()
             + self.dirty_xattrs.len()
             + self.dirty_snapshots.len()
+            + self.dirty_checksums.len()
     }
 
     pub fn validate_light(&self) -> WResult<()> {
@@ -686,6 +729,11 @@ impl Writer {
         }
         self.free.check()?;
         self.pending_free.check()?;
+        // Cheap aggregate check that the derived run index stays in sync with
+        // the per-block refcount map after every mutation.
+        if self.ref_runs.block_count() != self.refs.len() as u64 {
+            return Err(WError::Corrupt);
+        }
         for (_, inode) in &self.inodes {
             if inode.nlink == 0 {
                 return Err(WError::Corrupt);
@@ -718,11 +766,15 @@ impl Writer {
         if self.refs.len() > MAX_REFCOUNT_BLOCKS {
             return Err(WError::Unsupported);
         }
+        if !self.ref_runs.inc(block) {
+            return Err(WError::Corrupt);
+        }
+        self.refs_rev = self.refs_rev.wrapping_add(1);
         Ok(())
     }
 
     pub fn refs_dec(&mut self, block: u64) -> WResult<u32> {
-        match self.refs.get_mut(&block) {
+        let out = match self.refs.get_mut(&block) {
             Some(count) if *count > 1 => {
                 *count -= 1;
                 Ok(*count)
@@ -732,11 +784,55 @@ impl Writer {
                 Ok(0)
             }
             None => Err(WError::Corrupt),
+        };
+        match out {
+            Ok(count) => {
+                match self.ref_runs.dec(block) {
+                    Some(run_count) if run_count == count => {}
+                    _ => return Err(WError::Corrupt),
+                }
+                self.refs_rev = self.refs_rev.wrapping_add(1);
+                Ok(count)
+            }
+            Err(e) => Err(e),
         }
+    }
+
+    /// Increment a fresh contiguous range (a new allocation).  Every block in
+    /// `start..start+n` must be absent from `refs`; the free map guarantees
+    /// that.  The run index is updated once for the whole range, so a 64 KiB
+    /// data extent or a metadata reservation does not pay one run-tree update
+    /// per block.
+    pub fn refs_inc_run(&mut self, start: u64, n: u64) -> WResult<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        let end = start.checked_add(n).ok_or(WError::Corrupt)?;
+        if start < LOW_RESERVED_BLOCKS || end > self.backup_start() {
+            return Err(WError::Corrupt);
+        }
+        if n > u32::MAX as u64 {
+            return Err(WError::Unsupported);
+        }
+        for b in start..end {
+            if self.refs.contains_key(&b) {
+                return Err(WError::Corrupt);
+            }
+            self.refs.insert(b, 1);
+            if self.refs.len() > MAX_REFCOUNT_BLOCKS {
+                return Err(WError::Unsupported);
+            }
+        }
+        if !self.ref_runs.inc_run(start, n as u32) {
+            return Err(WError::Corrupt);
+        }
+        self.refs_rev = self.refs_rev.wrapping_add(1);
+        Ok(())
     }
 
     pub fn alloc_meta_one(&mut self) -> WResult<u64> {
         let block = self.free.alloc_run(1, AllocPolicy::BestFit)?;
+        self.free_rev = self.free_rev.wrapping_add(1);
         self.refs_inc(block)?;
         Ok(block)
     }
@@ -750,14 +846,10 @@ impl Writer {
         }
         let mut out = Vec::with_capacity(n as usize);
         if let Ok(start) = self.free.alloc_run(n, AllocPolicy::BestFit) {
+            self.free_rev = self.free_rev.wrapping_add(1);
+            self.refs_inc_run(start, n)?;
             for i in 0..n {
-                if self.refs.contains_key(&(start + i)) {
-                    return Err(WError::Corrupt);
-                }
                 out.push(start + i);
-            }
-            for &b in &out {
-                self.refs_inc(b)?;
             }
             return Ok(out);
         }
@@ -776,6 +868,7 @@ impl Writer {
             return Err(WError::Corrupt);
         }
         self.free.free_one(block);
+        self.free_rev = self.free_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -790,6 +883,7 @@ impl Writer {
             return Err(WError::Corrupt);
         }
         self.pending_free.free_one(block);
+        self.free_rev = self.free_rev.wrapping_add(1);
         Ok(())
     }
 
@@ -799,17 +893,26 @@ impl Writer {
         }
         let count = self.refs_dec(block)?;
         if count == 0 {
-            self.checksums.remove(&block);
+            if self.checksums.remove(&block).is_some() {
+                self.dirty_checksums.insert(block);
+            }
             self.pending_free.free_one(block);
+            self.free_rev = self.free_rev.wrapping_add(1);
         }
         Ok(())
     }
 
+    /// Update the checksum of one written data block.  The block joins the
+    /// dirty set so the commit can recompute just its packed window.
+    pub fn set_checksum(&mut self, block: u64, crc: u32) {
+        self.checksums.insert(block, crc);
+        self.dirty_checksums.insert(block);
+    }
+
     pub fn alloc_data_run(&mut self, n: u64) -> WResult<u64> {
         let start = self.free.alloc_run(n, AllocPolicy::BestFit)?;
-        for i in 0..n {
-            self.refs_inc(start + i)?;
-        }
+        self.free_rev = self.free_rev.wrapping_add(1);
+        self.refs_inc_run(start, n)?;
         Ok(start)
     }
 
@@ -928,6 +1031,7 @@ impl Writer {
         self.dirty_dirs.clear();
         self.dirty_xattrs.clear();
         self.dirty_snapshots.clear();
+        self.dirty_checksums.clear();
     }
 
     pub fn extents_for(&self, ino: u64) -> Vec<(u64, Extent)> {
@@ -967,16 +1071,23 @@ pub fn file_blocks(size: u64) -> u64 {
 pub struct StateOps<'a> {
     pub state: &'a mut Writer,
     pub allocated: u64,
+    /// Blocks written by this path copy, and replaced blocks handed to the
+    /// deferred free.  The caller uses these to keep `tree_blocks` accurate
+    /// for an incrementally updated tree.
+    pub new_nodes: Vec<u64>,
+    pub freed_nodes: Vec<u64>,
 }
 
 impl<'a> TreeOps for StateOps<'a> {
     fn alloc_node(&mut self) -> WResult<u64> {
         let b = self.state.alloc_meta_one()?;
         self.allocated += 1;
+        self.new_nodes.push(b);
         Ok(b)
     }
 
     fn free_node(&mut self, block: u64) -> WResult<()> {
+        self.freed_nodes.push(block);
         self.state.free_meta(block)
     }
 }
