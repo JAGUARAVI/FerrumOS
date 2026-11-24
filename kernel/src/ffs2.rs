@@ -301,6 +301,10 @@ impl Entry {
 
 struct Cache {
     ino: u64,
+    /// The inode record this cache was built from.  `read_at` is called once
+    /// per 4 KiB page by the VFS page cache; re-walking the inode B-tree on
+    /// every page was a large read amplification on a 1.5 GiB volume.
+    inode: Inode,
     extents: Vec<(u64, Extent)>,
     /// `(physical block, CRC32C)` for data blocks covered by this file's
     /// written extents.  Sorted by physical block.
@@ -534,6 +538,9 @@ impl Fs2 {
             return Err(Error::Io);
         }
         let mut w = self.writer.take().ok_or(Error::ReadOnly)?;
+        // A mutation attempt invalidates the read-side inode/extent cache even
+        // if the commit later fails; a failed transaction publishes nothing.
+        self.cache = None;
         match f(&mut w, &mut self.dev) {
             Ok(value) => match ffs2_rw::commit::commit(&mut self.dev, &mut w) {
                 Ok(_stats) => {
@@ -1264,7 +1271,10 @@ impl Fs2 {
     }
 
     pub fn read_at(&mut self, ino: u64, offset: u64, out: &mut [u8]) -> Result<usize, Error> {
-        let inode = self.get_inode(ino)?;
+        let inode = match self.cache.as_ref().filter(|c| c.ino == ino) {
+            Some(c) => c.inode,
+            None => self.get_inode(ino)?,
+        };
         if inode.is_dir() {
             return Err(Error::IsDirectory);
         }
@@ -1376,6 +1386,7 @@ impl Fs2 {
         }
         Ok(Cache {
             ino,
+            inode: *inode,
             extents,
             checksums,
         })
