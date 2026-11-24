@@ -23,9 +23,9 @@ mod sys;
 mod wire;
 
 mod font {
-    // 8x16 VGA console font table generated from default8x16.psfu
-    // (GPL-2.0-or-later data), the same in-tree font already embedded by the
-    // kernel console and user/browser.  No new font is fetched at build time.
+    // Spleen 8x16 CP437 table (BSD-2-Clause), the same in-tree font embedded
+    // by the kernel console and user/browser.  No font is fetched at build
+    // time; scalable GTK/Firefox fonts live in system/fonts.
     include!("../../kernel/src/font.rs");
 }
 

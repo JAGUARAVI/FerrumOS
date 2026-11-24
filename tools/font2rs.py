@@ -46,21 +46,14 @@ GLYPH_COUNT = 256
 FONT_HEIGHT = 16
 FONT_WIDTH = 8
 
-# License notes for fonts that are commonly installed with kbd/terminus-font.
-# The note is informational only; `--license` overrides it and unknown fonts
-# get an explicit "verify" marker rather than a guessed license.
+# License notes for the vendored console font.  The note is informational
+# only; `--license` overrides it and unknown fonts get an explicit "verify"
+# marker rather than a guessed license.
 _LICENSE_NOTES = {
     "spleen-8x16-ibm-437.bdf": "Spleen 8x16 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
     "spleen-12x24-ibm-437.bdf": "Spleen 12x24 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
     "spleen-16x32-ibm-437.bdf": "Spleen 16x32 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
     "spleen-32x64-ibm-437.bdf": "Spleen 32x64 IBM CP437 (C) 2018-2026 Frederic Cambus, BSD-2-Clause",
-    "default8x16.psfu": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
-    "default8x16.psf": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
-    "default8x16": "kbd default 8x16 VGA console font, GPL-2.0-or-later",
-    "lat2-terminus16.psfu": "Terminus Font 4.20 (C) 2006 Dimitar Toshkov Zhekov, GPL-2.0-or-later",
-    "lat2-terminus16.psf": "Terminus Font 4.20 (C) 2006 Dimitar Toshkov Zhekov, GPL-2.0-or-later",
-    "lat2-terminus16": "Terminus Font 4.20 (C) 2006 Dimitar Toshkov Zhekov, GPL-2.0-or-later",
-    "ter-v16n.psf": "Terminus Font 4.20 (C) 2006 Dimitar Toshkov Zhekov, GPL-2.0-or-later",
 }
 
 DEFAULT_FONT_CANDIDATES = (

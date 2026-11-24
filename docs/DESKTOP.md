@@ -140,10 +140,11 @@ The toolkit is deliberately explicit rather than a generic widget framework.
   every write is clipped and bounds-checked.  An ARGB canvas forces palette
   colours opaque while preserving explicit shadow/backdrop alpha.
 
-Text uses the in-tree 8x16 VGA console font table
-(`kernel/src/font.rs`, generated from `default8x16.psfu`, GPL-2.0-or-later
-data) that the kernel console and browser already embed.  No font file or
-network resource is fetched at build time.
+Text uses the in-tree Spleen 8x16 CP437 table
+(`kernel/src/font.rs`, BSD-2-Clause), shared with the kernel console and the
+native browser.  GTK/Firefox use the separate DejaVu/Noto/Droid fontconfig
+collection staged under `/disk/fonts`.  The native toolkit does not fetch a
+font file or network resource at build time.
 
 ## Compositor policy added for the desktop
 
