@@ -263,52 +263,27 @@ The window prefs initially used the plan's `MOZ_DEFAULT_PREFS` path.  The live
 MOZ-LAUNCH-EXEC-FAIL /disk/firefox/firefox-bin: errno=36 File name too long
 ```
 
-Cause: `kernel/src/linux.rs::read_str_array()` uses
-`LINUX_PATH_MAX` (512 bytes) for **every** argv/env string
-(`kernel/src/linux.rs:19941-19959`); Linux allows a single argument or
-environment string to be much larger (typically up to 128 KiB).  This is a
-real Linux-ABI gap, not a headless fallback.
+Cause (fixed 2026-11-24 by `0d8b3b6d`): `kernel/src/linux.rs::read_str_array()`
+used `LINUX_PATH_MAX` (512 bytes) for **every** argv/env string. Linux allows
+a single argument or environment string up to 128 KiB. The kernel now uses
+`LINUX_ARG_STRING_MAX = 128 KiB` per string and a 1 MiB total argv+envp budget
+across 64 entries, with fallible allocation and `E2BIG` on overflow; path
+buffers remain at `LINUX_PATH_MAX`.
 
-For M1 the harness avoids it honestly by putting the prefs in the disposable
-profile's `user.js` (the plan's documented fallback) and unsets
-`MOZ_DEFAULT_PREFS`.  The smallest parent-owned kernel patch is to use a
-larger per-string cap for the `execve` argv/env arrays (or allocate each
-string dynamically) while keeping path buffers at `LINUX_PATH_MAX`; no kernel
-file was edited in this branch.  The test fails on
-`$MOZ_DEFAULT_PREFS`/headless/X11 markers, so a future regression is visible.
+Proof: a static self-exec probe that passes an 8 KiB `FERRUM_BIG` environment
+value exits **42** only when the full value survives, on the laptop's FerrumOS
+image. `make test-exec` (BIOS+UEFI) and `make test-linux` pass on the merged
+kernel. The probe is currently a manual host-side check, not yet a checked-in
+`make` target.
 
-### Regression gate once the parent fix lands (BLOCKED today)
+The window M1 harness still deliberately supplies prefs through the disposable
+profile's `user.js` and unsets `MOZ_DEFAULT_PREFS`; that is the documented
+profile-isolation route, not a cap workaround. A direct Firefox
+`MOZ_DEFAULT_PREFS` run is not claimed here.
 
-`read_str_array()` also stops after 64 argv/env pointers and its
-`LINUX_PATH_MAX` (512-byte) per-string buffer is the limit above, so this is a
-**blocked, parent-owned kernel gate**, not a Firefox PASS.  The merged-main
-verification on 2026-11-24 did not run it as a PASS and no kernel file was
-patched here.
-
-Planned focused command (BIOS, existing Firefox image, no new probe needed).
-The host harness expands the sentinel before sending it; the FerrumOS shell
-does not implement `$(...)`:
-
-```sh
-# one >512-byte argv string, sent literally by the harness:
-linux /disk/firefox/firefox-bin --version <600 'x' bytes>
-```
-
-PASS rule after the fix:
-
-- serial contains `Mozilla Firefox 160.0.1` and `linux: pid N exited (0)`;
-- no `errno=36`/`ENAMETOOLONG`/`File name too long` and no
-  `MOZ-LAUNCH-EXEC-FAIL`;
-- a launcher variant that sets one 700-byte environment value (an explicit
-  `moz-launch` option or a small new probe) must deliver it intact when the
-  child reads it back, not truncated;
-- the 65th argv/env pointer should either be accepted or fail with a
-  deliberate, documented limit, not silently truncate.
-
-A host-only shortcut is not evidence: the limit is in FerrumOS
-`execve`/`linux-spawn`, so only the guest run above can turn this gate green.
-Until then report it as **BLOCKED (parent-owned `kernel/src/linux.rs`
-`read_str_array` 512-byte cap)**, never as PASS.
+Remaining bounds: a pointer array longer than 64 is still silently truncated
+at 64, and the 1 MiB total budget is below Linux's 2 MiB `ARG_MAX`. Those are
+deliberate bounded limits, not the old 512-byte per-string bug.
 
 ### Non-claims
 

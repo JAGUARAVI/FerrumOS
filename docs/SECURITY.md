@@ -118,18 +118,23 @@ Evidence: `kernel/src/fdtable.rs`, `kernel/src/vfs.rs`, `kernel/src/syscall.rs`
 
 The users/permissions M1 (native `Principal`/`Authority`, setuid exec, local
 shadow/login/su/passwd and audit identity) is designed and in progress but is
-**not merged here**. The live `auth-core`, `auth-user` and `auth-vfs`
-worktrees contain uncommitted work and were left untouched. The planned merge
-order is: credential/authority/session/audit core (no behavior change), then
-VFS `AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl, then
+**not merged here**. The isolated `auth-core` branch (`d40cbf43`, native
+credentials/authorities/session/audit and syscalls 83-86), `auth-user` branch
+(`49e17cb4`, Argon2id/PHC/shadow/PAM-shaped primitives) and the in-progress
+`auth-vfs` branch are not on main. The planned merge order is:
+credential/authority/session/audit core (no behavior change), then VFS
+`AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl, then
 native syscalls 83-86 and userlib, then `/etc`/shadow userland, then docs.
 Conflict points the integration owner must resolve explicitly:
 
-- `kernel/src/sched.rs` `Task` layout: auth adds credential/authority/session
-  references; native fork/thread and dynamic-link agents also extend `Task`.
+- `kernel/src/sched.rs` `Task` layout: `auth-core` uses side tables keyed by
+  `(tgid, group_gen)` and does not extend `Task`; native fork/thread and
+  dynamic-link agents may still extend it, so the integration must choose one
+  ownership model.
 - `kernel/src/linux.rs` exec/argv/env/auxv: auth makes `AT_UID`/`AT_EUID`/
-  `AT_GID`/`AT_EGID`/`AT_SECURE` real and adds the setuid transition; the
-  parent-owned `read_str_array()` 512-byte argv/env cap is a separate fix.
+  `AT_GID`/`AT_EGID`/`AT_SECURE` real and adds the setuid transition. The old
+  `read_str_array()` 512-byte cap was fixed by `0d8b3b6d` (128 KiB per string,
+  1 MiB total); auth must preserve that bound.
 - `kernel/src/vfs.rs` and `kernel/src/mount.rs`: auth adds `AuthView`, ACL
   inheritance and ro/nosuid/noexec; filesystem/ACL work also edits these.
 - `kernel/src/fdtable.rs`: per-open state already carries the DRM client token
