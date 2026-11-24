@@ -460,12 +460,13 @@ Evidence (2026-11-22, TCG, no KVM):
 * Host writer suite: `cargo test` 22/22 and `tests/ffs2/test_write.py`
   18/18 checks, including the new short-aligned partial-block regression.
   The wider host suite is core 25/25, crashdev 5/5, read-only Python 21/21.
-* Write-path performance (`tests/fs/ffs2_perf_test.py`, TCG, interleaved A/B
-  on the same FFS2 image): removing the per-write cache flush and the
-  per-commit serial line made a 1-byte write (one metadata commit) 2.5x and a
-  64 KiB single-transaction write 1.4x faster by median over three interleaved
-  rounds; a native 64 KiB write (still 32 chunk commits) went from 84.5G to
-  30.3G guest rdtsc cycles (2.8x).  See `docs/PERFORMANCE.md`.
+* Write-path performance (`tests/fs/ffs2_perf_test.py`, TCG, fresh 96 MiB
+  fixture, idle host): removing the per-write cache flush and the per-commit
+  serial line took a 1-byte write (one metadata commit) from 65.5 ms to
+  17.7 ms (4.9x), a 2048-byte write from 51.5 ms to 16.4 ms (3.2x), a 64 KiB
+  single-transaction write from 74.3 ms to 42.4 ms (1.9x), and a native 64 KiB
+  write (still 32 chunk commits) from 1887 ms to 427 ms (4.5x).  See
+  `docs/PERFORMANCE.md` for the commands and the loaded-host numbers.
 * Kernel bounds: `__kernel_start = 0x01000000`, `__kernel_end = 0x011b2000`,
   `__stack_top = 0x01232000` (2.20 MiB above the base, far below the 64 MiB
   image+stack bound; `kernel.bin` 1,619,408 bytes).

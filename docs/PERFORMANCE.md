@@ -602,31 +602,47 @@ overhead on top of an already PIO-bound path.
 ### Before/after
 
 Workloads: `w1` = one `write(2)` of 1 byte (the inode is inline, so this is a
-pure metadata commit), `w64k` = one `write(2)` of 64 KiB (one transaction, 16
-data blocks), `nw64k` = one **native** `write(2)` of 64 KiB, which the native
+pure metadata commit), `w2k` = one `write(2)` of 2048 bytes (one commit, one
+data block), `w64k` = one `write(2)` of 64 KiB (one transaction, 16 data
+blocks), `nw64k` = one **native** `write(2)` of 64 KiB, which the native
 dispatch copies in 2048-byte chunks (32 transactions).
 
-Three interleaved rounds on the same two prebuilt disk images (baseline
-`e86a641f` vs this work), guest rdtsc cycles per operation:
+The pair below is a fresh build of each kernel on an idle host (load 1.2),
+same 96 MiB FFS2 fixture, same probes, run back to back:
 
-| row | baseline (3 rounds) | after (3 rounds) | median ratio |
-|---|---|---|---|
-| `w1` (1 commit) | 3183M, 2725M, 2328M (median 2725M) | 728M, 1728M, 1077M (median 1077M) | **2.53x faster** |
-| `w64k` (1 commit) | 2204M, 3990M, 2500M (median 2500M) | 1780M, 3358M, 1720M (median 1780M) | **1.40x faster** |
+| row | commits/op | baseline `e86a641f` | this work | speed-up |
+|---|---|---|---|---|
+| `w1` (1 B) | 1.04 | 105.1M cyc, 65.5 ms | 21.6M cyc, 17.7 ms | **4.9x** |
+| `w2k` (2 KiB) | 1.02 | 106.1M cyc, 51.5 ms | 33.7M cyc, 16.4 ms | **3.2x** |
+| `w64k` (64 KiB) | 1.05 | 147.8M cyc, 74.3 ms | 78.1M cyc, 42.4 ms | **1.9x** |
+| `nw64k` (native 64 KiB) | 32.10 | 4.64G cyc, 1887 ms | 1.02G cyc, 427 ms | **4.5x** |
 
-The direction was consistent in every round (after < baseline for both rows);
-the spread is host contention, not measurement error in the harness.  In the
-same session, the 32-transaction native row went from 84.5G to 30.3G cycles
-per 64 KiB write (2.79x), with the commit count unchanged at 32.1 per write and
-the per-commit host time dropping from 1064 ms to 388 ms.
+`cyc` is guest `rdtsc` per operation, `ms` is host wall clock per operation
+(the harness times the guest command from the serial side).  Per commit the
+native row went from 58.8 ms to 13.3 ms; the kernel's own per-commit counter
+(TSC-calibrated, so only indicative) moved from a 8-11 ms p50 with a 72 ms
+maximum to no commit above the 250 ms slow-commit threshold.  The 1-byte row
+is the cleanest single-commit measurement: removing ~20 device cache flushes
+and one 7 ms serial line per commit took a metadata commit from 63 ms to
+17 ms.
 
-Reproduce:
+Earlier runs on a loaded host (load 10-25, several builds and guests from
+other workstreams) showed the same direction with much larger absolute times:
+interleaved 3-round medians were 2725M -> 1077M cycles for `w1` (2.53x) and
+2500M -> 1780M for `w64k` (1.40x), and the native row 84.5G -> 30.3G (2.79x).
+Those numbers are kept in `tests/perf/results/ffs2-ab-*`; the idle pair above
+is the one to quote.  Re-running the *same saved image* is not a controlled
+comparison (each run adds a 1.3 MiB file, so the free map and checksum tree
+differ between runs); build a fresh image per measurement.
+
+Reproduce (from the repo root; one build per kernel):
 
 ```sh
 python3 tests/fs/ffs2_perf_test.py --tag after --save-image /dev/shm/ab-after.img \
     --rows w1,w2k,w64k,nw64k
-python3 tests/fs/ffs2_perf_test.py --tag base-b --image /dev/shm/ab-base.img \
-    --rows w1,w64k
+# build the baseline kernel, then:
+python3 tests/fs/ffs2_perf_test.py --tag baseline --save-image /dev/shm/ab-base.img \
+    --rows w1,w2k,w64k,nw64k
 ```
 
 Each probe prints `FFS2PERF[-(NATIVE)] <row> bytes=.. n=.. total_cyc=.. per_cyc=..`
@@ -652,6 +668,33 @@ what `virtio_blk` has always done.  A caller's virtual address is never given
 to a device.  The cost is one `memcpy` per command window, which is noise next
 to the command itself; the multi-sector win (1 command per 64 KiB instead of
 1 per sector) is unchanged.
+
+### Gates run for this change
+
+| gate | result |
+|---|---|
+| `make -j1` (full build, BIOS+UEFI) | ok |
+| `make verify` | 21/21 checks |
+| `tests/ffs2/run.sh` (host core + corruption + fuzz) | all pass, 19 write checks, 250-image fuzz |
+| `tests/fs/ffs2_mount_test.py` (ATA + AHCI + NVMe) | RESULT: PASS |
+| `tests/fs/ffs2_rw_test.py` (COW + power-cut matrix) | 17 PASS, 0 FAIL |
+| `tests/fs/ffs2_snapshot_test.py` | 53 PASS, 0 FAIL |
+| `tests/fs/ffs2_xattr_test.py` | 9 PASS, 0 FAIL |
+| `tests/fs/hostfs_large_test.py` | RESULT: PASS |
+| `tests/fs/persistence_test.py` / `links_test.py` | RESULT: PASS |
+| `tests/fs/mount_fat_test.py` / `fat_negative_test.py` | RESULT: PASS |
+| `tests/fs/ahci_nvme_mount_test.py` (q35 AHCI+NVMe) | RESULT: PASS |
+| `tests/nvme/nvme_test.py` | PASS (incl. `nvme read 1 32` PRP list, write verified on host) |
+| `tests/ahci/ahci_test.py` | PASS |
+| `tests/fs/4kn_test.py` (4Kn NVMe) | RESULT: PASS |
+| `make test-largefile` (300 MiB, idle host) | RESULT: PASS |
+
+`make test-fs` was run as its seven component suites (the aggregate target was
+killed twice by unrelated host cleanup while other streams were building);
+every component passed.  Two earlier `make test-largefile` attempts on a
+loaded host failed only the serial-marker assertions (the harness's 1800 s
+per-command limit) while every host-side data assertion passed; the idle-host
+run passed all assertions.
 
 ### Gaps (exact blockers)
 
