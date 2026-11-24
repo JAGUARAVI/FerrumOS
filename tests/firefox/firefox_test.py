@@ -10,6 +10,10 @@ Required real-run stages:
   nss      host Firefox opens the seeded SQL store; guest profile/DB extracted
   blank    `--headless --screenshot /disk/ff-blank.png about:blank`
   page     `--headless --screenshot /disk/ff-page.png file:///disk/firefox-test.html`
+  window   non-headless Firefox on the shipped Wayland compositor: a real
+           xdg_toplevel ("Mozilla Firefox", app_id "firefox") plus QMP scanout
+           pixels.  This stage does NOT use --headless and fails if the guest
+           prints the headless banner or falls back to X11.
 
 The wrapper launcher `firefox` is also attempted.  It is an ET_EXEC at
 0x200000, below FerrumOS's 4 MiB Linux main-image window, so a spawn failure is
@@ -24,6 +28,7 @@ Usage:
     python3 tests/firefox/firefox_test.py --mode both --stage all
     python3 tests/firefox/firefox_test.py --mode bios --stage version
     python3 tests/firefox/firefox_test.py --stage page --image build/firefox-bios.img
+    python3 tests/firefox/firefox_test.py --stage window --timeout 1800
 """
 from __future__ import annotations
 
@@ -47,6 +52,7 @@ BUILD = os.path.join(ROOT, "build")
 STAGE = os.path.join(ROOT, "compat", "firefox", "stage")
 BUNDLE = os.path.join(ROOT, "compat", "firefox", "cache", "firefox")
 DEFAULT_IMAGE = os.path.join(BUILD, "firefox-bios.img")
+WINDOW_IMAGE = os.path.join(BUILD, "firefox-window-bios.img")
 OVMF_CODE = "/usr/share/edk2/x64/OVMF_CODE.4m.fd"
 OVMF_VARS = "/usr/share/edk2/x64/OVMF_VARS.4m.fd"
 SECTOR = 512
@@ -55,9 +61,29 @@ PROFILE = "/disk/firefox-profile/default"
 PAGE_URL = "file:///disk/firefox-test.html"
 SHELL_PROMPT = rb"(?m)^ferrum:.*[#$>] ?$"
 
+sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
+import wayland_test as w  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import window_image  # noqa: E402
+
+WINDOW_XKB_SIZE = os.path.getsize(
+    os.path.join(ROOT, "tests", "gtk", "fixtures", "us.xkb"))
+WINDOW_CHROME_BAND = 0.20
+WINDOW_CONTENT_BAND = 0.60
+WINDOW_MIN_W = 640
+WINDOW_MIN_H = 480
+WINDOW_NEAR_WHITE = 235
+WINDOW_CONTENT_FRACTION = 0.80
+WINDOW_CHROME_FRACTION = 0.005
+WINDOW_OUTSIDE_FRACTION = 0.01
+
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+class Fail(Exception):
+    """A window-stage assertion failed; never converted into PASS."""
 
 
 def file_sha256(path: str) -> str:
@@ -352,16 +378,21 @@ def extract_guest(image: str, guest: str, outdir: str) -> str | None:
 
 # ---- QEMU -----------------------------------------------------------------
 class Qemu:
-    def __init__(self, image: str, mode: str = "bios", memory: int = 2048):
+    def __init__(self, image: str, mode: str = "bios", memory: int = 2048,
+                 window: bool = False):
         self.dir = tempfile.mkdtemp(prefix="ferrum-firefox-")
         self.sock = os.path.join(self.dir, "serial.sock")
         self.mon = os.path.join(self.dir, "monitor.sock")
+        self.qmp_sock = os.path.join(self.dir, "qmp.sock")
+        self.qemu_log = os.path.join(self.dir, "qemu.log")
         self.image = image
         self.mode = mode
         self.memory = memory
+        self.window = window
         self.proc = None
         self.ser = None
         self.vars = None
+        self.qmp = None
         self.buf = bytearray()
         self.lock = threading.Lock()
         self.pos = 0
@@ -369,6 +400,52 @@ class Qemu:
         self.running = False
 
     def start(self):
+        if self.window:
+            if self.mode != "bios":
+                raise RuntimeError("the window stage is BIOS-only in M1")
+            qemu = os.path.join(ROOT, "tools", "qemu-slots",
+                                "qemu-system-x86_64")
+            if not os.access(qemu, os.X_OK):
+                qemu = "qemu-system-x86_64"
+            # q35 + virtio-gpu + virtio-tablet is the milestone's proof
+            # machine.  Screenshots come from QMP, not a display backend.
+            cmd = [
+                qemu, "-M", "q35", "-cpu", "max",
+                "-m", str(self.memory), "-smp", "1",
+                "-display", "none", "-no-reboot", "-vga", "none",
+                "-device", "virtio-gpu-pci",
+                "-device", "virtio-tablet-pci",
+                "-nic", "none",
+                "-serial", f"unix:{self.sock},server=on,wait=on",
+                "-monitor", f"unix:{self.mon},server=on,wait=off",
+                "-qmp", f"unix:{self.qmp_sock},server=on,wait=off",
+                "-drive", f"file={self.image},format=raw,if=ide",
+            ]
+            qlog = open(self.qemu_log, "wb")
+            self.proc = subprocess.Popen(
+                cmd, stdout=qlog, stderr=subprocess.STDOUT)
+            qlog.close()
+            deadline = time.time() + 45
+            while time.time() < deadline:
+                try:
+                    s = socket.socket(socket.AF_UNIX)
+                    s.connect(self.sock)
+                    s.settimeout(0.1)
+                    self.ser = s
+                    self.running = True
+                    self.reader = threading.Thread(target=self._drain, daemon=True)
+                    self.reader.start()
+                    break
+                except OSError:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(
+                            "QEMU exited before the serial socket appeared")
+                    time.sleep(0.05)
+            else:
+                raise RuntimeError("QEMU serial socket did not appear")
+            self.qmp = w.QMP(w.connect_unix(self.qmp_sock, 15))
+            return
+
         cmd = [
             "qemu-system-x86_64", "-M",
             os.environ.get("FERRUM_QEMU_MACHINE", "pc"), "-cpu",
@@ -504,6 +581,11 @@ class Qemu:
     def stop(self):
         self.running = False
         try:
+            if self.qmp:
+                try:
+                    self.qmp.cmd("quit")
+                except Exception:
+                    pass
             if self.proc and self.proc.poll() is None:
                 self.proc.terminate()
                 try:
@@ -671,20 +753,520 @@ def host_firefox_nss_proof(timeout: float = 90.0) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
 
+# ---- Wayland window stage -------------------------------------------------
+# The non-headless Firefox milestone.  The guest path /disk/bin/moz-launch
+# deliberately does not contain "firefox": the kernel's firefox_env() matches
+# that substring and would inject MOZ_HEADLESS=1.  The launcher sets
+# GDK_BACKEND=wayland, WAYLAND_DISPLAY=/run/wayland-0, MOZ_ENABLE_WAYLAND=1,
+# unsets MOZ_HEADLESS/DISPLAY and execve()s /disk/firefox/firefox-bin.
+WINDOW_ENV_MARKER = (b"MOZ-LAUNCH-ENV GDK_BACKEND=wayland "
+                     b"WAYLAND_DISPLAY=/run/wayland-0 "
+                     b"MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset "
+                     b"MOZ_DEFAULT_PREFS=unset")
+WINDOW_LAUNCH_CMD = (
+    "linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin "
+    "--no-remote --width 1024 --height 720 "
+    "--profile /disk/firefox-profile/default about:blank")
+WINDOW_COMPOSITOR_CMD = (
+    "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0")
+
+# Any of these is a hard FAIL for the non-headless stage, even if a later
+# marker appears.  They name the exact fallbacks/limitations M1 forbids.
+WINDOW_FAILURES = (
+    (b"*** You are running in headless mode.", "headless banner"),
+    (b"MOZ_HEADLESS=1", "MOZ_HEADLESS=1 in the launched environment"),
+    (b"Error: Failed to open Wayland display, fallback to X11.",
+     "X11 fallback"),
+    (b"Failed to open Wayland display", "Wayland display open failure"),
+    (b"WAYLAND-ERROR", "compositor protocol error"),
+    (b"WaylandShmPool: Unable to allocate shared memory",
+     "Wayland shm allocation failure"),
+    (b"Failed to create wl_buffer", "wl_buffer creation failure"),
+    (b"MOZ_CRASH", "Firefox crash marker"),
+    (b"SIGSEGV", "SIGSEGV"),
+    (b"SIGABRT", "SIGABRT"),
+    (b"MOZ-LAUNCH-EXEC-FAIL", "launcher exec failure"),
+    (b"MOZ-LAUNCH-ENV-FAIL", "launcher environment failure"),
+    (b"MOZ-LAUNCH-PREFS-FAIL", "launcher prefs failure"),
+    (b"$MOZ_DEFAULT_PREFS", "default-prefs parse error"),
+)
+
+
+def window_failure(blob: bytes) -> str | None:
+    for needle, label in WINDOW_FAILURES:
+        if needle in blob:
+            pos = blob.find(needle)
+            tail = blob[max(0, pos - 200):pos + 400].decode("utf-8", "replace")
+            return f"{label}: {needle.decode(errors='replace')}\n...{tail}..."
+    return None
+
+
+def window_toplevel(blob: bytes) -> dict:
+    """Return the Firefox xdg_toplevel, its title/app_id and latest map."""
+    tops = list(re.finditer(
+        rb"WAYLAND-TOPLEVEL client=(\d+) id=(\d+) surface=(\d+) "
+        rb"x=(-?\d+) y=(-?\d+)", blob))
+    if not tops:
+        raise Fail("window: no WAYLAND-TOPLEVEL:\n"
+                   + blob.decode("utf-8", "replace")[-8000:])
+    titles = {}
+    for m in re.finditer(
+            rb'WAYLAND-TITLE client=(\d+) id=(\d+) title="([^"]*)"', blob):
+        titles[(int(m.group(1)), int(m.group(2)))] = m.group(3)
+    appids = {}
+    for m in re.finditer(
+            rb'WAYLAND-APPID client=(\d+) id=(\d+) app_id="([^"]*)"', blob):
+        appids[(int(m.group(1)), int(m.group(2)))] = m.group(3)
+    maps = {}
+    for m in re.finditer(
+            rb"WAYLAND-MAP client=(\d+) surface=(\d+) x=(-?\d+) y=(-?\d+) "
+            rb"w=(\d+) h=(\d+) scale=(\d+)", blob):
+        key = (int(m.group(1)), int(m.group(2)))
+        maps[key] = (int(m.group(3)), int(m.group(4)),
+                     int(m.group(5)), int(m.group(6)))
+    chosen = None
+    for m in tops:
+        key = (int(m.group(1)), int(m.group(2)))
+        if titles.get(key) == b"Mozilla Firefox" or appids.get(key) == b"firefox":
+            chosen = (m, key)
+    if chosen is None:
+        raise Fail("window: no xdg_toplevel titled 'Mozilla Firefox' with "
+                   "app_id 'firefox':\n"
+                   + blob.decode("utf-8", "replace")[-8000:])
+    m, key = chosen
+    surface = int(m.group(3))
+    rect = maps.get((key[0], surface))
+    if rect is None:
+        raise Fail(f"window: Firefox toplevel surface {surface} has no "
+                   "WAYLAND-MAP:\n"
+                   + blob.decode("utf-8", "replace")[-8000:])
+    return {
+        "client": key[0],
+        "toplevel_id": key[1],
+        "surface": surface,
+        "x": int(m.group(4)),
+        "y": int(m.group(5)),
+        "title": titles.get(key, b"").decode("utf-8", "replace"),
+        "app_id": appids.get(key, b"").decode("utf-8", "replace"),
+        "rect": rect,
+    }
+
+
+def window_required_markers(blob: bytes) -> dict:
+    missing = []
+    for iface, version in ((b"wl_compositor", 4), (b"wl_shm", 1),
+                           (b"wl_seat", 5), (b"wl_output", 3),
+                           (b"xdg_wm_base", 1)):
+        pat = (rb"WAYLAND-BIND client=\d+ name=\d+ interface=" + iface
+               + rb" version=(\d+) id=\d+")
+        versions = [int(m.group(1)) for m in re.finditer(pat, blob)]
+        if not versions or max(versions) < version:
+            missing.append(f"{iface.decode()} >= v{version} (saw {versions})")
+    if not re.search(rb"WAYLAND-SEAT client=\d+ caps=3 "
+                     rb"pointer=(?:1|true) keyboard=(?:1|true)", blob):
+        missing.append("WAYLAND-SEAT caps=3 pointer=1 keyboard=1")
+    if not re.search(rb"WAYLAND-OUTPUT client=\d+ mode=1280x800", blob):
+        missing.append("WAYLAND-OUTPUT mode=1280x800")
+    if not re.search(rb"WAYLAND-KEYMAP client=\d+ format=1 size=%d\b"
+                     % WINDOW_XKB_SIZE, blob):
+        missing.append(f"WAYLAND-KEYMAP size={WINDOW_XKB_SIZE}")
+    if not re.search(rb"WAYLAND-ACK client=\d+ xdg=\d+ serial=\d+", blob):
+        missing.append("WAYLAND-ACK")
+    if not re.search(rb"WAYLAND-COMMIT client=\d+ surface=\d+ buffer=\d+ "
+                     rb"\d+x\d+ attach=-?\d+,-?\d+ pos=-?\d+,-?\d+ z=\d+ "
+                     rb"serial=\d+", blob):
+        missing.append("WAYLAND-COMMIT")
+    if not re.search(rb"WAYLAND-MAP client=\d+ surface=\d+ x=-?\d+ y=-?\d+ "
+                     rb"w=\d+ h=\d+ scale=\d+", blob):
+        missing.append("WAYLAND-MAP")
+    return {"missing": missing,
+            "bindings": {i.decode(): [int(m.group(1)) for m in re.finditer(
+                rb"WAYLAND-BIND client=\d+ name=\d+ interface=" + i
+                + rb" version=(\d+) id=\d+", blob)]
+                for i in (b"wl_compositor", b"wl_shm", b"wl_seat",
+                          b"wl_output", b"xdg_wm_base")}}
+
+
+def near_white(r: int, g: int, b: int) -> bool:
+    return r >= WINDOW_NEAR_WHITE and g >= WINDOW_NEAR_WHITE \
+        and b >= WINDOW_NEAR_WHITE
+
+
+def window_pixel_proof(ppm: str, rect: tuple[int, int, int, int]) -> dict:
+    """Check the QMP scanout against the mapped Firefox toplevel.
+
+    The lower 60% of the *visible* toplevel must be near-white (about:blank),
+    and the top chrome band must contain non-white pixels (a rendered Firefox
+    toolbar/tab strip).  When the window does not cover the output, the area
+    outside the rectangle must also contain non-white desktop pixels.  A
+    full-white frame with no mapped toplevel cannot reach this function: the
+    caller requires WAYLAND-TOPLEVEL + WAYLAND-MAP first.
+    """
+    sw, sh, px = w.read_ppm(ppm)
+    if (sw, sh) != (1280, 800):
+        raise Fail(f"window: QMP scanout is {sw}x{sh}, expected 1280x800")
+    x, y, ww, hh = rect
+    if ww < WINDOW_MIN_W or hh < WINDOW_MIN_H:
+        raise Fail(f"window: mapped toplevel {ww}x{hh} is smaller than "
+                   f"{WINDOW_MIN_W}x{WINDOW_MIN_H}")
+    vx0, vy0 = max(0, x), max(0, y)
+    vx1, vy1 = min(sw, x + ww), min(sh, y + hh)
+    vw, vh = vx1 - vx0, vy1 - vy0
+    if vw <= 0 or vh <= 0:
+        raise Fail(f"window: mapped toplevel {ww}x{hh} at {x},{y} is entirely "
+                   f"outside the {sw}x{sh} scanout")
+    if vw * vh < WINDOW_MIN_W * WINDOW_MIN_H:
+        raise Fail(f"window: only {vw}x{vh} of the toplevel is visible, "
+                   f"expected at least {WINDOW_MIN_W}x{WINDOW_MIN_H}")
+
+    def scan(x0: int, y0: int, x1: int, y1: int) -> tuple[int, int]:
+        total = white = 0
+        for yy in range(y0, y1):
+            base = yy * sw
+            for xx in range(x0, x1):
+                o = (base + xx) * 3
+                total += 1
+                if near_white(px[o], px[o + 1], px[o + 2]):
+                    white += 1
+        return total, white
+
+    content_y0 = vy0 + int(vh * (1.0 - WINDOW_CONTENT_BAND))
+    content_total, content_white = scan(vx0, content_y0, vx1, vy1)
+    content_frac = content_white / max(1, content_total)
+    chrome_y1 = vy0 + max(1, int(vh * WINDOW_CHROME_BAND))
+    chrome_total, chrome_white = scan(vx0, vy0, vx1, chrome_y1)
+    chrome_nonwhite = chrome_total - chrome_white
+    chrome_frac = chrome_nonwhite / max(1, chrome_total)
+    whole_total, whole_white = scan(vx0, vy0, vx1, vy1)
+    whole_nonwhite_frac = (whole_total - whole_white) / max(1, whole_total)
+
+    outside_total = sw * sh - vw * vh
+    outside_nonwhite = 0
+    if outside_total:
+        for yy in range(sh):
+            base = yy * sw
+            for xx in range(sw):
+                if vx0 <= xx < vx1 and vy0 <= yy < vy1:
+                    continue
+                o = (base + xx) * 3
+                if not near_white(px[o], px[o + 1], px[o + 2]):
+                    outside_nonwhite += 1
+    outside_frac = outside_nonwhite / max(1, outside_total)
+
+    if content_frac < WINDOW_CONTENT_FRACTION:
+        raise Fail(f"window: lower {int(WINDOW_CONTENT_BAND * 100)}% of the "
+                   f"mapped toplevel is only {content_frac * 100:.2f}% "
+                   f"near-white; expected > {WINDOW_CONTENT_FRACTION * 100:.0f}%")
+    if chrome_frac < WINDOW_CHROME_FRACTION and whole_nonwhite_frac < 0.01:
+        raise Fail(f"window: no Firefox chrome pixels inside the mapped "
+                   f"toplevel (top band non-white {chrome_frac * 100:.2f}%, "
+                   f"whole {whole_nonwhite_frac * 100:.2f}%)")
+    if outside_total >= 0.05 * sw * sh and outside_frac < WINDOW_OUTSIDE_FRACTION:
+        raise Fail(f"window: outside the mapped toplevel is "
+                   f"{outside_frac * 100:.2f}% non-white; a white frame with "
+                   "no real window is a fail")
+    return {
+        "scanout": [sw, sh],
+        "rect": [x, y, ww, hh],
+        "visible": [vx0, vy0, vw, vh],
+        "content_band": [content_y0, vy1],
+        "content_near_white_pct": round(100.0 * content_frac, 2),
+        "chrome_band": [vy0, chrome_y1],
+        "chrome_nonwhite_pct": round(100.0 * chrome_frac, 2),
+        "whole_nonwhite_pct": round(100.0 * whole_nonwhite_frac, 2),
+        "outside_pixels": outside_total,
+        "outside_nonwhite_pct": round(100.0 * outside_frac, 2),
+        "ppm": ppm,
+    }
+
+
+def write_rgb_png(path: str, width: int, height: int, px: bytes) -> None:
+    """Write an 8-bit RGB PNG without requiring Pillow."""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    raw = bytearray()
+    stride = width * 3
+    for y in range(height):
+        raw.append(0)
+        raw += px[y * stride:(y + 1) * stride]
+    with open(path, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        f.write(chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2,
+                                           0, 0, 0)))
+        f.write(chunk(b"IDAT", zlib.compress(bytes(raw), 6)))
+        f.write(chunk(b"IEND", b""))
+
+
+def run_window_stage(image: str, timeout: float,
+                     evidence_dir: str | None = None) -> tuple[bool, dict]:
+    os.makedirs(BUILD, exist_ok=True)
+    log_path = os.path.join(BUILD, "firefox-window-bios.log")
+    json_path = os.path.join(BUILD, "firefox-window-bios.json")
+    ppm_path = os.path.join(BUILD, "firefox-window-bios.ppm")
+    png_path = os.path.join(BUILD, "firefox-window-bios.png")
+    report: dict = {
+        "mode": "bios",
+        "stage": "window",
+        "image": image,
+        "image_bytes": os.path.getsize(image),
+        "image_sha256": file_sha256(image),
+        "expected": {
+            "compositor": WINDOW_COMPOSITOR_CMD,
+            "firefox": WINDOW_LAUNCH_CMD,
+            "headless_allowed": False,
+            "x11_fallback_allowed": False,
+        },
+        "result": "FAIL",
+    }
+    # Firefox writes caches/profile state.  Boot a sparse copy so the built
+    # image stays pristine and the recorded image hash is reproducible.
+    boot_dir = tempfile.mkdtemp(prefix="ferrum-ff-window-")
+    try:
+        boot_image = os.path.join(boot_dir, "disk.img")
+        sparse_copy(image, boot_image)
+        report["boot_image"] = boot_image
+        report["boot_image_sha256"] = file_sha256(boot_image)
+        if report["boot_image_sha256"] != report["image_sha256"]:
+            raise Fail("window: sparse copy of the boot image differs "
+                       "from the source")
+    except Exception:
+        shutil.rmtree(boot_dir, ignore_errors=True)
+        raise
+    q = Qemu(boot_image, mode="bios", memory=2048, window=True)
+    serial = bytearray()
+    try:
+        q.start()
+        boot = q.read_until(SHELL_PROMPT, 600)
+        serial += boot
+        if b"FerrumOS" not in boot or re.search(SHELL_PROMPT, boot, re.M) is None:
+            raise Fail("window: no FerrumOS shell prompt:\n"
+                       + boot.decode("utf-8", "replace")[-6000:])
+        # The window prefs travel in the disposable profile's user.js, not in
+        # a long environment variable (the live execve path caps one
+        # argv/env string at 512 bytes; see the README).
+        q.send("cat /disk/firefox-profile/default/user.js")
+        prefs_out = q.read_until(SHELL_PROMPT, 60)
+        serial += prefs_out
+        if b"ferrum.window.milestone" not in prefs_out:
+            raise Fail("window: staged profile user.js lacks the window "
+                       "prefs marker:\n"
+                       + prefs_out.decode("utf-8", "replace")[-6000:])
+        report["profile_user_js_marker"] = True
+        report["profile_user_js_lines"] = prefs_out.count(b"\n")
+        q.send(WINDOW_COMPOSITOR_CMD)
+        ready = q.read_until(b"WAYLAND-READY socket=/run/wayland-0", 600)
+        serial += ready
+        if b"WAYLAND-READY socket=/run/wayland-0" not in ready:
+            raise Fail("window: shipped compositor did not become ready:\n"
+                       + ready.decode("utf-8", "replace")[-6000:])
+        keymap_file = (f"WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb "
+                       f"size={WINDOW_XKB_SIZE}").encode()
+        if keymap_file not in ready:
+            raise Fail(f"window: compositor did not load the {WINDOW_XKB_SIZE}-"
+                       "byte keymap:\n"
+                       + ready.decode("utf-8", "replace")[-6000:])
+        prompt = q.read_until(SHELL_PROMPT, 30)
+        serial += prompt
+        q.send(WINDOW_LAUNCH_CMD)
+
+        deadline = time.time() + timeout
+        blob = bytearray()
+        markers = None
+        while time.time() < deadline:
+            chunk = q.read_until(rb"(?!)", 5)
+            blob += chunk
+            serial += chunk
+            bad = window_failure(bytes(blob))
+            if bad:
+                raise Fail("window: forbidden marker appeared: " + bad)
+            if WINDOW_ENV_MARKER in blob and b"WAYLAND-MAP" in blob:
+                try:
+                    markers = window_required_markers(bytes(blob))
+                    top = window_toplevel(bytes(blob))
+                except Fail:
+                    markers = None
+                else:
+                    if not markers["missing"]:
+                        report["toplevel"] = top
+                        break
+        if markers is None or markers["missing"]:
+            tail = bytes(blob).decode("utf-8", "replace")[-10000:]
+            missing = markers["missing"] if markers else ["launcher/toplevel"]
+            raise Fail("window: timed out waiting for Firefox to map; "
+                       f"missing {missing}:\n{tail}")
+
+        report["toplevel"] = top
+        report["bindings"] = markers["bindings"]
+        report["launcher_marker"] = WINDOW_ENV_MARKER.decode()
+
+        pid_m = re.search(rb"linux-spawn: pid (\d+) started "
+                          rb"\(/disk/bin/moz-launch\)", blob)
+        if not pid_m:
+            raise Fail("window: no linux-spawn line for moz-launch:\n"
+                       + bytes(blob).decode("utf-8", "replace")[-8000:])
+        pid = int(pid_m.group(1))
+        report["moz_launch_pid"] = pid
+        if re.search(rb"linux: pid %d exited" % pid, blob):
+            raise Fail(f"window: Firefox (pid {pid}) exited before the "
+                       "screenshot")
+
+        # The compositor composites a new toplevel before it logs
+        # WAYLAND-MAP; a short settle also lets Firefox finish its first
+        # chrome frames under TCG.
+        time.sleep(1.0)
+        q.qmp.screendump(ppm_path)
+        report["screendump"] = ppm_path
+        sw, sh, px = w.read_ppm(ppm_path)
+        write_rgb_png(png_path, sw, sh, px)
+        proof = window_pixel_proof(ppm_path, top["rect"])
+        report["pixels"] = proof
+        report["png"] = png_path
+        report["png_sha256"] = file_sha256(png_path)
+        report["png_bytes"] = os.path.getsize(png_path)
+        report["result"] = "PASS"
+        return True, report
+    except Exception as e:  # noqa: BLE001 - the transcript is the evidence
+        report["error"] = f"{type(e).__name__}: {e}"
+        try:
+            regs = q.hmp("info registers")
+            report["monitor"] = regs
+        except Exception:
+            pass
+        return False, report
+    finally:
+        try:
+            more = q.read_until(rb"(?!)", 2)
+            serial += more
+        except Exception:
+            pass
+        if q.window and os.path.exists(q.qemu_log):
+            try:
+                with open(q.qemu_log, "rb") as f:
+                    report["qemu_log_tail"] = f.read()[-4000:].decode(
+                        "utf-8", "replace")
+            except OSError:
+                pass
+        q.stop()
+        shutil.rmtree(boot_dir, ignore_errors=True)
+        with open(log_path, "wb") as f:
+            f.write(bytes(serial))
+        report["log"] = log_path
+        report["log_sha256"] = file_sha256(log_path)
+        report["log_bytes"] = os.path.getsize(log_path)
+        report["serial_excerpt_tail"] = bytes(serial)[-4000:].decode(
+            "utf-8", "replace")
+        with open(json_path, "w") as f:
+            json.dump(report, f, indent=1, sort_keys=True)
+            f.write("\n")
+        report["json"] = json_path
+        if evidence_dir:
+            os.makedirs(evidence_dir, exist_ok=True)
+            for src, name in ((log_path, "window-map.log"),
+                              (json_path, "window-map.json"),
+                              (png_path, "window-map.png")):
+                if os.path.exists(src):
+                    dst = os.path.join(evidence_dir, name)
+                    shutil.copyfile(src, dst)
+                    print(f"  evidence: {dst}")
+            if os.path.exists(ppm_path):
+                # The PNG is the committed evidence; keep the PPM in build/.
+                pass
+
+
+def window_main(a) -> int:
+    print("Firefox on FerrumOS: non-headless Wayland window")
+    if a.mode == "uefi":
+        print("firefox_test: the window M1 stage is BIOS-only; UEFI is not "
+              "attempted", file=sys.stderr)
+        return 2
+    if a.mode == "both":
+        print("  note: window M1 runs on BIOS only; UEFI is not attempted")
+    try:
+        if a.image:
+            image = a.image
+            if not os.path.exists(image):
+                print(f"firefox_test: missing image {image}", file=sys.stderr)
+                return 2
+        elif a.skip_image_build:
+            image = a.window_image
+            if not os.path.exists(image):
+                print(f"firefox_test: missing window image {image}",
+                      file=sys.stderr)
+                return 2
+        else:
+            image = window_image.ensure_image(out=a.window_image,
+                                              rebuild=a.rebuild_image)
+    except window_image.Skip as e:
+        print(f"firefox_test: SKIP window image: {e}", file=sys.stderr)
+        print("firefox_test: run compat/firefox/fetch.sh and "
+              "python3 compat/firefox/stage-libs.py / stage-profile.py first",
+              file=sys.stderr)
+        return 2
+    except (window_image.Fail, OSError) as e:
+        print(f"firefox_test: window image build failed: {e}", file=sys.stderr)
+        return 2
+    header_ok, header_note = check_kernel_header(image)
+    print(f"kernel header: {'OK' if header_ok else 'BAD'}: {header_note}")
+    if not header_ok:
+        return 2
+    ok, report = run_window_stage(image, a.timeout, a.evidence_dir)
+    print()
+    print("Firefox Wayland window (M1: blank xdg_toplevel)")
+    if ok:
+        top = report["toplevel"]
+        px = report["pixels"]
+        print(f"  PASS image: {report['image']} "
+              f"({report['image_bytes'] // 1048576} MiB, sha256 "
+              f"{report['image_sha256'][:16]}...)")
+        print(f"  PASS launcher: /disk/bin/moz-launch -> "
+              f"/disk/firefox/firefox-bin, MOZ_HEADLESS unset")
+        print(f"  PASS compositor: WAYLAND-READY, {WINDOW_XKB_SIZE}-byte "
+              "XKB_V1 keymap")
+        print(f"  PASS xdg_toplevel: title=\"{top['title']}\" "
+              f"app_id=\"{top['app_id']}\" surface={top['surface']} "
+              f"rect={top['rect']}")
+        print(f"  PASS pixels: QMP {px['scanout'][0]}x{px['scanout'][1]}, "
+              f"lower {int(WINDOW_CONTENT_BAND * 100)}% near-white "
+              f"{px['content_near_white_pct']}% (>80%), top chrome "
+              f"non-white {px['chrome_nonwhite_pct']}%, outside non-white "
+              f"{px['outside_nonwhite_pct']}%")
+        print(f"  PASS no headless banner, no X11 fallback, no WAYLAND-ERROR/"
+              "shm failure")
+        print(f"  serial: {report['log']}")
+        print(f"  png:    {report['png']} sha256 {report['png_sha256']}")
+        print(f"  json:   {report['json']}")
+        print("\n  RESULT: PASS")
+        return 0
+    print(f"  FAIL {report.get('error', 'window stage failed')}")
+    print(f"  serial: {report.get('log')}")
+    print(f"  json:   {report.get('json')}")
+    print("\n  RESULT: FAIL")
+    return 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default=None)
     ap.add_argument("--mode", choices=("bios", "uefi", "both"), default="both")
     ap.add_argument("--memory", type=int, default=2048)
     ap.add_argument("--timeout", type=float, default=900.0)
-    ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss", "all"),
+    ap.add_argument("--stage", choices=("version", "wrapper", "headless", "page", "nss",
+                                        "window", "all"),
                     default="all")
     ap.add_argument("--log", default=os.path.join(BUILD, "firefox-test.log"))
     ap.add_argument("--json", default=os.path.join(BUILD, "firefox-report.json"))
     ap.add_argument("--errors", default=os.path.join(BUILD, "firefox-errors.log"))
     ap.add_argument("--skip-image-build", action="store_true")
     ap.add_argument("--rebuild-image", action="store_true")
+    ap.add_argument("--window-image", default=WINDOW_IMAGE)
+    ap.add_argument("--evidence-dir", default=None,
+                    help="copy the window serial/JSON/PNG evidence here")
     a = ap.parse_args()
+
+    if a.stage == "window":
+        return window_main(a)
 
     if a.mode == "both" and not (os.path.exists(OVMF_CODE) and os.path.exists(OVMF_VARS)):
         print("firefox_test: OVMF missing; running BIOS only", file=sys.stderr)

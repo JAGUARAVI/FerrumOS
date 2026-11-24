@@ -1,0 +1,242 @@
+FerrumOS BIOS loader
+  e820: 0009
+  kernel: loaded
+  vbe: VGA text fallback
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=0x0x0 @ 0x0  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x007fedf000 type=1
+  e820 base=0x007ffdf000 len=0x0000021000 type=2
+  e820 base=0x00b0000000 len=0x0010000000 type=2
+  e820 base=0x00fed1c000 len=0x0000004000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 2047 MiB usable in 9 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1ef4000
+frame: dense DB 524255 frames x 16 B = 8192 KiB @ 0x7f000000 (no hash cap, no global lock)
+frame: selftest ok
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 64 KiB @ 0x2000000
+  pmm: 2047 MiB usable, 1962 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: VGA text   cpu: QEMU TCG CPU version 2.5+
+  memory: 2047 MiB usable, 1962 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  virtio-input: absolute tablet ready (0:2:0)
+  timer: 1000 Hz PIT, TSC 7.828 GHz
+  usb: no xHCI controller
+  virtio-gpu: KMS card0 1280x800 scanout=on (0:1:0) features=0x0000010130000002 virgl=off capset=0
+  virtio-gpu: renderD128 GEM/PRIME/syncobj (1280x800)
+pagecache: capacity 32768 pages = 131072 KiB (RAM 2047 MiB / 8, slots 65536)
+  vfs: initrd mounted, 88 nodes, /tmp writable
+  initrd: 6189832 bytes from 1688274 embedded (LZ4, crc32c 0xf466ecb2)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: 8086:2922 at PCI 00:1f.2 ABAR=0xfebff000 version 1.0 ports=6 PI=0x3f slots=32 64-bit DMA
+  ahci: port 0: QEMU HARDDISK serial=QM00001 4194304 sectors x 512 B (2048 MiB), LBA48
+  disk: FerrumFS2 mounted at /disk (1536 MiB, 288198 blocks free)
+  esp: FAT32 mounted read-only at /esp (62 MiB, 51 MiB free)
+  vfs: persistent FFS2 attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 947 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# cat /disk/firefox-profile/default/user.js
+// Deterministic overrides for the disposable FerrumOS test profile.
+// The content sandbox is disabled by the kernel's documented Firefox env
+// (MOZ_DISABLE_CONTENT_SANDBOX=1); this is a test concession, not a security
+// claim.  The NSS database is seeded by stage-profile.py, never by hand.
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.startup.page", 0);
+user_pref("browser.cache.disk.enable", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("dom.ipc.processCount", 1);
+user_pref("gfx.webrender.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("security.enterprise_roots.enabled", false);
+user_pref("security.OCSP.enabled", 0);
+
+// ---- window-milestone prefs ----
+// Window-milestone preferences, appended to the disposable profile's user.js
+// by tests/firefox/window_image.py.  This file is not passed through an
+// environment variable: FerrumOS's live execve read_str_array() currently
+// caps every argv/env string at 512 bytes (kernel/src/linux.rs,
+// LINUX_PATH_MAX), while a single Linux env string may be much larger.  The
+// profile user.js path avoids that ABI limit without a kernel change.
+user_pref("ferrum.window.milestone", "m1");
+user_pref("gfx.webrender.software", true);
+user_pref("gfx.webrender.software.opengl", false);
+user_pref("gfx.webrender.compositor", false);
+user_pref("gfx.webrender.compositor.force-enabled", false);
+user_pref("gfx.webrender.fallback.software", true);
+user_pref("layers.acceleration.disabled", true);
+user_pref("webgl.disabled", true);
+user_pref("media.hardware-video-decoding.enabled", false);
+user_pref("widget.wayland.fractional-scale.enabled", false);
+user_pref("widget.wayland.session-management.enabled", false);
+user_pref("widget.gtk.global-menu.wayland.enabled", false);
+user_pref("browser.startup.page", 0);
+user_pref("browser.newtabpage.enabled", false);
+user_pref("browser.startup.homepage", "about:blank");
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.window.width", 1024);
+user_pref("browser.window.height", 720);
+user_pref("browser.tabs.inTitlebar", 1);
+user_pref("toolkit.legacyUserProfileCustomizations.stylesheets", false);
+ferrum:/# linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0
+linux: build_stack enter argc=3 envc=0 argv0_len=25
+linux: build_stack exit sp=0x7fffd6acfd00
+linux-spawn: pid 2 started (/disk/bin/wayland-shipped)
+ferrum:/# WAYLAND-DRM card0 mode=1280x800 pitch=5120 fb=1
+WAYLAND-DRM ids connector=48 encoder=32 crtc=16
+WAYLAND-INPUT-DEV kind=rel-pointer path=/dev/input/event1
+WAYLAND-INPUT-DEV kind=abs-pointer path=/dev/input/event2
+WAYLAND-INPUT-DEV kind=keyboard path=/dev/input/event0
+WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=64756
+WAYLAND-READY socket=/run/wayland-0 mode=1280x800 drm=1 keyboard=1 pointer=1 touch=0
+WAYLAND-LIMITS clients=8 objects=512 shm=16777216 message=65532
+linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default about:blank
+linux: build_stack enter argc=10 envc=0 argv0_len=20
+linux: build_stack exit sp=0x7fffc74c9c70
+linux-spawn: pid 3 started (/disk/bin/moz-launch)
+ferrum:/# MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
+linux: build_stack enter argc=9 envc=36 argv0_len=25
+linux: build_stack exit sp=0x7fffe0de77e0
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-CLIENT-GONE id=0 reason=poll-hup
+WAYLAND-CLIENT id=0 fd=9
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=0 name=7 interface=wl_subcompositor version=1 id=9
+WAYLAND-POOL client=0 id=10 size=2304 mmap=4096
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=11
+WAYLAND-DATA-DEVICE client=0 id=13 seat=11 version=3
+WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
+linux: build_stack enter argc=5 envc=42 argv0_len=21
+linux: build_stack exit sp=0x7fffcf2466e0
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=16
+WAYLAND-BIND client=0 name=1 interface=wl_compositor version=4 id=15
+WAYLAND-BIND client=0 name=2 interface=wl_shm version=1 id=19
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=0 name=3 interface=wl_seat version=5 id=20
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-BIND client=0 name=4 interface=wl_output version=3 id=21
+WAYLAND-BIND client=0 name=5 interface=xdg_wm_base version=1 id=22
+WAYLAND-BIND client=0 name=6 interface=wl_data_device_manager version=3 id=23
+WAYLAND-BIND client=0 name=7 interface=wl_subcompositor version=1 id=24
+WAYLAND-BIND client=0 name=8 interface=wp_viewporter version=1 id=25
+WAYLAND-BIND client=0 name=9 interface=wp_fractional_scale_manager_v1 version=1 id=26
+WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
+WAYLAND-CLIENT id=1 fd=11
+WAYLAND-CLIENT-GONE id=1 reason=poll-hup
+linux: build_stack enter argc=18 envc=52 argv0_len=25
+linux: build_stack exit sp=0x7fffc7c0d470
+linux: build_stack enter argc=18 envc=52 argv0_len=25
+linux: build_stack exit sp=0x7fffd22c2460
+WAYLAND-VIEWPORT client=0 id=29 surface=27
+[Parent 3, Main Thread] WARNING: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport disabled for address disabled:
+: 'glib warning', file checkouts/gecko/toolkit/xre/nsSigHandlers.cpp:244
+
+** (firefox:3): WARNING **: 18:15:51.908: Failed to create DBus proxy for org.a11y.Bus: Unknown or unsupported transport ?disabled? for address ?disabled:?
+
+WAYLAND-CLIENT id=1 fd=11
+WAYLAND-BIND client=1 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=1 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=1 mode=1280x800
+WAYLAND-BIND client=1 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=1 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=1 name=7 interface=wl_subcompositor version=1 id=9
+WAYLAND-POOL client=1 id=10 size=2304 mmap=4096
+WAYLAND-SEAT client=1 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=1 name=3 interface=wl_seat version=5 id=11
+WAYLAND-DATA-DEVICE client=1 id=13 seat=11 version=3
+WAYLAND-KEYMAP client=1 format=1 size=64756 fd=8
+WAYLAND-BIND client=1 name=5 interface=xdg_wm_base version=1 id=16
+WAYLAND-CLIENT id=2 fd=13
+WAYLAND-BIND client=2 name=1 interface=wl_compositor version=3 id=4
+WAYLAND-BIND client=2 name=2 interface=wl_shm version=1 id=5
+WAYLAND-OUTPUT client=2 mode=1280x800
+WAYLAND-BIND client=2 name=4 interface=wl_output version=2 id=6
+WAYLAND-BIND client=2 name=6 interface=wl_data_device_manager version=3 id=8
+WAYLAND-BIND client=2 name=7 interface=wl_subcompositor version=1 id=9
+WAYLAND-POOL client=2 id=10 size=2304 mmap=4096
+WAYLAND-SEAT client=2 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-BIND client=2 name=3 interface=wl_seat version=5 id=11
+WAYLAND-DATA-DEVICE client=2 id=13 seat=11 version=3
+WAYLAND-KEYMAP client=2 format=1 size=64756 fd=8
+WAYLAND-SURFACE-DESTROY client=0 surface=30
+WAYLAND-SURFACE-DESTROY client=0 surface=40
+WAYLAND-BIND client=2 name=5 interface=xdg_wm_base version=1 id=16
+WAYLAND-TOPLEVEL client=0 id=49 surface=41 x=16 y=48
+WAYLAND-TITLE client=0 id=49 title="Mozilla Firefox"
+WAYLAND-APPID client=0 id=49 app_id="firefox"
+WAYLAND-SUBSURFACE client=0 id=50 surface=27 parent=41 depth=0
+WAYLAND-SUBSURFACE-SYNC client=0 surface=27 sync=0 parent_sync=0
+WAYLAND-SUBSURFACE-POS client=0 surface=27 x=0 y=0
+WAYLAND-CONFIGURE client=0 toplevel=49 xdg=48 serial=17 0x0 states=[]
+WAYLAND-PRESENT mode=dirtyfb 1280x800
+WAYLAND-SUBSURFACE client=0 id=56 surface=55 parent=41 depth=0
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
+WAYLAND-ACK client=0 xdg=48 serial=17
+WAYLAND-SUBSURFACE-POS client=0 surface=27 x=26 y=23
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
+WAYLAND-POOL client=0 id=58 size=3884832 mmap=3887104
+WAYLAND-BUFFER client=0 id=59 pool=58 offset=0 1128x861 stride=4512 format=0
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-200 y=-200
+WAYLAND-POOL client=0 id=62 size=3481936 mmap=3485696
+WAYLAND-VIEWPORT-DEST client=0 surface=27 w=1076 h=809 unset=0
+WAYLAND-BUFFER client=0 id=63 pool=62 offset=0 1076x809 stride=4304 format=0
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=16,48 z=1 serial=18
+WAYLAND-MAP client=0 surface=27 x=16 y=48 w=1076 h=809 scale=1
+WAYLAND-RELEASE client=0 buffer=63 serial=18
+WAYLAND-SUBSURFACE-SYNC client=0 surface=55 sync=0 parent_sync=0
+WAYLAND-SELECTION-DEVICE client=0 device=13 old_gen=0 gen=0 old_offer=None
+WAYLAND-INPUT keyboard-focus client=0 surface=41
+WAYLAND-COMMIT client=0 surface=41 buffer=59 1128x861 attach=0,0 pos=16,48 z=2 serial=20
+WAYLAND-MAP client=0 surface=41 x=16 y=48 w=1128 h=861 scale=1
+WAYLAND-RELEASE client=0 buffer=59 serial=20
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=21
+WAYLAND-RELEASE client=0 buffer=63 serial=21
+WAYLAND-SUBSURFACE-POS client=0 surface=55 x=-198 y=-198
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=22
+WAYLAND-RELEASE client=0 buffer=63 serial=22
+WAYLAND-COMMIT client=0 surface=41 buffer=59 1128x861 attach=0,0 pos=16,48 z=2 serial=23
+WAYLAND-RELEASE client=0 buffer=59 serial=23
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=24
+WAYLAND-RELEASE client=0 buffer=63 serial=24
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=25
+WAYLAND-RELEASE client=0 buffer=63 serial=25
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=26
+WAYLAND-RELEASE client=0 buffer=63 serial=26
+WAYLAND-COMMIT client=0 surface=27 buffer=63 1076x809 attach=0,0 pos=42,71 z=1 serial=27
+WAYLAND-RELEASE client=0 buffer=63 serial=27
