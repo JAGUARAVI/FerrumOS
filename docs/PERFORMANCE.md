@@ -676,6 +676,7 @@ to the command itself; the multi-sector win (1 command per 64 KiB instead of
 | gate | result |
 |---|---|
 | `make -j1` (full build, BIOS+UEFI) | ok |
+| `make test` (mock selftest + BIOS + UEFI) | 36/36 and 36/36, all suites pass |
 | `make verify` | 21/21 checks |
 | `tests/ffs2/run.sh` (host core + corruption + fuzz) | all pass, 19 write checks, 250-image fuzz |
 | `tests/fs/ffs2_mount_test.py` (ATA + AHCI + NVMe) | RESULT: PASS |
