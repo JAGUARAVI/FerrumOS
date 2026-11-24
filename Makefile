@@ -110,7 +110,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
                boot/uefi/uefi.ld tools/build_uefi.sh
 
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
-        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
+        test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
@@ -804,16 +804,28 @@ test-ffs2: $(BIOS_IMG) ffs2-tools
 	@set -eu; python3 tests/fs/ffs2_xattr_test.py
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
+	@echo "== FerrumFS2 fragmented derived trees (multi-level free/refcount)"
+	@set -eu; python3 tests/fs/ffs2_fragmented_test.py
 
 test-ffs2-rw: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 kernel read-write + COW crash test"
 	@set -eu; python3 tests/fs/ffs2_rw_test.py
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
+	@echo "== FerrumFS2 fragmented derived trees (multi-level free/refcount)"
+	@set -eu; python3 tests/fs/ffs2_fragmented_test.py
 
 test-ffs2-snap: $(BIOS_IMG) ffs2-tools
 	@echo "== FerrumFS2 persistent snapshots (M2)"
 	@set -eu; python3 tests/fs/ffs2_snapshot_test.py
+
+# Opt-in commit-latency benchmark: a 1.5 GiB FFS2 volume with ~99k allocated
+# blocks and repeated small profile-like writes.  The image is cached under
+# build/ (1.5 GiB sparse), so the first run builds it and later runs reuse it.
+test-ffs2-perf: $(BIOS_IMG) ffs2-tools
+	@echo "== FFS2 large-image commit latency (1.5 GiB, ~99k blocks)"
+	@set -eu; python3 tests/fs/ffs2_commit_perf_test.py --tag make \
+	    --cache-image $(BUILD)/ffs2-commit-perf.img
 
 # >256 MiB file on FFS2 end to end: streaming Linux-ABI writes, fsync,
 # guest read-back, host ffs2-read hash/fsck, snapshot COW, delete and
@@ -987,6 +999,7 @@ help:
 	@echo "  make test-largefile FerrumFS2 >256 MiB file + snapshot COW/delete test"
 	@echo "  make test-ffs2-rw  FerrumFS2 kernel read-write + COW crash test"
 	@echo "  make test-ffs2-snap FerrumFS2 persistent snapshot test"
+	@echo "  make test-ffs2-perf FFS2 1.5 GiB commit-latency benchmark (opt-in)"
 	@echo "  make test-fs-ahci  AHCI/NVMe scratch mount + negative FAT32 tests"
 	@echo "  make test-4kn      4Kn NVMe GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2"
 	@echo "  make test-pkg      native .fpkg install/list/info/remove (BIOS+UEFI)"

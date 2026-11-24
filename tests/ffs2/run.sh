@@ -18,6 +18,11 @@ cargo test --manifest-path ffs2/writer/Cargo.toml
 echo "== cargo build --release (host tools) =="
 cargo build --release --manifest-path ffs2/Cargo.toml
 
+echo "== host refcount-run index property test =="
+mkdir -p build
+rustc -O --edition 2021 tests/ffs2/ref_runs_test.rs -o build/ref_runs_test
+./build/ref_runs_test
+
 echo "== Python read-only probe + determinism + reader + fsck matrix =="
 python3 tests/ffs2/test_ffs2.py
 

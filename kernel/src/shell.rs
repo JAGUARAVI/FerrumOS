@@ -1593,15 +1593,29 @@ fn ffs2_stat_cmd(n: usize, args: &[&str; 16]) {
         return;
     };
     match crate::mount::ffs2_status(m) {
-        Some((gen, seq, total, free, dirty, pending)) => crate::kprintln!(
-            "ffs2stat: gen={} seq={} total={} free={} dirty={} pending={}",
-            gen,
-            seq,
-            total,
-            free,
-            dirty,
-            pending
-        ),
+        Some((gen, seq, total, free, dirty, pending)) => {
+            // Commit telemetry is appended, so the existing `gen=`/`seq=`/
+            // `free=` parsers keep matching.  The benchmark reads the last
+            // commit's +meta/-freed shape from here instead of a serial line.
+            use crate::ffs2_rw::commit as cstats;
+            use core::sync::atomic::Ordering;
+            crate::kprintln!(
+                "ffs2stat: gen={} seq={} total={} free={} dirty={} pending={} \
+                 commits={} total_ms={} max_ms={} slow={} last_meta={} last_freed={}",
+                gen,
+                seq,
+                total,
+                free,
+                dirty,
+                pending,
+                cstats::COMMIT_COUNT.load(Ordering::Relaxed),
+                cstats::COMMIT_TOTAL_MS.load(Ordering::Relaxed),
+                cstats::COMMIT_MAX_MS.load(Ordering::Relaxed),
+                cstats::SLOW_COMMIT_COUNT.load(Ordering::Relaxed),
+                cstats::LAST_META_ALLOCATED.load(Ordering::Relaxed),
+                cstats::LAST_FREED_BLOCKS.load(Ordering::Relaxed)
+            )
+        }
         None => crate::kprintln!("ffs2stat: {} is not an FFS2 mount", point),
     }
 }

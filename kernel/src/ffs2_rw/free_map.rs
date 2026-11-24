@@ -184,6 +184,116 @@ impl FreeSpaceMap {
         out
     }
 
+    /// Number of ranges in `self` merged with `other`, without cloning either
+    /// map.  Used as the pre-commit `MAX_FREE_RANGES` guard.
+    pub fn merged_range_count(&self, other: &FreeSpaceMap) -> Result<usize, WError> {
+        let mut a = self.ranges.iter().peekable();
+        let mut b = other.ranges.iter().peekable();
+        let mut count = 0usize;
+        let mut cur: Option<(u64, u64)> = None; // (start, end)
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some((&sa, &la)), Some((&sb, &lb))) => {
+                    if sa <= sb {
+                        Some((sa, la))
+                    } else {
+                        Some((sb, lb))
+                    }
+                }
+                (Some((&sa, &la)), None) => Some((sa, la)),
+                (None, Some((&sb, &lb))) => Some((sb, lb)),
+                (None, None) => None,
+            };
+            let Some((start, len)) = next else { break };
+            if a.peek().map(|(&s, _)| s == start).unwrap_or(false) {
+                a.next();
+            } else {
+                b.next();
+            }
+            let end = start + len;
+            match cur {
+                Some((cs, ce)) if ce == start && group_of(ce - 1) == group_of(start) => {
+                    cur = Some((cs, end));
+                }
+                Some((_, ce)) if start < ce => return Err(WError::Corrupt),
+                Some(_) => {
+                    count += 1;
+                    cur = Some((start, end));
+                }
+                None => cur = Some((start, end)),
+            }
+        }
+        if cur.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// On-disk free-tree items for `self` merged with `other`, in canonical
+    /// `(group, length, start)` order.  This walks both sorted range maps and
+    /// coalesces on the fly, so the commit path no longer clones the whole
+    /// live map (`final_free()`) just to count or encode its ranges.
+    ///
+    /// `self` and `other` are disjoint by construction (pending blocks were
+    /// removed from the live map before being freed); an overlap is rejected
+    /// as corruption rather than silently double-counted.
+    pub fn merged_items(&self, other: &FreeSpaceMap) -> Result<Vec<(Vec<u8>, Vec<u8>)>, WError> {
+        let mut a = self.ranges.iter().peekable();
+        let mut b = other.ranges.iter().peekable();
+        let mut list: Vec<(u32, u32, u64)> = Vec::new();
+        let mut cur: Option<(u64, u64)> = None;
+        loop {
+            let next = match (a.peek(), b.peek()) {
+                (Some((&sa, &la)), Some((&sb, &lb))) => {
+                    if sa <= sb {
+                        Some((sa, la))
+                    } else {
+                        Some((sb, lb))
+                    }
+                }
+                (Some((&sa, &la)), None) => Some((sa, la)),
+                (None, Some((&sb, &lb))) => Some((sb, lb)),
+                (None, None) => None,
+            };
+            let Some((start, len)) = next else { break };
+            let from_a = a.peek().map(|(&s, _)| s == start).unwrap_or(false);
+            if from_a {
+                a.next();
+            } else {
+                b.next();
+            }
+            let end = start + len;
+            match cur {
+                Some((cs, ce)) if ce == start && group_of(ce - 1) == group_of(start) => {
+                    cur = Some((cs, end));
+                }
+                Some((_, ce)) if start < ce => return Err(WError::Corrupt),
+                Some((cs, ce)) => {
+                    list.push((group_of(cs), (ce - cs) as u32, cs));
+                    cur = Some((start, end));
+                }
+                None => cur = Some((start, end)),
+            }
+        }
+        if let Some((cs, ce)) = cur {
+            list.push((group_of(cs), (ce - cs) as u32, cs));
+        }
+        list.sort_unstable_by(|x, y| x.cmp(y));
+        use ffs2_core::key::{make_free_key, MAX_KEY_LEN};
+        let mut out = Vec::with_capacity(list.len());
+        for (group, len, start) in list {
+            let mut key = [0u8; MAX_KEY_LEN];
+            let klen = match make_free_key(group, len, start, &mut key) {
+                Ok(n) => n,
+                Err(_) => return Err(WError::Corrupt),
+            };
+            let mut value = [0u8; ffs2_core::free_space::FREE_VALUE_SIZE];
+            FreeExtent::new(group, len, start, 0).encode_value(&mut value);
+            out.push((key[..klen].to_vec(), value.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// On-disk free-tree items in canonical `(group, length, start)` order.
     pub fn items(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         use ffs2_core::key::{make_free_key, MAX_KEY_LEN};

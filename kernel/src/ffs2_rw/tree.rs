@@ -50,6 +50,66 @@ fn fits(count: usize, bytes: usize, klen: usize, vlen: usize) -> bool {
         && NODE_HEADER_SIZE + (count + 1) * 8 + bytes + klen + vlen <= BLOCK_SIZE
 }
 
+/// Count-only equivalent of [`TreeShape::new`]: the exact number of nodes a
+/// tree with these items occupies, without materialising every leaf's item
+/// index list.  The free/refcount fixed point calls this many times per
+/// commit, so it must not allocate O(items) index vectors.
+///
+/// Level 0 is packed from `(key_len, value_len)` exactly like `pack_groups`.
+/// Above level 0 an entry is `(first key of the child node, 8-byte child
+/// pointer)`, so only each node's first item index and entry count matter.
+pub fn required_nodes(items: &[Item]) -> Result<usize, WError> {
+    if items.is_empty() {
+        // TreeShape::new(empty) is one empty leaf.
+        return Ok(1);
+    }
+    let mut nodes: Vec<(usize, usize)> = Vec::new();
+    let mut first = 0usize;
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for (i, (k, v)) in items.iter().enumerate() {
+        if !fits(count, bytes, k.len(), v.len()) {
+            if count == 0 {
+                return Err(WError::NoSpace);
+            }
+            nodes.push((first, count));
+            first = i;
+            count = 0;
+            bytes = 0;
+        }
+        count += 1;
+        bytes += k.len() + v.len();
+    }
+    nodes.push((first, count));
+    let mut total = nodes.len();
+    let mut depth = 0usize;
+    while nodes.len() > 1 {
+        depth += 1;
+        if depth > MAX_TREE_DEPTH as usize {
+            return Err(WError::TooDeep);
+        }
+        let mut next: Vec<(usize, usize)> = Vec::new();
+        let mut first = nodes[0].0;
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for &(node_first, _) in &nodes {
+            let klen = items[node_first].0.len();
+            if !fits(count, bytes, klen, 8) {
+                next.push((first, count));
+                first = node_first;
+                count = 0;
+                bytes = 0;
+            }
+            count += 1;
+            bytes += klen + 8;
+        }
+        next.push((first, count));
+        total += next.len();
+        nodes = next;
+    }
+    Ok(total)
+}
+
 fn pack_groups(entries: &[(usize, usize)]) -> Result<Vec<Vec<usize>>, WError> {
     if entries.is_empty() {
         return Ok(Vec::new());
@@ -178,11 +238,25 @@ pub fn build_tree<D: BlockDevice>(
             encode_empty_node_seeded(&mut buf, tree_id, 0, generation, 0, seed)
                 .map_err(|_| WError::Corrupt)?;
         } else {
-            let mut entries: Vec<Item> = Vec::with_capacity(group.len());
+            // Encode straight from the caller's items.  The earlier code
+            // cloned every item into a temporary `Vec<Item>` per leaf, which
+            // for a 99k-block volume was ~6k key/value allocations and a full
+            // copy of the checksum tree on every commit.
+            let mut enc = NodeEncoder::new(
+                &mut buf,
+                tree_id,
+                0,
+                generation,
+                0,
+                group.len(),
+                seed,
+            )
+            .map_err(|_| WError::Corrupt)?;
             for &i in group {
-                entries.push((items[i].0.clone(), items[i].1.clone()));
+                let (k, v) = &items[i];
+                enc.push(k, v).map_err(|_| WError::Corrupt)?;
             }
-            encode_entries(&mut buf, tree_id, 0, generation, &entries, seed)?;
+            enc.finish().map_err(|_| WError::Corrupt)?;
         }
         write_block(dev, block, &buf).map_err(|_| WError::Io)?;
         prev_blocks.push(block);
@@ -193,14 +267,22 @@ pub fn build_tree<D: BlockDevice>(
         for node in level {
             let block = blocks[next];
             next += 1;
-            let mut entries: Vec<Item> = Vec::with_capacity(node.len());
+            let mut enc = NodeEncoder::new(
+                &mut buf,
+                tree_id,
+                level_no,
+                generation,
+                0,
+                node.len(),
+                seed,
+            )
+            .map_err(|_| WError::Corrupt)?;
             for &(first, child) in node {
-                entries.push((
-                    items[first].0.clone(),
-                    prev_blocks[child].to_le_bytes().to_vec(),
-                ));
+                let ptr = prev_blocks[child].to_le_bytes();
+                enc.push(&items[first].0, &ptr)
+                    .map_err(|_| WError::Corrupt)?;
             }
-            encode_entries(&mut buf, tree_id, level_no, generation, &entries, seed)?;
+            enc.finish().map_err(|_| WError::Corrupt)?;
             write_block(dev, block, &buf).map_err(|_| WError::Io)?;
             cur_blocks.push(block);
         }
@@ -208,10 +290,6 @@ pub fn build_tree<D: BlockDevice>(
     }
     let root = *prev_blocks.first().ok_or(WError::Corrupt)?;
     Ok(TreeRoot::new(root, shape.root_level(), generation))
-}
-
-pub fn required_nodes(items: &[Item]) -> Result<usize, WError> {
-    Ok(TreeShape::new(items)?.node_count())
 }
 
 /// Collect every node block of a tree, root first.  Rejects cycles and

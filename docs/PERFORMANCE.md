@@ -951,11 +951,65 @@ run passed all assertions.
 * **ATA PIO is the per-block floor.**  ~12 ms per 4 KiB block on an idle host
   (8 sectors x 256 `outsw` + per-sector status polling).  Bus-master IDE DMA is
   the fix; it is a new driver path (PRD table, BMIDE registers), not a tweak.
-* **Derived trees are rebuilt every commit** (checksum/free/refcount/root), so
-  commit I/O grows with allocated blocks.  Path-copying the packed checksum
-  tree (32 blocks per item, 16-byte keys) is the next structural step; it
-  needs the same COW-node accounting and an fsck/fixture round trip.
+* **Free/refcount/root derived trees are still rebuilt every commit.**  The
+  packed checksum tree is now path-copied from a published item list (see the
+  derived-tree section below), which removed the ~130-node rebuild per small
+  write; the remaining trees are 1-2 nodes on the tested volume.  Path-copying
+  them would save a few blocks, not the dominant cost.
 * **AHCI/NVMe are untested on real hardware here.**  The QEMU evidence is
   `make test-fs` (AHCI/NVMe FAT32 mounts), `make test-4kn`, `make test-ffs2`,
   and the driver suites in `tests/nvme/` and `tests/ahci/`; no physical SATA or
   NVMe device was exercised.
+
+## Follow-up: FFS2 derived-tree commit on a 1.5 GiB volume (measured 2026-11-24)
+
+The 96 MiB fixture above has only a handful of allocated blocks, so it cannot
+show the derived-tree cost that dominates a desktop profile.  This measurement
+uses `tests/fs/ffs2_commit_perf_test.py` / `make test-ffs2-perf`:
+
+* a raw 1536 MiB FFS2 volume as `ata1s` (whole-volume, not an MBR partition),
+  filled by the host writer with a 384 MiB file: **98,304 data blocks**,
+  ~6.2k packed checksum windows (~130 checksum-tree nodes);
+* the same image bytes (a cached sparse file copied to `/dev/shm`) for every
+  run, mounted `ffs2 ata1s /mnt/big`;
+* three 4 KiB rows from `tests/fs/ffs2_perf.c`: `w4k` = 24 appends,
+  `w4kov` = 24 overwrites of an 8-block window, `w4kfs` = 12 appends with
+  `fsync` after each; one commit per write plus the open/truncate commit;
+* guest `rdtsc` per operation (median and mean) and the kernel's per-commit
+  counters (`+meta`, `-freed`, `total_ms`) read through `ffs2stat`;
+* host wall clock per guest operation from the serial harness.
+
+Baseline is main `d0edc7e2` plus the same `ffs2stat` commit-shape telemetry and
+the same probe.  Four runs were interleaved (base, final, base, final) because
+other workstreams kept two TCG guests on the four host cores; the table uses
+the lighter pair (base-2/final-2), which is the conservative comparison.
+
+| row | commits/op | base commit ms/op (median) | final commit ms/op (median) | speed-up | base host ms/op | final host ms/op | base `+meta` | final `+meta` |
+|---|---|---|---|---|---|---|---|---|
+| `w4k` (4 KiB append) | 1.08 | 173.5 (158.8) | 5.6 (6.1) | **31.0x** | 189.3 | 16.0 | 145 | 8 |
+| `w4kov` (4 KiB overwrite) | 1.04 | 130.1 (120.6) | 5.0 (6.3) | **26.0x** | 143.5 | 16.0 | 145 | 9 |
+| `w4kfs` (append + fsync) | 1.08 | 198.2 (196.4) | 4.8 (5.4) | **41.3x** | 223.7 | 24.1 | 145 | 8 |
+
+Kernel commit time for the whole 64-commit run fell from **9,665 ms to
+310 ms** (31.2x); the worst single commit fell from 248 ms to 21 ms, and the
+slow-commit (>250 ms) counter went from 0-54 to 0.  A second final run
+(`ab-final-3`) measured 5.8/6.3/5.6 ms per commit.  The heavy-load base
+run (base-1) measured 614.8/438.6/286.2 ms, while the final path stayed at
+5.0-5.8 ms per commit in both final runs, so the direction is not a load
+artifact.  Large
+transactions (the 300 MiB write and the whole-file/snapshot deletes in
+`make test-largefile`) still take the from-scratch canonical checksum rebuild,
+so their tree shape and reclamation match the old implementation exactly.
+
+`+meta` is the load-independent structural number: the old commit wrote
+**145** metadata blocks (~580 KiB) for every 4 KiB write because it rebuilt the
+whole checksum tree; the new commit path-copies the changed checksum windows
+and rewrites the 1-2 node free/refcount/root trees, so it writes **8-9**.
+`tests/fs/ffs2_commit_perf_test.py` fails with `--max-meta 32` (the default)
+on the baseline kernel for all three rows and passes on the new one.
+
+Host fsck on the resulting volume is clean after every run.  Crash safety is
+covered by the unchanged FFS2 gate (`make test-ffs2`: power-cut stages 1-5,
+snapshot create/delete/live-write crash matrix, 53 snapshot checks); the
+commit still writes data, flushes, writes metadata, flushes, then publishes
+the primary+backup superblock pair.

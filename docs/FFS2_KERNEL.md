@@ -201,10 +201,17 @@ discard freed blocks (hint, non-fatal)
 * The inode, extent and directory trees are path-copied.  Every changed node on
   the path is reallocated; untouched subtrees are reused; replaced nodes go to
   `pending_free`.
-* The checksum, free, refcount and root trees are rebuilt from their item maps
-  every commit.  The free/refcount node reservation is iterated to a fixed
-  point, and `TreeShape` computes the exact node count before a block is
-  reserved, so reservations and written nodes match.
+* The checksum tree is path-copied as well.  The writable mount captures its
+  canonical item list; a commit diffs the list against the live checksums and
+  rewrites only the leaves whose packed 16-block window changed.  A dirty set
+  that is too large or too scattered falls back to the full canonical rebuild.
+* The free, refcount and root trees are rebuilt from their item maps every
+  commit.  The refcount item list comes from a coalesced run index maintained
+  by `refs_inc`/`refs_dec` (O(runs), not O(allocated blocks)); the free list is
+  a two-way merge of the live and pending-free maps.  The free/refcount node
+  reservation is iterated to a fixed point, with each item list cached by a
+  mutation revision, and `TreeShape`/`required_nodes` compute the exact node
+  count before a block is reserved, so reservations and written nodes match.
 * A block freed by the transaction is written into the new free tree but stays
   in `pending_free` until the commit barrier returns.  It is never allocated by
   the same transaction, so a block reachable from the old generation cannot be
@@ -242,9 +249,59 @@ deferred-free set realized by this commit, `ms` is TSC-measured using the PIT
 calibration — under QEMU TCG that calibration is only indicative; use the
 guest `rdtsc` harness in `tests/fs/ffs2_perf_test.py` for A/B numbers.)
 
+`ffs2stat <mount>` appends the same per-boot telemetry
+(`commits`, `total_ms`, `max_ms`, `slow`, `last_meta`, `last_freed`) to its
+existing `gen/seq/total/free/dirty/pending` line.  The large-image benchmark
+reads the last commit's `+meta`/`-freed` shape from there, so it can assert the
+derived-tree cost without a serial line per commit.
+
 The VFS calls one transaction per mutation.  A failed operation before commit
 is discarded by reloading the published state; an I/O failure during commit
 marks the mount write-failed and refuses further writes until remount.
+
+### Derived-tree cost for many small writes
+
+A desktop workload (a Firefox profile) performs hundreds of small writes and
+each `write(2)` is one COW transaction.  On a 1.5 GiB volume with ~99k
+allocated data blocks the checksum tree holds ~6.2k packed windows (~130
+nodes), so the first implementation rewrote the whole checksum, free, refcount
+and root trees on every commit: ~145 metadata blocks (~580 KiB) per 4 KiB
+write, with commits of 250-1000 ms under TCG.  The commit path now:
+
+* captures the published canonical checksum item list at mount;
+* records every checksummed data block in `dirty_checksums` when it is written
+  or freed;
+* clusters the dirty blocks, snaps each cluster to safe published window
+  boundaries (binary search), repacks only those windows, and path-copies the
+  changed leaves with the existing `apply_changes`;
+* derives refcount items from `RefcountRuns`, a coalesced
+  `(start, len, count)` index updated in O(log runs) by
+  `refs_inc`/`refs_dec` instead of walking the per-block map;
+* caches each free/refcount item list by mutation revision so the fixed point
+  walks a map once per change (the old loop walked `refs` and copied the
+  merged free map two or three times per iteration plus a post-loop pass);
+* counts nodes with a count-only `required_nodes` and encodes `build_tree`
+  leaves directly from the item list, with no per-leaf `Vec<Item>` clones.
+
+The dirty checksum set falls back to the full canonical rebuild when it has
+more than 512 blocks, more than 32 clusters or a cluster span over 32768
+blocks (for example a whole-file delete); the free, refcount and root trees
+are still rebuilt from their maps, which is 1-2 nodes each.  The on-disk
+format, superblock publication order, `pending_free` deferral and snapshot
+pinning are unchanged.
+
+`tests/ffs2/ref_runs_test.rs` is a host property test (300k random
+increment/decrement operations checked against a per-block model, including
+canonical coalescing and splits) and runs from `tests/ffs2/run.sh`.
+`tests/fs/ffs2_commit_perf_test.py` / `make test-ffs2-perf` is the focused
+large-image benchmark.  On the 1536 MiB / 98,304-data-block fixture (4 KiB
+writes, one commit each, interleaved TCG runs) the baseline wrote 145 metadata
+blocks and took 130-198 ms per commit while the new path writes 8-9 blocks and
+takes 4.8-5.6 ms per commit (26-41x); the whole 64-commit run fell from
+9,665 ms to 310 ms, and host wall time per guest write fell 9-12x.  The
+benchmark's default `--max-meta 32` bound fails on the baseline kernel and
+passes here.  See [PERFORMANCE.md](PERFORMANCE.md#follow-up-ffs2-derived-tree-commit-on-a-15-gib-volume-measured-2026-11-24)
+for the full table and method.
 
 ## Extended attributes and POSIX ACLs
 
@@ -422,6 +479,14 @@ make test-fs         # full filesystem regression (includes the read-only test)
 * AHCI (`ahci1`) and NVMe (`nvme0`) mounts;
 * the boot disk sha256 is unchanged.
 
+`tests/fs/ffs2_fragmented_test.py` covers the multi-level derived trees that a
+mostly-contiguous benchmark image does not: 400 × 64 KiB files with every
+other one unlinked leave 202 interleaved free ranges, so the kernel free and
+refcount B-trees grow an internal level.  The guest mounts read-write, writes,
+creates/deletes a snapshot and writes again; the host then checks
+`fsck.ffs2 --check`, exact retained-file bytes, absence of a deleted file, and
+that `ffs2-write` still accepts the image.
+
 `tests/fs/ffs2_rw_test.py` covers offset-0 replace, mid-extent offset writes,
 truncate grow/shrink/shrink-to-inline, create, mkdir, file and directory
 rename (including across parents), unlink, rmdir (including `ENOTEMPTY`),
@@ -537,6 +602,12 @@ A38 USB storage, GPT and RTC/NTP):
   refuses unique data/metadata corruption, snapshots, xattrs and tree
   reallocation.  `ffs2-write --repair-ring` and `repair-refcounts` remain the
   writer-side transactions.
+* **Commit cost.** The checksum tree is path-copied; the free, refcount and
+  root trees are still rebuilt from their maps each commit (1-2 nodes on the
+  1.5 GiB / 99k-block volume).  A very large or scattered dirty checksum set
+  falls back to the full rebuild by design.  There is no journal, no format
+  change, no write-combining/batching, and the performance evidence is QEMU
+  TCG only, not physical hardware.
 * **VFS limits:** names 64 bytes, 1024 cached nodes.  File size and offsets
   are `u64`; FFS2 inode sizes are `u64` and extents have a `u32` 4 KiB-block
   length, so a single extent addresses 16 TiB and larger files use multiple
