@@ -640,27 +640,10 @@ pub unsafe fn unshare_fd_table(t: *mut Task) -> bool {
 }
 
 /// Block until a child exits, then return its exit code. Does not reap.
-/// `parent` is the caller's pid: only the process that created the child may
-/// wait for it.  Threads are not waitable (their group leader is).
+/// `parent` is the caller's process id: only the process that created the
+/// child may wait for it.  Threads are not waitable (their group leader is).
 pub fn wait_pid(pid: u32, parent: u32) -> i64 {
-    loop {
-        unsafe {
-            if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
-                return -3;
-            }
-            let t = &TASKS[pid as usize];
-            if t.parent != parent || t.thread != 0 {
-                return -3;
-            }
-        }
-        match state_of(pid) {
-            None => return -3,
-            Some(TASK_ZOMBIE) => {
-                return exit_code_of(pid).unwrap_or(0) as i64;
-            }
-            Some(_) => sleep_ms(5),
-        }
-    }
+    unsafe { wait_pid_blocking(pid, parent) }
 }
 
 pub unsafe fn current() -> *mut Task {
@@ -1401,6 +1384,10 @@ pub struct NativeThreadInfo {
 
 pub unsafe fn native_thread_info(tgid: u32, tid: u32) -> Option<NativeThreadInfo> {
     let _g = SCHED_LOCK.lock();
+    native_thread_info_locked(tgid, tid)
+}
+
+unsafe fn native_thread_info_locked(tgid: u32, tid: u32) -> Option<NativeThreadInfo> {
     for i in 0..MAX_TASKS {
         let t = &TASKS[i];
         if t.used != 0
@@ -1418,6 +1405,32 @@ pub unsafe fn native_thread_info(tgid: u32, tid: u32) -> Option<NativeThreadInfo
         }
     }
     None
+}
+
+/// One join wait step: return immediately when the thread is gone/zombie/
+/// detached, otherwise block the caller until a thread exit wakes it.  Unlike
+/// `sleep_ms(1)` polling this costs one context switch, not one timer tick.
+pub unsafe fn native_thread_wait(tgid: u32, tid: u32) -> Option<NativeThreadInfo> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    {
+        let _g = SCHED_LOCK.lock();
+        match native_thread_info_locked(tgid, tid) {
+            None => return None,
+            Some(info) if info.zombie || info.detached => return Some(info),
+            Some(_) => {}
+        }
+        // Publish the blocked state under the lock, then schedule outside it.
+        // A thread exit after this point calls wake_sleeper(tgid), which sees
+        // BLOCKED and makes the joiner runnable; there is no lost wakeup.
+        (*me).wake_tick = 0;
+        (*me).wait_kind = WAIT_NONE;
+        (*me).state = TASK_BLOCKED;
+    }
+    schedule();
+    native_thread_info(tgid, tid)
 }
 
 /// Mark `tid` detached.  Returns `Some((slot, zombie))` when the thread
@@ -2094,6 +2107,21 @@ unsafe fn abandon_native_group(tgid: u32, gen: u32, except: *mut Task, code: i32
             n += 1;
         }
     }
+    // If the group leader is now a zombie, its parent may be blocked in wait.
+    // A thread fault reaches here without the normal leader `task_exit` wake,
+    // so the wake must not be tied to `except`.
+    let mut wake = 0u32;
+    {
+        let _g = SCHED_LOCK.lock();
+        if let Some(leader) = task_mut(tgid) {
+            if (*leader).state == TASK_ZOMBIE {
+                wake = (*leader).parent;
+            }
+        }
+    }
+    if wake != 0 {
+        wake_parent(wake);
+    }
     n
 }
 
@@ -2197,8 +2225,15 @@ unsafe fn reap_dead_threads() {
         if (*t).used == 0
             || (*t).thread == 0
             || (*t).state != TASK_ZOMBIE
-            || t == me
         {
+            continue;
+        }
+        if t == me {
+            // An exiting native thread cannot reap its own slot, but the
+            // request must survive this schedule or nothing would retry it.
+            if (*t).abi == 0 && (*t).detached != 0 {
+                pending = true;
+            }
             continue;
         }
         // A joinable native thread is reaped by SYS_THREAD_JOIN; only a
@@ -2208,6 +2243,18 @@ unsafe fn reap_dead_threads() {
             continue;
         }
         if (*t).pml4 == cr3 {
+            // Reaping a zombie does not destroy its address space: the
+            // running task in the same PML4 holds its own reference, so the
+            // `frame::ref_drop` in finalize_reap cannot be the last one.
+            // Native detached/group-exit threads therefore leave their slot
+            // promptly instead of waiting for the whole process to exit.
+            if (*t).abi == 0
+                && (*t).detached != 0
+                && crate::frame::refs((*t).pml4) >= 2
+            {
+                reap(i as u32);
+                continue;
+            }
             pending = true;
             continue;
         }
@@ -2732,6 +2779,10 @@ fn child_matches_native(t: &Task, parent: u32, want_pid: i32) -> bool {
 /// children; the Linux wait4 path uses `find_child_event`.
 pub unsafe fn has_native_child(parent: u32, want_pid: i32) -> bool {
     let _g = SCHED_LOCK.lock();
+    has_native_child_locked(parent, want_pid)
+}
+
+unsafe fn has_native_child_locked(parent: u32, want_pid: i32) -> bool {
     TASKS
         .iter()
         .any(|t| child_matches_native(t, parent, want_pid))
@@ -2744,6 +2795,15 @@ pub unsafe fn find_native_child_event(
     want_cont: bool,
 ) -> Option<ChildEvent> {
     let _g = SCHED_LOCK.lock();
+    find_native_child_event_locked(parent, want_pid, want_stop, want_cont)
+}
+
+unsafe fn find_native_child_event_locked(
+    parent: u32,
+    want_pid: i32,
+    want_stop: bool,
+    want_cont: bool,
+) -> Option<ChildEvent> {
     for i in 0..MAX_TASKS {
         let t = &TASKS[i];
         if t.state == TASK_ZOMBIE && child_matches_native(t, parent, want_pid) {
@@ -2791,6 +2851,65 @@ pub unsafe fn find_native_child_event(
         }
     }
     None
+}
+
+/// Block until a native child changes state.  Returns the event, or `None`
+/// when the caller must re-check (a signal or another event woke it).  The
+/// event scan and the BLOCKED store happen under one `SCHED_LOCK`, so a child
+/// exit between them cannot lose the wakeup.
+pub unsafe fn wait_native_child_event(
+    parent: u32,
+    want_pid: i32,
+    want_stop: bool,
+    want_cont: bool,
+) -> Option<ChildEvent> {
+    let me = current();
+    if me.is_null() {
+        return None;
+    }
+    {
+        let _g = SCHED_LOCK.lock();
+        if let Some(ev) = find_native_child_event_locked(parent, want_pid, want_stop, want_cont) {
+            return Some(ev);
+        }
+        if !has_native_child_locked(parent, want_pid) {
+            return None;
+        }
+        (*me).wake_tick = 0;
+        (*me).wait_kind = WAIT_NONE;
+        (*me).state = TASK_BLOCKED;
+    }
+    schedule();
+    None
+}
+
+/// Blocking `SYS_WAIT`: same parent/thread rules as the historical polling
+/// loop, but a child exit wakes the parent immediately instead of after a
+/// 5 ms sleep.  This is the hot path of the native fork benchmark.
+pub unsafe fn wait_pid_blocking(pid: u32, parent: u32) -> i64 {
+    let me = current();
+    loop {
+        {
+            let _g = SCHED_LOCK.lock();
+            if pid as usize >= MAX_TASKS || TASKS[pid as usize].used == 0 {
+                return -3;
+            }
+            let t = &TASKS[pid as usize];
+            if t.parent != parent || t.thread != 0 {
+                return -3;
+            }
+            if t.state == TASK_ZOMBIE {
+                return t.exit_code as i64;
+            }
+            if me.is_null() {
+                return -3;
+            }
+            (*me).wake_tick = 0;
+            (*me).wait_kind = WAIT_NONE;
+            (*me).state = TASK_BLOCKED;
+        }
+        schedule();
+    }
 }
 
 pub unsafe fn set_sig_state(pid: u32, p: u64) {

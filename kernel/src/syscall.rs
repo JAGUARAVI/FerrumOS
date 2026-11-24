@@ -137,6 +137,9 @@ const SYS_GETTID: u64 = 87;
 const SYS_SET_TLS: u64 = 88;
 /// `get_tls()` -> the caller's IA32_FS_BASE.
 const SYS_GET_TLS: u64 = 89;
+/// `mmap_lazy(len, prot)`: same result as `SYS_MMAP` but frames are allocated
+/// on first touch (thread stacks).  Native-only.
+const SYS_MMAP_LAZY: u64 = 90;
 /// One registered set holds at most 64 descriptors (8 bytes of input each).
 const NATIVE_POLLSET_FDS: usize = 64;
 /// Per-address-space registered sets.  Small on purpose: a process that needs
@@ -545,6 +548,7 @@ unsafe fn dispatch_raw(
                 0
             }
             SYS_GET_TLS => sched::fs_base_current() as i64,
+            SYS_MMAP_LAZY => sys_mmap_lazy(a as usize, b as u32),
             SYS_WAIT_STATUS => sys_wait_status(a as i32, b as u32, c),
             SYS_IOCTL => sys_ioctl(a as i32, b as u32, c),
             SYS_SETSID => sys_setsid(),
@@ -1690,34 +1694,32 @@ unsafe fn sys_thread_join(tid: u32, status_ptr: u64) -> i64 {
     }
     let tgid = (*src).tgid;
     loop {
-        match sched::native_thread_info(tgid, tid) {
+        let info = match sched::native_thread_wait(tgid, tid) {
             None => return ENOENT,
-            Some(info) => {
-                if info.detached {
-                    return EINVAL;
-                }
-                if info.zombie {
-                    if status_ptr != 0 {
-                        let pml4 = (*src).pml4;
-                        if user::copy_to_user(
-                            pml4,
-                            status_ptr,
-                            &info.code.to_le_bytes(),
-                        )
-                        .is_err()
-                        {
-                            return EFAULT;
-                        }
-                    }
-                    sched::reap(info.slot);
-                    return 0;
+            Some(info) => info,
+        };
+        if info.detached {
+            return EINVAL;
+        }
+        if info.zombie {
+            if status_ptr != 0 {
+                let pml4 = (*src).pml4;
+                if user::copy_to_user(
+                    pml4,
+                    status_ptr,
+                    &info.code.to_le_bytes(),
+                )
+                .is_err()
+                {
+                    return EFAULT;
                 }
             }
+            sched::reap(info.slot);
+            return 0;
         }
         if crate::native_sig::pending() {
             return EINTR;
         }
-        sched::sleep_ms(1);
     }
 }
 
@@ -1759,7 +1761,7 @@ unsafe fn sys_brk(addr: u64) -> i64 {
         let start = (old + 4095) & !4095;
         let end = (addr + 4095) & !4095;
         if end > start {
-            if user::map_range((*t).pml4, start, end - start, true, false).is_err() {
+            if !crate::vmm::map_eager_range((*t).pml4, start, end - start, true, false) {
                 return ENOMEM;
             }
         }
@@ -2588,6 +2590,16 @@ unsafe fn sys_input(ptr: u64, max: usize, timeout_ms: u64) -> i64 {
 }
 
 unsafe fn sys_mmap(len: usize, prot: u32) -> i64 {
+    sys_mmap_inner(len, prot, false)
+}
+
+/// Native demand-zero `mmap`: page tables only, no frames until first touch.
+/// Used for thread stacks, where most of the reserved stack is never used.
+unsafe fn sys_mmap_lazy(len: usize, prot: u32) -> i64 {
+    sys_mmap_inner(len, prot, true)
+}
+
+unsafe fn sys_mmap_inner(len: usize, prot: u32, lazy: bool) -> i64 {
     if len == 0 {
         return EINVAL;
     }
@@ -2600,7 +2612,18 @@ unsafe fn sys_mmap(len: usize, prot: u32) -> i64 {
     if addr + len as u64 > user::USER_MMAP_LIMIT {
         return ENOMEM;
     }
-    if user::map_range((*t).pml4, addr, len as u64, prot & 1 != 0 || prot == 0, prot & 2 != 0).is_err() {
+    // Historical native `SYS_MMAP` interpretation: bit 0 is writable and bit
+    // 1 is executable (the userland constants are the Linux PROT_* values,
+    // but the kernel contract predates them).  Preserve it: apitest and the
+    // browser write through `mmap(8192, 1)`.
+    let writable = prot & 0x1 != 0 || prot == 0;
+    let exec = prot & 0x2 != 0;
+    let ok = if lazy {
+        crate::vmm::map_zero_range((*t).pml4, addr, len as u64, writable, exec)
+    } else {
+        crate::vmm::map_eager_range((*t).pml4, addr, len as u64, writable, exec)
+    };
+    if !ok {
         return ENOMEM;
     }
     (*t).mmap_next = addr + len as u64;
@@ -3200,7 +3223,10 @@ unsafe fn sys_wait_status(pid: i32, options: u32, status_ptr: u64) -> i64 {
         if crate::native_sig::pending() {
             return EINTR;
         }
-        sched::sleep_ms(5);
+        // Block until a child changes state (or a signal wakes us).  The
+        // event scan and the block are one scheduler critical section, so an
+        // exit cannot be missed.
+        let _ = sched::wait_native_child_event(parent, pid, want_stop, want_cont);
     }
 }
 

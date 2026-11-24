@@ -14,6 +14,7 @@ const COW_BYTES: usize = 4 * 1024 * 1024;
 const EAGER_BYTES: usize = 8 * 1024 * 1024;
 const FORK_ITERS: usize = 6;
 const TEARDOWN_ITERS: usize = 6;
+static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn fail(what: &str) -> ! {
     println!("NATIVEFORK-FAIL {}", what);
@@ -33,6 +34,29 @@ fn info_free() -> u64 {
         return 0;
     }
     si.free_mem
+}
+
+fn tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi,
+                         options(nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+/// Convert a TSC delta to nanoseconds without a 128-bit division.  A broken
+/// calibration (hz < 1 kHz) yields 0; the gate treats 0 as a failed metric.
+fn tsc_to_ns(delta: u64) -> u64 {
+    let hz = TSC_HZ.load(core::sync::atomic::Ordering::Relaxed);
+    if hz < 1_000 {
+        return 0;
+    }
+    let secs = delta / hz;
+    let rem = delta % hz;
+    secs.saturating_mul(1_000_000_000)
+        .saturating_add(rem.saturating_mul(1_000_000_000) / hz)
 }
 
 fn touch(base: *mut u8, len: usize, val: u8) {
@@ -61,6 +85,25 @@ fn wait_status_ok(pid: u32, want: u32) -> bool {
     r == pid as isize && wifexited(st) && wexitstatus(st) == want
 }
 
+/// Fork/exit/wait without a touched mapping: isolates the address-space
+/// clone + task setup + teardown from the COW data pages.
+fn bench_fork_empty() -> u64 {
+    let t0 = tsc();
+    let mut ok = true;
+    for _ in 0..FORK_ITERS {
+        let pid = fork();
+        if pid == 0 {
+            exit(0);
+        }
+        if pid < 0 || !wait_status_ok(pid as u32, 0) {
+            ok = false;
+            break;
+        }
+    }
+    check(ok, "fork-empty-loop");
+    tsc_to_ns(tsc().saturating_sub(t0))
+}
+
 /// Fork/COW/teardown timing over a touched private mapping.  Each child
 /// writes every page (breaking COW), exits, and the parent waits/reaps.
 fn bench_fork_cow() -> (u64, u64) {
@@ -71,7 +114,7 @@ fn bench_fork_cow() -> (u64, u64) {
     let base = p as *mut u8;
     touch(base, COW_BYTES, 0x5a);
 
-    let t0 = clock_monotonic_ns();
+    let t0 = tsc();
     let mut ok = true;
     for _ in 0..FORK_ITERS {
         let pid = fork();
@@ -88,13 +131,13 @@ fn bench_fork_cow() -> (u64, u64) {
             break;
         }
     }
-    let fork_cow = clock_monotonic_ns().saturating_sub(t0);
+    let fork_cow = tsc_to_ns(tsc().saturating_sub(t0));
     check(ok, "fork-cow-loop");
     let _ = munmap(p as usize, COW_BYTES);
 
     // Teardown: the child allocates and touches a fresh private mapping, then
     // exits; the parent only waits.  This measures child mm teardown + reap.
-    let t0 = clock_monotonic_ns();
+    let t0 = tsc();
     for _ in 0..TEARDOWN_ITERS {
         let pid = fork();
         if pid == 0 {
@@ -114,7 +157,7 @@ fn bench_fork_cow() -> (u64, u64) {
             break;
         }
     }
-    let teardown = clock_monotonic_ns().saturating_sub(t0);
+    let teardown = tsc_to_ns(tsc().saturating_sub(t0));
     check(ok, "teardown-loop");
     (fork_cow, teardown)
 }
@@ -122,6 +165,12 @@ fn bench_fork_cow() -> (u64, u64) {
 #[no_mangle]
 pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     println!("NATIVEFORK start");
+    {
+        let mut si = SysInfo::zeroed();
+        if info(&mut si) == 0 {
+            TSC_HZ.store(si.tsc_hz, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
     let parent = getpid() as u32;
     let parent_tid = gettid();
     check(parent > 0, "parent-pid");
@@ -270,14 +319,16 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     println!("NATIVEFORK-OK SHARE");
 
     let (fork_cow_ns, teardown_ns) = bench_fork_cow();
+    let fork_empty_ns = bench_fork_empty();
     println!(
-        "NATIVEFORK-METRIC fork_cow_ns={} iters={} bytes={} teardown_ns={} teardown_iters={} eager_delta_kb={}",
+        "NATIVEFORK-METRIC fork_cow_ns={} iters={} bytes={} teardown_ns={} teardown_iters={} eager_delta_kb={} fork_empty_ns={}",
         Dec(fork_cow_ns as i64),
         Dec(FORK_ITERS as i64),
         Dec(COW_BYTES as i64),
         Dec(teardown_ns as i64),
         Dec(TEARDOWN_ITERS as i64),
-        Dec((delta / 1024) as i64)
+        Dec((delta / 1024) as i64),
+        Dec(fork_empty_ns as i64)
     );
     println!("NATIVEFORK-RESULT PASS");
     0

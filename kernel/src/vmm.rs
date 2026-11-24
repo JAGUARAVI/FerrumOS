@@ -43,6 +43,11 @@ pub const CACHE: u64 = 1 << 52;
 /// two states is what lets text segments be shared without ever becoming
 /// writable through the COW fault path.
 pub const COW_RO: u64 = 1 << 53;
+/// Software bit: a native anonymous mapping page that has no backing frame
+/// yet.  The PTE is not present; a first read/write faults and allocates one
+/// zeroed frame.  This keeps `mmap`, `brk` growth and thread stacks cheap
+/// without per-page metadata: the flags live in the PTE itself.
+pub const ZERO: u64 = 1 << 54;
 pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -61,6 +66,8 @@ pub struct ForkSpace {
     pub pages_ro: u64,
     /// Leaves whose physical page belongs to an object (memfd/DRM/page cache).
     pub pages_shared: u64,
+    /// Demand-zero leaves (no frame yet).
+    pub pages_lazy: u64,
     /// Newly allocated intermediate page-table pages (not data pages).
     pub tables: u64,
 }
@@ -733,6 +740,150 @@ pub unsafe fn leaf_pte_ptr(pml4_phys: u64, va: u64) -> Option<*mut u64> {
     Some(&mut pt.entries[pt_index(va)] as *mut u64)
 }
 
+/// Materialise one native demand-zero leaf: allocate a zeroed frame and make
+/// the same PTE present with its stored permissions.
+pub unsafe fn materialize_zero_page(pte: *mut u64, va: u64) -> bool {
+    let old = *pte;
+    if old & PRESENT != 0 || old & ZERO == 0 {
+        return false;
+    }
+    let Some(pa) = pmm::alloc_zeroed_page() else {
+        return false;
+    };
+    *pte = pa | ((old & !ADDR_MASK & !ZERO) | PRESENT);
+    cpu::invlpg(va & !0xfff);
+    true
+}
+
+/// Return the leaf PTE slot for `va`, allocating missing intermediate tables.
+unsafe fn ensure_leaf_ptr<F: FnMut() -> Option<u64>>(
+    pml4_phys: u64,
+    va: u64,
+    alloc: &mut F,
+) -> Option<*mut u64> {
+    let pml4 = &mut *(phys_to_virt(pml4_phys) as *mut PageTable);
+    let pml4e = &mut pml4.entries[pml4_index(va)];
+    let pdpt = if *pml4e & PRESENT == 0 {
+        let page = alloc()?;
+        zero_phys_page(page);
+        *pml4e = page | PRESENT | WRITE | USER;
+        &mut *(phys_to_virt(page) as *mut PageTable)
+    } else {
+        if *pml4e & HUGE != 0 {
+            return None;
+        }
+        &mut *(phys_to_virt(*pml4e & ADDR_MASK) as *mut PageTable)
+    };
+    let pdpte = &mut pdpt.entries[pdpt_index(va)];
+    let pd = if *pdpte & PRESENT == 0 {
+        let page = alloc()?;
+        zero_phys_page(page);
+        *pdpte = page | PRESENT | WRITE | USER;
+        &mut *(phys_to_virt(page) as *mut PageTable)
+    } else {
+        if *pdpte & HUGE != 0 {
+            return None;
+        }
+        &mut *(phys_to_virt(*pdpte & ADDR_MASK) as *mut PageTable)
+    };
+    let pde = &mut pd.entries[pd_index(va)];
+    let pt = if *pde & PRESENT == 0 {
+        let page = alloc()?;
+        zero_phys_page(page);
+        *pde = page | PRESENT | WRITE | USER;
+        &mut *(phys_to_virt(page) as *mut PageTable)
+    } else {
+        if *pde & HUGE != 0 {
+            return None;
+        }
+        &mut *(phys_to_virt(*pde & ADDR_MASK) as *mut PageTable)
+    };
+    Some(&mut pt.entries[pt_index(va)] as *mut u64)
+}
+
+/// Eager native anonymous range: allocate and zero one frame per page and
+/// install it.  The leaf was non-present, and any translation for a previous
+/// mapping of the same VA was invalidated by `unmap_page`/`release_user_page`
+/// (or belongs to a fresh PML4), so no per-page `invlpg` is needed.  This is
+/// the fast path for `mmap`, `brk` growth and the initial stack.
+pub unsafe fn map_eager_range(
+    pml4_phys: u64,
+    va: u64,
+    size: u64,
+    writable: bool,
+    exec: bool,
+) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let Some(end) = va.checked_add(size) else {
+        return false;
+    };
+    let mut flags = PRESENT | USER | NX;
+    if writable {
+        flags |= WRITE;
+    }
+    if exec {
+        flags &= !NX;
+    }
+    let start = va & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    let mut p = start;
+    while p < end {
+        let Some(pte) = ensure_leaf_ptr(pml4_phys, p, &mut || pmm::alloc_zeroed_page()) else {
+            return false;
+        };
+        if *pte & PRESENT != 0 {
+            return false;
+        }
+        let Some(pa) = pmm::alloc_zeroed_page() else {
+            return false;
+        };
+        *pte = pa | flags;
+        p += PAGE_SIZE;
+    }
+    true
+}
+
+/// Install `[va, va+size)` as native demand-zero user pages.  Only the page
+/// tables are allocated; the first user or kernel access materialises a
+/// zeroed frame.  Refuses to overwrite a live mapping.
+pub unsafe fn map_zero_range(
+    pml4_phys: u64,
+    va: u64,
+    size: u64,
+    writable: bool,
+    exec: bool,
+) -> bool {
+    if size == 0 {
+        return true;
+    }
+    let Some(end) = va.checked_add(size) else {
+        return false;
+    };
+    let mut flags = USER | NX | ZERO;
+    if writable {
+        flags |= WRITE;
+    }
+    if exec {
+        flags &= !NX;
+    }
+    let start = va & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    let mut p = start;
+    while p < end {
+        let Some(pte) = ensure_leaf_ptr(pml4_phys, p, &mut || pmm::alloc_zeroed_page()) else {
+            return false;
+        };
+        if *pte & PRESENT != 0 {
+            return false;
+        }
+        *pte = flags;
+        p += PAGE_SIZE;
+    }
+    true
+}
+
 /// Break one native COW leaf: allocate a private page, copy the old contents
 /// and install it writable.  Returns false when the entry is not a writable
 /// COW page (a read-only [`COW_RO`] share or a genuine protection fault).
@@ -745,12 +896,20 @@ pub unsafe fn break_cow_page(pml4_phys: u64, va: u64) -> bool {
     let Some(pte) = leaf_pte_ptr(pml4_phys, va & !0xfff) else {
         return false;
     };
+    break_cow_pte(pte, va & !0xfff)
+}
+
+/// COW break for a caller that already holds the leaf PTE pointer, avoiding a
+/// second page-table walk in the fault path.
+unsafe fn break_cow_pte(pte: *mut u64, va: u64) -> bool {
     let old = *pte;
     if old & PRESENT == 0 || old & COW == 0 || old & WRITE != 0 {
         return false;
     }
     let old_pa = old & ADDR_MASK;
-    let Some(new_pa) = pmm::alloc_zeroed_page() else {
+    // The whole page is overwritten by the copy, so the zeroing pass of
+    // alloc_zeroed_page would be pure extra bandwidth in the #PF path.
+    let Some(new_pa) = pmm::alloc_page() else {
         return false;
     };
     core::ptr::copy_nonoverlapping(
@@ -768,13 +927,12 @@ pub unsafe fn break_cow_page(pml4_phys: u64, va: u64) -> bool {
     true
 }
 
-/// Native `#PF` handler for copy-on-write and shared-page teardown.  Called
-/// from the exception path before the Linux handler; returns false for any
-/// fault that is not a native writable-COW break, including a native thread's
-/// write to a shared read-only [`COW_RO`] text page.
+/// Native `#PF` handler for demand-zero and copy-on-write leaves.  Called from
+/// the exception path before the Linux handler; returns false for any fault
+/// that is not owned by the native address-space code, including a native
+/// thread's write to a shared read-only [`COW_RO`] text page.
 pub fn handle_native_cow_fault(va: u64, error: u64) -> bool {
-    // Present + write is the only fault this handler owns.
-    if error & 3 != 3 {
+    if error & 4 == 0 {
         return false;
     }
     unsafe {
@@ -782,7 +940,22 @@ pub fn handle_native_cow_fault(va: u64, error: u64) -> bool {
         if t.is_null() || (*t).abi != 0 || (*t).user == 0 || (*t).pml4 == 0 {
             return false;
         }
-        break_cow_page((*t).pml4, va)
+        let pml4 = (*t).pml4;
+        let Some(pte) = leaf_pte_ptr(pml4, va & !0xfff) else {
+            return false;
+        };
+        let old = *pte;
+        if old & PRESENT == 0 {
+            if old & ZERO == 0 {
+                return false;
+            }
+            return materialize_zero_page(pte, va & !0xfff);
+        }
+        // Present + write is the only COW fault this handler owns.
+        if error & 3 == 3 {
+            return break_cow_pte(pte, va & !0xfff);
+        }
+        false
     }
 }
 
@@ -791,14 +964,27 @@ pub fn handle_native_cow_fault(va: u64, error: u64) -> bool {
 /// object and is only unmapped.  Returns the physical address that was
 /// unmapped, or `None` when the leaf was absent.
 pub unsafe fn release_user_page(pml4_phys: u64, va: u64) -> Option<u64> {
-    let e = walk(pml4_phys, va & !0xfff)?;
-    if e & PRESENT == 0 || e & USER == 0 {
+    let page = va & !0xfff;
+    let Some(pte) = leaf_pte_ptr(pml4_phys, page) else {
+        return None;
+    };
+    let e = *pte;
+    if e & PRESENT == 0 {
+        // A demand-zero leaf has no frame; clearing the marker stops a later
+        // fork from resurrecting a munmapped range.
+        if e & ZERO != 0 {
+            *pte = 0;
+            cpu::invlpg(page);
+        }
+        return None;
+    }
+    if e & USER == 0 {
         return None;
     }
     let pa = e & ADDR_MASK;
     let shared_ref = e & (COW | COW_RO) != 0;
     let object = e & (SHARED | REF) != 0;
-    let removed = unmap_page(pml4_phys, va & !0xfff);
+    let removed = unmap_page(pml4_phys, page);
     if removed.is_some() {
         if shared_ref {
             if crate::frame::ref_drop(pa) {
@@ -834,6 +1020,7 @@ pub unsafe fn fork_address_space(src_pml4: u64) -> Option<ForkSpace> {
         pages_cow: 0,
         pages_ro: 0,
         pages_shared: 0,
+        pages_lazy: 0,
         tables: 0,
     };
     {
@@ -923,7 +1110,17 @@ unsafe fn clone_user_subtree(
             let d1 = &mut *(phys_to_virt(pt_pa) as *mut PageTable);
             for k in 0..512 {
                 let pte = s1.entries[k];
-                if pte & PRESENT == 0 || pte & USER == 0 {
+                if pte & PRESENT == 0 {
+                    // A demand-zero leaf has no frame to share; both spaces
+                    // keep their own not-present marker and materialise on
+                    // first touch.
+                    if pte & ZERO != 0 {
+                        d1.entries[k] = pte;
+                        out.pages_lazy += 1;
+                    }
+                    continue;
+                }
+                if pte & USER == 0 {
                     continue;
                 }
                 let va = ((idx as u64) << 39)

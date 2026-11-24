@@ -513,7 +513,16 @@ pub unsafe fn copy_to_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i32> {
             return Err(EFAULT);
         }
         let page = cur & !0xfff;
-        let mut e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
+        let Some(pte) = vmm::leaf_pte_ptr(pml4, page) else {
+            return Err(EFAULT);
+        };
+        let mut e = *pte;
+        if e & vmm::PRESENT == 0 {
+            if e & vmm::ZERO == 0 || !vmm::materialize_zero_page(pte, page) {
+                return Err(EFAULT);
+            }
+            e = *pte;
+        }
         // A native `fork` leaves the parent's writable pages read-only COW.
         // A kernel copy into such a page (a syscall result written to the
         // user stack, a signal frame) must give this address space its own
@@ -522,7 +531,7 @@ pub unsafe fn copy_to_user(pml4: u64, va: u64, data: &[u8]) -> Result<(), i32> {
             if !vmm::break_cow_page(pml4, page) {
                 return Err(EFAULT);
             }
-            e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
+            e = *pte;
         }
         if e & vmm::PRESENT == 0 || e & vmm::USER == 0 || e & vmm::WRITE == 0 {
             return Err(EFAULT);
@@ -543,8 +552,18 @@ pub unsafe fn read_user(pml4: u64, va: u64, out: &mut [u8]) -> Result<(), i32> {
         if cur < USER_BASE || cur >= USER_LIMIT {
             return Err(EFAULT);
         }
-        let e = vmm::walk(pml4, cur).ok_or(EFAULT)?;
-        if e & vmm::PRESENT == 0 || e & vmm::USER == 0 {
+        let page = cur & !0xfff;
+        let Some(pte) = vmm::leaf_pte_ptr(pml4, page) else {
+            return Err(EFAULT);
+        };
+        let mut e = *pte;
+        if e & vmm::PRESENT == 0 {
+            if e & vmm::ZERO == 0 || !vmm::materialize_zero_page(pte, page) {
+                return Err(EFAULT);
+            }
+            e = *pte;
+        }
+        if e & vmm::USER == 0 {
             return Err(EFAULT);
         }
         let in_page = (cur & 0xfff) as usize;
@@ -819,9 +838,13 @@ pub unsafe fn build_native_image(
         }
     };
     let stack_bottom = USER_STACK_TOP - USER_STACK_SIZE;
-    if let Err(e) = map_range(pml4, stack_bottom, USER_STACK_SIZE, true, false) {
+    // Demand-zero stack: the initial argv/envp publish materialises the top
+    // pages through `copy_to_user`; the rest fault in on use.  This keeps
+    // spawn cheap and, more importantly, means a forked child does not clone
+    // 512 already-present zero pages the program has never touched.
+    if !vmm::map_zero_range(pml4, stack_bottom, USER_STACK_SIZE, true, false) {
         destroy_address_space(pml4);
-        return Err(e);
+        return Err(ENOMEM);
     }
     let vdso_pa = match map_vdso(pml4) {
         Ok(pa) => pa,

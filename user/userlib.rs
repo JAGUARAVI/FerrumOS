@@ -1670,6 +1670,12 @@ pub fn mmap(len: usize, prot: u32) -> isize {
     unsafe { syscall2(SYS_MMAP, len, prot as usize) }
 }
 
+/// Demand-zero anonymous mapping.  Used by `thread_create` for thread stacks;
+/// ordinary callers should use `mmap`, which materialises pages eagerly.
+pub fn mmap_lazy(len: usize, prot: u32) -> isize {
+    unsafe { syscall2(SYS_MMAP_LAZY, len, prot as usize) }
+}
+
 pub fn munmap(addr: usize, len: usize) -> isize {
     unsafe { syscall2(SYS_MUNMAP, addr, len) }
 }
@@ -2249,6 +2255,8 @@ pub const SYS_GETTID: usize = 87;
 pub const SYS_SET_TLS: usize = 88;
 /// `get_tls()`.
 pub const SYS_GET_TLS: usize = 89;
+/// `mmap_lazy(len, prot)`: demand-zero mapping for thread stacks.
+pub const SYS_MMAP_LAZY: usize = 90;
 
 /// Native `fork`.  The child resumes at the same instruction with the same
 /// registers except `rax == 0`; pages are shared copy-on-write.
@@ -2278,6 +2286,108 @@ struct ThreadStart {
     arg: usize,
 }
 
+/// One cached thread stack.  `tid` is 0 while the record is free.
+struct StackRec {
+    tid: core::sync::atomic::AtomicUsize,
+    base: core::sync::atomic::AtomicUsize,
+    size: core::sync::atomic::AtomicUsize,
+}
+
+impl StackRec {
+    const fn new() -> Self {
+        StackRec {
+            tid: core::sync::atomic::AtomicUsize::new(0),
+            base: core::sync::atomic::AtomicUsize::new(0),
+            size: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Thread stacks are recycled exactly like a libc pthread stack cache: a
+/// join/detach-free design would otherwise pay `mmap` page-table setup (and a
+/// demand-zero fault) per thread.  Only the default 64 KiB size is cached;
+/// other sizes are unmapped on join.  The free list links blocks through
+/// their first word.
+const THREAD_CACHE_BYTES: usize = 64 * 1024;
+const THREAD_CACHE_RECS: usize = 64;
+static STACK_RECS: [StackRec; THREAD_CACHE_RECS] =
+    [const { StackRec::new() }; THREAD_CACHE_RECS];
+static STACK_FREE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static STACK_LOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn stack_lock() {
+    use core::sync::atomic::Ordering;
+    while STACK_LOCK
+        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+
+fn stack_unlock() {
+    STACK_LOCK.store(0, core::sync::atomic::Ordering::Release);
+}
+
+unsafe fn stack_alloc(size: usize) -> Option<usize> {
+    use core::sync::atomic::Ordering;
+    if size != THREAD_CACHE_BYTES {
+        return None;
+    }
+    stack_lock();
+    let head = STACK_FREE.load(Ordering::Relaxed);
+    if head != 0 {
+        let next = core::ptr::read_volatile(head as *const usize);
+        STACK_FREE.store(next, Ordering::Relaxed);
+    }
+    stack_unlock();
+    if head != 0 { Some(head) } else { None }
+}
+
+unsafe fn stack_release(base: usize, size: usize) {
+    use core::sync::atomic::Ordering;
+    if size != THREAD_CACHE_BYTES || base == 0 {
+        return;
+    }
+    stack_lock();
+    let head = STACK_FREE.load(Ordering::Relaxed);
+    core::ptr::write_volatile(base as *mut usize, head);
+    STACK_FREE.store(base, Ordering::Relaxed);
+    stack_unlock();
+}
+
+unsafe fn stack_record(tid: usize, base: usize, size: usize) {
+    use core::sync::atomic::Ordering;
+    stack_lock();
+    for r in STACK_RECS.iter() {
+        if r.tid.load(Ordering::Relaxed) == 0 {
+            r.base.store(base, Ordering::Relaxed);
+            r.size.store(size, Ordering::Relaxed);
+            r.tid.store(tid, Ordering::Release);
+            break;
+        }
+    }
+    stack_unlock();
+}
+
+unsafe fn stack_take(tid: usize) -> Option<(usize, usize)> {
+    use core::sync::atomic::Ordering;
+    stack_lock();
+    let mut out = None;
+    for r in STACK_RECS.iter() {
+        if r.tid.load(Ordering::Acquire) == tid {
+            out = Some((
+                r.base.swap(0, Ordering::Relaxed),
+                r.size.swap(0, Ordering::Relaxed),
+            ));
+            r.tid.store(0, Ordering::Release);
+            break;
+        }
+    }
+    stack_unlock();
+    out
+}
+
 /// First ring-3 code of a native thread.  The kernel enters it with
 /// `rdi = *ThreadStart`; it calls the user function and exits the thread with
 /// that return value as the join status.
@@ -2288,17 +2398,22 @@ extern "C" fn thread_trampoline(start: *const ThreadStart) -> ! {
 }
 
 /// Create a native thread that shares the caller's address space and fd table.
-/// The stack is allocated with `mmap` and intentionally retained until process
-/// exit (there is no per-thread stack-free syscall in M1).  `tls_base` is
-/// installed as IA32_FS_BASE; pass 0 for none.
+/// The stack is a recycled 64 KiB block when available, otherwise a fresh
+/// `mmap`.  `tls_base` is installed as IA32_FS_BASE; pass 0 for none.
 pub fn thread_create(func: ThreadFn, arg: usize, stack_size: usize, tls_base: usize) -> isize {
     let size = if stack_size < 16 * 1024 { 16 * 1024 } else { stack_size };
     let size = (size + 4095) & !4095;
-    let stack = mmap(size, PROT_READ | PROT_WRITE);
-    if stack < 0 {
-        return stack;
-    }
-    let top = ((stack as usize) + size) & !15usize;
+    let (stack, reused) = match unsafe { stack_alloc(size) } {
+        Some(base) => (base, true),
+        None => {
+            let p = mmap_lazy(size, PROT_READ | PROT_WRITE);
+            if p < 0 {
+                return p;
+            }
+            (p as usize, false)
+        }
+    };
+    let top = (stack + size) & !15usize;
     let start_ptr = (top - core::mem::size_of::<ThreadStart>() - 8) as *mut ThreadStart;
     unsafe {
         core::ptr::write(start_ptr, ThreadStart { func, arg });
@@ -2313,22 +2428,38 @@ pub fn thread_create(func: ThreadFn, arg: usize, stack_size: usize, tls_base: us
         )
     };
     if tid < 0 {
-        let _ = munmap(stack as usize, size);
+        if reused {
+            unsafe { stack_release(stack, size) };
+        } else {
+            let _ = munmap(stack, size);
+        }
+        return tid;
     }
+    unsafe { stack_record(tid as usize, stack, size) };
     tid
 }
 
 /// Join a native thread and reap its slot.  Writes the thread's i32 return
-/// value when `status` is provided.
+/// value when `status` is provided.  The cached stack is returned to the free
+/// list only after the kernel has reaped the task, so it cannot be reused by
+/// a still-running thread.
 pub fn thread_join(tid: usize, status: Option<&mut i32>) -> isize {
     let ptr = match status {
         Some(s) => s as *mut i32 as usize,
         None => 0,
     };
-    unsafe { syscall2(SYS_THREAD_JOIN, tid, ptr) }
+    let r = unsafe { syscall2(SYS_THREAD_JOIN, tid, ptr) };
+    if r == 0 {
+        if let Some((base, size)) = unsafe { stack_take(tid) } {
+            unsafe { stack_release(base, size) };
+        }
+    }
+    r
 }
 
 /// Detach a native thread; its slot is reaped automatically when it exits.
+/// The kernel owns the task after detach, so the stack cache cannot be
+/// reclaimed until process exit (same lifetime rule as a detached pthread).
 pub fn thread_detach(tid: usize) -> isize {
     unsafe { syscall1(SYS_THREAD_DETACH, tid) }
 }
