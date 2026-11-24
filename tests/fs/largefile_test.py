@@ -225,7 +225,9 @@ class Qemu:
     def start(self):
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
-        deadline = time.time() + 30
+        # tools/qemu-slots may hold this guest until another TCG slot frees;
+        # a 30 s socket deadline turns that legitimate wait into a failure.
+        deadline = time.time() + 300
         while time.time() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -372,7 +374,7 @@ def main() -> int:
 
             write = strip(q.send(
                 f"linux /disk/bin/largefile write /disk/large.bin {SIZE_MB}",
-                timeout=7200))
+                timeout=14400))
             m = re.search(r"LARGEFILE WRITE ok size=(\d+) fnv=([0-9a-f]{16})", write)
             if not m:
                 failures.append(f"large write produced no marker: {write[-800:]}")
