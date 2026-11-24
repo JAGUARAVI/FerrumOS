@@ -277,6 +277,39 @@ string dynamically) while keeping path buffers at `LINUX_PATH_MAX`; no kernel
 file was edited in this branch.  The test fails on
 `$MOZ_DEFAULT_PREFS`/headless/X11 markers, so a future regression is visible.
 
+### Regression gate once the parent fix lands (BLOCKED today)
+
+`read_str_array()` also stops after 64 argv/env pointers and its
+`LINUX_PATH_MAX` (512-byte) per-string buffer is the limit above, so this is a
+**blocked, parent-owned kernel gate**, not a Firefox PASS.  The merged-main
+verification on 2026-11-24 did not run it as a PASS and no kernel file was
+patched here.
+
+Planned focused command (BIOS, existing Firefox image, no new probe needed).
+The host harness expands the sentinel before sending it; the FerrumOS shell
+does not implement `$(...)`:
+
+```sh
+# one >512-byte argv string, sent literally by the harness:
+linux /disk/firefox/firefox-bin --version <600 'x' bytes>
+```
+
+PASS rule after the fix:
+
+- serial contains `Mozilla Firefox 160.0.1` and `linux: pid N exited (0)`;
+- no `errno=36`/`ENAMETOOLONG`/`File name too long` and no
+  `MOZ-LAUNCH-EXEC-FAIL`;
+- a launcher variant that sets one 700-byte environment value (an explicit
+  `moz-launch` option or a small new probe) must deliver it intact when the
+  child reads it back, not truncated;
+- the 65th argv/env pointer should either be accepted or fail with a
+  deliberate, documented limit, not silently truncate.
+
+A host-only shortcut is not evidence: the limit is in FerrumOS
+`execve`/`linux-spawn`, so only the guest run above can turn this gate green.
+Until then report it as **BLOCKED (parent-owned `kernel/src/linux.rs`
+`read_str_array` 512-byte cap)**, never as PASS.
+
 ### Non-claims
 
 This proves only that the real Firefox binary creates a Wayland connection,

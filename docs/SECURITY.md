@@ -114,6 +114,39 @@ Evidence: `kernel/src/fdtable.rs`, `kernel/src/vfs.rs`, `kernel/src/syscall.rs`
   inherited.
 - `/etc/passwd`, `/etc/group` and NSS `files` are read-only initrd data.
 
+### Deferred auth M1 integration (not merged)
+
+The users/permissions M1 (native `Principal`/`Authority`, setuid exec, local
+shadow/login/su/passwd and audit identity) is designed and in progress but is
+**not merged here**. The live `auth-core`, `auth-user` and `auth-vfs`
+worktrees contain uncommitted work and were left untouched. The planned merge
+order is: credential/authority/session/audit core (no behavior change), then
+VFS `AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl, then
+native syscalls 83-86 and userlib, then `/etc`/shadow userland, then docs.
+Conflict points the integration owner must resolve explicitly:
+
+- `kernel/src/sched.rs` `Task` layout: auth adds credential/authority/session
+  references; native fork/thread and dynamic-link agents also extend `Task`.
+- `kernel/src/linux.rs` exec/argv/env/auxv: auth makes `AT_UID`/`AT_EUID`/
+  `AT_GID`/`AT_EGID`/`AT_SECURE` real and adds the setuid transition; the
+  parent-owned `read_str_array()` 512-byte argv/env cap is a separate fix.
+- `kernel/src/vfs.rs` and `kernel/src/mount.rs`: auth adds `AuthView`, ACL
+  inheritance and ro/nosuid/noexec; filesystem/ACL work also edits these.
+- `kernel/src/fdtable.rs`: per-open state already carries the DRM client token
+  in `offset`; auth file/session objects must not overload that token without
+  a shared hook (the 12-line `open_desc`/`release_desc` contract).
+- Syscall numbers 83-86 are reserved but not live; coalesce with native
+  fork/dynamic allocations before renumbering any live call.
+- `tools/mkinitrd.py`, `tools/mkdisk.py`, `tests/cases.txt` and `AGENTS.md`
+  are shared append-only merge points; `/etc` storage needs the image owner.
+- Gates before any claim: `make test-auth`, `test-linux`, `test-security`,
+  `test-ffs2`, `test-shell`, `test-browser`, `test`, plus the existing
+  `PERM-OK`/`SEC-*-OK`/`PASSWD-OK`/`RANDOM-OK` probes. No auth bypass from
+  env/argv/missing `/etc`; `/etc/shadow` unreadable by uid 1000; no authority
+  escalation across fork/exec/revoke; `__stack_top` inside the 64 MiB bound.
+  The serial shell remains an unauthenticated root console until `login` is
+  the only console path and that path is tested.
+
 **Absent or incomplete**
 
 - Capability sets exist but do not replace classic DAC: VFS permission checks
