@@ -129,14 +129,15 @@ Command (same worktree; `--artifacts` boots a saved build for A/B):
 
 | Workload | Before this change | After |
 |---|---|---|
-| 32 KiB download | 32,768 B in 124,576 ms (~0.26 KiB/s), 56 payload segments | 32,768 B in 2 ms (16,384 KiB/s), 23 segments |
+| 32 KiB download | 32,768 B in 124,576 ms (~0.26 KiB/s), 56 payload segments | 32,768 B in 2-4 ms (8,192-16,384 KiB/s), 23 segments |
 | 32 KiB upload | 32,768 B in 11 ms (2,978 KiB/s) | 32,768 B in 3 ms (10,922 KiB/s) |
 | 2 MiB download | **fails**: 53,190 B then peer reset (155 s) | 2,097,152 B in 804 ms (2,608 KiB/s) |
 | 2 MiB upload | not reached (probe aborted) | 2,097,152 B in 1,350 ms (1,553 KiB/s) |
 
-Run-to-run variation on the shared TCG host is about 1.5x (a second 2 MiB
-run measured 1,545 KiB/s down and 1,850 KiB/s up); the table uses one
-representative post-fix run.  The baseline failure is explained by the
+Run-to-run variation on the shared TCG host is up to ~2x (two 2 MiB runs
+measured 1,545 and 3,231 KiB/s down, 1,553 and 2,008 KiB/s up); the table
+uses one representative post-fix run.  The 32 KiB transfer fits in one
+window burst, so its rate is dominated by a single scheduling slice.  The baseline failure is explained by the
 captured frames: every pair of
 back-to-back segments lost the second one (1441:2881, 4321:5761, ...), the
 peer's congestion window collapsed (1440 -> 720 -> 360 byte segments) and its
