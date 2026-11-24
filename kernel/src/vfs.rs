@@ -3151,7 +3151,13 @@ unsafe fn pc_insert_locked(
     }
     if insert.is_none() {
         // Tombstones should normally provide a slot; reclaim one live entry
-        // and retry, but never free a referenced or dirty page.
+        // and retry, but never free a referenced or dirty page.  The first
+        // victim's tombstone may sit on a different probe chain than this
+        // key, so return it before evicting a second entry: overwriting the
+        // victim would leak its physical page.
+        if let Some(v) = victim.take() {
+            crate::pmm::free_page(v);
+        }
         if let Some(v) = pc_evict_locked() {
             victim = Some(v);
             insert = pc_locate(mount_id, mount_gen, file_id, page).1;
@@ -3281,6 +3287,7 @@ pub unsafe fn pagecache_get_page_sized(
                 PC_TICK = PC_TICK.wrapping_add(1);
                 e.tick = PC_TICK;
                 pc_put(slot, e);
+                pc_lru_touch(slot);
                 PC_HITS = PC_HITS.wrapping_add(1);
                 result = Some(e.pa);
             }
@@ -3330,6 +3337,7 @@ pub unsafe fn pagecache_pin(idx: u16, page: u64) -> Option<u64> {
     PC_TICK = PC_TICK.wrapping_add(1);
     e.tick = PC_TICK;
     pc_put(slot, e);
+    pc_lru_touch(slot);
     PC_HITS = PC_HITS.wrapping_add(1);
     Some(e.pa)
 }
@@ -3729,6 +3737,10 @@ pub unsafe fn pagecache_invalidate_node(idx: u16) {
             }
             e.flags |= PC_F_REMOVED;
             e.flags &= !PC_F_DIRTY;
+            if e.pa != 0 {
+                crate::frame::set_flags(e.pa, crate::frame::FLAG_REMOVED);
+                crate::frame::clear_flags(e.pa, crate::frame::FLAG_DIRTY);
+            }
             PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
             pc_put(i, e);
             if e.refs == 0 {
@@ -3805,6 +3817,10 @@ pub unsafe fn pagecache_drop_mount(mount_id: u8, mount_gen: u32) {
             }
             e.flags |= PC_F_REMOVED;
             e.flags &= !PC_F_DIRTY;
+            if e.pa != 0 {
+                crate::frame::set_flags(e.pa, crate::frame::FLAG_REMOVED);
+                crate::frame::clear_flags(e.pa, crate::frame::FLAG_DIRTY);
+            }
             PC_INVALIDATIONS = PC_INVALIDATIONS.wrapping_add(1);
             pc_put(i, e);
             if e.refs == 0 {
