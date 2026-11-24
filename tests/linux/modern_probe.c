@@ -476,6 +476,12 @@ static void test_clone3(void) {
             CHECK(cr > 0, "clone3 clear-sighand create");
             CHECK(clone3_clear_state == 1,
                   "clone3 clear-sighand child got SIG_DFL");
+            /* Reap the vfork-like child before later waitpid(-1) checks. */
+            int cstatus = 0;
+            CHECK(waitpid((pid_t)cr, &cstatus, 0) == (pid_t)cr,
+                  "clone3 clear-sighand waitpid");
+            CHECK(WIFEXITED(cstatus) && WEXITSTATUS(cstatus) == 0,
+                  "clone3 clear-sighand child exit");
             free(cstack);
         }
         signal(SIGUSR1, SIG_DFL);
