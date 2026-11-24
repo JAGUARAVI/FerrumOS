@@ -266,7 +266,8 @@ pub struct Ata {
     dma_failures: AtomicU32,
     dma_first_read: AtomicU8,
     dma_first_write: AtomicU8,
-    dma_first_lba48: AtomicU8,
+    dma_first_lba48_read: AtomicU8,
+    dma_first_lba48_write: AtomicU8,
 }
 
 // After `init` every field except the lock is immutable; the lock serialises
@@ -327,7 +328,8 @@ impl Ata {
             dma_failures: AtomicU32::new(0),
             dma_first_read: AtomicU8::new(0),
             dma_first_write: AtomicU8::new(0),
-            dma_first_lba48: AtomicU8::new(0),
+            dma_first_lba48_read: AtomicU8::new(0),
+            dma_first_lba48_write: AtomicU8::new(0),
         };
 
         // The driver polls; mask the drive's IRQ14/15 line so a completed
@@ -1331,7 +1333,14 @@ impl Ata {
                 count
             );
         }
-        if lba48 && self.dma_first_lba48.swap(1, Ordering::Relaxed) == 0 {
+        // Separate per-direction flags: a high-LBA read followed by a write
+        // must still prove that WRITE DMA EXT ran, not only the read.
+        let lba48_flag = if write {
+            &self.dma_first_lba48_write
+        } else {
+            &self.dma_first_lba48_read
+        };
+        if lba48 && lba48_flag.swap(1, Ordering::Relaxed) == 0 {
             crate::kprintln!(
                 "  ata{}{}: first LBA48 DMA {} ok (lba={}, {} sectors)",
                 self.channel,

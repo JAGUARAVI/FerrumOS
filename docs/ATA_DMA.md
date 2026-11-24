@@ -7,10 +7,13 @@ A 4-round same-workload A/B on an idle host measured **read 1.05x, write
 1.15x**; a 4-round rerun of the source branch itself measured **1.00x read,
 0.97x write**.  The earlier 1.17x-1.84x write ratios were taken while the host
 was heavily loaded and did **not** reproduce, so this document does not claim
-a speedup.  The LBA48 high-offset phase (128 GiB) and the injected-failure
-fallback phase are implemented in the same test but were **not executed on
-the final host run**; treat them as untested code, not evidence.  This is not
-a claim about physical hardware, AHCI, MSI, NCQ or UDMA transfer-mode
+a speedup.  The injected-failure fallback phase passed on the merged tree
+(one injected post-DRQ timeout, SRST recovery, whole request through PIO, DMA
+resumed on the next command, identical bytes and clean fsck).  The LBA48
+high-offset phase (128 GiB) also passed after splitting the per-direction
+"first LBA48" marker: high-LBA reads and writes both ran `READ/WRITE DMA EXT`,
+matched the LBA28 FNV and post-write SHA-256, and left fsck clean.  This is
+not a claim about physical hardware, AHCI, MSI, NCQ or UDMA transfer-mode
 negotiation.
 
 `kernel/src/ata.rs` drives the four legacy IDE positions
@@ -33,7 +36,7 @@ register.
 | Direction | device-to-memory (`READ DMA`) and memory-to-device (`WRITE DMA`) |
 | Completion | polled `BMIDEA`, `BMIDEE` and device `BSY/DRQ/ERR/DF`; no IRQ handler |
 | Errors | any DMA error/timeout stops the engine, software-resets the channel and retries the **whole request through PIO** |
-| Fallback proof | a test-only `FERRUM_ATA_DMA_FAIL_ONCE` kernel injects one post-DRQ timeout and must recover through PIO |
+| Fallback proof | a test-only `FERRUM_ATA_DMA_FAIL_ONCE` kernel injects one post-DRQ timeout; merged-tree run recovered through PIO and resumed DMA |
 | Cache | bounce copy for both directions; x86 DMA is cache-coherent, with an `mfence` around the engine handoff |
 | 4Kn | refused by the existing block-layer rule; ATA remains a 512-byte transport |
 | Mode setup | no `SET FEATURES` transfer-mode negotiation; the firmware-selected DMA mode is used |
@@ -117,6 +120,13 @@ bounce pages; a failed write is rewritten from the caller's buffer.  If three
 DMA requests fail on one drive, that drive stops attempting DMA and logs
 `DMA failed 3 times; continuing with PIO only`.
 
+The merged tree was tested with `FERRUM_ATA_DMA_FAIL_ONCE=1`: one accepted
+DMA read reported a timeout before the engine started, the boot log showed the
+bounded `dma read ... error=Timeout` report, the driver reset the channel,
+read the same 8 MiB file correctly through PIO, and the next DMA command
+succeeded.  The extracted image was fsck-clean and byte-identical.  This is
+recovery evidence, not a fault-injection proof for every error class.
+
 The channel lock serialises both drives on one IDE channel, because the
 bus-master registers and PRDT base are shared by the master/slave pair.  The
 per-drive lock still serialises a single device's task file.
@@ -158,7 +168,7 @@ command report a timeout after the drive asserts DRQ and before the engine
 starts.  That boot must show the `dma read ... error=Timeout` fallback marker,
 reset, read the same file correctly through PIO, resume DMA on the next
 command, and leave the image byte-identical/fsck-clean.  Both extra phases are
-opt-in; neither was executed in the measured session below.
+opt-in; both passed on the merged tree (see below).
 
 ### Measured numbers
 
@@ -221,8 +231,15 @@ QEMU_SLOT_DIR=/tmp/ferrum-qemu-slots-atadma \
 
 The PIO-only kernel is built once into `build/ata-dma-pio-target` and cached;
 `--pio-kernel` reuses it.  `--lba48` adds the 128 GiB high-offset phase and
-`--fallback` builds/boots the `FERRUM_ATA_DMA_FAIL_ONCE=1` variant; neither was
-run in the measured session.
+`--fallback` builds/boots the `FERRUM_ATA_DMA_FAIL_ONCE=1` variant; the
+fallback variant passed on the merged tree.
+
+LBA48 high-offset run on the merged tree (`--lba48`, 8 MiB file, FFS2 at LBA
+268435456 on a 128 GiB sparse disk): read 278 ms, write 78 ms, read FNV
+`f6b74fa3fd9d0383`, write FNV `b956f2847c1d0383`, post-write SHA-256
+`72c14d9bb84a2c52...`, `fsck.ffs2 --check` clean.  The first attempt failed
+only because the driver had one shared `dma_first_lba48` flag (the read
+consumed it, so the write marker was absent); the flag is now per direction.
 
 ## Other gates
 
