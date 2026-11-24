@@ -43,9 +43,11 @@ Current measured status (2026-11-24, merged ATA DMA/ASLR/font main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
 is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old
 `ata::Ata::wait_drq`/`ata::insw` PIO stall is gone.  The headless page command
-was still running when sampled; its hot kernel RIPs are in
-`ffs2_rw::commit::refcount_items` and derived-tree B-tree work, i.e. FFS2
-commit metadata, not the disk driver.  No current guest PNG/page is claimed.
+still timed out at 1200 s with no `/disk/ff-page.png`; its serial transcript
+shows 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms,
+with hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree
+B-tree work.  The disk driver is not the bottleneck.  `gfxtest` still returns
+EOPNOTSUPP.  No current guest PNG/page is claimed.
 The profile carries a real empty-password NSS SQL store (120 `C,,` CA roots,
 host CA bundle); host Firefox opens/writes it and the harness extracts/queries
 the guest copy.  Guest NSS open remains unproven.  See

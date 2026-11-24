@@ -92,11 +92,16 @@ Then the kernel blocks in the polled block path. Observed variants:
 * **Current headless trace (ATA, 2 GiB FFS2 image, merged ATA DMA):** the
   boot log reports `ata0m: bus-master DMA enabled` and
   `ata0m: first DMA read ok`; `/disk` mounts and Firefox starts.  The old
-  `ata::insw` PIO stall is gone.  Sampled CPL=0 RIPs during the long page
-  command are in `ffs2_rw::commit::refcount_items`, derived-tree B-tree
-  searches, `heap::kfree` and `memcpy`, i.e. FFS2 commit metadata work, not
-  the storage driver.  The page command had not returned when sampled; no PNG
-  is claimed.  The per-commit derived-tree rebuild is the active follow-up.
+  `ata::insw` PIO stall is gone.  The page command still timed out at 1200 s
+  with no `/disk/ff-page.png`.  Its serial transcript shows 84+ full FFS2
+  commits, each allocating/freeing ~146..153 metadata blocks at 250..1000 ms
+  (`+meta=146..153 -freed=146..153`), with hot CPL=0 RIPs in
+  `ffs2_rw::commit::refcount_items`, derived-tree B-tree searches,
+  `heap::kfree` and `memcpy`.  The disk driver is no longer the bottleneck;
+  the per-commit derived-tree rebuild is the active follow-up.
+  `gfxtest` still reports `Operation not supported` (EOPNOTSUPP), so a
+  `clone3` flag/field fallback remains a second blocker.  No page/window/PNG
+  is claimed.
 * **Earlier ATA + FerrumFS1:** QEMU monitor CPL=0, RIP=`0x01044daa`/`0x01045ca0`,
   ATA status `0x1f7` = `0xd0` (BSY set, DRQ clear);
   `addr2line` = `ata::Ata::wait_drq` (`kernel/src/ata.rs:479/488`) inlined in
