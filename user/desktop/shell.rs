@@ -51,6 +51,9 @@ const KEY_ENTER: u32 = 28;
 const KEY_A: u32 = 30;
 const KEY_S: u32 = 31;
 const KEY_C: u32 = 46;
+const KEY_X: u32 = 45;
+const KEY_N: u32 = 49;
+const KEY_V: u32 = 47;
 const KEY_M: u32 = 50;
 const KEY_SLASH: u32 = 53;
 const KEY_SPACE: u32 = 57;
@@ -72,6 +75,7 @@ const MOD_ALT: u32 = 8;
 const MOD_META: u32 = 64;
 
 const WORKSPACES: u8 = 5;
+const MAX_NOTE_TEXT: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -80,6 +84,7 @@ enum Kind {
     About,
     System,
     Cheats,
+    Notes,
 }
 
 impl Kind {
@@ -90,6 +95,7 @@ impl Kind {
             Kind::About => "about",
             Kind::System => "system",
             Kind::Cheats => "cheats",
+            Kind::Notes => "notes",
         }
     }
 
@@ -100,6 +106,7 @@ impl Kind {
             Kind::About => "About FerrumOS",
             Kind::System => "System Monitor",
             Kind::Cheats => "Keybindings",
+            Kind::Notes => "Clipboard Notes",
         }
     }
 
@@ -110,6 +117,7 @@ impl Kind {
             Kind::About => "ABOUT",
             Kind::System => "SYSTEM",
             Kind::Cheats => "KEYS",
+            Kind::Notes => "NOTES",
         }
     }
 
@@ -120,6 +128,7 @@ impl Kind {
             Kind::About => "ferrum.about",
             Kind::System => "ferrum.system",
             Kind::Cheats => "ferrum.cheats",
+            Kind::Notes => "ferrum.notes",
         }
     }
 
@@ -130,6 +139,7 @@ impl Kind {
             Kind::About => (430, 286),
             Kind::System => (450, 300),
             Kind::Cheats => (500, 380),
+            Kind::Notes => (500, 230),
         }
     }
 
@@ -140,6 +150,7 @@ impl Kind {
             Kind::About => Icon::Info,
             Kind::System => Icon::Monitor,
             Kind::Cheats => Icon::Keyboard,
+            Kind::Notes => Icon::Info,
         }
     }
 
@@ -150,6 +161,7 @@ impl Kind {
             Kind::About => "Super A",
             Kind::System => "Super S",
             Kind::Cheats => "Super /",
+            Kind::Notes => "Super N",
         }
     }
 
@@ -160,6 +172,7 @@ impl Kind {
             Kind::About => "About",
             Kind::System => "System",
             Kind::Cheats => "Keybindings",
+            Kind::Notes => "Notes",
         }
     }
 
@@ -168,8 +181,22 @@ impl Kind {
     }
 }
 
-const MENU_APPS: [Kind; 5] = [Kind::Clock, Kind::Text, Kind::About, Kind::System, Kind::Cheats];
-const DOCK_APPS: [Kind; 5] = [Kind::Text, Kind::Clock, Kind::About, Kind::System, Kind::Cheats];
+const MENU_APPS: [Kind; 6] = [
+    Kind::Clock,
+    Kind::Text,
+    Kind::About,
+    Kind::System,
+    Kind::Cheats,
+    Kind::Notes,
+];
+const DOCK_APPS: [Kind; 6] = [
+    Kind::Text,
+    Kind::Clock,
+    Kind::About,
+    Kind::System,
+    Kind::Cheats,
+    Kind::Notes,
+];
 
 struct Model {
     id: usize,
@@ -179,6 +206,12 @@ struct Model {
     lines: Vec<String>,
     /// Real PTY-backed shell for `Kind::Text`; `None` for the other widgets.
     term: Option<term::Term>,
+    /// Single-line text buffer, caret and selection anchor for `Kind::Notes`.
+    /// The clipboard is exchanged through wl_data_device, not this state.
+    note: String,
+    note_caret: usize,
+    note_anchor: Option<usize>,
+    note_status: String,
 }
 
 pub struct Shell {
@@ -310,9 +343,9 @@ fn dock_bar(width: i32) -> Rect {
     Rect::new((width - w) / 2, layout::DOCK_BAR_Y, w, DOCK_BAR_H)
 }
 
-fn dock_tile_rects(width: i32) -> [Rect; 5] {
+fn dock_tile_rects(width: i32) -> [Rect; 6] {
     let bar = dock_bar(width);
-    let mut out = [Rect::empty(); 5];
+    let mut out = [Rect::empty(); 6];
     for (i, slot) in out.iter_mut().enumerate() {
         *slot = Rect::new(
             bar.x + 12 + i as i32 * (DOCK_TILE + DOCK_GAP),
@@ -395,6 +428,29 @@ fn term_key_bytes(key: u32, mods: u32, buf: &mut [u8; 8]) -> usize {
         n += 1;
     }
     n
+}
+
+fn note_selection(caret: usize, anchor: Option<usize>) -> (usize, usize) {
+    match anchor {
+        Some(a) if a != caret => (a.min(caret), a.max(caret)),
+        _ => (caret, caret),
+    }
+}
+
+fn note_escape(text: &str) -> String {
+    let mut out = String::new();
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push('?'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 impl Shell {
@@ -547,6 +603,10 @@ impl Shell {
             input: String::new(),
             lines: Vec::new(),
             term,
+            note: String::new(),
+            note_caret: 0,
+            note_anchor: None,
+            note_status: String::from("empty"),
         });
         self.last_focus = Some(id);
         self.render_window(id);
@@ -692,6 +752,10 @@ impl Shell {
         let kind = self.models[pos].kind;
         let input = self.models[pos].input.clone();
         let lines = self.models[pos].lines.clone();
+        let note = self.models[pos].note.clone();
+        let note_caret = self.models[pos].note_caret;
+        let note_anchor = self.models[pos].note_anchor;
+        let note_status = self.models[pos].note_status.clone();
         let term_view = self.models[pos].term.as_ref().map(|t| {
             (
                 t.visible(),
@@ -865,7 +929,7 @@ impl Shell {
                     c.text(
                         clip.x + 16,
                         clip.bottom() - 24,
-                        "CPU-only | no GPU/EGL | no clipboard",
+                        "CPU-only | no GPU/EGL | text clipboard M1",
                         color::FAINT,
                         1,
                     );
@@ -941,11 +1005,14 @@ impl Shell {
                     c.text(
                         clip.x + 16,
                         clip.y + 34,
-                        "Super = Meta. Chords are handled by this shell.",
+                        "Super = Meta. Notes: Ctrl+A/C/V select/copy/paste.",
                         color::MUTED,
                         1,
                     );
                     widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
+                    // The gate asserts rows=11; Notes shares the Super Tab
+                    // row and the Ctrl+A/C/V hint lives in the subtitle so
+                    // the cheatsheet stays one screen tall.
                     let rows: [(&str, &str); 11] = [
                         ("Super 1..5", "switch workspace"),
                         ("Super Return", "terminal"),
@@ -953,11 +1020,11 @@ impl Shell {
                         ("Super C", "clock"),
                         ("Super A", "about this system"),
                         ("Super S", "system monitor"),
+                        ("Super N", "clipboard notes"),
                         ("Super /", "this cheatsheet"),
-                        ("Super Tab", "cycle focus"),
+                        ("Super Tab/N", "cycle focus / notes"),
                         ("Super M", "maximize / restore"),
-                        ("Super W", "close window"),
-                        ("Super Q", "quit desktop"),
+                        ("Super W/Q", "close / quit"),
                     ];
                     let mut y = clip.y + 66;
                     let mut first_key: Option<Rect> = None;
@@ -980,6 +1047,88 @@ impl Shell {
                             cap.h
                         );
                     }
+                }
+                Kind::Notes => {
+                    c.fill(clip, color::NOTES_BG);
+                    c.text_tracked(
+                        clip.x + 16,
+                        clip.y + 14,
+                        "CLIPBOARD NOTES",
+                        color::GREEN,
+                        1,
+                        1,
+                    );
+                    c.text(
+                        clip.x + 16,
+                        clip.y + 34,
+                        "wl_data_device text selection | no DnD/images",
+                        color::MUTED,
+                        1,
+                    );
+                    widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
+                    let field = Rect::new(clip.x + 16, clip.y + 70, clip.w - 32, 40);
+                    c.round_rect(field, radius::SM, color::SURFACE0);
+                    c.stroke(field, color::BORDER_SOFT, 1);
+                    let tx = field.x + 10;
+                    let ty = field.y + 12;
+                    let visible = ((field.w - 20) / 8).max(1) as usize;
+                    let (sel_start, sel_end) = note_selection(note_caret, note_anchor);
+                    let start = if note_caret >= visible { note_caret + 1 - visible } else { 0 };
+                    let bytes = note.as_bytes();
+                    for (i, &ch) in bytes.iter().enumerate().skip(start).take(visible) {
+                        let gx = tx + (i - start) as i32 * 8;
+                        if i >= sel_start && i < sel_end {
+                            c.fill(
+                                Rect::new(gx, ty - 1, 8, 18),
+                                color::ACCENT_DIM,
+                            );
+                        }
+                        if ch >= 0x20 && ch < 0x7f {
+                            c.glyph(gx, ty, ch, color::TEXT, 1);
+                        } else {
+                            c.glyph(gx, ty, b'?', color::MUTED, 1);
+                        }
+                    }
+                    if note_caret >= start && note_caret - start < visible {
+                        let cx = tx + (note_caret - start) as i32 * 8;
+                        c.fill(Rect::new(cx, ty - 1, 2, 18), color::GREEN);
+                    }
+                    c.text(
+                        clip.x + 16,
+                        field.bottom() + 16,
+                        "Ctrl+A select all   Ctrl+C copy   Ctrl+V paste",
+                        color::SUBTEXT,
+                        1,
+                    );
+                    let status = if note_status.is_empty() {
+                        String::from("clipboard: empty")
+                    } else {
+                        format!("clipboard: {}  |  {} chars", note_status, note.len())
+                    };
+                    c.text(clip.x + 16, field.bottom() + 38, &status, color::MUTED, 1);
+                    let preview = if note.is_empty() {
+                        String::from("type here; Super+N reopens this window")
+                    } else {
+                        format!("buffer=\"{}\"", note)
+                    };
+                    c.text_clipped(
+                        clip.x + 16,
+                        field.bottom() + 62,
+                        &preview,
+                        clip.w - 32,
+                        color::FAINT,
+                        1,
+                    );
+                    crate::dlog!(
+                        "DESKTOP-NOTES-GEOM field={},{},{},{} caret={} sel={},{}",
+                        field.x,
+                        field.y,
+                        field.w,
+                        field.h,
+                        note_caret,
+                        sel_start,
+                        sel_end
+                    );
                 }
             }
         });
@@ -1306,7 +1455,7 @@ impl Shell {
                 c.text(
                     rect.right() - 132,
                     rect.bottom() - 26,
-                    "5 apps | native ABI",
+                    "6 apps | native ABI",
                     color::FAINT,
                     1,
                 );
@@ -1449,6 +1598,256 @@ impl Shell {
             crate::dlog!("DESKTOP-TERM-KEY id={} key={} mods={} bytes={}", id, key, mods, n);
         }
         ok
+    }
+
+    fn note_range(&self, id: usize) -> (usize, usize) {
+        self.model(id)
+            .map(|m| note_selection(m.note_caret, m.note_anchor))
+            .unwrap_or((0, 0))
+    }
+
+    fn note_log(&self, id: usize, action: &str) {
+        let Some(m) = self.model(id) else { return };
+        let (sel_start, sel_end) = note_selection(m.note_caret, m.note_anchor);
+        crate::dlog!(
+            "DESKTOP-NOTES-STATE action={} id={} len={} caret={} sel={},{} text=\"{}\"",
+            action,
+            id,
+            m.note.len(),
+            m.note_caret,
+            sel_start,
+            sel_end,
+            note_escape(&m.note)
+        );
+    }
+
+    fn note_replace_selection(&mut self, id: usize, text: &str) -> bool {
+        let (start, end) = self.note_range(id);
+        let Some(m) = self.model_mut(id) else { return false };
+        if m.note.len().saturating_sub(end - start) + text.len() > MAX_NOTE_TEXT {
+            m.note_status = String::from("buffer full");
+            return false;
+        }
+        m.note.replace_range(start..end, text);
+        m.note_caret = start + text.len();
+        m.note_anchor = None;
+        true
+    }
+
+    fn note_insert_text(&mut self, id: usize, text: &str) -> bool {
+        let mut clean = String::new();
+        for ch in text.chars() {
+            if ch == '\n' || ch == '\r' || ch == '\t' {
+                clean.push(' ');
+            } else if (' '..='~').contains(&ch) {
+                clean.push(ch);
+            }
+            if clean.len() >= MAX_NOTE_TEXT {
+                break;
+            }
+        }
+        if clean.is_empty() {
+            return false;
+        }
+        self.note_replace_selection(id, &clean)
+    }
+
+    fn note_backspace(&mut self, id: usize) -> bool {
+        let (start, end) = self.note_range(id);
+        if start != end {
+            return self.note_replace_selection(id, "");
+        }
+        let Some(m) = self.model_mut(id) else { return false };
+        if m.note_caret == 0 {
+            return false;
+        }
+        let at = m.note_caret - 1;
+        m.note.remove(at);
+        m.note_caret = at;
+        m.note_anchor = None;
+        true
+    }
+
+    fn note_delete(&mut self, id: usize) -> bool {
+        let (start, end) = self.note_range(id);
+        if start != end {
+            return self.note_replace_selection(id, "");
+        }
+        let Some(m) = self.model_mut(id) else { return false };
+        if m.note_caret >= m.note.len() {
+            return false;
+        }
+        let at = m.note_caret;
+        m.note.remove(at);
+        m.note_anchor = None;
+        true
+    }
+
+    fn note_move(&mut self, id: usize, to: usize, shift: bool) -> bool {
+        let Some(m) = self.model_mut(id) else { return false };
+        let old = m.note_caret;
+        let target = to.min(m.note.len());
+        if shift {
+            if m.note_anchor.is_none() {
+                m.note_anchor = Some(old);
+            }
+        } else {
+            m.note_anchor = None;
+        }
+        m.note_caret = target;
+        old != target
+    }
+
+    fn note_copy(&mut self, id: usize, cut: bool) -> bool {
+        let (start, end) = self.note_range(id);
+        let text = {
+            let Some(m) = self.model(id) else { return false };
+            if start != end {
+                String::from(&m.note[start..end])
+            } else {
+                m.note.clone()
+            }
+        };
+        if text.is_empty() {
+            if let Some(m) = self.model_mut(id) {
+                m.note_status = String::from("nothing to copy");
+            }
+            self.note_log(id, "copy-empty");
+            return false;
+        }
+        let ok = self.desktop.copy_text(&text);
+        if let Some(m) = self.model_mut(id) {
+            m.note_status = if ok {
+                format!("copied {} bytes", text.len())
+            } else {
+                String::from("copy failed")
+            };
+        }
+        crate::dlog!(
+            "DESKTOP-NOTES-COPY id={} cut={} ok={} len={} sel={},{} text=\"{}\"",
+            id,
+            cut as u8,
+            ok as u8,
+            text.len(),
+            start,
+            end,
+            note_escape(&text)
+        );
+        if ok && cut {
+            if start != end {
+                self.note_replace_selection(id, "");
+            }
+        }
+        true
+    }
+
+    fn note_paste(&mut self, id: usize) -> bool {
+        let Some(text) = self.desktop.paste_text() else {
+            if let Some(m) = self.model_mut(id) {
+                m.note_status = String::from("paste failed");
+            }
+            self.note_log(id, "paste-fail");
+            return false;
+        };
+        let changed = self.note_insert_text(id, &text);
+        let (start, end) = self.note_range(id);
+        if let Some(m) = self.model_mut(id) {
+            m.note_status = if changed {
+                format!("pasted {} bytes", text.len())
+            } else {
+                String::from("paste rejected")
+            };
+        }
+        crate::dlog!(
+            "DESKTOP-NOTES-PASTE id={} inserted={} bytes={} sel={},{} text=\"{}\"",
+            id,
+            changed as u8,
+            text.len(),
+            start,
+            end,
+            note_escape(&text)
+        );
+        // `notes_key` returns directly from its Ctrl branch, so log the full
+        // buffer here as well; tests assert the exact resulting text/caret.
+        self.note_log(id, if changed { "paste" } else { "paste-rejected" });
+        changed
+    }
+
+    /// Edit the single-line Notes text field.  Returns true when the buffer or
+    /// caret changed and the window needs a repaint.
+    fn notes_key(&mut self, id: usize, key: u32, mods: u32) -> bool {
+        let shift = mods & MOD_SHIFT != 0;
+        let ctrl = mods & MOD_CTRL != 0;
+        let alt = mods & MOD_ALT != 0;
+        let meta = mods & MOD_META != 0;
+        if ctrl && !alt && !meta {
+            match key {
+                KEY_A => {
+                    let len = self.model(id).map(|m| m.note.len()).unwrap_or(0);
+                    if let Some(m) = self.model_mut(id) {
+                        m.note_anchor = Some(0);
+                        m.note_caret = len;
+                        m.note_status = String::from("selected all");
+                    }
+                    crate::dlog!("DESKTOP-NOTES-SELECT id={} start=0 end={}", id, len);
+                    self.note_log(id, "select-all");
+                    return true;
+                }
+                KEY_C => return self.note_copy(id, false),
+                KEY_X => return self.note_copy(id, true),
+                KEY_V => return self.note_paste(id),
+                _ => return false,
+            }
+        }
+        if alt || meta {
+            return false;
+        }
+        let caret = self.model(id).map(|m| m.note_caret).unwrap_or(0);
+        let len = self.model(id).map(|m| m.note.len()).unwrap_or(0);
+        let (sel_start, sel_end) = self.note_range(id);
+        let changed = match key {
+            KEY_BACKSPACE => self.note_backspace(id),
+            KEY_DELETE => self.note_delete(id),
+            KEY_LEFT => {
+                let to = if sel_start != sel_end && !shift {
+                    sel_start
+                } else {
+                    caret.saturating_sub(1)
+                };
+                self.note_move(id, to, shift)
+            }
+            KEY_RIGHT => {
+                let to = if sel_start != sel_end && !shift {
+                    sel_end
+                } else {
+                    (caret + 1).min(len)
+                };
+                self.note_move(id, to, shift)
+            }
+            KEY_HOME => self.note_move(id, 0, shift),
+            KEY_END => self.note_move(id, len, shift),
+            _ => {
+                let mut buf = [0u8; 8];
+                let n = term_key_bytes(key, mods, &mut buf);
+                if n == 1 && buf[0] >= 0x20 && buf[0] < 0x7f {
+                    let ch = [buf[0]];
+                    let s = core::str::from_utf8(&ch).unwrap_or("");
+                    self.note_replace_selection(id, s)
+                } else {
+                    false
+                }
+            }
+        };
+        if changed {
+            let action = match key {
+                KEY_BACKSPACE => "backspace",
+                KEY_DELETE => "delete",
+                KEY_LEFT | KEY_RIGHT | KEY_HOME | KEY_END => "caret",
+                _ => "type",
+            };
+            self.note_log(id, action);
+        }
+        changed
     }
 
     /// Restart the shell after it exited, keeping the window and geometry.
@@ -1599,6 +1998,12 @@ impl Shell {
                             crate::dlog!("DESKTOP-SHORTCUT key=meta-s action=system");
                             return;
                         }
+                        KEY_N => {
+                            self.close_menu();
+                            self.activate_model(Kind::Notes);
+                            crate::dlog!("DESKTOP-SHORTCUT key=meta-n action=notes");
+                            return;
+                        }
                         KEY_SLASH => {
                             self.close_menu();
                             self.activate_model(Kind::Cheats);
@@ -1646,18 +2051,26 @@ impl Shell {
                     }
                 }
                 if let Some(id) = self.focused_visible_model().map(|m| m.id) {
-                    if let Some(model) = self.model(id) {
-                        if model.kind == Kind::Text && !alt && !meta {
-                            if key == KEY_ENTER && model.term.as_ref().map(|t| t.exited.is_some()).unwrap_or(false) {
-                                if self.respawn_term(id) {
-                                    crate::dlog!("DESKTOP-TERM-RESPAWN id={}", id);
-                                    self.render_window(id);
-                                }
-                                return;
-                            }
-                            if self.term_key(id, key, mods) {
+                    let kind = self.model(id).map(|m| m.kind);
+                    if kind == Some(Kind::Text) && !alt && !meta {
+                        let exited = self
+                            .model(id)
+                            .and_then(|m| m.term.as_ref())
+                            .map(|t| t.exited.is_some())
+                            .unwrap_or(false);
+                        if key == KEY_ENTER && exited {
+                            if self.respawn_term(id) {
+                                crate::dlog!("DESKTOP-TERM-RESPAWN id={}", id);
                                 self.render_window(id);
                             }
+                            return;
+                        }
+                        if self.term_key(id, key, mods) {
+                            self.render_window(id);
+                        }
+                    } else if kind == Some(Kind::Notes) {
+                        if self.notes_key(id, key, mods) {
+                            self.render_window(id);
                         }
                     }
                 }

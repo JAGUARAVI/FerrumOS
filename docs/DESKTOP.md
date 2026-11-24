@@ -24,8 +24,8 @@ bottom dock, rounded ARGB chrome and the live Terminal + Clock toplevels.*
 ![About window](screenshot-desktop-about.png)
 
 *The live About window reports native ABI, xdg-shell+wl_shm, CPU compositing,
-display/tasks/memory/uptime/clock, and explicitly states the missing
-GPU/EGL/clipboard/X11 support.*
+display/tasks/memory/uptime/clock, and explicitly states the text-clipboard M1
+with the remaining GPU/EGL/X11 gaps.*
 
 ## Status
 
@@ -37,9 +37,9 @@ GPU/EGL/clipboard/X11 support.*
 | Demo apps | yes: live Clock, **real PTY-backed terminal** (`/bin/sh` on `/dev/ptmx`, VT100/xterm subset, scrollback, resize, Ctrl-C), live About, live SYS_INFO System Monitor, keybind cheatsheet |
 | Compositor policy | yes: multiple xdg toplevels, click-to-raise, focus-on-map/focus fallback, titlebar move grab, maximize/unmaximize configure, close |
 | Workspaces | yes, **client-side only**: tag/unmap/remap this shell's toplevels; no workspace protocol |
-| Clipboard / DnD | **compositor M1 yes** (selection + DnD fd payloads, `make test-wayland`); **shell UI no** |
+| Clipboard | **text selection M1 yes**: compositor `wl_data_device_manager` v3, toolkit `wl_data_source`/`wl_data_offer`, `Clipboard Notes` Ctrl+A/C/V (`make test-wayland-clipboard`); no DnD UI, primary selection, images or external toolkit |
 | GPU / EGL / dmabuf / blur | **no**; CPU XRGB8888/ARGB8888 composition into one DRM dumb buffer |
-| Test | `make test-desktop` (BIOS q35, virtio-gpu, QMP), plus a no-DRM headless self-test |
+| Test | `make test-desktop` (BIOS q35, virtio-gpu, QMP), `make test-wayland-clipboard` for the clipboard/Notes path, plus a no-DRM headless self-test |
 | UEFI desktop gate | **not added** (see [Coverage and evidence](#coverage-and-evidence)) |
 | Physical hardware | **not tested**; QEMU is the test machine |
 
@@ -69,10 +69,13 @@ GPU/EGL/clipboard/X11 support.*
   +----------------------------------------------------------------+
 ```
 
-The shell never calls `SYS_FB_MAP`, `SYS_GUI`, `SYS_FB_INFO`, DRM or any
-framebuffer path.  Its only pixel path is `wl_shm`; its only input path is
-`wl_seat`.  The compositor never parses desktop widget state and the toolkit
-never touches DRM.  This is the same separation a normal Wayland client has.
+The shell never calls `SYS_FB_MAP`, `SYS_FB_INFO`, DRM or any framebuffer
+path.  It calls `SYS_GUI(true)` only to suppress the kernel console input
+path while the desktop owns the keyboard (`SYS_GUI(false)` on exit); it does
+not map a framebuffer or change the pixel path.  Its only pixel path is
+`wl_shm`; its only input path is `wl_seat`.  The compositor never parses
+desktop widget state and the toolkit never touches DRM.  This is the same
+separation a normal Wayland client has.
 
 ## Files
 
@@ -94,7 +97,9 @@ never touches DRM.  This is the same separation a normal Wayland client has.
 The toolkit is deliberately explicit rather than a generic widget framework.
 
 * `Desktop::new(path)` connects, binds `wl_compositor`, `wl_shm`, `wl_seat`,
-  `wl_output`, `xdg_wm_base`, gets pointer/keyboard and reads the output mode.
+  `wl_output`, `xdg_wm_base` and (when advertised)
+  `wl_data_device_manager` v3 with one `wl_data_device`, gets
+  pointer/keyboard and reads the output mode.
 * `create_background`, `create_panel`, `create_dock` and `create_layer` create
   role-less `wl_surface`s with `wl_shm` buffers.  The bar/dock/launcher use
   ARGB8888 (transparent outside their rounded bodies); the wallpaper uses
@@ -122,8 +127,13 @@ The toolkit is deliberately explicit rather than a generic widget framework.
   titlebar maximize circle emits the same request.
 * Input events: pointer enter/motion/button with surface-local coordinates,
   titlebar drag via `xdg_toplevel.move`, close/maximize circle, panel, dock,
-  menu and background buttons, keyboard key with modifier bits, keyboard
-  focus enter/leave, configure and `xdg_toplevel.close`.
+  menu and background buttons, keyboard key with modifier bits and serial,
+  keyboard focus enter/leave, configure and `xdg_toplevel.close`.
+* Clipboard: `copy_text` creates/offers a text `wl_data_source` and calls
+  `set_selection` with the last keyboard serial; `paste_text` accepts the
+  current offer, sends `receive` with a pipe fd, and reads at most 2048 bytes
+  with a 15 s timeout.  Source `send`, `cancelled` and selection offers are
+  bounded (8 sources × 8 MIME types) and every transferred fd is closed.
 * `Canvas` primitives: `fill`, `fill_vgradient`, alpha `blend`, `round_rect`,
   `clear_rect`, `mask_round_corners`, `stroke`, `circle`, `ring`, `line`,
   `thick_line`, `glyph`, `text`, `text_tracked`, `text_width`, `text_clipped`;
@@ -168,12 +178,16 @@ native-ABI and Linux-ABI compositor builds.
    toplevels; users move windows with `xdg_toplevel.move`.
 
 The compositor also implements `wl_data_device_manager` v3 (selection, DnD,
-pipe-backed payloads) and `wl_subcompositor`/`wl_subsurface` (sync/desync,
-parent/sibling stacks, parent-relative shm composition) as separate protocol
-milestones.  The native shell here does not yet create data sources/offers,
-expose copy/paste UI or use subsurface children; its About window deliberately
-still reports no clipboard support for *this shell*.  There is no custom shell
-protocol, no layer-shell, no xdg-decoration and no xdg popup.
+pipe-backed payloads, source cancellation) and
+`wl_subcompositor`/`wl_subsurface` (sync/desync, parent/sibling stacks,
+parent-relative shm composition) as separate protocol milestones.  The toolkit
+binds `wl_data_device_manager` v3 and the **Clipboard Notes** app
+(`ferrum.notes`, Meta+N) uses it for Ctrl+A select-all, Ctrl+C/X and Ctrl+V:
+the payload is requested with `wl_data_offer.receive`, forwarded by the
+compositor as `wl_data_source.send` over a pipe, and read with a bounded
+timeout.  The shell does not create DnD sources or use subsurface children.
+There is no custom shell protocol, no layer-shell, no xdg-decoration and no
+xdg popup.
 
 ## Shell behaviour
 
@@ -213,10 +227,19 @@ protocol, no layer-shell, no xdg-decoration and no xdg popup.
   gate.
   Not implemented: alternate screen buffer, mouse reporting, bracketed paste,
   256/truecolor SGR (mapped to 16), sixel/graphics and full Unicode.
+* **Clipboard Notes**: `ferrum.notes` (Meta+N) is a focused single-line text
+  field with a caret and selection.  Ctrl+A selects all, Ctrl+C/Ctrl+X publish
+  the selection as a real `wl_data_source` (`text/plain;charset=utf-8` and
+  `text/plain`), Ctrl+V accepts the current `wl_data_offer` and reads its
+  bytes to EOF through the compositor's forwarded pipe.  The serial log
+  records `DESKTOP-NOTES-STATE/COPY/PASTE/SELECT`, `DESKTOP-CLIPBOARD-*` and
+  the exact buffer.  The same gate first proves independent AF_UNIX clients
+  can set, receive, replace and cancel text selections through the compositor,
+  then proves the desktop's own copy/paste path.  This is not an editor: no
+  multi-line layout, undo, images, DnD, primary selection or clipboard history.
 * **About**: `/etc/version`, ABI, protocol, output size, tasks, memory,
-  uptime, clock, and an explicit `CPU-only · no GPU/EGL · no clipboard` line.
-  That line is about this shell's UI: the shared compositor supports
-  `wl_data_device_manager` selection/DnD, but the toolkit does not yet opt in.
+  uptime, clock, and an explicit `CPU-only · no GPU/EGL · text clipboard M1`
+  line.  It does not claim external toolkit, DnD or image clipboard support.
 * **System Monitor**: memory meter and rows for tasks, CPUs, uptime, display,
   TSC and ABI, all from live `SYS_INFO`; serial `DESKTOP-SYSMON` records the
   same values.
@@ -264,7 +287,8 @@ protocol, no layer-shell, no xdg-decoration and no xdg popup.
 All toolkit buffers are `mmap_fd(MAP_SHARED)` mappings outside the 1 MiB
 `no_std` heap chunks; window/layer objects and strings are small `Vec`/`String`
 allocations.  There is no unbounded widget tree: the shell has a fixed set of
-five app kinds, five client-side workspaces and six toplevels.
+six app kinds (including Clipboard Notes), five client-side workspaces and
+six toplevels.
 
 ## Build and run
 
@@ -315,7 +339,7 @@ palette/layout/keybind/evidence contract is in
 | `build/desktop-initial.{ppm,png}` | Ferrum Nocturne palette, floating bar/pills/clock, dock, Clock and Terminal toplevels, rounded chrome/shadow |
 | `build/desktop-workspace2.{ppm,png}` | workspace 2 active, both toplevels unmapped |
 | `build/desktop-workspace1-restored.{ppm,png}` | both toplevels remapped after switching back |
-| `build/desktop-menu.{ppm,png}` | dimmed 5-app launcher grid above windows |
+| `build/desktop-menu.{ppm,png}` | dimmed 6-app launcher grid above windows |
 | `build/desktop-about.{ppm,png}` | About toplevel with lavender identity |
 | `build/desktop-cheatsheet.{ppm,png}` | 11-row keybind cheatsheet with keycaps |
 | `build/desktop-sysmon.{ppm,png}` | live memory meter/tasks/CPUs/uptime |
@@ -354,8 +378,9 @@ Coverage boundaries:
   protocol.  The compositor has a shm subsurface M1, but this shell does not
   use child surfaces.
 * The shared compositor has a data-device M1 (selection, drag-and-drop, fd
-  payload forwarding; see [WAYLAND.md](WAYLAND.md)).  This native shell still
-  has no clipboard UI, no primary selection, no DnD source/target handling,
+  payload forwarding; see [WAYLAND.md](WAYLAND.md)).  This shell opts into the
+  selection path for Clipboard Notes, but has no primary selection, no DnD
+  source/target UI, no images or MIME conversion, no clipboard manager/history,
   no input method, no text-input and no accessibility (AT-SPI) stack.
 * No GPU, EGL, GLES, Vulkan, GBM, dmabuf/PRIME, explicit sync, page-flip
   events, cursor plane or hardware overlay.

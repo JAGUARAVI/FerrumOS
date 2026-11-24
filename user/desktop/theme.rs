@@ -69,6 +69,8 @@ pub mod color {
     pub const ABOUT_BG: Color = 0x121827;
     pub const SYSTEM_BG: Color = 0x0f1622;
     pub const CHEAT_BG: Color = 0x101420;
+    /// Notes/clipboard editor body.
+    pub const NOTES_BG: Color = 0x101826;
     pub const MENU_BG: Color = 0x151a27;
     pub const MENU_ITEM: Color = 0x1d2436;
 }
@@ -138,6 +140,7 @@ pub fn app_accent(app_id: &str) -> Color {
         "ferrum.about" => color::LAVENDER,
         "ferrum.system" => color::CYAN,
         "ferrum.cheats" => color::YELLOW,
+        "ferrum.notes" => color::GREEN,
         _ => color::ACCENT,
     }
 }
@@ -150,6 +153,7 @@ pub fn app_accent_name(app_id: &str) -> &'static str {
         "ferrum.about" => "lavender",
         "ferrum.system" => "cyan",
         "ferrum.cheats" => "yellow",
+        "ferrum.notes" => "green",
         _ => "accent",
     }
 }

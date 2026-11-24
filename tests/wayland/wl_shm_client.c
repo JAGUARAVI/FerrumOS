@@ -139,6 +139,7 @@ struct client {
     int data_target_seen, data_cancelled, dnd_transfer_started;
     uint32_t last_button_serial;
     int start_drag_pending, dnd_phase;
+    char clip_payload[128];
     int transfer_fd;
     char transfer[256];
     int transfer_len;
@@ -742,7 +743,9 @@ static void handle_event(struct client *c, uint32_t obj, uint16_t op,
             int fd = take_fd(c);
             if (rd_string(&r, s1, sizeof(s1)) == 0) {
                 const char *payload = (obj == c->dnd_source)
-                    ? "ferrum-dnd-payload" : "ferrum-clipboard-payload";
+                    ? "ferrum-dnd-payload"
+                    : (c->clip_payload[0] ? c->clip_payload
+                                          : "ferrum-clipboard-payload");
                 ssize_t n = -1;
                 if (fd >= 0) {
                     n = write(fd, payload, strlen(payload));
@@ -1346,7 +1349,8 @@ static void pump_transfer(struct client *c) {
             c->transfer_done = 1;
             printf("WL-DATA-PAYLOAD client=%s len=%d value=\"%s\" expect=\"%s\"\n",
                    c->name, c->transfer_len, c->transfer, c->transfer_expect);
-            if (strcmp(c->transfer, c->transfer_expect) != 0) {
+            if (c->transfer_expect[0] &&
+                strcmp(c->transfer, c->transfer_expect) != 0) {
                 printf("WL-DATA-PAYLOAD-MISMATCH client=%s\n", c->name);
             }
             fflush(stdout);
@@ -1545,6 +1549,388 @@ static int data_selftest(struct client *a, struct client *b) {
     printf("WL-DATA-DND-OK payload=\"%s\" action=%u target_actions=%u\n",
            b->transfer, b->dnd_action, b->dnd_source_actions);
     printf("WL-DATA-ALL-OK clipboard=\"%s\" dnd=\"%s\"\n", clip_payload, dnd_payload);
+    fflush(stdout);
+    return 0;
+}
+
+static void sync_now(struct client *c) {
+    uint32_t cb = alloc_id(c);
+    struct out o;
+    out_init(&o, 1, 0); /* wl_display.sync */
+    put32(&o, cb);
+    if (send_out(c, &o) < 0) {
+        die("sync send");
+    }
+    obj_add(c, cb, OT_CALLBACK);
+    c->wait_cb = cb;
+    c->wait_done = 0;
+    if (wait_until(c, pred_sync, 10000) != 1) {
+        die("sync wait");
+    }
+}
+
+/* Unmap and remap a toplevel so the compositor's normal new-map policy moves
+ * keyboard focus to it.  Only xdg-shell/wl_surface requests are used. */
+static void focus_client(struct client *c, int width, int height) {
+    struct out o;
+    out_init(&o, c->surface, 1); /* wl_surface.attach(NULL) */
+    put32(&o, 0);
+    put32(&o, 0);
+    put32(&o, 0);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6); /* commit (unmap) */
+    send_out(c, &o);
+    sync_now(c);
+
+    out_init(&o, c->surface, 1); /* wl_surface.attach(buffer) */
+    put32(&o, c->buffer);
+    put32(&o, 0);
+    put32(&o, 0);
+    send_out(c, &o);
+    out_init(&o, c->surface, 2); /* damage */
+    put32(&o, 0);
+    put32(&o, 0);
+    put32(&o, (uint32_t)width);
+    put32(&o, (uint32_t)height);
+    send_out(c, &o);
+    out_init(&o, c->surface, 6); /* commit (map + focus) */
+    send_out(c, &o);
+    sync_now(c);
+}
+
+/*
+ * Selection ownership handoff and cancellation, entirely through the wire
+ * protocol.  Client A sets a selection and client B reads the exact bytes;
+ * A is then refocused, B takes ownership, A reads B's bytes and observes
+ * `wl_data_source.cancelled`; B clears the selection and A observes
+ * `wl_data_device.selection(NULL)` while B's own source is cancelled.
+ */
+static int clipboard_handoff_test(struct client *a, struct client *b) {
+    const char *mime = "text/plain;charset=utf-8";
+    const char *payload_a = "ferrum-selection-a";
+    const char *payload_b = "ferrum-selection-b";
+    struct out o;
+
+    snprintf(a->clip_payload, sizeof(a->clip_payload), "%s", payload_a);
+    snprintf(b->clip_payload, sizeof(b->clip_payload), "%s", payload_b);
+    initial_registry(a);
+    bind_core(a, 1);
+    create_toplevel(a, 320, 240);
+    commit_buffer(a, 320, 240, 1, 1, 0, 0, 0);
+    initial_registry(b);
+    bind_core(b, 1);
+    create_toplevel(b, 320, 240);
+    commit_buffer(b, 320, 240, 1, 1, 0, 0, 0);
+    bind_data_device(a);
+    bind_data_device(b);
+    pump_pair(a, b, 20);
+    printf("WL-CLIPBOARD-SURFACES a=%u b=%u\n",
+           (unsigned)a->surface, (unsigned)b->surface);
+
+    a->data_source = make_data_source(a);
+    source_offer(a, a->data_source, mime);
+    set_selection(a, a->data_source, 1);
+    printf("WL-CLIPBOARD-A-SET source=%u\n", (unsigned)a->data_source);
+    fflush(stdout);
+
+    uint32_t deadline = now_ms() + 30000;
+    while (b->sel_offer == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL b no selection offer (count=%d)\n",
+                   b->data_selection_count);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump b offer\n");
+            return 5;
+        }
+    }
+    if (!has_sel_mime(b, mime)) {
+        printf("WL-CLIPBOARD-FAIL b mime list\n");
+        return 5;
+    }
+    out_init(&o, b->sel_offer, 0); /* accept */
+    put32(&o, 1);
+    out_str(&o, mime);
+    send_out(b, &o);
+    if (start_transfer(b, b->sel_offer, mime, payload_a) != 0) {
+        printf("WL-CLIPBOARD-FAIL b receive\n");
+        return 5;
+    }
+    deadline = now_ms() + 30000;
+    while (!b->transfer_done) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL b transfer timeout sends=%d\n",
+                   a->data_send_count);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump b transfer\n");
+            return 5;
+        }
+    }
+    if (strcmp(b->transfer, payload_a) != 0) {
+        printf("WL-CLIPBOARD-FAIL b payload=\"%s\" want=\"%s\"\n",
+               b->transfer, payload_a);
+        return 5;
+    }
+    printf("WL-CLIPBOARD-A-TO-B-OK payload=\"%s\" sends=%d\n",
+           b->transfer, a->data_send_count);
+    fflush(stdout);
+
+    /* Refocus A, then have B take selection ownership. */
+    focus_client(a, 320, 240);
+    deadline = now_ms() + 30000;
+    while (a->sel_offer == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL a not focused/offered count=%d offer=%u\n",
+                   a->data_selection_count, (unsigned)a->sel_offer);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump a focus\n");
+            return 5;
+        }
+    }
+    printf("WL-CLIPBOARD-A-FOCUSED offer=%u\n", (unsigned)a->sel_offer);
+
+    uint32_t old_offer = a->sel_offer;
+    b->data_source = make_data_source(b);
+    source_offer(b, b->data_source, mime);
+    set_selection(b, b->data_source, 2);
+    printf("WL-CLIPBOARD-B-SET source=%u\n", (unsigned)b->data_source);
+    fflush(stdout);
+
+    deadline = now_ms() + 30000;
+    while (a->data_cancelled == 0 || a->sel_offer == 0 ||
+           a->sel_offer == old_offer) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL handoff timeout cancel=%d offer=%u "
+                   "old=%u\n",
+                   a->data_cancelled, (unsigned)a->sel_offer,
+                   (unsigned)old_offer);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump handoff\n");
+            return 5;
+        }
+    }
+    printf("WL-CLIPBOARD-CANCEL-OK source=%u\n", (unsigned)a->data_source);
+    if (!has_sel_mime(a, mime)) {
+        printf("WL-CLIPBOARD-FAIL a mime list\n");
+        return 5;
+    }
+    out_init(&o, a->sel_offer, 0); /* accept */
+    put32(&o, 2);
+    out_str(&o, mime);
+    send_out(a, &o);
+    if (start_transfer(a, a->sel_offer, mime, payload_b) != 0) {
+        printf("WL-CLIPBOARD-FAIL a receive\n");
+        return 5;
+    }
+    deadline = now_ms() + 30000;
+    while (!a->transfer_done) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL a transfer timeout sends=%d\n",
+                   b->data_send_count);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump a transfer\n");
+            return 5;
+        }
+    }
+    if (strcmp(a->transfer, payload_b) != 0) {
+        printf("WL-CLIPBOARD-FAIL a payload=\"%s\" want=\"%s\"\n",
+               a->transfer, payload_b);
+        return 5;
+    }
+    printf("WL-CLIPBOARD-B-TO-A-OK payload=\"%s\" sends=%d cancelled=%d\n",
+           a->transfer, b->data_send_count, a->data_cancelled);
+    fflush(stdout);
+
+    /* Clear selection from the unfocused owner B; focused A sees NULL and B's
+     * source receives cancelled. */
+    uint32_t a_null_before = (uint32_t)a->data_selection_count;
+    uint32_t b_cancel_before = (uint32_t)b->data_cancelled;
+    set_selection(b, 0, 3);
+    deadline = now_ms() + 30000;
+    while (a->sel_offer != 0 || a->data_selection_count == a_null_before ||
+           b->data_cancelled <= (int)b_cancel_before) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-FAIL clear timeout a_offer=%u a_count=%d "
+                   "b_cancel=%d\n",
+                   (unsigned)a->sel_offer, a->data_selection_count,
+                   b->data_cancelled);
+            return 5;
+        }
+        if (pump_pair(a, b, 50) < 0) {
+            printf("WL-CLIPBOARD-FAIL pump clear\n");
+            return 5;
+        }
+    }
+    if (a->sel_offer != 0) {
+        printf("WL-CLIPBOARD-FAIL a still has offer=%u\n", (unsigned)a->sel_offer);
+        return 5;
+    }
+    printf("WL-CLIPBOARD-CLEAR-OK a_selection_null=1 b_cancelled=%d\n",
+           b->data_cancelled);
+    printf("WL-CLIPBOARD-HANDOFF-OK a=\"%s\" b=\"%s\" a_to_b=1 b_to_a=1\n",
+           payload_a, payload_b);
+    fflush(stdout);
+    return 0;
+}
+
+/* The focused client sets its own selection and must still receive the
+ * data_offer/selection for it.  This catches a server that hides the
+ * in-flight wl_data_device while dispatching set_selection. */
+static int clipboard_self_run(struct client *c) {
+    const char *mime = "text/plain;charset=utf-8";
+    const char *payload = "ferrum-clipboard-payload";
+
+    initial_registry(c);
+    bind_core(c, 1);
+    create_toplevel(c, 320, 240);
+    commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+    bind_data_device(c);
+    uint32_t source = make_data_source(c);
+    source_offer(c, source, mime);
+    set_selection(c, source, 1);
+    printf("WL-CLIPBOARD-SELF-SET source=%u\n", (unsigned)source);
+    fflush(stdout);
+
+    uint32_t deadline = now_ms() + 30000;
+    while (c->sel_offer == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-SELF-FAIL no own offer\n");
+            return 5;
+        }
+        if (pump(c, 50) < 0) {
+            printf("WL-CLIPBOARD-SELF-FAIL pump offer\n");
+            return 5;
+        }
+    }
+    if (!has_sel_mime(c, mime)) {
+        printf("WL-CLIPBOARD-SELF-FAIL own mime list\n");
+        return 5;
+    }
+    struct out o;
+    out_init(&o, c->sel_offer, 0); /* accept */
+    put32(&o, 1);
+    out_str(&o, mime);
+    send_out(c, &o);
+    if (start_transfer(c, c->sel_offer, mime, payload) != 0) {
+        printf("WL-CLIPBOARD-SELF-FAIL receive\n");
+        return 5;
+    }
+    deadline = now_ms() + 30000;
+    while (!c->transfer_done) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-SELF-FAIL transfer timeout\n");
+            return 5;
+        }
+        if (pump(c, 50) < 0) {
+            printf("WL-CLIPBOARD-SELF-FAIL pump transfer\n");
+            return 5;
+        }
+        pump_transfer(c);
+    }
+    if (strcmp(c->transfer, payload) != 0) {
+        printf("WL-CLIPBOARD-SELF-FAIL payload=\"%s\"\n", c->transfer);
+        return 5;
+    }
+    printf("WL-CLIPBOARD-SELF-OK payload=\"%s\" len=%d\n",
+           c->transfer, c->transfer_len);
+    fflush(stdout);
+    return 0;
+}
+
+static int clipboard_read_run(struct client *c) {
+    const char *mime = "text/plain;charset=utf-8";
+    struct out o;
+
+    initial_registry(c);
+    bind_core(c, 1);
+    create_toplevel(c, 320, 240);
+    commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+    bind_data_device(c);
+    printf("WL-CLIPBOARD-READ-READY\n");
+    fflush(stdout);
+
+    uint32_t deadline = now_ms() + 60000;
+    while (c->sel_offer == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-READ-FAIL no selection offer\n");
+            return 5;
+        }
+        if (pump(c, 50) < 0) {
+            printf("WL-CLIPBOARD-READ-FAIL pump offer\n");
+            return 5;
+        }
+    }
+    if (!has_sel_mime(c, mime)) {
+        printf("WL-CLIPBOARD-READ-FAIL missing mime\n");
+        return 5;
+    }
+    printf("WL-CLIPBOARD-READ-OFFER id=%u mimes=%d\n",
+           (unsigned)c->sel_offer, c->sel_nmime);
+    out_init(&o, c->sel_offer, 0); /* accept */
+    put32(&o, 1);
+    out_str(&o, mime);
+    send_out(c, &o);
+    if (start_transfer(c, c->sel_offer, mime, "") != 0) {
+        printf("WL-CLIPBOARD-READ-FAIL receive\n");
+        return 5;
+    }
+    deadline = now_ms() + 30000;
+    while (!c->transfer_done) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-READ-FAIL timeout\n");
+            return 5;
+        }
+        if (pump(c, 50) < 0) {
+            printf("WL-CLIPBOARD-READ-FAIL pump transfer\n");
+            return 5;
+        }
+        pump_transfer(c);
+    }
+    printf("WL-CLIPBOARD-READ-OK payload=\"%s\" len=%d\n",
+           c->transfer, c->transfer_len);
+    fflush(stdout);
+    return 0;
+}
+
+static int clipboard_owner_run(struct client *c) {
+    const char *mime = "text/plain;charset=utf-8";
+    const char *payload = "ferrum-external-payload";
+
+    snprintf(c->clip_payload, sizeof(c->clip_payload), "%s", payload);
+    initial_registry(c);
+    bind_core(c, 1);
+    create_toplevel(c, 320, 240);
+    commit_buffer(c, 320, 240, 1, 1, 0, 0, 0);
+    bind_data_device(c);
+    uint32_t source = make_data_source(c);
+    source_offer(c, source, mime);
+    set_selection(c, source, 1);
+    printf("WL-CLIPBOARD-OWNER-SET source=%u payload=\"%s\"\n",
+           (unsigned)source, payload);
+    fflush(stdout);
+
+    uint32_t deadline = now_ms() + 60000;
+    while (c->data_send_count == 0) {
+        if ((int32_t)(deadline - now_ms()) <= 0) {
+            printf("WL-CLIPBOARD-OWNER-FAIL no send request\n");
+            return 5;
+        }
+        if (pump(c, 50) < 0) {
+            printf("WL-CLIPBOARD-OWNER-FAIL pump\n");
+            return 5;
+        }
+    }
+    printf("WL-CLIPBOARD-OWNER-SERVED sends=%d payload=\"%s\"\n",
+           c->data_send_count, payload);
     fflush(stdout);
     return 0;
 }
@@ -2774,6 +3160,10 @@ int main(int argc, char **argv) {
     int xrgb = 0;
     int brief = 0;
     int data_test = 0;
+    int clipboard_test = 0;
+    int clipboard_read = 0;
+    int clipboard_owner = 0;
+    int clipboard_self = 0;
     int sub_test = 0;
     int popup_test = 0;
     int region_test = 0;
@@ -2805,6 +3195,14 @@ int main(int argc, char **argv) {
             brief = 1;
         } else if (strcmp(argv[i], "--data-test") == 0) {
             data_test = 1;
+        } else if (strcmp(argv[i], "--clipboard-test") == 0) {
+            clipboard_test = 1;
+        } else if (strcmp(argv[i], "--clipboard-read") == 0) {
+            clipboard_read = 1;
+        } else if (strcmp(argv[i], "--clipboard-self") == 0) {
+            clipboard_self = 1;
+        } else if (strcmp(argv[i], "--clipboard-owner") == 0) {
+            clipboard_owner = 1;
         } else if (strcmp(argv[i], "--sub-test") == 0) {
             sub_test = 1;
         } else if (strcmp(argv[i], "--popup-test") == 0) {
@@ -2834,6 +3232,7 @@ int main(int argc, char **argv) {
 
     struct client c;
     memset(&c, 0, sizeof(c));
+    c.transfer_fd = -1;
     snprintf(c.name, sizeof(c.name), "%s", name);
     c.next_id = 2;
     c.fd = make_socket(path);
@@ -2856,6 +3255,7 @@ int main(int argc, char **argv) {
     if (data_test) {
         struct client b;
         memset(&b, 0, sizeof(b));
+        b.transfer_fd = -1;
         snprintf(b.name, sizeof(b.name), "%s-target", name);
         b.next_id = 2;
         b.fd = make_socket(path);
@@ -2866,6 +3266,37 @@ int main(int argc, char **argv) {
         close(b.fd);
         for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
         for (int i = 0; i < b.nfds; i++) close(b.pending_fds[i]);
+        return rc;
+    }
+
+    if (clipboard_test) {
+        struct client b;
+        memset(&b, 0, sizeof(b));
+        b.transfer_fd = -1;
+        snprintf(b.name, sizeof(b.name), "%s-peer", name);
+        b.next_id = 2;
+        b.fd = make_socket(path);
+        printf("WL-CLIPBOARD-CONNECTED a=%s b=%s\n", c.name, b.name);
+        fflush(stdout);
+        int rc = clipboard_handoff_test(&c, &b);
+        close(c.fd);
+        close(b.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        for (int i = 0; i < b.nfds; i++) close(b.pending_fds[i]);
+        return rc;
+    }
+
+    if (clipboard_self) {
+        int rc = clipboard_self_run(&c);
+        close(c.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
+        return rc;
+    }
+
+    if (clipboard_read || clipboard_owner) {
+        int rc = clipboard_read ? clipboard_read_run(&c) : clipboard_owner_run(&c);
+        close(c.fd);
+        for (int i = 0; i < c.nfds; i++) close(c.pending_fds[i]);
         return rc;
     }
 

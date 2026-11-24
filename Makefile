@@ -112,7 +112,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute
 
@@ -476,6 +476,13 @@ test-wayland-native: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_NATIVE_C
 test-desktop: $(BIOS_IMG) $(FFS2_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(HOSTFS_BIN)
 	@echo "== native desktop: Ferrum Nocturne shell + xdg compositor (q35, virtio-gpu, QMP)"
 	@set -eu; python3 tests/desktop/desktop_test.py
+
+# Bounded Wayland text clipboard M1: two-client ownership handoff/cancellation,
+# native desktop Notes Ctrl+A/C/V through the compositor, and independent
+# Linux-ABI readers/owners against the native compositor.
+test-wayland-clipboard: $(BIOS_IMG) $(FS_IMG) $(WAYLAND_NATIVE_ELF) $(WL_DESKTOP_ELF) $(WL_CLIENT_ELF) $(HOSTFS_BIN)
+	@echo "== Wayland clipboard/data-device M1 (q35, virtio-gpu, QMP)"
+	@set -eu; python3 tests/wayland/clipboard_test.py
 
 $(WL_DESKTOP_ELF): $(WL_DESKTOP_SRCS)
 	@./user/desktop/build.sh
@@ -978,6 +985,7 @@ help:
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"
 	@echo "  make test-libwayland real libwayland-client wl_shm test (BIOS)"
 	@echo "  make test-wayland-native native-ABI compositor + libwayland client (BIOS)"
+	@echo "  make test-wayland-clipboard Wayland text selection handoff + desktop Notes copy/paste"
 	@echo "  make test-desktop  native desktop toolkit/shell + QMP pixels/input (BIOS)"
 	@echo "  make test-browser  graphical browser, HTTP page, screenshots"
 	@echo "  make test-browser-tls  HTTPS pages, certificate/hostname failures"

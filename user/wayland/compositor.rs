@@ -377,6 +377,7 @@ struct DataOffer {
     device: Option<u32>,
 }
 
+#[derive(Clone)]
 struct DataDeviceState {
     seat: u32,
     version: u32,
@@ -1037,7 +1038,10 @@ impl Server {
             let result = self.dispatch(ci, object, opcode, &payload, &mut pending);
             if let Some(client) = self.clients[ci].as_mut() {
                 if !pending.is_empty() {
-                    // Unconsumed descriptors stay queued for a later message.
+                    // Descriptors are delivered with the recvmsg chunk, which
+                    // can contain earlier messages that do not take an fd.
+                    // Keep them queued for the fd-bearing request and bound
+                    // the queue; excess descriptors are closed below.
                     let room = wire::MAX_FDS.saturating_sub(client.pending_fds.len());
                     let keep = pending.len().min(room);
                     for fd in pending.drain(..keep) {
@@ -1263,7 +1267,10 @@ impl Server {
                 let selection_owner = self.selection.as_ref().map(|s| s.source) == Some(key);
                 let drag_owner = self.dnd.as_ref().and_then(|d| d.source) == Some(key);
                 if selection_owner {
-                    self.clear_selection("source-destroyed");
+                    // The object is going away in this same request, so the
+                    // server must not send `wl_data_source.cancelled` back to
+                    // it.  Other clients still see `selection(NULL)`.
+                    self.clear_selection_with_reason("source-destroyed", false);
                 }
                 if drag_owner {
                     self.cancel_dnd("source-destroyed", false);
@@ -1324,7 +1331,25 @@ impl Server {
                 if !r.done() {
                     return Err(ProtoError::new(id, DISPLAY_IMPLEMENTATION, "set_selection trailing data"));
                 }
-                self.set_selection(ci, source, serial)?;
+                // `dispatch` removes the target object from the client table
+                // for the duration of the request.  Selection delivery looks
+                // devices up by id, so a focused client setting its own
+                // selection would otherwise miss data_offer/selection.  Put
+                // a snapshot in place, run the request, then copy the updated
+                // per-device generation/offer back for the normal reinsert.
+                if let Some(client) = self.clients.get_mut(ci).and_then(|c| c.as_mut()) {
+                    client.objects.insert(id, Obj::DataDevice(dev.clone()));
+                }
+                let result = self.set_selection(ci, source, serial);
+                if let Some(Obj::DataDevice(updated)) = self
+                    .clients
+                    .get(ci)
+                    .and_then(|c| c.as_ref())
+                    .and_then(|c| c.objects.get(&id))
+                {
+                    *dev = updated.clone();
+                }
+                result?;
                 Ok(true)
             }
             2 => {
@@ -1554,6 +1579,14 @@ impl Server {
             Some(Obj::DataDevice(d)) => (d.version, d.selection_gen, d.selection_offer),
             _ => return,
         };
+        logline!(
+            "WAYLAND-SELECTION-DEVICE client={} device={} old_gen={} gen={} old_offer={:?}",
+            ci,
+            dev_id,
+            old_gen,
+            self.selection_gen,
+            old_offer
+        );
         if old_gen == self.selection_gen {
             return;
         }
@@ -1587,6 +1620,12 @@ impl Server {
                     device: Some(dev_id),
                 };
                 if self.add_object(ci, offer_id, Obj::DataOffer(offer)).is_err() {
+                    logline!(
+                        "WAYLAND-DATA-OFFER-ADD-FAIL client={} device={} offer={}",
+                        ci,
+                        dev_id,
+                        offer_id
+                    );
                     return;
                 }
                 let mut w = Writer::new(dev_id, 0); // wl_data_device.data_offer
@@ -1708,12 +1747,44 @@ impl Server {
     }
 
     fn clear_selection(&mut self, reason: &str) {
-        if self.selection.take().is_none() {
+        self.clear_selection_with_reason(reason, true);
+    }
+
+    /// Clear the current selection and notify every data device with
+    /// `selection(NULL)`.  `notify_source` sends `wl_data_source.cancelled`
+    /// to the previous owner when the object still exists; it is false while
+    /// handling that source's own destroy request.
+    fn clear_selection_with_reason(&mut self, reason: &str, notify_source: bool) {
+        let Some(sel) = self.selection.take() else {
             return;
+        };
+        if notify_source {
+            self.send_data_source_cancelled(sel.source, reason);
         }
         self.bump_selection_gen();
         self.broadcast_selection_null();
         logline!("WAYLAND-SELECTION-CLEAR reason={}", reason);
+    }
+
+    fn send_data_source_cancelled(&mut self, key: SourceKey, reason: &str) {
+        let exists = matches!(
+            self.clients
+                .get(key.client)
+                .and_then(|c| c.as_ref())
+                .and_then(|c| c.objects.get(&key.object)),
+            Some(Obj::DataSource(_))
+        );
+        if !exists {
+            return;
+        }
+        let mut w = Writer::new(key.object, 2); // wl_data_source.cancelled
+        self.emit(key.client, &mut w);
+        logline!(
+            "WAYLAND-DATA-CANCELLED client={} source={} reason={}",
+            key.client,
+            key.object,
+            reason
+        );
     }
 
     fn set_selection(&mut self, ci: usize, source: u32, serial: u32) -> PResult<()> {
@@ -1740,10 +1811,28 @@ impl Server {
         {
             ds.used_for_selection = true;
         }
-        self.selection = Some(Selection { source: SourceKey { client: ci, object: source }, mimes });
+        let key = SourceKey { client: ci, object: source };
+        let previous = self.selection.as_ref().map(|s| s.source);
+        if let Some(old) = previous {
+            if old != key {
+                // The old owner must learn that its selection was replaced,
+                // even when the replacement comes from another client.
+                self.send_data_source_cancelled(old, "replaced");
+            }
+        }
+        self.selection = Some(Selection { source: key, mimes });
         self.bump_selection_gen();
         if let Some(f) = self.keyboard.focus {
+            logline!(
+                "WAYLAND-SELECTION-FOCUS client={} focus_client={} focus_surface={} gen={}",
+                ci,
+                f.client,
+                f.surface,
+                self.selection_gen
+            );
             self.send_selection_for_client(f.client);
+        } else {
+            logline!("WAYLAND-SELECTION-NOFOCUS client={} gen={}", ci, self.selection_gen);
         }
         logline!(
             "WAYLAND-SELECTION-SET client={} source={} serial={} gen={}",
