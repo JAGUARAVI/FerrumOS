@@ -408,11 +408,22 @@ class Qemu:
             if not os.access(qemu, os.X_OK):
                 qemu = "qemu-system-x86_64"
             # q35 + virtio-gpu + virtio-tablet is the milestone's proof
-            # machine.  Screenshots come from QMP, not a display backend.
+            # machine.  Screenshots come from QMP, so the default stays
+            # headless.  A host display can be selected for a visible
+            # hardware-path run; KVM is opt-in because CI hosts may not have
+            # /dev/kvm.
+            accel = os.environ.get("FERRUM_FIREFOX_ACCEL", "tcg")
+            cpu = os.environ.get(
+                "FERRUM_FIREFOX_CPU", "host" if accel == "kvm" else "max")
+            display = os.environ.get("FERRUM_FIREFOX_DISPLAY", "none")
+            if accel == "kvm":
+                accel_args = ["-enable-kvm", "-cpu", cpu]
+            else:
+                accel_args = ["-accel", "tcg,tb-size=256", "-cpu", cpu]
             cmd = [
-                qemu, "-M", "q35", "-cpu", "max",
+                qemu, "-M", "q35", *accel_args,
                 "-m", str(self.memory), "-smp", "1",
-                "-display", "none", "-no-reboot", "-vga", "none",
+                "-display", display, "-no-reboot", "-vga", "none",
                 "-device", "virtio-gpu-pci",
                 "-device", "virtio-tablet-pci",
                 "-nic", "none",

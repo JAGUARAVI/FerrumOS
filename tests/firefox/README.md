@@ -152,6 +152,19 @@ QEMU_SLOTS=1 make test-firefox-window
 the headless gate) and is not part of `make test`.  UEFI is not attempted in
 M1; the stage exits 2 if `--mode uefi` is requested.
 
+The default is TCG with `-display none`, suitable for CI.  A host with
+`/dev/kvm` and a display can opt into a faster, visible run without changing
+the QMP assertions:
+
+```sh
+FERRUM_FIREFOX_ACCEL=kvm FERRUM_FIREFOX_CPU=host \
+FERRUM_FIREFOX_DISPLAY=gtk make test-firefox-window
+```
+
+The display backend only shows the guest; the PASS rule still uses QMP
+scanout, Wayland markers and the no-headless/no-X11 checks.  This option was
+added but not yet exercised on the current host.
+
 ### What the harness does
 
 1. Builds `build/firefox-window-bios.img` with `compat/firefox/make_image.py`
