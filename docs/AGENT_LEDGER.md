@@ -375,6 +375,15 @@ builders would regress main’s FFS2 image path; evidence kept on the branches).
 content is represented by the merge commits above; `ata-dma-merge2` is the
 current isolated ATA merge under test.
 
+Host-only G0 on current main: `make verify` **21/21** for both hybrid images
+(kernel 11,946,432 bytes) and `make test-browser-native-abi` **PASS**
+(3,930,192-byte static browser, no interpreter/dynamic/Blink/GTK hooks). The
+earlier `test-ffs2 RC=2` was `/dev/shm` exhaustion while copying the 384 MiB
+crash images (all functional FFS2 stages had passed), not a filesystem
+failure; heavy gates must run with `TEST_TMPDIR=/tmp`. Registered poll sets
+were source-audited: pins are dropped on `close`, `dup2` replacement, explicit
+`pollset_free`, and address-space destruction, outside `POLLSET_LOCK`.
+
 Pending: the ATA DMA and compositor-snapping subagents, the Linux ASLR M1
 stream, the current-main Firefox headless page gate, and a final serial G0 run
 (`verify`, `test`, `test-linux`, `test-threads`, `test-fs`, `test-ffs2`,
