@@ -56,9 +56,23 @@ const OT_XDG_BASE: u8 = 11;
 const OT_XDG_SURFACE: u8 = 12;
 const OT_XDG_TOPLEVEL: u8 = 13;
 const OT_REGION: u8 = 14;
+const OT_DATA_MGR: u8 = 15;
+const OT_DATA_SOURCE: u8 = 16;
+const OT_DATA_DEVICE: u8 = 17;
+const OT_DATA_OFFER: u8 = 18;
 
 const BTN_LEFT: u32 = 0x110;
 const XDG_STATE_MAXIMIZED: u32 = 1;
+
+/// One text clipboard MIME type is the whole supported selection surface.
+/// The charset parameter is the xdg/GTK convention; `text/plain` is accepted
+/// as a fallback for clients that do not advertise the parameter.
+pub const CLIPBOARD_MIME: &str = "text/plain;charset=utf-8";
+const CLIPBOARD_MIME_PLAIN: &str = "text/plain";
+const MAX_CLIPBOARD_TEXT: usize = 2048;
+const MAX_CLIPBOARD_OFFER_MIMES: usize = 8;
+const MAX_CLIPBOARD_SOURCES: usize = 8;
+const CLIPBOARD_TIMEOUT_MS: u32 = 15000;
 
 pub const TITLE_H: i32 = theme::chrome::TITLE_H;
 
@@ -93,7 +107,7 @@ pub enum RawEvent {
     PointerLeave { surface: u32 },
     PointerMotion { surface: u32, x: i32, y: i32 },
     PointerButton { surface: u32, surface_local_x: i32, surface_local_y: i32, button: u32, serial: u32, pressed: bool },
-    Key { key: u32, pressed: bool, mods: u32 },
+    Key { key: u32, pressed: bool, mods: u32, serial: u32 },
     KeyboardEnter { surface: u32 },
     KeyboardLeave { surface: u32 },
     ToplevelConfigure { toplevel: u32, width: i32, height: i32, states: u32 },
@@ -101,6 +115,11 @@ pub enum RawEvent {
     CloseToplevel { toplevel: u32 },
     BufferRelease { buffer: u32 },
     Error { object: u32, code: u32, message: String },
+}
+
+struct ClipboardSource {
+    id: u32,
+    payload: String,
 }
 
 pub(crate) struct Conn {
@@ -126,6 +145,13 @@ pub(crate) struct Conn {
     sync_done: bool,
     failed: bool,
     closed: bool,
+    data_mgr: u32,
+    data_device: u32,
+    data_offer: u32,
+    offer_mimes: Vec<String>,
+    pending_offer: u32,
+    pending_mimes: Vec<String>,
+    sources: Vec<ClipboardSource>,
 }
 
 impl Conn {
@@ -170,6 +196,13 @@ impl Conn {
             sync_done: false,
             failed: false,
             closed: false,
+            data_mgr: 0,
+            data_device: 0,
+            data_offer: 0,
+            offer_mimes: Vec::new(),
+            pending_offer: 0,
+            pending_mimes: Vec::new(),
+            sources: Vec::new(),
         };
         crate::dlog!(
             "DESKTOP-CONNECTED socket={}",
@@ -196,6 +229,21 @@ impl Conn {
         self.seat = self.bind_global("wl_seat", 5, OT_SEAT)?;
         self.output = self.bind_global("wl_output", 3, OT_OUTPUT)?;
         self.xdg = self.bind_global("xdg_wm_base", 1, OT_XDG_BASE)?;
+
+        // Clipboard/selection is optional: a compositor without
+        // wl_data_device_manager still gets a working desktop, with the
+        // copy/paste shortcuts disabled and logged.
+        if let Some(mgr) = self.bind_global("wl_data_device_manager", 3, OT_DATA_MGR) {
+            self.data_mgr = mgr;
+            let dd = self.alloc_id()?;
+            let mut w = Writer::new(mgr, 1); // get_data_device
+            w.u32(dd).u32(self.seat);
+            if self.send(&mut w) && self.add_object(dd, OT_DATA_DEVICE).is_some() {
+                self.data_device = dd;
+            }
+        } else {
+            crate::dlog!("DESKTOP-CLIPBOARD-UNAVAILABLE no wl_data_device_manager");
+        }
 
         let p = self.alloc_id()?;
         let mut w = Writer::new(self.seat, 0); // wl_seat.get_pointer
@@ -572,13 +620,14 @@ impl Conn {
                     }
                 }
                 3 => {
-                    if let (Ok(_serial), Ok(_time), Ok(key), Ok(state)) =
+                    if let (Ok(serial), Ok(_time), Ok(key), Ok(state)) =
                         (r.u32(), r.u32(), r.u32(), r.u32())
                     {
                         self.push_event(RawEvent::Key {
                             key,
                             pressed: state == 1,
                             mods: self.mods,
+                            serial,
                         });
                     }
                 }
@@ -635,8 +684,336 @@ impl Conn {
                     self.push_event(RawEvent::BufferRelease { buffer: object });
                 }
             }
+            OT_DATA_MGR => {}
+            OT_DATA_SOURCE => match opcode {
+                0 => {
+                    // wl_data_source.target is drag-and-drop only; the
+                    // desktop has no DnD source.
+                    let _ = r.opt_string(object);
+                }
+                1 => {
+                    // wl_data_source.send(mime, fd): the compositor forwards
+                    // the receiver's pipe write end here.  Write the payload
+                    // and close it so the receiver sees EOF.
+                    let fd = self.take_fd();
+                    let mime = r.string(object).unwrap_or_default();
+                    let payload = self
+                        .sources
+                        .iter()
+                        .find(|s| s.id == object)
+                        .map(|s| s.payload.clone());
+                    let mut wrote = -1i64;
+                    if let Some(payload) = payload {
+                        if mime == CLIPBOARD_MIME || mime == CLIPBOARD_MIME_PLAIN {
+                            if fd >= 0 {
+                                wrote = write_all_fd(fd, payload.as_bytes());
+                            }
+                        }
+                    }
+                    if fd >= 0 {
+                        crate::sys::close(fd);
+                    }
+                    crate::dlog!(
+                        "DESKTOP-CLIPBOARD-SEND source={} mime=\"{}\" bytes={}",
+                        object,
+                        mime,
+                        wrote
+                    );
+                }
+                2 => {
+                    crate::dlog!("DESKTOP-CLIPBOARD-CANCELLED source={}", object);
+                    // A cancelled source is no longer valid.  Destroy the
+                    // protocol object and drop its payload.
+                    self.destroy_source(object);
+                }
+                _ => {}
+            },
+            OT_DATA_DEVICE => match opcode {
+                0 => {
+                    // data_offer: a server-created offer precedes its MIME
+                    // list and either a selection or DnD enter event.
+                    if let Ok(id) = r.u32() {
+                        if self.pending_offer != 0 && self.pending_offer != id {
+                            self.destroy_offer(self.pending_offer);
+                        }
+                        self.pending_offer = id;
+                        self.pending_mimes.clear();
+                        if self.kind(id).is_none() {
+                            let _ = self.add_object(id, OT_DATA_OFFER);
+                        }
+                        crate::dlog!("DESKTOP-CLIPBOARD-DATA-OFFER id={}", id);
+                    }
+                }
+                1 | 3 => {
+                    // enter/motion: DnD is not implemented by the desktop.
+                    // Drop the transient offer; a later selection offer is
+                    // independent and will create a fresh object.
+                    self.discard_pending_offer("dnd-ignored");
+                }
+                2 | 4 => {}
+                5 => {
+                    if let Ok(id) = r.u32() {
+                        if id == 0 {
+                            self.clear_offer("selection-null");
+                        } else {
+                            let mimes = core::mem::take(&mut self.pending_mimes);
+                            if self.pending_offer != id {
+                                // A well-formed selection always follows its
+                                // data_offer event.  Accept the id but start
+                                // with no MIME list rather than trusting an
+                                // out-of-order offer.
+                                crate::dlog!(
+                                    "DESKTOP-CLIPBOARD-UNPAIRED-OFFER id={} pending={}",
+                                    id,
+                                    self.pending_offer
+                                );
+                                self.discard_pending_offer("unpaired-selection");
+                                if self.kind(id).is_none() {
+                                    let _ = self.add_object(id, OT_DATA_OFFER);
+                                }
+                            }
+                            self.destroy_offer(self.data_offer);
+                            self.data_offer = id;
+                            self.offer_mimes = mimes;
+                            self.pending_offer = 0;
+                            crate::dlog!(
+                                "DESKTOP-CLIPBOARD-OFFER id={} mimes={}",
+                                id,
+                                self.offer_mimes.len()
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            },
+            OT_DATA_OFFER => {
+                if opcode == 0 {
+                    if let Ok(mime) = r.string(object) {
+                        if object == self.pending_offer
+                            && self.pending_mimes.len() < MAX_CLIPBOARD_OFFER_MIMES
+                            && !self.pending_mimes.iter().any(|m| m == &mime)
+                        {
+                            self.pending_mimes.push(mime.clone());
+                        }
+                        crate::dlog!("DESKTOP-CLIPBOARD-OFFER-MIME mime=\"{}\"", mime);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn destroy_offer(&mut self, id: u32) {
+        if id == 0 {
+            return;
+        }
+        self.request(id, 2, &[]); // wl_data_offer.destroy
+        self.remove_object(id);
+    }
+
+    fn discard_pending_offer(&mut self, reason: &str) {
+        if self.pending_offer != 0 {
+            crate::dlog!(
+                "DESKTOP-CLIPBOARD-DISCARD id={} reason={}",
+                self.pending_offer,
+                reason
+            );
+            self.destroy_offer(self.pending_offer);
+            self.pending_offer = 0;
+            self.pending_mimes.clear();
+        }
+    }
+
+    fn clear_offer(&mut self, reason: &str) {
+        self.discard_pending_offer(reason);
+        self.destroy_offer(self.data_offer);
+        self.data_offer = 0;
+        self.offer_mimes.clear();
+        crate::dlog!("DESKTOP-CLIPBOARD-CLEAR reason={}", reason);
+    }
+
+    fn destroy_source(&mut self, id: u32) {
+        self.request(id, 1, &[]); // wl_data_source.destroy
+        self.remove_object(id);
+        if let Some(pos) = self.sources.iter().position(|s| s.id == id) {
+            self.sources.remove(pos);
+        }
+    }
+
+    /// Replace the compositor selection with a new text data source.  The
+    /// previous source stays alive until the compositor's `cancelled` event,
+    /// because an in-flight `send` may still target it.
+    fn set_clipboard_text(&mut self, text: &str, serial: u32) -> bool {
+        if self.data_mgr == 0 || self.data_device == 0 {
+            crate::dlog!("DESKTOP-CLIPBOARD-SET-FAIL no-data-device");
+            return false;
+        }
+        if text.is_empty() {
+            let mut w = Writer::new(self.data_device, 1); // set_selection(NULL)
+            w.u32(0).u32(serial);
+            let ok = self.send(&mut w);
+            crate::dlog!("DESKTOP-CLIPBOARD-CLEAR-REQUEST ok={}", ok as u8);
+            return ok;
+        }
+        if text.len() > MAX_CLIPBOARD_TEXT {
+            crate::dlog!(
+                "DESKTOP-CLIPBOARD-SET-FAIL text-too-large len={} max={}",
+                text.len(),
+                MAX_CLIPBOARD_TEXT
+            );
+            return false;
+        }
+        // Reap sources that the compositor already cancelled.
+        while self.sources.len() >= MAX_CLIPBOARD_SOURCES {
+            let Some(id) = self.sources.first().map(|s| s.id) else { break };
+            crate::dlog!("DESKTOP-CLIPBOARD-SOURCE-LIMIT evict={}", id);
+            self.destroy_source(id);
+        }
+        let Some(source) = self.alloc_id() else { return false };
+        let mut w = Writer::new(self.data_mgr, 0); // create_data_source
+        w.u32(source);
+        if !self.send(&mut w) || self.add_object(source, OT_DATA_SOURCE).is_none() {
+            return false;
+        }
+        self.sources.push(ClipboardSource {
+            id: source,
+            payload: String::from(text),
+        });
+        for mime in [CLIPBOARD_MIME, CLIPBOARD_MIME_PLAIN] {
+            let mut w = Writer::new(source, 0); // wl_data_source.offer
+            w.string(mime);
+            if !self.send(&mut w) {
+                return false;
+            }
+        }
+        let mut w = Writer::new(self.data_device, 1); // set_selection
+        w.u32(source).u32(serial);
+        if !self.send(&mut w) {
+            return false;
+        }
+        crate::dlog!(
+            "DESKTOP-CLIPBOARD-SET source={} len={} serial={} mimes=2",
+            source,
+            text.len(),
+            serial
+        );
+        true
+    }
+
+    fn clipboard_mime(&self) -> Option<String> {
+        for want in [CLIPBOARD_MIME, CLIPBOARD_MIME_PLAIN, "UTF8_STRING"] {
+            if self.offer_mimes.iter().any(|m| m == want) {
+                return Some(String::from(want));
+            }
+        }
+        // Accept another textual MIME (for example text/html from a foreign
+        // client) as plain bytes, but never request image/* or binary data.
+        self.offer_mimes
+            .iter()
+            .find(|m| m.starts_with("text/"))
+            .cloned()
+    }
+
+    /// Ask the current selection owner for its bytes.  The compositor
+    /// forwards the pipe write end to the owner as `wl_data_source.send`;
+    /// both the source service (when this process owns the selection) and the
+    /// pipe read run inside this bounded wait.
+    fn get_clipboard_text(&mut self, serial: u32) -> Option<String> {
+        let offer = self.data_offer;
+        if offer == 0 || self.offer_mimes.is_empty() {
+            crate::dlog!("DESKTOP-CLIPBOARD-GET-FAIL no-offer");
+            return None;
+        }
+        let Some(mime) = self.clipboard_mime() else {
+            return None;
+        };
+        let mut accept = Writer::new(offer, 0); // wl_data_offer.accept
+        accept.u32(serial).string(&mime);
+        if !self.send(&mut accept) {
+            return None;
+        }
+        let mut fds = [0i32; 2];
+        if crate::pipe(&mut fds) < 0 {
+            crate::dlog!("DESKTOP-CLIPBOARD-GET-FAIL pipe");
+            return None;
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let mut recv = Writer::new(offer, 1); // wl_data_offer.receive
+        recv.string(&mime);
+        let sent = self.send_fd(&mut recv, write_fd);
+        crate::sys::close(write_fd);
+        if !sent {
+            crate::sys::close(read_fd);
+            return None;
+        }
+        let deadline = now_ms().wrapping_add(CLIPBOARD_TIMEOUT_MS);
+        let mut out: Vec<u8> = Vec::new();
+        let mut eof = false;
+        while !eof {
+            if self.failed || self.closed {
+                crate::sys::close(read_fd);
+                return None;
+            }
+            if (deadline.wrapping_sub(now_ms()) as i32) <= 0 {
+                crate::dlog!(
+                    "DESKTOP-CLIPBOARD-GET-TIMEOUT offer={} bytes={} source_sends={}",
+                    offer,
+                    out.len(),
+                    self.sources.len()
+                );
+                break;
+            }
+            // Process our own `wl_data_source.send` if this process owns the
+            // selection; external owners write from their own event loop.
+            self.pump(2);
+            let mut pfd = [crate::PollFd::new(read_fd, crate::POLLIN)];
+            let n = crate::poll(&mut pfd, 5);
+            if n > 0
+                && pfd[0].revents & (crate::POLLIN | crate::POLLHUP | crate::POLLERR | crate::POLLNVAL)
+                    != 0
+            {
+                let mut buf = [0u8; 256];
+                let r = crate::read(read_fd as usize, &mut buf);
+                if r > 0 {
+                    let take = (r as usize).min(MAX_CLIPBOARD_TEXT.saturating_sub(out.len()));
+                    out.extend_from_slice(&buf[..take]);
+                    if take < r as usize {
+                        crate::dlog!(
+                            "DESKTOP-CLIPBOARD-GET-TRUNCATED offer={} limit={}",
+                            offer,
+                            MAX_CLIPBOARD_TEXT
+                        );
+                        break;
+                    }
+                } else if r == 0 {
+                    eof = true;
+                } else if r != crate::EAGAIN && r != crate::EINTR {
+                    crate::dlog!("DESKTOP-CLIPBOARD-GET-FAIL read={}", r);
+                    break;
+                }
+            }
+        }
+        crate::sys::close(read_fd);
+        if !eof {
+            crate::dlog!(
+                "DESKTOP-CLIPBOARD-GET-INCOMPLETE offer={} bytes={}",
+                offer,
+                out.len()
+            );
+        }
+        let text = core::str::from_utf8(&out).ok().map(String::from);
+        if text.is_none() {
+            crate::dlog!("DESKTOP-CLIPBOARD-GET-FAIL utf8 bytes={}", out.len());
+        } else {
+            crate::dlog!(
+                "DESKTOP-CLIPBOARD-GET offer={} mime=\"{}\" bytes={} eof={}",
+                offer,
+                mime,
+                out.len(),
+                eof as u8
+            );
+        }
+        text
     }
 
     fn close(&mut self) {
@@ -648,6 +1025,19 @@ impl Conn {
             crate::sys::close(self.fd);
         }
     }
+}
+
+fn write_all_fd(fd: i32, mut buf: &[u8]) -> i64 {
+    let mut total = 0i64;
+    while !buf.is_empty() {
+        let n = crate::write(fd as usize, buf);
+        if n <= 0 {
+            return if total == 0 { n as i64 } else { total };
+        }
+        total += n as i64;
+        buf = &buf[n as usize..];
+    }
+    total
 }
 
 // ---------------------------------------------------------------------------
@@ -1080,6 +1470,7 @@ pub struct Desktop {
     left_down: bool,
     pub mods: u32,
     keyboard_surface: u32,
+    last_serial: u32,
     pub failed: bool,
     pub closed: bool,
 }
@@ -1110,6 +1501,7 @@ impl Desktop {
             left_down: false,
             mods: 0,
             keyboard_surface: 0,
+            last_serial: 0,
             failed: false,
             closed: false,
         })
@@ -1147,6 +1539,30 @@ impl Desktop {
 
     pub fn take_events(&mut self) -> Vec<Event> {
         core::mem::take(&mut self.events)
+    }
+
+    pub fn clipboard_available(&self) -> bool {
+        self.conn.data_device != 0
+    }
+
+    pub fn clipboard_has_offer(&self) -> bool {
+        self.conn.data_offer != 0 && !self.conn.offer_mimes.is_empty()
+    }
+
+    /// Publish `text` as the compositor selection (or clear it when empty).
+    /// The serial is the most recent keyboard event serial, as required by
+    /// wl_data_device.set_selection.
+    pub fn copy_text(&mut self, text: &str) -> bool {
+        let serial = self.last_serial.max(1);
+        self.conn.set_clipboard_text(text, serial)
+    }
+
+    /// Request and read the current selection, bounded by CLIPBOARD_TIMEOUT_MS
+    /// and MAX_CLIPBOARD_TEXT.  Returns None for no offer, unsupported MIME,
+    /// timeout, invalid UTF-8 or protocol failure.
+    pub fn paste_text(&mut self) -> Option<String> {
+        let serial = self.last_serial.max(1);
+        self.conn.get_clipboard_text(serial)
     }
 
     pub fn create_layer(&mut self, w: i32, h: i32, format: u32) -> Option<Layer> {
@@ -1726,8 +2142,11 @@ impl Desktop {
                     }
                 }
             }
-            RawEvent::Key { key, pressed, mods } => {
+            RawEvent::Key { key, pressed, mods, serial } => {
                 self.mods = mods;
+                if pressed && serial != 0 {
+                    self.last_serial = serial;
+                }
                 self.push(Event::Key { key, pressed, mods });
             }
             RawEvent::KeyboardEnter { surface } => {

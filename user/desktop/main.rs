@@ -105,5 +105,13 @@ pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
         i += 1;
     }
 
-    shell::run(&path[..path_len], self_test)
+    // A desktop owns the keyboard.  SYS_GUI only suppresses the kernel
+    // console input path (`sched::gui_active`), so Ctrl+C/Ctrl+V reach the
+    // compositor's evdev client instead of being interpreted by the shell
+    // line editor or signalling the foreground job.  It does not map a
+    // framebuffer or switch the pixel path.
+    let _ = crate::gui(true);
+    let rc = shell::run(&path[..path_len], self_test);
+    let _ = crate::gui(false);
+    rc
 }

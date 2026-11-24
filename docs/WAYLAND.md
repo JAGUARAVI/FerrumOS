@@ -224,7 +224,10 @@ routing:
   `wl_data_device.selection` to the data device of the keyboard-focused
   client, and re-sends the current selection when that client next receives
   keyboard focus.  Cleared/replaced selections mark old offers inactive; a
-  stale offer is an `invalid_offer` protocol error if used.
+  stale offer is an `invalid_offer` protocol error if used.  Replacing or
+  clearing a selection sends `wl_data_source.cancelled` to the previous
+  owner (unless that source object is the one being destroyed) so ownership
+  handoff is explicit; the old source must not be reused.
 * `wl_data_offer.receive(mime, fd)` removes the fd from the request and
   forwards it as `wl_data_source.send(mime, fd)` to the source client.  The
   compositor never reads or synthesizes clipboard bytes; the source writes
@@ -402,6 +405,7 @@ BSP userspace. Malformed/truncated messages are rejected without panics.
 ```
 make test-wayland
 make test-wayland-native
+make test-wayland-clipboard
 ```
 
 `tests/wayland/wayland_test.py` boots a copy of `ferrum-bios.img` with
@@ -478,6 +482,39 @@ Evidence is written to `build/wayland-client1.{ppm,png}`,
 `WAYLAND-SUBSURFACE-*`, `WAYLAND-POPUP-*`, `WAYLAND-VIEWPORT-*`,
 `WAYLAND-FRACTIONAL-SCALE` and `WAYLAND-TOUCH*` lines; no payload or pixel is
 accepted from a log-only assertion.
+
+### Clipboard handoff and desktop test: `make test-wayland-clipboard`
+
+`tests/wayland/clipboard_test.py` boots the native compositor plus
+`ferrum-desktop` with `virtio-gpu-pci`/`virtio-tablet-pci` and runs:
+
+1. `wl_shm_client --clipboard-self` proves the focused client that calls
+   `set_selection` still receives its own `data_offer`/`selection` (the
+   in-flight `wl_data_device` is visible to selection delivery), then reads
+   back exactly `ferrum-clipboard-payload`;
+2. `wl_shm_client --clipboard-test`, which owns two independent AF_UNIX
+   connections in one process.  A sets `ferrum-selection-a`; B receives
+   `data_offer`/`selection` and reads exactly those bytes through a
+   compositor-forwarded pipe.  A is then refocused by an xdg-shell unmap/remap,
+   B takes selection ownership with `ferrum-selection-b`, A receives the new
+   offer and exact bytes, A's old source receives `wl_data_source.cancelled`,
+   and B's clear produces `wl_data_device.selection(NULL)` for A plus
+   `cancelled` for B's source.  The client prints `WL-CLIPBOARD-A-TO-B-OK`,
+   `WL-CLIPBOARD-B-TO-A-OK`, `WL-CLIPBOARD-CANCEL-OK`,
+   `WL-CLIPBOARD-CLEAR-OK` and `WL-CLIPBOARD-HANDOFF-OK`, and exits 0 only if
+   every byte compares equal;
+3. the desktop's `Clipboard Notes` toplevel (Meta+N) is typed to `alpha` with
+   QMP key events; Ctrl+A/Ctrl+C creates a real `wl_data_source`, Ctrl+V
+   forwards `wl_data_source.send` to the same client over a pipe and the
+   serial state must become exactly `alphaalpha`; a QMP screendump also checks
+   the Notes content pixel.  The desktop enables `SYS_GUI` while it runs so
+   the kernel console no longer interprets the same keyboard stream.
+
+`build/wayland-clipboard-notes.{ppm,png}` and
+`build/wayland-clipboard-test.log` are the evidence.  The test asserts exact
+payload strings and process exit codes, not just event presence.  It is a
+text-only selection M1: the desktop has no DnD UI, primary selection, images,
+MIME conversion, clipboard history/manager, foreign toolkit or X11 path.
 
 ### Native ABI test: `make test-wayland-native`
 
