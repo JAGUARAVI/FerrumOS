@@ -156,7 +156,7 @@ Current build facts from the linked ELF:
 __kernel_start = 0x01000000
 __kernel_end   = 0x01ca8000
 __stack_top    = 0x01d28000
-build/kernel.bin = 12,489,984 bytes
+build/kernel.bin = 12,518,656 bytes
 ```
 
 The image, BSS, and 512 KiB boot stack occupy 13.16 MiB of the 64 MiB growth
