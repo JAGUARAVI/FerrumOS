@@ -826,6 +826,47 @@ impl Dom {
         out
     }
 
+    /// Script elements with a non-empty `src`, in document order.  The
+    /// browser fetches these synchronously before running the JS document.
+    pub fn external_scripts(&self) -> Vec<(NodeId, String)> {
+        let mut out = Vec::new();
+        let mut stack = Vec::new();
+        stack.push(self.document);
+        while let Some(id) = stack.pop() {
+            let n = match self.node(id) {
+                Some(n) => n,
+                None => continue,
+            };
+            if n.kind == KIND_ELEMENT && n.tag == html::T_SCRIPT {
+                if let Some(src) = n.attr("src") {
+                    if !src.trim().is_empty() {
+                        out.push((id, src.to_string()));
+                    }
+                }
+                continue;
+            }
+            let mut kids = Vec::new();
+            let mut c = n.first;
+            let mut guard = 0usize;
+            while c != NONE_ID && guard < MAX_NODES {
+                kids.push(c);
+                c = self.node(c).map(|x| x.next).unwrap_or(NONE_ID);
+                guard += 1;
+            }
+            for &k in kids.iter().rev() {
+                stack.push(k);
+            }
+        }
+        out
+    }
+
+    /// Replace a script element's external reference with fetched source.
+    /// Removing `src` lets the existing JS document runner execute it.
+    pub fn inline_script(&mut self, id: NodeId, source: &str) {
+        self.remove_attr(id, "src");
+        self.set_text_content(id, source);
+    }
+
     pub fn form_value(&self, id: NodeId) -> Option<String> {
         let n = self.node(id)?;
         if !n.is_element() {

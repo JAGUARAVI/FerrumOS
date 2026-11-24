@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+<title>EXT-PENDING</title>
+<style>
+body { background-color:#0d1117; color:#dbe4f0; margin:0; padding:0; }
+.hero { background-color:#141c2a; border:1px solid #2b3a52; border-radius:12px; padding:22px; margin:16px 0 14px 0; }
+.kicker { color:#e8a33d; font-weight:bold; margin:0 0 4px 0; }
+h1 { color:#f6f8fc; margin:4px 0 8px 0; }
+.ok { color:#9ef0b4; font-weight:bold; margin:10px 0; }
+.lead { color:#aab7ca; margin:0 0 12px 0; }
+</style>
+<script src="ext.js"></script>
+</head>
+<body>
+<div class="hero">
+<p class="kicker">EXTERNAL SCRIPT</p>
+<h1>External &lt;script src&gt; test</h1>
+<p class="lead">The title and this page were rendered by the in-tree native browser.</p>
+<p class="ok">EXTERNAL SCRIPT LOADED</p>
+</div>
+<p>The external file is fetched synchronously before the document script run.</p>
+</body>
+</html>

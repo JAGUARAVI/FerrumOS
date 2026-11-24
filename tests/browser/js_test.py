@@ -216,16 +216,18 @@ def find_fs_partition(disk: bytes):
     raise Fail("no FFS2 (type 0x99) partition in the BIOS image")
 
 
-def inject_page(disk_path: str, host_page: str, work: str):
-    """Replace the FFS2 partition payload with a copy containing /js.html."""
+def inject_page(disk_path: str, host_pages, work: str):
+    """Replace the FFS2 partition payload with a copy containing the pages."""
     fs_base = os.path.join(BUILD, "ffs2.img")
     if not os.path.exists(fs_base):
         raise Fail(f"missing {fs_base}; run make")
     hostfs = build_hostfs()
     fs = os.path.join(work, "ferrumfs-js.img")
     shutil.copyfile(fs_base, fs)
-    subprocess.run([hostfs, "--image", fs, "--put", host_page, "/js.html"],
-                   check=True, stdout=subprocess.DEVNULL)
+    for host_page in host_pages:
+        subprocess.run([hostfs, "--image", fs, "--put", host_page,
+                        "/" + os.path.basename(host_page)],
+                       check=True, stdout=subprocess.DEVNULL)
     disk = bytearray(open(disk_path, "rb").read())
     lba, sectors = find_fs_partition(disk)
     payload = open(fs, "rb").read()
@@ -342,18 +344,25 @@ def run(args) -> int:
         except Exception:
             pass
 
-    page = os.path.join(SITE, "js.html")
+    page = os.path.join(SITE, args.page)
+    page_name = os.path.basename(page)
+    extras = [os.path.join(SITE, p) for p in args.extra]
     if not os.path.exists(page):
         print(f"missing test page: {page}", file=sys.stderr)
         return 2
+    for extra in extras:
+        if not os.path.exists(extra):
+            print(f"missing test script: {extra}", file=sys.stderr)
+            return 2
     if not os.path.exists(args.image):
         print(f"missing image: {args.image}; run make", file=sys.stderr)
         return 2
 
     sess = Session(args)
     try:
-        note(f"injecting {page} into the FFS2 partition")
-        disk, fs_lba = inject_page(os.path.abspath(args.image), page, sess.dir)
+        note(f"injecting {page} and {len(extras)} companion file(s)")
+        disk, fs_lba = inject_page(os.path.abspath(args.image),
+                                   [page] + extras, sess.dir)
         note(f"  disk: {disk} (FFS2 at LBA {fs_lba})")
         note(f"booting {args.image} (BIOS, TCG, no network)")
         sess.start(disk)
@@ -363,21 +372,24 @@ def run(args) -> int:
         if b"KERNEL PANIC" in boot:
             raise Fail("kernel panic during boot")
 
-        sess.serial.type_text(b"run /bin/browser file:///disk/js.html\n")
+        expected_title = args.title.encode()
+        sess.serial.type_text(f"run /bin/browser file:///disk/{page_name}\n".encode())
         load = sess.serial.read_until(b"[browser] ", timeout=args.timeout)
         load += sess.serial.read_until(b"\n", timeout=60)
         line = load.decode("latin-1", "replace").strip()
         note("browser log: " + line)
-        check(b"url=file:///disk/js.html" in load, "js.html loaded from the FFS2 partition")
+        check(b"url=file:///disk/" + page_name.encode() in load,
+              f"{page_name} loaded from the FFS2 partition")
         check(b"status=file" in load, "page rendered as a local file")
-        check(b"title=" + EXPECTED_TITLE in load,
-              f"document.title produced {EXPECTED_TITLE.decode()}")
+        check(b"title=" + expected_title in load,
+              f"document.title produced {expected_title.decode()}")
 
         jsline = sess.serial.read_until(b"[browserjs] ", timeout=60)
         jsline += sess.serial.read_until(b"\n", timeout=60)
         note("engine log: " + jsline.decode("latin-1", "replace").strip())
         check(b"errors=0" in jsline, "interpreter reported no errors")
-        check(b"writes=3" in jsline, "three document.write() calls executed")
+        check(b"writes=" + str(args.writes).encode() in jsline,
+              f"{args.writes} document.write() calls executed")
         check(b"title_override=yes" in jsline, "document.title override recorded")
 
         geom = sess.serial.read_until(b"[browsergeom] ", timeout=60)
@@ -445,6 +457,14 @@ def main() -> int:
     ap.add_argument("--timeout", type=float, default=900.0)
     ap.add_argument("--no-kvm", action="store_true")
     ap.add_argument("--keep", action="store_true", help="keep the temp dir")
+    ap.add_argument("--page", default="js.html",
+                    help="page under tests/browser/site to load")
+    ap.add_argument("--title", default="JS-OK 42353",
+                    help="expected document.title")
+    ap.add_argument("--writes", type=int, default=3,
+                    help="expected document.write() count")
+    ap.add_argument("--extra", action="append", default=[],
+                    help="companion site file to inject (repeatable)")
     args = ap.parse_args()
     if args.no_kvm:
         args.kvm = False

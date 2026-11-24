@@ -1,6 +1,6 @@
 // The browser application: state, navigation, chrome, input and rendering.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 
 use crate::dom::{self, Dom};
 use crate::gfx;
@@ -649,18 +649,76 @@ impl Browser {
         self.log_load();
     }
 
+    /// Fetch and inline external `<script src>` resources before the JS
+    /// document runs.  This browser has no event loop; parse-time synchronous
+    /// loading matches its existing single-shot script model.
+    fn inline_external_scripts(&mut self) {
+        let mut base = [0u8; 512];
+        let n = self.current_len.min(512);
+        base[..n].copy_from_slice(&self.current[..n]);
+        let scripts = match self.dom.as_ref() {
+            Some(dom) => dom.external_scripts(),
+            None => return,
+        };
+        for (id, src) in scripts {
+            let mut url = Buf::<512>::new();
+            if !resolve_image_url(&base[..n], src.as_bytes(), &mut url) {
+                crate::write_all(1, b"[js] external script: invalid URL\n");
+                continue;
+            }
+            let text = if prefix_ci(url.as_bytes(), b"file://") {
+                let mut path = Buf::<512>::new();
+                file_path(url.as_bytes(), &mut path);
+                let len = {
+                    let d = bulk();
+                    crate::fs::read_file(path.as_bytes(), d)
+                };
+                if len < 0 {
+                    crate::write_all(1, b"[js] external script: file error\n");
+                    continue;
+                }
+                let d = bulk();
+                core::str::from_utf8(&d[..len as usize]).ok().map(|s| s.to_string())
+            } else if prefix_ci(url.as_bytes(), b"http://")
+                || prefix_ci(url.as_bytes(), b"https://")
+            {
+                let res = {
+                    let d = bulk();
+                    crate::net::http_get(url.as_bytes(), d)
+                };
+                if res.err != 0 || res.body_len == 0 || res.status >= 400 {
+                    crate::write_all(1, b"[js] external script: fetch error\n");
+                    continue;
+                }
+                let d = bulk();
+                core::str::from_utf8(&d[..res.body_len]).ok().map(|s| s.to_string())
+            } else {
+                None
+            };
+            if let Some(text) = text {
+                if let Some(dom) = self.dom.as_mut() {
+                    dom.inline_script(id, &text);
+                }
+            }
+        }
+    }
+
     fn render_page(&mut self, len: usize) {
         let len = len.min(HTML_CAP);
         if self.dom.is_none() {
             self.dom = Some(Dom::new());
         }
         js::reset();
-        let stats = {
+        {
             let dom = self.dom.as_mut().unwrap();
             let _res = {
                 let d = bulk();
                 html::parse(&d[..len], dom)
             };
+        }
+        self.inline_external_scripts();
+        let stats = {
+            let dom = self.dom.as_mut().unwrap();
             // Give getComputedStyle() a real cascade to read.  Scripts may
             // mutate the DOM; the final resolve below recomputes everything.
             {
