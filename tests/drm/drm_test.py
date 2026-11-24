@@ -45,6 +45,7 @@ FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "drm-test.log")
 SOURCE = os.path.join(ROOT, "tests", "drm", "drm_probe.c")
+AUTH_SOURCE = os.path.join(ROOT, "tests", "drm", "drm_auth_probe.c")
 
 
 class Fail(Exception):
@@ -250,6 +251,18 @@ def build_probe(work: str) -> str:
     return exe
 
 
+def build_auth_probe(work: str) -> str:
+    if shutil.which("gcc") is None:
+        raise Fail("gcc not found; cannot build the static glibc probe")
+    exe = os.path.join(work, "drmauthprobe")
+    subprocess.run(
+        ["gcc", "-static", "-O2", "-no-pie", "-Wall", "-Wextra",
+         AUTH_SOURCE, "-o", exe],
+        check=True,
+    )
+    return exe
+
+
 def build_hostfs() -> str:
     exe = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
     if os.path.exists(exe):
@@ -262,11 +275,13 @@ def build_hostfs() -> str:
     return exe
 
 
-def make_disk(work: str, probe: str) -> str:
+def make_disk(work: str, probe: str, auth_probe: str) -> str:
     fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
-    subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/drmprobe"],
+    subprocess.run([hostfs, "--image", fs,
+                    "--put", probe, "/bin/drmprobe",
+                    "--put", auth_probe, "/bin/drmauthprobe"],
                    check=True, stdout=subprocess.DEVNULL)
     disk = os.path.join(work, "disk.img")
     subprocess.run(
@@ -342,6 +357,24 @@ def run_virtio(disk: str, transcript: list, keep: bool) -> list:
             failures.append("virtio: probe reported a failure")
         if not re.search(rb"linux: pid \d+ exited \(0\)", out + end):
             failures.append("virtio: probe did not exit 0")
+
+        s.serial.send("linux /disk/bin/drmauthprobe")
+        auth = s.serial.read_until(b"ferrum:/# ", 150)
+        transcript.append(auth)
+        for marker in (b"DRM-MASTER-RENDER-OK", b"DRM-MASTER-CAPS-OK",
+                       b"DRM-MASTER-UNIQUE-OK", b"DRM-MASTER-MAGIC-OK",
+                       b"DRM-MASTER-AUTH-OK", b"DRM-MASTER-GATE-OK",
+                       b"DRM-MASTER-PLANE-OK", b"DRM-MASTER-PROPERTY-OK",
+                       b"DRM-MASTER-OBJPROPS-OK",
+                       b"DRM-MASTER-CHILD-CONFLICT-OK",
+                       b"DRM-MASTER-CHILD-DEATH-OK",
+                       b"DRM-MASTER-LIFETIME-OK", b"DRM-MASTER-OK"):
+            if marker not in auth:
+                failures.append(f"virtio: missing {marker.decode()} marker")
+        if b"DRM-MASTER-FAIL" in auth or b"DRM-MASTER-RESULT" in auth:
+            failures.append("virtio: master/auth probe reported a failure")
+        if not re.search(rb"linux: pid \d+ exited \(0\)", auth):
+            failures.append("virtio: master/auth probe did not exit 0")
         s.qmp.cmd("quit")
     except Exception as exc:
         failures.append(f"virtio: {exc}")
@@ -406,7 +439,8 @@ def main() -> int:
     failures: list[str] = []
     try:
         probe = build_probe(work)
-        disk = make_disk(work, probe)
+        auth_probe = build_auth_probe(work)
+        disk = make_disk(work, probe, auth_probe)
         failures += run_virtio(disk, transcript, args.keep)
         failures += run_fallback(disk, transcript)
         if args.keep:
@@ -433,6 +467,16 @@ def main() -> int:
         return 1
     print("  PASS /dev/dri/card0 exists with virtio-gpu-pci (char 226:0)")
     print("  PASS DRM_IOCTL_VERSION / GET_CAP(DUMB_BUFFER) / unknown cap EINVAL")
+    print("  PASS GET_CAP honest zero for vblank/atomic/modifier/timeline caps")
+    print("  PASS GET_UNIQUE bounded copy and short-buffer length reporting")
+    print("  PASS GET_MAGIC distinct per open; AUTH_MAGIC master-only and real")
+    print("  PASS SET_MASTER exclusive; conflict EACCES; DROP_MASTER EINVAL")
+    print("  PASS master released on close and on process death (fork child)")
+    print("  PASS non-master DIRTYFB/SETCRTC/PAGE_FLIP EACCES while master held")
+    print("  PASS render node master/auth/KMS/planes/properties EACCES")
+    print("  PASS SET_CLIENT_CAP UNIVERSAL_PLANES; ATOMIC/STEREO/ASPECT EOPNOTSUPP")
+    print("  PASS GETPLANERESOURCES/GETPLANE one XRGB8888 primary plane")
+    print("  PASS GETPROPERTY/OBJ_GETPROPERTIES immutable plane type; no blobs")
     print("  PASS MODE_GETRESOURCES / GETCONNECTOR / GETCRTC / GETENCODER")
     print("  PASS CREATE_DUMB rejects flags/bpp/zero/oversized with EINVAL")
     print("  PASS MAP_DUMB offset, MAP_SHARED mmap, paint, SETCRTC + DIRTYFB")

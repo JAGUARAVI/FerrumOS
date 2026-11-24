@@ -13,10 +13,13 @@ measured virgl colour clear with fence and readback. The test machine is QEMU
 (virglrenderer + Mesa llvmpipe) and does not expose Venus.
 
 Status: framebuffer console **Implemented**; virtio-gpu 2D KMS **Implemented,
-Bounded**; GEM/PRIME/syncobj **Implemented, Bounded**; virgl clear **Bounded**;
+Bounded**; primary-node master/auth **Implemented, Bounded**; caps and
+read-only plane/property enumeration **Implemented, Bounded**;
+GEM/PRIME/syncobj **Implemented, Bounded**; virgl clear **Bounded**;
 Vulkan loader/ICD probe **Implemented via the Linux ABI**; Vulkan compute
-**Partial / not verified in this tree**; GBM/EGL/GLES, real GPU drivers,
-display hotplug and a Vulkan runtime **Not implemented**.
+**Partial / not verified in this tree**; GBM/EGL/GLES, atomic KMS, vblank
+events, real GPU drivers, display hotplug and a Vulkan runtime **Not
+implemented**.
 
 ## Framebuffer console
 
@@ -94,18 +97,29 @@ render node.
 | Request | nr | Notes |
 |---|---|---|
 | `DRM_IOCTL_VERSION` | `0x00` | driver name/date/description |
+| `DRM_IOCTL_GET_UNIQUE` | `0x01` | bounded PCI bus-ID string; render `EACCES` |
+| `DRM_IOCTL_GET_MAGIC` | `0x02` | per-open nonzero magic; render `EACCES` |
 | `DRM_IOCTL_GEM_CLOSE` | `0x09` | unknown handle `EINVAL` |
-| `DRM_IOCTL_GET_CAP` | `0x0c` | dumb, preferred depth, PRIME, syncobj |
+| `DRM_IOCTL_GET_CAP` | `0x0c` | honest bounded capability set (below) |
+| `DRM_IOCTL_SET_CLIENT_CAP` | `0x0d` | universal planes accepted; atomic/stereo/aspect rejected |
+| `DRM_IOCTL_AUTH_MAGIC` | `0x11` | master authenticates another live client magic |
+| `DRM_IOCTL_SET_MASTER` | `0x1e` | one owner at a time; conflict `EACCES` |
+| `DRM_IOCTL_DROP_MASTER` | `0x1f` | current master only; otherwise `EINVAL` |
 | `DRM_IOCTL_MODE_GETRESOURCES` | `0xa0` | one CRTC/encoder/connector/fb |
 | `DRM_IOCTL_MODE_GETCRTC` | `0xa1` | current mode/scanout |
-| `DRM_IOCTL_MODE_SETCRTC` | `0xa2` | synchronous; `fb_id = 0` disables |
+| `DRM_IOCTL_MODE_SETCRTC` | `0xa2` | synchronous; `fb_id = 0` disables; master-gated |
 | `DRM_IOCTL_MODE_GETENCODER` | `0xa6` | one virtual encoder |
 | `DRM_IOCTL_MODE_GETCONNECTOR` | `0xa7` | connected, preferred mode |
-| `DRM_IOCTL_MODE_PAGE_FLIP` | `0xb0` | `flags == 0` only |
-| `DRM_IOCTL_MODE_DIRTYFB` | `0xb1` | transfer + flush + bind scanout 0 |
+| `DRM_IOCTL_MODE_GETPROPERTY` | `0xaa` | one immutable plane `type` enum |
+| `DRM_IOCTL_MODE_GETPROPBLOB` | `0xac` | bounded; no blob properties, `ENOENT` |
+| `DRM_IOCTL_MODE_PAGE_FLIP` | `0xb0` | `flags == 0` only; master-gated |
+| `DRM_IOCTL_MODE_DIRTYFB` | `0xb1` | transfer + flush + bind scanout 0; master-gated |
 | `DRM_IOCTL_MODE_CREATE_DUMB` | `0xb2` | 32 bpp, tight pitch |
 | `DRM_IOCTL_MODE_MAP_DUMB` | `0xb3` | synthetic mmap offset token |
 | `DRM_IOCTL_MODE_DESTROY_DUMB` | `0xb4` | clears scanout, unrefs, frees |
+| `DRM_IOCTL_MODE_GETPLANERESOURCES` | `0xb5` | one primary plane ID |
+| `DRM_IOCTL_MODE_GETPLANE` | `0xb6` | formats and live CRTC/fb binding |
+| `DRM_IOCTL_MODE_OBJ_GETPROPERTIES` | `0xb9` | plane `type` property/value |
 
 * Dumb buffers: width and height `1..=4096`, `bpp == 32`, `flags == 0`,
   pitch exactly `width * 4`, size `<= 16 MiB`, contiguous PMM pages. At most
@@ -126,13 +140,167 @@ render node.
   and its pages. This is deliberate: a leaked handle must never leave a
   dangling PTE. There is no per-file DRM private object/destructor.
 
-The render node rejects `MODE_*`, dumb-buffer, `SETCRTC`, `DIRTYFB` and
+The render node rejects primary-node master/auth, `SET_CLIENT_CAP`, plane and
+property enumeration, `MODE_*`, dumb-buffer, `SETCRTC`, `DIRTYFB` and
 `PAGE_FLIP` requests with `EACCES`, matching the Linux render-node rule.
-Requests outside the implemented set return `ENOTTY` on both nodes.
+`GET_CAP`, `VERSION`, GEM/PRIME/syncobj and the Ferrum private GPU ioctls stay
+available. Requests outside the implemented set return `ENOTTY` on both
+nodes.
 
 Evidence: `kernel/src/drm.rs` (`MAX_BUFFERS`, `MAX_MAPPINGS`,
 `MAX_DUMB_BYTES`, `MAX_DUMB_DIM`, ioctl dispatch), `kernel/src/devfs.rs`
 (`card0`, `renderD128`), `tests/drm/drm_probe.c`, `tests/drm/drm_test.py`.
+
+## Primary-node master/auth, caps and plane enumeration
+
+This is a bounded Linux-UAPI subset for one primary node, not a DRM device
+lease or session manager.
+
+### Client identity and lifetime
+
+Every open of `card0` or `renderD128` allocates one entry in a **16-entry**
+DRM client table. The token is stored in the open file description, so
+`dup`, `dup2` and `fork` share one client, and the client is released when the
+last descriptor reference is closed. Process teardown closes the descriptor
+table, so a dead compositor's master/auth state is released without an explicit
+`DROP_MASTER`; a master is never silently leaked. If the table is full the
+`open(2)` fails with `ENOMEM` rather than aliasing another client.
+
+The client row records a nonzero 32-bit magic, an `authenticated` flag and the
+per-open client-capability flags. There is no per-file GEM handle namespace
+change in this milestone: GEM handles remain owner-tagged by thread-group id,
+as before.
+
+| Request | card0 contract | renderD128 |
+|---|---|---|
+| `GET_UNIQUE` | returns `pci:0000:bb:dd.f` including NUL; a short buffer receives the required length and no bytes; a large enough `NULL` buffer is `EFAULT` | `EACCES` |
+| `GET_MAGIC` | stable nonzero magic for this open description; repeat calls return the same value; `NULL` is `EFAULT` | `EACCES` |
+| `AUTH_MAGIC` | only the current master may authenticate; marks a live target magic authenticated and returns 0 (repeat 0); non-master `EACCES`; zero/unknown magic `EINVAL`; `NULL` `EFAULT` | `EACCES` |
+| `SET_MASTER` | first client 0; same client idempotent 0; any other live master `EACCES`; the argument is ignored | `EACCES` |
+| `DROP_MASTER` | current master 0; otherwise `EINVAL` | `EACCES` |
+
+There is at most one master for the whole virtio-gpu device. `AUTH_MAGIC`
+success is real per-client state, but no implemented ioctl is currently
+gated on it: the kernel does not implement the legacy authenticated-only
+`ADD_MAP`/`IRQ_BUSID` family. Authenticated state is therefore observable only
+through the `AUTH_MAGIC` return contract, not through a second ioctl.
+
+When **no client holds master**, legacy `SETCRTC`, `PAGE_FLIP` and `DIRTYFB`
+keep working for every card0 client. This preserves the existing in-tree
+compositor and KMS tests, which predate master acquisition. Once a client
+holds master, those three write ioctls return `EACCES` for every other card0
+client; the master itself passes. Read-only KMS queries, dumb-buffer
+create/map/destroy and GEM/PRIME/syncobj are not master-gated. This is a
+deliberate M1 rule, not Linux's stricter "KMS writes always require master".
+It gives a compositor real exclusivity after it acquires master without
+breaking the shipped client. `SET_MASTER` is not restricted by euid or
+capability: FerrumOS has no seat/session or login manager yet, and all DRM
+nodes are mode `0666`.
+
+### Capabilities and client caps
+
+`GET_CAP` returns the following values on both nodes; an unknown capability is
+`EINVAL`. A value of 0 is used wherever the corresponding behavior is absent.
+
+| Capability | Value | Meaning |
+|---|---|---|
+| `DRM_CAP_DUMB_BUFFER` | 1 | `CREATE/MAP/DESTROY_DUMB` exists on card0 |
+| `DRM_CAP_VBLANK_HIGH_CRTC` | 0 | no `WAIT_VBLANK` |
+| `DRM_CAP_DUMB_PREFERRED_DEPTH` | 24 | XRGB8888 scanout |
+| `DRM_CAP_DUMB_PREFER_SHADOW` | 1 | CPU writes are transferred to the host |
+| `DRM_CAP_PRIME` | 3 | same-device import and export only |
+| `DRM_CAP_TIMESTAMP_MONOTONIC` | 0 | no vblank/flip timestamps are delivered |
+| `DRM_CAP_ASYNC_PAGE_FLIP` | 0 | flag-less flips only |
+| `DRM_CAP_CURSOR_WIDTH` / `HEIGHT` | 0 / 0 | no hardware cursor plane |
+| `DRM_CAP_ADDFB2_MODIFIERS` | 0 | no `ADDFB2`, no modifiers |
+| `DRM_CAP_PAGE_FLIP_TARGET` | 0 | no target flips |
+| `DRM_CAP_CRTC_IN_VBLANK_EVENT` | 0 | no vblank events |
+| `DRM_CAP_SYNCOBJ` | 1 | binary sync objects exist |
+| `DRM_CAP_SYNCOBJ_TIMELINE` | 0 | no timeline/fd syncobj |
+| `DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP` | 0 | no atomic commits |
+
+Consequences are stated rather than papered over: Aquamarine's
+`checkFeatures()` hard-fails when `TIMESTAMP_MONOTONIC` or
+`CRTC_IN_VBLANK_EVENT` is absent, so a Hyprland/Aquamarine backend cannot pass
+its DRM feature gate on this tree yet. That is the honest result; this
+milestone does not fake vblank events.
+
+`SET_CLIENT_CAP` is per open description and primary-node only (render node
+`EACCES`):
+
+| Capability | Value 1 | Other value |
+|---|---|---|
+| `DRM_CLIENT_CAP_UNIVERSAL_PLANES` | 0, idempotent | `EINVAL` |
+| `DRM_CLIENT_CAP_ATOMIC` | `EOPNOTSUPP` | `EINVAL` |
+| `DRM_CLIENT_CAP_STEREO_3D` | `EOPNOTSUPP` | `EINVAL` |
+| `DRM_CLIENT_CAP_ASPECT_RATIO` | `EOPNOTSUPP` | `EINVAL` |
+| `DRM_CLIENT_CAP_WRITEBACK_CONNECTORS` | `EOPNOTSUPP` | `EINVAL` |
+| `DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT` | `EOPNOTSUPP` | `EINVAL` |
+| unknown | `EINVAL` | `EINVAL` |
+
+Accepting `UNIVERSAL_PLANES` is honest because a primary plane object exists.
+It does not hide or reveal anything: there are no overlay or cursor planes, so
+the single plane is always returned by `GETPLANERESOURCES`. Rejecting
+`ATOMIC` is essential: there is no `ATOMIC` ioctl, no property setter, no
+`ADDFB2` and no commit object, so returning success would be a false
+capability. `STEREO_3D` and `ASPECT_RATIO` are rejected because no mode carries
+3D or aspect-ratio flags.
+
+### Plane and property objects
+
+One immutable primary plane is exposed with synthetic object IDs above the
+dumb/FB handle band:
+
+| Object | ID |
+|---|---|
+| plane | `0x3000_0001` |
+| plane `type` property | `0x3000_0002` |
+
+* `GETPLANERESOURCES` reports exactly one plane. A count query (`ptr = NULL`,
+  `count = 0`) succeeds; a nonzero count with a `NULL` pointer is `EFAULT`.
+* `GETPLANE` for the plane ID returns `possible_crtcs = 1` (CRTC index 0),
+  `gamma_size = 0`, exactly one supported format, `DRM_FORMAT_XRGB8888`
+  (`0x34325258`), and the live `crtc_id`/`fb_id` (`0x10` plus the dumb-buffer
+  handle while scanout is bound, otherwise 0). A wrong or zero ID is
+  `ENOENT`; a nonzero format count with a `NULL` pointer is `EFAULT`. No
+  modifiers are advertised and ARGB8888 is not a KMS format here.
+* `GETPROPERTY` for the `type` property returns
+  `DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE`, name `type`,
+  `count_values = 1`, value `1` (Primary), `count_enum_blobs = 1`, and the enum
+  entry value `1` named `Primary`. A wrong ID is `ENOENT`; `NULL` arrays are
+  `EFAULT`. The property is read-only because no atomic/property-set ioctl
+  exists.
+* `OBJ_GETPROPERTIES` accepts the plane ID with `obj_type` 0 (ANY) or
+  `DRM_MODE_OBJECT_PLANE`, and returns the one property/value pair. A wrong
+  object or type is `ENOENT`; `NULL` arrays are `EFAULT`.
+* `GETPROPBLOB` is recognized and bounded, but no blob-backed property exists
+  (no EDID blob, no `IN_FORMATS`, no `MODE_ID`), so it returns `ENOENT`.
+  `CREATE/DESTROYPROPBLOB`, `SETPLANE`, `ADDFB/ADDFB2`, `RMFB`, `GETFB/GETFB2`,
+  `ATOMIC`, `CURSOR/CURSOR2` and leases are not implemented (`ENOTTY` on
+  card0).
+
+This is read-only enumeration, not atomic KMS. A compositor can discover one
+plane and its type, but it cannot set plane properties, add an FB object, or
+commit atomically.
+
+### Arch limits and non-claims
+
+* The client table, magic allocator and object-ID bands are fixed kernel data,
+  not a general DRM object-ID allocator. They are single-GPU and single-master.
+* There is no lease, no `master` file descriptor, no seatd/logind handoff, no
+  VT switching, no euid/capability gate and no per-node permission policy.
+* There is no authenticated-only ioctl family, so `AUTH_MAGIC` is a bounded
+  ownership/authentication contract rather than a security boundary.
+* Master is released on the last close and on process death, but there is no
+  `close(2)` notification visible to userspace and no `dropmaster` signal.
+* This does not make GBM, EGL, GLES, libdrm, Mesa, Wayland compositor
+  integration or Hyprland work. In particular the absent vblank/timestamp
+  capabilities keep Aquamarine's feature check failing.
+
+Evidence: `kernel/src/drm.rs` (`DrmClient`, `client_open`,
+`client_release`, master/auth ioctl handlers, plane/property handlers),
+`kernel/src/devfs.rs` (`open_desc`, `release_desc`), `kernel/src/fdtable.rs`
+(per-open token), `tests/drm/drm_auth_probe.c`, `tests/drm/drm_test.py`.
 
 ## GEM, PRIME/dma-buf and sync objects
 
@@ -346,9 +514,15 @@ Evidence: `tests/drm/drm_test.py`, `tests/gpu/gpu_test.py`,
   `EOPNOTSUPP` without sending a 3D command; GEM, PRIME and syncobj still
   work.
 * **The render node is a bounded UAPI subset**, not a full DRM render node:
-  no DRM master/auth/lease, GPU scheduler, per-file DRM context, reset,
-  hotplug, multiple CRTCs, hardware cursor planes, vblank/event delivery or
-  atomic modesetting; the CPU compositor has a software cursor overlay.
+  it rejects master/auth/unique/KMS/planes/properties, and has no GPU
+  scheduler, per-file DRM context, reset, hotplug, multiple CRTCs, hardware
+  cursor planes, vblank/event delivery or atomic modesetting; the CPU
+  compositor has a software cursor overlay.
+* **Primary-node master/auth is ownership, not a security boundary.** One
+  client can hold master; it is dropped on the last close or process death and
+  blocks other clients' `SETCRTC`/`PAGE_FLIP`/`DIRTYFB`. There is no lease,
+  seat/VT, euid/capability check, vblank event, atomic commit, `ADDFB2` or
+  property setter, and no authenticated-only ioctl family.
 * **3D scope is one clear.** No shader/pipeline, draw, vertex/index buffer,
   texture sampling, multiple render targets, compute, blit, query or resource
   sharing. Blob resources, context-init and EDID are detected, not used.
