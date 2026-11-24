@@ -47,8 +47,8 @@
 43	accept	3	live	sys_accept(regs)	-	-	
 44	sendto	6	live	sys_sendto(regs)	-	required-headless	
 45	recvfrom	6	live	sys_recvfrom(regs)	-	required-headless	
-46	sendmsg	3	live	sys_sendmsg(regs)	ipc.c	direct:ipc.c;required-headless	
-47	recvmsg	3	live	sys_recvmsg(regs)	ipc.c	direct:ipc.c;required-headless	
+46	sendmsg	3	live	sys_sendmsg(regs)	ipc.c,socket_poll_probe.c	direct:ipc.c,socket_poll_probe.c;required-headless	
+47	recvmsg	3	live	sys_recvmsg(regs)	ipc.c,socket_poll_probe.c	direct:ipc.c,socket_poll_probe.c;required-headless	
 48	shutdown	2	live	sys_shutdown(regs)	ipc.c	direct:ipc.c;required-headless	
 49	bind	3	live	sys_bind(regs)	ipc.c	direct:ipc.c;required-headless	
 50	listen	2	live	sys_listen(regs)	-	-	

@@ -10290,6 +10290,32 @@ unsafe fn iov_in(pml4: u64, iov: u64, iovlen: u64, max: usize) -> Result<alloc::
     Ok(out)
 }
 
+/// Total writable iovec capacity, saturating at `max`.  Used by `recvmsg` so a
+/// short iovec never causes an over-read or an oversized temporary.
+unsafe fn iov_capacity(
+    pml4: u64,
+    iov: u64,
+    iovlen: u64,
+    max: usize,
+) -> Result<usize, i32> {
+    if iovlen > 64 {
+        return Err(EINVAL);
+    }
+    let mut cap = 0usize;
+    for i in 0..iovlen {
+        let Some(va) = iov.checked_add(i.saturating_mul(16)) else {
+            return Err(EFAULT);
+        };
+        let mut b = [0u8; 16];
+        copy_from_user(pml4, va, &mut b)?;
+        let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
+        cap = cap
+            .saturating_add(len.min(max as u64) as usize)
+            .min(max);
+    }
+    Ok(cap)
+}
+
 unsafe fn iov_out(pml4: u64, iov: u64, iovlen: u64, data: &[u8]) -> Result<usize, i32> {
     if iovlen > 64 {
         return Err(EINVAL);
@@ -10377,6 +10403,129 @@ fn sys_sendmsg(r: &LinuxRegs) -> i64 {
         return EBADF as i64;
     }
     let ret = unsafe {
+        if (*open).kind == crate::net::FD_SOCKET {
+            // AF_NETLINK carries route requests from glibc's getaddrinfo;
+            // AF_INET/AF_INET6 reuse sendto's connect/send semantics with the
+            // msghdr iovec already gathered.
+            let pml4 = (*sched::current()).pml4;
+            let mh = match read_msghdr(pml4, r.rsi) {
+                Ok(m) => m,
+                Err(e) => {
+                    fdtable::open_put(open);
+                    return e as i64;
+                }
+            };
+            let id = (*open).pipe;
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                if mh.name != 0 {
+                    if let Err(e) = netlink_sockaddr(pml4, mh.name, mh.namelen as u64) {
+                        fdtable::open_put(open);
+                        return e as i64;
+                    }
+                }
+                if mh.control != 0 && mh.controllen != 0 {
+                    fdtable::open_put(open);
+                    return EINVAL as i64;
+                }
+                let data = match iov_in(pml4, mh.iov, mh.iovlen, 8192) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        fdtable::open_put(open);
+                        return e as i64;
+                    }
+                };
+                let n = crate::net::netlink_send(id, &data) as i64;
+                fdtable::open_put(open);
+                return n;
+            }
+            let family = crate::net::socket_family(id);
+            if family == Some(AF_INET as u8) || family == Some(AF_INET6 as u8) {
+                if mh.control != 0 && mh.controllen != 0 {
+                    fdtable::open_put(open);
+                    return EINVAL as i64;
+                }
+                let data = match iov_in(pml4, mh.iov, mh.iovlen, 64 * 1024) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        fdtable::open_put(open);
+                        return e as i64;
+                    }
+                };
+                let proto = crate::net::socket_proto(id);
+                let is_v6 = family == Some(AF_INET6 as u8);
+                if mh.name != 0 {
+                    if is_v6 {
+                        let (addr, port) =
+                            match inet6_sockaddr(pml4, mh.name, mh.namelen as u64, false) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    fdtable::open_put(open);
+                                    return e as i64;
+                                }
+                            };
+                        if proto == Some(crate::net::SOCK_UDP) {
+                            let n = crate::net::socket_send_to_v6(id, &addr, port, &data);
+                            fdtable::open_put(open);
+                            return n;
+                        }
+                        if let Some((_, _, rip, rp)) = crate::net::socket_names_v6(id) {
+                            if rip != [0u8; 16] && rp != 0 {
+                                fdtable::open_put(open);
+                                return EISCONN as i64;
+                            }
+                        }
+                        let cr = crate::net::socket_connect_v6(id, &addr, port, 1000);
+                        if cr != 0 {
+                            fdtable::open_put(open);
+                            return cr as i64;
+                        }
+                    } else {
+                        let (ip, port) =
+                            match inet_sockaddr(pml4, mh.name, mh.namelen as u64) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    fdtable::open_put(open);
+                                    return e as i64;
+                                }
+                            };
+                        if proto == Some(crate::net::SOCK_UDP) {
+                            let n = crate::net::socket_send_to(id, ip, port, &data);
+                            fdtable::open_put(open);
+                            return n;
+                        }
+                        if let Some((_, _, rip, rp)) = crate::net::socket_names(id) {
+                            if rip != 0 && rp != 0 {
+                                fdtable::open_put(open);
+                                return EISCONN as i64;
+                            }
+                        }
+                        if !crate::net::socket_connect(id, ip, port, 1000) {
+                            fdtable::open_put(open);
+                            return ECONNREFUSED as i64;
+                        }
+                    }
+                } else if proto == Some(crate::net::SOCK_UDP) {
+                    let has_peer = if is_v6 {
+                        crate::net::socket_names_v6(id)
+                            .map(|(_, _, rip, rp)| rip != [0u8; 16] && rp != 0)
+                            .unwrap_or(false)
+                    } else {
+                        crate::net::socket_names(id)
+                            .map(|(_, _, rip, rp)| rip != 0 && rp != 0)
+                            .unwrap_or(false)
+                    };
+                    if !has_peer {
+                        fdtable::open_put(open);
+                        return EDESTADDRREQ as i64;
+                    }
+                }
+                let n = crate::net::socket_send(id, &data);
+                fdtable::open_put(open);
+                return if n == 0 { EPIPE as i64 } else { n as i64 };
+            }
+            fdtable::open_put(open);
+            return ENOTSOCK as i64;
+        }
         if (*open).kind != crate::pipe::FD_UNIX {
             fdtable::open_put(open);
             return ENOTSOCK as i64;
@@ -10507,6 +10656,123 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
     }
     let _guard = OpenRef(open);
     let ret = unsafe {
+        if (*open).kind == crate::net::FD_SOCKET {
+            // glibc's route lookup uses recvmsg on an AF_NETLINK socket; the
+            // generic path below is AF_UNIX-only.  AF_INET/AF_INET6 receive
+            // through the same socket queue and report the sender in msg_name.
+            let pml4 = (*sched::current()).pml4;
+            let mh = match read_msghdr(pml4, r.rsi) {
+                Ok(m) => m,
+                Err(e) => return e as i64,
+            };
+            let id = (*open).pipe;
+            if crate::net::socket_family(id) == Some(AF_NETLINK as u8) {
+                let cap = match iov_capacity(pml4, mh.iov, mh.iovlen, 64 * 1024) {
+                    Ok(c) => c,
+                    Err(e) => return e as i64,
+                };
+                if cap == 0 {
+                    return EINVAL as i64;
+                }
+                let nb = (*open).flags & fdtable::O_NONBLOCK != 0
+                    || r.rdx & MSG_DONTWAIT != 0;
+                let mut data = alloc::vec![0u8; cap];
+                let n = crate::net::socket_recv(id, &mut data, if nb { 0 } else { 60_000 });
+                let n = match n {
+                    0 => 0,
+                    -2 => return EAGAIN as i64,
+                    v if v < 0 => return EIO as i64,
+                    v => v as usize,
+                };
+                let got = match iov_out(pml4, mh.iov, mh.iovlen, &data[..n]) {
+                    Ok(got) => got,
+                    Err(e) => return e as i64,
+                };
+                if mh.name != 0 {
+                    let mut nl = [0u8; 12];
+                    nl[0..2].copy_from_slice(&(AF_NETLINK as u16).to_le_bytes());
+                    // Kernel-originated route replies carry nl_pid 0.
+                    let ncopy = (mh.namelen as usize).min(12);
+                    if ncopy > 0 && write_user(pml4, mh.name, &nl[..ncopy]).is_err() {
+                        return EFAULT as i64;
+                    }
+                    if write_user(pml4, r.rsi + 8, &12u32.to_le_bytes()).is_err() {
+                        return EFAULT as i64;
+                    }
+                }
+                // msg_flags is zero for a complete netlink datagram.
+                if write_user(pml4, r.rsi + 48, &0u32.to_le_bytes()).is_err() {
+                    return EFAULT as i64;
+                }
+                return got as i64;
+            }
+            let family = crate::net::socket_family(id);
+            if family == Some(AF_INET as u8) || family == Some(AF_INET6 as u8) {
+                let cap = match iov_capacity(pml4, mh.iov, mh.iovlen, 64 * 1024) {
+                    Ok(c) => c,
+                    Err(e) => return e as i64,
+                };
+                if cap == 0 {
+                    return EINVAL as i64;
+                }
+                let nb = (*open).flags & fdtable::O_NONBLOCK != 0
+                    || r.rdx & MSG_DONTWAIT != 0;
+                let mut data = alloc::vec![0u8; cap];
+                let n = crate::net::socket_recv(id, &mut data, if nb { 0 } else { 60_000 });
+                let n = match n {
+                    0 => 0,
+                    -2 => return EAGAIN as i64,
+                    -1 if crate::net::socket_is_listening(id) => return ENOTCONN as i64,
+                    v if v < 0 => return EIO as i64,
+                    v => v as usize,
+                };
+                let got = match iov_out(pml4, mh.iov, mh.iovlen, &data[..n]) {
+                    Ok(got) => got,
+                    Err(e) => return e as i64,
+                };
+                if mh.name != 0 {
+                    if family == Some(AF_INET6 as u8) {
+                        let src = crate::net::socket_last_sender_v6(id).or_else(|| {
+                            crate::net::socket_names_v6(id).and_then(|(_, _, rip, rp)| {
+                                if rip != [0u8; 16] && rp != 0 {
+                                    Some((rip, rp))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        if let Some((sip, sp)) = src {
+                            let _ = inet6_sockaddr_out(pml4, mh.name, r.rsi + 8, &sip, sp);
+                        }
+                    } else {
+                        let src = crate::net::socket_last_sender(id).or_else(|| {
+                            crate::net::socket_names(id).and_then(|(_, _, rip, rp)| {
+                                if rip != 0 && rp != 0 {
+                                    Some((rip, rp))
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        if let Some((sip, sp)) = src {
+                            let _ = inet_sockaddr_out(pml4, mh.name, r.rsi + 8, sip, sp);
+                        }
+                    }
+                }
+                if mh.control != 0 {
+                    // No IP control messages are generated yet; an empty
+                    // control buffer is the honest result, not stale bytes.
+                    if write_user(pml4, r.rsi + 40, &0u64.to_le_bytes()).is_err() {
+                        return EFAULT as i64;
+                    }
+                }
+                if write_user(pml4, r.rsi + 48, &0u32.to_le_bytes()).is_err() {
+                    return EFAULT as i64;
+                }
+                return got as i64;
+            }
+            return ENOTSOCK as i64;
+        }
         if (*open).kind != crate::pipe::FD_UNIX {
             return ENOTSOCK as i64;
         }

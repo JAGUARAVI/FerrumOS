@@ -14,6 +14,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -51,10 +52,19 @@ int main(int argc, char **argv) {
     }
 
     const char *req = "GET / HTTP/1.0\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n";
-    if (send(fd, req, strlen(req), 0) <= 0) {
-        perror("send");
+    struct iovec siov;
+    siov.iov_base = (void *)req;
+    siov.iov_len = strlen(req);
+    struct msghdr smsg;
+    memset(&smsg, 0, sizeof(smsg));
+    smsg.msg_iov = &siov;
+    smsg.msg_iovlen = 1;
+    ssize_t sent = sendmsg(fd, &smsg, 0);
+    if (sent <= 0) {
+        perror("sendmsg");
         return 7;
     }
+    printf("SENDMSG n=%ld\n", (long)sent);
 
     pfd.events = POLLIN;
     pfd.revents = 0;
@@ -83,10 +93,27 @@ int main(int argc, char **argv) {
     }
 
     char buf[512];
-    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+    struct iovec riov;
+    riov.iov_base = buf;
+    riov.iov_len = sizeof(buf);
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    struct msghdr rmsg;
+    memset(&rmsg, 0, sizeof(rmsg));
+    rmsg.msg_name = &peer;
+    rmsg.msg_namelen = sizeof(peer);
+    rmsg.msg_iov = &riov;
+    rmsg.msg_iovlen = 1;
+    ssize_t n = recvmsg(fd, &rmsg, 0);
     if (n <= 0) {
-        printf("SOCKPOLL-FAIL recv %ld\n", (long)n);
+        printf("SOCKPOLL-FAIL recvmsg %ld\n", (long)n);
         return 10;
+    }
+    printf("RECVMSG n=%ld namelen=%u family=%d\n", (long)n,
+           (unsigned)rmsg.msg_namelen, peer.sin_family);
+    if (rmsg.msg_namelen < sizeof(peer) || peer.sin_family != AF_INET) {
+        printf("SOCKPOLL-FAIL recvmsg name\n");
+        return 11;
     }
     printf("SOCKPOLL-OK n=%ld\n", (long)n);
     close(fd);
