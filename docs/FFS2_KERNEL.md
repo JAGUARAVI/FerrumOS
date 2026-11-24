@@ -29,7 +29,9 @@ LSM labels remain absent; see "ACLs and xattrs" below.
 
 Still absent: rollback/writable snapshots, host snapshot creation and host
 write-back of snapshot volumes, quota enforcement, fallocate block
-preallocation, fsck repair and orphan cleanup.  A bounded VFS page cache
+preallocation, kernel fsck repair and orphan cleanup.  The host
+`fsck.ffs2 --repair` is a bounded derived-metadata repair, not a kernel repair
+and not a general fsck (see `ffs2/README.md`).  A bounded VFS page cache
 and lazy mounted-file mmap are present; the ELF loader is still eager.  The VFS
 `mmap` path still has a separate 256 MiB per-map limit.  A write mount
 refuses a volume it cannot validate; it never downgrades silently to
@@ -505,8 +507,12 @@ A38 USB storage, GPT and RTC/NTP):
   removes a non-directory destination before calling the filesystem, so
   replacement is not atomic across that edge.
 * **No kernel fsck/repair.** The host `fsck.ffs2 --check` remains the deep
-  checker; only the superblock ring (host tool) and refcount reconstruction
-  (host tool) have repair commands.
+  checker.  `fsck.ffs2 --repair` is a bounded host-only derived-metadata
+  repair (superblock pairs, free/refcount trees, redundant checksums, orphan
+  extents, derived inode/directory fields) on an atomic temporary copy; it
+  refuses unique data/metadata corruption, snapshots, xattrs and tree
+  reallocation.  `ffs2-write --repair-ring` and `repair-refcounts` remain the
+  writer-side transactions.
 * **VFS limits:** names 64 bytes, 1024 cached nodes.  File size and offsets
   are `u64`; FFS2 inode sizes are `u64` and extents have a `u32` 4 KiB-block
   length, so a single extent addresses 16 TiB and larger files use multiple

@@ -373,14 +373,29 @@ read_blocks, write_blocks, flush, discard
 
 ## 11. FS check and repair
 
-fsck is **host-only** and links `ffs2_core`. Passes: superblock/backup, tree
-structure/checksums/keys/cycles, inode validity, directories/links, extents/
-overlaps, refcounts, free space/group counts, orphans, snapshots, quotas,
-xattrs. Supports `-n`, `-y`, `-p`, `-f`, `lost+found`, machine-readable
-output. A read-only kernel mount performs the structural tree scan; a writable
-mount additionally requires a strict mirrored ring and cross-checks refcounts,
-checksums, free-space accounting, directory targets and extent/inode coverage.
-No kernel fsck repair exists; a writable mount fails closed on inconsistency.
+fsck is **host-only** and links `ffs2_core`.  The implemented read-only
+checker (`fsck.ffs2 --check`) covers superblock/backup slots, tree
+structure/checksums/keys/cycles, inode validity, directories/links, extents and
+overlaps, refcounts, free-space/group accounting, snapshots, xattrs and ACL
+payloads.  `--recover` ignores torn superblock slots and validates the highest
+valid generation.
+
+The implemented bounded repair (`fsck.ffs2 --repair`, `--dry-run`) repairs
+only derived metadata: non-mirrored/invalid superblock pairs from the selected
+generation, the free and refcount trees rebuilt from the live roots/extents,
+redundant packed/inline data checksums when the other copy agrees with the
+data, orphan extents whose inode does not exist, inode `blocks`/`nlink`/
+`parent_ino`, and directory hash/type/missing-target entries.  It works on a
+same-directory temporary copy, rewrites only existing tree node blocks (no
+allocation or node-count change), flushes, runs the strict checker on the copy,
+then atomically renames it over the original.  It refuses unique data or
+B-tree-node corruption, snapshot volumes, xattr payload repair, orphan-inode
+lost+found recovery and any repair that would change the tree node count.
+There is no journal, intent log or kernel repair.  A read-only kernel mount
+performs the structural tree scan; a writable mount additionally requires a
+strict mirrored ring and cross-checks refcounts, checksums, free-space
+accounting, directory targets and extent/inode coverage.  A writable mount
+fails closed on inconsistency and never repairs on mount.
 
 ## 12. Mount options
 
