@@ -15194,6 +15194,53 @@ fn sys_sched_setparam(r: &LinuxRegs) -> i64 {
     }
 }
 
+/// Bounded, allocation-free `getdents64` serializer.  The old code built a
+/// `Vec<(Vec<u8>, u64, u8)>` of every directory entry on every call and then
+/// skipped `offset` entries, which made a 10k-entry `readdir` loop quadratic
+/// and allocated a `Vec` per name.  Entries are now written straight into the
+/// caller's 2 KiB buffer; `seen` is the logical entry index used as the
+/// continuation offset.
+struct DirOut {
+    buf: [u8; 2048],
+    used: usize,
+    seen: usize,
+    start: usize,
+    full: bool,
+}
+
+impl DirOut {
+    fn new(start: usize) -> Self {
+        DirOut { buf: [0; 2048], used: 0, seen: 0, start, full: false }
+    }
+
+    /// Append one entry.  Returns false once the buffer is full; skipped
+    /// entries below `start` are counted but not serialized.
+    fn push(&mut self, name: &[u8], ino: u64, dtype: u8) -> bool {
+        if self.full {
+            return false;
+        }
+        let index = self.seen;
+        self.seen += 1;
+        if index < self.start {
+            return true;
+        }
+        let reclen = (19 + name.len() + 1 + 7) & !7;
+        if self.used + reclen > self.buf.len() {
+            self.full = true;
+            return false;
+        }
+        let off = self.used;
+        self.buf[off..off + 8].copy_from_slice(&ino.to_le_bytes());
+        self.buf[off + 8..off + 16].copy_from_slice(&((index + 1) as i64).to_le_bytes());
+        self.buf[off + 16..off + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
+        self.buf[off + 18] = dtype;
+        self.buf[off + 19..off + 19 + name.len()].copy_from_slice(name);
+        self.buf[off + 19 + name.len()] = 0;
+        self.used += reclen;
+        true
+    }
+}
+
 fn sys_getdents64(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let ptr = r.rsi;
@@ -15255,8 +15302,6 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
         if let Err(e) = crate::vfs::check_node_access(node_idx, crate::vfs::MAY_READ) {
             return crate::mount::errno(e);
         }
-        let mut entries: alloc::vec::Vec<(alloc::vec::Vec<u8>, u64, u8)> =
-            alloc::vec::Vec::new();
         let self_id = if node.mount_id != 0 {
             node.file_id
         } else {
@@ -15273,16 +15318,18 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
         } else {
             self_id
         };
-        entries.push((alloc::vec![b'.'], self_id, 4));
-        entries.push((alloc::vec![b'.', b'.'], parent_id, 4));
+        let start = (*open).offset as usize;
+        let mut sink = DirOut::new(start);
+        sink.push(b".", self_id, 4);
+        sink.push(b"..", parent_id, 4);
         if node.mount_id != 0 {
             let m = node.mount_id;
             let fid = node.file_id;
             if let Err(e) = crate::mount::list(m, fid, |e| {
                 let name = e.name_bytes();
                 if name != b"." && name != b".." {
-                    entries.push((
-                        name.to_vec(),
+                    sink.push(
+                        name,
                         e.id,
                         if e.is_dir {
                             4
@@ -15291,7 +15338,7 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
                         } else {
                             8
                         },
-                    ));
+                    );
                 }
             }) {
                 return crate::mount::errno(e);
@@ -15309,42 +15356,23 @@ fn sys_getdents64(r: &LinuxRegs) -> i64 {
                 } else {
                     8
                 };
-                entries.push((
-                    name.to_vec(),
-                    crate::vfs::stat_info(cur)
-                        .map(|s| s.id)
-                        .unwrap_or(cur as u64 + 1),
-                    dtype,
-                ));
+                let ino = crate::vfs::stat_info(cur)
+                    .map(|s| s.id)
+                    .unwrap_or(cur as u64 + 1);
+                if !sink.push(name, ino, dtype) {
+                    break;
+                }
                 cur = crate::vfs::next_sibling(cur);
             }
         }
-        let mut out = [0u8; 2048];
-        let mut used = 0usize;
-        let mut idx = (*open).offset as usize;
-        let start = idx;
-        for (name, ino, dtype) in entries.iter().skip(start) {
-            let reclen = (19 + name.len() + 1 + 7) & !7;
-            if used + reclen > out.len() {
-                break;
-            }
-            out[used..used + 8].copy_from_slice(&ino.to_le_bytes());
-            out[used + 8..used + 16].copy_from_slice(&((idx + 1) as i64).to_le_bytes());
-            out[used + 16..used + 18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            out[used + 18] = *dtype;
-            out[used + 19..used + 19 + name.len()].copy_from_slice(name);
-            out[used + 19 + name.len()] = 0;
-            used += reclen;
-            idx += 1;
+        (*open).offset = sink.seen.max(start) as u64;
+        if sink.used == 0 {
+            return if sink.seen > start { EINVAL as i64 } else { 0 };
         }
-        (*open).offset = idx as u64;
-        if used == 0 && start < entries.len() {
-            return EINVAL as i64;
-        }
-        if write_user(pml4, ptr, &out[..used]).is_err() {
+        if write_user(pml4, ptr, &sink.buf[..sink.used]).is_err() {
             return EFAULT as i64;
         }
-        used as i64
+        sink.used as i64
     }
 }
 
