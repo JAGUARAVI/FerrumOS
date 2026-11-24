@@ -218,7 +218,7 @@ def ferrumfs_partition(disk: str) -> tuple[int, int]:
 
 def extract_output(disk: str, work: str, hostfs: str) -> str:
     offset, size = ferrumfs_partition(disk)
-    fs_copy = os.path.join(work, "ferrumfs-after.img")
+    fs_copy = os.path.join(work, "ffs2-after.img")
     subprocess.run(
         [
             "dd", f"if={disk}", f"of={fs_copy}", "bs=1M",

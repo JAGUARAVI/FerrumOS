@@ -97,7 +97,7 @@ expect:exited \(0\)
 
 # Native mount/space report uses the SYS_MOUNTS table.
 run /bin/df
-expect:(?i)(ffs2|ferrumfs|/disk|Filesystem)
+expect:(?i)ferrumfs2.*/disk
 
 # Native physical-memory report.
 run /bin/free
@@ -119,7 +119,7 @@ expect:(?i)(up |task)
 
 # Native mount table and error handling.
 run /bin/mount
-expect:(?i)(/disk|ffs2|on /)
+expect:(?i)/disk type ferrumfs2
 run /bin/umount /nonexistent
 expect:(?i)(umount: failed|not mounted|invalid)
 
