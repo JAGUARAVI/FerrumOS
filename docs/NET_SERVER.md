@@ -103,11 +103,16 @@ markers (`TCP-PROBE-OK`, `TCP-GUEST-OK`, `TCPD-REQ`, `TCPD-DONE`).
 - IPv4 only; no IPv6, raw sockets, IP options parsing, fragments.
 - No `SO_REUSEPORT` listener groups or load balancing.
 - No SYN cookies; half-open state is bounded by the socket table and timeout.
-- No TIME_WAIT, congestion control, window scaling, SACK, delayed ACK, or
-  general TCP option negotiation. In-order receive only; out-of-order data is
-  ACKed at the last contiguous byte and left to peer retransmission.
-- One outstanding unacknowledged payload segment and one SYN-ACK retry timer.
+- RFC 7323 window scaling and a 60 s TIME_WAIT hold live in the shared TCP
+  path and are documented in `docs/NETWORKING.md`; this probe does not
+  exercise the TIME_WAIT reuse path itself.
+- No SACK, delayed ACK, or general TCP option negotiation beyond MSS and
+  window scale. In-order receive only; out-of-order data is ACKed at the last
+  contiguous byte and left to peer retransmission.
+- A 24 KiB send queue with Reno congestion control and RTO/fast retransmit;
+  this is not a full modern loss-recovery implementation.
 - Half-close handling is deliberately basic (see `shutdown` above).
 - Polled single-queue NIC path; no MSI/interrupts, no accept scaling.
-- `SO_REUSEADDR` does not yet allow rebinding a port with a live accepted
-  child; close the accepted sockets first.
+- `SO_REUSEADDR` allows rebinding a port whose previous connection is in
+  TIME_WAIT, but not one with a live accepted child; close the accepted
+  sockets first.

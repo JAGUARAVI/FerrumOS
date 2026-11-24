@@ -1,4 +1,4 @@
-# FerrumOS networking: TCP receive window, send queue and RX/TX batching
+# FerrumOS networking: TCP windows, scaling, congestion and teardown
 
 Status: **implemented and measured on QEMU TCG (e1000)**.  This document
 describes the TCP/driver changes on top of the polled IPv4/IPv6 stack and the
@@ -8,12 +8,16 @@ limits that remain.  It is not a claim of Linux TCP parity.
 
 ### TCP receive window
 
-* The per-socket receive ring and the advertised window are now **32 KiB**
-  (`SOCK_RX = 32 * 1024`) instead of 8 KiB.  No window scaling is negotiated,
-  so 32 KiB is the honest maximum the 16-bit header field can advertise; the
-  stack does not pretend to 64 KiB+ without the scale option.
-* Every ACK now advertises the **actual free space** in the ring
-  (`SOCK_RX - rx_count`).  The old code advertised a constant 8192 even when
+* The per-socket receive ring is **96 KiB** (`SOCK_RX = 96 * 1024`).  RFC 7323
+  window scaling is offered in every SYN/SYN-ACK with shift 1, so the 16-bit
+  header field carries 49,152 and the peer may keep **98,304 bytes** in flight.
+  A peer that does not echo the window-scale option gets a **32 KiB logical
+  window** that shrinks as receive data is buffered — the exact pre-M4
+  behaviour, and the measured-fast path against QEMU slirp.  The stack never
+  advertises more than the ring holds.
+* Every ACK advertises the **actual free space** in the ring
+  (`SOCK_RX - rx_count`), rounded down by the negotiated shift (at most one
+  byte per 2-byte granule).  The old code advertised a constant 8192 even when
   the ring was full, which invited the peer to send data that had to be
   dropped.
 * `recv(2)` sends a **window update** when the application drains the ring and
@@ -22,6 +26,28 @@ limits that remain.  It is not a claim of Linux TCP parity.
 * In-order receive only: out-of-order segments are ACKed but not queued (no
   SACK, no reassembly queue).  A lost segment still costs a go-back-N
   retransmission.
+
+### Window scaling (RFC 7323)
+
+* The SYN and SYN-ACK carry the **window-scale option** (kind 3, shift 1,
+  padded with a NOP), announced next to the MSS option.  The window field in
+  those two segments is never scaled, so the initial advertised window is the
+  unscaled 65,535; the first ordinary ACK carries the scaled 49,152 field
+  (98,304 bytes).
+* The peer's SYN/SYN-ACK option is parsed and its shift is stored per
+  direction: `snd_scale` for the peer's advertised window and `rcv_scale` for
+  ours.  The third ACK and every later segment are scaled.  If either side omits
+  the option both shifts are forced to 0 and the connection stays at the
+  16-bit limit; no direction is scaled on its own.
+* The peer's shift is clamped to 14 (the RFC ceiling).  Option parsing is
+  bounds-checked against the data offset, and malformed lengths stop the walk
+  instead of reading past the header.  The peer's MSS option is also parsed and
+  bounds our segment size (clamped to 64..1200); a missing MSS leaves the
+  existing 1200-byte default.
+* Zero-window probes and the send-window update gate use the **scaled** byte
+  count, so a peer that shrinks or reopens its window behaves exactly as it did
+  without scaling.  `sockstat` prints the negotiated scales and both window
+  values for field diagnosis.
 
 ### TCP send queue and congestion control
 
@@ -52,6 +78,34 @@ limits that remain.  It is not a claim of Linux TCP parity.
 * **FIN ordering:** a FIN is queued (`fin_pending`) and only emitted after
   every queued byte has been transmitted, so it never overtakes unsent data.
 
+### Close state machine and TIME_WAIT
+
+* The active closer tracks **FIN_WAIT_2**: after its FIN is acknowledged it
+  keeps the slot (without a descriptor) waiting for the peer FIN, bounded by
+  `TCP_FIN_WAIT2_MS` (60 s, Linux `tcp_fin_timeout`).  A simultaneous close
+  records `fin_seen` and enters TIME_WAIT when the acknowledgement of our FIN
+  arrives.
+* When the peer FIN is received in FIN_WAIT the socket enters **TIME_WAIT**
+  for `2 * TCP_MSL_MS` = **60 s** (MSL 30 s, matching Linux's
+  `TCP_TIMEWAIT_LEN`).  The state is checked once per poll; no timer is armed
+  per connection and there is no timer storm.
+* A **duplicate FIN** in TIME_WAIT is acknowledged again and restarts the 2MSL
+  timer; ACKs, data and RSTs are absorbed without disturbing the hold.
+* A **new SYN for the same 4-tuple** releases the TIME_WAIT entry and is then
+  handled by the normal listener/fresh-SYN path (RFC 1122 4.2.2.13).  On the
+  client side a live incarnation is preferred over a TIME_WAIT holder when
+  demultiplexing a SYN-ACK, so reconnecting from the same local port works.
+* `bind()` to a port held only by TIME_WAIT fails with `EADDRINUSE` unless the
+  new socket set `SO_REUSEADDR`, which is the Linux rule.  Closing a
+  descriptor that is already in TIME_WAIT does not shorten the hold.
+* TIME_WAIT is bounded by the socket table: at most **16** simultaneous holds
+  (`TCP_TIME_WAIT_MAX`); the oldest is released when a new hold or a new
+  socket allocation needs the slot.  RFC 793 permits shortening 2MSL under
+  resource pressure, and Linux has the analogous `tcp_max_tw_buckets`.
+* `sockstat` (shell) and the `net` summary expose every TCP state, including
+  TIME_WAIT age, negotiated scales and both window values; the kernel
+  `tcpselftest` command exercises the whole sequence over loopback.
+
 ### NIC RX batching and TX completion
 
 * `poll()` now drains up to **4 frames per driver call and 32 frames per
@@ -74,6 +128,14 @@ limits that remain.  It is not a claim of Linux TCP parity.
   app→send-buffer→TCP-segment→frame→DMA (three on send in the old path).
   TCP checksums are accumulated across the header and payload pieces without
   assembling them.
+* **The e1000 receive ring is 128 descriptors (256 KiB).**  A scaled peer may
+  have 98 KiB in flight, which does not fit the old 32-descriptor (64 KiB)
+  ring.  The first M4 revision also advertised a *constant* 65,535-byte
+  unscaled window against the 96 KiB socket ring; that let the peer overrun
+  (capture: 322 duplicate payload segments, 22.9 s for a 2 MiB download).
+  The unscaled path now uses the original shrinking 32 KiB logical window, the
+  ring covers the scaled window, and `net` reports the e1000
+  `rx_missed`/`rx_no_buffers` counters so a hardware overrun is visible.
 * RX still copies NIC DMA → kernel batch buffer → socket ring (two copies);
   a true zero-copy RX path would need the protocol handler to run directly on
   the driver's DMA buffer and is not implemented.
@@ -98,15 +160,19 @@ between poll/sleep iterations.  Consequences:
 
 | Item | Value | Notes |
 |---|---|---|
-| Advertised receive window | 32 KiB | no window scaling, no SACK, in-order only |
+| Advertised receive window | 96 KiB (49,152 field << 1) | RFC 7323 scaling; unscaled peers get a shrinking 32 KiB logical window |
+| Receive scaling | shift 1 | offered in every SYN/SYN-ACK; peer shift clamped to 14 |
 | Send queue | 24 KiB | short write past the bound; blocking wait polls |
-| MSS | 1200 | peer may send larger segments (slirp sends 1440) |
+| MSS | 1200 | peer MSS option honored when smaller; slirp sends 1440 |
 | Initial cwnd | 4 MSS | slow start to 64 KiB ssthresh, Reno AIMD |
 | RTO | 200 ms - 3 s | SRTT/RTTVAR, 5-doubling backoff cap |
 | Retransmission bound | 10 RTO events | then reset + EOF |
+| TIME_WAIT | 60 s (2 x MSL 30 s) | oldest hold evicted past 16 simultaneous entries |
+| FIN_WAIT_2 | 60 s | fd-less active closer waiting for the peer FIN |
 | RX batch / poll budget | 4 frames / 32 frames | per driver call / per `poll()` |
+| e1000 RX ring | 128 x 2048 B (256 KiB) | covers the full advertised window; 32 frames overflowed 64 KiB |
 | TX ring | 32 descriptors | lazy completion, 2 ms full-ring bound |
-| Sockets | 64 | fixed table |
+| Sockets | 64 | fixed table; 96 KiB RX + 24 KiB TX per socket |
 
 ## Measurement
 
@@ -124,6 +190,51 @@ Command (same worktree; `--artifacts` boots a saved build for A/B):
     python3 tests/net/tcp_bench_test.py --size-kib 2048 --label after
     python3 tests/net/tcp_bench_test.py --artifacts build/ab-before \
         --size-kib 2048 --label before
+
+### TCP M4 gate: window scaling, TIME_WAIT and the e1000 ring
+
+`make test-tcp-m4` (`tests/net/tcp_m4_test.py`) boots one BIOS image with an
+e1000 NIC and runs four checks in the same session:
+
+1. `tcpselftest` (kernel shell command): a real loopback handshake between two
+   kernel sockets negotiates shift 1 in both directions, the client advertises
+   98,304 bytes, the server sees that scaled peer window, 8 KiB crosses the
+   scaled path, the accepted child becomes the active closer and enters
+   TIME_WAIT, an injected duplicate FIN restarts the 2MSL timer, binding the
+   port needs `SO_REUSEADDR`, and a new SYN with the same 4-tuple replaces the
+   hold and completes a second connection.
+2. `sockstat`: the TIME_WAIT row is visible with `ws=1 scales=1/1`, both
+   window values and its age.
+3. Host interop: `linux /disk/bin/tcpbench 10.0.2.2 <port> 2097152` transfers
+   2 MiB each way while QEMU `filter-dump` captures the frames.  The test
+   reads the guest SYN's option block from the capture (MSS 1200, window scale
+   shift 1) and then checks the guest's scaled window if the peer echoed the
+   option.  **QEMU slirp does not echo window scaling** (its SYN-ACK carries
+   only MSS 1460), so on this bench the correct result is the unscaled
+   65,535-byte fallback; the >65,535 negotiation is proven by the loopback
+   self-test.  The capture is also checked for receive-drop retransmissions.
+4. `sleep 65000` + `sockstat`: the 2MSL hold has expired and no TIME_WAIT row
+   remains.
+
+Measured on the final branch (BIOS, QEMU TCG, e1000, slirp; two consecutive
+runs):
+
+| Check | Result |
+|---|---|
+| `tcpselftest` | `failures=0`; WS shift 1/1, client advertises 98,304 B, server peer window 98,304 B, 8 KiB payload, TIME_WAIT entered, duplicate FIN refreshes 5,000 ms -> 1 ms, reuseaddr bind EADDRINUSE -> OK, new SYN completes |
+| 2 MiB download | 63 ms (33,288 KiB/s), 1,459 payload segments, **0 duplicates**, pcap span 182-236 ms |
+| 2 MiB upload | 123-140 ms (15,000-17,000 KiB/s) |
+| guest SYN | MSS 1200 + window scale shift 1, window field 32,768 |
+| host SYN-ACK | MSS 1460, no window-scale option (slirp); guest correctly stays unscaled |
+| e1000 counters | `rx_missed=0 rx_no_buffers=0 rx_errors=0 tx_errors=0` |
+| TIME_WAIT | visible in `sockstat` with `ws=1 scales=1/1` and age; gone after 65 s |
+
+For comparison, the current main baseline (`cba46501`, M3 TCP) measured
+66-70 ms download and 130-142 ms upload with the original
+`tests/net/tcp_bench_test.py` on the same host, so the M4 branch is at parity
+on the same 2 MiB workload; the `tcpselftest` and TIME_WAIT checks are new
+work.  The earlier ledger figure of 804 ms was taken under different host load
+and is not comparable to these numbers.  Both figures are TCG-only.
 
 ### QEMU TCG, e1000, slirp (not hardware)
 

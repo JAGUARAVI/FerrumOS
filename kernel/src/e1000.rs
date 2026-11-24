@@ -10,7 +10,12 @@ use crate::pmm;
 use crate::vmm;
 use core::ptr::{read_volatile, write_volatile};
 
-pub const RX_RING: usize = 32;
+/// Receive descriptors.  A scaled TCP peer may keep 98 KiB in flight (the
+/// 96 KiB receive ring advertised with shift 1), which does not fit the old
+/// 32-buffer (64 KiB) ring; a permitted burst could outrun it and the capture
+/// showed duplicate segments and a stalled download.  128 buffers (256 KiB)
+/// cover the whole advertised window with headroom.
+pub const RX_RING: usize = 128;
 pub const TX_RING: usize = 32;
 pub const BUFFER_SIZE: usize = 2048;
 pub const MAX_FRAME: usize = 1518;
@@ -30,6 +35,8 @@ const ICR: u32 = 0x00C0;
 const IMS: u32 = 0x00D0;
 const IMC: u32 = 0x00D8;
 const RCTL: u32 = 0x0100;
+const MPC: u32 = 0x04010;
+const RNBC: u32 = 0x04020;
 const TCTL: u32 = 0x0400;
 const RDBAL: u32 = 0x2800;
 const RDBAH: u32 = 0x2804;
@@ -595,6 +602,23 @@ impl E1000 {
 
     pub fn statistics(&self) -> NetStats {
         self.stats
+    }
+
+    /// Hardware "missed packets" and "received no buffers" counters.  They are
+    /// the only way to see an RX-ring overrun: QEMU drops the frame before a
+    /// descriptor exists, so `stats.rx_errors` stays zero.
+    pub fn missed_packets(&self) -> u32 {
+        if !self.present {
+            return 0;
+        }
+        self.reg_read(MPC)
+    }
+
+    pub fn rx_no_buffers(&self) -> u32 {
+        if !self.present {
+            return 0;
+        }
+        self.reg_read(RNBC)
     }
 
     /// Re-read the link bit; QEMU user networking comes up after boot.  Also

@@ -110,7 +110,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
@@ -575,6 +575,13 @@ test-tcp-server: $(BIOS_IMG) hostfs
 	@echo "== AF_INET server sockets: listen/accept/UDP bind + hostfwd (BIOS, e1000)"
 	@set -eu; python3 tests/net/tcp_server_test.py
 
+# TCP M4: RFC 7323 window scaling, TIME_WAIT 2MSL and socket reporting.
+# One BIOS boot: kernel self-test, host interop with QEMU filter-dump window/
+# option assertions, a 2 MiB transfer each way, and TIME_WAIT expiry.
+test-tcp-m4: $(BIOS_IMG) hostfs
+	@echo "== TCP M4: window scaling + TIME_WAIT (BIOS, e1000, TCG)"
+	@set -eu; python3 tests/net/tcp_m4_test.py
+
 # P8/O5 pipe wait queues: gate plus matched legacy/waitq latency and
 # throughput in one QEMU/TCG boot.  Results under tests/perf/results/.
 test-pipe: $(BIOS_IMG)
@@ -969,6 +976,7 @@ help:
 	@echo "  make test-usb3     xHCI USB 3.x SuperSpeed descriptors, port state and BOT"
 	@echo "  make test-net-sockets Linux AF_INET TCP poll/select"
 	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
+	@echo "  make test-tcp-m4   RFC 7323 window scaling + TIME_WAIT 2MSL"
 	@echo "  make test-nativejs native Boa JS (M0/M1/M2, i440fx)"
 	@echo "  make test-shell    native POSIX shell core vs dash oracle (i440fx)"
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
