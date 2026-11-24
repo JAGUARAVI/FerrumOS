@@ -352,7 +352,8 @@ enter `pending_free`.  The checksum tree is path-copied too: the writable mount 
 packed 16-block windows, records every checksummed data block in a dirty set, recomputes only the windows
 touched by those blocks (clustering and snapping to published window starts) and rewrites the changed
 leaves.  A dirty set larger than 512 blocks, more than 32 clusters or a span over 32,768 blocks falls back
-to the full canonical rebuild.  The free, refcount and root trees are still rebuilt from their item maps
+to the full canonical rebuild, as does a change set over 64 Del/Put items or a near-empty checksum tree
+(64 items or fewer) still taller than one leaf.  The free, refcount and root trees are still rebuilt from their item maps
 each commit, but the refcount list comes from a coalesced run index updated in O(log runs), the free list is
 a two-way merge of the live and pending-free maps, and each item list is cached by a mutation revision.
 The free/refcount reservation is iterated to a fixed point with a count-only `required_nodes`, so reserved
