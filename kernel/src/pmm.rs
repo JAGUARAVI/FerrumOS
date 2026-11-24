@@ -40,8 +40,23 @@ pub const MAX_PHYS: u64 = 64 * 1024 * 1024 * 1024;
 /// Must match `vmm::LOW_MAP_END`.
 pub const LOW_MEM_END: u64 = 8 * 1024 * 1024 * 1024;
 
-/// Preferred metadata placement: clear of the kernel/loader window (1..9 MiB)
-/// and the Linux low window (4..16 MiB).
+extern "C" {
+    static __kernel_start: u8;
+    static __stack_top: u8;
+}
+
+/// The linked kernel image, BSS and boot stack.  The boot loader reports only
+/// the file size, so the linker symbols are authoritative for the range that
+/// PMM metadata must never overwrite.
+fn kernel_reserved_range() -> (u64, u64) {
+    let start = core::ptr::addr_of!(__kernel_start) as u64;
+    let stack_top = core::ptr::addr_of!(__stack_top) as u64;
+    (start, stack_top.max(start))
+}
+
+/// Preferred metadata placement: above the Linux low window (4..16 MiB) and
+/// preferably clear of the linked kernel/stack.  `find_bitmap_region` also
+/// rejects any overlap with the actual `__kernel_start..__stack_top` range.
 const BITMAP_PREFERRED_PHYS: u64 = 32 * 1024 * 1024;
 /// Hard minimum for the metadata if a small machine has no run at 32 MiB.
 /// 16 MiB is the first page above the Linux low window.
@@ -367,6 +382,14 @@ unsafe fn find_bitmap_region(
     } else {
         (0, 0)
     };
+    let (kernel_start, kernel_end) = kernel_reserved_range();
+    // The loader reserves the full 64 MiB kernel window (16..80 MiB), not just
+    // the linked bytes.  Metadata must not land anywhere inside it: a future
+    // kernel growth would otherwise overwrite the allocator.
+    let reserve_start = bi.kernel_phys;
+    let reserve_end = bi
+        .kernel_phys
+        .saturating_add(bi.kernel_size.max(0x80_0000));
 
     for e in bi.memmap() {
         if e.kind != crate::bootinfo::MEM_USABLE {
@@ -393,6 +416,12 @@ unsafe fn find_bitmap_region(
             }
             if overlap(cand, end, fb_start, fb_end) {
                 next = Some(next.map_or(fb_end, |n: u64| n.max(fb_end)));
+            }
+            if overlap(cand, end, kernel_start, kernel_end) {
+                next = Some(next.map_or(kernel_end, |n: u64| n.max(kernel_end)));
+            }
+            if overlap(cand, end, reserve_start, reserve_end) {
+                next = Some(next.map_or(reserve_end, |n: u64| n.max(reserve_end)));
             }
             match next {
                 None => return Some(cand),
@@ -860,6 +889,14 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
     let meta_pa = find_bitmap_region(bi, cap, total, BITMAP_PREFERRED_PHYS)
         .or_else(|| find_bitmap_region(bi, cap, total, BITMAP_MIN_PHYS))
         .ok_or("no space for the PMM metadata")?;
+    let (k_start, k_end) = kernel_reserved_range();
+    let actual_end = bi.kernel_phys.saturating_add(k_end.saturating_sub(k_start));
+    let reserve_end = bi
+        .kernel_phys
+        .saturating_add(bi.kernel_size.max(0x80_0000));
+    if overlap(meta_pa, meta_pa + total, bi.kernel_phys, actual_end.max(reserve_end)) {
+        return Err("PMM metadata overlaps the kernel image/stack");
+    }
 
     // Everything is initially unavailable; usable memory is then freed.
     core::ptr::write_bytes(meta_pa as *mut u8, 0, total as usize);
@@ -937,8 +974,15 @@ pub unsafe fn init(bi: &BootInfo) -> Result<(), &'static str> {
     // trampoline/page tables. Keep the first MiB permanently reserved.
     reserve_range(0, 0x10_0000);
 
-    // Kernel image + reserved 8 MiB window (BSS, boot stack).
-    reserve_range(bi.kernel_phys, bi.kernel_phys + bi.kernel_size.max(0x80_0000));
+    // Kernel image + BSS + boot stack plus the loader's 64 MiB growth window.
+    // The linker range is authoritative for the linked bytes; the loader's
+    // `kernel_size` is the 64 MiB reservation.
+    let (k_start, k_end) = kernel_reserved_range();
+    let actual_end = bi.kernel_phys.saturating_add(k_end.saturating_sub(k_start));
+    let reserve_end = bi
+        .kernel_phys
+        .saturating_add(bi.kernel_size.max(0x80_0000));
+    reserve_range(bi.kernel_phys, actual_end.max(reserve_end));
 
     // Linux low window: 4..16 MiB.  A Linux task's private PML4 maps this
     // range as user pages backing files linked at 0x400000, so no kernel

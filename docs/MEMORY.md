@@ -153,6 +153,13 @@ applies an 8 MiB floor.  The linker asserts base 16 MiB and
 ranges; boot uses seven and the frame database one, so more runtime
 reservations would silently stop being refused.
 
+The PMM metadata is placed above the full 16–80 MiB kernel window (normally
+`0x5000000`), not at 32 MiB.  `find_bitmap_region` excludes both the linked
+`__kernel_start..__stack_top` range and the loader's `kernel_size` reservation,
+and `init` fails if the chosen metadata still intersects either.  This prevents
+a larger embedded initrd/BSS (for example the Boa browser build) from being
+overwritten by the bitmap, state or order bitmaps.
+
 **Evidence:** `kernel/src/pmm.rs` (`init`, `reserve_range`,
 `MAX_RESERVED_RANGES`), `kernel/src/bootinfo.rs`, `boot/stage2.S`,
 `boot/uefi/loader.c`, `kernel/linker.ld`.
