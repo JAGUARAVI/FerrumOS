@@ -1,15 +1,14 @@
 # FerrumOS performance
 
-**Status: measured, QEMU TCG only.** Every number below is a guest measurement
-with a named source. This document makes no physical-hardware, KVM, GPU,
-Firefox, network-throughput or SMP-speedup claim.
+**Status: measured, QEMU TCG only.** The measured claims cover native/Linux ABI
+costs, the vDSO, batched I/O, pipes, FFS2 writes and the console. Physical
+hardware, KVM, GPU, Firefox, network throughput and SMP speedup are not measured.
 
-The rule used throughout: an effect is reported only when the same workload was
-measured on the same image with the two variants in the same boot, or with
-interleaved boots, and when a control row bounds the host drift. Absolute
-cycles/op are not comparable between result directories; each result directory
-is the source of record for the kernel that produced it, while the code
-references describe the current tree.
+Only an effect measured on the same workload and fixture with both variants under
+the same harness, in one boot or in interleaved boots with a control row, is
+reported. Absolute cycles/op are not comparable between result directories; each
+result directory is the source of record for the kernel that produced it, while
+the code references describe the current tree.
 
 ## 1. Test machine and methodology
 
@@ -19,7 +18,7 @@ references describe the current tree.
 | Host RAM | 15 GiB; `/dev/kvm` is absent |
 | QEMU | 8.2.2 (Debian) |
 | Guest RAM | 1024 MiB |
-| Guest CPUs | 1 for every number in this document, except the SMP notes |
+| Guest CPUs | 1 for every measured number, except the SMP notes |
 | Accelerator | TCG, `-cpu max`; no hardware virtualisation in this workspace |
 
 The tree also contains `docs/measurements/bench-kvm-*.txt` and
@@ -50,10 +49,10 @@ alternates the two pipe modes inside one boot; `ffs2_perf_test.py` builds a fres
 96 MiB image per measurement and runs `fsck.ffs2 --check`.
 
 The host is shared with other TCG guests and builds. Across the committed
-datasets the same Linux `getpid` probe ranges from about 650 to 78,000 guest
-cycles/op, and the kernel `bench` allocator from 79 to 533 ns/op. That is why the
-document quotes within-boot ratios, commit counts and host wall-clock ranges
-rather than a single absolute cycle count.
+datasets Linux `getpid` measurements range from about 650 to 78,000 guest
+cycles/op, and the kernel `bench` allocator from 79 to 533 ns/op. The numbers
+below are therefore within-boot ratios, commit counts and host wall-clock
+ranges, not cross-dataset absolute cycles.
 
 ### Test-harness controls
 
@@ -119,9 +118,8 @@ table and a 128-task x 3 interval-timer table (384 slots). The current code
 publishes a monotonic `TIMER_ARM_SEQ` from every timer arm and records an idle
 generation after a full scan finds nothing armed; the unarmed case is two atomic
 loads, and a timer armed during a scan can only force a re-scan. The current
-code also caches each task's vDSO physical page and last-published millisecond,
-so a context switch no longer walks the page tables or rewrites unchanged time
-fields.
+code also caches each task's vDSO physical page, so a context switch can refresh
+the page without walking the page tables.
 
 The controlled pair below uses the same image, probes and two boots per side;
 every row is the minimum over the two boots. Controls show the host drift the
@@ -161,14 +159,15 @@ native call was cheaper.
 | `getppid` | 15,392 | 30,660 | 1.99x | 6,352 | 28,432 | 4.48x |
 | raw `SYS_CLOCK_GETTIME` vs Linux `clock_gettime` | 3,893 | 11,767 | 3.02x | 5,740 | 19,721 | 3.44x |
 | 1-byte read on an already-open `/tmp` file | 5,299 | 6,106 | 1.15x | 2,830 | 7,132 | 2.52x |
-| `sched_yield`, one runnable task | 642,326 | 824,523 | 1.28x | 589,487 | 897,645 | 1.52x |
+| `sched_yield`, 10,000-call loop | 642,326 | 824,523 | 1.28x | 589,487 | 897,645 | 1.52x |
 
-The legacy `int 0x80` entry measured 27,569 and 16,542 cycles/op in the same two
-boots, 4.6x and 3.7x the v2 entry for the same `getpid`. The identity/time rows
-have the least native wrapper work; the file-read row shares the VFS code. The
-trap/`iretq` transition is the likely cost, but the tree has no cycle-level
-attribution. This supports these calls in these two boots, not a general claim:
-Section 4 shows file and disk rows where the direction changes or straddles 1.
+Throughput is the inverse of cycles/op; no separate calls/s value is quoted
+because the guest TSC calibration is not trustworthy under TCG. The legacy
+`int 0x80` entry measured 27,569 and 16,542 cycles/op in the same two boots,
+4.6x and 3.7x the v2 entry for the same `getpid`. The trap/`iretq` transition is
+the likely cost, but the tree has no cycle-level attribution. This supports
+these calls in these two boots, not a general claim: Section 4 shows file and
+disk rows where the direction changes or straddles 1.
 
 **Evidence:** `tests/perf/results/fast-opt/summary.md` and `fast-opt-1/summary.md`
 (within-boot ratios; minimum cycles/op over repeated executions);
@@ -177,33 +176,35 @@ Section 4 shows file and disk rows where the direction changes or straddles 1.
 ### 3.4 The native vDSO page
 
 Every native task gets one read-only page at `USER_BASE + 64 MiB - 4 KiB`
-(`0x10003fff000`), outside the 32 MiB `mmap` window. The v3 page publishes pid,
-ppid, effective uid/gid, uptime, last TSC, PIT/RTC-anchored nanosecond pairs, a
-Q32 nanoseconds-per-TSC multiplier, a bounded slew multiplier, an extrapolation
-cap and a seqlock. `user/userlib.rs` reads identity with one volatile load and
-the clock with a seqlock retry plus two Q32 multiplies. The anchor is refreshed
-on every context switch and on native time/identity syscalls, at most once per
-2 ms; ring 3 extrapolates up to 100 ms, then takes one `SYS_CLOCK_GETTIME` trap
-to re-anchor. The slew is bounded to +/-50% and moves at most 2% per 250 us
-sample, so TCG's drifting TSC cannot make the clock diverge without bound.
+(`0x10003fff000`), outside the 32 MiB `mmap` window. The v3 page (layout in
+`docs/SYSCALL_ABI.md`) publishes pid, ppid, effective uid/gid, uptime, last TSC,
+PIT/RTC-anchored nanosecond pairs, a Q32 nanoseconds-per-TSC multiplier, a bounded
+slew multiplier, an extrapolation cap and a seqlock. `user/userlib.rs` reads identity with a magic check and one
+volatile field load, and the clock with a seqlock retry plus two Q32 multiplies.
+The anchor is refreshed on every context switch and opportunistically on native
+time/identity syscalls,
+at most once per 2 ms on that path; ring 3 extrapolates up to 100 ms, then takes
+one time trap (`SYS_TICKS` for monotonic, `SYS_CLOCK_GETTIME` for realtime) to
+re-anchor. The slew is bounded to +/-50% and moves at most 2% per 250 us sample,
+so TCG's drifting TSC cannot make the clock diverge without bound.
 
 Measured costs:
 
 | Workload | Guest TSC cycles/op | Source |
 |---|---:|---|
-| vDSO `getpid` / `getppid` (page read) | 17-55 | four saved entry runs |
+| vDSO `getpid` (page read) | 17-55 | four saved entry runs |
+| vDSO `getppid` (page read) | 19-35 | `fast-opt`, `fast-opt-1`, `m1-opt` |
 | vDSO pid+ppid+uid+gid probe | 28.5 | `tests/abi/results/current` |
 | vDSO monotonic clock (v3 conversion) | 342 | `tests/abi/results/current` |
 | trapped `SYS_CLOCK_GETTIME` (monotonic) | 2,698 | `tests/abi/results/current` |
-| trapped `SYS_CLOCK_GETTIME` (realtime) | 2,743 | `tests/abi/results/current` |
 | trap / vDSO clock ratio | 7.9x (4.0-15.0x across saved gate runs) | three gate runs |
 
-The v3 clock costs more than a single frozen timestamp (seven field reads, a
-seqlock and two 64x64 multiplies) but buys sub-millisecond resolution: the
-minimum positive back-to-back delta was 129-169 ns in the current run and 38-54
-ns in an earlier gate run, with zero frozen reads in both. A ring-3 busy wait
-advanced the clock by 3.18 ms in one sample; a second sample overshot to 37.8 ms
-after a host preemption, which the 100 ms cap bounds.
+The v3 clock performs more work than a single frozen timestamp read (seven field
+reads, a seqlock and two 64x64 multiplies) but buys sub-millisecond resolution:
+the minimum positive back-to-back delta was 129-169 ns in the current run and
+38-54 ns in an earlier gate run, with zero frozen reads in both. A ring-3 busy
+wait advanced the clock by 3.18 ms in one sample; a second sample overshot to
+37.8 ms after a host preemption, which the 100 ms cap bounds.
 
 The gate (`make test-abi-perf`) requires trap/vDSO >= 3, writev >= 1.10,
 readv >= 1.10 and registered poll >= 1.10. The current run passes with 90
@@ -251,23 +252,23 @@ Linux/native; >1 means native was cheaper.
 | open+close `/disk` (ATA-bound) | 117,190,076 | 93,703,702 | 0.80x | 0.80-1.20x |
 | read 64 bytes from `/disk` (ATA-bound) | 71,742,770 | 52,497,290 | 0.73x | 0.36-0.83x |
 
-The vDSO calls are two to three orders of magnitude cheaper than a Linux
-syscall, and a 4 KiB anonymous `mmap` is 1.2-2.9x cheaper because the native call
-allocates one page and one PTE while Linux creates and tracks a VMA. One-task
-`sched_yield` is parity; the two-task row is timer-quantum-bound. `/tmp`
-open+close and 1-byte read straddle 1 (the read is at parity or faster, the
-open+close is mixed). The ATA-bound `/disk` rows are not ABI-dominated: the
-native read is 0.36-0.83x of Linux and the disk open 0.80-1.20x, with different
-cache behavior on the two paths.
+The vDSO calls are roughly two orders of magnitude cheaper than a Linux syscall
+(57-449x), and a 4 KiB anonymous `mmap` is 1.2-2.9x cheaper because the native
+call allocates one page and one PTE while Linux creates and tracks a VMA. One-task
+`sched_yield` is parity; the two-task row is scheduler-bound. `/tmp` open+close
+and 1-byte read straddle 1 (the read is at parity or faster, the open+close is
+mixed). The ATA-bound `/disk` rows are not ABI-dominated: the native read is
+0.36-0.83x of Linux and the disk open 0.80-1.20x, and one ATA PIO transaction
+costs milliseconds under TCG.
 
 The native ABI is therefore **not uniformly faster**. Its measured advantages
-are the vDSO and the 4 KiB `mmap`; the fd paths are at parity or behind. The
-10-pair `tests/perf/results/final2-opt` dataset has Linux open+close at 5,834 and
-1-byte read at 1,713 cycles/op, but its native `getpid` is 3,457 (a trap
-fallback), so its native side is a different binary and its fd ratios are not
-comparable. No committed dataset is known to measure the current native binary
-against the current Linux ABI in one boot for those rows, so the direction is
-unresolved rather than proven.
+are the vDSO, the 4 KiB `mmap` and the 1-byte read; open+close is mixed and the
+ATA-bound read is behind. The 10-pair `tests/perf/results/final2-opt` dataset has
+Linux open+close at 5,834 and 1-byte read at 1,713 cycles/op, but its native
+`getpid` is 3,457 (a trap fallback), so its native side is not the current vDSO
+wrapper and its fd ratios are not comparable. No committed dataset is known to
+measure the current native binary against the current Linux ABI in one boot for
+those rows, so the direction is unresolved rather than proven.
 
 Linux-side costs from the same 10-pair dataset: open+close `/tmp` 5,834
 cycles/op, 1-byte read `/tmp` 1,713, `clock_gettime` 975.
@@ -323,8 +324,8 @@ descriptions until close/free/exit; neither has a large-array result.
 
 ## 6. Pipes, wait queues and wakeups
 
-A pipe is a heap-allocated object with a 4 KiB ring. The table holds 128 pipes
-(`MAX_PIPES`); each has 8 reader and 8 writer waiter slots. Registration and the
+A pipe is a heap-allocated object with a 4 KiB ring. The global pipe table holds
+128 pipes (`MAX_PIPES`); each has 8 reader and 8 writer waiter slots. Registration and the
 readiness test happen under `PIPE_LOCK`, and the task is marked `TASK_SLEEPING`
 with its deadline before the lock is released, so a writer/reader cannot lose
 the wakeup between "ring empty/full" and "task queued". Data, space, last-reader
@@ -370,21 +371,21 @@ instead of blocking indefinitely as Linux would.
 ## 7. FFS2 write path and storage
 
 A FFS2 commit is: write data blocks, flush, write metadata nodes, flush, write
-the superblock pair, flush. Earlier drivers also flushed after every 4 KiB
-block, NVMe issued one `FLUSH` per 512-byte sector and allocated a `Vec` per
-sector, AHCI's block-layer `flush()` was a no-op while the driver flushed per DMA
-write, and `ffs2_rw/commit.rs` printed a serial line on every commit (milliseconds
-at 115200 baud). The current drivers leave durability to the caller's barrier;
-FFS2 calls `flush()` at the data/metadata/superblock boundaries, AHCI
-`flush_port` issues `FLUSH CACHE EXT`, NVMe writes multi-sector commands and
-flushes on the barrier, and only commits slower than 250 ms print a line.
+the superblock pair, flush. The baseline kernel also flushed after every block
+write, NVMe issued a `FLUSH` per write, AHCI's block-layer `flush()` reported
+success without issuing one, and `ffs2_rw/commit.rs` printed a serial line on
+every commit (milliseconds at 115200 baud). The current drivers leave durability
+to the caller's barrier; FFS2 calls `flush()` at the data/metadata/superblock
+boundaries, AHCI `flush_port` issues `FLUSH CACHE EXT`, NVMe writes multi-sector
+commands and flushes on the barrier, and only commits slower than 250 ms print a
+line.
 
 The controlled pair below builds a fresh 96 MiB FFS2 image for each side, runs
 the same static glibc and native probes, and checks the extracted partition
-with `fsck.ffs2 --check` (clean on both sides). The guest was otherwise idle;
-host wall-clock is from the serial side.
+with `fsck.ffs2 --check` (clean on both sides). The harness runs one guest at a
+time; host wall-clock is from the serial side.
 
-| Row | Commits/op | Baseline cycles/op | Current cycles/op | Baseline ms/op | Current ms/op | Cycle change |
+| Row | Commits/op | Baseline cycles/op | After cycles/op | Baseline ms/op | After ms/op | Cycle change |
 |---|---:|---:|---:|---:|---:|---:|
 | `w1` one 1-byte `write(2)` | 1.04 | 105.1M | **21.6M** | 65.5 | 17.7 | 4.9x |
 | `w2k` one 2 KiB `write(2)` | 1.02 | 106.1M | **33.7M** | 51.5 | 16.4 | 3.2x |
@@ -394,7 +395,7 @@ host wall-clock is from the serial side.
 The 1-byte row is the cleanest single-commit measurement: removing the per-block
 cache flushes and the per-commit serial line took a metadata commit from 65.5 ms
 to 17.7 ms. The native 64 KiB row performed 32 COW transactions on both sides
-because that probe predates the 64 KiB native chunk; its 4.5x is the
+because that measurement predates the 64 KiB native chunk; its 4.5x is the
 flush/serial change, not batching.
 
 The current native write path materialises up to 64 KiB before one VFS/mount
@@ -448,8 +449,9 @@ allocator at 79 and 533 ns/op, and the yield loop at 4.04M and 0.139M
 switches/s (the latter is 13,918 switches in 100 ms). They come from different
 hosts, QEMU versions and harness revisions, so this is a warning about absolute
 kernel microbenchmarks, not a regression claim. The `boot complete` line is
-51 ms in the current-host transcript (kernel init only; boot-to-shell includes
-firmware, loader and serial and is seconds under TCG; see `docs/BUILDING.md`).
+51 ms in the recorded transcript (`build/perf-huge.log`, 2026-11-22; kernel init
+only; boot-to-shell includes firmware, loader and serial and is seconds under
+TCG; see `docs/BUILDING.md`).
 
 Lifecycle probes, one boot per kernel, same image and probes:
 
@@ -461,7 +463,7 @@ Lifecycle probes, one boot per kernel, same image and probes:
 
 The 64 GiB row was a per-4 KiB validation loop (16.7M iterations with interrupts
 disabled) before lazy reservation skipped the PTE walk for a non-`MAP_FIXED`
-private `PROT_NONE` mapping; a second merge check measured 279.7M -> 0.47M
+private `PROT_NONE` mapping; a second A/B run measured 279.7M -> 0.47M
 (601x), so the multiple is session-dependent but the direction is not. The
 thread row improves from an 8-slot per-CPU kernel-stack cache: reaping no longer
 unmaps 15 stack pages and broadcasts a TLB shootdown, and a reused slot is
@@ -488,7 +490,8 @@ accumulated rows or repaints the text grid after a full-screen scroll.
 
 `bench` runs the legacy per-pixel renderer and the current renderer on the same
 boot, three runs per case, with COM1 mirroring and the dmesg ring disabled
-inside the timed region. A recorded current-host run:
+inside the timed region. A recorded TCG run on this host
+(`build/perf-huge.log`, 2026-11-22):
 
 | Workload | Legacy | Current | Ratio |
 |---|---:|---:|---:|
@@ -532,9 +535,9 @@ cross-dataset absolute cycles move by up to 30x on this shared host.
 
 | Measurement | Result | Source |
 |---|---:|---|
-| vDSO `getpid`/`getppid`/uid/gid page read | 17-55 cycles/op | four saved entry runs |
+| vDSO `getpid` page read (getppid 19-35) | 17-55 cycles/op | four saved entry runs |
 | vDSO monotonic clock vs trap | 342 vs 2,698 cycles (7.9x) | `tests/abi/results/current` |
-| Per-call timer gate, native v2 `getpid` | 44,018 -> 4,480 cycles (9.8x) | `fast-base*` vs `fast-opt*` |
+| Per-call scan/refresh removal, native v2 `getpid` | 44,018 -> 4,480 cycles (9.8x) | `fast-base*` vs `fast-opt*` |
 | Native v2 vs Linux entry, matched calls | 1.15-4.48x fewer cycles (two boots) | `fast-opt`, `fast-opt-1` |
 | `writev(8)` / `readv(8)` on a memfd | 1.72x / 1.58x | `tests/abi/results/current` |
 | Registered poll 16 / 64 fds | 1.27x / 1.64x | `tests/abi/results/current` |

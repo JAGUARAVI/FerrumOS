@@ -35,6 +35,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 STAGE = os.path.join(ROOT, "compat", "firefox", "stage")
+SYSTEM_FONTS = os.path.join(ROOT, "system", "fonts")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
 FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
 DEFAULT_OUT = os.path.join(BUILD, "firefox-bios.img")
@@ -126,7 +127,7 @@ def main() -> int:
     ap.add_argument("--page", default=os.path.join(ROOT, "tests", "firefox", "page.html"),
                     help="local HTML page injected as /firefox-test.html")
     ap.add_argument("--font", default=None,
-                    help="optional host TTF injected as /fonts/DejaVuSans.ttf")
+                    help="optional additional font injected under /disk/fonts")
     ap.add_argument("--extra", action="append", default=[],
                     help="HOST:GUEST extra file to inject (repeatable)")
     a = ap.parse_args()
@@ -216,20 +217,43 @@ def main() -> int:
     inject(hostfs, fs, puts, a.page, "/firefox-test.html")
     print("make_image: injected local test page /firefox-test.html")
 
-    font = a.font
-    if font is None:
-        for candidate in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                          "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"):
-            if os.path.isfile(candidate):
-                font = candidate
-                break
-    have_font = bool(font and os.path.isfile(font))
-    if have_font:
-        inject(hostfs, fs, puts, font, "/fonts/DejaVuSans.ttf")
-        print(f"make_image: injected font {font} -> /fonts/DejaVuSans.ttf")
+    fonts = []
+    if os.path.isdir(SYSTEM_FONTS):
+        for name in sorted(os.listdir(SYSTEM_FONTS)):
+            path = os.path.join(SYSTEM_FONTS, name)
+            if os.path.isfile(path) and name.lower().endswith((".ttf", ".otf")):
+                fonts.append(path)
+    if a.font and os.path.isfile(a.font):
+        fonts.append(a.font)
+    seen = set()
+    for font in fonts:
+        base = os.path.basename(font)
+        if base in seen:
+            continue
+        seen.add(base)
+        inject(hostfs, fs, puts, font, "/fonts/" + base)
+    licdir = os.path.join(SYSTEM_FONTS, "licenses")
+    nlic = 0
+    if os.path.isdir(licdir):
+        for name in sorted(os.listdir(licdir)):
+            path = os.path.join(licdir, name)
+            if os.path.isfile(path):
+                inject(hostfs, fs, puts, path, "/fonts/licenses/" + name)
+                nlic += 1
+    if fonts:
+        print(f"make_image: injected {len(seen)} font faces and {nlic} licenses "
+              f"-> /disk/fonts")
     else:
-        print("make_image: no host DejaVu font; page text may not render",
+        print("make_image: no system fonts found; page text may not render",
               file=sys.stderr)
+    fonts_conf = os.path.join(SYSTEM_FONTS, "fonts.conf")
+    if os.path.isfile(fonts_conf):
+        fonts_conf_data = open(fonts_conf, "rb").read()
+    else:
+        fonts_conf_data = (b'<?xml version="1.0"?>\n<fontconfig>\n'
+                           b'  <dir>/disk/fonts</dir>\n'
+                           b'  <cachedir>/tmp/fc-cache</cachedir>\n'
+                           b'</fontconfig>\n')
 
     # A tiny /etc on the FFS2 partition.  The Linux ABI maps /etc to
     # /disk/etc when the in-memory VFS has no entry (see linux.rs).
@@ -242,12 +266,7 @@ def main() -> int:
         # Fontconfig needs an explicit config; the bundle ships
         # TwemojiMozilla.ttf but no fontconfig database.  The kernel passes
         # FONTCONFIG_FILE=/disk/etc/fonts.conf to every Firefox process.
-        "fonts.conf": b'<?xml version="1.0"?>\n'
-                      b'<fontconfig>\n'
-                      b'  <dir>/disk/firefox/fonts</dir>\n'
-                      b'  <dir>/disk/fonts</dir>\n'
-                      b'  <cachedir>/tmp/fc-cache</cachedir>\n'
-                      b'</fontconfig>\n',
+        "fonts.conf": fonts_conf_data,
     }
     etc_tmp: list[str] = []
     for name, data in etc.items():

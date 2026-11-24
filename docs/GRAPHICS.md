@@ -33,7 +33,8 @@ exists. `kernel/src/console.rs` treats the firmware values as untrusted input.
 * The framebuffer is used through the identity map when it is below
   `vmm::PHYS_MAX`; a higher buffer is mapped page-by-page `PCD|NX`, up to
   65,536 pages.
-* Text is drawn with the in-tree 8x16 font over a 16-colour palette. A text
+* Text is drawn with the shared Spleen 8x16 CP437 bitmap over a 16-colour
+palette. A text
   shadow grid of up to 256x96 cells allows dirty-row blitting; larger screens
   render immediately. The ANSI/VT parser handles the subset needed by the
   shell and tests, and every line is mirrored to COM1 for the harness.

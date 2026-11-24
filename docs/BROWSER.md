@@ -184,7 +184,8 @@ row/column with gap, justify, align and grow; there is no wrap, reverse
 direction, `order`, `flex-basis: auto` intrinsic sizing or nested flex
 measurement pass.
 
-The renderer uses the kernel's 8x16 bitmap font at integer scales 1x-4x.  Bold
+The renderer uses the shared Spleen 8x16 CP437 bitmap font at integer
+scales 1x-4x.  Bold
 is a second shifted pass, italic a per-row shear and underline a drawn line;
 there is no font shaping, kerning, fontconfig or fallback, and text layout is
 byte-oriented.  Painting goes through damage rectangles and a backbuffer;

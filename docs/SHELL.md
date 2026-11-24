@@ -71,20 +71,20 @@ Evidence: `user/programs/sh.rs` (`user_main`, `Shell::new`, `run_stdin`,
 |---|---|
 | Quoting | single quotes, double quotes, backslash escapes, line continuation, quote removal; `#` comment at token start |
 | Simple commands | assignment prefixes, words, redirections in any order |
-| Redirections | `<`, `>`, `>>`, `>|`, `2>`, `n>&m`, `n<&m`, `2>&1`, here-documents `<<` and `<<-` (tab stripping) |
-| Lists | `;`, newline, `&` (external commands only), `&&`, `||`, `!` |
-| Pipelines | `|`; all-static-external stages run concurrently with `SYS_PIPE`; any stage containing a builtin/compound/function uses bounded `/tmp` intermediate files, run sequentially |
+| Redirections | `<`, `>`, `>>`, `>\|`, `2>`, `n>&m`, `n<&m`, `2>&1`, here-documents `<<` and `<<-` (tab stripping) |
+| Lists | `;`, newline, `&` (external commands only), `&&`, `\|\|`, `!` |
+| Pipelines | `\|`; all-static-external stages run concurrently with `SYS_PIPE`; any stage containing a builtin/compound/function uses bounded `/tmp` intermediate files, run sequentially |
 | Compound commands | `if/elif/else/fi`, `while/until/do/done`, `for ... in ...`, `for name; do`, `case/esac`, `{ ...; }`, `( ... )` |
 | Functions | `name() { ...; }`, positional parameters, `return`, `$?` |
 | Loop control | `break [n]`, `continue [n]` |
 | Parameter expansion | `$X`, `${X}`, `${X:-w}`, `${X:=w}`, `${X:+w}`, `${X:?w}`, `${#X}`, `${X#p}`, `${X##p}`, `${X%p}`, `${X%%p}` |
 | Special parameters | `$?`, `$#`, `$0`, `$1`..`$9`, `$@`, `$*`, `$$`, `$!`, `$-` (always empty) |
 | Command substitution | `$(...)` and backquotes, captured through a same-process `/tmp` file, trailing newlines stripped |
-| Arithmetic | `$((...))`: `+ - * / %`, unary `+ - ! ~`, shifts, comparisons, bitwise and logical operators, `?:`, parentheses, variables, assignment operators (`= += -= *= /= %= <<= >>= &= ^= |=`), comma; signed 64-bit |
+| Arithmetic | `$((...))`: `+ - * / %`, unary `+ - ! ~`, shifts, comparisons, bitwise and logical operators, `?:`, parentheses, variables, assignment operators (`= += -= *= /= %= <<= >>= &= ^= \|=`), comma; signed 64-bit |
 | Field splitting | `IFS` splitting with quoted suppression; custom IFS is handled byte-wise and does not exhaust POSIX empty-field corner cases |
 | Pathname expansion | `*`, `?`, `[...]`, ranges, negation, dot-file rule, sorted results from `SYS_READDIR`; no `globstar` or brace expansion |
 | Tilde | `~` and `~/...` via `HOME`; not `~user` |
-| Aliases | execution-time re-lex of the command word, bounded to 16 expansions; an alias value containing `;`, `|`, `(` or a redirection is rejected with status 2 |
+| Aliases | execution-time re-lex of the command word, bounded to 16 expansions; an alias value containing `;`, `\|`, `(` or a redirection is rejected with status 2 |
 | `local` | dynamic function scoping, values restored on return |
 | `readonly` | enforced on assignment, `export`, `read`, `getopts` and `unset`; a violation is fatal (status 2) in a non-interactive shell |
 

@@ -588,7 +588,7 @@ The normal build produces 512 MiB sparse hybrid BIOS and UEFI images:
 |---|---|
 | ESP | 64 MiB FAT32 at LBA 2048, type `0xEF`, `EFI/BOOT/BOOTX64.EFI` + `kernel.bin` |
 | Data | 384 MiB FFS2 at LBA 135168, type `0x99`, label `FERRUM`, 98,304 x 4 KiB blocks |
-| Builder | `tools/mkdisk.py` embeds `build/ffs2.img`; `tools/mkffs2.py` builds it with `/bin/js` |
+| Builder | `tools/mkdisk.py` embeds `build/ffs2.img`; `tools/mkffs2.py` builds it with `/bin/js`, `/fonts/*` and `/etc/fonts/fonts.conf` |
 
 `make ffs2-inspect` prints the superblock, root listing and strict fsck; `make hostfs` builds the editor;
 `make fs` checks the fixture.  `make verify` checks 21 conditions per hybrid image, including MBR signature,

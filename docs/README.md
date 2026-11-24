@@ -40,7 +40,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | Document | Scope | Primary evidence |
 |---|---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | boot flow and handoff, kernel init, virtual/physical memory overview, scheduler, syscall entry, user images, VFS/driver overview, invariants | `boot/`, `kernel/src/`, `kernel/linker.ld`, `make test`, `make test-smp` |
-| [BUILDING.md](BUILDING.md) | toolchain, targets, image layout, BIOS/UEFI install, test harness and test performance | `Makefile`, `tools/`, `boot/`, `tests/cases.txt` |
+| [BUILDING.md](BUILDING.md) | toolchain, targets, image layout, BIOS/UEFI install, fonts, test harness and test performance | `Makefile`, `tools/`, `boot/`, `system/fonts/`, `tests/cases.txt`, `tests/fonts/` |
 | [SYSCALL_ABI.md](SYSCALL_ABI.md) | native ABI: entry, numbers, structures, fd/process/IPC/terminal calls, poll sets, vDSO | `kernel/src/syscall.rs`, `user/userlib.rs` |
 | [LINUX_ABI.md](LINUX_ABI.md) | Linux x86_64 ABI: process/signals/fds, namespaces, IPC, procfs/sysfs, seccomp, io_uring, credentials, job control, syscall matrix | `kernel/src/linux.rs`, `kernel/src/linux_abi/`, `tests/linux/` |
 | [FILESYSTEM.md](FILESYSTEM.md) | VFS, mount table, block scan, FFS2 on-disk format and kernel paths, snapshots, FAT32, 4Kn, links, hostfs | `kernel/src/{vfs,mount,ffs2*,fat32,block}.rs`, `ffs2/`, `tests/fs/` |
@@ -76,7 +76,7 @@ Run the matching gate for the area you change:
 
 | Area | Gates |
 |---|---|
-| Core boot, images | `make test`, `make test-selftest`, `make verify` |
+| Core boot, images, fonts | `make test`, `make test-selftest`, `make verify`, `make test-fonts`, `python3 tools/font2rs.py --check` |
 | Memory/SMP/IRQ | `make test-pmm`, `make test-pmm-ab`, `make test-smp`, `make test-irq` |
 | Filesystems | `make test-fs`, `make test-ffs2`, `make test-ffs2-rw`, `make test-ffs2-snap`, `make test-largefile`, `make test-4kn`, `tests/ffs2/run.sh` |
 | Networking | `make test-net`, `make test-net-e1000e`, `make test-virtio-net`, `make test-ipv6`, `make test-net-sockets`, `make test-tcp-server`, `make test-tcp-m4` |

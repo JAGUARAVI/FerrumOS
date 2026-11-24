@@ -164,7 +164,8 @@ compositor shader or animation engine.
 | `ABOUT_BG` / `SYSTEM_BG` / `CHEAT_BG` / `NOTES_BG` | `#121827` / `#0f1622` / `#101420` / `#101826` | application bodies |
 | `MENU_BG` / `MENU_ITEM` | `#151a27` / `#1d2436` | launcher panel and tiles |
 
-Typography is the in-tree 8x16 VGA/CP437 bitmap face (`kernel/src/font.rs`)
+Typography is the shared Spleen 8x16 CP437 bitmap face (`kernel/src/font.rs`,
+BSD-2-Clause; generated from `system/fonts/spleen-8x16-ibm-437.bdf`)
 at theme scales 1x, 2x and 3x (8x16, 16x32, 24x48); the Canvas primitives
 clamp a requested scale to 1..4. Spacing tokens are 4, 8, 12, 16, 24 and 32
 logical pixels. Corner radii are 6, 10, 13 and 18. Window chrome is 8 px

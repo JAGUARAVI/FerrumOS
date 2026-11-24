@@ -52,7 +52,7 @@ All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; 
 | Security | classic-BPF seccomp filters and no-new-privs exist; there is no `bpf(2)` verifier/map and no user or network namespace |
 | Display | The shipped Wayland `wl_shm`/xdg-shell compositor and DRM/KMS exist; X11, EGL/GBM/GLES and Vulkan WSI do not |
 | IPC | Native D-Bus broker/client and AF_UNIX/SCM_RIGHTS exist; there is no GLib/libdbus session bus, logind or portal service |
-| Fonts | No system font stack; tests stage DejaVu, fontconfig files and gconv modules |
+| Fonts | `system/fonts/` is staged at `/disk/fonts` with `/disk/etc/fonts/fonts.conf` (DejaVu, Noto, Droid Sans Fallback); the native browser/console use the Spleen 8x16 bitmap instead of fontconfig |
 | Test machine | QEMU TCG; the bundled test paths do not use KVM |
 
 `kernel/src/linux.rs` gives programs whose name contains `firefox` a fixed test
@@ -389,7 +389,7 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | D-Bus session/logind/portals | not implemented (native broker only) | GTK runs with the bus disabled; Firefox desktop integration blocked |
 | EGL/GBM/GLES, Vulkan WSI | not implemented | GTK cairo software path only; WebKit/Firefox GPU paths blocked |
 | DRM/KMS + virtio-gpu | implemented | 1280x800 scanout and dumb buffers |
-| fontconfig/freetype/DejaVu | staged by tests, not a system stack | ASCII/C-locale rendering; no font fallback/CJK/emoji claim |
+| fontconfig/freetype/DejaVu | system fonts shipped in the default FFS2 image and Firefox/GTK builders | GTK/Pango/Firefox can resolve the advertised families; the native browser still uses the bitmap face, with no shaping/CJK/emoji claim |
 | user/network namespaces | not implemented | WebKit/Firefox sandbox configurations cannot be reproduced |
 | classic-BPF seccomp, no-new-privs | implemented | sandbox filters possible; no `bpf(2)` maps/verifier |
 | `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |

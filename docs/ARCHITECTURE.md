@@ -1,9 +1,10 @@
 # FerrumOS architecture
 
 FerrumOS is a monolithic 64-bit x86_64 operating system written in `no_std`
-Rust. The kernel has no third-party crates, no libc, and no Linux VM under it.
-Its load address is non-relocatable physical `0x01000000` (16 MiB), immediately
-above the `4..16 MiB` physical window used by Linux-ABI user images. Both
+Rust. It is not a Linux kernel and does not use a Linux VM: no third-party
+kernel crates, no libc. Its load address is non-relocatable physical
+`0x01000000` (16 MiB), immediately above the `4..16 MiB` physical window used
+by Linux-ABI user images. Both
 firmware loaders enter long mode, jump there, and pass a 128-byte `BootInfo`
 structure in `RDI`.
 
@@ -13,14 +14,10 @@ with the host `rustc`, linked at `0x10000400000` (1 TiB + 4 MiB), and uses the
 native ABI (`syscall` v2, with legacy `int 0x80`). Linux x86_64 binaries are a
 separate ABI and a separate loader.
 
-Related documents: [BUILDING.md](BUILDING.md) for images and targets,
-[MEMORY.md](MEMORY.md) for the allocator and paging details,
-[IRQ.md](IRQ.md) for interrupt routing, [SMP.md](SMP.md) for AP bring-up,
-[SYSCALL_ABI.md](SYSCALL_ABI.md) and [LINUX_ABI.md](LINUX_ABI.md) for the two
-system-call tables, [FILESYSTEM.md](FILESYSTEM.md) for VFS and on-disk
-formats, [DRIVERS.md](DRIVERS.md), [GRAPHICS.md](GRAPHICS.md) and
-[NETWORKING.md](NETWORKING.md) for device coverage, and
-[SECURITY.md](SECURITY.md) for the security boundary.
+Related: [BUILDING.md](BUILDING.md), [MEMORY.md](MEMORY.md), [IRQ.md](IRQ.md),
+[SMP.md](SMP.md), [SYSCALL_ABI.md](SYSCALL_ABI.md), [LINUX_ABI.md](LINUX_ABI.md),
+[FILESYSTEM.md](FILESYSTEM.md), [DRIVERS.md](DRIVERS.md), [GRAPHICS.md](GRAPHICS.md),
+[NETWORKING.md](NETWORKING.md), [SECURITY.md](SECURITY.md).
 
 ## Boot flow
 
@@ -31,22 +28,21 @@ Two independent loaders produce the same handoff ABI; neither depends on the oth
 ```
 LBA 0            stage1.S   512-byte MBR, partition table, 0x55AA
 LBA 1 .. 64      stage2.S   32 KiB window, runs at physical 0x8000
-LBA 128 or tail kernel     flat binary, loaded to 0x01000000 (16 MiB);
-                           fix_layout.py puts it at LBA 921600 when it
-                           does not fit before the ESP
 LBA 2048 ..      FAT32 ESP  type 0xEF, 65 MiB slot
 LBA 135168 ..    FFS2       type 0x99, 384 MiB data partition
+LBA 921600 ..    kernel     current images: after the data partition
 ```
 
 1. **stage1** (`boot/stage1.S`, real mode at `0x7C00`) requires INT 13h
    extensions (`AH=0x41`, `BX=0x55AA`), reads 64 sectors from LBA 1 to
-   `0000:8000`, and jumps there. The MBR carries the ESP entry too.
+   `0000:8000`, and jumps there. The MBR carries both partition entries.
 2. **stage2** (`boot/stage2.S`, linked at `0x8000`) initialises COM1, enables
    A20, collects E820 at `0x6800`, scans for the RSDP, and loads the kernel in
-   64-sector chunks through a `0x10000` bounce buffer into `0x01000000`. The
-   header patched at file offset `0x1F00` (linear `0x9F00`) carries `KERN`,
-   LBA, sector count and `load_addr`; stage2 rejects a kernel starting below
-   16 MiB, exceeding 80 MiB, or claiming over 131,072 sectors.
+   64-sector chunks through a `0x10000` bounce buffer into `0x01000000`. It
+   follows the LBA in its header, patched at file offset `0x1F00` (linear
+   `0x9F00`): `KERN`, LBA, sector count and `load_addr`. stage2 rejects a
+   kernel starting below 16 MiB, exceeding 80 MiB, or claiming over 131,072
+   sectors.
 3. stage2 tries VBE (else VGA text), builds `BootInfo` at `0x6000` and a
    `0..4 GiB` 2 MiB identity map at `0x70000..0x75FFF`, enters long mode with
    `RSP = 0x90000`/`RDI = 0x6000`, and jumps to `0x01000000`. The kernel
@@ -76,14 +72,16 @@ LBA 135168 ..    FFS2       type 0x99, 384 MiB data partition
 
 Evidence: `boot/stage1.S`, `boot/stage2.S`, `boot/uefi/loader.c`,
 `boot/uefi/trampoline.S`, `boot/uefi/bootinfo.h`, `tools/build_boot.sh`,
-`tools/mkdisk.py`, `tools/build_uefi.sh`; `make test` (BIOS and UEFI) and
-`make verify`.
+`tools/mkdisk.py`, `tools/build_uefi.sh`; `make test` (BIOS/UEFI), `make verify`.
 
-`tools/mkdisk.py` builds a 512 MiB sparse hybrid image with that layout: the
-data payload must start with `FFS2\r\n\0\0` and no other data format is
-accepted; the kernel flat binary is capped at 64 MiB. Evidence:
-`tools/mkdisk.py` (`SECTOR`, `STAGE2_SECTORS`, `KERNEL_LBA`, `ESP_LBA`,
-`FS_LBA`, FFS2 magic check), `Makefile` (`ESP_MB := 64`, `FS_MB := 384`),
+`tools/mkdisk.py` builds a 512 MiB sparse hybrid image. It nominally writes
+the kernel at LBA 128, ESP at 2048 and FFS2 at 135168; `make` then runs
+`tests/net/fix_layout.py`, which moves the kernel after the data partition
+when the 64 MiB ESP and kernel cannot fit in front of it, patches the stage2
+header and rewrites the MBR. Current images use kernel LBA 921600. The data
+payload must start with `FFS2\r\n\0\0`; the kernel flat binary is capped at
+64 MiB. Evidence: `tools/mkdisk.py` (`KERNEL_LBA`, `ESP_LBA`, `FS_LBA`),
+`tests/net/fix_layout.py`, `Makefile` (`ESP_MB := 64`, `FS_MB := 384`),
 `make verify`.
 
 ## Boot handoff ABI
@@ -223,8 +221,8 @@ through a caller closure. They refuse to split a `HUGE` entry; a 4 KiB request
 inside a 2 MiB identity page returns false. `walk`/`translate` are read-only
 traversals used by ELF loading, user copies and diagnostics. `flush_tlb` uses
 INVPCID when PCID is enabled and a CR3 reload otherwise. `map_alias_4k` is a
-benchmark-only 4 KiB mapping in PML4[288], bounded to 512 GiB virtual and
-256 MiB per request; no other subsystem uses that slot.
+benchmark-only 4 KiB mapping in PML4[288], bounded to 512 GiB virtual; the
+benchmark uses at most 256 MiB. No other subsystem uses that slot.
 
 Evidence: `kernel/src/vmm.rs` (`PHYS_MAX`, `KSTACK_*`, `init`, `init_high`,
 `map_page`, `walk`, `pcid_*`), `kernel/src/cpu.rs`; `make test-pmm`,

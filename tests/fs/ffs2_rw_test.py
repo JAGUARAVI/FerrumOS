@@ -69,6 +69,25 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def sparse_copy(src: str, dst: str) -> None:
+    """Copy an FFS2 image while preserving holes.
+
+    `shutil.copyfile` materialises every zero block; the crash matrix keeps
+    several 64 MiB images under TMPDIR, so dense copies can exhaust a tmpfs.
+    GNU cp --sparse=always keeps the holes and falls back to a normal copy.
+    """
+    r = subprocess.run(["cp", "--sparse=always", src, dst],
+                       capture_output=True, check=False)
+    if r.returncode != 0:
+        shutil.copyfile(src, dst)
+
+
+def drop(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
 CRC_TABLE = []
 for _i in range(256):
     _c = _i
@@ -281,7 +300,7 @@ def selected_generation(image: str) -> int:
 def host_write_back(image: str, work: str, label: str) -> str:
     """Prove the host writer accepts a kernel-produced image."""
     copy = os.path.join(work, f"hostwrite-{label}.img")
-    shutil.copyfile(image, copy)
+    sparse_copy(image, copy)
     payload = os.path.join(work, "host-ok.bin")
     with open(payload, "wb") as f:
         f.write(b"host writer accepted this image\n")
@@ -385,9 +404,9 @@ def make_fixture(work: str):
 # ---------------------------------------------------------------------------
 
 def run_scenario(fx, work, name, commands, files, dirs=None, absent=None,
-                 mount_opts="", shutdown=True):
+                 mount_opts="", shutdown=True, keep=False):
     image = os.path.join(work, f"{name}.img")
-    shutil.copyfile(fx["image"], image)
+    sparse_copy(fx["image"], image)
     q = boot(image, mount_opts)
     out = []
     try:
@@ -399,12 +418,14 @@ def run_scenario(fx, work, name, commands, files, dirs=None, absent=None,
         q.stop()
     gen = check_image(image, name, files=files, dirs=dirs, absent=absent)
     host_msg = host_write_back(image, work, name)
+    if not keep:
+        drop(image)
     return image, gen, host_msg, "\n".join(out)
 
 
 def crash_run(fx, work, stage, new_content):
     image = os.path.join(work, f"crash-{stage}.img")
-    shutil.copyfile(fx["image"], image)
+    sparse_copy(fx["image"], image)
     q = boot(image)
     try:
         out = cmd(q, f"ffs2crash {stage}")
@@ -470,6 +491,7 @@ def main() -> int:
              "ffs2write /mnt/ffs2/multi.bin 0 ZERO",
              "ffs2stat /mnt/ffs2"],
             {"/multi.bin": bytes(multi)},
+            keep=True,
         )
         ok(f"write-nonzero-offset exact over a multi-block extent (gen {gen_off}, {host_msg})")
 
@@ -553,7 +575,7 @@ def main() -> int:
 
         # 8. Remount the offset-write image and modify it again.
         remount = os.path.join(work, "remount.img")
-        shutil.copyfile(image_off, remount)
+        sparse_copy(image_off, remount)
         q = boot(remount)
         try:
             out = cmd(q, "ffs2stat /mnt/ffs2")
@@ -574,10 +596,12 @@ def main() -> int:
         )
         host_msg = host_write_back(remount, work, "remount")
         ok(f"remount+write+truncate exact (gen {gen_re}, {host_msg})")
+        drop(remount)
+        drop(image_off)
 
         # 8. Read-only mount still refuses writes and never modifies the image.
         ro_image = os.path.join(work, "readonly.img")
-        shutil.copyfile(fx["image"], ro_image)
+        sparse_copy(fx["image"], ro_image)
         before = sha256_file(ro_image)
         q = boot(ro_image, "ro")
         try:
@@ -599,6 +623,7 @@ def main() -> int:
             fail("read-only FFS2 mount modified the image")
         else:
             ok("read-only mount returns EROFS and leaves the image byte-identical")
+            drop(ro_image)
 
         # A volume whose superblock carries FLAG_READ_ONLY must refuse a
         # writable mount with EROFS, while an explicit ro mount still reads.
@@ -652,6 +677,8 @@ def main() -> int:
             gen = selected_generation(image)
             ok(f"crash stage {stage}: clean, state={state}, gen={gen}, host-write-back")
             notes.append(f"crash stage {stage}: {state} gen {gen}")
+            if stage not in (3, 5):
+                drop(image)
 
         # Guest remount of one old and one new crash image.
         for stage, want in ((3, "old"), (5, "new")):
@@ -671,6 +698,7 @@ def main() -> int:
                 fail(f"crash stage {stage}: guest remount could not read crash.txt")
             else:
                 ok(f"crash stage {stage}: guest remount read the {want} generation")
+            drop(image)
 
         # Torn superblock pair: primary written, backup not.  Strict fsck must
         # refuse it; explicit recovery must select the new generation, and the
@@ -689,7 +717,7 @@ def main() -> int:
                     fail(f"crash stage 4: recovered generation is not the new state: {content!r}")
                 else:
                     repair_copy = os.path.join(work, "crash-4-repair.img")
-                    shutil.copyfile(image, repair_copy)
+                    sparse_copy(image, repair_copy)
                     empty = os.path.join(work, "empty.script")
                     open(empty, "w").close()
                     r = run([WRITE, "--image", repair_copy, "--repair-ring", "--script", empty, "--quiet"])
@@ -699,6 +727,8 @@ def main() -> int:
                         fail("crash stage 4: strict fsck after --repair-ring failed")
                     else:
                         ok("crash stage 4: torn pair refused strictly, --recover selected new, --repair-ring clean")
+                        drop(repair_copy)
+                        drop(image)
 
         print()
         print("FerrumFS2 kernel read-write / crash test")

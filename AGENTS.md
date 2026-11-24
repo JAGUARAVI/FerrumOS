@@ -71,7 +71,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
+  `make test-nativeabi`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
@@ -89,6 +89,15 @@ The user's explicit steering for this repository:
   and inject the 3.05 MiB `/disk/bin/js` runtime into FFS2; they are not
   part of the embedded initrd. The engine build needs the Rust `rust-src`
   component and the vendored crates under `third_party/boa/vendor`.
+- Fonts are a system asset: `system/fonts/` is the source of truth.  The
+  kernel/native/console table `kernel/src/font.rs` is generated from
+  `system/fonts/spleen-8x16-ibm-437.bdf` (Spleen, BSD-2-Clause) with BDF
+  support in `tools/font2rs.py`; do not restore the old GPL
+  `default8x16.psfu` data.  `system/fonts/*.ttf` (DejaVu, Noto, Droid) are
+  staged into `/disk/fonts` by the default FFS2 image and the Firefox/GTK
+  image builders, with `system/fonts/fonts.conf` aliases and per-family
+  licenses under `system/fonts/licenses/`.  Run `make test-fonts` after any
+  font or fontconfig change; `tools/font2rs.py --check` must stay clean.
 - `user/programs/*.rs` is auto-discovered by `user/build.sh`, but
   `user/browser/*.rs` and `kernel/src/font.rs` are not in `USER_SRCS`. After
   editing them run `./user/build.sh`, then `rm -f build/initrd.img
