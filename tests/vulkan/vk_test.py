@@ -107,7 +107,7 @@ def guest_files() -> list[tuple[str, str, int]]:
             rel = os.path.relpath(host, STAGE_ROOT)
             mode = 0o644
             if name.endswith(".so") or ".so." in name or name.endswith(".so.1") \
-                    or name == "vkprobe" or name == "ld-linux-x86-64.so.2":
+                    or name in ("vkprobe", "vkcompute", "ld-linux-x86-64.so.2"):
                 mode = 0o755
             out.append((rel, host, mode))
     return sorted(out)
