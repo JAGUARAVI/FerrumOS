@@ -54,10 +54,14 @@ Conventions:
   address or an unmapped page is `-EFAULT`, and the kernel stays alive. The security probe proves a Linux
   task's `pread64` from a kernel address is `-EFAULT` and that supervisor huge pages are not
   reachable.
-* Bounded user-path buffer: `LINUX_PATH_MAX = 512`. `execve` reads at most 64 argv entries and
-  64 envp entries, each at most 511 bytes + NUL; a longer array is silently truncated at 64
-  rather than `E2BIG`. `readv`/`writev` accept up to 1024 iovecs (`IOV_MAX`); `sendmsg`/`recvmsg`
-  cap at 64. One `read`/`write` is capped at `0x7fff_f000` bytes.
+* Bounded user-path buffer: `LINUX_PATH_MAX = 512` applies to paths only. `execve` reads at
+  most 64 argv and 64 envp entries; each string may be up to 128 KiB
+  (`LINUX_ARG_STRING_MAX`, Linux `MAX_ARG_STRLEN`) and the combined argv+envp budget is
+  1 MiB (`LINUX_ARG_TOTAL_MAX`). Allocations are fallible, and an overlong string or exhausted
+  budget returns `E2BIG`; a longer pointer array is still silently truncated at 64. This bound
+  is what lets Firefox's `MOZ_DEFAULT_PREFS` environment value arrive intact rather than being
+  rejected by the old 512-byte path cap. `readv`/`writev` accept up to 1024 iovecs (`IOV_MAX`);
+  `sendmsg`/`recvmsg` cap at 64. One `read`/`write` is capped at `0x7fff_f000` bytes.
 * Linux tasks have **no vDSO**: `AT_SYSINFO_EHDR` is 0, so `clock_gettime`, `gettimeofday` and
   `time` are real syscalls. (Native tasks have a separate read-only vDSO; the native ABI is
   described in `SYSCALL_ABI.md`.)

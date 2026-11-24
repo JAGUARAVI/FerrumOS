@@ -365,6 +365,14 @@ kernel-stack top/slot, `pml4`/PCID, FS/GS bases, FPU state, credentials,
 signals, descriptor table, process identity, `pinned_cpu`, `on_cpu` and
 `on_rq`.
 
+FPU state is per-task. When the CPU advertises XSAVE and AVX, the BSP and
+every AP set `CR4.OSXSAVE` and `XCR0 = x87|SSE|AVX`, and context switches use
+`xsave`/`xrstor` over a 64-byte-aligned 1 KiB task slot (832 bytes are used).
+CPUs without XSAVE/AVX keep the `fxsave`/`fxrstor` path. XCR0 deliberately
+stops at AVX: AVX-512 state components remain disabled because the task slot
+is not sized for them. Lazy switching uses `CR0.TS` and the `#NM` handler;
+`fork`/`clone` copy the saved area and `execve` resets it.
+
 States: `UNUSED=0`, `READY=1`, `RUNNING=2`, `BLOCKED=3`, `SLEEPING=4`,
 `ZOMBIE=5`, `STOPPED=6` (job-control stop, resumable by SIGCONT).
 
