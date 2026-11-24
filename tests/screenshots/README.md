@@ -14,7 +14,7 @@ BIOS and UEFI images regenerated at 13:53 UTC.  All captures are
 
 | Group | Files | Gate (all PASS) |
 |---|---|---|
-| Browser | `browser-about`, `browser-file`, `browser-scroll`, `browser-tls`, `browser-http`, `browser-shell` | `make test-browser` (also `make test-browser-tls`) |
+| Browser | `browser-about`, `browser-file`, `browser-scroll`, `browser-tls`, `browser-http`, `browser-shell`, `browser-external-css` | `make test-browser` (also `make test-browser-tls`, `make test-browser-css`) |
 | Desktop | `desktop-initial`, `desktop-menu`, `desktop-about`, `desktop-cheatsheet`, `desktop-sysmon`, `desktop-terminal`, `desktop-drag`, `desktop-maximize`, `desktop-snap-left`, `desktop-snap-right`, `desktop-workspace2` | `make test-desktop` |
 | Wayland core | `wayland-client1`, `wayland-client2`, `wayland-subsurface`, `wayland-popup`, `wayland-viewport` | `make test-wayland` |
 | Wayland native | `wayland-native`, `wayland-libwayland` | `make test-wayland-native` |

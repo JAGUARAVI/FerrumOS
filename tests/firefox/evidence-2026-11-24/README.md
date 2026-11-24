@@ -80,6 +80,29 @@ The process still exited 0 and the shell prompt returned.  These AF_UNIX
 ENOTCONN/pipe warnings are a remaining IPC cleanup/debug item, not a
 screenshot failure.
 
+## AF_UNIX peer-close retest
+
+Kernel: main `3d41e1e9` with the AF_UNIX peer-close fix, before the later
+browser-userland rebuild.  The same page command ran on a fresh 2 GiB image:
+
+```sh
+python3 tests/firefox/firefox_test.py --mode bios --stage page --timeout 600 \
+    --log /tmp/firefox-peerclose-page.log --json /tmp/firefox-peerclose-page.json
+```
+
+Result: `RESULT: PASS`, the same 1366x768/13,480-byte PNG and sha256
+`3c99cae9998a695b...`, exit 0, shell returned, NSS 120 roots.  The two old
+`sendmsg ... -> -107` AF_UNIX ENOTCONN warnings and the Chromium pipe warnings
+collapsed to one non-fatal:
+
+```text
+linux: sendmsg FAIL fd=57 data=112 fds=0 ctrl=0x0 -> -32
+```
+
+That is `EPIPE`, the host-Linux peer-close errno.  Transcripts:
+`page-local-epipe.log` and `.json`.  This is still a local fixture screenshot,
+not a window/network/Zen claim.
+
 ## Limits
 
 - BIOS only; QEMU TCG only; no physical hardware.

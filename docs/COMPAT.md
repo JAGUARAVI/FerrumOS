@@ -25,7 +25,7 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless page render | **BIOS guest-proven on the combined page-cache+FFS2 build**: about:blank PASS (exit 0) and local three-colour page PASS (1366x768, 8.6% non-background, exit 0, shell returned, NSS 120); two AF_UNIX ENOTCONN warnings; no window/network | `make test-firefox` (`headless`, `page`) |
+| Firefox headless page render | **BIOS guest-proven on the combined page-cache+FFS2 build**: about:blank PASS (exit 0) and local three-colour page PASS (1366x768, 8.6% non-background, exit 0, shell returned, NSS 120); one non-fatal AF_UNIX EPIPE warning after the peer-close fix; no window/network | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -140,8 +140,10 @@ On the combined page-cache+FFS2 build (`5ca08cfe`) the same page stage passed:
 `RESULT: PASS`, the same 1366x768/13,480-byte page PNG, `linux: pid 2 exited
 (0)`, the shell prompt returned, and the NSS query read 120 roots.  Two
 `linux: sendmsg FAIL ... -> -107` AF_UNIX ENOTCONN/Chromium pipe warnings
-remain in the log but did not block exit.  This is a local fixture screenshot,
-not a window, HTTP/network page or render-parity claim.
+remained in that log; after the peer-close errno fix (`3d41e1e9`) a retest is
+also `RESULT: PASS`, with one non-fatal `sendmsg FAIL ... -> -32` EPIPE line and
+no Chromium pipe warning.  This is a local fixture screenshot, not a window,
+HTTP/network page or render-parity claim.
 
 The pre-page-cache page command then timed out at 1200 s.  Its serial transcript shows
 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms, with

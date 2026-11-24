@@ -49,9 +49,16 @@ red/green/blue 2.75/2.75/2.75%) but did not return: the kernel logged an AF_UNIX
 On the combined page-cache+FFS2 kernel (`5ca08cfe`) the same page stage
 **PASSED**: the same 1366x768/13,480-byte page PNG, shell prompt returned,
 `linux: pid 2 exited (0)`, and the NSS query read 120 roots.  Two AF_UNIX
-`sendmsg` ENOTCONN/Chromium pipe warnings remain in the log but did not block
-exit.  This is a local fixture screenshot, not a window, network page or
-Firefox/Zen parity claim.  Proof artifacts are in `evidence-2026-11-24/`.
+`sendmsg` ENOTCONN/Chromium pipe warnings remained in that log but did not
+block exit.
+
+After the AF_UNIX peer-close errno fix (`3d41e1e9`) the page stage was rerun on
+a fresh 2 GiB image: **RESULT: PASS**, same PNG/sha256, exit 0 and shell
+returned.  The old warnings collapsed to one non-fatal
+`linux: sendmsg FAIL fd=57 data=112 fds=0 ctrl=0x0 -> -32` (EPIPE), and the
+Chromium pipe error is gone.  This is still a local fixture screenshot, not a
+window, network page or Firefox/Zen parity claim.  Proof artifacts are in
+`evidence-2026-11-24/` (`page-local-epipe.log/.json`).
 
 Earlier measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
