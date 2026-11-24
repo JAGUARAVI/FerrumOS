@@ -306,9 +306,15 @@ static void test_openat2(void) {
     CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)), EINVAL,
               "openat2 unknown flag");
     memset(&how, 0, sizeof(how));
-    how.flags = O_PATH;
-    CHECK_ERR(syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how)),
-              EOPNOTSUPP, "openat2 O_PATH unsupported");
+    how.flags = O_PATH | O_DIRECTORY;
+    fd = syscall(SYS_openat2, AT_FDCWD, dir, &how, sizeof(how));
+    if (fd < 0) printf("OPENAT2-O-PATH fd=%ld errno=%d (%s)\n", (long)fd, errno, strerror(errno));
+    CHECK(fd >= 0, "openat2 O_PATH directory");
+    if (fd >= 0) {
+        char c;
+        CHECK_ERR(read(fd, &c, 1), EBADF, "openat2 O_PATH read EBADF");
+        close(fd);
+    }
     memset(&how, 0, sizeof(how));
     how.flags = O_RDONLY;
     how.resolve = 1ULL << 63;
@@ -776,11 +782,54 @@ static void test_epoll_level(void) {
     close(p[1]);
 }
 
+/* O_PATH: path-only descriptors used by container/toolkit code. */
+static void test_open_path(void) {
+    const char *file = "/tmp/o-path-probe";
+    unlink(file);
+    if (write_text(file, "path-only") != 0) {
+        fail("O_PATH setup");
+        return;
+    }
+
+    int fd = open(file, O_PATH | O_CLOEXEC);
+    CHECK(fd >= 0, "O_PATH regular file open");
+    if (fd >= 0) {
+        struct stat st;
+        char c;
+        CHECK(fstat(fd, &st) == 0 && S_ISREG(st.st_mode),
+              "O_PATH regular fstat");
+        CHECK_ERR(read(fd, &c, 1), EBADF, "O_PATH regular read EBADF");
+        CHECK_ERR(write(fd, "x", 1), EBADF, "O_PATH regular write EBADF");
+        CHECK_ERR(fchmod(fd, 0600), EBADF, "O_PATH fchmod EBADF");
+        close(fd);
+    }
+
+    int dfd = open("/tmp", O_PATH | O_DIRECTORY);
+    CHECK(dfd >= 0, "O_PATH directory open");
+    if (dfd >= 0) {
+        struct stat st;
+        CHECK(fstat(dfd, &st) == 0 && S_ISDIR(st.st_mode),
+              "O_PATH directory fstat");
+        int f = openat(dfd, "o-path-probe", O_RDONLY);
+        CHECK(f >= 0, "O_PATH dirfd openat");
+        if (f >= 0) {
+            char buf[16] = {0};
+            CHECK(read(f, buf, sizeof(buf)) == 9 &&
+                      memcmp(buf, "path-only", 9) == 0,
+                  "O_PATH dirfd openat read");
+            close(f);
+        }
+        close(dfd);
+    }
+    unlink(file);
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("MODERN-PROBE start\n");
     test_signalfd();
     test_openat2();
+    test_open_path();
     test_clone3();
     test_clone3_pidfd();
     test_pidfd_getfd();

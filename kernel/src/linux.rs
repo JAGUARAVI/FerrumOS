@@ -1897,11 +1897,16 @@ unsafe fn write_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usiz
 }
 
 unsafe fn write_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
-    if len == 0 {
-        return 0;
-    }
     let open = fdtable::acquire(fd_table_peek(), fd);
     if !open.is_null() {
+        if (*open).flags & fdtable::O_PATH != 0 {
+            fdtable::open_put(open);
+            return EBADF as i64;
+        }
+        if len == 0 {
+            fdtable::open_put(open);
+            return 0;
+        }
         let ret = match (*open).kind {
             crate::pipe::FD_FILE => write_file_open(open, pml4, ptr, len),
             crate::pipe::FD_DEV => dev_write(open, pml4, ptr, len),
@@ -2235,12 +2240,17 @@ unsafe fn read_sysfs_open(
 }
 
 unsafe fn read_fd(fd: i32, pml4: u64, ptr: u64, len: usize) -> i64 {
-    if len == 0 {
-        return 0;
-    }
     let table = fd_table_peek();
     let open = fdtable::acquire(table, fd);
     if !open.is_null() {
+        if (*open).flags & fdtable::O_PATH != 0 {
+            fdtable::open_put(open);
+            return EBADF as i64;
+        }
+        if len == 0 {
+            fdtable::open_put(open);
+            return 0;
+        }
         let ret = match (*open).kind {
             crate::pipe::FD_FILE => read_file_open(open, pml4, ptr, len, None),
             crate::procfs::FD_PROCFS => read_proc_open(open, pml4, ptr, len, None),
@@ -2361,6 +2371,10 @@ fn sys_pread64(r: &LinuxRegs) -> i64 {
     if open.is_null() {
         return EBADF as i64;
     }
+    if unsafe { (*open).flags } & fdtable::O_PATH != 0 {
+        unsafe { fdtable::open_put(open) };
+        return EBADF as i64;
+    }
     let kind = unsafe { (*open).kind };
     let ret = if kind == crate::pipe::FD_MEMFD {
         let len = (r.rdx as usize).min(64 * 1024);
@@ -2405,6 +2419,10 @@ fn sys_pwrite64(r: &LinuxRegs) -> i64 {
     let fd = r.rdi as i32;
     let open = unsafe { fdtable::acquire(fd_table_peek(), fd) };
     if open.is_null() {
+        return EBADF as i64;
+    }
+    if unsafe { (*open).flags } & fdtable::O_PATH != 0 {
+        unsafe { fdtable::open_put(open) };
         return EBADF as i64;
     }
     let ret = unsafe {
@@ -3351,6 +3369,9 @@ fn sys_mmap_inner(r: &LinuxRegs) -> i64 {
             let guard = OpenRef(open);
             match (*open).kind {
                 crate::pipe::FD_FILE => {
+                    if (*open).flags & fdtable::O_PATH != 0 {
+                        return EBADF as i64;
+                    }
                     if !fdtable::file_node_valid(open) {
                         return ESTALE as i64;
                     }
@@ -4344,6 +4365,9 @@ unsafe fn write_sysfs_statx(
 }
 
 const O_CREAT: u64 = 0x40;
+const O_PATH: u64 = 0x200000;
+const O_TMPFILE: u64 = 0x410000;
+const O_DIRECT: u64 = 0x4000;
 const O_EXCL: u64 = 0x80;
 const O_TRUNC: u64 = 0x200;
 const O_APPEND: u64 = 0x400;
@@ -4389,7 +4413,11 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     };
     // Pseudo-terminals are not VFS nodes: allocate a PTY on /dev/ptmx and
     // return its slave for /dev/pts/N.
-    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let status = (flags as u32)
+        & (fdtable::O_ACCMODE
+            | O_APPEND as u32
+            | O_NONBLOCK as u32
+            | fdtable::O_PATH);
     let ce = flags & O_CLOEXEC != 0;
     if path == "/dev/shm" || path.starts_with("/dev/shm/") {
         unsafe { let _ = crate::vfs::mkdir_p("/dev/shm"); }
@@ -4444,7 +4472,7 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     let idx = if flags & O_NOFOLLOW != 0 {
         match unsafe { crate::vfs::lookup_nofollow_result(path) } {
             Ok(i) => {
-                if crate::vfs::is_symlink(i) {
+                if crate::vfs::is_symlink(i) && flags & O_PATH == 0 {
                     return ELOOP as i64;
                 }
                 i
@@ -4540,27 +4568,33 @@ unsafe fn do_open(pml4: u64, dirfd: i32, path_ptr: u64, flags: u64, mode: u64) -
     if crate::vfs::is_dir(idx) && flags & O_DIRECTORY == 0 && flags & 0x3 != 0 {
         return EISDIR as i64;
     }
-    let mut want = match flags & 0x3 {
-        0 => crate::vfs::MAY_READ,
-        1 => crate::vfs::MAY_WRITE,
-        _ => crate::vfs::MAY_READ | crate::vfs::MAY_WRITE,
-    };
-    if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
-        want |= crate::vfs::MAY_WRITE;
-    }
-    if let Err(e) = crate::vfs::check_node_access(idx, want) {
-        return crate::mount::errno(e);
-    }
-    if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
-        if let Err(e) = unsafe { crate::vfs::write_node_result(idx, &[]) } {
+    if flags & O_PATH == 0 {
+        let mut want = match flags & 0x3 {
+            0 => crate::vfs::MAY_READ,
+            1 => crate::vfs::MAY_WRITE,
+            _ => crate::vfs::MAY_READ | crate::vfs::MAY_WRITE,
+        };
+        if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
+            want |= crate::vfs::MAY_WRITE;
+        }
+        if let Err(e) = crate::vfs::check_node_access(idx, want) {
             return crate::mount::errno(e);
+        }
+        if flags & O_TRUNC != 0 && !crate::vfs::is_dir(idx) {
+            if let Err(e) = unsafe { crate::vfs::write_node_result(idx, &[]) } {
+                return crate::mount::errno(e);
+            }
         }
     }
     let table = fd_table();
     if table.is_null() {
         return ENOMEM as i64;
     }
-    let status = (flags as u32) & (fdtable::O_ACCMODE | O_APPEND as u32 | O_NONBLOCK as u32);
+    let status = (flags as u32)
+        & (fdtable::O_ACCMODE
+            | O_APPEND as u32
+            | O_NONBLOCK as u32
+            | fdtable::O_PATH);
     let open = fdtable::open_new(crate::pipe::FD_FILE, 0, idx, status);
     if open.is_null() {
         return ENOMEM as i64;
@@ -4605,8 +4639,6 @@ fn sys_openat2(r: &LinuxRegs) -> i64 {
     const O_NOATIME: u64 = 0x40000;
     const O_SYNC: u64 = 0x101000;
     const O_DIRECT: u64 = 0x4000;
-    const O_PATH: u64 = 0x200000;
-    const O_TMPFILE: u64 = 0x410000;
     const RESOLVE_NO_XDEV: u64 = 0x01;
     const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
@@ -4662,8 +4694,9 @@ fn sys_openat2(r: &LinuxRegs) -> i64 {
         | O_NOFOLLOW
         | O_NOATIME
         | O_CLOEXEC
-        | O_SYNC;
-    let unsupported = flags & (O_PATH | O_TMPFILE | O_DIRECT);
+        | O_SYNC
+        | O_PATH;
+    let unsupported = flags & (O_TMPFILE | O_DIRECT);
     let unknown = flags & !(allowed | O_PATH | O_TMPFILE | O_DIRECT);
     if unknown != 0 {
         return EINVAL as i64;
@@ -6694,8 +6727,11 @@ fn sys_fchmod(r: &LinuxRegs) -> i64 {
     let ret = unsafe {
         let kind = (*open).kind;
         let node = (*open).node;
+        let is_path = (*open).flags & fdtable::O_PATH != 0;
         fdtable::open_put(open);
-        if kind != crate::pipe::FD_FILE {
+        if is_path {
+            EBADF as i64
+        } else if kind != crate::pipe::FD_FILE {
             // Pipes, sockets and the console accept a mode update as a no-op.
             0
         } else {
@@ -6829,8 +6865,11 @@ fn sys_fchown(r: &LinuxRegs) -> i64 {
     let ret = unsafe {
         let kind = (*open).kind;
         let node = (*open).node;
+        let is_path = (*open).flags & fdtable::O_PATH != 0;
         fdtable::open_put(open);
-        if kind != crate::pipe::FD_FILE {
+        if is_path {
+            EBADF as i64
+        } else if kind != crate::pipe::FD_FILE {
             0
         } else {
             match crate::vfs::chown_node(node, opt_id(r.rsi), opt_id(r.rdx)) {
