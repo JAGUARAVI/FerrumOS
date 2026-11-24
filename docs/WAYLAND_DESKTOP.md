@@ -254,9 +254,24 @@ focus-follows-mouse.
 `(0,0)`, send `xdg_toplevel.configure(output_w, output_h, [state])` followed
 by `xdg_surface.configure(serial)`, and redraw.  The unset counterpart
 restores the saved position and sends `configure(0, 0, [])`.  There is no
-server-side titlebar, decoration geometry, tiling or edge resize.  The client
-must ack and resize its shm buffer; the desktop toolkit does so and is tested
-through `Meta+M`.
+server-side titlebar, decoration geometry, drag-to-edge tiling or edge resize.
+The client must ack and resize its shm buffer; the desktop toolkit does so and
+is tested through `Meta+M`.
+
+### Keyboard snapping
+
+On the focused mapped xdg_toplevel the compositor consumes only
+`Super+Left`, `Super+Right`, `Super+Up` and `Super+Down`.  It keeps one saved
+floating rectangle and a snap state per toplevel.  Left/Right move the
+surface to `(0,0)`/`(output_w/2,0)` and configure `output_w/2 x output_h`
+with no maximized state.  Up moves to `(0,0)` and configures the full output
+with `XDG_STATE_MAXIMIZED`.  Down restores the saved position and size with
+no states.  The saved rectangle survives Left/Right/Up transitions, so Down
+returns to the pre-snap floating window.  `xdg_toplevel.move` (and a client
+`resize` request) clears the snap state.  Non-arrow keys and all other Super
+chords are still forwarded to the focused client; both the consumed arrow
+press and its matching release are swallowed.  There is no drag-to-edge
+snap, multi-output placement or compositor workspace protocol.
 
 ### Unmap and stale pixels
 
