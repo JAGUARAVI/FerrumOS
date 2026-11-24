@@ -47,6 +47,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -78,30 +79,58 @@ def connect_unix(path: str, timeout: float) -> socket.socket:
 
 
 class Serial:
+    """Serial console with a continuous drain thread.
+
+    QEMU's chardev drops bytes when the Unix-socket peer stops reading, and
+    the pixel tests spend seconds inside QMP screendumps.  A reader thread
+    keeps the socket empty so a compositor/client log cannot lose bytes while
+    the test is looking at the framebuffer.  `all` is the complete received
+    stream; `buf` is the not-yet-consumed suffix.
+    """
+
     def __init__(self, sock):
         self.sock = sock
         self.sock.setblocking(False)
         self.buf = b""
         self.all = bytearray()
+        self.lock = threading.Lock()
+        self.closed = False
+        self.reader = threading.Thread(target=self._drain, daemon=True)
+        self.reader.start()
+
+    def _drain(self) -> None:
+        while not self.closed:
+            try:
+                r, _, _ = select.select([self.sock], [], [], 0.2)
+            except (OSError, ValueError):
+                return
+            if not r:
+                continue
+            try:
+                chunk = self.sock.recv(65536)
+            except BlockingIOError:
+                continue
+            except OSError:
+                return
+            if not chunk:
+                return
+            with self.lock:
+                self.buf += chunk
+                self.all += chunk
 
     def read_until(self, needle: bytes, timeout=120.0) -> bytes:
         end = time.time() + timeout
         while time.time() < end:
-            idx = self.buf.find(needle)
-            if idx >= 0:
-                out = self.buf[: idx + len(needle)]
-                self.buf = self.buf[idx + len(needle):]
-                self.all += out
-                return out
-            r, _, _ = select.select([self.sock], [], [], 0.2)
-            if r:
-                chunk = self.sock.recv(65536)
-                if not chunk:
-                    break
-                self.buf += chunk
-        out = self.buf
-        self.buf = b""
-        self.all += out
+            with self.lock:
+                idx = self.buf.find(needle)
+                if idx >= 0:
+                    out = self.buf[: idx + len(needle)]
+                    self.buf = self.buf[idx + len(needle):]
+                    return out
+            time.sleep(0.01)
+        with self.lock:
+            out = self.buf
+            self.buf = b""
         return out
 
     def send(self, text: str):
