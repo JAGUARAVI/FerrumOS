@@ -73,7 +73,7 @@ client of the native compositor, not a framebuffer mock.*
   GDT/IDT/TSS, LAPIC/APIC timers and IPIs in SMP mode, 8259 PIC + PIT on one CPU.
 * Runs **ring-3 ELF programs** loaded from an embedded initrd, with system
   calls over `int 0x80`, a per-process address space, `brk`/`mmap` and pipes.
-* Mounts a **persistent FFS2** over ATA PIO at `/disk`; files written there
+* Mounts a **persistent FFS2** over ATA bus-master DMA (with PIO fallback) at `/disk`; files written there
   survive reboot (`make test-fs`). ATA, PCI, e1000, PS/2 and the framebuffer
   drivers are all Rust.
 * Has a working **IPv4 stack**: ARP, ICMP, UDP, DNS A, TCP client and socket
@@ -107,7 +107,7 @@ client of the native compositor, not a framebuffer mock.*
   resize/maximize, keyboard and close are QMP-tested by `make test-desktop`;
   it is not GTK/Qt, GNOME/KDE, X11 or a GPU compositor.
 * Has a **shell** with history, a **serial console** and a **framebuffer
-  console** (built-in 8x16 font), PS/2 keyboard and mouse, RTC, and ACPI
+  console** (Spleen 8x16 CP437 font), PS/2 keyboard and mouse, RTC, and ACPI
   poweroff/reset.
 * Carries **microbenchmarks** and a `selftest` that exercises exceptions,
   the allocator, the VFS, the timer, ring-3 loading and task kill/reap.
@@ -173,12 +173,12 @@ sync
 | GDT/TSS/IDT, exceptions, IRQs, PIC remap, PIT 1000 Hz | working |
 | Preemptive scheduler, 32 priorities, O(1) selection | working |
 | Kernel threads + ring-3 user tasks, `fork`-less spawn/wait/kill | working |
-| Native syscalls (`int 0x80`), numbers 0–79 (66 retired) | working — sockets 33–38, mounts 39–41, rename 42, clipboard 43–44, file metadata 45–53, shell/exec 54–57, ioctl/PTY/session/wait 58–67, AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/poll 68–76, vDSO clock/readv/writev 77–79 |
-| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals, anonymous demand paging + COW fork, epoll LT/ET/one-shot, signalfd/openat2/clone3/pidfd_getfd, strict seccomp, AF_INET TCP/UDP + `AF_INET6` SLAAC/NDP/external TCP, high mmap, ld.so; Firefox `--version` runs |
+| Native syscalls (`int 0x80`), numbers 0–82 (66 retired) | working — sockets 33–38, mounts 39–41, rename 42, clipboard 43–44, file metadata 45–53, shell/exec 54–57, ioctl/PTY/session/wait 58–67, AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/poll 68–76, vDSO v3 clock/readv/writev 77–79, registered poll sets 80–82 |
+| Linux x86_64 ABI (`syscall`/`sysret`, private low PML4) | working — static/dynamic/PIE ET_EXEC, fork/exec/wait4/signals, anonymous demand paging + COW fork, bounded ASLR M1, epoll LT/ET/one-shot, signalfd/openat2/clone3/pidfd_getfd, strict seccomp, AF_INET TCP/UDP and IPv6 loopback (`AF_INET6`), high mmap, ld.so; Firefox `--version` runs |
 | Native ELF64 static loader (`ET_EXEC` only) | working |
 | VFS: initrd (read-only) + writable `/tmp` + persistent `/disk` | working |
 | Anonymous pipes, fd plumbing to children | working |
-| Framebuffer console with ANSI subset + 8x16 font | working |
+| Framebuffer console with ANSI subset + Spleen 8x16 CP437 font | working |
 | Serial console (COM1), serial input | working |
 | PS/2 keyboard (set 1) + PS/2 mouse + virtio-tablet absolute pointer | working |
 | RTC (CMOS), ACPI S5 poweroff, reset | working |
@@ -197,14 +197,14 @@ sync
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 `::1` ICMPv6/UDP/TCP + Linux `AF_INET6` loopback, no external IPv6 |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
-| Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet (gfxtest spawn EOPNOTSUPP, storage completion, no guest NSS open); Zen not run |
+| Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet. The latest trace stalls in ATA PIO (`ata::insw`) after Firefox starts; no EOPNOTSUPP was observed. ATA DMA is merged for the retest, guest NSS open is still unproven, and Zen has not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
 | Signals/epoll / desktop IPC | signals, epoll LT/ET/one-shot working; native Wayland compositor + desktop shell working; D-Bus M1 broker/client and GTK3/GTK4 demo windows pass on the shipped compositor; X11/WebKit/EGL no |
 | Audio | Intel HDA playback M1 (`/dev/audio`, WAV-captured tone); no ALSA/Pulse/mic/mixer/hotplug |
 | Package/userland tools | native local `.fpkg` install/list/remove; `id`/`whoami`/`df`/`free`/`ps`/`ifconfig`/`mount`/`wc`/`head`/`grep` and more |
-| ASLR, KPTI, swap | no |
+| ASLR, KPTI, swap | bounded Linux ASLR M1; KPTI and swap are not implemented |
 | Secure Boot signed images | no |
 
 ## Architecture at a glance
@@ -259,7 +259,7 @@ kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000
   src/ffs2.rs ffs2_rw/ ata.rs diskfs.rs  persistent FFS2 filesystem
   src/e1000.rs net.rs pci.rs         networking
   src/linux.rs linux_abi/            native Linux ABI layer
-  src/console.rs font.rs serial.rs keyboard.rs mouse.rs input.rs
+  src/console.rs font.rs (Spleen 8x16 CP437) serial.rs keyboard.rs mouse.rs input.rs
   src/acpi.rs pit.rs pic.rs rtc.rs gdt.rs idt.rs cpu.rs
   src/shell.rs bench.rs
   linker.ld           0x1000000, 512 KiB boot stack, 64 MiB bound
@@ -279,7 +279,7 @@ tools/                build and test tooling (Python 3 + shell)
   mkdisk.py           hybrid MBR + ESP image
   test_qemu.py        serial test harness (BIOS/UEFI, screenshots)
   verify_image.sh     static image-layout checker
-  font2rs.py          generate kernel/src/font.rs from a PSF font
+  font2rs.py          generate kernel/src/font.rs from a PSF/BDF font
 tests/cases.txt       serial test cases consumed by tools/test_qemu.py
 docs/                 ABI and design documents (this set)
 Makefile              everything above, wired together
@@ -457,7 +457,7 @@ These are real and verified against the code; do not assume otherwise.
   register mode, NUMA, CPU hotplug, load balancing/parking pool or
   Linux-task SMP, and no physical-hardware AP-boot claim. `make test-smp`.
 * **Persistence is one 384 MiB FerrumFS2 partition by default.** The Rust
-  ATA PIO driver reads the type-0x99 MBR partition and auto-mounts it at
+  ATA bus-master DMA driver (PIO fallback) reads the type-0x99 MBR partition and auto-mounts it at
   `/disk`. FerrumFS2 uses 4 KiB blocks, `u64` file sizes and extents; the VFS
   no longer imposes a 256 MiB per-file cap, so a file is bounded by free space
   and the bounded writer metadata caps. `make test-largefile` writes and
@@ -564,18 +564,22 @@ These are real and verified against the code; do not assume otherwise.
 * **Read-only `/proc` M1.** Live `meminfo`/`cpuinfo`/`stat`/`uptime`/
   `loadavg`/`mounts` plus per-pid `status`/`stat`/`statm`/`maps`/`limits`
   and `self/fd` links are synthesized per open; see `docs/PROCFS.md`.
-* **No ASLR, no swap.** Native mappings are eager; Linux anonymous private
-  mappings are demand-paged, `fork` is copy-on-write and mounted-file maps use
-  a bounded 32 MiB page cache (see `docs/DEMAND_PAGING.md`,
-  `docs/PAGE_CACHE.md`). There is no swap or reclaim-to-disk, and the ELF
-  loader is still eager.
+* **Bounded ASLR M1; no KPTI or swap.** Linux exec randomizes the stack,
+  high-mmap cursor, PIE/ET_DYN load bias and ld.so base within the existing
+  low-window/high-arena invariants; `ADDR_NO_RANDOMIZE` restores deterministic
+  layouts (see `docs/ASLR.md`). Native mappings are eager; Linux anonymous
+  private mappings are demand-paged, `fork` is copy-on-write and mounted-file
+  maps use a bounded 32 MiB page cache (see `docs/DEMAND_PAGING.md`,
+  `docs/PAGE_CACHE.md`). There is no KPTI, swap or reclaim-to-disk, and the
+  ELF loader is still eager.
 * **Secure Boot must be off.** The images are unsigned.
 * **The native desktop is an M1, not GNOME/KDE.** The legacy `gui` and the
   native Wayland shell move, focus, raise, resize, maximize and close windows;
   the native shell has no UEFI gate yet. Clipboard/data-device, drag-and-drop,
   IME, accessibility, layer-shell/xdg-decoration, subsurfaces/popups, toolkit
-  clients, X11/XWayland and GPU/EGL are absent. Text is ASCII only (the 8x16
-  font has no non-Latin glyphs).
+  clients, X11/XWayland and GPU/EGL are absent. Native text uses Spleen 8x16
+  CP437 (no CJK/shaping); GTK/Firefox use the staged DejaVu/Noto/Droid system
+  collection with a CJK fallback.
 * **BIOS path falls back to VGA text** if VBE mode setting fails; screenshots
   still work but colours and font come from the VGA text mode.
 * **No real hardware testing claims beyond the BIOS/UEFI boot paths.** See
@@ -586,15 +590,12 @@ These are real and verified against the code; do not assume otherwise.
 Project text, build tooling and the UEFI loader are MIT-licensed; see
 [LICENSE](LICENSE).
 
-**The kernel and the desktop link a GPL-2.0-or-later console font.**
-`kernel/src/font.rs` is generated by `tools/font2rs.py` from
-`default8x16.psfu`, the default 8x16 VGA console font shipped with `kbd`,
-which is distributed under **GPL-2.0-or-later**. Because that data is compiled
-into the kernel binary — and the desktop embeds the same file — **the combined
-kernel binary and `/bin/desktop` are distributed under GPL-2.0-or-later**, not
-MIT. The MIT grant covers the original FerrumOS source; it cannot relicense
-the font data. If you need permissively licensed binaries, replace the font
-source and regenerate `kernel/src/font.rs`.
+**Fonts are permissively licensed.** `kernel/src/font.rs` is generated from
+Spleen 8x16 IBM CP437 (BSD-2-Clause). The scalable system collection under
+`system/fonts/` uses DejaVu, Noto and Droid Sans Fallback under their own
+permissive notices, copied into `system/fonts/licenses/`. None of the fonts
+imposes GPL on the kernel or `/bin/desktop`; the old GPL `default8x16` table
+is gone.
 
 The UEFI loader (`boot/uefi/`) contains no third-party code: the protocol
 definitions in `efi.h` were written for this project from the UEFI
