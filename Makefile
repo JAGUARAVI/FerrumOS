@@ -119,7 +119,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute \
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
 
 # ---- primary targets -----------------------------------------------------
@@ -485,7 +485,7 @@ test-native-linux: $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
 	@set -eu; python3 tests/exec/native_linux_test.py
 
 test-drm: $(BIOS_IMG) hostfs
-	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, QMP screendump)"
+	@echo "== DRM/KMS M1 test (q35, virtio-gpu-pci, master/auth, planes, QMP)"
 	@set -eu; python3 tests/drm/drm_test.py
 
 # GPU M1: raw feature/capset probe, software GBM-like GEM allocator, and a
@@ -765,6 +765,28 @@ test-firefox:
 	@echo "== real Firefox 160.0.1 through the Linux ABI (BIOS + UEFI, TCG)"
 	@set -eu; python3 tests/firefox/firefox_test.py --mode both --stage all \
 	    --image "$${FIREFOX_IMAGE:-}" --timeout "$${FIREFOX_TIMEOUT:-900}"
+
+# First non-headless Firefox window milestone: the real Firefox 160.0.1
+# binary, launched through /disk/bin/moz-launch (so the kernel's
+# firefox_env()/MOZ_HEADLESS=1 does not match), connects to the shipped
+# Wayland compositor and maps an xdg_toplevel.  PASS requires serial
+# WAYLAND-* markers, no headless banner/X11 fallback/shm failure, and QMP
+# scanout pixels inside the mapped rectangle.  It is a blank-toplevel proof,
+# not a page/network/input/GPU or desktop-parity claim.  BIOS-only in M1.
+test-firefox-window: $(KERNEL_BIN) $(STAGE1) $(STAGE2) $(WAYLAND_ELF) $(HOSTFS_BIN) ffs2-tools
+	@if [ ! -x compat/firefox/cache/firefox/firefox-bin ]; then \
+	    echo "== Firefox Wayland window (Linux ABI): SKIP"; \
+	    echo "   no cached bundle at compat/firefox/cache/firefox"; \
+	    echo "   run: compat/firefox/fetch.sh"; \
+	    echo "   then: python3 compat/firefox/stage-libs.py"; \
+	    exit 2; \
+	fi
+	@echo "== Firefox 160.0.1 non-headless Wayland window (q35, TCG, QMP)"
+	@set -eu; QEMU_SLOTS=1 python3 tests/firefox/firefox_test.py \
+	    --mode bios --stage window \
+	    --timeout "$${FIREFOX_WINDOW_TIMEOUT:-1800}" \
+	    --window-image "$${FIREFOX_WINDOW_IMAGE:-build/firefox-window-bios.img}" \
+	    --evidence-dir "$${FIREFOX_WINDOW_EVIDENCE:-}"
 
 # Experimental, not part of the OS image: a pinned upstream Blitz build that
 # parses local HTML, resolves CSS with Stylo, lays out with Taffy/Parley and
@@ -1048,7 +1070,7 @@ help:
 	@echo "  make test-nativepty native PTY/termios/job control (BIOS+UEFI)"
 	@echo "  make test-dash-job interactive dash job control through a PTY"
 	@echo "  make test-evdev    /dev devtmpfs + Linux evdev input (QMP)"
-	@echo "  make test-drm      virtio-gpu KMS M1: card0, dumb mmap, screendump"
+	@echo "  make test-drm      virtio-gpu KMS M1: master/auth, caps, planes, screendump"
 	@echo "  make test-gpu      GPU M1: feature/capset probe, GEM, virgl 3D clear/readback"
 	@echo "  make test-audio    Intel HDA mixer: 3 clients, ioctls + QEMU WAV capture"
 	@echo "  make test-dbus     native D-Bus M1 broker/CLI/service/selftest (BIOS/UEFI)"

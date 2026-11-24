@@ -1,0 +1,49 @@
+# make test-drm: focused primary-node master/auth transcript (BIOS, q35, virtio-gpu-pci, TCG)
+# worktree drm-master @ 546b6046 + changes; QEMU_SLOTS=1
+
+linux /disk/bin/drmauthprobe
+linux: build_stack enter argc=1 envc=0 argv0_len=22
+linux: build_stack exit sp=0x7fffebddad30
+linux: pid 2 started (/disk/bin/drmauthprobe)
+DRM-MASTER-NODES-OK card0 x3 renderD128
+DRM-MASTER-RENDER node 226:128
+DRM-MASTER-RENDER-OK master/auth/planes/props/KMS=EACCES
+DRM-MASTER-CAPS-OK honest zero/one values; atomic=EOPNOTSUPP
+DRM-MASTER-UNIQUE len=17
+DRM-MASTER-UNIQUE-OK pci:0000:00:01.0
+DRM-MASTER-MAGIC-OK a=4d520001 b=4d520002 c=4d520003
+DRM-MASTER-AUTH-OK exclusive, auth success, drop releases
+DRM-MASTER-GATE-OK EACCES for non-master, allowed after drop
+DRM-MASTER-PLANE-OK id=0x30000001 formats=XRGB8888
+DRM-MASTER-PROPERTY-OK type=Primary immutable enum
+DRM-MASTER-OBJPROPS-OK plane type property; no blobs
+DRM-MASTER-CHILD-OK conflict EACCES
+DRM-MASTER-CHILD-CONFLICT-OK
+DRM-MASTER-CHILD-OK acquired
+DRM-MASTER-CHILD-DEATH-OK
+DRM-MASTER-LIFETIME-OK close and process death release master
+DRM-MASTER-OK master/auth/caps/planes/properties/lifetime
+linux: pid 2 exited (0)
+
+# make test-drm result
+DRM/KMS M1 test
+  PASS /dev/dri/card0 exists with virtio-gpu-pci (char 226:0)
+  PASS DRM_IOCTL_VERSION / GET_CAP(DUMB_BUFFER) / unknown cap EINVAL
+  PASS GET_CAP honest zero for vblank/atomic/modifier/timeline caps
+  PASS GET_UNIQUE bounded copy and short-buffer length reporting
+  PASS GET_MAGIC distinct per open; AUTH_MAGIC master-only and real
+  PASS SET_MASTER exclusive; conflict EACCES; DROP_MASTER EINVAL
+  PASS master released on close and on process death (fork child)
+  PASS non-master DIRTYFB/SETCRTC/PAGE_FLIP EACCES while master held
+  PASS render node master/auth/KMS/planes/properties EACCES
+  PASS SET_CLIENT_CAP UNIVERSAL_PLANES; ATOMIC/STEREO/ASPECT EOPNOTSUPP
+  PASS GETPLANERESOURCES/GETPLANE one XRGB8888 primary plane
+  PASS GETPROPERTY/OBJ_GETPROPERTIES immutable plane type; no blobs
+  PASS MODE_GETRESOURCES / GETCONNECTOR / GETCRTC / GETENCODER
+  PASS CREATE_DUMB rejects flags/bpp/zero/oversized with EINVAL
+  PASS MAP_DUMB offset, MAP_SHARED mmap, paint, SETCRTC + DIRTYFB
+  PASS QMP screendump matches the four quadrants and centre marker
+  PASS PAGE_FLIP flags=EVENT rejected; synchronous flip accepted
+  PASS DESTROY_DUMB and second destroy ENOENT
+  PASS no virtio-gpu: card0 ENOENT and VBE console still renders
+  RESULT: PASS

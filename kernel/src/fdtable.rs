@@ -138,6 +138,8 @@ pub struct OpenFile {
     pub node_gen: u32,
     /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
     pub flags: u32,
+    /// Stream offset, evdev sequence cursor or DRM per-open client token.
+    /// Shared by dup/fork like a POSIX open file description.
     pub offset: u64,
     /// Adaptive readahead state, shared by dup/fork like the offset.
     pub ra: RaState,
@@ -230,6 +232,12 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
     if p.is_null() {
         return ptr::null_mut();
     }
+    // DRM nodes get a per-open client token here; the token lives in
+    // `offset` so dup/fork share it and the last close releases it.
+    let Some(desc_offset) = crate::devfs::open_desc(kind, pipe_id) else {
+        heap::kfree(p as *mut u8);
+        return ptr::null_mut();
+    };
     ptr::write(
         p,
         OpenFile {
@@ -251,7 +259,7 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
                 0
             },
             flags,
-            offset: 0,
+            offset: desc_offset,
             ra: RaState::new(),
         },
     );
@@ -317,11 +325,13 @@ pub unsafe fn open_put(open: *mut OpenFile) {
         let kind = (*open).kind;
         let id = (*open).pipe;
         let node = (*open).node;
+        let desc_offset = (*open).offset;
         (*open).magic = 0;
         crate::locks::release_open(open as usize as u64);
         if kind == pipe::FD_FILE {
             crate::vfs::release_ref(node);
         }
+        crate::devfs::release_desc(kind, id, desc_offset);
         release_kind(kind, id);
         heap::kfree(open as *mut u8);
     }

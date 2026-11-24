@@ -22,13 +22,26 @@
 //! cross-device PRIME, no dma-fence attached to rendering, no syncobj fd or
 //! timeline, and no GBM/EGL/GLES/Vulkan.
 //!
+//! The primary node also carries bounded DRM master/auth client state:
+//! `GET_UNIQUE`, `GET_MAGIC`, `AUTH_MAGIC`, `SET_MASTER` and `DROP_MASTER`
+//! use Linux UAPI structs and errno.  State is attached to the open file
+//! description, so it is shared by dup/fork and released when the last
+//! descriptor closes or the process dies.  One client can be master at a
+//! time; legacy modeset ioctls are allowed when no client holds master (the
+//! in-tree compositor predates master acquisition) but are `EACCES` for
+//! every other client once a master exists.  `SET_CLIENT_CAP` and `GET_CAP`
+//! report a real bounded surface: universal planes and one immutable primary
+//! plane property are exposed, while atomic, vblank timestamps, vblank CRTC
+//! IDs, modifiers, async flips and stereo/aspect-ratio caps stay absent.
+//!
 //! Deliberate limits: no libgbm/EGL/GLES/Vulkan/wgpu, no cross-device dmabuf,
 //! no dma-fence or syncobj timeline/fd, no shaders or draw calls,
-//! no GPU compute, no direct 3D scanout, no DRM master/auth/lease, no hotplug,
-//! no cursor plane, no multiple CRTCs, no vblank events, no demand paging and
-//! no compositor integration.  A dumb-buffer handle doubles as the KMS
-//! framebuffer id because there is no ADD_FB object layer yet.  The driver is
-//! polled (no MSI/MSI-X) and uses the kernel identity map only for DMA memory.
+//! no GPU compute, no direct 3D scanout, no atomic commit, no ADD_FB/GETFB,
+//! no lease, no hotplug, no cursor plane, no multiple CRTCs, no vblank/event
+//! delivery, no demand paging and no compositor integration.  A dumb-buffer
+//! handle doubles as the KMS framebuffer id because there is no ADD_FB object
+//! layer yet.  The driver is polled (no MSI/MSI-X) and uses the kernel identity
+//! map only for DMA memory.
 //!
 //! Safety rules:
 //! * all user pointers go through the checked Linux copy helpers;
@@ -58,7 +71,7 @@ use crate::pmm;
 use crate::sync::IrqSpinLock;
 use crate::vmm;
 use core::ptr;
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 const VIRTIO_GPU_MODERN: u16 = 0x1050;
@@ -170,8 +183,14 @@ const VIRTIO_GPU_FORMAT_XRGB8888: u32 = 2;
 
 const DRM_IOCTL_BASE: u8 = b'd';
 const DRM_IOCTL_VERSION: u8 = 0x00;
+const DRM_IOCTL_GET_UNIQUE: u8 = 0x01;
+const DRM_IOCTL_GET_MAGIC: u8 = 0x02;
 const DRM_IOCTL_GEM_CLOSE: u8 = 0x09;
 const DRM_IOCTL_GET_CAP: u8 = 0x0c;
+const DRM_IOCTL_SET_CLIENT_CAP: u8 = 0x0d;
+const DRM_IOCTL_AUTH_MAGIC: u8 = 0x11;
+const DRM_IOCTL_SET_MASTER: u8 = 0x1e;
+const DRM_IOCTL_DROP_MASTER: u8 = 0x1f;
 const DRM_IOCTL_PRIME_HANDLE_TO_FD: u8 = 0x2d;
 const DRM_IOCTL_PRIME_FD_TO_HANDLE: u8 = 0x2e;
 const DRM_IOCTL_MODE_GETRESOURCES: u8 = 0xa0;
@@ -179,11 +198,16 @@ const DRM_IOCTL_MODE_GETCRTC: u8 = 0xa1;
 const DRM_IOCTL_MODE_SETCRTC: u8 = 0xa2;
 const DRM_IOCTL_MODE_GETENCODER: u8 = 0xa6;
 const DRM_IOCTL_MODE_GETCONNECTOR: u8 = 0xa7;
+const DRM_IOCTL_MODE_GETPROPERTY: u8 = 0xaa;
+const DRM_IOCTL_MODE_GETPROPBLOB: u8 = 0xac;
 const DRM_IOCTL_MODE_PAGE_FLIP: u8 = 0xb0;
 const DRM_IOCTL_MODE_DIRTYFB: u8 = 0xb1;
 const DRM_IOCTL_MODE_CREATE_DUMB: u8 = 0xb2;
 const DRM_IOCTL_MODE_MAP_DUMB: u8 = 0xb3;
 const DRM_IOCTL_MODE_DESTROY_DUMB: u8 = 0xb4;
+const DRM_IOCTL_MODE_GETPLANERESOURCES: u8 = 0xb5;
+const DRM_IOCTL_MODE_GETPLANE: u8 = 0xb6;
+const DRM_IOCTL_MODE_OBJ_GETPROPERTIES: u8 = 0xb9;
 const DRM_IOCTL_SYNCOBJ_CREATE: u8 = 0xbf;
 const DRM_IOCTL_SYNCOBJ_DESTROY: u8 = 0xc0;
 const DRM_IOCTL_SYNCOBJ_WAIT: u8 = 0xc3;
@@ -239,9 +263,29 @@ const FERRUM_GEM_FLAGS_ALL: u32 = FERRUM_GEM_FLAG_SCANOUT
     | FERRUM_GEM_FLAG_CPU;
 
 const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
+const DRM_CAP_VBLANK_HIGH_CRTC: u64 = 0x2;
 const DRM_CAP_DUMB_PREFERRED_DEPTH: u64 = 0x3;
+const DRM_CAP_DUMB_PREFER_SHADOW: u64 = 0x4;
 const DRM_CAP_PRIME: u64 = 0x5;
+const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+const DRM_CAP_ASYNC_PAGE_FLIP: u64 = 0x7;
+const DRM_CAP_CURSOR_WIDTH: u64 = 0x8;
+const DRM_CAP_CURSOR_HEIGHT: u64 = 0x9;
+const DRM_CAP_ADDFB2_MODIFIERS: u64 = 0x10;
+const DRM_CAP_PAGE_FLIP_TARGET: u64 = 0x11;
+const DRM_CAP_CRTC_IN_VBLANK_EVENT: u64 = 0x12;
 const DRM_CAP_SYNCOBJ: u64 = 0x13;
+const DRM_CAP_SYNCOBJ_TIMELINE: u64 = 0x14;
+const DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP: u64 = 0x15;
+
+const DRM_CLIENT_CAP_STEREO_3D: u64 = 1;
+const DRM_CLIENT_CAP_UNIVERSAL_PLANES: u64 = 2;
+const DRM_CLIENT_CAP_ATOMIC: u64 = 3;
+const DRM_CLIENT_CAP_ASPECT_RATIO: u64 = 4;
+const DRM_CLIENT_CAP_WRITEBACK_CONNECTORS: u64 = 5;
+const DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT: u64 = 6;
+
+const CLIENT_CAP_F_UNIVERSAL_PLANES: u32 = 1 << 0;
 
 const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
@@ -251,9 +295,22 @@ const DRM_MODE_TYPE_PREFERRED: u32 = 1 << 3;
 const DRM_MODE_PAGE_FLIP_EVENT: u32 = 0x01;
 const DRM_MODE_PAGE_FLIP_ASYNC: u32 = 0x02;
 
+const DRM_MODE_PROP_IMMUTABLE: u32 = 1 << 2;
+const DRM_MODE_PROP_ENUM: u32 = 1 << 3;
+const DRM_MODE_OBJECT_PLANE: u32 = 0xeeee_eeee;
+
+const DRM_PLANE_TYPE_PRIMARY: u64 = 1;
+
 const CRTC_ID: u32 = 0x10;
 const ENCODER_ID: u32 = 0x20;
 const CONNECTOR_ID: u32 = 0x30;
+// Synthetic object bands above the per-process dumb/FB handle counter and
+// distinct from the GEM (0x1000_0000) and syncobj (0x2000_0000) bands.
+const PLANE_ID: u32 = 0x3000_0001;
+const PROP_PLANE_TYPE_ID: u32 = 0x3000_0002;
+
+const MAX_DRM_CLIENTS: usize = 16;
+const NO_MASTER: u32 = 0;
 
 const ENOENT: i32 = -2;
 const EIO: i32 = -5;
@@ -526,6 +583,9 @@ struct GpuState {
     display_w: u32,
     display_h: u32,
     display_enabled: bool,
+    bus: u8,
+    dev: u8,
+    func: u8,
     active_handle: u32,
     next_handle: u32,
     device_features: u64,
@@ -565,6 +625,9 @@ impl GpuState {
             display_w: 0,
             display_h: 0,
             display_enabled: false,
+            bus: 0,
+            dev: 0,
+            func: 0,
             active_handle: 0,
             next_handle: 1,
             device_features: 0,
@@ -743,6 +806,33 @@ impl Mapping {
     }
 }
 
+/// Per-open-file-description DRM client state.  The token lives in
+/// `OpenFile::offset`, so `dup`/`fork` share one client and the last close
+/// releases it.  A client owns at most one magic; master is a device-global
+/// slot with at most one owner.
+#[derive(Clone, Copy)]
+struct DrmClient {
+    used: bool,
+    gen: u32,
+    magic: u32,
+    authenticated: bool,
+    caps: u32,
+    tgid: u32,
+}
+
+impl DrmClient {
+    const fn empty() -> Self {
+        DrmClient {
+            used: false,
+            gen: 0,
+            magic: 0,
+            authenticated: false,
+            caps: 0,
+            tgid: 0,
+        }
+    }
+}
+
 // ---- Linux DRM UAPI structures (x86_64) -----------------------------------
 
 #[repr(C)]
@@ -764,6 +854,82 @@ struct DrmVersion {
 struct DrmGetCap {
     capability: u64,
     value: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmUnique {
+    unique_len: u64,
+    unique: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmAuth {
+    magic: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmSetClientCap {
+    capability: u64,
+    value: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeGetPlaneRes {
+    plane_id_ptr: u64,
+    count_planes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeGetPlane {
+    plane_id: u32,
+    crtc_id: u32,
+    fb_id: u32,
+    possible_crtcs: u32,
+    gamma_size: u32,
+    count_format_types: u32,
+    format_type_ptr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeGetProperty {
+    values_ptr: u64,
+    enum_blob_ptr: u64,
+    prop_id: u32,
+    flags: u32,
+    name: [u8; 32],
+    count_values: u32,
+    count_enum_blobs: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModePropertyEnum {
+    value: u64,
+    name: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeObjGetProperties {
+    props_ptr: u64,
+    prop_values_ptr: u64,
+    count_props: u32,
+    obj_id: u32,
+    obj_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmModeGetBlob {
+    blob_id: u32,
+    length: u32,
+    data: u64,
 }
 
 #[repr(C)]
@@ -1070,6 +1236,15 @@ const _: () = assert!(core::mem::size_of::<DrmSyncObjArray>() == 16);
 
 const _: () = assert!(core::mem::size_of::<DrmVersion>() == 64);
 const _: () = assert!(core::mem::size_of::<DrmGetCap>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmUnique>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmAuth>() == 4);
+const _: () = assert!(core::mem::size_of::<DrmSetClientCap>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmModeGetPlaneRes>() == 16);
+const _: () = assert!(core::mem::size_of::<DrmModeGetPlane>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmModeGetProperty>() == 64);
+const _: () = assert!(core::mem::size_of::<DrmModePropertyEnum>() == 40);
+const _: () = assert!(core::mem::size_of::<DrmModeObjGetProperties>() == 32);
+const _: () = assert!(core::mem::size_of::<DrmModeGetBlob>() == 16);
 const _: () = assert!(core::mem::size_of::<DrmModeModeinfo>() == 68);
 const _: () = assert!(core::mem::size_of::<DrmModeCardRes>() == 64);
 const _: () = assert!(core::mem::size_of::<DrmModeGetCrtc>() == 104);
@@ -1091,7 +1266,12 @@ const _: () = assert!(core::mem::size_of::<CmdSubmit>() == 32);
 
 static PRESENT: AtomicBool = AtomicBool::new(false);
 static DRM_LOCK: IrqSpinLock = IrqSpinLock::new();
+static NEXT_CLIENT_GEN: AtomicU32 = AtomicU32::new(1);
+static NEXT_MAGIC: AtomicU32 = AtomicU32::new(0x4d52_0001);
 static mut GPU: GpuState = GpuState::empty();
+static mut CLIENTS: [DrmClient; MAX_DRM_CLIENTS] = [DrmClient::empty(); MAX_DRM_CLIENTS];
+/// Encoded `index + 1` of the current master, or `NO_MASTER`.
+static mut MASTER_SLOT: u32 = NO_MASTER;
 static mut BUFFERS: [Buffer; MAX_BUFFERS] = [Buffer::empty(); MAX_BUFFERS];
 static mut GEMS: [Gem; MAX_GEMS] = [Gem::empty(); MAX_GEMS];
 static mut GEM_ALLOCS: [GemAlloc; MAX_GEMS] = [GemAlloc::empty(); MAX_GEMS];
@@ -1131,6 +1311,105 @@ unsafe fn wr64(a: u64, v: u64) {
 
 pub fn present() -> bool {
     PRESENT.load(Ordering::Acquire)
+}
+
+// ---- Primary-node client/master state -------------------------------------
+//
+// The token is stored in the open description's `offset`, so a dup or fork
+// shares one client and the last close (or process teardown through the fd
+// table) releases it.  Every accessor below runs with `DRM_LOCK` held.
+
+fn client_index_locked(token: u64) -> Option<usize> {
+    let index = (token as u32).checked_sub(1)? as usize;
+    let gen = (token >> 32) as u32;
+    if index >= MAX_DRM_CLIENTS || gen == 0 {
+        return None;
+    }
+    let client = unsafe { (*ptr::addr_of!(CLIENTS))[index] };
+    if client.used && client.gen == gen {
+        Some(index)
+    } else {
+        None
+    }
+}
+
+/// Allocate a client for a new DRM open description.  `None` means the
+/// bounded client table is full; the open fails instead of silently sharing
+/// another client's master/auth state.
+pub fn client_open() -> Option<u64> {
+    if !present() {
+        return None;
+    }
+    let _g = DRM_LOCK.lock();
+    unsafe {
+        let clients = &mut *ptr::addr_of_mut!(CLIENTS);
+        let index = clients.iter().position(|c| !c.used)?;
+        let gen = loop {
+            let g = NEXT_CLIENT_GEN.fetch_add(1, Ordering::Relaxed);
+            if g != 0 {
+                break g;
+            }
+        };
+        clients[index] = DrmClient {
+            used: true,
+            gen,
+            magic: 0,
+            authenticated: false,
+            caps: 0,
+            tgid: crate::sched::current_tgid(),
+        };
+        Some(((gen as u64) << 32) | (index as u64 + 1))
+    }
+}
+
+/// Release a DRM open description.  Dropping the current master immediately
+/// clears the global master slot so another compositor can acquire it; a
+/// dead master is never leaked.
+pub fn client_release(token: u64) {
+    if token == 0 {
+        return;
+    }
+    let _g = DRM_LOCK.lock();
+    let Some(index) = client_index_locked(token) else {
+        return;
+    };
+    unsafe {
+        if MASTER_SLOT == index as u32 + 1 {
+            MASTER_SLOT = NO_MASTER;
+        }
+        (*ptr::addr_of_mut!(CLIENTS))[index] = DrmClient::empty();
+    }
+}
+
+fn ensure_client_magic(index: usize) -> u32 {
+    unsafe {
+        let client = &mut (*ptr::addr_of_mut!(CLIENTS))[index];
+        if client.magic == 0 {
+            let mut magic = NEXT_MAGIC.fetch_add(1, Ordering::Relaxed);
+            if magic == 0 {
+                magic = NEXT_MAGIC.fetch_add(1, Ordering::Relaxed);
+            }
+            client.magic = magic;
+        }
+        client.magic
+    }
+}
+
+/// True when this client may perform a legacy modeset ioctl.  While no client
+/// is master the historical single-client behavior is preserved; once a
+/// master exists, every other primary-node client gets `EACCES`.
+fn kms_allowed(token: u64) -> bool {
+    let Some(index) = client_index_locked(token) else {
+        return false;
+    };
+    unsafe { MASTER_SLOT == NO_MASTER || MASTER_SLOT == index as u32 + 1 }
+}
+
+fn is_master(token: u64) -> bool {
+    let Some(index) = client_index_locked(token) else {
+        return false;
+    };
+    unsafe { MASTER_SLOT == index as u32 + 1 }
 }
 
 // ---- PCI capability parsing and BAR mapping ------------------------------
@@ -1612,6 +1891,9 @@ unsafe fn setup(dev: &PciDevice) -> Result<(), i32> {
 
     let g = &mut *ptr::addr_of_mut!(GPU);
     *g = GpuState::empty();
+    g.bus = dev.bus;
+    g.dev = dev.dev;
+    g.func = dev.func;
     g.common = common;
     g.notify = notify;
     g.notify_off = noff as u16;
@@ -1818,6 +2100,10 @@ unsafe fn write_struct<T: Copy>(pml4: u64, ptr: u64, value: &T) -> Result<(), i3
 }
 
 unsafe fn write_u32(pml4: u64, ptr: u64, value: u32) -> Result<(), i32> {
+    crate::linux::write_user(pml4, ptr, &value.to_le_bytes())
+}
+
+unsafe fn write_u64(pml4: u64, ptr: u64, value: u64) -> Result<(), i32> {
     crate::linux::write_user(pml4, ptr, &value.to_le_bytes())
 }
 
@@ -2678,13 +2964,160 @@ fn ioctl_get_cap(pml4: u64, arg: u64) -> i64 {
     c.value = match c.capability {
         DRM_CAP_DUMB_BUFFER => 1,
         DRM_CAP_DUMB_PREFERRED_DEPTH => 24,
+        DRM_CAP_DUMB_PREFER_SHADOW => 1,
         DRM_CAP_PRIME => 3, // DRM_PRIME_CAP_IMPORT | DRM_PRIME_CAP_EXPORT
         DRM_CAP_SYNCOBJ => 1,
+        // No vblank/event delivery, no async flip, no modifiers, no
+        // timeline syncobj and no hardware cursor plane.  Reporting 0 is
+        // deliberate: a compositor must not infer support that is absent.
+        DRM_CAP_VBLANK_HIGH_CRTC => 0,
+        DRM_CAP_TIMESTAMP_MONOTONIC => 0,
+        DRM_CAP_ASYNC_PAGE_FLIP => 0,
+        DRM_CAP_CURSOR_WIDTH => 0,
+        DRM_CAP_CURSOR_HEIGHT => 0,
+        DRM_CAP_ADDFB2_MODIFIERS => 0,
+        DRM_CAP_PAGE_FLIP_TARGET => 0,
+        DRM_CAP_CRTC_IN_VBLANK_EVENT => 0,
+        DRM_CAP_SYNCOBJ_TIMELINE => 0,
+        DRM_CAP_ATOMIC_ASYNC_PAGE_FLIP => 0,
         _ => return EINVAL as i64,
     };
     match unsafe { write_struct(pml4, arg, &c) } {
         Ok(()) => 0,
         Err(e) => e as i64,
+    }
+}
+
+/// Format `pci:0000:bb:dd.f` (Linux `GET_UNIQUE` bus ID) for this device.
+fn unique_name() -> ([u8; 24], usize) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    let mut out = [0u8; 24];
+    out[..9].copy_from_slice(b"pci:0000:");
+    let mut n = 9;
+    for (i, value) in [g.bus, g.dev].into_iter().enumerate() {
+        out[n] = HEX[(value >> 4) as usize];
+        out[n + 1] = HEX[(value & 0xf) as usize];
+        out[n + 2] = if i == 0 { b':' } else { b'.' };
+        n += 3;
+    }
+    out[n] = HEX[(g.func & 0xf) as usize];
+    n += 1;
+    out[n] = 0;
+    (out, n + 1)
+}
+
+fn ioctl_get_unique(pml4: u64, arg: u64) -> i64 {
+    let mut u: DrmUnique = match unsafe { read_struct(pml4, arg) } {
+        Ok(u) => u,
+        Err(e) => return e as i64,
+    };
+    let (buf, len) = unique_name();
+    if u.unique_len >= len as u64 {
+        if u.unique == 0 {
+            return EFAULT as i64;
+        }
+        if let Err(e) = unsafe { crate::linux::write_user(pml4, u.unique, &buf[..len]) } {
+            return e as i64;
+        }
+    }
+    u.unique_len = len as u64;
+    match unsafe { write_struct(pml4, arg, &u) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_get_magic(token: u64, pml4: u64, arg: u64) -> i64 {
+    let Some(index) = client_index_locked(token) else {
+        return EACCES as i64;
+    };
+    let a = DrmAuth {
+        magic: ensure_client_magic(index),
+    };
+    match unsafe { write_struct(pml4, arg, &a) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_auth_magic(token: u64, pml4: u64, arg: u64) -> i64 {
+    let a: DrmAuth = match unsafe { read_struct(pml4, arg) } {
+        Ok(a) => a,
+        Err(e) => return e as i64,
+    };
+    if a.magic == 0 {
+        return EINVAL as i64;
+    }
+    if !is_master(token) {
+        return EACCES as i64;
+    }
+    unsafe {
+        for client in (*ptr::addr_of_mut!(CLIENTS)).iter_mut() {
+            if client.used && client.magic == a.magic {
+                // Re-authenticating an already authenticated client is a
+                // no-op success, as in Linux.
+                client.authenticated = true;
+                return 0;
+            }
+        }
+    }
+    EINVAL as i64
+}
+
+fn ioctl_set_master(token: u64) -> i64 {
+    let Some(index) = client_index_locked(token) else {
+        return EACCES as i64;
+    };
+    let slot = index as u32 + 1;
+    unsafe {
+        if MASTER_SLOT == slot {
+            return 0;
+        }
+        if MASTER_SLOT != NO_MASTER {
+            return EACCES as i64;
+        }
+        MASTER_SLOT = slot;
+    }
+    0
+}
+
+fn ioctl_drop_master(token: u64) -> i64 {
+    if !is_master(token) {
+        return EINVAL as i64;
+    }
+    unsafe {
+        MASTER_SLOT = NO_MASTER;
+    }
+    0
+}
+
+fn ioctl_set_client_cap(token: u64, pml4: u64, arg: u64) -> i64 {
+    let Some(index) = client_index_locked(token) else {
+        return EACCES as i64;
+    };
+    let c: DrmSetClientCap = match unsafe { read_struct(pml4, arg) } {
+        Ok(c) => c,
+        Err(e) => return e as i64,
+    };
+    if c.value != 1 {
+        return EINVAL as i64;
+    }
+    match c.capability {
+        DRM_CLIENT_CAP_UNIVERSAL_PLANES => {
+            unsafe {
+                (*ptr::addr_of_mut!(CLIENTS))[index].caps |= CLIENT_CAP_F_UNIVERSAL_PLANES;
+            }
+            0
+        }
+        // No atomic commits, no stereo layouts, no aspect-ratio modes, no
+        // writeback connectors and no cursor-plane hotspot property.
+        DRM_CLIENT_CAP_STEREO_3D
+        | DRM_CLIENT_CAP_ATOMIC
+        | DRM_CLIENT_CAP_ASPECT_RATIO
+        | DRM_CLIENT_CAP_WRITEBACK_CONNECTORS
+        | DRM_CLIENT_CAP_CURSOR_PLANE_HOTSPOT => EOPNOTSUPP as i64,
+        _ => EINVAL as i64,
     }
 }
 
@@ -2751,6 +3184,134 @@ fn ioctl_getresources(pml4: u64, arg: u64) -> i64 {
     r.max_height = MAX_DUMB_DIM;
     match unsafe { write_struct(pml4, arg, &r) } {
         Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_getplane_resources(pml4: u64, arg: u64) -> i64 {
+    let mut r: DrmModeGetPlaneRes = match unsafe { read_struct(pml4, arg) } {
+        Ok(r) => r,
+        Err(e) => return e as i64,
+    };
+    if r.count_planes > 0 {
+        if r.plane_id_ptr == 0 {
+            return EFAULT as i64;
+        }
+        if let Err(e) = unsafe { write_u32(pml4, r.plane_id_ptr, PLANE_ID) } {
+            return e as i64;
+        }
+    }
+    r.count_planes = 1;
+    match unsafe { write_struct(pml4, arg, &r) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_getplane(pml4: u64, arg: u64) -> i64 {
+    let mut p: DrmModeGetPlane = match unsafe { read_struct(pml4, arg) } {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    if p.plane_id != PLANE_ID {
+        return ENOENT as i64;
+    }
+    let g = unsafe { &*ptr::addr_of!(GPU) };
+    p.crtc_id = if g.active_handle != 0 { CRTC_ID } else { 0 };
+    p.fb_id = g.active_handle;
+    p.possible_crtcs = 1;
+    p.gamma_size = 0;
+    if p.count_format_types > 0 {
+        if p.format_type_ptr == 0 {
+            return EFAULT as i64;
+        }
+        // The primary plane is the dumb-buffer scanout path, which is
+        // XRGB8888 only.  GEM's ARGB8888 objects are not KMS framebuffers.
+        if let Err(e) = unsafe { write_u32(pml4, p.format_type_ptr, DRM_FORMAT_XRGB8888) } {
+            return e as i64;
+        }
+    }
+    p.count_format_types = 1;
+    match unsafe { write_struct(pml4, arg, &p) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_getproperty(pml4: u64, arg: u64) -> i64 {
+    let mut p: DrmModeGetProperty = match unsafe { read_struct(pml4, arg) } {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    if p.prop_id != PROP_PLANE_TYPE_ID {
+        return ENOENT as i64;
+    }
+    if p.count_values > 0 {
+        if p.values_ptr == 0 {
+            return EFAULT as i64;
+        }
+        if let Err(e) = unsafe { write_u64(pml4, p.values_ptr, DRM_PLANE_TYPE_PRIMARY) } {
+            return e as i64;
+        }
+    }
+    if p.count_enum_blobs > 0 {
+        if p.enum_blob_ptr == 0 {
+            return EFAULT as i64;
+        }
+        let mut entry = DrmModePropertyEnum {
+            value: DRM_PLANE_TYPE_PRIMARY,
+            name: [0; 32],
+        };
+        entry.name[..7].copy_from_slice(b"Primary");
+        if let Err(e) = unsafe { write_struct(pml4, p.enum_blob_ptr, &entry) } {
+            return e as i64;
+        }
+    }
+    p.flags = DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE;
+    p.name = [0; 32];
+    p.name[..4].copy_from_slice(b"type");
+    p.count_values = 1;
+    p.count_enum_blobs = 1;
+    match unsafe { write_struct(pml4, arg, &p) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+fn ioctl_obj_getproperties(pml4: u64, arg: u64) -> i64 {
+    let mut o: DrmModeObjGetProperties = match unsafe { read_struct(pml4, arg) } {
+        Ok(o) => o,
+        Err(e) => return e as i64,
+    };
+    if o.obj_id != PLANE_ID
+        || (o.obj_type != 0 && o.obj_type != DRM_MODE_OBJECT_PLANE)
+    {
+        return ENOENT as i64;
+    }
+    if o.count_props > 0 {
+        if o.props_ptr == 0 || o.prop_values_ptr == 0 {
+            return EFAULT as i64;
+        }
+        if let Err(e) = unsafe { write_u32(pml4, o.props_ptr, PROP_PLANE_TYPE_ID) } {
+            return e as i64;
+        }
+        if let Err(e) = unsafe { write_u64(pml4, o.prop_values_ptr, DRM_PLANE_TYPE_PRIMARY) } {
+            return e as i64;
+        }
+    }
+    o.count_props = 1;
+    match unsafe { write_struct(pml4, arg, &o) } {
+        Ok(()) => 0,
+        Err(e) => e as i64,
+    }
+}
+
+/// No blob-backed property exists in this milestone (there is no EDID blob,
+/// no IN_FORMATS descriptor and no atomic MODE_ID).  Recognize the ioctl and
+/// fail closed with ENOENT rather than copying an arbitrary length.
+fn ioctl_getpropblob(pml4: u64, arg: u64) -> i64 {
+    match unsafe { read_struct::<DrmModeGetBlob>(pml4, arg) } {
+        Ok(_) => ENOENT as i64,
         Err(e) => e as i64,
     }
 }
@@ -3455,32 +4016,71 @@ fn ioctl_syncobj_array(pml4: u64, arg: u64, signal: bool) -> i64 {
 }
 
 
-fn ioctl(node: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
+fn primary_node_only(nr: u8) -> bool {
+    matches!(
+        nr,
+        0x01 | 0x02 | 0x08 | 0x0d | 0x10 | 0x11 | 0x1e | 0x1f
+    ) || (0xa0..=0xbe).contains(&nr)
+        || nr == 0xce
+}
+
+fn ioctl(node: u8, token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     let typ = (cmd >> 8) & 0xff;
     if typ != DRM_IOCTL_BASE as u32 {
         return ENOTTY as i64;
     }
     let nr = (cmd & 0xff) as u8;
-    if node == DRM_NODE_RENDER && (0xa0..=0xb4).contains(&nr) {
-        // Linux render nodes reject primary-node/KMS ioctls with EACCES.
+    if node == DRM_NODE_RENDER && primary_node_only(nr) {
+        // Linux render nodes reject primary-node/KMS master, auth, property
+        // and mode ioctls with EACCES.  Generic GET_CAP/VERSION/GEM/PRIME/
+        // syncobj remain available.
         return EACCES as i64;
     }
     match nr {
         DRM_IOCTL_VERSION => ioctl_version(pml4, arg),
+        DRM_IOCTL_GET_UNIQUE => ioctl_get_unique(pml4, arg),
+        DRM_IOCTL_GET_MAGIC => ioctl_get_magic(token, pml4, arg),
         DRM_IOCTL_GEM_CLOSE => ioctl_gem_close(pml4, arg),
         DRM_IOCTL_GET_CAP => ioctl_get_cap(pml4, arg),
+        DRM_IOCTL_SET_CLIENT_CAP => ioctl_set_client_cap(token, pml4, arg),
+        DRM_IOCTL_AUTH_MAGIC => ioctl_auth_magic(token, pml4, arg),
+        DRM_IOCTL_SET_MASTER => ioctl_set_master(token),
+        DRM_IOCTL_DROP_MASTER => ioctl_drop_master(token),
         DRM_IOCTL_PRIME_HANDLE_TO_FD => ioctl_prime_handle_to_fd(pml4, arg),
         DRM_IOCTL_PRIME_FD_TO_HANDLE => ioctl_prime_fd_to_handle(pml4, arg),
         DRM_IOCTL_MODE_GETRESOURCES => ioctl_getresources(pml4, arg),
         DRM_IOCTL_MODE_GETCRTC => ioctl_getcrtc(pml4, arg),
-        DRM_IOCTL_MODE_SETCRTC => ioctl_setcrtc(pml4, arg),
+        DRM_IOCTL_MODE_SETCRTC => {
+            if !kms_allowed(token) {
+                EACCES as i64
+            } else {
+                ioctl_setcrtc(pml4, arg)
+            }
+        }
         DRM_IOCTL_MODE_GETENCODER => ioctl_getencoder(pml4, arg),
         DRM_IOCTL_MODE_GETCONNECTOR => ioctl_getconnector(pml4, arg),
-        DRM_IOCTL_MODE_PAGE_FLIP => ioctl_page_flip(pml4, arg),
-        DRM_IOCTL_MODE_DIRTYFB => ioctl_dirtyfb(pml4, arg),
+        DRM_IOCTL_MODE_GETPROPERTY => ioctl_getproperty(pml4, arg),
+        DRM_IOCTL_MODE_GETPROPBLOB => ioctl_getpropblob(pml4, arg),
+        DRM_IOCTL_MODE_PAGE_FLIP => {
+            if !kms_allowed(token) {
+                EACCES as i64
+            } else {
+                ioctl_page_flip(pml4, arg)
+            }
+        }
+        DRM_IOCTL_MODE_DIRTYFB => {
+            if !kms_allowed(token) {
+                EACCES as i64
+            } else {
+                ioctl_dirtyfb(pml4, arg)
+            }
+        }
         DRM_IOCTL_MODE_CREATE_DUMB => ioctl_create_dumb(pml4, arg),
         DRM_IOCTL_MODE_MAP_DUMB => ioctl_map_dumb(pml4, arg),
         DRM_IOCTL_MODE_DESTROY_DUMB => ioctl_destroy_dumb(pml4, arg),
+        DRM_IOCTL_MODE_GETPLANERESOURCES => ioctl_getplane_resources(pml4, arg),
+        DRM_IOCTL_MODE_GETPLANE => ioctl_getplane(pml4, arg),
+        DRM_IOCTL_MODE_OBJ_GETPROPERTIES => ioctl_obj_getproperties(pml4, arg),
         DRM_IOCTL_SYNCOBJ_CREATE => ioctl_syncobj_create(pml4, arg),
         DRM_IOCTL_SYNCOBJ_DESTROY => ioctl_syncobj_destroy(pml4, arg),
         DRM_IOCTL_SYNCOBJ_WAIT => ioctl_syncobj_wait(pml4, arg),
@@ -3496,10 +4096,11 @@ fn ioctl(node: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
     }
 }
 
-/// Entry point from the Linux ABI device ioctl path.  `dev_id` selects the
-/// card or render node; PRIME export runs outside `DRM_LOCK` because its
-/// descriptor-install failure path re-enters the release hook.
-pub fn ioctl_dev(dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
+/// Entry point from the shared device ioctl path.  `dev_id` selects the
+/// card or render node and `token` is the per-open DRM client stored in the
+/// open description's offset.  PRIME export runs outside `DRM_LOCK` because
+/// its descriptor-install failure path re-enters the release hook.
+pub fn ioctl_dev(dev_id: u8, token: u64, cmd: u32, arg: u64, pml4: u64) -> i64 {
     if !present() {
         return ENODEV as i64;
     }
@@ -3517,10 +4118,10 @@ pub fn ioctl_dev(dev_id: u8, cmd: u32, arg: u64, pml4: u64) -> i64 {
             | DRM_IOCTL_SYNCOBJ_SIGNAL
     );
     if (cmd >> 8) & 0xff == DRM_IOCTL_BASE as u32 && self_locking {
-        return ioctl(node, cmd, arg, pml4);
+        return ioctl(node, token, cmd, arg, pml4);
     }
     let _g = DRM_LOCK.lock();
-    ioctl(node, cmd, arg, pml4)
+    ioctl(node, token, cmd, arg, pml4)
 }
 
 /// Map one dumb buffer or GEM object into `pml4` at `va`.
