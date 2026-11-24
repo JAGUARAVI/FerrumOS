@@ -277,16 +277,36 @@ reports but are part of the verified baseline.
    pending), `storagefix` (persistence test) as their gates turn green.
 8. Firefox headless/window remains blocked; do not merge as a render claim.
 
-## Active integration streams (base main `93c0347e`)
+### Venus M1 (2026-11-24, branch `venus` / `/tmp/ferrum-venus`)
+
+The kernel now negotiates the standard Venus transport. On the RTX 4060
+laptop (`jaguar@100.116.115.73`, QEMU 11.1.2, KVM,
+`virtio-gpu-gl-pci,venus=on,blob=on,hostmem=256M`), the BIOS guest logged:
+
+    virtio-gpu: hostmem BAR4 256 MiB at 0xe0000000
+    virtio-gpu: capset[2] venus (4) v0 160 bytes fnv=0xc4a74bf5
+
+The same boot enumerated `/dev/dri/renderD128`; the DRM version ioctl returned
+`virtio_gpu` major 0 minor 1.  A staged Mesa 25.2.8 `libvulkan_virtio.so` plus
+loader 1.3.275 guest run reached `vkCreateInstance=0`, but enumeration was
+`VK-PROBE-DEVICES count=0 result=-3`; the guest opened the render node and
+`dlopen`ed the ICD, yet libdrm could not follow
+`/sys/dev/char/226:128/device`.  The branch now adds synthetic
+`/sys/class/drm/renderD128`, `/sys/dev/char/226:128/device` and PCI
+vendor/device/class attributes, and the rerun is pending.  **No guest GPU,
+Venus physical device, queue, pipeline or compute claim is made yet.**
+
+## Active integration streams (base main `439fc9b2`)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits) + harness cleanup `6b13003c`; kernel LTO build running; `test-fs`/`test-ffs2`/`test-largefile` next. Stale pre-ATA largefile run stopped after 44 CPU-min with no host I/O. |
+| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits) + harness cleanup `6b13003c`; kernel LTO build **PASS**; `test-fs`/`test-ffs2`/`test-largefile` pending (QEMU slots saturated). |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
 | admin/time/mount ABI | merged `93c0347e` (`/tmp/ferrum-adminabi`) | Linux ABI | combined `test-linux` |
-| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport absent (documented) |
+| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport negotiated on RTX 4060, guest ICD enumeration pending sysfs rerun |
+| Venus M1 | `venus` / `/tmp/ferrum-venus` | virtgpu UAPI + Mesa virtio ICD | laptop boot **PASS** (hostmem BAR 256 MiB, Venus capset v0, renderD128); guest loader 1.3.275 + `libvulkan_virtio.so` load, `vkCreateInstance=0`, enumeration `0/-3`; synthetic sysfs rerun pending |
 | ATA PIO string I/O | merged `e86a641f` (`/tmp/ferrum-atafast`) | `rep insw/outsw` per sector | post-merge `test` 36/36 + `verify` 21/21 PASS |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
@@ -294,14 +314,14 @@ reports but are part of the verified baseline.
 | Wayland popups/touch | merged `3e1bef3a` (`/tmp/ferrum-wayland2`) | compositor protocol | `test-wayland` **PASS** pre-merge; combined `test-wayland`/`test-desktop` pending |
 | package/shell | merged `ad9518e1` (`/tmp/ferrum-userland2`) | userland completeness | combined `test-pkg`/`test` |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | svcd gate **PASS** (27 markers BIOS+UEFI); `test-dbus` + clean-tree merge pending |
-| storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | persistence test pending |
+| storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | persistence **PASS** (mount, 8 MiB double-indirect, reboot, hostfs); full `test-fs` running |
 | perf entry/timer | `perf-entry` / `/tmp/ferrum-perf-entry` | timer gating, vDSO PA cache, priority, kstack reuse | build + `test`/`test-linux`/`test-threads` |
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
 | perf networking | `perf-net` / `/tmp/ferrum-perf-net` | TCP window/queue/congestion, RX batching, TX wait | `test-net`/`test-net-sockets`/`test-browser` + throughput A/B |
-| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased onto main, matrix **312 live / 67 ENOSYS**, LTO kernel built; focused `fileabi-probe` **all 14 markers + exit 0**; full `test-linux` running |
-| perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser-native`/`browser`/`desktop`/`wayland` + A/B |
+| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased onto main, matrix **312 live / 67 ENOSYS**, LTO kernel built; focused `fileabi-probe` **all 14 markers + exit 0**; full `test-linux` blocked by QEMU serial-socket starvation (not an assertion); dedicated-slot rerun pending |
+| perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser` gate **FAIL** (3 about-page colour checks) on the worker branch; do not merge until fixed; desktop/wayland/A-B pending |
 
 ## Unclaimed gap list
 
