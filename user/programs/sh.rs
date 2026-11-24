@@ -53,6 +53,11 @@ const O_RDWR_BITS: usize = O_RDWR;
 /// bell) rather than growing without bound.
 const LINE_MAX: usize = 4096;
 
+/// Default interactive prompt.  It starts with `ferrum:` so the serial test
+/// harness prompt regex keeps matching; the expanded form is
+/// `ferrum:<user>@<host>:<cwd><#|$> `.
+const DEFAULT_PS1: &str = "ferrum:\\u@\\h:\\w\\$ ";
+
 /// Upper bound on the history file contents produced by one rewrite.  The
 /// line limit comes from HISTFILESIZE/HISTSIZE; this caps the byte size even
 /// when both variables are large.
@@ -1672,6 +1677,10 @@ struct Shell {
     shell_termios: Termios,
     termios_saved: bool,
     job_seq: u32,
+    /// Fallback username/hostname for the default prompt, resolved once at
+    /// interactive startup.  An explicit USER/HOSTNAME shell variable wins.
+    prompt_user: String,
+    prompt_host: String,
 }
 
 impl Shell {
@@ -1715,6 +1724,8 @@ impl Shell {
             shell_termios: Termios::zeroed(),
             termios_saved: false,
             job_seq: 0,
+            prompt_user: String::new(),
+            prompt_host: String::new(),
         };
         let mut i = 0;
         while let Some(e) = env_get(i) {
@@ -5256,7 +5267,7 @@ impl Shell {
         let path = match self.find_in_path(&name) {
             Some(p) => p,
             None => {
-                self.err(&format!("{}: not found", name));
+                self.cmd_not_found(&name);
                 self.status = 127;
                 return Flow::Normal;
             }
@@ -5490,6 +5501,8 @@ enum Builtin {
     Disown,
     True,
     False,
+    Help,
+    Clear,
 }
 
 fn builtin_id(name: &str) -> Option<Builtin> {
@@ -5535,12 +5548,176 @@ fn builtin_id(name: &str) -> Option<Builtin> {
         "disown" => Builtin::Disown,
         "true" => Builtin::True,
         "false" => Builtin::False,
+        "help" => Builtin::Help,
+        "clear" => Builtin::Clear,
         _ => return None,
     })
 }
 
 fn is_builtin_name(name: &str) -> bool {
     builtin_id(name).is_some()
+}
+
+/// Concise, honest help for every native builtin.  The top-level `help`
+/// command derives its name list from this table; keep additions in
+/// `builtin_id` and this table in sync.
+const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
+    (":", ": [ARG...]", "do nothing and return success"),
+    (".", ". FILE [ARG...]", "execute FILE in the current shell"),
+    ("[", "[ EXPR ]", "test EXPR (same as test)"),
+    ("alias", "alias [NAME[=VALUE]...]", "list aliases, or define/query NAME"),
+    ("bg", "bg [%JOB]", "resume a stopped native job in the background"),
+    ("break", "break [N]", "leave N enclosing loops (default 1)"),
+    ("cd", "cd [DIR|-]", "change directory; no DIR is HOME, '-' is OLDPWD"),
+    ("clear", "clear", "clear screen and scrollback (ANSI; safe on serial)"),
+    ("command", "command [-v|-V] NAME...", "run NAME without functions; describe it with -v/-V"),
+    ("continue", "continue [N]", "resume the Nth enclosing loop (default 1)"),
+    ("dirs", "dirs", "print the directory stack"),
+    ("disown", "disown [%JOB]", "stop reporting a job by name"),
+    ("echo", "echo [-n] [ARG...]", "write arguments separated by spaces"),
+    ("eval", "eval [ARG...]", "parse and execute the arguments as shell input"),
+    ("exec", "exec [-a NAME] [COMMAND [ARG...]]", "replace this shell; redirections alone are applied"),
+    ("exit", "exit [STATUS]", "exit the shell with STATUS or the last status"),
+    ("export", "export [-p] [NAME[=VALUE]...]", "print or mark names for child environments"),
+    ("false", "false", "return status 1"),
+    ("fg", "fg [%JOB]", "move a native job to the foreground"),
+    ("getopts", "getopts OPTSTRING NAME [ARG...]", "POSIX option parser using OPTIND/OPTARG"),
+    ("hash", "hash [-r] [NAME...]", "show/clear the PATH cache; NAME resolves it now"),
+    ("help", "help [NAME...]", "list builtins and PATH commands, or show NAME usage"),
+    ("history", "history [-c|-w|-a|-r] [N]", "print history; -c clear, -w rewrite, -a append, -r reload"),
+    ("jobs", "jobs [-l] [%JOB]", "list jobs; -l adds pids; %N, %+, %-, %prefix accepted"),
+    ("kill", "kill [-s SIG|-SIG] PID|%JOB", "send a signal; -l lists signal names"),
+    ("local", "local [NAME[=VALUE]...]", "declare function-local variables"),
+    ("popd", "popd", "remove the top directory-stack entry and cd there"),
+    ("printf", "printf FORMAT [ARG...]", "format %s %b %c %d %i %u %o %x %X with width/precision"),
+    ("pushd", "pushd DIR", "push the current directory and cd to DIR"),
+    ("pwd", "pwd", "print the logical current directory"),
+    ("read", "read [-r] [NAME...]", "read one line into REPLY or NAME...; -r keeps backslashes"),
+    ("readonly", "readonly [-p] [NAME[=VALUE]...]", "print or mark names read-only"),
+    ("return", "return [STATUS]", "return from a function or sourced file"),
+    ("set", "set [-eux] [+eux] [--] [ARG...]", "print variables, set positional parameters or shell flags"),
+    ("shift", "shift [N]", "drop N positional parameters (default 1)"),
+    ("test", "test EXPR", "file and string/numeric tests; -e -f -d -s -r -w -x"),
+    ("trap", "trap [ACTION] EXIT | trap - EXIT", "set, print or clear the single EXIT trap"),
+    ("true", "true", "return status 0"),
+    ("type", "type [-a] [-p] NAME...", "show how NAME resolves; -a all matches, -p path only"),
+    ("umask", "umask [MASK]", "print or set the shell's octal umask"),
+    ("unalias", "unalias [-a] NAME...", "remove aliases; -a removes all"),
+    ("unset", "unset [-v|-f] NAME...", "remove variables or functions"),
+    ("wait", "wait [PID|%JOB]", "wait for a native job or child pid"),
+];
+
+/// Usage lines for common PATH programs.  The overview only prints a name if
+/// it actually resolves through PATH, so this table can never advertise a
+/// binary that is absent from the running image.
+const EXTERNAL_DOCS: &[(&str, &str, &str)] = &[
+    ("browser", "browser URL|FILE", "native graphical browser"),
+    ("cat", "cat [FILE...]", "copy files to stdout; '-' reads stdin"),
+    ("date", "date", "print the RTC wall-clock time"),
+    ("df", "df", "show mounts and free space"),
+    ("env", "env", "print the exported environment"),
+    ("free", "free", "report physical-memory use"),
+    ("grep", "grep PATTERN [FILE...]", "fixed-string search (no regular expressions)"),
+    ("head", "head [-n N] [FILE...]", "print the first N lines (default 10)"),
+    ("hostname", "hostname", "print /etc/hostname"),
+    ("id", "id", "print uid/gid and resolved names"),
+    ("ifconfig", "ifconfig", "report network interface state"),
+    ("ls", "ls [-a] [-l] [PATH...]", "list up to 32 entries per directory; -a dotfiles, -l size"),
+    ("mount", "mount | mount SOURCE TARGET [ro]", "list or mount a filesystem"),
+    ("ps", "ps", "list live tasks"),
+    ("sh", "sh [-c COMMAND] [-i] [SCRIPT [ARG...]]", "this native POSIX-style shell"),
+    ("sleep", "sleep SECONDS...", "sleep in 20 ms slices so signals stay responsive"),
+    ("tail", "tail [-n N] [FILE...]", "print the final N lines from a 256 KiB window"),
+    ("umount", "umount TARGET", "unmount TARGET"),
+    ("uname", "uname", "print the FerrumOS identity"),
+    ("uptime", "uptime", "print uptime and task count"),
+    ("wc", "wc [FILE...]", "count lines, words and bytes"),
+    ("whoami", "whoami", "print the effective user name"),
+];
+
+/// Bound the builtin `help` listing so a hostile PATH cannot make one help
+/// invocation allocate and print without limit.
+const HELP_MAX_COMMANDS: usize = 96;
+
+fn help_push_unique(out: &mut Vec<String>, name: &str) {
+    if !out.iter().any(|n| n == name) {
+        out.push(name.to_string());
+    }
+}
+
+/// Print a `  a b c` list wrapped at 78 columns.  Names are ASCII in current
+/// images; the byte count is therefore the display width.
+fn help_write_list(title: &str, names: &[String]) {
+    write_str(1, title);
+    write_str(1, "\n");
+    let mut line = String::from("  ");
+    for name in names {
+        let sep = if line.len() > 2 { 1 } else { 0 };
+        if line.len() + sep + name.len() > 78 {
+            write_str(1, &line);
+            write_str(1, "\n");
+            line.clear();
+            line.push_str("  ");
+        }
+        if line.len() > 2 {
+            line.push(' ');
+        }
+        line.push_str(name);
+    }
+    if line.len() > 2 {
+        write_str(1, &line);
+        write_str(1, "\n");
+    }
+}
+
+/// Resolve a uid through /etc/passwd for the default prompt.  Only called
+/// once at interactive startup; explicit USER always wins over this fallback.
+fn passwd_name_for_uid(uid: u32) -> Option<String> {
+    let data = read_file("/etc/passwd").ok()?;
+    for line in data.split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b':');
+        let name = match fields.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if fields.next().is_none() {
+            continue;
+        }
+        let id = match fields.next() {
+            Some(v) => v,
+            None => continue,
+        };
+        if id.is_empty() || !id.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let mut value = 0u32;
+        for &b in id {
+            value = value.saturating_mul(10).saturating_add((b - b'0') as u32);
+        }
+        if value == uid {
+            return Some(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+    None
+}
+
+fn configured_hostname() -> Option<String> {
+    let data = read_file("/etc/hostname").ok()?;
+    let line = data.split(|&b| b == b'\n').next()?;
+    let mut start = 0usize;
+    let mut end = line.len();
+    while start < end && (line[start] == b' ' || line[start] == b'\t' || line[start] == b'\r') {
+        start += 1;
+    }
+    while end > start
+        && (line[end - 1] == b' ' || line[end - 1] == b'\t' || line[end - 1] == b'\r')
+    {
+        end -= 1;
+    }
+    if end == start {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&line[start..end]).into_owned())
 }
 
 impl Shell {
@@ -5769,6 +5946,200 @@ impl Shell {
             Builtin::Dot => self.builtin_source(args),
             Builtin::Exec => self.builtin_exec(args),
             Builtin::History => self.builtin_history(args),
+            Builtin::Help => {
+                self.builtin_help(args);
+                Flow::Normal
+            }
+            Builtin::Clear => {
+                self.builtin_clear();
+                Flow::Normal
+            }
+        }
+    }
+
+    /// Resolve NAME through PATH without touching the `hash` cache.  `help`
+    /// must not change what `hash` reports.
+    fn path_command(&self, name: &str) -> Option<String> {
+        if name.contains('/') {
+            let p = self.resolve(name);
+            return if sys_stat(&p).is_some() { Some(p) } else { None };
+        }
+        let path = self.get_var("PATH").unwrap_or("/bin:/disk/bin").to_string();
+        for dir in path.split(':') {
+            let d = if dir.is_empty() { "." } else { dir };
+            let candidate = if d == "." {
+                format!("{}/{}", self.cwd, name)
+            } else if d.starts_with('/') {
+                format!("{}/{}", d.trim_end_matches('/'), name)
+            } else {
+                self.resolve(&format!("{}/{}", d, name))
+            };
+            if sys_stat(&candidate).is_some() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    /// Executable names visible in PATH.  The bounded native readdir window
+    /// (32 entries per directory) means this is a real but partial directory
+    /// scan; the EXTERNAL_DOCS names are added independently when present so
+    /// core utilities such as `ls` are always found.
+    fn help_path_commands(&self) -> (Vec<String>, bool) {
+        let mut out: Vec<String> = Vec::new();
+        for (name, _, _) in EXTERNAL_DOCS {
+            if self.path_command(name).is_some() {
+                help_push_unique(&mut out, name);
+            }
+        }
+        let path = self.get_var("PATH").unwrap_or("/bin:/disk/bin").to_string();
+        for dir in path.split(':') {
+            let d = if dir.is_empty() { "." } else { dir };
+            let dir_path = if d == "." {
+                self.cwd.clone()
+            } else if d.starts_with('/') {
+                d.to_string()
+            } else {
+                self.resolve(d)
+            };
+            let mut ents = [const { DirEnt::zeroed() }; 32];
+            let n = sys_readdir(&dir_path, &mut ents);
+            if n <= 0 {
+                continue;
+            }
+            for e in &ents[..n as usize] {
+                let name = e.name();
+                if name.is_empty()
+                    || name == b"."
+                    || name == b".."
+                    || name[0] == b'.'
+                    || e.kind != 0
+                {
+                    continue;
+                }
+                let name = String::from_utf8_lossy(name).into_owned();
+                help_push_unique(&mut out, &name);
+                if out.len() >= HELP_MAX_COMMANDS {
+                    out.sort();
+                    return (out, true);
+                }
+            }
+        }
+        out.sort();
+        (out, false)
+    }
+
+    fn help_overview(&mut self) {
+        let builtins: Vec<String> = BUILTIN_DOCS
+            .iter()
+            .map(|(name, _, _)| (*name).to_string())
+            .collect();
+        write_str(1, "FerrumOS sh help\n");
+        help_write_list(&format!("Builtins ({}):", builtins.len()), &builtins);
+        let (commands, truncated) = self.help_path_commands();
+        help_write_list(
+            &format!("External commands in PATH ({}):", commands.len()),
+            &commands,
+        );
+        if truncated {
+            write_str(
+                1,
+                "  (bounded scan; 'type NAME' searches every PATH component)\n",
+            );
+        }
+        write_str(
+            1,
+            "Prompt: PS1 default 'ferrum:\\u@\\h:\\w\\$ ' = user@host:cwd and #/$;\n",
+        );
+        write_str(
+            1,
+            "  \\u=user \\h=host \\w=cwd \\W=basename \\$=#/$ \\?=last status.\n",
+        );
+        write_str(
+            1,
+            "Run 'help NAME' for one command; 'type NAME' shows how a name resolves.\n",
+        );
+        self.status = 0;
+    }
+
+    /// Print help for one name.  Returns false when the name is neither a
+    /// builtin nor a command visible through PATH.
+    fn help_one(&mut self, name: &str) -> bool {
+        if let Some((_, usage, desc)) = BUILTIN_DOCS.iter().find(|(n, _, _)| *n == name) {
+            write_str(1, &format!("{}: {}\n  {}\n", name, usage, desc));
+            return true;
+        }
+        if let Some((_, usage, desc)) = EXTERNAL_DOCS.iter().find(|(n, _, _)| *n == name) {
+            if let Some(path) = self.path_command(name) {
+                write_str(
+                    1,
+                    &format!("{}: {}\n  {} (external: {})\n", name, usage, desc, path),
+                );
+                return true;
+            }
+        }
+        if let Some(value) = self.alias_value(name) {
+            let value = value.to_string();
+            write_str(
+                1,
+                &format!("{} is an alias for '{}'\n", name, value.replace('\'', "'\\''")),
+            );
+            return true;
+        }
+        if self.is_function(name) {
+            write_str(
+                1,
+                &format!(
+                    "{} is a shell function (help does not print function bodies)\n",
+                    name
+                ),
+            );
+            return true;
+        }
+        if let Some(path) = self.path_command(name) {
+            write_str(
+                1,
+                &format!(
+                    "{} is an external command at {}\n  No concise usage is built in; run it without arguments or see docs/USERLAND.md.\n",
+                    name, path
+                ),
+            );
+            return true;
+        }
+        self.err(&format!("help: {}: no such builtin or PATH command", name));
+        false
+    }
+
+    fn builtin_help(&mut self, args: &[String]) {
+        if args.is_empty() {
+            self.help_overview();
+            return;
+        }
+        let mut status = 0;
+        for name in args {
+            if name == "--" {
+                continue;
+            }
+            if !self.help_one(name) {
+                status = 1;
+            }
+        }
+        self.status = status;
+    }
+
+    /// ANSI clear + home + erase-saved-lines.  The kernel's ANSI console
+    /// implements H/2J/3J; its serial mirror drops escape sequences, so a
+    /// serial console sees no garbage and simply keeps its scrollback.
+    fn builtin_clear(&mut self) {
+        let seq = "\x1b[H\x1b[2J\x1b[3J";
+        let n = write_all(1, seq.as_bytes());
+        self.status = if n == seq.len() { 0 } else { 1 };
+    }
+
+    fn cmd_not_found(&mut self, name: &str) {
+        self.err(&format!("{}: not found", name));
+        if self.interactive {
+            self.err("hint: run 'help' for builtins and PATH commands, or 'type NAME' to search");
         }
     }
 
@@ -6502,7 +6873,7 @@ impl Shell {
         let path = match self.find_in_path(&name) {
             Some(p) => p,
             None => {
-                self.err(&format!("{}: not found", name));
+                self.cmd_not_found(&name);
                 self.status = 127;
                 return Flow::Normal;
             }
@@ -6534,11 +6905,41 @@ impl Shell {
         Flow::Normal
     }
 
+    /// Resolve USER/HOSTNAME fallbacks and install the default PS1 once at
+    /// interactive startup.  Reading /etc/passwd and /etc/hostname here keeps
+    /// non-interactive `sh -c` invocations free of that work, and an explicit
+    /// USER/HOSTNAME/PS1 always wins over the defaults.
+    fn init_prompt(&mut self) {
+        if self.get_var("PS1").is_none() {
+            self.set_var("PS1", DEFAULT_PS1);
+        }
+        if self.prompt_user.is_empty() {
+            self.prompt_user = match self.get_var("USER").filter(|u| !u.is_empty()) {
+                Some(user) => user.to_string(),
+                None => {
+                    let uid = getuid();
+                    if uid == 0 {
+                        String::from("root")
+                    } else {
+                        passwd_name_for_uid(uid)
+                            .unwrap_or_else(|| format!("uid{}", Dec(uid as i64)))
+                    }
+                }
+            };
+        }
+        if self.prompt_host.is_empty() {
+            self.prompt_host = match self.get_var("HOSTNAME").filter(|h| !h.is_empty()) {
+                Some(host) => host.to_string(),
+                None => configured_hostname().unwrap_or_else(|| String::from("ferrum")),
+            };
+        }
+    }
+
     /// Expand the interactive PS1 prompt.  Supported escapes: \u \h \H \w
-    /// \W \$ \! \# \n \\ and the non-printing markers \[ \].  Unsupported
-    /// escapes are left literal.  No PS2 continuation prompt or line editor.
+    /// \W \$ \! \# \? \n \s \v \\ and the non-printing markers \[ \].
+    /// Unsupported escapes are left literal.  No PS2 continuation prompt.
     fn expand_prompt(&self) -> String {
-        let raw = self.get_var("PS1").unwrap_or("sh> ").to_string();
+        let raw = self.get_var("PS1").unwrap_or(DEFAULT_PS1).to_string();
         let bytes = raw.as_bytes();
         let mut out = String::new();
         let mut i = 0usize;
@@ -6547,8 +6948,20 @@ impl Shell {
             if bytes[i] == b'\\' && i + 1 < bytes.len() {
                 i += 1;
                 match bytes[i] {
-                    b'u' => out.push_str(self.get_var("USER").unwrap_or("root")),
-                    b'h' | b'H' => out.push_str(self.get_var("HOSTNAME").unwrap_or("ferrum")),
+                    b'u' => {
+                        let user = self
+                            .get_var("USER")
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or(self.prompt_user.as_str());
+                        out.push_str(if user.is_empty() { "root" } else { user });
+                    }
+                    b'h' | b'H' => {
+                        let host = self
+                            .get_var("HOSTNAME")
+                            .filter(|h| !h.is_empty())
+                            .unwrap_or(self.prompt_host.as_str());
+                        out.push_str(if host.is_empty() { "ferrum" } else { host });
+                    }
                     b'w' => {
                         let cwd = self.cwd.as_str();
                         let home = self.get_var("HOME").unwrap_or("");
@@ -6566,14 +6979,13 @@ impl Shell {
                         out.push_str(if base.is_empty() { "/" } else { base });
                     }
                     b'$' => {
-                        let root = self
-                            .get_var("USER")
-                            .map(|u| u == "root")
-                            .unwrap_or(true);
-                        out.push(if root { '#' } else { '$' });
+                        out.push(if getuid() == 0 { '#' } else { '$' });
                     }
                     b'!' | b'#' => {
                         out.push_str(&format!("{}", Dec(next_hist as i64)));
+                    }
+                    b'?' => {
+                        out.push_str(&format!("{}", Dec(self.status as i64)));
                     }
                     b'n' => out.push('\n'),
                     b's' => out.push_str("sh"),
@@ -7061,7 +7473,7 @@ impl Shell {
         let path = match self.find_in_path(&name) {
             Some(p) => p,
             None => {
-                self.err(&format!("{}: not found", name));
+                self.cmd_not_found(&name);
                 self.status = 127;
                 return Flow::Normal;
             }
@@ -8373,6 +8785,7 @@ fn read_canonical_line(sh: &Shell) -> (String, bool, bool) {
 
 fn run_stdin(sh: &mut Shell) -> i32 {
     if sh.interactive {
+        sh.init_prompt();
         sh.init_job_control();
         sh.init_history();
     }
