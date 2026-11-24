@@ -127,8 +127,11 @@ GTK-desktop or GPU claim.
 `firefox-window` branch. After merging it onto current main with the
 XSAVE/exec-string changes, a TCG retry connected Firefox and bound the
 compositor globals but then timed out waiting for the `xdg_toplevel` map.
-Treat the window gate as **pending on merged main** until it is rerun; the
-committed QMP evidence remains branch evidence, not a merged-main claim.
+A fresh baseline worktree at branch commit `e412a2f4` also timed out under
+the same concurrent TCG load, so this is environmental rather than a
+merge-induced regression. Treat the window gate as **pending on merged main**
+until it is rerun; the committed QMP evidence remains branch evidence, not a
+merged-main claim.
 
 Exact evidence command (BIOS-only; `QEMU_SLOTS=1`, private work dirs):
 
