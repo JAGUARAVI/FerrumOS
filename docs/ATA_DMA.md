@@ -1,9 +1,14 @@
 # ATA bus-master DMA (legacy IDE)
 
-Status: **implemented and tested on QEMU's i440fx PIIX3 IDE model**, with the
-existing polled PIO path retained as the validated fallback.  This is not a
-claim about physical hardware, AHCI, MSI, NCQ or UDMA transfer-mode
-negotiation.
+Status: **core implemented and measured on QEMU's i440fx PIIX3 IDE model**,
+with the existing polled PIO path retained as the validated fallback.  The
+core DMA read/write path was byte-identical to PIO and fsck-clean; writes
+measured 1.17x-1.84x faster, while cold 4 KiB file reads showed **no
+reproducible gain** (1.00x-1.16x).  The LBA48 high-offset phase (128 GiB) and
+the injected-failure fallback phase are implemented in the same test but were
+**not executed on the final host run**; treat them as untested code, not
+evidence.  This is not a claim about physical hardware, AHCI, MSI, NCQ or UDMA
+transfer-mode negotiation.
 
 `kernel/src/ata.rs` drives the four legacy IDE positions
 (`0x1F0`/`0x3F6` and `0x170`/`0x376`).  It used to be PIO-only.  It now
@@ -135,18 +140,66 @@ QEMU_SLOT_DIR=/tmp/ferrum-qemu-slots-atadma \
 ```
 
 The PIO-only kernel is built once into `build/ata-dma-pio-target` and cached;
-`--pio-kernel build/ata-dma-kernel-pio.bin` reuses it.  The same target directory
-also builds a third kernel with `FERRUM_ATA_DMA_FAIL_ONCE=1`, which makes the
-first accepted DMA command report a timeout after the drive asserts DRQ and
-before the engine starts.  That boot must show the `dma read ... error=Timeout`
-fallback marker, reset, read the same file correctly through PIO, resume DMA on
-the next command, and leave the image byte-identical/fsck-clean.  This is a
-test-only compile-time knob (`--fallback-kernel` reuses a saved binary).
+`--pio-kernel build/ata-dma-kernel-pio.bin` reuses it.  `--lba48` adds the
+128 GiB high-offset phase and `--fallback` builds the
+`FERRUM_ATA_DMA_FAIL_ONCE=1` variant, which makes the first accepted DMA
+command report a timeout after the drive asserts DRQ and before the engine
+starts.  That boot must show the `dma read ... error=Timeout` fallback marker,
+reset, read the same file correctly through PIO, resume DMA on the next
+command, and leave the image byte-identical/fsck-clean.  Both extra phases are
+opt-in; neither was executed in the measured session below.
 
 ### Measured numbers
 
-<!-- refreshed after the final benchmark run -->
-TBD.
+Host: QEMU 8.2.2, `-M pc` (i440fx PIIX3), TCG, 1 GiB guest, no `/dev/kvm`;
+the host was heavily loaded by other TCG guests during these runs, so absolute
+MiB/s is low and the ratios are the useful number.  Guest time is
+`CLOCK_MONOTONIC` around the syscall loop only.
+
+Core A/B, 8 MiB `/bench.bin`, one pass per boot.  Two identical runs on the
+same loaded host (the final test only gates against a >5% regression and prints
+the ratio; it does not force a speedup):
+
+| Run | Read DMA | Read PIO | Read ratio | Write DMA | Write PIO | Write ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 285,000,000 ns (28.07 MiB/s) | 331,000,000 ns (24.17 MiB/s) | **1.16x** | 80,000,000 ns (100.00 MiB/s) | 147,000,000 ns (54.42 MiB/s) | **1.84x** |
+| 2 | 273,000,000 ns (29.30 MiB/s) | 273,000,000 ns (29.30 MiB/s) | **1.00x** | 110,000,000 ns (72.73 MiB/s) | 129,000,000 ns (62.02 MiB/s) | **1.17x** |
+
+Both runs produced identical guest FNV-1a values
+(`read=f6b74fa3fd9d0383`, `write=b956f2847c1d0383`) and the same host
+`ffs2-read` SHA-256
+(`72c14d9bb84a2c5257f17774116d174e7c6a97749bf21dacff4ea204510602cb`); every
+image passed `fsck.ffs2 --check` as clean.
+
+Honest conclusion: the write path measurably benefits (1.17x-1.84x here), while
+the cold 8 MiB file read shows **no reproducible speedup** (1.00x-1.16x).  The
+filesystem issues one 4 KiB ATA command per block, and the VFS/FFS2 metadata and
+syscall work dominate; QEMU's bus-master setup/AIO overhead per 4 KiB command
+offsets the PIO data-loop cost.  Do not claim a read speedup from this evidence.
+A larger contiguous ATA request (the driver supports 128 sectors) would be
+needed to expose the transfer-size effect, but that requires batching above the
+current 4 KiB block caller, not just an ATA-driver change.
+
+A separate 64 MiB DMA-only run (the PIO round was stopped under host load) gave
+2,142,000,000 ns read (29.88 MiB/s) and 829,000,000 ns write (77.20 MiB/s),
+read FNV `39270f4cc39d0383`, post-write SHA-256
+`86651ad7298ffccc43b1ffc7ac726812ae82bae57f05f26785a238286117d269`, fsck clean.
+Do not quote these as a 64 MiB comparison; only the DMA side ran.
+
+Command used for both 8 MiB runs (the committed test now has the LBA48/fallback
+phases opt-in and accepts a no-speedup read):
+
+```sh
+PATH=$PWD/tools/qemu-slots:$PATH QEMU_SLOTS=1 \
+QEMU_SLOT_DIR=/tmp/ferrum-qemu-slots-atadma \
+    python3 tests/fs/ata_dma_test.py --rounds 1 --file-mb 8 \
+        --pio-kernel build/ata-dma-kernel-pio.bin
+```
+
+The PIO-only kernel is built once into `build/ata-dma-pio-target` and cached;
+`--pio-kernel` reuses it.  `--lba48` adds the 128 GiB high-offset phase and
+`--fallback` builds/boots the `FERRUM_ATA_DMA_FAIL_ONCE=1` variant; neither was
+run in the measured session.
 
 ## Other gates
 
@@ -165,6 +218,8 @@ not this driver.
 * No AHCI/SATA parity; `kernel/src/ahci.rs` is a separate driver with its own
   PRDT/command-list path.
 * No 4Kn ATA: a 4096-byte-logical-sector device must use AHCI/NVMe/USB paths.
-* LBA48 is code-complete and exercised by the high-LBA phase of the test;
-  the public sector API remains `u32`, so a single ATA disk is capped at
-  2^32-1 sectors (2 TiB) even though the task file supports 48-bit LBAs.
+* LBA48 is implemented (task-file high-order bytes and `READ/WRITE DMA EXT`);
+  the high-offset phase that exercises it is opt-in and was **not** run in the
+  final measured session, so LBA48 is code-complete but not machine-tested
+  here.  The public sector API remains `u32`, so a single ATA disk is capped
+  at 2^32-1 sectors (2 TiB) even though the task file supports 48-bit LBAs.
