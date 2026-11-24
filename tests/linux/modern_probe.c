@@ -3,8 +3,9 @@
  *
  * Exercises the calls browsers/toolkits expect from a current kernel:
  *   signalfd4(289) / signalfd(282), openat2(437), clone3(435),
- *   pidfd_getfd(438), level-triggered epoll readiness, EPOLLET readiness
- *   transitions, EPOLLONESHOT re-arm and the EPOLLEXCLUSIVE refusal path.
+ *   clone3(CLONE_PIDFD), pidfd_getfd(438), level-triggered epoll readiness,
+ *   EPOLLET readiness transitions, EPOLLONESHOT re-arm and the
+ *   EPOLLEXCLUSIVE refusal path.
  *
  * The binary is intentionally static: the probe runs as a real Linux ELF
  * under FerrumOS with no Linux kernel or emulator in the guest.
@@ -44,6 +45,12 @@
 #ifndef SYS_pidfd_getfd
 #define SYS_pidfd_getfd 438
 #endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+#ifndef P_PIDFD
+#define P_PIDFD 3
+#endif
 
 #ifndef SFD_NONBLOCK
 #define SFD_NONBLOCK O_NONBLOCK
@@ -80,6 +87,8 @@ struct ferrum_clone_args {
 #define F_CLONE_SIGHAND   0x00000800ULL
 #define F_CLONE_SYSVSEM   0x00040000ULL
 #define F_CLONE_THREAD    0x00010000ULL
+#define F_CLONE_PARENT_SETTID 0x00100000ULL
+#define F_CLONE_PIDFD     0x00001000ULL
 
 #define RESOLVE_NO_XDEV       0x01ULL
 #define RESOLVE_NO_MAGICLINKS 0x02ULL
@@ -456,12 +465,116 @@ static void test_clone3(void) {
     bad.set_tid_size = 1;
     CHECK_ERR(syscall(SYS_clone3, &bad, sizeof(bad)), EOPNOTSUPP,
               "clone3 set_tid unsupported");
-    memset(&bad, 0, sizeof(bad));
-    bad.flags = 0x1000; /* CLONE_PIDFD */
-    /* ENOSYS is deliberate: glibc/Firefox fall back to clone(2) only on
-       ENOSYS, and FerrumOS does not create pidfds through clone3. */
-    CHECK_ERR(syscall(SYS_clone3, &bad, sizeof(bad)), ENOSYS,
-              "clone3 CLONE_PIDFD ENOSYS fallback");
+}
+
+/* clone3(CLONE_PIDFD): allocate a leader-only pidfd atomically with the
+ * child, publish it in the pidfd field, and prove the returned handle drives
+ * poll, pidfd_send_signal and waitid(P_PIDFD).  Also cover the Linux flag and
+ * pointer rejections, and the "ignore pidfd unless requested" rule glibc
+ * relies on. */
+static void test_clone3_pidfd(void) {
+    struct ferrum_clone_args a;
+    int pfd = -1;
+    int ptid = 0;
+
+    memset(&a, 0, sizeof(a));
+    a.flags = F_CLONE_PIDFD | F_CLONE_PARENT_SETTID;
+    a.pidfd = (uint64_t)(uintptr_t)&pfd;
+    a.parent_tid = (uint64_t)(uintptr_t)&ptid;
+    a.exit_signal = SIGCHLD;
+    errno = 0;
+    long pid = syscall(SYS_clone3, &a, sizeof(a));
+    if (pid == 0) {
+        for (;;)
+            syscall(SYS_getpid);
+    }
+    CHECK(pid > 0, "clone3 CLONE_PIDFD create");
+    if (pid > 0) {
+        CHECK(pfd >= 0, "clone3 CLONE_PIDFD fd value");
+        CHECK(ptid == (int)pid, "clone3 CLONE_PIDFD parent_tid");
+        if (pfd >= 0) {
+            CHECK((fcntl(pfd, F_GETFD) & FD_CLOEXEC) != 0,
+                  "clone3 pidfd CLOEXEC");
+            struct pollfd p = { .fd = pfd, .events = POLLIN, .revents = 0 };
+            CHECK(poll(&p, 1, 0) == 0, "clone3 pidfd not ready while live");
+            errno = 0;
+            long sigret = syscall(SYS_pidfd_send_signal, pfd, SIGTERM, NULL, 0);
+            CHECK(sigret == 0, "clone3 pidfd_send_signal SIGTERM");
+            p.revents = 0;
+            CHECK(poll(&p, 1, 5000) == 1 && (p.revents & POLLIN),
+                  "clone3 pidfd ready after signal");
+            siginfo_t si;
+            memset(&si, 0, sizeof(si));
+            CHECK(waitid(P_PIDFD, (id_t)pfd, &si, WEXITED) == 0,
+                  "clone3 waitid(P_PIDFD)");
+            CHECK(si.si_pid == pid && si.si_code == CLD_KILLED &&
+                  si.si_status == SIGTERM,
+                  "clone3 waitid pid/status");
+            close(pfd);
+        } else {
+            kill((pid_t)pid, SIGKILL);
+            waitpid((pid_t)pid, NULL, 0);
+        }
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.flags = F_CLONE_PIDFD;
+    a.pidfd = 0;
+    a.exit_signal = SIGCHLD;
+    CHECK_ERR(syscall(SYS_clone3, &a, sizeof(a)), EFAULT,
+              "clone3 CLONE_PIDFD NULL pidfd");
+
+    memset(&a, 0, sizeof(a));
+    a.flags = F_CLONE_PIDFD;
+    a.pidfd = 8; /* unmapped user address */
+    a.exit_signal = SIGCHLD;
+    CHECK_ERR(syscall(SYS_clone3, &a, sizeof(a)), EFAULT,
+              "clone3 CLONE_PIDFD unmapped pidfd");
+    /* The failed copy-out must kill and reap the already-created child. */
+    int wstatus = 0;
+    errno = 0;
+    long leaked = waitpid(-1, &wstatus, WNOHANG);
+    CHECK(leaked == -1 && errno == ECHILD,
+          "clone3 pidfd copy-out failure child cleanup");
+
+    char *stack = malloc(4096);
+    CHECK(stack != NULL, "clone3 pidfd thread stack");
+    if (stack != NULL) {
+        memset(&a, 0, sizeof(a));
+        a.flags = F_CLONE_PIDFD | F_CLONE_VM | F_CLONE_THREAD |
+                  F_CLONE_SIGHAND | F_CLONE_FILES;
+        a.pidfd = (uint64_t)(uintptr_t)&pfd;
+        a.stack = (uint64_t)(uintptr_t)stack;
+        a.stack_size = 4096;
+        CHECK_ERR(syscall(SYS_clone3, &a, sizeof(a)), EINVAL,
+                  "clone3 CLONE_PIDFD|CLONE_THREAD");
+        free(stack);
+    }
+
+    memset(&a, 0, sizeof(a));
+    a.flags = F_CLONE_PIDFD | F_CLONE_PARENT_SETTID;
+    a.pidfd = (uint64_t)(uintptr_t)&pfd;
+    a.parent_tid = (uint64_t)(uintptr_t)&pfd; /* same destination */
+    a.exit_signal = SIGCHLD;
+    CHECK_ERR(syscall(SYS_clone3, &a, sizeof(a)), EINVAL,
+              "clone3 CLONE_PIDFD same result pointer");
+
+    int sentinel = 0x5a5a;
+    int ignored = sentinel;
+    memset(&a, 0, sizeof(a));
+    a.pidfd = (uint64_t)(uintptr_t)&ignored;
+    a.exit_signal = SIGCHLD;
+    pid = syscall(SYS_clone3, &a, sizeof(a));
+    if (pid == 0)
+        syscall(SYS_exit, 0);
+    CHECK(pid > 0, "clone3 pidfd field without flag");
+    if (pid > 0) {
+        int status = 0;
+        CHECK(waitpid((pid_t)pid, &status, 0) == pid,
+              "clone3 ignored pidfd waitpid");
+        CHECK(ignored == sentinel, "clone3 ignored pidfd unchanged");
+    }
+    printf("CLONE3-PIDFD-OK\n");
 }
 
 /* --------------------------------------------------------------------- */
@@ -612,6 +725,7 @@ int main(void) {
     test_signalfd();
     test_openat2();
     test_clone3();
+    test_clone3_pidfd();
     test_pidfd_getfd();
     test_epoll_level();
     if (failures != 0) {

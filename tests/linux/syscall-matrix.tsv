@@ -57,9 +57,9 @@
 53	socketpair	4	live	sys_socketpair(regs)	abi_gap_probe.c,data_movement_probe.c,ipc.c,perm_probe.c	direct:abi_gap_probe.c,data_movement_probe.c,ipc.c,perm_probe.c;required-headless	
 54	setsockopt	5	live	sys_setsockopt(regs)	ipc.c	direct:ipc.c;required-headless	
 55	getsockopt	5	live	sys_getsockopt(regs)	ipc.c,perm_probe.c	direct:ipc.c,perm_probe.c;required-headless	
-56	clone	5	live	sys_clone(regs)	modern_probe.c,process.c	direct:modern_probe.c,process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
-57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0) }	-	-	
-58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0) }	-	-	
+56	clone	5	live	sys_clone(regs)	process.c	direct:process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
+57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0) }	-	-	
+58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0) }	-	-	
 59	execve	3	live	{	dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c	direct:dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c;required-headless	
 60	exit	1	live	sys_exit_thread(regs)	modern_probe.c,seccomp_probe.c	direct:modern_probe.c,seccomp_probe.c	
 61	wait4	4	live	sys_wait4(regs)	process.c,pty_job_probe.c	direct:process.c,pty_job_probe.c;required-headless	WNOHANG/WUNTRACED/WCONTINUED subset
@@ -248,7 +248,7 @@
 244	mq_notify	2	live	sys_mq_notify(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	SIGEV_SIGNAL/SIGEV_NONE one-shot on empty->nonempty; SIGEV_THREAD EINVAL; EBUSY
 245	mq_getsetattr	3	live	sys_mq_getsetattr(regs)	-	-	mq_flags O_NONBLOCK per open descriptor; maxmsg/msgsize/curmsgs report
 246	kexec_load	4	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no kexec image loader (CONFIG_KEXEC=n model)
-247	waitid	4	live	sys_waitid(regs)	pidfd_probe.c	direct:pidfd_probe.c;required-headless	WEXITED/WNOHANG/WNOWAIT subset
+247	waitid	4	live	sys_waitid(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c;required-headless	WEXITED/WNOHANG/WNOWAIT subset
 248	add_key	5	live	sys_add_key(regs)	sec_probe.c	direct:sec_probe.c	user/keyring types; 64-byte desc, 32767-byte payload, 32 keys + 16 KiB per uid, 32 links/keyring; in-place user update; ENODEV unknown type
 249	request_key	4	live	sys_request_key(regs)	sec_probe.c	direct:sec_probe.c	searches dest then thread/process/session keyrings; no /sbin/request-key upcall (absent key is ENOKEY)
 250	keyctl	5	live	sys_keyctl(regs)	sec_probe.c	direct:sec_probe.c	GET_KEYRING_ID/JOIN/UPDATE/REVOKE/CHOWN/SETPERM/DESCRIBE/CLEAR/LINK/UNLINK/SEARCH/READ/INVALIDATE; real per-class permissions and refcounted cleanup; other commands EOPNOTSUPP
@@ -337,7 +337,7 @@
 333	io_pgetevents	6	ENOSYS	-	-	-	
 334	rseq	4	live	sys_rseq(regs)	abi_gap_probe.c	direct:abi_gap_probe.c;required-headless	registration + CPU 0; no restartable-sequence or migration handling
 335	uretprobe	0	ENOSYS	-	-	-	
-424	pidfd_send_signal	4	live	sys_pidfd_send_signal(regs)	pidfd_probe.c	direct:pidfd_probe.c	flags 0; NULL or positive-si_code siginfo (payload ignored); kill permission; generation-guarded ESRCH
+424	pidfd_send_signal	4	live	sys_pidfd_send_signal(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c	flags 0; NULL or positive-si_code siginfo (payload ignored); kill permission; generation-guarded ESRCH
 425	io_uring_setup	2	live	io_uring::sys_setup(regs)	io_uring_probe.c	direct:io_uring_probe.c	bounded M1: 2..4096 SQ entries, SINGLE_MMAP SQ/CQ rings + SQE map, CQSIZE; no SQPOLL/IOPOLL/ATTACH_WQ/CLAMP
 426	io_uring_enter	6	live	io_uring::sys_enter(regs)	io_uring_probe.c	direct:io_uring_probe.c	submit/getevents with back-pressure; no EXT_ARG timeout/sigmask, SQ_WAKEUP, taskrun or cancellation
 427	io_uring_register	4	live	io_uring::sys_register(regs)	io_uring_probe.c	direct:io_uring_probe.c	registered files and buffers; no eventfd/personality/restriction/files-update registration
@@ -348,7 +348,7 @@
 432	fsmount	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no detached mount descriptors
 433	fspick	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no mount reconfiguration interface
 434	pidfd_open	2	live	sys_pidfd_open(regs)	modern_probe.c,pidfd_probe.c,procabi_probe.c	direct:modern_probe.c,pidfd_probe.c,procabi_probe.c	Linux thread-group leaders only; no PIDFD_THREAD/PIDFD_NONBLOCK
-435	clone3	2	live	sys_clone3(regs)	modern_probe.c	direct:modern_probe.c;required-headless	version-0 args; set_tid/pidfd/cgroup unsupported; exit_signal SIGCHLD only
+435	clone3	2	live	sys_clone3(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c;required-headless	version-0 args; CLONE_PIDFD leader pidfds; set_tid/cgroup unsupported; exit_signal SIGCHLD only
 436	close_range	3	live	sys_close_range(regs)	fdtable.c	direct:fdtable.c	CLOSE_RANGE_CLOEXEC/unshare subset
 437	openat2	4	live	sys_openat2(regs)	modern_probe.c	direct:modern_probe.c	open_how + resolve subset; RESOLVE_CACHED returns ENOSYS
 438	pidfd_getfd	3	live	sys_pidfd_getfd(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c	non-pidfd EBADF; same-euid/root only; no ptrace/LSM/yama checks

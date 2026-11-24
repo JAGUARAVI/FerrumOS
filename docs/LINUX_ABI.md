@@ -160,9 +160,16 @@ linux: pid 2 exited (0)
   reports `ECHILD`. The handle is readable through `poll`/`select`/`epoll`
   once the target is a zombie or its slot is reused, and
   `waitid(P_PIDFD, ...)` reaps it.
-  `CLONE_PIDFD`, pidfd ioctls, thread-specific pidfds and an acted-upon
-  non-NULL siginfo payload are not implemented; `read` on a pidfd returns
-  `EINVAL`.
+  `clone3(CLONE_PIDFD)` creates the same handle atomically with a fork-like
+  child: the child's raw slot and `group_gen` are captured inside the fork
+  critical section before it can run, the descriptor is CLOEXEC, and a
+  copy-out failure kills/reaps the child and releases both the descriptor and
+  its pidfd-table slot. `CLONE_PIDFD|CLONE_THREAD` is `EINVAL` (this table is
+  leader-only; Linux 6.9's separate `PIDFD_THREAD` is not modelled), and
+  `CLONE_PIDFD|CLONE_PARENT_SETTID` is `EINVAL` when both fields name the same
+  destination. Legacy `clone(2)` still rejects `CLONE_PIDFD`. Pidfd ioctls,
+  thread-specific pidfds and an acted-upon non-NULL siginfo payload are not
+  implemented; `read` on a pidfd returns `EINVAL`.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
   the kernel-image page tables private to each Linux PML4, and their page
   tables when a Linux task is reaped. It releases COW/REF references and
@@ -463,8 +470,18 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
   exit signal must be passed in `exit_signal`. Supported flags are
   `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
   `CLONE_SYSVSEM`, `CLONE_SETTLS`, `CLONE_PARENT_SETTID`,
-  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID` and `CLONE_VFORK`.
-* Known-but-missing flags (`CLONE_PIDFD`, `CLONE_PARENT`, `CLONE_PTRACE`,
+  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` and
+  `CLONE_PIDFD`.
+* `CLONE_PIDFD` stores a new CLOEXEC pidfd (the same bounded handle as
+  `pidfd_open`) in `pidfd` and returns the child pid. It requires a fork-like
+  clone: `CLONE_PIDFD|CLONE_THREAD` is `EINVAL` (the acceptable subset of
+  Linux 5.2..6.8 semantics; Linux 6.9 added `PIDFD_THREAD` for thread
+  pidfds). `CLONE_PIDFD|CLONE_PARENT_SETTID` is allowed only when `pidfd`
+  and `parent_tid` are different addresses, matching `kernel_clone`'s
+  check. A NULL or non-user `pidfd` pointer is `EFAULT`; an unmapped page is
+  `EFAULT` with the child killed/reaped and the fd released. Legacy
+  `clone(2)` continues to reject `CLONE_PIDFD`.
+* Known-but-missing flags (`CLONE_PARENT`, `CLONE_PTRACE`,
   namespace flags, `CLONE_IO`, `CLONE_CLEAR_SIGHAND`,
   `CLONE_INTO_CGROUP`, ...) return `EOPNOTSUPP`; truly unknown bits return
   `EINVAL`. A non-NULL `pidfd` field is ignored unless `CLONE_PIDFD` is set
@@ -488,7 +505,11 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
 * Proven: a thread-like `CLONE_VM|CLONE_THREAD` child runs and sets a shared
   flag; a fork-like clone with `exit_signal=SIGCHLD` exits 42 and `waitpid`
   observes it; short size, CSIGNAL-in-flags, unknown flag, thread-with-exit-
-  signal and `set_tid`/`CLONE_PIDFD` return the documented errors.
+  signal and `set_tid` return the documented errors. A `CLONE_PIDFD` child
+  returns a CLOEXEC descriptor that is not ready while the child lives, becomes
+  poll-ready after `pidfd_send_signal(SIGTERM)`, and is reaped with
+  `waitid(P_PIDFD)`; NULL/unmapped pidfd pointers, same-pointer
+  `CLONE_PARENT_SETTID` and `CLONE_PIDFD|CLONE_THREAD` are rejected.
   `test-threads` and `tests/linux/fdtable.c` `pthread_create` exercise
   glibc's real clone3 path.
 
@@ -917,7 +938,8 @@ ET no-repeat/new-edge, one-shot disarm/re-arm and the exclusive refusal.
 * `openat2` `RESOLVE_NO_XDEV`/`RESOLVE_NO_MAGICLINKS`/`RESOLVE_IN_ROOT` and
   intermediate-symlink tracking under `RESOLVE_NO_SYMLINKS` are not
   implemented.
-* `CLONE_PIDFD`, clone3 `set_tid`, `cgroup` and non-`SIGCHLD` exit signals
+* `CLONE_PIDFD|CLONE_THREAD` (leader-only handle table; no `PIDFD_THREAD`),
+  clone3 `set_tid`, `cgroup` and non-`SIGCHLD` exit signals
   are not implemented.
 
 ## Process-control, signal queues and futex2

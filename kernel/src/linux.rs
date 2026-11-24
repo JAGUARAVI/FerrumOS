@@ -18697,6 +18697,55 @@ fn fork_child_regs(r: &LinuxRegs, child_stack: u64) -> sched::UserRegs {
     c
 }
 
+/// Kill and release a child that must not be published because the clone3
+/// pidfd could not be installed.  The caller holds interrupts disabled and
+/// Linux tasks are BSP-pinned, so the child has not been scheduled yet;
+/// terminate+reap drops its descriptor table and address-space reference.
+unsafe fn abort_clone_child(pid: u32) {
+    sched::terminate(pid, SIGKILL as u8);
+    let _ = sched::reap(pid);
+}
+
+/// Capture the just-created child in the pidfd table, install a CLOEXEC
+/// descriptor in the caller's table and publish its number to `pidfd_user`.
+/// Called inside the fork critical section (before the child can run) so the
+/// captured `(pid, tid, group_gen)` cannot race reaping.  On any failure the
+/// child is killed/reaped and the descriptor or pidfd object is released.
+unsafe fn publish_clone_pidfd(
+    pid: u32,
+    pidfd_user: u64,
+    parent_pml4: u64,
+) -> Result<(), i64> {
+    let id = match crate::pidfd::create(pid) {
+        Ok(id) => id,
+        Err(crate::pidfd::CreateError::NoTask) => {
+            abort_clone_child(pid);
+            return Err(ESRCH as i64);
+        }
+        Err(crate::pidfd::CreateError::TableFull) => {
+            abort_clone_child(pid);
+            return Err(ENFILE as i64);
+        }
+    };
+    let fd = install_kind(crate::pipe::FD_PIDFD, id, 0, 0, true);
+    if fd < 0 {
+        // install_kind consumes the pidfd object on this path.
+        abort_clone_child(pid);
+        return Err(fd);
+    }
+    let fd_bytes = (fd as i32).to_le_bytes();
+    if write_user(parent_pml4, pidfd_user, &fd_bytes).is_err() {
+        // Undo both publications: the descriptor in the caller and the child.
+        let table = fd_table_peek();
+        if !table.is_null() {
+            let _ = fdtable::close(table, fd as i32);
+        }
+        abort_clone_child(pid);
+        return Err(EFAULT as i64);
+    }
+    Ok(())
+}
+
 unsafe fn do_fork(
     r: &mut LinuxRegs,
     f: u64,
@@ -18704,9 +18753,10 @@ unsafe fn do_fork(
     parent_tid: u64,
     child_tid: u64,
     tls: u64,
+    pidfd_user: u64,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID
-        | CLONE_CHILD_CLEARTID;
+        | CLONE_CHILD_CLEARTID | CLONE_PIDFD;
     if f & !ALLOWED != 0 {
         return EINVAL as i64;
     }
@@ -18787,6 +18837,12 @@ unsafe fn do_fork(
             return EFAULT as i64;
         }
     }
+    if f & CLONE_PIDFD != 0 {
+        if let Err(e) = publish_clone_pidfd(pid, pidfd_user, src) {
+            cpu::restore_flags(flags);
+            return e;
+        }
+    }
     cpu::restore_flags(flags);
     caller_pid as i64
 }
@@ -18796,9 +18852,10 @@ unsafe fn do_vfork(
     f: u64,
     parent_tid: u64,
     child_stack: u64,
+    pidfd_user: u64,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID
-        | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_SETTLS;
+        | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_SETTLS | CLONE_PIDFD;
     if f & !ALLOWED != 0 {
         return EINVAL as i64;
     }
@@ -18860,6 +18917,12 @@ unsafe fn do_vfork(
             sched::terminate(pid, SIGKILL as u8);
             cpu::restore_flags(flags);
             return EFAULT as i64;
+        }
+    }
+    if f & CLONE_PIDFD != 0 {
+        if let Err(e) = publish_clone_pidfd(pid, pidfd_user, pml4) {
+            cpu::restore_flags(flags);
+            return e;
         }
     }
     cpu::restore_flags(flags);
@@ -19478,13 +19541,16 @@ const USER_SPACE_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// clone(2): thread (`CLONE_VM|CLONE_THREAD`), fork (no `CLONE_VM`) and
 /// vfork (`CLONE_VM|CLONE_VFORK`) forms.
 fn sys_clone(r: &mut LinuxRegs) -> i64 {
-    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8)
+    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8, 0)
 }
 
 /// Shared clone body.  `r` is the untouched syscall register image: the child
 /// frame for a CLONE_THREAD sibling must inherit the caller's GPRs exactly as
 /// Linux does (glibc's clone3 wrapper keeps its start routine in RDX and the
 /// argument in R8 across the syscall).
+///
+/// `pidfd_user` is nonzero only for `clone3(CLONE_PIDFD)`; legacy `clone(2)`
+/// uses `parent_tid` for the pidfd on Linux and remains unsupported here.
 fn sys_clone_common(
     r: &mut LinuxRegs,
     flags: u64,
@@ -19492,6 +19558,7 @@ fn sys_clone_common(
     parent_tid: u64,
     child_tid: u64,
     tls: u64,
+    pidfd_user: u64,
 ) -> i64 {
     let sig = flags & 0xff;
     let f = flags & !0xff;
@@ -19506,15 +19573,23 @@ fn sys_clone_common(
         | CLONE_CHILD_SETTID
         | CLONE_CHILD_CLEARTID
         | CLONE_VFORK;
-    if f & !SUPPORTED != 0 {
+    let supported = SUPPORTED | if pidfd_user != 0 { CLONE_PIDFD } else { 0 };
+    if f & !supported != 0 {
+        return EINVAL as i64;
+    }
+    // Linux 5.2..6.8 (and this kernel's leader-only pidfd table) reject a
+    // thread pidfd; Linux 6.9 added PIDFD_THREAD and permits it.
+    if f & CLONE_PIDFD != 0 && f & CLONE_THREAD != 0 {
         return EINVAL as i64;
     }
     if f & CLONE_VM == 0 {
         let _ = sig;
-        return unsafe { do_fork(r, f, child_stack, parent_tid, child_tid, tls) };
+        return unsafe {
+            do_fork(r, f, child_stack, parent_tid, child_tid, tls, pidfd_user)
+        };
     }
     if f & CLONE_THREAD == 0 {
-        return unsafe { do_vfork(r, f, parent_tid, child_stack) };
+        return unsafe { do_vfork(r, f, parent_tid, child_stack, pidfd_user) };
     }
     if sig != 0 || f & CLONE_SIGHAND == 0 || f & CLONE_FILES == 0 {
         return EINVAL as i64;
@@ -19646,10 +19721,10 @@ const CLONE3_SUPPORTED: u64 = CLONE_VM
     | CLONE_PARENT_SETTID
     | CLONE_CHILD_CLEARTID
     | CLONE_CHILD_SETTID
-    | CLONE_VFORK;
+    | CLONE_VFORK
+    | CLONE_PIDFD;
 
-const CLONE3_KNOWN_UNSUPPORTED: u64 = CLONE_PIDFD
-    | 0x0000_2000 // CLONE_PTRACE
+const CLONE3_KNOWN_UNSUPPORTED: u64 = 0x0000_2000 // CLONE_PTRACE
     | 0x0000_8000 // CLONE_PARENT
     | 0x0080_0000 // CLONE_UNTRACED
     | 0x0002_0000 // CLONE_NEWNS
@@ -19699,6 +19774,7 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
     }
     let rd = |off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
     let flags = rd(0);
+    let pidfd = rd(8);
     let child_tid = rd(16);
     let parent_tid = rd(24);
     let exit_signal = rd(32);
@@ -19718,10 +19794,26 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
     if unknown != 0 {
         return EINVAL as i64;
     }
-    // Checked before the generic known-unsupported mask: glibc/Firefox call
-    // clone3 with CLONE_PIDFD and only fall back to clone(2) on ENOSYS.
-    if flags & CLONE_PIDFD != 0 {
-        return ENOSYS as i64;
+    let want_pidfd = flags & CLONE_PIDFD != 0;
+    if want_pidfd {
+        // clone3 permits CLONE_PARENT_SETTID alongside CLONE_PIDFD only when
+        // the two result pointers differ (kernel_clone's modern check).
+        if flags & CLONE_PARENT_SETTID != 0 && pidfd == parent_tid {
+            return EINVAL as i64;
+        }
+        // The pidfd table captures thread-group leaders only, so a thread
+        // pidfd is not representable.  Linux 5.2..6.8 and clone3(2) reject
+        // this combination with EINVAL (Linux 6.9 added CLONE_THREAD pidfds
+        // through the separate PIDFD_THREAD flag, which is not supported).
+        if flags & CLONE_THREAD != 0 {
+            return EINVAL as i64;
+        }
+        // Linux's put_user(fd, pidfd) would fault for a NULL or non-user
+        // destination; reject it before creating a child, and let write_user
+        // report EFAULT for an unmapped page after the child exists.
+        if pidfd == 0 || pidfd >= USER_SPACE_LIMIT {
+            return EFAULT as i64;
+        }
     }
     if flags & CLONE3_KNOWN_UNSUPPORTED != 0 {
         return EOPNOTSUPP as i64;
@@ -19773,6 +19865,7 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
         parent_tid,
         child_tid,
         tls,
+        if want_pidfd { pidfd } else { 0 },
     )
 }
 
@@ -24364,8 +24457,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         153 => sys_vhangup(regs),
         325 => sys_mlock2(regs),
         56 => sys_clone(regs),
-        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0) },
-        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0) },
+        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0) },
+        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0) },
         59 => {
             let a = regs.rdi;
             let b = regs.rsi;

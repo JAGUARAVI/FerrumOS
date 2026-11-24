@@ -770,6 +770,7 @@ def main() -> int:
             out_pidfd = q.read_until(rb"ferrum:/# ", 120)
             transcript.append(out_pidfd)
             for marker in (b"PIDFD-SELF-OK", b"PIDFD-REUSE-OK",
+                           b"PIDFD-CLONE3-OK",
                            b"PIDFD-TERM-OK", b"PIDFD-KILL-OK",
                            b"PIDFD-OK"):
                 if marker not in out_pidfd:
@@ -949,13 +950,15 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out6):
                 failures.append("fd table probe did not exit 0")
 
-            # Modern ABI: signalfd4/signalfd, openat2, clone3, pidfd_getfd,
-            # epoll level readiness, EPOLLET transitions and EPOLLONESHOT re-arm.
+            # Modern ABI: signalfd4/signalfd, openat2, clone3,
+            # clone3(CLONE_PIDFD), pidfd_getfd, epoll level readiness,
+            # EPOLLET transitions and EPOLLONESHOT re-arm.
             q.send("linux /disk/bin/modernprobe")
             out_modern = q.read_until(rb"ferrum:/# ", 240)
             transcript.append(out_modern)
             for marker in (b"SIGNALFD-OK", b"OPENAT2-OK", b"CLONE3-OK",
-                           b"PIDFD-GETFD-OK", b"EPOLL-OK", b"MODERN-OK"):
+                           b"CLONE3-PIDFD-OK", b"PIDFD-GETFD-OK",
+                           b"EPOLL-OK", b"MODERN-OK"):
                 if marker not in out_modern:
                     failures.append(
                         "modern probe: " + marker.decode() + " missing; got:\n"

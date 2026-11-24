@@ -6,9 +6,11 @@
 //! after reaping never silently retargets an old pidfd.  Readiness is "the
 //! task is a zombie or its slot was reaped/reused"; `pidfd_send_signal`
 //! resolves the same identity, then reuses the normal signal-permission and
-//! delivery path.  This is deliberately smaller than Linux: only thread-group
-//! leaders are captured, and there is no `CLONE_PIDFD`, ioctl introspection or
-//! siginfo payload.
+//! delivery path.  `clone3(CLONE_PIDFD)` uses the same table: the fork path
+//! captures the child's raw slot and generation before the child can run, then
+//! installs a CLOEXEC descriptor in the parent.  This is deliberately smaller
+//! than Linux: only thread-group leaders are captured, and there is no
+//! ioctl introspection or siginfo payload.
 
 use crate::linux::ABI_LINUX;
 use crate::sched;
