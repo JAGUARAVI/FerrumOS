@@ -58,8 +58,8 @@
 54	setsockopt	5	live	sys_setsockopt(regs)	ipc.c	direct:ipc.c;required-headless	
 55	getsockopt	5	live	sys_getsockopt(regs)	ipc.c,perm_probe.c	direct:ipc.c,perm_probe.c;required-headless	
 56	clone	5	live	sys_clone(regs)	process.c	direct:process.c;required-headless	CLONE_VM/FS/FILES/SIGHAND/THREAD/SYSVSEM/SETTLS/*SETTID/CLEARTID/VFORK
-57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0) }	-	-	
-58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0) }	-	-	
+57	fork	0	live	unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0, false) }	-	-	
+58	vfork	0	live	unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0, false) }	-	-	
 59	execve	3	live	{	dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c	direct:dash_pty_job.c,exec_dash.c,link_probe.c,process.c,seccomp_probe.c,timer_probe.c;required-headless	
 60	exit	1	live	sys_exit_thread(regs)	modern_probe.c,seccomp_probe.c	direct:modern_probe.c,seccomp_probe.c	
 61	wait4	4	live	sys_wait4(regs)	process.c,pty_job_probe.c	direct:process.c,pty_job_probe.c;required-headless	WNOHANG/WUNTRACED/WCONTINUED subset
@@ -348,7 +348,7 @@
 432	fsmount	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no detached mount descriptors
 433	fspick	3	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no mount reconfiguration interface
 434	pidfd_open	2	live	sys_pidfd_open(regs)	modern_probe.c,pidfd_probe.c,procabi_probe.c	direct:modern_probe.c,pidfd_probe.c,procabi_probe.c	Linux thread-group leaders only; no PIDFD_THREAD/PIDFD_NONBLOCK
-435	clone3	2	live	sys_clone3(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c;required-headless	version-0 args; CLONE_PIDFD leader pidfds; set_tid/cgroup unsupported; exit_signal SIGCHLD only
+435	clone3	2	live	sys_clone3(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c;required-headless	version-0 args; CLONE_PIDFD leader pidfds; CLONE_CLEAR_SIGHAND; set_tid/cgroup unsupported; exit_signal SIGCHLD only
 436	close_range	3	live	sys_close_range(regs)	fdtable.c	direct:fdtable.c	CLOSE_RANGE_CLOEXEC/unshare subset
 437	openat2	4	live	sys_openat2(regs)	modern_probe.c	direct:modern_probe.c	open_how + resolve subset; RESOLVE_CACHED returns ENOSYS
 438	pidfd_getfd	3	live	sys_pidfd_getfd(regs)	modern_probe.c,pidfd_probe.c	direct:modern_probe.c,pidfd_probe.c	non-pidfd EBADF; same-euid/root only; no ptrace/LSM/yama checks

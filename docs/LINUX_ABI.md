@@ -481,8 +481,8 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
   exit signal must be passed in `exit_signal`. Supported flags are
   `CLONE_VM`, `CLONE_FS`, `CLONE_FILES`, `CLONE_SIGHAND`, `CLONE_THREAD`,
   `CLONE_SYSVSEM`, `CLONE_SETTLS`, `CLONE_PARENT_SETTID`,
-  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK` and
-  `CLONE_PIDFD`.
+  `CLONE_CHILD_SETTID`, `CLONE_CHILD_CLEARTID`, `CLONE_VFORK`,
+  `CLONE_PIDFD` and `CLONE_CLEAR_SIGHAND`.
 * `CLONE_PIDFD` stores a new CLOEXEC pidfd (the same bounded handle as
   `pidfd_open`) in `pidfd` and returns the child pid. It requires a fork-like
   clone: `CLONE_PIDFD|CLONE_THREAD` is `EINVAL` (the acceptable subset of
@@ -492,10 +492,15 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
   check. A NULL or non-user `pidfd` pointer is `EFAULT`; an unmapped page is
   `EFAULT` with the child killed/reaped and the fd released. Legacy
   `clone(2)` continues to reject `CLONE_PIDFD`.
+* `CLONE_CLEAR_SIGHAND` resets the child's signal dispositions to `SIG_DFL`
+  after the fork/vfork signal-state copy. It is `EINVAL` together with
+  `CLONE_SIGHAND` (the thread path requires `CLONE_SIGHAND`), matching
+  Linux's incompatibility rule. The `modern_probe.c` vfork-like child
+  installs a parent `SIGUSR1` handler and requires the child to observe
+  `SIG_DFL`.
 * Known-but-missing flags (`CLONE_PARENT`, `CLONE_PTRACE`,
-  namespace flags, `CLONE_IO`, `CLONE_CLEAR_SIGHAND`,
-  `CLONE_INTO_CGROUP`, ...) return `EOPNOTSUPP`; truly unknown bits return
-  `EINVAL`. A non-NULL `pidfd` field is ignored unless `CLONE_PIDFD` is set
+  namespace flags, `CLONE_IO`, `CLONE_INTO_CGROUP`, ...) return
+  `EOPNOTSUPP`; truly unknown bits return `EINVAL`. A non-NULL `pidfd` field is ignored unless `CLONE_PIDFD` is set
   (glibc fills it unconditionally for `pthread_create`). `set_tid`/
   `set_tid_size` and `cgroup` are `EOPNOTSUPP` when used.
 * `exit_signal` must be 0 for `CLONE_THREAD`; fork-like clones accept 0 or
