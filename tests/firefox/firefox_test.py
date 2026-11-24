@@ -692,6 +692,7 @@ def main() -> int:
     else:
         modes = ["bios", "uefi"] if a.mode == "both" else [a.mode]
 
+    os.makedirs(BUILD, exist_ok=True)
     image = a.image or ensure_artifacts(a.skip_image_build, a.rebuild_image)
     if not os.path.exists(image):
         print(f"firefox_test: missing image {image}", file=sys.stderr)
