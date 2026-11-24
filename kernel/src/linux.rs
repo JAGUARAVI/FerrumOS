@@ -19467,6 +19467,7 @@ unsafe fn do_fork(
     child_tid: u64,
     tls: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID
         | CLONE_CHILD_CLEARTID | CLONE_PIDFD;
@@ -19536,6 +19537,10 @@ unsafe fn do_fork(
         (*c).fs_base = fs;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        if clear_sighand && (*c).sig_state != 0 {
+            let st = &mut *((*c).sig_state as *mut SigState);
+            st.actions = [KSigAction::new(); SIG_MAX];
+        }
         let tidb = local_pid.to_le_bytes();
         if f & CLONE_CHILD_SETTID != 0 && child_tid != 0 {
             let _ = write_user(dst, child_tid, &tidb);
@@ -19568,6 +19573,7 @@ unsafe fn do_vfork(
     parent_tid: u64,
     child_stack: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     const ALLOWED: u64 = CLONE_VM | CLONE_VFORK | CLONE_PARENT_SETTID
         | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_SETTLS | CLONE_PIDFD;
@@ -19622,6 +19628,10 @@ unsafe fn do_vfork(
         (*c).fs_base = (*cur).fs_base;
         (*c).gs_base = (*cur).gs_base;
         (*c).sig_state = clone_sig_state((*group).sig_state);
+        if clear_sighand && (*c).sig_state != 0 {
+            let st = &mut *((*c).sig_state as *mut SigState);
+            st.actions = [KSigAction::new(); SIG_MAX];
+        }
         if f & CLONE_CHILD_SETTID != 0 && r.r10 != 0 {
             let _ = write_user(pml4, r.r10, &pid_bytes);
         }
@@ -20277,7 +20287,7 @@ const USER_SPACE_LIMIT: u64 = 0x0000_8000_0000_0000;
 /// clone(2): thread (`CLONE_VM|CLONE_THREAD`), fork (no `CLONE_VM`) and
 /// vfork (`CLONE_VM|CLONE_VFORK`) forms.
 fn sys_clone(r: &mut LinuxRegs) -> i64 {
-    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8, 0)
+    sys_clone_common(r, r.rdi, r.rsi, r.rdx, r.r10, r.r8, 0, false)
 }
 
 /// Shared clone body.  `r` is the untouched syscall register image: the child
@@ -20295,6 +20305,7 @@ fn sys_clone_common(
     child_tid: u64,
     tls: u64,
     pidfd_user: u64,
+    clear_sighand: bool,
 ) -> i64 {
     let sig = flags & 0xff;
     let f = flags & !0xff;
@@ -20321,11 +20332,16 @@ fn sys_clone_common(
     if f & CLONE_VM == 0 {
         let _ = sig;
         return unsafe {
-            do_fork(r, f, child_stack, parent_tid, child_tid, tls, pidfd_user)
+            do_fork(r, f, child_stack, parent_tid, child_tid, tls, pidfd_user, clear_sighand)
         };
     }
     if f & CLONE_THREAD == 0 {
-        return unsafe { do_vfork(r, f, parent_tid, child_stack, pidfd_user) };
+        return unsafe { do_vfork(r, f, parent_tid, child_stack, pidfd_user, clear_sighand) };
+    }
+    if clear_sighand {
+        // CLONE_CLEAR_SIGHAND is incompatible with CLONE_SIGHAND, which the
+        // thread path requires.
+        return EINVAL as i64;
     }
     if sig != 0 || f & CLONE_SIGHAND == 0 || f & CLONE_FILES == 0 {
         return EINVAL as i64;
@@ -20473,7 +20489,6 @@ const CLONE3_KNOWN_UNSUPPORTED: u64 = 0x0000_2000 // CLONE_PTRACE
     | 0x2000_0000 // CLONE_NEWPID
     | 0x4000_0000 // CLONE_NEWNET
     | 0x8000_0000 // CLONE_IO
-    | CLONE_CLEAR_SIGHAND
     | CLONE_INTO_CGROUP;
 
 fn sys_clone3(r: &mut LinuxRegs) -> i64 {
@@ -20553,6 +20568,11 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
             return EFAULT as i64;
         }
     }
+    let clear_sighand = flags & CLONE_CLEAR_SIGHAND != 0;
+    if clear_sighand && flags & CLONE_SIGHAND != 0 {
+        return EINVAL as i64;
+    }
+    let flags = flags & !CLONE_CLEAR_SIGHAND;
     if flags & CLONE3_KNOWN_UNSUPPORTED != 0 {
         return EOPNOTSUPP as i64;
     }
@@ -20604,6 +20624,7 @@ fn sys_clone3(r: &mut LinuxRegs) -> i64 {
         child_tid,
         tls,
         if want_pidfd { pidfd } else { 0 },
+        clear_sighand,
     )
 }
 
@@ -26426,8 +26447,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         153 => sys_vhangup(regs),
         325 => sys_mlock2(regs),
         56 => sys_clone(regs),
-        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0) },
-        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0) },
+        57 => unsafe { do_fork(regs, 0, 0, 0, 0, 0, 0, false) },
+        58 => unsafe { do_vfork(regs, CLONE_VFORK, 0, 0, 0, false) },
         59 => {
             let a = regs.rdi;
             let b = regs.rsi;

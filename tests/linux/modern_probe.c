@@ -89,6 +89,8 @@ struct ferrum_clone_args {
 #define F_CLONE_THREAD    0x00010000ULL
 #define F_CLONE_PARENT_SETTID 0x00100000ULL
 #define F_CLONE_PIDFD     0x00001000ULL
+#define F_CLONE_VFORK     0x00004000ULL
+#define F_CLONE_CLEAR_SIGHAND 0x100000000ULL
 
 #define RESOLVE_NO_XDEV       0x01ULL
 #define RESOLVE_NO_MAGICLINKS 0x02ULL
@@ -369,6 +371,19 @@ static int clone3_thread_child(void *arg) {
     return 0;
 }
 
+static volatile int clone3_clear_state;
+static void clone3_clear_handler(int sig) { (void)sig; }
+
+static int clone3_clear_child(void *arg) {
+    (void)arg;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    if (sigaction(SIGUSR1, NULL, &sa) == 0) {
+        clone3_clear_state = (sa.sa_handler == SIG_DFL) ? 1 : 2;
+    }
+    return 0;
+}
+
 /*
  * Raw clone3 with a new stack cannot return through glibc's generic syscall()
  * wrapper: the child's RSP is the new stack, so the wrapper's `ret` would pop
@@ -438,6 +453,42 @@ static void test_clone3(void) {
         CHECK(waitpid((pid_t)pid, &status, 0) == pid, "clone3 waitpid");
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42,
               "clone3 child exit code");
+    }
+
+    /* CLONE_CLEAR_SIGHAND: a vfork-like child must start with SIG_DFL
+       handlers even though the parent installed one. */
+    {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = clone3_clear_handler;
+        CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, "install SIGUSR1 handler");
+        char *cstack = malloc(stack_size);
+        CHECK(cstack != NULL, "clear-sighand stack alloc");
+        if (cstack != NULL) {
+            struct ferrum_clone_args c;
+            memset(&c, 0, sizeof(c));
+            c.flags = F_CLONE_VM | F_CLONE_VFORK | F_CLONE_CLEAR_SIGHAND;
+            c.stack = (uint64_t)(uintptr_t)cstack;
+            c.stack_size = (uint64_t)stack_size;
+            clone3_clear_state = 0;
+            errno = 0;
+            long cr = clone3_thread_call(&c, clone3_clear_child, NULL);
+            CHECK(cr > 0, "clone3 clear-sighand create");
+            CHECK(clone3_clear_state == 1,
+                  "clone3 clear-sighand child got SIG_DFL");
+            free(cstack);
+        }
+        signal(SIGUSR1, SIG_DFL);
+    }
+
+    /* CLONE_CLEAR_SIGHAND is incompatible with CLONE_SIGHAND. */
+    {
+        struct ferrum_clone_args conflict;
+        memset(&conflict, 0, sizeof(conflict));
+        conflict.flags = F_CLONE_VM | F_CLONE_SIGHAND | F_CLONE_THREAD
+                       | F_CLONE_CLEAR_SIGHAND;
+        CHECK_ERR(syscall(SYS_clone3, &conflict, sizeof(conflict)), EINVAL,
+                  "clone3 clear-sighand + sighand");
     }
 
     /* Validation: short size, reserved CSIGNAL bits, unknown flags,
