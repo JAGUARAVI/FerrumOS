@@ -7,9 +7,12 @@ include!("../userlib.rs");
 fn kind_name(kind: u8) -> &'static [u8] {
     match kind {
         0 => b"memfs",
-        1 => b"fat32",
-        2 => b"ferrumfs2",
-        3 => b"devtmpfs",
+        // Kind 1 was FerrumFS1 and is no longer produced; the numeric
+        // MountInfo ABI preserves the old gap, so FFS2 stays kind 3.
+        1 => b"unknown",
+        2 => b"fat32",
+        3 => b"ferrumfs2",
+        4 => b"devtmpfs",
         _ => b"unknown",
     }
 }
