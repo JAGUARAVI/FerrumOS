@@ -7799,36 +7799,41 @@ const POLLNVAL: u16 = 0x020;
 
 /// Events available on one descriptor.  Returned in `(readable, writable,
 /// hup)` form so `poll` can mask POLLIN/POLLOUT while always reporting HUP.
+unsafe fn open_readiness(open: *mut fdtable::OpenFile) -> Option<(bool, bool, bool)> {
+    if open.is_null() {
+        return None;
+    }
+    let id = (*open).pipe;
+    match (*open).kind {
+        FD_EVENTFD => {
+            let e = (id as usize) < EVENTFD_MAX && EVENTFDS[id as usize].used;
+            Some((e && EVENTFDS[id as usize].count > 0,
+                  e && EVENTFDS[id as usize].count < u64::MAX,
+                  false))
+        }
+        FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
+        crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
+        crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
+        crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
+        crate::procfs::FD_PROCFS => Some((true, false, false)),
+        crate::sysfs::FD_SYSFS => Some((true, false, false)),
+        FD_EPOLL => Some((false, false, false)),
+        _ => fdtable::open_readiness(open),
+    }
+}
+
 fn fd_readiness(fd: i32) -> Option<(bool, bool, bool)> {
     let open = unsafe { fd_open(fd) };
     if open.is_null() {
         return None;
     }
-    let r = unsafe {
-        let id = (*open).pipe;
-        match (*open).kind {
-            FD_EVENTFD => {
-                let e = (id as usize) < EVENTFD_MAX && EVENTFDS[id as usize].used;
-                Some((e && EVENTFDS[id as usize].count > 0,
-                      e && EVENTFDS[id as usize].count < u64::MAX,
-                      false))
-            }
-            FD_TIMERFD => Some((timerfd_poll(id) > 0, false, false)),
-            crate::pipe::FD_INOTIFY => Some((crate::inotify::pending(id), false, false)),
-            crate::pipe::FD_PIDFD => Some((crate::pidfd::exited(id), false, false)),
-            crate::pipe::FD_SIGNALFD => Some((signalfd_ready(id), false, false)),
-            crate::procfs::FD_PROCFS => Some((true, false, false)),
-            crate::sysfs::FD_SYSFS => Some((true, false, false)),
-            FD_EPOLL => Some((false, false, false)),
-            _ => fdtable::open_readiness(open),
-        }
-    };
+    let r = unsafe { open_readiness(open) };
     unsafe { fdtable::open_put(open) };
     r
 }
 
-fn poll_one(fd: i32, events: u16) -> u16 {
-    let Some((r, w, hup)) = fd_readiness(fd) else {
+fn poll_revents(ready: Option<(bool, bool, bool)>, events: u16) -> u16 {
+    let Some((r, w, hup)) = ready else {
         return POLLNVAL;
     };
     let mut rev = 0u16;
@@ -7842,6 +7847,14 @@ fn poll_one(fd: i32, events: u16) -> u16 {
         rev |= POLLHUP;
     }
     rev
+}
+
+fn poll_one(fd: i32, events: u16) -> u16 {
+    poll_revents(fd_readiness(fd), events)
+}
+
+fn poll_one_open(open: *mut fdtable::OpenFile, events: u16) -> u16 {
+    poll_revents(unsafe { open_readiness(open) }, events)
 }
 
 /// `poll(2)` with real readiness for pipes, unix sockets, PTYs and memfds.
@@ -11580,6 +11593,13 @@ unsafe fn eventfd_create(init: u32, sema: bool) -> Option<u8> {
     None
 }
 
+pub(crate) unsafe fn eventfd_release(id: u8) {
+    let i = id as usize;
+    if i < EVENTFD_MAX {
+        EVENTFDS[i] = EventFd { used: false, sema: false, count: 0 };
+    }
+}
+
 const TIMERFD_MAX: usize = 8;
 
 #[derive(Clone, Copy)]
@@ -11605,6 +11625,13 @@ unsafe fn timerfd_create() -> Option<u8> {
         }
     }
     None
+}
+
+pub(crate) unsafe fn timerfd_release(id: u8) {
+    let i = id as usize;
+    if i < TIMERFD_MAX {
+        TIMERFDS[i] = TimerFd { used: false, next: 0, interval: 0, expirations: 0 };
+    }
 }
 
 unsafe fn timerfd_poll(id: u8) -> u64 {
@@ -11638,6 +11665,10 @@ const EPOLL_ENTRIES: usize = 16;
 struct EpEntry {
     used: bool,
     fd: i32,
+    /// Owned reference to the watched open file description.  This keeps the
+    /// object (and its pipe/eventfd/timerfd slot) alive after the caller closes
+    /// the original descriptor, exactly like Linux epoll.
+    open: *mut fdtable::OpenFile,
     events: u32,
     data: u64,
     /// Last readiness returned for an edge-triggered entry; 0 means the
@@ -11649,7 +11680,7 @@ struct EpEntry {
 
 impl EpEntry {
     const fn new() -> Self {
-        EpEntry { used: false, fd: -1, events: 0, data: 0,
+        EpEntry { used: false, fd: -1, open: core::ptr::null_mut(), events: 0, data: 0,
                   last_rev: 0, armed: true }
     }
 }
@@ -11676,7 +11707,7 @@ unsafe fn epoll_create_obj() -> Option<u8> {
     for i in 0..EPOLL_MAX {
         if !EPOLLS[i].used {
             for e in EPOLLS[i].entries.iter_mut() {
-                e.used = false;
+                *e = EpEntry::new();
             }
             EPOLLS[i].hot = 0;
             EPOLLS[i].used = true;
@@ -11684,6 +11715,27 @@ unsafe fn epoll_create_obj() -> Option<u8> {
         }
     }
     None
+}
+
+/// Drop every open-file reference held by an epoll object.  Called from
+/// `fdtable::release_kind` when the last epoll descriptor is closed.
+pub(crate) unsafe fn epoll_release(id: u8) {
+    let i = id as usize;
+    if i >= EPOLL_MAX {
+        return;
+    }
+    let mut refs = [core::ptr::null_mut(); EPOLL_ENTRIES];
+    for (j, e) in EPOLLS[i].entries.iter_mut().enumerate() {
+        refs[j] = e.open;
+        *e = EpEntry::new();
+    }
+    EPOLLS[i].hot = 0;
+    EPOLLS[i].used = false;
+    for p in refs {
+        if !p.is_null() {
+            fdtable::open_put(p);
+        }
+    }
 }
 
 /// Build a timespec millisecond value from a user pointer.
@@ -12320,8 +12372,12 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         if op == 2 {
             for i in 0..EPOLL_ENTRIES {
                 if ep.entries[i].used && ep.entries[i].fd == target {
-                    ep.entries[i].used = false;
+                    let held = ep.entries[i].open;
+                    ep.entries[i] = EpEntry::new();
                     ep.hot &= !(1u16 << i);
+                    if !held.is_null() {
+                        fdtable::open_put(held);
+                    }
                     fdtable::open_put(open);
                     return 0;
                 }
@@ -12333,28 +12389,25 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
             fdtable::open_put(open);
             return EINVAL as i64;
         }
-        // Linux rejects a target descriptor that is not open before storing
-        // the entry; without this check a closed fd would later poll as NVAL.
+        // Epoll owns a reference to the target description.  Closing the
+        // caller's descriptor must not retarget this watch if the fd number is
+        // later reused.
         let target_open = fd_open(target);
         if target_open.is_null() {
             fdtable::open_put(open);
             return EBADF as i64;
         }
-        fdtable::open_put(target_open);
         let mut b = [0u8; 12];
         let pml4 = (*sched::current()).pml4;
         if evp == 0 || copy_from_user(pml4, evp, &mut b).is_err() {
+            fdtable::open_put(target_open);
             fdtable::open_put(open);
             return EFAULT as i64;
         }
         let events = u32::from_le_bytes(b[0..4].try_into().unwrap());
         let data = u64::from_le_bytes(b[4..12].try_into().unwrap());
-        // EPOLLEXCLUSIVE is a wakeup-distribution hint between multiple
-        // epoll waiters.  This kernel has one BSP and one blocked task at a
-        // time, so refuse it rather than pretend to implement the Linux
-        // exclusive-wakeup contract.  EPOLLET and EPOLLONESHOT have real
-        // per-entry state below.
         if events & EPOLLEXCLUSIVE != 0 {
+            fdtable::open_put(target_open);
             fdtable::open_put(open);
             return EOPNOTSUPP as i64;
         }
@@ -12367,45 +12420,54 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                     e.last_rev = 0;
                     e.armed = true;
                     ep.hot |= 1u16 << i;
+                    fdtable::open_put(target_open);
                     fdtable::open_put(open);
                     return 0;
                 }
             }
+            fdtable::open_put(target_open);
             fdtable::open_put(open);
             return ENOENT as i64;
         }
         for e in ep.entries.iter() {
             if e.used && e.fd == target {
+                fdtable::open_put(target_open);
                 fdtable::open_put(open);
                 return EEXIST as i64;
             }
         }
         for i in 0..EPOLL_ENTRIES {
             if !ep.entries[i].used {
-                ep.entries[i] = EpEntry { used: true, fd: target, events, data,
-                                          last_rev: 0, armed: true };
+                ep.entries[i] = EpEntry {
+                    used: true,
+                    fd: target,
+                    open: target_open,
+                    events,
+                    data,
+                    last_rev: 0,
+                    armed: true,
+                };
                 ep.hot |= 1u16 << i;
                 fdtable::open_put(open);
                 return 0;
             }
         }
+        fdtable::open_put(target_open);
         fdtable::open_put(open);
         -28 // ENOSPC
     }
 }
-
 /// Map an epoll entry to the pipe endpoint it watches, when the target is a
 /// pipe read/write end.  Every other descriptor kind returns `None`, which
-/// keeps the wait on the timer path.
-fn pipe_watch_target(fd: i32, events: u32) -> Option<crate::pipe::Watch> {
-    let open = unsafe { fd_open(fd) };
+/// keeps the wait on the timer path.  `open` is the entry's owned reference.
+fn pipe_watch_target_open(open: *mut fdtable::OpenFile, events: u32) -> Option<crate::pipe::Watch> {
     if open.is_null() {
         return None;
     }
     let kind = unsafe { (*open).kind };
     let id = unsafe { (*open).pipe };
     let ev = events as u16;
-    let watch = match kind {
+    match kind {
         crate::pipe::FD_PIPE_READ => Some(crate::pipe::Watch {
             id,
             read: true,
@@ -12417,11 +12479,8 @@ fn pipe_watch_target(fd: i32, events: u32) -> Option<crate::pipe::Watch> {
             want: ev & POLLOUT != 0,
         }),
         _ => None,
-    };
-    unsafe { fdtable::open_put(open) };
-    watch
+    }
 }
-
 /// Sleep until one watched pipe changes or the deadline expires.  `arm_pipes`
 /// tests readiness, registers the waiter and publishes TASK_SLEEPING under
 /// `PIPE_LOCK`, so a writer cannot lose the wakeup between the test and the
@@ -12496,7 +12555,7 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                         hot &= !bit;
                         continue;
                     }
-                    let rev = poll_one(e.fd, e.events as u16);
+                    let rev = poll_one_open(e.open, e.events as u16);
                     if rev == 0 {
                         // Readiness disappeared; the next transition is a new
                         // edge.  This also re-arms edge state after a drain.
@@ -12562,12 +12621,12 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
                     // This edge has already been delivered and the source has
                     // not been observed not-ready yet; arming on it would
                     // wake immediately without producing an event.
-                    let rev = poll_one(e.fd, e.events as u16);
+                    let rev = poll_one_open(e.open, e.events as u16);
                     if rev != 0 && rev == e.last_rev {
                         continue;
                     }
                 }
-                match pipe_watch_target(e.fd, e.events) {
+                match pipe_watch_target_open(e.open, e.events) {
                     Some(w) if nwatches < watches.len() => {
                         watches[nwatches] = w;
                         nwatches += 1;

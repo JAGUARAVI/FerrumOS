@@ -11,7 +11,7 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end` about
-  `0x1f51000` and `__stack_top` `0x1fd1000` (12,522,752-byte kernel binary).
+  `0x1f53000` and `__stack_top` `0x1fd3000` (12,530,944-byte kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
 - Native ABI numbers 0..82 (66 retired), with vDSO v3, batched I/O and
@@ -138,6 +138,12 @@ prototypes and recommends a land-and-harden order:
   coverage, IME, accessibility, clipboard UI and drag-and-drop are incomplete.
 - A GPU compositor, display hotplug, DRM master/auth and physical GPU drivers.
 - logind/session management and a usable multi-user desktop.
+
+- Hyprland audit: full Hyprland/Aquamarine is blocked on GBM/EGL/GLES,
+  DRM master/auth/atomic/planes/vblank, libinput/udev/seatd/logind and
+  Xwayland.  The credible next step is a Hyprland-class tiling M1 on the
+  existing wl_shm/xdg-shell compositor (dwindle/master, workspaces, keybinds,
+  QMP pixels); it is not Hyprland parity.  See ledger T18.
 
 ## P5 — networking
 
