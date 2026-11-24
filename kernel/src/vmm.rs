@@ -48,6 +48,10 @@ pub const COW_RO: u64 = 1 << 53;
 /// zeroed frame.  This keeps `mmap`, `brk` growth and thread stacks cheap
 /// without per-page metadata: the flags live in the PTE itself.
 pub const ZERO: u64 = 1 << 54;
+/// Software bit: a native `PROT_NONE` guard page.  The PTE is not present and
+/// has no frame; any access faults and is delivered as a real protection
+/// violation (thread-stack overflow guard).
+pub const GUARD: u64 = 1 << 55;
 pub const NX: u64 = 1 << 63;
 
 const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -917,6 +921,15 @@ unsafe fn break_cow_pte(pte: *mut u64, va: u64) -> bool {
         phys_to_virt(new_pa) as *mut u8,
         PAGE_SIZE as usize,
     );
+    if old & CACHE != 0 {
+        // Private file COW: the cache page stays shared and its mapping
+        // reference is dropped; the new anonymous copy is process-private.
+        crate::vfs::pagecache_put(old_pa);
+        *pte = new_pa
+            | ((old & !ADDR_MASK & !(COW | CACHE | DIRTY)) | WRITE | PRESENT);
+        cpu::invlpg(va);
+        return true;
+    }
     // Preserve every permission/software bit except COW; the page becomes a
     // normal writable private page.  ACCESSED/DIRTY describe the new page.
     *pte = new_pa | ((old & !ADDR_MASK & !COW & !DIRTY) | WRITE | PRESENT);
@@ -970,9 +983,9 @@ pub unsafe fn release_user_page(pml4_phys: u64, va: u64) -> Option<u64> {
     };
     let e = *pte;
     if e & PRESENT == 0 {
-        // A demand-zero leaf has no frame; clearing the marker stops a later
-        // fork from resurrecting a munmapped range.
-        if e & ZERO != 0 {
+        // A demand-zero or guard leaf has no frame; clearing the marker stops
+        // a later fork from resurrecting a munmapped range.
+        if e & (ZERO | GUARD) != 0 {
             *pte = 0;
             cpu::invlpg(page);
         }
@@ -983,10 +996,13 @@ pub unsafe fn release_user_page(pml4_phys: u64, va: u64) -> Option<u64> {
     }
     let pa = e & ADDR_MASK;
     let shared_ref = e & (COW | COW_RO) != 0;
+    let cache = e & CACHE != 0;
     let object = e & (SHARED | REF) != 0;
     let removed = unmap_page(pml4_phys, page);
     if removed.is_some() {
-        if shared_ref {
+        if cache {
+            crate::vfs::pagecache_put(pa);
+        } else if shared_ref {
             if crate::frame::ref_drop(pa) {
                 pmm::free_page(pa);
             }
@@ -1113,10 +1129,12 @@ unsafe fn clone_user_subtree(
                 if pte & PRESENT == 0 {
                     // A demand-zero leaf has no frame to share; both spaces
                     // keep their own not-present marker and materialise on
-                    // first touch.
+                    // first touch.  A GUARD leaf is copied verbatim.
                     if pte & ZERO != 0 {
                         d1.entries[k] = pte;
                         out.pages_lazy += 1;
+                    } else if pte & GUARD != 0 {
+                        d1.entries[k] = pte;
                     }
                     continue;
                 }
@@ -1151,7 +1169,17 @@ unsafe fn clone_user_subtree(
                     out.vdso_pa = new_pa;
                     continue;
                 }
-                if pte & (SHARED | REF) != 0 || pte & CACHE != 0 {
+                if pte & CACHE != 0 {
+                    // File page-cache page: the cache owns the frame.  Hold one
+                    // mapping reference for the child and keep the PTE as-is.
+                    if !crate::vfs::pagecache_hold(pte & ADDR_MASK) {
+                        return false;
+                    }
+                    d1.entries[k] = pte;
+                    out.pages_shared += 1;
+                    continue;
+                }
+                if pte & (SHARED | REF) != 0 {
                     // Object-owned pages keep their permissions; the object
                     // tracks the mapping reference, not the frame database.
                     d1.entries[k] = pte;

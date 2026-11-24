@@ -15,6 +15,12 @@ const EAGER_BYTES: usize = 8 * 1024 * 1024;
 const FORK_ITERS: usize = 6;
 const TEARDOWN_ITERS: usize = 6;
 static TSC_HZ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SIGUSR2_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn usr1_handler(_sig: usize) {}
+extern "C" fn usr2_handler(_sig: usize) {
+    SIGUSR2_SEEN.store(1, core::sync::atomic::Ordering::SeqCst);
+}
 
 fn fail(what: &str) -> ! {
     println!("NATIVEFORK-FAIL {}", what);
@@ -162,6 +168,37 @@ fn bench_fork_cow() -> (u64, u64) {
     (fork_cow, teardown)
 }
 
+
+/// Worker used by the fork-from-thread test: forks, reports the child pid and
+/// ppid through the inherited pipe, and returns 0.
+extern "C" fn fork_worker(pipe_fd: usize) -> i32 {
+    let pid = fork();
+    if pid < 0 {
+        return -1;
+    }
+    if pid == 0 {
+        // Child: report the process it was forked from, then exit 7.
+        let ppid = getppid() as u32;
+        let me = getpid() as u32;
+        let mut msg = [0u8; 8];
+        msg[0..4].copy_from_slice(&me.to_le_bytes());
+        msg[4..8].copy_from_slice(&ppid.to_le_bytes());
+        let _ = write(pipe_fd, &msg);
+        exit(7);
+    }
+    let mut msg = [0u8; 8];
+    msg[0..4].copy_from_slice(&(pid as u32).to_le_bytes());
+    msg[4..8].copy_from_slice(&(getpid() as u32).to_le_bytes());
+    let _ = write(pipe_fd, &msg);
+    0
+}
+
+/// Sibling thread that keeps the group alive while the worker forks.
+extern "C" fn fork_keeper(read_fd: usize) -> i32 {
+    let _ = read(read_fd, &mut [0u8; 1]);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     println!("NATIVEFORK start");
@@ -213,6 +250,103 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     let _ = close(dp[0] as usize);
     let _ = close(dp[1] as usize);
     println!("NATIVEFORK-OK FORK");
+
+
+    // ---- fork inherits dispositions and the blocked mask, clears pending ----
+    // Signal 12 is SIGUSR2.  The parent installs handlers, blocks SIGUSR2 and
+    // queues one instance; the child must see the actions and mask but no
+    // pending signal.
+    const SIGUSR1: usize = 10;
+    const SIGUSR2: usize = 12;
+    let mut sigpipe = [0i32; 2];
+    if pipe(&mut sigpipe) < 0 {
+        fail("pipe-signal");
+    }
+    check(
+        signal(SIGUSR1, usr1_handler as usize) == 0,
+        "sigaction-usr1",
+    );
+    check(
+        signal(SIGUSR2, usr2_handler as usize) == 0,
+        "sigaction-usr2",
+    );
+    let mut block = [0u64; 1];
+    block[0] = 1u64 << (SIGUSR2 - 1);
+    check(sigprocmask(0, &block[0], None) == 0, "sigblock-usr2");
+    check(kill_sig(parent as i32, SIGUSR2) == 0, "queue-usr2");
+    let pid = fork();
+    if pid < 0 {
+        fail("fork-signal");
+    }
+    if pid == 0 {
+        let mut old = SigAction::zeroed();
+        let mut report = [0u8; 3];
+        let r = sigaction_old(SIGUSR1, &SigAction::zeroed(), &mut old);
+        report[0] = (r == 0 && old.handler == usr1_handler as u64) as u8;
+        let mut mask = 0u64;
+        let r = unsafe {
+            syscall3(
+                SYS_SIGPROCMASK,
+                0,
+                0,
+                &mut mask as *mut u64 as usize,
+            )
+        };
+        report[1] = (r == 0 && mask & (1u64 << (SIGUSR2 - 1)) != 0) as u8;
+        // Unblock SIGUSR2: if the parent's pending instance had leaked into
+        // the child, the handler would run during this sleep.
+        check(sigprocmask(1, &block[0], None) == 0, "sigunblock-child");
+        sleep(20);
+        report[2] = (SIGUSR2_SEEN.load(core::sync::atomic::Ordering::SeqCst) == 0) as u8;
+        let _ = write(sigpipe[1] as usize, &report);
+        exit(0);
+    }
+    let mut report = [0u8; 3];
+    if !read_exact(sigpipe[0] as usize, &mut report) {
+        fail("signal-report");
+    }
+    check(report[0] == 1, "fork-inherit-disposition");
+    check(report[1] == 1, "fork-inherit-blocked-mask");
+    check(report[2] == 1, "fork-clears-pending");
+    check(wait_status_ok(pid as u32, 0), "wait-signal");
+    // Drain the parent's own queued SIGUSR2 now that the child is gone.
+    check(sigprocmask(1, &block[0], None) == 0, "sigunblock-parent");
+    sleep(10);
+    let _ = close(sigpipe[0] as usize);
+    let _ = close(sigpipe[1] as usize);
+    println!("NATIVEFORK-OK SIGNAL");
+
+    // ---- fork from a worker thread, with a sibling alive ----
+    let mut thpipe = [0i32; 2];
+    let mut release = [0i32; 2];
+    if pipe(&mut thpipe) < 0 || pipe(&mut release) < 0 {
+        fail("pipe-fork-thread");
+    }
+    let keeper = thread_create(fork_keeper, release[0] as usize, 64 * 1024, 0);
+    if keeper < 0 {
+        fail("create-keeper");
+    }
+    let worker = thread_create(fork_worker, thpipe[1] as usize, 64 * 1024, 0);
+    if worker < 0 {
+        fail("create-fork-worker");
+    }
+    let mut child_info = [0u8; 8];
+    if !read_exact(thpipe[0] as usize, &mut child_info) {
+        fail("fork-thread-report");
+    }
+    let child_pid = u32::from_le_bytes([child_info[0], child_info[1], child_info[2], child_info[3]]);
+    let child_ppid = u32::from_le_bytes([child_info[4], child_info[5], child_info[6], child_info[7]]);
+    check(child_ppid == parent, "fork-from-thread-ppid");
+    check(wait_status_ok(child_pid, 7), "wait-fork-from-thread");
+    let mut st = 0i32;
+    check(thread_join(worker as usize, Some(&mut st)) == 0 && st == 0, "join-fork-worker");
+    let _ = write(release[1] as usize, &[1u8]);
+    check(thread_join(keeper as usize, None) == 0, "join-keeper");
+    let _ = close(thpipe[0] as usize);
+    let _ = close(thpipe[1] as usize);
+    let _ = close(release[0] as usize);
+    let _ = close(release[1] as usize);
+    println!("NATIVEFORK-OK THREAD-FORK");
 
     // ---- COW isolation in both directions ----
     let cow = mmap(2 * PAGE, PROT_READ | PROT_WRITE);

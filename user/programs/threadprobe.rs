@@ -25,6 +25,14 @@ static SEEN: [core::sync::atomic::AtomicU64; NTHREADS] =
 static mut TLS_BLOCKS: [[u64; 8]; NTHREADS] = [[0; 8]; NTHREADS];
 static mut MAIN_TLS: [u64; 8] = [0; 8];
 static mut MAIN_TLS_OLD: u64 = 0;
+static RELEASE2: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static RELEASE3: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static JOIN_STATUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FUTEX_TURN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FUTEX_TIMEOUT_WORD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(7);
+static FUTEX_A: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FUTEX_B: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+static FUTEX_READY: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn fail(what: &str) -> ! {
     println!("NATIVETHREAD-FAIL {}", what);
@@ -116,6 +124,106 @@ extern "C" fn fd_worker(fd: usize) -> i32 {
     // makes it usable without any per-thread setup.
     write(fd, &[0x77]);
     0
+}
+
+
+extern "C" fn thread_exit_worker(_arg: usize) -> i32 {
+    thread_exit(55)
+}
+
+extern "C" fn process_exit_worker(_arg: usize) -> i32 {
+    exit(9)
+}
+
+extern "C" fn sleepy_worker(_arg: usize) -> i32 {
+    while RELEASE2.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        sched_yield();
+    }
+    21
+}
+
+extern "C" fn sleepy_worker3(_arg: usize) -> i32 {
+    while RELEASE3.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        sched_yield();
+    }
+    31
+}
+
+extern "C" fn joiner_worker(tid: usize) -> i32 {
+    let mut st = 0i32;
+    let r = thread_join(tid, Some(&mut st));
+    JOIN_STATUS.store(((r as i64) * 1000 + st as i64) as u64, core::sync::atomic::Ordering::SeqCst);
+    0
+}
+
+extern "C" fn mask_worker(_arg: usize) -> i32 {
+    let mut set = [0u64; 1];
+    set[0] = 1u64 << (10 - 1); // SIGUSR1
+    let r = sigprocmask(0, &set[0], None);
+    let mut mask = 0u64;
+    let g = unsafe {
+        syscall3(
+            SYS_SIGPROCMASK,
+            0,
+            0,
+            &mut mask as *mut u64 as usize,
+        )
+    };
+    if r == 0 && g == 0 && mask & (1u64 << (10 - 1)) != 0 {
+        1
+    } else {
+        0
+    }
+}
+
+fn futex_word(addr: *const core::sync::atomic::AtomicU32) -> *const u32 {
+    addr as *const u32
+}
+
+extern "C" fn pingpong_worker(arg: usize) -> i32 {
+    let me = arg as u32; // 0 or 1
+    let other = 1 - me;
+    let word = futex_word(&FUTEX_TURN);
+    for _ in 0..100 {
+        loop {
+            if FUTEX_TURN.load(core::sync::atomic::Ordering::Acquire) == me {
+                break;
+            }
+            let r = futex_wait(word, other, u64::MAX);
+            if r != 0 && r != EAGAIN {
+                return 90 + me as i32;
+            }
+        }
+        FUTEX_TURN.store(other, core::sync::atomic::Ordering::Release);
+        let _ = futex_wake(word, 1);
+    }
+    0
+}
+
+
+extern "C" fn self_join_worker(_arg: usize) -> i32 {
+    let me = gettid() as usize;
+    thread_join(me, None) as i32
+}
+
+extern "C" fn futex_requeue_worker(_arg: usize) -> i32 {
+    // The main thread requeues this wait from A to B and then wakes B.  A
+    // requeued wait returns 0 from the original futex_wait call; the waiter
+    // must not re-check A.
+    FUTEX_READY.store(1, core::sync::atomic::Ordering::Release);
+    let r = futex_wait(futex_word(&FUTEX_A), 0, u64::MAX);
+    if r != 0 && r != EAGAIN {
+        return 1;
+    }
+    if FUTEX_B.load(core::sync::atomic::Ordering::Acquire) != 0 {
+        return 0;
+    }
+    let r = futex_wait(futex_word(&FUTEX_B), 0, u64::MAX);
+    if r == 0 || r == EAGAIN {
+        0
+    } else {
+        2
+    }
 }
 
 #[no_mangle]
@@ -225,6 +333,127 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     let r = thread_join(detached as usize, None);
     check(r < 0, "join-detached");
     println!("NATIVETHREAD-OK DETACH");
+
+    // ---- explicit worker exit, but process exit from a worker kills all ----
+    let tid = thread_create(thread_exit_worker, 0, STACK_BYTES, 0);
+    check(tid >= 0, "create-thread-exit");
+    let mut st = 0i32;
+    check(thread_join(tid as usize, Some(&mut st)) == 0, "join-thread-exit");
+    check(st == 55, "thread-exit-status");
+    let child = fork();
+    if child < 0 {
+        fail("fork-process-exit");
+    }
+    if child == 0 {
+        let t = thread_create(process_exit_worker, 0, STACK_BYTES, 0);
+        if t < 0 {
+            exit(3);
+        }
+        // The worker's exit(9) must terminate the process; this join must
+        // never be reached.
+        let mut s = 0i32;
+        let _ = thread_join(t as usize, Some(&mut s));
+        exit(0);
+    }
+    let mut pst = 0u32;
+    check(wait_status(child as usize, 0, &mut pst) == child as isize, "wait-process-exit");
+    check(wifexited(pst) && wexitstatus(pst) == 9, "worker-exit-group");
+    println!("NATIVETHREAD-OK EXIT");
+
+    // ---- any-thread join and a join timeout ----
+    JOIN_STATUS.store(u64::MAX, core::sync::atomic::Ordering::SeqCst);
+    let target = thread_create(sleepy_worker, 0, STACK_BYTES, 0);
+    check(target >= 0, "create-join-target");
+    let joiner = thread_create(joiner_worker, target as usize, STACK_BYTES, 0);
+    check(joiner >= 0, "create-joiner");
+    RELEASE2.store(1, core::sync::atomic::Ordering::Release);
+    check(thread_join(joiner as usize, None) == 0, "join-joiner");
+    check(
+        JOIN_STATUS.load(core::sync::atomic::Ordering::SeqCst) == 21,
+        "any-thread-join-status",
+    );
+    let target = thread_create(sleepy_worker3, 0, STACK_BYTES, 0);
+    check(target >= 0, "create-timeout-target");
+    let mut tst = 0i32;
+    let r = thread_join_timeout(target as usize, Some(&mut tst), 20);
+    check(r == ETIMEDOUT, "join-timeout");
+    RELEASE3.store(1, core::sync::atomic::Ordering::Release);
+    check(thread_join(target as usize, Some(&mut tst)) == 0 && tst == 31, "join-after-timeout");
+    // Self-join from a worker is a deadlock and must be rejected.
+    let self_joiner = thread_create(self_join_worker, 0, STACK_BYTES, 0);
+    check(self_joiner >= 0, "create-self-joiner");
+    check(thread_join(self_joiner as usize, Some(&mut tst)) == 0, "join-self-joiner");
+    check(tst == EDEADLK as i32, "self-join-edeadlk");
+    println!("NATIVETHREAD-OK JOIN");
+
+    // ---- per-thread blocked mask ----
+    let masked = thread_create(mask_worker, 0, STACK_BYTES, 0);
+    check(masked >= 0, "create-mask-worker");
+    check(thread_join(masked as usize, Some(&mut tst)) == 0 && tst == 1, "worker-blocked-mask");
+    let mut main_mask = 0u64;
+    check(
+        unsafe { syscall3(SYS_SIGPROCMASK, 0, 0, &mut main_mask as *mut u64 as usize) } == 0
+            && main_mask == 0,
+        "main-mask-independent",
+    );
+    println!("NATIVETHREAD-OK MASK");
+
+    // ---- futex WAIT/WAKE/REQUEUE and timeout ----
+    let a = thread_create(pingpong_worker, 0, STACK_BYTES, 0);
+    let b = thread_create(pingpong_worker, 1, STACK_BYTES, 0);
+    check(a >= 0 && b >= 0, "create-pingpong");
+    let mut ast = 0i32;
+    let mut bst = 0i32;
+    let ar = thread_join(a as usize, Some(&mut ast));
+    check(ar == 0 && ast == 0, "join-pingpong-a");
+    check(thread_join(b as usize, Some(&mut bst)) == 0 && bst == 0, "join-pingpong-b");
+    let word = futex_word(&FUTEX_TIMEOUT_WORD);
+    check(futex_wait(word, 7, 10) == ETIMEDOUT, "futex-timeout");
+    check(futex_wait(word, 8, 10) == EAGAIN, "futex-eagain");
+    // REQUEUE moves a waiter from A to B; waking B releases it.
+    let req = thread_create(futex_requeue_worker, 0, STACK_BYTES, 0);
+    check(req >= 0, "create-requeue");
+    let ready_end = uptime() + 2000;
+    while FUTEX_READY.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        check(uptime() < ready_end, "requeue-not-ready");
+        sched_yield();
+    }
+    // The worker is between its ready store and futex_wait; retry the move
+    // until the waiter entry is visible.
+    let mut moved = 0;
+    for _ in 0..200 {
+        moved = futex_requeue(futex_word(&FUTEX_A), futex_word(&FUTEX_B), 1);
+        if moved == 1 {
+            break;
+        }
+        sleep(1);
+    }
+    check(moved == 1, "futex-requeue");
+    FUTEX_B.store(1, core::sync::atomic::Ordering::Release);
+    check(futex_wake(futex_word(&FUTEX_B), 1) == 1, "futex-wake-requeued");
+    check(thread_join(req as usize, Some(&mut tst)) == 0 && tst == 0, "join-requeue");
+    println!("NATIVETHREAD-OK FUTEX");
+
+    // ---- thread-stack guard page faults in a forked child ----
+    let child = fork();
+    if child < 0 {
+        fail("fork-guard");
+    }
+    if child == 0 {
+        let p = mmap_lazy(2 * 4096, PROT_READ | PROT_WRITE);
+        if p < 0 {
+            exit(4);
+        }
+        if mprotect(p as usize, 4096, PROT_NONE) != 0 {
+            exit(5);
+        }
+        unsafe { core::ptr::write_volatile(p as *mut u8, 1) };
+        exit(0);
+    }
+    let mut gst = 0u32;
+    check(wait_status(child as usize, 0, &mut gst) == child as isize, "wait-guard");
+    check(wifexited(gst) && wexitstatus(gst) == (0x80 | 14), "guard-fault-code");
+    println!("NATIVETHREAD-OK GUARD");
 
     // ---- create/join benchmark (no console I/O inside) ----
     let mut best = u64::MAX;

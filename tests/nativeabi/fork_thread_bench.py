@@ -83,12 +83,19 @@ def make_disk(work: str) -> str:
     return disk
 
 
-def run_round(disk: str, work: str, run_idx: int, timeout: float) -> bytes:
+def run_round(disk: str, work: str, run_idx: int, timeout: float,
+              samples: int) -> bytes:
     cmds = os.path.join(work, f"cmds-{run_idx}.txt")
     with open(cmds, "w", encoding="ascii") as f:
-        f.write("run /bin/forkprobe\nexpect:NATIVEFORK-RESULT PASS\n")
+        for sample in range(samples):
+            native = (sample + run_idx) % 2 == 0
+            if native:
+                f.write("run /bin/forkprobe\nexpect:NATIVEFORK-RESULT PASS\n")
+                f.write("linux /disk/bin/forkbench-linux\nexpect:LINUXFORK-RESULT PASS\n")
+            else:
+                f.write("linux /disk/bin/forkbench-linux\nexpect:LINUXFORK-RESULT PASS\n")
+                f.write("run /bin/forkprobe\nexpect:NATIVEFORK-RESULT PASS\n")
         f.write("run /bin/threadprobe\nexpect:NATIVETHREAD-RESULT PASS\n")
-        f.write("linux /disk/bin/forkbench-linux\nexpect:LINUXFORK-RESULT PASS\n")
         f.write("shutdown\n")
     log = os.path.join(work, f"run-{run_idx}.log")
     env = dict(os.environ)
@@ -133,6 +140,7 @@ def parse(text: bytes) -> dict[str, list[int]]:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--samples", type=int, default=2)
     ap.add_argument("--timeout", type=float, default=360.0)
     ap.add_argument("--tag", default="tcg")
     ap.add_argument("--out", default=None)
@@ -143,8 +151,11 @@ def main() -> int:
         disk = make_disk(work)
         per_run = []
         for i in range(args.runs):
-            text = run_round(disk, work, i + 1, args.timeout)
+            text = run_round(disk, work, i + 1, args.timeout, max(1, args.samples))
             rows = parse(text)
+            # Median across the alternating samples inside one boot, so native
+            # and Linux see the same host conditions.
+            rows = {k: [int(statistics.median(v))] for k, v in rows.items()}
             per_run.append(rows)
             native_fork = statistics.median(rows["native_fork_cow_total"]) / FORK_ITERS
             linux_fork = statistics.median(rows["linux_fork_cow_total"]) / FORK_ITERS

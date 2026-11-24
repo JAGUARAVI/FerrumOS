@@ -140,6 +140,15 @@ const SYS_GET_TLS: u64 = 89;
 /// `mmap_lazy(len, prot)`: same result as `SYS_MMAP` but frames are allocated
 /// on first touch (thread stacks).  Native-only.
 const SYS_MMAP_LAZY: u64 = 90;
+/// `thread_exit(code)`: exit only the calling worker thread.
+const SYS_THREAD_EXIT: u64 = 91;
+/// `futex(addr, op, val, timeout_ms, addr2, nr)`.
+const SYS_FUTEX: u64 = 92;
+/// `mprotect(addr, len, prot)`; M1 implements PROT_NONE on demand-zero pages
+/// (thread-stack guard pages) and returns ENOTSUP for other transitions.
+const SYS_MPROTECT: u64 = 94;
+/// `thread_join_timeout(tid, i32 *status, timeout_ms)`.
+const SYS_THREAD_JOIN_TIMEOUT: u64 = 97;
 /// One registered set holds at most 64 descriptors (8 bytes of input each).
 const NATIVE_POLLSET_FDS: usize = 64;
 /// Per-address-space registered sets.  Small on purpose: a process that needs
@@ -156,6 +165,10 @@ const EFAULT: i64 = -5;
 const EAGAIN: i64 = -6;
 const EINTR: i64 = -7;
 const ENOSYS: i64 = -8;
+const ETIMEDOUT: i64 = -10;
+const ESRCH: i64 = -11;
+const EDEADLK: i64 = -12;
+const ENOTSUP: i64 = -14;
 const ENODEV: i64 = -19;
 const EACCES: i64 = -13;
 const ENOTDIR: i64 = -20;
@@ -414,7 +427,7 @@ pub unsafe extern "C" fn dispatch_native_frame(frame: *mut NativeRegs) -> i64 {
         // rather than in `dispatch_raw`, which has no saved user frame.
         sys_fork(f)
     } else {
-        dispatch_raw(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, 0, frame)
+        dispatch_raw(f.rax, f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9, frame)
     };
     f.rax = ret as u64;
     // A descriptor teardown may have queued a terminal hangup while it held
@@ -438,7 +451,7 @@ unsafe fn dispatch_raw(
     c: u64,
     d: u64,
     e: u64,
-    _f: u64,
+    f9: u64,
     frame: *mut NativeRegs,
 ) -> i64 {
     {
@@ -507,10 +520,13 @@ unsafe fn dispatch_raw(
                                 ENOENT
                             }
                         } else {
-                            crate::native_sig::queue(pid as u32, sig)
+                            // A native worker TID resolves to its process
+                            // leader: native signals are process-directed.
+                            let target = sched::resolve_native_pid(pid as u32);
+                            crate::native_sig::queue(target, sig)
                         }
                     } else if pid == 0 {
-                        let pg = sched::get_pgid(sched::current_pid());
+                        let pg = sched::get_pgid(sched::current_tgid());
                         if crate::native_sig::queue_pgrp(pg, sig) > 0 {
                             0
                         } else {
@@ -540,8 +556,17 @@ unsafe fn dispatch_raw(
             // Fork is handled in `dispatch_native_frame`.
             SYS_FORK => EINVAL,
             SYS_THREAD_CREATE => sys_thread_create(a, b, c, d),
-            SYS_THREAD_JOIN => sys_thread_join(a as u32, b),
+            SYS_THREAD_JOIN => sys_thread_join_inner(a as u32, b, u64::MAX),
+            SYS_THREAD_JOIN_TIMEOUT => sys_thread_join_inner(a as u32, b, c as u64),
             SYS_THREAD_DETACH => sys_thread_detach(a as u32),
+            SYS_THREAD_EXIT => {
+                let t = sched::current();
+                if t.is_null() || (*t).abi != 0 || (*t).thread == 0 {
+                    EINVAL
+                } else {
+                    sched::thread_exit(a as i32)
+                }
+            }
             SYS_GETTID => sched::current_tid() as i64,
             SYS_SET_TLS => {
                 sched::set_fs_base_current(a);
@@ -549,6 +574,8 @@ unsafe fn dispatch_raw(
             }
             SYS_GET_TLS => sched::fs_base_current() as i64,
             SYS_MMAP_LAZY => sys_mmap_lazy(a as usize, b as u32),
+            SYS_FUTEX => sys_futex(a, b, c, d, e, f9),
+            SYS_MPROTECT => sys_mprotect(a, b as usize, c as u32),
             SYS_WAIT_STATUS => sys_wait_status(a as i32, b as u32, c),
             SYS_IOCTL => sys_ioctl(a as i32, b as u32, c),
             SYS_SETSID => sys_setsid(),
@@ -1626,37 +1653,68 @@ unsafe fn sys_fork(f: &mut NativeRegs) -> i64 {
     if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
         return EINVAL;
     }
-    if (*src).thread != 0 {
-        return EINVAL;
-    }
+    // POSIX allows a worker to fork; the child contains only the calling
+    // thread and its process parent is the caller's tgid.  Other native
+    // threads are BSP-pinned, so disabling interrupts around the COW clone is
+    // enough to keep them from touching the page tables mid-walk.
+    let flags = crate::cpu::save_and_disable();
+    let ret = sys_fork_inner(f, src);
+    crate::cpu::restore_flags(flags);
+    ret
+}
+
+unsafe fn sys_fork_inner(f: &mut NativeRegs, src: *mut sched::Task) -> i64 {
     // A DRM shared mapping has no per-address-space clone hook: the buffer's
     // ownership record belongs to the parent, so a forked child could outlive
     // the pages.  Refuse instead of corrupting the buffer.
     if crate::drm::pml4_has_mappings((*src).pml4) {
         return ENODEV;
     }
+    let Some(sig_state) = sched::clone_native_sig_state(src) else {
+        return ENOMEM;
+    };
     let space = match crate::vmm::fork_address_space((*src).pml4) {
         Some(s) => s,
-        None => return ENOMEM,
+        None => {
+            if sig_state != 0 {
+                crate::linux::free_sig_state(sig_state);
+            }
+            return ENOMEM;
+        }
     };
     if !crate::memfd::clone_space_refs((*src).pml4, space.pml4) {
         crate::user::destroy_address_space(space.pml4);
+        if sig_state != 0 {
+            crate::linux::free_sig_state(sig_state);
+        }
         return ENOMEM;
     }
+    let parent = (*src).tgid;
     let regs = fork_child_regs(f);
-    let Some(pid) = sched::create_native_fork(src, space.pml4, space.vdso_pa, &regs) else {
+    let Some(pid) = sched::create_native_fork(
+        src,
+        space.pml4,
+        space.vdso_pa,
+        &regs,
+        parent,
+        sig_state,
+    ) else {
         // destroy_address_space releases the memfd references and COW frames.
         crate::user::destroy_address_space(space.pml4);
+        if sig_state != 0 {
+            crate::linux::free_sig_state(sig_state);
+        }
         return ENOMEM;
     };
-    crate::user::publish_vdso(pid, space.vdso_pa, (*src).id);
+    crate::user::publish_vdso(pid, space.vdso_pa, parent);
     pid as i64
 }
 
 /// `SYS_THREAD_CREATE` (84): create a native thread sharing the caller's
-/// address space and descriptor table.  `stack_top` must point into the
-/// native user window; the kernel starts the thread at `entry` with
-/// `rdi = arg`, `rsp = (stack_top & !15) - 8` and `fs_base = tls_base`.
+/// address space and descriptor table.  `stack_top` must be 16-byte aligned
+/// and point into a writable native user page; the kernel starts the thread
+/// at `entry` with `rdi = arg`, `rsp = stack_top - 8` and
+/// `fs_base = tls_base`.
 unsafe fn sys_thread_create(entry: u64, arg: u64, stack_top: u64, tls_base: u64) -> i64 {
     let src = sched::current();
     if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
@@ -1668,63 +1726,99 @@ unsafe fn sys_thread_create(entry: u64, arg: u64, stack_top: u64, tls_base: u64)
     if stack_top <= user::USER_BASE + 64 || stack_top >= user::USER_LIMIT {
         return EINVAL;
     }
-    let rsp = (stack_top & !15) - 8;
-    if tls_base != 0 && tls_base >= user::USER_LIMIT {
+    if stack_top & 0xf != 0 {
         return EINVAL;
     }
-    match sched::create_native_thread(src, entry, arg, rsp, tls_base) {
+    let pml4 = (*src).pml4;
+    // Entry must be a user executable page.
+    match crate::vmm::walk(pml4, entry) {
+        Some(e) if e & crate::vmm::PRESENT != 0
+            && e & crate::vmm::USER != 0
+            && e & crate::vmm::NX == 0 => {}
+        _ => return EINVAL,
+    }
+    // The first stack page (the one holding the initial return context) must
+    // be present+writable or a writable demand-zero marker.
+    let rsp = stack_top - 8;
+    let Some(pte) = crate::vmm::leaf_pte_ptr(pml4, rsp & !0xfff) else {
+        return EINVAL;
+    };
+    let e = *pte;
+    let writable = if e & crate::vmm::PRESENT != 0 {
+        e & crate::vmm::WRITE != 0
+    } else {
+        e & crate::vmm::ZERO != 0 && e & crate::vmm::WRITE != 0
+    };
+    if !writable {
+        return EINVAL;
+    }
+    if tls_base != 0 {
+        if tls_base >= user::USER_LIMIT {
+            return EINVAL;
+        }
+        if crate::vmm::leaf_pte_ptr(pml4, tls_base & !0xfff).is_none() {
+            return EINVAL;
+        }
+    }
+    let Some(sig_state) = sched::clone_native_sig_state(src) else {
+        return ENOMEM;
+    };
+    match sched::create_native_thread(src, entry, arg, rsp, tls_base, sig_state) {
         Some(tid) => tid as i64,
-        None => ENOMEM,
+        None => {
+            if sig_state != 0 {
+                crate::linux::free_sig_state(sig_state);
+            }
+            ENOMEM
+        }
     }
 }
 
 /// `SYS_THREAD_JOIN` (85): block until `tid` exits, write its i32 exit code
 /// (when `status_ptr != 0`) and reap the thread slot.  Only a thread of the
 /// caller's own process can be joined, once.
-unsafe fn sys_thread_join(tid: u32, status_ptr: u64) -> i64 {
+unsafe fn sys_thread_join_inner(tid: u32, status_ptr: u64, timeout_ms: u64) -> i64 {
     let src = sched::current();
     if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
         return EINVAL;
     }
-    if (*src).thread != 0 {
-        // Only the group leader owns the joinable-thread table and the
-        // process-level status word; joining from a sibling would need a
-        // second reaper.  Keep it well-defined and simple.
-        return EINVAL;
-    }
     let tgid = (*src).tgid;
     loop {
-        let info = match sched::native_thread_wait(tgid, tid) {
-            None => return ENOENT,
-            Some(info) => info,
-        };
-        if info.detached {
-            return EINVAL;
-        }
-        if info.zombie {
-            if status_ptr != 0 {
-                let pml4 = (*src).pml4;
-                if user::copy_to_user(
-                    pml4,
-                    status_ptr,
-                    &info.code.to_le_bytes(),
-                )
-                .is_err()
-                {
-                    return EFAULT;
+        match sched::native_thread_wait(tgid, tid, timeout_ms) {
+            sched::NativeThreadWait::Missing => return ESRCH,
+            sched::NativeThreadWait::Busy => return EDEADLK,
+            sched::NativeThreadWait::TimedOut => return ETIMEDOUT,
+            sched::NativeThreadWait::Interrupted => return EINTR,
+            sched::NativeThreadWait::Info(info) => {
+                if info.detached {
+                    return EINVAL;
                 }
+                if info.zombie {
+                    if status_ptr != 0 {
+                        let pml4 = (*src).pml4;
+                        if user::copy_to_user(
+                            pml4,
+                            status_ptr,
+                            &info.code.to_le_bytes(),
+                        )
+                        .is_err()
+                        {
+                            return EFAULT;
+                        }
+                    }
+                    sched::reap(info.slot);
+                    return 0;
+                }
+                // A non-blocking probe returned a live thread.
+                return ETIMEDOUT;
             }
-            sched::reap(info.slot);
-            return 0;
-        }
-        if crate::native_sig::pending() {
-            return EINTR;
         }
     }
 }
 
 /// `SYS_THREAD_DETACH` (86): detach a thread so its slot is reaped when it
-/// exits.  A join on a detached thread returns EINVAL.
+/// exits.  A join on a detached thread returns EINVAL and any joiner already
+/// blocked on it is woken.
 unsafe fn sys_thread_detach(tid: u32) -> i64 {
     let src = sched::current();
     if src.is_null() || (*src).user == 0 || (*src).abi != 0 {
@@ -1732,13 +1826,16 @@ unsafe fn sys_thread_detach(tid: u32) -> i64 {
     }
     let tgid = (*src).tgid;
     match sched::detach_native_thread(tgid, tid) {
-        Some((slot, zombie)) => {
+        Some((slot, zombie, waiter)) => {
+            if waiter != 0 {
+                sched::wake_task_slot(waiter);
+            }
             if zombie {
                 sched::reap(slot);
             }
             0
         }
-        None => ENOENT,
+        None => ESRCH,
     }
 }
 
@@ -2628,6 +2725,248 @@ unsafe fn sys_mmap_inner(len: usize, prot: u32, lazy: bool) -> i64 {
     }
     (*t).mmap_next = addr + len as u64;
     addr as i64
+}
+
+/// `SYS_MPROTECT` (94), M1 subset: `PROT_NONE` on untouched demand-zero pages
+/// converts them to guard pages.  Guarding a page that already has a frame
+/// would either leak it or require a full VMA/split implementation, so it
+/// returns `ENOTSUP`; the thread-stack path only guards untouched pages.
+/// Native `SYS_FUTEX` opcodes.
+const FUTEX_WAIT: u64 = 0;
+const FUTEX_WAKE: u64 = 1;
+const FUTEX_REQUEUE: u64 = 2;
+const NATIVE_FUTEX_WAITERS: usize = 256;
+
+#[derive(Clone, Copy)]
+struct FutexEntry {
+    pml4: u64,
+    addr: u64,
+    task: u32,
+}
+
+impl FutexEntry {
+    const fn empty() -> Self {
+        FutexEntry {
+            pml4: 0,
+            addr: 0,
+            task: 0,
+        }
+    }
+}
+
+static NATIVE_FUTEX_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+static mut NATIVE_FUTEX: [FutexEntry; NATIVE_FUTEX_WAITERS] =
+    [const { FutexEntry::empty() }; NATIVE_FUTEX_WAITERS];
+
+/// Drop every native futex registration owned by a task slot.  Called from
+/// task teardown so a recycled slot cannot be woken by a stale address.
+pub fn native_futex_forget_task(slot: u32) {
+    let _g = NATIVE_FUTEX_LOCK.lock();
+    unsafe {
+        for e in NATIVE_FUTEX.iter_mut() {
+            if e.task == slot {
+                *e = FutexEntry::empty();
+            }
+        }
+    }
+}
+
+/// Read a 4-byte futex word without taking a page fault.  The address was
+/// validated at syscall entry; a demand-zero page has no value yet and is
+/// reported as EFAULT.
+unsafe fn futex_read_word(pml4: u64, addr: u64) -> Option<u32> {
+    let pa = crate::vmm::translate(pml4, addr)?;
+    Some(core::ptr::read_volatile(pa as *const u32))
+}
+
+unsafe fn futex_unregister(slot: usize, task: u32) {
+    let _g = NATIVE_FUTEX_LOCK.lock();
+    if NATIVE_FUTEX[slot].task == task {
+        NATIVE_FUTEX[slot] = FutexEntry::empty();
+    }
+}
+
+/// `SYS_FUTEX` (92): WAIT(0), WAKE(1), REQUEUE(2) on a native user word.
+/// This table is completely separate from the Linux futex implementation.
+unsafe fn sys_futex(addr: u64, op: u64, val: u64, timeout_ms: u64, addr2: u64, nr: u64) -> i64 {
+    if addr & 3 != 0 || addr < user::USER_BASE || addr >= user::USER_LIMIT {
+        return EINVAL;
+    }
+    let t = sched::current();
+    if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
+        return EINVAL;
+    }
+    let pml4 = (*t).pml4;
+    match op {
+        FUTEX_WAKE => {
+            let want = val.min(u32::MAX as u64) as usize;
+            let mut wake = [0u32; NATIVE_FUTEX_WAITERS];
+            let mut n = 0usize;
+            {
+                let _g = NATIVE_FUTEX_LOCK.lock();
+                for e in NATIVE_FUTEX.iter_mut() {
+                    if n >= want {
+                        break;
+                    }
+                    if e.task != 0 && e.pml4 == pml4 && e.addr == addr {
+                        wake[n] = e.task;
+                        *e = FutexEntry::empty();
+                        n += 1;
+                    }
+                }
+            }
+            for slot in wake[..n].iter() {
+                sched::wake_task_slot(*slot);
+            }
+            n as i64
+        }
+        FUTEX_REQUEUE => {
+            if addr2 & 3 != 0 || addr2 < user::USER_BASE || addr2 >= user::USER_LIMIT {
+                return EINVAL;
+            }
+            let want = nr.min(u32::MAX as u64) as usize;
+            let _g = NATIVE_FUTEX_LOCK.lock();
+            let mut moved = 0usize;
+            for e in NATIVE_FUTEX.iter_mut() {
+                if moved >= want {
+                    break;
+                }
+                if e.task != 0 && e.pml4 == pml4 && e.addr == addr {
+                    e.addr = addr2;
+                    moved += 1;
+                }
+            }
+            moved as i64
+        }
+        FUTEX_WAIT => {
+            let want = val as u32;
+            match futex_read_word(pml4, addr) {
+                Some(v) if v == want => {}
+                Some(_) => return EAGAIN,
+                None => return EFAULT,
+            }
+            if timeout_ms == 0 {
+                return ETIMEDOUT;
+            }
+            if crate::native_sig::pending() {
+                return EINTR;
+            }
+            let deadline = if timeout_ms == u64::MAX {
+                0
+            } else {
+                crate::pit::ticks().saturating_add(timeout_ms)
+            };
+            let slot;
+            let mut wait_addr = addr;
+            {
+                let _g = NATIVE_FUTEX_LOCK.lock();
+                let free = NATIVE_FUTEX.iter().position(|e| e.task == 0);
+                let Some(free) = free else { return EAGAIN };
+                NATIVE_FUTEX[free] = FutexEntry {
+                    pml4,
+                    addr: wait_addr,
+                    task: (*t).id,
+                };
+                slot = free;
+            }
+            // Publish BLOCKED, then re-check both the value and the entry.  A
+            // WAKE either removes the entry before we block (we then see it
+            // gone and stay running) or sees BLOCKED and wakes us.
+            sched::block_current(deadline);
+            loop {
+                let (gone, entry_addr) = {
+                    let _g = NATIVE_FUTEX_LOCK.lock();
+                    let e = NATIVE_FUTEX[slot];
+                    // The slot may have been reused by another waiter after
+                    // our wake: only `task == self` is our registration.
+                    (e.task != (*t).id || e.pml4 != pml4, e.addr)
+                };
+                if gone {
+                    sched::unblock_current();
+                    return 0;
+                }
+                if entry_addr != wait_addr {
+                    // REQUEUE moved us to another futex; keep sleeping there.
+                    wait_addr = entry_addr;
+                    sched::block_current(deadline);
+                    continue;
+                }
+                let changed = futex_read_word(pml4, wait_addr) != Some(want);
+                if changed {
+                    futex_unregister(slot, (*t).id);
+                    sched::unblock_current();
+                    return EAGAIN;
+                }
+                sched::schedule();
+                let (gone, entry_addr) = {
+                    let _g = NATIVE_FUTEX_LOCK.lock();
+                    let e = NATIVE_FUTEX[slot];
+                    (e.task != (*t).id || e.pml4 != pml4, e.addr)
+                };
+                if gone {
+                    return 0;
+                }
+                if entry_addr != wait_addr {
+                    wait_addr = entry_addr;
+                }
+                if crate::native_sig::pending() {
+                    futex_unregister(slot, (*t).id);
+                    sched::unblock_current();
+                    return EINTR;
+                }
+                if deadline != 0 && crate::pit::ticks() >= deadline {
+                    futex_unregister(slot, (*t).id);
+                    sched::unblock_current();
+                    return ETIMEDOUT;
+                }
+                // Spurious wake or a successful requeue: block again.
+                sched::block_current(deadline);
+            }
+        }
+        _ => EINVAL,
+    }
+}
+
+/// `SYS_MPROTECT` (94), M1 subset: `PROT_NONE` on untouched demand-zero pages
+/// converts them to guard pages.  Guarding a page that already has a frame
+/// would either leak it or require a full VMA/split implementation, so it
+/// returns `ENOTSUP`; the thread-stack path only guards untouched pages.
+unsafe fn sys_mprotect(addr: u64, len: usize, prot: u32) -> i64 {
+    if addr < user::USER_BASE || len == 0 {
+        return EINVAL;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return EINVAL;
+    };
+    if end > user::USER_LIMIT {
+        return EINVAL;
+    }
+    if prot != 0 {
+        return ENOTSUP;
+    }
+    let t = sched::current();
+    if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
+        return EINVAL;
+    }
+    let pml4 = (*t).pml4;
+    let mut p = addr & !0xfff;
+    let end = (end + 0xfff) & !0xfff;
+    while p < end {
+        let Some(pte) = crate::vmm::leaf_pte_ptr(pml4, p) else {
+            return EINVAL;
+        };
+        let e = *pte;
+        if e & crate::vmm::PRESENT != 0 {
+            return ENOTSUP;
+        }
+        if e & crate::vmm::ZERO == 0 && e & crate::vmm::GUARD == 0 {
+            return EINVAL;
+        }
+        *pte = (e & !crate::vmm::ZERO) | crate::vmm::GUARD;
+        crate::vmm::flush_page(p);
+        p += 4096;
+    }
+    0
 }
 
 unsafe fn sys_munmap(addr: u64, len: usize) -> i64 {

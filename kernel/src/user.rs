@@ -613,18 +613,24 @@ unsafe fn free_user_tree(pml4: u64, idx: usize, free_leaves: bool) {
                     // `SHARED` leaves belong to a memfd, the file page cache
                     // or a DRM dumb buffer.  Their object owns the page; the
                     // address space only owns the PTE.
-                    if free_leaves && pte & (vmm::SHARED | vmm::REF) == 0 {
+                    if free_leaves {
                         let pa = pte & mask;
-                        // Native fork shares private pages: COW (writable)
-                        // and COW_RO (read-only) leaves hold one frame
-                        // reference each and are freed only by the last
-                        // mapping.
-                        if pte & (vmm::COW | vmm::COW_RO) != 0 {
-                            if crate::frame::ref_drop(pa) {
+                        if pte & vmm::CACHE != 0 {
+                            // One page-cache mapping reference, shared with
+                            // every other mapping of the same file page.
+                            crate::vfs::pagecache_put(pa);
+                        } else if pte & (vmm::SHARED | vmm::REF) == 0 {
+                            // Native fork shares private pages: COW
+                            // (writable) and COW_RO (read-only) leaves hold
+                            // one frame reference each and are freed only by
+                            // the last mapping.
+                            if pte & (vmm::COW | vmm::COW_RO) != 0 {
+                                if crate::frame::ref_drop(pa) {
+                                    pmm::free_page(pa);
+                                }
+                            } else {
                                 pmm::free_page(pa);
                             }
-                        } else {
-                            pmm::free_page(pa);
                         }
                     }
                     (*pt).entries[k] = 0;
