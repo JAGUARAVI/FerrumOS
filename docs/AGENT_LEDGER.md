@@ -400,8 +400,7 @@ evidence.
 The compositor-snapping/clipboard branch (`desktop-snap-merge`) passed its
 `test-desktop` rerun on the serial-drain/taskbar-retry harness
 (`DESKTOP: PASS`: palette/chrome, workspaces, launcher/About/cheatsheet,
-focus/raise, taskbar remap, drag, maximize, headless self-test). `test-wayland`
-/`test-wayland-native`/`test-wayland-clipboard` were rerunning. GTK passed
+focus/raise, taskbar remap, drag, maximize, headless self-test). `test-wayland` was killed as a stuck harness after its QEMU disappeared under the earlier six-guest load (RC 143, not a protocol assertion); `test-wayland-native`/`test-wayland-clipboard` were rerunning, and Wayland must be rerun alone on a quiet host. GTK passed
 BIOS GTK3+GTK4 and UEFI GTK3, but UEFI GTK4 did not complete before the
 one-hour wrapper limit; do not claim UEFI GTK4.
 
