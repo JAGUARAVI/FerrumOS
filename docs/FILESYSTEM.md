@@ -348,8 +348,15 @@ publish in-memory roots
 ```
 
 The inode, extent and directory trees are path-copied; untouched subtrees are reused and replaced nodes
-enter `pending_free`.  The checksum, free, refcount and root trees are rebuilt from item maps every commit.
-The free/refcount reservation is iterated to a fixed point, so reserved and written node counts match.  A
+enter `pending_free`.  The checksum tree is path-copied too: the writable mount captures its canonical
+packed 16-block windows, records every checksummed data block in a dirty set, recomputes only the windows
+touched by those blocks (clustering and snapping to published window starts) and rewrites the changed
+leaves.  A dirty set larger than 512 blocks, more than 32 clusters or a span over 32,768 blocks falls back
+to the full canonical rebuild.  The free, refcount and root trees are still rebuilt from their item maps
+each commit, but the refcount list comes from a coalesced run index updated in O(log runs), the free list is
+a two-way merge of the live and pending-free maps, and each item list is cached by a mutation revision.
+The free/refcount reservation is iterated to a fixed point with a count-only `required_nodes`, so reserved
+and written node counts match, and `build_tree` encodes borrowed leaf items without per-leaf clones.  A
 block freed by the transaction is encoded in the new free tree but is not allocatable until the commit
 barrier returns, so it cannot overwrite a block still reachable from the previous generation.  Each commit
 increments `generation` and `sequence`, sets `oldest_live_gen` to the oldest retained snapshot generation
@@ -390,7 +397,18 @@ is 2 GiB of allocated blocks; this and free space bound practical writable file 
 not limited to 2 GiB.  A volume whose metadata exceeds the caps cannot mount writable; an explicit read-only
 mount still validates and reads it.  No kernel allocation is sized from an unvalidated on-disk length.
 
-**Evidence:** `kernel/src/ffs2_rw/{mod,state,ops,commit,tree,free_map,ring,snapshot}.rs`, `ffs2/WRITE.md`,
+`ffs2stat <mount>` reports the last commit shape (`+meta`/`-freed`/`last_meta`/`last_freed`) in addition to
+the live generation, free and pending counts.  On the 1536 MiB / 98,304-data-block fixture, 4 KiB writes
+now write **8-9** metadata blocks and take **4.8-5.6 ms** per commit (26-41x) instead of 145 blocks and
+130-198 ms; the whole 64-commit run falls from **9,665 ms to 310 ms**.  `make test-ffs2-perf` fails on the
+baseline at its default `--max-meta 32` bound and passes here.  `make test-ffs2` retains the read-only,
+17 RW, 9 xattr and 53 snapshot checks; the fragmented test writes 400 x 64 KiB files, unlinks every other
+one (202 interleaved free ranges) and forces the derived trees to grow an internal level.  Large or
+scattered checksum changes take the full canonical rebuild by design; the on-disk format, snapshot pinning
+and superblock publication order are unchanged.  There is no journal, write batching or physical-hardware
+claim; the benchmark is QEMU TCG.
+
+**Evidence:** `kernel/src/ffs2_rw/{mod,state,ops,commit,tree,free_map,ring,snapshot,ref_runs}.rs`, `ffs2/WRITE.md`,
 `tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_xattr_test.py`, `tests/fs/ffs2_snapshot_test.py`,
 `tests/fs/largefile_test.py`.
 
