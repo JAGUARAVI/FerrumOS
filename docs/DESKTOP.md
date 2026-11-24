@@ -201,7 +201,7 @@ Each Ferrum Terminal window opens `/dev/ptmx`, reads the slave number with
 `TIOCSWINSZ` from the window geometry, and spawns `/bin/sh` with
 `argv = ["sh", "-i"]` and the slave as stdin, stdout and stderr. The
 environment sets `TERM=dumb`, `PATH=/bin:/disk/bin`, `HOME=/`,
-`PS1=SHP> ` and `IFS`. The master is read nonblocking and parsed.
+the native `PS1` default `ferrum:\u@\h:\w\$ ` and `IFS`. The master is read nonblocking and parsed.
 
 `sh` calls `setsid()` and `TIOCSCTTY` on a tty stdin, so the child owns a
 session, controlling terminal and foreground process group. Ctrl-C, Ctrl-Z and

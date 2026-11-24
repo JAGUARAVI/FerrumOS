@@ -23,6 +23,7 @@ commit), rebuilt `make` output: kernel 12,518,656 bytes, `__kernel_end
 | GTK3/GTK4 | `gtk3-bios`, `gtk3-uefi`, `gtk4-bios`, `gtk4-uefi` | `make test-gtk` |
 | DRM/KMS | `drm-virtio`, `drm-fallback` | `make test-drm` |
 | GPU/GBM/virgl | `gpu-software`, `gpu-virgl`, `gpu-absent`, `gpu-virgl-x11` | `make test-gpu` |
+| Shell UX | `desktop-terminal-prompt` | `make test-desktop` (native PTY terminal with the new prompt) |
 | Firefox 160.0.1 | `firefox-blank-about`, `firefox-page-local` | `tests/firefox/firefox_test.py` (`headless`, `page`) |
 
 The two Firefox PNGs are copies of `tests/firefox/evidence-2026-11-24/`.

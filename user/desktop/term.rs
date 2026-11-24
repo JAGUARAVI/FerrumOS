@@ -226,11 +226,13 @@ impl Term {
         let _ = crate::ioctl_ptr_const(master, crate::TIOCSWINSZ, &ws);
 
         let argv: [&[u8]; 2] = [b"sh", b"-i"];
-        let envp: [&[u8]; 5] = [
+        // Do not override PS1 here: the native shell selects its interactive
+        // ferrum:<user>@<host>:<cwd><#|$> prompt, which is the user-visible
+        // terminal identity.
+        let envp: [&[u8]; 4] = [
             b"TERM=dumb",
             b"PATH=/bin:/disk/bin",
             b"HOME=/",
-            b"PS1=SHP> ",
             b"IFS= \t\n",
         ];
         let pid = crate::spawn_ex(b"/bin/sh", &argv, &envp, slave as isize, slave as isize, slave as isize);
