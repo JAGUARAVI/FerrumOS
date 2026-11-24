@@ -1,0 +1,30 @@
+{
+  "tag": "main-writebatch",
+  "tsc_mhz": 2586.0,
+  "rows": [
+    {
+      "abi": "native",
+      "row": "nw64k",
+      "bytes": 65536,
+      "n": 10,
+      "total_cyc": 1091708778,
+      "per_cyc": 109170877,
+      "commits": 11,
+      "wall_ms": 562.5083446502686,
+      "wall_ms_per_op": 56.250834465026855,
+      "wall_ms_per_commit": 51.13712224093351
+    }
+  ],
+  "notes": [
+    "disk: /dev/shm/ferrum-ffs2perf-work-apflyiuc/disk.img",
+    "scratch: /dev/shm/ferrum-ffs2perf-work-apflyiuc",
+    "tsc_mhz=2586.000",
+    "start gen=9 seq=8",
+    "end gen=20 seq=19 commits=11",
+    "host fsck: fsck.ffs2: clean"
+  ],
+  "failures": [],
+  "seq_deltas": {
+    "native/nw64k": 11
+  }
+}

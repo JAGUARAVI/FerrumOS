@@ -1,0 +1,6 @@
+===== native/nw64k ===== wall_ms=563
+run /disk/bin/ffs2perf-native nw64k 1
+run: pid 2 started
+FFS2PERF-NATIVE nw64k bytes=65536 n=10 total_cyc=1091708778 per_cyc=109170877
+run: pid 2 exited (0)
+ferrum:/# 
