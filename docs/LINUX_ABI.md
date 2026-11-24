@@ -432,10 +432,10 @@ reports one event per readiness transition, `EPOLLONESHOT` disarms until `EPOLL_
 and accepts but ignores the signal mask. `eventfd` supports the semaphore mode. `timerfd` supports
 one-shot and interval timers with absolute/relative time; expiration counts are readable. `signalfd`
 is described in §3.3. All of these are pollable, and a closed descriptor is `EBADF` in `epoll_ctl`.
-The fixed eventfd/timerfd/epoll tables (8/8/32) release a slot when the last
-description reference is closed, dup/fork teardown funnels through the same
-release hook, and `fileabi_probe.c` creates/closes 24 eventfds, 24 timerfds and
-48 epoll objects to prove the slots are reusable.
+The fixed eventfd/timerfd/epoll tables (8/8/32) are not yet safe to reuse while
+an epoll object still watches a raw descriptor number; slot reclamation is
+deferred until epoll holds open-file-description references.  No reuse is
+claimed.
 
 ### 5.4 System V IPC
 

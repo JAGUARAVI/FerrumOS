@@ -11607,20 +11607,6 @@ unsafe fn timerfd_create() -> Option<u8> {
     None
 }
 
-pub(crate) unsafe fn eventfd_release(id: u8) {
-    let i = id as usize;
-    if i < EVENTFD_MAX {
-        EVENTFDS[i] = EventFd { used: false, sema: false, count: 0 };
-    }
-}
-
-pub(crate) unsafe fn timerfd_release(id: u8) {
-    let i = id as usize;
-    if i < TIMERFD_MAX {
-        TIMERFDS[i] = TimerFd { used: false, next: 0, interval: 0, expirations: 0 };
-    }
-}
-
 unsafe fn timerfd_poll(id: u8) -> u64 {
     if (id as usize) >= TIMERFD_MAX || !TIMERFDS[id as usize].used {
         return 0;
@@ -11698,13 +11684,6 @@ unsafe fn epoll_create_obj() -> Option<u8> {
         }
     }
     None
-}
-
-pub(crate) unsafe fn epoll_release(id: u8) {
-    let i = id as usize;
-    if i < EPOLL_MAX {
-        EPOLLS[i] = Epoll::new();
-    }
 }
 
 /// Build a timespec millisecond value from a user pointer.

@@ -290,9 +290,6 @@ pub unsafe fn release_kind(kind: u8, id: u8) {
         pipe::FD_INOTIFY => crate::inotify::release(id),
         pipe::FD_PIDFD => crate::pidfd::release(id),
         pipe::FD_SIGNALFD => crate::linux::signalfd_release(id),
-        crate::linux::FD_EVENTFD => crate::linux::eventfd_release(id),
-        crate::linux::FD_TIMERFD => crate::linux::timerfd_release(id),
-        crate::linux::FD_EPOLL => crate::linux::epoll_release(id),
         pipe::FD_DMABUF => {
             crate::drm::dmabuf_release(id);
         }
