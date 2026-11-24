@@ -425,7 +425,14 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 
 The Vulkan V0 probe (`compat/vulkan`, `make test-vulkan`) is a Linux-ABI
 loader/ICD enumeration path, not an EGL/GBM/Vulkan stack for GTK, Firefox,
-WebKit or the in-tree browser.
+WebKit or the in-tree browser. The V1 compute probe completes both checked
+64/32-word dispatches and prints `VK-COMPUTE-PASS`, but Mesa 26.2.4 lavapipe
+then faults in `libvulkan_lvp.so` during object teardown at file offset
+`0x1497df` (`mov rax,[rsi+0x18]`) with a deterministic bogus
+`rsi=0x439f6e4fa567f49e`. It reproduces with TCG, KVM, AVX/AVX-512 disabled,
+`LP_NUM_THREADS=0` and `vkFreeMemory` skipped. That is a known teardown
+blocker, not a compute/Vulkan-runtime pass; `make test-vulkan-compute` remains
+red.
 
 Evidence: `docs/LINUX_ABI.md`, `docs/GRAPHICS.md`, `docs/NETWORKING.md`,
 `docs/DESKTOP.md`, `kernel/src/linux.rs`, `user/wayland/compositor.rs`,
