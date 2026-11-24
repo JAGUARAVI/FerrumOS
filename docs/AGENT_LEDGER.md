@@ -404,8 +404,16 @@ Interim isolated evidence (not merge evidence yet):
   still running; no branch is merged.
 - Page-cache baseline on the 1024 MiB guest: a 96 MiB file, three passes,
   **60.1/59.8/60.0 MiB/s**, 24,575 hits / 1 miss, 24,576 readahead,
-  16,615+24,576 evictions, resident 8192 (the 32 MiB cap).  The candidate
-  capacity run was still pending.
+  16,615+24,576 evictions, resident 8192 (the 32 MiB cap).  Candidate
+  `capacity=32751` pages (~128 MiB): passes 2/3 **61.0/60.5 MiB/s**, 24,576
+  hits / **0 misses**, 0 readahead, **0 evictions**, resident 24,807.  Random
+  4 KiB reads: first pass 328 hits / 3,768 misses (3.98 s), later passes
+  4,096 hits / 0 misses (2.15/2.22 s).  This is an isolated branch result; the
+  merge and regression gates are still pending.
+- FFS2 commit stage4 (same workload): 64 commits **1,752 ms total**, `+meta=8`,
+  one 1,177 ms host-load outlier, fsck clean.  Stage3 was 1,841 ms with max
+  59 ms and slow=0.  The main baseline remains 20,564 ms / `+meta=145` /
+  slow=39.
 - IPv4-frag branch: `test-bios` 36/36 and `test-uefi` 36/36 **PASS**; its
   focused fragmentation/reassembly report has not been collected yet.
 
