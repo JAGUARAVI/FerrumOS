@@ -423,6 +423,13 @@ def run_one(mode: str, work: str) -> tuple[bool, str, list[dict]]:
                         row[k] = int(v) if v.isdigit() else v
                     benches.append(row)
 
+        # The loader is an ordinary /bin program; a direct run must refuse
+        # rather than fault on the (unmapped) handoff page.
+        out = run_step(s.serial, "run /bin/ld-ferrum",
+                       [b"ld-ferrum: not an interpreter"], 60)
+        if not re.search(rb"run: pid \d+ exited \(126\)", out):
+            raise Fail("direct ld-ferrum run did not exit 126")
+
         # Negative: the kernel must reject a missing interpreter and a
         # truncated ELF before any user code runs.
         out = run_step(s.serial, "run /disk/bin/badinterp", [], 60)

@@ -30,6 +30,8 @@ include!("../userlib.rs");
 // ---------------------------------------------------------------------------
 
 const STARTUP_BASE: usize = 0x0000_0100_03FF_E000; // USER_BASE + 64 MiB - 8 KiB
+const USER_INTERP_BASE: u64 = 0x0000_0100_0040_0000; // USER_BASE + 4 MiB
+const AT_BASE: u64 = 7;
 const START_MAGIC: u64 = u64::from_le_bytes(*b"FERRUMDL");
 const START_VERSION: u64 = 1;
 
@@ -131,6 +133,37 @@ fn fail(step: &[u8], code: i64) -> ! {
 
 fn fail_step(step: &[u8]) -> ! {
     fail(step, 0)
+}
+
+/// Walk the entry stack's auxv.  The loader only needs AT_BASE: the kernel
+/// sets it to the interpreter base for a dynamic executable and to 0 for a
+/// normal static run, so `/bin/ld-ferrum` can refuse a direct invocation
+/// instead of faulting on the unmapped handoff page.
+unsafe fn auxv_find(argc: usize, argv: *const *const u8, tag: u64) -> Option<u64> {
+    let envp = argv.add(argc + 1);
+    let mut p = envp;
+    let mut n = 0usize;
+    while n < 64 {
+        if core::ptr::read_volatile(p).is_null() {
+            break;
+        }
+        p = p.add(1);
+        n += 1;
+    }
+    if n == 64 || !core::ptr::read_volatile(p).is_null() {
+        return None;
+    }
+    let a = p.add(1) as *const u64;
+    for i in 0..32 {
+        let t = core::ptr::read_volatile(a.add(i * 2));
+        if t == 0 {
+            return None;
+        }
+        if t == tag {
+            return Some(core::ptr::read_volatile(a.add(i * 2 + 1)));
+        }
+    }
+    None
 }
 
 #[inline(always)]
@@ -1150,6 +1183,11 @@ unsafe extern "C" fn jump_to_main(entry: u64, argc: u64, argv: u64, rsp: u64) ->
 
 #[no_mangle]
 pub extern "C" fn user_main(argc: usize, argv: *const *const u8) -> i32 {
+    let base = unsafe { auxv_find(argc, argv, AT_BASE) }.unwrap_or(0);
+    if base != USER_INTERP_BASE {
+        eprintln!("ld-ferrum: not an interpreter");
+        exit(126);
+    }
     let h = unsafe { &*(STARTUP_BASE as *const Startup) };
     if h.magic != START_MAGIC || h.version != START_VERSION {
         fail(b"HANDOFF", h.version as i64);

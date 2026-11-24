@@ -121,7 +121,10 @@ entry runs before any context switch.
 The native loader is `/bin/ld-ferrum`, an ordinary static native `ET_EXEC`
 that uses only the native syscall table. The kernel maps it at
 `USER_BASE + 4 MiB` and, for a dynamic executable, writes a
-`NativeStartup` record at `USER_BASE + 64 MiB - 8 KiB`:
+`NativeStartup` record at `USER_BASE + 64 MiB - 8 KiB`. The loader uses
+`AT_BASE == USER_BASE + 4 MiB` to distinguish an interpreter run from a
+direct `/bin/ld-ferrum` invocation, which exits 126 instead of touching the
+unmapped handoff page. The record is:
 
 ```c
 struct NativeStartup {
