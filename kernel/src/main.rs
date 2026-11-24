@@ -59,6 +59,7 @@ mod pmm;
 mod procfs;
 mod sysfs;
 mod pty;
+mod frame;
 mod pageref;
 mod random;
 mod unix_socket;
@@ -165,6 +166,7 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         sprintln!("FATAL: vmm: {}", e);
         halt();
     }
+    frame::init();
     let ps = pmm::stats();
     sprintln!(
         "  paging: identity map up to {} GiB ({}), bitmap {} KiB @ {:#x}",
