@@ -420,8 +420,12 @@ Interim isolated evidence (not merge evidence yet):
   32768)` pages (32-128 MiB), hash slots sized for the maximum, and AIMD
   readahead; the 1,024 MiB guest selected `capacity=32751`.  The 96 MiB file
   then stayed resident with zero evictions.
-- IPv4-frag branch: `test-bios` 36/36 and `test-uefi` 36/36 **PASS**; its
-  focused fragmentation/reassembly report has not been collected yet.
+- IPv4-frag branch (commit **`6b7cba92`**): 1,023-line `kernel/src/net.rs`
+  fragmentation/reassembly plus shell/syscall helpers, `user/programs/fragtest.rs`
+  and a 307-line `tests/net/ipv4_frag_test.py`; `test-bios` 36/36 and
+  `test-uefi` 36/36 **PASS**.  The merge-tree with main is clean, but the docs
+  are still uncommitted and the focused fragmentation/reassembly report has
+  not been collected, so it is not merged.
 
 The compositor-snapping/clipboard branch (`desktop-snap-merge`) is **merged**
 into main as `7ebdf5af` after its rerun. The merged tree passes `make verify`
