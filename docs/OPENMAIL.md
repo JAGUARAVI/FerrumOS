@@ -154,7 +154,7 @@ Status reports to the recipient are **HTML email**:
 
 Plain text is acceptable for short replies and self-tests; reports use HTML.
 
-## Webhook receiver (live)
+## Webhook receiver (persistent Tailscale Funnel)
 
 The agent has a signed webhook receiver for `message.received`,
 `inbox.*` and `pod.*` events:
@@ -166,29 +166,52 @@ The agent has a signed webhook receiver for `message.received`,
 - Secret: `~/.openmail-webhook.env`, mode 600, outside the repository.
 - Local endpoint: `http://127.0.0.1:8787/hooks/openmail`
   (`GET /health` for status).
-- Public endpoint: a Cloudflare quick tunnel (ephemeral; the current URL is
-  registered with OpenMail and stored in `/home/ubuntu/openmail-hook/`).
+- Public endpoint: `https://ip-172-26-9-139.taildb181f.ts.net/hooks/openmail`
+  (persistent Tailscale Funnel; the URL follows the node DNS name and
+  survives receiver/tunnel process restarts).
+- Receiver service: `/etc/systemd/system/openmail-webhook.service`, enabled
+  (`User=ubuntu`, `Restart=always`); it runs
+  `/home/ubuntu/openmail-hook/start.sh`, which sources
+  `~/.openmail-webhook.env` and execs the installed `server.py`.
 - Verification: HMAC-SHA256 over `X-Timestamp + "." + raw_body` using the
   `X-Signature` header, a 300-second replay window, and `X-Event-Id`
   deduplication. The receiver returns 200 in well under 15 seconds and never
   logs the secret or signature.
 
-Run it:
+Receiver service (enabled at boot):
+
+```sh
+sudo systemctl status openmail-webhook.service
+sudo systemctl restart openmail-webhook.service
+```
+
+Manual foreground alternative:
 
 ```sh
 set -a; . ~/.openmail-webhook.env; set +a
-python3 tools/openmail_webhook.py
-# in another shell:
-cloudflared tunnel --url http://127.0.0.1:8787 --no-autoupdate
+python3 /home/ubuntu/openmail-hook/server.py
+```
+
+Persistent Tailscale Funnel:
+
+```sh
+sudo tailscale funnel --bg 8787
+tailscale funnel status
 openmail inbox webhook set --inbox-id 1ec8524f-b147-4509-8536-1fea93dddb74 \
-  --url https://<quick-tunnel>.trycloudflare.com/hooks/openmail --json
+  --url https://ip-172-26-9-139.taildb181f.ts.net/hooks/openmail --json
 openmail inbox webhook test --inbox-id 1ec8524f-b147-4509-8536-1fea93dddb74
 ```
 
-A test event was accepted on 2026-11-23; `GET /health` showed
-`events=1, rejected=0`, and the event id was persisted in
-`events.jsonl`/`seen-events.txt`.
+The Tailscale certificate is issued through ACME and the Funnel config is
+stored by tailscaled, so it survives process restarts. A loopback `curl` from
+the same node may hit a Funnel hairpin/TLS limitation; the OpenMail webhook
+test is the authoritative external check.
 
-The quick tunnel is intentionally a development endpoint: its hostname
-changes if the tunnel process restarts. Re-register the new URL after a
-restart. A named tunnel or an owned HTTPS endpoint is the production path.
+A test event was accepted on 2026-11-24 after moving to Tailscale:
+`{"ok":true,"message":"Test webhook sent successfully"}` and
+`GET /health` showed `events=1, rejected=0` after the receiver restart. The
+`message.received` from `avi.jaguar12@gmail.com` at 07:20 UTC was already in
+`events.jsonl`; the missing piece was a reply path, not delivery.
+
+The Cloudflare quick tunnel is retired. If the tailnet node DNS name changes,
+re-register the new `/hooks/openmail` URL and rerun the webhook test.
