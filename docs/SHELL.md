@@ -12,6 +12,7 @@ bash loadable builtins and zsh modules load through those programs' own
 | Native in-place `exec` (`SYS_EXEC`) | Implemented | `make test-exec` |
 | Native parent → Linux-ABI child spawn (`SYS_SPAWN_LINUX`) | Implemented | `make test-native-linux` |
 | Interactive line editor and persistent history | Implemented, bounded | `make test-shell-edit` |
+| Default `ferrum:` prompt, `help`/`help NAME`, `clear` | Implemented, bounded | `make test-shell` |
 | Interactive job control on a controlling PTY | Implemented, bounded | `make test-shelljobs` |
 | Native PTY/termios/process-group/signal surface | Implemented, bounded | `make test-nativepty` |
 | `dash` / BusyBox `sh` under the Linux ABI | Implemented within the tested scripts | `make test-shell`, `make test-dash-job`, `tests/linux/process_test.py` |
@@ -104,7 +105,7 @@ and `cd -`), `pwd`, `echo`, `printf`, `export` (`-p` accepted), `readonly`,
 leading-`:` silent mode, explicit-argument form), `umask`, `type` (`-a`,
 `-p`), `command` (`-v`, `-V`), `hash` (`-r`), `pushd`, `popd`, `dirs`,
 `trap` (EXIT only), `wait`, `exec`, `history`, `jobs`, `fg`, `bg`, `kill`,
-`disown`, `true`, `false`.
+`disown`, `help`, `clear`, `true`, `false`.
 
 Behavior notes:
 
@@ -125,6 +126,91 @@ Behavior notes:
 Evidence: `user/programs/sh.rs` (`builtin_id`, `builtin_*`); `tests/shell/features.sh`;
 `tests/shell/posix_core_test.py` (native cases for alias, readonly, hash,
 pushd/popd, getopts, trap).
+
+## Prompt, help, and clear
+
+### Default prompt
+
+`sh -i` installs this default when `PS1` is absent from the environment:
+
+```text
+"ferrum:\u@\h:\w\$ "
+```
+
+Expanded examples:
+
+```text
+"ferrum:root@ferrum:~# "
+"ferrum:root@ferrum:/disk# "
+```
+
+The quotes are delimiters for the example; the default prompt itself ends in
+one literal space after the prompt character.
+
+The default visible prompt always begins with `ferrum:`.  That is a
+deliberate harness contract: `tools/test_qemu.py` and `tests/cases.txt` use the
+default regex `(?m)^ferrum:.*[#$>] ?$`, and the kernel shell also starts with
+`ferrum:` (it prints `ferrum:/# `).  The text after `ferrum:` differs by
+shell, but old cases keep matching.  A user-supplied `PS1` (in the
+environment or set before the first prompt) can of course have any shape.
+
+| Escape | Expansion |
+|---|---|
+| `\u` | `$USER` when non-empty, else the `/etc/passwd` name for the euid, else `uidN` |
+| `\h`, `\H` | `$HOSTNAME` when non-empty, else the first `/etc/hostname` line, else `ferrum` |
+| `\w` | logical cwd, abbreviating `$HOME` |
+| `\W` | basename of the logical cwd |
+| `\$` | `#` when the effective uid is 0, `$` otherwise |
+| `\?` | last command status (Ferrum extension; not POSIX) |
+| `\!`, `\#` | next history number (the shell has no `fc` history expansion) |
+| `\n`, `\s`, `\v`, `\\` | newline, `sh`, `0.1`, backslash |
+| `\[`, `\]` | non-printing markers; ignored |
+
+`USER`, `HOSTNAME` and the `/etc/passwd`/`/etc/hostname` fallbacks are resolved
+only for interactive startup (`sh -i`); `sh -c` and scripts do no prompt work.
+The prompt is plain text: there is no color, right prompt, `PROMPT_COMMAND`,
+command-status decoration, terminal-title update, width truncation or async
+work.  Set `PS1` to change it, for example `PS1='[\?]\$ '`.  PS2 continuation
+editing is still absent.
+
+### `help`
+
+`help` is a builtin, not a separate binary:
+
+* bare `help` prints all implemented builtins (43 in this tree) and the
+  executable names visible through `PATH`.  The PATH part is a real directory
+  scan subject to the native 32-entry readdir window, plus an independent
+  probe of the documented core commands, so `ls` and the other core utilities
+  are listed even when they fall outside that window.  The list is bounded at
+  96 names.
+* `help NAME` prints one concise usage line and description for any builtin.
+  For an external name it prints the documented usage when available, the
+  resolved path, and otherwise says that no concise usage is built in.
+  Aliases and functions are reported as such.
+* an unknown name prints `help: NAME: no such builtin or PATH command` and
+  returns status 1.  There are no man pages, info nodes or completion
+  integration.
+
+`help` resolves names without touching the `hash` cache, so asking for help
+does not change what `hash` reports.  In an interactive shell, a missing
+command also prints one hint pointing at `help` and `type`; non-interactive
+scripts keep the plain `sh: NAME: not found` diagnostic for compatibility.
+
+### `clear`
+
+`clear` writes the ANSI sequence `ESC [ H`, `ESC [ 2 J`, `ESC [ 3 J` to stdout.
+The kernel ANSI console implements home, erase-screen and erase-saved-lines,
+so the framebuffer/VGA screen and its grid are cleared.  The console's serial
+mirror deliberately drops escape sequences, so a serial console shows no
+garbage and simply keeps its scrollback; there is no separate serial clear.
+`clear` does not clear the kernel dmesg ring or history, and it does not use
+`TERM`/terminfo, switch to an alternate screen, or move the cursor to a saved
+position.
+
+Because it is an ordinary builtin it respects redirections and pipelines.  The
+focused `make test-shell` case saves its output to a file and checks the exact
+11-byte sequence with `wc` (`0 1 11`), while the interactive line editor's
+Ctrl-L remains the separate clear-and-redraw path.
 
 ## Execution model without fork
 
@@ -451,7 +537,7 @@ Evidence: `tests/zsh/zsh_hello.c`, `tests/zsh/zsh_test.py`; `Makefile` target
 
 | Target | Firmware | What fails the gate |
 |---|---|---|
-| `make test-shell` | BIOS | missing `SHELL SELFTEST OK`; any native/dash segment or status mismatch; missing native marker/status in the 31 cases |
+| `make test-shell` | BIOS | missing `SHELL SELFTEST OK`; any native/dash segment or status mismatch; missing native marker/status in the native cases, including `help`, `help NAME`, `clear` bytes, the default prompt, `\?`, and the interactive not-found hint |
 | `make test-shelljobs` | BIOS + UEFI | any of 14 `SHJOB-*` markers missing, probe `SHJOB-RESULT FAIL`, kernel panic, no `run: pid ... exited` |
 | `make test-shell-edit` | BIOS + UEFI | any of 29 `SHEDIT-*` markers missing, `SHEDIT-RESULT FAIL`, panic |
 | `make test-exec` | BIOS + UEFI | exec failure-atomicity marker, `SHTOOL: PASS`, success on both `syscall` and `int 0x80` entries |
@@ -479,7 +565,10 @@ The native shell is **not** bash or zsh parity. Not implemented:
   `ulimit`, `readonly -f`, `pushd` options beyond the basic stack, full
   POSIX `set -e` errexit-context tracking;
 * multiline/PS2 editing, completion, incremental search, vi mode, bracketed
-  paste enablement, Unicode display width, resize redraw;
+  paste enablement, Unicode display width, resize redraw, color/right prompts,
+  `PROMPT_COMMAND` or a terminal-title escape;
+* man-page/info help, completion from `help`, `TERM`/terminfo dispatch in
+  `clear`, alternate-screen switching, and serial-client scrollback clearing;
 * login-shell startup files: `/etc/profile` is initrd data and is not sourced
   automatically by `/bin/sh` in these tests;
 * a native shell plugin ABI.

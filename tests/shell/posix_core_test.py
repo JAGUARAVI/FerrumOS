@@ -95,7 +95,8 @@ def normalize(data: bytes) -> str:
     # differ between the native and dash runs, so compare only shell output.
     lines = [
         line for line in text.splitlines()
-        if not line.startswith("ffs2: commit gen=")
+        if not line.lstrip().startswith("ffs2: commit gen=")
+        and not line.lstrip().startswith("ata0m: first DMA write ok")
     ]
     return "\n".join(lines)
 
@@ -194,9 +195,25 @@ def main() -> int:
                  ["BEGIN-status", "t=0", "f=1", "n=1", "sub=7", "ret=3",
                   "if=0", "END-status"], 5),
                 ("nosuchcommand", [], 127),
+                ("help",
+                 ["FerrumOS sh help", "Builtins (", "External commands in PATH",
+                  "clear", "help NAME"], 0),
+                ("help cd", ["cd: cd [DIR|-]"], 0),
+                ("help clear", ["clear: clear"], 0),
+                ("help ls", ["ls: ls [-a] [-l] [PATH...]"], 0),
+                ("help zzz-no-such-command-zzz",
+                 ["no such builtin or PATH command"], 1),
+                ("clear > /tmp/clear-bytes; wc /tmp/clear-bytes",
+                 ["0 1 11 /tmp/clear-bytes"], 0),
+                ("printf \"exit\\n\" | /bin/sh -i > /tmp/uxp; printf \"UX-PROMPT:\"; cat /tmp/uxp; echo",
+                 ["ferrum:root@ferrum:~# "], 0),
+                ("export PS1=\"UX> \"; printf \"zzz-no-such-command-zzz\\nexit\\n\" | /bin/sh -i",
+                 ["hint: run 'help'"], 127),
+                ("/bin/sh /disk/shell/ux_prompt.sh",
+                 ["[1]# ", "status=1", "UX-PROMPT-END"], 0),
                 ("export PS1=\"P> \"; printf \"echo hi\\nexit\\n\" | /bin/sh -i",
                  ["P> ", "hi"], 0),
-                ("printf \"echo one\\necho two\\nhistory\\nexit\\n\" | /bin/sh -i",
+                ("export PS1=\"H> \"; printf \"echo one\\necho two\\nhistory\\nexit\\n\" | /bin/sh -i",
                  ["1  echo one", "2  echo two", "3  history"], 0),
                 ("export PS1=\"\\\\w\\\\$ \"; printf \"exit\\n\" | /bin/sh -i",
                  ["~# "], 0),
