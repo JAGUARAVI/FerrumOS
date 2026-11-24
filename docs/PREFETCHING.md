@@ -1,6 +1,9 @@
 # Prefetching and readahead research for FerrumOS
 
-Status: **research and design. No kernel code is changed by this document.**
+Status: **research and design. The P0/P1 implementation is in
+[`READAHEAD.md`](READAHEAD.md); this document remains the literature survey
+and target design. P2 (async completion, dynamic cache, large folios, swap
+readahead) is still open.**
 Date: 2026-11-24.
 
 Labels: **[M]** measured in this tree, **[I]** inferred from code structure,

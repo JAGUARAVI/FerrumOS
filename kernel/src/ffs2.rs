@@ -179,6 +179,29 @@ impl BlockDevice for Ffs2Dev {
         self.vol.sector_count() / self.sectors_per_block().max(1)
     }
 
+    fn read_block_range(
+        &mut self,
+        lba: u64,
+        out: &mut [u8],
+    ) -> Result<(), IoError> {
+        let spb = self.sectors_per_block();
+        let blocks = (out.len() / BLOCK_SIZE) as u64;
+        if spb == 0
+            || blocks == 0
+            || out.len() % BLOCK_SIZE != 0
+            || lba.checked_add(blocks).map_or(true, |e| e > self.block_count())
+        {
+            return Err(IoError::new("read", lba, 34));
+        }
+        let sectors = blocks
+            .checked_mul(spb)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| IoError::new("read", lba, 34))?;
+        self.vol
+            .read_sectors(lba * spb, sectors, &mut out[..blocks as usize * BLOCK_SIZE])
+            .map_err(|e| IoError::new("read", lba, blk_code(e)))
+    }
+
     fn read_block(&mut self, lba: u64, buf: &mut Block) -> Result<(), IoError> {
         let spb = self.sectors_per_block();
         if spb == 0 || lba >= self.block_count() {
@@ -284,6 +307,11 @@ struct Cache {
     checksums: Vec<(u64, u32)>,
 }
 
+/// One batched FFS2 read window: 16 blocks = 64 KiB, 128 ATA sectors.  Larger
+/// windows buy little on the polled ATA path and make a single error discard
+/// more verified data.
+const READ_BATCH_BLOCKS: usize = 16;
+
 impl Cache {
     fn crc_for(&self, physical: u64) -> Option<u32> {
         self.checksums
@@ -314,6 +342,9 @@ pub struct Fs2 {
     root: ffs2_core::btree::TreeRoot,
     free_blocks: u64,
     cache: Option<Cache>,
+    /// Reusable 64 KiB read window.  One contiguous extent run is fetched with
+    /// one `read_block_range` call, then each 4 KiB block is CRC-checked.
+    read_buf: alloc::vec::Vec<u8>,
     /// Present for a writable mount.  A read-only mount leaves it `None` and
     /// every mutation entry point returns EROFS.
     writer: Option<Ffs2Writer>,
@@ -366,6 +397,7 @@ impl Fs2 {
             root,
             free_blocks: 0,
             cache: None,
+            read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
         };
@@ -446,6 +478,7 @@ impl Fs2 {
             root,
             free_blocks: 0,
             cache: None,
+            read_buf: alloc::vec![0u8; READ_BATCH_BLOCKS * BLOCK_SIZE],
             writer: None,
             write_failed: false,
         };
@@ -1358,29 +1391,59 @@ impl Fs2 {
         let seed = self.sb.checksum_seed;
         let n = out.len();
         let mut done = 0usize;
-        let mut block: Block = [0u8; BLOCK_SIZE];
         while done < n {
             let pos = offset + done as u64;
             let logical = pos / BLOCK_SIZE as u64;
             let within = (pos % BLOCK_SIZE as u64) as usize;
             let take = core::cmp::min(BLOCK_SIZE - within, n - done);
-            block.fill(0);
-            if let Some((start, ext)) = cache.extent_at(logical) {
-                if ext.flags & EXTENT_UNWRITTEN == 0 {
-                    let physical = ext.physical + (logical - start);
-                    ffs2_core::block::read_block(&mut self.dev, physical, &mut block)
-                        .map_err(map_error)?;
-                    let computed = crc32c_seeded(seed, &block);
-                    match cache.crc_for(physical) {
-                        Some(stored) if stored == computed => {}
-                        Some(_) | None => return Err(Error::Corrupt),
-                    }
-                    if ext.length == 1 && ext.checksum != 0 && ext.checksum != computed {
+            let Some((start, ext)) = cache.extent_at(logical) else {
+                out[done..done + take].fill(0);
+                done += take;
+                continue;
+            };
+            if ext.flags & EXTENT_UNWRITTEN != 0 {
+                out[done..done + take].fill(0);
+                done += take;
+                continue;
+            }
+            let physical = ext.physical + (logical - start);
+            // Coalesce physically contiguous blocks from this point, bounded
+            // by the remaining request and the 64 KiB window.  Adjacent
+            // extents that happen to be contiguous are merged too.
+            let need = (within + (n - done) + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            let max_run = need.min(READ_BATCH_BLOCKS);
+            let mut run = 1usize;
+            while run < max_run {
+                let l = logical + run as u64;
+                let Some((s2, e2)) = cache.extent_at(l) else { break };
+                if e2.flags & EXTENT_UNWRITTEN != 0 {
+                    break;
+                }
+                if e2.physical + (l - s2) != physical + run as u64 {
+                    break;
+                }
+                run += 1;
+            }
+            let bytes = run * BLOCK_SIZE;
+            self.dev
+                .read_block_range(physical, &mut self.read_buf[..bytes])
+                .map_err(|_| Error::Io)?;
+            for i in 0..run {
+                let block = &self.read_buf[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                let computed = crc32c_seeded(seed, block);
+                let p = physical + i as u64;
+                match cache.crc_for(p) {
+                    Some(stored) if stored == computed => {}
+                    Some(_) | None => return Err(Error::Corrupt),
+                }
+                let l = logical + i as u64;
+                if let Some((_, e2)) = cache.extent_at(l) {
+                    if e2.length == 1 && e2.checksum != 0 && e2.checksum != computed {
                         return Err(Error::Corrupt);
                     }
                 }
             }
-            out[done..done + take].copy_from_slice(&block[within..within + take]);
+            out[done..done + take].copy_from_slice(&self.read_buf[within..within + take]);
             done += take;
         }
         Ok(())

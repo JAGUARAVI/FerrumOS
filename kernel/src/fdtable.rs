@@ -66,6 +66,56 @@ pub const FD_CONSOLE_OUT: u8 = 0x11;
 const TABLE_MAGIC: u32 = 0x4644_5442; // "FDTB"
 const OPEN_MAGIC: u32 = 0x4F50_454E; // "OPEN"
 
+/// On-demand readahead state for one open file description.
+///
+/// This is the FerrumOS equivalent of Linux's `struct file_ra_state`: the
+/// current window, the async marker, the previous read position used for
+/// sequential detection, and per-file AIMD limits.  `dup` and `fork` share
+/// the description, so they share this state exactly like Linux.  The window
+/// is capped by the bounded page cache and never allocated on its own.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RaState {
+    /// First page of the current window.
+    pub start: u64,
+    /// Window length in pages; 0 means no window has been started.
+    pub size: u32,
+    /// Pages before the end of the window at which the next window fires.
+    pub async_size: u32,
+    /// Per-file cap; 0 means the kernel default.  AIMD can shrink it.
+    pub max_pages: u32,
+    /// Bounded cache-pressure misses for the AIMD guard.
+    pub misses: u32,
+    /// Consecutive successful windows for AIMD recovery.
+    pub hits: u32,
+    /// `RA_F_*` hint bits from readahead(2)/fadvise64(2).
+    pub flags: u32,
+    /// Byte offset just past the previous read, for sequential detection.
+    pub prev_pos: u64,
+}
+
+/// `fadvise(FADV_RANDOM)`/`readahead` state: disable speculative reads.
+pub const RA_F_RANDOM: u32 = 1 << 0;
+/// `fadvise(FADV_SEQUENTIAL)`: treat the description as a stream.
+pub const RA_F_SEQUENTIAL: u32 = 1 << 1;
+/// `readahead(2)`/`FADV_WILLNEED` requested the range explicitly.
+pub const RA_F_WILLNEED: u32 = 1 << 2;
+
+impl RaState {
+    pub const fn new() -> Self {
+        RaState {
+            start: 0,
+            size: 0,
+            async_size: 0,
+            max_pages: 0,
+            misses: 0,
+            hits: 0,
+            flags: 0,
+            prev_pos: 0,
+        }
+    }
+}
+
 /// One open file description.  All fields except `refs` are protected by the
 /// owning table lock for structural changes; `offset` is intentionally a plain
 /// u64 because POSIX does not promise atomicity for concurrent read/write on a
@@ -86,6 +136,8 @@ pub struct OpenFile {
     /// File-status flags: `O_ACCMODE`, `O_APPEND`, `O_NONBLOCK`.
     pub flags: u32,
     pub offset: u64,
+    /// Adaptive readahead state, shared by dup/fork like the offset.
+    pub ra: RaState,
 }
 
 /// One descriptor slot.  16 bytes keeps a 64-entry chunk at exactly 1 KiB.
@@ -197,6 +249,7 @@ pub unsafe fn open_new(kind: u8, pipe_id: u8, node: u16, flags: u32) -> *mut Ope
             },
             flags,
             offset: 0,
+            ra: RaState::new(),
         },
     );
     p
