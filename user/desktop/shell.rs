@@ -129,7 +129,7 @@ impl Kind {
             Kind::Text => (520, 330),
             Kind::About => (430, 286),
             Kind::System => (450, 300),
-            Kind::Cheats => (500, 380),
+            Kind::Cheats => (520, 450),
         }
     }
 
@@ -946,7 +946,7 @@ impl Shell {
                         1,
                     );
                     widgets::separator(c, clip.x + 16, clip.y + 56, clip.w - 32);
-                    let rows: [(&str, &str); 11] = [
+                    let rows: [(&str, &str); 15] = [
                         ("Super 1..5", "switch workspace"),
                         ("Super Return", "terminal"),
                         ("Super Space", "launcher grid"),
@@ -955,6 +955,10 @@ impl Shell {
                         ("Super S", "system monitor"),
                         ("Super /", "this cheatsheet"),
                         ("Super Tab", "cycle focus"),
+                        ("Super Left", "snap left half"),
+                        ("Super Right", "snap right half"),
+                        ("Super Up", "maximize"),
+                        ("Super Down", "restore floating"),
                         ("Super M", "maximize / restore"),
                         ("Super W", "close window"),
                         ("Super Q", "quit desktop"),

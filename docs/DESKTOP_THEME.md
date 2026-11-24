@@ -118,7 +118,7 @@ its panel.  The dock is attached at the bottom with the standard
 | Terminal | xdg toplevel | `/etc/motd`, bounded input line, Enter appends a line, Backspace edits |
 | About | xdg toplevel | `/etc/version`, ABI, protocol, display, tasks, memory, uptime, explicit missing-feature line |
 | System Monitor | xdg toplevel | live `SYS_INFO`: memory meter, tasks, CPUs, uptime, display, TSC, ABI |
-| Keybindings | xdg toplevel | 11 real keybindings rendered as keycaps |
+| Keybindings | xdg toplevel | 15 real keybindings rendered as keycaps, including compositor snap arrows |
 
 All toplevels are ARGB8888 so the transparent shadow margin and rounded body
 blend over the wallpaper or the window below.  This is ordinary `wl_shm`
@@ -145,8 +145,9 @@ only manages this shell's own windows.
 
 ## Keybindings
 
-Actual bindings handled in `Shell::handle`; the cheatsheet window renders the
-same table.
+Bindings handled in `Shell::handle` plus the four server-side snap arrows
+consumed by `user/wayland/compositor.rs`; the cheatsheet window renders the
+same table and describes the arrows as compositor policy.
 
 | Chord | Action |
 |---|---|
@@ -158,7 +159,10 @@ same table.
 | `Super+S` | open/raise System Monitor |
 | `Super+/` | open/raise Keybindings |
 | `Super+Tab` | cycle/raise visible windows |
-| `Super+M` | maximize / restore focused window |
+| `Super+Left` / `Super+Right` | snap focused window to the left/right half (compositor policy) |
+| `Super+Up` | maximize the focused window to the full output |
+| `Super+Down` | restore the saved pre-snap floating geometry |
+| `Super+M` | maximize / restore focused window (client xdg request) |
 | `Super+W` | close focused visible window |
 | `Super+Q` | quit the desktop |
 | `Esc` | close the launcher; the compositor's ESC policy also closes a focused toplevel |
@@ -191,6 +195,10 @@ PASS rounded close box unmaps the toplevel (QMP pixels)
 PASS Meta+C reopened a new Clock toplevel
 PASS Meta+M configure -> <output> ARGB resize
 PASS unmaximize restored the floating size and position
+PASS Super+Left configure -> <half>x<output> left half (QMP pixels)
+PASS Super+Right configure -> <half>x<output> right half (QMP pixels)
+PASS Super+Up configure -> <output>x<output> + maximized state (QMP pixels)
+PASS Super+Down cleared maximized and restored the floating <w>x<h> geometry (QMP pixels)
 PASS Meta+Q clean exit 0
 PASS native compositor no-DRM fallback
 PASS desktop --self-test theme/dock/configure/commit/release, exit 0
@@ -206,7 +214,7 @@ Screenshots and the serial transcript are written under `build/`:
 | `build/desktop-workspace1-restored.ppm/png` | both toplevels remapped after switching back |
 | `build/desktop-menu.ppm/png` | dimmed backdrop and 5-app launcher grid |
 | `build/desktop-about.ppm/png` | About toplevel with lavender identity |
-| `build/desktop-cheatsheet.ppm/png` | 11-row keybind cheatsheet with keycaps |
+| `build/desktop-cheatsheet.ppm/png` | 15-row keybind cheatsheet with keycaps |
 | `build/desktop-sysmon.ppm/png` | live System Monitor memory meter/counters |
 | `build/desktop-raise.ppm/png` | Terminal raised above Clock |
 | `build/desktop-raise-taskbar.ppm/png` | taskbar remap raise puts Clock on top |
@@ -215,6 +223,10 @@ Screenshots and the serial transcript are written under `build/`:
 | `build/desktop-reopen.ppm/png` | `Super+C` reopened a new Clock surface |
 | `build/desktop-maximize.ppm/png` | full-output ARGB Clock |
 | `build/desktop-unmaximize.ppm/png` | restored floating size/position |
+| `build/desktop-snap-left.ppm/png` | `Super+Left` left-half Clock |
+| `build/desktop-snap-right.ppm/png` | `Super+Right` right-half Clock |
+| `build/desktop-snap-maximized.ppm/png` | `Super+Up` maximized Clock |
+| `build/desktop-snap-restore.ppm/png` | `Super+Down` restored floating Clock |
 | `build/desktop-test.log` | full serial transcript for both boots |
 
 The test samples exact palette pixels, not log-only claims: bar/dock surfaces,
@@ -250,4 +262,7 @@ through evdev and `wl_seat`; screenshots are QMP `screendump` P6 images.
   frame with the window absent is possible.  It is visible in the protocol
   log and documented, not hidden.
 * Window placement remains the compositor's xdg-shell cascade; there is no
-  client-positioned toplevel request, tiling or snap policy.
+  client-positioned toplevel request.  The compositor owns keyboard
+  `Super+Left/Right/Up/Down` snap left/right/maximize/restore policy for the
+  single output, but there is no drag-to-edge tiling, pointer-edge gesture,
+  multi-output placement or client-controlled position.

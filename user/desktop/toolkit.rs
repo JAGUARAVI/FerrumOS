@@ -1756,12 +1756,12 @@ impl Desktop {
                     self.windows[wi].cfg_w = width;
                     self.windows[wi].cfg_h = height;
                     self.windows[wi].cfg_states = states;
-                    if states & XDG_STATE_MAXIMIZED != 0 {
-                        self.windows[wi].maximized = true;
-                    } else if width == 0 && height == 0 {
-                        // Unmaximize configure: restore the floating frame.
-                        self.windows[wi].maximized = false;
-                    }
+                    // The compositor may restore a snap with an explicit
+                    // floating size as well as the historical 0,0
+                    // unmaximize configure.  State is authoritative: a
+                    // configure without the maximized bit returns the
+                    // client-side square/shadows chrome to floating chrome.
+                    self.windows[wi].maximized = states & XDG_STATE_MAXIMIZED != 0;
                 }
             }
             RawEvent::XdgConfigure { xdg_surface, serial } => {
