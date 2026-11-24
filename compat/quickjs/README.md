@@ -10,7 +10,7 @@ emulator inside the guest; QEMU is only the test machine.
   `-DCONFIG_BIGNUM` (BigInt/BigFloat enabled)
 * Measured binary: **2,272,856 bytes** (2.17 MiB), ELF 64-bit LSB executable,
   x86-64, statically linked, stripped
-* Fits the 4,243,456-byte FerrumFS per-file limit and the 8 MiB
+* Fits the 4,243,456-byte FFS2 per-file limit and the 8 MiB
   `linux::read_vfs_file` cap.
 
 ## Build

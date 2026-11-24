@@ -85,7 +85,7 @@ The user's explicit steering for this repository:
   most `QEMU_SLOTS` (default `min(4, nproc)`) TCG guests and adds `tb-size=256`, which
   measured 26.38 s -> 18.47 s boot-to-shell.  See `docs/TEST_PERFORMANCE.md`.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
-  and inject the 3.05 MiB `/disk/bin/js` runtime into FerrumFS; they are not
+  and inject the 3.05 MiB `/disk/bin/js` runtime into FFS2; they are not
   part of the embedded initrd. The engine build needs the Rust `rust-src`
   component and the vendored crates under `third_party/boa/vendor`.
 - `user/programs/*.rs` is auto-discovered by `user/build.sh`, but
@@ -94,7 +94,7 @@ The user's explicit steering for this repository:
   build/kernel.bin && make`; otherwise the embedded initrd/kernel stays stale.
 - `make test-linux` needs host `gcc` with static and dynamic libc; it builds
   static and dynamic glibc probes and injects them, `ld-linux-x86-64.so.2` and
-  `libc.so.6`, into a temp FerrumFS image. `make test-browser` needs Pillow
+  `libc.so.6`, into a temp FFS2 image. `make test-browser` needs Pillow
   (`PIL`) and `nc`. It drives the virtio-tablet through a second QMP socket
   because QEMU 8.2 HMP has no `input-send-event`; PS/2
   `mouse_move`/`mouse_button` is only the fallback when `info mice` has no
@@ -109,7 +109,7 @@ The user's explicit steering for this repository:
 - `make test-gui` is opt-in/flaky under TCG (burst serial input delivers only
   the first character). `make test-browser` is the reliable interactive GUI
   regression.
-- `make verify` now discovers the MBR ESP/FerrumFS extents, validates the
+- `make verify` now discovers the MBR ESP/FFS2 extents, validates the
   stage2 header, kernel non-overlap and FAT32 ESP contents, and checks both
   `ferrum-bios.img` and `ferrum-uefi.img` (20 checks each).
 - Disk-image targets do not track `tools/mkdisk.py` or
@@ -218,9 +218,9 @@ The user's explicit steering for this repository:
 - Classic DAC credentials are implemented (K-18 M1): per-task
   uid/euid/suid/fsuid, gid/egid/sgid/fsgid, 16 supplementary groups and umask;
   Linux `set*id`/`get*id`/groups/umask/chmod/chown syscalls; VFS X/R/W checks
-  with sticky directories and root execute-bit semantics.  FerrumFS1 stores
-  uid/gid in reserved inode bytes, FFS2 uses its A28 inode codec, FAT32 cannot
-  persist metadata, and memfs/initrd metadata is volatile.  `/etc/passwd`,
+  with sticky directories and root execute-bit semantics.  FFS2 persists
+  mode/uid/gid through its A28 inode codec, FAT32 cannot persist metadata,
+  and memfs/initrd metadata is volatile.  `/etc/passwd`,
   `/etc/group` and NSS `files` are read-only initrd data.  There are no
   capabilities, ACLs, xattrs, quotas, login/su/PAM/shadow or writable user
   database.  See `docs/CREDENTIALS.md`; test with `tests/linux/perm_probe.c`
@@ -272,7 +272,7 @@ The user's explicit steering for this repository:
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both
   are exposed through `nvme`/`ahci` shell commands and are **not** mounted into
-  the VFS by this historical path, and `/disk` remains the ATA/FerrumFS path.
+  the VFS by this historical path, and `/disk` remains the ATA/FFS2 path.
   Tests: `tests/nvme/nvme_test.py`, `tests/irq/irq_test.py`,
   `tests/ahci/ahci_test.py`.
 - Both handle 64-bit/48-bit LBA and DMA via physical addresses. They assume
@@ -311,22 +311,19 @@ The user's explicit steering for this repository:
 
 ## Filesystem maturity
 
-- FFS2 is the default `/disk` format in the hybrid images (384 MiB, label
-  `FERRUM`, MBR type 0x99); FerrumFS1 remains the `build/ferrumfs.img` fixture
-  and explicit-test format.  The VFS mount table + FAT32 and block-device
-  layer are an active workstream. The block layer scans MBR and
+- FFS2 is the only data-partition format in the hybrid images (384 MiB,
+  `build/ffs2.img`, label `FERRUM`, MBR type 0x99) and at `/disk`; the ESP is
+  FAT32.  The VFS mount table and block-device layer are an active
+  workstream. The block layer scans MBR and
   GPT (protective MBR, primary/backup header and entry CRC, type-GUID mapping);
   backup-header recovery works.  Logical sectors may be 512 or 4096 bytes:
   GPT/MBR LBAs are in device logical sectors, FAT32 requires a matching 4K BPB,
-  FFS2 maps one 4K block per 4Kn LBA, and FerrumFS1 is refused on 4Kn (it is
-  512-byte-only).  USB BOT remains 512-byte-only; hotplug is still limited to
-  USB.  FAT32 is the ESP/interchange format.  `/disk` is FFS2 by default;
-  files >256 MiB work on FFS2 (`make test-largefile`, A72) while FerrumFS1
-  keeps its 256 MiB format cap.  See `docs/4KN.md`, `docs/FFS2_DEFAULT.md`
-  and `make test-4kn`.
-  FerrumFS1 inode bytes `0x4c`/`0x50` hold uid/gid (old images are zero =
-  root), so chmod/chown persist without a format version change; hostfs
-  preserves host file modes on `--put`.
+  FFS2 maps one 4K block per 4Kn LBA.  USB BOT remains 512-byte-only;
+  hotplug is still limited to USB.  FAT32 is the ESP/interchange format.
+  Files >256 MiB work on FFS2 (`make test-largefile`, A72).  See
+  `docs/4KN.md`, `docs/FFS2_DEFAULT.md` and `make test-4kn`.  FFS2 persists
+  mode/uid/gid in its A28 inode codec; hostfs preserves host file modes on
+  `--put`.
 - `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
   superblock ring, variable-key B-tree, extents, and a 21-check corruption
@@ -346,25 +343,22 @@ The user's explicit steering for this repository:
 ## Filesystem and network quirks
 
 - The default `/disk` is a **384 MiB FFS2** partition (98,304 × 4 KiB
-  blocks) in the 512 MiB hybrid image. `build/ferrumfs.img` remains a
-  **384 MiB / 98304 blocks / 4096 inodes** FerrumFS1 fixture; a FerrumFS1
-  file may use direct + indirect + double-indirect blocks up to **256 MiB**
-  (the `double_indirect` word is at inode offset `0x48` so old images remain
-  mountable).  FFS2 supports >256 MiB files and COW snapshots; neither format
-  has a journal.
-- `/disk` is the persistent filesystem mount (FFS2 by default; FerrumFS1,
-  FAT32 or FFS2 scratch volumes mount through the table); the initrd is
-  read-only and `/tmp` is heap-backed; the VFS itself is capped at **1024
-  nodes**. `make hostfs` then `hostfs --image IMG --put HOST GUEST` or
-  `--get GUEST HOST` edits/inspects **FerrumFS1** images. It takes a raw
-  FerrumFS1 image, not the partitioned disk image: copy `build/ferrumfs.img`
-  first. Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for FFS2 images. `make test-fs` uses `-M pc` because the ATA
+  blocks) in the 512 MiB hybrid image, built as `build/ffs2.img`.  FFS2
+  supports >256 MiB files, COW metadata snapshots and 4Kn media; it has no
+  journal, so crash safety is COW metadata plus the superblock ring.
+- `/disk` is the persistent filesystem mount; FAT32 or FFS2 scratch volumes
+  mount through the table; the initrd is read-only and `/tmp` is
+  heap-backed; the VFS itself is capped at **1024 nodes**. `make hostfs`
+  then `hostfs --image IMG --put HOST GUEST`, `--get GUEST HOST`,
+  `--ls PATH` or `--check` edits/inspects **FFS2** images. It takes a raw
+  FFS2 image, not the partitioned disk image: copy `build/ffs2.img` first.
+  Use `ffs2-read`/`ffs2-write`/`fsck.ffs2` for the host FFS2 core. `make test-fs` uses `-M pc` because the ATA
   PIO driver needs the i440fx primary IDE; the q35 `make run` path may not
-  expose a drive. `make clean` keeps `build/ferrumfs.img`; **delete
-  `build/ferrumfs.img` and the two `build/ferrum-*.img` files** after an FS
-  layout/format change or they stay at the old size. `make hostfs` builds
-  `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit before the
-  FerrumFS partition.
+  expose a drive. `make clean` removes `build/ffs2.img` and both hybrid
+  images; delete them manually after an FS layout/format change if you are
+  not running `make clean`, or they stay at the old size. `make hostfs`
+  builds `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit
+  before the FFS2 partition.
 - `virtio-blk`/`virtio-net` (A97) are modern virtio 1.0 PCI drivers on a
   shared transport; e1000 remains the preferred NIC when present. See
   `docs/VIRTIO.md` and `make test-virtio`.

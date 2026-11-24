@@ -7,6 +7,10 @@ priority plan is [ROADMAP.md](ROADMAP.md).
 Status: `merged` = in the main git tree and tested; `isolated` = tested in a
 subagent copy but not merged; `running`; `design`; `superseded`.
 
+**Historical note:** rows that mention FerrumFS1/FFS1 record the state at
+their dated milestone.  The FerrumFS1 format and driver have since been
+removed; FFS2 is the only data-partition format.
+
 Active (not yet merged, no ledger row until a tested commit arrives):
 GTK/WebKit/D-Bus/NSS feasibility (`gtk`), native desktop/toolkit (`desktop`),
 HTTP/2 browser transport (`http2`), Rust virtio-blk/virtio-net drivers
@@ -296,20 +300,20 @@ loader 1.3.275 guest run reached `vkCreateInstance=0`, but enumeration was
 vendor/device/class attributes, and the rerun is pending.  **No guest GPU,
 Venus physical device, queue, pipeline or compute claim is made yet.**
 
-## Active integration streams (base main `28cf3698`)
+## Active integration streams (base main `28cf3698`, FFS2 merge in progress)
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | `ffs2merge` / `/tmp/ferrum-ffs2merge` | FFS2-only images/tools/kernel | rebased onto current main (12 commits) + harness cleanup `6b13003c`; kernel LTO build **PASS**; `test-fs`/`test-ffs2`/`test-largefile` pending (QEMU slots saturated). |
+| FFS1 removal | **merging** (`/tmp/ferrum-ffs2only`) | FFS2-only images/tools/kernel | branch gates **PASS** (`tests/ffs2/run.sh`, `test-ffs2` 17/17+9/9+53/53, `test-fs`, `test-linux`, `test-browser`, `test-browser-native`, `test-gtk`, `make test` 36/36, `verify` 21/21); merge resolved onto main, merged-tree build running; largefile serial capture hardened and pending idle-host rerun |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
 | admin/time/mount ABI | merged `93c0347e` (`/tmp/ferrum-adminabi`) | Linux ABI | combined `test-linux` |
-| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport negotiated on RTX 4060, guest ICD enumeration pending sysfs rerun |
-| Venus M1 | `venus` / `/tmp/ferrum-venus` | virtgpu UAPI + Mesa virtio ICD | laptop boot **PASS** (hostmem BAR 256 MiB, Venus capset v0, renderD128); synthetic sysfs now makes `drmGetDevices2=1` / `drmGetDevice2=0`; Mesa failed at `drmGetVersion`, exact-length buffer contract fixed; kernel rebuild/rerun pending |
+| Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport negotiated on RTX 4060; guest ICD reaches Mesa renderer (wire format 1, Venus spec 3); DRM mmap rounds unaligned ring lengths; rebuilt probe pending; no physical-device/compute claim |
+| Venus M1 | `venus` / `/tmp/ferrum-venus` | virtgpu UAPI + Mesa virtio ICD | laptop boot **PASS** (hostmem BAR 256 MiB, Venus capset v0, renderD128); `drmGetDevices2=1`/`drmGetDevice2=0`; `drmGetVersion` contract fixed; Mesa renderer connects (wire format 1, Venus spec 3); direct UAPI probe: `CONTEXT_INIT r=0`, `RESOURCE_CREATE_BLOB` **EIO**; root cause `VIRTIO_GPU_RESP_OK_MAP_INFO` was `0x1104` (OK_EDID) instead of `0x1106`; constant fixed, kernel8 building; no physical-device/compute claim |
 | ATA PIO string I/O | merged `e86a641f` (`/tmp/ferrum-atafast`) | `rep insw/outsw` per sector | post-merge `test` 36/36 + `verify` 21/21 PASS |
-| FFS2 repair | `ffs2-repair` / `/tmp/ferrum-ffs2-repair` | host `fsck.ffs2 --repair` bounded corruption set | host corruption/fixture suite; not merged |
-| Wayland clipboard | `wayland-clipboard` / `/tmp/ferrum-clipboard` | `wl_data_device_manager` selection + native copy/paste | two-client clipboard test + existing wayland/desktop gates; not merged |
+| FFS2 repair | **committed `2ee5ad0f`** (`/tmp/ferrum-ffs2-repair`) | host `fsck.ffs2 --repair` bounded corruption set | 1,690-line bounded repair; `tests/ffs2/run.sh` **RC=0**, core 25 + crashdev 5 + writer 24 + read 21 + write 19 + repair **22**; dry-run/atomic/refusal matrix; not merged into main yet |
+| Wayland clipboard | `wayland-clipboard` / `/tmp/ferrum-clipboard` | `wl_data_device_manager` selection + native copy/paste | subagent running `test-wayland`; not merged |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
 | process ABI | `procabi` / `/tmp/ferrum-procabi` | Linux process/syscall ABI | signals/ptrace restart stream running dedicated `test-linux`; clockid fix/build |
@@ -322,8 +326,8 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
 | perf networking | **merged `e9271460`** (`/tmp/ferrum-perf-net`) | 32 KiB TCP window, 24 KiB send queue, Reno/RTO, batched RX/TX | post-merge BIOS **36/36**, UEFI **36/36**, `verify` **21/21**, `test-net` **PASS 35.2 s**; 2 MiB down 804/649 ms (was stalled at 53 KiB); `test-net-sockets` netlink failure pre-existing |
-| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased onto main, matrix **312 live / 67 ENOSYS**, LTO kernel built; focused `fileabi-probe` **all 14 markers + exit 0**; full `test-linux` rerunning on a dedicated slot after the earlier serial-socket starvation |
-| perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | `browser` gate had 3 about-page colour failures under load; dedicated rerun pending before merge; desktop/wayland/A-B pending |
+| file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased, matrix **312 live / 67 ENOSYS**, focused probe **14/14 + exit 0**; full `test-linux` building/running on a dedicated slot |
+| perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | worker `browser` rerun **PASS**; `test-wayland` running; uncommitted until desktop/wayland/A-B gates finish |
 
 ### Networking M3 (2026-11-24, merged `e9271460`)
 

@@ -5,7 +5,7 @@ This does not use the hand-written wire client.  It builds
 `tests/wayland/libwayland_shm_client.c` against the vendored Wayland 1.22
 client headers and the generated xdg-shell client protocol, links the host
 `libwayland-client.so.0`, injects the client plus its runtime dependencies into
-a FerrumFS test image, starts `build/diskbin/wayland`, and verifies the mapped
+a FFS2 test image, starts `build/diskbin/wayland`, and verifies the mapped
 640x480 surface through QMP screendump pixels.
 
 This is a real libwayland-client proof for the bounded G6 compositor.  It is
@@ -105,7 +105,7 @@ def make_disk(work: str) -> str:
     for path in (w.FS_BASE, w.COMPOSITOR, CLIENT_ELF, w.KERNEL, w.STAGE1, w.STAGE2):
         if not os.path.exists(path):
             fail(f"missing build artifact {path}; run make test-libwayland after make")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(w.FS_BASE, fs)
     hostfs = w.build_hostfs()
 

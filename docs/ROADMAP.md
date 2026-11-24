@@ -26,7 +26,7 @@ complete in a subagent tree, not yet integrated; `running` = subagent active;
 - 16 MiB kernel base, 64 MiB image+stack bound; 4 CPUs online (A18); lazy
   FPU/PCID merged (PCID untested under TCG).
 - 512 MiB sparse images; 384 MiB FerrumFS2 `/disk` (u64 files, tested 300 MiB),
-  FerrumFS1 fixture, 1024 VFS nodes;
+  1024 VFS nodes;
   MBR+GPT (backup recovery), FAT32 LFN create/rename.
 - Linux ABI: static/dynamic/PIE glibc, ld.so, high mmap, pthreads/futex/TLS,
   QuickJS ES2020, Boa ES2024.
@@ -128,15 +128,15 @@ mount table, block layer and ATA/AHCI/NVMe sector adapters. Wire FFS2 into it.
    snapshot mount, resumable delete; refcount tree tests. Kernel M2 is merged;
    rollback, writable snapshots/clones, reflink ioctl and parent chains remain.
 4. **Permissions/ACLs/quotas/xattrs/timestamps** (A28 host codecs): kernel
-   DAC mode/uid/gid enforcement and FerrumFS1/FFS2 persistence are merged
-   (K-18 M1); nanosecond timestamps/btime, relatime, POSIX ACL xattr
-   encoding, project IDs, quota tree and EDQUOT remain.  Hard links/symlinks
+   DAC mode/uid/gid enforcement and FFS2 persistence are merged (K-18 M1);
+   nanosecond timestamp round-trip, relatime, access-ACL enforcement,
+   project IDs, quota tree and EDQUOT remain.  Hard links/symlinks
    are active in an isolated tree.
 5. **Real-device integration**: MBR and GPT partition scan (protective MBR,
    primary GPT header/entry CRC, type-GUID mapping, 32-volume cap), mounting
-   FFS1/FAT32/FFS2 on ATA/AHCI/NVMe. GPT backup-header recovery and 4Kn
-   logical sectors are implemented (FAT32 4K BPB, FFS2 4K blocks; FerrumFS1
-   remains 512-byte-only); hotplug/rescan remain future work.
+   FFS2/FAT32 on ATA/AHCI/NVMe. GPT backup-header recovery and 4Kn logical
+   sectors are implemented (FAT32 4K BPB, FFS2 4K blocks); hotplug/rescan
+   remain future work.
 6. **Maturity gaps**: journal vs COW decision is settled (COW metadata);
    fsck host-only; no online repair; no RAID/multi-device; no encryption/dedup
    in v1. FAT32 rename (same/cross-directory, LFN-preserving) is implemented; it still
@@ -306,11 +306,11 @@ Every driver claim needs a physical-machine log, not only QEMU.
   headless `about:blank` writes a real PNG.  Arbitrary page rendering, a
   window, Wayland/Hyprland/GTK and Zen do not.
 - FFS2 kernel read-only, read-write/COW and persistent snapshots are merged;
-  DAC credentials/permissions, ACL storage/enforcement and xattrs are merged.  Quotas,
-  capabilities, hard links/symlinks, mmap/page cache and kernel fsck repair
-  remain.
-- FerrumFS1 now persists mode/uid/gid; FAT32 metadata is not persisted and
-  neither has a journal.  POSIX conformance is not claimed without tests.
+  DAC credentials/permissions and xattr/ACL storage are merged (K-18 M1,
+  A118).  Full access-ACL enforcement, quotas, capabilities, kernel fsck
+  repair and ACL-complete permission tests remain.
+- FFS2 persists mode/uid/gid; FAT32 metadata is not persisted and neither has
+  a journal.  POSIX conformance is not claimed without tests.
 - No hardware-validated NVMe/AHCI/xHCI; all current drivers are polled and
   QEMU-tested.
 - No GPU acceleration, WiFi, audio, thermal, suspend or physical-machine

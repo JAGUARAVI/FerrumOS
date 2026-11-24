@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic printable payload shared by the FerrumFS large-file tests.
+"""Deterministic printable payload shared by the FFS2 large-file tests.
 
 The bytes are all in 0x21..=0x7e so the kernel console mirrors them to the
 serial port unchanged.  The first and last markers make it possible to find

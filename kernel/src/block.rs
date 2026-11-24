@@ -10,8 +10,8 @@
 //! AHCI exposes every port whose `PxSSTS.DET` reported a device; NVMe exposes
 //! namespace 1.  All LBAs — partitions, FAT BPB sectors and FFS2 blocks — are
 //! counted in the device's logical sectors.  512-byte and 4096-byte logical
-//! sectors are supported; FerrumFS1 is 512-byte-only and is refused on 4Kn
-//! volumes rather than being misaddressed.
+//! sectors are supported; FerrumFS2 maps one 4 KiB block per logical sector
+//! on 4Kn volumes, while FAT32 needs a matching 4K BPB.
 
 use crate::ata::{Ata, SECTOR_SIZE};
 
@@ -112,14 +112,13 @@ impl Deadline {
 pub fn valid_sector_size(size: usize) -> bool {
     size == 512 || size == MAX_SECTOR_SIZE
 }
-use crate::ferrumfs::{BlockDevice, BlockError as FsBlockError, BLOCK_SIZE};
 use crate::sync::IrqSpinLock;
 use crate::kprintln;
 
 pub const MAX_DEVICES: usize = 8;
 pub const MAX_VOLUMES: usize = 32;
 
-pub const PART_TYPE_FERRUMFS: u8 = 0x99;
+pub const PART_TYPE_FERRUM: u8 = 0x99;
 pub const PART_TYPE_FAT: u8 = 0xEF;
 pub const PART_TYPE_LINUX: u8 = 0x83;
 
@@ -900,7 +899,7 @@ fn gpt_type_to_mbr(ty: &[u8; 16]) -> u8 {
     } else if *ty == GPT_TYPE_MS_BASIC || *ty == GPT_TYPE_LINUX {
         PART_TYPE_LINUX
     } else if *ty == GPT_TYPE_FERRUM {
-        PART_TYPE_FERRUMFS
+        PART_TYPE_FERRUM
     } else {
         0xF1
     }
@@ -1182,7 +1181,7 @@ pub fn source_volume(source: &str) -> Result<usize, BlockError> {
             first = Some(vi);
         }
         if fs_like.is_none()
-            && (v.ty == PART_TYPE_FERRUMFS || v.ty == PART_TYPE_FAT || v.ty == PART_TYPE_LINUX)
+            && (v.ty == PART_TYPE_FERRUM || v.ty == PART_TYPE_FAT || v.ty == PART_TYPE_LINUX)
         {
             fs_like = Some(vi);
         }
@@ -1281,8 +1280,8 @@ pub fn read_bytes(
     Ok(())
 }
 
-/// A mountable view of one volume.  Implements FerrumFS's 4096-byte block
-/// trait and exposes the same 512-byte sector primitives to FAT32/ext2.
+/// A mountable view of one volume.  It exposes the 512/4096-byte sector
+/// primitives shared by the FAT32, FFS2 and Linux ABI block paths.
 #[derive(Clone, Copy)]
 pub struct VolumeDevice {
     pub volume: u8,
@@ -1336,59 +1335,5 @@ impl VolumeDevice {
 
     fn vol(&self) -> Volume {
         volume(self.volume as usize).unwrap_or(Volume::empty())
-    }
-}
-
-impl BlockDevice for VolumeDevice {
-    /// FerrumFS1 blocks are 4 KiB.  On a 512-byte volume this is eight
-    /// logical sectors; on a 4Kn volume it is one.  FerrumFS1 mounting itself
-    /// is refused for 4Kn, but the adapter still maps bytes honestly.
-    fn block_count(&mut self) -> u64 {
-        let v = self.vol();
-        let ss = self.sector_size() as u64;
-        if ss == 0 {
-            return 0;
-        }
-        v.sectors.saturating_mul(ss) / BLOCK_SIZE as u64
-    }
-
-    fn read_block(&mut self, lba: u64, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsBlockError> {
-        let ss = self.sector_size();
-        if !valid_sector_size(ss) {
-            return Err(FsBlockError::Io);
-        }
-        let spb = (BLOCK_SIZE / ss) as u64;
-        if lba >= self.block_count() {
-            return Err(FsBlockError::OutOfRange);
-        }
-        let base = lba * spb;
-        self.read_sectors(base, spb as u32, &mut buf[..])
-            .map_err(|e| match e {
-                BlockError::OutOfRange => FsBlockError::OutOfRange,
-                _ => FsBlockError::Io,
-            })
-    }
-
-    fn write_block(&mut self, lba: u64, buf: &[u8; BLOCK_SIZE]) -> Result<(), FsBlockError> {
-        if self.read_only {
-            return Err(FsBlockError::Io);
-        }
-        let ss = self.sector_size();
-        if !valid_sector_size(ss) {
-            return Err(FsBlockError::Io);
-        }
-        let spb = (BLOCK_SIZE / ss) as u64;
-        if lba >= self.block_count() {
-            return Err(FsBlockError::OutOfRange);
-        }
-        let base = lba * spb;
-        self.write_sectors(base, spb as u32, &buf[..]).map_err(|e| match e {
-            BlockError::OutOfRange => FsBlockError::OutOfRange,
-            _ => FsBlockError::Io,
-        })
-    }
-
-    fn flush(&mut self) -> Result<(), FsBlockError> {
-        VolumeDevice::flush(self).map_err(|_| FsBlockError::Io)
     }
 }

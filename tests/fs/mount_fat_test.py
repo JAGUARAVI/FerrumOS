@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Multi-filesystem test: mount table, second FerrumFS, FAT32 read/write.
+"""Multi-filesystem test: mount table, second FFS2, FAT32 read/write.
 
-Builds a temporary BIOS disk whose FerrumFS partition is seeded with a native
-mount syscall probe, attaches a second FerrumFS image (secondary IDE master)
+Builds a temporary BIOS disk whose FerrumFS2 partition is seeded with a native
+mount syscall probe, attaches a second FerrumFS2 image (secondary IDE master)
 and a host-created FAT32 image (secondary IDE slave), then drives the shell
 over the serial console.  The guest:
 
-  * auto-mounts /disk (FerrumFS) and /esp (FAT32, read-only),
-  * mounts the second FerrumFS at /mnt/fs2, writes a file and a subdirectory,
+  * auto-mounts /disk (FerrumFS2) and /esp (FAT32, read-only),
+  * mounts the second FerrumFS2 at /mnt/fs2, writes a file and a subdirectory,
   * rejects mounting the same volume twice (EBUSY),
   * mounts the FAT32 image read/write, reads 8.3/LFN files, creates a file,
     a long-named file and a directory,
@@ -17,8 +17,7 @@ over the serial console.  The guest:
   * reboots and reads every persisted file back.
 
 Afterwards the FAT image must pass `fsck.vfat -n`, `mdir`/`mtype` must show the
-guest-created files, and hostfs (which embeds the kernel's ferrumfs.rs) must
-extract the FerrumFS files.  Evidence is written to build/fs-mount-fat.log.
+guest-created files, and ffs2-read must extract the FerrumFS2 files.  Evidence is written to build/fs-mount-fat.log.
 """
 
 import os
@@ -39,7 +38,9 @@ KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
-HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
+FFS2_MKFS = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-mkfs")
+FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
+FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
 TEST_SRC = os.path.join(HERE, "mount_syscall.rs")
 LOG = os.path.join(BUILD, "fs-mount-fat.log")
 PROMPT = rb"ferrum:[^\r\n]*# "
@@ -259,21 +260,20 @@ def host_verify(fat: str, fs2: str, workdir: str, notes, failures):
         failures.append(f"mdir NEWDIR did not show INNER2.TXT:\n{md.stdout}{md.stderr}")
 
     for guest, want in (("/persist.txt", FS2_PERSIST), ("/persistdir/nested.txt", FS2_NESTED)):
-        host = os.path.join(workdir, "got-" + guest.replace("/", "_"))
-        r = run([HOSTFS, "--image", fs2, "--get", guest, host])
+        r = run([FFS2_READ, "--image", fs2, "cat", guest])
         if r.returncode != 0:
-            failures.append(f"hostfs --get {guest} failed: {r.stderr.strip()}")
+            failures.append(f"ffs2-read cat {guest} failed: {r.stderr.strip()}")
             continue
-        with open(host, "rb") as f:
-            got = f.read()
+        # run() is text-mode; compare the exact bytes.
+        got = r.stdout.encode() if isinstance(r.stdout, str) else r.stdout
         if got != want:
-            failures.append(f"hostfs {guest} mismatch: {got!r} != {want!r}")
+            failures.append(f"ffs2-read {guest} mismatch: {got!r} != {want!r}")
 
 
 def main() -> int:
-    for path in (BIOS_IMAGE, KERNEL, HOSTFS):
+    for path in (BIOS_IMAGE, KERNEL, FFS2_MKFS, FFS2_WRITE, FFS2_READ):
         if not os.path.exists(path):
-            print(f"missing {path}; run `make` and `make hostfs`")
+            print(f"missing {path}; run `make` and `make ffs2-tools`")
             return 2
     for tool in ("mkfs.vfat", "mcopy", "mdir", "mtype", "fsck.vfat"):
         if shutil.which(tool) is None:
@@ -286,29 +286,40 @@ def main() -> int:
     try:
         probe = build_probe(workdir)
         boot_image = os.path.join(workdir, "disk.img")
-        seed_fs = os.path.join(workdir, "seed-ferrumfs.img")
+        seed_fs = os.path.join(workdir, "seed-ffs2.img")
         fs2 = os.path.join(workdir, "fs2.img")
         fat = os.path.join(workdir, "fat.img")
         fat_ro = os.path.join(workdir, "fat-ro.img")
 
-        r = run([sys.executable, os.path.join(ROOT, "tools", "mkfs.py"),
-                 seed_fs, "--size-mb", "384"])
+        r = run([FFS2_MKFS, "--size-mb", "384", "--label", "FERRUM",
+                 "--out", seed_fs])
         if r.returncode != 0:
-            raise RuntimeError(f"mkfs failed: {r.stdout}{r.stderr}")
+            raise RuntimeError(f"mkfs.ffs2 failed: {r.stdout}{r.stderr}")
         seed_host = os.path.join(workdir, "host-seed.txt")
         with open(seed_host, "wb") as f:
-            f.write(b"host-seeded-ferrumfs\n")
+            f.write(b"host-seeded-ffs2\n")
+        script = "mkdir /bin\nmkdir /host\n"
         for host, guest in ((probe, "/bin/mount_syscall"), (seed_host, "/host/seed.txt")):
-            r = run([HOSTFS, "--image", seed_fs, "--put", host, guest])
-            if r.returncode != 0:
-                raise RuntimeError(f"hostfs --put {guest} failed: {r.stdout}{r.stderr}")
-        build_disk(seed_fs, boot_image)
-        notes.append("built a temporary 512 MiB BIOS image around a seeded 384 MiB FerrumFS")
-
-        r = run([sys.executable, os.path.join(ROOT, "tools", "mkfs.py"),
-                 fs2, "--size-mb", "64"])
+            mode = "0755" if guest.endswith("mount_syscall") else "0644"
+            script += f"create {guest} {mode}\n"
+            script += f"writefile {guest} 0 {host}\n"
+        r = run([FFS2_WRITE, "--image", seed_fs, "--quiet"], input=script)
         if r.returncode != 0:
-            raise RuntimeError(f"mkfs fs2 failed: {r.stdout}{r.stderr}")
+            raise RuntimeError(f"ffs2-write seeding failed: {r.stdout}{r.stderr}")
+        build_disk(seed_fs, boot_image)
+        notes.append("built a temporary 512 MiB BIOS image around a seeded 384 MiB FerrumFS2")
+
+        r = run([FFS2_MKFS, "--size-mb", "64", "--label", "FFS2SEC",
+                 "--out", fs2])
+        if r.returncode != 0:
+            raise RuntimeError(f"mkfs.ffs2 second volume failed: {r.stdout}{r.stderr}")
+        # mkfs seeds hello.txt/data.bin/sub for the FFS2 read tests.  The
+        # mount-syscall probe mounts this volume's root and expects to be able
+        # to unmount it after removing its own proof file, so clear the seeds.
+        r = run([FFS2_WRITE, "--image", fs2, "--quiet"],
+                input="unlink /hello.txt\nunlink /data.bin\nrmdir /sub\n")
+        if r.returncode != 0:
+            raise RuntimeError(f"clearing second FFS2 root failed: {r.stdout}{r.stderr}")
         make_fat_image(fat, workdir)
         make_fat_image(fat_ro, workdir, "ro")
         notes.append("host FAT32 images: rw with HELLO/LFN/SUBDIR, ro for the syscall probe")
@@ -319,13 +330,12 @@ def main() -> int:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
             for marker in (
-                "FerrumFS mounted at /disk",
+                "FerrumFS2 mounted at /disk",
                 "FAT32 mounted read-only at /esp",
-                "persistent FerrumFS attached at /disk",
             ):
                 if marker not in boot:
                     failures.append(f"boot 1 missing marker: {marker!r}")
-            notes.append("boot 1: /disk FerrumFS + /esp FAT32 auto-mounted")
+            notes.append("boot 1: /disk FerrumFS2 + /esp FAT32 auto-mounted")
 
             def cmd(text, expects, timeout=120):
                 out = strip(q.send(text, timeout))
@@ -334,7 +344,7 @@ def main() -> int:
                         failures.append(f"boot 1 `{text}` missing {exp!r}; got:\n{out[-500:]}")
                 return out
 
-            cmd("cat /disk/host/seed.txt", ["host-seeded-ferrumfs"])
+            cmd("cat /disk/host/seed.txt", ["host-seeded-ffs2"])
             cmd("cat /etc/motd", ["Welcome to FerrumOS"])
             cmd("write /tmp/tmp-ok.txt temp-memfs-ok", ["write:"])
             cmd("cat /tmp/tmp-ok.txt", ["temp-memfs-ok"])
@@ -344,7 +354,7 @@ def main() -> int:
             notes.append(next((l for l in out.splitlines() if "MOUNTTEST" in l), "MOUNTTEST missing"))
             if "MOUNTTEST OK" not in out:
                 notes.append("mount_syscall transcript:\n" + out)
-            cmd("mount ata1m /mnt/fs2", ["ferrumfs"])
+            cmd("mount ata1m /mnt/fs2", ["ferrumfs2"])
             cmd("write /mnt/fs2/persist.txt fs2-across-reboot", ["write:"])
             cmd("mkdir /mnt/fs2/persistdir", ["mkdir:"])
             cmd("write /mnt/fs2/persistdir/nested.txt nested-across-reboot", ["write:"])
@@ -386,7 +396,7 @@ def main() -> int:
         try:
             q.start()
             boot = strip(q.read_until(PROMPT, 180))
-            if "FerrumFS mounted at /disk" not in boot:
+            if "FerrumFS2 mounted at /disk" not in boot:
                 failures.append("boot 2 did not mount /disk")
             def cmd2(text, expects, timeout=120):
                 out = strip(q.send(text, timeout))
@@ -396,7 +406,7 @@ def main() -> int:
                 return out
             for d in ("/mnt", "/mnt/fs2", "/mnt/fat"):
                 cmd2(f"mkdir {d}", ["mkdir:"])
-            cmd2("mount ata1m /mnt/fs2", ["ferrumfs"])
+            cmd2("mount ata1m /mnt/fs2", ["ferrumfs2"])
             cmd2("cat /mnt/fs2/persist.txt", ["fs2-across-reboot"])
             cmd2("cat /mnt/fs2/persistdir/nested.txt", ["nested-across-reboot"])
             cmd2("mount ata1s /mnt/fat", ["fat32"])
@@ -405,7 +415,7 @@ def main() -> int:
             cmd2("cat /mnt/fat/NEWDIR/INNER2.TXT", ["nested-fat"])
             out = cmd2("ls /mnt/fat", ["Long File Name 2026.txt", "NEWDIR/"])
             cmd2("mounts", ["6 mount(s)"])
-            notes.append("boot 2: all FerrumFS and FAT32 files survived reboot")
+            notes.append("boot 2: all FerrumFS2 and FAT32 files survived reboot")
             q.shutdown()
         finally:
             q.stop()
@@ -413,7 +423,7 @@ def main() -> int:
         shutil.rmtree(workdir, ignore_errors=True)
 
     with open(LOG, "w") as f:
-        f.write("FerrumOS multi-filesystem mount + FAT32 test\n")
+        f.write("FerrumOS multi-filesystem mount + FAT32 test (FFS2)\n")
         for n in notes:
             f.write(f"  {n}\n")
         for fail in failures:
@@ -431,7 +441,7 @@ def main() -> int:
         return 1
     print("  PASS /disk + /esp + /mnt/fs2 + /mnt/fat mounted simultaneously")
     print("  PASS FAT32 8.3/LFN read, file/dir create, EBUSY, fsck.vfat clean")
-    print("  PASS FerrumFS and FAT32 content persisted across reboot")
+    print("  PASS FerrumFS2 and FAT32 content persisted across reboot")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

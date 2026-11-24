@@ -268,7 +268,7 @@ def sparse_copy(src: str, dst: str) -> None:
 
 
 def extract_fs(image: str, dst: str) -> bool:
-    """Copy the MBR type-0x99 FerrumFS partition out, preserving sparseness."""
+    """Copy the MBR type-0x99 FFS2 partition out, preserving sparseness."""
     with open(image, "rb") as f:
         mbr = f.read(512)
     fs_lba = fs_len = None
@@ -309,7 +309,7 @@ def hostfs() -> str:
 def extract_guest(image: str, guest: str, outdir: str) -> str | None:
     """Extract one guest file; return the host path or None if absent.
 
-    hostfs addresses the FerrumFS image root, not the guest mount point, so
+    hostfs addresses the FFS2 image root, not the guest mount point, so
     strip the kernel's `/disk` prefix when callers pass a mounted path.
     """
     fs = os.path.join(outdir, "fs.img")
@@ -828,7 +828,7 @@ def main() -> int:
                     run["page_register_log"] = reg_path
 
             # Profile/NSS evidence after Firefox has exited.  This is a plain
-            # listing of the writable FerrumFS profile, not a synthetic DB.
+            # listing of the writable FFS2 profile, not a synthetic DB.
             if pngs and not blocked:
                 out = run_case(q, f"ls -l {PROFILE}", 60)
                 transcript.append(out)

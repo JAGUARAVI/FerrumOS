@@ -2,7 +2,7 @@
 """Matched before/after benchmark for the P8/O5 pipe wait queues.
 
 Builds tests/perf/pipe_waitq.c as a static glibc binary, injects it into a
-copy of the FerrumFS image, boots the BIOS image under QEMU/TCG and runs the
+copy of the FFS2 image, boots the BIOS image under QEMU/TCG and runs the
 same binary against both kernel paths in one boot:
 
     pipewait waitq   per-pipe waiter queues (new)
@@ -34,7 +34,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 SOURCE = os.path.join(ROOT, "tests", "perf", "pipe_waitq.c")
 
@@ -170,7 +170,7 @@ def main() -> int:
             ["gcc", "-static", "-O2", "-no-pie", SOURCE, "-o", probe],
             check=True,
         )
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/pipebench"],

@@ -6,13 +6,11 @@ disposable image together with the freshly built `pkg.elf` (guest path
 `/disk/bin/pkg`), boots both firmware paths, and drives the native shell.
 
 Filesystems:
-  * `ffs2` runs the full matrix on a real FerrumFS2 data partition (the
-    default `/disk` format) and checks it with the independent `fsck.ffs2`,
-    `ffs2-read` and `ffs2-write` host tools;
-  * `ffs1` runs the same full matrix on the retained FerrumFS1 fixture and
-    checks it with `hostfs`.
+  * `ffs2` runs the full matrix on a real FFS2 data partition (the default
+    `/disk` format) and checks it with the independent `fsck.ffs2`,
+    `ffs2-read` and `ffs2-write` host tools.
 
-Guest matrix per backend:
+Guest matrix:
   boot 1  reject bad CRC / traversal / absolute path / truncation / duplicate
           / oversized / reserved-database-path / missing-dependency packages;
           install a dependency and a package that uses it; prove an untracked
@@ -54,7 +52,6 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
 BIOS_IMAGE = os.path.join(BUILD, "ferrum-bios.img")
 UEFI_IMAGE = os.path.join(BUILD, "ferrum-uefi.img")
-FS1_BASE = os.path.join(BUILD, "ferrumfs.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -409,39 +406,28 @@ class Fixtures:
 
 
 def build_disk(work: str, fixtures: Fixtures, backend: str) -> str:
-    for path in (FS1_BASE, KERNEL, STAGE1, STAGE2, ESP, PKG_ELF, HOSTFS):
+    for path in (KERNEL, STAGE1, STAGE2, ESP, PKG_ELF, HOSTFS):
         if not os.path.exists(path):
             raise RuntimeError(f"missing build artifact {path}; run `make` / `make hostfs`")
     puts = [(PKG_ELF, "/bin/pkg")]
     for name in fixtures.files:
         puts.append((os.path.join(fixtures.dir, f"{name}.fpkg"), f"/pkg/{name}.fpkg"))
 
-    if backend == "ffs1":
-        fs = os.path.join(work, "ferrumfs-pkg.img")
-        sparse_copy(FS1_BASE, fs)
-        for host, guest in puts:
-            r = run([HOSTFS, "--image", fs, "--put", host, guest])
-            if r.returncode != 0:
-                raise RuntimeError(
-                    f"hostfs --put {guest}: {r.stdout.decode(errors='replace')}"
-                    f"{r.stderr.decode(errors='replace')}"
-                )
-    elif backend == "ffs2":
-        if not os.path.exists(MKFFS2):
-            raise RuntimeError(f"missing {MKFFS2}")
-        fs = os.path.join(work, "ffs2-pkg.img")
-        cmd = [sys.executable, MKFFS2, "--out", fs, "--size-mb", "384",
-               "--label", "FERRUM"]
-        for host, guest in puts:
-            cmd += ["--put", host, guest]
-        r = run(cmd)
-        if r.returncode != 0:
-            raise RuntimeError(
-                f"mkffs2.py: {r.stdout.decode(errors='replace')}"
-                f"{r.stderr.decode(errors='replace')}"
-            )
-    else:
+    if backend != "ffs2":
         raise RuntimeError(f"unknown backend {backend}")
+    if not os.path.exists(MKFFS2):
+        raise RuntimeError(f"missing {MKFFS2}")
+    fs = os.path.join(work, "ffs2-pkg.img")
+    cmd = [sys.executable, MKFFS2, "--out", fs, "--size-mb", "384",
+           "--label", "FERRUM"]
+    for host, guest in puts:
+        cmd += ["--put", host, guest]
+    r = run(cmd)
+    if r.returncode != 0:
+        raise RuntimeError(
+            f"mkffs2.py: {r.stdout.decode(errors='replace')}"
+            f"{r.stderr.decode(errors='replace')}"
+        )
 
     disk = os.path.join(work, f"disk-pkg-{backend}.img")
     r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),
@@ -467,12 +453,6 @@ def build_disk(work: str, fixtures: Fixtures, backend: str) -> str:
 # ---------------------------------------------------------------------------
 
 def host_get(backend: str, raw: str, guest: str, out: str) -> bytes | None:
-    if backend == "ffs1":
-        r = run([HOSTFS, "--image", raw, "--get", guest, out])
-        if r.returncode != 0:
-            return None
-        with open(out, "rb") as f:
-            return f.read()
     r = run([FFS2_READ, "--image", raw, "cat", guest])
     if r.returncode != 0:
         return None
@@ -480,31 +460,17 @@ def host_get(backend: str, raw: str, guest: str, out: str) -> bytes | None:
 
 
 def host_dir_exists(backend: str, raw: str, guest: str) -> bool:
-    if backend == "ffs1":
-        r = run([HOSTFS, "--image", raw])
-        if r.returncode != 0:
-            return False
-        tree = r.stdout.decode("utf-8", "replace")
-        return f"{guest.rstrip('/')}/" in tree
     r = run([FFS2_READ, "--image", raw, "ls", guest])
     return r.returncode == 0
 
 
 def host_check(report: Report, backend: str, raw: str, label: str):
-    if backend == "ffs1":
-        r = run([HOSTFS, "--image", raw, "--check"])
-        text = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
-        if r.returncode != 0 or not re.search(r"\bPASS\b", text):
-            report.fail(f"{backend}: hostfs --check {label} failed:\n{text}")
-        else:
-            report.note(f"{backend}: hostfs --check PASS {label}")
+    r = run([FFS2_FSCK, "--check", "--image", raw])
+    text = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+    if r.returncode != 0:
+        report.fail(f"{backend}: fsck.ffs2 --check {label} failed:\n{text}")
     else:
-        r = run([FFS2_FSCK, "--check", "--image", raw])
-        text = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
-        if r.returncode != 0:
-            report.fail(f"{backend}: fsck.ffs2 --check {label} failed:\n{text}")
-        else:
-            report.note(f"{backend}: fsck.ffs2 --check PASS {label}")
+        report.note(f"{backend}: fsck.ffs2 --check PASS {label}")
 
 
 def host_verify_files(
@@ -570,7 +536,7 @@ def host_verify_removed(report: Report, backend: str, image: str, work: str, lab
 
 def drive_boot1(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("mounted at /disk", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS2 mounted", "FFS2 mount")], q.mode)
     root = f"--root {TARGET_ROOT}"
 
     run_pkg(report, q, f"list {root}", 0, ["pkg: no packages installed"])
@@ -738,7 +704,7 @@ def drive_boot1(report: Report, q: Qemu):
 
 def drive_boot2(report: Report, q: Qemu):
     boot = q.boot()
-    expect(report, boot, [("FerrumOS", "boot banner"), ("mounted at /disk", "FerrumFS mount")], q.mode)
+    expect(report, boot, [("FerrumOS", "boot banner"), ("FerrumFS2 mounted", "FFS2 mount")], q.mode)
     root = f"--root {TARGET_ROOT}"
     run_pkg(report, q, f"list {root}", 0,
             ["demo 1.2.0 files=4 deps=1", "libdemo 2.0.0 files=1 deps=0"])
@@ -854,7 +820,7 @@ def run_one(backend: str, mode: str, pristine: str, work: str) -> int:
 
 
 def main() -> int:
-    for path in (BIOS_IMAGE, UEFI_IMAGE, FS1_BASE, KERNEL, STAGE1, STAGE2, ESP,
+    for path in (BIOS_IMAGE, UEFI_IMAGE, KERNEL, STAGE1, STAGE2, ESP,
                  PKG_ELF, HOSTFS, FFS2_READ, FFS2_WRITE, FFS2_FSCK):
         if not os.path.exists(path):
             print(f"missing {path}; run `make`")
@@ -880,7 +846,7 @@ def main() -> int:
     try:
         fixtures = Fixtures(work)
         fixtures.write()
-        matrix = os.environ.get("PKG_MATRIX", "ffs2:bios,ffs2:uefi,ffs1:bios")
+        matrix = os.environ.get("PKG_MATRIX", "ffs2:bios,ffs2:uefi")
         pairs = []
         for item in matrix.split(","):
             item = item.strip()

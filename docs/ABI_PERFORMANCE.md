@@ -134,8 +134,8 @@ The A17 numbers use:
 The host is shared (load average 7-17 on 4 vCPUs during these sessions), so
 absolute cycles/op moved by 3x between the two datasets. The evidence is the
 **native-vs-Linux ratio within each boot**, not the absolute comparison across
-datasets. Both datasets use the same `build/ferrumfs.img` base and fresh disk
-images; only the kernel and userland differ.
+datasets. Both datasets use the same `build/ffs2.img` base and fresh disk images;
+only the kernel and userland differ.
 
 ### Entry-point suite (`tests/perf/run_fast.py`)
 
@@ -396,7 +396,7 @@ python3 tests/perf/compare.py tests/perf/results/baseline \
 
 `run_bench.py` builds `tests/perf/linux_abi_bench.c` with
 `gcc -static -O2 -no-pie`, injects it (and two data files) into a copy of
-`build/ferrumfs.img` with `hostfs`, builds a disk with `tools/mkdisk.py`,
+`build/ffs2.img` with `hostfs`, builds a disk with `tools/mkdisk.py`,
 boots QEMU with a unix serial socket, and runs:
 
 ```

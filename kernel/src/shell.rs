@@ -234,7 +234,7 @@ fn execute(text: &str) {
             crate::kprintln!("  dls|dcat|dwrite|dmkdir|drm  manipulate /disk");
             crate::kprintln!("  blk                  block devices and MBR volumes");
             crate::kprintln!("  mount                list mounts (also: mounts)");
-            crate::kprintln!("  mount [<type>] <src> <dir> [ro] [-t fat32|ferrumfs|ffs2]");
+            crate::kprintln!("  mount [<type>] <src> <dir> [ro] [-t fat32|ffs2]");
             crate::kprintln!("  umount <dir>         unmount (EBUSY when open/non-empty)");
             crate::kprintln!("  ffs2write <path> <offset> <text>   offset write (exact bytes)");
             crate::kprintln!("  ffs2trunc <path> <size>            truncate/grow a FFS2 file");
@@ -437,7 +437,7 @@ fn execute(text: &str) {
                 mount_cmd(args[1], args[2], &args[3..n]);
             } else {
                 crate::kprintln!(
-                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ferrumfs|ffs2]"
+                    "usage: mount [<type>] <source> <mountpoint> [ro] [-t fat32|ffs2]"
                 );
             }
         }
@@ -767,7 +767,6 @@ fn disk_info() {
 fn fs_kind_from_name(name: &str) -> Option<crate::mount::FsKind> {
     match name {
         "fat32" | "vfat" | "fat" => Some(crate::mount::FsKind::Fat32),
-        "ferrumfs" | "ferrum" => Some(crate::mount::FsKind::FerrumFs),
         "ferrumfs2" | "ffs2" => Some(crate::mount::FsKind::FerrumFs2),
         _ => None,
     }

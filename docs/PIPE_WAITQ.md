@@ -63,7 +63,7 @@ comparison.  The default is `waitq`.
 ## Benchmark
 
 Probe: `tests/perf/pipe_waitq.c`, harness: `tests/perf/pipe_waitq_bench.py`.
-It injects a static glibc binary into a copy of `build/ferrumfs.img`, boots
+It injects a static glibc binary into a copy of `build/ffs2.img`, boots
 `build/ferrum-bios.img` under QEMU/TCG, runs the correctness gate, then runs
 both modes in alternating order.
 

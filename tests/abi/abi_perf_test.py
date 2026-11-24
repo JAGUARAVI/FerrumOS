@@ -2,7 +2,7 @@
 """Native ABI M1 feature/performance gate.
 
 Injects `native_abi_probe.rs` (the same binary every time) into a copy of the
-FerrumFS image, boots one QEMU/TCG guest per kernel, and checks:
+FFS2 image, boots one QEMU/TCG guest per kernel, and checks:
 
   * vDSO presence/pid/uid/gid consistency,
   * SYS_CLOCK_GETTIME correctness and vDSO-v2 agreement,
@@ -78,7 +78,7 @@ def build_probe(out: str) -> None:
 
 
 def make_disk(hostfs: str, work: str, kernel: str, probe: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/abi-probe"],
                    check=True, stdout=subprocess.DEVNULL)

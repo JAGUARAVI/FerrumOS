@@ -33,7 +33,7 @@ the blockers have to be removed. It is a plan, not a claim.
 | Input | PS/2 keyboard/mouse and virtio-tablet absolute pointer, private `InputEvent` queue |
 | Userspace | freestanding Rust, `int 0x80`, static ET_EXEC |
 | Linux ABI | static/dynamic/PIE glibc, in-tree ld.so, low 4–16 MiB window |
-| Filesystem | FerrumFS1, FAT32 and FFS2 (RO/RW/snapshots) via the mount table; initrd, heap `/tmp` |
+| Filesystem | FFS2 (RO/RW/snapshots) and FAT32 via the mount table; initrd, heap `/tmp` |
 | Networking | polled e1000, IPv4, ARP/ICMP/UDP/DNS/TCP client; AF_UNIX + `SCM_RIGHTS` |
 | Graphics API | none (no DRM, no GBM, no EGL/GLES, no Vulkan); VBE framebuffer only |
 | Device model | `/dev` devtmpfs + `/dev/input/event*` evdev and `/dev/null`/`zero`/`full`/`random`/`urandom`/`ptmx` **merged**; no udev/netlink; no `/dev/dri` yet |
@@ -80,9 +80,10 @@ an EGL implementation.
 
 These are only the small shim libraries. Mesa's DRI/GBM/EGL drivers,
 fontconfig/freetype, Pango/Cairo, D-Bus and the compositor itself add hundreds
-of megabytes, which is why the old 16 MiB FerrumFS image was a blocker. The
-filesystem is now 384 MiB with a 256 MiB per-file cap, so storage is no longer
-the first-order wall; the missing kernel/display stack still is.
+of megabytes, which is why the old 16 MiB image was a blocker. The data
+filesystem is now a 384 MiB FFS2 partition without the old 256 MiB per-file
+cap, so storage is no longer the first-order wall; the missing kernel/display
+stack still is.
 
 ### Sway / Weston
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Copy a FerrumOS disk image and inject host files into /disk.
 
-The data partition is MBR type 0x99.  It may be FerrumFS1 (`build/ferrumfs.img`
-fixture, hostfs) or FerrumFS2 (the default `build/ffs2.img`).  The partition
-bytes are extracted, edited with the matching host tool, and written back.
+The data partition is MBR type 0x99 and carries FerrumFS2.  The partition
+bytes are extracted, edited with the FFS2 host tool (`hostfs`), and written
+back.
 """
 from __future__ import annotations
 
@@ -17,10 +17,7 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 HOSTFS = os.path.join(ROOT, "hostfs", "target", "release", "hostfs")
-FFS2_WRITE = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-write")
-FFS2_READ = os.path.join(ROOT, "ffs2", "target", "release", "ffs2-read")
 FFS2_MAGIC = b"FFS2\r\n\x00\x00"
-FFS1_MAGIC = b"FERRFS01"
 
 
 def fs_partition(image: str) -> tuple[int, int]:
@@ -35,64 +32,29 @@ def fs_partition(image: str) -> tuple[int, int]:
     raise SystemExit(f"{image}: no data partition (type 0x99)")
 
 
-def partition_kind(image: str) -> str:
+def check_partition(image: str) -> None:
     off, _ = fs_partition(image)
     with open(image, "rb") as f:
         f.seek(off)
         magic = f.read(8)
-    if magic == FFS2_MAGIC:
-        return "ffs2"
-    if magic == FFS1_MAGIC:
-        return "ferrumfs1"
-    raise SystemExit(f"{image}: partition 2 is neither FFS2 nor FerrumFS1")
+    if magic != FFS2_MAGIC:
+        raise SystemExit(f"{image}: partition 2 is not FerrumFS2 (magic {magic!r})")
 
 
-def ensure_tools(kind: str) -> None:
-    if kind == "ferrumfs1":
-        if not os.path.exists(HOSTFS):
-            env = dict(os.environ)
-            env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
-            subprocess.run(["cargo", "build", "--release"],
-                           cwd=os.path.join(ROOT, "hostfs"), check=True, env=env,
-                           stdout=subprocess.DEVNULL)
+def ensure_tools() -> None:
+    if os.path.exists(HOSTFS):
         return
-    if not (os.path.exists(FFS2_WRITE) and os.path.exists(FFS2_READ)):
-        env = dict(os.environ)
-        env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
-        subprocess.run(["cargo", "build", "--release",
-                        "--manifest-path", os.path.join(ROOT, "ffs2", "Cargo.toml")],
-                       check=True, env=env, stdout=subprocess.DEVNULL)
-
-
-def _ffs2_script(
-    files: list[tuple[str, str]],
-    existing_dirs: set[str],
-    existing_files: set[str],
-) -> str:
-    lines: list[str] = []
-    made: set[str] = set()
-    for host, guest in files:
-        parts = [p for p in guest.split("/") if p]
-        path = ""
-        for comp in parts[:-1]:
-            path += "/" + comp
-            if path not in made and path not in existing_dirs:
-                lines.append(f"mkdir {path}")
-            made.add(path)
-        # The default image already has /bin (with js), so callers may inject
-        # into existing directories.  Existing files are truncated first.
-        if guest in existing_files:
-            lines.append(f"truncate {guest} 0")
-        else:
-            lines.append(f"create {guest} 0755")
-        lines.append(f"writefile {guest} 0 {host}")
-    return "\n".join(lines) + "\n"
+    env = dict(os.environ)
+    env["PATH"] = env.get("HOME", "/root") + "/.cargo/bin:" + env.get("PATH", "")
+    subprocess.run(["cargo", "build", "--release"],
+                   cwd=os.path.join(ROOT, "hostfs"), check=True, env=env,
+                   stdout=subprocess.DEVNULL)
 
 
 def put_files(image: str, files: list[tuple[str, str]]) -> None:
     """Inject `(host, guest)` pairs into the type-0x99 partition in place."""
-    kind = partition_kind(image)
-    ensure_tools(kind)
+    check_partition(image)
+    ensure_tools()
     off, size = fs_partition(image)
     with open(image, "r+b") as disk:
         disk.seek(off)
@@ -100,45 +62,18 @@ def put_files(image: str, files: list[tuple[str, str]]) -> None:
         with tempfile.NamedTemporaryFile(suffix=".ffs", delete=False) as tmp:
             tmp.write(fs)
             tmp_path = tmp.name
+        list_path = tmp_path + ".puts"
         try:
-            if kind == "ferrumfs1":
+            with open(list_path, "w") as f:
                 for host, guest in files:
-                    r = subprocess.run(
-                        [HOSTFS, "--image", tmp_path, "--put", host, guest],
-                        capture_output=True,
-                    )
-                    if r.returncode != 0:
-                        raise SystemExit(
-                            f"hostfs --put {host} {guest} failed: "
-                            + r.stderr.decode("utf-8", "replace"))
-            else:
-                existing_dirs: set[str] = set()
-                existing_files: set[str] = set()
-                for _, guest in files:
-                    parts = [p for p in guest.split("/") if p]
-                    path = ""
-                    for comp in parts[:-1]:
-                        path += "/" + comp
-                        check = subprocess.run(
-                            [FFS2_READ, "--image", tmp_path, "stat", path],
-                            capture_output=True,
-                        )
-                        if check.returncode == 0:
-                            existing_dirs.add(path)
-                    check = subprocess.run(
-                        [FFS2_READ, "--image", tmp_path, "stat", guest],
-                        capture_output=True,
-                    )
-                    if check.returncode == 0:
-                        existing_files.add(guest)
-                r = subprocess.run(
-                    [FFS2_WRITE, "--image", tmp_path, "--quiet"],
-                    input=_ffs2_script(files, existing_dirs, existing_files),
-                    text=True, capture_output=True,
-                )
-                if r.returncode != 0:
-                    raise SystemExit(
-                        f"ffs2-write failed: {r.stdout}{r.stderr}")
+                    f.write(f"{host}\t{guest}\n")
+            r = subprocess.run(
+                [HOSTFS, "--image", tmp_path, "--put-list", list_path],
+                capture_output=True, text=True,
+            )
+            if r.returncode != 0:
+                raise SystemExit(
+                    f"hostfs --put-list failed: {r.stdout}{r.stderr}")
             with open(tmp_path, "rb") as f:
                 data = f.read()
             if len(data) < size:
@@ -149,7 +84,11 @@ def put_files(image: str, files: list[tuple[str, str]]) -> None:
             disk.seek(off)
             disk.write(data)
         finally:
-            os.unlink(tmp_path)
+            for p in (tmp_path, list_path):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
 
 
 def prepare(src_image: str, dst_image: str, files: list[tuple[str, str]]) -> str:

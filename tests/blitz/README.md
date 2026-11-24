@@ -19,7 +19,7 @@ actually rasterised glyphs), rather than fragile antialiased glyph pixels.
 `host_test.py` builds the host binary and writes evidence to
 `build/blitz/reference.{ppm,png}`.  `guest_test.py` additionally builds the
 `cdylib`, injects it with a tiny glibc `dlopen` launcher plus host
-`libc`/`libm`/`libgcc_s`/`ld.so` into a disposable FerrumFS image, boots BIOS
+`libc`/`libm`/`libgcc_s`/`ld.so` into a disposable FFS2 image, boots BIOS
 or UEFI, runs:
 
 ```
@@ -27,7 +27,7 @@ linux /disk/bin/blitz-launch /disk/lib/libblitz_ferrum.so \
     /disk/blitz/fixture.html /disk/blitz/out.ppm 640 480
 ```
 
-extracts `/blitz/out.ppm` from the MBR type `0x99` FerrumFS partition, and
+extracts `/blitz/out.ppm` from the MBR type `0x99` FFS2 partition, and
 requires it to be byte-identical to the host render.  Logs and PNGs are left
 in `build/blitz/`.
 

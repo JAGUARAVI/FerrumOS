@@ -2,9 +2,9 @@
 
 Status: **default build, mount, large-file and snapshot COW tested**.  The
 normal BIOS/UEFI images carry FerrumFS2 in the type-0x99 data partition and
-`vfs::mount_boot` auto-mounts it read-write at `/disk`.  FerrumFS1 images in
-the same partition are still detected and mounted, and explicit
-`mount ... -t ferrumfs` / `-t ffs2` / FAT32 mounts are unchanged.
+`vfs::mount_boot` auto-mounts it read-write at `/disk`.  FFS2 is the only
+data-partition format; FAT32 remains the ESP/interchange format.  Explicit
+`mount ... -t ffs2` and FAT32 mounts are unchanged.
 
 ## Default image and partition layout
 
@@ -19,12 +19,12 @@ the same partition are still detected and mounted, and explicit
 | Builder | `tools/mkffs2.py` -> deterministic `ffs2-mkfs` image + `ffs2-write` transaction for `/bin/js` |
 | Host read/write/check | `ffs2-read`, `ffs2-write`, `fsck.ffs2` under `ffs2/target/release` |
 
-`make` still produces `build/ferrumfs.img` as a **384 MiB FerrumFS1 fixture**.
-`hostfs` (which embeds `kernel/src/ferrumfs.rs`) and the explicit FerrumFS1
-tests use that raw image; it is not placed in `build/ferrum-*.img` by default.
-Tests that need a FerrumFS1 boot disk rebuild one with
-`tools/mkdisk.py --fs build/ferrumfs.img` (`tests/fs/persistence_test.py`,
-`links_test.py`, `rename_test.py`, `mount_fat_test.py`, most Linux-ABI tests).
+`make` builds `build/ffs2.img` as the **384 MiB FFS2 fixture** from
+`tools/mkffs2.py` (deterministic `ffs2-mkfs` plus an `/bin/js` transaction).
+`hostfs` reads and writes that image directly, and the FS, Linux-ABI,
+browser, GTK and Firefox tests copy it before injecting their payloads.  It is
+kept as a separate raw image; both hybrid images embed a partition of the same
+format.
 
 Host inspection of the default FFS2 image:
 
@@ -35,14 +35,14 @@ ffs2/bin/ffs2-read --image build/ffs2.img cat /hello.txt
 ffs2/bin/fsck.ffs2 --check --image build/ffs2.img
 ```
 
-`tests/nativejs/prepare_image.py` detects the partition magic and injects
-files with `ffs2-write` for FFS2 images or `hostfs` for FerrumFS1 images, so
-`make test-nativejs`, `make test-dom` and `make test-shell` keep working.
+`tests/nativejs/prepare_image.py` verifies the FFS2 magic and injects files
+with `hostfs`, so `make test-nativejs`, `make test-dom` and `make test-shell`
+keep working.
 
 ## File-size limits
 
-The 256 MiB cap belonged to FerrumFS1's direct + single-indirect +
-double-indirect map.  For FFS2:
+The old 256 MiB cap belonged to the retired block-map format.  For the
+current FFS2 layout:
 
 | Layer | Before | Now |
 |---|---|---|
@@ -57,8 +57,6 @@ double-indirect map.  For FFS2:
 
 Remaining non-FFS2 caps, deliberately unchanged:
 
-* **FerrumFS1** still has `MAX_FILE_SIZE = 256 MiB`, a 512-byte block map and
-  only 4096 inodes.
 * **memfs** (`/tmp`, initrd writes) keeps a 64 MiB per-file heap cap.
 * **FAT32** follows its 32-bit file-size/4 GiB format limits.
 * **`mmap`** keeps `MMAP_MAX = 256 MiB` per mapping; this is an address-space
@@ -130,9 +128,10 @@ Build/structural evidence (this branch):
   including `FerrumFS2 superblock magic at LBA 135168`.
 * `make test-ffs2`: read-only mount matrix PASS, kernel RW/crash matrix
   `17 PASS, 0 FAIL`, persistent snapshots `53 PASS, 0 FAIL`.
-* `make test-fs`: hostfs 8 MiB, FerrumFS1 8 MiB reboot, links (including
-  FFS2), multi-FS/FAT32, AHCI/NVMe, FFS2 read-only and negative FAT32 suites
-  all `RESULT: PASS`.
+* `make test-fs`: hostfs injection/extraction on FFS2, links, multi-FS/FAT32,
+  AHCI/NVMe, FFS2 read-only and negative FAT32 suites all `RESULT: PASS`.
+  `make test-ffs2` adds the FFS2 read-write reboot/crash and snapshot
+  matrices.
 * `make test-linux`: 15 ABI PASS lines and 7 IPC PASS lines,
   `RESULT: PASS` both; the ABI includes FFS2 COW timestamp persistence.
 * `make ffs2-inspect` on the default 384 MiB image: `magic: FFS2`,
@@ -193,9 +192,8 @@ Exact numbers, hashes and command timings are in
 * **One transaction per write syscall.** Throughput is bounded by commit
   latency and metadata rebuilds; there is no write-back cache, write
   coalescing or journal batching.  Streaming code should use large writes.
-* **mmap** still has the 256 MiB per-map cap and no page cache; file-backed
-  mappings are eagerly populated.  They read through `u64` offsets now but are
-  not a substitute for demand paging.
+* **mmap** still has the 256 MiB per-map cap; file-backed mappings are
+  lazy/cache-backed through the bounded page cache (`docs/PAGE_CACHE.md`).
 * **Snapshot pinning is conservative.** Every block reachable from the
   captured tree is retained; deletion is one mark-and-sweep transaction.
   Rollback, writable snapshots, parent chains and host-side snapshot creation

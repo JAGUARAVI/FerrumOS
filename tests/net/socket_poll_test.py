@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Linux poll/select TCP readiness test over QEMU slirp.
 
-Builds a static glibc probe, injects it into a copy of the FerrumFS image,
+Builds a static glibc probe, injects it into a copy of the FFS2 image,
 boots the BIOS image with an e1000 NIC, and connects to a host HTTP server at
 10.0.2.2:<port>. The probe must see POLLOUT after connect, POLLIN after the
 request, and select-readable before recv.
@@ -25,7 +25,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -113,7 +113,7 @@ def main() -> int:
         if r.returncode != 0:
             raise RuntimeError(f"probe build failed:\n{r.stderr}")
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         for host, guest in ((probe, "/bin/socketpoll"), (gai, "/bin/getaddrinfo")):
             r = run([HOSTFS, "--image", fs, "--put", host, guest])

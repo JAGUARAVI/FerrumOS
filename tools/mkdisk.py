@@ -3,13 +3,13 @@
 
 Layout: LBA 0 MBR, LBA 1..64 stage2, LBA 128.. kernel flat binary,
 LBA 2048.. FAT32 ESP (type 0xEF, bootable), LBA 135168.. data partition
-(type 0x99, FerrumFS2 by default; any filesystem image is accepted).
+(type 0x99, FerrumFS2 only).
 `tests/net/fix_layout.py` may move the ESP (and, only if it cannot fit, the
 kernel) after this tool runs; it discovers the data partition from the MBR
 and never assumes these values.
 
 Payloads are copied sparsely: long runs of zero bytes stay holes in the
-output file, so a 512 MiB image with a 384 MiB FerrumFS partition costs only
+output file, so a 512 MiB image with a 384 MiB FFS2 partition costs only
 the metadata plus the ESP's actual contents on disk.
 """
 import argparse
@@ -91,13 +91,20 @@ def main() -> int:
 
     total_sectors = a.size_mb * 1024 * 1024 // SECTOR
     fs_size = os.path.getsize(a.fs) if a.fs else 0
+    if fs_size:
+        with open(a.fs, "rb") as f:
+            magic = f.read(8)
+        if magic != b"FFS2\r\n\0\0":
+            raise SystemExit(
+                f"{a.fs}: data partition must be FerrumFS2 (magic {magic!r}); "
+                "no other on-disk data format is accepted")
     fs_lba = FS_LBA
     fs_sectors = (fs_size + SECTOR - 1) // SECTOR
     if fs_size:
         esp_sectors = fs_lba - ESP_LBA
         if fs_lba >= total_sectors:
             raise SystemExit(
-                f"FerrumFS LBA {fs_lba} is past the {total_sectors}-sector image"
+                f"FFS2 LBA {fs_lba} is past the {total_sectors}-sector image"
             )
         if fs_sectors > total_sectors - fs_lba:
             raise SystemExit(

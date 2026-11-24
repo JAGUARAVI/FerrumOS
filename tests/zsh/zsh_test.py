@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
 UEFI = os.path.join(BUILD, "ferrum-uefi.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 ESP = os.path.join(BUILD, "efi-fat.img")
 ZSH_DIR = os.path.join(ROOT, "tests", "zsh")
@@ -243,7 +243,7 @@ def build_module(work: str, inc: str, inc_parent: str) -> tuple[str, str]:
 
 def prepare_disk(work: str, zsh: str, inc: str, inc_parent: str,
                  hostfs: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     module, not_elf = build_module(work, inc, inc_parent)
 

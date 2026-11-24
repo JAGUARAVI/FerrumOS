@@ -24,7 +24,6 @@ mod drm;
 mod elf;
 mod evdev;
 mod fat32;
-mod ferrumfs;
 mod ffs2;
 mod ffs2_rw;
 mod font;
@@ -323,13 +322,13 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
     nvme::init();
     ahci::init();
     // The block layer enumerates the legacy IDE positions, the AHCI ports and
-    // NVMe namespace 1, then auto-mounts FerrumFS `/disk` and the FAT32 ESP
-    // `/esp`.  `diskfs::init` is the compatibility entry point that drives
-    // `vfs::mount_boot`; the historical `vfs::mount_disk` shim remains for
-    // code that only needs the boolean.
+    // NVMe namespace 1, then auto-mounts the FFS2 data partition at `/disk`
+    // and the FAT32 ESP at `/esp`.  `diskfs::init` is the compatibility entry
+    // point that drives `vfs::mount_boot`; the historical `vfs::mount_disk`
+    // shim remains for code that only needs the boolean.
     if diskfs::init() {
         if vfs::mount_disk() {
-            kprintln!("  vfs: persistent FerrumFS attached at /disk");
+            kprintln!("  vfs: persistent FFS2 attached at /disk");
         }
     }
 

@@ -3,5 +3,28 @@
 version = 4
 
 [[package]]
+name = "ffs2-core"
+version = "0.1.0"
+
+[[package]]
+name = "ffs2-fsck"
+version = "0.1.0"
+dependencies = [
+ "ffs2-core",
+]
+
+[[package]]
+name = "ffs2-writer"
+version = "0.1.0"
+dependencies = [
+ "ffs2-core",
+]
+
+[[package]]
 name = "hostfs"
 version = "0.1.0"
+dependencies = [
+ "ffs2-core",
+ "ffs2-fsck",
+ "ffs2-writer",
+]

@@ -12,7 +12,7 @@ milliseconds for a full N-byte download and upload, so the same workload can
 be compared before/after a kernel networking change.
 
 `--artifacts DIR` boots a saved build (kernel.bin/stage1.bin/stage2.bin/
-efi-fat.img/ferrumfs.img) instead of the live `build/` tree, which is how the
+efi-fat.img/ffs2.img) instead of the live `build/` tree, which is how the
 before/after A/B is taken from a single worktree.
 
 Usage:
@@ -315,7 +315,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--artifacts", default=None,
                     help="directory with kernel.bin/stage1.bin/stage2.bin/"
-                         "efi-fat.img/ferrumfs.img (default: build/)")
+                         "efi-fat.img/ffs2.img (default: build/)")
     ap.add_argument("--label", default="run")
     ap.add_argument("--size-kib", type=int, default=2048,
                     help="transfer size in KiB for each direction")
@@ -330,7 +330,7 @@ def main() -> int:
     paths = {
         name: os.path.join(art, name)
         for name in ("kernel.bin", "stage1.bin", "stage2.bin", "efi-fat.img",
-                     "ferrumfs.img")
+                     "ffs2.img")
     }
     for path in paths.values():
         if not os.path.exists(path):
@@ -359,8 +359,8 @@ def main() -> int:
         if r.returncode != 0:
             raise RuntimeError(f"probe build failed:\n{r.stderr}")
 
-        fs = os.path.join(work, "ferrumfs.img")
-        shutil.copyfile(paths["ferrumfs.img"], fs)
+        fs = os.path.join(work, "ffs2.img")
+        shutil.copyfile(paths["ffs2.img"], fs)
         r = run([hostfs, "--image", fs, "--put", probe, "/bin/tcpbench"])
         if r.returncode != 0:
             raise RuntimeError(f"hostfs --put: {r.stderr}")

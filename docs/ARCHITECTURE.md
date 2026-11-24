@@ -565,9 +565,8 @@ the parent's `wait` returns it.
 
 `kernel/src/vfs.rs` is a fixed-size unified tree. At boot it parses the
 embedded initrd and, after the ATA driver probes, attaches the persistent
-type-0x99 data partition at `/disk`.  The normal build puts FerrumFS2 there
-(see [FFS2_DEFAULT.md](FFS2_DEFAULT.md)); a FerrumFS1 image is still detected
-and mounted when placed in that partition.  The in-memory half is still
+type-0x99 FFS2 data partition at `/disk` (see
+[FFS2_DEFAULT.md](FFS2_DEFAULT.md)).  The in-memory half is still
 deliberately small:
 
 * 1024 nodes (`MAX_NODES`), each with `used`, `is_dir`, `writable`, parent,
@@ -582,7 +581,7 @@ deliberately small:
 * `/tmp` and `/dev` are created at init and are heap-backed; `/disk` is the
   mounted data filesystem and its nodes carry a mount index plus that
   filesystem's object id, so `read_at`/`write_node` dispatch through the
-  mount table to FerrumFS1, FerrumFS2, FAT32 or a scratch block volume;
+  mount table to FerrumFS2, FAT32 or a scratch block volume;
 * `lookup`, `mkdir_p`, `create_file_p`, `unlink`, `rename_result`, `read_at`
   and `write_node` are the operations.  DAC mode/uid/gid, timestamps,
   hard links and symlinks are implemented on the persistent filesystems;
@@ -643,7 +642,7 @@ based; there are no wait queues per pipe.
 | e1000 | `e1000.rs` | poll-mode legacy descriptors, EEPROM MAC, link |
 | IPv4/IPv6 | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client/server, socket table; IPv6 `::1` ICMPv6/UDP/TCP with extension-header validation, no external IPv6 |
 | Intel HDA | `hda.rs` | playback-only CORB/RIRB codec enumeration, 48 kHz S16LE stereo, 16-entry BDL, `/dev/audio`; no mic/mixer/hotplug |
-| FerrumFS1/2 | `ferrumfs.rs`, `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FS cores and the default FFS2 `/disk` (FerrumFS1/FAT32 also mount) |
+| FerrumFS2 | `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FFS2 `/disk` (FAT32 also mounts) |
 
 The xAPIC, IOAPIC and PCI MSI/MSI-X paths are in `apic.rs`, `ioapic.rs` and
 `msi.rs` (see `docs/IRQ.md`); the PIT still enters through the legacy PIC and

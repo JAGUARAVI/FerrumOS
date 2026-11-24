@@ -2,7 +2,7 @@
 """Native Ferrum browser engine test (DOM/HTML/CSS/JS, no Blitz/Linux ABI).
 
 Boots a copy of the BIOS image, injects tests/browser/native/engine.html into
-the FerrumFS partition with hostfs, opens it over file://, and checks:
+the FFS2 partition with hostfs, opens it over file://, and checks:
 
   * serial PASS/FAIL markers from the page's inline native JavaScript
   * the computed cascade/specificity/inheritance/important results
@@ -51,7 +51,7 @@ class Fail(Exception):
 
 
 def inject(disk_path: str, work: str, files):
-    fs_base = os.path.join(BUILD, "ferrumfs.img")
+    fs_base = os.path.join(BUILD, "ffs2.img")
     if not os.path.exists(fs_base):
         raise Fail(f"missing {fs_base}; run make")
     hostfs = jt.build_hostfs()
@@ -63,7 +63,7 @@ def inject(disk_path: str, work: str, files):
     lba, sectors = jt.find_fs_partition(disk)
     payload = open(fs, "rb").read()
     if len(payload) > sectors * 512:
-        raise Fail("FerrumFS payload does not fit the partition")
+        raise Fail("FFS2 payload does not fit the partition")
     off = lba * 512
     disk[off:off + len(payload)] = payload
     out = os.path.join(work, "disk.img")

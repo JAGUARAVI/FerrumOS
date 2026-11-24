@@ -33,7 +33,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 PROMPT = rb"ferrum:/# "
 
@@ -118,7 +118,7 @@ class Qemu:
 
 def make_disk(kernel: str) -> str:
     work = tempfile.mkdtemp(prefix="ferrum-ctx-work-")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     disk = os.path.join(work, "disk.img")
     subprocess.run(

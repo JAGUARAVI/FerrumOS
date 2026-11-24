@@ -98,7 +98,7 @@ def main() -> int:
         if len(mbr) != SECTOR:
             raise SystemExit("truncated MBR")
 
-        # Find the FerrumFS partition, if the image has one. The ESP must stop
+        # Find the FFS2 partition, if the image has one. The ESP must stop
         # before it.
         fs_lba = None
         fs_end = 0

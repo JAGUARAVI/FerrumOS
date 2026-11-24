@@ -3,7 +3,7 @@
 
 Injects a static glibc child, the compat static fixture, dynamic dash through
 the in-tree ld.so/libc, and a long-running static child into a temporary
-FerrumFS image.  /bin/linuxspawn (native, int 0x80/syscall ABI only) spawns
+FFS2 image.  /bin/linuxspawn (native, int 0x80/syscall ABI only) spawns
 them with SYS_SPAWN_LINUX, redirects stdin/stdout over native pipes, waits for
 status, reads captured output, and kills a long-running Linux child.
 """
@@ -83,7 +83,7 @@ def run_one(mode: str, disk: str, log: str, timeout: int = 600) -> tuple[bool, s
 def main() -> int:
     for path in (
         os.path.join(BUILD, "ferrum-bios.img"),
-        os.path.join(BUILD, "ferrumfs.img"),
+        os.path.join(BUILD, "ffs2.img"),
         os.path.join(BUILD, "kernel.bin"),
         os.path.join(BUILD, "efi-fat.img"),
         os.path.join(ROOT, "compat", "artifacts", "linux-hello"),
@@ -116,8 +116,8 @@ def main() -> int:
              os.path.join(ROOT, "tests", "exec", "linux_sleep.c"), "-o", sleeper],
             check=True,
         )
-        fs = os.path.join(work, "ferrumfs.img")
-        shutil.copyfile(os.path.join(BUILD, "ferrumfs.img"), fs)
+        fs = os.path.join(work, "ffs2.img")
+        shutil.copyfile(os.path.join(BUILD, "ffs2.img"), fs)
         hostfs = build_hostfs()
         puts = [
             (child, "/bin/linux-child"),

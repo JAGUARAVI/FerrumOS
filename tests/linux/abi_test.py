@@ -5,7 +5,7 @@ Three real Linux ELFs are executed natively (no VM, no emulator in the guest):
 
 1. the freestanding fixture at 0x400000 (write/exit), built by
    compat/build-fixture.sh and embedded in the kernel;
-2. a static glibc hello world loaded from the persistent FerrumFS at
+2. a static glibc hello world loaded from the persistent FerrumFS2 at
    /disk/bin/hello-glibc;
 3. a non-PIE dynamic glibc hello and a default-PIE glibc hello, both loaded
    through the in-tree ld.so at /disk/lib64/ld-linux-x86-64.so.2 with libc at
@@ -27,7 +27,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "linux-abi.log")
 
@@ -451,7 +451,7 @@ def main() -> int:
             check=True,
         )
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         hostfs = build_hostfs()
         for host, guest in (
@@ -1119,7 +1119,7 @@ def main() -> int:
             # Data movement: process_vm_readv/writev, splice/tee,
             # copy_file_range, fallocate modes and sendfile offsets.  The
             # FFS2 scratch volume is remounted so copy/fallocate run on the
-            # default on-disk format rather than only the FerrumFS1 fixture.
+            # default on-disk FFS2 format (the only data-partition format).
             q.send("mount ffs2 ata0s /mnt/pc")
             out_dmm = q.read_until(rb"ferrum:/# ", 60)
             transcript.append(out_dmm)
@@ -1204,7 +1204,7 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_uring):
                 failures.append("io_uring probe did not exit 0")
 
-            # POSIX timestamps across memfs, FerrumFS1, FFS2 and FAT32.
+            # POSIX timestamps across memfs, FFS2 (/disk) and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
             q.send("mount ffs2 ata1m /mnt/ffs")
@@ -1310,7 +1310,7 @@ def main() -> int:
         print(f"  log: {LOG}")
         return 1
     print("  PASS static fixture at 0x400000 (write/exit)")
-    print("  PASS static glibc binary from FerrumFS (printf/getpid/getuid)")
+    print("  PASS static glibc binary from FFS2 (printf/getpid/getuid)")
     print("  PASS dynamic glibc through in-tree ld.so (printf/getpid/getuid)")
     print("  PASS default-PIE glibc through in-tree ld.so")
     print("  PASS high anonymous mmap above 4 GiB")
@@ -1321,7 +1321,7 @@ def main() -> int:
     print("  PASS credentials/umask/chmod/chown/DAC + sticky /tmp")
     print("  PASS symlink/readlink/stat-no-follow/O_NOFOLLOW/ELOOP + hard links")
     print("  PASS POSIX stat/statx timestamps, utimensat/futimens/utime, UTIME_NOW/OMIT")
-    print("  PASS timestamp persistence: memfs, FerrumFS1, FFS2 COW on-disk, FAT32 DOS time")
+    print("  PASS timestamp persistence: memfs, FFS2 COW on-disk, FAT32 DOS time")
     print("  PASS high file-backed mmap above 4 GiB")
     print("  PASS anonymous demand paging: lazy mmap, zero faults, mincore, mprotect/mremap/madvise, /proc maps")
     print("  PASS COW fork: PMM-proven lazy copies, memfd/shared-anon isolation, leak-free cycles")

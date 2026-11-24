@@ -6,7 +6,7 @@
   * M2: timers, fetch over SYS_SOCKET, localStorage/sessionStorage
 
 The image is a copy of build/ferrum-bios.img with the test scripts injected
-into the FerrumFS partition.  An HTTP fixture is served on 127.0.0.1:8010;
+into the FFS2 partition.  An HTTP fixture is served on 127.0.0.1:8010;
 QEMU user-net makes it reachable as 10.0.2.2:8010.
 """
 from __future__ import annotations

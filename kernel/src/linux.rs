@@ -1700,8 +1700,8 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
 
 /// Write at the description's offset, honouring O_APPEND.  FFS2 has a native
 /// partial-write primitive, so large files stream through the VFS without a
-/// whole-file kernel buffer.  FerrumFS1/FAT32 still fall back to
-/// read-modify-replace inside the VFS (their own 256 MiB format cap applies).
+/// whole-file kernel buffer.  FAT32 still falls back to read-modify-replace
+/// inside the VFS (bounded by the 256 MiB whole-file cap).
 unsafe fn file_write_at(open: *mut fdtable::OpenFile, data: &[u8]) -> i64 {
     if !fdtable::file_node_valid(open) {
         return ESTALE as i64;
@@ -10626,7 +10626,7 @@ fn sys_ftruncate_inner(r: &LinuxRegs) -> i64 {
                     return ESTALE as i64;
                 }
                 // Native FFS2 truncate is extent-aware and does not build a
-                // whole-file buffer.  FerrumFS1/memfs keep their own bounded
+                // whole-file buffer.  FAT32/memfs keep their own bounded
                 // fallback inside the VFS.
                 match crate::vfs::truncate_node_result(node, len) {
                     Ok(()) => 0,
@@ -19015,7 +19015,6 @@ fn ns_kind_from_fstype(fstype: &[u8]) -> Result<Option<crate::mount::FsKind>, i6
     match fstype {
         b"" | b"auto" | b"none" => Ok(None),
         b"ferrumfs2" | b"ffs2" => Ok(Some(crate::mount::FsKind::FerrumFs2)),
-        b"ferrumfs" | b"ferrum" => Ok(Some(crate::mount::FsKind::FerrumFs)),
         b"fat32" | b"vfat" | b"fat" => Ok(Some(crate::mount::FsKind::Fat32)),
         _ => Err(ENODEV as i64),
     }

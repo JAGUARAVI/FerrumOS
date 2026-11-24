@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FerrumOS native desktop — Ferrum Nocturne gate (BIOS, q35, virtio-gpu, QMP).
 
-Boots a disposable FerrumFS image with:
+Boots a disposable FFS2 image with:
 
   * /bin/wayland-native -- the native-ABI wl_shm/xdg-shell compositor;
   * /bin/ferrum-desktop -- the native toolkit + Ferrum Nocturne shell client.
@@ -42,7 +42,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 import wayland_test as w  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -77,7 +77,7 @@ def make_disk(work: str) -> str:
     for path in (FS_BASE, KERNEL, STAGE1, STAGE2, COMPOSITOR, DESKTOP):
         if not os.path.exists(path):
             fail(f"missing build artifact {path}; run make test-desktop after make")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = w.build_hostfs()
 

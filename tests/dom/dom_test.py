@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M3/M4 evidence: Boa creates and mutates a DOM, dumps it to FerrumFS, and
+"""M3/M4 evidence: Boa creates and mutates a DOM, dumps it to FFS2, and
 the in-tree browser renders that page; serial PASS lines plus a PNG.
 
 The browser still uses its own ES5 interpreter for live page scripts.  This

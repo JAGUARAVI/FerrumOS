@@ -1,14 +1,14 @@
 # FerrumOS filesystems, block layer and mount table
 
-Status: **implemented and tested** for the in-memory root, FerrumFS and FAT32;
-AHCI and NVMe are wired through the same block layer.  This document describes
+Status: **implemented and tested** for the in-memory root, FerrumFS2 and
+FAT32; AHCI and NVMe are wired through the same block layer.  This document describes
 what exists, what does not, and which errors are deliberate.
 
-FerrumOS is **not** POSIX and its filesystems are **not crash-consistent**.
-There is no journal, no fsck in the kernel, no permissions model, no hard
-links or symlinks, and no quota support.  The only durability guarantee is
-that a successful mutating call has written the affected FAT/inode/directory
-metadata and issued a device flush before returning.
+FerrumOS is **not** POSIX and its filesystems are **not journaled**.  FFS2
+crash safety comes from checksummed COW metadata, refcounts and the
+superblock ring; there is no in-kernel fsck repair and no quota support.  A
+successful mutating call writes the affected FAT/inode/directory metadata and
+issues a device flush before returning.
 
 Merged into the main tree from workstream A14 on 2026-11-21; the mount, FAT32,
 block and adapter files are shared with the current kernel.  K-01/K-02/K-03/
@@ -26,7 +26,7 @@ vDSO and the 64 GiB PMM/vmm work are preserved.
                v
         kernel/src/mount.rs      mount table, filesystem-instance dispatch
           /          \
-   ferrumfs.rs     fat32.rs     on-disk formats
+   ffs2.rs + ffs2_rw  fat32.rs  on-disk formats
           \          /
         kernel/src/block.rs     512-byte sector view + MBR volumes
                |
@@ -47,18 +47,18 @@ the VFS, so the old commands and `ls`/`cat` see the same tree.
   `ata1s`), every AHCI port that reported a disk (`ahci0`, `ahci1`, ...), and
   NVMe namespace 1 (`nvme0`).  AHCI/NVMe disks are initialised by their
   existing drivers before `block::init()`.
-* Filesystem mounting requires a 512-byte logical sector.  Devices with a
-  larger logical block are listed by `blk` but mounting is refused with
-  `Unsupported`; this keeps both on-disk formats unambiguous.
+* Logical sectors may be 512 or 4096 bytes.  GPT/MBR LBAs are in device
+  logical sectors, FAT32 requires a matching 4K BPB, and FFS2 maps one 4 KiB
+  block per 4Kn LBA.
 * NVMe DMA cannot read the high-half kernel stack, so single-sector NVMe
   transfers use a 64-byte-aligned heap bounce buffer.
 * MBR scan: sector 0 must end in `55 AA` and a partition entry must have a
   nonzero type, a nonzero extent, and lie wholly inside the device.  A FAT
   boot sector also ends in `55 AA`, so the partition-table test is stricter
   than the signature alone.
-* Partition types recognised by auto-mount and reporting: `0x99` FerrumFS,
+* Partition types recognised by auto-mount and reporting: `0x99` FFS2,
   `0xEF` FAT/ESP, `0x83` Linux (reported, not mounted).  A disk with no MBR
-  exposes its whole extent as partition 0, which is how a raw `mkfs.py` or
+  exposes its whole extent as partition 0, which is how a raw `mkfs.ffs2` or
   `mkfs.vfat` image is mounted.
 * Old ATA controllers expose only LBA28 here; requests beyond the probed
   device size or `0x0FFF_FFFF` return `OutOfRange`.
@@ -73,8 +73,8 @@ the VFS, so the old commands and `ls`/`cat` see the same tree.
   that hosts the mount point, the underlying host filesystem object identity,
   and the mounted filesystem instance.
 * **Longest-prefix resolution.**  `/disk/docs` selects `/disk`, while
-  `/mnt/fs2` selects the second FerrumFS even though `/mnt` is in the memory
-  root.  The root mount is the fallback.
+  `/mnt/fs2` selects the second FFS2 mount even though `/mnt` is in the
+  memory root.  The root mount is the fallback.
 * **Identity.**  A volume (device + start LBA + sector count) can be mounted
   at most once; mounting the same image twice returns `EBUSY`.  Mounting on
   an already-used mount point returns `EEXIST`.
@@ -142,30 +142,21 @@ Errno values used by the native filesystem path (Linux numbering):
 ```text
 mount                                   list mounts
 mounts                                  list mounts
-mount <source> <dir> [ro] [-t fat32|ferrumfs]
+mount <source> <dir> [ro] [-t fat32|ffs2]
 umount <dir>                            EBUSY when open/non-empty
 blk                                     block devices and MBR volumes
-disk                                    FerrumFS status for /disk
+disk                                    FFS2 status for /disk
 dls|dcat|dwrite|dmkdir|drm <path>       /disk-relative compatibility commands
 ```
 
 At boot `vfs::mount_boot` probes the type-`0x99` data partition and
-auto-mounts FerrumFS2 (the normal build) or FerrumFS1 at `/disk` read/write and the FAT32 ESP (type `0xEF`) at `/esp` read-only.  The
-ESP is mounted through AHCI on q35 and through ATA PIO on i440fx (`-M pc`).
-
-## FerrumFS
-
-`kernel/src/ferrumfs.rs` is unchanged in format.  It provides a singleton-free
-generic `Fs<D>` over the 4096-byte block trait, direct + single-indirect +
-double-indirect maps (256 MiB per-file cap), 4096 inodes, and a directory
-entry format with `.`/`..`.  The mount layer instantiates it over a
-`VolumeDevice`; the old global `/disk` singleton is gone.  FerrumFS1 remains
-available as an explicitly mounted format and as the `build/ferrumfs.img`
-fixture used by `hostfs`; it is no longer the default `/disk`.
+auto-mounts FerrumFS2 at `/disk` read/write and the FAT32 ESP (type `0xEF`)
+at `/esp` read-only.  The ESP is mounted through AHCI on q35 and through ATA
+PIO on i440fx (`-M pc`).
 
 ## FerrumFS2 (`kernel/src/ffs2.rs` + `ffs2_rw/`)
 
-FerrumFS2 is the default data filesystem: 4 KiB blocks, checksummed COW
+FerrumFS2 is the only data-partition format: 4 KiB blocks, checksummed COW
 metadata, extents, inline files, `u64` inode sizes, directory B-trees,
 refcounts, packed data checksums and persistent snapshots.  The VFS uses
 `u64` sizes/offsets, so there is no 256 MiB per-file ceiling; the practical
@@ -213,28 +204,24 @@ Read/write driver for FAT32 with VFAT long names:
 
 ## Host consistency checker
 
-`hostfs --image IMG --check` is a read-only FerrumFS1 validator.  It walks the
-directory tree, validates every inode and direct/indirect/double-indirect
-block, and compares the referenced inodes and blocks with the on-disk inode
-and block bitmaps.  It reports missing allocations, double references,
-allocated-but-unreachable inodes, leaked blocks, holes in directories and
-out-of-range pointers.  A corrupt root/bitmap that fails mount validation is
-reported as a failed check rather than a tool crash.
-
-It is check-only: there is no repair mode, file-data checksum (the format has
-none), or journal replay.  `tests/fs/ferrumfs_fsck_test.py` covers a clean
-image plus inode-bitmap, out-of-range-pointer, block-bitmap, double-block and
-inode-leak corruption.
+`hostfs --image IMG --check` runs the host `fsck.ffs2` validator.  It walks
+every root, inode, extent and checksum, verifies refcounts and reports
+missing/orphaned objects rather than crashing on corrupt input.  It is
+check-only: recovery uses `fsck.ffs2 --recover` for torn superblock slots and
+`ffs2-write --repair-refcounts` / `--repair-ring` for metadata repair.
+`tests/ffs2/test_write.py` covers a 21-check corruption matrix, including bad
+superblock/B-tree CRCs, duplicate extents, refcount mismatches and orphan
+inodes.
 
 ## Test coverage
 
 `make test-fs` runs the original large-file/persistence tests plus
 `tests/fs/mount_fat_test.py`:
 
-1. Boots a temporary BIOS image whose FerrumFS partition is seeded with a
+1. Boots a temporary BIOS image whose FFS2 partition is seeded with a
    native `mount_syscall` probe and a host file.
-2. Auto-mounts `/disk` (FerrumFS, rw) and `/esp` (FAT32, ro).
-3. Attaches a second FerrumFS image (secondary master) and two host-created
+2. Auto-mounts `/disk` (FFS2, rw) and `/esp` (FAT32, ro).
+3. Attaches a second FFS2 image (secondary master) and two host-created
    FAT32 images (primary slave for the read-only syscall probe, secondary
    slave for read/write).
 4. Mounts four filesystems at once, exercises `mount`/`umount`/`mounts`,
@@ -244,9 +231,9 @@ inode-leak corruption.
 5. Runs the native syscall probe: 18 checks including `SYS_MOUNTS`,
    `SYS_MOUNT`, `SYS_UMOUNT`, `EROFS`, duplicate rejection, and mount-point
    rollback.
-6. Reboots and reads every FerrumFS/FAT32 file back, then validates the FAT
-   image with `fsck.vfat -n`, `mdir`, `mtype`, and extracts the FerrumFS file
-   with `hostfs` (which embeds `ferrumfs.rs`).
+6. Reboots and reads every FFS2/FAT32 file back, then validates the FAT
+   image with `fsck.vfat -n`, `mdir`, `mtype`, and extracts the FFS2 file
+   with `hostfs`.
 
 `tests/fs/ahci_nvme_mount_test.py` boots q35, keeps the boot disk untouched,
 and mounts a host FAT32 scratch disk through AHCI (`ahci1`) and, when the
@@ -278,18 +265,21 @@ cluster beyond the volume, and a cyclic root chain.
 
 ## Remaining maturity gaps
 
-* No journal, no ordered metadata writes, no crash consistency; a power loss
-  in the middle of a multi-block operation can leak clusters or lose the
-  in-progress operation.  FAT32 has duplicate FATs but they are written
-  sequentially, so a crash between the copies leaves them divergent.
-* No in-kernel fsck.  Do not run FerrumFS or FAT32 images that were not
-  cleanly unmounted without an external check.
-* No permissions/ownership enforcement, no `chmod`/`chown`, no ACLs.  The
-  mode word in FerrumFS is stored and reported but not enforced.
-* No symlinks, hard links, special files, sparse files (FAT), quotas,
-  extended attributes, case-preserving non-ASCII names, or file locking.
-* FerrumFS timestamps are zero in this build; FAT timestamps come from the
-  RTC at create/write time and have 2-second resolution.
+* FFS2 has no journal: crash safety is COW metadata, refcounts, checksums and
+  the primary/backup superblock ring.  FAT32 has duplicate FATs but writes
+  them sequentially, so a crash between copies can leave them divergent.
+* fsck is host-only (`fsck.ffs2 --check`/`--recover`, `fsck.vfat`); there is
+  no in-kernel repair.
+* Classic DAC is enforced on FFS2 and memfs; FAT32 cannot persist
+  mode/uid/gid.  POSIX ACL storage/inheritance exists, but access-ACL
+  enforcement is not in every VFS path and there are no capabilities or
+  quotas.
+* FFS2 supports symlinks, hard links, sparse files and xattrs; FAT32 has no
+  links or metadata.  File locking is per-description (`fcntl`/`flock`), not
+  a distributed lock manager.
+* FFS2 timestamps are whole-second on the stat/statx surface (nanoseconds are
+  stored but not returned); FAT timestamps come from the RTC at
+  create/write time with 2-second resolution.
 * VFS node names are capped at 63 bytes even though the on-disk formats allow
   longer; longer FAT LFNs are truncated for cache display.  Path components
   longer than 255 bytes are rejected.
@@ -298,9 +288,9 @@ cluster beyond the volume, and a cyclic root chain.
   itself make `umount` return `EBUSY`; the mount table's own reference count
   still protects native opens.
 * The mount table is fixed at eight entries.  There is no automounter, no
-  `/etc/fstab`, no UUID/LABEL lookup, and no partition-table rescan.  Only MBR
-  primary partitions are parsed; GPT, extended/logical partitions, and 4Kn
-  devices are not supported.
+  `/etc/fstab`, no UUID/LABEL lookup, and no partition-table rescan.  MBR
+  primary and GPT partitions are parsed; extended/logical MBR partitions are
+  not.
 * `ext2` is not implemented.  A raw ext2 volume is detected by the superblock
   magic and reported as unsupported instead of being misidentified.
 * Kernel budget: with the node cache and mount table moved to the heap,

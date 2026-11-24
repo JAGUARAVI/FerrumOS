@@ -10,7 +10,7 @@ Rows: `clock_mono_vdso`, `clock_mono_trap`, `clock_real_vdso`,
 `readv4_pipe`, `write8_memfd`, `writev8_memfd`, `read8_memfd`,
 `readv8_memfd`, `poll16_empty`, `getpid_uid_gid`.
 
-`abi_perf_test.py` injects the probe into a copy of `build/ferrumfs.img` at
+`abi_perf_test.py` injects the probe into a copy of `build/ffs2.img` at
 `/disk/bin/abi-probe`, boots one QEMU/TCG guest per kernel, enforces the
 `ABI-CHECK` lines and the within-boot performance thresholds, and writes
 `results/<tag>/{baseline,candidate}.log` plus `summary.{md,json}`.

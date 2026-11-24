@@ -9,7 +9,6 @@
 
 use crate::block::{self, VolumeDevice};
 use crate::fat32::{self, Fat32, FileId};
-use crate::ferrumfs::{self, Fs, FsError, Stat as FerrumStat};
 use crate::ffs2::Fs2;
 use crate::sync::IrqSpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -23,7 +22,6 @@ pub const NAME_BUF: usize = 255;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsKind {
     Mem,
-    FerrumFs,
     Fat32,
     FerrumFs2,
     Devtmpfs,
@@ -33,7 +31,6 @@ impl FsKind {
     pub fn name(self) -> &'static str {
         match self {
             FsKind::Mem => "memfs",
-            FsKind::FerrumFs => "ferrumfs",
             FsKind::Fat32 => "fat32",
             FsKind::FerrumFs2 => "ferrumfs2",
             FsKind::Devtmpfs => "devtmpfs",
@@ -93,29 +90,6 @@ pub fn errno(e: Error) -> i64 {
         Error::Access => -13,
         Error::Perm => -1,
         Error::Loop => -40,
-    }
-}
-
-impl From<FsError> for Error {
-    fn from(e: FsError) -> Self {
-        match e {
-            FsError::Io => Error::Io,
-            FsError::BadMagic
-            | FsError::UnsupportedVersion
-            | FsError::InvalidSuperblock
-            | FsError::Corrupt => Error::Corrupt,
-            FsError::NotFound => Error::NotFound,
-            FsError::NotDirectory => Error::NotDirectory,
-            FsError::IsDirectory => Error::IsDirectory,
-            FsError::Exists => Error::Exists,
-            FsError::NoSpace => Error::NoSpace,
-            FsError::NameTooLong => Error::NameTooLong,
-            FsError::InvalidName => Error::InvalidName,
-            FsError::DirectoryNotEmpty => Error::NotEmpty,
-            FsError::TooLarge => Error::TooLarge,
-            FsError::TooDeep => Error::Invalid,
-            FsError::ReadOnly => Error::ReadOnly,
-        }
     }
 }
 
@@ -213,7 +187,7 @@ impl EntryInfo {
 }
 
 /// Type-only mode for directory listings.  File types are shared by the
-/// FerrumFS1 and FFS2 directory codecs (1 = regular, 2 = directory,
+/// FFS2 and FAT32 directory codecs (1 = regular, 2 = directory,
 /// 3 = symlink); permissions are refreshed by `lookup`/`stat`.
 fn entry_type_mode(file_type: u8) -> u16 {
     match file_type {
@@ -243,7 +217,6 @@ impl FsKind {
     pub fn magic(self) -> u64 {
         match self {
             FsKind::Mem => 0x0102_1994,     // TMPFS_MAGIC
-            FsKind::FerrumFs => 0x4645_524d, // "FERM"
             FsKind::Fat32 => 0x0000_4d44,    // MSDOS_SUPER_MAGIC
             FsKind::FerrumFs2 => 0x4646_5332, // "FFS2"
             FsKind::Devtmpfs => 0x6465_7674,  // "devt"
@@ -286,7 +259,6 @@ impl Summary {
 
 enum FsImpl {
     None,
-    Ferrum(Fs<VolumeDevice>),
     Fat(Fat32),
     Ffs2(Fs2),
 }
@@ -419,9 +391,6 @@ fn detect_kind(volume: usize) -> Option<FsKind> {
     let mut b = [0u8; block::MAX_SECTOR_SIZE];
     if block::read_sectors(volume, 0, 1, &mut b[..ss]).is_err() {
         return None;
-    }
-    if &b[0..8] == b"FERRFS01" {
-        return Some(FsKind::FerrumFs);
     }
     // FerrumFS2 starts every volume with a 4 KiB superblock slot; the magic is
     // at byte 0, so the first logical sector is enough to probe it.
@@ -573,19 +542,6 @@ pub fn create(
         }
         None => detect_kind(volume).ok_or(Error::Unsupported)?,
     };
-    if fs_kind == FsKind::FerrumFs {
-        // FerrumFS1 stores block numbers as eight 512-byte sectors and its
-        // superblock has no logical-sector-size field.  Mounting a 4Kn volume
-        // would address the wrong bytes, so refuse it explicitly.
-        if devinfo.sector_size != 512 {
-            crate::kprintln!(
-                "mount: FerrumFS1 requires 512-byte logical sectors; {} reports {}-byte sectors (4Kn), refusing",
-                devinfo.name_str(),
-                devinfo.sector_size
-            );
-            return Err(Error::Unsupported);
-        }
-    }
     if fs_kind == FsKind::FerrumFs2 {
         let block_sectors = 4096u64 / devinfo.sector_size as u64;
         if block_sectors == 0 || vol.sectors % block_sectors != 0 {
@@ -639,12 +595,6 @@ pub fn create(
             .ok_or(Error::NoSpace)?;
         let dev = VolumeDevice::new(volume, !effective_rw).ok_or(Error::NoDevice)?;
         let (fs, root_id) = match fs_kind {
-            FsKind::FerrumFs => {
-                let mut fs = Fs::mount(dev).map_err(Error::from)?;
-                fs.set_time(crate::rtc::unix_seconds());
-                let root = fs.root_ino() as u64;
-                (FsImpl::Ferrum(fs), root)
-            }
             FsKind::Fat32 => {
                 let mut fs = Fat32::mount(dev).map_err(Error::from)?;
                 if let Some((y, mo, d, h, mi, s)) = now_datetime() {
@@ -950,7 +900,6 @@ pub fn remove(mount: u8) -> Result<(), Error> {
             }
             if m.rw {
                 match &mut m.fs {
-                    FsImpl::Ferrum(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Fat(fs) => fs.sync().map_err(Error::from)?,
                     FsImpl::Ffs2(fs) => fs.sync()?,
                     FsImpl::None => {}
@@ -974,10 +923,6 @@ pub fn summary(mount: u8) -> Option<Summary> {
     unsafe {
         let m = mnt_get(mount as usize).filter(|m| m.used)?;
         let (free_bytes, total_bytes) = match &m.fs {
-            FsImpl::Ferrum(fs) => (
-                fs.free_blocks() as u64 * ferrumfs::BLOCK_SIZE as u64,
-                fs.total_blocks() as u64 * ferrumfs::BLOCK_SIZE as u64,
-            ),
             FsImpl::Fat(fs) => (fs.free_bytes(), fs.total_bytes()),
             FsImpl::Ffs2(fs) => (
                 fs.free_blocks() * fs.block_size(),
@@ -1008,11 +953,6 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
     unsafe {
         let m = mnt_get(mount as usize).filter(|m| m.used)?;
         let (block_size, blocks, free_blocks) = match &m.fs {
-            FsImpl::Ferrum(fs) => (
-                ferrumfs::BLOCK_SIZE as u32,
-                fs.total_blocks() as u64,
-                fs.free_blocks() as u64,
-            ),
             FsImpl::Fat(fs) => {
                 let total = fs.total_bytes();
                 let free = fs.free_bytes();
@@ -1025,7 +965,6 @@ pub fn statfs(mount: u8) -> Option<StatFs> {
             FsImpl::None => (4096u32, 0, 0),
         };
         let (files, free_files) = match &m.fs {
-            FsImpl::Ferrum(fs) => (fs.inode_count() as u64, fs.free_inodes() as u64),
             _ => (0, 0),
         };
         Some(StatFs {
@@ -1078,24 +1017,6 @@ pub fn stat(mount: u8, id: u64) -> Result<StatInfo, Error> {
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let st: FerrumStat = fs.stat(id as u32).map_err(Error::from)?;
-                Ok(StatInfo {
-                    id,
-                    is_dir: st.mode & ferrumfs::S_IFMT == ferrumfs::S_IFDIR,
-                    size: st.size as u64,
-                    // FerrumFS1 persists only mtime; report it for all three
-                    // rather than inventing distinct values.
-                    atime: st.mtime,
-                    mtime: st.mtime,
-                    ctime: st.mtime,
-                    mode: st.mode,
-                    uid: st.uid,
-                    gid: st.gid,
-                    blocks: st.blocks,
-                    nlink: st.links.max(1) as u32,
-                })
-            }
             FsImpl::Fat(fs) => {
                 let e = fs.stat(from_fat_id(id)).map_err(Error::from)?;
                 let mtime = fat_datetime_secs(e.wdate, e.wtime);
@@ -1144,24 +1065,6 @@ pub fn lookup(mount: u8, dir: u64, name: &[u8]) -> Result<EntryInfo, Error> {
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let ino = fs.lookup_child(dir as u32, name).map_err(Error::from)?;
-                let st = fs.stat(ino).map_err(Error::from)?;
-                let mut info = EntryInfo {
-                    id: ino as u64,
-                    name: [0; NAME_BUF],
-                    name_len: name.len() as u16,
-                    is_dir: st.mode & ferrumfs::S_IFMT == ferrumfs::S_IFDIR,
-                    size: st.size as u64,
-                    mtime: st.mtime,
-                    mode: st.mode,
-                    uid: st.uid,
-                    gid: st.gid,
-                };
-                let n = name.len().min(NAME_BUF);
-                info.name[..n].copy_from_slice(&name[..n]);
-                Ok(info)
-            }
             FsImpl::Fat(fs) => {
                 let e = fs.lookup(from_fat_id(dir), name).map_err(Error::from)?;
                 Ok(fill_entry_fat(&e))
@@ -1196,12 +1099,6 @@ pub fn read_at(mount: u8, id: u64, offset: u64, out: &mut [u8]) -> Result<usize,
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                if offset > u32::MAX as u64 {
-                    return Ok(0);
-                }
-                fs.read_at(id as u32, offset as u32, out).map_err(Error::from)
-            }
             FsImpl::Fat(fs) => {
                 if offset > u32::MAX as u64 {
                     return Ok(0);
@@ -1224,13 +1121,6 @@ pub fn read_link(mount: u8, id: u64, out: &mut [u8]) -> Result<usize, Error> {
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let st = fs.stat(id as u32).map_err(Error::from)?;
-                if st.mode & ferrumfs::S_IFMT != ferrumfs::S_IFLNK {
-                    return Err(Error::Invalid);
-                }
-                fs.read_at(id as u32, 0, out).map_err(Error::from)
-            }
             FsImpl::Ffs2(fs) => {
                 let st = fs.stat(id)?;
                 if st.mode & 0o170000 != 0o120000 {
@@ -1255,11 +1145,6 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                fs.set_time(crate::rtc::unix_seconds());
-                fs.write_file(id as u32, data).map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-            }
             FsImpl::Fat(fs) => {
                 fs.write_file(from_fat_id(id), data).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
@@ -1274,8 +1159,8 @@ pub fn write_file(mount: u8, id: u64, data: &[u8]) -> Result<(), Error> {
     }
 }
 
-/// True when the mount has a native partial-write primitive.  FerrumFS1 and
-/// FAT32 do not; the VFS falls back to read-modify-replace there.
+/// True when the mount has a native partial-write primitive.  FFS2 does;
+/// FAT32 does not, so the VFS falls back to read-modify-replace there.
 pub fn supports_write_at(mount: u8) -> bool {
     let _g = MOUNT_LOCK.lock();
     unsafe {
@@ -1417,18 +1302,6 @@ pub fn create_entry(
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
-                fs.set_time(crate::rtc::unix_seconds());
-                let ino = if is_dir {
-                    fs.mkdir(parent as u32, name).map_err(Error::from)?
-                } else {
-                    fs.create_file(parent as u32, name).map_err(Error::from)?
-                };
-                fs.set_meta(ino, mode, uid, gid).map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-                Ok(ino as u64)
-            }
             FsImpl::Fat(fs) => {
                 // FAT32 has no on-disk owner/mode fields.  The VFS node keeps
                 // the requested metadata for the lifetime of the mount and
@@ -1469,15 +1342,6 @@ pub fn create_symlink(
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
-                let target = core::str::from_utf8(target).map_err(|_| Error::InvalidName)?;
-                fs.set_time(crate::rtc::unix_seconds());
-                let ino = fs.create_symlink(parent as u32, name, target).map_err(Error::from)?;
-                fs.set_meta(ino, mode, uid, gid).map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-                Ok(ino as u64)
-            }
             FsImpl::Ffs2(fs) => fs.symlink_entry(parent, name, target, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
@@ -1502,12 +1366,6 @@ pub fn hard_link(
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let d = core::str::from_utf8(dst_name).map_err(|_| Error::InvalidName)?;
-                fs.link(dst_parent as u32, d, src_id as u32).map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-                Ok(())
-            }
             FsImpl::Ffs2(fs) => fs.link_inode(dst_parent, dst_name, src_id),
             FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
@@ -1528,10 +1386,6 @@ pub fn set_meta(mount: u8, id: u64, mode: u16, uid: u32, gid: u32) -> Result<(),
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                fs.set_time(crate::rtc::unix_seconds());
-                fs.set_meta(id as u32, mode, uid, gid).map_err(Error::from)
-            }
             FsImpl::Ffs2(fs) => fs.set_meta(id, mode as u32, uid, gid),
             FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
@@ -1560,7 +1414,7 @@ pub fn xattr_get(
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_get(id, namespace, name, out),
-            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1600,7 +1454,7 @@ where
                 }
                 Ok(n)
             }
-            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1628,7 +1482,7 @@ pub fn xattr_set(
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_set(id, namespace, name, value, flags),
-            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1647,7 +1501,7 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
         }
         match &mut m.fs {
             FsImpl::Ffs2(fs) => fs.xattr_remove(id, namespace, name),
-            FsImpl::Ferrum(_) | FsImpl::Fat(_) => Err(Error::Unsupported),
+            FsImpl::Fat(_) => Err(Error::Unsupported),
             FsImpl::None => Err(Error::NotMounted),
         }
     }
@@ -1658,7 +1512,6 @@ pub fn xattr_remove(mount: u8, id: u64, full_name: &[u8]) -> Result<(), Error> {
 /// that cannot persist a field still accept the call and document the lossy
 /// mapping in [`stat`]:
 ///
-/// * FerrumFS1 stores only mtime; atime updates are dropped.
 /// * FFS2 stores all three (plus btime, which POSIX `utimensat` cannot set);
 ///   the change is one COW metadata transaction.
 /// * FAT32 stores only the DOS write time, at two-second UTC resolution.
@@ -1679,15 +1532,6 @@ pub fn set_times(
         }
         let now = crate::rtc::unix_seconds();
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                if let Some(secs) = mtime.resolve(now) {
-                    fs.set_time(now);
-                    fs.set_mtime(id as u32, secs).map_err(Error::from)?;
-                    fs.sync().map_err(Error::from)?;
-                }
-                // atime is not representable on FerrumFS1 and is ignored.
-                Ok(())
-            }
             FsImpl::Ffs2(fs) => {
                 let a = atime.resolve(now).map(secs_to_ns);
                 let mt = mtime.resolve(now).map(secs_to_ns);
@@ -1717,12 +1561,6 @@ pub fn remove_entry(mount: u8, parent: u64, name: &[u8]) -> Result<(), Error> {
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let name = core::str::from_utf8(name).map_err(|_| Error::InvalidName)?;
-                fs.set_time(crate::rtc::unix_seconds());
-                fs.unlink(parent as u32, name).map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-            }
             FsImpl::Fat(fs) => {
                 fs.unlink(from_fat_id(parent), name).map_err(Error::from)?;
                 fs.sync().map_err(Error::from)?;
@@ -1751,14 +1589,6 @@ pub fn rename(
             return Err(Error::ReadOnly);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                let s = core::str::from_utf8(src_name).map_err(|_| Error::InvalidName)?;
-                let d = core::str::from_utf8(dst_name).map_err(|_| Error::InvalidName)?;
-                fs.set_time(crate::rtc::unix_seconds());
-                fs.rename(src_parent as u32, s, dst_parent as u32, d)
-                    .map_err(Error::from)?;
-                fs.sync().map_err(Error::from)?;
-            }
             FsImpl::Fat(fs) => {
                 fs.rename(
                     from_fat_id(src_parent),
@@ -1789,29 +1619,6 @@ where
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => {
-                fs.list(dir as u32, |e| {
-                    if e.name == b"." || e.name == b".." {
-                        return;
-                    }
-                    let mut info = EntryInfo {
-                        id: e.ino as u64,
-                        name: [0; NAME_BUF],
-                        name_len: e.name.len().min(NAME_BUF) as u16,
-                        is_dir: e.file_type == ferrumfs::FT_DIR,
-                        size: 0,
-                        mtime: 0,
-                        // A listing carries the entry type but no metadata.
-                        mode: entry_type_mode(e.file_type),
-                        uid: 0,
-                        gid: 0,
-                    };
-                    let n = info.name_len as usize;
-                    info.name[..n].copy_from_slice(&e.name[..n]);
-                    cb(&info);
-                })
-                .map_err(Error::from)
-            }
             FsImpl::Fat(fs) => {
                 fs.list(from_fat_id(dir), |e| {
                     if e.name_bytes() == b"." || e.name_bytes() == b".." {
@@ -1857,7 +1664,6 @@ pub fn dir_is_empty(mount: u8, dir: u64) -> Result<bool, Error> {
             return Err(Error::NotMounted);
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => fs.is_empty_dir(dir as u32).map_err(Error::from),
             FsImpl::Fat(fs) => fs.dir_is_empty(from_fat_id(dir)).map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.dir_is_empty(dir),
             FsImpl::None => Err(Error::NotMounted),
@@ -1876,7 +1682,6 @@ pub fn sync(mount: u8) -> Result<(), Error> {
             return Ok(());
         }
         match &mut m.fs {
-            FsImpl::Ferrum(fs) => fs.sync().map_err(Error::from),
             FsImpl::Fat(fs) => fs.sync().map_err(Error::from),
             FsImpl::Ffs2(fs) => fs.sync(),
             FsImpl::None => Err(Error::NotMounted),
@@ -1889,7 +1694,6 @@ pub fn free_inodes(mount: u8) -> Option<(u32, u32)> {
     unsafe {
         let m = mnt_get(mount as usize).filter(|m| m.used)?;
         match &m.fs {
-            FsImpl::Ferrum(fs) => Some((fs.free_inodes(), fs.inode_count())),
             _ => None,
         }
     }

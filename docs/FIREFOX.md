@@ -17,6 +17,12 @@ executes the pinned Mozilla ELF files through FerrumOS's own `syscall` entry,
 `ld.so`, shared-object loader, file-backed VM, threads and process layer. QEMU
 TCG is only the test machine (this host has no `/dev/kvm`).
 
+**Historical note:** rows and paths labelled `ATA/FFS1` record runs on the
+retired FerrumFS1 image format.  FerrumFS1 has been removed from this tree;
+FFS2 is the only data-partition format, and current images/tests use
+`build/ffs2.img` or a freshly generated FFS2 partition.  Those rows are kept
+as dated evidence, not as a supported configuration.
+
 Measured on branch `browser3`, rebased from main `70a0e539`; the Firefox
 harness commit `7fe27aa4` is cherry-picked. Host: Ubuntu 24.04 x86_64,
 QEMU 8.2.2, 2048 MiB guest, BIOS and UEFI sequential under TCG.

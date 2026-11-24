@@ -34,7 +34,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 C_SRC = os.path.join(ROOT, "tests", "perf", "linux_abi_bench.c")
 PROMPT = rb"ferrum:/# "
@@ -121,7 +121,7 @@ def build_all(no_build: bool) -> str:
 
 
 def make_disk(hostfs: str, work: str, kernel: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
 
     linux_bin = os.path.join(work, "abi-bench-linux")
@@ -134,8 +134,8 @@ def make_disk(hostfs: str, work: str, kernel: str) -> str:
     with open(dat, "wb") as f:
         f.write(bytes((i * 7 + 3) & 0xFF for i in range(1024 * 1024)))
 
-    # NOTE: the FerrumFS root is mounted at VFS /disk, and hostfs takes
-    # paths relative to the FerrumFS root.  So hostfs guest "/abibench.tmp"
+    # NOTE: the FFS2 root is mounted at VFS /disk, and hostfs takes
+    # paths relative to the FFS2 root.  So hostfs guest "/abibench.tmp"
     # is guest VFS "/disk/abibench.tmp".
     for host, guest in (
         (linux_bin, "/bin/abi-bench-linux"),
@@ -324,7 +324,7 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
         md.append(f"| {name} | {s['median_cycles_per_op']:.1f} | "
                   f"{s['min_cycles_per_op']:.1f}..{s['max_cycles_per_op']:.1f} |")
     md.append("")
-    md.append("The `/disk` rows include FerrumFS + ATA PIO latency (one "
+    md.append("The `/disk` rows include FFS2 + ATA PIO latency (one "
               "write_file sync costs tens of ms under TCG) and are not "
               "ABI-dominated; `/tmp` rows are heap-backed.  The native "
               "write is path-based SYS_WRITE_FILE because the native ABI has "

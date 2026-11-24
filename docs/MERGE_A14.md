@@ -1,5 +1,9 @@
 # A14 filesystem merge: conflict log and evidence
 
+**Historical note:** this merge log predates the removal of the FerrumFS1
+format.  FerrumFS1 references below are archived history; FFS2 is now the only
+on-disk data format.
+
 Source: `/tmp/ferrum-a14` (tested mount table, FAT32, block layer, ATA/AHCI/NVMe
 adapters, syscalls 39-41, shell commands and tests).
 Target: `/tmp/ferrum-a29`, a copy of main with A12 native Boa, A16/A28 FFS2 host

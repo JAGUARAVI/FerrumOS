@@ -1,6 +1,9 @@
 Firefox 160.0.1 on FerrumOS — evidence for 2026-11-23
 ====================================================
 
+Historical evidence: FerrumFS1 runs below predate the format removal.  The
+current image is FFS2; these results are kept as dated logs.
+
 Host: Ubuntu 24.04 x86_64, QEMU 8.2.2 (TCG; /dev/kvm absent), 2048 MiB guest.
 Tree: branch firefox, base main d6b271c0, final measurements on main 1f20415e.
 Bundle: pinned Firefox 160.0.1, tarball 90,943,956 bytes,

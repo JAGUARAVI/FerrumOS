@@ -151,7 +151,7 @@ touch.
 * `MAP_SHARED` writable maps that page writable and marks the entry dirty.
   Writes are immediately visible to every mapping of the same page.  `msync`
   and `munmap` write dirty pages back through the mount's native partial-write
-  path; FerrumFS1/FAT32 use a bounded (8 MiB) whole-file read-modify-replace
+  path; FAT32 uses a bounded (8 MiB) whole-file read-modify-replace
   fallback.  `msync` reports an I/O error, `munmap`/teardown cannot (Linux
   `munmap` cannot fail), so the latter only increments `write_errors`.
 * `mprotect` never makes a private cache page writable in place: it sets
@@ -208,9 +208,9 @@ Coherency limits (honest):
   so this is bounded by the mapping working set; a future writeback thread is
   required for dirty-page reclaim.
 * The shared-write/`msync` probe runs on FFS2 only (one 4 KiB page, two
-  views).  The FerrumFS1/FAT32 whole-file read-modify-replace fallback is
-  implemented but not exercised by the gate; large dirty shared ranges and
-  writeback failure injection are not tested.
+  views) and covers the native partial-write path.  The FAT32 whole-file
+  read-modify-replace fallback is implemented but not exercised by the gate;
+  large dirty shared ranges and writeback failure injection are not tested.
 * No `rmap`, swap, `userfaultfd`, THP/huge cache pages, `MADV_REMOVE`,
   per-mount/cgroup cache limits, page-cache readahead tuning, or
   `posix_fadvise` are implemented.

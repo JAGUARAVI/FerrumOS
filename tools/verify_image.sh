@@ -6,13 +6,13 @@
 # Checks:
 #   * image size is a whole number of MiB, at least 8
 #   * MBR signature 0x55AA at offset 510
-#   * exactly one bootable ESP (type 0xEF) and optionally one data
-#     partition (type 0x99, FerrumFS2 or FerrumFS1) with in-image
-#     non-overlapping extents and a recognised superblock magic
+#   * exactly one bootable ESP (type 0xEF) and optionally one FFS2 data
+#     partition (type 0x99) with in-image non-overlapping extents and a
+#     recognised FerrumFS2 superblock magic
 #   * the FAT32 ESP superblock at the discovered ESP LBA
 #     (with mtools: /EFI/BOOT/BOOTX64.EFI and /kernel.bin, sizes match)
 #   * the stage2 header declares "KERN", load address 0x1000000, and a
-#     kernel extent that fits and does not overlap ESP/FerrumFS
+#     kernel extent that fits and does not overlap ESP/FFS2
 #   * the kernel bytes at the declared LBA match kernel.bin (when given)
 #
 # Exit status: 0 all checks pass, 1 a check failed, 2 usage error.
@@ -55,7 +55,7 @@ else
 fi
 
 # Decode all four primary entries once.  mkdisk/fix_layout may place the
-# ESP at 2048 or a later 1 MiB boundary, and FerrumFS after it.
+# ESP at 2048 or a later 1 MiB boundary, and FFS2 after it.
 parts=$(python3 - "$img" <<'PY'
 import struct, sys
 with open(sys.argv[1], "rb") as f:
@@ -117,19 +117,18 @@ else
     bad "ESP extent is invalid"
 fi
 if [ "$fs_count" -gt 1 ]; then
-    bad "found $fs_count FerrumFS partitions, expected at most one"
+    bad "found $fs_count FFS2 partitions, expected at most one"
 elif [ "$fs_count" -eq 1 ]; then
     if [ "$esp_lba" -lt $((fs_lba + fs_len)) ] \
        && [ $((esp_lba + esp_len)) -gt "$fs_lba" ]; then
-        bad "ESP overlaps FerrumFS at LBA $fs_lba"
+        bad "ESP overlaps FFS2 at LBA $fs_lba"
     else
-        ok "FerrumFS at LBA $fs_lba +$fs_len does not overlap the ESP"
+        ok "FFS2 at LBA $fs_lba +$fs_len does not overlap the ESP"
     fi
     fs_magic=$(od -An -tx1 -j$((fs_lba * 512)) -N8 "$img" | tr -d ' \n')
     case "$fs_magic" in
         464653320d0a0000) ok "FerrumFS2 superblock magic at LBA $fs_lba" ;;
-        4645525246533031) ok "FerrumFS1 superblock magic at LBA $fs_lba" ;;
-        *) bad "data partition magic is $fs_magic, expected FFS2/FerrumFS1" ;;
+        *) bad "data partition magic is $fs_magic, expected FFS2" ;;
     esac
 fi
 
@@ -168,9 +167,9 @@ else
 fi
 if [ "$fs_count" -eq 1 ] \
    && [ "$klba" -lt $((fs_lba + fs_len)) ] && [ "$kend" -gt "$fs_lba" ]; then
-    bad "kernel overlaps FerrumFS"
+    bad "kernel overlaps FFS2"
 else
-    ok "kernel does not overlap FerrumFS"
+    ok "kernel does not overlap FFS2"
 fi
 
 if [ -n "$kernel" ] && [ -f "$kernel" ]; then

@@ -2,10 +2,13 @@
 name = "hostfs"
 version = "0.1.0"
 edition = "2021"
-description = "Host-side tests for the FerrumFS core (kernel/src/ferrumfs.rs)"
+description = "Host-side FerrumFS2 image injection/extraction tool for the test harness"
 
 [[bin]]
 name = "hostfs"
 path = "src/main.rs"
 
 [dependencies]
+ffs2-core = { path = "../ffs2/core", features = ["std"] }
+ffs2-writer = { path = "../ffs2/writer" }
+ffs2-fsck = { path = "../ffs2/fsck" }

@@ -3020,7 +3020,7 @@ unsafe fn sys_mounts(ptr: u64, max: usize) -> i64 {
         out[n].source[..sl].copy_from_slice(&src[..sl]);
         out[n].kind = match s.kind {
             crate::mount::FsKind::Mem => 0,
-            crate::mount::FsKind::FerrumFs => 1,
+            // 1 is reserved: a retired filesystem kind, never reused.
             crate::mount::FsKind::Fat32 => 2,
             crate::mount::FsKind::FerrumFs2 => 3,
             crate::mount::FsKind::Devtmpfs => 4,

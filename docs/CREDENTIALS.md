@@ -52,13 +52,11 @@ plus numeric `uid`/`gid`.  Type comes from the node's directory flag.
 
 ### Persistence decision
 
-**FerrumFS1**: `mode` already existed in the 128-byte inode.  `uid` and `gid`
-are stored in the previously reserved tail at offsets `0x4c` and `0x50`.
-Old images have zero there, which is exactly root ownership, and older kernels
-ignore the fields, so the format version is unchanged.  `chmod`/`chown`
-rewrite the inode and call `sync`; the value survives reboot.  `hostfs --put`
-now preserves the host file's permission bits so injected ELF images are
-executable.
+**FFS2**: `mode`, `uid` and `gid` are stored in the A28 inode codec.  A
+`chmod`/`chown` rewrites the inode through one COW metadata transaction, so
+the value survives reboot and snapshots retain the metadata.  FAT32 cannot
+persist metadata.  `hostfs --put` preserves the host file's permission bits
+so injected ELF images are executable.
 
 **FFS2**: the A28 inode codec already stores 32-bit `mode`, `uid` and `gid`.
 The kernel writer exposes `set_meta`, commits it in the next COW transaction,
@@ -110,7 +108,7 @@ values.  The shell gained `chmod <octal> <path>` and
   uid/gid getters and setters, saved-id rules, groups, umask, chmod/fchmod/
   fchmodat, chown/fchown/fchownat/lchown, owner/other read/write/execute
   denial, directory search denial, root read bypass but execute denial,
-  sticky `/tmp`, and FerrumFS1 `/disk` metadata.  It prints `PERM-OK` and is
+  sticky `/tmp`, and FFS2 `/disk` metadata.  It prints `PERM-OK` and is
   wired into `tests/linux/abi_test.py`.
 * `tests/fs/ffs2_rw_test.py` adds a `chmod`/`chown` scenario and checks the
   guest `stat` output and host write-back/fsck.

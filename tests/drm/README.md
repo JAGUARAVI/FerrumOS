@@ -5,7 +5,7 @@ make test-drm
 ```
 
 `drm_probe.c` is a static glibc Linux binary using raw DRM UAPI ioctls and no
-libdrm.  `drm_test.py` injects it into a copy of the FerrumFS image and boots:
+libdrm.  `drm_test.py` injects it into a copy of the FFS2 image and boots:
 
 1. q35 + `-vga none -device virtio-gpu-pci`: require `/dev/dri/card0`,
    validate VERSION/GET_CAP/resources/connector/CRTC/encoder, create a

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Native-ABI Wayland compositor gate (BIOS, q35, virtio-gpu, QMP).
 
-Boots a disposable FerrumFS image with two freestanding native ELFs:
+Boots a disposable FFS2 image with two freestanding native ELFs:
 
   * `/bin/wayland-native`  -- the `user/wayland/` G6 core built with
     `#![no_std]` + `alloc`, using only `int 0x80`/native syscall:
@@ -46,7 +46,7 @@ import wayland_test as w  # noqa: E402
 import libwayland_test as lw  # noqa: E402
 
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -66,7 +66,7 @@ def make_disk(work: str) -> str:
                  LIB_CLIENT, DATA_CLIENT):
         if not os.path.exists(path):
             fail(f"missing build artifact {path}; run make test-wayland-native after make")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = w.build_hostfs()
 

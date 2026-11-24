@@ -73,7 +73,7 @@ client of the native compositor, not a framebuffer mock.*
   GDT/IDT/TSS, LAPIC/APIC timers and IPIs in SMP mode, 8259 PIC + PIT on one CPU.
 * Runs **ring-3 ELF programs** loaded from an embedded initrd, with system
   calls over `int 0x80`, a per-process address space, `brk`/`mmap` and pipes.
-* Mounts a **persistent FerrumFS** over ATA PIO at `/disk`; files written there
+* Mounts a **persistent FFS2** over ATA PIO at `/disk`; files written there
   survive reboot (`make test-fs`). ATA, PCI, e1000, PS/2 and the framebuffer
   drivers are all Rust.
 * Has a working **IPv4 stack**: ARP, ICMP, UDP, DNS A, TCP client and socket
@@ -191,12 +191,12 @@ sync
 | Wayland compositor/client | working — native AF_UNIX/SCM_RIGHTS/memfd/mmap_fd/DRM/evdev compositor, Rust wire client, real libwayland-client; no GBM/EGL/dmabuf/layer-shell/clipboard/X11 |
 | Graphical browser (native DOM/HTML/CSS/JS, file://, HTTP/1.1, HTTPS, HTTP/2) | working — `run /bin/browser`; own DOM arena, forgiving HTML/CSS flex engine and Rust JS (closures/prototypes/timers/events); rustls/WebPKI HTTPS; native HTTP/2/HPACK with ALPN fallback; `test-browser-native`, `test-browser-tls`, `test-browser-http2` |
 | SMP | M1 working — xAPIC AP bring-up (up to 4 APs), per-CPU GDT/TSS/LAPIC/idle, global run queue, IPI/TLB shootdown, `-smp 1/4` BIOS+UEFI tested; ring-3 BSP-pinned |
-| Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk` by default, >256 MiB files, COW snapshots; FerrumFS1/FAT32 also mount |
-| Symlinks / hard links | working — memfs, FerrumFS1 and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
+| Disk driver / persistent storage | working — Rust ATA/AHCI/NVMe + FFS2 `/disk`, >256 MiB files, COW snapshots; FAT32 also mounts |
+| Symlinks / hard links | working — memfs and FFS2; FAT32 returns `EOPNOTSUPP`; Linux `symlink*`/`readlink*`/`link*`/`lstat`/`statx` and shell `ln`/`readlink`/`ls -l` ([docs/LINKS.md](docs/LINKS.md)) |
 | FerrumFS2 mount + COW write (M1) | working — read-only and read-write mounts on ATA/AHCI/NVMe; write/truncate/create/mkdir/rename/unlink/rmdir/symlink/link with crash-tested COW metadata ([docs/FFS2_KERNEL.md](docs/FFS2_KERNEL.md)) |
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
-| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 SLAAC/NDP, router ping and external TCP over QEMU user-net; no DHCPv6/RDNSS/fragmentation/MLD |
-| USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FerrumFS/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
+| Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 `::1` ICMPv6/UDP/TCP + Linux `AF_INET6` loopback, no external IPv6 |
+| USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
 | Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet (gfxtest spawn EOPNOTSUPP, storage completion, no guest NSS open); Zen not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
@@ -256,7 +256,7 @@ kernel/               no_std Rust kernel (x86_64-unknown-none, static @ 0x100000
   src/syscall.rs      the syscall table
   src/elf.rs user.rs  address spaces and ELF loading
   src/vfs.rs pipe.rs  filesystem and IPC
-  src/ferrumfs.rs ata.rs diskfs.rs   persistent filesystem
+  src/ffs2.rs ffs2_rw/ ata.rs diskfs.rs  persistent FFS2 filesystem
   src/e1000.rs net.rs pci.rs         networking
   src/linux.rs linux_abi/            native Linux ABI layer
   src/console.rs font.rs serial.rs keyboard.rs mouse.rs input.rs
@@ -316,7 +316,7 @@ make test-smp          # MADT/AP bring-up, -smp 1/4 BIOS+UEFI, IPIs/TLB
 make test-selftest     # harness only, mock guest, no QEMU
 make test-bios         # build/test-bios.log + build/test-bios.ppm
 make test-uefi         # build/test-uefi.log + build/test-uefi.ppm
-make test-fs           # FerrumFS write -> reboot -> read (BIOS/IDE)
+make test-fs           # FFS2 write -> reboot -> read (BIOS/IDE)
 make test-4kn          # 4Kn GPT/MBR + 4K-BPB FAT32 + 4K-block FFS2 (q35 NVMe)
 make test-net          # e1000 + ping + HTTP + DNS over a serial socket (TCG)
 make test-linux        # fixture + static/dynamic/PIE glibc + ld.so (TCG)
@@ -331,7 +331,7 @@ python3 tests/ahci/ahci_test.py  # AHCI SATA read/write + host verification
 
 `make test-linux` additionally needs `gcc` with static and dynamic libc
 development files; it builds the glibc probes on the host and injects them,
-`ld-linux-x86-64.so.2` and `libc.so.6` into a temporary FerrumFS image. The
+`ld-linux-x86-64.so.2` and `libc.so.6` into a temporary FFS2 image. The
 freestanding fixture is built by the kernel target itself.
 
 
@@ -347,9 +347,9 @@ host has no `/dev/kvm`):
 
 | Suite | Result |
 |-------|--------|
-| BIOS (`ferrum-bios.img`) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
-| UEFI (`ferrum-uefi.img`, OVMF) | 34 passed, 0 failed, 0 skipped — RESULT: PASS |
-| FerrumFS persistence (`make test-fs`) | PASS 8 MiB double-indirect file, reboot, hostfs sha256 |
+| BIOS (`ferrum-bios.img`) | 36 passed, 0 failed, 0 skipped — RESULT: PASS |
+| UEFI (`ferrum-uefi.img`, OVMF) | 36 passed, 0 failed, 0 skipped — RESULT: PASS |
+| FFS2 persistence (`make test-ffs2`) | PASS read-write COW, crash matrix, snapshots, host-write-back |
 | NVMe (`tests/nvme/nvme_test.py`) | PASS info/selftest/write, 64-bit LBA, no-device boot |
 | AHCI SATA (`tests/ahci/ahci_test.py`) | PASS IDENTIFY/read/write, host-side LBA 2 verification |
 | Network (`make test-net`) | PASS ping, HTTP `FERUM-NET-OK`, DNS A |
@@ -461,10 +461,10 @@ These are real and verified against the code; do not assume otherwise.
   `/disk`. FerrumFS2 uses 4 KiB blocks, `u64` file sizes and extents; the VFS
   no longer imposes a 256 MiB per-file cap, so a file is bounded by free space
   and the bounded writer metadata caps. `make test-largefile` writes and
-  verifies a 300 MiB file plus a snapshot. `build/ferrumfs.img` remains a
-  384 MiB FerrumFS1 fixture (256 MiB per-file ceiling, 4096 inodes) for
-  explicit FerrumFS1/hostfs tests. The VFS holds 1024 nodes. FerrumFS has no
-  journal; FFS2 crash safety is COW metadata plus the superblock ring.
+  verifies a 300 MiB file plus a snapshot. `build/ffs2.img` is the
+  deterministic 384 MiB host-generated FFS2 image used by `hostfs` and the
+  tests. The VFS holds 1024 nodes. FFS2 has no journal; crash safety is COW
+  metadata plus the superblock ring.
   The initrd remains read-only; `/tmp` is still in memory.
   The next-generation design is [docs/FERRUMFS2_DESIGN.md](docs/FERRUMFS2_DESIGN.md):
   checksummed COW metadata, extents, inline files, snapshots/reflink,

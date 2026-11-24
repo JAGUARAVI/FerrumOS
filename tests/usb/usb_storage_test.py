@@ -20,7 +20,7 @@ Six boot shapes are checked:
   2. GPT-partitioned USB disk (``mount usb0:1 /mnt``);
   3. a 4 KiB-logical-sector device, which must be rejected with a clear
      message and must not appear as a block device.
-  4. a raw FerrumFS image mounted through ``usb0``; the guest write is
+  4. a raw FFS2 image mounted through ``usb0``; the guest write is
      extracted with hostfs afterwards.
   5. a raw read-only FFS2 image mounted through ``usb0`` and cross-checked
      with the host FFS2 reader.
@@ -522,38 +522,38 @@ def test_big(args, workdir: str, fat: str, transcript: list[str],
     return after
 
 
-def test_ferrumfs(args, workdir: str, transcript: list[str],
-                  failures: list[str]) -> str:
-    """Mount a raw FerrumFS image through the USB block path and prove a
-    guest write with the hostfs tool (which embeds the kernel FerrumFS code)."""
-    fs = os.path.join(workdir, "ferrumfs-usb.img")
+def test_usb_rw(args, workdir: str, transcript: list[str],
+                failures: list[str]) -> str:
+    """Mount a raw FFS2 image read-write through the USB block path and
+    prove a guest write with the hostfs tool (the FFS2 offline editor)."""
+    fs = os.path.join(workdir, "ffs2-usb-rw.img")
     shutil.copyfile(args.fs_image, fs)
-    q = boot_with(args.image, workdir, "ferrumfs", fs, 0, args.boot_timeout, transcript)
+    q = boot_with(args.image, workdir, "usb-rw", fs, 0, args.boot_timeout, transcript)
     try:
         assert q.serial is not None
         s = q.serial
         cmd_ok(s, "blk", ["usb0", "usb0:0"], failures, transcript)
         cmd_ok(s, "mkdir /mnt", ["mkdir:"], failures, transcript)
-        cmd_ok(s, "mount ferrumfs usb0 /mnt", ["mount:", "ferrumfs"], failures, transcript)
+        cmd_ok(s, "mount ffs2 usb0 /mnt", ["mount:", "ferrumfs2"], failures, transcript)
         out = cmd_ok(s, "stat /mnt/bin/js", ["type=file"], failures, transcript)
         if not re.search(r"size=3\d{6}\b", out):
-            failures.append("ferrumfs: /bin/js size not reported by stat")
-        cmd_ok(s, "write /mnt/USBFS.TXT ferrumfs-usb-ok", ["write:"], failures, transcript)
-        cmd_ok(s, "cat /mnt/USBFS.TXT", ["ferrumfs-usb-ok"], failures, transcript)
+            failures.append("usb-rw: /bin/js size not reported by stat")
+        cmd_ok(s, "write /mnt/USBFS.TXT ffs2-usb-ok", ["write:"], failures, transcript)
+        cmd_ok(s, "cat /mnt/USBFS.TXT", ["ffs2-usb-ok"], failures, transcript)
         q.shutdown()
     finally:
         q.__exit__(None, None, None)
     out = os.path.join(workdir, "USBFS.TXT")
     got = run([args.hostfs, "--image", fs, "--get", "/USBFS.TXT", out])
-    transcript.append(f"\n### ferrumfs: hostfs --get rc={got.returncode}\n{got.stdout}{got.stderr}")
+    transcript.append(f"\n### usb-rw: hostfs --get rc={got.returncode}\n{got.stdout}{got.stderr}")
     if got.returncode != 0:
-        failures.append(f"ferrumfs: hostfs --get failed: {got.stderr}")
+        failures.append(f"usb-rw: hostfs --get failed: {got.stderr}")
     else:
         with open(out, "rb") as f:
             data = f.read()
-        transcript.append(f"### ferrumfs: extracted {data!r}")
-        if data != b"ferrumfs-usb-ok\n":
-            failures.append(f"ferrumfs: hostfs content mismatch: {data!r}")
+        transcript.append(f"### usb-rw: extracted {data!r}")
+        if data != b"ffs2-usb-ok\n":
+            failures.append(f"usb-rw: hostfs content mismatch: {data!r}")
     return fs
 
 
@@ -659,8 +659,8 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--image", default=os.path.join(ROOT, "build", "ferrum-bios.img"))
     parser.add_argument("--log", default=None)
-    parser.add_argument("--fs-image", default=os.path.join(ROOT, "build", "ferrumfs.img"),
-                        help="raw FerrumFS image attached as a second USB disk")
+    parser.add_argument("--fs-image", default=os.path.join(ROOT, "build", "ffs2.img"),
+                        help="raw FFS2 image attached as a second USB disk")
     parser.add_argument("--hostfs", default=os.path.join(ROOT, "hostfs", "target",
                                                          "release", "hostfs"))
     parser.add_argument("--ffs2-mkfs", default=os.path.join(ROOT, "ffs2", "target",
@@ -673,8 +673,8 @@ def main(argv=None) -> int:
     parser.add_argument("--skip-4k", action="store_true", help="skip the 4Kn rejection boot")
     parser.add_argument("--skip-big", action="store_true",
                         help="skip the >2 TiB READ(16)/CAPACITY(16) boot")
-    parser.add_argument("--skip-ferrumfs", action="store_true",
-                        help="skip the raw FerrumFS over USB boot")
+    parser.add_argument("--skip-usb-rw", action="store_true",
+                        help="skip the read-write FFS2 over USB boot")
     parser.add_argument("--skip-ffs2", action="store_true",
                         help="skip the read-only FFS2 over USB boot")
     parser.add_argument("--keep", action="store_true", help="keep the temporary workdir")
@@ -720,13 +720,13 @@ def main(argv=None) -> int:
             test_4k(args, workdir, fat, transcript, failures)
             print("usb_storage_test: 4Kn rejection boot finished")
 
-        if not args.skip_ferrumfs:
+        if not args.skip_usb_rw:
             if not os.path.exists(args.fs_image):
-                raise TestError(f"FerrumFS image not found: {args.fs_image}")
+                raise TestError(f"FFS2 image not found: {args.fs_image}")
             if not os.path.exists(args.hostfs):
                 raise TestError(f"hostfs binary not found: {args.hostfs}")
-            test_ferrumfs(args, workdir, transcript, failures)
-            print("usb_storage_test: FerrumFS over USB boot finished")
+            test_usb_rw(args, workdir, transcript, failures)
+            print("usb_storage_test: read-write FFS2 over USB boot finished")
 
         if not args.skip_ffs2:
             for tool in (args.ffs2_mkfs, args.ffs2_write, args.ffs2_read):
@@ -772,8 +772,8 @@ def main(argv=None) -> int:
     print("  PASS FAT32 whole-disk mount, 8.3 + LFN reads, file/dir writes")
     print("  PASS usb reset (BOT reset + xHCI endpoint recovery), read after reset")
     print("  PASS GPT usb0:1 mount, read/write, fsck.vfat clean")
-    if not args.skip_ferrumfs:
-        print("  PASS raw FerrumFS usb0 mount, stat/read/write, hostfs extraction")
+    if not args.skip_usb_rw:
+        print("  PASS read-write FFS2 usb0 mount, stat/read/write, hostfs extraction")
     if not args.skip_ffs2:
         print("  PASS read-only FFS2 usb0 mount and host-reader cross-check")
     if not args.skip_4k:

@@ -12,6 +12,6 @@ the native userland.
   (MIT).
 
 The test links against the host `libwayland-client.so.0` and injects that
-runtime library plus libffi into the FerrumFS test image. It proves the G6
+runtime library plus libffi into the FFS2 test image. It proves the G6
 compositor against the standard client library; it does not claim Weston,
 Sway, GTK, Hyprland or arbitrary toolkit compatibility.

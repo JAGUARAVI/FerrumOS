@@ -1,6 +1,9 @@
 Firefox 160.0.1 NSS/profile proof — browser3, 2026-11-23
 =======================================================
 
+Historical evidence: FerrumFS1 references below predate the
+format removal; current images are FFS2.
+
 Host: Ubuntu 24.04 x86_64, NSS 3.98 (`certutil`/`modutil`), no /dev/kvm.
 Tree: branch browser3, base main 70a0e539, Firefox harness 7fe27aa4
 cherry-picked.  Bundle: pinned Firefox 160.0.1 (not committed).

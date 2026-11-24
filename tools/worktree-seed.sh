@@ -45,7 +45,7 @@ copy_tree ffs2/target
 copy_tree hostfs/target
 
 if [ "$IMAGES" = 1 ]; then
-    for rel in build/ferrumfs.img build/ferrum-bios.img build/ferrum-uefi.img build/efi-fat.img; do
+    for rel in build/ffs2.img build/ferrum-bios.img build/ferrum-uefi.img build/efi-fat.img; do
         copy_tree "$rel"
     done
     echo "seed: images copied; rebuild if this branch changes the kernel/userland"

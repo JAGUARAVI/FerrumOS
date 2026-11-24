@@ -225,7 +225,9 @@ class Qemu:
     def start(self):
         self.proc = subprocess.Popen(self.cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
-        deadline = time.time() + 30
+        # tools/qemu-slots may hold this guest until another TCG slot frees;
+        # a 30 s socket deadline turns that legitimate wait into a failure.
+        deadline = time.time() + 300
         while time.time() < deadline:
             try:
                 s = socket.socket(socket.AF_UNIX)
@@ -257,9 +259,79 @@ class Qemu:
             self._pump()
         return b""
 
+    def sync(self, quiet: float = 1.0, limit: float = 6.0) -> None:
+        """Drain until the line has been quiet, then drop stale bytes.
+
+        A fixed drain window is not enough under TCG: the previous command's
+        prompt can arrive after it, and then satisfies the *next*
+        read_until(PROMPT) before that command has produced anything (the
+        300 MiB write marker was lost exactly this way).
+        """
+        end = time.time() + limit
+        last_change = time.time()
+        size = len(self.buf)
+        while time.time() < end:
+            self._pump()
+            if len(self.buf) != size:
+                size = len(self.buf)
+                last_change = time.time()
+            elif time.time() - last_change >= quiet:
+                break
+            time.sleep(0.01)
+        self.buf = b""
+
     def send(self, text: str, timeout=120.0):
+        # Clear a prompt left over from the previous command, then drop
+        # everything through the echoed command newline.  Without both steps
+        # a delayed prompt can satisfy read_until(PROMPT) before the command
+        # runs, so the capture is empty even though the command succeeded.
+        self.sync()
         self.ser.sendall(text.encode() + b"\n")
+        end = time.time() + 120.0
+        while time.time() < end:
+            self._pump()
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                self.buf = self.buf[nl + 1:]
+                break
+            time.sleep(0.01)
         return self.read_until(PROMPT, timeout)
+
+    def send_capture(self, text: str, done: str, timeout=120.0):
+        """Send a command and wait for its own completion marker, then prompt.
+
+        A delayed prompt from the previous command can arrive after the
+        quiet-window drain; accepting the first prompt would lose the entire
+        output of a long `linux` child (the 300 MiB write marker was lost
+        this way).  `done` is the child's own exit marker, which is emitted
+        after all of its output.
+        """
+        self.sync()
+        self.ser.sendall(text.encode() + b"\n")
+        end = time.time() + 120.0
+        while time.time() < end:
+            self._pump()
+            nl = self.buf.find(b"\n")
+            if nl >= 0:
+                self.buf = self.buf[nl + 1:]
+                break
+            time.sleep(0.01)
+        end = time.time() + timeout
+        seen = False
+        while time.time() < end:
+            self._pump()
+            if not seen and re.search(done, self.buf):
+                seen = True
+            if seen:
+                m = re.search(PROMPT, self.buf)
+                if m:
+                    out = self.buf[:m.end()]
+                    self.buf = self.buf[m.end():]
+                    return out
+            time.sleep(0.01)
+        out = self.buf
+        self.buf = b""
+        return out
 
     def shutdown(self):
         try:
@@ -325,20 +397,21 @@ def main() -> int:
         q = Qemu(image)
         try:
             q.start()
-            boot = strip(q.read_until(PROMPT, 300))
+            boot = strip(q.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot:
                 failures.append("boot 1 did not mount FerrumFS2 at /disk")
             if PANIC.search(q.transcript):
                 failures.append("panic/exception in boot 1 transcript")
-            before = strip(q.send("ffs2stat /disk", 120))
+            before = strip(q.send("ffs2stat /disk", 300))
             free0 = guest_free(before)
             if free0 is None:
                 failures.append(f"boot 1 ffs2stat unparsed: {before[-300:]}")
             notes.append(f"guest: free before write={free0}")
 
-            write = strip(q.send(
+            write = strip(q.send_capture(
                 f"linux /disk/bin/largefile write /disk/large.bin {SIZE_MB}",
-                timeout=1800))
+                r"linux-dyn: pid \d+ exited \(\d+\)",
+                timeout=14400))
             m = re.search(r"LARGEFILE WRITE ok size=(\d+) fnv=([0-9a-f]{16})", write)
             if not m:
                 failures.append(f"large write produced no marker: {write[-800:]}")
@@ -379,7 +452,7 @@ def main() -> int:
         q2 = Qemu(image)
         try:
             q2.start()
-            boot2 = strip(q2.read_until(PROMPT, 300))
+            boot2 = strip(q2.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot2:
                 failures.append("boot 2 did not mount FerrumFS2")
             stat2 = strip(q2.send("stat /disk/large.bin", 120))
@@ -387,19 +460,22 @@ def main() -> int:
                 failures.append(f"boot 2 lost file size: {stat2[-300:]}")
             else:
                 notes.append(f"guest reboot: stat reports {TOTAL} bytes")
-            snap = strip(q2.send("ffs2snap create /disk big", 900))
+            snap = strip(q2.send_capture("ffs2snap create /disk big",
+                                         r"ffs2snap: created", 1800))
             notes.append("guest: snapshot create output: "
                          + snap[-300:].replace("\n", " | "))
             if "created" not in snap:
                 failures.append(f"snapshot create failed: {snap[-300:]}")
             else:
                 notes.append("guest: snapshot big created")
-            mod = strip(q2.send("linux /disk/bin/largefile modify /disk/large.bin", 600))
+            mod = strip(q2.send_capture(
+                "linux /disk/bin/largefile modify /disk/large.bin",
+                r"linux-dyn: pid \d+ exited \(\d+\)", 1200))
             if "LARGEFILE MODIFY ok" not in mod:
                 failures.append(f"large modify failed: {mod[-400:]}")
             else:
                 notes.append("guest: first 4 KiB overwritten (COW)")
-            after = strip(q2.send("ffs2stat /disk", 120))
+            after = strip(q2.send("ffs2stat /disk", 300))
             free1 = guest_free(after)
             notes.append(f"guest: free after snapshot+COW={free1}")
             q2.shutdown()
@@ -429,20 +505,23 @@ def main() -> int:
         q3 = Qemu(image)
         try:
             q3.start()
-            boot3 = strip(q3.read_until(PROMPT, 300))
+            boot3 = strip(q3.read_until(PROMPT, 600))
             if "FerrumFS2 mounted at /disk" not in boot3:
                 failures.append("boot 3 did not mount FerrumFS2")
-            dsnap = strip(q3.send("ffs2snap delete /disk big", 600))
+            dsnap = strip(q3.send_capture("ffs2snap delete /disk big",
+                                          r"ffs2snap: deleted", 1200))
             if "deleted" not in dsnap:
                 failures.append(f"snapshot delete failed: {dsnap[-400:]}")
             else:
                 notes.append("guest: snapshot deleted")
-            dele = strip(q3.send("linux /disk/bin/largefile delete /disk/large.bin", 300))
+            dele = strip(q3.send_capture(
+                "linux /disk/bin/largefile delete /disk/large.bin",
+                r"linux-dyn: pid \d+ exited \(\d+\)", 600))
             if "LARGEFILE DELETE ok" not in dele:
                 failures.append(f"file delete failed: {dele[-400:]}")
             else:
                 notes.append("guest: large file deleted")
-            final = strip(q3.send("ffs2stat /disk", 120))
+            final = strip(q3.send("ffs2stat /disk", 300))
             free2 = guest_free(final)
             notes.append(f"guest: free after snapshot+file delete={free2}")
             if free0 is not None and free2 is not None:

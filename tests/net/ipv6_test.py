@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """FerrumOS IPv6 / NDP / SLAAC / external TCP test (BIOS, e1000, TCG).
 
-Builds the static glibc `ipv6_probe`, injects it into a copy of the FerrumFS
+Builds the static glibc `ipv6_probe`, injects it into a copy of the FFS2
 image, assembles a fresh BIOS disk image with the existing parts, boots it with
 QEMU user-net IPv6 enabled, and drives the shell:
 
@@ -49,7 +49,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 BUILD = os.path.join(ROOT, "build")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -218,7 +218,7 @@ def main() -> int:
         notes.append(
             f"built static glibc netlink probe ({os.path.getsize(netlink_probe)} bytes)")
 
-        fs = os.path.join(work, "ferrumfs.img")
+        fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
         r = run([HOSTFS, "--image", fs, "--put", probe, "/bin/ipv6probe"])
         if r.returncode != 0:
@@ -226,7 +226,7 @@ def main() -> int:
         r = run([HOSTFS, "--image", fs, "--put", netlink_probe, "/bin/netlinkprobe"])
         if r.returncode != 0:
             raise RuntimeError(f"hostfs --put netlink probe: {r.stderr}")
-        notes.append("injected /bin/ipv6probe and /bin/netlinkprobe into a FerrumFS copy")
+        notes.append("injected /bin/ipv6probe and /bin/netlinkprobe into a FFS2 copy")
 
         disk = os.path.join(work, "disk.img")
         r = run([sys.executable, os.path.join(ROOT, "tools", "mkdisk.py"),

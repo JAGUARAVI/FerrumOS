@@ -2303,9 +2303,9 @@ Deliverables:
   `PageRef`; e1000 TX zero-copy later.
 * `O_DIRECT` only after the block layer supports multi-sector DMA and
   alignment; `statx(STATX_DIOALIGN)`.
-* Writeback to FFS2/FFS1: dirty page -> block layer -> disk; `fsync` waits;
-  crash consistency follows the filesystem's contract (FFS1 has no journal;
-  do not claim more).
+* Writeback to FFS2: dirty page -> block layer -> disk; `fsync` waits;
+  crash consistency follows the COW-metadata/superblock-ring contract (no
+  journal; do not claim more).
 * Tests: warm/cold read/write; 4K/64K/1M; `MAP_SHARED` cross-process;
   `memfd` + seals; `splice` file->pipe->file; `sendfile` to socket;
   `msync`; `fsync`; eviction under memory pressure; `munmap` refcounts;
@@ -2376,10 +2376,10 @@ not create a second native ABI.
    rules. A leader exit must not close a table still referenced by siblings.
    Tests must cover leader exit, sibling exit, `exec` in one thread, and
    `CLONE_FILES` unshare.
-4. **Page-cache writeback and crash consistency.** FFS1 has no journal; a
-   crash during writeback can leave metadata inconsistent. Do not claim
-   durability beyond what `fsync` and the filesystem can deliver. FFS2's
-   COW design is the long-term answer.
+4. **Page-cache writeback and crash consistency.** FFS2 has no journal; a
+   crash during writeback is bounded by COW metadata commits and the
+   superblock ring. Do not claim durability beyond what `fsync` and the
+   filesystem can deliver.
 5. **Block layer.** ATA PIO, 8-sector (4 KiB) transfers, flush per write, no
    DMA and no queue. The page cache hides repeated reads but cold I/O and
    IOPS targets require the FFS2 block layer. Do not benchmark IOPS before
@@ -2440,9 +2440,10 @@ not create a second native ABI.
   `signalfd` later.
 * **No direct I/O until the block layer is ready.** `O_DIRECT` returns
   `EOPNOTSUPP`; do not fake it.
-* **No full permissions/ACLs.** FerrumFS1 has no mode/uid/gid enforcement;
-  FFS2 is the path to real permissions. The rights model is orthogonal and
-  is enforced now.
+* **No capability/ACL-complete permissions.** FFS2 enforces classic
+  mode/uid/gid DAC; xattr/POSIX-ACL storage and default inheritance exist,
+  but access-ACL enforcement is not in every VFS check and there are no
+  capabilities, quotas or LSM labels.
 * **No stable v2 ABI before phase 5.** The numbers/structs in this document
   are the target; they can change while v2 is experimental. v1 and Linux
   numbers are frozen.

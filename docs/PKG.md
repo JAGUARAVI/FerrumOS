@@ -4,7 +4,7 @@
 downgrades, reinstalls, lists, inspects, verifies, audits and removes **local
 package files**.  It uses only the native syscall ABI (`open`/`read`/`write`/
 `mkdir`/`unlink`/`rename`/`stat`/`readlink`/`chmod`) and the VFS, so it works
-on FFS2, FerrumFS1 and any other writable VFS root.
+on FFS2 and any other writable VFS root.
 
 This is a small, honest package tool, not apt/rpm/dpkg parity.  There is **no
 network access, repository, fetch, signature, trust model, compression,
@@ -333,18 +333,10 @@ The honest gaps:
   operations, so a hostile concurrent process that swaps a parent directory
   for a symlink between the check and the write is not fully excluded.  This
   is not a multi-user security boundary yet.
-* FerrumFS1's `rename` path replaces an existing destination by removing it
-  first (the kernel documents this non-atomic edge); the memfs fallback
-  similarly unlinks then renames.  Payload files still use staged
-  `rename`; the manifest is written directly for the FFS2 `readdir` reason
-  above.  Neither path is a crash-durability guarantee: there is no `fsync`
-  in the native package ABI and no journal.
-* FFS2 `readdir` does not list payload names created by `rename` until the
-  volume is remounted.  `pkg` itself uses `stat`/`open` and the directly
-  written manifest, so install/list/verify/remove work in the same boot, but
-  the kernel shell's `ls` may not show a freshly installed payload until the
-  next mount.  That is a kernel FFS2 directory-cache limitation tracked
-  outside this package-manager change, not hidden by `pkg`.
+* The memfs fallback under `--force` unlinks then renames; FFS2 performs the
+  replacement through its COW metadata path.  The temp+rename sequence is the
+  atomic intent, not a crash-durability guarantee.  There is no `fsync` in the
+  native package ABI and no journal.
 * There is no package signature, hash-of-hashes, transparency log or trust
   root.  A `.fpkg` file is trusted exactly as much as the user who supplied it.
 * There is no database lock; two concurrent `pkg` runs can race.
@@ -362,16 +354,13 @@ The honest gaps:
 make test-pkg
 ```
 
-`tests/pkg/pkg_test.py` runs the same guest matrix against **two data
-partitions**:
+`tests/pkg/pkg_test.py` runs the same guest matrix on **FFS2** data
+partitions:
 
-* `ffs2/bios` and `ffs2/uefi`: the default FerrumFS2 format, created with
+* `ffs2/bios` and `ffs2/uefi`: the only data-partition format, created with
   `tools/mkffs2.py`, checked with the independent `ffs2-fsck`, `ffs2-read`
-  and `ffs2-write` host tools;
-* `ffs1/bios`: the retained FerrumFS1 fixture, checked with
-  `hostfs --check`.  `PKG_MATRIX=ffs1:bios,ffs1:uefi` adds the UEFI/FerrumFS1
-  combination when desired; the default matrix keeps the gate's TCG wall time
-  bounded.
+  and `ffs2-write` host tools.  `PKG_MATRIX` can narrow the firmware matrix;
+  the default keeps both firmware paths.
 
 For each backend/mode the test:
 
@@ -406,10 +395,12 @@ For each backend/mode the test:
 * extracts again, checks the filesystem and proves no installed path or
   escape path remains.
 
-The test does not and cannot prove a remote repository, signature
-verification, ACL behavior, multi-user isolation, crash-durability beyond the
-documented transaction rollback, dependency version constraints or apt/rpm
-compatibility, because none of those are implemented.
+The test is a **local-file** test.  It installs into an FFS2 root and checks
+it with the host `fsck.ffs2` validator through `hostfs --check`.  The
+test does not and cannot prove a remote repository, signature verification,
+upgrade/rollback, ACL behavior, multi-user isolation, crash consistency beyond
+the documented transaction rollback, or apt/rpm compatibility, because none of
+those are implemented.
 
 ## Explicit non-claims
 
@@ -424,7 +415,7 @@ This milestone does **not** provide:
   conflicts beyond file ownership, multi-package atomic transactions,
   automatic dependency upgrades or apt/rpm/dpkg/pacman/Nix parity;
 * ownership/ACL/xattr/quota/setuid policy; file modes are set only where the
-  underlying filesystem persists them (FerrumFS1/FFS2 do; FAT32 does not);
+  underlying filesystem persists them (FFS2 does; FAT32 does not);
 * pre/post-install scripts, hooks, triggers or maintainer scripts;
 * parallel installs, database locking or crash-recovery journals;
 * more than 31 installed manifests (native `readdir` window).

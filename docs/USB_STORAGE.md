@@ -14,7 +14,7 @@ a Linux passthrough and not a block-device shim.
 - 512-byte logical sectors. Any other READ CAPACITY block length (including
   4 KiB) is logged and the device is not registered; no silent truncation.
 - MBR and GPT partition scan, then normal `mount usb0[:N] /mnt` through the
-  VFS (FAT32, FerrumFS, FFS2 are the existing filesystem drivers).
+  VFS (FAT32 and FFS2 are the existing filesystem drivers).
 - `READ CAPACITY(10)` plus `READ(16)`/`WRITE(16)` when the device reports more
   than 2 TiB. A saturated READ CAPACITY(10) with a failing CAPACITY(16) is
   reported as the honest 2 TiB limit.
@@ -79,7 +79,7 @@ like ATA/AHCI/NVMe.
   8.3 and LFN reads, create a file and a directory, `usb reset`, read again,
   then host `fsck.vfat -n`, `mdir` and `mtype`;
 - GPT/USB: `usb0:1`, mount/read/write, partition extraction and host fsck;
-- raw FerrumFS on `usb0`: mount, `stat /mnt/bin/js`, write a file, then
+- raw FFS2 on `usb0`: mount, `stat /mnt/bin/js`, write a file, then
   `hostfs --get` proves the write in the raw image;
 - read-only FFS2 on `usb0`: host `ffs2-mkfs`/`ffs2-write` fixture, kernel
   mount, `cat`, and a host `ffs2-read` cross-check;

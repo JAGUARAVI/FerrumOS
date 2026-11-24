@@ -8,6 +8,10 @@ use a Linux VM.
 The 87 MiB tarball and 331 MiB extracted bundle are **not committed**.  The
 harness never downloads them.
 
+Historical evidence files in this directory mention the retired FerrumFS1
+image format.  Current runs use FFS2 (`build/firefox-ffs2.img`); those files
+are dated logs, not a supported configuration.
+
 ## One-time staging
 
 ```sh

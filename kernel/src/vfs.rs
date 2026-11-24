@@ -753,10 +753,10 @@ pub unsafe fn chown_path_nofollow(
 /// owner or a caller with write permission.  `utime_semantics` selects the
 /// legacy rule where write access also permits explicit values.
 ///
-/// FerrumFS1 and FAT32 cannot store all three fields; their `mount::set_times`
+/// FAT32 cannot store all three fields; its `mount::set_times`
 /// implementation documents which field is persisted, and `stat` reports the
 /// same value for the missing ones.  Symlink timestamps are supported on
-/// memfs, FerrumFS1 and FFS2 (the link inode has its own mtime); FAT32 has no
+/// memfs and FFS2 (the link inode has its own mtime); FAT32 has no
 /// symlinks at all.
 pub unsafe fn utimens_node(
     idx: u16,
@@ -2041,9 +2041,9 @@ pub unsafe fn write_node_at_result(
     let end = offset
         .checked_add(data.len() as u64)
         .ok_or(Error::TooLarge)?;
-    // FerrumFS1/FAT32 have no partial-write primitive.  Read-modify-replace
+    // FAT32 has no partial-write primitive.  Read-modify-replace
     // the whole file through the normal COW/permission path.  Bounded by the
-    // same 256 MiB native file cap as ftruncate.
+    // 256 MiB native whole-file fallback cap used by ftruncate.
     if mount_id != 0 && !mount::supports_write_at(mount_id) {
         if offset > u32::MAX as u64 || end > 256 * 1024 * 1024 {
             return Err(Error::TooLarge);
@@ -2541,38 +2541,17 @@ pub unsafe fn umount(point: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Boot-time mounts: FerrumFS at `/disk` and the FAT32 ESP read-only at
+/// Boot-time mounts: FerrumFS2 at `/disk` and the FAT32 ESP read-only at
 /// `/esp` when those partitions exist.  Returns true when at least one mount
 /// succeeded.
 pub unsafe fn mount_boot() -> bool {
     crate::block::init();
     let mut any = false;
-    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUMFS) {
-        // Partition type 0x99 marks the data partition; the on-disk magic
-        // decides whether it is FerrumFS1 or FerrumFS2.  The normal build
-        // produces FFS2, while explicit FerrumFS1 images remain mountable.
+    if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FERRUM) {
+        // Partition type 0x99 marks the data partition; FerrumFS2 is the only
+        // supported data filesystem.
         let kind = mount::probe_kind(vol);
         match kind {
-            Some(FsKind::FerrumFs) => {
-                match mount_volume(vol, "/disk", Some(FsKind::FerrumFs), true, None) {
-                    Ok(m) => {
-                        any = true;
-                        let s = mount::summary(m);
-                        let (free_i, _) = mount::free_inodes(m).unwrap_or((0, 0));
-                        if let Some(s) = s {
-                            crate::kprintln!(
-                                "  disk: FerrumFS mounted at /disk ({} MiB, {} blocks free, {} inodes free)",
-                                s.total_bytes / 1024 / 1024,
-                                s.free_bytes / crate::ferrumfs::BLOCK_SIZE as u64,
-                                free_i
-                            );
-                        } else {
-                            crate::kprintln!("  disk: FerrumFS mounted at /disk");
-                        }
-                    }
-                    Err(e) => crate::kprintln!("  disk: FerrumFS mount failed ({:?})", e),
-                }
-            }
             Some(FsKind::FerrumFs2) => {
                 match mount_volume(vol, "/disk", Some(FsKind::FerrumFs2), true, None) {
                     Ok(m) => {
@@ -2597,7 +2576,7 @@ pub unsafe fn mount_boot() -> bool {
             None => crate::kprintln!("  disk: type 0x99 partition has no recognised filesystem"),
         }
     } else {
-        crate::kprintln!("  disk: no FerrumFS partition (type 0x99)");
+        crate::kprintln!("  disk: no FerrumFS2 partition (type 0x99)");
     }
     if let Some(vol) = mount::find_typed_volume(crate::block::PART_TYPE_FAT) {
         if mount::probe_kind(vol) != Some(FsKind::Fat32) {
@@ -2837,7 +2816,7 @@ const PC_F_REMOVED: u8 = 2;
 const PC_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 /// Readahead beyond the requested page, in pages (bounded 16 KiB).
 const PC_READAHEAD: u64 = 3;
-/// Largest file the whole-file fallback can write back for FerrumFS1/FAT32.
+/// Largest file the whole-file fallback can write back for FAT32.
 const PC_MAX_FALLBACK_WRITEBACK: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
@@ -3314,7 +3293,7 @@ pub unsafe fn pagecache_mark_dirty(pa: u64) {
 }
 
 /// Write one dirty page through the mount's native partial-write path, or a
-/// bounded read-modify-replace fallback for FerrumFS1/FAT32.  This never
+/// bounded read-modify-replace fallback for FAT32.  This never
 /// extends a file: msync/munmap durability covers only bytes already in it.
 unsafe fn pc_writeback_page(
     mount_id: u8,

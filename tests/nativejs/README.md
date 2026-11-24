@@ -10,7 +10,7 @@ run /disk/bin/js /disk/script.js
 ```
 
 The engine + runtime are too large for the embedded initrd, so they are
-injected into the FerrumFS partition at `/disk/bin/js` by the Makefile.  The
+injected into the FFS2 partition at `/disk/bin/js` by the Makefile.  The
 native image cap is 16 MiB; the stack is 2 MiB at 30 MiB and the native mmap
 arena is 32..64 MiB (`kernel/src/user.rs`).
 
@@ -84,7 +84,7 @@ drains promise jobs with `Context::run_jobs()`.
 * **M0/M1/M2/M3: pass** on native FerrumOS (serial evidence above).
 * **M4: partial.** The in-tree browser still executes page scripts with its
   original ES5 interpreter.  Boa creates/mutates a DOM and dumps HTML to
-  FerrumFS; `make test-dom` opens that page in the browser and checks the
+  FFS2; `make test-dom` opens that page in the browser and checks the
   layout/paint screenshot.  Live page scripting through Boa inside the
   browser and interactive DOM IPC are **not** implemented.
 * `Intl`/`Temporal` are not built.  `Atomics.wait` returns immediately.

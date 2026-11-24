@@ -8,8 +8,9 @@ data contradiction, variable-length keys, the VFS/ABI gap, the 4 MiB kernel
 budget, ENOSPC/metadata reserves, snapshot mechanics, block-layer flush and
 discard, and deterministic crash testing.
 
-The current filesystem remains FerrumFS1 (384 MiB, 256 MiB files). The VFS
-mount framework and FAT32 driver are a separate workstream.
+The current on-disk data filesystem is FerrumFS2; FAT32 remains the
+ESP/interchange format.  This document records the v2 design that the kernel,
+host tooling and tests now implement.
 
 ## 1. Thesis
 
@@ -34,7 +35,6 @@ If a claim below is a target rather than a measured fact, it says so.
 | F2FS | SSD/log-structured writes, TRIM, **compression/atomic writes in modern kernels** | GC cleaner complexity, metadata maturity |
 | APFS | clones/snapshots, encryption | proprietary |
 | NTFS | compression, ACLs; **VSS snapshots are a service, not an NTFS feature** | proprietary, complex |
-| FerrumFS1 | tiny, simple, double-indirect 256 MiB files | checksums, consistency, permissions, snapshots, scalable dirs |
 
 FerrumFS2 does **not** claim to beat every filesystem on every benchmark. The
 goal is the best fit with explicit tradeoffs.
@@ -468,8 +468,8 @@ queue depth, TCG vs KVM. No hard number is claimed until measured.
 7. **Metadata maturity:** permissions, ACLs, quotas, timestamps, relatime.
 8. **Refcounts/reflink/snapshots:** O(1) snapshots, generation-pinned GC,
    read-only snapshot mount, resumable delete/rollback.
-9. **TRIM/compression/scrub, then host migration/default:** host FFS1→FFS2
-   migration; full BIOS/UEFI and hostfs cross-check.
+9. **TRIM/compression/scrub, then default:** full BIOS/UEFI and hostfs
+   cross-check on the FFS2 fixture.
 
 ## 16. Top risks
 

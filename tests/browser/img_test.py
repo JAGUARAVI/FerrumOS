@@ -2,8 +2,8 @@
 """FerrumOS browser PNG image test (BIOS, screenshots + serial checks).
 
 Boots a copy of the BIOS image under QEMU/TCG with the i440fx machine so the
-ATA/FerrumFS partition is mounted, injects the file:// fixtures into a copy of
-FerrumFS, and serves the HTTP fixtures from tests/browser/site.
+ATA/FFS2 partition is mounted, injects the file:// fixtures into a copy of
+FFS2, and serves the HTTP fixtures from tests/browser/site.
 
 Checks:
   * PNG decoding: RGB quadrants + magenta centre, palette, greyscale, RGBA
@@ -64,11 +64,11 @@ def find_fs_partition(disk: bytes):
             lba, sectors = struct.unpack_from("<II", disk, off + 8)
             if lba and sectors:
                 return lba, sectors
-    raise bt.Fail("no FerrumFS (type 0x99) partition in the BIOS image")
+    raise bt.Fail("no FFS2 (type 0x99) partition in the BIOS image")
 
 
 def inject_files(base_image: str, files, work: str) -> str:
-    fs_base = os.path.join(BUILD, "ferrumfs.img")
+    fs_base = os.path.join(BUILD, "ffs2.img")
     if not os.path.exists(fs_base):
         raise bt.Fail(f"missing {fs_base}; run make")
     hostfs = build_hostfs()
@@ -81,7 +81,7 @@ def inject_files(base_image: str, files, work: str) -> str:
     lba, sectors = find_fs_partition(disk)
     payload = open(fs, "rb").read()
     if len(payload) > sectors * 512:
-        raise bt.Fail(f"FerrumFS payload {len(payload)} > partition {sectors * 512}")
+        raise bt.Fail(f"FFS2 payload {len(payload)} > partition {sectors * 512}")
     off = lba * 512
     disk[off:off + len(payload)] = payload
     out = os.path.join(work, "disk.img")
@@ -211,7 +211,7 @@ def run(args) -> int:
             (os.path.join(SITE, "sixteen.png"), "/sixteen.png"),
         ], work)
         sess.disk = disk
-        note(f"booting injected BIOS image ({args.image}) with i440fx + FerrumFS")
+        note(f"booting injected BIOS image ({args.image}) with i440fx + FFS2")
         sess.start()
         if sess.tablet_index is not None:
             note(f"  pointer: virtio-tablet abs (mouse #{sess.tablet_index})")
@@ -321,7 +321,7 @@ def run(args) -> int:
         sess.serial.type_text(b"file:///disk/img-file.html\n", delay=0.03)
         load = sess.read_line_after(b"[browser] ", timeout=args.timeout)
         note("browser log: " + load.decode("latin-1", "replace").strip())
-        check(b"status=file" in load, "img-file.html loaded from FerrumFS")
+        check(b"status=file" in load, "img-file.html loaded from FFS2")
         check(b"title=IMG-FILE-OK" in load, "file page title parsed")
         text = bytes(sess.serial.transcript[mark:])
         imgs, loads, errs, summary = parse_images(text)
@@ -375,7 +375,7 @@ def run(args) -> int:
         sess.serial.type_text(b"file:///disk/img-bad.html\n", delay=0.03)
         load = sess.read_line_after(b"[browser] ", timeout=args.timeout)
         note("browser log: " + load.decode("latin-1", "replace").strip())
-        check(b"status=file" in load, "img-bad.html loaded from FerrumFS")
+        check(b"status=file" in load, "img-bad.html loaded from FFS2")
         check(b"title=IMG-BAD-OK" in load, "bad-image page title parsed")
         text = bytes(sess.serial.transcript[mark:])
         imgs, loads, errs, summary = parse_images(text)

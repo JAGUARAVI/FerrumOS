@@ -2,7 +2,7 @@
 # Build the static, non-PIE Boa runtime used by tests/javascript/boa_test.py.
 #
 # FerrumOS maps static Linux images in its 4..16 MiB low window, so the link
-# base must be 0x400000.  FerrumFS (this tree) caps a file at 4,243,456 bytes,
+# base must be 0x400000.  FFS2 (this tree) caps a file at 4,243,456 bytes,
 # which needs the size-oriented std build and panic=immediate-abort.
 set -eu
 cd "$(dirname "$0")"
@@ -33,7 +33,7 @@ size=$(stat -c '%s' "${out}")
 echo "boa-js: ${size} bytes"
 file "${out}"
 if [ "${size}" -gt "${limit}" ]; then
-    echo "build.sh: ${size} bytes exceeds the FerrumFS limit ${limit}" >&2
+    echo "build.sh: ${size} bytes exceeds the FFS2 limit ${limit}" >&2
     exit 1
 fi
 "${out}" -e '1+2'

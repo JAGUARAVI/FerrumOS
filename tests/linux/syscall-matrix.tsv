@@ -166,7 +166,7 @@
 162	sync	0	live	sys_sync(regs)	-	-	syncs every mounted filesystem
 163	acct	1	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: kernel built without BSD process accounting
 164	settimeofday	2	live	sys_settimeofday(regs)	admin_probe.c	direct:admin_probe.c	sets the CMOS/PIT wall-clock base plus a sub-second offset; timezone is stored/reported but not applied (no warp)
-165	mount	5	live	sys_mount(regs)	ns_probe.c	direct:ns_probe.c	block-device mount(2) subset: FerrumFS1/FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree
+165	mount	5	live	sys_mount(regs)	ns_probe.c	direct:ns_probe.c	block-device mount(2) subset: FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree
 166	umount2	2	live	sys_umount2(regs)	ns_probe.c	direct:ns_probe.c	flags 0 only; private namespaces may hide instead of detach while another namespace references the mount
 167	swapon	2	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model)
 168	swapoff	1	ENOSYS	-	admin_probe.c	direct:admin_probe.c	ENOSYS: no swap subsystem (Linux CONFIG_SWAP=n model)

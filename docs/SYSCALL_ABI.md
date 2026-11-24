@@ -150,7 +150,7 @@ page to validate it; the page's own `ticks` field is the 1 kHz PIT counter.
 | 44 | clipboard_get | buffer ptr/max | bytes copied |
 | 45 | lseek | fd, offset (i64), whence (0=SET,1=CUR,2=END) | new offset / negative errno |
 | 46 | fstat | fd, `FsStat*` | 0 / negative errno |
-| 47 | ftruncate | fd, size (`u64`) | 0 / negative errno (`EFBIG` only for memfs >64 MiB or FerrumFS1 >256 MiB) |
+| 47 | ftruncate | fd, size (`u64`) | 0 / negative errno (`EFBIG` only for memfs >64 MiB or the FAT32 whole-file fallback) |
 | 48 | rmdir | path, len | 0 / negative errno |
 | 49 | chmod | path, len, mode (low 12 bits) | 0 / negative errno |
 | 50 | chown | path, len, uid, gid (-1 = unchanged) | 0 / negative errno |
@@ -216,10 +216,10 @@ behavior and `lseek` on them returns `ESPIPE`.  `write_file` remains the
 bounded 4 KiB whole-file helper; `write` on a file descriptor is the
 streaming path.
 
-`O_TRUNC` is implemented as an empty replacement write because FerrumFS1 and
-FAT32 have no partial-truncate primitive; FFS2 takes its normal COW path.
-In-memory `/tmp`/initrd COW nodes support write-at; FerrumFS2 uses its native
-`write_at`, while FerrumFS1/FAT32 use a bounded read-modify-replace fallback.
+`O_TRUNC` is implemented as an empty replacement write because FAT32 has no
+partial-truncate primitive; FFS2 takes its normal COW path.  In-memory
+`/tmp`/initrd COW nodes support write-at; FFS2 uses its native `write_at`,
+while FAT32 uses a bounded read-modify-replace fallback.
 
 `spawn_ex` request (64-bit little-endian):
 
@@ -245,10 +245,9 @@ images; Linux ELF/`PT_INTERP` children require the separate Linux ABI path.
 `open` flags: `O_WRONLY=1`, `O_RDWR=2`, `O_CREAT=0x40`, `O_TRUNC=0x200`,
 `O_APPEND=0x400`; `0` is the historical read-only open.  `write` accepts a
 regular-file descriptor and updates the shared offset (`O_APPEND` re-reads the
-node size).  `O_TRUNC` is an empty replacement write because FerrumFS1 has no
+node size).  `O_TRUNC` is an empty replacement write because FAT32 has no
 truncate primitive.  In-memory `/tmp`/initrd COW nodes support write-at;
-FerrumFS2 uses its native `write_at`, FerrumFS1/FAT32 use a
-read-modify-replace fallback.
+FFS2 uses its native `write_at`, FAT32 uses a read-modify-replace fallback.
 
 `spawn_ex` request (64-bit little-endian):
 

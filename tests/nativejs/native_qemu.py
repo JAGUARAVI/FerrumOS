@@ -2,7 +2,7 @@
 """Drive the FerrumOS serial shell in QEMU with the i440fx machine.
 
 The stock test harness boots q35 where the ATA PIO driver cannot see the
-disk; /bin/js lives on FerrumFS, so the native-JS tests need `-M pc`.
+disk; /bin/js lives on FFS2, so the native-JS tests need `-M pc`.
 No pty tricks: QEMU's serial port is wired to our stdin/stdout pipes.
 """
 from __future__ import annotations

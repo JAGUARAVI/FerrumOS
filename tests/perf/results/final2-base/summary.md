@@ -32,5 +32,5 @@ Linux-only probes (no native equivalent):
 | mmap64_linuxonly | 522182367.0 | 509261440.0..956864578.0 |
 | touch64_linuxonly | 921.7 | 896.7..1499.3 |
 
-The `/disk` rows include FerrumFS + ATA PIO latency (one write_file sync costs tens of ms under TCG) and are not ABI-dominated; `/tmp` rows are heap-backed.  The native write is path-based SYS_WRITE_FILE because the native ABI has no fd write for regular files, so write rows compare different APIs.  See docs/ABI_PERFORMANCE.md for the full caveats.
+The `/disk` rows include FFS2 + ATA PIO latency (one write_file sync costs tens of ms under TCG) and are not ABI-dominated; `/tmp` rows are heap-backed.  The native write is path-based SYS_WRITE_FILE because the native ABI has no fd write for regular files, so write rows compare different APIs.  See docs/ABI_PERFORMANCE.md for the full caveats.
 

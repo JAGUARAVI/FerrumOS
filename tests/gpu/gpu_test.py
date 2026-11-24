@@ -2,7 +2,7 @@
 """FerrumOS GPU / software-GBM / render-node / virgl end-to-end test.
 
 The harness builds the static glibc ``tests/gpu/gpu_probe.c`` raw-UAPI client,
-injects it into a copy of the FerrumFS image and boots a q35 QEMU three times:
+injects it into a copy of the FFS2 image and boots a q35 QEMU three times:
 
   1. ``virtio-gpu-pci`` (2D only): the guest must report VIRGL absent, test
      the software GBM-like GEM allocator (format/modifier/stride/lifetime/
@@ -50,7 +50,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 BUILD = os.path.join(ROOT, "build")
 BIOS = os.path.join(BUILD, "ferrum-bios.img")
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 LOG = os.path.join(BUILD, "gpu-test.log")
 MATRIX_LOG = os.path.join(BUILD, "gpu-host-matrix.txt")
@@ -379,7 +379,7 @@ def build_hostfs() -> str:
 
 
 def make_disk(work: str, probe: str) -> str:
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = build_hostfs()
     subprocess.run([hostfs, "--image", fs, "--put", probe, "/bin/gpuprobe"],

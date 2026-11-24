@@ -101,7 +101,7 @@ NOTES = {
     "futex_wake": "not implemented (legacy futex only)",
     "futex_wait": "not implemented (legacy futex only)",
     "futex_requeue": "not implemented (legacy futex only)",
-    "mount": "block-device mount(2) subset: FerrumFS1/FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree",
+    "mount": "block-device mount(2) subset: FFS2/FAT32 source, MS_RDONLY or 0; no tmpfs/proc/bind/remount; non-initial namespaces use a private alias tree",
     "umount2": "flags 0 only; private namespaces may hide instead of detach while another namespace references the mount",
     "shmget": "64 segments, 16 MiB/segment, 64 MiB total; IPC_PRIVATE/CREAT/EXCL; SHM_HUGETLB ENOMEM; no IPC_INFO/SHM_INFO",
     "shmat": "real shared pages; SHM_RDONLY/RND/REMAP/EXEC; explicit address must be free; per-attach EINVAL",
