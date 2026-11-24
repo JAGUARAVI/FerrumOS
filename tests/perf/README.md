@@ -103,8 +103,40 @@ the before/after table.  See `docs/NATIVE_API_PERF.md`.
 * `compare.py` - pair-by-pair A/B ratios between two result directories.
 * `huge_heap_test.py` - boots the huge-page heap benchmark and asserts the
   2 MiB/64 MiB, 4 KiB alias, fragmentation, fallback and ENOMEM evidence.
+* `entry_regression.py` - Phase-0 entry/lifecycle probes (priority stability,
+  pthread create+join, lazy 64 GiB reservation) with an optional baseline
+  kernel A/B; see below.
+* `nice_priority_probe.c`, `thread_bench.c`, `reserve_bench.c` - the static
+  Linux-ABI probes injected by `entry_regression.py`.
 * `patches/linux_abi_opt.patch` - baseline-to-optimized `kernel/src/linux.rs`.
 * `results/` - committed raw logs used by `docs/ABI_PERFORMANCE.md`.
+
+## Entry/lifecycle regression (`entry_regression.py`)
+
+One boot runs three injected Linux-ABI probes:
+
+* `nice-prio` asserts that repeated `nanosleep` leaves `/proc/self/stat`
+  priority unchanged (the old `sleep_ms` decay pushed a poller from 10 to 1),
+  and that `setpriority` nice values map to stable scheduler classes
+  (nice 0 -> 10, nice 19 -> 13, nice -20 -> 7).  Prints `PRIO <name> ok|FAIL`
+  and `PRIO-DONE pass|fail`.  It runs after the built-in `linux` fixture, so
+  the same boot is a two-Linux-task smoke test for the kernel-stack cache: a
+  wrong reuse target corrupts the shell and the boot hangs or faults.
+* `thread-bench` creates and joins 24 pthreads per round (shared address
+  space) and reports `LINUX thread_cj`; it is the kernel-stack reuse A/B.
+* `reserve-bench` times a 64 GiB `PROT_NONE` private reservation and a 4 KiB
+  control; the reservation must be metadata-only (O(1), not one iteration per
+  4 KiB page).  Reports `LINUX reserve64g` / `LINUX reserve4k`.
+
+```sh
+python3 tests/perf/entry_regression.py --kernel build/kernel.bin --tag entry
+python3 tests/perf/entry_regression.py --kernel build/kernel.bin \
+    --baseline-kernel /tmp/base-kernel.bin --smp 4 --tag entry-ab
+```
+
+`--smp 4` makes the pre-fix per-reap TLB shootdown (and the SMP heartbeat
+`tlb` counters) part of the `thread_cj` measurement.  The script exits
+non-zero if any priority check fails or fewer than nine checks are seen.
 
 ## Huge-page heap benchmark (`huge_heap_test.py`)
 
