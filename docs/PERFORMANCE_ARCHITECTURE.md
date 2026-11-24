@@ -502,7 +502,9 @@ share the fast paths.
 * **Page cache v2:** per-inode xarray/radix of `struct page`, per-bucket
   locks, active/inactive LRU with a clock pointer, capacity 25-50% of RAM,
   32-128 KiB readahead, fault-around (16 pages), writeback threads, dirty
-  throttling and `msync`/`fsync` integration.
+  throttling and `msync`/`fsync` integration.  The readahead/fault-around
+  algorithm and its storage prerequisites are researched in
+  `docs/PREFETCHING.md`.
 * **Reclaim/swap:** LRU scanning using PTE Accessed/Dirty, swap PTE encoding,
   zram/zswap first (no device required), optional disk swap, OOM killer
   instead of allocation failure.

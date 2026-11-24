@@ -9,6 +9,10 @@ rules, the PMM evidence, and what remains missing.  It does not claim Firefox,
 Zen, libxul loading, swap, writeback, physical-hardware validation or a
 general-purpose reclaim subsystem.
 
+> **Read path forward:** the current 3-page, one-shot readahead and the absence
+> of mmap fault-around are analyzed in `docs/PREFETCHING.md`, together with the
+> adaptive Linux-style readahead design and the FFS2/block batching it needs.
+
 ## 1. Why this exists
 
 The previous Linux layer demand-paged anonymous memory and COW-forked it
