@@ -397,6 +397,18 @@ and a RAM-scaled page cache (`/tmp/ferrum-pagecache`, branch
 `pagecache-sizing`). None is merged; all must return focused + regression
 evidence.
 
+Interim isolated evidence (not merge evidence yet):
+- FFS2 commit stage3 on the 1536 MiB image: 64 commits **1841 ms total**, max
+  **59 ms**, `+meta=8`, `slow=0`, host fsck clean.  The same benchmark on main
+  measured **20,564 ms**, max 978 ms, `+meta=145`, `slow=39`.  Stage4 was
+  still running; no branch is merged.
+- Page-cache baseline on the 1024 MiB guest: a 96 MiB file, three passes,
+  **60.1/59.8/60.0 MiB/s**, 24,575 hits / 1 miss, 24,576 readahead,
+  16,615+24,576 evictions, resident 8192 (the 32 MiB cap).  The candidate
+  capacity run was still pending.
+- IPv4-frag branch: `test-bios` 36/36 and `test-uefi` 36/36 **PASS**; its
+  focused fragmentation/reassembly report has not been collected yet.
+
 The compositor-snapping/clipboard branch (`desktop-snap-merge`) is **merged**
 into main as `7ebdf5af` after its rerun. The merged tree passes `make verify`
 21/21, `make test-fonts`, and `make test-wayland` **PASS** on the rebuilt
