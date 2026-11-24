@@ -2884,6 +2884,9 @@ static mut PC_TABLE: [PcEntry; PC_SLOTS] = [PcEntry::empty(); PC_SLOTS];
 /// Fast PA -> slot hint (slot + 1, 0 = none).  Collisions fall back to a full
 /// scan of the bounded table.
 static mut PC_PA_MAP: [u16; PC_SLOTS] = [0; PC_SLOTS];
+/// Per-slot generation for the frame owner tag.  Never zero; incremented on
+/// slot reuse so a stale owner cannot resolve to an unrelated page.
+static mut PC_GEN: [u16; PC_SLOTS] = [0; PC_SLOTS];
 static mut PC_USED: usize = 0;
 static mut PC_TICK: u32 = 0;
 static mut PC_HITS: u64 = 0;
@@ -2905,6 +2908,36 @@ unsafe fn pc_put(idx: usize, e: PcEntry) {
         core::ptr::addr_of_mut!(PC_TABLE).cast::<PcEntry>().add(idx),
         e,
     );
+}
+
+#[inline]
+unsafe fn pc_gen(idx: usize) -> u16 {
+    core::ptr::read(core::ptr::addr_of!(PC_GEN).cast::<u16>().add(idx))
+}
+
+#[inline]
+unsafe fn pc_gen_bump(idx: usize) -> u16 {
+    let mut gen = pc_gen(idx).wrapping_add(1);
+    if gen == 0 {
+        gen = 1;
+    }
+    core::ptr::write(
+        core::ptr::addr_of_mut!(PC_GEN).cast::<u16>().add(idx),
+        gen,
+    );
+    gen
+}
+
+/// Clear a frame's page-cache owner only when it still names this slot and
+/// generation.  A removed-but-mapped page keeps its owner until its last
+/// `pagecache_put`, so an unconditional clear here would leak the page.
+#[inline]
+unsafe fn pc_clear_owner(idx: usize, pa: u64) {
+    if let Some((slot, gen)) = crate::frame::owner(pa) {
+        if slot as usize == idx && pc_gen(idx) == gen {
+            crate::frame::clear_owner(pa);
+        }
+    }
 }
 
 #[inline]
@@ -2953,18 +2986,35 @@ unsafe fn pc_locate(
 /// Find an entry by physical page.  Removed entries stay reachable until their
 /// last mapping drops.
 unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
+    // Dense owner tag: O(1), no hash probe and no table scan.
+    if let Some((slot, gen)) = crate::frame::owner(pa) {
+        let idx = slot as usize;
+        if idx < PC_SLOTS && pc_gen(idx) == gen {
+            let e = pc_get(idx);
+            if e.state == PC_LIVE && e.pa == pa {
+                return Some(idx);
+            }
+        }
+    }
+    // Migration fallback for entries inserted before their frame owner was
+    // tagged (and for a stale owner tag).  Once found, install the tag so the
+    // next lookup is O(1).
     let hint = (pa >> 12) as usize & PC_MASK;
     let cand = core::ptr::read(core::ptr::addr_of!(PC_PA_MAP).cast::<u16>().add(hint)) as usize;
     if cand != 0 {
         let idx = cand - 1;
         let e = pc_get(idx);
         if e.state == PC_LIVE && e.pa == pa {
+            let gen = if pc_gen(idx) == 0 { pc_gen_bump(idx) } else { pc_gen(idx) };
+            let _ = crate::frame::set_owner(pa, idx as u16, gen);
             return Some(idx);
         }
     }
     for idx in 0..PC_SLOTS {
         let e = pc_get(idx);
         if e.state == PC_LIVE && e.pa == pa {
+            let gen = if pc_gen(idx) == 0 { pc_gen_bump(idx) } else { pc_gen(idx) };
+            let _ = crate::frame::set_owner(pa, idx as u16, gen);
             return Some(idx);
         }
     }
@@ -2976,6 +3026,9 @@ unsafe fn pc_remove_locked(idx: usize) -> Option<u64> {
     let e = pc_get(idx);
     if e.state != PC_LIVE {
         return None;
+    }
+    if e.pa != 0 {
+        pc_clear_owner(idx, e.pa);
     }
     pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
     if PC_USED > 0 {
@@ -3065,6 +3118,8 @@ unsafe fn pc_insert_locked(
         _pad: 0,
     };
     pc_put(idx, e);
+    let gen = pc_gen_bump(idx);
+    let _ = crate::frame::set_owner(pa, idx as u16, gen);
     core::ptr::write(
         core::ptr::addr_of_mut!(PC_PA_MAP).cast::<u16>().add((pa >> 12) as usize & PC_MASK),
         (idx + 1) as u16,
@@ -3364,6 +3419,7 @@ pub unsafe fn pagecache_put(pa: u64) {
                 e.refs -= 1;
             }
             if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_clear_owner(idx, pa);
                 pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
                 if PC_USED > 0 {
                     PC_USED -= 1;
@@ -3487,6 +3543,7 @@ pub unsafe fn pagecache_sync_pa(pa: u64) -> Result<(), ()> {
                 e.refs -= 1;
             }
             if e.refs == 0 && e.flags & PC_F_REMOVED != 0 {
+                pc_clear_owner(idx, pa);
                 pc_put(idx, PcEntry { state: PC_TOMBSTONE, ..PcEntry::empty() });
                 if PC_USED > 0 {
                     PC_USED -= 1;
