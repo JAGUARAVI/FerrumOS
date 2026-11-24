@@ -1,0 +1,201 @@
+{
+  "rows": {
+    "baseline": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 8194130142,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 68782382,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 58053808,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 213937656,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 2048,
+        "cycles": 52178034,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "pipe_stream": {
+        "abi": "linux",
+        "n": 64,
+        "cycles": 5254982088,
+        "bytes": 4194304,
+        "calls": 64,
+        "error": null
+      },
+      "unix_stream": {
+        "abi": "linux",
+        "n": 16,
+        "cycles": 174038878,
+        "bytes": 1048576,
+        "calls": 16,
+        "error": null
+      },
+      "epoll_wake": {
+        "abi": "linux",
+        "n": 200,
+        "cycles": 5383271094,
+        "bytes": 200,
+        "calls": 200,
+        "error": null
+      },
+      "poll_batch": {
+        "abi": "linux",
+        "n": 1000,
+        "cycles": 1535146986,
+        "bytes": 64000,
+        "calls": 128,
+        "error": null
+      },
+      "mincore": {
+        "abi": "linux",
+        "n": 51200,
+        "cycles": 194929422,
+        "bytes": 51200,
+        "calls": 50,
+        "error": null
+      },
+      "getdents": {
+        "abi": "linux",
+        "n": 10040,
+        "cycles": 987745686,
+        "bytes": 160,
+        "calls": 160,
+        "error": null
+      }
+    },
+    "candidate": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 3431044576,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 171013842,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 49727154,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 398516054,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 65134740,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null
+      },
+      "pipe_stream": {
+        "abi": "linux",
+        "n": 64,
+        "cycles": 3376117696,
+        "bytes": 4194304,
+        "calls": 64,
+        "error": null
+      },
+      "unix_stream": {
+        "abi": "linux",
+        "n": 16,
+        "cycles": 353723348,
+        "bytes": 1048576,
+        "calls": 16,
+        "error": null
+      },
+      "epoll_wake": {
+        "abi": "linux",
+        "n": 200,
+        "cycles": 212849500,
+        "bytes": 200,
+        "calls": 200,
+        "error": null
+      },
+      "poll_batch": {
+        "abi": "linux",
+        "n": 1000,
+        "cycles": 771778918,
+        "bytes": 64000,
+        "calls": 128,
+        "error": null
+      },
+      "mincore": {
+        "abi": "linux",
+        "n": 51200,
+        "cycles": 4907164,
+        "bytes": 51200,
+        "calls": 50,
+        "error": null
+      },
+      "getdents": {
+        "abi": "linux",
+        "n": 9900,
+        "cycles": 228454692,
+        "bytes": 160,
+        "calls": 160,
+        "error": null
+      }
+    }
+  },
+  "tsc_per_us": {
+    "baseline": 24066.914,
+    "candidate": 35518.084
+  },
+  "ratios": {
+    "epoll_wake": 25.291443456526796,
+    "file_read_1m": 0.8010784106914375,
+    "file_write_1m": 0.5368357280783473,
+    "getdents": 4.323595533769996,
+    "memfd_read_1m": 1.1674468239223985,
+    "memfd_write_1m": 0.40220359472422124,
+    "mincore": 39.72343740702369,
+    "pipe_ring": 2.3882319102810747,
+    "pipe_stream": 1.556516259556373,
+    "poll_batch": 1.9891019956572589,
+    "unix_stream": 0.4920197634225717
+  }
+}

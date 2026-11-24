@@ -169,3 +169,135 @@ empty/full pipes, and `poll`/`select` readiness plus `POLLHUP`.
   the BSP and the required SMP suite (`smp_test.py`) passes; this is not a
   regression from the pipe work, but a Linux-ABI-on-SMP gap worth fixing
   separately.
+
+## Phase 0: slice-copied rings, batched copies and pipe-backed epoll
+
+Status: implemented and measured on QEMU/TCG.  This section extends the wait
+queue design above; the queue and waiter code is unchanged.
+
+### Ring copies
+
+`pipe::ring_write`/`ring_read` (kernel/src/pipe.rs) copy each contiguous run of
+the 4 KiB ring with `copy_from_slice`, wrapping at the boundary, instead of one
+byte per loop iteration.  The native and Linux pipe paths now use a 4 KiB
+scratch buffer (`PIPE_SIZE`) rather than 256/512 bytes, so a full ring crosses
+the syscall boundary in one copy.  PTY reads, canonical line flush and
+slave-to-master output use slice copies too; ONLCR expansion keeps the exact
+previous CRLF/drop rule.
+
+AF_UNIX needed no ring change on this base: an endpoint already stores a
+`Vec<u8>` per `Segment` and copies with `to_vec`/`write_user`, so there is no
+byte-at-a-time loop in `unix_socket.rs`.  The native AF_UNIX write chunk was
+raised from 2 KiB to 64 KiB (one segment per write) because 2 KiB chunks turned
+a 1 MiB write into 512 queued segments, beyond the 64-segment bound.
+
+### Batched user copies
+
+* `poll(2)`: one `copy_from_user` and one `write_user` per 64 `pollfd`
+  entries (512 bytes), instead of two copies per descriptor.  The native
+  `SYS_POLL` path does the same and hoists the fd-table lookup out of the loop.
+* `mincore(2)`: fills a 512-byte result batch and copies it once; a 4 MiB
+  range is eight user copies instead of 1,024.
+* `epoll_wait`: events are serialized into a 16-entry stack buffer and copied
+  once per wait instead of one 12-byte `write_user` per event.
+* `getdents64`: entries are serialized straight into the 2 KiB return buffer.
+  The old path built `Vec<(Vec<u8>, u64, u8)>` of every entry (one allocation
+  per name) on every call and then skipped `offset` entries, so a 500-entry
+  directory cost ~1,500 allocations per enumeration.
+
+### Pipe-backed epoll waits
+
+`Epoll` now carries a 16-bit `hot` bitmap.  Entries ready at the previous wait
+are polled first; once `maxevents` results are collected the cold entries are
+not polled at all.  This is purely local state, so level/edge/one-shot
+semantics are the same as before.
+
+When a wait would block and every armed entry is a pipe read/write end,
+`epoll_wait` calls `pipe::arm_pipes`: under `PIPE_LOCK` it tests all watched
+endpoints, registers the task in each bounded waiter array, and publishes
+`TASK_SLEEPING` before releasing the lock.  A writer/reader/close therefore
+cannot lose the wakeup.  The task sleeps until data, space, EOF or the epoll
+deadline, then rescans.  This removes the 2 ms timer from the common shell and
+browser case.  Mixed epoll sets (signalfd, timerfd, sockets, PTYs) keep the
+2 ms timer path; all-pipe sets whose waiter arrays are full fall back to a 1 ms
+retry.
+
+An edge that has already been delivered keeps the entry out of the watch set
+until a scan observes `rev == 0`; without that, an undrained EPOLLET pipe would
+wake the waiter immediately forever.  The ABI's edge model is a change in the
+readiness snapshot, not a source-side event queue; `tests/linux/ipc.c` asserts
+that model explicitly.
+
+### Measured
+
+`tests/perf/ipc_perf.py` builds one native probe and one static glibc probe,
+boots the same disk image on a baseline and a candidate kernel, and reports
+median cycles over alternating boots.  All numbers are QEMU/TCG guest TSC
+cycles on the shared 4-vCPU host; absolute values move with host load, so only
+the baseline/candidate ratio in the same campaign is meaningful.
+
+Campaign `ipc-native-ab5` (5 boots per kernel, native probe only):
+
+| row | baseline median | candidate median | candidate advantage |
+|---|---:|---:|---:|
+| 4 KiB pipe write+read x2000 | 8,817,436,022 | 4,363,307,256 | 2.02x |
+| 1 MiB /tmp read (64 KiB requests) | 578,607,230 | 165,861,972 | 3.49x |
+| 1 MiB /tmp write (one request) | 547,852,400 | 194,772,588 | 2.81x |
+| 1 MiB memfd read | 372,170,286 | 197,168,112 | 1.89x |
+| 1 MiB memfd write | 202,338,924 | 403,291,680 | 0.50x (noisy) |
+
+The memfd-write row is not a claim: its per-boot samples ranged 50-764 M
+cycles on the candidate and 68-590 M on the baseline, so the median flips with
+host load.  The file rows and the within-boot 64 KiB-request/2 KiB-pattern pair
+are the evidence for the chunk change.
+
+Campaign `ipc-pair3` (3 boots per kernel, native probe only) adds a within-boot
+control: the same 64 KiB payload is moved once through a large request and once
+through the old small-request pattern, so host speed cancels.
+
+| 64 KiB payload | baseline | candidate | candidate vs baseline |
+|---|---:|---:|---:|
+| read with one 64 KiB request (loop until full) | 4,873,066 | 2,946,244 | 1.65x |
+| read as 128 x 512 B | 4,779,564 | 5,535,422 | 0.86x (control) |
+| write with one 64 KiB request | 5,860,300 | 3,814,386 | 1.54x |
+| write as 32 x 2 KiB | 4,820,010 | 5,869,734 | 0.82x (control) |
+| 1 MiB single write (memfs growth included) | 244,061,070 | 418,885,466 | 0.58x (gap) |
+
+Within one kernel, the large/small ratio is 0.98 (read) and 0.82 (write) on the
+baseline and 1.88 / 1.54 on the candidate: the request size is what changed.
+The 1 MiB row is a known gap: on memfs the node grows from 0 to 1 MiB and the
+copy-on-grow work dominates; the candidate's 16 x 64 KiB chunks do not reduce
+that work, and the row stays slower.  A 64 KiB write, which is the FFS2
+transaction granularity that matters, is faster.  The FFS2 commit count itself
+is structural (one mount write per 64 KiB instead of 32) and was not re-measured
+on the ATA path in this worktree.
+
+Campaign `ipc-ab3` (3 boots per kernel, both probes per boot; the table is
+the median recomputed from the committed `run.log`, while that directory's
+`summary.md` was generated with the earlier minimum statistic):
+
+| row | baseline median | candidate median | candidate advantage |
+|---|---:|---:|---:|
+| epoll round-trip wake x200 | 6,232,268,692 | 380,751,656 | 16.4x |
+| poll 128 fds x1000 | 2,219,317,398 | 1,031,681,866 | 2.15x |
+| mincore 4 MiB x50 | 237,022,030 | 8,607,378 | 27.5x |
+| getdents 500 entries x20 | 1,004,484,642 | 376,030,592 | 2.67x |
+| 4 MiB pipe stream (64 KiB writes) | 6,371,782,418 | 4,049,225,948 | 1.57x |
+| 1 MiB AF_UNIX stream | 808,862,898 | 411,266,520 | 1.97x (unchanged path, drift) |
+
+The AF_UNIX row is a control: its Linux data path was not changed, so its
+apparent 2x is host drift, not an improvement.  The epoll, mincore, poll,
+getdents and pipe rows are far outside that drift.
+
+### What remains
+
+* Event-driven epoll waits cover all-pipe sets only.  signalfd/timerfd/
+  evdev/socket/PTY sets still use the 2 ms timer.
+* `epoll_wait` still rescans the whole 16-entry table when no hot entry
+  produces an event; the hot bitmap only avoids the cold half once
+  `maxevents` is satisfied.
+* `getdents64` is allocation-free but still starts from entry 0 on every call
+  and skips `offset` entries.  A true continuation cursor needs per-open
+  state (shared with the storage stream's `getdents` work).
+* Ring capacity is still 4 KiB per pipe, so 64 KiB single writes block in
+  4 KiB quanta even though each quantum is now one memcpy.

@@ -9,13 +9,15 @@
 // stream sockets on a /tmp path and in the abstract namespace, SO_PEERCRED,
 // SO_PASSCRED, SOCK_STREAM/SOCK_DGRAM/SOCK_SEQPACKET socketpairs, SCM_RIGHTS
 // fd passing, shutdown/EOF, PTY master/slave with termios and winsize ioctls,
-// pipe2/fcntl(O_NONBLOCK), and poll readiness/timeout.
+// pipe2/fcntl(O_NONBLOCK), and poll readiness/timeout, plus epoll
+// level/edge/one-shot state and blocking pipe wakeups.
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -29,6 +31,7 @@
 #include <sys/types.h>
 #include <sys/un.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef MFD_CLOEXEC
@@ -660,6 +663,149 @@ static void test_poll(void) {
     close(p[0]);
 }
 
+// ---------------------------------------------------------------------------
+// epoll: level/edge/one-shot state and event-driven pipe wakeups
+// ---------------------------------------------------------------------------
+static void *epoll_writer(void *arg) {
+    int fd = *(int *)arg;
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 20 * 1000 * 1000};
+    nanosleep(&ts, NULL);
+    ssize_t n = write(fd, "e", 1);
+    *(int *)arg = (n == 1) ? 1 : 0;
+    return NULL;
+}
+
+static void test_epoll(void) {
+    int a[2], b[2];
+    if (pipe(a) != 0 || pipe(b) != 0) {
+        check(0, "EPOLL-PIPE");
+        return;
+    }
+    int ep = epoll_create1(0);
+    check(ep >= 0, "EPOLL-CREATE");
+    if (ep < 0) {
+        close(a[0]); close(a[1]); close(b[0]); close(b[1]);
+        return;
+    }
+    struct epoll_event ev, got[4];
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.u64 = 1;
+    check(epoll_ctl(ep, EPOLL_CTL_ADD, a[0], &ev) == 0, "EPOLL-ADD-A");
+    ev.data.u64 = 2;
+    check(epoll_ctl(ep, EPOLL_CTL_ADD, b[0], &ev) == 0, "EPOLL-ADD-B");
+
+    check(write(b[1], "b", 1) == 1, "EPOLL-B-WRITE");
+    check(epoll_wait(ep, got, 1, 1000) == 1 && got[0].data.u64 == 2 &&
+              (got[0].events & EPOLLIN), "EPOLL-READY-B");
+    // Level-triggered: still ready while the byte is unread.
+    check(epoll_wait(ep, got, 1, 0) == 1 && got[0].data.u64 == 2,
+          "EPOLL-LEVEL");
+    char c;
+    check(read(b[0], &c, 1) == 1, "EPOLL-DRAIN-B");
+    check(epoll_wait(ep, got, 4, 50) == 0, "EPOLL-IDLE");
+
+    // Edge-triggered: one delivery per readiness transition.
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.u64 = 2;
+    check(epoll_ctl(ep, EPOLL_CTL_MOD, b[0], &ev) == 0, "EPOLL-MOD-ET");
+    check(write(b[1], "b", 1) == 1, "EPOLL-ET-WRITE");
+    check(epoll_wait(ep, got, 4, 1000) == 1 && got[0].data.u64 == 2,
+          "EPOLL-ET-ONCE");
+    check(epoll_wait(ep, got, 4, 50) == 0, "EPOLL-ET-QUIET");
+    check(read(b[0], &c, 1) == 1, "EPOLL-ET-DRAIN");
+    // Observe the not-ready state: this epoll implementation records edges as
+    // changes in the readiness snapshot, so a drain+write with no intervening
+    // wait is one continuous edge.
+    check(epoll_wait(ep, got, 4, 50) == 0, "EPOLL-ET-DRAIN-IDLE");
+    check(write(b[1], "b", 1) == 1, "EPOLL-ET-WRITE2");
+    check(epoll_wait(ep, got, 4, 1000) == 1 && got[0].data.u64 == 2,
+          "EPOLL-ET-AGAIN");
+    check(read(b[0], &c, 1) == 1, "EPOLL-ET-DRAIN2");
+
+    // One-shot: delivered once, disarmed until EPOLL_CTL_MOD re-arms it.
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ev.data.u64 = 2;
+    check(epoll_ctl(ep, EPOLL_CTL_MOD, b[0], &ev) == 0, "EPOLL-MOD-ONESHOT");
+    check(write(b[1], "b", 1) == 1, "EPOLL-OS-WRITE");
+    check(epoll_wait(ep, got, 4, 1000) == 1 && got[0].data.u64 == 2,
+          "EPOLL-OS-ONCE");
+    check(epoll_wait(ep, got, 4, 50) == 0, "EPOLL-OS-DISARMED");
+    check(epoll_ctl(ep, EPOLL_CTL_MOD, b[0], &ev) == 0, "EPOLL-OS-REARM");
+    check(epoll_wait(ep, got, 4, 1000) == 1 && got[0].data.u64 == 2,
+          "EPOLL-OS-REARMED");
+    check(read(b[0], &c, 1) == 1, "EPOLL-OS-DRAIN");
+
+    // Blocking epoll_wait on a pipe must be woken by a writer, not by the
+    // 2 ms timer scan.
+    ev.events = EPOLLIN;
+    ev.data.u64 = 1;
+    check(epoll_ctl(ep, EPOLL_CTL_MOD, a[0], &ev) == 0, "EPOLL-MOD-A");
+    int slot = a[1];
+    pthread_t th;
+    check(pthread_create(&th, NULL, epoll_writer, &slot) == 0, "EPOLL-THREAD");
+    int n = epoll_wait(ep, got, 1, 1000);
+    pthread_join(th, NULL);
+    check(n == 1 && got[0].data.u64 == 1 && (got[0].events & EPOLLIN),
+          "EPOLL-BLOCK-WAKE");
+    check(slot == 1, "EPOLL-WRITER-OK");
+    check(read(a[0], &c, 1) == 1, "EPOLL-A-DRAIN");
+
+    // Peer close reports HUP through the same pipe readiness path.
+    ev.events = EPOLLIN;
+    ev.data.u64 = 2;
+    check(epoll_ctl(ep, EPOLL_CTL_MOD, b[0], &ev) == 0, "EPOLL-MOD-B-HUP");
+    close(b[1]);
+    check(epoll_wait(ep, got, 4, 1000) >= 1 && got[0].data.u64 == 2 &&
+              (got[0].events & (EPOLLHUP | EPOLLIN)), "EPOLL-HUP");
+
+    close(ep);
+    close(a[0]);
+    close(a[1]);
+    close(b[0]);
+}
+
+// poll(2) over more descriptors than one 64-entry copy batch.
+static void test_poll_batch(void) {
+    enum { PAIRS = 40, FDS = PAIRS * 2 };
+    int p[PAIRS][2];
+    struct pollfd pf[FDS];
+    int made = 0;
+    for (int i = 0; i < PAIRS; i++) {
+        if (pipe(p[i]) != 0) break;
+        pf[made].fd = p[i][0];
+        pf[made].events = POLLIN;
+        pf[made].revents = 0;
+        made++;
+        pf[made].fd = p[i][1];
+        pf[made].events = POLLIN; // write ends never report POLLIN
+        pf[made].revents = 0;
+        made++;
+    }
+    check(made == FDS, "POLL-BATCH-PIPES");
+    if (made == FDS) {
+        check(poll(pf, FDS, 0) == 0, "POLL-BATCH-EMPTY");
+        for (int i = 0; i < FDS; i++) pf[i].revents = 0;
+        check(write(p[PAIRS - 1][1], "q", 1) == 1, "POLL-BATCH-WRITE");
+        int r = poll(pf, FDS, 1000);
+        int ready = 0;
+        for (int i = 0; i < FDS; i++) {
+            if (pf[i].revents) ready++;
+        }
+        check(r == 1 && ready == 1 &&
+                  (pf[2 * (PAIRS - 1)].revents & POLLIN),
+              "POLL-BATCH-READY");
+        char c;
+        check(read(p[PAIRS - 1][0], &c, 1) == 1, "POLL-BATCH-DRAIN");
+        for (int i = 0; i < FDS; i++) pf[i].revents = 0;
+        check(poll(pf, FDS, 50) == 0, "POLL-BATCH-TIMEOUT");
+    }
+    for (int i = 0; i < made / 2; i++) {
+        close(p[i][0]);
+        close(p[i][1]);
+    }
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     printf("IPC-GATE start pid=%d\n", (int)getpid());
@@ -673,6 +819,8 @@ int main(void) {
     test_passcred();
     test_pty();
     test_poll();
+    test_epoll();
+    test_poll_batch();
     printf("IPC-RESULT failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

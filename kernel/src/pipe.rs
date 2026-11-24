@@ -236,22 +236,52 @@ pub fn close_write(id: u8) {
     close_common(id, false);
 }
 
+/// Copy `data` into the ring, wrapping at the 4 KiB boundary.  The caller
+/// holds `PIPE_LOCK`; both edges move in one bounded `copy_from_slice` per
+/// contiguous run instead of one byte per iteration.
+fn ring_write(p: &mut Pipe, data: &[u8]) -> usize {
+    let space = PIPE_SIZE - p.count as usize;
+    let n = data.len().min(space);
+    if n == 0 {
+        return 0;
+    }
+    let head = p.head as usize;
+    let first = n.min(PIPE_SIZE - head);
+    p.buf[head..head + first].copy_from_slice(&data[..first]);
+    let rest = n - first;
+    if rest > 0 {
+        p.buf[..rest].copy_from_slice(&data[first..first + rest]);
+    }
+    p.head = ((head + n) & (PIPE_SIZE - 1)) as u16;
+    p.count += n as u16;
+    n
+}
+
+/// Copy up to `out.len()` bytes out of the ring, wrapping at the boundary.
+fn ring_read(p: &mut Pipe, out: &mut [u8]) -> usize {
+    let n = out.len().min(p.count as usize);
+    if n == 0 {
+        return 0;
+    }
+    let tail = p.tail as usize;
+    let first = n.min(PIPE_SIZE - tail);
+    out[..first].copy_from_slice(&p.buf[tail..tail + first]);
+    let rest = n - first;
+    if rest > 0 {
+        out[first..first + rest].copy_from_slice(&p.buf[..rest]);
+    }
+    p.tail = ((tail + n) & (PIPE_SIZE - 1)) as u16;
+    p.count -= n as u16;
+    n
+}
+
 pub fn write(id: u8, data: &[u8]) -> usize {
     let mut wakes = WakeList::new();
     let n;
     {
         let _g = PIPE_LOCK.lock();
         let Some(p) = get_mut(id) else { return 0 };
-        n = {
-            let mut n = 0;
-            while n < data.len() && (p.count as usize) < PIPE_SIZE {
-                p.buf[p.head as usize] = data[n];
-                p.head = ((p.head as usize + 1) % PIPE_SIZE) as u16;
-                p.count += 1;
-                n += 1;
-            }
-            n
-        };
+        n = ring_write(p, data);
         if n > 0 {
             take_waiters(&mut p.read_waiters, &mut wakes);
         }
@@ -270,13 +300,7 @@ pub fn read(id: u8, out: &mut [u8]) -> Option<usize> {
         if p.count == 0 {
             return if p.writers == 0 { Some(0) } else { None };
         }
-        let mut n = 0;
-        while n < out.len() && p.count > 0 {
-            out[n] = p.buf[p.tail as usize];
-            p.tail = ((p.tail as usize + 1) % PIPE_SIZE) as u16;
-            p.count -= 1;
-            n += 1;
-        }
+        let n = ring_read(p, out);
         ret = Some(n);
         if n > 0 {
             take_waiters(&mut p.write_waiters, &mut wakes);
@@ -369,6 +393,77 @@ pub fn cancel_wait(id: u8, read: bool, slot: u32) {
             waiter_remove(&mut p.write_waiters, slot);
         }
     }
+}
+
+/// One pipe endpoint watched by an epoll object.  `want` is the caller's
+/// readiness mask for that direction (POLLIN on a read end, POLLOUT on a
+/// write end); HUP is always reported by `pipe::readiness`, so it always
+/// wakes.
+#[derive(Clone, Copy)]
+pub struct Watch {
+    pub id: u8,
+    pub read: bool,
+    pub want: bool,
+}
+
+/// Atomically test every watched pipe and register `slot` on all of them, so
+/// an epoll wait over pipes can sleep until data/space/EOF instead of polling
+/// a 2 ms timer.  The test, registration and `sched::prepare_sleep` all happen
+/// under `PIPE_LOCK`, which the writer/reader/close paths also take before
+/// collecting waiters: a wakeup cannot be lost between the test and the sleep.
+///
+/// Returns `WAIT_READY` when any watch is already satisfied, `WAIT_SLEEPING`
+/// when the caller must call `schedule()` and then `cancel_wait` each id, and
+/// `WAIT_NOROOM` when a bounded waiter array is full (the caller must fall
+/// back to a timed retry, never sleep untracked).
+pub fn arm_pipes(watches: &[Watch], slot: u32, deadline: u64) -> u8 {
+    let _g = PIPE_LOCK.lock();
+    for w in watches {
+        let ready = match get_mut(w.id) {
+            None => true,
+            Some(p) if w.read => (w.want && p.count > 0) || p.writers == 0,
+            Some(p) => w.want && (p.count as usize) < PIPE_SIZE,
+        };
+        if ready {
+            return WAIT_READY;
+        }
+    }
+    let mut added = 0usize;
+    for w in watches {
+        let Some(p) = get_mut(w.id) else {
+            // Cannot happen under the same lock as the readiness pass, but
+            // never leave a partial registration behind if it does.
+            for prev in &watches[..added] {
+                let Some(q) = get_mut(prev.id) else { continue };
+                if prev.read {
+                    waiter_remove(&mut q.read_waiters, slot);
+                } else {
+                    waiter_remove(&mut q.write_waiters, slot);
+                }
+            }
+            return WAIT_READY;
+        };
+        let list = if w.read {
+            &mut p.read_waiters
+        } else {
+            &mut p.write_waiters
+        };
+        if !waiter_add(list, slot) {
+            for prev in &watches[..added] {
+                let Some(q) = get_mut(prev.id) else { continue };
+                if prev.read {
+                    waiter_remove(&mut q.read_waiters, slot);
+                } else {
+                    waiter_remove(&mut q.write_waiters, slot);
+                }
+            }
+            return WAIT_NOROOM;
+        }
+        added += 1;
+    }
+    // Publish SLEEPING while the wait-queue lock is still held.
+    unsafe { sched::prepare_sleep(deadline) };
+    WAIT_SLEEPING
 }
 
 /// Drop every waiter registration owned by a task that is exiting.  Called on

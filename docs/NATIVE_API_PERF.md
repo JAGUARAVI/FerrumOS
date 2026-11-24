@@ -299,3 +299,55 @@ Logs committed with this milestone:
 * `tests/perf/results/m1-base-fast/` (entry-point baseline)
 * `tests/perf/results/m1-opt/` (2 standard candidate boots)
 * `tests/perf/results/m1-opt-fast/` (entry-point candidate)
+
+## Phase 0 follow-up: native file/memfd/unix chunk sizes
+
+Status: implemented and measured on QEMU/TCG (branch `perf-ipc`, base
+`e86a641f`).  Numbers below are guest TSC cycles; the shared host moves them
+by 2-4x between boots, so use the paired ratio, not the absolute value.
+
+Changes in `kernel/src/syscall.rs`:
+
+* `SYS_READ` on a regular file or memfd returns up to **64 KiB** instead of
+  512 B / 2 KiB.  The VFS/page-cache path is still walked in 4 KiB chunks, so
+  this is one syscall and no large kernel heap buffer.
+* `SYS_WRITE` on a regular file or memfd materialises up to **64 KiB** in one
+  VFS/mount write (one FFS2 COW transaction for a 64 KiB write instead of 32).
+  The buffer is heap-backed only above 2 KiB and reused across chunks.
+* Native AF_UNIX writes use one 64 KiB segment per chunk instead of 2 KiB.
+* Native pipe scratch buffers are 4 KiB on both read and write.
+
+The first implementation used a 1 MiB write buffer.  It was measured slower
+than 64 KiB because the kernel heap serves a 1 MiB request from the
+contiguous-page path (256 pages per syscall); the A/B environment is recorded
+in `docs/PIPE_WAITQ.md`.  64 KiB still removes 32 of 33 commits for a 64 KiB
+FFS2 write and keeps the heap request at 16 pages.
+
+Matched probe: `tests/perf/ipc_native_probe.rs` + `tests/perf/ipc_perf.py`.
+Campaign `ipc-native-ab5` (5 alternating boots) measured 3.49x for the 1 MiB
+read and 2.81x for the 1 MiB write, but the host drifted enough that a later
+3-boot campaign (`ipc-pair3`) put the same rows at 2.48x and 0.58x.  The stable
+evidence is the within-boot pair, where the same 64 KiB payload is moved with
+one large request and with the old pattern:
+
+| workload (64 KiB payload) | baseline median | candidate median | advantage |
+|---|---:|---:|---:|
+| one 64 KiB read request (loop) | 4,873,066 | 2,946,244 | 1.65x |
+| 128 x 512 B reads | 4,779,564 | 5,535,422 | control |
+| one 64 KiB write request | 5,860,300 | 3,814,386 | 1.54x |
+| 32 x 2 KiB writes | 4,820,010 | 5,869,734 | control |
+| 1 MiB single write (memfs growth) | 244,061,070 | 418,885,466 | 0.58x gap |
+| 4 KiB pipe write+read x2000 | 8,985,021,496 | 4,404,794,900 | 2.04x |
+
+Within one kernel the large/small ratio moves from 0.98/0.82 (baseline) to
+1.88/1.54 (candidate), which isolates the request size from host speed.  The
+1 MiB memfs write is slower on the candidate because growing a memfs node from
+0 to 1 MiB dominates and 16 larger chunks do not reduce that copy work; it
+remains a documented gap, not a claim.  FFS2's gain is the commit count (one
+COW transaction per 64 KiB instead of 32); it was not re-measured on ATA here.
+
+Remaining gaps: the native `SYS_READ` still returns a short read at 64 KiB
+(callers must loop), writes still start a new FFS2 transaction per 64 KiB
+until the storage stream lands writeback, and memfd writes have no batching
+win.  The native VM still has no page-cache mapping path, so the 4 KiB copy
+through kernel memory remains.

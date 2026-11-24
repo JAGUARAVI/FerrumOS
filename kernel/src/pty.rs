@@ -500,14 +500,61 @@ fn push_out(p: &mut Pty, b: u8) {
     p.out.push(b);
 }
 
+/// Bulk slave-to-master output.  Non-newline runs are copied with
+/// `extend_from_slice`; an ONLCR newline still expands to CRLF with the same
+/// "drop it when only one byte fits" rule as `push_out`.
+fn push_out_slice(p: &mut Pty, data: &[u8]) {
+    let oflag = u32::from_le_bytes(p.termios[4..8].try_into().unwrap());
+    if oflag & OPOST == 0 {
+        let room = QUEUE.saturating_sub(p.out.len());
+        p.out.extend_from_slice(&data[..data.len().min(room)]);
+        return;
+    }
+    let onlcr = oflag & ONLCR != 0;
+    let mut start = 0usize;
+    while start < data.len() {
+        if p.out.len() >= QUEUE {
+            return;
+        }
+        if onlcr {
+            match data[start..].iter().position(|&b| b == b'\n') {
+                Some(rel) => {
+                    let end = start + rel;
+                    let room = QUEUE.saturating_sub(p.out.len());
+                    let run = (end - start).min(room);
+                    p.out.extend_from_slice(&data[start..start + run]);
+                    if run < end - start || p.out.len() >= QUEUE {
+                        return;
+                    }
+                    if p.out.len() + 2 <= QUEUE {
+                        p.out.push(b'\r');
+                        p.out.push(b'\n');
+                    }
+                    start = end + 1;
+                }
+                None => {
+                    let room = QUEUE.saturating_sub(p.out.len());
+                    let n = (data.len() - start).min(room);
+                    p.out.extend_from_slice(&data[start..start + n]);
+                    return;
+                }
+            }
+        } else {
+            let room = QUEUE.saturating_sub(p.out.len());
+            let n = (data.len() - start).min(room);
+            p.out.extend_from_slice(&data[start..start + n]);
+            return;
+        }
+    }
+}
+
 fn flush_line(p: &mut Pty, add_newline: bool) {
     if add_newline && p.ready.len() < QUEUE {
         p.ready.push(b'\n');
     }
-    while !p.line.is_empty() && p.ready.len() < QUEUE {
-        let b = p.line.remove(0);
-        p.ready.push(b);
-    }
+    let room = QUEUE.saturating_sub(p.ready.len());
+    let n = room.min(p.line.len());
+    p.ready.extend_from_slice(&p.line[..n]);
     p.line.clear();
 }
 
@@ -668,9 +715,7 @@ fn take_ready(p: &mut Pty, out: &mut [u8]) -> Option<usize> {
         return None;
     }
     let n = out.len().min(p.ready.len());
-    for i in 0..n {
-        out[i] = p.ready[i];
-    }
+    out[..n].copy_from_slice(&p.ready[..n]);
     p.ready.drain(..n);
     Some(n)
 }
@@ -698,9 +743,7 @@ pub unsafe fn read(
                             hung = p.hung_up;
                         } else {
                             let count = out.len().min(p.out.len());
-                            for i in 0..count {
-                                out[i] = p.out[i];
-                            }
+                            out[..count].copy_from_slice(&p.out[..count]);
                             p.out.drain(..count);
                             n = Some(count);
                         }
@@ -773,9 +816,7 @@ pub unsafe fn write(id: u8, master: bool, data: &[u8], nonblock: bool) -> i64 {
                     if p.out.len() + data.len() > QUEUE {
                         full = true;
                     } else {
-                        for &b in data {
-                            push_out(p, b);
-                        }
+                        push_out_slice(p, data);
                         done = data.len();
                     }
                 }

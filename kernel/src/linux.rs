@@ -1645,7 +1645,7 @@ unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) ->
     }
     let deadline = crate::pit::ticks().saturating_add(60_000);
     let slot = sched::current_pid();
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let mut done = 0usize;
     while done < len {
         let n = (len - done).min(buf.len());
@@ -3716,11 +3716,24 @@ fn sys_mincore(r: &LinuxRegs) -> i64 {
         let pml4 = (*t).pml4;
         let mut va = start;
         let mut out = vec;
+        // One result byte per page used to be one user copy per page.  Fill a
+        // 512-byte batch and copy it once; the tail is flushed below.
+        let mut batch = [0u8; 512];
+        let mut used = 0usize;
         while va < end {
-            let present = if vmm::walk(pml4, va).is_some() { 1u8 } else { 0u8 };
-            if write_user(pml4, out, &[present]).is_err() { return EFAULT as i64; }
-            out += 1;
+            batch[used] = if vmm::walk(pml4, va).is_some() { 1u8 } else { 0u8 };
+            used += 1;
             va += 4096;
+            if used == batch.len() {
+                if write_user(pml4, out, &batch[..used]).is_err() {
+                    return EFAULT as i64;
+                }
+                out += used as u64;
+                used = 0;
+            }
+        }
+        if used > 0 && write_user(pml4, out, &batch[..used]).is_err() {
+            return EFAULT as i64;
         }
     }
     0
@@ -7271,6 +7284,9 @@ fn poll_one(fd: i32, events: u16) -> u16 {
 /// `docs/IPC_ABI.md`.
 fn sys_poll(r: &LinuxRegs) -> i64 {
     const MAX_NFDS: usize = 1024;
+    /// One user copy in and one out per 64 `pollfd` entries (512 bytes)
+    /// instead of two copies per descriptor.
+    const PFD_BATCH: usize = 64;
     let nfds = r.rsi as usize;
     if nfds > MAX_NFDS {
         return EINVAL as i64;
@@ -7284,25 +7300,34 @@ fn sys_poll(r: &LinuxRegs) -> i64 {
     };
     loop {
         let mut ready = 0i64;
-        for i in 0..nfds {
-            let va = match r.rdi.checked_add((i * 8) as u64) {
+        let mut base = 0usize;
+        while base < nfds {
+            let count = (nfds - base).min(PFD_BATCH);
+            let va = match r.rdi.checked_add((base * 8) as u64) {
                 Some(v) => v,
                 None => return EFAULT as i64,
             };
-            let mut pfd = [0u8; 8];
-            if unsafe { copy_from_user(pml4, va, &mut pfd) }.is_err() {
+            let mut buf = [0u8; PFD_BATCH * 8];
+            let bytes = count * 8;
+            if unsafe { copy_from_user(pml4, va, &mut buf[..bytes]) }.is_err() {
                 return EFAULT as i64;
             }
-            let fd = i32::from_le_bytes([pfd[0], pfd[1], pfd[2], pfd[3]]);
-            let events = u16::from_le_bytes([pfd[4], pfd[5]]);
-            let revents = poll_one(fd, events);
-            let bytes = revents.to_le_bytes();
-            if unsafe { write_user(pml4, va + 6, &bytes) }.is_err() {
+            for i in 0..count {
+                let off = i * 8;
+                let fd = i32::from_le_bytes([
+                    buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                ]);
+                let events = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+                let revents = poll_one(fd, events);
+                buf[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
+                if revents != 0 {
+                    ready += 1;
+                }
+            }
+            if unsafe { write_user(pml4, va, &buf[..bytes]) }.is_err() {
                 return EFAULT as i64;
             }
-            if revents != 0 {
-                ready += 1;
-            }
+            base += count;
         }
         if ready > 0 || timeout == 0 || crate::pit::ticks() >= deadline {
             return ready;
@@ -10762,12 +10787,17 @@ impl EpEntry {
 
 struct Epoll {
     used: bool,
+    /// Bitmap of entries that were ready at the previous wait (or were just
+    /// armed).  Ready entries are polled first so a wait with `maxevents`
+    /// already satisfied never rescans the whole 16-entry set.
+    hot: u16,
     entries: [EpEntry; EPOLL_ENTRIES],
 }
 
 impl Epoll {
     const fn new() -> Self {
-        Epoll { used: false, entries: [const { EpEntry::new() }; EPOLL_ENTRIES] }
+        Epoll { used: false, hot: 0,
+                entries: [const { EpEntry::new() }; EPOLL_ENTRIES] }
     }
 }
 
@@ -10779,6 +10809,7 @@ unsafe fn epoll_create_obj() -> Option<u8> {
             for e in EPOLLS[i].entries.iter_mut() {
                 e.used = false;
             }
+            EPOLLS[i].hot = 0;
             EPOLLS[i].used = true;
             return Some(i as u8);
         }
@@ -11362,9 +11393,10 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
         }
         let ep = &mut EPOLLS[id];
         if op == 2 {
-            for e in ep.entries.iter_mut() {
-                if e.used && e.fd == target {
-                    e.used = false;
+            for i in 0..EPOLL_ENTRIES {
+                if ep.entries[i].used && ep.entries[i].fd == target {
+                    ep.entries[i].used = false;
+                    ep.hot &= !(1u16 << i);
                     fdtable::open_put(open);
                     return 0;
                 }
@@ -11402,12 +11434,14 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
             return EOPNOTSUPP as i64;
         }
         if op == 3 {
-            for e in ep.entries.iter_mut() {
+            for i in 0..EPOLL_ENTRIES {
+                let e = &mut ep.entries[i];
                 if e.used && e.fd == target {
                     e.events = events;
                     e.data = data;
                     e.last_rev = 0;
                     e.armed = true;
+                    ep.hot |= 1u16 << i;
                     fdtable::open_put(open);
                     return 0;
                 }
@@ -11421,16 +11455,65 @@ fn sys_epoll_ctl(r: &LinuxRegs) -> i64 {
                 return EEXIST as i64;
             }
         }
-        for e in ep.entries.iter_mut() {
-            if !e.used {
-                *e = EpEntry { used: true, fd: target, events, data,
-                               last_rev: 0, armed: true };
+        for i in 0..EPOLL_ENTRIES {
+            if !ep.entries[i].used {
+                ep.entries[i] = EpEntry { used: true, fd: target, events, data,
+                                          last_rev: 0, armed: true };
+                ep.hot |= 1u16 << i;
                 fdtable::open_put(open);
                 return 0;
             }
         }
         fdtable::open_put(open);
         -28 // ENOSPC
+    }
+}
+
+/// Map an epoll entry to the pipe endpoint it watches, when the target is a
+/// pipe read/write end.  Every other descriptor kind returns `None`, which
+/// keeps the wait on the timer path.
+fn pipe_watch_target(fd: i32, events: u32) -> Option<crate::pipe::Watch> {
+    let open = unsafe { fd_open(fd) };
+    if open.is_null() {
+        return None;
+    }
+    let kind = unsafe { (*open).kind };
+    let id = unsafe { (*open).pipe };
+    let ev = events as u16;
+    let watch = match kind {
+        crate::pipe::FD_PIPE_READ => Some(crate::pipe::Watch {
+            id,
+            read: true,
+            want: ev & POLLIN != 0,
+        }),
+        crate::pipe::FD_PIPE_WRITE => Some(crate::pipe::Watch {
+            id,
+            read: false,
+            want: ev & POLLOUT != 0,
+        }),
+        _ => None,
+    };
+    unsafe { fdtable::open_put(open) };
+    watch
+}
+
+/// Sleep until one watched pipe changes or the deadline expires.  `arm_pipes`
+/// tests readiness, registers the waiter and publishes TASK_SLEEPING under
+/// `PIPE_LOCK`, so a writer cannot lose the wakeup between the test and the
+/// sleep.  Cancelling after the wake is a no-op when the wake consumed the
+/// registration.
+fn epoll_sleep_pipes(watches: &[crate::pipe::Watch], slot: u32, deadline: u64) -> u8 {
+    unsafe {
+        let flags = cpu::save_and_disable();
+        let r = crate::pipe::arm_pipes(watches, slot, deadline);
+        if r == crate::pipe::WAIT_SLEEPING {
+            sched::schedule();
+            for w in watches {
+                crate::pipe::cancel_wait(w.id, w.read, slot);
+            }
+        }
+        cpu::restore_flags(flags);
+        r
     }
 }
 
@@ -11444,6 +11527,12 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
         crate::pit::ticks().saturating_add(timeout_ms as u64)
     };
     let pml4 = unsafe { (*sched::current()).pml4 };
+    let slot = sched::current_pid();
+    // A pipe can be "ready" for a watch yet produce no deliverable epoll
+    // event (an already-delivered edge whose bytes are still queued).  Allow
+    // one immediate retry, then sleep a tick instead of spinning until the
+    // userspace timeout expires.
+    let mut ready_retries = 0u32;
     loop {
         let open = unsafe { fd_open(epfd) };
         if open.is_null() {
@@ -11459,54 +11548,132 @@ fn epoll_wait_common(epfd: i32, events_ptr: u64, maxevents: i32, timeout_ms: i64
             return EBADF as i64;
         }
         let mut n = 0i32;
+        let mut evbuf = [0u8; 12 * EPOLL_ENTRIES];
         unsafe {
-            for e in EPOLLS[id].entries.iter_mut() {
+            // Previously ready entries first, then the cold entries.  A wait
+            // that already has `maxevents` results never polls the cold set.
+            let mut hot = EPOLLS[id].hot;
+            'passes: for pass in 0..2 {
+                for i in 0..EPOLL_ENTRIES {
+                    if n >= maxevents {
+                        break 'passes;
+                    }
+                    let bit = 1u16 << i;
+                    if (hot & bit != 0) != (pass == 0) {
+                        continue;
+                    }
+                    let e = &mut EPOLLS[id].entries[i];
+                    if !e.used {
+                        hot &= !bit;
+                        continue;
+                    }
+                    if e.events & EPOLLONESHOT != 0 && !e.armed {
+                        hot &= !bit;
+                        continue;
+                    }
+                    let rev = poll_one(e.fd, e.events as u16);
+                    if rev == 0 {
+                        // Readiness disappeared; the next transition is a new
+                        // edge.  This also re-arms edge state after a drain.
+                        e.last_rev = 0;
+                        hot &= !bit;
+                        continue;
+                    }
+                    if e.events & EPOLLET != 0 && rev == e.last_rev {
+                        // Same readiness as the previous delivery: the caller
+                        // has an edge it has not consumed/observed changing.
+                        continue;
+                    }
+                    let off = (n as usize) * 12;
+                    evbuf[off..off + 4].copy_from_slice(&(rev as u32).to_le_bytes());
+                    evbuf[off + 4..off + 12].copy_from_slice(&e.data.to_le_bytes());
+                    n += 1;
+                    e.last_rev = rev;
+                    hot |= bit;
+                    if e.events & EPOLLONESHOT != 0 {
+                        e.armed = false;
+                        hot &= !bit;
+                    }
+                }
+            }
+            EPOLLS[id].hot = hot;
+        }
+        if n > 0 {
+            if unsafe { write_user(pml4, events_ptr, &evbuf[..n as usize * 12]) }.is_err() {
+                unsafe { fdtable::open_put(open) };
+                return EFAULT as i64;
+            }
+            unsafe { fdtable::open_put(open) };
+            return n as i64;
+        }
+        if crate::pit::ticks() >= deadline {
+            unsafe { fdtable::open_put(open) };
+            return 0;
+        }
+        if signal_pending() {
+            unsafe { fdtable::open_put(open) };
+            return EINTR as i64;
+        }
+        // Event-driven wait when every armed entry is a pipe endpoint.  Data,
+        // space and peer close wake the task directly; mixed epoll sets (or a
+        // full bounded waiter array) keep the historical 2 ms timer.
+        let mut watches = [crate::pipe::Watch {
+            id: 0,
+            read: true,
+            want: false,
+        }; EPOLL_ENTRIES];
+        let mut nwatches = 0usize;
+        let mut pipes_only = true;
+        unsafe {
+            for i in 0..EPOLL_ENTRIES {
+                let e = &EPOLLS[id].entries[i];
                 if !e.used {
                     continue;
                 }
                 if e.events & EPOLLONESHOT != 0 && !e.armed {
                     continue;
                 }
-                let rev = poll_one(e.fd, e.events as u16);
-                if rev == 0 {
-                    // Readiness disappeared; the next transition is a new
-                    // edge.  This also re-arms edge state after a drain.
-                    e.last_rev = 0;
-                    continue;
+                if e.events & EPOLLET != 0 {
+                    // This edge has already been delivered and the source has
+                    // not been observed not-ready yet; arming on it would
+                    // wake immediately without producing an event.
+                    let rev = poll_one(e.fd, e.events as u16);
+                    if rev != 0 && rev == e.last_rev {
+                        continue;
+                    }
                 }
-                if e.events & EPOLLET != 0 && rev == e.last_rev {
-                    // Same readiness as the previous delivery: the caller has
-                    // an edge it has not consumed/observed changing.
-                    continue;
-                }
-                if n >= maxevents {
-                    break;
-                }
-                let mut b = [0u8; 12];
-                b[0..4].copy_from_slice(&(rev as u32).to_le_bytes());
-                b[4..12].copy_from_slice(&e.data.to_le_bytes());
-                if write_user(pml4, events_ptr + (n as u64) * 12, &b).is_err() {
-                    fdtable::open_put(open);
-                    return EFAULT as i64;
-                }
-                n += 1;
-                e.last_rev = rev;
-                if e.events & EPOLLONESHOT != 0 {
-                    e.armed = false;
+                match pipe_watch_target(e.fd, e.events) {
+                    Some(w) if nwatches < watches.len() => {
+                        watches[nwatches] = w;
+                        nwatches += 1;
+                    }
+                    _ => {
+                        pipes_only = false;
+                        break;
+                    }
                 }
             }
             fdtable::open_put(open);
         }
-        if n > 0 {
-            return n as i64;
+        if pipes_only && nwatches > 0 {
+            match epoll_sleep_pipes(&watches[..nwatches], slot, deadline) {
+                crate::pipe::WAIT_READY => {
+                    ready_retries += 1;
+                    if ready_retries <= 1 {
+                        continue;
+                    }
+                    ready_retries = 0;
+                    block_ticks(1);
+                }
+                crate::pipe::WAIT_SLEEPING => {
+                    ready_retries = 0;
+                    continue;
+                }
+                _ => block_ticks(1),
+            }
+        } else {
+            block_ticks(2);
         }
-        if crate::pit::ticks() >= deadline {
-            return 0;
-        }
-        if signal_pending() {
-            return EINTR as i64;
-        }
-        block_ticks(2);
     }
 }
 

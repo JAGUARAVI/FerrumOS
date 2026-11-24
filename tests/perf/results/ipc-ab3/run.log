@@ -1,0 +1,546 @@
+===== baseline run 0 kernel=/tmp/ipc-base-kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1509000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 27.505 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 155 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=8194130142 bytes=16384000
+IPCPERF native memfd_write_1m n=512 cycles=68782382 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=512 cycles=395188140 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=584554676 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=2048 cycles=362868074 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=13588.056
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=6371782418 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=828667600 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=6232268692 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=2219317398 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=350226476 bytes=51200 calls=50
+IPCPERF linux getdents n=10040 cycles=987745686 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 
+===== candidate run 0 kernel=/tmp/ferrum-perf-ipc/build/kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x150b000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 7.876 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 222 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=3431044576 bytes=16384000
+IPCPERF native memfd_write_1m n=1 cycles=390020744 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=16 cycles=379190216 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=442563878 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=16 cycles=1176772858 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=6375.434
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=3376117696 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=411266520 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=212849500 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=1426338922 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=157596070 bytes=51200 calls=50
+IPCPERF linux getdents n=9900 cycles=228454692 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 
+===== baseline run 1 kernel=/tmp/ipc-base-kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1509000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 7.750 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 296 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=10132954882 bytes=16384000
+IPCPERF native memfd_write_1m n=512 cycles=410151606 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=512 cycles=203379488 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=219856782 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=2048 cycles=204975754 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=9381.378
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=7637139862 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=174038878 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=5383271094 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=1535146986 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=194929422 bytes=51200 calls=50
+IPCPERF linux getdents n=10040 cycles=1004484642 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 
+===== candidate run 1 kernel=/tmp/ferrum-perf-ipc/build/kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x150b000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 11.799 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 166 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=3745579864 bytes=16384000
+IPCPERF native memfd_write_1m n=1 cycles=171013842 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=16 cycles=368086774 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=565423154 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=16 cycles=65134740 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=20093.457
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=4416249062 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=600331106 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=380751656 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=1031681866 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=4907164 bytes=51200 calls=50
+IPCPERF linux getdents n=9900 cycles=376030592 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 
+===== baseline run 2 kernel=/tmp/ipc-base-kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x1509000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 31.920 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 167 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=8801676240 bytes=16384000
+IPCPERF native memfd_write_1m n=512 cycles=347289098 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=512 cycles=58053808 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=213937656 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=2048 cycles=52178034 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=24066.914
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=5254982088 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=808862898 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=10373861136 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=2850009024 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=237022030 bytes=51200 calls=50
+IPCPERF linux getdents n=10040 cycles=2388825604 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 
+===== candidate run 2 kernel=/tmp/ferrum-perf-ipc/build/kernel.bin =====
+FerrumOS BIOS loader
+  e820: 0007
+  kernel: loaded
+  vbe: linear framebuffer @ 0xfd000000
+  entering long mode
+
+FerrumOS kernel 0.1 (monolithic Rust)
+handoff @ 0x6000  loader=BIOS  fb=1024x768x32 @ 0xfd000000  rsdp=0x0
+  e820 base=0x0000000000 len=0x000009fc00 type=1
+  e820 base=0x000009fc00 len=0x0000000400 type=2
+  e820 base=0x00000f0000 len=0x0000010000 type=2
+  e820 base=0x0000100000 len=0x003fee0000 type=1
+  e820 base=0x003ffe0000 len=0x0000020000 type=2
+  e820 base=0x00fffc0000 len=0x0000040000 type=2
+  e820 base=0xfd00000000 len=0x0300000000 type=2
+  physical memory: 1023 MiB usable in 7 entries
+  cpu: AuthenticAMD QEMU TCG CPU version 2.5+
+  features: nx=true smep=true smap=true apic=true invtsc=false pcid=false invpcid=false
+  paging: low identity map 0..8 GiB, pml4=0x150b000
+  paging: identity map up to 64 GiB (1 GiB pages above 8 GiB), bitmap 32 KiB @ 0x2000000
+  pmm: 1023 MiB usable, 946 MiB free (0 MiB above 8 GiB), cap 65536 MiB
+FerrumOS 0.1  monolithic x86_64 Rust kernel
+  boot: BIOS   display: linear framebuffer   cpu: QEMU TCG CPU version 2.5+
+  memory: 1023 MiB usable, 946 MiB free (0 MiB >8 GiB), 78460 KiB reserved, cap 65536 MiB
+  paging: 64 GiB identity map (1 GiB pages above 8 GiB), NX=true SMEP=true
+  heap: bitmap pages + slab caches, stress=true (1607 allocs, 0 KiB live)
+  timer: 1000 Hz PIT, TSC 8.042 GHz
+  usb: no xHCI controller
+  vfs: initrd mounted, 84 nodes, /tmp writable
+  initrd: 6222784 bytes from 1700895 embedded (LZ4, crc32c 0x13b427d3)
+  acpi: 1 logical CPUs detected, S5 poweroff 0/0
+smp: 1 CPUs, BSP id 0, LAPIC 0xfee00000
+smp:   madt cpu0 apic id 0 enabled
+smp:   madt ioapic0 id 0 addr 0xfec00000 gsi base 0
+smp:   madt iso0 bus 0 irq 0 -> gsi 2 flags 0x0000 (active-high,edge)
+smp:   madt iso1 bus 0 irq 5 -> gsi 5 flags 0x000d (active-high,level)
+smp:   madt iso2 bus 0 irq 9 -> gsi 9 flags 0x000d (active-high,level)
+smp:   madt iso3 bus 0 irq 10 -> gsi 10 flags 0x000d (active-high,level)
+smp:   madt iso4 bus 0 irq 11 -> gsi 11 flags 0x000d (active-high,level)
+irq: IOAPIC0 id 0 at 0xfec00000 ver 0x170020, 24 entries masked
+irq: IOAPIC0 irq1 -> gsi1 vec 0x21 active-high edge (PIC masked)
+irq: IOAPIC0 irq4 -> gsi4 vec 0x24 active-high edge (PIC masked)
+irq: IOAPIC0 irq12 -> gsi12 vec 0x2c active-high edge (PIC masked)
+  irq: legacy IOAPIC routing on, PIT on PIC/ExtINT (3 IOAPIC route(s), MSI vectors 0x60-0x7f)
+  net: no usable PCI NIC (no supported PCI NIC) - networking disabled
+  nvme: no NVMe controller found - NVMe storage disabled
+  ahci: no AHCI/SATA controller, legacy block path unchanged
+  disk: FerrumFS mounted at /disk (384 MiB, 97220 blocks free, 4091 inodes free)
+  esp: type 0xEF partition is not a valid FAT32 volume; skipped
+  vfs: persistent FerrumFS attached at /disk
+  scheduler: O(1) global bitmap queues, 1 CPU(s) online, preemptive, PCID=off, lazy FPU=on
+boot complete in 260 ms
+
+
+Welcome to the FerrumOS shell.
+Try help, run /bin/hello, bench, or selftest.
+
+ferrum:/# 
+--- step ---
+run /disk/bin/ipc-native
+run: pid 2 started
+IPCPERF native start
+IPCPERF native pipe_ring n=2000 cycles=4981189510 bytes=16384000
+IPCPERF native memfd_write_1m n=1 cycles=402605682 bytes=1048576
+IPCPERF-native-check memfd_write=1048576
+IPCPERF native memfd_read_1m n=16 cycles=49727154 bytes=1048576
+IPCPERF-native-check memfd_read=1048576
+IPCPERF native file_write_1m n=1 cycles=398516054 bytes=1048576
+IPCPERF-native-check file_write=1048576
+IPCPERF native file_read_1m n=16 cycles=356972156 bytes=1048576
+IPCPERF-native-check file_read=1048576
+IPCPERF native done
+run: pid 2 exited (0)
+ferrum:/# 
+--- step ---
+linux /disk/bin/ipc-linux
+linux: build_stack enter argc=1 envc=0 argv0_len=19
+linux: build_stack exit sp=0x7fffffffed40
+linux: pid 2 started (/disk/bin/ipc-linux)
+IPCPERF-TSC tsc_per_us=35518.084
+IPCPERF linux start
+IPCPERF linux pipe_stream n=64 cycles=4049225948 bytes=4194304 calls=64
+IPCPERF linux unix_stream n=16 cycles=353723348 bytes=1048576 calls=16
+IPCPERF linux epoll_wake n=200 cycles=413738248 bytes=200 calls=200
+IPCPERF linux poll_batch n=1000 cycles=771778918 bytes=64000 calls=128
+IPCPERF linux mincore n=51200 cycles=8607378 bytes=51200 calls=50
+IPCPERF linux getdents n=9900 cycles=985577176 bytes=160 calls=160
+IPCPERF linux done
+linux: pid 2 exited (0)
+ferrum:/# 

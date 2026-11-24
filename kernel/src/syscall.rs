@@ -622,7 +622,7 @@ unsafe fn console_write(pml4: u64, ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn pipe_write(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let mut done = 0usize;
     while done < len {
         let n = (len - done).min(buf.len());
@@ -746,7 +746,7 @@ unsafe fn console_read(pml4: u64, ptr: u64, len: usize) -> i64 {
 }
 
 unsafe fn pipe_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
-    let mut buf = [0u8; 512];
+    let mut buf = [0u8; crate::pipe::PIPE_SIZE];
     let want = len.min(buf.len());
     loop {
         match crate::pipe::read(id, &mut buf[..want]) {
@@ -778,6 +778,18 @@ unsafe fn socket_read(id: u8, pml4: u64, ptr: u64, len: usize) -> i64 {
     n
 }
 
+/// Native file reads return up to 64 KiB per call (the Linux path already
+/// uses the same bound); the VFS page-cache path copies in 4 KiB chunks, so a
+/// large read costs one syscall and no large heap buffer.
+const FILE_READ_CHUNK: usize = 64 * 1024;
+/// Native file writes materialise up to 64 KiB before one VFS/mount write, so
+/// a 64 KiB write is one FFS2 COW transaction instead of 32.  A 1 MiB kernel
+/// heap buffer was measured slower than 64 KiB under TCG because it forces a
+/// 256-page contiguous heap allocation per syscall; the commit-count win is
+/// already complete at 64 KiB.
+const FILE_WRITE_CHUNK: usize = 64 * 1024;
+const FILE_IO_STACK: usize = 4096;
+
 unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     if !sched::fdtable::file_node_valid(open) {
         return EBADF;
@@ -785,21 +797,35 @@ unsafe fn file_read(open: *mut sched::fdtable::OpenFile, pml4: u64, ptr: u64, le
     if ((*open).flags & sched::fdtable::O_ACCMODE) as usize == O_WRONLY {
         return EBADF;
     }
-    let mut raw = [MaybeUninit::<u8>::uninit(); 512];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
     let node = (*open).node;
     let off = (*open).offset;
-    match vfs::read_at(node, off, buf) {
-        Ok(n) => {
-            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-                return EFAULT;
-            }
-            (*open).offset = off + n as u64;
-            n as i64
+    let want = len.min(FILE_READ_CHUNK);
+    let mut raw = [MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
+    let mut total = 0usize;
+    while total < want {
+        let chunk = (want - total).min(raw.len());
+        let cur = match off.checked_add(total as u64) {
+            Some(v) => v,
+            None => return EINVAL,
+        };
+        let buf = init_prefix(&mut raw, chunk);
+        let n = match vfs::read_at(node, cur, buf) {
+            Ok(n) => n,
+            Err(_) => return EINVAL,
+        };
+        if n == 0 {
+            break;
         }
-        Err(_) => EINVAL,
+        if user::copy_to_user(pml4, ptr + total as u64, &buf[..n]).is_err() {
+            return EFAULT;
+        }
+        total += n;
+        if n < chunk {
+            break;
+        }
     }
+    (*open).offset = off + total as u64;
+    total as i64
 }
 
 unsafe fn file_write(
@@ -820,15 +846,30 @@ unsafe fn file_write(
     let mut off = if append { vfs::size(node) } else { (*open).offset };
     let mut done = 0usize;
     let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
+    // Allocated lazily and reused across chunks; a 64 KiB request is one
+    // heap entry rather than 32 stack-sized iterations.
+    let mut big: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
     while done < len {
-        let chunk = (len - done).min(raw.len());
-        let buf = init_prefix(&mut raw, chunk);
-        if user::read_user(pml4, ptr + done as u64, buf).is_err() {
-            return EFAULT;
-        }
-        match vfs::write_node_at_result(node, off, buf) {
-            Ok(()) => {}
-            Err(e) => return crate::mount::errno(e),
+        let chunk = (len - done).min(FILE_WRITE_CHUNK);
+        if chunk <= raw.len() {
+            let buf = init_prefix(&mut raw, chunk);
+            if user::read_user(pml4, ptr + done as u64, buf).is_err() {
+                return EFAULT;
+            }
+            if let Err(e) = vfs::write_node_at_result(node, off, buf) {
+                return crate::mount::errno(e);
+            }
+        } else {
+            if big.try_reserve_exact(chunk.saturating_sub(big.len())).is_err() {
+                return ENOMEM;
+            }
+            big.resize(chunk, 0);
+            if user::read_user(pml4, ptr + done as u64, &mut big).is_err() {
+                return EFAULT;
+            }
+            if let Err(e) = vfs::write_node_at_result(node, off, &big) {
+                return crate::mount::errno(e);
+            }
         }
         off += chunk as u64;
         done += chunk;
@@ -892,17 +933,30 @@ unsafe fn unix_read(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> 
 }
 
 unsafe fn unix_write(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -> i64 {
-    let mut buf = [0u8; 2048];
+    // One segment per 64 KiB (the AF_UNIX stream limit) also keeps a 1 MiB
+    // write inside the 64-segment queue bound instead of producing 512
+    // two-kilobyte segments.
+    let chunk = len.min(64 * 1024);
+    let mut buf: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    if buf.try_reserve_exact(chunk).is_err() {
+        return ENOMEM;
+    }
+    buf.resize(chunk, 0);
     let mut done = 0usize;
     while done < len {
-        let n = (len - done).min(buf.len());
+        let n = (len - done).min(chunk);
         if user::read_user(pml4, ptr + done as u64, &mut buf[..n]).is_err() {
             return EFAULT;
         }
         let mut nofds: alloc::vec::Vec<*mut sched::fdtable::OpenFile> =
             alloc::vec::Vec::new();
         match crate::unix_socket::send(id, None, &buf[..n], &mut nofds, nonblock) {
-            Ok(w) => done += w,
+            Ok(w) => {
+                if w == 0 {
+                    break;
+                }
+                done += w;
+            }
             Err(e) => {
                 if done == 0 {
                     return native_err(e as i64);
@@ -921,20 +975,28 @@ unsafe fn memfd_read(
     len: usize,
 ) -> i64 {
     let id = (*open).pipe;
-    let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
-    match crate::memfd::read(id, (*open).offset, buf) {
-        Ok(0) => 0,
-        Ok(n) => {
-            if user::copy_to_user(pml4, ptr, &buf[..n]).is_err() {
-                return EFAULT;
+    let want = len.min(FILE_READ_CHUNK);
+    let mut raw = [MaybeUninit::<u8>::uninit(); FILE_IO_STACK];
+    let mut total = 0usize;
+    while total < want {
+        let chunk = (want - total).min(raw.len());
+        let buf = init_prefix(&mut raw, chunk);
+        match crate::memfd::read(id, (*open).offset, buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if user::copy_to_user(pml4, ptr + total as u64, &buf[..n]).is_err() {
+                    return EFAULT;
+                }
+                (*open).offset = (*open).offset.saturating_add(n as u64);
+                total += n;
+                if n < chunk {
+                    break;
+                }
             }
-            (*open).offset = (*open).offset.saturating_add(n as u64);
-            n as i64
+            Err(e) => return native_err(e as i64),
         }
-        Err(e) => native_err(e as i64),
     }
+    total as i64
 }
 
 unsafe fn memfd_write(
@@ -944,19 +1006,43 @@ unsafe fn memfd_write(
     len: usize,
 ) -> i64 {
     let id = (*open).pipe;
+    let mut done = 0usize;
     let mut raw = [MaybeUninit::<u8>::uninit(); 2048];
-    let want = len.min(raw.len());
-    let buf = init_prefix(&mut raw, want);
-    if user::read_user(pml4, ptr, &mut buf[..want]).is_err() {
-        return EFAULT;
-    }
-    match crate::memfd::write(id, (*open).offset, buf) {
-        Ok(n) => {
-            (*open).offset = (*open).offset.saturating_add(n as u64);
-            n as i64
+    let mut big: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    while done < len {
+        let chunk = (len - done).min(FILE_WRITE_CHUNK);
+        if chunk <= raw.len() {
+            let buf = init_prefix(&mut raw, chunk);
+            if user::read_user(pml4, ptr + done as u64, buf).is_err() {
+                return EFAULT;
+            }
+            match crate::memfd::write(id, (*open).offset, buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    (*open).offset = (*open).offset.saturating_add(n as u64);
+                    done += n;
+                }
+                Err(e) => return native_err(e as i64),
+            }
+        } else {
+            if big.try_reserve_exact(chunk.saturating_sub(big.len())).is_err() {
+                return ENOMEM;
+            }
+            big.resize(chunk, 0);
+            if user::read_user(pml4, ptr + done as u64, &mut big).is_err() {
+                return EFAULT;
+            }
+            match crate::memfd::write(id, (*open).offset, &big) {
+                Ok(0) => break,
+                Ok(n) => {
+                    (*open).offset = (*open).offset.saturating_add(n as u64);
+                    done += n;
+                }
+                Err(e) => return native_err(e as i64),
+            }
         }
-        Err(e) => native_err(e as i64),
     }
+    done as i64
 }
 
 unsafe fn dev_read(
@@ -4067,6 +4153,9 @@ unsafe fn native_unmap_range(pml4: u64, start: u64, end: u64) {
 
 unsafe fn sys_poll(fds_ptr: u64, nfds: usize, timeout_ms: i64) -> i64 {
     const MAX_NFDS: usize = 1024;
+    /// One user copy in/out per 64 `pollfd` entries instead of two copies per
+    /// descriptor.
+    const PFD_BATCH: usize = 64;
     if nfds > MAX_NFDS || (nfds > 0 && fds_ptr == 0) {
         return EINVAL;
     }
@@ -4078,48 +4167,59 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: usize, timeout_ms: i64) -> i64 {
         now.saturating_add((timeout_ms as u64).min(60_000))
     };
     let nonblocking = timeout_ms == 0;
+    let table = sched::peek_fdtable(sched::current());
     loop {
         let mut ready = 0i64;
-        for i in 0..nfds {
-            let Some(va) = fds_ptr.checked_add((i * 8) as u64) else {
+        let mut base = 0usize;
+        while base < nfds {
+            let count = (nfds - base).min(PFD_BATCH);
+            let Some(start_va) = fds_ptr.checked_add((base * 8) as u64) else {
                 return EFAULT;
             };
-            let mut pfd = [0u8; 8];
-            if user::read_user(pml4, va, &mut pfd).is_err() {
+            let bytes = count * 8;
+            let mut buf = [0u8; PFD_BATCH * 8];
+            if user::read_user(pml4, start_va, &mut buf[..bytes]).is_err() {
                 return EFAULT;
             }
-            let fd = i32::from_le_bytes(pfd[0..4].try_into().unwrap());
-            let events = u16::from_le_bytes([pfd[4], pfd[5]]);
-            let revents = if fd < 0 {
-                0
-            } else {
-                let table = sched::peek_fdtable(sched::current());
-                let open = sched::fdtable::acquire(table, fd);
-                if open.is_null() {
-                    POLLNVAL
+            for i in 0..count {
+                let off = i * 8;
+                let fd = i32::from_le_bytes([
+                    buf[off], buf[off + 1], buf[off + 2], buf[off + 3],
+                ]);
+                let events = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+                let revents = if fd < 0 {
+                    0
                 } else {
-                    let r = sched::fdtable::open_readiness(open).unwrap_or((false, false, false));
-                    sched::fdtable::open_put(open);
-                    let (readable, writable, hup) = r;
-                    let mut rev = 0u16;
-                    if readable && events & POLLIN != 0 {
-                        rev |= POLLIN;
+                    let open = sched::fdtable::acquire(table, fd);
+                    if open.is_null() {
+                        POLLNVAL
+                    } else {
+                        let r = sched::fdtable::open_readiness(open)
+                            .unwrap_or((false, false, false));
+                        sched::fdtable::open_put(open);
+                        let (readable, writable, hup) = r;
+                        let mut rev = 0u16;
+                        if readable && events & POLLIN != 0 {
+                            rev |= POLLIN;
+                        }
+                        if writable && events & POLLOUT != 0 {
+                            rev |= POLLOUT;
+                        }
+                        if hup {
+                            rev |= POLLHUP;
+                        }
+                        rev
                     }
-                    if writable && events & POLLOUT != 0 {
-                        rev |= POLLOUT;
-                    }
-                    if hup {
-                        rev |= POLLHUP;
-                    }
-                    rev
+                };
+                buf[off + 6..off + 8].copy_from_slice(&revents.to_le_bytes());
+                if revents != 0 {
+                    ready += 1;
                 }
-            };
-            if user::copy_to_user(pml4, va + 6, &revents.to_le_bytes()).is_err() {
+            }
+            if user::copy_to_user(pml4, start_va, &buf[..bytes]).is_err() {
                 return EFAULT;
             }
-            if revents != 0 {
-                ready += 1;
-            }
+            base += count;
         }
         if ready > 0 || nonblocking || crate::pit::ticks() >= deadline {
             return ready;
