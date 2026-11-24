@@ -37,3 +37,6 @@ __pycache__/
 # Firefox bundle/staging caches (fetched by compat/firefox/fetch.sh)
 /compat/firefox/cache
 /compat/firefox/stage
+
+# Build output; never track this absolute build symlink.
+ffs2/target
