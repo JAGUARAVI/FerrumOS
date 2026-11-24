@@ -1,0 +1,310 @@
+{
+ "bundle": "/tmp/ferrum-ffs2-merge/compat/firefox/cache/firefox",
+ "errors": {
+  "chrome-ipc": [
+   "linux: sendmsg FAIL fd=58 data=112 fds=0 ctrl=0x0 -> -107",
+   "[Parent 2, ProcessHangMon] WARNING: pipe error: Transport endpoint is not connected: file checkouts/gecko/ipc/chromium/src/chrome/common/ipc_channel_posix.cc:646",
+   "linux: sendmsg FAIL fd=60 data=112 fds=0 ctrl=0x0 -> -107"
+  ],
+  "crash": [
+   "crashes/"
+  ],
+  "glx-gtk": [
+   "(firefox:2): Gtk-WARNING **: 13:41:50.300: Locale not supported by C library."
+  ],
+  "kernel-abi": [
+   "linux: sendmsg FAIL fd=58 data=112 fds=0 ctrl=0x0 -> -107",
+   "linux: sendmsg FAIL fd=60 data=112 fds=0 ctrl=0x0 -> -107"
+  ],
+  "nss": [
+   "nss-policy.json              1095 bytes",
+   "key4.db                    217088 bytes",
+   "cert9.db                   335872 bytes",
+   "pkcs11.txt                    440 bytes"
+  ]
+ },
+ "image": "/tmp/ferrum-ffs2-merge/build/firefox-bios.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "0230b305f008df1b106d33eb4ef607e3b3b917a1973ef96c13b6176d563bc129",
+ "mode": [
+  "bios"
+ ],
+ "profile": "/disk/firefox-profile/default",
+ "result": "PASS",
+ "results": [
+  {
+   "name": "bios: boot",
+   "note": "shell prompt",
+   "ok": true
+  },
+  {
+   "name": "bios: NSS DB queryable after guest run",
+   "note": "120 trusted CA roots (C,,) readable",
+   "ok": true
+  },
+  {
+   "name": "bios: headless page screenshot",
+   "note": "PNG 1366x768, 13480 bytes, sha256 3c99cae9998a695b..., 8.6% non-background, red/green/blue 2.75/2.75/2.75%",
+   "ok": true
+  }
+ ],
+ "runs": [
+  {
+   "errors": {
+    "chrome-ipc": [
+     "linux: sendmsg FAIL fd=58 data=112 fds=0 ctrl=0x0 -> -107",
+     "[Parent 2, ProcessHangMon] WARNING: pipe error: Transport endpoint is not connected: file checkouts/gecko/ipc/chromium/src/chrome/common/ipc_channel_posix.cc:646",
+     "linux: sendmsg FAIL fd=60 data=112 fds=0 ctrl=0x0 -> -107"
+    ],
+    "crash": [
+     "crashes/"
+    ],
+    "glx-gtk": [
+     "(firefox:2): Gtk-WARNING **: 13:41:50.300: Locale not supported by C library."
+    ],
+    "kernel-abi": [
+     "linux: sendmsg FAIL fd=58 data=112 fds=0 ctrl=0x0 -> -107",
+     "linux: sendmsg FAIL fd=60 data=112 fds=0 ctrl=0x0 -> -107"
+    ],
+    "nss": [
+     "nss-policy.json              1095 bytes",
+     "key4.db                    217088 bytes",
+     "cert9.db                   335872 bytes",
+     "pkcs11.txt                    440 bytes"
+    ]
+   },
+   "log": "/tmp/ferrum-ffs2-merge/build/firefox-bios.log",
+   "mode": "bios",
+   "nss_db": {
+    "certutil": "/usr/bin/certutil",
+    "dbdir": "/tmp/ferrum-ff-bios-qvuom19d/nss",
+    "exit": 0,
+    "note": "120 trusted CA roots (C,,) readable",
+    "ok": true,
+    "roots": 120,
+    "roots_match": true,
+    "staged_roots": 120,
+    "stdout_head": "\nCertificate Nickname                                         Trust Attributes\n                                                             SSL,S/MIME,JAR/XPI\n\nNSS Certificate DB:Ferrum CA: ACCVRAIZ1                      C,,  \nNSS Certificate DB:Ferrum CA: AC_RAIZ_FNMT-RCM               C,,  \nNSS Certificate DB:Ferrum CA: AC_RAIZ_FNMT-RCM_SERVIDORES_SEGUROS C,,  \nNSS Certificate DB:Ferrum CA: ANF_Secure_Server_Root_CA      C,,  "
+   },
+   "profile_dump": [
+    "d /firefox-profile/default/ (inode 162)",
+    "f /firefox-profile/default/.parentlock (inode 225, 0 bytes)",
+    "f /firefox-profile/default/addonStartup.json.lz4 (inode 252, 3837 bytes)",
+    "f /firefox-profile/default/addons.json (inode 233, 24 bytes)",
+    "f /firefox-profile/default/bounce-tracking-protection.sqlite (inode 243, 0 bytes)",
+    "f /firefox-profile/default/ca-bundle.crt (inode 163, 180744 bytes)",
+    "d /firefox-profile/default/cache2/ (inode 183)",
+    "f /firefox-profile/default/cache2/.keep (inode 184, 1 bytes)",
+    "d /firefox-profile/default/cache2/doomed/ (inode 229)",
+    "d /firefox-profile/default/cache2/entries/ (inode 185)",
+    "f /firefox-profile/default/cache2/entries/.keep (inode 186, 1 bytes)",
+    "f /firefox-profile/default/cert9.db (inode 166, 335872 bytes)",
+    "d /firefox-profile/default/chrome/ (inode 173)",
+    "f /firefox-profile/default/chrome/.keep (inode 174, 1 bytes)",
+    "f /firefox-profile/default/compatibility.ini (inode 195, 157 bytes)",
+    "f /firefox-profile/default/cookies.sqlite (inode 231, 0 bytes)",
+    "f /firefox-profile/default/cookies.sqlite.bak (inode 230, 0 bytes)",
+    "d /firefox-profile/default/crashes/ (inode 175)",
+    "f /firefox-profile/default/crashes/.keep (inode 176, 1 bytes)",
+    "d /firefox-profile/default/crashes/events/ (inode 227)",
+    "d /firefox-profile/default/datareporting/ (inode 177)",
+    "f /firefox-profile/default/datareporting/.keep (inode 178, 1 bytes)",
+    "d /firefox-profile/default/datareporting/glean/ (inode 228)",
+    "d /firefox-profile/default/datareporting/glean/db/ (inode 253)",
+    "f /firefox-profile/default/datareporting/glean/db/data.safe.bin (inode 255, 1272 bytes)",
+    "d /firefox-profile/default/datareporting/glean/events/ (inode 239)",
+    "d /firefox-profile/default/datareporting/glean/pending_pings/ (inode 254)",
+    "f /firefox-profile/default/extension-preferences.json (inode 242, 1073 bytes)",
+    "d /firefox-profile/default/extension-store/ (inode 238)",
+    "d /firefox-profile/default/extensions/ (inode 181)",
+    "f /firefox-profile/default/extensions/.keep (inode 182, 1 bytes)",
+    "f /firefox-profile/default/extensions.json (inode 240, 9768 bytes)",
+    "f /firefox-profile/default/favicons.sqlite (inode 245, 0 bytes)",
+    "d /firefox-profile/default/features/ (inode 197)",
+    "f /firefox-profile/default/ferrum-profile.json (inode 169, 132 bytes)",
+    "f /firefox-profile/default/key4.db (inode 170, 217088 bytes)",
+    "f /firefox-profile/default/lock (inode 226, 12 bytes)",
+    "d /firefox-profile/default/minidumps/ (inode 187)",
+    "f /firefox-profile/default/minidumps/.keep (inode 188, 1 bytes)",
+    "f /firefox-profile/default/nss-policy.json (inode 165, 1095 bytes)",
+    "f /firefox-profile/default/permissions.sqlite (inode 236, 0 bytes)",
+    "f /firefox-profile/default/pkcs11.txt (inode 168, 440 bytes)",
+    "f /firefox-profile/default/places.sqlite (inode 244, 0 bytes)",
+    "f /firefox-profile/default/prefs.js (inode 167, 4701 bytes)",
+    "d /firefox-profile/default/saved-telemetry-pings/ (inode 179)",
+    "f /firefox-profile/default/saved-telemetry-pings/.keep (inode 180, 1 bytes)",
+    "d /firefox-profile/default/security_state/ (inode 235)",
+    "f /firefox-profile/default/sessionCheckpoints.json (inode 198, 204 bytes)",
+    "d /firefox-profile/default/sessionstore-backups/ (inode 171)",
+    "f /firefox-profile/default/sessionstore-backups/.keep (inode 172, 1 bytes)",
+    "d /firefox-profile/default/startupCache/ (inode 196)",
+    "f /firefox-profile/default/startupCache/startupCache.8.little (inode 247, 340591 bytes)",
+    "f /firefox-profile/default/startupCache/webext.sc.lz4 (inode 241, 114049 bytes)",
+    "d /firefox-profile/default/storage/ (inode 189)",
+    "f /firefox-profile/default/storage/.keep (inode 190, 1 bytes)",
+    "d /firefox-profile/default/storage/default/ (inode 191)",
+    "f /firefox-profile/default/storage/default/.keep (inode 192, 1 bytes)",
+    "d /firefox-profile/default/storage/temporary/ (inode 193)",
+    "f /firefox-profile/default/storage/temporary/.keep (inode 194, 1 bytes)",
+    "f /firefox-profile/default/storage.sqlite (inode 232, 0 bytes)",
+    "f /firefox-profile/default/times.json (inode 237, 38 bytes)",
+    "f /firefox-profile/default/user.js (inode 164, 770 bytes)",
+    "f /firefox-profile/profiles.ini (inode 161, 125 bytes)"
+   ],
+   "profile_files": {
+    ".parentlock": 0,
+    "addonStartup.json.lz4": 3837,
+    "addons.json": 24,
+    "bounce-tracking-protection.sqlite": 0,
+    "ca-bundle.crt": 180744,
+    "cache2/": 0,
+    "cert9.db": 335872,
+    "chrome/": 0,
+    "compatibility.ini": 157,
+    "cookies.sqlite": 0,
+    "cookies.sqlite.bak": 0,
+    "crashes/": 0,
+    "datareporting/": 0,
+    "extension-preferences.json": 1073,
+    "extension-store/": 0,
+    "extensions.json": 9768,
+    "extensions/": 0,
+    "favicons.sqlite": 0,
+    "features/": 0,
+    "ferrum-profile.json": 132,
+    "key4.db": 217088,
+    "minidumps/": 0,
+    "nss-policy.json": 1095,
+    "permissions.sqlite": 0,
+    "pkcs11.txt": 440,
+    "places.sqlite": 0,
+    "prefs.js": 4701,
+    "saved-telemetry-pings/": 0,
+    "security_state/": 0,
+    "sessionCheckpoints.json": 204,
+    "sessionstore-backups/": 0,
+    "startupCache/": 0,
+    "storage.sqlite": 0,
+    "storage/": 0,
+    "times.json": 38,
+    "user.js": 770
+   },
+   "profile_get": {
+    "cert9.db": {
+     "bytes": 335872,
+     "head": null,
+     "sha256": "96c0206c318157727f4849a7f186276332ca3ecb09a12fa8a6cf7f0eb8ccfb07",
+     "sqlite": true
+    },
+    "compatibility.ini": {
+     "bytes": 157,
+     "head": null,
+     "sha256": "896227a80885ddc51165113d916af6fe042f725a199676809b01d62a53d88111",
+     "sqlite": false
+    },
+    "key4.db": {
+     "bytes": 217088,
+     "head": null,
+     "sha256": "0f122d1f3acafd57065b161da43dc4ab472a17bf3bfa5ccba8a757987c24ad3a",
+     "sqlite": true
+    },
+    "pkcs11.txt": {
+     "bytes": 440,
+     "head": "library=\nname=NSS Internal PKCS #11 Module\nparameters=configdir=",
+     "sha256": "00c151e56f587af139baac7490a3e212f43b9c8875352edf391067668297c356",
+     "sqlite": false
+    },
+    "prefs.js": {
+     "bytes": 4701,
+     "head": null,
+     "sha256": "3dbd4652e44af1f176fe744d428db6eedb2a078efc70046e76a09e29a018ae04",
+     "sqlite": false
+    },
+    "times.json": {
+     "bytes": 38,
+     "head": null,
+     "sha256": "77a1a525c45dd0b8b41f431ce9786e6094af7cb5b1bd4201c543b1cc90e1016c",
+     "sqlite": false
+    }
+   },
+   "stages": [
+    {
+     "name": "nss-db",
+     "note": "120 trusted CA roots (C,,) readable",
+     "ok": true
+    },
+    {
+     "name": "screenshot-page",
+     "note": "PNG 1366x768, 13480 bytes, sha256 3c99cae9998a695b..., 8.6% non-background, red/green/blue 2.75/2.75/2.75%",
+     "ok": true,
+     "png": {
+      "background": [
+       255,
+       255,
+       255,
+       255
+      ],
+      "blue_pct": 2.75,
+      "bytes": 13480,
+      "channels": 4,
+      "distinct_sampled": 64,
+      "green_pct": 2.75,
+      "guest": "/disk/ff-page.png",
+      "height": 768,
+      "host_path": "/tmp/ferrum-ffs2-merge/build/firefox-bios-page.png",
+      "nonbackground_pct": 8.6,
+      "note": "PNG 1366x768, 13480 bytes, sha256 3c99cae9998a695b..., 8.6% non-background, red/green/blue 2.75/2.75/2.75%",
+      "ok": true,
+      "pixels": 1049088,
+      "red_pct": 2.75,
+      "sampled": 262272,
+      "sha256": "3c99cae9998a695ba7bfaea73a6153a3ff4dc51fbf769c083c11a37589cb0e36",
+      "tag": "page",
+      "width": 1366
+     }
+    }
+   ]
+  }
+ ],
+ "stage": "page",
+ "staged_nss": {
+  "ca_bundle": {
+   "bytes": 180744,
+   "sha256": "0e4c9a8eb123513b1c131c0aec2d3f9ddaad02b77b8af53bff30e1e7fc3c6b71",
+   "source": "/etc/ssl/certs/ca-certificates.crt"
+  },
+  "db_format": "sql",
+  "files": {
+   "ca-bundle.crt": {
+    "bytes": 180744,
+    "sha256": "0e4c9a8eb123513b1c131c0aec2d3f9ddaad02b77b8af53bff30e1e7fc3c6b71"
+   },
+   "cert9.db": {
+    "bytes": 335872,
+    "sha256": "96c0206c318157727f4849a7f186276332ca3ecb09a12fa8a6cf7f0eb8ccfb07"
+   },
+   "key4.db": {
+    "bytes": 217088,
+    "sha256": "0f122d1f3acafd57065b161da43dc4ab472a17bf3bfa5ccba8a757987c24ad3a"
+   },
+   "pkcs11.txt": {
+    "bytes": 440,
+    "sha256": "00c151e56f587af139baac7490a3e212f43b9c8875352edf391067668297c356"
+   }
+  },
+  "format": 1,
+  "generator": "compat/firefox/stage-profile.py",
+  "guest_profile": "sql:/disk/firefox-profile/default",
+  "import_failures": [],
+  "nss_tools": {
+   "certutil": "/usr/bin/certutil",
+   "version": "NSS 3.98"
+  },
+  "password": "empty",
+  "roots_imported": 120,
+  "trust_policy": {
+   "flags": "C,,",
+   "meaning": "trusted CA for TLS server authentication only; no S/MIME or JAR signing trust"
+  }
+ }
+}

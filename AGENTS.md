@@ -229,13 +229,15 @@ The user's explicit steering for this repository:
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
   read ok); the old PIO stall is gone. A page-cache build passed the headless
   about:blank stage on BIOS: 1366x768 blank PNG, exit 0, 120 NSS roots, and no
-  `gfxtest`/EOPNOTSUPP line. The page stage rendered a 1366x768 three-colour
-  local fixture (8.6% non-background), but the shell did not return: the log
-  shows an AF_UNIX `sendmsg` ENOTCONN and a Chromium pipe error. That is real
-  page pixels, not a window or render-parity claim. The 1200 s pre-page-cache
+  `gfxtest`/EOPNOTSUPP line. The combined page-cache+FFS2 build then passed the
+  local three-colour page stage: 1366x768, 8.6% non-background, exit 0, shell
+  returned, 120 NSS roots. Two AF_UNIX `sendmsg` ENOTCONN/Chromium pipe
+  warnings remain but did not block exit. That is real page pixels, not a
+  window or network/render-parity claim. The 1200 s pre-page-cache
   page command still timed out in FFS2 commit/refcount work; a 180 s run never
   reached userspace. No window/network-page or render-parity claim. See
-  `docs/COMPAT.md` and `tests/firefox/README.md`.
+  `docs/COMPAT.md`, `tests/firefox/README.md` and
+  `tests/firefox/evidence-2026-11-24/`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
