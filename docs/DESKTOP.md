@@ -498,4 +498,4 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   part of this desktop; see [COMPAT.md](COMPAT.md).
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

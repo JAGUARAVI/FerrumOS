@@ -286,12 +286,20 @@ Evidence: `user/wayland/drm.rs`, `user/wayland/compositor.rs`,
 ## Screenshot evidence
 
 All captures are real QEMU framebuffer/QMP captures from automated gates, not
-mock-ups. Committed frames live under `docs/` as `screenshot.png` (BIOS boot
-console), `screenshot-gui.png` / `screenshot-gui-bios.png` (legacy desktop),
-`screenshot-desktop.png`, `screenshot-desktop-about.png`,
-`screenshot-desktop-maximize.png` (native desktop/compositor) and
+mock-ups.  The dated 2026-11-24 gallery (32 PNGs with `SHA256SUMS`, rebuilt
+from main `49ddb5f6`) is in
+[`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/);
+see [`tests/screenshots/README.md`](../tests/screenshots/README.md) for the
+per-gate manifest.  Selected frames live under `docs/` as `screenshot.png`
+(BIOS boot console), `screenshot-gui.png` / `screenshot-gui-bios.png` (legacy
+desktop), `screenshot-desktop.png`, `screenshot-desktop-about.png`,
+`screenshot-desktop-maximize.png`, `screenshot-terminal.png` (native
+desktop/compositor), `screenshot-browser.png` / `screenshot-browser-tls.png`,
 `screenshot-wayland-native.png` / `screenshot-wayland-subsurface.png`
-(compositor clients).
+(compositor clients), `screenshot-gtk3.png` / `screenshot-gtk4.png`
+(host-toolkit windows over the shipped compositor) and
+`screenshot-drm-virtio.png` / `screenshot-drm-fallback.png` (KMS dumb-buffer
+scanout and the no-GPU VBE fallback).
 
 Graphics-specific gates write:
 
