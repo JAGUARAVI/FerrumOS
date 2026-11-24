@@ -217,6 +217,8 @@ fn execute(text: &str) {
             crate::kprintln!("  pipewait [legacy|waitq|stats]  pipe waiter path / diagnostics");
             crate::kprintln!("  selftest             run the built-in test suite");
             crate::kprintln!("  net                  MAC, link, IPv4, gateway, DNS and counters");
+            crate::kprintln!("  sockstat             TCP socket states, window scaling, TIME_WAIT age");
+            crate::kprintln!("  tcpselftest          window-scale + TIME_WAIT kernel self-test");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
             crate::kprintln!("  usb                  xHCI controller, HID, hubs and mass-storage devices");
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
@@ -521,6 +523,11 @@ fn execute(text: &str) {
         }
         "selftest" => self_test(),
         "net" | "ifconfig" => net_cmd(n, &args),
+        "sockstat" => sockstat_cmd(),
+        "tcpselftest" => {
+            let failures = crate::net::tcp_selftest();
+            crate::kprintln!("TCPSELFTEST-RC failures={}", failures);
+        }
         "dhcp" => dhcp_cmd(n, &args),
         "ntp" => {
             if n > 1 {
@@ -1770,6 +1777,7 @@ fn net_cmd(n: usize, args: &[&str; 16]) {
 }
 
 fn net_info() {
+    crate::net::poll();
     let info = crate::net::netinfo();
     if !crate::net::present() {
         crate::kprintln!("net: no e1000 NIC - networking disabled");
@@ -1815,6 +1823,68 @@ fn net_info() {
         info.tx_packets,
         info.tx_bytes
     );
+    let mut rows = [crate::net::TcpSockInfo::zeroed(); crate::net::SOCKET_TABLE_MAX];
+    let tcp = crate::net::tcp_sock_snapshot(&mut rows);
+    let time_wait = rows.iter().take(tcp).filter(|r| r.is_time_wait()).count();
+    crate::kprintln!("  tcp  {} sockets, {} time_wait", tcp, time_wait);
+    let (rx_errors, tx_errors, missed, nobuf) = crate::net::net_diag();
+    crate::kprintln!(
+        "  diag rx_errors={} tx_errors={} rx_missed={} rx_no_buffers={}",
+        rx_errors,
+        tx_errors,
+        missed,
+        nobuf
+    );
+}
+
+/// `sockstat`: the kernel's TCP table, including RFC 7323 scale factors and
+/// the age of each 2MSL hold.  States use the RFC 793 names.
+fn sockstat_cmd() {
+    let mut rows = [crate::net::TcpSockInfo::zeroed(); crate::net::SOCKET_TABLE_MAX];
+    let count = crate::net::tcp_sock_snapshot(&mut rows);
+    let listen = rows.iter().take(count).filter(|r| r.is_listen()).count();
+    let established = rows.iter().take(count).filter(|r| r.is_established()).count();
+    let time_wait = rows.iter().take(count).filter(|r| r.is_time_wait()).count();
+    crate::kprintln!(
+        "SOCKSTAT tcp={} listen={} established={} time_wait={}",
+        count,
+        listen,
+        established,
+        time_wait
+    );
+    for r in rows.iter().take(count) {
+        let mut lbuf = [0u8; 64];
+        let mut rbuf = [0u8; 64];
+        let (ln, rn) = if r.family == crate::net::AF_INET6 {
+            (
+                crate::net::ipv6_to_string(&r.local_ip6, &mut lbuf),
+                crate::net::ipv6_to_string(&r.remote_ip6, &mut rbuf),
+            )
+        } else {
+            (
+                crate::net::ip_to_string(r.local_ip, &mut lbuf),
+                crate::net::ip_to_string(r.remote_ip, &mut rbuf),
+            )
+        };
+        crate::kprintln!(
+            "SOCKSTAT {} {} {}:{} {}:{} ws={} scales={}/{} snd_wnd={} rcv_wnd={} rx={} orphan={} age_ms={}",
+            r.slot,
+            crate::net::tcp_state_name(r.state),
+            core::str::from_utf8(&lbuf[..ln]).unwrap_or("?"),
+            r.local_port,
+            core::str::from_utf8(&rbuf[..rn]).unwrap_or("?"),
+            r.remote_port,
+            r.ws_ok as u8,
+            r.snd_scale,
+            r.rcv_scale,
+            r.snd_wnd,
+            r.rcv_wnd,
+            r.rx_count,
+            r.orphan as u8,
+            r.age_ms
+        );
+    }
+    crate::kprintln!("SOCKSTAT-DONE");
 }
 
 fn dhcp_cmd(n: usize, args: &[&str; 16]) {

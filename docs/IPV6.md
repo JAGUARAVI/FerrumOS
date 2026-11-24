@@ -201,8 +201,9 @@ Not implemented:
   neighbour/rule dumps and udev/generic netlink are not implemented
 - scope IDs other than zero, multiple IPv6 interfaces, policy routing,
   privacy/temporary addresses, or prefix delegation
-- IPv6 TCP congestion control, SACK, window scaling, TIME_WAIT; the TCP state
-  machine is the same deliberately simple one used for IPv4
+- IPv6 TCP uses the same shared state machine, RFC 7323 window scaling,
+  TIME_WAIT and Reno congestion control as IPv4 (see `docs/NETWORKING.md`);
+  SACK is not implemented for either family.
 
 The only tested external IPv6 data path is QEMU 8.2 user-net (slirp 4.7)
 against a host with a global IPv6 address.  Physical-hardware IPv6 and
