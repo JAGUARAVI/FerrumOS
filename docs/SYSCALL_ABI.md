@@ -289,6 +289,25 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 80 | `pollset_register` | `pollfd*`, count (1..64), flags (0) | handle >= 0 |
 | 81 | `pollset_wait` | handle, `u16*` revents, count, timeout ms | ready count |
 | 82 | `pollset_free` | handle | 0 |
+| 83 | `fork` | — | child pid in parent, 0 in child |
+| 84 | `thread_create` | entry, arg, stack_top (16-aligned), tls_base | tid |
+| 85 | `thread_join` | tid, `i32*` status (0 = none) | 0 |
+| 86 | `thread_detach` | tid | 0 |
+| 87 | `gettid` | — | unique tid (== pid when single-threaded) |
+| 88 | `set_tls` | base | 0 |
+| 89 | `get_tls` | — | FS base |
+| 90 | `mmap_lazy` | len, prot | demand-zero user VA |
+| 91 | `thread_exit` | code | worker-only; leader returns EINVAL |
+| 92 | `futex` | addr, op (0 WAIT/1 WAKE/2 REQUEUE), val, timeout_ms, addr2, nr | op-specific |
+| 93 | *(reserved for `mmap_at`)* | — | — |
+| 94 | `mprotect` | addr, len, prot (M1: PROT_NONE on demand-zero pages only) | 0 / ENOTSUP |
+| 95-96 | *(reserved for pread/msync)* | — | — |
+| 97 | `thread_join_timeout` | tid, `i32*` status, timeout ms | 0 / ETIMEDOUT / ESRCH / EDEADLK |
+| 98 | *(reserved for `cred`)* | — | — |
+| 99 | *(reserved for `session`)* | — | — |
+| 100 | *(reserved for `audit`)* | — | — |
+| 101 | *(reserved for `peercred`)* | — | — |
+| 102-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -299,6 +318,41 @@ separate device-ioctl syscall.
 each range against the user window, accept at most eight vectors and 1 MiB per
 vector. `writev` writes each vector to completion unless an error occurs;
 `readv` stops after a short read.
+
+## Native fork, threads and futex
+
+`fork` clones the calling process into a new PML4 with copy-on-write private
+pages (writable leaves become COW, read-only private leaves COW_RO, object
+pages stay shared, the vDSO gets a fresh identity page).  The descriptor table
+is copied with `FD_CLOEXEC` flags, and brk/mmap/cwd/credentials/pgid/session,
+signal dispositions and the blocked mask are inherited; pending signals are
+cleared.  A worker may fork (the child contains only the calling thread and its
+parent is the process's `tgid`).  Fork refuses a live DRM mapping (`ENODEV`).
+Both native wait calls block on the child event; there is no polling delay.
+
+`thread_create` shares the PML4, descriptor table and process-wide brk/mmap
+cursor, and gives the child its own kernel stack, unique `tid`, FS base, FPU
+state and signal pending/blocked state.  `getpid` returns `tgid`; `gettid`
+returns `tid`.  `thread_exit` exits only the calling worker; `exit` (0) from
+any thread terminates the whole process.  An unhandled fault also terminates
+the process (exit code `0x80|vector`).  Join may be called by any thread of the
+group, blocks with a per-target waiter, and `thread_join_timeout` adds a
+relative timeout.  Unknown targets return ESRCH, self/leader join EDEADLK,
+detached join EINVAL.  The userlib 64 KiB thread stacks carry a PROT_NONE guard
+page and are cached after join.
+
+`futex` is a native-only wait table keyed by `(pml4, address)`; it is separate
+from the Linux futex implementation.  WAIT checks the expected value, blocks,
+and returns 0/EAGAIN/ETIMEDOUT/EINTR; WAKE returns the number woken; REQUEUE
+moves waiters.  The table is bounded at 256 waiters.  `mprotect` currently
+supports only PROT_NONE on untouched demand-zero pages (guard pages); other
+transitions return ENOTSUP.  Native ring-3 tasks remain BSP-pinned: no SMP
+thread-speed claim is made.
+
+Numbers **98-101 are reserved for the later auth integration**: 98 `cred`,
+99 `session`, 100 `audit` and 101 `peercred`.  They are not implemented on this
+branch and dispatch to ENOSYS; the auth branch must renumber to this
+reservation rather than claim 83-86, which are the native fork/thread entries.
 
 ## File descriptors and open flags
 
@@ -354,7 +408,8 @@ named caller descriptors. `spawn` and `spawn_ex` load only native static
 (preserving pid/tgid/parent/pgrp/session/credentials/CPU) and closes
 `FD_CLOEXEC` descriptors before returning to the new image. `spawn_linux`
 creates a Linux-ABI child, including static, dynamic and PIE ELFs through the
-in-tree ld.so. There is no native `fork`/`vfork`.
+in-tree ld.so. Native `fork` is syscall 83 (COW, no `vfork`); `spawn` and
+`spawn_ex` themselves still load only native static `ET_EXEC` images.
 
 `SYS_KILL` accepts signal numbers `0..=64`; larger values retain the historical
 `kill(pid, exit_code)` behavior.
@@ -440,8 +495,9 @@ directory. See [FILESYSTEM.md](FILESYSTEM.md).
 
 - User buffers are copied through validated page tables; an unmapped or
   out-of-window pointer returns `EFAULT`.
-- Native `brk`/`mmap` are the memory primitives; there is no demand paging for
-  native tasks and no native `fork`.
+- Native `brk`/`mmap` are the memory primitives; demand-zero `mmap_lazy` is
+  used for thread stacks and guard pages are `mprotect(PROT_NONE)`.  Native
+  fork/threads share the table above; native futex is separate from Linux.
 - Native `SYS_RANDOM` uses the kernel ChaCha20 CSPRNG (see
   [SECURITY.md](SECURITY.md)).
 - The native table is not a Linux compatibility surface. Linux tasks use the

@@ -117,7 +117,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
-        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
+        bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-vulkan test-vulkan-compute \
         test-pmm test-pmm-ab
@@ -472,6 +472,12 @@ test-nativeabi: $(BIOS_IMG) $(UEFI_IMG)
 test-nativedyn: $(BIOS_IMG) $(UEFI_IMG)
 	@echo "== native dynamic linking (BIOS + UEFI)"
 	@set -eu; python3 tests/nativeabi/nativedyn_test.py --uefi
+
+# Native fork + native threads: COW address-space clone, shared-mm threads,
+# per-thread TLS/FS base, join/detach and fork/thread benchmarks.
+test-nativefork: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== native fork/threads (BIOS + UEFI)"
+	@set -eu; python3 tests/nativeabi/nativefork_test.py
 
 # Native in-place SYS_EXEC: failure atomicity, argv/envp, fd CLOEXEC handling.
 test-exec: $(BIOS_IMG) $(UEFI_IMG)
@@ -1079,6 +1085,7 @@ help:
 	@echo "  make test-nativeapi native open flags/write/seek/fstat/links (BIOS+UEFI)"
 	@echo "  make test-nativeabi native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev/poll (BIOS+UEFI)"
 	@echo "  make test-nativedyn native static-PIE/shared-library loader + ABI benchmark (BIOS+UEFI)"
+	@echo "  make test-nativefork native fork/COW/native threads (BIOS+UEFI)"
 	@echo "  make test-fonts    font licenses, families and fontconfig aliases (host)"
 	@echo "  make test-abi-perf native ABI M1: vDSO clock + readv/writev (BIOS)"
 	@echo "  make test-exec     native in-place exec + argv/envp/CLOEXEC (BIOS+UEFI)"
