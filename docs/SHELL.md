@@ -559,8 +559,8 @@ The native shell is **not** bash or zsh parity. Not implemented:
   `shopt`, `set -o` long options, `PROMPT_COMMAND`, zsh modules/glob
   qualifiers/`globstar`, arithmetic `for ((...))`;
 * general `trap`/signal handlers: only an EXIT trap exists;
-* a native `fork`, so no PID-isolated subshells, no background builtins or
-  compound commands, and no `$(...)` concurrency;
+* shell-level `fork`/use of `SYS_FORK`, so no PID-isolated subshells, no
+  background builtins or compound commands, and no `$(...)` concurrency;
 * hash tables, indexed arrays, here-strings, `select`, `time`, `times`,
   `ulimit`, `readonly -f`, `pushd` options beyond the basic stack, full
   POSIX `set -e` errexit-context tracking;

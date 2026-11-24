@@ -119,18 +119,21 @@ Evidence: `kernel/src/fdtable.rs`, `kernel/src/vfs.rs`, `kernel/src/syscall.rs`
 The users/permissions M1 (native `Principal`/`Authority`, setuid exec, local
 shadow/login/su/passwd and audit identity) is designed and in progress but is
 **not merged here**. The isolated `auth-core` branch (`d40cbf43`, native
-credentials/authorities/session/audit and syscalls 83-86), `auth-user` branch
-(`49e17cb4`, Argon2id/PHC/shadow/PAM-shaped primitives) and the in-progress
-`auth-vfs` branch are not on main. The planned merge order is:
-credential/authority/session/audit core (no behavior change), then VFS
-`AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl, then
-native syscalls 83-86 and userlib, then `/etc`/shadow userland, then docs.
+credentials/authorities/session/audit, currently numbered 83-86 on that
+branch), `auth-user` branch (`49e17cb4`, Argon2id/PHC/shadow/PAM-shaped
+primitives) and the in-progress `auth-vfs` branch are not on main.  Main has
+reserved **98-101** (`cred`, `session`, `audit`, `peercred`) for this
+integration; the auth branch must renumber to that reservation. The planned
+merge order is: credential/authority/session/audit core (no behavior change),
+then VFS `AuthView`/ACL/ro checks, then the Linux exec transition/auxv/prctl,
+then native syscalls 98-101 and userlib, then `/etc`/shadow userland, then
+docs.
 Conflict points the integration owner must resolve explicitly:
 
 - `kernel/src/sched.rs` `Task` layout: `auth-core` uses side tables keyed by
-  `(tgid, group_gen)` and does not extend `Task`; native fork/thread and
-  dynamic-link agents may still extend it, so the integration must choose one
-  ownership model.
+  `(tgid, group_gen)` and does not extend `Task`; native fork/threads and the
+  dynamic-link work are already merged and extend `Task`, so auth must keep
+  the side-table ownership model and must not renumber its fields.
 - `kernel/src/linux.rs` exec/argv/env/auxv: auth makes `AT_UID`/`AT_EUID`/
   `AT_GID`/`AT_EGID`/`AT_SECURE` real and adds the setuid transition. The old
   `read_str_array()` 512-byte cap was fixed by `0d8b3b6d` (128 KiB per string,
@@ -140,8 +143,9 @@ Conflict points the integration owner must resolve explicitly:
 - `kernel/src/fdtable.rs`: per-open state already carries the DRM client token
   in `offset`; auth file/session objects must not overload that token without
   a shared hook (the 12-line `open_desc`/`release_desc` contract).
-- Syscall numbers 83-86 are reserved but not live; coalesce with native
-  fork/dynamic allocations before renumbering any live call.
+- Syscall numbers 98-101 are reserved for this auth integration; 83-97 are
+  live native fork/thread/dynamic entries and must not be reused.  The auth
+  branch must renumber its 83-86 to 98-101 before merging.
 - `tools/mkinitrd.py`, `tools/mkdisk.py`, `tests/cases.txt` and `AGENTS.md`
   are shared append-only merge points; `/etc` storage needs the image owner.
 - Gates before any claim: `make test-auth`, `test-linux`, `test-security`,

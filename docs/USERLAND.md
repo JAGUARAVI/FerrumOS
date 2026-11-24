@@ -105,10 +105,10 @@ bounded DRM ioctl set and dumb-buffer `mmap_fd`; `/dev/input/event0..` returns
 returns `ENXIO` without one. Native AF_UNIX names are a flat kernel namespace,
 so binding creates no filesystem inode, mode or unlink.
 
-Limits: no native `fork`, so a child shares state only through inherited
-descriptors or a passed memfd/SCM_RIGHTS descriptor. No `SO_PEERCRED`/
-`SCM_CREDENTIALS`, netlink, udev, dmabuf/GBM/EGL, libinput or PTY packet
-mode. A `MAP_SHARED` memfd mapping keeps its pages alive after
+Limits: native `fork` gives COW process isolation but there is no native
+`vfork`; state is shared only through inherited descriptors or a passed
+memfd/SCM_RIGHTS descriptor. No `SO_PEERCRED`/`SCM_CREDENTIALS`, netlink, udev,
+dmabuf/GBM/EGL, libinput or PTY packet mode. A `MAP_SHARED` memfd mapping keeps its pages alive after
 `munmap`/close until the object's last reference drops.
 
 Evidence: `kernel/src/pty.rs` (`MAX_PTYS`, `QUEUE`, `LINE_MAX`),
@@ -339,7 +339,9 @@ the native IPC/device path through native entries only. The
 the only ways a native program starts a Linux task.
 
 The native tool set is deliberately small: no editor, archive, mail or
-userland network-configuration tools, and no native fork or threads.
+userland network-configuration tools.  The native ABI does provide `fork`,
+threads and futex; `user/programs/forkprobe.rs` and `threadprobe.rs` are the
+native probes (`make test-nativefork`), not general-purpose userland services.
 
 Evidence: `AGENTS.md` boundary rules; `kernel/src/linux.rs`;
 `user/programs/sh.rs` (`spawn_linux_child`); `user/build.sh`;

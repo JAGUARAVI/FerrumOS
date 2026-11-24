@@ -160,8 +160,9 @@ The user's explicit steering for this repository:
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
 - Kernel ABI and Linux ABI are different. Native user code has two entries
   into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
-  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-82
-  (66 retired). Linux tasks use `syscall`/`sysret` with numbers in
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-97
+  (66 retired; 93 and 95-96 are reserved gaps; 98-101 are reserved for the
+  later auth integration). Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
 - Native user images have three shapes: legacy static `ET_EXEC` at
