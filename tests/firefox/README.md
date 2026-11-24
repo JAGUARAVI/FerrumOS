@@ -111,8 +111,181 @@ Focused invocations:
 python3 tests/firefox/firefox_test.py --mode bios --stage version
 python3 tests/firefox/firefox_test.py --mode bios --stage nss
 python3 tests/firefox/firefox_test.py --mode bios --stage page
+python3 tests/firefox/firefox_test.py --mode bios --stage window --timeout 1800
 python3 tests/firefox/firefox_test.py --mode both --stage all
 ```
+
+## Non-headless Wayland window (M1, 2026-11-24)
+
+**Status: PASS** on q35 BIOS + virtio-gpu + virtio-tablet under QEMU TCG.
+The real Firefox 160.0.1 process connected to the shipped compositor and
+mapped a blank `xdg_toplevel`; QMP scanout pixels exist inside the mapped
+rectangle.  This is **not** a page-render, network, input, NSS-trust, Zen,
+GTK-desktop or GPU claim.
+
+Exact evidence command (BIOS-only; `QEMU_SLOTS=1`, private work dirs):
+
+```sh
+export PATH=$HOME/.cargo/bin:/usr/sbin:$PATH
+QEMU_SLOTS=1 QEMU_SLOT_DIR=/tmp/ferrum-fw-slots TEST_TMPDIR=/dev/shm \
+  python3 tests/firefox/firefox_test.py --mode bios --stage window \
+    --rebuild-image --timeout 1800 \
+    --window-image build/firefox-window-bios.img \
+    --evidence-dir tests/firefox/evidence-2026-11-24
+```
+
+The convenience target runs the same stage without `--rebuild-image`:
+
+```sh
+QEMU_SLOTS=1 make test-firefox-window
+# optional: FIREFOX_WINDOW_EVIDENCE=tests/firefox/evidence-2026-11-24
+```
+
+`make test-firefox-window` is separate from `make test-firefox` (which remains
+the headless gate) and is not part of `make test`.  UEFI is not attempted in
+M1; the stage exits 2 if `--mode uefi` is requested.
+
+### What the harness does
+
+1. Builds `build/firefox-window-bios.img` with `compat/firefox/make_image.py`
+   plus window-only extras (`tests/firefox/window_image.py`).  The default
+   headless image builder is not modified.  A stamp reuses the 2 GiB image
+   when inputs are unchanged.
+2. Boots a **sparse copy** of the image (q35, `virtio-gpu-pci`,
+   `virtio-tablet-pci`, `-vga none`, `-display none`, 2 GiB, 1 vCPU) so the
+   built image stays pristine and its recorded hash is reproducible.
+3. Starts `/disk/bin/wayland-shipped --socket /run/wayland-0`.
+4. Launches Firefox through `/disk/bin/moz-launch`, a static Linux-ABI
+   launcher whose path deliberately does **not** contain `firefox`.  The
+   kernel's `firefox_env()` matches that substring and injects
+   `MOZ_HEADLESS=1`; `/bin/moz-launch` instead sets:
+   `GDK_BACKEND=wayland`, `WAYLAND_DISPLAY=/run/wayland-0`,
+   `XDG_SESSION_TYPE=wayland`, `MOZ_ENABLE_WAYLAND=1`,
+   `XDG_RUNTIME_DIR=/tmp/xdg`, `HOME=/tmp/home`, the fontconfig/xkb/glib
+   paths, and unsets `MOZ_HEADLESS`, `DISPLAY`, `MOZ_DEFAULT_PREFS` and
+   `MOZ_X11_EGL`.  It then `execv`s
+   `/disk/firefox/firefox-bin --no-remote --profile
+   /disk/firefox-profile/default about:blank`.  No `--headless` argument is
+   used anywhere in this stage.
+5. Waits for the actual compositor markers, then takes a QMP `screendump`,
+   checks the mapped rectangle, and saves PNG/serial/JSON evidence.
+
+### Window image extras (why they are required)
+
+| Guest path | Source | Purpose |
+|---|---|---|
+| `/bin/wayland-shipped` | `build/diskbin/wayland` | shipped compositor |
+| `/bin/moz-launch` | `tests/firefox/moz_launch.c` | static Linux launcher; bypasses `firefox_env()` headless injection |
+| `/share/xkb/us.xkb` | `tests/gtk/fixtures/us.xkb` | compositor's 64,756-byte XKB_V1 keymap |
+| `/share/X11/xkb/**` | host `xkb-data` | GTK3 default keymap before the compositor keymap |
+| `/share/glib-2.0/schemas/gschemas.compiled` | host | GTK/GLib settings |
+| `/share/mime/**` | host `shared-mime-info` | **required**: gdk-pixbuf is built with `GDK_PIXBUF_USE_GIO_MIME`; without the mime DB even the built-in PNG loader is not selected and GTK aborts on `image-missing.png` |
+| `/lib/gconv/**` | host glibc | GLib/GTK conversion path |
+| `/firefox-profile/default/user.js` | staged profile copy + `tests/firefox/window-prefs.js` | software WebRender and deterministic startup; see the ABI note below |
+
+`window_image.py` copies `compat/firefox/stage/profile` to
+`build/firefox-window-profile/` and appends the window prefs there.  It never
+edits the shared staged profile.
+
+### Proven serial markers (this evidence)
+
+```text
+MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset
+WAYLAND-READY socket=/run/wayland-0 mode=1280x800 drm=1 keyboard=1 pointer=1 touch=0
+WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=64756
+WAYLAND-BIND client=0 ... interface=wl_compositor version=4 ...
+WAYLAND-BIND client=0 ... interface=wl_shm version=1 ...
+WAYLAND-BIND client=0 ... interface=wl_seat version=5 ...
+WAYLAND-BIND client=0 ... interface=wl_output version=3 ...
+WAYLAND-BIND client=0 ... interface=xdg_wm_base version=1 ...
+WAYLAND-SEAT client=0 caps=3 pointer=true keyboard=true touch=false
+WAYLAND-OUTPUT client=0 mode=1280x800
+WAYLAND-KEYMAP client=0 format=1 size=64756 fd=8
+WAYLAND-TOPLEVEL client=0 id=49 surface=41 x=16 y=48
+WAYLAND-TITLE client=0 id=49 title="Mozilla Firefox"
+WAYLAND-APPID client=0 id=49 app_id="firefox"
+WAYLAND-CONFIGURE client=0 toplevel=49 xdg=48 serial=17 0x0 states=[]
+WAYLAND-ACK client=0 xdg=48 serial=17
+WAYLAND-COMMIT client=0 surface=41 buffer=59 1128x861 attach=0,0 pos=16,48 z=2 serial=20
+WAYLAND-MAP client=0 surface=41 x=16 y=48 w=1128 h=861 scale=1
+```
+
+Any of these is a hard FAIL, even if a later marker appears:
+`*** You are running in headless mode.`, `MOZ_HEADLESS=1`,
+`Error: Failed to open Wayland display, fallback to X11.`, `WAYLAND-ERROR`,
+`WaylandShmPool: Unable to allocate shared memory`,
+`Failed to create wl_buffer`, `MOZ_CRASH`, `SIGSEGV`, `SIGABRT`,
+`MOZ-LAUNCH-EXEC-FAIL`, `MOZ-LAUNCH-ENV-FAIL`, `$MOZ_DEFAULT_PREFS`.
+The harness also fails if the Firefox PID exits before the screenshot.
+
+### QMP PASS rule
+
+The output is 1280x800.  The largest mapped Firefox toplevel is 1128x861 at
+16,48, clipped to 1128x752 visible pixels (Firefox's requested size exceeds
+the output height; the compositor clips it).  PASS requires:
+
+* a real `xdg_toplevel` titled `Mozilla Firefox` with `app_id=firefox`;
+* a `WAYLAND-COMMIT`/`WAYLAND-MAP` for that surface, at least 640x480;
+* lower 60% of the **visible** rectangle is >80% near-white
+  (R,G,B >= 235) — this run: **95.39%**;
+* non-white Firefox chrome in the top 20% — this run: **21.98%**;
+* if at least 5% of the scanout is outside the rectangle, >1% of that outside
+  area is non-white — this run: **100%** of 175,744 outside pixels;
+* both the compositor and Firefox are still alive at screenshot time.
+
+A white full frame with no mapped rectangle cannot pass: the toplevel, commit,
+map and chrome checks are all required.  A headless screenshot cannot pass:
+the stage never passes `--headless`, and a headless Firefox does not create the
+Wayland connection/toplevel.
+
+### Committed evidence
+
+`tests/firefox/evidence-2026-11-24/window-map.{log,json,png}`:
+
+| file | bytes | sha256 |
+|---|---:|---|
+| `window-map.log` | 14,043 | `95f18de568342eb5cc0bcf1bddd7687c43bebe1bb8dcc3bc9fd40f3311024901` |
+| `window-map.json` | 6,666 | `a98b9366ecf22959a9eea269fe710cc623f0f13492d644557ec47b51a8f0449c` |
+| `window-map.png` (1280x800) | 17,005 | `dc574da05f73b610ab19bf0bba7ed53ca903d852374e191de019a8db4e5a8b37` |
+| `build/firefox-window-bios.img` | 2,147,483,648 (sparse) | `4229eb857e8097049c2479639adc2ce545991093fc5a53a68cbf0c62b1b66c2f` |
+
+The JSON records `boot_image_sha256` equal to the source image hash (the
+harness boots a sparse copy).  The serial transcript contains the full command,
+the profile `user.js` marker and compositor markers; the QMP pixel result is
+in `window-map.json` and `window-map.png`.
+
+### Known limit: 512-byte argv/env strings (parent-owned kernel gap)
+
+The window prefs initially used the plan's `MOZ_DEFAULT_PREFS` path.  The live
+`execve` rejects an 875-byte environment string with `ENAMETOOLONG`:
+
+```text
+MOZ-LAUNCH-EXEC-FAIL /disk/firefox/firefox-bin: errno=36 File name too long
+```
+
+Cause: `kernel/src/linux.rs::read_str_array()` uses
+`LINUX_PATH_MAX` (512 bytes) for **every** argv/env string
+(`kernel/src/linux.rs:19941-19959`); Linux allows a single argument or
+environment string to be much larger (typically up to 128 KiB).  This is a
+real Linux-ABI gap, not a headless fallback.
+
+For M1 the harness avoids it honestly by putting the prefs in the disposable
+profile's `user.js` (the plan's documented fallback) and unsets
+`MOZ_DEFAULT_PREFS`.  The smallest parent-owned kernel patch is to use a
+larger per-string cap for the `execve` argv/env arrays (or allocate each
+string dynamically) while keeping path buffers at `LINUX_PATH_MAX`; no kernel
+file was edited in this branch.  The test fails on
+`$MOZ_DEFAULT_PREFS`/headless/X11 markers, so a future regression is visible.
+
+### Non-claims
+
+This proves only that the real Firefox binary creates a Wayland connection,
+binds the required globals, maps a blank `about:blank` xdg_toplevel, commits
+software `wl_shm` buffers, and that the compositor scans it out.  It does not
+prove page content, network/TLS, NSS trust, input/scroll, IME, clipboard,
+DnD, accessibility, GPU/EGL/GBM/dmabuf, resize, X11/XWayland, UEFI, a GNOME/
+KDE/Hyprland desktop, or physical-hardware behavior.  All guest evidence is
+QEMU TCG.
 
 ## Stages and PASS rules
 
@@ -122,8 +295,9 @@ python3 tests/firefox/firefox_test.py --mode both --stage all
 | version | `firefox-bin --version` | `Mozilla Firefox 160.0.1` and `linux: pid N exited (0)`; PASS on BIOS+UEFI |
 | wrapper | `firefox --version` | informational; known ET_EXEC-at-0x200000 blocker is `BLOCKED`, not PASS |
 | nss | host Firefox opens a profile copy, guest boots with seeded DB, DB extracted | host Firefox exit 0 + `cert9.db` written + 120 roots readable; guest DB still queryable with same root count. Guest startup may be BLOCKED. |
-| headless blank | `--screenshot /disk/ff-blank.png about:blank` | real PNG decodes, dimensions >= 320x240, expected white page (currently blocked after GTK by ATA PIO) |
+| headless blank | `--screenshot /disk/ff-blank.png about:blank` | real PNG decodes, dimensions >= 320x240 and an expected white about:blank page |
 | headless page | `--screenshot /disk/ff-page.png file:///disk/firefox-test.html` | real PNG decodes and contains non-background red/green/blue paint |
+| window | non-headless Firefox on the shipped Wayland compositor | full `WAYLAND-*` marker set, `xdg_toplevel` titled Mozilla Firefox/app_id firefox, QMP toplevel pixels (near-white content + non-white chrome), no headless/X11/shm/crash marker; see the M1 section above |
 
 `about:blank` is white by definition.  A white image is evidence that the
 screenshot pipeline wrote a PNG, not evidence that a website rendered.  The
@@ -140,6 +314,9 @@ build/firefox-report.json                        sizes, hashes, PNG metrics, pro
 build/firefox-<mode>-blank.png                   about:blank screenshot
 build/firefox-<mode>-page.png                    local-page screenshot
 build/firefox-host-nss.png                       host-Firefox NSS proof (white blank)
+build/firefox-window-bios.img                    window milestone image (2 GiB sparse)
+build/firefox-window-bios.log/.json/.png/.ppm    window serial, report, QMP frame
+tests/firefox/evidence-2026-11-24/window-map.*   committed window evidence
 ```
 
 The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,
