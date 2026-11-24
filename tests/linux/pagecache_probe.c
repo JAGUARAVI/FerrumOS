@@ -175,6 +175,11 @@ static int phase1(const char *dir)
     unsigned char *p = mmap(NULL, FILE_LEN, PROT_READ, MAP_PRIVATE, fd, 0);
     if (p == MAP_FAILED)
         return fail("mmap 64 MiB", -1);
+    /* Fault-around deliberately maps a 16-page cluster.  This probe checks
+       exact demand-paging/mincore residency, so isolate it with MADV_RANDOM;
+       the readahead behavior has its own probe. */
+    if (madvise(p, FILE_LEN, MADV_RANDOM) != 0)
+        return fail("madvise MADV_RANDOM", -1);
     unsigned long long after_map = free_bytes();
     unsigned long long map_drop = before_map > after_map ? before_map - after_map : 0;
     if (map_drop > 256 * 1024)
