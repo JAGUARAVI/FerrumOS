@@ -25,7 +25,7 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless page/PNG | Blocked in FFS2 commit/refcount metadata after GTK/content-process startup | `make test-firefox` (`headless`, `page`) |
+| Firefox headless page/PNG | Blocked before userspace/page; 1200 s page trace in FFS2 commit/refcount metadata, 180 s clone3 run still in kernel library loading | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -79,11 +79,12 @@ disposable image.  The committed path-free closure record
 `compat/firefox/closure-ubuntu2404-160.0.1.json` lists 51 bundle files,
 89 host libraries (49,807,088 bytes) and the glibc 2.39 host interpreter.
 
-The bundle is **not present in this checkout** (`compat/firefox/cache/` is
-absent).  `make test-firefox` therefore exits 2 and prints the fetch/stage
-commands instead of skipping silently.  The status below is the harness
-contract plus the dated evidence files; no Firefox run was repeated for this
-document.
+The bundle is **not committed** (`compat/firefox/cache/` is git-ignored).  This
+workspace has the staged 160.0.1 bundle; a clean checkout must run
+`compat/firefox/fetch.sh` and `stage-libs.py`, and `make test-firefox` exits 2
+with those commands instead of skipping silently.  The status below is the
+harness contract plus the dated evidence files; the latest 180 s run is
+recorded in `tests/firefox/README.md`.
 
 The harness never downloads anything itself.  `FIREFOX_IMAGE=<image>` and
 `FIREFOX_TIMEOUT=<seconds>` override the image and timeout; the default image is
@@ -130,10 +131,12 @@ hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree B-tree
 work.  ATA bus-master DMA is active, so the disk driver is no longer the
 blocker; the cost is FFS2 commit metadata.  No `/disk/ff-page.png`, `linux: pid
 2 exited` or page render is produced.  `gfxtest` returned `EOPNOTSUPP` on its
-spawn path in earlier traces; the latest headless trace produced no
+spawn path in earlier traces; the 1200 s ATA page trace produced no
 `EOPNOTSUPP`, but the failure is not proven fixed.  `clone3(CLONE_CLEAR_SIGHAND)`
-is now supported and its gate passes (`CLONE3-OK`/`MODERN-OK`), so that flag is
-no longer a candidate; any remaining clone3 field was not identified.
+is now supported and its gate passes (`CLONE3-OK`/`MODERN-OK`).  A 180 s
+clone3-build run was too short: it stalled in kernel `memset`/library loading
+and never reached Firefox userspace or the `gfxtest` spawn, so it neither
+confirms nor refutes the clone3 fix.
 
 The harness does not treat a blocked startup as a pass:
 

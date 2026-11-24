@@ -39,15 +39,21 @@ under QEMU TCG.  Each firmware path boots from a fresh sparse copy of the image,
 so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 `FIREFOX_TIMEOUT=<seconds>` allow a focused run without changing the default.
 
-Current measured status (2026-11-24, merged ATA DMA/ASLR/font main):
+Current measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
 is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old
-`ata::Ata::wait_drq`/`ata::insw` PIO stall is gone.  The headless page command
-still timed out at 1200 s with no `/disk/ff-page.png`; its serial transcript
-shows 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms,
-with hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree
-B-tree work.  The disk driver is not the bottleneck.  `gfxtest` still returns
-EOPNOTSUPP.  No current guest PNG/page is claimed.
+`ata::Ata::wait_drq`/`ata::insw` PIO stall is gone.  The 1200 s headless page
+command timed out with no `/disk/ff-page.png`; its serial transcript shows 84+
+full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms, with hot
+kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree B-tree work.
+A shorter 180 s run on the clone3-`CLONE_CLEAR_SIGHAND` build reached only
+`linux: pid 2 started`; at the timeout CPL=0 and RIP were in
+`kernel/src/libc.rs::memset` (`rep stosb` count `0x14fdb`, ~86 KiB), with
+`ibxul.so` retained in XMM, so the guest was still loading libraries and never
+reached Firefox userspace or the `gfxtest` spawn.  That run is therefore **not**
+evidence that clone3 fixed the earlier `gfxtest` EOPNOTSUPP; the FFS2
+commit/page-cache merges need a longer retest.  No current guest PNG/page is
+claimed.
 The profile carries a real empty-password NSS SQL store (120 `C,,` CA roots,
 host CA bundle); host Firefox opens/writes it and the harness extracts/queries
 the guest copy.  Guest NSS open remains unproven.  See

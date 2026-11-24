@@ -227,11 +227,12 @@ The user's explicit steering for this repository:
   Firefox gets a writable profile; the NSS SQL DB is staged and
   host-queryable, but guest NSS-open, pages, windows and Zen are unproven.
   ATA bus-master DMA is active (`ata0m: bus-master DMA enabled`, first DMA
-  read ok); the old PIO stall is gone. The latest headless page command still
-  timed out in FFS2 commit/refcount metadata work. `gfxtest` returned
-  EOPNOTSUPP in earlier traces; the latest trace produced none, but the failure
-  is not proven fixed. No page/window/PNG is claimed. See `docs/COMPAT.md` and
-  `tests/firefox/README.md`.
+  read ok); the old PIO stall is gone. The latest 1200 s headless page command
+  still timed out in FFS2 commit/refcount metadata work. `gfxtest` returned
+  EOPNOTSUPP in earlier traces; a later 1200 s trace produced none, but a 180 s
+  clone3-CLEAR_SIGHAND run stalled in kernel library loading before userspace
+  and never reached the spawn, so a clone3 fix is not proven. No page/window/
+  PNG is claimed. See `docs/COMPAT.md` and `tests/firefox/README.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
