@@ -88,6 +88,9 @@ class Qemu:
             tail = open(self.err_path, "rb").read()[-800:].decode("utf-8", "replace")
         except OSError:
             tail = ""
+        # A failed start (for example the QEMU slot gate still waiting) must
+        # not leave a guest behind to starve the next run.
+        self.stop()
         raise RuntimeError(f"QEMU serial socket did not appear: {tail}")
 
     def read_until(self, pattern, timeout=30.0):
@@ -106,6 +109,11 @@ class Qemu:
         return buf
 
     def send(self, text):
+        # Let the console line editor settle after the previous probe's
+        # output.  A newly idle TCG guest can echo a byte and still lose it
+        # from the line buffer at the transition; a short pause removes that
+        # race without changing any assertion.
+        time.sleep(0.5)
         # Wait for the guest to echo each byte before sending the next one.
         # A TCG guest can be starved by host load for hundreds of ms; sending a
         # whole line in one burst then overruns the 16550 FIFO and drops the
@@ -450,6 +458,13 @@ def main() -> int:
              "-o", uringprobe],
             check=True,
         )
+        procabiprobe = os.path.join(work, "procabi-probe")
+        subprocess.run(
+            ["gcc", "-static", "-O2", "-pthread",
+             os.path.join(ROOT, "tests", "linux", "procabi_probe.c"),
+             "-o", procabiprobe],
+            check=True,
+        )
 
         fs = os.path.join(work, "ffs2.img")
         shutil.copyfile(FS_BASE, fs)
@@ -493,6 +508,7 @@ def main() -> int:
             (dmprobe, "/bin/data-movement-probe"),
             (nsprobe, "/bin/nsprobe"),
             (uringprobe, "/bin/io-uring-probe"),
+            (procabiprobe, "/bin/procabi-probe"),
             (ld_so, "/lib64/ld-linux-x86-64.so.2"),
             (libc, "/lib/libc.so.6"),
         ):
@@ -699,10 +715,9 @@ def main() -> int:
                     "page cache: FFS2 mount failed; got:\n"
                     + out_pcm.decode("utf-8", "replace")[-700:])
             q.send("linux /disk/bin/pagecache-probe /mnt/pc phase1")
-            # 40 MiB of FFS2-backed eviction reads under TCG can exceed the
-            # old 900 s budget when the host is loaded; the markers below are
-            # unchanged.
-            out_pc = q.read_until(rb"ferrum:/# ", 1800)
+            # 64 MiB sparse fill + eviction is the heaviest single TCG step;
+            # give a loaded host enough time without weakening the markers.
+            out_pc = q.read_until(rb"ferrum:/# ", 3600)
             transcript.append(out_pc)
             for marker in (
                 b"PC-LAZY-OK", b"PC-MINCORE-OK", b"PC-SHARE-OK",
@@ -1204,6 +1219,23 @@ def main() -> int:
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_uring):
                 failures.append("io_uring probe did not exit 0")
 
+            # Process-control ABI: real siginfo queue/timeouts, ptrace stops
+            # and registers, futex2, robust lists, kcmp, sched_attr and
+            # process_madvise/process_mrelease.
+            q.send("linux /disk/bin/procabi-probe")
+            out_procabi = q.read_until(rb"ferrum:/# ", 360)
+            transcript.append(out_procabi)
+            if b"PROCABI-OK" not in out_procabi:
+                failures.append(
+                    "process-control probe: PROCABI-OK missing; got:\n"
+                    + out_procabi.decode("utf-8", "replace")[-3000:])
+            if b"PROCABI-FAIL" in out_procabi:
+                failures.append(
+                    "process-control probe reported a failure; got:\n"
+                    + out_procabi.decode("utf-8", "replace")[-3000:])
+            if not re.search(rb"linux: pid \d+ exited \(0\)", out_procabi):
+                failures.append("process-control probe did not exit 0")
+
             # POSIX timestamps across memfs, FFS2 (/disk) and FAT32.
             q.send("mkdir /mnt")
             q.read_until(rb"ferrum:/# ", 30)
@@ -1351,6 +1383,7 @@ def main() -> int:
     print("  PASS data movement: sendfile/splice/tee/copy_file_range/fallocate/process_vm real bytes, offsets, short counts and errno on FFS2")
     print("  PASS namespaces: unshare mount/UTS/PID/IPC, setns via /proc/pid/ns, private FFS2 mount, UTS/PID isolation")
     print("  PASS io_uring: SINGLE_MMAP rings, NOP/READV/WRITEV/FSYNC/POLL_ADD, registered files/buffers, CQE order/errors, shared-ring threads, teardown")
+    print("  PASS process control: siginfo queue/timeouts, ptrace stops+registers, futex2 waitv/wake/wait/requeue, robust lists, kcmp, sched_attr, process_madvise/mrelease")
     print("  RESULT: PASS")
     print(f"  log: {LOG}")
     return 0

@@ -175,24 +175,51 @@ readiness.
 
 ## Signals
 
-`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `kill`, `tgkill` and
-`raise` work for signals 1..64. Delivery happens on return to ring 3 from any
-Linux syscall and from timer/device interrupts, so CPU-bound tasks receive
-signals too.
+`rt_sigaction`, `rt_sigprocmask`, `rt_sigreturn`, `rt_sigpending`,
+`rt_sigtimedwait`, `rt_sigsuspend`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`,
+`kill`, `tgkill`, `tkill`, `pause` and `raise` work for signals 1..64.
+Delivery happens on return to ring 3 from any Linux syscall and from
+timer/device interrupts, so CPU-bound tasks receive signals too.
 
-The handler frame is a private 168-byte block below `%rsp` (restorer, magic,
-old mask, saved GPRs/rip/rsp/rflags). The handler receives `rdi=sig`,
-`rsi=0`, `rdx=&frame`; `rt_sigreturn` restores the full context including
+The per-process signal table owns a fixed 64-entry `siginfo` queue.  Standard
+signals coalesce, real-time signals queue separately, and the queue is walked
+without allocation.  `kill`/`tgkill` record `SI_USER`/`SI_TKILL` sender
+details; `rt_sigqueueinfo` preserves the supplied `sigval` payload and
+`SIGCHLD` records `CLD_EXITED`/`CLD_KILLED`/`CLD_STOPPED`/`CLD_CONTINUED`
+with the child pid and status.  `rt_sigtimedwait` consumes one queued signal
+with its record and supports relative timeouts; `rt_sigpending` reports
+`pending & blocked`.  `rt_sigsuspend` and `pause` return `EINTR` only for a
+handled, stop or fatal signal (ignored/default-ignored signals do not wake
+them).
+
+The handler frame is a private 296-byte block below `%rsp` (restorer, magic,
+old mask, saved GPRs/rip/rsp/rflags and a 128-byte `siginfo_t`).  The handler
+receives `rdi=sig`, `rsi=&siginfo` for `SA_SIGINFO` handlers (0 otherwise) and
+`rdx=&frame`; `rt_sigreturn` restores the full context including
 rbx/rbp/r12-r15. `SIGCHLD`/`SIGURG`/`SIGWINCH`/`SIGCONT` default to ignore,
 `SIGKILL` terminates immediately, other terminating defaults produce
 `WIFSIGNALED`. `SIGPIPE` is queued by pipe writes with no reader. The native
 shell's serial `^C` remains a shell-level kill, not a tty signal.
 
-Missing: `SA_SIGINFO` data (`rsi` is 0), alternate signal stacks
-(`sigaltstack` accepts and ignores), `SA_RESTART`, `sigwait`/`sigtimedwait`,
-stop/continue job control, core dumps, FPU state in the frame and full
-POSIX-timer siginfo payloads. A SIGSEGV handler that simply returns
-re-faults, as on Linux.
+`ptrace(2)` provides a bounded process-level tracer: `PTRACE_TRACEME`,
+`ATTACH`, `CONT`, `SYSCALL`, `KILL`, `DETACH`, data/user peek and poke,
+`GETREGS`/`SETREGS`, `GETSIGINFO`/`SETSIGINFO`, `SETOPTIONS` and
+`GETEVENTMSG`.  Tracees stop with a live register image for every signal and
+at syscall entry/exit; `wait4`/`waitid` report the stops to the tracer.
+`PTRACE_O_TRACESYSGOOD`, `PTRACE_O_TRACEEXEC` and `PTRACE_O_EXITKILL` are
+honored, and tracer death detaches or kills its tracees.  There is no
+`SEIZE`/`INTERRUPT`/`LISTEN`, single-step, FPU/XSTATE/regset transfer,
+hardware breakpoint, fork/clone auto-attach, yama/LSM or non-child exit
+reporting.
+
+`set_robust_list`/`get_robust_list` use the 24-byte x86_64 head.  Thread exit
+walks up to 2048 robust nodes and marks a futex owned by the dying TID with
+`FUTEX_OWNER_DIED` before waking its waiters; `execve` clears the head.
+
+Missing: `SA_RESTART`/restart blocks (so `restart_syscall` returns `EINTR`),
+alternate-stack `SA_ONSTACK` delivery, core dumps, `sigwaitinfo` corner
+cases, fault/seccomp `siginfo` detail and FPU state in the frame. A SIGSEGV
+handler that simply returns re-faults, as on Linux.
 
 ## Process clocks, interval timers and process-wide roots
 
