@@ -616,8 +616,9 @@ pub fn flush(index: usize) -> Result<(), Error> {
         }
         if !d.has_flush {
             // VIRTIO_BLK_F_FLUSH was not offered; there is no device cache
-            // command to send.  Reporting success matches the block layer's
-            // other polled controllers (AHCI also has no flush primitive).
+            // command to send.  Reporting success is the honest answer for a
+            // device that did not advertise a cache to flush (ATA, AHCI and
+            // NVMe all implement a real barrier).
             return Ok(());
         }
         d.request(VIRTIO_BLK_T_FLUSH, 0, 0, core::ptr::null_mut(), 0, true)

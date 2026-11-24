@@ -412,10 +412,12 @@ impl Ata {
         Ok(())
     }
 
-    /// Write `count` consecutive sectors from `data`; flushes the drive cache
-    /// at the end so a successful return means the data reached the platter
-    /// (or QEMU's backing file).  A failed request is reset and retried from
-    /// the first sector, which is safe because the same bytes are rewritten.
+    /// Write `count` consecutive sectors from `data`.  The drive's write cache
+    /// is *not* flushed here: a barrier is a property of the caller's commit
+    /// protocol, not of every transfer.  FFS2 issues explicit `flush()` calls
+    /// between its data, metadata and superblock phases (see
+    /// `ffs2_rw/commit.rs`), so a per-write flush only multiplied the device
+    /// cache round trips without adding durability.
     pub fn write_sectors(&self, lba: u32, count: usize, data: &[u8]) -> Result<(), AtaError> {
         if !self.present || count == 0 {
             return if count == 0 { Ok(()) } else { Err(AtaError::NotPresent) };
@@ -468,7 +470,7 @@ impl Ata {
             cur += chunk as u32;
             remaining -= chunk as usize;
         }
-        self.flush_locked()?;
+        // No cache flush: durability is the caller's barrier (see above).
         Ok(())
     }
 

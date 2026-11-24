@@ -1001,7 +1001,11 @@ impl Nvme {
             .with_nlb(count);
         self.io_cmd(sqe)?;
         fence(Ordering::SeqCst);
-        self.flush()
+        // No cache flush here.  A write command completes when the data is in
+        // the controller's write cache; durability is the caller's barrier.
+        // FFS2 flushes between its data, metadata and superblock phases, so a
+        // FLUSH per write only added a device round trip per block.
+        Ok(())
     }
 
     pub unsafe fn flush(&mut self) -> Result<(), NvmeError> {
@@ -1399,9 +1403,55 @@ pub fn read_sector(lba: u64, out: &mut [u8]) -> Result<(), NvmeError> {
     with_dev(|d| unsafe { d.read(lba, 1, out) }).unwrap_or(Err(NvmeError::NoDevice))
 }
 
-/// Write one namespace block and flush the controller cache.
+/// Write one namespace block (no cache flush; see [`write_sectors`]).
 pub fn write_sector(lba: u64, data: &[u8]) -> Result<(), NvmeError> {
     with_dev(|d| unsafe { d.write(lba, 1, data) }).unwrap_or(Err(NvmeError::NoDevice))
+}
+
+/// Read a contiguous sector run with one command per controller transfer
+/// (`max_io_bytes`, bounded by MDTS), not one command per 512-byte sector.
+/// The caller's buffer is used as the PRP source, so a 4 KiB FFS2 block is a
+/// single read command with no bounce allocation.
+pub fn read_sectors(lba: u64, count: u32, out: &mut [u8]) -> Result<(), NvmeError> {
+    with_dev(|d| {
+        let ss = d.lba_size.max(1) as u64;
+        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000) as u32;
+        let mut done = 0u32;
+        while done < count {
+            let n = (count - done).min(cap);
+            let pos = done as usize * ss as usize;
+            let end = pos + n as usize * ss as usize;
+            if end > out.len() {
+                return Err(NvmeError::BadRequest);
+            }
+            unsafe { d.read(lba + done as u64, n, &mut out[pos..end])? };
+            done += n;
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(NvmeError::NoDevice))
+}
+
+/// Write a contiguous sector run (see [`read_sectors`]).  No cache flush is
+/// issued: the filesystem's commit barriers call [`flush`] explicitly.
+pub fn write_sectors(lba: u64, count: u32, data: &[u8]) -> Result<(), NvmeError> {
+    with_dev(|d| {
+        let ss = d.lba_size.max(1) as u64;
+        let cap = (d.max_io_bytes as u64 / ss).max(1).min(0x1_0000) as u32;
+        let mut done = 0u32;
+        while done < count {
+            let n = (count - done).min(cap);
+            let pos = done as usize * ss as usize;
+            let end = pos + n as usize * ss as usize;
+            if end > data.len() {
+                return Err(NvmeError::BadRequest);
+            }
+            unsafe { d.write(lba + done as u64, n, &data[pos..end])? };
+            done += n;
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(NvmeError::NoDevice))
 }
 
 pub fn flush() -> Result<(), NvmeError> {

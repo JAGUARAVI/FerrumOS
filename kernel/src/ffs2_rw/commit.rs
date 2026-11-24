@@ -11,6 +11,7 @@
 //! are not allocatable until the commit barrier has returned.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use ffs2_core::block::{BlockDevice, BLOCK_SIZE};
 use ffs2_core::checksum::{ChecksumItem, CHECKSUM_BLOCKS};
@@ -27,6 +28,18 @@ use super::ring;
 use super::state::{StateOps, Writer};
 use super::tree::{self, Change, Item};
 use super::{crash_point, CrashStage, WError, WResult};
+
+/// A commit that takes this long is reported once on the serial console (and
+/// counted).  The hot path must not print a line per commit: at 115200 baud a
+/// single `ffs2: commit ...` line costs ~7 ms of the very latency it reports.
+pub const SLOW_COMMIT_MS: u64 = 250;
+
+/// Per-boot commit telemetry.  Read by diagnostics and by the write-path
+/// benchmark; no per-commit console output.
+pub static COMMIT_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static COMMIT_TOTAL_MS: AtomicU64 = AtomicU64::new(0);
+pub static COMMIT_MAX_MS: AtomicU64 = AtomicU64::new(0);
+pub static SLOW_COMMIT_COUNT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CommitStats {
@@ -385,16 +398,23 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     } else {
         0
     };
-    crate::kprintln!(
-        "ffs2: commit gen={} seq={} slot={} +meta={} -freed={} free={} ms={}",
-        stats.generation,
-        stats.sequence,
-        stats.slot,
-        stats.meta_allocated,
-        stats.freed_blocks,
-        stats.free_blocks,
-        stats.latency_ms
-    );
+    COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    COMMIT_TOTAL_MS.fetch_add(stats.latency_ms, Ordering::Relaxed);
+    COMMIT_MAX_MS.fetch_max(stats.latency_ms, Ordering::Relaxed);
+    if stats.latency_ms >= SLOW_COMMIT_MS {
+        // A commit this slow is a stall worth reporting, not routine chatter.
+        // Keep the counters above as the per-commit record.
+        SLOW_COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        crate::kprintln!(
+            "ffs2: slow commit gen={} seq={} +meta={} -freed={} free={} ms={}",
+            stats.generation,
+            stats.sequence,
+            stats.meta_allocated,
+            stats.freed_blocks,
+            stats.free_blocks,
+            stats.latency_ms
+        );
+    }
     Ok(stats)
 }
 
