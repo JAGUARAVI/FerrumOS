@@ -89,12 +89,14 @@ linux: build_stack exit sp=0x7fffffffe780
 
 Then the kernel blocks in the polled block path. Observed variants:
 
-* **Current headless trace (ATA, 2 GiB FFS2 image):** the guest reaches
-  `linux: pid 2 started` and then stalls; no `EOPNOTSUPP` lines appear.
-  The sampled CPL=0 RIP `0x104d02a` resolves to `ferrum_kernel::ata::insw`
-  (`kernel/src/ata.rs:103`), i.e. a PIO data-in wait, not a GTK/NSS error.
-  ATA bus-master DMA with PIO fallback is merged (`docs/ATA_DMA.md`); the
-  headless page rerun over DMA is not yet evidence.
+* **Current headless trace (ATA, 2 GiB FFS2 image, merged ATA DMA):** the
+  boot log reports `ata0m: bus-master DMA enabled` and
+  `ata0m: first DMA read ok`; `/disk` mounts and Firefox starts.  The old
+  `ata::insw` PIO stall is gone.  Sampled CPL=0 RIPs during the long page
+  command are in `ffs2_rw::commit::refcount_items`, derived-tree B-tree
+  searches, `heap::kfree` and `memcpy`, i.e. FFS2 commit metadata work, not
+  the storage driver.  The page command had not returned when sampled; no PNG
+  is claimed.  The per-commit derived-tree rebuild is the active follow-up.
 * **Earlier ATA + FerrumFS1:** QEMU monitor CPL=0, RIP=`0x01044daa`/`0x01045ca0`,
   ATA status `0x1f7` = `0xd0` (BSY set, DRQ clear);
   `addr2line` = `ata::Ata::wait_drq` (`kernel/src/ata.rs:479/488`) inlined in
