@@ -28,7 +28,7 @@ make test-blitz          # host + BIOS guest through the FerrumOS Linux ABI
 make test-blitz-uefi     # optional UEFI guest run
 ```
 
-See [`docs/BLITZ.md`](../../docs/BLITZ.md) for measured results, the dependency
+See [`docs/BROWSER.md`](../../docs/BROWSER.md) for measured results, the dependency
 and syscall matrix, blockers and non-claims.
 
 ## Files

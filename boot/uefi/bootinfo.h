@@ -1,4 +1,4 @@
-/* FerrumOS Boot ABI v1 handoff structures (see docs/BOOT_ABI.md). */
+/* FerrumOS Boot ABI v1 handoff structures (see docs/ARCHITECTURE.md). */
 #ifndef FERRUM_BOOTINFO_H
 #define FERRUM_BOOTINFO_H
 

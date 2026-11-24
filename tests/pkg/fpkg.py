@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builder and validator helpers for the FerrumOS `.fpkg` test fixtures.
 
-The wire format is deliberately tiny and fully specified in docs/PKG.md.
+The wire format is deliberately tiny and fully specified in docs/USERLAND.md.
 This module is the host-side reference used by tests/pkg/pkg_test.py:
 
     magic       8 bytes  b"FERRPKG1"
@@ -215,7 +215,7 @@ def lib_package_v2() -> Package:
 
 
 def version_cmp(a: str, b: str) -> int:
-    """Reference implementation of the docs/PKG.md version order.
+    """Reference implementation of the docs/USERLAND.md version order.
 
     Returns -1/0/1.  It mirrors the guest's `version_cmp`: split into maximal
     digit/non-digit runs, compare aligned numeric runs numerically, aligned

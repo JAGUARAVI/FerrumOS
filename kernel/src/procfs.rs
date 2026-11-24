@@ -15,7 +15,7 @@
 //! This is deliberately not a general procfs.  Unknown `/proc` paths return
 //! `ENOENT`; writable sysctls, namespaces, cgroups, `/proc/kcore`,
 //! `/proc/self/pagemap`, per-task argv/environ and thread-specific task
-//! directories are not implemented.  See `docs/PROCFS.md`.
+//! directories are not implemented.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
 

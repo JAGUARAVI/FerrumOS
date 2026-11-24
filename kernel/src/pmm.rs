@@ -26,7 +26,7 @@
 //! exactly as before.  `free_page` on any of them is counted and refused
 //! instead of silently doing nothing.
 //!
-//! See `docs/PMM.md` for the design, invariants, self-tests and A/B results.
+//! See `docs/MEMORY.md` for the design, invariants, self-tests and A/B results.
 
 use crate::bootinfo::BootInfo;
 use crate::sync::IrqSpinLock;

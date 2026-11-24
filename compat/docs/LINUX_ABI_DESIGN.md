@@ -1,3 +1,7 @@
+> **Historical design note:** current behavior is in `docs/LINUX_ABI.md`,
+> `docs/SYSCALL_ABI.md` and the code. This file records the original design and
+> may describe work that has since landed or changed.
+
 # Linux x86_64 ABI compatibility design for FerrumOS
 
 **Status: design + host-tested foundation, partially integrated. Firefox does

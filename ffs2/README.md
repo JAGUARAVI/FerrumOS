@@ -42,7 +42,7 @@ node corruption and never reallocates tree nodes.  Access ACLs are enforced by t
 permission path (including directory search).  The host writer
 refuses snapshot volumes; the kernel supports persistent snapshot
 create/list/delete and read-only snapshot mounts.  Extended attributes are
-limited to 2048-byte values in one B-tree node.  See `docs/FFS2_KERNEL.md` for
+limited to 2048-byte values in one B-tree node.  See `docs/FILESYSTEM.md` for
 the exact kernel/ACL gaps.
 
 ## Build

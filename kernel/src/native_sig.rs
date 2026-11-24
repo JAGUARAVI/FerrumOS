@@ -4,7 +4,7 @@
 //! pending and blocked masks) but never share the Linux delivery path: a
 //! native trap frame is a `syscall::NativeRegs` saved by the `syscall` /
 //! `int 0x80` entries, and the user-visible frame format is documented in
-//! `docs/NATIVE_TERMINAL.md`.
+//! `docs/SHELL.md`.
 //!
 //! Delivery happens at native syscall return and at the timer interrupt (for
 //! ring-3 code only).  A default stop signal stops the task through

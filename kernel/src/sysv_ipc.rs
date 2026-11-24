@@ -18,7 +18,7 @@
 //!   `MSG_NOERROR`, `MSG_EXCEPT`, `MSG_COPY`, byte-queue accounting, blocking
 //!   send/receive queues and `IPC_RMID`.
 //!
-//! Limits are deliberately bounded (documented in `docs/IPC.md`): 64
+//! Limits are deliberately bounded (documented in `docs/LINUX_ABI.md`): 64
 //! segments of at most 16 MiB with a 64 MiB system total, 64 semaphore sets
 //! of at most 64 semaphores, 32 operations per `semop`, 64 message queues
 //! with Linux's `MSGMAX`/`MSGMNB` (8192/16384) byte limits.

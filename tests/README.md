@@ -63,13 +63,13 @@ escape `.` `(` `)` `+`.
 * Python 3.9+ (standard library only). No root, no KVM required.
 
 BIOS mode uses QEMU's built-in SeaBIOS: the image's MBR must be bootable
-(see `docs/BOOT_ABI.md`). UEFI mode needs `EFI/BOOT/BOOTX64.EFI` on a FAT ESP.
+(see `docs/ARCHITECTURE.md`). UEFI mode needs `EFI/BOOT/BOOTX64.EFI` on a FAT ESP.
 
 ## Options
 
 | flag | default | notes |
 |------|---------|-------|
-| `--image PATH` | required | raw disk image (`build/ferrum.img`) |
+| `--image PATH` | required | raw disk image (`build/ferrum-bios.img`) |
 | `--mode bios\|uefi` | `bios` | selects SeaBIOS or OVMF pflash |
 | `--timeout SECONDS` | `120` | per step: boot prompt and each command |
 | `--log PATH` | `build/qemu-test.log` | full transcript (boot output, per-case output, summary) |
@@ -108,9 +108,9 @@ raw screendump and stderr file are kept for inspection.
   serial bytes; with `--screenshot` you also get the framebuffer at failure
   time (SeaBIOS banner, OVMF "not found", a panic, etc.).
 * **Immediate `guest exited during boot`** — the loader rejected the image.
-  Verify the disk layout in `docs/BOOT_ABI.md` and that the image is raw.
+  Verify the disk layout in `docs/ARCHITECTURE.md` and that the image is raw.
 * **UEFI falls through to PXE** — the ESP has no `EFI/BOOT/BOOTX64.EFI`, or the
-  image is not FAT. Check with `mdir -i build/ferrum.img ::/EFI/BOOT`.
+  image is not FAT. Check with `mdir -i build/ferrum-bios.img ::/EFI/BOOT`.
 * **`OVMF ... not found`** — install the OVMF package or run BIOS mode.
 * **Screenshot rejected as black** — the guest had already powered off, or the
   kernel never enabled a linear framebuffer. `--mode uefi` always has GOP; BIOS

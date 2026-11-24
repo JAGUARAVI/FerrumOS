@@ -13,7 +13,7 @@ Usage:
         --tag buddy-vs-bitmap
 
 The baseline kernel must be built from the same userland/loader sources with
-the benchmark command added; see docs/PMM.md for the exact procedure.
+the benchmark command added; see docs/MEMORY.md for the exact procedure.
 """
 
 from __future__ import annotations

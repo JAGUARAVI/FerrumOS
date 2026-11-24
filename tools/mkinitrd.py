@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pack FerrumOS user programs into an initrd image.
 
-The archive itself is format v1 (docs/INITRD_FORMAT.md); by default it is
+The archive itself is format v1 (docs/ARCHITECTURE.md); by default it is
 wrapped in the v2 compressed container so the embedded copy costs the kernel
 far less .rodata.  Little-endian throughout.
 

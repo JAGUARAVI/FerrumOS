@@ -18,4 +18,4 @@ libdrm.  `drm_test.py` injects it into a copy of the FFS2 image and boots:
 
 Evidence is written to `build/drm-virtio.{ppm,png}`,
 `build/drm-fallback.{ppm,png}` and `build/drm-test.log`.  See
-`docs/DRM_KMS.md` for the implemented ioctl set and explicit non-goals.
+`docs/GRAPHICS.md` for the implemented ioctl set and explicit non-goals.

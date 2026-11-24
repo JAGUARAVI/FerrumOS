@@ -2354,7 +2354,7 @@ pub unsafe fn rename_result(old: &str, new: &str) -> Result<(), Error> {
     crate::inotify::notify(dp, crate::inotify::IN_MOVED_TO, cookie, dname);
     // Rename itself does not change file content and the cache key is the
     // inode id, but invalidating here also covers a replace/namespace move
-    // and matches the conservative coherency rule in docs/PAGE_CACHE.md.
+    // and matches the conservative coherency rule in docs/MEMORY.md.
     pagecache_invalidate_node(idx);
     Ok(())
 }

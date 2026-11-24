@@ -1,260 +1,430 @@
-# FerrumOS networking: TCP windows, scaling, congestion and teardown
+# Networking
 
-Status: **implemented and measured on QEMU TCG (e1000)**.  This document
-describes the TCP/driver changes on top of the polled IPv4/IPv6 stack and the
-limits that remain.  It is not a claim of Linux TCP parity.
+FerrumOS has a native, in-kernel TCP/IP stack: polled Ethernet, ARP, IPv4,
+ICMP, UDP, TCP, DNS A, DHCP, SNTP and a bounded IPv6 path with NDP and SLAAC.
+The stack serves the kernel shell, native programs (native ABI `syscall` v2 or
+legacy `int 0x80`) and Linux-ABI programs.
 
-## What changed
+Status: **Implemented and tested under QEMU TCG** with emulated e1000, e1000e
+or modern virtio-net. No physical NIC or Internet-scale validation is
+recorded in this tree. The stack is bounded: there is no WiFi, VLAN, raw IP,
+IPsec, SACK, TCP timestamps, or general routing/firewall subsystem.
 
-### TCP receive window
+## Driver layer
 
-* The per-socket receive ring is **96 KiB** (`SOCK_RX = 96 * 1024`).  RFC 7323
-  window scaling is offered in every SYN/SYN-ACK with shift 1, so the 16-bit
-  header field carries 49,152 and the peer may keep **98,304 bytes** in flight.
-  A peer that does not echo the window-scale option gets a **32 KiB logical
-  window** that shrinks as receive data is buffered — the exact pre-M4
-  behaviour, and the measured-fast path against QEMU slirp.  The stack never
-  advertises more than the ring holds.
-* Every ACK advertises the **actual free space** in the ring
-  (`SOCK_RX - rx_count`), rounded down by the negotiated shift (at most one
-  byte per 2-byte granule).  The old code advertised a constant 8192 even when
-  the ring was full, which invited the peer to send data that had to be
-  dropped.
-* `recv(2)` sends a **window update** when the application drains the ring and
-  the last advertised window was below two MSS.  Without this a single lost
-  update would stall the stream until the peer's persist timer.
-* In-order receive only: out-of-order segments are ACKed but not queued (no
-  SACK, no reassembly queue).  A lost segment still costs a go-back-N
-  retransmission.
+### e1000 (preferred)
 
-### Window scaling (RFC 7323)
+`kernel/src/e1000.rs` drives Intel 8254x-family and 82574L/I21x controllers.
+`pci::find_e1000` matches vendor `0x8086`; the exact device IDs are in
+`kernel/src/pci.rs` (`0x100E`/`0x100F`/`0x1004`/`0x1010`–`0x1018`, `0x10D3`,
+`0x10D5`, `0x10D6`, `0x150C`, `0x153A`/`0x153B`, `0x15A0`–`0x15A3`, `0x15B8`,
+`0x15D8`, `0x15E3`).
 
-* The SYN and SYN-ACK carry the **window-scale option** (kind 3, shift 1,
-  padded with a NOP), announced next to the MSS option.  The window field in
-  those two segments is never scaled, so the initial advertised window is the
-  unscaled 65,535; the first ordinary ACK carries the scaled 49,152 field
-  (98,304 bytes).
-* The peer's SYN/SYN-ACK option is parsed and its shift is stored per
-  direction: `snd_scale` for the peer's advertised window and `rcv_scale` for
-  ours.  The third ACK and every later segment are scaled.  If either side omits
-  the option both shifts are forced to 0 and the connection stays at the
-  16-bit limit; no direction is scaled on its own.
-* The peer's shift is clamped to 14 (the RFC ceiling).  Option parsing is
-  bounds-checked against the data offset, and malformed lengths stop the walk
-  instead of reading past the header.  The peer's MSS option is also parsed and
-  bounds our segment size (clamped to 64..1200); a missing MSS leaves the
-  existing 1200-byte default.
-* Zero-window probes and the send-window update gate use the **scaled** byte
-  count, so a peer that shrinks or reopens its window behaves exactly as it did
-  without scaling.  `sockstat` prints the negotiated scales and both window
-  values for field diagnosis.
+* Poll mode only: every interrupt is masked (`IMC=0xFFFFFFFF`); there is no
+  MSI/MSI-X and no interrupt handler.
+* RX ring is 128 × 2048-byte buffers (256 KiB); TX ring is 32 descriptors.
+  TX completion is reclaimed lazily and a full ring waits at most 2 ms.
+* `net` exposes RX/TX packet and byte counters plus `rx_errors`, `tx_errors`,
+  `rx_missed` and `rx_no_buffers` (the last two are hardware RX overruns). The
+  boot log names the NIC, PCI address and link state.
+* `make test-net-e1000e` repeats the network gate on QEMU's 82574L model
+  (`0x10D3`); that is a model result, not physical 82574L validation.
 
-### TCP send queue and congestion control
+### virtio-net (modern PCI, fallback)
 
-* Each TCP socket has a bounded **24 KiB send queue** (`snd_buf`) with a
-  24-entry segment record ring.  `send(2)` copies into the ring and reports a
-  short write past the bound; it waits (bounded) for space instead of failing
-  when the peer window is closed.
-* Multiple segments may be in flight.  `snd_una`/`seq`/`snd_end` track
-  cumulative acknowledgement, the next byte to transmit and the end of queued
-  data; segment records carry the transmit time and a Karn flag.
-* **Congestion control:** bounded initial window of 4 MSS, slow start up to
-  `ssthresh` (64 KiB), Reno AIMD (`cwnd += MSS*MSS/cwnd` per ACK) above it,
-  `cwnd` capped by the 24 KiB queue.  Loss events are
-  * **RTO:** `ssthresh = max(inflight/2, 2*MSS)`, `cwnd = MSS`, rewind
-    `seq = snd_una`, retransmit (the payload is already in the ring, so no
-    retransmit copy buffer exists);
-  * **3 duplicate ACKs:** the same threshold update plus an immediate
-    retransmit of the oldest unacknowledged segment.
-* **RTT/RTO:** RFC 6298 SRTT/RTTVAR from non-retransmitted segments (Karn),
-  clamped to 200 ms .. 3 s, with exponential backoff capped at 5 doublings.
-* **Bounded retransmission:** after `TCP_MAX_RTO_EVENTS` (10) consecutive
-  timeout recoveries without an ACK advance the connection is reset and the
-  socket reports EOF instead of retrying forever.  A closing socket without a
-  descriptor also stays bounded by `TCP_ORPHAN_MS` (15 s).
-* **Loopback is neutral:** traffic to 127.0.0.0/8 or `::1` bypasses `cwnd`
-  (it still obeys the peer window and the queue bound), because a directly
-  delivered packet has no queueing or loss to control.
-* **FIN ordering:** a FIN is queued (`fin_pending`) and only emitted after
-  every queued byte has been transmitted, so it never overtakes unsent data.
+`kernel/src/virtio_net.rs` implements a virtio 1.0 modern PCI function with
+queue 0 RX and queue 1 TX, 64 descriptors each and 2048-byte buffers. It
+negotiates only `VIRTIO_NET_F_MAC` and `VIRTIO_NET_F_STATUS`; mergeable RX
+buffers, checksum/TSO offloads, VLAN, control virtqueues, multi-queue and
+packed rings are deliberately not negotiated. Completion is polled from the
+used rings; no interrupt or MSI vector is requested. A legacy-only device is
+rejected.
 
-### Close state machine and TIME_WAIT
+`net::init()` tries e1000 first and falls back to virtio-net. If neither is
+present, networking is disabled: socket creation returns `ENETDOWN` and the
+shell commands explain the missing NIC.
 
-* The active closer tracks **FIN_WAIT_2**: after its FIN is acknowledged it
-  keeps the slot (without a descriptor) waiting for the peer FIN, bounded by
-  `TCP_FIN_WAIT2_MS` (60 s, Linux `tcp_fin_timeout`).  A simultaneous close
-  records `fin_seen` and enters TIME_WAIT when the acknowledgement of our FIN
-  arrives.
-* When the peer FIN is received in FIN_WAIT the socket enters **TIME_WAIT**
-  for `2 * TCP_MSL_MS` = **60 s** (MSL 30 s, matching Linux's
-  `TCP_TIMEWAIT_LEN`).  The state is checked once per poll; no timer is armed
-  per connection and there is no timer storm.
-* A **duplicate FIN** in TIME_WAIT is acknowledged again and restarts the 2MSL
-  timer; ACKs, data and RSTs are absorbed without disturbing the hold.
-* A **new SYN for the same 4-tuple** releases the TIME_WAIT entry and is then
-  handled by the normal listener/fresh-SYN path (RFC 1122 4.2.2.13).  On the
-  client side a live incarnation is preferred over a TIME_WAIT holder when
-  demultiplexing a SYN-ACK, so reconnecting from the same local port works.
-* `bind()` to a port held only by TIME_WAIT fails with `EADDRINUSE` unless the
-  new socket set `SO_REUSEADDR`, which is the Linux rule.  Closing a
-  descriptor that is already in TIME_WAIT does not shorten the hold.
-* TIME_WAIT is bounded by the socket table: at most **16** simultaneous holds
-  (`TCP_TIME_WAIT_MAX`); the oldest is released when a new hold or a new
-  socket allocation needs the slot.  RFC 793 permits shortening 2MSL under
-  resource pressure, and Linux has the analogous `tcp_max_tw_buckets`.
-* `sockstat` (shell) and the `net` summary expose every TCP state, including
-  TIME_WAIT age, negotiated scales and both window values; the kernel
-  `tcpselftest` command exercises the whole sequence over loopback.
+Evidence: `kernel/src/e1000.rs`, `kernel/src/pci.rs`, `kernel/src/virtio.rs`,
+`kernel/src/virtio_net.rs`, `kernel/src/net.rs` (`init`, `netinfo`,
+`net_diag`), `tests/virtio/virtio_net_test.py`.
 
-### NIC RX batching and TX completion
+## Interface, ARP and link layer
 
-* `poll()` now drains up to **4 frames per driver call and 32 frames per
-  poll**, and the drivers return *every* completed frame in the batch.  The
-  previous e1000 path drained all DD descriptors but copied only the first
-  frame, silently discarding every other frame in the same ring pass; the
-  captured baseline pcap shows exactly that (peer segments 1441:2881,
-  4321:5761, ... dropped, peer RTOs of 1.5-12 s, MSS/window collapse).
-* e1000 TX keeps up to 32 descriptors in flight and **reclaims completed
-  descriptors lazily**; it only waits (2 ms bound) when the ring is completely
-  full.  The old path spun up to 10 ms *per frame* for the DD bit while
-  holding the global network lock.
-* virtio-net TX tracks completion per descriptor (`tx_done`) because
-  used-ring completions are not ordered, and waits (5 ms bound) only for the
-  specific descriptor that is about to be reused.  The old path waited up to
-  250 ms for every frame.
-* **Copy reduction:** frames are built directly in the NIC DMA buffer from
-  header/payload pieces (`transmit_parts`), so a TCP payload is copied
-  app→send-ring and send-ring→DMA (two copies) instead of
-  app→send-buffer→TCP-segment→frame→DMA (three on send in the old path).
-  TCP checksums are accumulated across the header and payload pieces without
-  assembling them.
-* **The e1000 receive ring is 128 descriptors (256 KiB).**  A scaled peer may
-  have 98 KiB in flight, which does not fit the old 32-descriptor (64 KiB)
-  ring.  The first M4 revision also advertised a *constant* 65,535-byte
-  unscaled window against the 96 KiB socket ring; that let the peer overrun
-  (capture: 322 duplicate payload segments, 22.9 s for a 2 MiB download).
-  The unscaled path now uses the original shrinking 32 KiB logical window, the
-  ring covers the scaled window, and `net` reports the e1000
-  `rx_missed`/`rx_no_buffers` counters so a hardware overrun is visible.
-* RX still copies NIC DMA → kernel batch buffer → socket ring (two copies);
-  a true zero-copy RX path would need the protocol handler to run directly on
-  the driver's DMA buffer and is not implemented.
+One Ethernet interface (netlink additionally reports a synthetic `lo`), fixed
+MTU 1500 (`MAX_FRAME` 1518), MAC from the NIC.
+At boot the stack installs a QEMU-user-net-compatible static configuration:
+`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, and an IPv6 link-local
+derived from the MAC with a modified EUI-64 IID. DHCP is **not** run at boot;
+`dhcp` replaces the static configuration. There is no link-state event queue,
+cable-change notification, VLAN tagging, bonding/bridging or promiscuous-mode
+control. ARP is a fixed 8-entry cache with a 60-second TTL; `net arp` prints it
+and `net arp flush` clears it.
 
-## Locking and remaining limits
+Guest-internal IPv4 loopback is real packet processing: traffic to
+`127.0.0.0/8` or the interface address is fed back through the IPv4 receive
+path with correct source address and checksums, so two guest processes can run
+a TCP server and client without QEMU `hostfwd`.
 
-`NET_LOCK` is still a single `IrqSpinLock` around the whole stack, and it is
-still **not sleepable**: `poll()` holds it for one MMIO/DMA batch plus one
-frame's protocol handling; `transmit_parts` holds it for one descriptor post
-(and the bounded ring-full wait).  `send(2)` and `recv(2)` drop the lock
-between poll/sleep iterations.  Consequences:
+Evidence: `kernel/src/net.rs` (`arp_lookup`, `arp_store`, `handle_arp`,
+`is_local_dst`, `send_ip_parts_from`), `kernel/src/shell.rs` (`net_cmd`).
 
-* One TCP connection cannot use more than one CPU, and all sockets share the
-  poll path.
-* There are no socket wait queues yet: blocking `send`/`recv` polls the NIC
-  every 2 ms, which bounds wakeup latency to roughly one timer tick plus the
-  poll loop.
-* The e1000 driver is still polled (no MSI/MSI-X), one queue, 32 descriptors,
-  no checksum/TSO offload, and TX completion is reclaimed by polling.
+## IPv4, ICMP and UDP
 
-## Limits (explicit)
+The IPv4 receive path validates version, IHL, total length, the reserved flag
+and the header checksum. Atomic datagrams take the normal UDP/ICMP path;
+non-atomic fragments go through bounded reassembly.
 
-| Item | Value | Notes |
-|---|---|---|
-| Advertised receive window | 96 KiB (49,152 field << 1) | RFC 7323 scaling; unscaled peers get a shrinking 32 KiB logical window |
-| Receive scaling | shift 1 | offered in every SYN/SYN-ACK; peer shift clamped to 14 |
-| Send queue | 24 KiB | short write past the bound; blocking wait polls |
-| MSS | 1200 | peer MSS option honored when smaller; slirp sends 1440 |
-| Initial cwnd | 4 MSS | slow start to 64 KiB ssthresh, Reno AIMD |
-| RTO | 200 ms - 3 s | SRTT/RTTVAR, 5-doubling backoff cap |
-| Retransmission bound | 10 RTO events | then reset + EOF |
-| TIME_WAIT | 60 s (2 x MSL 30 s) | oldest hold evicted past 16 simultaneous entries |
-| FIN_WAIT_2 | 60 s | fd-less active closer waiting for the peer FIN |
-| RX batch / poll budget | 4 frames / 32 frames | per driver call / per `poll()` |
-| e1000 RX ring | 128 x 2048 B (256 KiB) | covers the full advertised window; 32 frames overflowed 64 KiB |
-| TX ring | 32 descriptors | lazy completion, 2 ms full-ring bound |
-| Sockets | 64 | fixed table; 96 KiB RX + 24 KiB TX per socket |
+### IPv4 fragmentation and reassembly (M1)
 
-## Measurement
+Outbound UDP and ICMP datagrams up to 8192 bytes (including the protocol
+header) are split at a 1480-byte payload boundary, which is 8-byte aligned.
+Fragments share one IP ID, set MF on every non-final part, carry the byte
+offset divided by eight, clear DF, and compute a fresh header checksum. TCP is
+not fragmented here: it advertises and obeys `TCP_MSS = 1200` and refuses a
+segment that does not fit instead of silently fragmenting it. Native and Linux
+UDP writes keep one application datagram per `send`/`sendto`; the IP layer,
+not the socket layer, preserves the datagram boundary. `ping <ip> [bytes]`
+accepts 8..8192 payload bytes and verifies the returned length and FNV-1a tag.
 
-`tests/net/tcp_bench_test.py` (with `tests/net/tcp_bench_probe.c`) boots the
-BIOS image on QEMU TCG, injects a static glibc probe and transfers N KiB
-download + N KiB upload over one TCP connection to a host HTTP server behind
-slirp.  It runs the kernel `http` client first as a connectivity check and
-captures the guest's frames with QEMU `filter-dump`; rates are computed from
-the host capture timestamps (`tcpdump`/pcap), because the guest
-`CLOCK_MONOTONIC` loses ticks when TCG starves the vCPU (the probe's own
-numbers are kept in the JSON for reference only).
+Inbound reassembly keys on `(src, dst, protocol, IP ID)` and accepts first,
+middle and last fragments in any order. Only UDP and ICMP fragments are
+reassembled; TCP fragments are dropped. Non-local destinations are dropped
+except the first fragment of a DHCP reply to port 68. The policy is strict:
+overlap (including an identical duplicate), conflicting total lengths,
+non-final payloads not a multiple of 8, out-of-cap offsets, oversized
+datagrams and zero-length fragments all drop the whole datagram. There are
+four concurrent datagrams, 32 KiB of fixed buffers (4 x 8192), an 8192-byte
+datagram cap and a 30-second expiry; slot pressure drops the new datagram
+rather than allocating. Completed payloads are delivered through the existing
+`handle_udp`/`handle_icmp` paths with checksums validated over the reassembled
+bytes.
 
-Command (same worktree; `--artifacts` boots a saved build for A/B):
+`net` reports transmit/receive fragment counters, reassemblies, active
+entries, bytes and drop reasons. `ipv4fragselftest` drives synthetic fragment
+lists through `handle_frame`; `make test-ipv4-frag` also exchanges a real
+4000-byte ICMP echo through QEMU slirp and one 4000-byte native UDP datagram
+with a host echo server. No PMTUD/DF probing, IPv6 fragmentation, IP-option
+preservation or 65,535-byte datagram support is implemented.
 
-    python3 tests/net/tcp_bench_test.py --size-kib 2048 --label after
-    python3 tests/net/tcp_bench_test.py --artifacts build/ab-before \
-        --size-kib 2048 --label before
+UDP uses the shared socket table. `sendto` on a bound-but-unconnected socket
+keeps the local port and does not connect it, so a UDP server can answer many
+clients; `recvfrom` reports the actual source. Checksums are computed in
+software; there is no checksum offload.
 
-### TCP M4 gate: window scaling, TIME_WAIT and the e1000 ring
+Evidence: `kernel/src/net.rs` (`handle_frame`, `handle_icmp`, `handle_udp`,
+`socket_send_to`, `socket_last_sender`), `kernel/src/linux.rs`
+(`sys_sendto`, `sys_recvfrom`).
 
-`make test-tcp-m4` (`tests/net/tcp_m4_test.py`) boots one BIOS image with an
-e1000 NIC and runs four checks in the same session:
+## DHCP and static configuration
 
-1. `tcpselftest` (kernel shell command): a real loopback handshake between two
-   kernel sockets negotiates shift 1 in both directions, the client advertises
-   98,304 bytes, the server sees that scaled peer window, 8 KiB crosses the
-   scaled path, the accepted child becomes the active closer and enters
-   TIME_WAIT, an injected duplicate FIN restarts the 2MSL timer, binding the
-   port needs `SO_REUSEADDR`, and a new SYN with the same 4-tuple replaces the
-   hold and completes a second connection.
-2. `sockstat`: the TIME_WAIT row is visible with `ws=1 scales=1/1`, both
-   window values and its age.
-3. Host interop: `linux /disk/bin/tcpbench 10.0.2.2 <port> 2097152` transfers
-   2 MiB each way while QEMU `filter-dump` captures the frames.  The test
-   reads the guest SYN's option block from the capture (MSS 1200, window scale
-   shift 1) and then checks the guest's scaled window if the peer echoed the
-   option.  **QEMU slirp does not echo window scaling** (its SYN-ACK carries
-   only MSS 1460), so on this bench the correct result is the unscaled
-   65,535-byte fallback; the >65,535 negotiation is proven by the loopback
-   self-test.  The capture is also checked for receive-drop retransmissions.
-4. `sleep 65000` + `sockstat`: the 2MSL hold has expired and no TIME_WAIT row
-   remains.
+The DHCP client is a bounded RFC 2131/2132 UDP 68→67 exchange: up to three
+DISCOVER attempts (one third of the timeout each, minimum 300 ms), then OFFER,
+REQUEST and ACK. It parses options 1 (mask), 3 (router), 6 (DNS), 51 (lease),
+53 (type) and 54 (server); a NAK is an error. On success it stores address,
+mask, gateway, DNS, lease duration/start and server, and flushes ARP. There is
+no background renewal timer: `dhcp renew` sends a REQUEST for the current
+address without a new DISCOVER. `net set <ip> <mask> <gw> [dns]` applies a
+static configuration, clears the lease flag and flushes ARP; omitting DNS
+sets `0.0.0.0`, so resolution fails until a server is configured. `net`
+reports the remaining lease and server.
 
-Measured on the final branch (BIOS, QEMU TCG, e1000, slirp; two consecutive
-runs):
+Evidence: `kernel/src/net.rs` (`dhcp`, `dhcp_renew`, `set_static`,
+`dhcp_lease_info`), `kernel/src/shell.rs` (`dhcp_cmd`, `net_cmd`),
+`tests/net/net_test.py` (DHCP, renew, static set, lease flag checks).
 
-| Check | Result |
+## DNS and NTP
+
+`resolve()` accepts a dotted-quad IPv4 literal or queries the configured DNS
+server on UDP 53. It sends one A/IN question, retries up to three times with a
+one-second wait, verifies response ID, response bit, opcode, question count and
+question name, and returns the first A/IN record. It does **not** handle AAAA,
+CNAME chains (beyond skipping them), MX/PTR/SRV, EDNS, TCP fallback, search
+domains, `/etc/resolv.conf` or a resolver cache. Hostnames are limited to 200
+bytes and labels to 63.
+
+`ntp <server[:port]>` is a 48-byte SNTP client (mode 3, default port 123). It
+requires mode 4 or 5 and non-zero stratum, rejects timestamps before 1970, and
+writes the wall clock into the RTC cache so `date` and `CLOCK_REALTIME` move.
+`tests/net/ntp_test.py` checks this against a mock server but is not a `make`
+target. glibc `getaddrinfo` works through Linux AF_INET sockets for
+`/etc/hosts` and DNS A; `make test-net-sockets` requires both `localhost` and
+`example.com` to resolve.
+
+Evidence: `kernel/src/net.rs` (`resolve`, `parse_dns_a`, `ntp_sync`),
+`kernel/src/linux.rs` socket paths, `tests/net/socket_poll_test.py`,
+`tests/linux/getaddrinfo_probe.c`, `tests/net/ntp_test.py`.
+
+## TCP
+
+TCP is a single shared implementation for IPv4 and IPv6, clients and servers.
+The receive and send paths are bounded and do not allocate per connection.
+
+### Receive window and scaling
+
+* Per-socket receive ring: **96 KiB** (`SOCK_RX`).
+* Every SYN/SYN-ACK offers RFC 7323 window scaling with shift **1**: the
+  16-bit field carries `98,304 >> 1 = 49,152`, so a scaling peer may have
+  **98,304 bytes** in flight. A peer that does not echo the option gets a
+  32 KiB logical window that shrinks as data is buffered, never a constant
+  65,535 (which overran the ring against QEMU slirp).
+* Every ACK advertises actual free ring space, rounded down by the negotiated
+  shift; `recv` sends a window update after draining if the last advertised
+  window was below two MSS. The peer's shift is clamped to 14 and option
+  parsing is bounds-checked. Receive is in-order only: out-of-order segments
+  are ACKed but not queued; there is no SACK, reassembly queue or
+  delayed-ACK timer.
+
+### Send queue, MSS and congestion control
+
+* Send queue: **24 KiB** with 24 segment records; `send` reports a short write
+  past the bound, and a blocking send waits up to 10 s for space while polling.
+* MSS 1200; a smaller peer MSS is honored and clamped to 64..1200.
+* Initial cwnd is 4 MSS. Slow start grows by acknowledged bytes; after loss
+  `ssthresh` becomes half the flight (at least 2 MSS) and the Reno-style
+  `MSS*MSS/cwnd` increase applies. cwnd is capped by the 24 KiB send queue,
+  so the queue bound is the ordinary ceiling.
+* RTT/RTO follows RFC 6298 from non-retransmitted segments (Karn), clamped to
+  200 ms..3 s with at most five backoff doublings.
+* RTO sets `ssthresh = max(inflight/2, 2*MSS)`, `cwnd = MSS` and rewinds to
+  `snd_una`; three duplicate ACKs retransmit the oldest unacknowledged
+  segment. After 10 consecutive timeout recoveries without an ACK advance the
+  connection is reset and the reader sees EOF.
+* Loopback (`127.0.0.0/8`, `::1`) bypasses congestion control but obeys the
+  peer window and queue bound. FIN is queued behind all unsent data.
+
+### Close and TIME_WAIT
+
+* FIN_WAIT_2 lasts up to 60 s (`TCP_FIN_WAIT2_MS`) waiting for the peer FIN.
+  Receiving it enters TIME_WAIT for 2 × MSL = **60 s** (MSL 30 s); a duplicate
+  FIN is re-ACKed and restarts the timer, while ACKs, data and RSTs are
+  absorbed.
+* At most **16** TIME_WAIT holds exist; the oldest is released when a new hold
+  or socket allocation needs the slot. A new SYN for the same 4-tuple releases
+  the entry and follows the listener path. `bind` to a TIME_WAIT port returns
+  `EADDRINUSE` unless the new socket set `SO_REUSEADDR`.
+* An fd-less closing socket with unacknowledged data or FIN retransmits for at
+  most 15 s (`TCP_ORPHAN_MS`).
+
+### Verification
+
+`tcpselftest` runs a real loopback handshake between two kernel sockets and
+checks shift 1 in both directions, the client's 98,304-byte advertisement, the
+server's scaled peer window, an 8 KiB scaled transfer, TIME_WAIT entry by the
+active closer, duplicate-FIN refresh, `SO_REUSEADDR` rebinding, and a new SYN
+replacing the hold and completing a second connection.
+
+`make test-tcp-m4` runs `tcpselftest` and `sockstat`, transfers 2 MiB each way
+to a host server with QEMU `filter-dump`, checks the guest SYN (MSS 1200,
+window scale shift 1), and waits 65 s to prove the TIME_WAIT row disappears.
+QEMU slirp does not echo window scaling, so the external path on that bench is
+correctly the unscaled fallback; the >65,535 negotiation is proven by the
+loopback self-test. `tests/net/tcp_bench_test.py` measures throughput from
+host pcap timestamps because a TCG-starved guest can lose `CLOCK_MONOTONIC`
+ticks; absolute rates are test-bench numbers, not hardware claims.
+
+Evidence: `kernel/src/net.rs` (`SOCK_RX`, `TCP_RCV_SCALE`,
+`TCP_UNSCALED_WINDOW`, `TCP_SNDBUF`, `TCP_MSS`, congestion and TIME_WAIT
+constants, `tcp_emit`, `tcp_input_ack`, `tcp_receive`, `tcp_selftest`),
+`tests/net/tcp_m4_test.py`, `tests/net/tcp_bench_test.py`.
+
+## IPv6, NDP and SLAAC
+
+IPv6 is **Implemented** for loopback, link-local NDP, Router
+Advertisement/SLAAC and external TCP through QEMU user-net.
+
+* Ethernet `0x86dd` with fixed 40-byte header validation. Hop-by-Hop,
+  Destination Options and Routing headers are walked with
+  `(Hdr Ext Len + 1) * 8` bounds and at most eight headers. Fragment, AH, ESP
+  and Mobility headers are rejected outright; there is no reassembly, IPsec or
+  mobility code. ICMPv6 echo uses the IPv6 pseudo-header checksum; RS/RA/NS/NA
+  (133–136) require hop limit 255 and a link-local RA source.
+* The link-local address is the modified EUI-64 of the NIC MAC
+  (`52:54:00:12:34:56` → `fe80::5054:ff:fe12:3456`). At boot the stack sends an
+  RS to `ff02::2`; an on-link/autonomous `/64` RA prefix produces a SLAAC
+  global address with the same IID. DAD probes for 250 ms and blocks
+  commitment on a conflict; a committed address gets an unsolicited NA.
+* NDP neighbours use a fixed 8-entry cache with a 30 s lifetime. On-link
+  destinations are resolved directly; others use the advertised router, whose
+  finite lifetime removes the default route on expiry. Source selection is
+  `::1` for loopback, link-local for `fe80::/10`, SLAAC global otherwise.
+* `::1` goes through the same `handle_ipv6` parser as received frames,
+  exercising header building and pseudo-header checksums rather than a socket
+  shortcut.
+
+### IPv6 socket ABI
+
+`socket(AF_INET6, SOCK_STREAM|SOCK_DGRAM, 0|IPPROTO_TCP|IPPROTO_UDP)` works.
+`struct sockaddr_in6` is 28 bytes; a non-zero `sin6_scope_id` or a short
+address length is `EINVAL`. `bind`, `connect`, `sendto`, `recvfrom`,
+`getsockname`, `getpeername`, `listen`, `accept`/`accept4`, `send`, `recv` and
+`shutdown` work. `SO_DOMAIN` returns `AF_INET6`; `IPV6_V6ONLY` reports 1
+(setting it to 1 succeeds, setting it to 0 returns `EOPNOTSUPP`). IPv4-mapped
+destinations return `ENETUNREACH`; a non-local bind returns `EADDRNOTAVAIL`;
+an unroutable destination with no source/router returns `ENETUNREACH`.
+
+### What is not implemented
+
+No DHCPv6, stateful assignment, prefix delegation, MLD, RDNSS/DNSSL
+installation, AAAA resolver, fragmentation/reassembly, jumbograms, flow-label
+policy, IPv4-mapped dual-stack, IPsec/mobility, ICMPv6 errors, redirects,
+NAT64/464XLAT or IPv6-in-IPv4 tunnels. RDNSS options are parsed for
+well-formedness and ignored. The only tested external path is QEMU user-net
+(slirp) against a host with a global IPv6 address, with a labelled host-`::1`
+fallback; this is not Internet-scale or physical-hardware IPv6.
+
+Evidence: `kernel/src/net.rs` (`ipv6_init`, `ipv6_autoconf`, `handle_ndp`,
+`handle_ipv6`, `ping6_echo`, `ipv6_selftest`), `kernel/src/linux.rs`
+(`sys_socket`, `inet6_sockaddr`, `socket_bind_v6`), `tests/net/ipv6_test.py`,
+`tests/net/ipv6_probe.c`.
+
+## Server sockets
+
+TCP listeners and bound UDP sockets are exposed through the Linux ABI. Native
+`bind`/`listen`/`accept` are AF_UNIX only; native AF_INET is a client API.
+
+| Property | Value |
 |---|---|
-| `tcpselftest` | `failures=0`; WS shift 1/1, client advertises 98,304 B, server peer window 98,304 B, 8 KiB payload, TIME_WAIT entered, duplicate FIN refreshes 5,000 ms -> 1 ms, reuseaddr bind EADDRINUSE -> OK, new SYN completes |
-| 2 MiB download | 63 ms (33,288 KiB/s), 1,459 payload segments, **0 duplicates**, pcap span 182-236 ms |
-| 2 MiB upload | 123-140 ms (15,000-17,000 KiB/s) |
-| guest SYN | MSS 1200 + window scale shift 1, window field 32,768 |
-| host SYN-ACK | MSS 1460, no window-scale option (slirp); guest correctly stays unscaled |
-| e1000 counters | `rx_missed=0 rx_no_buffers=0 rx_errors=0 tx_errors=0` |
-| TIME_WAIT | visible in `sockstat` with `ws=1 scales=1/1` and age; gone after 65 s |
+| Sockets | 64 entries shared by TCP, UDP and netlink (`MAX_SOCKETS`) |
+| Listen/accept | backlog 1..4 (backlog 0 admits one); blocking accept waits 60 s then `EAGAIN` |
+| Half-open / close | SYN-ACK once per second up to four, 30 s expiry; orphan close retransmits for 15 s; no SYN cookies |
+| Ephemeral ports | monotonic 49152..65535 scan, skipping used ports; wraps after the range |
 
-For comparison, the current main baseline (`cba46501`, M3 TCP) measured
-66-70 ms download and 130-142 ms upload with the original
-`tests/net/tcp_bench_test.py` on the same host, so the M4 branch is at parity
-on the same 2 MiB workload; the `tcpselftest` and TIME_WAIT checks are new
-work.  The earlier ledger figure of 804 ms was taken under different host load
-and is not comparable to these numbers.  Both figures are TCG-only.
+A bare SYN creates a half-open child with a random ISS and SYN-ACK; the final
+ACK moves it to ESTABLISHED and appends it to the listener queue. Exact
+demultiplexing is by `(local_port, remote_ip, remote_port)`. Accepted children
+have `parent = NO_PARENT`, so closing the listener leaves live connections
+alone but resets still-queued half-open children. `SO_REUSEADDR` and
+`SO_REUSEPORT` are stored and reported, but duplicate binds still return
+`EADDRINUSE` and there is no REUSEPORT load balancing.
 
-### QEMU TCG, e1000, slirp (not hardware)
+`make test-tcp-server` covers guest loopback (bind conflicts, UDP/TCP same
+port, `SO_ACCEPTCONN`, reuse options, nonblocking accept, listener poll/select,
+`accept4` flags, three concurrent connections, UDP echo, `shutdown(SHUT_WR)`,
+listener-close reset) and host→guest HTTP through `hostfwd` (curl GET,
+keep-alive, 404, three concurrent connections). `make test-net-sockets`
+separately proves Linux poll/select readiness and `getaddrinfo`.
 
-| Workload | Before this change | After |
+Evidence: `kernel/src/net.rs` (`socket_bind`, `socket_listen`,
+`socket_accept_now`, `alloc_ephemeral_port`, `tcp_no_conn`),
+`kernel/src/linux.rs` (`accept_common`), `tests/net/tcp_server_test.py`,
+`tests/net/tcp_server_probe.c`, `tests/net/socket_poll_test.py`.
+
+## NETLINK_ROUTE dumps
+
+The Linux ABI exposes a bounded, read-only `NETLINK_ROUTE` socket. The native
+ABI has no netlink syscall.
+
+* `socket(AF_NETLINK, SOCK_RAW|SOCK_DGRAM, NETLINK_ROUTE)`; `SOCK_RAW`
+  reports `SO_TYPE=SOCK_RAW`. `bind(sockaddr_nl)` accepts `nl_pid=0`
+  (kernel-assigned `0x40000000 | (slot+1)`) and `nl_groups=0`; a non-zero
+  group is `EINVAL`.
+* `sendto`/`write` and `sendmsg` accept one request datagram up to 8 KiB and
+  queue one reply up to 4 KiB. A request batch may contain up to eight
+  messages; all replies go in one datagram. `recvmsg` copies the queued reply
+  into the caller's iovecs, reports `nl_pid` 0 as the sender and returns
+  `EINVAL` for an empty receive iovec. `msg_control` on a netlink send is
+  rejected with `EINVAL`.
+* Dumps are `RTM_GETLINK`, `RTM_GETADDR` and `RTM_GETROUTE` with `NLM_F_DUMP`,
+  terminated by `NLMSG_DONE` and echoing sequence and PID. Non-dump requests
+  return one result plus `NLMSG_ERROR` for `NLM_F_ACK`; malformed or
+  unsupported requests return `-EINVAL`/`-EOPNOTSUPP`.
+* Link indices are fixed: eth0 = 1 (`ARPHRD_ETHER`, MTU 1500, MAC, operstate)
+  and lo = 2 (`ARPHRD_LOOPBACK`, MTU 65536). Addresses include IPv4
+  `10.0.2.15/24`, the EUI-64 link-local, the committed SLAAC global and
+  `127.0.0.1/8`/`::1/128` on lo; tentative or DAD-failed SLAAC addresses are
+  not reported.
+* Routes include IPv4 connected/default/loopback, IPv6 link-local, the SLAAC
+  prefix and an IPv6 default only while the router lifetime is valid. There is
+  no synthetic route for an unconfigured family.
+
+Not implemented: `RTM_NEW*/DEL*/SET*` configuration, neighbour/rule/qdisc/stats
+dumps, multicast groups, `NETLINK_KOBJECT_UEVENT`, `NETLINK_SOCK_DIAG`,
+`NETLINK_NETFILTER`, generic netlink, and `MSG_PEEK`/`MSG_TRUNC`.
+
+Evidence: `kernel/src/net.rs` (`netlink_open`, `netlink_bind`,
+`netlink_send`, `nl_dump_links`, `nl_dump_addrs`, `nl_dump_routes`),
+`kernel/src/linux.rs` `sys_socket`/`sys_bind`, `tests/net/netlink_probe.c`,
+`tests/net/ipv6_test.py`.
+
+## Socket ABI map
+
+| Interface | Native ABI (`syscall` v2 / `int 0x80`) | Linux ABI (`syscall`) |
 |---|---|---|
-| 32 KiB download | 32,768 B in 124,576 ms (~0.26 KiB/s), 56 payload segments | 32,768 B in 2-4 ms (8,192-16,384 KiB/s), 23 segments |
-| 32 KiB upload | 32,768 B in 11 ms (2,978 KiB/s) | 32,768 B in 3 ms (10,922 KiB/s) |
-| 2 MiB download | **fails**: 53,190 B then peer reset (155 s) | 2,097,152 B in 804 ms (2,608 KiB/s) |
-| 2 MiB upload | not reached (probe aborted) | 2,097,152 B in 1,350 ms (1,553 KiB/s) |
+| Socket create | `SYS_SOCKET` 33: AF_UNIX or AF_INET TCP/UDP | `socket` 41: AF_UNIX, AF_INET, AF_INET6, AF_NETLINK/NETLINK_ROUTE |
+| Connect | `SYS_CONNECT` 34 | `connect` 42 |
+| Send / recv | `SYS_SEND` 35, `SYS_RECV` 36 | `send` 44, `recv` 45, `sendto` 44, `recvfrom` 45 |
+| Resolve / interface info | `SYS_RESOLVE` 37, `SYS_NETINFO` 38 | glibc resolver over AF_INET sockets |
+| Bind / listen / accept | 69/70/71, AF_UNIX only | 49/50/43, AF_INET and AF_INET6 |
+| shutdown | 32 | 48 |
+| poll / select / epoll | `SYS_POLL` 76 and pollset 80–82 | `poll`, `select`, `epoll_*` |
+| Options | none | `setsockopt`/`getsockopt` for the bounded set below |
 
-Run-to-run variation on the shared TCG host is up to ~2x (two 2 MiB runs
-measured 1,545 and 3,231 KiB/s down, 1,553 and 2,008 KiB/s up); the table
-uses one representative post-fix run.  The 32 KiB transfer fits in one
-window burst, so its rate is dominated by a single scheduling slice.  The baseline failure is explained by the
-captured frames: every pair of
-back-to-back segments lost the second one (1441:2881, 4321:5761, ...), the
-peer's congestion window collapsed (1440 -> 720 -> 360 byte segments) and its
-RTO backed off to 12.7 s per retransmission until slirp reset the connection
-at ~53 KiB.  The cause was the e1000 `poll()` draining all DD descriptors while
-copying only the first frame; the batching fix removes that drop.
+Linux socket options: `SO_REUSEADDR`/`SO_REUSEPORT` are stored;
+`SO_SNDBUF`/`SO_RCVBUF` report 8192 for AF_INET; `SO_LINGER` and timeouts
+report their structure size but do not change blocking behaviour. TCP and
+common IP knobs (`TCP_NODELAY`, `TCP_MAXSEG`, `TCP_KEEP*`, `IP_TOS`, `IP_TTL`,
+`IP_RECVERR`, `IP_MTU*`, `IP_FREEBIND`, `IP_PASSSEC`, `IP_TRANSPARENT`) are
+accepted as no-ops; glibc's resolver needs `IP_RECVERR`. Unknown options return
+`ENOPROTOOPT`. `sendmsg`/`recvmsg` are implemented for AF_UNIX, AF_INET,
+AF_INET6 and AF_NETLINK; they gather/scatter up to 64 iovecs and return
+`ENOTSOCK` for any other socket family.
 
-Absolute rates are TCG-only and must not be read as hardware performance.
+Blocking `recv` and `accept` are bounded (60 s), not indefinite. There are no
+socket wait queues: blocking paths poll the NIC every 2 ms, so wakeup latency
+is roughly one timer tick plus the poll loop. All sockets share one `NET_LOCK`,
+so one connection cannot use more than one CPU and all sockets share the poll
+path.
 
+Evidence: `kernel/src/syscall.rs` (`SYS_SOCKET`…`SYS_NETINFO`,
+`sys_bind`/`sys_listen`/`sys_accept`), `kernel/src/linux.rs`
+(`sys_socket`, `sys_sendto`, `sys_sendmsg`, `sys_setsockopt`,
+`sys_getsockopt`), `kernel/src/net.rs`.
+
+## Shell diagnostics
+
+| Commands | Purpose |
+|---|---|
+| `net` / `net show`, `net set`, `net dhcp [renew]`, `dhcp`, `net arp [flush]` | Link/MAC/IPv4/DNS/lease/counters, static configuration, lease acquisition/renewal, ARP print/clear. |
+| `ping`, `ping6`, `resolve`, `ntp`, `http` | Echo tests, DNS A lookup, SNTP/RTC sync, minimal HTTP/1.1 client (4 KiB response cap, 1024 body bytes shown). |
+| `sockstat` | TCP rows: state, tuple, `ws`, scales, both windows, RX bytes, orphan flag, TIME_WAIT age. |
+| `tcpselftest`, `ipv6selftest` | Loopback window-scale/TIME_WAIT self-test; IPv6 parser/checksum/NDP/socket self-test. |
+
+The HTTP client is not a browser: only `http://`, `Connection: close`, no
+redirect/chunked logic and no TLS. HTTPS belongs to the in-tree browser's
+rustls transport, not this shell command.
+
+Evidence: `kernel/src/shell.rs` (`net_cmd`, `sockstat_cmd`, `dhcp_cmd`,
+`ping_cmd`, `ping6_cmd`, `resolve_cmd`, `http_cmd`), `kernel/src/net.rs`
+(`http_get`).
+
+## Limits and explicit gaps
+
+| Item | Limit |
+|---|---|
+| Sockets | 64 total (TCP/UDP/netlink), each TCP socket 96 KiB RX + 24 KiB TX |
+| Link | Ethernet MTU/frame 1500/1518; no jumbo frames, VLAN, bonding/bridging, PPPoE, 802.1X or link-state events |
+| IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
+| TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
+| Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
+| IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
+| Netlink | read-only link/address/route dumps; no configuration or event groups |
+| Driver | one queue, polled, no MSI/MSI-X, checksum/TSO offload or multi-queue; no WiFi or other NIC drivers |
+| Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
+
+**Not claimed:** Linux TCP parity, hardware NIC validation, Internet-scale
+routing, IPv6 certification or line-rate performance. All tests run under QEMU
+TCG in this workspace (no `/dev/kvm`).
+
+## Test gates
+
+| Target | Evidence |
+|---|---|
+| `make test-net`, `test-net-e1000e` | BIOS e1000 (and QEMU 82574L/e1000e): boot `net`, DHCP + renew, static set, 3/3 ping, ARP inspect/flush, HTTP 200, native `nettest` socket path three times, DNS A (when the host resolver is available). |
+| `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
+| `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
+| `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |
+| `make test-ipv6` | BIOS e1000/slirp: link-local, RS/RA SLAAC, DAD, `ping6 ::1`/`fe80::2`/`fec0::2`, `ipv6selftest`, AF_INET6 and netlink probes, external TCP against a host IPv6 server (or labelled fallback). |
+
+Evidence: `tests/net/`, `tests/virtio/virtio_net_test.py`,
+`tests/linux/socket_poll_probe.c`, `tests/linux/getaddrinfo_probe.c`,
+`tests/net/ipv6_test.py`, `tests/net/ipv4_frag_test.py`, `user/programs/fragtest.rs`, `tests/net/netlink_probe.c`, `Makefile` recipes.

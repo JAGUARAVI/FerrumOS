@@ -23,7 +23,7 @@
 //! This is not udev, not a writable sysfs and not a mounted filesystem.  Write
 //! attributes, `uevent` triggers, hotplug netlink, partitions, PCI/platform
 //! device trees, `/sys/class/block`, `/sys/class/tty` and symlink-following
-//! beyond the explicit aliases below are out of scope.  See `docs/SYSFS.md`.
+//! beyond the explicit aliases below are out of scope.  See `docs/LINUX_ABI.md`.
 
 use core::fmt;
 
