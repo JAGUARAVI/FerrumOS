@@ -56,50 +56,88 @@ pub struct Vdso {
     pub _reserved: [u64; 6],
 }
 
-unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) {
-    // `pa` is a physical page reached through the kernel identity map, so it
-    // is writable even though the user PTE is read-only (CR0.WP applies to
-    // the PTE actually used, and the user mapping is a different one).
-    let v = pa as *mut Vdso;
-    let mono_ms = crate::pit::uptime_ms();
-    (*v).magic_version = VDSO_MAGIC_VERSION;
+unsafe fn vdso_write_ids(v: *mut Vdso, pid: u32, ppid: u32, uid: u32, gid: u32) {
     (*v).pid = pid;
     (*v).ppid = ppid;
     (*v).uid = uid;
     (*v).gid = gid;
+}
+
+/// Publish one millisecond sample of the monotonic and wall clocks.  The
+/// caller has already established that this sample differs from the last one
+/// written to the page.
+unsafe fn vdso_write_time(v: *mut Vdso, mono_ms: u64, real_ms: u64) {
     (*v).uptime_ms = mono_ms;
     (*v).ticks = crate::pit::ticks();
     (*v).tsc_hz = crate::pit::tsc_hz();
     (*v).tsc_at_update = crate::cpu::read_tsc();
     (*v).mono_ns_at_update = mono_ms.saturating_mul(1_000_000);
-    (*v).real_ns_at_update = crate::rtc::unix_ms().saturating_mul(1_000_000);
+    (*v).real_ns_at_update = real_ms.saturating_mul(1_000_000);
+}
+
+/// Fill a freshly mapped vDSO page.  Returns the PIT/RTC milliseconds that
+/// were written so `publish_vdso` can seed the task's refresh stamps.
+unsafe fn vdso_fill(pa: u64, pid: u32, ppid: u32, uid: u32, gid: u32) -> (u64, u64) {
+    // `pa` is a physical page reached through the kernel identity map, so it
+    // is writable even though the user PTE is read-only (CR0.WP applies to
+    // the PTE actually used, and the user mapping is a different one).
+    let v = pa as *mut Vdso;
+    // The PIT is the authoritative time source for both ABIs; the RTC base
+    // is only read when it is not cached yet (`rtc::unix_ms`), never per
+    // switch.
+    let mono_ms = crate::pit::uptime_ms();
+    let real_ms = crate::rtc::unix_ms();
+    (*v).magic_version = VDSO_MAGIC_VERSION;
+    vdso_write_ids(v, pid, ppid, uid, gid);
+    vdso_write_time(v, mono_ms, real_ms);
     for r in (*v)._reserved.iter_mut() {
         *r = 0;
     }
+    (mono_ms, real_ms)
 }
 
 /// Refresh the current native task's vDSO fields.  Called from the context
 /// switch path (`linux::set_kernel_stack`, after `sched::CURRENT` is
 /// updated); no-op for kernel and Linux tasks.
 ///
-/// The physical page is resolved from the task's own page tables on every
-/// refresh instead of caching it in a per-pid array: a pid slot can be reused
-/// by a new process, and a cached address would then point at a freed page.
+/// The physical page is cached in `Task::vdso_pa` by `publish_vdso`; a task
+/// that was published but whose page was not recorded resolves it once here.
+/// The time fields are rewritten only when the PIT millisecond or the RTC
+/// millisecond changed, so two switches inside one tick do not touch the
+/// page at all.  The uid/gid pair is compared separately because set*id can
+/// change it between ticks.
 pub fn vdso_refresh() {
     unsafe {
         let t = sched::current();
         if t.is_null() || (*t).user == 0 || (*t).abi != 0 {
             return;
         }
-        if let Some(pa) = vmm::translate((*t).pml4, USER_VDSO_BASE) {
-            vdso_fill(
-                pa & !0xfff,
-                (*t).id,
-                (*t).parent,
-                (*t).cred.euid,
-                (*t).cred.egid,
-            );
+        let mut pa = (*t).vdso_pa;
+        if pa == 0 {
+            match vmm::translate((*t).pml4, USER_VDSO_BASE) {
+                Some(p) => {
+                    pa = p & !0xfff;
+                    (*t).vdso_pa = pa;
+                }
+                None => return,
+            }
         }
+        let v = pa as *mut Vdso;
+        let euid = (*t).cred.euid;
+        let egid = (*t).cred.egid;
+        if euid != (*t).vdso_uid || egid != (*t).vdso_gid {
+            vdso_write_ids(v, (*t).id, (*t).parent, euid, egid);
+            (*t).vdso_uid = euid;
+            (*t).vdso_gid = egid;
+        }
+        let mono_ms = crate::pit::uptime_ms();
+        let real_ms = crate::rtc::unix_ms();
+        if mono_ms == (*t).vdso_mono_ms && real_ms == (*t).vdso_real_ms {
+            return;
+        }
+        vdso_write_time(v, mono_ms, real_ms);
+        (*t).vdso_mono_ms = mono_ms;
+        (*t).vdso_real_ms = real_ms;
     }
 }
 
@@ -121,7 +159,16 @@ unsafe fn publish_vdso(pid: u32, pa: u64, ppid: u32) {
         Some(t) => ((*t).cred.euid, (*t).cred.egid),
         None => (0, 0),
     };
-    vdso_fill(pa, pid, ppid, uid, gid);
+    let (mono_ms, real_ms) = vdso_fill(pa, pid, ppid, uid, gid);
+    // Cache the page and the sample stamps so the first context switch after
+    // publication does not re-walk the page tables or rewrite the page.
+    if let Some(t) = sched::task_mut(pid) {
+        (*t).vdso_pa = pa;
+        (*t).vdso_mono_ms = mono_ms;
+        (*t).vdso_real_ms = real_ms;
+        (*t).vdso_uid = uid;
+        (*t).vdso_gid = gid;
+    }
 }
 
 pub const EFAULT: i32 = -5;
