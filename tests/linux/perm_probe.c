@@ -12,17 +12,21 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 static int fails;
+static int checks;
 static void check(int cond, const char *what);
 
 struct id_guard {
@@ -48,6 +52,7 @@ static void getres_isolated(unsigned want_uid, unsigned want_gid) {
 }
 
 static void check(int cond, const char *what) {
+    checks++;
     if (!cond) {
         printf("PERM-FAIL: %s (errno=%d %s)\n", what, errno, strerror(errno));
         fails++;
@@ -55,6 +60,7 @@ static void check(int cond, const char *what) {
 }
 
 static void expect_errno(long rc, int want, const char *what) {
+    checks++;
     if (rc != -1 || errno != want) {
         printf("PERM-FAIL: %s rc=%ld errno=%d (%s), want errno=%d\n",
                what, rc, errno, strerror(errno), want);
@@ -109,6 +115,330 @@ static void owner_is(const char *p, uid_t uid, gid_t gid, const char *what) {
                (unsigned)uid, (unsigned)gid);
         fails++;
     }
+}
+
+/* ------------------------------------------------------------------ */
+/* POSIX ACL helpers: Linux version-2 encoding, no libacl.            */
+/* ------------------------------------------------------------------ */
+
+#define ACL_UNDEF 0xFFFFFFFFu
+#define ACL_USER_OBJ 0x01
+#define ACL_USER 0x02
+#define ACL_GROUP_OBJ 0x04
+#define ACL_GROUP 0x08
+#define ACL_MASK 0x10
+#define ACL_OTHER 0x20
+
+struct acl_ent {
+    uint16_t tag;
+    uint16_t perm;
+    uint32_t id;
+};
+
+static int acl_encode(unsigned char *buf, const struct acl_ent *ents, int n) {
+    uint32_t version = 2;
+    memcpy(buf, &version, 4);
+    for (int i = 0; i < n; i++) {
+        struct acl_ent e = ents[i];
+        if (e.id == 0 && e.tag != ACL_USER && e.tag != ACL_GROUP) e.id = ACL_UNDEF;
+        memcpy(buf + 4 + i * 8, &e.tag, 2);
+        memcpy(buf + 4 + i * 8 + 2, &e.perm, 2);
+        memcpy(buf + 4 + i * 8 + 4, &e.id, 4);
+    }
+    return 4 + n * 8;
+}
+
+static int acl_set(const char *path, const struct acl_ent *ents, int n) {
+    unsigned char buf[260];
+    int len = acl_encode(buf, ents, n);
+    return setxattr(path, "system.posix_acl_access", buf, (size_t)len, 0);
+}
+
+static int dacl_set(const char *path, const struct acl_ent *ents, int n) {
+    unsigned char buf[260];
+    int len = acl_encode(buf, ents, n);
+    return setxattr(path, "system.posix_acl_default", buf, (size_t)len, 0);
+}
+
+/* Read an ACL's owner/group/other mode projection. */
+static int acl_mode_of(const char *path, const char *name) {
+    unsigned char buf[260];
+    ssize_t n = getxattr(path, name, buf, sizeof(buf));
+    if (n < 4) return -1;
+    uint32_t version;
+    memcpy(&version, buf, 4);
+    if (version != 2) return -1;
+    unsigned user = 0, group = 0, other = 0;
+    for (ssize_t off = 4; off + 8 <= n; off += 8) {
+        uint16_t tag, perm;
+        memcpy(&tag, buf + off, 2);
+        memcpy(&perm, buf + off + 2, 2);
+        if (tag == ACL_USER_OBJ) user = perm;
+        else if (tag == ACL_GROUP_OBJ) group = perm;
+        else if (tag == ACL_MASK) group = perm;
+        else if (tag == ACL_OTHER) other = perm;
+    }
+    return (int)((user << 6) | (group << 3) | other);
+}
+
+/* Run one file operation in a child that drops to the requested identity.
+ * Returns the child's exit status (0 success) or -1 if fork/wait failed. */
+enum child_op { OP_READ, OP_WRITE, OP_ACCESS_R, OP_ACCESS_X, OP_MKDIR, OP_CREATE };
+
+static int run_as(uid_t uid, gid_t gid, gid_t *groups, int ngroups,
+                  const char *path, enum child_op op) {
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        if (setgroups((size_t)ngroups, groups) != 0) _exit(9);
+        if (setresgid(gid, gid, gid) != 0) _exit(8);
+        if (setresuid(uid, uid, uid) != 0) _exit(7);
+        int rc = 1;
+        switch (op) {
+        case OP_READ: {
+            int fd = open(path, O_RDONLY);
+            rc = fd >= 0 ? 0 : 1;
+            if (fd >= 0) close(fd);
+            break;
+        }
+        case OP_WRITE: {
+            int fd = open(path, O_WRONLY);
+            rc = fd >= 0 ? 0 : 1;
+            if (fd >= 0) close(fd);
+            break;
+        }
+        case OP_ACCESS_R:
+            rc = access(path, R_OK) == 0 ? 0 : 1;
+            break;
+        case OP_ACCESS_X:
+            rc = access(path, X_OK) == 0 ? 0 : 1;
+            break;
+        case OP_MKDIR:
+            rc = mkdir(path, 0755) == 0 ? 0 : 1;
+            break;
+        case OP_CREATE: {
+            int fd = open(path, O_CREAT | O_WRONLY, 0600);
+            rc = fd >= 0 ? 0 : 1;
+            if (fd >= 0) close(fd);
+            break;
+        }
+        }
+        _exit(rc);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+static void acl_phase(void) {
+    const char *p = "/disk/perm-acl";
+    const char *d = "/disk/perm-dacl";
+    const char *child = "/disk/perm-dacl/child";
+    const char *sub = "/disk/perm-dacl/sub";
+    unsigned char bad[8];
+    struct stat st;
+    int fd;
+
+    /* A named-user grant bypasses the 0640 mode class only for uid 2000. */
+    unlink(p);
+    make_file(p, 0600);
+    const struct acl_ent grant[] = {
+        {ACL_USER_OBJ, 6, 0}, {ACL_USER, 4, 2000}, {ACL_GROUP_OBJ, 0, 0},
+        {ACL_MASK, 4, 0}, {ACL_OTHER, 0, 0},
+    };
+    check(acl_set(p, grant, 5) == 0, "set named-user read ACL");
+    mode_is(p, 0640, "ACL sets mode class to 0640");
+    check(run_as(2000, 2000, NULL, 0, p, OP_READ) == 0,
+          "named-user ACL grants read");
+    check(run_as(2000, 2000, NULL, 0, p, OP_WRITE) != 0,
+          "named-user ACL does not grant write");
+    check(run_as(2001, 2001, NULL, 0, p, OP_READ) != 0,
+          "unrelated user denied by ACL other class");
+
+    /* Mask limits a named-user grant without changing its entry. */
+    const struct acl_ent mask_rw[] = {
+        {ACL_USER_OBJ, 6, 0}, {ACL_USER, 6, 2000}, {ACL_GROUP_OBJ, 0, 0},
+        {ACL_MASK, 4, 0}, {ACL_OTHER, 0, 0},
+    };
+    check(acl_set(p, mask_rw, 5) == 0, "set named-user rw with mask r");
+    check(run_as(2000, 2000, NULL, 0, p, OP_WRITE) != 0,
+          "mask r strips named-user write");
+    const struct acl_ent mask_rw2[] = {
+        {ACL_USER_OBJ, 6, 0}, {ACL_USER, 6, 2000}, {ACL_GROUP_OBJ, 0, 0},
+        {ACL_MASK, 6, 0}, {ACL_OTHER, 0, 0},
+    };
+    check(acl_set(p, mask_rw2, 5) == 0, "raise mask to rw");
+    check(run_as(2000, 2000, NULL, 0, p, OP_WRITE) == 0,
+          "mask rw restores named-user write");
+
+    /* A named-user deny wins even though the other class would allow. */
+    const struct acl_ent deny[] = {
+        {ACL_USER_OBJ, 6, 0}, {ACL_USER, 0, 2000}, {ACL_GROUP_OBJ, 4, 0},
+        {ACL_MASK, 4, 0}, {ACL_OTHER, 4, 0},
+    };
+    check(acl_set(p, deny, 5) == 0, "set named-user deny ACL");
+    mode_is(p, 0644, "deny ACL projects 0644");
+    check(run_as(2000, 2000, NULL, 0, p, OP_READ) != 0,
+          "named-user deny beats other read");
+    check(run_as(2001, 2001, NULL, 0, p, OP_READ) == 0,
+          "other class still reads under named-user deny");
+
+    /* Execute permission is still an x-bit decision for the VFS. */
+    const struct acl_ent xgrant[] = {
+        {ACL_USER_OBJ, 7, 0}, {ACL_USER, 1, 2000}, {ACL_GROUP_OBJ, 0, 0},
+        {ACL_MASK, 1, 0}, {ACL_OTHER, 0, 0},
+    };
+    check(acl_set(p, xgrant, 5) == 0, "set named-user execute ACL");
+    check(run_as(2000, 2000, NULL, 0, p, OP_ACCESS_X) == 0,
+          "named-user ACL grants execute");
+    check(run_as(2001, 2001, NULL, 0, p, OP_ACCESS_X) != 0,
+          "other class denied execute");
+
+    /* A malformed ACL is refused rather than stored (corrupt on-disk ACLs
+     * deny in the VFS; this is the reachable fail-closed boundary). */
+    bad[0] = 2; bad[1] = 0; bad[2] = 0; bad[3] = 0;
+    bad[4] = 1; bad[5] = 0; bad[6] = 4; bad[7] = 0;
+    errno = 0;
+    expect_errno(setxattr(p, "system.posix_acl_access", bad, sizeof(bad), 0),
+                 EINVAL, "malformed ACL set is EINVAL");
+    unlink(p);
+
+    /* Mode group class: 0640 root:5678 allows gid 5678, rejects others. */
+    const char *g = "/disk/perm-group";
+    unlink(g);
+    make_file(g, 0640);
+    check(chown(g, 0, 5678) == 0, "chown group-class file to 0:5678");
+    check(run_as(1234, 5678, NULL, 0, g, OP_READ) == 0,
+          "group class grants read to gid 5678");
+    check(run_as(2222, 2222, NULL, 0, g, OP_READ) != 0,
+          "group class denies an unrelated gid");
+    unlink(g);
+
+    /* Default ACL beats umask: requested 0666 with umask 077 must become
+     * 0666 because posix_acl_create inherits before mode selection. */
+    unlink(child);
+    rmdir(sub);
+    rmdir(d);
+    check(mkdir(d, 0777) == 0, "mkdir default-ACL dir");
+    const struct acl_ent dacl777[] = {
+        {ACL_USER_OBJ, 7, 0}, {ACL_GROUP_OBJ, 7, 0}, {ACL_OTHER, 7, 0},
+    };
+    check(dacl_set(d, dacl777, 3) == 0, "set default ACL 0777");
+    mode_t oldmask = umask(077);
+    fd = open(child, O_CREAT | O_RDWR, 0666);
+    check(fd >= 0, "create child under default ACL");
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0) {
+            check((st.st_mode & 0777) == 0666,
+                  "default ACL suppresses umask on new file");
+        } else {
+            printf("PERM-FAIL: fstat default ACL child: %s\n", strerror(errno));
+            fails++;
+        }
+        close(fd);
+    }
+    check(run_as(2001, 2001, NULL, 0, child, OP_READ) == 0,
+          "default-ACL child is readable by other uid");
+    check(mkdir(sub, 0777) == 0, "mkdir under default-ACL dir");
+    mode_is(sub, 0777, "new directory inherits default ACL mode");
+    check(acl_mode_of(sub, "system.posix_acl_default") == 0777,
+          "new directory inherits the default ACL itself");
+    umask(oldmask);
+    unlink(child);
+    rmdir(sub);
+    rmdir(d);
+
+    /* Setgid parent supplies the group and S_ISGID to new directories. */
+    const char *s = "/disk/perm-sgid";
+    const char *sf = "/disk/perm-sgid/file";
+    const char *sd = "/disk/perm-sgid/sub";
+    unlink(sf);
+    rmdir(sd);
+    rmdir(s);
+    check(mkdir(s, 0777) == 0, "mkdir setgid parent");
+    check(chown(s, 0, 5678) == 0, "chown setgid parent to gid 5678");
+    check(chmod(s, 02777) == 0, "chmod setgid parent 02777");
+    oldmask = umask(077);
+    fd = open(sf, O_CREAT | O_RDWR, 0666);
+    if (fd >= 0) {
+        if (fstat(fd, &st) == 0) {
+            check((st.st_mode & 0777) == 0600,
+                  "umask applies when no default ACL exists");
+            check(st.st_gid == 5678, "setgid parent supplies file gid");
+        } else {
+            printf("PERM-FAIL: fstat setgid child: %s\n", strerror(errno));
+            fails++;
+        }
+        close(fd);
+    } else {
+        printf("PERM-FAIL: create setgid child: %s\n", strerror(errno));
+        fails++;
+    }
+    if (mkdir(sd, 0777) == 0) {
+        if (stat(sd, &st) == 0) {
+            check((st.st_mode & 07777) == 02700,
+                  "setgid parent sets S_ISGID on new directory");
+            check(st.st_gid == 5678, "setgid parent supplies directory gid");
+        } else {
+            printf("PERM-FAIL: stat setgid subdir: %s\n", strerror(errno));
+            fails++;
+        }
+    } else {
+        printf("PERM-FAIL: mkdir setgid subdir: %s\n", strerror(errno));
+        fails++;
+    }
+    umask(oldmask);
+    unlink(sf);
+    rmdir(sd);
+    rmdir(s);
+}
+
+/* Read-only mount policy: create/chmod/unlink must report EROFS.  The test
+ * volume is the writable FFS2 image attached as ata1m by abi_test.py. */
+static void ro_mount_phase(void) {
+    const char *mnt = "/mnt/perm-ro";
+    const char *file = "/mnt/perm-ro/rofile";
+
+    mkdir("/mnt", 0755);
+    rmdir(mnt);
+    if (mount("ata1m", mnt, "ffs2", 0, "") != 0) {
+        printf("PERM-FAIL: mount rw ata1m: %s\n", strerror(errno));
+        fails++;
+        return;
+    }
+    /* mkfs.ffs2 seeds hello.txt, data.bin and an empty sub/ directory.  An
+     * ordinary mount is only detachable when its root is empty. */
+    unlink("/mnt/perm-ro/hello.txt");
+    unlink("/mnt/perm-ro/data.bin");
+    rmdir("/mnt/perm-ro/sub");
+    int fd = open(file, O_CREAT | O_RDWR, 0600);
+    if (fd >= 0) close(fd);
+    else {
+        printf("PERM-FAIL: create ro fixture: %s\n", strerror(errno));
+        fails++;
+    }
+    if (unlink(file) != 0) {
+        printf("PERM-FAIL: unlink ro fixture: %s\n", strerror(errno));
+        fails++;
+    }
+    check(umount2(mnt, 0) == 0, "umount rw fixture");
+    if (mount("ata1m", mnt, "ffs2", MS_RDONLY, "") != 0) {
+        printf("PERM-FAIL: mount ro ata1m: %s\n", strerror(errno));
+        fails++;
+        return;
+    }
+    errno = 0;
+    fd = open("/mnt/perm-ro/new", O_CREAT | O_WRONLY, 0600);
+    expect_errno(fd, EROFS, "create on read-only mount is EROFS");
+    if (fd >= 0) close(fd);
+    errno = 0;
+    expect_errno(mkdir("/mnt/perm-ro/newdir", 0755), EROFS,
+                 "mkdir on read-only mount is EROFS");
+    errno = 0;
+    expect_errno(chmod(mnt, 0700), EROFS,
+                 "chmod on read-only mount is EROFS");
+    check(umount2(mnt, 0) == 0, "umount read-only mount");
+    rmdir(mnt);
 }
 
 static void root_phase(void) {
@@ -227,7 +557,6 @@ static void root_phase(void) {
 }
 
 static void child_phase(void) {
-    struct stat st;
     int fd;
 
     check(setgid(5678) == 0, "child setgid");
@@ -338,6 +667,9 @@ int main(void) {
         fails++;
     }
 
+    acl_phase();
+    ro_mount_phase();
+
     /* Cleanup (root may remove the sticky victim). */
     unlink("/tmp/perm-root");
     unlink("/tmp/perm-user");
@@ -351,8 +683,8 @@ int main(void) {
         printf("PERM-FAIL: %d check(s)\n", fails);
         return 1;
     }
-    printf("PERM-OK uid=%u euid=%u gid=%u egid=%u\n",
+    printf("PERM-OK uid=%u euid=%u gid=%u egid=%u checks=%d\n",
            (unsigned)getuid(), (unsigned)geteuid(),
-           (unsigned)getgid(), (unsigned)getegid());
+           (unsigned)getgid(), (unsigned)getegid(), checks);
     return 0;
 }
