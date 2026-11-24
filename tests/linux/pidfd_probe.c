@@ -36,9 +36,30 @@
 #ifndef SYS_pidfd_getfd
 #define SYS_pidfd_getfd 438
 #endif
+#ifndef SYS_clone3
+#define SYS_clone3 435
+#endif
 #ifndef P_PIDFD
 #define P_PIDFD 3
 #endif
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
+
+/* Linux x86_64 struct clone_args (88 bytes). */
+struct pidfd_clone_args {
+    uint64_t flags;
+    uint64_t pidfd;
+    uint64_t child_tid;
+    uint64_t parent_tid;
+    uint64_t exit_signal;
+    uint64_t stack;
+    uint64_t stack_size;
+    uint64_t tls;
+    uint64_t set_tid;
+    uint64_t set_tid_size;
+    uint64_t cgroup;
+};
 /* FerrumOS requires reserved flags==0.  Linux 7.x currently accepts some
  * reserved pidfd_send_signal flag bits, so a host sanity build can disable
  * only this assertion with -DPIDFD_STRICT_FLAGS=0. */
@@ -335,6 +356,66 @@ static int reuse_case(void) {
     return 0;
 }
 
+/* clone3(CLONE_PIDFD) must return the same kind of handle as pidfd_open:
+ * CLOEXEC, not ready while the child is live, readable after pidfd_send_signal
+ * and reapable through waitid(P_PIDFD). */
+static int clone3_pidfd_case(void) {
+    struct pidfd_clone_args a;
+    int pfd = -1;
+    memset(&a, 0, sizeof(a));
+    a.flags = CLONE_PIDFD;
+    a.pidfd = (uint64_t)(uintptr_t)&pfd;
+    a.exit_signal = SIGCHLD;
+    errno = 0;
+    pid_t child = (pid_t)syscall(SYS_clone3, &a, sizeof(a));
+    if (child < 0)
+        return fail("clone3(CLONE_PIDFD)");
+    if (child == 0)
+        spin_child();
+    if (pfd < 0) {
+        kill_and_reap(child);
+        return fail("clone3 pidfd value");
+    }
+    int fdflags = fcntl(pfd, F_GETFD);
+    if (fdflags < 0 || !(fdflags & FD_CLOEXEC)) {
+        kill_and_reap(child);
+        return fail("clone3 pidfd not CLOEXEC");
+    }
+    struct pollfd p = { .fd = pfd, .events = POLLIN };
+    if (poll(&p, 1, 0) != 0) {
+        kill_and_reap(child);
+        return fail("clone3 pidfd ready before exit");
+    }
+    if (pidfd_send_signal(pfd, SIGTERM, NULL, 0) != 0) {
+        kill_and_reap(child);
+        return fail("clone3 pidfd_send_signal");
+    }
+    p.revents = 0;
+    if (poll(&p, 1, 5000) != 1 || !(p.revents & POLLIN)) {
+        kill_and_reap(child);
+        return fail("clone3 pidfd not ready after exit");
+    }
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    if (waitid(P_PIDFD, (id_t)pfd, &si, WEXITED) != 0) {
+        kill_and_reap(child);
+        return fail("clone3 waitid(P_PIDFD)");
+    }
+    if (si.si_pid != child || si.si_code != CLD_KILLED ||
+        si.si_status != SIGTERM) {
+        printf("PIDFD-FAIL clone3 waitid pid=%d code=%d status=%d\n",
+               (int)si.si_pid, si.si_code, si.si_status);
+        fflush(stdout);
+        close(pfd);
+        return 1;
+    }
+    close(pfd);
+    printf("PIDFD-CLONE3-OK child=%d code=%d status=%d\n",
+           (int)child, si.si_code, si.si_status);
+    fflush(stdout);
+    return 0;
+}
+
 int main(void) {
     int self = pidfd_open(getpid(), 0);
     if (self < 0)
@@ -405,6 +486,8 @@ int main(void) {
     if (signal_case(SIGTERM, "TERM") != 0)
         return 1;
     if (signal_case(SIGKILL, "KILL") != 0)
+        return 1;
+    if (clone3_pidfd_case() != 0)
         return 1;
 
     close(reg[0]);
