@@ -272,18 +272,21 @@ still on the old CPU.
 ### Kernel-stack reuse
 
 Kernel stacks live in the high-half `KSTACK_BASE` slot.  Their PTEs are not
-global.  When a task is reaped:
+global.  The perf-entry kernel adds a bounded 8-slot per-CPU LIFO cache:
 
-1. the scheduler lock serialises `vmm::unmap_kstack`;
-2. `smp::tlb_shootdown()` sends vector `0xF2` to every other online CPU and
-   waits (TSC-bounded, 200 ms) for each `tlb_ack`; it counts shootdowns,
-   acknowledgements, targets and timeouts for the heartbeat and test;
-3. only then are the physical pages returned to the PMM and the slot marked
+1. a reaped stack is pushed onto the local cache; its PTEs stay mapped, so
+   reuse does not unmap or broadcast;
+2. the next owner's 60 KiB is cleared before the slot is handed out;
+3. cache overflow takes the old path: the scheduler lock serialises
+   `vmm::unmap_kstack`, `smp::tlb_shootdown()` sends vector `0xF2` to every
+   other online CPU and waits (TSC-bounded, 200 ms) for each `tlb_ack`, and
+   only then are the physical pages returned to the PMM and the slot marked
    free.
 
 This prevents a stale TLB entry on another AP from aliasing a newly allocated
 kernel stack.  Without this shootdown, reusing a stack VA across CPUs would be
-unsafe.  The boot stress task also performs an explicit round before spawning
+unsafe.  The first cache build returned the slot base (guard page) instead of
+`base + 64 KiB`; that was fixed before the merged kernel.  The boot stress task also performs an explicit round before spawning
 workers and prints
 `smp: tlb shootdown ok=1 rounds=1 targets=3 acks=3 timeouts=0 us=...`; the
 SMP test requires `ok`, the exact peer count and zero timeouts.

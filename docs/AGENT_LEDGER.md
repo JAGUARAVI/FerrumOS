@@ -321,7 +321,7 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 | package/shell | merged `ad9518e1` (`/tmp/ferrum-userland2`) | userland completeness | combined `test-pkg`/`test` |
 | logind D-Bus | `logind` / `/tmp/ferrum-logind` | D-Bus services | svcd gate **PASS** (27 markers BIOS+UEFI); `test-dbus` + clean-tree merge pending |
 | storage hardening | `storagefix` / `/tmp/ferrum-storagefix` | completion timeouts | persistence **PASS** (mount, 8 MiB double-indirect, reboot, hostfs); full `test-fs` running |
-| perf entry/timer | `perf-entry` / `/tmp/ferrum-perf-entry` | timer gating, vDSO PA cache, priority, kstack reuse | build + `test`/`test-linux`/`test-threads` |
+| perf entry/timer | **merged `5cfc8d02`** (`/tmp/ferrum-perf-entry`) | timer gating, vDSO PA cache, priority, kstack reuse, lazy mmap | 2 commits; TCG A/B native getpid 9.8x, Linux getpid 6.6x, clock_gettime 4.9x, pthread create+join 1.89x, 64 GiB PROT_NONE reserve 3,837x, priority 11/11; BIOS/UEFI 36/36, verify 21/21, ABI/IPC/threads/SMP pass; `make test-linux` was killed twice by sibling agents so its components were run directly; kstack base bug fixed; no context-switch microbench; TCG/load-only ratios |
 | perf IPC/native I/O | `perf-ipc` / `/tmp/ferrum-perf-ipc` | ring memcpy, poll batching, epoll ready path, 64 KiB chunks | `test-linux`/`nativepty`/`net-sockets` + perf A/B |
 | perf storage/FFS2 | `perf-storage` / `/tmp/ferrum-perf-storage` | flush removal, commit batching, multi-sector block | `test-ffs2`/`test-fs`/`test-largefile` + commit timing |
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |

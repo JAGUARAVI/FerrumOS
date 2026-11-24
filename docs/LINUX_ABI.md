@@ -1125,10 +1125,10 @@ the negative cases.
   argument may be 0 or any TID/TGID in the caller's thread group; other live
   pids are outside this kernel's scheduling-control scope and report `ESRCH`,
   negative pids `EINVAL`, and a NULL `sched_param` `EFAULT`.  `sched_getparam`
-  and `sched_getscheduler` are on the host Firefox checklist.  There is no
-  nice weighting in the scheduler: `getpriority`/`setpriority` store and report
-  the nice value (see the dedicated section below) but do not change CPU
-  share.
+  and `sched_getscheduler` are on the host Firefox checklist.  `getpriority`/`setpriority` also map nice to a
+  scheduler class through `priority_for_nice` (5 nice units per level, clamped
+  7..13); a queued task is re-bucketed.  This is a coarse class mapping, not a
+  CFS weight.
 
 ### Meaningful remaining gaps for GTK / Firefox / toolkits
 
@@ -1378,9 +1378,10 @@ make test           # BIOS + UEFI serial suites
 `PRIO_USER`, with `who=0` selecting the caller.  The kernel stores a per-task
 nice value in `-20..19`, treats the argument as a 32-bit signed `int` (glibc
 zero-extends negative values into the register), returns the Linux raw
-`20-nice` value, and lets euid 0 set any value.  The CFS-like scheduler does
-not yet weight by nice, so this is compatibility state, not Linux scheduling
-parity.  `tests/linux/abi_gap_probe.c` covers round-trips, clamping,
+`20-nice` value, and lets euid 0 set any value.  `nice` also selects a
+scheduler class (`priority_for_nice`: 5 nice units per level, clamped 7..13)
+and re-buckets a queued task; this is a coarse class mapping, not CFS weight
+or Linux scheduling parity.  `tests/linux/abi_gap_probe.c` covers round-trips, clamping,
 `EINVAL` and `ESRCH`.
 
 ### sendmmsg/recvmmsg
