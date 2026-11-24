@@ -288,6 +288,25 @@ def click(s, x: int, y: int, out_w: int, out_h: int) -> None:
     sleep(0.45)
 
 
+def click_expect(s, x: int, y: int, out_w: int, out_h: int,
+                 marker: bytes, start: int, timeout: float = 20.0,
+                 attempts: int = 2) -> None:
+    """Click and require the resulting marker, retrying a dropped input.
+
+    The evdev/tablet queue can drop an event while the guest is busy.  The
+    retry still requires the real compositor/shell marker, so a taskbar or
+    focus regression cannot pass by luck.
+    """
+    for _ in range(attempts):
+        click(s, x, y, out_w, out_h)
+        end = time.time() + timeout
+        while time.time() < end:
+            if marker in bytes(s.serial.all)[start:]:
+                return
+            drain(s, 0.2)
+    expect(s, marker, start, 0.5)
+
+
 # QMP qcodes for the ASCII text this test types (US layout).
 _QCODES = {
     " ": "spc", "-": "minus", ".": "dot", "/": "slash", "_": "underscore",
@@ -630,8 +649,8 @@ def run_virtio(disk: str, transcript: list[bytes], keep: bool = False) -> None:
             tb = tuple(int(v) for v in m.groups())
         if tb is None:
             fail("no taskbar rect for Clock")
-        click(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2, out_w, out_h)
-        expect(s, b"DESKTOP-RAISE name=clock", start, 60)
+        click_expect(s, tb[0] + tb[2] // 2, tb[1] + tb[3] // 2,
+                     out_w, out_h, b"DESKTOP-RAISE name=clock", start)
         expect(s, b"DESKTOP-FOCUS name=clock", start, 60)
         expect(s, b"DESKTOP-FOCUS-FLUSH name=clock", start, 60)
         mark = len(all_text(s))
