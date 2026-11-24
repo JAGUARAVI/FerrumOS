@@ -11,7 +11,7 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end` about
-  `0x1f53000` and `__stack_top` `0x1fd3000` (12,530,944-byte kernel binary).
+  `0x1f58000` and `__stack_top` `0x1fd8000` (12,551,424-byte kernel binary).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
 - Native ABI numbers 0..82 (66 retired), with vDSO v3, batched I/O and
@@ -84,8 +84,10 @@ contract, not a score.
 
 ## P2.5 — native ABI completion (planned)
 
-The native ABI still accepts only static `ET_EXEC` at `0x10000400000`; it has
-no native fork, threads or shared objects.  The 2026-11-24 research audit
+Native **static-PIE and dynamic linking M1 are merged** (`9d0181ec`): static
+`ET_EXEC`, kernel-relocated static-PIE `ET_DYN`, and dynamic `ET_DYN` through
+`/bin/ld-ferrum` with page-aligned SysV-hash DSOs and eager/lazy relocation
+tests.  Native fork and threads are still absent.  The 2026-11-24 research audit
 (`/tmp/ferrum-native-research/NATIVE_ABI_PLAN.md`) reviewed the isolated
 prototypes and recommends a land-and-harden order:
 
@@ -98,12 +100,11 @@ prototypes and recommends a land-and-harden order:
   stacks, then native futex wait/wake/requeue.  The prototype create/join path
   measured ~0.309x the Linux control; no SMP speedup is claimed while native
   ring-3 stays BSP-pinned.
-- Dynamic images last: legacy static `ET_EXEC`; static PIE `ET_DYN` with
-  kernel `R_X86_64_RELATIVE`; dynamic `ET_DYN` + `PT_INTERP=/bin/ld-ferrum`
-  with a native loader, SysV/GNU hash, RELA and `NONE/RELATIVE/64/GLOB_DAT/
-  JUMP_SLOT` only.  Eager binding is the default; add `SYS_MMAP_AT` +
-  `SYS_MPROTECT` for page-congruent DSO segments, VFS page-cache text and
-  RELRO before claiming standard rustc DSO support.
+- Dynamic M1 is landed; the remaining hardening is `SYS_MMAP_AT`/`SYS_MPROTECT`
+  + VFS page-cache DSO mapping/RELRO, GNU hash, DSO TLS and standard
+  rustc-produced DSOs.  Current support is bounded to page-aligned SysV-hash
+  RELA objects with `NONE/RELATIVE/64/GLOB_DAT/JUMP_SLOT`; eager binding is
+  default, lazy is opt-in, load bases are fixed and `dlopen` is absent.
 - Proposed numbering: freeze prototype 83-90 (`fork`, `thread_create`,
   `thread_join`, `thread_detach`, `gettid`, `set_tls`, `get_tls`,
   `mmap_lazy`); reserve 91 `thread_exit`, 92 `futex`, 93 `mmap_at`,

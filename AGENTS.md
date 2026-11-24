@@ -71,7 +71,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`, `make test-ipv4-frag`,
+  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-ipv6`, `make test-ipv4-frag`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
@@ -134,7 +134,7 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  `0x1fd3000` and `__kernel_end` `0x1f53000` (12,530,944 bytes). Do not
+  `0x1fd8000` and `__kernel_end` `0x1f58000` (12,551,424 bytes). Do not
   move the base without updating both loaders, `tools/mkdisk.py`, and the
   Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
@@ -164,12 +164,21 @@ The user's explicit steering for this repository:
   (66 retired). Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
-- Native user ELFs are static ET_EXEC at `0x10000400000` (1 TiB + 4 MiB);
-  `user.ld` emits a split R+X text/rodata `PT_LOAD` and an R+W data/bss
-  `PT_LOAD`. `user/validate.sh` defaults to a 1 MiB per-program cap (the
-  browser uses 6 MiB and the Boa `/bin/js` override 8 MiB) and rejects
-  INTERP/DYNAMIC/NEEDED/undefined symbols, W+X segments, an entry outside an
-  executable segment and out-of-window segment bounds. Linux tasks are marked
+- Native user images have three shapes: legacy static `ET_EXEC` at
+  `0x10000400000` (1 TiB + 4 MiB); static-PIE `ET_DYN` at the same base,
+  relocated in place by the kernel (`R_X86_64_RELATIVE` only); and dynamic
+  `ET_DYN` with `PT_INTERP=/bin/ld-ferrum` (loader at +4 MiB, executable at
+  +8 MiB).  `user.ld`/`user/native_ld` emit split R+X text/rodata and R+W
+  data/bss `PT_LOAD`s.  `user/validate.sh --mode static|pie|dso|interp`
+  validates each shape; static/default remains 1 MiB (browser 6 MiB, Boa
+  `/bin/js` 8 MiB).  The native loader resolves `DT_NEEDED` against
+  `/lib:/disk/lib:/bin:/disk/bin` with SysV hash and RELA relocation types
+  `NONE/RELATIVE/64/GLOB_DAT/JUMP_SLOT`; eager binding is the default and lazy
+  is opt-in.  There is no DSO TLS, `mprotect`/RELRO, `dlopen`, symbol
+  versioning, `rpath` or native ASLR; loop `SYS_MMAP_AT`/`SYS_MPROTECT` and the
+  high arena are still planned.  `make test-nativedyn` covers static,
+  static-PIE and dynamic spawn/exits; `mkinitrd.py` still packs only static
+  images and the test injects dynamic probes into FFS2.  Linux tasks are marked
   with `Task.abi` and use `linux::spawn`, not `user::spawn`.
 - Linux low images live at `4..16 MiB`. Linux tasks get a private PML4 built
   fresh; never copy kernel PML4[0] (its 4..16 MiB huge identity page would
@@ -344,7 +353,7 @@ The user's explicit steering for this repository:
 - The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
   ~11.5 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  0x1fd3000 in this worktree). Check `nm` after drivers and keep large
+  0x1fd8000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
   `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
