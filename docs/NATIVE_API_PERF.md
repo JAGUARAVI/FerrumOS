@@ -1,6 +1,7 @@
-# Native ABI performance: M1 vDSO clock and batched I/O
+# Native ABI performance: M1 vDSO clock + batched I/O, M2 registered poll
 
-Status: measured on the `perfopt` branch (base `fbba89d5`) with QEMU TCG.
+Status: M1 measured on the `perfopt` branch (base `fbba89d5`); M2 measured on
+`perf2` (base `d1363310` merged with `79b97b20`) with QEMU TCG.
 There is no `/dev/kvm` on this host, so every number is guest TSC time inside
 QEMU's TCG emulator, not silicon time.  The host is shared (load average
 20-30 on 4 vCPUs during these sessions), so absolute cycles/op drift by up to
@@ -65,6 +66,89 @@ binary's pipe ratios moved 0.59-1.41 across boots while the memfd ratio was
 descriptors with small scatter/gather elements.  `poll16_empty` and
 `getpid_uid_gid` were not changed in their timed path and moved with host
 load; they are controls/noise, not claims.
+
+## M2 result
+
+Two further additive, native-only changes were measured on `perf2`:
+
+1. **vDSO version 3**: the page publishes a PIT/RTC-anchored TSC rate instead
+   of a frozen PIT snapshot.  Ring 3 computes `anchor + dt_tsc * rate * slew`;
+   the anchor is refreshed on every context switch and every native
+   time/identity syscall (at most once per 2 ms), and the elapsed interval is
+   scaled by the *previous* slew so a refresh cannot step the clock
+   backwards.  The slew is a bounded PIT-vs-TSC correction (+/-50 %, 2 % per
+   sample) and the anchor is capped at `pit + 100 ms` without ever regressing.
+   A ring-3-only program that exhausts the 100 ms window takes one
+   `SYS_CLOCK_GETTIME` trap, which re-anchors the page, instead of reading a
+   frozen clock.  `SYS_CLOCK_GETTIME` now returns the same sub-millisecond
+   value as the ring-3 wrapper.
+2. **Registered poll sets, native syscalls 80-82**: `pollset_register` copies
+   1..=64 `pollfd` entries once, validates each descriptor, takes a reference
+   on its open-file description and returns a per-address-space handle.
+   `pollset_wait` evaluates the pinned descriptions without a per-descriptor
+   fd-table lookup or refcount pair; `close`/`dup2` invalidate the affected
+   entry and drop its pin, and a reused descriptor number stays `POLLNVAL`.
+   `pollset_free`, `exec` and task exit release the pins.  `SYS_POLL` also
+   snapshots its array once at entry instead of walking user pages per fd.
+
+Same-boot probe (`tests/abi/native_abi_probe.rs`, two executions per kernel,
+paired per-iteration minima of 1,000-5,000 samples; logs
+`tests/abi/results/m2-final4/`).  The baseline kernel is the pre-M2 tree (M1
+included: vDSO v2 and readv/writev), so the delta is exactly M2:
+
+| workload | baseline kernel | candidate kernel | effect |
+|---|---:|---:|---|
+| monotonic clock, vDSO path | 3890.5 cyc/op | 675.8 cyc/op | v3 extrapolated clock |
+| monotonic clock, trap path | 19959.9 cyc/op | 10128.7 cyc/op | seqlock + re-anchor |
+| **trap clock / vDSO clock** | **5.130** | **14.988** | gate is >= 3 |
+| `poll(16)` empty pipes | 17076.0 cyc/op | 18890.0 cyc/op | snapshot path, host drift |
+| registered poll(16) | 17116.0 cyc/op (fallback `SYS_POLL`) | 12228.0 cyc/op | **1.545x** vs `SYS_POLL`; 1.40x vs baseline `poll(16)` |
+| `poll(64)` memfd descriptors | 55302.0 cyc/op | 42298.0 cyc/op | snapshot path |
+| registered poll(64) | 55052.0 cyc/op (fallback `SYS_POLL`) | 22934.0 cyc/op | **1.844x** vs `SYS_POLL`; 2.41x vs baseline `poll(64)` |
+| 8x8 B memfd writes | 26716.0 cyc/op | 26474.0 cyc/op | control |
+| `writev` 8x8 B memfd | 15288.0 cyc/op | 14242.0 cyc/op | **1.859x** vs 8 writes (candidate) |
+| 8x8 B memfd reads | 29780.0 cyc/op | 31084.0 cyc/op | control |
+| `readv` 8x8 B memfd | 18998.0 cyc/op | 18640.0 cyc/op | **1.668x** vs 8 reads (candidate) |
+
+The clock numbers show the ring-3 path is 15x cheaper than the trap in the
+same boot (5.13x on the baseline v2 snapshot); the absolute rows move with
+host load, so the within-boot ratio is the claim, not the cross-kernel
+multiple.  The trap path pays the seqlock reads and the re-anchor but stays
+an order of magnitude slower than ring 3.  Resolution is real: the 64
+back-to-back reads saw a minimum positive delta of 54 and 38 ns with zero
+frozen deltas, and a 3 ms busy wait advanced the clock by 3.18 ms (a second
+sample overshot to 37.8 ms because the host preempted the guest; the
+extrapolation cap bounds it).
+
+The registered-poll win is 1.545x on 16 empty pipes and 1.844x on 64 cheap
+memfd descriptions; earlier boots measured 1.31-1.59x and 1.28-1.85x.  The
+baseline kernel cannot run the API, so its registered row is the same
+`SYS_POLL` fallback (ratio ~1.0) and the two-kernel table above is the M2
+before/after.  The `SYS_POLL` snapshot itself is not a throughput claim at
+16 fds (the object fits in one 128-byte chunk either way); it removes O(nfds)
+user copies for large arrays and for every wakeup of a blocking poll.
+
+Correctness evidence in the same boots: 90 `ABI-CHECK ... ok` lines and zero
+failures per candidate boot, covering the v3 seqlock/rate/cap fields,
+non-decreasing ring-3 reads, sub-millisecond resolution, extrapolation over a
+busy wait, trap agreement, wall clock after 2020, and the poll-set matrix:
+readiness equal to `SYS_POLL`, `POLLNVAL` after close, no following of a
+reused descriptor number, pin release on close and on free (a closed
+registered write end still gives its peer HUP), invalid handles, short output
+arrays, `EINVAL` at 65 descriptors, `EINVAL` for zero descriptors or nonzero
+flags, `ENOMEM` at the fifth set, `EBADF` for a bad descriptor, spawn
+isolation and `exec` teardown.
+
+Bounds and non-claims: four registered sets per process, at most 64
+descriptors each; a pinned description stays alive until the descriptor is
+closed (entry invalidated, pin dropped), the set is freed, or the address
+space is destroyed.  This is level-triggered readiness polling like
+`poll(2)`, not epoll: no edge-triggered or one-shot registration, no fd
+inheritance by `spawn`, no fully ring-3 registration.  The vDSO is refreshed
+by the scheduler and by native time/identity syscalls; a task that makes no
+such call pays one clock trap per 100 ms.  All absolute numbers are QEMU TCG
+guest TSC ticks on a shared host and drift by 2-3x between boots; none of
+this is a hardware, KVM or Linux-parity claim.
 
 ## Baseline before M1
 
@@ -167,7 +251,7 @@ entry-point table above are the controlled evidence.
 
 ## Implemented APIs
 
-### vDSO v2 layout
+### vDSO v2 layout (M1; superseded by v3)
 
 ```c
 struct NativeVdso {             // 120 bytes of the 4 KiB page
@@ -194,12 +278,48 @@ scheduling quantum, and they never run ahead of the kernel's PIT clock.
 extrapolate, but `userlib` does not (TCG host pauses make the TSC advance
 while PIT ticks are lost).
 
-### Native syscalls 77-79
+### vDSO v3 layout (M2)
+
+Version 3 keeps every v2 offset and adds a seqlock plus the rate fields:
+
+```c
+struct NativeVdso {             // 160 bytes of the 4 KiB page
+    u64 magic_version;          // 0x0000_0003_4653_5246 ("FRSF", v3)
+    u32 pid, ppid, uid, gid;
+    u64 uptime_ms;              // raw PIT ms at the refresh
+    u64 ticks;                  // PIT ticks (HZ=1000)
+    u64 tsc_hz;
+    u64 tsc_at_update;
+    u64 mono_ns_at_update;      // monotonic anchor
+    u64 real_ns_at_update;      // wall-clock anchor
+    u64 pit_ns_at_update;       // PIT ns diagnostic
+    u64 ns_per_tsc_q32;         // Q32 ns per TSC tick
+    u64 slew_q32;               // Q32 rate multiplier
+    i64 slew_ppm;               // signed correction (diagnostic)
+    u64 extrap_max_ns;          // 100 ms ring-3 window
+    u64 lead_max_ns;            // 100 ms anchor-vs-PIT target
+    u64 seq;                    // seqlock, odd while writing
+    u64 _reserved[4];
+};
+```
+
+`mono_ns = anchor + ((rdtsc - tsc_at_update) * rate * slew >> 64)`; the
+kernel uses the same formula for `SYS_CLOCK_GETTIME` after re-anchoring.
+`seq` is checked before and after the field reads and retried, so a context
+switch cannot expose a torn anchor/rate pair.  The writer disables
+interrupts around the update, so two refreshes cannot interleave.  A v3 page
+is not required by userlib: v2 snapshots and v1 pid/ppid/uid/gid remain
+readable, and an unknown magic falls back to the trap.
+
+### Native syscalls 77-82
 
 ```
 77 clock_gettime(clockid, timespec*)   clockid 0=realtime, 1=monotonic
 78 readv(fd, iovec*, count)            count <= 8, len <= 1 MiB each
 79 writev(fd, iovec*, count)           count <= 8, len <= 1 MiB each
+80 pollset_register(pollfd*, n, flags)  n <= 64, flags = 0
+81 pollset_wait(handle, u16*, n, ms)    revents per registered entry
+82 pollset_free(handle)
 ```
 
 `struct timespec` and `struct iovec` are 16 bytes with 64-bit fields.
@@ -217,8 +337,9 @@ Linux ABI's own table and `sys_readv`/`sys_writev` are unchanged.
 |---|---|---|---|
 | vDSO clock / uid / gid | huge for `clock_gettime` loops, no new kernel state | low: read-only page, existing refresh path | **implemented** |
 | native readv/writev | moderate for small scatter/gather, one trap + one fd lookup | low: additive, validates pointers, no VFS change | **implemented** |
-| batch poll copy-in/out | moderate for many fds | low: internal to `sys_poll` | next |
-| registered fds | moderate for open/read loops | medium: descriptor lifetime/refcount rules | backlog |
+| batch poll copy-in/out | moderate for many fds | low: internal to `sys_poll` | **implemented (M2)** |
+| registered fds + batched poll | moderate for repeated waits | medium: descriptor lifetime/refcount rules | **implemented (M2)** |
+| vDSO TSC extrapolation | sub-ms clock without a trap | medium: monotonicity and TCG drift | **implemented (M2)** |
 | page-cache zero-copy read/write/sendfile | high for file/network throughput | high: page pinning, COW, ownership | backlog |
 | completion ring (io_uring-like) | high for many small I/O | high: shared rings, mmap, security, teardown | backlog, not M1 |
 | batched mmap / lazy 32 MiB | high for the `mmap32` row | high: COW/refcounts, fault path | backlog |
@@ -227,39 +348,32 @@ Linux ABI's own table and `sys_readv`/`sys_writev` are unchanged.
 
 ## Backlog (ranked)
 
-1. **Batch `SYS_POLL` copies.**  `sys_poll` copies one 8-byte `pollfd` per
-   iteration and writes `revents` one at a time.  Copy the array once into a
-   bounded stack buffer, evaluate, and copy back once.  No ABI change; the
-   `poll16_empty` baseline shows 88k cycles/op, so the fixed cost is visible.
-2. **Registered descriptors.**  Add a native handle table mapping a small
-   `u32` handle to a stable `OpenFile` reference, so tight loops skip
-   `acquire/put` per call.  Security: handles are per-task, generation-tagged,
-   and revoked on close/exit; Linux ABI fds stay untouched.
-3. **File page cache + zero-copy.**  A file-backed page cache already exists
+1. **File page cache + zero-copy.**  A file-backed page cache already exists
    on another workstream; the native API should map cache pages directly and
    add a `sendfile`-style call without copying through a 512-byte stack
    buffer.  Requires ownership/COW rules and must not alias writable user
    mappings.
-4. **Completion ring.**  A native submission/completion ring for pipe/socket/
+2. **Completion ring.**  A native submission/completion ring for pipe/socket/
    file read-write batches.  It must be an explicit native ABI, not an
    io_uring emulation; shared-ring validation, teardown and per-task limits
    are unresolved.  Do not claim io_uring parity.
-5. **mmap batching / demand paging for native.**  The standard suite shows
+3. **mmap batching / demand paging for native.**  The standard suite shows
    eager native 32 MiB mapping at 1.18e9 cycles vs Linux's 437949.  A native
    `mmap` with lazy population needs a page-fault path for native tasks and
    COW bookkeeping; it is much larger than M1.
-6. **CPU-time vDSO.**  Publish `cpu_ticks` alongside `ticks` and refresh it
+4. **CPU-time vDSO.**  Publish `cpu_ticks` alongside `ticks` and refresh it
    on the switch path; useful for `ps`/profilers, low risk, low gain.
-7. **Process handles.**  Stable `u32` process handles for wait/kill/status,
+5. **Process handles.**  Stable `u32` process handles for wait/kill/status,
    avoiding pid reuse.  Correctness/security item, not a throughput win.
-8. **Native `fork`/threads.**  Explicitly out of scope; the process model
+6. **Native `fork`/threads.**  Explicitly out of scope; the process model
    remains spawn/exec with the Linux ABI separate.
 
 ## Non-goals
 
 * No KVM, hardware, or "native is globally faster than Linux" claim.  The
   numbers are TCG guest TSC ticks with a shared host.
-* No io_uring parity, no completion ring in M1, no registered fds in M1.
+* No io_uring parity and no completion ring.  Registered poll sets are
+  level-triggered readiness only (no edge-triggered/one-shot/epoll parity).
 * No page-cache or zero-copy change in M1 (VFS/page-cache files were out of
   scope for this worktree).
 * No native `fork`, no native threads, no signal changes.

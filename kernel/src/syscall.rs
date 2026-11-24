@@ -111,6 +111,22 @@ const SYS_READV: u64 = 78;
 const SYS_WRITEV: u64 = 79;
 const NATIVE_IOV_MAX: usize = 8;
 
+// Native ABI M2: registered poll sets.  Additive native-table entries; the
+// Linux `poll`/`ppoll` path is untouched.
+/// `pollset_register(pollfd*, count, flags)`.
+const SYS_POLLSET_REGISTER: u64 = 80;
+/// `pollset_wait(handle, u16 *revents, count, timeout_ms)`.
+const SYS_POLLSET_WAIT: u64 = 81;
+/// `pollset_free(handle)`.
+const SYS_POLLSET_FREE: u64 = 82;
+/// One registered set holds at most 64 descriptors (8 bytes of input each).
+const NATIVE_POLLSET_FDS: usize = 64;
+/// Per-address-space registered sets.  Small on purpose: a process that needs
+/// more can keep several sets or use `SYS_POLL`.
+const NATIVE_POLLSET_SETS: usize = 4;
+/// `SYS_POLL` accepts at most 1024 descriptors (unchanged from M1).
+const NATIVE_POLL_MAX: usize = 1024;
+
 const EINVAL: i64 = -1;
 const ENOMEM: i64 = -2;
 const ENOENT: i64 = -3;
@@ -407,7 +423,14 @@ unsafe fn dispatch_raw(
             }
             SYS_WRITE => sys_write(a as i32, b, c as usize),
             SYS_READ => sys_read(a as i32, b, c as usize),
-            SYS_GETPID => sched::current_pid() as i64,
+            SYS_GETPID => {
+                // Time/identity calls are the natural refresh points; a
+                // hot read/write/poll path does not pay the check.  A task
+                // that never calls one is covered by the ring-3 cap
+                // fallback in userlib (one clock trap per window).
+                user::vdso_tick();
+                sched::current_pid() as i64
+            }
             SYS_YIELD => {
                 sched::yield_now();
                 0
@@ -416,7 +439,10 @@ unsafe fn dispatch_raw(
                 sched::sleep_ms(a);
                 0
             }
-            SYS_UPTIME => crate::pit::uptime_ms() as i64,
+            SYS_UPTIME => {
+                user::vdso_tick();
+                crate::pit::uptime_ms() as i64
+            }
             SYS_BRK => sys_brk(a),
             // path in rdi, length in rsi (docs/SYSCALL_ABI.md).  A few old
             // native probes still issue the pre-fix order (0, path, length);
@@ -424,8 +450,14 @@ unsafe fn dispatch_raw(
             // current userlib and the legacy raw call reach the same VFS code.
             SYS_OPEN => sys_open_compat(a, b, c),
             SYS_CLOSE => sys_close(a as i32),
-            SYS_TICKS => crate::pit::tsc() as i64,
-            SYS_GETPPID => (*sched::current()).parent as i64,
+            SYS_TICKS => {
+                user::vdso_tick();
+                crate::pit::tsc() as i64
+            }
+            SYS_GETPPID => {
+                user::vdso_tick();
+                (*sched::current()).parent as i64
+            }
             SYS_UNAME => sys_uname(a, b as usize),
             SYS_KILL => {
                 // A native signal number (0..=64) selects POSIX kill
@@ -498,6 +530,9 @@ unsafe fn dispatch_raw(
             SYS_CLOCK_GETTIME => sys_clock_gettime(a, b),
             SYS_READV => sys_readv(a as i32, b, c as usize),
             SYS_WRITEV => sys_writev(a as i32, b, c as usize),
+            SYS_POLLSET_REGISTER => sys_pollset_register(a, b as usize, c),
+            SYS_POLLSET_WAIT => sys_pollset_wait(a, b, c as usize, d as i64),
+            SYS_POLLSET_FREE => sys_pollset_free(a),
             SYS_SIGACTION => {
                 let pml4 = (*sched::current()).pml4;
                 crate::native_sig::sigaction(a, b, c, pml4)
@@ -1463,7 +1498,12 @@ unsafe fn sys_close(fd: i32) -> i64 {
         return if (0..=2).contains(&fd) { 0 } else { EBADF };
     }
     match sched::fdtable::close(table, fd) {
-        Ok(()) => 0,
+        Ok(()) => {
+            // A registered poll set pins the description; closing the
+            // descriptor must make the entry report POLLNVAL and drop the pin.
+            native_pollset_invalidate((*sched::current()).pml4, fd);
+            0
+        }
         Err(e) => fd_err(e),
     }
 }
@@ -1806,7 +1846,14 @@ unsafe fn sys_dup2(oldfd: i32, newfd: i32) -> i64 {
         return ENOMEM;
     }
     match sched::fdtable::dup_to(table, oldfd, newfd, false, false) {
-        Ok(fd) => fd as i64,
+        Ok(fd) => {
+            if oldfd != newfd {
+                // `dup2` replaces the target descriptor, so a registration
+                // that named it is stale (the same rule as `close`).
+                native_pollset_invalidate((*sched::current()).pml4, newfd);
+            }
+            fd as i64
+        }
         Err(e) => fd_err(e),
     }
 }
@@ -2047,17 +2094,24 @@ unsafe fn sys_clock_gettime(clockid: u64, ts_ptr: u64) -> i64 {
     if ts_ptr == 0 {
         return EFAULT;
     }
-    // Keep the syscall's resolution identical to the Linux ABI's
-    // clock_gettime: both derive from the PIT millisecond counter.  The
-    // native vDSO v2 is the high-resolution/ring-3 path.
-    let ms = match clockid {
-        0 => crate::rtc::unix_ms(),
-        1 => crate::pit::uptime_ms(),
-        _ => return EINVAL,
+    if clockid > 1 {
+        return EINVAL;
+    }
+    // A native task has a v3 vDSO page; read the same anchor and TSC delta
+    // that ring-3 code uses, so `SYS_CLOCK_GETTIME` and `clock_*_ns()` agree
+    // and both have sub-millisecond resolution.  The raw PIT/RTC value is the
+    // fallback for a task whose page is not published yet (or a kernel
+    // caller), matching the pre-M2 behaviour.
+    let ns = match user::vdso_clock_ns(clockid) {
+        Some(ns) => ns,
+        None => match clockid {
+            0 => crate::rtc::unix_ms().saturating_mul(1_000_000),
+            _ => crate::pit::uptime_ms().saturating_mul(1_000_000),
+        },
     };
     let mut ts = [0u8; 16];
-    ts[0..8].copy_from_slice(&((ms / 1000) as i64).to_le_bytes());
-    ts[8..16].copy_from_slice(&(((ms % 1000) * 1_000_000) as i64).to_le_bytes());
+    ts[0..8].copy_from_slice(&((ns / 1_000_000_000) as i64).to_le_bytes());
+    ts[8..16].copy_from_slice(&((ns % 1_000_000_000) as i64).to_le_bytes());
     let pml4 = (*sched::current()).pml4;
     if user::copy_to_user(pml4, ts_ptr, &ts).is_err() {
         return EFAULT;
@@ -4126,6 +4180,44 @@ unsafe fn native_unmap_range(pml4: u64, start: u64, end: u64) {
     }
 }
 
+/// Translate one descriptor's readiness into the requested `revents` bits.
+#[inline]
+fn poll_revents(events: u16, r: (bool, bool, bool)) -> u16 {
+    let (readable, writable, hup) = r;
+    let mut rev = 0u16;
+    if readable && events & POLLIN != 0 {
+        rev |= POLLIN;
+    }
+    if writable && events & POLLOUT != 0 {
+        rev |= POLLOUT;
+    }
+    if hup {
+        rev |= POLLHUP;
+    }
+    rev
+}
+
+#[inline]
+unsafe fn poll_fd_revents(table: *mut sched::fdtable::FdTable, fd: i32, events: u16) -> u16 {
+    if fd < 0 {
+        return 0;
+    }
+    let open = sched::fdtable::acquire(table, fd);
+    if open.is_null() {
+        return POLLNVAL;
+    }
+    let r = sched::fdtable::open_readiness(open).unwrap_or((false, false, false));
+    sched::fdtable::open_put(open);
+    poll_revents(events, r)
+}
+
+/// `poll(pollfd*, nfds, timeout_ms)`.
+///
+/// The whole descriptor array is copied in once and the `revents` array is
+/// copied out once, in 64-entry chunks.  M1 walked the user page tables twice
+/// per descriptor on every blocking iteration; a poll with N descriptors now
+/// pays O(N/64) user copies instead of O(N) and does not re-read the array
+/// when it wakes.  This matches Linux's snapshot-at-entry semantics.
 unsafe fn sys_poll(fds_ptr: u64, nfds: usize, timeout_ms: i64) -> i64 {
     const MAX_NFDS: usize = 1024;
     /// One user copy in/out per 64 `pollfd` entries instead of two copies per
@@ -4201,5 +4293,295 @@ unsafe fn sys_poll(fds_ptr: u64, nfds: usize, timeout_ms: i64) -> i64 {
         }
         // Yield to the scheduler: a blocking poll must never spin the BSP.
         sched::sleep_ms(2);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registered poll sets (native ABI M2)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct PollSet {
+    used: bool,
+    pml4: u64,
+    token: u32,
+    n: u32,
+    fds: [i32; NATIVE_POLLSET_FDS],
+    events: [u16; NATIVE_POLLSET_FDS],
+    /// Pinned open-file description per entry (registration holds a reference
+    /// until the entry is invalidated or the set is freed).  `null` once the
+    /// entry is stale.
+    opens: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_FDS],
+    /// Set when the registered descriptor was closed or replaced.  A stale
+    /// entry reports `POLLNVAL` and never follows a reopened descriptor.
+    stale: [bool; NATIVE_POLLSET_FDS],
+}
+
+const EMPTY_POLLSET: PollSet = PollSet {
+    used: false,
+    pml4: 0,
+    token: 0,
+    n: 0,
+    fds: [0; NATIVE_POLLSET_FDS],
+    events: [0; NATIVE_POLLSET_FDS],
+    opens: [core::ptr::null_mut(); NATIVE_POLLSET_FDS],
+    stale: [false; NATIVE_POLLSET_FDS],
+};
+
+struct PollSetTable {
+    sets: [PollSet; NATIVE_POLLSET_SETS],
+    next_token: u32,
+}
+
+static POLLSET_LOCK: crate::sync::IrqSpinLock = crate::sync::IrqSpinLock::new();
+static mut POLLSET_TABLE: PollSetTable = PollSetTable {
+    sets: [EMPTY_POLLSET; NATIVE_POLLSET_SETS],
+    next_token: 1,
+};
+
+#[inline]
+unsafe fn pollset_table() -> &'static mut PollSetTable {
+    &mut *core::ptr::addr_of_mut!(POLLSET_TABLE)
+}
+
+/// Resolve a user handle to a live set owned by `pml4`.  The handle carries a
+/// 24-bit generation token, so a stale handle from a previous registration is
+/// rejected instead of aliasing a reused slot.  Ownership is the address
+/// space: a handle is not usable by a spawned child and dies with `exec`.
+#[inline]
+fn pollset_lookup(t: &PollSetTable, handle: u64, pml4: u64) -> Option<usize> {
+    if handle > u32::MAX as u64 {
+        return None;
+    }
+    let h = handle as u32;
+    let slot = (h & 0xff) as usize;
+    if slot == 0 || slot > NATIVE_POLLSET_SETS {
+        return None;
+    }
+    let s = &t.sets[slot - 1];
+    if !s.used || s.token != (h >> 8) || s.pml4 != pml4 {
+        return None;
+    }
+    Some(slot - 1)
+}
+
+unsafe fn sys_pollset_register(ptr: u64, count: usize, flags: u64) -> i64 {
+    if flags != 0 || count == 0 || count > NATIVE_POLLSET_FDS || ptr == 0 {
+        return EINVAL;
+    }
+    let pml4 = (*sched::current()).pml4;
+    let mut raw = [0u8; NATIVE_POLLSET_FDS * 8];
+    if user::read_user(pml4, ptr, &mut raw[..count * 8]).is_err() {
+        return EFAULT;
+    }
+    let table = sched::peek_fdtable(sched::current());
+    let mut fds = [0i32; NATIVE_POLLSET_FDS];
+    let mut events = [0u16; NATIVE_POLLSET_FDS];
+    let mut opens: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_FDS] =
+        [core::ptr::null_mut(); NATIVE_POLLSET_FDS];
+    let stale = [false; NATIVE_POLLSET_FDS];
+    for i in 0..count {
+        let off = i * 8;
+        let fd = i32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        let ev = u16::from_le_bytes([raw[off + 4], raw[off + 5]]);
+        if fd < 0 {
+            for p in &opens[..i] {
+                sched::fdtable::open_put(*p);
+            }
+            return EBADF;
+        }
+        // `acquire` takes the reference registration keeps: resolving the
+        // descriptor once here is the point of the API, and the pinned
+        // description is what later waits evaluate.  A close/replace of the
+        // descriptor invalidates the entry (see `native_pollset_invalidate`).
+        let open = sched::fdtable::acquire(table, fd);
+        if open.is_null() {
+            for p in &opens[..i] {
+                sched::fdtable::open_put(*p);
+            }
+            return EBADF;
+        }
+        opens[i] = open;
+        fds[i] = fd;
+        events[i] = ev;
+    }
+    let _g = POLLSET_LOCK.lock();
+    let t = pollset_table();
+    let Some(slot) = (0..NATIVE_POLLSET_SETS).find(|&i| !t.sets[i].used) else {
+        drop(_g);
+        for p in &opens[..count] {
+            sched::fdtable::open_put(*p);
+        }
+        return ENOMEM;
+    };
+    let token = t.next_token.max(1);
+    t.next_token = token.wrapping_add(1).max(1);
+    let s = &mut t.sets[slot];
+    s.used = true;
+    s.pml4 = pml4;
+    s.token = token;
+    s.n = count as u32;
+    s.fds = fds;
+    s.events = events;
+    s.opens = opens;
+    s.stale = stale;
+    (((token << 8) | (slot as u32 + 1)) as i64)
+}
+
+unsafe fn sys_pollset_wait(handle: u64, rev_ptr: u64, count: usize, timeout_ms: i64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let mut events = [0u16; NATIVE_POLLSET_FDS];
+    let mut opens: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_FDS] =
+        [core::ptr::null_mut(); NATIVE_POLLSET_FDS];
+    let mut stale = [false; NATIVE_POLLSET_FDS];
+    let n;
+    {
+        let _g = POLLSET_LOCK.lock();
+        let t = pollset_table();
+        let Some(slot) = pollset_lookup(t, handle, pml4) else {
+            return EINVAL;
+        };
+        let s = &t.sets[slot];
+        n = s.n as usize;
+        events[..n].copy_from_slice(&s.events[..n]);
+        // The set owns a reference to every live entry, so these pointers
+        // stay valid after the lock is dropped.  Native address spaces have
+        // no second thread that could free the set concurrently.
+        opens[..n].copy_from_slice(&s.opens[..n]);
+        stale[..n].copy_from_slice(&s.stale[..n]);
+    }
+    if count < n || (n > 0 && rev_ptr == 0) {
+        return EINVAL;
+    }
+    let now = crate::pit::ticks();
+    let deadline = if timeout_ms < 0 {
+        now.saturating_add(60_000)
+    } else {
+        now.saturating_add((timeout_ms as u64).min(60_000))
+    };
+    let nonblocking = timeout_ms == 0;
+    let mut revents = [0u16; NATIVE_POLLSET_FDS];
+    loop {
+        let mut ready = 0i64;
+        for i in 0..n {
+            revents[i] = if stale[i] || opens[i].is_null() {
+                // Closed or replaced after registration: the registered
+                // descriptor no longer names the pinned description.
+                POLLNVAL
+            } else {
+                let r = sched::fdtable::open_readiness(opens[i])
+                    .unwrap_or((false, false, false));
+                poll_revents(events[i], r)
+            };
+            if revents[i] != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 || nonblocking || crate::pit::ticks() >= deadline {
+            let mut out = [0u8; NATIVE_POLLSET_FDS * 2];
+            for i in 0..n {
+                out[i * 2..i * 2 + 2].copy_from_slice(&revents[i].to_le_bytes());
+            }
+            if user::copy_to_user(pml4, rev_ptr, &out[..n * 2]).is_err() {
+                return EFAULT;
+            }
+            return ready;
+        }
+        sched::sleep_ms(2);
+    }
+}
+
+/// Release the pins a set holds and clear it.  Caller holds `POLLSET_LOCK`.
+/// The returned pointers must be `open_put` after the lock is dropped.
+unsafe fn pollset_take_pins(s: &mut PollSet) -> [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_FDS] {
+    let mut out = [core::ptr::null_mut(); NATIVE_POLLSET_FDS];
+    for i in 0..NATIVE_POLLSET_FDS {
+        out[i] = s.opens[i];
+        s.opens[i] = core::ptr::null_mut();
+    }
+    *s = EMPTY_POLLSET;
+    out
+}
+
+unsafe fn sys_pollset_free(handle: u64) -> i64 {
+    let pml4 = (*sched::current()).pml4;
+    let pins;
+    {
+        let _g = POLLSET_LOCK.lock();
+        let t = pollset_table();
+        match pollset_lookup(t, handle, pml4) {
+            Some(slot) => pins = pollset_take_pins(&mut t.sets[slot]),
+            None => return EINVAL,
+        }
+    }
+    for p in &pins {
+        sched::fdtable::open_put(*p);
+    }
+    0
+}
+
+/// Invalidate every registered entry that names `fd` in `pml4`'s sets.
+///
+/// Called from native `close` and from the replacement half of `dup2`, the
+/// only operations that can remove or replace a descriptor in a native
+/// address space (`exec`/exit destroy the whole address space instead).  A
+/// later wait reports `POLLNVAL` for the entry and never follows a reopened
+/// descriptor that reused the number.  The pin is dropped here, so a closed
+/// registered descriptor releases its pipe/socket/file promptly.
+pub fn native_pollset_invalidate(pml4: u64, fd: i32) {
+    let mut pins: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS] =
+        [core::ptr::null_mut(); NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS];
+    let mut npins = 0usize;
+    unsafe {
+        {
+            let _g = POLLSET_LOCK.lock();
+            let t = pollset_table();
+            for s in t.sets.iter_mut() {
+                if !s.used || s.pml4 != pml4 {
+                    continue;
+                }
+                let n = (s.n as usize).min(NATIVE_POLLSET_FDS);
+                for i in 0..n {
+                    if !s.stale[i] && s.fds[i] == fd && !s.opens[i].is_null() {
+                        pins[npins] = s.opens[i];
+                        npins += 1;
+                        s.opens[i] = core::ptr::null_mut();
+                        s.stale[i] = true;
+                    }
+                }
+            }
+        }
+        for p in &pins[..npins] {
+            sched::fdtable::open_put(*p);
+        }
+    }
+}
+
+/// Drop every registered poll set owned by an address space.  Called from
+/// `user::destroy_address_space`, which covers both task exit and `exec`
+/// (the old address space is destroyed after the new image is installed).
+pub fn native_pollset_release_space(pml4: u64) {
+    let mut pins: [*mut sched::fdtable::OpenFile; NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS] =
+        [core::ptr::null_mut(); NATIVE_POLLSET_SETS * NATIVE_POLLSET_FDS];
+    let mut npins = 0usize;
+    unsafe {
+        {
+            let _g = POLLSET_LOCK.lock();
+            let t = pollset_table();
+            for i in 0..NATIVE_POLLSET_SETS {
+                if t.sets[i].used && t.sets[i].pml4 == pml4 {
+                    let p = pollset_take_pins(&mut t.sets[i]);
+                    for x in p {
+                        if !x.is_null() {
+                            pins[npins] = x;
+                            npins += 1;
+                        }
+                    }
+                }
+            }
+        }
+        for p in &pins[..npins] {
+            sched::fdtable::open_put(*p);
+        }
     }
 }

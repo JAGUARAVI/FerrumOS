@@ -1,0 +1,288 @@
+{
+  "tag": "m2-final4",
+  "baseline": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 50000,
+        "total": 2782840,
+        "cpo100": 5565
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 50000,
+        "total": 194524212,
+        "cpo100": 389048
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 399198960,
+        "cpo100": 1995994
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 18894178,
+        "cpo100": 94470
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 142340940,
+        "cpo100": 711704
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 2203274626,
+        "cpo100": 44065492
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 2007475714,
+        "cpo100": 40149514
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 1972283564,
+        "cpo100": 39445671
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 2556494302,
+        "cpo100": 51129886
+      },
+      "NATIVE/write8_memfd": {
+        "n": 1,
+        "total": 26716,
+        "cpo100": 2671600
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 1,
+        "total": 15288,
+        "cpo100": 1528800
+      },
+      "NATIVE/read8_memfd": {
+        "n": 1,
+        "total": 29780,
+        "cpo100": 2978000
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 1,
+        "total": 18998,
+        "cpo100": 1899800
+      },
+      "NATIVE/poll16_empty": {
+        "n": 1,
+        "total": 17076,
+        "cpo100": 1707600
+      },
+      "NATIVE/regpoll16_empty": {
+        "n": 1,
+        "total": 17116,
+        "cpo100": 1711600
+      },
+      "NATIVE/poll64_cheap": {
+        "n": 1,
+        "total": 55302,
+        "cpo100": 5530200
+      },
+      "NATIVE/regpoll64_cheap": {
+        "n": 1,
+        "total": 55052,
+        "cpo100": 5505200
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "vdso_v3_seq_even": true,
+      "vdso_v3_rate": true,
+      "vdso_v3_extrap_cap": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_vdso_submillisecond": true,
+      "clock_vdso_extrapolates": true,
+      "clock_vdso_trap_agreement": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true,
+      "pollset_empty": true,
+      "pollset_ready": true,
+      "pollset_writable": true,
+      "pollset_closed_fd": true,
+      "pollset_reuse_nval": true,
+      "pollset_matches_poll": true,
+      "pollset_close_releases": true,
+      "pollset_free_releases": true,
+      "pollset_bad_handle": true,
+      "pollset_short_out": true,
+      "pollset_free": true,
+      "pollset_after_free": true,
+      "pollset_double_free": true,
+      "pollset_too_many": true,
+      "pollset_bad_fd": true,
+      "pollset_zero": true,
+      "pollset_bad_flags": true,
+      "pollset_set_limit": true,
+      "regpoll_spawn_child_exit": true,
+      "regpoll_spawn_parent_kept": true,
+      "regpoll_exec_cleared": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "vdso_v3": 0,
+      "clock": 1,
+      "iovec": 1,
+      "pollset": 0
+    }
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 50000,
+        "total": 2484860,
+        "cpo100": 4969
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 50000,
+        "total": 33790522,
+        "cpo100": 67581
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 202574696,
+        "cpo100": 1012873
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 6640084,
+        "cpo100": 33200
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 373647052,
+        "cpo100": 1868235
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 1779347502,
+        "cpo100": 35586950
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 1644402464,
+        "cpo100": 32888049
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 2167093404,
+        "cpo100": 43341868
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 1994760536,
+        "cpo100": 39895210
+      },
+      "NATIVE/write8_memfd": {
+        "n": 1,
+        "total": 26474,
+        "cpo100": 2647400
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 1,
+        "total": 14242,
+        "cpo100": 1424200
+      },
+      "NATIVE/read8_memfd": {
+        "n": 1,
+        "total": 31084,
+        "cpo100": 3108400
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 1,
+        "total": 18640,
+        "cpo100": 1864000
+      },
+      "NATIVE/poll16_empty": {
+        "n": 1,
+        "total": 18890,
+        "cpo100": 1889000
+      },
+      "NATIVE/regpoll16_empty": {
+        "n": 1,
+        "total": 12228,
+        "cpo100": 1222800
+      },
+      "NATIVE/poll64_cheap": {
+        "n": 1,
+        "total": 42298,
+        "cpo100": 4229800
+      },
+      "NATIVE/regpoll64_cheap": {
+        "n": 1,
+        "total": 22934,
+        "cpo100": 2293400
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "vdso_v3_seq_even": true,
+      "vdso_v3_rate": true,
+      "vdso_v3_extrap_cap": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_vdso_submillisecond": true,
+      "clock_vdso_extrapolates": true,
+      "clock_vdso_trap_agreement": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true,
+      "pollset_empty": true,
+      "pollset_ready": true,
+      "pollset_writable": true,
+      "pollset_closed_fd": true,
+      "pollset_reuse_nval": true,
+      "pollset_matches_poll": true,
+      "pollset_close_releases": true,
+      "pollset_free_releases": true,
+      "pollset_bad_handle": true,
+      "pollset_short_out": true,
+      "pollset_set_limit": true,
+      "pollset_free": true,
+      "pollset_after_free": true,
+      "pollset_double_free": true,
+      "pollset_too_many": true,
+      "pollset_bad_fd": true,
+      "pollset_zero": true,
+      "pollset_bad_flags": true,
+      "regpoll_spawn_isolated": true,
+      "regpoll_spawn_child_exit": true,
+      "regpoll_spawn_parent_kept": true,
+      "regpoll_exec_cleared": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "vdso_v3": 1,
+      "clock": 1,
+      "iovec": 1,
+      "pollset": 1
+    }
+  }
+}

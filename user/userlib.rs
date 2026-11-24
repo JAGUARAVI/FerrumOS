@@ -49,9 +49,14 @@ pub const USER_BASE: u64 = 0x0000_0100_0000_0000;
 /// anonymous mmap window and below the hard user limit.
 pub const USER_VDSO_BASE: usize = USER_BASE as usize + 0x03FF_F000;
 pub const VDSO_MAGIC_V1: u64 = 0x0000_0001_4653_5246; // "FRSF", v1
-pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0002_4653_5246; // "FRSF", v2
+pub const VDSO_MAGIC_V2: u64 = 0x0000_0002_4653_5246; // "FRSF", v2
+pub const VDSO_MAGIC_VERSION: u64 = 0x0000_0003_4653_5246; // "FRSF", v3
 
 /// `repr(C)` mirror of `kernel/src/user.rs::Vdso`.
+///
+/// Version 3 appends a TSC-extrapolated clock to the version-2 layout, so a
+/// v2 binary keeps reading the same offsets.  `seq` is a seqlock: the kernel
+/// stores an odd value while a refresh is in progress.
 #[repr(C)]
 pub struct NativeVdso {
     pub magic_version: u64,
@@ -65,7 +70,14 @@ pub struct NativeVdso {
     pub tsc_at_update: u64,
     pub mono_ns_at_update: u64,
     pub real_ns_at_update: u64,
-    pub _reserved: [u64; 6],
+    pub pit_ns_at_update: u64,
+    pub ns_per_tsc_q32: u64,
+    pub slew_q32: u64,
+    pub slew_ppm: i64,
+    pub extrap_max_ns: u64,
+    pub lead_max_ns: u64,
+    pub seq: u64,
+    pub _reserved: [u64; 4],
 }
 
 #[inline(always)]
@@ -77,7 +89,7 @@ fn vdso_ptr() -> *const NativeVdso {
 fn vdso_present() -> bool {
     unsafe {
         let m = core::ptr::read_volatile(core::ptr::addr_of!((*vdso_ptr()).magic_version));
-        m == VDSO_MAGIC_VERSION || m == VDSO_MAGIC_V1
+        m == VDSO_MAGIC_VERSION || m == VDSO_MAGIC_V2 || m == VDSO_MAGIC_V1
     }
 }
 
@@ -90,6 +102,57 @@ fn rdtsc_now() -> u64 {
              options(nostack, preserves_flags));
     }
     ((hi as u64) << 32) | lo as u64
+}
+
+#[inline(always)]
+fn mul_q32(value: u64, q32: u64) -> u64 {
+    ((value as u128 * q32 as u128) >> 32) as u64
+}
+
+/// Ring-3 extrapolation of a v3 vDSO clock.  Returns `None` when the page is
+/// not version 3, a refresh could not be read consistently, or the TSC delta
+/// has reached the published extrapolation cap.  The last case is deliberate:
+/// a task that makes no syscall for the whole cap window takes one
+/// `SYS_CLOCK_GETTIME` trap, which re-anchors the page, instead of reading a
+/// frozen clock forever.
+#[inline(always)]
+fn vdso_clock(clockid: usize) -> Option<u64> {
+    let p = vdso_ptr();
+    unsafe {
+        if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version)) != VDSO_MAGIC_VERSION
+        {
+            return None;
+        }
+        for _ in 0..4 {
+            let s1 = core::ptr::read_volatile(core::ptr::addr_of!((*p).seq));
+            if s1 & 1 != 0 {
+                continue;
+            }
+            let anchor = if clockid == CLOCK_REALTIME {
+                core::ptr::read_volatile(core::ptr::addr_of!((*p).real_ns_at_update))
+            } else {
+                core::ptr::read_volatile(core::ptr::addr_of!((*p).mono_ns_at_update))
+            };
+            let tsc0 = core::ptr::read_volatile(core::ptr::addr_of!((*p).tsc_at_update));
+            let rate = core::ptr::read_volatile(core::ptr::addr_of!((*p).ns_per_tsc_q32));
+            let slew = core::ptr::read_volatile(core::ptr::addr_of!((*p).slew_q32));
+            let cap = core::ptr::read_volatile(core::ptr::addr_of!((*p).extrap_max_ns));
+            let s2 = core::ptr::read_volatile(core::ptr::addr_of!((*p).seq));
+            if s1 != s2 {
+                continue;
+            }
+            if cap == 0 || rate == 0 {
+                return None;
+            }
+            let dt = rdtsc_now().wrapping_sub(tsc0);
+            let ns = mul_q32(mul_q32(dt, rate), slew);
+            if ns >= cap {
+                return None;
+            }
+            return Some(anchor.saturating_add(ns));
+        }
+        None
+    }
 }
 
 /// Convert a TSC delta to nanoseconds with a quotient/remainder split, so no
@@ -399,7 +462,7 @@ pub fn uptime() -> u64 {
     let p = vdso_ptr();
     unsafe {
         let magic = core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version));
-        if magic == VDSO_MAGIC_VERSION {
+        if magic == VDSO_MAGIC_VERSION || magic == VDSO_MAGIC_V2 {
             clock_monotonic_ns() / 1_000_000
         } else if magic == VDSO_MAGIC_V1 {
             core::ptr::read_volatile(core::ptr::addr_of!((*p).uptime_ms))
@@ -415,15 +478,25 @@ pub fn uptime() -> u64 {
 }
 
 /// Monotonic nanoseconds since boot, read entirely in ring 3 from the vDSO.
-/// The kernel refreshes the PIT-derived value on every context switch, so a
-/// reader gets the same time base as `SYS_CLOCK_GETTIME` without a trap.
-/// Falls back to `SYS_TICKS` plus the published TSC frequency on a kernel
-/// without the v2 page.
+///
+/// Version 3 returns `anchor + dt_tsc * rate * slew`: the anchor is
+/// re-derived from the PIT at every context switch and native time/identity
+/// syscall, and the TSC delta supplies sub-millisecond resolution between
+/// refreshes.
+/// The kernel's `SYS_CLOCK_GETTIME` uses the same page and formula, so the
+/// two paths agree.  If a ring-3-only loop exhausts the published
+/// extrapolation window, this takes one trap (which re-anchors the page)
+/// rather than returning a frozen value.  Version 2 kernels return their
+/// PIT snapshot; a kernel without a vDSO falls back to `SYS_TICKS` plus the
+/// published TSC frequency.
 pub fn clock_monotonic_ns() -> u64 {
+    if let Some(ns) = vdso_clock(CLOCK_MONOTONIC) {
+        return ns;
+    }
     let p = vdso_ptr();
     unsafe {
         if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_VERSION
+            == VDSO_MAGIC_V2
         {
             return core::ptr::read_volatile(core::ptr::addr_of!((*p).mono_ns_at_update));
         }
@@ -432,14 +505,18 @@ pub fn clock_monotonic_ns() -> u64 {
     }
 }
 
-/// Wall-clock nanoseconds since the Unix epoch.  The vDSO publishes the
-/// RTC-backed PIT/RTC pair; `SYS_CLOCK_GETTIME(CLOCK_REALTIME)` is the
-/// fallback on kernels without v2.
+/// Wall-clock nanoseconds since the Unix epoch.  The v3 page publishes an
+/// RTC-anchored value extrapolated by the same TSC delta as the monotonic
+/// clock; `SYS_CLOCK_GETTIME(CLOCK_REALTIME)` is the fallback on kernels
+/// without a v2/v3 page.
 pub fn clock_realtime_ns() -> u64 {
+    if let Some(ns) = vdso_clock(CLOCK_REALTIME) {
+        return ns;
+    }
     let p = vdso_ptr();
     unsafe {
         if core::ptr::read_volatile(core::ptr::addr_of!((*p).magic_version))
-            == VDSO_MAGIC_VERSION
+            == VDSO_MAGIC_V2
         {
             return core::ptr::read_volatile(core::ptr::addr_of!((*p).real_ns_at_update));
         }
@@ -2149,6 +2226,15 @@ pub const SYS_CLOCK_GETTIME: usize = 77;
 pub const SYS_READV: usize = 78;
 /// `writev(fd, struct Iovec*, count)`; added in native ABI M1.
 pub const SYS_WRITEV: usize = 79;
+/// `pollset_register(pollfd*, count, flags)`; native ABI M2.
+pub const SYS_POLLSET_REGISTER: usize = 80;
+/// `pollset_wait(handle, u16 *revents, count, timeout_ms)`; native ABI M2.
+pub const SYS_POLLSET_WAIT: usize = 81;
+/// `pollset_free(handle)`; native ABI M2.
+pub const SYS_POLLSET_FREE: usize = 82;
+
+/// Maximum descriptors in one registered poll set.
+pub const POLLSET_MAX_FDS: usize = 64;
 
 pub const CLOCK_REALTIME: usize = 0;
 pub const CLOCK_MONOTONIC: usize = 1;
@@ -2382,6 +2468,8 @@ pub fn mmap_fd(fd: usize, len: usize, prot: u32, flags: u32, offset: u64) -> isi
 }
 
 /// `poll(fds, nfds, timeout_ms)`; a negative timeout is capped at 60 s.
+/// The kernel snapshots the array once, so a blocking call does not re-read
+/// user memory on every wakeup.
 pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> isize {
     unsafe {
         syscall3(
@@ -2391,4 +2479,36 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i64) -> isize {
             timeout_ms as usize,
         )
     }
+}
+
+/// Register up to [`POLLSET_MAX_FDS`] descriptors for repeated polling.
+/// Returns a non-negative per-process handle, or a negative errno
+/// (`EINVAL` for a malformed/oversized array, `ENOMEM` when all native
+/// registration slots are in use).  The set is owned by the calling address
+/// space: `exec` and task exit destroy it, and a spawned child does not
+/// inherit it.
+pub fn pollset_register(fds: &[PollFd]) -> isize {
+    unsafe { syscall3(SYS_POLLSET_REGISTER, fds.as_ptr() as usize, fds.len(), 0) }
+}
+
+/// Wait on a registered set.  `revents[i]` receives the readiness of the
+/// `i`-th registered descriptor; a descriptor that has been closed since
+/// registration reports `POLLNVAL`.  Returns the number of ready entries, 0
+/// on timeout, or a negative errno.  The kernel snapshots the descriptor
+/// numbers at registration time, so this call copies only the output array.
+pub fn pollset_wait(handle: usize, revents: &mut [u16], timeout_ms: i64) -> isize {
+    unsafe {
+        syscall4(
+            SYS_POLLSET_WAIT,
+            handle,
+            revents.as_mut_ptr() as usize,
+            revents.len(),
+            timeout_ms as usize,
+        )
+    }
+}
+
+/// Release a registered set.  Returns 0 or `EINVAL` for an unknown handle.
+pub fn pollset_free(handle: usize) -> isize {
+    unsafe { syscall1(SYS_POLLSET_FREE, handle) }
 }

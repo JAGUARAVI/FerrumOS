@@ -1,0 +1,138 @@
+{
+  "tag": "m2-gate",
+  "baseline": {
+    "rows": {},
+    "checks": {},
+    "features": {}
+  },
+  "candidate": {
+    "rows": {
+      "NATIVE/getpid_uid_gid": {
+        "n": 50000,
+        "total": 3713946,
+        "cpo100": 7427
+      },
+      "NATIVE/clock_mono_vdso": {
+        "n": 50000,
+        "total": 44565722,
+        "cpo100": 89131
+      },
+      "NATIVE/clock_mono_trap": {
+        "n": 20000,
+        "total": 146645312,
+        "cpo100": 733226
+      },
+      "NATIVE/clock_real_vdso": {
+        "n": 20000,
+        "total": 16870316,
+        "cpo100": 84351
+      },
+      "NATIVE/clock_real_trap": {
+        "n": 20000,
+        "total": 144055902,
+        "cpo100": 720279
+      },
+      "NATIVE/write4_pipe": {
+        "n": 5000,
+        "total": 667352266,
+        "cpo100": 13347045
+      },
+      "NATIVE/writev4_pipe": {
+        "n": 5000,
+        "total": 567886876,
+        "cpo100": 11357737
+      },
+      "NATIVE/read4_pipe": {
+        "n": 5000,
+        "total": 1106841888,
+        "cpo100": 22136837
+      },
+      "NATIVE/readv4_pipe": {
+        "n": 5000,
+        "total": 1079346320,
+        "cpo100": 21586926
+      },
+      "NATIVE/write8_memfd": {
+        "n": 5000,
+        "total": 542358472,
+        "cpo100": 10847169
+      },
+      "NATIVE/writev8_memfd": {
+        "n": 5000,
+        "total": 339333990,
+        "cpo100": 6786679
+      },
+      "NATIVE/read8_memfd": {
+        "n": 5000,
+        "total": 345881484,
+        "cpo100": 6917629
+      },
+      "NATIVE/readv8_memfd": {
+        "n": 5000,
+        "total": 237992986,
+        "cpo100": 4759859
+      },
+      "NATIVE/poll16_empty": {
+        "n": 2000,
+        "total": 86719042,
+        "cpo100": 4335952
+      },
+      "NATIVE/regpoll16_empty": {
+        "n": 2000,
+        "total": 54453220,
+        "cpo100": 2722661
+      }
+    },
+    "checks": {
+      "vdso_pid": true,
+      "vdso_uid_gid": true,
+      "vdso_tsc_hz": true,
+      "vdso_v3_seq_even": true,
+      "vdso_v3_rate": true,
+      "vdso_v3_extrap_cap": true,
+      "clock_mono_sane": true,
+      "clock_mono_vdso_not_ahead": true,
+      "clock_mono_vdso_lag_bound": true,
+      "clock_mono_ring3_nondecreasing": true,
+      "clock_vdso_submillisecond": true,
+      "clock_vdso_extrapolates": true,
+      "clock_vdso_trap_agreement": true,
+      "clock_real_vdso_not_ahead": true,
+      "clock_real_vdso_lag_bound": true,
+      "clock_real_post_2020": true,
+      "clock_bad_id": true,
+      "writev_roundtrip": true,
+      "readv_roundtrip": true,
+      "writev_bad_fd": true,
+      "writev_too_many": true,
+      "readv_too_many": true,
+      "writev_zero_len": true,
+      "pollset_empty": true,
+      "pollset_ready": true,
+      "pollset_writable": true,
+      "pollset_closed_fd": true,
+      "pollset_reuse_nval": true,
+      "pollset_matches_poll": true,
+      "pollset_close_releases": true,
+      "pollset_free_releases": true,
+      "pollset_bad_handle": true,
+      "pollset_short_out": true,
+      "pollset_free": true,
+      "pollset_after_free": true,
+      "pollset_double_free": true,
+      "pollset_too_many": true,
+      "pollset_bad_fd": true,
+      "regpoll_spawn_isolated": true,
+      "regpoll_spawn_child_exit": true,
+      "regpoll_spawn_parent_kept": true,
+      "regpoll_exec_cleared": true
+    },
+    "features": {
+      "vdso_v2": 1,
+      "vdso_v3": 1,
+      "clock": 1,
+      "iovec": 1,
+      "pollset": 1
+    }
+  }
+}
