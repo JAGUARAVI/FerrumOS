@@ -413,7 +413,12 @@ Interim isolated evidence (not merge evidence yet):
 - FFS2 commit stage4 (same workload): 64 commits **1,752 ms total**, `+meta=8`,
   one 1,177 ms host-load outlier, fsck clean.  Stage3 was 1,841 ms with max
   59 ms and slow=0.  The main baseline remains 20,564 ms / `+meta=145` /
-  slow=39.
+  slow=39.  The branch replaces the full derived-tree rebuild with incremental
+  path-copy of dirty checksum windows and changed free/refcount ranges.
+- Page-cache candidate design: runtime `CLAMP(usable_ram_pages / 8, 8192,
+  32768)` pages (32-128 MiB), hash slots sized for the maximum, and AIMD
+  readahead; the 1,024 MiB guest selected `capacity=32751`.  The 96 MiB file
+  then stayed resident with zero evictions.
 - IPv4-frag branch: `test-bios` 36/36 and `test-uefi` 36/36 **PASS**; its
   focused fragmentation/reassembly report has not been collected yet.
 
