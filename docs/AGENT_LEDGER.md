@@ -397,7 +397,8 @@ and a RAM-scaled page cache (`/tmp/ferrum-pagecache`, branch
 `pagecache-sizing`). None is merged; all must return focused + regression
 evidence.
 
-The compositor-snapping/clipboard branch (`desktop-snap-merge`) passed its
+The compositor-snapping/clipboard branch (`desktop-snap-merge`) is **merged**
+into main as `7ebdf5af` after its rerun. It passed its
 `test-desktop` rerun on the serial-drain/taskbar-retry harness
 (`DESKTOP: PASS`: palette/chrome, workspaces, launcher/About/cheatsheet,
 focus/raise, taskbar remap, drag, maximize, headless self-test). `test-wayland` was killed as a stuck harness after its QEMU disappeared under the earlier six-guest load (RC 143, not a protocol assertion); `test-wayland-native` **PASS** (compositor, real libwayland client, clipboard/DnD, subsurfaces, popups/positioner, viewporter, touch honesty, no-DRM fallback); `test-wayland-clipboard` was running. `test-wayland` must be rerun alone on a quiet host because its QEMU disappeared under the earlier load. GTK passed
