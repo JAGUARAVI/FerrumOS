@@ -7,10 +7,9 @@ include!("../userlib.rs");
 fn kind_name(kind: u8) -> &'static [u8] {
     match kind {
         0 => b"memfs",
-        1 => b"ferrumfs",
-        2 => b"fat32",
-        3 => b"ffs2",
-        4 => b"devtmpfs",
+        1 => b"fat32",
+        2 => b"ferrumfs2",
+        3 => b"devtmpfs",
         _ => b"unknown",
     }
 }

@@ -304,7 +304,7 @@ const ACL_PRESENT: u8 = 2;
 const ACL_BAD: u8 = 3;
 
 /// Load the cached access ACL for a node. Mounted FFS2 nodes fetch
-/// `system.posix_acl_access`; FFS1/FAT/memfs nodes have no ACL and fall back
+/// `system.posix_acl_access`; FAT/memfs/initrd nodes have no ACL and fall back
 /// to mode bits. A corrupt/unreadable ACL is reported as `Err(())` so a
 /// permission check fails closed instead of silently weakening to mode bits.
 ///

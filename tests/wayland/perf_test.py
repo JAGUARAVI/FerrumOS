@@ -32,7 +32,7 @@ BUILD = os.path.join(ROOT, "build")
 sys.path.insert(0, os.path.join(ROOT, "tests", "wayland"))
 import wayland_test as w  # noqa: E402
 
-FS_BASE = os.path.join(BUILD, "ferrumfs.img")
+FS_BASE = os.path.join(BUILD, "ffs2.img")
 KERNEL = os.path.join(BUILD, "kernel.bin")
 STAGE1 = os.path.join(BUILD, "stage1.bin")
 STAGE2 = os.path.join(BUILD, "stage2.bin")
@@ -54,7 +54,7 @@ def make_disk(work: str, compositor: str) -> str:
     for path in (FS_BASE, KERNEL, STAGE1, STAGE2, compositor, CLIENT):
         if not os.path.exists(path):
             raise Fail(f"missing build artifact {path}")
-    fs = os.path.join(work, "ferrumfs.img")
+    fs = os.path.join(work, "ffs2.img")
     shutil.copyfile(FS_BASE, fs)
     hostfs = w.build_hostfs()
     for src, dst in ((compositor, "/bin/wayland-native"), (CLIENT, "/bin/wlclient-native")):
