@@ -402,18 +402,23 @@ pub fn commit<D: BlockDevice>(dev: &mut D, state: &mut Writer) -> WResult<Commit
     COMMIT_TOTAL_MS.fetch_add(stats.latency_ms, Ordering::Relaxed);
     COMMIT_MAX_MS.fetch_max(stats.latency_ms, Ordering::Relaxed);
     if stats.latency_ms >= SLOW_COMMIT_MS {
-        // A commit this slow is a stall worth reporting, not routine chatter.
-        // Keep the counters above as the per-commit record.
-        SLOW_COMMIT_COUNT.fetch_add(1, Ordering::Relaxed);
-        crate::kprintln!(
-            "ffs2: slow commit gen={} seq={} +meta={} -freed={} free={} ms={}",
-            stats.generation,
-            stats.sequence,
-            stats.meta_allocated,
-            stats.freed_blocks,
-            stats.free_blocks,
-            stats.latency_ms
-        );
+        // A slow commit is a stall worth reporting, but a desktop workload
+        // (Firefox profile writes) can produce hundreds in a row.  Log the
+        // first few and then a bounded sample; the counters above remain the
+        // authoritative per-commit record and the `ffs2stat` surface.
+        let n = SLOW_COMMIT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 3 || n % 64 == 0 {
+            crate::kprintln!(
+                "ffs2: slow commit gen={} seq={} +meta={} -freed={} free={} ms={} n={}",
+                stats.generation,
+                stats.sequence,
+                stats.meta_allocated,
+                stats.freed_blocks,
+                stats.free_blocks,
+                stats.latency_ms,
+                n
+            );
+        }
     }
     Ok(stats)
 }
