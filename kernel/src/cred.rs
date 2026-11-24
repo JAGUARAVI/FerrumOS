@@ -112,6 +112,41 @@ pub unsafe fn commit(c: Cred) {
     // A kernel task created before ids were assigned has tgid 0 and would
     // otherwise not match itself.
     (*t).cred = c;
+    // Native processes keep a ProcessCred projection beside the POSIX `Cred`;
+    // an exec or setid must not leave `SYS_CRED GET` (or a session record)
+    // pointing at the old ids.
+    if (*t).abi == 0 {
+        sync_proc_ids(c);
+    }
+    // Publish uid/gid immediately; the context-switch path also refreshes the
+    // vDSO, but a setuid caller must not observe the old id after the call.
+    crate::user::vdso_refresh();
+}
+
+/// Update the attached native ProcessCred row (if any) from `c`.  The
+/// principal, session and authorities are deliberately untouched.
+unsafe fn sync_proc_ids(c: Cred) {
+    let t = sched::current();
+    if t.is_null() {
+        return;
+    }
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    for i in 0..PROC_SLOTS {
+        let p = &mut PROCS[i];
+        if p.used && p.tgid == tgid && p.group_gen == gen {
+            p.uid = c.uid;
+            p.euid = c.euid;
+            p.suid = c.suid;
+            p.gid = c.gid;
+            p.egid = c.egid;
+            p.sgid = c.sgid;
+            p.groups = c.groups;
+            p.ngroups = c.ngroups;
+            p.umask = c.umask;
+            p.cred_generation = next_generation(p.cred_generation);
+        }
+    }
 }
 
 /// `setuid(2)`: root sets every uid; an unprivileged caller may only select
@@ -309,8 +344,14 @@ pub const CRED_SET_UID: u32 = 1 << 0;
 pub const CRED_SET_GID: u32 = 1 << 1;
 pub const CRED_SET_GROUPS: u32 = 1 << 2;
 pub const CRED_SET_UMASK: u32 = 1 << 3;
+/// Create a new login Principal for the requested ids.  `principal_id` must
+/// be [`PRINCIPAL_NEW`]; only a privileged (euid 0) caller may ask.  `login`
+/// uses this after authenticating the shadow entry; `su` deliberately does
+/// not, so the immutable login identity survives the uid change.
+pub const CRED_SET_PRINCIPAL: u32 = 1 << 4;
+pub const PRINCIPAL_NEW: u32 = 0xffff_ffff;
 pub const CRED_FLAGS_KNOWN: u32 =
-    CRED_SET_UID | CRED_SET_GID | CRED_SET_GROUPS | CRED_SET_UMASK;
+    CRED_SET_UID | CRED_SET_GID | CRED_SET_GROUPS | CRED_SET_UMASK | CRED_SET_PRINCIPAL;
 
 pub const CRED_REVOKE_ALL: u32 = 1;
 
@@ -605,6 +646,56 @@ fn boot_principal() -> Option<u32> {
     }
 }
 
+/// Allocate a fresh login Principal.  Refcount 1 belongs to the new
+/// ProcessCred that will reference it.
+fn create_principal(
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+    origin: u8,
+    label: &[u8],
+) -> Option<u32> {
+    let mut slot = None;
+    unsafe {
+        for i in 0..PRINCIPAL_SLOTS {
+            if !PRINCIPALS[i].used {
+                slot = Some(i);
+                break;
+            }
+            // A principal with no owners can be reused after its process is
+            // gone; the boot principal is exempt (audit identity of the boot).
+            let boot = split_handle32(BOOT_PRINCIPAL).map(|v| v.0) == Some(i);
+            if PRINCIPALS[i].refs == 0 && !boot {
+                PRINCIPALS[i].used = false;
+                slot = Some(i);
+                break;
+            }
+        }
+        let slot = slot?;
+        let generation = next_generation(PRINCIPALS[slot].generation);
+        let audit_id = NEXT_AUDIT_ID;
+        NEXT_AUDIT_ID = NEXT_AUDIT_ID.wrapping_add(1).max(1);
+        let mut p = Principal::new();
+        p.used = true;
+        p.generation = generation;
+        p.uid = uid;
+        p.gid = gid;
+        p.orig_uid = uid;
+        p.orig_gid = gid;
+        let n = groups.len().min(NGROUPS_MAX);
+        p.groups[..n].copy_from_slice(&groups[..n]);
+        p.ngroups = n as u8;
+        p.audit_id = audit_id;
+        p.origin = origin;
+        let ln = label.len().min(p.label.len());
+        p.label[..ln].copy_from_slice(&label[..ln]);
+        p.label_len = ln as u8;
+        p.refs = 1;
+        PRINCIPALS[slot] = p;
+        Some(make_handle32(slot, generation))
+    }
+}
+
 fn principal_ref(handle: u32) {
     if let Some((slot, _)) = principal_find(handle) {
         unsafe {
@@ -644,6 +735,51 @@ fn proc_reclaimable(slot: usize) -> bool {
         match sched::task_mut(p.tgid) {
             None => true,
             Some(t) => (*t).group_gen != p.group_gen,
+        }
+    }
+}
+
+/// Exit-time revocation.  Called after the scheduler removes a task from the
+/// run queues and before the slot is reused.  Thread rows die with their pid;
+/// the ProcessCred row (principal, session ref, authorities) is released only
+/// when no live sibling remains in the native thread group.
+pub unsafe fn release_task(pid: u32) {
+    let Some(t) = sched::task_mut(pid) else {
+        return;
+    };
+    if (*t).abi != 0 {
+        return;
+    }
+    let tgid = (*t).tgid;
+    let gen = (*t).group_gen;
+    for i in 0..THREAD_SLOTS {
+        if THREADS[i].used && THREADS[i].pid == pid && THREADS[i].group_gen == gen {
+            THREADS[i].used = false;
+            THREADS[i].proc = 0;
+        }
+    }
+    let mut alive = false;
+    for i in 0..sched::MAX_TASKS {
+        if i as u32 == pid {
+            continue;
+        }
+        if let Some(o) = sched::task_mut(i as u32) {
+            if (*o).used != 0
+                && (*o).state != sched::TASK_ZOMBIE
+                && (*o).tgid == tgid
+                && (*o).group_gen == gen
+            {
+                alive = true;
+                break;
+            }
+        }
+    }
+    if alive {
+        return;
+    }
+    for slot in 0..PROC_SLOTS {
+        if PROCS[slot].used && PROCS[slot].tgid == tgid && PROCS[slot].group_gen == gen {
+            release_proc(slot);
         }
     }
 }
@@ -706,14 +842,44 @@ fn thread_alloc() -> Option<usize> {
     None
 }
 
+/// Parent ProcessCred row for a freshly spawned native task.  The child's
+/// `Task.cred` was already copied by `user::spawn_env`; only the immutable
+/// principal, session reference and authorities need explicit inheritance.
+unsafe fn parent_proc(t: *mut sched::Task) -> Option<usize> {
+    let parent = (*t).parent;
+    if parent == 0 {
+        return None;
+    }
+    let pt = sched::task_mut(parent)?;
+    if (*pt).used == 0 || (*pt).abi != 0 {
+        return None;
+    }
+    let tgid = (*pt).tgid;
+    let gen = (*pt).group_gen;
+    for i in 0..PROC_SLOTS {
+        if PROCS[i].used && PROCS[i].tgid == tgid && PROCS[i].group_gen == gen {
+            return Some(i);
+        }
+    }
+    None
+}
+
 unsafe fn attach_proc(t: *mut sched::Task) -> Option<usize> {
     let slot = proc_alloc()?;
-    let pr_handle = boot_principal()?;
+    let inherited = parent_proc(t);
+    let pr_handle = match inherited {
+        Some(ps) => {
+            let h = PROCS[ps].principal;
+            principal_ref(h);
+            h
+        }
+        None => boot_principal()?,
+    };
     let pr = principal_find(pr_handle).map(|v| v.1)?;
     let c = (*t).cred;
     let generation = next_generation(PROCS[slot].generation);
     let owner = make_handle64(slot, generation);
-    let root = if c.euid == 0 {
+    let root = if c.euid == 0 && inherited.is_none() {
         authority::create_full(owner, pr.audit_id, 1)
     } else {
         None
@@ -733,13 +899,28 @@ unsafe fn attach_proc(t: *mut sched::Task) -> Option<usize> {
     p.groups = c.groups;
     p.ngroups = c.ngroups;
     p.umask = c.umask;
-    p.session = 0;
+    p.session = match inherited {
+        Some(ps) => {
+            let s = PROCS[ps].session;
+            // A chained spawn keeps the login session; a stale handle simply
+            // leaves the child outside a session instead of wedging attach.
+            if s != 0 && session::add_ref(s) { s } else { 0 }
+        }
+        None => 0,
+    };
     p.authority_epoch = 1;
     p.root_authority = root.unwrap_or(0);
     p.cred_generation = 1;
     p.flags = 0;
     PROCS[slot] = p;
-    principal_ref(pr_handle);
+    if inherited.is_none() {
+        principal_ref(pr_handle);
+    }
+    if let Some(ps) = inherited {
+        let src_owner = proc_owner_handle(ps);
+        let src_epoch = PROCS[ps].authority_epoch;
+        authority::clone_owned(owner, p.authority_epoch, src_owner, src_epoch);
+    }
     audit::append(
         (*t).id,
         c.euid,
@@ -828,6 +1009,29 @@ pub fn attach_current() -> Option<Attached> {
             tcred,
             principal,
         })
+    }
+}
+
+/// Audit identity of another native task, for `SYS_PEERCRED`.  Returns
+/// `None` when that process has never attached a ProcessCred (it never used
+/// the native credential ABI) or is not a native ring-3 task.  The caller
+/// must not treat a missing principal as the peer's identity.
+pub fn identity_for_pid(pid: u32) -> Option<(u64, u32)> {
+    unsafe {
+        let t = sched::task_mut(pid)?;
+        if (*t).used == 0 || (*t).abi != 0 {
+            return None;
+        }
+        let tgid = (*t).tgid;
+        let gen = (*t).group_gen;
+        for i in 0..PROC_SLOTS {
+            let p = PROCS[i];
+            if p.used && p.tgid == tgid && p.group_gen == gen {
+                let (_, principal) = principal_find(p.principal)?;
+                return Some((principal.audit_id, p.principal));
+            }
+        }
+        None
     }
 }
 
@@ -941,12 +1145,33 @@ pub fn native_set(req: &NativeCredV1, authority_handle: u32) -> Result<(), i32> 
         c.umask = (req.umask & 0o777) as u16;
         changed = true;
     }
+    // A new login Principal is only meaningful together with the matching
+    // ids; the request must carry them.
+    let mut new_principal = None;
+    if req.flags & CRED_SET_PRINCIPAL != 0 {
+        if req.principal_id != PRINCIPAL_NEW {
+            return Err(NATIVE_EINVAL);
+        }
+        if !privileged {
+            return Err(NATIVE_EACCES);
+        }
+        if req.flags & (CRED_SET_UID | CRED_SET_GID) != CRED_SET_UID | CRED_SET_GID {
+            return Err(NATIVE_EINVAL);
+        }
+        let n = (c.ngroups as usize).min(NGROUPS_MAX);
+        new_principal = Some(
+            create_principal(c.uid, c.gid, &c.groups[..n], ORIGIN_LOGIN, b"login")
+                .ok_or(NATIVE_ENOMEM)?,
+        );
+        changed = true;
+    }
     if !changed {
         return Ok(());
     }
 
     let (pi, _) = split_handle64(a.proc).ok_or(NATIVE_EINVAL)?;
     let (ti, _) = split_handle64(a.thread).ok_or(NATIVE_EINVAL)?;
+    let old_principal = unsafe { PROCS[pi].principal };
     unsafe {
         let p = &mut PROCS[pi];
         p.uid = c.uid;
@@ -965,16 +1190,50 @@ pub fn native_set(req: &NativeCredV1, authority_handle: u32) -> Result<(), i32> 
         // Process-wide setxid: update every live sibling through the same
         // `cred::commit` fan-out the Linux ABI uses.
         commit(c);
+        if let Some(handle) = new_principal {
+            // Entering a login identity drops every authority minted by the
+            // old (root) principal, including the bootstrap handle.  A new
+            // full root authority is created only when the target is root.
+            authority::revoke_all(a.proc);
+            p.authority_epoch = p.authority_epoch.wrapping_add(1).max(1);
+            p.root_authority = 0;
+            principal_unref(old_principal);
+            p.principal = handle;
+            p.flags |= 1; // CRED_FLAG_LOGIN_PRINCIPAL
+            if let Some((_, np)) = principal_find(handle) {
+                if c.euid == 0 {
+                    p.root_authority = authority::create_full(
+                        a.proc,
+                        np.audit_id,
+                        p.authority_epoch,
+                    )
+                    .unwrap_or(0);
+                }
+                if p.session != 0 {
+                    session::reidentify(
+                        p.session,
+                        handle,
+                        np.audit_id,
+                        c.euid,
+                        c.egid,
+                    );
+                }
+            }
+        }
     }
     // Publish the new identity immediately.  `vdso_tick` only re-anchors the
     // clock; `vdso_refresh` rewrites the uid/gid fields from `Task.cred` and
     // updates the task's cached vDSO identity, so `getuid()` cannot observe a
     // stale value until the next context switch.
     crate::user::vdso_refresh();
+    let audit_id = match new_principal.and_then(principal_find) {
+        Some((_, np)) => np.audit_id,
+        None => a.principal.audit_id,
+    };
     audit::append(
         sched::current_pid(),
         c.euid,
-        a.principal.audit_id,
+        audit_id,
         audit::KIND_CRED_SET,
         req.flags,
         [old_euid, c.euid, privileged as u32, authority_handle],

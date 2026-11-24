@@ -211,6 +211,31 @@ pub fn create(
     }
 }
 
+/// Rebind a live session to the authenticated principal that `login` just
+/// switched to.  A login session is created while the caller is still root
+/// (the only identity that may create one) and then adopts the shadow user's
+/// principal/audit identity.  Only the owning process's current session is
+/// reidentified; the handle and generation do not change.
+pub fn reidentify(
+    handle: u32,
+    principal: u32,
+    audit_id: u64,
+    uid: u32,
+    gid: u32,
+) -> bool {
+    let Some((slot, _)) = lookup(handle) else {
+        return false;
+    };
+    unsafe {
+        let s = &mut SESSIONS[slot];
+        s.principal = principal;
+        s.audit_id = audit_id;
+        s.uid = uid;
+        s.gid = gid;
+    }
+    true
+}
+
 /// Add a reference to a live session.  Expired or stale handles fail.
 pub fn add_ref(handle: u32) -> bool {
     let Some((slot, s)) = lookup(handle) else {

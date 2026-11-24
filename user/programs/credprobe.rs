@@ -397,23 +397,29 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     // --- SYS_PEERCRED -----------------------------------------------------
     let mut sp = [0i32; 2];
     let sr = socketpair(AF_UNIX, SOCK_STREAM, 0, &mut sp);
-    let mut peer_enosys = false;
+    let mut peer_ok = false;
     if sr == 0 {
-        peer_enosys = peercred(sp[0]) == ENOSYS;
+        let mut pc = NativePeerCredV1::zeroed();
+        peer_ok = peercred(sp[0], &mut pc) == 0
+            && pc.pid == getpid() as u32
+            && pc.uid == 1000
+            && pc.flags & PEER_FLAG_PRINCIPAL != 0
+            && pc.audit_id != 0;
         let _ = close(sp[0] as usize);
         let _ = close(sp[1] as usize);
     }
-    ok &= check("peercred enosys", peer_enosys);
+    ok &= check("peercred self identity", peer_ok);
+    let mut pc = NativePeerCredV1::zeroed();
     let mut pp = [0i32; 2];
     let pr = pipe(&mut pp);
     let mut peer_inval = false;
     if pr == 0 {
-        peer_inval = peercred(pp[0]) == EINVAL;
+        peer_inval = peercred(pp[0], &mut pc) == EINVAL;
         let _ = close(pp[0] as usize);
         let _ = close(pp[1] as usize);
     }
     ok &= check("peercred non-socket", peer_inval);
-    ok &= check("peercred bad fd", peercred(-1) == EBADF);
+    ok &= check("peercred bad fd", peercred(-1, &mut pc) == EBADF);
 
     if ok {
         println!("CREDPROBE-OK");

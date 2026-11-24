@@ -451,6 +451,48 @@ pub fn handles(owner: u64, epoch: u32, out: &mut [u32; 4]) -> usize {
     n
 }
 
+/// Fork/spawn inheritance: copy every live authority owned by `src_owner`
+/// into `dst_owner` with the destination's fresh revocation epoch.  Rights,
+/// scope and expiry are preserved (a child inherits, it does not widen); the
+/// `parent` link is reset because the source handle belongs to another
+/// process.  Returns the number cloned.
+pub fn clone_owned(
+    dst_owner: u64,
+    dst_epoch: u32,
+    src_owner: u64,
+    src_epoch: u32,
+) -> u32 {
+    let mut n = 0u32;
+    for i in 0..AUTHORITY_SLOTS {
+        unsafe {
+            let a = AUTHORITIES[i];
+            if !a.used
+                || a.owner != src_owner
+                || a.epoch != src_epoch
+                || expired(&a)
+            {
+                continue;
+            }
+            if create(
+                dst_owner,
+                a.issuer_audit,
+                a.rights_lo,
+                a.rights_hi,
+                a.scope_kind,
+                a.scope_id,
+                a.expiry_ns,
+                0,
+                dst_epoch,
+            )
+            .is_some()
+            {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// Revoke every authority owned by `owner`; returns the number invalidated.
 /// The caller bumps the process revocation epoch so any handle not physically
 /// reset here still fails validation.

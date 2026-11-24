@@ -1797,6 +1797,9 @@ pub unsafe fn task_exit(code: i32) -> ! {
     // event is signalled by the scheduler's PTY drain.  `on_task_exit` is a
     // no-op for non-leaders and tasks without a session (native and Linux).
     crate::linux::on_task_exit((*t).tgid, (*t).session, (*t).thread);
+    // Native principals/authorities/session references die with the last
+    // thread of the process; Linux tasks have no native credential rows.
+    crate::cred::release_task((*t).id);
     // POSIX record locks die with the thread group.  flock descriptions are
     // released by their final open_put below.
     crate::locks::release_task((*t).tgid);
@@ -2490,6 +2493,9 @@ pub unsafe fn terminate(pid: u32, sig: u8) -> bool {
     if let Some((tgid, sid, thread)) = hook {
         crate::linux::on_task_exit(tgid, sid, thread);
     }
+    // A killed task never runs `task_exit`, so revoke its native credential
+    // rows here (after SCHED_LOCK is dropped).  Linux tasks are a no-op.
+    unsafe { crate::cred::release_task(pid) };
     wake_parent(parent);
     true
 }

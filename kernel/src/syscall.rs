@@ -2323,24 +2323,78 @@ unsafe fn sys_audit(op: u64, ptr: u64, arg: u64, extra: u64, auth: u64) -> i64 {
     }
 }
 
-/// `SYS_PEERCRED` (101).  Native AF_UNIX descriptors exist, but
-/// `kernel/src/unix_socket.rs` keeps the creator pid/uid/gid in a private
-/// `Endpoint` and exposes no peer-credential query; that file is outside this
-/// milestone's scope.  Return a precise `ENOSYS` for a valid Unix socket
-/// instead of fabricating a principal, and `EBADF`/`EINVAL` for a bad or
-/// non-socket descriptor.
-unsafe fn sys_peercred(fd: i32, _ptr: u64, _len: usize) -> i64 {
+/// `SYS_PEERCRED` (101): fixed 64-byte native AF_UNIX peer identity.
+/// `pid/uid/gid` come from the endpoint table's creator/peer snapshot; the
+/// audit/principal fields are present only when that peer process attached a
+/// ProcessCred, and `PEER_FLAG_PRINCIPAL` says which.  Nothing is fabricated:
+/// a valid socket whose peer has no principal returns the real POSIX ids with
+/// flags 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NativePeerCredV1 {
+    version: u32,
+    size: u32,
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    flags: u32,
+    audit_id: u64,
+    principal_id: u32,
+    reserved: u32,
+    reserved2: [u64; 3],
+}
+
+const NATIVE_PEERCRED_VERSION: u32 = 1;
+const NATIVE_PEERCRED_SIZE: u32 = 64;
+const PEER_FLAG_PRINCIPAL: u32 = 1;
+
+const _: () = assert!(
+    core::mem::size_of::<NativePeerCredV1>() == NATIVE_PEERCRED_SIZE as usize
+);
+
+unsafe fn sys_peercred(fd: i32, ptr: u64, len: usize) -> i64 {
     let table = sched::peek_fdtable(sched::current());
+    if table.is_null() {
+        return EBADF;
+    }
     let open = sched::fdtable::acquire(table, fd);
     if open.is_null() {
         return EBADF;
     }
     let kind = (*open).kind;
+    let sock = (*open).pipe;
     sched::fdtable::open_put(open);
     if kind != crate::pipe::FD_UNIX {
         return EINVAL;
     }
-    ENOSYS
+    if ptr == 0 || len < NATIVE_PEERCRED_SIZE as usize {
+        return EINVAL;
+    }
+    let Some((pid, uid, gid)) = crate::unix_socket::peer_cred(sock) else {
+        return ENOSYS;
+    };
+    let mut out = NativePeerCredV1 {
+        version: NATIVE_PEERCRED_VERSION,
+        size: NATIVE_PEERCRED_SIZE,
+        pid,
+        uid,
+        gid,
+        flags: 0,
+        audit_id: 0,
+        principal_id: 0,
+        reserved: 0,
+        reserved2: [0; 3],
+    };
+    if let Some((audit, principal)) = crate::cred::identity_for_pid(pid) {
+        out.flags |= PEER_FLAG_PRINCIPAL;
+        out.audit_id = audit;
+        out.principal_id = principal;
+    }
+    if copy_struct(ptr, &out).is_err() {
+        EFAULT
+    } else {
+        0
+    }
 }
 
 unsafe fn sys_time(ptr: u64, len: usize) -> i64 {

@@ -1,0 +1,8 @@
+# FerrumOS M1 static login stack.  Parsed by user/auth/pam.rs; no module in
+# this file is executed by the guest yet.
+auth     required   unix
+account  required   unix
+account  required   loginuid
+password required   unix
+session  required   session
+session  optional   env FERRUM_SESSION=1

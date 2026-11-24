@@ -2549,6 +2549,9 @@ pub const CRED_SET_UID: u32 = 1 << 0;
 pub const CRED_SET_GID: u32 = 1 << 1;
 pub const CRED_SET_GROUPS: u32 = 1 << 2;
 pub const CRED_SET_UMASK: u32 = 1 << 3;
+/// Create a new login Principal for the requested ids (privileged only).
+pub const CRED_SET_PRINCIPAL: u32 = 1 << 4;
+pub const PRINCIPAL_NEW: u32 = 0xffff_ffff;
 pub const CRED_REVOKE_ALL: u32 = 1;
 
 pub const AUTH_SCOPE_ANY: u32 = 0;
@@ -2906,9 +2909,56 @@ pub fn audit_read(
     }
 }
 
-/// Query a native AF_UNIX peer principal.  M1a returns `ENOSYS` for a valid
-/// socket because the endpoint table does not expose peer credentials yet;
-/// `EBADF` and `EINVAL` still describe a bad or non-socket descriptor.
-pub fn peercred(fd: i32) -> isize {
-    unsafe { syscall1(SYS_PEERCRED, fd as usize) }
+/// Fixed-size 64-byte native AF_UNIX peer identity (`SYS_PEERCRED`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NativePeerCredV1 {
+    pub version: u32,
+    pub size: u32,
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub flags: u32,
+    pub audit_id: u64,
+    pub principal_id: u32,
+    pub reserved: u32,
+    pub reserved2: [u64; 3],
+}
+
+impl NativePeerCredV1 {
+    pub const fn zeroed() -> Self {
+        NativePeerCredV1 {
+            version: 0,
+            size: 0,
+            pid: 0,
+            uid: 0,
+            gid: 0,
+            flags: 0,
+            audit_id: 0,
+            principal_id: 0,
+            reserved: 0,
+            reserved2: [0; 3],
+        }
+    }
+}
+
+pub const NATIVE_PEERCRED_VERSION: u32 = 1;
+pub const NATIVE_PEERCRED_SIZE: u32 = 64;
+pub const PEER_FLAG_PRINCIPAL: u32 = 1;
+
+/// Query the native AF_UNIX peer's pid/uid/gid and, when that peer attached a
+/// ProcessCred, its audit id and principal handle (`PEER_FLAG_PRINCIPAL`).
+/// `EBADF` and `EINVAL` describe a bad or non-socket descriptor; `ENOSYS` is
+/// reserved for a socket whose endpoint has no peer identity at all.
+pub fn peercred(fd: i32, out: &mut NativePeerCredV1) -> isize {
+    out.version = NATIVE_PEERCRED_VERSION;
+    out.size = NATIVE_PEERCRED_SIZE;
+    unsafe {
+        syscall3(
+            SYS_PEERCRED,
+            fd as usize,
+            out as *mut NativePeerCredV1 as usize,
+            NATIVE_PEERCRED_SIZE as usize,
+        )
+    }
 }

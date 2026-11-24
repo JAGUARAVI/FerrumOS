@@ -1,0 +1,6 @@
+# su: a successful shadow check grants immediately; a failed check is denied.
+auth     sufficient unix
+auth     required   deny
+account  required   unix
+password required   unix
+session  required   session
