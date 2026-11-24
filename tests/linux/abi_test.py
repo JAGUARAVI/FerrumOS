@@ -769,8 +769,15 @@ def main() -> int:
             q.send("linux /disk/bin/pidfdprobe")
             out_pidfd = q.read_until(rb"ferrum:/# ", 120)
             transcript.append(out_pidfd)
-            if b"PIDFD-OK" not in out_pidfd:
-                failures.append("pidfd probe: PIDFD-OK missing")
+            for marker in (b"PIDFD-SELF-OK", b"PIDFD-REUSE-OK",
+                           b"PIDFD-TERM-OK", b"PIDFD-KILL-OK",
+                           b"PIDFD-OK"):
+                if marker not in out_pidfd:
+                    failures.append(
+                        "pidfd probe: " + marker.decode() + " missing; got:\n"
+                        + out_pidfd.decode("utf-8", "replace")[-1200:])
+            if b"PIDFD-PERM-OK" not in out_pidfd and b"PIDFD-PERM-SKIP" not in out_pidfd:
+                failures.append("pidfd probe: permission case missing")
             if b"PIDFD-FAIL" in out_pidfd:
                 failures.append("pidfd probe: PIDFD-FAIL reported")
             if not re.search(rb"linux: pid \d+ exited \(0\)", out_pidfd):
@@ -1365,6 +1372,7 @@ def main() -> int:
     print("  PASS signalfd/signalfd4: SIGUSR1/SIGCHLD siginfo, mask update, poll/epoll, EAGAIN/EINVAL/EBADF")
     print("  PASS openat2: open_how decode, O_CREAT relative dirfd, size/tail/resolve validation")
     print("  PASS clone3: CLONE_THREAD and fork-like forms, bad size/flags/unsupported fields")
+    print("  PASS pidfd: open/poll/select/epoll, SIGTERM/SIGKILL, permission, EBADF/EINVAL/ESRCH, reaped-generation reuse, waitid(P_PIDFD)")
     print("  PASS pidfd_getfd: same-uid duplicate is CLOEXEC, EINVAL/EBADF checks")
     print("  PASS epoll: level-triggered repeats, EPOLLET no-repeat/new-edge, EPOLLONESHOT disarm/re-arm, EPOLLEXCLUSIVE refused")
     print("  PASS seccomp: no_new_privs/CAP_SYS_ADMIN gate, strict SIGKILL/write+exit, BPF allow/errno/kill/trap, arch/args, fork/clone/exec inheritance, COW chains, invalid programs, TSYNC group install + diverged-TID")

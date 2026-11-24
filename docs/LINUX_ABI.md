@@ -144,18 +144,25 @@ linux: pid 2 exited (0)
   `MAP_SHARED` combined with `MAP_ANONYMOUS` are refcounted but remain
   writable in both processes.  Address-space teardown frees a page only on
   its last reference.
-* `pidfd_open(pid, 0)` returns a CLOEXEC process handle; the bounded table
-  records `(pid, tid)` so a reused pid does not retarget an old handle.
-  `pidfd_send_signal` accepts a NULL siginfo and flags 0 and uses the normal
-  signal queue. `pidfd_getfd(pidfd, targetfd, 0)` duplicates a target
+* `pidfd_open(pid, 0)` returns a CLOEXEC process handle for a Linux
+  thread-group leader. The bounded table records `(pid, tid, group_gen)`;
+  `group_gen` is the scheduler's thread-group generation, so a reaped pid
+  whose slot is reused does not retarget an old handle. `pidfd_send_signal`
+  accepts flags 0, a NULL siginfo (SI_USER) or a readable non-NULL siginfo
+  with a positive `si_code` (the payload itself is ignored), applies the same
+  `may_signal` permission check as `kill(2)`, and then uses the normal signal
+  queue. `pidfd_getfd(pidfd, targetfd, 0)` duplicates a target
   descriptor into the caller's table with `FD_CLOEXEC` set; permission is the
   bounded rule "caller euid is root or equals the target euid" (there is no
   yama/LSM; dumpable/no_new_privs are tracked but not consulted here). A reaped or reused target is
-  `ESRCH`, a non-pidfd argument is `EINVAL`, and nonzero flags are `EINVAL`.
-  The handle is readable through `poll`/`epoll` once the target
-  is a zombie or its slot is reused, and `waitid(P_PIDFD, ...)` reaps it.
-  `CLONE_PIDFD`, pidfd ioctls and a non-NULL siginfo are not
-  implemented; `read` on a pidfd returns `EINVAL`.
+  `ESRCH`, a non-pidfd argument is `EBADF` for both `pidfd_send_signal` and
+  `pidfd_getfd`, and nonzero flags are `EINVAL`. A stale `waitid(P_PIDFD)`
+  reports `ECHILD`. The handle is readable through `poll`/`select`/`epoll`
+  once the target is a zombie or its slot is reused, and
+  `waitid(P_PIDFD, ...)` reaps it.
+  `CLONE_PIDFD`, pidfd ioctls, thread-specific pidfds and an acted-upon
+  non-NULL siginfo payload are not implemented; `read` on a pidfd returns
+  `EINVAL`.
 * `destroy_low_address_space` frees the low window, the high arena, the stack,
   the kernel-image page tables private to each Linux PML4, and their page
   tables when a Linux task is reaped. It releases COW/REF references and
@@ -492,8 +499,8 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
 table. The new descriptor has `FD_CLOEXEC` set. The source and destination
 tables are locked separately (`fdtable::dup_between`), so no cross-table lock
 nesting exists. A closed `targetfd` is `EBADF`; a non-pidfd first argument is
-`EINVAL`; a target that exited or whose pid slot was reused is `ESRCH`;
-nonzero flags are `EINVAL`.
+`EBADF` (matching Linux); a target that exited or whose pid slot was reused is
+`ESRCH`; nonzero flags are `EINVAL`.
 
 Permission is a **bounded subset of Linux's
 `PTRACE_MODE_ATTACH_REALCREDS`**: the caller must be root (`euid == 0`) or
