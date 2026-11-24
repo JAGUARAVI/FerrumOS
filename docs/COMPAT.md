@@ -25,7 +25,7 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless about:blank PNG | **Guest-proven on the BIOS page-cache build** (1366x768 blank PNG, exit 0, NSS 120 roots); real page/window blocked | `make test-firefox` (`headless`, `page`) |
+| Firefox headless page render | **about:blank PASS** (exit 0, NSS 120 roots); a local three-colour page screenshot rendered (8.6% non-background), but the shell/content-process did not return (`sendmsg` ENOTCONN) | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -130,6 +130,15 @@ BIOS: Firefox printed `*** You are running in headless mode.`, exited 0, wrote a
 1366x768 blank `/disk/ff-blank.png`, and the host query read all 120 trusted
 roots from the guest profile.  No `gfxtest`/`EOPNOTSUPP` line appeared in that
 trace.  This is an about:blank screenshot, not a real page or window.
+
+The `page` stage on the same image rendered the local three-colour fixture:
+`/disk/ff-page.png` 1366x768, 13,480 bytes, 8.6% non-background, red/green/blue
+2.75/2.75/2.75%.  The harness screenshot check reported PASS, but the
+`bios: shell after page` result is false: the kernel logged
+`linux: sendmsg FAIL fd=60 data=112 fds=0 ctrl=0x0 -> -107` (AF_UNIX ENOTCONN)
+and Firefox logged a Chromium pipe error, and no prompt returned.  The page
+pixels are real; a clean page-stage exit and content-process IPC after the
+screenshot are not.
 
 The pre-page-cache page command then timed out at 1200 s.  Its serial transcript shows
 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms, with

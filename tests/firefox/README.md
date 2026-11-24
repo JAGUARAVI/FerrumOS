@@ -41,6 +41,15 @@ so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 
 Page-cache build (2026-11-24, kernel 7c3b4c58): `--stage headless --timeout 600` **PASSED** on BIOS — Firefox printed `*** You are running in headless mode.`, exited 0, and wrote `/disk/ff-blank.png` (1366x768, 5,763 bytes, sha256 `6d46b98e...`); the host NSS query read 120 trusted roots from the guest profile.  No `gfxtest`/`EOPNOTSUPP` line appeared.  This is about:blank only; no real page/window/network/Zen claim.
 
+The `page` stage on the same image rendered the local three-colour fixture as a
+1366x768 PNG (13,480 bytes, sha256 `3c99cae9...`, 8.6% non-background,
+red/green/blue 2.75/2.75/2.75%), but the shell did not return after the
+screenshot: the kernel logged `linux: sendmsg FAIL fd=60 data=112 fds=0
+ctrl=0x0 -> -107` (AF_UNIX ENOTCONN) and Firefox logged a Chromium pipe error.
+The harness screenshot check reports PASS while its `shell after page` result is
+false.  The page pixels are real; a clean page-stage exit and content-process
+IPC after the screenshot are still open.
+
 Earlier measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
 is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old
