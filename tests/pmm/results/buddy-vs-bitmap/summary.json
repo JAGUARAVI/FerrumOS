@@ -1,0 +1,27 @@
+{
+  "tag": "buddy-vs-bitmap",
+  "attempts": 1,
+  "tsc_drift": 0.0015917230401910067,
+  "baseline_tsc_hz": 2509000000,
+  "candidate_tsc_hz": 2513000000,
+  "baseline_pmm_cpo100": {
+    "alloc_free": 76474,
+    "alloc_batch": 76799,
+    "contig4m": 20652109,
+    "contig64m": 329675725
+  },
+  "candidate_pmm_cpo100": {
+    "alloc_free": 74876,
+    "alloc_batch": 183809,
+    "contig4m": 4156209,
+    "contig64m": 60635125
+  },
+  "baseline_linux_cpo100": {
+    "reserve64g": 3239000,
+    "reserve4k": 400800
+  },
+  "candidate_linux_cpo100": {
+    "reserve64g": 3158600,
+    "reserve4k": 359800
+  }
+}

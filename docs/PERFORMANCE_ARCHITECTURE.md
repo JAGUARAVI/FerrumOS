@@ -95,7 +95,7 @@ migration gates behind those ten items.
 | Native VM | Fixed 1 TiB + 64 MiB window; eager `mmap`, eager ELF, 2 MiB stack; no fault path | `user.rs:10-16,148-177`; `syscall.rs:2233-2248` |
 | Linux VM | Private PML4; demand anon; eager ELF/stack/brk; per-mm VMA vector behind one global lock | `linux.rs:444-548,2426-2454` |
 | PTE ownership | `SHARED`, `COW`, `REF` (bits 9-11) and `CACHE` (bit 52); sparse 128 Ki page-ref hash | `vmm.rs:20-39`, `pageref.rs:16-34` |
-| PMM | One bitmap + one global IRQ lock; rotating hint; 64 GiB ceiling; 2 MiB contiguous allocations | `pmm.rs:20-52,357-398,438-549` |
+| PMM | Buddy orders 0..24 + per-CPU order-0 caches; exact allocation bitmap; 64 GiB ceiling; 256 MiB contiguous cap | `pmm.rs`, `docs/PMM.md` |
 | Heap | Eight slab classes, one global lock; 2 MiB-aligned physically contiguous huge allocations; 64 trackers | `heap.rs:10-25,56,200-265` |
 | VFS | 1,024 static `Node`s on the heap; linear `alloc_node`, `cache_find`, `find_child`; no lock (BSP assumption) | `vfs.rs:21,269-283,840-865` |
 | Page cache | 16 Ki hash slots, 8,192 pages (32 MiB), full-table LRU scan, 3-page readahead, no writeback thread | `vfs.rs:2820-2841,2898-2901,3011-3029` |

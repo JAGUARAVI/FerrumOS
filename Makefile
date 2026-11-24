@@ -114,7 +114,8 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-desktop test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
-        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute
+        test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-vulkan test-vulkan-compute \
+        test-pmm test-pmm-ab
 
 # ---- primary targets -----------------------------------------------------
 
@@ -343,6 +344,22 @@ test: test-selftest test-bios test-uefi
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
 	@set -eu; python3 tools/test_qemu.py --selftest
+
+# Buddy allocator: orders, reservations, per-CPU cache drain and the matched
+# old/new allocator microbenchmark rows.
+test-pmm: $(BIOS_IMG) $(HOSTFS_BIN)
+	@echo "== PMM buddy allocator self-test"
+	@set -eu; python3 tests/pmm/pmm_test.py --image $(BIOS_IMG) \
+	    --log $(BUILD)/pmm-test.log
+
+test-pmm-ab: $(BIOS_IMG) $(HOSTFS_BIN)
+	@: $${PMM_BASELINE_KERNEL:?set PMM_BASELINE_KERNEL to the baseline build/kernel.bin}
+	@echo "== PMM allocator A/B"
+	@set -eu; python3 tests/pmm/pmm_ab.py \
+	    --candidate-kernel $(KERNEL_BIN) \
+	    --baseline-kernel $(PMM_BASELINE_KERNEL) \
+	    --attempts $${PMM_AB_ATTEMPTS:-3} \
+	    --tag $${PMM_AB_TAG:-buddy-vs-bitmap}
 
 # TCG host time dilation on a busy machine can leave the boot prompt unseen
 # for more than the harness's 120 s default; this only lengthens the wait, it

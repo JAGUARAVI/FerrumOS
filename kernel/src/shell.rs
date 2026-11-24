@@ -199,6 +199,8 @@ fn execute(text: &str) {
             crate::kprintln!("  cpuinfo              CPU features and topology");
             crate::kprintln!("  mem | free           physical and heap memory");
             crate::kprintln!("  memtest [MiB]        allocate/write/verify/free physical pages");
+            crate::kprintln!("  pmmselftest          buddy allocator orders/reservations/caches");
+            crate::kprintln!("  pmmbench [rounds]    allocator A/B microbenchmark (TSC cycles)");
             crate::kprintln!("  ps | top             processes / CPU usage");
             crate::kprintln!("  ls [path]            list files");
             crate::kprintln!("  cat <path>           show a file");
@@ -261,6 +263,55 @@ fn execute(text: &str) {
                 64
             };
             memtest(mib);
+        }
+        "pmmselftest" => {
+            let r = crate::pmm::self_test();
+            crate::kprintln!(
+                "pmmselftest: {} checks, {} failed, {} skipped",
+                r.checks,
+                r.failures,
+                r.skipped
+            );
+            if !r.first_failure.is_empty() {
+                crate::kprintln!("pmmselftest: first failure: {}", r.first_failure);
+            }
+            crate::kprintln!(
+                "pmmselftest: {}",
+                if r.failures == 0 { "PASS" } else { "FAIL" }
+            );
+        }
+        "pmmbench" => {
+            let rounds = if n > 1 {
+                args[1].parse::<u32>().unwrap_or(3).clamp(1, 8)
+            } else {
+                3
+            };
+            let b = crate::pmm::bench(rounds);
+            let cpo = |cycles: u64, ops: u64| if ops == 0 { 0 } else { cycles * 100 / ops };
+            crate::kprintln!(
+                "PMMBENCH alloc_free ops={} cycles={} cpo100={}",
+                b.alloc_free_ops,
+                b.alloc_free_cycles,
+                cpo(b.alloc_free_cycles, b.alloc_free_ops)
+            );
+            crate::kprintln!(
+                "PMMBENCH alloc_batch ops={} cycles={} cpo100={}",
+                b.batch_ops,
+                b.batch_cycles,
+                cpo(b.batch_cycles, b.batch_ops)
+            );
+            crate::kprintln!(
+                "PMMBENCH contig4m ops={} cycles={} cpo100={}",
+                b.contig4m_ops,
+                b.contig4m_cycles,
+                cpo(b.contig4m_cycles, b.contig4m_ops)
+            );
+            crate::kprintln!(
+                "PMMBENCH contig64m ops={} cycles={} cpo100={}",
+                b.contig64m_ops,
+                b.contig64m_cycles,
+                cpo(b.contig64m_cycles, b.contig64m_ops)
+            );
         }
         "free" => {
             let s = crate::pmm::stats();
@@ -1069,6 +1120,14 @@ fn meminfo() {
         crate::pmm::bitmap_bytes() / 1024,
         crate::pmm::bitmap_phys(),
         crate::vmm::PHYS_MAX / 1024 / 1024 / 1024
+    );
+    crate::kprintln!(
+        "pmm: metadata {} KiB, cached {} KiB, faults double={} reserved={} invalid={}",
+        crate::pmm::metadata_bytes() / 1024,
+        s.cached / 1024,
+        s.double_frees,
+        s.reserved_frees,
+        s.invalid_frees
     );
     crate::kprintln!(
         "heap: allocs {} frees {} objects {}/{} in_use {} KiB",
@@ -2114,6 +2173,17 @@ fn self_test() {
 
     let ok = unsafe { crate::heap::stress(32) };
     report("heap allocator stress", ok, &mut pass, &mut fail);
+
+    let pmm = crate::pmm::self_test();
+    report("pmm buddy allocator", pmm.failures == 0, &mut pass, &mut fail);
+    if pmm.failures != 0 {
+        crate::kprintln!(
+            "  pmm: {} check(s) failed, {} skipped, first: {}",
+            pmm.failures,
+            pmm.skipped,
+            pmm.first_failure
+        );
+    }
 
     // Security validation helpers: hostile-input decisions stay testable.
     let ok = console::fb_dimensions_ok(1024, 768, 4096, 32)
