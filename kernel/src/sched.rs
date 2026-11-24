@@ -100,22 +100,34 @@ pub unsafe fn prepare_sleep(deadline: u64) {
     (*t).state = TASK_SLEEPING;
 }
 
-#[repr(align(16))]
+/// One task's architectural x87/SSE/AVX state.  The first 512 bytes are the
+/// legacy FXSAVE image; when XSAVE is active the area is 832 bytes with a
+/// 64-byte XSAVE header at offset 512.  The extra tail keeps the slot aligned
+/// and bounded even if a future CPU exposes one more legacy component.
+#[repr(C, align(64))]
 #[derive(Clone, Copy)]
-pub struct FpuState(pub [u8; 512]);
+pub struct FpuState(pub [u8; 1024]);
+
+// A const initial image is immutable and only read by FXSAVE/XRSTOR.
+unsafe impl Sync for FpuState {}
 
 impl FpuState {
     pub const fn new() -> Self {
-        let mut s = [0u8; 512];
+        let mut s = [0u8; 1024];
         s[0] = 0x7f;
         s[1] = 0x03; // FCW
         s[24] = 0x80;
         s[25] = 0x1f; // MXCSR
+        // XSAVE header XSTATE_BV: x87 and SSE carry the legacy init values;
+        // AVX (bit 2) stays clear, so XRSTOR zeroes the upper YMM halves.
+        s[512] = 0x03;
         FpuState(s)
     }
 }
 
-#[repr(C, align(16))]
+static FPU_INIT: FpuState = FpuState::new();
+
+#[repr(C, align(64))]
 pub struct Task {
     pub state: u8,
     pub user: u8,
@@ -2613,20 +2625,41 @@ pub fn state_name(s: u8) -> &'static str {
 
 #[inline(always)]
 unsafe fn fpu_save(state: &mut FpuState) {
-    asm!("fxsave [{}]", in(reg) state as *mut FpuState, options(nostack, preserves_flags));
+    if cpu::xsave_enabled() {
+        // XCR0 = x87|SSE|AVX; the area is 64-byte aligned by FpuState.
+        asm!(
+            "xsave [{}]",
+            in(reg) state as *mut FpuState,
+            in("eax") 0x7u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags)
+        );
+    } else {
+        asm!("fxsave [{}]", in(reg) state as *mut FpuState, options(nostack, preserves_flags));
+    }
 }
 
 #[inline(always)]
 unsafe fn fpu_restore(state: &FpuState) {
-    asm!("fxrstor [{}]", in(reg) state as *const FpuState, options(nostack, preserves_flags));
+    if cpu::xsave_enabled() {
+        asm!(
+            "xrstor [{}]",
+            in(reg) state as *const FpuState,
+            in("eax") 0x7u32,
+            in("edx") 0u32,
+            options(nostack, preserves_flags)
+        );
+    } else {
+        asm!("fxrstor [{}]", in(reg) state as *const FpuState, options(nostack, preserves_flags));
+    }
 }
 
-/// Architecturally initial x87 + SSE state (FNINIT plus the reset MXCSR).
+/// Architecturally initial x87 + SSE + AVX state.  FXSAVE ignores the XSAVE
+/// header; XSAVE/XRSTOR zeroes the upper YMM halves because XSTATE_BV bit 2
+/// is clear.
 #[inline(always)]
 unsafe fn fpu_init() {
-    asm!("fninit", options(nostack, preserves_flags));
-    let mxcsr: u32 = 0x1f80;
-    asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, preserves_flags));
+    fpu_restore(&FPU_INIT);
 }
 
 /// Pick the FPU state for `next`, and save `prev` only when it owns the live

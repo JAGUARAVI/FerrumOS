@@ -88,6 +88,11 @@ core::arch::global_asm!(include_str!("entry.s"));
 
 #[no_mangle]
 pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
+    // entry.s has already enabled OSFXSR/OSXMMEXCPT.  XSAVE/XCR0 is per-CPU
+    // state, so enable the AVX state components before any user task runs.
+    unsafe {
+        cpu::enable_xsave();
+    }
     serial::init();
     sprintln!();
     sprintln!("FerrumOS kernel 0.1 (monolithic Rust)");
@@ -141,14 +146,16 @@ pub extern "C" fn kernel_main(bi: &BootInfo) -> ! {
         brand
     );
     sprintln!(
-        "  features: nx={} smep={} smap={} apic={} invtsc={} pcid={} invpcid={}",
+        "  features: nx={} smep={} smap={} apic={} invtsc={} pcid={} invpcid={} xsave={} avx={}",
         f.nx,
         f.smep,
         f.smap,
         f.apic,
         f.invariant_tsc,
         f.pcid,
-        f.invpcid
+        f.invpcid,
+        f.xsave,
+        f.avx
     );
     vmm::init(bi);
     sprintln!(

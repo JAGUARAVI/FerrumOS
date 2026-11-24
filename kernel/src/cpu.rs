@@ -1,6 +1,7 @@
 //! Low-level CPU helpers and feature detection.
 
 use core::arch::{asm, x86_64::__cpuid};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[inline(always)]
 pub unsafe fn halt() {
@@ -213,6 +214,7 @@ pub unsafe fn init_ap_features() {
         cr4 |= 1 << 21;
     }
     write_cr4(cr4);
+    enable_xsave();
 
     asm!("fninit", options(nostack));
     let mxcsr: u32 = 0x1f80;
@@ -285,6 +287,51 @@ pub fn cpu_brand() -> [u8; 48] {
 #[no_mangle]
 pub static mut SMAP_ACTIVE: u8 = 0;
 
+/// Set after CR4.OSXSAVE and XCR0 have been enabled on this CPU.  XSAVE is
+/// per-logical-processor state; the scheduler only uses the 64-byte-aligned
+/// XSAVE format when this is true.
+static XSAVE_READY: AtomicBool = AtomicBool::new(false);
+
+/// Enable XSAVE/XRSTOR plus the x87, SSE and AVX state components on this CPU.
+/// Returns true when the scheduler may use `xsave`/`xrstor`; otherwise the
+/// FXSAVE fallback remains in use.  AVX-512 and other optional states stay
+/// disabled so the per-task area has a fixed 832-byte AVX bound.
+pub unsafe fn enable_xsave() -> bool {
+    let r1 = __cpuid(1);
+    if r1.ecx & (1 << 26) == 0 || r1.ecx & (1 << 28) == 0 {
+        XSAVE_READY.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if __cpuid(0).eax < 0x0d {
+        XSAVE_READY.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let d = core::arch::x86_64::__cpuid_count(0x0d, 0);
+    // XCR0 bits 0..2 are x87, SSE and AVX.  The CPUID allowed mask must
+    // contain all three or XSETBV would #GP.
+    if d.eax & 0x7 != 0x7 {
+        XSAVE_READY.store(false, Ordering::Relaxed);
+        return false;
+    }
+    let mut cr4 = read_cr4();
+    cr4 |= 1 << 18; // CR4.OSXSAVE
+    write_cr4(cr4);
+    asm!(
+        "xsetbv",
+        in("ecx") 0u32,
+        in("eax") 0x7u32,
+        in("edx") 0u32,
+        options(nostack, nomem)
+    );
+    XSAVE_READY.store(true, Ordering::Release);
+    true
+}
+
+#[inline(always)]
+pub fn xsave_enabled() -> bool {
+    XSAVE_READY.load(Ordering::Relaxed)
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Features {
     pub nx: bool,
@@ -299,7 +346,11 @@ pub struct Features {
     pub fxsr: bool,
     pub sse: bool,
     pub sse2: bool,
+    /// Hardware AVX support (CPUID.1:ECX.AVX).  User code may only use it
+    /// after `enable_xsave` has set CR4.OSXSAVE and XCR0.
     pub avx: bool,
+    /// XSAVE/XRSTOR are available (CPUID.1:ECX.XSAVE).
+    pub xsave: bool,
     pub rdtscp: bool,
     pub rdrand: bool,
 }
@@ -322,11 +373,9 @@ pub fn features() -> Features {
     f.sse2 = r1.edx & (1 << 26) != 0;
     f.pcid = r1.ecx & (1 << 17) != 0;
     f.x2apic = r1.ecx & (1 << 21) != 0;
+    f.xsave = r1.ecx & (1 << 26) != 0;
+    f.avx = r1.ecx & (1 << 28) != 0;
     f.rdrand = r1.ecx & (1 << 30) != 0;
-    if r1.ecx & (1 << 27) != 0 {
-        // XSAVE / OSXSAVE: AVX needs XCR0 setup; leave AVX disabled for now.
-        f.avx = false;
-    }
     let r7 = unsafe { __cpuid(7) };
     f.smep = r7.ebx & (1 << 7) != 0;
     f.invpcid = r7.ebx & (1 << 10) != 0;
