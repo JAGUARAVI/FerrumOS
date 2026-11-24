@@ -75,7 +75,7 @@
 71	msgctl	3	live	sys_msgctl(regs)	sysv_ipc_probe.c	direct:sysv_ipc_probe.c	IPC_RMID/SET/STAT, MSG_STAT[_ANY]; q_qbytes capped at MSGMNB; IPC_INFO/MSG_INFO EINVAL
 72	fcntl	3	live	sys_fcntl(regs)	dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c	direct:dash_pty_job.c,data_movement_probe.c,exec_target.c,fdtable.c,ipc.c,lock_probe.c,modern_probe.c,pidfd_probe.c,process.c,pty_job_probe.c,sec_probe.c;required-headless	
 73	flock	2	live	sys_flock(regs)	-	-	
-74	fsync	1	live	sys_fsync_common(regs)	statfs_probe.c	direct:statfs_probe.c;required-headless	file/FFS/FAT32 flush
+74	fsync	1	live	sys_fsync_common(regs)	pagecache_probe.c,statfs_probe.c	direct:pagecache_probe.c,statfs_probe.c;required-headless	file/FFS/FAT32 flush
 75	fdatasync	1	live	sys_fsync_common(regs)	-	-	alias of fsync on FerrumOS
 76	truncate	2	live	sys_truncate(regs)	fileabi_probe.c	direct:fileabi_probe.c	path truncate; shares ftruncate mount semantics (EFBIG/ENOSPC)
 77	ftruncate	2	live	sys_ftruncate(regs)	cow_fork.c,ipc.c,lock_probe.c,pagecache_probe.c,process.c	direct:cow_fork.c,ipc.c,lock_probe.c,pagecache_probe.c,process.c;required-headless	
@@ -229,7 +229,7 @@
 225	timer_getoverrun	1	live	sys_timer_getoverrun(regs)	timer_probe.c	direct:timer_probe.c	expirations skipped while the signal was pending
 226	timer_delete	1	live	sys_timer_delete(regs)	timer_probe.c	direct:timer_probe.c	process-owned; cleared on execve and leader reap
 227	clock_settime	2	live	sys_clock_settime(regs)	-	-	CLOCK_REALTIME only (root), 1 ms CMOS/PIT base plus a sub-second offset; other clocks EINVAL
-228	clock_gettime	2	live	sys_clock_gettime(regs)	admin_probe.c,evdev_probe.c,fdtable.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c	direct:admin_probe.c,evdev_probe.c,fdtable.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c;required-headless	
+228	clock_gettime	2	live	sys_clock_gettime(regs)	admin_probe.c,evdev_probe.c,fdtable.c,pagecache_probe.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c	direct:admin_probe.c,evdev_probe.c,fdtable.c,pagecache_probe.c,pthreads.c,sysv_ipc_probe.c,time_probe.c,timer_probe.c;required-headless	
 229	clock_getres	2	live	sys_clock_getres(regs)	-	-	
 230	clock_nanosleep	4	live	sys_clock_nanosleep(regs)	-	required-headless	
 231	exit_group	1	live	sys_exit_group(regs)	-	-	

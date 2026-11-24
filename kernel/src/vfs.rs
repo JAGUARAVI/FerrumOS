@@ -16,7 +16,7 @@ use crate::mount::{self, Error, FsKind};
 use crate::sync::IrqSpinLock;
 use ffs2_core::acl::{PosixAcl, ACL_XATTR_MAX_SIZE};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 pub const MAX_NODES: usize = 1024;
 pub const NAME_MAX: usize = 64;
@@ -140,6 +140,9 @@ macro_rules! nodes_at {
 }
 
 pub unsafe fn init() -> Result<(), &'static str> {
+    // The page cache bound is RAM-derived and must exist before the first
+    // mounted-file read; PMM stats are live by the time VFS init runs.
+    pagecache_init_capacity();
     mount::init();
     if !mount::initialized() {
         return Err("mount table allocation failed");
@@ -2795,18 +2798,30 @@ pub fn data_slice(idx: u16) -> Option<&'static [u8]> {
 // write invalidate matching entries (content change), while unmount drops the
 // whole mount.
 //
-// The metadata is a fixed open-addressed table with a bounded clock sweep: at
-// most `PC_CAPACITY_PAGES` (32 MiB) of data pages exist, and eviction only
-// takes clean pages with zero live user mappings.  Data pages are allocated
-// from the PMM lazily and are returned on invalidation/eviction.  There is no
-// heap growth proportional to file size and no writeback daemon.
+// The metadata is a fixed open-addressed table sized for the maximum data
+// bound.  The *runtime* data bound is derived from usable RAM at boot and can
+// only range over `PC_MIN_CAPACITY_PAGES..=PC_MAX_CAPACITY_PAGES`, so the
+// table never exceeds 50% load.  Eviction only takes clean pages with zero
+// live user mappings.  Data pages are allocated from the PMM lazily and are
+// returned on invalidation/eviction.  There is no heap growth proportional to
+// file size and no writeback daemon.
 
 pub const PC_PAGE_SIZE: u64 = 4096;
-/// Data-page bound: 8192 * 4 KiB = 32 MiB.
-pub const PC_CAPACITY_PAGES: usize = 8192;
-/// Hash slots.  50% maximum load keeps linear probing cheap; the remaining
-/// slots hold tombstones and removed-but-still-mapped pages.
-const PC_SLOTS: usize = 16384;
+/// Absolute floor: 8192 pages = 32 MiB, the cache size before sizing was
+/// introduced.  A guest too small to justify more keeps this much.
+pub const PC_MIN_CAPACITY_PAGES: usize = 8192;
+/// Absolute ceiling: 32768 pages = 128 MiB.  This is 1/8 of a 1 GiB guest and
+/// 1/16 of a 2 GiB guest; the cap deliberately leaves most RAM for user
+/// address spaces because there is no swap or reclaim-to-disk here.  A larger
+/// ceiling would need 17-bit slot ids: the frame owner tag packs a 16-bit slot
+/// and a 16-bit generation in one u32.
+pub const PC_MAX_CAPACITY_PAGES: usize = 32768;
+/// Usable RAM fraction offered to the file cache.  The cache only allocates
+/// a page when it is filled, so this is a bound, not a reservation.
+const PC_RAM_DIVISOR: usize = 8;
+/// Hash slots: 2x the maximum capacity, so linear probing stays at or below
+/// 50% load and tombstones/removed-but-mapped entries still fit.
+const PC_SLOTS: usize = 65536;
 const PC_MASK: usize = PC_SLOTS - 1;
 const PC_EMPTY: u8 = 0;
 const PC_LIVE: u8 = 1;
@@ -2814,9 +2829,9 @@ const PC_TOMBSTONE: u8 = 2;
 const PC_F_DIRTY: u8 = 1;
 const PC_F_REMOVED: u8 = 2;
 const PC_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-/// Default read() window cap: 64 pages = 256 KiB.  The page cache is a fixed
-/// 32 MiB, so a larger speculative window would evict the working set before
-/// the dynamic cache exists.
+/// Default read() window cap: 64 pages = 256 KiB.  It is deliberately
+/// independent of the runtime capacity: the AIMD window is about the access
+/// stream, not how much RAM the cache happens to own.
 const PC_RA_DEFAULT_MAX: u32 = 64;
 /// Smallest window the AIMD guard will shrink to.
 const PC_RA_MIN: u32 = 2;
@@ -2878,21 +2893,28 @@ pub struct PageCacheStats {
 }
 
 static PC_LOCK: IrqSpinLock = IrqSpinLock::new();
-/// 16 Ki entries x 40 bytes = 640 KiB of `.bss`.  This is the same order as
-/// the 1 MiB COW page-ref table and stays well inside the 64 MiB link bound.
+/// Runtime data-page bound, derived from usable RAM by
+/// [`pagecache_init_capacity`].  Starts at the historical 32 MiB floor so a
+/// page-cache use before VFS init cannot exceed the old behaviour.
+static PC_CAPACITY_PAGES: AtomicUsize = AtomicUsize::new(PC_MIN_CAPACITY_PAGES);
+/// 64 Ki entries x 40 bytes = 2.5 MiB of `.bss`.  Sized for the 128 MiB
+/// maximum at 50% load; the PA-hint/LRU side arrays add another ~896 KiB.
+/// Large tables stay out of the 512 KiB boot stack and below the 64 MiB
+/// image+stack link bound.
 static mut PC_TABLE: [PcEntry; PC_SLOTS] = [PcEntry::empty(); PC_SLOTS];
-/// Fast PA -> slot hint (slot + 1, 0 = none).  Collisions fall back to a full
-/// scan of the bounded table.
-static mut PC_PA_MAP: [u16; PC_SLOTS] = [0; PC_SLOTS];
+/// Fast PA -> slot hint (slot + 1, 0 = none).  Collisions fall back to the
+/// frame owner tag.  u32: slot ids now run to 65535.
+static mut PC_PA_MAP: [u32; PC_SLOTS] = [0; PC_SLOTS];
 /// Per-slot generation for the frame owner tag.  Never zero; incremented on
 /// slot reuse so a stale owner cannot resolve to an unrelated page.
 static mut PC_GEN: [u16; PC_SLOTS] = [0; PC_SLOTS];
-/// Intrusive LRU list over cache slots; 0xffff is the null link.
-const PC_LRU_NONE: u16 = u16::MAX;
-static mut PC_LRU_PREV: [u16; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
-static mut PC_LRU_NEXT: [u16; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
-static mut PC_LRU_HEAD: u16 = PC_LRU_NONE;
-static mut PC_LRU_TAIL: u16 = PC_LRU_NONE;
+/// Intrusive LRU list over cache slots; u32::MAX is the null link so slot
+/// 65535 remains addressable.
+const PC_LRU_NONE: u32 = u32::MAX;
+static mut PC_LRU_PREV: [u32; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
+static mut PC_LRU_NEXT: [u32; PC_SLOTS] = [PC_LRU_NONE; PC_SLOTS];
+static mut PC_LRU_HEAD: u32 = PC_LRU_NONE;
+static mut PC_LRU_TAIL: u32 = PC_LRU_NONE;
 static mut PC_USED: usize = 0;
 static mut PC_TICK: u32 = 0;
 static mut PC_HITS: u64 = 0;
@@ -2902,6 +2924,45 @@ static mut PC_EVICTIONS: u64 = 0;
 static mut PC_INVALIDATIONS: u64 = 0;
 static mut PC_WRITEBACKS: u64 = 0;
 static mut PC_WRITE_ERRORS: u64 = 0;
+
+/// Runtime data-page bound.
+#[inline]
+pub fn pagecache_capacity_pages() -> usize {
+    PC_CAPACITY_PAGES.load(Ordering::Relaxed)
+}
+
+/// Derive the runtime cache bound from usable RAM and publish it.
+///
+/// Runs after `pmm::init` (and before any mounted-file I/O) from `vfs::init`:
+///
+/// ```text
+/// capacity_pages = clamp(usable_ram_pages / 8, 8192, 32768)
+/// ```
+///
+/// The lower clamp preserves the old fixed 32 MiB cache on tiny guests; the
+/// upper clamp is 128 MiB because that is the largest capacity the u16 slot
+/// id in the frame owner tag can address with the 2x table.  This is a bound,
+/// not an allocation: pages are still taken from the PMM one fill at a time.
+pub fn pagecache_init_capacity() -> usize {
+    let total_pages = (crate::pmm::stats().total / PC_PAGE_SIZE) as usize;
+    let mut cap = total_pages / PC_RAM_DIVISOR;
+    if cap < PC_MIN_CAPACITY_PAGES {
+        cap = PC_MIN_CAPACITY_PAGES;
+    }
+    if cap > PC_MAX_CAPACITY_PAGES {
+        cap = PC_MAX_CAPACITY_PAGES;
+    }
+    PC_CAPACITY_PAGES.store(cap, Ordering::Release);
+    crate::sprintln!(
+        "pagecache: capacity {} pages = {} KiB (RAM {} MiB / {}, slots {})",
+        cap,
+        cap * (PC_PAGE_SIZE as usize) / 1024,
+        total_pages * (PC_PAGE_SIZE as usize) / (1024 * 1024),
+        PC_RAM_DIVISOR,
+        PC_SLOTS
+    );
+    cap
+}
 
 #[inline]
 unsafe fn pc_get(idx: usize) -> PcEntry {
@@ -2947,23 +3008,23 @@ unsafe fn pc_clear_owner(idx: usize, pa: u64) {
 }
 
 #[inline]
-unsafe fn pc_lru_prev(idx: usize) -> u16 {
-    core::ptr::read(core::ptr::addr_of!(PC_LRU_PREV).cast::<u16>().add(idx))
+unsafe fn pc_lru_prev(idx: usize) -> u32 {
+    core::ptr::read(core::ptr::addr_of!(PC_LRU_PREV).cast::<u32>().add(idx))
 }
 
 #[inline]
-unsafe fn pc_lru_next(idx: usize) -> u16 {
-    core::ptr::read(core::ptr::addr_of!(PC_LRU_NEXT).cast::<u16>().add(idx))
+unsafe fn pc_lru_next(idx: usize) -> u32 {
+    core::ptr::read(core::ptr::addr_of!(PC_LRU_NEXT).cast::<u32>().add(idx))
 }
 
 #[inline]
-unsafe fn pc_lru_set_prev(idx: usize, v: u16) {
-    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_PREV).cast::<u16>().add(idx), v);
+unsafe fn pc_lru_set_prev(idx: usize, v: u32) {
+    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_PREV).cast::<u32>().add(idx), v);
 }
 
 #[inline]
-unsafe fn pc_lru_set_next(idx: usize, v: u16) {
-    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_NEXT).cast::<u16>().add(idx), v);
+unsafe fn pc_lru_set_next(idx: usize, v: u32) {
+    core::ptr::write(core::ptr::addr_of_mut!(PC_LRU_NEXT).cast::<u32>().add(idx), v);
 }
 
 unsafe fn pc_lru_unlink(idx: usize) {
@@ -2971,7 +3032,7 @@ unsafe fn pc_lru_unlink(idx: usize) {
     let n = pc_lru_next(idx);
     // An unlinked slot has no neighbours.  Do not confuse it with a
     // single-element list (where the head itself has prev=next=NONE).
-    if PC_LRU_HEAD != idx as u16 && p == PC_LRU_NONE && n == PC_LRU_NONE {
+    if PC_LRU_HEAD != idx as u32 && p == PC_LRU_NONE && n == PC_LRU_NONE {
         return;
     }
     if p != PC_LRU_NONE {
@@ -2994,11 +3055,11 @@ unsafe fn pc_lru_push_front(idx: usize) {
     pc_lru_set_prev(idx, PC_LRU_NONE);
     pc_lru_set_next(idx, head);
     if head != PC_LRU_NONE {
-        pc_lru_set_prev(head as usize, idx as u16);
+        pc_lru_set_prev(head as usize, idx as u32);
     } else {
-        PC_LRU_TAIL = idx as u16;
+        PC_LRU_TAIL = idx as u32;
     }
-    PC_LRU_HEAD = idx as u16;
+    PC_LRU_HEAD = idx as u32;
 }
 
 #[inline]
@@ -3052,7 +3113,7 @@ unsafe fn pc_locate(
 /// Find an entry by physical page.  Removed entries stay reachable until their
 /// last mapping drops.  The dense frame owner is the primary path; the PA hint
 /// is a bounded fallback for a stale owner tag.  There is deliberately no
-/// 16 Ki-slot scan here.
+/// whole-table scan here.
 unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
     if let Some((slot, gen)) = crate::frame::owner(pa) {
         let idx = slot as usize;
@@ -3064,7 +3125,7 @@ unsafe fn pc_find_pa(pa: u64) -> Option<usize> {
         }
     }
     let hint = (pa >> 12) as usize & PC_MASK;
-    let cand = core::ptr::read(core::ptr::addr_of!(PC_PA_MAP).cast::<u16>().add(hint)) as usize;
+    let cand = core::ptr::read(core::ptr::addr_of!(PC_PA_MAP).cast::<u32>().add(hint)) as usize;
     if cand != 0 {
         let idx = cand - 1;
         let e = pc_get(idx);
@@ -3104,7 +3165,7 @@ unsafe fn pc_remove_locked(idx: usize) -> Option<u64> {
 
 /// Evict the oldest clean, unreferenced entry.  The LRU tail is O(1); dirty,
 /// referenced or removed entries are skipped backwards, which keeps eviction
-/// deterministic without a 16 Ki table scan.
+/// deterministic without a whole-table scan.
 unsafe fn pc_evict_locked() -> Option<u64> {
     let mut cur = PC_LRU_TAIL;
     while cur != PC_LRU_NONE {
@@ -3136,7 +3197,7 @@ unsafe fn pc_insert_locked(
     pa: u64,
 ) -> Result<(usize, Option<u64>), ()> {
     let mut victim = None;
-    if PC_USED >= PC_CAPACITY_PAGES {
+    if PC_USED >= pagecache_capacity_pages() {
         match pc_evict_locked() {
             Some(v) => victim = Some(v),
             None => return Err(()),
@@ -3189,8 +3250,8 @@ unsafe fn pc_insert_locked(
     crate::frame::set_flags(pa, crate::frame::FLAG_CACHE);
     pc_lru_push_front(idx);
     core::ptr::write(
-        core::ptr::addr_of_mut!(PC_PA_MAP).cast::<u16>().add((pa >> 12) as usize & PC_MASK),
-        (idx + 1) as u16,
+        core::ptr::addr_of_mut!(PC_PA_MAP).cast::<u32>().add((pa >> 12) as usize & PC_MASK),
+        (idx + 1) as u32,
     );
     PC_USED += 1;
     Ok((idx, victim))
@@ -3837,7 +3898,7 @@ pub unsafe fn pagecache_drop_mount(mount_id: u8, mount_gen: u32) {
 
 pub fn pagecache_stats() -> PageCacheStats {
     let mut s = PageCacheStats {
-        capacity_pages: PC_CAPACITY_PAGES as u64,
+        capacity_pages: pagecache_capacity_pages() as u64,
         resident_pages: 0,
         dirty_pages: 0,
         mapped_refs: 0,

@@ -1,8 +1,9 @@
 # Bounded file-backed page cache and demand-paged file mappings
 
-Status: M1 implementation in the live kernel (branch `pagecache`).  This is a
-real VFS/page-fault implementation, not a userspace shim.  QEMU TCG executes
-FerrumOS itself; no Linux kernel or VM is involved.
+Status: M1 implementation in the live kernel, with the RAM-derived capacity on
+branch `pagecache-sizing`.  This is a real VFS/page-fault implementation, not
+a userspace shim.  QEMU TCG executes FerrumOS itself; no Linux kernel or VM is
+involved.
 
 This document states exactly what is implemented, the capacity and coherency
 rules, the PMM evidence, and what remains missing.  It does not claim Firefox,
@@ -54,25 +55,43 @@ A cache entry is keyed by:
   is treated conservatively and invalidates both paths anyway.
 * The page index is always 4 KiB.  There are no huge cache pages.
 
-Metadata is a fixed open-addressed hash table.  Eviction scans the bounded
-table for the least-recently-used clean entry with `refs == 0` (a full-table
-scan, chosen so an early page is deterministically reclaimed after enough
-insertions); this is an M1 LRU approximation, not a global reclaim policy.
+Metadata is a fixed open-addressed hash table sized for the maximum cache
+bound.  Eviction walks the intrusive LRU list backwards from the tail and
+takes the first clean entry with `refs == 0`; this is an M1 LRU, not a global
+reclaim policy.
 
 | item | value |
 | --- | --- |
-| hash slots | 16384 (`PC_SLOTS`) |
-| data capacity | 8192 pages = **32 MiB** (`PC_CAPACITY_PAGES`) |
+| hash slots | 65536 (`PC_SLOTS`, 50% load at the ceiling) |
+| data capacity | **runtime**: `clamp(usable_ram_pages / 8, 8192, 32768)` |
+| capacity floor | 8192 pages = 32 MiB (the old fixed size) |
+| capacity ceiling | 32768 pages = 128 MiB |
 | entry | 40 bytes: key, PA, refs, tick, state/flags |
-| table size | 640 KiB `.bss`, plus a 32 KiB PA-hint array |
+| table size | 2.5 MiB `.bss`, plus 896 KiB of PA-hint/LRU/owner side arrays |
 | allocation | data pages come from the PMM only when a page is filled |
-| eviction | oldest-tick scan over clean, unreferenced entries |
+| eviction | O(1) LRU tail over clean, unreferenced entries |
+
+The capacity is a bound, not a reservation: a guest with 1 GiB of usable RAM
+selects about 127 MiB, a 2 GiB guest selects the 128 MiB ceiling, and a guest
+whose RAM/8 is below 32 MiB keeps the floor.  The ceiling is deliberate: it is
+1/8 of a 1 GiB guest and 1/16 of a 2 GiB guest, leaves most RAM for user
+address spaces (there is no swap or reclaim-to-disk), and still fits the
+16-bit slot id packed into the dense frame owner tag.  The hash table is sized
+for the ceiling once, so resizing at boot cannot fail and no heap allocation
+happens in the page-cache path.
+
+On the current build the page-cache metadata is 2.9 MiB of `.bss` (2.5 MiB
+entry table + 128 KiB owner generations + 256 KiB PA hints) plus 512 KiB of
+initialized `.data` for the two u32 LRU link arrays.  The loaded `kernel.bin`
+grows by about 0.45 MiB; `__stack_top` moves from `0x01d11000` to
+`0x01fb1000` (29.1 -> 31.7 MiB), still 48.3 MiB below the linker's 80 MiB
+image+stack bound.
 
 There is no heap growth proportional to file size and no per-file object.
-Entries above the capacity are evicted; if every entry is mapped or dirty, a
-fill fails and `read(2)` falls back to a direct filesystem read (mapping
-faults report ENOMEM).  The kernel binary and boot stack remain far below the
-64 MiB link bound (`__stack_top` is about 22.9 MiB on this build).
+Entries above the runtime capacity are evicted; if every entry is mapped or
+dirty, a fill fails and `read(2)` falls back to a direct filesystem read
+(mapping faults report ENOMEM).  The kernel binary and boot stack remain far
+below the 64 MiB link bound (`__stack_top` is printed by the build gate).
 
 ## 3. Ownership, reference counts and PTE bits
 
@@ -222,14 +241,17 @@ Coherency limits (honest):
 `/proc/pagecache` prints one line:
 
 ```
-capacity_pages=8192 resident_pages=N dirty_pages=N mapped_refs=N
+capacity_pages=N resident_pages=N dirty_pages=N mapped_refs=N
 removed_pages=N hits=N misses=N readahead=N evictions=N
 invalidations=N writebacks=N write_errors=N
 ```
 
-`resident_pages` includes removed-but-still-mapped entries; `mapped_refs` is
-the sum of live PTE/pin references.  The file is generated on `open(2)` from
-`vfs::pagecache_stats()` (it is a snapshot, not a live procfs sequence file).
+`capacity_pages` is the live RAM-derived bound (8192..32768), not a compile
+constant.  `resident_pages` includes removed-but-still-mapped entries;
+`mapped_refs` is the sum of live PTE/pin references.  The file is generated on
+`open(2)` from `vfs::pagecache_stats()` (it is a snapshot, not a live procfs
+sequence file).  Boot also prints one `pagecache: capacity ...` line with the
+usable-RAM figure and the slot count.
 
 ## 8. Proof points
 
@@ -237,30 +259,35 @@ the sum of live PTE/pin references.  The file is generated on `open(2)` from
 binary, puts it at `/disk/bin/pagecache-probe`, creates a dedicated 128 MiB
 FFS2 volume on `ata0s`, and runs two phases.
 
-Phase 1 (`/mnt/pc`, writable FFS2):
+Phase 1 (`/mnt/pc`, writable FFS2, 512 MiB image):
 
-1. creates a 64 MiB file and maps it `PROT_READ|MAP_PRIVATE`; PMM free bytes
+1. reads `/proc/pagecache` and validates the runtime capacity against
+   `sysinfo.totalram`: 32 MiB floor <= capacity <= 128 MiB ceiling, and when
+   the RAM-derived branch (not the clamps) is in use the capacity is within
+   8 MiB of `totalram/8` (`PC-CAPACITY-OK`);
+2. creates a 64 MiB file and maps it `PROT_READ|MAP_PRIVATE`; PMM free bytes
    after `mmap` and after touching four selected pages stay within 512 KiB of
    baseline (`PC-LAZY-OK`);
-2. `mincore` reports only the touched pages (`PC-MINCORE-OK`);
-3. a second 8-page private read-only mapping reuses the cache pages: PMM drop
+3. `mincore` reports only the touched pages (`PC-MINCORE-OK`);
+4. a second 8-page private read-only mapping reuses the cache pages: PMM drop
    is page-table-sized and the hit counter advances (`PC-SHARE-OK`);
-4. two private COW pages are written; each consumes exactly a private page,
+5. two private COW pages are written; each consumes exactly a private page,
    while the read-only mappings still see the original bytes (`PC-COW-OK`);
-5. `MADV_DONTNEED` makes the range non-resident and the next read re-fills it
+6. `MADV_DONTNEED` makes the range non-resident and the next read re-fills it
    (`PC-DONTNEED-OK`);
-6. a mapping extending 8 MiB past EOF reads zeros while the last in-file
+7. a mapping extending 8 MiB past EOF reads zeros while the last in-file
    page still has its data (`PC-EOF-OK`);
-7. eight fork/COW cycles over 64 touched cache pages return all PMM bytes and
+8. eight fork/COW cycles over 64 touched cache pages return all PMM bytes and
    do not corrupt the parent (`PC-FORK-OK`);
-8. truncating an 8 MiB file to 4 MiB drops the two cached pages at/after the
+9. truncating an 8 MiB file to 4 MiB drops the two cached pages at/after the
    new EOF, keeps the prefix, and zero-fills the new tail (`PC-TRUNC-OK`);
-9. two `MAP_SHARED` writable mappings agree, and `msync` clears dirty pages
-   and increments the writeback counter (`PC-SHARED-WRITE-OK`);
-10. a 34 MiB sequential read pushes the 32 MiB cache to capacity, evicts
-    clean pages, never exceeds capacity, and a later `pread` of an evicted
-    page misses and returns the on-disk signature (`PC-EVICT-OK`,
-    `PC-RELOAD-OK`).
+10. two `MAP_SHARED` writable mappings agree, and `msync` clears dirty pages
+    and increments the writeback counter (`PC-SHARED-WRITE-OK`);
+11. a sequential read of `capacity + 16 MiB` unique sparse pages pushes the
+    runtime cache to its bound, evicts clean pages, never exceeds capacity,
+    and a later `pread` of page 0 (the oldest page of that scan) misses and
+    returns the on-disk signature (`PC-EVICT-OK`, `PC-RELOAD-OK`,
+    `PC-RELOAD` of the msync'd page still sees the written bytes).
 
 The harness then `umount`s and re-`mount`s the same FFS2 volume.  Phase 2
 recreates the same paths with new content and verifies that no old page is
@@ -276,58 +303,102 @@ The existing gates remain in the same `make test-linux` run:
 (2 MiB libc above 4 GiB), `demand_mmap.c`, `cow_fork.c`, the static/dynamic/
 PIE glibc binaries and the IPC suite.
 
+### Repeated-read benchmark
+
+`make test-pagecache-bench` runs `tests/linux/pagecache_bench.py`, which boots
+the same static probe in `bench` mode with the current kernel:
+
+```
+linux /disk/bin/pagecache-probe bench /disk 96 3
+```
+
+The probe creates a 96 MiB real file (12 x 8 MiB writes), verifies every
+64 KiB read, and times three sequential passes.  Pass 1 is cold because writes
+invalidate the file's cached pages.  On a 1 GiB guest the runtime bound is
+about 127 MiB, so the whole file is retained and pass 2/3 are hits; on the
+baseline kernel (fixed 8192 pages) the cyclic scan thrashes and pass 2/3
+re-read it.
+
+It then drops the file's clean pages with `POSIX_FADV_DONTNEED`, sets
+`POSIX_FADV_RANDOM` (so adaptive readahead cannot hide fills), and runs 16384
+random 4 KiB reads per pass over the same file.  Those reads touch about
+64 MiB of unique pages: the baseline 32 MiB cache cannot hold them and must
+fetch roughly half from disk, while the runtime bound holds all of them.  This
+is the latency-sensitive half of the benchmark; the sequential half reports
+disk fills (readahead insertions), because demand misses are hidden by
+readahead there.  The script can be pointed at a baseline build:
+
+```
+python3 tests/linux/pagecache_bench.py \
+    --kernel /tmp/ferrum-pagecache-base/build/kernel.bin \
+    --fs /tmp/ferrum-pagecache-base/build/ffs2.img \
+    --expect thrash --tag baseline
+```
+
+It prints per-pass milliseconds, MiB/s, hits, misses, readahead and evictions
+for both kernels; no ratio is reported unless both sides ran the same binary,
+workload and guest RAM.  `--memory` selects the guest size so the same command
+can show the 1 GiB / 2 GiB capacity selection.
+
 ## 9. Recorded evidence
 
 From the `make test-linux` run on this branch (QEMU TCG, 1 GiB guest,
 `build/linux-abi.log`):
 
 ```
-PC-LAZY-OK map_drop=0 touch_drop=36864 cache_pages=1627
+pagecache: capacity 32751 pages = 131004 KiB (RAM 1023 MiB / 8, slots 65536)
+PC-CAPACITY-OK capacity=32751 totalram_pages=262015 min=8192 max=32768
+PC-LAZY-OK map_drop=0 touch_drop=36864 cache_pages=1829 capacity=32751
 PC-MINCORE-OK
-PC-SHARE-OK drop=4096 hits_delta=2
+PC-SHARE-OK drop=12288 hits_delta=5
 PC-COW-OK drop=8192
 PC-DONTNEED-OK
 PC-EOF-OK
-PC-FORK-OK before=977428480 after=977428480 delta=0
-PC-TRUNC-OK resident_before=1695 resident_after=1693
+PC-FORK-OK before=963231744 after=963231744 delta=0
+PC-TRUNC-OK resident_before=2884 resident_after=2868
 PC-SHARED-WRITE-OK writebacks=1 dirty=0
-PC-EVICT-OK resident=8192 capacity=8192 evictions=2397 \
-  free_before=977416192 free_after=950792192
-PC-RELOAD-OK misses_delta=1
-PC-PMM start=977756160 final=984346624
+PC-EVICT-OK resident=32751 capacity=32751 evictions=6948 \
+  evict_len=150925312 free_before=963219456 free_after=840753152
+PC-RELOAD-OK misses_delta=4
+PC-PMM start=967479296 final=974901248
 PC-PHASE1-OK
-PC-STALE-OK first=P resident=229
+PC-STALE-OK first=P resident=231
 PC-PHASE2-OK
 ```
 
 Interpretation:
 
+* `PC-CAPACITY-OK capacity=32751 ... totalram_pages=262015`: the runtime bound
+  is `clamp(262015 / 8, 8192, 32768) = 32751` pages, ~127.9 MiB.  The probe
+  also passes on a 2 GiB guest (32768 pages, the ceiling) and would fail if
+  the kernel returned the old literal 8192 while `totalram/8` was larger.
 * `PC-LAZY-OK map_drop=0`: `mmap` of the 64 MiB file allocated **zero** PMM
-  bytes (the base tree already had lazy large *private* file faulting; this
-  milestone additionally makes shared and small file mappings lazy and backs
-  all of them with shared cache pages).  `touch_drop=36864` after touching four pages (offsets 0, 4 KiB,
+  bytes.  `touch_drop=36864` after touching four pages (offsets 0, 4 KiB,
   32 MiB, 64 MiB-4 KiB) is 36 KiB = four 4 KiB data pages plus five page-table
-  pages; `cache_pages=1627` are the `/disk` executable pages cached by earlier
+  pages; `cache_pages=1829` are the `/disk` executable pages cached by earlier
   tests, not the 64 MiB file.
-* `PC-SHARE-OK drop=4096 hits_delta=2`: the second private read-only mapping
-  of the same two pages cost one page-table page and hit the cache twice.
+* `PC-SHARE-OK drop=12288 hits_delta=5`: the second private read-only mapping
+  of the same two pages cost three page-table pages (the mapping's
+  fault-around touches a wider cluster) and hit the cache five times.
 * `PC-COW-OK drop=8192`: two private writes allocated exactly two 4 KiB
   copies, and the shared cache page still read the original bytes.
 * `PC-FORK-OK ... delta=0`: eight fork/COW cycles over 64 touched cache pages
   returned every PMM byte.
-* `PC-TRUNC-OK resident_before=1695 resident_after=1693`: shrinking 8 MiB to
-  4 MiB dropped exactly the two cached pages at/after the new EOF.
+* `PC-TRUNC-OK resident_before=2884 resident_after=2868`: shrinking 8 MiB to
+  4 MiB dropped the cached pages at/after the new EOF.
 * `PC-SHARED-WRITE-OK writebacks=1 dirty=0`: two MAP_SHARED views agreed and
   `msync` wrote one page back through FFS2, leaving no dirty page.
-* `PC-EVICT-OK resident=8192 capacity=8192 evictions=2397`: a 34 MiB
-  sequential read filled the cache to its exact 32 MiB bound and evicted
-  2397 clean pages (`free_before` to `free_after` accounts for the ~32 MiB
-  cache plus page tables/mapping).
-* `PC-RELOAD-OK misses_delta=1`: a page evicted by that scan missed and was
-  re-read from FFS2 (the `'D'` signature at 2 MiB).  `PC-PMM final` is
-  larger than `start` because the pre-existing `/disk` cache pages were
-  evicted during the scan; it is not an allocation leak (the fork cycles and
-  the post-`munmap` counts are the leak checks).
+* `PC-EVICT-OK resident=32751 capacity=32751 evictions=6948`: a sequential
+  read of 150,925,312 bytes (`capacity + 16 MiB` sparse pages) filled the
+  cache to its exact runtime bound and evicted 6948 clean pages.  `free_before`
+  to `free_after` falls by 122 MiB, matching the ~128 MiB cache bound; resident
+  never exceeds capacity.
+* `PC-RELOAD-OK misses_delta=4`: the four pages reloaded after the scan (the
+  msync'd page, the 32 MiB/2 MiB signatures and page 0 of the pressure file)
+  were all evicted and came back from FFS2.  `PC-PMM final` is larger than
+  `start` because the pre-existing `/disk` cache pages were evicted during the
+  scan; it is not an allocation leak (the fork cycles and post-`munmap` counts
+  are the leak checks).
 * `PC-STALE-OK first=P`: after `umount`/`mount`, phase 2 saw its new `'P'`
   page and not the phase-1 `"shared-page"` cache content.
 
@@ -339,16 +410,59 @@ PASS page cache mount generation: unmount/remount never serves stale file pages
 RESULT: PASS
 ```
 
+### Repeated-read A/B (QEMU TCG, 1 GiB guest)
+
+Both kernels are the same base commit (`e5115f4e`) and ran the same probe
+binary against the same 96 MiB file in a throwaway copy of the default FFS2
+image.  The baseline kernel has the old fixed 8192-page (32 MiB) cache; the
+candidate has the runtime bound (32751 pages = 127.9 MiB on this guest).
+Logs: `/tmp/ferrum-pagecache-bench-{baseline,candidate}.log`.
+
+| phase | pass | baseline 32 MiB | candidate runtime |
+| --- | --- | --- | --- |
+| sequential 96 MiB | 1 | 1609 ms, 24575 disk fills, 16615 evictions | 1591 ms, 24575 disk fills, 0 evictions |
+| sequential 96 MiB | 2 | 1603 ms, **24575 disk fills**, 24576 evictions | 1596 ms, **0 disk fills**, 0 evictions |
+| sequential 96 MiB | 3 | 1601 ms, **24575 disk fills**, 24576 evictions | 1584 ms, **0 disk fills**, 0 evictions |
+| random 4 KiB, 16384 reads | 1 | 15220 ms, 12482 misses | 14904 ms, 11954 misses |
+| random 4 KiB, 16384 reads | 2 | 14733 ms, **10931 misses** | 11340 ms, **0 misses** |
+| random 4 KiB, 16384 reads | 3 | 14506 ms, **10931 misses** | 12701 ms, **0 misses** |
+
+Interpretation, without overclaiming:
+
+* The sequential 96 MiB working set is 3x the old capacity.  The baseline
+  re-reads all 24,575 file pages from FFS2 on every pass; the candidate reads
+  them once and then serves the passes from RAM.  That is the direct answer to
+  the 3.2 GiB-read Firefox observation: the read traffic, not just the
+  resident count, is bounded by capacity.
+* Sequential wall time is **flat** (about 1.6 s either way).  Under TCG the
+  FFS2/ATA DMA stream and the page-cache-to-user copy both run near 60 MiB/s,
+  and the 64 KiB read loop is syscall/lookup-bound; no latency speedup is
+  claimed for that half.
+* The random phase disables readahead and touches about 64 MiB of unique
+  pages.  The baseline's 32 MiB cache misses 10,931 of 16,384 reads on every
+  later pass; the candidate misses 0.  The last pass is 14,506 -> 12,701 ms
+  (~1.14x), and the pass-2/3 average is 14.6 -> 12.0 s (~1.22x), but the
+  candidate run varied by 12% between passes, so this is a modest,
+  noise-bounded latency result, not a headline speedup.
+* Both guests kept the cache at or below the reported bound (`resident <=
+  capacity`) and the probe never observed a fill beyond it.  The cache is a
+  bound, not a reservation: free PMM only falls as pages are actually filled.
+
+The A/B was run with `QEMU_SLOTS=1` on the shared host; repeated runs on a
+quiet machine may shift the millisecond figures, not the miss/fill counts.
+
 ## 10. Building and running a focused probe
 
 ```
-make test-linux
+make test-linux                 # capacity/eviction correctness probe
+make test-pagecache-bench       # repeated-read timing/miss benchmark
 ```
 
-The page-cache phase is inside `tests/linux/abi_test.py`; there is no separate
-Makefile target because it shares the fs image, hostfs injection and QEMU
-boot with the rest of the Linux ABI gate.  The full serial transcript is
-`build/linux-abi.log`.
+The page-cache phase is inside `tests/linux/abi_test.py`; it shares the fs
+image, hostfs injection and QEMU boot with the rest of the Linux ABI gate.
+The full serial transcript is `build/linux-abi.log`.  The benchmark target
+uses `tests/linux/pagecache_bench.py` and runs on the normal `/disk` image in
+a throwaway copy; its log path is printed on success.
 
 ## 11. Gaps / next steps, in order
 
@@ -362,7 +476,13 @@ boot with the rest of the Linux ABI gate.  The full serial transcript is
    buffer or an eager image copy.
 4. **Per-mount/cgroup accounting and policy**, `posix_fadvise`, readahead
    tuning, and page-cache writes that update live mappings.
-5. **Real-hardware validation** and a physical disk/IOMMU run; QEMU TCG is the
+5. **Scan-resistant eviction**: the cache now holds a 96 MiB working set on a
+   1 GiB guest, but plain LRU is still worst-case for a cyclic scan larger
+   than the bound (each pass evicts the pages needed by the next).  A
+   second-chance/2Q policy is the next capacity-adjacent improvement; the
+   benchmark deliberately uses a working set that fits so it does not
+   overstate what the larger bound buys.
+6. **Real-hardware validation** and a physical disk/IOMMU run; QEMU TCG is the
    only evidence today.
 
 None of these gaps is hidden by the tests, and Firefox/Zen remain explicitly
