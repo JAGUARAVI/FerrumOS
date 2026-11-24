@@ -511,3 +511,42 @@ browser native/TLS/HTTP2). No push or physical-hardware claim is made.
   `desktop-snap-merge` worktree; the clipboard/cheatsheet conflict is
   resolved and its 53-program userland build passed.  Its full image and
   desktop/Wayland gates remain pending.
+
+## 2026-11-24 Linux O_PATH path descriptors
+
+- Worktree `/tmp/ferrum-opath`, branch `linux-opath`, implementation commit
+  **`5f9fa455`** (base `892ce218`; includes WIP commit `ac37c9ff`); this
+  documentation commit follows it.  `O_PATH` is a status bit
+  on the shared open-file description (`kernel/src/fdtable.rs`); `do_open`
+  keeps it for both status sites, skips read/write/truncate access checks, and
+  `O_NOFOLLOW|O_PATH` opens the symlink node.  `read`/`write`/`pread64`/
+  `pwrite64`, file `mmap`, `fchmod` and `fchown` reject an `O_PATH`
+  description with `EBADF`.
+- The `openat2` failure was an aliasing bug: `O_TMPFILE` is the full
+  `__O_TMPFILE|O_DIRECTORY` combination (`0x410000`), so the old
+  `flags & (O_TMPFILE|O_DIRECT)` test classified `O_PATH|O_DIRECTORY`
+  (`0x210000`) as an unsupported `O_TMPFILE` and returned `EOPNOTSUPP`.
+  `sys_openat2` now demands the complete combination, keeps `O_DIRECT`
+  rejection separate, returns `EINVAL` for a bare `__O_TMPFILE` bit and lets
+  `O_PATH|O_DIRECTORY` open normally.  The temporary `OPENAT2-O-PATH`
+  diagnostic is gone; `tests/linux/modern_probe.c` covers the directory open,
+  the `O_TMPFILE`/`O_DIRECT` refusals and the bare-bit `EINVAL`.
+- Evidence: `make kernel` produced a 12,522,752-byte `build/kernel.bin`;
+  `make image` produced both 512 MiB hybrid images; `make test-linux` **RC 0**
+  (matrix current; ABI `RESULT: PASS` in `build/linux-abi.log`, IPC
+  `RESULT: PASS` in `build/linux-ipc.log`).  The modern probe printed
+  `MODERN-PROBE start`, `SIGNALFD-OK`, `OPENAT2-OK`, `CLONE3-OK`,
+  `PIDFD-GETFD-OK`, `EPOLL-OK`, `MODERN-OK`, then `linux: pid 3 exited (0)`,
+  with zero `MODERN-FAIL`/`MODERN-MISMATCH` lines (the probe prints those per
+  failed check, including the O_PATH regular/dir, read/write/fchmod and dirfd
+  `openat` cases).  `make test` passed **36/36 BIOS** and **36/36 UEFI**
+  (`0 failed, 0 skipped`, both `RESULT: PASS`); `make verify` passed **21/21**
+  for each hybrid image; `python3 tests/linux/syscall_matrix.py` then
+  `--check` reported the TSV current with no diff.
+- Limits: `O_TMPFILE` and `O_DIRECT` are **not** implemented and remain
+  explicit `EOPNOTSUPP` paths; symlink `O_PATH` has no
+  `readlinkat` empty-path/`AT_EMPTY_PATH` support, so it is limited to
+  `fstat`-style metadata; `O_PATH|O_CREAT` is not separately rejected.  No
+  merge or push was performed.  Merge with
+  `git -C /home/ubuntu/my_own_os merge --no-ff linux-opath`, or cherry-pick
+  the three branch commits (`ac37c9ff`, `5f9fa455` and this docs commit).
