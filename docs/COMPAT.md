@@ -25,7 +25,7 @@ claimed.
 | Target | State | Gate |
 |---|---|---|
 | Firefox 160.0.1 `--version` | Partial: recorded passes on BIOS virtio-blk+FFS2, BIOS ATA and (older evidence) UEFI ATA; UEFI was not repeated in the latest sample | `make test-firefox` (`version` stage) |
-| Firefox headless page/PNG | Blocked before userspace/page; 1200 s page trace in FFS2 commit/refcount metadata, 180 s clone3 run still in kernel library loading | `make test-firefox` (`headless`, `page`) |
+| Firefox headless about:blank PNG | **Guest-proven on the BIOS page-cache build** (1366x768 blank PNG, exit 0, NSS 120 roots); real page/window blocked | `make test-firefox` (`headless`, `page`) |
 | Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
 | GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
 | GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
@@ -115,7 +115,7 @@ Evidence: `tests/firefox/firefox_test.py` (`version` stage),
 
 ### Headless startup and what is blocked
 
-The recorded headless run reaches:
+The recorded pre-page-cache headless run reaches:
 
 ```text
 *** You are running in headless mode.
@@ -125,7 +125,13 @@ WARNING: Locale not supported by C library. Using the fallback 'C' locale.
 linux: build_stack enter argc=18 envc=29
 ```
 
-The latest page command then timed out at 1200 s.  Its serial transcript shows
+A page-cache build (`7c3b4c58`) later cleared the headless about:blank stage on
+BIOS: Firefox printed `*** You are running in headless mode.`, exited 0, wrote a
+1366x768 blank `/disk/ff-blank.png`, and the host query read all 120 trusted
+roots from the guest profile.  No `gfxtest`/`EOPNOTSUPP` line appeared in that
+trace.  This is an about:blank screenshot, not a real page or window.
+
+The pre-page-cache page command then timed out at 1200 s.  Its serial transcript shows
 84+ full FFS2 commits of ~146..153 metadata blocks each at 250..1000 ms, with
 hot kernel RIPs in `ffs2_rw::commit::refcount_items` and derived-tree B-tree
 work.  ATA bus-master DMA is active, so the disk driver is no longer the

@@ -39,7 +39,9 @@ under QEMU TCG.  Each firmware path boots from a fresh sparse copy of the image,
 so profile/cache writes do not leak between runs.  `FIREFOX_IMAGE=<image>` and
 `FIREFOX_TIMEOUT=<seconds>` allow a focused run without changing the default.
 
-Current measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
+Page-cache build (2026-11-24, kernel 7c3b4c58): `--stage headless --timeout 600` **PASSED** on BIOS — Firefox printed `*** You are running in headless mode.`, exited 0, and wrote `/disk/ff-blank.png` (1366x768, 5,763 bytes, sha256 `6d46b98e...`); the host NSS query read 120 trusted roots from the guest profile.  No `gfxtest`/`EOPNOTSUPP` line appeared.  This is about:blank only; no real page/window/network/Zen claim.
+
+Earlier measured status (2026-11-24, merged ATA DMA/ASLR/font/net-socket main):
 `--version` passes on BIOS with virtio-blk+FFS2 and on ATA.  ATA bus-master DMA
 is active (`ata0m: bus-master DMA enabled`, `first DMA read ok`), so the old
 `ata::Ata::wait_drq`/`ata::insw` PIO stall is gone.  The 1200 s headless page
