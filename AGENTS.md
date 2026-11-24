@@ -216,10 +216,13 @@ The user's explicit steering for this repository:
   Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on BIOS and
   UEFI ATA and Firefox writes a profile; the NSS SQL DB is staged and
   queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven.
-  The latest headless trace produced no EOPNOTSUPP; its stall resolves to
-  `ferrum_kernel::ata::insw` on the 2 GiB FFS2 image.  ATA bus-master DMA with
-  PIO fallback is merged for the retest.  See `tests/firefox/README.md` and
-  `docs/FIREFOX.md`.
+  The latest headless trace produced no EOPNOTSUPP.  ATA bus-master DMA is
+  active (`ata0m: bus-master DMA enabled`, `first DMA read ok`) and the old
+  `ata::insw` PIO stall is gone; sampled CPL=0 RIPs during the page command
+  are now in `ffs2_rw::commit::refcount_items` and derived-tree B-tree work,
+  so the active blocker is FFS2 commit metadata, not the disk driver.  The
+  page command had not returned when sampled; no page/window/PNG is claimed.
+  See `tests/firefox/README.md` and `docs/FIREFOX.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB

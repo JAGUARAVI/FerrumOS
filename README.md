@@ -197,7 +197,7 @@ sync
 | NVMe / AHCI block access | working — polled `nvme` / `ahci` shell commands; also mountable filesystem volumes |
 | Networking | working — poll-mode e1000: ARP, IPv4, ICMP, UDP, DNS A, TCP client/server, DHCP/NTP; native sockets 33–38 and Linux AF_INET TCP/UDP; IPv6 `::1` ICMPv6/UDP/TCP + Linux `AF_INET6` loopback, no external IPv6 |
 | USB HID + mass storage | working — xHCI HID keyboard/mouse/tablet and BOT/SCSI `usb0` storage (FAT32/GPT/FFS2) on root ports and USB 2.0 hubs; hotplug HID/storage, EBUSY for mounted removal; no SuperSpeed hubs/UAS |
-| Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet. The latest trace stalls in ATA PIO (`ata::insw`) after Firefox starts; no EOPNOTSUPP was observed. ATA DMA is merged for the retest, guest NSS open is still unproven, and Zen has not run |
+| Native Firefox / Zen | Firefox 160.0.1 `--version` passes; no page/window/PNG yet. ATA bus-master DMA is active and the old `ata::insw` PIO stall is gone; the sampled page-command hot path is FFS2 commit metadata (`ffs2_rw::commit::refcount_items`). No EOPNOTSUPP was observed, guest NSS open is still unproven, and Zen has not run |
 | Dynamic linker (ld.so, PIE, high mmap) | working — Linux ABI, `make test-linux` |
 | Threads/futex (glibc pthreads) | working — `make test-threads` |
 | JavaScript runtime (QuickJS ES2020 / Boa ES2024) | working via Linux ABI — 2.17 MiB / 3.93 MiB static |
