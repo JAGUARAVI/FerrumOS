@@ -15713,6 +15713,56 @@ impl KSigAction {
     }
 }
 
+/// Bounded per-process `siginfo` queue.  Linux keeps a list of `sigqueue`
+/// objects (one per queued signal, with real-time signals able to queue more
+/// than once); this kernel keeps a fixed 64-entry array inside the heap
+/// allocated `SigState`, so raising or dequeuing a signal never allocates.
+/// Standard (non-real-time) signals coalesce: a second instance replaces the
+/// stored `siginfo` and keeps a single pending bit, exactly like Linux's
+/// `legacy_queue`.
+pub const SIGQ_MAX: usize = 64;
+
+/// Kernel-side subset of `siginfo_t`.  `encode_siginfo` expands it into the
+/// 128-byte x86_64 user layout.
+#[derive(Clone, Copy)]
+pub struct SigInfo {
+    pub signo: u8,
+    pub errno: i32,
+    pub code: i32,
+    pub pid: u32,
+    pub uid: u32,
+    pub status: i32,
+    pub value: u64,
+    pub utime: u64,
+    pub stime: u64,
+}
+
+impl SigInfo {
+    pub const fn none() -> Self {
+        SigInfo {
+            signo: 0,
+            errno: 0,
+            code: 0,
+            pid: 0,
+            uid: 0,
+            status: 0,
+            value: 0,
+            utime: 0,
+            stime: 0,
+        }
+    }
+}
+
+pub const SI_USER: i32 = 0;
+pub const SI_KERNEL: i32 = 0x80;
+pub const SI_QUEUE: i32 = -1;
+pub const SI_TKILL: i32 = -6;
+pub const CLD_EXITED: i32 = 1;
+pub const CLD_KILLED: i32 = 2;
+pub const CLD_DUMPED: i32 = 3;
+pub const CLD_STOPPED: i32 = 5;
+pub const CLD_CONTINUED: i32 = 6;
+
 /// Per-process signal state, heap allocated (64 actions are too large to
 /// embed in every task slot).
 pub struct SigState {
@@ -15722,6 +15772,10 @@ pub struct SigState {
     pub alt_sp: u64,
     pub alt_size: u64,
     pub alt_flags: u32,
+    /// Signals made deliverable by `rt_sigsuspend` even though the caller's
+    /// restored mask blocks them (consumed once by `deliver_pending`).
+    pub force: u64,
+    pub queue: [SigInfo; SIGQ_MAX],
 }
 
 impl SigState {
@@ -15733,6 +15787,8 @@ impl SigState {
             alt_sp: 0,
             alt_size: 0,
             alt_flags: 0,
+            force: 0,
+            queue: [SigInfo::none(); SIGQ_MAX],
         }
     }
 }
@@ -15740,6 +15796,152 @@ impl SigState {
 #[inline]
 fn sig_bit(sig: u64) -> u64 {
     1u64 << (sig - 1)
+}
+
+#[inline]
+fn is_rt_signal(sig: u64) -> bool {
+    (32..SIG_MAX as u64).contains(&sig)
+}
+
+/// Queue one `siginfo` instance.  Standard signals replace any stored entry,
+/// real-time signals append up to `SIGQ_MAX`; a full queue returns `EAGAIN`
+/// for a user `rt_sigqueueinfo` and is silently dropped for kernel senders.
+unsafe fn sig_queue_push(st: &mut SigState, si: SigInfo) -> Result<(), i32> {
+    if si.signo == 0 || si.signo as usize >= SIG_MAX {
+        return Err(EINVAL);
+    }
+    if is_rt_signal(si.signo as u64) {
+        for e in st.queue.iter_mut() {
+            if e.signo == 0 {
+                *e = si;
+                st.pending |= sig_bit(si.signo as u64);
+                return Ok(());
+            }
+        }
+        return Err(EAGAIN);
+    }
+    for e in st.queue.iter_mut() {
+        if e.signo == si.signo {
+            *e = si;
+            st.pending |= sig_bit(si.signo as u64);
+            return Ok(());
+        }
+    }
+    for e in st.queue.iter_mut() {
+        if e.signo == 0 {
+            *e = si;
+            st.pending |= sig_bit(si.signo as u64);
+            return Ok(());
+        }
+    }
+    Err(EAGAIN)
+}
+
+/// Remove one queued instance of `signo` (oldest first) and clear its pending
+/// bit when no instance remains.  Signals whose bit was set without a queue
+/// entry (page faults, timers) return a default `SI_USER` record.
+unsafe fn sig_queue_pop(st: &mut SigState, signo: u64) -> SigInfo {
+    let mut out = SigInfo::none();
+    out.signo = signo as u8;
+    out.code = SI_USER;
+    let mut found = false;
+    for e in st.queue.iter_mut() {
+        if e.signo as u64 == signo {
+            out = *e;
+            *e = SigInfo::none();
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        // No allocated record: synthesize the same minimal info Linux does
+        // when a fast-path signal had no sigqueue.
+    }
+    let more = st.queue.iter().any(|e| e.signo as u64 == signo);
+    if !more {
+        st.pending &= !sig_bit(signo);
+    }
+    out
+}
+
+unsafe fn sig_queue_has(st: &SigState, signo: u64) -> bool {
+    st.queue.iter().any(|e| e.signo as u64 == signo)
+}
+
+unsafe fn sig_queue_clear(st: &mut SigState) {
+    st.pending = 0;
+    st.force = 0;
+    for e in st.queue.iter_mut() {
+        *e = SigInfo::none();
+    }
+}
+
+/// Drop every queued instance whose bit is in `mask` (used when SIGCONT
+/// discards pending stop signals) and recompute the pending bits for them.
+unsafe fn sig_queue_drop_mask(st: &mut SigState, mask: u64) {
+    for e in st.queue.iter_mut() {
+        if e.signo != 0 && sig_bit(e.signo as u64) & mask != 0 {
+            *e = SigInfo::none();
+        }
+    }
+    st.pending &= !mask;
+}
+
+/// Write the 128-byte x86_64 `siginfo_t` layout.
+fn encode_siginfo(si: &SigInfo, out: &mut [u8; 128]) {
+    for b in out.iter_mut() {
+        *b = 0;
+    }
+    out[0..4].copy_from_slice(&(si.signo as u32).to_le_bytes());
+    out[4..8].copy_from_slice(&si.errno.to_le_bytes());
+    out[8..12].copy_from_slice(&si.code.to_le_bytes());
+    out[16..20].copy_from_slice(&si.pid.to_le_bytes());
+    out[20..24].copy_from_slice(&si.uid.to_le_bytes());
+    match si.code {
+        CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
+            out[24..28].copy_from_slice(&si.status.to_le_bytes());
+            out[32..40].copy_from_slice(&si.utime.to_le_bytes());
+            out[40..48].copy_from_slice(&si.stime.to_le_bytes());
+        }
+        _ => {
+            // `sigval_t` / SI_QUEUE payload.
+            out[24..32].copy_from_slice(&si.value.to_le_bytes());
+        }
+    }
+}
+
+/// True when `sig` would interrupt a `pause`/`rt_sigsuspend` wait: ignored
+/// and default-ignored signals do not, handled, stop and fatal signals do.
+unsafe fn signal_interrupts(st: &SigState, sig: u64) -> bool {
+    if sig == 0 || sig >= SIG_MAX as u64 {
+        return false;
+    }
+    let handler = st.actions[sig as usize].handler;
+    if handler == 1 {
+        return false;
+    }
+    if handler == 0 && sig_default_ignored(sig) && !is_job_stop(sig) {
+        return false;
+    }
+    true
+}
+
+unsafe fn interruptible_signal() -> bool {
+    match current_sig() {
+        Some(st) => {
+            let ready = st.pending & !st.blocked;
+            let mut m = ready;
+            while m != 0 {
+                let sig = m.trailing_zeros() as u64 + 1;
+                m &= !sig_bit(sig);
+                if signal_interrupts(st, sig) {
+                    return true;
+                }
+            }
+            false
+        }
+        None => false,
+    }
 }
 
 pub(crate) fn alloc_sig_state() -> u64 {
@@ -15823,7 +16025,48 @@ pub unsafe fn on_child_exit(parent: u32) {
                     st.pending |= sig_bit(SIGCHLD);
                 }
             } else {
-                st.pending |= sig_bit(SIGCHLD);
+                // Real `SI_CHLD` info: prefer a zombie (exit), then a stop or
+                // continue event that has not been reported yet.
+                let mut si = SigInfo::none();
+                si.signo = SIGCHLD as u8;
+                si.code = CLD_EXITED;
+                let mut found = false;
+                if let Some(c) = sched::find_zombie_child((*leader).id, -1, -1) {
+                    si.pid = ns_raw_to_local_pid(c.pid);
+                    si.status = c.code;
+                    si.code = if c.sig != 0 { CLD_KILLED } else { CLD_EXITED };
+                    found = true;
+                } else {
+                    for i in 0..sched::MAX_TASKS {
+                        let Some(c) = sched::task_mut(i as u32) else { continue };
+                        if (*c).used == 0
+                            || (*c).abi != ABI_LINUX
+                            || (*c).thread != 0
+                            || (*c).parent != (*leader).id
+                        {
+                            continue;
+                        }
+                        if (*c).stop_unreported != 0 {
+                            si.pid = ns_raw_to_local_pid((*c).id);
+                            si.status = (*c).stop_sig as i32;
+                            si.code = CLD_STOPPED;
+                            found = true;
+                            break;
+                        }
+                        if (*c).cont_unreported != 0 {
+                            si.pid = ns_raw_to_local_pid((*c).id);
+                            si.status = SIGCONT as i32;
+                            si.code = CLD_CONTINUED;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if !found {
+                    si.code = CLD_EXITED;
+                    si.status = 0;
+                }
+                let _ = sig_queue_push(st, si);
             }
         }
     }
@@ -15945,6 +16188,28 @@ pub fn drain_pty_events() {
 /// controlling terminal and clears the association; other threads/members
 /// keep the session id but cannot open `/dev/tty` without a terminal.
 pub unsafe fn on_task_exit(tgid: u32, sid: u32, thread: u8) {
+    // Every Linux task leaves its tracee/tracer relation behind; the stub in
+    // `ptrace_tracer_gone` resumes (or EXITKILLs) any tracee left stopped.
+    let slot = if thread == 0 {
+        tgid
+    } else {
+        let cur = sched::current();
+        if cur.is_null() {
+            return;
+        }
+        (*cur).id
+    };
+    let linux_task = match sched::task_mut(slot) {
+        Some(t) => (*t).used != 0 && (*t).abi == ABI_LINUX,
+        None => false,
+    };
+    if linux_task {
+        ptrace_tracee_dead(slot);
+        if thread == 0 {
+            ptrace_tracer_gone(tgid);
+            reset_task_proc_state(slot);
+        }
+    }
     if thread != 0 || sid == 0 || sid != tgid {
         return;
     }
@@ -15958,7 +16223,11 @@ unsafe fn terminate_current(sig: u64) -> ! {
 }
 
 const SIG_MAGIC: u64 = 0x4645_5252_554D_5346; // "FERRUMSF"
-const SIG_FRAME_BYTES: u64 = 168;
+/// restorer slot + private 160-byte register frame + a 128-byte `siginfo_t`
+/// for `SA_SIGINFO` handlers.  All three live below the interrupted RSP.
+const SIG_FRAME_BYTES: u64 = 296;
+const SIG_FRAME_SIGINFO: u64 = 168;
+const SA_SIGINFO_FLAG: u64 = 0x4;
 
 unsafe fn build_sig_frame(
     pml4: u64,
@@ -15966,6 +16235,7 @@ unsafe fn build_sig_frame(
     st: &mut SigState,
     sig: u64,
     act: &KSigAction,
+    info: &SigInfo,
     ret: i64,
 ) -> Result<(), i32> {
     if act.restorer == 0 || act.handler <= 1 {
@@ -16002,13 +16272,20 @@ unsafe fn build_sig_frame(
     if sp < 0x1_0000 {
         return Err(EFAULT);
     }
+    let mut sib = [0u8; 128];
+    encode_siginfo(info, &mut sib);
     write_user(pml4, sp, &act.restorer.to_le_bytes())?;
     write_user(pml4, sp + 8, &buf)?;
+    write_user(pml4, sp + SIG_FRAME_SIGINFO, &sib)?;
     st.blocked |= act.mask | sig_bit(sig);
     regs.user_rsp = sp;
     regs.user_rip = act.handler;
     regs.rdi = sig;
-    regs.rsi = 0;
+    regs.rsi = if act.flags & SA_SIGINFO_FLAG != 0 {
+        sp + SIG_FRAME_SIGINFO
+    } else {
+        0
+    };
     regs.rdx = sp + 8;
     regs.r8 = 0;
     regs.r9 = 0;
@@ -16025,13 +16302,31 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
     let pml4 = (*t).pml4;
     let st = current_sig()?;
     loop {
-        let ready = st.pending & !st.blocked;
+        let mut ready = st.pending & !st.blocked;
+        if st.force != 0 {
+            ready |= st.force & st.pending;
+            st.force = 0;
+        }
         if ready == 0 {
             return None;
         }
-        let sig = ready.trailing_zeros() as u64 + 1;
+        let mut sig = ready.trailing_zeros() as u64 + 1;
+        let mut info = sig_queue_pop(st, sig);
+        // A traced task stops before every signal action.  The tracer can
+        // suppress the signal (PTRACE_CONT signal 0) or inject another one.
+        if sig != SIGKILL && tracee_tracer(t) != 0 {
+            let cont = ptrace_signal_stop(regs, ret, sig, &info);
+            if cont == 0 {
+                continue;
+            }
+            if cont as u64 != sig {
+                sig = cont as u64;
+                info = SigInfo::none();
+                info.signo = cont;
+                info.code = SI_USER;
+            }
+        }
         let act = st.actions[sig as usize];
-        st.pending &= !sig_bit(sig);
         if act.handler == 1 {
             continue;
         }
@@ -16049,7 +16344,7 @@ unsafe fn deliver_pending(regs: &mut LinuxRegs, ret: i64) -> Option<i64> {
                 terminate_current(sig);
             }
         }
-        match build_sig_frame(pml4, regs, st, sig, &act, ret) {
+        match build_sig_frame(pml4, regs, st, sig, &act, &info, ret) {
             Ok(()) => return Some(0),
             Err(_) => terminate_current(sig),
         }
@@ -16117,6 +16412,685 @@ pub fn deliver_user_fault(f: &mut crate::idt::TrapFrame, sig: u64) -> bool {
         }
     }
     deliver_pending_trap(f)
+}
+
+// ---------------------------------------------------------------------------
+// ptrace(2): per-tracee state, real signal-delivery and syscall stops
+//
+// FerrumOS keeps the tracer relation and the stopped register image in a
+// bounded side table keyed by the tracee's scheduler slot.  A tracee stops on
+// its own kernel path (`ptrace_stop_current`) so its registers, address space
+// and signal frame are always the live ones; the tracer resumes it through
+// PTRACE_CONT/PTRACE_SYSCALL.  This is a process-level subset: only thread
+// group leaders attach, and no LDT/FPU/regset transfer is provided.
+// ---------------------------------------------------------------------------
+
+const PTRACE_O_TRACESYSGOOD: u32 = 0x0000_0001;
+const PTRACE_O_TRACEEXEC: u32 = 0x0000_0010;
+const PTRACE_O_EXITKILL: u32 = 0x0010_0000;
+const PTRACE_EVENT_EXEC: u8 = 4;
+const PTRACE_SYSCALL_SIG: u8 = 0x85;
+
+// `struct user_regs_struct` field indices (27 x u64, 216 bytes).
+const UR_R15: usize = 0;
+const UR_R14: usize = 1;
+const UR_R13: usize = 2;
+const UR_R12: usize = 3;
+const UR_RBP: usize = 4;
+const UR_RBX: usize = 5;
+const UR_R11: usize = 6;
+const UR_R10: usize = 7;
+const UR_R9: usize = 8;
+const UR_R8: usize = 9;
+const UR_RAX: usize = 10;
+const UR_RCX: usize = 11;
+const UR_RDX: usize = 12;
+const UR_RSI: usize = 13;
+const UR_RDI: usize = 14;
+const UR_ORIG_RAX: usize = 15;
+const UR_RIP: usize = 16;
+const UR_CS: usize = 17;
+const UR_EFLAGS: usize = 18;
+const UR_RSP: usize = 19;
+const UR_SS: usize = 20;
+const UR_FS_BASE: usize = 21;
+const UR_GS_BASE: usize = 22;
+const UR_DS: usize = 23;
+const UR_ES: usize = 24;
+const UR_FS: usize = 25;
+const UR_GS: usize = 26;
+const USER_REGS_BYTES: usize = 27 * 8;
+
+#[derive(Clone, Copy)]
+struct PtRegs {
+    r: [u64; 27],
+}
+
+impl PtRegs {
+    const fn new() -> Self {
+        PtRegs { r: [0; 27] }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Trace {
+    /// Tracer thread-group id (0 = this task is not traced).
+    tracer: u32,
+    options: u32,
+    /// Stop at the next syscall entry/exit (armed by PTRACE_SYSCALL).
+    syscall_stop: bool,
+    /// A stop has not been collected by the tracer's wait4 yet.
+    stop_pending: bool,
+    stopped: bool,
+    regs_valid: bool,
+    stop_sig: u8,
+    event: u8,
+    cont_sig: u8,
+    event_msg: u64,
+    info: SigInfo,
+    regs: PtRegs,
+}
+
+impl Trace {
+    const fn new() -> Self {
+        Trace {
+            tracer: 0,
+            options: 0,
+            syscall_stop: false,
+            stop_pending: false,
+            stopped: false,
+            regs_valid: false,
+            stop_sig: 0,
+            event: 0,
+            cont_sig: 0,
+            event_msg: 0,
+            info: SigInfo::none(),
+            regs: PtRegs::new(),
+        }
+    }
+}
+
+static mut TRACES: [Trace; sched::MAX_TASKS] = [Trace::new(); sched::MAX_TASKS];
+
+/// The tracer tgid for `t`, or 0 when it is not traced.
+unsafe fn tracee_tracer(t: *mut sched::Task) -> u32 {
+    if t.is_null() {
+        return 0;
+    }
+    let id = (*t).id as usize;
+    if id >= sched::MAX_TASKS {
+        return 0;
+    }
+    let tracer = TRACES[id].tracer;
+    if tracer == 0 {
+        return 0;
+    }
+    // A reused slot without a live tracer is stale.
+    match sched::task_mut(tracer) {
+        Some(tr) if (*tr).used != 0 && (*tr).abi == ABI_LINUX => tracer,
+        _ => 0,
+    }
+}
+
+unsafe fn ptrace_snapshot(regs: &LinuxRegs, rax: u64, t: *mut sched::Task) -> PtRegs {
+    let mut p = PtRegs::new();
+    p.r[UR_R15] = regs.r15;
+    p.r[UR_R14] = regs.r14;
+    p.r[UR_R13] = regs.r13;
+    p.r[UR_R12] = regs.r12;
+    p.r[UR_RBP] = regs.rbp;
+    p.r[UR_RBX] = regs.rbx;
+    p.r[UR_R11] = regs.rflags;
+    p.r[UR_R10] = regs.r10;
+    p.r[UR_R9] = regs.r9;
+    p.r[UR_R8] = regs.r8;
+    p.r[UR_RAX] = rax;
+    p.r[UR_RCX] = regs.user_rip;
+    p.r[UR_RDX] = regs.rdx;
+    p.r[UR_RSI] = regs.rsi;
+    p.r[UR_RDI] = regs.rdi;
+    p.r[UR_ORIG_RAX] = regs.nr;
+    p.r[UR_RIP] = regs.user_rip;
+    p.r[UR_CS] = 0x33;
+    p.r[UR_EFLAGS] = regs.rflags;
+    p.r[UR_RSP] = regs.user_rsp;
+    p.r[UR_SS] = 0x2b;
+    p.r[UR_FS_BASE] = (*t).fs_base;
+    p.r[UR_GS_BASE] = (*t).gs_base;
+    p.r[UR_DS] = 0;
+    p.r[UR_ES] = 0;
+    p.r[UR_FS] = 0;
+    p.r[UR_GS] = 0;
+    p
+}
+
+unsafe fn ptrace_apply(regs: &mut LinuxRegs, p: &PtRegs, t: *mut sched::Task) {
+    regs.nr = p.r[UR_ORIG_RAX];
+    regs.r15 = p.r[UR_R15];
+    regs.r14 = p.r[UR_R14];
+    regs.r13 = p.r[UR_R13];
+    regs.r12 = p.r[UR_R12];
+    regs.rbp = p.r[UR_RBP];
+    regs.rbx = p.r[UR_RBX];
+    regs.r10 = p.r[UR_R10];
+    regs.r9 = p.r[UR_R9];
+    regs.r8 = p.r[UR_R8];
+    regs.rdx = p.r[UR_RDX];
+    regs.rsi = p.r[UR_RSI];
+    regs.rdi = p.r[UR_RDI];
+    regs.user_rip = p.r[UR_RIP];
+    regs.user_rsp = p.r[UR_RSP];
+    regs.rflags = (p.r[UR_EFLAGS] | 0x200) & !0x400;
+    if (*t).fs_base != p.r[UR_FS_BASE] {
+        (*t).fs_base = p.r[UR_FS_BASE];
+        if t == sched::current() {
+            cpu::wrmsr(MSR_FS_BASE, p.r[UR_FS_BASE]);
+        }
+    }
+    (*t).gs_base = p.r[UR_GS_BASE];
+}
+
+/// Stop the current tracee and schedule away until its tracer resumes it.
+/// Returns the signal the tracer asked to inject (0 = suppress when this was
+/// a signal-delivery stop, or no injection for syscall stops).
+unsafe fn ptrace_stop_current(
+    regs: &mut LinuxRegs,
+    rax: u64,
+    sig: u8,
+    event: u8,
+    msg: u64,
+    info: &SigInfo,
+) -> u8 {
+    let t = sched::current();
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return 0;
+    }
+    let tracer = TRACES[slot].tracer;
+    if tracer == 0 {
+        return 0;
+    }
+    {
+        let tr = &mut TRACES[slot];
+        tr.regs = ptrace_snapshot(regs, rax, t);
+        tr.regs_valid = true;
+        tr.stop_sig = sig;
+        tr.event = event;
+        tr.event_msg = msg;
+        tr.info = *info;
+        if tr.info.signo == 0 {
+            tr.info.signo = sig;
+        }
+        tr.stop_pending = true;
+        tr.stopped = true;
+        tr.cont_sig = 0;
+    }
+    sched::job_stop_current(sig);
+    let tr = &mut TRACES[slot];
+    tr.stopped = false;
+    tr.stop_pending = false;
+    let cont = tr.cont_sig;
+    tr.cont_sig = 0;
+    if tr.regs_valid {
+        ptrace_apply(regs, &tr.regs, t);
+    }
+    if let Some(tt) = sched::task_mut((*t).id) {
+        // A ptrace resume must not surface as a WUNTRACED/WCONTINUED event.
+        (*tt).stop_unreported = 0;
+        (*tt).cont_unreported = 0;
+    }
+    cont
+}
+
+unsafe fn ptrace_signal_stop(
+    regs: &mut LinuxRegs,
+    ret: i64,
+    sig: u64,
+    info: &SigInfo,
+) -> u8 {
+    ptrace_stop_current(regs, ret as u64, sig as u8, 0, 0, info)
+}
+
+/// Syscall entry/exit stop.  `ret` selects the reported AX value.
+unsafe fn ptrace_syscall_stop(regs: &mut LinuxRegs, ret: Option<i64>) -> u8 {
+    let slot = (*sched::current()).id as usize;
+    if slot >= sched::MAX_TASKS || TRACES[slot].tracer == 0 {
+        return 0;
+    }
+    let sig = if TRACES[slot].options & PTRACE_O_TRACESYSGOOD != 0 {
+        PTRACE_SYSCALL_SIG
+    } else {
+        SIGTRAP as u8
+    };
+    let mut info = SigInfo::none();
+    info.signo = SIGTRAP as u8;
+    info.code = SI_KERNEL;
+    match ret {
+        Some(v) => ptrace_stop_current(regs, v as u64, sig, 0, 0, &info),
+        None => ptrace_stop_current(regs, (-(ENOSYS as i64)) as u64, sig, 0, 0, &info),
+    }
+}
+
+/// Collect one pending ptrace stop for `tracer` (a tgid).  Returns
+/// `(tracee slot, wait status)`.
+unsafe fn ptrace_wait_event(
+    tracer: u32,
+    want_pid: i32,
+    want_pgid: i32,
+) -> Option<(u32, i32)> {
+    if tracer == 0 {
+        return None;
+    }
+    for i in 0..sched::MAX_TASKS {
+        let tr = &mut TRACES[i];
+        if tr.tracer != tracer || !tr.stop_pending {
+            continue;
+        }
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used == 0 {
+            tr.stop_pending = false;
+            continue;
+        }
+        if want_pid > 0 && (*t).id as i32 != want_pid && (*t).tid as i32 != want_pid {
+            continue;
+        }
+        if want_pgid > 0 && (*t).pgid != want_pgid as u32 {
+            continue;
+        }
+        tr.stop_pending = false;
+        let status: i32 = if tr.event != 0 {
+            0x7f | (((SIGTRAP as i32) | ((tr.event as i32) << 8)) << 8)
+        } else {
+            0x7f | ((tr.stop_sig as i32) << 8)
+        };
+        return Some((i as u32, status));
+    }
+    None
+}
+
+unsafe fn find_tracee(tracer: u32, pid: i32) -> Option<u32> {
+    if tracer == 0 || pid <= 0 {
+        return None;
+    }
+    for i in 0..sched::MAX_TASKS {
+        let Some(t) = sched::task_mut(i as u32) else { continue };
+        if (*t).used == 0 || (*t).abi != ABI_LINUX {
+            continue;
+        }
+        if (*t).id as i32 != pid && (*t).tid as i32 != pid && (*t).tgid as i32 != pid {
+            continue;
+        }
+        if TRACES[i].tracer == tracer {
+            return Some(i as u32);
+        }
+    }
+    None
+}
+
+/// Clear the tracee entry when the tracee dies (SIGKILL or exit).
+unsafe fn ptrace_tracee_dead(slot: u32) {
+    let i = slot as usize;
+    if i < sched::MAX_TASKS {
+        TRACES[i] = Trace::new();
+    }
+}
+
+/// The tracer is gone: detach every tracee and optionally SIGKILL it when
+/// PTRACE_O_EXITKILL was set.  Called without the scheduler lock.
+unsafe fn ptrace_tracer_gone(tracer: u32) {
+    if tracer == 0 {
+        return;
+    }
+    for i in 0..sched::MAX_TASKS {
+        if TRACES[i].tracer != tracer {
+            continue;
+        }
+        let kill = TRACES[i].options & PTRACE_O_EXITKILL != 0;
+        TRACES[i] = Trace::new();
+        if kill {
+            let _ = queue_signal(i as u32, SIGKILL, false);
+        } else if let Some(t) = sched::task_mut(i as u32) {
+            if (*t).used != 0 && (*t).state == sched::TASK_STOPPED {
+                let _ = sched::job_continue_task(i as u32);
+                if let Some(tt) = sched::task_mut(i as u32) {
+                    (*tt).cont_unreported = 0;
+                    (*tt).stop_unreported = 0;
+                }
+            }
+        }
+    }
+}
+
+/// Same-uid/root inspection gate used by ptrace, kcmp, process_madvise and
+/// get_robust_list.  There is no yama/LSM/dumpable model.
+unsafe fn may_inspect(t: *mut sched::Task) -> bool {
+    if t.is_null() || (*t).used == 0 {
+        return false;
+    }
+    let me = sched::current();
+    if me.is_null() {
+        return false;
+    }
+    if t == me {
+        return true;
+    }
+    let c = (*me).cred;
+    let tc = (*t).cred;
+    if c.uid == 0 || c.euid == 0 {
+        return true;
+    }
+    c.uid == tc.uid || c.uid == tc.suid || c.euid == tc.uid || c.euid == tc.suid
+}
+
+fn sys_ptrace(r: &LinuxRegs) -> i64 {
+    const PTRACE_TRACEME: u64 = 0;
+    const PTRACE_PEEKTEXT: u64 = 1;
+    const PTRACE_PEEKDATA: u64 = 2;
+    const PTRACE_PEEKUSER: u64 = 3;
+    const PTRACE_POKETEXT: u64 = 4;
+    const PTRACE_POKEDATA: u64 = 5;
+    const PTRACE_POKEUSER: u64 = 6;
+    const PTRACE_CONT: u64 = 7;
+    const PTRACE_KILL: u64 = 8;
+    const PTRACE_SINGLESTEP: u64 = 9;
+    const PTRACE_GETREGS: u64 = 12;
+    const PTRACE_SETREGS: u64 = 13;
+    const PTRACE_GETFPREGS: u64 = 14;
+    const PTRACE_SETFPREGS: u64 = 15;
+    const PTRACE_ATTACH: u64 = 16;
+    const PTRACE_DETACH: u64 = 17;
+    const PTRACE_GETFPXREGS: u64 = 18;
+    const PTRACE_SETFPXREGS: u64 = 19;
+    const PTRACE_SYSCALL: u64 = 24;
+    const PTRACE_SETOPTIONS: u64 = 0x4200;
+    const PTRACE_GETEVENTMSG: u64 = 0x4201;
+    const PTRACE_GETSIGINFO: u64 = 0x4202;
+    const PTRACE_SETSIGINFO: u64 = 0x4203;
+    const PTRACE_GETREGSET: u64 = 0x4204;
+    const PTRACE_SETREGSET: u64 = 0x4205;
+    const PTRACE_SEIZE: u64 = 0x4206;
+    const PTRACE_INTERRUPT: u64 = 0x4207;
+    const PTRACE_LISTEN: u64 = 0x4208;
+    const PTRACE_PEEKSIGINFO: u64 = 0x4209;
+    const PTRACE_GETSIGMASK: u64 = 0x420a;
+    const PTRACE_SETSIGMASK: u64 = 0x420b;
+    const PTRACE_GET_SYSCALL_INFO: u64 = 0x420e;
+    const PTRACE_GET_RSEQ_CONFIGURATION: u64 = 0x420f;
+    let req = r.rdi;
+    let pid = r.rsi as i32;
+    let addr = r.rdx;
+    let data = r.r10;
+    unsafe {
+        let me = sched::current();
+        let my_tgid = (*me).tgid;
+        match req {
+            PTRACE_TRACEME => {
+                if (*me).abi != ABI_LINUX || (*me).thread != 0 {
+                    return EPERM as i64;
+                }
+                if (*me).parent == 0 {
+                    return EPERM as i64;
+                }
+                // Only a Linux task can be the tracer; silently accepting a
+                // native parent would leave the child untraced.
+                match sched::task_mut((*me).parent) {
+                    Some(p) if (*p).used != 0 && (*p).abi == ABI_LINUX => {}
+                    _ => return EPERM as i64,
+                }
+                let slot = (*me).id as usize;
+                if slot >= sched::MAX_TASKS || TRACES[slot].tracer != 0 {
+                    return EPERM as i64;
+                }
+                let mut tr = Trace::new();
+                tr.tracer = (*me).parent;
+                TRACES[slot] = tr;
+                0
+            }
+            PTRACE_ATTACH => {
+                if pid <= 0 || pid == 1 || pid as u32 == my_tgid {
+                    return EINVAL as i64;
+                }
+                let Some(t) = linux_task_by_tid(pid as u32) else {
+                    return ESRCH as i64;
+                };
+                if (*t).used == 0 || (*t).abi != ABI_LINUX {
+                    return ESRCH as i64;
+                }
+                if (*t).thread != 0 {
+                    return EOPNOTSUPP as i64;
+                }
+                if (*t).state == sched::TASK_ZOMBIE {
+                    return ESRCH as i64;
+                }
+                if !may_inspect(t) {
+                    return EPERM as i64;
+                }
+                let slot = (*t).id as usize;
+                if slot >= sched::MAX_TASKS || TRACES[slot].tracer != 0 {
+                    return EPERM as i64;
+                }
+                let mut tr = Trace::new();
+                tr.tracer = my_tgid;
+                TRACES[slot] = tr;
+                // The initial group-stop is delivered as a signal-delivery
+                // stop, so the tracee stops with a live register image.
+                queue_signal((*t).id, SIGSTOP, false)
+            }
+            PTRACE_CONT | PTRACE_SYSCALL | PTRACE_DETACH => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let sig = data as u8;
+                if sig as u64 >= SIG_MAX as u64 {
+                    return EINVAL as i64;
+                }
+                let Some(t) = sched::task_mut(slot) else {
+                    return ESRCH as i64;
+                };
+                if (*t).state != sched::TASK_STOPPED {
+                    return ESRCH as i64;
+                }
+                let detached = req == PTRACE_DETACH;
+                if detached {
+                    // Clear the relation first, then hand an optional
+                    // injected signal to the normal signal path.
+                    TRACES[slot as usize] = Trace::new();
+                    if sig != 0 {
+                        let _ = queue_signal(slot, sig as u64, false);
+                    }
+                } else {
+                    TRACES[slot as usize].cont_sig = sig;
+                    TRACES[slot as usize].syscall_stop = req == PTRACE_SYSCALL;
+                }
+                let ok = sched::job_continue_task(slot);
+                if let Some(tt) = sched::task_mut(slot) {
+                    (*tt).cont_unreported = 0;
+                    (*tt).stop_unreported = 0;
+                }
+                if !ok {
+                    return ESRCH as i64;
+                }
+                0
+            }
+            PTRACE_KILL => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                queue_signal(slot, SIGKILL, false)
+            }
+            PTRACE_PEEKTEXT | PTRACE_PEEKDATA => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let Some(t) = sched::task_mut(slot) else { return ESRCH as i64 };
+                let pml4 = (*t).pml4;
+                let mut b = [0u8; 8];
+                if data == 0 || copy_from_user(pml4, addr, &mut b).is_err() {
+                    return EIO as i64;
+                }
+                // x86_64 `generic_ptrace_peekdata`: the word is written through
+                // the fourth argument and the syscall returns 0.  glibc's
+                // ptrace wrapper depends on this and returns the stored word.
+                if write_user((*me).pml4, data, &b).is_err() {
+                    return EIO as i64;
+                }
+                0
+            }
+            PTRACE_POKETEXT | PTRACE_POKEDATA => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let Some(t) = sched::task_mut(slot) else { return ESRCH as i64 };
+                if write_user((*t).pml4, addr, &data.to_le_bytes()).is_err() {
+                    return EIO as i64;
+                }
+                0
+            }
+            PTRACE_PEEKUSER => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let tr = &TRACES[slot as usize];
+                if !tr.regs_valid {
+                    return ESRCH as i64;
+                }
+                let off = addr as usize;
+                if data == 0 || off & 7 != 0 || off + 8 > USER_REGS_BYTES {
+                    return EIO as i64;
+                }
+                let w = tr.regs.r[off / 8].to_le_bytes();
+                if write_user((*me).pml4, data, &w).is_err() {
+                    return EIO as i64;
+                }
+                0
+            }
+            PTRACE_POKEUSER => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let tr = &mut TRACES[slot as usize];
+                if !tr.regs_valid {
+                    return ESRCH as i64;
+                }
+                let off = addr as usize;
+                if off & 7 != 0 || off + 8 > USER_REGS_BYTES {
+                    return EIO as i64;
+                }
+                tr.regs.r[off / 8] = data;
+                0
+            }
+            PTRACE_GETREGS => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let tr = &TRACES[slot as usize];
+                let Some(t) = sched::task_mut(slot) else { return ESRCH as i64 };
+                if !tr.regs_valid || (*t).state != sched::TASK_STOPPED {
+                    return ESRCH as i64;
+                }
+                let mut b = [0u8; USER_REGS_BYTES];
+                for (i, v) in tr.regs.r.iter().enumerate() {
+                    b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                }
+                if write_user((*me).pml4, data, &b).is_err() {
+                    return EFAULT as i64;
+                }
+                0
+            }
+            PTRACE_SETREGS => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let Some(t) = sched::task_mut(slot) else { return ESRCH as i64 };
+                if !TRACES[slot as usize].regs_valid || (*t).state != sched::TASK_STOPPED {
+                    return ESRCH as i64;
+                }
+                let mut b = [0u8; USER_REGS_BYTES];
+                if copy_from_user((*me).pml4, data, &mut b).is_err() {
+                    return EFAULT as i64;
+                }
+                for i in 0..27 {
+                    TRACES[slot as usize].regs.r[i] =
+                        u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+                }
+                0
+            }
+            PTRACE_GETSIGINFO => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let tr = &TRACES[slot as usize];
+                if !tr.regs_valid {
+                    return ESRCH as i64;
+                }
+                let mut b = [0u8; 128];
+                encode_siginfo(&tr.info, &mut b);
+                if write_user((*me).pml4, data, &b).is_err() {
+                    return EFAULT as i64;
+                }
+                0
+            }
+            PTRACE_SETSIGINFO => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                if !TRACES[slot as usize].regs_valid {
+                    return ESRCH as i64;
+                }
+                let mut b = [0u8; 128];
+                if copy_from_user((*me).pml4, data, &mut b).is_err() {
+                    return EFAULT as i64;
+                }
+                let mut si = SigInfo::none();
+                si.signo = u32::from_le_bytes(b[0..4].try_into().unwrap()) as u8;
+                si.errno = i32::from_le_bytes(b[4..8].try_into().unwrap());
+                si.code = i32::from_le_bytes(b[8..12].try_into().unwrap());
+                si.pid = u32::from_le_bytes(b[16..20].try_into().unwrap());
+                si.uid = u32::from_le_bytes(b[20..24].try_into().unwrap());
+                si.value = u64::from_le_bytes(b[24..32].try_into().unwrap());
+                TRACES[slot as usize].info = si;
+                0
+            }
+            PTRACE_SETOPTIONS => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                let allowed = PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL;
+                if data as u32 & !allowed != 0 {
+                    return EINVAL as i64;
+                }
+                TRACES[slot as usize].options = data as u32;
+                0
+            }
+            PTRACE_GETEVENTMSG => {
+                let Some(slot) = find_tracee(my_tgid, pid) else {
+                    return ESRCH as i64;
+                };
+                if write_user((*me).pml4, data, &TRACES[slot as usize].event_msg.to_le_bytes())
+                    .is_err()
+                {
+                    return EFAULT as i64;
+                }
+                0
+            }
+            PTRACE_GETFPREGS
+            | PTRACE_SETFPREGS
+            | PTRACE_GETFPXREGS
+            | PTRACE_SETFPXREGS
+            | PTRACE_GETREGSET
+            | PTRACE_SETREGSET
+            | PTRACE_SINGLESTEP
+            | PTRACE_SEIZE
+            | PTRACE_INTERRUPT
+            | PTRACE_LISTEN
+            | PTRACE_PEEKSIGINFO
+            | PTRACE_GETSIGMASK
+            | PTRACE_SETSIGMASK
+            | PTRACE_GET_SYSCALL_INFO
+            | PTRACE_GET_RSEQ_CONFIGURATION => EOPNOTSUPP as i64,
+            _ => EIO as i64,
+        }
+    }
 }
 
 fn sys_rt_sigaction(r: &LinuxRegs) -> i64 {
@@ -16238,6 +17212,369 @@ fn sys_sigaltstack(_r: &LinuxRegs) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// POSIX signal queue helpers (rt_sigpending/sigtimedwait/queueinfo/suspend)
+// ---------------------------------------------------------------------------
+
+/// `siginfo` sent by kill/tkill/tgkill: kernel-filled source identity.
+unsafe fn caller_siginfo(sig: u64, code: i32) -> SigInfo {
+    let me = sched::current();
+    let mut si = SigInfo::none();
+    si.signo = sig as u8;
+    si.code = code;
+    if !me.is_null() {
+        si.pid = ns_raw_to_local_pid((*me).tgid);
+        si.uid = (*me).cred.uid;
+    }
+    si
+}
+
+unsafe fn read_siginfo_user(pml4: u64, ptr: u64, sig: u64) -> Result<SigInfo, i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    let mut b = [0u8; 128];
+    if copy_from_user(pml4, ptr, &mut b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let mut si = SigInfo::none();
+    si.signo = sig as u8;
+    si.errno = i32::from_le_bytes(b[4..8].try_into().unwrap());
+    si.code = i32::from_le_bytes(b[8..12].try_into().unwrap());
+    si.pid = u32::from_le_bytes(b[16..20].try_into().unwrap());
+    si.uid = u32::from_le_bytes(b[20..24].try_into().unwrap());
+    if (CLD_EXITED..=CLD_CONTINUED).contains(&si.code) {
+        si.status = i32::from_le_bytes(b[24..28].try_into().unwrap());
+        si.utime = u64::from_le_bytes(b[32..40].try_into().unwrap());
+        si.stime = u64::from_le_bytes(b[40..48].try_into().unwrap());
+    } else {
+        si.value = u64::from_le_bytes(b[24..32].try_into().unwrap());
+    }
+    Ok(si)
+}
+
+unsafe fn write_siginfo_user(pml4: u64, ptr: u64, si: &SigInfo) -> Result<(), i64> {
+    let mut b = [0u8; 128];
+    encode_siginfo(si, &mut b);
+    if ptr != 0 && write_user(pml4, ptr, &b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    Ok(())
+}
+
+/// Read a 16-byte `timespec` and convert it to an absolute PIT-tick
+/// deadline.  `clockid` 0 = CLOCK_REALTIME, 1 = CLOCK_MONOTONIC; futex2 and
+/// `futex_waitv` timespecs are absolute, matching Linux.
+unsafe fn read_deadline_abs(
+    pml4: u64,
+    ptr: u64,
+    clockid: u64,
+) -> Result<Option<u64>, i64> {
+    // Linux validates the clock even when the timeout pointer is NULL.
+    if clockid != 0 && clockid != 1 {
+        return Err(EINVAL as i64);
+    }
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut b = [0u8; 16];
+    if copy_from_user(pml4, ptr, &mut b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL as i64);
+    }
+    let ms = (sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((nsec as u64) / 1_000_000);
+    match clockid {
+        0 => {
+            let now_ms = crate::rtc::unix_ms();
+            let now_ms = if now_ms == 0 {
+                crate::pit::uptime_ms()
+            } else {
+                now_ms
+            };
+            let delta = ms.saturating_sub(now_ms);
+            Ok(Some(crate::pit::ticks().saturating_add(delta)))
+        }
+        1 => Ok(Some(ms)),
+        _ => Err(EINVAL as i64),
+    }
+}
+
+/// Relative timespec (rt_sigtimedwait) to an uptime deadline.
+unsafe fn read_deadline_rel(pml4: u64, ptr: u64) -> Result<Option<u64>, i64> {
+    if ptr == 0 {
+        return Ok(None);
+    }
+    let mut b = [0u8; 16];
+    if copy_from_user(pml4, ptr, &mut b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let sec = i64::from_le_bytes(b[0..8].try_into().unwrap());
+    let nsec = i64::from_le_bytes(b[8..16].try_into().unwrap());
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL as i64);
+    }
+    let ms = (sec as u64)
+        .saturating_mul(1000)
+        .saturating_add((nsec as u64) / 1_000_000);
+    Ok(Some(crate::pit::ticks().saturating_add(ms)))
+}
+
+fn sys_pause(_r: &LinuxRegs) -> i64 {
+    unsafe {
+        loop {
+            if interruptible_signal() {
+                return EINTR as i64;
+            }
+            sched::sleep_ms(2);
+        }
+    }
+}
+
+fn sys_rt_sigpending(r: &LinuxRegs) -> i64 {
+    if r.rsi > 8 {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let Some(st) = current_sig() else { return 0 };
+        let set = st.pending & st.blocked;
+        let pml4 = (*sched::current()).pml4;
+        if r.rsi > 0 {
+            if r.rdi == 0 {
+                return EFAULT as i64;
+            }
+            let b = set.to_le_bytes();
+            if write_user(pml4, r.rdi, &b[..r.rsi as usize]).is_err() {
+                return EFAULT as i64;
+            }
+        }
+    }
+    0
+}
+
+fn sys_rt_sigtimedwait(r: &LinuxRegs) -> i64 {
+    if r.r10 != 8 || r.rdi == 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut b = [0u8; 8];
+    if unsafe { copy_from_user(pml4, r.rdi, &mut b) }.is_err() {
+        return EFAULT as i64;
+    }
+    let set = u64::from_le_bytes(b);
+    let deadline = match unsafe { read_deadline_rel(pml4, r.rdx) } {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        loop {
+            let Some(st) = current_sig() else { return EINVAL as i64 };
+            let ready = st.pending & set;
+            if ready != 0 {
+                let sig = ready.trailing_zeros() as u64 + 1;
+                let info = sig_queue_pop(st, sig);
+                if write_siginfo_user(pml4, r.rsi, &info).is_err() {
+                    return EFAULT as i64;
+                }
+                return sig as i64;
+            }
+            if let Some(d) = deadline {
+                if crate::pit::ticks() >= d {
+                    return EAGAIN as i64;
+                }
+            }
+            // A deliverable signal outside the requested set interrupts the
+            // wait (Linux returns EINTR), but blocked or ignored ones do not.
+            let other = st.pending & !st.blocked & !set;
+            let mut m = other;
+            while m != 0 {
+                let sig = m.trailing_zeros() as u64 + 1;
+                m &= !sig_bit(sig);
+                if signal_interrupts(st, sig) {
+                    return EINTR as i64;
+                }
+            }
+            sched::sleep_ms(2);
+        }
+    }
+}
+
+fn sys_rt_sigsuspend(r: &LinuxRegs) -> i64 {
+    if r.rsi != 8 || r.rdi == 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let mut b = [0u8; 8];
+    if unsafe { copy_from_user(pml4, r.rdi, &mut b) }.is_err() {
+        return EFAULT as i64;
+    }
+    let set = u64::from_le_bytes(b) & !(sig_bit(SIGKILL) | sig_bit(SIGSTOP));
+    unsafe {
+        let Some(st) = current_sig() else { return EINTR as i64 };
+        let saved = st.blocked;
+        st.blocked = set;
+        let mut woke = 0u64;
+        loop {
+            let ready = st.pending & !st.blocked;
+            let mut m = ready;
+            while m != 0 {
+                let sig = m.trailing_zeros() as u64 + 1;
+                m &= !sig_bit(sig);
+                if signal_interrupts(st, sig) {
+                    woke = sig;
+                    break;
+                }
+            }
+            if woke != 0 {
+                break;
+            }
+            sched::sleep_ms(2);
+        }
+        // Restore the caller's mask, but let this one signal through so the
+        // handler runs: `deliver_pending` merges `force` into its deliverable
+        // set once.  Linux keeps the temporary mask until the handler
+        // returns; that needs restart-block state this kernel does not have.
+        st.blocked = saved;
+        st.force |= sig_bit(woke);
+    }
+    EINTR as i64
+}
+
+/// Permission for a user signal send: same thread group, matching
+/// uid/euid/suid, root, or SIGCONT within the same session.
+unsafe fn may_signal(t: *mut sched::Task, sig: u64) -> bool {
+    if t.is_null() || (*t).used == 0 {
+        return false;
+    }
+    let me = sched::current();
+    if t == me || (*t).tgid == (*me).tgid {
+        return true;
+    }
+    if may_inspect(t) {
+        return true;
+    }
+    if sig == SIGCONT && (*t).session != 0 && (*t).session == (*me).session {
+        return true;
+    }
+    false
+}
+
+fn sys_tkill(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as i32;
+    let sig = r.rsi;
+    if pid <= 0 || sig >= SIG_MAX as u64 {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let Some(t) = linux_task_by_tid(pid as u32) else {
+            return ESRCH as i64;
+        };
+        if (*t).used == 0 || (*t).abi != ABI_LINUX {
+            return ESRCH as i64;
+        }
+        if !may_signal(t, sig) {
+            return EPERM as i64;
+        }
+        let info = caller_siginfo(sig, SI_TKILL);
+        queue_signal_info((*t).id, sig, false, Some(info), true)
+    }
+}
+
+/// Resolve a user tgid in the current PID namespace and check existence.
+unsafe fn local_pid_task(pid: i32) -> Option<*mut sched::Task> {
+    if pid <= 0 {
+        return None;
+    }
+    let raw = ns_local_to_raw_pid(pid as u32)?;
+    let t = sched::task_mut(raw)?;
+    if (*t).used == 0 || (*t).abi != ABI_LINUX {
+        return None;
+    }
+    Some(if (*t).thread != 0 {
+        sched::task_mut((*t).tgid).unwrap_or(t)
+    } else {
+        t
+    })
+}
+
+fn sys_rt_sigqueueinfo(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as i32;
+    let sig = r.rsi;
+    if sig == 0 || sig >= SIG_MAX as u64 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let info = match unsafe { read_siginfo_user(pml4, r.rdx, sig) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    unsafe {
+        let me = sched::current();
+        let self_pid = (*me).tgid as i32;
+        if (info.code >= 0 || info.code == SI_TKILL) && self_pid != pid {
+            return EPERM as i64;
+        }
+        let Some(t) = local_pid_task(pid) else {
+            return ESRCH as i64;
+        };
+        if !may_signal(t, sig) {
+            return EPERM as i64;
+        }
+        queue_signal_info((*t).id, sig, false, Some(info), true)
+    }
+}
+
+fn sys_rt_tgsigqueueinfo(r: &LinuxRegs) -> i64 {
+    let tgid = r.rdi as i32;
+    let tid = r.rsi as i32;
+    let sig = r.rdx;
+    if tgid <= 0 || tid <= 0 || sig == 0 || sig >= SIG_MAX as u64 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let info = match unsafe { read_siginfo_user(pml4, r.r10, sig) } {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    unsafe {
+        let me = sched::current();
+        if (info.code >= 0 || info.code == SI_TKILL) && (*me).tid as i32 != tid {
+            return EPERM as i64;
+        }
+        let Some((raw_tid, raw_tgid, raw_slot)) = ns_local_to_raw_tid(tid as u32) else {
+            // Initial PID namespace: TIDs may be above the slot range.
+            let Some(t) = linux_task_by_tid(tid as u32) else {
+                return ESRCH as i64;
+            };
+            if (*t).tgid as i32 != tgid {
+                return ESRCH as i64;
+            }
+            if !may_signal(t, sig) {
+                return EPERM as i64;
+            }
+            return queue_signal_info((*t).id, sig, false, Some(info), true);
+        };
+        if ns_local_to_raw_pid(tgid as u32) != Some(raw_tgid) {
+            return ESRCH as i64;
+        }
+        let Some(t) = sched::task_mut(raw_slot) else {
+            return ESRCH as i64;
+        };
+        if (*t).tid != raw_tid || (*t).tgid != raw_tgid || (*t).abi != ABI_LINUX {
+            return ESRCH as i64;
+        }
+        if !may_signal(t, sig) {
+            return EPERM as i64;
+        }
+        queue_signal_info((*t).id, sig, false, Some(info), true)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // signalfd
 // ---------------------------------------------------------------------------
 
@@ -16322,12 +17659,26 @@ unsafe fn read_signalfd(
             let ready = st.pending & mask;
             if ready != 0 {
                 let sig = ready.trailing_zeros() as u64 + 1;
-                st.pending &= !sig_bit(sig);
+                let info = sig_queue_pop(st, sig);
                 let mut b = [0u8; SIGNALFD_SIGINFO_BYTES];
                 b[0..4].copy_from_slice(&(sig as u32).to_le_bytes());
-                // ssi_errno = 0, ssi_code = SI_USER (0), ssi_pid = 0.
+                b[4..8].copy_from_slice(&info.errno.to_le_bytes());
+                b[8..12].copy_from_slice(&info.code.to_le_bytes());
+                b[12..16].copy_from_slice(&info.pid.to_le_bytes());
+                b[16..20].copy_from_slice(&info.uid.to_le_bytes());
+                match info.code {
+                    CLD_EXITED | CLD_KILLED | CLD_DUMPED | CLD_STOPPED | CLD_CONTINUED => {
+                        b[40..44].copy_from_slice(&info.status.to_le_bytes());
+                        b[56..64].copy_from_slice(&info.utime.to_le_bytes());
+                        b[64..72].copy_from_slice(&info.stime.to_le_bytes());
+                    }
+                    _ => {
+                        b[44..48].copy_from_slice(&(info.value as u32).to_le_bytes());
+                        b[48..56].copy_from_slice(&info.value.to_le_bytes());
+                    }
+                }
                 if write_user(pml4, ptr, &b).is_err() {
-                    st.pending |= sig_bit(sig);
+                    let _ = sig_queue_push(st, info);
                     return EFAULT as i64;
                 }
                 return SIGNALFD_SIGINFO_BYTES as i64;
@@ -16448,6 +17799,19 @@ unsafe fn wake_thread_group(leader: *mut sched::Task) {
 }
 
 unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
+    queue_signal_info(pid, sig, kill_now, None, false)
+}
+
+/// Queue a signal with an optional `siginfo` payload.  `user_queued` turns a
+/// full real-time queue into `EAGAIN` (Linux `rt_sigqueueinfo` behaviour)
+/// instead of a silent kernel-side drop.
+unsafe fn queue_signal_info(
+    pid: u32,
+    sig: u64,
+    kill_now: bool,
+    info: Option<SigInfo>,
+    user_queued: bool,
+) -> i64 {
     if sig == 0 {
         return if sched::task_mut(pid).is_some() { 0 } else { ESRCH as i64 };
     }
@@ -16467,35 +17831,49 @@ unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
         return 0;
     }
     if sig == SIGKILL || kill_now {
+        robust_list_cleanup(leader);
+        ptrace_tracer_gone((*leader).tgid);
         if leader == sched::current() {
+            ptrace_tracee_dead((*leader).id);
             terminate_current(sig);
         }
+        ptrace_tracee_dead((*leader).id);
         let ok = sched::terminate((*leader).id, sig as u8);
         return if ok { 0 } else { ESRCH as i64 };
     }
     let p = (*leader).sig_state;
-    let blocked = if p != 0 {
-        (*(p as *const SigState)).blocked & sig_bit(sig) != 0
-    } else {
-        false
-    };
+    let mut si = info.unwrap_or(SigInfo::none());
+    si.signo = sig as u8;
+    if p == 0 {
+        return 0;
+    }
+    let st = &mut *(p as *mut SigState);
+    let blocked = st.blocked & sig_bit(sig) != 0;
+    let traced = tracee_tracer(leader) != 0;
+    // A traced task receives every signal as a signal-delivery stop before
+    // the action runs.  Do not apply job-control side effects in the sender's
+    // context: the tracee stops on its own delivery path with live registers.
+    if traced {
+        match sig_queue_push(st, si) {
+            Ok(()) => {}
+            Err(e) if user_queued => return e as i64,
+            Err(_) => {}
+        }
+        wake_thread_group(leader);
+        return 0;
+    }
     // SIGCONT always resumes a stopped job, whether or not it is blocked or
     // handled.  It also discards pending stop signals.
     if sig == SIGCONT {
-        if p != 0 {
-            (*(p as *mut SigState)).pending &= !job_stop_mask();
-        }
+        sig_queue_drop_mask(st, job_stop_mask());
         let resumed = sched::job_continue_task((*leader).id);
-        let handler = if p != 0 {
-            (*(p as *const SigState)).actions[sig as usize].handler
-        } else {
-            0
-        };
+        let _ = resumed;
+        let handler = st.actions[sig as usize].handler;
         if handler == 0 || handler == 1 {
             return 0;
         }
         // A handled SIGCONT is delivered normally after the resume.
-        (*(p as *mut SigState)).pending |= sig_bit(sig);
+        let _ = sig_queue_push(st, si);
         wake_thread_group(leader);
         return 0;
     }
@@ -16505,48 +17883,40 @@ unsafe fn queue_signal(pid: u32, sig: u64, kill_now: bool) -> i64 {
     if is_job_stop(sig) {
         if sig == SIGSTOP {
             if leader == sched::current() {
-                if p != 0 {
-                    (*(p as *mut SigState)).pending |= sig_bit(sig);
-                }
+                let _ = sig_queue_push(st, si);
                 return 0;
             }
             sched::job_stop_task((*leader).id, sig as u8);
             return 0;
         }
-        let handler = if p != 0 {
-            (*(p as *const SigState)).actions[sig as usize].handler
-        } else {
-            0
-        };
+        let handler = st.actions[sig as usize].handler;
         if handler == 1 {
             return 0; // SIG_IGN
         }
         if blocked {
-            if p != 0 {
-                (*(p as *mut SigState)).pending |= sig_bit(sig);
-            }
+            let _ = sig_queue_push(st, si);
             return 0;
         }
         if handler != 0 {
-            (*(p as *mut SigState)).pending |= sig_bit(sig);
+            let _ = sig_queue_push(st, si);
             wake_thread_group(leader);
             return 0;
         }
         if leader == sched::current() {
             // Self-stop is applied on the syscall-return path, where the task
             // can schedule away safely.
-            if p != 0 {
-                (*(p as *mut SigState)).pending |= sig_bit(sig);
-            }
+            let _ = sig_queue_push(st, si);
             return 0;
         }
         sched::job_stop_task((*leader).id, sig as u8);
         return 0;
     }
-    if p != 0 {
-        (*(p as *mut SigState)).pending |= sig_bit(sig);
-        wake_thread_group(leader);
+    match sig_queue_push(st, si) {
+        Ok(()) => {}
+        Err(e) if user_queued => return e as i64,
+        Err(_) => {}
     }
+    wake_thread_group(leader);
     0
 }
 
@@ -16653,7 +18023,18 @@ fn sys_kill(r: &LinuxRegs) -> i64 {
             let Some(raw) = ns_local_to_raw_pid(pid as u32) else {
                 return ESRCH as i64;
             };
-            return queue_signal(raw, sig, false);
+            let Some(t) = sched::task_mut(raw) else { return ESRCH as i64 };
+            if (*t).used == 0 || (*t).abi != ABI_LINUX {
+                return ESRCH as i64;
+            }
+            if !may_signal(t, sig) {
+                return EPERM as i64;
+            }
+            if sig == 0 {
+                return 0;
+            }
+            let info = caller_siginfo(sig, SI_USER);
+            return queue_signal_info(raw, sig, false, Some(info), true);
         }
         let me = sched::current();
         let my_pgid = (*sig_owner()).pgid;
@@ -16702,7 +18083,11 @@ fn sys_tgkill(r: &LinuxRegs) -> i64 {
             if (*t).tid != raw_tid || (*t).tgid != raw_tgid || (*t).abi != ABI_LINUX {
                 return ESRCH as i64;
             }
-            return queue_signal(raw_slot, sig, false);
+            if !may_signal(t, sig) {
+                return EPERM as i64;
+            }
+            let info = caller_siginfo(sig, SI_TKILL);
+            return queue_signal_info(raw_slot, sig, false, Some(info), true);
         }
         // Initial PID namespace: resolve clone-sibling TIDs that are above the
         // scheduler's slot range instead of treating every TID as a slot.
@@ -16710,7 +18095,11 @@ fn sys_tgkill(r: &LinuxRegs) -> i64 {
         if (*t).tgid != tgid || (*t).abi != ABI_LINUX {
             return ESRCH as i64;
         }
-        queue_signal((*t).id, sig, false)
+        if !may_signal(t, sig) {
+            return EPERM as i64;
+        }
+        let info = caller_siginfo(sig, SI_TKILL);
+        queue_signal_info((*t).id, sig, false, Some(info), true)
     }
 }
 
@@ -17509,8 +18898,10 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
                 *a = KSigAction::new();
             }
         }
-        st.pending = 0;
+        sig_queue_clear(st);
     }
+    // POSIX: a successful exec clears the registered robust futex list.
+    ROBUST_HEADS[(*cur).id as usize] = 0;
     crate::sched::install_pml4(img.pml4, new_pcid);
     crate::vmm::pcid_release(old);
     address_space_release(old);
@@ -17534,6 +18925,29 @@ unsafe fn sys_execve(r: &mut LinuxRegs, path_ptr: u64, argv_ptr: u64, envp_ptr: 
     if (*cur).parent != 0 {
         (*cur).vfork_done = 1;
         sched::wake_sleeper((*cur).parent);
+    }
+    // A traced exec reports a SIGTRAP stop (PTRACE_EVENT_EXEC when the
+    // TRACEEXEC option is set, otherwise a plain signal-delivery stop).
+    if tracee_tracer(cur) != 0 {
+        let slot = (*cur).id as usize;
+        let mut info = SigInfo::none();
+        info.signo = SIGTRAP as u8;
+        info.code = SI_KERNEL;
+        if TRACES[slot].options & PTRACE_O_TRACEEXEC != 0 {
+            let cont = ptrace_stop_current(
+                r,
+                0,
+                SIGTRAP as u8,
+                PTRACE_EVENT_EXEC,
+                0,
+                &info,
+            );
+            if cont != 0 {
+                let _ = queue_signal((*cur).id, cont as u64, false);
+            }
+        } else {
+            let _ = queue_signal((*cur).id, SIGTRAP, false);
+        }
     }
     0
 }
@@ -17576,6 +18990,19 @@ fn sys_waitid(r: &LinuxRegs) -> i64 {
         let pml4 = (*me).pml4;
         let start = crate::pit::ticks();
         loop {
+            if let Some((slot, _status)) = ptrace_wait_event(tgid, want_pid, want_pgid) {
+                if infop != 0 {
+                    let mut si = [0u8; 128];
+                    si[0..4].copy_from_slice(&(17u32).to_le_bytes());
+                    // CLD_TRAPPED
+                    si[8..12].copy_from_slice(&4u32.to_le_bytes());
+                    si[16..20].copy_from_slice(&ns_raw_to_local_pid(slot).to_le_bytes());
+                    si[24..28]
+                        .copy_from_slice(&(TRACES[slot as usize].stop_sig as u32).to_le_bytes());
+                    if write_user(pml4, infop, &si).is_err() { return EFAULT as i64; }
+                }
+                return 0;
+            }
             if let Some(ev) = sched::find_child_event(
                 tgid,
                 want_pid,
@@ -17645,6 +19072,16 @@ fn sys_wait4(r: &LinuxRegs) -> i64 {
         let want_stop = options & WUNTRACED != 0;
         let want_cont = options & WCONTINUED != 0;
         loop {
+            // ptrace stops are reported to the tracer even without WUNTRACED
+            // and take priority over the normal child-state events.
+            if let Some((slot, status)) = ptrace_wait_event(tgid, pid, want_pgid) {
+                if status_ptr != 0 {
+                    if write_user(pml4, status_ptr, &status.to_le_bytes()).is_err() {
+                        return EFAULT as i64;
+                    }
+                }
+                return ns_raw_to_local_pid(slot) as i64;
+            }
             if let Some(ev) = sched::find_child_event(
                 tgid, pid, want_pgid, want_stop, want_cont,
             ) {
@@ -18038,11 +19475,18 @@ unsafe fn exit_current(code: i32, group: bool) -> ! {
     let t = sched::current();
     let pml4 = (*t).pml4;
     let ctid = (*t).clear_tid;
+    // Robust futexes owned by this thread must be marked FUTEX_OWNER_DIED
+    // while its address space is still live.
+    robust_list_cleanup(t);
     if ctid != 0 && pml4 != 0 {
         (*t).clear_tid = 0;
         let zero = 0u32.to_le_bytes();
         if write_user(pml4, ctid, &zero).is_ok() {
-            futex_wake_addr(pml4, ctid, i32::MAX, u32::MAX);
+            // glibc joins with a SHARED tid futex; Linux's mm_release also
+            // uses the shared wake.  Wake both keys so a private waiter on
+            // the same address is not missed either.
+            futex_wake_addr(pml4, ctid, i32::MAX, u32::MAX, false);
+            futex_wake_addr(pml4, ctid, i32::MAX, u32::MAX, true);
         }
     }
     if group {
@@ -18077,7 +19521,8 @@ const FUTEX_CMP_REQUEUE: u32 = 3;
 const FUTEX_WAIT_BITSET: u32 = 9;
 const FUTEX_WAKE_BITSET: u32 = 10;
 const FUTEX_CMD_MASK: u32 = 0x7f;
-const FUTEX_MAX_WAITERS: usize = 64;
+const FUTEX_PRIVATE_FLAG: u32 = 0x80;
+const FUTEX_MAX_WAITERS: usize = 256;
 
 #[derive(Clone, Copy)]
 struct FutexWaiter {
@@ -18086,6 +19531,12 @@ struct FutexWaiter {
     pml4: u64,
     slot: u32,
     bitset: u32,
+    /// `futex_waitv` index of this word (0 for legacy waits).
+    index: u8,
+    /// Shared futexes are keyed by the physical page (so a MAP_SHARED
+    /// mapping is the same futex in a forked child); private ones by PML4.
+    shared: bool,
+    key: u64,
 }
 
 static mut FUTEX_WAITERS: [FutexWaiter; FUTEX_MAX_WAITERS] = [FutexWaiter {
@@ -18094,11 +19545,15 @@ static mut FUTEX_WAITERS: [FutexWaiter; FUTEX_MAX_WAITERS] = [FutexWaiter {
     pml4: 0,
     slot: 0,
     bitset: 0,
+    index: 0,
+    shared: false,
+    key: 0,
 }; FUTEX_MAX_WAITERS];
 
 /// Set by a waker so the resumed waiter can distinguish a real wake from its
 /// own timeout.
 static mut FUTEX_WOKEN: [bool; sched::MAX_TASKS] = [false; sched::MAX_TASKS];
+static mut FUTEX_WOKEN_INDEX: [u8; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
 
 unsafe fn read_user_u32(pml4: u64, va: u64) -> Result<u32, i32> {
     if va & 3 != 0 {
@@ -18151,8 +19606,37 @@ unsafe fn read_futex_timeout(
     }
 }
 
+/// Resolve the futex identity.  Shared waiters use the physical page plus
+/// the in-page offset, so the same MAP_SHARED anonymous/file page is one
+/// futex across forked address spaces.  Private waiters stay per-PML4.
+unsafe fn futex_key(pml4: u64, addr: u64, shared: bool) -> (bool, u64) {
+    if !shared {
+        return (false, addr);
+    }
+    match vmm::translate(pml4, addr & !0xfff) {
+        Some(pa) => (true, (pa & !0xfff) | (addr & 0xfff)),
+        None => (false, addr),
+    }
+}
+
+fn futex_match(w: &FutexWaiter, pml4: u64, addr: u64, shared: bool, key: u64) -> bool {
+    if w.shared != shared {
+        return false;
+    }
+    if shared {
+        w.key == key
+    } else {
+        w.pml4 == pml4 && w.addr == addr
+    }
+}
+
 fn futex_wait(
-    pml4: u64, addr: u64, expected: u32, bitset: u32, deadline: Option<u64>,
+    pml4: u64,
+    addr: u64,
+    expected: u32,
+    bitset: u32,
+    deadline: Option<u64>,
+    shared: bool,
 ) -> i64 {
     unsafe {
         if addr & 3 != 0 { return EINVAL as i64; }
@@ -18161,11 +19645,22 @@ fn futex_wait(
             if val != expected { return EAGAIN as i64; }
             if let Some(d) = deadline { if d <= crate::pit::ticks() { return ETIMEDOUT as i64; } }
             let slot = sched::current_pid() as usize;
+            let (sh, key) = futex_key(pml4, addr, shared);
             let mut idx = None;
             for i in 0..FUTEX_MAX_WAITERS { if !FUTEX_WAITERS[i].used { idx=Some(i); break; } }
             let Some(i) = idx else { return EAGAIN as i64; };
-            FUTEX_WAITERS[i] = FutexWaiter { used: true, addr, pml4, slot: slot as u32, bitset };
+            FUTEX_WAITERS[i] = FutexWaiter {
+                used: true,
+                addr,
+                pml4,
+                slot: slot as u32,
+                bitset,
+                index: 0,
+                shared: sh,
+                key,
+            };
             FUTEX_WOKEN[slot] = false;
+            FUTEX_WOKEN_INDEX[slot] = 0;
             let t = sched::current();
             (*t).wake_tick = deadline.unwrap_or(u64::MAX);
             (*t).state = sched::TASK_SLEEPING;
@@ -18182,19 +19677,30 @@ fn futex_wait(
     }
 }
 
-unsafe fn futex_wake_addr(pml4: u64, addr: u64, nr_wake: i32, bitset: u32) -> i64 {
+unsafe fn futex_wake_addr(
+    pml4: u64,
+    addr: u64,
+    nr_wake: i32,
+    bitset: u32,
+    shared: bool,
+) -> i64 {
     if nr_wake <= 0 {
         return 0;
     }
+    let (sh, key) = futex_key(pml4, addr, shared);
     let mut n = 0i32;
     for i in 0..FUTEX_MAX_WAITERS {
         let w = FUTEX_WAITERS[i];
-        if !w.used || w.addr != addr || w.pml4 != pml4 || w.bitset & bitset == 0 {
+        if !w.used
+            || w.bitset & bitset == 0
+            || !futex_match(&w, pml4, addr, sh, key)
+        {
             continue;
         }
         FUTEX_WAITERS[i].used = false;
         if (w.slot as usize) < sched::MAX_TASKS {
             FUTEX_WOKEN[w.slot as usize] = true;
+            FUTEX_WOKEN_INDEX[w.slot as usize] = w.index;
         }
         sched::wake_task(w.slot);
         n += 1;
@@ -18203,6 +19709,15 @@ unsafe fn futex_wake_addr(pml4: u64, addr: u64, nr_wake: i32, bitset: u32) -> i6
         }
     }
     n as i64
+}
+
+/// Remove every waiter entry owned by `slot` (used after `futex_waitv`).
+unsafe fn futex_remove_slot(slot: u32) {
+    for w in FUTEX_WAITERS.iter_mut() {
+        if w.used && w.slot == slot {
+            w.used = false;
+        }
+    }
 }
 
 /// Drop any waiter owned by a task that is being killed/reaped.  A task has
@@ -18215,6 +19730,12 @@ pub unsafe fn futex_forget_task(slot: u32) {
     }
     if (slot as usize) < sched::MAX_TASKS {
         FUTEX_WOKEN[slot as usize] = false;
+        FUTEX_WOKEN_INDEX[slot as usize] = 0;
+        // The scheduler calls this inside SCHED_LOCK during reap, so only
+        // lock-free table resets are allowed here.  Tracer/tracee teardown
+        // that may resume a task runs from on_task_exit and queue_signal.
+        TRACES[slot as usize] = Trace::new();
+        reset_task_proc_state(slot);
     }
 }
 
@@ -18225,23 +19746,30 @@ unsafe fn futex_requeue(
     nr_wake: i32,
     nr_requeue: i32,
     addr2: u64,
+    src_shared: bool,
+    dst_shared: bool,
 ) -> i64 {
+    let (ssh, skey) = futex_key(pml4, addr, src_shared);
+    let (dsh, dkey) = futex_key(pml4, addr2, dst_shared);
     let mut woken = 0i32;
     let mut moved = 0i32;
     for i in 0..FUTEX_MAX_WAITERS {
         let w = FUTEX_WAITERS[i];
-        if !w.used || w.addr != addr || w.pml4 != pml4 {
+        if !w.used || !futex_match(&w, pml4, addr, ssh, skey) {
             continue;
         }
         if woken < nr_wake {
             FUTEX_WAITERS[i].used = false;
             if (w.slot as usize) < sched::MAX_TASKS {
                 FUTEX_WOKEN[w.slot as usize] = true;
+                FUTEX_WOKEN_INDEX[w.slot as usize] = w.index;
             }
             sched::wake_task(w.slot);
             woken += 1;
         } else if moved < nr_requeue {
             FUTEX_WAITERS[i].addr = addr2;
+            FUTEX_WAITERS[i].shared = dsh;
+            FUTEX_WAITERS[i].key = dkey;
             moved += 1;
         } else {
             break;
@@ -18257,8 +19785,9 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
         let op = r.rsi as u32;
         let cmd = op & FUTEX_CMD_MASK;
         const FUTEX_CLOCK_REALTIME: u32 = 0x100;
-        // FUTEX_PRIVATE_FLAG is accepted/ignored; FUTEX_CLOCK_REALTIME changes
-        // how an absolute WAIT_BITSET deadline is converted to uptime ticks.
+        // FUTEX_PRIVATE_FLAG selects a per-PML4 key; a shared futex is keyed
+        // by its physical page so a MAP_SHARED mapping matches after fork.
+        let shared = op & FUTEX_PRIVATE_FLAG == 0;
         let realtime = op & FUTEX_CLOCK_REALTIME != 0;
         match cmd {
             FUTEX_WAIT => {
@@ -18266,9 +19795,11 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
                     Ok(d) => d,
                     Err(e) => return e as i64,
                 };
-                futex_wait(pml4, addr, r.rdx as u32, u32::MAX, deadline)
+                futex_wait(pml4, addr, r.rdx as u32, u32::MAX, deadline, shared)
             }
-            FUTEX_WAKE => futex_wake_addr(pml4, addr, r.rdx as i32, u32::MAX),
+            FUTEX_WAKE => {
+                futex_wake_addr(pml4, addr, r.rdx as i32, u32::MAX, shared)
+            }
             FUTEX_WAIT_BITSET => {
                 let bitset = r.r9 as u32;
                 if bitset == 0 {
@@ -18278,16 +19809,19 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
                     Ok(d) => d,
                     Err(e) => return e as i64,
                 };
-                futex_wait(pml4, addr, r.rdx as u32, bitset, deadline)
+                futex_wait(pml4, addr, r.rdx as u32, bitset, deadline, shared)
             }
             FUTEX_WAKE_BITSET => {
                 let bitset = r.r9 as u32;
                 if bitset == 0 {
                     return EINVAL as i64;
                 }
-                futex_wake_addr(pml4, addr, r.rdx as i32, bitset)
+                futex_wake_addr(pml4, addr, r.rdx as i32, bitset, shared)
             }
-            FUTEX_REQUEUE => futex_requeue(pml4, addr, r.rdx as i32, r.r10 as i32, r.r8),
+            FUTEX_REQUEUE => {
+                futex_requeue(pml4, addr, r.rdx as i32, r.r10 as i32, r.r8,
+                              shared, shared)
+            }
             FUTEX_CMP_REQUEUE => {
                 let val = match read_user_u32(pml4, addr) {
                     Ok(v) => v,
@@ -18296,7 +19830,8 @@ fn sys_futex(r: &LinuxRegs) -> i64 {
                 if val != r.r9 as u32 {
                     return EAGAIN as i64;
                 }
-                futex_requeue(pml4, addr, r.rdx as i32, r.r10 as i32, r.r8)
+                futex_requeue(pml4, addr, r.rdx as i32, r.r10 as i32, r.r8,
+                              shared, shared)
             }
             _ => ENOSYS as i64,
         }
@@ -20803,6 +22338,74 @@ fn ioprio_get_one(t: *mut sched::Task, raw: bool) -> i32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Process-control side tables: robust futex lists, personality, sched_attr
+// ---------------------------------------------------------------------------
+
+const ROBUST_LIST_HEAD_BYTES: u64 = 24;
+const FUTEX_OWNER_DIED: u32 = 0x4000_0000;
+const FUTEX_TID_MASK: u32 = 0x3fff_ffff;
+
+static mut ROBUST_HEADS: [u64; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+static mut PERSONALITY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+static mut SCHED_POLICY: [u32; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+static mut SCHED_FLAGS: [u64; sched::MAX_TASKS] = [0; sched::MAX_TASKS];
+
+unsafe fn read_user_u64(pml4: u64, va: u64) -> Option<u64> {
+    let mut b = [0u8; 8];
+    copy_from_user(pml4, va, &mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+unsafe fn robust_mark(pml4: u64, uaddr: u64, tid: u32) {
+    let Ok(cur) = read_user_u32(pml4, uaddr) else { return };
+    if cur & FUTEX_TID_MASK != tid {
+        return;
+    }
+    let val = (cur & FUTEX_TID_MASK) | FUTEX_OWNER_DIED;
+    if write_user(pml4, uaddr, &val.to_le_bytes()).is_ok() {
+        futex_wake_addr(pml4, uaddr, i32::MAX, u32::MAX, false);
+        futex_wake_addr(pml4, uaddr, i32::MAX, u32::MAX, true);
+    }
+}
+
+/// Walk a dying thread's robust futex list (bounded to 2048 nodes) and mark
+/// each owner-death futex with FUTEX_OWNER_DIED, waking waiters.  Linux does
+/// this on every thread exit; without it a pthread robust mutex would stay
+/// owned forever after its owner is killed.
+unsafe fn robust_list_cleanup(t: *mut sched::Task) {
+    if t.is_null() || (*t).abi != ABI_LINUX {
+        return;
+    }
+    let slot = (*t).id as usize;
+    if slot >= sched::MAX_TASKS {
+        return;
+    }
+    let head = ROBUST_HEADS[slot];
+    ROBUST_HEADS[slot] = 0;
+    let pml4 = (*t).pml4;
+    if head == 0 || pml4 == 0 {
+        return;
+    }
+    let tid = (*t).tid & FUTEX_TID_MASK;
+    let pending = read_user_u64(pml4, head.wrapping_add(16)).unwrap_or(0);
+    let mut node = read_user_u64(pml4, head).unwrap_or(0);
+    let mut n = 0usize;
+    while node != 0 && node != head && n < 2048 {
+        let next = read_user_u64(pml4, node).unwrap_or(0);
+        let off = read_user_u64(pml4, node.wrapping_add(8)).unwrap_or(0) as i64;
+        let uaddr = node.wrapping_add(off as u64);
+        robust_mark(pml4, uaddr, tid);
+        node = next;
+        n += 1;
+    }
+    if pending != 0 && pending != head && n < 2048 {
+        if let Some(off) = read_user_u64(pml4, pending.wrapping_add(8)) {
+            robust_mark(pml4, pending.wrapping_add(off as i64 as u64), tid);
+        }
+    }
+}
+
 fn sys_ioprio_get(r: &LinuxRegs) -> i64 {
     let which = r.rdi as i32;
     let who = r.rsi as i32;
@@ -21326,6 +22929,71 @@ fn sys_statmount(r: &LinuxRegs) -> i64 {
     0
 }
 
+/// Reset per-task side tables when a slot is reaped.  Called from
+/// `futex_forget_task` (the scheduler's reap hook) and ptrace cleanup.
+unsafe fn reset_task_proc_state(slot: u32) {
+    let i = slot as usize;
+    if i < sched::MAX_TASKS {
+        ROBUST_HEADS[i] = 0;
+        PERSONALITY[i] = 0;
+        SCHED_POLICY[i] = 0;
+        SCHED_FLAGS[i] = 0;
+    }
+}
+
+fn sys_set_robust_list(r: &LinuxRegs) -> i64 {
+    if r.rsi != ROBUST_LIST_HEAD_BYTES {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let slot = (*sched::current()).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return EINVAL as i64;
+        }
+        ROBUST_HEADS[slot] = r.rdi;
+    }
+    0
+}
+
+fn sys_get_robust_list(r: &LinuxRegs) -> i64 {
+    let pid = r.rdi as i32;
+    if pid < 0 {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 || r.rdx == 0 {
+        return EFAULT as i64;
+    }
+    unsafe {
+        let me = sched::current();
+        let t = if pid == 0 {
+            me
+        } else {
+            match linux_task_by_tid(pid as u32) {
+                Some(t) if (*t).used != 0 && (*t).abi == ABI_LINUX => t,
+                _ => return ESRCH as i64,
+            }
+        };
+        if t != me && !may_inspect(t) {
+            return EPERM as i64;
+        }
+        let slot = (*t).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return ESRCH as i64;
+        }
+        if write_user((*me).pml4, r.rsi, &ROBUST_HEADS[slot].to_le_bytes()).is_err()
+            || write_user(
+                (*me).pml4,
+                r.rdx,
+                &ROBUST_LIST_HEAD_BYTES.to_le_bytes(),
+            )
+            .is_err()
+        {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
 fn sys_listmount(r: &LinuxRegs) -> i64 {
     if r.r10 != 0 {
         return EINVAL as i64;
@@ -21411,6 +23079,799 @@ fn sys_listmount(r: &LinuxRegs) -> i64 {
     count as i64
 }
 
+fn sys_personality(r: &LinuxRegs) -> i64 {
+    unsafe {
+        let slot = (*sched::current()).id as usize;
+        if slot >= sched::MAX_TASKS {
+            return EINVAL as i64;
+        }
+        let old = PERSONALITY[slot];
+        if r.rdi as u32 != 0xffff_ffff {
+            PERSONALITY[slot] = r.rdi as u32;
+        }
+        old as i64
+    }
+}
+
+const SCHED_ATTR_SIZE: usize = 56;
+const SCHED_ATTR_VER0: u64 = 48;
+
+struct SchedAttr {
+    policy: u32,
+    flags: u64,
+    nice: i32,
+    priority: u32,
+}
+
+unsafe fn read_sched_attr(pml4: u64, ptr: u64, set: bool) -> Result<SchedAttr, i64> {
+    if ptr == 0 {
+        return Err(EINVAL as i64);
+    }
+    let mut szb = [0u8; 4];
+    if copy_from_user(pml4, ptr, &mut szb).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let size = u32::from_le_bytes(szb) as u64;
+    if set {
+        if size < SCHED_ATTR_VER0 || size > 4096 {
+            return Err(E2BIG as i64);
+        }
+    } else if size < SCHED_ATTR_VER0 || size > 4096 {
+        return Err(EINVAL as i64);
+    }
+    let take = (size as usize).min(SCHED_ATTR_SIZE);
+    let mut b = [0u8; SCHED_ATTR_SIZE];
+    if copy_from_user(pml4, ptr, &mut b[..take]).is_err() {
+        return Err(EFAULT as i64);
+    }
+    // Bytes beyond the published v0 structure must be zero.
+    if set && size as usize > SCHED_ATTR_SIZE {
+        let mut off = SCHED_ATTR_SIZE as u64;
+        while off < size {
+            let n = ((size - off) as usize).min(32);
+            let mut extra = [0u8; 32];
+            if copy_from_user(pml4, ptr + off, &mut extra[..n]).is_err() {
+                return Err(EFAULT as i64);
+            }
+            if extra[..n].iter().any(|&x| x != 0) {
+                let _ = write_user(pml4, ptr, &(SCHED_ATTR_VER0 as u32).to_le_bytes());
+                return Err(E2BIG as i64);
+            }
+            off += n as u64;
+        }
+    }
+    Ok(SchedAttr {
+        policy: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+        flags: u64::from_le_bytes(b[8..16].try_into().unwrap()),
+        nice: i32::from_le_bytes(b[16..20].try_into().unwrap()),
+        priority: u32::from_le_bytes(b[20..24].try_into().unwrap()),
+    })
+}
+
+unsafe fn sched_attr_target(pid: i32) -> Result<(*mut sched::Task, bool), i64> {
+    if pid < 0 {
+        return Err(EINVAL as i64);
+    }
+    let me = sched::current();
+    if pid == 0 {
+        return Ok((me, true));
+    }
+    let Some(t) = linux_task_by_tid(pid as u32) else {
+        return Err(ESRCH as i64);
+    };
+    if (*t).used == 0 || (*t).abi != ABI_LINUX {
+        return Err(ESRCH as i64);
+    }
+    let same_group = (*t).tgid == (*me).tgid;
+    if !same_group && (*me).cred.euid != 0 {
+        return Err(EPERM as i64);
+    }
+    Ok((t, same_group))
+}
+
+fn sys_sched_setattr(r: &LinuxRegs) -> i64 {
+    if r.rdx != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let attr = match unsafe { read_sched_attr(pml4, r.rsi, true) } {
+        Ok(a) => a,
+        Err(e) => return e,
+    };
+    unsafe {
+        let (t, _) = match sched_attr_target(r.rdi as i32) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match attr.policy {
+            0 | 3 | 5 => {}
+            1 | 2 | 6 => return EPERM as i64, // FIFO/RR/DEADLINE: no RT scheduler
+            _ => return EINVAL as i64,
+        }
+        if attr.priority != 0 {
+            return EINVAL as i64;
+        }
+        const RESET_ON_FORK: u64 = 0x01;
+        const UTIL_CLAMP: u64 = 0x20 | 0x40;
+        if attr.flags & !(RESET_ON_FORK) != 0 {
+            if attr.flags & UTIL_CLAMP != 0 {
+                return EOPNOTSUPP as i64;
+            }
+            return EINVAL as i64;
+        }
+        let slot = (*t).id as usize;
+        let nice = attr.nice.clamp(-20, 19) as i8;
+        (*t).nice = nice;
+        SCHED_POLICY[slot] = attr.policy;
+        SCHED_FLAGS[slot] = attr.flags;
+        // Nice is a real scheduling class bucket (see sys_setpriority), so a
+        // queued task must be re-bucketed instead of only recording the value.
+        sched::set_task_priority(t, sched::priority_for_nice(nice));
+    }
+    0
+}
+
+fn sys_sched_getattr(r: &LinuxRegs) -> i64 {
+    if r.rdx < SCHED_ATTR_VER0 || r.rdx > 4096 || r.r10 != 0 {
+        return EINVAL as i64;
+    }
+    if r.rsi == 0 {
+        return EINVAL as i64;
+    }
+    let me = unsafe { sched::current() };
+    let pml4 = unsafe { (*me).pml4 };
+    unsafe {
+        let (t, _) = match sched_attr_target(r.rdi as i32) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let slot = (*t).id as usize;
+        let size = (r.rdx as usize).min(SCHED_ATTR_SIZE);
+        let mut b = [0u8; SCHED_ATTR_SIZE];
+        b[0..4].copy_from_slice(&(size as u32).to_le_bytes());
+        b[4..8].copy_from_slice(&SCHED_POLICY[slot].to_le_bytes());
+        b[8..16].copy_from_slice(&SCHED_FLAGS[slot].to_le_bytes());
+        b[16..20].copy_from_slice(&((*t).nice as i32).to_le_bytes());
+        // priority, runtime, deadline, period stay zero for non-RT policies.
+        if size >= 48 {
+            b[48..52].copy_from_slice(&0u32.to_le_bytes());
+            b[52..56].copy_from_slice(&1024u32.to_le_bytes());
+        }
+        if write_user(pml4, r.rsi, &b[..size]).is_err() {
+            return EFAULT as i64;
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// kcmp(2): compare kernel resources by identity/pointer order
+// ---------------------------------------------------------------------------
+
+const KCMP_FILE: u64 = 0;
+const KCMP_VM: u64 = 1;
+const KCMP_FILES: u64 = 2;
+const KCMP_FS: u64 = 3;
+const KCMP_SIGHAND: u64 = 4;
+const KCMP_IO: u64 = 5;
+const KCMP_SYSVSEM: u64 = 6;
+const KCMP_EPOLL_TFD: u64 = 7;
+
+fn kcmp_order(a: u64, b: u64) -> i64 {
+    if a == b {
+        0
+    } else if a < b {
+        1
+    } else {
+        2
+    }
+}
+
+fn sys_kcmp(r: &LinuxRegs) -> i64 {
+    let p1 = r.rdi as i32;
+    let p2 = r.rsi as i32;
+    let ty = r.rdx;
+    if ty > KCMP_EPOLL_TFD {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let t1 = if p1 > 0 { linux_task_by_tid(p1 as u32) } else { None };
+        let t2 = if p2 > 0 { linux_task_by_tid(p2 as u32) } else { None };
+        let (Some(a), Some(b)) = (t1, t2) else {
+            return ESRCH as i64;
+        };
+        if (*a).used == 0 || (*b).used == 0 || (*a).abi != ABI_LINUX || (*b).abi != ABI_LINUX {
+            return ESRCH as i64;
+        }
+        if !may_inspect(a) || !may_inspect(b) {
+            return EPERM as i64;
+        }
+        let fa = sched::peek_fdtable(a);
+        let fb = sched::peek_fdtable(b);
+        match ty {
+            KCMP_FILE => {
+                let oa = if fa.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    fdtable::acquire(fa, r.r10 as i32)
+                };
+                let ob = if fb.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    fdtable::acquire(fb, r.r8 as i32)
+                };
+                if oa.is_null() || ob.is_null() {
+                    if !oa.is_null() {
+                        fdtable::open_put(oa);
+                    }
+                    if !ob.is_null() {
+                        fdtable::open_put(ob);
+                    }
+                    return EBADF as i64;
+                }
+                let ret = kcmp_order(oa as u64, ob as u64);
+                fdtable::open_put(oa);
+                fdtable::open_put(ob);
+                ret
+            }
+            KCMP_VM => kcmp_order((*a).pml4, (*b).pml4),
+            KCMP_FILES => kcmp_order(fa as u64, fb as u64),
+            KCMP_SIGHAND => {
+                let sa = if (*a).thread != 0 {
+                    sched::task_mut((*a).tgid).map(|t| (*t).sig_state).unwrap_or(0)
+                } else {
+                    (*a).sig_state
+                };
+                let sb = if (*b).thread != 0 {
+                    sched::task_mut((*b).tgid).map(|t| (*t).sig_state).unwrap_or(0)
+                } else {
+                    (*b).sig_state
+                };
+                kcmp_order(sa, sb)
+            }
+            // CLONE_FS/CLONE_IO share kernel objects whose identity this
+            // kernel does not model; report "different, ordering unavailable"
+            // for distinct tasks and equal for the same task.
+            KCMP_FS | KCMP_IO => {
+                if a == b {
+                    0
+                } else {
+                    3
+                }
+            }
+            // No System V semaphore undo lists exist.
+            KCMP_SYSVSEM => 0,
+            KCMP_EPOLL_TFD => {
+                let pml4 = (*sched::current()).pml4;
+                let mut slotb = [0u8; 16];
+                if copy_from_user(pml4, r.r8, &mut slotb).is_err() {
+                    return EFAULT as i64;
+                }
+                let efd = u32::from_le_bytes(slotb[0..4].try_into().unwrap()) as i32;
+                let tfd = u32::from_le_bytes(slotb[4..8].try_into().unwrap()) as i32;
+                let toff = u64::from_le_bytes(slotb[8..16].try_into().unwrap());
+                if toff != 0 {
+                    return ENOENT as i64;
+                }
+                let oa = if fa.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    fdtable::acquire(fa, r.r10 as i32)
+                };
+                if oa.is_null() {
+                    return EBADF as i64;
+                }
+                let ep = if fb.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    fdtable::acquire(fb, efd)
+                };
+                if ep.is_null() {
+                    fdtable::open_put(oa);
+                    return EBADF as i64;
+                }
+                if (*ep).kind != FD_EPOLL {
+                    fdtable::open_put(oa);
+                    fdtable::open_put(ep);
+                    return EINVAL as i64;
+                }
+                let id = (*ep).pipe as usize;
+                let ob = if fb.is_null() {
+                    core::ptr::null_mut()
+                } else {
+                    fdtable::acquire(fb, tfd)
+                };
+                let mut present = false;
+                if !ob.is_null() && id < EPOLL_MAX {
+                    for e in EPOLLS[id].entries.iter() {
+                        if e.used && e.fd == tfd && {
+                            // Resolve the registered descriptor in the same
+                            // table and compare the open-file description.
+                            let eo = fdtable::acquire(fb, e.fd);
+                            let same = !eo.is_null() && eo == ob;
+                            if !eo.is_null() {
+                                fdtable::open_put(eo);
+                            }
+                            same
+                        } {
+                            present = true;
+                            break;
+                        }
+                    }
+                }
+                if !ob.is_null() {
+                    fdtable::open_put(ob);
+                }
+                fdtable::open_put(oa);
+                fdtable::open_put(ep);
+                if present {
+                    0
+                } else {
+                    ENOENT as i64
+                }
+            }
+            _ => EINVAL as i64,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process_madvise(2) / process_mrelease(2)
+// ---------------------------------------------------------------------------
+
+const MADV_WILLNEED: u64 = 3;
+const MADV_DONTNEED: u64 = 4;
+const MADV_FREE: u64 = 8;
+const MADV_COLD: u64 = 20;
+const MADV_PAGEOUT: u64 = 21;
+
+/// Drop the private pages of `[start, end)` in `pml4`, leaving the VMA and
+/// page tables intact (MADV_DONTNEED semantics).
+unsafe fn madvise_drop_range(pml4: u64, start: u64, end: u64) {
+    let mut va = start;
+    while va < end {
+        if let Some(pte) = vmm::walk(pml4, va) {
+            if pte & vmm::PRESENT != 0 && pte & vmm::USER != 0 {
+                if pte & vmm::SHARED != 0 {
+                    va += 4096;
+                    continue;
+                }
+                let v = vma_find(pml4, va);
+                if v.map(|v| v.kind == VMA_ANON_SHARED).unwrap_or(false) {
+                    if let Some(pa) = vmm::translate(pml4, va) {
+                        core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
+                    }
+                } else if v.is_some() || pte & (vmm::COW | vmm::REF) != 0 {
+                    if let Some(pa) = vmm::unmap_page(pml4, va) {
+                        release_user_page(pa, pte);
+                    }
+                } else if let Some(pa) = vmm::translate(pml4, va) {
+                    core::ptr::write_bytes(vmm::phys_to_virt(pa) as *mut u8, 0, 4096);
+                }
+            }
+        }
+        va += 4096;
+    }
+}
+
+unsafe fn pidfd_task(pidfd: i32, allow_zombie: bool) -> Result<*mut sched::Task, i64> {
+    let open = fd_open(pidfd);
+    if open.is_null() {
+        return Err(EBADF as i64);
+    }
+    let ret = if (*open).kind != crate::pipe::FD_PIDFD {
+        Err(EBADF as i64)
+    } else {
+        match crate::pidfd::pid((*open).pipe) {
+            Some(pid) => match sched::task_mut(pid) {
+                Some(t) if (*t).used != 0 && ((*t).state != sched::TASK_ZOMBIE || allow_zombie) => {
+                    Ok(t)
+                }
+                _ => Err(ESRCH as i64),
+            },
+            None => Err(ESRCH as i64),
+        }
+    };
+    fdtable::open_put(open);
+    ret
+}
+
+fn sys_process_madvise(r: &LinuxRegs) -> i64 {
+    if r.r8 != 0 {
+        return EINVAL as i64;
+    }
+    let n = r.rdx;
+    if n == 0 || n > 1024 {
+        return EINVAL as i64;
+    }
+    let advice = r.r10;
+    unsafe {
+        let me = sched::current();
+        let t = match pidfd_task(r.rdi as i32, false) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        let pml4 = (*t).pml4;
+        if pml4 == 0 {
+            return ESRCH as i64;
+        }
+        let self_target = (*t).tgid == (*me).tgid;
+        if !self_target && (*me).cred.euid != 0 {
+            // Linux requires CAP_SYS_NICE for another process.
+            return EPERM as i64;
+        }
+        if !self_target && !may_inspect(t) {
+            return EPERM as i64;
+        }
+        let remote_ok = matches!(advice, MADV_WILLNEED | MADV_COLD | MADV_PAGEOUT);
+        if advice == 9 || (!self_target && !remote_ok) {
+            return EINVAL as i64;
+        }
+        let user_advice = matches!(
+            advice,
+            0 | 1 | 2 | 3 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
+                | 20 | 21 | 22 | 23
+                | MADV_DONTNEED | MADV_FREE
+        );
+        if !user_advice {
+            return EINVAL as i64;
+        }
+        // Import the complete iovec array before applying advice, like Linux;
+        // this also stays safe when the caller advises its own stack.
+        let mut bytes = match try_zeroed_vec(n as usize * 16) {
+            Ok(v) => v,
+            Err(e) => return e as i64,
+        };
+        if copy_from_user((*me).pml4, r.rsi, &mut bytes).is_err() {
+            return EFAULT as i64;
+        }
+        let mut total: i64 = 0;
+        for i in 0..n as usize {
+            let base = u64::from_le_bytes(bytes[i * 16..i * 16 + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(bytes[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            if len == 0 {
+                continue;
+            }
+            let Some((start, end)) = mm_page_range(base, len) else {
+                return if total > 0 { total } else { EFAULT as i64 };
+            };
+            if !mm_user_window(start, end) {
+                return if total > 0 { total } else { EFAULT as i64 };
+            }
+            if matches!(advice, MADV_DONTNEED | MADV_FREE) {
+                madvise_drop_range(pml4, start, end);
+            }
+            total = total.saturating_add(len as i64);
+        }
+        total
+    }
+}
+
+/// Free the mapped user pages of a zombie (oom_reap semantics): pages go back
+/// to the PMM, the VMA metadata and page tables stay until final reap.
+unsafe fn reap_space_pages(pml4: u64) -> bool {
+    if pml4 == 0 {
+        return false;
+    }
+    let p4 = table(pml4);
+    for i4 in 0..256usize {
+        let e4 = p4.entries[i4];
+        if e4 & vmm::PRESENT == 0 || e4 & vmm::USER == 0 || e4 & vmm::HUGE != 0 {
+            continue;
+        }
+        let pp = table(e4 & ADDR_MASK);
+        for i3 in 0..512usize {
+            let e3 = pp.entries[i3];
+            if e3 & vmm::PRESENT == 0 || e3 & vmm::USER == 0 || e3 & vmm::HUGE != 0 {
+                continue;
+            }
+            let pd = table(e3 & ADDR_MASK);
+            for i2 in 0..512usize {
+                let e2 = pd.entries[i2];
+                if e2 & vmm::PRESENT == 0 || e2 & vmm::USER == 0 || e2 & vmm::HUGE != 0 {
+                    continue;
+                }
+                let pt = table(e2 & ADDR_MASK);
+                for i1 in 0..512usize {
+                    let e1 = pt.entries[i1];
+                    if e1 & vmm::PRESENT == 0 || e1 & vmm::USER == 0 {
+                        continue;
+                    }
+                    let va = ((i4 as u64) << 39)
+                        | ((i3 as u64) << 30)
+                        | ((i2 as u64) << 21)
+                        | ((i1 as u64) << 12);
+                    if let Some(pa) = vmm::unmap_page(pml4, va) {
+                        release_user_page(pa, e1);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn sys_process_mrelease(r: &LinuxRegs) -> i64 {
+    if r.rsi != 0 {
+        return EINVAL as i64;
+    }
+    unsafe {
+        let me = sched::current();
+        let t = match pidfd_task(r.rdi as i32, true) {
+            Ok(t) => t,
+            Err(e) => return e,
+        };
+        if (*t).state != sched::TASK_ZOMBIE
+            || (*t).thread != 0
+            || (*t).exit_sig != SIGKILL as u8
+        {
+            return EINVAL as i64;
+        }
+        if (*t).tgid != (*me).tgid && (*me).cred.euid != 0 && !may_inspect(t) {
+            return EPERM as i64;
+        }
+        // Shared with a still-live CLONE_VM thread: Linux refuses.
+        for i in 0..sched::MAX_TASKS {
+            let Some(c) = sched::task_mut(i as u32) else { continue };
+            if (*c).used != 0
+                && c != t
+                && (*c).tgid == (*t).tgid
+                && (*c).state != sched::TASK_ZOMBIE
+            {
+                return EINVAL as i64;
+            }
+        }
+        if (*t).mm_held == 0 || (*t).pml4 == 0 {
+            return 0;
+        }
+        if !reap_space_pages((*t).pml4) {
+            return EAGAIN as i64;
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// futex2 syscalls: futex_waitv/futex_wake/futex_wait/futex_requeue
+// ---------------------------------------------------------------------------
+
+const FUTEX2_SIZE_MASK: u32 = 0x03;
+const FUTEX2_SIZE_U32: u32 = 0x02;
+const FUTEX2_PRIVATE: u32 = 0x80;
+const FUTEX_WAITV_MAX: usize = 128;
+
+fn futex2_flags_ok(flags: u32) -> bool {
+    flags & !(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE) == 0
+        && flags & FUTEX2_SIZE_MASK == FUTEX2_SIZE_U32
+}
+
+/// Read and validate one `struct futex_waitv` (24 bytes).
+unsafe fn read_futex_waitv(
+    pml4: u64,
+    ptr: u64,
+    validate_value: bool,
+) -> Result<(u64, u64, u32), i64> {
+    let mut b = [0u8; 24];
+    if copy_from_user(pml4, ptr, &mut b).is_err() {
+        return Err(EFAULT as i64);
+    }
+    let val = u64::from_le_bytes(b[0..8].try_into().unwrap());
+    let uaddr = u64::from_le_bytes(b[8..16].try_into().unwrap());
+    let flags = u32::from_le_bytes(b[16..20].try_into().unwrap());
+    let reserved = u32::from_le_bytes(b[20..24].try_into().unwrap());
+    if reserved != 0 || !futex2_flags_ok(flags) {
+        return Err(EINVAL as i64);
+    }
+    if uaddr & 3 != 0 || uaddr == 0 {
+        return Err(EINVAL as i64);
+    }
+    if val > u32::MAX as u64 {
+        return Err(EINVAL as i64);
+    }
+    if validate_value {
+        match read_user_u32(pml4, uaddr) {
+            Ok(v) if v as u64 != val => return Err(EAGAIN as i64),
+            Ok(_) => {}
+            Err(e) => return Err(e as i64),
+        }
+    }
+    Ok((val, uaddr, flags))
+}
+
+unsafe fn read_futex_array_checked(pml4: u64, ptr: u64, nr: u64) -> Result<(), i64> {
+    if ptr == 0 {
+        return Err(EFAULT as i64);
+    }
+    for i in 0..nr {
+        let Some(p) = ptr.checked_add(i * 24) else {
+            return Err(EFAULT as i64);
+        };
+        read_futex_waitv(pml4, p, true)?;
+    }
+    Ok(())
+}
+
+fn sys_futex_waitv(r: &LinuxRegs) -> i64 {
+    let nr = r.rsi;
+    let flags = r.rdx as u32;
+    if flags != 0 || nr == 0 || nr > FUTEX_WAITV_MAX as u64 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let deadline = match unsafe { read_deadline_abs(pml4, r.r10, r.r8) } {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    unsafe {
+        if let Err(e) = read_futex_array_checked(pml4, r.rdi, nr) {
+            return e;
+        }
+        let slot = sched::current_pid();
+        loop {
+            if let Some(d) = deadline {
+                if crate::pit::ticks() >= d {
+                    return ETIMEDOUT as i64;
+                }
+            }
+            // Register this task on every futex word.
+            let mut registered = 0u64;
+            let mut full = false;
+            for i in 0..nr {
+                let p = r.rdi + i * 24;
+                let (_val, uaddr, wflags) = match read_futex_waitv(pml4, p, false) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        futex_remove_slot(slot);
+                        return e;
+                    }
+                };
+                let (sh, key) = futex_key(pml4, uaddr, wflags & FUTEX2_PRIVATE == 0);
+                let mut idx = None;
+                for j in 0..FUTEX_MAX_WAITERS {
+                    if !FUTEX_WAITERS[j].used {
+                        idx = Some(j);
+                        break;
+                    }
+                }
+                let Some(j) = idx else {
+                    full = true;
+                    break;
+                };
+                FUTEX_WAITERS[j] = FutexWaiter {
+                    used: true,
+                    addr: uaddr,
+                    pml4,
+                    slot,
+                    bitset: u32::MAX,
+                    index: i as u8,
+                    shared: sh,
+                    key,
+                };
+                registered += 1;
+            }
+            if full {
+                futex_remove_slot(slot);
+                return EAGAIN as i64;
+            }
+            FUTEX_WOKEN[slot as usize] = false;
+            FUTEX_WOKEN_INDEX[slot as usize] = 0;
+            let t = sched::current();
+            (*t).wake_tick = deadline.unwrap_or(u64::MAX);
+            (*t).state = sched::TASK_SLEEPING;
+            sched::schedule();
+            if FUTEX_WOKEN[slot as usize] {
+                FUTEX_WOKEN[slot as usize] = false;
+                let idx = FUTEX_WOKEN_INDEX[slot as usize] as i64;
+                futex_remove_slot(slot);
+                return idx;
+            }
+            futex_remove_slot(slot);
+            if let Some(d) = deadline {
+                if crate::pit::ticks() >= d {
+                    return ETIMEDOUT as i64;
+                }
+            } else if signal_pending() {
+                return EINTR as i64;
+            }
+            if signal_pending() {
+                return EINTR as i64;
+            }
+            // Re-check every word before sleeping again.
+            let _ = registered;
+        }
+    }
+}
+
+fn sys_futex_wake2(r: &LinuxRegs) -> i64 {
+    let flags = r.r10 as u32;
+    if !futex2_flags_ok(flags) {
+        return EINVAL as i64;
+    }
+    let mask = r.rsi;
+    if mask == 0 || mask > u32::MAX as u64 {
+        return EINVAL as i64;
+    }
+    if r.rdi == 0 || r.rdi & 3 != 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    if let Err(e) = unsafe { read_user_u32(pml4, r.rdi) } {
+        return e as i64;
+    }
+    let nr = r.rdx as i32;
+    if nr <= 0 {
+        return 0;
+    }
+    let shared = flags & FUTEX2_PRIVATE == 0;
+    unsafe { futex_wake_addr(pml4, r.rdi, nr, mask as u32, shared) }
+}
+
+fn sys_futex_wait2(r: &LinuxRegs) -> i64 {
+    let flags = r.r10 as u32;
+    if !futex2_flags_ok(flags) {
+        return EINVAL as i64;
+    }
+    let mask = r.rdx;
+    if mask == 0 || mask > u32::MAX as u64 {
+        return EINVAL as i64;
+    }
+    if r.rsi > u32::MAX as u64 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    let deadline = match unsafe { read_deadline_abs(pml4, r.r8, r.r9) } {
+        Ok(d) => d,
+        Err(e) => return e,
+    };
+    let shared = flags & FUTEX2_PRIVATE == 0;
+    futex_wait(pml4, r.rdi, r.rsi as u32, mask as u32, deadline, shared)
+}
+
+fn sys_futex_requeue2(r: &LinuxRegs) -> i64 {
+    if r.rsi != 0 {
+        return EINVAL as i64;
+    }
+    let nr_wake = r.rdx as i32;
+    let nr_requeue = r.r10 as i32;
+    if nr_wake < 0 || nr_requeue < 0 || r.rdi == 0 {
+        return EINVAL as i64;
+    }
+    let pml4 = unsafe { (*sched::current()).pml4 };
+    unsafe {
+        let (src_val, src, src_flags) = match read_futex_waitv(pml4, r.rdi, false) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let (_dst_val, dst, dst_flags) = match read_futex_waitv(pml4, r.rdi + 24, false) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        match read_user_u32(pml4, src) {
+            Ok(v) if v as u64 != src_val => return EAGAIN as i64,
+            Ok(_) => {}
+            Err(e) => return e as i64,
+        }
+        if let Err(e) = read_user_u32(pml4, dst) {
+            return e as i64;
+        }
+        futex_requeue(
+            pml4,
+            src,
+            nr_wake,
+            nr_requeue,
+            dst,
+            src_flags & FUTEX2_PRIVATE == 0,
+            dst_flags & FUTEX2_PRIVATE == 0,
+        )
+    }
+}
+
+fn sys_restart_syscall(_r: &LinuxRegs) -> i64 {
+    // Linux with no saved restart block returns -EINTR; this kernel never
+    // creates ERESTART blocks, so a direct call has the same result.
+    EINTR as i64
+}
+
 #[no_mangle]
 pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
     // ABI gate: native tasks may not reach the Linux table, even though
@@ -21422,6 +23883,21 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         }
     }
     let regs = unsafe { &mut *r };
+    // ptrace syscall-entry stop.  `ptrace_apply` may change the syscall
+    // number and its arguments before the live dispatch runs.
+    unsafe {
+        let t = sched::current();
+        let slot = (*t).id as usize;
+        let armed = slot < sched::MAX_TASKS
+            && TRACES[slot].tracer != 0
+            && TRACES[slot].syscall_stop;
+        if armed {
+            let cont = ptrace_syscall_stop(regs, None);
+            if cont != 0 {
+                let _ = queue_signal((*t).id, cont as u64, false);
+            }
+        }
+    }
     unsafe {
         let t = sched::current();
         if !t.is_null() && (*t).seccomp == 1
@@ -21573,6 +24049,21 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         60 => sys_exit_thread(regs),
         61 => sys_wait4(regs),
         62 => sys_kill(regs),
+        34 => sys_pause(regs),
+        101 => sys_ptrace(regs),
+        127 => sys_rt_sigpending(regs),
+        128 => sys_rt_sigtimedwait(regs),
+        129 => sys_rt_sigqueueinfo(regs),
+        130 => sys_rt_sigsuspend(regs),
+        135 => sys_personality(regs),
+        200 => sys_tkill(regs),
+        219 => sys_restart_syscall(regs),
+        297 => sys_rt_tgsigqueueinfo(regs),
+        312 => sys_kcmp(regs),
+        314 => sys_sched_setattr(regs),
+        315 => sys_sched_getattr(regs),
+        440 => sys_process_madvise(regs),
+        448 => sys_process_mrelease(regs),
         79 => sys_getcwd(regs),
         80 => sys_chdir(regs),
         81 => sys_fchdir(regs),
@@ -21644,6 +24135,10 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         198 => sys_removexattr_common(regs, false),
         199 => sys_fremovexattr(regs),
         202 => sys_futex(regs),
+        449 => sys_futex_waitv(regs),
+        454 => sys_futex_wake2(regs),
+        455 => sys_futex_wait2(regs),
+        456 => sys_futex_requeue2(regs),
         203 => sys_sched_setaffinity(regs),
         204 => sys_getaffinity(regs),
         140 => sys_getpriority(regs),
@@ -21672,7 +24167,8 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         233 => sys_epoll_ctl(regs),
         234 => sys_tgkill(regs),
         271 => sys_ppoll(regs),
-        273 => 0, // set_robust_list
+        273 => sys_set_robust_list(regs),
+        274 => sys_get_robust_list(regs),
         281 => sys_epoll_pwait(regs),
         441 => sys_epoll_pwait2(regs),
         282 => sys_signalfd(regs),
@@ -21742,6 +24238,24 @@ pub extern "C" fn linux_syscall_dispatch(r: *mut LinuxRegs) -> u64 {
         _ => ENOSYS as i64,
         },
     };
+    // ptrace syscall-exit stop.  The tracer may rewrite RAX and inject a
+    // signal before the syscall returns to user space.
+    unsafe {
+        let t = sched::current();
+        let slot = (*t).id as usize;
+        let armed = slot < sched::MAX_TASKS
+            && TRACES[slot].tracer != 0
+            && TRACES[slot].syscall_stop;
+        if armed {
+            let cont = ptrace_syscall_stop(regs, Some(ret));
+            if TRACES[slot].regs_valid {
+                ret = TRACES[slot].regs.r[UR_RAX] as i64;
+            }
+            if cont != 0 {
+                let _ = queue_signal((*t).id, cont as u64, false);
+            }
+        }
+    }
     if regs.nr != 15 {
         unsafe {
             if let Some(nr) = deliver_pending(regs, ret) {

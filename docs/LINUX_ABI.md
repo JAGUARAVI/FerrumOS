@@ -170,7 +170,9 @@ linux: pid 2 exited (0)
   leader that exits before its workers. An address-space refcount frees the
   PML4 only when the last thread exits.
   `futex` implements WAIT/WAKE/REQUEUE/WAIT_BITSET/WAKE_BITSET with relative
-  and absolute timeouts; `exit` ends one thread and `exit_group` the group.
+  and absolute timeouts, and the futex2 calls `futex_waitv`/`futex_wake`/
+  `futex_wait`/`futex_requeue` (see the process-control section below);
+  `exit` ends one thread and `exit_group` the group.
 
 ### File-descriptor tables
 
@@ -261,8 +263,14 @@ stays PIT uptime), `nanosleep`/`clock_nanosleep`, `clock_getres`, `ioctl`
 PTYs; console `TIOCGWINSZ`; `TCGETS` on a non-tty is `ENOTTY`), `poll` (real
 readiness for files, pipes, AF_UNIX, memfds and PTYs, with a bounded blocking
 timeout), `set_tid_address` (clear-tid + futex wake),
-`set_robust_list`, `prlimit64`, `getrlimit`, `setrlimit`,
+`set_robust_list`/`get_robust_list`, `prlimit64`, `getrlimit`, `setrlimit`,
 `getrandom`, `exit` (thread) / `exit_group` (process).
+The process-control additions from the [process-control](#process-control-signal-queues-and-futex2)
+section are also live: `pause`, `ptrace`, `rt_sigpending`, `rt_sigtimedwait`,
+`rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigsuspend`, `tkill`, `kcmp`,
+`sched_setattr`/`sched_getattr`, `process_madvise`, `process_mrelease`,
+`personality`, `restart_syscall`, `futex_waitv`, `futex_wake`, `futex_wait`
+and `futex_requeue`.
 
 IPC additions: `socket`, `socketpair`, `bind`, `listen`, `connect`, `accept`,
 `accept4`, `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `shutdown`,
@@ -369,15 +377,16 @@ These calls are implemented in `kernel/src/linux.rs` and exercised in the same
   `ssi_uid` at 16, `ssi_status` at 40, `ssi_ptr` at 48, `ssi_utime` at 56,
   `ssi_stime` at 64, `ssi_addr` at 72, `ssi_addr_lsb` at 80,
   `ssi_syscall` at 84, `ssi_call_addr` at 88, `ssi_arch` at 96.
-  The **only per-signal detail the kernel retains is the pending bitmask**
-  (`SigState::pending`), so `ssi_signo` is exact while `ssi_errno = 0`,
-  `ssi_code = SI_USER (0)`, `ssi_pid = 0` and the payload fields are zero.
-  There is no siginfo/RT queue; `SIGCHLD` does not carry `CLD_EXITED` or the
-  child pid here. This is a deliberate, documented limitation.
+  The fields come from the kernel's bounded per-process `siginfo` queue
+  (`SigState::queue`, 64 fixed entries): `SI_USER`/`SI_TKILL`/`SI_QUEUE`
+  sender pid/uid and `sigval` payloads are preserved, and `SIGCHLD` carries
+  `CLD_EXITED`/`CLD_KILLED`/`CLD_STOPPED`/`CLD_CONTINUED` with the child pid
+  and status. `ssi_addr`/`ssi_syscall`/`ssi_arch` remain zero because page
+  faults and seccomp do not queue a detailed record.
 * Reading dequeues the lowest pending signal selected by the fd mask. A
   nonblocking fd returns `EAGAIN` when none is pending; a blocking read sleeps
   and returns `EINTR` when an unrelated unblocked signal is pending. A user
-  copy fault restores the pending bit and returns `EFAULT`.
+  copy fault restores the queued record and returns `EFAULT`.
 * `poll`/`select`/`epoll` report the fd readable when
   `pending & fd_mask != 0`.
 * Interaction with `rt_sigprocmask`: signals must normally be blocked in the
@@ -895,16 +904,146 @@ ET no-repeat/new-edge, one-shot disarm/re-arm and the exclusive refusal.
 
 ### Assessed but not implemented
 
-* `process_madvise (440)` remains `ENOSYS`: it needs iovec decoding plus a
-  pidfd permission model and per-process mm advice, and the merged pidfd /
-  memory ABI should not be destabilized for it.
-* Signalfd does not expose a real signal queue or `siginfo` payloads (above).
+* Signalfd now exposes the bounded queue, but see the signal section for the
+  missing `SI_TIMER`/fault/seccomp payloads.
 * `pidfd_getfd` has no full ptrace credential/LSM model.
 * `openat2` `RESOLVE_NO_XDEV`/`RESOLVE_NO_MAGICLINKS`/`RESOLVE_IN_ROOT` and
   intermediate-symlink tracking under `RESOLVE_NO_SYMLINKS` are not
   implemented.
 * `CLONE_PIDFD`, clone3 `set_tid`, `cgroup` and non-`SIGCHLD` exit signals
   are not implemented.
+
+## Process-control, signal queues and futex2
+
+This milestone implements the POSIX signal-queue/control family and a coherent
+ptrace subset on top of the existing dispatcher.  Every path below is covered
+by `tests/linux/procabi_probe.c` in `make test-linux`.
+
+### Signal queue and wait calls
+
+* `SigState` owns a fixed 64-entry `siginfo` queue (`SIGQ_MAX`) in the same
+  heap block as the action table.  Standard signals coalesce (the newest
+  record replaces the old one); real-time signals (`32..64`) queue separately
+  and `EAGAIN` when the bounded queue is full.  Raising and dequeuing a signal
+  never allocates.
+* `rt_sigpending(2)` returns `pending & blocked`; `sigsetsize` may be
+  0..8 and larger values are `EINVAL`.
+* `rt_sigtimedwait(2)` requires `sigsetsize == 8`, consumes one selected
+  queued signal plus its `siginfo`, accepts a relative `timespec` (`0` polls),
+  returns `EAGAIN` on timeout and `EINTR` when an unrelated deliverable
+  signal arrives.
+* `rt_sigqueueinfo(2)`/`rt_tgsigqueueinfo(2)` validate the 128-byte record,
+  the signal number, sender/pid permissions (`SI_QUEUE`, `SI_USER` and
+  `SI_TKILL` rules), and preserve the supplied `sigval` payload.  `kill` and
+  `tgkill` now queue `SI_USER`/`SI_TKILL` sender information instead of a bare
+  bit.  Thread-directed sends still land in the process-wide queue, so two
+  threads can consume each other's thread-directed signals.
+* `rt_sigsuspend(2)` installs the temporary mask, blocks until a handled,
+  stop or fatal signal is deliverable, restores the caller's mask and returns
+  `EINTR`.  The handler therefore runs with the *restored* mask because this
+  kernel has no restart-block mechanism; Linux keeps the temporary mask until
+  the handler returns.
+* `pause(2)` blocks until a handled/stop/fatal signal is deliverable and
+  returns `EINTR`; ignored and default-ignored signals do not wake it.
+* `tkill(2)` resolves the TID, applies the same-uid/root (or same-thread-
+  group) permission rule, queues `SI_TKILL`, and returns `ESRCH`/`EINVAL` for
+  bad targets/signals.
+* `SA_SIGINFO` handlers now receive a real 128-byte `siginfo_t` at `%rsi`
+  (the signal frame grew from 168 to 296 bytes to hold it).  The `ucontext`
+  pointer remains a private frame, not a POSIX `ucontext_t`.
+
+### ptrace subset
+
+`ptrace(2)` supports `PTRACE_TRACEME`, `ATTACH`, `CONT`, `SYSCALL`, `KILL`,
+`DETACH`, `PEEKTEXT`, `PEEKDATA`, `POKETEXT`, `POKEDATA`, `PEEKUSER`,
+`POKEUSER`, `GETREGS`, `SETREGS`, `GETSIGINFO`, `SETSIGINFO`,
+`SETOPTIONS`, `GETEVENTMSG` and a tracer-side `wait4`/`waitid` report.
+
+* A tracee stops on its own kernel path for every signal (signal-delivery
+  stop) and, when armed by `PTRACE_SYSCALL`, at syscall entry and exit.  The
+  stop snapshots `struct user_regs_struct` (27 registers), so
+  `GETREGS`/`SETREGS`/`PEEKUSER` see and change the live image.
+* `PTRACE_CONT`/`SYSCALL`/`DETACH` inject the requested signal; signal 0
+  suppresses the signal that caused the stop.  `PTRACE_KILL` queues SIGKILL.
+  `PTRACE_DETACH` clears the relation and resumes.
+* `PTRACE_O_TRACESYSGOOD` reports `SIGTRAP|0x80` (0x85), `PTRACE_O_TRACEEXEC`
+  produces a `PTRACE_EVENT_EXEC` stop (otherwise a successful traced `execve`
+  queues SIGTRAP), and `PTRACE_O_EXITKILL` SIGKILLs the tracee when its tracer
+  exits.  Other option bits are `EINVAL` rather than silently accepted.
+* Tracer death (normal exit or SIGKILL) detaches/resumes stopped tracees and
+  clears the relation.  A tracee that is `exit_group`'d as a sibling is only
+  cleaned at reap.
+* Bounded model: one process-level tracer per thread-group leader; no
+  `PTRACE_SEIZE`/`INTERRUPT`/`LISTEN`, single-step, FPU/XSTATE or regset
+  transfer, no hardware breakpoints, no `PTRACE_O_TRACEFORK/VFORK/CLONE`,
+  no LSM/yama/dumpable gate beyond same-uid/root, no syscall-info, and no
+  exit reporting when the tracer is not the tracee's parent.  Requests in the
+  recognised-but-unimplemented set return `EOPNOTSUPP`; unknown requests
+  return `EIO`.
+
+### Robust lists, kcmp, scheduling and personality
+
+* `set_robust_list(2)` stores the per-task head after requiring the 24-byte
+  x86_64 ABI size; `get_robust_list(2)` returns the head and length with a
+  same-uid/root permission check.  Thread exit walks at most 2048 nodes,
+  marks a futex owned by the dying TID with `FUTEX_OWNER_DIED`, and wakes its
+  waiters.  `execve` clears the head.  List nodes must be ordinary user
+  memory; malformed lists simply stop the walk.
+* `kcmp(2)` compares `KCMP_FILE` open-file descriptions, `KCMP_FILES` tables,
+  `KCMP_VM` PML4s and `KCMP_SIGHAND` signal tables; `KCMP_FS`/`KCMP_IO`
+  return 3 (different, no ordering) for distinct tasks and 0 for the same
+  task; `KCMP_SYSVSEM` is 0 because no SysV undo lists exist.
+  `KCMP_EPOLL_TFD` uses a 16-byte `kcmp_epoll_slot` and only matches offset 0.
+  Invalid types are `EINVAL`, unknown pids `ESRCH`, bad fds `EBADF`.
+* `sched_setattr(2)`/`sched_getattr(2)` validate `sched_attr.size`
+  (`48..4096`; setattr returns `E2BIG` below that), nonzero extension bytes
+  (`E2BIG`), flags (`EINVAL`, `EOPNOTSUPP` for util-clamp), policy, priority
+  and pid permissions.  `SCHED_OTHER`/`BATCH`/`IDLE` are stored; `FIFO`/`RR`
+  and `DEADLINE` return `EPERM` because there is no RT/deadline scheduler.
+  getattr reports size `min(request, 56)`, nice, policy, flags and
+  `util_min=0`/`util_max=1024`.  Nice is mapped to a scheduler bucket with
+  `priority_for_nice` and re-buckets a queued task; it is not a full CFS
+  weight, and policy is not inherited across fork.
+* `personality(2)` stores the full 32-bit value per task and returns the old
+  one; `0xffffffff` queries.  It does not switch 32-bit exec or change any
+  address-space layout (there is no i386 emulation), and a forked child
+  starts with personality 0 (exec preserves the value).
+* `restart_syscall(219)` returns `-EINTR`, matching Linux with no saved
+  restart block.  This kernel never edits a syscall number into a restart
+  block, so `SA_RESTART` is still not modeled.
+* `modify_ldt(154)` is `ENOSYS`: this kernel has no LDT (the equivalent of
+  `CONFIG_MODIFY_LDT_SYSCALL=n`), and `set_thread_area`/`get_thread_area`
+  are `ENOSYS` exactly as Linux x86_64 `sys_ni_syscall`.
+
+### Futex2 and process memory
+
+* `futex_waitv(2)` implements 1..128 waiters, `FUTEX_32` plus
+  `FUTEX_PRIVATE_FLAG`, an absolute `timespec` with
+  `CLOCK_MONOTONIC`/`CLOCK_REALTIME`, value pre-checks, `EAGAIN` mismatch,
+  `ETIMEDOUT`, `EINTR`, and returns the woken waiter index.  The bounded
+  waiter table is shared and now has 256 entries; a full table returns
+  `EAGAIN`.
+* `futex_wake(454)` takes the futex2 u32 size flag, a nonzero 32-bit wake
+  mask and returns the number of waiters woken.  `futex_wait(455)` uses the
+  same flags plus an absolute timeout and the mask as a bitset.
+  `futex_requeue(456)` takes exactly two `futex_waitv` entries, validates the
+  source value, wakes up to `nr_wake` and moves up to `nr_requeue` waiters.
+  U8/U16/U64 sizes and `FUTEX2_NUMA` are `EINVAL`.  Private futexes are keyed
+  by `(PML4, address)`; shared futexes (no `FUTEX_PRIVATE_FLAG`) are keyed by
+  the physical page plus in-page offset, so a `MAP_SHARED` anonymous or file
+  mapping is one futex across a forked address space.  A shared word that is
+  not mapped falls back to the per-PML4 key.
+* `process_madvise(2)` accepts a pidfd and up to 1024 iovecs, imports the
+  whole array first, requires root for another process (the surrogate for
+  `CAP_SYS_NICE`), allows `MADV_WILLNEED`/`COLD`/`PAGEOUT` remotely and the
+  ordinary `madvise` advice set for self, and applies `DONTNEED`/`FREE` by
+  dropping private pages.  Remote destructive advice returns `EINVAL`
+  (pre-6.13 Linux).
+* `process_mrelease(2)` accepts a pidfd for a SIGKILLed zombie (exit signal
+  SIGKILL) with no live CLONE_VM siblings, drops its mapped user pages
+  (keeping VMAs/page tables until reap), and returns `0`; a live or
+  non-SIGKILL exit is `EINVAL`, a bad handle `EBADF`, a reaped target
+  `ESRCH`.
 
 ## File timestamps: stat/statx, utimensat and futimens
 
@@ -1154,10 +1293,12 @@ Ordered by what blocks real applications first:
    branch deliberately did not touch `mmap`/VMA/page-cache code; that work is
    active in other worktrees.  `memfd` seals, `memfd_secret` and
    `MADV_HUGEPAGE`/`MADV_COLLAPSE` are absent.
-4. **Signals** — basic signals, signalfd and SIGCHLD siginfo work, but
-   `rt_sigtimedwait`, `rt_sigsuspend`, `rt_sigpending`, `rt_sigqueueinfo`,
-   `rt_tgsigqueueinfo` and full 128-byte `siginfo` payloads are ENOSYS/partial.
-   Firefox's crash reporter and some GLib paths probe these.
+4. **Signals** — basic signals, signalfd, `siginfo` queueing and
+   `rt_sigpending`/`rt_sigtimedwait`/`rt_sigsuspend`/`rt_sigqueueinfo`/
+   `rt_tgsigqueueinfo` now work with real `SI_QUEUE`/`SI_USER`/`SI_TKILL` and
+   `SI_CHLD` records.  `SA_RESTART`, restart blocks, alternate-stack
+   `SA_ONSTACK` delivery, fault/seccomp `siginfo` detail and `sigwaitinfo`
+   corner cases remain limited.
 5. **POSIX timers** — `timer_create`/`timer_settime`/`timer_gettime`/
    `timer_getoverrun`/`timer_delete` now work over a bounded 16-slot
    process-owned table (`SIGEV_SIGNAL`/`SIGEV_NONE`, one-shot/interval/
@@ -1172,9 +1313,11 @@ Ordered by what blocks real applications first:
    their existing loop forms.  Large copies and DNS batching therefore do not
    get Linux's fast paths.
 7. **Process inspection/control** — `process_vm_readv`/`process_vm_writev`
-   implement the same-uid/gid attach check with partial counts, but `ptrace`,
-   `kcmp`, `perf_event_open`, `process_madvise`, `process_mrelease` and
-   pidfd thread-specific semantics (`PIDFD_THREAD`) are absent.
+   implement the same-uid/gid attach check with partial counts, and a bounded
+   `ptrace` (TRACEME/ATTACH/CONT/SYSCALL/peek/poke/GETREGS/SETREGS/
+   SETOPTIONS), `kcmp`, `process_madvise` and `process_mrelease` now exist;
+   see the process-control section for the exact subset.  `perf_event_open`
+   and pidfd thread-specific semantics (`PIDFD_THREAD`) are still absent.
 8. **io_uring maturity** — `setup`/`enter`/`register` now implement a bounded
    shared-ring M1 (NOP/READV/WRITEV/FSYNC/READ_FIXED/WRITE_FIXED/POLL_ADD,
    registered files/buffers).  SQPOLL/IOPOLL, worker offload, linked chains,
@@ -1182,12 +1325,15 @@ Ordered by what blocks real applications first:
    Nothing in glibc/GTK requires io_uring, but servers and some runtimes probe
    it; see `docs/IO_URING.md` for the exact limits.
 9. **futex extensions** — legacy futex WAIT/WAKE/BITSET/REQUEUE/CMP_REQUEUE
-   work; `futex_waitv`, `futex_wake`, `futex_wait`, `futex_requeue`, PI and
-   robust-list handling are absent (`set_robust_list` succeeds as a no-op).
-10. **Scheduling/NUMA** — `sched_setattr`/`sched_getattr`, RT policies and nice
-    weighting are absent; `mbind`, `set_mempolicy`, `get_mempolicy`,
-    `move_pages`, `migrate_pages` and `set_mempolicy_home_node` return the
-    Linux single-node `ENOSYS`.  CPU affinity is accepted but ring-3 tasks are
+   and futex2 `futex_waitv`/`futex_wake`/`futex_wait`/`futex_requeue` work;
+   robust lists are walked on thread exit.  PI/requeue-PI and NUMA futexes
+   are absent.
+10. **Scheduling/NUMA** — `sched_setattr`/`sched_getattr` validate and store
+    OTHER/BATCH/IDLE attributes, and nice is mapped to a scheduler bucket
+    (`priority_for_nice`); there is no RT/deadline scheduler or full CFS
+    weighting.  `mbind`, `set_mempolicy`, `get_mempolicy`, `move_pages`,
+    `migrate_pages` and `set_mempolicy_home_node` return the Linux
+    single-node `ENOSYS`.  CPU affinity is accepted but ring-3 tasks are
     pinned to CPU 0; sched policy priority queries and the RR interval query
     are implemented.
 11. **Filesystem metadata** — no xattrs (`setxattr` family, `*xattrat`), ACLs,
