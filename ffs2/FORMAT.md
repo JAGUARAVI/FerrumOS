@@ -543,10 +543,22 @@ must be individually valid, CRC-correct and agree on volume identity. It then:
    without a matching refcount bump is a refcount mismatch. It also checks
    data CRCs.
 6. Reports the first failure with tree/block/inode context and exits 1.
-   Exit 0 means the checks above passed. There is no general repair pass;
-   `ffs2-write --repair-ring` repairs the superblock ring and
-   `ffs2-write` script command `repair-refcounts` rebuilds the refcount tree
-   from the roots.
+   Exit 0 means the checks above passed.
+
+`fsck.ffs2 --repair` is the bounded host repair path.  It selects the highest
+valid superblock generation and can rewrite invalid/torn/non-mirrored
+superblock pairs, rebuild the free and refcount trees from the live roots,
+repair redundant packed/inline data checksums when the other copy agrees with
+the data, remove an extent whose inode does not exist, recompute derived inode
+`blocks`/`nlink`/`parent_ino`, and rewrite or remove directory entries with a
+stale hash, wrong type or missing target.  It rewrites only the tree node
+blocks already allocated (same root, depth and child grouping), refuses a
+node-count change, unique data/B-tree-node corruption, snapshot volumes and
+xattr payload repair, and performs the work on a same-directory temporary copy
+that is strictly re-checked and atomically renamed over the original.
+`--dry-run` validates the same repair on the temporary copy without replacing
+the original.  `ffs2-write --repair-ring` and the writer script command
+`repair-refcounts` remain the writer-side transactions.
 
 `fsck.ffs2 --check --recover` is the crash-replay mode: CRC-invalid
 (torn/uncommitted) superblock slots are reported and ignored, the highest valid
@@ -570,9 +582,10 @@ The reader is lenient about superblock slots: it selects the highest valid
 * Compression, encryption, casefold, quotas, NFSv4/Windows ACLs. Linux
   `system.posix_acl_access`/`default` xattrs are stored and validated; ACL
   permission enforcement is only wired in the VFS model, not every open path.
-* General repair/lost+found/scrub; only the superblock ring and refcount tree
-  have explicit repair paths. TRIM/discard is a logged hint in the crash
-  simulator; the host `FileDevice` default is a no-op.
+* General repair/lost+found/scrub; the host `fsck.ffs2 --repair` is bounded to
+  derived metadata and refuses unique data/B-tree corruption, snapshots,
+  xattr payloads and tree reallocation. TRIM/discard is a logged hint in the
+  crash simulator; the host `FileDevice` default is a no-op.
 * Checksums for multi-block extent windows beyond the packed 16-block items.
   The writer emits multi-block extents and packs every written block into the
   checksum tree.

@@ -1,11 +1,17 @@
-//! FerrumFS2 host checker library and `--check` / `--recover` implementation.
+//! FerrumFS2 host checker library and `--check` / `--recover` / `--repair`
+//! implementation.
 //!
 //! Strict mode requires all eight superblock slots to be valid and checks every
 //! tree, inode, extent, directory, free range, refcount and data checksum.
 //! `--recover` selects the highest valid generation, ignores invalid slots as
-//! torn/uncommitted, and validates the selected generation completely. There is
-//! no in-place repair; the writer's ring repair and refcount rebuild are
-//! separate, crash-safe transactions.
+//! torn/uncommitted, and validates the selected generation completely.
+//! `--repair` is a bounded derived-metadata repair on an atomic temporary copy;
+//! see `repair.rs`.  It is not a general fsck, does not reconstruct unique data
+//! or corrupt B-tree nodes, and never changes the tree node count.
+
+mod repair;
+
+pub use repair::{repair_path, RepairReport};
 
 use std::collections::{HashMap, HashSet};
 use std::vec::Vec;
@@ -351,6 +357,7 @@ fn walk_node<D: BlockDevice>(
     is_root: bool,
     visited: &mut HashSet<u64>,
     tree_blocks: &mut HashSet<u64>,
+    order: &mut Vec<u64>,
     items: &mut Vec<Item>,
 ) -> CheckResult<Vec<u8>> {
     if block < LOW_RESERVED_BLOCKS || block >= ctx.backup_start {
@@ -366,6 +373,7 @@ fn walk_node<D: BlockDevice>(
         ));
     }
     tree_blocks.insert(block);
+    order.push(block);
     let mut buf: Block = [0u8; BLOCK_SIZE];
     read_block(dev, block, &mut buf).map_err(|e| CheckError(e.to_string()))?;
     let node = NodeView::parse_seeded(&buf, tree_id, ctx.seed)
@@ -447,6 +455,7 @@ fn walk_node<D: BlockDevice>(
             false,
             visited,
             tree_blocks,
+            order,
             items,
         )?;
         if child_first.is_empty() {
@@ -474,6 +483,32 @@ fn walk_tree<D: BlockDevice>(
     visited: &mut HashSet<u64>,
     tree_blocks: &mut HashSet<u64>,
 ) -> CheckResult<Vec<Item>> {
+    let mut order = Vec::new();
+    walk_tree_order(
+        dev,
+        ctx,
+        tree_id,
+        root,
+        root_gen,
+        visited,
+        tree_blocks,
+        &mut order,
+    )
+}
+
+/// Same validation walk as [`walk_tree`], additionally returning the tree's
+/// block numbers in pre-order (root first). Used by the bounded repair path,
+/// which reuses exactly the node blocks it already owns.
+fn walk_tree_order<D: BlockDevice>(
+    dev: &mut D,
+    ctx: &Ctx,
+    tree_id: u8,
+    root: u64,
+    root_gen: u64,
+    visited: &mut HashSet<u64>,
+    tree_blocks: &mut HashSet<u64>,
+    order: &mut Vec<u64>,
+) -> CheckResult<Vec<Item>> {
     let mut items = Vec::new();
     walk_node(
         dev,
@@ -486,6 +521,7 @@ fn walk_tree<D: BlockDevice>(
         true,
         visited,
         tree_blocks,
+        order,
         &mut items,
     )?;
 

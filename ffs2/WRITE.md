@@ -334,8 +334,11 @@ packed checksum) with SHA-256
   insert/delete pattern can leave sparse nodes until they become empty.
 * **Checksums are CRC32C**, not cryptographic. Data checksums are per 4 KiB
   block; inline data is covered by the inode checksum.
-* **Repair is limited to the superblock ring and the refcount tree.** fsck is
-  read-only; there is no general lost+found repair pass.
+* **Repair is bounded.** `fsck.ffs2 --repair` repairs derived metadata
+  (superblock pairs, free/refcount trees, redundant checksums, orphan extents,
+  inode/directory derivation) on an atomic host image copy.  The writer also
+  has `--repair-ring` and `repair-refcounts`.  There is no general lost+found
+  repair pass, data reconstruction or kernel repair.
 * **Host writer is single-threaded and not a POSIX syscall implementation.**
   The CLI returns POSIX-shaped errors (`ENOSPC`, `EEXIST`, `ENOTEMPTY`, ...),
   but there is no permission model, open-file table, page cache, mmap or

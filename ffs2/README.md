@@ -17,10 +17,11 @@ implemented end to end; permissions/quotas/snapshots models are documented in
 | B-tree | insert/get/iterate/`iterate_from`, leaf and internal splits, root growth, cycle detection; delete/merge absent |
 | `mkfs.ffs2` | deterministic 4 KiB image, four primary + four backup superblock slots, root tree, root dir, inline file, one 1-block file, empty subdirectory, free tree, refcount tree, packed checksum tree |
 | `ffs2-read` | `super`, `ls`, `cat`, `stat`, `xattr`, `extents`, `tree`, `hash`; verifies data checksums and FFX1 xattr records |
-| `fsck.ffs2 --check` | all superblock slots, tree CRC/structure/cycles/duplicates, inode/extent/directory/free/refcount/checksum consistency and tree-4 xattr/ACL validation; fail-fast, no repair |
+| `fsck.ffs2 --check` | all superblock slots, tree CRC/structure/cycles/duplicates, inode/extent/directory/free/refcount/checksum consistency and tree-4 xattr/ACL validation; fail-fast, read-only |
+| `fsck.ffs2 --repair [--dry-run]` | bounded derived-metadata repair on an atomic temporary copy: superblock pair mirroring, free/refcount trees, redundant data checksums, orphan extents, inode `blocks`/`nlink`/`parent_ino`, directory hash/type/missing-target entries; strict re-check before rename; refuses unique data/metadata corruption, snapshots and tree reallocation |
 | Metadata layer | inode POSIX metadata, DAC/sticky/immutable/append-only policy, relatime, xattr keys/values with inner CRC, Linux POSIX ACL encoding/evaluation/inheritance/mode sync, quota bytes/inodes/grace accounting, orphan value, optional-tree read-only view |
 | Snapshot layer (host model) | 320-byte snapshot record, O(1) capture, catalog/list, resumable delete state, read-only snapshot view, refcount sharing model, generation-pinned GC plan |
-| Tests | `cargo test` in core (25 Rust tests), independent Python superblock/CRC probe, determinism, reader round-trip, corruption matrix (21 Python checks) |
+| Tests | `cargo test` in core (25 Rust tests), independent Python superblock/CRC probe, determinism, reader round-trip, corruption matrix (21 Python checks), bounded repair matrix (22 checks incl. dry-run and refusals) |
 
 `Volume`, `ffs2-read`, `ffs2-write` and `fsck.ffs2` read/validate tree 4 when
 present (optional); trees 8 (snapshots) are live in the kernel and tree 9/10
@@ -34,8 +35,10 @@ dependencies and never uses the heap. The optional `std` feature only adds a
 ## What is deliberately not implemented
 
 Quota enforcement, per-block generation reclamation, LSM labels, B-tree
-delete/merge, orphan cleanup, compression, encryption, in-place fsck repair,
-scrub and TRIM are not implemented.  Access ACLs are enforced by the VFS
+delete/merge, general orphan cleanup/lost+found, compression, encryption,
+scrub and TRIM are not implemented.  `fsck.ffs2 --repair` is a bounded
+derived-metadata repair, not a general fsck: it refuses unique data or B-tree
+node corruption and never reallocates tree nodes.  Access ACLs are enforced by the VFS
 permission path (including directory search).  The host writer
 refuses snapshot volumes; the kernel supports persistent snapshot
 create/list/delete and read-only snapshot mounts.  Extended attributes are
@@ -129,7 +132,61 @@ fsck.ffs2: clean
 ```
 
 Exit 0 means clean. Any inconsistency prints `fsck.ffs2: ERROR: ...` with
-tree/block/inode context and exits 1. There is no repair mode.
+tree/block/inode context and exits 1.
+
+## Bounded repair
+
+```sh
+ffs2/bin/fsck.ffs2 --repair --image /tmp/ffs2.img
+ffs2/bin/fsck.ffs2 --repair --dry-run --image /tmp/ffs2.img
+```
+
+`--repair` always selects the highest valid superblock generation (there is no
+`--recover` combination).  It repairs exactly these derived-metadata classes:
+
+* invalid, torn, stale or non-mirrored superblock primary/backup pairs are
+  rewritten from the selected generation (both copies of the pair);
+* the free tree is rebuilt from the authoritative live tree and data block set;
+* the refcount tree is rebuilt from tree references and extent references;
+* a packed data checksum or a single-block extent checksum is corrected only
+  when the other copy agrees with the actual data block;
+* an extent whose inode does not exist is removed;
+* inode `blocks`, `nlink` and `parent_ino` are recomputed when the extent and
+  directory trees make the value unambiguous;
+* a directory entry with a stale name hash or wrong file type is rewritten, and
+  an entry whose target inode does not exist is removed.
+
+Repair is deterministic and crash-safe for host images: it copies the image to
+a same-directory temporary file, applies only in-place rewrites of the node
+blocks the trees already own, flushes, runs the normal strict `--check` on the
+copy, then renames it over the original and fsyncs the directory.  A refusal,
+I/O error or failed post-check deletes the temporary file and leaves the
+original byte-identical.  `--dry-run` performs the same analysis, repair and
+strict check on a temporary copy, then deletes it and reports that the original
+was not modified.
+
+Example output for a torn primary superblock slot:
+
+```text
+fsck.ffs2: repair: image /tmp/bad.img (33554432 bytes, 8192 blocks)
+fsck.ffs2: repair: selected superblock slot 3 sequence 3 generation 4
+fsck.ffs2: repair: superblock pair 0: rewrote primary and backup from selected sequence 3 generation 4 (primary: bad CRC in superblock (stored 0xbf52dfad, computed 0x6e24268e); backup: valid sequence 0 generation 4)
+fsck.ffs2: repair: strict check passed (inodes 4, directories 2, free blocks 7920, refcounts 8, checksums 1)
+fsck.ffs2: repair: 1 change(s) applied atomically; original replaced
+```
+
+A reading of the fixture after any successful repair still returns
+`hello.txt` and `data.bin` byte-identically.  The repair modes deliberately do
+**not** promise general fsck parity or kernel repair:
+
+* unique data corruption is refused (a CRC mismatch with no agreeing redundant
+  copy cannot be reconstructed);
+* corrupt or torn B-tree nodes are refused (there is no metadata DUP);
+* snapshots, xattrs, ACL payloads and orphan inodes are not repaired (there is
+  no lost+found); a snapshot volume is refused outright;
+* a repair that would need more or fewer tree nodes than the existing topology
+  is refused (no allocation, no reallocation, no tree merge/split);
+* the selected generation is not advanced and no journal/intent log is used.
 
 ## Tests
 
@@ -165,6 +222,15 @@ tests/ffs2/run.sh
    missing inode, data checksum mismatch, free/metadata overlap, unknown
    incompat feature). The current suite prints 21 PASS checks, unchanged by the
    metadata layer.
+4. `tests/ffs2/test_repair.py`: 22 checks.  It proves `--check` detects each
+   injected corruption, `--dry-run` leaves the image byte-identical, `--repair`
+   makes strict `--check` clean, `ffs2-read` still returns the original
+   `hello.txt`/`data.bin`, and only the expected metadata blocks changed.  The
+   matrix covers torn/stale superblock pairs, free/refcount/checksum tree
+   mismatches, packed/inline checksum redundancy, inode `blocks`/`nlink`,
+   directory hash/type/missing-target entries, orphan extents and a 300-file
+   multi-node writer image.  Negative cases prove refusal for unique data
+   corruption, torn B-tree nodes, a missing superblock ring and orphan inodes.
 
 The independent probe is `tests/ffs2/probe.py`; it parses the documented
 offsets directly and cross-checks the Rust reader's `super` output.

@@ -3,7 +3,7 @@ name = "ffs2-fsck"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "FerrumFS2 host checker (check/recover, no in-place repair)"
+description = "FerrumFS2 host checker (--check/--recover) and bounded --repair"
 
 [lib]
 name = "ffs2_fsck"
