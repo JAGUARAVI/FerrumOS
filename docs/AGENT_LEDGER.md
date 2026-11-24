@@ -304,7 +304,7 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 
 | stream | branch/worktree | scope | next gate |
 |---|---|---|---|
-| FFS1 removal | **merging** (`/tmp/ferrum-ffs2only`) | FFS2-only images/tools/kernel | branch gates **PASS** (`tests/ffs2/run.sh`, `test-ffs2` 17/17+9/9+53/53, `test-fs`, `test-linux`, `test-browser`, `test-browser-native`, `test-gtk`, `make test` 36/36, `verify` 21/21); merge resolved onto main, merged-tree build running; largefile serial capture hardened and pending idle-host rerun |
+| FFS1 removal | **merged `b21c30b4`** (`/tmp/ferrum-ffs2only`) | FFS2-only images/tools/kernel | branch gates **PASS** (`tests/ffs2/run.sh`, `test-ffs2` 17/17+9/9+53/53, `test-fs`, `test-linux`, `test-browser`, `test-browser-native`, `test-gtk`, `make test` 36/36, `verify` 21/21); merged-tree build PASS, `verify` **21/21**, BIOS **36/36**, UEFI **36/36**; FS/FFS2/net merged-tree reruns pending; largefile serial capture hardened |
 | native perf M2 | `perf2` / `/tmp/ferrum-perf2` | vDSO v3 + registered poll | dedicated-slot `test-abi-perf` |
 | Firefox window/headless | `browser3` / `/tmp/ferrum-browser3` | compat/firefox | real PNG/toplevel/title |
 | file/AIO ABI | `fileabi` / `/tmp/ferrum-fileabi` | Linux ABI | resolve semantic rebase + `test-linux` |
@@ -312,7 +312,7 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 | Vulkan API | `main` / `compat/vulkan`, `tests/vulkan` | Linux ABI loader + lavapipe | V0 **PASS**; V1 probe bug fixed; host RTX 4060 compute **PASS**; guest Venus transport negotiated on RTX 4060; guest ICD reaches Mesa renderer (wire format 1, Venus spec 3); DRM mmap rounds unaligned ring lengths; rebuilt probe pending; no physical-device/compute claim |
 | Venus M1 | `venus` / `/tmp/ferrum-venus` | virtgpu UAPI + Mesa virtio ICD | laptop boot **PASS** (hostmem BAR 256 MiB, Venus capset v0, renderD128); `drmGetDevices2=1`/`drmGetDevice2=0`; `drmGetVersion` contract fixed; Mesa renderer connects (wire format 1, Venus spec 3); direct UAPI probe: `CONTEXT_INIT r=0`, `RESOURCE_CREATE_BLOB` **EIO**; root cause `VIRTIO_GPU_RESP_OK_MAP_INFO` was `0x1104` (OK_EDID) instead of `0x1106`; constant fixed, kernel8 building; no physical-device/compute claim |
 | ATA PIO string I/O | merged `e86a641f` (`/tmp/ferrum-atafast`) | `rep insw/outsw` per sector | post-merge `test` 36/36 + `verify` 21/21 PASS |
-| FFS2 repair | **committed `2ee5ad0f`** (`/tmp/ferrum-ffs2-repair`) | host `fsck.ffs2 --repair` bounded corruption set | 1,690-line bounded repair; `tests/ffs2/run.sh` **RC=0**, core 25 + crashdev 5 + writer 24 + read 21 + write 19 + repair **22**; dry-run/atomic/refusal matrix; not merged into main yet |
+| FFS2 repair | **merged `e3ad820d`** (`/tmp/ferrum-ffs2-repair`) | host `fsck.ffs2 --repair` bounded corruption set | 1,690-line bounded repair; `tests/ffs2/run.sh` **RC=0**, core 25 + crashdev 5 + writer 24 + read 21 + write 19 + repair **22**; dry-run/atomic/refusal matrix; clean merge onto `b21c30b4`; merged-tree suite rerunning |
 | Wayland clipboard | `wayland-clipboard` / `/tmp/ferrum-clipboard` | `wl_data_device_manager` selection + native copy/paste | subagent running `test-wayland`; not merged |
 | agent email | `docs/OPENMAIL.md` | OpenMail CLI/inbox | milestone HTML reports |
 | security caps/keys | merged `feb847e4` (`/tmp/ferrum-secabi`) | Linux caps/keyrings/seccomp | post-A127 `verify` 21/21; `test`/`test-linux` next |
