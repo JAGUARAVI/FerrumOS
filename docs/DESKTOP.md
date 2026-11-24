@@ -17,8 +17,9 @@ Linux VM, no libc in the native binaries, and no Linux desktop session.
 | GPU-composited desktop, EGL, dmabuf desktop buffers | **Not implemented** | The compositor is CPU-only. Kernel DRM/PRIME work exists separately and is not used by this pixel path. |
 
 Evidence: `user/desktop/`, `user/gui/`, `user/wayland/`, `Makefile` targets
-`test-desktop`, `test-wayland`, `test-wayland-native`,
-`test-wayland-clipboard`, `test-gtk`, `test-gui`, `test-gui-uefi`.
+`test-desktop`, `test-browser-desktop`, `test-wayland`,
+`test-wayland-native`, `test-wayland-clipboard`, `test-gtk`, `test-gui`,
+`test-gui-uefi`.
 
 ## Two desktop paths
 
@@ -102,15 +103,16 @@ model.
   pills, taskbar chips for the active workspace, a centred `HH:MM` clock in
   the 16x32 face, and date, memory, task and uptime status chips.
 * **Dock**: 78 px ARGB layer attached at the bottom; the visible body is
-  66 px with six 54 px tiles, 8 px gaps, active underlines and per-app glyphs.
+  66 px with seven 54 px tiles, 8 px gaps, active underlines and per-app glyphs.
   Tiles launch an application or raise an existing one.
 * **Launcher**: a full-screen ARGB layer mapped above the windows, with a dim
-  backdrop and a 560x326 panel (clamped on small outputs), a 3x2 grid of
-  168x92 tiles, and an input region restricted to the panel. Clicks outside
+  backdrop and a 560x420 panel (clamped on small outputs), a 3x3 grid of
+  168x92 tiles for seven apps, and an input region restricted to the panel. Clicks outside
   pass through and close it. This is a client-drawn role-less surface, not an
   xdg popup or layer-shell surface.
 * **Windows**: initial Clock and Terminal toplevels, plus launcher-created
-  Clock, Terminal, About, System Monitor, Keybindings and Clipboard Notes.
+  Clock, Terminal, About, System Monitor, Keybindings, Clipboard Notes and
+  the external Browser toplevel.
   The shell opens the Terminal first and the Clock second, so the initial
   cascade has the smaller Clock on top.
 
@@ -131,6 +133,7 @@ There is no workspace protocol and no foreign-toplevel discovery.
 | `Super+Space` / `F1` | toggle launcher grid |
 | `Super+C` / `Super+A` / `Super+S` | open or raise Clock / About / System Monitor |
 | `Super+N` / `Super+/` | open or raise Clipboard Notes / Keybindings |
+| `Super+B` | launch the Browser xdg_toplevel (or raise the running instance) |
 | `Super+Tab` / `Super+M` | cycle visible windows / maximize or restore |
 | `Super+W` / `Super+Q` | close focused window / quit desktop |
 | `Esc` | close the launcher; the compositor's Esc policy also closes a focused toplevel |
@@ -187,12 +190,13 @@ Evidence: `user/desktop/theme.rs`, `user/desktop/ui.rs`,
 | Keybindings | Wayland shell | Eleven keycap rows documenting the bindings above. |
 | Clipboard Notes | Wayland shell | Single-line 1024-character field, caret and selection, Ctrl+A/C/X/V via `wl_data_device`; no multi-line, undo, images or history. |
 | Terminal / Files / Monitor / About | Framebuffer desktop | In-app command console with `run` and a pipe (not a PTY); directory browser with 48 entries, 4096-byte preview and rename; live counters; static system summary. |
-| Browser | Standalone program | `/bin/browser` is a full-screen native framebuffer program, not a desktop toplevel; own DOM/HTML/CSS/JS and `file://`, HTTP and HTTPS. See [BROWSER.md](BROWSER.md). |
+| Browser | Wayland shell (external client) / framebuffer | The shell spawns `/disk/bin/browser-boa` (falling back to `/disk/bin/browser`, then `/bin/browser`) with `--wayland` and `FERRUM_WAYLAND`; it maps as an external `ferrum.browser` xdg_toplevel showing `about:ferrum`, and the shell reaps it non-blocking. The same engine also runs as a full-screen native framebuffer program. Own DOM/HTML/CSS/JS and `file://`, HTTP and HTTPS. See [BROWSER.md](BROWSER.md). |
 
-There is no Files or Browser toplevel in the Wayland shell. The shell's fixed
-`Kind` enum contains only Clock, Text, About, System, Cheats and Notes; a
-sixth application kind requires a shell source change, not a launcher
-configuration file.
+The shell has no foreign-toplevel protocol, so the browser is not a
+shell-owned window: it is not in the taskbar, workspace hiding does not remap
+it, and it owns its close box and keyboard lifecycle. The shell's fixed `Kind`
+enum contains Clock, Text, About, System, Cheats, Notes and Browser; the
+Browser arm only spawns the external client.
 
 ### Terminal
 
@@ -452,6 +456,7 @@ and exits 0. The no-DRM boot uses this mode.
 | Gate | Machine and clients | What it proves |
 |---|---|---|
 | `make test-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell | Palette and rounded ARGB chrome; bar/dock/launcher/workspaces; focus/raise; drag; close; maximize/unmaximize; PTY `echo termok`; no-DRM self-test. |
+| `make test-browser-desktop` | BIOS q35, virtio-gpu + virtio-tablet, native compositor + shell + browser-boa | Launcher tile/Super+B spawn; mapped 960x640 `ferrum.browser` xdg_toplevel with real pixels; pointer button; wheel; F11 maximize/restore; PageDown scroll; close -> exit 0 -> reap. |
 | `make test-wayland` | BIOS, Linux-ABI compositor + static C wire client | Registry/configure, shm import/scanout, release/frame, two clients, data-device selection/DnD, subsurfaces, popups, viewporter/fractional scale, touch honesty, 23 error probes, headless fallback. |
 | `make test-wayland-native` | BIOS, native compositor + native Rust client + real libwayland client | Native ABI compositor serves both client kinds, plus data-device, subsurface, popup, input-region, viewporter and touch probes. |
 | `make test-libwayland` | BIOS, host `libwayland-client.so.0` | A 640x480 `wl_shm` surface maps and paints; QMP pixels. |
@@ -500,4 +505,4 @@ BIOS and UEFI but is a toolkit-window proof, not a desktop session.
   part of this desktop; see [COMPAT.md](COMPAT.md).
 
 ## Captures
-QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).
+QMP captures: [Ferrum Nocturne shell](screenshot-desktop.png), [real PTY terminal](screenshot-terminal.png), [framebuffer desktop](screenshot-gui.png), [GTK4 hello window](screenshot-gtk4.png), and the [browser Wayland toplevel](../tests/screenshots/evidence-2026-11-24-browser/browser-wayland.png).  The dated 2026-11-24 gallery, including launcher, System Monitor, drag/maximize/snap/workspace and Wayland frames, is in [`tests/screenshots/evidence-2026-11-24/`](../tests/screenshots/evidence-2026-11-24/) with a per-gate manifest in [`tests/screenshots/README.md`](../tests/screenshots/README.md).

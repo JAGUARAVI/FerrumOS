@@ -237,6 +237,16 @@ def run(disk: str, keep: bool = False) -> None:
             dt.fail("maximized screendump is not the full output")
         dt.check(px, sw, sh, 30, 4, TOOL_TOP, "maximized browser toolbar")
         dt.check(px, sw, sh, 20, 90, PAGE_BG, "maximized browser page")
+        # The frame must be relaid out at the configured size, not drawn at the
+        # old 960x640 logical size inside a 1280x800 surface.  Check the far
+        # edge of the toolbar, page and status bar; the stale-size bug left
+        # uninitialised columns there.
+        dt.check(px, sw, sh, out_w - 80, 4, TOOL_TOP,
+                 "maximized toolbar reaches the right edge")
+        dt.check(px, sw, sh, out_w - 80, 90, PAGE_BG,
+                 "maximized page reaches the right edge")
+        dt.check(px, sw, sh, out_w - 80, out_h - 10, STATUS_BG,
+                 "maximized status bar reaches the right edge")
         print("  PASS F11 maximize -> 1280x800 configure/ack/resize (QMP pixels)")
 
         restore_start = len(s.serial.all)

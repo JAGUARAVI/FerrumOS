@@ -90,8 +90,8 @@ Run the matching gate for the area you change:
 | Linux ABI | `make test-linux`, `make test-threads`, `make test-aslr`, `make test-ptyjob`, `make test-dash-job`, `make test-evdev`, `make test-native-linux` |
 | Native ABI/userland | `make test-nativeapi`, `make test-nativeabi`, `make test-exec`, `make test-nativepty`, `make test-abi-perf`, `make test-pipe` |
 | Shell/services/packages | `make test-shell`, `make test-shelljobs`, `make test-shell-edit`, `make test-nativepty`, `make test-svcd`, `make test-pkg`, `make test-bash-plugins`, `make test-zsh-module` |
-| Desktop/Wayland | `make test-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
-| Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-img`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |
+| Desktop/Wayland | `make test-desktop`, `make test-browser-desktop`, `make test-wayland`, `make test-libwayland`, `make test-wayland-native`, `make test-wayland-clipboard`, `make test-gui` |
+| Browser/JS/compat | `make test-browser`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`, `make test-browser-native-abi`, `make test-browser-boa`, `make test-browser-img`, `make test-nativejs`, `make test-dom`, `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`, `make test-gtk`, `make test-firefox` |
 | Drivers/graphics | `make test-usb`, `make test-usb-storage`, `make test-usb-hub`, `make test-usb3`, `make test-virtio`, `make test-audio`, `make test-drm`, `make test-gpu`, `make test-vulkan` |
 | Security/performance | `make test-security`, `python3 tests/security/build_checks.py`, `make test-abi-perf`, `python3 tests/perf/run_bench.py` |
 

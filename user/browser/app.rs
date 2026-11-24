@@ -247,7 +247,13 @@ impl Browser {
     /// backbuffer already covers the maximum output size; relayout reflows
     /// the page into the new viewport.
     pub fn on_resize(&mut self, w: i32, h: i32) {
-        let _ = (w, h);
+        // The compositor buffer is already the new size and the backbuffer is
+        // allocated for the output maximum, but gfx still has the old logical
+        // width/height.  Without this the frame is composed at the old size
+        // and the newly exposed columns/rows stay uninitialised.
+        if !gfx::resize_logical(w, h) {
+            return;
+        }
         if self.dom.is_some() {
             self.relayout();
         }
