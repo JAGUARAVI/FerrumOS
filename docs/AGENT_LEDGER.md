@@ -327,7 +327,7 @@ Venus physical device, queue, pipeline or compute claim is made yet.**
 | perf page cache | `perf-cache` / `/tmp/ferrum-perf-cache` | eviction clock, PA hash, no-op sync_range | `test-linux`/`test-fs`/`test-ffs2` + page-cache A/B |
 | perf networking | **merged `e9271460`** (`/tmp/ferrum-perf-net`) | 32 KiB TCP window, 24 KiB send queue, Reno/RTO, batched RX/TX | post-merge BIOS **36/36**, UEFI **36/36**, `verify` **21/21**, `test-net` **PASS 35.2 s**; 2 MiB down 804/649 ms (was stalled at 53 KiB); `test-net-sockets` netlink failure pre-existing |
 | file/AIO ABI | `fileabi-port` / `/tmp/ferrum-fileabi-port` | truncate/getdents/AIO/vectored I/O + legacy calls | rebased, matrix **312 live / 67 ENOSYS**, focused probe **14/14 + exit 0**; full `test-linux` building/running on a dedicated slot |
-| perf userland/UI | `perf-ui` / `/tmp/ferrum-perf-ui` | SIMD strings, damage blit, 40 ms input, glyph spans | worker `browser` rerun **PASS**; `test-wayland` running; uncommitted until desktop/wayland/A-B gates finish |
+| perf userland/UI | **merged `14336b36`** (`/tmp/ferrum-perf-ui`) | SIMD strings, damage blit, 40 ms input, glyph spans | branch `make test` 36/36, `test-browser`, `test-browser-native` (74,316 memop checks), `test-desktop` PASS; TCG A/B 13 pointer moves 0.72/0.86/0.65 -> 0.19/0.15/0.38 s, compositor 120 commits 38.8/15.8 -> 19.6/7.2 ms/frame, desktop startup 5.03/16.75 -> 2.41/5.75 s; merged-tree browser/desktop/wayland rerun pending (branch wayland run was load-killed) |
 
 ### Networking M3 (2026-11-24, merged `e9271460`)
 
