@@ -66,5 +66,5 @@ is the API's measured win.
 between rounds, which is what a real program does (a native time/identity
 syscall re-anchors the vDSO page); the deliberate one-trap-per-window
 fallback is exercised by the correctness checks, not by the benchmark.  See
-`docs/NATIVE_API_PERF.md` for methodology and caveats (QEMU TCG, shared
+`docs/PERFORMANCE.md` for methodology and caveats (QEMU TCG, shared
 host, guest TSC ticks, no hardware claim).

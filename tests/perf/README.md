@@ -1,7 +1,7 @@
 # ABI performance benchmarks
 
 Matched native (`int 0x80` / `syscall` + native vDSO) versus Linux
-(`syscall`) workloads. See `docs/ABI_PERFORMANCE.md` for methodology, results
+(`syscall`) workloads. See `docs/PERFORMANCE.md` for methodology, results
 and caveats.
 
 ## Run
@@ -33,7 +33,7 @@ against `pipewait waitq` (per-pipe waiter queues) and `pipewait legacy`
 (the historical `block_ticks(2)` loop), alternating the order each round.  It
 reports 1-byte ping-pong median/min/p90/max and a 4 MiB throughput number,
 and runs multi-waiter/EOF/EPIPE/nonblock/poll gate checks first.  See
-`docs/PIPE_WAITQ.md`; `make test-pipe` is the quick gate, `make bench-pipe`
+`docs/PERFORMANCE.md`; `make test-pipe` is the quick gate, `make bench-pipe`
 the full 3x run.
 
 ## Fast-path benchmark (`run_fast.py`)
@@ -89,7 +89,7 @@ prints `fpu state: FAIL` if a saved value was lost or crossed tasks.
 vDSO v2 clock/uid/gid and `SYS_READV`/`SYS_WRITEV` correctness plus the
 within-boot performance ratios.  `make test-abi-perf` runs the gate; set
 `BASE_KERNEL=/path/to/pre-m1/kernel.bin` to also boot the baseline and print
-the before/after table.  See `docs/NATIVE_API_PERF.md`.
+the before/after table.  See `docs/PERFORMANCE.md`.
 
 ## Files
 
@@ -109,7 +109,7 @@ the before/after table.  See `docs/NATIVE_API_PERF.md`.
 * `nice_priority_probe.c`, `thread_bench.c`, `reserve_bench.c` - the static
   Linux-ABI probes injected by `entry_regression.py`.
 * `patches/linux_abi_opt.patch` - baseline-to-optimized `kernel/src/linux.rs`.
-* `results/` - committed raw logs used by `docs/ABI_PERFORMANCE.md`.
+* `results/` - committed raw logs used by `docs/PERFORMANCE.md`.
 
 ## Entry/lifecycle regression (`entry_regression.py`)
 

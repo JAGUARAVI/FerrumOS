@@ -1955,7 +1955,7 @@ pub fn mounts(out: &mut [MountInfo]) -> isize {
 // Terminal / job control (native syscalls 58..67; dup2 lives at 54)
 // ---------------------------------------------------------------------------
 //
-// The kernel surface is documented in docs/NATIVE_TERMINAL.md.  The PTY and
+// The kernel surface is documented in docs/SHELL.md.  The PTY and
 // ioctl paths deliberately use the Linux errno numbers for EIO (-5), ENXIO
 // (-6) and ENOTTY (-25); the native table already reuses Linux numbers for
 // file/mount errors.
@@ -2208,7 +2208,7 @@ pub fn wifcontinued(status: u32) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Native IPC and device syscalls (68..76; ioctl is 58, docs/NATIVE_IPC.md)
+// Native IPC and device syscalls (68..76; ioctl is 58, docs/USERLAND.md)
 // ---------------------------------------------------------------------------
 
 pub const SYS_SOCKETPAIR: usize = 68;

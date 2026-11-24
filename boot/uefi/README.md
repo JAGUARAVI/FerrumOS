@@ -2,7 +2,7 @@
 
 `boot/uefi/BOOTX64.EFI` is a freestanding 64-bit UEFI application. It loads
 `\kernel.bin` from the same FAT ESP it was booted from, builds the
-`docs/BOOT_ABI.md` handoff state, leaves boot services, and jumps to the flat
+`docs/ARCHITECTURE.md` handoff state, leaves boot services, and jumps to the flat
 kernel image at physical `0x1000000` (16 MiB, above the Linux low user window).
 
 No external dependencies: plain C11 with the Microsoft x64 calling convention,

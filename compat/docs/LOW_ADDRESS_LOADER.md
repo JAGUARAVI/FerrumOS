@@ -1,3 +1,7 @@
+> **Historical design note:** current behavior is in `docs/LINUX_ABI.md`,
+> `docs/SYSCALL_ABI.md` and the code. This file records the original design and
+> may describe work that has since landed or changed.
+
 # Low-address Linux loader and the 4..16 MiB plan
 
 This document is the concrete, no-virtualization, no-relocation plan for

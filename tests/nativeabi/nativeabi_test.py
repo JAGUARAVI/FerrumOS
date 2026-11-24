@@ -13,7 +13,7 @@ native probe.  The probe exercises only `int 0x80`/native `syscall`:
   * /dev/ptmx -> /dev/pts/N open/ioctl/write/poll/read.
 
 It is not a Wayland, libinput, GBM/EGL or DRM-master test; see
-docs/NATIVE_IPC.md for the explicit non-claims.
+docs/USERLAND.md for the explicit non-claims.
 
 Usage:
     tests/nativeabi/nativeabi_test.py

@@ -1,218 +1,343 @@
-# IOAPIC and PCI MSI/MSI-X (M1)
+# Interrupts and interrupt routing
 
-Status: **implemented and tested under QEMU TCG**.  This milestone adds real
-interrupt delivery above the legacy 8259 PIC: ISA IRQ1/4/12 are routed through
-the IOAPIC to the BSP LAPIC, and the NVMe driver uses one MSI-X (or MSI)
-completion vector with the old polled loop retained as the bounded fallback.
-There is no physical-machine validation on this host and no x2APIC, IOMMU
-interrupt remapping, steering, multi-vector queue or AP-owned interrupt.
+This document describes the kernel interrupt paths: the 8259 PIC baseline, the
+xAPIC local APIC, MADT IOAPIC routing for legacy ISA lines, PCI MSI/MSI-X, and
+the one interrupt-driven storage device (NVMe) with its polled fallback. It is
+a kernel document; per-device queue behaviour is in [DRIVERS](DRIVERS.md).
 
-Evidence: `make test-irq` (BIOS + UEFI), `tests/irq/irq_test.py`, and the
-serial transcript in `build/irq-test.log`.
+Status: PIC/PIT **Implemented**; xAPIC local APIC and IPIs **Implemented**;
+IOAPIC ISA routing **Implemented, Bounded**; PCI MSI/MSI-X **Implemented,
+Bounded**; NVMe MSI-X with polling fallback **Implemented**. There is no
+x2APIC destination mode, no IOMMU interrupt remapping, no interrupt steering
+and no device interrupt delivered to an application processor.
 
----
+The test bench is QEMU 8.2.2 with TCG and no `/dev/kvm`. No physical-machine
+interrupt-controller validation is claimed.
 
-## 1. MADT discovery
+## Vector map
 
-`kernel/src/acpi.rs` already parsed LAPIC, x2APIC, IOAPIC and LAPIC-override
-entries.  M1 adds interrupt-source overrides (MADT type 2) and exposes the
-IOAPIC ID/GSI basis:
+| Range | Use |
+|---|---|
+| `0x00..0x1f` | CPU exceptions; `#NM` is the lazy-FPU path |
+| `0x20..0x2f` | remapped ISA IRQs, `vector = 0x20 + irq` |
+| `0x41` | local APIC timer |
+| `0x60..0x7f` | MSI/MSI-X device vectors (32 IDT stubs) |
+| `0x7e` | reserved for the `irq test` self-IPI, never allocated |
+| `0x80` | native syscall gate (`int 0x80`) |
+| `0xf1` | reschedule IPI |
+| `0xf2` | TLB-shootdown IPI |
+| `0xff` | LAPIC spurious interrupt |
 
-| MADT type | Recorded |
-|-----------|----------|
-| 0  Processor Local APIC | APIC ID, enabled |
-| 9  Local x2APIC | 32-bit APIC ID, enabled, x2 marker |
-| 1  IOAPIC | ID, MMIO address, GSI base |
-| 2  Interrupt Source Override | bus, source IRQ, GSI, polarity/trigger flags |
-| 5  LAPIC address override | 64-bit LAPIC base |
+Every delivered vector increments a per-vector counter. The `irq` shell
+command prints those counters, the legacy source (PIC or IOAPIC), the IOAPIC
+mask/route state and the live LAPIC ISR/IRR/EOI counters.
 
-At boot `acpi::print_topology()` prints every entry.  QEMU q35 reports one
-IOAPIC (`id 0`, `0xfec00000`, GSI base 0), an ISA IRQ0 -> GSI2 override and
-level/active-low overrides for the PCI link IRQs 5/9/10/11.  Overrides for
-IRQ1/4/12 are absent in QEMU, so the ISA defaults apply.
+Evidence: `kernel/src/idt.rs` (`init`, `interrupt_dispatch`),
+`kernel/src/irq.rs` (`LEGACY_VECTOR_BASE`, `MSI_VECTOR_BASE`,
+`SELFTEST_VECTOR`).
 
-## 2. IOAPIC validation and masking
+## 8259 PIC baseline and the PIT
 
-`kernel/src/ioapic.rs`:
+`kernel/src/pic.rs` remaps the master to vector base `0x20` and the slave to
+`0x28`, programs the slave on IRQ2 and starts with all 16 lines masked.
+Drivers request a line through `irq::enable_irq`; until IOAPIC routing is
+available that simply unmasks the PIC line. Spurious IRQ7/IRQ15 are detected
+through the PIC in-service register and dropped; a spurious slave IRQ still
+EOIs the master.
 
-* Probes every MADT IOAPIC that passes validation:
-  * 4 KiB aligned, `base + 0x1000 <= vmm::PHYS_MAX`;
-  * does not intersect a `MEM_USABLE` range (added to `pmm` as
-    `overlaps_usable`), so a bogus MADT pointer at RAM is rejected.
-  * Addresses are used 1:1 through the kernel identity map (no new PTE).
-* Reads `IOAPICVER`/`IOAPICID`, derives `entries = VER[23:16] + 1` (1..=240),
-  and rejects a non-responding device (all-ones version).
-* Masks **all** redirection entries before any route is enabled.
-* Serialises selector/window pairs with an `IrqSpinLock`; a redirection entry
-  is written masked first, then the high dword, then the final low dword.
+The PIT is programmed at **1000 Hz** (channel 0, mode 2) and stays on ISA IRQ0
+through the 8259 into the BSP LAPIC's LINT0 ExtINT input. It is never moved to
+the IOAPIC. Its vector is `0x20`.
 
-If discovery, validation or the APIC check fails, the old PIC/PIT path is
-retained and `irq` reports `ioapic: none`.
+* PIC-sourced legacy vector: the kernel EOIs the PIC before running the device
+  handler.
+* IOAPIC-sourced legacy vector: the handler runs first, then the LAPIC is
+  EOId once.
+* MSI/MSI-X vector: the registered handler runs, then the LAPIC is EOId once.
+* LAPIC timer/reschedule/TLB vectors EOI before their handler work; the
+  spurious vector does not EOI.
 
-## 3. Legacy routes and EOI
-
-The BSP LAPIC is enabled (`force_xapic`, `init_local`, LINT0 = ExtINT) before
-routing.  The PIT stays on ISA IRQ0 through the 8259 into LINT0/ExtINT, so
-`pit::on_irq`, scheduler ticks and the existing poll helpers are unchanged.
-ATA is PIO-polled and never enables IRQ14/15, so no ATA route exists.
-
-| ISA IRQ | Device | GSI (QEMU) | Vector | Default trigger |
-|---------|--------|------------|--------|-----------------|
-| 1  | PS/2 keyboard | 1  | 0x21 | edge, active-high |
-| 4  | COM1 (when `serial_input::present()`) | 4 | 0x24 | edge, active-high |
-| 12 | PS/2 mouse | 12 | 0x2c | edge, active-high |
-
-An override changes GSI/polarity/trigger per entry.  Each route masks the
-corresponding 8259 line before the IOAPIC entry is unmasked, so a byte can
-only be consumed once.  `irq poll` masks the IOAPIC entries, unmasks the PIC
-lines and sets the vector source back to `pic`; `irq legacy` reverses it.
-
-EOI is issued exactly once:
-
-* PIC-sourced legacy vector: `pic::eoi(irq)` then the device handler.
-* IOAPIC-sourced legacy vector: device handler, then `apic::eoi()`.
-* MSI/MSI-X vector: handler, then `apic::eoi()`.
-
-`lapic.isr` is printed by `irq`; `0x00000000` after commands proves the
-in-service bit was cleared.  `irq test` sends a self-IPI to reserved vector
-`0x7e`, waits for delivery and reports the count/EOI/ISR.
-
-## 4. PCI MSI/MSI-X
-
-`kernel/src/msi.rs` walks the capability list safely: status bit 4 must be
-set, pointers are dword aligned and inside `0x40..0xff`, the chain is limited
-to 48 entries and a seen-bitmap terminates cycles.  Both MSI (type 0x05) and
-MSI-X (type 0x11) capabilities are decoded.
-
-MSI-X table validation requires the table and PBA to be in the caller's
-memory BAR, `table_offset + n*16` and `pba_offset + ceil(n/64)*8` inside the
-BAR size; the NVMe driver separately rejects a physical BAR extent at or above
-the PCI 2^52 cap before mapping it.  QEMU's NVMe puts the table at BAR0 offset
-`0x2000`, PBA at `0x3000`, both inside a 16 KiB BAR.
-
-Programming order:
-
-1. function mask set, enable cleared;
-2. entry 0 masked, message address `0xfee00000 | (BSP_APIC_ID << 12)`, data =
-   allocated vector, entry unmasked;
-3. function mask cleared, MSI-X enable set;
-4. PCI command Interrupt Disable cleared; NVMe `INTMS` written to 0.
-
-MSI fallback programs the 32/64-bit message address and one vector with
-`MME=0`.  `nvme irq off` sets the function mask and clears enable, writes
-NVMe `INTMS = 0xffffffff`, and keeps the vector allocation and counters for
-diagnostics.  `nvme irq on` reprograms the table and re-enables the function.
-
-Vectors `0x60..0x7f` have dedicated IDT stubs (32 stubs in `msi.rs`) sharing
-the `TrapFrame` ABI with `isr.s`.  `0x7e` is reserved for `irq test`; the
-allocator hands out `0x60..0x7d`.  `alloc_vector` is a single lock-protected
-first-fit over that range.  A stray/unclaimed MSI vector is counted and EOIed,
-not a kernel panic.
-
-## 5. NVMe completion path
-
-`kernel/src/nvme.rs` uses one admin and one I/O queue, as before.  After the
-controller is ready and before `Identify`, it tries MSI-X, then MSI, then
-leaves `INTMS` fully masked.  `CREATE CQ` sets `IEN` only when a vector is
-live.  `submit` keeps the same phase-tag completion polling and timeout, but
-when a vector is live and `IF=1` it executes `hlt`; the handler only increments
-an atomic counter and returns, and the EOI path runs in `idt.rs`.  A lost
-interrupt still wakes on the 1 kHz PIT/APIC timer and the next poll consumes
-the CQE, so the old bounded poll remains the fallback.
-
-`nvme info` reports MSI/MSI-X vs polled, irq/polled completions, storm count,
-`hlt`/`poll-spin` waits and hardware IRQs.  A single command that observes
-more than 8 interrupts masks the function (`interrupt storm guard`).  The
-NVMe driver's lock is a plain `SpinLock` (not IRQ-disabling) so the wait can
-sleep; the handler never takes it.  The admin commands issued during boot can
-complete synchronously before the first interrupt is delivered and are counted
-as polled; QEMU I/O completions are asynchronous and take the `hlt` path.
-
-## 6. Diagnostics
+The PIT handler is also the kernel's polling point:
 
 ```
-irq                       mode, IOAPIC mask/route table, LAPIC ISR/IRR/EOI,
-                          legacy and MSI vector counters
-irq vectors               same tables, plus unexpected nonzero vectors
-irq reset                 zero vector/EOI and NVMe completion counters
-irq legacy                IOAPIC delivery for IRQ1/4/12 (default)
-irq poll                  mask those entries, restore PIC delivery
-irq test                  self-IPI to 0x7e; prints count/delta/EOI/ISR/IF
-nvme info                 MSI kind/vector, completion and wait counters
-nvme irq off|on|status    mask/reprogram the NVMe function
+pit::on_irq:
+  ticks += 1
+  serial_input::poll()
+  virtio_input::poll()
+  usb::poll()
+  sched::on_tick()
+  smp::print_stats() every two seconds when more than one CPU is online
 ```
 
-## 7. Tests
+There is no HPET driver. `CLOCK_MONOTONIC` is the PIT tick count; wall-clock
+time comes from the CMOS RTC and is adjusted by the PIT.
 
-`tests/irq/irq_test.py` boots q35 with `-cpu max -smp 1`, an IDE boot image
-and an NVMe scratch image, and checks:
+Evidence: `kernel/src/pic.rs`, `kernel/src/pit.rs`, `kernel/src/idt.rs`
+(`irq`, `run_legacy_handler`), `kernel/src/main.rs`.
 
-1. MADT IOAPIC/override lines and the three ISA routes.
-2. `irq test` self-IPI delivery, `IF=1`, and `isr=0`.
-3. `nvme selftest`/read/write completions advance the MSI-X counter; EOI
-   count is at least the MSI count; no timeouts; storm counter 0.
-4. `sendkey shift` advances IOAPIC vector 0x21 (IRQ1) without changing the
-   shell line; the IRQ12 route is reported.
-5. `nvme irq off` gives `0 irq / >=1 polled` and MSI count stays 0;
-   `nvme irq on` restores interrupt-driven completions.
-6. `irq poll` reports `src=pic (ioapic masked)` and serial input still works;
-   `irq legacy` restores `src=ioapic`.
-7. A no-NVMe boot reports no vector allocation, still routes the IOAPIC and
-   passes `irq test`, with no panic.
+## Local APIC (xAPIC)
 
-Exact QEMU command line (BIOS, NVMe present):
+`kernel/src/apic.rs` forces xAPIC mode by clearing `IA32_APIC_BASE[10]` and
+setting bit 11, validates the MMIO base, and maps that page uncached. It
+enables the local APIC with spurious vector `0xff`, TPR 0, and masks the LVT
+error entry. On the BSP, LINT0 is programmed as ExtINT and unmasked so the
+8259/PIT path survives; masking it would silently stop IRQ0. LINT1 is masked.
+
+Each application processor runs its own `idt::load`, forces xAPIC, masks
+LINT0/LINT1 (the PIC belongs to the BSP), calibrates its local APIC timer
+against the BSP-measured TSC, and programs a periodic timer at the scheduler
+rate. The BSP keeps the PIT; APs use `VEC_TIMER` for their scheduler ticks.
+Interrupts are not delivered to APs from any device.
+
+IPIs are xAPIC fixed-delivery messages: `VEC_RESCHED` (`0xf1`) and `VEC_TLB`
+(`0xf2`) are sent to a named APIC ID; AP bring-up uses INIT-SIPI-SIPI. The
+`irq test` command sends a self-IPI to `0x7e`, waits for the counter to
+advance, and prints the delta plus the live ISR/EOI state.
+
+Evidence: `kernel/src/apic.rs` (`force_xapic`, `init_local`, `connect_pic`,
+`send_self_ipi`, `start_timer`), `kernel/src/smp.rs`,
+`kernel/src/sched.rs` (`ap_start`), `docs/SMP.md`.
+
+## IOAPIC discovery and ISA routing
+
+`kernel/src/acpi.rs` parses MADT records 0 (Processor Local APIC), 9 (Local
+x2APIC), 1 (IOAPIC), 2 (Interrupt Source Override) and 5 (LAPIC address
+override). It records up to 8 IOAPICs with ID, MMIO address and GSI base, and
+up to 32 ISA overrides with bus, source IRQ, GSI and flags. Override flags use
+the MPS INTI encoding: bits 0-1 polarity (`3` = active low), bits 2-3 trigger
+(`3` = level).
+
+`kernel/src/ioapic.rs` is a bounded route table:
+
+* Every MADT IOAPIC is validated: 4 KiB aligned, `base + 0x1000` inside the
+  identity-mapped physical range, and not overlapping a `MEM_USABLE` range
+  (a firmware pointer into RAM is rejected).
+* `IOAPICVER`/`IOAPICID` are read; entries are `VER[23:16] + 1`, accepted only
+  for 1..=240. An all-ones version means the device did not respond and is
+  ignored.
+* All redirection entries are masked before any route is enabled. Selector and
+  window accesses are serialised with an IRQ-safe spin lock. A redirection
+  entry is written masked first, then the destination/vector, then unmasked.
+* At most **8 IOAPICs** and **8 routes** are tracked. QEMU q35 reports one
+  IOAPIC (`id 0`, `0xfec00000`, GSI base 0, 24 entries).
+* Only ISA IRQ1 (PS/2 keyboard), IRQ4 (COM1 when `serial_input::present()`)
+  and IRQ12 (PS/2 mouse) are routed. Each keeps its ISA vector: `0x21`, `0x24`
+  and `0x2c`. The IRQ4 route is skipped when no UART is present.
+* Before a route is enabled, the corresponding 8259 line is masked, so one
+  byte/edge can only be consumed by one controller. For a routed line the
+  IOAPIC source is selected before the final unmasked redirection write, so a
+  deliverable vector is never mistaken for a PIC vector.
+* `irq poll` masks the routed IOAPIC entries, restores the PIC lines and marks
+  the source as `pic`; `irq legacy` reverses it. The PIT is unaffected because
+  it has no IOAPIC route. ATA never enables IRQ14/15, so no ATA route exists.
+* `irq` prints, per line, IRQ, GSI, vector, polarity, trigger, source, mask
+  state and count, plus `ioapicN: ... entries= masked=` and the LAPIC
+  `isr`/`irr`/`eoi` state. `irq test` is the self-IPI check.
+
+The IOAPIC and LAPIC pages are accessed through the kernel identity map and
+rely on firmware MTRRs marking `0xfec00000`/`0xfee00000` uncached. There is no
+explicit PCD remap for those low pages.
+
+Evidence: `kernel/src/acpi.rs` (`iso_for_irq`, `ioapic_*`),
+`kernel/src/ioapic.rs` (`validate_base`, `mask_all`, `add_route`,
+`apply_irq`, `set_mode`), `tests/irq/irq_test.py`.
+
+## PCI MSI/MSI-X
+
+`kernel/src/msi.rs` walks the PCI capability list only when status bit 4 is
+set. Pointers must be dword aligned and inside `0x40..0xff`; the chain is
+limited to **48** entries and a seen-bitmap terminates cycles. Both MSI
+(type `0x05`) and MSI-X (type `0x11`) capabilities are decoded.
+
+* MSI: 32/64-bit message address, optional per-vector masking, multi-message
+  capable field. The driver programs one vector with `MME = 0`; no steering.
+* MSI-X: up to **2048** table entries (`min((ctrl & 0x7ff) + 1, 2048)`), table
+  BIR/offset and PBA BIR/offset. Validation requires the table and PBA to be
+  in the caller's memory BAR, the table extent
+  `table_offset + n * 16` and the PBA extent
+  `pba_offset + ceil(n/64) * 8` inside the BAR size, and the same BIR as the
+  mapped BAR. A table in a different BIR is rejected rather than touched.
+* Programming order: set the MSI-X function mask and clear enable, mask entry
+  0, write message address `0xfee00000 | (BSP_APIC_ID << 12)` and the vector
+  as data, unmask entry 0, clear the function mask and set enable. MSI writes
+  the address/data and sets enable with `MME = 0`. For NVMe, the PCI command
+  Interrupt Disable bit is cleared before the device can assert.
+* Disable masks the MSI-X function/clears enable, or clears the MSI enable bit.
+  `reenable_msix` flips the function mask/enable bits without rewriting the
+  table, which is what `nvme irq on` uses.
+
+Vectors `0x60..0x7f` have dedicated IDT stubs (32 stubs) that share the
+`TrapFrame` ABI with `isr.s`. The allocator is a single lock-protected
+first-fit over that range and skips `0x7e`, leaving **31 allocatable vectors**.
+`0x7e` is reserved for the self-IPI. A stray or unclaimed MSI vector is
+counted and EOId, not a kernel panic.
+
+Evidence: `kernel/src/msi.rs` (`probe`, `msix_table`, `enable_msix`,
+`enable_msi`, `disable`, stub assembly), `kernel/src/irq.rs`
+(`alloc_vector`, `free_vector`), `tests/irq/irq_test.py`.
+
+## NVMe: interrupt-driven completion with a polled fallback
+
+`kernel/src/nvme.rs` uses one admin queue pair and one I/O queue pair. After
+the controller is ready it tries MSI-X, then MSI, and otherwise leaves
+`INTMS` fully masked and polls. A single vector (normally `0x60`, the first
+free) is allocated for both queues, with the BSP LAPIC as destination. There
+is no per-queue vector, no MSI-X multi-vector mode and no steering.
+
+* `CREATE CQ` sets `IEN` only when a live vector exists.
+* `submit` always polls the completion queue for the phase-tagged CQE. When a
+  vector is live and interrupts are enabled (`IF=1`), it executes `hlt`
+  between polls; a lost interrupt still wakes on the 1 kHz PIT and the next
+  poll consumes the CQE. With no vector or `IF=0` it stays in a bounded
+  spin/poll loop. Thus the polled path is both the fallback and the actual
+  completion mechanism; the interrupt only avoids busy-waiting.
+* The registered handler (`nvme_irq`) increments an atomic hardware-interrupt
+  counter and returns. It does not touch the controller or the driver lock.
+  The EOI is issued by `idt.rs` after dispatch.
+* A timeout masks the function (`nvme irq off` state) and marks the I/O queue
+  unusable; a single command that observes more than **8** interrupts is
+  treated as a storm and masks the vector. `nvme irq on` reprograms the table
+  and re-enables the function.
+* `nvme info` reports MSI-X/MSI/polled mode, vector, irq/polled completion
+  counts, storm count, `hlt` vs poll-spin waits and hardware IRQs. `irq`
+  reports the vector counter and EOI count.
+
+QEMU 8.2's NVMe function advertises MSI-X with a valid table/PBA inside its
+BAR, so the init log shows MSI-X on vector `0x60`. Admin commands
+issued during boot can complete before the first interrupt arrives and are
+then counted as polled; I/O commands use the `hlt` path.
+
+Evidence: `kernel/src/nvme.rs` (`enable_irq`, `submit`, `check_irq_health`,
+`nvme_irq`, `reset_irq_stats`), `kernel/src/idt.rs` (MSI branch),
+`tests/irq/irq_test.py`.
+
+## Polled devices
+
+Interrupt-driven sources are the PS/2 keyboard/mouse, the serial UART (IRQ4
+with a PIT-polled fallback), the PIT, NVMe when MSI/MSI-X is live, and IPIs.
+All remaining drivers are polled:
+
+| Device | Poll source | Notes |
+|---|---|---|
+| virtio-tablet | PIT, every tick | queue drained and refilled, no MSI-X |
+| USB xHCI | PIT, every tick | root ports every 10 ticks, hubs every 200 |
+| ATA DMA/PIO | caller polling of `BMIDEA`/status | IRQ14/15 never enabled |
+| AHCI | caller polling, `SpinLock` | no MSI, PIT/scheduler stay alive |
+| virtio-blk/net | caller used-ring polling | queue MSI-X vector written `0xffff` |
+| Intel HDA | `audiomix` task every 5 ticks | no interrupt completion |
+| virtio-gpu | caller used-ring polling | no MSI/MSI-X |
+| e1000/virtio-net | network stack callers | no PCI IRQ |
+| NVMe fallback | `submit` polling | after timeout/`irq off`/no capability |
+
+The virtio transport is explicit: `setup_queue` writes `0xffff` to the queue
+MSI-X vector register and never enables MSI-X, and `notify` uses the queue
+notification area only. The capability parser in `msi.rs` is generic, but no
+virtio function calls it. There is therefore no virtio MSI-X path to test.
+
+The PIT polling model is what makes USB hotplug work without an interrupt
+endpoint: every 1 kHz tick drains the xHCI event ring, every 10 ms scans root
+`PORTSC` for connect/change bits, and every 200 ms issues `GET_PORT_STATUS` to
+each hub port. A connect resets/enumerates; a disconnect removes the subtree.
+See [DRIVERS](DRIVERS.md) for the storage-removal `EBUSY`/`OFFLINE` rules.
+
+Evidence: `kernel/src/pit.rs`, `kernel/src/usb.rs` (`poll`,
+`ROOT_POLL_TICKS`, `HUB_POLL_TICKS`), `kernel/src/virtio.rs`
+(`setup_queue`, `notify`), `kernel/src/e1000.rs`, `kernel/src/hda.rs`,
+`kernel/src/audio.rs`, `kernel/src/drm.rs`.
+
+## Diagnostics
 
 ```
-qemu-system-x86_64 -M q35 -cpu max -m 1024 -smp 1 -display none -no-reboot \
-  -vga std -serial unix:.../serial.sock,server=on,wait=on \
-  -monitor unix:.../monitor.sock,server=on,wait=off \
-  -drive file=build/ferrum-bios.img,format=raw,if=ide \
-  -drive file=.../nvme.img,format=raw,if=none,id=nvme0 \
-  -device nvme,drive=nvme0,serial=FERRUM01
+irq                    mode, MSI vector count, EOI count, IOAPIC route table,
+                       legacy/MSI counters, LAPIC ISR/IRR
+irq vectors            same tables plus unexpected nonzero vectors
+irq reset              zero vector/EOI and NVMe completion counters
+irq legacy             route ISA IRQ1/4/12 through the IOAPIC (default)
+irq poll               mask those IOAPIC entries, restore PIC delivery
+irq test               self-IPI to 0x7e; prints count/delta/EOI/ISR/IF
+nvme info              MSI kind/vector and completion/wait counters
+nvme irq off|on|status mask, reprogram or report the NVMe function
 ```
 
-The UEFI variant adds the two OVMF pflash drives and uses
-`build/ferrum-uefi.img`.  The no-device boot omits the last two NVMe arguments.
+`lapic.isr` printing `0x00000000` after a command is the check that no
+in-service bit was left set by a missing EOI. `irq test` also prints
+`entry if=1` as a check that console printing did not leave
+interrupts disabled in the caller.
 
-## 8. Limits (M1)
+Evidence: `kernel/src/irq.rs` (`command`, `self_test`),
+`kernel/src/nvme.rs` (`cmd_irq`, `print_info`).
 
-* xHCI and AHCI remain polled (from the PIT) and do not use MSI/MSI-X; the
-  capability parser is generic but only NVMe was converted in this milestone.
-* No x2APIC destination mode; a BSP APIC ID above 255 leaves the PIC in charge.
-* No IOMMU interrupt remapping (VT-d/AMD-Vi), so MSI is not safe behind an
-  active remapping unit.  Firmware must leave the IOMMU off/transparent.
-* No MSI steering/affinity: every destination is the BSP LAPIC, and APs own
-  no interrupts.
-* One NVMe admin and one I/O queue; no multi-vector per-queue interrupts,
-  coalescing, or per-CPU completion queues.
-* No level-triggered PCI link routing beyond what an ISA source override
-  specifies; the PIT remains on the PIC/ExtINT path, not the IOAPIC.
-* No MSI-X table remapping if `BIR != 0`; such a device falls back to MSI or
-  polling rather than touching an unmapped BAR.
-* The IOAPIC is taken over after ACPI parsing; firmware that leaves a legacy
-  vector unmasked on an IOAPIC before that point is outside the supported
-  handoff (the LAPIC is not enabled until `ioapic::init`).  QEMU hands off
-  with all redirection entries masked.
-* The IOAPIC (and LAPIC) pages are accessed through the 1:1 identity map and
-  therefore rely on firmware MTRRs marking `0xfec00000`/`0xfee00000` uncached,
-  as the existing xAPIC and NVMe identity paths already do.  There is no
-  explicit PCD remap for the low 8 GiB identity map.
-* No physical-machine validation on this host.  QEMU 8.2.2 TCG is the test
-  bench; real hardware still needs MADT/IOAPIC quirks, x2APIC and IOMMU
-  verification.
+## Limits
 
-## 9. Related fixes found while validating this milestone
+* **No x2APIC destination mode.** MSI and IOAPIC destinations use the 8-bit
+  xAPIC destination field. A BSP APIC ID above 255 leaves the PIC in charge
+  and `irq` reports IOAPIC routing unavailable.
+* **No IOMMU interrupt remapping** (VT-d/AMD-Vi). MSI is not safe behind an
+  active remapping unit; firmware must leave the IOMMU off or transparent.
+* **No interrupt steering or affinity.** Every device vector targets the BSP
+  LAPIC. APs own only their local timer and receive reschedule/TLB IPIs; no
+  device interrupt is delivered to an AP.
+* **One NVMe completion vector** shared by the admin and I/O queues. No
+  multi-vector per queue, interrupt coalescing or per-CPU completion queues.
+* **No MSI-X table remapping** when the table is in a different BIR than the
+  BAR the driver mapped; such a device falls back to MSI or polling.
+* **No level-triggered PCI link routing** beyond what an ISA source override
+  specifies. The PIT remains on the PIC/ExtINT path, not the IOAPIC. ATA, AHCI
+  and virtio never route an interrupt.
+* **No interrupt sharing framework.** Legacy handlers are a fixed match on
+  IRQ0/1/4/12; an unhandled legacy IRQ is counted but has no dynamic handler.
+* **No HPET.** The PIT is the only periodic timer on the BSP; APs use the
+  calibrated local APIC timer.
+* **IOAPIC/LAPIC pages rely on firmware MTRRs** for uncached access; there is
+  no explicit PCD mapping for the low MMIO pages.
+* **Firmware handoff assumption:** the IOAPIC is taken over after ACPI parsing,
+  and all redirection entries are masked at init. Firmware that leaves a
+  legacy vector unmasked on an IOAPIC before that point is outside the
+  supported handoff; QEMU hands off masked.
+* **No physical-hardware validation.** MADT quirks, IOAPIC variants, x2APIC
+  and IOMMU behaviour on real machines are untested. QEMU 8.2.2 TCG is the
+  test bench.
 
-* `console::_print` used to restore the caller's flags before the console
-  lock guard dropped; the guard then restored the flags captured inside the
-  critical section (IF=0).  Every print therefore left interrupts disabled in
-  the caller, and a shell `nvme` command was always a polled context.  The
-  guard is now scoped and the caller's flags are restored afterwards; `irq
-  test` prints `entry if=1` as a regression check.
-* The user-fault path took `IRQ_LOCK` and then called `kill_current`, which
-  schedules away and never returns.  The guard was left held forever, so the
-  second user fault on that CPU deadlocked.  `kill_current` already takes the
-  scheduler lock and the trap gate has cleared IF, so the extra IRQ lock was
-  removed; `make test-security` K-02 (two faults, two prompts) now passes.
-  This bug was present on the unmodified base and is not caused by the IOAPIC
-  or MSI work.
+## Tests
+
+`make test-irq` (`tests/irq/irq_test.py --mode both`) boots q35 with an IDE
+boot image and an NVMe scratch image on BIOS and UEFI and checks:
+
+1. MADT IOAPIC/override boot lines and the three ISA routes (`irq1 -> gsi1
+   vec 0x21`, `irq4 -> gsi4 vec 0x24`, `irq12 -> gsi12 vec 0x2c`, all
+   active-high edge on QEMU).
+2. Boot summary `legacy IOAPIC routing on, PIT on PIC/ExtINT`, NVMe MSI-X on
+   vector `0x60`, and LAPIC ISR clear.
+3. `irq test` self-IPI delivery, `IF=1`, counter delta and `isr=0`.
+4. `nvme selftest`/read/write advance the MSI-X counter; EOI count is at least
+   the MSI count; no timeouts; storm count 0; at least four `hlt` waits.
+5. `sendkey shift` advances IOAPIC vector `0x21` without inserting shell text;
+   the IRQ12 route is reported (mouse movement is best-effort because QEMU's
+   PS/2 mouse only streams after the guest enables it).
+6. `nvme irq off` gives `0 irq / >=1 polled`, the MSI counter stays 0, and
+   `nvme irq on` restores `MSI-X vector 0x60; >=1 irq, 0 polled`.
+7. `irq poll` reports `mode=poll` and `src=pic (ioapic masked)`; serial input
+   still works; `irq legacy` restores `src=ioapic`.
+8. A no-NVMe boot still routes the IOAPIC, passes `irq test`, reports no
+   vector allocation and no panic.
+
+`make test-smp` boots `-smp 1` and `-smp 4` and checks each AP's xAPIC timer
+calibration and per-CPU timer interrupts, which is the evidence for AP-owned
+LAPIC timers. The general `make test` suite covers the PIT and serial console
+paths on BIOS and UEFI; keyboard/interrupt input is covered by `test-irq`,
+`test-usb` and `test-evdev`.
+
+## Evidence
+
+* `kernel/src/acpi.rs` — MADT LAPIC/x2APIC/IOAPIC/ISO parsing.
+* `kernel/src/pic.rs` — 8259 remap, mask/unmask, EOI, spurious detection.
+* `kernel/src/pit.rs` — 1 kHz PIT, tick counter, TSC calibration, poll fan-out.
+* `kernel/src/apic.rs` — xAPIC enable, LINT0 ExtINT, EOI, self-IPI, AP timer.
+* `kernel/src/ioapic.rs` — validation, masking, ISA routes, legacy/poll modes.
+* `kernel/src/msi.rs` — capability walk, MSI-X table validation, programming,
+  32 IDT stubs.
+* `kernel/src/nvme.rs` — MSI-X/MSI setup, `hlt` wait, polling fallback, storm
+  guard, diagnostics.
+* `kernel/src/idt.rs` — vector map, dispatch, EOI discipline.
+* `tests/irq/irq_test.py`, `tests/smp/smp_test.py`, `Makefile`
+  (`test-irq`, `test-smp`, `test`).

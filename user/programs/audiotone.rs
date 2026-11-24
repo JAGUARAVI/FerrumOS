@@ -9,7 +9,7 @@
 // induce a client-buffer underrun, queries its statistics and closes the stream
 // with AUDIO_IOC_CLOSE so the drain/clean-close path is exercised.
 //
-// The kernel ABI is documented in docs/AUDIO.md.  This program is native
+// The kernel ABI is documented in docs/DRIVERS.md.  This program is native
 // FerrumOS ABI only: no ALSA, PulseAudio, OSS or Linux ABI.
 #![no_std]
 #![no_main]

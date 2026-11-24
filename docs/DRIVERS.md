@@ -1,0 +1,463 @@
+# Drivers: block, USB, audio and input
+
+FerrumOS drivers are in-tree, freestanding kernel code. There is no Linux
+driver model, no loadable modules, no libc and no third-party kernel crate.
+Every device is probed once from `kernel_main`; storage and input are polled
+except where noted. The test machine is QEMU 8.2 with TCG and no `/dev/kvm`;
+no physical-hardware validation is claimed.
+
+Status vocabulary: **Implemented** (code plus a test gate), **Bounded** (works
+within stated limits), **Partial** (some paths work), **Not implemented**.
+
+The interrupt machinery behind NVMe and the ISA routes is in
+[IRQ](IRQ.md); filesystem mounting and on-disk formats are in
+[FILESYSTEM](FILESYSTEM.md); the NIC is in [NETWORKING](NETWORKING.md).
+
+## Driver map
+
+| Subsystem | Device | Completion | User-visible |
+|---|---|---|---|
+| Block | ATA PIO + bus-master DMA (legacy IDE) | polled | `ata0m`…`ata1s` block names, VFS mount |
+| Block | AHCI/SATA | polled | `ahciN`, VFS mount, `ahci` shell |
+| Block | NVMe | MSI-X/MSI or polled | `nvme0`, VFS mount, `nvme` shell |
+| Block | virtio-blk 1.0 | polled | `vdN`, VFS mount |
+| Block | USB BOT/SCSI | polled from PIT | `usbN`, VFS mount, `usb` shell |
+| USB | xHCI host controller | polled from PIT | HID and storage children |
+| USB | HID keyboard/mouse/tablet | polled | `crate::input`, `/dev/input/eventN` |
+| Audio | Intel HDA playback | polled by mixer task | `/dev/audio`, `/dev/audioctl` |
+| Input | PS/2 keyboard/mouse | IRQ1/IRQ12 | `crate::input`, evdev |
+| Input | virtio-tablet | polled from PIT | `crate::input`, evdev |
+| Input | USB HID | polled from PIT | `crate::input`, evdev |
+
+Evidence: `kernel/src/{ata,ahci,nvme,virtio_blk,usb,hda,audio,input,evdev}.rs`,
+`kernel/src/main.rs`, `kernel/src/block.rs`.
+
+## Block layer
+
+`kernel/src/block.rs` is the only path from filesystems to storage. It exposes
+512-byte or 4096-byte logical-sector reads, writes and flushes, an MBR/GPT
+scanner, and a `VolumeDevice` that pins one partition or a whole disk plus the
+read-only flag chosen at mount time.
+
+* **Device table:** 8 devices (`MAX_DEVICES = 8`); **volume table:** 32
+  (`MAX_VOLUMES = 32`). A full table drops the new device/volume instead of
+  panicking.
+* **Registration order:** virtio-blk is probed first, then ATA positions,
+  AHCI ports, NVMe namespace 1, virtio-blk registration, and USB BOT slots.
+  `block::init()` scans each device for MBR/GPT and publishes volumes.
+* **Names:** `ata0m`, `ata0s`, `ata1m`, `ata1s`; `ahci0`, `ahci1`, …;
+  `nvme0` (namespace 1 only); `vd0`, `vd1`, … (virtio-blk PCI slot);
+  `usb0`…`usb3` (USB storage slot).
+* **Sector size:** only 512 and 4096 bytes are accepted
+  (`valid_sector_size`). A device that reports anything else is not exposed.
+  Partition LBAs, GPT headers/tables, FAT BPB sectors and FFS2 blocks are all
+  interpreted in the device's logical sectors. FFS2 therefore maps one 4 KiB
+  block per 4Kn LBA; FAT32 requires a matching 4K BPB.
+* **Partitioning:** protective MBR plus valid GPT exposes GPT entries; a plain
+  MBR exposes up to four primaries; otherwise the whole disk is partition 0.
+  GPT validates header and entry CRCs and falls back to the backup header on
+  the last LBA. A disk that claims GPT but has no valid table exposes no
+  whole-disk fallback.
+* **Mounting:** `mount <source> <target>` accepts these names with an optional
+  `:N` partition suffix (`:0` is the whole disk). Without a suffix, the first
+  recognised filesystem partition is chosen, then the first partition, then
+  the whole disk. The mount table has 8 entries; `/` is memfs, `/dev` is
+  devtmpfs, and the boot scan auto-mounts an FFS2 type-`0x99` volume at
+  `/disk` and a FAT32 type-`0xEF` volume read-only at `/esp`.
+* **Flush:** `flush()` is the block layer's only barrier primitive and reaches
+  a real device command: ATA `FLUSH CACHE`, AHCI `FLUSH CACHE EXT`, NVMe
+  `FLUSH`, virtio-blk `VIRTIO_BLK_T_FLUSH`, USB `SYNCHRONIZE CACHE(10)`.
+  FFS2 issues flushes between its data, metadata and superblock phases. A
+  filesystem write is not silently followed by a per-transfer flush.
+* **Errors:** `Io`, `OutOfRange`, `ReadOnly`, `Unsupported`, `NoDevice`.
+* **Limits:** no hotplug for ATA/AHCI/NVMe/virtio-blk; only USB storage can
+  appear or disappear at runtime. The boot image's data partition is reached
+  through whichever controller firmware exposes it: the q35 test path mounts
+  it as `ahci0:2`, while `-M pc` filesystem suites exercise the ATA bus-master/PIO path.
+
+Evidence: `kernel/src/block.rs` (`MAX_DEVICES`, `MAX_VOLUMES`,
+`valid_sector_size`, `scan_device`, `add_device`, `flush`), `kernel/src/vfs.rs`
+(`mount_boot`), `docs/FILESYSTEM.md`.
+
+## ATA PIO and bus-master DMA
+
+**Implemented, Bounded.** `kernel/src/ata.rs` drives the four legacy IDE
+positions (primary/secondary × master/slave) through `0x1F0`/`0x170` and the
+control ports.
+
+* The preferred path is PCI bus-master DMA: the driver finds the IDE
+  controller's bus-master function, enables `COMMAND_BUS_MASTER`, allocates a
+  PRDT page plus 16 data pages below 4 GiB, and issues `READ DMA`/`WRITE DMA`
+  with polled `BMIDEA`/`BMIDEE` and device status. There is no ATA IRQ
+  handler; IRQ14/15 are never enabled.
+* Transfers are bounded at 128 sectors / 64 KiB per command and 16 PRDT
+  entries. Any DMA error/timeout stops the engine, resets the channel and
+  retries the whole request through the byte-identical PIO path; three
+  failures disable DMA for that drive.
+* `IDENTIFY` must report LBA support and DMA capability. LBA28 covers the
+  low 128 GiB; LBA48 is used for a drive that advertises it and needs the high
+  range. The block layer still refuses non-512-byte ATA media.
+* Timeouts are 10 s per command with bounded retries. `flush()` issues
+  `FLUSH CACHE` (`0xE7`, or `0xEA` on an LBA48 drive); writes do not flush per
+  transfer because FFS2 orders its own data/metadata/superblock barriers.
+* The block layer probes all four positions; an empty slave is normal.
+* The DMA path is verified on QEMU i440fx PIIX3 by
+  `tests/fs/ata_dma_test.py` (not a `make` target). It compares DMA and
+  `FERRUM_ATA_FORCE_PIO=1` kernels on the same FFS2 image and requires
+  byte-identical data and fsck-clean media; it does not claim a speedup.
+  The opt-in LBA48 high-offset and injected-failure phases both passed on the
+  merged tree: high-LBA reads/writes used `READ/WRITE DMA EXT`, and an injected
+  post-DRQ timeout recovered through PIO and resumed DMA. The final merged-tree
+  2-round 8 MiB A/B measured medians of **read 1.07x / write 1.09x**
+  DMA-vs-PIO; all four rounds produced identical read/write FNV and post-write
+  SHA-256 (`72c14d9b...`) and host fsck was clean. Both ratios are below the
+  harness's 1.10x informational note, so this is a correctness and fallback
+  result, not a speedup claim. No physical-hardware or UDMA-mode negotiation
+  claim is made.
+
+Evidence: `kernel/src/ata.rs` (`setup_dma`, `dma_ok`, bus-master probe, PRDT setup,
+`read_sectors_locked`, `write_sectors_locked`, `flush`),
+`kernel/src/block.rs`, `tests/fs/ata_dma_test.py`, `tests/fs/ata_dma.c`.
+
+## AHCI/SATA
+
+**Implemented, Bounded.** `kernel/src/ahci.rs` uses the ABAR in BAR5, the port
+command list and a single command slot per port.
+
+* Up to 32 ports are considered (`MAX_PORTS = 32`) and a port is programmed
+  only when `PxSSTS.DET` reports a device. BAR size is checked before any port
+  register is touched.
+* One command slot per port, one transfer at a time, protected by a
+  non-IRQ-disabling `SpinLock`; the PIT and scheduler keep running during a
+  device timeout. No interrupts, no MSI, no port multiplier, no hotplug.
+* A single command moves at most 64 KiB (`AHCI_MAX_TRANSFER`), staged through
+  a per-port bounce window. `READ/WRITE DMA` is used, switching to the EXT
+  (LBA48) form for high LBAs or an LBA48-capable disk, with `FLUSH CACHE EXT`
+  for `flush()`.
+* Logical sector size comes from `IDENTIFY` words 117/118 when advertised;
+  512 and 4096 are accepted, any other geometry is refused. On the q35 test
+  machine the boot image appears on AHCI and `/disk` is `ahci0:2`.
+* Command timeout is 10 s; a timeout or task-file error triggers a bounded
+  port stop/restart. Eight error reports are logged before suppression.
+* QEMU 8.2 cannot instantiate a 4096-byte-LBA `ide-hd` drive, so the 4Kn AHCI
+  data path is code-complete but not machine-tested on this host. NVMe 4Kn
+  covers the block/filesystem 4Kn paths end to end.
+
+Evidence: `kernel/src/ahci.rs` (`MAX_PORTS`, `AHCI_MAX_TRANSFER`,
+`flush_cache`, `Waiter::new(10_000)`), `tests/fs/ahci_nvme_mount_test.py`,
+`tests/fs/4kn_test.py` (AHCI probe and recorded QEMU limitation).
+
+## NVMe
+
+**Implemented, Bounded.** `kernel/src/nvme.rs` drives one controller, one
+admin queue pair and one I/O queue pair for namespace 1.
+
+* One admin and one I/O queue, depth `min(CAP.MQES + 1, 16)`
+  (`DEFAULT_QUEUE_DEPTH = 16`). No per-CPU queues, no multiple namespaces, no
+  SR-IOV, no hotplug.
+* Identify Controller/Namespace; the active LBA format supplies 512- or
+  4096-byte logical sectors. The namespace must be present and formatted.
+* Requests are limited to 1 MiB (`MAX_IO_BYTES`) and to `min(MDTS, 1 MiB)`;
+  LBA and count are checked against `nsze`. PRP1/PRP2 plus a one-page PRP list
+  cover up to 512 pages; transfers are staged through a 64 KiB contiguous
+  bounce window (one page if the PMM cannot provide it) because kernel stacks
+  are high-half mapped and cannot be handed to the controller as PRP pages.
+* `FLUSH` is the barrier. A lost completion marks the I/O queue unusable
+  (`io_ready = false`) rather than issuing another command into an unknown
+  queue state.
+* Completion is interrupt-driven when MSI-X (preferred) or MSI is available,
+  with a polled fallback; see [IRQ](IRQ.md). `nvme irq off|on|status` masks and
+  reprograms the function. If the capability is absent or rejected the driver
+  stays polled and says so.
+* Shell access is direct: `nvme info`, `nvme read <lba> [count]`,
+  `nvme write <lba> <byte>`, `nvme selftest`, `nvme irq ...`. The same
+  namespace also registers as `nvme0` for the VFS mount path.
+* Timeouts are 10 s for I/O and `CAP.TO` (bounded) for controller bring-up.
+  A fatal `CSTS.CFS` is reported, not retried forever.
+
+Evidence: `kernel/src/nvme.rs` (`DEFAULT_QUEUE_DEPTH`, `MAX_IO_BYTES`,
+`build_prps`, `transfer_bytes`, `cmd_*`), `tests/irq/irq_test.py`,
+`tests/fs/ahci_nvme_mount_test.py`, `tests/fs/4kn_test.py`,
+`tests/nvme/nvme_test.py` (host-side script; not a Makefile gate).
+
+## virtio-blk 1.0
+
+**Implemented, Bounded.** `kernel/src/virtio.rs` implements the modern virtio
+PCI transport and `kernel/src/virtio_blk.rs` the block function. virtio-net
+shares the transport and is documented in [NETWORKING](NETWORKING.md).
+
+* Modern IDs only: `0x1042` for block, `0x1041` for net; transitional IDs are
+  accepted only when the modern capability set is present. A
+  `disable-modern=on` device is rejected, not driven through an I/O BAR.
+* One split virtqueue for block, **8 descriptors**; DMA rings are separate
+  page-aligned PMM pages. Descriptor/avail/used addresses are written before
+  `queue_enable`. Completion is used-ring polling; queue MSI-X vector is
+  written `0xffff`, so no virtio function requests MSI/MSI-X.
+* One synchronous request at a time: 16-byte header, 0–64 KiB data bounce
+  buffer, 1-byte status. `VIRTIO_BLK_F_FLUSH` is negotiated, and
+  `VIRTIO_BLK_F_BLK_SIZE` supplies 512 or 4096. A capacity not divisible by 8
+  on a 4Kn device is rejected. Request sector fields stay in 512-byte units.
+* `VIRTIO_BLK_F_RO` is honoured. Timeout is 10 s (`REQUEST_MS`), followed by a
+  full reset/feature/queue handshake and one re-issue; two consecutive
+  recoveries are allowed, after which the device goes offline. The queue is
+  released on recovery.
+* Registers as `vd0`…`vd3` (`MAX_DEVICES = 4`) with the normal block-layer
+  geometry and partition scan. No separate `virtio` shell command.
+* No hotplug, no multi-queue, no packed rings, no indirect descriptors, no
+  event index, no MRG_RXBUF/offloads for net, no IOMMU/`ACCESS_PLATFORM`.
+
+Evidence: `kernel/src/virtio.rs`, `kernel/src/virtio_blk.rs`
+(`QUEUE_SIZE = 8`, `BOUNCE_BYTES`, `MAX_RECOVERIES = 2`),
+`tests/virtio/virtio_blk_test.py` (`make test-virtio-blk`).
+
+## USB: xHCI, hubs, HID and BOT storage
+
+**Implemented, Bounded.** `kernel/src/usb.rs` is a native xHCI driver; it is
+not a Linux passthrough. The controller is found by PCI class `0x0c/0x03`,
+prog-if `0x30`, reset and run with the normal command/event-ring protocol.
+Interrupts, MSI/MSI-X and the IOAPIC are not used: the 1 kHz PIT handler calls
+`usb::poll()`, which drains the event ring.
+
+* **Fixed resources:** 8 device slots (`MAX_DEVS = 8`), a 64-entry command
+  ring, a 256-entry event ring, 8 TRBs per HID endpoint, 64-byte HID report
+  buffers, and a 1024-byte control buffer. Four BOT storage slots. The slot
+  tables are static; device rings are PMM pages allocated during enumeration.
+  There is no EHCI/UHCI companion controller.
+* **Hotplug polling:** root ports are scanned every 10 PIT ticks (10 ms) and
+  hubs every 200 ticks (200 ms) with a four-byte `GET_PORT_STATUS` per port.
+  This is polling, not the hub interrupt-IN status endpoint; hub hotplug
+  latency is up to about 200 ms and hub control traffic is continuous.
+* **Enumeration:** one entry point handles root and downstream devices. Slot
+  contexts carry route string, speed ID, root port, Max Exit Latency for
+  SuperSpeed, and TT slot/port for low/full-speed children behind a
+  high-speed hub. Descriptors are retried three times on timeout/transaction
+  error, never on STALL or a malformed descriptor; stale events from the
+  abandoned attempt are drained and matched by TRB address.
+* **Hubs:** USB 2.0 hub class `0x09`, 1–15 downstream ports, up to five hub
+  levels (20-bit xHCI route string; a sixth hub level is rejected), one device
+  per port.
+  Ports are powered, reset with `SetPortFeature(PORT_RESET)`, and change bits
+  cleared. Multi-TT hubs run in single-TT alternate setting 0. QEMU's
+  `usb-hub` is a 12 Mb/s full-speed device, so high-speed TT contexts are
+  emitted but not exercised. A USB 3.0 hub descriptor is parsed and logged,
+  then the device is rejected: QEMU 8.2 has no SuperSpeed hub model and
+  downstream SS enumeration is not implemented.
+* **USB 3.x:** xHCI Supported Protocol capabilities define the USB2/USB3 port
+  ranges; root ports at speed IDs 4 (SuperSpeed 5 Gb/s) and 5 (SuperSpeed+
+  name only) are enumerated, `PORTSC` link state is tracked with a bounded
+  warm-reset retry, and BOS, USB 2.0 Extension, SuperSpeed capability and
+  endpoint companion descriptors are parsed. Slot/endpoint contexts carry
+  `bMaxBurst`, `CErr`, max packet and average TRB length. QEMU's `usb-storage`
+  on a USB3 root port is tested at burst 15 × 1024 bytes; USB3 HID and USB3
+  hubs are not testable in QEMU 8.2.
+* **HID:** boot keyboards, boot mice and absolute HID pointer/tablet reports.
+  One interrupt-IN endpoint per device, kept queued with normal TRBs and
+  re-armed after each report. Boot keyboard reports emit press/release events
+  and feed the shell byte queue; boot mice emit relative motion with the HID
+  Y axis inverted for `EV_MOUSE`; absolute reports are scaled to framebuffer
+  pixels for `EV_MOUSE_ABS` and normalised to 0..32767 for evdev. Composite
+  HID+BOT interfaces are treated as HID only.
+* **BOT storage:** interface class `0x08`, subclass `0x06`, protocol `0x50`
+  only (UAS is ignored). One LUN (LUN 0), one bulk-IN and one bulk-OUT
+  endpoint, 16 TRBs per ring, one command at a time through a 64 KiB DMA
+  bounce buffer, at most 128 sectors per SCSI READ/WRITE command, 5 s command
+  timeout. CBW/CSW signatures and tags are checked; STALL, tag/signature
+  mismatch, bad residue or timeout triggers BOT reset, `ClearFeature(HALT)` on
+  both pipes and xHCI stop/reset/set-dequeue recovery. `usb reset` exposes the
+  same recovery from the shell.
+* **BOT geometry:** 512-byte logical sectors only. Any other READ CAPACITY
+  block length (including 4096) is logged and the device is not registered.
+  `READ CAPACITY(10)`, `READ(16)`/`WRITE(16)` above 2 TiB, and
+  `SYNCHRONIZE CACHE(10)` are implemented. A 2.25 TiB sparse GPT image is
+  tested.
+* **Hotplug/removal:** a hot-added BOT device is probed, added to the block
+  layer and MBR/GPT-scanned. `usb remove <index>` returns `EBUSY` without
+  tearing anything down if the subtree has a mounted filesystem. A physical
+  unplug while mounted keeps the block device and volume registered but marks
+  the storage slot `OFFLINE`; later I/O returns `NoDevice`/I/O error. An
+  unmounted device and its volumes are removed normally. HID/hub slots, rings
+  and report buffers are torn down immediately. DMA pages of removed devices
+  are not returned to the PMM.
+* **Shell:** `usb` prints the controller/protocol map and every device with
+  address, root port, route, parent, VID:PID, speed, class, HID type and event
+  counters. `usb reset`, `usb remove <index>` are diagnostics; storage itself
+  is used through `usbN` and the VFS.
+
+Evidence: `kernel/src/usb.rs` (`MAX_DEVS`, `ROOT_POLL_TICKS`,
+`HUB_POLL_TICKS`, `HUB_MAX_PORTS`, `STORAGE_SLOTS`,
+`STORAGE_MAX_SECTORS`), `kernel/src/usb_hid.rs`, `tests/usb/usb_test.py`,
+`tests/usb/usb_hub_test.py`, `tests/usb/usb_storage_test.py`,
+`tests/usb/usb3_test.py`.
+
+## Intel HDA audio
+
+**Implemented, Bounded (playback only).** `kernel/src/hda.rs` brings up the
+controller and one output stream; `kernel/src/audio.rs` is the bounded
+software mixer.
+
+* Discovery: Intel vendor `0x8086`, PCI class `04:03`, with a device-ID
+  allow-list (`0x2668`, `0x293E`, `0x15C8`, `0x1C98`, `0x0F04`, `0x811C`,
+  `0x9C20`, `0xA170`, `0x43C8`, `0x51C8`). BAR0 up to 64 KiB. A low BAR uses
+  the identity map; a high BAR is mapped page-by-page `PCD|NX` into a private
+  kernel window. Memory decode and bus mastering are enabled first.
+* Controller reset, bounded `STATESTS` codec poll (500 ms), CORB/RIRB verbs
+  (256 entries, 100 ms per verb), and root/function-group/widget enumeration.
+  The driver logs `GCAP`/`OSS`, picks the first audio-out converter and an
+  output-capable pin, and opens the output amp at maximum gain best-effort.
+  One converter/pin pair is used.
+* One output stream (`SDO0`, index 4, tag 1), fixed 48 kHz S16LE stereo
+  (`STREAM_FORMAT_48K_S16_2CH`), one 128 KiB physically contiguous PCM ring
+  and sixteen 8 KiB BDL entries with IOC on the last. `CBL = 131072`,
+  `LVI = 15`. Playback starts on the first mixer push; `LPIB` is polled for a
+  monotonic consumed-byte count, with producer resynchronisation after an
+  idle underrun.
+* Mixer: up to **8** per-task clients × **64 KiB** canonical 48 kHz S16LE stereo
+  ring (16,384 frames), 512-frame chunks, 44.1 kHz linear resampling,
+  mono→stereo upmix, per-client and master gain/mute. A low-priority kernel
+  task (`audiomix`, priority 12) pumps every 5 ticks; the write path also
+  pumps. The hardware ring is filled to its 128 KiB capacity and a 4 KiB
+  silence cushion is maintained when clients are dry.
+* Bounds: a write is at most 1 MiB and frame-aligned; a blocked writer waits
+  250 ms and then returns a short count or `EAGAIN`; `AUDIO_IOC_CLOSE` drains
+  for at most 5 s; `FLUSH_SILENCE` waits at most 3 s. Client slots are
+  allocated at boot; opening `/dev/audio` twice in one task shares that task's
+  client. A zombie task's client is drained and reclaimed by the pump.
+* Nodes: `/dev/audio` (char 14:4) and `/dev/audioctl` (char 10:200), created
+  only when the controller is usable. `/dev/audioctl` is a FerrumOS-private
+  control node, not OSS `/dev/mixer` or `/dev/dsp`.
+* ABI: `AUDIO_IOC_GET_FORMAT 0x4101`, `SET_FORMAT 0x4102`, `GET_GAIN 0x4103`,
+  `SET_GAIN 0x4104`, `GET_CLIENT 0x4105`, `GET_STATS 0x4106`, `CLOSE 0x4107`;
+  `AUDIOCTL_IOC_GET_INFO 0x4110`, `SET_MASTER 0x4111`, `SET_CLIENT 0x4112`,
+  `QUERY_CLIENT 0x4113`, `FLUSH_SILENCE 0x4114`, `SET_CLIENT_FORMAT 0x4115`.
+  Unknown ioctls return `ENOTTY`; malformed pointers return `EFAULT`.
+* Not implemented: capture/microphone/ADC, HDMI/DP/S/PDIF/USB/Bluetooth
+  audio, jack or codec hotplug, runtime power management, more than stereo,
+  a hardware mixer matrix, DSP effects, non-S16LE formats, mmap/seek/timestamps
+  and interrupt-driven HDA completion. No ALSA/Pulse/PipeWire/OSS/JACK
+  compatibility.
+
+Evidence: `kernel/src/hda.rs` (`PCM_BYTES`, `BDL_ENTRIES`,
+`STREAM_FORMAT_48K_S16_2CH`), `kernel/src/audio.rs` (`MAX_CLIENTS`,
+`CLIENT_FRAMES`, `TARGET_BYTES`, ioctl constants, 250/5000/3000 ms bounds),
+`kernel/src/devfs.rs`, `tests/audio/audio_test.py` (`make test-audio`).
+
+## Input devices
+
+**Implemented, Bounded.** Input has two consumers: the kernel GUI queue
+(`kernel/src/input.rs`, `SYS_INPUT`) and Linux evdev (`kernel/src/evdev.rs`,
+`/dev/input/eventN`). Drivers feed both.
+
+| Source | Kernel path | GUI event | evdev node |
+|---|---|---|---|
+| PS/2 keyboard | IRQ1, `keyboard.rs` | `EV_KEY` | `event0` |
+| PS/2 mouse | IRQ12, `mouse.rs` | `EV_MOUSE` relative | `event1` |
+| virtio-tablet | PIT-polled `virtio_input.rs` | `EV_MOUSE_ABS` pixels | `event2` |
+| USB HID keyboard | PIT-polled `usb.rs` | `EV_KEY` | `event3` |
+| USB HID pointer | PIT-polled `usb.rs` | `EV_MOUSE` | `event4` |
+| USB HID tablet | PIT-polled `usb.rs` | `EV_MOUSE_ABS` | `event5` |
+
+* The GUI event queue holds 128 fixed `InputEvent` records (10 bytes:
+  kind/code/scancode/pressed/buttons/dx/dy). `SYS_INPUT` returns at most 64
+  events per call and can block with a timeout.
+* PS/2 keyboard/mouse are interrupt-driven (ISA IRQ1/IRQ12 through the
+  IOAPIC by default); the serial UART is also IRQ4-driven and feeds the
+  console queue. PS/2 packets are three bytes; a zero-motion packet is still
+  delivered when the button mask changed.
+  The PS/2 Y axis is positive up, matching `EV_MOUSE`; the GUI subtracts it
+  from screen Y.
+* The virtio-tablet driver (`1af4:1052`, legacy `1af4:1012`) uses event queue
+  0, polled at 1 kHz. It consumes `EV_ABS`/`ABS_X`/`ABS_Y`, `EV_KEY`
+  (`BTN_LEFT` 0x110, `BTN_RIGHT` 0x111, `BTN_MIDDLE` 0x112) and `EV_SYN`, and
+  emits an absolute event only at `SYN_REPORT` after an ABS update. Absolute
+  values 0..32767 are scaled by the framebuffer geometry from
+  `console::fb_geometry()`, not the text grid. High 64-bit BARs are mapped
+  lazily into a kernel-only `PCD|NX` window.
+* USB HID uses a small report-descriptor parser for QEMU's absolute tablet and
+  a boot-protocol decoder for keyboards/mice. Relative reports go to evdev as
+  `REL_X`/`REL_Y` and to the GUI as `EV_MOUSE` (Y inverted); absolute reports
+  are normalised to 0..32767 for evdev and to framebuffer pixels for the GUI.
+* evdev exposes 6 fixed devices (`MAX_DEVICES = 6`), 64-event rings, 24-byte
+  Linux `input_event` records, a monotonic sequence per device and independent
+  read cursors per open file description. A reader more than 64 events behind
+  skips the overwritten prefix; `SYN_DROPPED` is not emitted. There is no
+  udev, libinput, device grab or hotplug daemon. Nodes appear at VFS creation
+  time based on the devices present then; USB hotplug changes later opens but
+  does not create/remove an existing `/dev/input/eventN` node.
+* Bounds: no multitouch protocol, no force feedback, no keyboard LEDs,
+  no PS/2 hotplug, no USB isochronous input, no USB3 HID test, no pointer
+  acceleration or gesture handling in the kernel.
+
+Evidence: `kernel/src/input.rs` (`EVQ_SIZE`, 10-byte event),
+`kernel/src/evdev.rs` (`MAX_DEVICES`, `RING_CAP`), `kernel/src/keyboard.rs`,
+`kernel/src/mouse.rs`, `kernel/src/virtio_input.rs`,
+`kernel/src/usb_hid.rs`, `tests/linux/evdev_test.py` (`make test-evdev`),
+`tests/usb/usb_test.py`, `tests/usb/usb_hub_test.py`.
+
+## Shell-only access versus VFS
+
+Storage media are used through the VFS; the shell commands are diagnostics and
+direct-device escape hatches, not a second filesystem interface.
+
+| Interface | Shell-only | Also available through the VFS |
+|---|---|---|
+| ATA | no dedicated command | `ata0m`…`ata1s`, `mount` |
+| AHCI | `ahci info`, `selftest`, `read`, `write` (port/LBA) | `ahciN`, `mount` |
+| NVMe | `nvme info`, `read`, `write`, `selftest`, `irq` (LBA) | `nvme0`, `mount` |
+| virtio-blk | none | `vdN`, `mount` |
+| USB storage | `usb` info, `usb reset`, `usb remove` | `usbN`, `mount` |
+| Block inventory | `blk`, `mounts`, `df`, `mount`, `umount` | — |
+| Interrupts | `irq`, `nvme irq` | — |
+| Audio | none | `/dev/audio`, `/dev/audioctl` char nodes |
+| Input | none | `/dev/input/eventN` char nodes |
+| DRM/GPU | none | `/dev/dri/card0`, `/dev/dri/renderD128` ioctls |
+
+A direct `nvme write` or `ahci write` changes the medium under any mounted
+filesystem and can corrupt it; those commands exist for bring-up diagnostics
+and tests, not for normal use.
+
+## Cross-driver limits
+
+* No physical-hardware validation for any driver in this document. QEMU 8.2.2
+  TCG is the only test bench; the workspace has no `/dev/kvm`.
+* No IOMMU. Every DMA address is a physical address from the PMM and relies on
+  firmware leaving the IOMMU off/transparent.
+* No hotplug outside USB; no PCIe hotplug, no non-USB device removal, no rescan.
+* No driver is SMP-parallel: ring-3 and kernel storage callers are serialised
+  by per-driver locks, and every polled driver runs on the BSP.
+* No power management, suspend/resume, runtime PM or shutdown-time device
+  quiesce beyond flushing filesystems.
+* No MSI/MSI-X outside NVMe. USB, AHCI, ATA, virtio, HDA, DRM and networking
+  never request a vector; their queue state is drained by polling.
+* No performance claim. The 64 KiB bounce windows, one-command-at-a-time BOT
+  state machine, ATA DMA/PIO and polled completion favour bounded memory and
+  correctness over throughput.
+
+## Tests
+
+| Target | Scope |
+|---|---|
+| `make test-fs` | mount/FAT32, AHCI/NVMe scratch mounts, large FFS2 file on `-M pc` |
+| `tests/fs/ata_dma_test.py` (manual) | ATA DMA vs `FERRUM_ATA_FORCE_PIO` identical bytes, fsck-clean, regression bound |
+| `make test-4kn` | NVMe 4Kn GPT/MBR, FAT32 and FFS2, backup GPT recovery |
+| `make test-irq` | NVMe MSI-X, polled fallback, IOAPIC ISA routes (BIOS+UEFI) |
+| `make test-virtio-blk` | modern virtio-blk 512/4Kn, FFS2, host fsck (BIOS+UEFI) |
+| `make test-virtio-net` | virtio-net transport and stack (see NETWORKING) |
+| `make test-usb` | xHCI HID keyboard/mouse counters and `INPUTTEST OK` |
+| `make test-usb-hub` | hub topology, HID/storage behind hubs, hotplug, EBUSY/OFFLINE |
+| `make test-usb-storage` | FAT32/GPT/FFS2, 4Kn rejection, 2.25 TiB READ(16) |
+| `make test-usb3` | SuperSpeed root port, BOS, SS BOT, hotplug, USB2 hub unchanged |
+| `make test-audio` | HDA stream, 3-client mix, resampling, mutes, WAV analysis |
+| `make test-evdev` | devtmpfs and evdev events from PS/2, virtio and USB HID |
+
+The NVMe and AHCI standalone host scripts (`tests/nvme/nvme_test.py`,
+`tests/ahci/ahci_test.py`) exist but are not Makefile targets; the gates above
+exercise the same drivers.
+
+## Evidence
+
+* `kernel/src/block.rs`, `ata.rs`, `ahci.rs`, `nvme.rs`, `virtio.rs`,
+  `virtio_blk.rs`, `usb.rs`, `usb_hid.rs`, `hda.rs`, `audio.rs`, `input.rs`,
+  `evdev.rs`, `devfs.rs`, `main.rs`, `pit.rs`.
+* `tests/fs/`, `tests/virtio/`, `tests/usb/`, `tests/audio/`,
+  `tests/linux/evdev_test.py`, `tests/irq/irq_test.py`.
+* `Makefile` targets listed above.

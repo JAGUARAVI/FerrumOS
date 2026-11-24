@@ -1,303 +1,699 @@
-# FerrumOS filesystems, block layer and mount table
+# Filesystems, mount table and block devices
 
-Status: **implemented and tested** for the in-memory root, FerrumFS2 and
-FAT32; AHCI and NVMe are wired through the same block layer.  This document describes
-what exists, what does not, and which errors are deliberate.
+FerrumOS has one on-disk data filesystem, FerrumFS2 (FFS2), plus FAT32 for the UEFI System Partition and
+interchange media.  Both mount through a small VFS and a fixed mount table over a logical-sector block
+layer.  The in-memory root, embedded initrd, `/tmp` and synthetic `/dev` tree are volatile VFS objects.
 
-FerrumOS is **not** POSIX and its filesystems are **not journaled**.  FFS2
-crash safety comes from checksummed COW metadata, refcounts and the
-superblock ring; there is no in-kernel fsck repair and no quota support.  A
-successful mutating call writes the affected FAT/inode/directory metadata and
-issues a device flush before returning.
+| Area | Status |
+|---|---|
+| VFS, node cache, mount table | **Implemented**, bounded (1024 nodes, 8 mounts) |
+| FFS2 format, mkfs, reader, host fsck/writer | **Implemented** |
+| FFS2 kernel read-only mount | **Implemented** |
+| FFS2 kernel COW writes, create/mkdir/unlink/rmdir/rename/link/symlink | **Implemented** |
+| FFS2 persistent snapshots | **Implemented**, bounded slice |
+| FFS2 xattrs and POSIX ACLs | **Implemented**; ACL enforcement in the VFS |
+| FAT32 read/write, VFAT LFN, 4K BPB | **Implemented**, bounded |
+| 4Kn logical sectors | **Implemented** on NVMe/AHCI paths; AHCI 4Kn not machine-tested here |
+| Journal, in-kernel fsck/repair, quotas, LSM labels | **Not implemented** |
+| Writable snapshots, rollback, kernel reflink, preallocation | **Not implemented** |
 
-Merged into the main tree from workstream A14 on 2026-11-21; the mount, FAT32,
-block and adapter files are shared with the current kernel.  K-01/K-02/K-03/
-K-04/K-12 security fixes, the compressed-initrd VFS entry point, the native
-vDSO and the 64 GiB PMM/vmm work are preserved.
+QEMU suites run under TCG on this host (no `/dev/kvm`); host-only FFS2 tests run without QEMU.
 
-## Layer diagram
+## 1. Layer model
 
 ```text
- user shell / native syscalls / Linux ABI
-               |
-               v
-        kernel/src/vfs.rs        namespace, node cache, path normalization
-               |
-               v
-        kernel/src/mount.rs      mount table, filesystem-instance dispatch
-          /          \
-   ffs2.rs + ffs2_rw  fat32.rs  on-disk formats
-          \          /
-        kernel/src/block.rs     512-byte sector view + MBR volumes
-               |
-     +---------+----------+
-     |         |          |
-   ata.rs    ahci.rs    nvme.rs
+shell / native syscalls (int 0x80) / Linux ABI (syscall)
+                         |
+                  kernel/src/vfs.rs       namespace, node cache, path walk, DAC/ACL
+                         |
+                  kernel/src/mount.rs     mount table, per-mount dispatch, syscall ABI
+                    /              \
+       kernel/src/ffs2.rs       kernel/src/fat32.rs
+       kernel/src/ffs2_rw/      (read/write FAT32)
+                    \              /
+                  kernel/src/block.rs    512/4096-byte sectors, MBR/GPT
+                    /      |      \
+               ata.rs  ahci.rs  nvme.rs  virtio_blk.rs  usb.rs
 ```
 
-`kernel/src/diskfs.rs` is only a compatibility facade for the historical
-`dls`/`dcat`/`dwrite`/`dmkdir`/`drm` shell commands.  It routes them through
-the VFS, so the old commands and `ls`/`cat` see the same tree.
+`kernel/src/diskfs.rs` is a compatibility facade: the historical `dls`/`dcat`/`dwrite`/`dmkdir`/`drm`
+commands translate `/disk`-relative paths and call the same VFS operations as `ls`, `cat` and `write`; they
+do not bypass the mount table or permission checks.
 
-## Block layer (`kernel/src/block.rs`)
+`vfs::mount_boot()` probes the type-`0x99` partition and mounts FFS2 read/write at `/disk`; a type-`0xEF`
+partition mounts read-only at `/esp`. `/` (memfs + initrd) and `/dev` (devtmpfs) are always present.  The
+initrd is read-only; `/tmp` is writable heap-backed memfs with the sticky bit (`01777`); memfs files are
+capped at 64 MiB.  Mounted-file reads and `mmap` use the 32 MiB page cache described in
+[MEMORY.md](MEMORY.md); FFS2 writes are synchronous transactions, not write-back cache traffic.
 
-* Uniform API: `read_sectors(volume, lba, count, buf)`, `write_sectors(...)`,
-  `flush(volume)`, and `read_bytes(...)` for non-sector-aligned headers.
-* Devices: all four legacy IDE positions (`ata0m`, `ata0s`, `ata1m`,
-  `ata1s`), every AHCI port that reported a disk (`ahci0`, `ahci1`, ...), and
-  NVMe namespace 1 (`nvme0`).  AHCI/NVMe disks are initialised by their
-  existing drivers before `block::init()`.
-* Logical sectors may be 512 or 4096 bytes.  GPT/MBR LBAs are in device
-  logical sectors, FAT32 requires a matching 4K BPB, and FFS2 maps one 4 KiB
-  block per 4Kn LBA.
-* NVMe DMA cannot read the high-half kernel stack, so single-sector NVMe
-  transfers use a 64-byte-aligned heap bounce buffer.
-* MBR scan: sector 0 must end in `55 AA` and a partition entry must have a
-  nonzero type, a nonzero extent, and lie wholly inside the device.  A FAT
-  boot sector also ends in `55 AA`, so the partition-table test is stricter
-  than the signature alone.
-* Partition types recognised by auto-mount and reporting: `0x99` FFS2,
-  `0xEF` FAT/ESP, `0x83` Linux (reported, not mounted).  A disk with no MBR
-  exposes its whole extent as partition 0, which is how a raw `mkfs.ffs2` or
-  `mkfs.vfat` image is mounted.
-* Old ATA controllers expose only LBA28 here; requests beyond the probed
-  device size or `0x0FFF_FFFF` return `OutOfRange`.
+**Evidence:** `kernel/src/vfs.rs`, `kernel/src/mount.rs`, `kernel/src/diskfs.rs`, `kernel/src/ffs2.rs`,
+`kernel/src/fat32.rs`, `kernel/src/block.rs`.
 
-## Mount table (`kernel/src/mount.rs`)
+## 2. VFS model and limits
 
-* Eight fixed entries, index 0 is the in-memory root (`memfs` at `/`).
-  The table itself is allocated from the kernel heap at `mount::init`; it does
-  not consume `.bss` below the 4 MiB ceiling.
-* Each entry stores: mount point, source string, filesystem kind, read/write
-  flag, block device and partition extent, open-reference count, the VFS node
-  that hosts the mount point, the underlying host filesystem object identity,
-  and the mounted filesystem instance.
-* **Longest-prefix resolution.**  `/disk/docs` selects `/disk`, while
-  `/mnt/fs2` selects the second FFS2 mount even though `/mnt` is in the
-  memory root.  The root mount is the fallback.
-* **Identity.**  A volume (device + start LBA + sector count) can be mounted
-  at most once; mounting the same image twice returns `EBUSY`.  Mounting on
-  an already-used mount point returns `EEXIST`.
-* **Rollback.**  A mount only publishes its table entry after the filesystem
-  probe succeeds.  `vfs::mount_volume` auto-creates a missing mount-point
-  directory and removes it again if the mount fails, so a rejected mount
-  leaves neither a table entry nor a stray directory.
-* **umount.**  Returns `EBUSY` when any native file descriptor is open on the
-  mount, when a mount is nested below it, or when its root directory is not
-  empty.  A read-only mount is not synced during removal (it has no dirty
-  state); read/write mounts sync before the entry is dropped.  A sync failure
-  keeps the mount live.
-* **Mounting over a directory** requires the directory to be empty.  A mount
-  point inside another filesystem is allowed and the host directory identity
-  is restored on unmount.
+A `Node` is a cached handle, not an inode.  The 1024-entry array is a kernel heap allocation.  Memory nodes
+have `mount_id == 0`; mounted nodes carry `(mount_id, file_id)`, where `file_id` is an FFS2 inode or FAT
+directory-entry location.  Lookup keys on that pair, so inode 7 on `/disk` and inode 7 on another FFS2
+volume are distinct.
 
-### Path rules
+Each node stores a monotonic slot generation; an open-file description pins it, so an unlinked-but-open file
+cannot be reached through a stale descriptor after slot reuse.  Unlink-while-open keeps the node and memfs
+data until the last reference is released.  Directory order is the filesystem's readdir order.  Exhausting
+1024 nodes returns `ENOSPC` for a new lookup/list; the cache is not an on-disk inode limit.
 
-`vfs.rs` normalizes a path once, before lookup: empty components and `.` are
-dropped, `..` pops the previous component, and `..` at `/` is rejected with
-`EINVAL` rather than silently clamping.  Filesystem drivers receive only one
-component at a time and never receive `..`, so they cannot be walked above
-their own root.  A path of exactly a mount point resolves to that
-filesystem's root node.
+| Limit | Value | Consequence |
+|---|---|---|
+| VFS node-name buffer | 64 bytes | Cached name stores at most 63 bytes; overlong create/rename is `ENAMETOOLONG` |
+| FFS2 on-disk name | 255 bytes | Host tools can create names the VFS displays truncated |
+| Path component | 255 bytes | Longer component is `ENAMETOOLONG` |
+| Symlink target / `PATH_MAX` | 512 bytes | FFS2 targets up to 511 bytes |
+| Symlink expansions | 40 | Further expansion is `ELOOP` |
+| Mount point / source | 96 / 24 bytes | Longer mount point is `EINVAL` |
+| Node cache | 1024 | Global across all mounts |
 
-### Node cache
+Path resolution is symlink-aware and walks one component at a time. Intermediate symlinks are followed; the
+final component is followed for open/stat/exec/chdir and not for `lstat`, `readlink`, `unlink` or `rename`.
+A relative target starts at the link's parent, an absolute target at `/`. `..` is applied to the node
+already reached, so crossing a mount root works; at `/` it stays at `/` rather than escaping.  The separate
+textual normalizer used for mount points rejects `..` above `/` with `EINVAL`.
 
-`Node` handles are a cache, not inodes.  The 1024-node array (~112 KiB) is a
-heap allocation, so it does not shrink the kernel's boot-stack budget.  Memory
-nodes have `mount_id == 0`.
-Mounted nodes carry `(mount_id, file_id)`, where the file id is a FerrumFS
-inode or a FAT directory-entry location.  Lookup first checks the cache by
-this pair, so inode 7 on `/disk` and inode 7 on `/mnt/fs2` are different
-nodes.  Directories are expanded lazily through `first_child`; entries are
-kept in name order as returned by the filesystem (not sorted by the VFS).
+VFS creation cannot address a name over 64 bytes, and cached names hold only 63.  A 255-byte FFS2 host-created
+name can still be opened by path because the walker passes the full component to the mounted filesystem,
+but listings and cache identity see the truncated name.  This is a VFS limitation, not an FFS2 format
+limit.
 
-## Native ABI additions
+The VFS stores `mode`/`uid`/`gid` and checks DAC on lookup (directory search), open, read, write, truncate,
+unlink and rename.  Root bypasses read/write and may search any directory, but executing a regular file
+still needs an execute bit.  Sticky directories and the parent set-gid rule are implemented.  For FFS2,
+`system.posix_acl_access` is evaluated by the same permission path through a per-node cache; a corrupt ACL
+fails closed.  FAT32 and memfs have no ACLs and use mode bits.
 
-| number | name | arguments (rdi, rsi, rdx, r10, r8) | returns |
+**Evidence:** `kernel/src/vfs.rs` (`Node`, `MAX_NODES`, `NAME_MAX`, `PATH_MAX`, `MAX_SYMLINK_DEPTH`,
+`resolve_walk`, `may_access_node`).
+
+## 3. Mount table and syscall surface
+
+`MAX_MOUNTS` is 8.  Slot 0 is the in-memory root; the table is heap-allocated. At boot `/`, `/dev`, `/disk`
+and `/esp` occupy four slots, leaving four for additional mounts.  Each entry records mount point, source,
+kind, read/write flag, block device and partition extent, open references, the VFS mount node, the previous
+host directory identity, a page-cache generation and the filesystem instance.
+
+Resolution is longest-prefix: `/disk/docs` selects `/disk`, while `/mnt/fs2` selects the second FFS2 mount
+even though `/mnt` is in memfs.  A volume (device + start LBA + sector count) can be mounted once; a second
+mount is `EBUSY`.  Reusing a mount point is `EEXIST`.  A mount is published only after the probe succeeds; a
+missing mount-point directory is created and removed again on failure, so a rejected mount leaves neither an
+entry nor a stray directory.  Mounting over a directory requires it to be empty.  A mount point inside
+another filesystem is allowed and the host directory is restored on unmount.
+
+`umount` returns `EBUSY` for an open file description, a child mount, a non-empty root, the memfs root or
+`/dev`.  A read-only snapshot mount is the one exception to the non-empty rule: it hides no live tree and
+may be detached with contents.  Read/write mounts are synced before removal; a sync failure keeps the mount
+live.  A read-only ordinary mount must still be empty.  Both ABIs share the unified `fdtable`, so a native
+or Linux descriptor opened on a mounted file increments the mount reference and must be closed before
+`umount`.
+
+| Number | Name | Arguments | Result |
 |---|---|---|---|
 | 39 | `SYS_MOUNT` | source ptr/len, target ptr/len, flags | 0 or `-errno` |
 | 40 | `SYS_UMOUNT` | target ptr/len | 0 or `-errno` |
 | 41 | `SYS_MOUNTS` | `MountInfo` array ptr, max entries | count or `-errno` |
 
-`flags & 1` selects read-only; other bits are rejected with `EINVAL`.  The
-source syntax is `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahciN`, or `nvme0`,
-optionally followed by `:N` for MBR or GPT partition N (`:0` means the whole
-disk).  GPT uses the protective MBR and validates both header and entry CRCs;
-a torn primary header falls back to the backup GPT at the last LBA.
-Without a suffix the first recognised filesystem partition is chosen, then
-the first partition, then the whole disk.  `user/userlib.rs` provides
-`mount`, `umount`, `mounts` and the matching `MountInfo` layout.
+`SYS_MOUNT` accepts only flag bit 0 (read-only); any other bit is `EINVAL`. `SYS_MOUNTS` accepts at most 16
+requested entries but the table has 8. `MountInfo` is 112 bytes: `point[64]`, `source[24]`, `kind`, `rw`,
+two pad bytes, `refs`, `free_bytes`, `total_bytes`.  Point strings truncate to 63 bytes and sources to 23.
+Kind values are `0` memfs, `1` reserved/retired, `2` FAT32, `3` FerrumFS2, `4` devtmpfs.
 
-`MountInfo` is 112 bytes: point[64], source[24], kind (0 memfs, 1 FerrumFS,
-2 FAT32), rw, two pad bytes, refs, free_bytes, total_bytes.
+Shell commands: `mount`/`mounts`, `mount <source> <dir> [ro] [-t fat32|ffs2]`, `mount ffs2
+<source>@<snapshot> <dir> ro`, `umount`, `blk`, `disk`, `df`, `sync`, `ffs2stat`, `ffs2snap
+create|list|delete`, `ffs2write`, `ffs2trunc`, and the `/disk`-relative
+`dls`/`dcat`/`dwrite`/`dmkdir`/`drm`.
 
-Errno values used by the native filesystem path (Linux numbering):
-`EPERM`-style gaps are unused; notable values are `ENOENT=-2`, `EIO=-5`,
-`EBUSY=-16`, `EEXIST=-17`, `ENODEV=-19`, `ENOTDIR=-20`, `EISDIR=-21`,
-`ENOSPC=-28`, `EROFS=-30`, `ENAMETOOLONG=-36`, `ENOTEMPTY=-39`, and
-`EOPNOTSUPP=-95`.
+| Condition | errno |
+|---|---|
+| path component too long | `ENAMETOOLONG` (-36) |
+| mount point not a directory / already used | `ENOTDIR` (-20) / `EEXIST` (-17) |
+| same volume, non-empty unmount, mounted snapshot delete | `EBUSY` (-16) |
+| unknown device / malformed filesystem | `ENODEV` (-19) / `EIO` (-5) or `EOPNOTSUPP` (-95) |
+| write on read-only mount | `EROFS` (-30) |
+| directory not empty / cross-filesystem | `ENOTEMPTY` (-39) / `EXDEV` (-18) |
+| permission / symlink loop | `EACCES` (-13), `EPERM` (-1) / `ELOOP` (-40) |
 
-## Shell commands
+**Evidence:** `kernel/src/mount.rs` (`MAX_MOUNTS`, `MOUNT_PATH_MAX`, `create`, `remove`, `summary`),
+`kernel/src/syscall.rs` (`MountInfo`, `sys_mount`, `sys_mounts`), `kernel/src/vfs.rs` (`mount_volume`,
+`umount`), `kernel/src/shell.rs`.
+
+## 4. Block layer and partition scan
+
+The block layer exposes logical-sector reads/writes, a separate `flush()`, and a byte-granular
+`read_bytes()` for probing unaligned structures. Filesystems hold a `VolumeDevice` pinning one partition (or
+whole disk) and carrying the mount-time read-only flag.
+
+| Item | Bound |
+|---|---|
+| Devices / mountable volumes | 8 / 32 |
+| Logical sector size | 512 or 4096 bytes |
+| ATA DMA/PIO | 512-byte sectors, LBA28 plus LBA48 when advertised; DMA with PIO fallback |
+| AHCI | 512/4096 from IDENTIFY words 106/117/118, 48-bit LBA |
+| NVMe | 512/4096 from active LBA format (`LBADS` 9 or 12), 64-bit LBA |
+| USB BOT | 512-byte sectors only; 4Kn not registered |
+| virtio-blk | 512/4096, read-only flag honored |
+
+Names are `ata0m`, `ata0s`, `ata1m`, `ata1s`, `ahci0..`, `nvme0`, `vd0..` and `usb0...`.  A source may be
+`dev` (auto-select), `dev:N` or `dev:0` (whole disk).  Without a suffix, the first partition with a
+recognized filesystem type wins, then the first partition, then a whole-disk volume.
+
+All partition LBAs are device logical sectors.  MBR entries are decoded from bytes 446..510 of LBA 0; `0xEE`
+is the GPT protective entry, not a filesystem. Only the four primary MBR entries are parsed;
+extended/logical partitions are not.  A disk with no usable table and no protective MBR exposes its whole
+extent as partition 0, which is how a raw `mkfs.ffs2` or `mkfs.vfat` image mounts.
+
+GPT validates the protective MBR, primary header at LBA 1 (or backup at the last LBA), `EFI PART`,
+`header_size` within one logical sector, header CRC with the CRC field zeroed, `my_lba`, entry-array CRC
+over exactly `entry_count * entry_size` bytes, and entry extents inside the device.  A torn primary header
+or array falls back to the backup.  A protective MBR with no valid GPT exposes no whole-disk fallback.
+Entry size must divide the logical sector; up to 128 entries are accepted though only 32 volumes fit.  Type
+GUIDs map to MBR type bytes; unknown GUIDs become `0xF1` (explicit `dev:N` only).
+
+Recognized types are `0x99` FerrumFS2, `0xEF` FAT/ESP and `0x83` Linux. `0x83` is reported and selectable
+but no Linux filesystem driver is linked; ext2 is detected by superblock magic and reported unsupported
+rather than misidentified.  There is no general partition-table rescan after boot; USB hotplug rescans the
+new device.  There is no `/etc/fstab`, automounter, UUID/LABEL lookup or online resize.
+
+`flush()` is separate: ATA (DMA or PIO) issues `FLUSH CACHE`/`FLUSH CACHE EXT`, AHCI `FLUSH CACHE (EXT)`, NVMe `FLUSH`, virtio-blk
+`VIRTIO_BLK_T_FLUSH` when offered. Transfers do not flush per sector or per block; FFS2 places its three
+barriers explicitly.
+
+**Evidence:** `kernel/src/block.rs` (`MAX_DEVICES`, `MAX_VOLUMES`, `decode_mbr`, `decode_gpt`,
+`scan_device`, `source_volume`), `kernel/src/ata.rs` (`LBA28_MAX`), `kernel/src/ahci.rs`,
+`kernel/src/nvme.rs`, `kernel/src/usb.rs`, `kernel/src/virtio_blk.rs`.
+
+## 5. FerrumFS2 on-disk format
+
+FFS2 is a 4 KiB-block, little-endian, CRC32C-checksummed filesystem, format version 2.  Host tools and the
+kernel compile the same `ffs2/core` codec, so mount, fsck and the writer share one byte-level contract.
+
+| Item | Value |
+|---|---|
+| Block size / minimum volume | 4096 bytes / 2048 blocks (8 MiB) |
+| Allocation group | 32,768 blocks (128 MiB) |
+| Superblock slots | 4 primary + 4 backup |
+| Backup reserve / low reserved | final 256 blocks (1 MiB) / blocks 0..7 |
+| Root inode | inode 1 (no root pointer in the superblock) |
+| B-tree depth / node items | 8 / 504 |
+
+Blocks 0..3 are the primary ring; 4..7 are reserved; the allocator starts at block 8.  The last 1 MiB is
+reserved for the backup ring and future duplicated metadata, so the free tree never lists it.  Free extents
+never cross a 128 MiB group boundary.
+
+### Superblock ring
+
+Each 4096-byte slot carries magic `FFS2\r\n\0\0`, version 2, block size, `total_blocks`, UUID, 64-byte UTF-8
+label, compatible/read-only/incompatible feature bits, generation, sequence, `oldest_live_gen`, root-tree
+block, `backup_lba`, CRC seed, flags (clean/error/read-only) and a CRC over the slot with the CRC field
+zeroed.  CRC32C uses the reflected Castagnoli polynomial `0x82F63B78`; superblock slots use the bootstrap
+seed, all other objects use `crc32c_seeded(checksum_seed, bytes)`.
+
+Backup slots mirror `total_blocks - 4 .. total_blocks`; `backup_lba` must equal `total_blocks - 4`.
+Selection is the valid slot with the highest `sequence`; equal sequences must agree on UUID, geometry, root
+and generation.  The read-only kernel mount and reader accept any valid selected slot.  A writable mount
+requires all eight slots to decode, each primary slot to be byte-identical to its backup, every slot clean
+and writable, supported features, and generation not below `oldest_live_gen`.  There is no silent fallback
+to an older generation; a torn pair needs host `fsck.ffs2 --recover` / `ffs2-write --repair-ring`.
+
+`mkfs.ffs2` writes generation 4 and sequences 0..3; the first writer commit uses sequence 4 and generation 5.  The deterministic mkfs fixture has zero timestamps.
+
+### Trees
+
+Every tree is a 4 KiB B-tree with a node header (`FFT2` magic, tree id, level, generation, owner, item
+count, packed key/value offsets, seeded CRC) and variable-length keys ordered numerically.  The root tree
+(tree 11) stores each other tree's root and generation, so adding a tree does not change the superblock.
+
+| ID | Tree | Key | Value |
+|---|---|---|---|
+| 1 | inode | `ino u64` | 256-byte inode |
+| 2 | extent | `ino u64, logical u64` | 24-byte extent |
+| 3 | directory | `dir_ino, SipHash64, name_len, name` | 16-byte dirent |
+| 4 | xattr (optional) | `ino, namespace, name_len, name` | `FFX1` record |
+| 5 | free | `group, length, start` | flags |
+| 6 | checksum | `physical, count, bitmap` | packed CRCs |
+| 7 | refcount | `physical, length` | `u32` count |
+| 8 | snapshot (optional) | `snapshot_id u64` | 320-byte record |
+| 9 / 10 | orphan / quota | format-reserved | refused |
+| 11 | root | `tree_id u8` | root + generation |
+
+Required trees are 1, 2, 3, 5, 6 and 7.  Tree 4 exists only when an inode has an xattr; tree 8 only when a
+snapshot exists.  Any other root-tree id is refused.  Directory names are UTF-8, 1..255 bytes, never
+`.`/`..`; the hash is SipHash-1-3 keyed from the UUID and checksum seed.
+
+An inode is 256 bytes: mode, uid, gid, nlink, project id, flags, `u64` size, `u64` allocated blocks,
+generation, `parent_ino`, `rdev`, four nanosecond timestamps, up to 80 bytes inline, and a seeded CRC.
+Regular files up to 80 bytes are inline; larger files use extents.  Directories never have inline data.
+`blocks` equals the sum of extent lengths.
+
+An extent is 24 bytes: physical block, `u32 length_blocks`, flags, single-block checksum, reserved.  Extents
+may be written or unwritten, may not overlap, may not exceed `ceil(size / 4096)` logical blocks, and may not
+overlap metadata or the backup reserve.  Holes are absent extents and read as zeros. The format's only hard
+single-extent limit is the `u32` length (16 TiB - 4 KiB); larger files use multiple extents, and inode size
+is `u64`.
+
+Every written data block has a CRC32C in the packed checksum tree; a single-block extent may carry the same
+CRC inline.  Multi-block extents leave the inline checksum zero and rely on the packed tree.  Unwritten
+extents have no data checksum.  The refcount tree is authoritative; the extent `shared` bit is advisory.
+Covering must account for every allocated block, including metadata tree blocks and snapshot pins.
+
+### Directories, xattrs, snapshots, quotas
+
+Directory entries are 16 bytes (target inode, type, reserved).  `.` and `..` are synthesized.  `readdir`
+order is `(hash64, name)` with a resumable cursor. Rename updates parent link counts and `parent_ino`.
+
+Tree 4 values are `FFX1` records: magic `0x31584646`, version 1, zero flags, `value_len <= 2048`, an inner
+seeded CRC, then the bytes.  Namespace ids are user, trusted, system and security; the stored name omits the
+Linux `namespace.` prefix.  `system.posix_acl_access`/`default` use the Linux v2 ACL encoding.  A record
+must fit one B-tree node with its key.
+
+Tree 8 records are 320 bytes and capture twelve root descriptors, generation, label, flags, state and delete
+cursor.  Trees 9 and 10 are format-reserved: the codec and fsck refuse them.  The core crate contains
+quota/orphan models for host testing, but no live volume uses them and there is no kernel quota enforcement.
+Inode flags for immutable, append-only, casefold, compression and encryption are format fields;
+casefold/compressed/encrypted are refused unless a future incompatible feature implements them, and
+immutable/append-only policy is not enforced.  Device nodes, FIFOs and sockets are not a supported live
+inode class for the kernel VFS.
+
+**Evidence:** `ffs2/FORMAT.md`,
+`ffs2/core/src/{superblock,btree,inode,extent,directory,free_space,refcount,checksum,key,node,snapshot,xattr,quota,orphan}.rs`,
+`ffs2/mkfs/src/*`, `ffs2/fsck/src/*`, `kernel/src/ffs2.rs`, `kernel/src/ffs2_rw/`.
+
+## 6. Kernel FFS2 read path
+
+`Ffs2Dev` adapts a `VolumeDevice` to the core 4 KiB block device: eight 512-byte sectors per block on 512e
+media, one 4096-byte sector on 4Kn.  A volume must contain a whole number of 4 KiB blocks and the superblock
+must declare block size 4096.  A read-only mount pins the volume read-only; every write through it is
+`EROFS`.
+
+A read-only mount selects the superblock, loads the root and required tree roots, checks that inode 1 is a
+directory whose parent is itself, then walks every required tree once.  The core walker validates node
+magic, CRC, tree id, level, owner, generation, item packing, key ordering and cycle freedom.  The kernel
+adds semantic range checks: extent physical ranges and logical overflow, directory key/value sizes,
+free-extent group/overlap accounting, checksum-window bounds and refcount range bounds.  Optional xattrs are
+decoded and ACL payloads validated.  This is a structural validator, not a deep cross-check; refcount
+equality, checksum coverage, directory targets and free-space accounting are fully cross-checked only for a
+writable mount.
+
+Reads translate logical blocks through the extent cache.  Up to 16 physically contiguous blocks are fetched
+as one `read_block_range` call (64 KiB on 512e) and each block's CRC is checked against the packed tree and
+any inline single-block checksum.  A missing or mismatched checksum returns `EIO`, not zero bytes.  Inline
+payloads are covered by the inode CRC.  Holes and unwritten extents read as zeros.  `stat`, `lookup`,
+`readdir` and `readlink` use the same validated trees.
+
+`mount ffs2 <source>@<label> <dir> ro` opens a snapshot view: captured roots are validated with the same
+owner/generation rules, only `LIVE` records are mountable, and no writer is installed, so every mutation is
+`EROFS`.
+
+**Evidence:** `kernel/src/ffs2.rs` (`Ffs2Dev`, `mount`, `mount_snapshot`, `validate_trees`, `read_at`,
+`read_cached`), `ffs2/core/src/volume.rs`, `tests/fs/ffs2_mount_test.py`, `tests/fs/ffs2_snapshot_test.py`.
+
+## 7. Kernel FFS2 write path and crash consistency
+
+A writable mount applies the strict ring policy, loads item maps into bounded heap structures, and performs
+the deep cross-checks the host fsck uses.  The refcount tree is rebuilt as `block -> count` from live tree
+blocks, extent references and snapshot pins and must match on disk exactly.  The checksum tree must cover
+exactly the written data blocks (unwritten extents excepted). Directory targets/types, inode blocks, parent
+links, xattr records and ACL payloads are validated.  Free space plus metadata reserve plus allocated blocks
+must equal the volume size.  A failure returns `EIO`, `EROFS` or `EOPNOTSUPP` and publishes no mount entry;
+a write mount never silently downgrades to read-only.
+
+The COW writer supports `replace` (whole-file write at offset 0), `write` at any byte offset, `truncate`
+both directions (including inline <-> extent), `create`, `mkdir`, `unlink`, `rmdir` (`ENOTEMPTY`), `rename`
+with POSIX type checks and empty-directory replacement, `symlink` (target inline up to 80 bytes, extents
+above), `link` for non-directories with `nlink` increments, `chmod`/`chown`, `utimensat`, xattrs and POSIX
+ACL inheritance, and snapshot create/list/delete.
+
+Data writes are COW even when the refcount is one.  The writer reads only the partially covered edge blocks,
+allocates a new physical run (falling back to one-block extents when no run is available), writes interior
+full blocks as one device-level run, inserts/splits extents, and updates packed checksums. The old mapping
+stays readable until the commit publishes new roots; its blocks go to a deferred-free set.
+
+Each mutation is one COW transaction:
 
 ```text
-mount                                   list mounts
-mounts                                  list mounts
-mount <source> <dir> [ro] [-t fat32|ffs2]
-umount <dir>                            EBUSY when open/non-empty
-blk                                     block devices and MBR volumes
-disk                                    FFS2 status for /disk
-dls|dcat|dwrite|dmkdir|drm <path>       /disk-relative compatibility commands
+write new data blocks
+flush                                  <- data barrier
+write new metadata nodes bottom-up    <- inode/extent/directory path copies
+flush                                  <- metadata barrier
+write next primary superblock slot
+write its backup slot
+flush                                  <- commit barrier
+discard freed ranges (hint, non-fatal)
+publish in-memory roots
 ```
 
-At boot `vfs::mount_boot` probes the type-`0x99` data partition and
-auto-mounts FerrumFS2 at `/disk` read/write and the FAT32 ESP (type `0xEF`)
-at `/esp` read-only.  The ESP is mounted through AHCI on q35 and through ATA
-PIO on i440fx (`-M pc`).
+The inode, extent and directory trees are path-copied; untouched subtrees are reused and replaced nodes
+enter `pending_free`.  The checksum, free, refcount and root trees are rebuilt from item maps every commit.
+The free/refcount reservation is iterated to a fixed point, so reserved and written node counts match.  A
+block freed by the transaction is encoded in the new free tree but is not allocatable until the commit
+barrier returns, so it cannot overwrite a block still reachable from the previous generation.  Each commit
+increments `generation` and `sequence`, sets `oldest_live_gen` to the oldest retained snapshot generation
+(or the new generation when no snapshot exists), and rewrites the root tree.  Data allocation leaves
+`metadata_reserve = clamp(total_blocks / 200, 128, 1024)` blocks free; metadata COW may consume it.  If the
+commit cannot reserve its metadata blocks it aborts before the superblock and the previous generation
+remains authoritative.
 
-## FerrumFS2 (`kernel/src/ffs2.rs` + `ffs2_rw/`)
+The only durability barriers are the three `flush()` calls.  A commit taking at least 250 ms is reported
+once; routine commits do not print serial lines. Per-boot counters are `COMMIT_COUNT`, `COMMIT_TOTAL_MS`,
+`COMMIT_MAX_MS` and `SLOW_COMMIT_COUNT`.
 
-FerrumFS2 is the only data-partition format: 4 KiB blocks, checksummed COW
-metadata, extents, inline files, `u64` inode sizes, directory B-trees,
-refcounts, packed data checksums and persistent snapshots.  The VFS uses
-`u64` sizes/offsets, so there is no 256 MiB per-file ceiling; the practical
-bound is free space plus the writable-mount metadata caps.  See
-[FFS2_DEFAULT.md](FFS2_DEFAULT.md) and [FFS2_KERNEL.md](FFS2_KERNEL.md).
+A failed operation before commit is discarded by reloading the published state.  A failed reload or commit
+I/O failure marks the mount write-failed and refuses further writes until remount, while reads continue from
+the last published roots.  `fsync`/`syncfs` on FFS2 return success because every mutation already committed;
+there is no separate write-back cache or delayed allocation.  All FFS2 mounts serialize through the global
+mount lock; there is no concurrent commit and no per-inode locking.
 
-Not implemented: journaling, crash consistency, fsck, permissions beyond the
-stored mode word, hard links, symlinks, quotas, live resize.
+`ffs2crash <stage>` is a test-only marker that prints `FFS2CRASH hit stage=N gen=G seq=S` and spins so the
+harness can kill QEMU.
 
-## FAT32 (`kernel/src/fat32.rs`)
+| Stage | Point | Expected state |
+|---|---|---|
+| 1 | before the data barrier | old generation |
+| 2 | after data barrier, before metadata | old generation |
+| 3 | after metadata barrier, before superblock | old generation |
+| 4 | after primary superblock, before backup | torn pair: strict fsck refuses; `--recover` selects new; `--repair-ring` restores 8/8 |
+| 5 | after final commit barrier | new generation |
 
-Read/write driver for FAT32 with VFAT long names:
+Every non-torn crash image must be strict-clean and contain exactly old or new bytes.  The test copies each
+image out, runs `fsck.ffs2 --check` and `ffs2-read cat`, then performs one further host `ffs2-write` commit
+to prove the kernel image is accepted by the writer.
 
-* BPB validation: signature `55 AA`, 512-byte sectors, power-of-two cluster
-  size, nonzero reserved/FAT geometry, FAT32 root cluster, the FAT32 minimum
-  cluster count (65,525), FAT capacity for all clusters, and total size within
-  the volume.  FAT12/FAT16 are rejected as `Unsupported`.
-* FSInfo primary sector is validated (signature triple).  Free-cluster and
-  next-free hints are kept live and written to both the primary and backup
-  FSInfo when the geometry provides a backup.  If FSInfo is invalid the
-  driver recomputes the free count from the FAT.
-* Directory entries: 8.3 short names with NT lowercase flags, VFAT LFN runs
-  with checksum/sequence validation, volume labels skipped, deleted `0xE5`
-  and end `0x00` markers handled.  Lookup is ASCII case-insensitive and also
-  accepts the 8.3 alias of a long-named file.
-* File operations: read through the cluster chain, create, truncate/write,
-  mkdir (with `.` and `..`; `..` of a root child is cluster 0), unlink
-  (directories only when empty), free/allocate clusters, and update both FAT
-  copies.  A failed write frees its newly allocated chain and leaves the old
-  directory entry intact where possible.
-* Long-name creation generates a collision-checked `NAME~N.EXT` short alias
-  and the LFN run.  The run must fit inside one cluster; larger names return
-  `ENAMETOOLONG`.  Non-ASCII names are rejected on create and decoded as `?`
-  on read.
-* End-of-chain is `>= 0x0FFFFFF8`; free is 0 and bad is `0x0FFFFFF7`.
-  Out-of-range, cyclic, or prematurely terminated chains return `Corrupt`.
-  Mount walks the complete root chain and validates every root entry, so a
-  cyclic root chain or an out-of-range start cluster is rejected before the
-  volume becomes visible; read/free/scan loops also stop on self/2-cycles.
-* The driver supports same-directory and cross-directory rename, including
-  LFN slot growth/shrink, directory `..` updates and non-directory destination
-  replacement; it still has no FAT12/16, no exFAT, no UTF-16 names, no
-  per-entry `fsync`, and no journal.  `fsck.vfat -n` is the external
-  validation used by the tests.
+A writable mount loads metadata maps fully, with caps in `kernel/src/ffs2_rw/mod.rs`: 131,072 inodes,
+524,288 extents, 262,144 directory entries, 65,536 xattrs, 32,768 free ranges, 524,288 refcount blocks,
+524,288 checksum blocks and 131,072 tree nodes per tree.  The refcount/checksum cap of 524,288 4 KiB blocks
+is 2 GiB of allocated blocks; this and free space bound practical writable file sizes.  The format itself is
+not limited to 2 GiB.  A volume whose metadata exceeds the caps cannot mount writable; an explicit read-only
+mount still validates and reads it.  No kernel allocation is sized from an unvalidated on-disk length.
 
-## Host consistency checker
+**Evidence:** `kernel/src/ffs2_rw/{mod,state,ops,commit,tree,free_map,ring,snapshot}.rs`, `ffs2/WRITE.md`,
+`tests/fs/ffs2_rw_test.py`, `tests/fs/ffs2_xattr_test.py`, `tests/fs/ffs2_snapshot_test.py`,
+`tests/fs/largefile_test.py`.
 
-`hostfs --image IMG --check` runs the host `fsck.ffs2` validator.  It walks
-every root, inode, extent and checksum, verifies refcounts and reports
-missing/orphaned objects rather than crashing on corrupt input.  It is
-check-only: recovery uses `fsck.ffs2 --recover` for torn superblock slots and
-`ffs2-write --repair-refcounts` / `--repair-ring` for metadata repair.
-`tests/ffs2/test_write.py` covers a 21-check corruption matrix, including bad
-superblock/B-tree CRCs, duplicate extents, refcount mismatches and orphan
-inodes.
+## 8. Persistent snapshots
 
-## Test coverage
+A snapshot is a 320-byte record in tree 8 keyed by `snapshot_id u64`.  It captures twelve root descriptors
+(required trees plus optional xattr, snapshot and root tree), generation, label, flags, state and delete
+cursor.  Record capture is constant-size; the expensive part is computing the set of blocks the captured
+roots reference.
 
-`make test-fs` runs the original large-file/persistence tests plus
-`tests/fs/mount_fat_test.py`:
+`ffs2snap create <mount> <name>` validates a unique UTF-8 label of at most 64 bytes with no `/` or `@`,
+takes `max(id) + 1`, captures live roots, walks the captured trees to pin every metadata node, data extent
+block and written checksum, and inserts the record in the next COW transaction.  The maximum is 4096
+records.  `ffs2snap list` prints id, generation, state, root inode and label.  `ffs2snap delete` removes the
+record and mark-and-sweeps blocks that only the deleted snapshot graph retained, in the same transaction; a
+snapshot whose label is mounted anywhere is `EBUSY`.  `mount ffs2 ata1s@<name> /mnt/snap ro` opens the
+captured trees read-only; a read/write snapshot mount is `EROFS`, and mutation through it is `EROFS`.
 
-1. Boots a temporary BIOS image whose FFS2 partition is seeded with a
-   native `mount_syscall` probe and a host file.
-2. Auto-mounts `/disk` (FFS2, rw) and `/esp` (FAT32, ro).
-3. Attaches a second FFS2 image (secondary master) and two host-created
-   FAT32 images (primary slave for the read-only syscall probe, secondary
-   slave for read/write).
-4. Mounts four filesystems at once, exercises `mount`/`umount`/`mounts`,
-   reads 8.3, LFN and subdirectory files, creates a file, a long-named file,
-   and a directory, and checks `EBUSY` for non-empty unmounts and duplicate
-   volumes.
-5. Runs the native syscall probe: 18 checks including `SYS_MOUNTS`,
-   `SYS_MOUNT`, `SYS_UMOUNT`, `EROFS`, duplicate rejection, and mount-point
-   rollback.
-6. Reboots and reads every FFS2/FAT32 file back, then validates the FAT
-   image with `fsck.vfat -n`, `mdir`, `mtype`, and extracts the FFS2 file
-   with `hostfs`.
+Snapshots do not increment per-block refcounts.  At writable mount the kernel walks every live record's
+captured trees transitively, including records embedded in older snapshots' captured snapshot trees.  Pinned
+blocks stay allocated at refcount one, so COW cannot reuse them.  The writable-mount cross-check requires
+`refcount tree == live tree blocks + live extents + pins` and `checksum tree == live written data + pinned
+written data`.  This is a conservative reachability pin, not a per-block born-generation filter.
+`oldest_live_gen` is published as the oldest snapshot generation for compatibility, but reclamation uses the
+reachability walk.
 
-`tests/fs/ahci_nvme_mount_test.py` boots q35, keeps the boot disk untouched,
-and mounts a host FAT32 scratch disk through AHCI (`ahci1`) and, when the
-emulated controller initialises, through NVMe (`nvme0`).  `blk` reports the
-same devices/volumes.
+`parent` is always zero; there are no snapshot chains.  Rollback, writable snapshots, resumable `DELETING`
+state, kernel reflink and host-side snapshot creation are absent.  The host reader can list snapshots and
+`ls`/`cat`/`stat` through `--snapshot NAME`; the host writer refuses a volume containing tree 8 rather than
+dropping it.
 
-`tests/fs/fat_negative_test.py` boots q35 with three deliberately broken FAT32
-images and proves the kernel rejects them: a cleared `55 AA` signature, a root
-cluster beyond the volume, and a cyclic root chain.
+**Evidence:** `ffs2/SNAPSHOTS.md`, `ffs2/core/src/snapshot.rs`, `kernel/src/ffs2_rw/snapshot.rs`,
+`kernel/src/ffs2.rs` (`mount_snapshot`), `kernel/src/mount.rs` (`ffs2_snapshot_*`),
+`tests/fs/ffs2_snapshot_test.py`, `tests/fs/largefile_test.py`.
 
-## Error summary
+## 9. Hard links and symbolic links
 
-| condition | result |
+| Filesystem | Symlinks | Hard links | Notes |
+|---|---|---|---|
+| FFS2 | yes | yes | `S_IFLNK`/`DT_LNK`, `nlink` in the inode |
+| memfs (`/tmp`) | yes | yes | target in heap data; same-directory rename only |
+| initrd | no entry type | no | read-only files/directories only |
+| FAT32 | `EOPNOTSUPP` | `EOPNOTSUPP` | no on-disk representation |
+
+VFS resolution follows intermediate symlinks and the final link according to the operation.  A relative
+target expands from the link's parent, an absolute target from `/`; a mount point is a normal node whose
+`mount_id` switches when the walker enters it.  After 40 expansions the walker returns `ELOOP`. `O_NOFOLLOW`
+on an existing symlink is `ELOOP`; `O_CREAT` through a dangling link reports `ENOENT` rather than silently
+creating the target.  `readlink` needs search permission on traversed directories, not permission on the
+target.
+
+FFS2 symlinks use the format's `S_IFLNK` inode and `DT_LNK` entry.  Targets up to 80 bytes use inline data;
+longer targets are written to extents in the same COW transaction.  The VFS caps a target at 511 bytes, well
+below Linux's 4095. `nlink` is stored in the inode and fsck checks it against directory entries. Hard links
+are non-directory only: a directory source is `EPERM`, a cross-filesystem target is `EXDEV`, and the last
+unlink frees the inode.
+
+`ln -s TARGET PATH`, `ln SRC PATH`, `readlink`, `ls -l` and `stat` exist in the native shell; `cat`, `write`
+and `run` follow links.  `lchown` and `fchownat(AT_SYMLINK_NOFOLLOW)` change the link's owner;
+`fchmodat(..., AT_SYMLINK_NOFOLLOW)` is `EOPNOTSUPP`.  `renameat2` flags (`RENAME_NOREPLACE`,
+`RENAME_EXCHANGE`, `RENAME_WHITEOUT`) are `EINVAL`; `O_PATH` is not accepted; there is no
+`fs.protected_symlinks` policy.  Host `hostfs` has no `readlink`; `ffs2-read stat`/`ls` identify symlinks
+and `ffs2-read cat` prints inline targets but does not copy an extent-backed external target.
+
+**Evidence:** `kernel/src/vfs.rs` (`resolve_walk`, `symlink_result`, `hard_link_result`),
+`kernel/src/mount.rs` (`create_symlink`, `hard_link`, `read_link`), `kernel/src/ffs2.rs` (`symlink_entry`,
+`link_inode`), `kernel/src/ffs2_rw/ops.rs`, `kernel/src/fat32.rs`, `tests/fs/links_test.py`,
+`tests/linux/link_probe.c`.
+
+## 10. FAT32
+
+The FAT32 driver is read/write with VFAT long names.  It serves the ESP (mounted read-only at `/esp`) and
+interchange media.
+
+* Boot signature `55 AA`; `bytes_per_sector` must be 512 or 4096 and equal the device logical sector size.  A
+  512-byte BPB on 4Kn is refused with a diagnostic, never reinterpreted.
+* Power-of-two cluster size, nonzero reserved/FAT geometry, media byte `>= 0xF0`, FAT32 root cluster, at least
+  65,525 clusters, FAT capacity for all clusters, and total sectors inside the device.  FAT12/16 are
+  `Unsupported`; exFAT is not implemented.
+* FSInfo is validated by its signature triple.  Valid FSInfo supplies free and next-free hints; invalid FSInfo
+  triggers a full FAT free count.  Hints are written to the primary and, when present, backup FSInfo.
+* The complete root chain is walked and every root entry validated before publication, so a cyclic chain,
+  out-of-range start cluster or nonsense zero-cluster file is rejected at mount.
+
+Entries support 8.3 names with NT lowercase flags, VFAT LFN runs with checksum/sequence validation, volume
+labels (skipped), deleted `0xE5` and the `0x00` end marker.  Lookup is ASCII case-insensitive and accepts
+the 8.3 alias of a long-named file.  A new long name gets a collision-checked `NAME~N.EXT` short alias and
+an LFN run.  The SFN+LFN run must fit one cluster, otherwise `ENAMETOOLONG`; with 512-byte clusters this
+bounds a long name well below 255 bytes.  Non-ASCII LFN bytes are stored verbatim but decoded as `?`, so
+non-ASCII names do not round-trip; there is no UTF-16.
+
+Read follows the cluster chain.  Create, truncate/write, mkdir (with `.` and `..`; root-child `..` is
+cluster 0), unlink (directories only when empty), cluster allocation/freeing and both FAT copies are
+implemented.  The driver has no partial-write primitive, so the VFS read-modify-replaces through a
+whole-file buffer capped at 256 MiB.  The on-disk `u32` size field allows 4 GiB, but the VFS path cannot
+write a FAT file above 256 MiB.  Reads above `u32::MAX` offset return EOF.
+
+Rename handles same-directory and cross-directory moves, LFN slot growth/shrink, directory `..` updates and
+non-directory destination replacement; the VFS removes a non-directory destination first, so that
+replacement is not atomic.  `tests/fs/fat_rename_test.py` exists but is not wired into a Makefile target.
+
+FAT32 has no hard links, symlinks, mode/uid/gid, xattrs, ACLs or per-entry `fsync`.  `stat` reports 0755 for
+directories, 0644 for files, uid/gid 0, and one DOS write timestamp for atime/mtime/ctime.  That timestamp
+has two-second resolution and no timezone; FerrumOS interprets it as UTC.  New entries are stamped with the
+RTC value captured when the filesystem was mounted, not at each write; `utimensat` can update a specific
+entry's write time.  There is no journal; FAT copies are written sequentially, so a crash between copies can
+leave them divergent and `fsck.vfat` is the repair tool.
+
+**Evidence:** `kernel/src/fat32.rs` (`mount`, `validate_root`, `load_fsinfo`, `write_fsinfo`, `scan_dir`,
+`name_plan`, `write_file`, `rename`), `kernel/src/mount.rs`, `tests/fs/mount_fat_test.py`,
+`tests/fs/fat_negative_test.py`, `tests/fs/fat_rename_test.py`, `tests/fs/4kn_test.py`.
+
+## 11. 4Kn storage
+
+FerrumOS addresses block devices in their logical sectors; a 4096-byte device is never presented to a
+filesystem as 512-byte.
+
+* `blk` prints geometry and labels 4096-byte devices `(4Kn)`.
+* AHCI takes the sector size from IDENTIFY words 117/118 when word 106 advertises them; NVMe takes it from
+  `LBADS`; legacy ATA (DMA/PIO) and USB BOT are 512-byte transports.  USB BOT 4Kn devices are reported and not
+  registered.
+* MBR `start_lba`/`sector_count` are logical sectors.  GPT headers are read at LBA 1 / last LBA; header CRC
+  covers `header_size` bytes; `my_lba` must match; the entry array is CRC'd as the exact `entry_count *
+  entry_size` stream.  Torn primary falls back to backup; protective MBR with no valid GPT exposes no
+  whole-disk volume.
+* FAT32 requires `bytes_per_sector == device logical sector size`; a 4Kn image uses a 4096-byte BPB
+  (`mkfs.vfat -S 4096`).
+* FFS2 keeps a 4096-byte block: eight 512-byte sectors or one 4096-byte sector per block.  `mount` rejects a
+  volume that is not a whole number of 4 KiB blocks.
+
+`make test-4kn` builds a 640 MiB 4Kn NVMe disk with a 320 MiB FAT32 partition and a 64 MiB FFS2 partition,
+mounts both read/write, reads 8.3/LFN and subdirectory files, writes files, and checks host images with
+`fsck.vfat`, `mdir`, `mtype`, `fsck.ffs2` and `ffs2-read`.  A second boot checks a 4Kn MBR and rejects a
+512-byte FAT on 4Kn.  A third tears the primary GPT header CRC and recovers both partitions from the backup.
+
+QEMU 8.2 cannot instantiate a 4096-byte-LBA `ide-hd` (its IDE device requires `discard_granularity` 512), so
+AHCI 4Kn is code-complete but not machine-tested here.  NVMe 4Kn exercises the same block/filesystem paths
+end to end.  USB BOT 4Kn remains rejected; boot loaders and embedded images remain 512-byte.
+
+**Evidence:** `kernel/src/block.rs`, `kernel/src/ahci.rs`, `kernel/src/nvme.rs`, `kernel/src/usb.rs`,
+`kernel/src/fat32.rs`, `kernel/src/ffs2.rs`, `tests/fs/4kn_test.py`, `docs/BUILDING.md`.
+
+## 12. Host tools, hostfs and fsck
+
+`ffs2/` builds an allocation-free `no_std` core plus host tools:
+
+| Tool | Function |
 |---|---|
-| path `..` above `/` | `EINVAL` |
-| name longer than the VFS/FAT limit | `ENAMETOOLONG` |
-| mount point missing with no parent | `ENOENT` |
-| mount point not a directory | `ENOTDIR` |
-| mount point already mounted | `EEXIST` |
-| same volume mounted elsewhere | `EBUSY` |
-| mount point/root not empty | `EBUSY` |
-| unmount of root `memfs` | `EBUSY` |
-| unknown block device | `ENODEV` |
-| malformed/unsupported filesystem | `EOPNOTSUPP` or `EIO` |
-| write on a `ro` mount | `EROFS` |
-| disk full | `ENOSPC` |
-| directory not empty on unlink | `ENOTEMPTY` |
-| cluster chain loop / bad FAT entry | `EIO` (mapped from `Corrupt`) |
+| `mkfs.ffs2` (`ffs2-mkfs`) | deterministic image, 4 primary + 4 backup slots, fixture root/inode/extent/directory/free/refcount/checksum trees |
+| `ffs2-read` | `super`, `ls`, `cat`, `stat`, `xattr`, `extents`, `tree`, `hash`, `snapshots`; `--snapshot NAME` for `ls`/`cat`/`stat` |
+| `ffs2-write` | host writer: create/mkdir/write/truncate/rename/link/reflink/symlink/xattr/fallocate; `--repair-ring`, `repair-refcounts` |
+| `fsck.ffs2` | strict `--check`, crash-replay `--check --recover`, bounded `--repair [--dry-run]` |
 
-## Remaining maturity gaps
+`mkfs.ffs2 --size-mb 32 --label probe --uuid 00112233-4455-6677-8899-aabbccddeeff` produces 8192 blocks; two
+runs are byte-identical (`sha256 110c72b18b16e927ccd878e1df3630e3ad6eafa0c6f68a51ed103c671abaa721`). The
+minimum size is 8 MiB.  `tools/mkffs2.py` wraps `ffs2-mkfs` and an `ffs2-write` transaction, produces
+`build/ffs2.img`, creates parent directories for injected files and uses mode 0755 for them.  The final
+image is reproducible only without injection, because injection commits RTC-timestamped transactions.
 
-* FFS2 has no journal: crash safety is COW metadata, refcounts, checksums and
-  the primary/backup superblock ring.  FAT32 has duplicate FATs but writes
-  them sequentially, so a crash between copies can leave them divergent.
-* fsck is host-only (`fsck.ffs2 --check`/`--recover`, `fsck.vfat`); there is
-  no in-kernel repair.
-* Classic DAC is enforced on FFS2 and memfs; FAT32 cannot persist
-  mode/uid/gid.  POSIX ACL storage/inheritance exists, but access-ACL
-  enforcement is not in every VFS path and there are no capabilities or
-  quotas.
-* FFS2 supports symlinks, hard links, sparse files and xattrs; FAT32 has no
-  links or metadata.  File locking is per-description (`fcntl`/`flock`), not
-  a distributed lock manager.
-* FFS2 timestamps are whole-second on the stat/statx surface (nanoseconds are
-  stored but not returned); FAT timestamps come from the RTC at
-  create/write time with 2-second resolution.
-* VFS node names are capped at 63 bytes even though the on-disk formats allow
-  longer; longer FAT LFNs are truncated for cache display.  Path components
-  longer than 255 bytes are rejected.
-* Open-file tracking is per native `SYS_OPEN` descriptor.  Linux ABI file
-  descriptors are not counted, so a Linux task holding a file does not by
-  itself make `umount` return `EBUSY`; the mount table's own reference count
-  still protects native opens.
-* The mount table is fixed at eight entries.  There is no automounter, no
-  `/etc/fstab`, no UUID/LABEL lookup, and no partition-table rescan.  MBR
-  primary and GPT partitions are parsed; extended/logical MBR partitions are
-  not.
-* `ext2` is not implemented.  A raw ext2 volume is detected by the superblock
-  magic and reported as unsupported instead of being misidentified.
-* Kernel budget: with the node cache and mount table moved to the heap,
-  `nm` reports `__stack_top = 0x290000` in this merged tree (kernel
-  text/rodata/data plus a 512 KiB boot stack), leaving 1,507,328 bytes
-  (1472 KiB) below the `0x400000` link-base limit.  The embedded initrd is the
-  compressed FINITRD2/LZ4 container from `kernel/src/initrd.rs`, so the VFS
-  decompresses it once at boot and keeps the resulting `&'static [u8]`.  No
-  large sector/FAT-chain cache was added; any future write-back cache must
-  live on the heap as well.
+`ffs2-read super` prints all eight slot CRCs plus selected sequence, geometry, UUID, label, features, seed,
+roots and flags.  `fsck.ffs2 --check` prints `8/8 slots valid`, counts and `clean`; inconsistencies print
+tree/block/inode context and exit 1.
+
+Strict `--check` requires all eight slots valid and each primary byte-identical to its backup, then
+validates tree CRCs/structure/cycles, inode CRCs and local invariants, extent ranges/overlaps, directory
+hashes/targets/link counts, free/refcount/checksum accounting and data CRCs.  Tree 4 xattrs and ACL payloads
+are validated; tree 8 snapshots are read for snapshot volumes. `--recover` ignores CRC-invalid/torn slots,
+selects the highest valid generation and validates it.  Strict mode never falls back.
+
+`--repair` is bounded derived-metadata repair, not general fsck.  It rewrites non-mirrored/invalid
+superblock pairs from the selected generation, rebuilds free/refcount trees from live roots, corrects
+redundant packed/inline checksums only when the other copy agrees with the data, removes an extent whose
+inode does not exist, recomputes unambiguous inode `blocks`/`nlink`/`parent_ino`, and rewrites/removes
+directory entries with a stale hash, wrong type or missing target.  It rewrites only existing tree nodes (no
+allocation, no node-count change), works on a same-directory temporary copy, strictly re-checks it, then
+atomically renames it over the original.  It refuses unique data/B-tree-node corruption, snapshot volumes,
+xattr payload repair, orphan-inode lost+found recovery and any repair that would change the node count.
+`--dry-run` does the same on a temporary copy and deletes it. There is no kernel fsck/repair and no
+`lost+found`.
+
+`hostfs --image FILE [--check] [--put HOST GUEST]... [--put-list FILE] [--get GUEST HOST] [--ls PATH]` edits
+FFS2 images offline.  Repeated `--put` writes share one transaction; parent directories are created and host
+permission bits preserved.  `--get` does not preserve host mode.  `--check` runs strict fsck and prints
+`RESULT: PASS`/`FAIL`.  `hostfs` has no `readlink`, snapshot creation or directory removal.
+
+**Evidence:** `ffs2/README.md`, `ffs2/mkfs/src/*`, `ffs2/reader/src/*`, `ffs2/writer/src/*`,
+`ffs2/fsck/src/*`, `hostfs/src/main.rs`, `tools/mkffs2.py`, `Makefile` (`ffs2-tools`, `hostfs`, `fs`,
+`ffs2-inspect`), `tests/ffs2/{test_ffs2,test_write,test_repair}.py`.
+
+## 13. Default images and large-file evidence
+
+The normal build produces 512 MiB sparse hybrid BIOS and UEFI images:
+
+| Region | Value |
+|---|---|
+| ESP | 64 MiB FAT32 at LBA 2048, type `0xEF`, `EFI/BOOT/BOOTX64.EFI` + `kernel.bin` |
+| Data | 384 MiB FFS2 at LBA 135168, type `0x99`, label `FERRUM`, 98,304 x 4 KiB blocks |
+| Builder | `tools/mkdisk.py` embeds `build/ffs2.img`; `tools/mkffs2.py` builds it with `/bin/js`, `/fonts/*` and `/etc/fonts/fonts.conf` |
+
+`make ffs2-inspect` prints the superblock, root listing and strict fsck; `make hostfs` builds the editor;
+`make fs` checks the fixture.  `make verify` checks 21 conditions per hybrid image, including MBR signature,
+ESP placement and bootability, FFS2 partition extent and magic at LBA 135168, stage2 header/load address,
+kernel extent and non-overlap, FAT32 boot sector, and ESP `/EFI`, `BOOTX64.EFI` and `kernel.bin`.
+
+A 300 MiB file fits the default 384 MiB partition, but `make test-largefile` uses a 1 GiB sparse disk with a
+768 MiB FFS2 partition so snapshot COW and reclamation have headroom.  It streams 314,572,800 bytes through
+Linux-ABI `write(2)` in 8 MiB chunks, `fsync`s, reopens and verifies every byte; the host runs `fsck.ffs2
+--check`, `ffs2-read stat/cat` and SHA-256 checks; a reboot creates a snapshot, overwrites the first 4 KiB
+with `lseek`+`write`, and checks live and snapshot bytes; a final boot deletes both and verifies free blocks
+return to the initial count.  Each 8 MiB write is one FFS2 commit (38 writes), not millions of small
+transactions.
+
+**Evidence:** `Makefile` (`DISK_MB`, `FS_MB`, `ESP_MB`), `tools/mkffs2.py`, `tools/mkdisk.py`,
+`tools/verify_image.sh`, `tests/fs/largefile.c`, `tests/fs/largefile_test.py`.
+
+## 14. Limits and status
+
+| Limit | Value |
+|---|---|
+| VFS nodes / name buffer / cached name | 1024 / 64 / 63 bytes |
+| VFS `PATH_MAX` / symlink work buffer / expansions | 512 / 1024 bytes / 40 |
+| Mount table / point / source | 8 entries / 96 / 24 bytes |
+| `MountInfo` | 112 bytes (point 64, source 24) |
+| Block devices / volumes / sector size | 8 / 32 / 512 or 4096 |
+| ATA DMA/PIO | 512-byte; LBA28 plus LBA48 when advertised; 64 KiB per DMA command |
+| memfs per-file cap | 64 MiB |
+| FAT32 clusters / VFS whole-file fallback / size field | 65,525 min / 256 MiB / `u32` |
+| FFS2 block / minimum / group | 4096 / 2048 blocks / 32,768 blocks |
+| FFS2 inode / inline / extent length | 256 / 80 bytes / `u32` blocks (16 TiB - 4 KiB) |
+| FFS2 xattr / snapshot record / snapshot label | 2048 / 320 / 64 bytes |
+| FFS2 snapshots | 4096 records |
+| FFS2 writable caps | see section 7; 2 GiB checksum/refcount coverage |
+| FFS2 metadata reserve | `clamp(total/200, 128, 1024)` blocks |
+
+Status vocabulary is defined at the top.  FFS2 ring/checksum/COW, kernel
+reads/writes, links, xattrs/ACLs and snapshots are **Implemented** (snapshots
+bounded); FAT32 is **Implemented** and bounded; quotas are **Design only**;
+journal, kernel fsck/repair, reflink, preallocation, immutable/append-only
+policy, casefold, compression and encryption are **Not implemented**.
+
+## 15. Tests and known gaps
+
+| Target | Coverage |
+|---|---|
+| `make test-fs` | hostfs/FFS2 edit, links, multi-filesystem + FAT32 (18-check mount syscall probe), AHCI/NVMe scratch mount, FFS2 read-only matrix, negative FAT32 |
+| `make test-ffs2` | read-only matrix + read-write/crash + xattr/ACL + snapshots |
+| `make test-ffs2-rw` | read-write/crash + snapshots |
+| `make test-ffs2-snap` | snapshot lifecycle, remount, host-reader, crash/torn-ring |
+| `make test-largefile` | 300 MiB streaming write/read/fsync, snapshot COW, delete/reclaim |
+| `make test-4kn` | 4Kn NVMe GPT/MBR, FAT32 4K BPB, FFS2 4K blocks, 512-byte FAT rejection, backup GPT |
+| `make ffs2-inspect` / `hostfs` / `fs` | host superblock/listing/fsck and image editor |
+
+The read-only FFS2 script prints seven PASS lines (ATA and partitioned mounts,
+inline/multi-block/subdirectory/sparse reads, `ls`/`stat`/`readdir`, `EROFS`, malformed images, AHCI/NVMe,
+unchanged boot-disk hash).  The read-write script has 17 PASS assertions (seven operation scenarios, four
+crash stages, two guest remounts, torn stage 4 and the read-only flag case).  The snapshot script has 53
+named assertions.  The xattr/ACL script has nine PASS assertions plus a multi-marker Linux-ABI probe.  The
+mount syscall probe has 18 named checks.
+
+`tests/fs/gpt_test.py`, `tests/fs/fat_rename_test.py` and `tests/fs/rename_test.py` exist and exercise GPT
+recovery, FAT rename and VFS rename, but none is wired into a Makefile target.  They are leads, not gates.
+
+Host-only checks, run on this tree:
+
+* `cargo test` in `ffs2/core`: 25 passed (2 library smoke, 12 core, 11 metadata).
+* `cargo test` in `ffs2/writer`: 24 passed (4 library, 5 crash-replay, 15 write).
+* `cargo test` in `ffs2/crashdev`: 5 passed.
+* `tests/ffs2/test_ffs2.py`: 21 checks, including determinism, independent SipHash agreement and a corruption
+  matrix.
+* `tests/ffs2/test_write.py`: 19 checks, including ENOSPC, crash replay, torn-superblock detection, ring
+  repair and fuzz (250 mutated images, 0 panics).
+* `tests/ffs2/test_repair.py`: 22 checks, including dry-run and refusals.
+
+`ffs2-mkfs` with the documented 32 MiB arguments was run twice; both images had the same SHA-256, and strict
+fsck reported 8/8 slots, four inodes, one extent and `clean`.
+
+Known gaps:
+
+* **No journal and no kernel repair.**  FFS2 crash safety is COW metadata, checksums, refcounts and the
+  superblock ring.  FAT32 writes FAT copies sequentially with no journal.
+* **No kernel fsck, orphan cleanup or lost+found.**  Host `fsck.ffs2` is the deep checker; `--repair` is
+  bounded derived-metadata repair only.
+* **No filesystem quotas, file capabilities, LSM labels or ACL enforcement outside the VFS permission path.**  `security.*`
+  xattrs can be stored by root but no LSM consumes them; `quotactl` is `ENOSYS`.
+* **Snapshots are one-way and conservative.**  No rollback, writable snapshot, parent chains, resumable delete
+  or per-block generation reclamation. Pinning retains every reachable block, not just blocks born before the
+  snapshot.  The host writer refuses snapshot volumes.
+* **No kernel reflink or true preallocation.**  `fallocate(0)` grows sparsely; `PUNCH_HOLE`/`ZERO_RANGE` zero
+  bytes through the write path but do not promise block deallocation; `KEEP_SIZE` alone, `INSERT_RANGE` and
+  `UNSHARE_RANGE` are `EOPNOTSUPP`.  Host tools expose `fallocate`/`reflink`; the kernel does not.
+* **One transaction per mutation.**  No write-back cache, write coalescing or journal batching.  Every written
+  block has a checksum entry and every mutation rebuilds the derived checksum/free/refcount/root trees.
+* **FAT32 is not crash-safe.**  Duplicate FATs are written sequentially, FSInfo is a hint, and there is no
+  journal.  FAT32 cannot persist mode/uid/gid, xattrs, ACLs, links or separate timestamps; non-ASCII LFN names
+  decode as `?`.
+* **VFS name/cache limits.**  Only 1024 nodes are cached, names truncate to 63 bytes, and the mount table has
+  eight slots including `/` and `/dev`.  There is no automounter, `/etc/fstab`, UUID/LABEL lookup or partition
+  rescan.
+* **4Kn has an untested AHCI path here.**  QEMU 8.2 cannot create a 4096-byte-LBA `ide-hd`; only NVMe is
+  machine-tested.  USB BOT 4Kn is rejected.
+* **`ext2` is not implemented.**  Its magic is detected and reported unsupported, not misidentified.
+* **Host editor boundaries.**  `hostfs` has no `readlink`, snapshot creation, directory removal or
+  mode-preserving extraction; `ffs2-read --snapshot` supports only `ls`, `cat` and `stat`.
+
+**Evidence:** `Makefile`, `tests/fs/*.py` (including `ata_dma_test.py`), `tests/ffs2/*`, `ffs2/README.md`, `hostfs/src/main.rs`,
+`tools/verify_image.sh`; host test results above were produced by the commands named.

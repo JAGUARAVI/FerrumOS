@@ -329,7 +329,7 @@ def summarize(tsc_hz: int, runs, outdir: str, tag: str):
               "ABI-dominated; `/tmp` rows are heap-backed.  The native "
               "write is path-based SYS_WRITE_FILE because the native ABI has "
               "no fd write for regular files, so write rows compare different "
-              "APIs.  See docs/ABI_PERFORMANCE.md for the full caveats.")
+              "APIs.  See docs/PERFORMANCE.md for the full caveats.")
     md.append("")
     text = "\n".join(md) + "\n"
     with open(os.path.join(outdir, "summary.md"), "w") as f:

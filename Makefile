@@ -112,7 +112,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-ipv6 test-linux test-aslr \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-nativejs test-dom test-security test-pkg gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-wayland test-libwayland test-wayland-native test-wayland-clipboard test-desktop test-audio \
@@ -751,7 +751,7 @@ test-firefox:
 # paints with the CPU Vello backend.  The host target is a fast reference.
 # The guest target dlopens the 19 MB shared object through the Linux ABI,
 # renders tests/blitz/fixture.html inside FerrumOS, extracts the PPM and
-# requires it to be byte-identical to the host render.  See docs/BLITZ.md.
+# requires it to be byte-identical to the host render.  See docs/BROWSER.md.
 test-blitz: test-blitz-guest
 
 test-blitz-host:
@@ -905,6 +905,11 @@ test-gui-uefi: $(UEFI_IMG)
 	python3 user/gui/test_gui.py \
 	    --image $(UEFI_IMG) --mode uefi
 
+# Documentation consistency: relative links resolve and no source/doc comment
+# still points at a document that was removed in the consolidation.
+check-docs:
+	@python3 tools/check_docs.py
+
 # Structural check of a built image: MBR, partition table, kernel placement
 # and ESP contents.  One line per check, non-zero exit on any failure.
 verify: $(BIOS_IMG) $(UEFI_IMG)
@@ -1051,6 +1056,7 @@ help:
 	@echo "  make test-gui      desktop end-to-end test (BIOS, needs KVM for speed)"
 	@echo "  make test-gui-uefi desktop end-to-end test (UEFI, needs OVMF)"
 	@echo "  make verify        check image layout and ESP contents"
+	@echo "  make check-docs    check relative doc links and removed-doc references"
 	@echo "  make screenshot    boot BIOS image, save build/screenshot.ppm"
 	@echo "  make gui           boot + start the desktop, save build/gui.png"
 	@echo "  make clean         remove generated binaries and images"

@@ -4,7 +4,7 @@ This directory contains the real GTK probes, the static environment
 launcher, and the shared US keymap.  The test runs them against the
 **shipped** `build/diskbin/wayland` compositor, staged as
 `/disk/bin/wayland-shipped`; there is no test-only fixture compositor and no
-patch to `user/wayland`.  See `docs/GTK.md` for the measured result and
+patch to `user/wayland`.  See `docs/COMPAT.md` for the measured result and
 limits.
 
 ## Host requirements
@@ -92,4 +92,4 @@ UEFI guest runs are the authoritative proof.
 ## Not claimed
 
 This is not Weston/Sway/GNOME/KDE/Hyprland parity, not X11, not D-Bus/portal,
-not EGL/GBM/GL, not WebKitGTK and not a Firefox window.  See `docs/GTK.md`.
+not EGL/GBM/GL, not WebKitGTK and not a Firefox window.  See `docs/COMPAT.md`.

@@ -7,7 +7,7 @@
 //   audiocontrol query <client_id>
 //   audiocontrol silence
 //
-// This is a private FerrumOS ioctl ABI (docs/AUDIO.md), not OSS /dev/mixer and
+// This is a private FerrumOS ioctl ABI (docs/DRIVERS.md), not OSS /dev/mixer and
 // not ALSA/PulseAudio.
 #![no_std]
 #![no_main]

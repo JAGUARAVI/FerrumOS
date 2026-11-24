@@ -1,7 +1,7 @@
 // pkg: native FerrumOS package manager for local `.fpkg` files.
 //
 // The on-disk format, CLI, database layout and the explicit non-claims are
-// documented in docs/PKG.md.  This program uses only the native syscall ABI
+// documented in docs/USERLAND.md.  This program uses only the native syscall ABI
 // (open/read/write/mkdir/unlink/rename/stat/readlink/chmod) and never loads
 // an entire package into memory: payload bytes are checked and copied in
 // 4 KiB chunks.
@@ -11,7 +11,7 @@
 include!("../userlib.rs");
 
 // ---------------------------------------------------------------------------
-// bounds (mirrored by docs/PKG.md and tests/pkg/fpkg.py)
+// bounds (mirrored by docs/USERLAND.md and tests/pkg/fpkg.py)
 // ---------------------------------------------------------------------------
 
 const MAX_NAME: usize = 48;
@@ -201,7 +201,7 @@ fn copy_into(dst: &mut [u8], src: &[u8]) -> usize {
 //
 // Versions are the opaque byte strings carried by the package format.  The
 // package manager needs a total order for --upgrade/--downgrade/--reinstall,
-// so `version_cmp` defines one and docs/PKG.md specifies exactly the same
+// so `version_cmp` defines one and docs/USERLAND.md specifies exactly the same
 // rule:
 //
 //   * split both strings into maximal runs of ASCII digits and maximal runs
@@ -3081,7 +3081,7 @@ fn usage() {
     println!("  pkg help");
     println!();
     println!("Local .fpkg files only; there is no repository, network fetch or signature.");
-    println!("Version ordering is the run-based rule in docs/PKG.md; there are no version");
+    println!("Version ordering is the run-based rule in docs/USERLAND.md; there are no version");
     println!("constraints in the format.  Default root is /disk.");
 }
 

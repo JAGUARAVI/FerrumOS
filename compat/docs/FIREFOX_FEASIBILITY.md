@@ -25,7 +25,7 @@ This document is evidence, not a plan. It separates:
 
 The old A23-era claim that "no browser process has executed on FerrumOS" is
 obsolete. Its kernel, IPC and headless-PNG changes are in current main; the
-current re-run evidence is linked from `docs/FIREFOX.md`.
+current re-run evidence is linked from `docs/COMPAT.md`.
 
 ## 1. Pinned bundle and library closure
 
@@ -180,7 +180,7 @@ nothing was faked. This is not a verdict that NSS softokn is broken, and it is
 not an HTTPS/trust pass.
 A failure here is a real NSS/FFS2 blocker even if `--version` and a blank
 screenshot work: `--version` does not prove a usable trust database, and an
-empty DB would not make HTTPS work. See `docs/FIREFOX_PROFILE.md`.
+empty DB would not make HTTPS work. See `docs/COMPAT.md`.
 
 ## 5. Startup stages and exact blockers
 

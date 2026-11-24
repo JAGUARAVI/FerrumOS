@@ -1,6 +1,6 @@
 //! Embedded initrd container: optional LZ4 decompression + CRC-32C.
 //!
-//! `build/initrd.img` is normally a v2 container (see docs/INITRD_FORMAT.md):
+//! `build/initrd.img` is normally a v2 container (see docs/ARCHITECTURE.md):
 //!
 //! ```text
 //! u64 magic = "FINITRD2"    u32 version = 2    u32 flags = 0 (LZ4)

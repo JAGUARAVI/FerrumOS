@@ -64,9 +64,11 @@ Across three candidate boots (`m1-abi3`, `gate2`, `final`):
 * The 4x64 B pipe rows are not a claim: pipe wakeup bookkeeping dominates
   the saved traps and the ratio moved 0.59-1.41 across boots.
 
-The full table, TCG caveats, ranked backlog and non-goals are in
-`docs/NATIVE_API_PERF.md`.  `make test-abi-perf` runs the correctness and
-performance gate; set `BASE_KERNEL=` to include the before/after table.
+The consolidated per-call and matched-workload tables, TCG caveats and
+non-goals are in `docs/PERFORMANCE.md`; this document keeps the A17/A13
+history, the vDSO/readv/writev M1 evidence and the raw before/after detail.
+`make test-abi-perf` runs the correctness and performance gate; set
+`BASE_KERNEL=` to include the before/after table.
 
 ## A17 changes
 

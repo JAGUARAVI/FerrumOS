@@ -1,5 +1,5 @@
 // nativeabi: proves the native (int 0x80 / `syscall`, abi=0) IPC and device
-// ABI added by docs/NATIVE_IPC.md:
+// ABI added by docs/USERLAND.md:
 //
 //   * AF_UNIX socketpair, bind/connect/listen/accept, poll readiness;
 //   * SCM_RIGHTS descriptor passing (memfd), used in the receiver;

@@ -1,7 +1,7 @@
 # Blitz prototype tests
 
 These tests exercise the pinned Blitz HTML/CSS renderer described in
-[`docs/BLITZ.md`](../../docs/BLITZ.md).  They are not part of `make test`:
+[`docs/BROWSER.md`](../../docs/BROWSER.md).  They are not part of `make test`:
 the first run downloads Blitz and its Rust dependency graph.
 
 ```sh
