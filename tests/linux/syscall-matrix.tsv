@@ -233,8 +233,8 @@
 229	clock_getres	2	live	sys_clock_getres(regs)	-	-	
 230	clock_nanosleep	4	live	sys_clock_nanosleep(regs)	-	required-headless	
 231	exit_group	1	live	sys_exit_group(regs)	-	-	
-232	epoll_wait	4	live	sys_epoll_wait(regs)	fileabi_probe.c,modern_probe.c,pidfd_probe.c,process.c	direct:fileabi_probe.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	
-233	epoll_ctl	4	live	sys_epoll_ctl(regs)	abi_gap_probe.c,fileabi_probe.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,fileabi_probe.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	
+232	epoll_wait	4	live	sys_epoll_wait(regs)	fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c	direct:fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	
+233	epoll_ctl	4	live	sys_epoll_ctl(regs)	abi_gap_probe.c,fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,fileabi_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	
 234	tgkill	3	live	sys_tgkill(regs)	-	-	
 235	utimes	2	live	sys_utimes(regs)	fileabi_probe.c	direct:fileabi_probe.c	timeval[2] (usec validated, truncated to seconds); NULL -> now; legacy write-permission rule
 236	vserver	0	ENOSYS	-	admin_probe.c	direct:admin_probe.c	x86_64 sys_ni_syscall ENOSYS
@@ -292,7 +292,7 @@
 288	accept4	4	live	sys_accept4(regs)	-	-	
 289	signalfd4	4	live	sys_signalfd4(regs)	modern_probe.c	direct:modern_probe.c	standard/RT siginfo payloads and SI_CHLD; no SI_TIMER/fault detail
 290	eventfd2	2	live	sys_eventfd2(regs)	fileabi_probe.c	direct:fileabi_probe.c;required-headless	fixed 8-slot kernel table; slots are not reclaimed on close
-291	epoll_create1	1	live	sys_epoll_create1(regs)	abi_gap_probe.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	fixed 32-slot kernel table; slots are not reclaimed on close
+291	epoll_create1	1	live	sys_epoll_create1(regs)	abi_gap_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c	direct:abi_gap_probe.c,ipc.c,modern_probe.c,pidfd_probe.c,process.c;required-headless	fixed 32-slot kernel table; slots are not reclaimed on close
 292	dup3	3	live	sys_dup3(regs)	fdtable.c	direct:fdtable.c	
 293	pipe2	2	live	sys_pipe2(regs)	ipc.c,process.c	direct:ipc.c,process.c;required-headless	
 294	inotify_init1	1	live	sys_inotify_init1(regs)	-	-	

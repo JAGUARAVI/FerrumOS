@@ -1,0 +1,129 @@
+{
+  "rows": {
+    "baseline": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 8817436022,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 7179372240,
+        "max_cycles": 11151159370,
+        "samples": 5
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 202338924,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 182459566,
+        "max_cycles": 590219606,
+        "samples": 5
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 372170286,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 190609128,
+        "max_cycles": 610483764,
+        "samples": 5
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 547852400,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 200026628,
+        "max_cycles": 1361287298,
+        "samples": 5
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 2048,
+        "cycles": 578607230,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 58893750,
+        "max_cycles": 762439190,
+        "samples": 5
+      }
+    },
+    "candidate": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 4363307256,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 2369549060,
+        "max_cycles": 4946752624,
+        "samples": 5
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 403291680,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 50072856,
+        "max_cycles": 764494772,
+        "samples": 5
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 197168112,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 189463004,
+        "max_cycles": 1427269416,
+        "samples": 5
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 194772588,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 62487816,
+        "max_cycles": 554042362,
+        "samples": 5
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 165861972,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 52958044,
+        "max_cycles": 412822604,
+        "samples": 5
+      }
+    }
+  },
+  "tsc_per_us": {
+    "baseline": 0.0,
+    "candidate": 0.0
+  },
+  "ratios": {
+    "file_read_1m": 3.4884863783001445,
+    "file_write_1m": 2.8127797942490758,
+    "memfd_read_1m": 1.887578484293647,
+    "memfd_write_1m": 0.501718567563804,
+    "pipe_ring": 2.0208148325734134
+  }
+}

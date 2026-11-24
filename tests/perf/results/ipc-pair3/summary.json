@@ -1,0 +1,221 @@
+{
+  "rows": {
+    "baseline": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 8985021496,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 7215608846,
+        "max_cycles": 10029666618,
+        "samples": 3
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 350285886,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 216684326,
+        "max_cycles": 599697248,
+        "samples": 3
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 512,
+        "cycles": 185915158,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 68197338,
+        "max_cycles": 190609188,
+        "samples": 3
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 244061070,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 191803036,
+        "max_cycles": 982949610,
+        "samples": 3
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 2048,
+        "cycles": 416135204,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 188051420,
+        "max_cycles": 465144640,
+        "samples": 3
+      },
+      "file_write_64k_1call": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 5860300,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 2404700,
+        "max_cycles": 185125968,
+        "samples": 3
+      },
+      "file_read_64k_loop": {
+        "abi": "native",
+        "n": 128,
+        "cycles": 4873066,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 4697872,
+        "max_cycles": 118974166,
+        "samples": 3
+      },
+      "file_write_2k_pattern": {
+        "abi": "native",
+        "n": 32,
+        "cycles": 4820010,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 4773808,
+        "max_cycles": 7426152,
+        "samples": 3
+      },
+      "file_read_512_pattern": {
+        "abi": "native",
+        "n": 128,
+        "cycles": 4779564,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 4738658,
+        "max_cycles": 5729608,
+        "samples": 3
+      }
+    },
+    "candidate": {
+      "pipe_ring": {
+        "abi": "native",
+        "n": 2000,
+        "cycles": 4404794900,
+        "bytes": 16384000,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 2786217612,
+        "max_cycles": 4986213730,
+        "samples": 3
+      },
+      "memfd_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 271363298,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 52075646,
+        "max_cycles": 577150816,
+        "samples": 3
+      },
+      "memfd_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 75298660,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 45090650,
+        "max_cycles": 546499870,
+        "samples": 3
+      },
+      "file_write_1m": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 418885466,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 388634040,
+        "max_cycles": 639738378,
+        "samples": 3
+      },
+      "file_read_1m": {
+        "abi": "native",
+        "n": 16,
+        "cycles": 168061086,
+        "bytes": 1048576,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 81077502,
+        "max_cycles": 1160800942,
+        "samples": 3
+      },
+      "file_write_64k_1call": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 3814386,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 3807814,
+        "max_cycles": 3926340,
+        "samples": 3
+      },
+      "file_read_64k_loop": {
+        "abi": "native",
+        "n": 1,
+        "cycles": 2946244,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 2709314,
+        "max_cycles": 3063992,
+        "samples": 3
+      },
+      "file_write_2k_pattern": {
+        "abi": "native",
+        "n": 32,
+        "cycles": 5869734,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 5666626,
+        "max_cycles": 13790498,
+        "samples": 3
+      },
+      "file_read_512_pattern": {
+        "abi": "native",
+        "n": 128,
+        "cycles": 5535422,
+        "bytes": 65536,
+        "calls": 0,
+        "error": null,
+        "min_cycles": 5167822,
+        "max_cycles": 130515346,
+        "samples": 3
+      }
+    }
+  },
+  "tsc_per_us": {
+    "baseline": 0.0,
+    "candidate": 0.0
+  },
+  "ratios": {
+    "file_read_1m": 2.476094936099604,
+    "file_read_512_pattern": 0.8634506998743727,
+    "file_read_64k_loop": 1.6539926767776192,
+    "file_write_1m": 0.5826439201402133,
+    "file_write_2k_pattern": 0.8211632758826891,
+    "file_write_64k_1call": 1.5363678453098348,
+    "memfd_read_1m": 2.46903673983043,
+    "memfd_write_1m": 1.2908373703506508,
+    "pipe_ring": 2.0398274380493855
+  }
+}
