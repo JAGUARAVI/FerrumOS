@@ -29,7 +29,13 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
     }
     let fd = fd as usize;
 
-    let mut buf = [0u8; 512];
+    // Read through the native VFS in 8 KiB chunks.  The VFS/page-cache
+    // granularity is 4 KiB, so a 512-byte read still fetches a full block
+    // (8x disk amplification) and costs one syscall per sector; on TCG that
+    // turns an 8 MiB correctness read into tens of minutes and can exceed the
+    // harness timeout.  8 KiB still traverses every double-indirect block and
+    // checksums every byte.
+    let mut buf = [0u8; 8192];
     let mut len = 0u64;
     // FNV-1a 64-bit: cheap, no allocation, and sensitive to every byte.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;

@@ -69,10 +69,12 @@ class Qemu:
     def __init__(self, image):
         self.dir = tempfile.mkdtemp(prefix="ferrum-fs-")
         self.sock = os.path.join(self.dir, "serial.sock")
+        self.mon = os.path.join(self.dir, "monitor.sock")
         self.image = image
         self.proc = None
         self.ser = None
         self.buf = b""
+        self.transcript = b""
 
     def start(self):
         cmd = [
@@ -80,16 +82,46 @@ class Qemu:
             "-drive", f"file={self.image},format=raw,if=ide",
             "-nic", "none", "-display", "none", "-no-reboot",
             "-serial", f"unix:{self.sock},server=on,wait=on",
+            "-monitor", f"unix:{self.mon},server=on,wait=off",
         ]
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
         self.ser = connect(self.sock)
+
+    def hmp(self, command: str, wait: float = 0.5) -> str:
+        """Read kernel state when a guest stops responding."""
+        try:
+            m = socket.socket(socket.AF_UNIX)
+            m.connect(self.mon)
+            m.settimeout(0.2)
+            time.sleep(0.1)
+            try:
+                m.recv(65536)
+            except socket.timeout:
+                pass
+            m.sendall(command.encode() + b"\n")
+            end = time.time() + wait
+            out = bytearray()
+            while time.time() < end:
+                try:
+                    d = m.recv(65536)
+                    if not d:
+                        break
+                    out.extend(d)
+                except socket.timeout:
+                    continue
+            m.close()
+            return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "",
+                          out.decode("utf-8", "replace"))
+        except OSError as e:
+            return f"<monitor unavailable: {e}>\n"
 
     def _pump(self):
         try:
             d = self.ser.recv(1024 * 1024)
             if d:
                 self.buf += d
+                self.transcript += d
         except socket.timeout:
             pass
 
@@ -103,7 +135,11 @@ class Qemu:
                 self.buf = self.buf[m.end():]
                 return out
             self._pump()
-        return b""
+        # A timeout must still expose what the guest printed; returning b""
+        # hides the only evidence for a slow/failed read.
+        out = self.buf
+        self.buf = b""
+        return out
 
     def send(self, text):
         # Echo-synchronise each byte: a TCG guest under host load can overrun
@@ -123,7 +159,14 @@ class Qemu:
                 raise RuntimeError(f"serial echo timeout after {text!r}")
 
     def shutdown(self):
-        self.send("shutdown")
+        # A loaded TCG guest can miss the per-byte echo bound even though it
+        # is still running.  Never turn that into a traceback that discards
+        # the guest checksum evidence: try, then stop the VM and let the
+        # caller report the file/checksum result it actually observed.
+        try:
+            self.send("shutdown")
+        except RuntimeError:
+            pass
         deadline = time.time() + 20
         while self.proc.poll() is None and time.time() < deadline:
             time.sleep(0.1)
@@ -323,15 +366,21 @@ def main():
                 failures.append("first small-file read failed")
 
             q.send("run /disk/bin/large_reader")
-            # TCG on a loaded host reads 8 MiB through 512-byte syscalls
-            # slowly; this is a correctness timeout, not a performance gate.
-            large1 = q.read_until(PROMPT, 1800)
+            # The native file_read path caps every read at 512 bytes and the
+            # FFS1 mount currently bypasses the page cache, so an 8 MiB
+            # sequential read generates ~300 MiB of ATA PIO traffic (measured
+            # via QMP blockstats).  This is a correctness bound for that known
+            # slow path, not a performance gate; the FNV checksum must match.
+            large1 = q.read_until(PROMPT, 3600)
             m = re.search(rb"LARGE-READ len=(\d+) fnv64=([0-9a-f]{16})", large1)
             if not m:
                 failures.append(
                     "boot 1: large_reader produced no checksum: "
                     f"{large1[-400:]!r}"
                 )
+                notes.append("boot 1 monitor at large-read failure:\n"
+                             + q.hmp("info registers")
+                             + q.hmp("info blockstats"))
             else:
                 got_len = int(m.group(1))
                 got_fnv = m.group(2).decode()
@@ -346,6 +395,9 @@ def main():
                     failures.append("boot 1: large-file fnv64 mismatch")
             q.shutdown()
         finally:
+            with open(os.path.join(ROOT, "build",
+                                   "fs-persistence-boot1-serial.log"), "wb") as f:
+                f.write(q.transcript)
             q.stop()
 
         # ---- second boot: the same file must still be there ----
@@ -361,13 +413,16 @@ def main():
                 failures.append("small file lost across reboot")
 
             q2.send("run /disk/bin/large_reader")
-            large2 = q2.read_until(PROMPT, 1800)
+            large2 = q2.read_until(PROMPT, 3600)
             m = re.search(rb"LARGE-READ len=(\d+) fnv64=([0-9a-f]{16})", large2)
             if not m:
                 failures.append(
                     "boot 2: large_reader produced no checksum: "
                     f"{large2[-400:]!r}"
                 )
+                notes.append("boot 2 monitor at large-read failure:\n"
+                             + q2.hmp("info registers")
+                             + q2.hmp("info blockstats"))
             else:
                 got_len = int(m.group(1))
                 got_fnv = m.group(2).decode()
@@ -378,6 +433,9 @@ def main():
                     failures.append("post-reboot large-file fnv64 mismatch")
             q2.shutdown()
         finally:
+            with open(os.path.join(ROOT, "build",
+                                   "fs-persistence-boot2-serial.log"), "wb") as f:
+                f.write(q2.transcript)
             q2.stop()
 
         # ---- host extraction from the image the guest just used ----

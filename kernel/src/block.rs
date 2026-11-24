@@ -112,6 +112,133 @@ impl Deadline {
 pub fn valid_sector_size(size: usize) -> bool {
     size == 512 || size == MAX_SECTOR_SIZE
 }
+
+// ---------------------------------------------------------------------------
+// Bounded 4 KiB read-back cache
+//
+// FFS1/FAT32 metadata lives in 4 KiB blocks that are re-read for every file
+// page: the FS layer has no block cache, so an 8 MiB sequential read through
+// the 512-byte native read path was measured generating ~300 MiB of ATA PIO
+// traffic (QMP blockstats) because the inode/indirect blocks were fetched once
+// per 512-byte call.  This cache is deliberately small, direct-mapped and
+// write-invalidated; it complements (it does not replace) the VFS page cache.
+// Only whole 4 KiB extents are cached, so 4Kn and 512-byte devices share the
+// same entry size.
+// ---------------------------------------------------------------------------
+
+const BC_ENTRIES: usize = 512;
+const BC_BYTES: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    /// 0 = invalid; otherwise the device tag.
+    tag: u32,
+    lba: u64,
+    count: u32,
+    /// Owned 4 KiB page; retained across invalidations for reuse.
+    pa: u64,
+}
+
+impl CacheEntry {
+    const fn empty() -> Self {
+        CacheEntry {
+            tag: 0,
+            lba: 0,
+            count: 0,
+            pa: 0,
+        }
+    }
+}
+
+static BC_LOCK: IrqSpinLock = IrqSpinLock::new();
+static mut BC_TABLE: [CacheEntry; BC_ENTRIES] = [CacheEntry::empty(); BC_ENTRIES];
+
+fn cache_tag(kind: DeviceKind) -> u32 {
+    // 0 is reserved for "invalid entry"; every live device gets a non-zero tag.
+    match kind {
+        DeviceKind::Ata { channel, drive } => 1 + channel as u32 * 2 + drive as u32,
+        DeviceKind::Ahci { port } => 0x10 + port as u32,
+        DeviceKind::Nvme => 0x20,
+        DeviceKind::VirtioBlk { index } => 0x30 + index as u32,
+        DeviceKind::Usb { index } => 0x40 + index as u32,
+    }
+}
+
+#[inline]
+fn cache_slot(tag: u32, lba: u64) -> usize {
+    let h = lba
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (tag as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    (h as usize) & (BC_ENTRIES - 1)
+}
+
+/// Copy a cached 4 KiB extent if present.  Holds the IRQ-safe lock across the
+/// copy so an invalidation cannot free the page mid-copy.
+unsafe fn cache_copy(tag: u32, lba: u64, count: u32, out: &mut [u8]) -> bool {
+    let _g = BC_LOCK.lock();
+    let e = &BC_TABLE[cache_slot(tag, lba)];
+    if e.tag != tag || e.lba != lba || e.count != count || e.pa == 0 {
+        return false;
+    }
+    let src = crate::vmm::phys_to_virt(e.pa) as *const u8;
+    core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), BC_BYTES);
+    true
+}
+
+unsafe fn cache_store(tag: u32, lba: u64, count: u32, data: &[u8]) {
+    if data.len() != BC_BYTES {
+        return;
+    }
+    // Allocate outside the IRQ-safe lock: PMM has its own lock, and a
+    // collision may reuse the slot's existing page instead.
+    let fresh = crate::pmm::alloc_zeroed_page();
+    let mut spare = fresh;
+    {
+        let _g = BC_LOCK.lock();
+        let e = &mut BC_TABLE[cache_slot(tag, lba)];
+        let dst = if e.pa != 0 {
+            e.pa
+        } else if let Some(pa) = fresh {
+            e.pa = pa;
+            spare = None;
+            pa
+        } else {
+            0
+        };
+        if dst != 0 {
+            let vdst = crate::vmm::phys_to_virt(dst) as *mut u8;
+            core::ptr::copy_nonoverlapping(data.as_ptr(), vdst, BC_BYTES);
+            e.tag = tag;
+            e.lba = lba;
+            e.count = count;
+        }
+    }
+    if let Some(pa) = spare {
+        crate::pmm::free_page(pa);
+    }
+}
+
+/// Drop every cached extent for one device.  Called before and after writes so
+/// a read cannot serve pre-write bytes; entries keep their pages for reuse.
+unsafe fn cache_invalidate(tag: u32) {
+    let _g = BC_LOCK.lock();
+    for e in BC_TABLE.iter_mut() {
+        if e.tag == tag {
+            e.tag = 0;
+        }
+    }
+}
+
+/// Drop the whole cache (device (re)registration, USB hotplug).
+pub fn cache_clear() {
+    let _g = BC_LOCK.lock();
+    unsafe {
+        for e in BC_TABLE.iter_mut() {
+            e.tag = 0;
+        }
+    }
+}
+
 use crate::ferrumfs::{BlockDevice, BlockError as FsBlockError, BLOCK_SIZE};
 use crate::sync::IrqSpinLock;
 use crate::kprintln;
@@ -331,7 +458,12 @@ impl Device {
         if end > self.sectors {
             return Err(BlockError::OutOfRange);
         }
-        match self.kind {
+        let tag = cache_tag(self.kind);
+        let cacheable = bytes == BC_BYTES && !matches!(self.kind, DeviceKind::Usb { .. });
+        if cacheable && unsafe { cache_copy(tag, lba, count, &mut out[..bytes]) } {
+            return Ok(());
+        }
+        let result = match self.kind {
             DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_read(index as usize, lba, count, &mut out[..bytes])
                     .map_err(map_usb_error)
@@ -371,7 +503,11 @@ impl Device {
                 }
                 Ok(())
             }
+        };
+        if result.is_ok() && cacheable {
+            unsafe { cache_store(tag, lba, count, &out[..bytes]) };
         }
+        result
     }
 
     /// Write a range of 512-byte sectors (see [`Device::read_extent`]).
@@ -394,7 +530,9 @@ impl Device {
         if end > self.sectors {
             return Err(BlockError::OutOfRange);
         }
-        match self.kind {
+        let tag = cache_tag(self.kind);
+        unsafe { cache_invalidate(tag) };
+        let result = match self.kind {
             DeviceKind::Usb { index } if ss == SECTOR_SIZE => {
                 crate::usb::storage_write(index as usize, lba, count, &data[..bytes])
                     .map_err(map_usb_error)
@@ -428,7 +566,11 @@ impl Device {
                 }
                 Ok(())
             }
+        };
+        if result.is_ok() {
+            unsafe { cache_invalidate(tag) };
         }
+        result
     }
 
     fn write_sector(&self, lba: u64, data: &[u8]) -> Result<(), BlockError> {
@@ -442,7 +584,9 @@ impl Device {
         if lba >= self.sectors {
             return Err(BlockError::OutOfRange);
         }
-        match self.kind {
+        let tag = cache_tag(self.kind);
+        unsafe { cache_invalidate(tag) };
+        let result = match self.kind {
             DeviceKind::Ata { channel, drive } => {
                 if ss != SECTOR_SIZE {
                     return Err(BlockError::Unsupported);
@@ -478,7 +622,11 @@ impl Device {
                 crate::usb::storage_write(index as usize, lba, 1, data)
                     .map_err(map_usb_error)
             }
+        };
+        if result.is_ok() {
+            unsafe { cache_invalidate(tag) };
         }
+        result
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -533,6 +681,9 @@ fn add_device(kind: DeviceKind, sectors: u64, sector_size: u16, name: &str) -> O
         d.name[..n].copy_from_slice(&name.as_bytes()[..n]);
         d.name_len = n as u8;
         DEVICES[idx] = d;
+        // A new device at a reused slot/tag must not inherit cached blocks
+        // from the previous one (USB remove/re-add is the live case).
+        cache_clear();
         Some(idx)
     }
 }
