@@ -221,13 +221,14 @@ fn execute(text: &str) {
             crate::kprintln!("  net                  MAC, link, IPv4, gateway, DNS and counters");
             crate::kprintln!("  sockstat             TCP socket states, window scaling, TIME_WAIT age");
             crate::kprintln!("  tcpselftest          window-scale + TIME_WAIT kernel self-test");
+            crate::kprintln!("  ipv4fragselftest     IPv4 fragment reassembly/drop-path self-test");
             crate::kprintln!("  nvme info|read|write|selftest  NVMe controller and namespace access");
             crate::kprintln!("  usb                  xHCI controller, HID, hubs and mass-storage devices");
             crate::kprintln!("  usb [info|reset]     device table / BOT reset + endpoint recovery");
             crate::kprintln!("  usb remove <idx>     unplug a device (EBUSY when storage is mounted)");
             crate::kprintln!("  ahci <cmd>           SATA AHCI info/read/selftest/write");
             crate::kprintln!("  irq [info|vectors|reset|legacy|poll|test]  IOAPIC/MSI state and counters");
-            crate::kprintln!("  ping <ip>            send 3 ICMP echo requests");
+            crate::kprintln!("  ping <ip> [bytes]    send 3 ICMP echo requests (fragments > 1472)");
             crate::kprintln!("  resolve <host>       DNS A record lookup");
             crate::kprintln!("  http <url>           HTTP GET and print the body");
             crate::kprintln!("  dmesg | date         boot log / RTC time");
@@ -579,6 +580,10 @@ fn execute(text: &str) {
             let failures = crate::net::tcp_selftest();
             crate::kprintln!("TCPSELFTEST-RC failures={}", failures);
         }
+        "ipv4fragselftest" => {
+            let failures = crate::net::ipv4_frag_selftest();
+            crate::kprintln!("IPV4-FRAG-SELFTEST-RC failures={}", failures);
+        }
         "dhcp" => dhcp_cmd(n, &args),
         "ntp" => {
             if n > 1 {
@@ -601,9 +606,9 @@ fn execute(text: &str) {
         "ahci" => crate::ahci::shell(&args[..n]),
         "ping" => {
             if n > 1 {
-                ping_cmd(args[1]);
+                ping_cmd(args[1], if n > 2 { Some(args[2]) } else { None });
             } else {
-                crate::kprintln!("usage: ping <ipv4-address>");
+                crate::kprintln!("usage: ping <ipv4-address> [payload-bytes]");
             }
         }
         "ping6" => {
@@ -1894,6 +1899,30 @@ fn net_info() {
         missed,
         nobuf
     );
+    let f = crate::net::frag_stats();
+    crate::kprintln!(
+        "  ipv4 frag tx_datagrams={} tx_fragments={} tx_drops={} rx_fragments={} reasm_ok={} reasm_bytes={} active={} drops={}",
+        f.tx_datagrams,
+        f.tx_fragments,
+        f.tx_drops,
+        f.rx_fragments,
+        f.reasm_ok,
+        f.reasm_bytes,
+        f.reasm_active,
+        f.drops()
+    );
+    crate::kprintln!(
+        "  ipv4 frag drop bad={} header={} overlap={} expired={} nospace={} oversize={} conflict={} foreign={} proto={}",
+        f.drop_bad,
+        f.drop_header,
+        f.drop_overlap,
+        f.drop_expired,
+        f.drop_nospace,
+        f.drop_oversize,
+        f.drop_conflict,
+        f.drop_foreign,
+        f.drop_proto
+    );
 }
 
 /// `sockstat`: the kernel's TCP table, including RFC 7323 scale factors and
@@ -1974,10 +2003,23 @@ fn dhcp_cmd(n: usize, args: &[&str; 16]) {
     }
 }
 
-fn ping_cmd(arg: &str) {
+fn ping_cmd(arg: &str, size_arg: Option<&str>) {
     let Some(ip) = crate::net::parse_ipv4(arg) else {
-        crate::kprintln!("ping: usage: ping <ipv4-address>");
+        crate::kprintln!("ping: usage: ping <ipv4-address> [payload-bytes]");
         return;
+    };
+    let payload = match size_arg {
+        None => 32usize,
+        Some(s) => match s.parse::<usize>() {
+            Ok(v) if (8..=crate::net::IPV4_MAX_PAYLOAD).contains(&v) => v,
+            _ => {
+                crate::kprintln!(
+                    "ping: payload must be 8..={} bytes",
+                    crate::net::IPV4_MAX_PAYLOAD
+                );
+                return;
+            }
+        },
     };
     if !crate::net::present() {
         crate::kprintln!("ping: networking disabled (no e1000 NIC)");
@@ -1986,14 +2028,15 @@ fn ping_cmd(arg: &str) {
     let mut buf = [0u8; 16];
     let n = crate::net::ip_to_string(ip, &mut buf);
     let host = core::str::from_utf8(&buf[..n]).unwrap_or("?");
-    crate::kprintln!("PING {}: 32 data bytes", host);
+    crate::kprintln!("PING {}: {} data bytes", host, payload);
     let mut received = 0u32;
     for seq in 1..=3u16 {
-        match crate::net::ping_echo(ip, seq, 1000) {
+        match crate::net::ping_echo_sized(ip, seq, 1000, payload) {
             Ok(ms) => {
                 received += 1;
                 crate::kprintln!(
-                    "32 bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                    "{} bytes from {}: icmp_seq={} ttl=64 time={} ms",
+                    payload,
                     host,
                     seq,
                     ms
