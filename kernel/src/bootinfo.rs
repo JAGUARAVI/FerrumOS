@@ -1,5 +1,5 @@
 //! Boot ABI structures shared with the BIOS and UEFI loaders.
-//! See docs/BOOT_ABI.md.
+//! See docs/ARCHITECTURE.md.
 
 pub const BOOT_MAGIC: u64 = 0x534F_4D55_5252_4546; // "FERRUMOS"
 

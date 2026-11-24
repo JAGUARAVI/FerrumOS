@@ -1,305 +1,400 @@
-# Building FerrumOS
+# Building, running and testing FerrumOS
 
-## TL;DR
+FerrumOS builds from source with a Rust toolchain, a small set of host
+utilities, and no root privileges, network access or cross-compiler beyond the
+Rust targets. `make` produces userland, an embedded initrd, the kernel, two
+boot loaders, a FAT32 ESP and two 512 MiB sparse hybrid disk images. QEMU is
+the test bench; the tree contains no physical-machine test gate.
 
-```sh
-git clone <this tree> ferrumos && cd ferrumos   # or just cd into it
-make                                            # everything
-make run                                        # BIOS, QEMU
-make run-uefi                                   # UEFI, QEMU + OVMF
-make test                                       # both serial suites + harness selftest
-```
+Status vocabulary: **Implemented** (code plus test gate), **Bounded** (works
+within stated limits), **Partial**, **Not implemented**.
 
-`make` needs no root, no network and no cross-compiler beyond the Rust target.
-It writes only inside the source tree (`build/`, `boot/uefi/obj/`,
-`kernel/target/`).
-
-## Prerequisites
-
-| Tool | Why | Debian/Ubuntu | Arch |
-|------|-----|---------------|------|
-| `rustc` + `cargo` (rustup recommended) | kernel and userland | `rustup` | `rustup` |
-| Rust target `x86_64-unknown-none` | kernel | `rustup target add x86_64-unknown-none` | same |
-| Rust target `x86_64-unknown-linux-gnu` | userland (freestanding, no libc linked) | usually installed with the toolchain | same |
-| `gcc` + `ld` + `objcopy` (binutils) | BIOS stage1/stage2 (32-bit) | `build-essential binutils` | `base-devel binutils` |
-| `clang` | UEFI loader | `clang` | `clang` |
-| `lld-link` (LLVM linker) | UEFI PE32+ link | `lld` (package `lld`/`lld-XX`) | `lld` |
-| `llvm-objcopy` | trampoline blob extraction | `llvm` / `llvm-XX` | `llvm` |
-| `qemu-system-x86_64` | run and test | `qemu-system-x86` | `qemu-system-x86` |
-| `mtools` (`mcopy`, `mmd`, `mdir`) | FAT32 ESP | `mtools` | `mtools` |
-| `dosfstools` (`mkfs.vfat`) | FAT32 ESP | `dosfstools` | `dosfstools` |
-| `make`, `python3` (3.9+) | build + harness | `make python3` | `make python` |
-| OVMF 4 MiB firmware (optional, for UEFI) | `run-uefi`, `test-uefi` | `ovmf` | `edk2-ovmf` |
-
-Notes:
-
-* **Rust nightly is not required.** The kernel and userland build on stable
-  (verified with rustc 1.94.0). No `#![feature]` attributes are used.
-* **No crates.** `kernel/Cargo.toml` has no dependencies, so `make` works
-  offline after the toolchain and target are installed.
-* **No cross gcc.** The userland is built with the host `rustc` for
-  `x86_64-unknown-linux-gnu`, but nothing from the host libc is linked
-  (`-nostdlib`, `-no-pie`, a custom linker script, and `validate.sh` rejects a
-  `PT_INTERP` or `DT_NEEDED`).
-* **`lld-link` naming.** Some distributions ship it as `lld-link-18` etc. Put
-  the unversioned name on `PATH` or run
-  `CC=clang LD=lld-link-18 OBJCOPY=llvm-objcopy-18 make uefi`.
-* **`--enable-kvm`** requires read/write access to `/dev/kvm`. The Makefile
-  only uses KVM when that is true; otherwise it falls back to TCG (`-cpu max`)
-  and says so.
-
-Check what you have:
+## Quick start
 
 ```sh
-rustc --version && cargo --version
-rustup target list --installed        # want x86_64-unknown-none
-gcc --version | head -1
-clang --version | head -1
-lld-link --version
-qemu-system-x86_64 --version | head -1
-mkfs.vfat --help | head -1
-mcopy --version | head -1
-ls /usr/share/edk2/x64/               # OVMF_CODE.4m.fd, OVMF_VARS.4m.fd
+export PATH=$HOME/.cargo/bin:$PATH
+make                 # userland, initrd, kernel, loaders, ESP, disk images
+make run             # BIOS image in QEMU (KVM when /dev/kvm is usable)
+make run-uefi        # UEFI image in QEMU with OVMF
+make test            # harness selftest + BIOS + UEFI serial suites
+make verify          # static image-layout checks, no boot
 ```
 
-## Exact build commands
+`make` writes only inside the tree (`build/`, `boot/uefi/obj/`,
+`kernel/target/`); generated images are not tracked by git.
 
-Each step can be run alone; `make` chains them.
+## Host prerequisites
 
-```sh
-# 1. userland: rustc each user/programs/*.rs -> build/user/*.elf, then validate
-./user/build.sh
+| Tool | Used for | Notes |
+|---|---|---|
+| `rustc` + `cargo` | kernel and freestanding userland | Stable Rust, edition 2021. No nightly features and no crates.io dependency are used by the kernel. |
+| Rust targets | kernel and userland | `x86_64-unknown-none` for the kernel; host `x86_64-unknown-linux-gnu` for freestanding userland linked `-nostdlib`, `-no-pie`, with `user/user.ld`. |
+| `gcc` able to assemble 32-bit code, `ld`, `objcopy` | BIOS stage1/stage2 | `tools/build_boot.sh` uses `gcc -m32` and `ld -m elf_i386`; no 32-bit libc is linked. |
+| `clang`, `lld-link`, `llvm-objcopy` | UEFI loader | Freestanding PE32+ `boot/uefi/BOOTX64.EFI`; no EDK2 or gnu-efi. |
+| `qemu-system-x86_64` | run and test | `make run` uses KVM only when `/dev/kvm` is readable and writable, otherwise TCG with `-cpu max`. |
+| `mtools`, `dosfstools` (`mkfs.vfat`) | FAT32 ESP | `mkfs.vfat` is normally in `/usr/sbin`; keep that directory on `PATH`. |
+| `python3` (3.9 or newer) | initrd/disk images and test harness | Standard library only for the core harness. |
+| OVMF 4 MiB (`OVMF_CODE.4m.fd`, `OVMF_VARS.4m.fd`) | `run-uefi`, `test-uefi` | Expected under `/usr/share/edk2/x64/`; override `OVMF_CODE`/`OVMF_VARS`. |
+| Host `gcc` with static libc (and dynamic libc for `make test-linux`) | Linux-ABI probes | Probes are compiled on the host and injected into a temporary FFS2 image. |
+| `curl` | TCP server test (optional) | The test falls back to a raw socket GET when `curl` is absent. |
 
-# 2. initrd: pack build/user/*.elf + /etc/motd + /etc/version
-python3 tools/mkinitrd.py -o build/initrd.img
+The vendored Boa engine and rustls transport are built from
+`third_party/boa/vendor` and `third_party/tls/vendor` with `cargo --offline`;
+those directories are part of the tree. `CC`, `LD` and `OBJCOPY` select the
+UEFI tool names (for example `make uefi LD=lld-link-18`). The tree uses stable
+Rust features; no `#![feature]` attributes are present. The kernel has one
+in-tree path dependency (`kernel/ffs2_core`, a wrapper around
+`ffs2/core/src`), not a crates.io dependency.
 
-# 3. kernel: cargo (target/linker come from kernel/.cargo/config.toml), then
-#    flatten the ELF to the binary the loaders expect
-(cd kernel && cargo build --release)
-objcopy -O binary kernel/target/x86_64-unknown-none/release/ferrum-kernel build/kernel.bin
+Evidence: `Makefile`, `kernel/Cargo.toml`, `kernel/.cargo/config.toml`,
+`user/build.sh`, `tools/build_boot.sh`, `tools/build_uefi.sh`,
+`third_party/boa/build.sh`, `third_party/tls/build.sh`.
 
-# 4. BIOS loaders
-./tools/build_boot.sh
+## Build pipeline
 
-# 5. UEFI loader (clang + lld-link, no EDK2)
-bash tools/build_uefi.sh
+`make` runs these steps in order; each step is also a target.
 
-# 6. 64 MiB FAT32 ESP with EFI/BOOT/BOOTX64.EFI and kernel.bin
-truncate -s 64M build/efi-fat.img
-mkfs.vfat -F 32 -n FERRUMESP build/efi-fat.img
-mmd  -i build/efi-fat.img ::/EFI
-mmd  -i build/efi-fat.img ::/EFI/BOOT
-mcopy -i build/efi-fat.img boot/uefi/BOOTX64.EFI ::/EFI/BOOT/BOOTX64.EFI
-mcopy -i build/efi-fat.img build/kernel.bin      ::/kernel.bin
+| Step | Command | Output |
+|---|---|---|
+| 1 | `./user/build.sh` (after Boa and TLS staging) | `build/user/*.elf`; each ELF is validated as static ET_EXEC at `USER_BASE + 4 MiB`, no interpreter and at most 1 MiB. |
+| 2 | `python3 tools/mkinitrd.py -o build/initrd.img` | Deterministic FINITRD2/LZ4 initrd, embedded in the kernel with `include_bytes!`. |
+| 3 | `cargo build --release` + `objcopy -O binary` | `build/kernel.bin`, linked at physical `0x01000000` (16 MiB) with a 64 MiB image+stack growth bound. |
+| 4 | `./tools/build_boot.sh` | `build/stage1.bin` (512-byte MBR) and `build/stage2.bin` (64 sectors). |
+| 5 | `bash tools/build_uefi.sh` | `boot/uefi/BOOTX64.EFI`. |
+| 6 | `mkfs.vfat`, `mmd`, `mcopy` | `build/efi-fat.img`, 64 MiB FAT32 with `/EFI/BOOT/BOOTX64.EFI` and `/kernel.bin`. |
+| 7 | `python3 tools/mkdisk.py` then `tests/net/fix_layout.py` | `build/ferrum-bios.img` and `build/ferrum-uefi.img`. |
 
-# 7. hybrid disk images (MBR + kernel + ESP)
-python3 tools/mkdisk.py --stage1 build/stage1.bin --stage2 build/stage2.bin \
-    --kernel build/kernel.bin --efi build/efi-fat.img \
-    --out build/ferrum-bios.img --size-mb 128
-```
+`build/ffs2.img` is a separate 384 MiB FerrumFS2 image created by
+`tools/mkffs2.py` with `/bin/js` injected; both hybrid images carry it as MBR
+partition type `0x99` at LBA 135168. `build/initrd.img` and
+`compat/artifacts/linux-hello` are compiled into the kernel, so both must
+exist before the kernel cargo build. The Makefile builds them; deleting them
+by hand breaks the kernel target.
 
-`make` does the same with change tracking: it only rebuilds a step when its
-sources are newer than its output. `make -n` prints the commands without
-running them.
+Evidence: `Makefile` targets `$(USER_STAMP)`, `$(INITRD)`, `$(KERNEL_BIN)`,
+`$(BOOT_STAMP)`, `$(UEFI_LOADER)`, `$(ESP_IMG)`, `$(BIOS_IMG)`,
+`$(FFS2_IMG)`; `user/validate.sh`; `kernel/linker.ld`.
 
-## Targets
+## Top-level targets
 
-| Target | Does |
-|--------|------|
-| `make` / `make all` | full build, prints both image paths |
-| `make image` | just the two disk images |
-| `make kernel` | initrd + cargo + objcopy |
-| `make bios` | stage1/stage2 only |
-| `make uefi` | `BOOTX64.EFI` only |
-| `make esp` | the 64 MiB FAT32 ESP |
-| `make run` | boot `ferrum-bios.img` in QEMU (KVM if `/dev/kvm` is writable) |
-| `make run-uefi` | boot `ferrum-uefi.img` with OVMF pflash |
-| `make test` | mock-guest selftest, then BIOS and UEFI serial suites (the GUI tests are separate: `test-gui`, `test-gui-uefi`) |
-| `make test-bios` / `make test-uefi` | one suite; logs in `build/` |
-| `make test-selftest` | harness only, no QEMU, no image |
-| `make verify` | static check of MBR, partition, kernel placement, ESP entries |
-| `make screenshot` | boot, run `uname`, save `build/screenshot.ppm/.png` |
-| `make gui` | boot, run `gui`, sleep 3 s, save `build/gui.ppm` (and `.png`) |
-| `make test-gui` | desktop end-to-end test, BIOS (`user/gui/test_gui.py`); needs a VGA device, KVM if available |
-| `make test-gui-uefi` | the same test on UEFI at 1280x800; needs OVMF |
-| `make clean` | remove generated binaries and images (keeps logs) |
-| `make distclean` | also remove `kernel/target/` and `build/` |
-| `make help` | target list |
+| Target | Builds or does |
+|---|---|
+| `make` / `make all` | Full build and prints both image paths. |
+| `make image` | Both 512 MiB hybrid images plus the FFS2 image. |
+| `make kernel` | initrd + kernel ELF + flat `build/kernel.bin`. |
+| `make bios` | stage1 and stage2 only. |
+| `make uefi` | `BOOTX64.EFI` only. |
+| `make esp` | 64 MiB FAT32 ESP with the loader and kernel. |
+| `make ffs2-image` / `make fs` | FerrumFS2 image; `fs` runs the host checker. |
+| `make ffs2-inspect` / `make hostfs` | Host `ffs2-read`/`fsck.ffs2` inspection, or the host FFS2 `--put/--get/--ls/--check` tool. |
+| `make run` / `make run-uefi` | Boot the BIOS or UEFI image in QEMU. |
+| `make test` / `test-bios` / `test-uefi` | Harness selftest plus both firmware suites, or one suite. |
+| `make verify` | Static MBR, partition, kernel-placement and ESP checks for both images. |
+| `make clean` / `make distclean` | Remove generated binaries and images; `distclean` also removes `kernel/target/` and `build/`. |
 
-`make test` deliberately does **not** include the desktop tests: they need a
-graphical device (and OVMF for the UEFI variant) and take longer, so they are
-opt-in via `make test-gui` / `make test-gui-uefi`. Both write screenshots to
-`build/gui-0N-<step>-{bios,uefi}.png`.
+Subsystem tests are separate targets (`test-net`, `test-fs`, `test-linux`,
+`test-browser`, `test-desktop`, `test-usb`, `test-smp`, `test-ffs2`, ...).
+`make test` deliberately does not run them; see the test matrix below.
 
-Overridable variables: `QEMU=/path/to/qemu-system-x86_64`, `DISK_MB=…`,
-`ESP_MB=…`. For the UEFI loader, `CC`, `LD`, `OBJCOPY` select the LLVM tools.
+Overridable variables: `QEMU`, `DISK_MB`, `ESP_MB`, `FS_MB`, `TEST_TMPDIR`,
+`QEMU_SLOTS`, `QEMU_SLOT_DIR`, `OVMF_CODE`, `OVMF_VARS`. Keep `ESP_MB=64`
+unless the image size and partition placement are reviewed together.
+
+Evidence: `Makefile` (`help`, `clean`, `distclean`, `verify`, `screenshot`).
 
 ## Image layout
 
-Both output images are **512 MiB sparse hybrid disks with the same content**;
-the only difference is which firmware entry point you use.
+`tools/mkdisk.py` writes a hybrid MBR image; both output images have identical
+payloads and differ only in the firmware entry point used.
 
-| LBA | Bytes | Content |
-|-----|-------|---------|
-| 0 | 512 | stage1 MBR: boot code, ESP entry (type `0xEF`, bootable) and FFS2 entry (type `0x99`), `0x55AA` |
-| 1..64 | 32 KiB | stage2 (loaded to `0x8000`); kernel header patched at file offset `0x1F00` |
-| 128.. | ≤ 64 MiB | kernel flat binary (loaded to `0x1000000`, 16 MiB) |
-| 4096.. | 64 MiB | FAT32 ESP: `/EFI/BOOT/BOOTX64.EFI`, `/kernel.bin` (moved by `fix_layout.py` when the kernel grows) |
-| 135168.. | 384 MiB | FFS2 data partition (label `FERRUM`, 98,304 × 4 KiB blocks) |
+| LBA | Size | Content |
+|---|---|---|
+| 0 | 512 B | stage1 MBR: boot code, ESP entry (type `0xEF`, bootable), FFS2 entry (type `0x99`), `0x55AA`, disk signature `FERR`. |
+| 1..64 | 32 KiB | stage2, loaded to `0x0000:0x8000`; kernel header at file offset `0x1F00` (linear `0x9F00`). |
+| 2048..135167 | 65 MiB | FAT32 ESP partition extent; the filesystem image itself is 64 MiB and holds `/EFI/BOOT/BOOTX64.EFI` and `/kernel.bin`. |
+| 135168..921599 | 384 MiB | FerrumFS2 data partition, label `FERRUM`, 98,304 × 4096-byte blocks. |
+| 921600.. | kernel | Flat kernel binary when relocation is required, loaded to physical `0x01000000` (16 MiB). |
 
-The ESP is discovered from the MBR (currently LBA 4096), so use
-`mdir -i image@@2097152 ::/` and `mount -o loop,offset=2097152` for this image;
-`tools/verify_image.sh` discovers the actual LBA. Because the same ESP is
-inside both images, a single USB stick boots BIOS and UEFI machines.
+The image is 512 MiB; FFS2 starts at LBA 135168 (66 MiB) and the nominal ESP
+at 2048, leaving only 960 KiB between LBA 128 and 2048.
+`tests/net/fix_layout.py` chooses the real layout:
 
-`make verify` checks all of the above without booting both images (MBR
-signature, discovered ESP/FFS2 extents, `KERN` header, load address,
-kernel sector count/non-overlap
-and bytes, FAT32 signature, `/EFI`, `BOOTX64.EFI`, `/kernel.bin`).
+1. If the kernel plus header fits before LBA 2048, the ESP stays at 2048 and
+   the kernel starts at LBA 128.
+2. Otherwise the ESP moves to the next 1 MiB boundary, if the full ESP still
+   fits before the FFS2 partition.
+3. Otherwise the ESP stays at LBA 2048 and the kernel is relocated after the
+   last partition, with the stage2 header LBA patched to match. A kernel
+   larger than the 960 KiB gap uses this path; `make verify` reports the exact
+   LBA for the image being checked.
 
-## Customising
+The BIOS loader follows the stage2 header. The UEFI loader ignores the disk
+partition and reads `/kernel.bin` from the ESP into the 64 MiB reservation at
+16 MiB. The ESP is found from the MBR entry, not a hard-coded LBA; for a manual
+mount use `mdir -i image@@<esp_lba*512> ::/` or the equivalent loop offset.
+`make verify` reads the real table and checks the MBR signature, ESP/FFS2
+extents, the `KERN` header, load address, kernel bytes at the declared LBA,
+FAT32 signature, `/EFI`, `/EFI/BOOT/BOOTX64.EFI` and `/kernel.bin`.
 
-| Want | Do |
-|------|----|
-| different image size | `make DISK_MB=256`, `make ESP_MB=128` |
-| another QEMU binary | `make run QEMU=/usr/local/bin/qemu-system-x86_64` |
-| more/fewer user programs | add/remove `user/programs/<name>.rs`, rebuild; `mkinitrd` picks up every `*.elf` |
-| edit the message of the day | `python3 tools/mkinitrd.py --motd my-motd.txt` (or `write /etc/motd …` at the shell, in-memory only) |
-| different console font | replace the PSF source and regenerate: `python3 tools/font2rs.py <font.psfu> kernel/src/font.rs` (see the licence note in `LICENSE`) |
-| different OVMF firmware | override `OVMF_CODE`/`OVMF_VARS` in the Makefile or edit `tools/test_qemu.py` |
-| boot without a graphical window | `qemu-system-x86_64 … -display none -serial stdio` (drop `-serial stdio` if you want no console) |
+The images are sparse: zero runs are holes, so only metadata and real payload
+bytes occupy disk. The layout is MBR only: no GPT boot table, bootloader
+configuration file, NVRAM entry or Secure Boot signature.
+
+Evidence: `tools/mkdisk.py`, `tests/net/fix_layout.py`,
+`tools/verify_image.sh`, `boot/stage2.S`, `boot/uefi/loader.c`.
+
+## Running in QEMU
+
+```sh
+make run          # BIOS: q35, 1 GiB, e1000, virtio-tablet, IDE disk
+make run-uefi     # UEFI: same plus OVMF code/vars pflash
+```
+
+`make run` passes `-enable-kvm -cpu host` only when `/dev/kvm` exists and is
+readable/writable; otherwise it prints the TCG notice and uses `-cpu max`.
+`make run-uefi` copies the OVMF vars template to
+`build/OVMF_VARS.run.fd` on every run, so the system vars image is never
+written and Secure Boot remains off.
+
+Both commands attach `-serial stdio` and `-no-reboot`; the kernel console is
+available on the graphical window and on COM1 (115200 8N1). A NIC is optional:
+without one the boot log and `net` report that networking is disabled instead
+of failing the boot. The `virtio-tablet-pci` device supplies absolute pointer
+input for the graphical desktop.
+
+The serial test harness builds its own QEMU command line. It uses `-M q35`,
+`-cpu max` (TCG, even if KVM is available), 1024 MiB, one vCPU,
+`-display none`, a Unix-socket serial port and a Unix-socket QEMU monitor.
+UEFI mode adds the OVMF code/vars pflash drives. There is no KVM dependency in
+`make test`.
+
+Evidence: `Makefile` targets `run` and `run-uefi`;
+`tools/test_qemu.py` `QemuSession.build_cmdline`.
+
+## Test harness
+
+`tools/test_qemu.py` boots one image, waits for the shell prompt, sends each
+command, waits for the next prompt, checks every attached `expect:` regex,
+scans the transcript for panic markers, and finally asks the QEMU monitor for
+a framebuffer screendump when the guest is still alive.
+
+| Cases-file line | Meaning |
+|---|---|
+| `command` | Send the text plus CRLF and wait for the prompt. |
+| `expect:<regex>` | Attach a Python `re` pattern (MULTILINE) to the preceding command; all attached patterns must match. |
+| `send:<text>` | Send raw text plus CRLF without waiting for a prompt. |
+| `sleep:<seconds>` | Pause without sending anything. |
+
+Blank lines and `#` comments are ignored. The default prompt is
+`(?m)^ferrum:.*[#$>] ?$`. The harness strips ANSI/VT escapes and normalises
+CRLF before matching. Panic detection is deliberately narrow: uppercase
+`PANIC`, uppercase `EXCEPTION`, or case-insensitive `triple fault`; the
+lowercase phrase `panic handler: ok` does not fail a test.
+
+`tests/cases.txt` currently has **36 command cases per firmware**: shell
+basics, userland programs, VFS/initrd reads, kernel self-tests, native
+identity/coreutils tools, mount/disk reporting, network interface status,
+and a final `shutdown`. Thirty-five cases carry an `expect:` assertion; the
+final `shutdown` intentionally has none and may close the console. A missing
+prompt, a failed `expect:`, or a panic marker fails the run; the transcript
+and the last framebuffer image are saved for diagnosis.
+
+Options worth knowing:
+
+| Option | Effect |
+|---|---|
+| `--image PATH`, `--mode bios/uefi`, `--commands FILE` | Image, firmware path and cases file (keep `shutdown` last in a focused file). |
+| `--timeout`, `--boot-timeout`, `--memory` | Per-command timeout (120 s default, 300 on `test-bios`), boot timeout (300 on `test-uefi`), guest RAM (1024 MiB). |
+| `--log`, `--serial-log`, `--screenshot` | Transcript files and validated P6 PPM screendump. |
+| `--keep`, `--selftest` | Preserve the temporary workdir; run the mock-guest harness test with no QEMU or image. |
+
+`make test-selftest` is the harness test alone. It exercises ANSI/CRLF
+handling, the prompt regex, panic detection, the cases parser, a mock boot
+transcript and mock screendump validation, and is the first step of
+`make test`.
+
+The screendump validator requires a binary P6 PPM with plausible dimensions,
+the exact expected raster length, at least one non-black pixel and pixel
+variation; an all-black or non-P6 image fails. A warning that no screenshot
+was captured is normal when the final `shutdown` powers the guest off before
+the dump.
+
+**Bounded:** the serial console is polled and echo-based. Under TCG, burst
+input can be lost, so suite commands are sent one at a time with prompt
+synchronisation, not as a pasted script.
+
+Evidence: `tools/test_qemu.py`, `tests/cases.txt`, `Makefile` targets
+`test`, `test-bios`, `test-uefi`, `test-selftest`.
+
+## Test matrix beyond `make test`
+
+`make test` covers only the boot/shell/userland firmware regression. Run the
+matching subsystem target for a change in that area:
+
+| Area | Representative targets |
+|---|---|
+| Filesystems and storage | `test-fs`, `test-ffs2`, `test-ffs2-rw`, `test-ffs2-snap`, `test-largefile`, `test-4kn`, `test-fs-ahci` |
+| Networking | `test-net`, `test-net-e1000e`, `test-virtio-net`, `test-net-sockets`, `test-tcp-server`, `test-tcp-m4`, `test-ipv6` |
+| Linux ABI and processes | `test-linux`, `test-threads`, `test-exec`, `test-native-linux`, `test-ptyjob`, `test-shelljobs` |
+| Native ABI and shell | `test-nativeapi`, `test-nativeabi`, `test-nativepty`, `test-shell`, `test-shell-edit`, `test-security` |
+| Browser and JS | `test-browser`, `test-browser-tls`, `test-browser-http2`, `test-browser-native`, `test-browser-img`, `test-nativejs`, `test-dom` |
+| Graphics, desktop, audio | `test-drm`, `test-gpu`, `test-wayland`, `test-wayland-native`, `test-desktop`, `test-gtk`, `test-gui`, `test-audio`, `test-vulkan` |
+| Devices and SMP | `test-usb`, `test-usb-storage`, `test-usb-hub`, `test-usb3`, `test-irq`, `test-smp`, `test-pmm` |
+| Services and packaging | `test-dbus`, `test-svcd`, `test-pkg` |
+
+Many of these compile a static glibc probe on the host, inject it into a copy
+of `build/ffs2.img`, assemble a scratch disk image and boot QEMU. They need
+`make`, `make hostfs`, a host `gcc` with static libc and the QEMU binary; they
+do not modify the boot image in `build/`. `make test-linux` additionally needs
+a dynamic glibc and the host `ld-linux-x86-64.so.2`/`libc.so.6` staged into a
+temporary image. `make test-browser` needs Pillow (`PIL`) and `nc`; GTK and
+Firefox targets need their own host inputs.
+
+Evidence: `Makefile` target recipes; per-suite scripts under `tests/`.
+
+## Test performance and parallel work
+
+All tests boot a complete guest. On a host without `/dev/kvm` these are TCG
+guests and the wall-clock cost is dominated by emulation, not by the
+assertions.
+
+* **Bounded QEMU admission.** `tools/qemu-slots/qemu-system-x86_64` is placed
+  first on `PATH` by the Makefile. It admits at most `QEMU_SLOTS` guests
+  (default `min(4, nproc)`); every test still runs, only overlap changes.
+  `QEMU_SLOTS=2` lowers concurrency, `QEMU_NO_SLOT=1` bypasses the gate, and
+  locks live under `QEMU_SLOT_DIR` (default `/tmp/ferrum-qemu-slots`).
+* **Larger TCG translation cache.** When no accelerator was selected, the
+  launcher adds `-accel tcg,tb-size=256`; `QEMU_NO_ACCEL=1` disables it. It
+  never changes the guest CPU model, SMP count or kernel.
+* **Test workdirs on tmpfs.** `TEST_TMPDIR ?= /dev/shm` is exported as
+  `TMPDIR`, and harnesses use `tempfile.mkdtemp`, so 384–512 MiB disposable
+  images do not fill the root filesystem. Override on a small-memory host with
+  `make TEST_TMPDIR=/tmp test-linux`.
+* **Seeded worktrees.** `tools/worktree-seed.sh /tmp/ferrum-<stream>` copies
+  `build/boa`, `build/tls`, `build/diskbin`, `ffs2/target` and `hostfs/target`
+  into a fresh worktree, avoiding a multi-minute vendored-engine rebuild.
+  `--images` also copies base images and is safe only when the tree does not
+  change the kernel, loaders or userland.
+
+A focused test is cheaper than a full suite, for example
+`python3 tests/net/net_test.py --image build/ferrum-bios.img --mode bios`
+after `make` and `make hostfs`. Use `--keep` with `test_qemu.py` to retain raw
+sockets, transcript and screendump after a failure. Boot-once/snapshot-restore,
+probe batching and virtio-console test control are **not implemented**, so each
+suite pays its own boot.
+
+Evidence: `Makefile` top (`TEST_TMPDIR`, `QEMU_SLOT_DIR`, `PATH`),
+`tools/qemu-slots/qemu-system-x86_64`, `tools/worktree-seed.sh`.
+
+## Writing the image to hardware
+
+The image is a raw 512 MiB disk with an MBR; one stick boots both BIOS and UEFI
+machines because both paths read the same ESP.
+
+```sh
+lsblk -o NAME,SIZE,TYPE,TRAN,MODEL    # find the whole stick, e.g. /dev/sdb
+sudo dd if=build/ferrum-bios.img of=/dev/sdX bs=4M status=progress conv=fsync
+sync
+sudo cmp -n 536870912 build/ferrum-bios.img /dev/sdX && echo "image matches"
+sudo eject /dev/sdX
+```
+
+Write the whole device, never a partition such as `/dev/sdb1`, and unmount it
+first. `dd` is irreversible and asks no confirmation. Either image works for
+both firmware types; `conv=fsync` prevents returning before the stick cache is
+flushed. `cmp` only reads and compares the first 512 MiB (the image size); a
+larger stick keeps its extra space untouched.
+
+A UEFI-only stick is also possible: format one FAT32 partition, copy
+`boot/uefi/BOOTX64.EFI` to `/EFI/BOOT/BOOTX64.EFI` and `build/kernel.bin` to
+the root. That stick has no MBR boot code and will not boot the BIOS path;
+replacing only `kernel.bin` is the quickest kernel update for it.
+
+Evidence: `tools/mkdisk.py` (512 MiB, MBR), `Makefile` (`DISK_MB=512`),
+`README.md` USB instructions, `boot/uefi/loader.c` (`\kernel.bin` path).
+
+## Firmware and hardware constraints
+
+Physical-hardware boot is **not verified by a test gate in this tree**. The
+loaders use only firmware services, but the first boot on a real machine
+should be treated as an experiment, not as a supported configuration.
+
+* **Secure Boot must be off.** The loaders and images are unsigned; enforced
+  Secure Boot rejects `BOOTX64.EFI`. There is no signing infrastructure.
+* **BIOS path:** firmware must provide INT 13h extensions for the stage1 LBA
+  reads, E820 and VBE for a linear framebuffer. Without VBE the console falls
+  back to 80×25 VGA text and the desktop cannot start.
+* **UEFI path:** 64-bit UEFI with GOP and `ExitBootServices`. The loader takes
+  a usable 32-bpp GOP mode, otherwise tries 1024×768, 1280×800 and 800×600.
+  Without GOP the text console runs but the desktop does not.
+* **Boot order:** select the `UEFI: <stick>` entry on modern machines; the
+  legacy/CSM entry uses the MBR path if the firmware offers it.
+* **Serial fallback:** COM1 at 115200 8N1 carries the full console and accepts
+  input, which is the recovery path when the panel or keyboard is unusable.
+* **Input:** the kernel has PS/2 keyboard/mouse and xHCI boot-HID keyboard,
+  mouse and tablet support (including behind USB 2.0 hubs). Laptop touchpads
+  are commonly I²C HID and **not supported**; use an external USB mouse or a
+  PS/2 device. No I²C HID, EHCI/UHCI, SuperSpeed hub or UAS support.
+* **Storage:** `/disk` auto-mounts FerrumFS2 from the block layer (legacy ATA,
+  AHCI, NVMe or enumerated USB mass storage). The boot stick is not treated
+  specially: `/disk` is whichever FFS2 volume the block layer finds.
+* **Network:** the polled e1000 driver matches the Intel 8254x/82574L/I21x
+  device IDs in `kernel/src/pci.rs`; modern virtio-net is the fallback. There
+  is no WiFi, Realtek Ethernet or VLAN support.
+* **Power and display:** `shutdown` uses ACPI S5 when a usable `_S5` package
+  exists; `reboot` tries the FADT reset register, port `0xCF9`, the keyboard
+  controller, then a triple fault. After boot there is no modesetting or GPU
+  acceleration and no hardware cursor; the console paints the firmware
+  framebuffer.
+
+Expected BIOS diagnostics start with `FerrumOS BIOS loader`, an `e820:`
+count, `kernel: loaded`, optionally `vbe: linear framebuffer @ 0x...` or
+`vbe: VGA text fallback`, then `entering long mode`. The UEFI loader prints
+`FERRUM-UEFI:` diagnostics for the kernel window, memory map, GOP, RSDP and
+trampoline. Kernel boot failure markers (`KERNEL PANIC`, exception dumps) and
+the loader's own fatal messages are the first things to capture.
+
+If the machine does not boot: check Secure Boot, try a cold boot and another
+port, and attach a serial console. A "no bootable device" message usually
+means the ESP was booted without the MBR or the wrong firmware entry was
+chosen. A black screen with no serial text points at the loader or firmware
+mode, not at the shell.
+
+Evidence: `boot/stage1.S`, `boot/stage2.S`, `boot/uefi/loader.c`,
+`kernel/src/pci.rs` (`find_e1000`, `is_e1000`), `kernel/src/usb*.rs`,
+`kernel/src/acpi.rs`, `kernel/src/console.rs`.
 
 ## Troubleshooting
 
-### Rust
+| Symptom | Cause and fix |
+|---|---|
+| `can't find crate for 'core'` | Missing `x86_64-unknown-none`; run `rustup target add x86_64-unknown-none`. |
+| `lld-link: not found` | Install LLVM lld; if versioned, pass `LD=lld-link-18`. |
+| OVMF code firmware not found | Install `ovmf`/`edk2-ovmf` or set `OVMF_CODE`/`OVMF_VARS` to the installed 4 MiB files. |
+| `Could not access KVM kernel module` | `/dev/kvm` is not accessible; `make run` falls back to TCG automatically. Add the user to the `kvm` group for KVM. |
+| `make test` reports `boot prompt not seen` | Read `build/test-bios.log`; it contains the raw loader/kernel output and the failure screenshot. |
+| Empty or unbootable ESP | Check `mtools` and `mkfs.vfat` are installed; rebuild with `make esp`. |
+| Kernel too large | `tools/mkdisk.py` and the UEFI loader reject a kernel above the 64 MiB reservation; the BIOS stage2 also enforces the 16..80 MiB window. |
+| Stale disk image after a layout/format change | Delete `build/ferrum-bios.img`, `build/ferrum-uefi.img` and `build/ffs2.img`; the Makefile does not track `tools/mkdisk.py` or `tests/net/fix_layout.py` as image prerequisites. |
+| Boa proc-macro load error | Rerun `third_party/boa/build.sh`, then `make`. |
+| Out of space in test workdirs | Point `TEST_TMPDIR` at a larger filesystem; 384–512 MiB images are copied per harness. |
+| Desktop black / no framebuffer | The GUI needs a linear framebuffer (`-vga std` on the BIOS QEMU path); `-display none` without a VGA device is not enough. |
 
-**`error[E0463]: can't find crate for 'core'` (kernel build)**
-The bare-metal target is missing: `rustup target add x86_64-unknown-none`.
+**Not a supported configuration:** running the build on a host without the
+required 32-bit assembler support, without `mtools`/`dosfstools`, or with an
+incomplete vendored-crate tree. These fail during the build or produce an
+empty ESP, not at runtime.
 
-**`error: failed to run custom build command` / linker not found**
-The kernel uses `ld` via `kernel/.cargo/config.toml`. Install `binutils`. If you
-use a non-standard toolchain, pass `RUSTFLAGS` carefully — the file already
-sets `relocation-model=static` and `code-model=kernel`.
+Evidence: `Makefile`, `tools/mkdisk.py`, `boot/uefi/loader.c`,
+`boot/stage2.S`, `tools/build_uefi.sh`, `third_party/boa/build.sh`.
 
-**`undefined symbol: user_main` when building userland**
-A program in `user/programs/` does not define
-`#[no_mangle] pub extern "C" fn user_main(...)`. Every file there is compiled;
-remove the incomplete one or add the entry point.
+## Disk use and cleanup
 
-**User ELF validation fails** (`! entry point is …, expected 0x10000400000`)
-`user/user.ld` must link at `USER_BASE + 4 MiB`; a stray linker argument or a
-modified script moves it. Re-run `./user/build.sh` and read the message — it
-names the mismatched field.
-
-### UEFI
-
-**`OVMF code firmware not found: /usr/share/edk2/x64/OVMF_CODE.4m.fd`**
-Install `ovmf` (Debian/Ubuntu) or `edk2-ovmf` (Arch). On some distributions
-the files are under `/usr/share/OVMF/` (`OVMF_CODE.fd`, `OVMF_VARS.fd`, the
-2 MiB variants). Point the Makefile at them:
-
-```sh
-make run-uefi OVMF_CODE=/usr/share/OVMF/OVMF_CODE.fd \
-              OVMF_VARS=/usr/share/OVMF/OVMF_VARS.fd
-```
-
-or edit the variables at the top of the Makefile. Firmware must be the 4 MiB
-build for the pflash drive layout used here; the 2 MiB files work too but the
-variable store is smaller.
-
-**`lld-link: not found`**
-Install `lld`; if the binary is versioned (`lld-link-18`), use
-`make uefi LD=lld-link-18`.
-
-**The loader prints `FERRUM-UEFI: FATAL: …`**
-That is the loader refusing the handoff and halting deliberately — see
-`boot/uefi/README.md`. Common causes: `/kernel.bin` missing from the ESP (copy
-it again), a kernel larger than 8 MiB, or `ExitBootServices` never accepting a
-memory-map key (rare, firmware-specific).
-
-**UEFI falls through to PXE / the firmware shell**
-`/EFI/BOOT/BOOTX64.EFI` is not on the ESP or the ESP is not FAT. Check with
-`mdir -i build/efi-fat.img ::/EFI/BOOT` and rebuild with `make esp`.
-
-**`make run-uefi` boots but nothing appears on serial**
-OVMF's own output goes to the graphical console, not COM1, and the FerrumOS
-kernel only starts writing after the loader has jumped. Give it a few seconds;
-the test suite allows 120 s per step for this reason.
-
-### QEMU / KVM
-
-**`Could not access KVM kernel module: Permission denied`**
-Add yourself to the `kvm` group (`sudo usermod -aG kvm $USER`, then log out
-and in) or run without KVM: `make run` detects an unreadable `/dev/kvm` and
-falls back to TCG automatically.
-
-**`-cpu host` fails under TCG**
-The Makefile only passes `-cpu host` together with `-enable-kvm`; TCG uses
-`-cpu max`. If you invoke QEMU by hand, do the same.
-
-**The guest is very slow**
-That is TCG. Check `ls -l /dev/kvm`; KVM is roughly 10–30× faster for this
-workload (see `docs/PERFORMANCE.md`).
-
-**`make test` fails with `boot prompt not seen`**
-Open `build/test-bios.log` — it contains the raw boot output and the failure
-screenshot. A panic marker, a loader error or an early triple fault all show
-up there verbatim.
-
-**`warning: no screenshot was captured`**
-Normal when the last test case powers the machine off (`shutdown`); the
-harness only dumps the framebuffer if QEMU is still alive. It is not a failure.
-
-**`make test-gui` fails to find the mouse cursor or the desktop is black**
-The desktop needs a linear framebuffer. BIOS mode passes `-vga std`; if you
-replace the QEMU arguments with `-display none` and no VGA device, GOP/VBE is
-absent and the desktop exits with `no usable framebuffer`. Keep the defaults.
-
-**Serial output is garbled or absent**
-Make sure nothing else holds the same socket/PTY. The harness uses a fresh
-temporary directory per run; `--keep` preserves it for inspection.
-
-### Disk space and time
-
-A clean build needs roughly:
-
-| Item | Size |
-|------|------|
-| `kernel/target/` (first build, debug info off) | a few hundred MB |
-| `build/` images (two × 128 MiB + 64 MiB ESP) | ~330 MiB |
-| user ELFs + initrd | < 1 MiB |
-
-`make clean` frees the images; `make distclean` also frees `kernel/target`.
-A cold `make` takes about a minute on this machine (most of it is cargo
-compiling the kernel); an incremental `make` after a userland change is a few
-seconds. The test suite takes about 10–40 s per firmware under KVM.
-
-### Secure Boot
-
-The images are **unsigned**. If the firmware has Secure Boot enforced, the
-UEFI loader will be rejected (`Security Violation`) and the BIOS path will be
-blocked too on machines that only allow signed bootloaders. Disable Secure
-Boot in the firmware setup before booting from USB, or use a machine where it
-is off. There is no signing infrastructure in this tree.
-
-### Nothing works at all
-
-In order of likelihood: misconfigured Rust target, missing `mtools`/`dosfstools`
-(the ESP silently ends up empty), a stale `build/efi-fat.img` from an older
-kernel (the Makefile refreshes it, but a hand-built image may not be), or a
-`kernel.bin` larger than the 8 MiB reservation (the build fails loudly if so).
-Run `make verify` — it catches most of these without booting.
-
-## Boa JS runtime build
-
-The vendored no_std Boa build stages every target `*.rlib`, build-script
-`*.so`, and the host proc-macro dylibs from both
-`target/release/deps/*.so` and
-`target/x86_64-unknown-linux-gnu/release/deps/*.so`.  The freestanding
-`/disk/bin/js` link uses `-C panic=abort -C opt-level=z -C strip=symbols`
-and deliberately no fat LTO; without `panic=abort` the sysroot's unwinding
-core pulls in an unwinder that a `-nostdlib` binary cannot link.  If rustc
-reports that `boa_macros` cannot be loaded, rerun
-`third_party/boa/build.sh` and then `make`.  `build/ffs2.img` is the
-deterministic FFS2 fixture used by `hostfs` and the tests; the booted `/disk`
-is FFS2 (`docs/FFS2_DEFAULT.md`).
+A full build keeps `kernel/target/`, `build/` (user ELFs, initrd, kernel, ESP,
+FFS2 image and two sparse disk images) and `boot/uefi/obj/`. The disk images
+are logically 512 MiB and the FFS2 image 384 MiB; sparse allocation keeps
+their real size near the payload size. `make clean` removes generated
+binaries, the ESP, the FFS2 image and both disk images while keeping logs;
+`make distclean` also removes `kernel/target/` and `build/`. Git ignores
+`build/`, all `target/` directories and UEFI probe objects; build outputs
+should not be committed.

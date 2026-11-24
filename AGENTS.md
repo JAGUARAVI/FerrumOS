@@ -25,9 +25,10 @@ The user's explicit steering for this repository:
   `user/wayland/` is a bounded **minimal `wl_shm`/xdg-shell compositor core**
   with native AF_UNIX/SCM_RIGHTS/memfd/DRM/evdev, a native Rust client and a
   real `libwayland-client` proof (`make test-wayland-native`).  It is still
-  not Weston/Sway/GNOME/KDE/Hyprland/GTK parity and has no GBM/EGL, dmabuf,
-  layer-shell/xdg-decoration, subsurfaces/popups, data-device/clipboard, IME
-  or toolkit clients.  See `docs/DESKTOP.md` and `docs/WAYLAND.md`.
+  not Weston/Sway/GNOME/KDE/Hyprland/GTK-desktop parity and has no GBM/EGL,
+  dmabuf, layer-shell/xdg-decoration, IME/accessibility, multi-output or
+  toolkit-desktop integration; bounded popups/subsurfaces and a text
+  clipboard exist. See `docs/DESKTOP.md`.
 - Filesystems must be mature: mount multiple filesystems, add real on-disk
   formats, and design FerrumFS2 (checksummed COW metadata, extents, snapshots,
   permissions, crash consistency) without overclaiming. POSIX claims require
@@ -83,7 +84,7 @@ The user's explicit steering for this repository:
   `hostfs/target` instead of rebuilding them.  Test workdirs default to
   `/dev/shm` via `TEST_TMPDIR`; `tools/qemu-slots/qemu-system-x86_64` admits at
   most `QEMU_SLOTS` (default `min(4, nproc)`) TCG guests and adds `tb-size=256`, which
-  measured 26.38 s -> 18.47 s boot-to-shell.  See `docs/TEST_PERFORMANCE.md`.
+  measured 26.38 s -> 18.47 s boot-to-shell.  See `docs/BUILDING.md`.
 - `make test-nativejs` / `make test-dom` build the vendored no_std Boa engine
   and inject the 3.05 MiB `/disk/bin/js` runtime into FFS2; they are not
   part of the embedded initrd. The engine build needs the Rust `rust-src`
@@ -98,7 +99,7 @@ The user's explicit steering for this repository:
   (`PIL`) and `nc`. It drives the virtio-tablet through a second QMP socket
   because QEMU 8.2 HMP has no `input-send-event`; PS/2
   `mouse_move`/`mouse_button` is only the fallback when `info mice` has no
-  tablet. See `docs/INPUT.md`.
+  tablet. See `docs/DRIVERS.md`.
 - Serial expectations live in `tests/cases.txt`; the harness itself is
   `tools/test_qemu.py` (supports `--selftest`, `--commands`, `--screenshot`).
   For one focused case use `--commands FILE` from the repo root; keep
@@ -124,8 +125,9 @@ The user's explicit steering for this repository:
   loaders jump there and the Linux low `4..16 MiB` user window depends on it.
   `kernel/linker.ld` asserts the 16 MiB base and a 64 MiB image+stack bound
   (`__stack_top <= __kernel_start + 0x04000000`). Current `__stack_top` is
-  ~0x125c000 (MSI/IOAPIC build). Do not move the base without updating both
-  loaders, `tools/mkdisk.py`, and the Linux PML4 kernel mapping.
+  ~0x1d0e000 and `__kernel_end` ~0x1c8e000 (11.9 MiB kernel binary). Do not
+  move the base without updating both loaders, `tools/mkdisk.py`, and the
+  Linux PML4 kernel mapping.
 - The old 2 MiB `.text` NX rule is obsolete: Linux PML4 splits the kernel
   range into supervisor 4 KiB pages, text RX, rodata R+NX, data/BSS/stack
   RW+NX. Never mark kernel pages USER. Keep large tables on the heap.
@@ -136,24 +138,30 @@ The user's explicit steering for this repository:
   low window and the 16..80 MiB kernel window. Kernel objects must never be
   placed in the Linux window. The kernel identity map is 0..8 GiB with
   2 MiB pages plus 8..64 GiB with 1 GiB pages (2 MiB fallback) and
-  `phys_to_virt(pa)==pa`; Linux task PML4s are separate and currently map only
-  0..8 GiB supervisor (extend before high allocations for Linux tasks).
+  `phys_to_virt(pa)==pa`; Linux task PML4s are separate and map 0..4 MiB and
+  16 MiB..1 GiB with 2 MiB supervisor pages, 4..16 MiB as the private user
+  window, and 1..64 GiB with 1 GiB supervisor pages.
   `pmm::free_pages` refuses and counts reserved pages/double frees; never free
-  a reserved PA. See `docs/PMM.md` and `make test-pmm`.
+  a reserved PA. See `docs/MEMORY.md` and `make test-pmm`.
 - SMP M1: the BSP brings up up to four APs from MADT with INIT-SIPI-SIPI
   (xAPIC only, AP trampoline at physical 0x8000).  Each CPU has its own
   GDT/TSS, kernel stack, GS-based `PerCpu`, LAPIC timer and idle task.  One
   global `SchedLock` protects the run queue; ring-3 tasks and the shell are
   BSP-pinned.  No x2APIC/NUMA/hotplug/load-balancing/Linux-task SMP and no
   physical-hardware claim.  See `docs/SMP.md`; test with `make test-smp`.
-- Kernel ABI and Linux ABI are different. Native user code uses `int 0x80`
-  (numbers in `kernel/src/syscall.rs`, current 0-79; 66 retired); Linux tasks use
-  `syscall`/`sysret` (`kernel/src/linux_abi/numbers.rs`). Do not mix tables.
+- Kernel ABI and Linux ABI are different. Native user code has two entries
+  into the same table: ABI v2 `syscall` (preferred; `user/userlib.rs`) and
+  legacy `int 0x80`; numbers are in `kernel/src/syscall.rs`, current 0-82
+  (66 retired). Linux tasks use `syscall`/`sysret` with numbers in
+  `kernel/src/linux_abi/numbers.rs` and the live match in
+  `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.
 - Native user ELFs are static ET_EXEC at `0x10000400000` (1 TiB + 4 MiB);
-  `user.ld` emits one R+W+X `PT_LOAD` and the build caps size at 1 MiB.
-  `user/validate.sh` checks entry/first-LOAD base and rejects
-  INTERP/DYNAMIC/NEEDED/undefined symbols, but not segment count/flags. Linux
-  tasks are marked with `Task.abi` and use `linux::spawn`, not `user::spawn`.
+  `user.ld` emits a split R+X text/rodata `PT_LOAD` and an R+W data/bss
+  `PT_LOAD`. `user/validate.sh` defaults to a 1 MiB per-program cap (the
+  browser uses 6 MiB and the Boa `/bin/js` override 8 MiB) and rejects
+  INTERP/DYNAMIC/NEEDED/undefined symbols, W+X segments, an entry outside an
+  executable segment and out-of-window segment bounds. Linux tasks are marked
+  with `Task.abi` and use `linux::spawn`, not `user::spawn`.
 - Linux low images live at `4..16 MiB`. Linux tasks get a private PML4 built
   fresh; never copy kernel PML4[0] (its 4..16 MiB huge identity page would
   shadow the user window). Switching CR3 must invalidate global TLB entries
@@ -178,28 +186,31 @@ The user's explicit steering for this repository:
   (`dispatcher`, `fd`, `auxv`, `signal`, `proc`); only `linux_abi::elf`
   validation is used by the live loader. The live syscall match is in
   `kernel/src/linux.rs`. See `docs/LINUX_ABI.md`.
-- `Task.abi` only selects teardown (Linux vs native address space); it is not
-  a syscall gate. Linux tasks must use `syscall`, native tasks `int 0x80`.
+- `Task.abi` selects both the address-space teardown path and the syscall
+  table gate. Linux tasks must use `syscall`; native tasks may use v2 `syscall`
+  or legacy `int 0x80`. Cross-table calls return `ENOSYS`.
   Linux threads have per-task `fs_base`/TLS, shared fd/brk/mmap state via the
   group leader, and an address-space refcount; futex wait can block.  Linux
   and native ring-3 tasks are BSP-pinned while `sched.rs` uses per-CPU
   current/idle state; the syscall entry path is not cross-CPU reentrant.
 - Dynamic ET_EXEC and PIE main images through ld.so work, with file-backed
-  `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are now
-  demand-paged with zero-fill faults and COW `fork` (A66,
-  `docs/DEMAND_PAGING.md`); file-backed maps are cache-backed/lazy via the
-  bounded 32 MiB page cache (A94, `docs/PAGE_CACHE.md`), but the ELF loader
-  remains eager. A bounded read-only `/proc` M1 (A95, `docs/PROCFS.md`)
-  synthesizes live process/system files per open without VFS nodes. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
+  `mmap` and a 256 MiB high arena above 4 GiB. Anonymous mappings are
+  demand-paged with zero-fill faults and COW `fork`; file-backed maps are
+  cache-backed/lazy via the bounded 32 MiB page cache, but the ELF loader
+  remains eager. A bounded read-only `/proc` layer synthesizes live
+  process/system files per open without VFS nodes. See `docs/MEMORY.md` and
+  `docs/LINUX_ABI.md`. Glibc pthreads work (clone/futex/TLS). `fork`/`vfork`/`execve`,
   wait4, basic signals, pipes/poll, epoll (level, edge and one-shot),
   eventfd/timerfd/signalfd, AF_UNIX/SCM_RIGHTS, memfd/MAP_SHARED and
-  PTY/job-control are implemented; strict seccomp with classic-BPF filters,
-  `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4 toolkit
-  windows and a bounded file-backed page cache are implemented; X11 and
-  Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on BIOS and
-  UEFI ATA and Firefox writes a profile; the NSS SQL DB is staged and
-  queryable, but guest Firefox NSS-open, pages, windows and Zen are unproven. Current blockers are headless `gfxtest`/gdk-pixbuf and
-  content-process/startup readiness; see `compat/docs/FIREFOX_FEASIBILITY.md`.
+  PTY/job-control are implemented; seccomp strict and classic-BPF filter
+  modes, `PR_SET_NO_NEW_PRIVS`, mount/UTS/PID/IPC namespaces, GTK3/GTK4
+  toolkit windows and a bounded file-backed page cache are implemented; X11
+  and Firefox windows are still absent. Firefox 160.0.1 `firefox-bin --version` passes on the tested clean BIOS +
+  virtio-blk + FFS2 path and Firefox gets a writable profile; the NSS SQL DB
+  is staged and host-queryable, but ATA/UEFI startup, guest NSS-open, pages,
+  windows and Zen are unproven. Current blockers are the polled storage path,
+  headless `gfxtest`/gdk-pixbuf and content-process/startup readiness; see
+  `docs/COMPAT.md` and `tests/firefox/README.md`.
 - QuickJS 2024-01-13 (static glibc, 2.17 MiB) runs **ES2020** through the
   Linux ABI at `linux /disk/bin/qjs`; `tests/javascript/qjs_test.py` proves
   classes, BigInt, generators, typed arrays, promise microtasks and a 16 MiB
@@ -210,9 +221,9 @@ The user's explicit steering for this repository:
   a `std` shim shadows sysroot std, `user/js/` provides a 3.05 MiB
   `/disk/bin/js`, and `make test-nativejs` / `make test-dom` prove ES2024
   language, timers/fetch/storage, DOM/events and Boa-DOM → browser paint. It
-  uses `int 0x80` only. M4 live Boa page-script execution in the browser is
+  uses the native ABI only. M4 live Boa page-script execution in the browser is
   still partial (file-based DOM bridge); do not call it Firefox parity.
-  Engine comparison: `docs/BROWSER_ENGINES.md`; porting notes:
+  Engine comparison and porting notes are in `docs/BROWSER.md` and
   `third_party/boa/PORTING.md`.
 - Wall-clock time comes from the CMOS RTC, cached at first use and advanced
   by the PIT; Linux `CLOCK_REALTIME`, `gettimeofday`, `time` and file mtimes
@@ -222,28 +233,31 @@ The user's explicit steering for this repository:
   uid/euid/suid/fsuid, gid/egid/sgid/fsgid, 16 supplementary groups and umask;
   Linux `set*id`/`get*id`/groups/umask/chmod/chown syscalls; VFS X/R/W checks
   with sticky directories and root execute-bit semantics.  FFS2 persists
-  mode/uid/gid through its A28 inode codec, FAT32 cannot persist metadata,
+  mode/uid/gid through its inode codec, FAT32 cannot persist metadata,
   and memfs/initrd metadata is volatile.  `/etc/passwd`,
-  `/etc/group` and NSS `files` are read-only initrd data.  There are no
-  capabilities, ACLs, xattrs, quotas, login/su/PAM/shadow or writable user
-  database.  See `docs/CREDENTIALS.md`; test with `tests/linux/perm_probe.c`
-  and `tests/linux/passwd_probe.c`.
+  `/etc/group` and NSS `files` are read-only initrd data.  Five per-thread
+  Linux capability sets, `capget`/`capset`, xattrs and POSIX ACL
+  storage/inheritance and ACL-aware VFS checks are implemented; capabilities
+  do not replace the classic DAC `euid == 0` checks.  Quotas, login/su/PAM/
+  shadow, a writable user database, audit and LSM labels remain absent.  See
+  `docs/SECURITY.md`; test with `tests/linux/perm_probe.c`,
+  `tests/linux/sec_probe.c` and `tests/linux/passwd_probe.c`.
 - Freestanding native userland now includes `id`, `whoami`, `date`, `uname`,
   `env`, `sleep`, `df`, `free`, `ps`, `ifconfig`, `hostname`, `uptime`,
   `mount` and `umount` in addition to the shell, browser and probes.  These
   use only the native ABI and are covered by the serial suite where listed.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
-  A21 adds fork-like `clone`, `execve`, `wait4`, signals, epoll/eventfd/
-  timerfd and `sendfile` on the dynamic fd table. Native PTY/session/signal
+  The Linux ABI has fork-like `clone`, `execve`, `wait4`, signals, epoll/
+  eventfd/timerfd and `sendfile` on the dynamic fd table. Native PTY/session/signal
   and interactive job control (`jobs`/`fg`/`bg`/`kill %n`, Ctrl-Z,
-  `wait_status`) and the TTY line editor/persistent history (A88) are merged;
-  arrays/`[[`, process substitution and traps remain. Shell research:
-  `docs/SHELLS.md`; process ABI: `docs/PROCESS_ABI.md`.
+  `wait_status`) and the TTY line editor/persistent history are implemented;
+  arrays/`[[`, process substitution and traps remain. Shell details:
+  `docs/SHELL.md`; process ABI: `docs/LINUX_ABI.md`.
 - The working graphical browser is the in-tree ring-3 program:
   `run /bin/browser about:ferrum`; `make test-browser` exercises HTML/CSS,
   `file://`, HTTP, links, scrolling and screenshots. The shipping browser is
-  **100% native ABI Rust** (`int 0x80`/native ABI v2) with its own DOM/HTML/
+  **100% native ABI Rust** (native ABI v2) with its own DOM/HTML/
   CSS/JS (DOM arena, forgiving HTML, flex/box CSS, closures/prototypes/
   timers/events; `make test-browser-native`). `make test-browser-native-abi` enforces a static native ELF with no
   interpreter/dynamic libraries/undefined symbols and no Blitz/GTK/WebKit/
@@ -254,16 +268,15 @@ The user's explicit steering for this repository:
   SNI, chain/hostname/validity verification, ALPN http/1.1, redirects and an
   explicit TLS error page (no plaintext fallback). `make test-browser-tls`
   proves TLS 1.2/1.3, trusted/wrong-name/untrusted/expired certificates,
-  protocol failure, redirects and recovery; see `docs/BROWSER_TLS.md`. This is
+  protocol failure, redirects and recovery; see `docs/BROWSER.md`. This is
   integration-level evidence, not an independent security audit. A pinned
-  headless Blitz renderer (Stylo/Taffy/Parley/Vello CPU, A71,
-  `docs/BLITZ.md`) runs through the Linux ABI and produces a byte-identical
-  host/guest 640x480 PPM, but it has no window, input, GPU, network,
-  JavaScript or font fallback and is not the browser. Page `<script>` runs in
-  a compact no-alloc ES5-subset interpreter (`user/browser/js.rs`);
-  `python3 tests/browser/js_test.py` proves `document.write`, DOM text setters
-  and `document.title`. It is not
-  SpiderMonkey: no event loop, closures, prototypes or external scripts.
+  headless Blitz renderer (Stylo/Taffy/Parley/Vello CPU) runs through the
+  Linux ABI and produces a byte-identical host/guest 640x480 PPM, but it has
+  no window, input, GPU, network, JavaScript or font fallback and is not the
+  browser. Page `<script>` runs in a compact interpreter
+  (`user/browser/js.rs`) with lexical scopes, closures, prototypes, timers,
+  events and synchronous external `<script src>` inlining; there is no
+  asynchronous event loop or worker model. It is not SpiderMonkey.
 
 ## Storage drivers and kernel budget
 
@@ -274,8 +287,8 @@ The user's explicit steering for this repository:
 - `kernel/src/nvme.rs` (PCI 0x010802) is a single-queue driver with one
   MSI-X/MSI completion vector and a bounded polled fallback
   (`nvme irq on|off`); `kernel/src/ahci.rs` (0x010601) remains polled.  Both
-  are exposed through `nvme`/`ahci` shell commands and are **not** mounted into
-  the VFS by this historical path, and `/disk` remains the ATA/FFS2 path.
+  register block devices through the block layer and are mounted through the
+  VFS by the scratch-mount tests; `/disk` remains the ATA/FFS2 boot partition.
   Tests: `tests/nvme/nvme_test.py`, `tests/irq/irq_test.py`,
   `tests/ahci/ahci_test.py`.
 - Both handle 64-bit/48-bit LBA and DMA via physical addresses. They assume
@@ -298,19 +311,19 @@ The user's explicit steering for this repository:
   polls root `PORTSC` and hub `GET_PORT_STATUS`, hot-adds/removes HID and
   storage, and disables slots. Mounted storage removal reports EBUSY (explicit
   `usb remove`) or keeps the block device OFFLINE (physical unplug); see
-  `docs/USB_HUBS.md`. No EHCI/UHCI, SuperSpeed hubs, isochronous endpoints,
+  `docs/DRIVERS.md`. No EHCI/UHCI, SuperSpeed hubs, isochronous endpoints,
   UAS, multiple LUNs or MSI. Polled from the PIT; BAR0 is mapped uncached at
-  `0xFFFF_C100_0000_0000`. See also `docs/USB_STORAGE.md`.
-- The initrd is now a **compressed FINITRD2/LZ4 container** decompressed at
+  `0xFFFF_C100_0000_0000`.
+- The initrd is a **compressed FINITRD2/LZ4 container** decompressed at
   boot (`kernel/src/initrd.rs`, `tools/mkinitrd.py`); the kernel binary is
-  ~1.8 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
-  ~0x1260000 in this worktree). Check `nm` after drivers and keep large
+  ~11.9 MiB and is linked at 16 MiB with a 64 MiB bound (`__stack_top`
+  ~0x1d0e000 in this worktree). Check `nm` after drivers and keep large
   tables on the heap.
 - ABI performance is measured by `tests/perf/run_bench.py`; see
-  `docs/ABI_PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
+  `docs/PERFORMANCE.md`. The Linux paths avoid per-call `Vec`
   allocations (`read_cstr`, `sys_read_file`, small `sys_write`,
-  clock/ioctl/prlimit). Native `SYS_OPEN`/`SYS_UNAME` now read `rdi`/`rsi`
-  as documented.
+  clock/ioctl/prlimit). Native `SYS_OPEN`/`SYS_UNAME` read `rdi`/`rsi`
+  as documented; native ABI v2 uses `syscall`, not `int 0x80`.
 
 ## Filesystem maturity
 
@@ -323,23 +336,22 @@ The user's explicit steering for this repository:
   GPT/MBR LBAs are in device logical sectors, FAT32 requires a matching 4K BPB,
   FFS2 maps one 4K block per 4Kn LBA.  USB BOT remains 512-byte-only;
   hotplug is still limited to USB.  FAT32 is the ESP/interchange format.
-  Files >256 MiB work on FFS2 (`make test-largefile`, A72).  See
-  `docs/4KN.md`, `docs/FFS2_DEFAULT.md` and `make test-4kn`.  FFS2 persists
-  mode/uid/gid in its A28 inode codec; hostfs preserves host file modes on
-  `--put`.
+  Files >256 MiB work on FFS2 (`make test-largefile`).  See
+  `docs/FILESYSTEM.md` and `make test-4kn`.  FFS2 persists mode/uid/gid in
+  its inode codec; hostfs preserves host file modes on `--put`.
 - `ffs2/` contains the host-only FerrumFS2 core: byte-level `FORMAT.md`,
   deterministic `mkfs.ffs2`, read-only reader, `fsck.ffs2 --check`, CRC32C,
   superblock ring, variable-key B-tree, extents, and a 21-check corruption
-  suite. `docs/FERRUMFS2_DESIGN.md` is the v2 design (checksummed COW metadata,
-  refcounts, snapshots, permissions). The kernel FFS2 **read-write M1** and
-  **persistent snapshots M2** are implemented: COW commits,
+  suite. `docs/FILESYSTEM.md` records the on-disk format and the v2
+  future-work boundary (checksummed COW metadata, refcounts, snapshots,
+  permissions). The kernel FFS2 read-write path and persistent snapshots are
+  implemented: COW commits,
   write/truncate/create/mkdir/rename/unlink/rmdir, strict writable mount
   validation, a power-cut matrix, `ffs2snap create|list|delete`, read-only
   `mount ffs2 ata1s@NAME /mnt/snap ro` with generation pinning; see
-  `docs/FFS2_KERNEL.md`. Xattrs and POSIX ACL storage/inheritance are
-  implemented (A118); hard links/symlinks work. Access-ACL enforcement in
-  every VFS check, quotas, LSM labels, fallocate, rollback/writable snapshots
-  and kernel fsck repair remain incomplete.
+  `docs/FILESYSTEM.md`. Xattrs and POSIX ACL storage/inheritance are
+  implemented; hard links/symlinks work. Quotas, LSM labels, fallocate,
+  rollback/writable snapshots and kernel fsck repair remain incomplete.
 - Host FFS2 tests: `tests/ffs2/run.sh`. Kernel FFS2 tests:
   `make test-ffs2` (read-only A32 matrix + `tests/fs/ffs2_rw_test.py`).
 
@@ -362,10 +374,10 @@ The user's explicit steering for this repository:
   not running `make clean`, or they stay at the old size. `make hostfs`
   builds `hostfs/target/release/hostfs`. Keep `ESP_MB=64`; it must fit
   before the FFS2 partition.
-- `virtio-blk`/`virtio-net` (A97) are modern virtio 1.0 PCI drivers on a
+- `virtio-blk`/`virtio-net` are modern virtio 1.0 PCI drivers on a
   shared transport; e1000 remains the preferred NIC when present. See
-  `docs/VIRTIO.md` and `make test-virtio`.
-- e1000 is polled, IPv4 only. Boot defaults to QEMU user-net
+  `docs/DRIVERS.md`, `docs/NETWORKING.md` and `make test-virtio`.
+- e1000 is polled. Boot defaults to QEMU user-net
   (`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`); the `dhcp` shell
   command performs a real DISCOVER/OFFER/REQUEST/ACK and replaces the address,
   mask, gateway and DNS at runtime; it parses lease/server options, `net`
@@ -375,30 +387,24 @@ The user's explicit steering for this repository:
   ports advance monotonically through 49152..65535 so a closed connection is
   not immediately reused while the peer still has it in TIME_WAIT. `ntp
   <server[:port]>` performs an SNTP request and updates the cached RTC/PIT
-  wall clock. IPv6 is loopback-only (`::1` ICMPv6/UDP/TCP and Linux
-  `AF_INET6`, A67) with no NDP/SLAAC/DHCPv6/external IPv6; there are no
-  VLANs or link-state events. The
-  network test uses host port 8000 and tries 8001..8019 if busy; it runs
-  `dhcp` and verifies the lease plus ping/HTTP afterwards. The browser test
-  binds `127.0.0.2:8000` and uses slirp `guestfwd` so the guest URL stays
-  `http://10.0.2.2:8000/`.
+  wall clock. IPv6 has loopback, link-local, NDP and SLAAC paths plus Linux
+  `AF_INET6`, with a bounded external QEMU-slirp TCP path tested when the host
+  has a global address; DHCPv6, MLD, AAAA DNS and a general Internet-scale
+  IPv6 claim remain absent. There are no VLANs or link-state events. See `docs/NETWORKING.md`.
 
-## Documentation and known stale claims
+## Documentation
 
 - Trust executable sources over prose: `Makefile`, `tests/`, `tools/`, and
   `kernel/src/` are authoritative.
-- Current/reviewed: `README.md`, `docs/ARCHITECTURE.md`,
-  `docs/BUILDING.md`, `docs/SYSCALL_ABI.md`, `docs/LINUX_ABI.md`,
-  `docs/DEMAND_PAGING.md`, `docs/FFS2_KERNEL.md`, `docs/FFS2_DEFAULT.md`,
-  `docs/USB_STORAGE.md`, `docs/USB_HUBS.md`, `docs/IRQ.md`,
-  `docs/DRM_KMS.md`, `docs/WAYLAND.md`, `docs/DESKTOP.md`, `docs/SMP.md`,
-  `docs/BROWSER_TLS.md`, `docs/BROWSER_ENGINES.md`, `docs/SCREENSHOTS.md`,
-  `tests/linux/README.md`.
-- Still partial/stale: `tests/README.md` (`MODE`/image/screenshot claims),
-  `compat/docs/*` (historical blocker data; still says no Linux task in
-  places), `kernel/src/linux_abi/mod.rs` header framing (models vs live
-  dispatch), and a few `compat/` build notes.  Trust executable sources over
-  prose.
+- `docs/README.md` is the index and records the status/evidence policy. The
+  owning documents are: `ARCHITECTURE`, `BUILDING`, `SYSCALL_ABI`,
+  `LINUX_ABI`, `FILESYSTEM`, `MEMORY`, `SMP`, `IRQ`, `NETWORKING`, `DRIVERS`,
+  `GRAPHICS`, `DESKTOP`, `BROWSER`, `COMPAT`, `SHELL`, `USERLAND`, `SECURITY`,
+  `PERFORMANCE` and `ROADMAP`. Do not add per-milestone or per-agent documents.
+- `tests/README.md` documents the serial harness. `compat/docs/*` is
+  historical blocker data and may lag; the code and live tests win.
+  `kernel/src/linux_abi/mod.rs` frames host-only models, not the live
+  dispatcher; use `kernel/src/linux.rs` for live behavior.
 - Kernel has no third-party crates and no libc; userland is freestanding Rust
   built with the host `rustc` but `-nostdlib`. Do not add kernel crates or
   link libc into user programs.

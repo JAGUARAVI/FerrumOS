@@ -1,0 +1,450 @@
+# Linux compatibility targets: Firefox, GTK, WebKitGTK, QuickJS, Boa and Blitz
+
+FerrumOS runs unmodified Linux x86_64 ELF binaries through its own Linux ABI:
+ring 3 executes the real program, the kernel provides `syscall`/`sysret`, the
+dynamic loader, file-backed mappings, processes/threads and the descriptor
+model.  QEMU is the test machine, not a Linux kernel or a VM inside FerrumOS.
+There is no Linux kernel, no emulator and no reimplementation of the programs
+below.
+
+This document separates four kinds of evidence:
+
+* **guest-proven** — asserted by a harness on a booted FerrumOS guest;
+* **host-proven** — the same artifact was exercised on host Linux (for example
+  Firefox opening a profile) and is not a guest claim;
+* **blocked** — the harness records a specific failure and does not convert it
+  into a pass;
+* **not attempted** — no implementation or test exists in this tree.
+
+Status vocabulary follows `docs/README.md`: Implemented, Bounded, Partial,
+Design only, Not implemented.  "Firefox parity" and "WebKit parity" are never
+claimed.
+
+## Summary
+
+| Target | State | Gate |
+|---|---|---|
+| Firefox 160.0.1 `--version` | Partial: recorded pass on one backend, storage-dependent on others | `make test-firefox` (`version` stage) |
+| Firefox headless page/PNG | Blocked after GTK/content-process startup in recorded evidence | `make test-firefox` (`headless`, `page`) |
+| Firefox profile/NSS store | Host-proven; guest NSS open not proven | `make test-firefox` (`nss` stage) |
+| GTK3 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
+| GTK4 window | Guest-proven in the recorded BIOS/UEFI run | `make test-gtk` |
+| WebKitGTK / WebKit2 | Not attempted | none |
+| QuickJS 2024-01-13 | Guest-proven through the Linux ABI | `python3 tests/javascript/qjs_test.py` |
+| Boa 0.21.1 Linux binary | Guest-proven through the Linux ABI | `python3 tests/javascript/boa_test.py` |
+| Blitz headless renderer | Prototype, test-gated reference path | `make test-blitz` / `test-blitz-uefi` |
+| Firefox window (X11/Wayland), X11 or Broadway server | Not present | none |
+| EGL/GBM/GLES/Vulkan for Firefox or WebKit | Not present | none |
+| Firefox, Zen, WebKitGTK as supported browsers | Not supported | — |
+
+All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; physical-hardware validation is not claimed.
+
+## What it takes to run an external Linux binary
+
+| Requirement | FerrumOS behavior |
+|---|---|
+| Static executable | `ET_EXEC`; the shell's `linux` path reads at most 8 MiB of image and the Linux main-image policy allows a 12 MiB low-window image at `0x400000..0x1000000` |
+| Dynamic executable | `PT_INTERP` must name `/lib64/ld-linux-x86-64.so.2` or `/disk/lib64/ld-linux-x86-64.so.2`; the kernel maps the interpreter and starts it with `AT_BASE`/`AT_PHDR`/`AT_ENTRY` |
+| Shared libraries | No system glibc is present; the host `ldd` closure must be staged under a guest directory and reachable through `LD_LIBRARY_PATH` |
+| Stack | Linux initial stack with argc/argv/envp, two NULL terminators, auxv ending in `AT_NULL`, 16-byte alignment |
+| Writable state | FFS2 `/disk` is writable; `/tmp` is heap-backed; `/dev/shm`, memfd, `SCM_RIGHTS` and file-backed `mmap` exist |
+| Threads | glibc pthreads, clone/futex/TLS and timed waits are implemented |
+| Security | classic-BPF seccomp filters and no-new-privs exist; there is no `bpf(2)` verifier/map and no user or network namespace |
+| Display | The shipped Wayland `wl_shm`/xdg-shell compositor and DRM/KMS exist; X11, EGL/GBM/GLES and Vulkan WSI do not |
+| IPC | Native D-Bus broker/client and AF_UNIX/SCM_RIGHTS exist; there is no GLib/libdbus session bus, logind or portal service |
+| Fonts | No system font stack; tests stage DejaVu, fontconfig files and gconv modules |
+| Test machine | QEMU TCG; the bundled test paths do not use KVM |
+
+`kernel/src/linux.rs` gives programs whose name contains `firefox` a fixed test
+environment: `LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64`, `HOME=/tmp`,
+`XDG_RUNTIME_DIR=/tmp`, `MOZ_HEADLESS=1`, `LANG=C.UTF-8`,
+`FONTCONFIG_FILE=/disk/etc/fonts.conf` and sandbox/GPU/e10s disables.  Other
+programs get the default `LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/
+x86_64-linux-gnu` from the dynamic spawn path.
+
+Evidence: `kernel/src/linux.rs` (`interpreter_path`, `spawn`,
+`spawn_dynamic_ex`, `firefox_env`), `kernel/src/linux_abi/elf.rs`,
+`kernel/src/linux_abi/layout.rs`, `docs/LINUX_ABI.md`.
+
+## Firefox 160.0.1
+
+### Pin, bundle and harness contract
+
+The pinned build is Mozilla Firefox 160.0.1 for Linux x86_64, tarball SHA-256
+`844d8a77aa4672a08ded949b6206f84d91bb82f6637c090fd58c3126e9d44119`.
+`compat/firefox/fetch.sh` downloads and verifies it into the git-ignored
+`compat/firefox/cache/`; `stage-libs.py` records the host `ldd libxul.so`
+closure; `stage-profile.py` seeds the NSS profile; `make_image.py` builds the
+disposable image.  The committed path-free closure record
+`compat/firefox/closure-ubuntu2404-160.0.1.json` lists 51 bundle files,
+89 host libraries (49,807,088 bytes) and the glibc 2.39 host interpreter.
+
+The bundle is **not present in this checkout** (`compat/firefox/cache/` is
+absent).  `make test-firefox` therefore exits 2 and prints the fetch/stage
+commands instead of skipping silently.  The status below is the harness
+contract plus the dated evidence files; no Firefox run was repeated for this
+document.
+
+The harness never downloads anything itself.  `FIREFOX_IMAGE=<image>` and
+`FIREFOX_TIMEOUT=<seconds>` override the image and timeout; the default image is
+a 2 GiB sparse hybrid with a 1.5 GiB FFS2 data partition.  BIOS and UEFI run
+sequentially on fresh sparse copies so profile writes do not leak between runs.
+
+### Version stage
+
+PASS requires both `Mozilla Firefox 160.0.1` on the serial console and
+`linux: pid N exited (0)`.
+
+| Recorded backend | Result |
+|---|---|
+| BIOS + virtio-blk + FFS2 | **PASS** — banner and exit 0 |
+| BIOS/UEFI + ATA + FerrumFS1 (older tree) | version passed on the older commit; on the final recorded tree the ATA path stalled in `ata::Ata::wait_drq` |
+| UEFI + ATA + FerrumFS1 | stalled in the ATA read path on the final recorded tree |
+| UEFI + virtio-blk + FFS2 | kernel #PF in the virtio BAR high-window mapping |
+| AHCI second disk (FFS1) | stalled in `ahci::Port::issue` |
+
+The Firefox bytes and profile are identical across those rows; the failures are
+in the kernel storage/driver path below Firefox.  The default harness attaches
+the image with `if=ide`, so a current BIOS/UEFI run must be judged by its own
+serial log; the clearest recorded final-tree version pass is BIOS +
+virtio-blk + FFS2.  This is not an unconditional "Firefox runs" claim.
+
+Evidence: `tests/firefox/firefox_test.py` (`version` stage),
+`tests/firefox/evidence-2026-11-23.txt`, `compat/firefox/closure-ubuntu2404-160.0.1.json`.
+
+### Headless startup and what is blocked
+
+The recorded headless run reaches:
+
+```text
+*** You are running in headless mode.
+WARNING: Locale not supported by C library. Using the fallback 'C' locale.
+[GFX1-]: FireTestProcess failed: Failed to spawn child process
+        /disk/firefox/gfxtest (Operation not supported)
+linux: build_stack enter argc=18 envc=29
+```
+
+It then blocks in a polled block completion (`ata::Ata::wait_drq`,
+`virtio::Transport::wait_used` or `ahci::Port::issue`, depending on backend)
+before writing a screenshot.  No `linux: pid 2 exited`, no `/disk/ff-blank.png`
+and no page render are produced.  The separate `gfxtest` failure is a spawn
+failure reported by Firefox as `Operation not supported` (EOPNOTSUPP); the
+clone3 path returns that code for unsupported fields/flags, so a fallback to
+`clone` may be required.  The exact failing clone3 field was not re-traced for
+this document.
+
+The harness does not treat a blocked startup as a pass:
+
+* `blank` PASS needs a decoded PNG of at least 320x240 for `about:blank`;
+* `page` PASS needs a decoded PNG of `file:///disk/firefox-test.html` with
+  non-background red/green/blue paint;
+* `--stage all` marks later stages BLOCKED when an earlier stage leaves the
+  shell unresponsive, and `make test-firefox` fails if a requested screenshot
+  or version result is missing.
+
+Consequently, on the recorded evidence, `make test-firefox` cannot be a green
+gate: the version stage is backend-dependent and the headless blank/page stages
+are blocked.
+There is no Firefox window, X11/Wayland surface, tabs, cookies, certificates
+from a rendered page, Zen run or site compatibility claim.
+
+Evidence: `tests/firefox/firefox_test.py` (`headless`, `page`, `all`),
+`tests/firefox/README.md`, `tests/firefox/evidence-2026-11-23.txt`,
+`kernel/src/linux.rs` (clone3 `EOPNOTSUPP` paths).
+
+### Profile and NSS store
+
+`compat/firefox/stage-profile.py` creates a real writable profile, not a text
+stub:
+
+| File | Source |
+|---|---|
+| `cert9.db`, `key4.db` | host `certutil -N -d sql:<dir> --empty-password` (real NSS SQLite) |
+| `pkcs11.txt` | NSS internal-module/token policy; `configdir` rewritten last to `sql:/disk/firefox-profile/default` |
+| `ca-bundle.crt` | host CA bundle copied verbatim |
+| `nss-policy.json` | NSS version, source, SHA-256s, root count and `C,,` trust policy |
+| `prefs.js`, `user.js` | deterministic test preferences |
+
+The host CA roots from the Mozilla bundle are imported with `certutil -A -n
+'Ferrum CA: <name>' -t C,,`; the recorded store contains 120 roots with
+TLS-server trust only.  `make_image.py` requires `cert9.db`/`key4.db`/
+`pkcs11.txt` by default and refuses a text-only profile unless
+`--allow-no-nss` is passed.
+
+**Host-proven:** the same pinned `firefox-bin` run on host Linux against a copy
+of the profile exits 0, writes `cert9.db` (its SHA-256 changes), still lists 120
+roots and produces a 1366x768 white `about:blank` PNG.  This proves the
+generated database is one real Firefox opens and writes, on the host.
+
+**Guest state:** the profile and binary SQLite files are injected into FFS2 and
+survive the guest run; the harness extracts them afterwards and requires the
+same root count with host `certutil`.  Guest NSS initialization is not
+demonstrated in the recorded run because Firefox blocks before a page/PNG, so
+"guest Firefox opened the NSS store" is **not proven**, and no certificate/
+trust claim is made for a guest-rendered page.
+
+Preferences disable disk cache, telemetry, safebrowsing/update endpoints and
+OCSP; force software WebRender; and disable audio.  The kernel's Firefox
+environment additionally sets `MOZ_DISABLE_CONTENT_SANDBOX=1`,
+`MOZ_DISABLE_GPU_SANDBOX=1`, `MOZ_DISABLE_GPU_PROCESS=1`,
+`MOZ_CRASHREPORTER_DISABLE=1` and `MOZ_FORCE_DISABLE_E10S=1`.  That is a
+documented **security regression** for the test fixture, not a production
+browser configuration.
+
+Evidence: `compat/firefox/stage-profile.py`, `compat/firefox/make_image.py`,
+`tests/firefox/firefox_test.py` (`nss` stage, `host_firefox_nss_proof`),
+`tests/firefox/evidence-2026-11-23-nss.txt`,
+`tests/firefox/evidence-2026-11-23.txt`.
+
+### Firefox launcher
+
+The Mozilla wrapper `firefox` is an `ET_EXEC` at `0x200000`, below the Linux
+main-image window that starts at `0x400000`.  Running it through the shell
+prints `linux: spawn error -8`; the harness reports this as BLOCKED, not a
+browser failure.  `firefox-bin` is the real browser PIE and the only launcher
+used for the version/headless stages.
+
+Evidence: `tests/firefox/firefox_test.py` (`wrapper` stage),
+`tests/firefox/README.md`.
+
+## GTK3 and GTK4
+
+### What runs
+
+`tests/gtk/` builds real GTK3 and GTK4 C programs against the host
+`libgtk-3-dev`/`libgtk-4-dev` packages, plus a small static Linux-ABI launcher
+that sets the environment and `execve`s the real ELF.  A shared XKB keymap
+(`tests/gtk/fixtures/us.xkb`, 64,756 bytes) is staged at
+`/disk/share/xkb/us.xkb`.  The compositor is the **shipped**
+`user/wayland` binary, staged as `/disk/bin/wayland-shipped`; no fixture
+compositor patch or malloc workaround is used.
+
+The guest is q35 with virtio-gpu at 1280x800.  GTK3 creates a 480x240
+undecorated toplevel with a cairo drawing area; GTK4 creates the same with a
+cairo GSK renderer.  Both use the Wayland backend, not X11:
+`GDK_BACKEND=wayland`, `GDK_GL=disable`, `GSK_RENDERER=cairo`,
+`DBUS_SESSION_BUS_ADDRESS=disabled:` and `LANG=C`.
+
+The PASS criteria include:
+
+* `WAYLAND-KEYMAP-FILE path=/disk/share/xkb/us.xkb size=64756` and a per-client
+  `WAYLAND-KEYMAP ... format=1 size=64756`;
+* `GTK3-INIT-OK ... type=GdkWaylandDisplay`, `GTK3-MAP-OK 480x240`,
+  `GTK3-DRAW-OK`, a `WAYLAND-COMMIT ... 480x240` and `GTK3-MAIN-EXIT`;
+* `GTK4-INIT-OK`, `GTK4-MAP-OK`, `GTK4-DRAW-OK`, `GTK4-MAIN-EXIT`, and a
+  `wl_data_device_manager version=3` bind;
+* QMP screenshot pixels: the red/green/blue cairo bands and magenta centre
+  square at the window origin reported by `WAYLAND-MAP`;
+* rejection of the old blocker strings (`pool resize beyond mapping`,
+  `ack_configure serial mismatch`, GTK4 missing required interfaces, any
+  `WAYLAND-ERROR`).
+
+Both BIOS and UEFI phases are required.  The optional host baseline is skipped
+when `/disk/share/xkb/us.xkb` is absent or `/dev/dri/card0` is writable; the
+guest runs are the authoritative evidence.  The recorded result reports PASS
+for GTK3 and GTK4 on both firmwares.
+
+### Why the compositor is sufficient
+
+The shipped compositor provides `wl_shm_pool.resize` (retained pool fd, remap,
+bounds checks), `wl_data_device_manager` v3, real XKB_V1 keymap delivery and
+bounded multi-serial `xdg_surface.ack_configure`.  GTK3's cairo path only needs
+`wl_shm`, xdg-shell and those globals; no EGL/GBM/GL is required for this
+window.  GTK4 binds the data-device manager to satisfy its required-global
+check; the GTK probes do not exchange clipboard payloads.
+
+### Limits
+
+The proven window is 480x240 on a 1280x800 scanout.  There is no resize,
+maximize, popup, subsurface, clipboard/DnD payload, IME, cursor-plane,
+multi-output or GPU path claim.  No key event is injected into the GTK window;
+only seat binding and XKB_V1 delivery are exercised.  There is no X11/XWayland,
+Broadway server, D-Bus session, logind or portal.  The launcher can select
+`x11`/`broadway` for diagnostics, but those servers do not exist in the image.
+The GTK window does not change the Firefox/WebKit verdict.
+
+Evidence: `tests/gtk/gtk_test.py`, `tests/gtk/gtk3_hello.c`,
+`tests/gtk/gtk4_hello.c`, `tests/gtk/gtk_launch.c`, `tests/gtk/README.md`,
+`user/wayland/compositor.rs`, `make test-gtk`.
+
+## WebKitGTK / WebKit2
+
+WebKitGTK is **not attempted** on FerrumOS; the only evidence is host
+inspection of the installed Ubuntu library.
+
+| Host measurement | Value |
+|---|---|
+| `libwebkit2gtk-4.1.so.0.21.10` | 94,901,008 bytes (about 91 MiB) |
+| Direct `DT_NEEDED` entries | 64 |
+| Process model | separate `WebKitWebProcess`, `WebKitNetworkProcess` and `WebKitGPUProcess` processes |
+| Direct dependencies include | GTK3/GDK3, libsoup-3.0, JavaScriptCore, libgbm, libdrm, libepoxy, libwayland-server/egl, libseccomp, libsecret, GStreamer, ICU, libxml2, SQLite, libsystemd |
+
+FerrumOS has the GTK3 window prerequisite on the shipped compositor, but
+WebKit's normal configuration needs substantially more:
+
+* a browser-scale multi-process spawn/IPC path and `clone3` coverage;
+* user and network namespaces plus a working sandbox; this tree has mount/UTS/
+  PID/IPC namespaces and no user/net namespace, and `bpf(2)` returns `ENOSYS`
+  (only classic-BPF seccomp filters are implemented);
+* EGL/GBM or a proven software GL path; this tree has DRM/KMS and a bounded
+  virgl 3D bring-up but no EGL/GBM/GLES, Vulkan WSI or GPU Vulkan ICD;
+* a session D-Bus, logind and portals (or a documented unsandboxed
+  configuration); the native D-Bus broker is not a GLib session bus;
+* a writable profile/cache large enough for the WebKit network/graphics
+  processes and `/proc`/`/sys` content they expect.
+
+No WebKit binary is injected, started or tested by any target in this tree.
+The 91 MiB image and 64 `DT_NEEDED` entries are host facts, not a FerrumOS
+result.
+
+Evidence: host `readelf -d`/`stat` of the installed library; absence of a
+WebKit test under `tests/`; `kernel/src/linux.rs` (`bpf` ENOSYS, namespace
+support); `kernel/src/drm.rs` (no GBM/EGL/GLES/Vulkan); `docs/GRAPHICS.md`.
+
+## QuickJS through the Linux ABI
+
+`compat/quickjs/build-qjs-static.sh` builds QuickJS 2024-01-13 as a static
+glibc `qjs`.  The recorded binary is 2,272,856 bytes, stripped, statically
+linked.  `tests/javascript/qjs_test.py` builds it on demand, verifies it on the
+host, injects it into a temporary FFS2 image, boots BIOS and runs:
+
+```text
+linux /disk/bin/qjs /disk/modern.js
+linux /disk/bin/qjs -e print(1+2)
+```
+
+PASS requires the deterministic ES2020 lines (classes, arrows, templates,
+destructuring, spread, Map/Set, a 16 MiB typed array, BigInt, RegExp, JSON,
+optional/nullish, generators, promise microtasks), the final
+`QJS-ES2020-OK`, `3` for `-e print(1+2)`, and exit status 0.  The 16 MiB
+`ArrayBuffer` proves glibc `mmap` reaches the high arena outside the 4..16 MiB
+low window.  The kernel shell forwards the `-e` word without POSIX quotes.
+
+Limits: QuickJS has no `Intl`, no TLS/net stack and no DOM.  This is a Linux
+ABI process, not the in-tree browser; embedding it in `/bin/browser` would need
+native malloc/math/time shims and a DOM/event-loop binding layer.  There is no
+`make` target for this test; run the Python script after `make`.
+
+Evidence: `tests/javascript/qjs_test.py`, `tests/javascript/modern.js`,
+`compat/quickjs/README.md`, `compat/quickjs/build-qjs-static.sh`.
+
+## Boa as a Linux binary
+
+`compat/boa/` builds `boa_engine` 0.21.1 as a static non-PIE glibc ELF at
+`0x400000`.  The recorded size is 4,117,152 bytes (an 8 MiB shell read cap and
+the 12 MiB low window both accommodate it).  `tests/javascript/boa_test.py`
+checks static linkage, runs `-e 1+2` and `modern.js` on the host, injects the
+binary into FFS2, boots BIOS and runs it with no arguments (the program's
+documented form evaluates `/disk/modern.js`).
+
+PASS requires `BOA-ES2024-OK` after the ES2022/ES2023/ES2024 probe: class
+fields, private fields, static blocks, arrows, templates, destructuring, spread,
+optional chaining, nullish coalescing, `.at`, `Object.hasOwn`, Map/Set, BigInt,
+RegExp, JSON, generators, async/await and promise combinators.  This is the
+listed ES2024 probe, not a full-conformance claim, and it is a Linux-ABI
+runtime, not a browser and not the native no_std Boa in `/disk/bin/js`.
+
+Evidence: `compat/boa/README.md`, `compat/boa/src/main.rs`,
+`tests/javascript/boa_test.py`, `compat/boa/modern.js`.
+
+## Blitz reference renderer
+
+`third_party/blitz` pins dioxuslabs/blitz commit
+`165d698c31d00b9614664dddfbb865ff030948b3` (`0.3.0-beta.4`, 2026-11-22) and
+builds a headless HTML/CSS renderer: `blitz-html` (html5ever), `blitz-dom`
+(Stylo/Taffy/Parley), `blitz-paint` and `anyrender_vello_cpu` (CPU Vello).
+The build excludes `blitz-shell`, winit, wgpu, `blitz-net`/reqwest and any
+JavaScript layer.  A single embedded DejaVu Sans face avoids fontconfig.
+
+The guest path is a small dynamically linked glibc launcher that
+`dlopen`s `/disk/lib/libblitz_ferrum.so` and calls `blitz_render_file`.  The
+shared object's PT_LOAD span exceeds the 4..16 MiB low window, so ld.so's high
+arena is required.  `make test-blitz-host` renders `tests/blitz/fixture.html` at
+640x480 and checks fixture colours/text ink; `make test-blitz` (BIOS) and
+`make test-blitz-uefi` render the same file inside FerrumOS, extract
+`/blitz/out.ppm` and require it to be byte-identical to the host PPM.
+
+The test's PASS condition is that the BIOS and UEFI guest PPM is byte-identical
+to the host render.  Blitz remains a **reference renderer only**: no window,
+input, GPU, network/TLS, JavaScript, DOM APIs, system fonts, interaction or
+sandbox.  It is not part of
+the OS image, not linked into `/bin/browser`, and the first build fetches a
+large pinned dependency graph, so the target is outside `make test`.
+
+Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
+`third_party/blitz/proto/src/lib.rs`, `third_party/blitz/launcher.c`,
+`tests/blitz/host_test.py`, `tests/blitz/guest_test.py`, `tests/blitz/README.md`,
+`make test-blitz*`.
+
+## External stack prerequisites and current gaps
+
+| Capability | State | Consequence |
+|---|---|---|
+| glibc, PIE/ET_DYN, `ld.so`, staged host closures | implemented and exercised by Firefox/GTK/Blitz | dynamic Linux binaries work when their closure is staged |
+| file-backed `mmap`, high arena, demand paging | implemented | large `libxul`/Blitz mappings load; page-cache capacity remains bounded |
+| pthreads, futex, TLS | implemented | GTK/glibc threading works; `make test-threads` |
+| AF_UNIX/SCM_RIGHTS/memfd/epoll/eventfd/timerfd | implemented | Wayland and GTK event loops work |
+| Wayland `wl_shm`/xdg-shell client | implemented | GTK3/GTK4 windows; not a full desktop for Firefox |
+| X11/XWayland or Broadway server | not implemented | `GDK_BACKEND=x11`/`broadway` cannot connect |
+| D-Bus session/logind/portals | not implemented (native broker only) | GTK runs with the bus disabled; Firefox desktop integration blocked |
+| EGL/GBM/GLES, Vulkan WSI | not implemented | GTK cairo software path only; WebKit/Firefox GPU paths blocked |
+| DRM/KMS + virtio-gpu | implemented | 1280x800 scanout and dumb buffers |
+| fontconfig/freetype/DejaVu | staged by tests, not a system stack | ASCII/C-locale rendering; no font fallback/CJK/emoji claim |
+| user/network namespaces | not implemented | WebKit/Firefox sandbox configurations cannot be reproduced |
+| classic-BPF seccomp, no-new-privs | implemented | sandbox filters possible; no `bpf(2)` maps/verifier |
+| `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |
+| Firefox content/GPU sandbox | disabled in the test environment | security regression; not a production configuration |
+
+The Vulkan V0 probe (`compat/vulkan`, `make test-vulkan`) is a Linux-ABI
+loader/ICD enumeration path, not an EGL/GBM/Vulkan stack for GTK, Firefox,
+WebKit or the in-tree browser.
+
+Evidence: `docs/LINUX_ABI.md`, `docs/GRAPHICS.md`, `docs/NETWORKING.md`,
+`docs/DESKTOP.md`, `kernel/src/linux.rs`, `user/wayland/compositor.rs`,
+`tests/gtk/gtk_test.py`.
+
+## Proven versus not proven
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Real Firefox 160.0.1 `--version` exits 0 | Proven on BIOS+virtio-blk+FFS2 in recorded evidence; backend-dependent otherwise | `tests/firefox/evidence-2026-11-23.txt` |
+| Firefox renders a page or writes a guest PNG | **Not proven** — blocked after GTK/content startup | same evidence, `tests/firefox/firefox_test.py` |
+| Firefox opens/writes the seeded NSS DB | **Host-proven only** | `tests/firefox/evidence-2026-11-23-nss.txt` |
+| Guest Firefox opens the NSS DB | **Not proven** | `nss` stage extracts the DB but guest startup is blocked |
+| GTK3/GTK4 map, draw and commit a window | Proven in the recorded BIOS/UEFI runs | `tests/gtk/README.md`, `make test-gtk` |
+| X11 or Broadway GTK window | **Not present** | no X/Broadway server in tree |
+| WebKitGTK runs | **Not attempted** | no test, host inspection only |
+| QuickJS ES2020 through the Linux ABI | Proven by the guest harness | `tests/javascript/qjs_test.py` |
+| Boa ES2024 through the Linux ABI | Proven by the guest harness | `tests/javascript/boa_test.py` |
+| Blitz host/guest PPM byte-identical | The test's PASS condition; asserted by `guest_test.py` | `tests/blitz/guest_test.py` |
+| Firefox/Zen are supported browsers | **No** | `README.md`, `AGENTS.md` |
+
+## Test target map
+
+| Command | What it runs |
+|---|---|
+| `make test-firefox` | BIOS+UEFI Firefox stages; exits 2 without the cached bundle; version/NSS/headless/page rules above |
+| `make test-gtk` | GTK3+GTK4 on the shipped compositor, BIOS+UEFI, QMP pixels |
+| `make test-blitz-host` / `make test-blitz` / `make test-blitz-uefi` | host, BIOS and UEFI Blitz renders; guest PPM byte-identical |
+| `python3 tests/javascript/qjs_test.py` | QuickJS static glibc, ES2020, guest exit 0 |
+| `python3 tests/javascript/boa_test.py` | Boa 0.21.1 static glibc, ES2024, guest exit 0 |
+| `make test-linux` / `make test-threads` | Linux ABI loader/syscall/IPC baseline; glibc pthreads/clone/futex/TLS |
+| `make test-nativejs` | native no_std Boa runtime (not this document's Linux binary) |
+| `make test-dom` | Boa DOM dump rendered by the in-tree browser |
+| `make test-vulkan` | Vulkan loader/ICD enumeration probe, not a browser stack |
+
+## Non-claims
+
+* Firefox and Zen are not supported browsers; one `--version` backend and a
+  host-opened NSS store are not a browser port.
+* No Firefox page render, window, screenshot, certificate/trust decision, tab,
+  cookie, media, WebRender GPU path or site compatibility is claimed.
+* No GTK desktop, X11, XWayland, Broadway, D-Bus session, logind, portal,
+  clipboard/DnD payload, IME, accessibility, resize or GPU claim; no WebKitGTK
+  execution, WebKit sandbox, EGL/GBM/GLES or Vulkan WSI.
+* QuickJS and Boa are Linux-ABI processes, not embedded engines and not the
+  in-tree browser; neither provides a DOM by itself.
+* Blitz is a headless Linux-ABI reference renderer, not a browser and not part
+  of `/bin/browser`.
+* All guest timings and passes are from QEMU TCG; no physical-hardware
+  validation is claimed.

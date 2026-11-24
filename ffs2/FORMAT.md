@@ -463,7 +463,7 @@ Key: `(physical u64, length u32)`; value: `refcount u32` (nonzero).
   pins every block reachable from a captured tree (rather than a per-block born
   generation), and mounts a record read-only.  Rollback, writable snapshots and
   host snapshot creation/write-back are not implemented; see
-  `ffs2/SNAPSHOTS.md` and `docs/FFS2_KERNEL.md`.
+  `ffs2/SNAPSHOTS.md` and `docs/FILESYSTEM.md`.
 
 ## 11. Packed checksum tree
 
@@ -571,7 +571,7 @@ The reader is lenient about superblock slots: it selects the highest valid
 ## 15. Deliberately not implemented
 
 * Kernel mount, VFS glue and block-layer integration are no longer absent; see
-  `docs/FFS2_KERNEL.md`.  This section keeps only the host-tool limits.
+  `docs/FILESYSTEM.md`.  This section keeps only the host-tool limits.
 * Snapshots: kernel M2 implements records, conservative block pinning,
   create/list/delete and a read-only snapshot mount.  Rollback, writable
   snapshots, resumable deleting, per-block generation reclamation and host

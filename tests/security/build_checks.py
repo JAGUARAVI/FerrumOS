@@ -87,15 +87,16 @@ def main() -> int:
             fails += check(f"mkinitrd rejects name {bad!r}", r.returncode != 0,
                            r.stdout.decode("utf-8", "replace")[-300:])
 
-        # 6. Oversized images are rejected.
+        # 6. Oversized images are rejected.  mkinitrd's guard is 6 MiB (the
+        # browser links rustls and uses the larger per-program limit).
         d = os.path.join(work, "big")
         os.makedirs(d)
         p = os.path.join(d, "big.elf")
         shutil.copyfile(GOOD, p)
         with open(p, "ab") as f:
-            f.write(b"\0" * (1024 * 1024))
+            f.write(b"\0" * (7 * 1024 * 1024))
         r = mkinitrd(d, os.path.join(work, "big.img"))
-        fails += check("mkinitrd rejects a >1 MiB ELF", r.returncode != 0,
+        fails += check("mkinitrd rejects a >6 MiB ELF", r.returncode != 0,
                        r.stdout.decode("utf-8", "replace")[-300:])
 
         # 7. validate.sh accepts the real image and rejects W+X.

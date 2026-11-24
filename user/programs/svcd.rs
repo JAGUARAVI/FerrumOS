@@ -11,7 +11,7 @@
 //   * applies a bounded respawn backoff, and
 //   * serves a small line protocol on an AF_UNIX socket.
 //
-// No kernel ABI was added for this.  See docs/SERVICE.md for the protocol,
+// No kernel ABI was added for this.  See docs/USERLAND.md for the protocol,
 // the config grammar, and the explicit gaps (not PID 1, no cgroups, no
 // dependency graph, no socket activation, no privilege separation).
 #![no_std]

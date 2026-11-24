@@ -23,7 +23,7 @@ Proved here:
   * an https->http redirect is refused; the plaintext target is never hit
   * a valid HTTPS page still works after every failure (no panic/dead state)
 
-This is NOT an independent security audit.  See docs/BROWSER_TLS.md.
+This is NOT an independent security audit.  See docs/BROWSER.md.
 """
 
 from __future__ import annotations

@@ -55,7 +55,7 @@ pub const RATE_44100: u32 = 44_100;
 pub const RATE_48000: u32 = 48_000;
 
 // Control ABI.  Values are stable for this kernel/userland pair and are
-// documented in docs/AUDIO.md.  They intentionally do not overlap Linux
+// documented in docs/DRIVERS.md.  They intentionally do not overlap Linux
 // termios/evdev ioctls.
 pub const AUDIO_IOC_GET_FORMAT: u32 = 0x4101;
 pub const AUDIO_IOC_SET_FORMAT: u32 = 0x4102;
@@ -769,7 +769,7 @@ fn gain_bytes(client: u32, left: u32, right: u32, mute: u32) -> [u8; 16] {
     b
 }
 
-/// 20 u64 words; see docs/AUDIO.md.  Layout is identical for `/dev/audio`
+/// 20 u64 words; see docs/DRIVERS.md.  Layout is identical for `/dev/audio`
 /// statistics and `/dev/audioctl` info.
 fn info_words(m: &Mixer, client: usize) -> [u8; 208] {
     let c = m.clients.get(client);

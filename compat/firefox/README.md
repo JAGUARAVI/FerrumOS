@@ -70,10 +70,10 @@ The seeded NSS DB is real: host Firefox opens it, writes it, keeps 120 roots
 readable and produces a 1366x768 about:blank PNG.  Guest NSS open is blocked
 with the guest render.  Exact monitor RIP/status, IDE trace sector, NSS hashes
 and the historical A23 PASS are in `tests/firefox/evidence-2026-11-23.txt`,
-`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/FIREFOX.md`.
+`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/COMPAT.md`.
 
 `patch_kernel.py` updates only the kernel payload in an existing image; it can
 grow the loader sector count inside the reserved tail.  `fetch.sh`,
 `stage-libs.py`, `stage-profile.py` and `make_image.py` are deterministic and
-repeatable.  See `tests/firefox/README.md`, `docs/FIREFOX.md` and
-`docs/FIREFOX_PROFILE.md` for stages, profile layout and measured blockers.
+repeatable.  See `tests/firefox/README.md`, `docs/COMPAT.md` and
+`docs/COMPAT.md` for stages, profile layout and measured blockers.

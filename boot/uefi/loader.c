@@ -10,7 +10,7 @@
  *   6. ExitBootServices with a fresh map key
  *   7. execute the trampoline at 0x30000, which loads CR3 and jumps to 0x1000000
  *
- * Build with tools/build_uefi.sh.  See docs/BOOT_ABI.md for the contract.
+ * Build with tools/build_uefi.sh.  See docs/ARCHITECTURE.md for the contract.
  */
 #include "efi.h"
 #include "bootinfo.h"

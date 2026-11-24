@@ -5,7 +5,7 @@
 //! synchronous commit path (`DIRTYFB`, `SETCRTC`, flag-less `PAGE_FLIP`) that
 //! transfers the buffer to the host, flushes it, and binds it to scanout 0.
 //!
-//! GPU M1 (`docs/GRAPHICS_GPU.md`) adds a raw feature/capset probe, a bounded
+//! GPU M1 (`docs/GRAPHICS.md`) adds a raw feature/capset probe, a bounded
 //! software GBM-like linear GEM allocator with CPU mapping/refcounts, and one
 //! measured virgl path: 3D context, 3D render-target resource, a fenced
 //! `SUBMIT_3D` color clear, `TRANSFER_FROM_HOST_3D` readback and pixel

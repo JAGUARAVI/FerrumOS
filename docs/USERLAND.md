@@ -1,0 +1,350 @@
+# Native userland and services
+
+FerrumOS user programs are freestanding Rust: no `std`, no libc, no dynamic
+linker, no Linux ABI. Each is a static `ET_EXEC` linked at `0x10000400000`
+with two `PT_LOAD` segments, R+X text/rodata and R+W data/BSS.
+`user/validate.sh` enforces the entry address, no `INTERP`/`DYNAMIC`/`NEEDED`,
+no undefined symbols, at most eight LOAD segments, no writable-executable
+page, and a size cap (1 MiB default, 6 MiB browser, 8 MiB `js`).
+`user/build.sh` builds every `user/programs/*.rs` and validates it before
+`tools/mkinitrd.py` can pack it.
+
+Programs use the native kernel surface (`int 0x80` or the native branch of the
+`syscall` entry) with `Task.abi == 0`. A native program cannot use Linux
+syscall numbers; a Linux task cannot use the native table.
+
+Evidence: `user/build.sh`, `user/validate.sh`, `user/user.ld`,
+`tools/mkinitrd.py`, `kernel/src/syscall.rs`.
+
+## Image placement and startup
+
+`make` packs validated programs into the read-only embedded initrd as
+`/bin/<name>` (52 binaries; `js` is the exception) plus this `/etc` set. The
+initrd is a compressed FINITRD2/LZ4 container with at most 128 entries,
+63-byte names and a 16 MiB decompressed cap.
+
+| Path | Contents |
+|---|---|
+| `/bin/<name>` | every validated `user/programs/*.rs` binary |
+| `/etc/motd`, `/etc/version` | boot text and version string |
+| `/etc/passwd`, `/etc/group` | read-only NSS `files` database |
+| `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/hostname` | name service and hostname |
+| `/etc/os-release`, `/etc/shells` | identification, native shell path |
+| `/etc/profile` | `PATH=/bin:/disk/bin`, `HOME=/root` as data; not sourced automatically by the native shell |
+| `/home`, `/home/ferrum` | empty home directories |
+
+`/tmp` is heap-backed and volatile; `/disk` is the persistent FFS2 data
+partition. Large or test-injected programs (`/disk/bin/js`, D-Bus binaries,
+Wayland/desktop fixtures) live on FerrumFS.
+
+The kernel shell starts programs with `run PATH ARGS...` (foreground; waits
+and prints the exit status) or `spawn PATH ARGS...` (background; prints the
+pid); `linux PATH` and `linux-dyn PATH` start Linux-ABI ELFs. Its 192-byte
+input line makes it a launcher, not a script interpreter.
+
+Evidence: `tools/mkinitrd.py` (`collect_items`, `DEFAULT_*`, `MAX_ENTRIES`,
+`MAX_RAW`); `kernel/src/shell.rs` (`MAX_LINE`, `run`, `spawn`, `linux`);
+`kernel/src/initrd.rs`.
+
+## Program inventory
+
+Core utilities:
+
+| Program | Behavior |
+|---|---|
+| `sh` | native POSIX-style shell; see [SHELL.md](SHELL.md) |
+| `cat`, `head`, `tail`, `wc`, `grep` | file filters; `tail` reads the final 256 KiB of a large file, `grep` is fixed-string only |
+| `id`, `whoami` | uid/gid and names from `/etc/passwd` and `/etc/group` |
+| `date`, `uname`, `hostname`, `uptime`, `env`, `files`, `hello` | clock, identity, hostname, uptime/task count, environment, initrd/argv demos |
+| `df`, `free`, `ps` | mounts/free space, physical-memory accounting, task list |
+| `mount`, `umount` | list or mount/unmount `SOURCE TARGET [ro]` through the VFS |
+| `ifconfig` | report e1000/network state from `SYS_NETINFO`; it does not configure |
+| `sleep` | seconds, applied in 20 ms chunks so signals stay responsive |
+
+Services and larger tools:
+
+| Program | Placement | Purpose |
+|---|---|---|
+| `pkg` | initrd | local `.fpkg` install/list/info/verify/check/remove |
+| `svcd`, `svc` | initrd | service supervisor and control CLI |
+| `logind`, `loginctl` | initrd | native D-Bus `org.freedesktop.login1` service and CLI |
+| `browser` | initrd | in-tree native browser; see [BROWSER.md](BROWSER.md) |
+| `desktop` | initrd | native desktop shell; `gui` starts `/bin/desktop` |
+| `js` | `/disk/bin/js` | native Boa-based JavaScript runtime, too large for the initrd |
+| `tone`, `audiotone`, `audiocontrol` | initrd | HDA playback smoke client, configurable PCM client, mixer control |
+| `bench`, `abibench` | initrd | syscall/memory benchmark and matched native-ABI workload timer |
+
+Test-only probes (`apitest`, `execprobe`, `fsprobe`, `linuxspawn`,
+`nativeabi`, `nettest`, PTY/shell/security probes) ship in the initrd but are
+not a stable CLI.
+
+Evidence: first doc comment and argument parsing of each
+`user/programs/*.rs`; `Makefile`; `tools/mkinitrd.py`.
+
+## Native terminal and IPC surface
+
+The native ABI exposes the same kernel cores as the Linux ABI, without Linux
+syscall numbers. Full layouts and numbers are in
+[SYSCALL_ABI.md](SYSCALL_ABI.md); the userland-visible surface and bounds are:
+
+| Surface | Native entry points | Bounds |
+|---|---|---|
+| PTY / termios | `SYS_OPEN` `/dev/ptmx`, `/dev/pts/N`, `/dev/tty`; `SYS_IOCTL` 58 (`TCGETS`, `TCSETS`, `TIOCSCTTY`, `TIOCGPGRP`, `TIOCSPGRP`, `TIOCGWINSZ`, `TIOCSWINSZ`, `TIOCNOTTY`, `TIOCGPTN`, `TIOCSPTLCK`, `FIONREAD`, `TCFLSH`) | 8 PTYs, 4 KiB queues, 1024-byte canonical lines |
+| sessions/signals | `SYS_SETSID` 59, `SYS_GETPGRP` 60, `SYS_GETSID` 61, `SYS_SIGACTION` 62, `SYS_SIGRETURN` 63, `SYS_SIGPROCMASK` 64, `SYS_WAIT_STATUS` 65, `SYS_SETPGID` 67 | numbers 1..64 accepted; 160-byte frame; no RT semantics |
+| AF_UNIX | `SYS_SOCKET` 33, `SYS_SOCKETPAIR` 68, `SYS_BIND` 69, `SYS_LISTEN` 70, `SYS_ACCEPT` 71, `SYS_SENDMSG` 72, `SYS_RECVMSG` 73; `send`/`recv` 35/36 | 128 endpoints, 1 MiB queue and 64 segments per endpoint, 200 `SCM_RIGHTS` fds per message, 108-byte name |
+| memfd / shared mappings | `SYS_MEMFD_CREATE` 74, `SYS_MMAP_FD` 75, `SYS_FTRUNCATE`/`SYS_LSEEK`/`SYS_FSTAT` 47/45/46 | 256 memfds, 16 MiB each, 4096 mapping references |
+| readiness | `SYS_POLL` 76, `SYS_POLLSET_REGISTER` 80, `SYS_POLLSET_WAIT` 81, `SYS_POLLSET_FREE` 82 | 1024 fds per poll, 64 fds per pollset, timeouts capped at 60 s |
+| vectors/clipboard | `SYS_READV` 78, `SYS_WRITEV` 79, `SYS_CLIPBOARD_SET` 43, `SYS_CLIPBOARD_GET` 44 | 8 iovecs, 4096 clipboard bytes |
+
+Devices: `/dev/ptmx` and PTYs use the PTY core; `/dev/dri/card0` accepts the
+bounded DRM ioctl set and dumb-buffer `mmap_fd`; `/dev/input/event0..` returns
+24-byte evdev records. `/dev/tty` resolves the session's controlling PTY and
+returns `ENXIO` without one. Native AF_UNIX names are a flat kernel namespace,
+so binding creates no filesystem inode, mode or unlink.
+
+Limits: no native `fork`, so a child shares state only through inherited
+descriptors or a passed memfd/SCM_RIGHTS descriptor. No `SO_PEERCRED`/
+`SCM_CREDENTIALS`, netlink, udev, dmabuf/GBM/EGL, libinput or PTY packet
+mode. A `MAP_SHARED` memfd mapping keeps its pages alive after
+`munmap`/close until the object's last reference drops.
+
+Evidence: `kernel/src/pty.rs` (`MAX_PTYS`, `QUEUE`, `LINE_MAX`),
+`kernel/src/unix_socket.rs` (`MAX_ENDPOINTS`, `MAX_QUEUE_BYTES`,
+`MAX_SEGMENTS`, `MAX_FDS_PER_MSG`), `kernel/src/memfd.rs`, `kernel/src/pipe.rs`,
+`kernel/src/clipboard.rs`, `kernel/src/native_sig.rs`, `kernel/src/syscall.rs`;
+`user/userlib.rs`; `make test-nativepty`, `make test-nativeabi`.
+
+## Service supervision: `svcd` and `svc`
+
+`svcd` is a normal ring-3 native program. It reads a small config, spawns
+native (`SYS_SPAWN_EX`) or Linux-ABI (`SYS_SPAWN_LINUX`) children without
+`fork`, redirects each child's stdio to a per-service log, reaps children,
+applies a bounded respawn backoff, and serves a line protocol over AF_UNIX.
+`svc` is the scriptable CLI. It is not an init system: `svcd` is started
+manually (`spawn /bin/svcd /disk/svcd.conf`) and does not adopt orphans or run
+as PID 1.
+
+Config (`/etc/svcd.conf` by default; one explicit path may be given) is read
+once at startup and capped at 8192 bytes:
+
+```text
+service NAME native|linux once|respawn PATH [ARGS...]
+```
+
+`NAME` is 1..24 bytes of `[A-Za-z0-9_.-]` and unique. `PATH` is an absolute
+VFS path of 1..120 bytes with no shell, `PATH` lookup, quoting or escape
+processing; `argv[0]` is the path. At most 16 arguments of 1..48 bytes, 24
+tokens per line and 8 services. A duplicate name, unknown kind/policy,
+over-limit field or malformed line rejects the whole config with
+`SVCD-CONFIG-ERROR line=N` and status 2.
+
+Each service receives `SVCD_SERVICE=<name>`, `PATH=/bin:/disk/bin`,
+`HOME=/root`, stdin from `/dev/null`, and stdout/stderr on
+`/tmp/svcd/<name>.log`. Logs are capped at 8192 bytes by truncating an
+oversized file; `svc` reports `log_bytes`, `log_truncated` and
+`log_truncations`.
+
+Lifecycle: all services start once at supervisor startup. A `once` service
+stays `exited`; a `respawn` service restarts after 200 ms, 400 ms, 800 ms ...
+capped at 5 s, and the backoff resets after a run of at least 5 s or a manual
+`START`/`RESTART`. States are `stopped`, `running`, `restarting`, `exited`,
+`failed`. `STOP` sends `SIGTERM`, waits up to 1 s, sends `SIGKILL`, waits up to
+1 s, reaps, and cancels a pending restart. `SHUTDOWN` stops everything, reaps,
+then verifies through `SYS_PS` that no child remains live or zombie; the final
+line is `SVCD-EXIT services=N zombies=0 live=0`.
+
+Control socket names are `/run/svcd.sock`, then `/tmp/svcd.sock` if the first
+cannot be bound and no live supervisor answers. One request line per
+connection, at most 127 bytes, case-insensitive command, closed after the
+reply: `PING`, `LIST`, `STATUS NAME`, `START NAME`, `STOP NAME`,
+`RESTART NAME`, `SHUTDOWN`. `START`/`STOP`/`RESTART` acknowledge before the
+action completes; scripts must poll `STATUS`. Any native task that can connect
+can control the services; there is no peer authentication.
+
+Native stdio constraint: `SYS_SPAWN_EX` installs stdio from the child's
+inherited descriptor table, so a `CLOEXEC` source fails with `EBADF`. `svcd`
+opens the log and `/dev/null` without `O_CLOEXEC`, spawns, and closes its own
+references; a native child therefore also holds its own log descriptor. Linux
+services are reaped by scanning `SYS_PS` for a zombie and calling legacy
+native `SYS_WAIT`, because `SYS_WAIT_STATUS` matches native children only.
+
+Evidence: `user/programs/svcd.rs` (`MAX_SERVICES`, `NAME_MAX`, `PATH_MAX`,
+`LOG_CAP`, `BACKOFF_*`, parser, `serve_client`, shutdown check),
+`user/programs/svc.rs`; `tests/svcd/`; `make test-svcd` requires 27 markers
+plus lifecycle assertions on BIOS and UEFI.
+
+Not implemented: dependency ordering/targets, readiness, reload,
+cgroups/namespaces/seccomp/uid-per-service, socket activation, watchdog,
+journald-style logs, package hooks, D-Bus activation, systemd/runit/s6 parity.
+
+## Packages: `pkg` and `.fpkg`
+
+`pkg` installs, upgrades, downgrades, reinstalls, lists, inspects, verifies,
+audits and removes **local** package files using native file syscalls and the
+VFS. There is no network, repository, signature, trust root, compression,
+dependency solver, version constraint, install script or hook.
+
+```text
+pkg install FILE [--root DIR] [--force] [--upgrade|--reinstall|--downgrade]
+pkg upgrade|reinstall|downgrade FILE [--root DIR] [--force]
+pkg list|check [--root DIR]
+pkg info|verify|remove NAME [--root DIR]
+```
+
+The default root is `/disk`; `--root` must be a clean absolute path.
+`install` rejects an already-installed name and names the explicit mode to
+use. `upgrade` requires a strictly greater version, `reinstall` an equal
+version, `downgrade` a strictly lower one. `--force` only permits overwriting
+an untracked regular file; it never bypasses ownership or a version check.
+`remove` refuses while another manifest depends on the package. `verify`
+re-reads every file and checks size and CRC-32C. `check` audits the database
+against the filesystem and prints `pkg: check OK packages=N files=N bytes=N`.
+
+Exit statuses: 0 success, 1 usage/invalid name or root, 2 rejected package or
+I/O/injected fault, 3 missing dependency, 4 conflict, 5 inconsistent database
+or failed verification, 6 not installed. `--fault POINT[:N]` is a test-only
+fault injector used to prove rollback.
+
+`.fpkg` version 1 is little-endian: `FERRPKG1`, format version 1, flags 0,
+bounded name/version/description, dependency names, entries
+`(path, mode, size, CRC-32C, payload)`, and the exact trailer `ENDP` followed
+by end-of-file. Limits: name 1..48, version 1..32, description 0..256 bytes;
+16 dependencies, 128 entries, 128 recorded directories; relative path 1..200
+bytes with components 1..63 and `[A-Za-z0-9._+/-]`, no `.`/`..`; anything at
+or below `var/lib/pkg` is reserved; mode 0..0777 (0 = do not chmod); 8 MiB
+per entry, 32 MiB total payload, 40 MiB package file.
+
+Install/upgrade/reinstall/downgrade/remove use one
+`<root>/var/lib/pkg/.txn-<pid>/` directory with staged payloads, byte backups
+of replaced and obsolete files, and an old-manifest copy. Payloads are staged
+and CRC-checked twice before the tree is touched; a later failure restores
+replaced files, removes committed new files, restores removed obsolete files,
+removes created directories deepest-first, and restores the old manifest. The
+ASCII manifest (`FPMANIFEST 1`) is at most 64 KiB. There is no journal,
+`fsync`, database lock or crash recovery; `check` reports inconsistencies.
+
+Version ordering is a total order over digit and non-digit runs: numeric runs
+compare numerically, non-numeric runs bytewise, a numeric run sorts above a
+non-numeric run at the same position, and a shorter version sorts first
+(`1.0 < 1.0.0`).
+
+Honest limits: the native `readdir` window caps the database at 31 manifests
+(a 32-entry table); backups need free space for the new payload plus old
+bytes; symlink checks are userland TOCTOU-hardened (no `openat`/`O_NOFOLLOW`
+directory-fd API); modes persist on FFS2 but not FAT32; no package signature,
+multi-user isolation or apt/rpm/dpkg parity.
+
+Evidence: `user/programs/pkg.rs` (`MAX_*`, `version_cmp`, transactions,
+manifest); `tests/pkg/fpkg.py`, `tests/pkg/pkg_test.py`; `make test-pkg` runs
+FFS2 BIOS and UEFI matrices and checks the partition with independent
+`fsck.ffs2`/`ffs2-read` host tools.
+
+## Native D-Bus
+
+FerrumOS has a from-scratch native D-Bus message bus in `user/dbus/`, using
+AF_UNIX, `sendmsg`/`recvmsg`, `SCM_RIGHTS` and `poll` through the native ABI.
+It is not libdbus/GDBus/GLib-compatible, is not a security boundary, and is
+not built by the default `make`; `make test-dbus` builds and injects it.
+
+| Program | Role | Placement |
+|---|---|---|
+| `dbusd`, `dbus`, `dbus-demo`, `dbus-selftest` | broker, CLI, demo service, protocol selftest | `build/diskbin`, injected by the test |
+| `logind` | `org.freedesktop.login1` service | initrd |
+| `loginctl` | minimal login CLI | initrd |
+
+Transport: AF_UNIX `SOCK_STREAM`, non-blocking accepted sockets, backlog 16,
+one poll loop, 16 clients by default (`--max-clients 1..64`). Auth is the
+native subset `AUTH EXTERNAL <hex-uid>`, `OK`, optional `NEGOTIATE_UNIX_FD`,
+`BEGIN`; `AUTH ANONYMOUS`/`DATA` are rejected, and the uid is trust-on-connect
+because native AF_UNIX has no peer credentials. The machine GUID is fixed
+unless `--machine-id` is supplied.
+
+Wire: little-endian protocol 1, 256 KiB message cap, 8 KiB header fields,
+255-byte signature, 32 nesting levels, 16 `UNIX_FD`s per message, 65,536 array
+elements. Supported body types are `y b n q i u x t d s o g h`, arrays,
+structs, dict entries and variants; `f` (float) and reserved types are not
+implemented. Malformed input closes that client only.
+
+Bus semantics: `Hello` (`:1.N`), `RequestName` with
+`ALLOW_REPLACEMENT`/`REPLACE_EXISTING`/`DO_NOT_QUEUE`, `ReleaseName`,
+`ListNames`, `ListActivatableNames` (empty), owner queries, `AddMatch`/
+`RemoveMatch` for exact `type`/`interface`/`member`/`path`/`sender` filters
+(16 rules per client), `GetId`, `GetConnectionUnixUser`, `Peer.Ping`,
+`Introspect`, `NameAcquired`/`NameLost`/`NameOwnerChanged`, plus the
+Ferrum-specific `org.ferrum.DBus1.Stats` and `Shutdown`. There is no policy,
+activation, `.service`/`.busconfig`, systemd, kdbus, monitor interface, rich
+match language or per-recipient FD duplication.
+
+`logind` owns `/org/freedesktop/login1` (Manager), `seat0` (Seat),
+`session/<id>` (Session) and `user/_<uid>` (User), with Peer,
+Introspectable and Properties on each. Bounds: 8 sessions, 8 inhibitors,
+64-byte names, 128-byte text. `CreateSession` requires a live native pid and a
+uid-0 caller because native `ps` does not expose a process uid and a session
+leader is later signallable. `x11`/`wayland`/`web` are stored strings, not
+proof a display server exists. `seat0` reports `CanGraphical=false`,
+`CanTTY=false` and no VT. `Kill`/`Terminate` act on session leaders only
+(`whom="all"` is `NotSupported`); there is no process-tree tracking.
+`Inhibit` creates a real pipe; a UNIX_FD-negotiated caller receives the write
+end and logind releases the inhibitor on `POLLHUP`. `Suspend`/`CanSuspend`
+are honest refusals; `PowerOff`/`Reboot` return `NotSupported` unless started
+with `--allow-power`, in which case uid 0 and no block inhibitor lead to
+`PrepareForShutdown(true)` and the real native shutdown path.
+
+`loginctl` provides session/user/seat/inhibitor listing, `create-session`,
+`get-session`, `show-*`, `session-status`, lock/unlock, `activate`,
+`terminate-session`, `kill-session`, `can-*`, `poweroff`/`reboot`/`suspend`,
+`inhibit` and `exit`.
+
+Evidence: `user/dbus/*.rs`, `user/programs/{logind,loginctl}.rs`,
+`user/dbus/build.sh`; `tests/dbus/dbus_test.py`; `make test-dbus` runs the
+broker, demo, CLI and selftest on BIOS (UEFI when the image/ESP exist),
+including a supervised `logind` start/stop under `svcd`.
+
+## Development tooling: OpenMail
+
+OpenMail is the project's external email service and is **not** part of the
+OS userland. No guest program sends or receives mail, and no build, initrd,
+image or test depends on it. The only in-tree component is the host-side
+webhook receiver `tools/openmail_webhook.py`: it binds `127.0.0.1:8787` (port
+and path overridable), verifies `X-Signature` as HMAC-SHA256 over
+`X-Timestamp + "." + raw_body`, rejects timestamps outside 300 s,
+deduplicates `X-Event-Id`, caps the body at 1 MiB, appends accepted JSON to
+`events.jsonl`, and never logs the secret or signature. It reads
+`OPENMAIL_WEBHOOK_SECRET` from the environment; account keys and webhook
+secrets live outside the repository. The account address, inbox id and tunnel
+URL are deployment data, not OS features; treat inbound mail as untrusted
+input, not a command channel.
+
+Evidence: `tools/openmail_webhook.py` (secret handling, HMAC, replay window,
+dedup, body cap); the tree contains no guest OpenMail client.
+
+## What runs only through the Linux ABI
+
+| Program / surface | How it runs | Native equivalent |
+|---|---|---|
+| real `dash`, BusyBox `sh` | Linux ABI, glibc or static | `/bin/sh` |
+| GNU bash + loadable builtins | Linux ABI, glibc `dlopen` | none |
+| zsh 5.9 + `zmodload` modules | Linux ABI, glibc `dlopen` | none |
+| Firefox/Zen (partial), GTK3/GTK4, Blitz | Linux ABI | native browser/desktop are separate |
+| dynamic glibc programs, `ld.so` | Linux ABI | native programs are static |
+| Linux `fork`/`clone`/threads, epoll, io_uring, namespaces, seccomp | Linux ABI | native has no fork or threads |
+
+These are compatibility surfaces, not the native userland. Native programs
+never link `ld.so`, libc or a Linux `.so`, and `make test-nativeabi` drives
+the native IPC/device path through native entries only. The
+`linux`/`linux-spawn`/`linux-dyn` commands and the `/bin/sh` spawn fallback are
+the only ways a native program starts a Linux task.
+
+The native tool set is deliberately small: no editor, archive, mail or
+userland network-configuration tools, and no native fork or threads.
+
+Evidence: `AGENTS.md` boundary rules; `kernel/src/linux.rs`;
+`user/programs/sh.rs` (`spawn_linux_child`); `user/build.sh`;
+`tests/nativeabi/nativeabi_test.py`; [COMPAT.md](COMPAT.md).
+
+## Related documents
+
+Shell and job control: [SHELL.md](SHELL.md). Syscalls and structures:
+[SYSCALL_ABI.md](SYSCALL_ABI.md). VFS/storage: [FILESYSTEM.md](FILESYSTEM.md).
+Desktop: [DESKTOP.md](DESKTOP.md). Browser/JS: [BROWSER.md](BROWSER.md).
+Linux compatibility: [LINUX_ABI.md](LINUX_ABI.md), [COMPAT.md](COMPAT.md).

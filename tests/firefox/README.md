@@ -49,7 +49,7 @@ current guest PNG/page is produced.  The profile now carries a real
 empty-password NSS SQL store (120 `C,,` CA roots, host CA bundle); host Firefox
 opens/writes it and the harness extracts/querying the guest copy.  Guest NSS
 open remains blocked with guest startup.  See
-`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/FIREFOX_PROFILE.md`.
+`tests/firefox/evidence-2026-11-23-nss.txt` and `docs/COMPAT.md`.
 `--stage all` marks remaining stages BLOCKED/not attempted instead of queuing
 commands behind an unresponsive shell.
 
@@ -99,4 +99,4 @@ The harness reports the staged NSS policy (`nss-policy.json`: 120 roots, `C,,`,
 SHA-256s), the host-Firefox open/write proof, and the extracted guest
 `cert9.db`/`key4.db`/`pkcs11.txt` with a `certutil -L` root count.  It never
 fakes a certificate store and never turns a blocked guest start into a
-page-render PASS.  See `docs/FIREFOX_PROFILE.md` and `docs/FIREFOX.md`.
+page-render PASS.  See `docs/COMPAT.md`.

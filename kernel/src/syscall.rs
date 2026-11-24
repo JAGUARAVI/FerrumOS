@@ -65,7 +65,7 @@ const SYS_READLINK: u64 = 53;
 const SYS_DUP2: u64 = 54;
 /// Native spawn with argv/envp/stdio (shell ABI).
 const SYS_SPAWN_EX: u64 = 55;
-/// Native in-place exec with argv/envp (`docs/NATIVE_EXEC.md`).
+/// Native in-place exec with argv/envp (`docs/SYSCALL_ABI.md`).
 const SYS_EXEC: u64 = 56;
 /// Native parent -> Linux x86_64 child bridge.
 const SYS_SPAWN_LINUX: u64 = 57;
@@ -84,7 +84,7 @@ const SYS_SETPGID: u64 = 67;
 
 // Native IPC/device block.  `SYS_IOCTL` (58) is shared with the terminal
 // block above; 68..=76 are the AF_UNIX/memfd/device additions.
-/// `socketpair(AF_UNIX, type, proto, fds)` (`docs/NATIVE_IPC.md`).
+/// `socketpair(AF_UNIX, type, proto, fds)` (`docs/USERLAND.md`).
 const SYS_SOCKETPAIR: u64 = 68;
 /// `bind(fd, sockaddr_un, len)`.
 const SYS_BIND: u64 = 69;
@@ -148,7 +148,7 @@ const ENOTSOCK_NATIVE: i64 = EINVAL;
 // `SYS_IOCTL` and the PTY data path return the Linux errno values for the
 // terminal subset (EIO -5, ENXIO -6, ENOTTY -25, EPERM -1), matching the
 // PTY/termios core in kernel/src/pty.rs.  `EIO` and `EFAULT` therefore share
-// the value -5 in the native table; see docs/NATIVE_TERMINAL.md.
+// the value -5 in the native table; see docs/SHELL.md.
 const EIO_NATIVE: i64 = -5;
 const ENXIO: i64 = -6;
 

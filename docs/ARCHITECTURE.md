@@ -1,852 +1,752 @@
 # FerrumOS architecture
 
-This document describes what the code in this tree actually does. Where the
-implementation is incomplete, it says so. Numbers (sizes, addresses, counts)
-are taken from the source and should be treated as the current contract.
+FerrumOS is a monolithic 64-bit x86_64 operating system written in `no_std`
+Rust. The kernel has no third-party crates, no libc, and no Linux VM under it.
+Its load address is non-relocatable physical `0x01000000` (16 MiB), immediately
+above the `4..16 MiB` physical window used by Linux-ABI user images. Both
+firmware loaders enter long mode, jump there, and pass a 128-byte `BootInfo`
+structure in `RDI`.
 
-- [Boot flow](#boot-flow)
-- [Boot handoff ABI](#boot-handoff-abi)
-- [Kernel entry and init order](#kernel-entry-and-init-order)
-- [Virtual memory](#virtual-memory)
-- [Physical memory](#physical-memory)
-- [Kernel heap](#kernel-heap)
-- [CPU tables, interrupts, time](#cpu-tables-interrupts-time)
-- [Scheduler and tasks](#scheduler-and-tasks)
-- [System calls](#system-calls)
-- [User address spaces and ELF loading](#user-address-spaces-and-elf-loading)
-- [VFS and initrd](#vfs-and-initrd)
-- [Pipes and file descriptors](#pipes-and-file-descriptors)
-- [Drivers](#drivers)
-- [Console](#console)
-- [Graphical desktop](#graphical-desktop)
-- [ACPI](#acpi)
-- [Safety and security posture](#safety-and-security-posture)
-- [Invariants worth preserving](#invariants-worth-preserving)
+The test machine is QEMU under TCG; this workspace has no `/dev/kvm`. No
+physical-hardware validation is claimed. Userland is freestanding Rust built
+with the host `rustc`, linked at `0x10000400000` (1 TiB + 4 MiB), and uses the
+native ABI (`syscall` v2, with legacy `int 0x80`). Linux x86_64 binaries are a
+separate ABI and a separate loader.
 
----
+Related documents: [BUILDING.md](BUILDING.md) for images and targets,
+[MEMORY.md](MEMORY.md) for the allocator and paging details,
+[IRQ.md](IRQ.md) for interrupt routing, [SMP.md](SMP.md) for AP bring-up,
+[SYSCALL_ABI.md](SYSCALL_ABI.md) and [LINUX_ABI.md](LINUX_ABI.md) for the two
+system-call tables, [FILESYSTEM.md](FILESYSTEM.md) for VFS and on-disk
+formats, [DRIVERS.md](DRIVERS.md), [GRAPHICS.md](GRAPHICS.md) and
+[NETWORKING.md](NETWORKING.md) for device coverage, and
+[SECURITY.md](SECURITY.md) for the security boundary.
 
 ## Boot flow
 
-Two independent loaders produce the same handoff. They share the ABI in
-[BOOT_ABI.md](BOOT_ABI.md); neither depends on the other.
+Two independent loaders produce the same handoff ABI; neither depends on the other.
 
 ### BIOS path
 
 ```
-LBA 0            stage1.S   512 bytes, MBR partition table, 0x55AA
+LBA 0            stage1.S   512-byte MBR, partition table, 0x55AA
 LBA 1 .. 64      stage2.S   32 KiB window, runs at physical 0x8000
-LBA 128 ..       kernel     flat binary, loaded to 0x1000000 (16 MiB)
-LBA 4096 ..      FAT32 ESP  type 0xEF, placed after the kernel by fix_layout
+LBA 128 or tail kernel     flat binary, loaded to 0x01000000 (16 MiB);
+                           fix_layout.py puts it at LBA 921600 when it
+                           does not fit before the ESP
+LBA 2048 ..      FAT32 ESP  type 0xEF, 65 MiB slot
+LBA 135168 ..    FFS2       type 0x99, 384 MiB data partition
 ```
 
-1. **stage1** (16-bit real mode, loaded by the firmware at `0x7C00`) requires
-   INT 13h extensions, reads 64 sectors from LBA 1 to `0x0000:0x8000` via a
-   disk address packet, and jumps there. The MBR also carries one partition
-   entry for the ESP so the same image is mountable.
-2. **stage2** sets up a COM1 diagnostic console, enables A20, collects the
-   E820 map into `0x6800`, reads its kernel header (patched by
-   `tools/mkdisk.py` at file offset `0x1F00`, i.e. linear `0x9F00`), and copies
-   the kernel to `0x100000` in protected mode, one chunk at a time. It then
-   tries VBE for a 32-bpp linear framebuffer (falling back to VGA text),
-   scans for the ACPI RSDP in the EBDA and the top of low memory, builds
-   identity page tables covering `0..4 GiB` with 2 MiB pages, enables PAE and
-   long mode, and jumps to `0x100000` with `RDI` pointing at the `BootInfo` at
-   `0x6000`.
-3. The kernel replaces those page tables with its own 8 GiB map as its first
-   memory action (see below), so the loader's 4 GiB map only has to survive
-   until `vmm::init`.
+1. **stage1** (`boot/stage1.S`, real mode at `0x7C00`) requires INT 13h
+   extensions (`AH=0x41`, `BX=0x55AA`), reads 64 sectors from LBA 1 to
+   `0000:8000`, and jumps there. The MBR carries the ESP entry too.
+2. **stage2** (`boot/stage2.S`, linked at `0x8000`) initialises COM1, enables
+   A20, collects E820 at `0x6800`, scans for the RSDP, and loads the kernel in
+   64-sector chunks through a `0x10000` bounce buffer into `0x01000000`. The
+   header patched at file offset `0x1F00` (linear `0x9F00`) carries `KERN`,
+   LBA, sector count and `load_addr`; stage2 rejects a kernel starting below
+   16 MiB, exceeding 80 MiB, or claiming over 131,072 sectors.
+3. stage2 tries VBE (else VGA text), builds `BootInfo` at `0x6000` and a
+   `0..4 GiB` 2 MiB identity map at `0x70000..0x75FFF`, enters long mode with
+   `RSP = 0x90000`/`RDI = 0x6000`, and jumps to `0x01000000`. The kernel
+   replaces those tables at `vmm::init`.
 
 ### UEFI path
 
-`boot/uefi/BOOTX64.EFI` is a freestanding PE32+ application (clang +
-lld-link, no EDK2, no gnu-efi). It:
+`boot/uefi/loader.c` is a freestanding PE32+ application built with clang and
+`lld-link`; it does not use EDK2 or gnu-efi.
 
-1. opens the volume it was loaded from and reads `\kernel.bin`;
-2. claims a fixed set of physical pages for `BootInfo` (`0x7000`), the memory
-   map (`0x8000`), the trampoline (`0x30000`), page tables (`0x40000`) and a
-   trampoline stack (`0x8F000`);
-3. builds a 4 GiB identity map with 2 MiB pages, extending it only if the GOP
-   framebuffer lives above 4 GiB;
-4. locates GOP and picks an RGBX/BGRX or BitMask 32-bpp mode, falling back to
-   1024x768 / 1280x800 / 800x600;
-5. finds the ACPI 2.0 (or 1.0) RSDP in the configuration table;
-6. converts the UEFI memory map to the ABI's 24-byte entries, coalescing
-   adjacent same-type ranges;
-7. calls `ExitBootServices` inside a silent, allocation-free critical section
-   (EDK2 changes the map key on every call), retrying on a stale key;
-8. runs a 49-byte position-independent trampoline that clears interrupts,
-   points `CR3` at `0x40000`, and jumps to `0x100000` with `RDI = 0x7000`.
+1. It opens its own volume, reads `\kernel.bin`, and claims the kernel window
+   at `0x01000000` with one contiguous 64 MiB `AllocateAddress` when free. If
+   OVMF owns ACPI NVS/runtime pages inside, it claims conventional runs,
+   stages the image below 4 GiB, calls `ExitBootServices`, and copies up.
+2. Fixed structures: `BootInfo` at `0x7000`, memory map at `0x8000`,
+   trampoline at `0x30000`, eight page-table pages at `0x40000`, scratch stack
+   ending at `0x90000`.
+3. It builds a 4 GiB identity map with 2 MiB pages and a spare 1 GiB window
+   when GOP starts above 4 GiB, selects a 32-bpp RGBX/BGRX or BitMask mode
+   (1024x768 / 1280x800 / 800x600 fallbacks), and finds the ACPI 2.0 or 1.0
+   RSDP in the configuration table.
+4. It converts the UEFI map to 24-byte entries (coalesced into a 128-entry
+   buffer; filling it is fatal), calls `ExitBootServices` in an allocation-free
+   loop that retries a stale map key, then runs the position-independent
+   trampoline: clear interrupts/direction flag, drop `CR4.PGE`,
+   `CR3 = 0x40000`, `RDI = 0x7000`, `RSP = 0x90000`, jump to `0x01000000`.
 
-`boot/uefi/README.md` documents the firmware quirks (the ACPI NVS hole at
-`0x800000` under OVMF/q35, 48-byte descriptors, `-nodefaults` hiding the VGA
-device) and the self-checking probe kernel that verifies the handoff.
+Evidence: `boot/stage1.S`, `boot/stage2.S`, `boot/uefi/loader.c`,
+`boot/uefi/trampoline.S`, `boot/uefi/bootinfo.h`, `tools/build_boot.sh`,
+`tools/mkdisk.py`, `tools/build_uefi.sh`; `make test` (BIOS and UEFI) and
+`make verify`.
 
----
+`tools/mkdisk.py` builds a 512 MiB sparse hybrid image with that layout: the
+data payload must start with `FFS2\r\n\0\0` and no other data format is
+accepted; the kernel flat binary is capped at 64 MiB. Evidence:
+`tools/mkdisk.py` (`SECTOR`, `STAGE2_SECTORS`, `KERNEL_LBA`, `ESP_LBA`,
+`FS_LBA`, FFS2 magic check), `Makefile` (`ESP_MB := 64`, `FS_MB := 384`),
+`make verify`.
 
 ## Boot handoff ABI
 
-`BootInfo` is 128 bytes, `repr(C)`, magic `0x534F4D5552524546` ("FERRUMOS"
-little-endian). The full field table is in [BOOT_ABI.md](BOOT_ABI.md); the
-kernel's copy is `kernel/src/bootinfo.rs`. In summary it carries:
+`BootInfo` is 128 bytes and `repr(C)`. The kernel copy is
+`kernel/src/bootinfo.rs`; the loader copy is `boot/uefi/bootinfo.h` with
+`_Static_assert(sizeof(BootInfo) == 128)`.
 
-* `boot_type` (1 BIOS, 2 UEFI) and `version`;
-* kernel physical base/size (`0x1000000` / 64 MiB reservation);
-* a physical pointer to `MemMapEntry[]` with count and stride;
-* framebuffer address, geometry, pitch, bpp, channel masks and a `present`
-  flag (0 means "use VGA text at `0xB8000`");
-* the physical RSDP, or 0;
-* a `tsc_hz` field the loaders leave zero; the kernel calibrates.
+| Offset | Type | Field | Meaning |
+|-------:|------|-------|---------|
+| 0 | `u64` | `magic` | `0x534F4D5552524546` = `FERRUMOS` little-endian |
+| 8 | `u32` | `boot_type` | 1 = BIOS, 2 = UEFI |
+| 12 | `u32` | `version` | 1 |
+| 16 | `u64` | `kernel_phys` | must be `0x01000000` |
+| 24 | `u64` | `kernel_size` | reserved bytes; both loaders pass 64 MiB |
+| 32 | `u64` | `memmap_ptr` | physical pointer to `MemMapEntry[]` |
+| 40 | `u32` | `memmap_count` | 1..=256 in the kernel validator |
+| 44 | `u32` | `memmap_stride` | must be 24 |
+| 48 | `u64` | `fb_addr` | physical framebuffer, 0 if none |
+| 56..84 | `u32` x8 | `fb_width`, `fb_height`, `fb_pitch`, `fb_bpp`, `fb_red_mask`, `fb_green_mask`, `fb_blue_mask`, `fb_present` | geometry, channel masks and validity flag (32 bpp only) |
+| 88 | `u64` | `rsdp` | physical ACPI RSDP, 0 if unknown |
+| 96 | `u64` | `tsc_hz` | loaders pass 0; the kernel calibrates |
+| 104 | `u64[3]` | `reserved` | zero |
 
-`BootInfo::validate()` rejects a bad magic, a version other than 1, a stride
-that is not `size_of::<MemMapEntry>()`, a count outside `1..=256`, a null map
-pointer, and a kernel placement other than `0x1000000` with a size below 1 MiB.
+Each `MemMapEntry` is 24 bytes: `u64 base`, `u64 len`, `u32 kind`,
+`u32 attr`. The kernel rejects bad magic/version/stride/count, a null map,
+a base other than `0x01000000`, a size below 1 MiB, and overflow.
 
-The memory map types are `1` usable, `2` reserved, `3` ACPI reclaim, `4` ACPI
-NVS, `5` bad. The UEFI loader maps `EfiConventionalMemory` to 1, ACPI reclaim
-to 3, ACPI NVS to 4, and everything else to 2 — including loader and boot
-services memory, which the kernel never reclaims.
+Memory-map types: 1 = usable (`EfiConventionalMemory`), 2 = reserved
+(everything else, including boot services and loader memory), 3 = ACPI reclaim,
+4 = ACPI NVS, 5 = bad. The kernel never reclaims firmware memory: ACPI
+reclaim/NVS and boot-services ranges stay reserved. `pmm::init` additionally
+reserves the low 1 MiB, the kernel window `0x01000000..0x05000000`, the
+`4..16 MiB` Linux low window, the `BootInfo` and memory-map pages, the
+framebuffer range, and the PMM metadata.
 
----
+Evidence: `kernel/src/bootinfo.rs`, `boot/uefi/bootinfo.h`,
+`boot/stage2.S` (`build_bootinfo`), `kernel/src/pmm.rs` (`pmm::init`).
 
-## Kernel entry and init order
+## Kernel entry and initialisation
 
 `kernel/src/entry.s` runs with paging already on:
 
-1. `cli`, `cld`, stash `RDI` (BootInfo) in `r15`;
-2. clear `CR0.EM`/`CR0.TS`, set `CR0.MP`; set `CR4.OSFXSR | OSXMMEXCPT`;
-   `fninit`; load a sane `MXCSR` (`0x1F80`);
-3. zero `.bss` (this covers the static page tables, scheduler tables, PMM
-   bitmap and every `static mut`);
-4. set `RSP` to `__stack_top` (the linker reserves a 512 KiB boot stack right
-   after `.bss`) and call `kernel_main(bi)`.
+`_start` clears interrupts and the direction flag, saves `RDI` (BootInfo) in
+`r15`, clears `CR0.EM`/`CR0.TS` and sets `CR0.MP`, enables
+`CR4.OSFXSR | CR4.OSXMMEXCPT`, runs `fninit` with `MXCSR = 0x1F80`, zeroes
+`.bss` (static page tables, scheduler tables, PMM state, every `static mut`),
+sets `RSP = __stack_top` (512 KiB boot stack), and calls `kernel_main(bi)`.
 
-`kernel_main` then runs subsystem init in a deliberate order, mirroring what
-each step needs:
+`kernel_main` prints the handoff line, validates `BootInfo`, dumps the memory
+map, then initialises subsystems in a load-bearing order:
 
-| Step | Module | Why here |
-|------|--------|----------|
+| Order | Modules | Why |
+|------:|---------|-----|
 | 1 | `serial` | earliest output, no dependencies |
-| 2 | `vmm::init` | installs the 8 GiB identity map; everything after can use physical addresses as pointers |
-| 3 | `pmm::init` | needs the 8 GiB map to scan/free pages |
-| 4 | `console::init` | needs the framebuffer address; may map it if above 8 GiB |
-| 5 | `heap::init` + `heap::stress(32)` | slab caches over PMM pages; a boot-time sanity check |
-| 6 | `gdt`, `idt` | TSS, kernel/user segments, exception gates |
-| 7 | `pic`, `pit`, `keyboard`, `serial_input`, `mouse` | IRQ hardware; PIC is remapped before handlers are unmasked |
-| 8 | `cpu::sti` then `pit::calibrate_tsc` | TSC calibration needs interrupts for PIT ticks |
-| 9 | `vfs::init` | parses the embedded initrd |
-| 10 | `acpi::init` | MADT CPU count, FADT, S5 type, reset register |
-| 11 | `sched::init` | creates idle + `ksh`; starts preemption |
-| 12 | `sched::start` | never returns |
+| 2-4 | `vmm::init`, `pmm::init`, `vmm::init_high` | low 8 GiB identity map; PMM metadata below 8 GiB; extend to 64 GiB (slow path needs the PMM) |
+| 5-7 | `frame::init`, `console::init`, `heap::init` + `stress(32)` | frame metadata from the PMM; framebuffer console; slab caches and boot sanity check |
+| 8 | `gdt::init`, `idt::init`, `linux::init` | per-CPU GDT/TSS, exception gates, SYSCALL MSRs (GDT selectors must exist) |
+| 9-11 | `irq`, `pic`, `pit`, input devices, `cpu::sti`, `calibrate_tsc` | legacy routing, 1000 Hz tick, TSC calibration with interrupts on |
+| 12-13 | `usb`, `drm`, `hda`, `vfs::init` | optional devices before device nodes; initrd and `/tmp`, `/dev` |
+| 14-16 | `acpi::init`, `print_topology`, `smp::init`, `ioapic::init` | RSDP/MADT/FADT/DSDT; APs wait for the scheduler; IOAPIC after the BSP LAPIC |
+| 17-18 | `net`, `nvme`, `ahci`, `diskfs::init` -> `mount_boot` | controllers; auto-mount FFS2 at `/disk` and FAT32 at `/esp` |
+| 19-21 | `sched::init`, `smp::release_aps`, `sched::start` | idle tasks and shell; release APs only after their idle tasks exist; never returns |
 
-Kernel-side boot time is printed as `boot complete in N ms` and is measured
-with the PIT; on this machine it is about **50 ms**, most of which is the TSC
-calibration window (a fixed 50 ms sleep) rather than real work.
+The PMM needs the VMM (bitmaps are physical addresses); `init_high` needs the
+PMM (2 MiB fallback page directories); `sched::init` needs `smp::init` (one
+idle task per online AP), and APs spin on `START_SCHED` until `release_aps`.
 
----
+Current build facts from the linked ELF:
+
+```text
+__kernel_start = 0x01000000
+__kernel_end   = 0x01c8e000
+__stack_top    = 0x01d0e000
+build/kernel.bin = 11,946,432 bytes
+```
+
+The image, BSS, and 512 KiB boot stack occupy 13.05 MiB of the 64 MiB growth
+bound. The linker asserts `__kernel_start == 0x01000000` and
+`__stack_top <= __kernel_start + 0x04000000`; both pass.
+
+Evidence: `kernel/src/entry.s`, `kernel/src/main.rs`, `kernel/linker.ld`;
+`nm` on `kernel/target/x86_64-unknown-none/release/ferrum-kernel`;
+`make test` and `make verify`.
 
 ## Virtual memory
 
-`kernel/src/vmm.rs`. The kernel runs on its own `PML4` (a static, page-aligned
-`PageTable`) and keeps a **full identity map of physical memory up to 8 GiB**.
-That choice is the backbone of the design: `phys_to_virt(pa) == pa`, so the
-kernel can dereference any physical page it owns, walk any page table, and
-copy into a user page without a temporary mapping or a `memcpy` window.
+`kernel/src/vmm.rs` maintains a static, page-aligned kernel `PML4`. The
+kernel executes from its physical address; there is no higher-half kernel
+text. The design bedrock is `phys_to_virt(pa) == pa` for all managed physical
+memory up to the 64 GiB ceiling.
 
-### PML4 layout
+| PML4 entry | Virtual range | Contents |
+|-----------:|---------------|----------|
+| 0 | `0x0000_0000_0000_0000` .. `0x0000_000F_FFFF_FFFF` | identity map of `0..64 GiB` |
+| 2 | `0x0000_0100_0000_0000` .. | native user image/heap/mmap (`USER_BASE`) |
+| 4 | `0x0000_0200_0000_0000` .. | native framebuffer mapping (`USER_FB_BASE`) |
+| 256 | `0xFFFF_8000_0000_0000` .. | kernel stacks, 512 GiB |
+| 288 | `0xFFFF_9000_0000_0000` .. | benchmark-only 4 KiB alias window |
+| 384..=394 | `0xFFFF_C000_0000_0000` .. | device MMIO windows, one PML4 slot each |
 
-| Entry | Covers | Contents |
-|-------|--------|----------|
-| `PML4[0]` | `0x0000_0000_0000_0000` – `0x0000_000F_FFFF_FFFF` | identity map: `PDPT` → 8 × `PD` → 512 × 2 MiB huge pages = 8 GiB |
-| `PML4[2]` | `0x0000_0100_0000_0000` … | user image/heap/mmap (`USER_BASE`), per-process |
-| `PML4[4]` | `0x0000_0200_0000_0000` … | user framebuffer mapping (`USER_FB_BASE`), per-process |
-| `PML4[256]` | `0xFFFF_8000_0000_0000` … | kernel task stacks: `KSTACK_PDPT` → `KSTACK_PD` |
+`vmm::init` maps the first 8 GiB with 2 MiB huge pages
+(`PRESENT | WRITE | GLOBAL`) using eight static page directories. It installs
+the kernel-stack PDPT at PML4[256], enables `EFER.NXE`, `CR4.PGE`, and
+`CR4.SMEP`/`SMAP`/`PCIDE` when the CPU supports them, sets `CR0.WP`, and loads
+the new `PML4`.
 
-The identity map uses **2 MiB pages** (`HUGE`), `PRESENT|WRITE|GLOBAL`. There
-is no separate direct-map window and no higher-half kernel text: the kernel
-executes from its physical address. The high half exists only for stacks,
-which keeps kernel stacks out of the identity map and gives each one a guard.
+`vmm::init_high` extends the same PDPT to `PHYS_MAX = 64 GiB`, using 1 GiB
+pages when CPUID.80000001H:EDX.PDPE1GB and `CR4.PSE` are available; otherwise
+it allocates 56 page directories from the PMM (below 8 GiB) and maps 2 MiB
+pages. The boot log states which leaf size is in use.
 
-### Kernel stacks
+`KSTACK_BASE = 0xFFFF_8000_0000_0000`, `KSTACK_SLOT = 64 KiB`, 128 slots.
+`map_kstack(slot)` maps pages `1..16` of the slot with
+`PRESENT | WRITE | NX`; page 0 is left unmapped as a guard page. The initial
+`%rsp` is `base + 64 KiB`. Overflow hits the guard and faults in kernel mode,
+which is a panic rather than silent corruption.
 
-`KSTACK_BASE = 0xFFFF_8000_0000_0000`, one slot per task, `KSTACK_SLOT = 64
-KiB`, 128 slots (512 GiB of address space). `map_kstack(slot)` allocates 4 KiB
-pages for pages `1..16` and leaves **page 0 unmapped as a guard page**. The
-stack grows down from `base + 64 KiB`; overflow hits the guard and faults in
-kernel mode, which is a panic rather than silent corruption.
+### Protection and PCID
 
-### Privilege and protection bits
+- User pages are `PRESENT | USER`, `WRITE` only for writable segments, `NX`
+  unless executable; kernel mappings are supervisor-only. CR0.WP honors
+  read-only supervisor pages. SMEP blocks ring-0 execution of user pages; SMAP
+  blocks implicit supervisor access to user virtual addresses, while explicit
+  user copies use the identity map after a page-table check.
+- The kernel's own identity map is RW and executable for all RAM; it does not
+  split text/rodata into RX/NX leaves. The Linux PML4 builds a finer
+  supervisor view (text RX, rodata NX, data/BSS/stack RW+NX); see
+  [LINUX_ABI.md](LINUX_ABI.md).
+- Each live address space gets a unique nonzero PCID when PCID+INVPCID exist;
+  the kernel PML4 uses PCID 0. A switch changes only the tag when the PML4 base
+  is unchanged; a full flush uses INVPCID type 2 because `MOV CR3` does not
+  invalidate with `CR4.PCIDE=1`. There is no KPTI.
 
-After building the map, `vmm::init`:
+`map_page`/`unmap_page` walk four levels and allocate intermediate tables
+through a caller closure. They refuse to split a `HUGE` entry; a 4 KiB request
+inside a 2 MiB identity page returns false. `walk`/`translate` are read-only
+traversals used by ELF loading, user copies and diagnostics. `flush_tlb` uses
+INVPCID when PCID is enabled and a CR3 reload otherwise. `map_alias_4k` is a
+benchmark-only 4 KiB mapping in PML4[288], bounded to 512 GiB virtual and
+256 MiB per request; no other subsystem uses that slot.
 
-* sets `EFER.NXE` when CPUID reports NX, so the `NX` bit in entries takes
-  effect;
-* sets `CR4.PGE` (global pages), `CR4.SMEP`, and `CR4.SMAP` when available;
-* sets `CR0.WP`, making read-only supervisor mappings actually read-only;
-* loads `CR3` with `kernel_pml4_phys()` and marks the VMM ready.
-
-### Page-table manipulation
-
-`map_page` and `unmap_page` walk four levels and allocate intermediate tables
-through a caller-supplied closure (`|| pmm::alloc_zeroed_page()`), so the same
-code serves the kernel map, user maps and device mappings. They refuse to
-split a `HUGE` entry; a 4 KiB request that lands inside a 2 MiB identity page
-returns false. `walk`/`translate` are read-only traversals used by the ELF
-loader and by the user-copy routines.
-
-`flush_tlb()` reloads `CR3`; `flush_page(va)` is `invlpg`. There is no PCID
-usage even when the CPU has it, so a CR3 switch flushes more than necessary.
-
----
+Evidence: `kernel/src/vmm.rs` (`PHYS_MAX`, `KSTACK_*`, `init`, `init_high`,
+`map_page`, `walk`, `pcid_*`), `kernel/src/cpu.rs`; `make test-pmm`,
+`tests/perf/run_bench.py` for the alias benchmark. Detailed PMM/page-cache
+measurements belong to [MEMORY.md](MEMORY.md).
 
 ## Physical memory
 
-`kernel/src/pmm.rs`. An **order-based buddy allocator** with per-CPU
-order-0 caches, backed by an exact allocation bitmap, one bit per 4 KiB page,
-covering usable RAM up to a 64 GiB design ceiling (12 GiB tested).  The bitmap
-and the per-page state/order metadata are placed below 8 GiB while the high
-identity map is built, so their size depends on the machine rather than a
-fixed `.bss` reservation.  Metadata is ~22 MiB at 64 GiB and ~356 KiB at
-1 GiB; see [PMM.md](PMM.md).
+`kernel/src/pmm.rs` is an order-based buddy allocator with per-CPU order-0
+caches. It manages 4 KiB pages from the highest usable physical address,
+capped at 64 GiB. Orders `0..=24` cover a 64 GiB block; the public contiguous
+API is capped at `MAX_CONTIG_PAGES = 65536` pages (256 MiB).
 
-Initialisation starts with every page marked used, then frees every page in
-each `MEM_USABLE` range, then re-reserves:
+- An exact allocation bitmap records every page; a state byte distinguishes
+  free-block orders, interior, cached, reserved and allocated pages; per-order
+  block-start bitmaps make split/coalesce cheap.
+- Sixteen per-CPU caches hold up to 64 order-0 pages each and refill 32 at a
+  time, bounding memory stranded outside the global lists.
+- Metadata is one boot reservation at 32 MiB when possible (never below
+  16 MiB), addressable by the initial 8 GiB identity map. Reservations: first
+  1 MiB; kernel `0x01000000..0x05000000`; `4..16 MiB` Linux window;
+  `BootInfo`, memory map, framebuffer, PMM metadata.
+- There is no per-page refcount in the PMM. `free_page` refuses reserved
+  pages and reports double frees; freeing a mapped page is a caller bug.
+  Shared/COW/page-cache ownership uses the dense frame database in
+  `kernel/src/frame.rs`, one 16-byte record per managed frame, allocated from
+  the PMM at boot. `alloc_contig` drains caches before allocating so pages can
+  coalesce.
 
-* the first 1 MiB (BIOS data, EBDA, VGA, MBR, stage2, loader structures);
-* the kernel window `kernel_phys .. kernel_phys + 64 MiB` — the whole reserved
-  image+stack bound at 16 MiB, whether used or not;
-* the `BootInfo` page and the memory-map pages;
-* the framebuffer range (`pitch × height`) when `fb_present != 0`;
-* physical `4..16 MiB`, the low virtual window reserved for Linux ELF images
-  (see [LINUX_ABI.md](LINUX_ABI.md)). The kernel image and boot stack live at
-  16 MiB and above; the linker asserts they stay below 16 MiB + 64 MiB;
-* the PMM bitmap, per-page state bytes and per-order block bitmaps.
+The frame database is initialised in `kernel_main`; its owner/flags fields and
+the VFS page-cache LRU cover shared, COW and cache-backed pages. See
+[MEMORY.md](MEMORY.md) for the full allocator/frame/page-cache contract.
 
-After reservations, every remaining free run is decomposed into naturally
-aligned buddy blocks.  `alloc_page` pops from the current CPU's order-0 cache
-and refills it from the buddy order bitmaps; `alloc_page_below/above` split a
-block inside the requested window.  `alloc_contig(pages)` drains every cache
-first (so cached pages can coalesce), allocates a power-of-two block and
-returns the unused tail; it is capped at 65,536 pages (256 MiB), and
-`alloc_contig_aligned` also allocates at least the requested alignment.
-Freeing coalesces buddies in O(1) using the order bitmaps.
-
-Consequences worth knowing:
-
-* all usable RAM up to 64 GiB is managed (1 GiB identity pages above 8 GiB);
-* with less than ~1 MiB of usable RAM the kernel cannot boot;
-* the bitmap/state metadata size follows the managed range (12 GiB tested);
-* there is no page refcount: freeing a page that is still mapped is a bug;
-* `free_page` refuses reserved pages and reports double frees explicitly via
-  `pmm::faults()`/`Stats`, but a double free is still a caller bug.
-
----
+Evidence: `kernel/src/pmm.rs` (`MAX_ORDER`, `CACHE_PAGES`, `init`),
+`kernel/src/frame.rs`, `kernel/src/main.rs`; `make test-pmm`
+(`pmmselftest` and `pmmbench`), `tests/pmm/pmm_test.py`.
 
 ## Kernel heap
 
-`kernel/src/heap.rs`, layered on the PMM.
+`kernel/src/heap.rs` layers Rust's global allocator on the PMM.
 
-* **Small objects** (≤ 2048 bytes) go to one of 8 slab caches:
-  `16, 32, 64, 128, 256, 512, 1024, 2048` bytes. `cache_for(size)` picks the
-  first cache that fits. Each slab is one 4 KiB page with a 32-byte header
-  (`magic`, object size, capacity, free count, `next`, freelist) and a singly
-  linked freelist threaded through the objects. The fast path is: current slab
-  has a free object → pop the freelist head → decrement counters. That is why
-  the measured round trip is around 10 ns.
-* **Large objects** (> 2048 bytes) get physically contiguous pages via
-  `alloc_contig`, with a 64-byte header (`magic "FERRLARG"`, size, page count,
-  physical base) in front of the payload. A single allocation is capped at
-  4096 pages.
-* `kfree` decides which path it is on by inspecting the page containing the
-  pointer (slab magic) and then the 64 bytes before the pointer (large magic).
-  It validates alignment and refuses double frees by checking the slab's free
-  count; a pointer into the middle of an object is silently ignored rather
-  than corrupting the freelist.
-* `krealloc` grows by allocate-copy-free; it never shrinks in place.
-* One `IrqSpinLock` serialises the whole heap. With a single CPU and
-  interrupts disabled inside the lock, this is sufficient; it is not an SMP
-  allocator.
+- **Small** (16, 32, 64, 128, 256, 512, 1024, 2048 bytes): one 4 KiB slab page
+  per cache refill, 32-byte slab header, freelist threaded through objects.
+- **Large** (2049 bytes .. below 2 MiB): physically contiguous pages with a
+  64-byte `FERRLARG` header (size, page count, physical base).
+- **Huge** (2 MiB and above): 2 MiB-aligned contiguous run, tracked in 64
+  external slots and mapped by existing 2 MiB identity leaves.
 
-`heap::stress(rounds)` allocates a mixed set of 64 blocks per round, fills
-them with a pattern, frees half, verifies the rest byte-for-byte, then frees
-everything. It runs at boot (32 rounds) and again in `selftest`.
+A single `IrqSpinLock` serialises the heap. The slab fast path pops the current
+slab freelist. `kfree` identifies slab pages by magic and large allocations by
+the header before the pointer, validates alignment and guards double frees.
+`krealloc` grows by allocate-copy-free. A single large allocation is capped at
+`MAX_CONTIG_PAGES` (256 MiB); the huge path falls back to the legacy 4 KiB-run
+path when no aligned run or tracker slot exists. `heap::stress(32)` allocates, fills, verifies, frees half and re-verifies
+64 blocks per round at boot and in the self-test.
 
----
+Evidence: `kernel/src/heap.rs` (`CACHE_SIZES`, `SLAB_HEADER`, `LARGE_HEADER`,
+`HUGE_ALLOC_THRESHOLD`, `HUGE_SLOTS`, `alloc_huge`, `alloc_large_4k`,
+`stress`), `kernel/src/main.rs`; `selftest` in `tests/cases.txt` and
+`make test`.
 
-## CPU tables, interrupts, time
+## CPU tables, interrupts and time
 
 ### GDT and TSS
 
-`kernel/src/gdt.rs` builds 8 descriptors in a static array:
+Every CPU has its own GDT and 64-bit TSS in fixed arrays of 16 entries. The
+selector values are identical on all CPUs; only the TSS descriptor differs, so
+one shared IDT can be loaded everywhere.
 
-| Selector | Contents |
-|----------|----------|
-| `0x00` | null |
-| `0x08` | kernel code, DPL 0, L=1 |
-| `0x10` | kernel data, DPL 0 |
-| `0x18` | user data, DPL 3 |
-| `0x20` | user code, DPL 3, L=1 |
-| `0x28` | TSS (16-byte system descriptor split over two slots) |
+Selectors: `0x00` null, `0x08` kernel code (DPL 0, L=1), `0x10` kernel data,
+`0x18` user data (DPL 3), `0x20` user code (DPL 3, L=1), `0x28` TSS (a 16-byte
+system descriptor over two slots). The TSS carries `rsp0`, rewritten on every
+context switch; its I/O map base is past the structure, so user code has no
+port access. `gdt_load` performs `lgdt`, reloads `CS` with a far return, and
+reloads `DS/ES/FS/GS/SS`.
 
-The TSS carries `rsp0`, which the scheduler rewrites on every context switch
-(`gdt::set_kernel_stack(next.kernel_stack_top)`), and an I/O map base past the
-end of the structure (no user I/O port access). `gdt_load` in assembly does
-`lgdt`, a far return to reload `CS`, and reloads `DS/ES/FS/GS/SS`.
+### IDT and exceptions
 
-### IDT
+`kernel/src/idt.rs` installs 256 gates from the assembly `isr_table`:
 
-`kernel/src/idt.rs` installs 256 gates from an assembly `isr_table`:
+| Vector(s) | Use | Gate |
+|-----------|-----|------|
+| `0..31` | CPU exceptions | interrupt gate, DPL 0 (vector 3 DPL 3) |
+| `32..47` | remapped legacy IRQs | interrupt gate |
+| `0x41` | local APIC timer | interrupt gate |
+| `0x60..0x7f` | MSI/MSI-X | interrupt gate |
+| `0x80` | native `int 0x80` | interrupt gate, DPL 3 |
+| `0xf1`, `0xf2` | reschedule, TLB shootdown | interrupt gate |
+| `0xff` | spurious APIC | plain `iretq` |
 
-* vectors `0..47`: CPU exceptions (`0..31`) and remapped IRQs (`32..47`),
-  interrupt gates, DPL 0 — except vector 3 (breakpoint) which is DPL 3;
-* vector `0x80`: the syscall gate, DPL 3, so ring 3 can `int 0x80`;
-* vector 255: a catch-all that panics.
+Assembly stubs normalise the stack into a `TrapFrame` (`rax..r15`, `vector`,
+`error`, `rip`, `cs`, `rflags`, `rsp`, `ss`). `interrupt_dispatch` sends
+`< 32` to `exception()`: a CPL-3 fault prints `[user fault]`, error code,
+`rip` and `CR2`, then kills the task with `0x80 | vector`; a kernel fault
+prints registers and halts. `32..47` goes to `irq()`; spurious PIC IRQ7/IRQ15
+are detected through the PIC ISR, IOAPIC routes are serviced then EOI'd on the
+LAPIC, PIC routes are EOI'd on the 8259. `0x80` calls
+`syscall::dispatch`; `0x41` EOIs and calls `sched::on_tick` after native
+signal delivery; `0xf1` EOIs; `0xf2` EOIs, flushes the local TLB and
+acknowledges; MSI vectors run one owner handler and one EOI. Any other vector
+is fatal.
 
-The assembly stubs normalise the stack into a single `TrapFrame`
-(`rax..r15`, `vector`, `error`, `rip`, `cs`, `rflags`, `rsp`, `ss`).
-`interrupt_dispatch` routes by vector:
-
-* `< 32` → `exception()`. A fault taken in user mode (`CS & 3 == 3`) prints
-  `[user fault]`, the error code, `rip` and `CR2`, then `kill_current(0x80 |
-  vector)`; a fault in kernel mode prints registers to both consoles and halts
-  forever.
-* `32..47` → `irq()`. Spurious IRQ7/IRQ15 are detected through the PIC ISR and
-  dropped (with the master EOI a spurious slave IRQ still requires). Otherwise
-  EOI then dispatch: IRQ0 → PIT, IRQ1 → keyboard, IRQ4 → serial RX, IRQ12 →
-  mouse.
-* `0x80` → `syscall::dispatch(frame)`.
-
-`enable_irq`/`disable_irq` mask or unmask on the 8259 pair.
-
-### PIC and timer
+### PIC, IOAPIC, PIT, APIC timer, RTC
 
 `pic::init` remaps the master to `0x20` and the slave to `0x28`, wires the
-slave on IRQ2, starts fully masked, and clears pending state. Drivers unmask
-what they use.
+slave on IRQ2, starts fully masked, and clears pending state; drivers unmask
+what they use. `pit::init` programs channel 0 in mode 2 at
+`1,193,182 / 1000`, so IRQ0 fires at 1000 Hz. The PIT handler increments the
+tick counter, polls serial input, virtio-input and xHCI, calls
+`sched::on_tick`, and emits the SMP heartbeat every two seconds when more than
+one CPU is online.
 
-`pit::init` programs channel 0 in mode 2 with divisor `1193182 / 1000`, so
-**IRQ0 fires at 1000 Hz**. Each tick increments a monotonic counter, polls the
-UART (a belt-and-braces input path for firmware that leaves the 16550
-interrupt latched), and calls `sched::on_tick(frame)`.
+The BSP keeps the PIT/8259 path; `apic::connect_pic` routes LINT0 as ExtINT and
+unmasks it, otherwise enabling the LAPIC would take the PIT away. APs mask
+LINT0/LINT1 and use a periodic local-APIC timer on vector `0x41`, divide-by-1,
+calibrated against the invariant TSC over a nominal 50 ms window.
+`pit::calibrate_tsc` measures the TSC against 50 PIT ticks and stores `tsc_hz`.
 
-`pit::calibrate_tsc` reads the TSC, waits for 50 PIT ticks (`HZ / 20`), reads
-it again, and derives `tsc_hz` from `delta_tsc * HZ / delta_ticks`. Benchmarks
-convert cycles to nanoseconds with that value. The fixed 50 ms wait is the main
-component of the reported boot time.
+`rtc::now` reads CMOS with the update-in-progress wait, handles BCD and
+12-hour mode, and assumes a 2000-based year. `rtc::unix_ms` caches the CMOS
+value and advances it with the PIT, so hot `clock_gettime` calls avoid a slow
+CMOS read; NTP can reset the anchor. There is no time-zone or century model.
 
-### RTC
+IOAPIC/ISA routing, MSI/MSI-X allocation and the `0xf2` shootdown protocol are
+specified in [IRQ.md](IRQ.md); AP-local timer and IPI behaviour is in
+[SMP.md](SMP.md).
 
-`kernel/src/rtc.rs` reads CMOS registers 0x00–0x09 and 0x0B, waits out the
-update-in-progress flag, converts BCD when the chip is in BCD mode, and
-handles the 12-hour PM bit. `date` and the `time` syscall use it. It does not
-handle century registers or time zones — it reports what the firmware RTC
-says.
-
----
+Evidence: `kernel/src/gdt.rs`, `kernel/src/idt.rs`, `kernel/src/isr.s`,
+`kernel/src/pic.rs`, `kernel/src/pit.rs`, `kernel/src/apic.rs`,
+`kernel/src/ioapic.rs`, `kernel/src/msi.rs`, `kernel/src/rtc.rs`;
+`make test`, `make test-irq`, `make test-smp`, `make test-audio`.
 
 ## Scheduler and tasks
 
-`kernel/src/sched.rs`. Preemptive, priority-based, **SMP-aware**: one global
-run queue, per-CPU current/idle/pending state and AP work stealing.  See
-`docs/SMP.md` for AP bring-up and the lock protocol.
+`kernel/src/sched.rs` implements preemptive priority scheduling with one
+global run queue and per-CPU current/idle state. `MAX_TASKS = 128`; the slot
+index is the PID, so a PID is stable until the task is reaped. `Task` records
+state, ABI (`0` native, `1` Linux), priority/quantum, saved `rsp`,
+kernel-stack top/slot, `pml4`/PCID, FS/GS bases, FPU state, credentials,
+signals, descriptor table, process identity, `pinned_cpu`, `on_cpu` and
+`on_rq`.
 
-### Task structure
+States: `UNUSED=0`, `READY=1`, `RUNNING=2`, `BLOCKED=3`, `SLEEPING=4`,
+`ZOMBIE=5`, `STOPPED=6` (job-control stop, resumable by SIGCONT).
 
-128 static `Task` slots (`MAX_TASKS`), each with:
+There are 32 priority levels, each a FIFO linked through `Task.next`, plus a
+32-bit ready bitmap, all shared by every CPU. A CPU selects the lowest
+non-empty level and walks that list for the first `READY` task whose
+`pinned_cpu` is `-1` or equal to the CPU; ineligible priorities are masked in
+a local bitmap copy. Priorities: idle 31, shell 5, native/Linux user 10
+(Linux `nice` maps to levels 7..13), SMP stress 15, default 20. Ring-3 tasks
+and the shell pin to CPU 0; kernel threads use `-1` and may run on APs.
 
-* state byte: `UNUSED 0`, `READY 1`, `RUNNING 2`, `BLOCKED 3`, `SLEEPING 4`,
-  `ZOMBIE 5`;
-* `user` flag, `wait_kind` (`WAIT_NONE`/`WAIT_INPUT`), 8-bit priority,
-  32-bit quantum and ticks left, cumulative `cpu_ticks`;
-* saved `rsp` for the context switch, `kernel_stack_top`, `kstack_slot`;
-* `pml4`, entry point, user stack pointer, `brk` start/current, `mmap_next`,
-  exit code, `fb_mapped`;
-* parent pid, 32-byte name;
-* a shared, refcounted `fdtable` pointer (dynamic descriptor table);
-* a 512-byte `fxsave` area (aligned 16);
-* `pinned_cpu` (-1 = any CPU, otherwise a fixed slot), `on_cpu` (currently
-  executing CPU, -1 = none) and `on_rq`.
+All queue, task-state, slot and idle-pointer mutations take `SCHED_LOCK`, a
+raw IRQ-disabled spinlock. Lock order is
+`IRQs off -> SCHED_LOCK -> PMM/VMM/heap/fdtable locks`. The scheduler never
+sleeps or allocates while holding it.
 
-Slots double as PIDs: the index is the pid, so a pid is stable until the task
-is reaped. `alloc_slot` picks the first unused slot, which means PIDs are
-reused after reaping — fine while there is no pid namespace or epoll-like
-state.
+### Context switch and publication
 
-### Ready queues
+`sched_switch(prev_rsp, next_rsp)` saves `rbx, rbp, r12-r15`, stores `rsp`,
+loads the incoming stack, pops the registers and returns with `RAX = 0`. Save
+and restore are one asm block so no later call overwrites the return address.
 
-32 priority levels (`PRIO_LEVELS`), each a FIFO (`head`/`tail`, singly linked
-through `Task.next`) **shared by every CPU**. A `u32` ready bitmap has one bit
-per non-empty level. A CPU selects the lowest non-empty level, then walks that
-list for the first `READY` task eligible for it (`pinned_cpu < 0` or equal to
-the CPU). This is O(1) in the common case and O(tasks) only when a priority
-contains pinned-away entries; ineligible priorities are masked in a local
-copy rather than spun on.  `remove_from_queues` is O(tasks) and only runs on
-kill/reap.
+The outgoing task is published through the per-CPU `pending` slot, not before
+the switch: `schedule()` stores it there, switches, and the incoming path
+clears `on_cpu` and enqueues it if `READY`. A task is never visible to another
+CPU while its registers are still on the old stack. The switch also installs
+`TSS.rsp0`, CR3/PCID, FS/GS bases and FXSAVE state.
 
-All queue and task-state mutations take `SCHED_LOCK`, a raw IRQ-disabled
-spinlock.  Lock order: `IRQs off -> SCHED_LOCK -> PMM/VMM/heap/fdtable locks`.
-The scheduler never sleeps while holding it.
+### Preemption, idle, blocking
 
-Priorities in the tree: idle 31, shell 5, user programs 10, benchmark workers
-10, kernel workers as created. `sleep_ms` **lowers** a sleeping task's
-priority number by one each time it goes to sleep (aging), which gradually
-raises long sleepers — a crude anti-starvation heuristic. There is no
-priority inheritance.
+`on_tick` runs from the BSP PIT or an AP local-APIC timer with interrupts off.
+It drains deferred wakes, wakes sleepers whose deadline passed, increments
+per-CPU counters, and for a user task decrements the quantum and switches at
+zero. For a kernel task it only sets `need_resched`; the switch happens at the
+next explicit `schedule`/`yield_now` or, for native syscalls, at the
+`preempt_point` after `int 0x80`. Kernel threads are cooperatively preempted,
+not timer-preempted in arbitrary kernel code.
 
-### Context switch
+Each CPU has a private idle task, never queued. The idle loop re-checks the
+queue before `hlt`; an enqueue sends a reschedule IPI to CPUs advertising
+`idle_hint`. `wait_input` blocks for input, `sleep_ms` waits for `wake_tick`,
+`wait_pid` polls child state. `task_exit` drops fd-table references, marks the
+task `ZOMBIE`, records the exit code and reschedules. `reap` frees the address
+space and kernel stack only after `on_cpu` clears; an unreaped zombie keeps
+its slot and pages.
 
-`sched_switch(prev_rsp, next_rsp)` (assembly) pushes `rbx, rbp, r12–r15`,
-stores `rsp` through `prev_rsp`, loads `rsp` from `next_rsp`, pops the same six
-registers, and `ret`s into the resumed task with `RAX=0`.  Save and restore
-are one asm block so no later call can clobber the saved return address (see
-`docs/SMP.md`). `schedule()`:
+Kernel stacks have an 8-slot per-CPU LIFO cache. A cached slot keeps its PTEs,
+so reuse costs a 60 KiB clear instead of 15 page allocations and a TLB
+shootdown. When the cache is full, `reap` unmaps the stack, sends `0xf2` to
+every other online CPU, waits up to 200 ms for acknowledgements, and only then
+returns the physical pages to the PMM. The SMP details are in
+[SMP.md](SMP.md).
 
-1. disables interrupts (`save_and_disable`) and re-enables them on return;
-2. if the previous task was `RUNNING`, marks it `READY`;
-3. stores it in this CPU's **pending** slot and picks the next eligible task
-   (this CPU's idle when none is eligible);
-4. if it is the same task, stays on it (cheap no-op switch);
-5. otherwise sets `RUNNING`, updates this CPU's `current`, writes `TSS.rsp0`,
-   switches `CR3` when the `pml4` differs, restores `IA32_FS_BASE`,
-   `fxsave`s/`fxrstor`s the FPU state, and calls `sched_switch`;
-6. the incoming task (or `task_start_*`) calls `sched_publish_pending`, which
-   clears the outgoing task's `on_cpu` and enqueues it if it is `READY`.  A
-   task is never visible to another CPU before its registers are completely
-   off the old stack.
-
-New kernel threads get a hand-built stack whose return address is
-`task_start_kernel` (publish, `sti`, `kthread_bootstrap`). New user tasks use
-`task_start_user` or `task_start_user_regs` (full GPR image for fork/vfork);
-both publish the pending task before `iretq` to ring 3.
-
-### Preemption
-
-`on_tick` runs from the BSP PIT or an AP local-APIC timer with interrupts
-already off:
-
-* wakes sleepers whose `wake_tick` has passed (only enqueueing tasks that are
-  not still executing on a CPU; otherwise `sched_publish_pending` does it);
-* increments this CPU's `ticks`/`task_ticks` and the current task's
-  `cpu_ticks`;
-* for a **user** task, decrements `ticks_left` and, at zero, sets this CPU's
-  `need_resched` and switches immediately;
-* for a **kernel** task, only sets `need_resched`; the switch happens at the
-  next explicit `preempt_point()` (after a syscall) or blocking call. This
-  avoids switching away from a kernel thread in the middle of arbitrary kernel
-  code, at the cost of coarser kernel preemption.
-
-Each CPU has a private idle task, never placed on the run queue.  After
-returning from `schedule`, the idle loop re-checks the queue before `hlt`; an
-enqueue also sends a reschedule IPI to idle CPUs.
-
-### Blocking, sleeping, waiting
-
-* `wait_input()` blocks the task (`BLOCKED`, `WAIT_INPUT`) and reschedules;
-  `keyboard::push` wakes all input waiters, which then re-check the queue.
-* `sleep_ms(ms)` sets `SLEEPING` with `wake_tick = ticks + ms` and reschedules
-  in a loop until the deadline passes.
-* `wait_pid(pid)` polls child state every 5 ms and returns the exit code.
-* `task_exit(code)` drops the task's fd-table reference, marks it `ZOMBIE`,
-  records the exit code and reschedules; the slot, address space and kernel
-  stack are only freed by `reap`, which the shell and `wait` call. A task that
-  is never reaped leaks its slot and pages.  `reap` refuses a task whose
-  `on_cpu` is still set, unmaps its kernel stack under the scheduler lock,
-  performs a TLB shootdown on the other CPUs (vector `0xF2`) and only then
-  returns the pages to the PMM.  Linux address-space release and thread-group
-  reaping are BSP-only.
-* `kill(pid, code)` refuses the idle task and already-zombie tasks, removes
-  the target from its queue and marks it `ZOMBIE`; if the target is the
-  current task it reschedules from inside `kill_current`.
-
-`kill` does not free anything, and does not interrupt a task blocked inside a
-kernel syscall other than by making it runnable so it observes its state.
-
----
+Evidence: `kernel/src/sched.rs` (`Task`, `TASK_*`, `PRIO_LEVELS`,
+`SchedLock`, `schedule`, `sched_publish_pending`, `on_tick`,
+`release_kstack_cached`, `finalize_reap`), `kernel/src/sched_asm.s`;
+`make test-smp`, `make test`, `make test-linux`, `make test-threads`.
 
 ## System calls
 
-The gate is `int 0x80`. Convention: `rax` = number, arguments in
-`rdi, rsi, rdx, r10, r8, r9`, return in `rax` (negative errno on failure), all
-other registers preserved. The authoritative table is in
-[SYSCALL_ABI.md](SYSCALL_ABI.md) and `kernel/src/syscall.rs`; the live numbers
-are `0..76` (66 retired) and cover process control (`exit`, `fork`-less
-`spawn`, `spawn_ex`, in-place `exec`, `spawn_linux`, `wait`, `kill`, sessions,
-process groups, signals and `wait_status`), I/O (`write`, `read`, `open`,
-`close`, `pipe`, `poll`, `dup2`), filesystem (`readdir`, `stat`, `mkdir`,
-`unlink`, `rename`, `write_file`, metadata and mount/umount), memory (`brk`,
-`mmap`, `munmap`, `mmap_fd`), IPC (`socketpair`/AF_UNIX, `bind`/`listen`/
-`accept`, `sendmsg`/`recvmsg` with `SCM_RIGHTS`, `memfd_create`), and
-introspection (`uname`, `uptime`, `ticks`, `time`, `info`, `ps`, `random`,
-`fb_info`, `fb_map`, `input`, `gui`, `shutdown`).
+Two number tables and three instruction paths exist. The shared `syscall`
+entry selects the table by task ABI; `int 0x80` is the native legacy path.
 
-Dispatch is a single `match` in `syscall::dispatch`. Two properties matter:
+| Property | Native | Linux |
+|----------|--------|-------|
+| Instruction | `syscall` v2 (preferred) or `int 0x80` v1 | `syscall` |
+| Gate | shared `syscall` entry or IDT vector `0x80` (DPL 3) | `IA32_LSTAR` (`linux_syscall_entry`) |
+| Number table | `kernel/src/syscall.rs` | `kernel/src/linux_abi/numbers.rs` and the live match in `kernel/src/linux.rs` |
+| Arguments | `rdi, rsi, rdx, r10, r8, r9` | Linux x86_64 register convention |
+| Return | `rax`, negative errno on failure | `rax`, Linux `-errno` |
+| Stack | TSS `rsp0` | per-task `LINUX_KERNEL_STACK_TOP` plus `swapgs` |
 
-1. **It refuses non-user callers.** If the trap frame's `CS` is not ring 3,
-   the call returns `ENOSYS`. The syscall layer therefore assumes a valid,
-   current user task for every call.
-2. **Every pointer is validated against the current process's page tables.**
-   `user::copy_to_user` and `user::read_user` range-check against
-   `USER_BASE..USER_LIMIT`, walk the page tables, require `PRESENT|USER` (and
-   `WRITE` for copies *to* user memory), then copy through the identity map.
-   Lengths are bounded per call (write/read ≤ 1 MiB, paths < 128 bytes,
-   `write_file` ≤ 4 KiB, `random` ≤ 4 KiB, paths and structs are fixed-size).
-   A copy that crosses a hole fails with `EFAULT` rather than faulting the
-   kernel.
+Native numbers run from 0 to 82; 66 is retired and not dispatched. They cover
+process control (`spawn`, `spawn_ex`, `exec`, `spawn_linux`, `wait`,
+`wait_status`, `kill`, sessions, process groups, signals), I/O, VFS, memory
+(`brk`, `mmap`, `munmap`, `mmap_fd`), AF_UNIX IPC with `SCM_RIGHTS`, memfd,
+poll sets, and introspection (`info`, `ps`, `random`, `fb_info`, `fb_map`,
+`input`, `gui`, `shutdown`).
 
-User strings are **not** NUL-terminated: `open`, `spawn`, `stat`, `mkdir`,
-`unlink`, `readdir` and `write_file` take an explicit length and reject an
-embedded NUL. This avoids `strnlen` on user pointers entirely.
+`int 0x80` dispatch refuses a caller whose trap frame is not ring 3 and refuses
+a task whose `abi` is not native. The shared `syscall` entry checks
+`CURRENT_ABI`: a native task that executes `syscall` is dispatched through the
+native table, while a Linux task is dispatched through the Linux table. A
+Linux task that executes `int 0x80` gets `ENOSYS`. The legacy native `int 0x80`
+path calls `sched::preempt_point()` after the handler; the shared `syscall`
+path does not, and relies on the timer for user preemption.
 
-After dispatch, `sched::preempt_point()` runs, so a kernel-side need-resched
-takes effect at syscall boundaries.
+Every user pointer is validated against the current process's page tables.
+`user::copy_to_user`/`read_user` range-check `USER_BASE..USER_LIMIT`, walk the
+tables, require `PRESENT|USER` (and `WRITE` toward user memory), then copy
+through the supervisor identity map. A hole fails with `EFAULT` instead of
+faulting the kernel. Paths are bounded (under 128 or 256 bytes), bulk read and
+write at 1 MiB, `write_file` at 4 KiB, `mmap_fd` at 32 MiB. Native strings
+are length-delimited; embedded NUL bytes are rejected, so no `strnlen` runs on
+a user pointer.
 
----
+Evidence: `kernel/src/syscall.rs` (`SYS_*`, `dispatch`, `dispatch_raw`),
+`kernel/src/linux.rs` (`linux_syscall_entry`, `init`, `LinuxRegs`),
+`kernel/src/linux_abi/numbers.rs`, `kernel/src/user.rs` (`copy_to_user`,
+`read_user`, `read_user_path`); `make test`, `make test-nativeapi`,
+`make test-linux`, `make test-threads`.
 
 ## User address spaces and ELF loading
 
-`kernel/src/user.rs` and `kernel/src/elf.rs`.
-
-### Layout
+### Native address-space layout
 
 | Range | Size | Purpose |
 |-------|------|---------|
-| `USER_BASE = 0x0000_0100_0000_0000` | — | base (PML4 index 2) |
-| `USER_BASE + 0x0040_0000` | up to 16 MiB | ELF image (`min_page..max_page`) |
-| `USER_BASE + 0x0100_0000 - 0x1_0000` | 64 KiB | stack (16 pages), top at +16 MiB |
-| one page below the stack | 4 KiB | unmapped guard |
-| `USER_HEAP_LIMIT` | — | top of `brk`: stack bottom minus one page |
-| `USER_MMAP_BASE = +0x0200_0000` | 24 MiB | `mmap` region |
-| `USER_MMAP_LIMIT = +0x0380_0000` | — | `mmap` ceiling |
+| `USER_BASE = 0x0000_0100_0000_0000` | 1 TiB base, PML4 index 2 | user window start |
+| `USER_BASE + 0x0040_0000` | up to 16 MiB, <= 4096 pages | static ELF image |
+| `USER_STACK_TOP = USER_BASE + 0x01E0_0000` | 30 MiB; 2 MiB stack below | stack top; `brk` ceiling is stack bottom - 4 KiB |
+| `USER_MMAP_BASE = USER_BASE + 0x01FF_F000` | 32 MiB - 4 KiB | `mmap` start, up to the vDSO |
+| `USER_VDSO_BASE = USER_BASE + 0x03FF_F000` | 4 KiB | read-only native vDSO page |
 | `USER_LIMIT = USER_BASE + 64 MiB` | — | hard user VA limit |
-| `USER_FB_BASE = 0x0000_0200_0000_0000` | framebuffer size | `fb_map` (PML4 index 4) |
+| `USER_FB_BASE = 0x0000_0200_0000_0000` | framebuffer size | `fb_map`, PML4 index 4 |
 
-`new_address_space()` allocates a zeroed PML4 and copies **all 512 kernel
-PML4 entries** into it. User processes therefore share the kernel's identity
-map and kernel stacks; isolation comes from `U/S` bits, not from separate
-tables. This is why there is no KPTI and why a kernel pointer is never exposed
-to user code.
+`new_address_space()` allocates a zeroed PML4 and copies all 512 kernel PML4
+entries, so native processes share the kernel identity map and kernel stacks;
+isolation comes from `U/S` bits. `destroy_address_space()` walks only PML4[2]
+and PML4[4], frees leaf pages (except `SHARED` leaves and framebuffer device
+pages), intermediate tables, and the PML4.
 
-`destroy_address_space()` walks only `PML4[2]` and `PML4[4]`, frees the leaf
-pages under them, frees the intermediate tables and the PML4 itself. The
-identity map is shared and must not be freed — the code is careful to free
-only the two user trees, and the framebuffer tree frees tables but **not**
-leaves (device memory).
+`elf::load` accepts only ELF64 little-endian version 1, `ET_EXEC`,
+`EM_X86_64`, 1..=32 program headers with `phentsize >= 56`, every `PT_LOAD`
+inside `USER_BASE + 0x1000 .. USER_LIMIT`, total image span <= 16 MiB and
+<= 4096 pages. It maps pages `PRESENT | USER | NX`, sets `WRITE` and `NX`
+from segment flags, copies `p_filesz`, zeroes to `p_memsz`, and requires the
+entry point in the loaded span. `brk` starts at image end.
 
-### Loader
+Shipped images are linked by `user/user.ld` at `0x0000010000400000` with two
+page-aligned `PT_LOAD` segments: R+X text/rodata and R+W data/BSS.
+`user/validate.sh` rejects W+X segments, `PT_INTERP`/`PT_DYNAMIC`,
+`DT_NEEDED`, undefined symbols, an entry outside executable memory, and an
+oversized image. The default cap is 1 MiB; JS and browser builds pass larger
+explicit caps.
 
-`elf::load` accepts only:
+### Linux address-space layout
 
-* ELF64, little-endian, version 1;
-* `ET_EXEC`, `EM_X86_64`;
-* 1..=32 program headers, `phentsize >= 56`;
-* every `PT_LOAD` fully inside `USER_BASE + 0x1000 .. USER_LIMIT`;
-* a total image span ≤ 16 MiB and ≤ 4096 pages.
+Linux tasks do not use the native window. Each address space gets a private
+PML4 built by `linux::build_low_pml4`:
 
-It maps each page with `PRESENT|USER|NX`, adding `WRITE` for writable segments
-and clearing `NX` for executable ones, then copies `p_filesz` bytes and zeroes
-up to `p_memsz`. The entry point must lie inside the loaded span. `brk` starts
-at the end of the image.
+| Range | Mapping |
+|-------|---------|
+| `0..4 MiB` | supervisor RW+NX huge pages (firmware/VGA) |
+| `4..16 MiB` (`LOW_START..LOW_END`) | six private 4 KiB page tables, user, for low images |
+| `16 MiB..1 GiB` | supervisor identity pages; kernel image/text split RX, rodata R+NX, data/BSS/stack RW+NX |
+| `1..64 GiB` | supervisor 1 GiB identity leaves, NX |
+| `PML4[255]` | Linux user stack tree |
+| `PML4[256]` | shared kernel-stack tree |
+| `PML4[384..=394]` | shared device MMIO windows |
 
-User images are **one `PT_LOAD`** at `USER_BASE + 4 MiB` (`user/user.ld`), so
-the loader's multi-segment support is exercised but the shipped programs use
-the simple case.
+Linux low images load at `0x400000`; the in-tree dynamic loader is at
+`0xE00000` (`LD_BASE`), and `brk` is capped at `0xDFF000`. The user stack top
+is `0x0000_7fff_ffff_f000` with a 2 MiB stack. The high mmap arena grows down
+from `0x0000_7f00_0000_0000` to `0x0000_4000_0000_0000`; one mapping is capped
+at 256 MiB. `fork`/`vfork`/`execve`, glibc pthreads, demand-paged anonymous
+mappings with zero-fill faults, COW `fork`, file-backed `mmap` through the
+page cache and the high arena are implemented; the ELF loader itself is eager.
 
-### Program start
+Native anonymous mappings and stacks are eager zeroed pages
+(`user::map_range`). Linux anonymous mappings are demand-paged; file-backed
+mappings use the bounded 32 MiB page cache. See [MEMORY.md](MEMORY.md) and
+[LINUX_ABI.md](LINUX_ABI.md).
 
-`spawn(path, args, parent)`:
+Evidence: `kernel/src/user.rs` (`USER_*`, `new_address_space`,
+`destroy_address_space`, `map_range`, `spawn_env`), `kernel/src/elf.rs`,
+`kernel/src/linux.rs` (`LOW_*`, `LD_BASE`, `BRK_LIMIT`, `STACK_TOP`,
+`HIGH_*`, `build_low_pml4`), `user/user.ld`, `user/validate.sh`;
+`make test` (native programs), `make test-linux`, `make test-threads`,
+`make test-nativeabi`, `make test-native-linux`.
 
-1. looks the path up in the VFS, refuses directories;
-2. creates the address space and loads the ELF;
-3. maps 64 KiB of stack below `USER_STACK_TOP`;
-4. writes `argc`, `argv[]`, a NULL envp terminator and the argument strings
-   onto the stack, 8-byte aligned;
-5. creates the task with `argc`, `argv` and the entry point.
+## VFS, initrd and mounts
 
-The process entry stub in `user/userlib.rs` (`_start`) reads `argc`/`argv`
-from registers and the stack, calls `user_main`, then `exit`s with its return
-value. Faults in ring 3 kill the task with an exit code of `0x80 | vector`;
-the parent's `wait` returns it.
+`kernel/src/vfs.rs` is a fixed-size namespace over memfs/initrd nodes and
+mounted filesystems. The node cache has `MAX_NODES = 1024` entries with a
+64-byte name, tree links, mode/uid/gid, timestamps, link count, mount index
+and filesystem object id; paths are capped at 512 bytes. Nodes with
+`mount_id == 0` are heap/initrd; mounted nodes carry `(mount_id, file_id)` so
+inode numbers cannot collide across filesystems.
 
----
+The mount table has `MAX_MOUNTS = 8` and four kinds: `Mem` (memfs), `Fat32`,
+`FerrumFs2` and `Devtmpfs`. `vfs::init` parses the initrd, creates `/tmp`
+(mode `01777`), populates the synthetic `/dev` devtmpfs, and creates
+`/etc/motd` if absent.
 
-## VFS and initrd
+`diskfs::init` calls `vfs::mount_boot`, which probes the block layer and
+auto-mounts type-`0x99` FerrumFS2 read-write at `/disk` and type-`0xEF` FAT32
+read-only at `/esp`. `mount`/`umount` and the mount table are exposed to the
+shell and both syscall tables; a filesystem cannot be walked above its root.
 
-`kernel/src/vfs.rs` is a fixed-size unified tree. At boot it parses the
-embedded initrd and, after the ATA driver probes, attaches the persistent
-type-0x99 FFS2 data partition at `/disk` (see
-[FFS2_DEFAULT.md](FFS2_DEFAULT.md)).  The in-memory half is still
-deliberately small:
+The initrd is compiled in with `include_bytes!` as a FINITRD2/LZ4 container.
+The decoded v1 archive is a 24-byte `FERRINIT` header (version 1, count
+<= 128) plus 88-byte entries (64-byte NUL-padded absolute path, data offset,
+size, mode 0=file/1=dir) with 8-byte-aligned data. The kernel caps the decoded
+archive at 16 MiB, validates the header, count, table bounds and every entry
+range, and points file data into kernel memory: initrd nodes are read-only and
+zero-copy until a write allocates a heap buffer. `tools/mkinitrd.py` is
+deterministic (sorted names, no timestamps) and has a self-test;
+`tests/initrd/verify.py` decodes and fuzzes the container host-side.
 
-* 1024 nodes (`MAX_NODES`), each with `used`, `is_dir`, `writable`, parent,
-  first child, next sibling, a 64-byte name, a data pointer/size/capacity;
-* one root node `/`; children are a singly linked list per directory;
-* the **initrd** is compiled into the kernel
-  (`include_bytes!("../build/initrd.img")`) and its file data points **into
-  the kernel image** — read-only, zero-copy;
-* writing to an initrd node allocates a heap buffer (power-of-two capacity,
-  lazy copy-on-write) and flips `writable`, so `/etc/motd` can be edited
-  without touching the original bytes;
-* `/tmp` and `/dev` are created at init and are heap-backed; `/disk` is the
-  mounted data filesystem and its nodes carry a mount index plus that
-  filesystem's object id, so `read_at`/`write_node` dispatch through the
-  mount table to FerrumFS2, FAT32 or a scratch block volume;
-* `lookup`, `mkdir_p`, `create_file_p`, `unlink`, `rename_result`, `read_at`
-  and `write_node` are the operations.  DAC mode/uid/gid, timestamps,
-  hard links and symlinks are implemented on the persistent filesystems;
-  memfs has no persisted metadata.  File sizes and offsets are `u64`.
+FFS2 persists mode/uid/gid and POSIX ACL xattrs; FAT32 and memfs/initrd fall
+back to mode bits. Credentials and ACL enforcement are in
+[SECURITY.md](SECURITY.md); on-disk formats, snapshots, FAT32 and 4Kn are in
+[FILESYSTEM.md](FILESYSTEM.md). The VFS page cache is bounded at 8192 data
+pages (32 MiB) with 16384 hash slots and an LRU; see [MEMORY.md](MEMORY.md).
 
-The initrd format is in [INITRD_FORMAT.md](INITRD_FORMAT.md): a 24-byte header
-(`"FERRINIT"`, version 1, entry count, reserved) followed by 88-byte entries
-(64-byte path, absolute offset, size, mode 0=file/1=dir, reserved), with data
-8-byte aligned. `tools/mkinitrd.py` builds it deterministically (sorted names,
-no timestamps) and validates it with a self-test; the kernel re-validates the
-magic, version, count, table bounds and every entry's data range at boot. The
-kernel does not trust the archive: a malformed initrd fails `vfs::init` with a
-message instead of indexing out of bounds.
-
----
-
-## Pipes and file descriptors
-
-`kernel/src/pipe.rs`: 16 pipes, each a 4 KiB ring buffer with reader/writer
-counts. `write` appends what fits and returns the count; `read` returns
-`Some(n)`, `Some(0)` at EOF (no writers), or `None` when it would block.
-Closing both ends recycles the slot.
-
-Each task has 8 fds:
-
-* `0` console input, `1`/`2` console output — but if the task's fd 1 or 2 is
-  a pipe writer (set by `spawn` with a stdout fd), writes go to the pipe;
-* `3..7` are opened files or pipe ends (`FD_FILE`, `FD_PIPE_READ`,
-  `FD_PIPE_WRITE`);
-* file fds carry a node index and a byte offset.
-
-`sys_spawn` lets a child inherit a pipe writer as its stdout/stderr, which is
-how the shell captures or redirects a program's output. There is no `dup`,
-`dup2` or `fork`; descriptors are set up at spawn time or created by `pipe`.
-
-Because the writer blocks with `sleep_ms(1)` when the pipe is full and the
-reader blocks with `sleep_ms(2)` when it is empty, pipes work but are polling
-based; there are no wait queues per pipe.
-
----
+Evidence: `kernel/src/vfs.rs` (`MAX_NODES`, `NAME_MAX`, `PATH_MAX`, `init`,
+`mount_boot`, initrd validation), `kernel/src/mount.rs` (`MAX_MOUNTS`,
+`FsKind`), `kernel/src/initrd.rs`, `tools/mkinitrd.py`,
+`tests/initrd/verify.py`; `make test`, `make test-fs`, `make test-ffs2`,
+`make test-ffs2-rw`, `make test-largefile`.
 
 ## Drivers
 
-| Driver | File | Notes |
-|--------|------|-------|
-| COM1 (16550) | `serial.rs` | polled TX, 115200 8N1; mirror of console text |
-| Serial RX | `serial_input.rs` | IRQ4 handler plus a polled fallback called from the PIT |
-| PS/2 keyboard | `keyboard.rs` | 8042, scancode set 1, shift/ctrl/alt/caps, arrows, extended scancodes, `^C`/`^L` |
-| PS/2 mouse | `mouse.rs` | 8042 auxiliary port, 3-byte packets, IRQ12 |
-| PIT | `pit.rs` | 1000 Hz tick, monotonic ms, TSC calibration |
-| PIC | `pic.rs` | 8259 remap, mask/unmask, EOI, spurious IRQ detection |
-| RTC | `rtc.rs` | CMOS BCD/binary, 12/24h |
-| VGA text | `console.rs` | fallback when no linear framebuffer |
-| Framebuffer | `console.rs` | 32-bpp, channel masks, 8x16 font, ANSI subset |
-| ACPI | `acpi.rs` | RSDP/XSDT/FADT/MADT/DSDT, S5 poweroff, reset |
-| ATA PIO | `ata.rs` | primary/secondary IDE, LBA28/LBA48 identify; block layer scans MBR and GPT |
-| PCI | `pci.rs` | config-space enumeration, BAR sizing, e1000 probe |
-| e1000 | `e1000.rs` | poll-mode legacy descriptors, EEPROM MAC, link |
-| IPv4/IPv6 | `net.rs` | ARP, ICMP, UDP, DNS A, TCP client/server, socket table; IPv6 `::1` ICMPv6/UDP/TCP with extension-header validation, no external IPv6 |
-| Intel HDA | `hda.rs` | playback-only CORB/RIRB codec enumeration, 48 kHz S16LE stereo, 16-entry BDL, `/dev/audio`; no mic/mixer/hotplug |
-| FerrumFS2 | `ffs2.rs`, `ffs2_rw/`, `mount.rs`, `diskfs.rs` | persistent FFS2 `/disk` (FAT32 also mounts) |
+Drivers are kernel modules under `kernel/src/`; they register with the block
+layer, VFS devtmpfs, network stack or input layer. MMIO BARs above the low
+identity window live at `0xFFFF_C000_0000_0000` upward, one PML4 slot per
+512 GiB.
 
-The xAPIC, IOAPIC and PCI MSI/MSI-X paths are in `apic.rs`, `ioapic.rs` and
-`msi.rs` (see `docs/IRQ.md`); the PIT still enters through the legacy PIC and
-no HPET driver exists.  USB/xHCI, PCI/ATA/e1000 are port- or MMIO-mapped and
-polled where appropriate. The Linux ABI loader, private low PML4 and
-`syscall` entry live in `kernel/src/linux.rs` with the ABI tables in
-`kernel/src/linux_abi/`; see [LINUX_ABI.md](LINUX_ABI.md).
+| Subsystem | Files | Coverage | Gate / limits |
+|-----------|-------|----------|---------------|
+| Block | `ata.rs`, `ahci.rs`, `nvme.rs` | ATA PIO (LBA28/48), AHCI port DMA, NVMe single queue + namespace 1 with MSI-X/MSI or polled fallback | `make test-fs`, `tests/nvme`, `make test-irq`; all polled except the NVMe completion vector |
+| virtio-blk/net | `virtio.rs`, `virtio_blk.rs`, `virtio_net.rs` | modern virtio 1.0 PCI transport | `make test-virtio` |
+| USB | `usb.rs`, `usb_hid.rs` | xHCI root ports and USB 2.0 hubs, boot HID, BOT storage | `make test-usb`, `test-usb-hub`, `test-usb-storage`; PIT-polled |
+| Network | `e1000.rs`, `virtio_net.rs`, `net.rs` | IPv4, ARP/ICMP/UDP/TCP/DNS/DHCP, loopback IPv6, sockets | `make test-net`; no external IPv6/NDP |
+| Audio | `hda.rs` | Intel HDA playback, CORB/RIRB, 16-entry BDL, `/dev/audio` | `make test-audio`; no capture/mixer/hotplug |
+| Graphics | `drm.rs`, `virtio.rs` | virtio-gpu KMS/GEM/PRIME subset, framebuffer console | `make test-drm`; see [GRAPHICS.md](GRAPHICS.md) |
+| Input | `keyboard.rs`, `mouse.rs`, `usb_hid.rs`, `virtio_input.rs`, `evdev.rs` | PS/2 and USB HID, structured input events, evdev | `make test-usb`, browser/GUI tests |
+| Legacy timers | `pit.rs`, `pic.rs`, `rtc.rs` | 1000 Hz PIT, 8259 remap, CMOS clock | `make test` |
+| ACPI/IRQ | `acpi.rs`, `apic.rs`, `ioapic.rs`, `msi.rs` | RSDP/MADT/FADT/DSDT, xAPIC, IOAPIC ISA routing, 32 MSI vectors | `make test-irq`; see [IRQ.md](IRQ.md) |
 
-### Input model
+The xHCI path supports boot keyboards, boot mice, absolute HID tablets,
+USB 2.0 hubs (single-TT alt 0 for multi-TT) and Bulk-Only Transport storage.
+There is no EHCI/UHCI, SuperSpeed hub support, UAS, isochronous transfer,
+multiple LUNs, or USB 4Kn. Network is polled; the e1000 driver is IPv4 only
+and the virtio-net path shares the same stack. The in-tree browser, TLS and
+desktop consume these interfaces; driver-specific limits are in
+[DRIVERS.md](DRIVERS.md), [NETWORKING.md](NETWORKING.md) and
+[GRAPHICS.md](GRAPHICS.md).
 
-`keyboard.rs` owns a 256-byte character queue (`push`, `try_pop`,
-`read_char`) fed by:
-* the keyboard IRQ (translated through a US scancode map),
-* the serial IRQ (CR → LF, DEL → BS),
-* the polled UART path in the PIT handler.
+Evidence: files listed in the table; `Makefile` targets `test-fs`,
+`test-irq`, `test-net`, `test-usb`, `test-usb-storage`, `test-usb-hub`,
+`test-audio`, `test-drm`, `test-virtio`.
 
-Separately, `input.rs` owns a 128-entry queue of structured `InputEvent`s
-(key with code/scancode/pressed, or mouse with dx/dy/buttons), consumed by
-`sched`'s `SYS_INPUT`. The shell uses characters; a GUI uses events.
+## Console and serial
 
----
+`kernel/src/console.rs` is one text console with two backends:
 
-## Console
+- **linear framebuffer** when `fb_present != 0`, `bpp == 32`, geometry is
+  sane, the framebuffer does not overlap usable RAM and the range is below
+  52-bit physical. It computes `cols = width / 8`, `rows = height / 16`, draws
+  the built-in 8x16 font through the BootInfo channel masks, and caches a grid
+  up to 256x96 cells. A framebuffer above the 64 GiB identity map is mapped
+  with 4 KiB `PCD | NX` pages, capped at 65,536 pages.
+- **VGA text** otherwise: 80x25 at `0xB8000` with the hardware cursor.
 
-`console.rs` is one object with two backends:
+The ANSI parser implements SGR 0/1/22/30-37/39/40-47/49 and bright
+90-97/100-107, cursor position/movement, `J`/`K` erase, CR/LF/tab/backspace,
+and swallows OSC. Scrolling is a row-wise move plus fill. `CONSOLE_LOCK`
+serialises output with interrupts disabled; before console init, `_print`
+falls back to serial.
 
-* **linear framebuffer** if `fb_present != 0`, `bpp == 32` and geometry is
-  sane: it derives `cols = width / 8`, `rows = height / 16`, and draws each
-  glyph from the built-in 8x16 font by writing 32-bit pixels through the
-  BootInfo channel masks. If the framebuffer is above 8 GiB it maps it into
-  the kernel PML4 with `PCD` (uncached) first.
-* **VGA text** otherwise: 80x25 at `0xB8000` with the hardware cursor.
+Every ground-state printable byte, CR, LF, tab and backspace is mirrored to
+COM1 (115200 8N1, polled TX), which is how the test harness observes the
+screen; a 16 KiB `dmesg` ring keeps printable history. The console is a text
+console, not a terminal emulator or compositor.
 
-It implements a small ANSI/VT parser: `CSI m` (SGR 0/1/22/30–37/39/40–47/49,
-plus bright 90–97/100–107), `H`/`f` cursor position, `A`/`B`/`C`/`D`, `J`
-(clear screen / clear to end), `K` (clear line), `\r`, `\n`, `\t`, backspace,
-and OSC swallowing. Scroll is a full-row `ptr::copy` of the framebuffer plus a
-background fill.
-
-Every ground-state byte is also mirrored to COM1, which is how the test
-harness sees exactly what the screen shows. A 16 KiB ring buffer (`dmesg`)
-keeps the printable history.
-
-Output is serialised by `CONSOLE_LOCK` with interrupts disabled during writes.
-`_print` falls back to serial-only before the console is initialised, so early
-boot messages are never lost.
-
----
-
-## Graphical desktop
-
-`/bin/desktop` (`user/programs/desktop.rs` plus `user/gui/`) is an ordinary
-ring-3 program, not a kernel feature. It starts from the shell's `gui` command
-(aliases `desktop`, `startx`), which:
-
-1. `spawn`s `/bin/desktop`,
-2. calls `SYS_GUI(1)` so the shell knows the framebuffer is owned,
-3. clears the character console and waits for the child,
-4. on exit calls `SYS_GUI(0)` and restores the text console.
-
-The program itself:
-
-* maps the framebuffer with `SYS_FB_MAP` (`USER_FB_BASE`, 2 TiB) and renders
-  in software into an `mmap`ed backbuffer — no kernel graphics calls;
-* embeds the same 8x16 font used by the kernel console
-  (`include!("../../kernel/src/font.rs")`, which is why the GPL notice applies
-  to it too);
-* owns four windows (terminal, files, monitor, about) plus a dock and a top
-  bar with live RAM/CPU/clock from `SYS_INFO`, `SYS_PS` and `SYS_TIME`;
-* receives input as structured events through `SYS_INPUT` (key press/release
-  with scancode, mouse dx/dy/buttons) and implements its own hit testing,
-  dragging, focus and z-order;
-* spawns `/bin/hello` and captures its output through a pipe for the terminal;
-* prints one machine-readable line, `[gui] WxH terminal@x,y,w,h dock@x,y,w`,
-  to the serial console after the first frame so a harness can compute hit
-  targets without guessing.
-
-Because everything is user space, a bug in the desktop kills the desktop task
-(the kernel prints `[user fault]` and the shell prints `desktop exited (N)`),
-not the kernel. The desktop is covered by `make test-gui` /
-`make test-gui-uefi`, which drive it with synthetic mouse and keyboard input
-and assert on screenshots plus the serial mirror of the terminal scrollback.
-
----
+Evidence: `kernel/src/console.rs` (`VGA_*`, `LOG_SIZE`, `init_fb`,
+`mirror_serial`), `kernel/src/serial.rs`, `kernel/src/font.rs`; `make test`
+(serial assertions in `tests/cases.txt`), `make screenshot`, `make test-browser`.
 
 ## ACPI
 
-`acpi.rs` is deliberately small:
+`kernel/src/acpi.rs` is small:
 
-* validates the RSDP (both checksums), prefers the XSDT on revision ≥ 2, else
-  the RSDT;
-* walks tables with the checksum check and a 16 MiB size cap;
-* `MADT`: records every enabled local APIC/x2APIC entry, the LAPIC base, the
-  IOAPIC entries and interrupt-source overrides.  The kernel also scans the
-  EBDA/ROM for the RSDP when the BIOS loader passes `rsdp = 0`.  AP bring-up,
-  per-CPU APIC timers and the scheduler are described in `docs/SMP.md`.
-  IOAPIC ISA routing and one NVMe MSI-X vector are described in
-  `docs/IRQ.md`; x2APIC register mode, IOMMU interrupt remapping and CPU
-  hotplug remain absent;
-* `FADT`: PM1a/PM1b control ports, PM1 control length, DSDT address (or the
-  X_DSDT field), the reset register (GAS, only I/O space below 64 KiB);
-* `DSDT`: scans AML for `_S5_` and decodes the two package integers that give
-  `SLP_TYPA`/`SLP_TYPB`. This is a pattern scan, not an AML interpreter; a
-  firmware that encodes `_S5` in an unusual way yields the default 5/5.
+- validates the RSDP (both checksums), prefers the XSDT on revision >= 2, and
+  falls back to the RSDT if a corrupt XSDT hides a valid one; every table
+  header is bounds-checked and checksummed (16 MiB table cap, 1 MiB root cap);
+- parses MADT types 0 (local APIC), 9 (x2APIC), 1 (IOAPIC), 2 (interrupt
+  source override) and 5 (LAPIC address override). A LAPIC base override is
+  accepted only when page-aligned, inside the identity map and not inside
+  usable RAM; otherwise `0xFEE00000` is retained;
+- parses FADT PM1a/PM1b ports and lengths, DSDT/`X_DSDT`, and reset GAS when
+  it is I/O space below 64 KiB;
+- scans DSDT for `_S5_` and decodes `SLP_TYPA`/`SLP_TYPB`. This is a pattern
+  scan, not an AML interpreter; an unusual encoding yields the default 5/5.
 
-`poweroff()` writes `(SLP_TYP << 10) | (1 << 13)` to PM1a (and PM1b when
-present), then falls back to the QEMU/Bochs ports `0x604` and `0xB004`, then
-halts with a message. `reboot()` writes the FADT reset register if it is I/O
+`poweroff()` writes `(SLP_TYP << 10) | (1 << 13)` to PM1a and PM1b when
+present, then falls back to the QEMU/Bochs ports `0x604` and `0xB004`, then
+halts with a message. `reboot()` writes the FADT reset register when it is I/O
 space, then tries `0xCF9`, the keyboard controller (`0xFE`), and finally a
-null-IDT triple fault.
+null-IDT `int3` triple fault.
 
----
+The MADT feeds [SMP.md](SMP.md); IOAPIC/MSI routing feeds [IRQ.md](IRQ.md).
+There is no AML interpreter, S3/S4 sleep, CPU hotplug, SRAT/SLIT/NUMA
+awareness, x2APIC register mode, or IOMMU interrupt remapping.
+
+Evidence: `kernel/src/acpi.rs` (`valid_rsdp`, `find_table`, `parse_madt`,
+`parse_s5`, `init`, `poweroff`, `reboot`); `make test` (every suite ends with
+`shutdown`), `make test-irq`, `make test-smp`.
 
 ## Safety and security posture
 
-What is actually enforced:
+The kernel enforces the following boundaries:
 
-* **Privilege separation**: user code runs at CPL 3 with its own page tables
-  copied from the kernel PML4; kernel pages have `U/S = 0`.
-* **SMEP** blocks ring-0 execution of user pages; **SMAP** blocks implicit
-  supervisor access to user pages; **NX** makes data pages non-executable
-  (kernel stacks are mapped `NX`; user pages are `NX` unless the segment is
-  executable); **CR0.WP** makes read-only supervisor pages read-only.
-* **Explicit user copies** through page-table walks with range, presence and
-  permission checks, plus per-call length caps. Kernel and user pointers are
-  never confused.
-* **Loader validation**: ELF headers, segment bounds, image size and entry
-  point are all checked; the initrd is re-validated at boot.
-* **Interrupt-safe locking**: `IrqSpinLock` disables interrupts while held, so
-  a handler can never deadlock against a lock held in thread context on the
-  same CPU.  The scheduler uses its own raw spinlock with the same invariant.
-* **SMP scheduler core**: APs are started with INIT-SIPI-SIPI, have private
-  GDT/TSS and per-CPU idle tasks, and run unpinned kernel threads from the
-  global queue.  Ring-3/Linux tasks are pinned to the BSP; VFS, console,
-  syscall and driver state are not generally SMP-safe.
-* **Panic path** disables interrupts and prints to serial and screen before
-  halting; a kernel fault never returns to user mode.
+| Area | Status | Evidence and limits |
+|------|--------|---------------------|
+| Privilege separation | Implemented | ring 3, private PML4 per process, kernel pages `U/S = 0`; no KPTI |
+| SMEP/SMAP/NX/WP | Implemented when CPU supports | CR4 bits set by `vmm::init`; kernel direct map is RWX, Linux PML4 has finer supervisor permissions |
+| User copies / loaders | Implemented | page-table walks, range and permission checks, size caps; ELF/initrd bounds and CRC32C |
+| Interrupt-safe locking | Implemented | `IrqSpinLock` disables interrupts while held; scheduler lock follows the same rule |
+| DAC and capabilities | Bounded | uid/gid families, 16 supplementary groups, umask, mode bits, sticky directories, FFS2 POSIX ACLs; Linux ABI models five capability sets (`capget`/`capset`, ambient) but there are no file capabilities or user namespaces and classic DAC checks still use `euid == 0`; no LSM labels, filesystem quotas or login/PAM |
+| Seccomp | Bounded | strict and classic-BPF filter modes, TSYNC install path; `SECCOMP_RET_USER_NOTIF` returns `ENOSYS` |
+| W^X for native user images | Implemented | `user.ld` R+X/R+W segments, `validate.sh` rejects W+X |
+| SMP isolation | Bounded | ring-3 and the shell are BSP-pinned; kernel threads may run on APs |
+| ASLR / stack canaries | Not implemented | fixed native and Linux anchors; no canaries |
+| Physical-hardware hardening | Not verified | QEMU TCG only; no IOMMU or firmware-hardening claim |
 
-What is **not** there, and should not be implied:
+Important honest limits:
 
-* **No KPTI** — the kernel and user share page tables, so Meltdown-class
-  attacks against this kernel are not mitigated (SMEP/SMAP/NX do not help
-  there). This is a deliberate simplicity trade-off.
-* **No ASLR**, no stack canaries in either kernel or userland.
-* **W^X for user images**: `user/user.ld` emits a page-aligned R+X text/rodata
-  segment and an RW data/BSS segment; `validate.sh` rejects a W+X image.
-* **No hardened allocator**: the slab validates magic and alignment and guards
-  double frees, but it is not a security boundary.
-* **No capability model**: classic DAC uid/gid credentials, 16 groups, umask,
-  VFS R/W/X checks, sticky directories and chmod/chown are implemented, but
-  there are no capabilities, ACLs, xattrs, quotas, login/PAM/shadow or
-  privilege separation beyond root vs. non-root.
-* **Seccomp is strict-only**: `PR_SET_NO_NEW_PRIVS` and `SECCOMP_SET_MODE_STRICT`
-  are enforced; filter BPF, TSYNC and user notification are absent.
-* **No rate limiting** on syscalls or console output.
-* The kernel is **not generally SMP-safe** outside the scheduler core.  The
-  run queue, per-CPU current/idle state, APIC timer/IPIs and kernel-thread
-  migration are SMP-aware, but ring-3 stays pinned to the BSP because VFS,
-  console, drivers and parts of the syscall surface still assume serialised
-  access.
+- The kernel and user share page tables; there is no KPTI, so Meltdown-class
+  attacks are not mitigated. SMEP/SMAP/NX do not address that class. The
+  kernel's own identity map is RWX; W^X covers native user images and the
+  Linux PML4's supervisor view, not the kernel direct map.
+- The PMM has no page refcount; the frame database tracks shared/COW/cache
+  references, but a stray free of a live page is still a kernel bug. The heap
+  is a performance allocator, not a security boundary.
+- Driver/VFS state is not audited for concurrent ring-3 execution on APs:
+  ring-3, the shell and Linux tasks run on the BSP; only kernel threads use
+  APs. ACPI is a bounded parser, not an interpreter.
 
-This is a from-scratch OS with explicit limitations, not a claim of
-production hardening or Linux parity.  The test evidence and current gaps are
-tracked in [AGENT_LEDGER.md](AGENT_LEDGER.md) and [ROADMAP.md](ROADMAP.md).
+Evidence: `kernel/src/vmm.rs`, `user.rs`, `idt.rs`, `sync.rs`, `cred.rs`,
+`vfs.rs`, `linux.rs` (seccomp, credentials), `user/user.ld`,
+`user/validate.sh`; `make test-security`, `make test`, `make test-linux`.
 
----
+## Hard invariants
 
-## Invariants worth preserving
+The rest of the kernel relies on these assumptions.
 
-If you change the kernel, these are the assumptions the rest of it silently
-relies on.
-
-1. **`phys_to_virt(pa) == pa` for all `pa < 8 GiB`.** The PMM, page-table
-   walker, ELF loader and user-copy code all dereference physical addresses
-   directly. Breaking the identity map breaks everything.
-2. **`kernel_pml4()` is a static, page-aligned table.** Every user PML4 is a
-   copy of its 512 entries at `spawn` time; later kernel mapping changes are
-   not propagated.
-3. **Every user address is in `USER_BASE .. USER_LIMIT` or the framebuffer
-   window.** `copy_to_user`/`read_user` reject anything else, and the ELF
-   loader refuses segments outside it.
-4. **The scheduler runs with interrupts disabled and on one CPU.** `CURRENT`,
-   the ready queues and the bitmap are plain statics. `schedule()` must never
-   be called from an IRQ while the interrupted context holds a lock that the
-   next task will take.
-5. **A task's kernel stack is `kernel_stack_top` and is installed in
-   `TSS.rsp0` before it runs.** A context switch that forgets this will take
-   the next interrupt on the wrong stack.
-6. **Low 1 MiB, the 8 MiB kernel window, `BootInfo`, the memory map and the
-   framebuffer are never handed out by the PMM.** Each is explicitly
-   re-reserved in `pmm::init`.
-7. **A page is allocated exactly once.** There are no refcounts; freeing a
-   mapped page, or mapping a page twice, is a bug with delayed symptoms.
-8. **The initrd is read-only kernel memory.** `vfs::write_node` must copy
-   before it writes; the original bytes belong to the kernel image.
+1. **`phys_to_virt(pa) == pa` up to the 64 GiB ceiling.** The PMM, page-table
+   walker, ELF loader and user-copy code dereference physical addresses.
+2. **The kernel PML4 is static and page-aligned.** Native address spaces copy
+   all 512 entries at creation; later kernel changes do not reach existing
+   native PML4s. Linux PML4s are fresh and share only selected entries.
+3. **Every user VA is in `USER_BASE..USER_LIMIT` or the framebuffer window.**
+   `copy_to_user`/`read_user` and the ELF loader enforce it.
+4. **Init order is load-bearing:** VMM before PMM, PMM before `init_high`,
+   frame DB before heap, GDT before SYSCALL MSRs, VFS before the shell,
+   `smp::init` before `sched::init`, `release_aps` after idle tasks exist.
+5. **A task's kernel stack top is in that CPU's `TSS.rsp0` before it runs.**
+   Only the BSP updates the Linux syscall stack global.
+6. **Low 1 MiB, the kernel `0x01000000..0x05000000` window, `4..16 MiB`,
+   `BootInfo`, the memory map, the framebuffer and PMM metadata are never
+   handed out by the PMM.**
+7. **A page is allocated exactly once.** Shared/COW pages use the frame
+   database and PTE software bits (`SHARED`, `COW`, `REF`, `CACHE`); freeing a
+   mapped page or mapping it twice is a delayed bug.
+8. **The initrd is read-only kernel memory.** `vfs::write_node` copies before
+   writing; the original bytes belong to the kernel image.
 9. **The user ABI is append-only.** Syscall numbers, struct layouts and the
-   `BootInfo`/`MemMapEntry`/initrd layouts are shared with userland and the
-   loaders; changing a field means bumping a version.
-10. **The console mirrors to COM1 in ground state.** The test harness depends
-    on it for every assertion.
+   `BootInfo`/`MemMapEntry`/initrd layouts change only with a version bump.
+10. **The console mirrors ground-state text to COM1.** Scheduler lock order is
+    `IRQs off -> SCHED_LOCK -> PMM/VMM/heap`, and nothing sleeps under it.
+11. **Ring-3 tasks stay on CPU 0.** `pinned_cpu = 0` covers native and Linux
+    user tasks and the shell; `sched_setaffinity` accepts a self-mask but does
+    not migrate, and `getaffinity` reports CPU 0.
+12. **Kernel image plus boot stack stays below 16 MiB + 64 MiB**, as asserted
+    by the linker and assumed by both loaders and the PMM reservation.
+
+Evidence: `kernel/linker.ld`, `kernel/src/vmm.rs`, `kernel/src/pmm.rs`,
+`kernel/src/sched.rs`, `kernel/src/user.rs`, `kernel/src/vfs.rs`,
+`kernel/src/bootinfo.rs`, `kernel/src/initrd.rs`; `make verify`,
+`make test-pmm`, `make test-smp`.
+
+## Verification
+
+`make test` covers boot, shell, VFS basics and the console mirror on BIOS and
+UEFI; `make verify` checks image layout. `make test-pmm`, `make test-smp`,
+`make test-irq`, `make test-fs`, `make test-ffs2`, `make test-ffs2-rw`,
+`make test-linux`, `make test-threads`, `make test-usb*`, `make test-audio`,
+`make test-drm`, `make test-net*`, `make test-browser` and `make test-desktop`
+cover the subsystems named above. A test that is not run is not evidence;
+fixture prerequisites are in [BUILDING.md](BUILDING.md), [COMPAT.md](COMPAT.md).

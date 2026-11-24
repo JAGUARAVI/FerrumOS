@@ -7,7 +7,7 @@ an opt-in read-only view, while `Volume`, `ffs2-read`, `ffs2-write` and
 `fsck.ffs2` validate tree 4 when present.  The kernel VFS exposes xattr
 get/list/set/remove, Linux syscalls 188..199 and xattrat 463..466, and enforces
 `system.posix_acl_access` for open/read/write/execute and directory search;
-see `docs/FFS2_KERNEL.md` for the remaining quota/LSM gaps.
+see `docs/FILESYSTEM.md` for the remaining quota/LSM gaps.
 
 The new code lives in:
 

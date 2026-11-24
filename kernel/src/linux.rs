@@ -10,7 +10,7 @@
 //! Threads: `clone(CLONE_VM|CLONE_THREAD|CLONE_SETTLS|...)` creates a task
 //! that shares the PML4, with its own kernel stack, TID and FS base.  The
 //! descriptor table is a separate refcounted object shared by every
-//! `CLONE_FILES` sibling (see `sched::fdtable` and `docs/FDTABLE.md`), so it
+//! `CLONE_FILES` sibling (see `sched::fdtable` and `docs/LINUX_ABI.md`), so it
 //! outlives a group leader that exits first.  `futex` wait/wake uses a bounded
 //! queue keyed by (PML4, user address); `exit` ends one thread, `exit_group`
 //! ends the group, and CLONE_CHILD_CLEARTID writes 0 and wakes joiners.  The
@@ -7693,7 +7693,7 @@ fn poll_one(fd: i32, events: u16) -> u16 {
 /// A timeout of -1 blocks, but for at most 60 s: every kernel wait in this
 /// build is bounded so a lost wakeup cannot hang the only CPU.  `epoll` is
 /// not implemented here (owned by the process/signal work); see
-/// `docs/IPC_ABI.md`.
+/// `docs/LINUX_ABI.md`.
 fn sys_poll(r: &LinuxRegs) -> i64 {
     const MAX_NFDS: usize = 1024;
     /// One user copy in and one out per 64 `pollfd` entries (512 bytes)

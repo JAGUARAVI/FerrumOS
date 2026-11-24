@@ -10,8 +10,8 @@ and QEMU; it never requires root.
 
 Examples
 --------
-    python3 tools/test_qemu.py --image build/ferrum.img
-    python3 tools/test_qemu.py --image build/ferrum.img --mode uefi \
+    python3 tools/test_qemu.py --image build/ferrum-bios.img
+    python3 tools/test_qemu.py --image build/ferrum-bios.img --mode uefi \
         --screenshot build/screenshot.ppm --log build/test.log
     python3 tools/test_qemu.py --selftest
 
