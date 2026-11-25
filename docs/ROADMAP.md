@@ -86,9 +86,14 @@ validation.
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
   X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
 - Next browser milestone: e10s content paint under the level-3 content
-  sandbox, replacing the single-process page fallback.  First test the
-  page-file/broker read policy and the content-process IPC/shm path; do not
-  claim the page stage is sandboxed until it paints multi-process.
+  sandbox, replacing the single-process page fallback.  The 2026-11-25 audit
+  found the default top-level `file://` content process already has a global
+  read policy and no broker denial; the remaining leads are document/stream
+  delivery or painted-frame IPC/shm (H3) and a zero-size/solid-colour viewport
+  (H4).  The prepared patch makes the page gate multi-process and requires the
+  `Seccomp: 2`/`NoNewPrivs: 1` proof; `browser.tabs.remote.separateFileUriProcess
+  = false` is the read-whitelist control.  Do not claim the page stage is
+  sandboxed until a QEMU run paints and proves it.
 - Zen has not run. Do not describe any of this as Firefox parity.
 
 ## P2 — Linux ABI completion
