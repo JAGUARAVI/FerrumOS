@@ -3220,7 +3220,9 @@ impl Controller {
                 let now = self.port_read(port);
                 let bits = now & PORT_CHANGE_BITS;
                 if bits != 0 {
-                    self.port_write(port, now | bits);
+                    // Only ack RW1C bits, preserving PP; PED is RW1CS and
+                    // must stay 0 here or the port would be disabled.
+                    self.port_write(port, bits | (now & PORT_PP));
                 }
             }
             if let Some(di) = self.find_root_device(port) {
@@ -3266,7 +3268,8 @@ impl Controller {
         if v & PORT_PP != 0 || self.hcc & HCC_PPC == 0 {
             return true;
         }
-        self.port_write(port, (v & !PORT_CHANGE_BITS) | PORT_PP);
+        // PED is RW1CS: writing 1 disables the port, so never preserve it.
+        self.port_write(port, (v & !(PORT_CHANGE_BITS | PORT_PED)) | PORT_PP);
         let ok = wait_until(|| self.port_read(port) & PORT_PP != 0, 100);
         if ok {
             delay_ms(20);
@@ -3283,7 +3286,7 @@ impl Controller {
         let warm = v & PORT_CAS != 0;
         let trigger = if warm { PORT_WR } else { PORT_PR };
         let done_bit = if warm { PORT_WRC } else { PORT_RC };
-        self.port_write(port, (v & !(PORT_CHANGE_BITS | PORT_LWS)) | trigger);
+        self.port_write(port, (v & !(PORT_CHANGE_BITS | PORT_PED | PORT_LWS)) | trigger);
         delay_ms(1);
         let start = crate::pit::tsc();
         let mut settled = false;
@@ -3311,8 +3314,11 @@ impl Controller {
             return Err(UsbError::Timeout);
         }
         // Acknowledge reset/connect/enable changes so no stale event remains.
+        // PORTSC.PED is RW1CS (writing 1 disables the port) and PORT_PP is RW
+        // (writing 0 powers it off), so ack only the change bits while
+        // preserving the current port-power state.
         let s = self.port_read(port);
-        self.port_write(port, s | (s & PORT_CHANGE_BITS));
+        self.port_write(port, (s & PORT_CHANGE_BITS) | (s & PORT_PP));
         // Link training can take longer than the reset handshake on real
         // SuperSpeed hardware; wait up to 200 ms for the port to be enabled.
         let start = crate::pit::tsc();
@@ -3353,7 +3359,7 @@ impl Controller {
                 let cur = self.port_read(port);
                 self.port_write(
                     port,
-                    (cur & !(PORT_CHANGE_BITS | PORT_LWS)) | PORT_WR,
+                    (cur & !(PORT_CHANGE_BITS | PORT_PED | PORT_LWS)) | PORT_WR,
                 );
                 let _ = wait_until(
                     || {
@@ -3363,7 +3369,7 @@ impl Controller {
                     200,
                 );
                 let x = self.port_read(port);
-                self.port_write(port, x | (x & PORT_CHANGE_BITS));
+                self.port_write(port, (x & PORT_CHANGE_BITS) | (x & PORT_PP));
                 let _ = wait_until(
                     || {
                         let x = self.port_read(port);
