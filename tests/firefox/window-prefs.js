@@ -5,6 +5,20 @@
 // LINUX_PATH_MAX), while a single Linux env string may be much larger.  The
 // profile user.js path avoids that ABI limit without a kernel change.
 user_pref("ferrum.window.milestone", "m1");
+// Real Linux content sandbox level 3: seccomp-bpf plus broker-mediated
+// filesystem reads/writes (level 2/3 are the supported Linux levels; level 1
+// was removed upstream, and the default 4 needs user namespaces/chroot which
+// this kernel does not implement).  The harness asserts the content process's
+// /proc/<pid>/status Seccomp: 2 and the MOZ_SANDBOX_LOGGING serial lines.
+user_pref("security.sandbox.content.level", 3);
+user_pref("media.cubeb.sandbox", true);
+// The image stages its fonts under /disk/fonts and fontconfig under
+// /disk/etc/fonts, which are not part of Firefox's generic read policy for
+// this non-/usr prefix.  Allow reads only; writes stay denied.
+user_pref("security.sandbox.content.read_path_whitelist",
+          "/disk/fonts/,/disk/etc/fonts/,/disk/etc/fonts.conf,/tmp/fc-cache/");
+user_pref("security.sandbox.content.write_path_whitelist",
+          "/tmp/fc-cache/,/tmp/cache/");
 user_pref("gfx.webrender.software", true);
 user_pref("gfx.webrender.software.opengl", false);
 user_pref("gfx.webrender.compositor", false);

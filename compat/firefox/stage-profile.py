@@ -118,9 +118,12 @@ user_pref("toolkit.telemetry.unified", false);
 
 USER_JS = """\
 // Deterministic overrides for the disposable FerrumOS test profile.
-// The content sandbox is disabled by the kernel's documented Firefox env
-// (MOZ_DISABLE_CONTENT_SANDBOX=1); this is a test concession, not a security
-// claim.  The NSS database is seeded by stage-profile.py, never by hand.
+// The about:blank Wayland window enables Firefox's Linux content sandbox at
+// level 3 (seccomp-bpf + broker) and the harness proves Seccomp: 2 in the live
+// content process.  The local-page gate currently passes explicitly
+// --ferrum-singleprocess because e10s content paint is not working yet; that
+// path is documented as a render fallback, never as sandbox evidence.  The
+// NSS database is seeded by stage-profile.py, never by hand.
 user_pref("browser.shell.checkDefaultBrowser", false);
 user_pref("browser.startup.page", 0);
 user_pref("browser.cache.disk.enable", false);

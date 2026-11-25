@@ -1075,11 +1075,10 @@ fn firefox_env(name: &str, argv: &[&str]) -> &'static [&'static [u8]] {
     // The headless harness passes `--headless`; a normal launch must be able
     // to create a Wayland toplevel, so only the explicit headless form gets
     // MOZ_HEADLESS.  Callers choose GDK_BACKEND/MOZ_ENABLE_WAYLAND.
-    const NORMAL: [&[u8]; 11] = [
+    const NORMAL: [&[u8]; 10] = [
         b"LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64",
         b"HOME=/tmp",
         b"XDG_RUNTIME_DIR=/tmp",
-        b"MOZ_DISABLE_CONTENT_SANDBOX=1",
         b"MOZ_DISABLE_GPU_SANDBOX=1",
         b"MOZ_DISABLE_GPU_PROCESS=1",
         b"MOZ_CRASHREPORTER_DISABLE=1",
@@ -1088,12 +1087,15 @@ fn firefox_env(name: &str, argv: &[&str]) -> &'static [&'static [u8]] {
         b"PATH=/disk/firefox:/bin",
         b"FONTCONFIG_FILE=/disk/etc/fonts.conf",
     ];
-    const HEADLESS: [&[u8]; 12] = [
+    // The direct/headless path stays single-process (the e10s page paint
+    // blocker below); it must not claim a content sandbox.  It also no longer
+    // sets MOZ_DISABLE_CONTENT_SANDBOX: the content-sandbox choice is explicit
+    // in the launcher/profile, not hidden in the kernel environment.
+    const HEADLESS: [&[u8]; 11] = [
         b"LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64",
         b"HOME=/tmp",
         b"XDG_RUNTIME_DIR=/tmp",
         b"MOZ_HEADLESS=1",
-        b"MOZ_DISABLE_CONTENT_SANDBOX=1",
         b"MOZ_DISABLE_GPU_SANDBOX=1",
         b"MOZ_DISABLE_GPU_PROCESS=1",
         b"MOZ_CRASHREPORTER_DISABLE=1",
@@ -2154,6 +2156,35 @@ unsafe fn net_recv_fd(id: u8, pml4: u64, ptr: u64, len: usize, nonblock: bool) -
     }
 }
 
+/// Blocking AF_UNIX receive with Linux semantics.
+///
+/// `unix_socket::recv` bounds one internal wait (60 s) so a single kernel
+/// call cannot park a BSP forever; a blocking Linux `recv` has no such
+/// timeout.  Retry instead of reporting the internal timeout as EAGAIN:
+/// Firefox's sandbox broker uses a blocking AF_UNIX `recvmsg` and treats
+/// EAGAIN as a fatal protocol error, which shuts the broker down even though
+/// the content process is still alive.  Non-blocking callers still observe
+/// EAGAIN immediately, and a closed peer still returns EOF.
+unsafe fn unix_recv(
+    id: u8,
+    max: usize,
+    nonblock: bool,
+) -> Result<Option<crate::unix_socket::Segment>, i32> {
+    loop {
+        match crate::unix_socket::recv(id, max, nonblock) {
+            Ok(None) if nonblock => return Ok(None),
+            Ok(None) => {
+                if signal_pending() {
+                    return Err(EINTR);
+                }
+                // The helper already slept for its bounded interval.
+                continue;
+            }
+            other => return other,
+        }
+    }
+}
+
 unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize) -> i64 {
     let kind = (*open).kind;
     let id = (*open).pipe;
@@ -2162,7 +2193,7 @@ unsafe fn read_ipc(open: *mut fdtable::OpenFile, pml4: u64, ptr: u64, len: usize
         crate::net::FD_SOCKET => net_recv_fd(id, pml4, ptr, len, nb),
         crate::pipe::FD_UNIX => {
             let want = len.min(64 * 1024);
-            match crate::unix_socket::recv(id, want, nb) {
+            match unix_recv(id, want, nb) {
                 Ok(Some(seg)) => {
                     // Descriptors received through read(2) are closed.
                     for passed in seg.fds {
@@ -8328,7 +8359,7 @@ unsafe fn fd_read_kernel(
             // datagram larger than the slice would otherwise be truncated
             // silently by the copy below.
             let want = buf.len().min(64 * 1024);
-            match crate::unix_socket::recv(id, want, nonblock) {
+            match unix_recv(id, want, nonblock) {
                 Ok(Some(seg)) => {
                     for passed in seg.fds {
                         fdtable::open_put(passed);
@@ -10355,7 +10386,7 @@ fn sys_recvfrom(r: &LinuxRegs) -> i64 {
         let nb = (*open).flags & fdtable::O_NONBLOCK != 0 || r.r10 & MSG_DONTWAIT != 0;
         let id = (*open).pipe;
         let pml4 = (*sched::current()).pml4;
-        let ret = match crate::unix_socket::recv(id, len, nb) {
+        let ret = match unix_recv(id, len, nb) {
             Ok(Some(seg)) => {
                 for passed in seg.fds {
                     fdtable::open_put(passed);
@@ -10953,7 +10984,7 @@ fn sys_recvmsg(r: &LinuxRegs) -> i64 {
             let len = u64::from_le_bytes(b[8..16].try_into().unwrap());
             cap = cap.saturating_add(len.min(64 * 1024) as usize);
         }
-        let seg = match crate::unix_socket::recv(id, cap.max(1), nb) {
+        let seg = match unix_recv(id, cap.max(1), nb) {
             Ok(Some(s)) => s,
             Ok(None) => return EAGAIN as i64,
             Err(e) => return e as i64,
@@ -13304,6 +13335,10 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
     const PR_SET_DUMPABLE: u64 = 4;
     const PR_SET_NAME: u64 = 15;
     const PR_GET_NAME: u64 = 16;
+    const PR_GET_SECCOMP: u64 = 21;
+    const PR_SET_SECCOMP: u64 = 22;
+    const SECCOMP_MODE_STRICT: u64 = 1;
+    const SECCOMP_MODE_FILTER: u64 = 2;
     const PR_SET_KEEPCAPS: u64 = 8;
     const PR_GET_KEEPCAPS: u64 = 9;
     const PR_CAPBSET_READ: u64 = 23;
@@ -13442,6 +13477,37 @@ fn sys_prctl(r: &LinuxRegs) -> i64 {
             0
         }
         PR_GET_NO_NEW_PRIVS => unsafe { (*task).nnp as i64 },
+        PR_GET_SECCOMP => unsafe { (*task).seccomp as i64 },
+        PR_SET_SECCOMP => {
+            // This is the Linux entry point traditionally used by Chromium's
+            // BPF sandbox and by programs probing seccomp support (a NULL
+            // filter must fail with EFAULT, not EINVAL).  Firefox's
+            // SandboxInfo runs exactly that probe before it decides whether
+            // content sandboxing is available, so both modes are real here:
+            // mode 1 installs strict mode and mode 2 shares the seccomp(2)
+            // verifier/installer.  The args are (mode, filter pointer).
+            match r.rsi {
+                SECCOMP_MODE_STRICT => {
+                    if r.rdx != 0 || unsafe { (*task).seccomp } != 0 {
+                        return EINVAL as i64;
+                    }
+                    unsafe { (*task).seccomp = 1; }
+                    0
+                }
+                SECCOMP_MODE_FILTER => {
+                    if unsafe { (*task).seccomp } == 1 {
+                        return EINVAL as i64;
+                    }
+                    if unsafe { (*task).nnp == 0 }
+                        && !unsafe { cap_effective(task, caps::CAP_SYS_ADMIN) }
+                    {
+                        return EACCES as i64;
+                    }
+                    unsafe { seccomp_install_fprog((*task).pml4, r.rdx) }
+                }
+                _ => EINVAL as i64,
+            }
+        }
         PR_SET_NAME => {
             let mut name = [0u8; 16];
             if unsafe { copy_from_user(pml4, r.rsi, &mut name) }.is_err() {
@@ -15799,6 +15865,75 @@ unsafe fn seccomp_tsync_share(t: *mut sched::Task) {
     }
 }
 
+/// Copy and install a user `sock_fprog` filter on the current task.  This is
+/// the common tail of `seccomp(SECCOMP_SET_MODE_FILTER)` and
+/// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`; both entry points share the
+/// same verifier, heap budget and copy-on-write chain.  The caller has
+/// already enforced the no-new-privs/CAP_SYS_ADMIN gate and (for the
+/// `seccomp(2)` form) the TSYNC flag semantics, matching Linux's ordering.
+unsafe fn seccomp_install_fprog(pml4: u64, fprog_ptr: u64) -> i64 {
+    let mut fprog = [0u8; 16];
+    if fprog_ptr == 0 || copy_from_user(pml4, fprog_ptr, &mut fprog).is_err() {
+        return EFAULT as i64;
+    }
+    let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
+    let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
+    if len == 0 || len > SECCOMP_MAX_INSNS {
+        return EINVAL as i64;
+    }
+    if fptr == 0 {
+        return EFAULT as i64;
+    }
+    let bytes = len * core::mem::size_of::<SockFilter>();
+    let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
+    if buf.is_null() {
+        return ENOMEM as i64;
+    }
+    let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
+    if copy_from_user(pml4, fptr, raw).is_err() {
+        crate::heap::kfree(buf as *mut u8);
+        return EFAULT as i64;
+    }
+    let insns = core::slice::from_raw_parts(buf, len);
+    if seccomp_verify(insns).is_err() {
+        crate::heap::kfree(buf as *mut u8);
+        return EINVAL as i64;
+    }
+    // Account the program before publishing it.  The budget is global, so a
+    // fork storm cannot multiply heap use.
+    let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
+    loop {
+        if count >= SECCOMP_MAX_PROGRAMS {
+            crate::heap::kfree(buf as *mut u8);
+            return ENOMEM as i64;
+        }
+        match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
+            count,
+            count + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(cur) => count = cur,
+        }
+    }
+    let prog =
+        crate::heap::kzalloc(core::mem::size_of::<SeccompProg>()) as *mut SeccompProg;
+    if prog.is_null() {
+        SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
+        crate::heap::kfree(buf as *mut u8);
+        return ENOMEM as i64;
+    }
+    (*prog).refs = AtomicU32::new(1);
+    (*prog).len = len as u32;
+    (*prog).insns = buf;
+    if seccomp_install(prog).is_err() {
+        seccomp_prog_put(prog);
+        return ENOMEM as i64;
+    }
+    0
+}
+
 /// `seccomp(2)`: strict mode, a bounded classic-BPF filter mode and a
 /// per-thread-group `TSYNC` install.  A filter install needs
 /// `PR_SET_NO_NEW_PRIVS` or `CAP_SYS_ADMIN`, exactly like Linux; flags whose
@@ -15870,70 +16005,11 @@ fn sys_seccomp(r: &LinuxRegs) -> i64 {
                     }
                 }
             }
-            let pml4 = (*task).pml4;
-            let mut fprog = [0u8; 16];
-            if r.rdx == 0 || copy_from_user(pml4, r.rdx, &mut fprog).is_err() {
-                return EFAULT as i64;
-            }
-            let len = u16::from_le_bytes(fprog[0..2].try_into().unwrap()) as usize;
-            let fptr = u64::from_le_bytes(fprog[8..16].try_into().unwrap());
-            if len == 0 || len > SECCOMP_MAX_INSNS {
-                return EINVAL as i64;
-            }
-            if fptr == 0 {
-                return EFAULT as i64;
-            }
-            let bytes = len * core::mem::size_of::<SockFilter>();
-            let buf = crate::heap::kzalloc(bytes) as *mut SockFilter;
-            if buf.is_null() {
-                return ENOMEM as i64;
-            }
-            let raw = core::slice::from_raw_parts_mut(buf as *mut u8, bytes);
-            if copy_from_user(pml4, fptr, raw).is_err() {
-                crate::heap::kfree(buf as *mut u8);
-                return EFAULT as i64;
-            }
-            let insns = core::slice::from_raw_parts(buf, len);
-            if seccomp_verify(insns).is_err() {
-                crate::heap::kfree(buf as *mut u8);
-                return EINVAL as i64;
-            }
-            // Account the program before publishing it.  The budget is
-            // global, so a fork storm cannot multiply heap use.
-            let mut count = SECCOMP_PROGRAM_COUNT.load(Ordering::Acquire);
-            loop {
-                if count >= SECCOMP_MAX_PROGRAMS {
-                    crate::heap::kfree(buf as *mut u8);
-                    return ENOMEM as i64;
-                }
-                match SECCOMP_PROGRAM_COUNT.compare_exchange_weak(
-                    count,
-                    count + 1,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(cur) => count = cur,
-                }
-            }
-            let prog =
-                crate::heap::kzalloc(core::mem::size_of::<SeccompProg>()) as *mut SeccompProg;
-            if prog.is_null() {
-                SECCOMP_PROGRAM_COUNT.fetch_sub(1, Ordering::AcqRel);
-                crate::heap::kfree(buf as *mut u8);
-                return ENOMEM as i64;
-            }
-            (*prog).refs = AtomicU32::new(1);
-            (*prog).len = len as u32;
-            (*prog).insns = buf;
-            if seccomp_install(prog).is_err() {
-                seccomp_prog_put(prog);
-                return ENOMEM as i64;
-            }
-            if tsync {
+            let ret = seccomp_install_fprog((*task).pml4, r.rdx);
+            if ret == 0 && tsync {
                 seccomp_tsync_share(task);
             }
-            0
+            ret
         },
         SECCOMP_GET_ACTION_AVAIL => {
             // seccomp(op, flags, args): flags is arg2 and args is a pointer

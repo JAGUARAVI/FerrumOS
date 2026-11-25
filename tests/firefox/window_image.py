@@ -44,6 +44,8 @@ MAKE_IMAGE = os.path.join(ROOT, "compat", "firefox", "make_image.py")
 WAYLAND = os.path.join(BUILD, "diskbin", "wayland")
 LAUNCHER_SRC = os.path.join(ROOT, "tests", "firefox", "moz_launch.c")
 LAUNCHER = os.path.join(BUILD, "diskbin", "moz-launch")
+SANDBOX_STATUS_SRC = os.path.join(ROOT, "tests", "firefox", "sandbox_status.c")
+SANDBOX_STATUS = os.path.join(BUILD, "diskbin", "sandbox-status")
 PREFS = os.path.join(ROOT, "tests", "firefox", "window-prefs.js")
 PAGE = os.path.join(ROOT, "tests", "firefox", "window-page.html")
 PROFILE_SRC = os.path.join(STAGE, "profile")
@@ -111,6 +113,22 @@ def build_launcher(force: bool = False) -> str:
     return LAUNCHER
 
 
+def build_sandbox_status(force: bool = False) -> str:
+    require(SANDBOX_STATUS_SRC)
+    os.makedirs(os.path.dirname(SANDBOX_STATUS), exist_ok=True)
+    if (not force and os.path.exists(SANDBOX_STATUS)
+            and os.path.getmtime(SANDBOX_STATUS) >= os.path.getmtime(SANDBOX_STATUS_SRC)):
+        return SANDBOX_STATUS
+    r = subprocess.run(["gcc", "-O2", "-Wall", "-Wextra", "-static", "-no-pie",
+                        SANDBOX_STATUS_SRC, "-o", SANDBOX_STATUS],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Fail("gcc failed for sandbox_status.c:\n" + r.stdout + r.stderr)
+    print(f"window-image: built {SANDBOX_STATUS} "
+          f"({os.path.getsize(SANDBOX_STATUS)} bytes)")
+    return SANDBOX_STATUS
+
+
 def extra_files() -> list[tuple[str, str]]:
     """Return (host, guest) pairs the window image needs beyond make_image."""
     for need, why in (
@@ -126,6 +144,7 @@ def extra_files() -> list[tuple[str, str]]:
     files: list[tuple[str, str]] = [
         (WAYLAND, "/bin/wayland-shipped"),
         (build_launcher(), "/bin/moz-launch"),
+        (build_sandbox_status(), "/bin/sandbox-status"),
         (PAGE, "/window-page.html"),
         (XKB_KEYMAP, "/share/xkb/us.xkb"),
         (SCHEMAS, "/share/glib-2.0/schemas/gschemas.compiled"),
@@ -166,6 +185,7 @@ def signature() -> dict:
     return {
         "kernel_sha256": sha256_file(os.path.join(BUILD, "kernel.bin")),
         "launcher_sha256": sha256_file(build_launcher()),
+        "sandbox_status_sha256": sha256_file(build_sandbox_status()),
         "prefs_sha256": sha256_file(PREFS),
         "window_page_sha256": sha256_file(PAGE),
         "profile_user_js_sha256": sha256_file(

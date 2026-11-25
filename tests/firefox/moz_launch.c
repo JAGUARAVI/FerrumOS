@@ -34,9 +34,19 @@ static void drop(const char *k)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2) {
-        fprintf(stderr, "usage: %s /disk/firefox/firefox-bin [args...]\n",
-                argv[0]);
+    int argi = 1;
+    int singleprocess = 0;
+    /* Page-render fallback: e10s content processes start and stay sandboxed,
+     * but the local document is never painted on this kernel yet.  The page
+     * gate therefore uses the pre-e10s single-process path; the about:blank
+     * window gate uses the default multi-process, sandboxed path. */
+    if (argi < argc && strcmp(argv[argi], "--ferrum-singleprocess") == 0) {
+        singleprocess = 1;
+        argi++;
+    }
+    if (argi >= argc) {
+        fprintf(stderr, "usage: %s [--ferrum-singleprocess] "
+                "/disk/firefox/firefox-bin [args...]\n", argv[0]);
         return 2;
     }
 
@@ -83,11 +93,23 @@ int main(int argc, char **argv)
     put("XDG_SESSION_TYPE", "wayland");
     put("MOZ_ENABLE_WAYLAND", "1");
     put("MOZ_WEBRENDER", "1");
-    put("MOZ_DISABLE_CONTENT_SANDBOX", "1");
+    /* The content process is the security boundary this milestone proves.
+     * Do not disable it or e10s: Firefox's default level 4 is clamped to 3
+     * on Linux unless media.cubeb.sandbox is enabled, and the disposable
+     * profile asks for 3 explicitly.  There is still no GPU process/EGL on
+     * this image, so the GPU sandbox/process concessions remain (and are
+     * reported separately, never as content-sandbox parity). */
     put("MOZ_DISABLE_GPU_SANDBOX", "1");
     put("MOZ_DISABLE_GPU_PROCESS", "1");
     put("MOZ_CRASHREPORTER_DISABLE", "1");
-    put("MOZ_FORCE_DISABLE_E10S", "1");
+    put("MOZ_SANDBOX_LOGGING", "1");
+    drop("MOZ_DISABLE_CONTENT_SANDBOX");
+    drop("MOZ_FORCE_DISABLE_E10S");
+    if (singleprocess) {
+        /* Documented page-render fallback; never a sandbox claim. */
+        put("MOZ_DISABLE_CONTENT_SANDBOX", "1");
+        put("MOZ_FORCE_DISABLE_E10S", "1");
+    }
 
     /* These must not re-enable headless or X11 behind our back. */
     drop("MOZ_HEADLESS");
@@ -97,15 +119,33 @@ int main(int argc, char **argv)
     drop("MOZ_HEADLESS_WIDTH");
     drop("MOZ_HEADLESS_HEIGHT");
 
+    if (!singleprocess &&
+        (getenv("MOZ_DISABLE_CONTENT_SANDBOX") != NULL ||
+         getenv("MOZ_FORCE_DISABLE_E10S") != NULL)) {
+        fprintf(stderr, "MOZ-LAUNCH-SANDBOX-FAIL content/e10s disable "
+                "survived unsetenv\n");
+        return 126;
+    }
+
     fprintf(stderr,
             "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 "
             "MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset "
             "MOZ_DEFAULT_PREFS=unset\n");
+    if (singleprocess) {
+        fprintf(stderr,
+                "MOZ-LAUNCH-SANDBOX content=disabled e10s=disabled "
+                "gpu=disabled reason=page-render-fallback\n");
+    } else {
+        fprintf(stderr,
+                "MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled gpu=disabled "
+                "MOZ_DISABLE_CONTENT_SANDBOX=unset "
+                "MOZ_FORCE_DISABLE_E10S=unset\n");
+    }
     fflush(stderr);
 
-    execv(argv[1], &argv[1]);
+    execv(argv[argi], &argv[argi]);
     fprintf(stderr, "MOZ-LAUNCH-EXEC-FAIL %s: errno=%d %s\n",
-            argv[1], errno, strerror(errno));
+            argv[argi], errno, strerror(errno));
     fflush(stderr);
     return 127;
 }

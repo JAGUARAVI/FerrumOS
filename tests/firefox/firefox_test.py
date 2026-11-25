@@ -797,16 +797,37 @@ WINDOW_ENV_MARKER = (b"MOZ-LAUNCH-ENV GDK_BACKEND=wayland "
                      b"WAYLAND_DISPLAY=/run/wayland-0 "
                      b"MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset "
                      b"MOZ_DEFAULT_PREFS=unset")
+WINDOW_SANDBOX_MARKER = (b"MOZ-LAUNCH-SANDBOX content=enabled e10s=enabled "
+                         b"gpu=disabled MOZ_DISABLE_CONTENT_SANDBOX=unset "
+                         b"MOZ_FORCE_DISABLE_E10S=unset")
+WINDOW_PAGE_FALLBACK_MARKER = (b"MOZ-LAUNCH-SANDBOX content=disabled "
+                               b"e10s=disabled gpu=disabled "
+                               b"reason=page-render-fallback")
+WINDOW_SANDBOX_STATUS_CMD = "linux /disk/bin/sandbox-status 90"
+# Firefox refuses to use a content sandbox at all unless this probe returns
+# EFAULT (Linux's "seccomp-bpf exists" answer); the kernel implements it.
+WINDOW_SANDBOX_LOG_MARKERS = (
+    b"Sandbox: policy for ",
+    b"Sandbox: using seccomp tsync",
+)
 
 
-def window_launch_cmd(url: str) -> str:
-    return ("linux-spawn /disk/bin/moz-launch /disk/firefox/firefox-bin "
+def window_launch_cmd(url: str, singleprocess: bool = False) -> str:
+    mode = "--ferrum-singleprocess " if singleprocess else ""
+    return ("linux-spawn /disk/bin/moz-launch " + mode
+            + "/disk/firefox/firefox-bin "
             "--no-remote --width 1024 --height 720 "
             f"--profile /disk/firefox-profile/default {url}")
 
 
+# about:blank is the content-sandbox proof: default moz-launch enables e10s,
+# the content sandbox and MOZ_SANDBOX_LOGGING, and the stage asserts the live
+# content process's /proc status.  The local-page gate keeps its proven
+# single-process renderer until e10s content paint works; it explicitly does
+# not claim a sandbox.
 WINDOW_LAUNCH_CMD = window_launch_cmd("about:blank")
-WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL)
+WINDOW_PAGE_LAUNCH_CMD = window_launch_cmd(WINDOW_PAGE_URL,
+                                           singleprocess=True)
 WINDOW_COMPOSITOR_CMD = (
     "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0")
 
@@ -827,7 +848,10 @@ WINDOW_FAILURES = (
     (b"SIGABRT", "SIGABRT"),
     (b"MOZ-LAUNCH-EXEC-FAIL", "launcher exec failure"),
     (b"MOZ-LAUNCH-ENV-FAIL", "launcher environment failure"),
+    (b"MOZ-LAUNCH-SANDBOX-FAIL", "launcher sandbox environment failure"),
     (b"MOZ-LAUNCH-PREFS-FAIL", "launcher prefs failure"),
+    (b"WARNING! Disabling sandbox for debugging purposes",
+     "libmozsandbox disabled itself"),
     (b"$MOZ_DEFAULT_PREFS", "default-prefs parse error"),
 )
 
@@ -839,6 +863,81 @@ def window_failure(blob: bytes) -> str | None:
             tail = blob[max(0, pos - 200):pos + 400].decode("utf-8", "replace")
             return f"{label}: {needle.decode(errors='replace')}\n...{tail}..."
     return None
+
+
+def window_sandbox_proof(blob: bytes, status_out: bytes) -> dict:
+    """Require real content-sandbox evidence, not just a started Firefox.
+
+    The launched environment must not contain the old content/e10s disables,
+    libmozsandbox must log its seccomp setup, and the live kernel
+    /proc/<pid>/status read must show a content task with Seccomp: 2 and
+    NoNewPrivs: 1.  NSpid is recorded so a future pid namespace is visible.
+    """
+    if WINDOW_SANDBOX_MARKER not in blob:
+        raise Fail("sandbox: launcher did not report a content/e10s-enabled "
+                   "environment:\n" + blob.decode("utf-8", "replace")[-6000:])
+    if b"MOZ_DISABLE_CONTENT_SANDBOX=1" in blob:
+        raise Fail("sandbox: MOZ_DISABLE_CONTENT_SANDBOX=1 reached the "
+                   "launched process")
+    for marker in WINDOW_SANDBOX_LOG_MARKERS:
+        if marker not in blob:
+            raise Fail(f"sandbox: missing MOZ_SANDBOX_LOGGING marker "
+                       f"{marker!r}:\n"
+                       + blob.decode("utf-8", "replace")[-6000:])
+    procs = []
+    for line in status_out.splitlines():
+        m = re.match(rb"SANDBOX-PROC pid=(\d+) tgid=(\d+) name=(.*?) "
+                     rb"seccomp=2 nnp=(-?\d+) nspid=(\S+)", line)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        tgid = int(m.group(2))
+        name = m.group(3).decode("utf-8", "replace")
+        nnp = int(m.group(4))
+        nspid = m.group(5).decode("utf-8", "replace")
+        if not name or name == "?":
+            raise Fail(f"sandbox: task {pid} has no task name")
+        procs.append({"pid": pid, "tgid": tgid, "name": name, "seccomp": 2,
+                      "no_new_privs": nnp, "nspid": nspid})
+    if not procs:
+        raise Fail("sandbox: no /proc/<pid>/status with Seccomp: 2 was "
+                   "observed for any Firefox process:\n"
+                   + status_out.decode("utf-8", "replace")[-6000:])
+    # The security boundary is the content-process leader (tgid == pid, name
+    # ending in "Content"), not its worker threads.  Firefox applies the
+    # filter to the whole thread group with TSYNC, but PR_SET_NO_NEW_PRIVS is
+    # per-thread on Linux, so worker threads legitimately report nnp=0 while
+    # the leader that installed the filter reports nnp=1.
+    task_count = len(procs)
+    content = [p for p in procs
+               if p["pid"] == p["tgid"] and "Content" in p["name"]]
+    if not content:
+        names = sorted({p["name"] for p in procs})
+        raise Fail("sandbox: no Firefox content-process leader (tgid==pid, "
+                   f"name contains 'Content') in {names}:\n"
+                   + status_out.decode("utf-8", "replace")[-6000:])
+    for p in content:
+        if p["no_new_privs"] != 1:
+            raise Fail(f"sandbox: content process {p['pid']} ({p['name']}) "
+                       f"NoNewPrivs={p['no_new_privs']}, expected 1")
+        if str(p["pid"]) not in p["nspid"].split(","):
+            raise Fail(f"sandbox: content process {p['pid']} NSpid="
+                       f"{p['nspid']} does not include the outer pid")
+    procs = content
+    # Log lines are evidence too (MOZ_SANDBOX_LOGGING=1).  Keep a bounded set
+    # in the JSON report; denial lines are not fatal by themselves (optional
+    # paths probe by design) but are visible for review.
+    lines = [ln.decode("utf-8", "replace") for ln in
+             re.findall(rb"(?m)^[^\r\n]*Sandbox: [^\r\n]*", blob)]
+    if len(lines) > 80:
+        lines = lines[:80]
+    if any("Killing process" in ln for ln in lines):
+        raise Fail("sandbox: a seccomp violation killed a thread:\n"
+                   + "\n".join(lines[-20:]))
+    return {"content_processes": procs,
+            "sandboxed_tasks": task_count, "log_lines": lines,
+            "env_marker": WINDOW_SANDBOX_MARKER.decode(),
+            "logging": "MOZ_SANDBOX_LOGGING=1"}
 
 
 def window_toplevel(blob: bytes) -> dict:
@@ -1295,6 +1394,18 @@ def run_window_stage(image: str, timeout: float,
                        + prefs_out.decode("utf-8", "replace")[-6000:])
         report["profile_user_js_marker"] = True
         report["profile_user_js_lines"] = prefs_out.count(b"\n")
+        level_m = re.search(
+            rb'security\.sandbox\.content\.level",\s*(\d+)', prefs_out)
+        if not level_m:
+            raise Fail("window: staged profile user.js lacks the content "
+                       "sandbox level:\n"
+                       + prefs_out.decode("utf-8", "replace")[-6000:])
+        report["content_sandbox_level"] = int(level_m.group(1))
+        report["expected"]["content_sandbox_level"] = 3
+        if report["content_sandbox_level"] != 3:
+            raise Fail("window: expected the proven Linux content sandbox "
+                       f"level 3, profile asks for "
+                       f"{report['content_sandbox_level']}")
         q.send(WINDOW_COMPOSITOR_CMD)
         ready = q.read_until(b"WAYLAND-READY socket=/run/wayland-0", 600)
         serial += ready
@@ -1351,6 +1462,38 @@ def run_window_stage(image: str, timeout: float,
         if re.search(rb"linux: pid %d exited" % pid, blob):
             raise Fail(f"window: Firefox (pid {pid}) exited before the "
                        "screenshot")
+
+        if page:
+            # This gate is a page-render regression only.  Its launcher asks
+            # for the single-process fallback because the e10s content
+            # process is alive but never paints the document on this kernel.
+            # Never report that path as sandbox evidence.
+            if WINDOW_PAGE_FALLBACK_MARKER not in blob:
+                raise Fail("window-page: launcher did not report the explicit "
+                           "single-process page fallback:\n"
+                           + blob.decode("utf-8", "replace")[-6000:])
+            report["sandbox"] = {
+                "content": "disabled-for-page-render-fallback",
+                "reason": "e10s content process alive but no painted document",
+                "claim": False,
+            }
+        else:
+            # Prove the content process is actually sandboxed: the helper
+            # scans the kernel's /proc/<pid>/status for Seccomp: 2 and the
+            # launcher already asserted that the old
+            # MOZ_DISABLE_CONTENT_SANDBOX=1 / MOZ_FORCE_DISABLE_E10S=1
+            # concessions are absent.
+            q.send(WINDOW_SANDBOX_STATUS_CMD)
+            sandbox_out = q.read_until(rb"SANDBOX-PROC (?:count=|none)", 150)
+            sandbox_out += q.read_until(SHELL_PROMPT, 30)
+            serial += sandbox_out
+            blob += sandbox_out
+            report["sandbox_status"] = sandbox_out[-8000:].decode(
+                "utf-8", "replace")
+            proof = window_sandbox_proof(bytes(blob), sandbox_out)
+            report["sandbox"] = proof
+            report["sandbox_content_pids"] = [p["pid"] for p in
+                                              proof["content_processes"]]
 
         # The compositor composites a new toplevel before it logs
         # WAYLAND-MAP; a short settle also lets Firefox finish its first
@@ -1504,6 +1647,23 @@ def window_main(a) -> int:
         print(f"  PASS xdg_toplevel: title=\"{top['title']}\" "
               f"app_id=\"{top['app_id']}\" surface={top['surface']} "
               f"rect={top['rect']}")
+        sb = report.get("sandbox", {})
+        if page:
+            print("  NOTE page render uses the explicit single-process "
+                  "fallback; this stage makes no content-sandbox claim")
+        else:
+            procs = sb.get("content_processes", [])
+            print(f"  PASS content sandbox: level "
+                  f"{report['content_sandbox_level']}"
+                  f" (seccomp-bpf + broker), {len(procs)} content process"
+                  f"{'es' if len(procs) != 1 else ''} with Seccomp: 2, "
+                  f"NoNewPrivs: 1 "
+                  f"({sb.get('sandboxed_tasks', 0)} sandboxed tasks)")
+            for p in procs:
+                print(f"        pid {p['pid']} name={p['name']!r} "
+                      f"NSpid={p['nspid']}")
+            print("  PASS sandbox env: MOZ_DISABLE_CONTENT_SANDBOX is unset; "
+                  "MOZ_FORCE_DISABLE_E10S is unset; MOZ_SANDBOX_LOGGING=1")
         if page:
             blocks = px["blocks"]
             print(f"  PASS page: {WINDOW_PAGE_URL} inside the mapped toplevel")

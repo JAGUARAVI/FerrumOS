@@ -1,0 +1,195 @@
+{
+ "bindings": {
+  "wl_compositor": [
+   3,
+   4,
+   3,
+   3
+  ],
+  "wl_output": [
+   2,
+   3,
+   2,
+   2
+  ],
+  "wl_seat": [
+   5,
+   5,
+   5,
+   5
+  ],
+  "wl_shm": [
+   1,
+   1,
+   1,
+   1
+  ],
+  "xdg_wm_base": [
+   1,
+   1,
+   1,
+   1
+  ]
+ },
+ "boot_image": "/dev/shm/ferrum-ff-window-d0i5wbir/disk.img",
+ "boot_image_sha256": "94295956748b47e5877e7ea8e194e27c0bcb6601cf0e45a7e10c7fff44c01203",
+ "content_sandbox_level": 3,
+ "expected": {
+  "band_text_pixels_min": 200,
+  "band_white_pct_min": 70,
+  "blocks_rgb": {
+   "blue": [
+    0,
+    0,
+    208
+   ],
+   "green": [
+    0,
+    160,
+    0
+   ],
+   "red": [
+    208,
+    0,
+    0
+   ]
+  },
+  "colour_tolerance": 48,
+  "compositor": "linux-spawn /disk/bin/wayland-shipped --socket /run/wayland-0",
+  "content_sandbox_level": 3,
+  "firefox": "linux-spawn /disk/bin/moz-launch --ferrum-singleprocess /disk/firefox/firefox-bin --no-remote --width 1024 --height 720 --profile /disk/firefox-profile/default file:///disk/window-page.html",
+  "headless_allowed": false,
+  "url": "file:///disk/window-page.html",
+  "x11_fallback_allowed": false
+ },
+ "image": "build/firefox-window-bios.img",
+ "image_bytes": 2147483648,
+ "image_sha256": "94295956748b47e5877e7ea8e194e27c0bcb6601cf0e45a7e10c7fff44c01203",
+ "launcher_marker": "MOZ-LAUNCH-ENV GDK_BACKEND=wayland WAYLAND_DISPLAY=/run/wayland-0 MOZ_ENABLE_WAYLAND=1 MOZ_HEADLESS=unset MOZ_DEFAULT_PREFS=unset",
+ "log": "/tmp/ferrum-firefox-sandbox/build/firefox-window-page-bios.log",
+ "log_bytes": 85614,
+ "log_sha256": "dda594694f7de1c6719d617ce6e287b3f5e3a8d977d56099d15d5af802131a55",
+ "mode": "bios",
+ "moz_launch_pid": 3,
+ "page_last_error": "window-page: only 0 red pixels inside the 1128x752 visible toplevel; expected at least 8482 (1.0%)",
+ "page_url": "file:///disk/window-page.html",
+ "pixels": {
+  "band": [
+   208,
+   351
+  ],
+  "band_text_pixels": 20386,
+  "band_white_pct": 86.32,
+  "block_rows": [
+   373,
+   799
+  ],
+  "block_top": 373,
+  "blocks": {
+   "blue": {
+    "bbox": [
+     759,
+     373,
+     1117,
+     799
+    ],
+    "centre": [
+     938.0,
+     586.0
+    ],
+    "expected_rgb": [
+     0,
+     0,
+     208
+    ],
+    "pct_visible": 18.07,
+    "pixels": 153293
+   },
+   "green": {
+    "bbox": [
+     401,
+     373,
+     758,
+     799
+    ],
+    "centre": [
+     579.5,
+     586.1
+    ],
+    "expected_rgb": [
+     0,
+     160,
+     0
+    ],
+    "pct_visible": 18.01,
+    "pixels": 152758
+   },
+   "red": {
+    "bbox": [
+     42,
+     373,
+     400,
+     799
+    ],
+    "centre": [
+     221.0,
+     586.0
+    ],
+    "expected_rgb": [
+     208,
+     0,
+     0
+    ],
+    "pct_visible": 18.07,
+    "pixels": 153293
+   }
+  },
+  "ppm": "/tmp/ferrum-firefox-sandbox/build/firefox-window-page-bios.ppm",
+  "rect": [
+   16,
+   48,
+   1128,
+   861
+  ],
+  "scanout": [
+   1280,
+   800
+  ],
+  "visible": [
+   16,
+   48,
+   1128,
+   752
+  ]
+ },
+ "png": "/tmp/ferrum-firefox-sandbox/build/firefox-window-page-bios.png",
+ "png_bytes": 33454,
+ "png_sha256": "196dc959d6cd40bb3976e9795dec6f8ed69fc44053d5f04735685b3ea48f6d4c",
+ "profile_user_js_lines": 72,
+ "profile_user_js_marker": true,
+ "qemu_log_tail": "qemu-system-x86_64: -serial unix:/dev/shm/ferrum-firefox-o98_am16/serial.sock,server=on,wait=on: info: QEMU waiting for connection on: disconnected:unix:/dev/shm/ferrum-firefox-o98_am16/serial.sock,server=on\n",
+ "result": "PASS",
+ "sandbox": {
+  "claim": false,
+  "content": "disabled-for-page-render-fallback",
+  "reason": "e10s content process alive but no painted document"
+ },
+ "screendump": "/tmp/ferrum-firefox-sandbox/build/firefox-window-page-bios.ppm",
+ "serial_excerpt_tail": "fer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=100\r\nWAYLAND-RELEASE client=0 buffer=34 serial=100\r\nWAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=101\r\nWAYLAND-RELEASE client=0 buffer=34 serial=101\r\nWAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=102\r\nWAYLAND-RELEASE client=0 buffer=34 serial=102\r\nWAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=103\r\nWAYLAND-RELEASE client=0 buffer=34 serial=103\r\nWAYLAND-COMMIT client=0 surface=27 buffer=34 1076x809 attach=0,0 pos=42,71 z=1 serial=104\r\nWAYLAND-RELEASE client=0 buffer=34 serial=104\r\nWAYLAND-BUFFER client=0 id=31 pool=53 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=105\r\nWAYLAND-RELEASE client=0 buffer=31 serial=105\r\nWAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=106\r\nWAYLAND-RELEASE client=0 buffer=31 serial=106\r\nWAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=107\r\nWAYLAND-RELEASE client=0 buffer=31 serial=107\r\nWAYLAND-COMMIT client=0 surface=27 buffer=31 1076x809 attach=0,0 pos=42,71 z=1 serial=108\r\nWAYLAND-RELEASE client=0 buffer=31 serial=108\r\nWAYLAND-BUFFER client=0 id=32 pool=63 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=109\r\nWAYLAND-RELEASE client=0 buffer=32 serial=109\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=110\r\nWAYLAND-RELEASE client=0 buffer=32 serial=110\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=111\r\nWAYLAND-RELEASE client=0 buffer=32 serial=111\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=112\r\nWAYLAND-RELEASE client=0 buffer=32 serial=112\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=113\r\nWAYLAND-RELEASE client=0 buffer=32 serial=113\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=114\r\nWAYLAND-RELEASE client=0 buffer=32 serial=114\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=115\r\nWAYLAND-RELEASE client=0 buffer=32 serial=115\r\nWAYLAND-COMMIT client=0 surface=27 buffer=32 1076x809 attach=0,0 pos=42,71 z=1 serial=116\r\nWAYLAND-RELEASE client=0 buffer=32 serial=116\r\nWAYLAND-BUFFER client=0 id=71 pool=53 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=71 1076x809 attach=0,0 pos=42,71 z=1 serial=117\r\nWAYLAND-RELEASE client=0 buffer=71 serial=117\r\nWAYLAND-BUFFER client=0 id=72 pool=36 offset=0 1076x809 stride=4304 format=0\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=118\r\nWAYLAND-RELEASE client=0 buffer=72 serial=118\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=119\r\nWAYLAND-RELEASE client=0 buffer=72 serial=119\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=120\r\nWAYLAND-RELEASE client=0 buffer=72 serial=120\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=121\r\nWAYLAND-RELEASE client=0 buffer=72 serial=121\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=122\r\nWAYLAND-RELEASE client=0 buffer=72 serial=122\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=123\r\nWAYLAND-RELEASE client=0 buffer=72 serial=123\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=124\r\nWAYLAND-RELEASE client=0 buffer=72 serial=124\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=125\r\nWAYLAND-RELEASE client=0 buffer=72 serial=125\r\nWAYLAND-COMMIT client=0 surface=27 buffer=72 1076x809 attach=0,0 pos=42,71 z=1 serial=126\r\nWAYLAND-RELEASE client=0 buffer=72 serial=126\r\n",
+ "stage": "window-page",
+ "toplevel": {
+  "app_id": "firefox",
+  "client": 0,
+  "rect": [
+   16,
+   48,
+   1128,
+   861
+  ],
+  "surface": 43,
+  "title": "Mozilla Firefox",
+  "toplevel_id": 49,
+  "x": 16,
+  "y": 48
+ }
+}

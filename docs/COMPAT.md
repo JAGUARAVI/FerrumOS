@@ -60,8 +60,11 @@ All guest results were measured under QEMU TCG on a machine without `/dev/kvm`; 
 `kernel/src/linux.rs` gives programs whose name contains `firefox` a fixed test
 environment: `LD_LIBRARY_PATH=/disk/firefox:/disk/lib:/disk/lib64`, `HOME=/tmp`,
 `XDG_RUNTIME_DIR=/tmp`, `MOZ_HEADLESS=1` only when the command line contains
-`--headless`, `LANG=C.UTF-8`,
-`FONTCONFIG_FILE=/disk/etc/fonts.conf` and sandbox/GPU/e10s disables.  Other
+`--headless`, `LANG=C.UTF-8`, `FONTCONFIG_FILE=/disk/etc/fonts.conf`, the GPU
+sandbox/process disables and `MOZ_FORCE_DISABLE_E10S=1`.  It no longer sets
+`MOZ_DISABLE_CONTENT_SANDBOX`; the window test's launcher enables the content
+sandbox explicitly, while the direct/headless path remains a documented
+single-process (no-content-sandbox) path.  Other
 programs get the default `LD_LIBRARY_PATH=/disk/lib:/disk/lib64:/disk/usr/lib/
 x86_64-linux-gnu` from the dynamic spawn path.
 
@@ -236,17 +239,30 @@ demonstrated in the recorded run because Firefox blocks before a page/PNG, so
 trust claim is made for a guest-rendered page.
 
 Preferences disable disk cache, telemetry, safebrowsing/update endpoints and
-OCSP; force software WebRender; and disable audio.  The kernel's Firefox
-environment additionally sets `MOZ_DISABLE_CONTENT_SANDBOX=1`,
-`MOZ_DISABLE_GPU_SANDBOX=1`, `MOZ_DISABLE_GPU_PROCESS=1`,
-`MOZ_CRASHREPORTER_DISABLE=1` and `MOZ_FORCE_DISABLE_E10S=1`.  That is a
-documented **security regression** for the test fixture, not a production
-browser configuration.
+OCSP; force software WebRender; and disable audio.  The content sandbox is a
+real Linux level 3 policy for the non-headless about:blank window: the
+disposable profile requests `security.sandbox.content.level=3`, `moz-launch`
+does not set `MOZ_DISABLE_CONTENT_SANDBOX`/`MOZ_FORCE_DISABLE_E10S`, and the
+harness proves `Seccomp: 2` plus `NoNewPrivs: 1` on the live content-process
+leader's `/proc/<pid>/status`.  `MOZ_SANDBOX_LOGGING=1` records the broker
+policy and `using seccomp tsync` lines.  There is still no GPU process/EGL,
+so `MOZ_DISABLE_GPU_SANDBOX=1`/`MOZ_DISABLE_GPU_PROCESS=1` remain and are
+never presented as content-sandbox parity.
+
+The local-page gate does **not** claim a sandbox: e10s content processes
+start and stay sandboxed, but the local document is not painted yet, so
+`moz-launch --ferrum-singleprocess` keeps the page-render regression on the
+pre-e10s path.  Linux level 1 was removed upstream (it is clamped to 2), and
+level 4 needs user namespaces, id maps and the chroot helper, which this
+kernel does not implement; level 3 is the highest real level demonstrated.
+The kernel's Firefox environment still forces single-process for the
+direct/headless path and does not disable the content sandbox.
 
 Evidence: `compat/firefox/stage-profile.py`, `compat/firefox/make_image.py`,
 `tests/firefox/firefox_test.py` (`nss` stage, `host_firefox_nss_proof`),
 `tests/firefox/evidence-2026-11-23-nss.txt`,
-`tests/firefox/evidence-2026-11-23.txt`.
+`tests/firefox/evidence-2026-11-23.txt` and
+`tests/firefox/evidence-2026-11-25-sandbox/`.
 
 ### Firefox launcher
 
@@ -443,10 +459,11 @@ Evidence: `third_party/blitz/PIN`, `third_party/blitz/proto/Cargo.toml`,
 | EGL/GBM/GLES, Vulkan WSI | not implemented | GTK cairo software path only; WebKit/Firefox GPU paths blocked |
 | DRM/KMS + virtio-gpu | implemented | 1280x800 scanout and dumb buffers |
 | fontconfig/freetype/DejaVu | system fonts shipped in the default FFS2 image and Firefox/GTK builders | GTK/Pango/Firefox can resolve the advertised families; the native browser still uses the bitmap face, with no shaping/CJK/emoji claim |
-| user/network namespaces | not implemented | WebKit/Firefox sandbox configurations cannot be reproduced |
+| user/network namespaces | not implemented | Firefox level 4/chroot helper and WebKit namespace sandboxes cannot be reproduced |
 | classic-BPF seccomp, no-new-privs | implemented | sandbox filters possible; no `bpf(2)` maps/verifier |
 | `/proc`, `/sys`, netlink | bounded subsets | not a complete Linux procfs/sysfs for a browser |
-| Firefox content/GPU sandbox | disabled in the test environment | security regression; not a production configuration |
+| Firefox content sandbox | Linux level 3 (seccomp-bpf + broker) in the about:blank Wayland window; content-process leader `Seccomp: 2`, `NoNewPrivs: 1` | not a page-render or production-parity claim; page gate uses the documented single-process fallback |
+| Firefox GPU sandbox/process | disabled (no GPU process/EGL) | separate concession, never content-sandbox parity |
 
 The Vulkan V0 probe (`compat/vulkan`, `make test-vulkan`) is a Linux-ABI
 loader/ICD enumeration path, not an EGL/GBM/Vulkan stack for GTK, Firefox,
