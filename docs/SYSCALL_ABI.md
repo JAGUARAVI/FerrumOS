@@ -55,6 +55,16 @@ Filesystem/mount calls also return the Linux-style codes used by the shared
 VFS: `-5 EIO`, `-16 EBUSY`, `-17 EEXIST`, `-28 ENOSPC`, `-30 EROFS`,
 `-36 ENAMETOOLONG`, `-39 ENOTEMPTY`, `-95 EOPNOTSUPP`.
 
+**Known collision:** `mount::errno(Error::NotFound)` is `-2`, the same number
+as native `ENOMEM`, while native `ENOENT` is `-3`.  `SYS_STAT` reports a
+missing path as `-3` (it maps every lookup failure to `ENOENT`), but
+`SYS_OPEN`, `SYS_UNLINK`, `SYS_RMDIR`, `SYS_MKDIR`, `SYS_RENAME` and
+`SYS_CHMOD` return the VFS value `-2`.  Callers that want "path does not
+exist" must accept both; the SDK's `ferrum_errno_is_missing()` does, and
+`user/programs/{cp,find,mkdir,edit}.rs` already test both.  Changing the
+value would be a native ABI break, so it is documented rather than silently
+rewritten.
+
 ## User address space
 
 `USER_BASE = 0x0000_0100_0000_0000` (1 TiB). Native images use one of three
@@ -73,7 +83,7 @@ shapes, all large-code-model:
 |---|---|
 | `USER_BASE + 4 MiB` | static image, static-PIE image or the `PT_INTERP` loader |
 | `USER_BASE + 8 MiB` .. `< +26 MiB` | `PT_INTERP` executable image |
-| `USER_BASE + 26 MiB` | static TLS block (`PT_TLS`), thread pointer at its end |
+| `USER_BASE + 26 MiB` | static TLS data block (`PT_TLS`) plus one TCB page; thread pointer at the TCB start |
 | `USER_BASE + 28 MiB .. +30 MiB` | initial stack (2 MiB, guard below); `USER_STACK_TOP = USER_BASE + 30 MiB` |
 | image end .. `USER_BASE + 26 MiB` | `brk` heap |
 | `USER_BASE + 32 MiB - 4 KiB` .. startup page | anonymous `mmap` window |
@@ -108,9 +118,19 @@ static images), `AT_ENTRY`, `AT_FLAGS`, `AT_UID`, `AT_EUID`, `AT_GID`,
 ## Native static TLS
 
 A native image may carry one `PT_TLS`. The kernel allocates
-`align_up(p_memsz, p_align)` bytes at `USER_TLS_BASE`, copies `p_filesz` from
-the file, zero-fills the rest, and sets `FS.base` to the end of the block
-(x86_64 variant II: a variable at TLS offset `o` is at `TP - block + o`).
+`align_up(p_memsz, p_align)` bytes of data at `USER_TLS_BASE`, copies
+`p_filesz` from the file, zero-fills the rest, maps one further zeroed page as
+the TCB, and sets `FS.base` to the start of that TCB (x86_64 variant II: a
+variable at TLS offset `o` is at `TP - block + o`).
+
+The TCB page exists because both TLS access shapes compilers emit must work:
+`fs:[sym@TPOFF]` (one instruction) and `mov %fs:0, %reg` followed by a
+negative `@TPOFF` (clang's large code model). `%fs:0` holds the thread pointer
+itself, so an image that reads the thread pointer before adding an offset
+reaches the block instead of faulting at `CR2 == -@TPOFF`. The SDK's clang
+TLS sample found this page missing; it is now mapped and self-referencing, and
+`user/native_ld/probe_common.rs` checks both shapes.
+
 `@TPOFF` is resolved by the linker for static ET_EXEC and static-PIE images.
 Shared objects with `PT_TLS`, and TLS relocations in a shared object, are
 rejected in this milestone; there is no dynamic TLS (`__tls_get_addr`) yet.

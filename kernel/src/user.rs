@@ -996,11 +996,21 @@ fn native_auxv(
 }
 
 /// Map and initialise the executable's static TLS block.  x86_64 variant II:
-/// the thread pointer points at the end of the (page-rounded) block, so a
-/// variable whose link-time TLS offset is `o` lives at `TP - size + o`.
+/// the thread pointer points at the *start of a TCB* that follows the block,
+/// so a variable whose link-time TLS offset is `o` lives at `TP - size + o`.
 /// Returns `(tp, size)`; pages are zero-filled by `map_range`, and only the
 /// PT_TLS initialisation image is copied over the block's first `filesz`
 /// bytes.
+///
+/// The TCB page at `TP` must be mapped *and* publish the thread pointer in its
+/// first word, not just contain the data block.  Compilers routinely
+/// materialise the thread pointer with `mov %fs:0, %reg` and then add a
+/// negative `@TPOFF`; clang's large code model does exactly that, while the
+/// in-tree Rust runtime only ever emitted the single-instruction
+/// `fs:[sym@TPOFF]` form.  Leaving `TP` unmapped made the first TLS access of
+/// any other producer fault at `CR2 == TP`, and leaving `%fs:0` zero made it
+/// fault at `CR2 == -TPOFF`.  The page is zeroed RW+NX apart from the
+/// self-pointer; no other TCB fields are defined by this ABI.
 unsafe fn map_tls(
     pml4: u64,
     tls: &elf::TlsInfo,
@@ -1011,15 +1021,24 @@ unsafe fn map_tls(
     if block == 0 || block > USER_TLS_MAX - 0x1000 {
         return Err(ENOEXEC);
     }
-    // One TCB page after the block keeps TP page-aligned (and therefore
-    // aligned for every PT_TLS alignment up to 4096).
-    let area = ((block + 0x1000 + 0xfff) & !0xfff) as u64;
-    if area > USER_TLS_MAX {
+    // Data pages plus one TCB page.  TP is page aligned (and therefore
+    // aligned for every PT_TLS alignment up to 4096) and sits at the start of
+    // the final page, so both `TP - block .. TP` and `TP .. TP + 0x1000` are
+    // mapped.
+    let data = (block + 0xfff) & !0xfff;
+    let span = data + 0x1000;
+    if span > USER_TLS_MAX {
         return Err(ENOEXEC);
     }
-    map_range(pml4, USER_TLS_BASE, area, true, false)?;
-    let tp = USER_TLS_BASE + area;
+    map_range(pml4, USER_TLS_BASE, span, true, false)?;
+    let tp = USER_TLS_BASE + data;
     let block_start = tp - block;
+    // The first word of the TCB is the thread pointer itself (glibc's
+    // `tcbhead_t.tcb`).  Compilers that materialise the thread pointer with
+    // `mov %fs:0, %reg` and then add a negative `@TPOFF` -- clang's large code
+    // model does exactly that -- read this slot, so a zero here sends the
+    // access to address -offset instead of the TLS block.
+    copy_to_user(pml4, tp, &tp.to_le_bytes())?;
     if tls.filesz != 0 {
         let bytes = file
             .get(tls.offset..tls.offset + tls.filesz)

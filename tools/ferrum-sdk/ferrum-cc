@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# FerrumOS SDK C compiler driver.  See ferrum-cc.py (the implementation).
+exec python3 "$(dirname "$0")/ferrum-cc.py" "$@"

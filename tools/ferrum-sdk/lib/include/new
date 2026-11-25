@@ -1,0 +1,47 @@
+/* FerrumOS SDK freestanding <new>.
+ *
+ * Declares the global allocation functions the SDK's libc++rt implements.
+ * There is no libstdc++: this header is the whole "library" part of <new>.
+ */
+#ifndef FERRUM_NEW_H
+#define FERRUM_NEW_H
+
+#include <stddef.h>
+
+namespace std {
+enum class align_val_t : size_t {};
+struct nothrow_t {
+    explicit nothrow_t() = default;
+};
+extern const nothrow_t nothrow;
+} // namespace std
+
+void *operator new(size_t n);
+void *operator new[](size_t n);
+void *operator new(size_t n, const std::nothrow_t &) noexcept;
+void *operator new[](size_t n, const std::nothrow_t &) noexcept;
+void *operator new(size_t n, std::align_val_t align);
+void *operator new[](size_t n, std::align_val_t align);
+void *operator new(size_t n, std::align_val_t align,
+                   const std::nothrow_t &) noexcept;
+void *operator new[](size_t n, std::align_val_t align,
+                     const std::nothrow_t &) noexcept;
+
+void operator delete(void *p) noexcept;
+void operator delete[](void *p) noexcept;
+void operator delete(void *p, size_t) noexcept;
+void operator delete[](void *p, size_t) noexcept;
+void operator delete(void *p, const std::nothrow_t &) noexcept;
+void operator delete[](void *p, const std::nothrow_t &) noexcept;
+void operator delete(void *p, std::align_val_t) noexcept;
+void operator delete[](void *p, std::align_val_t) noexcept;
+void operator delete(void *p, size_t, std::align_val_t) noexcept;
+void operator delete[](void *p, size_t, std::align_val_t) noexcept;
+
+/* Placement forms. */
+inline void *operator new(size_t, void *p) noexcept { return p; }
+inline void *operator new[](size_t, void *p) noexcept { return p; }
+inline void operator delete(void *, void *) noexcept {}
+inline void operator delete[](void *, void *) noexcept {}
+
+#endif /* FERRUM_NEW_H */

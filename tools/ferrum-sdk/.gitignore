@@ -1,0 +1,5 @@
+# SDK build artifacts: the sysroot, the two archives, crt0 objects, the
+# per-target Rust core/alloc sysroot and every sample binary.  All of it is
+# produced by `make sdk` from tracked sources.
+/build/
+/sysroot/
