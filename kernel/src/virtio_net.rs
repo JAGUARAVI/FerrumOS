@@ -81,38 +81,47 @@ impl VirtioNet {
         let mut out = [PciDevice::empty(); pci::MAX_DEVICES];
         let n = pci::list(&mut out);
         for dev in out[..n].iter() {
-            if dev.vendor != virtio::VIRTIO_VENDOR {
+            if !virtio::is_net(dev) {
                 continue;
             }
-            if dev.device != virtio::PCI_MODERN_NET && dev.device != virtio::PCI_LEGACY_NET {
-                continue;
-            }
-            if let Some(v) = Self::probe(dev) {
-                *self = v;
-                self.present = true;
-                self.refresh_link();
-                crate::kprintln!(
-                    "  net: virtio-net at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
-                    dev.bus,
-                    dev.dev,
-                    dev.func,
-                    self.mac[0],
-                    self.mac[1],
-                    self.mac[2],
-                    self.mac[3],
-                    self.mac[4],
-                    self.mac[5],
-                    if self.link { "up" } else { "down" }
-                );
+            if self.init_dev(*dev).is_ok() {
                 return Ok(());
             }
+        }
+        Err(NetError::NoDevice)
+    }
+
+    /// Bring up one specific enumerated virtio-net function.  `net.rs` may own
+    /// a second NIC of a different (or the same) driver.
+    pub unsafe fn init_dev(&mut self, dev: PciDevice) -> Result<(), NetError> {
+        if !virtio::is_net(&dev) {
+            return Err(NetError::NoDevice);
+        }
+        if let Some(v) = Self::probe(&dev) {
+            *self = v;
+            self.present = true;
+            self.refresh_link();
             crate::kprintln!(
-                "  net: virtio-net {:02x}:{:02x}.{} has no usable modern capabilities (legacy-only is unsupported)",
+                "  net: virtio-net at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
                 dev.bus,
                 dev.dev,
-                dev.func
+                dev.func,
+                self.mac[0],
+                self.mac[1],
+                self.mac[2],
+                self.mac[3],
+                self.mac[4],
+                self.mac[5],
+                if self.link { "up" } else { "down" }
             );
+            return Ok(());
         }
+        crate::kprintln!(
+            "  net: virtio-net {:02x}:{:02x}.{} has no usable modern capabilities (legacy-only is unsupported)",
+            dev.bus,
+            dev.dev,
+            dev.func
+        );
         Err(NetError::NoDevice)
     }
 

@@ -181,6 +181,11 @@ impl Rtl8139 {
             self.present = false;
             return Err(NetError::NoDevice);
         };
+        self.init_dev(dev)
+    }
+
+    /// Bring up one specific enumerated RTL8139 function.
+    pub unsafe fn init_dev(&mut self, dev: PciDevice) -> Result<(), NetError> {
         let Some(io) = pci::io_bar(&dev, 0) else {
             self.present = false;
             return Err(NetError::NoDevice);

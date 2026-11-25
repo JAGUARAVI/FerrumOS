@@ -21,8 +21,13 @@
 
 use crate::e1000::{E1000, NetError, NicIrqStats, OffloadStats, RxCsum, MAX_FRAME};
 use crate::netdev::{LinkTracker, Nic};
+use crate::netif::{self, ArpEntry, Iface, NdpEntry};
 use crate::rtl8139::Rtl8139;
 use crate::sync::IrqSpinLock;
+
+/// ARP/NDP cache sizes are part of the interface model; re-exported here so
+/// existing shell and test callers keep using `net::ARP_ENTRIES`.
+pub use crate::netif::{ARP_ENTRIES, NDP_ENTRIES};
 
 pub const MAC_BCAST: [u8; 6] = [0xff; 6];
 pub const ETH_ARP: u16 = 0x0806;
@@ -110,12 +115,10 @@ pub const SOCKET_TABLE_MAX: usize = MAX_SOCKETS;
 /// range; additional SYNs are dropped (the peer retransmits) rather than
 /// growing kernel memory without limit.
 const MAX_BACKLOG: usize = 4;
-pub const ARP_ENTRIES: usize = 8;
 const ARP_TTL_MS: u32 = 60_000;
 /// Bounded NDP neighbour cache.  Eight neighbours is enough for one router,
 /// the QEMU user-net host/DNS pair and a handful of on-link peers; an evicted
 /// entry is re-solicited on the next send rather than growing the table.
-pub const NDP_ENTRIES: usize = 8;
 const NDP_REACHABLE_MS: u32 = 30_000;
 /// NDP control packets are small; this is the receive buffer for options.
 const NDP_PKT_MAX: usize = 128;
@@ -228,48 +231,6 @@ const SOCK_SYN_RCVD: u8 = 6;
 /// retransmitted FIN is answered and a delayed segment cannot be mistaken for
 /// part of a new connection.
 const SOCK_TIME_WAIT: u8 = 7;
-
-#[derive(Clone, Copy)]
-struct ArpEntry {
-    valid: bool,
-    ip: u32,
-    mac: [u8; 6],
-    stamp: u32,
-}
-
-impl ArpEntry {
-    const fn empty() -> Self {
-        ArpEntry {
-            valid: false,
-            ip: 0,
-            mac: [0; 6],
-            stamp: 0,
-        }
-    }
-}
-
-/// One IPv6 neighbour-cache entry.  `router` records the NDP Router flag so
-/// the default route can be invalidated when a router stops advertising.
-#[derive(Clone, Copy)]
-struct NdpEntry {
-    valid: bool,
-    ip: [u8; 16],
-    mac: [u8; 6],
-    router: bool,
-    stamp: u32,
-}
-
-impl NdpEntry {
-    const fn empty() -> Self {
-        NdpEntry {
-            valid: false,
-            ip: IPV6_UNSPECIFIED,
-            mac: [0; 6],
-            router: false,
-            stamp: 0,
-        }
-    }
-}
 
 /// One transmitted TCP segment that has not been cumulatively acknowledged.
 /// The payload bytes stay in `Socket::snd_buf`; this record only tracks the
@@ -686,6 +647,9 @@ impl FragStats {
 #[derive(Clone, Copy)]
 struct ReasmSlot {
     active: bool,
+    /// Logical interface the fragments arrived on.  Two VLANs can carry the
+    /// same (src, dst, proto, ID) tuple; they must not merge.
+    iface: u8,
     src: u32,
     dst: u32,
     proto: u8,
@@ -703,6 +667,7 @@ impl ReasmSlot {
     const fn empty() -> Self {
         ReasmSlot {
             active: false,
+            iface: 0,
             src: 0,
             dst: 0,
             proto: 0,
@@ -739,8 +704,31 @@ impl ReasmSlot {
 }
 
 struct NetState {
-    dev: Nic,
+    /// Physical NIC slots.  Each driver instance owns its own rings and MAC.
+    nics: [Nic; netif::MAX_NICS],
+    nic_present: [bool; netif::MAX_NICS],
+    nic_link: [bool; netif::MAX_NICS],
+    nic_tracker: [LinkTracker; netif::MAX_NICS],
+    nic_changes: [u32; netif::MAX_NICS],
+    nic_last_change_ms: [u32; netif::MAX_NICS],
+    nic_up_since_ms: [u32; netif::MAX_NICS],
+    nic_rx_packets: [u64; netif::MAX_NICS],
+    nic_tx_packets: [u64; netif::MAX_NICS],
+    nic_rx_bytes: [u64; netif::MAX_NICS],
+    nic_tx_bytes: [u64; netif::MAX_NICS],
+    /// Frames rejected before VLAN demultiplexing: bad tag length, reserved
+    /// VLAN ID, or no matching VLAN interface.
+    nic_tag_drops: [u64; netif::MAX_NICS],
+    /// Logical interfaces: one untagged per NIC plus up to MAX_VLANS VLANs.
+    ifaces: [Iface; netif::MAX_IFACES],
+    /// Scratch index used while one frame or one send is being processed.
+    /// `with_net` resets it to the primary interface so public accessors keep
+    /// the historical single-NIC meaning; packet paths set it explicitly.
+    cur: usize,
     present: bool,
+    /// Primary NIC carrier state and edge counters.  Kept as the stable
+    /// `net`/`ifconfig`/`NetInfo` view; every NIC also has its own state in
+    /// `nic_link`/`nic_changes`.
     link: bool,
     /// Bounded, poll-based link transition reporting.  `link_changes` counts
     /// observed down/up edges; `link_up_pending` is the one-shot DHCP hook
@@ -767,46 +755,10 @@ struct NetState {
     dhcp_attempts: u32,
     dhcp_failures: u32,
     link_tracker: LinkTracker,
-    mac: [u8; 6],
-    ip: u32,
-    mask: u32,
-    gw: u32,
-    dns: u32,
     next_port: u16,
-    ip_id: u16,
     /// Bounded IPv4 fragment reassembly and diagnostics.
     reasm: [ReasmSlot; REASM_SLOTS],
     frag: FragStats,
-    arp: [ArpEntry; ARP_ENTRIES],
-    arp_next: usize,
-    /// IPv6 interface state.  The link-local address is derived from the MAC
-    /// at init; the global address is formed from the first /64 prefix in a
-    /// Router Advertisement (SLAAC) after a bounded duplicate-address check.
-    ipv6_ll: [u8; 16],
-    ipv6_ll_valid: bool,
-    ipv6_global: [u8; 16],
-    ipv6_global_valid: bool,
-    ipv6_tentative: [u8; 16],
-    ipv6_tentative_valid: bool,
-    ipv6_prefix: [u8; 16],
-    ipv6_prefix_len: u8,
-    ipv6_prefix_valid: bool,
-    ipv6_prefix_valid_lt: u32,
-    ipv6_prefix_pref_lt: u32,
-    ipv6_router: [u8; 16],
-    ipv6_router_valid: bool,
-    ipv6_router_lifetime: u16,
-    ipv6_ra_ms: u32,
-    ipv6_dad_active: bool,
-    ipv6_dad_conflict: bool,
-    ndp: [NdpEntry; NDP_ENTRIES],
-    ndp_next: usize,
-    ndp_rs_tx: u64,
-    ndp_ra_rx: u64,
-    ndp_ns_tx: u64,
-    ndp_na_rx: u64,
-    ndp_na_tx: u64,
-    ndp_dad_conflicts: u64,
     sockets: [Socket; MAX_SOCKETS],
     dns_port: u16,
     dns_id: u16,
@@ -814,10 +766,9 @@ struct NetState {
     dns_rx: [u8; 512],
     dhcp_rx_len: u16,
     dhcp_rx: [u8; DHCP_BUF],
-    dhcp_lease: bool,
-    lease_secs: u32,
-    lease_start_ms: u32,
-    dhcp_server: u32,
+    /// Interface the in-progress DHCP exchange belongs to.  0xff means no
+    /// exchange is waiting for a reply.
+    dhcp_rx_iface: u8,
     icmp_replies: u64,
     icmp_seq: u16,
     icmp_last_ms: u32,
@@ -839,16 +790,30 @@ struct NetState {
     /// impossible payload length, fragment/unsupported extension header, bad
     /// checksum or a non-local destination.
     ipv6_drops: u64,
-    rx_packets: u64,
-    tx_packets: u64,
-    rx_bytes: u64,
-    tx_bytes: u64,
+    ndp_rs_tx: u64,
+    ndp_ra_rx: u64,
+    ndp_ns_tx: u64,
+    ndp_na_rx: u64,
+    ndp_na_tx: u64,
+    ndp_dad_conflicts: u64,
 }
-
 impl NetState {
     const fn empty() -> Self {
         NetState {
-            dev: Nic::empty(),
+            nics: [const { Nic::empty() }; netif::MAX_NICS],
+            nic_present: [false; netif::MAX_NICS],
+            nic_link: [false; netif::MAX_NICS],
+            nic_tracker: [LinkTracker::new(); netif::MAX_NICS],
+            nic_changes: [0; netif::MAX_NICS],
+            nic_last_change_ms: [0; netif::MAX_NICS],
+            nic_up_since_ms: [0; netif::MAX_NICS],
+            nic_rx_packets: [0; netif::MAX_NICS],
+            nic_tx_packets: [0; netif::MAX_NICS],
+            nic_rx_bytes: [0; netif::MAX_NICS],
+            nic_tx_bytes: [0; netif::MAX_NICS],
+            nic_tag_drops: [0; netif::MAX_NICS],
+            ifaces: [Iface::empty(); netif::MAX_IFACES],
+            cur: 0,
             present: false,
             link: false,
             link_changes: 0,
@@ -866,42 +831,9 @@ impl NetState {
             dhcp_attempts: 0,
             dhcp_failures: 0,
             link_tracker: LinkTracker::new(),
-            mac: [0; 6],
-            ip: 0,
-            mask: 0,
-            gw: 0,
-            dns: 0,
             next_port: 49152,
-            ip_id: 1,
             reasm: [ReasmSlot::empty(); REASM_SLOTS],
             frag: FragStats::empty(),
-            arp: [ArpEntry::empty(); ARP_ENTRIES],
-            arp_next: 0,
-            ipv6_ll: IPV6_UNSPECIFIED,
-            ipv6_ll_valid: false,
-            ipv6_global: IPV6_UNSPECIFIED,
-            ipv6_global_valid: false,
-            ipv6_tentative: IPV6_UNSPECIFIED,
-            ipv6_tentative_valid: false,
-            ipv6_prefix: IPV6_UNSPECIFIED,
-            ipv6_prefix_len: 0,
-            ipv6_prefix_valid: false,
-            ipv6_prefix_valid_lt: 0,
-            ipv6_prefix_pref_lt: 0,
-            ipv6_router: IPV6_UNSPECIFIED,
-            ipv6_router_valid: false,
-            ipv6_router_lifetime: 0,
-            ipv6_ra_ms: 0,
-            ipv6_dad_active: false,
-            ipv6_dad_conflict: false,
-            ndp: [NdpEntry::empty(); NDP_ENTRIES],
-            ndp_next: 0,
-            ndp_rs_tx: 0,
-            ndp_ra_rx: 0,
-            ndp_ns_tx: 0,
-            ndp_na_rx: 0,
-            ndp_na_tx: 0,
-            ndp_dad_conflicts: 0,
             sockets: [const { Socket::empty() }; MAX_SOCKETS],
             dns_port: 0,
             dns_id: 0,
@@ -909,10 +841,7 @@ impl NetState {
             dns_rx: [0; 512],
             dhcp_rx_len: 0,
             dhcp_rx: [0; DHCP_BUF],
-            dhcp_lease: false,
-            lease_secs: 0,
-            lease_start_ms: 0,
-            dhcp_server: 0,
+            dhcp_rx_iface: 0xff,
             icmp_replies: 0,
             icmp_seq: 0,
             icmp_last_ms: 0,
@@ -926,10 +855,12 @@ impl NetState {
             ipv6_rx: 0,
             ipv6_tx: 0,
             ipv6_drops: 0,
-            rx_packets: 0,
-            tx_packets: 0,
-            rx_bytes: 0,
-            tx_bytes: 0,
+            ndp_rs_tx: 0,
+            ndp_ra_rx: 0,
+            ndp_ns_tx: 0,
+            ndp_na_rx: 0,
+            ndp_na_tx: 0,
+            ndp_dad_conflicts: 0,
         }
     }
 }
@@ -969,7 +900,202 @@ static mut LOCAL_BIG: [u8; IPV4_MAX_PAYLOAD] = [0; IPV4_MAX_PAYLOAD];
 
 fn with_net<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
     let _g = NET_LOCK.lock();
-    unsafe { f(&mut *core::ptr::addr_of_mut!(NET)) }
+    unsafe {
+        let n = &mut *core::ptr::addr_of_mut!(NET);
+        // Public entry points use the historical primary-interface view.
+        // Packet paths overwrite `cur` with the ingress/egress interface.
+        n.cur = 0;
+        f(n)
+    }
+}
+
+/// Hold `NET_LOCK` with `cur` pinned to a logical interface.  Used by DHCP,
+/// static configuration and ARP diagnostics, which name an interface
+/// explicitly.  No packet handler calls `with_net` recursively.
+fn with_net_if<R>(idx: usize, f: impl FnOnce(&mut NetState) -> R) -> R {
+    let _g = NET_LOCK.lock();
+    unsafe {
+        let n = &mut *core::ptr::addr_of_mut!(NET);
+        n.cur = idx.min(netif::MAX_IFACES - 1);
+        f(n)
+    }
+}
+
+impl NetState {
+    #[inline]
+    fn iface(&self) -> &Iface {
+        &self.ifaces[self.cur]
+    }
+
+    #[inline]
+    fn iface_mut(&mut self) -> &mut Iface {
+        let i = self.cur;
+        &mut self.ifaces[i]
+    }
+
+    #[inline]
+    fn primary(&self) -> &Iface {
+        &self.ifaces[0]
+    }
+
+    #[inline]
+    fn nic_index(&self) -> usize {
+        self.iface().parent as usize
+    }
+
+    #[inline]
+    fn nic(&mut self) -> &mut Nic {
+        let i = self.nic_index();
+        &mut self.nics[i]
+    }
+
+    #[inline]
+    fn nic_ref(&self) -> &Nic {
+        &self.nics[self.nic_index()]
+    }
+
+    /// True when the current logical interface's parent NIC is present and
+    /// its debounced carrier is up.
+    #[inline]
+    fn cur_link(&self) -> bool {
+        let p = self.iface().parent as usize;
+        self.iface().present && p < netif::MAX_NICS && self.nic_present[p] && self.nic_link[p]
+    }
+
+    /// Choose the egress interface for `dst`, preferring a bound source
+    /// address when the socket named one.  Returns `None` when no interface
+    /// has a route (including a VLAN whose parent is down).
+    fn iface_for(&self, src: u32, dst: u32) -> Option<usize> {
+        if src != 0 && src != 0x7f00_0001 {
+            if let Some(i) = self
+                .ifaces
+                .iter()
+                .position(|f| f.present && f.link && f.ip == src)
+            {
+                if self.ifaces[i].on_link(dst) || self.ifaces[i].gw != 0 {
+                    return Some(i);
+                }
+            }
+        }
+        netif::route_v4(&self.ifaces, dst)
+    }
+
+    /// Transmit one already-built Ethernet frame through a logical interface,
+    /// inserting a single 802.1Q tag when the interface is a VLAN.  The tag
+    /// length is checked against the 1518-byte FCS-excluded frame bound; an
+    /// oversized tagged frame is refused instead of asserted.
+    fn tx_frame(&mut self, ifidx: usize, frame: &[u8]) -> Result<(), NetError> {
+        self.cur = ifidx.min(netif::MAX_IFACES - 1);
+        let f = &self.ifaces[self.cur];
+        if !f.present {
+            return Err(NetError::NoDevice);
+        }
+        if !f.link {
+            return Err(NetError::LinkDown);
+        }
+        if frame.len() < 14 || frame.len() > MAX_FRAME {
+            self.ifaces[self.cur].tx_errors = self.ifaces[self.cur].tx_errors.saturating_add(1);
+            return Err(NetError::FrameTooLarge);
+        }
+        let parent = f.parent as usize;
+        let vlan = f.vlan;
+        let mac = f.mac;
+        let dst_mac: [u8; 6] = frame[0..6].try_into().unwrap_or([0; 6]);
+        let ethertype = rd16(frame, 12);
+        let payload = &frame[14..];
+        let mut hdr = [0u8; 18];
+        hdr[0..6].copy_from_slice(&dst_mac);
+        hdr[6..12].copy_from_slice(&mac);
+        let hdr_len;
+        if vlan != 0 {
+            if frame.len() + 4 > MAX_FRAME {
+                self.ifaces[self.cur].tx_errors =
+                    self.ifaces[self.cur].tx_errors.saturating_add(1);
+                return Err(NetError::FrameTooLarge);
+            }
+            wr16(&mut hdr, 12, netif::ETH_VLAN);
+            wr16(&mut hdr, 14, vlan);
+            wr16(&mut hdr, 16, ethertype);
+            hdr_len = 18;
+        } else {
+            wr16(&mut hdr, 12, ethertype);
+            hdr_len = 14;
+        }
+        let parts: [&[u8]; 2] = [&hdr[..hdr_len], payload];
+        match self.nics[parent].transmit_parts(&parts) {
+            Ok(()) => {
+                let f = &mut self.ifaces[self.cur];
+                f.tx_packets = f.tx_packets.saturating_add(1);
+                f.tx_bytes = f.tx_bytes.saturating_add(frame.len() as u64 + if vlan != 0 { 4 } else { 0 });
+                self.nic_tx_packets[parent] = self.nic_tx_packets[parent].saturating_add(1);
+                self.nic_tx_bytes[parent] = self.nic_tx_bytes[parent]
+                    .saturating_add(frame.len() as u64 + if vlan != 0 { 4 } else { 0 });
+                Ok(())
+            }
+            Err(e) => {
+                self.ifaces[self.cur].tx_errors =
+                    self.ifaces[self.cur].tx_errors.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
+
+    /// Transmit an L3 packet split into header/payload pieces without an
+    /// intermediate assembled frame.  `parts` start at the IP header.
+    fn tx_l3(&mut self, ifidx: usize, dst_mac: [u8; 6], ethertype: u16, parts: &[&[u8]]) -> Result<(), NetError> {
+        self.cur = ifidx.min(netif::MAX_IFACES - 1);
+        let f = &self.ifaces[self.cur];
+        if !f.present {
+            return Err(NetError::NoDevice);
+        }
+        if !f.link {
+            return Err(NetError::LinkDown);
+        }
+        let payload_len: usize = parts.iter().map(|p| p.len()).sum();
+        let hdr_len = if f.vlan != 0 { 18 } else { 14 };
+        let total = hdr_len + payload_len;
+        if total > MAX_FRAME {
+            self.ifaces[self.cur].tx_errors = self.ifaces[self.cur].tx_errors.saturating_add(1);
+            return Err(NetError::FrameTooLarge);
+        }
+        let parent = f.parent as usize;
+        let vlan = f.vlan;
+        let mac = f.mac;
+        let mut hdr = [0u8; 18];
+        hdr[0..6].copy_from_slice(&dst_mac);
+        hdr[6..12].copy_from_slice(&mac);
+        if vlan != 0 {
+            wr16(&mut hdr, 12, netif::ETH_VLAN);
+            wr16(&mut hdr, 14, vlan);
+            wr16(&mut hdr, 16, ethertype);
+        } else {
+            wr16(&mut hdr, 12, ethertype);
+        }
+        if parts.len() + 1 > 10 {
+            return Err(NetError::FrameTooLarge);
+        }
+        let mut all: [&[u8]; 10] = [&hdr[..hdr_len], &[], &[], &[], &[], &[], &[], &[], &[], &[]];
+        let mut count = 1usize;
+        for p in parts {
+            all[count] = p;
+            count += 1;
+        }
+        match self.nics[parent].transmit_parts(&all[..count]) {
+            Ok(()) => {
+                let f = &mut self.ifaces[self.cur];
+                f.tx_packets = f.tx_packets.saturating_add(1);
+                f.tx_bytes = f.tx_bytes.saturating_add(total as u64);
+                self.nic_tx_packets[parent] = self.nic_tx_packets[parent].saturating_add(1);
+                self.nic_tx_bytes[parent] = self.nic_tx_bytes[parent].saturating_add(total as u64);
+                Ok(())
+            }
+            Err(e) => {
+                self.ifaces[self.cur].tx_errors =
+                    self.ifaces[self.cur].tx_errors.saturating_add(1);
+                Err(e)
+            }
+        }
+    }
 }
 
 #[inline]
@@ -983,41 +1109,59 @@ fn now_ms() -> u32 {
 fn refresh_link_locked(n: &mut NetState) -> bool {
     if !n.present {
         n.link = false;
+        n.link_changes = 0;
         return false;
     }
-    let raw_up = n.dev.link_up();
     let now = now_ms();
-    if !n.link_tracker.initialized() {
-        n.link_tracker.seed(raw_up, now);
-        n.link = raw_up;
-        n.link_changes = 0;
-        n.link_last_change_ms = now;
-        n.link_up_since_ms = if raw_up { now } else { 0 };
-        return raw_up;
-    }
-    if let Some(up) = n
-        .link_tracker
-        .sample(raw_up, now, crate::netdev::LINK_DEBOUNCE_SAMPLES)
-    {
-        n.link = up;
-        n.link_changes = n.link_tracker.changes();
-        n.link_last_change_ms = n.link_tracker.last_change_ms();
-        n.link_up_since_ms = n.link_tracker.up_since_ms();
-        if up {
-            n.link_event_gen = n.link_event_gen.wrapping_add(1);
-            if n.link_service_armed {
-                n.link_up_pending = true;
+    for nic in 0..netif::MAX_NICS {
+        let present = n.nic_present[nic];
+        let raw_up = if present { n.nics[nic].link_up() } else { false };
+        let tracker = &mut n.nic_tracker[nic];
+        if !tracker.initialized() {
+            tracker.seed(raw_up, now);
+            n.nic_changes[nic] = 0;
+            n.nic_last_change_ms[nic] = now;
+            n.nic_up_since_ms[nic] = if raw_up { now } else { 0 };
+        } else if let Some(up) =
+            tracker.sample(raw_up, now, crate::netdev::LINK_DEBOUNCE_SAMPLES)
+        {
+            n.nic_changes[nic] = tracker.changes();
+            n.nic_last_change_ms[nic] = tracker.last_change_ms();
+            n.nic_up_since_ms[nic] = tracker.up_since_ms();
+            if !up {
+                // A down edge invalidates every neighbour cache on this
+                // physical link, including its VLANs: a replacement link may
+                // be a different L2.
+                for f in n.ifaces.iter_mut() {
+                    if f.present && f.parent as usize == nic {
+                        f.clear_arp();
+                    }
+                }
             }
-        } else {
-            // A down edge cancels an unconsumed up hook and invalidates the
-            // neighbour cache: a replacement link may be a different L2.
-            n.link_up_pending = false;
-            for a in n.arp.iter_mut() {
-                a.valid = false;
+        }
+        n.nic_link[nic] = present && n.nic_tracker[nic].up();
+        let link = n.nic_link[nic];
+        for f in n.ifaces.iter_mut() {
+            if f.present && f.parent as usize == nic {
+                f.link = link;
             }
         }
     }
-    n.link = n.link_tracker.up();
+    // Primary NIC compatibility view used by `net`/`ifconfig`, NetInfo and
+    // the existing link-up DHCP hook.
+    n.link = n.nic_link[0];
+    n.link_changes = n.nic_changes[0];
+    n.link_last_change_ms = n.nic_last_change_ms[0];
+    n.link_up_since_ms = n.nic_up_since_ms[0];
+    if n.link && n.link_changes != 0 {
+        let gen = n.nic_changes[0];
+        if gen != n.link_event_gen {
+            n.link_event_gen = gen;
+            if n.link_service_armed {
+                n.link_up_pending = true;
+            }
+        }
+    }
     n.link
 }
 
@@ -1214,8 +1358,8 @@ fn ipv6_solicited_node(target: &[u8; 16]) -> [u8; 16] {
 /// after `ipv6_init`/`ipv6_autoconf`.
 fn ipv6_is_local(n: &NetState, addr: &[u8; 16]) -> bool {
     ipv6_is_loopback(addr)
-        || (n.ipv6_ll_valid && *addr == n.ipv6_ll)
-        || (n.ipv6_global_valid && *addr == n.ipv6_global)
+        || (n.ifaces[n.cur].ipv6_ll_valid && *addr == n.ifaces[n.cur].ipv6_ll)
+        || (n.ifaces[n.cur].ipv6_global_valid && *addr == n.ifaces[n.cur].ipv6_global)
 }
 
 /// True when `addr` is on-link: a link-local address or inside the advertised
@@ -1224,18 +1368,18 @@ fn ipv6_is_onlink(n: &NetState, addr: &[u8; 16]) -> bool {
     if ipv6_is_link_local(addr) {
         return true;
     }
-    if !n.ipv6_prefix_valid || n.ipv6_prefix_len == 0 {
+    if !n.ifaces[n.cur].ipv6_prefix_valid || n.ifaces[n.cur].ipv6_prefix_len == 0 {
         return false;
     }
-    let bits = n.ipv6_prefix_len as usize;
+    let bits = n.ifaces[n.cur].ipv6_prefix_len as usize;
     let whole = bits / 8;
     let rem = bits % 8;
-    if addr[..whole] != n.ipv6_prefix[..whole] {
+    if addr[..whole] != n.ifaces[n.cur].ipv6_prefix[..whole] {
         return false;
     }
     if rem != 0 {
         let mask = 0xffu8 << (8 - rem);
-        if (addr[whole] & mask) != (n.ipv6_prefix[whole] & mask) {
+        if (addr[whole] & mask) != (n.ifaces[n.cur].ipv6_prefix[whole] & mask) {
             return false;
         }
     }
@@ -1245,10 +1389,10 @@ fn ipv6_is_onlink(n: &NetState, addr: &[u8; 16]) -> bool {
 /// Router lifetime is finite; an expired advertisement must not leave a
 /// stale default route behind.
 fn ipv6_router_alive(n: &NetState) -> bool {
-    n.ipv6_router_valid
-        && n.ipv6_router_lifetime != 0
-        && now_ms().wrapping_sub(n.ipv6_ra_ms)
-            < (n.ipv6_router_lifetime as u32).saturating_mul(1000)
+    n.ifaces[n.cur].ipv6_router_valid
+        && n.ifaces[n.cur].ipv6_router_lifetime != 0
+        && now_ms().wrapping_sub(n.ifaces[n.cur].ipv6_ra_ms)
+            < (n.ifaces[n.cur].ipv6_router_lifetime as u32).saturating_mul(1000)
 }
 
 /// Source-address selection for a destination.  Loopback stays loopback,
@@ -1259,13 +1403,13 @@ fn ipv6_source_for(n: &NetState, dst: &[u8; 16]) -> Option<[u8; 16]> {
         return Some(IPV6_LOOPBACK);
     }
     if ipv6_is_link_local(dst) {
-        if n.ipv6_ll_valid {
-            return Some(n.ipv6_ll);
+        if n.ifaces[n.cur].ipv6_ll_valid {
+            return Some(n.ifaces[n.cur].ipv6_ll);
         }
         return None;
     }
-    if n.ipv6_global_valid {
-        Some(n.ipv6_global)
+    if n.ifaces[n.cur].ipv6_global_valid {
+        Some(n.ifaces[n.cur].ipv6_global)
     } else {
         None
     }
@@ -1279,13 +1423,13 @@ fn ipv6_next_hop(n: &NetState, dst: &[u8; 16]) -> Option<[u8; 16]> {
         return Some(*dst);
     }
     if ipv6_router_alive(n) {
-        return Some(n.ipv6_router);
+        return Some(n.ifaces[n.cur].ipv6_router);
     }
     None
 }
 
 fn ndp_lookup(n: &NetState, ip: &[u8; 16]) -> Option<[u8; 6]> {
-    for e in n.ndp.iter() {
+    for e in n.ifaces[n.cur].ndp.iter() {
         if e.valid
             && e.ip == *ip
             && now_ms().wrapping_sub(e.stamp) < NDP_REACHABLE_MS
@@ -1300,7 +1444,7 @@ fn ndp_store(n: &mut NetState, ip: &[u8; 16], mac: [u8; 6], router: bool) {
     if *ip == IPV6_UNSPECIFIED || ipv6_is_multicast(ip) {
         return;
     }
-    for e in n.ndp.iter_mut() {
+    for e in n.ifaces[n.cur].ndp.iter_mut() {
         if e.valid && e.ip == *ip {
             e.mac = mac;
             e.router = router;
@@ -1308,9 +1452,9 @@ fn ndp_store(n: &mut NetState, ip: &[u8; 16], mac: [u8; 6], router: bool) {
             return;
         }
     }
-    let idx = n.ndp_next % NDP_ENTRIES;
-    n.ndp_next = (idx + 1) % NDP_ENTRIES;
-    n.ndp[idx] = NdpEntry {
+    let idx = n.ifaces[n.cur].ndp_next % NDP_ENTRIES;
+    n.ifaces[n.cur].ndp_next = (idx + 1) % NDP_ENTRIES;
+    n.ifaces[n.cur].ndp[idx] = NdpEntry {
         valid: true,
         ip: *ip,
         mac,
@@ -1322,7 +1466,7 @@ fn ndp_store(n: &mut NetState, ip: &[u8; 16], mac: [u8; 6], router: bool) {
 fn ndp_snapshot(out: &mut [([u8; 16], [u8; 6], bool); NDP_ENTRIES]) -> usize {
     with_net(|n| {
         let mut count = 0;
-        for e in n.ndp.iter() {
+        for e in n.ifaces[n.cur].ndp.iter() {
             if e.valid {
                 out[count] = (e.ip, e.mac, e.router);
                 count += 1;
@@ -1497,39 +1641,168 @@ pub fn ipv6_to_string(addr: &[u8; 16], out: &mut [u8]) -> usize {
 /// Probe and initialise the NIC. Returns true when a device is present (the
 /// link may still be down). Never panics; a missing NIC disables networking.
 pub fn init() -> bool {
-    // Prefer e1000 when present (existing tests and real hardware expect the
-    // Intel path), then modern virtio-net, then legacy RTL8139.  The order is
-    // fixed so a machine exposing more than one NIC keeps a deterministic
-    // backend.
-    let mut nic = Nic::E1000(E1000::empty());
-    let mut err = NetError::NoDevice;
-    if let Nic::E1000(e1000) = &mut nic {
-        if let Err(e) = unsafe { e1000.init() } {
-            err = e;
-        } else {
-            let mac = e1000.mac_address();
-            let link = e1000.link_up();
-            let pci = e1000.pci();
-            let name = e1000.driver_name();
-            with_net(|n| {
-                n.present = true;
-                n.link = link;
-                n.link_up_since_ms = if link { now_ms() } else { 0 };
-                n.link_tracker.seed(link, now_ms());
-                n.mac = mac;
-                n.ip = ipv4(10, 0, 2, 15);
-                n.mask = ipv4(255, 255, 255, 0);
-                n.gw = ipv4(10, 0, 2, 2);
-                n.dns = ipv4(10, 0, 2, 3);
-                n.dev = nic;
-                // `netd` applies `/disk/etc/ferrum/settings.conf` and runs one
-                // bounded boot DHCP exchange once the scheduler is running.
+    let mut devices = [crate::pci::PciDevice::empty(); crate::pci::MAX_DEVICES];
+    let ndev = crate::pci::list(&mut devices);
+    let mut nics: [Nic; netif::MAX_NICS] = [const { Nic::empty() }; netif::MAX_NICS];
+    let mut present = [false; netif::MAX_NICS];
+    let mut names = [""; netif::MAX_NICS];
+    let mut count = 0usize;
+    let mut first_err = NetError::NoDevice;
+
+    // Fixed preference order keeps the historical single-NIC choice: every
+    // e1000/e1000e function first, then modern virtio-net, then RTL8139.
+    // Within a driver, PCI enumeration order is deterministic.
+    for pass in 0..3 {
+        for dev in devices[..ndev].iter() {
+            if count >= netif::MAX_NICS {
+                break;
+            }
+            let kind = if pass == 0 && crate::pci::is_e1000(dev) {
+                0
+            } else if pass == 1 && crate::virtio::is_net(dev) {
+                1
+            } else if pass == 2 && crate::pci::is_rtl8139(dev) {
+                2
+            } else {
+                continue;
+            };
+            let nic;
+            let ok;
+            match kind {
+                0 => {
+                    let mut d = E1000::empty();
+                    match unsafe { d.init_dev(*dev) } {
+                        Ok(()) => {
+                            nic = Nic::E1000(d);
+                            ok = true;
+                        }
+                        Err(e) => {
+                            first_err = e;
+                            nic = Nic::E1000(d);
+                            ok = false;
+                        }
+                    }
+                }
+                1 => {
+                    let mut d = crate::virtio_net::VirtioNet::empty();
+                    match unsafe { d.init_dev(*dev) } {
+                        Ok(()) => {
+                            nic = Nic::Virtio(d);
+                            ok = true;
+                        }
+                        Err(e) => {
+                            first_err = e;
+                            nic = Nic::Virtio(d);
+                            ok = false;
+                        }
+                    }
+                }
+                _ => {
+                    let mut d = Rtl8139::empty();
+                    match unsafe { d.init_dev(*dev) } {
+                        Ok(()) => {
+                            nic = Nic::Rtl8139(d);
+                            ok = true;
+                        }
+                        Err(e) => {
+                            first_err = e;
+                            nic = Nic::Rtl8139(d);
+                            ok = false;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                continue;
+            }
+            nics[count] = nic;
+            present[count] = true;
+            names[count] = name_for_kind(kind);
+            count += 1;
+        }
+    }
+
+    if count == 0 {
+        let reason = match first_err {
+            NetError::NoDevice => "no supported PCI NIC",
+            NetError::NoBuffers => "out of DMA memory",
+            NetError::Timeout => "device reset timed out",
+            _ => "device init failed",
+        };
+        with_net(|n| {
+            n.present = false;
+            n.link = false;
+        });
+        crate::kprintln!("  net: no usable PCI NIC ({}) - networking disabled", reason);
+        return false;
+    }
+
+    let now = now_ms();
+    with_net(|n| {
+        n.present = true;
+        n.link = false;
+        for i in 0..netif::MAX_NICS {
+            n.nics[i] = core::mem::replace(&mut nics[i], Nic::empty());
+            n.nic_present[i] = present[i];
+            n.nic_link[i] = false;
+            n.nic_changes[i] = 0;
+            n.nic_last_change_ms[i] = now;
+            n.nic_up_since_ms[i] = 0;
+            n.nic_tracker[i] = LinkTracker::new();
+            let link = present[i] && n.nics[i].link_state().up;
+            n.nic_tracker[i].seed(link, now);
+            n.nic_link[i] = link;
+            n.nic_up_since_ms[i] = if link { now } else { 0 };
+            // One logical untagged interface per physical NIC.  Absent slots
+            // stay hidden from the table and from routing.
+            if !present[i] {
+                continue;
+            }
+            let ifidx = i;
+            let f = &mut n.ifaces[ifidx];
+            f.present = true;
+            f.parent = i as u8;
+            f.vlan = 0;
+            f.mac = n.nics[i].mac_address();
+            f.link = link;
+            let mut name = [0u8; netif::NAME_MAX];
+            let len = netif::format_iface_name(i, 0, &mut name);
+            f.name = name;
+            f.name_len = len;
+            if i == 0 {
+                // Historical QEMU user-net static default only on the primary
+                // interface; secondary NICs start unconfigured.
+                f.ip = ipv4(10, 0, 2, 15);
+                f.mask = ipv4(255, 255, 255, 0);
+                f.gw = ipv4(10, 0, 2, 2);
+                f.dns = ipv4(10, 0, 2, 3);
+                // `netd` applies `/disk/etc/ferrum/settings.conf` and runs
+                // one bounded boot DHCP exchange once the scheduler runs.
                 n.boot_settings_applied = false;
                 n.boot_dhcp_pending = true;
-            });
+                n.boot_net_ready = false;
+            }
+        }
+        n.link = n.nic_link[0];
+        n.link_changes = 0;
+        n.link_last_change_ms = now;
+        n.link_up_since_ms = if n.link { now } else { 0 };
+        n.link_tracker = n.nic_tracker[0];
+    });
+
+    for i in 0..count {
+        let (driver, mac, link, pci) = with_net(|n| {
+            (
+                n.nics[i].name(),
+                n.nics[i].mac_address(),
+                n.nic_link[i],
+                n.nics[i].pci(),
+            )
+        });
+        if names[i] != "virtio-net" {
             crate::kprintln!(
                 "  net: {} at PCI {:02x}:{:02x}.{} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
-                name,
+                driver,
                 pci.bus,
                 pci.dev,
                 pci.func,
@@ -1541,65 +1814,11 @@ pub fn init() -> bool {
                 mac[5],
                 if link { "up" } else { "down" }
             );
-            crate::kprintln!(
-                "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
-            );
-            ipv6_init(mac);
-            return true;
         }
-    }
-    let mut virtio = crate::virtio_net::VirtioNet::empty();
-    if unsafe { virtio.init() }.is_ok() {
-        let mac = virtio.mac_address();
-        let link = virtio.link_up();
-        with_net(|n| {
-            n.present = true;
-            n.link = link;
-            n.link_up_since_ms = if link { now_ms() } else { 0 };
-            n.link_tracker.seed(link, now_ms());
-            n.mac = mac;
-            n.ip = ipv4(10, 0, 2, 15);
-            n.mask = ipv4(255, 255, 255, 0);
-            n.gw = ipv4(10, 0, 2, 2);
-            n.dns = ipv4(10, 0, 2, 3);
-            n.dev = Nic::Virtio(virtio);
-            n.boot_settings_applied = false;
-            n.boot_dhcp_pending = true;
-        });
         crate::kprintln!(
-            "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
-        );
-        ipv6_init(mac);
-        return true;
-    }
-    // Legacy 32-bit PCI NIC fallback.  It is deliberately probed last so
-    // existing e1000- and virtio-net-based tests keep the same device.
-    let mut rtl = Rtl8139::empty();
-    if unsafe { rtl.init() }.is_ok() {
-        let mac = rtl.mac_address();
-        let link = rtl.link_up();
-        let pci = rtl.pci();
-        let io = rtl.io_base();
-        with_net(|n| {
-            n.present = true;
-            n.link = link;
-            n.link_up_since_ms = if link { now_ms() } else { 0 };
-            n.link_tracker.seed(link, now_ms());
-            n.mac = mac;
-            n.ip = ipv4(10, 0, 2, 15);
-            n.mask = ipv4(255, 255, 255, 0);
-            n.gw = ipv4(10, 0, 2, 2);
-            n.dns = ipv4(10, 0, 2, 3);
-            n.dev = Nic::Rtl8139(rtl);
-            n.boot_settings_applied = false;
-            n.boot_dhcp_pending = true;
-        });
-        crate::kprintln!(
-            "  net: rtl8139 at PCI {:02x}:{:02x}.{} iobase {:#06x} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
-            pci.bus,
-            pci.dev,
-            pci.func,
-            io,
+            "  net: eth{} {} mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link {}",
+            i,
+            driver,
             mac[0],
             mac[1],
             mac[2],
@@ -1608,24 +1827,27 @@ pub fn init() -> bool {
             mac[5],
             if link { "up" } else { "down" }
         );
-        crate::kprintln!(
-            "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net)"
-        );
-        ipv6_init(mac);
-        return true;
     }
-    let reason = match err {
-        NetError::NoDevice => "no supported PCI NIC",
-        NetError::NoBuffers => "out of DMA memory",
-        NetError::Timeout => "device reset timed out",
-        _ => "device init failed",
-    };
-    with_net(|n| {
-        n.present = false;
-        n.link = false;
-    });
-    crate::kprintln!("  net: no usable PCI NIC ({}) - networking disabled", reason);
-    false
+    crate::kprintln!(
+        "  net: static ip 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3 (QEMU user-net, eth0)"
+    );
+    if count > 1 {
+        crate::kprintln!(
+            "  net: {} interfaces: eth1 unconfigured (use 'net dhcp eth1' or 'net set eth1 ...')",
+            count
+        );
+    }
+    let mac0 = with_net(|n| n.ifaces[0].mac);
+    ipv6_init(mac0);
+    true
+}
+
+fn name_for_kind(kind: u8) -> &'static str {
+    match kind {
+        0 => "e1000",
+        1 => "virtio-net",
+        _ => "rtl8139",
+    }
 }
 
 pub fn present() -> bool {
@@ -1643,7 +1865,7 @@ pub fn link_up() -> bool {
 
 /// Driver name for `net`/`ifconfig` and boot diagnostics.
 pub fn driver_name() -> &'static str {
-    with_net(|n| if n.present { n.dev.name() } else { "none" })
+    with_net(|n| if n.present { n.nics[0].name() } else { "none" })
 }
 
 /// Poll-based link-state snapshot.  `changes` counts observed edges since
@@ -1702,7 +1924,7 @@ pub fn service_link_events() -> bool {
         // One DHCP exchange at a time; a second up edge stays pending and is
         // handled by a later service call.
         if n.link_dhcp_busy {
-            return (false, n.dhcp_lease);
+            return (false, n.ifaces[n.cur].dhcp_lease);
         }
         if !n.present || !n.link {
             n.link_up_pending = false;
@@ -1710,15 +1932,15 @@ pub fn service_link_events() -> bool {
         }
         if !n.link_up_pending || n.link_dhcp_gen == n.link_event_gen {
             n.link_up_pending = false;
-            return (false, n.dhcp_lease);
+            return (false, n.ifaces[n.cur].dhcp_lease);
         }
         n.link_up_pending = false;
         if !n.link_service_armed || !n.dhcp_on_link_up {
-            return (false, n.dhcp_lease);
+            return (false, n.ifaces[n.cur].dhcp_lease);
         }
         n.link_dhcp_gen = n.link_event_gen;
         n.link_dhcp_busy = true;
-        (true, n.dhcp_lease)
+        (true, n.ifaces[n.cur].dhcp_lease)
     });
     if !run {
         return false;
@@ -2111,15 +2333,17 @@ pub fn netd_tick() {
     // poll() drains at most POLL_BUDGET frames and retransmits.
     poll();
     let (changes, link, driver, state) = with_net(|n| {
-        if n.present {
-            n.dev.reclaim_tx();
+        for i in 0..netif::MAX_NICS {
+            if n.nic_present[i] {
+                n.nics[i].reclaim_tx();
+            }
         }
         refresh_link_locked(n);
         (
             n.link_changes,
             n.link,
-            n.dev.name(),
-            n.dev.link_state(),
+            n.nics[0].name(),
+            n.nics[0].link_state(),
         )
     });
     let last = unsafe { NETD_LAST_CHANGES };
@@ -2200,17 +2424,17 @@ pub fn netinfo() -> NetInfo {
     with_net(|n| {
         refresh_link_locked(n);
         NetInfo {
-            mac: n.mac,
+            mac: n.ifaces[n.cur].mac,
             link: (n.present && n.link) as u8,
             pad: 0,
-            ip: if n.present { n.ip } else { 0 },
-            mask: if n.present { n.mask } else { 0 },
-            gw: if n.present { n.gw } else { 0 },
-            dns: if n.present { n.dns } else { 0 },
-            rx_packets: n.rx_packets,
-            tx_packets: n.tx_packets,
-            rx_bytes: n.rx_bytes,
-            tx_bytes: n.tx_bytes,
+            ip: if n.present { n.ifaces[n.cur].ip } else { 0 },
+            mask: if n.present { n.ifaces[n.cur].mask } else { 0 },
+            gw: if n.present { n.ifaces[n.cur].gw } else { 0 },
+            dns: if n.present { n.ifaces[n.cur].dns } else { 0 },
+            rx_packets: n.ifaces[n.cur].rx_packets,
+            tx_packets: n.ifaces[n.cur].tx_packets,
+            rx_bytes: n.ifaces[n.cur].rx_bytes,
+            tx_bytes: n.ifaces[n.cur].tx_bytes,
         }
     })
 }
@@ -2313,25 +2537,23 @@ impl NetCtlReq {
     }
 }
 
-/// Current status snapshot for `SYS_NETCTL` GET / after an operation.
+/// Current status snapshot for `SYS_NETCTL` GET / after an operation.  The
+/// wire structure stays intentionally single-primary-interface; the extended
+/// logical table is a kernel shell/test view (`iface_snapshot`).
 pub fn netctl_status(err: i32) -> NetCtlResp {
     with_net(|n| {
         refresh_link_locked(n);
         let present = n.present;
-        let leased = present && n.dhcp_lease;
+        let f = &n.ifaces[0];
+        let leased = present && f.dhcp_lease;
         let source = if leased {
             NETCTL_SOURCE_DHCP
-        } else if present && n.ip != 0 {
+        } else if present && f.ip != 0 {
             NETCTL_SOURCE_STATIC
         } else {
             NETCTL_SOURCE_NONE
         };
-        let remaining = if leased {
-            let elapsed = now_ms().wrapping_sub(n.lease_start_ms) / 1000;
-            n.lease_secs.saturating_sub(elapsed)
-        } else {
-            0
-        };
+        let remaining = if leased { f.dhcp_remaining_secs(now_ms()) } else { 0 };
         NetCtlResp {
             version: NETCTL_VERSION,
             size: core::mem::size_of::<NetCtlResp>() as u32,
@@ -2339,13 +2561,13 @@ pub fn netctl_status(err: i32) -> NetCtlResp {
             source,
             present: present as u32,
             link: (present && n.link) as u32,
-            ip: if present { n.ip } else { 0 },
-            mask: if present { n.mask } else { 0 },
-            gw: if present { n.gw } else { 0 },
-            dns: if present { n.dns } else { 0 },
+            ip: if present { f.ip } else { 0 },
+            mask: if present { f.mask } else { 0 },
+            gw: if present { f.gw } else { 0 },
+            dns: if present { f.dns } else { 0 },
             dhcp_leased: leased as u32,
             lease_remaining_s: remaining,
-            dhcp_server: if leased { n.dhcp_server } else { 0 },
+            dhcp_server: if leased { f.dhcp_server } else { 0 },
             dhcp_attempts: n.dhcp_attempts,
             dhcp_failures: n.dhcp_failures,
             _reserved: 0,
@@ -2369,6 +2591,218 @@ pub fn valid_static_ipv4(ip: u32, mask: u32, gw: u32, dns: u32) -> bool {
     unicast(ip) && mask_ok && (gw == 0 || unicast(gw)) && (dns == 0 || unicast(dns))
 }
 
+/// Snapshot row for one logical interface (untagged NIC or VLAN).  This is a
+/// kernel-shell/test view, not a stable user ABI: the native `NetInfo` block
+/// keeps its 64-byte single-primary-interface layout for compatibility.
+#[derive(Clone, Copy)]
+pub struct IfaceInfo {
+    pub name: [u8; netif::NAME_MAX],
+    pub name_len: u8,
+    pub parent: u8,
+    pub vlan: u16,
+    pub link: u8,
+    pub mac: [u8; 6],
+    pub ip: u32,
+    pub mask: u32,
+    pub gw: u32,
+    pub dns: u32,
+    pub dhcp_lease: u8,
+    pub lease_secs: u32,
+    pub lease_left: u32,
+    pub dhcp_server: u32,
+    pub arp_count: u16,
+    pub ndp_count: u16,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_tagged_drops: u64,
+    pub tx_errors: u64,
+}
+
+impl IfaceInfo {
+    pub const fn zeroed() -> Self {
+        IfaceInfo {
+            name: [0; netif::NAME_MAX],
+            name_len: 0,
+            parent: 0,
+            vlan: 0,
+            link: 0,
+            mac: [0; 6],
+            ip: 0,
+            mask: 0,
+            gw: 0,
+            dns: 0,
+            dhcp_lease: 0,
+            lease_secs: 0,
+            lease_left: 0,
+            dhcp_server: 0,
+            arp_count: 0,
+            ndp_count: 0,
+            rx_packets: 0,
+            tx_packets: 0,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            rx_tagged_drops: 0,
+            tx_errors: 0,
+        }
+    }
+
+    pub fn name_str(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len as usize]).unwrap_or("?")
+    }
+
+    pub fn is_vlan(&self) -> bool {
+        self.vlan != 0
+    }
+}
+
+pub const IFACE_TABLE_MAX: usize = netif::MAX_IFACES;
+
+pub fn iface_snapshot(out: &mut [IfaceInfo; IFACE_TABLE_MAX]) -> usize {
+    with_net(|n| {
+        refresh_link_locked(n);
+        let now = now_ms();
+        let mut k = 0usize;
+        for f in n.ifaces.iter() {
+            if !f.present || k >= out.len() {
+                continue;
+            }
+            out[k] = IfaceInfo {
+                name: f.name,
+                name_len: f.name_len,
+                parent: f.parent,
+                vlan: f.vlan,
+                link: f.link as u8,
+                mac: f.mac,
+                ip: f.ip,
+                mask: f.mask,
+                gw: f.gw,
+                dns: f.dns,
+                dhcp_lease: f.dhcp_lease as u8,
+                lease_secs: f.lease_secs,
+                lease_left: f.dhcp_remaining_secs(now),
+                dhcp_server: f.dhcp_server,
+                arp_count: f.arp.iter().filter(|a| a.valid).count() as u16,
+                ndp_count: f.ndp.iter().filter(|e| e.valid).count() as u16,
+                rx_packets: f.rx_packets,
+                tx_packets: f.tx_packets,
+                rx_bytes: f.rx_bytes,
+                tx_bytes: f.tx_bytes,
+                rx_tagged_drops: f.rx_tagged_drops,
+                tx_errors: f.tx_errors,
+            };
+            k += 1;
+        }
+        k
+    })
+}
+
+/// Snapshot of the route chosen for one IPv4 destination.  `local` marks a
+/// node-owned address (delivered internally, no next hop).
+#[derive(Clone, Copy)]
+pub struct RouteInfo {
+    pub iface: u8,
+    pub src: u32,
+    pub next_hop: u32,
+    pub on_link: bool,
+    pub local: bool,
+}
+
+/// Return the egress interface, source and next hop for `dst` using exactly
+/// the same selection as the packet path (`route_v4`).  Used by `net route`
+/// and tests; it is not a routing table API.
+pub fn route_lookup(dst: u32) -> Option<RouteInfo> {
+    with_net(|n| {
+        refresh_link_locked(n);
+        if is_loopback(dst) || netif::is_local_v4(&n.ifaces, dst) {
+            let i = n
+                .ifaces
+                .iter()
+                .position(|f| f.present && f.ip == dst)
+                .unwrap_or(0);
+            return Some(RouteInfo {
+                iface: i as u8,
+                src: if dst == 0x7f00_0001 || is_loopback(dst) {
+                    LOOPBACK_IP
+                } else {
+                    dst
+                },
+                next_hop: 0,
+                on_link: true,
+                local: true,
+            });
+        }
+        let i = netif::route_v4(&n.ifaces, dst)?;
+        let f = &n.ifaces[i];
+        let on_link = f.on_link(dst);
+        Some(RouteInfo {
+            iface: i as u8,
+            src: f.ip,
+            next_hop: if on_link { dst } else { f.gw },
+            on_link,
+            local: false,
+        })
+    })
+}
+
+/// Resolve an interface name (`eth0`, `eth1`, `eth0.100`) to its table index.
+pub fn iface_index(name: &str) -> Option<usize> {
+    with_net(|n| netif::iface_by_name(&n.ifaces, name))
+}
+
+/// Create one VLAN interface over an untagged parent NIC.  Bounded to
+/// `MAX_VLANS` and the usable 802.1Q range.  No VLAN-over-VLAN, bridge or
+/// hardware offload is implied.
+pub fn vlan_add(parent_name: &str, vlan: u16) -> Result<usize, &'static str> {
+    if !netif::valid_vlan(vlan) {
+        return Err("VLAN id must be 1..=4094");
+    }
+    with_net(|n| {
+        let Some(p) = netif::iface_by_name(&n.ifaces, parent_name) else {
+            return Err("unknown parent interface");
+        };
+        let parent = n.ifaces[p];
+        if !parent.present || parent.vlan != 0 {
+            return Err("parent must be an untagged NIC interface");
+        }
+        if netif::find_vlan(&n.ifaces, parent.parent as usize, vlan).is_some() {
+            return Err("VLAN already exists");
+        }
+        let Some(slot) = (netif::MAX_NICS..netif::MAX_IFACES)
+            .find(|&i| !n.ifaces[i].present)
+        else {
+            return Err("no free VLAN slot");
+        };
+        let mut name = [0u8; netif::NAME_MAX];
+        let name_len = netif::format_iface_name(parent.parent as usize, vlan, &mut name);
+        n.ifaces[slot] = Iface {
+            present: true,
+            parent: parent.parent,
+            vlan,
+            name,
+            name_len,
+            mac: parent.mac,
+            link: parent.link,
+            ..Iface::empty()
+        };
+        Ok(slot)
+    })
+}
+
+/// Remove a VLAN interface.  The parent NIC is never removed by this path.
+pub fn vlan_del(name: &str) -> Result<(), &'static str> {
+    with_net(|n| {
+        let Some(i) = netif::iface_by_name(&n.ifaces, name) else {
+            return Err("unknown interface");
+        };
+        if n.ifaces[i].vlan == 0 {
+            return Err("refusing to delete a physical interface");
+        }
+        n.ifaces[i] = Iface::empty();
+        Ok(())
+    })
+}
 
 /// Driver-side counters that are not part of the stable `NetInfo` ABI:
 /// `(rx_errors, tx_errors, missed_packets, rx_no_buffers)`.  The last two are
@@ -2379,8 +2813,8 @@ pub fn net_diag() -> (u64, u64, u32, u32) {
         if !n.present {
             return (0, 0, 0, 0);
         }
-        let st = n.dev.statistics();
-        let (missed, nobuf) = n.dev.rx_missed();
+        let st = n.nics[0].statistics();
+        let (missed, nobuf) = n.nics[0].rx_missed();
         (st.rx_errors, st.tx_errors, missed, nobuf)
     })
 }
@@ -2390,9 +2824,9 @@ pub fn net_diag() -> (u64, u64, u32, u32) {
 pub fn offload_info() -> (OffloadStats, bool, bool) {
     with_net(|n| {
         (
-            n.dev.offload_stats(),
-            n.dev.offload_enabled(),
-            n.dev.rx_offload_enabled(),
+            n.nics[0].offload_stats(),
+            n.nics[0].offload_enabled(),
+            n.nics[0].rx_offload_enabled(),
         )
     })
 }
@@ -2401,14 +2835,14 @@ pub fn offload_info() -> (OffloadStats, bool, bool) {
 /// software checksum: `net.rs` always builds a complete checksum, and the
 /// driver only overwrites it when it actually posts an offload descriptor.
 pub fn offload_set(enabled: bool) -> bool {
-    with_net(|n| n.dev.set_offload(enabled))
+    with_net(|n| n.nics[0].set_offload(enabled))
 }
 
 /// One-vector MSI-X state for the active NIC, plus its driver name.
 pub fn nic_irq_info() -> (&'static str, NicIrqStats) {
     with_net(|n| {
         if n.present {
-            (n.dev.name(), n.dev.irq_stats())
+            (n.nics[0].name(), n.nics[0].irq_stats())
         } else {
             ("none", NicIrqStats::empty())
         }
@@ -2423,11 +2857,11 @@ pub fn nic_irq_set(on: bool) -> Result<NicIrqStats, &'static str> {
             return Err("no supported NIC");
         }
         if on {
-            n.dev.enable_irq()?;
+            n.nics[0].enable_irq()?;
         } else {
-            n.dev.disable_irq();
+            n.nics[0].disable_irq();
         }
-        Ok(n.dev.irq_stats())
+        Ok(n.nics[0].irq_stats())
     })
 }
 
@@ -2501,34 +2935,34 @@ pub fn ipv6_init(mac: [u8; 6]) -> bool {
     }
     let ll = ipv6_link_local_for(&mac);
     with_net(|n| {
-        n.ipv6_ll = ll;
-        n.ipv6_ll_valid = true;
-        n.ipv6_global = IPV6_UNSPECIFIED;
-        n.ipv6_global_valid = false;
-        n.ipv6_tentative = IPV6_UNSPECIFIED;
-        n.ipv6_tentative_valid = false;
-        n.ipv6_prefix = IPV6_UNSPECIFIED;
-        n.ipv6_prefix_len = 0;
-        n.ipv6_prefix_valid = false;
-        n.ipv6_router = IPV6_UNSPECIFIED;
-        n.ipv6_router_valid = false;
-        n.ipv6_router_lifetime = 0;
-        n.ipv6_ra_ms = 0;
-        n.ipv6_dad_active = false;
-        n.ipv6_dad_conflict = false;
-        for e in n.ndp.iter_mut() {
+        n.ifaces[n.cur].ipv6_ll = ll;
+        n.ifaces[n.cur].ipv6_ll_valid = true;
+        n.ifaces[n.cur].ipv6_global = IPV6_UNSPECIFIED;
+        n.ifaces[n.cur].ipv6_global_valid = false;
+        n.ifaces[n.cur].ipv6_tentative = IPV6_UNSPECIFIED;
+        n.ifaces[n.cur].ipv6_tentative_valid = false;
+        n.ifaces[n.cur].ipv6_prefix = IPV6_UNSPECIFIED;
+        n.ifaces[n.cur].ipv6_prefix_len = 0;
+        n.ifaces[n.cur].ipv6_prefix_valid = false;
+        n.ifaces[n.cur].ipv6_router = IPV6_UNSPECIFIED;
+        n.ifaces[n.cur].ipv6_router_valid = false;
+        n.ifaces[n.cur].ipv6_router_lifetime = 0;
+        n.ifaces[n.cur].ipv6_ra_ms = 0;
+        n.ifaces[n.cur].ipv6_dad_active = false;
+        n.ifaces[n.cur].ipv6_dad_conflict = false;
+        for e in n.ifaces[n.cur].ndp.iter_mut() {
             *e = NdpEntry::empty();
         }
-        n.ndp_next = 0;
+        n.ifaces[n.cur].ndp_next = 0;
         let _ = ndp_send_rs(n);
     });
-    let ok = ipv6_autoconf(700);
+    let ok = ipv6_autoconf(2000);
     let mut llt = [0u8; 64];
     let lln = format_ipv6(&ll, &mut llt);
-    let (g, router) = with_net(|n| (n.ipv6_global, n.ipv6_router));
+    let (g, router) = with_net(|n| (n.ifaces[n.cur].ipv6_global, n.ifaces[n.cur].ipv6_router));
     let mut gt = [0u8; 64];
     let mut rt = [0u8; 64];
-    let gn = if with_net(|n| n.ipv6_global_valid) {
+    let gn = if with_net(|n| n.ifaces[n.cur].ipv6_global_valid) {
         format_ipv6(&g, &mut gt)
     } else {
         0
@@ -2555,7 +2989,7 @@ pub fn ipv6_autoconf(timeout_ms: u32) -> bool {
     if !present() {
         return false;
     }
-    let have_ll = with_net(|n| n.ipv6_ll_valid);
+    let have_ll = with_net(|n| n.ifaces[n.cur].ipv6_ll_valid);
     if !have_ll {
         return false;
     }
@@ -2568,36 +3002,36 @@ pub fn ipv6_autoconf(timeout_ms: u32) -> bool {
         poll();
         let (tentative, global, dad_active, conflict) = with_net(|n| {
             (
-                n.ipv6_tentative_valid,
-                n.ipv6_global_valid,
-                n.ipv6_dad_active,
-                n.ipv6_dad_conflict,
+                n.ifaces[n.cur].ipv6_tentative_valid,
+                n.ifaces[n.cur].ipv6_global_valid,
+                n.ifaces[n.cur].ipv6_dad_active,
+                n.ifaces[n.cur].ipv6_dad_conflict,
             )
         });
         if global {
             return true;
         }
         if tentative && !dad_active && !conflict {
-            let target = with_net(|n| n.ipv6_tentative);
+            let target = with_net(|n| n.ifaces[n.cur].ipv6_tentative);
             with_net(|n| {
-                n.ipv6_dad_active = true;
+                n.ifaces[n.cur].ipv6_dad_active = true;
                 let _ = ndp_send_ns(n, &target, &IPV6_UNSPECIFIED);
             });
             dad_start = now_ms();
         } else if tentative && dad_active && now_ms().wrapping_sub(dad_start) >= 250 {
             if conflict {
                 with_net(|n| {
-                    n.ipv6_tentative_valid = false;
-                    n.ipv6_dad_active = false;
+                    n.ifaces[n.cur].ipv6_tentative_valid = false;
+                    n.ifaces[n.cur].ipv6_dad_active = false;
                 });
                 return false;
             }
-            let target = with_net(|n| n.ipv6_tentative);
+            let target = with_net(|n| n.ifaces[n.cur].ipv6_tentative);
             with_net(|n| {
-                n.ipv6_global = target;
-                n.ipv6_global_valid = true;
-                n.ipv6_tentative_valid = false;
-                n.ipv6_dad_active = false;
+                n.ifaces[n.cur].ipv6_global = target;
+                n.ifaces[n.cur].ipv6_global_valid = true;
+                n.ifaces[n.cur].ipv6_tentative_valid = false;
+                n.ifaces[n.cur].ipv6_dad_active = false;
             });
             // Announce the new address to all-nodes so an on-link peer (and
             // QEMU's slirp NAT) learns its link-layer binding immediately.
@@ -2614,8 +3048,8 @@ pub fn ipv6_autoconf(timeout_ms: u32) -> bool {
         }
         if now_ms().wrapping_sub(start) >= timeout_ms {
             with_net(|n| {
-                n.ipv6_tentative_valid = false;
-                n.ipv6_dad_active = false;
+                n.ifaces[n.cur].ipv6_tentative_valid = false;
+                n.ifaces[n.cur].ipv6_dad_active = false;
             });
             return false;
         }
@@ -2629,7 +3063,7 @@ pub fn ipv6_autoconf(timeout_ms: u32) -> bool {
 
 fn arp_lookup(n: &NetState, ip: u32) -> Option<[u8; 6]> {
     let now = now_ms();
-    for a in n.arp.iter() {
+    for a in n.ifaces[n.cur].arp.iter() {
         if a.valid && a.ip == ip && now.wrapping_sub(a.stamp) < ARP_TTL_MS {
             return Some(a.mac);
         }
@@ -2638,17 +3072,17 @@ fn arp_lookup(n: &NetState, ip: u32) -> Option<[u8; 6]> {
 }
 
 fn arp_store(n: &mut NetState, ip: u32, mac: [u8; 6]) {
-    if ip == 0 || ip == n.ip || mac == MAC_BCAST {
+    if ip == 0 || ip == n.ifaces[n.cur].ip || mac == MAC_BCAST {
         return;
     }
-    for a in n.arp.iter_mut() {
+    for a in n.ifaces[n.cur].arp.iter_mut() {
         if a.valid && a.ip == ip {
             a.mac = mac;
             a.stamp = now_ms();
             return;
         }
     }
-    for a in n.arp.iter_mut() {
+    for a in n.ifaces[n.cur].arp.iter_mut() {
         if !a.valid {
             *a = ArpEntry {
                 valid: true,
@@ -2659,9 +3093,9 @@ fn arp_store(n: &mut NetState, ip: u32, mac: [u8; 6]) {
             return;
         }
     }
-    let slot = n.arp_next % ARP_ENTRIES;
-    n.arp_next = (slot + 1) % ARP_ENTRIES;
-    n.arp[slot] = ArpEntry {
+    let slot = n.ifaces[n.cur].arp_next % ARP_ENTRIES;
+    n.ifaces[n.cur].arp_next = (slot + 1) % ARP_ENTRIES;
+    n.ifaces[n.cur].arp[slot] = ArpEntry {
         valid: true,
         ip,
         mac,
@@ -2672,21 +3106,18 @@ fn arp_store(n: &mut NetState, ip: u32, mac: [u8; 6]) {
 fn arp_send(n: &mut NetState, target: u32) {
     let mut frame = [0u8; 42];
     frame[0..6].copy_from_slice(&MAC_BCAST);
-    frame[6..12].copy_from_slice(&n.mac);
+    frame[6..12].copy_from_slice(&n.ifaces[n.cur].mac);
     wr16(&mut frame, 12, ETH_ARP);
     wr16(&mut frame, 14, 1); // Ethernet
     wr16(&mut frame, 16, ETH_IP);
     frame[18] = 6;
     frame[19] = 4;
     wr16(&mut frame, 20, 1); // request
-    frame[22..28].copy_from_slice(&n.mac);
-    wr32(&mut frame, 28, n.ip);
+    frame[22..28].copy_from_slice(&n.ifaces[n.cur].mac);
+    wr32(&mut frame, 28, n.ifaces[n.cur].ip);
     frame[32..38].fill(0);
     wr32(&mut frame, 38, target);
-    if n.dev.transmit(&frame).is_ok() {
-        n.tx_packets += 1;
-        n.tx_bytes += frame.len() as u64;
-    }
+    let _ = n.tx_frame(n.cur, &frame);
 }
 
 fn handle_arp(n: &mut NetState, frame: &[u8]) {
@@ -2699,24 +3130,21 @@ fn handle_arp(n: &mut NetState, frame: &[u8]) {
     let sender_ip = rd32(frame, 28);
     let target_ip = rd32(frame, 38);
 
-    if op == 1 && target_ip == n.ip {
+    if op == 1 && target_ip == n.ifaces[n.cur].ip {
         let mut out = [0u8; 42];
         out[0..6].copy_from_slice(&sender_mac);
-        out[6..12].copy_from_slice(&n.mac);
+        out[6..12].copy_from_slice(&n.ifaces[n.cur].mac);
         wr16(&mut out, 12, ETH_ARP);
         wr16(&mut out, 14, 1);
         wr16(&mut out, 16, ETH_IP);
         out[18] = 6;
         out[19] = 4;
         wr16(&mut out, 20, 2); // reply
-        out[22..28].copy_from_slice(&n.mac);
-        wr32(&mut out, 28, n.ip);
+        out[22..28].copy_from_slice(&n.ifaces[n.cur].mac);
+        wr32(&mut out, 28, n.ifaces[n.cur].ip);
         out[32..38].copy_from_slice(&sender_mac);
         wr32(&mut out, 38, sender_ip);
-        if n.dev.transmit(&out).is_ok() {
-            n.tx_packets += 1;
-            n.tx_bytes += out.len() as u64;
-        }
+        let _ = n.tx_frame(n.cur, &out);
     }
     // Learn from both requests and replies.
     if op == 1 || op == 2 {
@@ -2729,34 +3157,55 @@ fn ensure_mac(ip: u32, timeout_ms: u32) -> Result<[u8; 6], NetError> {
         return Err(NetError::NoDevice);
     }
     // Guest-internal destinations never touch the wire (no ARP entry can
-    // exist for 127.0.0.1 or the interface's own address).
+    // exist for 127.0.0.1).  A local address returns the owning interface's
+    // MAC so the caller can short-circuit without ARP.
     if is_loopback(ip) {
-        return Ok(with_net(|n| n.mac));
+        return Ok(with_net(|n| n.primary().mac));
     }
-    if with_net(|n| n.ip == ip) {
-        return Ok(with_net(|n| n.mac));
-    }
+    let target = with_net(|n| {
+        if let Some(i) = n
+            .ifaces
+            .iter()
+            .position(|f| f.present && f.ip == ip)
+        {
+            return Some((i, None));
+        }
+        let i = netif::route_v4(&n.ifaces, ip)?;
+        let next = if n.ifaces[i].on_link(ip) {
+            ip
+        } else {
+            n.ifaces[i].gw
+        };
+        if next == 0 {
+            return None;
+        }
+        Some((i, Some(next)))
+    });
+    let Some((ifidx, next_hop)) = target else {
+        return Err(NetError::NoRoute);
+    };
+    let Some(hop) = next_hop else {
+        return Ok(with_net_if(ifidx, |n| n.ifaces[ifidx].mac));
+    };
     let start = now_ms();
     // Send the first request immediately, then retry every 200 ms so a lost
     // ARP packet cannot stall a ping/connect/resolve until its timeout.
     let mut last_arp = start.wrapping_sub(200);
     loop {
-        let known = with_net(|n| arp_lookup(n, ip));
-        if let Some(mac) = known {
+        if let Some(mac) = with_net_if(ifidx, |n| arp_lookup(n, hop)) {
             return Ok(mac);
         }
-        let link = with_net(|n| n.present && n.link);
+        let link = with_net_if(ifidx, |n| n.ifaces[ifidx].present && n.ifaces[ifidx].link);
         if !link {
             return Err(NetError::LinkDown);
         }
         let now = now_ms();
         if now.wrapping_sub(last_arp) >= 200 {
-            with_net(|n| arp_send(n, ip));
+            with_net_if(ifidx, |n| arp_send(n, hop));
             last_arp = now;
         }
         poll();
-        let known = with_net(|n| arp_lookup(n, ip));
-        if let Some(mac) = known {
+        if let Some(mac) = with_net_if(ifidx, |n| arp_lookup(n, hop)) {
             return Ok(mac);
         }
         if now_ms().wrapping_sub(start) >= timeout_ms {
@@ -2799,8 +3248,8 @@ fn ip_header_with(
 /// the historical single-packet path; `ip_header_with` is used by the
 /// fragmenter with MF/offset instead.
 fn ip_header(n: &mut NetState, buf: &mut [u8], src: u32, dst: u32, proto: u8, payload_len: usize) -> usize {
-    let id = n.ip_id;
-    n.ip_id = n.ip_id.wrapping_add(1);
+    let id = n.ifaces[n.cur].ip_id;
+    n.ifaces[n.cur].ip_id = n.ifaces[n.cur].ip_id.wrapping_add(1);
     ip_header_with(buf, src, dst, proto, payload_len, id, 0x4000)
 }
 
@@ -2813,7 +3262,7 @@ fn is_loopback(ip: u32) -> bool {
 /// True when `dst` is delivered internally instead of to the NIC.
 #[inline]
 fn is_local_dst(n: &NetState, dst: u32) -> bool {
-    dst == n.ip || is_loopback(dst)
+    netif::is_local_v4(&n.ifaces, dst)
 }
 
 /// Source address for a packet sent to `dst` from socket `s`.
@@ -2824,7 +3273,7 @@ fn socket_src_ip(n: &NetState, s: &Socket, dst: u32) -> u32 {
     } else if is_loopback(dst) {
         LOOPBACK_IP
     } else {
-        n.ip
+        netif::source_v4(&n.ifaces, dst).unwrap_or(0)
     }
 }
 
@@ -2907,35 +3356,44 @@ fn send_ip_parts_from(
         }
         return Ok(());
     }
-    let next_hop = if (dst & n.mask) == (n.ip & n.mask) { dst } else { n.gw };
+    // Pick the egress interface from the destination (and, when the socket
+    // named one, the source address).  This is the only place the IPv4 send
+    // path chooses a link, so a VLAN and its parent cannot both answer for an
+    // arbitrary destination.
+    let Some(ifidx) = n.iface_for(src, dst) else {
+        n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+        return Err(NetError::NoRoute);
+    };
+    n.cur = ifidx;
+    let if_ip = n.ifaces[ifidx].ip;
+    let src = if src == 0 || src == LOOPBACK_IP { if_ip } else { src };
+    let next_hop = if n.ifaces[ifidx].on_link(dst) {
+        dst
+    } else {
+        n.ifaces[ifidx].gw
+    };
+    if next_hop == 0 {
+        n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
+        return Err(NetError::NoRoute);
+    }
     let Some(dst_mac) = arp_lookup(n, next_hop) else {
         arp_send(n, next_hop);
         return Err(NetError::NoBuffers);
     };
     if 20 + payload_len <= IPV4_MTU {
-        if payload_len + 34 > MAX_FRAME {
+        let mut iphdr = [0u8; 20];
+        let hlen = ip_header(n, &mut iphdr, src, dst, proto, payload_len);
+        if parts.len() + 2 > 10 {
             n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
             return Err(NetError::FrameTooLarge);
         }
-        let mut hdr = [0u8; 34];
-        hdr[0..6].copy_from_slice(&dst_mac);
-        hdr[6..12].copy_from_slice(&n.mac);
-        wr16(&mut hdr, 12, ETH_IP);
-        let hlen = ip_header(n, &mut hdr[14..], src, dst, proto, payload_len);
-        let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
+        let mut all: [&[u8]; 10] = [&iphdr[..hlen], &[], &[], &[], &[], &[], &[], &[], &[], &[]];
         let mut count = 1usize;
         for p in parts {
-            if count == all.len() {
-                n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
-                return Err(NetError::FrameTooLarge);
-            }
             all[count] = p;
             count += 1;
         }
-        let total = 34 + payload_len;
-        n.dev.transmit_parts(&all[..count])?;
-        n.tx_packets += 1;
-        n.tx_bytes += total as u64;
+        n.tx_l3(ifidx, dst_mac, ETH_IP, &all[..count])?;
         return Ok(());
     }
     if proto != IP_UDP && proto != IP_ICMP {
@@ -2944,10 +3402,10 @@ fn send_ip_parts_from(
         return Err(NetError::FrameTooLarge);
     }
 
-    // One IP ID for every fragment of this datagram; `n.ip_id` advances once,
+    // One IP ID for every fragment of this datagram; `n.ifaces[n.cur].ip_id` advances once,
     // preserving the historical one-increment-per-datagram behaviour.
-    let id = n.ip_id;
-    n.ip_id = n.ip_id.wrapping_add(1);
+    let id = n.ifaces[n.cur].ip_id;
+    n.ifaces[n.cur].ip_id = n.ifaces[n.cur].ip_id.wrapping_add(1);
     n.frag.tx_datagrams = n.frag.tx_datagrams.saturating_add(1);
     let mut off = 0usize;
     while off < payload_len {
@@ -2957,17 +3415,15 @@ fn send_ip_parts_from(
         let flags_off = if last { 0 } else { 0x2000 } | ((off / 8) as u16);
         let mut frame = [0u8; MAX_FRAME];
         frame[0..6].copy_from_slice(&dst_mac);
-        frame[6..12].copy_from_slice(&n.mac);
+        frame[6..12].copy_from_slice(&n.ifaces[n.cur].mac);
         wr16(&mut frame, 12, ETH_IP);
         let hlen = ip_header_with(&mut frame[14..], src, dst, proto, len, id, flags_off);
         copy_parts_range(parts, off, len, &mut frame[14 + hlen..14 + hlen + len]);
         let total = 14 + hlen + len;
-        if n.dev.transmit(&frame[..total]).is_err() {
+        if n.tx_frame(ifidx, &frame[..total]).is_err() {
             n.frag.tx_drops = n.frag.tx_drops.saturating_add(1);
             return Err(NetError::Timeout);
         }
-        n.tx_packets += 1;
-        n.tx_bytes += total as u64;
         n.frag.tx_fragments = n.frag.tx_fragments.saturating_add(1);
         off = end;
     }
@@ -2986,7 +3442,8 @@ fn send_ip_from(
 }
 
 fn send_ip(n: &mut NetState, dst: u32, proto: u8, payload: &[u8]) -> Result<(), NetError> {
-    send_ip_from(n, n.ip, dst, proto, payload)
+    let src = netif::source_v4(&n.ifaces, dst).unwrap_or(n.ifaces[n.cur].ip);
+    send_ip_from(n, src, dst, proto, payload)
 }
 
 /// Transmit an IPv4 packet with an explicit source address and next-hop MAC.
@@ -3004,15 +3461,12 @@ fn send_ip_raw(
     }
     let mut frame = [0u8; MAX_FRAME];
     frame[0..6].copy_from_slice(&dst_mac);
-    frame[6..12].copy_from_slice(&n.mac);
+    frame[6..12].copy_from_slice(&n.ifaces[n.cur].mac);
     wr16(&mut frame, 12, ETH_IP);
     let hlen = ip_header(n, &mut frame[14..], src, dst, proto, payload.len());
     frame[14 + hlen..14 + hlen + payload.len()].copy_from_slice(payload);
     let total = 14 + hlen + payload.len();
-    n.dev.transmit(&frame[..total])?;
-    n.tx_packets += 1;
-    n.tx_bytes += total as u64;
-    Ok(())
+    n.tx_frame(n.cur, &frame[..total])
 }
 
 // ---------------------------------------------------------------------------
@@ -3074,18 +3528,19 @@ impl DhcpReply {
     }
 }
 
-fn dhcp_send(xid: u32, msg_type: u8, requested: u32, server: u32) -> bool {
-    with_net(|n| {
-        if !n.present {
+fn dhcp_send(idx: usize, xid: u32, msg_type: u8, requested: u32, server: u32) -> bool {
+    with_net_if(idx, |n| {
+        if !n.ifaces[idx].present || !n.ifaces[idx].link {
             return false;
         }
+        let mac = n.ifaces[idx].mac;
         let mut pkt = [0u8; 300];
         pkt[0] = 1; // BOOTREQUEST
         pkt[1] = 1; // Ethernet
         pkt[2] = 6; // hardware address length
         wr32(&mut pkt, 4, xid);
         wr16(&mut pkt, 10, 0x8000); // ask the server to broadcast the reply
-        pkt[28..34].copy_from_slice(&n.mac);
+        pkt[28..34].copy_from_slice(&mac);
         pkt[236..240].copy_from_slice(&DHCP_MAGIC);
         let mut o = 240;
         pkt[o] = 53; // message type
@@ -3095,7 +3550,7 @@ fn dhcp_send(xid: u32, msg_type: u8, requested: u32, server: u32) -> bool {
         pkt[o] = 61; // client identifier: 01 + MAC
         pkt[o + 1] = 7;
         pkt[o + 2] = 1;
-        pkt[o + 3..o + 9].copy_from_slice(&n.mac);
+        pkt[o + 3..o + 9].copy_from_slice(&mac);
         o += 9;
         pkt[o] = 55; // parameter request list: mask, router, DNS
         pkt[o + 1] = 3;
@@ -3181,9 +3636,9 @@ fn dhcp_parse(pkt: &[u8], xid: u32, mac: &[u8; 6]) -> Option<DhcpReply> {
     }
 }
 
-fn dhcp_recv(out: &mut [u8]) -> Option<usize> {
-    with_net(|n| {
-        if n.dhcp_rx_len == 0 {
+fn dhcp_recv(idx: usize, out: &mut [u8]) -> Option<usize> {
+    with_net_if(idx, |n| {
+        if n.dhcp_rx_len == 0 || n.dhcp_rx_iface as usize != idx {
             return None;
         }
         let len = (n.dhcp_rx_len as usize).min(out.len());
@@ -3194,6 +3649,7 @@ fn dhcp_recv(out: &mut [u8]) -> Option<usize> {
 }
 
 fn dhcp_wait(
+    idx: usize,
     xid: u32,
     mac: [u8; 6],
     want: u8,
@@ -3203,7 +3659,7 @@ fn dhcp_wait(
     let start = now_ms();
     let mut buf = [0u8; DHCP_BUF];
     loop {
-        if let Some(len) = dhcp_recv(&mut buf) {
+        if let Some(len) = dhcp_recv(idx, &mut buf) {
             if let Some(r) = dhcp_parse(&buf[..len], xid, &mac) {
                 if r.msg_type == want {
                     *reply = r;
@@ -3222,186 +3678,238 @@ fn dhcp_wait(
     }
 }
 
-/// Run a complete DHCP DISCOVER/OFFER/REQUEST/ACK exchange and apply the
-/// lease. Returns `(ip, mask, gateway, dns)` as big-endian IPv4 words.
-///
-/// Public entry: serialises against `netd`'s boot attempt and the shell/CLI.
-/// A second caller waits (bounded) for the in-flight exchange instead of
-/// corrupting the shared `dhcp_rx` buffer.
-pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+fn dhcp_apply(
+    idx: usize,
+    yiaddr: u32,
+    mask: u32,
+    gw: u32,
+    dns: u32,
+    lease: u32,
+    server: u32,
+) {
+    with_net_if(idx, |n| {
+        let f = &mut n.ifaces[idx];
+        f.ip = yiaddr;
+        f.mask = mask;
+        f.gw = gw;
+        f.dns = dns;
+        f.dhcp_lease = true;
+        f.lease_secs = lease;
+        f.lease_start_ms = now_ms();
+        f.dhcp_server = server;
+        f.clear_arp();
+        n.dhcp_rx_len = 0;
+    });
+}
+
+fn dhcp_exchange(idx: usize, timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    let ready = with_net_if(idx, |n| {
+        n.ifaces[idx].present && n.ifaces[idx].link
+    });
+    if !ready {
+        return Err("network link is down");
+    }
+    let mac = with_net_if(idx, |n| n.ifaces[idx].mac);
+    let xid = entropy32();
+    let per_attempt = (timeout_ms / 3).max(300);
+    let timeout = timeout_ms.max(1000);
+    with_net_if(idx, |n| {
+        n.dhcp_rx_len = 0;
+        n.dhcp_rx_iface = idx as u8;
+    });
+
+    let result = (|| {
+        let mut offer = DhcpReply::empty();
+        let mut got_offer = false;
+        for _ in 0..3 {
+            if !dhcp_send(idx, xid, DHCP_DISCOVER, 0, 0) {
+                return Err("could not transmit DHCP DISCOVER");
+            }
+            if dhcp_wait(idx, xid, mac, DHCP_OFFER, per_attempt, &mut offer).is_ok() {
+                got_offer = true;
+                break;
+            }
+        }
+        if !got_offer || offer.yiaddr == 0 {
+            return Err("no DHCP offer (no server or broadcast blocked)");
+        }
+        if !dhcp_send(idx, xid, DHCP_REQUEST, offer.yiaddr, offer.server) {
+            return Err("could not transmit DHCP REQUEST");
+        }
+        let mut ack = DhcpReply::empty();
+        dhcp_wait(idx, xid, mac, DHCP_ACK, timeout, &mut ack)?;
+        if ack.yiaddr == 0 {
+            return Err("DHCP ACK carried no address");
+        }
+        let mask = if ack.mask != 0 {
+            ack.mask
+        } else if offer.mask != 0 {
+            offer.mask
+        } else {
+            ipv4(255, 255, 255, 0)
+        };
+        let gw = if ack.gw != 0 { ack.gw } else { offer.gw };
+        let dns = if ack.dns != 0 { ack.dns } else { offer.dns };
+        let server = if ack.server != 0 { ack.server } else { offer.server };
+        dhcp_apply(idx, ack.yiaddr, mask, gw, dns, ack.lease, server);
+        Ok((ack.yiaddr, mask, gw, dns))
+    })();
+    with_net_if(idx, |n| n.dhcp_rx_iface = 0xff);
+    result
+}
+
+/// Run a complete DHCP DISCOVER/OFFER/REQUEST/ACK exchange on an interface and
+/// apply the lease. Returns `(ip, mask, gateway, dns)` as big-endian words.
+pub fn dhcp_iface(idx: usize, timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    if idx >= netif::MAX_IFACES {
+        return Err("invalid interface");
+    }
+    if !present() {
+        return Err("networking disabled (no supported NIC)");
+    }
     let Some(_guard) = DhcpOp::acquire(timeout_ms.min(2000).max(100)) else {
         return Err("DHCP busy (another attempt is in progress)");
     };
     with_net(|n| n.dhcp_attempts = n.dhcp_attempts.saturating_add(1));
-    let result = dhcp_inner(timeout_ms);
+    let result = dhcp_exchange(idx, timeout_ms);
     if result.is_err() {
         with_net(|n| n.dhcp_failures = n.dhcp_failures.saturating_add(1));
     }
     result
 }
 
-fn dhcp_inner(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
-    if !present() {
-        return Err("networking disabled (no supported NIC)");
-    }
-    if !link_up() {
-        return Err("network link is down");
-    }
-    let mac = with_net(|n| n.mac);
-    let xid = entropy32();
-    let per_attempt = (timeout_ms / 3).max(300);
-    let timeout = timeout_ms.max(1000);
-
-    let mut offer = DhcpReply::empty();
-    let mut got_offer = false;
-    for _ in 0..3 {
-        if !dhcp_send(xid, DHCP_DISCOVER, 0, 0) {
-            return Err("could not transmit DHCP DISCOVER");
-        }
-        if dhcp_wait(xid, mac, DHCP_OFFER, per_attempt, &mut offer).is_ok() {
-            got_offer = true;
-            break;
-        }
-    }
-    if !got_offer || offer.yiaddr == 0 {
-        return Err("no DHCP offer (no server or broadcast blocked)");
-    }
-
-    if !dhcp_send(xid, DHCP_REQUEST, offer.yiaddr, offer.server) {
-        return Err("could not transmit DHCP REQUEST");
-    }
-    let mut ack = DhcpReply::empty();
-    dhcp_wait(xid, mac, DHCP_ACK, timeout, &mut ack)?;
-    if ack.yiaddr == 0 {
-        return Err("DHCP ACK carried no address");
-    }
-
-    let mask = if ack.mask != 0 {
-        ack.mask
-    } else if offer.mask != 0 {
-        offer.mask
-    } else {
-        ipv4(255, 255, 255, 0)
-    };
-    let gw = if ack.gw != 0 { ack.gw } else { offer.gw };
-    let dns = if ack.dns != 0 { ack.dns } else { offer.dns };
-    with_net(|n| {
-        n.ip = ack.yiaddr;
-        n.mask = mask;
-        n.gw = gw;
-        n.dns = dns;
-        n.dhcp_lease = true;
-        n.lease_secs = ack.lease;
-        n.lease_start_ms = now_ms();
-        n.dhcp_server = if ack.server != 0 { ack.server } else { offer.server };
-        n.dhcp_rx_len = 0;
-        for a in n.arp.iter_mut() {
-            a.valid = false;
-        }
-    });
-    Ok((ack.yiaddr, mask, gw, dns))
+/// Primary-interface DHCP, retained for `dhcp` and the link-up hook.
+pub fn dhcp(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    dhcp_iface(0, timeout_ms)
 }
 
 /// True after a successful DHCP lease in this boot.
 pub fn dhcp_leased() -> bool {
-    with_net(|n| n.dhcp_lease)
+    with_net(|n| n.primary().dhcp_lease)
+}
+
+pub fn dhcp_leased_if(idx: usize) -> bool {
+    with_net_if(idx.min(netif::MAX_IFACES - 1), |n| n.ifaces[idx].dhcp_lease)
 }
 
 /// Remaining lease seconds, selected server and original lease duration.
 pub fn dhcp_lease_info() -> Option<(u32, u32, u32)> {
-    with_net(|n| {
-        if !n.dhcp_lease {
+    dhcp_lease_info_if(0)
+}
+
+pub fn dhcp_lease_info_if(idx: usize) -> Option<(u32, u32, u32)> {
+    with_net_if(idx.min(netif::MAX_IFACES - 1), |n| {
+        let f = &n.ifaces[idx];
+        if !f.dhcp_lease {
             return None;
         }
-        let elapsed = now_ms().wrapping_sub(n.lease_start_ms) / 1000;
-        Some((
-            n.lease_secs.saturating_sub(elapsed),
-            n.dhcp_server,
-            n.lease_secs,
-        ))
+        let elapsed = now_ms().wrapping_sub(f.lease_start_ms) / 1000;
+        Some((f.lease_secs.saturating_sub(elapsed), f.dhcp_server, f.lease_secs))
     })
+}
+
+fn dhcp_renew_exchange(idx: usize, timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    let (ip, server, mac, leased) = with_net_if(idx, |n| {
+        let f = &n.ifaces[idx];
+        (f.ip, f.dhcp_server, f.mac, f.dhcp_lease)
+    });
+    if !leased || ip == 0 || server == 0 {
+        return dhcp_exchange(idx, timeout_ms);
+    }
+    let ready = with_net_if(idx, |n| n.ifaces[idx].present && n.ifaces[idx].link);
+    if !ready {
+        return Err("network link is down");
+    }
+    let xid = entropy32();
+    with_net_if(idx, |n| {
+        n.dhcp_rx_len = 0;
+        n.dhcp_rx_iface = idx as u8;
+    });
+    let result = (|| {
+        if !dhcp_send(idx, xid, DHCP_REQUEST, ip, server) {
+            return Err("could not transmit DHCP renew REQUEST");
+        }
+        let mut ack = DhcpReply::empty();
+        dhcp_wait(idx, xid, mac, DHCP_ACK, timeout_ms.max(1000), &mut ack)?;
+        if ack.yiaddr == 0 {
+            return Err("DHCP renew ACK carried no address");
+        }
+        let (old_mask, old_gw, old_dns) = with_net_if(idx, |n| {
+            let f = &n.ifaces[idx];
+            (f.mask, f.gw, f.dns)
+        });
+        let mask = if ack.mask != 0 { ack.mask } else { old_mask };
+        let gw = if ack.gw != 0 { ack.gw } else { old_gw };
+        let dns = if ack.dns != 0 { ack.dns } else { old_dns };
+        let server = if ack.server != 0 { ack.server } else { server };
+        dhcp_apply(idx, ack.yiaddr, mask, gw, dns, ack.lease, server);
+        Ok((ack.yiaddr, mask, gw, dns))
+    })();
+    with_net_if(idx, |n| n.dhcp_rx_iface = 0xff);
+    result
 }
 
 /// Renew an existing lease with a DHCPREQUEST (no DISCOVER).  Falls back to a
 /// full acquisition when there is no usable lease/server.
 pub fn dhcp_renew(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    dhcp_renew_if(0, timeout_ms)
+}
+
+pub fn dhcp_renew_if(idx: usize, timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
+    if idx >= netif::MAX_IFACES {
+        return Err("invalid interface");
+    }
+    if !present() {
+        return Err("networking disabled (no supported NIC)");
+    }
     let Some(_guard) = DhcpOp::acquire(timeout_ms.min(2000).max(100)) else {
         return Err("DHCP busy (another attempt is in progress)");
     };
     with_net(|n| n.dhcp_attempts = n.dhcp_attempts.saturating_add(1));
-    let result = dhcp_renew_inner(timeout_ms);
+    let result = dhcp_renew_exchange(idx, timeout_ms);
     if result.is_err() {
         with_net(|n| n.dhcp_failures = n.dhcp_failures.saturating_add(1));
     }
     result
 }
 
-fn dhcp_renew_inner(timeout_ms: u32) -> Result<(u32, u32, u32, u32), &'static str> {
-    if !present() {
-        return Err("networking disabled (no supported NIC)");
-    }
-    if !link_up() {
-        return Err("network link is down");
-    }
-    let (ip, server, mac) = with_net(|n| (n.ip, n.dhcp_server, n.mac));
-    if !with_net(|n| n.dhcp_lease) || ip == 0 || server == 0 {
-        return dhcp_inner(timeout_ms);
-    }
-    let xid = entropy32();
-    if !dhcp_send(xid, DHCP_REQUEST, ip, server) {
-        return Err("could not transmit DHCP renew REQUEST");
-    }
-    let mut ack = DhcpReply::empty();
-    dhcp_wait(xid, mac, DHCP_ACK, timeout_ms.max(1000), &mut ack)?;
-    if ack.yiaddr == 0 {
-        return Err("DHCP renew ACK carried no address");
-    }
-    let (old_mask, old_gw, old_dns) = with_net(|n| (n.mask, n.gw, n.dns));
-    let mask = if ack.mask != 0 { ack.mask } else { old_mask };
-    let gw = if ack.gw != 0 { ack.gw } else { old_gw };
-    let dns = if ack.dns != 0 { ack.dns } else { old_dns };
-    with_net(|n| {
-        n.ip = ack.yiaddr;
-        n.mask = mask;
-        n.gw = gw;
-        n.dns = dns;
-        n.dhcp_lease = true;
-        n.lease_secs = ack.lease;
-        n.lease_start_ms = now_ms();
-        n.dhcp_server = if ack.server != 0 { ack.server } else { server };
-        n.dhcp_rx_len = 0;
-        for a in n.arp.iter_mut() {
-            a.valid = false;
-        }
-    });
-    Ok((ack.yiaddr, mask, gw, dns))
-}
-
 /// Apply a static IPv4 configuration and discard any DHCP lease/ARP state.
 /// Returns false when no NIC is present.
 pub fn set_static(ip: u32, mask: u32, gw: u32, dns: u32) -> bool {
-    with_net(|n| {
-        if !n.present {
+    set_static_if(0, ip, mask, gw, dns)
+}
+
+pub fn set_static_if(idx: usize, ip: u32, mask: u32, gw: u32, dns: u32) -> bool {
+    if idx >= netif::MAX_IFACES {
+        return false;
+    }
+    with_net_if(idx, |n| {
+        let f = &mut n.ifaces[idx];
+        if !f.present {
             return false;
         }
-        n.ip = ip;
-        n.mask = mask;
-        n.gw = gw;
-        n.dns = dns;
-        n.dhcp_lease = false;
+        f.ip = ip;
+        f.mask = mask;
+        f.gw = gw;
+        f.dns = dns;
+        f.dhcp_lease = false;
+        f.clear_arp();
         n.dhcp_rx_len = 0;
-        for a in n.arp.iter_mut() {
-            a.valid = false;
-        }
         true
     })
 }
 
-/// Copy valid ARP entries into `out`; returns the number written.
+/// Copy valid ARP entries into `out`; returns the number written.  The
+/// primary interface keeps the historical `net arp` behaviour; use
+/// `arp_snapshot_if` to inspect a VLAN or second NIC.
 pub fn arp_snapshot(out: &mut [(u32, [u8; 6]); ARP_ENTRIES]) -> usize {
-    with_net(|n| {
+    arp_snapshot_if(0, out)
+}
+
+pub fn arp_snapshot_if(idx: usize, out: &mut [(u32, [u8; 6]); ARP_ENTRIES]) -> usize {
+    with_net_if(idx.min(netif::MAX_IFACES - 1), |n| {
         let mut k = 0;
-        for a in n.arp.iter() {
+        for a in n.ifaces[idx].arp.iter() {
             if a.valid && k < out.len() {
                 out[k] = (a.ip, a.mac);
                 k += 1;
@@ -3462,10 +3970,12 @@ pub fn ntp_sync(server: &str, timeout_ms: u32) -> Result<u64, &'static str> {
 }
 
 pub fn arp_flush() {
-    with_net(|n| {
-        for a in n.arp.iter_mut() {
-            a.valid = false;
-        }
+    arp_flush_if(0);
+}
+
+pub fn arp_flush_if(idx: usize) {
+    with_net_if(idx.min(netif::MAX_IFACES - 1), |n| {
+        n.ifaces[idx].clear_arp();
     });
 }
 
@@ -3557,7 +4067,14 @@ pub fn ping_echo_sized(
     if !(8..=IPV4_MAX_PAYLOAD).contains(&payload_len) {
         return Err(PingError::TooLarge);
     }
-    let link = with_net(|n| refresh_link_locked(n));
+    // Choose the route's interface rather than assuming the primary NIC: a
+    // ping to an on-link second-NIC/VLAN gateway must not fail because an
+    // unrelated cable is down.
+    let link = with_net(|n| {
+        refresh_link_locked(n);
+        netif::is_local_v4(&n.ifaces, ip)
+            || netif::route_v4(&n.ifaces, ip).map(|i| n.ifaces[i].link).unwrap_or(false)
+    });
     if !link {
         return Err(PingError::LinkDown);
     }
@@ -3664,30 +4181,29 @@ fn send_ndp_to(
     wr16(data, 2, c);
     let mut frame = [0u8; MAX_FRAME];
     frame[0..6].copy_from_slice(&dst_mac);
-    frame[6..12].copy_from_slice(&n.mac);
+    frame[6..12].copy_from_slice(&n.ifaces[n.cur].mac);
     wr16(&mut frame, 12, ETH_IPV6);
     let hlen = ipv6_header_with_hop(&mut frame[14..], src, dst, IP_ICMPV6, len, 255);
     frame[14 + hlen..14 + hlen + len].copy_from_slice(&data[..len]);
     let total = 14 + hlen + len;
-    n.dev.transmit(&frame[..total])?;
+    let ifidx = n.cur;
+    n.tx_frame(ifidx, &frame[..total])?;
     n.ipv6_tx += 1;
-    n.tx_packets += 1;
-    n.tx_bytes += total as u64;
     Ok(())
 }
 
 /// Router Solicitation: ask for an RA immediately instead of waiting for the
 /// router's periodic advertisement (QEMU/slirp advertises every 200-600 s).
 fn ndp_send_rs(n: &mut NetState) -> Result<(), NetError> {
-    if !n.ipv6_ll_valid || !n.present {
+    if !n.ifaces[n.cur].ipv6_ll_valid || !n.present {
         return Err(NetError::NotReady);
     }
-    let src = n.ipv6_ll;
+    let src = n.ifaces[n.cur].ipv6_ll;
     let mut p = [0u8; 16];
     p[0] = ICMP6_RS;
     p[8] = NDP_OPT_SOURCE_LL;
     p[9] = 1;
-    p[10..16].copy_from_slice(&n.mac);
+    p[10..16].copy_from_slice(&n.ifaces[n.cur].mac);
     let r = send_ndp_to(
         n,
         ipv6_multicast_mac(&IPV6_ALL_ROUTERS),
@@ -3714,7 +4230,7 @@ fn ndp_send_ns(n: &mut NetState, target: &[u8; 16], src: &[u8; 16]) -> Result<()
     } else {
         p[24] = NDP_OPT_SOURCE_LL;
         p[25] = 1;
-        p[26..32].copy_from_slice(&n.mac);
+        p[26..32].copy_from_slice(&n.ifaces[n.cur].mac);
         32
     };
     let dst = ipv6_solicited_node(target);
@@ -3741,7 +4257,7 @@ fn ndp_send_na(
     p[8..24].copy_from_slice(target);
     p[24] = NDP_OPT_TARGET_LL;
     p[25] = 1;
-    p[26..32].copy_from_slice(&n.mac);
+    p[26..32].copy_from_slice(&n.ifaces[n.cur].mac);
     let r = send_ndp_to(n, dst_mac, target, dst, &mut p, 32);
     if r.is_ok() {
         n.ndp_na_tx += 1;
@@ -3847,34 +4363,34 @@ fn handle_ndp(
                 off += len;
             }
             n.ndp_ra_rx += 1;
-            n.ipv6_router = *src;
-            n.ipv6_router_lifetime = lifetime;
-            n.ipv6_ra_ms = now_ms();
-            n.ipv6_router_valid = lifetime != 0;
+            n.ifaces[n.cur].ipv6_router = *src;
+            n.ifaces[n.cur].ipv6_router_lifetime = lifetime;
+            n.ifaces[n.cur].ipv6_ra_ms = now_ms();
+            n.ifaces[n.cur].ipv6_router_valid = lifetime != 0;
             let mac = router_mac.unwrap_or(frame_src);
             ndp_store(n, src, mac, true);
             if let Some(p) = prefix {
-                n.ipv6_prefix = p;
-                n.ipv6_prefix_len = prefix_len;
-                n.ipv6_prefix_valid = true;
-                n.ipv6_prefix_valid_lt = valid_lt;
-                n.ipv6_prefix_pref_lt = pref_lt;
+                n.ifaces[n.cur].ipv6_prefix = p;
+                n.ifaces[n.cur].ipv6_prefix_len = prefix_len;
+                n.ifaces[n.cur].ipv6_prefix_valid = true;
+                n.ifaces[n.cur].ipv6_prefix_valid_lt = valid_lt;
+                n.ifaces[n.cur].ipv6_prefix_pref_lt = pref_lt;
                 let mut addr = p;
-                addr[8..16].copy_from_slice(&n.ipv6_ll[8..16]);
-                if !n.ipv6_global_valid || n.ipv6_global != addr {
-                    if n.ipv6_global_valid && n.ipv6_global != addr {
+                addr[8..16].copy_from_slice(&n.ifaces[n.cur].ipv6_ll[8..16]);
+                if !n.ifaces[n.cur].ipv6_global_valid || n.ifaces[n.cur].ipv6_global != addr {
+                    if n.ifaces[n.cur].ipv6_global_valid && n.ifaces[n.cur].ipv6_global != addr {
                         // Prefix changed: the old SLAAC address is no longer
                         // valid.  A fresh DAD runs in `ipv6_autoconf`.
-                        n.ipv6_global_valid = false;
-                        n.ipv6_global = IPV6_UNSPECIFIED;
+                        n.ifaces[n.cur].ipv6_global_valid = false;
+                        n.ifaces[n.cur].ipv6_global = IPV6_UNSPECIFIED;
                     }
                     // A duplicate RA for the address already under DAD must
                     // not restart the probe or erase a detected conflict.
-                    if !n.ipv6_tentative_valid || n.ipv6_tentative != addr {
-                        n.ipv6_tentative = addr;
-                        n.ipv6_tentative_valid = true;
-                        n.ipv6_dad_active = false;
-                        n.ipv6_dad_conflict = false;
+                    if !n.ifaces[n.cur].ipv6_tentative_valid || n.ifaces[n.cur].ipv6_tentative != addr {
+                        n.ifaces[n.cur].ipv6_tentative = addr;
+                        n.ifaces[n.cur].ipv6_tentative_valid = true;
+                        n.ifaces[n.cur].ipv6_dad_active = false;
+                        n.ifaces[n.cur].ipv6_dad_conflict = false;
                     }
                 }
             }
@@ -3890,12 +4406,12 @@ fn handle_ndp(
             if !ipv6_is_unspecified(src) {
                 ndp_store(n, src, mac, false);
             }
-            let tentative = n.ipv6_tentative_valid && target == n.ipv6_tentative;
+            let tentative = n.ifaces[n.cur].ipv6_tentative_valid && target == n.ifaces[n.cur].ipv6_tentative;
             if ipv6_is_local(n, &target) || tentative {
                 if ipv6_is_unspecified(src) {
                     // DAD probe for an address we are still checking.
-                    if tentative && mac != n.mac {
-                        n.ipv6_dad_conflict = true;
+                    if tentative && mac != n.ifaces[n.cur].mac {
+                        n.ifaces[n.cur].ipv6_dad_conflict = true;
                         n.ndp_dad_conflicts += 1;
                     }
                 } else if !ipv6_is_unspecified(src) && ipv6_is_local(n, &target) {
@@ -3913,15 +4429,15 @@ fn handle_ndp(
             let mac = ndp_opt_mac(data, NDP_OPT_TARGET_LL).unwrap_or(frame_src);
             let router = data[4] & 0x80 != 0;
             n.ndp_na_rx += 1;
-            if n.ipv6_tentative_valid && target == n.ipv6_tentative && mac != n.mac {
-                n.ipv6_dad_conflict = true;
+            if n.ifaces[n.cur].ipv6_tentative_valid && target == n.ifaces[n.cur].ipv6_tentative && mac != n.ifaces[n.cur].mac {
+                n.ifaces[n.cur].ipv6_dad_conflict = true;
                 n.ndp_dad_conflicts += 1;
                 return;
             }
             ndp_store(n, &target, mac, router);
-            if router && target == n.ipv6_router {
-                n.ipv6_router_valid = n.ipv6_router_lifetime != 0;
-                n.ipv6_ra_ms = now_ms();
+            if router && target == n.ifaces[n.cur].ipv6_router {
+                n.ifaces[n.cur].ipv6_router_valid = n.ifaces[n.cur].ipv6_router_lifetime != 0;
+                n.ifaces[n.cur].ipv6_ra_ms = now_ms();
             }
         }
         _ => {}
@@ -3955,7 +4471,7 @@ fn send_ipv6_parts(
             off += p.len();
         }
         n.ipv6_tx += 1;
-        let mac = n.mac;
+        let mac = n.ifaces[n.cur].mac;
         handle_ipv6(n, &pkt[..off], mac);
         return Ok(());
     }
@@ -3979,25 +4495,20 @@ fn send_ipv6_parts(
             return Err(NetError::NoBuffers);
         }
     };
-    let mut hdr = [0u8; 14 + IPV6_HDR];
-    hdr[0..6].copy_from_slice(&dst_mac);
-    hdr[6..12].copy_from_slice(&n.mac);
-    wr16(&mut hdr, 12, ETH_IPV6);
-    let hlen = ipv6_header(&mut hdr[14..], src, dst, next, payload_len);
-    let mut all: [&[u8]; 8] = [&hdr[..14 + hlen], &[], &[], &[], &[], &[], &[], &[]];
+    let mut ip6hdr = [0u8; IPV6_HDR];
+    let hlen = ipv6_header(&mut ip6hdr, src, dst, next, payload_len);
+    if parts.len() + 1 > 10 {
+        return Err(NetError::FrameTooLarge);
+    }
+    let mut all: [&[u8]; 10] = [&ip6hdr[..hlen], &[], &[], &[], &[], &[], &[], &[], &[], &[]];
     let mut count = 1usize;
     for p in parts {
-        if count == all.len() {
-            return Err(NetError::FrameTooLarge);
-        }
         all[count] = p;
         count += 1;
     }
-    let total = 14 + hlen + payload_len;
-    n.dev.transmit_parts(&all[..count])?;
+    let ifidx = n.cur;
+    n.tx_l3(ifidx, dst_mac, ETH_IPV6, &all[..count])?;
     n.ipv6_tx += 1;
-    n.tx_packets += 1;
-    n.tx_bytes += total as u64;
     Ok(())
 }
 
@@ -4022,7 +4533,7 @@ fn ndp_ensure_mac(dst: &[u8; 16], timeout_ms: u32) -> Result<[u8; 6], NetError> 
     }
     // Destinations owned by this node are delivered internally by
     // `send_ipv6`; no neighbour exists for them.
-    if let Some(mac) = with_net(|n| if ipv6_is_local(n, dst) { Some(n.mac) } else { None }) {
+    if let Some(mac) = with_net(|n| if ipv6_is_local(n, dst) { Some(n.ifaces[n.cur].mac) } else { None }) {
         return Ok(mac);
     }
     let Some(hop) = with_net(|n| ipv6_next_hop(n, dst)) else {
@@ -4030,15 +4541,15 @@ fn ndp_ensure_mac(dst: &[u8; 16], timeout_ms: u32) -> Result<[u8; 6], NetError> 
     };
     let src = with_net(|n| {
         if ipv6_is_onlink(n, &hop) && ipv6_is_link_local(&hop) {
-            if n.ipv6_ll_valid {
-                n.ipv6_ll
+            if n.ifaces[n.cur].ipv6_ll_valid {
+                n.ifaces[n.cur].ipv6_ll
             } else {
                 IPV6_UNSPECIFIED
             }
-        } else if n.ipv6_global_valid {
-            n.ipv6_global
-        } else if n.ipv6_ll_valid {
-            n.ipv6_ll
+        } else if n.ifaces[n.cur].ipv6_global_valid {
+            n.ifaces[n.cur].ipv6_global
+        } else if n.ifaces[n.cur].ipv6_ll_valid {
+            n.ifaces[n.cur].ipv6_ll
         } else {
             IPV6_UNSPECIFIED
         }
@@ -4150,7 +4661,7 @@ fn handle_ipv6(n: &mut NetState, packet: &[u8], frame_src: [u8; 6]) {
         handle_icmp6(n, &src, &dst, hlim, frame_src, payload);
         return;
     }
-    let tentative = n.ipv6_tentative_valid && dst == n.ipv6_tentative;
+    let tentative = n.ifaces[n.cur].ipv6_tentative_valid && dst == n.ifaces[n.cur].ipv6_tentative;
     if !ipv6_is_local(n, &dst) && !(tentative && next == IP_ICMPV6) {
         n.ipv6_drops += 1;
         return;
@@ -4389,7 +4900,8 @@ fn send_udp(
     dport: u16,
     payload: &[u8],
 ) -> Result<(), NetError> {
-    send_udp_from(n, n.ip, dst, sport, dport, payload)
+    let src = netif::source_v4(&n.ifaces, dst).unwrap_or(n.ifaces[n.cur].ip);
+    send_udp_from(n, src, dst, sport, dport, payload)
 }
 
 /// Build and send one IPv6 UDP datagram.  The checksum is mandatory in IPv6;
@@ -5057,7 +5569,10 @@ fn handle_udp_csum(n: &mut NetState, src: u32, dst: u32, data: &[u8], csum: RxCs
         }
     }
     let payload = &data[8..len];
-    if dport == DHCP_CLIENT_PORT && sport == DHCP_SERVER_PORT {
+    if dport == DHCP_CLIENT_PORT
+        && sport == DHCP_SERVER_PORT
+        && n.dhcp_rx_iface as usize == n.cur
+    {
         let take = payload.len().min(n.dhcp_rx.len());
         n.dhcp_rx[..take].copy_from_slice(&payload[..take]);
         n.dhcp_rx_len = take as u16;
@@ -5065,7 +5580,7 @@ fn handle_udp_csum(n: &mut NetState, src: u32, dst: u32, data: &[u8], csum: RxCs
     if n.dns_port != 0
         && dport == n.dns_port
         && sport == 53
-        && (src == n.dns || src == n.gw)
+        && (src == n.ifaces[n.cur].dns || src == n.ifaces[n.cur].gw)
     {
         let take = payload.len().min(n.dns_rx.len());
         n.dns_rx[..take].copy_from_slice(&payload[..take]);
@@ -5430,7 +5945,7 @@ fn tcp_no_conn(
                     let ls = &n.sockets[l];
                     let ip = if ls.local_ip != 0 {
                         ls.local_ip
-                    } else if is_loopback(ip) || ip == n.ip {
+                    } else if is_loopback(ip) || ip == n.ifaces[n.cur].ip {
                         ip
                     } else {
                         0
@@ -5786,7 +6301,14 @@ fn handle_tcp6(n: &mut NetState, src: &[u8; 16], dst: &[u8; 16], data: &[u8]) {
 fn reasm_find(n: &NetState, src: u32, dst: u32, proto: u8, id: u16) -> Option<usize> {
     n.reasm
         .iter()
-        .position(|r| r.active && r.src == src && r.dst == dst && r.proto == proto && r.id == id)
+        .position(|r| {
+            r.active
+                && r.iface as usize == n.cur
+                && r.src == src
+                && r.dst == dst
+                && r.proto == proto
+                && r.id == id
+        })
 }
 
 /// Expire incomplete datagrams older than `REASM_TIMEOUT_MS`.  Called on every
@@ -5849,10 +6371,10 @@ fn handle_ipv4_fragment(
     }
     reasm_expire(n);
     let existing = reasm_find(n, src, dst, proto, id);
-    let local_dst = dst == n.ip || dst == 0xffff_ffff;
+    let local_dst = dst == n.ifaces[n.cur].ip || dst == 0xffff_ffff;
     if !local_dst && existing.is_none() {
         // A first DHCP fragment may target the address being offered, which is
-        // not `n.ip` yet.  Other off-link destinations never start an entry.
+        // not `n.ifaces[n.cur].ip` yet.  Other off-link destinations never start an entry.
         let dhcp_first =
             offset == 0 && proto == IP_UDP && payload.len() >= 8 && rd16(payload, 2) == DHCP_CLIENT_PORT;
         if !dhcp_first {
@@ -5876,6 +6398,7 @@ fn handle_ipv4_fragment(
             let slot = &mut n.reasm[i];
             slot.reset();
             slot.active = true;
+            slot.iface = n.cur as u8;
             slot.src = src;
             slot.dst = dst;
             slot.proto = proto;
@@ -5938,11 +6461,83 @@ fn handle_ipv4_fragment(
     }
 }
 
-fn handle_frame(n: &mut NetState, frame: &[u8]) {
-    handle_frame_csum(n, frame, RxCsum::Unknown)
+fn handle_frame(n: &mut NetState, nic: usize, frame: &[u8]) {
+    handle_frame_csum(n, nic, frame, RxCsum::Unknown)
 }
 
-fn handle_frame_csum(n: &mut NetState, frame: &[u8], csum: RxCsum) {
+fn handle_frame_csum(n: &mut NetState, nic: usize, frame: &[u8], csum: RxCsum) {
+    if nic >= netif::MAX_NICS || frame.len() < 14 || frame.len() > MAX_FRAME {
+        if nic < netif::MAX_NICS {
+            n.nic_tag_drops[nic] = n.nic_tag_drops[nic].saturating_add(1);
+        }
+        return;
+    }
+    let tagged = rd16(frame, 12) == netif::ETH_VLAN;
+    let (ifidx, payload_off) = if tagged {
+        if frame.len() < 18 {
+            n.nic_tag_drops[nic] = n.nic_tag_drops[nic].saturating_add(1);
+            if let Some(parent) = netif::find_untagged(&n.ifaces, nic) {
+                n.ifaces[parent].rx_tagged_drops =
+                    n.ifaces[parent].rx_tagged_drops.saturating_add(1);
+            }
+            return;
+        }
+        let vid = rd16(frame, 14) & 0x0fff;
+        if !netif::valid_vlan(vid) {
+            n.nic_tag_drops[nic] = n.nic_tag_drops[nic].saturating_add(1);
+            if let Some(parent) = netif::find_untagged(&n.ifaces, nic) {
+                n.ifaces[parent].rx_tagged_drops =
+                    n.ifaces[parent].rx_tagged_drops.saturating_add(1);
+            }
+            return;
+        }
+        match netif::find_vlan(&n.ifaces, nic, vid) {
+            Some(i) => (i, 4usize),
+            None => {
+                // Tagged traffic must never leak into the untagged interface.
+                n.nic_tag_drops[nic] = n.nic_tag_drops[nic].saturating_add(1);
+                if let Some(parent) = netif::find_untagged(&n.ifaces, nic) {
+                    n.ifaces[parent].rx_tagged_drops =
+                        n.ifaces[parent].rx_tagged_drops.saturating_add(1);
+                }
+                return;
+            }
+        }
+    } else {
+        match netif::find_untagged(&n.ifaces, nic) {
+            Some(i) => (i, 0usize),
+            None => return,
+        }
+    };
+
+    n.cur = ifidx;
+    n.ifaces[ifidx].link = n.nic_link[nic];
+    n.ifaces[ifidx].rx_packets = n.ifaces[ifidx].rx_packets.saturating_add(1);
+    n.ifaces[ifidx].rx_bytes = n.ifaces[ifidx].rx_bytes.saturating_add(frame.len() as u64);
+    n.nic_rx_packets[nic] = n.nic_rx_packets[nic].saturating_add(1);
+    n.nic_rx_bytes[nic] = n.nic_rx_bytes[nic].saturating_add(frame.len() as u64);
+
+    if payload_off == 0 {
+        handle_untagged(n, frame, csum);
+        return;
+    }
+    // The e1000 RX checksum descriptor describes the untagged frame layout.
+    // With no VLAN offload negotiated we cannot assume the hardware found the
+    // inner IPv4 header, so a tagged frame always takes the software checksum
+    // path.  This is slower but never accepts a bad TCP/UDP checksum.
+    let csum = RxCsum::Unknown;
+    // Rebuild the frame without the four-byte tag: destination/source MAC,
+    // the inner EtherType, then the payload.  1518 bytes on the stack; the
+    // poll loop already owns 6 KiB of RX buffers and never nests this call.
+    let mut buf = [0u8; MAX_FRAME];
+    buf[0..12].copy_from_slice(&frame[0..12]);
+    wr16(&mut buf, 12, rd16(frame, 16));
+    let plen = frame.len() - 18;
+    buf[14..14 + plen].copy_from_slice(&frame[18..]);
+    handle_untagged(n, &buf[..14 + plen], csum);
+}
+
+fn handle_untagged(n: &mut NetState, frame: &[u8], csum: RxCsum) {
     if frame.len() < 14 {
         return;
     }
@@ -5992,14 +6587,17 @@ fn handle_frame_csum(n: &mut NetState, frame: &[u8], csum: RxCsum) {
         return;
     }
     // DHCP replies may be broadcast or unicast to the address being offered,
-    // which is not `n.ip` yet; accept UDP port 68 in that case and let the
-    // transaction ID / chaddr checks reject other clients' leases.
+    // which is not the interface address yet; accept UDP port 68 in that case
+    // and let the transaction ID / chaddr checks reject other clients' leases.
     let udp_dport = if proto == IP_UDP && total >= ihl + 8 {
         rd16(ip, ihl + 2)
     } else {
         0
     };
-    if dst != n.ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
+    // Strict host model: a packet destined to another local interface is not
+    // delivered here, so VLAN and multi-NIC state cannot be reached through
+    // the wrong link.  Broadcast DHCP is the one configured exception.
+    if dst != n.ifaces[n.cur].ip && dst != 0xffff_ffff && udp_dport != DHCP_CLIENT_PORT {
         return;
     }
     match proto {
@@ -6217,47 +6815,63 @@ const POLL_BUDGET: usize = 32;
 /// batch's MMIO/DMA work plus one frame's protocol handling.
 pub fn poll() {
     let mut frames = 0usize;
-    // One batch buffer per poll, not per iteration: zeroing 6 KiB per batch
-    // would cost more than the copy it protects.
     let mut bufs = [[0u8; MAX_FRAME]; RX_BATCH];
     let mut lens = [0usize; RX_BATCH];
     let mut csums = [RxCsum::Unknown as u8; RX_BATCH];
-    'outer: while frames < POLL_BUDGET {
-        let batch = with_net(|n| {
-            if !n.present {
-                return 0usize;
-            }
-            refresh_link_locked(n);
-            let flat = unsafe {
-                core::slice::from_raw_parts_mut(
-                    bufs.as_mut_ptr() as *mut u8,
-                    RX_BATCH * MAX_FRAME,
-                )
-            };
-            let got = n
-                .dev
-                .poll_batch_csum(flat, MAX_FRAME, RX_BATCH, &mut lens, &mut csums);
-            for i in 0..got {
-                n.rx_packets += 1;
-                n.rx_bytes += lens[i] as u64;
-            }
-            got
-        });
-        if batch == 0 {
+    'outer: loop {
+        if frames >= POLL_BUDGET {
             break;
         }
-        for i in 0..batch {
-            let len = lens[i];
-            let csum = match csums[i] {
-                1 => RxCsum::Good,
-                2 => RxCsum::Bad,
-                _ => RxCsum::Unknown,
-            };
-            with_net(|n| handle_frame_csum(n, &bufs[i][..len], csum));
-            frames += 1;
-            if frames >= POLL_BUDGET {
-                break 'outer;
+        let mut progress = false;
+        for nic in 0..netif::MAX_NICS {
+            let present = with_net(|n| {
+                if n.nic_present[nic] {
+                    refresh_link_locked(n);
+                    true
+                } else {
+                    false
+                }
+            });
+            if !present {
+                continue;
             }
+            loop {
+                if frames >= POLL_BUDGET {
+                    break 'outer;
+                }
+                let flat = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        bufs.as_mut_ptr() as *mut u8,
+                        RX_BATCH * MAX_FRAME,
+                    )
+                };
+                let got = with_net(|n| {
+                    if !n.nic_present[nic] {
+                        return 0usize;
+                    }
+                    n.nics[nic].poll_batch_csum(flat, MAX_FRAME, RX_BATCH, &mut lens, &mut csums)
+                });
+                if got == 0 {
+                    break;
+                }
+                progress = true;
+                for i in 0..got {
+                    let len = lens[i];
+                    let csum = match csums[i] {
+                        1 => RxCsum::Good,
+                        2 => RxCsum::Bad,
+                        _ => RxCsum::Unknown,
+                    };
+                    with_net(|n| handle_frame_csum(n, nic, &bufs[i][..len], csum));
+                    frames += 1;
+                    if frames >= POLL_BUDGET {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if !progress {
+            break;
         }
     }
     with_net(|n| {
@@ -6288,7 +6902,7 @@ pub fn resolve(host: &str) -> Result<u32, &'static str> {
     if host.is_empty() || host.len() > 200 {
         return Err("invalid hostname");
     }
-    let dns = with_net(|n| n.dns);
+    let dns = with_net(|n| n.ifaces[n.cur].dns);
     let port = with_net(|n| alloc_ephemeral_port(n))
         .ok_or("no free ephemeral port for DNS")?;
     if ensure_mac(dns, 1500).is_err() {
@@ -6661,7 +7275,7 @@ pub fn socket_bind(id: u8, ip: u32, port: u16) -> i32 {
         if bound || state != SOCK_CLOSED || remote_port != 0 {
             return EINVAL;
         }
-        if ip != 0 && ip != n.ip && !is_loopback(ip) {
+        if ip != 0 && !netif::is_local_v4(&n.ifaces, ip) {
             return EADDRNOTAVAIL;
         }
         let skip_tw = n.sockets[idx].reuseaddr;
@@ -7004,9 +7618,17 @@ pub fn socket_connect(id: u8, ip: u32, port: u16, timeout_ms: u32) -> bool {
     }
     let (used, family, proto, state, local_ip, iface_ip) = with_net(|n| {
         let s = &n.sockets[id as usize];
-        (s.used, s.family, s.proto, s.state, s.local_ip, n.ip)
+        let iface_ip = if is_loopback(ip) {
+            LOOPBACK_IP
+        } else {
+            netif::source_v4(&n.ifaces, ip).unwrap_or(0)
+        };
+        (s.used, s.family, s.proto, s.state, s.local_ip, iface_ip)
     });
     if !used || family != AF_INET || state == SOCK_LISTEN || state == SOCK_SYN_RCVD {
+        return false;
+    }
+    if local_ip == 0 && iface_ip == 0 {
         return false;
     }
     let src_ip = if local_ip != 0 {
@@ -7445,12 +8067,15 @@ pub fn socket_send_to(id: u8, ip: u32, port: u16, data: &[u8]) -> i64 {
         } else if is_loopback(ip) {
             LOOPBACK_IP
         } else {
-            n.ip
+            netif::source_v4(&n.ifaces, ip).unwrap_or(0)
         };
         (s.used, s.proto, s.local_port, src)
     });
     if !used {
         return ENOTSOCK as i64;
+    }
+    if src_ip == 0 && !is_loopback(ip) {
+        return ENETDOWN as i64;
     }
     if proto != SOCK_UDP {
         return if proto == SOCK_TCP {
@@ -8221,7 +8846,7 @@ fn nl_build_route(
     nl_append(out, pos, &b[..end])
 }
 
-fn ipv4_prefix_len(mask: u32) -> u8 {
+pub fn ipv4_prefix_len(mask: u32) -> u8 {
     let mut n = 0u8;
     for b in mask.to_be_bytes() {
         let mut bit = 0x80u8;
@@ -8249,7 +8874,7 @@ fn nl_dump_links(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
             pid,
             IF_INDEX_ETH,
             b"eth0",
-            Some(&n.mac),
+            Some(&n.ifaces[n.cur].mac),
             IF_MTU_ETH,
             flags,
             ARPHRD_ETHER,
@@ -8272,11 +8897,11 @@ fn nl_dump_links(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
 }
 
 fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
-    if n.present && n.ip != 0 {
-        let prefix = ipv4_prefix_len(n.mask);
-        let bc = (n.ip & n.mask) | !n.mask;
+    if n.present && n.ifaces[n.cur].ip != 0 {
+        let prefix = ipv4_prefix_len(n.ifaces[n.cur].mask);
+        let bc = (n.ifaces[n.cur].ip & n.ifaces[n.cur].mask) | !n.ifaces[n.cur].mask;
         let mut a = [0u8; 4];
-        a.copy_from_slice(&n.ip.to_be_bytes());
+        a.copy_from_slice(&n.ifaces[n.cur].ip.to_be_bytes());
         let mut b = [0u8; 4];
         b.copy_from_slice(&bc.to_be_bytes());
         let _ = nl_build_addr(
@@ -8309,7 +8934,7 @@ fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
         None,
         None,
     );
-    if n.ipv6_ll_valid {
+    if n.ifaces[n.cur].ipv6_ll_valid {
         let _ = nl_build_addr(
             out,
             pos,
@@ -8319,20 +8944,20 @@ fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
             64,
             RT_SCOPE_LINK,
             IF_INDEX_ETH,
-            &n.ipv6_ll,
+            &n.ifaces[n.cur].ipv6_ll,
             b"eth0",
             None,
             Some((u32::MAX, u32::MAX)),
         );
     }
-    if n.ipv6_global_valid {
-        let pref = if n.ipv6_prefix_pref_lt != 0 {
-            n.ipv6_prefix_pref_lt
+    if n.ifaces[n.cur].ipv6_global_valid {
+        let pref = if n.ifaces[n.cur].ipv6_prefix_pref_lt != 0 {
+            n.ifaces[n.cur].ipv6_prefix_pref_lt
         } else {
             u32::MAX
         };
-        let valid = if n.ipv6_prefix_valid_lt != 0 {
-            n.ipv6_prefix_valid_lt
+        let valid = if n.ifaces[n.cur].ipv6_prefix_valid_lt != 0 {
+            n.ifaces[n.cur].ipv6_prefix_valid_lt
         } else {
             u32::MAX
         };
@@ -8342,14 +8967,14 @@ fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
             seq,
             pid,
             10,
-            if n.ipv6_prefix_len != 0 {
-                n.ipv6_prefix_len
+            if n.ifaces[n.cur].ipv6_prefix_len != 0 {
+                n.ifaces[n.cur].ipv6_prefix_len
             } else {
                 64
             },
             RT_SCOPE_UNIVERSE,
             IF_INDEX_ETH,
-            &n.ipv6_global,
+            &n.ifaces[n.cur].ipv6_global,
             b"eth0",
             None,
             Some((pref, valid)),
@@ -8372,10 +8997,10 @@ fn nl_dump_addrs(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u
 }
 
 fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: u32) {
-    if n.present && n.ip != 0 {
-        let pfx = ipv4_prefix_len(n.mask);
-        let net = (n.ip & n.mask).to_be_bytes();
-        let src = n.ip.to_be_bytes();
+    if n.present && n.ifaces[n.cur].ip != 0 {
+        let pfx = ipv4_prefix_len(n.ifaces[n.cur].mask);
+        let net = (n.ifaces[n.cur].ip & n.ifaces[n.cur].mask).to_be_bytes();
+        let src = n.ifaces[n.cur].ip.to_be_bytes();
         let _ = nl_build_route(
             out,
             pos,
@@ -8391,8 +9016,8 @@ fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: 
             IF_INDEX_ETH,
             Some(&src),
         );
-        if n.gw != 0 {
-            let gw = n.gw.to_be_bytes();
+        if n.ifaces[n.cur].gw != 0 {
+            let gw = n.ifaces[n.cur].gw.to_be_bytes();
             let _ = nl_build_route(
                 out,
                 pos,
@@ -8427,7 +9052,7 @@ fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: 
         IF_INDEX_LO,
         Some(&lo4_src),
     );
-    if n.ipv6_ll_valid {
+    if n.ifaces[n.cur].ipv6_ll_valid {
         let mut pfx6 = [0u8; 16];
         pfx6[0] = 0xfe;
         pfx6[1] = 0x80;
@@ -8444,27 +9069,27 @@ fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: 
             Some(&pfx6),
             None,
             IF_INDEX_ETH,
-            Some(&n.ipv6_ll),
+            Some(&n.ifaces[n.cur].ipv6_ll),
         );
     }
-    if n.ipv6_global_valid && n.ipv6_prefix_valid {
+    if n.ifaces[n.cur].ipv6_global_valid && n.ifaces[n.cur].ipv6_prefix_valid {
         let _ = nl_build_route(
             out,
             pos,
             seq,
             pid,
             10,
-            n.ipv6_prefix_len,
+            n.ifaces[n.cur].ipv6_prefix_len,
             RTPROT_RA,
             RT_SCOPE_UNIVERSE,
             RTN_UNICAST,
-            Some(&n.ipv6_prefix),
+            Some(&n.ifaces[n.cur].ipv6_prefix),
             None,
             IF_INDEX_ETH,
-            Some(&n.ipv6_global),
+            Some(&n.ifaces[n.cur].ipv6_global),
         );
     }
-    if n.ipv6_global_valid && ipv6_router_alive(n) {
+    if n.ifaces[n.cur].ipv6_global_valid && ipv6_router_alive(n) {
         let _ = nl_build_route(
             out,
             pos,
@@ -8476,7 +9101,7 @@ fn nl_dump_routes(n: &NetState, out: &mut [u8], pos: &mut usize, seq: u32, pid: 
             RT_SCOPE_UNIVERSE,
             RTN_UNICAST,
             None,
-            Some(&n.ipv6_router),
+            Some(&n.ifaces[n.cur].ipv6_router),
             IF_INDEX_ETH,
             None,
         );
@@ -8541,7 +9166,7 @@ fn nl_build_replies(n: &NetState, req: &[u8], out: &mut [u8], sock_pid: u32) -> 
                                 pid,
                                 IF_INDEX_ETH,
                                 b"eth0",
-                                Some(&n.mac),
+                                Some(&n.ifaces[n.cur].mac),
                                 IF_MTU_ETH,
                                 f,
                                 ARPHRD_ETHER,
@@ -8834,15 +9459,15 @@ fn st_report(name: &str, ok: bool, fails: &mut u32) {
 fn ipv6_print_state() {
     let (ll, llv, global, gv, prefix, plen, pv, router, rv) = with_net(|n| {
         (
-            n.ipv6_ll,
-            n.ipv6_ll_valid,
-            n.ipv6_global,
-            n.ipv6_global_valid,
-            n.ipv6_prefix,
-            n.ipv6_prefix_len,
-            n.ipv6_prefix_valid,
-            n.ipv6_router,
-            n.ipv6_router_valid,
+            n.ifaces[n.cur].ipv6_ll,
+            n.ifaces[n.cur].ipv6_ll_valid,
+            n.ifaces[n.cur].ipv6_global,
+            n.ifaces[n.cur].ipv6_global_valid,
+            n.ifaces[n.cur].ipv6_prefix,
+            n.ifaces[n.cur].ipv6_prefix_len,
+            n.ifaces[n.cur].ipv6_prefix_valid,
+            n.ifaces[n.cur].ipv6_router,
+            n.ifaces[n.cur].ipv6_router_valid,
         )
     });
     let mut a = [0u8; 64];
@@ -8963,7 +9588,7 @@ pub fn ipv6_selftest() -> u32 {
     let mut frame = [0u8; 128];
     let c0 = ipv6_counters();
     let len = st_icmp6_packet(&mut frame, 7, true);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     let c1 = ipv6_counters();
     st_report(
         "icmpv6-echo-request-answered",
@@ -8978,20 +9603,20 @@ pub fn ipv6_selftest() -> u32 {
     short[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x02]);
     wr16(&mut short, 12, ETH_IPV6);
     short[14] = 0x60;
-    with_net(|net| handle_frame(net, &short));
+    with_net(|net| handle_frame(net, 0, &short));
     st_report("reject-truncated-header", ipv6_counters().2 == d0 + 1, &mut fails);
 
     // Wrong version nibble.
     let len = st_icmp6_packet(&mut frame, 8, true);
     frame[14] = 0x40;
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     st_report("reject-bad-version", ipv6_counters().2 == d0 + 2, &mut fails);
 
     // Payload length larger than the frame.
     let d = ipv6_counters().2;
     let len = st_udp6_packet(&mut frame, 1, 2, b"x", true);
     wr16(&mut frame, 14 + 4, 0x7fff);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     st_report("reject-oversized-payload", ipv6_counters().2 == d + 1, &mut fails);
 
     // Fragment header: rejected, never delivered as a whole datagram.
@@ -9001,7 +9626,7 @@ pub fn ipv6_selftest() -> u32 {
     frame[o + 1] = 0;
     wr16(&mut frame, o + 2, 0x0001);
     wr32(&mut frame, o + 4, 0);
-    with_net(|net| handle_frame(net, &frame[..o + 8]));
+    with_net(|net| handle_frame(net, 0, &frame[..o + 8]));
     st_report("reject-fragment-header", ipv6_counters().2 == d + 1, &mut fails);
 
     // Hop-by-Hop extension header whose length runs past the packet.
@@ -9009,13 +9634,13 @@ pub fn ipv6_selftest() -> u32 {
     let o = st_eth_ipv6(&mut frame, IP6_HOPOPTS, 8);
     frame[o] = IP_UDP;
     frame[o + 1] = 0xff;
-    with_net(|net| handle_frame(net, &frame[..o + 8]));
+    with_net(|net| handle_frame(net, 0, &frame[..o + 8]));
     st_report("reject-bad-ext-length", ipv6_counters().2 == d + 1, &mut fails);
 
     // ICMPv6 checksum corruption.
     let d = ipv6_counters().2;
     let len = st_icmp6_packet(&mut frame, 9, false);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     st_report("reject-icmpv6-bad-checksum", ipv6_counters().2 == d + 1, &mut fails);
 
     // UDP checksum corruption must not deliver bytes.
@@ -9037,7 +9662,7 @@ pub fn ipv6_selftest() -> u32 {
 
     let d = ipv6_counters().2;
     let len = st_udp6_packet(&mut frame, UDP_A, UDP_B, b"bad", false);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     let mut rbuf = [0u8; 64];
     st_report(
         "reject-udp6-bad-checksum",
@@ -9048,7 +9673,7 @@ pub fn ipv6_selftest() -> u32 {
     // A valid packet with a Hop-by-Hop header must be delivered after the
     // extension-header walk.
     let len = st_udp6_ext_packet(&mut frame, UDP_A, UDP_B, b"ext6");
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     let got = socket_recv(ub, &mut rbuf, 0);
     st_report(
         "accept-hop-by-hop-udp6",
@@ -9131,14 +9756,14 @@ pub fn ipv6_selftest() -> u32 {
     st_report("bind-tcp6-checksum-listener", bound, &mut fails);
     let before = st_socket_count();
     let len = st_tcp6_syn_packet(&mut frame, 40000, TCP_BAD, 0x1122_3344, false);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     st_report(
         "reject-tcp6-bad-checksum-no-child",
         st_socket_count() == before,
         &mut fails,
     );
     let len = st_tcp6_syn_packet(&mut frame, 40001, TCP_BAD, 0x1122_3345, true);
-    with_net(|net| handle_frame(net, &frame[..len]));
+    with_net(|net| handle_frame(net, 0, &frame[..len]));
     st_report(
         "accept-tcp6-good-syn-creates-child",
         st_socket_count() == before + 1,
@@ -9495,7 +10120,7 @@ fn frag_st_frame(
 fn frag_st_feed(src: u32, dst: u32, proto: u8, id: u16, flags_off: u16, payload: &[u8]) {
     let mut frame = [0u8; 1600];
     let len = frag_st_frame(&mut frame, src, dst, proto, id, flags_off, payload);
-    with_net(|n| handle_frame(n, &frame[..len]));
+    with_net(|n| handle_frame(n, 0, &frame[..len]));
 }
 
 fn frag_st_udp(buf: &mut [u8], src: u32, dst: u32, sport: u16, dport: u16, payload: &[u8]) -> usize {
@@ -9571,7 +10196,7 @@ pub fn ipv4_frag_selftest() -> u32 {
         crate::kprintln!("IPV4-FRAG-SELFTEST-SKIP no network device");
         return 0;
     }
-    let my_ip = with_net(|n| n.ip);
+    let my_ip = with_net(|n| n.ifaces[n.cur].ip);
     frag_st_report("have-ipv4-address", my_ip != 0, &mut fails);
     if my_ip == 0 {
         crate::kprintln!("IPV4-FRAG-SELFTEST-DONE failures={}", fails);
@@ -9651,7 +10276,7 @@ pub fn ipv4_frag_selftest() -> u32 {
     let mut frame = [0u8; 1600];
     let len = frag_st_frame(&mut frame, my_ip, my_ip, IP_UDP, 0x2203, 0x2000, &[0u8; 16]);
     frame[14 + 10] ^= 0x5a; // IPv4 header checksum
-    with_net(|n| handle_frame(n, &frame[..len]));
+    with_net(|n| handle_frame(n, 0, &frame[..len]));
     let after = frag_stats();
     frag_st_report(
         "reject-bad-ip-checksum",

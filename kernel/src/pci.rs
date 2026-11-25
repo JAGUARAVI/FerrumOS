@@ -338,7 +338,7 @@ pub fn find_e1000() -> Option<PciDevice> {
     devices[..n].iter().find(|d| is_e1000(d)).copied()
 }
 
-fn is_e1000(d: &PciDevice) -> bool {
+pub fn is_e1000(d: &PciDevice) -> bool {
     if d.vendor != 0x8086 {
         return false;
     }
@@ -365,7 +365,7 @@ pub fn find_rtl8139() -> Option<PciDevice> {
     devices[..n].iter().find(|d| is_rtl8139(d)).copied()
 }
 
-fn is_rtl8139(d: &PciDevice) -> bool {
+pub fn is_rtl8139(d: &PciDevice) -> bool {
     d.vendor == 0x10EC && d.device == 0x8139
 }
 

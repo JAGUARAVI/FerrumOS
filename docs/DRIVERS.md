@@ -34,11 +34,14 @@ The interrupt machinery behind NVMe and the ISA routes is in
 | Net | USB Atheros AR9271 (`ath9k_htc`) | M0: claim + firmware/HTC/WMI only | `wifi` state; no netdev |
 
 The network driver model, `netd`, link debounce, DHCP-on-link-up, e1000e
-one-vector MSI-X and checksum offload are in [NETWORKING](NETWORKING.md).
-`netd` is a BSP-pinned kernel task (priority 18) that drains RX, reclaims TX
-and samples link state every 250 ms.  Packet work is always polled; an e1000e
-may additionally request one MSI-X vector, whose ISR only acknowledges/counts
-causes.  The e1000, virtio-net and RTL8139 paths stay polled.
+one-vector MSI-X, checksum offload, the two-NIC interface table and software
+802.1Q are in [NETWORKING](NETWORKING.md).  `netd` is a BSP-pinned kernel task
+(priority 18) that drains RX, reclaims TX and samples link state every 250 ms.
+Packet work is always polled; an e1000e may additionally request one MSI-X
+vector, whose ISR only acknowledges/counts causes.  Up to two NICs can be owned
+at once; each driver exposes `init_dev(PciDevice)` so two identical functions
+are bound independently.  Hardware VLAN filtering/offload is not programmed;
+tags are inserted and stripped by `net.rs`.
 
 Evidence: `kernel/src/{ata,ahci,nvme,virtio_blk,usb,hda,audio,input,evdev}.rs`,
 `kernel/src/main.rs`, `kernel/src/block.rs`.
@@ -482,6 +485,7 @@ and tests, not for normal use.
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 DHCP/ping/HTTP, native socket and monitor link flap |
 | `make test-net-msix` | BIOS+UEFI e1000e one-vector MSI-X, polled comparison, checksum counters, pcap verification and RX good/bad injection |
 | `make test-net-link` | QMP `set_link` down/up for e1000e and virtio-net, TX failure and DHCP recovery |
+| `make test-net-vlan` | two NICs on separate user-net subnets, per-interface DHCP/ARP/ICMP/HTTP and route failover; QEMU socket-netdev 802.1Q tag/DHCP/ARP/ping/isolation peer (BIOS+UEFI) |
 | `make test-usb` | xHCI HID keyboard/mouse counters and `INPUTTEST OK` |
 | `make test-usb-hub` | hub topology, HID/storage behind hubs, hotplug, EBUSY/OFFLINE |
 | `make test-usb-storage` | FAT32/GPT/FFS2, 4Kn rejection, 2.25 TiB READ(16) |

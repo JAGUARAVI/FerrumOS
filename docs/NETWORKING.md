@@ -7,9 +7,10 @@ legacy `int 0x80`) and Linux-ABI programs.
 
 Status: **Implemented and tested under QEMU TCG** with emulated e1000, e1000e,
 modern virtio-net or RTL8139. No physical NIC or Internet-scale validation is
-recorded in this tree. The stack is bounded: there is no usable WiFi
-interface (the AR9271 M0 driver stops after firmware/HTC/WMI bring-up), no
-VLAN, raw IP, IPsec, SACK, TCP timestamps, or general routing/firewall
+recorded in this tree. The stack is bounded: at most two physical Ethernet
+NICs, eight software 802.1Q VLAN interfaces, no usable WiFi interface (the
+AR9271 M0 driver stops after firmware/HTC/WMI bring-up), no raw IP, IPsec,
+SACK, TCP timestamps, bridging/bonding, QinQ, or general routing/firewall
 subsystem.
 
 NET-M1a adds a bounded driver model, a low-priority polled `netd` task,
@@ -17,9 +18,11 @@ two-sample carrier debounce and truthful down/up reporting.  NET-M1b adds a
 bounded boot DHCP attempt with a safe fallback, native `SYS_NETCTL` (102) /
 `SYS_HOSTNAME` (103) control, and the `/bin/settings` store/CLI.  NET-M2 adds
 one shared MSI-X notification vector for the 82574L/e1000e and IPv4 TCP/UDP
-checksum offload on e1000/e1000e.  It still has no multi-queue or per-queue
-vectors, TSO/LRO/RSS, VLAN, second interface, IOMMU or physical-NIC validation;
-AR9271 USB WiFi is a hardware-blocked M0 scaffold, not a usable interface.
+checksum offload on e1000/e1000e.  NET-M1 multi-NIC adds a real interface table
+and software 802.1Q TX tag insertion/RX tag stripping.  There is still no
+multi-queue or per-queue vectors, TSO/LRO/RSS, hardware VLAN/QinQ offload,
+bridging/bonding, IOMMU or physical-NIC validation; AR9271 USB WiFi is a
+hardware-blocked M0 scaffold, not a usable interface.
 
 ## Driver layer
 
@@ -54,9 +57,11 @@ AR9271 USB WiFi is a hardware-blocked M0 scaffold, not a usable interface.
   `RXCSUM.TUOFL`; a whole unfragmented IPv4 TCP/UDP frame with a device-
   validated L4 checksum skips the stack's software check, a reported TCPE bit
   drops it and advances `rx_bad`, and every other shape stays `rx_unknown` and
-  is checked in software.  QEMU's 82540EM model leaves the L4 status bits
-  clear, so its RX traffic advances `rx_unknown` and remains software-checked.
-  There is no TSO/LRO/RSS/multi-queue offload.
+  is checked in software.  An 802.1Q-tagged frame always forces `rx_unknown`
+  because no VLAN RX offload is negotiated, so its inner TCP/UDP checksum is
+  validated by software even on an e1000e.  QEMU's 82540EM model leaves the L4
+  status bits clear, so its RX traffic advances `rx_unknown` and remains
+  software-checked.  There is no TSO/LRO/RSS/multi-queue offload.
 * `net` exposes RX/TX packet and byte counters plus `rx_errors`, `tx_errors`,
   `rx_missed` and `rx_no_buffers` (the last two are hardware RX overruns), the
   five checksum counters (`rx_good/rx_bad/rx_unknown`, `tx_offload/fallback`),
@@ -74,8 +79,8 @@ AR9271 USB WiFi is a hardware-blocked M0 scaffold, not a usable interface.
 `kernel/src/virtio_net.rs` implements a virtio 1.0 modern PCI function with
 queue 0 RX and queue 1 TX, 64 descriptors each and 2048-byte buffers. It
 negotiates only `VIRTIO_NET_F_MAC` and `VIRTIO_NET_F_STATUS`; mergeable RX
-buffers, checksum/TSO offloads, VLAN, control virtqueues, multi-queue and
-packed rings are deliberately not negotiated. Completion is polled from the
+buffers, checksum/TSO offloads, hardware VLAN filters/offload, control
+virtqueues, multi-queue and packed rings are deliberately not negotiated. Completion is polled from the
 used rings; no interrupt or MSI vector is requested. A legacy-only device is
 rejected.
 
@@ -88,17 +93,20 @@ rejected.
 rings are allocated with `pmm::alloc_contig_below(..., 4 GiB)`, because the
 chip cannot address memory above 4 GiB. Link state is the Media Status
 register's inverse LINKB bit. The driver masks interrupts (`IMR=0`) and does
-not implement C+ descriptor mode, MSI/MSI-X, offloads, VLAN, jumbo frames or
-multiple queues.
+not implement C+ descriptor mode, MSI/MSI-X, offloads, hardware VLAN
+filtering, jumbo frames or multiple queues.
 
 ### Driver model and `netd`
 
-`kernel/src/netdev.rs` owns the single-interface `Nic` dispatcher, the
-bounded `NetDevice` trait, `LinkState` (up/speed/duplex; speed is reported
-unknown until M1b) and `LinkTracker`. `LinkTracker` requires two consecutive
-samples before a carrier edge becomes visible. `net::init()` keeps the fixed
-preference order e1000/e1000e, then modern virtio-net, then RTL8139, so a
-machine exposing more than one NIC has deterministic behaviour.
+`kernel/src/netdev.rs` owns the `Nic` dispatcher, the bounded `NetDevice`
+trait, `LinkState` (up/speed/duplex; speed is reported unknown until M1b) and
+`LinkTracker`. `kernel/src/netif.rs` owns the bounded logical-interface table.
+`LinkTracker` requires two consecutive samples before a carrier edge becomes
+visible. `net::init()` enumerates PCI once and claims, in fixed preference
+order, every e1000/e1000e function, then modern virtio-net, then RTL8139, up to
+two NICs. This keeps the historical single-NIC choice and makes two identical
+NICs deterministic (PCI order). Each driver has an `init_dev(PciDevice)`
+entry so `find_*` cannot return the same function twice.
 
 `netd` is a BSP-pinned kernel task at scheduler priority 18 (the shell is 5)
 created by `sched::init`. Its first schedulable iteration is the boot hook: it
@@ -138,30 +146,84 @@ Evidence: `kernel/src/e1000.rs`, `kernel/src/pci.rs`, `kernel/src/virtio.rs`,
 `tests/virtio/virtio_net_test.py`, `tests/net/net_link_test.py`,
 `tests/net/rtl8139_test.py`, `tests/net/settings_test.py`.
 
-## Interface, ARP and link layer
+## Interface table, multi-NIC and VLAN
 
-One Ethernet interface (netlink additionally reports a synthetic `lo`), fixed
-MTU 1500 (`MAX_FRAME` 1518), MAC from the NIC.
-At boot the stack installs a QEMU-user-net-compatible fallback configuration:
-`10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, and an IPv6 link-local
-derived from the MAC with a modified EUI-64 IID. `netd` then runs one bounded
-boot DHCP exchange (3000 ms) when the carrier is up; on a real LAN this
-replaces the fallback, and on QEMU user-net it leases the same address. A
-failure keeps the fallback and is reported. `dhcp`, `dhcp renew`,
-`net set`/`net dhcp` and `/bin/settings net ...` replace it at runtime. A
-post-boot down/up edge is debounced by two samples, increments a bounded change
-counter, flushes the link state and runs the link-up DHCP hook (renew, else
-full acquisition). There is no netlink carrier-event group, VLAN tagging,
-bonding/bridging or promiscuous-mode control. ARP is a fixed 8-entry cache
-with a 60-second TTL; `net arp` prints it and `net arp flush` clears it.
+The primary untagged NIC keeps the historical QEMU-user-net fallback
+configuration: `10.0.2.15/24`, gateway `10.0.2.2`, DNS `10.0.2.3`, plus an IPv6
+link-local derived from the MAC with a modified EUI-64 IID. `netd` applies
+`/disk/etc/ferrum/settings.conf` and then runs one bounded boot DHCP exchange
+(3000 ms) when carrier is up; on a real LAN this replaces the fallback, and on
+QEMU user-net it leases the same address. A failure keeps the fallback and is
+reported. `dhcp`, `dhcp renew`, `net set`/`net dhcp` and `/bin/settings net ...`
+replace it at runtime. A post-boot primary down/up edge is debounced by two
+samples and runs the link-up DHCP hook (renew, else full acquisition). Every
+NIC's link edges are tracked, but the automatic hook remains primary-only.
+
+`kernel/src/netif.rs` defines the bounded model: `MAX_NICS = 2`,
+`MAX_VLANS = 8`, at most ten logical interfaces (`eth0`, `eth1`,
+`eth0.<1..4094>`), one untagged interface per physical NIC. Every logical
+interface has its own MAC, debounced link state, IPv4 address/mask/gateway/DNS,
+DHCP lease, 8-entry ARP cache, 8-entry NDP cache, IPv6 address/SLAAC state and
+RX/TX packet/byte/drop counters. A VLAN inherits its parent NIC's MAC and link
+state but keeps independent protocol state and counters. Frames are counted on
+the VLAN interface, not the parent; physical-NIC counters are separate.
+
+Ingress demultiplexing happens before ARP/IP: an untagged frame can only be
+delivered to the parent's untagged interface, and an `0x8100` frame only to a
+VLAN interface with the matching `(parent, VID)`. The tag is checked for
+minimum length, stripped, and the inner EtherType dispatched through the normal
+path. VID 0, VID 4095 and a VID with no configured interface are dropped and
+counted on the parent (`tagdrops`); tagged traffic never falls back to the
+untagged interface. Egress inserts one tag between the source MAC and the
+EtherType. Tagged frame length is checked against the 1518-byte FCS-excluded
+`MAX_FRAME` bound; a frame that would exceed it is refused (`FrameTooLarge`),
+not truncated.
+
+IPv4 route selection is on-link first, then the first configured default
+gateway. Ties are deterministic by table order (NICs before VLANs). The source
+address is the selected interface's address unless a socket is bound to a
+specific local address. `net route <ip>` exposes the exact lookup. A packet
+addressed to another local interface is not delivered on the ingress link
+(strict host model), so a VLAN address cannot be reached through the parent and
+vice versa. ARP/NDP caches are per interface; a neighbour learned on `eth0`
+never satisfies a lookup on `eth1` or a VLAN. ARP is a fixed 8-entry cache per
+interface with a 60-second TTL.
+
+Shell syntax:
+
+```
+net                          primary state + all interfaces
+net ifaces                   interface table
+net show <ifname>            one interface's state and counters
+net route <ip>               selected egress, source and next hop
+net dhcp [ifname]            DHCP on the primary or named interface
+net dhcp [ifname] renew      renew that interface's lease
+net set [ifname] <ip> <mask> <gw> [dns]
+net arp [ifname] [flush]
+net irq on|off|status        e1000e one-vector MSI-X notification
+net offload on|off|status|selftest  IPv4 TCP/UDP checksum offload
+vlan add <parent> <1..4094>  create eth<parent>.<vid>
+vlan del <ifname>            delete a VLAN interface
+vlan list                    configured VLANs
+```
+
+There is no netlink carrier-event group, Linux netlink VLAN configuration,
+bridge, bonding, VLAN-aware switching, QinQ (0x88a8), VXLAN, router/firewall,
+hardware VLAN filter/offload or promiscuous-mode control. IPv6 SLAAC/NDP
+remains primary-interface only; secondary interfaces and VLANs have per-link
+NDP caches but no DHCPv6/SLAAC bring-up in this milestone. The native
+`NetInfo`/`SYS_NETCTL` blocks keep their primary-interface layout; the extended
+table is a kernel shell/test view, not a new user ABI.
 
 Guest-internal IPv4 loopback is real packet processing: traffic to
 `127.0.0.0/8` or the interface address is fed back through the IPv4 receive
 path with correct source address and checksums, so two guest processes can run
 a TCP server and client without QEMU `hostfwd`.
 
-Evidence: `kernel/src/net.rs` (`arp_lookup`, `arp_store`, `handle_arp`,
-`is_local_dst`, `send_ip_parts_from`), `kernel/src/shell.rs` (`net_cmd`).
+Evidence: `kernel/src/netif.rs` (interface table, route/source selection),
+`kernel/src/net.rs` (`handle_frame` VLAN demultiplex, `tx_frame`/`tx_l3` tag
+insertion, ARP/DHCP per interface, `route_lookup`),
+`kernel/src/shell.rs` (`net_cmd`, `vlan_cmd`).
 
 ## IPv4, ICMP and UDP
 
@@ -221,10 +283,13 @@ REQUEST and ACK. It parses options 1 (mask), 3 (router), 6 (DNS), 51 (lease),
 53 (type) and 54 (server); a NAK is an error. On success it stores address,
 mask, gateway, DNS, lease duration/start and server, and flushes ARP. There is
 no background renewal timer: `dhcp renew` sends a REQUEST for the current
-address without a new DISCOVER. `net set <ip> <mask> <gw> [dns]` applies a
-static configuration, clears the lease flag and flushes ARP; omitting DNS
-sets `0.0.0.0`, so resolution fails until a server is configured. `net`
-reports the remaining lease and server.
+address without a new DISCOVER. `net dhcp <ifname>` and `net dhcp <ifname>
+renew` run the same bounded exchange on a named NIC or VLAN; the receive path
+accepts a reply only for the interface whose exchange is in progress.
+`net set [ifname] <ip> <mask> <gw> [dns]` applies a static configuration to
+the primary or named interface, clears that lease and flushes its ARP; omitting
+DNS sets `0.0.0.0`. `net` reports the primary lease; `net show <ifname>` reports
+any interface's lease.
 
 Evidence: `kernel/src/net.rs` (`dhcp`, `dhcp_renew`, `set_static`,
 `dhcp_lease_info`, `netctl_status`), `kernel/src/syscall.rs` (`sys_netctl`),
@@ -767,13 +832,13 @@ firmware provenance) and `tests/wifi/wifi_boot_cases.txt` (serial selftest).
 | Item | Limit |
 |---|---|
 | Sockets | 64 total (TCP/UDP/netlink), each TCP socket 96 KiB RX + 24 KiB TX |
-| Link | Ethernet MTU/frame 1500/1518; debounced driver-side link reporting only; no jumbo frames, VLAN, bonding/bridging, PPPoE, 802.1X or asynchronous link-state notifications to userspace |
+| Link | Ethernet MTU/frame 1500/1518; two NICs and eight software 802.1Q VLANs; debounced driver-side link reporting; no jumbo frames, QinQ, hardware VLAN offload, bonding/bridging, PPPoE, 802.1X or asynchronous link-state notifications to userspace |
 | IPv4 | bounded UDP/ICMP fragmentation (8192-byte cap, 4 slots); no PMTUD/DF, raw sockets, multicast groups or ICMP errors; IP options validated but not preserved |
 | TCP | no SACK, timestamps, delayed-ACK/keepalive timers, SYN cookies; cwnd capped at the 24 KiB queue |
 | Bounds | 10 consecutive RTO events or 15 s orphan cap; TIME_WAIT 60 s with 16 holds; backlog 4; recv/accept 60 s, send 10 s |
 | IPv6 | no DHCPv6, RDNSS, AAAA DNS, fragment reassembly, MLD, dual-stack, IPsec, mobility, NAT64 |
 | Netlink | read-only link/address/route dumps; no configuration or event groups |
-| Driver | one queue per NIC, polled `netd` (250 ms link sampling); e1000e may use one shared MSI-X vector for notification only; IPv4 TCP/UDP checksum offload on e1000/e1000e; no per-queue vectors, TSO/LRO, RSS, multi-queue or VLAN; e1000/e1000e, modern virtio-net and RTL8139 only; AR9271 USB WiFi is an M0 scaffold with no scan, association, key installation, RF TX or netdev registration |
+| Driver | one queue per NIC (two NICs total), polled `netd` (250 ms link sampling); e1000e may use one shared MSI-X vector for notification only; IPv4 TCP/UDP checksum offload on e1000/e1000e; no per-queue vectors, TSO/LRO, RSS, multi-queue or hardware VLAN filtering; e1000/e1000e, modern virtio-net and RTL8139 only; AR9271 USB WiFi is an M0 scaffold with no scan, association, key installation, RF TX or netdev registration |
 | Namespaces | no network namespace (`CLONE_NEWNET`/`setns` are rejected) |
 
 **Not claimed:** Linux TCP parity, hardware NIC validation, Internet-scale
@@ -789,6 +854,7 @@ TCG in this workspace (no `/dev/kvm`).
 | `make test-net-rtl8139` | BIOS+UEFI RTL8139 via explicit `-netdev user,id=net0 -device rtl8139,netdev=net0`: driver label, DHCP/ping/HTTP, native socket path, QEMU-monitor link down/up recovery and DHCP-on-link-up. |
 | `make test-net-link` | BIOS+UEFI e1000e and virtio-net: QMP `set_link` down/up transcript, debounced `link down`/`link up`, TX failure while down, DHCP recovery and 3/3 ping after up. |
 | `make test-settings` | BIOS e1000: one disposable image booted twice (defaults/GET/SET, hostname apply via `SYS_HOSTNAME`, bounded DHCP, static apply, invalid-argument exit statuses, store mode 0644/0755, reboot persistence and `netd` boot re-apply), a QMP carrier-down `ENETDOWN` check and a no-DHCP-server boot proving the `ETIMEDOUT` errno and fallback. |
+| `make test-net-vlan` | BIOS+UEFI two e1000/e1000e NICs on separate user-net subnets: per-interface DHCP/ARP/ICMP/TCP/HTTP, `net route` on-link/default-gateway selection and n0-down failover, per-NIC filter-dump proof of zero cross-interface ARP. Second boot with one NIC on a QEMU socket netdev and a bounded Python L2 peer (DHCP/ARP/ICMP, untagged 10.0.9.0/24 + VID 100 10.0.100.0/24): tag insertion/stripping, per-VLAN DHCP/ARP/ping, 1480-byte tagged frame, 2 tagged-frame drops, 8-VLAN bound, and no reply to untagged-to-VLAN, tagged-to-untagged, VID 200 or VID 4095 probes. |
 | `make test-virtio-net` | BIOS+UEFI modern virtio-net: features, queues via QMP, DHCP, ICMP, HTTP, IPv6 loopback regression. |
 | `make test-net-sockets`, `test-tcp-server`, `test-linux` | Linux poll/select and `getaddrinfo`; guest listener/UDP matrix and host→guest HTTP through `hostfwd`; broader Linux ABI socket regression. |
 | `make test-tcp-m4` | Window scaling, 8 KiB scaled transfer, TIME_WAIT 2MSL expiry, duplicate FIN, reuse rules. |

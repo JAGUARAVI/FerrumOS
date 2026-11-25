@@ -41,6 +41,13 @@ pub const PCI_LEGACY_BLOCK: u16 = 0x1001;
 pub const VIRTIO_ID_NET: u16 = 1;
 pub const VIRTIO_ID_BLOCK: u16 = 2;
 
+/// True when an enumerated PCI function is a virtio network device (modern or
+/// transitional ID).  The driver still rejects legacy-only transports.
+pub fn is_net(dev: &PciDevice) -> bool {
+    dev.vendor == VIRTIO_VENDOR
+        && (dev.device == PCI_MODERN_NET || dev.device == PCI_LEGACY_NET)
+}
+
 /// Device status bits (virtio 1.1 section 2.4.1).
 pub const STATUS_ACKNOWLEDGE: u8 = 1;
 pub const STATUS_DRIVER: u8 = 2;

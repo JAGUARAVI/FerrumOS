@@ -303,6 +303,7 @@ impl NetStats {
 pub enum NetError {
     NoDevice,
     LinkDown,
+    NoRoute,
     FrameTooLarge,
     NoBuffers,
     Timeout,
@@ -663,6 +664,13 @@ impl E1000 {
             self.present = false;
             return Err(NetError::NoDevice);
         };
+        self.init_dev(dev)
+    }
+
+    /// Bring up one specific enumerated function.  `net.rs` uses this to own
+    /// two independent e1000/e1000e NICs without `find_e1000` returning the
+    /// same function twice.
+    pub unsafe fn init_dev(&mut self, dev: PciDevice) -> Result<(), NetError> {
         self.dev = dev;
         pci::enable_device(&dev);
 
