@@ -1283,6 +1283,11 @@ unsafe fn init_task(
     (*t).seccomp = 0;
     (*t).seccomp_filter = 0;
     (*t).sig_state = 0;
+    // Task slots are recycled, so every per-task field must be reset here: a
+    // stale cwd would make a fresh process resolve relative paths in the
+    // previous owner's directory.  `cwd == 0` means `/` (see `vfs::cwd_prefix`).
+    (*t).cwd = 0;
+    (*t).cwd_gen = 0;
     (*t).parent = parent;
     (*t).kill = 0;
     (*t).used = 1;

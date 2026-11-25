@@ -76,7 +76,7 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-sdk`,
+  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-cwd`, `make test-sdk`,
   `make test-sdk-guest`, `make test-ipv6`, `make test-ipv4-frag`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
@@ -180,7 +180,8 @@ The user's explicit steering for this repository:
   fork/threads/memory; 98-101 are the auth credential/session/audit/peercred
   block; 102 is native `netctl` GET/DHCP/SET, 103 is the UTS `hostname`
   GET/SET, 104 stays reserved for networking, 105 is versioned `stat_meta`,
-  and 106-127 remain reserved).
+  106/107 are the native per-task `chdir`/`getcwd`, and 108-127 remain
+  reserved).
   Linux tasks use `syscall`/`sysret` with numbers in
   `kernel/src/linux_abi/numbers.rs` and the live match in
   `kernel/src/linux.rs`. `Task.abi` gates both entries; do not mix tables.

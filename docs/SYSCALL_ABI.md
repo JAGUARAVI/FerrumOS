@@ -332,7 +332,9 @@ Evidence: `kernel/src/user.rs` (`Vdso`, publish/refresh), `user/userlib.rs`
 | 103 | `hostname` | op (0 GET/1 SET), `HostnameBuf*` (80 B) | 0 / negative errno |
 | 104 | *(reserved for networking)* | — | — |
 | 105 | `stat_meta` | path, len, `FsMeta*` (80 B; caller sets version/total_size) | 0 / negative errno |
-| 106-127 | *(reserved)* | — | — |
+| 106 | `chdir` | path, len | 0 / negative errno |
+| 107 | `getcwd` | buf, len | bytes written (excludes NUL) / ERANGE |
+| 108-127 | *(reserved)* | — | — |
 
 `ioctl` (58) dispatches on descriptor kind: PTY termios/job control, `EVIOC*`
 for `/dev/input/event*`, the bounded DRM command set for `/dev/dri/card0`,
@@ -385,7 +387,30 @@ pid/uid/gid and, when that peer attached a ProcessCred, its audit id and
 principal handle. No native handle is ever a raw pointer. `NativeCredV1` is
 160 B, `NativeAuthorityV1` 64 B, `NativeSessionV1` 128 B,
 `NativeAuditEventV1` 64 B and `NativePeerCredV1` 64 B; all are
-version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106-127` have no assigned native call.
+version/size checked.  `104` remains reserved for networking and `105` is the versioned `stat_meta` call; `106`/`107` are the per-task working directory and
+`108-127` have no assigned native call.
+
+## Working directory (106/107)
+
+The native ABI now has a real per-task cwd instead of a user-space `PWD`
+string.  `chdir(path, len)` resolves the path (a relative operand starts at
+the caller's current cwd), requires a directory (`ENOTDIR` otherwise), and
+records the VFS node index plus its generation on the task, exactly like the
+Linux `chdir(2)` path; the generation check makes a removed directory fail
+instead of aliasing a recycled node slot.  `getcwd(buf, len)` writes the
+canonical absolute path, reports `/` for a task that never called `chdir`,
+and returns `ERANGE` (`-34`) when the buffer cannot hold the path plus a NUL.
+The NUL is written but not counted, matching the native string convention.
+A `fork`ed or spawned native child inherits both fields.
+
+`vfs::resolve_walk` accepts a relative path by prefixing the task's cwd, so
+every native syscall that takes a path (`open`, `stat`, `stat_meta`, `readdir`,
+`mkdir`, `unlink`, `chdir`, `spawn`, ...) accepts one.  `.`/`..` are resolved
+component-wise on the real tree (symlink-aware), `..` at `/` stays at `/`, and
+a joined path longer than the resolver's `WORK_PATH` bound is
+`ENAMETOOLONG`, never a truncated lookup.  The Linux ABI is unchanged: its
+layer still joins `AT_FDCWD` relative paths itself and passes absolute paths
+to the VFS.
 
 ## Network control and hostname (102/103)
 

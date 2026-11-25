@@ -122,6 +122,24 @@ fn sys_unlink(path: &str) -> isize {
     unsafe { sc2(NR_UNLINK, path.as_ptr() as usize, path.len()) }
 }
 
+/// Tell the kernel where the shell is.  `Shell::cwd` stays the authoritative
+/// logical path (it is what `$PWD`, prompt expansion and `CDPATH` use), but the
+/// kernel needs its own record so children spawned from here and relative
+/// operands they receive resolve against the same directory.
+///
+/// A failure is not fatal: the shell keeps working with its logical cwd and
+/// the exported `PWD`, exactly as it did before the kernel had a cwd.  The
+/// bool lets `cd` distinguish a real kernel refusal (a directory the shell
+/// could stat but the kernel rejected) from the normal case.
+fn sys_chdir(path: &str) -> bool {
+    chdir(path.as_bytes()) == 0
+}
+
+/// Read the kernel cwd into `out`; returns 0 on success, negative on error.
+fn sys_getcwd(out: &mut [u8]) -> isize {
+    getcwd(out)
+}
+
 fn sys_pipe(fds: &mut [i32; 2]) -> isize {
     unsafe { sc1(NR_PIPE, fds.as_mut_ptr() as usize) }
 }
@@ -1755,7 +1773,26 @@ impl Shell {
             s.set_var("IFS", " \t\n");
         }
         s.set_var("OPTIND", "1");
-        s.set_var("PWD", "/");
+        // Adopt the kernel cwd this process inherited.  A shell started by
+        // another shell (`sh -c`, a script, a nested `sh -i`) begins where the
+        // kernel says it is, so its logical path, `$PWD`, prompt `\w` and the
+        // relative operands it passes to tools all agree from the first
+        // command.  With no kernel cwd (an older parent, or a task that never
+        // called chdir) this stays `/`, the documented default.
+        let mut cwd_buf = [0u8; 512];
+        let kn = getcwd(&mut cwd_buf);
+        let inherited = if kn > 0 && (kn as usize) < cwd_buf.len() {
+            core::str::from_utf8(&cwd_buf[..kn as usize]).ok().map(|p| p.to_string())
+        } else {
+            None
+        };
+        if let Some(dir) = inherited {
+            if dir != "/" && sys_stat(&dir).map(|st| st.kind == 1).unwrap_or(false) {
+                s.cwd = dir;
+            }
+        }
+        let cwd = s.cwd.clone();
+        s.set_var("PWD", &cwd);
         if let Some(v) = s.var_mut("PWD") {
             v.exported = true;
         }
@@ -3324,7 +3361,15 @@ impl Shell {
         self.vars = s.vars;
         self.positional = s.positional;
         self.status = s.status;
+        // A subshell or command substitution runs in this process, so a `cd`
+        // inside it moved the kernel cwd too.  Restore the kernel to the saved
+        // logical directory, or the parent shell would keep resolving relative
+        // operands in the subshell's directory.
+        let moved = self.cwd != s.cwd;
         self.cwd = s.cwd;
+        if moved {
+            let _ = sys_chdir(&self.cwd);
+        }
         self.oldpwd = s.oldpwd;
         self.funcs = s.funcs;
         self.umask = s.umask;
@@ -5779,6 +5824,25 @@ impl Shell {
                 Flow::Normal
             }
             Builtin::Pwd => {
+                // POSIX `pwd` reports the logical directory (`$PWD`): that is
+                // what the user typed, including through symlinks.  The kernel
+                // cwd is tracked in parallel; if the two ever disagree (an
+                // external `chdir`, or a directory that vanished) say so on
+                // stderr rather than silently printing a path the shell is not
+                // actually working in.  There is no `-P` yet.
+                let mut buf = [0u8; 512];
+                let k = sys_getcwd(&mut buf);
+                if k > 0 && k as usize <= buf.len() {
+                    if let Ok(kcwd) = core::str::from_utf8(&buf[..k as usize]) {
+                        if kcwd != self.cwd {
+                            write_str(2, "sh: pwd: kernel cwd ");
+                            write_str(2, kcwd);
+                            write_str(2, " != logical ");
+                            write_str(2, &self.cwd);
+                            write_str(2, "\n");
+                        }
+                    }
+                }
                 write_str(1, &self.cwd);
                 write_str(1, "\n");
                 self.status = 0;
@@ -6157,6 +6221,19 @@ impl Shell {
         let new = self.resolve(target);
         match sys_stat(&new) {
             Some(st) if st.kind == 1 => {
+                // Move the kernel cwd as well as the logical one.  Every child
+                // this shell spawns inherits it, so a relative operand it
+                // passes to a tool resolves against the directory the user
+                // sees.  The logical path is still what `-`, `CDPATH`,
+                // `pushd`/`popd` and prompt `\w` use.
+                if !sys_chdir(&new) {
+                    // The kernel refused a directory the shell just stat'ed
+                    // (for example a concurrent unlink).  Report it and keep
+                    // the previous directory rather than claiming success.
+                    self.err(&format!("cd: {}: cannot change directory", target));
+                    self.status = 2;
+                    return 2;
+                }
                 self.oldpwd = self.cwd.clone();
                 self.cwd = new;
                 self.set_var("OLDPWD", &self.oldpwd.clone());

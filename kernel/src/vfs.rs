@@ -1491,6 +1491,64 @@ fn lookup_norm(norm: &[u8]) -> Result<u16, Error> {
 const MAX_SYMLINK_DEPTH: u32 = 40;
 const WORK_PATH: usize = PATH_MAX * 2;
 
+/// Absolute prefix for a relative path: the calling task's cwd as a canonical
+/// path, or `/` when the task has no cwd (a kernel thread, or a native task
+/// that never called `chdir`).  Returns `Err(NotFound)` when the recorded cwd
+/// no longer exists, matching the Linux layer's generation check: a recycled
+/// node slot must never alias a stale cwd.
+fn cwd_prefix(out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
+    let t = unsafe { crate::sched::current() };
+    if t.is_null() {
+        out[0] = b'/';
+        return Ok(1);
+    }
+    let idx = unsafe { (*t).cwd };
+    if idx == 0 {
+        out[0] = b'/';
+        return Ok(1);
+    }
+    if unsafe { !node_used(idx) || node_generation(idx) != Some((*t).cwd_gen) } {
+        return Err(Error::NotFound);
+    }
+    let n = path_string(idx, out);
+    if n == 0 {
+        out[0] = b'/';
+        return Ok(1);
+    }
+    // `path_string` stops at the end of `out`; a full buffer means the real
+    // path is longer than PATH_MAX, and resolving a truncated prefix would
+    // silently address the wrong directory.
+    if n >= out.len() {
+        return Err(Error::NameTooLong);
+    }
+    Ok(n)
+}
+
+/// Join a relative path onto the task's cwd.  Component normalisation is
+/// left to `resolve_walk`, which is symlink-aware; this only produces the
+/// absolute text and enforces the `WORK_PATH` bound, so an over-long
+/// result is `NameTooLong` and never a truncated path.
+fn join_cwd(path: &[u8], out: &mut [u8; WORK_PATH]) -> Result<usize, Error> {
+    let mut base = [0u8; PATH_MAX];
+    let blen = cwd_prefix(&mut base)?;
+    let mut pos = blen;
+    if pos == 0 || base[pos - 1] != b'/' {
+        if pos >= out.len() {
+            return Err(Error::NameTooLong);
+        }
+        out[..pos].copy_from_slice(&base[..pos]);
+        out[pos] = b'/';
+        pos += 1;
+    } else {
+        out[..pos].copy_from_slice(&base[..pos]);
+    }
+    if pos + path.len() > out.len() {
+        return Err(Error::NameTooLong);
+    }
+    out[pos..pos + path.len()].copy_from_slice(path);
+    Ok(pos + path.len())
+}
+
 fn parent_of_node(idx: u16) -> u16 {
     if idx == 0 {
         return 0;
@@ -1525,10 +1583,14 @@ fn readlink_node(idx: u16, out: &mut [u8; PATH_MAX]) -> Result<usize, Error> {
     crate::mount::read_link(n.mount_id, n.file_id, out)
 }
 
-/// Walk `path` (absolute) and either return the final node (`want_parent ==
-/// false`) or the directory that contains the final component plus its name
+/// Walk `path` and either return the final node (`want_parent == false`) or
+/// the directory that contains the final component plus its name
 /// (`want_parent == true`).  The final component is followed only when
 /// `follow_final` says so; intermediate symlinks are always followed.
+///
+/// A path starting with `/` is walked as-is.  A relative path is prefixed
+/// with the calling task's cwd, so `.`, `..` and bare names resolve the way
+/// every native tool expects; a task with no cwd starts at `/`.
 unsafe fn resolve_walk(
     path: &str,
     follow_final: bool,
@@ -1539,16 +1601,22 @@ unsafe fn resolve_walk(
     if bytes.is_empty() {
         return Err(Error::NotFound);
     }
-    if bytes[0] != b'/' {
-        return Err(Error::Invalid);
-    }
     if bytes.len() >= WORK_PATH {
         return Err(Error::NameTooLong);
     }
     let mut buf = [0u8; WORK_PATH];
     let mut next = [0u8; WORK_PATH];
-    buf[..bytes.len()].copy_from_slice(bytes);
-    let mut len = bytes.len();
+    let mut len;
+    if bytes[0] == b'/' {
+        buf[..bytes.len()].copy_from_slice(bytes);
+        len = bytes.len();
+    } else {
+        let n = join_cwd(bytes, &mut buf)?;
+        if n >= WORK_PATH {
+            return Err(Error::NameTooLong);
+        }
+        len = n;
+    }
     let mut pos = 0usize;
     let mut cur = 0u16;
     let mut depth = 0u32;

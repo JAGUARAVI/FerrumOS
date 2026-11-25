@@ -41,6 +41,10 @@ pub const SYS_NETCTL: usize = 102;
 pub const SYS_HOSTNAME: usize = 103;
 /// Extended native metadata; 104 remains reserved for networking.
 pub const SYS_STAT_META: usize = 105;
+/// Per-task working directory: `chdir(path, len)` and `getcwd(buf, len)`.
+/// 108-127 remain reserved.
+pub const SYS_CHDIR: usize = 106;
+pub const SYS_GETCWD: usize = 107;
 
 // errno values (negative returns)
 pub const EINVAL: isize = -1;
@@ -737,6 +741,20 @@ pub fn readlink(path: &[u8], out: &mut [u8]) -> isize {
             out.len(),
         )
     }
+}
+
+/// Change the calling process's working directory.  Relative operands resolve
+/// against the current cwd; the kernel records the directory node and its
+/// generation so a removed directory cannot alias a recycled slot.
+pub fn chdir(path: &[u8]) -> isize {
+    unsafe { syscall2(SYS_CHDIR, path.as_ptr() as usize, path.len()) }
+}
+
+/// Copy the canonical absolute cwd into `buf` and return its length.  A
+/// process with no cwd reports `/`.  Returns `ERANGE` (`-34`) when `buf` is
+/// too small for the path plus its NUL terminator.
+pub fn getcwd(buf: &mut [u8]) -> isize {
+    unsafe { syscall2(SYS_GETCWD, buf.as_mut_ptr() as usize, buf.len()) }
 }
 
 pub fn uname(buf: &mut [u8]) -> isize {
