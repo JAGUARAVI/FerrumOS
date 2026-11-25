@@ -11,7 +11,22 @@ use core::arch::asm;
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-pub const MAX_TASKS: usize = 128;
+/// Maximum live scheduler entries: one slot per Linux TID (a Firefox content
+/// process alone runs ~25 threads, and a real multi-process browser window
+/// holds well over a hundred), plus native and kernel tasks.
+///
+/// The old 128 was a hard ceiling that Firefox exhausted: with the about:blank
+/// window running, the UI + socket + RDD + forkserver process trees already
+/// held 124 slots, so the content process's next `clone(2)` returned ENOMEM
+/// (`linux: fork create_user_frame failed free=1600364 KiB`), Gecko then
+/// dereferenced the failed thread's null result and the content process died
+/// as a zombie — the multi-process page never painted.  Linux defaults
+/// `threads-max` to a RAM-derived value far above this; 320 covers the
+/// measured window plus headroom for several tabs while keeping the fixed
+/// scheduler arrays and the 64 KiB kernel-stack window (320 * 64 KiB = 20 MiB
+/// at `KSTACK_BASE`) small enough to stay out of the identity map and below
+/// `ALIAS_BASE`.
+pub const MAX_TASKS: usize = 320;
 
 // The descriptor table lives in its own file but is declared here so the
 // scheduler owns the task-side lifecycle helpers (`task_fdtable`,
