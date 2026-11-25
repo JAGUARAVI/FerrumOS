@@ -76,7 +76,8 @@ The user's explicit steering for this repository:
   `make test-dom`, `make test-drm`, `make test-wayland`,
   `make test-libwayland`, `make test-shell`, `make test-bash-plugins`,
   `make test-exec`, `make test-native-linux`, `make test-nativepty`,
-  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-ipv6`, `make test-ipv4-frag`,
+  `make test-nativeabi`, `make test-nativedyn`, `make test-fonts`, `make test-shelljobs`, `make test-shell-edit`, `make test-userland`, `make test-sdk`,
+  `make test-sdk-guest`, `make test-ipv6`, `make test-ipv4-frag`,
   `make test-audio`, `make test-pkg`, `make test-largefile`, `make test-dbus`,
   `make test-blitz`, `make test-blitz-host`, `make test-blitz-uefi`,
   `make test-desktop`, `make test-browser-tls`, `make test-browser-http2`, `make test-browser-native`,
@@ -334,6 +335,27 @@ The user's explicit steering for this repository:
   probes.  These use only the native ABI and are covered by the serial suite
   where listed; `make test-userland` drives the file tools and editor through
   real PTYs on BIOS and UEFI.
+- `tools/ferrum-sdk/` is the **native C/C++/Rust SDK M1**: `ferrum-cc`,
+  `ferrum-c++` and `ferrum-rustc` drive the host clang/rustc with a
+  freestanding flag set, the SDK `lib/ferrum.ld`/`ferrum-tls.ld` scripts,
+  `lib/crt0.S` and `libferrumc.a`/`libferrumcxx.a`, and emit the same static
+  native ET_EXEC at `0x10000400000` the in-tree userland uses (two PT_LOADs,
+  optional PT_TLS, no PT_INTERP/PT_DYNAMIC/NEEDED, no Linux syscall).  The
+  libc subset is syscall-backed (`write/read/open/close/lseek/stat`,
+  `mmap/munmap`, `malloc/free`, `printf/puts`, string/memory, ctype,
+  `clock_gettime`, `spawn/wait/kill`); the C++ runtime is `new/delete`,
+  `__cxa_atexit`/`__cxa_finalize`, guard stubs and pure-virtual reporting with
+  `-fno-exceptions -fno-rtti`; Rust uses the `x86_64-ferrum.json` target
+  (`panic=abort`, no red zone, large code model) and the `no_std`+`alloc`
+  `ferrum` crate.  `elfguard.py` rejects anything that is not static native
+  ET_EXEC and requires every `syscall` to live in the SDK stubs.  Gates:
+  `make sdk`, `make test-sdk` (host), `make test-sdk-guest` (BIOS+UEFI).
+  Non-claims: no full ISO C/C++, libc++/libstdc++, Rust `std`, exceptions,
+  RTTI, threads, dynamic linking, in-guest compiler, package-repo integration
+  or physical-hardware validation.  The SDK's TLS sample found and fixed a
+  kernel gap: `map_tls` left the thread-pointer page itself unmapped, which
+  broke `mov %fs:0`-style TLS access (clang large code model).  See
+  `docs/TOOLCHAIN.md`.
 - The kernel shell tokenizes quotes. Static/real **dash** and BusyBox `sh`
   now run pipelines, redirection and external commands through the Linux ABI:
   The Linux ABI has fork-like `clone`, `execve`, `wait4`, signals, epoll/

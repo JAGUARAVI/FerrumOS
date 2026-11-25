@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# FerrumOS SDK Rust compiler driver.  See ferrum-rustc.py.
+exec python3 "$(dirname "$0")/ferrum-rustc.py" "$@"

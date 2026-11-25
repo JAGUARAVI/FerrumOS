@@ -49,8 +49,16 @@ pub unsafe fn auxv_find(argc: usize, argv: *const *const u8, tag: u64) -> Option
 
 // A TLS canary in .tdata.  The linker emits a PT_TLS segment and resolves
 // @TPOFF against the block size; the kernel places the block so TP points at
-// its end (x86_64 variant II).  A wrong PT_TLS layout or a wrong FS.base
-// produces a visible mismatch, not a silent pass.
+// the TCB that follows it (x86_64 variant II).  A wrong PT_TLS layout or a
+// wrong FS.base produces a visible mismatch, not a silent pass.
+//
+// Two access shapes are tested because compilers emit both:
+//   * `fs:[sym@TPOFF]`              -- one instruction, no TCB access;
+//   * `mov %fs:0, %rcx; mov (%rcx,%rax)` -- reads the thread pointer from the
+//     first TCB word and adds a negative @TPOFF.  This shape only works when
+//     the TCB page is mapped and `%fs:0` holds TP; the SDK's clang large-code-
+//     model TLS sample found the kernel leaving that page unmapped, so the
+//     regression is checked here for the in-tree runtime too.
 core::arch::global_asm!(
     ".section .tdata,\"awT\",@progbits",
     ".global dyn_tls_canary",
@@ -65,14 +73,29 @@ core::arch::global_asm!(
     "mov rax, qword ptr fs:[dyn_tls_canary@TPOFF]",
     "ret",
     ".size dyn_tls_read, . - dyn_tls_read",
+    // TCB-indirect read: materialise TP from %fs:0 and add the negative
+    // offset, exactly like clang's large code model.
+    ".global dyn_tls_read_tcb",
+    ".type dyn_tls_read_tcb, @function",
+    "dyn_tls_read_tcb:",
+    "mov rcx, qword ptr fs:[0]",
+    "mov rax, rcx",
+    "lea rax, [rax + dyn_tls_canary@TPOFF]",
+    "mov rax, qword ptr [rax]",
+    "ret",
+    ".size dyn_tls_read_tcb, . - dyn_tls_read_tcb",
 );
 
 extern "C" {
     fn dyn_tls_read() -> u64;
+    fn dyn_tls_read_tcb() -> u64;
 }
 
 pub fn tls_ok() -> bool {
-    unsafe { dyn_tls_read() == 0x1122334455667788 }
+    unsafe {
+        dyn_tls_read() == 0x1122334455667788
+            && dyn_tls_read_tcb() == 0x1122334455667788
+    }
 }
 
 #[inline(never)]

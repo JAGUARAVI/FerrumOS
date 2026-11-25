@@ -128,6 +128,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
         test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
+        sdk test-sdk test-sdk-guest \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
         test-blitz test-blitz-host test-blitz-guest test-blitz-uefi test-browser-native test-browser-native-abi \
         test-virtio test-virtio-blk test-virtio-net test-abi-perf test-gtk test-firefox test-firefox-window test-firefox-window-page test-vulkan test-vulkan-compute \
@@ -386,6 +387,36 @@ run-uefi: $(UEFI_IMG)
 test: test-selftest test-bios test-uefi
 	@echo
 	@echo "all test suites passed"
+
+# ---- native C/C++/Rust SDK ------------------------------------------------
+# tools/ferrum-sdk/ builds a static native-ABI C/C++/Rust toolchain from the
+# host clang and rustc: crt0, a syscall-backed libc subset, a C++ runtime
+# subset and the `ferrum` Rust crate.  Every produced program is an ET_EXEC at
+# 0x10000400000 with no interpreter, no shared libraries and no Linux syscalls.
+SDK_DIR := tools/ferrum-sdk
+SDK_SRCS := $(wildcard $(SDK_DIR)/lib/src/*) $(wildcard $(SDK_DIR)/lib/include/*) \
+            $(wildcard $(SDK_DIR)/lib/include/*/*) $(SDK_DIR)/lib/crt0.S \
+            $(SDK_DIR)/lib/ferrum.ld $(SDK_DIR)/lib/ferrum-tls.ld \
+            $(wildcard $(SDK_DIR)/samples/*) $(wildcard $(SDK_DIR)/rust/ferrum/src/*) \
+            $(SDK_DIR)/rust/x86_64-ferrum.json $(SDK_DIR)/ferrum-cc.py \
+            $(SDK_DIR)/ferrum-rustc.py $(SDK_DIR)/elfguard.py \
+            $(SDK_DIR)/build-libs.sh $(SDK_DIR)/install.sh \
+            $(wildcard tests/sdk/*)
+
+# Host-only: build the sysroot and every sample, then check ELF shape, the
+# native syscall table and the absence of any Linux ABI surface.
+sdk: $(SDK_SRCS)
+	@echo "== build native SDK sysroot"
+	@set -eu; $(SDK_DIR)/install.sh
+
+test-sdk: sdk
+	@echo "== native SDK host gate (ELF/ABI, syscall table, no Linux surface)"
+	@set -eu; python3 tests/sdk/sdk_test.py --no-install
+
+# Guest: boot BIOS and UEFI, inject the samples into FFS2 and run them.
+test-sdk-guest: test-sdk $(BIOS_IMG) $(UEFI_IMG) $(HOSTFS_BIN)
+	@echo "== native SDK guest gate (BIOS + UEFI)"
+	@set -eu; python3 tests/sdk/sdk_guest.py --mode both
 
 test-selftest:
 	@echo "== harness selftest (mock guest, no QEMU)"
@@ -1283,6 +1314,9 @@ help:
 	@echo "  make test-shelljobs native sh -i job control on a PTY (BIOS+UEFI)"
 	@echo "  make test-shell-edit native sh -i line editor + persistent history (BIOS+UEFI)"
 	@echo "  make test-userland basic native tools + nano-like editor TUI (PTY, BIOS+UEFI)"
+	@echo "  make sdk           build the native C/C++/Rust SDK sysroot + samples"
+	@echo "  make test-sdk      host SDK gate: ELF/ABI, syscall table, no Linux surface"
+	@echo "  make test-sdk-guest run SDK samples on BIOS + UEFI (native syscalls)"
 	@echo "  make test-svcd     native service supervisor + svc CLI (BIOS+UEFI)"
 	@echo "  make test-dom      Boa DOM -> browser render + PNG"
 	@echo "  make test-wayland  minimal wl_shm/xdg compositor protocol test (BIOS)"

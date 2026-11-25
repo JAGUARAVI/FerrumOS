@@ -64,6 +64,7 @@ claim of Linux, Firefox, Wayland-desktop or GPU parity.
 | [SECURITY.md](SECURITY.md) | credentials and permissions, address-space protections, seccomp, CSPRNG, known gaps | `kernel/src/{cred,random,linux}.rs`, `tests/security/` |
 | [PERFORMANCE.md](PERFORMANCE.md) | measured native/Linux ABI, vDSO, batching, pipes, storage/network, methodology | `tests/perf/`, `tests/abi/`, `docs/measurements/` |
 | [ABI_PERFORMANCE.md](ABI_PERFORMANCE.md) | preserved A17/A13 native-vs-Linux ABI measurement history and raw before/after detail | `tests/abi/`, `tests/perf/` |
+| [TOOLCHAIN.md](TOOLCHAIN.md) | native C/C++/Rust SDK: crt0, linker script, libc/C++ runtime subset, Rust target + `ferrum` crate, ELF guard, limits | `tools/ferrum-sdk/`, `tests/sdk/`, `make test-sdk`, `make test-sdk-guest` |
 | [ROADMAP.md](ROADMAP.md) | verified gaps and next steps | this directory plus code |
 
 `README.md` at the repository root is the short project overview. `AGENTS.md`

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# FerrumOS SDK C++ compiler driver.  See ferrum-cc.py (the implementation).
+# --cxx selects the C++ language and runtime; the flag is consumed by the
+# driver and never reaches clang.
+exec python3 "$(dirname "$0")/ferrum-cc.py" --cxx "$@"
