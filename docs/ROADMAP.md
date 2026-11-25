@@ -11,13 +11,15 @@ At the tree used for this consolidation:
 - BIOS and UEFI boot from the same 512 MiB hybrid image; the serial suite runs
   36 cases per firmware (`make test`).
 - Kernel base `0x01000000`, 64 MiB image+stack bound, `__kernel_end`
-  `0x2078000` and `__stack_top` `0x20f8000` (13,716,064-byte kernel binary).
+  `0x208f000` and `__stack_top` `0x210f000` (13,810,696-byte kernel binary;
+  re-measure after each merge).
 - Four-CPU SMP bring-up with per-CPU state and a global run queue; ring-3
   tasks are BSP-pinned (`make test-smp`).
-- Native ABI numbers 0..101 (66 retired, 93/95-96 reserved), with vDSO v3,
+- Native ABI numbers 0..103 (66 retired, 93/95-96 reserved), with vDSO v3,
   batched I/O, registered poll sets, COW fork, native threads/join/detach,
-  native futex, `mprotect` guard pages and the auth block 98-101 (`cred`,
-  `session`, `audit`, `peercred`).  Native `Principal`/`ProcessCred`/
+  native futex, `mprotect` guard pages, the auth block 98-101 (`cred`,
+  `session`, `audit`, `peercred`) and network control 102 (`netctl`
+  GET/DHCP/SET) / 103 (`hostname` GET/SET).  Native `Principal`/`ProcessCred`/
   `ThreadCred`/`Authority`, sessions and a bounded audit ring are live; Linux
   and native exec apply setuid/setgid with real `AT_SECURE`; the `/disk/etc`
   Argon2id shadow seed backs `login`/`su`/`passwd` (`make test-auth`).  This is
@@ -30,14 +32,20 @@ At the tree used for this consolidation:
   persistent snapshots, xattrs/ACLs and a 300 MiB file test.
 - ATA (bus-master DMA with PIO fallback), AHCI, NVMe and virtio-blk storage; FAT32 on the ESP and scratch
   volumes; MBR/GPT including backup-header recovery; 512-byte and 4Kn sectors.
-- e1000 and virtio-net, IPv4 client/server with bounded UDP/ICMP
-  fragmentation/reassembly, DHCP/DNS/NTP, IPv6 loopback and
-  link-local/NDP/SLAAC paths (see [NETWORKING.md](NETWORKING.md) for the exact
-  external-IPv6 claim).
+- e1000/e1000e/virtio-net/RTL8139, IPv4 client/server with bounded
+  UDP/ICMP fragmentation/reassembly, boot DHCP, native 102/103, the Settings
+  CLI/store, DNS/NTP and IPv6 loopback/link-local/NDP/SLAAC paths (see
+  [NETWORKING.md](NETWORKING.md) for the exact external-IPv6 claim).
+  e1000e has one shared MSI-X notification vector and IPv4 TCP/UDP checksum
+  offload with polled/software fallback; no per-queue/TSO/RSS/VLAN/IPv6
+  offload.  AR9271 USB WiFi is a hardware-blocked M0 scaffold, not an
+  interface.
 - xHCI HID/hubs/3.x/BOT storage, HDA playback with a bounded mixer, virtio-gpu
   KMS and a Vulkan probe.
-- Native desktop and minimal Wayland compositor, in-tree native browser with
-  TLS/HTTP2, Firefox `--version`, GTK3/GTK4 windows.
+- Native desktop and minimal Wayland compositor, opt-in master/stack tiling
+  M1, in-tree native browser with TLS/HTTP2, a real non-headless Firefox
+  toplevel with a local three-colour page, GTK3/GTK4 windows; the native
+  Settings GUI is a separate pending branch.
 - Security: DAC/credentials, ACL-aware VFS checks, capabilities, seccomp
   strict/filter, ChaCha20 CSPRNG, W^X user images, SMEP/SMAP and Linux ASLR
   M1 (bounded stack/mmap/PIE/ld.so randomization). No KPTI, native ASLR/KASLR,
@@ -60,12 +68,13 @@ validation.
 ## P1 — Firefox and Zen
 
 - Firefox 160.0.1 `firefox-bin --version` runs on the tested BIOS +
-  virtio-blk + FFS2 and BIOS + ATA paths; a real page, a window and guest
-  NSS-open are still blockers. ATA bus-master DMA removed the old PIO stall;
-  the latest page command timed out in FFS2 commit/refcount metadata work.
-  `gfxtest` returned EOPNOTSUPP in earlier traces; the latest trace produced
-  none, but the failure is not proven fixed. The wrapper launcher and
-  content-process startup are separate failures.
+  virtio-blk + FFS2 and BIOS + ATA paths.  A real non-headless Wayland
+  `xdg_toplevel` and a local three-colour page inside that window are proven
+  under QEMU TCG; the default stage remains `about:blank`.  A network/HTTP
+  page, guest NSS-open, input/IME, content-sandbox level and GPU process are
+  still blockers.  ATA bus-master DMA removed the old PIO stall.  `gfxtest`
+  returned EOPNOTSUPP in earlier traces; the latest trace produced none, but
+  the failure is not proven fixed.
 - Missing stack: a working guest NSS SQL open, `gfxtest`/gdk-pixbuf, larger
   libxul arenas, full `MAP_SHARED`/page-cache behavior, GTK/WebKit paths,
   X11 or a complete Wayland toolkit surface, GPU/EGL, and audio.
@@ -151,10 +160,10 @@ prototypes and recommended this order:
 - logind/session management and a usable multi-user desktop.
 
 - Hyprland audit: full Hyprland/Aquamarine is blocked on GBM/EGL/GLES,
-  DRM master/auth/atomic/planes/vblank, libinput/udev/seatd/logind and
-  Xwayland.  The credible next step is a Hyprland-class tiling M1 on the
-  existing wl_shm/xdg-shell compositor (dwindle/master, workspaces, keybinds,
-  QMP pixels); it is not Hyprland parity.  See ledger T18.
+  DRM atomic/planes/vblank, libinput/udev/seatd/logind and Xwayland.  The
+  bounded Hyprland-class tiling M1 is landed (master/stack, four workspaces,
+  gaps/borders, keybinds, QMP pixels); it is not Hyprland parity.  The native
+  Settings GUI is the next desktop slice.  See ledger T34.
 
 ## P5 — networking
 
@@ -166,9 +175,12 @@ prototypes and recommended this order:
   congestion control and a complete TCP state machine remain open.
 - Netlink: read-only route dumps; no configuration, wireless or link-state
   events.
-- WiFi, VLANs and multiple NIC failover are absent.
-- Socket scale: fixed 16 server sockets, backlog 4, polled e1000; no
-  `SO_REUSEPORT` groups.
+- AR9271/ath9k_htc is a hardware-blocked M0 (USB/firmware/HTC/WMI, no scan,
+  association, WPA2 key install or netdev registration).  VLAN/multi-NIC are
+  pending; a single e1000e MSI-X notification vector and IPv4 checksum offload
+  are present.  No physical-NIC/IOMMU/offload-parity claim.
+- Socket scale: fixed 16 server sockets, backlog 4, polled `netd` plus the
+  optional one-vector MSI-X notification; no `SO_REUSEPORT` groups.
 
 ## P6 — kernel and hardware
 
@@ -188,8 +200,10 @@ prototypes and recommended this order:
   exist (`/disk/etc`, `make test-auth`); the console still starts as root and
   `/etc` is not a bind mount.
 - Service supervision exists (`svcd`/`svc`) but is not systemd/PID 1.
-- Package management is a local `.fpkg` format; remote repositories,
-  signatures and dependency solving are absent.
+- Package management is a local `.fpkg` v1 format with a deterministic host
+  builder, v2 metadata sidecars and a canonical unsigned `index.json`; guest
+  index/sidecar consumption, remote repositories, signatures, version
+  constraints and dependency solving are absent.
 - cgroups/resource control, per-user process limits and OOM policy.
 - Browser/JS/shell sandboxing and resource limits.
 - Installer, update path, recovery environment and a stable on-disk ABI.
