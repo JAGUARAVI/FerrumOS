@@ -465,7 +465,8 @@ The user's explicit steering for this repository:
   fallback always available) and advanced TX descriptors for IPv4 TCP/UDP
   checksum insertion, with RX checksum verdicts and software fallback when
   the descriptor status is unknown. No per-queue vectors, steering,
-  coalescing, TSO/LRO/RSS, VLAN or IPv6 checksum offload; QEMU models only.
+  coalescing, TSO/LRO/RSS, hardware VLAN offload or IPv6 checksum
+  offload; QEMU models only.
 - e1000 is polled. `netd` applies `/disk/etc/ferrum/settings.conf` and runs
   one bounded 3000 ms DHCP attempt when carrier is up (never in IRQ/poll
   context); QEMU user-net leases the same `10.0.2.15/24`, gateway
@@ -488,8 +489,12 @@ The user's explicit steering for this repository:
   loopback, link-local, NDP and SLAAC paths plus Linux
   `AF_INET6`, with a bounded external QEMU-slirp TCP path tested when the host
   has a global address; DHCPv6, MLD, AAAA DNS and a general Internet-scale
-  IPv6 claim remain absent. VLANs are not implemented yet; `netd` reports
-  two-sample link state. See `docs/NETWORKING.md`.
+  IPv6 claim remain absent. The bounded two-NIC table plus software 802.1Q
+  VLANs (`kernel/src/netif.rs`, max 8 VLANs) provides per-interface
+  DHCP/ARP/NDP/routing and `net ifaces/show/route` + `vlan add/del/list`;
+  there is no bridging, bonding, QinQ, hardware VLAN filtering/offload or
+  physical-NIC validation. `netd` reports two-sample link state. See
+  `docs/NETWORKING.md`.
 - `kernel/src/wifi.rs`/`usb_wifi.rs` are the AR9271/ath9k_htc **M0** scaffold:
   USB claim, firmware download through a VFS-staged blob, HTC service/WMI
   version handshake and a `wifi` shell command. The 51,008-byte

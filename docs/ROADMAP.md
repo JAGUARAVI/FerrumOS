@@ -38,8 +38,8 @@ At the tree used for this consolidation:
   CLI/store, DNS/NTP and IPv6 loopback/link-local/NDP/SLAAC paths (see
   [NETWORKING.md](NETWORKING.md) for the exact external-IPv6 claim).
   e1000e has one shared MSI-X notification vector and IPv4 TCP/UDP checksum
-  offload with polled/software fallback; no per-queue/TSO/RSS/VLAN/IPv6
-  offload.  AR9271 USB WiFi is a hardware-blocked M0 scaffold, not an
+  offload with polled/software fallback; no per-queue/TSO/RSS/hardware
+  VLAN offload/IPv6 offload.  AR9271 USB WiFi is a hardware-blocked M0 scaffold, not an
   interface.
 - xHCI HID/hubs/3.x/BOT storage, HDA playback with a bounded mixer, virtio-gpu
   KMS and a Vulkan probe.
