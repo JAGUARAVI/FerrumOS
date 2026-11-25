@@ -61,6 +61,7 @@ TARGETS = [
     ("usb", "test-usb", True, 1800, "xHCI HID/root ports"),
     ("usb-hub", "test-usb-hub", False, 1800, "USB 2.0 hub HID"),
     ("usb-storage", "test-usb-storage", False, 1800, "USB BOT storage"),
+    ("wifi", "test-wifi", True, 1800, "AR9271 M0 host + no-device boot"),
     ("shell", "test-shell", True, 1800, "native shell/pipelines"),
     ("shell-edit", "test-shell-edit", True, 1800, "line editor/history"),
     ("bash", "test-bash-plugins", True, 1800, "dash/BusyBox through Linux ABI"),

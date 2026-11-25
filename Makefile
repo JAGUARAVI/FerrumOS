@@ -125,7 +125,7 @@ UEFI_SRCS   := boot/uefi/loader.c boot/uefi/efi.h boot/uefi/bootinfo.h \
 .PHONY: all image userland initrd kernel uefi bios esp run run-uefi hostfs \
         test test-bios test-uefi test-selftest test-fs test-fs-ahci test-4kn test-ffs2 test-ffs2-rw test-ffs2-snap test-ffs2-perf test-largefile ffs2-tools ffs2-image ffs2-inspect test-net test-net-e1000e test-net-msix test-net-rtl8139 test-net-link test-net-vlan test-ipv6 test-linux test-aslr test-settings test-vfs-tools \
         test-evdev test-threads test-gui test-gui-uefi test-browser test-browser-tls test-browser-http2 test-browser-img test-usb \
-        test-usb-storage test-usb-hub test-usb3 test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
+        test-usb-storage test-usb-hub test-usb3 test-wifi test-net-sockets test-tcp-server test-tcp-m4 test-irq test-smp test-shell test-shelljobs test-svcd test-shell-edit test-userland test-nativejs test-dom test-security test-auth test-pkg test-pkg-host gui screenshot verify check-docs clean distclean help \
         test-ipv4-frag \
         test-ptyjob test-dash-job test-nativepty test-exec test-native-linux test-bash-plugins test-zsh-module \
         bench-pipe test-pipe test-drm test-gpu test-nativeapi test-nativeabi test-nativedyn test-nativefork test-wayland test-libwayland test-wayland-native test-wayland-tiling test-wayland-clipboard test-desktop test-settings-gui test-audio \
@@ -988,6 +988,18 @@ test-usb3: $(BIOS_IMG)
 	@set -eu; python3 tests/usb/usb3_test.py \
 	    --image $(BIOS_IMG) --log $(BUILD)/usb3.log
 
+# AR9271/ath9k_htc M0: host parser/firmware checks plus the no-device boot
+# cases.  QEMU has no WiFi model; this is not a hardware-association test.
+test-wifi: $(BIOS_IMG) $(UEFI_IMG)
+	@echo "== AR9271 WiFi M0 parser/firmware + no-device boot (BIOS+UEFI, TCG)"
+	@set -eu; tests/wifi/run.sh
+	@set -eu; QEMU_SLOTS=1 python3 tools/test_qemu.py --mode bios \
+	    --image $(BIOS_IMG) --commands tests/wifi/wifi_boot_cases.txt \
+	    --log $(BUILD)/wifi-boot-bios.log
+	@set -eu; QEMU_SLOTS=1 python3 tools/test_qemu.py --mode uefi \
+	    --image $(UEFI_IMG) --commands tests/wifi/wifi_boot_cases.txt \
+	    --log $(BUILD)/wifi-boot-uefi.log
+
 test-fs: $(BIOS_IMG) hostfs ffs2-tools
 	@echo "== native symlink + hard-link test (memfs/FFS2)"
 	@set -eu; python3 tests/fs/links_test.py
@@ -1262,6 +1274,7 @@ help:
 	@echo "  make test-usb-storage xHCI BOT mass storage: FAT32/GPT/4Kn/2.25TiB"
 	@echo "  make test-usb-hub  xHCI hub topology, HID/storage behind hubs, hotplug"
 	@echo "  make test-usb3     xHCI USB 3.x SuperSpeed descriptors, port state and BOT"
+	@echo "  make test-wifi      AR9271 M0 parser/firmware + no-device boot (BIOS+UEFI)"
 	@echo "  make test-net-sockets Linux AF_INET TCP poll/select"
 	@echo "  make test-tcp-server AF_INET listen/accept/UDP bind + hostfwd"
 	@echo "  make test-tcp-m4   RFC 7323 window scaling + TIME_WAIT 2MSL"
