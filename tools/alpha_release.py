@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -57,6 +58,10 @@ KERNEL_BIN = os.path.join(BUILD, "kernel.bin")
 EFI_FAT = os.path.join(BUILD, "efi-fat.img")
 MKDISK = os.path.join(ROOT, "tools", "mkdisk.py")
 FIX_LAYOUT = os.path.join(ROOT, "tests", "net", "fix_layout.py")
+ALPHA_REPO = os.path.join(BUILD, "alpha-repo")
+MKPKG = os.path.join(ROOT, "tools", "mkpkg.py")
+MKPKGINDEX = os.path.join(ROOT, "tools", "mkpkgindex.py")
+WL_CLIENT_NATIVE = os.path.join(BUILD, "diskbin", "wlclient-native")
 
 
 def log(msg: str) -> None:
@@ -227,6 +232,99 @@ def build_firefox(dry_run: bool) -> str:
     return out
 
 
+def build_alpha_repo(dry_run: bool) -> str:
+    """Build the optional Wayland/desktop `.fpkg` repository.
+
+    The package payloads are the same native binaries the desktop test image
+    uses.  The v2 index is unsigned (no signing implementation exists); the
+    tarball is integrity metadata, not an authenticity or remote-repo claim.
+    """
+    for p, why in (
+        (MKPKG, "packaging tools"),
+        (MKPKGINDEX, "packaging tools"),
+        (WAYLAND_NATIVE, "run make build/diskbin/wayland-native"),
+        (WL_CLIENT_NATIVE, "run make build/diskbin/wlclient-native"),
+        (FERRIUM_DESKTOP, "run make build/diskbin/ferrum-desktop"),
+    ):
+        require_file(p, why)
+    if dry_run:
+        log(f"would build the unsigned .fpkg repository in {ALPHA_REPO}")
+        return ALPHA_REPO
+
+    shutil.rmtree(ALPHA_REPO, ignore_errors=True)
+    stage_w = os.path.join(ALPHA_REPO, "stage-wayland", "bin")
+    stage_d = os.path.join(ALPHA_REPO, "stage-desktop", "bin")
+    os.makedirs(stage_w, exist_ok=True)
+    os.makedirs(stage_d, exist_ok=True)
+    shutil.copy2(WAYLAND_NATIVE, os.path.join(stage_w, "wayland-native"))
+    shutil.copy2(WL_CLIENT_NATIVE, os.path.join(stage_w, "wlclient-native"))
+    shutil.copy2(FERRIUM_DESKTOP, os.path.join(stage_d, "ferrum-desktop"))
+    for d in (stage_w, stage_d):
+        for name in os.listdir(d):
+            os.chmod(os.path.join(d, name), 0o755)
+
+    epoch = 1764547200
+    manifests = {
+        "wayland": {
+            "name": "ferrum-wayland",
+            "version": "0.1.0",
+            "description": "Native wl_shm/xdg-shell compositor and client",
+            "license": "MIT",
+            "maintainer": "FerrumOS authors",
+            "provides": ["ferrum-wayland", "wayland"],
+            "source_date_epoch": epoch,
+        },
+        "desktop": {
+            "name": "ferrum-desktop",
+            "version": "0.1.0",
+            "description": "Ferrum Nocturne native desktop shell",
+            "license": "MIT",
+            "maintainer": "FerrumOS authors",
+            "depends": ["ferrum-wayland"],
+            "provides": ["ferrum-desktop"],
+            "source_date_epoch": epoch,
+        },
+    }
+    for stem, doc in manifests.items():
+        with open(os.path.join(ALPHA_REPO, stem + ".json"), "w") as f:
+            json.dump(doc, f, indent=1, sort_keys=True)
+            f.write("\n")
+
+    run([sys.executable, MKPKG,
+         "--root", os.path.join(ALPHA_REPO, "stage-wayland"),
+         "--manifest", os.path.join(ALPHA_REPO, "wayland.json"),
+         "--out", os.path.join(ALPHA_REPO, "ferrum-wayland-0.1.0-x86_64.fpkg")])
+    run([sys.executable, MKPKG,
+         "--root", os.path.join(ALPHA_REPO, "stage-desktop"),
+         "--manifest", os.path.join(ALPHA_REPO, "desktop.json"),
+         "--out", os.path.join(ALPHA_REPO, "ferrum-desktop-0.1.0-x86_64.fpkg")])
+    run([sys.executable, MKPKGINDEX,
+         "--dir", ALPHA_REPO,
+         "--repo-name", "ferrum-alpha",
+         "--channel", "alpha",
+         "--base", "ferrum-0.1.0-alpha.1",
+         "--generated", "2026-11-25T00:00:00Z",
+         "--strict", "--require-canonical"])
+
+    shutil.rmtree(os.path.join(ALPHA_REPO, "stage-wayland"), ignore_errors=True)
+    shutil.rmtree(os.path.join(ALPHA_REPO, "stage-desktop"), ignore_errors=True)
+    for stem in manifests:
+        try:
+            os.unlink(os.path.join(ALPHA_REPO, stem + ".json"))
+        except OSError:
+            pass
+    names = sorted(
+        n for n in os.listdir(ALPHA_REPO)
+        if n.endswith((".fpkg", ".meta.json")) or n == "index.json"
+    )
+    rows = [f"{sha256_file(os.path.join(ALPHA_REPO, n))}  {n}" for n in names]
+    with open(os.path.join(ALPHA_REPO, "SHA256SUMS"), "w") as f:
+        f.write("\n".join(rows) + "\n")
+    log(f"alpha package repo: {len(names)} files, "
+        f"{human_size(os.path.getsize(os.path.join(ALPHA_REPO, 'index.json')))} index")
+    return ALPHA_REPO
+
+
 def write_tar_xz(dst: str, entries: list[tuple[str, str]], dry_run: bool) -> None:
     """entries: (host_path_or_dir, arcname).  Deterministic metadata."""
     if dry_run:
@@ -377,6 +475,7 @@ def main() -> int:
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--skip-desktop", action="store_true")
     ap.add_argument("--skip-firefox", action="store_true")
+    ap.add_argument("--skip-packages", action="store_true")
     ap.add_argument("--skip-host-tools", action="store_true")
     ap.add_argument("--packages", default=None,
                     help="directory of .fpkg files plus index.json")
@@ -432,8 +531,14 @@ def main() -> int:
         pdir = os.path.abspath(a.packages)
         if not os.path.isdir(pdir):
             die(f"packages directory missing: {pdir}")
+    elif not a.skip_packages:
+        pdir = build_alpha_repo(a.dry_run)
+    else:
+        pdir = None
+    if pdir:
         pkg_dst = os.path.join(dist, "ferrum-0.1.0-alpha.1-packages.tar.xz")
-        write_tar_xz(pkg_dst, [(pdir, "packages")], a.dry_run)
+        write_tar_xz(pkg_dst, [(pdir, "ferrum-0.1.0-alpha.1-packages")],
+                     a.dry_run)
         assets.append(("ferrum-0.1.0-alpha.1-packages.tar.xz",
                        "optional .fpkg packages and index"))
 
