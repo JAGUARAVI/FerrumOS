@@ -443,7 +443,8 @@ The native desktop is an ordinary Wayland client of the in-tree compositor;
 it does not touch DRM or the kernel framebuffer. The legacy GUI draws into
 the firmware framebuffer through `SYS_FB_MAP`. `make test-desktop` runs the
 compositor on q35 with virtio-gpu and asserts pixel output,
-focus/raise/drag/resize and maximise through QMP screenshots.
+focus/raise/drag/configure-snap resize and maximise through QMP screenshots;
+interactive edge-drag resize is not implemented.
 `make test-gui`/`test-gui-uefi` cover the legacy framebuffer desktop;
 `make test-wayland-native` covers the compositor with native and libwayland
 clients.

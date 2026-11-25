@@ -421,8 +421,9 @@ The compositor owns a small policy layer; no private protocol was added.
 * **Damage**: commits accumulate screen-space damage; the poll loop composites
   and presents once per iteration, limited to the damage union. New maps,
   unmap transitions, popup placement and complex moves use a full redraw.
-  There is no vsync or frame pacing; frame callbacks are delivered after
-  composite.
+  There is no vsync or frame pacing. Frame callbacks and `wl_buffer.release`
+  are currently emitted on commit before the once-per-poll composition; correct
+  after-composite ordering and flip completion are the next frame-pacing work.
 
 ### Opt-in tiling M1
 

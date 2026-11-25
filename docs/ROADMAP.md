@@ -177,6 +177,12 @@ prototypes and recommended this order:
 
 ## P4 — desktop and Wayland
 
+- Desktop M-D0: move frame callbacks and `wl_buffer.release` after the
+  once-per-poll composition; the current commit-time emission risks buffer
+  reuse and contradicts the frame-pacing docs. Then M-D1: `xdg-activation-v1`,
+  `idle-inhibit-v1` and `wp_primary_selection_v1`; then layer-shell (fix
+  windows covering the panel) and frame pacing/flip completion. Defer
+  multi-output, GBM/EGL/GLES, IME, accessibility, portals and X11.
 - X11/XWayland, GBM/EGL/GLES, dmabuf and explicit sync.
 - Full xdg-shell coverage: subsurfaces/popups are present only in the bounded
   compositor; layer-shell, xdg-decoration, fractional scale and multi-output
