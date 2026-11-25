@@ -458,6 +458,11 @@ The user's explicit steering for this repository:
 - `virtio-blk`/`virtio-net` are modern virtio 1.0 PCI drivers on a
   shared transport; e1000 remains the preferred NIC when present. See
   `docs/DRIVERS.md`, `docs/NETWORKING.md` and `make test-virtio`.
+- e1000/e1000e support one shared MSI-X notification vector (e1000e; polled
+  fallback always available) and advanced TX descriptors for IPv4 TCP/UDP
+  checksum insertion, with RX checksum verdicts and software fallback when
+  the descriptor status is unknown. No per-queue vectors, steering,
+  coalescing, TSO/LRO/RSS, VLAN or IPv6 checksum offload; QEMU models only.
 - e1000 is polled. `netd` applies `/disk/etc/ferrum/settings.conf` and runs
   one bounded 3000 ms DHCP attempt when carrier is up (never in IRQ/poll
   context); QEMU user-net leases the same `10.0.2.15/24`, gateway
