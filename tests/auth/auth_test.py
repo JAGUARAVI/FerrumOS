@@ -53,6 +53,7 @@ REQUIRED = [
     ("AUTHPTY-OK HOSTNAME", "hostname command and prompt agree"),
     ("AUTHPTY-OK LINUX-SETID-EXEC", "Linux AT_SECURE/setuid and nnp suppression"),
     ("AUTHPTY-OK DASH-PROFILE-PROMPT", "dash expands /etc/profile PS1"),
+    ("AUTHPTY-OK BUSYBOX-PROFILE-PROMPT", "BusyBox ash expands /etc/profile PS1"),
     ("AUTHPTY-OK PASSWD", "passwd verified old hash and updated shadow"),
     ("AUTHPTY-OK SU-ROOT", "setuid su authenticated and reached uid 0"),
     ("AUTHPTY-RESULT PASS", "probe summary"),
@@ -78,10 +79,14 @@ def host_components(work: str) -> list[tuple[str, str]]:
     os.chmod(exe, 0o4755)
     # hostfs edits the raw FFS2 partition, whose root is guest `/disk`, and
     # preserves host permission bits (this is how 04755 reaches the image).
+    busybox = shutil.which("busybox") or "/bin/busybox"
+    if not os.path.exists(busybox):
+        raise RuntimeError("BusyBox is required for the ash prompt leg")
     return [
         (dash, "/bin/dash"),
         (ld_so, "/lib64/ld-linux-x86-64.so.2"),
         (libc, "/lib/libc.so.6"),
+        (busybox, "/bin/busybox"),
         (exe, "/bin/credexec"),
     ]
 

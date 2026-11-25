@@ -104,6 +104,40 @@ fn send_bytes(master: usize, s: &[u8]) {
     }
 }
 
+/// Spawn a Linux shell on a fresh PTY and require an authenticated prompt.
+/// The child is never waited on synchronously: a misbehaving interactive
+/// shell must not wedge the rest of the auth matrix.
+fn linux_prompt(
+    path: &[u8],
+    argv: &[ExecString],
+    envp: &[ExecString],
+    needle: &[u8],
+) -> bool {
+    let Some((master, slave)) = open_pty() else {
+        return false;
+    };
+    let pid = spawn_linux(
+        path,
+        argv,
+        envp,
+        slave as i32,
+        slave as i32,
+        slave as i32,
+    );
+    let _ = close(slave);
+    if pid <= 0 {
+        let _ = close(master);
+        return false;
+    }
+    let hit = wait_contains(master, 0, needle, 90000)
+        && !contains_from(0, b"evil@");
+    send_bytes(master, b"exit\n");
+    sleep(200);
+    let _ = kill(pid as u32, 9);
+    let _ = close(master);
+    hit
+}
+
 fn marker(name: &str, ok: bool) -> bool {
     if ok {
         write_all(1, b"AUTHPTY-OK ");
@@ -251,7 +285,7 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
             let ng = group_gids(account.name(), account.gid, &mut groups);
             if switch_to_uid(&account, &groups[..ng]) != 0 {
                 false
-            } else if let Some((m2, s2)) = open_pty() {
+            } else {
                 let argv = [
                     ExecString {
                         ptr: b"dash".as_ptr() as usize,
@@ -270,33 +304,32 @@ pub extern "C" fn user_main(_argc: usize, _argv: *const *const u8) -> i32 {
                     ExecString { ptr: b"HOME=/home/ferrum".as_ptr() as usize, len: 17 },
                     ExecString { ptr: b"TERM=dumb".as_ptr() as usize, len: 9 },
                 ];
-                let pid = spawn_linux(
-                    b"/disk/bin/dash",
-                    &argv,
-                    &envp,
-                    s2 as i32,
-                    s2 as i32,
-                    s2 as i32,
-                );
-                let _ = close(s2);
-                let hit = pid > 0
-                    && wait_contains(m2, 0, b"ferrum@ferrum:", 90000)
-                    && !contains_from(0, b"evil@");
-                send_bytes(m2, b"exit\n");
-                sleep(200);
-                // Do not block in the native `wait` on a Linux child here: a
-                // stalled interactive dash must not wedge the rest of the
-                // auth matrix (passwd/su still run on the login PTY).
-                let _ = kill(pid as u32, 9);
-                let _ = close(m2);
-                hit
-            } else {
-                false
+                linux_prompt(b"/disk/bin/dash", &argv, &envp, b"ferrum@ferrum:")
             }
         }
         None => false,
     };
     all &= marker("DASH-PROFILE-PROMPT", dash_ok);
+
+    // BusyBox ash reads the same ENV profile.  It is a static Linux ABI
+    // binary injected as /bin/busybox.
+    let bb_ok = {
+        let argv = [
+            ExecString { ptr: b"busybox".as_ptr() as usize, len: 7 },
+            ExecString { ptr: b"ash".as_ptr() as usize, len: 3 },
+            ExecString { ptr: b"-i".as_ptr() as usize, len: 2 },
+        ];
+        let envp = [
+            ExecString { ptr: b"ENV=/etc/profile".as_ptr() as usize, len: 16 },
+            ExecString { ptr: b"USER=evil".as_ptr() as usize, len: 9 },
+            ExecString { ptr: b"HOSTNAME=evil".as_ptr() as usize, len: 13 },
+            ExecString { ptr: b"PATH=/bin:/disk/bin".as_ptr() as usize, len: 19 },
+            ExecString { ptr: b"HOME=/home/ferrum".as_ptr() as usize, len: 17 },
+            ExecString { ptr: b"TERM=dumb".as_ptr() as usize, len: 9 },
+        ];
+        linux_prompt(b"/disk/bin/busybox", &argv, &envp, b"ferrum@ferrum:")
+    };
+    all &= marker("BUSYBOX-PROFILE-PROMPT", bb_ok);
 
     // passwd: old check + Argon2id update through the setuid image.
     from = tlen();
