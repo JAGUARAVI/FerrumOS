@@ -705,8 +705,9 @@ survives.
   not COW'd.
 * **No NUMA, memory hotplug, memory cgroups, per-mount limits, quotas or
   `posix_fadvise` policy beyond the advices above.**
-* **Fixed 32 MiB cache and 256 KiB readahead cap.**  The cache is not sized
-  from RAM; readahead is synchronous with no block-layer async completion.
+* **Runtime-sized 32–128 MiB cache and 256 KiB readahead cap.**  The cache is
+  sized from usable RAM (see the table above); readahead is synchronous with no
+  block-layer async completion.
 * **Eager ELF loader.**  Executables are capped at 8 MiB, read into a heap
   `Vec`, and copied per `PT_LOAD`; only a second exec benefits from the cache.
 * **Native tasks have no demand paging or COW fork.**  Native image/mmap is

@@ -1,12 +1,12 @@
 # FerrumFS2 on-disk format (version 2, host write increment)
 
-**Status: host-only, implemented and crash-tested.** This document is the
-byte-level contract for the format implemented by `ffs2/core`, `mkfs.ffs2`,
-`ffs2-read`, `fsck.ffs2` and the host write path in `ffs2-writer`. The
-allocation, COW transaction, refcount, directory mutation and deterministic
-crash-replay layer is described in `WRITE.md`. There is still **no kernel
-mount, no VFS glue and no block-layer integration**; all write evidence is
-host-only. The format fields and deterministic mkfs fixture are unchanged from
+**Status: host format core plus kernel read-write M1.** This document is the
+byte-level contract for `ffs2/core`, `mkfs.ffs2`, `ffs2-read`, `fsck.ffs2`, the
+host write path in `ffs2-writer`, and the kernel `kernel/src/ffs2_rw/` port
+(see `docs/FILESYSTEM.md`). The allocation, COW transaction, refcount,
+directory mutation and deterministic crash-replay layer is described in
+`WRITE.md`. Kernel fsck repair remains absent; the on-disk fields are the same
+as the host format. The format fields and deterministic mkfs fixture are unchanged from
 the first increment; the only semantic extension is that a writer may list
 unreachable blocks in the low metadata area (8..15) as free, as described in
 section 9.

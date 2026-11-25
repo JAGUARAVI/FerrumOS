@@ -6,8 +6,9 @@ superblock commit ring and deterministic crash replay. The kernel read-write
 M1 (`kernel/src/ffs2_rw/`, `docs/FILESYSTEM.md`) ports the minimum correct
 subset of this policy over the A14 block layer: write/truncate/create/mkdir/
 rename/unlink/rmdir with the same three durability epochs and free/refcount fixed
-point. Snapshots, permissions, rename/link/symlink, mmap and kernel fsck repair
-remain absent. Every number below is host wall-clock time for the host tools,
+point. Snapshots, permissions, rename/link/symlink and xattrs/ACLs are now
+implemented in the kernel (see `docs/FILESYSTEM.md`); mmap writeback coherence
+and kernel fsck repair remain absent. Every number below is host wall-clock time for the host tools,
 not kernel or hardware performance.
 
 The byte-level contract remains `FORMAT.md`. `ffs2_core` is still `no_std`,

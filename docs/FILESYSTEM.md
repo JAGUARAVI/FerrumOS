@@ -372,8 +372,10 @@ once; routine commits do not print serial lines. Per-boot counters are `COMMIT_C
 
 A failed operation before commit is discarded by reloading the published state.  A failed reload or commit
 I/O failure marks the mount write-failed and refuses further writes until remount, while reads continue from
-the last published roots.  `fsync`/`syncfs` on FFS2 return success because every mutation already committed;
-there is no separate write-back cache or delayed allocation.  All FFS2 mounts serialize through the global
+the last published roots.  `fsync`/`syncfs` on FFS2 return success because every `write(2)` mutation already
+committed; there is no separate write-back cache or delayed allocation.  Dirty
+`MAP_SHARED` pages are flushed only by `msync`/`munmap` today, so `fsync` does not
+yet cover them (documented gap).  All FFS2 mounts serialize through the global
 mount lock; there is no concurrent commit and no per-inode locking.
 
 `ffs2crash <stage>` is a test-only marker that prints `FFS2CRASH hit stage=N gen=G seq=S` and spins so the
@@ -470,7 +472,7 @@ unlink frees the inode.
 `ln -s TARGET PATH`, `ln SRC PATH`, `readlink`, `ls -l` and `stat` exist in the native shell; `cat`, `write`
 and `run` follow links.  `lchown` and `fchownat(AT_SYMLINK_NOFOLLOW)` change the link's owner;
 `fchmodat(..., AT_SYMLINK_NOFOLLOW)` is `EOPNOTSUPP`.  `renameat2` flags (`RENAME_NOREPLACE`,
-`RENAME_EXCHANGE`, `RENAME_WHITEOUT`) are `EINVAL`; `O_PATH` is not accepted; there is no
+`RENAME_EXCHANGE`, `RENAME_WHITEOUT`) are `EINVAL`; `O_PATH` is accepted; there is no
 `fs.protected_symlinks` policy.  Host `hostfs` has no `readlink`; `ffs2-read stat`/`ls` identify symlinks
 and `ffs2-read cat` prints inline targets but does not copy an extent-backed external target.
 
